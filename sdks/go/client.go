@@ -1,0 +1,588 @@
+package simpledb
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// Wire-format enums (snake_case matching SimpleDB HTTP/2 JSON protocol).
+type Durability string
+
+const (
+	DurabilitySync  Durability = "sync"
+	DurabilityAsync Durability = "async"
+)
+
+type ReadPreference string
+
+const (
+	ReadPrefAuto          ReadPreference = "auto"
+	ReadPrefPrimary       ReadPreference = "primary"
+	ReadPrefReplica       ReadPreference = "replica"
+	ReadPrefReplicaPrefer ReadPreference = "replica_prefer"
+)
+
+type IsolationLevel string
+
+const (
+	IsolationReadCommitted  IsolationLevel = "read_committed"
+	IsolationRepeatableRead IsolationLevel = "repeatable_read"
+	IsolationStrictSnapshot IsolationLevel = "strict_snapshot"
+)
+
+type Config struct {
+	URL            string
+	Tenant         string
+	Database       string
+	APIKey         string
+	AdminToken     string
+	Durability     Durability
+	ReadPreference ReadPreference
+	Timeout        time.Duration
+	MaxRetries     int
+	DisableRetries bool
+	BaseBackoff    time.Duration
+	CACertPath     string
+	ClientCertPath string
+	ClientKeyPath  string
+	HTTPClient     *http.Client
+}
+
+type ColumnMeta struct {
+	Name     string `json:"name"`
+	DataType any    `json:"type"`
+}
+
+func (c *ColumnMeta) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name     string `json:"name"`
+		Type     any    `json:"type"`
+		DataType any    `json:"data_type"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	c.Name = raw.Name
+	if raw.Type != nil {
+		c.DataType = raw.Type
+	} else {
+		c.DataType = raw.DataType
+	}
+	return nil
+}
+
+type Statement struct {
+	SQL    string `json:"sql"`
+	Params []any  `json:"params,omitempty"`
+}
+
+type QueryOptions struct {
+	Database       string
+	Durability     Durability
+	ReadPreference ReadPreference
+	MinLSN         *uint64
+	AsOfLSN        *uint64
+	IdempotencyKey string
+	AsyncDDL       bool
+	Traceparent    string
+}
+
+type TxOptions struct {
+	Isolation  IsolationLevel `json:"isolation,omitempty"`
+	ReadOnly   bool           `json:"read_only,omitempty"`
+	Durability Durability     `json:"-"`
+}
+
+type QueryResult struct {
+	Columns       []ColumnMeta `json:"columns"`
+	Rows          [][]any      `json:"rows"`
+	RowsAffected  uint64       `json:"rows_affected"`
+	LastInsertID  *uint64      `json:"last_insert_id"`
+	LSN           uint64       `json:"lsn"`
+	NodeRole      string       `json:"node_role"`
+	ExecutionMs   float64      `json:"execution_ms"`
+	NewDatabase   string       `json:"new_database,omitempty"`
+	TraceID       string       `json:"-"`
+}
+
+type QueryBatchResult struct {
+	Results    []QueryResult `json:"results"`
+	LSN        uint64        `json:"lsn"`
+	NodeRole   string        `json:"node_role"`
+	DurationMs float64       `json:"duration_ms"`
+}
+
+type BatchTxResult struct {
+	Results    []QueryResult `json:"results"`
+	CommitLSN  uint64        `json:"commit_lsn"`
+	DurationMs float64       `json:"duration_ms"`
+}
+
+type StreamHeader struct {
+	Columns      []ColumnMeta `json:"columns"`
+	LSN          uint64       `json:"lsn"`
+	NodeRole     string       `json:"node_role"`
+	RowsAffected uint64       `json:"rows_affected"`
+}
+
+type Error struct {
+	HTTPStatus int
+	Code       int    `json:"code"`
+	SQLState   string `json:"sql_state"`
+	Message    string `json:"message"`
+	Retryable  bool   `json:"retryable"`
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("simpledb error (HTTP %d, code=%d, sql_state=%s, retryable=%v): %s",
+		e.HTTPStatus, e.Code, e.SQLState, e.Retryable, e.Message)
+}
+
+type Client struct {
+	baseURL      string
+	cfg          Config
+	httpClient   *http.Client
+	streamClient *http.Client
+	lastLSN      atomic.Uint64
+}
+
+func NewClient(cfg Config) (*Client, error) {
+	if cfg.URL == "" {
+		return nil, errors.New("simpledb: Config.URL is required")
+	}
+	if cfg.Tenant == "" {
+		cfg.Tenant = "default"
+	}
+	if cfg.Database == "" {
+		cfg.Database = "default"
+	}
+	if cfg.Durability == "" {
+		cfg.Durability = DurabilitySync
+	}
+	if cfg.ReadPreference == "" {
+		cfg.ReadPreference = ReadPrefAuto
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 30 * time.Second
+	}
+	if cfg.DisableRetries || cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
+	} else if cfg.MaxRetries == 0 {
+		cfg.MaxRetries = 3
+	}
+	if cfg.BaseBackoff == 0 {
+		cfg.BaseBackoff = 50 * time.Millisecond
+	}
+
+	hc := cfg.HTTPClient
+	var streamHC *http.Client
+	if hc == nil {
+		tr := &http.Transport{
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+		if cfg.CACertPath != "" || cfg.ClientCertPath != "" {
+			tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+			if cfg.CACertPath != "" {
+				pemBytes, err := os.ReadFile(cfg.CACertPath)
+				if err != nil {
+					return nil, fmt.Errorf("simpledb: read CA cert: %w", err)
+				}
+				pool := x509.NewCertPool()
+				if !pool.AppendCertsFromPEM(pemBytes) {
+					return nil, errors.New("simpledb: failed to parse CA certificate PEM")
+				}
+				tlsCfg.RootCAs = pool
+			}
+			if cfg.ClientCertPath != "" && cfg.ClientKeyPath != "" {
+				cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
+				if err != nil {
+					return nil, fmt.Errorf("simpledb: load client keypair: %w", err)
+				}
+				tlsCfg.Certificates = []tls.Certificate{cert}
+			}
+			tr.TLSClientConfig = tlsCfg
+		}
+		hc = &http.Client{Transport: tr, Timeout: cfg.Timeout}
+		// Stream client shares the same pooled HTTP/2+mTLS transport without fixed total Timeout (governed by ctx).
+		streamHC = &http.Client{Transport: tr}
+	} else {
+		sc := *hc
+		sc.Timeout = 0
+		streamHC = &sc
+	}
+
+	return &Client{
+		baseURL:      strings.TrimRight(cfg.URL, "/"),
+		cfg:          cfg,
+		httpClient:   hc,
+		streamClient: streamHC,
+	}, nil
+}
+
+func (c *Client) LastLSN() uint64 { return c.lastLSN.Load() }
+
+func (c *Client) observeLSN(lsn uint64) {
+	for {
+		cur := c.lastLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if c.lastLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+func looksLikeWrite(sql string) bool {
+	fields := strings.Fields(strings.TrimSpace(sql))
+	if len(fields) == 0 {
+		return false
+	}
+	first := strings.ToUpper(fields[0])
+	switch first {
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH":
+		u := strings.ToUpper(sql)
+		return strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
+	default:
+		return true
+	}
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (c *Client) applyHeaders(req *http.Request, db string, dur Durability, rp ReadPreference, minLSN *uint64, idem string, asyncDDL bool, traceparent string, txID string) {
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-DB-Tenant", c.cfg.Tenant)
+	if db == "" {
+		db = c.cfg.Database
+	}
+	req.Header.Set("X-DB-Database", db)
+	if c.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	}
+	if dur == "" {
+		dur = c.cfg.Durability
+	}
+	req.Header.Set("X-DB-Durability", string(dur))
+	if txID != "" {
+		req.Header.Set("X-Tx-Id", txID)
+		rp = ReadPrefPrimary
+	}
+	if rp == "" {
+		rp = c.cfg.ReadPreference
+	}
+	req.Header.Set("X-DB-Read-Preference", string(rp))
+	if minLSN != nil && *minLSN > 0 {
+		req.Header.Set("X-DB-Min-LSN", strconv.FormatUint(*minLSN, 10))
+	} else if cur := c.lastLSN.Load(); cur > 0 {
+		req.Header.Set("X-DB-Min-LSN", strconv.FormatUint(cur, 10))
+	}
+	if idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
+	}
+	if asyncDDL {
+		req.Header.Set("X-DB-Async-DDL", "true")
+	}
+	if traceparent != "" {
+		req.Header.Set("traceparent", traceparent)
+	}
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, payload any, opts *QueryOptions, idem string, allowRetry bool) ([]byte, http.Header, error) {
+	return c.doJSONWithTx(ctx, method, path, payload, opts, idem, "", allowRetry)
+}
+
+func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload any, opts *QueryOptions, idem string, txID string, allowRetry bool) ([]byte, http.Header, error) {
+	var bodyBytes []byte
+	var err error
+	if payload != nil {
+		bodyBytes, err = json.Marshal(payload)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	maxAttempts := 1
+	if allowRetry {
+		maxAttempts = c.cfg.MaxRetries + 1
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			shift := attempt - 1
+			if shift > 10 {
+				shift = 10
+			}
+			backoff := c.cfg.BaseBackoff * time.Duration(1<<shift)
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		var reader io.Reader
+		if bodyBytes != nil {
+			reader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		var db string
+		var dur Durability
+		var rp ReadPreference
+		var minLSN *uint64
+		var asyncDDL bool
+		var tp string
+		if opts != nil {
+			db, dur, rp, minLSN, asyncDDL, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.AsyncDDL, opts.Traceparent
+		}
+		c.applyHeaders(req, db, dur, rp, minLSN, idem, asyncDDL, tp, txID)
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, nil, err
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if lsnStr := resp.Header.Get("X-DB-LSN"); lsnStr != "" {
+			if v, perr := strconv.ParseUint(lsnStr, 10, 64); perr == nil {
+				c.observeLSN(v)
+			}
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return raw, resp.Header, nil
+		}
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		lastErr = apiErr
+		if !apiErr.Retryable || attempt+1 >= maxAttempts {
+			return nil, resp.Header, apiErr
+		}
+	}
+	return nil, nil, lastErr
+}
+
+func parseAPIError(status int, body []byte) *Error {
+	var env struct {
+		Error *Error `json:"error"`
+	}
+	if json.Unmarshal(body, &env) == nil && env.Error != nil {
+		env.Error.HTTPStatus = status
+		return env.Error
+	}
+	return &Error{
+		HTTPStatus: status,
+		Code:       status,
+		SQLState:   "HY000",
+		Message:    strings.TrimSpace(string(body)),
+		Retryable:  status == 429 || status == 503,
+	}
+}
+
+func (c *Client) Health(ctx context.Context) (map[string]any, error) {
+	raw, _, err := c.doJSON(ctx, http.MethodGet, "/v1/health", nil, nil, "", true)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) Query(ctx context.Context, sql string, params []any, opts *QueryOptions) (*QueryResult, error) {
+	return c.queryInternal(ctx, sql, params, "", opts)
+}
+
+func (c *Client) queryInternal(ctx context.Context, sql string, params []any, txID string, opts *QueryOptions) (*QueryResult, error) {
+	if params == nil {
+		params = []any{}
+	}
+	body := map[string]any{
+		"sql":    sql,
+		"params": params,
+	}
+	if txID != "" {
+		body["tx_id"] = txID
+	}
+	if opts != nil && opts.AsOfLSN != nil {
+		body["as_of_lsn"] = *opts.AsOfLSN
+	}
+	idem := ""
+	if opts != nil && opts.IdempotencyKey != "" {
+		idem = opts.IdempotencyKey
+	} else if txID == "" && looksLikeWrite(sql) {
+		idem = newUUIDv4()
+	}
+	allowRetry := txID == ""
+	raw, hdr, err := c.doJSONWithTx(ctx, http.MethodPost, "/v1/query", body, opts, idem, txID, allowRetry)
+	if err != nil {
+		return nil, err
+	}
+	var out QueryResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	out.TraceID = hdr.Get("X-DB-Trace-Id")
+	c.observeLSN(out.LSN)
+	return &out, nil
+}
+
+func (c *Client) QueryBatch(ctx context.Context, queries []Statement, opts *QueryOptions) (*QueryBatchResult, error) {
+	body := map[string]any{"queries": queries}
+	hasWrite := false
+	for _, q := range queries {
+		if looksLikeWrite(q.SQL) {
+			hasWrite = true
+			break
+		}
+	}
+	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/query/batch", body, opts, "", !hasWrite)
+	if err != nil {
+		return nil, err
+	}
+	var out QueryBatchResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	c.observeLSN(out.LSN)
+	return &out, nil
+}
+
+func (c *Client) TxBatch(ctx context.Context, statements []Statement, txOpts *TxOptions, opts *QueryOptions) (*BatchTxResult, error) {
+	body := map[string]any{"statements": statements}
+	var effOpts *QueryOptions
+	if opts != nil {
+		cp := *opts
+		effOpts = &cp
+	}
+	if txOpts != nil {
+		if txOpts.Isolation != "" {
+			body["isolation"] = txOpts.Isolation
+		}
+		if txOpts.Durability != "" {
+			body["durability"] = txOpts.Durability
+			if effOpts == nil {
+				effOpts = &QueryOptions{}
+			}
+			if effOpts.Durability == "" {
+				effOpts.Durability = txOpts.Durability
+			}
+		}
+	}
+	idem := newUUIDv4()
+	if effOpts != nil && effOpts.IdempotencyKey != "" {
+		idem = effOpts.IdempotencyKey
+	}
+	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/batch", body, effOpts, idem, true)
+	if err != nil {
+		return nil, err
+	}
+	var out BatchTxResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	c.observeLSN(out.CommitLSN)
+	return &out, nil
+}
+
+// QueryStream executes a query over `/v1/query/stream` and streams NDJSON rows to `onRow`.
+func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts *QueryOptions, onRow func(row []any) error) (*StreamHeader, error) {
+	if params == nil {
+		params = []any{}
+	}
+	payload := map[string]any{"sql": sql, "params": params}
+	if opts != nil && opts.AsOfLSN != nil {
+		payload["as_of_lsn"] = *opts.AsOfLSN
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/query/stream", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	var db string
+	var dur Durability
+	var rp ReadPreference
+	var minLSN *uint64
+	var tp string
+	if opts != nil {
+		db, dur, rp, minLSN, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.Traceparent
+	}
+	c.applyHeaders(req, db, dur, rp, minLSN, "", false, tp, "")
+
+	resp, err := c.streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("simpledb: empty NDJSON stream")
+	}
+	var hdr StreamHeader
+	if err := json.Unmarshal(scanner.Bytes(), &hdr); err != nil {
+		return nil, err
+	}
+	c.observeLSN(hdr.LSN)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var row []any
+		if err := json.Unmarshal(line, &row); err != nil {
+			return &hdr, err
+		}
+		if err := onRow(row); err != nil {
+			return &hdr, err
+		}
+	}
+	return &hdr, scanner.Err()
+}

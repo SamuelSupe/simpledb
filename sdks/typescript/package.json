@@ -1,0 +1,20 @@
+{
+  "name": "@simpledb/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript / Edge HTTP client SDK for SimpleDB (Node 24+, Deno, Bun, Cloudflare Workers)",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./drizzle": "./src/adapters/drizzle.ts",
+    "./prisma": "./src/adapters/prisma.ts"
+  },
+  "scripts": {
+    "test": "node --test test/integration.test.ts test/adapters.test.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "Apache-2.0"
+}

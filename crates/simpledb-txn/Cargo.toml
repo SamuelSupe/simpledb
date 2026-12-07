@@ -1,0 +1,21 @@
+[package]
+name = "simpledb-txn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+simpledb-common.workspace = true
+simpledb-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

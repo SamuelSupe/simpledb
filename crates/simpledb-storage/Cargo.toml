@@ -1,0 +1,32 @@
+[package]
+name = "simpledb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["etcd"]
+etcd = ["dep:etcd-client"]
+
+[dependencies]
+async-trait.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+crossbeam-skiplist.workspace = true
+etcd-client = { workspace = true, optional = true }
+futures.workspace = true
+lz4_flex.workspace = true
+moka.workspace = true
+opendal.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

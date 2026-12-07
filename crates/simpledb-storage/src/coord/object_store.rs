@@ -1,0 +1,123 @@
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use simpledb_common::{DbError, DbResult, Epoch};
+use tokio::sync::{mpsc, watch};
+
+use crate::coord::{ClaimedLease, LeaseBackend, LeaseWatchEvent, ManifestEntryRef, MetadataCommitBackend, WalEntryRef};
+use crate::lease::{LeaseCoordinator, LeaseRecord};
+use crate::manifest::{Manifest, load_latest_manifest, manifest_path, parse_manifest_id};
+use crate::store::{ConditionalPutError, ObjectStoreClient};
+use crate::wal::{parse_wal_seq, wal_path};
+
+pub type ObjectStoreLeaseBackend = LeaseCoordinator;
+
+#[async_trait]
+impl LeaseBackend for LeaseCoordinator {
+    async fn try_claim_term_only(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
+        Ok(LeaseCoordinator::try_claim_term_only(self, leader_id, advertise_url, writer_epoch, ttl_ms).await?.map(|record| ClaimedLease { record, backend_lease_id: None }))
+    }
+    async fn publish_lease(&self, claimed: &ClaimedLease) -> DbResult<bool> { LeaseCoordinator::publish_lease(self, &claimed.record).await }
+    async fn renew_lease(&self, claimed: &mut ClaimedLease, writer_epoch: Epoch) -> DbResult<bool> { LeaseCoordinator::renew_lease(self, &mut claimed.record, writer_epoch).await }
+    async fn revoke_lease(&self, _claimed: &ClaimedLease) -> DbResult<()> { Ok(()) }
+    async fn read_published_lease(&self) -> DbResult<Option<LeaseRecord>> { LeaseCoordinator::read_published_lease(self).await }
+    async fn read_lease(&self) -> DbResult<Option<LeaseRecord>> { LeaseCoordinator::read_lease(self).await }
+
+    async fn watch_published_lease(&self, mut shutdown_rx: watch::Receiver<bool>) -> DbResult<watch::Receiver<Option<LeaseRecord>>> {
+        let initial = LeaseCoordinator::read_published_lease(self).await.ok().flatten();
+        let (tx, rx) = watch::channel(initial);
+        let coord = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(250));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    res = shutdown_rx.changed() => { if res.is_err() || *shutdown_rx.borrow() { break; } }
+                    _ = ticker.tick() => {
+                        if let Ok(next) = LeaseCoordinator::read_published_lease(&coord).await && *tx.borrow() != next { let _ = tx.send(next); }
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    async fn subscribe_failover_trigger(&self, _shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<LeaseWatchEvent>>> { Ok(None) }
+}
+
+#[derive(Clone)]
+pub struct ObjectStoreMetadataBackend { store: ObjectStoreClient }
+impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self { Self { store } } }
+
+#[async_trait]
+impl MetadataCommitBackend for ObjectStoreMetadataBackend {
+    async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> { load_latest_manifest(&self.store).await }
+
+    async fn open_and_fence_manifest(&self, lease_term: u64, _ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> {
+        for _ in 0..8 {
+            let m = match load_latest_manifest(&self.store).await? {
+                None => Manifest { lease_term, ..Manifest::initial() },
+                Some(mut prev) => {
+                    // P0-1 / INV-COORD-01: Once a cell is HA-managed (`prev.lease_term > 0`), reject any lower term (including 0)!
+                    if prev.lease_term > 0 && lease_term < prev.lease_term { return Err(DbError::WriterFenced); }
+                    prev.prev_manifest_path = Some(manifest_path(prev.manifest_id));
+                    prev.manifest_id += 1; prev.writer_epoch += 1; prev.lease_term = prev.lease_term.max(lease_term);
+                    prev
+                }
+            };
+            match self.store.put_if_not_exists(&manifest_path(m.manifest_id), m.encode()?).await {
+                Ok(()) => return Ok((m, 0)),
+                Err(ConditionalPutError::AlreadyExists) => continue,
+                Err(ConditionalPutError::Other(e)) => return Err(e),
+            }
+        }
+        Err(DbError::WriterFenced)
+    }
+
+    async fn commit_manifest(&self, next: &Manifest, _expected_epoch: Epoch, _expected_rev: u64) -> Result<u64, ConditionalPutError> {
+        let encoded = next.encode().map_err(ConditionalPutError::Other)?;
+        self.store.put_if_not_exists(&manifest_path(next.manifest_id), encoded).await?;
+        Ok(0)
+    }
+
+    async fn load_latest_manifest_after(&self, after_id: u64) -> DbResult<Option<Manifest>> {
+        let (mut cur_mid, mut latest) = (after_id, None);
+        while let Some(raw) = self.store.get(&manifest_path(cur_mid + 1)).await? {
+            let m = Manifest::decode(&raw)?;
+            cur_mid = m.manifest_id; latest = Some(m);
+        }
+        Ok(latest)
+    }
+
+    async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> {
+        let mut items: Vec<(u64, String)> = self.store.list_prefix("manifest/").await?.into_iter().filter_map(|p| parse_manifest_id(&p).map(|id| (id, p))).collect();
+        items.sort_by_key(|(id, _)| *id);
+        let mut out = Vec::with_capacity(items.len());
+        for (id, path) in items {
+            if let Some(raw) = self.store.get(&path).await? {
+                let m = Manifest::decode(&raw)?;
+                out.push(ManifestEntryRef { manifest_id: id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, _expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
+        self.store.put_if_not_exists(&seg_meta.object_path, encoded_bytes).await
+    }
+
+    async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
+        let mut seqs: Vec<(u64, String)> = self.store.list_prefix("wal/").await?.into_iter()
+            .filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).filter(|(s, _)| *s > after_seq).collect();
+        seqs.sort_by_key(|(s, _)| *s);
+        Ok(seqs.into_iter().map(|(wal_seq, object_path)| WalEntryRef { wal_seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path, is_fence_marker: false }).collect())
+    }
+
+    async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> {
+        let path = wal_path(seq);
+        Ok(self.store.get(&path).await?.map(|_| WalEntryRef { wal_seq: seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path: path, is_fence_marker: false }))
+    }
+
+    async fn prune_wal_index_le(&self, _max_wal_seq: u64) -> DbResult<()> { Ok(()) }
+}

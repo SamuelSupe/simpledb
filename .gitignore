@@ -1,0 +1,52 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+*.proptest-regressions
+
+# macOS / OS
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Node / TypeScript SDK
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Python SDK
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Java SDK
+*.class
+*.jar
+*.war
+build/
+out/
+
+# Go SDK
+*.test
+*.out
+
+# Local runtime data & secrets
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.crt
+*.db
+/data/

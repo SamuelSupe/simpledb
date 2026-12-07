@@ -1,0 +1,181 @@
+package simpledb
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+)
+
+type Tx struct {
+	client     *Client
+	txID       string
+	readLSN    uint64
+	durability Durability
+	closed     bool
+}
+
+func (t *Tx) ID() string      { return t.txID }
+func (t *Tx) ReadLSN() uint64 { return t.readLSN }
+
+func (c *Client) BeginTx(ctx context.Context, opts *TxOptions) (*Tx, error) {
+	body := map[string]any{}
+	var dur Durability
+	if opts != nil {
+		if opts.Isolation != "" {
+			body["isolation"] = opts.Isolation
+		}
+		if opts.ReadOnly {
+			body["read_only"] = true
+		}
+		dur = opts.Durability
+	}
+	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/begin", body, nil, "", true)
+	if err != nil {
+		return nil, err
+	}
+	var res struct {
+		TxID    string `json:"tx_id"`
+		ReadLSN uint64 `json:"read_lsn"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, err
+	}
+	c.observeLSN(res.ReadLSN)
+	return &Tx{client: c, txID: res.TxID, readLSN: res.ReadLSN, durability: dur}, nil
+}
+
+func (t *Tx) Query(ctx context.Context, sql string, params []any, opts *QueryOptions) (*QueryResult, error) {
+	if t.closed {
+		return nil, errors.New("simpledb: transaction already closed")
+	}
+	return t.client.queryInternal(ctx, sql, params, t.txID, opts)
+}
+
+func isValidSavepointName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *Tx) Savepoint(ctx context.Context, name string) error {
+	if !isValidSavepointName(name) {
+		return errors.New("simpledb: invalid savepoint identifier")
+	}
+	_, err := t.Query(ctx, "SAVEPOINT "+name, nil, nil)
+	return err
+}
+
+func (t *Tx) ReleaseSavepoint(ctx context.Context, name string) error {
+	if !isValidSavepointName(name) {
+		return errors.New("simpledb: invalid savepoint identifier")
+	}
+	_, err := t.Query(ctx, "RELEASE SAVEPOINT "+name, nil, nil)
+	return err
+}
+
+func (t *Tx) RollbackToSavepoint(ctx context.Context, name string) error {
+	if !isValidSavepointName(name) {
+		return errors.New("simpledb: invalid savepoint identifier")
+	}
+	_, err := t.Query(ctx, "ROLLBACK TO SAVEPOINT "+name, nil, nil)
+	return err
+}
+
+func (t *Tx) Commit(ctx context.Context) (uint64, error) {
+	if t.closed {
+		return 0, errors.New("simpledb: transaction already closed")
+	}
+	t.closed = true
+	body := map[string]any{"tx_id": t.txID}
+	var opts *QueryOptions
+	if t.durability != "" {
+		body["durability"] = t.durability
+		opts = &QueryOptions{Durability: t.durability}
+	}
+	raw, _, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, newUUIDv4(), t.txID, true)
+	if err != nil {
+		return 0, err
+	}
+	var res struct {
+		CommitLSN uint64 `json:"commit_lsn"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return 0, err
+	}
+	t.client.observeLSN(res.CommitLSN)
+	return res.CommitLSN, nil
+}
+
+func (t *Tx) Rollback(ctx context.Context) error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	_, _, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/rollback", map[string]any{"tx_id": t.txID}, nil, "", t.txID, false)
+	return err
+}
+
+// WithTransaction executes `fn` inside an interactive transaction with automatic rollback on error or panic
+// and automatic retry on retryable serialization/deadlock conflicts (`retryable: true`).
+func (c *Client) WithTransaction(ctx context.Context, opts *TxOptions, fn func(tx *Tx) error) (uint64, error) {
+	maxAttempts := c.cfg.MaxRetries + 1
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			shift := attempt - 1
+			if shift > 10 {
+				shift = 10
+			}
+			backoff := c.cfg.BaseBackoff * time.Duration(1<<shift)
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		tx, err := c.BeginTx(ctx, opts)
+		if err != nil {
+			return 0, err
+		}
+		lsn, err := func() (uint64, error) {
+			defer func() {
+				if r := recover(); r != nil {
+					_ = tx.Rollback(context.Background())
+					panic(r)
+				}
+			}()
+			if err := fn(tx); err != nil {
+				_ = tx.Rollback(ctx)
+				return 0, err
+			}
+			return tx.Commit(ctx)
+		}()
+		if err != nil {
+			var se *Error
+			if errors.As(err, &se) && se.Retryable && attempt+1 < maxAttempts {
+				lastErr = err
+				continue
+			}
+			return 0, err
+		}
+		return lsn, nil
+	}
+	return 0, lastErr
+}

@@ -1,0 +1,211 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use proptest::prelude::*;
+use simpledb_common::codec::encode_row_key;
+use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+use simpledb_common::{Datum, Durability, Lsn};
+use simpledb_storage::pitr::{PitrTarget, restore_pitr};
+use simpledb_storage::wal::{TxnWalRecord, WalSegment};
+use simpledb_storage::{PrimaryStorage, ReplicaStorage, StorageEngine, WriteOp};
+
+#[derive(Debug, Clone)]
+enum Op { Put(u64, i64, u8, bool), Del(u64, i64, bool), Flush, Compact }
+
+fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
+    prop::collection::vec(prop_oneof![
+        (1u64..=3, 1i64..=12, any::<u8>(), any::<bool>()).prop_map(|(t, k, v, a)| Op::Put(t, k, v, a)),
+        (1u64..=3, 1i64..=12, any::<bool>()).prop_map(|(t, k, a)| Op::Del(t, k, a)),
+        Just(Op::Flush), Just(Op::Compact),
+    ], 4..20)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    // Bugs #1, #2, #3, #8 & C-3.1..C-3.6: OpenDAL LocalFs/Memory durability, Async RYOW,
+    // watermark GC safety, L1 split integrity, Replica sync + prune, and bounded graceful_shutdown + cold reopen!
+    #[test]
+    fn prop_storage_durability_watermark_compaction_replica_and_recovery(ops in arb_ops(), use_mem in any::<bool>()) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = StorageConfig {
+                object_store: if use_mem { ObjectStoreConfig::Memory }
+                              else { ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() } },
+                group_commit_interval_ms: 1, memtable_size_bytes: 512, sst_block_size_bytes: 256,
+                gc_grace_period_secs: 0, replica_poll_interval_ms: 15, ..StorageConfig::default()
+            };
+            let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+            let r = if !use_mem { Some(ReplicaStorage::open(cfg.clone()).await.unwrap()) } else { None };
+
+            // Pin an early watermark snapshot to verify GC never destroys active snapshot versions (C-3.1)
+            let mut model: BTreeMap<(u64, i64), Option<u8>> = BTreeMap::new();
+            let mut snap_lsn: Option<Lsn> = None;
+            let mut snap_model: BTreeMap<(u64, i64), Option<u8>> = BTreeMap::new();
+            let wm_lsn = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+            let wm_clone = wm_lsn.clone();
+            p.set_snapshot_watermark(Arc::new(move || wm_clone.load(std::sync::atomic::Ordering::Acquire)));
+
+            for (step, op) in ops.into_iter().enumerate() {
+                match op {
+                    Op::Put(tid, k, v, is_async) => {
+                        let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                        let lsn = p.commit_batch(tid, vec![WriteOp::Put { key: rk.clone(), value: Bytes::from(vec![v]) }], if is_async { Durability::Async } else { Durability::Sync }).await.unwrap();
+                        // C-3.4: Immediate RYOW even for Durability::Async!
+                        assert!(p.visible_lsn() >= lsn);
+                        assert_eq!(p.get_raw(&rk, lsn).await.unwrap(), Some(Bytes::from(vec![v])));
+                        model.insert((tid, k), Some(v));
+                        if step == 3 { snap_lsn = Some(lsn); snap_model = model.clone(); wm_lsn.store(lsn, std::sync::atomic::Ordering::Release); }
+                    }
+                    Op::Del(tid, k, is_async) => {
+                        let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                        let lsn = p.commit_batch(tid, vec![WriteOp::Delete { key: rk.clone() }], if is_async { Durability::Async } else { Durability::Sync }).await.unwrap();
+                        assert!(p.visible_lsn() >= lsn);
+                        assert_eq!(p.get_raw(&rk, lsn).await.unwrap(), None);
+                        model.insert((tid, k), None);
+                    }
+                    Op::Flush => { p.flush_memtable().await.unwrap(); }
+                    Op::Compact => { p.compact_now(p.visible_lsn()).await.unwrap(); }
+                }
+            }
+
+            // Drop tenant 3 and compact: tenant 3 disappears, tenants 1..=2 & pinned watermark snapshot remain intact!
+            p.drop_tenant(3).await.unwrap();
+            p.compact_now(p.visible_lsn()).await.unwrap();
+            let cur_lsn = p.visible_lsn();
+            for (&(tid, k), &exp) in &model {
+                let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                let expected = if tid == 3 { None } else { exp.map(|v| Bytes::from(vec![v])) };
+                assert_eq!(p.get_raw(&rk, cur_lsn).await.unwrap(), expected);
+            }
+            if let Some(sl) = snap_lsn {
+                for (&(tid, k), &exp) in &snap_model {
+                    if tid == 3 { continue; }
+                    let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                    assert_eq!(p.get_raw(&rk, sl).await.unwrap(), exp.map(|v| Bytes::from(vec![v])));
+                }
+            }
+
+            // Replica sync matches Primary identically (C-3.6)
+            if let Some(rep) = r {
+                let rlsn = rep.wait_for_lsn(cur_lsn, Duration::from_secs(2)).await.unwrap();
+                for (&(tid, k), &exp) in &model {
+                    let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                    let expected = if tid == 3 { None } else { exp.map(|v| Bytes::from(vec![v])) };
+                    assert_eq!(rep.get_raw(&rk, rlsn).await.unwrap(), expected);
+                }
+            }
+
+            // Bounded graceful_shutdown & cold reopen with 0 data loss (Bug #3)
+            let t0 = Instant::now();
+            p.graceful_shutdown().await.unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            if !use_mem {
+                let p2 = PrimaryStorage::open(cfg).await.unwrap();
+                let lsn2 = p2.visible_lsn();
+                for (&(tid, k), &exp) in &model {
+                    let rk = encode_row_key(tid, 1, &[Datum::Int64(k)]);
+                    let expected = if tid == 3 { None } else { exp.map(|v| Bytes::from(vec![v])) };
+                    assert_eq!(p2.get_raw(&rk, lsn2).await.unwrap(), expected);
+                }
+            }
+        });
+    }
+
+    // P0-5, P0-6, P1-13, P1-14, P2-22: Async graceful_shutdown drain (RPO=0), drop_tenant MVCC < drop_lsn + PITR,
+    // Replica stale-epoch push rejection, and corrupt L2 disk cache auto-eviction with S3 fallback!
+    #[test]
+    fn prop_p0_5_p0_6_p1_13_p1_14_p2_22_storage_invariants(
+        vals in prop::collection::vec((1i64..=20, any::<u8>()), 4..14),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let data_dir = tempfile::tempdir().unwrap();
+            let cache_dir = tempfile::tempdir().unwrap();
+            let pitr_dir = tempfile::tempdir().unwrap();
+            let store_cfg = ObjectStoreConfig::LocalFs { root: data_dir.path().to_string_lossy().into() };
+            let cfg = StorageConfig {
+                object_store: store_cfg.clone(),
+                local_disk_cache_dir: Some(cache_dir.path().to_string_lossy().into()),
+                group_commit_interval_ms: 1, memtable_size_bytes: 512, sst_block_size_bytes: 256,
+                gc_grace_period_secs: 0, replica_poll_interval_ms: 20, ..StorageConfig::default()
+            };
+
+            let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+            let mut expected: BTreeMap<i64, u8> = BTreeMap::new();
+            let mut pre_drop_lsn = 0u64;
+            for (k, v) in &vals {
+                let rk = encode_row_key(2, 1, &[Datum::Int64(*k)]);
+                pre_drop_lsn = p.commit_batch(2, vec![WriteOp::Put { key: rk, value: Bytes::from(vec![*v]) }], Durability::Async).await.unwrap();
+                expected.insert(*k, *v);
+            }
+            // P1-14 / INV-NEW-03: Drop tenant 2 at drop_lsn > pre_drop_lsn, flush & compact with gc_ts = 0!
+            p.drop_tenant(2).await.unwrap();
+            p.compact_now(0).await.unwrap();
+            let after_drop_lsn = p.visible_lsn();
+            for (&k, &v) in &expected {
+                let rk = encode_row_key(2, 1, &[Datum::Int64(k)]);
+                // Hidden at >= drop_lsn, STILL READABLE at pre_drop_lsn!
+                assert_eq!(p.get_raw(&rk, after_drop_lsn).await.unwrap(), None);
+                assert_eq!(p.get_raw(&rk, pre_drop_lsn).await.unwrap(), Some(Bytes::from(vec![v])));
+            }
+
+            // P2-22 / INV-NEW-02: Corrupt every L2 `.blk` file on disk, then read from a fresh node using SAME cache_dir!
+            let k_t1 = encode_row_key(1, 1, &[Datum::Int64(77)]);
+            let lsn_t1 = p.commit_batch(1, vec![WriteOp::Put { key: k_t1.clone(), value: Bytes::from_static(b"l2_survives") }], Durability::Async).await.unwrap();
+            p.compact_now(0).await.unwrap();
+            // P1-13 / INV-NEW-02: Burst of Async commits immediately followed by graceful_shutdown MUST achieve RPO=0!
+            let mut async_lsn = lsn_t1;
+            for (idx, (_, v)) in vals.iter().enumerate() {
+                let rk = encode_row_key(1, 1, &[Datum::Int64(100 + idx as i64)]);
+                async_lsn = p.commit_batch(1, vec![WriteOp::Put { key: rk, value: Bytes::from(vec![*v]) }], Durability::Async).await.unwrap();
+            }
+            p.graceful_shutdown().await.unwrap();
+
+            // Corrupt all `.blk` files in cache_dir!
+            if let Ok(rd) = std::fs::read_dir(cache_dir.path()) {
+                for ent in rd.flatten() {
+                    if ent.path().extension().is_some_and(|e| e == "blk") {
+                        let _ = std::fs::write(ent.path(), b"CORRUPTED_L2_BLOCK_BYTES");
+                    }
+                }
+            }
+
+            // Reopen Primary (epoch advances to 2) & Replica using corrupted L2 cache_dir!
+            let p2 = PrimaryStorage::open(cfg.clone()).await.unwrap();
+            assert!(p2.visible_lsn() >= async_lsn, "P1-13: Async commits lost across graceful_shutdown!");
+            assert_eq!(p2.get_raw(&k_t1, p2.visible_lsn()).await.unwrap(), Some(Bytes::from_static(b"l2_survives")));
+            for (idx, (_, v)) in vals.iter().enumerate() {
+                let rk = encode_row_key(1, 1, &[Datum::Int64(100 + idx as i64)]);
+                assert_eq!(p2.get_raw(&rk, p2.visible_lsn()).await.unwrap(), Some(Bytes::from(vec![*v])));
+            }
+
+            // P0-6 / INV-NEW-01: Replica at epoch 2 MUST ignore stale epoch-1 pushed WAL (no LSN jump, no overwrite)!
+            let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
+            let lsn_before = rep.visible_lsn();
+            let stale_seg = WalSegment {
+                writer_epoch: 1, wal_seq: 99999, min_ts: 1, max_ts: 99999, commit_unix_ms: 1, is_fence_marker: false,
+                records: vec![TxnWalRecord { commit_ts: 99999, tenant_id: 1, ops: vec![WriteOp::Put { key: k_t1.clone(), value: Bytes::from_static(b"STALE") }] }],
+            };
+            let ret_lsn = rep.apply_pushed_wal(stale_seg.encode().unwrap()).await.unwrap();
+            assert_eq!(ret_lsn, lsn_before);
+            assert_eq!(rep.visible_lsn(), lsn_before);
+            assert_eq!(rep.get_raw(&k_t1, 99999).await.unwrap(), Some(Bytes::from_static(b"l2_survives")));
+            p2.graceful_shutdown().await.unwrap();
+
+            // P1-14: Offline PITR to `pre_drop_lsn` MUST restore dropped tenant 2 completely!
+            let dst_cfg = ObjectStoreConfig::LocalFs { root: pitr_dir.path().to_string_lossy().into() };
+            let pitr_rep = restore_pitr(&store_cfg, &dst_cfg, PitrTarget::Lsn(pre_drop_lsn)).await.unwrap();
+            assert_eq!(pitr_rep.resolved_target_lsn, pre_drop_lsn);
+            let p_restored = PrimaryStorage::open(StorageConfig { object_store: dst_cfg, ..StorageConfig::default() }).await.unwrap();
+            for (&k, &v) in &expected {
+                let rk = encode_row_key(2, 1, &[Datum::Int64(k)]);
+                assert_eq!(p_restored.get_raw(&rk, pre_drop_lsn).await.unwrap(), Some(Bytes::from(vec![v])));
+            }
+            p_restored.graceful_shutdown().await.unwrap();
+        });
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "simpledb-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bincode.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+simpledb-common.workspace = true
+simpledb-storage.workspace = true
+simpledb-txn.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

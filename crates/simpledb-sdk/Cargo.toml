@@ -1,0 +1,22 @@
+[package]
+name = "simpledb-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Official async Rust client SDK for SimpleDB (HTTP OLTP + Multi-Tenant + Causal RYW + TLS/mTLS)"
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+simpledb-router.workspace = true
+simpledb-server.workspace = true
+tempfile.workspace = true

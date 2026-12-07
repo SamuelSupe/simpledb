@@ -1,0 +1,613 @@
+export type Durability = "sync" | "async";
+export type ReadPreference = "auto" | "primary" | "replica" | "replica_prefer";
+export type IsolationLevel = "read_committed" | "repeatable_read" | "strict_snapshot";
+export type NodeRole = "primary" | "replica" | "router";
+
+export type SqlParam = string | number | boolean | null | Record<string, unknown> | unknown[];
+
+export interface ColumnMeta {
+  name: string;
+  /** Wire-format column type string (e.g. `"INT"`, `"VARCHAR(64)"`). */
+  type?: unknown;
+  /** Legacy alias kept for backwards compatibility. */
+  data_type?: unknown;
+  nullable?: boolean;
+}
+
+export interface Statement {
+  sql: string;
+  params?: SqlParam[];
+}
+
+export interface QueryResult {
+  columns: ColumnMeta[];
+  rows: unknown[][];
+  rows_affected: number;
+  last_insert_id: number | null;
+  lsn: number;
+  node_role: NodeRole;
+  execution_ms: number;
+  new_database?: string;
+}
+
+export interface QueryBatchResult {
+  results: QueryResult[];
+  lsn: number;
+  node_role: NodeRole;
+  duration_ms: number;
+}
+
+export interface BatchTxResult {
+  results: QueryResult[];
+  commit_lsn: number;
+  duration_ms: number;
+}
+
+export interface StreamHeader {
+  columns: ColumnMeta[];
+  lsn: number;
+  node_role: NodeRole;
+  rows_affected: number;
+}
+
+export interface RetryPolicy {
+  maxRetries?: number;
+  baseBackoffMs?: number;
+  maxBackoffMs?: number;
+}
+
+export interface SimpleDbClientOptions {
+  url: string;
+  tenant?: string;
+  database?: string;
+  apiKey?: string;
+  adminToken?: string;
+  durability?: Durability;
+  readPreference?: ReadPreference;
+  retry?: RetryPolicy;
+  timeoutMs?: number;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface QueryOptions {
+  database?: string;
+  durability?: Durability;
+  readPreference?: ReadPreference;
+  minLsn?: number;
+  asOfLsn?: number;
+  idempotencyKey?: string;
+}
+
+export interface TxOptions {
+  isolation?: IsolationLevel;
+  readOnly?: boolean;
+  durability?: Durability;
+}
+
+interface ErrorEnvelope {
+  error?: {
+    code?: number;
+    sql_state?: string;
+    message?: string;
+    retryable?: boolean;
+  };
+}
+
+export class SimpleDbError extends Error {
+  readonly httpStatus: number;
+  readonly code: number;
+  readonly sqlState: string;
+  readonly retryable: boolean;
+
+  constructor(httpStatus: number, code: number, sqlState: string, message: string, retryable: boolean) {
+    super(`SimpleDB error (HTTP ${httpStatus}, code=${code}, sql_state=${sqlState}): ${message}`);
+    this.name = "SimpleDbError";
+    this.httpStatus = httpStatus;
+    this.code = code;
+    this.sqlState = sqlState;
+    this.retryable = retryable;
+  }
+}
+
+function looksLikeWrite(sql: string): boolean {
+  const trimmed = sql.trimStart();
+  const first = trimmed.split(/\s+/, 1)[0]?.toUpperCase() ?? "";
+  if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN" || first === "WITH") {
+    const upper = trimmed.toUpperCase();
+    return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");
+  }
+  return first.length > 0;
+}
+
+function validateSavepointName(name: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name)) {
+    throw new Error(`Invalid savepoint identifier: ${name}`);
+  }
+  return name;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
+}
+
+export class SimpleDbTransaction {
+  readonly txId: string;
+  readonly readLsn: number;
+  readonly expiresInSecs: number;
+  private readonly client: SimpleDbClient;
+  private readonly durability?: Durability;
+  private finished = false;
+
+  constructor(client: SimpleDbClient, txId: string, readLsn: number, expiresInSecs: number, durability?: Durability) {
+    this.client = client;
+    this.txId = txId;
+    this.readLsn = readLsn;
+    this.expiresInSecs = expiresInSecs;
+    this.durability = durability;
+  }
+
+  async query(sql: string, params: SqlParam[] = [], opts: QueryOptions = {}): Promise<QueryResult> {
+    if (this.finished) throw new Error("Transaction is already finished");
+    const dur = opts.durability ?? this.durability;
+    return this.client._requestJson<QueryResult>(
+      "POST",
+      "/v1/query",
+      {
+        "x-tx-id": this.txId,
+        "x-db-read-preference": "primary",
+        ...(opts.database ? { "x-db-database": opts.database } : {}),
+        ...(dur ? { "x-db-durability": dur.toLowerCase() } : {}),
+      },
+      { sql, params, tx_id: this.txId },
+      false,
+    );
+  }
+
+  async savepoint(name: string): Promise<void> {
+    await this.query(`SAVEPOINT ${validateSavepointName(name)}`);
+  }
+
+  async releaseSavepoint(name: string): Promise<void> {
+    await this.query(`RELEASE SAVEPOINT ${validateSavepointName(name)}`);
+  }
+
+  async rollbackToSavepoint(name: string): Promise<void> {
+    await this.query(`ROLLBACK TO SAVEPOINT ${validateSavepointName(name)}`);
+  }
+
+  async commit(): Promise<number> {
+    if (this.finished) throw new Error("Transaction is already finished");
+    this.finished = true;
+    const resp = await this.client._requestJson<{ commit_lsn: number }>(
+      "POST",
+      "/v1/tx/commit",
+      {
+        "x-tx-id": this.txId,
+        "x-db-read-preference": "primary",
+        "idempotency-key": randomUuid(),
+        ...(this.durability ? { "x-db-durability": this.durability.toLowerCase() } : {}),
+      },
+      { tx_id: this.txId, ...(this.durability ? { durability: this.durability } : {}) },
+      true,
+    );
+    this.client.observeLsn(resp.commit_lsn);
+    return resp.commit_lsn;
+  }
+
+  async rollback(): Promise<void> {
+    if (this.finished) return;
+    this.finished = true;
+    await this.client._requestJson<{ rolled_back: boolean }>(
+      "POST",
+      "/v1/tx/rollback",
+      { "x-tx-id": this.txId, "x-db-read-preference": "primary" },
+      { tx_id: this.txId },
+      false,
+    );
+  }
+}
+
+export class SimpleDbClient {
+  private readonly baseUrl: string;
+  private readonly tenant: string;
+  private readonly database: string;
+  private readonly apiKey?: string;
+  private readonly adminToken?: string;
+  private readonly durability: Durability;
+  private readonly readPreference: ReadPreference;
+  private readonly maxRetries: number;
+  private readonly baseBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private _lastLsn = 0;
+
+  constructor(opts: SimpleDbClientOptions) {
+    this.baseUrl = opts.url.replace(/\/+$/, "");
+    this.tenant = opts.tenant ?? "default";
+    this.database = opts.database ?? "default";
+    this.apiKey = opts.apiKey;
+    this.adminToken = opts.adminToken;
+    this.durability = opts.durability ?? "sync";
+    this.readPreference = opts.readPreference ?? "auto";
+    this.maxRetries = opts.retry?.maxRetries ?? 3;
+    this.baseBackoffMs = opts.retry?.baseBackoffMs ?? 25;
+    this.maxBackoffMs = opts.retry?.maxBackoffMs ?? 1000;
+    this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+  }
+
+  get lastLsn(): number {
+    return this._lastLsn;
+  }
+
+  observeLsn(lsn: number): void {
+    if (Number.isFinite(lsn) && lsn > this._lastLsn) {
+      this._lastLsn = lsn;
+    }
+  }
+
+  newSession(): SimpleDbClient {
+    return new SimpleDbClient({
+      url: this.baseUrl,
+      tenant: this.tenant,
+      database: this.database,
+      apiKey: this.apiKey,
+      adminToken: this.adminToken,
+      durability: this.durability,
+      readPreference: this.readPreference,
+      retry: { maxRetries: this.maxRetries, baseBackoffMs: this.baseBackoffMs, maxBackoffMs: this.maxBackoffMs },
+      timeoutMs: this.timeoutMs,
+      fetch: this.fetchImpl,
+    });
+  }
+
+  forTenant(tenant: string, apiKey?: string): SimpleDbClient {
+    return new SimpleDbClient({
+      url: this.baseUrl,
+      tenant,
+      database: this.database,
+      apiKey,
+      adminToken: this.adminToken,
+      durability: this.durability,
+      readPreference: this.readPreference,
+      retry: { maxRetries: this.maxRetries, baseBackoffMs: this.baseBackoffMs, maxBackoffMs: this.maxBackoffMs },
+      timeoutMs: this.timeoutMs,
+      fetch: this.fetchImpl,
+    });
+  }
+
+  private buildHeaders(extra: Record<string, string> = {}, isAdmin = false): Record<string, string> {
+    if (isAdmin) {
+      return {
+        "content-type": "application/json",
+        ...(this.adminToken ? { authorization: `Bearer ${this.adminToken}` } : {}),
+        ...extra,
+      };
+    }
+    return {
+      "content-type": "application/json",
+      "x-db-tenant": this.tenant,
+      "x-db-database": this.database,
+      "x-db-durability": this.durability.toLowerCase(),
+      "x-db-read-preference": this.readPreference,
+      ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
+      ...extra,
+    };
+  }
+
+  private backoffDelayMs(attempt: number, retryAfterHeader: string | null): number {
+    if (retryAfterHeader) {
+      const secs = Number(retryAfterHeader);
+      if (Number.isFinite(secs) && secs > 0) return Math.min(secs * 1000, this.maxBackoffMs);
+    }
+    return Math.min(this.baseBackoffMs * 2 ** Math.min(attempt, 10), this.maxBackoffMs);
+  }
+
+  /** @internal */
+  async _requestJson<T>(
+    method: string,
+    path: string,
+    extraHeaders: Record<string, string>,
+    body: unknown,
+    allowRetry: boolean,
+    isAdmin = false,
+  ): Promise<T> {
+    const url = `${this.baseUrl}${path}`;
+    const headers = this.buildHeaders(extraHeaders, isAdmin);
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const maxAttempts = allowRetry ? this.maxRetries + 1 : 1;
+
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const resp = await this.fetchImpl(url, {
+          method,
+          headers,
+          body: payload,
+          signal: controller.signal,
+        });
+        const lsnHdr = resp.headers.get("x-db-lsn");
+        if (lsnHdr) this.observeLsn(Number(lsnHdr));
+
+        const text = await resp.text();
+        if (resp.ok) {
+          return (text ? JSON.parse(text) : {}) as T;
+        }
+        const err = parseServerError(resp.status, text);
+        if (allowRetry && attempt + 1 < maxAttempts && err.retryable) {
+          await sleep(this.backoffDelayMs(attempt, resp.headers.get("retry-after")));
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      } catch (err) {
+        if (err instanceof SimpleDbError) throw err;
+        if (allowRetry && attempt + 1 < maxAttempts) {
+          await sleep(this.backoffDelayMs(attempt, null));
+          lastErr = err;
+          continue;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw lastErr;
+  }
+
+  async query(sql: string, params: SqlParam[] = [], opts: QueryOptions = {}): Promise<QueryResult> {
+    const extra: Record<string, string> = {};
+    if (opts.database) extra["x-db-database"] = opts.database;
+    if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
+    if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
+    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
+    if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
+    const idem = opts.idempotencyKey ?? (looksLikeWrite(sql) ? randomUuid() : undefined);
+    if (idem) extra["idempotency-key"] = idem;
+
+    const res = await this._requestJson<QueryResult>("POST", "/v1/query", extra, { sql, params }, true);
+    this.observeLsn(res.lsn);
+    return res;
+  }
+
+  async queryBatch(queries: Statement[], opts: QueryOptions = {}): Promise<QueryBatchResult> {
+    const extra: Record<string, string> = {};
+    if (opts.database) extra["x-db-database"] = opts.database;
+    if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
+    if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
+    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
+    const hasWrite = queries.some((q) => looksLikeWrite(q.sql));
+    const res = await this._requestJson<QueryBatchResult>(
+      "POST",
+      "/v1/query/batch",
+      extra,
+      { queries: queries.map((q) => ({ sql: q.sql, params: q.params ?? [] })) },
+      !hasWrite,
+    );
+    this.observeLsn(res.lsn);
+    return res;
+  }
+
+  async txBatch(statements: Statement[], opts: TxOptions = {}): Promise<BatchTxResult> {
+    const extra: Record<string, string> = {
+      "x-db-read-preference": "primary",
+      "idempotency-key": randomUuid(),
+    };
+    if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
+    const res = await this._requestJson<BatchTxResult>(
+      "POST",
+      "/v1/tx/batch",
+      extra,
+      {
+        ...(opts.isolation ? { isolation: opts.isolation } : {}),
+        ...(opts.durability ? { durability: opts.durability } : {}),
+        statements: statements.map((s) => ({ sql: s.sql, params: s.params ?? [] })),
+      },
+      true,
+    );
+    this.observeLsn(res.commit_lsn);
+    return res;
+  }
+
+  async queryStream(
+    sql: string,
+    params: SqlParam[] = [],
+    opts: QueryOptions = {},
+  ): Promise<{ header: StreamHeader; rows: AsyncGenerator<unknown[], void, unknown> }> {
+    const extra: Record<string, string> = {};
+    if (opts.database) extra["x-db-database"] = opts.database;
+    if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
+    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
+    if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
+
+    const resp = await this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
+      method: "POST",
+      headers: this.buildHeaders(extra),
+      body: JSON.stringify({ sql, params }),
+    });
+    if (!resp.ok) {
+      throw parseServerError(resp.status, await resp.text());
+    }
+
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let headerLine: string | null = null;
+      let done = false;
+
+      while (headerLine === null) {
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line.length > 0) headerLine = line;
+          continue;
+        }
+        const chunk = await reader.read();
+        if (chunk.done) {
+          done = true;
+          buf += decoder.decode();
+          const trimmed = buf.trim();
+          buf = "";
+          if (trimmed.length > 0) headerLine = trimmed;
+          break;
+        }
+        buf += decoder.decode(chunk.value, { stream: true });
+      }
+      if (!headerLine) {
+        reader.releaseLock();
+        throw new Error("Empty NDJSON stream response");
+      }
+      const header = JSON.parse(headerLine) as StreamHeader;
+      this.observeLsn(header.lsn);
+
+      async function* streamGen(): AsyncGenerator<unknown[], void, unknown> {
+        try {
+          let isDone = done;
+          while (true) {
+            let nl = buf.indexOf("\n");
+            while (nl >= 0) {
+              const line = buf.slice(0, nl).trim();
+              buf = buf.slice(nl + 1);
+              if (line.length > 0) yield JSON.parse(line) as unknown[];
+              nl = buf.indexOf("\n");
+            }
+            if (isDone) break;
+            const chunk = await reader.read();
+            if (chunk.done) {
+              isDone = true;
+              buf += decoder.decode();
+              const rest = buf.trim();
+              buf = "";
+              if (rest.length > 0) yield JSON.parse(rest) as unknown[];
+              break;
+            }
+            buf += decoder.decode(chunk.value, { stream: true });
+          }
+        } finally {
+          reader.cancel().catch(() => {});
+        }
+      }
+      return { header, rows: streamGen() };
+    }
+
+    const text = await resp.text();
+    const lines = text.split("\n").filter((l) => l.trim().length > 0);
+    if (lines.length === 0) throw new Error("Empty NDJSON stream response");
+    const header = JSON.parse(lines[0]) as StreamHeader;
+    this.observeLsn(header.lsn);
+
+    async function* rowGen(): AsyncGenerator<unknown[], void, unknown> {
+      for (let i = 1; i < lines.length; i++) {
+        yield JSON.parse(lines[i]) as unknown[];
+      }
+    }
+    return { header, rows: rowGen() };
+  }
+
+  async beginTx(opts: TxOptions = {}): Promise<SimpleDbTransaction> {
+    const extra: Record<string, string> = { "x-db-read-preference": "primary" };
+    if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
+    const resp = await this._requestJson<{ tx_id: string; read_lsn: number; expires_in_secs: number }>(
+      "POST",
+      "/v1/tx/begin",
+      extra,
+      {
+        ...(opts.isolation ? { isolation: opts.isolation } : {}),
+        read_only: opts.readOnly ?? false,
+      },
+      true,
+    );
+    this.observeLsn(resp.read_lsn);
+    return new SimpleDbTransaction(this, resp.tx_id, resp.read_lsn, resp.expires_in_secs, opts.durability);
+  }
+
+  async withTransaction<T>(fn: (tx: SimpleDbTransaction) => Promise<T>, opts: TxOptions = {}): Promise<T> {
+    const maxAttempts = this.maxRetries + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const tx = await this.beginTx(opts);
+      try {
+        const result = await fn(tx);
+        await tx.commit();
+        return result;
+      } catch (err) {
+        await tx.rollback().catch(() => {});
+        if (err instanceof SimpleDbError && err.retryable && attempt + 1 < maxAttempts) {
+          await sleep(this.backoffDelayMs(attempt, null));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("Transaction retries exhausted");
+  }
+
+  // --- Health & Admin Helpers ---
+
+  async health(): Promise<Record<string, unknown>> {
+    return this._requestJson("GET", "/v1/health", {}, undefined, true, true);
+  }
+
+  async adminCreateTenant(slug: string, quota?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this._requestJson("POST", "/v1/admin/tenants", {}, { slug, ...(quota ? { quota } : {}) }, false, true);
+  }
+
+  async adminDiagnostics(kind: "slow-queries" | "locks" | "deadlocks" | "txns" | "audit"): Promise<Record<string, unknown>> {
+    return this._requestJson("GET", `/v1/admin/diagnostics/${kind}`, {}, undefined, true, true);
+  }
+
+  async adminKillTxn(txId: string): Promise<Record<string, unknown>> {
+    return this._requestJson("POST", `/v1/admin/diagnostics/txns/${encodeURIComponent(txId)}/kill`, {}, {}, false, true);
+  }
+}
+
+function parseServerError(status: number, raw: string): SimpleDbError {
+  try {
+    const parsed = JSON.parse(raw) as ErrorEnvelope;
+    if (parsed.error) {
+      return new SimpleDbError(
+        status,
+        parsed.error.code ?? 1105,
+        parsed.error.sql_state ?? "HY000",
+        parsed.error.message ?? raw,
+        Boolean(parsed.error.retryable),
+      );
+    }
+  } catch {
+    // non-JSON fallback
+  }
+  return new SimpleDbError(status, 1105, "HY000", raw || `HTTP ${status}`, status === 429 || status === 503);
+}
+
+export { createDrizzleProxy } from "./adapters/drizzle.ts";
+export type {
+  DrizzleBatchCallback,
+  DrizzleMethod,
+  DrizzleProxyResult,
+  DrizzleRemoteCallback,
+  DrizzleSimpleDbProxy,
+} from "./adapters/drizzle.ts";
+
+export { createPrismaAdapter, PrismaColumnType } from "./adapters/prisma.ts";
+export type {
+  PrismaColumnTypeValue,
+  PrismaDriverAdapter,
+  PrismaQuery,
+  PrismaResult,
+  PrismaResultSet,
+  PrismaTransaction,
+} from "./adapters/prisma.ts";

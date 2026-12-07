@@ -1,0 +1,83 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
+use hyper_util::service::TowerToHyperService;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use simpledb_common::config::{ClientTlsConfig, TlsConfig};
+use simpledb_common::{DbError, DbResult};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
+
+pub fn ensure_crypto_provider() { let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); }
+
+fn load_certs(label: &str, path: &str) -> DbResult<Vec<CertificateDer<'static>>> {
+    let certs: Vec<_> = CertificateDer::pem_file_iter(path)
+        .map_err(|e| DbError::Internal(format!("open {label} '{path}': {e}")))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| DbError::Internal(format!("parse {label} '{path}': {e}")))?;
+    if certs.is_empty() { return Err(DbError::Internal(format!("no certificates found in '{path}'"))); }
+    Ok(certs)
+}
+
+pub fn build_tls_acceptor(cfg: &TlsConfig) -> DbResult<TlsAcceptor> {
+    ensure_crypto_provider();
+    let cert_chain = load_certs("tls cert", &cfg.cert_path)?;
+    let key = PrivateKeyDer::from_pem_file(&cfg.key_path).map_err(|e| DbError::Internal(format!("parse tls private key '{}': {e}", cfg.key_path)))?;
+    let mut scfg = if let Some(ca_path) = &cfg.client_ca_path {
+        let mut roots = RootCertStore::empty();
+        for c in load_certs("tls client CA", ca_path)? { roots.add(c).map_err(|e| DbError::Internal(format!("add client CA cert: {e}")))?; }
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build().map_err(|e| DbError::Internal(format!("build mTLS client verifier: {e}")))?;
+        ServerConfig::builder().with_client_cert_verifier(verifier).with_single_cert(cert_chain, key).map_err(|e| DbError::Internal(format!("configure mTLS server cert: {e}")))?
+    } else {
+        ServerConfig::builder().with_no_client_auth().with_single_cert(cert_chain, key).map_err(|e| DbError::Internal(format!("configure TLS server cert: {e}")))?
+    };
+    scfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(scfg)))
+}
+
+pub fn build_http_client(client_tls: Option<&ClientTlsConfig>, pool_max_idle: usize, connect_timeout_secs: u64) -> DbResult<reqwest::Client> {
+    ensure_crypto_provider();
+    let mut b = reqwest::Client::builder().tcp_nodelay(true).no_gzip().no_zstd()
+        .pool_max_idle_per_host(pool_max_idle).connect_timeout(Duration::from_secs(connect_timeout_secs));
+    if let Some(ct) = client_tls {
+        let (ca, id) = ct.load_pem_parts()?;
+        if let Some(pem) = ca {
+            b = b.add_root_certificate(reqwest::Certificate::from_pem(&pem).map_err(|e| DbError::Internal(format!("parse client CA: {e}")))?);
+        }
+        if let Some((mut cert, key)) = id {
+            cert.push(b'\n'); cert.extend_from_slice(&key);
+            b = b.identity(reqwest::Identity::from_pem(&cert).map_err(|e| DbError::Internal(format!("parse mTLS client identity: {e}")))?);
+        }
+    }
+    b.build().map_err(|e| DbError::Internal(format!("build HTTP client: {e}")))
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() { if rx.changed().await.is_err() { break; } }
+}
+
+pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, mut shutdown_rx: watch::Receiver<bool>) {
+    let Some(acceptor) = tls else {
+        let _ = axum::serve(listener, router).with_graceful_shutdown(async move { wait_shutdown(&mut shutdown_rx).await }).await;
+        return;
+    };
+    loop {
+        let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
+        let (tcp, peer) = match accepted { Ok(p) => p, Err(e) => { tracing::warn!("TLS listener accept error: {e}"); continue; } };
+        let _ = tcp.set_nodelay(true);
+        let (acc, app) = (acceptor.clone(), router.clone());
+        tokio::spawn(async move {
+            let Ok(tls_stream) = acc.accept(tcp).await.inspect_err(|e| tracing::debug!("TLS handshake rejected from {peer}: {e}")) else { return; };
+            if let Err(e) = HyperAutoBuilder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app)).await {
+                tracing::debug!("TLS connection error from {peer}: {e}");
+            }
+        });
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "simpledb-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "simpledb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+simpledb-router.workspace = true
+simpledb-server.workspace = true
+simpledb-sql.workspace = true
+simpledb-storage.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+proptest.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

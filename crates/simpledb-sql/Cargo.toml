@@ -1,0 +1,27 @@
+[package]
+name = "simpledb-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+hex.workspace = true
+moka.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-catalog.workspace = true
+simpledb-common.workspace = true
+simpledb-storage.workspace = true
+simpledb-txn.workspace = true
+sqlparser.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

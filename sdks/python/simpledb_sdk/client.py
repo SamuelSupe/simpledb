@@ -1,0 +1,644 @@
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import socket
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypeVar
+
+T = TypeVar("T")
+
+
+class SimpleDbError(Exception):
+    """Structured error returned by SimpleDB HTTP endpoints."""
+
+    def __init__(
+        self,
+        http_status: int,
+        code: int,
+        sql_state: str,
+        message: str,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(
+            f"SimpleDB error (HTTP {http_status}, code={code}, sql_state={sql_state}): {message}"
+        )
+        self.http_status = http_status
+        self.code = code
+        self.sql_state = sql_state
+        self.message = message
+        self.retryable = retryable
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_retries: int = 3
+    base_backoff_secs: float = 0.025
+    max_backoff_secs: float = 1.0
+
+    def delay_for(self, attempt: int, retry_after: Optional[str] = None) -> float:
+        if retry_after:
+            try:
+                secs = float(retry_after)
+                if secs > 0:
+                    return min(secs, self.max_backoff_secs)
+            except ValueError:
+                pass
+        return min(self.base_backoff_secs * (2 ** min(attempt, 10)), self.max_backoff_secs)
+
+
+@dataclass(frozen=True)
+class Statement:
+    sql: str
+    params: Sequence[Any] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"sql": self.sql, "params": list(self.params)}
+
+
+@dataclass
+class QueryResult:
+    columns: List[Dict[str, Any]]
+    rows: List[List[Any]]
+    rows_affected: int
+    last_insert_id: Optional[int]
+    lsn: int
+    node_role: str
+    execution_ms: float
+    new_database: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "QueryResult":
+        return cls(
+            columns=data.get("columns", []),
+            rows=data.get("rows", []),
+            rows_affected=int(data.get("rows_affected", 0)),
+            last_insert_id=data.get("last_insert_id"),
+            lsn=int(data.get("lsn", 0)),
+            node_role=str(data.get("node_role", "primary")),
+            execution_ms=float(data.get("execution_ms", 0.0)),
+            new_database=data.get("new_database"),
+        )
+
+
+@dataclass
+class QueryBatchResult:
+    results: List[QueryResult]
+    lsn: int
+    node_role: str
+    duration_ms: float
+
+
+@dataclass
+class BatchTxResult:
+    results: List[QueryResult]
+    commit_lsn: int
+    duration_ms: float
+
+
+class QueryStream:
+    """Lazy iterable NDJSON stream returned by `/v1/query/stream`."""
+
+    def __init__(self, header: Dict[str, Any], rows: Iterator[List[Any]], closer: Optional[Callable[[], None]] = None) -> None:
+        self.header = header
+        self.columns: List[Dict[str, Any]] = header.get("columns", [])
+        self.lsn: int = int(header.get("lsn", 0))
+        self.node_role: str = str(header.get("node_role", "primary"))
+        self.rows_affected: int = int(header.get("rows_affected", 0))
+        self._rows = rows
+        self._closer = closer
+
+    def close(self) -> None:
+        if self._closer is not None:
+            fn = self._closer
+            self._closer = None
+            fn()
+
+    def __enter__(self) -> "QueryStream":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __iter__(self) -> Iterator[List[Any]]:
+        try:
+            for row in self._rows:
+                yield row
+        finally:
+            self.close()
+
+
+_SAVEPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def _looks_like_write(sql: str) -> bool:
+    trimmed = sql.lstrip()
+    parts = trimmed.split(None, 1)
+    first = parts[0].upper() if parts else ""
+    if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH"):
+        upper = trimmed.upper()
+        return "FOR UPDATE" in upper or "FOR SHARE" in upper or "LOCK IN SHARE MODE" in upper
+    return bool(first)
+
+
+def _parse_server_error(status: int, raw: bytes) -> SimpleDbError:
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(text)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict):
+            return SimpleDbError(
+                http_status=status,
+                code=int(err.get("code", 1105)),
+                sql_state=str(err.get("sql_state", "HY000")),
+                message=str(err.get("message", text)),
+                retryable=bool(err.get("retryable", False)),
+            )
+    except ValueError:
+        pass
+    return SimpleDbError(
+        http_status=status,
+        code=1105,
+        sql_state="HY000",
+        message=text or f"HTTP {status}",
+        retryable=status in (429, 503),
+    )
+
+
+class SimpleDbTransaction:
+    """Interactive transaction supporting `with client.transaction() as tx:` context manager."""
+
+    def __init__(
+        self,
+        client: "SimpleDbClient",
+        tx_id: str,
+        read_lsn: int,
+        expires_in_secs: int,
+        durability: Optional[str] = None,
+    ) -> None:
+        self._client = client
+        self.tx_id = tx_id
+        self.read_lsn = read_lsn
+        self.expires_in_secs = expires_in_secs
+        self._durability = durability
+        self._finished = False
+
+    def __enter__(self) -> "SimpleDbTransaction":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._finished:
+            return
+        if exc_type is None:
+            self.commit()
+        else:
+            try:
+                self.rollback()
+            except Exception:
+                pass
+
+    def query(self, sql: str, params: Optional[Sequence[Any]] = None) -> QueryResult:
+        if self._finished:
+            raise RuntimeError("Transaction is already finished")
+        extra: Dict[str, str] = {
+            "x-tx-id": self.tx_id,
+            "x-db-read-preference": "primary",
+        }
+        if self._durability:
+            extra["x-db-durability"] = self._durability.lower()
+        data = self._client._request_json(
+            "POST",
+            "/v1/query",
+            extra,
+            {"sql": sql, "params": list(params or []), "tx_id": self.tx_id},
+            allow_retry=False,
+        )
+        return QueryResult.from_dict(data)
+
+    def savepoint(self, name: str) -> None:
+        if not _SAVEPOINT_RE.match(name):
+            raise ValueError(f"Invalid savepoint identifier: {name!r}")
+        self.query(f"SAVEPOINT {name}")
+
+    def release_savepoint(self, name: str) -> None:
+        if not _SAVEPOINT_RE.match(name):
+            raise ValueError(f"Invalid savepoint identifier: {name!r}")
+        self.query(f"RELEASE SAVEPOINT {name}")
+
+    def rollback_to_savepoint(self, name: str) -> None:
+        if not _SAVEPOINT_RE.match(name):
+            raise ValueError(f"Invalid savepoint identifier: {name!r}")
+        self.query(f"ROLLBACK TO SAVEPOINT {name}")
+
+    def commit(self) -> int:
+        if self._finished:
+            raise RuntimeError("Transaction is already finished")
+        self._finished = True
+        extra: Dict[str, str] = {
+            "x-tx-id": self.tx_id,
+            "x-db-read-preference": "primary",
+            "idempotency-key": str(uuid.uuid4()),
+        }
+        body: Dict[str, Any] = {"tx_id": self.tx_id}
+        if self._durability:
+            extra["x-db-durability"] = self._durability.lower()
+            body["durability"] = self._durability
+        data = self._client._request_json("POST", "/v1/tx/commit", extra, body, allow_retry=True)
+        commit_lsn = int(data["commit_lsn"])
+        self._client.observe_lsn(commit_lsn)
+        return commit_lsn
+
+    def rollback(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._client._request_json(
+            "POST",
+            "/v1/tx/rollback",
+            {"x-tx-id": self.tx_id, "x-db-read-preference": "primary"},
+            {"tx_id": self.tx_id},
+            allow_retry=False,
+        )
+
+
+class SimpleDbClient:
+    """Zero-dependency Python HTTP client for SimpleDB with causal RYW, auto-idempotency, and TLS/mTLS."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        tenant: str = "default",
+        database: str = "default",
+        api_key: Optional[str] = None,
+        admin_token: Optional[str] = None,
+        durability: str = "sync",
+        read_preference: str = "auto",
+        retry: Optional[RetryPolicy] = None,
+        timeout_secs: float = 30.0,
+        tls_ca_file: Optional[str] = None,
+        tls_client_cert: Optional[str] = None,
+        tls_client_key: Optional[str] = None,
+    ) -> None:
+        self.base_url = url.rstrip("/")
+        self.tenant = tenant
+        self.database = database
+        self.api_key = api_key
+        self.admin_token = admin_token
+        self.durability = durability
+        self.read_preference = read_preference
+        self.retry = retry or RetryPolicy()
+        self.timeout_secs = timeout_secs
+        self._tls_ca_file = tls_ca_file
+        self._tls_client_cert = tls_client_cert
+        self._tls_client_key = tls_client_key
+        self._ssl_ctx: Optional[ssl.SSLContext] = self._build_ssl_context()
+        self._last_lsn = 0
+
+    def _build_ssl_context(self) -> Optional[ssl.SSLContext]:
+        if not (self._tls_ca_file or self._tls_client_cert or self.base_url.startswith("https://")):
+            return None
+        ctx = ssl.create_default_context(cafile=self._tls_ca_file)
+        if self._tls_client_cert:
+            ctx.load_cert_chain(certfile=self._tls_client_cert, keyfile=self._tls_client_key)
+        return ctx
+
+    @property
+    def last_lsn(self) -> int:
+        return self._last_lsn
+
+    def observe_lsn(self, lsn: int) -> None:
+        if lsn > self._last_lsn:
+            self._last_lsn = lsn
+
+    def new_session(self) -> "SimpleDbClient":
+        return SimpleDbClient(
+            self.base_url,
+            tenant=self.tenant,
+            database=self.database,
+            api_key=self.api_key,
+            admin_token=self.admin_token,
+            durability=self.durability,
+            read_preference=self.read_preference,
+            retry=self.retry,
+            timeout_secs=self.timeout_secs,
+            tls_ca_file=self._tls_ca_file,
+            tls_client_cert=self._tls_client_cert,
+            tls_client_key=self._tls_client_key,
+        )
+
+    def for_tenant(self, tenant: str, api_key: Optional[str] = None) -> "SimpleDbClient":
+        return SimpleDbClient(
+            self.base_url,
+            tenant=tenant,
+            database=self.database,
+            api_key=api_key,
+            admin_token=self.admin_token,
+            durability=self.durability,
+            read_preference=self.read_preference,
+            retry=self.retry,
+            timeout_secs=self.timeout_secs,
+            tls_ca_file=self._tls_ca_file,
+            tls_client_cert=self._tls_client_cert,
+            tls_client_key=self._tls_client_key,
+        )
+
+    def _build_headers(
+        self, extra: Optional[Dict[str, str]] = None, *, is_admin: bool = False
+    ) -> Dict[str, str]:
+        if is_admin:
+            hdrs: Dict[str, str] = {"Content-Type": "application/json"}
+            if self.admin_token:
+                hdrs["Authorization"] = f"Bearer {self.admin_token}"
+        else:
+            hdrs = {
+                "Content-Type": "application/json",
+                "x-db-tenant": self.tenant,
+                "x-db-database": self.database,
+                "x-db-durability": self.durability.lower(),
+                "x-db-read-preference": self.read_preference,
+            }
+            if self.api_key:
+                hdrs["Authorization"] = f"Bearer {self.api_key}"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        extra_headers: Optional[Dict[str, str]],
+        body: Any,
+        *,
+        allow_retry: bool,
+        is_admin: bool = False,
+    ) -> bytes:
+        url = f"{self.base_url}{path}"
+        headers = self._build_headers(extra_headers, is_admin=is_admin)
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        max_attempts = (self.retry.max_retries + 1) if allow_retry else 1
+        last_err: Optional[Exception] = None
+
+        for attempt in range(max_attempts):
+            req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx) as resp:
+                    lsn_hdr = resp.headers.get("x-db-lsn")
+                    if lsn_hdr and lsn_hdr.isdigit():
+                        self.observe_lsn(int(lsn_hdr))
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                err = _parse_server_error(exc.code, raw)
+                if allow_retry and attempt + 1 < max_attempts and err.retryable:
+                    time.sleep(self.retry.delay_for(attempt, exc.headers.get("retry-after")))
+                    last_err = err
+                    continue
+                raise err from None
+            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException) as exc:
+                if allow_retry and attempt + 1 < max_attempts:
+                    time.sleep(self.retry.delay_for(attempt))
+                    last_err = exc
+                    continue
+                raise
+
+        assert last_err is not None
+        raise last_err
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        extra_headers: Optional[Dict[str, str]],
+        body: Any,
+        *,
+        allow_retry: bool,
+        is_admin: bool = False,
+    ) -> Any:
+        raw = self._request_raw(
+            method, path, extra_headers, body, allow_retry=allow_retry, is_admin=is_admin
+        )
+        return json.loads(raw.decode("utf-8")) if raw else {}
+
+    def query(
+        self,
+        sql: str,
+        params: Optional[Sequence[Any]] = None,
+        *,
+        database: Optional[str] = None,
+        durability: Optional[str] = None,
+        read_preference: Optional[str] = None,
+        min_lsn: Optional[int] = None,
+        as_of_lsn: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> QueryResult:
+        extra: Dict[str, str] = {}
+        if database:
+            extra["x-db-database"] = database
+        if durability:
+            extra["x-db-durability"] = durability.lower()
+        if read_preference:
+            extra["x-db-read-preference"] = read_preference
+        eff_min_lsn = min_lsn if min_lsn is not None else (self._last_lsn if self._last_lsn > 0 else None)
+        if eff_min_lsn is not None:
+            extra["x-db-min-lsn"] = str(eff_min_lsn)
+        if as_of_lsn is not None:
+            extra["x-db-as-of-lsn"] = str(as_of_lsn)
+        idem = idempotency_key or (str(uuid.uuid4()) if _looks_like_write(sql) else None)
+        if idem:
+            extra["idempotency-key"] = idem
+
+        data = self._request_json(
+            "POST",
+            "/v1/query",
+            extra,
+            {"sql": sql, "params": list(params or [])},
+            allow_retry=True,
+        )
+        res = QueryResult.from_dict(data)
+        self.observe_lsn(res.lsn)
+        return res
+
+    def query_batch(self, queries: Sequence[Statement]) -> QueryBatchResult:
+        extra: Dict[str, str] = {}
+        if self._last_lsn > 0:
+            extra["x-db-min-lsn"] = str(self._last_lsn)
+        has_write = any(_looks_like_write(q.sql) for q in queries)
+        data = self._request_json(
+            "POST",
+            "/v1/query/batch",
+            extra,
+            {"queries": [q.to_dict() for q in queries]},
+            allow_retry=not has_write,
+        )
+        lsn = int(data.get("lsn", 0))
+        self.observe_lsn(lsn)
+        return QueryBatchResult(
+            results=[QueryResult.from_dict(r) for r in data.get("results", [])],
+            lsn=lsn,
+            node_role=str(data.get("node_role", "primary")),
+            duration_ms=float(data.get("duration_ms", 0.0)),
+        )
+
+    def tx_batch(
+        self,
+        statements: Sequence[Statement],
+        *,
+        isolation: Optional[str] = None,
+        durability: Optional[str] = None,
+    ) -> BatchTxResult:
+        extra: Dict[str, str] = {
+            "x-db-read-preference": "primary",
+            "idempotency-key": str(uuid.uuid4()),
+        }
+        body: Dict[str, Any] = {"statements": [s.to_dict() for s in statements]}
+        if isolation:
+            body["isolation"] = isolation
+        if durability:
+            extra["x-db-durability"] = durability.lower()
+            body["durability"] = durability
+        data = self._request_json("POST", "/v1/tx/batch", extra, body, allow_retry=True)
+        commit_lsn = int(data["commit_lsn"])
+        self.observe_lsn(commit_lsn)
+        return BatchTxResult(
+            results=[QueryResult.from_dict(r) for r in data.get("results", [])],
+            commit_lsn=commit_lsn,
+            duration_ms=float(data.get("duration_ms", 0.0)),
+        )
+
+    def query_stream(
+        self,
+        sql: str,
+        params: Optional[Sequence[Any]] = None,
+        *,
+        database: Optional[str] = None,
+        read_preference: Optional[str] = None,
+        as_of_lsn: Optional[int] = None,
+    ) -> QueryStream:
+        extra: Dict[str, str] = {}
+        if database:
+            extra["x-db-database"] = database
+        if read_preference:
+            extra["x-db-read-preference"] = read_preference
+        if self._last_lsn > 0:
+            extra["x-db-min-lsn"] = str(self._last_lsn)
+        if as_of_lsn is not None:
+            extra["x-db-as-of-lsn"] = str(as_of_lsn)
+
+        url = f"{self.base_url}/v1/query/stream"
+        headers = self._build_headers(extra)
+        payload = json.dumps({"sql": sql, "params": list(params or [])}).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            raise _parse_server_error(exc.code, raw) from None
+
+        header_line = ""
+        try:
+            for raw_line in resp:
+                decoded = raw_line.decode("utf-8").strip()
+                if decoded:
+                    header_line = decoded
+                    break
+            if not header_line:
+                resp.close()
+                raise RuntimeError("Empty NDJSON stream response")
+            header = json.loads(header_line)
+            self.observe_lsn(int(header.get("lsn", 0)))
+        except Exception:
+            resp.close()
+            raise
+
+        def _row_iter() -> Iterator[List[Any]]:
+            for raw_line in resp:
+                decoded = raw_line.decode("utf-8").strip()
+                if decoded:
+                    yield json.loads(decoded)
+
+        return QueryStream(header, _row_iter(), closer=resp.close)
+
+    def begin_tx(
+        self,
+        *,
+        isolation: Optional[str] = None,
+        read_only: bool = False,
+        durability: Optional[str] = None,
+    ) -> SimpleDbTransaction:
+        extra: Dict[str, str] = {"x-db-read-preference": "primary"}
+        if durability:
+            extra["x-db-durability"] = durability.lower()
+        body: Dict[str, Any] = {"read_only": read_only}
+        if isolation:
+            body["isolation"] = isolation
+        data = self._request_json("POST", "/v1/tx/begin", extra, body, allow_retry=True)
+        read_lsn = int(data["read_lsn"])
+        self.observe_lsn(read_lsn)
+        return SimpleDbTransaction(
+            self,
+            tx_id=str(data["tx_id"]),
+            read_lsn=read_lsn,
+            expires_in_secs=int(data.get("expires_in_secs", 30)),
+            durability=durability,
+        )
+
+    def transaction(
+        self,
+        *,
+        isolation: Optional[str] = None,
+        read_only: bool = False,
+        durability: Optional[str] = None,
+    ) -> SimpleDbTransaction:
+        return self.begin_tx(isolation=isolation, read_only=read_only, durability=durability)
+
+    def run_transaction(
+        self,
+        fn: Callable[[SimpleDbTransaction], T],
+        *,
+        isolation: Optional[str] = None,
+        durability: Optional[str] = None,
+    ) -> T:
+        max_attempts = self.retry.max_retries + 1
+        for attempt in range(max_attempts):
+            try:
+                with self.transaction(isolation=isolation, durability=durability) as tx:
+                    return fn(tx)
+            except SimpleDbError as err:
+                if err.retryable and attempt + 1 < max_attempts:
+                    time.sleep(self.retry.delay_for(attempt))
+                    continue
+                raise
+        raise RuntimeError("Transaction retries exhausted")
+
+    # --- Health & Admin Helpers ---
+
+    def health(self) -> Dict[str, Any]:
+        return self._request_json("GET", "/v1/health", None, None, allow_retry=True, is_admin=True)
+
+    def admin_create_tenant(
+        self, slug: str, quota: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"slug": slug}
+        if quota is not None:
+            body["quota"] = quota
+        return self._request_json("POST", "/v1/admin/tenants", None, body, allow_retry=False, is_admin=True)
+
+    def admin_diagnostics(self, kind: str) -> Dict[str, Any]:
+        return self._request_json(
+            "GET", f"/v1/admin/diagnostics/{kind}", None, None, allow_retry=True, is_admin=True
+        )
+
+    def admin_kill_txn(self, tx_id: str) -> Dict[str, Any]:
+        encoded = urllib.parse.quote(tx_id, safe="")
+        return self._request_json(
+            "POST", f"/v1/admin/diagnostics/txns/{encoded}/kill", None, {}, allow_retry=False, is_admin=True
+        )

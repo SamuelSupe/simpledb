@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/simpledb-common",
+    "crates/simpledb-storage",
+    "crates/simpledb-txn",
+    "crates/simpledb-catalog",
+    "crates/simpledb-sql",
+    "crates/simpledb-server",
+    "crates/simpledb-router",
+    "crates/simpledb-bin",
+    "crates/simpledb-cli",
+    "crates/simpledb-sdk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+simpledb-common = { path = "crates/simpledb-common" }
+simpledb-storage = { path = "crates/simpledb-storage" }
+simpledb-txn = { path = "crates/simpledb-txn" }
+simpledb-catalog = { path = "crates/simpledb-catalog" }
+simpledb-sql = { path = "crates/simpledb-sql" }
+simpledb-server = { path = "crates/simpledb-server" }
+simpledb-router = { path = "crates/simpledb-router" }
+simpledb-cli = { path = "crates/simpledb-cli" }
+simpledb-sdk = { path = "crates/simpledb-sdk" }
+
+# Async runtime & networking
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "service", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "decompression-gzip", "decompression-zstd", "trace", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "zstd", "rustls-tls"] }
+
+# Object storage & caching
+opendal = { version = "0.59", features = ["services-s3", "services-fs", "services-memory"] }
+etcd-client = { version = "0.21", features = ["tls-aws-lc"] }
+moka = { version = "0.12", features = ["future", "sync"] }
+bytes = { version = "1", features = ["serde"] }
+lz4_flex = "0.11"
+crc32fast = "1"
+
+# Concurrency & utilities
+crossbeam-skiplist = "0.1"
+dashmap = "6"
+parking_lot = "0.12"
+ulid = { version = "1", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+
+# SQL & serialization
+sqlparser = { version = "0.64", features = ["visitor"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "1"
+rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# CLI & observability
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+
+# Testing
+tempfile = "3"
+rand = "0.9"
+proptest = "1"

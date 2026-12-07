@@ -1,0 +1,173 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SimpleDB HTTP/2 SQL API",
+    "version": "1.0.0",
+    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with S3-backed MVCC storage, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
+  },
+  "servers": [
+    { "url": "/", "description": "Current SimpleDB Server or Router" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write or read_only)" },
+      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster / Router administrator token" }
+    },
+    "parameters": {
+      "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
+      "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
+      "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
+      "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
+      "ReadPreferenceHeader": { "name": "X-DB-Read-Preference", "in": "header", "required": false, "schema": { "type": "string", "enum": ["auto", "primary", "replica", "replica_prefer"] } },
+      "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
+      "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
+      "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
+      "TraceparentHeader": { "name": "traceparent", "in": "header", "required": false, "schema": { "type": "string" }, "description": "W3C Trace Context header" }
+    },
+    "schemas": {
+      "QueryRequest": {
+        "type": "object",
+        "required": ["sql"],
+        "properties": {
+          "sql": { "type": "string" },
+          "params": { "type": "array", "items": {} },
+          "database": { "type": "string" },
+          "tx_id": { "type": "string" },
+          "durability": { "type": "string", "enum": ["sync", "async"] },
+          "min_lsn": { "type": "integer" },
+          "as_of_lsn": { "type": "integer" }
+        }
+      },
+      "QueryResponse": {
+        "type": "object",
+        "properties": {
+          "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "data_type": { "type": "string" } } } },
+          "rows": { "type": "array", "items": { "type": "array", "items": {} } },
+          "rows_affected": { "type": "integer" },
+          "last_insert_id": { "type": ["integer", "null"] },
+          "lsn": { "type": "integer" },
+          "node_role": { "type": "string", "enum": ["primary", "replica", "router"] },
+          "execution_time_ms": { "type": "number" }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "integer" },
+              "sql_state": { "type": "string" },
+              "message": { "type": "string" },
+              "retryable": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/v1/query": {
+      "post": {
+        "tags": ["Data Plane"],
+        "summary": "Execute a single SQL statement (DQL, DML, DDL, SAVEPOINT, EXPLAIN)",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryRequest" } } } },
+        "responses": {
+          "200": { "description": "Query succeeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryResponse" } } } },
+          "400": { "description": "SQL / constraint error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "409": { "description": "Deadlock / serialization conflict (retryable)" },
+          "503": { "description": "Read-only / LSN lag / migrating (retryable)" }
+        }
+      }
+    },
+    "/v1/query/batch": {
+      "post": {
+        "tags": ["Data Plane"],
+        "summary": "Execute multiple SQL statements in a single HTTP pipelined round-trip",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Batch results" } }
+      }
+    },
+    "/v1/query/stream": {
+      "post": {
+        "tags": ["Data Plane"],
+        "summary": "Stream query result rows as NDJSON chunks",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "application/x-ndjson stream" } }
+      }
+    },
+    "/v1/tx/begin": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Begin an interactive MVCC transaction (repeatable_read | read_committed | strict_snapshot)",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Transaction token and snapshot LSN" } }
+      }
+    },
+    "/v1/tx/commit": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Commit an interactive transaction",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Commit LSN" } }
+      }
+    },
+    "/v1/tx/rollback": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Rollback an interactive transaction",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Rolled back" } }
+      }
+    },
+    "/v1/tx/batch": {
+      "post": {
+        "tags": ["Transactions"],
+        "summary": "Execute an atomic multi-statement transaction in 1 HTTP RTT",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Atomic batch results and commit LSN" } }
+      }
+    },
+    "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
+    "/v1/ready": { "get": { "tags": ["Observability"], "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
+    "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Prometheus text metrics endpoint", "responses": { "200": { "description": "Prometheus exposition format" } } } },
+    "/v1/openapi.json": { "get": { "tags": ["Observability"], "summary": "OpenAPI 3.1.0 machine-readable specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },
+    "/v1/docs": { "get": { "tags": ["Observability"], "summary": "Interactive API documentation explorer", "responses": { "200": { "description": "HTML documentation" } } } },
+    "/v1/admin/tenants": {
+      "get": { "tags": ["Admin"], "summary": "List all tenants", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant list" } } },
+      "post": { "tags": ["Admin"], "summary": "Create a new tenant and issue initial API key", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Created tenant" } } }
+    },
+    "/v1/admin/tenants/{slug}": {
+      "get": { "tags": ["Admin"], "summary": "Get tenant metadata & storage usage", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant detail" } } },
+      "patch": { "tags": ["Admin"], "summary": "Update tenant status or quotas", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated" } } },
+      "delete": { "tags": ["Admin"], "summary": "Soft-delete and reclaim tenant data", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deleted" } } }
+    },
+    "/v1/admin/tenants/{slug}/keys": {
+      "post": { "tags": ["Admin"], "summary": "Issue a new read_write or read_only API key", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Issued key" } } }
+    },
+    "/v1/admin/tenants/{slug}/keys/{key_id}": {
+      "delete": { "tags": ["Admin"], "summary": "Revoke a tenant API key", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Revoked" } } }
+    },
+    "/v1/admin/compact": { "post": { "tags": ["Admin"], "summary": "Trigger manual LSM compaction", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Compacted" } } } },
+    "/v1/admin/diagnostics/slow-queries": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent slow queries", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Slow query ring buffer" } } } },
+    "/v1/admin/diagnostics/config": { "patch": { "tags": ["Diagnostics"], "summary": "Update slow query threshold dynamically", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated config" } } } },
+    "/v1/admin/diagnostics/locks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect active locks and wait-for graph", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Lock table snapshot" } } } },
+    "/v1/admin/diagnostics/deadlocks": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent deadlock cycles", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deadlock history" } } } },
+    "/v1/admin/diagnostics/txns": { "get": { "tags": ["Diagnostics"], "summary": "List active interactive transactions", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Active txns" } } } },
+    "/v1/admin/diagnostics/txns/{tx_id}/kill": { "post": { "tags": ["Diagnostics"], "summary": "Abort an active transaction and wake lock waiters", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Killed" } } } },
+    "/v1/admin/diagnostics/audit": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent structured audit events", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Audit events" } } } },
+    "/v1/admin/jobs/indexes": { "get": { "tags": ["Online DDL"], "summary": "List online CREATE INDEX backfill jobs", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Index jobs" } } } },
+    "/v1/admin/pitr/clone": { "post": { "tags": ["PITR & Migration"], "summary": "Online point-in-time clone of a tenant at an exact historical LSN", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cloned tenant" } } } },
+    "/v1/admin/migrations": { "post": { "tags": ["PITR & Migration"], "summary": "Start a tombstone-safe live multi-cell tenant migration", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job status" } } } },
+    "/v1/admin/migrations/{job_id}": { "get": { "tags": ["PITR & Migration"], "summary": "Get migration job status", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job detail" } } } },
+    "/v1/router/topology": { "get": { "tags": ["Router Control Plane"], "summary": "Inspect live cell topology and tenant bindings", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Router topology" } } } },
+    "/v1/router/cells": { "post": { "tags": ["Router Control Plane"], "summary": "Register or update a cell (primary + replicas) without restart", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cell registered" } } } },
+    "/v1/router/cells/{cell}/primary": { "put": { "tags": ["Router Control Plane"], "summary": "Atomically switch a cell's primary endpoint", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Primary updated" } } } },
+    "/v1/router/cells/{cell}/replicas": {
+      "post": { "tags": ["Router Control Plane"], "summary": "Hot-add a read replica to a cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Replica added" } } },
+      "delete": { "tags": ["Router Control Plane"], "summary": "Drain and remove a read replica from a cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Replica removed" } } }
+    },
+    "/v1/router/tenants/{slug}/cell": { "put": { "tags": ["Router Control Plane"], "summary": "Atomically bind a tenant to a target cell", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant bound" } } } }
+  }
+}

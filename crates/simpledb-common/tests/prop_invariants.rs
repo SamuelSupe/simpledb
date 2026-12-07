@@ -1,0 +1,221 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use bytes::{Bytes, BytesMut};
+use proptest::prelude::*;
+use rust_decimal::Decimal;
+use simpledb_common::codec::{
+    InternalKey, cmp_internal_key, cmp_internal_key_parts, decode_datum_memcomparable,
+    decode_decimal_memcomparable, decode_row_cells, encode_bytes_ascending,
+    encode_canonical_json_val, encode_datum_memcomparable, encode_row_key, extract_tenant_id,
+    skip_bytes_ascending, skip_canonical_json_val, tenant_key_bounds_stack, tenant_key_end,
+    tenant_key_prefix,
+};
+use simpledb_common::json_schema::{CompiledSchema, regex_matches};
+use simpledb_common::jsonb::{CanonicalJsonVal, JsonPath, Jsonb};
+use simpledb_common::Datum;
+
+fn hash_of<T: Hash>(v: &T) -> u64 { let mut h = DefaultHasher::new(); v.hash(&mut h); h.finish() }
+
+fn arb_datum() -> impl Strategy<Value = Datum> {
+    prop_oneof![
+        Just(Datum::Null),
+        any::<bool>().prop_map(Datum::Bool),
+        prop_oneof![any::<i64>(), Just(0), Just(100), Just(1i64 << 53), Just((1i64 << 53) + 1), Just(i64::MIN), Just(i64::MAX)].prop_map(Datum::Int64),
+        prop_oneof![any::<f64>(), Just(0.0), Just(-0.0), Just(100.0), Just(f64::NAN), Just(f64::INFINITY), Just(f64::NEG_INFINITY)].prop_map(Datum::Float64),
+        (-1_000_000i64..1_000_000, 0u32..=4).prop_map(|(m, s)| Datum::Decimal(Decimal::new(m, s))),
+        ".{0,16}".prop_map(Datum::String),
+        prop::collection::vec(any::<u8>(), 0..16).prop_map(|v| Datum::Bytes(Bytes::from(v))),
+        (-10_000i32..10_000).prop_map(Datum::Date),
+        (-1_000_000_000i64..1_000_000_000).prop_map(Datum::Timestamp),
+        prop_oneof![Just("null"), Just("100"), Just("100.0"), Just(r#"{"a":1}"#), Just("[1,2]")].prop_map(|s| Datum::Jsonb(Jsonb::from_json_str(s).unwrap())),
+    ]
+}
+
+fn arb_canonical_json_val() -> impl Strategy<Value = CanonicalJsonVal> {
+    prop_oneof![
+        Just(CanonicalJsonVal::Null),
+        any::<bool>().prop_map(CanonicalJsonVal::Bool),
+        prop_oneof![any::<i64>(), Just(1i64 << 53), Just((1i64 << 53) + 1)].prop_map(CanonicalJsonVal::from_i64),
+        any::<f64>().prop_filter("finite", |f| f.is_finite()).prop_map(CanonicalJsonVal::number),
+        ".{0,16}".prop_map(CanonicalJsonVal::String),
+    ]
+}
+
+fn arb_json_val() -> impl Strategy<Value = serde_json::Value> {
+    let leaf = prop_oneof![
+        Just(serde_json::Value::Null),
+        any::<bool>().prop_map(serde_json::Value::Bool),
+        (-100_000i64..100_000).prop_map(serde_json::Value::from),
+        "[a-zA-Z0-9_\\.\\[\\]\\\"\\\\*]{0,8}".prop_map(serde_json::Value::String),
+    ];
+    leaf.prop_recursive(3, 24, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(serde_json::Value::Array),
+            prop::collection::btree_map("[a-z0-9_\\.\\[\\]\\\"\\\\*]{1,6}", inner, 0..4)
+                .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+        ]
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    // Bug #5 & C-1.4: Datum Ord/Eq/Hash reflexivity, antisymmetry, transitivity, hash consistency, 2^53 precision.
+    #[test]
+    fn prop_datum_ord_eq_hash_laws(a in arb_datum(), b in arb_datum(), c in arb_datum()) {
+        prop_assert_eq!(a.cmp(&a), std::cmp::Ordering::Equal);
+        prop_assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+        if a == b { prop_assert_eq!(hash_of(&a), hash_of(&b)); }
+        if a <= b && b <= c { prop_assert!(a <= c); }
+        prop_assert_eq!(Datum::Int64(100), Datum::Float64(100.0));
+        prop_assert_eq!(hash_of(&Datum::Int64(100)), hash_of(&Datum::Float64(100.0)));
+        prop_assert_eq!(Datum::Float64(-0.0), Datum::Float64(0.0));
+        prop_assert!(Datum::Int64(1i64 << 53) < Datum::Int64((1i64 << 53) + 1));
+    }
+
+    // C-1.1: Prefix-collision-free MVCC InternalKey ordering `(user_key ASC, ts DESC)`.
+    #[test]
+    fn prop_mvcc_internal_key_prefix_free(
+        base in prop::collection::vec(any::<u8>(), 0..8),
+        ext in prop::collection::vec(any::<u8>(), 0..8),
+        ta in any::<u64>(), tb in any::<u64>(),
+    ) {
+        let mut kb = base.clone(); kb.extend_from_slice(&ext);
+        let (ia, ib) = (InternalKey::new(&base, ta), InternalKey::new(&kb, tb));
+        prop_assert_eq!(ia.cmp(&ib), base.cmp(&kb).then_with(|| tb.cmp(&ta)));
+    }
+
+    // C-1.2: Tenant key bounds strictly isolate all tenants including u64::MAX.
+    #[test]
+    fn prop_tenant_key_isolation_and_u64_max(t1 in prop_oneof![any::<u64>(), Just(0), Just(1), Just(u64::MAX - 1), Just(u64::MAX)], t2 in any::<u64>(), pk in any::<i64>()) {
+        let rk = encode_row_key(t1, 7, &[Datum::Int64(pk)]);
+        prop_assert!(rk >= tenant_key_prefix(t1) && rk < tenant_key_end(t1));
+        prop_assert_eq!(extract_tenant_id(&rk), Some(t1));
+        if t1 < t2 { prop_assert!(tenant_key_end(t1) <= tenant_key_prefix(t2)); }
+    }
+
+    // C-1.3 & C-1.6: Memcomparable lossless roundtrip (Bytes vs String distinct!) + fuzz bounds safety.
+    #[test]
+    fn prop_memcomparable_roundtrip_and_fuzz_safety(
+        raw in prop::collection::vec(any::<u8>(), 0..48),
+        s in ".{0,24}",
+        i in any::<i64>(),
+        m in -1_000_000_000i64..1_000_000_000,
+        sc in 0u32..=6,
+    ) {
+        for d in [Datum::Int64(i), Datum::String(s), Datum::Bytes(Bytes::from(raw.clone())), Datum::Decimal(Decimal::new(m, sc))] {
+            let mut b = BytesMut::new();
+            encode_datum_memcomparable(&d, &mut b);
+            let (dec, rem) = decode_datum_memcomparable(&b).unwrap();
+            prop_assert!(rem.is_empty());
+            prop_assert_eq!(std::mem::discriminant(&d), std::mem::discriminant(&dec));
+            prop_assert_eq!(d, dec);
+        }
+        let _ = decode_datum_memcomparable(&raw);
+        let _ = decode_decimal_memcomparable(&raw);
+        let _ = decode_row_cells(&raw);
+    }
+
+    // C-1.5: Lossless CanonicalJsonVal ordering matches byte order & skip_canonical_json_val is exact.
+    #[test]
+    fn prop_canonical_json_val_order_and_skip(a in arb_canonical_json_val(), b in arb_canonical_json_val(), suffix in prop::collection::vec(any::<u8>(), 0..8)) {
+        let (mut ba, mut bb) = (BytesMut::new(), BytesMut::new());
+        encode_canonical_json_val(&a, &mut ba);
+        encode_canonical_json_val(&b, &mut bb);
+        prop_assert_eq!(a.cmp(&b), ba.as_ref().cmp(bb.as_ref()));
+        ba.extend_from_slice(&suffix);
+        prop_assert_eq!(skip_canonical_json_val(&ba).unwrap(), suffix.as_slice());
+    }
+
+    // Bug #9 & C-2.1: Arbitrary bytes to Jsonb::from_bytes never panic on validation or subsequent reads.
+    #[test]
+    fn prop_jsonb_fuzz_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..128), path_str in ".{0,32}") {
+        let _ = JsonPath::parse(&path_str);
+        if let Ok(jb) = Jsonb::from_bytes(Bytes::from(bytes)) {
+            let r = jb.as_ref();
+            let _ = r.to_json_string();
+            let _ = r.json_depth();
+            let _ = r.json_length();
+            let _ = r.to_serde_value();
+            let _ = jb.extract_leaves(8, &[]);
+        }
+    }
+
+    // Bug #9, C-2.2 & C-2.3: Binary JSON_SET/REMOVE matches serde_json oracle & structural diff_leaves == full set diff!
+    #[test]
+    fn prop_jsonb_modify_oracle_and_diff_leaves(
+        mut obj in prop::collection::btree_map("[a-z0-9_\\.\\[\\]\\\"\\\\*]{1,6}", arb_json_val(), 0..5),
+        key in "[a-z0-9_\\.\\[\\]\\\"\\\\*]{1,6}",
+        new_val in arb_json_val(),
+    ) {
+        let old_sv = serde_json::Value::Object(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        let old_jb = Jsonb::from_serde_value(&old_sv);
+        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+        let path = JsonPath::parse(&format!(r#"$."{escaped}""#)).unwrap();
+
+        let new_jb = old_jb.json_set(&path, &Jsonb::from_serde_value(&new_val)).unwrap();
+        obj.insert(key.clone(), new_val);
+        let exp_sv = serde_json::Value::Object(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        prop_assert_eq!(new_jb.as_ref().to_serde_value(), exp_sv);
+
+        let (rem, add) = Jsonb::diff_leaves(&old_jb, &new_jb, 8, &[]);
+        let (old_l, new_l) = (old_jb.extract_leaves(8, &[]), new_jb.extract_leaves(8, &[]));
+        prop_assert_eq!(rem, old_l.difference(&new_l).cloned().collect::<Vec<_>>());
+        prop_assert_eq!(add, new_l.difference(&old_l).cloned().collect::<Vec<_>>());
+
+        let del_jb = new_jb.json_remove(&path).unwrap();
+        obj.remove(&key);
+        prop_assert_eq!(del_jb.as_ref().to_serde_value(), serde_json::Value::Object(obj.into_iter().collect()));
+    }
+
+    // P2-21 / INV-NEW-07: O(P*T) memoized regex never suffers ReDoS & CompiledSchema::validate_value == validate_jsonb!
+    #[test]
+    fn prop_p2_21_json_schema_value_vs_jsonb_and_redos_bound(
+        val in arb_json_val(),
+        n in 12usize..36,
+        min_len in 0u64..6,
+        req_unique in any::<bool>(),
+    ) {
+        let schema_v = serde_json::json!({
+            "type": ["object", "array", "string", "number", "boolean", "null"],
+            "minLength": min_len,
+            "uniqueItems": req_unique,
+            "pattern": "^[a-zA-Z0-9_.*\"\\\\\\[\\]]*$",
+        });
+        let cs = CompiledSchema::compile(&schema_v);
+        let jb = Jsonb::from_serde_value(&val);
+        prop_assert_eq!(cs.validate_value(&val).is_ok(), cs.validate_jsonb(jb.as_ref()).is_ok());
+
+        // Classic exponential backtracking ReDoS input: `a*a*a*...b` against `"aaa...c"` must complete in < 50ms!
+        let evil_pat = format!("^{}b$", "a*".repeat(n.min(28)));
+        let evil_txt = format!("{}c", "a".repeat(n));
+        let t0 = std::time::Instant::now();
+        prop_assert!(!regex_matches(&evil_pat, &evil_txt));
+        prop_assert!(t0.elapsed() < std::time::Duration::from_millis(50), "ReDoS bound exceeded: {:?}", t0.elapsed());
+    }
+
+    // Zero-alloc codec fast paths (`cmp_internal_key_parts`, `tenant_key_bounds_stack`, `skip_bytes_ascending`) match full oracle.
+    #[test]
+    fn prop_zero_alloc_codec_fast_paths_match_oracle(
+        k1 in prop::collection::vec(any::<u8>(), 0..24),
+        k2 in prop::collection::vec(any::<u8>(), 0..24),
+        t1 in any::<u64>(), t2 in any::<u64>(),
+        tid in prop_oneof![any::<u64>(), Just(0), Just(u64::MAX)],
+        tail in prop::collection::vec(any::<u8>(), 0..8),
+    ) {
+        let ik1 = InternalKey::new(&k1, t1);
+        let ik2 = InternalKey::new(&k2, t2);
+        prop_assert_eq!(cmp_internal_key_parts(ik1.as_bytes(), &k2, t2), cmp_internal_key(ik1.as_bytes(), ik2.as_bytes()));
+
+        let (p, e, elen) = tenant_key_bounds_stack(tid);
+        let (exp_p, exp_e) = (tenant_key_prefix(tid), tenant_key_end(tid));
+        prop_assert_eq!(p.as_slice(), exp_p.as_ref());
+        prop_assert_eq!(&e[..elen], exp_e.as_ref());
+
+        let mut b = BytesMut::new();
+        encode_bytes_ascending(&k1, &mut b);
+        b.extend_from_slice(&tail);
+        prop_assert_eq!(skip_bytes_ascending(&b).unwrap(), tail.as_slice());
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "simpledb-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+simpledb-server.workspace = true
+simpledb-sql.workspace = true
+simpledb-storage.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
