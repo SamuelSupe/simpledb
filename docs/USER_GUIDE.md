@@ -1,5 +1,7 @@
 # SimpleDB 使用说明文档
 
+**中文版** | [English](USER_GUIDE_EN.md)
+
 > **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 数据库，底层以对象存储（S3 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久层，支持读写分离、毫秒级 etcd v3 / 对象存储 Lease 自动选主、MVCC 事务、JSONB 半结构化倒排索引、时间点恢复（PITR）、多 Cell 租户在线迁移与多语言零依赖 SDK。
 
 ---

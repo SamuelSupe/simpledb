@@ -1,0 +1,729 @@
+# SimpleDB User Guide
+
+[中文版](USER_GUIDE.md) | **English**
+
+> **SimpleDB** is a cloud-native, multi-tenant OLTP SQL database written in Rust (Edition 2024). It uses object storage (S3, local filesystem, or in-memory via Apache OpenDAL) as its durable storage layer, and supports read-write splitting, millisecond etcd v3 or object-store lease auto-failover, MVCC transactions, JSONB inverted & wildcard array indexes, point-in-time recovery (PITR), live multi-cell tenant migration, and zero-dependency multi-language SDKs.
+
+---
+
+## Table of Contents
+
+1. [Architecture & Core Concepts](#1-architecture--core-concepts)
+2. [Prerequisites & Building from Source](#2-prerequisites--building-from-source)
+3. [Quick Start (30-Second Local Cluster)](#3-quick-start-30-second-local-cluster)
+4. [Cluster Deployment & High Availability (HA / etcd / mTLS)](#4-cluster-deployment--high-availability-ha--etcd--mtls)
+5. [SQL Capabilities & Advanced Features](#5-sql-capabilities--advanced-features)
+6. [HTTP/JSON Protocol & API Reference](#6-httpjson-protocol--api-reference)
+7. [CLI Tools, Backup/Restore, PITR & Live Migration](#7-cli-tools-backuprestore-pitr--live-migration)
+8. [Multi-Language SDKs & ORM Adapters](#8-multi-language-sdks--orm-adapters)
+9. [Observability, Security, Benchmarking & Troubleshooting](#9-observability-security-benchmarking--troubleshooting)
+
+---
+
+## 1. Architecture & Core Concepts
+
+```mermaid
+flowchart LR
+    Client["App / SDK / simpledb-cli"] -->|HTTP/1.1 & HTTP/2 + TLS/mTLS| Router["simpledb router\nR/W Split / RYW / Multi-Cell"]
+    Router -->|Writes & Transactions| Primary["simpledb primary\nMVCC / WAL / Compaction"]
+    Router -->|Reads + Min-LSN| Replica1["simpledb replica 1\nRead-Only + L1/L2 Cache"]
+    Router -->|Reads + Min-LSN| Replica2["simpledb replica 2\nRead-Only + L1/L2 Cache"]
+    Primary -->|SSE Durable WAL Stream| Replica1
+    Primary -->|SSE Durable WAL Stream| Replica2
+    Primary -->|WAL / SSTable / Manifest| S3["Object Storage\n(S3 / file:// / memory://)"]
+    Replica1 -->|SSTable / WAL Fetch| S3
+    Replica2 -->|SSTable / WAL Fetch| S3
+    Primary <-->|Lease / Epoch / Manifest CAS| Coord["Coordinator\n(ObjectStore or etcd v3)"]
+    Replica1 -.->|Watch Election & Hot Promote| Coord
+    Router -.->|Watch Topology Switch| Coord
+```
+
+### Node Roles
+
+| Component | Responsibility |
+|---|---|
+| **`simpledb primary`** | Handles writes, MVCC transactions, row-level locking & deadlock detection, group commit, WAL persistence, MemTable flushes, compaction, and SSE replication streaming. |
+| **`simpledb replica`** | Read-only replica receiving durable WAL segments from Primary over SSE and reading SSTables from object storage with L1/L2 caching. With `--auto-promote`, automatically claims leadership and hot-promotes in place when the Primary fails. |
+| **`simpledb router`** | Stateless proxy supporting dynamic hot-reload topologies, causal read-write splitting (`X-DB-Min-LSN` / `X-DB-As-Of-LSN`), and multi-cell tenant routing. |
+| **`simpledb standalone`** | Single-process development/testing cluster running 1 Primary + N Replicas + 1 Router in one command. |
+| **Coordinator** | Supports zero-dependency `object-store` coordination or `etcd` (`full` linearizable metadata + leases, or `lease-only` for leases/failover only) for millisecond Watch-driven failover and strict epoch fencing. |
+
+### Storage URI Schemes (`--storage`)
+
+| URI Format | Description | Environment Variables |
+|---|---|---|
+| `memory://` | In-memory storage (development & micro-benchmarks) | None |
+| `file:///path/to/dir` | Local filesystem object storage | None |
+| `s3://bucket/prefix` | AWS S3 or S3-compatible object storage (MinIO / R2) | `AWS_REGION` (default `us-east-1`), `AWS_ENDPOINT_URL`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `S3_VIRTUAL_HOST_STYLE=1` |
+
+---
+
+## 2. Prerequisites & Building from Source
+
+### Requirements
+
+- **Rust toolchain** supporting Rust Edition 2024 (latest stable recommended)
+- **Protocol Buffers compiler (`protoc`)**: required when building with the default `etcd` feature (`brew install protobuf` on macOS, `apt install protobuf-compiler` on Ubuntu/Debian)
+
+### Build Release Binaries
+
+```bash
+git clone https://github.com/SamuelSupe/simpledb.git
+cd simpledb
+
+# Build server (simpledb) and interactive CLI (simpledb-cli)
+cargo build --release --bin simpledb --bin simpledb-cli
+
+# Inspect compiled binaries
+ls -lh target/release/simpledb target/release/simpledb-cli
+```
+
+To verify storage builds without etcd dependencies:
+
+```bash
+cargo check -p simpledb-storage --no-default-features
+```
+
+---
+
+## 3. Quick Start (30-Second Local Cluster)
+
+### Step 1: Launch an All-in-One Cluster (`standalone`)
+
+```bash
+./target/release/simpledb standalone \
+  --listen 127.0.0.1:8000 \
+  --storage file:///tmp/simpledb-demo \
+  --replicas 2
+```
+
+This starts 1 Primary, 2 Replicas, and 1 Router listening on `127.0.0.1:8000` in a single process.
+
+### Step 2: Connect via Interactive CLI
+
+In another terminal:
+
+```bash
+./target/release/simpledb-cli repl --url http://127.0.0.1:8000
+```
+
+Run SQL statements or built-in REPL commands (`\begin`, `\commit`, `\rollback`, `\tenant <slug>`, `\health`, `\quit`):
+
+```sql
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  name VARCHAR(64) NOT NULL,
+  profile JSON NOT NULL
+);
+
+CREATE INDEX idx_profile ON users (profile) USING INVERTED;
+
+INSERT INTO users (name, profile) VALUES
+  ('Alice', '{"city":"Shanghai","tier":"vip","tags":["rust","oltp"]}'),
+  ('Bob',   '{"city":"Tokyo","tier":"pro","tags":["go","cloud"]}');
+
+-- Automatically sends X-DB-Min-LSN and causally routes reads to a caught-up Replica
+SELECT id, name, profile->>'$.city' AS city
+FROM users
+WHERE profile->>'$.city' = 'Shanghai';
+```
+
+Run a one-shot SQL command:
+
+```bash
+./target/release/simpledb-cli exec \
+  --url http://127.0.0.1:8000 \
+  "SELECT COUNT(*) AS total FROM users"
+```
+
+Open the interactive OpenAPI 3.1 documentation in your browser at `http://127.0.0.1:8000/v1/docs`.
+
+---
+
+## 4. Cluster Deployment & High Availability (HA / etcd / mTLS)
+
+### 4.1 Multi-Node Cluster (Primary + Replicas + Router)
+
+```bash
+# 1. Start Primary (port 8080)
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --cell-id cell-1 \
+  --storage file:///tmp/simpledb-cluster \
+  --cache-dir /tmp/simpledb-cache-p \
+  --group-commit-ms 5 \
+  --auth-enabled \
+  --admin-token my-secret-admin-token
+
+# 2. Start Replica 1 (port 8081)
+./target/release/simpledb replica \
+  --listen 127.0.0.1:8081 \
+  --cell-id cell-1 \
+  --storage file:///tmp/simpledb-cluster \
+  --cache-dir /tmp/simpledb-cache-r1 \
+  --primary-url http://127.0.0.1:8080 \
+  --auth-enabled \
+  --admin-token my-secret-admin-token
+
+# 3. Start Router (port 8000, unified entry point)
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8080 \
+  --replicas http://127.0.0.1:8081 \
+  --admin-token my-secret-admin-token
+```
+
+> **Using S3**: Replace `--storage` with `s3://my-bucket/simpledb/cell-1` and export `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (plus `AWS_ENDPOINT_URL` for MinIO/R2).
+
+### 4.2 Automatic Leader Election & Failover (HA)
+
+SimpleDB supports two HA coordinator backends:
+
+#### Option A: etcd v3 Millisecond Watch HA (Recommended for Production)
+
+Supports `--etcd-mode full` (linearizable Manifests, WAL index, epoch fencing, and leases in etcd) and `--etcd-mode lease-only` (leases/election in etcd, metadata on object storage).
+
+```bash
+# 1. Start Primary (HA + etcd full mode)
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --cell-id cell-1 \
+  --storage s3://my-bucket/cell-1 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --etcd-mode full \
+  --ha-enabled \
+  --node-id node-a \
+  --advertise-url http://127.0.0.1:8080 \
+  --lease-ttl-ms 3000 \
+  --router-url http://127.0.0.1:8000 \
+  --router-admin-token my-secret-admin-token \
+  --admin-token my-secret-admin-token
+
+# 2. Start Standby Replica (--auto-promote enables hot in-place promotion)
+./target/release/simpledb replica \
+  --listen 127.0.0.1:8081 \
+  --cell-id cell-1 \
+  --storage s3://my-bucket/cell-1 \
+  --primary-url http://127.0.0.1:8080 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --etcd-mode full \
+  --ha-enabled \
+  --auto-promote \
+  --node-id node-b \
+  --advertise-url http://127.0.0.1:8081 \
+  --lease-ttl-ms 3000 \
+  --router-url http://127.0.0.1:8000 \
+  --router-admin-token my-secret-admin-token \
+  --admin-token my-secret-admin-token
+
+# 3. Start Router (Watches etcd to switch primary traffic automatically)
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8080 \
+  --replicas http://127.0.0.1:8081 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --admin-token my-secret-admin-token
+```
+
+etcd authentication & TLS flags:
+- `--etcd-endpoints` (env `SIMPLEDB_ETCD_ENDPOINTS`, comma-separated)
+- `--etcd-username`, `--etcd-password` (env `SIMPLEDB_ETCD_PASSWORD`)
+- `--etcd-ca-cert`, `--etcd-client-cert`, `--etcd-client-key`
+
+#### Option B: Zero-Coordinator ObjectStore Lease HA
+
+No external etcd required: keep default `--coord-backend object-store`, enable `--ha-enabled` on Primary and `--ha-enabled --auto-promote` on Standby Replicas, and pass `--ha-storage <same storage URI>` to Router for clock-skew-safe lease election via conditional object writes.
+
+### 4.3 Lossless Migration from ObjectStore to etcd (`coord-bootstrap`)
+
+Migrate an existing object-store deployment to etcd with **zero blob copies** during a brief write pause:
+
+```bash
+./target/release/simpledb coord-bootstrap \
+  --storage s3://my-bucket/cell-1 \
+  --cell-id cell-1 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb
+```
+
+Pass `--force` to safely clear an existing etcd prefix before re-bootstrapping idempotently.
+
+### 4.4 TLS 1.3 & Mutual TLS (mTLS)
+
+All nodes natively support `rustls` TLS 1.3 and mutual client certificate verification:
+
+- **Server listener flags** (`primary`, `replica`, `router`, `standalone`):
+  - `--tls-cert /path/to/server.crt`
+  - `--tls-key /path/to/server.key`
+  - `--tls-client-ca /path/to/ca.crt` (enforces client certificate verification when set)
+- **Upstream / client TLS flags** (`replica` → Primary, `router` → upstreams, `simpledb-cli` → Router):
+  - `--tls-ca /path/to/ca.crt`
+  - `--tls-client-cert /path/to/client.crt`
+  - `--tls-client-key /path/to/client.key`
+
+---
+
+## 5. SQL Capabilities & Advanced Features
+
+SimpleDB implements MySQL-dialect SQL with full OLTP relational and semi-structured capabilities:
+
+### 5.1 Tables, Foreign Key Cascades, `CHECK` Constraints & Collations
+
+```sql
+CREATE TABLE departments (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR(32) COLLATE utf8mb4_general_ci UNIQUE NOT NULL
+);
+
+CREATE TABLE employees (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  dept_id BIGINT NOT NULL,
+  email VARCHAR(128) COLLATE utf8mb4_unicode_ci UNIQUE NOT NULL,
+  salary DECIMAL(12, 2) NOT NULL CHECK (salary > 0),
+  FOREIGN KEY (dept_id) REFERENCES departments(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+```
+
+- Supports `CHECK` constraints and recursive foreign keys (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`).
+- Supports `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, and expression-level `COLLATE`.
+
+### 5.2 Binary JSONB, Inverted & Wildcard Array Indexes, and JSON Schema Validation
+
+```sql
+CREATE TABLE events (
+  id BIGINT PRIMARY KEY,
+  payload JSON NOT NULL CHECK (
+    JSON_SCHEMA_VALID(
+      '{"type":"object","required":["city","score"],"properties":{"city":{"type":"string"},"score":{"type":"integer","minimum":0}}}',
+      payload
+    )
+  )
+);
+
+-- Unified JSON inverted index (indexes scalar & wildcard array paths; accelerates covering FastPlan queries)
+CREATE INDEX idx_ev_inv ON events (payload) USING INVERTED;
+
+-- Scalar equality lookup & extraction
+SELECT id, payload->>'$.city'
+FROM events
+WHERE payload->>'$.city' = 'Shanghai'
+LIMIT 10;
+
+-- Wildcard array range/equality predicates & JSON_OVERLAPS
+SELECT id FROM events
+WHERE payload->'$.items[*].price' >= 100 AND payload->'$.items[*].price' <= 200;
+
+SELECT id FROM events
+WHERE JSON_OVERLAPS(payload->'$.tags', '["rust","oltp"]');
+
+-- Detailed JSON Schema validation report
+SELECT JSON_SCHEMA_VALIDATION_REPORT('{"type":"object","required":["id"]}', '{}');
+```
+
+### 5.3 Online Non-Blocking `CREATE INDEX`
+
+`CREATE INDEX` executes a linearizable 3-stage online backfill (`WriteOnly` dual-write → batched `Shared`-locked backfill → `Ready`) without blocking normal OLTP traffic. Pass HTTP header `X-DB-Async-DDL: true` to return immediately and track backfill status via `GET /v1/admin/jobs/indexes`.
+
+### 5.4 CTEs, Window Functions, Subqueries, Views, Triggers & `EXPLAIN`
+
+```sql
+-- Recursive CTE
+WITH RECURSIVE seq(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM seq WHERE n < 5
+)
+SELECT * FROM seq;
+
+-- Window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, framed aggregates)
+SELECT id, dept_id, salary,
+       RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS dept_rank,
+       SUM(salary) OVER (PARTITION BY dept_id ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_sum
+FROM employees;
+
+-- Views & Triggers
+CREATE OR REPLACE VIEW high_earners AS
+  SELECT id, email, salary FROM employees WHERE salary >= 20000;
+
+CREATE TRIGGER trg_audit_emp AFTER INSERT ON employees
+FOR EACH ROW
+  INSERT INTO audit_log (msg) VALUES (NEW.email);
+
+-- Query execution plans (tabular and JSON)
+EXPLAIN SELECT * FROM employees WHERE dept_id = 1;
+EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1;
+```
+
+### 5.5 Interactive MVCC Transactions, Spill-to-Disk & Nested `SAVEPOINT`
+
+Interactive transactions support `RepeatableRead` (default) and `StrictSnapshot`, automatically spill oversized write buffers to temporary disk files, and support nested named savepoints:
+
+```sql
+-- Acquire tx_id via POST /v1/tx/begin, then send X-Tx-Id on each statement:
+INSERT INTO accounts (id, bal) VALUES (1, 1000);
+SAVEPOINT sp1;
+UPDATE accounts SET bal = bal - 200 WHERE id = 1;
+ROLLBACK TO SAVEPOINT sp1;
+RELEASE SAVEPOINT sp1;
+-- Commit via POST /v1/tx/commit
+```
+
+---
+
+## 6. HTTP/JSON Protocol & API Reference
+
+### 6.1 Core HTTP Headers
+
+| Header | Direction | Description |
+|---|---|---|
+| `Authorization: Bearer <token>` | Request | Tenant API Key on data routes; `--admin-token` on `/v1/admin/*` and `/v1/router/*`. |
+| `X-DB-Tenant` | Request | Tenant slug (default: `default`). |
+| `X-DB-Database` | Request | Target database name (default: `default`). |
+| `X-Tx-Id` | Request | Interactive transaction ID (always routed to Primary). |
+| `Idempotency-Key` | Request | Idempotency key for writes/commits; identical retries replay the cached response, mismatched payloads return `409`. |
+| `X-DB-Min-LSN` | Request | Causal Read-Your-Writes floor; Router sends reads to a caught-up Replica or safely falls back to Primary. |
+| `X-DB-As-Of-LSN` | Request | Historical time-travel snapshot LSN (with historical schema consistency). |
+| `X-DB-Read-Preference` | Request | `auto` (default), `primary`, or `replica` (returns `503` if no healthy caught-up replica exists). |
+| `X-DB-Durability` | Request | `sync` (default, waits for WAL persistence) or `async` (acknowledges in memory and persists serially in the background). |
+| `X-DB-Async-DDL` | Request | Set to `true` to run `CREATE INDEX` backfill asynchronously. |
+| `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
+| `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
+
+### 6.2 Data-Plane Endpoints
+
+| Method & Path | Description |
+|---|---|
+| `POST /v1/query` | Single parameterized query: `{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
+| `POST /v1/query/batch` | 1-RTT pipelined query batch (read-only batches route to Replicas): `{"queries": [{"sql": "...", "params": [...]}]}` |
+| `POST /v1/query/stream` | True streaming NDJSON query response (first line = column metadata, subsequent lines = row JSON arrays) |
+| `POST /v1/tx/begin` | Begin interactive transaction: `{"isolation": "repeatable_read", "read_only": false}` → returns `tx_id` |
+| `POST /v1/tx/commit` | Commit interactive transaction: `{"tx_id": "..."}` (supports `Idempotency-Key`) |
+| `POST /v1/tx/rollback` | Roll back interactive transaction: `{"tx_id": "..."}` |
+| `POST /v1/tx/batch` | 1-RTT atomic multi-statement transaction: `{"statements": [{"sql": "...", "params": [...]}]}` (supports `Idempotency-Key`) |
+| `GET /v1/health` / `GET /v1/ready` | Node health, `visible_lsn`, and `writer_epoch` (returns `503` when fenced/demoted) |
+| `GET /v1/metrics` | Prometheus text exposition metrics |
+| `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 specification and interactive API docs |
+
+#### `curl` Examples
+
+```bash
+# Single idempotent write
+curl -sS -X POST http://127.0.0.1:8000/v1/query \
+  -H 'Content-Type: application/json' \
+  -H 'X-DB-Tenant: default' \
+  -H 'Idempotency-Key: order-create-001' \
+  -d '{"sql":"INSERT INTO users (name, profile) VALUES (?, ?)","params":["Carol","{\"city\":\"Beijing\"}"]}'
+
+# 1-RTT atomic transfer transaction
+curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: transfer-001' \
+  -d '{
+    "statements": [
+      {"sql":"UPDATE accounts SET bal = bal - ? WHERE id = ?","params":[100, 1]},
+      {"sql":"UPDATE accounts SET bal = bal + ? WHERE id = ?","params":[100, 2]}
+    ]
+  }'
+```
+
+### 6.3 Admin, Diagnostics & Router Control-Plane Endpoints
+
+Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configured.
+
+#### Multi-Tenant & API Key Management
+
+| Method & Path | Description |
+|---|---|
+| `GET /v1/admin/tenants` | List all tenants with exact restart-safe storage usage |
+| `POST /v1/admin/tenants` | Create a tenant and return its initial API key: `{"slug": "acme", "quota": {...}}` |
+| `GET / PATCH / DELETE /v1/admin/tenants/{slug}` | Inspect, update status/quota, or safely delete a tenant (freezes writes & aborts active txns) |
+| `POST /v1/admin/tenants/{slug}/keys` | Issue a scoped API key: `{"role": "read_write"}` (`admin`, `read_write`, `read_only`) |
+| `DELETE /v1/admin/tenants/{slug}/keys/{key_id}` | Revoke an API key |
+| `POST /v1/admin/compact` | Trigger manual LSM compaction |
+
+#### Real-Time Diagnostics & Jobs
+
+| Method & Path | Description |
+|---|---|
+| `GET /v1/admin/diagnostics/slow-queries?limit=100` | Inspect recent slow queries |
+| `PATCH /v1/admin/diagnostics/config` | Update slow-query threshold dynamically: `{"slow_query_threshold_ms": 50}` |
+| `GET /v1/admin/diagnostics/locks` | Live lock table snapshot |
+| `GET /v1/admin/diagnostics/deadlocks` | Recent deadlock cycles |
+| `GET /v1/admin/diagnostics/txns` | Active interactive transactions |
+| `POST /v1/admin/diagnostics/txns/{tx_id}/kill` | Force-kill a blocking transaction and wake waiters |
+| `GET /v1/admin/diagnostics/audit` | Structured security and admin audit log |
+| `GET /v1/admin/jobs/indexes` | Online `CREATE INDEX` backfill job status |
+
+#### Router Hot-Reload Topology Control Plane (Target the Router Port)
+
+| Method & Path | Payload & Description |
+|---|---|
+| `GET /v1/router/topology` | View all cells, Primary/Replica health, and tenant bindings |
+| `POST /v1/router/cells` | Register or update a cell: `{"cell_id":"cell-2","primary_url":"http://...","replica_urls":["http://..."]}` |
+| `PUT /v1/router/cells/{cell_id}/primary` | Switch cell primary (monotonic `term` guard prevents stale flips): `{"primary_url":"http://...","term":2}` |
+| `POST / DELETE /v1/router/cells/{cell_id}/replicas` | Add or remove replicas with zero downtime: `{"url":"http://127.0.0.1:8082"}` |
+| `PUT /v1/router/tenants/{slug}/cell` | Atomically rebind a tenant to another cell: `{"cell_id":"cell-2"}` |
+
+---
+
+## 7. CLI Tools, Backup/Restore, PITR & Live Migration
+
+### 7.1 Logical Snapshot Dump & Idempotent Load (`simpledb-cli`)
+
+Exports consistent snapshots (`X-DB-As-Of-LSN`) with FK-topological table ordering, lossless `BLOB`/JSON encoding, views, and triggers:
+
+```bash
+# Export to SQL (optional --as-of-lsn <LSN> for historical snapshots)
+./target/release/simpledb-cli dump \
+  --url http://127.0.0.1:8000 \
+  --tenant acme \
+  --api-key "$SIMPLEDB_API_KEY" \
+  --format sql \
+  --output backup.sql
+
+# Export to JSONL
+./target/release/simpledb-cli dump \
+  --url http://127.0.0.1:8000 \
+  --format jsonl \
+  --output backup.jsonl
+
+# Idempotent batched import (--format auto detects sql or jsonl)
+./target/release/simpledb-cli load \
+  --url http://127.0.0.1:8000 \
+  --tenant acme-restored \
+  --api-key "$TARGET_API_KEY" \
+  --input backup.sql \
+  --batch-size 100
+```
+
+### 7.2 Offline Point-in-Time Recovery (`simpledb pitr`)
+
+Non-destructively restores a cluster to a fresh target storage URI by exact LSN or RFC 3339 timestamp (supports both etcd-coordinated and offline S3-only recovery):
+
+```bash
+# Restore by RFC 3339 timestamp
+./target/release/simpledb pitr \
+  --source s3://my-bucket/cell-1 \
+  --target s3://my-bucket/cell-1-restored \
+  --cell-id cell-1 \
+  --to-time 2026-12-07T10:30:00Z
+
+# Restore by LSN (add --coord-backend etcd --etcd-endpoints ... when using etcd)
+./target/release/simpledb pitr \
+  --source file:///tmp/simpledb-cluster \
+  --target file:///tmp/simpledb-restored \
+  --to-lsn 1250
+```
+
+### 7.3 Online Tenant Snapshot Clone (`POST /v1/admin/pitr/clone`)
+
+Clone a tenant at any retained historical `as_of_lsn` into a new tenant inside a running cluster (pins the snapshot against GC and returns a fresh API key):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/pitr/clone \
+  -H 'Authorization: Bearer my-secret-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"source_tenant":"acme","target_tenant":"acme-staging","as_of_lsn":1200}'
+```
+
+### 7.4 Live Multi-Cell Tenant Migration (`POST /v1/admin/migrations`)
+
+Copies a tenant snapshot + tombstone-preserving deltas to a target cell, briefly freezes source writes during final cutover, atomically updates Router bindings, and rolls back automatically on failure:
+
+```bash
+# Start live migration
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/migrations \
+  -H 'Authorization: Bearer my-secret-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_slug": "acme",
+    "target_cell_id": "cell-2",
+    "target_primary_url": "http://127.0.0.1:9080",
+    "router_url": "http://127.0.0.1:8000",
+    "target_admin_token": "target-admin-token",
+    "router_admin_token": "my-secret-admin-token"
+  }'
+
+# Check migration job status
+curl -sS http://127.0.0.1:8080/v1/admin/migrations/<job_id> \
+  -H 'Authorization: Bearer my-secret-admin-token'
+```
+
+---
+
+## 8. Multi-Language SDKs & ORM Adapters
+
+Every official SDK has **zero third-party runtime dependencies** and includes automatic session-level `X-DB-Min-LSN` RYW tracking, UUID v4 `Idempotency-Key` retries, interactive transactions + `SAVEPOINT`, streaming queries, and native TLS/mTLS.
+
+### 8.1 Rust SDK (`crates/simpledb-sdk`)
+
+```rust
+use simpledb_common::Datum;
+use simpledb_sdk::{SimpleDbClient, TxOptions};
+
+let db = SimpleDbClient::builder("http://127.0.0.1:8000")
+    .tenant("acme")
+    .api_key("smdb_rw_...")
+    .build()?;
+
+db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", &[Datum::Int64(1), Datum::Int64(500)]).await?;
+// Automatically sends X-DB-Min-LSN for causal RYW reads on Replicas
+let res = db.query("SELECT * FROM orders WHERE id = ?", &[Datum::Int64(1)]).await?;
+
+// Closure transaction with automatic retry on deadlocks/conflicts & RAII rollback on Drop
+db.transaction(TxOptions::default(), |tx| async move {
+    tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", &[Datum::Int64(100), Datum::Int64(1)]).await?;
+    tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", &[Datum::Int64(100), Datum::Int64(2)]).await?;
+    Ok(())
+}).await?;
+```
+
+### 8.2 TypeScript / Edge SDK + Drizzle / Prisma (`sdks/typescript`)
+
+Works out of the box in Node 22/24+, Deno, Bun, and Cloudflare Workers:
+
+```ts
+import { SimpleDbClient } from "@simpledb/sdk";
+
+const db = new SimpleDbClient({
+  url: "https://127.0.0.1:8000",
+  tenant: "acme",
+  apiKey: process.env.SIMPLEDB_API_KEY,
+});
+
+await db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", [1, 500]);
+const res = await db.query("SELECT * FROM orders WHERE id = ?", [1]);
+
+await db.withTransaction(async (tx) => {
+  await tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1]);
+  await tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", [100, 2]);
+});
+```
+
+- **Drizzle Adapter**: [`sdks/typescript/src/adapters/drizzle.ts`](../sdks/typescript/src/adapters/drizzle.ts)
+- **Prisma DriverAdapter**: [`sdks/typescript/src/adapters/prisma.ts`](../sdks/typescript/src/adapters/prisma.ts)
+
+### 8.3 Python SDK + DB-API 2.0 / SQLAlchemy (`sdks/python`)
+
+Pure Python 3.9+ standard library:
+
+```python
+from simpledb_sdk import SimpleDbClient
+
+db = SimpleDbClient(
+    "https://127.0.0.1:8000",
+    tenant="acme",
+    api_key="smdb_rw_...",
+    tls_ca_file="/etc/simpledb/ca.crt",
+)
+
+db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", [1, 500])
+res = db.query("SELECT * FROM orders WHERE id = ?", [1])
+
+with db.transaction() as tx:
+    tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1])
+    tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", [100, 2])
+```
+
+- **PEP 249 DB-API 2.0**: [`sdks/python/simpledb_sdk/dbapi.py`](../sdks/python/simpledb_sdk/dbapi.py)
+- **SQLAlchemy Dialect**: [`sdks/python/simpledb_sdk/sqlalchemy_dialect.py`](../sdks/python/simpledb_sdk/sqlalchemy_dialect.py)
+
+### 8.4 Go SDK (`sdks/go`)
+
+```go
+client, err := simpledb.NewClient(simpledb.Config{
+    URL:            "https://127.0.0.1:8000",
+    Tenant:         "acme",
+    APIKey:         "smdb_rw_...",
+    CACertPath:     "/etc/simpledb/ca.crt",
+    ClientCertPath: "/etc/simpledb/client.crt",
+    ClientKeyPath:  "/etc/simpledb/client.key",
+})
+res, err := client.Query(ctx, "SELECT * FROM users WHERE id = ?", []any{1}, nil)
+```
+
+### 8.5 Java SDK (`sdks/java`, JDK 17+)
+
+```bash
+cd sdks/java
+javac -d build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
+SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClientTest
+```
+
+---
+
+## 9. Observability, Security, Benchmarking & Troubleshooting
+
+### 9.1 External Audit Sinks & OpenTelemetry Distributed Tracing
+
+Enable concurrent non-blocking audit log shipping (S3 JSONL, HMAC-SHA256 Webhook, OTLP `/v1/logs`) and OTLP `/v1/traces` (`router` also supports `--otlp-traces-endpoint`):
+
+```bash
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --storage s3://my-bucket/cell-1 \
+  --slow-query-ms 50 \
+  --audit-storage s3://my-bucket/audit-logs \
+  --audit-webhook https://siem.example.com/hook \
+  --audit-webhook-secret my-hmac-secret \
+  --otlp-logs-endpoint http://127.0.0.1:4318/v1/logs \
+  --otlp-traces-endpoint http://127.0.0.1:4318/v1/traces
+```
+
+- Webhook deliveries include an RFC 2104 HMAC-SHA256 signature in `X-SimpleDB-Signature`.
+- Incoming W3C `traceparent` headers propagate across Router → Primary/Replica spans and return `X-DB-Trace-Id`.
+
+### 9.2 Prometheus Metrics
+
+Scrape `GET /v1/metrics` on any node. Key metrics include:
+- `simpledb_tenant_queries_total`, `simpledb_tenant_writes_total`, `simpledb_tenant_rate_limited_total`, `simpledb_tenant_approx_storage_bytes`
+- `simpledb_slow_queries_total`, `simpledb_deadlocks_total`, `simpledb_held_locks`, `simpledb_auth_failures_total`
+- `simpledb_visible_lsn`, `simpledb_writer_epoch`, `simpledb_active_txns`
+- `simpledb_block_cache_hits_l1_total`, `simpledb_block_cache_hits_l2_total`, `simpledb_block_cache_misses_total`
+- `simpledb_audit_exported_total`, `simpledb_audit_dropped_total`
+
+### 9.3 Built-In Benchmarks
+
+#### 1. In-Process Engine Micro-Benchmark (Point SELECT, L1 SST, JSON Inverted, Async UPDATE, Window, FK, JSON Schema, Spill-to-Disk, Uncorrelated IN)
+
+```bash
+./target/release/simpledb bench-inproc --rows 500 --iters 50000
+```
+
+#### 2. End-to-End HTTP Cluster Benchmark (`point-read`, `point-write`, `oltp-rw`, `oltp-batch`, `bank-transfer`, `json-oltp`)
+
+```bash
+# Mixed 80/20 OLTP read/write workload (32 concurrent workers, 10s)
+./target/release/simpledb-cli bench \
+  --url http://127.0.0.1:8000 \
+  --workload oltp-rw \
+  --concurrency 32 \
+  --duration-secs 10 \
+  --durability sync
+
+# Pipelined batch read benchmark (100 ops per HTTP RTT)
+./target/release/simpledb-cli bench \
+  --url http://127.0.0.1:8000 \
+  --workload oltp-batch \
+  --concurrency 32 \
+  --duration-secs 10 \
+  --batch-size 100
+```
+
+### 9.4 Troubleshooting FAQ
+
+| Symptom | Resolution |
+|---|---|
+| `Could not find protoc` during `cargo build` | Install `protobuf` (`brew install protobuf` on macOS, `apt install protobuf-compiler` on Debian/Ubuntu) or set `PROTOC=/path/to/protoc`. |
+| Writes return `503 WriterFenced` / `/v1/health` returns `503` | The node lost its HA lease or was fenced by a newer `term`/`writer_epoch`. Check `GET /v1/router/topology` and route writes to the newly promoted Primary. |
+| `401 Unauthorized` with `--auth-enabled` | Create a tenant via `POST /v1/admin/tenants` to obtain a tenant API key (`Authorization: Bearer <key>`), and use `--admin-token` for `/v1/admin/*` and `/v1/router/*`. |
+| `503` with `X-DB-Read-Preference: replica` | No healthy replica has caught up to `X-DB-Min-LSN`. Use the default `auto` preference to fall back to Primary safely, or inspect replica health/lag. |

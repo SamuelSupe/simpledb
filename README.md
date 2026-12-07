@@ -2,7 +2,7 @@
 
 A cloud-native, multi-tenant OLTP SQL database written in Rust (Edition 2024), built on top of object storage (S3 / local filesystem / in-memory via OpenDAL) with optional etcd v3 coordination for linearizable metadata, millisecond lease failover, and point-in-time recovery.
 
-> **完整中文使用说明文档**：请参阅 [**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)（涵盖架构原理、部署指南、etcd/ObjectStore HA、SQL 高级特性、完整 HTTP API、PITR/在线迁移、多语言 SDK、可观测性与压测）。
+> **User Guide / 使用说明文档**: [**English (`docs/USER_GUIDE_EN.md`)**](docs/USER_GUIDE_EN.md) | [**中文版 (`docs/USER_GUIDE.md`)**](docs/USER_GUIDE.md) — covers architecture, cluster deployment, etcd/ObjectStore HA, SQL features, full HTTP API, PITR & live migration, multi-language SDKs, observability, and benchmarks.
 
 ## Architecture
 
