@@ -97,7 +97,7 @@ impl MetadataCommitBackend for ObjectStoreMetadataBackend {
         for (id, path) in items {
             if let Some(raw) = self.store.get(&path).await? {
                 let m = Manifest::decode(&raw)?;
-                out.push(ManifestEntryRef { manifest_id: id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts });
+                out.push(ManifestEntryRef { manifest_id: id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None });
             }
         }
         Ok(out)
@@ -111,12 +111,12 @@ impl MetadataCommitBackend for ObjectStoreMetadataBackend {
         let mut seqs: Vec<(u64, String)> = self.store.list_prefix("wal/").await?.into_iter()
             .filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).filter(|(s, _)| *s > after_seq).collect();
         seqs.sort_by_key(|(s, _)| *s);
-        Ok(seqs.into_iter().map(|(wal_seq, object_path)| WalEntryRef { wal_seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path, is_fence_marker: false }).collect())
+        Ok(seqs.into_iter().map(|(wal_seq, object_path)| WalEntryRef { wal_seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path, is_fence_marker: false, content_digest: None }).collect())
     }
 
     async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> {
         let path = wal_path(seq);
-        Ok(self.store.get(&path).await?.map(|_| WalEntryRef { wal_seq: seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path: path, is_fence_marker: false }))
+        Ok(self.store.get(&path).await?.map(|_| WalEntryRef { wal_seq: seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path: path, is_fence_marker: false, content_digest: None }))
     }
 
     async fn prune_wal_index_le(&self, _max_wal_seq: u64) -> DbResult<()> { Ok(()) }

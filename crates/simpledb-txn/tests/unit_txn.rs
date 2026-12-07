@@ -74,3 +74,279 @@ async fn cross_tenant_tx_hijack_blocked_and_idempotency_works() {
     assert_eq!(mgr.lookup_idempotency(1, "order-123").await.unwrap(), Some(payload));
     assert_eq!(mgr.lookup_idempotency(2, "order-123").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn audit_round3_lock_graph_cancel_upgrade_and_tenant_isolation_regressions() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let lm = mgr.lock_manager().clone();
+    let tx = |n: u128| simpledb_common::TxId::from_u128(n);
+
+    // BUG-T2a: cancelling a waiter must remove its wait-for edges so a later reverse
+    // lock request does NOT trigger a false Deadlock.
+    let k1 = encode_row_key(1, 1, &[Datum::Int64(101)]);
+    let k2 = encode_row_key(1, 1, &[Datum::Int64(102)]);
+    lm.lock(tx(1), k1.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    lm.lock(tx(2), k2.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    let lm_b = lm.clone();
+    let k1_b = k1.clone();
+    let h_b = tokio::spawn(async move {
+        lm_b.lock(tx(2), k1_b, LockMode::Exclusive, Duration::from_secs(5)).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    h_b.abort();
+    let _ = h_b.await;
+    // Wait briefly for drop/cancel to settle; then tx 1 requests k2 held by tx 2.
+    // Because tx 2 is no longer waiting on tx 1, tx 1 must wait (not Deadlock) and succeed once tx 2 releases k2.
+    let lm_rel = lm.clone();
+    let k2_rel = k2.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        lm_rel.release_all(tx(2), &[k2_rel]);
+    });
+    lm.lock(tx(1), k2.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    lm.release_all(tx(1), &[k1, k2]);
+
+    // BUG-T2b: 3-way deadlock after lock upgrade push_front + intermediate waiter cancel
+    // T1 & T2 hold S(ka); T4 waits X(ka); T3 holds X(kb) and waits S(ka) behind T4;
+    // T1 upgrades S->X(ka) (pushed to front ahead of T4 & T3); T4 cancels;
+    // T2 requests X(kb) => cycle T2 -> T3 -> T1 -> T2 MUST be detected immediately.
+    let ka = encode_row_key(1, 1, &[Datum::Int64(201)]);
+    let kb = encode_row_key(1, 1, &[Datum::Int64(202)]);
+    lm.lock(tx(11), ka.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
+    lm.lock(tx(12), ka.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
+    lm.lock(tx(13), kb.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+
+    let h_t4 = {
+        let (lm, ka) = (lm.clone(), ka.clone());
+        tokio::spawn(async move { lm.lock(tx(14), ka, LockMode::Exclusive, Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let h_t3 = {
+        let (lm, ka) = (lm.clone(), ka.clone());
+        tokio::spawn(async move { lm.lock(tx(13), ka, LockMode::Shared, Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let h_t1 = {
+        let (lm, ka) = (lm.clone(), ka.clone());
+        tokio::spawn(async move { lm.lock(tx(11), ka, LockMode::Exclusive, Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h_t4.abort();
+    let _ = h_t4.await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let res = lm.lock(tx(12), kb.clone(), LockMode::Exclusive, Duration::from_secs(5)).await;
+    assert!(matches!(res, Err(DbError::Deadlock)), "expected 3-way deadlock, got {res:?}");
+    lm.release_all(tx(12), std::slice::from_ref(&ka));
+    h_t1.await.unwrap().unwrap();
+    lm.release_all(tx(11), std::slice::from_ref(&ka));
+    h_t3.await.unwrap().unwrap();
+    lm.release_all(tx(13), &[ka, kb]);
+    assert_eq!(lm.held_entry_count(), 0);
+
+    // BUG-T4 & BUG-N4: read-only tx commit skips WAL write & abort_tenant_txns only aborts target tenant
+    let t1 = TenantContext::default_tenant();
+    let t2 = TenantContext { tenant_id: 2, tenant_slug: "t2".into(), ..TenantContext::default_tenant() };
+    let (tok_ro, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    assert!(mgr.is_tx_read_only(1, tok_ro.tx_id).await.unwrap());
+    let lsn_before = mgr.engine().visible_lsn();
+    let commit_lsn = mgr
+        .commit(1, tok_ro.tx_id, Durability::Sync, Some(("ro-idem".into(), Bytes::from_static(b"{}"))))
+        .await
+        .unwrap();
+    assert_eq!(commit_lsn, lsn_before, "read-only commit must not append a WAL record");
+
+    let (tok_t1, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_t2, _) = mgr.begin(&t2, IsolationLevel::RepeatableRead, false).unwrap();
+    mgr.abort_tenant_txns(1).await;
+    assert!(mgr.get_tx(1, tok_t1.tx_id).await.is_err());
+    assert!(mgr.get_tx(2, tok_t2.tx_id).await.is_ok());
+    mgr.rollback(2, tok_t2.tx_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn audit_round4_cancel_guard_no_ghost_holder_and_rw_txn_counter_regressions() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let lm = mgr.lock_manager().clone();
+    let tx = |n: u128| simpledb_common::TxId::from_u128(n);
+
+    // R4-T2: If tx1 is aborted mid-upgrade AND release_all(tx1) runs BEFORE CancelLockGuard::drop,
+    // CancelLockGuard::drop MUST NOT re-insert tx1 as a ghost Shared holder alongside tx3's Exclusive lock!
+    let k = encode_row_key(1, 1, &[Datum::Int64(9001)]);
+    lm.lock(tx(1), k.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
+    lm.lock(tx(2), k.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
+    let upg_fut = lm.lock(tx(1), k.clone(), LockMode::Exclusive, Duration::from_secs(5));
+    let mut upg_box = Box::pin(upg_fut);
+    // Poll once so tx1 registers as waiting for upgrade & arms CancelLockGuard with prev_held = Some(Shared)
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(std::future::Future::poll(upg_box.as_mut(), &mut cx).is_pending());
+    // Now release_all(tx1) and release_all(tx2) run BEFORE upg_box (CancelLockGuard) is dropped,
+    // and tx3 acquires Exclusive lock on k!
+    lm.release_all(tx(1), std::slice::from_ref(&k));
+    lm.release_all(tx(2), std::slice::from_ref(&k));
+    lm.lock(tx(3), k.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    // Now drop the cancelled upgrade future (triggers CancelLockGuard::drop)!
+    drop(upg_box);
+    // Release tx3; key k MUST have zero holders (no ghost tx1 Shared holder!)
+    lm.release_all(tx(3), std::slice::from_ref(&k));
+    assert_eq!(lm.held_entry_count(), 0, "R4-T2: CancelLockGuard::drop must never re-insert a released holder!");
+    // And tx4 must be able to acquire Exclusive(k) immediately
+    lm.lock(tx(4), k.clone(), LockMode::Exclusive, Duration::from_secs(1)).await.unwrap();
+    lm.release_all(tx(4), std::slice::from_ref(&k));
+
+    // R4-N10: active_tenant_rw_txn_count tracks only read-write transactions (not read-only)
+    let t1 = TenantContext::default_tenant();
+    let (tok_ro, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    assert_eq!(mgr.active_tenant_txn_count(1), 1);
+    assert_eq!(mgr.active_tenant_rw_txn_count(1), 0);
+    let (tok_rw, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    assert_eq!(mgr.active_tenant_txn_count(1), 2);
+    assert_eq!(mgr.active_tenant_rw_txn_count(1), 1);
+    mgr.rollback(1, tok_rw.tx_id).await.unwrap();
+    assert_eq!(mgr.active_tenant_rw_txn_count(1), 0);
+    mgr.rollback(1, tok_ro.tx_id).await.unwrap();
+    assert_eq!(mgr.active_tenant_txn_count(1), 0);
+}
+
+#[tokio::test]
+async fn idempotency_ttl_expiration_and_provisional_lock_release() {
+    use simpledb_common::codec::encode_idem_key;
+    use simpledb_storage::StorageEngine;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        gc_grace_period_secs: 0,
+        ..Default::default()
+    };
+    let storage = PrimaryStorage::open(scfg).await.unwrap();
+    let mgr = TxnManager::new(
+        "cell-ttl",
+        TxnConfig { lock_wait_timeout_ms: 500, interactive_tx_idle_ttl_secs: 30, idempotency_ttl_secs: 1, ..TxnConfig::default() },
+        storage.clone(),
+    );
+    let t = TenantContext::default_tenant();
+    let sc = mgr.scoped_storage(1);
+
+    // 1. Legacy unprefixed idempotency record remains readable (backward compatibility)
+    let legacy_payload = Bytes::from_static(br#"{"legacy":true}"#);
+    sc.commit_ops(
+        vec![WriteOp::Put { key: encode_idem_key(1, "legacy-order"), value: legacy_payload.clone() }],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mgr.lookup_idempotency(1, "legacy-order").await.unwrap(), Some(legacy_payload));
+
+    // 2. Commit with TTL=1s returns unwrapped payload immediately, expires after TTL, and is physically dropped on compaction
+    let payload = Bytes::from_static(br#"{"rows_affected":1}"#);
+    let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let k1 = encode_row_key(1, 1, &[Datum::Int64(1)]);
+    {
+        let arc = mgr.get_tx(1, tok.tx_id).await.unwrap();
+        let mut tx = arc.lock().await;
+        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), Bytes::from_static(b"v1")).await.unwrap();
+    }
+    let commit_lsn = mgr.commit(1, tok.tx_id, Durability::Sync, Some(("ttl-order-1".into(), payload.clone()))).await.unwrap();
+    assert_eq!(mgr.lookup_idempotency_with_lsn(1, "ttl-order-1").await.unwrap(), Some((payload, commit_lsn)));
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert_eq!(mgr.lookup_idempotency_with_lsn(1, "ttl-order-1").await.unwrap(), None, "expired idempotency key must return None");
+
+    storage.flush_memtable().await.unwrap();
+    let gc_lsn = storage.visible_lsn();
+    storage.compact_now(gc_lsn).await.unwrap();
+    assert_eq!(
+        storage.get_raw(&encode_idem_key(1, "ttl-order-1"), gc_lsn).await.unwrap(),
+        None,
+        "expired idempotency key must be physically deleted from bottommost SSTable"
+    );
+
+    // 3. Provisional lock acquisition and release (semi-consistent read unlock)
+    let k2 = encode_row_key(1, 1, &[Datum::Int64(2)]);
+    let (tok_a, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    {
+        let arc = mgr.get_tx(1, tok_a.tx_id).await.unwrap();
+        let mut tx = arc.lock().await;
+        let (_, newly_locked_1) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap();
+        assert!(newly_locked_1);
+        let (_, newly_locked_again) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap();
+        assert!(!newly_locked_again, "re-locking an already held key must report newly_locked=false");
+
+        let (_, newly_locked_k2) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap();
+        assert!(newly_locked_k2);
+        // Release provisional lock on k2 (simulating post-lock predicate miss); must NOT keep k2 locked
+        if newly_locked_k2 {
+            tx.unlock_provisional(mgr.lock_manager(), &k2);
+        }
+    }
+    // Another transaction can immediately acquire Exclusive lock on k2 while tok_a is still open!
+    let (tok_b, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    mgr.lock_manager().lock(tok_b.tx_id, k2.clone(), LockMode::Exclusive, Duration::from_millis(100)).await.unwrap();
+    mgr.lock_manager().release_all(tok_b.tx_id, &[k2]);
+    mgr.rollback(1, tok_b.tx_id).await.unwrap();
+    mgr.rollback(1, tok_a.tx_id).await.unwrap();
+    assert_eq!(mgr.lock_manager().held_entry_count(), 0);
+}
+
+#[tokio::test]
+async fn sharded_deadlock_graphs_and_rw_snapshot_watermark_isolation() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let t1 = TenantContext::default_tenant();
+    let t2 = TenantContext { tenant_id: 2, tenant_slug: "t2".into(), ..TenantContext::default_tenant() };
+
+    // 1. Read-only interactive snapshot holds min_active_snapshot_lsn for MVCC GC,
+    //    but MUST NOT hold back min_active_rw_snapshot_lsn (used by online CREATE INDEX)!
+    let (tok_ro, ro_lsn) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    let sc1 = mgr.scoped_storage(1);
+    let new_lsn = sc1
+        .commit_ops(
+            vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(1)]), value: Bytes::from_static(b"v") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(new_lsn > ro_lsn);
+    assert_eq!(mgr.min_active_snapshot_lsn(), ro_lsn);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), mgr.engine().visible_lsn());
+
+    let (tok_rw, rw_lsn) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    let newer_lsn = sc1
+        .commit_ops(
+            vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(2)]), value: Bytes::from_static(b"v2") }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(newer_lsn > rw_lsn);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), rw_lsn);
+    mgr.rollback(1, tok_rw.tx_id).await.unwrap();
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), newer_lsn);
+    mgr.rollback(1, tok_ro.tx_id).await.unwrap();
+
+    // 2. Per-tenant sharded deadlock graphs detect deadlocks independently on tenant 1 & tenant 2 and aggregate diagnostics!
+    for tc in [&t1, &t2] {
+        let ((ta, _), (tb, _)) = (
+            mgr.begin(tc, IsolationLevel::RepeatableRead, false).unwrap(),
+            mgr.begin(tc, IsolationLevel::RepeatableRead, false).unwrap(),
+        );
+        let ka = encode_row_key(tc.tenant_id, 1, &[Datum::Int64(10)]);
+        let kb = encode_row_key(tc.tenant_id, 1, &[Datum::Int64(20)]);
+        let lm = mgr.lock_manager().clone();
+        lm.lock(ta.tx_id, ka.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+        lm.lock(tb.tx_id, kb.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+        let (lm_bg, a_id, kb_bg) = (lm.clone(), ta.tx_id, kb.clone());
+        let h = tokio::spawn(async move { lm_bg.lock(a_id, kb_bg, LockMode::Exclusive, Duration::from_secs(2)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(lm.lock(tb.tx_id, ka.clone(), LockMode::Exclusive, Duration::from_secs(2)).await, Err(DbError::Deadlock)));
+        lm.release_all(tb.tx_id, &[kb]);
+        h.await.unwrap().unwrap();
+        lm.release_all(ta.tx_id, &[ka]);
+        mgr.rollback(tc.tenant_id, ta.tx_id).await.unwrap();
+        mgr.rollback(tc.tenant_id, tb.tx_id).await.unwrap();
+    }
+    assert_eq!(mgr.lock_manager().deadlocks_total(), 2);
+    assert_eq!(mgr.lock_manager().recent_deadlocks().len(), 2);
+}

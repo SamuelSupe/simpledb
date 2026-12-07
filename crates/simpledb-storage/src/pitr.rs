@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -9,13 +10,13 @@ use simpledb_common::config::{CoordinatorConfig, EtcdCoordMode, ObjectStoreConfi
 use simpledb_common::{DbError, DbResult, Epoch, Lsn};
 
 use crate::cache::TieredCache;
-use crate::compaction::write_split_ssts;
+use crate::compaction::{ConcatSstCursor, write_sst};
 use crate::coord::{MetadataCommitBackend, build_metadata_backend};
 use crate::manifest::{
     EpochWalRange, Manifest, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id,
 };
-use crate::memtable::EntryValue;
-use crate::sstable::SstReader;
+use crate::memtable::{EntryValue, MemCursor, MemTable};
+use crate::sstable::{SstBuilder, SstCursor, SstReader};
 use crate::store::ObjectStoreClient;
 use crate::wal::{WalSegment, WriteOp, parse_any_wal_path, parse_wal_seq};
 
@@ -75,7 +76,7 @@ pub(crate) async fn discover_offline_epoch_history(src: &ObjectStoreClient, all_
         let expected_ep = wal_history.iter().filter(|r| seq >= r.first_wal_seq && seq <= r.last_wal_seq).map(|r| r.writer_epoch).max()
             .or_else(|| (seq > max_recorded_seq).then_some(tip_epoch));
         let chosen = if let Some(ep) = expected_ep {
-            opts.iter().find(|(e, _)| *e == Some(ep)).or_else(|| opts.iter().find(|(e, _)| e.is_none())).map(|(_, p)| p.clone())
+            opts.iter().rev().find(|(e, _)| *e == Some(ep)).or_else(|| opts.iter().find(|(e, _)| e.is_none())).map(|(_, p)| p.clone())
         } else {
             opts.iter().find(|(e, _)| e.is_none()).or_else(|| (opts.len() == 1).then(|| &opts[0])).map(|(_, p)| p.clone())
         };
@@ -193,33 +194,117 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
         }
     }
 
-    // 4. Materialize exact visible KV state at `target_lsn` across chosen manifest SSTs + replay WALs.
-    let mut state: BTreeMap<Bytes, (Lsn, EntryValue)> = BTreeMap::new();
-    let mut merge = |uk: Bytes, ts: Lsn, val: EntryValue| {
-        if ts > target_lsn || extract_tenant_id(&uk).is_some_and(|t| chosen_manifest.dropped_tenants.get(&t).is_some_and(|&d| d <= target_lsn)) { return; }
-        if state.get(&uk).is_none_or(|(prev, _)| ts >= *prev) { state.insert(uk, (ts, val)); }
-    };
-    for sst in chosen_manifest.l0_ssts.iter().chain(chosen_manifest.levels.iter().flatten()) {
-        if sst.min_ts > target_lsn { continue; }
-        for (ikey, val) in SstReader::open(src.clone(), cache.clone(), sst, 256 * 1024).await?.read_all_internal().await? {
-            let (uk, ts) = decode_mvcc_key(&ikey)?;
-            merge(Bytes::copy_from_slice(uk), ts, val);
-        }
-    }
+    // 4. Stream-merge exact visible KV state at `target_lsn` across chosen manifest SSTs + replay WALs
+    //    directly into <=32 MiB split L1 SSTs (O(replay_wals + 32 MiB) RAM instead of whole-DB BTreeMap!).
+    let mut dropped = chosen_manifest.dropped_tenants.clone();
+    let replay_mem = Arc::new(MemTable::new());
     for seg in &replay_wals {
+        for &(tid, dlsn) in &seg.dropped_tenants {
+            if dlsn <= target_lsn { dropped.entry(tid).and_modify(|cur| *cur = (*cur).min(dlsn)).or_insert(dlsn); }
+        }
         for rec in &seg.records {
             if rec.commit_ts > target_lsn { continue; }
             for op in &rec.ops {
-                let (uk, val) = match op { WriteOp::Put { key, value } => (key.clone(), EntryValue::Put(value.clone())), WriteOp::Delete { key } => (key.clone(), EntryValue::Delete) };
-                merge(uk, rec.commit_ts, val);
+                let (uk, val) = match op {
+                    WriteOp::Put { key, value } => (key.as_ref(), EntryValue::Put(value.clone())),
+                    WriteOp::Delete { key } => (key.as_ref(), EntryValue::Delete),
+                };
+                replay_mem.insert(uk, rec.commit_ts, val, seg.wal_seq);
             }
         }
     }
 
-    // 5. Write clean <=32 MiB split L1 SSTs + fresh Manifest to target_store.
-    let mut keys_restored = 0u64;
-    let live = state.into_iter().filter_map(|(uk, (ts, val))| matches!(val, EntryValue::Put(_)).then(|| { keys_restored += 1; (InternalKey::new(&uk, ts).0, val) }));
-    let ssts = write_split_ssts(&dst, 1, "compacted", 64 * 1024, 10, live).await?;
+    enum PitrSource {
+        Mem(MemCursor),
+        Single(Box<SstCursor>),
+        Concat(Box<ConcatSstCursor>),
+    }
+    impl PitrSource {
+        async fn next_internal(&mut self, skip_uk: Option<&[u8]>) -> DbResult<Option<(Bytes, EntryValue)>> {
+            match self {
+                Self::Mem(m) => Ok(m.next_internal(skip_uk)),
+                Self::Single(s) => s.next_internal(skip_uk).await,
+                Self::Concat(c) => c.next_internal().await,
+            }
+        }
+    }
+
+    let mut sources: Vec<PitrSource> = Vec::new();
+    if !replay_mem.is_empty() {
+        sources.push(PitrSource::Mem(replay_mem.cursor_all()));
+    }
+    for sst in chosen_manifest.l0_ssts.iter().rev() {
+        if sst.min_ts > target_lsn { continue; }
+        let r = SstReader::open(src.clone(), cache.clone(), sst, 256 * 1024).await?;
+        sources.push(PitrSource::Single(Box::new(r.into_cursor_all())));
+    }
+    for lvl in &chosen_manifest.levels {
+        let eligible: Vec<_> = lvl.iter().filter(|s| s.min_ts <= target_lsn).cloned().collect();
+        if eligible.is_empty() { continue; }
+        let disjoint = eligible.windows(2).all(|w| w[0].max_user_key < w[1].min_user_key);
+        if disjoint && eligible.len() > 1 {
+            sources.push(PitrSource::Concat(Box::new(ConcatSstCursor::new(src.clone(), cache.clone(), 256 * 1024, eligible))));
+        } else {
+            for sst in &eligible {
+                let r = SstReader::open(src.clone(), cache.clone(), sst, 256 * 1024).await?;
+                sources.push(PitrSource::Single(Box::new(r.into_cursor_all())));
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<Reverse<(InternalKey, usize)>> = BinaryHeap::with_capacity(sources.len());
+    let mut pending_vals: Vec<Option<EntryValue>> = vec![None; sources.len()];
+    for (idx, s) in sources.iter_mut().enumerate() {
+        if let Some((ikey, val)) = s.next_internal(None).await? {
+            pending_vals[idx] = Some(val);
+            heap.push(Reverse((InternalKey::from_raw(ikey), idx)));
+        }
+    }
+
+    const TARGET_SST_BYTES: usize = 32 * 1024 * 1024;
+    let (mut ssts, mut builder, mut approx_bytes, mut cur_sst_uk) = (Vec::new(), SstBuilder::new(64 * 1024, 10), 0usize, None::<Bytes>);
+    let (mut emitted_uk, mut keys_restored) = (None::<Bytes>, 0u64);
+
+    while let Some(Reverse((InternalKey(ikey), src_idx))) = heap.pop() {
+        let val = pending_vals[src_idx].take().expect("pending pitr merge val");
+        let (uk, ts) = decode_mvcc_key(&ikey)?;
+        if emitted_uk.as_deref() == Some(uk) {
+            if let Some((nk, nv)) = sources[src_idx].next_internal(Some(uk)).await? {
+                pending_vals[src_idx] = Some(nv);
+                heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+            }
+            continue;
+        }
+        if ts > target_lsn {
+            if let Some((nk, nv)) = sources[src_idx].next_internal(None).await? {
+                pending_vals[src_idx] = Some(nv);
+                heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+            }
+            continue;
+        }
+        let resolved_uk = ikey.slice(..uk.len());
+        if let Some((nk, nv)) = sources[src_idx].next_internal(Some(&resolved_uk)).await? {
+            pending_vals[src_idx] = Some(nv);
+            heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+        }
+        emitted_uk = Some(resolved_uk.clone());
+        if extract_tenant_id(&resolved_uk).is_some_and(|t| dropped.get(&t).is_some_and(|&d| d <= target_lsn)) { continue; }
+        if !matches!(val, EntryValue::Put(_)) { continue; }
+
+        if approx_bytes >= TARGET_SST_BYTES && cur_sst_uk.as_deref() != Some(resolved_uk.as_ref()) && !builder.is_empty() {
+            let flushed = std::mem::replace(&mut builder, SstBuilder::new(64 * 1024, 10));
+            ssts.push(write_sst(&dst, 1, "compacted", flushed).await?);
+            approx_bytes = 0;
+        }
+        cur_sst_uk = Some(resolved_uk);
+        approx_bytes += ikey.len() + val.approx_len() + 16;
+        builder.add(ikey, val)?;
+        keys_restored += 1;
+    }
+    if !builder.is_empty() {
+        ssts.push(write_sst(&dst, 1, "compacted", builder).await?);
+    }
+
     let sst_bytes = ssts.iter().map(|s| s.file_size).sum();
     let mut dst_manifest = Manifest::initial();
     dst_manifest.last_flushed_ts = target_lsn;

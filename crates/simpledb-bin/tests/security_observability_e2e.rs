@@ -258,7 +258,8 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
     assert_eq!(txns_resp["active_count"], 2);
     let locks_resp: Value = client.get(format!("{url}/v1/admin/diagnostics/locks"))
         .header("authorization", "Bearer adm-secret").send().await.unwrap().json().await.unwrap();
-    assert_eq!(locks_resp["held_keys"], 2);
+    // 2 row X-locks (id=1, id=2) + 1 shared table catalog MDL lock (BUG-Q1 DDL/DML concurrency guard)
+    assert_eq!(locks_resp["held_keys"], 3);
 
     // Spawn Tx A waiting on row 2, then Tx B requests row 1 -> immediate Deadlock!
     let (c_bg, u_bg, k_bg, id_a_bg) = (client.clone(), url.clone(), t_key.clone(), id_a.clone());
@@ -338,5 +339,117 @@ async fn test_diagnostics_slow_queries_locks_deadlocks_txn_kill_audit_and_restar
         .json(&json!({"sql": "INSERT INTO acc (id, bal, note) VALUES (5, 500, 'blocked')"}))
         .send().await.unwrap();
     assert_eq!(over.status().as_u16(), 507);
+
+    // Deleting tenant must purge its in-memory Prometheus metric series & quota state!
+    let prom_before_del = client.get(format!("{url2}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(prom_before_del.contains(r#"tenant="quota_t""#));
+    assert_eq!(
+        client
+            .delete(format!("{url2}/v1/admin/tenants/quota_t"))
+            .header("authorization", "Bearer adm-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let prom_after_del = client.get(format!("{url2}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(!prom_after_del.contains(r#"tenant="quota_t""#), "deleted tenant metrics must be cleaned up");
     primary2.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_round3_durable_lsn_header_tx_token_validation_and_node_config_file() {
+    // 1. NodeFileConfig unified JSON config file loading & round-trip
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("simpledb.json");
+    let data_dir_a = tempfile::tempdir().unwrap();
+    let data_dir_b = tempfile::tempdir().unwrap();
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&json!({
+        "cell_id": "cell-alpha",
+        "storage": {
+            "object_store": { "LocalFs": { "root": data_dir_a.path().to_string_lossy() } },
+            "memtable_size_bytes": 4194304,
+            "block_cache_bytes": 16777216,
+            "group_commit_interval_ms": 2
+        },
+        "txn": {
+            "lock_wait_timeout_ms": 2500,
+            "interactive_tx_idle_ttl_secs": 45
+        },
+        "auth": {
+            "auth_enabled": false,
+            "admin_token": "cfg-adm"
+        },
+        "diagnostics": {
+            "slow_query_threshold_ms": 15
+        }
+    })).unwrap()).unwrap();
+
+    let loaded = simpledb_common::config::NodeFileConfig::load_from_json_file(cfg_path.to_str().unwrap()).unwrap();
+    assert_eq!(loaded.cell_id.as_deref(), Some("cell-alpha"));
+    assert_eq!(loaded.storage.as_ref().unwrap().memtable_size_bytes, 4_194_304);
+    assert_eq!(loaded.storage.as_ref().unwrap().block_cache_bytes, 16_777_216);
+    assert_eq!(loaded.txn.as_ref().unwrap().lock_wait_timeout_ms, 2_500);
+    assert_eq!(loaded.diagnostics.as_ref().unwrap().slow_query_threshold_ms, 15);
+
+    let scfg_a = loaded.storage.unwrap();
+    let txn_cfg = loaded.txn.unwrap();
+    let auth_cfg = loaded.auth.unwrap();
+    let opts = ServerOptions { diagnostics: loaded.diagnostics.unwrap(), ..ServerOptions::default() };
+
+    let primary_a = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-alpha", scfg_a.clone(), txn_cfg.clone(), auth_cfg.clone(), opts.clone()).await.unwrap();
+    let scfg_b = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: data_dir_b.path().to_string_lossy().into() }, group_commit_interval_ms: 2, ..StorageConfig::default() };
+    let primary_b = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-beta", scfg_b, txn_cfg.clone(), auth_cfg.clone(), opts.clone()).await.unwrap();
+
+    let client = build_http_client(None, 4, 5).unwrap();
+
+    // 2. X-DB-Durable-LSN header attached on queries, tx/begin, tx/commit + Prometheus durable_lsn & zero-IO tenant cache
+    let q_resp = client.post(format!("{}/v1/query", primary_a.url()))
+        .json(&json!({"sql": "CREATE TABLE d_t (id INT PRIMARY KEY)"}))
+        .send().await.unwrap();
+    assert_eq!(q_resp.status(), 200);
+    let vis_lsn: u64 = q_resp.headers().get("x-db-lsn").unwrap().to_str().unwrap().parse().unwrap();
+    let dur_lsn: u64 = q_resp.headers().get("x-db-durable-lsn").expect("X-DB-Durable-LSN header must be attached").to_str().unwrap().parse().unwrap();
+    assert_eq!(dur_lsn, vis_lsn, "Sync commit must advance X-DB-Durable-LSN == X-DB-LSN");
+
+    let prom = client.get(format!("{}/v1/metrics", primary_a.url())).send().await.unwrap().text().await.unwrap();
+    assert!(prom.contains("simpledb_durable_lsn{"));
+    assert!(prom.contains("simpledb_l2_plus_sst_count{"));
+
+    // Verify zero-I/O TenantRegistry::list_tenants_arc() returns identical cached Arc pointer across repeated scrapes
+    let t_list1 = primary_a.state.sql().tenants().list_tenants_arc().await.unwrap();
+    let t_list2 = primary_a.state.sql().tenants().list_tenants_arc().await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&t_list1, &t_list2), "list_tenants_arc must hit epoch cache with zero storage I/O");
+
+    // 3. Begin interactive tx on cell-alpha (epoch 1)
+    let beg_resp = client.post(format!("{}/v1/tx/begin", primary_a.url())).json(&json!({})).send().await.unwrap();
+    assert_eq!(beg_resp.status(), 200);
+    assert!(beg_resp.headers().contains_key("x-db-durable-lsn"));
+    let beg_body: Value = beg_resp.json().await.unwrap();
+    let tx_tok = beg_body["tx_id"].as_str().unwrap().to_string();
+
+    // 4. Cross-cell TxToken rejection: sending cell-alpha's token to cell-beta MUST fail with clear cell mismatch error!
+    let wrong_cell = client.post(format!("{}/v1/query", primary_b.url()))
+        .header("x-tx-id", &tx_tok)
+        .json(&json!({"sql": "SELECT 1"}))
+        .send().await.unwrap();
+    assert_eq!(wrong_cell.status(), 404);
+    let wrong_cell_body: Value = wrong_cell.json().await.unwrap();
+    let wc_msg = wrong_cell_body["error"]["message"].as_str().unwrap_or("");
+    assert!(wc_msg.contains("belongs to cell 'cell-alpha', not 'cell-beta'"), "expected cell mismatch diagnostic, got: {wc_msg}");
+
+    // 5. Stale writer_epoch TxToken rejection after Primary failover/restart (epoch 1 -> epoch 2)!
+    primary_a.shutdown().await;
+    let primary_a_restarted = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-alpha", scfg_a, txn_cfg, auth_cfg, opts).await.unwrap();
+    let stale_ep = client.post(format!("{}/v1/tx/commit", primary_a_restarted.url()))
+        .json(&json!({"tx_id": tx_tok}))
+        .send().await.unwrap();
+    assert_eq!(stale_ep.status(), 404);
+    let stale_body: Value = stale_ep.json().await.unwrap();
+    let se_msg = stale_body["error"]["message"].as_str().unwrap_or("");
+    assert!(se_msg.contains("stale writer_epoch"), "expected stale writer_epoch diagnostic, got: {se_msg}");
+
+    primary_a_restarted.shutdown().await;
+    primary_b.shutdown().await;
 }

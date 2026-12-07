@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use serde::Serialize;
+use simpledb_common::codec::extract_tenant_id;
 use simpledb_common::{DbError, DbResult, TxId, fnv1a_64, now_unix_ms};
 use tokio::sync::oneshot;
 
@@ -77,8 +78,39 @@ impl Holders {
 struct LockEntry { holders: Holders, waiters: VecDeque<Waiter> }
 
 #[derive(Default)]
-struct WaitGraphState { wait_for: HashMap<TxId, HashSet<TxId>>, deadlocks: VecDeque<DeadlockRecord>, deadlocks_total: u64 }
+struct WaitGraphState {
+    key_edges: HashMap<Bytes, Vec<(TxId, TxId)>>,
+    adj: HashMap<TxId, HashMap<TxId, u32>>,
+    deadlocks: VecDeque<DeadlockRecord>,
+    deadlocks_total: u64,
+}
 impl WaitGraphState {
+    fn sync_key(&mut self, key: &Bytes, entry: Option<&LockEntry>) {
+        if let Some(old) = self.key_edges.remove(key) {
+            for (u, v) in old {
+                if let Some(m) = self.adj.get_mut(&u) {
+                    if let Some(c) = m.get_mut(&v) { if *c <= 1 { m.remove(&v); } else { *c -= 1; } }
+                    if m.is_empty() { self.adj.remove(&u); }
+                }
+            }
+        }
+        let Some(e) = entry else { return; };
+        if e.waiters.is_empty() { return; }
+        let mut edges = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, w) in e.waiters.iter().enumerate() {
+            seen.clear();
+            e.holders.collect_blockers(w.tx_id, w.mode, &mut seen);
+            for prev in e.waiters.iter().take(i) {
+                if prev.tx_id != w.tx_id && !LockMode::compat(prev.mode, w.mode) { seen.insert(prev.tx_id); }
+            }
+            for &b in &seen {
+                edges.push((w.tx_id, b));
+                *self.adj.entry(w.tx_id).or_default().entry(b).or_insert(0) += 1;
+            }
+        }
+        if !edges.is_empty() { self.key_edges.insert(key.clone(), edges); }
+    }
     fn find_cycle(&self, waiter: TxId, targets: &HashSet<TxId>) -> Option<Vec<TxId>> {
         let (mut parent, mut stack, mut visited) = (HashMap::new(), Vec::with_capacity(targets.len()), HashSet::new());
         for &t in targets { parent.insert(t, waiter); stack.push(t); }
@@ -89,8 +121,8 @@ impl WaitGraphState {
                 cycle.reverse();
                 return Some(cycle);
             }
-            if visited.insert(cur) && let Some(nexts) = self.wait_for.get(&cur) {
-                for &nxt in nexts { parent.entry(nxt).or_insert(cur); stack.push(nxt); }
+            if visited.insert(cur) && let Some(nexts) = self.adj.get(&cur) {
+                for &nxt in nexts.keys() { parent.entry(nxt).or_insert(cur); stack.push(nxt); }
             }
         }
         None
@@ -100,13 +132,11 @@ impl WaitGraphState {
         if self.deadlocks.len() >= MAX_DEADLOCK_HISTORY { self.deadlocks.pop_front(); }
         self.deadlocks.push_back(DeadlockRecord { timestamp_unix_ms: now_unix_ms(), victim_tx_id, key_hex: hex::encode(key), blockers: blockers.iter().copied().collect(), cycle });
     }
-    fn remove_all_edges(&mut self, tx_id: TxId) {
-        self.wait_for.remove(&tx_id);
-        for set in self.wait_for.values_mut() { set.remove(&tx_id); }
-    }
 }
 
 #[inline] fn shard_idx(key: &[u8]) -> usize { (fnv1a_64(key) as usize) & (LOCK_SHARDS - 1) }
+/// Wait-for edges never cross tenants, so partitioning `wait_graphs` by `TenantId` eliminates global deadlock-graph contention!
+#[inline] fn wg_shard_idx(key: &[u8]) -> usize { (extract_tenant_id(key).unwrap_or(0) as usize) & (LOCK_SHARDS - 1) }
 
 fn drop_waiters(entry: &mut LockEntry, tx_id: TxId, active_waiters: &AtomicUsize) {
     let before = entry.waiters.len();
@@ -132,44 +162,48 @@ impl Drop for CancelLockGuard<'_> {
         let mut shard = self.mgr.shards[shard_idx(&self.key)].lock();
         if let Some(entry) = shard.get_mut(&self.key) {
             drop_waiters(entry, self.tx_id, &self.mgr.active_waiters);
-            entry.holders.restore(self.tx_id, self.prev_held);
+            // Only restore/downgrade if tx_id is STILL a holder (never re-insert after release_all).
+            if entry.holders.get(&self.tx_id).is_some() {
+                entry.holders.restore(self.tx_id, self.prev_held);
+            }
         }
-        // INV-NEW-06: remove ONLY outgoing wait edges for `tx_id`; preserve incoming edges for locks `tx_id` still holds!
-        self.mgr.wait_graph.lock().wait_for.remove(&self.tx_id);
-        self.mgr.wake_in_shard(&mut shard, &self.key);
+        self.mgr.wake_in_shard(&mut shard, &self.key, true);
     }
 }
 
-/// 64-shard lock manager (strict lock order: `shard -> wait_graph`) with inline single-holder fast path.
+/// 64-shard lock manager (strict lock order: `shards -> wait_graphs`) with inline single-holder fast path and per-tenant sharded deadlock graphs.
 pub struct LockManager {
     shards: [Mutex<HashMap<Bytes, LockEntry>>; LOCK_SHARDS],
-    wait_graph: Mutex<WaitGraphState>,
+    wait_graphs: [Mutex<WaitGraphState>; LOCK_SHARDS],
     active_waiters: AtomicUsize,
 }
 
 impl LockManager {
     pub fn new() -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::new(HashMap::new())), wait_graph: Mutex::new(WaitGraphState::default()), active_waiters: AtomicUsize::new(0) }
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
+            wait_graphs: std::array::from_fn(|_| Mutex::new(WaitGraphState::default())),
+            active_waiters: AtomicUsize::new(0),
+        }
     }
 
-    fn wake_in_shard(&self, shard: &mut HashMap<Bytes, LockEntry>, key: &Bytes) {
-        let Some(entry) = shard.get_mut(key) else { return; };
-        let mut woke_ids = Vec::new();
-        while let Some(front) = entry.waiters.front() {
-            let can_grant = if entry.holders.get(&front.tx_id).is_some() { entry.holders.len() == 1 } else { entry.holders.all_compat(front.mode) };
-            if !can_grant { break; }
-            let w = entry.waiters.pop_front().unwrap();
-            self.active_waiters.fetch_sub(1, Ordering::AcqRel);
-            woke_ids.push(w.tx_id);
-            if w.wake.is_closed() { continue; }
-            entry.holders.insert(w.tx_id, w.mode);
-            // INV-NEW-06: on dropped receiver, restore `prev_held` instead of removing, preserving upgrade holder's Shared lock!
-            if w.wake.send(Ok(())).is_err() { entry.holders.restore(w.tx_id, w.prev_held); }
+    fn wake_in_shard(&self, shard: &mut HashMap<Bytes, LockEntry>, key: &Bytes, sync_graph: bool) {
+        let had_waiters = shard.get(key).is_some_and(|e| !e.waiters.is_empty());
+        if let Some(entry) = shard.get_mut(key) {
+            while let Some(front) = entry.waiters.front() {
+                let can_grant = if entry.holders.get(&front.tx_id).is_some() { entry.holders.len() == 1 } else { entry.holders.all_compat(front.mode) };
+                if !can_grant { break; }
+                let w = entry.waiters.pop_front().unwrap();
+                self.active_waiters.fetch_sub(1, Ordering::AcqRel);
+                if w.wake.is_closed() { continue; }
+                entry.holders.insert(w.tx_id, w.mode);
+                // INV-NEW-06: on dropped receiver, restore `prev_held` instead of removing, preserving upgrade holder's Shared lock!
+                if w.wake.send(Ok(())).is_err() { entry.holders.restore(w.tx_id, w.prev_held); }
+            }
+            if entry.holders.is_empty() && entry.waiters.is_empty() { shard.remove(key); }
         }
-        if entry.holders.is_empty() && entry.waiters.is_empty() { shard.remove(key); }
-        if !woke_ids.is_empty() {
-            let mut wg = self.wait_graph.lock();
-            for id in woke_ids { wg.wait_for.remove(&id); }
+        if sync_graph || had_waiters {
+            self.wait_graphs[wg_shard_idx(key)].lock().sync_key(key, shard.get(key));
         }
     }
 
@@ -185,17 +219,19 @@ impl LockManager {
             if !is_upgrade {
                 for w in &entry.waiters { if w.tx_id != tx_id && !LockMode::compat(w.mode, mode) { blockers.insert(w.tx_id); } }
             }
-            {
-                let mut wg = self.wait_graph.lock();
-                if let Some(cycle) = wg.find_cycle(tx_id, &blockers) {
-                    wg.record_deadlock(tx_id, &key, &blockers, cycle);
-                    return Err(DbError::Deadlock);
-                }
-                wg.wait_for.entry(tx_id).or_default().extend(blockers);
-            }
             let (tx, rx) = oneshot::channel();
             let waiter = Waiter { tx_id, mode, prev_held, wake: tx };
             if is_upgrade { entry.waiters.push_front(waiter); } else { entry.waiters.push_back(waiter); }
+            {
+                let mut wg = self.wait_graphs[wg_shard_idx(&key)].lock();
+                wg.sync_key(&key, Some(entry));
+                if let Some(cycle) = wg.find_cycle(tx_id, &blockers) {
+                    if is_upgrade { entry.waiters.pop_front(); } else { entry.waiters.pop_back(); }
+                    wg.sync_key(&key, Some(entry));
+                    wg.record_deadlock(tx_id, &key, &blockers, cycle);
+                    return Err(DbError::Deadlock);
+                }
+            }
             self.active_waiters.fetch_add(1, Ordering::AcqRel);
             (rx, prev_held)
         };
@@ -211,13 +247,14 @@ impl LockManager {
         if keys.is_empty() { return; }
         for key in keys {
             let mut shard = self.shards[shard_idx(key)].lock();
+            let mut had = false;
             if let Some(entry) = shard.get_mut(key) {
+                had = !entry.waiters.is_empty();
                 entry.holders.remove(&tx_id);
                 drop_waiters(entry, tx_id, &self.active_waiters);
             }
-            self.wake_in_shard(&mut shard, key);
+            self.wake_in_shard(&mut shard, key, had);
         }
-        if self.active_waiters.load(Ordering::Acquire) > 0 { self.wait_graph.lock().remove_all_edges(tx_id); }
     }
 
     pub fn abort_waiters(&self, tx_id: TxId) {
@@ -235,15 +272,24 @@ impl LockManager {
                         } else { i += 1; }
                     }
                 }
-                self.wake_in_shard(&mut shard, &key);
+                self.wake_in_shard(&mut shard, &key, true);
             }
         }
-        self.wait_graph.lock().wait_for.remove(&tx_id);
     }
 
     pub fn held_entry_count(&self) -> usize { self.shards.iter().map(|s| s.lock().len()).sum() }
-    pub fn deadlocks_total(&self) -> u64 { self.wait_graph.lock().deadlocks_total }
-    pub fn recent_deadlocks(&self) -> Vec<DeadlockRecord> { self.wait_graph.lock().deadlocks.iter().cloned().collect() }
+    pub fn deadlocks_total(&self) -> u64 { self.wait_graphs.iter().map(|w| w.lock().deadlocks_total).sum() }
+    pub fn recent_deadlocks(&self) -> Vec<DeadlockRecord> {
+        let mut all = Vec::new();
+        for wg in &self.wait_graphs {
+            all.extend(wg.lock().deadlocks.iter().cloned());
+        }
+        all.sort_by_key(|r| r.timestamp_unix_ms);
+        if all.len() > MAX_DEADLOCK_HISTORY {
+            all.drain(..all.len() - MAX_DEADLOCK_HISTORY);
+        }
+        all
+    }
     pub fn snapshot_diagnostics(&self) -> LockDiagnosticsSnapshot {
         let (mut total_waiters, mut entries) = (0usize, Vec::new());
         for shard_m in &self.shards {

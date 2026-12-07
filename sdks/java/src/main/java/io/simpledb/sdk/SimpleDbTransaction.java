@@ -41,11 +41,36 @@ public final class SimpleDbTransaction implements AutoCloseable {
 
     public long commit() {
         if (closed) throw new IllegalStateException("transaction already closed");
-        closed = true;
-        Map<String, Object> res = client.postJsonWithTx("/v1/tx/commit", Map.of("tx_id", txId), txId, true, true);
-        long commitLsn = QueryResult.asLong(res.get("commit_lsn"), 0L);
-        client.observeLsn(commitLsn);
-        return commitLsn;
+        String idemKey = java.util.UUID.randomUUID().toString();
+        int maxAttempts = client.maxRetries() + 1;
+        SimpleDbError priorTransportErr = null;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (attempt > 0) client.backoffSleep(attempt);
+            try {
+                Map<String, Object> res = client.postJsonWithTxIdem("/v1/tx/commit", Map.of("tx_id", txId), txId, idemKey, false);
+                closed = true;
+                long commitLsn = QueryResult.asLong(res.get("commit_lsn"), 0L);
+                client.observeLsn(commitLsn);
+                return commitLsn;
+            } catch (SimpleDbError err) {
+                int st = err.httpStatus();
+                if (st == 429 && attempt + 1 < maxAttempts) continue;
+                if (st == 0) {
+                    priorTransportErr = err;
+                    if (attempt + 1 < maxAttempts) continue;
+                    throw err;
+                }
+                if (st == 404 && priorTransportErr != null) {
+                    closed = true;
+                    throw priorTransportErr;
+                }
+                if (st == 404 || st == 502 || st == 503 || st == 504) {
+                    closed = true;
+                }
+                throw err;
+            }
+        }
+        throw priorTransportErr != null ? priorTransportErr : new SimpleDbError(503, 1205, "HY000", "commit retries exhausted", true);
     }
 
     public void rollback() {

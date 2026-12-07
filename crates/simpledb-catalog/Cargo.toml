@@ -9,6 +9,7 @@ bincode.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
 hex.workspace = true
+moka.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

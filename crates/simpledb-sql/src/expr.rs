@@ -9,8 +9,8 @@ use simpledb_common::json_schema::CompiledSchema;
 use simpledb_common::jsonb::{JsonPath, Jsonb, JsonbRef};
 use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, cmp_str_ci};
 use sqlparser::ast::{
-    BinaryOperator, DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, InTarget, ObjectName, UnaryOperator, Value, visit_expressions_mut,
+    BinaryOperator, CastKind, DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    Ident, InTarget, ObjectName, TimezoneInfo, UnaryOperator, Value, visit_expressions_mut,
 };
 
 static JSON_PATH_CACHE: OnceLock<DashMap<String, Arc<JsonPath>>> = OnceLock::new();
@@ -153,8 +153,9 @@ pub fn datum_to_ast_expr(d: &Datum) -> Expr {
         Datum::Decimal(dec) => num(dec.is_sign_negative(), dec.abs().to_string()),
         Datum::String(s) => Expr::Value(Value::SingleQuotedString(s.clone()).into()),
         Datum::Bytes(b) => Expr::Value(Value::HexStringLiteral(hex::encode(b)).into()),
-        Datum::Date(_) | Datum::Timestamp(_) => Expr::Value(Value::SingleQuotedString(d.to_string_lossy().unwrap_or_default()).into()),
-        Datum::Jsonb(j) => Expr::Value(Value::SingleQuotedString(j.as_ref().to_json_string()).into()),
+        Datum::Date(_) => Expr::Cast { kind: CastKind::Cast, expr: Box::new(Expr::Value(Value::SingleQuotedString(d.to_string_lossy().unwrap_or_default()).into())), data_type: SqlDataType::Date, format: None },
+        Datum::Timestamp(_) => Expr::Cast { kind: CastKind::Cast, expr: Box::new(Expr::Value(Value::SingleQuotedString(d.to_string_lossy().unwrap_or_default()).into())), data_type: SqlDataType::Timestamp(None, TimezoneInfo::None), format: None },
+        Datum::Jsonb(j) => Expr::Cast { kind: CastKind::Cast, expr: Box::new(Expr::Value(Value::SingleQuotedString(j.as_ref().to_json_string()).into())), data_type: SqlDataType::JSON, format: None },
     }
 }
 
@@ -254,10 +255,18 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
         }
         Expr::Between { expr: target, negated, low, high } => {
             let (tv, lv, hv) = (eval_expr(target, row, scope)?, eval_expr(low, row, scope)?, eval_expr(high, row, scope)?);
-            if tv.is_null() || lv.is_null() || hv.is_null() { return Ok(Datum::Null); }
             let col = combine_collation_info(expr_collation_info(target, scope), combine_collation_info(expr_collation_info(low, scope), expr_collation_info(high, scope))).0;
-            let inside = cmp_datum_collation(&tv, &lv, col) != Ordering::Less && cmp_datum_collation(&tv, &hv, col) != Ordering::Greater;
-            Ok(Datum::Bool(if *negated { !inside } else { inside }))
+            let ge = (!tv.is_null() && !lv.is_null()).then(|| cmp_datum_collation(&tv, &lv, col) != Ordering::Less);
+            let le = (!tv.is_null() && !hv.is_null()).then(|| cmp_datum_collation(&tv, &hv, col) != Ordering::Greater);
+            let inside = match (ge, le) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            Ok(match inside {
+                Some(b) => Datum::Bool(if *negated { !b } else { b }),
+                None => Datum::Null,
+            })
         }
         Expr::Like { negated, expr: t, pattern: p, .. } | Expr::ILike { negated, expr: t, pattern: p, .. } => {
             let ci = matches!(expr, Expr::ILike { .. }) || combine_collation_info(expr_collation_info(t, scope), expr_collation_info(p, scope)).0.is_case_insensitive();
@@ -278,6 +287,12 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
                 if ok { return eval_expr(&cw.result, row, scope); }
             }
             match else_result { Some(e) => eval_expr(e, row, scope), None => Ok(Datum::Null) }
+        }
+        Expr::Substring { expr: inner, substring_from, substring_for, .. } => {
+            let s_val = eval_expr(inner, row, scope)?;
+            let from_val = match substring_from { Some(e) => eval_expr(e, row, scope)?, None => Datum::Int64(1) };
+            let for_val = match substring_for { Some(e) => Some(eval_expr(e, row, scope)?), None => None };
+            eval_substring(&s_val, &from_val, for_val.as_ref())
         }
         Expr::Function(func) => eval_function(func, row, scope),
         other => Err(DbError::Unsupported(format!("unsupported expression: {other}"))),
@@ -409,6 +424,22 @@ fn json_sub_opt(args: &[Datum], name: &str) -> DbResult<Option<Jsonb>> {
     else { Ok(Some(doc.into_owned())) }
 }
 
+fn eval_substring(s: &Datum, from: &Datum, len: Option<&Datum>) -> DbResult<Datum> {
+    if s.is_null() || from.is_null() || len.is_some_and(Datum::is_null) { return Ok(Datum::Null); }
+    let chars: Vec<char> = s.to_string_lossy().unwrap_or_default().chars().collect();
+    let pos = from.as_i64().unwrap_or(1);
+    let s_idx = if pos <= 1 { 0usize } else { usize::try_from(pos - 1).unwrap_or(chars.len()) };
+    if s_idx >= chars.len() { return Ok(Datum::String(String::new())); }
+    let end = match len {
+        None => chars.len(),
+        Some(l) => {
+            let take = l.as_i64().unwrap_or(0);
+            if take <= 0 { s_idx } else { s_idx.saturating_add(usize::try_from(take).unwrap_or(chars.len())).min(chars.len()) }
+        }
+    };
+    Ok(Datum::String(chars[s_idx..end].iter().collect()))
+}
+
 fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let (name, arg_exprs) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
     let args: Vec<Datum> = arg_exprs.iter().map(|e| eval_expr(e, row, scope)).collect::<DbResult<_>>()?;
@@ -451,12 +482,8 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "UPPER" | "UCASE" => Ok(args.first().and_then(|a| (!a.is_null()).then(|| Datum::String(a.to_string_lossy().unwrap_or_default().to_uppercase()))).unwrap_or(Datum::Null)),
         "TRIM" => Ok(args.first().and_then(|a| (!a.is_null()).then(|| Datum::String(a.to_string_lossy().unwrap_or_default().trim().to_string()))).unwrap_or(Datum::Null)),
         "SUBSTRING" | "SUBSTR" => {
-            req(2)?; if args[0].is_null() || args[1].is_null() { return Ok(Datum::Null); }
-            let chars: Vec<char> = args[0].to_string_lossy().unwrap_or_default().chars().collect();
-            let s_idx = (args[1].as_i64().unwrap_or(1) - 1).max(0) as usize;
-            if s_idx >= chars.len() { return Ok(Datum::String(String::new())); }
-            let end = args.get(2).map_or(chars.len(), |l| (s_idx + l.as_i64().unwrap_or(0).max(0) as usize).min(chars.len()));
-            Ok(Datum::String(chars[s_idx..end].iter().collect()))
+            req(2)?;
+            eval_substring(&args[0], &args[1], args.get(2))
         }
         "ABS" => match args.first().cloned().unwrap_or(Datum::Null) {
             Datum::Null => Ok(Datum::Null), Datum::Int64(i) => Ok(Datum::Int64(i.checked_abs().ok_or_else(|| DbError::DataOutOfRange("ABS(BIGINT) overflow".into()))?)),

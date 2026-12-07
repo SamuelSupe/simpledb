@@ -9,7 +9,7 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{any, get};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -18,14 +18,17 @@ use simpledb_common::{DbError, DbResult, Lsn, NodeRole, ReadPreference};
 use simpledb_server::openapi::{handle_docs_html, handle_openapi_json};
 use simpledb_server::otel::{HDR_TRACE_ID, HDR_TRACEPARENT, OtelTracer, TraceContext};
 use simpledb_server::protocol::{
-    HDR_AS_OF_LSN, HDR_MIN_LSN, HDR_READ_PREFERENCE, HDR_TX_ID, extract_bearer_token,
+    HDR_AS_OF_LSN, HDR_MIN_LSN, HDR_READ_PREFERENCE, HDR_READONLY, HDR_TX_ID, extract_bearer_token,
     extract_tenant_slug, extract_u64_header, header_str,
 };
 use simpledb_server::server::const_time_eq;
 use simpledb_server::tls::{build_http_client, build_tls_acceptor, serve_axum_with_optional_tls};
+use simpledb_server::ui::{handle_ui_index, handle_ui_wildcard};
 use simpledb_sql::{StatementKind, classify_sql};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::SizeAbove;
 use tower_http::cors::CorsLayer;
 
 use crate::pool::{CellPool, NodeTarget, RouterDirectory};
@@ -51,6 +54,8 @@ pub struct RouterOptions {
     pub ha_storage: Option<ObjectStoreConfig>,
     /// Optional pluggable HA coordinator (ObjectStore or Etcd Watch). Takes precedence over `ha_storage` when set.
     pub ha_coordinator: Option<CoordinatorConfig>,
+    /// Optional shared ObjectStore to persist multi-cell topology & tenant bindings across Router restarts/replicas.
+    pub topology_storage: Option<ObjectStoreConfig>,
     pub default_cell_id: Option<String>,
     pub otel: Option<OtelConfig>,
 }
@@ -116,51 +121,43 @@ pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: Str
         directory, admin_token: opts.admin_token, otel,
         primary_routed: Arc::new(AtomicU64::new(0)), replica_routed: Arc::new(AtomicU64::new(0)), replica_fallbacks: Arc::new(AtomicU64::new(0)),
     };
-    let app = Router::new().fallback(any(handle_proxy)).layer(CorsLayer::permissive()).with_state(state.clone());
+    let ui_routes = Router::new()
+        .route("/ui", get(handle_ui_index))
+        .route("/ui/", get(handle_ui_index))
+        .route("/ui/{*path}", get(handle_ui_wildcard))
+        .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
+    let app = Router::new()
+        .merge(ui_routes)
+        .fallback(any(handle_proxy))
+        .layer(tower_http::decompression::RequestDecompressionLayer::new())
+        .layer(CorsLayer::permissive())
+        .with_state(state.clone());
     let listener = TcpListener::bind(listen).await.map_err(|e| DbError::Internal(format!("router bind {listen}: {e}")))?;
     let addr = listener.local_addr().map_err(|e| DbError::Internal(format!("router local_addr: {e}")))?;
-    if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
-        let coord_cfg = opts.ha_coordinator.unwrap_or(CoordinatorConfig::ObjectStore);
-        match simpledb_storage::build_lease_backend(&coord_cfg, opts.ha_storage.as_ref()).await {
-            Ok(backend) => {
-                if let Ok(mut lease_rx) = backend.watch_published_lease(rx.clone()).await {
-                    let (dir, mut s_rx) = (state.directory.clone(), rx.clone());
-                    bg_handles.push(tokio::spawn(async move {
-                        let mut last_term = 0u64;
-                        let mut apply_if_newer = |lease: Option<simpledb_storage::LeaseRecord>| -> Option<String> {
-                            let l = lease?;
-                            if l.term > last_term {
-                                last_term = l.term;
-                                if dir.default_cell.primary().url != l.advertise_url.trim_end_matches('/') {
-                                    tracing::info!("Router HA watcher detected new leader (term={}): {}", l.term, l.advertise_url);
-                                    return Some(l.advertise_url);
-                                }
-                            }
-                            None
-                        };
-                        let init = lease_rx.borrow().clone();
-                        if let Some(l) = init && dir.default_cell.set_primary_with_term(l.advertise_url.clone(), Some(l.term)) {
-                            let _ = apply_if_newer(Some(l));
-                            dir.probe_cell(&dir.default_cell).await;
+    if let Some(ref topo_cfg) = opts.topology_storage {
+        match simpledb_storage::ObjectStoreClient::new(topo_cfg) {
+            Ok(store) => {
+                state.directory.set_topology_store(store);
+                let _ = state.directory.sync_topology_from_store().await;
+                let (sync_dir, mut sync_rx) = (state.directory.clone(), rx.clone());
+                bg_handles.push(tokio::spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            res = sync_rx.changed() => { if res.is_err() || *sync_rx.borrow() { break; } }
+                            _ = ticker.tick() => { let _ = sync_dir.sync_topology_from_store().await; }
                         }
-                        loop {
-                            tokio::select! {
-                                res = s_rx.changed() => { if res.is_err() || *s_rx.borrow() { break; } }
-                                res = lease_rx.changed() => {
-                                    if res.is_err() { break; }
-                                    let cur = lease_rx.borrow().clone();
-                                    if let Some(ref l) = cur && let Some(url) = apply_if_newer(cur.clone())
-                                        && dir.default_cell.set_primary_with_term(url, Some(l.term))
-                                    {
-                                        dir.probe_cell(&dir.default_cell).await;
-                                    }
-                                }
-                            }
-                        }
-                    }));
-                }
+                    }
+                }));
             }
-            Err(e) => tracing::warn!("Router HA coordinator init failed: {e}"),
+            Err(e) => tracing::warn!("Router topology_storage init failed: {e}"),
+        }
+    }
+    if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
+        let def_cid = state.directory.default_cell.cell_id.clone();
+        if let Some(jh) = state.directory.ensure_cell_ha_watcher(def_cid, opts.ha_storage, opts.ha_coordinator).await {
+            bg_handles.push(jh);
         }
     }
     let join_handle = tokio::spawn(serve_axum_with_optional_tls(listener, app, tls_acceptor, rx));
@@ -174,7 +171,14 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid body: {e}")).into_response())
 }
 
-#[derive(Deserialize)] struct UpsertCellReq { cell_id: String, primary_url: String, #[serde(default)] replica_urls: Vec<String> }
+#[derive(Deserialize)]
+struct UpsertCellReq {
+    cell_id: String,
+    primary_url: String,
+    #[serde(default)] replica_urls: Vec<String>,
+    #[serde(default)] ha_storage: Option<ObjectStoreConfig>,
+    #[serde(default)] ha_coordinator: Option<CoordinatorConfig>,
+}
 #[derive(Deserialize)] struct SetPrimaryReq { primary_url: String, #[serde(default)] term: Option<u64> }
 #[derive(Deserialize)] struct ReplicaUrlReq { url: String }
 #[derive(Deserialize)] struct BindTenantCellReq { cell_id: String }
@@ -187,8 +191,13 @@ async fn handle_router_control(state: &RouterState, method: &Method, path: &str,
     if path == "/v1/router/topology" && *method == Method::GET { return Some(axum::Json(state.directory.topology_view()).into_response()); }
     if path == "/v1/router/cells" && *method == Method::POST {
         let req: UpsertCellReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) };
+        let cid = req.cell_id.clone();
         let pool = state.directory.upsert_cell(req.cell_id, req.primary_url, req.replica_urls);
+        if req.ha_storage.is_some() || req.ha_coordinator.is_some() {
+            let _ = state.directory.ensure_cell_ha_watcher(cid, req.ha_storage, req.ha_coordinator).await;
+        }
         state.directory.probe_cell(&pool).await;
+        let _ = state.directory.persist_topology().await;
         return Some((StatusCode::CREATED, axum::Json(pool.view())).into_response());
     }
     if let Some(rest) = path.strip_prefix("/v1/router/cells/") {
@@ -197,6 +206,7 @@ async fn handle_router_control(state: &RouterState, method: &Method, path: &str,
             let Some(pool) = state.directory.get_cell(cid) else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
             if pool.set_primary_with_term(req.primary_url, req.term) {
                 state.directory.probe_cell(&pool).await;
+                let _ = state.directory.persist_topology().await;
             }
             return Some(axum::Json(pool.view()).into_response());
         }
@@ -206,10 +216,13 @@ async fn handle_router_control(state: &RouterState, method: &Method, path: &str,
             if *method == Method::POST {
                 let added = pool.add_replica(req.url);
                 state.directory.probe_cell(&pool).await;
+                if added { let _ = state.directory.persist_topology().await; }
                 return Some(axum::Json(serde_json::json!({ "added": added, "cell": pool.view() })).into_response());
             }
             if *method == Method::DELETE {
-                return Some(axum::Json(serde_json::json!({ "removed": pool.remove_replica(&req.url), "cell": pool.view() })).into_response());
+                let removed = pool.remove_replica(&req.url);
+                if removed { let _ = state.directory.persist_topology().await; }
+                return Some(axum::Json(serde_json::json!({ "removed": removed, "cell": pool.view() })).into_response());
             }
         }
     }
@@ -218,6 +231,7 @@ async fn handle_router_control(state: &RouterState, method: &Method, path: &str,
         if !state.directory.bind_tenant_to_cell(slug.into(), req.cell_id.clone()) {
             return Some((StatusCode::NOT_FOUND, format!("cell '{}' not found", req.cell_id)).into_response());
         }
+        let _ = state.directory.persist_topology().await;
         return Some(axum::Json(serde_json::json!({ "tenant": slug, "cell_id": req.cell_id })).into_response());
     }
     Some((StatusCode::NOT_FOUND, "unknown router control route").into_response())
@@ -259,7 +273,7 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
 
     let tenant = extract_tenant_slug(&parts.headers);
     let cell = state.directory.resolve_cell(tenant);
-    let (route_to_replica, read_pref, min_lsn) = decide_routing(path, &parts.headers, &body_bytes);
+    let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
     let is_stream = path == "/v1/query/stream";
 
     if route_to_replica {
@@ -273,9 +287,18 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
                     ]);
                     return resp;
                 }
-                _ if read_pref != ReadPreference::Replica => { state.replica_fallbacks.fetch_add(1, Ordering::Relaxed); }
+                Err(_) if read_pref != ReadPreference::Replica => {
+                    replica.healthy.store(false, Ordering::Release);
+                    state.replica_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(_) if read_pref != ReadPreference::Replica => {
+                    state.replica_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(resp) => return resp,
-                Err(e) => return (StatusCode::BAD_GATEWAY, format!("replica error: {e}")).into_response(),
+                Err(e) => {
+                    replica.healthy.store(false, Ordering::Release);
+                    return json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("replica error: {e}"), true);
+                }
             }
         } else if read_pref == ReadPreference::Replica {
             return json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", "no healthy replica available for read_preference=replica", true);
@@ -296,13 +319,20 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
             state.otel.record_span_with(&tc, "router.forward", 3, false, || vec![
                 ("db.tenant".into(), tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), e.to_string()),
             ]);
-            (StatusCode::BAD_GATEWAY, format!("primary error: {e}")).into_response()
+            json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("primary error: {e}"), true)
         }
     }
 }
 
-fn decide_routing(path: &str, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
-    if !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty()) {
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key && !v.is_empty()).then_some(v)
+    })
+}
+
+fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
+    if !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty()) {
         return (false, ReadPreference::Primary, None);
     }
     let read_pref = header_str(headers, HDR_READ_PREFERENCE).map(|s| match s.to_ascii_lowercase().as_str() {
@@ -312,6 +342,22 @@ fn decide_routing(path: &str, headers: &HeaderMap, body: &Bytes) -> (bool, ReadP
     let min_lsn_hdr = extract_u64_header(headers, HDR_MIN_LSN);
     let as_of_hdr = extract_u64_header(headers, HDR_AS_OF_LSN);
     if read_pref == ReadPreference::Primary { return (false, read_pref, min_lsn_hdr); }
+
+    if path == "/v1/schema" {
+        if extract_query_param(query, "tx_id").is_some() { return (false, ReadPreference::Primary, None); }
+        let q_min = extract_query_param(query, "min_lsn").and_then(|v| v.parse().ok());
+        let q_as_of = extract_query_param(query, "as_of_lsn").and_then(|v| v.parse().ok());
+        let min_lsn = [min_lsn_hdr, q_min, as_of_hdr, q_as_of].into_iter().flatten().max();
+        return (true, read_pref, min_lsn);
+    }
+
+    // P2-6: Lightweight header fast path (`X-DB-Readonly: 1`) bypasses JSON body deserialization on large payloads!
+    if matches!(path, "/v1/query" | "/v1/query/stream")
+        && header_str(headers, HDR_READONLY).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        let min_lsn = [min_lsn_hdr, as_of_hdr].into_iter().flatten().max();
+        return (true, read_pref, min_lsn);
+    }
 
     if let Ok(peek) = serde_json::from_slice::<RoutingPeek<'_>>(body) {
         if peek.tx_id.is_some_and(|s| !s.is_empty()) { return (false, ReadPreference::Primary, None); }
@@ -336,7 +382,7 @@ async fn forward_request(
     let mut rb = client.request(req_method, format!("{}{}", target.url, path_and_query)).body(body.clone());
     if !stream_body { rb = rb.timeout(Duration::from_secs(60)); }
     for (k, v) in headers {
-        if !matches!(k.as_str(), "host" | "content-length" | "connection" | "transfer-encoding" | "accept-encoding" | "traceparent")
+        if !matches!(k.as_str(), "host" | "content-length" | "content-encoding" | "connection" | "transfer-encoding" | "accept-encoding" | "traceparent")
             && let Ok(val) = v.to_str()
         {
             rb = rb.header(k.as_str(), val);
@@ -356,6 +402,6 @@ async fn forward_request(
     }
     if !has_trace_hdr && let Ok(hv) = HeaderValue::from_str(trace_id) { builder = builder.header(HDR_TRACE_ID, hv); }
     builder = builder.header("x-db-routed-via", "simpledb-router");
-    if stream_body { Ok(builder.body(Body::from_stream(upstream.bytes_stream())).unwrap()) }
-    else { Ok(builder.body(Body::from(upstream.bytes().await?)).unwrap()) }
+    // P2-6: Stream all upstream responses zero-buffered instead of materializing full response payloads in Router RAM.
+    Ok(builder.body(Body::from_stream(upstream.bytes_stream())).unwrap())
 }

@@ -23,8 +23,8 @@ impl AtomicBucket {
         loop {
             let cur = self.next_allowed_ns.load(Ordering::Relaxed);
             let effective = cur.max(min_allowed);
-            if effective > now { return false; }
             let next = effective.saturating_add(step_ns);
+            if next > now { return false; }
             if self.next_allowed_ns.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                 return true;
             }
@@ -54,6 +54,10 @@ impl QuotaEnforcer {
 
     pub fn acquire(&self, tenant: &TenantContext, is_write: bool) -> DbResult<ConcurrencyGuard> {
         self.acquire_n(tenant, is_write, 1)
+    }
+
+    pub fn remove_tenant(&self, tid: TenantId) {
+        self.tenants.remove(&tid);
     }
 
     pub fn acquire_n(&self, tenant: &TenantContext, is_write: bool, cost: u32) -> DbResult<ConcurrencyGuard> {

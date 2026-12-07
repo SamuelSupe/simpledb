@@ -461,3 +461,326 @@ async fn test_gauntlet_p0_1_p0_2b_p1_16_p2_18_p2_19_p2_23_regressions() {
     router.shutdown().await;
     p1.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_audit_round3_fenced_reads_rbac_quota_batch_asof_and_create_index_idem() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() };
+    let scfg = StorageConfig { object_store: store.clone(), group_commit_interval_ms: 2, ..StorageConfig::default() };
+    let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm".into()) };
+
+    let p = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "c1", scfg.clone(), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+    let r = start_replica_node_with_options("127.0.0.1:0".parse().unwrap(), "c1", scfg, TxnConfig::default(), auth, Some(p.url()), ServerOptions::default()).await.unwrap();
+    let router = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), p.url(), vec![r.url()], RouterOptions { admin_token: Some("adm".into()), ..RouterOptions::default() }).await.unwrap();
+    let c = http();
+
+    // Provision tenant with low QPS quota (max_qps = 4, max_write_qps = 4) and issue ReadOnly key
+    let created: Value = c.post(format!("{}/v1/admin/tenants", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"slug": "aud3", "quota": {"max_qps": 4, "max_write_qps": 4, "max_concurrent_queries": 16, "max_active_txns": 16, "max_storage_bytes": 10485760, "max_scan_rows": 1000000, "max_query_timeout_ms": 5000}}))
+        .send().await.unwrap().json().await.unwrap();
+    let rw_key = created["initial_api_key"].as_str().unwrap().to_string();
+    let ro_resp: Value = c.post(format!("{}/v1/admin/tenants/aud3/keys", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"role": "read_only"})).send().await.unwrap().json().await.unwrap();
+    let ro_key = ro_resp["api_key"].as_str().unwrap().to_string();
+
+    // BUG-N7: GCRA burst limit rejects batch cost > max_qps AND /v1/tx/batch charges statements.len()
+    let big_batch = c.post(format!("{}/v1/query/batch", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}"))
+        .json(&json!({"queries": [{"sql":"SELECT 1"},{"sql":"SELECT 2"},{"sql":"SELECT 3"},{"sql":"SELECT 4"},{"sql":"SELECT 5"}]})).send().await.unwrap();
+    assert_eq!(big_batch.status(), 429, "BUG-N7: GCRA must reject batch cost > max_qps");
+    let big_txb = c.post(format!("{}/v1/tx/batch", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}"))
+        .json(&json!({"statements": [{"sql":"SELECT 1"},{"sql":"SELECT 2"},{"sql":"SELECT 3"},{"sql":"SELECT 4"},{"sql":"SELECT 5"}]})).send().await.unwrap();
+    assert_eq!(big_txb.status(), 429, "BUG-N7: /v1/tx/batch must charge statements.len() against write quota");
+
+    // Raise quota for functional tests
+    assert_eq!(c.patch(format!("{}/v1/admin/tenants/aud3", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"quota": {"max_qps": 500, "max_write_qps": 500, "max_concurrent_queries": 32, "max_active_txns": 32, "max_storage_bytes": 10485760, "max_scan_rows": 1000000, "max_query_timeout_ms": 5000}}))
+        .send().await.unwrap().status(), 200);
+
+    // Setup table + two databases
+    for sql in ["CREATE TABLE kv (id INT PRIMARY KEY, v INT)", "CREATE DATABASE db2", "INSERT INTO kv VALUES (1, 10)"] {
+        assert_eq!(c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}")).json(&json!({"sql": sql})).send().await.unwrap().status(), 200);
+    }
+    assert_eq!(c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("x-db-database", "db2").header("authorization", format!("Bearer {rw_key}")).json(&json!({"sql": "CREATE TABLE kv (id INT PRIMARY KEY, v INT)"})).send().await.unwrap().status(), 200);
+
+    // BUG-N6: CREATE INDEX honors Idempotency-Key on retry AND req_hash includes X-DB-Database header!
+    let idx1 = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}")).header("idempotency-key", "ik-idx-1")
+        .json(&json!({"sql": "CREATE INDEX idx_v ON kv (v)"})).send().await.unwrap();
+    assert_eq!(idx1.status(), 200);
+    let idx2 = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}")).header("idempotency-key", "ik-idx-1")
+        .json(&json!({"sql": "CREATE INDEX idx_v ON kv (v)"})).send().await.unwrap();
+    assert_eq!(idx2.status(), 200, "BUG-N6: CREATE INDEX idempotent retry must replay 200 OK");
+    assert_eq!(idx2.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
+
+    let ins_d1 = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("x-db-database", "default").header("authorization", format!("Bearer {rw_key}")).header("idempotency-key", "ik-db-scope")
+        .json(&json!({"sql": "INSERT INTO kv VALUES (2, 20)"})).send().await.unwrap();
+    assert_eq!(ins_d1.status(), 200);
+    let ins_d2 = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("x-db-database", "db2").header("authorization", format!("Bearer {rw_key}")).header("idempotency-key", "ik-db-scope")
+        .json(&json!({"sql": "INSERT INTO kv VALUES (2, 20)"})).send().await.unwrap();
+    assert_eq!(ins_d2.status(), 400, "BUG-N6: reusing Idempotency-Key across different X-DB-Database headers must be rejected");
+
+    // BUG-N8: /v1/query/batch honors X-DB-As-Of-LSN
+    let lsn_before_upd = p.state.sql().storage().visible_lsn();
+    assert_eq!(c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}"))
+        .json(&json!({"sql": "UPDATE kv SET v = 999 WHERE id = 1"})).send().await.unwrap().status(), 200);
+    let batch_asof: Value = c.post(format!("{}/v1/query/batch", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}"))
+        .header("x-db-as-of-lsn", lsn_before_upd.to_string())
+        .json(&json!({"queries": [{"sql": "SELECT v FROM kv WHERE id = 1"}]})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(batch_asof["results"][0]["rows"], json!([[10]]), "BUG-N8: /v1/query/batch must honor X-DB-As-Of-LSN");
+
+    // BUG-N4: ReadOnly key committing read_only tx on Primary does NOT advance visible_lsn, AND read_only tx commit on Replica succeeds!
+    let lsn_pre_ro = p.state.sql().storage().visible_lsn();
+    let ro_beg: Value = c.post(format!("{}/v1/tx/begin", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {ro_key}")).json(&json!({"read_only": true})).send().await.unwrap().json().await.unwrap();
+    let ro_tx = ro_beg["tx_id"].as_str().unwrap();
+    let ro_com = c.post(format!("{}/v1/tx/commit", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {ro_key}")).header("idempotency-key", "ro-bypass-try").json(&json!({"tx_id": ro_tx})).send().await.unwrap();
+    assert_eq!(ro_com.status(), 200);
+    assert_eq!(p.state.sql().storage().visible_lsn(), lsn_pre_ro, "BUG-N4: ReadOnly key /v1/tx/commit must NOT write WAL");
+    // Replica read_only tx begin + commit with Idempotency-Key succeeds (no 403 ReadOnly!)
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let rep_beg: Value = c.post(format!("{}/v1/tx/begin", r.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {ro_key}")).json(&json!({"read_only": true})).send().await.unwrap().json().await.unwrap();
+    let rep_tx = rep_beg["tx_id"].as_str().unwrap();
+    let rep_com = c.post(format!("{}/v1/tx/commit", r.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {ro_key}")).header("idempotency-key", "rep-ro-ik").json(&json!({"tx_id": rep_tx})).send().await.unwrap();
+    assert_eq!(rep_com.status(), 200, "BUG-N4: read_only tx commit on Replica must succeed even with Idempotency-Key");
+
+    // BUG-N1: Fenced Primary MUST reject BOTH reads and writes (no stale reads!)
+    p.state.primary_storage().unwrap().mark_fenced();
+    let fenced_read = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "aud3").header("authorization", format!("Bearer {rw_key}"))
+        .json(&json!({"sql": "SELECT v FROM kv WHERE id = 1"})).send().await.unwrap();
+    assert_eq!(fenced_read.status(), 503, "BUG-N1: fenced Primary MUST reject reads with 503!");
+
+    router.shutdown().await;
+    r.shutdown().await;
+    p.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_audit_round4_online_idx_no_deadlock_replica_auth_lsn_router_503_and_ro_tx_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() };
+    let scfg = StorageConfig { object_store: store.clone(), group_commit_interval_ms: 2, replica_poll_interval_ms: 25, ..StorageConfig::default() };
+    let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm".into()) };
+
+    let p = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "c1", scfg.clone(), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+    let r = start_replica_node_with_options("127.0.0.1:0".parse().unwrap(), "c1", scfg, TxnConfig::default(), auth, Some(p.url()), ServerOptions::default()).await.unwrap();
+    let router = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), p.url(), vec![r.url()], RouterOptions { admin_token: Some("adm".into()), ..RouterOptions::default() }).await.unwrap();
+    let c = http();
+
+    // R4-N3: Create tenant -> capture X-DB-LSN header -> immediately read on Replica with X-DB-Min-LSN -> must wait_for_lsn BEFORE auth and return 200 (not 404/401)!
+    let cr_resp = c.post(format!("{}/v1/admin/tenants", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"slug": "r4t"})).send().await.unwrap();
+    assert_eq!(cr_resp.status(), 201);
+    let create_lsn = cr_resp.headers().get("x-db-lsn").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).expect("X-DB-LSN must be attached on tenant create");
+    let created: Value = cr_resp.json().await.unwrap();
+    let rw_key = created["initial_api_key"].as_str().unwrap().to_string();
+    let key_id = created["tenant"]["api_keys"][0]["key_id"].as_str().unwrap().to_string();
+
+    let rep_q = c.post(format!("{}/v1/query", r.url()))
+        .header("x-db-tenant", "r4t").header("authorization", format!("Bearer {rw_key}"))
+        .header("x-db-min-lsn", create_lsn.to_string())
+        .json(&json!({"sql": "SELECT 1"})).send().await.unwrap();
+    assert_eq!(rep_q.status(), 200, "R4-N3: Replica must wait_for_lsn BEFORE authenticate_tenant!");
+
+    // R4-N3 security: Revoke key at lsn_rev, write secret at lsn_sec > lsn_rev; Replica query with revoked key + X-DB-Min-LSN=lsn_sec MUST fail 401!
+    let (_, extra_rw) = {
+        let ir: Value = c.post(format!("{}/v1/admin/tenants/r4t/keys", p.url())).header("authorization", "Bearer adm")
+            .json(&json!({"role": "read_write"})).send().await.unwrap().json().await.unwrap();
+        (ir["key_id"].as_str().unwrap().to_string(), ir["api_key"].as_str().unwrap().to_string())
+    };
+    assert_eq!(c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .json(&json!({"sql": "CREATE TABLE sec (id INT PRIMARY KEY, v INT)"})).send().await.unwrap().status(), 200);
+    assert_eq!(c.delete(format!("{}/v1/admin/tenants/r4t/keys/{key_id}", p.url())).header("authorization", "Bearer adm").send().await.unwrap().status(), 200);
+    let sec_ins = c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .json(&json!({"sql": "INSERT INTO sec VALUES (1, 42)"})).send().await.unwrap();
+    assert_eq!(sec_ins.status(), 200);
+    let sec_lsn = sec_ins.headers().get("x-db-lsn").unwrap().to_str().unwrap().to_string();
+    let revoked_read = c.post(format!("{}/v1/query", r.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {rw_key}"))
+        .header("x-db-min-lsn", &sec_lsn)
+        .json(&json!({"sql": "SELECT v FROM sec WHERE id = 1"})).send().await.unwrap();
+    assert_eq!(revoked_read.status(), 401, "R4-N3: revoked key must NEVER read post-revocation data via Replica wait_for_lsn!");
+
+    // R4-N6: In-flight RW tx committing with Idempotency-Key during MigratingReadOnly MUST persist & replay idempotency!
+    let beg: Value = c.post(format!("{}/v1/tx/begin", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx_id = beg["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(c.post(format!("{}/v1/query", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .header("x-tx-id", &tx_id).json(&json!({"sql": "INSERT INTO sec VALUES (2, 99)"})).send().await.unwrap().status(), 200);
+    assert_eq!(c.patch(format!("{}/v1/admin/tenants/r4t", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"status": "migrating_read_only"})).send().await.unwrap().status(), 200);
+    let com1 = c.post(format!("{}/v1/tx/commit", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .header("idempotency-key", "ik-mig-1").json(&json!({"tx_id": &tx_id})).send().await.unwrap();
+    assert_eq!(com1.status(), 200);
+    let com2 = c.post(format!("{}/v1/tx/commit", p.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .header("idempotency-key", "ik-mig-1").json(&json!({"tx_id": &tx_id})).send().await.unwrap();
+    assert_eq!(com2.status(), 200, "R4-N6: commit idempotency replay during MigratingReadOnly must return 200 OK");
+    assert_eq!(com2.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
+
+    // Restore Active & test R4-N1: synchronous CREATE INDEX + concurrent freeze_tenant_writes MUST NOT deadlock!
+    assert_eq!(c.patch(format!("{}/v1/admin/tenants/r4t", p.url())).header("authorization", "Bearer adm")
+        .json(&json!({"status": "active"})).send().await.unwrap().status(), 200);
+    let p_url = p.url();
+    let k_clone = extra_rw.clone();
+    let c_idx = http();
+    let idx_task = tokio::spawn(async move {
+        c_idx.post(format!("{p_url}/v1/query")).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {k_clone}"))
+            .json(&json!({"sql": "CREATE INDEX idx_sec_v ON sec (v)"})).send().await.unwrap().status()
+    });
+    let tid_r4 = p.state.sql().tenants().get_tenant("r4t").await.unwrap().unwrap().tenant_id;
+    let freeze_res = tokio::time::timeout(Duration::from_secs(2), async {
+        let _fg = p.state.sql().txn_manager().freeze_tenant_writes(tid_r4).await;
+    }).await;
+    assert!(freeze_res.is_ok(), "R4-N1: freeze_tenant_writes must NOT self-deadlock against synchronous CREATE INDEX!");
+    let idx_status = tokio::time::timeout(Duration::from_secs(3), idx_task).await.unwrap().unwrap();
+    assert_eq!(idx_status, 200);
+
+    // R4-N4: Router returns structured retryable 503 JSON when Primary is unreachable (not plain-text non-retryable 502!)
+    r.shutdown().await;
+    p.shutdown().await;
+    let down_resp = c.post(format!("{}/v1/query", router.url())).header("x-db-tenant", "r4t").header("authorization", format!("Bearer {extra_rw}"))
+        .json(&json!({"sql": "SELECT 1"})).send().await.unwrap();
+    assert_eq!(down_resp.status(), 503, "R4-N4: Router upstream transport error must return retryable 503 JSON!");
+    let down_body: Value = down_resp.json().await.unwrap();
+    assert_eq!(down_body["error"]["retryable"], json!(true));
+    router.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_round3_persistent_router_topology_per_cell_ha_readonly_header_and_paginated_migration() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let dir_topo = tempfile::tempdir().unwrap();
+
+    let store_a = ObjectStoreConfig::LocalFs { root: dir_a.path().to_string_lossy().into() };
+    let store_b = ObjectStoreConfig::LocalFs { root: dir_b.path().to_string_lossy().into() };
+    let store_topo = ObjectStoreConfig::LocalFs { root: dir_topo.path().to_string_lossy().into() };
+
+    let scfg_a = StorageConfig { object_store: store_a.clone(), group_commit_interval_ms: 2, replica_poll_interval_ms: 25, ..StorageConfig::default() };
+    let scfg_b = StorageConfig { object_store: store_b.clone(), group_commit_interval_ms: 2, replica_poll_interval_ms: 25, ..StorageConfig::default() };
+    let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm".into()) };
+
+    // Cell A: Primary A + Replica A
+    let primary_a = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-a", scfg_a.clone(), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+    let replica_a = start_replica_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-a", scfg_a, TxnConfig::default(), auth.clone(), Some(primary_a.url()), ServerOptions::default()).await.unwrap();
+
+    // Cell B: HA Primary B1 + HA Auto-Promote Standby B2 (non-default cell!)
+    let ha_b1 = HaConfig { enabled: true, node_id: "cell-b-p1".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: false, router_url: None, router_admin_token: None };
+    let primary_b1 = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-b", scfg_b.clone(), TxnConfig::default(), auth.clone(), ServerOptions { ha: Some(ha_b1), ..ServerOptions::default() }).await.unwrap();
+    let ha_b2 = HaConfig { enabled: true, node_id: "cell-b-p2".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: true, router_url: None, router_admin_token: None };
+    let standby_b2 = start_replica_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-b", scfg_b, TxnConfig::default(), auth, Some(primary_b1.url()), ServerOptions { ha: Some(ha_b2), ..ServerOptions::default() }).await.unwrap();
+
+    // Start Router 1 with default cell-a and persistent topology_storage
+    let router1 = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), primary_a.url(), vec![replica_a.url()], RouterOptions {
+        admin_token: Some("adm".into()),
+        default_cell_id: Some("cell-a".into()),
+        topology_storage: Some(store_topo.clone()),
+        ..RouterOptions::default()
+    }).await.unwrap();
+
+    let c = http();
+
+    // 1. Register non-default cell-b dynamically WITH ha_storage so Router spawns a dedicated HA lease watcher for cell-b!
+    let reg_b = c.post(format!("{}/v1/router/cells", router1.url()))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "cell_id": "cell-b",
+            "primary_url": primary_b1.url(),
+            "replica_urls": [standby_b2.url()],
+            "ha_storage": store_b
+        }))
+        .send().await.unwrap();
+    assert_eq!(reg_b.status(), 201);
+
+    // 2. Test X-DB-Readonly: 1 fast-path routing header on cell-a -> must route directly to Replica A!
+    let t_resp: Value = c.post(format!("{}/v1/admin/tenants", primary_a.url()))
+        .header("authorization", "Bearer adm")
+        .json(&json!({"slug": "mig_big"}))
+        .send().await.unwrap().json().await.unwrap();
+    let api_key = t_resp["initial_api_key"].as_str().unwrap().to_string();
+
+    let mk = c.post(format!("{}/v1/query", router1.url()))
+        .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({"sql": "CREATE TABLE rows_t (id BIGINT PRIMARY KEY, v VARCHAR(32))"}))
+        .send().await.unwrap();
+    assert_eq!(mk.status(), 200);
+    let mk_lsn = mk.headers().get("x-db-lsn").unwrap().to_str().unwrap().to_string();
+
+    // Insert 550 rows in 5 batches of 110 (exceeds 500-key cursor page size in Stage 1 migration!)
+    for batch in 0..5i64 {
+        let vals: Vec<String> = (1..=110i64).map(|k| {
+            let id = batch * 110 + k;
+            format!("({id}, 'v{id}')")
+        }).collect();
+        let sql = format!("INSERT INTO rows_t (id, v) VALUES {}", vals.join(","));
+        let r = c.post(format!("{}/v1/query", router1.url()))
+            .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+            .json(&json!({"sql": sql}))
+            .send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    // Read with X-DB-Readonly: 1 header -> Router bypasses body SQL parsing and routes to Replica A!
+    let ro_resp = c.post(format!("{}/v1/query", router1.url()))
+        .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+        .header("x-db-readonly", "1")
+        .header("x-db-min-lsn", &mk_lsn)
+        .json(&json!({"sql": "SELECT 1"}))
+        .send().await.unwrap();
+    assert_eq!(ro_resp.status(), 200);
+    assert_eq!(ro_resp.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()), Some("replica"));
+
+    // 3. Cursor-paginated Live Tenant Migration (> 500 keys!) from cell-a -> cell-b
+    let mig: Value = c.post(format!("{}/v1/admin/migrations", primary_a.url()))
+        .header("authorization", "Bearer adm")
+        .json(&json!({
+            "tenant_slug": "mig_big",
+            "target_cell_id": "cell-b",
+            "target_primary_url": primary_b1.url(),
+            "router_url": router1.url(),
+            "target_admin_token": "adm",
+            "router_admin_token": "adm"
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(mig["phase"], "completed", "paginated live migration failed: {mig}");
+    assert!(mig["keys_copied"].as_u64().unwrap() >= 550, "expected >= 550 keys copied across cursor pages, got: {mig}");
+
+    // 4. Cold-restart Router (router1 -> router2) initialized ONLY with cell-a + topology_storage!
+    // router2 MUST hydrate cell-b, its HA watcher, and the mig_big -> cell-b tenant binding from Object Storage!
+    router1.shutdown().await;
+    let router2 = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), primary_a.url(), vec![replica_a.url()], RouterOptions {
+        admin_token: Some("adm".into()),
+        default_cell_id: Some("cell-a".into()),
+        topology_storage: Some(store_topo),
+        ..RouterOptions::default()
+    }).await.unwrap();
+
+    let cnt: Value = c.post(format!("{}/v1/query", router2.url()))
+        .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({"sql": "SELECT COUNT(*) FROM rows_t"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(cnt["rows"][0][0], json!(550), "restarted Router must route mig_big to persisted cell-b with all 550 rows");
+
+    // 5. Per-cell HA Failover on non-default cell-b: kill primary_b1 -> standby_b2 promotes -> router2's cell-b HA watcher switches primary!
+    primary_b1.shutdown().await;
+    let mut failover_ok = false;
+    for _ in 0..45 {
+        let wr = c.post(format!("{}/v1/query", router2.url()))
+            .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+            .json(&json!({"sql": "INSERT INTO rows_t (id, v) VALUES (551, 'after-cell-b-failover')"}))
+            .send().await;
+        if let Ok(resp) = wr && resp.status().is_success() {
+            failover_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(failover_ok, "Router per-cell HA watcher for non-default cell-b must automatically discover promoted standby_b2!");
+
+    let cnt2: Value = c.post(format!("{}/v1/query", router2.url()))
+        .header("x-db-tenant", "mig_big").header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({"sql": "SELECT COUNT(*) FROM rows_t"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(cnt2["rows"][0][0], json!(551));
+
+    router2.shutdown().await;
+    standby_b2.shutdown().await;
+    replica_a.shutdown().await;
+    primary_a.shutdown().await;
+}

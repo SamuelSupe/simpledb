@@ -193,15 +193,26 @@ public final class SimpleDbClient {
     }
 
     Map<String, Object> postJsonWithTx(String path, Map<String, Object> body, String txId, boolean withIdem, boolean retryable) {
-        return sendJson("POST", path, body, withIdem, retryable, null, txId).body;
+        return sendJson("POST", path, body, withIdem ? UUID.randomUUID().toString() : null, retryable, null, txId).body;
     }
+
+    Map<String, Object> postJsonWithTxIdem(String path, Map<String, Object> body, String txId, String idemKey, boolean retryable) {
+        return sendJson("POST", path, body, idemKey, retryable, null, txId).body;
+    }
+
+    int maxRetries() { return opts.maxRetries; }
+
+    void backoffSleep(int attempt) { sleepBackoff(attempt); }
 
     private record ResponseEnvelope(Map<String, Object> body, String traceId) {}
 
-    @SuppressWarnings("unchecked")
     private ResponseEnvelope sendJson(String method, String path, Map<String, Object> body, boolean withIdem, boolean allowRetry, String traceparent, String txId) {
+        return sendJson(method, path, body, withIdem ? UUID.randomUUID().toString() : null, allowRetry, traceparent, txId);
+    }
+
+    @SuppressWarnings("unchecked")
+    private ResponseEnvelope sendJson(String method, String path, Map<String, Object> body, String idemKey, boolean allowRetry, String traceparent, String txId) {
         String jsonBody = body != null ? MiniJson.stringify(body) : null;
-        String idemKey = withIdem ? UUID.randomUUID().toString() : null;
         int maxAttempts = allowRetry ? opts.maxRetries + 1 : 1;
         RuntimeException lastErr = null;
 
@@ -266,7 +277,7 @@ public final class SimpleDbClient {
                 return new SimpleDbError(status, code, st, msg, retry);
             }
         } catch (RuntimeException ignored) {}
-        return new SimpleDbError(status, status, "HY000", body, status == 429 || status == 503);
+        return new SimpleDbError(status, status, "HY000", body, status == 429 || status == 502 || status == 503 || status == 504);
     }
 
     private static boolean looksLikeWrite(String sql) {
@@ -274,9 +285,14 @@ public final class SimpleDbClient {
         if (t.isEmpty()) return false;
         String first = t.split("\\s+", 2)[0].toUpperCase();
         return switch (first) {
-            case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH" -> {
+            case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN" -> {
                 String u = t.toUpperCase();
                 yield u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
+            }
+            case "WITH" -> {
+                String u = t.toUpperCase();
+                yield u.contains("INSERT") || u.contains("UPDATE") || u.contains("DELETE") || u.contains("REPLACE")
+                        || u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
             }
             default -> true;
         };

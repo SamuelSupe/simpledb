@@ -9,7 +9,7 @@ use simpledb_storage::StorageEngine;
 use simpledb_txn::{EphemeralTxGuard, TxnManager};
 
 use crate::executor::{ExecCtx, ExecutionOutput, FastPlan, execute_statement, try_execute_fast_plan};
-use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index};
+use crate::online_index::{IndexBuildJob, IndexJobRegistry, recover_orphan_write_only_indexes, start_online_create_index};
 use crate::parser::{ParsedSql, StatementKind, classify_statement, parse_mysql_sql};
 
 #[derive(Debug, Clone)]
@@ -41,7 +41,27 @@ impl SqlEngine {
     pub fn tenants(&self) -> &Arc<TenantRegistry> { &self.tenants }
     pub fn list_index_jobs(&self) -> Vec<IndexBuildJob> { self.index_jobs.iter().map(|e| e.value().clone()).collect() }
 
+    /// Resumes (or rolls back on constraint failure) any unfinished `IndexState::WriteOnly` online index builds after Primary restart/failover.
+    pub async fn recover_orphan_write_only_indexes(&self) -> DbResult<usize> {
+        recover_orphan_write_only_indexes(
+            self.engine.clone(),
+            self.txn_mgr.clone(),
+            self.catalog.clone(),
+            self.tenants.clone(),
+            self.index_jobs.clone(),
+            self.blob_inline_threshold,
+        )
+        .await
+    }
+
     pub async fn execute_create_index_online(&self, tenant: &TenantContext, database: &str, sql: &str, async_mode: bool) -> DbResult<ExecutionOutput> {
+        self.execute_create_index_online_with_idem(tenant, database, sql, async_mode, None).await
+    }
+
+    pub async fn execute_create_index_online_with_idem(
+        &self, tenant: &TenantContext, database: &str, sql: &str, async_mode: bool,
+        idempotency: Option<(String, bytes::Bytes)>,
+    ) -> DbResult<ExecutionOutput> {
         if self.engine.is_read_only() || tenant.is_read_only() { return Err(DbError::ReadOnly); }
         let plan = self.parse_cached(sql)?;
         let Some(sqlparser::ast::Statement::CreateIndex(ci)) = plan.parsed.statements.first().cloned() else {
@@ -50,7 +70,7 @@ impl SqlEngine {
         let job = start_online_create_index(
             self.engine.clone(), self.txn_mgr.clone(), self.catalog.clone(), self.tenants.clone(),
             self.index_jobs.clone(), tenant.clone(), database.to_string(), ci,
-            plan.parsed.inverted_index_hint, self.blob_inline_threshold, async_mode,
+            plan.parsed.inverted_index_hint, self.blob_inline_threshold, async_mode, idempotency,
         ).await?;
         let lsn = self.engine.visible_lsn();
         if async_mode {
@@ -86,6 +106,14 @@ impl SqlEngine {
     }
 
     pub async fn execute(&self, tenant: &TenantContext, opts: QueryRequestOpts, sql: &str, params: &[Datum]) -> DbResult<ExecutionOutput> {
+        self.execute_with_idem(tenant, opts, sql, params, None).await
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub async fn execute_with_idem(
+        &self, tenant: &TenantContext, opts: QueryRequestOpts, sql: &str, params: &[Datum],
+        idempotency: Option<(String, Box<dyn FnOnce(&ExecutionOutput) -> bytes::Bytes + Send>)>,
+    ) -> DbResult<ExecutionOutput> {
         if let Some(min_lsn) = opts.min_lsn { self.engine.wait_for_lsn(min_lsn, self.replica_lsn_wait_timeout).await?; }
         let plan = self.parse_cached(sql)?;
         if plan.parsed.statements.is_empty() { return Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn())); }
@@ -141,7 +169,11 @@ impl SqlEngine {
             Err(_) => Err(DbError::QueryLimitExceeded("query execution timeout exceeded".into())),
         };
         match exec_res {
-            Ok(mut out) => { out.lsn = tx.commit(opts.durability, None).await?; Ok(out) }
+            Ok(mut out) => {
+                let idem_pair = idempotency.map(|(k, f)| (k, f(&out)));
+                out.lsn = tx.commit(opts.durability, idem_pair).await?;
+                Ok(out)
+            }
             Err(e) => { tx.rollback(); Err(e) }
         }
     }
@@ -168,6 +200,9 @@ impl SqlEngine {
         for (sql, params) in statements {
             let plan = self.parse_cached(&sql)?;
             if plan.parsed.statements.is_empty() { results.push(ExecutionOutput::empty_ok(snap_lsn)); continue; }
+            if plan.parsed.statements.len() > 1 {
+                return Err(DbError::SemanticError("each statement entry in /v1/tx/batch must contain a single SQL statement".into()));
+            }
             let ctx = ExecCtx {
                 engine: &self.engine, scoped: &scoped, lock_mgr: self.txn_mgr.lock_manager(), catalog: &self.catalog,
                 tenants: &self.tenants, tenant, database: &cur_db, snapshot_lsn: tx.effective_read_ts(&self.engine), is_as_of: false,

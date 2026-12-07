@@ -31,7 +31,9 @@ public final class MiniJson {
         } else if (val instanceof byte[] raw) {
             StringBuilder hx = new StringBuilder(raw.length * 2);
             for (byte b : raw) hx.append(String.format("%02x", b & 0xff));
+            sb.append("{\"$smdb_hex\":");
             writeStr(hx.toString(), sb);
+            sb.append('}');
         } else if (val instanceof Map<?, ?> m) {
             sb.append('{');
             boolean first = true;

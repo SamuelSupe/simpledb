@@ -1,3 +1,5 @@
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -35,14 +37,74 @@ impl ObjectStoreMetrics {
 }
 
 #[derive(Clone)]
-pub struct ObjectStoreClient { op: Operator, metrics: Arc<ObjectStoreMetrics>, conditional_put_disabled: Arc<AtomicBool> }
+pub struct ObjectStoreClient {
+    op: Operator,
+    local_root: Option<Arc<PathBuf>>,
+    metrics: Arc<ObjectStoreMetrics>,
+    conditional_put_disabled: Arc<AtomicBool>,
+}
+
+fn resolve_local_path(root: &Path, rel: &str) -> DbResult<PathBuf> {
+    let mut out = root.to_path_buf();
+    for comp in Path::new(rel.trim_start_matches('/')).components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            _ => return Err(DbError::Storage(format!("invalid object path '{rel}'"))),
+        }
+    }
+    Ok(out)
+}
+
+fn sync_parent_dir(target: &Path) {
+    if let Some(parent) = target.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+fn write_local_atomic(root: &Path, rel: &str, data: &[u8], if_not_exists: bool) -> Result<(), ConditionalPutError> {
+    let target = resolve_local_path(root, rel).map_err(ConditionalPutError::Other)?;
+    let parent = target.parent().ok_or_else(|| ConditionalPutError::Other(DbError::Storage(format!("invalid target path '{rel}'"))))?;
+    std::fs::create_dir_all(parent).map_err(|e| ConditionalPutError::Other(DbError::Storage(format!("create dir for '{rel}': {e}"))))?;
+    let tmp = parent.join(format!(".smdb_tmp_{}", ulid::Ulid::new()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ConditionalPutError::Other(DbError::Storage(format!("local atomic write '{rel}': {e}"))));
+    }
+    if if_not_exists {
+        let link_res = std::fs::hard_link(&tmp, &target);
+        let _ = std::fs::remove_file(&tmp);
+        match link_res {
+            Ok(()) => { sync_parent_dir(&target); Ok(()) }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(ConditionalPutError::AlreadyExists),
+            Err(e) => Err(ConditionalPutError::Other(DbError::Storage(format!("local atomic link '{rel}': {e}")))),
+        }
+    } else {
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ConditionalPutError::Other(DbError::Storage(format!("local atomic rename '{rel}': {e}"))));
+        }
+        sync_parent_dir(&target);
+        Ok(())
+    }
+}
 
 impl ObjectStoreClient {
     pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> {
+        let mut local_root = None;
         let op = match config {
             ObjectStoreConfig::Memory => Operator::new(Memory::default()).map_err(|e| DbError::Storage(format!("opendal memory init: {e}")))?.layer(RetryLayer::new()),
             ObjectStoreConfig::LocalFs { root } => {
                 std::fs::create_dir_all(root).map_err(|e| DbError::Storage(format!("create local fs storage dir '{root}': {e}")))?;
+                local_root = Some(Arc::new(PathBuf::from(root)));
                 Operator::new(Fs::default().root(root)).map_err(|e| DbError::Storage(format!("opendal fs init: {e}")))?.layer(RetryLayer::new())
             }
             ObjectStoreConfig::S3(s3) => {
@@ -55,11 +117,11 @@ impl ObjectStoreClient {
                 Operator::new(b).map_err(|e| DbError::Storage(format!("opendal s3 init: {e}")))?.layer(RetryLayer::new())
             }
         };
-        Ok(Self { op, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { op, local_root, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
     }
 
     pub fn with_conditional_put_disabled(&self) -> Self {
-        Self { op: self.op.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) }
+        Self { op: self.op.clone(), local_root: self.local_root.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) }
     }
     pub fn metrics(&self) -> ObjectStoreMetricsSnapshot { self.metrics.snapshot() }
 
@@ -69,6 +131,14 @@ impl ObjectStoreClient {
         }
         let len = data.len() as u64;
         self.metrics.conditional_puts.fetch_add(1, Ordering::Relaxed);
+        if let Some(root) = self.local_root.clone() {
+            let rel = path.to_string();
+            let res = tokio::task::spawn_blocking(move || write_local_atomic(&root, &rel, &data, true))
+                .await
+                .map_err(|e| ConditionalPutError::Other(DbError::Internal(format!("local atomic task join: {e}"))))?;
+            if res.is_ok() { self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed); }
+            return res;
+        }
         match self.op.write_with(path, data).if_not_exists(true).await {
             Ok(_) => { self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed); Ok(()) }
             Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(ConditionalPutError::AlreadyExists),
@@ -79,6 +149,15 @@ impl ObjectStoreClient {
     pub async fn put(&self, path: &str, data: Bytes) -> DbResult<()> {
         let len = data.len() as u64;
         self.metrics.puts.fetch_add(1, Ordering::Relaxed);
+        if let Some(root) = self.local_root.clone() {
+            let rel = path.to_string();
+            tokio::task::spawn_blocking(move || write_local_atomic(&root, &rel, &data, false))
+                .await
+                .map_err(|e| DbError::Internal(format!("local atomic task join: {e}")))?
+                .map_err(|e| match e { ConditionalPutError::Other(db) => db, ConditionalPutError::AlreadyExists => DbError::Storage("unexpected AlreadyExists on put".into()) })?;
+            self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed);
+            return Ok(());
+        }
         self.op.write(path, data).await.map_err(|e| DbError::Storage(format!("opendal put '{path}': {e}")))?;
         self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed);
         Ok(())
@@ -111,7 +190,8 @@ impl ObjectStoreClient {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(DbError::Storage(format!("opendal list '{dir}': {e}"))),
         };
-        let mut out: Vec<(String, Option<u64>)> = entries.into_iter().filter(|e| e.metadata().is_file())
+        let mut out: Vec<(String, Option<u64>)> = entries.into_iter()
+            .filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_"))
             .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|ts| ts.into_inner().as_second().max(0) as u64))).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)

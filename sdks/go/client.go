@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -257,9 +258,13 @@ func looksLikeWrite(sql string) bool {
 	}
 	first := strings.ToUpper(fields[0])
 	switch first {
-	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH":
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN":
 		u := strings.ToUpper(sql)
 		return strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
+	case "WITH":
+		u := strings.ToUpper(sql)
+		return strings.Contains(u, "INSERT") || strings.Contains(u, "UPDATE") || strings.Contains(u, "DELETE") || strings.Contains(u, "REPLACE") ||
+			strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	default:
 		return true
 	}
@@ -315,11 +320,42 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, o
 	return c.doJSONWithTx(ctx, method, path, payload, opts, idem, "", allowRetry)
 }
 
+func normalizePayload(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		return map[string]string{"$smdb_hex": hex.EncodeToString(x)}
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizePayload(item)
+		}
+		return out
+	case []Statement:
+		out := make([]map[string]any, len(x))
+		for i, st := range x {
+			params := st.Params
+			if params == nil {
+				params = []any{}
+			}
+			out[i] = map[string]any{"sql": st.SQL, "params": normalizePayload(params)}
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizePayload(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload any, opts *QueryOptions, idem string, txID string, allowRetry bool) ([]byte, http.Header, error) {
 	var bodyBytes []byte
 	var err error
 	if payload != nil {
-		bodyBytes, err = json.Marshal(payload)
+		bodyBytes, err = json.Marshal(normalizePayload(payload))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -409,7 +445,7 @@ func parseAPIError(status int, body []byte) *Error {
 		Code:       status,
 		SQLState:   "HY000",
 		Message:    strings.TrimSpace(string(body)),
-		Retryable:  status == 429 || status == 503,
+		Retryable:  status == 429 || status == 502 || status == 503 || status == 504,
 	}
 }
 
@@ -465,6 +501,9 @@ func (c *Client) queryInternal(ctx context.Context, sql string, params []any, tx
 
 func (c *Client) QueryBatch(ctx context.Context, queries []Statement, opts *QueryOptions) (*QueryBatchResult, error) {
 	body := map[string]any{"queries": queries}
+	if opts != nil && opts.AsOfLSN != nil {
+		body["as_of_lsn"] = *opts.AsOfLSN
+	}
 	hasWrite := false
 	for _, q := range queries {
 		if looksLikeWrite(q.SQL) {
@@ -530,7 +569,7 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 	if opts != nil && opts.AsOfLSN != nil {
 		payload["as_of_lsn"] = *opts.AsOfLSN
 	}
-	bodyBytes, err := json.Marshal(payload)
+	bodyBytes, err := json.Marshal(normalizePayload(payload))
 	if err != nil {
 		return nil, err
 	}

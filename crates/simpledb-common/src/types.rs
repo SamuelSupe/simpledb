@@ -98,18 +98,90 @@ impl fmt::Display for DataType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FinNum { Dec(Decimal), Dyadic(u64) }
+
+#[inline]
+fn decode_f64_dyadic(f: f64) -> (bool, u64, i32) {
+    let bits = f.to_bits();
+    let sign = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp_bits > 0 { ((1u64 << 52) | frac, exp_bits - 1023 - 52) } else { (frac, 1 - 1023 - 52) };
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    (sign, m, e)
+}
+
+#[inline]
+fn u256_shl(v: u128, sh: u32) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let (w, b) = ((sh / 64) as usize, sh % 64);
+    let (lo, hi) = (v as u64, (v >> 64) as u64);
+    if w < 4 { out[w] |= lo << b; }
+    if b == 0 {
+        if w + 1 < 4 { out[w + 1] |= hi; }
+    } else {
+        if w + 1 < 4 { out[w + 1] |= (lo >> (64 - b)) | (hi << b); }
+        if w + 2 < 4 { out[w + 2] |= hi >> (64 - b); }
+    }
+    out
+}
+
+fn cmp_pos_f64_dec(f: f64, d: Decimal) -> Ordering {
+    if f >= 79_228_162_514_264_337_593_543_950_336.0 { return Ordering::Greater; }
+    if f < 1e-29 { return Ordering::Less; }
+    let (_, m_f, e) = decode_f64_dyadic(f);
+    let (m_d, s) = (d.mantissa().unsigned_abs(), d.scale());
+    let lhs_base = (m_f as u128) * 5u128.pow(s);
+    let shift = e + s as i32;
+    let (lhs, rhs) = if shift >= 0 { (u256_shl(lhs_base, shift as u32), u256_shl(m_d, 0)) }
+        else { (u256_shl(lhs_base, 0), u256_shl(m_d, (-shift) as u32)) };
+    for i in (0..4).rev() { match lhs[i].cmp(&rhs[i]) { Ordering::Equal => {} o => return o } }
+    Ordering::Equal
+}
+
+impl Ord for FinNum {
+    fn cmp(&self, o: &Self) -> Ordering {
+        match (*self, *o) {
+            (Self::Dec(a), Self::Dec(b)) => a.cmp(&b),
+            (Self::Dyadic(a), Self::Dyadic(b)) => f64::from_bits(a).total_cmp(&f64::from_bits(b)),
+            (Self::Dyadic(fb), Self::Dec(d)) => {
+                let f = f64::from_bits(fb);
+                if f < 0.0 { cmp_pos_f64_dec(-f, -d).reverse() } else { cmp_pos_f64_dec(f, d) }
+            }
+            (Self::Dec(d), Self::Dyadic(fb)) => {
+                let f = f64::from_bits(fb);
+                if f < 0.0 { cmp_pos_f64_dec(-f, -d) } else { cmp_pos_f64_dec(f, d).reverse() }
+            }
+        }
+    }
+}
+impl PartialOrd for FinNum { #[inline] fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CanonicalNum { NegInf, NegHuge(Reverse<u64>), NegDec(Decimal), NegTiny(Reverse<u64>), Zero, PosTiny(u64), PosDec(Decimal), PosHuge(u64), PosInf, Nan }
+pub enum CanonicalNum { NegInf, NegHuge(Reverse<u64>), NegFin(FinNum), NegTiny(Reverse<u64>), Zero, PosTiny(u64), PosFin(FinNum), PosHuge(u64), PosInf, Nan }
 impl CanonicalNum {
-    #[inline] pub fn from_i64(i: i64) -> Self { if i == 0 { Self::Zero } else if i < 0 { Self::NegDec(Decimal::from(i)) } else { Self::PosDec(Decimal::from(i)) } }
-    #[inline] pub fn from_decimal(d: Decimal) -> Self { let n = d.normalize(); if n.is_zero() { Self::Zero } else if n.is_sign_negative() { Self::NegDec(n) } else { Self::PosDec(n) } }
+    #[inline] pub fn from_i64(i: i64) -> Self { if i == 0 { Self::Zero } else if i < 0 { Self::NegFin(FinNum::Dec(Decimal::from(i))) } else { Self::PosFin(FinNum::Dec(Decimal::from(i))) } }
+    #[inline] pub fn from_decimal(d: Decimal) -> Self { let n = d.normalize(); if n.is_zero() { Self::Zero } else if n.is_sign_negative() { Self::NegFin(FinNum::Dec(n)) } else { Self::PosFin(FinNum::Dec(n)) } }
     pub fn from_f64(f: f64) -> Self {
         if f.is_nan() { return Self::Nan; } else if f == 0.0 { return Self::Zero; } else if f == f64::NEG_INFINITY { return Self::NegInf; } else if f == f64::INFINITY { return Self::PosInf; }
-        match Decimal::try_from(f).map(|d| d.normalize()) {
-            Ok(n) if n.is_zero() => if f.is_sign_negative() { Self::NegTiny(Reverse(f.abs().to_bits())) } else { Self::PosTiny(f.to_bits()) },
-            Ok(n) => if n.is_sign_negative() { Self::NegDec(n) } else { Self::PosDec(n) },
-            Err(_) => if f.is_sign_negative() { Self::NegHuge(Reverse(f.abs().to_bits())) } else { Self::PosHuge(f.to_bits()) },
-        }
+        let af = f.abs();
+        if af >= 79_228_162_514_264_337_593_543_950_336.0 { return if f < 0.0 { Self::NegHuge(Reverse(af.to_bits())) } else { Self::PosHuge(af.to_bits()) }; }
+        if af < 1e-29 { return if f < 0.0 { Self::NegTiny(Reverse(af.to_bits())) } else { Self::PosTiny(af.to_bits()) }; }
+        const MAX_DEC_MANT: u128 = (1u128 << 96) - 1;
+        let (sign, m, e) = decode_f64_dyadic(f);
+        let exact_dec = if (0..=95).contains(&e) {
+            (m as u128).checked_shl(e as u32).filter(|&v| v <= MAX_DEC_MANT)
+                .map(|v| Decimal::from_i128_with_scale(if sign { -(v as i128) } else { v as i128 }, 0).normalize())
+        } else if (-28..0).contains(&e) {
+            let s = (-e) as u32;
+            (m as u128).checked_mul(5u128.pow(s)).filter(|&v| v <= MAX_DEC_MANT)
+                .map(|v| Decimal::from_i128_with_scale(if sign { -(v as i128) } else { v as i128 }, s).normalize())
+        } else { None };
+        let fin = match exact_dec { Some(d) => FinNum::Dec(d), None => FinNum::Dyadic(f.to_bits()) };
+        if sign { Self::NegFin(fin) } else { Self::PosFin(fin) }
     }
 }
 
@@ -143,9 +215,24 @@ impl Datum {
             },
             DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
                 let v = match src {
-                    Self::Int64(i) => *i, Self::Bool(b) => i64::from(*b), Self::Float64(f) => f.round() as i64,
-                    Self::Decimal(d) => d.round().to_i64().ok_or_else(|| DbError::DataOutOfRange(format!("{d} out of BIGINT range")))?,
-                    Self::String(s) => s.trim().parse::<i64>().or_else(|_| s.trim().parse::<f64>().map(|f| f.round() as i64)).map_err(|_| te())?,
+                    Self::Int64(i) => *i,
+                    Self::Bool(b) => i64::from(*b),
+                    Self::Float64(f) => {
+                        if !f.is_finite() { return Err(DbError::DataOutOfRange(format!("{f} out of {ty} range"))); }
+                        let r = f.round();
+                        if r < (i64::MIN as f64) || r >= 9_223_372_036_854_775_808.0 { return Err(DbError::DataOutOfRange(format!("{f} out of {ty} range"))); }
+                        r as i64
+                    }
+                    Self::Decimal(d) => d.round().to_i64().ok_or_else(|| DbError::DataOutOfRange(format!("{d} out of {ty} range")))?,
+                    Self::String(s) => {
+                        let t = s.trim();
+                        if let Ok(i) = t.parse::<i64>() { i }
+                        else if let Ok(d) = t.parse::<Decimal>().or_else(|_| Decimal::from_scientific(t)) {
+                            d.round().to_i64().ok_or_else(|| DbError::DataOutOfRange(format!("{t} out of {ty} range")))?
+                        } else if matches!(t.parse::<f64>(), Ok(f) if f.is_finite()) {
+                            return Err(DbError::DataOutOfRange(format!("{t} out of {ty} range")));
+                        } else { return Err(te()); }
+                    }
                     _ => return Err(te()),
                 };
                 let (lo, hi) = match ty { DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64), DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64), DataType::Int => (i32::MIN as i64, i32::MAX as i64), _ => (i64::MIN, i64::MAX) };
@@ -192,6 +279,8 @@ impl Datum {
                 .or_else(|| n.as_u64().map(|u| if u <= i64::MAX as u64 { Self::Int64(u as i64) } else { Self::Decimal(Decimal::from(u)) }))
                 .unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0))),
             serde_json::Value::String(s) => Self::String(s.clone()),
+            serde_json::Value::Object(m) if m.len() == 1 && let Some(serde_json::Value::String(hx)) = m.get("$smdb_hex")
+                && let Ok(raw) = hex::decode(hx) => Self::Bytes(Bytes::from(raw)),
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => Self::Jsonb(Jsonb::from_serde_value(val)),
         }
     }

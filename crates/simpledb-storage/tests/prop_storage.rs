@@ -189,6 +189,7 @@ proptest! {
             let stale_seg = WalSegment {
                 writer_epoch: 1, wal_seq: 99999, min_ts: 1, max_ts: 99999, commit_unix_ms: 1, is_fence_marker: false,
                 records: vec![TxnWalRecord { commit_ts: 99999, tenant_id: 1, ops: vec![WriteOp::Put { key: k_t1.clone(), value: Bytes::from_static(b"STALE") }] }],
+                dropped_tenants: Vec::new(),
             };
             let ret_lsn = rep.apply_pushed_wal(stale_seg.encode().unwrap()).await.unwrap();
             assert_eq!(ret_lsn, lsn_before);

@@ -37,7 +37,7 @@ pub(crate) fn spawn_primary_lease_loop_with_backend(
     state: AppState, ha: HaConfig, advertise_url: String,
     initial_lease: Option<ClaimedLease>, existing_coord: Option<Arc<dyn LeaseBackend>>,
     mut shutdown_rx: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let coord = match existing_coord {
             Some(c) => c,
@@ -128,7 +128,7 @@ pub(crate) fn spawn_primary_lease_loop_with_backend(
                 }
             }
         }
-    });
+    })
 }
 
 /// Clock-skew-free Standby auto-failover loop supporting sub-100ms etcd Watch triggers + polling fallback (INV-GA-01A/B).
@@ -172,10 +172,12 @@ pub fn spawn_standby_failover_loop(
                 if last_progress.elapsed() < ttl * 2
                     && let Some(url) = leader_url
                     && url.trim_end_matches('/') != advertise_url.trim_end_matches('/')
-                    && let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(400), client.get(format!("{}/v1/health", url.trim_end_matches('/'))).send()).await
-                    && resp.status().is_success()
-                    && let Ok(body) = resp.json::<serde_json::Value>().await
-                    && body.get("role").and_then(|v| v.as_str()) == Some("primary")
+                    && tokio::time::timeout(Duration::from_millis(400), async {
+                        let resp = client.get(format!("{}/v1/health", url.trim_end_matches('/'))).timeout(Duration::from_millis(400)).send().await.ok()?;
+                        if !resp.status().is_success() { return None; }
+                        let body: serde_json::Value = resp.json().await.ok()?;
+                        (body.get("role").and_then(|v| v.as_str()) == Some("primary")).then_some(())
+                    }).await.ok().flatten().is_some()
                 { continue; }
             }
 
@@ -202,7 +204,8 @@ pub fn spawn_standby_failover_loop(
                                     state.ha_term.store(active_lease.record.term, Ordering::Release);
                                     state.ha_demoted.store(false, Ordering::Release);
                                     state.diagnostics.record_audit("ha.promote", &ha.node_id, None, &state.cell_id, "ok", format!("term={} writer_epoch={} url={advertise_url}", active_lease.record.term, new_epoch));
-                                    spawn_primary_lease_loop_with_backend(state.clone(), ha.clone(), advertise_url.clone(), Some(active_lease), Some(coord.clone()), shutdown_rx.clone());
+                                    let jh = spawn_primary_lease_loop_with_backend(state.clone(), ha.clone(), advertise_url.clone(), Some(active_lease), Some(coord.clone()), state.lease_shutdown_rx.clone());
+                                    *state.ha_lease_handle.lock().await = Some(jh);
                                     break;
                                 }
                                 Ok(false) | Err(_) => {

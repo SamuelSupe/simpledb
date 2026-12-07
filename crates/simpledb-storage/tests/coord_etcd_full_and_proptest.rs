@@ -231,7 +231,7 @@ impl MetadataCommitBackend for MockEtcdCluster {
             self.store.put(&obj_path, next.encode()?).await?;
             let new_ref = ManifestEntryRef {
                 manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term,
-                object_path: obj_path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts,
+                object_path: obj_path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: None,
             };
             let mut st = self.state.lock();
             let lease_ok = ha_lease_id.is_none_or(|lid| st.active_leases.contains_key(&lid) && st.ha_claim.as_ref().is_some_and(|(c, _)| *c == lid));
@@ -256,7 +256,7 @@ impl MetadataCommitBackend for MockEtcdCluster {
         self.store.put(&obj_path, encoded).await.map_err(ConditionalPutError::Other)?;
         let new_ref = ManifestEntryRef {
             manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term,
-            object_path: obj_path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts,
+            object_path: obj_path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: None,
         };
         let mut st = self.state.lock();
         let cur_hrev = st.manifest_head.as_ref().map_or(0, |(r, _)| *r);
@@ -420,6 +420,7 @@ async fn test_etcd_full_zero_conditional_put_full_lifecycle_and_offline_pitr() {
             commit_ts: lsn3, tenant_id: 1,
             ops: vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"EVIL_ORPHAN") }],
         }],
+        dropped_tenants: Vec::new(),
     };
     store.put(&zombie_wal_path, zombie_seg.encode().unwrap()).await.unwrap();
 

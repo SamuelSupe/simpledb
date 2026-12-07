@@ -27,3 +27,39 @@ async fn tenant_lifecycle_auth_and_path_dict_isolation() {
     assert_eq!(replica_catalog.lookup_path_id(ctx_rw.tenant_id, 10, 1, "$.user.city", None).await.unwrap(), Some(pid));
     assert_eq!(replica_catalog.lookup_path_id(1, 10, 1, "$.user.city", None).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn audit_round4_deleted_tenant_reimport_default_db_and_slug_validation_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }, group_commit_interval_ms: 2, ..Default::default() };
+    let engine = PrimaryStorage::open(scfg).await.unwrap();
+    let tenants = TenantRegistry::new(engine.clone());
+    tenants.bootstrap().await.unwrap();
+
+    // R4-CAT1: Deleting a tenant and later importing/re-creating the same slug MUST allocate a fresh tenant_id
+    // (never reusing the permanently tombstoned tenant_id in manifest.dropped_tenants!)
+    let (orig, _) = tenants.create_tenant("reborn".into(), None).await.unwrap();
+    let deleted_tid = tenants.delete_tenant("reborn").await.unwrap();
+    assert_eq!(deleted_tid, orig.tenant_id);
+    assert!(tenants.get_tenant("reborn").await.unwrap().is_none(), "deleted tenant slug must be removed");
+    let imported = tenants.ensure_imported_tenant(orig.clone()).await.unwrap();
+    assert_ne!(imported.tenant_id, orig.tenant_id, "R4-CAT1: imported tenant MUST get a fresh tenant_id!");
+    // Data written to the new tenant_id MUST be visible (not black-holed by dropped_tenants!)
+    let scoped = simpledb_storage::TenantScopedStorage::new(engine.clone(), imported.tenant_id);
+    let k = simpledb_common::codec::encode_row_key(imported.tenant_id, 1, &[simpledb_common::Datum::Int64(1)]);
+    let lsn = scoped.commit_ops(vec![simpledb_storage::WriteOp::Put { key: k.clone(), value: bytes::Bytes::from_static(b"alive") }], simpledb_common::Durability::Sync).await.unwrap();
+    assert_eq!(scoped.get(&k, lsn).await.unwrap(), Some(bytes::Bytes::from_static(b"alive")));
+
+    // R4-N2: Oversized/invalid tenant slugs are rejected immediately without touching storage or caching
+    let huge_slug = "x".repeat(200);
+    assert!(tenants.get_tenant_arc(&huge_slug).await.unwrap().is_none());
+    assert!(tenants.get_tenant_arc("bad/slug").await.unwrap().is_none());
+
+    // R4-CAT4: DROP DATABASE default MUST be forbidden!
+    let txn_mgr = TxnManager::new("c1", TxnConfig::default(), engine.clone());
+    let catalog = CatalogManager::new(engine.clone());
+    let def_ctx = simpledb_common::TenantContext::default_tenant();
+    let mut tx = txn_mgr.begin_ephemeral(&def_ctx, IsolationLevel::RepeatableRead, false).unwrap();
+    assert!(matches!(catalog.drop_database(1, "default", false, &mut tx, txn_mgr.lock_manager()).await, Err(DbError::Forbidden(_))));
+    txn_mgr.rollback_ephemeral(tx);
+}

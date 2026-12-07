@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DbError, DbResult};
 use crate::jsonb::{CanonicalJsonVal, Jsonb};
-use crate::types::{CanonicalNum, DatabaseId, Datum, IndexId, Lsn, PathId, TableId, TenantId};
+use crate::types::{CanonicalNum, DatabaseId, Datum, FinNum, IndexId, Lsn, PathId, TableId, TenantId};
 
 pub const NS_CLUSTER_META: u8 = 0x00; pub const NS_TENANT: u8 = 0x01;
 pub const TENANT_NS_CATALOG: u8 = 0x00; pub const TENANT_NS_DATA: u8 = 0x01;
@@ -69,6 +69,30 @@ pub fn encode_next_object_id_key(tid: TenantId) -> Bytes { cat_key(tid, b"meta/n
 pub fn encode_jpath_key(tid: TenantId, t: TableId, i: IndexId, p: &str) -> Bytes { cat_key(tid, b"jpath/", &[t, i], p.as_bytes()) }
 pub fn encode_jpath_prefix(tid: TenantId, t: TableId, i: IndexId) -> Bytes { cat_key(tid, b"jpath/", &[t, i], &[]) }
 pub fn encode_idem_key(tid: TenantId, k: &str) -> Bytes { cat_key(tid, b"idem/", &[], k.as_bytes()) }
+const IDEM_VAL_MAGIC: [u8; 4] = *b"IDM1";
+#[inline]
+pub fn is_idem_key(k: &[u8]) -> bool {
+    k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_CATALOG && k[10..15] == *b"idem/"
+}
+pub fn encode_idem_value(expires_at_unix_ms: u64, payload: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(12 + payload.len());
+    b.put_slice(&IDEM_VAL_MAGIC);
+    b.put_u64_le(expires_at_unix_ms);
+    b.put_slice(payload);
+    b.freeze()
+}
+#[inline]
+pub fn decode_idem_value(raw: &Bytes) -> (Option<u64>, Bytes) {
+    if raw.len() >= 12 && raw[..4] == IDEM_VAL_MAGIC {
+        (Some(u64::from_le_bytes(raw[4..12].try_into().unwrap())), raw.slice(12..))
+    } else {
+        (None, raw.clone())
+    }
+}
+#[inline]
+pub fn is_idem_value_expired(raw: &[u8], now_unix_ms: u64) -> bool {
+    raw.len() >= 12 && raw[..4] == IDEM_VAL_MAGIC && now_unix_ms >= u64::from_le_bytes(raw[4..12].try_into().unwrap())
+}
 
 pub fn encode_table_row_prefix(tid: TenantId, t: TableId) -> Bytes { data_pfx(tid, t, Some(DATA_TAG_ROW), 0).freeze() }
 pub fn encode_table_all_data_prefix(tid: TenantId, t: TableId) -> Bytes { data_pfx(tid, t, None, 0).freeze() }
@@ -161,10 +185,10 @@ pub fn encode_canonical_json_val(val: &CanonicalJsonVal, out: &mut BytesMut) {
             out.put_u8(CJ_NUMBER);
             match *n {
                 CanonicalNum::NegInf => out.put_u8(CN_NEG_INF), CanonicalNum::NegHuge(Reverse(b)) => { out.put_u8(CN_NEG_HUGE); out.put_u64(!b); }
-                CanonicalNum::NegDec(d) => { out.put_u8(CN_NEG_DEC); encode_decimal_memcomparable(d, out); }
+                CanonicalNum::NegFin(f) => { out.put_u8(CN_NEG_DEC); encode_fin_memcomparable(f, out); }
                 CanonicalNum::NegTiny(Reverse(b)) => { out.put_u8(CN_NEG_TINY); out.put_u64(!b); }
                 CanonicalNum::Zero => out.put_u8(CN_ZERO), CanonicalNum::PosTiny(b) => { out.put_u8(CN_POS_TINY); out.put_u64(b); }
-                CanonicalNum::PosDec(d) => { out.put_u8(CN_POS_DEC); encode_decimal_memcomparable(d, out); }
+                CanonicalNum::PosFin(f) => { out.put_u8(CN_POS_DEC); encode_fin_memcomparable(f, out); }
                 CanonicalNum::PosHuge(b) => { out.put_u8(CN_POS_HUGE); out.put_u64(b); }
                 CanonicalNum::PosInf => out.put_u8(CN_POS_INF), CanonicalNum::Nan => out.put_u8(CN_NAN),
             }
@@ -222,6 +246,47 @@ pub fn encode_bytes_ascending(data: &[u8], out: &mut BytesMut) {
 }
 #[inline] pub fn skip_bytes_ascending(input: &[u8]) -> DbResult<&[u8]> { walk_bytes_ascending(input, None) }
 pub fn decode_bytes_ascending(input: &[u8]) -> DbResult<(Vec<u8>, &[u8])> { let mut v = Vec::new(); let r = walk_bytes_ascending(input, Some(&mut v))?; Ok((v, r)) }
+
+fn encode_fin_memcomparable(fin: FinNum, out: &mut BytesMut) {
+    match fin {
+        FinNum::Dec(d) => encode_decimal_memcomparable(d, out),
+        FinNum::Dyadic(bits) => {
+            let neg = (bits >> 63) != 0;
+            let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+            let frac = bits & ((1u64 << 52) - 1);
+            let (mut m, mut e) = if exp_bits > 0 { ((1u64 << 52) | frac, exp_bits - 1023 - 52) } else { (frac, 1 - 1023 - 52) };
+            let tz = m.trailing_zeros(); m >>= tz; e += tz as i32;
+            // Exact decimal digits of m * 2^e (m < 2^53, |f| in [1e-29, 2^96)) via base-1e9 limbs.
+            let mut limbs: Vec<u32> = vec![(m % 1_000_000_000) as u32];
+            if m >= 1_000_000_000 { limbs.push((m / 1_000_000_000) as u32); }
+            let mul_small = |ls: &mut Vec<u32>, k: u64| {
+                let mut carry = 0u64;
+                for l in ls.iter_mut() { let v = (*l as u64) * k + carry; *l = (v % 1_000_000_000) as u32; carry = v / 1_000_000_000; }
+                while carry > 0 { ls.push((carry % 1_000_000_000) as u32); carry /= 1_000_000_000; }
+            };
+            if e > 0 {
+                let mut rem = e as u32;
+                while rem > 0 { let step = rem.min(20); mul_small(&mut limbs, 1u64 << step); rem -= step; }
+            } else if e < 0 {
+                let mut rem = (-e) as u32;
+                while rem > 0 { let step = rem.min(12); mul_small(&mut limbs, 5u64.pow(step)); rem -= step; }
+            }
+            let mut dig = Vec::with_capacity(limbs.len() * 9);
+            let top = *limbs.last().unwrap();
+            dig.extend_from_slice(top.to_string().as_bytes());
+            for &l in limbs[..limbs.len() - 1].iter().rev() { dig.extend_from_slice(format!("{l:09}").as_bytes()); }
+            let exp = (dig.len() as i32 + e.min(0)) as i16;
+            while dig.last() == Some(&b'0') { dig.pop(); }
+            let mut buf = Vec::with_capacity(4 + dig.len());
+            buf.push(0xC0);
+            buf.extend_from_slice(&((exp + 1000) as u16).to_be_bytes());
+            buf.extend_from_slice(&dig);
+            buf.push(0);
+            if neg { for b in &mut buf { *b = !*b; } }
+            out.put_slice(&buf);
+        }
+    }
+}
 
 pub fn encode_decimal_memcomparable(dec: Decimal, out: &mut BytesMut) {
     let d = dec.normalize();

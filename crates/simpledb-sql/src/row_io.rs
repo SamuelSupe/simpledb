@@ -131,14 +131,23 @@ pub async fn decode_row_with_pruning(ctx: &ExecCtx<'_>, tx: Option<&Transaction>
 }
 
 pub async fn find_unique_conflict_pk(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, row: &Row) -> DbResult<Option<Bytes>> {
+    Ok(find_all_unique_conflict_pks(ctx, tx, schema, row).await?.into_iter().next())
+}
+
+pub async fn find_all_unique_conflict_pks(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, row: &Row) -> DbResult<Vec<Bytes>> {
     let tid = ctx.scoped.tenant_id();
+    let mut out = Vec::new();
     for idx in &schema.indexes {
         if idx.state != IndexState::Ready || !idx.is_unique || !matches!(idx.kind, IndexKind::BTree | IndexKind::Functional { .. }) { continue; }
         let vals = eval_index_values(schema, idx, row)?;
         if vals.iter().any(Datum::is_null) { continue; }
-        if let Some(ex) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_index_key(tid, schema.table_id, idx.index_id, &vals, None), LockMode::Exclusive).await? { return Ok(Some(ex)); }
+        if let Some(ex) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_index_key(tid, schema.table_id, idx.index_id, &vals, None), LockMode::Exclusive).await?
+            && !out.contains(&ex)
+        {
+            out.push(ex);
+        }
     }
-    Ok(None)
+    Ok(out)
 }
 
 pub async fn apply_row_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, old_epk: &[u8], old_row: &Row, old_cells: &[StoredCell], new_row: &Row) -> DbResult<i64> {
@@ -205,15 +214,18 @@ async fn maintain_index(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableS
         IndexKind::BTree | IndexKind::Functional { .. } => {
             let old_v = old_row.map(|r| eval_index_values(schema, idx, r)).transpose()?;
             let new_v = new_row.map(|r| eval_index_values(schema, idx, r)).transpose()?;
-            if old_v == new_v { return Ok(()); }
-            if let Some(ov) = old_v && !(idx.is_unique && ov.iter().any(Datum::is_null)) {
-                let old_k = encode_index_key(tid, schema.table_id, idx.index_id, &ov, (!idx.is_unique).then_some(epk));
+            let old_k = old_v.as_ref().filter(|v| !(idx.is_unique && v.iter().any(Datum::is_null)))
+                .map(|ov| encode_index_key(tid, schema.table_id, idx.index_id, ov, (!idx.is_unique).then_some(epk)));
+            let new_k = new_v.as_ref().filter(|v| !(idx.is_unique && v.iter().any(Datum::is_null)))
+                .map(|nv| encode_index_key(tid, schema.table_id, idx.index_id, nv, (!idx.is_unique).then_some(epk)));
+            // Compare encoded key bytes (NOT semantic Datum::eq) so cross-variant updates never orphan old keys!
+            if old_k == new_k { return Ok(()); }
+            if let Some(old_k) = old_k {
                 if idx.is_unique {
                     if let Some(ex) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, old_k.clone(), LockMode::Exclusive).await? && ex.as_ref() == epk { tx.delete(ctx.engine, ctx.scoped, ctx.lock_mgr, old_k).await?; }
                 } else { tx.delete(ctx.engine, ctx.scoped, ctx.lock_mgr, old_k).await?; }
             }
-            if let Some(nv) = new_v && !(idx.is_unique && nv.iter().any(Datum::is_null)) {
-                let k = encode_index_key(tid, schema.table_id, idx.index_id, &nv, (!idx.is_unique).then_some(epk));
+            if let Some(k) = new_k {
                 if idx.is_unique {
                     if let Some(ex) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, k.clone(), LockMode::Exclusive).await? && ex.as_ref() != epk { return Err(DbError::DuplicateKey(idx.name.clone())); }
                     tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, k, Bytes::copy_from_slice(epk)).await?;
@@ -258,7 +270,7 @@ pub async fn maintain_index_entry(ctx: &ExecCtx<'_>, tx: &mut Transaction, schem
 
 pub async fn backfill_index(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, idx: &IndexDef) -> DbResult<()> {
     let pfx = encode_table_row_prefix(ctx.scoped.tenant_id(), schema.table_id);
-    for (k, v) in tx.scan_snapshot(ctx.engine, ctx.scoped, &pfx, &prefix_end(&pfx).unwrap()).await? {
+    for (k, v) in tx.scan_at(ctx.scoped, &pfx, &prefix_end(&pfx).unwrap(), ctx.engine.visible_lsn()).await? {
         let epk = &k[pfx.len()..];
         let row = decode_row_with_pruning(ctx, Some(tx), schema, epk, &v, None, true).await?;
         maintain_index(ctx, tx, schema, idx, epk, Some(&row), None).await?;
@@ -266,10 +278,43 @@ pub async fn backfill_index(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &Ta
     Ok(())
 }
 
+pub(crate) fn canonicalize_functional_datum(val: Datum) -> Datum {
+    use rust_decimal::prelude::ToPrimitive;
+    use simpledb_common::types::CanonicalNum;
+    match val {
+        Datum::Float64(f) if f.is_finite() => {
+            if f == 0.0 { return Datum::Int64(0); }
+            if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0 {
+                return Datum::Int64(f as i64);
+            }
+            if let Ok(dec) = rust_decimal::Decimal::try_from(f)
+                && CanonicalNum::from_decimal(dec) == CanonicalNum::from_f64(f)
+            {
+                return Datum::Decimal(dec.normalize());
+            }
+            Datum::Float64(f)
+        }
+        Datum::Decimal(dec) => {
+            if dec.fract().is_zero() && let Some(i) = dec.to_i64() { Datum::Int64(i) }
+            else { Datum::Decimal(dec.normalize()) }
+        }
+        other => other,
+    }
+}
+
 fn eval_index_values(schema: &TableSchema, idx: &IndexDef, row: &Row) -> DbResult<Vec<Datum>> {
     match &idx.kind {
         IndexKind::BTree => idx.columns.iter().map(|c| { let ci = schema.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?; Ok(normalize_datum_for_collation(&row[ci], schema.columns[ci].collation)) }).collect(),
-        IndexKind::Functional { expr_sql } => Ok(vec![eval_expr(&*parse_single_expr(expr_sql)?, row, &table_scope(schema, None))?]),
+        IndexKind::Functional { expr_sql } => {
+            let parsed = parse_single_expr(expr_sql)?;
+            let scope = table_scope(schema, None);
+            let mut val = eval_expr(&parsed, row, &scope)?;
+            if let Datum::Jsonb(ref j) = val && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() {
+                val = j.as_ref().to_datum();
+            }
+            let val = canonicalize_functional_datum(val);
+            Ok(vec![normalize_datum_for_collation(&val, crate::expr::expr_collation(&parsed, &scope))])
+        }
         _ => Ok(Vec::new()),
     }
 }

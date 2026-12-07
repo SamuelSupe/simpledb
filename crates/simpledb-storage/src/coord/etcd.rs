@@ -21,10 +21,12 @@ use crate::coord::{
     MetadataCommitBackend, WalEntryRef,
 };
 use crate::lease::{LeaseCoordinator, LeaseRecord};
-use crate::manifest::{EpochWalRange, Manifest, epoch_manifest_path, parse_epoch_manifest_path, parse_manifest_id};
+use crate::manifest::{
+    EpochWalRange, Manifest, epoch_manifest_path_unique, parse_epoch_manifest_path, parse_manifest_id,
+};
 use crate::pitr::discover_offline_epoch_history;
 use crate::store::{ConditionalPutError, ObjectStoreClient};
-use crate::wal::{WalSegment, parse_wal_seq};
+use crate::wal::{WalSegment, epoch_wal_path_unique, parse_wal_seq};
 
 #[derive(Clone)]
 struct EtcdKeys { base: String }
@@ -307,11 +309,21 @@ impl LeaseBackend for EtcdLeaseBackend {
     }
 }
 
-pub struct EtcdMetadataBackend { client: Client, store: ObjectStoreClient, keys: EtcdKeys }
+pub struct EtcdMetadataBackend {
+    client: Client,
+    store: ObjectStoreClient,
+    keys: EtcdKeys,
+    last_manifest_path: SyncMutex<Option<(u64, String)>>,
+}
 
 impl EtcdMetadataBackend {
     pub async fn connect(cfg: EtcdConfig, store: ObjectStoreClient) -> DbResult<Self> {
-        Ok(Self { client: connect_etcd(&cfg).await?, store, keys: EtcdKeys::new(&cfg) })
+        Ok(Self {
+            client: connect_etcd(&cfg).await?,
+            store,
+            keys: EtcdKeys::new(&cfg),
+            last_manifest_path: SyncMutex::new(None),
+        })
     }
 
     async fn read_epoch_and_head(&self) -> DbResult<((Epoch, i64), (Option<ManifestEntryRef>, i64))> {
@@ -372,9 +384,13 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
                     prev
                 }
             };
-            let obj_path = epoch_manifest_path(next.writer_epoch, next.manifest_id);
-            self.store.put(&obj_path, next.encode()?).await?;
-            let new_ref = ManifestEntryRef { manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term, object_path: obj_path.clone(), last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts };
+            let encoded = next.encode()?;
+            let digest = crate::coord::blob_digest(&encoded);
+            // Unique per-attempt ULID path ensures concurrent contenders can never overwrite or delete
+            // another leader's live committed manifest blob (and requires zero S3 conditional puts).
+            let obj_path = epoch_manifest_path_unique(next.writer_epoch, next.manifest_id);
+            self.store.put(&obj_path, encoded).await?;
+            let new_ref = ManifestEntryRef { manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term, object_path: obj_path.clone(), last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: Some(digest) };
             let ref_json = enc_json(&new_ref)?.to_vec();
             let mut compares = vec![Compare::mod_revision(self.keys.meta_epoch(), CompareOp::Equal, epoch_rev), Compare::mod_revision(self.keys.meta_manifest_head(), CompareOp::Equal, head_rev)];
             if let Some(lid) = ha_lease_id { compares.push(Compare::lease(self.keys.ha_leader_claim(), CompareOp::Equal, lid)); }
@@ -384,8 +400,11 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
                 TxnOp::put(self.keys.meta_manifest_log(next.manifest_id), ref_json, None),
             ]);
             let resp = cli.txn(txn).await.map_err(|e| map_etcd_err("txn open_and_fence_manifest", e))?;
-            if resp.succeeded() { return Ok((next, resp.header().map_or(0, |h| h.revision() as u64))); }
-            // P0-3A: Delete uncommitted manifest blob immediately so offline PITR never sees stale higher-epoch orphans.
+            if resp.succeeded() {
+                *self.last_manifest_path.lock() = Some((next.manifest_id, obj_path));
+                return Ok((next, resp.header().map_or(0, |h| h.revision() as u64)));
+            }
+            // Safe to delete: `obj_path` has a unique per-attempt ULID not referenced by any other leader.
             let _ = self.store.delete(&obj_path).await;
             if let Some(lid) = ha_lease_id {
                 let chk = cli.get(self.keys.ha_leader_claim(), None).await.map_err(|e| map_etcd_err("check ha lease", e))?;
@@ -396,21 +415,35 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
     }
 
     async fn commit_manifest(&self, next: &Manifest, expected_epoch: Epoch, expected_rev: u64) -> Result<u64, ConditionalPutError> {
-        let obj_path = epoch_manifest_path(expected_epoch, next.manifest_id);
-        self.store.put(&obj_path, next.encode().map_err(ConditionalPutError::Other)?).await.map_err(ConditionalPutError::Other)?;
-        let new_ref = ManifestEntryRef { manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term, object_path: obj_path.clone(), last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts };
+        let mut to_store = next.clone();
+        if let Some((prev_id, prev_path)) = self.last_manifest_path.lock().clone()
+            && prev_id.saturating_add(1) == to_store.manifest_id
+        {
+            to_store.prev_manifest_path = Some(prev_path);
+        }
+        let obj_path = epoch_manifest_path_unique(expected_epoch, to_store.manifest_id);
+        let encoded = to_store.encode().map_err(ConditionalPutError::Other)?;
+        let digest = crate::coord::blob_digest(&encoded);
+        self.store.put(&obj_path, encoded).await.map_err(ConditionalPutError::Other)?;
+        let new_ref = ManifestEntryRef { manifest_id: to_store.manifest_id, writer_epoch: to_store.writer_epoch, lease_term: to_store.lease_term, object_path: obj_path.clone(), last_flushed_wal_seq: to_store.last_flushed_wal_seq, last_flushed_ts: to_store.last_flushed_ts, content_digest: Some(digest) };
         let ref_json = enc_json(&new_ref).map_err(ConditionalPutError::Other)?.to_vec();
         let txn = Txn::new()
             .when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string()), Compare::mod_revision(self.keys.meta_manifest_head(), CompareOp::Equal, expected_rev as i64)])
-            .and_then([TxnOp::put(self.keys.meta_manifest_head(), ref_json.clone(), None), TxnOp::put(self.keys.meta_manifest_log(next.manifest_id), ref_json, None)])
+            .and_then([TxnOp::put(self.keys.meta_manifest_head(), ref_json.clone(), None), TxnOp::put(self.keys.meta_manifest_log(to_store.manifest_id), ref_json, None)])
             .or_else([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(self.keys.meta_manifest_head(), None)]);
         let resp = self.client.clone().txn(txn).await.map_err(|e| ConditionalPutError::Other(map_etcd_err("txn commit_manifest", e)))?;
-        if resp.succeeded() { return Ok(resp.header().map_or(0, |h| h.revision() as u64)); }
-        // P0-7 / INV-COORD-03: Idempotent recovery if prior attempt committed before network timeout.
+        if resp.succeeded() {
+            *self.last_manifest_path.lock() = Some((to_store.manifest_id, obj_path));
+            return Ok(resp.header().map_or(0, |h| h.revision() as u64));
+        }
+        // Delete only our uniquely-named uncommitted attempt blob — never any already-committed canonical blob.
         let (ep, kv) = parse_or_else_epoch_and_kv(&resp);
         if ep == expected_epoch && let Some((mrev, val)) = kv && let Ok(ex) = serde_json::from_slice::<ManifestEntryRef>(&val)
-            && ex.manifest_id == next.manifest_id && ex.writer_epoch == next.writer_epoch && ex.object_path == obj_path
+            && ex.manifest_id == to_store.manifest_id && ex.writer_epoch == to_store.writer_epoch
+            && ex.content_digest == Some(digest)
         {
+            if ex.object_path != obj_path { let _ = self.store.delete(&obj_path).await; }
+            *self.last_manifest_path.lock() = Some((ex.manifest_id, ex.object_path));
             return Ok(mrev as u64);
         }
         let _ = self.store.delete(&obj_path).await;
@@ -433,8 +466,13 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
     }
 
     async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
-        self.store.put(&seg_meta.object_path, encoded_bytes).await.map_err(ConditionalPutError::Other)?;
-        let ref_json = enc_json(seg_meta).map_err(ConditionalPutError::Other)?.to_vec();
+        let digest = crate::coord::blob_digest(&encoded_bytes);
+        let obj_path = epoch_wal_path_unique(expected_epoch, seg_meta.wal_seq);
+        self.store.put(&obj_path, encoded_bytes).await.map_err(ConditionalPutError::Other)?;
+        let mut stamped = seg_meta.clone();
+        stamped.object_path = obj_path.clone();
+        stamped.content_digest = Some(digest);
+        let ref_json = enc_json(&stamped).map_err(ConditionalPutError::Other)?.to_vec();
         let log_key = self.keys.meta_wal_log(seg_meta.wal_seq);
         let txn = Txn::new()
             .when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string()), Compare::create_revision(log_key.as_str(), CompareOp::Equal, 0)])
@@ -442,14 +480,17 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
             .or_else([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(log_key.as_str(), None)]);
         let resp = self.client.clone().txn(txn).await.map_err(|e| ConditionalPutError::Other(map_etcd_err("txn commit_wal", e)))?;
         if resp.succeeded() { return Ok(()); }
-        // P0-7 / INV-COORD-03: Idempotent recovery if prior attempt committed before network timeout.
+        // P0-7 / INV-COORD-03: Idempotent recovery ONLY when prior attempt committed identical content digest.
+        // Always delete ONLY our newly uploaded `obj_path`, never any canonical `ex.object_path` committed earlier.
         let (ep, kv) = parse_or_else_epoch_and_kv(&resp);
         if ep == expected_epoch && let Some((_, val)) = kv && let Ok(ex) = serde_json::from_slice::<WalEntryRef>(&val)
-            && ex.wal_seq == seg_meta.wal_seq && ex.writer_epoch == seg_meta.writer_epoch && ex.object_path == seg_meta.object_path
+            && ex.wal_seq == seg_meta.wal_seq && ex.writer_epoch == seg_meta.writer_epoch
+            && ex.max_ts == seg_meta.max_ts && ex.content_digest == Some(digest)
         {
+            if ex.object_path != obj_path { let _ = self.store.delete(&obj_path).await; }
             return Ok(());
         }
-        let _ = self.store.delete(&seg_meta.object_path).await;
+        let _ = self.store.delete(&obj_path).await;
         Err(ConditionalPutError::AlreadyExists)
     }
 
@@ -523,19 +564,22 @@ pub async fn bootstrap_etcd_from_object_store_impl(store_cfg: &ObjectStoreConfig
         .map(|(seq, path)| {
             let s = store.clone();
             async move {
-                s.get(&path).await?.map(|r| WalSegment::decode(&r).map(|seg| WalEntryRef {
-                    wal_seq: seq, writer_epoch: seg.writer_epoch, max_ts: seg.max_ts, commit_unix_ms: seg.commit_unix_ms, object_path: path, is_fence_marker: seg.is_fence_marker,
-                })).transpose()
+                s.get(&path).await?.map(|r| {
+                    let digest = crate::coord::blob_digest(&r);
+                    WalSegment::decode(&r).map(|seg| WalEntryRef {
+                        wal_seq: seq, writer_epoch: seg.writer_epoch, max_ts: seg.max_ts, commit_unix_ms: seg.commit_unix_ms, object_path: path, is_fence_marker: seg.is_fence_marker, content_digest: Some(digest),
+                    })
+                }).transpose()
             }
         })
         .buffered(32).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
 
     let mut ops: Vec<(String, Vec<u8>)> = Vec::with_capacity(m_loaded.len() + w_loaded.len() + 4);
     for (id, path, m) in &m_loaded {
-        let mref = ManifestEntryRef { manifest_id: *id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path.clone(), last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts };
+        let mref = ManifestEntryRef { manifest_id: *id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path.clone(), last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None };
         ops.push((keys.meta_manifest_log(*id), enc_json(&mref)?.to_vec()));
     }
-    let head_ref = ManifestEntryRef { manifest_id: latest_mid, writer_epoch: latest_m.writer_epoch, lease_term: latest_m.lease_term, object_path: latest_mpath, last_flushed_wal_seq: latest_m.last_flushed_wal_seq, last_flushed_ts: latest_m.last_flushed_ts };
+    let head_ref = ManifestEntryRef { manifest_id: latest_mid, writer_epoch: latest_m.writer_epoch, lease_term: latest_m.lease_term, object_path: latest_mpath, last_flushed_wal_seq: latest_m.last_flushed_wal_seq, last_flushed_ts: latest_m.last_flushed_ts, content_digest: None };
     ops.push((keys.meta_manifest_head(), enc_json(&head_ref)?.to_vec()));
 
     let mut latest_wal_seq = latest_m.last_flushed_wal_seq;

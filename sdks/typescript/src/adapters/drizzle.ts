@@ -27,9 +27,21 @@ function isWriteMethodOrSql(sql: string, method: DrizzleMethod): boolean {
   if (method === "execute") return true;
   const trimmed = sql.trimStart();
   const first = trimmed.split(/\s+/, 1)[0]?.toUpperCase() ?? "";
-  if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN" || first === "WITH") {
+  if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
     const upper = trimmed.toUpperCase();
     return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");
+  }
+  if (first === "WITH") {
+    const upper = trimmed.toUpperCase();
+    return (
+      upper.includes("INSERT") ||
+      upper.includes("UPDATE") ||
+      upper.includes("DELETE") ||
+      upper.includes("REPLACE") ||
+      upper.includes("FOR UPDATE") ||
+      upper.includes("FOR SHARE") ||
+      upper.includes("LOCK IN SHARE MODE")
+    );
   }
   return first.length > 0;
 }
@@ -58,7 +70,7 @@ export function createDrizzleProxy(client: SimpleDbClient, defaultOpts?: QueryOp
     }));
     const hasWrite = queries.some((q) => isWriteMethodOrSql(q.sql, q.method));
     if (hasWrite) {
-      const res = await client.txBatch(stmts, { durability: defaultOpts?.durability });
+      const res = await client.txBatch(stmts, { database: defaultOpts?.database, durability: defaultOpts?.durability });
       return res.results.map((r) => ({ rows: r.rows }));
     }
     const res = await client.queryBatch(stmts, defaultOpts);

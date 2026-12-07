@@ -142,10 +142,19 @@ def _looks_like_write(sql: str) -> bool:
     trimmed = sql.lstrip()
     parts = trimmed.split(None, 1)
     first = parts[0].upper() if parts else ""
-    if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH"):
+    if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
         upper = trimmed.upper()
         return "FOR UPDATE" in upper or "FOR SHARE" in upper or "LOCK IN SHARE MODE" in upper
+    if first == "WITH":
+        upper = trimmed.upper()
+        return any(k in upper for k in ("INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"))
     return bool(first)
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return {"$smdb_hex": bytes(obj).hex()}
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
 def _parse_server_error(status: int, raw: bytes) -> SimpleDbError:
@@ -168,7 +177,7 @@ def _parse_server_error(status: int, raw: bytes) -> SimpleDbError:
         code=1105,
         sql_state="HY000",
         message=text or f"HTTP {status}",
-        retryable=status in (429, 503),
+        retryable=status in (429, 502, 503, 504),
     )
 
 
@@ -240,7 +249,6 @@ class SimpleDbTransaction:
     def commit(self) -> int:
         if self._finished:
             raise RuntimeError("Transaction is already finished")
-        self._finished = True
         extra: Dict[str, str] = {
             "x-tx-id": self.tx_id,
             "x-db-read-preference": "primary",
@@ -250,10 +258,32 @@ class SimpleDbTransaction:
         if self._durability:
             extra["x-db-durability"] = self._durability.lower()
             body["durability"] = self._durability
-        data = self._client._request_json("POST", "/v1/tx/commit", extra, body, allow_retry=True)
-        commit_lsn = int(data["commit_lsn"])
-        self._client.observe_lsn(commit_lsn)
-        return commit_lsn
+        max_attempts = self._client.retry.max_retries + 1
+        prior_transport_err: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                data = self._client._request_json("POST", "/v1/tx/commit", extra, body, allow_retry=False)
+                self._finished = True
+                commit_lsn = int(data["commit_lsn"])
+                self._client.observe_lsn(commit_lsn)
+                return commit_lsn
+            except SimpleDbError as err:
+                if err.http_status == 429 and attempt + 1 < max_attempts:
+                    time.sleep(self._client.retry.delay_for(attempt))
+                    continue
+                if err.http_status == 404 and prior_transport_err is not None:
+                    self._finished = True
+                    raise SimpleDbError(503, 1205, "HY000", str(prior_transport_err), retryable=True) from None
+                if err.http_status in (404, 502, 503, 504):
+                    self._finished = True
+                raise
+            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException) as exc:
+                prior_transport_err = exc
+                if attempt + 1 < max_attempts:
+                    time.sleep(self._client.retry.delay_for(attempt))
+                    continue
+                raise
+        raise RuntimeError("Transaction commit retries exhausted")
 
     def rollback(self) -> None:
         if self._finished:
@@ -383,7 +413,7 @@ class SimpleDbClient:
     ) -> bytes:
         url = f"{self.base_url}{path}"
         headers = self._build_headers(extra_headers, is_admin=is_admin)
-        payload = None if body is None else json.dumps(body).encode("utf-8")
+        payload = None if body is None else json.dumps(body, default=_json_default).encode("utf-8")
         max_attempts = (self.retry.max_retries + 1) if allow_retry else 1
         last_err: Optional[Exception] = None
 
@@ -535,7 +565,7 @@ class SimpleDbClient:
 
         url = f"{self.base_url}/v1/query/stream"
         headers = self._build_headers(extra)
-        payload = json.dumps({"sql": sql, "params": list(params or [])}).encode("utf-8")
+        payload = json.dumps({"sql": sql, "params": list(params or [])}, default=_json_default).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx)

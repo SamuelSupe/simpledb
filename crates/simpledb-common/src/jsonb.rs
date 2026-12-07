@@ -144,12 +144,28 @@ impl Jsonb {
         diff_leaves_rec(old.as_ref(), new.as_ref(), &mut p, 0, max_d, excl, &mut os, &mut ns);
         (os.difference(&ns).cloned().collect(), ns.difference(&os).cloned().collect())
     }
-    pub fn json_set(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { Ok(modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Set).unwrap_or_else(|| self.clone())) }
-    pub fn json_insert(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { Ok(modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Insert).unwrap_or_else(|| self.clone())) }
-    pub fn json_replace(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { Ok(modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Replace).unwrap_or_else(|| self.clone())) }
+    pub fn json_set(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> {
+        let out = modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Set).unwrap_or_else(|| self.clone());
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
+    pub fn json_insert(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> {
+        let out = modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Insert).unwrap_or_else(|| self.clone());
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
+    pub fn json_replace(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> {
+        let out = modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::Replace).unwrap_or_else(|| self.clone());
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
     pub fn json_remove(&self, p: &JsonPath) -> DbResult<Jsonb> { if p.segments.is_empty() { return Err(DbError::InvalidJson("cannot remove root path '$'".into())); } Ok(modify_jsonb(self.as_ref(), &p.segments, None, Mode::Remove).unwrap_or_else(|| self.clone())) }
     pub fn json_merge_patch(&self, patch: &Jsonb) -> Jsonb { let mut t = self.as_ref().to_serde_value(); merge_patch(&mut t, patch.as_ref().to_serde_value()); Jsonb::from_serde_value(&t) }
-    pub fn json_array_append(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { Ok(modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::ArrayAppend).unwrap_or_else(|| self.clone())) }
+    pub fn json_array_append(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> {
+        let out = modify_jsonb(self.as_ref(), &p.segments, Some(v.as_ref()), Mode::ArrayAppend).unwrap_or_else(|| self.clone());
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
 }
 impl Serialize for Jsonb { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.as_ref().serialize(s) } }
 impl<'de> Deserialize<'de> for Jsonb { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(Jsonb::from_serde_value(&serde_json::Value::deserialize(d)?)) } }
@@ -312,24 +328,29 @@ fn validate_node(s: &[u8], depth: usize) -> DbResult<usize> {
             let vdir = 9usize.checked_add(kbytes).ok_or_else(|| cor("keydir overflow"))?;
             let vdir_end = vdir.checked_add(cnt.checked_mul(5).ok_or_else(|| cor("valdir overflow"))?).ok_or_else(|| cor("valdir overflow"))?;
             if vdir_end > tot { return Err(cor("jsonb dir out of bounds")); }
+            let mut cursor = vdir_end;
             if tag == TAG_OBJECT {
                 let mut prev: Option<&[u8]> = None;
                 for i in 0..cnt {
                     let (ko, kl) = (rd_u32(body, 9 + i * 8), rd_u32(body, 13 + i * 8));
                     let ke = ko.checked_add(kl).ok_or_else(|| cor("key offset overflow"))?;
-                    if ko < vdir_end || ke > tot { return Err(cor("jsonb key out of bounds")); }
+                    if ko < cursor || ke > tot { return Err(cor("jsonb key out of bounds or overlapping")); }
                     let k = &body[ko..ke];
                     std::str::from_utf8(k).map_err(|_| cor("jsonb key invalid utf8"))?;
                     if prev.is_some_and(|pk| k <= pk) { return Err(cor("jsonb object keys unsorted or duplicate")); }
                     prev = Some(k);
+                    cursor = ke;
                 }
             }
             for i in 0..cnt {
                 let ep = vdir + i * 5;
                 if !matches!(body[ep], TAG_NULL | TAG_FALSE | TAG_TRUE | TAG_INT32) {
                     let vo = rd_u32(body, ep + 1);
-                    if vo < vdir_end || vo >= tot || body[vo] != body[ep] { return Err(cor("jsonb value ref invalid")); }
-                    validate_node(&body[vo..], depth + 1)?;
+                    if vo < cursor || vo >= tot || body[vo] != body[ep] { return Err(cor("jsonb value ref invalid or overlapping")); }
+                    let vlen = validate_node(&body[vo..], depth + 1)?;
+                    let ve = vo.checked_add(vlen).ok_or_else(|| cor("jsonb value end overflow"))?;
+                    if ve > tot { return Err(cor("jsonb value exceeds container bounds")); }
+                    cursor = ve;
                 }
             }
             Ok(tot)

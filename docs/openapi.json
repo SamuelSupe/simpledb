@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with S3-backed MVCC storage, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -19,6 +19,7 @@
       "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
       "ReadPreferenceHeader": { "name": "X-DB-Read-Preference", "in": "header", "required": false, "schema": { "type": "string", "enum": ["auto", "primary", "replica", "replica_prefer"] } },
+      "ReadonlyHeader": { "name": "X-DB-Readonly", "in": "header", "required": false, "schema": { "type": "string", "enum": ["1", "true"] }, "description": "Fast-path read-only routing hint allowing Router to route to replicas without parsing the SQL payload" },
       "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
       "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
       "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
@@ -132,8 +133,17 @@
     "/v1/health": { "get": { "tags": ["Observability"], "summary": "Node health, role, visible LSN, and HA term", "responses": { "200": { "description": "Healthy" } } } },
     "/v1/ready": { "get": { "tags": ["Observability"], "summary": "Readiness probe", "responses": { "200": { "description": "Ready" } } } },
     "/v1/metrics": { "get": { "tags": ["Observability"], "summary": "Prometheus text metrics endpoint", "responses": { "200": { "description": "Prometheus exposition format" } } } },
+    "/v1/schema": {
+      "get": {
+        "tags": ["Query"],
+        "summary": "Structured tenant schema introspection (databases, tables, columns, indexes, FKs, checks, views, triggers) with optional as_of_lsn / tx_id",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Structured schema response" } }
+      }
+    },
     "/v1/openapi.json": { "get": { "tags": ["Observability"], "summary": "OpenAPI 3.1.0 machine-readable specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },
     "/v1/docs": { "get": { "tags": ["Observability"], "summary": "Interactive API documentation explorer", "responses": { "200": { "description": "HTML documentation" } } } },
+    "/ui": { "get": { "tags": ["Observability"], "summary": "Embedded SimpleDB Studio SQL Workbench web UI", "responses": { "200": { "description": "HTML web application" } } } },
     "/v1/admin/tenants": {
       "get": { "tags": ["Admin"], "summary": "List all tenants", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant list" } } },
       "post": { "tags": ["Admin"], "summary": "Create a new tenant and issue initial API key", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Created tenant" } } }

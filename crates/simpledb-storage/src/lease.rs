@@ -6,6 +6,7 @@ use crate::store::{ConditionalPutError, ObjectStoreClient};
 const LEASE_PATH: &str = "leader/lease.json";
 
 pub fn term_claim_path(term: u64) -> String { format!("leader/term_{term:020}.json") }
+pub fn term_lease_path(term: u64) -> String { format!("leader/lease_term_{term:020}.json") }
 pub fn parse_term_claim(path: &str) -> Option<u64> { path.rsplit('/').next()?.strip_prefix("term_")?.strip_suffix(".json")?.parse().ok() }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,16 +25,27 @@ impl LeaseCoordinator {
         Ok(self.store.list_prefix("leader/").await?.iter().filter_map(|p| parse_term_claim(p)).max().unwrap_or(0))
     }
 
-    /// Reads ONLY a fully published leader lease for Router traffic routing (INV-GA-01A).
+    /// Reads ONLY a fully published leader lease for Router traffic routing (INV-GA-01A),
+    /// using per-term `lease_term_{N}.json` so a paused old leader cannot overwrite and blackhole routing.
     pub async fn read_published_lease(&self) -> DbResult<Option<LeaseRecord>> {
+        let latest = self.latest_claimed_term().await?;
+        if latest > 0 && let Some(raw) = self.store.get(&term_lease_path(latest)).await? {
+            let rec: LeaseRecord = dec_json(&raw)?;
+            if rec.term == latest { return Ok(Some(rec)); }
+        }
         let Some(raw) = self.store.get(LEASE_PATH).await? else { return Ok(None); };
         let rec: LeaseRecord = dec_json(&raw)?;
-        if self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(None); }
+        if rec.term < latest || self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(None); }
         Ok(Some(rec))
     }
 
     /// Reads latest leader lease/term for Standby election tracking (sees claimed `term_{N+1}`).
     pub async fn read_lease(&self) -> DbResult<Option<LeaseRecord>> {
+        let latest = self.latest_claimed_term().await?;
+        if latest > 0 {
+            if let Some(raw) = self.store.get(&term_lease_path(latest)).await? { return Ok(Some(dec_json(&raw)?)); }
+            if let Some(raw) = self.store.get(&term_claim_path(latest)).await? { return Ok(Some(dec_json(&raw)?)); }
+        }
         let Some(raw) = self.store.get(LEASE_PATH).await? else { return Ok(None); };
         let mut rec: LeaseRecord = dec_json(&raw)?;
         while let Some(newer_raw) = self.store.get(&term_claim_path(rec.term + 1)).await? {
@@ -59,7 +71,10 @@ impl LeaseCoordinator {
 
     pub async fn publish_lease(&self, rec: &LeaseRecord) -> DbResult<bool> {
         if self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(false); }
-        self.store.put(LEASE_PATH, enc_json(rec)?).await?;
+        let payload = enc_json(rec)?;
+        self.store.put(&term_lease_path(rec.term), payload.clone()).await?;
+        if self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(false); }
+        let _ = self.store.put(LEASE_PATH, payload).await;
         Ok(true)
     }
 
@@ -67,7 +82,10 @@ impl LeaseCoordinator {
         if self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(false); }
         rec.lease_seq += 1;
         rec.writer_epoch = writer_epoch;
-        self.store.put(LEASE_PATH, enc_json(rec)?).await?;
+        let payload = enc_json(rec)?;
+        self.store.put(&term_lease_path(rec.term), payload.clone()).await?;
+        if self.store.get(&term_claim_path(rec.term + 1)).await?.is_some() { return Ok(false); }
+        let _ = self.store.put(LEASE_PATH, payload).await;
         Ok(true)
     }
 }

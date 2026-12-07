@@ -349,11 +349,17 @@ fn topo_sort_tables(table_ddls: Vec<(String, String)>) -> Vec<(String, String)> 
 
 fn split_sql_statements(input: &str) -> Vec<String> {
     let (bytes, mut out, mut cur, mut i) = (input.as_bytes(), Vec::new(), String::new(), 0usize);
-    let (mut quote, mut line_cmt, mut blk_cmt) = (None::<u8>, false, false);
+    let (mut quote, mut line_cmt, mut blk_cmt, mut begin_depth) = (None::<u8>, false, false, 0usize);
+    let mut word = String::new();
+    let flush_word = |w: &mut String, bd: &mut usize| {
+        if w.eq_ignore_ascii_case("BEGIN") { *bd += 1; }
+        else if w.eq_ignore_ascii_case("END") { *bd = bd.saturating_sub(1); }
+        w.clear();
+    };
     while i < bytes.len() {
         let b = bytes[i];
         if line_cmt { if b == b'\n' { line_cmt = false; cur.push('\n'); } i += 1; continue; }
-        if blk_cmt { if b == b'*' && bytes.get(i + 1) == Some(&b'/') { blk_cmt = false; i += 2; } else { i += 1; } continue; }
+        if blk_cmt { if b == b'*' && bytes.get(i + 1) == Some(&b'/') { blk_cmt = false; cur.push(' '); i += 2; } else { i += 1; } continue; }
         if let Some(q) = quote {
             if b == b'\\' && q != b'`' && i + 1 < bytes.len() {
                 cur.push('\\'); let ch = input[i + 1..].chars().next().unwrap(); cur.push(ch); i += 1 + ch.len_utf8(); continue;
@@ -364,10 +370,22 @@ fn split_sql_statements(input: &str) -> Vec<String> {
             }
             let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); continue;
         }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') { line_cmt = true; i += 2; continue; }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') { blk_cmt = true; i += 2; continue; }
-        if matches!(b, b'\'' | b'"' | b'`') { quote = Some(b); cur.push(b as char); i += 1; continue; }
-        if b == b';' { let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); i += 1; continue; }
+        if b == b'#' || (b == b'-' && bytes.get(i + 1) == Some(&b'-')) {
+            flush_word(&mut word, &mut begin_depth);
+            line_cmt = true; i += if b == b'#' { 1 } else { 2 }; continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            flush_word(&mut word, &mut begin_depth);
+            blk_cmt = true; i += 2; continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            flush_word(&mut word, &mut begin_depth);
+            quote = Some(b); cur.push(b as char); i += 1; continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' { word.push(b as char); } else { flush_word(&mut word, &mut begin_depth); }
+        if b == b';' && begin_depth == 0 {
+            let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); i += 1; continue;
+        }
         let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8();
     }
     let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); }
@@ -418,7 +436,7 @@ async fn run_dump(conn: ConnOpts, format: DumpFormat, output_path: &str, as_of_l
     for (tbl, ddl) in &ordered_tables {
         if ddl.is_empty() { continue; }
         match format {
-            DumpFormat::Sql => writeln!(f, "{};", ddl.replace('\n', " "))?,
+            DumpFormat::Sql => writeln!(f, "{ddl};")?,
             DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "table": tbl, "sql": ddl}))?,
         }
     }
@@ -458,7 +476,7 @@ async fn run_dump(conn: ConnOpts, format: DumpFormat, output_path: &str, as_of_l
     }
     for (v, ddl) in &view_ddls {
         match format {
-            DumpFormat::Sql => writeln!(f, "{};", ddl.replace('\n', " "))?,
+            DumpFormat::Sql => writeln!(f, "{ddl};")?,
             DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "view": v, "sql": ddl}))?,
         }
     }

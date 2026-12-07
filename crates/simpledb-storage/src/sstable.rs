@@ -118,14 +118,20 @@ pub fn decode_data_block(raw_block: &[u8]) -> DbResult<DecodedBlock> {
     if decomp.len() < 4 { return Err(DbError::Corruption("decompressed sst block < 4 bytes".into())); }
     let buf = Bytes::from(decomp);
     let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    if count > (buf.len() - 4) / 9 { return Err(DbError::Corruption("sst block entry count exceeds payload bounds".into())); }
     let (mut pos, mut entries) = (4usize, Vec::with_capacity(count));
     for _ in 0..count {
         if pos + 9 > buf.len() { return Err(DbError::Corruption("truncated sst block entry header".into())); }
         let (klen, tag, vlen) = (u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize, buf[pos + 4], u32::from_le_bytes(buf[pos + 5..pos + 9].try_into().unwrap()) as usize);
         pos += 9;
-        if pos + klen + vlen > buf.len() { return Err(DbError::Corruption("truncated sst block entry payload".into())); }
+        let payload_end = pos.checked_add(klen).and_then(|p| p.checked_add(vlen)).ok_or_else(|| DbError::Corruption("sst block entry length overflow".into()))?;
+        if payload_end > buf.len() { return Err(DbError::Corruption("truncated sst block entry payload".into())); }
         let key = buf.slice(pos..pos + klen); pos += klen;
-        let val = if tag == 1 { let v = buf.slice(pos..pos + vlen); pos += vlen; EntryValue::Put(v) } else { EntryValue::Delete };
+        let val = match tag {
+            1 => { let v = buf.slice(pos..pos + vlen); pos += vlen; EntryValue::Put(v) }
+            0 if vlen == 0 => EntryValue::Delete,
+            _ => return Err(DbError::Corruption(format!("invalid sst entry tag {tag} (vlen={vlen})"))),
+        };
         entries.push((key, val));
     }
     let approx_bytes = buf.len() + entries.len() * 48;
@@ -150,7 +156,56 @@ fn parse_tail(sst_meta: &SstMeta, sst_id_num: u128, tail: &Bytes, base: u64) -> 
     Ok(SstFooterMeta { sst_id_num, sst_id: Arc::from(sst_meta.id.as_str()), sst_path: Arc::from(sst_meta.path.as_str()), bloom, index, bounds })
 }
 
+#[derive(Clone)]
 pub struct SstReader { footer: Arc<SstFooterMeta>, store: ObjectStoreClient, cache: TieredCache }
+
+/// Lazy block-at-a-time streaming SSTable cursor for O(LIMIT) range scans and O(1)-memory Compaction.
+pub struct SstCursor {
+    reader: SstReader,
+    next_blk: usize,
+    start_uk: Option<Bytes>,
+    end_uk: Option<Bytes>,
+    cur_blk: Option<Arc<DecodedBlock>>,
+    entry_idx: usize,
+}
+
+impl SstCursor {
+    pub async fn next_internal(&mut self, skip_uk: Option<&[u8]>) -> DbResult<Option<(Bytes, EntryValue)>> {
+        loop {
+            if let Some(blk) = &self.cur_blk {
+                while self.entry_idx < blk.entries.len() {
+                    let (k, v) = &blk.entries[self.entry_idx];
+                    self.entry_idx += 1;
+                    let (uk, _) = decode_mvcc_key(k)?;
+                    if let Some(end) = &self.end_uk && uk >= end.as_ref() {
+                        self.cur_blk = None;
+                        self.next_blk = self.reader.footer.index.len();
+                        return Ok(None);
+                    }
+                    if skip_uk.is_some_and(|s| uk == s) { continue; }
+                    return Ok(Some((k.clone(), v.clone())));
+                }
+                self.cur_blk = None;
+            }
+            if self.next_blk >= self.reader.footer.index.len() {
+                return Ok(None);
+            }
+            let bmeta = &self.reader.footer.index[self.next_blk];
+            if let Some(end) = &self.end_uk && cmp_internal_key_parts(&bmeta.first_internal_key, end, u64::MAX) != Ordering::Less {
+                self.next_blk = self.reader.footer.index.len();
+                return Ok(None);
+            }
+            self.next_blk += 1;
+            let decoded = self.reader.read_block(bmeta).await?;
+            let start_pos = match self.start_uk.take() {
+                Some(s) => decoded.entries.partition_point(|(k, _)| cmp_internal_key_parts(k, &s, u64::MAX) == Ordering::Less),
+                None => 0,
+            };
+            self.entry_idx = start_pos;
+            self.cur_blk = Some(decoded);
+        }
+    }
+}
 
 impl SstReader {
     pub async fn open(store: ObjectStoreClient, cache: TieredCache, sst_meta: &SstMeta, small_bytes: usize) -> DbResult<Self> {
@@ -158,9 +213,14 @@ impl SstReader {
         if let Some(footer) = cache.get_meta(id_num) { return Ok(Self { footer, store, cache }); }
         let footer = if sst_meta.file_size <= small_bytes as u64 {
             let full = store.get(&sst_meta.path).await?.ok_or_else(|| DbError::Storage(format!("missing SST '{}'", sst_meta.path)))?;
-            let parsed = parse_tail(sst_meta, id_num, &full.slice(sst_meta.meta_tail_offset as usize..), sst_meta.meta_tail_offset)?;
+            let tail_off = usize::try_from(sst_meta.meta_tail_offset).map_err(|_| DbError::Corruption("sst meta_tail_offset overflow".into()))?;
+            if tail_off > full.len() { return Err(DbError::Corruption("truncated SST file before meta tail".into())); }
+            let parsed = parse_tail(sst_meta, id_num, &full.slice(tail_off..), sst_meta.meta_tail_offset)?;
             for b in &parsed.index {
-                let raw = full.slice(b.offset as usize..(b.offset as usize + b.len as usize));
+                let start = usize::try_from(b.offset).map_err(|_| DbError::Corruption("sst block offset overflow".into()))?;
+                let end = start.checked_add(b.len as usize).ok_or_else(|| DbError::Corruption("sst block end overflow".into()))?;
+                if end > full.len() { return Err(DbError::Corruption("sst block index exceeds file length".into())); }
+                let raw = full.slice(start..end);
                 if let Ok(decoded) = decode_data_block(&raw) {
                     cache.put_decoded(BlockCacheKey { sst_id: id_num, offset: b.offset }, &sst_meta.id, Arc::new(decoded), Some(raw));
                 }
@@ -250,8 +310,28 @@ impl SstReader {
     }
 
     pub async fn read_all_internal(&self) -> DbResult<Vec<(Bytes, EntryValue)>> {
-        let mut all = Vec::with_capacity(self.footer.bounds.entry_count as usize);
+        let mut all = Vec::with_capacity((self.footer.bounds.entry_count as usize).min(65_536));
         for blk in &self.footer.index { all.extend(self.read_block(blk).await?.entries.iter().cloned()); }
         Ok(all)
+    }
+
+    pub fn into_cursor_all(self) -> SstCursor {
+        SstCursor { reader: self, next_blk: 0, start_uk: None, end_uk: None, cur_blk: None, entry_idx: 0 }
+    }
+
+    pub fn into_cursor_range(self, start: &[u8], end: &[u8]) -> SstCursor {
+        let idx_len = self.footer.index.len();
+        if start >= end || end <= self.footer.bounds.min_user_key.as_ref() || start > self.footer.bounds.max_user_key.as_ref() {
+            return SstCursor { reader: self, next_blk: idx_len, start_uk: None, end_uk: None, cur_blk: None, entry_idx: 0 };
+        }
+        let start_blk = self.footer.index.partition_point(|b| cmp_internal_key_parts(&b.first_internal_key, start, u64::MAX) != Ordering::Greater).saturating_sub(1);
+        SstCursor {
+            reader: self,
+            next_blk: start_blk,
+            start_uk: Some(Bytes::copy_from_slice(start)),
+            end_uk: Some(Bytes::copy_from_slice(end)),
+            cur_blk: None,
+            entry_idx: 0,
+        }
     }
 }

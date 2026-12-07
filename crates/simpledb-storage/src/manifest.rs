@@ -13,10 +13,12 @@ use crate::store::{ConditionalPutError, ObjectStoreClient};
 
 pub fn manifest_path(id: u64) -> String { format!("manifest/{id:020}.manifest") }
 pub fn epoch_manifest_path(epoch: Epoch, id: u64) -> String { format!("manifest/e{epoch:010}_m{id:020}.manifest") }
+pub fn epoch_manifest_path_unique(epoch: Epoch, id: u64) -> String { format!("manifest/e{epoch:010}_m{id:020}_{}.manifest", ulid::Ulid::new()) }
 pub fn parse_manifest_id(path: &str) -> Option<u64> { path.rsplit('/').next()?.strip_suffix(".manifest")?.parse().ok() }
 pub fn parse_epoch_manifest_path(path: &str) -> Option<(Epoch, u64)> {
     let (e, id) = path.rsplit('/').next()?.strip_prefix('e')?.strip_suffix(".manifest")?.split_once("_m")?;
-    Some((e.parse().ok()?, id.parse().ok()?))
+    let id_str = id.split('_').next()?;
+    Some((e.parse().ok()?, id_str.parse().ok()?))
 }
 pub fn parse_any_manifest_path(path: &str) -> Option<(Option<Epoch>, u64)> {
     parse_epoch_manifest_path(path).map(|(e, id)| (Some(e), id)).or_else(|| parse_manifest_id(path).map(|id| (None, id)))
@@ -108,6 +110,10 @@ impl ManifestCoordinator {
     pub async fn current(&self) -> Manifest { self.state.lock().await.manifest.clone() }
 
     pub async fn update<F: FnOnce(&mut Manifest)>(&self, mutate: F) -> DbResult<Manifest> {
+        self.try_update(|m| { mutate(m); true }).await?.ok_or_else(|| DbError::Internal("unconditional manifest update aborted".into()))
+    }
+
+    pub async fn try_update<F: FnOnce(&mut Manifest) -> bool>(&self, mutate: F) -> DbResult<Option<Manifest>> {
         if self.fenced.load(Ordering::Acquire) { return Err(DbError::WriterFenced); }
         let mut guard = self.state.lock().await;
         if self.fenced.load(Ordering::Acquire) { return Err(DbError::WriterFenced); }
@@ -115,15 +121,22 @@ impl ManifestCoordinator {
         let mut next = guard.manifest.clone();
         next.manifest_id += 1;
         next.prev_manifest_path = Some(guard.current_path.clone());
-        mutate(&mut next);
+        if !mutate(&mut next) { return Ok(None); }
         match self.backend.commit_manifest(&next, expected_epoch, expected_rev).await {
             Ok(new_rev) => {
                 let next_path = if self.backend.uses_epoch_paths() { epoch_manifest_path(next.writer_epoch, next.manifest_id) } else { manifest_path(next.manifest_id) };
                 guard.manifest = next.clone(); guard.revision_token = new_rev; guard.current_path = next_path;
-                Ok(next)
+                Ok(Some(next))
             }
             Err(ConditionalPutError::AlreadyExists) => { self.fenced.store(true, Ordering::Release); Err(DbError::WriterFenced) }
-            Err(ConditionalPutError::Other(e)) => Err(e),
+            Err(ConditionalPutError::Other(e)) => {
+                // Ambiguous commit error: never reuse `next.manifest_id` if backend may have committed it.
+                if !matches!(self.backend.load_latest_manifest_after(guard.manifest.manifest_id).await, Ok(None)) {
+                    self.fenced.store(true, Ordering::Release);
+                    return Err(DbError::WriterFenced);
+                }
+                Err(e)
+            }
         }
     }
 }

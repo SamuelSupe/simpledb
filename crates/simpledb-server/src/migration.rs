@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -130,9 +130,18 @@ pub async fn clone_tenant_at_lsn(rt: &NodeRuntime, req: PitrCloneRequest) -> DbR
     res
 }
 
+struct ActiveMigrationGuard { set: Arc<dashmap::DashSet<String>>, slug: String }
+impl Drop for ActiveMigrationGuard { fn drop(&mut self) { self.set.remove(&self.slug); } }
+
 pub async fn execute_live_migration(state: AppState, registry: Arc<MigrationRegistry>, req: StartMigrationRequest) -> DbResult<MigrationJobStatus> {
     let rt = state.current_runtime();
+    let slug_key = req.tenant_slug.to_ascii_lowercase();
+    if !state.active_migrations.insert(slug_key.clone()) {
+        return Err(DbError::ServerBusy(format!("migration already in progress for tenant '{}'", req.tenant_slug)));
+    }
+    let _mig_guard = ActiveMigrationGuard { set: state.active_migrations.clone(), slug: slug_key };
     let src_meta = rt.sql.tenants().get_tenant(&req.tenant_slug).await?.ok_or_else(|| DbError::TenantNotFound(req.tenant_slug.clone()))?;
+    let orig_status = src_meta.status;
     let job_id = short_id("mig", 12);
     let mut status = MigrationJobStatus {
         job_id: job_id.clone(), tenant_slug: req.tenant_slug.clone(), target_cell_id: req.target_cell_id.clone(),
@@ -142,7 +151,8 @@ pub async fn execute_live_migration(state: AppState, registry: Arc<MigrationRegi
     let pin_name = format!("migration_{job_id}");
     let snap_lsn = rt.sql.storage().visible_lsn();
     rt.sql.storage().pin_snapshot(pin_name.clone(), snap_lsn).await?;
-    let outcome = run_migration_stages(&state, &rt, &src_meta, &req, snap_lsn, &mut status, &registry).await;
+    let mut status_mutated = false;
+    let outcome = run_migration_stages(&state, &rt, &src_meta, &req, snap_lsn, &mut status, &registry, &mut status_mutated).await;
     let _ = rt.sql.storage().unpin_snapshot(&pin_name).await;
     match outcome {
         Ok(()) => {
@@ -152,7 +162,9 @@ pub async fn execute_live_migration(state: AppState, registry: Arc<MigrationRegi
             Ok(status)
         }
         Err(e) => {
-            let _ = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::Active), None).await;
+            if status_mutated {
+                let _ = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(orig_status), None).await;
+            }
             status.phase = "failed".into(); status.error = Some(e.to_string());
             registry.insert(job_id, status);
             Err(e)
@@ -184,9 +196,10 @@ async fn push_chunks(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_migration_stages(
     state: &AppState, rt: &NodeRuntime, src_meta: &TenantMeta, req: &StartMigrationRequest,
-    snap_lsn: Lsn, status: &mut MigrationJobStatus, registry: &MigrationRegistry,
+    snap_lsn: Lsn, status: &mut MigrationJobStatus, registry: &MigrationRegistry, status_mutated: &mut bool,
 ) -> DbResult<()> {
     let client = build_http_client(state.client_tls.as_ref(), 8, 5)?;
     let b64 = base64::engine::general_purpose::STANDARD;
@@ -194,12 +207,35 @@ async fn run_migration_stages(
     let import_url = format!("{}/internal/tenant/import", req.target_primary_url.trim_end_matches('/'));
     let tok = req.target_admin_token.as_deref();
 
-    // Stage 1: Snapshot Copy (`reset: true` wipes any stale keys from failed prior attempt — INV-GA-09B!)
-    let snap_encoded: Vec<KvEncoded> = rt.sql.storage().scan_raw(&prefix, &end, snap_lsn).await?.into_iter()
-        .map(|(k, v)| KvEncoded { key_b64: b64.encode(&k), val_b64: Some(b64.encode(&v)) }).collect();
-    status.keys_copied = snap_encoded.len() as u64;
-    push_chunks(&client, &import_url, tok, src_meta, snap_encoded, true, false).await?;
-    registry.insert(status.job_id.clone(), status.clone());
+    // Stage 1: Cursor-paginated streaming Snapshot Copy (O(SNAPSHOT_PAGE_SIZE) RAM instead of full tenant materialization!).
+    // `reset: true` on the first batch wipes any stale keys from a failed prior attempt (INV-GA-09B).
+    const SNAPSHOT_PAGE_SIZE: usize = 500;
+    let mut cursor = prefix.clone();
+    let mut page_idx = 0usize;
+    loop {
+        let page = rt.sql.storage().scan_raw_limit(&cursor, &end, snap_lsn, SNAPSHOT_PAGE_SIZE).await?;
+        if page.is_empty() {
+            if page_idx == 0 {
+                push_chunks(&client, &import_url, tok, src_meta, Vec::new(), true, false).await?;
+            }
+            break;
+        }
+        let is_last = page.len() < SNAPSHOT_PAGE_SIZE;
+        let last_k = page.last().unwrap().0.clone();
+        let snap_encoded: Vec<KvEncoded> = page
+            .into_iter()
+            .map(|(k, v)| KvEncoded { key_b64: b64.encode(&k), val_b64: Some(b64.encode(&v)) })
+            .collect();
+        status.keys_copied += snap_encoded.len() as u64;
+        push_chunks(&client, &import_url, tok, src_meta, snap_encoded, page_idx == 0, false).await?;
+        registry.insert(status.job_id.clone(), status.clone());
+        page_idx += 1;
+        if is_last { break; }
+        let mut next_cur = BytesMut::with_capacity(last_k.len() + 1);
+        next_cur.extend_from_slice(&last_k);
+        next_cur.put_u8(0);
+        cursor = next_cur.freeze();
+    }
 
     // Stage 2: Incremental Catchup
     status.phase = "incremental_catchup".into();
@@ -217,16 +253,17 @@ async fn run_migration_stages(
         synced_lsn = cur;
     }
 
-    // Stage 3: Exclusive Tenant Write Freeze + Strict In-Flight Txn Drain + Fresh Meta Sync (INV-GA-08 / INV-GA-09A!)
+    // Stage 3: Block new writes/BEGINs -> let in-flight txns commit cleanly -> exclusive write freeze -> final delta cutover!
     status.phase = "freeze_and_cutover".into();
     registry.insert(status.job_id.clone(), status.clone());
     rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::MigratingReadOnly), None).await?;
-    let _freeze = rt.sql.txn_manager().freeze_tenant_writes(src_meta.tenant_id).await;
+    *status_mutated = true;
     let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while rt.sql.txn_manager().active_tenant_txn_count(src_meta.tenant_id) > 0 && Instant::now() < drain_deadline {
+    while rt.sql.txn_manager().active_tenant_rw_txn_count(src_meta.tenant_id) > 0 && Instant::now() < drain_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    if rt.sql.txn_manager().active_tenant_txn_count(src_meta.tenant_id) > 0 {
+    let _freeze = rt.sql.txn_manager().freeze_tenant_writes(src_meta.tenant_id).await;
+    if rt.sql.txn_manager().active_tenant_rw_txn_count(src_meta.tenant_id) > 0 {
         return Err(DbError::ServerBusy(format!("migration drain timed out: active transactions remain on '{}'", req.tenant_slug)));
     }
     let fresh_meta = rt.sql.tenants().get_tenant(&req.tenant_slug).await?.ok_or_else(|| DbError::TenantNotFound(req.tenant_slug.clone()))?;
@@ -251,6 +288,7 @@ async fn run_migration_stages(
         };
     }
 
+    *status_mutated = false;
     let _ = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::Suspended), None).await;
     status.cutover_lsn = final_lsn;
     Ok(())

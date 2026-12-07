@@ -46,11 +46,682 @@ async fn high_perf_semistructured_json_indexes_and_blob_pruning() {
         Datum::Int64(3), Datum::String(r#"{"user":{"tier":"free","city":"Beijing"},"metrics":{"score":45},"tags":["go"]}"#.into()),
     ]).await.unwrap();
     assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id FROM events WHERE payload->>'$.user.tier' = 'vip'", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("IndexScan(events USING idx_tier)"));
-    assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, payload->>'$.user.city' FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND CAST(payload->'$.metrics.score' AS DOUBLE) >= 100", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("InvertedIndexIntersect"));
+    assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, payload->>'$.user.city' FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND payload->'$.metrics.score' >= 100", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("InvertedIndexIntersect"));
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND CAST(payload->'$.metrics.score' AS DOUBLE) >= 100 ORDER BY id", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
     sql.execute(&tenant, default_opts(), "UPDATE events SET payload = JSON_SET(payload, '$.user.city', 'Tokyo') WHERE id = 1", &[]).await.unwrap();
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Shanghai'", &[]).await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Tokyo'", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE 'rust' MEMBER OF (payload->'$.tags') ORDER BY id", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
     assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, status FROM events", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("pruned_blobs=1"));
+}
+
+#[tokio::test]
+async fn audit_round3_all_10_sql_and_catalog_severe_bug_regressions() {
+    use simpledb_common::{DbError, IsolationLevel};
+    let (_tmp, sql, t) = setup_sql().await;
+    let q = |s: &str| { let (sql, t) = (sql.clone(), t.clone()); let owned = s.to_string(); async move { sql.execute(&t, default_opts(), &owned, &[]).await } };
+
+    // BUG-Q5: Multi-byte UTF-8 SQL straddling byte index 22 / MEMBER OF must NEVER panic parser!
+    let utf8_r = q("SELECT 'aaaaaaaaaaaa中'").await.unwrap();
+    assert_eq!(utf8_r.rows, vec![vec![Datum::String("aaaaaaaaaaaa中".into())]]);
+    let utf8_mo = q("SELECT '中文', 'a' MEMBER OF('[\"a\"]')").await.unwrap();
+    assert_eq!(utf8_mo.rows[0][1], Datum::Bool(true));
+
+    // BUG-Q2: ALTER TABLE ADD COLUMN DEFAULT after defaultless ADD COLUMN must pad NULLs (no column shift!)
+    q("CREATE TABLE alt_t (id INT PRIMARY KEY, a INT)").await.unwrap();
+    q("INSERT INTO alt_t VALUES (1, 10)").await.unwrap();
+    q("ALTER TABLE alt_t ADD COLUMN name VARCHAR(32)").await.unwrap();
+    q("ALTER TABLE alt_t ADD COLUMN cnt INT NOT NULL DEFAULT 99").await.unwrap();
+    let ar = q("SELECT id, a, name, cnt FROM alt_t").await.unwrap();
+    assert_eq!(ar.rows, vec![vec![Datum::Int64(1), Datum::Int64(10), Datum::Null, Datum::Int64(99)]]);
+
+    // BUG-Q3: DATE / TIMESTAMP / JSON subqueries must preserve types via typed CAST
+    q("CREATE TABLE ev_dt (id INT PRIMARY KEY, d DATE, ts TIMESTAMP, doc JSON)").await.unwrap();
+    q(r#"INSERT INTO ev_dt VALUES (1, '2025-01-15', '2025-01-15 10:00:00', '{"k":1}'), (2, '2025-02-20', '2025-02-20 12:00:00', '{"k":2}')"#).await.unwrap();
+    assert_eq!(q("SELECT id FROM ev_dt WHERE d = (SELECT MAX(d) FROM ev_dt)").await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
+    assert_eq!(q("SELECT id FROM ev_dt WHERE d IN (SELECT d FROM ev_dt) ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
+    assert_eq!(q("SELECT id FROM ev_dt WHERE d NOT IN (SELECT d FROM ev_dt)").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+    assert_eq!(q("SELECT id FROM ev_dt WHERE ts = (SELECT MAX(ts) FROM ev_dt)").await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
+    assert_eq!(q("SELECT id FROM ev_dt WHERE doc = (SELECT doc FROM ev_dt WHERE id = 1)").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+
+    // BUG-Q4: FastPlan::InvertedIndexEqLimit on $.tags[0], = NULL 3VL, and numeric ->>
+    q("CREATE TABLE jdocs (id INT PRIMARY KEY, doc JSON)").await.unwrap();
+    q("CREATE INDEX idx_jdocs ON jdocs (doc) USING INVERTED").await.unwrap();
+    q(r#"INSERT INTO jdocs VALUES (1, '{"tags":["go","rust"],"a":null,"n":42,"zip":"12345","status":true}'), (2, '{"tags":["rust","c"],"a":"ok","n":99,"zip":"99999","status":false}')"#).await.unwrap();
+    assert_eq!(q("SELECT id, doc->>'$.tags[0]' FROM jdocs WHERE doc->>'$.tags[0]' = 'rust' LIMIT 1").await.unwrap().rows, vec![vec![Datum::Int64(2), Datum::String("rust".into())]]);
+    assert_eq!(q("SELECT id FROM jdocs WHERE doc->>'$.a' = NULL").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+    let fast_num = q("SELECT id FROM jdocs WHERE doc->>'$.n' = 42").await.unwrap().rows;
+    let slow_num = q("SELECT id FROM jdocs WHERE doc->>'$.n' = 42 ORDER BY id").await.unwrap().rows;
+    assert_eq!(fast_num, slow_num);
+
+    // BUG-Q8: Inverted ->'$.zip'='12345', ->> range, JSON_CONTAINS, Multi-Valued JSON_CONTAINS, Functional indexes
+    assert_eq!(q("SELECT id FROM jdocs WHERE doc->'$.zip' = '12345'").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(q("SELECT id FROM jdocs WHERE JSON_CONTAINS(doc, '{\"tags\":\"rust\"}') ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
+    assert_eq!(q("SELECT id FROM jdocs WHERE doc->>'$.status' > 'a' ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
+    q("CREATE TABLE mv_t (id INT PRIMARY KEY, doc JSON, INDEX idx_mv ((CAST(doc->'$.tags' AS CHAR(32) ARRAY))))").await.unwrap();
+    q(r#"INSERT INTO mv_t VALUES (1, '{"tags":["rust","db"]}')"#).await.unwrap();
+    assert_eq!(q(r#"SELECT id FROM mv_t WHERE JSON_CONTAINS(doc->'$.tags', '["rust"]')"#).await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    q("CREATE TABLE fn_t (id INT PRIMARY KEY, doc JSON, a INT, b INT)").await.unwrap();
+    q("CREATE INDEX idx_fc ON fn_t ((doc->'$.city'))").await.unwrap();
+    q("CREATE INDEX idx_fs ON fn_t ((a + b))").await.unwrap();
+    q(r#"INSERT INTO fn_t VALUES (1, '{"city":"tokyo"}', 4, 6)"#).await.unwrap();
+    assert_eq!(q("SELECT id FROM fn_t WHERE doc->'$.city' = 'tokyo'").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(q("SELECT id FROM fn_t WHERE a + b = 10.0").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+
+    // BUG-Q6: Correlated subqueries over Views and Derived tables must NOT overwrite inner columns!
+    q("CREATE TABLE ct1 (id INT PRIMARY KEY, x INT)").await.unwrap();
+    q("CREATE TABLE ct2 (id INT PRIMARY KEY, x INT)").await.unwrap();
+    q("CREATE VIEW cv2 AS SELECT id, x FROM ct2").await.unwrap();
+    q("INSERT INTO ct1 VALUES (1, 999)").await.unwrap();
+    q("INSERT INTO ct2 VALUES (2, 10)").await.unwrap();
+    assert_eq!(q("SELECT ct1.id FROM ct1 WHERE EXISTS (SELECT 1 FROM (SELECT id, x FROM ct2) d WHERE id = ct1.id AND x = 999)").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+    assert_eq!(q("SELECT ct1.id FROM ct1 WHERE EXISTS (SELECT 1 FROM cv2 WHERE id = ct1.id AND x = 999)").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+
+    // BUG-Q7: ORDER BY SUM(amount) DESC sorts accurately, and HAVING without GROUP BY is enforced
+    q("CREATE TABLE sales (id INT PRIMARY KEY, dept VARCHAR(16), amount INT)").await.unwrap();
+    q("INSERT INTO sales VALUES (1,'a',10),(2,'a',20),(3,'b',5),(4,'c',100)").await.unwrap();
+    assert_eq!(q("SELECT dept, SUM(amount) FROM sales GROUP BY dept ORDER BY SUM(amount) DESC LIMIT 1").await.unwrap().rows, vec![vec![Datum::String("c".into()), Datum::Decimal("100".parse().unwrap())]]);
+    assert_eq!(q("SELECT 'many' FROM sales HAVING COUNT(*) > 100").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+    assert_eq!(q("SELECT dept FROM sales HAVING amount > 999").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+    assert_eq!(q("SELECT 1 HAVING 1 = 0").await.unwrap().rows, Vec::<Vec<Datum>>::new());
+
+    // BUG-Q9: DECIMAL range rounding & cross-type range scan consistency
+    q("CREATE TABLE prices (id INT PRIMARY KEY, p DECIMAL(10, 2), INDEX idx_p (p))").await.unwrap();
+    q("INSERT INTO prices VALUES (1, 1.00), (2, 1.01)").await.unwrap();
+    assert_eq!(q("SELECT id FROM prices WHERE p > 1.006").await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
+    assert_eq!(q("SELECT id FROM prices WHERE p < 1.004").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    q("CREATE TABLE nums (id INT PRIMARY KEY)").await.unwrap();
+    q("INSERT INTO nums VALUES (1), (5), (20)").await.unwrap();
+    assert_eq!(q("SELECT id FROM nums WHERE id < '5' ORDER BY id").await.unwrap().rows, q("SELECT id FROM nums WHERE id + 0 < '5' ORDER BY id").await.unwrap().rows);
+
+    // BUG-Q10: UPDATE/DELETE JOIN rejected (no silent wipe), window SELECT * hides __win_0, transitive VIRTUAL generated col
+    q("CREATE TABLE j_a (id INT PRIMARY KEY, v INT)").await.unwrap();
+    q("CREATE TABLE j_b (id INT PRIMARY KEY)").await.unwrap();
+    q("INSERT INTO j_a VALUES (1, 10), (2, 20)").await.unwrap();
+    assert!(matches!(q("UPDATE j_a JOIN j_b ON j_a.id = j_b.id SET j_a.v = 0").await, Err(DbError::Unsupported(_))));
+    assert!(matches!(q("DELETE j_a FROM j_a JOIN j_b ON j_a.id = j_b.id").await, Err(DbError::Unsupported(_))));
+    let wr = q("SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM j_a").await.unwrap();
+    assert_eq!(wr.columns.len(), 3, "window SELECT * must NOT leak __win_0: {:?}", wr.columns);
+    q("CREATE TABLE gen_t (id INT PRIMARY KEY, a INT, g1 INT GENERATED ALWAYS AS (a + 1) VIRTUAL, g2 INT GENERATED ALWAYS AS (g1 * 2) VIRTUAL)").await.unwrap();
+    q("INSERT INTO gen_t (id, a) VALUES (1, 10)").await.unwrap();
+    assert_eq!(q("SELECT g2 FROM gen_t").await.unwrap().rows, vec![vec![Datum::Int64(22)]]);
+
+    // BUG-Q1: Stale interactive snapshot DML after concurrent DDL MUST fail with WriteConflict (never corrupt index/cells!)
+    q("CREATE TABLE race_t (id INT PRIMARY KEY, a INT, b INT)").await.unwrap();
+    q("INSERT INTO race_t VALUES (1, 10, 20)").await.unwrap();
+    let (tok_stale, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    q("CREATE INDEX idx_race_a ON race_t (a)").await.unwrap();
+    let stale_opts = QueryRequestOpts { tx_id: Some(tok_stale.tx_id), ..default_opts() };
+    let stale_ins = sql.execute(&t, stale_opts, "INSERT INTO race_t VALUES (2, 10, 30)", &[]).await;
+    assert!(matches!(stale_ins, Err(DbError::WriteConflict(_))), "stale DML after concurrent CREATE INDEX must fail with WriteConflict, got: {stale_ins:?}");
+    sql.txn_manager().rollback(t.tenant_id, tok_stale.tx_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn audit_round4_all_12_sql_severe_bug_regressions() {
+    use simpledb_common::DbError;
+    let (_tmp, sql, t) = setup_sql().await;
+    let q = |s: &str| {
+        let (sql, t, s) = (sql.clone(), t.clone(), s.to_string());
+        async move { sql.execute(&t, default_opts(), &s, &[]).await }
+    };
+
+    // R4-Q1: Subquery / derived-table FOR UPDATE must be rejected cleanly with zero leaked locks!
+    q("CREATE TABLE lock_t (id INT PRIMARY KEY, v INT)").await.unwrap();
+    q("INSERT INTO lock_t VALUES (1, 10)").await.unwrap();
+    assert!(q("SELECT * FROM (SELECT * FROM lock_t WHERE id = 1 FOR UPDATE) sub").await.is_err());
+    assert_eq!(sql.txn_manager().lock_manager().held_entry_count(), 0);
+    q("UPDATE lock_t SET v = 20 WHERE id = 1").await.unwrap();
+
+    // R4-Q2: Functional UNIQUE index 1 -> 1.0 update must enforce uniqueness and leave zero orphaned keys on DELETE!
+    q("CREATE TABLE fn_u (id INT PRIMARY KEY, doc JSON, UNIQUE KEY uk_x ((doc->'$.x')))").await.unwrap();
+    q(r#"INSERT INTO fn_u VALUES (1, '{"x": 1}')"#).await.unwrap();
+    q(r#"UPDATE fn_u SET doc = '{"x": 1.0}' WHERE id = 1"#).await.unwrap();
+    assert!(matches!(q(r#"INSERT INTO fn_u VALUES (2, '{"x": 1.0}')"#).await, Err(DbError::DuplicateKey(_))));
+    q("DELETE FROM fn_u WHERE id = 1").await.unwrap();
+    q(r#"INSERT INTO fn_u VALUES (3, '{"x": 1}')"#).await.unwrap();
+
+    // R4-Q3: BEFORE DELETE trigger modifying target row's UNIQUE column must not leave orphaned unique index entries!
+    q("CREATE TABLE trig_u (id INT PRIMARY KEY, v INT UNIQUE)").await.unwrap();
+    q("INSERT INTO trig_u VALUES (1, 10)").await.unwrap();
+    q("CREATE TRIGGER tr_bd BEFORE DELETE ON trig_u FOR EACH ROW UPDATE trig_u SET v = 20 WHERE id = OLD.id").await.unwrap();
+    q("DELETE FROM trig_u WHERE id = 1").await.unwrap();
+    assert!(q("SELECT * FROM trig_u").await.unwrap().rows.is_empty());
+    q("INSERT INTO trig_u VALUES (2, 20)").await.unwrap();
+
+    // R4-Q4: Intra-statement DELETE / UPDATE subqueries must see pre-statement snapshot (no Halloween wipeout!)
+    q("CREATE TABLE hal (id INT PRIMARY KEY, grp INT, v INT)").await.unwrap();
+    q("INSERT INTO hal VALUES (1, 1, 30), (2, 1, 20), (3, 1, 10)").await.unwrap();
+    q("DELETE FROM hal WHERE v = (SELECT MAX(t2.v) FROM hal t2 WHERE t2.grp = hal.grp)").await.unwrap();
+    assert_eq!(q("SELECT id FROM hal ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(2)], vec![Datum::Int64(3)]]);
+    q("UPDATE hal SET v = (SELECT MAX(v) FROM hal) + 1").await.unwrap();
+    assert_eq!(q("SELECT id, v FROM hal ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(2), Datum::Int64(21)], vec![Datum::Int64(3), Datum::Int64(21)]]);
+
+    // R4-Q6: NTILE(i64::MAX) returns immediately without worker-thread CPU hang!
+    assert_eq!(q("SELECT NTILE(9223372036854775807) OVER (ORDER BY id) FROM hal LIMIT 1").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+
+    // R4-Q7: UPDATE/DELETE ... ORDER BY ... LIMIT, REPLACE INTO, and INSERT IGNORE!
+    q("CREATE TABLE dml_t (id INT PRIMARY KEY, u INT UNIQUE, v INT)").await.unwrap();
+    q("INSERT INTO dml_t VALUES (1, 101, 10), (2, 102, 20), (3, 103, 30)").await.unwrap();
+    q("UPDATE dml_t SET v = 999 ORDER BY id DESC LIMIT 1").await.unwrap();
+    assert_eq!(q("SELECT id, v FROM dml_t ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(10)], vec![Datum::Int64(2), Datum::Int64(20)], vec![Datum::Int64(3), Datum::Int64(999)]]);
+    q("DELETE FROM dml_t ORDER BY id DESC LIMIT 1").await.unwrap();
+    assert_eq!(q("SELECT id FROM dml_t ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
+    q("REPLACE INTO dml_t VALUES (1, 102, 777)").await.unwrap(); // conflicts with BOTH row 1 (PK) and row 2 (UNIQUE u=102)!
+    assert_eq!(q("SELECT id, u, v FROM dml_t").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(102), Datum::Int64(777)]]);
+    q("INSERT IGNORE INTO dml_t VALUES (1, 999, 1), (4, 104, 40)").await.unwrap();
+    assert_eq!(q("SELECT id, v FROM dml_t ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(777)], vec![Datum::Int64(4), Datum::Int64(40)]]);
+
+    // R4-Q8: AUTO_INCREMENT validates target column type bounds (no TINYINT=128 ghost row!)
+    q("CREATE TABLE ai_tiny (id TINYINT AUTO_INCREMENT PRIMARY KEY, v INT)").await.unwrap();
+    q("INSERT INTO ai_tiny VALUES (127, 1)").await.unwrap();
+    assert!(matches!(q("INSERT INTO ai_tiny (v) VALUES (2)").await, Err(DbError::DataOutOfRange(_))));
+
+    // R4-Q9: SQL 3VL BETWEEN / NOT BETWEEN with NULL bounds + SUBSTRING edge cases
+    assert_eq!(q("SELECT 1 NOT BETWEEN 5 AND NULL, 10 NOT BETWEEN NULL AND 5, 1 BETWEEN 5 AND NULL").await.unwrap().rows, vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(false)]]);
+    assert_eq!(q("SELECT SUBSTRING('abc', -9223372036854775808), SUBSTRING('abc', 1, NULL)").await.unwrap().rows, vec![vec![Datum::String("abc".into()), Datum::Null]]);
+
+    // R4-Q10: MV index fractional range bound & Inverted index CAST/container unquote accuracy
+    q("CREATE TABLE mv_r (id INT PRIMARY KEY, doc JSON, KEY idx_mv ((CAST(doc->'$.nums' AS SIGNED ARRAY))))").await.unwrap();
+    q(r#"INSERT INTO mv_r VALUES (1, '{"nums": [1, 2]}')"#).await.unwrap();
+    assert_eq!(q("SELECT id FROM mv_r WHERE doc->'$.nums' > 1.6").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(q("SELECT id FROM mv_r WHERE doc->'$.nums' < 1.4").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    q("CREATE TABLE inv_r (id INT PRIMARY KEY, doc JSON, KEY idx_doc (doc) USING INVERTED)").await.unwrap();
+    q(r#"INSERT INTO inv_r VALUES (1, '{"price": "10.5", "a": {"x": 1}, "tags": [1, 2]}')"#).await.unwrap();
+    assert_eq!(q("SELECT id FROM inv_r WHERE CAST(doc->'$.price' AS DOUBLE) = 10.5").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(q(r#"SELECT id FROM inv_r WHERE doc->>'$.a' = '{"x":1}'"#).await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    assert_eq!(q(r#"SELECT id FROM inv_r WHERE doc->>'$.tags' = '[1,2]'"#).await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+
+    // R4-Q11: GROUP BY 1 positional resolution, SELECT ALL, SUM/COUNT(ALL x)
+    q("CREATE TABLE grp_t (dept VARCHAR(16), sal INT)").await.unwrap();
+    q("INSERT INTO grp_t VALUES ('eng', 100), ('eng', 100), ('sales', 300)").await.unwrap();
+    assert_eq!(q("SELECT dept, COUNT(*) FROM grp_t GROUP BY 1 ORDER BY dept").await.unwrap().rows, vec![vec![Datum::String("eng".into()), Datum::Int64(2)], vec![Datum::String("sales".into()), Datum::Int64(1)]]);
+    assert_eq!(q("SELECT ALL sal FROM grp_t ORDER BY sal").await.unwrap().rows.len(), 3);
+    assert_eq!(q("SELECT SUM(ALL sal), COUNT(ALL sal) FROM grp_t WHERE dept = 'eng'").await.unwrap().rows, vec![vec![Datum::Decimal(rust_decimal::Decimal::from(200)), Datum::Int64(2)]]);
+
+    // R4-Q12: Comma-join vs RIGHT JOIN precedence, ambiguous join key error, SELECT * dup cols, SELECT DISTINCT ... ORDER BY
+    q("CREATE TABLE ja (id INT PRIMARY KEY)").await.unwrap();
+    q("CREATE TABLE jb (id INT PRIMARY KEY)").await.unwrap();
+    q("CREATE TABLE jc (id INT PRIMARY KEY)").await.unwrap();
+    q("INSERT INTO jb VALUES (1)").await.unwrap();
+    q("INSERT INTO jc VALUES (2)").await.unwrap();
+    assert!(q("SELECT ja.id, jb.id, jc.id FROM ja, jb RIGHT JOIN jc ON jb.id = jc.id").await.unwrap().rows.is_empty());
+    assert!(q("SELECT * FROM jb JOIN jc ON id = id").await.is_err());
+    q("INSERT INTO ja VALUES (1)").await.unwrap();
+    assert_eq!(q("SELECT * FROM (SELECT ja.id, jb.id FROM ja JOIN jb ON ja.id = jb.id) sub").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(1)]]);
+    assert_eq!(q("SELECT DISTINCT grp_t.dept FROM grp_t ORDER BY grp_t.dept DESC").await.unwrap().rows, vec![vec![Datum::String("sales".into())], vec![Datum::String("eng".into())]]);
+    assert_eq!(q("SELECT DISTINCT dept, SUM(sal) FROM grp_t GROUP BY dept ORDER BY SUM(sal) DESC").await.unwrap().rows[0][0], Datum::String("sales".into()));
+}
+
+#[tokio::test]
+async fn orthogonal_three_tier_isolation_two_phase_locking_and_scan_quota() {
+    use std::time::Duration;
+    use simpledb_common::{DbError, IsolationLevel};
+
+    let (_tmp, sql, t) = setup_sql().await;
+    let opts_tx = |tx_id| QueryRequestOpts { tx_id, ..default_opts() };
+
+    sql.execute(
+        &t,
+        opts_tx(None),
+        "CREATE TABLE iso_t (id BIGINT PRIMARY KEY, grp BIGINT, tag VARCHAR(32), val BIGINT, INDEX idx_grp (grp))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts_tx(None),
+        "INSERT INTO iso_t VALUES (1, 10, 'init', 100), (2, 20, 'other', 200)",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // 1. RepeatableRead: plain SELECT uses Snapshot Read (read_ts), while SELECT FOR UPDATE / UPDATE / DELETE use Current Read!
+    let (tok_rr, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    assert_eq!(
+        sql.execute(&t, opts_tx(Some(tok_rr.tx_id)), "SELECT COUNT(*) FROM iso_t", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(2)]]
+    );
+
+    // Concurrent committed writes after tok_rr's read_ts:
+    sql.execute(&t, opts_tx(None), "INSERT INTO iso_t VALUES (3, 10, 'target', 300), (4, 10, 'range_hit', 400)", &[])
+        .await
+        .unwrap();
+    sql.execute(&t, opts_tx(None), "UPDATE iso_t SET tag = 'target', val = 150 WHERE id = 1", &[])
+        .await
+        .unwrap();
+
+    // Plain SELECT inside tok_rr still sees the consistent read_ts snapshot (no phantom read!)
+    assert_eq!(
+        sql.execute(&t, opts_tx(Some(tok_rr.tx_id)), "SELECT id, tag, val FROM iso_t ORDER BY id", &[]).await.unwrap().rows,
+        vec![
+            vec![Datum::Int64(1), Datum::String("init".into()), Datum::Int64(100)],
+            vec![Datum::Int64(2), Datum::String("other".into()), Datum::Int64(200)],
+        ]
+    );
+
+    // SELECT ... FOR UPDATE (IndexScan) performs Current Read and sees latest committed rows 1, 3, 4!
+    assert_eq!(
+        sql.execute(&t, opts_tx(Some(tok_rr.tx_id)), "SELECT id, val FROM iso_t WHERE grp = 10 ORDER BY id FOR UPDATE", &[])
+            .await
+            .unwrap()
+            .rows,
+        vec![
+            vec![Datum::Int64(1), Datum::Int64(150)],
+            vec![Datum::Int64(3), Datum::Int64(300)],
+            vec![Datum::Int64(4), Datum::Int64(400)],
+        ]
+    );
+
+    // Unindexed UPDATE (TableScan Current Read) sees and modifies both updated row 1 and newly inserted row 3!
+    let upd_rr = sql
+        .execute(&t, opts_tx(Some(tok_rr.tx_id)), "UPDATE iso_t SET val = val + 10 WHERE tag = 'target'", &[])
+        .await
+        .unwrap();
+    assert_eq!(upd_rr.rows_affected, 2);
+
+    // Range DELETE (PkRangeScan Current Read) sees and deletes newly inserted row 4!
+    let del_rr = sql
+        .execute(&t, opts_tx(Some(tok_rr.tx_id)), "DELETE FROM iso_t WHERE id >= 4", &[])
+        .await
+        .unwrap();
+    assert_eq!(del_rr.rows_affected, 1);
+    sql.txn_manager().commit(t.tenant_id, tok_rr.tx_id, Durability::Sync, None).await.unwrap();
+
+    assert_eq!(
+        sql.execute(&t, opts_tx(None), "SELECT id, val FROM iso_t ORDER BY id", &[]).await.unwrap().rows,
+        vec![
+            vec![Datum::Int64(1), Datum::Int64(160)],
+            vec![Datum::Int64(2), Datum::Int64(200)],
+            vec![Datum::Int64(3), Datum::Int64(310)],
+        ]
+    );
+
+    // 2. Two-phase unlocked pre-filtering: unindexed UPDATE must NOT lock non-matching rows,
+    //    AND semi-consistent read must release provisional lock if row stops matching WHERE while waiting!
+    let (tok_hold, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    sql.execute(&t, opts_tx(Some(tok_hold.tx_id)), "UPDATE iso_t SET val = val + 1 WHERE tag = 'target'", &[])
+        .await
+        .unwrap();
+    // Row 2 (tag = 'other') was skipped during unlocked pre-filtering, so a concurrent tx updates row 2 without blocking!
+    sql.execute(&t, opts_tx(None), "UPDATE iso_t SET tag = 'race_me', val = 205 WHERE id = 2", &[])
+        .await
+        .unwrap();
+    sql.txn_manager().rollback(t.tenant_id, tok_hold.tx_id).await.unwrap();
+
+    // Semi-consistent unlock race: tx_w1 locks id=2 and changes tag 'race_me' -> 'gone';
+    // tx_w2 runs unindexed UPDATE WHERE tag = 'race_me', blocks on id=2, wakes after tx_w1 commits,
+    // sees tag='gone' (0 rows matched), and MUST release its provisional lock on id=2!
+    let (tok_w1, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_w2, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    sql.execute(&t, opts_tx(Some(tok_w1.tx_id)), "UPDATE iso_t SET tag = 'gone' WHERE id = 2", &[])
+        .await
+        .unwrap();
+
+    let (sql_w2, t_w2, w2_id) = (sql.clone(), t.clone(), tok_w2.tx_id);
+    let h_w2 = tokio::spawn(async move {
+        sql_w2
+            .execute(
+                &t_w2,
+                QueryRequestOpts { tx_id: Some(w2_id), ..default_opts() },
+                "UPDATE iso_t SET val = 777 WHERE tag = 'race_me'",
+                &[],
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    sql.txn_manager().commit(t.tenant_id, tok_w1.tx_id, Durability::Sync, None).await.unwrap();
+    let w2_res = h_w2.await.unwrap().unwrap();
+    assert_eq!(w2_res.rows_affected, 0);
+
+    // While tok_w2 is STILL open, id=2 must be unlocked so an independent write succeeds immediately!
+    sql.execute(&t, opts_tx(None), "UPDATE iso_t SET val = 888 WHERE id = 2", &[]).await.unwrap();
+    sql.txn_manager().rollback(t.tenant_id, tok_w2.tx_id).await.unwrap();
+
+    // 3. StrictSnapshot precision: unindexed UPDATE skips unrelated modified rows (zero false WriteConflict),
+    //    but reliably raises WriteConflict when a matching target row was modified after read_ts!
+    let (tok_ss_ok, _) = sql.txn_manager().begin(&t, IsolationLevel::StrictSnapshot, false).unwrap();
+    // Concurrent modification to unrelated row 2 (tag='gone')
+    sql.execute(&t, opts_tx(None), "UPDATE iso_t SET val = 999 WHERE id = 2", &[]).await.unwrap();
+    let ss_upd = sql
+        .execute(&t, opts_tx(Some(tok_ss_ok.tx_id)), "UPDATE iso_t SET val = val + 5 WHERE tag = 'target'", &[])
+        .await
+        .unwrap();
+    assert_eq!(ss_upd.rows_affected, 2, "StrictSnapshot must not trigger false WriteConflict on non-matching rows");
+    sql.txn_manager().commit(t.tenant_id, tok_ss_ok.tx_id, Durability::Sync, None).await.unwrap();
+
+    let (tok_ss_conflict, _) = sql.txn_manager().begin(&t, IsolationLevel::StrictSnapshot, false).unwrap();
+    // Concurrent modification to matching row 1 (tag='target')
+    sql.execute(&t, opts_tx(None), "UPDATE iso_t SET val = 5555 WHERE id = 1", &[]).await.unwrap();
+    let ss_err = sql
+        .execute(&t, opts_tx(Some(tok_ss_conflict.tx_id)), "UPDATE iso_t SET val = val + 5 WHERE tag = 'target'", &[])
+        .await;
+    assert!(
+        matches!(ss_err, Err(DbError::WriteConflict(_))),
+        "StrictSnapshot must fail with WriteConflict when matching row changed after read_ts, got: {ss_err:?}"
+    );
+    sql.txn_manager().rollback(t.tenant_id, tok_ss_conflict.tx_id).await.unwrap();
+
+    // 4. max_scan_rows quota enforced across TableScan (even with LIMIT 1), IndexScan, and DML pre-filter scans!
+    sql.execute(
+        &t,
+        opts_tx(None),
+        "CREATE TABLE quota_t (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT, INDEX idx_k (k))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts_tx(None),
+        "INSERT INTO quota_t VALUES (1, 1, 10), (2, 1, 20), (3, 1, 30), (4, 1, 40), (5, 1, 50)",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let mut small_q = t.clone();
+    small_q.quota.max_scan_rows = 3;
+    assert!(matches!(
+        sql.execute(&small_q, opts_tx(None), "SELECT id FROM quota_t WHERE v = 999 LIMIT 1", &[]).await,
+        Err(DbError::QueryLimitExceeded(_))
+    ));
+    assert!(matches!(
+        sql.execute(&small_q, opts_tx(None), "SELECT id FROM quota_t WHERE k = 1 AND v = 999 LIMIT 1", &[]).await,
+        Err(DbError::QueryLimitExceeded(_))
+    ));
+    assert!(matches!(
+        sql.execute(&small_q, opts_tx(None), "UPDATE quota_t SET v = 0 WHERE v = 999", &[]).await,
+        Err(DbError::QueryLimitExceeded(_))
+    ));
+    assert_eq!(
+        sql.execute(&small_q, opts_tx(None), "SELECT id FROM quota_t WHERE id <= 2 ORDER BY id", &[])
+            .await
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_index_recovery() {
+    use std::time::Duration;
+    use simpledb_catalog::{IndexKind, IndexState};
+    use simpledb_common::{DbError, IsolationLevel};
+
+    let (_tmp, sql, t1) = setup_sql().await;
+    let (t2_meta, _) = sql.tenants().create_tenant("t2_opt".into(), None).await.unwrap();
+    let t2 = TenantContext {
+        tenant_id: t2_meta.tenant_id,
+        tenant_slug: t2_meta.slug,
+        role: simpledb_common::ApiKeyRole::ReadWrite,
+        quota: t2_meta.quota,
+        migrating_read_only: false,
+    };
+    let opts_tx = |tx_id| QueryRequestOpts { tx_id, ..default_opts() };
+
+    // 1. Multi-tenant FastPlan (PkPointInsert, PkPointSelect, PkPointUpdate, PkPointDelete) + per-tenant DDL isolation!
+    for tc in [&t1, &t2] {
+        sql.execute(
+            tc,
+            opts_tx(None),
+            "CREATE TABLE items (id BIGINT PRIMARY KEY AUTO_INCREMENT, sku VARCHAR(32) NOT NULL, qty BIGINT NOT NULL DEFAULT 5)",
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    // Begin an interactive RR transaction on Tenant 1 BEFORE Tenant 2 runs DDL:
+    let (tok_t1, _) = sql.txn_manager().begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    // Tenant 2 runs DDL — must NOT invalidate Tenant 1's catalog epoch or trigger false cross-tenant interference!
+    sql.execute(&t2, opts_tx(None), "CREATE TABLE t2_extra (id BIGINT PRIMARY KEY)", &[]).await.unwrap();
+
+    // Interleave identical parameterized SQL across Tenant 1 and Tenant 2 (exercises multi-tenant FastPlan caches + PkPointInsert!)
+    let ins_t1 = sql
+        .execute(&t1, opts_tx(Some(tok_t1.tx_id)), "INSERT INTO items (sku) VALUES (?)", &[Datum::String("t1-sku-a".into())])
+        .await
+        .unwrap();
+    assert_eq!((ins_t1.rows_affected, ins_t1.last_insert_id), (1, Some(1)));
+    sql.txn_manager().commit(t1.tenant_id, tok_t1.tx_id, Durability::Sync, None).await.unwrap();
+
+    let ins_t2 = sql
+        .execute(&t2, opts_tx(None), "INSERT INTO items (sku) VALUES (?)", &[Datum::String("t2-sku-b".into())])
+        .await
+        .unwrap();
+    assert_eq!((ins_t2.rows_affected, ins_t2.last_insert_id), (1, Some(1)));
+    assert!(matches!(
+        sql.execute(&t1, opts_tx(None), "INSERT INTO items (id, sku, qty) VALUES (?, ?, ?)", &[Datum::Int64(1), Datum::String("dup".into()), Datum::Int64(1)]).await,
+        Err(DbError::DuplicateKey(_))
+    ));
+    assert_eq!(
+        sql.execute(&t1, opts_tx(None), "SELECT sku, qty FROM items WHERE id = ?", &[Datum::Int64(1)]).await.unwrap().rows,
+        vec![vec![Datum::String("t1-sku-a".into()), Datum::Int64(5)]]
+    );
+    assert_eq!(
+        sql.execute(&t2, opts_tx(None), "SELECT sku, qty FROM items WHERE id = ?", &[Datum::Int64(1)]).await.unwrap().rows,
+        vec![vec![Datum::String("t2-sku-b".into()), Datum::Int64(5)]]
+    );
+    sql.execute(&t1, opts_tx(None), "UPDATE items SET qty = qty + ? WHERE id = ?", &[Datum::Int64(10), Datum::Int64(1)]).await.unwrap();
+    assert_eq!(
+        sql.execute(&t1, opts_tx(None), "SELECT qty FROM items WHERE id = ?", &[Datum::Int64(1)]).await.unwrap().rows,
+        vec![vec![Datum::Int64(15)]]
+    );
+    assert_eq!(
+        sql.execute(&t2, opts_tx(None), "DELETE FROM items WHERE id = ?", &[Datum::Int64(1)]).await.unwrap().rows_affected,
+        1
+    );
+    assert!(sql.execute(&t2, opts_tx(None), "SELECT sku FROM items WHERE id = ?", &[Datum::Int64(1)]).await.unwrap().rows.is_empty());
+
+    // 2. Composite Primary Key & Composite B-Tree Index multi-column prefix + tightened range intersection!
+    sql.execute(
+        &t1,
+        opts_tx(None),
+        "CREATE TABLE ledger (org_id BIGINT, acct_id BIGINT, seq BIGINT, amount DECIMAL(10,2), PRIMARY KEY (org_id, acct_id, seq), INDEX idx_acct_amt (acct_id, amount))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t1,
+        opts_tx(None),
+        "INSERT INTO ledger VALUES (1, 100, 1, 10.00), (1, 100, 5, 60.00), (1, 100, 8, 120.00), (1, 100, 25, 300.00), (1, 200, 7, 80.00), (2, 100, 6, 90.00)",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Composite PK prefix (org_id=1, acct_id=100) + intersecting range bounds (seq > 10 AND seq > 2 AND seq < 25 AND seq <= 8 -> (5..=8] tightened to >10 => empty; >2 AND >5 AND <=20 AND <=10 => [8])!
+    let exp_pk = sql
+        .execute(&t1, opts_tx(None), "EXPLAIN SELECT seq FROM ledger WHERE org_id = 1 AND acct_id = 100 AND seq > 2 AND seq > 5 AND seq <= 20 AND seq <= 10", &[])
+        .await
+        .unwrap();
+    assert!(exp_pk.rows[0][0].to_string_lossy().unwrap().contains("PkRangeScan(ledger)"), "expected composite PkRangeScan, got {:?}", exp_pk.rows);
+
+    // Tight max_scan_rows=2 proves composite PkRangeScan scanned ONLY row (1, 100, 8) (and NOT the 6-row table or wider seq > 2 range!)
+    let mut tight_q = t1.clone();
+    tight_q.quota.max_scan_rows = 2;
+    assert_eq!(
+        sql.execute(&tight_q, opts_tx(None), "SELECT seq FROM ledger WHERE org_id = 1 AND acct_id = 100 AND seq > 2 AND seq > 5 AND seq <= 20 AND seq <= 10", &[])
+            .await
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int64(8)]]
+    );
+
+    // Composite secondary index (acct_id = 100 AND amount >= 50.00 AND amount < 200.00) -> matches seq 5 (60), 6 (90), 8 (120) = 3 entries!
+    let exp_sec = sql
+        .execute(&t1, opts_tx(None), "EXPLAIN SELECT seq FROM ledger WHERE acct_id = 100 AND amount >= 50.00 AND amount < 200.00", &[])
+        .await
+        .unwrap();
+    assert!(exp_sec.rows[0][0].to_string_lossy().unwrap().contains("IndexScan(ledger USING idx_acct_amt)"));
+    tight_q.quota.max_scan_rows = 3;
+    assert_eq!(
+        sql.execute(&tight_q, opts_tx(None), "SELECT seq FROM ledger WHERE acct_id = 100 AND amount >= 50.00 AND amount < 200.00 ORDER BY seq", &[])
+            .await
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int64(5)], vec![Datum::Int64(6)], vec![Datum::Int64(8)]]
+    );
+
+    // 3. JOIN single-table WHERE pushdown + Outer-Join IS NULL preservation + Streaming Aggregates!
+    sql.execute(&t1, opts_tx(None), "CREATE TABLE j_users (id BIGINT PRIMARY KEY, name VARCHAR(32), big_doc JSON)", &[]).await.unwrap();
+    sql.execute(&t1, opts_tx(None), "CREATE TABLE j_orders (id BIGINT PRIMARY KEY, uid BIGINT, amt DOUBLE, INDEX idx_uid (uid))", &[]).await.unwrap();
+    let big_json = format!(r#"{{"pad":"{}"}}"#, "z".repeat(250));
+    for i in 1..=8i64 {
+        sql.execute(&t1, opts_tx(None), "INSERT INTO j_users VALUES (?, ?, ?)", &[Datum::Int64(i), Datum::String(format!("u{i}")), Datum::String(big_json.clone())]).await.unwrap();
+        if i <= 6 {
+            sql.execute(&t1, opts_tx(None), "INSERT INTO j_orders VALUES (?, ?, ?)", &[Datum::Int64(i * 10), Datum::Int64(i), Datum::Float64(i as f64 * 12.5)]).await.unwrap();
+        }
+    }
+    // Under max_scan_rows = 2, a full table scan of 8-row j_users or 6-row j_orders would FAIL with QueryLimitExceeded;
+    // JOIN WHERE pushdown turns j_users into PkPointGet(id=4) and j_orders into IndexScan(uid=4), scanning 1 row each!
+    tight_q.quota.max_scan_rows = 2;
+    assert_eq!(
+        sql.execute(
+            &tight_q,
+            opts_tx(None),
+            "SELECT u.name, o.amt FROM j_users u JOIN j_orders o ON u.id = o.uid WHERE u.id = 4 AND o.uid = 4",
+            &[],
+        )
+        .await
+        .unwrap()
+        .rows,
+        vec![vec![Datum::String("u4".into()), Datum::Float64(50.0)]]
+    );
+    // LEFT JOIN ... WHERE o.id IS NULL must NOT push o.id IS NULL into right side before outer join!
+    assert_eq!(
+        sql.execute(
+            &t1,
+            opts_tx(None),
+            "SELECT u.id FROM j_users u LEFT JOIN j_orders o ON u.id = o.uid WHERE o.id IS NULL ORDER BY u.id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .rows,
+        vec![vec![Datum::Int64(7)], vec![Datum::Int64(8)]]
+    );
+    // Streaming Float64/Decimal aggregates
+    assert_eq!(
+        sql.execute(&t1, opts_tx(None), "SELECT COUNT(amt), SUM(amt), AVG(amt), MIN(amt), MAX(amt) FROM j_orders", &[])
+            .await
+            .unwrap()
+            .rows,
+        vec![vec![Datum::Int64(6), Datum::Float64(262.5), Datum::Float64(43.75), Datum::Float64(12.5), Datum::Float64(75.0)]]
+    );
+
+    // 4. Online CREATE INDEX is NOT blocked by an active read-only transaction, AND orphan WriteOnly indexes auto-recover!
+    let (tok_ro_long, _) = sql.txn_manager().begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    sql.execute_create_index_online(&t1, "default", "CREATE INDEX idx_uname ON j_users (name)", false)
+        .await
+        .unwrap();
+    sql.txn_manager().rollback(t1.tenant_id, tok_ro_long.tx_id).await.unwrap();
+
+    // Inject an orphaned WriteOnly index directly into table schema (simulating crash after Phase A before backfill)
+    {
+        let mut tx = simpledb_txn::EphemeralTxGuard::new(
+            sql.txn_manager(),
+            sql.txn_manager().begin_ephemeral(&t1, IsolationLevel::RepeatableRead, false).unwrap(),
+        );
+        let mut schema = sql
+            .catalog()
+            .get_table_for_update(t1.tenant_id, "default", "j_orders", &mut tx, sql.txn_manager().lock_manager())
+            .await
+            .unwrap()
+            .unwrap();
+        let orphan_id = schema.next_index_id;
+        schema.next_index_id += 1;
+        schema.indexes.push(simpledb_catalog::IndexDef {
+            index_id: orphan_id,
+            name: "idx_orphan_amt".into(),
+            columns: vec!["amt".into()],
+            is_unique: false,
+            kind: IndexKind::BTree,
+            state: IndexState::WriteOnly,
+        });
+        sql.catalog().save_table_schema(t1.tenant_id, &schema, &mut tx, sql.txn_manager().lock_manager()).await.unwrap();
+        tx.commit(Durability::Sync, None).await.unwrap();
+    }
+
+    assert_eq!(sql.recover_orphan_write_only_indexes().await.unwrap(), 1);
+    let mut recovered_ready = false;
+    for _ in 0..40 {
+        let s = sql.catalog().get_table(t1.tenant_id, "default", "j_orders", None).await.unwrap().unwrap();
+        if s.indexes.iter().any(|i| i.name == "idx_orphan_amt" && i.state == IndexState::Ready) {
+            recovered_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(recovered_ready, "orphan WriteOnly index must automatically backfill and transition to Ready");
+    assert_eq!(
+        sql.execute(&tight_q, opts_tx(None), "SELECT id FROM j_orders WHERE amt = 37.5", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(30)]]
+    );
+}
+
+#[tokio::test]
+async fn round3_inlj_pk_and_secondary_index_plus_empty_driving_shortcircuit() {
+    let (_tmp, sql, tenant) = setup_sql().await;
+    sql.execute(&tenant, default_opts(), "CREATE TABLE inlj_users (id INT PRIMARY KEY, name VARCHAR(64))", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "CREATE TABLE inlj_orders (id INT PRIMARY KEY, uid INT NOT NULL, note VARCHAR(64), INDEX idx_uid (uid))", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "CREATE TABLE inlj_profiles (uid INT PRIMARY KEY, bio VARCHAR(64))", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "CREATE TABLE inlj_items (order_id INT NOT NULL, seq INT NOT NULL, qty INT NOT NULL, PRIMARY KEY (order_id, seq))", &[]).await.unwrap();
+
+    for i in 1..=20i64 {
+        sql.execute(&tenant, default_opts(), "INSERT INTO inlj_users VALUES (?, ?)", &[Datum::Int64(i), Datum::String(format!("u{i}"))]).await.unwrap();
+        sql.execute(&tenant, default_opts(), "INSERT INTO inlj_profiles VALUES (?, ?)", &[Datum::Int64(i), Datum::String(format!("bio{i}"))]).await.unwrap();
+        if i <= 19 {
+            for k in 0..2i64 {
+                let oid = i * 10 + k;
+                sql.execute(&tenant, default_opts(), "INSERT INTO inlj_orders VALUES (?, ?, ?)", &[Datum::Int64(oid), Datum::Int64(i), Datum::String(format!("n{oid}"))]).await.unwrap();
+                sql.execute(&tenant, default_opts(), "INSERT INTO inlj_items VALUES (?, 1, ?), (?, 2, ?)", &[Datum::Int64(oid), Datum::Int64(oid), Datum::Int64(oid), Datum::Int64(oid + 1)]).await.unwrap();
+            }
+        }
+    }
+
+    // 1. Verify EXPLAIN reports PkLookupJoin / IndexNestedLoopJoin / PkPrefixLookupJoin / HashJoin accurately
+    let exp_sec = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.id FROM inlj_users u JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
+    assert!(exp_sec.contains("IndexNestedLoopJoin(inlj_orders USING idx_uid)"), "expected INLJ in EXPLAIN, got: {exp_sec}");
+
+    let exp_pk = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, p.bio FROM inlj_users u JOIN inlj_profiles p ON u.id = p.uid WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
+    assert!(exp_pk.contains("PkLookupJoin(inlj_profiles)"), "expected PkLookupJoin in EXPLAIN, got: {exp_pk}");
+
+    let exp_pfx = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT o.id, i.seq FROM inlj_orders o JOIN inlj_items i ON o.id = i.order_id WHERE o.id = 50", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
+    assert!(exp_pfx.contains("PkPrefixLookupJoin(inlj_items)"), "expected PkPrefixLookupJoin in EXPLAIN, got: {exp_pfx}");
+
+    let exp_hash = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT u.name, o.note FROM inlj_users u JOIN inlj_orders o ON u.name = o.note WHERE u.id = 5", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap();
+    assert!(exp_hash.contains("HashJoin(inlj_orders)"), "unindexed join must stay HashJoin, got: {exp_hash}");
+
+    // 2. Under tight max_scan_rows=4 (far below 38 orders / 20 profiles / 76 items), INLJ queries WITHOUT right-table WHERE predicates must SUCCEED!
+    let mut tight = tenant.clone();
+    tight.quota.max_scan_rows = 4;
+
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT u.name, o.id FROM inlj_users u JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 5 ORDER BY o.id", &[]).await.unwrap().rows,
+        vec![vec![Datum::String("u5".into()), Datum::Int64(50)], vec![Datum::String("u5".into()), Datum::Int64(51)]]
+    );
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT u.name, p.bio FROM inlj_users u JOIN inlj_profiles p ON u.id = p.uid WHERE u.id = 5", &[]).await.unwrap().rows,
+        vec![vec![Datum::String("u5".into()), Datum::String("bio5".into())]]
+    );
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT o.id, i.seq, i.qty FROM inlj_orders o JOIN inlj_items i ON o.id = i.order_id WHERE o.id = 50 ORDER BY i.seq", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(50), Datum::Int64(1), Datum::Int64(50)], vec![Datum::Int64(50), Datum::Int64(2), Datum::Int64(51)]]
+    );
+    // LEFT JOIN INLJ preserves unmatched driving row (user 20 has 0 orders)
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT u.name, o.id FROM inlj_users u LEFT JOIN inlj_orders o ON u.id = o.uid WHERE u.id = 20", &[]).await.unwrap().rows,
+        vec![vec![Datum::String("u20".into()), Datum::Null]]
+    );
+
+    // 3. Empty-driving-side short-circuit: even with max_scan_rows=1 and an UNINDEXED join predicate, 0 driving rows reads 0 rows from 38-row right table!
+    let mut ultra_tight = tenant.clone();
+    ultra_tight.quota.max_scan_rows = 1;
+    assert!(sql.execute(&ultra_tight, default_opts(), "SELECT u.name, o.note FROM inlj_users u JOIN inlj_orders o ON u.name = o.note WHERE u.id = 9999", &[]).await.unwrap().rows.is_empty());
+    assert!(sql.execute(&ultra_tight, default_opts(), "SELECT u.name, o.note FROM inlj_users u LEFT JOIN inlj_orders o ON u.name = o.note WHERE u.id = 9999", &[]).await.unwrap().rows.is_empty());
 }

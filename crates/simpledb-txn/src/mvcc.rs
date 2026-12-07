@@ -94,9 +94,23 @@ impl Transaction {
         match self.isolation { IsolationLevel::ReadCommitted => engine.visible_lsn(), _ => self.read_ts }
     }
 
-    pub async fn get_snapshot(&self, engine: &Arc<dyn StorageEngine>, scoped: &TenantScopedStorage, key: &[u8]) -> DbResult<Option<Bytes>> {
+    /// Candidate discovery timestamp for locking reads (`SELECT ... FOR UPDATE/SHARE`) and DML (`UPDATE`/`DELETE`).
+    /// - `ReadCommitted` & `RepeatableRead`: Current Read at latest `engine.visible_lsn()` (MySQL InnoDB semantics).
+    /// - `StrictSnapshot`: Transaction snapshot `self.read_ts` (First-Committer-Wins Snapshot Isolation).
+    pub fn dml_scan_ts(&self, engine: &Arc<dyn StorageEngine>) -> Lsn {
+        match self.isolation {
+            IsolationLevel::StrictSnapshot => self.read_ts,
+            IsolationLevel::RepeatableRead | IsolationLevel::ReadCommitted => engine.visible_lsn(),
+        }
+    }
+
+    pub async fn get_at(&self, scoped: &TenantScopedStorage, key: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> {
         if let Some(buf) = self.write_buffer.get(key)? { return Ok(buf); }
-        scoped.get(key, self.effective_read_ts(engine)).await
+        scoped.get(key, ts).await
+    }
+
+    pub async fn get_snapshot(&self, engine: &Arc<dyn StorageEngine>, scoped: &TenantScopedStorage, key: &[u8]) -> DbResult<Option<Bytes>> {
+        self.get_at(scoped, key, self.effective_read_ts(engine)).await
     }
 
     pub async fn scan_at(&self, scoped: &TenantScopedStorage, start: &[u8], end: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> {
@@ -141,6 +155,27 @@ impl Transaction {
         if let Some(buf) = self.write_buffer.get(&key)? { return Ok(buf); }
         self.check_strict_conflict(engine, scoped, &key).await?;
         scoped.get(&key, engine.visible_lsn()).await
+    }
+
+    /// Acquires `mode` lock and reads the latest committed row, returning `(value, newly_locked)`.
+    /// When `newly_locked` is `true`, callers may release the lock via `unlock_provisional` if post-lock predicate re-verification fails.
+    pub async fn lock_and_get_latest_provisional(
+        &mut self,
+        engine: &Arc<dyn StorageEngine>,
+        scoped: &TenantScopedStorage,
+        lock_mgr: &LockManager,
+        key: Bytes,
+        mode: LockMode,
+    ) -> DbResult<(Option<Bytes>, bool)> {
+        let newly_locked = !self.held_locks.contains_key(&key) && !self.write_buffer.contains_key(&key);
+        let val = self.lock_and_get_latest(engine, scoped, lock_mgr, key, mode).await?;
+        Ok((val, newly_locked))
+    }
+
+    pub fn unlock_provisional(&mut self, lock_mgr: &LockManager, key: &Bytes) {
+        if !self.write_buffer.contains_key(key) && self.held_locks.remove(key).is_some() {
+            lock_mgr.release_all(self.tx_id, std::slice::from_ref(key));
+        }
     }
 
     async fn stage_write(&mut self, engine: &Arc<dyn StorageEngine>, scoped: &TenantScopedStorage, lock_mgr: &LockManager, key: Bytes, val: Option<Bytes>) -> DbResult<()> {

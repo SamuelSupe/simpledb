@@ -25,16 +25,21 @@ struct SpillHandle { path: PathBuf, file: File, buf: Mutex<SpillBuf> }
 impl Drop for SpillHandle { fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); } }
 
 impl SpillHandle {
-    fn flush_locked(&self, st: &mut SpillBuf) -> DbResult<()> {
-        if st.pending.is_empty() { return Ok(()); }
+    fn write_raw_at(&self, data: &[u8], offset: u64) -> DbResult<()> {
         #[cfg(unix)]
-        self.file.write_all_at(&st.pending, st.flushed_pos).map_err(|e| DbError::Storage(format!("write txn spill file: {e}")))?;
+        self.file.write_all_at(data, offset).map_err(|e| DbError::Storage(format!("write txn spill file: {e}")))?;
         #[cfg(not(unix))]
         {
             use std::io::{Seek, SeekFrom, Write};
             let mut f = &self.file;
-            f.seek(SeekFrom::Start(st.flushed_pos)).and_then(|_| f.write_all(&st.pending)).map_err(|e| DbError::Storage(format!("write txn spill file: {e}")))?;
+            f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(data)).map_err(|e| DbError::Storage(format!("write txn spill file: {e}")))?;
         }
+        Ok(())
+    }
+
+    fn flush_locked(&self, st: &mut SpillBuf) -> DbResult<()> {
+        if st.pending.is_empty() { return Ok(()); }
+        self.write_raw_at(&st.pending, st.flushed_pos)?;
         st.flushed_pos += st.pending.len() as u64;
         st.pending.clear();
         Ok(())
@@ -44,9 +49,14 @@ impl SpillHandle {
         let len = u32::try_from(data.len()).map_err(|_| DbError::Storage("single staged value exceeds 4 GiB spill limit".into()))?;
         let mut st = self.buf.lock();
         let offset = st.write_pos;
-        if st.pending.len() + data.len() > SPILL_WRITE_BUF_CAP { self.flush_locked(&mut st)?; }
-        st.pending.extend_from_slice(data);
-        if data.len() >= SPILL_WRITE_BUF_CAP { self.flush_locked(&mut st)?; }
+        if data.len() >= SPILL_WRITE_BUF_CAP {
+            self.flush_locked(&mut st)?;
+            self.write_raw_at(data, st.flushed_pos)?;
+            st.flushed_pos += data.len() as u64;
+        } else {
+            if st.pending.len() + data.len() > SPILL_WRITE_BUF_CAP { self.flush_locked(&mut st)?; }
+            st.pending.extend_from_slice(data);
+        }
         st.write_pos += data.len() as u64;
         Ok((offset, len))
     }

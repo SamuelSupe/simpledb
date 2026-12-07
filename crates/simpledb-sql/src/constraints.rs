@@ -196,9 +196,15 @@ async fn enforce_single_fk(ctx: &ExecCtx<'_>, tx: &mut Transaction, parent: &Tab
             ReferentialAction::Restrict | ReferentialAction::NoAction => return Err(DbError::ForeignKeyReferenced(format!("{} (`{}` references `{}`)", fk.name, child.name, parent.name))),
             ReferentialAction::Cascade if new_ref_vals.is_none() => {
                 fire_triggers(ctx, tx, child, TriggerTiming::Before, TriggerEvent::Delete, Some(&child_row), None).await?;
-                delete_row_and_indexes(ctx, tx, child, &child_row, &old_cells).await?;
-                enforce_parent_foreign_keys(ctx, tx, child, &child_row, None, depth + 1).await?;
-                fire_triggers(ctx, tx, child, TriggerTiming::After, TriggerEvent::Delete, Some(&child_row), None).await?;
+                let (eff_cells, eff_row) = if child.has_triggers {
+                    let Some(latest) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, child.table_id, &epk), LockMode::Exclusive).await? else { continue; };
+                    let lc = decode_row_cells_bytes(&latest)?;
+                    let lr = decode_row_from_cells(ctx, Some(tx), child, &epk, &lc, None, true).await?;
+                    (lc, lr)
+                } else { (old_cells, child_row) };
+                delete_row_and_indexes(ctx, tx, child, &eff_row, &eff_cells).await?;
+                enforce_parent_foreign_keys(ctx, tx, child, &eff_row, None, depth + 1).await?;
+                fire_triggers(ctx, tx, child, TriggerTiming::After, TriggerEvent::Delete, Some(&eff_row), None).await?;
             }
             ReferentialAction::Cascade | ReferentialAction::SetNull => {
                 let mut updated = child_row.clone();
@@ -208,13 +214,19 @@ async fn enforce_single_fk(ctx: &ExecCtx<'_>, tx: &mut Transaction, parent: &Tab
                     for (&ci, nv) in child_idxs.iter().zip(nvals) { updated[ci] = nv.cast_to(&child.columns[ci].data_type)?; }
                 }
                 fire_triggers(ctx, tx, child, TriggerTiming::Before, TriggerEvent::Update, Some(&child_row), Some(&mut updated)).await?;
+                let (eff_cells, eff_row) = if child.has_triggers {
+                    let Some(latest) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, child.table_id, &epk), LockMode::Exclusive).await? else { continue; };
+                    let lc = decode_row_cells_bytes(&latest)?;
+                    let lr = decode_row_from_cells(ctx, Some(tx), child, &epk, &lc, None, true).await?;
+                    (lc, lr)
+                } else { (old_cells, child_row) };
                 populate_generated_columns(child, &mut updated)?;
                 for (i, c) in child.columns.iter().enumerate() { if !c.nullable && updated[i].is_null() { return Err(DbError::NotNullViolation(c.name.clone())); } }
                 check_table_constraints(child, &updated)?;
                 validate_child_foreign_keys(ctx, tx, child, &updated).await?;
-                let _ = apply_row_update(ctx, tx, child, &epk, &child_row, &old_cells, &updated).await?;
-                enforce_parent_foreign_keys(ctx, tx, child, &child_row, Some(&updated), depth + 1).await?;
-                fire_triggers(ctx, tx, child, TriggerTiming::After, TriggerEvent::Update, Some(&child_row), Some(&mut updated)).await?;
+                let _ = apply_row_update(ctx, tx, child, &epk, &eff_row, &eff_cells, &updated).await?;
+                enforce_parent_foreign_keys(ctx, tx, child, &eff_row, Some(&updated), depth + 1).await?;
+                fire_triggers(ctx, tx, child, TriggerTiming::After, TriggerEvent::Update, Some(&eff_row), Some(&mut updated)).await?;
             }
         }
     }

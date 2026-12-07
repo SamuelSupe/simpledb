@@ -193,7 +193,7 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
                 let d = arg_exprs.first().ok_or_else(|| DbError::SemanticError("NTILE requires argument".into()))?;
                 let buckets = eval_expr(d, &rows[part[0]], scope)?.as_i64().filter(|&n| n >= 1).ok_or_else(|| DbError::SemanticError("NTILE argument must be a positive integer".into()))? as usize;
                 let (base, rem, mut cur) = (plen / buckets, plen % buckets, 0usize);
-                for b in 0..buckets { for _ in 0..(base + usize::from(b < rem)) { if cur < plen { out[part[cur]] = Datum::Int64((b + 1) as i64); cur += 1; } } }
+                for b in 0..buckets.min(plen) { for _ in 0..(base + usize::from(b < rem)) { if cur < plen { out[part[cur]] = Datum::Int64((b + 1) as i64); cur += 1; } } }
             }
             "LAG" | "LEAD" => {
                 let vals = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires expression argument")))?;

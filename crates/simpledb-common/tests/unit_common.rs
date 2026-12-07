@@ -80,3 +80,93 @@ fn jsonb_contains_and_merge_patch() {
     assert!(m.as_ref().get_by_simple_path(&JsonPath::parse("$.b.d").unwrap()).is_none());
     assert_eq!(m.as_ref().get_by_simple_path(&JsonPath::parse("$.b.e").unwrap()).unwrap().as_i64(), Some(99));
 }
+
+#[test]
+fn audit_round3_canonical_num_cast_schema_and_hex_blob_regressions() {
+    use simpledb_common::json_schema::CompiledSchema;
+    use simpledb_common::{DataType, DbError};
+    use std::cmp::Ordering;
+
+    // BUG-C1: Exact CanonicalNum transitivity & ordering across i64 / Decimal / f64 (1.0 + EPSILON)
+    let a = Datum::Float64(1.0);
+    let b = Datum::Int64(1);
+    let c = Datum::Float64(1.0 + f64::EPSILON);
+    let d = Datum::Decimal(Decimal::from_str("1.0000000000000001").unwrap());
+    assert_eq!(a, b);
+    assert_ne!(b, c);
+    assert_eq!(a.cmp(&c), Ordering::Less);
+    assert_eq!(b.cmp(&c), Ordering::Less);
+    assert_eq!(d.cmp(&c), Ordering::Less, "1.0000000000000001 < 1.0 + EPSILON");
+    assert_eq!(c.cmp(&d), Ordering::Greater);
+    // Exact byte ordering in encode_canonical_json_val matches CanonicalNum::Ord
+    let mut bd = BytesMut::new();
+    encode_canonical_json_val(&CanonicalJsonVal::from_datum(&d).unwrap(), &mut bd);
+    let mut bc = BytesMut::new();
+    encode_canonical_json_val(&CanonicalJsonVal::from_datum(&c).unwrap(), &mut bc);
+    assert!(bd.freeze() < bc.freeze());
+    // Mixed Datum array sorts without violating total order
+    let mut mixed = [c.clone(), d.clone(), a.clone(), b.clone(), Datum::Float64(-1.0 - f64::EPSILON), Datum::Int64(-1)];
+    mixed.sort();
+    for w in mixed.windows(2) { assert!(w[0] <= w[1]); }
+
+    // BUG-C2: Datum::cast_to rejects overflowing/NaN/inf floats & high-precision strings cleanly
+    assert!(matches!(Datum::String("9223372036854775808".into()).cast_to(&DataType::BigInt), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(Datum::String("NaN".into()).cast_to(&DataType::Int), Err(DbError::TypeError(_))));
+    assert!(matches!(Datum::Float64(f64::NAN).cast_to(&DataType::BigInt), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(Datum::Float64(1e30).cast_to(&DataType::BigInt), Err(DbError::DataOutOfRange(_))));
+    assert_eq!(Datum::String("9007199254740993.0".into()).cast_to(&DataType::BigInt).unwrap(), Datum::Int64(9_007_199_254_740_993));
+
+    // BUG-C3: CompiledSchema::validate_value uniqueItems for arrays len > 8 uses semantic numeric equality
+    let schema = CompiledSchema::compile(&serde_json::json!({"type": "array", "uniqueItems": true}));
+    let dup_arr = serde_json::json!([1, 1.0, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert!(schema.validate_value(&dup_arr).is_err(), "1 and 1.0 are semantically duplicate");
+
+    // BUG-N9: Structured $smdb_hex JSON param decodes losslessly to Datum::Bytes
+    let decoded = Datum::from_json_param(&serde_json::json!({"$smdb_hex": "deadbeef"}));
+    assert_eq!(decoded, Datum::Bytes(Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef])));
+}
+
+#[test]
+fn audit_round4_jsonb_dag_bomb_and_iterative_regex_nfa_regressions() {
+    use simpledb_common::DbError;
+    use simpledb_common::json_schema::{CompiledSchema, regex_matches};
+
+    // R4-C1: Exponential DAG bomb (overlapping value offsets sharing the same child) MUST be rejected immediately!
+    let mut bomb = vec![7u8, 0, 0, 0, 0, 9, 0, 0, 0]; // empty TAG_ARRAY (len = 9)
+    for _ in 0..32 {
+        let mut level = Vec::with_capacity(19 + bomb.len());
+        let tot = (19 + bomb.len()) as u32;
+        level.push(7u8); // TAG_ARRAY
+        level.extend_from_slice(&2u32.to_le_bytes()); // cnt = 2
+        level.extend_from_slice(&tot.to_le_bytes());
+        // Both vdir[0] and vdir[1] point to offset 19 (exponential 2^32 sharing!)
+        for _ in 0..2 {
+            level.push(7u8);
+            level.extend_from_slice(&19u32.to_le_bytes());
+        }
+        level.extend_from_slice(&bomb);
+        bomb = level;
+    }
+    assert!(matches!(Jsonb::from_bytes(Bytes::from(bomb)), Err(DbError::Corruption(_))));
+
+    // R4-C2: Iterative Thompson NFA handles escaped pipes, character-class pipes, and 50KB patterns without stack overflow or OOM!
+    assert!(!regex_matches(r"foo\|bar", "bar"), r"escaped \| must NOT split alternation");
+    assert!(regex_matches(r"foo\|bar", "foo|bar"));
+    assert!(regex_matches("[a|b]", "a"), "[a|b] character class must match 'a'");
+    assert!(regex_matches("[a|b]", "|"));
+    assert!(!regex_matches("[a|b]", "c"));
+    let long_pat = "a".repeat(20_000);
+    assert!(regex_matches(&long_pat, &long_pat));
+    assert!(!regex_matches(&format!("^{long_pat}$"), &"a".repeat(19_999)));
+
+    // R4-C2 bonus: high-precision i64 > 2^53 in CompiledSchema minimum/uniqueItems matches between Value and Jsonb!
+    let hi1 = 9_007_199_254_740_993i64;
+    let hi2 = 9_007_199_254_740_992i64;
+    let min_schema = CompiledSchema::compile(&serde_json::json!({"minimum": hi1}));
+    assert!(min_schema.validate_value(&serde_json::json!(hi2)).is_err());
+    assert!(min_schema.validate_jsonb(Jsonb::from_serde_value(&serde_json::json!(hi2)).as_ref()).is_err());
+    let uniq_schema = CompiledSchema::compile(&serde_json::json!({"type": "array", "uniqueItems": true}));
+    let arr_val = serde_json::json!([hi1, hi2]);
+    assert!(uniq_schema.validate_value(&arr_val).is_ok());
+    assert!(uniq_schema.validate_jsonb(Jsonb::from_serde_value(&arr_val).as_ref()).is_ok());
+}

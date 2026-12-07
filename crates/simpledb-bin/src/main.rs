@@ -5,7 +5,8 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use simpledb_common::config::{
     AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig, DiagnosticsConfig, EtcdConfig,
-    EtcdCoordMode, HaConfig, ObjectStoreConfig, OtelConfig, StorageConfig, TlsConfig, TxnConfig,
+    EtcdCoordMode, HaConfig, NodeFileConfig, ObjectStoreConfig, OtelConfig, StorageConfig,
+    TlsConfig, TxnConfig,
 };
 use simpledb_common::{Datum, Durability, TenantContext};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
@@ -152,23 +153,58 @@ impl ObsArgs {
 
 #[derive(Args, Debug, Clone)]
 struct NodeCommon {
-    #[arg(long, default_value = "file:///tmp/simpledb")] storage: String,
-    #[arg(long, default_value = "default")] cell_id: String,
+    /// Optional JSON config file exposing all StorageConfig / TxnConfig / Auth / Diagnostics / HA tuning parameters
+    #[arg(long)] config: Option<String>,
+    #[arg(long)] storage: Option<String>,
+    #[arg(long)] cell_id: Option<String>,
     #[arg(long)] cache_dir: Option<String>,
     #[arg(long, default_value_t = false)] auth_enabled: bool,
-    #[arg(long, default_value_t = 100)] slow_query_ms: u64,
+    #[arg(long)] slow_query_ms: Option<u64>,
     #[command(flatten)] coord: CoordArgs,
     #[command(flatten)] tls: ServerTlsArgs,
     #[command(flatten)] ha: HaArgs,
     #[command(flatten)] obs: ObsArgs,
 }
 impl NodeCommon {
-    fn server_opts(&self, client_tls: Option<ClientTlsConfig>, svc: &str) -> Result<ServerOptions> {
-        Ok(ServerOptions {
-            tls: self.tls.to_config()?, client_tls,
-            diagnostics: DiagnosticsConfig { slow_query_threshold_ms: self.slow_query_ms, ..DiagnosticsConfig::default() },
-            ha: self.ha.to_config(), audit_sink: self.obs.to_audit_sink()?, otel: self.obs.to_otel(svc),
-        })
+    fn resolve(
+        &self,
+        cli_group_commit_ms: Option<u64>,
+        cli_admin_token: Option<String>,
+        cli_client_tls: Option<ClientTlsConfig>,
+        svc: &str,
+    ) -> Result<(String, StorageConfig, TxnConfig, AuthConfig, ServerOptions)> {
+        let file = match &self.config {
+            Some(p) => NodeFileConfig::load_from_json_file(p)?,
+            None => NodeFileConfig::default(),
+        };
+        let cell_id = self.cell_id.clone().or(file.cell_id).unwrap_or_else(|| "default".into());
+        let mut scfg = file.storage.unwrap_or_else(|| StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs { root: "/tmp/simpledb".into() },
+            ..StorageConfig::default()
+        });
+        if let Some(ref uri) = self.storage {
+            scfg.object_store = ObjectStoreConfig::from_uri(uri).map_err(|e| anyhow::anyhow!(e))?;
+        }
+        if let Some(gc) = cli_group_commit_ms { scfg.group_commit_interval_ms = gc; }
+        if let Some(ref dir) = self.cache_dir { scfg.local_disk_cache_dir = Some(dir.clone()); }
+        if self.coord.coord_backend != CoordBackendArg::ObjectStore {
+            scfg.coordinator = self.coord.to_coordinator(&cell_id)?;
+        }
+        let txn_cfg = file.txn.unwrap_or_default();
+        let mut auth_cfg = file.auth.unwrap_or_default();
+        if self.auth_enabled { auth_cfg.auth_enabled = true; }
+        if let Some(tok) = cli_admin_token { auth_cfg.admin_token = Some(tok); }
+        let mut diagnostics = file.diagnostics.unwrap_or_default();
+        if let Some(ms) = self.slow_query_ms { diagnostics.slow_query_threshold_ms = ms; }
+        let opts = ServerOptions {
+            tls: self.tls.to_config()?.or(file.tls),
+            client_tls: cli_client_tls.or(file.client_tls),
+            diagnostics,
+            ha: self.ha.to_config().or(file.ha),
+            audit_sink: self.obs.to_audit_sink()?.or(file.audit_sink),
+            otel: self.obs.to_otel(svc).or(file.otel),
+        };
+        Ok((cell_id, scfg, txn_cfg, auth_cfg, opts))
     }
 }
 
@@ -177,7 +213,7 @@ enum Command {
     Primary {
         #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr,
         #[command(flatten)] common: NodeCommon,
-        #[arg(long, default_value_t = 5)] group_commit_ms: u64,
+        #[arg(long)] group_commit_ms: Option<u64>,
         #[arg(long)] admin_token: Option<String>,
     },
     Replica {
@@ -194,6 +230,8 @@ enum Command {
         #[arg(long, default_value = "default")] cell_id: String,
         #[arg(long)] admin_token: Option<String>,
         #[arg(long)] ha_storage: Option<String>,
+        /// Optional ObjectStore URI to persist & multi-instance sync Router cells and tenant bindings
+        #[arg(long)] topology_storage: Option<String>,
         #[arg(long)] otlp_traces_endpoint: Option<String>,
         #[command(flatten)] coord: CoordArgs,
         #[command(flatten)] tls: ServerTlsArgs,
@@ -241,31 +279,33 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?)).init();
     match Cli::parse().command {
         Command::Primary { listen, common, group_commit_ms, admin_token } => {
-            let opts = common.server_opts(None, "simpledb-primary")?;
-            let scfg = storage_cfg(&common.storage, group_commit_ms, common.cache_dir, common.coord.to_coordinator(&common.cell_id)?)?;
-            let node = start_primary_node_with_options(listen, common.cell_id, scfg, TxnConfig::default(), AuthConfig { auth_enabled: common.auth_enabled, admin_token }, opts).await?;
-            tracing::info!("SimpleDB Primary listening on {} (storage={})", node.url(), common.storage);
+            let (cell_id, scfg, txn_cfg, auth_cfg, opts) = common.resolve(group_commit_ms, admin_token, None, "simpledb-primary")?;
+            let store_desc = format!("{:?}", scfg.object_store);
+            let node = start_primary_node_with_options(listen, cell_id, scfg, txn_cfg, auth_cfg, opts).await?;
+            tracing::info!("SimpleDB Primary listening on {} (storage={}, ui={}/ui)", node.url(), store_desc, node.url());
             tokio::signal::ctrl_c().await?; node.shutdown().await;
         }
         Command::Replica { listen, common, primary_url, admin_token, upstream_tls } => {
-            let opts = common.server_opts(upstream_tls.to_config(), "simpledb-replica")?;
-            let scfg = storage_cfg(&common.storage, 5, common.cache_dir, common.coord.to_coordinator(&common.cell_id)?)?;
-            let node = start_replica_node_with_options(listen, common.cell_id, scfg, TxnConfig::default(), AuthConfig { auth_enabled: common.auth_enabled, admin_token }, primary_url.clone(), opts).await?;
-            tracing::info!("SimpleDB Replica listening on {} (storage={}, primary={:?})", node.url(), common.storage, primary_url);
+            let (cell_id, scfg, txn_cfg, auth_cfg, opts) = common.resolve(None, admin_token, upstream_tls.to_config(), "simpledb-replica")?;
+            let store_desc = format!("{:?}", scfg.object_store);
+            let node = start_replica_node_with_options(listen, cell_id, scfg, txn_cfg, auth_cfg, primary_url.clone(), opts).await?;
+            tracing::info!("SimpleDB Replica listening on {} (storage={}, primary={:?}, ui={}/ui)", node.url(), store_desc, primary_url, node.url());
             tokio::signal::ctrl_c().await?; node.shutdown().await;
         }
-        Command::Router { listen, primary, replicas, cell_id, admin_token, ha_storage, otlp_traces_endpoint, coord, tls, upstream_tls } => {
+        Command::Router { listen, primary, replicas, cell_id, admin_token, ha_storage, topology_storage, otlp_traces_endpoint, coord, tls, upstream_tls } => {
             let ha_storage = ha_storage.as_deref().map(|u| ObjectStoreConfig::from_uri(u).map_err(|e| anyhow::anyhow!(e))).transpose()?;
+            let topology_storage = topology_storage.as_deref().map(|u| ObjectStoreConfig::from_uri(u).map_err(|e| anyhow::anyhow!(e))).transpose()?;
             let ha_coordinator = match coord.coord_backend {
                 CoordBackendArg::Etcd => Some(coord.to_coordinator(&cell_id)?),
                 CoordBackendArg::ObjectStore => ha_storage.as_ref().map(|_| CoordinatorConfig::ObjectStore),
             };
             let router = start_router_node_with_options(listen, primary.clone(), replicas.clone(), RouterOptions {
                 tls: tls.to_config()?, upstream_tls: upstream_tls.to_config(), admin_token, ha_storage, ha_coordinator,
+                topology_storage,
                 default_cell_id: Some(cell_id),
                 otel: otlp_traces_endpoint.map(|ep| OtelConfig { otlp_traces_endpoint: Some(ep), service_name: "simpledb-router".into(), ..OtelConfig::default() }),
             }).await?;
-            tracing::info!("SimpleDB Router listening on {} (primary={}, replicas={:?})", router.url(), primary, replicas);
+            tracing::info!("SimpleDB Router listening on {} (primary={}, replicas={:?}, ui={}/ui)", router.url(), primary, replicas, router.url());
             tokio::signal::ctrl_c().await?; router.shutdown().await;
         }
         Command::Standalone { listen, storage, replicas, group_commit_ms, auth_enabled, admin_token, slow_query_ms, tls } => {
@@ -278,7 +318,7 @@ async fn main() -> Result<()> {
                 rep_urls.push(r.url()); reps.push(r);
             }
             let router = start_router_node_with_options(listen, primary.url(), rep_urls, RouterOptions { tls: tls.to_config()?, admin_token, ..RouterOptions::default() }).await?;
-            tracing::info!("SimpleDB Standalone ready at {} (1 Primary + {} Replicas, storage={})", router.url(), replicas, storage);
+            tracing::info!("SimpleDB Standalone ready at {} (1 Primary + {} Replicas, storage={}, ui={}/ui)", router.url(), replicas, storage, router.url());
             tokio::signal::ctrl_c().await?;
             router.shutdown().await; for r in reps { r.shutdown().await; } primary.shutdown().await;
         }

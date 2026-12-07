@@ -38,16 +38,23 @@ pub trait LeaseBackend: Send + Sync {
     async fn subscribe_failover_trigger(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<LeaseWatchEvent>>>;
 }
 
+#[inline]
+pub fn blob_digest(data: &[u8]) -> u64 {
+    ((crc32fast::hash(data) as u64) << 32) ^ simpledb_common::fnv1a_64(data)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WalEntryRef {
     pub wal_seq: u64, pub writer_epoch: Epoch, pub max_ts: Lsn, pub commit_unix_ms: u64,
     pub object_path: String, #[serde(default)] pub is_fence_marker: bool,
+    #[serde(default)] pub content_digest: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestEntryRef {
     pub manifest_id: u64, pub writer_epoch: Epoch, pub lease_term: u64,
     pub object_path: String, pub last_flushed_wal_seq: u64, pub last_flushed_ts: Lsn,
+    #[serde(default)] pub content_digest: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

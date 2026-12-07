@@ -181,9 +181,9 @@ async fn test_cluster_native_multitenancy_isolation_auth_quota_and_o1_drop() {
     assert!(hit_429, "expected tenant_beta to hit 429");
     assert_eq!(c.post("/v1/query", &[("x-db-tenant", "tenant_alpha"), ("authorization", &a_auth), ("x-db-read-preference", "primary")], &json!({"sql": "SELECT secret FROM users WHERE id = 1"})).await.status(), 200);
 
-    // O(1) delete tenant_beta + physical compaction reclamation
+    // O(1) delete tenant_beta + physical compaction reclamation (deleted slug is removed -> 404)
     assert_eq!(c.client.delete(format!("{}/v1/admin/tenants/tenant_beta", c.url())).header(admin.0, admin.1).send().await.unwrap().status(), 200);
-    assert_eq!(c.post("/v1/query", &[("x-db-tenant", "tenant_beta"), ("authorization", &b_auth)], &json!({"sql": "SELECT * FROM users"})).await.status(), 403);
+    assert_eq!(c.post("/v1/query", &[("x-db-tenant", "tenant_beta"), ("authorization", &b_auth)], &json!({"sql": "SELECT * FROM users"})).await.status(), 404);
     assert_eq!(c.post("/v1/admin/compact", &[admin], &json!({})).await.status(), 200);
     assert_eq!(c.query_json(&[("x-db-tenant", "tenant_alpha"), ("authorization", &a_auth)], &json!({"sql": "SELECT secret FROM users WHERE id = 1"})).await["rows"], json!([["alpha_secret"]]));
     c.shutdown().await;

@@ -65,7 +65,7 @@ def_cfg! { pub struct TxnConfig {
     pub lock_wait_timeout_ms: u64 = 5_000, pub interactive_tx_idle_ttl_secs: u64 = 30, pub idempotency_ttl_secs: u64 = 600,
     pub write_buffer_spill_threshold_bytes: usize = 16 << 20, pub spill_dir: Option<String> = None,
 }}
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(default)]
 pub struct AuthConfig { pub auth_enabled: bool, pub admin_token: Option<String> }
 def_cfg! { pub struct DiagnosticsConfig { pub slow_query_threshold_ms: u64 = 100, pub max_slow_queries: usize = 256, pub max_audit_events: usize = 512 }}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(default)]
@@ -92,3 +92,27 @@ def_cfg! { pub struct AuditSinkConfig {
 }}
 impl AuditSinkConfig { pub fn is_enabled(&self) -> bool { self.object_store.is_some() || self.webhook_url.is_some() || self.otlp_logs_endpoint.is_some() } }
 def_cfg! { pub struct OtelConfig { pub otlp_traces_endpoint: Option<String> = None, pub service_name: String = "simpledb".into(), pub flush_interval_ms: u64 = 1_000 }}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeFileConfig {
+    pub cell_id: Option<String>,
+    pub storage: Option<StorageConfig>,
+    pub txn: Option<TxnConfig>,
+    pub auth: Option<AuthConfig>,
+    pub diagnostics: Option<DiagnosticsConfig>,
+    pub ha: Option<HaConfig>,
+    pub audit_sink: Option<AuditSinkConfig>,
+    pub otel: Option<OtelConfig>,
+    pub tls: Option<TlsConfig>,
+    pub client_tls: Option<ClientTlsConfig>,
+}
+
+impl NodeFileConfig {
+    pub fn load_from_json_file(path: &str) -> DbResult<Self> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| DbError::Internal(format!("read config file '{path}': {e}")))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| DbError::SemanticError(format!("invalid JSON config '{path}': {e}")))
+    }
+}

@@ -108,3 +108,369 @@ async fn tenant_storage_bytes_survives_flush_compact_and_cold_restart() {
     p2.drop_tenant(2).await.unwrap();
     assert_eq!((p2.tenant_storage_bytes(2), p2.tenant_storage_bytes(1)), (0, expected_t1));
 }
+
+#[tokio::test]
+async fn audit_round3_wait_lsn_fencing_replica_cow_and_lease_toctou_regressions() {
+    use simpledb_common::DbError;
+    use simpledb_storage::{LeaseCoordinator, ObjectStoreClient};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_cfg = ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() };
+    let cfg = StorageConfig { object_store: store_cfg.clone(), group_commit_interval_ms: 2, ..StorageConfig::default() };
+
+    let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let lsn1 = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(1)]), value: Bytes::from_static(b"v1") }], Durability::Sync).await.unwrap();
+    // BUG-S4: PrimaryStorage::wait_for_lsn MUST reject future LSN > visible_lsn and reject fenced primaries!
+    assert_eq!(p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50)).await.unwrap(), lsn1);
+    assert!(matches!(p.wait_for_lsn(lsn1 + 100, std::time::Duration::from_millis(50)).await, Err(DbError::ReplicaStale { .. })));
+
+    // BUG-S6: flush_memtable drains Async WALs before flushing
+    let lsn_a = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(2)]), value: Bytes::from_static(b"v2") }], Durability::Async).await.unwrap();
+    p.flush_memtable().await.unwrap();
+
+    // BUG-S3: Replica pull_newer_manifest uses copy-on-write MemTable (never mutates shared MemTable in-place)
+    let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
+    assert_eq!(rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(2)]), lsn_a).await.unwrap(), Some(Bytes::from_static(b"v2")));
+    let lsn3 = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(3)]), value: Bytes::from_static(b"v3") }], Durability::Sync).await.unwrap();
+    rep.sync_once().await.unwrap();
+    p.flush_memtable().await.unwrap();
+    rep.sync_once().await.unwrap();
+    assert_eq!(rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(3)]), lsn3).await.unwrap(), Some(Bytes::from_static(b"v3")));
+
+    p.mark_fenced();
+    assert!(matches!(p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50)).await, Err(DbError::WriterFenced)));
+
+    // BUG-S7: ObjectStore LeaseCoordinator per-term lease file prevents stale-term overwrite from blackholing read_published_lease!
+    let ltmp = tempfile::tempdir().unwrap();
+    let lc = LeaseCoordinator::new(ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: ltmp.path().to_string_lossy().into() }).unwrap());
+    let rec1 = lc.try_claim_next_term("n1".into(), "http://127.0.0.1:8081".into(), 1, 1500).await.unwrap().unwrap();
+    let rec2 = lc.try_claim_next_term("n2".into(), "http://127.0.0.1:8082".into(), 2, 1500).await.unwrap().unwrap();
+    // Simulate a paused term-1 leader overwriting the legacy `leader/lease.json`
+    let raw_store = ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: ltmp.path().to_string_lossy().into() }).unwrap();
+    raw_store.put("leader/lease.json", simpledb_common::enc_json(&rec1).unwrap()).await.unwrap();
+    // read_published_lease MUST still return term 2 from `leader/lease_term_00000000000000000002.json`!
+    let pub_l = lc.read_published_lease().await.unwrap().expect("must NOT blackhole term 2!");
+    assert_eq!(pub_l.term, rec2.term);
+    assert_eq!(pub_l.advertise_url, "http://127.0.0.1:8082");
+}
+
+#[tokio::test]
+async fn audit_round4_atomic_localfs_drop_wal_sstable_corrupt_and_gc_clamp_regressions() {
+    // R4-S3: LocalFs atomic put & put_if_not_exists never expose 0-byte torn files or temp files in list_prefix
+    let dir = tempfile::tempdir().unwrap();
+    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() }).unwrap();
+    let payload_a = Bytes::from(vec![b'A'; 4096]);
+    let payload_b = Bytes::from(vec![b'B'; 4096]);
+    store.put_if_not_exists("atomic/obj1", payload_a.clone()).await.unwrap();
+    assert!(matches!(
+        store.put_if_not_exists("atomic/obj1", payload_b.clone()).await,
+        Err(simpledb_storage::store::ConditionalPutError::AlreadyExists)
+    ));
+    assert_eq!(store.get("atomic/obj1").await.unwrap(), Some(payload_a.clone()));
+    // Concurrent overwrites via atomic rename must NEVER be observed as 0-byte or partial
+    let s_w = store.clone();
+    let pb = payload_b.clone();
+    let writer = tokio::spawn(async move {
+        for i in 0..40 {
+            s_w.put("atomic/obj1", if i % 2 == 0 { pb.clone() } else { Bytes::from(vec![b'A'; 4096]) }).await.unwrap();
+        }
+    });
+    for _ in 0..40 {
+        let got = store.get("atomic/obj1").await.unwrap().unwrap();
+        assert_eq!(got.len(), 4096, "LocalFs atomic put must never expose partial/0-byte file");
+        assert!(got.iter().all(|&b| b == got[0]));
+    }
+    writer.await.unwrap();
+    let listed = store.list_prefix("atomic/").await.unwrap();
+    assert_eq!(listed, vec!["atomic/obj1".to_string()], "temp files must never leak into list_prefix");
+
+    // R4-S4 + R4-S5: Replica applying drop_tenant WAL directly (even BEFORE pulling manifest!) MUST NOT resurrect dropped tenant data
+    let sdir = tempfile::tempdir().unwrap();
+    let cfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: sdir.path().to_string_lossy().into() }, group_commit_interval_ms: 2, ..Default::default() };
+    let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let k1 = encode_row_key(2, 1, &[Datum::Int64(1)]);
+    let lsn1 = p.commit_batch(2, vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"secret") }], Durability::Sync).await.unwrap();
+    let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
+    assert_eq!(rep.get_raw(&k1, lsn1).await.unwrap(), Some(Bytes::from_static(b"secret")));
+
+    let mut sub = p.subscribe_replication();
+    p.drop_tenant(2).await.unwrap();
+    let drop_lsn = p.visible_lsn();
+    // Apply ONLY the pushed drop WAL directly (without pulling manifest!)
+    let mut applied_drop_wal = false;
+    while let Ok(ev) = sub.try_recv() {
+        if let Some(raw) = ev.inline_wal_bytes {
+            rep.apply_pushed_wal(raw).await.unwrap();
+            applied_drop_wal = true;
+        }
+    }
+    assert!(applied_drop_wal);
+    assert_eq!(rep.wait_for_lsn(drop_lsn, std::time::Duration::from_millis(50)).await.unwrap(), drop_lsn);
+    assert_eq!(rep.get_raw(&k1, drop_lsn).await.unwrap(), None, "R4-S4: dropped tenant data must NEVER be resurrected on Replica!");
+
+    // R4-S10: compact_now(u64::MAX) clamps min_retained_gc_ts to visible_lsn (never u64::MAX!)
+    let lsn_live = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(9)]), value: Bytes::from_static(b"v9") }], Durability::Sync).await.unwrap();
+    p.compact_now(u64::MAX).await.unwrap();
+    assert!(p.min_retained_gc_ts() <= lsn_live, "R4-S10: compact_now(u64::MAX) must clamp min_retained_gc_ts <= visible_lsn, got {}", p.min_retained_gc_ts());
+    p.graceful_shutdown().await.unwrap();
+
+    // R4-S9: decode_data_block rejects u32::MAX entry count without OOM and rejects invalid entry tag
+    let make_raw_block = |plain: &[u8]| -> Vec<u8> {
+        let mut comp = lz4_flex::compress_prepend_size(plain);
+        comp.extend_from_slice(&crc32fast::hash(&comp).to_le_bytes());
+        comp
+    };
+    let oom_block = make_raw_block(&u32::MAX.to_le_bytes());
+    assert!(matches!(simpledb_storage::sstable::decode_data_block(&oom_block), Err(DbError::Corruption(_))));
+    let mut bad_tag_plain = Vec::new();
+    bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // klen = 1
+    bad_tag_plain.push(99u8); // invalid tag
+    bad_tag_plain.extend_from_slice(&0u32.to_le_bytes()); // vlen = 0
+    bad_tag_plain.push(b'k');
+    assert!(matches!(simpledb_storage::sstable::decode_data_block(&make_raw_block(&bad_tag_plain)), Err(DbError::Corruption(_))));
+}
+
+#[tokio::test]
+async fn fenced_primary_rejects_reads_and_compaction_physically_reclaims_expired_idem_keys() {
+    use simpledb_common::codec::{encode_idem_key, encode_idem_value};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let p = PrimaryStorage::open(test_cfg(tmp.path())).await.unwrap();
+
+    let k_expired = encode_idem_key(1, "req-expired");
+    let v_expired = encode_idem_value(1, b"expired-payload"); // expires_at = 1ms (already expired)
+    let k_live = encode_idem_key(1, "req-live");
+    let v_live = encode_idem_value(u64::MAX, b"live-payload");
+    let k_row = encode_row_key(1, 1, &[Datum::Int64(42)]);
+    let v_row = Bytes::from_static(b"row-payload");
+
+    p.commit_batch(
+        1,
+        vec![
+            WriteOp::Put { key: k_expired.clone(), value: v_expired.clone() },
+            WriteOp::Put { key: k_live.clone(), value: v_live.clone() },
+            WriteOp::Put { key: k_row.clone(), value: v_row.clone() },
+        ],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+
+    let expected_data_bytes = (k_row.len() + v_row.len()) as u64;
+    assert_eq!(p.tenant_storage_bytes(1), expected_data_bytes);
+
+    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }).unwrap();
+    let meta = simpledb_storage::coord::object_store::ObjectStoreMetadataBackend::new(store);
+    use simpledb_storage::coord::MetadataCommitBackend;
+
+    // Flush to L0 (3 physical entries) and compact into bottommost L1:
+    // expired idem/ entry must be physically purged (L1 entry_count == 2, zero tombstones)!
+    p.flush_memtable().await.unwrap();
+    let m_flushed = meta.load_latest_manifest().await.unwrap().unwrap();
+    assert_eq!(m_flushed.l0_ssts.iter().map(|s| s.entry_count).sum::<u64>(), 3);
+
+    let cur = p.visible_lsn();
+    p.compact_now(cur).await.unwrap();
+
+    let m_compacted = meta.load_latest_manifest().await.unwrap().unwrap();
+    assert!(m_compacted.l0_ssts.is_empty());
+    assert_eq!(
+        m_compacted.levels[0].iter().map(|s| s.entry_count).sum::<u64>(),
+        2,
+        "expired idem/ entry must be physically dropped from bottommost L1 SSTable without writing a tombstone"
+    );
+    assert_eq!(p.get_raw(&k_expired, cur).await.unwrap(), None, "expired idem/ key must be physically reclaimed by L1 compaction");
+    assert_eq!(p.get_raw(&k_live, cur).await.unwrap(), Some(v_live));
+    assert_eq!(p.get_raw(&k_row, cur).await.unwrap(), Some(v_row));
+    assert_eq!(p.tenant_storage_bytes(1), expected_data_bytes);
+
+    // Once fenced, PrimaryStorage must reject all point/range/change reads with WriterFenced
+    p.mark_fenced();
+    assert!(matches!(p.get_raw(&k_row, cur).await, Err(DbError::WriterFenced)));
+    assert!(matches!(p.get_raw_with_ts(&k_row, cur).await, Err(DbError::WriterFenced)));
+    assert!(matches!(p.get_latest_commit_ts(&k_row, cur).await, Err(DbError::WriterFenced)));
+    assert!(matches!(p.scan_raw(&k_row, b"\xff", cur).await, Err(DbError::WriterFenced)));
+    assert!(matches!(p.scan_raw_limit(&k_row, b"\xff", cur, 10).await, Err(DbError::WriterFenced)));
+    assert!(matches!(p.scan_changes_since(&k_row, b"\xff", 0, cur).await, Err(DbError::WriterFenced)));
+}
+
+#[tokio::test]
+async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catalog_isolation() {
+    use simpledb_common::codec::encode_table_key;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let l2_dir = tempfile::tempdir().unwrap();
+    // Create a stale `.tmp` file in L2 cache dir to verify startup cleanup
+    std::fs::write(l2_dir.path().join(".orphan_123.tmp"), b"stale").unwrap();
+
+    let cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: data_dir.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        sst_block_size_bytes: 4096,
+        sst_small_whole_read_bytes: 0, // Force lazy per-block Range-Get reads!
+        block_cache_bytes: 1024 * 1024,
+        local_disk_cache_dir: Some(l2_dir.path().to_string_lossy().into()),
+        ..StorageConfig::default()
+    };
+
+    let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    assert!(!l2_dir.path().join(".orphan_123.tmp").exists(), "TieredCache startup must clean stale .tmp files");
+
+    // 1. Per-tenant catalog epoch/LSN isolation: tenant 1 DDL key does NOT bump tenant 2!
+    let t2_meta_before = p.tenant_catalog_meta(2);
+    let t1_meta_before = p.tenant_catalog_meta(1);
+    p.commit_batch(
+        1,
+        vec![WriteOp::Put { key: encode_table_key(1, 1, "orders"), value: Bytes::from_static(b"{}") }],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+    assert!(p.tenant_catalog_meta(1).0 > t1_meta_before.0);
+    assert_eq!(p.tenant_catalog_meta(2), t2_meta_before, "tenant 1 catalog mutation must never invalidate tenant 2 catalog meta");
+
+    // 2. Write two multi-block L0 SSTables (~16 blocks each) + active MemTable entries
+    let pad_a = vec![b'A'; 180];
+    let pad_b = vec![b'B'; 180];
+    let ops_sst1: Vec<WriteOp> = (0..350i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2)]), value: Bytes::from(pad_a.clone()) })
+        .collect();
+    p.commit_batch(1, ops_sst1, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+
+    let ops_sst2: Vec<WriteOp> = (0..350i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2 + 1)]), value: Bytes::from(pad_b.clone()) })
+        .collect();
+    p.commit_batch(1, ops_sst2, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+
+    // Also mutate active MemTable (delete key 1, overwrite key 2, insert negative key -1) so K-Way Merge spans MemTable + 2 SSTs!
+    p.commit_batch(
+        1,
+        vec![
+            WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(-1)]), value: Bytes::from_static(b"mem-neg1") },
+            WriteOp::Delete { key: encode_row_key(1, 10, &[Datum::Int64(1)]) },
+            WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(2)]), value: Bytes::from_static(b"mem-override-2") },
+        ],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+
+    let start = encode_row_key(1, 10, &[Datum::Int64(-10)]);
+    let end = encode_row_key(1, 10, &[Datum::Int64(10_000)]);
+
+    // Open a cold Replica (empty L1 block cache, sst_small_whole_read_bytes=0) to measure exact block Range-Gets on LIMIT 4!
+    let rep_cfg = StorageConfig { local_disk_cache_dir: None, ..cfg.clone() };
+    let rep = ReplicaStorage::open(rep_cfg).await.unwrap();
+    let range_ops_before = rep.metrics_snapshot().object_store.range_gets;
+    let top4 = rep.scan_raw_limit(&start, &end, rep.visible_lsn(), 4).await.unwrap();
+    let range_ops_delta = rep.metrics_snapshot().object_store.range_gets - range_ops_before;
+
+    // Expected keys: -1 (mem), 0 (sst1), [1 deleted in mem!], 2 (mem-override-2), 3 (sst2)
+    assert_eq!(top4.len(), 4);
+    assert_eq!(top4[0], (encode_row_key(1, 10, &[Datum::Int64(-1)]), Bytes::from_static(b"mem-neg1")));
+    assert_eq!(top4[1].0, encode_row_key(1, 10, &[Datum::Int64(0)]));
+    assert_eq!(top4[2], (encode_row_key(1, 10, &[Datum::Int64(2)]), Bytes::from_static(b"mem-override-2")));
+    assert_eq!(top4[3].0, encode_row_key(1, 10, &[Datum::Int64(3)]));
+
+    // 2 footer tail Range-Gets + at most 1 first-block Range-Get per SST = <= 4 Range-Gets (vs >30 blocks if full SSTs were read!)
+    assert!(
+        range_ops_delta <= 6,
+        "streaming K-Way Merge LIMIT 4 must stop after reading only the first block of each SST, but did {range_ops_delta} range gets"
+    );
+    p.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_store = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
+    let dst_store = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let cfg = StorageConfig {
+        object_store: src_store.clone(),
+        group_commit_interval_ms: 2,
+        memtable_size_bytes: 64 * 1024,
+        sst_block_size_bytes: 4096,
+        gc_grace_period_secs: 300,
+        ..StorageConfig::default()
+    };
+
+    let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+
+    // 1. Write 3 overlapping generations & flush to L0 -> compact L0->L1 -> force cascade L1->L2->L3!
+    let batch1: Vec<WriteOp> = (1..=60i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(i)]), value: Bytes::from(format!("v1-{i:04}-{}", "x".repeat(64))) })
+        .collect();
+    let l1 = p.commit_batch(1, batch1, Durability::Sync).await.unwrap();
+    assert_eq!(p.durable_lsn(), l1, "Sync commit must advance durable_lsn to visible_lsn");
+    assert_eq!(p.metrics_snapshot().durable_lsn, l1);
+    p.flush_memtable().await.unwrap();
+    p.compact_now(l1).await.unwrap();
+
+    // Push L1 (levels[0]) down to L2 (levels[1]), then L2 (levels[1]) down to L3 (levels[2]) using a tiny budget!
+    assert!(p.compact_level_with_budget(0, 1, l1).await.unwrap(), "L1 -> L2 compaction must run when over budget");
+    assert!(p.compact_level_with_budget(1, 1, l1).await.unwrap(), "L2 -> L3 compaction must run when over budget");
+    assert!(p.metrics_snapshot().l2_plus_sst_count > 0, "L2/L3 levels must contain compacted SSTables");
+
+    // 2. Write a second generation & flush to L0 (overwriting even keys 2..=40 and deleting keys 51..=60)
+    //    so MemTable + L0 + L3 are all populated simultaneously!
+    let mut batch2 = Vec::new();
+    for i in (2..=40i64).step_by(2) {
+        batch2.push(WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(i)]), value: Bytes::from(format!("v2-{i:04}")) });
+    }
+    for i in 51..=60i64 {
+        batch2.push(WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(i)]) });
+    }
+    let _l2 = p.commit_batch(1, batch2, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+    let m_multi = p.metrics_snapshot();
+    assert!(m_multi.l0_sst_count > 0 && m_multi.l2_plus_sst_count > 0, "both L0 and L2/L3 must be populated before PITR");
+
+    // 3. Write an incremental WAL-only batch (key 10 -> v3-0010, key 61 -> v3-0061, delete key 5) and capture PITR target LSN
+    let pitr_lsn = p
+        .commit_batch(
+            1,
+            vec![
+                WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(10)]), value: Bytes::from_static(b"v3-0010") },
+                WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(61)]), value: Bytes::from_static(b"v3-0061") },
+                WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(5)]) },
+            ],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+
+    // Verify reads & scans across MemTable + L0 + L3 simultaneously
+    let start = encode_row_key(1, 20, &[Datum::Int64(0)]);
+    let end = encode_row_key(1, 20, &[Datum::Int64(100)]);
+    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(10)]), pitr_lsn).await.unwrap(), Some(Bytes::from_static(b"v3-0010")));
+    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(5)]), pitr_lsn).await.unwrap(), None);
+    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(55)]), pitr_lsn).await.unwrap(), None);
+    assert!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(3)]), pitr_lsn).await.unwrap().unwrap().starts_with(b"v1-0003-"));
+    let expected_at_pitr = p.scan_raw(&start, &end, pitr_lsn).await.unwrap();
+    // 60 initial - 10 deleted (51..=60) - 1 deleted (5) + 1 added (61) = 50 keys
+    assert_eq!(expected_at_pitr.len(), 50);
+
+    // 4. Commit a post-PITR accidental wipe & compact (exercising full bottommost tombstone sweep!) so live DB diverges from pitr_lsn
+    let wipe_ops: Vec<WriteOp> = (1..=30i64).map(|i| WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(i)]) }).collect();
+    let wipe_lsn = p.commit_batch(1, wipe_ops, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+    p.compact_now(wipe_lsn).await.unwrap();
+    assert_eq!(p.scan_raw(&start, &end, wipe_lsn).await.unwrap().len(), 21); // 31..=50 (20) + 61 (1)
+    p.graceful_shutdown().await.unwrap();
+
+    // 5. Streaming O(1)-memory PITR restore across multi-level SSTables (L0 + L3) + incremental WAL!
+    let report = simpledb_storage::restore_pitr(&src_store, &dst_store, simpledb_storage::PitrTarget::Lsn(pitr_lsn))
+        .await
+        .unwrap();
+    assert_eq!(report.resolved_target_lsn, pitr_lsn);
+    assert_eq!(report.keys_restored, 50);
+
+    let restored = PrimaryStorage::open(StorageConfig { object_store: dst_store, ..cfg }).await.unwrap();
+    let actual = restored.scan_raw(&start, &end, restored.visible_lsn()).await.unwrap();
+    assert_eq!(actual, expected_at_pitr, "streaming PITR restore must match multi-level snapshot byte-for-byte");
+    restored.graceful_shutdown().await.unwrap();
+}

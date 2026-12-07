@@ -135,7 +135,7 @@ export function createPrismaAdapter(client: SimpleDbClient, defaultOpts?: QueryO
         const ptx: PrismaTransaction = {
           provider: "mysql",
           adapterName,
-          options: { usePhantomQuery: false },
+          options: { usePhantomQuery: true },
           async queryRaw(q) {
             try {
               const r = await tx.query(q.sql, (q.args ?? []) as SqlParam[], defaultOpts);

@@ -1,0 +1,404 @@
+import type {
+  ApiErrorBody,
+  BatchTxRequest,
+  BatchTxResponse,
+  BeginTxRequest,
+  BeginTxResponse,
+  ColumnMeta,
+  CommitTxResponse,
+  ConnectionProfile,
+  Durability,
+  HealthInfo,
+  NodeRole,
+  QueryBatchRequest,
+  QueryBatchResponse,
+  QueryRequest,
+  QueryResponse,
+  RollbackTxResponse,
+  SchemaResponse,
+} from './types';
+
+export class SimpleDbApiError extends Error {
+  status: number;
+  code?: number;
+  sqlState?: string;
+  retryable?: boolean;
+  traceId?: string;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: number; sqlState?: string; retryable?: boolean; traceId?: string },
+  ) {
+    super(message);
+    this.name = 'SimpleDbApiError';
+    this.status = opts.status;
+    this.code = opts.code;
+    this.sqlState = opts.sqlState;
+    this.retryable = opts.retryable;
+    this.traceId = opts.traceId;
+  }
+}
+
+export interface RequestOverrides {
+  database?: string;
+  txId?: string;
+  minLsn?: number;
+  asOfLsn?: number;
+  durability?: Durability;
+  signal?: AbortSignal;
+}
+
+export interface ResponseMeta {
+  clientMs: number;
+  traceId?: string;
+  routedVia?: string;
+  lsn?: number;
+  nodeRole?: NodeRole;
+}
+
+function resolveUrl(baseUrl: string, path: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  return clean ? `${clean}${path}` : path;
+}
+
+function buildHeaders(
+  profile: ConnectionProfile,
+  opts: RequestOverrides = {},
+  includeJsonContentType = true,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (profile.tenant.trim()) {
+    headers['X-DB-Tenant'] = profile.tenant.trim();
+  }
+  const db = opts.database ?? profile.database;
+  if (db && db.trim()) {
+    headers['X-DB-Database'] = db.trim();
+  }
+  if (profile.apiKey.trim()) {
+    headers['Authorization'] = `Bearer ${profile.apiKey.trim()}`;
+  }
+  if (profile.readPreference && profile.readPreference !== 'auto') {
+    headers['X-DB-Read-Preference'] = profile.readPreference;
+  }
+  const durability = opts.durability ?? profile.durability;
+  if (durability === 'async') {
+    headers['X-DB-Durability'] = 'async';
+  }
+  if (opts.txId) {
+    headers['X-TX-ID'] = opts.txId;
+  }
+  if (opts.asOfLsn !== undefined) {
+    headers['X-DB-As-Of-LSN'] = String(opts.asOfLsn);
+  } else if (opts.minLsn !== undefined && opts.minLsn > 0) {
+    headers['X-DB-Min-LSN'] = String(opts.minLsn);
+  }
+  return headers;
+}
+
+function parseMeta(resp: Response, startMs: number): ResponseMeta {
+  const lsnHeader = resp.headers.get('x-db-lsn');
+  const roleHeader = resp.headers.get('x-db-node-role') as NodeRole | null;
+  return {
+    clientMs: performance.now() - startMs,
+    traceId: resp.headers.get('x-db-trace-id') ?? undefined,
+    routedVia: resp.headers.get('x-db-routed-via') ?? undefined,
+    lsn: lsnHeader ? Number(lsnHeader) : undefined,
+    nodeRole: roleHeader ?? undefined,
+  };
+}
+
+async function throwIfNotOk(resp: Response): Promise<void> {
+  if (resp.ok) return;
+  const traceId = resp.headers.get('x-db-trace-id') ?? undefined;
+  const text = await resp.text().catch(() => '');
+  try {
+    const parsed = JSON.parse(text) as { error?: ApiErrorBody };
+    if (parsed && parsed.error) {
+      throw new SimpleDbApiError(parsed.error.message, {
+        status: resp.status,
+        code: parsed.error.code,
+        sqlState: parsed.error.sql_state,
+        retryable: parsed.error.retryable,
+        traceId,
+      });
+    }
+  } catch (err) {
+    if (err instanceof SimpleDbApiError) throw err;
+  }
+  throw new SimpleDbApiError(text || `HTTP ${resp.status} ${resp.statusText}`, {
+    status: resp.status,
+    traceId,
+  });
+}
+
+export async function fetchHealth(
+  profile: ConnectionProfile,
+  signal?: AbortSignal,
+): Promise<HealthInfo> {
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/health'), {
+    method: 'GET',
+    signal,
+  });
+  await throwIfNotOk(resp);
+  const raw = (await resp.json()) as Record<string, unknown>;
+  const role = (raw.role as NodeRole) || 'primary';
+  const visible_lsn =
+    typeof raw.visible_lsn === 'number'
+      ? raw.visible_lsn
+      : typeof raw.primary_lsn === 'number'
+        ? raw.primary_lsn
+        : 0;
+  return {
+    status: String(raw.status ?? 'ok'),
+    role,
+    cell_id: typeof raw.cell_id === 'string' ? raw.cell_id : undefined,
+    visible_lsn,
+    writer_epoch: typeof raw.writer_epoch === 'number' ? raw.writer_epoch : undefined,
+    active_txns: typeof raw.active_txns === 'number' ? raw.active_txns : undefined,
+    primary_url: typeof raw.primary_url === 'string' ? raw.primary_url : undefined,
+    primary_healthy: typeof raw.primary_healthy === 'boolean' ? raw.primary_healthy : undefined,
+    healthy_replicas: typeof raw.healthy_replicas === 'number' ? raw.healthy_replicas : undefined,
+    total_replicas: typeof raw.total_replicas === 'number' ? raw.total_replicas : undefined,
+  };
+}
+
+export async function fetchSchema(
+  profile: ConnectionProfile,
+  opts: RequestOverrides = {},
+): Promise<{ data: SchemaResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const qs = new URLSearchParams();
+  const db = opts.database ?? profile.database;
+  if (db) qs.set('database', db);
+  if (opts.asOfLsn !== undefined) qs.set('as_of_lsn', String(opts.asOfLsn));
+  if (opts.minLsn !== undefined && opts.minLsn > 0 && opts.asOfLsn === undefined) {
+    qs.set('min_lsn', String(opts.minLsn));
+  }
+  if (opts.txId && opts.asOfLsn === undefined) qs.set('tx_id', opts.txId);
+
+  const query = qs.toString();
+  const url = resolveUrl(profile.baseUrl, `/v1/schema${query ? `?${query}` : ''}`);
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: buildHeaders(profile, opts, false),
+    signal: opts.signal,
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as SchemaResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export async function executeQuery(
+  profile: ConnectionProfile,
+  req: QueryRequest,
+  opts: RequestOverrides = {},
+): Promise<{ data: QueryResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const payload: QueryRequest = {
+    sql: req.sql,
+    params: req.params && req.params.length > 0 ? req.params : undefined,
+    database: req.database ?? opts.database ?? profile.database,
+    tx_id: req.tx_id ?? opts.txId,
+    as_of_lsn: req.as_of_lsn ?? opts.asOfLsn,
+    min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
+    durability: req.durability ?? opts.durability ?? profile.durability,
+  };
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query'), {
+    method: 'POST',
+    headers: buildHeaders(profile, opts, true),
+    body: JSON.stringify(payload),
+    signal: opts.signal,
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as QueryResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export async function executeQueryBatch(
+  profile: ConnectionProfile,
+  req: QueryBatchRequest,
+  opts: RequestOverrides = {},
+): Promise<{ data: QueryBatchResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const payload: QueryBatchRequest = {
+    database: req.database ?? opts.database ?? profile.database,
+    durability: req.durability ?? opts.durability ?? profile.durability,
+    as_of_lsn: req.as_of_lsn ?? opts.asOfLsn,
+    min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
+    queries: req.queries,
+  };
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query/batch'), {
+    method: 'POST',
+    headers: buildHeaders(profile, opts, true),
+    body: JSON.stringify(payload),
+    signal: opts.signal,
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as QueryBatchResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export async function executeTxBatch(
+  profile: ConnectionProfile,
+  req: BatchTxRequest,
+  opts: RequestOverrides = {},
+): Promise<{ data: BatchTxResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const payload: BatchTxRequest = {
+    database: req.database ?? opts.database ?? profile.database,
+    isolation: req.isolation,
+    durability: req.durability ?? opts.durability ?? profile.durability,
+    statements: req.statements,
+  };
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/batch'), {
+    method: 'POST',
+    headers: buildHeaders(profile, opts, true),
+    body: JSON.stringify(payload),
+    signal: opts.signal,
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as BatchTxResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export interface StreamHeaderPayload {
+  columns: ColumnMeta[];
+  lsn: number;
+  node_role: NodeRole;
+  rows_affected: number;
+}
+
+export async function streamQuery(
+  profile: ConnectionProfile,
+  req: QueryRequest,
+  opts: RequestOverrides,
+  callbacks: {
+    onHeader: (hdr: StreamHeaderPayload, meta: ResponseMeta) => void;
+    onRows: (chunk: unknown[][]) => void;
+    onDone: (meta: ResponseMeta) => void;
+  },
+): Promise<void> {
+  const start = performance.now();
+  const payload: QueryRequest = {
+    sql: req.sql,
+    params: req.params && req.params.length > 0 ? req.params : undefined,
+    database: req.database ?? opts.database ?? profile.database,
+    tx_id: req.tx_id ?? opts.txId,
+    as_of_lsn: req.as_of_lsn ?? opts.asOfLsn,
+    min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
+    durability: req.durability ?? opts.durability ?? profile.durability,
+  };
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query/stream'), {
+    method: 'POST',
+    headers: buildHeaders(profile, opts, true),
+    body: JSON.stringify(payload),
+    signal: opts.signal,
+  });
+  await throwIfNotOk(resp);
+  const initialMeta = parseMeta(resp, start);
+  const reader = resp.body?.getReader();
+  if (!reader) {
+    throw new SimpleDbApiError('Streaming body is unavailable', { status: 500 });
+  }
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let gotHeader = false;
+  let pendingRows: unknown[][] = [];
+  let lastFlush = performance.now();
+
+  const flushRows = () => {
+    if (pendingRows.length > 0) {
+      callbacks.onRows(pendingRows);
+      pendingRows = [];
+      lastFlush = performance.now();
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (value) {
+      buffer += decoder.decode(value, { stream: !done });
+      let nl = buffer.indexOf('\n');
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line.length > 0) {
+          if (!gotHeader) {
+            gotHeader = true;
+            const hdr = JSON.parse(line) as StreamHeaderPayload;
+            callbacks.onHeader(hdr, initialMeta);
+          } else {
+            pendingRows.push(JSON.parse(line) as unknown[]);
+            if (pendingRows.length >= 256 || performance.now() - lastFlush > 60) {
+              flushRows();
+            }
+          }
+        }
+        nl = buffer.indexOf('\n');
+      }
+    }
+    if (done) {
+      const tail = buffer.trim();
+      if (tail.length > 0) {
+        if (!gotHeader) {
+          gotHeader = true;
+          callbacks.onHeader(JSON.parse(tail) as StreamHeaderPayload, initialMeta);
+        } else {
+          pendingRows.push(JSON.parse(tail) as unknown[]);
+        }
+      }
+      flushRows();
+      callbacks.onDone({ ...initialMeta, clientMs: performance.now() - start });
+      break;
+    }
+  }
+}
+
+export async function beginTx(
+  profile: ConnectionProfile,
+  req: BeginTxRequest = {},
+): Promise<{ data: BeginTxResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/begin'), {
+    method: 'POST',
+    headers: buildHeaders(profile, {}, true),
+    body: JSON.stringify(req),
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as BeginTxResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export async function commitTx(
+  profile: ConnectionProfile,
+  txId: string,
+  durability?: Durability,
+): Promise<{ data: CommitTxResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/commit'), {
+    method: 'POST',
+    headers: buildHeaders(profile, { txId, durability }, true),
+    body: JSON.stringify({ tx_id: txId, durability: durability ?? profile.durability }),
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as CommitTxResponse;
+  return { data, meta: parseMeta(resp, start) };
+}
+
+export async function rollbackTx(
+  profile: ConnectionProfile,
+  txId: string,
+): Promise<{ data: RollbackTxResponse; meta: ResponseMeta }> {
+  const start = performance.now();
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/rollback'), {
+    method: 'POST',
+    headers: buildHeaders(profile, { txId }, true),
+    body: JSON.stringify({ tx_id: txId }),
+  });
+  await throwIfNotOk(resp);
+  const data = (await resp.json()) as RollbackTxResponse;
+  return { data, meta: parseMeta(resp, start) };
+}

@@ -10,6 +10,9 @@ use simpledb_txn::LockManager;
 
 use crate::diagnostics::DiagnosticsStore;
 
+/// Hard cap on per-tenant Prometheus time-series emitted per scrape to prevent cardinality explosion.
+const MAX_PROMETHEUS_TENANTS: usize = 500;
+
 #[derive(Default)]
 struct TenantMetrics {
     queries_total: AtomicU64,
@@ -44,6 +47,10 @@ impl ServerMetrics {
         self.tenant(tenant_slug).rate_limited_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn remove_tenant(&self, tenant_slug: &str) {
+        self.per_tenant.remove(tenant_slug);
+    }
+
     pub async fn render_prometheus(
         &self,
         s: &StorageMetricsSnapshot,
@@ -57,6 +64,7 @@ impl ServerMetrics {
         let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
         for (name, val) in [
             ("simpledb_visible_lsn", s.visible_lsn),
+            ("simpledb_durable_lsn", s.durable_lsn),
             ("simpledb_writer_epoch", s.writer_epoch),
             ("simpledb_manifest_id", s.manifest_id),
             ("simpledb_active_txns", active_txns as u64),
@@ -69,6 +77,7 @@ impl ServerMetrics {
             ("simpledb_active_memtable_bytes", s.active_memtable_bytes as u64),
             ("simpledb_l0_sst_count", s.l0_sst_count as u64),
             ("simpledb_l1_sst_count", s.l1_sst_count as u64),
+            ("simpledb_l2_plus_sst_count", s.l2_plus_sst_count as u64),
             ("simpledb_group_commit_batches_total", s.group_commit_batches),
             ("simpledb_group_commit_txns_total", s.group_commit_txns),
             ("simpledb_replica_pushed_wal_total", s.pushed_wal_applied),
@@ -81,7 +90,14 @@ impl ServerMetrics {
         ] {
             let _ = writeln!(out, "{name}{{role=\"{r}\"}} {val}");
         }
+        let mut emitted_q = 0usize;
+        let mut omitted_q = 0usize;
         for e in self.per_tenant.iter() {
+            if emitted_q >= MAX_PROMETHEUS_TENANTS {
+                omitted_q += 1;
+                continue;
+            }
+            emitted_q += 1;
             let (slug, m) = (e.key(), e.value());
             for (name, val) in [
                 ("simpledb_tenant_queries_total", m.queries_total.load(Ordering::Relaxed)),
@@ -93,10 +109,16 @@ impl ServerMetrics {
                 let _ = writeln!(out, "{name}{{role=\"{r}\",tenant=\"{slug}\"}} {val}");
             }
         }
-        if let Ok(all) = tenants.list_tenants().await {
-            for t in all {
+        let mut omitted_s = 0usize;
+        if let Ok(all) = tenants.list_tenants_arc().await {
+            for t in all.iter().take(MAX_PROMETHEUS_TENANTS) {
                 let _ = writeln!(out, "simpledb_tenant_approx_storage_bytes{{role=\"{r}\",tenant=\"{}\"}} {}", t.slug, tenants.approx_storage_bytes(t.tenant_id));
             }
+            omitted_s = all.len().saturating_sub(MAX_PROMETHEUS_TENANTS);
+        }
+        let omitted = omitted_q.max(omitted_s);
+        if omitted > 0 {
+            let _ = writeln!(out, "simpledb_tenants_omitted_from_metrics{{role=\"{r}\"}} {omitted}");
         }
         out
     }

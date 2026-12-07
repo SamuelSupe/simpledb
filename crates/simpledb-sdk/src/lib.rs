@@ -29,7 +29,7 @@ pub enum SdkError {
 impl SdkError {
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Server { retryable, http_status, .. } => *retryable || matches!(http_status, 409 | 429 | 503),
+            Self::Server { retryable, .. } => *retryable,
             Self::Transport(e) => e.is_timeout() || e.is_connect(),
             _ => false,
         }
@@ -161,7 +161,17 @@ struct ClientInner {
 pub struct SimpleDbClient { inner: Arc<ClientInner>, last_lsn: Arc<AtomicU64> }
 
 fn looks_like_write(sql: &str) -> bool {
-    !matches!(sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase().as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN")
+    let first = sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") {
+        let u = sql.to_ascii_uppercase();
+        return u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
+    }
+    if first == "WITH" {
+        let u = sql.to_ascii_uppercase();
+        return u.contains("INSERT") || u.contains("UPDATE") || u.contains("DELETE") || u.contains("REPLACE")
+            || u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
+    }
+    !first.is_empty()
 }
 fn set_hdr(h: &mut HeaderMap, name: &'static str, val: &str) {
     if let Ok(v) = HeaderValue::from_str(val) { h.insert(HeaderName::from_static(name), v); }
@@ -393,12 +403,37 @@ impl TransactionHandle {
     }
 
     pub async fn commit(mut self) -> SdkResult<Lsn> {
-        self.finished = true;
         let mut h = self.tx_headers();
         set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string());
-        let resp: CommitTxResp = self.client.post_json("/v1/tx/commit", h, &json!({ "tx_id": self.tx_id, "durability": self.durability }), true).await?;
-        self.client.observe_lsn(resp.commit_lsn);
-        Ok(resp.commit_lsn)
+        let body = json!({ "tx_id": self.tx_id, "durability": self.durability });
+        let max_attempts = self.client.inner.retry.max_retries.saturating_add(1);
+        let mut prior_transport_err: Option<SdkError> = None;
+        for attempt in 0..max_attempts {
+            match self.client.post_json::<CommitTxResp>("/v1/tx/commit", h.clone(), &body, false).await {
+                Ok(resp) => {
+                    self.finished = true;
+                    self.client.observe_lsn(resp.commit_lsn);
+                    return Ok(resp.commit_lsn);
+                }
+                Err(SdkError::Server { http_status: 429, .. }) if attempt + 1 < max_attempts => {
+                    tokio::time::sleep(self.client.inner.retry.delay_for(attempt, None)).await;
+                }
+                Err(err @ SdkError::Transport(_)) if attempt + 1 < max_attempts => {
+                    prior_transport_err = Some(err);
+                    tokio::time::sleep(self.client.inner.retry.delay_for(attempt, None)).await;
+                }
+                Err(SdkError::Server { http_status: 404, .. }) if prior_transport_err.is_some() => {
+                    self.finished = true;
+                    return Err(prior_transport_err.unwrap());
+                }
+                Err(err @ SdkError::Server { http_status: 404 | 502 | 503 | 504, .. }) => {
+                    self.finished = true;
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(prior_transport_err.unwrap_or_else(|| SdkError::Protocol("commit retries exhausted".into())))
     }
 
     pub async fn rollback(mut self) -> SdkResult<()> {
@@ -424,6 +459,6 @@ fn parse_server_error(status: u16, raw: &[u8]) -> SdkError {
     if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(raw) {
         SdkError::Server { http_status: status, code: env.error.code, sql_state: env.error.sql_state, message: env.error.message, retryable: env.error.retryable }
     } else {
-        SdkError::Server { http_status: status, code: 1105, sql_state: "HY000".into(), message: String::from_utf8_lossy(raw).into_owned(), retryable: matches!(status, 429 | 503) }
+        SdkError::Server { http_status: status, code: 1105, sql_state: "HY000".into(), message: String::from_utf8_lossy(raw).into_owned(), retryable: matches!(status, 429 | 502 | 503 | 504) }
     }
 }

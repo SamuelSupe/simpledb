@@ -123,13 +123,13 @@ pub fn parse_sql(sql: &str) -> DbResult<Vec<Statement>> { Parser::parse_sql(&MyS
 
 fn preprocess_extended_mysql(sql: &str) -> (String, bool) {
     let (mut inverted_hint, mut out) = (false, sql.trim().to_string());
-    if out.len() >= 22 && out[..22].eq_ignore_ascii_case("CREATE INVERTED INDEX ") {
+    if out.as_bytes().get(..22).is_some_and(|b| b.eq_ignore_ascii_case(b"CREATE INVERTED INDEX ")) {
         inverted_hint = true; out = format!("CREATE INDEX {}", &out[22..]);
     }
     let trimmed = out.trim_end().trim_end_matches(';').trim_end();
     if has_keyword_seq(trimmed, &["CREATE", "INDEX"]) || has_keyword_seq(trimmed, &["CREATE", "UNIQUE", "INDEX"]) {
         for suffix in [" USING INVERTED", " USING GIN"] {
-            if trimmed.len() > suffix.len() && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            if trimmed.len() > suffix.len() && trimmed.as_bytes().get(trimmed.len() - suffix.len()..).is_some_and(|b| b.eq_ignore_ascii_case(suffix.as_bytes())) {
                 inverted_hint = true; out = trimmed[..trimmed.len() - suffix.len()].to_string(); break;
             }
         }
@@ -177,7 +177,7 @@ fn find_lhs_start(before: &str) -> usize {
             else if depth == 0 && ch.is_ascii_whitespace() {
                 let pfx = before[..i].trim_end();
                 for kw in ["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "SELECT", "WHEN"] {
-                    if pfx.len() >= kw.len() && pfx[pfx.len() - kw.len()..].eq_ignore_ascii_case(kw)
+                    if pfx.len() >= kw.len() && pfx.as_bytes().get(pfx.len() - kw.len()..).is_some_and(|b| b.eq_ignore_ascii_case(kw.as_bytes()))
                         && (pfx.len() == kw.len() || !pfx.as_bytes()[pfx.len() - kw.len() - 1].is_ascii_alphanumeric())
                     { return i; }
                 }

@@ -99,16 +99,56 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 	if t.closed {
 		return 0, errors.New("simpledb: transaction already closed")
 	}
-	t.closed = true
 	body := map[string]any{"tx_id": t.txID}
 	var opts *QueryOptions
 	if t.durability != "" {
 		body["durability"] = t.durability
 		opts = &QueryOptions{Durability: t.durability}
 	}
-	raw, _, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, newUUIDv4(), t.txID, true)
-	if err != nil {
-		return 0, err
+	idem := newUUIDv4()
+	maxAttempts := t.client.cfg.MaxRetries + 1
+	var priorTransportErr error
+	var raw []byte
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			shift := attempt - 1
+			if shift > 10 {
+				shift = 10
+			}
+			backoff := t.client.cfg.BaseBackoff * time.Duration(1<<shift)
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		b, _, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, idem, t.txID, false)
+		if err == nil {
+			t.closed = true
+			raw = b
+			break
+		}
+		var apiErr *Error
+		if errors.As(err, &apiErr) {
+			if apiErr.HTTPStatus == 429 && attempt+1 < maxAttempts {
+				continue
+			}
+			if apiErr.HTTPStatus == 404 && priorTransportErr != nil {
+				t.closed = true
+				return 0, &Error{HTTPStatus: 503, Code: 1205, SQLState: "HY000", Message: priorTransportErr.Error(), Retryable: true}
+			}
+			if apiErr.HTTPStatus == 404 || apiErr.HTTPStatus == 502 || apiErr.HTTPStatus == 503 || apiErr.HTTPStatus == 504 {
+				t.closed = true
+			}
+			return 0, err
+		}
+		priorTransportErr = err
+		if attempt+1 >= maxAttempts {
+			return 0, err
+		}
 	}
 	var res struct {
 		CommitLSN uint64 `json:"commit_lsn"`
