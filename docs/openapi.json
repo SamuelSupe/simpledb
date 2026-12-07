@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with S3-backed MVCC storage, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [

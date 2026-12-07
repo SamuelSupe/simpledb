@@ -270,6 +270,15 @@ All nodes natively support `rustls` TLS 1.3 and mutual client certificate verifi
   - `--tls-client-cert /path/to/client.crt`
   - `--tls-client-key /path/to/client.key`
 
+### 4.5 Kubernetes Deployment (`s3-only` & `s3-etcd`)
+
+The repository ships with a multi-stage [Dockerfile](../Dockerfile) and two production Kustomize overlays under [deploy/k8s/](../deploy/k8s/README.md):
+
+- **Pure S3 (zero external coordinator)**: `kubectl apply -k deploy/k8s/overlays/s3-only`
+- **S3 + etcd v3 (millisecond watch HA, recommended for production)**: `kubectl apply -k deploy/k8s/overlays/s3-etcd`
+
+Nodes handle `SIGTERM` / `SIGINT` gracefully (`SIMPLEDB_SHUTDOWN_DRAIN_MS`), bind sensitive/Downward-API parameters via `SIMPLEDB_*` environment variables, support AWS EKS IRSA credential chains, and run symmetrically as an auto-promoting `StatefulSet` behind stateless `Router` pods. See [deploy/k8s/README.md](../deploy/k8s/README.md) for configuration, MinIO local evaluation, rolling upgrades, and lossless `coord-bootstrap` migration.
+
 ---
 
 ## 5. SQL Capabilities & Advanced Features

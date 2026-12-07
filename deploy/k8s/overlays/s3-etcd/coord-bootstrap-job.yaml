@@ -1,0 +1,65 @@
+# Optional one-off Job for lossless migration from Solution 1 (s3-only) to Solution 2 (s3-etcd).
+# Zero SSTable/WAL copies — registers existing S3 Manifest, WAL index, and HA term into etcd.
+#
+# Usage (during a brief write pause after scaling simpledb-node StatefulSet to 0):
+#   kubectl -n simpledb apply -f deploy/k8s/overlays/s3-etcd/coord-bootstrap-job.yaml
+#   kubectl -n simpledb logs -f job/simpledb-coord-bootstrap
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: simpledb-coord-bootstrap
+  namespace: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: coord-bootstrap
+    app.kubernetes.io/part-of: simpledb
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: simpledb
+        app.kubernetes.io/component: coord-bootstrap
+    spec:
+      serviceAccountName: simpledb
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coord-bootstrap
+          image: simpledb:v1.2.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - coord-bootstrap
+            - --storage=$(SIMPLEDB_STORAGE)
+            - --cell-id=$(SIMPLEDB_CELL_ID)
+            - --coord-backend=etcd
+          env:
+            - name: SIMPLEDB_STORAGE
+              value: "s3://simpledb/cell-1"
+            - name: SIMPLEDB_CELL_ID
+              value: "cell-1"
+            - name: SIMPLEDB_ETCD_ENDPOINTS
+              value: "http://simpledb-etcd-0.simpledb-etcd-headless:2379,http://simpledb-etcd-1.simpledb-etcd-headless:2379,http://simpledb-etcd-2.simpledb-etcd-headless:2379"
+            - name: SIMPLEDB_ETCD_PREFIX
+              value: "/simpledb"
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: AWS_ENDPOINT_URL
+              value: ""
+            - name: S3_VIRTUAL_HOST_STYLE
+              value: "0"
+          envFrom:
+            - secretRef:
+                name: simpledb-credentials
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL

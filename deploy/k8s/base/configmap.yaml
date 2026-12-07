@@ -1,0 +1,52 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: simpledb-config
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/part-of: simpledb
+data:
+  simpledb.json: |
+    {
+      "cell_id": "cell-1",
+      "storage": {
+        "group_commit_interval_ms": 5,
+        "memtable_size_bytes": 16777216,
+        "block_cache_bytes": 268435456,
+        "local_disk_cache_dir": "/var/cache/simpledb/l2",
+        "gc_grace_period_secs": 300,
+        "replica_poll_interval_ms": 50,
+        "replica_lsn_wait_timeout_ms": 500
+      },
+      "txn": {
+        "lock_wait_timeout_ms": 5000,
+        "interactive_tx_idle_ttl_secs": 30,
+        "idempotency_ttl_secs": 600,
+        "write_buffer_spill_threshold_bytes": 16777216,
+        "spill_dir": "/var/cache/simpledb/spill"
+      },
+      "auth": {
+        "auth_enabled": true
+      },
+      "diagnostics": {
+        "slow_query_threshold_ms": 100
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: simpledb-env
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/part-of: simpledb
+data:
+  RUST_LOG: "info"
+  SIMPLEDB_CELL_ID: "cell-1"
+  SIMPLEDB_SHUTDOWN_DRAIN_MS: "5000"
+  SIMPLEDB_STORAGE: "s3://simpledb/cell-1"
+  SIMPLEDB_TOPOLOGY_STORAGE: "s3://simpledb/router-topology"
+  AWS_REGION: "us-east-1"
+  # Leave AWS_ENDPOINT_URL empty for native AWS S3; set for MinIO / R2 / Ceph RGW.
+  AWS_ENDPOINT_URL: ""
+  S3_VIRTUAL_HOST_STYLE: "0"

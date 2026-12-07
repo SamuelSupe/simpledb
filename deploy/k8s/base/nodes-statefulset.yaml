@@ -1,0 +1,145 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: simpledb-node
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: node
+    app.kubernetes.io/part-of: simpledb
+spec:
+  serviceName: simpledb-nodes-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb
+      app.kubernetes.io/component: node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: simpledb
+        app.kubernetes.io/component: node
+        app.kubernetes.io/part-of: simpledb
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/v1/metrics"
+    spec:
+      serviceAccountName: simpledb
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: simpledb
+                    app.kubernetes.io/component: node
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: simpledb
+          image: simpledb:v1.2.0
+          imagePullPolicy: IfNotPresent
+          # All 3 StatefulSet pods start symmetrically as auto-promoting replicas.
+          # One pod automatically acquires the HA lease and becomes Primary; on crash
+          # or rolling update, a standby promotes and the restarted pod rejoins as Replica.
+          args:
+            - replica
+            - --listen=0.0.0.0:8080
+            - --config=/etc/simpledb/simpledb.json
+            - --ha-enabled
+            - --auto-promote
+            - --lease-ttl-ms=3000
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SIMPLEDB_NODE_ID
+              value: "$(POD_NAME)"
+            - name: SIMPLEDB_ADVERTISE_URL
+              value: "http://$(POD_NAME).simpledb-nodes-headless.$(POD_NAMESPACE).svc.cluster.local:8080"
+            - name: SIMPLEDB_ROUTER_URL
+              value: "http://simpledb-router.$(POD_NAMESPACE).svc.cluster.local:8000"
+          envFrom:
+            - configMapRef:
+                name: simpledb-env
+            - secretRef:
+                name: simpledb-credentials
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          startupProbe:
+            httpGet:
+              path: /v1/health
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /v1/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /v1/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/simpledb
+              readOnly: true
+            - name: cache
+              mountPath: /var/cache/simpledb
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: simpledb-config
+        - name: cache
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

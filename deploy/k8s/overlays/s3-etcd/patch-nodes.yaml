@@ -1,0 +1,38 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: simpledb-node
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: wait-for-etcd
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: simpledb-env
+          command:
+            - /bin/sh
+            - -c
+            - |
+              while true; do
+                for ep in $(echo "${SIMPLEDB_ETCD_ENDPOINTS}" | tr ',' ' '); do
+                  hp=$(echo "${ep}" | sed -E 's#^https?://##; s#/.*$##')
+                  host=$(echo "${hp}" | cut -d':' -f1)
+                  port=$(echo "${hp}" | cut -d':' -f2)
+                  if [ -z "${port}" ] || [ "${port}" = "${host}" ]; then port=2379; fi
+                  if nc -z -w 2 "${host}" "${port}"; then
+                    echo "etcd reachable at ${host}:${port}"
+                    exit 0
+                  fi
+                done
+                echo "waiting for etcd endpoints (${SIMPLEDB_ETCD_ENDPOINTS})..."
+                sleep 2
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL

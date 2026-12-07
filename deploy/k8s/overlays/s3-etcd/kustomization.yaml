@@ -1,0 +1,65 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Solution 2: S3 + etcd v3 (Recommended Production HA).
+# - SSTables & WAL persist on S3 (Apache OpenDAL).
+# - etcd v3 handles millisecond watch failover, linearized writer-epoch fencing,
+#   and manifest/WAL index commits (--etcd-mode=full).
+#
+# To connect to an EXISTING external etcd cluster instead of deploying in-cluster etcd:
+#   1. Remove etcd-service.yaml, etcd-statefulset.yaml, and etcd-pdb.yaml below.
+#   2. Point SIMPLEDB_ETCD_ENDPOINTS to your external etcd endpoints.
+#   3. Mount TLS certs if your external etcd uses TLS/mTLS (--etcd-ca-cert / --etcd-client-cert / --etcd-client-key).
+
+namespace: simpledb
+
+resources:
+  - ../../base
+  - etcd-service.yaml
+  - etcd-statefulset.yaml
+  - etcd-pdb.yaml
+  - secret-s3-etcd.yaml
+
+# Update image name/tag here after pushing your built image to a registry.
+images:
+  - name: simpledb
+    newName: simpledb
+    newTag: v1.2.0
+
+configMapGenerator:
+  - name: simpledb-env
+    behavior: merge
+    literals:
+      - SIMPLEDB_COORD_BACKEND=etcd
+      - SIMPLEDB_ETCD_MODE=full
+      - SIMPLEDB_ETCD_PREFIX=/simpledb
+      - SIMPLEDB_ETCD_ENDPOINTS=http://simpledb-etcd-0.simpledb-etcd-headless:2379,http://simpledb-etcd-1.simpledb-etcd-headless:2379,http://simpledb-etcd-2.simpledb-etcd-headless:2379
+      - SIMPLEDB_CELL_ID=cell-1
+      - SIMPLEDB_STORAGE=s3://simpledb/cell-1
+      - SIMPLEDB_TOPOLOGY_STORAGE=s3://simpledb/router-topology
+      - AWS_REGION=us-east-1
+      # Set AWS_ENDPOINT_URL for MinIO / R2 (e.g., http://minio.simpledb.svc.cluster.local:9000);
+      # leave empty for native AWS S3.
+      - AWS_ENDPOINT_URL=
+      - S3_VIRTUAL_HOST_STYLE=0
+
+patches:
+  - path: patch-nodes.yaml
+  - path: patch-router.yaml
+  - target:
+      kind: StatefulSet
+      name: simpledb-node
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --coord-backend=etcd
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --etcd-mode=full
+  - target:
+      kind: Deployment
+      name: simpledb-router
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --coord-backend=etcd

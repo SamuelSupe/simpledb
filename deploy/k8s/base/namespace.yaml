@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/part-of: simpledb

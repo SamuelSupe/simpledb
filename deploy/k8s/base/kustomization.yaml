@@ -1,0 +1,14 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: simpledb
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - configmap.yaml
+  - nodes-headless-service.yaml
+  - nodes-statefulset.yaml
+  - router-deployment.yaml
+  - router-service.yaml
+  - pdb.yaml

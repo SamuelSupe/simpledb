@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: simpledb-nodes-headless
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: node
+    app.kubernetes.io/part-of: simpledb
+spec:
+  clusterIP: None
+  # Required so StatefulSet pods can resolve peer DNS names during initial HA election.
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: node
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

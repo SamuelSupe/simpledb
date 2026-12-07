@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: simpledb-etcd
+  labels:
+    app.kubernetes.io/name: simpledb-etcd
+    app.kubernetes.io/component: coordinator
+    app.kubernetes.io/part-of: simpledb
+spec:
+  serviceName: simpledb-etcd-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb-etcd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: simpledb-etcd
+        app.kubernetes.io/component: coordinator
+        app.kubernetes.io/part-of: simpledb
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: simpledb-etcd
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: etcd
+          image: quay.io/coreos/etcd:v3.5.17
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/etcd
+          args:
+            - --name=$(POD_NAME)
+            - --data-dir=/var/lib/etcd
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --initial-advertise-peer-urls=http://$(POD_NAME).simpledb-etcd-headless.$(POD_NAMESPACE).svc.cluster.local:2380
+            - --advertise-client-urls=http://$(POD_NAME).simpledb-etcd-headless.$(POD_NAMESPACE).svc.cluster.local:2379
+            - --initial-cluster=simpledb-etcd-0=http://simpledb-etcd-0.simpledb-etcd-headless.$(POD_NAMESPACE).svc.cluster.local:2380,simpledb-etcd-1=http://simpledb-etcd-1.simpledb-etcd-headless.$(POD_NAMESPACE).svc.cluster.local:2380,simpledb-etcd-2=http://simpledb-etcd-2.simpledb-etcd-headless.$(POD_NAMESPACE).svc.cluster.local:2380
+            - --initial-cluster-token=simpledb-etcd-cluster
+            - --initial-cluster-state=new
+            - --auto-compaction-mode=periodic
+            - --auto-compaction-retention=1h
+            - --quota-backend-bytes=4294967296
+            - --enable-v2=false
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: client
+              containerPort: 2379
+              protocol: TCP
+            - name: peer
+              containerPort: 2380
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: client
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: client
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi

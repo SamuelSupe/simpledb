@@ -784,3 +784,226 @@ async fn test_round3_persistent_router_topology_per_cell_ha_readonly_header_and_
     replica_a.shutdown().await;
     primary_a.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_round4_multi_router_concurrent_cas_topology_and_elr_hot_row_throughput() {
+    let dir_p = tempfile::tempdir().unwrap();
+    let dir_x = tempfile::tempdir().unwrap();
+    let dir_y = tempfile::tempdir().unwrap();
+    let dir_topo = tempfile::tempdir().unwrap();
+
+    let store_p = ObjectStoreConfig::LocalFs { root: dir_p.path().to_string_lossy().into() };
+    let store_x = ObjectStoreConfig::LocalFs { root: dir_x.path().to_string_lossy().into() };
+    let store_y = ObjectStoreConfig::LocalFs { root: dir_y.path().to_string_lossy().into() };
+    let store_topo = ObjectStoreConfig::LocalFs { root: dir_topo.path().to_string_lossy().into() };
+
+    let mk_scfg = |s: ObjectStoreConfig| StorageConfig { object_store: s, group_commit_interval_ms: 3, ..StorageConfig::default() };
+    let auth = AuthConfig { auth_enabled: false, admin_token: Some("adm".into()) };
+
+    let p_main = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-main", mk_scfg(store_p), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+    let p_x = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-x", mk_scfg(store_x), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+    let p_y = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-y", mk_scfg(store_y), TxnConfig::default(), auth.clone(), ServerOptions::default()).await.unwrap();
+
+    // 1. Start TWO active-active Router instances sharing the exact same `topology_storage`!
+    let ropts = || RouterOptions {
+        admin_token: Some("adm".into()),
+        default_cell_id: Some("cell-main".into()),
+        topology_storage: Some(store_topo.clone()),
+        ..RouterOptions::default()
+    };
+    let router_a = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), p_main.url(), vec![], ropts()).await.unwrap();
+    let router_b = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), p_main.url(), vec![], ropts()).await.unwrap();
+
+    // Concurrently register different cells & tenant bindings on router_a and router_b -> CAS loop must merge with ZERO lost updates!
+    let (ca, cb) = (http(), http());
+    let (ra_url, rb_url, px_url, py_url) = (router_a.url(), router_b.url(), p_x.url(), p_y.url());
+    let task_a = tokio::spawn(async move {
+        assert_eq!(ca.post(format!("{ra_url}/v1/router/cells")).header("authorization", "Bearer adm")
+            .json(&json!({"cell_id": "cell-x", "primary_url": px_url, "replica_urls": []})).send().await.unwrap().status(), 201);
+        assert_eq!(ca.put(format!("{ra_url}/v1/router/tenants/tenant_x/cell")).header("authorization", "Bearer adm")
+            .json(&json!({"cell_id": "cell-x"})).send().await.unwrap().status(), 200);
+    });
+    let task_b = tokio::spawn(async move {
+        assert_eq!(cb.post(format!("{rb_url}/v1/router/cells")).header("authorization", "Bearer adm")
+            .json(&json!({"cell_id": "cell-y", "primary_url": py_url, "replica_urls": []})).send().await.unwrap().status(), 201);
+        assert_eq!(cb.put(format!("{rb_url}/v1/router/tenants/tenant_y/cell")).header("authorization", "Bearer adm")
+            .json(&json!({"cell_id": "cell-y"})).send().await.unwrap().status(), 200);
+    });
+    task_a.await.unwrap();
+    task_b.await.unwrap();
+
+    // Boot a third Router on the shared `topology_storage` and verify BOTH cell-x/tenant_x AND cell-y/tenant_y survived!
+    let router_c = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), p_main.url(), vec![], ropts()).await.unwrap();
+    let c = http();
+    let topo: Value = c.get(format!("{}/v1/router/topology", router_c.url()))
+        .header("authorization", "Bearer adm")
+        .send().await.unwrap().json().await.unwrap();
+    let cell_ids: Vec<&str> = topo["cells"].as_array().unwrap().iter().filter_map(|v| v["cell_id"].as_str()).collect();
+    assert!(cell_ids.contains(&"cell-x") && cell_ids.contains(&"cell-y"), "CAS topology merge lost a cell: {topo}");
+    assert_eq!(topo["tenant_bindings"]["tenant_x"], json!("cell-x"));
+    assert_eq!(topo["tenant_bindings"]["tenant_y"], json!("cell-y"));
+    assert!(router_c.state.directory.topology_revision() >= 4);
+
+    // 2. End-to-End Hot-Row Concurrent Sync Updates under Early Lock Release (16 concurrent writers on `id = 1`)!
+    assert_eq!(c.post(format!("{}/v1/query", router_c.url()))
+        .json(&json!({"sql": "CREATE TABLE hot_cnt (id INT PRIMARY KEY, v INT NOT NULL)"})).send().await.unwrap().status(), 200);
+    assert_eq!(c.post(format!("{}/v1/query", router_c.url()))
+        .json(&json!({"sql": "INSERT INTO hot_cnt VALUES (1, 0)"})).send().await.unwrap().status(), 200);
+
+    let mut writers = Vec::new();
+    for _ in 0..16 {
+        let cli = http();
+        let url = format!("{}/v1/query", router_c.url());
+        writers.push(tokio::spawn(async move {
+            let resp = cli.post(url)
+                .json(&json!({"sql": "UPDATE hot_cnt SET v = v + 1 WHERE id = 1", "durability": "sync"}))
+                .send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let vis: u64 = resp.headers().get("x-db-lsn").unwrap().to_str().unwrap().parse().unwrap();
+            let dur: u64 = resp.headers().get("x-db-durable-lsn").unwrap().to_str().unwrap().parse().unwrap();
+            assert!(dur >= vis, "Sync ELR HTTP response must only return once durable_lsn ({dur}) >= commit_lsn ({vis})");
+        }));
+    }
+    for w in writers { w.await.unwrap(); }
+
+    let final_cnt: Value = c.post(format!("{}/v1/query", router_c.url()))
+        .json(&json!({"sql": "SELECT v FROM hot_cnt WHERE id = 1"}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(final_cnt["rows"][0][0], json!(16), "16 concurrent hot-row Sync ELR increments must produce exact count 16");
+
+    router_a.shutdown().await;
+    router_b.shutdown().await;
+    router_c.shutdown().await;
+    p_x.shutdown().await;
+    p_y.shutdown().await;
+    p_main.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_k8s_statefulset_symmetric_auto_promote_and_rolling_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() };
+    let scfg = StorageConfig {
+        object_store: store.clone(),
+        group_commit_interval_ms: 2,
+        replica_poll_interval_ms: 25,
+        ..StorageConfig::default()
+    };
+    let auth = AuthConfig { auth_enabled: false, admin_token: Some("k8s-adm".into()) };
+    let mk_ha = |id: &str| HaConfig {
+        enabled: true,
+        node_id: id.into(),
+        advertise_url: None,
+        lease_ttl_ms: 600,
+        auto_promote: true,
+        router_url: None,
+        router_admin_token: None,
+    };
+
+    // Start 3 symmetric StatefulSet-style nodes — all launched as auto-promoting replicas with no static primary_url.
+    let n0 = start_replica_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), "k8s-cell", scfg.clone(), TxnConfig::default(), auth.clone(), None,
+        ServerOptions { ha: Some(mk_ha("simpledb-node-0")), ..ServerOptions::default() },
+    ).await.unwrap();
+    let n1 = start_replica_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), "k8s-cell", scfg.clone(), TxnConfig::default(), auth.clone(), None,
+        ServerOptions { ha: Some(mk_ha("simpledb-node-1")), ..ServerOptions::default() },
+    ).await.unwrap();
+    let n2 = start_replica_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), "k8s-cell", scfg.clone(), TxnConfig::default(), auth.clone(), None,
+        ServerOptions { ha: Some(mk_ha("simpledb-node-2")), ..ServerOptions::default() },
+    ).await.unwrap();
+
+    let (u0, u1, u2) = (n0.url(), n1.url(), n2.url());
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        u0.clone(),
+        vec![u1.clone(), u2.clone()],
+        RouterOptions {
+            admin_token: Some("k8s-adm".into()),
+            default_cell_id: Some("k8s-cell".into()),
+            ha_storage: Some(store.clone()),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    let rurl = router.url();
+    let c = http();
+
+    // 1. Wait for initial symmetric election + Router HA watcher convergence (1 Primary + 2 healthy Replicas).
+    let mut initial_leader = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let rh = c.get(format!("{rurl}/v1/ready")).send().await.unwrap();
+        if rh.status() == 200 {
+            let body: Value = rh.json().await.unwrap();
+            let purl = body["primary_url"].as_str().unwrap_or("").to_string();
+            let ph: Value = c.get(format!("{purl}/v1/health")).send().await.unwrap().json().await.unwrap();
+            if ph["role"] == "primary" && body["primary_healthy"] == true && body["healthy_replicas"] == 2 {
+                initial_leader = purl;
+                break;
+            }
+        }
+    }
+    assert!(!initial_leader.is_empty(), "symmetric StatefulSet nodes must elect 1 primary + 2 healthy replicas");
+
+    // 2. Write data through Router and verify RYW read hits a replica.
+    assert_eq!(c.post(format!("{rurl}/v1/query")).json(&json!({"sql": "CREATE TABLE k8s_t (id BIGINT PRIMARY KEY, v VARCHAR(32))"})).send().await.unwrap().status(), 200);
+    let w1 = c.post(format!("{rurl}/v1/query")).json(&json!({"sql": "INSERT INTO k8s_t VALUES (1, 'before_rollout')"})).send().await.unwrap();
+    assert_eq!(w1.status(), 200);
+    let lsn1 = w1.headers().get("x-db-lsn").unwrap().to_str().unwrap().to_string();
+    let r1 = c.post(format!("{rurl}/v1/query"))
+        .header("x-db-readonly", "1").header("x-db-min-lsn", &lsn1)
+        .json(&json!({"sql": "SELECT v FROM k8s_t WHERE id = 1"})).send().await.unwrap();
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()), Some("replica"));
+
+    // 3. Simulate rolling restart of whichever Pod is currently Primary.
+    let mut nodes = vec![n0, n1, n2];
+    let leader_idx = nodes.iter().position(|n| n.url() == initial_leader).unwrap();
+    let old_leader = nodes.remove(leader_idx);
+    let old_addr = old_leader.addr;
+    let old_id = format!("simpledb-node-{leader_idx}");
+    old_leader.shutdown().await;
+
+    // Wait for one of the remaining 2 replicas to auto-promote and Router to switch primary_url.
+    let mut new_leader = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let body: Value = c.get(format!("{rurl}/v1/health")).send().await.unwrap().json().await.unwrap();
+        let purl = body["primary_url"].as_str().unwrap_or("").to_string();
+        if purl != initial_leader && body["primary_healthy"] == true {
+            let ph: Value = c.get(format!("{purl}/v1/health")).send().await.unwrap().json().await.unwrap();
+            if ph["role"] == "primary" {
+                new_leader = purl;
+                break;
+            }
+        }
+    }
+    assert!(!new_leader.is_empty(), "failover to a surviving StatefulSet pod must succeed");
+
+    // 4. Write new row after failover (RPO=0 check), then recreate old Pod at the exact same address!
+    assert_eq!(c.post(format!("{rurl}/v1/query")).json(&json!({"sql": "INSERT INTO k8s_t VALUES (2, 'after_failover')"})).send().await.unwrap().status(), 200);
+    let rejoined = start_replica_node_with_options(
+        old_addr, "k8s-cell", scfg, TxnConfig::default(), auth, None,
+        ServerOptions { ha: Some(mk_ha(&old_id)), ..ServerOptions::default() },
+    ).await.unwrap();
+    nodes.push(rejoined);
+
+    // Router must automatically restore old Primary into the healthy replica pool (back to 2 healthy replicas!).
+    let mut restored_two_replicas = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let body: Value = c.get(format!("{rurl}/v1/ready")).send().await.unwrap().json().await.unwrap();
+        if body["primary_healthy"] == true && body["healthy_replicas"] == 2 && body["total_replicas"] == 2 {
+            restored_two_replicas = true;
+            break;
+        }
+    }
+    assert!(restored_two_replicas, "restarted former primary pod must automatically rejoin Router replica pool");
+
+    let cnt: Value = c.post(format!("{rurl}/v1/query")).json(&json!({"sql": "SELECT COUNT(*) FROM k8s_t"})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(cnt["rows"][0][0], json!(2));
+
+    router.shutdown().await;
+    for n in nodes { n.shutdown().await; }
+}

@@ -6,14 +6,14 @@
 
 *Written in Rust (Edition 2024) · S3-Backed Multi-Level LSM · MySQL-Dialect SQL · Zero-Dependency SDKs · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.1.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.1.0)
+[![Release](https://img.shields.io/badge/release-v1.2.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.2.0)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20FS%20%7C%20Memory%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F2%20%2B%20TLS%201.3%20%2F%20mTLS-6f42c1?style=flat-square)](docs/openapi.json)
 [![Coordinator](https://img.shields.io/badge/HA-ObjectStore%20%7C%20etcd%20v3-0969da?style=flat-square)](docs/USER_GUIDE_EN.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-lightgrey?style=flat-square)](https://www.apache.org/licenses/LICENSE-2.0)
 
-[**English User Guide**](docs/USER_GUIDE_EN.md) · [**中文使用文档**](docs/USER_GUIDE.md) · [**Changelog**](CHANGELOG.md) · [**OpenAPI 3.1 Spec**](docs/openapi.json) · [**SimpleDB Studio UI**](ui/)
+[**English User Guide**](docs/USER_GUIDE_EN.md) · [**中文使用文档**](docs/USER_GUIDE.md) · [**Kubernetes Guide**](deploy/k8s/README.md) · [**Changelog**](CHANGELOG.md) · [**OpenAPI 3.1 Spec**](docs/openapi.json) · [**SimpleDB Studio UI**](ui/)
 
 </div>
 
@@ -29,7 +29,8 @@
       <h3>🧱 S3-Native Multi-Level LSM Storage</h3>
       <ul>
         <li><b>Multi-Level Leveled Compaction</b> (<code>L0 → L1 → L2 → L3 → L4</code>) with byte budgets, overlapping-only merges, and bottommost tombstone / idempotency GC.</li>
-        <li><b>Block-Streaming K-Way Merge</b> (<code>SstCursor</code> / <code>MemCursor</code>) with lazy block Range-Gets and <code>O(LIMIT)</code> early stop.</li>
+        <li><b>Block-Streaming K-Way Merge (Fwd &amp; Rev)</b> (<code>SstCursor</code> / <code>MemCursor</code>) with lazy block Range-Gets and <code>O(LIMIT)</code> early stop.</li>
+        <li><b>Early Lock Release (ELR) &amp; Pipelined Group Commit</b> for high-concurrency hot-row OLTP writes with strict <code>X-DB-Durable-LSN</code> guarantees.</li>
         <li><b>Tiered L1 + Sharded L2 Disk Cache</b> (LZ4 + CRC32 blocks, Bloom filters) &amp; <b>O(1)-memory streaming PITR</b>.</li>
         <li><b>Durable LSN Watermark</b> exposed via <code>X-DB-Durable-LSN</code> and <code>simpledb_durable_lsn</code>.</li>
       </ul>
@@ -50,14 +51,14 @@
       <ul>
         <li><b>Compiled OLTP <code>FastPlan</code></b> for PK point <code>SELECT</code> / <code>INSERT</code> / <code>UPDATE</code> / <code>DELETE</code>.</li>
         <li><b>Index Nested Loop Join (INLJ)</b> (<code>PkLookupJoin</code>, <code>PkPrefixLookupJoin</code>, secondary B-Tree <code>IndexNestedLoopJoin</code>) + empty-driving short-circuit.</li>
-        <li><b>Composite Index Prefix Scans</b>, predicate &amp; Blob/JSON column pruning pushdown, <code>O(1)</code> streaming aggregates.</li>
+        <li><b>Covering Index Scans &amp; <code>ORDER BY DESC LIMIT</code> Sort Elimination</b> (<code>Using index</code> + reverse streaming scans), lightweight CBO <code>INNER JOIN</code> reordering, and <code>O(1)</code> streaming aggregates.</li>
         <li><b>Semi-Structured JSONB</b> with covering inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, CTEs (<code>WITH RECURSIVE</code>), window functions, FKs, views, triggers &amp; <code>EXPLAIN</code>.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
       <h3>🌐 Multi-Cell HA, Studio UI &amp; Security</h3>
       <ul>
-        <li><b>Persistent Multi-Cell Router</b> (<code>--topology-storage</code>) with independent per-cell HA Lease Watchers, streaming zero-buffer proxy, and <code>X-DB-Readonly</code> fast-path routing.</li>
+        <li><b>Kubernetes Ready (<code>s3-only</code> &amp; <code>s3-etcd</code>)</b>: Multi-stage <code>Dockerfile</code>, symmetric auto-promote <code>StatefulSet</code>, active-active CAS multi-router, <code>SIGTERM</code> graceful drain &amp; EKS IRSA support.</li>
         <li><b>Cursor-Paginated Live Tenant Migration</b> across cells with ID remapping &amp; zero-downtime cutover.</li>
         <li><b>Embedded SimpleDB Studio</b> at <code>GET /ui</code> + structured <code>GET /v1/schema</code> + OpenAPI 3.1 at <code>/v1/docs</code>.</li>
         <li><b>Production Hardening</b>: TLS 1.3 / mTLS, fenced primary reads, cross-cell / stale-epoch <code>TxToken</code> validation, constant-time API key auth, Prometheus cardinality guard, OTel tracing &amp; S3/Webhook/OTLP audit sinks.</li>
@@ -212,6 +213,23 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
 
 </details>
 
+### 4. Kubernetes Deployment (`s3-only` & `s3-etcd`)
+
+SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize overlays under [`deploy/k8s/`](deploy/k8s/README.md):
+
+```bash
+# Build container image
+docker build -t simpledb:v1.2.0 .
+
+# Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
+kubectl apply -k deploy/k8s/overlays/s3-only
+
+# Option B: S3 + etcd v3 (millisecond watch failover & linearized metadata, recommended for production)
+kubectl apply -k deploy/k8s/overlays/s3-etcd
+```
+
+See [`deploy/k8s/README.md`](deploy/k8s/README.md) for configuration, EKS IRSA / MinIO setup, rolling restarts, and lossless `coord-bootstrap` migration.
+
 ---
 
 ## 📦 Workspace Architecture
@@ -290,14 +308,13 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.1.0
+## 📋 What's New in v1.2.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights include:
-- Embedded **SimpleDB Studio** (`/ui`) & structured **`GET /v1/schema`** introspection
-- **Multi-Level Leveled Compaction (`L0–L4`)**, block-streaming K-Way Merge (`O(LIMIT)`), sharded L2 cache & **O(1)-memory streaming PITR**
-- **SQL Index Nested Loop Join (INLJ)**, empty-driving short-circuit, composite index prefix scans & multi-tenant `FastPlan` CRUD
-- **Orthogonal 3-Tier MVCC Isolation**, two-phase provisional locking, 64-shard deadlock detection & non-blocking online `CREATE INDEX`
-- **Persistent Multi-Cell Router Topology**, per-cell HA Lease Watchers, cursor-paginated live migration, `X-DB-Readonly`, `X-DB-Durable-LSN`, `TxToken` epoch/cell validation & unified `--config` JSON support
+- **Kubernetes Production Deployment (`s3-only` & `s3-etcd`)**: Multi-stage [`Dockerfile`](Dockerfile), Kustomize overlays ([`deploy/k8s/`](deploy/k8s/README.md)), `SIGTERM` graceful shutdown, `SIMPLEDB_*` env bindings, EKS IRSA support, HA-aware dynamic SSE follower, and CAS-guarded multi-standby election (`try_claim_term_after`)
+- **Early Lock Release (ELR) & Pipelined Group Commit**: High-concurrency hot-row `Durability::Sync` updates with `X-DB-Durable-LSN` guarantees
+- **Active-Active Multi-Router CAS Topology**: Optimistic versioned `router/topology/{rev}.json` merges across concurrent Router replicas with zero lost updates
+- **SQL Optimizer Upgrades**: Covering Index Scans (`Using index`), reverse K-Way merge & `ORDER BY ... DESC LIMIT` sort elimination, lightweight CBO `INNER JOIN` reordering, and multi-point semi-join / `MIN`/`MAX` pushdown
 
 ---
 

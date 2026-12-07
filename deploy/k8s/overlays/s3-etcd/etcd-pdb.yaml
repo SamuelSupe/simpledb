@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: simpledb-etcd-pdb
+  labels:
+    app.kubernetes.io/name: simpledb-etcd
+    app.kubernetes.io/component: coordinator
+    app.kubernetes.io/part-of: simpledb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb-etcd

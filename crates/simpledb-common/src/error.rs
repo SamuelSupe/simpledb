@@ -1,8 +1,4 @@
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
-pub type DbResult<T> = Result<T, DbError>;
-
+use serde::{Deserialize, Serialize}; use thiserror::Error; pub type DbResult<T> = Result<T, DbError>;
 macro_rules! define_db_errors {
     ($( $v:ident $( ( $ty:ty ) )? $( { $( $fn:ident : $ft:ty ),* } )? => ($msg:literal, $e:literal, $st:literal, $h:literal, $r:literal) ),* $(,)?) => {
         #[derive(Debug, Error, Clone, Serialize, Deserialize)]
@@ -21,9 +17,7 @@ macro_rules! define_db_errors {
     (@p $v:ident { $( $f:ident ),* }) => { Self::$v { .. } };
     (@p $v:ident) => { Self::$v };
 }
-
-define_db_errors! {
-    SyntaxError(String) => ("SQL syntax error: {0}", 1064, "42000", 400, false),
+define_db_errors! { SyntaxError(String) => ("SQL syntax error: {0}", 1064, "42000", 400, false),
     SemanticError(String) => ("semantic error: {0}", 1054, "42S22", 400, false),
     TypeError(String) => ("type error: {0}", 1366, "22003", 400, false),
     DatabaseNotFound(String) => ("database '{0}' does not exist", 1049, "42000", 404, false),
@@ -61,5 +55,4 @@ define_db_errors! {
     Storage(String) => ("storage error: {0}", 1030, "HY000", 500, false),
     Corruption(String) => ("corrupted data: {0}", 1034, "HY000", 500, false),
     Unsupported(String) => ("unsupported feature: {0}", 1235, "42000", 400, false),
-    Internal(String) => ("internal error: {0}", 1105, "HY000", 500, false),
-}
+    Internal(String) => ("internal error: {0}", 1105, "HY000", 500, false), }

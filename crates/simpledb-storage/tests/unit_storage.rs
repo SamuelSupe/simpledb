@@ -474,3 +474,94 @@ async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
     assert_eq!(actual, expected_at_pitr, "streaming PITR restore must match multi-level snapshot byte-for-byte");
     restored.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        memtable_size_bytes: 512 * 1024,
+        sst_block_size_bytes: 4096,
+        sst_small_whole_read_bytes: 0, // Force per-block Range-Gets so we can verify O(LIMIT) reverse tail reads!
+        block_cache_bytes: 1024 * 1024,
+        ..StorageConfig::default()
+    };
+
+    let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let pad = vec![b'R'; 180];
+
+    // 1. Build multi-block SST in L2 (even keys 0..700) + multi-block SST in L0 (odd keys 1..700)
+    let even_ops: Vec<WriteOp> = (0..350i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(i * 2)]), value: Bytes::from(pad.clone()) })
+        .collect();
+    let l_even = p.commit_batch(1, even_ops, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+    p.compact_now(l_even).await.unwrap();
+    assert!(p.compact_level_with_budget(0, 1, l_even).await.unwrap(), "push even SST to L2");
+
+    let odd_ops: Vec<WriteOp> = (0..350i64)
+        .map(|i| WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(i * 2 + 1)]), value: Bytes::from(pad.clone()) })
+        .collect();
+    p.commit_batch(1, odd_ops, Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+
+    // Mutate active MemTable near the high tail: delete 698, overwrite 697, add 705
+    p.commit_batch(
+        1,
+        vec![
+            WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(705)]), value: Bytes::from_static(b"top-705") },
+            WriteOp::Delete { key: encode_row_key(1, 30, &[Datum::Int64(698)]) },
+            WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(697)]), value: Bytes::from_static(b"override-697") },
+        ],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+
+    let start = encode_row_key(1, 30, &[Datum::Int64(-10)]);
+    let end = encode_row_key(1, 30, &[Datum::Int64(10_000)]);
+
+    // Verify Primary reverse scan across MemTable + L0 + L2
+    let top4_p = p.scan_raw_ordered(&start, &end, p.visible_lsn(), Some(4), true).await.unwrap();
+    assert_eq!(top4_p.len(), 4);
+    assert_eq!(top4_p[0], (encode_row_key(1, 30, &[Datum::Int64(705)]), Bytes::from_static(b"top-705")));
+    assert_eq!(top4_p[1].0, encode_row_key(1, 30, &[Datum::Int64(699)]));
+    assert_eq!(top4_p[2], (encode_row_key(1, 30, &[Datum::Int64(697)]), Bytes::from_static(b"override-697")));
+    assert_eq!(top4_p[3].0, encode_row_key(1, 30, &[Datum::Int64(696)]));
+
+    // Cold Replica reverse scan LIMIT 4 must read ONLY SST footers + 1 tail block per SST (<= 6 Range-Gets vs >30 blocks!)
+    let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
+    let rg_before = rep.metrics_snapshot().object_store.range_gets;
+    let top4_r = rep.scan_raw_ordered(&start, &end, rep.visible_lsn(), Some(4), true).await.unwrap();
+    let rg_delta = rep.metrics_snapshot().object_store.range_gets - rg_before;
+    assert_eq!(top4_r, top4_p);
+    assert!(rg_delta <= 6, "reverse K-Way Merge LIMIT 4 must read only tail blocks, got {rg_delta} range_gets");
+
+    // 2. Early Lock Release (`commit_batch_elr`) + Pipelined Group Commit concurrency
+    let elr_fired = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for i in 0..24i64 {
+        let ps = p.clone();
+        let cnt = elr_fired.clone();
+        handles.push(tokio::spawn(async move {
+            let cb = Box::new(move || { cnt.fetch_add(1, Ordering::AcqRel); });
+            ps.commit_batch_elr(
+                1,
+                vec![WriteOp::Put { key: encode_row_key(1, 31, &[Datum::Int64(i)]), value: Bytes::from(format!("elr-{i}")) }],
+                Durability::Sync,
+                Some(cb),
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    for h in handles { h.await.unwrap(); }
+    assert_eq!(elr_fired.load(Ordering::Acquire), 24, "every Sync ELR commit must invoke its on_ordered lock-release callback");
+    assert_eq!(p.durable_lsn(), p.visible_lsn());
+    p.ensure_external_read_durable(p.visible_lsn()).await.unwrap();
+    p.graceful_shutdown().await.unwrap();
+}

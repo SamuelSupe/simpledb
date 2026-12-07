@@ -1,0 +1,41 @@
+# Optional Prometheus Operator ServiceMonitors for SimpleDB data nodes and routers.
+# Requires monitoring.coreos.com/v1 CRDs (kube-prometheus-stack / Prometheus Operator).
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: simpledb-nodes
+  namespace: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: node
+    app.kubernetes.io/part-of: simpledb
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb
+      app.kubernetes.io/component: node
+  endpoints:
+    - port: http
+      path: /v1/metrics
+      interval: 15s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: simpledb-router
+  namespace: simpledb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: router
+    app.kubernetes.io/part-of: simpledb
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb
+      app.kubernetes.io/component: router
+  endpoints:
+    - port: http
+      path: /v1/metrics
+      interval: 15s
+      scrapeTimeout: 10s

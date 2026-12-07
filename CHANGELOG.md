@@ -6,6 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.2.0] - 2026-12-08
+
+### Added
+
+#### Kubernetes Cloud-Native Deployment (`s3-only` & `s3-etcd`)
+- **Multi-Stage Container Image**: Added production [`Dockerfile`](Dockerfile) and [`.dockerignore`](.dockerignore) shipping `simpledb` (with embedded SimpleDB Studio UI & OpenAPI docs) and `simpledb-cli` on `debian:bookworm-slim` running as non-root UID `10001`.
+- **Two Kustomize Production Overlays (`deploy/k8s/`)**:
+  - **Solution 1 (`deploy/k8s/overlays/s3-only`)**: Pure S3 / ObjectStore Lease HA with zero external coordinator dependencies.
+  - **Solution 2 (`deploy/k8s/overlays/s3-etcd`)**: S3 persistence + bundled 3-node etcd v3.5 StatefulSet (with 10Gi PVC per member, PDB, and external etcd support) plus an optional one-off [`coord-bootstrap-job.yaml`](deploy/k8s/overlays/s3-etcd/coord-bootstrap-job.yaml) for lossless migration from `s3-only` to `s3-etcd`.
+  - **Symmetric HA `StatefulSet` + Stateless `Router` Deployment**: 3-replica `simpledb-node` StatefulSet with Headless Service (`publishNotReadyAddresses: true`), `emptyDir` L2 cache & spill storage, `readOnlyRootFilesystem: true`, `startupProbe`/`readinessProbe`/`livenessProbe`, `preStop` drain, PodAntiAffinity, and PodDisruptionBudgets.
+  - **Optional Add-ons & Guide**: Added [`deploy/k8s/addons/minio-dev.yaml`](deploy/k8s/addons/minio-dev.yaml) (local evaluation MinIO with auto bucket init), [`deploy/k8s/addons/servicemonitor.yaml`](deploy/k8s/addons/servicemonitor.yaml) (Prometheus Operator scraping), and [`deploy/k8s/README.md`](deploy/k8s/README.md).
+- **Kubernetes Runtime Hardening**:
+  - Added `SIGTERM` + `SIGINT` graceful shutdown signal handling (`shutdown_signal()`) and configurable `SIMPLEDB_SHUTDOWN_DRAIN_MS` HTTP drain timeout across all node roles.
+  - Added `SIMPLEDB_*` environment variable bindings for CLI flags (`SIMPLEDB_COORD_BACKEND`, `SIMPLEDB_NODE_ID`, `SIMPLEDB_ADVERTISE_URL`, `SIMPLEDB_STORAGE`, `SIMPLEDB_HA_STORAGE`, `SIMPLEDB_TOPOLOGY_STORAGE`, `SIMPLEDB_ADMIN_TOKEN`, `SIMPLEDB_ROUTER_ADMIN_TOKEN`, `SIMPLEDB_CELL_ID`, `SIMPLEDB_ETCD_PREFIX`, `SIMPLEDB_ETCD_MODE`, `SIMPLEDB_ETCD_USERNAME`, `SIMPLEDB_AUDIT_WEBHOOK_SECRET`).
+  - Filtered empty-string `AWS_ENDPOINT_URL` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars so AWS EKS IRSA / Pod Identity credential chains work cleanly out of the box.
+  - Added HA-aware dynamic SSE follower (`spawn_ha_hybrid_follower`) so Replicas automatically follow the elected Primary across initial election and failovers without a static `--primary-url`.
+  - Separated Router `/v1/health` (liveness, always `200 OK`) from `/v1/ready` (readiness, returns `503` when no upstream is healthy) and preserved demoted former Primary pods in the Router replica pool so restarted StatefulSet pods automatically rejoin read traffic.
+
+#### Storage Engine & Write Concurrency
+- **Early Lock Release (ELR) & Pipelined Group Commit (`commit_batch_elr`)**: Releases hot-row locks immediately after memory commit while pipelining object-storage WAL flushes and enforcing `X-DB-Durable-LSN >= commit_lsn` before returning `Durability::Sync` responses.
+- **Reverse Block-Streaming K-Way Merge**: Added reverse streaming cursors across MemTables and L0–L4 SSTables with lazy block Range-Gets and `O(LIMIT)` early stopping.
+- **Active-Active Multi-Router CAS Topology**: Upgraded persisted Router topology storage to optimistic CAS versioned objects (`router/topology/{rev}.json`), allowing multiple active-active Router replicas to concurrently mutate cells and tenant bindings with zero lost updates.
+
+#### SQL Optimizer & Query Execution
+- **Covering Index Scans (Index-Only Scan)**: Answers queries directly from secondary index entries (`EXPLAIN` reports `Using index`) without fetching base table rows.
+- **Bidirectional `ORDER BY ... DESC LIMIT` Sort Elimination**: Eliminates filesorts on descending indexed `ORDER BY ... LIMIT` queries using reverse streaming scans with `O(LIMIT)` row reads.
+- **Lightweight CBO `INNER JOIN` Reordering**: Automatically reorders multi-table `INNER JOIN` plans based on estimated table cardinality/selectivity so selective tables drive `INLJ`.
+- **Multi-Point Semi-Join & `MIN`/`MAX` Pushdown**: Optimized uncorrelated `IN (SELECT ...)` semi-joins and `O(1)` indexed `MIN`/`MAX` seeks.
+
+### Fixed
+- **Multi-Standby ObjectStore Election Race**: Added CAS-guarded `LeaseBackend::try_claim_term_after(expected_term, ...)` so racing standby replicas in pure S3 mode cannot preempt and fence a freshly elected term winner.
+- **SQL Correctness & Edge Cases**: Hardened composite `UNIQUE` NULL-prefix semantics across `SELECT`/`JOIN`/DML/FK, strict table qualifier validation in Planner & `FastPlan`, `ORDER BY` output-alias shadowing with aggregate expressions, `WINDOW RANGE` `i64` extreme bounds & case-insensitive collations, and bottommost multi-level compaction SST/dropped-tenant reclamation.
+
+---
+
 ## [1.1.0] - 2026-12-08
 
 ### Added

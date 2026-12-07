@@ -1,0 +1,13 @@
+.git
+.gitignore
+.DS_Store
+target/
+ui/
+sdks/
+docs/*
+!docs/openapi.json
+!docs/docs.html
+deploy/
+README.md
+CHANGELOG.md
+*.md

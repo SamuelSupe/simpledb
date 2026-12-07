@@ -1,0 +1,49 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Solution 1: Pure S3 (ObjectStore Lease HA, zero external coordinator dependencies).
+# Requirement: S3 / S3-compatible object store supporting conditional writes (If-None-Match: *),
+# e.g., AWS S3, MinIO (modern releases), Cloudflare R2, or Ceph RGW.
+
+namespace: simpledb
+
+resources:
+  - ../../base
+  - secret-s3.yaml
+
+# Update image name/tag here after pushing your built image to a registry.
+images:
+  - name: simpledb
+    newName: simpledb
+    newTag: v1.2.0
+
+configMapGenerator:
+  - name: simpledb-env
+    behavior: merge
+    literals:
+      - SIMPLEDB_COORD_BACKEND=object-store
+      - SIMPLEDB_CELL_ID=cell-1
+      - SIMPLEDB_STORAGE=s3://simpledb/cell-1
+      - SIMPLEDB_HA_STORAGE=s3://simpledb/cell-1
+      - SIMPLEDB_TOPOLOGY_STORAGE=s3://simpledb/router-topology
+      - AWS_REGION=us-east-1
+      # Set AWS_ENDPOINT_URL for MinIO / R2 (e.g., http://minio.simpledb.svc.cluster.local:9000);
+      # leave empty for native AWS S3.
+      - AWS_ENDPOINT_URL=
+      - S3_VIRTUAL_HOST_STYLE=0
+
+patches:
+  - target:
+      kind: StatefulSet
+      name: simpledb-node
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --coord-backend=object-store
+  - target:
+      kind: Deployment
+      name: simpledb-router
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --coord-backend=object-store

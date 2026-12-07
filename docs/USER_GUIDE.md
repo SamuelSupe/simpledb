@@ -270,6 +270,15 @@ etcd 鉴权与 TLS 参数（均支持 CLI 与环境变量）：
   - `--tls-client-cert /path/to/client.crt`
   - `--tls-client-key /path/to/client.key`
 
+### 4.5 Kubernetes 部署（纯 S3 / S3 + etcd 双方案）
+
+仓库根目录提供了多阶段 [Dockerfile](../Dockerfile)，并在 [deploy/k8s/](../deploy/k8s/README.md) 中提供基于 Kustomize 的两套生产级 K8s 部署方案：
+
+- **纯 S3 方案（零外部协调器）**：`kubectl apply -k deploy/k8s/overlays/s3-only`
+- **S3 + etcd v3 方案（毫秒级 Watch HA，推荐生产）**：`kubectl apply -k deploy/k8s/overlays/s3-etcd`
+
+完整选型对比、AWS EKS IRSA / MinIO 接入、滚动升级与无损迁移步骤请参见 [deploy/k8s/README.md](../deploy/k8s/README.md)。
+
 ---
 
 ## 5. SQL 功能与高级特性指南

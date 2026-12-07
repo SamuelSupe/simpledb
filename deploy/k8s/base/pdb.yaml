@@ -1,0 +1,29 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: simpledb-node-pdb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: node
+    app.kubernetes.io/part-of: simpledb
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb
+      app.kubernetes.io/component: node
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: simpledb-router-pdb
+  labels:
+    app.kubernetes.io/name: simpledb
+    app.kubernetes.io/component: router
+    app.kubernetes.io/part-of: simpledb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: simpledb
+      app.kubernetes.io/component: router

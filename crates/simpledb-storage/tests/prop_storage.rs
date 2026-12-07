@@ -209,4 +209,84 @@ proptest! {
             p_restored.graceful_shutdown().await.unwrap();
         });
     }
+
+    // BUG-4 (INV-LSM-03 Counterexample): Multi-SST & multi-level (L1 -> L2+) compaction must:
+    // (a) sweep ALL SSTables per level under `force_l1_gc` (never breaking after 1 SST), and
+    // (b) physically purge dropped tenants even when their SSTables reside in L2..L4!
+    #[test]
+    fn prop_bug4_multilevel_compaction_purges_all_ssts_and_dropped_tenants(
+        t1_live in prop::collection::btree_map(1i64..=12, any::<u8>(), 2..8),
+        t1_dead in prop::collection::btree_set(20i64..=35, 2..8),
+        t2_keys in prop::collection::btree_map(1i64..=20, any::<u8>(), 2..10),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            use std::sync::atomic::AtomicBool;
+            use simpledb_storage::ObjectStoreClient;
+            use simpledb_storage::cache::TieredCache;
+            use simpledb_storage::compaction::{compact_l0_to_l1_opts, compact_level_if_over_budget, flush_memtable_to_l0};
+            use simpledb_storage::manifest::ManifestCoordinator;
+            use simpledb_storage::memtable::{EntryValue, MemTable};
+
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, sst_block_size_bytes: 128, ..StorageConfig::default() };
+            let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
+            let cache = TieredCache::new(8 << 20, None);
+            let coord = ManifestCoordinator::open_and_fence(store.clone(), Arc::new(AtomicBool::new(false))).await.unwrap();
+
+            // 1) Flush disjoint SST #1 (Tenant 1 live + older versions of dead keys) -> L1 -> L2
+            let m1 = MemTable::new();
+            for (&k, &v) in &t1_live { m1.insert(&encode_row_key(1, 1, &[Datum::Int64(k)]), 10, EntryValue::Put(Bytes::from(vec![v])), 1); }
+            for &k in &t1_dead { m1.insert(&encode_row_key(1, 1, &[Datum::Int64(k)]), 10, EntryValue::Put(Bytes::from_static(b"old")), 1); }
+            flush_memtable_to_l0(&store, &coord, &m1, &cfg).await.unwrap();
+            compact_l0_to_l1_opts(&store, &cache, &coord, 0, &cfg, false).await.unwrap();
+            compact_level_if_over_budget(&store, &cache, &coord, 0, &cfg, 0, 0).await.unwrap();
+
+            // 2) Flush disjoint SST #2 (Tenant 2 keys) -> L1 -> L2 so L2 now holds 2 disjoint SSTables!
+            let m2 = MemTable::new();
+            for (&k, &v) in &t2_keys { m2.insert(&encode_row_key(2, 1, &[Datum::Int64(k)]), 20, EntryValue::Put(Bytes::from(vec![v])), 2); }
+            flush_memtable_to_l0(&store, &coord, &m2, &cfg).await.unwrap();
+            compact_l0_to_l1_opts(&store, &cache, &coord, 0, &cfg, false).await.unwrap();
+            compact_level_if_over_budget(&store, &cache, &coord, 0, &cfg, 0, 0).await.unwrap();
+
+            // 3) Flush disjoint SST #3 (Tenant 3 live key) -> L1 -> L2 so L2 has 3 disjoint SSTables!
+            let m3 = MemTable::new();
+            m3.insert(&encode_row_key(3, 1, &[Datum::Int64(1)]), 25, EntryValue::Put(Bytes::from_static(b"t3")), 3);
+            flush_memtable_to_l0(&store, &coord, &m3, &cfg).await.unwrap();
+            compact_l0_to_l1_opts(&store, &cache, &coord, 0, &cfg, false).await.unwrap();
+            compact_level_if_over_budget(&store, &cache, &coord, 0, &cfg, 0, 0).await.unwrap();
+
+            let pre = coord.current().await;
+            assert_eq!(pre.levels.get(1).map_or(0, Vec::len), 3, "expected 3 disjoint SSTs in L2");
+
+            // 4) Delete `t1_dead` at ts=30 into L1 AND drop tenant 2 at drop_lsn=40!
+            let m_del = MemTable::new();
+            for &k in &t1_dead { m_del.insert(&encode_row_key(1, 1, &[Datum::Int64(k)]), 30, EntryValue::Delete, 4); }
+            flush_memtable_to_l0(&store, &coord, &m_del, &cfg).await.unwrap();
+            coord.update(|m| { m.dropped_tenants.insert(2, 40); }).await.unwrap();
+
+            // 5) Run compaction at safe_gc_ts=50 with `force_l1_gc = false`:
+            //    `has_gcable_drop` MUST sweep L2 and purge 100% of dropped Tenant 2's SST bytes even from L2+!
+            compact_l0_to_l1_opts(&store, &cache, &coord, 50, &cfg, false).await.unwrap();
+            let post_drop = coord.current().await;
+            let t2_bytes: u64 = post_drop.l0_ssts.iter().chain(post_drop.levels.iter().flatten())
+                .map(|s| s.tenant_bytes.get(&2).copied().unwrap_or(0)).sum();
+            assert_eq!(t2_bytes, 0, "dropped tenant 2 bytes must be physically purged from L2+");
+
+            // 6) Run forced GC (`force_l1_gc = true`) across multi-SST levels:
+            //    ALL tombstones of `t1_dead` must be reclaimed across every SSTable, leaving only `t1_live.len() + 1` entries total!
+            compact_l0_to_l1_opts(&store, &cache, &coord, 50, &cfg, true).await.unwrap();
+            let post_gc = coord.current().await;
+            let total_entries: u64 = post_gc.l0_ssts.iter().chain(post_gc.levels.iter().flatten()).map(|s| s.entry_count).sum();
+            assert_eq!(total_entries, (t1_live.len() + 1) as u64, "all tombstones across multi-SST levels must be bottommost-reclaimed");
+
+            // 7) Drop Tenant 3 AFTER its SSTable already sits at bottommost L4 (`levels[3]`), with NO subsequent memtable flush:
+            //    compaction MUST still physically purge Tenant 3 from bottommost L4!
+            coord.update(|m| { m.dropped_tenants.insert(3, 60); }).await.unwrap();
+            compact_l0_to_l1_opts(&store, &cache, &coord, 70, &cfg, false).await.unwrap();
+            let post_l4 = coord.current().await;
+            let t3_bytes: u64 = post_l4.l0_ssts.iter().chain(post_l4.levels.iter().flatten())
+                .map(|s| s.tenant_bytes.get(&3).copied().unwrap_or(0)).sum();
+            assert_eq!(t3_bytes, 0, "dropped tenant 3 bytes must be physically purged even from bottommost L4");
+        });
+    }
 }

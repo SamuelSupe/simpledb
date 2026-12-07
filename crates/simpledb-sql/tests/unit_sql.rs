@@ -725,3 +725,146 @@ async fn round3_inlj_pk_and_secondary_index_plus_empty_driving_shortcircuit() {
     assert!(sql.execute(&ultra_tight, default_opts(), "SELECT u.name, o.note FROM inlj_users u JOIN inlj_orders o ON u.name = o.note WHERE u.id = 9999", &[]).await.unwrap().rows.is_empty());
     assert!(sql.execute(&ultra_tight, default_opts(), "SELECT u.name, o.note FROM inlj_users u LEFT JOIN inlj_orders o ON u.name = o.note WHERE u.id = 9999", &[]).await.unwrap().rows.is_empty());
 }
+
+#[tokio::test]
+async fn round4_covering_index_reverse_order_by_limit_and_cbo_join_reordering() {
+    use bytes::Bytes;
+    use simpledb_common::IsolationLevel;
+    use simpledb_common::codec::encode_row_key;
+    use simpledb_storage::WriteOp;
+
+    let (_tmp, sql, tenant) = setup_sql().await;
+    sql.execute(
+        &tenant,
+        default_opts(),
+        "CREATE TABLE r4_users (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &tenant,
+        default_opts(),
+        "CREATE TABLE r4_orders (id INT PRIMARY KEY, uid INT NOT NULL, status VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, payload TEXT, INDEX idx_uid_status (uid, status))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &tenant,
+        default_opts(),
+        "CREATE TABLE r4_items (oid INT NOT NULL, seq INT NOT NULL, price INT NOT NULL, PRIMARY KEY (oid, seq))",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    for u in 1..=20i64 {
+        sql.execute(&tenant, default_opts(), "INSERT INTO r4_users VALUES (?, ?)", &[Datum::Int64(u), Datum::String(format!("user_{u}"))]).await.unwrap();
+        for k in 1..=3i64 {
+            let oid = (u - 1) * 3 + k; // 1..=60
+            let st = if k % 2 == 1 { "paid" } else { "open" };
+            sql.execute(
+                &tenant,
+                default_opts(),
+                "INSERT INTO r4_orders VALUES (?, ?, ?, ?)",
+                &[Datum::Int64(oid), Datum::Int64(u), Datum::String(st.into()), Datum::String("p".repeat(120))],
+            )
+            .await
+            .unwrap();
+            sql.execute(&tenant, default_opts(), "INSERT INTO r4_items VALUES (?, 1, ?)", &[Datum::Int64(oid), Datum::Int64(oid * 10)]).await.unwrap();
+        }
+    }
+
+    // 1. Covering Index Scan (Index-Only Scan): EXPLAIN shows `Using index`, AND deleting a raw base row key
+    //    proves covering queries never even touch the primary row key!
+    let exp_cov = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, uid, status FROM r4_orders WHERE uid = 4", &[]).await.unwrap();
+    assert!(exp_cov.rows[0][6].to_string_lossy().unwrap().contains("Using index"), "expected Using index in Extra: {:?}", exp_cov.rows[0]);
+
+    let ord_schema = sql.catalog().get_table(tenant.tenant_id, "default", "r4_orders", None).await.unwrap().unwrap();
+    let probe_rk = encode_row_key(tenant.tenant_id, ord_schema.table_id, &[Datum::Int64(10)]); // uid=4's first order (oid=10)
+    let saved_rv = sql.storage().get_raw(&probe_rk, sql.storage().visible_lsn()).await.unwrap().unwrap();
+    sql.storage().commit_batch(tenant.tenant_id, vec![WriteOp::Delete { key: probe_rk.clone() }], Durability::Sync).await.unwrap();
+
+    // Covering query reads `(id, uid, status)` purely from `idx_uid_status` -> still returns all 3 rows (10, 11, 12)!
+    let cov_rows = sql.execute(&tenant, default_opts(), "SELECT id, uid, status FROM r4_orders WHERE uid = 4 ORDER BY id ASC", &[]).await.unwrap().rows;
+    assert_eq!(
+        cov_rows,
+        vec![
+            vec![Datum::Int64(10), Datum::Int64(4), Datum::String("paid".into())],
+            vec![Datum::Int64(11), Datum::Int64(4), Datum::String("open".into())],
+            vec![Datum::Int64(12), Datum::Int64(4), Datum::String("paid".into())],
+        ]
+    );
+    // Restore raw base row so storage remains consistent for subsequent tests
+    sql.storage().commit_batch(tenant.tenant_id, vec![WriteOp::Put { key: probe_rk, value: Bytes::from(saved_rv.to_vec()) }], Durability::Sync).await.unwrap();
+
+    // 2. Bidirectional ORDER BY ... DESC LIMIT Sort Elimination (zero filesort + O(LIMIT) scan under max_scan_rows=4 on 60-row table!)
+    let exp_rev = sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, uid FROM r4_orders ORDER BY id DESC LIMIT 3", &[]).await.unwrap();
+    let (plan_txt, extra_txt) = (exp_rev.rows[0][0].to_string_lossy().unwrap(), exp_rev.rows[0][6].to_string_lossy().unwrap());
+    assert!(!plan_txt.contains("Sort") && extra_txt.contains("Backward index scan"), "expected sort elimination + backward scan, got plan={plan_txt}, extra={extra_txt}");
+
+    let mut tight = tenant.clone();
+    tight.quota.max_scan_rows = 4;
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT id FROM r4_orders ORDER BY id DESC LIMIT 3", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(60)], vec![Datum::Int64(59)], vec![Datum::Int64(58)]]
+    );
+    // Order-driven secondary index upgrade + backward scan + covering index WITHOUT any WHERE clause!
+    assert_eq!(
+        sql.execute(&tight, default_opts(), "SELECT uid, status, id FROM r4_orders ORDER BY uid DESC, status DESC LIMIT 3", &[]).await.unwrap().rows,
+        vec![
+            vec![Datum::Int64(20), Datum::String("paid".into()), Datum::Int64(60)],
+            vec![Datum::Int64(20), Datum::String("paid".into()), Datum::Int64(58)],
+            vec![Datum::Int64(20), Datum::String("open".into()), Datum::Int64(59)],
+        ]
+    );
+
+    // Reverse ORDER BY ... DESC LIMIT inside an uncommitted interactive transaction with buffered writes & deletes!
+    let (tok, _) = sql.txn_manager().begin(&tight, IsolationLevel::RepeatableRead, false).unwrap();
+    let mut tx_opts = default_opts();
+    tx_opts.tx_id = Some(tok.tx_id);
+    sql.execute(&tight, tx_opts.clone(), "INSERT INTO r4_orders VALUES (61, 20, 'paid', 'tx_new')", &[]).await.unwrap();
+    sql.execute(&tight, tx_opts.clone(), "DELETE FROM r4_orders WHERE id = 59", &[]).await.unwrap();
+    assert_eq!(
+        sql.execute(&tight, tx_opts, "SELECT id FROM r4_orders ORDER BY id DESC LIMIT 3", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(61)], vec![Datum::Int64(60)], vec![Datum::Int64(58)]]
+    );
+    sql.txn_manager().rollback(tight.tenant_id, tok.tx_id).await.unwrap();
+
+    // 3. Lightweight CBO INNER JOIN Reordering: syntactic order puts 60-row `r4_orders` / `r4_items` FIRST and 1-row `r4_users` LAST!
+    let exp_cbo = sql.execute(
+        &tenant,
+        default_opts(),
+        "EXPLAIN SELECT o.id, u.name FROM r4_orders o JOIN r4_users u ON o.uid = u.id WHERE u.id = 4",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(exp_cbo.rows[0][2], Datum::String("r4_users".into()), "CBO must flip filtered r4_users to driving table");
+    assert!(exp_cbo.rows[0][6].to_string_lossy().unwrap().contains("CBO join reorder"));
+    assert!(exp_cbo.rows[0][0].to_string_lossy().unwrap().contains("IndexNestedLoopJoin(r4_orders USING idx_uid_status)"));
+
+    let mut tight_join = tenant.clone();
+    tight_join.quota.max_scan_rows = 5;
+    // Syntactic order would scan all 60 rows of `r4_orders` and fail `max_scan_rows=5`; CBO flips to `r4_users` -> INLJ `r4_orders` -> INLJ `r4_items`
+    // while preserving exact syntactic column projection `(i.price, o.id, u.name)`!
+    let cbo_3way = sql
+        .execute(
+            &tight_join,
+            default_opts(),
+            "SELECT i.price, o.id, u.name FROM r4_items i JOIN r4_orders o ON i.oid = o.id JOIN r4_users u ON o.uid = u.id WHERE u.id = 4 ORDER BY o.id ASC",
+            &[],
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        cbo_3way,
+        vec![
+            vec![Datum::Int64(100), Datum::Int64(10), Datum::String("user_4".into())],
+            vec![Datum::Int64(110), Datum::Int64(11), Datum::String("user_4".into())],
+            vec![Datum::Int64(120), Datum::Int64(12), Datum::String("user_4".into())],
+        ]
+    );
+}
