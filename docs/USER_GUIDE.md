@@ -1,0 +1,725 @@
+# SimpleDB 使用说明文档
+
+> **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 数据库，底层以对象存储（S3 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久层，支持读写分离、毫秒级 etcd v3 / 对象存储 Lease 自动选主、MVCC 事务、JSONB 半结构化倒排索引、时间点恢复（PITR）、多 Cell 租户在线迁移与多语言零依赖 SDK。
+
+---
+
+## 目录
+
+1. [系统架构与核心概念](#1-系统架构与核心概念)
+2. [环境准备与编译构建](#2-环境准备与编译构建)
+3. [快速上手（30 秒本地体验）](#3-快速上手30-秒本地体验)
+4. [集群部署与高可用（HA / etcd / mTLS）](#4-集群部署与高可用ha--etcd--mtls)
+5. [SQL 功能与高级特性指南](#5-sql-功能与高级特性指南)
+6. [HTTP/JSON 协议与完整 API 参考](#6-httpjson-协议与完整-api-参考)
+7. [命令行工具与备份恢复（CLI / PITR / 迁移）](#7-命令行工具与备份恢复cli--pitr--迁移)
+8. [多语言 SDK 与 ORM Adapter](#8-多语言-sdk-与-orm-adapter)
+9. [可观测性、安全运维与性能基准](#9-可观测性安全运维与性能基准)
+
+---
+
+## 1. 系统架构与核心概念
+
+```mermaid
+flowchart LR
+    Client["App / SDK / simpledb-cli"] -->|HTTP/1.1 & HTTP/2 + TLS/mTLS| Router["simpledb router\n读写分离 / RYW / 多 Cell 路由"]
+    Router -->|写流量 & 事务| Primary["simpledb primary\nMVCC / WAL / Compaction"]
+    Router -->|只读流量 + Min-LSN| Replica1["simpledb replica 1\n只读节点 + L1/L2 缓存"]
+    Router -->|只读流量 + Min-LSN| Replica2["simpledb replica 2\n只读节点 + L1/L2 缓存"]
+    Primary -->|SSE 实时 WAL 流| Replica1
+    Primary -->|SSE 实时 WAL 流| Replica2
+    Primary -->|WAL / SSTable / Manifest| S3["Object Storage\n(S3 / file:// / memory://)"]
+    Replica1 -->|SSTable / WAL 回源| S3
+    Replica2 -->|SSTable / WAL 回源| S3
+    Primary <-->|Lease / Epoch / Manifest CAS| Coord["协调器\n(ObjectStore 或 etcd v3)"]
+    Replica1 -.->|Watch 选主 & 热升主| Coord
+    Router -.->|Watch 拓扑切换| Coord
+```
+
+### 核心组件角色
+
+| 组件 | 职责 |
+|---|---|
+| **`simpledb primary`** | 负责写入、MVCC 事务、行锁/死锁检测、Group Commit、WAL 落盘、MemTable 刷盘、Compaction 与 SSE 复制流推送。 |
+| **`simpledb replica`** | 只读副本节点，通过 SSE 实时接收 Primary 的已持久化 WAL 并按需回源对象存储 SSTable；开启 `--auto-promote` 时可在 Primary 宕机后自动抢占租约热升主。 |
+| **`simpledb router`** | 无状态代理层，提供动态热加载拓扑、基于 SQL 语义与 `X-DB-Min-LSN` / `X-DB-As-Of-LSN` 的因果读写分离、以及多 Cell 租户路由。 |
+| **`simpledb standalone`** | 单进程开发/测试模式，内置 1 Primary + N Replicas + 1 Router，一条命令即可启动完整读写分离集群。 |
+| **协调器（Coordinator）** | 支持零外部依赖的 `object-store` 模式，也支持 `etcd`（`full` 全量元数据+租约 / `lease-only` 仅租约）实现毫秒级 Watch 选主与严格线性一致围栏。 |
+
+### 存储 URI 规范（`--storage`）
+
+| URI 格式 | 说明 | 相关环境变量 |
+|---|---|---|
+| `memory://` | 纯内存存储（适用于开发与基准测试） | 无 |
+| `file:///path/to/dir` | 本地文件系统模拟对象存储 | 无 |
+| `s3://bucket/prefix` | AWS S3 或兼容 S3 协议对象存储（如 MinIO / R2） | `AWS_REGION`（默认 `us-east-1`）、`AWS_ENDPOINT_URL`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`S3_VIRTUAL_HOST_STYLE=1` |
+
+---
+
+## 2. 环境准备与编译构建
+
+### 依赖要求
+
+- **Rust 工具链**：支持 Rust Edition 2024（建议使用最新 stable toolchain）
+- **Protocol Buffers 编译器（`protoc`）**：默认启用 `etcd` 特性时，`etcd-client` 编译期需要 `protoc`（macOS 可执行 `brew install protobuf`，Ubuntu/Debian 可执行 `apt install protobuf-compiler`）
+
+### 编译发布版本
+
+```bash
+git clone https://github.com/SamuelSupe/simpledb.git
+cd simpledb
+
+# 编译服务端 (simpledb) 与客户端工具 (simpledb-cli)
+cargo build --release --bin simpledb --bin simpledb-cli
+
+# 查看生成的可执行文件
+ls -lh target/release/simpledb target/release/simpledb-cli
+```
+
+如果仅需对象存储模式、无需 etcd 依赖，可按如下方式验证存储层纯对象存储构建：
+
+```bash
+cargo check -p simpledb-storage --no-default-features
+```
+
+---
+
+## 3. 快速上手（30 秒本地体验）
+
+### 第一步：启动内置读写分离集群（`standalone`）
+
+```bash
+./target/release/simpledb standalone \
+  --listen 127.0.0.1:8000 \
+  --storage file:///tmp/simpledb-demo \
+  --replicas 2
+```
+
+该命令会在单进程内拉起 1 个 Primary、2 个 Replicas 和 1 个监听在 `127.0.0.1:8000` 的 Router。
+
+### 第二步：使用交互式 CLI 连接与查询
+
+新开一个终端窗口：
+
+```bash
+./target/release/simpledb-cli repl --url http://127.0.0.1:8000
+```
+
+在 REPL 中可直接执行 SQL 与内置命令（`\begin`、`\commit`、`\rollback`、`\tenant <slug>`、`\health`、`\quit`）：
+
+```sql
+CREATE TABLE users (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  name VARCHAR(64) NOT NULL,
+  profile JSON NOT NULL
+);
+
+CREATE INDEX idx_profile ON users (profile) USING INVERTED;
+
+INSERT INTO users (name, profile) VALUES
+  ('Alice', '{"city":"Shanghai","tier":"vip","tags":["rust","oltp"]}'),
+  ('Bob',   '{"city":"Tokyo","tier":"pro","tags":["go","cloud"]}');
+
+-- 写入后自动携带 X-DB-Min-LSN 因果路由到已追平的 Replica
+SELECT id, name, profile->>'$.city' AS city
+FROM users
+WHERE profile->>'$.city' = 'Shanghai';
+```
+
+单条非交互式执行：
+
+```bash
+./target/release/simpledb-cli exec \
+  --url http://127.0.0.1:8000 \
+  "SELECT COUNT(*) AS total FROM users"
+```
+
+也可以在浏览器直接打开交互式 OpenAPI 3.1 接口文档：`http://127.0.0.1:8000/v1/docs`。
+
+---
+
+## 4. 集群部署与高可用（HA / etcd / mTLS）
+
+### 4.1 独立多节点部署（Primary + Replicas + Router）
+
+```bash
+# 1. 启动 Primary（监听 8080）
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --cell-id cell-1 \
+  --storage file:///tmp/simpledb-cluster \
+  --cache-dir /tmp/simpledb-cache-p \
+  --group-commit-ms 5 \
+  --auth-enabled \
+  --admin-token my-secret-admin-token
+
+# 2. 启动 Replica 1（监听 8081）
+./target/release/simpledb replica \
+  --listen 127.0.0.1:8081 \
+  --cell-id cell-1 \
+  --storage file:///tmp/simpledb-cluster \
+  --cache-dir /tmp/simpledb-cache-r1 \
+  --primary-url http://127.0.0.1:8080 \
+  --auth-enabled \
+  --admin-token my-secret-admin-token
+
+# 3. 启动 Router（监听 8000，对外统一入口）
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8080 \
+  --replicas http://127.0.0.1:8081 \
+  --admin-token my-secret-admin-token
+```
+
+> **S3 存储示例**：将 `--storage` 替换为 `s3://my-bucket/simpledb/cell-1`，并导出 `AWS_REGION`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`（使用 MinIO/R2 时额外设置 `AWS_ENDPOINT_URL`）。
+
+### 4.2 自动选主与故障切换（HA）
+
+SimpleDB 提供两种高可用协调后端：
+
+#### 模式 A：基于 etcd v3 的毫秒级 Watch HA（推荐生产使用）
+
+支持 `--etcd-mode full`（Manifest、WAL 索引、Epoch 围栏与租约全由 etcd 线性化管理）与 `--etcd-mode lease-only`（仅租约与选主走 etcd，元数据保留在对象存储）。
+
+```bash
+# 1. 启动 Primary（开启 HA + etcd full 模式）
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --cell-id cell-1 \
+  --storage s3://my-bucket/cell-1 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --etcd-mode full \
+  --ha-enabled \
+  --node-id node-a \
+  --advertise-url http://127.0.0.1:8080 \
+  --lease-ttl-ms 3000 \
+  --router-url http://127.0.0.1:8000 \
+  --router-admin-token my-secret-admin-token \
+  --admin-token my-secret-admin-token
+
+# 2. 启动 Standby Replica（开启 --auto-promote 自动热升主）
+./target/release/simpledb replica \
+  --listen 127.0.0.1:8081 \
+  --cell-id cell-1 \
+  --storage s3://my-bucket/cell-1 \
+  --primary-url http://127.0.0.1:8080 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --etcd-mode full \
+  --ha-enabled \
+  --auto-promote \
+  --node-id node-b \
+  --advertise-url http://127.0.0.1:8081 \
+  --lease-ttl-ms 3000 \
+  --router-url http://127.0.0.1:8000 \
+  --router-admin-token my-secret-admin-token \
+  --admin-token my-secret-admin-token
+
+# 3. 启动 Router（同步接入 etcd Watch 自动感知新主切换）
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8080 \
+  --replicas http://127.0.0.1:8081 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb \
+  --admin-token my-secret-admin-token
+```
+
+etcd 鉴权与 TLS 参数（均支持 CLI 与环境变量）：
+- `--etcd-endpoints`（环境变量 `SIMPLEDB_ETCD_ENDPOINTS`，逗号分隔多节点）
+- `--etcd-username`、`--etcd-password`（环境变量 `SIMPLEDB_ETCD_PASSWORD`）
+- `--etcd-ca-cert`、`--etcd-client-cert`、`--etcd-client-key`
+
+#### 模式 B：零外部协调器 ObjectStore Lease HA
+
+无需部署 etcd，只需保持默认 `--coord-backend object-store`，为 Primary 与 Replica 开启 `--ha-enabled`（Standby 附加 `--auto-promote`），并为 Router 指定 `--ha-storage <同源 storage URI>` 即可基于对象存储条件写实现时钟漂移安全选主。
+
+### 4.3 从 ObjectStore 无损迁移至 etcd（`coord-bootstrap`）
+
+已运行在纯对象存储模式的集群，可在停写窗口执行元数据引导命令，**零对象拷贝**将现有 Manifest、WAL 历史与 HA Term 批量注册进 etcd：
+
+```bash
+./target/release/simpledb coord-bootstrap \
+  --storage s3://my-bucket/cell-1 \
+  --cell-id cell-1 \
+  --coord-backend etcd \
+  --etcd-endpoints http://127.0.0.1:2379 \
+  --etcd-prefix /simpledb
+```
+
+若需覆盖重建已有 etcd 前缀，附加 `--force`（会先安全清空目标前缀再执行幂等批量导入）。
+
+### 4.4 TLS 1.3 与 mTLS 双向认证
+
+所有节点均原生支持 `rustls` TLS 1.3 与客户端证书校验（mTLS）：
+
+- **服务端监听证书**（`primary` / `replica` / `router` / `standalone`）：
+  - `--tls-cert /path/to/server.crt`
+  - `--tls-key /path/to/server.key`
+  - `--tls-client-ca /path/to/ca.crt`（提供该参数即强制校验客户端证书）
+- **集群内部上游通信证书**（`replica` 连 Primary、`router` 连上游节点、`simpledb-cli` 连 Router）：
+  - `--tls-ca /path/to/ca.crt`
+  - `--tls-client-cert /path/to/client.crt`
+  - `--tls-client-key /path/to/client.key`
+
+---
+
+## 5. SQL 功能与高级特性指南
+
+SimpleDB 兼容 MySQL 常用 SQL 语法，支持以下核心能力：
+
+### 5.1 表定义、约束与大小写不敏感 Collation
+
+```sql
+CREATE TABLE departments (
+  id BIGINT PRIMARY KEY,
+  code VARCHAR(32) COLLATE utf8mb4_general_ci UNIQUE NOT NULL
+);
+
+CREATE TABLE employees (
+  id BIGINT PRIMARY KEY AUTO_INCREMENT,
+  dept_id BIGINT NOT NULL,
+  email VARCHAR(128) COLLATE utf8mb4_unicode_ci UNIQUE NOT NULL,
+  salary DECIMAL(12, 2) NOT NULL CHECK (salary > 0),
+  FOREIGN KEY (dept_id) REFERENCES departments(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+```
+
+- 支持 `CHECK` 约束与外键 `RESTRICT` / `NO ACTION` / `CASCADE` / `SET NULL` 递归级联。
+- 支持 `utf8mb4_bin`、`utf8mb4_general_ci`、`utf8mb4_unicode_ci` 与查询内显式 `COLLATE`。
+
+### 5.2 半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验
+
+```sql
+CREATE TABLE events (
+  id BIGINT PRIMARY KEY,
+  payload JSON NOT NULL CHECK (
+    JSON_SCHEMA_VALID(
+      '{"type":"object","required":["city","score"],"properties":{"city":{"type":"string"},"score":{"type":"integer","minimum":0}}}',
+      payload
+    )
+  )
+);
+
+-- JSON 倒排索引（统一索引标量路径与通配数组路径，并自动命中覆盖式 FastPlan 加速）
+CREATE INDEX idx_ev_inv ON events (payload) USING INVERTED;
+
+-- 等值点查与路径提取
+SELECT id, payload->>'$.city'
+FROM events
+WHERE payload->>'$.city' = 'Shanghai'
+LIMIT 10;
+
+-- 多值数组通配路径范围/等值查询与 JSON_OVERLAPS
+SELECT id FROM events
+WHERE payload->'$.items[*].price' >= 100 AND payload->'$.items[*].price' <= 200;
+
+SELECT id FROM events
+WHERE JSON_OVERLAPS(payload->'$.tags', '["rust","oltp"]');
+
+-- JSON Schema 详细错误报告
+SELECT JSON_SCHEMA_VALIDATION_REPORT('{"type":"object","required":["id"]}', '{}');
+```
+
+### 5.3 在线非阻塞 `CREATE INDEX`
+
+普通 `CREATE INDEX` 默认三阶段并发回填（`WriteOnly` 双写 → 分批 `Shared` 锁回填 → `Ready` 生效），不阻塞常规读写。若希望异步提交索引回填任务，请求时携带 HTTP 头 `X-DB-Async-DDL: true`，并通过 `GET /v1/admin/jobs/indexes` 查询回填进度。
+
+### 5.4 复杂查询（CTE、窗口函数、子查询、集合运算、视图、触发器与 `EXPLAIN`）
+
+```sql
+-- 递归 CTE
+WITH RECURSIVE seq(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM seq WHERE n < 5
+)
+SELECT * FROM seq;
+
+-- 窗口函数（支持 ROW_NUMBER / RANK / DENSE_RANK / NTILE / LAG / LEAD / FIRST_VALUE / LAST_VALUE / 滑动聚合帧）
+SELECT id, dept_id, salary,
+       RANK() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS dept_rank,
+       SUM(salary) OVER (PARTITION BY dept_id ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_sum
+FROM employees;
+
+-- 视图与触发器
+CREATE OR REPLACE VIEW high_earners AS
+  SELECT id, email, salary FROM employees WHERE salary >= 20000;
+
+CREATE TRIGGER trg_audit_emp AFTER INSERT ON employees
+FOR EACH ROW
+  INSERT INTO audit_log (msg) VALUES (NEW.email);
+
+-- 执行计划（表格格式与 JSON 格式）
+EXPLAIN SELECT * FROM employees WHERE dept_id = 1;
+EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1;
+```
+
+### 5.5 显式交互式事务与嵌套 `SAVEPOINT`
+
+交互式事务支持 `RepeatableRead`（默认）、`StrictSnapshot` 等隔离级别，超大事务自动 Spill-to-Disk 溢写临时文件，并支持命名 `SAVEPOINT`：
+
+```sql
+-- 通过 /v1/tx/begin 获取 tx_id 后，携带 X-Tx-Id 执行：
+INSERT INTO accounts (id, bal) VALUES (1, 1000);
+SAVEPOINT sp1;
+UPDATE accounts SET bal = bal - 200 WHERE id = 1;
+ROLLBACK TO SAVEPOINT sp1;
+RELEASE SAVEPOINT sp1;
+-- 最后调用 /v1/tx/commit 提交
+```
+
+---
+
+## 6. HTTP/JSON 协议与完整 API 参考
+
+### 6.1 核心 HTTP 请求/响应头
+
+| Header | 方向 | 说明 |
+|---|---|---|
+| `Authorization: Bearer <token>` | 请求 | 数据面传租户 API Key；`/v1/admin/*` 与 `/v1/router/*` 传 `--admin-token`。 |
+| `X-DB-Tenant` | 请求 | 租户 Slug（默认 `default`）。 |
+| `X-DB-Database` | 请求 | 目标数据库名（默认 `default`）。 |
+| `X-Tx-Id` | 请求 | 交互式事务 ID（存在时强制路由至 Primary）。 |
+| `Idempotency-Key` | 请求 | 写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 `409`。 |
+| `X-DB-Min-LSN` | 请求 | 因果一致性水位（Read-Your-Writes）；Router 仅将读请求分流至已追平的 Replica，否则回退 Primary。 |
+| `X-DB-As-Of-LSN` | 请求 | 历史时间旅行快照 LSN（支持历史 Schema 一致性读取）。 |
+| `X-DB-Read-Preference` | 请求 | 读路由策略：`auto`（默认）、`primary`、`replica`（无健康副本返回 `503`）。 |
+| `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
+| `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
+| `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
+| `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
+
+### 6.2 数据面端点
+
+| 方法与路径 | 说明 |
+|---|---|
+| `POST /v1/query` | 单条参数化 SQL 查询：`{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
+| `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
+| `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
+| `POST /v1/tx/begin` | 开启交互式事务：`{"isolation": "repeatable_read", "read_only": false}` → 返回 `tx_id` |
+| `POST /v1/tx/commit` | 提交交互式事务：`{"tx_id": "..."}`（支持 `Idempotency-Key`） |
+| `POST /v1/tx/rollback` | 回滚交互式事务：`{"tx_id": "..."}` |
+| `POST /v1/tx/batch` | 1-RTT 原子批事务：`{"statements": [{"sql": "...", "params": [...]}]}`（支持 `Idempotency-Key`） |
+| `GET /v1/health` / `GET /v1/ready` | 节点健康检查与当前 `visible_lsn` / `writer_epoch`（被围栏降级时返回 `503`） |
+| `GET /v1/metrics` | Prometheus 文本格式指标 |
+| `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 规范与交互式文档页面 |
+
+#### `curl` 事务调用示例
+
+```bash
+# 1. 单条写入（带幂等键）
+curl -sS -X POST http://127.0.0.1:8000/v1/query \
+  -H 'Content-Type: application/json' \
+  -H 'X-DB-Tenant: default' \
+  -H 'Idempotency-Key: order-create-001' \
+  -d '{"sql":"INSERT INTO users (name, profile) VALUES (?, ?)","params":["Carol","{\"city\":\"Beijing\"}"]}'
+
+# 2. 1-RTT 原子转账事务
+curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: transfer-001' \
+  -d '{
+    "statements": [
+      {"sql":"UPDATE accounts SET bal = bal - ? WHERE id = ?","params":[100, 1]},
+      {"sql":"UPDATE accounts SET bal = bal + ? WHERE id = ?","params":[100, 2]}
+    ]
+  }'
+```
+
+### 6.3 管控面与诊断端点（需携带管理员 Bearer Token）
+
+#### 多租户与 API Key 管控
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/admin/tenants` | 列出所有租户与精确存储占用 |
+| `POST /v1/admin/tenants` | 创建租户并返回初始密钥：`{"slug": "acme", "quota": {...}}` |
+| `GET / PATCH / DELETE /v1/admin/tenants/{slug}` | 查询 / 更新状态与配额 / 安全删除租户（冻结写入并中止活跃事务） |
+| `POST /v1/admin/tenants/{slug}/keys` | 签发租户 API Key：`{"role": "read_write"}`（支持 `admin` / `read_write` / `read_only`） |
+| `DELETE /v1/admin/tenants/{slug}/keys/{key_id}` | 吊销指定 API Key |
+| `POST /v1/admin/compact` | 手动触发存储 Compaction |
+
+#### 实时诊断与在线作业
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /v1/admin/diagnostics/slow-queries?limit=100` | 查询最近慢查询环形缓冲区 |
+| `PATCH /v1/admin/diagnostics/config` | 动态调整慢查询阈值：`{"slow_query_threshold_ms": 50}` |
+| `GET /v1/admin/diagnostics/locks` | 查看实时锁表快照 |
+| `GET /v1/admin/diagnostics/deadlocks` | 查看最近死锁环路记录 |
+| `GET /v1/admin/diagnostics/txns` | 查看当前活跃交互式事务列表 |
+| `POST /v1/admin/diagnostics/txns/{tx_id}/kill` | 强制查杀指定阻塞事务并唤醒等待者 |
+| `GET /v1/admin/diagnostics/audit` | 查询结构化安全与管控审计日志 |
+| `GET /v1/admin/jobs/indexes` | 查看在线 `CREATE INDEX` 异步回填任务状态 |
+
+#### Router 动态热加载拓扑（向 Router 端口发起）
+
+| 方法与路径 | 请求体与说明 |
+|---|---|
+| `GET /v1/router/topology` | 查看全部 Cell、主从健康状态与租户绑定表 |
+| `POST /v1/router/cells` | 注册或更新 Cell：`{"cell_id":"cell-2","primary_url":"http://...","replica_urls":["http://..."]}` |
+| `PUT /v1/router/cells/{cell_id}/primary` | 热切换主节点（支持单调 `term` 防旧主覆盖）：`{"primary_url":"http://...","term":2}` |
+| `POST / DELETE /v1/router/cells/{cell_id}/replicas` | 零重启增删只读副本：`{"url":"http://127.0.0.1:8082"}` |
+| `PUT /v1/router/tenants/{slug}/cell` | 将租户路由原子切换至目标 Cell：`{"cell_id":"cell-2"}` |
+
+---
+
+## 7. 命令行工具与备份恢复（CLI / PITR / 迁移）
+
+### 7.1 `simpledb-cli` 逻辑快照导出与幂等导入
+
+支持在一致性快照（`X-DB-As-Of-LSN`）下无损导出表结构（按外键拓扑排序）、数据（含 `BLOB` 与 JSON）、视图与触发器：
+
+```bash
+# 导出为 SQL 文件（可附加 --as-of-lsn <LSN> 导出历史快照）
+./target/release/simpledb-cli dump \
+  --url http://127.0.0.1:8000 \
+  --tenant acme \
+  --api-key "$SIMPLEDB_API_KEY" \
+  --format sql \
+  --output backup.sql
+
+# 也支持 JSONL 格式导出
+./target/release/simpledb-cli dump \
+  --url http://127.0.0.1:8000 \
+  --format jsonl \
+  --output backup.jsonl
+
+# 幂等分批导入（--format auto 自动识别 sql / jsonl）
+./target/release/simpledb-cli load \
+  --url http://127.0.0.1:8000 \
+  --tenant acme-restored \
+  --api-key "$TARGET_API_KEY" \
+  --input backup.sql \
+  --batch-size 100
+```
+
+### 7.2 离线时间点恢复（PITR）
+
+非破坏性恢复至全新目标存储路径，支持按精确 LSN 或 RFC 3339 时间戳恢复（同样支持 etcd 模式及无 etcd 时的纯 S3 离线恢复）：
+
+```bash
+# 按时间戳恢复
+./target/release/simpledb pitr \
+  --source s3://my-bucket/cell-1 \
+  --target s3://my-bucket/cell-1-restored \
+  --cell-id cell-1 \
+  --to-time 2026-12-07T10:30:00Z
+
+# 按 LSN 恢复（连接 etcd 协调器时附加 --coord-backend etcd --etcd-endpoints ...）
+./target/release/simpledb pitr \
+  --source file:///tmp/simpledb-cluster \
+  --target file:///tmp/simpledb-restored \
+  --to-lsn 1250
+```
+
+### 7.3 在线租户时间点克隆（`POST /v1/admin/pitr/clone`）
+
+在运行中集群内直接将某租户在指定历史 `as_of_lsn` 的一致状态安全克隆为新租户（自动 Pin 快照防 GC 并返回新租户 API Key）：
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/pitr/clone \
+  -H 'Authorization: Bearer my-secret-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{"source_tenant":"acme","target_tenant":"acme-staging","as_of_lsn":1200}'
+```
+
+### 7.4 多 Cell 租户在线迁移（`POST /v1/admin/migrations`）
+
+在保持极短切流停写的前提下，将租户快照 + 增量 Tombstone 同步至目标 Cell 并原子更新 Router 路由（失败自动回滚源租户）：
+
+```bash
+# 发起迁移
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/migrations \
+  -H 'Authorization: Bearer my-secret-admin-token' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "tenant_slug": "acme",
+    "target_cell_id": "cell-2",
+    "target_primary_url": "http://127.0.0.1:9080",
+    "router_url": "http://127.0.0.1:8000",
+    "target_admin_token": "target-admin-token",
+    "router_admin_token": "my-secret-admin-token"
+  }'
+
+# 查询迁移进度
+curl -sS http://127.0.0.1:8080/v1/admin/migrations/<job_id> \
+  -H 'Authorization: Bearer my-secret-admin-token'
+```
+
+---
+
+## 8. 多语言 SDK 与 ORM Adapter
+
+全部官方 SDK 均采用**零第三方运行时依赖**设计，统一内置：会话级 `X-DB-Min-LSN` 因果读追踪、UUID v4 `Idempotency-Key` 指数退避重试、交互式事务与 `SAVEPOINT`、流式查询与原生 TLS/mTLS。
+
+### 8.1 Rust SDK（`crates/simpledb-sdk`）
+
+```rust
+use simpledb_common::Datum;
+use simpledb_sdk::{SimpleDbClient, TxOptions};
+
+let db = SimpleDbClient::builder("http://127.0.0.1:8000")
+    .tenant("acme")
+    .api_key("smdb_rw_...")
+    .build()?;
+
+db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", &[Datum::Int64(1), Datum::Int64(500)]).await?;
+// 自动携带 X-DB-Min-LSN 因果路由到已追平 Replica
+let res = db.query("SELECT * FROM orders WHERE id = ?", &[Datum::Int64(1)]).await?;
+
+// 闭包事务（遇死锁/冲突自动重试，未提交 Drop 自动回滚）
+db.transaction(TxOptions::default(), |tx| async move {
+    tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", &[Datum::Int64(100), Datum::Int64(1)]).await?;
+    tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", &[Datum::Int64(100), Datum::Int64(2)]).await?;
+    Ok(())
+}).await?;
+```
+
+### 8.2 TypeScript / Edge SDK + Drizzle / Prisma（`sdks/typescript`）
+
+兼容 Node 22/24+、Deno、Bun 与 Cloudflare Workers：
+
+```ts
+import { SimpleDbClient } from "@simpledb/sdk";
+
+const db = new SimpleDbClient({
+  url: "https://127.0.0.1:8000",
+  tenant: "acme",
+  apiKey: process.env.SIMPLEDB_API_KEY,
+});
+
+await db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", [1, 500]);
+const res = await db.query("SELECT * FROM orders WHERE id = ?", [1]);
+
+await db.withTransaction(async (tx) => {
+  await tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1]);
+  await tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", [100, 2]);
+});
+```
+
+- **Drizzle Adapter**：见 [`sdks/typescript/src/adapters/drizzle.ts`](../sdks/typescript/src/adapters/drizzle.ts)
+- **Prisma DriverAdapter**：见 [`sdks/typescript/src/adapters/prisma.ts`](../sdks/typescript/src/adapters/prisma.ts)
+
+### 8.3 Python SDK + DB-API 2.0 / SQLAlchemy（`sdks/python`）
+
+纯 Python 3.9+ 标准库实现：
+
+```python
+from simpledb_sdk import SimpleDbClient
+
+db = SimpleDbClient(
+    "https://127.0.0.1:8000",
+    tenant="acme",
+    api_key="smdb_rw_...",
+    tls_ca_file="/etc/simpledb/ca.crt",
+)
+
+db.query("INSERT INTO orders (id, amount) VALUES (?, ?)", [1, 500])
+res = db.query("SELECT * FROM orders WHERE id = ?", [1])
+
+with db.transaction() as tx:
+    tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1])
+    tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", [100, 2])
+```
+
+- **PEP 249 DB-API 2.0**：见 [`sdks/python/simpledb_sdk/dbapi.py`](../sdks/python/simpledb_sdk/dbapi.py)
+- **SQLAlchemy Dialect**：见 [`sdks/python/simpledb_sdk/sqlalchemy_dialect.py`](../sdks/python/simpledb_sdk/sqlalchemy_dialect.py)
+
+### 8.4 Go SDK（`sdks/go`）
+
+```go
+client, err := simpledb.NewClient(simpledb.Config{
+    URL:            "https://127.0.0.1:8000",
+    Tenant:         "acme",
+    APIKey:         "smdb_rw_...",
+    CACertPath:     "/etc/simpledb/ca.crt",
+    ClientCertPath: "/etc/simpledb/client.crt",
+    ClientKeyPath:  "/etc/simpledb/client.key",
+})
+res, err := client.Query(ctx, "SELECT * FROM users WHERE id = ?", []any{1}, nil)
+```
+
+### 8.5 Java SDK（`sdks/java`，JDK 17+）
+
+```bash
+cd sdks/java
+javac -d build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
+SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClientTest
+```
+
+---
+
+## 9. 可观测性、安全运维与性能基准
+
+### 9.1 审计外送与 OpenTelemetry 分布式追踪
+
+启动 `primary` / `replica` 时可同时启用三路非阻塞审计导出与 OTLP 链路追踪（`router` 同样支持 `--otlp-traces-endpoint`）：
+
+```bash
+./target/release/simpledb primary \
+  --listen 127.0.0.1:8080 \
+  --storage s3://my-bucket/cell-1 \
+  --slow-query-ms 50 \
+  --audit-storage s3://my-bucket/audit-logs \
+  --audit-webhook https://siem.example.com/hook \
+  --audit-webhook-secret my-hmac-secret \
+  --otlp-logs-endpoint http://127.0.0.1:4318/v1/logs \
+  --otlp-traces-endpoint http://127.0.0.1:4318/v1/traces
+```
+
+- Webhook 外送自动携带 `X-SimpleDB-Signature`（RFC 2104 HMAC-SHA256 签名）。
+- 客户端携带 W3C `traceparent` 请求头时，Router 与 Primary/Replica 自动串联父子 Span 并在响应头回传 `X-DB-Trace-Id`。
+
+### 9.2 Prometheus 监控指标
+
+访问任意节点的 `GET /v1/metrics`，重点关注：
+- `simpledb_tenant_queries_total` / `simpledb_tenant_writes_total` / `simpledb_tenant_rate_limited_total` / `simpledb_tenant_approx_storage_bytes`
+- `simpledb_slow_queries_total` / `simpledb_deadlocks_total` / `simpledb_held_locks` / `simpledb_auth_failures_total`
+- `simpledb_visible_lsn` / `simpledb_writer_epoch` / `simpledb_active_txns`
+- `simpledb_block_cache_hits_l1_total` / `simpledb_block_cache_hits_l2_total` / `simpledb_block_cache_misses_total`
+- `simpledb_audit_exported_total` / `simpledb_audit_dropped_total`
+
+### 9.3 内置性能压测工具
+
+#### 1. 进程内引擎微基准（测试 SQL / SST / JSON 倒排 / JSON Schema / 窗口 / 外键 / Spill / 子查询）
+
+```bash
+./target/release/simpledb bench-inproc --rows 500 --iters 50000
+```
+
+#### 2. 真实 HTTP 集群压测（支持 `point-read`、`point-write`、`oltp-rw`、`oltp-batch`、`bank-transfer`、`json-oltp`）
+
+```bash
+# 混合 80/20 读写压测（32 并发，10 秒）
+./target/release/simpledb-cli bench \
+  --url http://127.0.0.1:8000 \
+  --workload oltp-rw \
+  --concurrency 32 \
+  --duration-secs 10 \
+  --durability sync
+
+# 高吞吐批管线读压测（每批 100 条）
+./target/release/simpledb-cli bench \
+  --url http://127.0.0.1:8000 \
+  --workload oltp-batch \
+  --concurrency 32 \
+  --duration-secs 10 \
+  --batch-size 100
+```
+
+### 9.4 常见问题排查（FAQ）
+
+| 现象 | 排查建议 |
+|---|---|
+| 编译时报 `Could not find protoc` | 安装 `protobuf`（macOS：`brew install protobuf`；Linux：`apt install protobuf-compiler`）并确保 `protoc` 在 `PATH` 中，或通过 `PROTOC=/path/to/protoc` 指定路径。 |
+| 写请求返回 `503 WriterFenced` / 健康检查 `503` | 当前节点因租约过期或更高 `term`/`writer_epoch` 节点升主已被安全围栏，检查 Router 拓扑（`GET /v1/router/topology`）并将写流量指向新 Primary。 |
+| 开启 `--auth-enabled` 后请求报 `401` | 数据面需通过 `POST /v1/admin/tenants` 创建租户获取 API Key（`Authorization: Bearer <key>`），管理接口需传入与 `--admin-token` 一致的 Bearer Token。 |
+| `X-DB-Read-Preference: replica` 报 `503` | 当前 Cell 没有健康且追平至 `X-DB-Min-LSN` 的 Replica，可改用默认 `auto`（自动安全回退 Primary）或检查副本复制状态。 |

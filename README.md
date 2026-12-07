@@ -2,6 +2,8 @@
 
 A cloud-native, multi-tenant OLTP SQL database written in Rust (Edition 2024), built on top of object storage (S3 / local filesystem / in-memory via OpenDAL) with optional etcd v3 coordination for linearizable metadata, millisecond lease failover, and point-in-time recovery.
 
+> **完整中文使用说明文档**：请参阅 [**docs/USER_GUIDE.md**](docs/USER_GUIDE.md)（涵盖架构原理、部署指南、etcd/ObjectStore HA、SQL 高级特性、完整 HTTP API、PITR/在线迁移、多语言 SDK、可观测性与压测）。
+
 ## Architecture
 
 SimpleDB is organized as a 10-crate Rust workspace plus zero-dependency multi-language SDKs and ORM adapters:
