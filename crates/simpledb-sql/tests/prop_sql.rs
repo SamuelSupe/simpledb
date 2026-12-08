@@ -3,7 +3,7 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{Datum, DbError, Durability, IsolationLevel, TenantContext};
+use simpledb_common::{ApiKeyRole, Datum, DbError, Durability, IsolationLevel, Privilege, RbacGrant, TenantContext};
 use simpledb_sql::{QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
 use simpledb_storage::PrimaryStorage;
 use simpledb_txn::TxnManager;
@@ -457,6 +457,238 @@ proptest! {
             let exp_max_k = Datum::Int64(*rows_a.values().max().unwrap());
             let got_mm = sql.execute(&t, opts(), "SELECT MIN(id), MAX(id), MIN(k), MAX(k), COUNT(*) FROM oa", &[]).await.unwrap().rows;
             assert_eq!(got_mm, vec![vec![exp_min_id, exp_max_id, exp_min_k, exp_max_k, Datum::Int64(rows_a.len() as i64)]]);
+        });
+    }
+
+    // SQL Bug fixes (Parser/Params): SqlWords punctuation/dot boundaries, quoted MAX_EXECUTION_TIME ignored,
+    // __smdb_in_set user call blocked, $1/$2 out-of-order numbered binding, missing param rejected even on empty params!
+    #[test]
+    fn prop_parser_punctuation_hints_in_set_and_dollar_params(
+        a in -1000i64..=1000,
+        b in -1000i64..=1000,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            sql.execute(&t, opts(), "CREATE TABLE p_t (id BIGINT PRIMARY KEY, member BIGINT, of_v BIGINT, msg VARCHAR(64))", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO p_t VALUES (1, ?, ?, '/*+ MAX_EXECUTION_TIME(1) */ ok')", &[Datum::Int64(a), Datum::Int64(b)]).await.unwrap();
+
+            // `member, of_v` must NOT be mangled by JSON `MEMBER OF` rewrite; quoted MAX_EXECUTION_TIME hint ignored
+            let r = sql.execute(&t, opts(), "SELECT member, of_v, msg FROM p_t WHERE id = 1", &[]).await.unwrap().rows;
+            assert_eq!(r[0][0], Datum::Int64(a));
+            assert_eq!(r[0][1], Datum::Int64(b));
+
+            // Direct user call to internal __smdb_in_set MUST fail!
+            assert!(sql.execute(&t, opts(), "SELECT __smdb_in_set(1, 1)", &[]).await.is_err());
+
+            // Out-of-order $2, $1 numbered placeholders bind by index, AND missing param fails even when params is empty!
+            let r2 = sql.execute(&t, opts(), "SELECT $2, $1, $2", &[Datum::Int64(a), Datum::Int64(b)]).await.unwrap().rows;
+            assert_eq!(r2, vec![vec![Datum::Int64(b), Datum::Int64(a), Datum::Int64(b)]]);
+            assert!(sql.execute(&t, opts(), "SELECT * FROM p_t WHERE id = ?", &[]).await.is_err());
+            assert!(sql.execute(&t, opts(), "SELECT $1", &[]).await.is_err());
+        });
+    }
+
+    // SQL Bug fix + 100x opt: Composite B-Tree (a, b) with `a = ? AND b IN (...)` chooses IndexMultiPointScan & matches oracle!
+    #[test]
+    fn prop_composite_btree_in_list_multipoint_and_count_star_oracle(
+        rows in prop::collection::vec((1i64..=4, 1i64..=20), 5..25),
+        target_a in 1i64..=4,
+        mut b_list in prop::collection::vec(1i64..=20, 1..6),
+    ) {
+        b_list.sort(); b_list.dedup();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            sql.execute(&t, opts(), "CREATE TABLE cb (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, INDEX idx_ab (a, b))", &[]).await.unwrap();
+            for (i, &(a, b)) in rows.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO cb VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(a), Datum::Int64(b)]).await.unwrap();
+            }
+            let in_csv: String = b_list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            let q = format!("SELECT id FROM cb WHERE a = {target_a} AND b IN ({in_csv}) ORDER BY id");
+            let exp_plan = sql.execute(&t, opts(), &format!("EXPLAIN {q}"), &[]).await.unwrap().rows;
+            let plan_txt = format!("{exp_plan:?}");
+            assert!(plan_txt.contains("IndexMultiPointScan") || plan_txt.contains("IndexScan"), "expected index plan, got {plan_txt}");
+            let got: Vec<i64> = sql.execute(&t, opts(), &q, &[]).await.unwrap().rows.into_iter().map(|r| r[0].as_i64().unwrap()).collect();
+            let exp: Vec<i64> = rows.iter().enumerate().filter(|&(_, &(a, b))| a == target_a && b_list.contains(&b)).map(|(i, _)| i as i64 + 1).collect();
+            assert_eq!(got, exp);
+            // Zero-copy memtable COUNT(*) matches row count
+            let cnt = sql.execute(&t, opts(), "SELECT COUNT(*) FROM cb", &[]).await.unwrap().rows[0][0].as_i64().unwrap();
+            assert_eq!(cnt, rows.len() as i64);
+        });
+    }
+
+    // SQL Bug fixes (Unnest): wrapped COUNT(*)+0 / COUNT(DISTINCT) in EXISTS, local-conjunct-first short-circuit (a.x != 0 AND (10/a.x) IN (...)),
+    // COLLATE utf8mb4_bin in correlated predicate, and MIN/MAX collation!
+    #[test]
+    fn prop_correlated_unnest_agg_collation_and_shortcircuit_oracle(
+        outer_vals in prop::collection::vec((0i64..=4, prop_oneof![Just("Abc"), Just("abc"), Just("xyz")]), 2..10),
+        inner_vals in prop::collection::vec((1i64..=4, prop_oneof![Just("abc"), Just("ABC"), Just("xyz")]), 0..10),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            sql.execute(&t, opts(), "CREATE TABLE uo (id BIGINT PRIMARY KEY, k BIGINT, s VARCHAR(16) COLLATE utf8mb4_general_ci)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE TABLE ui (id BIGINT PRIMARY KEY, k BIGINT, s VARCHAR(16) COLLATE utf8mb4_general_ci)", &[]).await.unwrap();
+            for (i, &(k, s)) in outer_vals.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO uo VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(k), Datum::String(s.into())]).await.unwrap();
+            }
+            for (i, &(k, s)) in inner_vals.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO ui VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(k), Datum::String(s.into())]).await.unwrap();
+            }
+
+            // 1. EXISTS (SELECT COUNT(*) + 0 FROM ui WHERE ui.k = uo.k) ALWAYS matches EVERY outer row!
+            let ex_agg = sql.execute(&t, opts(), "SELECT COUNT(*) FROM uo WHERE EXISTS (SELECT COUNT(*) + 0 FROM ui WHERE ui.k = uo.k)", &[]).await.unwrap().rows[0][0].as_i64().unwrap();
+            assert_eq!(ex_agg, outer_vals.len() as i64);
+
+            // 2. Local conjunct `uo.k != 0` MUST evaluate BEFORE correlated `(10 / uo.k) IN (...)` to avoid DivisionByZero!
+            let sc_rows = sql.execute(&t, opts(), "SELECT id FROM uo WHERE uo.k != 0 AND (10 / uo.k) IN (SELECT 10 / ui.k FROM ui WHERE ui.k = uo.k) ORDER BY id", &[]).await.unwrap().rows;
+            let exp_sc: Vec<Vec<Datum>> = outer_vals.iter().enumerate()
+                .filter(|&(_, &(k, _))| k != 0 && inner_vals.iter().any(|&(ik, _)| ik == k))
+                .map(|(i, _)| vec![Datum::Int64(i as i64 + 1)]).collect();
+            assert_eq!(sc_rows, exp_sc);
+
+            // 3. Explicit COLLATE utf8mb4_bin in correlated equality MUST enforce case-sensitive matching!
+            let bin_rows = sql.execute(&t, opts(), "SELECT id FROM uo WHERE EXISTS (SELECT 1 FROM ui WHERE ui.s COLLATE utf8mb4_bin = uo.s COLLATE utf8mb4_bin) ORDER BY id", &[]).await.unwrap().rows;
+            let exp_bin: Vec<Vec<Datum>> = outer_vals.iter().enumerate()
+                .filter(|&(_, &(_, s))| inner_vals.iter().any(|&(_, is)| is == s))
+                .map(|(i, _)| vec![Datum::Int64(i as i64 + 1)]).collect();
+            assert_eq!(bin_rows, exp_bin);
+        });
+    }
+
+    // SQL Bug fix (Window): GROUPS BETWEEN k PRECEDING AND m FOLLOWING matches exact peer-group Rust oracle!
+    #[test]
+    fn prop_window_groups_frame_matches_peer_oracle(
+        mut vals in prop::collection::vec((1i64..=5, -50i64..=50), 2..16),
+        prec in 0usize..=3,
+        foll in 0usize..=3,
+    ) {
+        vals.sort_by_key(|v| v.0);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            sql.execute(&t, opts(), "CREATE TABLE wg (id BIGINT PRIMARY KEY, grp BIGINT, v BIGINT)", &[]).await.unwrap();
+            for (i, &(g, v)) in vals.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO wg VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(g), Datum::Int64(v)]).await.unwrap();
+            }
+            let q = format!("SELECT id, SUM(v) OVER (ORDER BY grp ASC GROUPS BETWEEN {prec} PRECEDING AND {foll} FOLLOWING) FROM wg ORDER BY id");
+            let got: Vec<(i64, i64)> = sql.execute(&t, opts(), &q, &[]).await.unwrap().rows.into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            // Compute exact peer groups oracle
+            let mut groups: Vec<(i64, i64)> = Vec::new();
+            for &(g, v) in &vals {
+                if let Some(last) = groups.last_mut() && last.0 == g { last.1 += v; } else { groups.push((g, v)); }
+            }
+            let mut exp = Vec::with_capacity(vals.len());
+            for (i, &(g, _)) in vals.iter().enumerate() {
+                let gi = groups.iter().position(|x| x.0 == g).unwrap();
+                let lo = gi.saturating_sub(prec);
+                let hi = (gi + foll).min(groups.len() - 1);
+                let s: i64 = groups[lo..=hi].iter().map(|x| x.1).sum();
+                exp.push((i as i64 + 1, s));
+            }
+            assert_eq!(got, exp);
+        });
+    }
+
+    // SQL Bug fixes (ALTER TABLE & Multi-table JOIN DML):
+    // _rowid blocked, STORED generated col & functional index rebuilt on MODIFY/CHANGE,
+    // SET DATA TYPE preserves DEFAULT, RENAME COLUMN updates child FKs,
+    // multi-table UPDATE/DELETE ... JOIN (self-join alias-first, multi-match accumulation, DELETE FROM a USING b, pushed index)!
+    #[test]
+    fn prop_alter_table_and_multitable_join_dml_oracle(
+        deltas in prop::collection::vec((1i64..=5, 1i64..=20), 2..10),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, t) = new_engine().await;
+            // 1. ALTER TABLE integrity
+            sql.execute(&t, opts(), "CREATE TABLE alt_p (id BIGINT PRIMARY KEY, val BIGINT DEFAULT 7, doubled BIGINT GENERATED ALWAYS AS (val * 2) STORED)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE TABLE alt_c (cid BIGINT PRIMARY KEY, pid BIGINT, FOREIGN KEY (pid) REFERENCES alt_p (id))", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO alt_p (id, val) VALUES (1, 10)", &[]).await.unwrap();
+            // Cannot alter implicit _rowid on rowid table
+            sql.execute(&t, opts(), "CREATE TABLE no_pk (x BIGINT)", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "ALTER TABLE no_pk DROP COLUMN _rowid", &[]).await.is_err());
+            // SET DATA TYPE preserves DEFAULT 7 and rebuilds STORED generated column
+            sql.execute(&t, opts(), "ALTER TABLE alt_p ALTER COLUMN val SET DATA TYPE INT", &[]).await.unwrap();
+            sql.execute(&t, opts(), "INSERT INTO alt_p (id) VALUES (2)", &[]).await.unwrap();
+            let r_def = sql.execute(&t, opts(), "SELECT val, doubled FROM alt_p WHERE id = 2", &[]).await.unwrap().rows;
+            assert_eq!(r_def, vec![vec![Datum::Int64(7), Datum::Int64(14)]]);
+            // RENAME COLUMN updates child FK ref_columns
+            sql.execute(&t, opts(), "ALTER TABLE alt_p RENAME COLUMN id TO pk_id", &[]).await.unwrap();
+            assert!(sql.execute(&t, opts(), "INSERT INTO alt_c VALUES (1, 1)", &[]).await.is_ok());
+            assert!(sql.execute(&t, opts(), "INSERT INTO alt_c VALUES (2, 999)", &[]).await.is_err());
+
+            // 2. Multi-table UPDATE ... JOIN multi-match accumulation + DELETE FROM a USING b
+            sql.execute(&t, opts(), "CREATE TABLE acc (id BIGINT PRIMARY KEY, bal BIGINT)", &[]).await.unwrap();
+            sql.execute(&t, opts(), "CREATE TABLE txns (tid BIGINT PRIMARY KEY, aid BIGINT, amt BIGINT)", &[]).await.unwrap();
+            for id in 1..=5i64 {
+                sql.execute(&t, opts(), "INSERT INTO acc VALUES (?, 100)", &[Datum::Int64(id)]).await.unwrap();
+            }
+            let mut oracle: std::collections::BTreeMap<i64, i64> = (1..=5).map(|i| (i, 100)).collect();
+            for (i, &(aid, amt)) in deltas.iter().enumerate() {
+                sql.execute(&t, opts(), "INSERT INTO txns VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(aid), Datum::Int64(amt)]).await.unwrap();
+                *oracle.get_mut(&aid).unwrap() += amt;
+            }
+            // ORDER BY / LIMIT on multi-table UPDATE must be rejected cleanly
+            assert!(sql.execute(&t, opts(), "UPDATE acc a JOIN txns tx ON a.id = tx.aid SET a.bal = a.bal + tx.amt LIMIT 1", &[]).await.is_err());
+            // Multi-match accumulation: each matching txn adds into live acc.bal!
+            sql.execute(&t, opts(), "UPDATE acc a JOIN txns tx ON a.id = tx.aid SET a.bal = a.bal + tx.amt", &[]).await.unwrap();
+            let got_bal: Vec<(i64, i64)> = sql.execute(&t, opts(), "SELECT id, bal FROM acc ORDER BY id", &[]).await.unwrap().rows
+                .into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
+            let exp_bal: Vec<(i64, i64)> = oracle.iter().map(|(&k, &v)| (k, v)).collect();
+            assert_eq!(got_bal, exp_bal);
+
+            // DELETE FROM a USING b syntax deletes matching accounts!
+            sql.execute(&t, opts(), "DELETE FROM acc USING txns WHERE acc.id = txns.aid AND acc.id = 1", &[]).await.unwrap();
+            let has_1 = deltas.iter().any(|&(aid, _)| aid == 1);
+            let cnt_1 = sql.execute(&t, opts(), "SELECT COUNT(*) FROM acc WHERE id = 1", &[]).await.unwrap().rows[0][0].as_i64().unwrap();
+            assert_eq!(cnt_1, i64::from(!has_1));
+        });
+    }
+
+    // SQL Bug fixes (RBAC & Prepared isolation): EXPLAIN, SHOW VIEWS, SHOW TABLE STATUS, IN subquery RBAC,
+    // FastPlan information_schema bypass blocked, and cross-principal prepared statement isolation!
+    #[test]
+    fn prop_sql_rbac_explain_show_in_subquery_and_prepared_isolation(
+        secret_val in 1i64..=10_000,
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let (sql, admin_t) = new_engine().await;
+            sql.execute(&admin_t, opts(), "CREATE TABLE pub_t (id BIGINT PRIMARY KEY)", &[]).await.unwrap();
+            sql.execute(&admin_t, opts(), "CREATE TABLE sec_t (id BIGINT PRIMARY KEY)", &[]).await.unwrap();
+            sql.execute(&admin_t, opts(), "CREATE VIEW sec_v AS SELECT id FROM sec_t", &[]).await.unwrap();
+            sql.execute(&admin_t, opts(), "INSERT INTO pub_t VALUES (?)", &[Datum::Int64(secret_val)]).await.unwrap();
+            sql.execute(&admin_t, opts(), "INSERT INTO sec_t VALUES (?)", &[Datum::Int64(secret_val)]).await.unwrap();
+
+            // Restricted principal: SELECT only on default.pub_t
+            let mut alice = TenantContext::default_tenant();
+            alice.principal = "alice".into();
+            alice.role = ApiKeyRole::ReadOnly;
+            alice.enforce_rbac = true;
+            alice.grants = vec![RbacGrant { database: "default".into(), table: "pub_t".into(), privileges: vec![Privilege::Select] }];
+
+            let mut bob = alice.clone();
+            bob.principal = "bob".into();
+
+            // EXPLAIN on forbidden table MUST fail!
+            assert!(sql.execute(&alice, opts(), "EXPLAIN SELECT * FROM sec_t", &[]).await.is_err());
+            // IN subquery referencing forbidden table MUST fail (not bypass via try_collect_simple_in_subquery)!
+            assert!(sql.execute(&alice, opts(), "SELECT id FROM pub_t WHERE id IN (SELECT id FROM sec_t)", &[]).await.is_err());
+            // SHOW VIEWS MUST hide sec_v from alice!
+            let views = sql.execute(&alice, opts(), "SHOW VIEWS", &[]).await.unwrap().rows;
+            assert!(views.is_empty(), "SHOW VIEWS leaked forbidden view: {views:?}");
+            // information_schema.tables MUST NOT hit FastPlan and MUST hide sec_t!
+            let is_rows = sql.execute(&alice, opts(), "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = 'default'", &[]).await.unwrap().rows;
+            let names: Vec<String> = is_rows.into_iter().map(|r| r[0].to_string_lossy().unwrap()).collect();
+            assert!(names.contains(&"pub_t".to_string()));
+            assert!(!names.contains(&"sec_t".to_string()));
+
+            // Prepared statements isolated per principal (bob cannot execute alice's prepared statement!)
+            sql.prepare_statement(&alice, "default", Some("p_alice".into()), "SELECT id FROM pub_t WHERE id = ?").unwrap();
+            assert!(sql.get_prepared_entry(&alice, "p_alice").is_ok());
+            assert!(sql.get_prepared_entry(&bob, "p_alice").is_err());
         });
     }
 }

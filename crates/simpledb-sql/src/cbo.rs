@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use dashmap::{DashMap, DashSet};
-use simpledb_catalog::{CatalogManager, ColumnStats, HistBucket, IndexDef, IndexKind, IndexState, TableSchema, TableStats};
+use simpledb_catalog::{CatalogManager, ColumnStats, HistBucket, IndexDef, IndexKind, IndexState, TableSchema, TableStats, TenantRegistry};
 use simpledb_common::codec::{decode_row_cells_bytes, encode_table_row_prefix, prefix_end};
-use simpledb_common::{Datum, DbResult, Lsn, Row, TableId, TenantId, now_unix_secs, splitmix64};
+use simpledb_common::{Datum, DbResult, Lsn, Row, TableId, TenantId, TenantStatus, now_unix_secs, splitmix64};
 use simpledb_storage::{StorageEngine, TenantScopedStorage};
+use simpledb_txn::TxnManager;
 use sqlparser::ast::{BinaryOperator, Expr};
 use crate::expr::normalize_datum_for_collation;
 use crate::planner::{
@@ -44,12 +45,26 @@ pub enum PhysicalJoinKind {
 
 #[derive(Default)]
 pub struct AutoAnalyzeTracker {
-    mutations: DashMap<(TenantId, String, TableId), AtomicU64>,
+    mutations: DashMap<(TenantId, String, TableId), (AtomicU64, AtomicU64)>,
     in_flight: DashSet<(TenantId, String, TableId)>,
+    txn_mgr: Option<Weak<TxnManager>>,
+    tenants: Option<Weak<TenantRegistry>>,
 }
 
 impl AutoAnalyzeTracker {
     pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    pub fn new_with_gates(txn_mgr: &Arc<TxnManager>, tenants: &Arc<TenantRegistry>) -> Arc<Self> {
+        Arc::new(Self {
+            mutations: DashMap::new(),
+            in_flight: DashSet::new(),
+            txn_mgr: Some(Arc::downgrade(txn_mgr)),
+            tenants: Some(Arc::downgrade(tenants)),
+        })
+    }
+    pub fn remove_tenant(&self, tid: TenantId) {
+        self.mutations.retain(|(t, _, _), _| *t != tid);
+        self.in_flight.retain(|(t, _, _)| *t != tid);
+    }
 
     pub fn record_write_and_maybe_spawn(
         self: &Arc<Self>,
@@ -61,21 +76,38 @@ impl AutoAnalyzeTracker {
         rows_delta: u64,
     ) {
         if engine.is_read_only() || rows_delta == 0 { return; }
-        let key = (tid, database.to_ascii_lowercase(), schema.table_id);
-        let prev = self.mutations
+        let db_lower = database.to_ascii_lowercase();
+        let key = (tid, db_lower.clone(), schema.table_id);
+        let entry = self.mutations
             .entry(key.clone())
-            .or_insert_with(|| AtomicU64::new(0))
-            .fetch_add(rows_delta, AtomicOrdering::Relaxed);
-        let total = prev.saturating_add(rows_delta);
-        if total < 64 { return; }
+            .or_insert_with(|| (AtomicU64::new(0), AtomicU64::new(256)));
+        let total = entry.0.fetch_add(rows_delta, AtomicOrdering::Relaxed).saturating_add(rows_delta);
+        let thresh = entry.1.load(AtomicOrdering::Relaxed).max(256);
+        if total < thresh { return; }
         if !self.in_flight.insert(key.clone()) { return; }
-        if let Some(c) = self.mutations.get(&key) {
-            c.store(0, AtomicOrdering::Relaxed);
-        }
+        entry.0.store(0, AtomicOrdering::Relaxed);
+        drop(entry);
         let tracker = self.clone();
         tokio::spawn(async move {
-            let lsn = engine.visible_lsn();
-            let _ = analyze_table_storage(&engine, &catalog, tid, &schema, lsn).await;
+            let _wgate = match tracker.txn_mgr.as_ref().and_then(Weak::upgrade) {
+                Some(tm) => Some(tm.acquire_tenant_write_gate(tid).await),
+                None => None,
+            };
+            let tenant_active = match tracker.tenants.as_ref().and_then(Weak::upgrade) {
+                Some(tr) => tr.list_tenants().await.ok().is_none_or(|ms| ms.iter().find(|m| m.tenant_id == tid).is_none_or(|m| m.status == TenantStatus::Active)),
+                None => true,
+            };
+            if tenant_active {
+                let lsn = engine.visible_lsn();
+                let still_same = catalog.get_table_arc(tid, &db_lower, &schema.name, None).await.ok().flatten()
+                    .is_some_and(|cur| cur.table_id == schema.table_id);
+                if still_same
+                    && let Ok(st) = analyze_table_storage(&engine, &catalog, tid, &schema, lsn).await
+                    && let Some(e) = tracker.mutations.get(&key)
+                {
+                    e.1.store((st.row_count / 5).max(256), AtomicOrdering::Relaxed);
+                }
+            }
             tracker.in_flight.remove(&key);
         });
     }
@@ -91,34 +123,53 @@ pub async fn analyze_table_storage(
     let scoped = TenantScopedStorage::new(engine.clone(), tid);
     let pfx = encode_table_row_prefix(tid, schema.table_id);
     let end = prefix_end(&pfx).unwrap();
-    let entries = scoped.scan(&pfx, &end, snapshot_lsn).await?;
-    let total_rows = entries.len() as u64;
-
-    // Reservoir sample up to MAX_STATS_SAMPLE_ROWS deterministically
-    let mut sample: Vec<Row> = Vec::with_capacity(entries.len().min(MAX_STATS_SAMPLE_ROWS));
+    let decode_inline = |raw: &bytes::Bytes| -> DbResult<Row> {
+        let cells = decode_row_cells_bytes(raw)?;
+        let mut row = vec![Datum::Null; schema.columns.len()];
+        for (i, cell) in cells.into_iter().enumerate().take(schema.columns.len()) {
+            if let simpledb_common::codec::StoredCell::Inline(d) = cell { row[i] = d; }
+        }
+        Ok(row)
+    };
+    let mut sample: Vec<Row> = Vec::with_capacity(MAX_STATS_SAMPLE_ROWS.min(256));
     let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (schema.table_id as u64) ^ snapshot_lsn;
-    for (idx, (_k, v)) in entries.into_iter().enumerate() {
-        let decode_inline = |raw: &bytes::Bytes| -> DbResult<Row> {
-            let cells = decode_row_cells_bytes(raw)?;
-            let mut row = vec![Datum::Null; schema.columns.len()];
-            for (i, cell) in cells.into_iter().enumerate().take(schema.columns.len()) {
-                if let simpledb_common::codec::StoredCell::Inline(d) = cell {
-                    row[i] = d;
-                }
-            }
-            Ok(row)
-        };
+    let mut total_rows = 0u64;
+    const MAX_SCAN_ROWS: u64 = 131_072;
+    let mut feed = |v: &bytes::Bytes| -> DbResult<bool> {
+        let idx = total_rows as usize;
+        total_rows += 1;
         if idx < MAX_STATS_SAMPLE_ROWS {
-            sample.push(decode_inline(&v)?);
+            sample.push(decode_inline(v)?);
         } else {
             let r = (splitmix64(&mut rng_state) as usize) % (idx + 1);
-            if r < MAX_STATS_SAMPLE_ROWS {
-                sample[r] = decode_inline(&v)?;
+            if r < MAX_STATS_SAMPLE_ROWS { sample[r] = decode_inline(v)?; }
+        }
+        Ok(total_rows < MAX_SCAN_ROWS)
+    };
+    let mut capped = false;
+    if let Some(res) = scoped.try_visit_memtable_puts(&pfx, &end, snapshot_lsn, &mut |_k, v| feed(v)) {
+        res?;
+    } else {
+        const PAGE: usize = 1024;
+        let mut cursor = pfx.clone();
+        loop {
+            let page = scoped.scan_limit(&cursor, &end, snapshot_lsn, PAGE).await?;
+            if page.is_empty() { break; }
+            let is_last = page.len() < PAGE;
+            let last_key = page.last().unwrap().0.clone();
+            for (_k, v) in page {
+                if !feed(&v)? { capped = true; break; }
             }
+            if is_last || capped { break; }
+            let mut next = bytes::BytesMut::with_capacity(last_key.len() + 1);
+            next.extend_from_slice(&last_key);
+            next.extend_from_slice(&[0]);
+            cursor = next.freeze();
         }
     }
-
-    let stats = build_table_stats_from_sample(schema, total_rows, snapshot_lsn, &sample);
+    if total_rows >= MAX_SCAN_ROWS { capped = true; }
+    let est_total = if capped { total_rows.max(scoped.approx_range_entries(&pfx, &end)) } else { total_rows };
+    let stats = build_table_stats_from_sample(schema, est_total, snapshot_lsn, &sample);
     catalog.save_table_stats(tid, stats).await
 }
 
@@ -378,22 +429,13 @@ pub fn estimate_filter_selectivity(
     }
     for c in &conjuncts {
         match c {
-            Expr::IsNull(inner) => {
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
                 if let Some(col) = schema.columns.iter().find(|col| is_col_ref_for(inner, eff_rel, &col.name)) {
                     matched_any_col = true;
                     let nf = stats
                         .and_then(|st| st.columns.get(&col.name.to_ascii_lowercase()).map(|cs| cs.null_count as f64 / st.sample_rows.max(1) as f64))
                         .unwrap_or(0.05);
-                    total_sel *= nf.clamp(0.001, 1.0);
-                }
-            }
-            Expr::IsNotNull(inner) => {
-                if let Some(col) = schema.columns.iter().find(|col| is_col_ref_for(inner, eff_rel, &col.name)) {
-                    matched_any_col = true;
-                    let nf = stats
-                        .and_then(|st| st.columns.get(&col.name.to_ascii_lowercase()).map(|cs| cs.null_count as f64 / st.sample_rows.max(1) as f64))
-                        .unwrap_or(0.05);
-                    total_sel *= (1.0 - nf).clamp(0.01, 1.0);
+                    total_sel *= if matches!(c, Expr::IsNull(_)) { nf.clamp(0.001, 1.0) } else { (1.0 - nf).clamp(0.01, 1.0) };
                 }
             }
             Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
@@ -418,6 +460,18 @@ pub fn choose_access_path_cbo(
     stats: Option<&TableStats>,
     approx_base_rows: u64,
     is_covering: impl Fn(&IndexDef) -> bool,
+) -> CboAccessChoice {
+    choose_access_path_cbo_inner(schema, eff_rel, filter, stats, approx_base_rows, false, &is_covering)
+}
+
+pub(crate) fn choose_access_path_cbo_inner(
+    schema: &TableSchema,
+    eff_rel: Option<&str>,
+    filter: Option<&Expr>,
+    stats: Option<&TableStats>,
+    approx_base_rows: u64,
+    prefer_any_index: bool,
+    is_covering: &dyn Fn(&IndexDef) -> bool,
 ) -> CboAccessChoice {
     let base_rows = stats.map_or(approx_base_rows.max(1), |s| s.row_count.max(1));
     let used_stats = stats.is_some();
@@ -448,13 +502,14 @@ pub fn choose_access_path_cbo(
         }
     }
 
-    // Start baseline with TableScan
+    // Start baseline with TableScan (or +INF in heuristic prefer-index mode)
     let filter_sel = estimate_filter_selectivity(schema, stats, eff_rel, where_expr);
     let table_out_est = ((base_rows as f64) * filter_sel).round().max(1.0) as u64;
+    let table_scan_cost = base_rows as f64 * COST_SEQ_ROW;
     let mut best = CboAccessChoice {
         path: AccessPath::TableScan,
         est_rows: table_out_est,
-        est_cost: base_rows as f64 * COST_SEQ_ROW,
+        est_cost: if prefer_any_index { f64::INFINITY } else { table_scan_cost },
         used_stats,
     };
 
@@ -499,20 +554,19 @@ pub fn choose_access_path_cbo(
                     };
                     let cost = COST_INDEX_SEEK + scan_rows * row_cost;
                     consider(AccessPath::IndexScan { index: idx.clone(), eq_prefix, low, high }, scan_rows.round() as u64, cost);
-                } else if let Some((pinned_len, tuples)) = match_col_sequence_in_list(schema, eff_rel, &idx.columns, &conjuncts)
+                }
+                if let Some((pinned_len, tuples)) = match_col_sequence_in_list(schema, eff_rel, &idx.columns, &conjuncts)
                     && unique_btree_null_complete(schema, idx, pinned_len)
                 {
-                    let per_key_rows = if idx.is_unique && pinned_len == idx.columns.len() {
-                        1.0
-                    } else if let Some(st) = stats
-                        && let Some(first_col) = idx.columns.first()
-                        && let Some(cs) = st.columns.get(&first_col.to_ascii_lowercase())
-                    {
-                        (st.row_count as f64 / cs.ndv.max(1) as f64).max(1.0)
+                    let scan_rows = if idx.is_unique && pinned_len == idx.columns.len() {
+                        tuples.len().max(1) as f64
                     } else {
-                        (base_rows as f64 * 0.05).max(1.0)
+                        let est: f64 = tuples.iter().map(|t| {
+                            let sel = estimate_seq_selectivity(schema, stats, &idx.columns, t, &RangeBound::Unbounded, &RangeBound::Unbounded, false);
+                            ((base_rows as f64) * sel).max(1.0)
+                        }).sum();
+                        est.min(base_rows as f64).max(1.0)
                     };
-                    let scan_rows = (tuples.len() as f64 * per_key_rows).min(base_rows as f64).max(1.0);
                     let cost = (tuples.len().max(1) as f64) * COST_INDEX_SEEK + scan_rows * row_cost;
                     consider(AccessPath::IndexMultiPointScan { index: idx.clone(), prefix_list: tuples }, scan_rows.round() as u64, cost);
                 }
@@ -549,14 +603,14 @@ pub fn choose_access_path_cbo(
         }
     }
 
-    // If no stats exist and an index matched with equality, keep parity with heuristic preference for small tables
-    if !used_stats && matches!(best.path, AccessPath::TableScan) && base_rows <= 64 {
-        let heur = crate::planner::choose_access_path_for(schema, eff_rel, filter);
+    // If no stats exist and an index matched on a small un-analyzed table, keep heuristic preference
+    if !prefer_any_index && !used_stats && matches!(best.path, AccessPath::TableScan) && base_rows <= 64 {
+        let heur = choose_access_path_cbo_inner(schema, eff_rel, filter, None, 10_000, true, is_covering).path;
         if !matches!(heur, AccessPath::TableScan) {
-            return CboAccessChoice { path: heur, est_rows: table_out_est, est_cost: best.est_cost, used_stats: false };
+            return CboAccessChoice { path: heur, est_rows: table_out_est, est_cost: table_scan_cost, used_stats: false };
         }
     }
-
+    if matches!(best.path, AccessPath::TableScan) { best.est_cost = table_scan_cost; }
     best
 }
 

@@ -1,7 +1,9 @@
-use sqlparser::ast::{LockType, Statement};
+use std::ops::ControlFlow;
+use sqlparser::ast::{Expr, LockType, Statement, Value, visit_expressions, visit_expressions_mut};
 use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use simpledb_common::{DbError, DbResult};
+use crate::expr::object_name_last;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatementKind { ReadOnly, Write, Ddl, TxBegin { read_only: bool }, TxCommit, TxRollback, UseDatabase, Prepared }
@@ -19,8 +21,9 @@ pub enum ExtendedCommand {
 struct SqlWords<'a> { sql: &'a str, bytes: &'a [u8], pos: usize }
 impl<'a> SqlWords<'a> {
     fn new(sql: &'a str) -> Self { Self { sql, bytes: sql.as_bytes(), pos: 0 } }
-    fn next_word(&mut self) -> Option<(usize, usize, &'a str)> {
+    fn next_word(&mut self) -> Option<(usize, usize, &'a str, bool, bool)> {
         let b = self.bytes;
+        let (mut gap_had_punct, mut after_dot) = (false, false);
         while self.pos < b.len() {
             match b[self.pos] {
                 c if c.is_ascii_whitespace() => self.pos += 1,
@@ -39,6 +42,7 @@ impl<'a> SqlWords<'a> {
                 }
                 b'*' if self.pos + 1 < b.len() && b[self.pos + 1] == b'/' => self.pos += 2,
                 q @ (b'\'' | b'"' | b'`') => {
+                    gap_had_punct = true; after_dot = false;
                     self.pos += 1;
                     while self.pos < b.len() {
                         if b[self.pos] == b'\\' && q != b'`' {
@@ -57,9 +61,10 @@ impl<'a> SqlWords<'a> {
                 c if c.is_ascii_alphanumeric() || c == b'_' => {
                     let s = self.pos;
                     while self.pos < b.len() && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'_') { self.pos += 1; }
-                    return Some((s, self.pos, std::str::from_utf8(&b[s..self.pos]).unwrap_or("")));
+                    return Some((s, self.pos, std::str::from_utf8(&b[s..self.pos]).unwrap_or(""), gap_had_punct, after_dot));
                 }
-                _ => self.pos += self.sql[self.pos..].chars().next().map_or(1, char::len_utf8),
+                b'.' => { gap_had_punct = true; after_dot = true; self.pos += 1; }
+                _ => { gap_had_punct = true; after_dot = false; self.pos += self.sql[self.pos..].chars().next().map_or(1, char::len_utf8); }
             }
         }
         None
@@ -68,12 +73,14 @@ impl<'a> SqlWords<'a> {
 
 fn find_keyword_seq_span(sql: &str, seq: &[&str]) -> Option<(usize, usize)> {
     let (mut w, mut m, mut start) = (SqlWords::new(sql), 0usize, 0usize);
-    while let Some((s, e, tok)) = w.next_word() {
+    while let Some((s, e, tok, gap_had_punct, after_dot)) = w.next_word() {
+        if m > 0 && gap_had_punct { m = 0; }
+        if m == 0 && after_dot { continue; }
         if tok.eq_ignore_ascii_case(seq[m]) {
             if m == 0 { start = s; }
             m += 1;
             if m == seq.len() { return Some((start, e)); }
-        } else if tok.eq_ignore_ascii_case(seq[0]) { start = s; m = 1; } else { m = 0; }
+        } else if !after_dot && tok.eq_ignore_ascii_case(seq[0]) { start = s; m = 1; } else { m = 0; }
     }
     None
 }
@@ -82,32 +89,43 @@ fn has_kw(sql: &str, seq: &[&str]) -> bool { find_keyword_seq_span(sql, seq).is_
 fn extract_max_execution_time_hint(sql: &str) -> Option<u64> {
     let b = sql.as_bytes();
     let mut i = 0;
-    while i + 3 < b.len() {
-        if b[i] == b'/' && b[i + 1] == b'*' && b[i + 2] == b'+' {
-            let start = i + 3;
-            let mut end = start;
-            while end + 1 < b.len() && !(b[end] == b'*' && b[end + 1] == b'/') { end += 1; }
-            let hint = &sql[start..end];
-            let up = hint.to_ascii_uppercase();
-            if let Some(pos) = up.find("MAX_EXECUTION_TIME") {
-                let after = hint[pos + "MAX_EXECUTION_TIME".len()..].trim_start();
-                if let Some(rest) = after.strip_prefix('(')
-                    && let Some(close) = rest.find(')')
-                    && let Ok(ms) = rest[..close].trim().parse::<u64>()
-                {
-                    return Some(ms);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' && q != b'`' { i = (i + 2).min(b.len()); continue; }
+                    if b[i] == q { i += 1; if i < b.len() && b[i] == q { i += 1; continue; } break; }
+                    i += 1;
                 }
             }
-            i = (end + 2).min(b.len());
-        } else {
-            i += 1;
+            b'#' => { i += 1; while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => { i += 2; while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'/' if i + 2 < b.len() && b[i + 1] == b'*' && b[i + 2] == b'+' => {
+                let start = i + 3;
+                let mut end = start;
+                while end + 1 < b.len() && !(b[end] == b'*' && b[end + 1] == b'/') { end += 1; }
+                let hint = &sql[start..end];
+                let up = hint.to_ascii_uppercase();
+                if let Some(pos) = up.find("MAX_EXECUTION_TIME") {
+                    let after = hint[pos + "MAX_EXECUTION_TIME".len()..].trim_start();
+                    if let Some(rest) = after.strip_prefix('(')
+                        && let Some(close) = rest.find(')')
+                        && let Ok(ms) = rest[..close].trim().parse::<u64>()
+                    {
+                        return Some(ms);
+                    }
+                }
+                i = (end + 2).min(b.len());
+            }
+            _ => i += 1,
         }
     }
     None
 }
 
 pub fn classify_sql(sql: &str) -> StatementKind {
-    let Some((_, _, first)) = SqlWords::new(sql).next_word() else { return StatementKind::ReadOnly; };
+    let Some((_, _, first, _, _)) = SqlWords::new(sql).next_word() else { return StatementKind::ReadOnly; };
     if first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH") {
         let dml_cte = first.eq_ignore_ascii_case("WITH") && ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|k| has_kw(sql, &[k]));
         if dml_cte || has_kw(sql, &["FOR", "UPDATE"]) || has_kw(sql, &["FOR", "SHARE"]) || has_kw(sql, &["LOCK", "IN", "SHARE", "MODE"]) || has_kw(sql, &["LAST_INSERT_ID"]) { StatementKind::Write } else { StatementKind::ReadOnly }
@@ -154,7 +172,30 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> {
         return Ok(ParsedSql { statements: Vec::new(), inverted_index_hint: false, max_execution_time_ms, extended: Some(ext) });
     }
     let (rewritten, inverted_index_hint) = preprocess_extended_mysql(sql)?;
-    Ok(ParsedSql { statements: parse_sql(&rewritten)?, inverted_index_hint, max_execution_time_ms, extended: None })
+    let mut statements = parse_sql(&rewritten)?;
+    for stmt in &mut statements {
+        let _ = visit_expressions_mut(stmt, |e| {
+            if let Expr::Identifier(id) = e
+                && id.quote_style.is_none()
+                && let Some(num) = id.value.strip_prefix('$')
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                *e = Expr::Value(Value::Placeholder(id.value.clone()).into());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        if visit_expressions(stmt, |e| {
+            if let Expr::Function(f) = e && object_name_last(&f.name).eq_ignore_ascii_case("__smdb_in_set") {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }).is_break() {
+            return Err(DbError::Forbidden("internal function '__smdb_in_set' cannot be invoked directly".into()));
+        }
+    }
+    Ok(ParsedSql { statements, inverted_index_hint, max_execution_time_ms, extended: None })
 }
 
 pub fn parse_sql(sql: &str) -> DbResult<Vec<Statement>> {
@@ -270,29 +311,24 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> {
         };
         return Some(ExtendedCommand::ShowIndexes { table: tbl, database: db });
     }
-    // SHOW TABLE STATUS [FROM|IN <db>] [LIKE '<pat>']
+    let parse_from_like = |slice: &[String]| {
+        let (mut db, mut like, mut i) = (None, None, 0);
+        while i < slice.len() {
+            if (slice[i].eq_ignore_ascii_case("FROM") || slice[i].eq_ignore_ascii_case("IN")) && i + 1 < slice.len() {
+                db = Some(unquote_ident(&slice[i + 1])); i += 2;
+            } else if slice[i].eq_ignore_ascii_case("LIKE") && i + 1 < slice.len() {
+                like = unquote_sql_string(&slice[i + 1]); i += 2;
+            } else { i += 1; }
+        }
+        (db, like)
+    };
     if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("TABLE") && toks[2].eq_ignore_ascii_case("STATUS") {
-        let (mut db, mut like, mut i) = (None, None, 3);
-        while i < toks.len() {
-            if (toks[i].eq_ignore_ascii_case("FROM") || toks[i].eq_ignore_ascii_case("IN")) && i + 1 < toks.len() {
-                db = Some(unquote_ident(&toks[i + 1])); i += 2;
-            } else if toks[i].eq_ignore_ascii_case("LIKE") && i + 1 < toks.len() {
-                like = unquote_sql_string(&toks[i + 1]); i += 2;
-            } else { i += 1; }
-        }
-        return Some(ExtendedCommand::ShowTableStatus { database: db, like });
+        let (database, like) = parse_from_like(&toks[3..]);
+        return Some(ExtendedCommand::ShowTableStatus { database, like });
     }
-    // SHOW TRIGGERS [FROM|IN <db>] [LIKE '<pat>']
     if toks.len() >= 2 && toks[1].eq_ignore_ascii_case("TRIGGERS") {
-        let (mut db, mut like, mut i) = (None, None, 2);
-        while i < toks.len() {
-            if (toks[i].eq_ignore_ascii_case("FROM") || toks[i].eq_ignore_ascii_case("IN")) && i + 1 < toks.len() {
-                db = Some(unquote_ident(&toks[i + 1])); i += 2;
-            } else if toks[i].eq_ignore_ascii_case("LIKE") && i + 1 < toks.len() {
-                like = unquote_sql_string(&toks[i + 1]); i += 2;
-            } else { i += 1; }
-        }
-        return Some(ExtendedCommand::ShowTriggers { database: db, like });
+        let (database, like) = parse_from_like(&toks[2..]);
+        return Some(ExtendedCommand::ShowTriggers { database, like });
     }
     None
 }

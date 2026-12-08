@@ -8,7 +8,9 @@ description = "Official async Rust client SDK for SimpleDB (HTTP OLTP + Multi-Te
 [dependencies]
 bytes.workspace = true
 futures.workspace = true
+hex.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simpledb-common.workspace = true

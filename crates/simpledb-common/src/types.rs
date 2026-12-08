@@ -51,9 +51,14 @@ impl RbacGrant {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RbacRole { pub name: String, pub grants: Vec<RbacGrant> }
+pub fn is_rbac_wildcard(pattern: &str) -> bool {
+    let p = pattern.trim();
+    !p.is_empty() && p.bytes().all(|b| b == b'*')
+}
 pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
     let p = pattern.trim();
-    if p.is_empty() || p == "*" { return true; }
+    if p.is_empty() { return false; }
+    if p.bytes().all(|b| b == b'*') { return true; }
     let pl = p.to_ascii_lowercase(); let vl = value.to_ascii_lowercase();
     if !pl.contains('*') { return pl == vl; }
     let parts: Vec<&str> = pl.split('*').collect();
@@ -73,12 +78,13 @@ pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
     }
     true
 }
+pub fn is_builtin_rbac_role(name: &str) -> bool { expand_builtin_rbac_role(name).is_some() }
 pub fn expand_builtin_rbac_role(name: &str) -> Option<Vec<RbacGrant>> {
     match name.trim().to_ascii_lowercase().as_str() {
         "reader" | "read_only" | "readonly" | "viewer" => Some(vec![RbacGrant::read_only()]),
         "writer" | "dml" => Some(vec![RbacGrant { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete] }]),
-        "ddl" | "ddl_admin" => Some(vec![RbacGrant { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Ddl] }]),
-        "read_write" | "readwrite" | "admin" | "owner" | "simpledb_admin" => Some(vec![RbacGrant::all()]),
+        "ddl" | "ddl_admin" | "read_write" | "readwrite" => Some(vec![RbacGrant { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Ddl] }]),
+        "admin" | "owner" | "simpledb_admin" => Some(vec![RbacGrant::all()]),
         _ => None,
     }
 }
@@ -96,11 +102,12 @@ impl Default for TenantQuota {
 pub struct TenantContext {
     pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota,
     pub migrating_read_only: bool, pub principal: String, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>,
+    pub enforce_rbac: bool,
 }
 impl TenantContext {
-    pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new() } }
+    pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new(), enforce_rbac: false } }
     pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only }
-    pub fn has_custom_grants(&self) -> bool { !self.grants.is_empty() || !self.rbac_roles.is_empty() }
+    pub fn has_custom_grants(&self) -> bool { self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty() }
     pub fn check_privilege(&self, database: &str, table: Option<&str>, priv_req: Privilege) -> DbResult<()> {
         if priv_req != Privilege::Select && (self.migrating_read_only || self.role == ApiKeyRole::ReadOnly) {
             return Err(DbError::ReadOnly);
@@ -113,7 +120,7 @@ impl TenantContext {
             if !g.allows(priv_req) { return false; }
             match table {
                 Some(t) => g.matches_table(database, t),
-                None => g.matches_db(database) && (priv_req == Privilege::Select || g.table == "*"),
+                None => g.matches_db(database) && (priv_req == Privilege::Select || is_rbac_wildcard(&g.table)),
             }
         });
         if ok { Ok(()) } else {

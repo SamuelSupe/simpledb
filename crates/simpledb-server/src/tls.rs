@@ -1,4 +1,4 @@
-use std::sync::Arc; use std::time::Duration; use axum::Router; use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::sync::Arc; use std::time::Duration; use axum::Router; use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as HyperAutoBuilder; use hyper_util::service::TowerToHyperService;
 use rustls::server::WebPkiClientVerifier; use rustls::{RootCertStore, ServerConfig}; use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer}; use simpledb_common::config::{ClientTlsConfig, TlsConfig};
@@ -19,7 +19,7 @@ pub fn build_tls_acceptor(cfg: &TlsConfig) -> DbResult<TlsAcceptor> { ensure_cry
         }; scfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()]; Ok(TlsAcceptor::from(Arc::new(scfg))) }
 pub fn build_http_client(client_tls: Option<&ClientTlsConfig>, pool_max_idle: usize, connect_timeout_secs: u64) -> DbResult<reqwest::Client> {
     ensure_crypto_provider();
-    let mut b = reqwest::Client::builder().tcp_nodelay(true).no_gzip().no_zstd().pool_max_idle_per_host(pool_max_idle).connect_timeout(Duration::from_secs(connect_timeout_secs));
+    let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).no_gzip().no_zstd().pool_max_idle_per_host(pool_max_idle).connect_timeout(Duration::from_secs(connect_timeout_secs));
     if let Some(ct) = client_tls { let (ca, id) = ct.load_pem_parts()?;
         if let Some(pem) = ca { b = b.add_root_certificate(reqwest::Certificate::from_pem(&pem).map_err(|e| DbError::Internal(format!("parse client CA: {e}")))?); }
         if let Some((mut cert, key)) = id { cert.push(b'\n'); cert.extend_from_slice(&key);
@@ -29,13 +29,28 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) { while !*rx.borrow() { i
 pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, mut shutdown_rx: watch::Receiver<bool>) {
     let Some(acceptor) = tls else {
         let _ = axum::serve(listener, router).with_graceful_shutdown(async move { wait_shutdown(&mut shutdown_rx).await }).await; return; };
-    loop { let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
-        let (tcp, peer) = match accepted { Ok(p) => p, Err(e) => { tracing::warn!("TLS listener accept error: {e}"); continue; } };
-        let _ = tcp.set_nodelay(true); let (acc, app) = (acceptor.clone(), router.clone()); tokio::spawn(async move {
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(4096));
+    loop {
+        let permit = tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => break,
+            p = conn_sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+        };
+        let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
+        let (tcp, peer) = match accepted { Ok(p) => p, Err(e) => { drop(permit); tracing::warn!("TLS listener accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; continue; } };
+        let _ = tcp.set_nodelay(true); let (acc, app, mut conn_sd) = (acceptor.clone(), router.clone(), shutdown_rx.clone()); tokio::spawn(async move {
+            let _permit = permit;
             match tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await {
                 Ok(Ok(tls_stream)) => {
-                    if let Err(e) = HyperAutoBuilder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app)).await {
-                        tracing::debug!("TLS connection error from {peer}: {e}");
+                    let mut builder = HyperAutoBuilder::new(TokioExecutor::new());
+                    builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
+                    let conn = builder.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app));
+                    let mut conn = std::pin::pin!(conn);
+                    tokio::select! {
+                        res = conn.as_mut() => if let Err(e) = res { tracing::debug!("TLS connection error from {peer}: {e}"); },
+                        _ = wait_shutdown(&mut conn_sd) => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                        }
                     }
                 }
                 Ok(Err(e)) => tracing::debug!("TLS handshake rejected from {peer}: {e}"),

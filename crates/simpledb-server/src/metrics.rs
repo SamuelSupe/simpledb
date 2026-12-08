@@ -3,8 +3,8 @@ use simpledb_catalog::TenantRegistry; use simpledb_common::NodeRole; use simpled
 use simpledb_txn::LockManager; use crate::diagnostics::DiagnosticsStore; const MAX_PROMETHEUS_TENANTS: usize = 500;
 #[derive(Default)]
 struct TenantMetrics { queries_total: AtomicU64, writes_total: AtomicU64, rate_limited_total: AtomicU64, rows_returned_total: AtomicU64, latency_us_sum: AtomicU64 }
-pub struct ServerMetrics { role: NodeRole, per_tenant: DashMap<String, Arc<TenantMetrics>> }
-impl ServerMetrics { pub fn new(role: NodeRole) -> Arc<Self> { Arc::new(Self { role, per_tenant: DashMap::new() }) }
+pub struct ServerMetrics { per_tenant: DashMap<String, Arc<TenantMetrics>> }
+impl ServerMetrics { pub fn new(_role: NodeRole) -> Arc<Self> { Arc::new(Self { per_tenant: DashMap::new() }) }
     fn tenant(&self, slug: &str) -> Arc<TenantMetrics> { if let Some(hit) = self.per_tenant.get(slug) { return hit.value().clone(); }
         self.per_tenant.entry(slug.to_string()).or_insert_with(|| Arc::new(TenantMetrics::default())).value().clone() }
     pub fn record_query(&self, tenant_slug: &str, is_write: bool, rows: u64, latency_us: u64) { let m = self.tenant(tenant_slug);
@@ -12,8 +12,9 @@ impl ServerMetrics { pub fn new(role: NodeRole) -> Arc<Self> { Arc::new(Self { r
         m.rows_returned_total.fetch_add(rows, Ordering::Relaxed); m.latency_us_sum.fetch_add(latency_us, Ordering::Relaxed); }
     pub fn record_rate_limited(&self, tenant_slug: &str) { self.tenant(tenant_slug).rate_limited_total.fetch_add(1, Ordering::Relaxed); }
     pub fn remove_tenant(&self, tenant_slug: &str) { self.per_tenant.remove(tenant_slug); }
-    pub async fn render_prometheus(&self, s: &StorageMetricsSnapshot, active_txns: usize, tenants: &TenantRegistry, locks: &LockManager, diagnostics: &DiagnosticsStore, sql: &SqlEngine) -> String {
-        let (mut out, r) = (String::with_capacity(2048), self.role); let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_prometheus(&self, r: NodeRole, s: &StorageMetricsSnapshot, active_txns: usize, tenants: &TenantRegistry, locks: &LockManager, diagnostics: &DiagnosticsStore, sql: &SqlEngine) -> String {
+        let mut out = String::with_capacity(2048); let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
         for (name, val) in [
         ("simpledb_visible_lsn", s.visible_lsn), ("simpledb_durable_lsn", s.durable_lsn), ("simpledb_writer_epoch", s.writer_epoch), ("simpledb_manifest_id", s.manifest_id),
         ("simpledb_active_txns", active_txns as u64), ("simpledb_held_locks", locks.held_entry_count() as u64), ("simpledb_deadlocks_total", locks.deadlocks_total()),

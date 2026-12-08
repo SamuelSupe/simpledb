@@ -1,5 +1,5 @@
 use std::cmp::Ordering; use std::collections::BTreeMap; use std::sync::Arc; use bytes::{BufMut, Bytes, BytesMut};
-use serde::{Deserialize, Serialize}; use simpledb_common::codec::{cmp_internal_key_parts, decode_mvcc_key};
+use serde::{Deserialize, Serialize}; use simpledb_common::codec::{cmp_internal_key_parts, decode_mvcc_key, extract_tenant_id};
 use simpledb_common::{DbError, DbResult, Lsn, TenantId}; use crate::bloom::BloomFilter;
 use crate::cache::{BlockCacheKey, TieredCache, sst_id_key}; use crate::manifest::SstMeta;
 use crate::memtable::{EntryValue, tenant_data_entry_bytes}; use crate::store::ObjectStoreClient; const SST_MAGIC: &[u8; 8] = b"SMDBSST1";
@@ -19,6 +19,7 @@ impl SstBuilder { pub fn new(target_block_size: usize, bloom_bits_per_key: usize
         if self.min_uk.is_none() { self.min_uk = Some(Bytes::copy_from_slice(uk)); } self.max_uk = Some(Bytes::copy_from_slice(uk));
         self.min_ts = self.min_ts.min(ts); self.max_ts = self.max_ts.max(ts); self.entry_count += 1;
         if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &value) { *self.tenant_bytes.entry(tid).or_insert(0) += tb; }
+        else if let Some(tid) = extract_tenant_id(uk) { self.tenant_bytes.entry(tid).or_insert(0); }
         if self.bloom_keys.last().map(Bytes::as_ref) != Some(uk) { self.bloom_keys.push(Bytes::copy_from_slice(uk)); }
         self.cur_bytes += 9 + internal_key.len() + value.approx_len(); self.cur_entries.push((internal_key, value));
         if self.cur_bytes >= self.target_block_size { self.flush_block(); } Ok(()) } fn flush_block(&mut self) {
@@ -151,9 +152,6 @@ impl SstReader { pub async fn open(store: ObjectStoreClient, cache: TieredCache,
             if uk >= start && ts <= read_ts && last_uk.as_deref() != Some(uk) { let sliced = k.slice(..uk.len());
             last_uk = Some(sliced.clone()); if !skip(uk, ts) && !(puts_only && matches!(v, EntryValue::Delete)) {
             out.push((sliced, ts, v.clone())); if limit.is_some_and(|l| out.len() >= l) { return Ok(out); } } } } } Ok(out) }
-    pub async fn read_all_internal(&self) -> DbResult<Vec<(Bytes, EntryValue)>> {
-        let mut all = Vec::with_capacity((self.footer.bounds.entry_count as usize).min(65_536));
-        for blk in &self.footer.index { all.extend(self.read_block(blk).await?.entries.iter().cloned()); } Ok(all) }
     pub fn into_cursor_all(self) -> SstCursor { SstCursor { reader: self, next_blk: 0, start_uk: None, end_uk: None, cur_blk: None, entry_idx: 0 } }
     pub fn into_cursor_range(self, start: &[u8], end: &[u8]) -> SstCursor { let idx_len = self.footer.index.len();
         if start >= end || end <= self.footer.bounds.min_user_key.as_ref() || start > self.footer.bounds.max_user_key.as_ref() {

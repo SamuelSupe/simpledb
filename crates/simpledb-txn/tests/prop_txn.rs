@@ -186,4 +186,65 @@ proptest! {
         };
         prop_assert_eq!(got, exp);
     }
+
+    // Bug fixes: StrictSnapshot WriteConflict releases newly acquired lock immediately (zero lock leak before rollback),
+    // and concurrent init_tx CAS never exceeds max_active_txns!
+    #[test]
+    fn prop_strict_snapshot_conflict_no_lock_leak_and_init_tx_quota(
+        key_id in 1i64..=100,
+        max_txns in 1u32..=4,
+        use_put in any::<bool>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, ..StorageConfig::default() };
+            let storage = PrimaryStorage::open(cfg).await.unwrap();
+            let eng: Arc<dyn simpledb_storage::StorageEngine> = storage.clone();
+            let mgr = Arc::new(TxnManager::new("c", TxnConfig::default(), storage.clone()));
+            let mut tenant = TenantContext::default_tenant();
+            let scoped = mgr.scoped_storage(tenant.tenant_id);
+            let k = encode_row_key(1, 1, &[Datum::Int64(key_id)]);
+
+            // Seed key
+            let mut seed = mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
+            seed.put(&eng, &scoped, mgr.lock_manager(), k.clone(), Bytes::from_static(b"v0")).await.unwrap();
+            mgr.commit_ephemeral(seed, Durability::Sync, None).await.unwrap();
+
+            // StrictSnapshot tx1 starts BEFORE tx2 updates k and commits
+            let mut tx1 = mgr.begin_ephemeral(&tenant, IsolationLevel::StrictSnapshot, false).unwrap();
+            let mut tx2 = mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
+            tx2.put(&eng, &scoped, mgr.lock_manager(), k.clone(), Bytes::from_static(b"v1")).await.unwrap();
+            mgr.commit_ephemeral(tx2, Durability::Sync, None).await.unwrap();
+
+            // tx1 hits WriteConflict on lock_and_get_latest OR put/delete -> lock MUST be released immediately (BEFORE rollback)!
+            let r1 = tx1.lock_and_get_latest(&eng, &scoped, mgr.lock_manager(), k.clone(), LockMode::Exclusive).await;
+            assert!(matches!(r1, Err(DbError::WriteConflict(_))));
+            assert_eq!(mgr.lock_manager().held_entry_count(), 0, "StrictSnapshot lock_and_get_latest leaked lock on WriteConflict!");
+
+            let r2 = if use_put {
+                tx1.put(&eng, &scoped, mgr.lock_manager(), k.clone(), Bytes::from_static(b"v2")).await
+            } else {
+                tx1.delete(&eng, &scoped, mgr.lock_manager(), k.clone()).await
+            };
+            assert!(matches!(r2, Err(DbError::WriteConflict(_))));
+            assert_eq!(mgr.lock_manager().held_entry_count(), 0, "StrictSnapshot stage leaked lock on WriteConflict!");
+            mgr.rollback_ephemeral(tx1);
+
+            // Concurrent begin() storm MUST NEVER exceed max_active_txns (even for max_active_txns == 1)!
+            tenant.quota.max_active_txns = max_txns;
+            let mut handles = Vec::new();
+            for _ in 0..(max_txns as usize + 6) {
+                let (m, tc) = (mgr.clone(), tenant.clone());
+                handles.push(tokio::spawn(async move { m.begin(&tc, IsolationLevel::RepeatableRead, true) }));
+            }
+            let mut ok_txns = Vec::new();
+            for h in handles {
+                if let Ok((tok, _)) = h.await.unwrap() { ok_txns.push(tok.tx_id); }
+            }
+            assert!(ok_txns.len() <= max_txns as usize, "active txns {} exceeded quota {}", ok_txns.len(), max_txns);
+            assert_eq!(mgr.active_txn_count(), ok_txns.len());
+            for id in ok_txns { mgr.rollback(tenant.tenant_id, id).await.unwrap(); }
+            assert_eq!(mgr.active_txn_count(), 0);
+        });
+    }
 }

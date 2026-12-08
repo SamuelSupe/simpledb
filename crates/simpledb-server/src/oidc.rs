@@ -3,10 +3,17 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::{hmac, rsa, signature};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use simpledb_common::config::OidcConfig;
 use simpledb_common::{DbError, DbResult, RbacGrant, now_unix_secs};
 use tokio::sync::Mutex as AsyncMutex;
+
+const MIN_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFIED_JWT_CACHE_CAP: u64 = 4_096;
+const VERIFIED_JWT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OidcPublicConfig {
@@ -29,6 +36,7 @@ pub struct VerifiedJwtClaims {
     pub roles: Vec<String>,
     pub grants: Vec<RbacGrant>,
     pub is_admin: bool,
+    pub has_explicit_authz_claims: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +53,8 @@ struct JwkKey {
     kid: Option<String>,
     #[serde(default)]
     alg: Option<String>,
+    #[serde(rename = "use", default)]
+    key_use: Option<String>,
     #[serde(default)]
     n: Option<String>,
     #[serde(default)]
@@ -63,6 +73,56 @@ struct JwkSet {
     keys: Vec<JwkKey>,
 }
 
+#[derive(Clone)]
+enum ParsedJwkMaterial {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcP256([u8; 65]),
+}
+
+#[derive(Clone)]
+struct ParsedJwk {
+    kid: Option<String>,
+    alg: Option<String>,
+    material: ParsedJwkMaterial,
+}
+
+fn trim_leading_zeros(b: &[u8]) -> &[u8] {
+    let start = b.iter().position(|&x| x != 0).unwrap_or(b.len());
+    &b[start..]
+}
+
+fn parse_jwk_set(set: JwkSet) -> Arc<Vec<ParsedJwk>> {
+    let mut out = Vec::with_capacity(set.keys.len());
+    for k in set.keys {
+        if k.key_use.as_deref().is_some_and(|u| !u.eq_ignore_ascii_case("sig")) {
+            continue;
+        }
+        let material = match k.kty.as_str() {
+            "RSA" => {
+                let (Some(nb), Some(eb)) = (k.n.as_deref(), k.e.as_deref()) else { continue };
+                let (Ok(n_raw), Ok(e_raw)) = (URL_SAFE_NO_PAD.decode(nb), URL_SAFE_NO_PAD.decode(eb)) else { continue };
+                let (n, e) = (trim_leading_zeros(&n_raw), trim_leading_zeros(&e_raw));
+                if n.is_empty() || e.is_empty() { continue; }
+                ParsedJwkMaterial::Rsa { n: n.to_vec(), e: e.to_vec() }
+            }
+            "EC" => {
+                if k.crv.as_deref() != Some("P-256") { continue; }
+                let (Some(xb), Some(yb)) = (k.x.as_deref(), k.y.as_deref()) else { continue };
+                let (Ok(x), Ok(y)) = (URL_SAFE_NO_PAD.decode(xb), URL_SAFE_NO_PAD.decode(yb)) else { continue };
+                if x.len() != 32 || y.len() != 32 { continue; }
+                let mut uncompressed = [0u8; 65];
+                uncompressed[0] = 0x04;
+                uncompressed[1..33].copy_from_slice(&x);
+                uncompressed[33..65].copy_from_slice(&y);
+                ParsedJwkMaterial::EcP256(uncompressed)
+            }
+            _ => continue,
+        };
+        out.push(ParsedJwk { kid: k.kid, alg: k.alg, material });
+    }
+    Arc::new(out)
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 struct OidcDiscoveryDoc {
     #[serde(default)]
@@ -76,18 +136,63 @@ struct OidcDiscoveryDoc {
 #[derive(Default)]
 struct CachedOidcMeta {
     discovery: Option<(Instant, OidcDiscoveryDoc)>,
-    jwks: Option<(Instant, JwkSet)>,
+    discovery_neg_until: Option<Instant>,
+    jwks: Option<(Instant, Arc<Vec<ParsedJwk>>)>,
+}
+
+#[derive(Clone)]
+struct CachedVerifiedJwt {
+    claims: VerifiedJwtClaims,
+    exp: u64,
+    nbf: Option<u64>,
+}
+
+fn parse_numeric_date(v: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    let f = v.as_f64()?;
+    if !f.is_finite() || f < 0.0 || f > u64::MAX as f64 {
+        return None;
+    }
+    Some(f.floor() as u64)
 }
 
 pub struct OidcVerifier {
     cfg: OidcConfig,
     http: reqwest::Client,
+    hs256_key: Option<hmac::Key>,
+    static_jwks: Option<Result<Arc<Vec<ParsedJwk>>, String>>,
     cache: AsyncMutex<CachedOidcMeta>,
+    discovery_refresh_lock: AsyncMutex<()>,
+    jwks_refresh_lock: AsyncMutex<()>,
+    verified_cache: Cache<[u8; 32], CachedVerifiedJwt>,
 }
 
 impl OidcVerifier {
     pub fn new(cfg: OidcConfig, http: reqwest::Client) -> Arc<Self> {
-        Arc::new(Self { cfg, http, cache: AsyncMutex::new(CachedOidcMeta::default()) })
+        let hs256_key = cfg.hs256_secret.as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| hmac::Key::new(hmac::HMAC_SHA256, s.as_bytes()));
+        let static_jwks = cfg.static_jwks.as_ref().map(|v| {
+            serde_json::from_value::<JwkSet>(v.clone())
+                .map(parse_jwk_set)
+                .map_err(|e| format!("invalid oidc.static_jwks: {e}"))
+        });
+        let verified_cache = Cache::builder()
+            .max_capacity(VERIFIED_JWT_CACHE_CAP)
+            .time_to_live(VERIFIED_JWT_CACHE_TTL)
+            .build();
+        Arc::new(Self {
+            cfg,
+            http,
+            hs256_key,
+            static_jwks,
+            cache: AsyncMutex::new(CachedOidcMeta::default()),
+            discovery_refresh_lock: AsyncMutex::new(()),
+            jwks_refresh_lock: AsyncMutex::new(()),
+            verified_cache,
+        })
     }
 
     pub fn config(&self) -> &OidcConfig { &self.cfg }
@@ -107,11 +212,37 @@ impl OidcVerifier {
             if let Some((ts, ref doc)) = g.discovery && ts.elapsed() < ttl {
                 return Some(doc.clone());
             }
+            if g.discovery_neg_until.is_some_and(|until| Instant::now() < until) {
+                return None;
+            }
+        }
+        let _refresh_guard = self.discovery_refresh_lock.lock().await;
+        {
+            let g = self.cache.lock().await;
+            if let Some((ts, ref doc)) = g.discovery && ts.elapsed() < ttl {
+                return Some(doc.clone());
+            }
+            if g.discovery_neg_until.is_some_and(|until| Instant::now() < until) {
+                return None;
+            }
         }
         let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'));
-        let doc = self.http.get(&url).send().await.ok()?.json::<OidcDiscoveryDoc>().await.ok()?;
-        self.cache.lock().await.discovery = Some((Instant::now(), doc.clone()));
-        Some(doc)
+        let fetched = async {
+            let resp = self.http.get(&url).timeout(OIDC_HTTP_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
+            resp.json::<OidcDiscoveryDoc>().await.ok()
+        }.await;
+        let mut g = self.cache.lock().await;
+        match fetched {
+            Some(doc) => {
+                g.discovery = Some((Instant::now(), doc.clone()));
+                g.discovery_neg_until = None;
+                Some(doc)
+            }
+            None => {
+                g.discovery_neg_until = Some(Instant::now() + MIN_JWKS_REFRESH_INTERVAL);
+                None
+            }
+        }
     }
 
     pub async fn public_config(&self) -> OidcPublicConfig {
@@ -137,16 +268,28 @@ impl OidcVerifier {
         }
     }
 
-    async fn load_jwks(&self, force_refresh: bool) -> DbResult<JwkSet> {
-        if let Some(ref static_val) = self.cfg.static_jwks {
-            return serde_json::from_value::<JwkSet>(static_val.clone())
-                .map_err(|e| DbError::Internal(format!("invalid oidc.static_jwks: {e}")));
+    async fn load_jwks(&self, force_refresh: bool) -> DbResult<Arc<Vec<ParsedJwk>>> {
+        if let Some(ref res) = self.static_jwks {
+            return res.clone().map_err(DbError::Internal);
         }
         let ttl = Duration::from_secs(self.cfg.jwks_cache_ttl_secs.max(30));
-        if !force_refresh {
+        {
             let g = self.cache.lock().await;
-            if let Some((ts, ref set)) = g.jwks && ts.elapsed() < ttl {
-                return Ok(set.clone());
+            if let Some((ts, ref set)) = g.jwks {
+                let elapsed = ts.elapsed();
+                if (!force_refresh && elapsed < ttl) || (force_refresh && elapsed < MIN_JWKS_REFRESH_INTERVAL) {
+                    return Ok(set.clone());
+                }
+            }
+        }
+        let _refresh_guard = self.jwks_refresh_lock.lock().await;
+        {
+            let g = self.cache.lock().await;
+            if let Some((ts, ref set)) = g.jwks {
+                let elapsed = ts.elapsed();
+                if (!force_refresh && elapsed < ttl) || (force_refresh && elapsed < MIN_JWKS_REFRESH_INTERVAL) {
+                    return Ok(set.clone());
+                }
             }
         }
         let jwks_url = match self.cfg.jwks_uri.clone() {
@@ -154,36 +297,30 @@ impl OidcVerifier {
             _ => self.fetch_discovery().await.and_then(|d| d.jwks_uri)
                 .ok_or_else(|| DbError::Unauthorized("OIDC jwks_uri unavailable".into()))?,
         };
-        let resp = self.http.get(&jwks_url).send().await
-            .map_err(|e| DbError::Unauthorized(format!("failed to fetch OIDC JWKS: {e}")))?;
-        let set = resp.json::<JwkSet>().await
-            .map_err(|e| DbError::Unauthorized(format!("invalid OIDC JWKS response: {e}")))?;
+        let resp = self.http.get(&jwks_url).timeout(OIDC_HTTP_TIMEOUT).send().await
+            .map_err(|e| DbError::Unauthorized(format!("failed to fetch OIDC JWKS: {e}")))?
+            .error_for_status()
+            .map_err(|e| DbError::Unauthorized(format!("OIDC JWKS HTTP error: {e}")))?;
+        let set = parse_jwk_set(
+            resp.json::<JwkSet>().await
+                .map_err(|e| DbError::Unauthorized(format!("invalid OIDC JWKS response: {e}")))?,
+        );
         self.cache.lock().await.jwks = Some((Instant::now(), set.clone()));
         Ok(set)
     }
 
-    fn verify_with_jwk(alg: &str, key: &JwkKey, signing_input: &[u8], sig: &[u8]) -> bool {
+    fn verify_with_parsed_jwk(alg: &str, key: &ParsedJwk, signing_input: &[u8], sig: &[u8]) -> bool {
         if let Some(ref ka) = key.alg && !ka.eq_ignore_ascii_case(alg) {
             return false;
         }
-        match (alg, key.kty.as_str()) {
-            ("RS256", "RSA") => {
-                let (Some(n_b64), Some(e_b64)) = (&key.n, &key.e) else { return false; };
-                let (Ok(n), Ok(e)) = (URL_SAFE_NO_PAD.decode(n_b64), URL_SAFE_NO_PAD.decode(e_b64)) else { return false; };
-                rsa::PublicKeyComponents { n, e }
+        match (alg, &key.material) {
+            ("RS256", ParsedJwkMaterial::Rsa { n, e }) => {
+                rsa::PublicKeyComponents { n: n.as_slice(), e: e.as_slice() }
                     .verify(&signature::RSA_PKCS1_2048_8192_SHA256, signing_input, sig)
                     .is_ok()
             }
-            ("ES256", "EC") => {
-                if !key.crv.as_deref().is_some_and(|c| c == "P-256") { return false; }
-                let (Some(x_b64), Some(y_b64)) = (&key.x, &key.y) else { return false; };
-                let (Ok(x), Ok(y)) = (URL_SAFE_NO_PAD.decode(x_b64), URL_SAFE_NO_PAD.decode(y_b64)) else { return false; };
-                if x.len() != 32 || y.len() != 32 { return false; }
-                let mut uncompressed = Vec::with_capacity(65);
-                uncompressed.push(0x04);
-                uncompressed.extend_from_slice(&x);
-                uncompressed.extend_from_slice(&y);
-                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &uncompressed)
+            ("ES256", ParsedJwkMaterial::EcP256(uncompressed)) => {
+                signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, uncompressed.as_slice())
                     .verify(signing_input, sig)
                     .is_ok()
             }
@@ -195,38 +332,61 @@ impl OidcVerifier {
         if !self.cfg.enabled {
             return Err(DbError::Unauthorized("OIDC/JWT authentication is not enabled".into()));
         }
-        let mut parts = token.trim().split('.');
-        let (Some(h_b64), Some(p_b64), Some(s_b64), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        let trimmed = token.trim();
+        let now = now_unix_secs();
+        let skew = self.cfg.clock_skew_secs;
+        let cache_key: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        if let Some(hit) = self.verified_cache.get(&cache_key) {
+            if now > hit.exp.saturating_add(skew) {
+                self.verified_cache.invalidate(&cache_key);
+                return Err(DbError::Unauthorized("JWT token expired".into()));
+            }
+            if let Some(nbf) = hit.nbf && now.saturating_add(skew) < nbf {
+                return Err(DbError::Unauthorized("JWT token not yet valid (nbf)".into()));
+            }
+            return Ok(hit.claims);
+        }
+
+        let Some(dot1) = trimmed.find('.') else {
             return Err(DbError::Unauthorized("malformed JWT token".into()));
         };
+        let rest = &trimmed[dot1 + 1..];
+        let Some(rel_dot2) = rest.find('.') else {
+            return Err(DbError::Unauthorized("malformed JWT token".into()));
+        };
+        let dot2 = dot1 + 1 + rel_dot2;
+        let s_b64 = &trimmed[dot2 + 1..];
+        if s_b64.contains('.') {
+            return Err(DbError::Unauthorized("malformed JWT token".into()));
+        }
+        let (h_b64, p_b64, signing_input) = (&trimmed[..dot1], &trimmed[dot1 + 1..dot2], &trimmed[..dot2]);
         let header_bytes = URL_SAFE_NO_PAD.decode(h_b64).map_err(|_| DbError::Unauthorized("invalid JWT header encoding".into()))?;
         let payload_bytes = URL_SAFE_NO_PAD.decode(p_b64).map_err(|_| DbError::Unauthorized("invalid JWT payload encoding".into()))?;
         let sig_bytes = URL_SAFE_NO_PAD.decode(s_b64).map_err(|_| DbError::Unauthorized("invalid JWT signature encoding".into()))?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes).map_err(|_| DbError::Unauthorized("invalid JWT header JSON".into()))?;
-        let signing_input = format!("{h_b64}.{p_b64}");
 
         match header.alg.as_str() {
             "HS256" => {
-                let secret = self.cfg.hs256_secret.as_deref().filter(|s| !s.is_empty())
+                let key = self.hs256_key.as_ref()
                     .ok_or_else(|| DbError::Unauthorized("HS256 JWT rejected: oidc.hs256_secret not configured".into()))?;
-                let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-                hmac::verify(&key, signing_input.as_bytes(), &sig_bytes)
+                hmac::verify(key, signing_input.as_bytes(), &sig_bytes)
                     .map_err(|_| DbError::Unauthorized("invalid JWT HS256 signature".into()))?;
             }
             "RS256" | "ES256" => {
                 let mut verified = false;
                 for force in [false, true] {
-                    if force && self.cfg.static_jwks.is_some() { break; }
+                    if force && self.static_jwks.is_some() { break; }
                     let jwks = self.load_jwks(force).await?;
-                    let cands: Vec<&JwkKey> = match &header.kid {
-                        Some(kid) => jwks.keys.iter().filter(|k| k.kid.as_deref() == Some(kid.as_str())).collect(),
-                        None => jwks.keys.iter().collect(),
-                    };
-                    if cands.iter().any(|k| Self::verify_with_jwk(&header.alg, k, signing_input.as_bytes(), &sig_bytes)) {
-                        verified = true;
-                        break;
+                    for k in jwks.iter() {
+                        if let Some(ref kid) = header.kid && k.kid.as_deref() != Some(kid.as_str()) {
+                            continue;
+                        }
+                        if Self::verify_with_parsed_jwk(&header.alg, k, signing_input.as_bytes(), &sig_bytes) {
+                            verified = true;
+                            break;
+                        }
                     }
-                    if !cands.is_empty() { break; }
+                    if verified { break; }
                 }
                 if !verified {
                     return Err(DbError::Unauthorized(format!("invalid JWT {} signature", header.alg)));
@@ -237,27 +397,35 @@ impl OidcVerifier {
 
         let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
             .map_err(|_| DbError::Unauthorized("invalid JWT claims JSON".into()))?;
-        let now = now_unix_secs();
-        let skew = self.cfg.clock_skew_secs;
 
-        let exp = claims.get("exp").and_then(|v| v.as_u64())
-            .ok_or_else(|| DbError::Unauthorized("JWT missing required 'exp' claim".into()))?;
+        let exp = claims.get("exp").and_then(parse_numeric_date).filter(|&e| e > 0)
+            .ok_or_else(|| DbError::Unauthorized("JWT missing or invalid 'exp' claim".into()))?;
         if now > exp.saturating_add(skew) {
             return Err(DbError::Unauthorized("JWT token expired".into()));
         }
-        if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_u64()) && now.saturating_add(skew) < nbf {
-            return Err(DbError::Unauthorized("JWT token not yet valid (nbf)".into()));
-        }
+        let nbf = match claims.get("nbf") {
+            Some(v) if !v.is_null() => {
+                let n = parse_numeric_date(v)
+                    .ok_or_else(|| DbError::Unauthorized("JWT invalid 'nbf' claim".into()))?;
+                if now.saturating_add(skew) < n {
+                    return Err(DbError::Unauthorized("JWT token not yet valid (nbf)".into()));
+                }
+                Some(n)
+            }
+            _ => None,
+        };
         if !self.cfg.issuer.is_empty() {
             let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
             if iss.trim_end_matches('/') != self.cfg.issuer.trim_end_matches('/') {
                 return Err(DbError::Unauthorized(format!("JWT issuer mismatch: expected '{}', got '{iss}'", self.cfg.issuer)));
             }
         }
-        if let Some(ref exp_aud) = self.cfg.audience && !exp_aud.is_empty() {
+        let expected_aud = self.cfg.audience.as_deref().filter(|s| !s.is_empty())
+            .or_else(|| self.cfg.client_id.as_deref().filter(|s| !s.is_empty()));
+        if let Some(exp_aud) = expected_aud {
             let aud_ok = match claims.get("aud") {
                 Some(serde_json::Value::String(s)) => s == exp_aud,
-                Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(exp_aud.as_str())),
+                Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(exp_aud)),
                 _ => false,
             };
             if !aud_ok {
@@ -270,14 +438,21 @@ impl OidcVerifier {
             .unwrap_or("unknown")
             .to_string();
         let email = claims.get("email").and_then(|v| v.as_str()).map(String::from);
-        let tenant = claims.get(&self.cfg.tenant_claim).and_then(|v| v.as_str()).map(String::from);
+        let tenant = match claims.get(&self.cfg.tenant_claim) {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => return Err(DbError::Unauthorized("malformed JWT tenant claim".into())),
+        };
 
         let mut roles = Vec::new();
-        if let Some(rv) = claims.get(&self.cfg.roles_claim) {
+        let mut has_explicit_authz_claims = false;
+        if let Some(rv) = claims.get(&self.cfg.roles_claim) && !rv.is_null() {
+            has_explicit_authz_claims = true;
             match rv {
                 serde_json::Value::Array(arr) => {
                     for item in arr {
-                        if let Some(s) = item.as_str() && !s.trim().is_empty() { roles.push(s.trim().to_string()); }
+                        let s = item.as_str().ok_or_else(|| DbError::Unauthorized("JWT roles claim must contain strings".into()))?;
+                        if !s.trim().is_empty() { roles.push(s.trim().to_string()); }
                     }
                 }
                 serde_json::Value::String(s) => {
@@ -285,15 +460,23 @@ impl OidcVerifier {
                         if !part.is_empty() { roles.push(part.to_string()); }
                     }
                 }
-                _ => {}
+                _ => return Err(DbError::Unauthorized("malformed JWT roles claim".into())),
             }
         }
-        let grants: Vec<RbacGrant> = claims.get(&self.cfg.grants_claim)
-            .and_then(|v| serde_json::from_value::<Vec<RbacGrant>>(v.clone()).ok())
-            .unwrap_or_default();
-        let is_admin = self.cfg.admin_role.as_deref().is_some_and(|ar| !ar.is_empty() && roles.iter().any(|r| r.eq_ignore_ascii_case(ar)));
+        let grants: Vec<RbacGrant> = match claims.get(&self.cfg.grants_claim) {
+            Some(v) if !v.is_null() => {
+                has_explicit_authz_claims = true;
+                serde_json::from_value::<Vec<RbacGrant>>(v.clone())
+                    .map_err(|e| DbError::Unauthorized(format!("malformed JWT grants claim: {e}")))?
+            }
+            _ => Vec::new(),
+        };
+        let is_admin = self.cfg.admin_role.as_deref()
+            .is_some_and(|ar| !ar.is_empty() && roles.iter().any(|r| r.eq_ignore_ascii_case(ar)));
 
-        Ok(VerifiedJwtClaims { subject, email, tenant, roles, grants, is_admin })
+        let verified = VerifiedJwtClaims { subject, email, tenant, roles, grants, is_admin, has_explicit_authz_claims };
+        self.verified_cache.insert(cache_key, CachedVerifiedJwt { claims: verified.clone(), exp, nbf });
+        Ok(verified)
     }
 }
 

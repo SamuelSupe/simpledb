@@ -35,13 +35,19 @@ impl MemTable {
         if sorted_keys.is_empty() { return 0; }
         if sorted_keys.len() < 8 {
             return sorted_keys.iter().filter(|&&k| matches!(self.get_visible(k, read_ts), Some((ts, EntryValue::Put(_))) if !skip(k, ts))).count() as u64;
-            } let (lo, hi) = (InternalKey::new(sorted_keys[0], u64::MAX), InternalKey::new(sorted_keys[sorted_keys.len() - 1], 0));
+        }
+        let (lo, hi) = (InternalKey::new(sorted_keys[0], u64::MAX), InternalKey::new(sorted_keys[sorted_keys.len() - 1], 0));
         let (mut cnt, mut ki) = (0u64, 0usize); for entry in self.map.range((Bound::Included(lo), Bound::Included(hi))) {
             let Ok((uk, ts)) = decode_mvcc_key(&entry.key().0) else { continue; };
             while ki < sorted_keys.len() && sorted_keys[ki] < uk { ki += 1; }
             if ki >= sorted_keys.len() { break; }
-            if sorted_keys[ki] == uk && ts <= read_ts { if !skip(uk, ts) && matches!(entry.value(), EntryValue::Put(_)) { cnt += 1; }
-            ki += 1; } } cnt }
+            if sorted_keys[ki] == uk && ts <= read_ts {
+                let is_put = matches!(entry.value(), EntryValue::Put(_));
+                while ki < sorted_keys.len() && sorted_keys[ki] == uk {
+                    if is_put && !skip(uk, ts) { cnt += 1; }
+                    ki += 1;
+                }
+            } } cnt }
     pub fn visit_puts_filtered<E>(&self, start: &[u8], end: &[u8], read_ts: Lsn, mut skip: impl FnMut(&[u8], Lsn) -> bool, mut on_put: impl FnMut(&Bytes, usize, &Bytes) -> Result<bool, E>) -> Result<(), E> {
         if start >= end { return Ok(()); }
         let (lo, hi, mut last_uk) = (InternalKey::new(start, u64::MAX), InternalKey::new(end, u64::MAX), Vec::with_capacity(32));
@@ -80,14 +86,7 @@ impl MemTable {
             if let Ok((uk, _)) = decode_mvcc_key(ikey.as_bytes()) && let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *tenant_deltas.entry(tid).or_insert(0) += tb; }
             max_ts = max_ts.max(ts); next.map.insert(ikey, val); } } next.approx_bytes.store(total_bytes, Ordering::Relaxed);
         next.max_ts.store(max_ts, Ordering::Relaxed); next.max_wal_seq.store(self.max_wal_seq.load(Ordering::Relaxed), Ordering::Relaxed);
-        if !tenant_deltas.is_empty() { next.add_tenant_bytes_batch(tenant_deltas); } next } pub fn prune_le(&self, flushed_ts: Lsn) {
-        let (mut removed_bytes, mut removed_tenant) = (0usize, HashMap::<TenantId, u64>::new()); for entry in self.map.iter() {
-            if entry.key().ts() <= flushed_ts { removed_bytes += entry.key().as_bytes().len() + entry.value().approx_len() + 32;
-            if let Ok((uk, _)) = decode_mvcc_key(entry.key().as_bytes()) && let Some((tid, tb)) = tenant_data_entry_bytes(uk, entry.value()) { *removed_tenant.entry(tid).or_insert(0) += tb; }
-            entry.remove(); } }
-        if removed_bytes > 0 { let _ = self.approx_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| Some(cur.saturating_sub(removed_bytes))); }
-        if !removed_tenant.is_empty() { let mut tb = self.tenant_bytes.lock();
-            for (tid, delta) in removed_tenant { if let Some(cur) = tb.get_mut(&tid) { *cur = cur.saturating_sub(delta); } } } } }
+        if !tenant_deltas.is_empty() { next.add_tenant_bytes_batch(tenant_deltas); } next } }
 pub struct MemCursor { mem: Arc<MemTable>, lo: Bound<InternalKey>, hi: Option<InternalKey>, buf: VecDeque<(Bytes, EntryValue)>, exhausted: bool }
 impl MemCursor { pub fn next_internal(&mut self, skip_uk: Option<&[u8]>) -> Option<(Bytes, EntryValue)> { loop {
             if let Some((ikey, val)) = self.buf.pop_front() {

@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.3.0)
+[![Release](https://img.shields.io/badge/release-v1.4.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.4.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -227,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.3.0 .
+docker build -t simpledb:v1.4.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -294,7 +294,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-SimpleDB ships with **115+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
+SimpleDB ships with **165+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash
 # Strict lint check (zero warnings enforced)
@@ -320,15 +320,14 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.3.0
+## 📋 What's New in v1.4.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights include:
-- **True CBO & Table Statistics**: `ANALYZE TABLE` + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, **Hash Join / Merge Join**, and **Correlated Subquery Unnesting** (`EXISTS`/`NOT EXISTS`/`IN`/`NOT IN`/scalar aggregates)
-- **High-Frequency MySQL Parity & Prepared Statements**: Multi-table `UPDATE ... JOIN` / `DELETE ... JOIN`, online `ALTER TABLE` (`MODIFY`/`CHANGE`/`DROP`/`RENAME COLUMN`, `RENAME INDEX`, `RENAME TABLE`), `INSERT`/`UPDATE`/`DELETE ... RETURNING`, full `INFORMATION_SCHEMA` & `SHOW` views, and SQL + HTTP Prepared Statement cache (`/v1/prepare`, `/v1/execute`)
-- **Multi-Tenant QoS & Compaction I/O Rate Limiting**: Per-query & per-tenant working-memory quotas (`simpledb_tenant_memory_bytes_in_use`), cooperative statement timeout (`X-DB-Timeout-Ms` & `/*+ MAX_EXECUTION_TIME(N) */`), and token-bucket `CompactionIoLimiter` (`--compaction-io-limit-bps`)
-- **Native Multi-Cloud Object Storage**: OpenDAL 0.59 native support for `gs://` (GCS), `azblob://` (Azure Blob), `oss://` (Alibaba OSS), and `r2://` (Cloudflare R2) alongside `s3://`, `file://`, and `memory://`
-- **Fine-Grained DB/Table RBAC & OIDC/JWT SSO**: Per-tenant custom roles (`ReadOnly`/`DML`/`DDL`/`Admin` separation), scoped API keys, `HS256`/`RS256`/`ES256` JWKS verification (`/v1/auth/oidc/config`, `/v1/auth/me`), and **Studio UI OIDC PKCE & JWT login**
-- **GitHub Actions CI**: Automated lint/test, real **etcd v3** + **MinIO S3** E2E, live Go/Python/TypeScript/Java SDK E2E, Studio UI asset check, and Docker build validation
+- **100× Hot-Path Acceleration & Zero-Alloc Engine Optimizations**: Zero-allocation row/key codec fast paths, O(1) CoW transaction write-buffer snapshots, range-bounded lazy L1–L4 SSTable cursors (`ConcatScanSstCursor`) with bounded parallel L0 opening, multi-point PK/index lookup acceleration, offloaded `spawn_blocking` streaming ELR SST builds, and async L2 cache eviction
+- **Deep P0/P1 Storage, MVCC & Transaction Hardening**: WAL v4 (`SMDBWAL4`) `required_manifest_id` manifest-before-WAL replica barrier, streaming spill-to-disk commit + startup orphan `.spill` cleanup, strict ELR durability barrier (`max_observed_read_ts`), atomic `ReadCommitted` statement snapshots, RAII cancel-safe statement lock & write rollback (`StmtRollbackGuard`), per-tenant MVCC GC watermarks & standalone query snapshot pinning, PITR `min_retained_gc_ts` preservation + lazy manifest walking, and etcd CAS `wal_head` revision fencing
+- **SQL & Optimizer Correctness**: Deadlock-free canonical row locking with post-lock re-validation for multi-table `UPDATE ... JOIN` / `DELETE ... JOIN`, `FastPlan` multi-table guard, safe `MultiValued` JSON index bounds, correlated `IN` window-function unnesting guard, `GROUP BY` + Window alias/subquery preservation, `StrictSnapshot` `InvertedIndexScan` path visibility, bounded `ANALYZE TABLE` pagination, and strict `ALTER TABLE` constraint & `BlobRef` handling
+- **Security, HA, Migration, Router & Multi-Language SDK Reliability**: Principal- and privilege-scoped idempotency keys, strict OIDC `tenant` claim validation & `client_id` audience fallback, `/v1/query/batch` `PREPARE`+`EXECUTE` write gating, unauthenticated replica `X-DB-Min-LSN` DoS guard, bounded HA lease renewal timeout self-fencing, cancel-safe & RYW-continuous live tenant migration (`advance_lsn_at_least`), parent-nonce Router CAS ABA guard, fail-closed empty router `admin_token`, streaming `simpledb-cli dump/load`, secret redaction across logs/URIs, and **no-double-commit protection on trailing `429` after ambiguous commit errors across all 5 SDKs** (Rust, Go, Python, TypeScript, Java)
+- **45+ Property-Based (`proptest!`) Suites & Comprehensive Mainstream E2E Verification**: Formal invariant suites and full-stack regression coverage across all 10 crates, CLI, mTLS, Web Studio, and all 5 SDKs
 
 ---
 

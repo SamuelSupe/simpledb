@@ -50,6 +50,8 @@ impl ManifestCoordinator {
         let current_path = if backend.uses_epoch_paths() { epoch_manifest_path(m.writer_epoch, m.manifest_id) } else { manifest_path(m.manifest_id) };
         Ok(Self { backend, state: Mutex::new(ManifestCoordState { manifest: m, revision_token: rev, current_path }), fenced }) }
     pub fn backend(&self) -> &Arc<dyn MetadataCommitBackend> { &self.backend }
+    pub fn is_fenced(&self) -> bool { self.fenced.load(Ordering::Acquire) }
+    pub fn mark_fenced(&self) { self.fenced.store(true, Ordering::Release); }
     pub async fn current(&self) -> Manifest { self.state.lock().await.manifest.clone() }
     pub async fn update<F: FnOnce(&mut Manifest)>(&self, mutate: F) -> DbResult<Manifest> {
         self.try_update(|m| { mutate(m); true }).await?.ok_or_else(|| DbError::Internal("unconditional manifest update aborted".into())) }

@@ -2,13 +2,15 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use rust_decimal::Decimal;
-use simpledb_common::{Collation, Datum, DbResult, Row};
+use simpledb_common::{Collation, Datum, DbError, DbResult, Row};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget,
     Query, Select, SelectItem, SetExpr, TableFactor, Value, visit_expressions,
 };
 use crate::expr::{
-    RowScope, eval_expr, expr_collation, normalize_datum_for_collation, object_name_last,
+    Coercibility, RowScope, cmp_datum_collation, combine_collation_info, eval_binary_datum,
+    eval_expr, expr_collation_info, expr_contains_agg, expr_has_subquery, has_explicit_collate,
+    normalize_datum_for_collation, object_name_last,
 };
 use crate::planner::collect_and_conjuncts;
 
@@ -144,6 +146,11 @@ fn is_pure_inner_expr(expr: &Expr, outer_scope: &RowScope, inner_aliases: &HashS
         }).is_break()
 }
 
+fn factor_disallowed_for_unnest(f: &TableFactor) -> bool {
+    matches!(f, TableFactor::Derived { .. })
+        || matches!(f, TableFactor::Table { name, .. } if name.0.len() >= 2 && name.0[name.0.len() - 2].to_string().trim_matches('`').eq_ignore_ascii_case("information_schema"))
+}
+
 fn extract_corr_eqs(
     sel: &Select,
     outer_scope: &RowScope,
@@ -151,11 +158,10 @@ fn extract_corr_eqs(
 ) -> Option<(Vec<CorrEq>, Option<Expr>)> {
     let iwhere = sel.selection.as_ref()?;
     let inner_aliases = collect_inner_aliases(sel);
-    // Verify FROM/JOIN clauses contain no outer refs
     for twj in &sel.from {
-        if matches!(&twj.relation, TableFactor::Derived { .. }) { return None; }
+        if factor_disallowed_for_unnest(&twj.relation) { return None; }
         for j in &twj.joins {
-            if matches!(&j.relation, TableFactor::Derived { .. }) { return None; }
+            if factor_disallowed_for_unnest(&j.relation) { return None; }
             if let sqlparser::ast::JoinOperator::Inner(sqlparser::ast::JoinConstraint::On(e))
                 | sqlparser::ast::JoinOperator::Join(sqlparser::ast::JoinConstraint::On(e))
                 | sqlparser::ast::JoinOperator::LeftOuter(sqlparser::ast::JoinConstraint::On(e))
@@ -173,7 +179,7 @@ fn extract_corr_eqs(
     let mut corr_eqs = Vec::new();
     let mut residual = Vec::new();
     for c in conjuncts {
-        if let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = c {
+        if let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = c && !has_explicit_collate(left) && !has_explicit_collate(right) {
             if let Some((oidx, ocoll)) = resolve_outer_col_only(left, outer_scope, &inner_aliases, inner_cols)
                 && is_pure_inner_expr(right, outer_scope, &inner_aliases, inner_cols)
             {
@@ -235,7 +241,7 @@ fn is_basic_unnestable_query(q: &Query) -> Option<&Select> {
         return None;
     }
     let SetExpr::Select(sel) = &*q.body else { return None; };
-    if sel.from.is_empty() || sel.having.is_some() { return None; }
+    if sel.from.is_empty() || sel.having.is_some() || crate::window::projection_has_window(&sel.projection) { return None; }
     if !matches!(&sel.group_by, GroupByExpr::Expressions(v, _) if v.is_empty()) { return None; }
     Some(sel)
 }
@@ -272,10 +278,10 @@ pub fn try_plan_where_unnest(
     match conjunct {
         Expr::Exists { subquery, negated } => {
             let isel = is_basic_unnestable_query(subquery)?;
-            // Reject aggregates in EXISTS projection (e.g. SELECT COUNT(*) always returns 1 row!)
+            // Reject any aggregate in EXISTS projection (e.g. SELECT COUNT(*)+0 or COUNT(DISTINCT x) always returns 1 row!)
             for item in &isel.projection {
                 if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item
-                    && parse_simple_scalar_agg(e).is_some()
+                    && expr_contains_agg(e)
                 {
                     return None;
                 }
@@ -295,13 +301,14 @@ pub fn try_plan_where_unnest(
             Some(UnnestSpec::Exists { negated: *negated, corr_eqs, inner_query })
         }
         Expr::In { expr: lhs, target: InTarget::Subquery(subquery), negated, .. } => {
+            if expr_has_subquery(lhs) { return None; }
             let isel = is_basic_unnestable_query(subquery)?;
             if isel.projection.len() != 1 { return None; }
             let proj_e = match &isel.projection[0] {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                 _ => return None,
             };
-            if parse_simple_scalar_agg(proj_e).is_some() { return None; }
+            if expr_contains_agg(proj_e) || crate::window::expr_has_window(proj_e) { return None; }
             let inner_cols = inner_cols_for_query(isel);
             let inner_aliases = collect_inner_aliases(isel);
             if expr_refs_outer(proj_e, outer_scope, &inner_aliases, &inner_cols) { return None; }
@@ -315,6 +322,7 @@ pub fn try_plan_where_unnest(
             if matches!(op, BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq) =>
         {
             let try_side = |sq_side: &Expr, other_side: &Expr, sq_on_left: bool| -> Option<UnnestSpec> {
+                if expr_has_subquery(other_side) { return None; }
                 let Expr::Subquery(sq) = sq_side else { return None; };
                 let isel = is_basic_unnestable_query(sq)?;
                 let inner_cols = inner_cols_for_query(isel);
@@ -347,12 +355,9 @@ struct ScalarAggAcc {
 }
 
 impl ScalarAggAcc {
-    fn feed(&mut self, kind: ScalarAggKind, val: Datum) {
-        if kind == ScalarAggKind::CountStar {
-            self.count += 1;
-            return;
-        }
-        if val.is_null() { return; }
+    fn feed(&mut self, kind: ScalarAggKind, val: Datum, val_coll: Collation) -> DbResult<()> {
+        if kind == ScalarAggKind::CountStar { self.count += 1; return Ok(()); }
+        if val.is_null() { return Ok(()); }
         self.count += 1;
         match kind {
             ScalarAggKind::CountExpr | ScalarAggKind::CountStar => {}
@@ -362,13 +367,13 @@ impl ScalarAggAcc {
                         self.sum_i64 = Some(s);
                     } else {
                         self.has_dec = true;
-                        self.sum_dec = Some(Decimal::from(self.sum_i64.unwrap_or(0)) + Decimal::from(*i));
+                        self.sum_dec = Some(Decimal::from(self.sum_i64.unwrap_or(0)).checked_add(Decimal::from(*i)).ok_or_else(|| DbError::DataOutOfRange("aggregate DECIMAL overflow".into()))?);
                     }
                 }
                 Datum::Decimal(d) if !self.has_float => {
                     let base = if self.has_dec { self.sum_dec.unwrap_or(Decimal::ZERO) } else { Decimal::from(self.sum_i64.unwrap_or(0)) };
                     self.has_dec = true;
-                    self.sum_dec = Some(base + *d);
+                    self.sum_dec = Some(base.checked_add(*d).ok_or_else(|| DbError::DataOutOfRange("aggregate DECIMAL overflow".into()))?);
                 }
                 _ => {
                     if !self.has_float {
@@ -383,16 +388,17 @@ impl ScalarAggAcc {
                 }
             },
             ScalarAggKind::Min => {
-                if self.min_val.as_ref().is_none_or(|cur| val.cmp_total(cur) == Ordering::Less) {
+                if self.min_val.as_ref().is_none_or(|cur| cmp_datum_collation(&val, cur, val_coll) == Ordering::Less) {
                     self.min_val = Some(val);
                 }
             }
             ScalarAggKind::Max => {
-                if self.max_val.as_ref().is_none_or(|cur| val.cmp_total(cur) == Ordering::Greater) {
+                if self.max_val.as_ref().is_none_or(|cur| cmp_datum_collation(&val, cur, val_coll) == Ordering::Greater) {
                     self.max_val = Some(val);
                 }
             }
         }
+        Ok(())
     }
 
     fn finalize(&self, kind: ScalarAggKind) -> Datum {
@@ -417,47 +423,46 @@ impl ScalarAggAcc {
     }
 }
 
+#[inline]
+fn corr_eff_coll(ce: &CorrEq, inner_collations: &[Collation], i: usize) -> Collation {
+    if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
+        Collation::Utf8mb4GeneralCi
+    } else {
+        Collation::Utf8mb4Bin
+    }
+}
+
+fn build_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[Collation], idx_of: impl Fn(usize, &CorrEq) -> usize) -> Option<Vec<Datum>> {
+    let mut key = Vec::with_capacity(corr_eqs.len());
+    for (i, ce) in corr_eqs.iter().enumerate() {
+        let v = row.get(idx_of(i, ce))?;
+        if v.is_null() { return None; }
+        key.push(normalize_datum_for_collation(v, corr_eff_coll(ce, inner_collations, i)));
+    }
+    Some(key)
+}
+fn build_inner_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[Collation]) -> Option<Vec<Datum>> {
+    build_corr_key(row, corr_eqs, inner_collations, |i, _| i)
+}
+pub fn build_outer_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[Collation]) -> Option<Vec<Datum>> {
+    build_corr_key(row, corr_eqs, inner_collations, |_, ce| ce.outer_col_idx)
+}
+
 pub fn build_scalar_agg_map(
     kind: ScalarAggKind,
     corr_eqs: &[CorrEq],
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
-) -> HashMap<Vec<Datum>, Datum> {
+) -> DbResult<HashMap<Vec<Datum>, Datum>> {
     let klen = corr_eqs.len();
+    let val_coll = inner_collations.get(klen).copied().unwrap_or(Collation::Utf8mb4Bin);
     let mut groups: HashMap<Vec<Datum>, ScalarAggAcc> = HashMap::new();
     for row in inner_rows {
-        let mut key = Vec::with_capacity(klen);
-        let mut has_null = false;
-        for (i, ce) in corr_eqs.iter().enumerate() {
-            let v = row.get(i).cloned().unwrap_or(Datum::Null);
-            if v.is_null() { has_null = true; break; }
-            let eff_c = if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
-                Collation::Utf8mb4GeneralCi
-            } else {
-                Collation::Utf8mb4Bin
-            };
-            key.push(normalize_datum_for_collation(&v, eff_c));
-        }
-        if has_null { continue; }
+        let Some(key) = build_inner_corr_key(&row, corr_eqs, inner_collations) else { continue; };
         let val = row.get(klen).cloned().unwrap_or(Datum::Null);
-        groups.entry(key).or_default().feed(kind, val);
+        groups.entry(key).or_default().feed(kind, val, val_coll)?;
     }
-    groups.into_iter().map(|(k, acc)| (k, acc.finalize(kind))).collect()
-}
-
-pub fn build_outer_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[Collation]) -> Option<Vec<Datum>> {
-    let mut key = Vec::with_capacity(corr_eqs.len());
-    for (i, ce) in corr_eqs.iter().enumerate() {
-        let v = row.get(ce.outer_col_idx)?;
-        if v.is_null() { return None; }
-        let eff_c = if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
-            Collation::Utf8mb4GeneralCi
-        } else {
-            Collation::Utf8mb4Bin
-        };
-        key.push(normalize_datum_for_collation(v, eff_c));
-    }
-    Some(key)
+    Ok(groups.into_iter().map(|(k, acc)| (k, acc.finalize(kind))).collect())
 }
 
 pub fn apply_exists_unnest(
@@ -467,22 +472,9 @@ pub fn apply_exists_unnest(
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
 ) -> Vec<Row> {
-    let klen = corr_eqs.len();
     let mut set: HashSet<Vec<Datum>> = HashSet::with_capacity(inner_rows.len());
     for ir in inner_rows {
-        let mut key = Vec::with_capacity(klen);
-        let mut ok = true;
-        for (i, ce) in corr_eqs.iter().enumerate() {
-            let v = ir.get(i).cloned().unwrap_or(Datum::Null);
-            if v.is_null() { ok = false; break; }
-            let eff_c = if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
-                Collation::Utf8mb4GeneralCi
-            } else {
-                Collation::Utf8mb4Bin
-            };
-            key.push(normalize_datum_for_collation(&v, eff_c));
-        }
-        if ok { set.insert(key); }
+        if let Some(key) = build_inner_corr_key(&ir, corr_eqs, inner_collations) { set.insert(key); }
     }
     rows.into_iter()
         .filter(|r| {
@@ -502,28 +494,11 @@ pub fn apply_in_unnest(
     inner_collations: &[Collation],
 ) -> DbResult<Vec<Row>> {
     let klen = corr_eqs.len();
-    let val_coll = if expr_collation(lhs_expr, outer_scope).is_case_insensitive()
-        || inner_collations.get(klen).is_some_and(|c| c.is_case_insensitive())
-    {
-        Collation::Utf8mb4GeneralCi
-    } else {
-        Collation::Utf8mb4Bin
-    };
+    let inner_val_coll = inner_collations.get(klen).copied().unwrap_or(Collation::Utf8mb4Bin);
+    let val_coll = combine_collation_info(expr_collation_info(lhs_expr, outer_scope), (inner_val_coll, Coercibility::Column)).0;
     let mut groups: HashMap<Vec<Datum>, (HashSet<Datum>, bool)> = HashMap::new();
     for ir in inner_rows {
-        let mut key = Vec::with_capacity(klen);
-        let mut ok = true;
-        for (i, ce) in corr_eqs.iter().enumerate() {
-            let v = ir.get(i).cloned().unwrap_or(Datum::Null);
-            if v.is_null() { ok = false; break; }
-            let eff_c = if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
-                Collation::Utf8mb4GeneralCi
-            } else {
-                Collation::Utf8mb4Bin
-            };
-            key.push(normalize_datum_for_collation(&v, eff_c));
-        }
-        if !ok { continue; }
+        let Some(key) = build_inner_corr_key(&ir, corr_eqs, inner_collations) else { continue; };
         let elem = ir.get(klen).cloned().unwrap_or(Datum::Null);
         let entry = groups.entry(key).or_insert_with(|| (HashSet::new(), false));
         if elem.is_null() {
@@ -535,20 +510,14 @@ pub fn apply_in_unnest(
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let matched = match build_outer_corr_key(&r, corr_eqs, inner_collations).and_then(|k| groups.get(&k)) {
-            None => negated, // Empty inner set: IN -> false, NOT IN -> true
+            None => negated,
             Some((vset, has_null)) => {
                 let lhs = eval_expr(lhs_expr, &r, outer_scope)?;
                 if lhs.is_null() {
-                    false // SQL 3-valued logic: NULL IN/NOT IN non-empty -> UNKNOWN
+                    false
                 } else {
                     let norm = normalize_datum_for_collation(&lhs, val_coll);
-                    if vset.contains(&norm) {
-                        !negated
-                    } else if *has_null {
-                        false // SQL 3-valued logic: x NOT IN (..., NULL) -> UNKNOWN
-                    } else {
-                        negated
-                    }
+                    if vset.contains(&norm) { !negated } else if *has_null { false } else { negated }
                 }
             }
         };
@@ -569,13 +538,18 @@ pub fn apply_scalar_agg_cmp_unnest(
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
 ) -> DbResult<Vec<Row>> {
-    let agg_map = build_scalar_agg_map(agg_kind, corr_eqs, inner_rows, inner_collations);
+    let agg_map = build_scalar_agg_map(agg_kind, corr_eqs, inner_rows, inner_collations)?;
     let empty_val = if matches!(agg_kind, ScalarAggKind::CountStar | ScalarAggKind::CountExpr) {
         Datum::Int64(0)
     } else {
         Datum::Null
     };
-    let lhs_coll = expr_collation(lhs_expr, outer_scope);
+    let inner_val_coll = if matches!(agg_kind, ScalarAggKind::Min | ScalarAggKind::Max) {
+        inner_collations.get(corr_eqs.len()).copied().unwrap_or(Collation::Utf8mb4Bin)
+    } else {
+        Collation::Utf8mb4Bin
+    };
+    let eff_coll = combine_collation_info(expr_collation_info(lhs_expr, outer_scope), (inner_val_coll, Coercibility::Column)).0;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let other_v = eval_expr(lhs_expr, &r, outer_scope)?;
@@ -584,21 +558,9 @@ pub fn apply_scalar_agg_cmp_unnest(
             .unwrap_or_else(|| empty_val.clone());
         let (lv, rv) = if subquery_on_left { (sq_v, other_v) } else { (other_v, sq_v) };
         if lv.is_null() || rv.is_null() { continue; }
-        let ord = if lhs_coll.is_case_insensitive() && matches!((&lv, &rv), (Datum::String(_), Datum::String(_))) {
-            crate::expr::cmp_datum_collation(&lv, &rv, lhs_coll)
-        } else {
-            lv.cmp_sql(&rv)
-        };
-        let keep = match op {
-            BinaryOperator::Eq => ord == Ordering::Equal,
-            BinaryOperator::NotEq => ord != Ordering::Equal,
-            BinaryOperator::Lt => ord == Ordering::Less,
-            BinaryOperator::LtEq => ord != Ordering::Greater,
-            BinaryOperator::Gt => ord == Ordering::Greater,
-            BinaryOperator::GtEq => ord != Ordering::Less,
-            _ => false,
-        };
-        if keep { out.push(r); }
+        if eval_binary_datum(&lv, op, &rv, eff_coll)?.as_bool() == Some(true) {
+            out.push(r);
+        }
     }
     Ok(out)
 }

@@ -1,8 +1,13 @@
 package io.simpledb.sdk;
 
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class SimpleDbClientTest {
     private static void check(boolean cond, String msg) {
@@ -79,6 +84,61 @@ public final class SimpleDbClientTest {
         }
         if ((httpUrl == null || httpUrl.isEmpty()) && (mtlsUrl == null || mtlsUrl.isEmpty())) {
             System.out.println("Set SIMPLEDB_URL / SIMPLEDB_MTLS_URL to run live Java SDK tests.");
+        }
+        testWithTransactionNoDoubleCommitOnAmbiguous503();
+    }
+
+    private static void testWithTransactionNoDoubleCommitOnAmbiguous503() {
+        try {
+            AtomicInteger commitCalls = new AtomicInteger(0);
+            HttpServer srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            srv.createContext("/", ex -> {
+                String path = ex.getRequestURI().getPath();
+                int code = 200;
+                String body = "{\"rolled_back\":true}";
+                if ("/v1/tx/begin".equals(path)) {
+                    body = "{\"tx_id\":\"tx-java\",\"read_lsn\":1,\"expires_in_secs\":30,\"node_role\":\"primary\"}";
+                } else if ("/v1/query".equals(path)) {
+                    body = "{\"columns\":[],\"rows\":[],\"rows_affected\":1,\"lsn\":2,\"node_role\":\"primary\",\"execution_ms\":0.1}";
+                } else if ("/v1/tx/commit".equals(path)) {
+                    commitCalls.incrementAndGet();
+                    code = 503;
+                    body = "{\"error\":{\"code\":1205,\"sql_state\":\"HY000\",\"message\":\"ambiguous\",\"retryable\":true}}";
+                }
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                ex.getResponseHeaders().add("Content-Type", "application/json");
+                ex.sendResponseHeaders(code, bytes.length);
+                try (OutputStream os = ex.getResponseBody()) {
+                    os.write(bytes);
+                }
+            });
+            srv.start();
+            try {
+                int port = srv.getAddress().getPort();
+                SimpleDbOptions opts = SimpleDbOptions.of("http://127.0.0.1:" + port);
+                opts.maxRetries = 2;
+                opts.baseBackoffMs = 5;
+                SimpleDbClient cli = new SimpleDbClient(opts);
+                AtomicInteger fnCalls = new AtomicInteger(0);
+                boolean failed = false;
+                try {
+                    cli.withTransaction("repeatable_read", tx -> {
+                        fnCalls.incrementAndGet();
+                        tx.query("INSERT INTO x VALUES (1)");
+                        return null;
+                    });
+                } catch (SimpleDbError err) {
+                    failed = err.httpStatus() == 503;
+                }
+                check(failed, "expected 503 error from ambiguous commit");
+                check(fnCalls.get() == 1, "withTransaction re-ran closure on ambiguous commit: " + fnCalls.get());
+                check(commitCalls.get() == 3, "expected 3 commit attempts with same Idempotency-Key, got " + commitCalls.get());
+                System.out.println("[PASS] Java SDK no-double-commit on ambiguous 503 verified");
+            } finally {
+                srv.stop(0);
+            }
+        } catch (Exception e) {
+            throw new RuntimeException(e);
         }
     }
 }

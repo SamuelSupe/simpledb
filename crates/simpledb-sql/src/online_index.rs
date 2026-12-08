@@ -28,8 +28,20 @@ idempotency: Option<(String, Bytes)>, ) -> DbResult<IndexBuildJob> { let tname =
     let job_id = short_id("idxjob", 12);
     let initial = IndexBuildJob { job_id: job_id.clone(), tenant_id: tenant.tenant_id, database: database.clone(), table: schema.name.clone(), index_name: idx_name, state: "backfilling".into(), rows_scanned: 0, error: None };
     jobs.insert(job_id.clone(), initial.clone());
+    if jobs.len() > 256 {
+        let done_ids: Vec<String> = jobs.iter().filter(|e| e.value().state != "backfilling").map(|e| e.key().clone()).take(jobs.len().saturating_sub(128)).collect();
+        for did in done_ids { jobs.remove(&did); }
+    }
     let fut = run_backfill_and_finalize(engine, txn_mgr, catalog, tenants, jobs.clone(), tenant, database, schema.name.clone(), schema.table_id, phase_a_lsn, idx, job_id.clone(), blob_inline_threshold, (!async_mode).then_some(idempotency).flatten());
-    if async_mode { tokio::spawn(async move { let _ = fut.await; }); Ok(initial) } else { fut.await?; Ok(jobs.get(&job_id).map(|e| e.value().clone()).unwrap_or(initial)) }
+    if async_mode {
+        tokio::spawn(async move { let _ = fut.await; });
+        Ok(initial)
+    } else {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move { let _ = ack_tx.send(fut.await); });
+        ack_rx.await.map_err(|_| DbError::Internal("online index build task aborted".into()))??;
+        Ok(jobs.get(&job_id).map(|e| e.value().clone()).unwrap_or(initial))
+    }
     }
 async fn ensure_tenant_active(tenants: &TenantRegistry, tenant: &TenantContext) -> DbResult<()> {
     if let Some(m) = tenants.get_tenant_arc(&tenant.tenant_slug).await? && m.status != TenantStatus::Active {
@@ -44,7 +56,7 @@ idx: IndexDef, job_id: String, blob_inline_threshold: usize, final_idem: Option<
     let schema = catalog.get_table_arc(tenant.tenant_id, &database, &table_name, None).await?.ok_or_else(|| DbError::TableNotFound(table_name.clone()))?;
     let pfx = encode_table_row_prefix(tenant.tenant_id, schema.table_id); let (end, mut scanned) = (prefix_end(&pfx).unwrap(), 0u64);
     let backfill_res: DbResult<()> = async { let deadline = Instant::now() + Duration::from_secs(5);
-        while txn_mgr.min_active_rw_snapshot_lsn() < phase_a_lsn { if Instant::now() >= deadline { return Err(DbError::LockWaitTimeout); }
+        while txn_mgr.min_active_rw_snapshot_lsn_for_tenant(tenant.tenant_id) < phase_a_lsn { if Instant::now() >= deadline { return Err(DbError::LockWaitTimeout); }
             tokio::time::sleep(Duration::from_millis(5)).await; } let mut cursor = pfx.clone(); loop {
             let chunk: Vec<Bytes> = scoped.scan_limit(&cursor, &end, engine.visible_lsn(), BACKFILL_BATCH_SIZE).await?.into_iter().map(|(k, _)| k).collect();
             if chunk.is_empty() { break; }
@@ -79,7 +91,14 @@ idx: IndexDef, job_id: String, blob_inline_threshold: usize, final_idem: Option<
             let _wgate = txn_mgr.acquire_tenant_write_gate(tenant.tenant_id).await;
             if ensure_tenant_active(&tenants, &tenant).await.is_ok() && let Ok(raw_tx) = txn_mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false) {
             let mut tx_rb = EphemeralTxGuard::new(&txn_mgr, raw_tx);
-            if let Some(mut cs) = catalog.get_table_for_update(tenant.tenant_id, &database, &table_name, &mut tx_rb, txn_mgr.lock_manager()).await.ok().flatten() && cs.table_id == expected_table_id {
+            let rb_table_name = match catalog.get_table_for_update(tenant.tenant_id, &database, &table_name, &mut tx_rb, txn_mgr.lock_manager()).await.ok().flatten() {
+                Some(cs) if cs.table_id == expected_table_id => Some(cs),
+                _ => match catalog.list_tables(tenant.tenant_id, &database, Some(&tx_rb)).await.ok().and_then(|ts| ts.into_iter().find(|t| t.table_id == expected_table_id)) {
+                    Some(renamed) => catalog.get_table_for_update(tenant.tenant_id, &database, &renamed.name, &mut tx_rb, txn_mgr.lock_manager()).await.ok().flatten().filter(|cs| cs.table_id == expected_table_id),
+                    None => None,
+                },
+            };
+            if let Some(mut cs) = rb_table_name {
             cs.indexes.retain(|i| i.index_id != idx.index_id);
             let _ = catalog.save_table_schema(tenant.tenant_id, &cs, &mut tx_rb, txn_mgr.lock_manager()).await;
             let idx_pfx = match idx.kind { IndexKind::Inverted(_) | IndexKind::MultiValued { .. } => encode_inverted_index_prefix(tenant.tenant_id, cs.table_id, idx.index_id), _ => encode_index_prefix(tenant.tenant_id, cs.table_id, idx.index_id) };

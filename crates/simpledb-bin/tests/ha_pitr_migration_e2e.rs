@@ -1053,3 +1053,105 @@ async fn deep_audit_router_role_health_tx_readonly_routing_and_replica_begin_rej
     replica.shutdown().await;
     primary.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_pitr_min_retained_gc_ts_as_of_lsn_guard_and_router_cas_aba_guard() {
+    use simpledb_router::{CellPool, PersistedCellSpec, PersistedRouterTopology, RouterDirectory, router_topology_version_path};
+    use simpledb_storage::ObjectStoreClient;
+
+    // 1. PITR restore MUST set min_retained_gc_ts = target_lsn, and queries/schema at as_of_lsn < target_lsn MUST fail (not return corrupt/empty rows)!
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_store = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
+    let dst_store = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let mk_scfg = |s: ObjectStoreConfig| StorageConfig { object_store: s, group_commit_interval_ms: 2, ..StorageConfig::default() };
+
+    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "pitr-c1", mk_scfg(src_store.clone()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let c = http();
+    assert_eq!(c.post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "CREATE TABLE hist_t (id BIGINT PRIMARY KEY, val VARCHAR(32))"})).send().await.unwrap().status(), 200);
+    let r1: Value = c.post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "INSERT INTO hist_t VALUES (1, 'v1')"})).send().await.unwrap().json().await.unwrap();
+    let lsn_v1 = r1["lsn"].as_u64().unwrap();
+    let r2: Value = c.post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "UPDATE hist_t SET val = 'v2' WHERE id = 1"})).send().await.unwrap().json().await.unwrap();
+    let lsn_v2 = r2["lsn"].as_u64().unwrap();
+    assert!(lsn_v2 > lsn_v1);
+    assert_eq!(c.post(format!("{}/v1/query", primary.url())).json(&json!({"sql": "UPDATE hist_t SET val = 'v3_bad' WHERE id = 1"})).send().await.unwrap().status(), 200);
+    primary.shutdown().await;
+
+    let rep = restore_pitr(&src_store, &dst_store, PitrTarget::Lsn(lsn_v2)).await.unwrap();
+    assert_eq!(rep.resolved_target_lsn, lsn_v2);
+
+    let restored = start_primary_node("127.0.0.1:0".parse().unwrap(), "pitr-c1", mk_scfg(dst_store), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    assert_eq!(restored.state.current_runtime().sql.storage().min_retained_gc_ts(), lsn_v2, "PITR manifest must set min_retained_gc_ts = target_lsn");
+
+    // Exact target_lsn query MUST succeed and return 'v2'
+    let ok_resp = c.post(format!("{}/v1/query", restored.url()))
+        .header("x-db-as-of-lsn", lsn_v2.to_string())
+        .json(&json!({"sql": "SELECT val FROM hist_t WHERE id = 1"}))
+        .send().await.unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    let ok_json: Value = ok_resp.json().await.unwrap();
+    assert_eq!(ok_json["rows"], json!([["v2"]]));
+
+    // Historical query BEFORE target_lsn (lsn_v1 < target_lsn) MUST return error (never silently corrupt/empty)!
+    let stale_q = c.post(format!("{}/v1/query", restored.url()))
+        .header("x-db-as-of-lsn", lsn_v1.to_string())
+        .json(&json!({"sql": "SELECT val FROM hist_t WHERE id = 1"}))
+        .send().await.unwrap();
+    assert!(!stale_q.status().is_success(), "as_of_lsn < PITR target_lsn must fail");
+    let stale_q_txt = stale_q.text().await.unwrap();
+    assert!(stale_q_txt.contains("precedes compacted GC watermark"), "expected GC watermark error, got: {stale_q_txt}");
+
+    // /v1/schema?as_of_lsn=<lsn_v1> MUST also fail!
+    let stale_sch = c.get(format!("{}/v1/schema?database=default&as_of_lsn={lsn_v1}", restored.url())).send().await.unwrap();
+    assert!(!stale_sch.status().is_success(), "/v1/schema at as_of_lsn < min_retained_gc_ts must fail");
+    restored.shutdown().await;
+
+    // 2. Active-Active Router CAS topology: lagging router past >64 GC'd revisions syncs cleanly AND never orphans updates via ABA resurrection
+    let topo_store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let dir_a = RouterDirectory::new(CellPool::new("default", "http://127.0.0.1:4000".into(), vec![]));
+    let dir_b = RouterDirectory::new(CellPool::new("default", "http://127.0.0.1:4000".into(), vec![]));
+    dir_a.set_topology_store(topo_store.clone());
+    dir_b.set_topology_store(topo_store.clone());
+
+    // Both routers sync to rev 1
+    dir_a.cas_mutate_topology(|d| { d.upsert_cell("cell-init".into(), "http://127.0.0.1:4001".into(), vec![]); }).await.unwrap();
+    assert!(dir_b.sync_topology_from_store().await.unwrap());
+    assert_eq!(dir_a.topology_revision(), 1);
+    assert_eq!(dir_b.topology_revision(), 1);
+
+    // Router B advances 72 revisions (exceeding KEEP=64 -> GC deletes rev 1..=9!)
+    for i in 0..72u64 {
+        let cid = format!("cell-b-{i}");
+        let url = format!("http://127.0.0.1:{}", 5000 + i);
+        dir_b.cas_mutate_topology(|d| { d.upsert_cell(cid.clone(), url.clone(), vec![]); }).await.unwrap();
+    }
+    assert_eq!(dir_b.topology_revision(), 73);
+    assert!(topo_store.get(&router_topology_version_path(2)).await.unwrap().is_none(), "old rev 2 must have been GC'd");
+
+    // Router A wakes up still at rev 1 and mutates topology -> must catch up past >64 GC'd revisions to 73 and commit at 74!
+    dir_a.cas_mutate_topology(|d| { d.upsert_cell("cell-a-late".into(), "http://127.0.0.1:6001".into(), vec![]); }).await.unwrap();
+    assert_eq!(dir_a.topology_revision(), 74);
+    assert!(topo_store.get(&router_topology_version_path(2)).await.unwrap().is_none(), "must NOT resurrect GC'd rev 2");
+    assert!(dir_b.sync_topology_from_store().await.unwrap());
+    assert_eq!(dir_b.topology_revision(), 74);
+    assert!(dir_b.cells.contains_key("cell-a-late"), "Router A's update must be visible to Router B");
+    assert!(dir_a.cells.contains_key("cell-b-71"), "Router B's updates must be visible to Router A");
+
+    // Also verify post-write ABA detection explicitly when rev `next_rev` sits below an existing gap `> next_rev + 1`
+    let gap_store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let high_topo = PersistedRouterTopology {
+        revision: 80,
+        cells: vec![PersistedCellSpec { cell_id: "default".into(), primary_url: "http://127.0.0.1:4000".into(), primary_term: 1, replica_urls: vec![], ha_storage: None, ha_coordinator: None }],
+        tenant_bindings: [("t_high".into(), "default".into())].into_iter().collect(),
+        write_nonce: None,
+        prev_nonce: None,
+    };
+    gap_store.put(&router_topology_version_path(80), bytes::Bytes::from(serde_json::to_vec(&high_topo).unwrap())).await.unwrap();
+    let dir_c = RouterDirectory::new(CellPool::new("default", "http://127.0.0.1:4000".into(), vec![]));
+    dir_c.set_topology_store(gap_store.clone());
+    dir_c.cas_mutate_topology(|d| { d.bind_tenant_to_cell("t_c".into(), "default".into()); }).await.unwrap();
+    assert_eq!(dir_c.topology_revision(), 81);
+    assert!(gap_store.get(&router_topology_version_path(1)).await.unwrap().is_none());
+    assert_eq!(dir_c.tenant_cell_ids.get("t_high").map(|v| v.value().clone()), Some("default".into()));
+    assert_eq!(dir_c.tenant_cell_ids.get("t_c").map(|v| v.value().clone()), Some("default".into()));
+}

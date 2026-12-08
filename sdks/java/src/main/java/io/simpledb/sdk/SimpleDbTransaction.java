@@ -55,16 +55,17 @@ public final class SimpleDbTransaction implements AutoCloseable {
             } catch (SimpleDbError err) {
                 int st = err.httpStatus();
                 if (st == 429 && attempt + 1 < maxAttempts) continue;
-                if (st == 0) {
+                if (st == 0 || st == 502 || st == 503 || st == 504) {
                     priorTransportErr = err;
                     if (attempt + 1 < maxAttempts) continue;
+                    closed = true;
                     throw err;
                 }
-                if (st == 404 && priorTransportErr != null) {
+                if (priorTransportErr != null) {
                     closed = true;
                     throw priorTransportErr;
                 }
-                if (st == 404 || st == 502 || st == 503 || st == 504) {
+                if (st == 404) {
                     closed = true;
                 }
                 throw err;

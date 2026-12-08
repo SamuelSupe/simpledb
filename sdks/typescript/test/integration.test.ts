@@ -91,3 +91,39 @@ describe("SimpleDB TypeScript SDK live integration", { skip: !URL }, () => {
     assert.ok(Array.isArray(audit.events));
   });
 });
+
+describe("SimpleDB TypeScript SDK commit retry safety", () => {
+  it("never re-runs withTransaction closure on ambiguous 503 commit error", async () => {
+    let commitCalls = 0;
+    const mockFetch: typeof globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/v1/tx/begin")) {
+        return new Response(JSON.stringify({ tx_id: "tx-ts", read_lsn: 1, expires_in_secs: 30, node_role: "primary" }), { status: 200 });
+      }
+      if (url.endsWith("/v1/query")) {
+        return new Response(JSON.stringify({ columns: [], rows: [], rows_affected: 1, lsn: 2, node_role: "primary", execution_ms: 0.1 }), { status: 200 });
+      }
+      if (url.endsWith("/v1/tx/commit")) {
+        commitCalls++;
+        return new Response(JSON.stringify({ error: { code: 1205, sql_state: "HY000", message: "ambiguous", retryable: true } }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ rolled_back: true }), { status: 200 });
+    };
+
+    const db = new SimpleDbClient({
+      url: "http://127.0.0.1:1",
+      retry: { maxRetries: 2, baseBackoffMs: 5, maxBackoffMs: 20 },
+      fetch: mockFetch,
+    });
+    let fnCalls = 0;
+    await assert.rejects(
+      db.withTransaction(async (tx) => {
+        fnCalls++;
+        await tx.query("INSERT INTO x VALUES (?)", [new Uint8Array([1, 2, 3])]);
+      }),
+      (err: unknown) => err instanceof SimpleDbError && err.httpStatus === 503,
+    );
+    assert.equal(fnCalls, 1, "withTransaction must NOT re-run closure on ambiguous 503 commit");
+    assert.equal(commitCalls, 3, "commit must retry with same Idempotency-Key");
+  });
+});

@@ -179,7 +179,8 @@ async fn shutdown_signal() {
             let r = start_replica_node_with_options("127.0.0.1:0".parse()?, "default", scfg.clone(), TxnConfig::default(), acfg.clone(), Some(primary.url()), nopts.clone()).await?;
             rurls.push(r.url()); reps.push(r); }
             let router = start_router_node_with_options(listen, primary.url(), rurls, RouterOptions { tls: tls.to_config()?, admin_token, ..RouterOptions::default() }).await?;
-            tracing::info!("SimpleDB Standalone ready at {} (1 Primary + {replicas} Replicas, storage={storage}, ui={}/ui)", router.url(), router.url());
+            let safe_storage = simpledb_common::config::redact_storage_uri(&storage);
+            tracing::info!("SimpleDB Standalone ready at {} (1 Primary + {replicas} Replicas, storage={safe_storage}, ui={}/ui)", router.url(), router.url());
             shutdown_signal().await; router.shutdown().await; for r in reps { r.shutdown().await; } primary.shutdown().await; }
         Command::Pitr { source, target, cell_id, to_lsn, to_time, coord } => {
             let (src, dst) = (parse_uri(Some(&source))?.unwrap(), parse_uri(Some(&target))?.unwrap()); let pt = match (to_lsn, to_time) {

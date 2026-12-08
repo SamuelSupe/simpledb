@@ -64,8 +64,21 @@ async fn parent_row_exists_and_lock(ctx: &ExecCtx<'_>, tx: &mut Transaction, par
 pub fn enforce_parent_foreign_keys<'a>(ctx: &'a ExecCtx<'a>, tx: &'a mut Transaction, parent: &'a TableSchema, old_parent_row: &'a Row, new_parent_row: Option<&'a Row>, depth: usize) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
     Box::pin(async move { if !parent.has_inbound_fks { return Ok(()); }
         if depth > MAX_CASCADE_DEPTH { return Err(DbError::ForeignKeyReferenced(format!("foreign key cascade depth limit ({MAX_CASCADE_DEPTH}) exceeded on '{}'", parent.name))); }
-        for (child, fk) in ctx.catalog.list_inbound_fks(ctx.tenant.tenant_id, ctx.database, &parent.name, Some(tx)).await?.iter() {
-            enforce_single_fk(ctx, tx, parent, child, fk, old_parent_row, new_parent_row, depth).await?; } Ok(()) }) }
+        // Discover inbound FK child tables from both current visible_lsn (to catch concurrently created children) and tx.write_buffer.
+        let mut child_names: Vec<String> = Vec::new();
+        for (c, _) in ctx.catalog.list_inbound_fks(ctx.tenant.tenant_id, ctx.database, &parent.name, None).await?.iter() {
+            if !child_names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) { child_names.push(c.name.clone()); }
+        }
+        for (c, _) in ctx.catalog.list_inbound_fks(ctx.tenant.tenant_id, ctx.database, &parent.name, Some(tx)).await?.iter() {
+            if !child_names.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) { child_names.push(c.name.clone()); }
+        }
+        for cname in child_names {
+            let Some(child) = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, &cname, tx, ctx.lock_mgr).await? else { continue; };
+            for fk in child.foreign_keys.iter().filter(|f| f.ref_table.eq_ignore_ascii_case(&parent.name)) {
+                enforce_single_fk(ctx, tx, parent, &child, fk, old_parent_row, new_parent_row, depth).await?;
+            }
+        }
+        Ok(()) }) }
 #[allow(clippy::too_many_arguments)]
 async fn enforce_single_fk(ctx: &ExecCtx<'_>, tx: &mut Transaction, parent: &TableSchema, child: &TableSchema, fk: &ForeignKeyDef, old_parent_row: &Row, new_parent_row: Option<&Row>, depth: usize) -> DbResult<()> {
     let ridxs: Vec<usize> = fk.ref_columns.iter().map(|c| parent.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))).collect::<DbResult<_>>()?;

@@ -38,7 +38,10 @@ pub fn populate_generated_columns(schema: &TableSchema, row: &mut Row) -> DbResu
             if !col.nullable && casted.is_null() { return Err(DbError::NotNullViolation(col.name.clone())); } row[i] = casted; } } Ok(()) }
 async fn resolve_blob(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, table_id: u32, epk: &[u8], col_id: u16, current_read: bool) -> DbResult<Datum> {
     let bkey = encode_blob_key(ctx.scoped.tenant_id(), table_id, epk, col_id); let bytes = if current_read {
-        match tx { Some(t) => match t.write_buffer.get(&bkey)? { Some(b) => b, None => ctx.scoped.get(&bkey, ctx.engine.visible_lsn()).await? }, None => ctx.scoped.get(&bkey, ctx.engine.visible_lsn()).await? }
+        match tx {
+            Some(t) => match t.write_buffer.get(&bkey)? { Some(b) => b, None => { let vis = ctx.engine.visible_lsn(); t.observe_read_ts(vis); ctx.scoped.get(&bkey, vis).await? } },
+            None => ctx.scoped.get(&bkey, ctx.engine.visible_lsn()).await?,
+        }
         } else {
         match tx { Some(t) => t.get_snapshot(ctx.engine, ctx.scoped, &bkey).await?, None => ctx.scoped.get(&bkey, ctx.snapshot_lsn).await? }
         }; Ok(bytes.map_or(Datum::Null, |b| Datum::Jsonb(Jsonb::from_trusted_bytes(b)))) }
@@ -65,7 +68,7 @@ pub async fn find_unique_conflict_pk(ctx: &ExecCtx<'_>, tx: &mut Transaction, sc
     Ok(find_all_unique_conflict_pks(ctx, tx, schema, row).await?.into_iter().next()) }
 pub async fn find_all_unique_conflict_pks(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, row: &Row) -> DbResult<Vec<Bytes>> {
     let (tid, mut out) = (ctx.scoped.tenant_id(), Vec::new()); for idx in &schema.indexes {
-        if idx.state != IndexState::Ready || !idx.is_unique || !matches!(idx.kind, IndexKind::BTree | IndexKind::Functional { .. }) { continue; }
+        if !matches!(idx.state, IndexState::Ready | IndexState::WriteOnly) || !idx.is_unique || !matches!(idx.kind, IndexKind::BTree | IndexKind::Functional { .. }) { continue; }
         let vals = eval_index_values(schema, idx, row)?; if vals.iter().any(Datum::is_null) { continue; }
         if let Some(ex) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_index_key(tid, schema.table_id, idx.index_id, &vals, None), LockMode::Exclusive).await? && !out.contains(&ex) {
             out.push(ex); } } Ok(out) }

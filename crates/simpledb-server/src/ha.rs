@@ -30,29 +30,66 @@ existing_coord: Option<Arc<dyn LeaseBackend>>, mut shutdown_rx: watch::Receiver<
         { let (st, ha_c, adv) = (state.clone(), ha.clone(), advertise_url.clone()); tokio::spawn(async move { notify_router_primary(&st, &ha_c, &adv, term).await; }); }
         let (mut last_renew_ok, mut ticker) = (Instant::now(), tokio::time::interval(renew_every));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop { tokio::select! {
-            res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { let _ = coord.revoke_lease(&lease).await; break; },
+        loop {
+            if *shutdown_rx.borrow() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
+                break;
+            }
+            tokio::select! {
+            res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; },
             _ = ticker.tick() => { let rt = state.current_runtime();
-            if rt.role != NodeRole::Primary { let _ = coord.revoke_lease(&lease).await; break; }
-            if rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) { demote_primary(&state); let _ = coord.revoke_lease(&lease).await; break; }
-            match coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch()).await { Ok(true) => last_renew_ok = Instant::now(),
-            Ok(false) => { tracing::warn!("HA primary term {} preempted or lease expired — stepping down & fencing", lease.record.term);
-            demote_primary(&state); let _ = coord.revoke_lease(&lease).await;
-            if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; } Err(e) => {
-            tracing::warn!("HA lease renewal error: {e}");
-            if last_renew_ok.elapsed() >= fence_ttl { tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary"); demote_primary(&state); let _ = coord.revoke_lease(&lease).await; if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
-            } } } } } }) }
-pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url: String, follower_stop_tx: watch::Sender<bool>, mut shutdown_rx: watch::Receiver<bool>) {
+            if rt.role != NodeRole::Primary { let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; }
+            if rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) { demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; }
+            let rem = fence_ttl.saturating_sub(last_renew_ok.elapsed());
+            if rem.is_zero() {
+                tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary");
+                demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
+                if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break;
+            }
+            match tokio::time::timeout(rem, coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch())).await {
+                Ok(Ok(true)) => last_renew_ok = Instant::now(),
+                Ok(Ok(false)) => { tracing::warn!("HA primary term {} preempted or lease expired — stepping down & fencing", lease.record.term);
+                    demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
+                    if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
+                Ok(Err(e)) => {
+                    tracing::warn!("HA lease renewal error: {e}");
+                    if last_renew_ok.elapsed() >= fence_ttl { tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary"); demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
+                }
+                Err(_) => {
+                    tracing::error!("HA lease renewal timed out past fence deadline — self-fencing primary");
+                    demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
+                    if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break;
+                }
+            } } } } }) }
+pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url: String, follower_stop_tx: watch::Sender<bool>, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let (Ok(coord), Ok(client)) = (build_lease_backend(&state.storage_cfg.coordinator, Some(&state.storage_cfg.object_store)).await, build_http_client(state.client_tls.as_ref(), 4, 2)) else { return; };
+        let client = match build_http_client(state.client_tls.as_ref(), 4, 2) {
+            Ok(c) => c,
+            Err(e) => { tracing::error!("HA standby HTTP client init failed: {e}"); return; }
+        };
+        let coord = loop {
+            if *shutdown_rx.borrow() { return; }
+            match build_lease_backend(&state.storage_cfg.coordinator, Some(&state.storage_cfg.object_store)).await {
+                Ok(c) => break c,
+                Err(e) => {
+                    tracing::warn!("HA standby lease coordinator init failed (retrying): {e}");
+                    tokio::select! {
+                        res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { return; },
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+            }
+        };
         let (ttl, mut ticker) = (Duration::from_millis(ha.lease_ttl_ms.max(600)), tokio::time::interval(Duration::from_millis((ha.lease_ttl_ms / 4).clamp(100, 500))));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (mut failover_rx, mut last_seen_key, mut last_progress) = (coord.subscribe_failover_trigger(shutdown_rx.clone()).await.ok().flatten(), None::<(u64, u64)>, Instant::now());
-        loop { let immediate_trigger = tokio::select! {
+        loop {
+            if *shutdown_rx.borrow() || state.role() == NodeRole::Primary { break; }
+            let immediate_trigger = tokio::select! {
             res = shutdown_rx.changed() => { if res.is_err() || *shutdown_rx.borrow() { break; } continue; }
             ev = recv_failover_opt(&mut failover_rx) => match ev { Some(LeaseWatchEvent::ExpiredOrDeleted) => true,
             Some(LeaseWatchEvent::Updated(rec)) => { last_seen_key = Some((rec.term, rec.lease_seq)); last_progress = Instant::now(); continue; }
-            None => { failover_rx = None; continue; } }, _ = ticker.tick() => false, }; if state.role() == NodeRole::Primary { break; }
+            None => { failover_rx = None; continue; } }, _ = ticker.tick() => false, }; if *shutdown_rx.borrow() || state.role() == NodeRole::Primary { break; }
             let expected_term = if !immediate_trigger { let Ok(lease_opt) = coord.read_lease().await else { continue; };
             let (cur_key, leader_url) = match &lease_opt { Some(l) => (Some((l.term, l.lease_seq)), Some(l.advertise_url.as_str())), None => (None, None) };
             if cur_key != last_seen_key { last_seen_key = cur_key; last_progress = Instant::now(); continue; }
@@ -67,12 +104,20 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
             let claimed = match claim_res {
             Ok(Some(l)) => l, Ok(None) => { last_progress = Instant::now(); continue; } Err(e) => { tracing::warn!("HA term claim error: {e}"); continue; }
             };
+            if *shutdown_rx.borrow() { let _ = coord.revoke_lease(&claimed).await; break; }
             match PrimaryStorage::open_with_lease_context(state.storage_cfg.clone(), claimed.record.term, claimed.backend_lease_id).await {
             Ok(primary) => { let (new_epoch, mut active_lease) = (primary.writer_epoch(), claimed);
             active_lease.record.writer_epoch = new_epoch;
+            let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_"]).await;
             match build_node_runtime(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), &state.storage_cfg, state.txn_cfg.clone()).await {
             Ok(new_rt) => {
+            if *shutdown_rx.borrow() {
+                let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; break;
+            }
             if matches!(coord.publish_lease(&active_lease).await, Ok(true)) {
+            if *shutdown_rx.borrow() {
+                let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; break;
+            }
             let _ = follower_stop_tx.send(true);
             state.ha_term.store(active_lease.record.term, Ordering::Release);
             state.ha_demoted.store(false, Ordering::Release);
@@ -85,10 +130,18 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
             }
             Err(e) => { let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; tracing::error!("HA promotion runtime build failed: {e}"); }
             } } Err(e) => { let _ = coord.revoke_lease(&claimed).await; tracing::error!("HA promotion PrimaryStorage::open failed: {e}"); }
-            } } }); }
+            } } }) }
 async fn notify_router_primary(state: &AppState, ha: &HaConfig, advertise_url: &str, term: u64) {
     let Some(ref rurl) = ha.router_url else { return; };
     let Ok(client) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return; };
-    let mut rb = client.put(format!("{}/v1/router/cells/{}/primary", rurl.trim_end_matches('/'), state.cell_id)).timeout(Duration::from_secs(3)).json(&json!({ "primary_url": advertise_url, "term": term }));
-    if let Some(ref tok) = ha.router_admin_token { rb = rb.header("authorization", format!("Bearer {tok}")); }
-    if let Err(e) = rb.send().await { tracing::warn!("HA router notification failed: {e}"); } }
+    let url = format!("{}/v1/router/cells/{}/primary", rurl.trim_end_matches('/'), state.cell_id);
+    for attempt in 0..5u32 {
+        let mut rb = client.put(&url).timeout(Duration::from_secs(3)).json(&json!({ "primary_url": advertise_url, "term": term }));
+        if let Some(ref tok) = ha.router_admin_token { rb = rb.header("authorization", format!("Bearer {tok}")); }
+        match rb.send().await {
+            Ok(resp) if resp.status().is_success() => return,
+            Ok(resp) => tracing::warn!(attempt, status = %resp.status(), "HA router notification returned non-success"),
+            Err(e) => tracing::warn!(attempt, "HA router notification failed: {e}"),
+        }
+        if attempt + 1 < 5 { tokio::time::sleep(Duration::from_millis(100u64 << attempt)).await; }
+    } }

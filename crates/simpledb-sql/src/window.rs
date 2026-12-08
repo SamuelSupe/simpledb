@@ -1,81 +1,68 @@
 use std::cmp::Ordering; use std::collections::{HashMap, VecDeque}; use rust_decimal::Decimal; use rust_decimal::prelude::ToPrimitive;
 use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, Row}; use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
-    OrderByExpr, OrderBySort, SelectItem, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, }; use crate::expr::{
-    ColumnBinding, RowScope, cmp_datum_collation, eval_arithmetic, eval_expr, expr_collation,
-    fn_arg_exprs, normalize_datum_for_collation, object_name_last, };
+    BinaryOperator, Expr, Function, Ident, OrderByExpr, OrderBySort, SelectItem, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, }; use crate::expr::{
+    ColumnBinding, RowScope, cmp_datum_collation, eval_arithmetic, eval_expr, expr_any_no_subquery,
+    expr_collation, expr_visit_no_subquery_mut, fn_arg_exprs, normalize_datum_for_collation, object_name_last, try_resolve_col, };
 pub fn projection_has_window(items: &[SelectItem]) -> bool {
     items.iter().any(|it| matches!(it, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } | SelectItem::ExprWithAliases { expr: e, .. } if expr_has_window(e)))
-    }
-pub fn expr_has_window(expr: &Expr) -> bool { match expr { Expr::Subquery(_) | Expr::Exists { .. } => false,
-        Expr::In { expr: inner, target, .. } => expr_has_window(inner) || matches!(target, InTarget::List(l) if l.iter().any(expr_has_window)),
-        Expr::Function(f) => f.over.is_some() || fn_arg_exprs(&f.args).into_iter().any(expr_has_window),
-        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_has_window(left) || expr_has_window(right),
-        Expr::Substring { expr: i, substring_from, substring_for, .. } => expr_has_window(i) || substring_from.as_deref().is_some_and(expr_has_window) || substring_for.as_deref().is_some_and(expr_has_window),
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. }
-        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i)
-        | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_has_window(i),
-        Expr::Trim { expr: i, trim_what, .. } => expr_has_window(i) || trim_what.as_deref().is_some_and(expr_has_window),
-        Expr::Between { expr: t, low, high, .. } => expr_has_window(t) || expr_has_window(low) || expr_has_window(high),
-        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(expr_has_window) || conditions.iter().any(|c| expr_has_window(&c.condition) || expr_has_window(&c.result)) || else_result.as_deref().is_some_and(expr_has_window),
-        _ => false, } }
-fn extract_window_funcs_mut(expr: &mut Expr, out: &mut Vec<(String, Function)>) { match expr { Expr::Subquery(_) | Expr::Exists { .. } => {}
-        Expr::In { expr: inner, target, .. } => { extract_window_funcs_mut(inner, out);
-            if let InTarget::List(list) = target { for e in list { extract_window_funcs_mut(e, out); } } }
-        Expr::Function(f) => if f.over.is_some() { let synth = format!("__win_{}", out.len()); out.push((synth.clone(), f.clone()));
-            *expr = Expr::Identifier(Ident::new(synth)); } else if let FunctionArguments::List(ref mut list) = f.args {
-            for a in &mut list.args {
-            if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a { extract_window_funcs_mut(e, out); }
-            } }, Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { extract_window_funcs_mut(left, out); extract_window_funcs_mut(right, out); }
-        Expr::Substring { expr: i, substring_from, substring_for, .. } => {
-            extract_window_funcs_mut(i, out);
-            if let Some(f) = substring_from { extract_window_funcs_mut(f, out); }
-            if let Some(l) = substring_for { extract_window_funcs_mut(l, out); }
+}
+pub fn expr_has_window(expr: &Expr) -> bool {
+    expr_any_no_subquery(expr, &|e| matches!(e, Expr::Function(f) if f.over.is_some()))
+}
+fn extract_window_funcs_mut(expr: &mut Expr, out: &mut Vec<(String, Function)>) {
+    let _ = expr_visit_no_subquery_mut(expr, &mut |e| {
+        if let Expr::Function(f) = e && f.over.is_some() {
+            let synth = format!("__win_{}", out.len());
+            out.push((synth.clone(), f.clone()));
+            *e = Expr::Identifier(Ident::new(synth));
+            return Ok(false);
         }
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. }
-        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i)
-        | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => extract_window_funcs_mut(i, out),
-        Expr::Trim { expr: i, trim_what, .. } => { extract_window_funcs_mut(i, out); if let Some(w) = trim_what { extract_window_funcs_mut(w, out); } }
-        Expr::Between { expr: t, low, high, .. } => { extract_window_funcs_mut(t, out); extract_window_funcs_mut(low, out); extract_window_funcs_mut(high, out); }
-        Expr::Case { operand, conditions, else_result, .. } => { if let Some(o) = operand { extract_window_funcs_mut(o, out); }
-            for c in conditions { extract_window_funcs_mut(&mut c.condition, out); extract_window_funcs_mut(&mut c.result, out); }
-            if let Some(e) = else_result { extract_window_funcs_mut(e, out); } } _ => {} } }
-pub fn evaluate_windows(projection: &mut [SelectItem], rows: &mut [Row], scope: &mut RowScope, col_types: &mut Vec<DataType>) -> DbResult<()> {
+        Ok(true)
+    });
+}
+pub fn evaluate_windows(projection: &mut [SelectItem], rows: &mut [Row], scope: &mut RowScope, col_types: &mut Vec<DataType>, qos: &crate::qos::QueryQos) -> DbResult<()> {
     let mut win_funcs = Vec::new(); for item in projection.iter_mut() {
         if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } | SelectItem::ExprWithAliases { expr: e, .. } = item { extract_window_funcs_mut(e, &mut win_funcs); }
-        } for (synth, func) in win_funcs { let (vals, wcol) = eval_single_window(&func, rows, scope)?;
+        } for (synth, func) in win_funcs { qos.check_deadline()?; let (vals, wcol) = eval_single_window(&func, rows, scope, qos)?;
+        qos.try_alloc((vals.len() as u64).saturating_mul(32))?;
         let fname = object_name_last(&func.name).to_ascii_uppercase();
         let wty = match fname.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => DataType::BigInt,
             "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD" => fn_arg_exprs(&func.args)
                 .first()
-                .and_then(|e| try_fast_col(e, scope))
+                .and_then(|e| try_resolve_col(e, scope))
                 .and_then(|ci| col_types.get(ci).cloned())
                 .unwrap_or(DataType::Double),
             _ => DataType::Double,
         };
         scope.bindings.push(ColumnBinding { table_alias: None, col_name: synth, index: col_types.len(), collation: wcol });
         col_types.push(wty); for (row, val) in rows.iter_mut().zip(vals) { row.push(val); } } Ok(()) }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameUnits { Rows, Range, Groups }
 #[derive(Clone)]
-enum ResolvedBound { UnboundedStart, UnboundedEnd, CurrentRow, RowsOffset(isize), RangeOffset { delta: Datum, preceding: bool } }
-struct CompiledFrame { is_range: bool, start: ResolvedBound, end: ResolvedBound }
+enum ResolvedBound { UnboundedStart, UnboundedEnd, CurrentRow, RowsOffset(isize), GroupsOffset(isize), RangeOffset { delta: Datum, preceding: bool } }
+struct CompiledFrame { units: FrameUnits, start: ResolvedBound, end: ResolvedBound }
 fn compile_frame(spec: &WindowSpec) -> DbResult<CompiledFrame> { let Some(ref frame) = spec.window_frame else {
-        return Ok(if spec.order_by.is_empty() { CompiledFrame { is_range: false, start: ResolvedBound::UnboundedStart, end: ResolvedBound::UnboundedEnd } } else { CompiledFrame { is_range: true, start: ResolvedBound::UnboundedStart, end: ResolvedBound::CurrentRow } });
-        }; let is_range = matches!(frame.units, WindowFrameUnits::Range); let resolve = |b: &WindowFrameBound| -> DbResult<ResolvedBound> {
+        return Ok(if spec.order_by.is_empty() { CompiledFrame { units: FrameUnits::Rows, start: ResolvedBound::UnboundedStart, end: ResolvedBound::UnboundedEnd } } else { CompiledFrame { units: FrameUnits::Range, start: ResolvedBound::UnboundedStart, end: ResolvedBound::CurrentRow } });
+        }; let units = match frame.units { WindowFrameUnits::Rows => FrameUnits::Rows, WindowFrameUnits::Range => FrameUnits::Range, WindowFrameUnits::Groups => FrameUnits::Groups };
+    if units == FrameUnits::Groups && spec.order_by.is_empty() { return Err(DbError::SemanticError("GROUPS window frame requires ORDER BY".into())); }
+    let resolve = |b: &WindowFrameBound| -> DbResult<ResolvedBound> {
         match b { WindowFrameBound::CurrentRow => Ok(ResolvedBound::CurrentRow),
             WindowFrameBound::Preceding(None) => Ok(ResolvedBound::UnboundedStart),
             WindowFrameBound::Following(None) => Ok(ResolvedBound::UnboundedEnd),
             WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
             let preceding = matches!(b, WindowFrameBound::Preceding(_)); let d = eval_expr(e, &[], &RowScope::default())?;
             if d.is_null() { return Err(DbError::SemanticError("window frame bound cannot be NULL".into())); }
-            if is_range {
+            if units == FrameUnits::Range {
             if spec.order_by.len() != 1 { return Err(DbError::SemanticError("numeric RANGE frame requires exactly one ORDER BY expression".into())); }
             if d.as_f64().is_none_or(|f| f < 0.0 || !f.is_finite()) { return Err(DbError::SemanticError("RANGE frame offset must be a non-negative number".into())); }
             Ok(ResolvedBound::RangeOffset { delta: d, preceding }) } else {
-            let off = d.as_i64().ok_or_else(|| DbError::SemanticError("ROWS frame offset must be an integer".into()))?;
-            if off < 0 { return Err(DbError::SemanticError("ROWS frame offset must be non-negative".into())); }
-            let c = off.min(isize::MAX as i64) as isize; Ok(ResolvedBound::RowsOffset(if preceding { -c } else { c })) } } } };
-    Ok(CompiledFrame { is_range, start: resolve(&frame.start_bound)?, end: match &frame.end_bound { Some(eb) => resolve(eb)?, None => ResolvedBound::CurrentRow } })
+            let off = d.as_i64().ok_or_else(|| DbError::SemanticError("window frame offset must be an integer".into()))?;
+            if off < 0 { return Err(DbError::SemanticError("window frame offset must be non-negative".into())); }
+            let c = off.min(isize::MAX as i64) as isize;
+            let signed = if preceding { -c } else { c };
+            Ok(if units == FrameUnits::Groups { ResolvedBound::GroupsOffset(signed) } else { ResolvedBound::RowsOffset(signed) }) } } } };
+    Ok(CompiledFrame { units, start: resolve(&frame.start_bound)?, end: match &frame.end_bound { Some(eb) => resolve(eb)?, None => ResolvedBound::CurrentRow } })
     }
 struct TwoStackSum { front: Vec<(f64, f64)>, back: Vec<(f64, f64)> }
 impl TwoStackSum { fn new() -> Self { Self { front: Vec::new(), back: Vec::new() } }
@@ -84,11 +71,7 @@ impl TwoStackSum { fn new() -> Self { Self { front: Vec::new(), back: Vec::new()
         if self.front.is_empty() { while let Some((v, _)) = self.back.pop() { let acc = self.front.last().map_or(v, |&(_, s)| s + v); self.front.push((v, acc)); } }
         let _ = self.front.pop(); }
     fn sum(&self) -> f64 { self.front.last().map_or(0.0, |&(_, s)| s) + self.back.last().map_or(0.0, |&(_, s)| s) } }
-#[inline] fn try_fast_col(expr: &Expr, scope: &RowScope) -> Option<usize> { match expr {
-        Expr::Identifier(id) => scope.resolve(None, &id.value).ok(),
-        Expr::CompoundIdentifier(ids) if ids.len() >= 2 => scope.resolve(Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value).ok(),
-        _ => None, } }
-fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResult<(Vec<Datum>, Collation)> { let n = rows.len();
+fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &crate::qos::QueryQos) -> DbResult<(Vec<Datum>, Collation)> { let n = rows.len();
     let (fname, arg_exprs) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
     let arg0_col = arg_exprs.first().map_or(Collation::Utf8mb4Bin, |e| expr_collation(e, scope));
     let out_col = if matches!(fname.as_str(), "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD") { arg0_col } else { Collation::Utf8mb4Bin };
@@ -97,21 +80,23 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
     let frame = compile_frame(spec)?; let partitions: Vec<Vec<usize>> = if spec.partition_by.is_empty() { vec![(0..n).collect()] } else {
         let pcols: Vec<Collation> = spec.partition_by.iter().map(|e| expr_collation(e, scope)).collect();
         let mut map: HashMap<Vec<Datum>, Vec<usize>> = HashMap::new(); for (idx, row) in rows.iter().enumerate() {
+            if idx & 255 == 0 { qos.check_deadline()?; }
             let pkey: Vec<Datum> = spec.partition_by.iter().zip(&pcols).map(|(e, &c)| Ok(normalize_datum_for_collation(&eval_expr(e, row, scope)?, c))).collect::<DbResult<_>>()?;
+            if !map.contains_key(&pkey) { qos.try_alloc(64)?; }
             map.entry(pkey).or_default().push(idx); } map.into_values().collect() };
     let order_dirs: Vec<(bool, Option<bool>)> = spec.order_by.iter().map(|o| (!matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first)).collect();
     let order_cols: Vec<Collation> = spec.order_by.iter().map(|o| expr_collation(&o.expr, scope)).collect();
-    let need_peers = frame.is_range || matches!(fname.as_str(), "RANK" | "DENSE_RANK");
-    let need_ok = need_peers || matches!(frame.start, ResolvedBound::RangeOffset { .. }) || matches!(frame.end, ResolvedBound::RangeOffset { .. });
-    let single_ord_fast = (spec.order_by.len() == 1).then(|| try_fast_col(&spec.order_by[0].expr, scope)).flatten();
-    let arg0_fast = arg_exprs.first().filter(|e| !matches!(e, Expr::Wildcard(_))).and_then(|e| try_fast_col(e, scope));
-    if spec.partition_by.is_empty() && !frame.is_range && matches!(fname.as_str(), "MIN" | "MAX") && let Some(aci) = arg0_fast
+    let need_peers = matches!(frame.units, FrameUnits::Range | FrameUnits::Groups) || matches!(fname.as_str(), "RANK" | "DENSE_RANK");
+    let need_ok = matches!(frame.start, ResolvedBound::RangeOffset { .. }) || matches!(frame.end, ResolvedBound::RangeOffset { .. });
+    let single_ord_fast = (spec.order_by.len() == 1).then(|| try_resolve_col(&spec.order_by[0].expr, scope)).flatten();
+    let arg0_fast = arg_exprs.first().filter(|e| !matches!(e, Expr::Wildcard(_))).and_then(|e| try_resolve_col(e, scope));
+    if spec.partition_by.is_empty() && frame.units == FrameUnits::Rows && matches!(fname.as_str(), "MIN" | "MAX") && let Some(aci) = arg0_fast
     && (spec.order_by.is_empty() || single_ord_fast.is_some_and(|oci| rows.windows(2).all(|w| cmp_one_datum(&w[0][oci], &w[1][oci], order_dirs[0].0, order_dirs[0].1, order_cols[0]) != Ordering::Greater)))
     && rows.iter().all(|r| matches!(r[aci], Datum::Int64(_) | Datum::Null)) { let rb = |b: &ResolvedBound, pos: usize| match b {
             ResolvedBound::UnboundedStart => 0, ResolvedBound::UnboundedEnd => (n as isize) - 1, ResolvedBound::CurrentRow => pos as isize,
-            ResolvedBound::RowsOffset(off) => (pos as isize).saturating_add(*off), ResolvedBound::RangeOffset { .. } => unreachable!(), };
+            ResolvedBound::RowsOffset(off) => (pos as isize).saturating_add(*off), _ => unreachable!(), };
         let (is_min, mut dq, mut rp, mut prev_lo) = (fname == "MIN", VecDeque::<(usize, i64)>::with_capacity(64), 0usize, 0usize);
-        for (pos, slot) in out.iter_mut().enumerate() { let (lo_i, hi_i) = (rb(&frame.start, pos).max(0), rb(&frame.end, pos));
+        for (pos, slot) in out.iter_mut().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo_i, hi_i) = (rb(&frame.start, pos).max(0), rb(&frame.end, pos));
             if hi_i < 0 || lo_i > hi_i { continue; } let (lo, hi) = (lo_i as usize, (hi_i as usize).min(n - 1));
             if lo > hi || lo >= n { continue; }
             if lo < prev_lo || hi + 1 < rp || rp < lo { dq.clear(); rp = lo; } prev_lo = lo; while rp <= hi {
@@ -120,7 +105,7 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
             rp += 1; } while dq.front().is_some_and(|&(f, _)| f < lo) { dq.pop_front(); }
             if let Some(&(_, v)) = dq.front() { *slot = Datum::Int64(v); } } return Ok((out, out_col)); } for part_raw in partitions {
         let (part, order_keys): (Vec<usize>, Vec<Vec<Datum>>) = if spec.order_by.is_empty() { (part_raw, Vec::new())
-            } else if let Some(oci) = single_ord_fast && !need_ok { let ((asc, nf), col) = (order_dirs[0], order_cols[0]);
+            } else if let Some(oci) = single_ord_fast && !need_ok { qos.check_deadline()?; let ((asc, nf), col) = (order_dirs[0], order_cols[0]);
             let mut p = part_raw;
             if !p.windows(2).all(|w| cmp_one_datum(&rows[w[0]][oci], &rows[w[1]][oci], asc, nf, col) != Ordering::Greater) {
             p.sort_by(|&a, &b| cmp_one_datum(&rows[a][oci], &rows[b][oci], asc, nf, col)); } (p, Vec::new()) } else {
@@ -129,12 +114,32 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
             keyed.sort_by(|a, b| cmp_datum_slices(&a.1, &b.1, &order_dirs, &order_cols)); } keyed.into_iter().unzip() };
         let plen = part.len();
         let (mut peer_lo, mut peer_hi) = if need_peers { (vec![0usize; plen], vec![plen.saturating_sub(1); plen]) } else { (Vec::new(), Vec::new()) };
-        if need_peers && !order_keys.is_empty() { let mut gs = 0; while gs < plen { let mut ge = gs;
-            while ge + 1 < plen && cmp_datum_slices(&order_keys[gs], &order_keys[ge + 1], &order_dirs, &order_cols) == Ordering::Equal { ge += 1; }
-            for pos in gs..=ge { peer_lo[pos] = gs; peer_hi[pos] = ge; } gs = ge + 1; } }
+        let (mut group_bounds, mut row_group): (Vec<(usize, usize)>, Vec<usize>) = (Vec::new(), Vec::new());
+        if need_peers && (!order_keys.is_empty() || single_ord_fast.is_some()) {
+            let need_grp = frame.units == FrameUnits::Groups;
+            if need_grp { row_group.resize(plen, 0); }
+            let mut gs = 0;
+            while gs < plen {
+                let mut ge = gs;
+                while ge + 1 < plen {
+                    let eq = if !order_keys.is_empty() {
+                        cmp_datum_slices(&order_keys[gs], &order_keys[ge + 1], &order_dirs, &order_cols) == Ordering::Equal
+                    } else {
+                        let oci = single_ord_fast.unwrap();
+                        cmp_one_datum(&rows[part[gs]][oci], &rows[part[ge + 1]][oci], order_dirs[0].0, order_dirs[0].1, order_cols[0]) == Ordering::Equal
+                    };
+                    if !eq { break; }
+                    ge += 1;
+                }
+                let gid = group_bounds.len();
+                if need_grp { group_bounds.push((gs, ge)); }
+                for pos in gs..=ge { peer_lo[pos] = gs; peer_hi[pos] = ge; if need_grp { row_group[pos] = gid; } }
+                gs = ge + 1;
+            }
+        }
         let arg0_vals: Option<Vec<Datum>> = if let Some(aci) = arg0_fast { Some(part.iter().map(|&ri| rows[ri][aci].clone()).collect()) }
         else if let Some(a0) = arg_exprs.first() && !matches!(a0, Expr::Wildcard(_)) { Some(part.iter().map(|&ri| eval_expr(a0, &rows[ri], scope)).collect::<DbResult<_>>()?) } else { None };
-        let get_bounds = |pos: usize| resolve_frame_bounds(&frame, pos, plen, &peer_lo, &peer_hi, &order_keys, &order_dirs, &order_cols);
+        let get_bounds = |pos: usize| resolve_frame_bounds(&frame, pos, plen, &peer_lo, &peer_hi, &group_bounds, &row_group, &order_keys, &order_dirs, &order_cols);
         match fname.as_str() { "ROW_NUMBER" => for (pos, &ri) in part.iter().enumerate() { out[ri] = Datum::Int64((pos + 1) as i64); },
             "RANK" => for (pos, &ri) in part.iter().enumerate() { out[ri] = Datum::Int64((peer_lo[pos] + 1) as i64); }, "DENSE_RANK" => {
             let mut r = 1i64; for (pos, &ri) in part.iter().enumerate() { if pos > 0 && peer_lo[pos] != peer_lo[pos - 1] { r += 1; }
@@ -187,11 +192,19 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
             out[ri] = dq.front().map_or(Datum::Null, |&idx| vs[idx].clone()); } }
             other => return Err(DbError::Unsupported(format!("window function '{other}'"))), } } Ok((out, out_col)) }
 #[allow(clippy::too_many_arguments)]
-fn resolve_frame_bounds(frame: &CompiledFrame, pos: usize, plen: usize, peer_lo: &[usize], peer_hi: &[usize], order_keys: &[Vec<Datum>], order_dirs: &[(bool, Option<bool>)], order_cols: &[Collation]) -> DbResult<(usize, usize)> {
+fn resolve_frame_bounds(frame: &CompiledFrame, pos: usize, plen: usize, peer_lo: &[usize], peer_hi: &[usize], group_bounds: &[(usize, usize)], row_group: &[usize], order_keys: &[Vec<Datum>], order_dirs: &[(bool, Option<bool>)], order_cols: &[Collation]) -> DbResult<(usize, usize)> {
     let resolve_one = |b: &ResolvedBound, is_start: bool| -> DbResult<isize> { Ok(match b { ResolvedBound::UnboundedStart => 0,
             ResolvedBound::UnboundedEnd => (plen as isize) - 1,
-            ResolvedBound::CurrentRow => if frame.is_range { if is_start { peer_lo[pos] as isize } else { peer_hi[pos] as isize } } else { pos as isize },
-            ResolvedBound::RowsOffset(off) => (pos as isize).saturating_add(*off), ResolvedBound::RangeOffset { delta, preceding } => {
+            ResolvedBound::CurrentRow => if matches!(frame.units, FrameUnits::Range | FrameUnits::Groups) { if is_start { peer_lo[pos] as isize } else { peer_hi[pos] as isize } } else { pos as isize },
+            ResolvedBound::RowsOffset(off) => (pos as isize).saturating_add(*off),
+            ResolvedBound::GroupsOffset(off) => {
+                let ng = group_bounds.len() as isize;
+                let tg = (row_group[pos] as isize).saturating_add(*off);
+                if tg < 0 { if is_start { 0 } else { -1 } }
+                else if tg >= ng { if is_start { plen as isize } else { (plen as isize) - 1 } }
+                else { let (gs, ge) = group_bounds[tg as usize]; if is_start { gs as isize } else { ge as isize } }
+            }
+            ResolvedBound::RangeOffset { delta, preceding } => {
             let cur = &order_keys[pos][0];
             if cur.is_null() { return Ok(if is_start { peer_lo[pos] as isize } else { peer_hi[pos] as isize }); }
             let ((asc, nf), col) = (order_dirs[0], order_cols[0]); let sub = if asc { *preceding } else { !*preceding };

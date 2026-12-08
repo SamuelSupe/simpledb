@@ -22,7 +22,14 @@ impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Opti
         let l1_blocks = Cache::builder().max_capacity(block_cache_bytes.max(1024 * 1024)).weigher(|_: &BlockCacheKey, v: &Arc<DecodedBlock>| v.approx_bytes.try_into().unwrap_or(u32::MAX)).build();
         let l2_dir = local_disk_cache_dir.map(PathBuf::from); let l2_index = l2_dir.as_ref().map(|dir| {
             let _ = std::fs::create_dir_all(dir); let evict_dir = dir.clone();
-            let cache = Cache::builder().max_capacity(block_cache_bytes.saturating_mul(4).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)).weigher(|_: &String, &sz: &u32| sz.max(1)).eviction_listener(move |rel: Arc<String>, _, _| { let _ = std::fs::remove_file(evict_dir.join(rel.as_str())); }).build();
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<PathBuf>(2048);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { while let Some(p) = ev_rx.recv().await { let _ = tokio::fs::remove_file(p).await; } });
+            }
+            let cache = Cache::builder().max_capacity(block_cache_bytes.saturating_mul(4).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)).weigher(|_: &String, &sz: &u32| sz.max(1)).eviction_listener(move |rel: Arc<String>, _, _| {
+                let p = evict_dir.join(rel.as_str());
+                if ev_tx.try_send(p.clone()).is_err() { let _ = std::fs::remove_file(p); }
+            }).build();
             hydrate_l2_dir(dir, &cache); cache });
         Self { l1_blocks, l1_meta: Cache::builder().max_capacity(16_384).build(), l2_dir, l2_index, l2_write_sem: Arc::new(Semaphore::new(64)), counters: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))) }
         }
@@ -33,9 +40,10 @@ impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Opti
         self.l1_blocks.get(&key).inspect(|_| { self.counters[0].fetch_add(1, Ordering::Relaxed); }) }
     pub async fn get_raw_l2(&self, sst_id: &str, offset: u64) -> Option<Bytes> { if let Some(dir) = &self.l2_dir {
             for rel in [l2_rel_path(sst_id, offset), format!("{sst_id}_{offset}.blk")] {
+            if let Some(idx) = &self.l2_index && idx.get(&rel).is_none() { continue; }
             if let Ok(raw) = tokio::fs::read(dir.join(&rel)).await {
-            if let Some(idx) = &self.l2_index && idx.get(&rel).is_none() { idx.insert(rel, raw.len().try_into().unwrap_or(u32::MAX)); }
-            self.counters[1].fetch_add(1, Ordering::Relaxed); return Some(Bytes::from(raw)); } } }
+            self.counters[1].fetch_add(1, Ordering::Relaxed); return Some(Bytes::from(raw)); }
+            if let Some(idx) = &self.l2_index { idx.invalidate(&rel); } } }
         self.counters[2].fetch_add(1, Ordering::Relaxed); None } pub async fn evict_l2(&self, sst_id: &str, offset: u64) {
         if let Some(dir) = &self.l2_dir { for rel in [l2_rel_path(sst_id, offset), format!("{sst_id}_{offset}.blk")] {
             if let Some(idx) = &self.l2_index { idx.invalidate(&rel); } let _ = tokio::fs::remove_file(dir.join(&rel)).await; } } }

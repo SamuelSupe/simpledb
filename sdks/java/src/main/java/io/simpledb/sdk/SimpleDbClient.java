@@ -37,7 +37,7 @@ import javax.net.ssl.TrustManagerFactory;
 /**
  * Zero-dependency JDK 17+ HTTP/2 & mTLS client for SimpleDB.
  */
-public final class SimpleDbClient {
+public final class SimpleDbClient implements AutoCloseable {
     public record Statement(String sql, List<Object> params) {
         public Statement(String sql) { this(sql, List.of()); }
     }
@@ -45,6 +45,7 @@ public final class SimpleDbClient {
     private final String baseUrl;
     private final SimpleDbOptions opts;
     private final HttpClient http;
+    private final boolean ownsHttpClient;
     private final AtomicLong lastLsn = new AtomicLong(0);
 
     public SimpleDbClient(SimpleDbOptions opts) {
@@ -53,16 +54,29 @@ public final class SimpleDbClient {
         }
         this.opts = opts;
         this.baseUrl = opts.url.endsWith("/") ? opts.url.substring(0, opts.url.length() - 1) : opts.url;
-        HttpClient.Builder b = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_2)
-                .connectTimeout(Duration.ofMillis(opts.timeoutMs));
-        if (opts.caCertPath != null || opts.clientCertPath != null || opts.clientKeyPath != null) {
-            if ((opts.clientCertPath != null && !opts.clientCertPath.isEmpty()) != (opts.clientKeyPath != null && !opts.clientKeyPath.isEmpty())) {
-                throw new IllegalArgumentException("both clientCertPath and clientKeyPath must be provided for mTLS");
+        if (opts.httpClient != null) {
+            this.http = opts.httpClient;
+            this.ownsHttpClient = false;
+        } else {
+            HttpClient.Builder b = HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_2)
+                    .connectTimeout(Duration.ofMillis(opts.timeoutMs));
+            if (opts.caCertPath != null || opts.clientCertPath != null || opts.clientKeyPath != null) {
+                if ((opts.clientCertPath != null && !opts.clientCertPath.isEmpty()) != (opts.clientKeyPath != null && !opts.clientKeyPath.isEmpty())) {
+                    throw new IllegalArgumentException("both clientCertPath and clientKeyPath must be provided for mTLS");
+                }
+                b.sslContext(buildSslContext(opts.caCertPath, opts.clientCertPath, opts.clientKeyPath));
             }
-            b.sslContext(buildSslContext(opts.caCertPath, opts.clientCertPath, opts.clientKeyPath));
+            this.http = b.build();
+            this.ownsHttpClient = true;
         }
-        this.http = b.build();
+    }
+
+    @Override
+    public void close() {
+        if (ownsHttpClient && http instanceof AutoCloseable ac) {
+            try { ac.close(); } catch (Exception ignored) {}
+        }
     }
 
     public long lastLsn() { return lastLsn.get(); }
@@ -175,12 +189,19 @@ public final class SimpleDbClient {
         SimpleDbError lastErr = null;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             if (attempt > 0) sleepBackoff(attempt);
+            boolean commitPhase = false;
             try (SimpleDbTransaction tx = beginTx(isolation, false)) {
                 T out = fn.apply(tx);
+                commitPhase = true;
                 tx.commit();
                 return out;
             } catch (SimpleDbError err) {
                 lastErr = err;
+                int st = err.httpStatus();
+                // Never re-run fn on ambiguous commit failure (transport or 502/503/504)
+                if (commitPhase && (st == 0 || st == 502 || st == 503 || st == 504)) {
+                    throw err;
+                }
                 if (!err.isRetryable() || attempt + 1 >= maxAttempts) throw err;
             }
         }

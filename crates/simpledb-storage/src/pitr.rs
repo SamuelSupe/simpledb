@@ -3,7 +3,7 @@ use futures::stream::{self, StreamExt}; use serde::Serialize; use simpledb_commo
 use simpledb_common::config::{CoordinatorConfig, EtcdCoordMode, ObjectStoreConfig}; use simpledb_common::{DbError, DbResult, Epoch, Lsn};
 use crate::cache::TieredCache; use crate::compaction::{ConcatSstCursor, write_sst};
 use crate::coord::{MetadataCommitBackend, build_metadata_backend};
-use crate::manifest::{EpochWalRange, Manifest, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id};
+use crate::manifest::{Manifest, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id};
 use crate::memtable::{EntryValue, MemCursor, MemTable}; use crate::sstable::{SstBuilder, SstCursor, SstReader};
 use crate::store::ObjectStoreClient; use crate::wal::{WalSegment, WriteOp, parse_any_wal_path, parse_wal_seq};
 #[derive(Debug, Clone, Copy)] pub enum PitrTarget { Lsn(Lsn), TimestampMs(u64) }
@@ -17,16 +17,29 @@ pub(crate) async fn discover_offline_epoch_history(src: &ObjectStoreClient, all_
         if let Some((ep, seq)) = parse_any_wal_path(&p) {
             if let Some(e) = ep { wal_max_by_epoch.entry(e).and_modify(|s| *s = (*s).max(seq)).or_insert(seq); }
             wal_candidates.entry(seq).or_default().push((ep, p)); } }
-    let valid_mpaths: Vec<String> = all_manifests.iter().filter(|p| parse_any_manifest_path(p).is_some()).cloned().collect();
-    let decoded: HashMap<String, Manifest> = stream::iter(valid_mpaths).map(|p| { let s = src.clone(); async move { s.get(&p).await?.map(|r| Manifest::decode(&r).map(|m| (p, m))).transpose() } }).buffered(32).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
-    let tip_path = decoded.iter().max_by_key(|(_, m)| { let ep_wal = wal_max_by_epoch.get(&m.writer_epoch).copied().unwrap_or(0);
-        (ep_wal > 0, m.last_flushed_wal_seq.max(ep_wal), m.manifest_id, m.last_flushed_ts, m.writer_epoch)
-        }).map(|(p, _)| p.clone()).ok_or_else(|| DbError::Storage("source storage has no manifest to restore".into()))?;
-    let (mut chain, mut visited, mut tip_epoch, mut wal_history, mut cur) = (Vec::new(), HashSet::new(), 0 as Epoch, Vec::<EpochWalRange>::new(), Some(tip_path));
-    while let Some(path) = cur { if !visited.insert(path.clone()) { break; }
-        let m = match decoded.get(&path) { Some(m) => m.clone(), None => match src.get(&path).await? { Some(r) => Manifest::decode(&r)?, None => break } };
-        if chain.is_empty() { tip_epoch = m.writer_epoch; wal_history = m.epoch_wal_history.clone(); }
-        chain.push((m.manifest_id, path)); cur = m.prev_manifest_path; } chain.sort_by_key(|(id, _)| *id);
+    let mut parsed_manifests: Vec<(Option<Epoch>, u64, String)> = all_manifests.iter().filter_map(|p| parse_any_manifest_path(p).map(|(ep, id)| (ep, id, p.clone()))).collect();
+    if parsed_manifests.is_empty() { return Err(DbError::Storage("source storage has no manifest to restore".into())); }
+    // Sort candidates so the highest active epoch (with committed WALs) and highest manifest_id are probed first without downloading all historical manifests into RAM.
+    parsed_manifests.sort_by_key(|(ep, id, _)| {
+        let ep_num = ep.unwrap_or(0);
+        let has_wal = ep.is_some_and(|e| wal_max_by_epoch.contains_key(&e));
+        std::cmp::Reverse((has_wal, ep_num, *id))
+    });
+    let best_key = parsed_manifests.first().map(|(ep, id, _)| (ep.is_some_and(|e| wal_max_by_epoch.contains_key(&e)), ep.unwrap_or(0), *id)).unwrap();
+    let tip_candidates: Vec<String> = parsed_manifests.iter()
+        .filter(|(ep, id, _)| (ep.is_some_and(|e| wal_max_by_epoch.contains_key(&e)), ep.unwrap_or(0), *id) == best_key)
+        .map(|(_, _, p)| p.clone())
+        .collect();
+    let tip_decoded: Vec<(String, Manifest)> = stream::iter(tip_candidates).map(|p| { let s = src.clone(); async move { s.get(&p).await?.map(|r| Manifest::decode(&r).map(|m| (p, m))).transpose() } }).buffered(16).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
+    let (tip_path, tip_manifest) = tip_decoded.into_iter().max_by_key(|(_, m)| {
+        let ep_wal = wal_max_by_epoch.get(&m.writer_epoch).copied().unwrap_or(0);
+        (ep_wal > 0, m.writer_epoch, m.manifest_id, m.last_flushed_wal_seq.max(ep_wal), m.last_flushed_ts)
+    }).ok_or_else(|| DbError::Storage("source storage has no manifest to restore".into()))?;
+    let (mut chain, mut visited, tip_epoch, wal_history, mut cur_opt) = (vec![(tip_manifest.manifest_id, tip_path.clone())], HashSet::from([tip_path]), tip_manifest.writer_epoch, tip_manifest.epoch_wal_history.clone(), tip_manifest.prev_manifest_path);
+    while let Some(path) = cur_opt { if !visited.insert(path.clone()) { break; }
+        let Some(raw) = src.get(&path).await? else { break; };
+        let m = Manifest::decode(&raw)?;
+        chain.push((m.manifest_id, path)); cur_opt = m.prev_manifest_path; } chain.sort_by_key(|(id, _)| *id);
     let (max_recorded_seq, mut canonical_wals) = (wal_history.iter().map(|r| r.last_wal_seq).max().unwrap_or(0), Vec::with_capacity(wal_candidates.len()));
     for (seq, opts) in wal_candidates {
         let expected_ep = wal_history.iter().filter(|r| seq >= r.first_wal_seq && seq <= r.last_wal_seq).map(|r| r.writer_epoch).max().or_else(|| (seq > max_recorded_seq).then_some(tip_epoch));
@@ -114,6 +127,6 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
         cur_sst_uk = Some(resolved_uk); approx_bytes += ikey.len() + val.approx_len() + 16; builder.add(ikey, val)?; keys_restored += 1; }
     if !builder.is_empty() { ssts.push(write_sst(&dst, 1, "compacted", builder).await?); }
     let sst_bytes = ssts.iter().map(|s| s.file_size).sum(); let mut dst_manifest = Manifest::initial();
-    dst_manifest.last_flushed_ts = target_lsn; dst_manifest.levels[0] = ssts;
+    dst_manifest.last_flushed_ts = target_lsn; dst_manifest.min_retained_gc_ts = target_lsn; dst_manifest.levels[0] = ssts;
     dst.put(&manifest_path(dst_manifest.manifest_id), dst_manifest.encode()?).await?;
     Ok(PitrReport { resolved_target_lsn: target_lsn, keys_restored, sst_bytes, manifest_id: dst_manifest.manifest_id }) }

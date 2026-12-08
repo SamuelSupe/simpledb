@@ -1,6 +1,6 @@
 use std::sync::Arc; use bytes::Bytes; use dashmap::DashMap; use parking_lot::RwLock; use sha2::{Digest, Sha256};
 use simpledb_common::codec::{encode_catalog_version_key, encode_db_key, encode_next_object_id_key, encode_tenant_next_id_key, encode_tenant_slug_key, encode_tenant_slug_prefix, prefix_end};
-use simpledb_common::{ApiKeyRole, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, Privilege, RbacGrant, RbacRole, TenantContext, TenantId, TenantQuota, TenantStatus, const_time_eq, dec_json, enc_json, expand_builtin_rbac_role, now_unix_secs, short_id};
+use simpledb_common::{ApiKeyRole, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, Privilege, RbacGrant, RbacRole, TenantContext, TenantId, TenantQuota, TenantStatus, const_time_eq, dec_json, enc_json, expand_builtin_rbac_role, is_builtin_rbac_role, now_unix_secs, short_id};
 use simpledb_storage::{StorageEngine, WriteOp}; use tokio::sync::Mutex; use uuid::Uuid;
 use crate::schema::{ApiKeyRecord, DatabaseSchema, TenantMeta};
 pub fn hash_api_key(raw: &str) -> String { hex::encode(Sha256::digest(raw.as_bytes())) }
@@ -9,7 +9,9 @@ fn gen_api_key(role: ApiKeyRole, rbac_roles: Vec<String>, grants: Vec<RbacGrant>
     (raw.clone(), ApiKeyRecord { key_id: short_id("key", 12), key_hash: hash_api_key(&raw), role, created_at_unix: now_unix_secs(), rbac_roles, grants }) }
 pub fn resolve_tenant_grants(meta: &TenantMeta, role_names: &[String], direct_grants: &[RbacGrant]) -> Vec<RbacGrant> {
     let mut out = Vec::new();
-    for rn in role_names {
+    for raw in role_names {
+        let rn = raw.trim();
+        if rn.is_empty() { continue; }
         if let Some(custom) = meta.rbac_roles.iter().find(|r| r.name.eq_ignore_ascii_case(rn)) {
             out.extend(custom.grants.iter().cloned());
         } else if let Some(builtin) = expand_builtin_rbac_role(rn) {
@@ -42,7 +44,7 @@ impl TenantRegistry {
         } pub async fn bootstrap(&self) -> DbResult<()> { if self.engine.is_read_only() { return Ok(()); }
         let _w = self.write_mu.lock().await; if self.load_fresh(DEFAULT_TENANT_SLUG).await?.is_some() { return Ok(()); }
         self.persist_new(&TenantMeta { tenant_id: DEFAULT_TENANT_ID, slug: DEFAULT_TENANT_SLUG.into(), status: TenantStatus::Active, quota: TenantQuota::default(), api_keys: Vec::new(), created_at_unix: now_unix_secs(), rbac_roles: Vec::new() }).await
-        } pub fn record_storage_delta(&self, _tid: TenantId, _delta: i64) {}
+        }
     pub fn approx_storage_bytes(&self, tid: TenantId) -> u64 { self.engine.tenant_storage_bytes(tid) }
     pub async fn get_tenant_arc(&self, slug: &str) -> DbResult<Option<Arc<TenantMeta>>> {
         if !is_valid_tenant_slug(slug) { return Ok(None); } let ep = self.engine.cluster_meta_epoch();
@@ -77,9 +79,10 @@ impl TenantRegistry {
             None if auth_on => return Err(DbError::Unauthorized("missing Authorization Bearer API key".into())),
             None => (ApiKeyRole::ReadWrite, "anonymous".into(), Vec::new(), Vec::new()),
         };
-        Ok(TenantContext { tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(), migrating_read_only: meta.status == TenantStatus::MigratingReadOnly, principal, rbac_roles, grants })
+        let enforce_rbac = !rbac_roles.is_empty() || !grants.is_empty();
+        Ok(TenantContext { tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(), migrating_read_only: meta.status == TenantStatus::MigratingReadOnly, principal, rbac_roles, grants, enforce_rbac })
     }
-    pub async fn authenticate_jwt_principal(&self, slug: &str, subject: String, role_names: Vec<String>, direct_grants: Vec<RbacGrant>, default_role: &str) -> DbResult<TenantContext> {
+    pub async fn authenticate_jwt_principal(&self, slug: &str, subject: String, role_names: Vec<String>, direct_grants: Vec<RbacGrant>, default_role: &str, apply_default_role: bool) -> DbResult<TenantContext> {
         let meta = match self.get_tenant_arc(slug).await? {
             Some(m) => m,
             None if slug == DEFAULT_TENANT_SLUG => Arc::new(TenantMeta { tenant_id: DEFAULT_TENANT_ID, slug: DEFAULT_TENANT_SLUG.into(), status: TenantStatus::Active, quota: TenantQuota::default(), api_keys: Vec::new(), created_at_unix: now_unix_secs(), rbac_roles: Vec::new() }),
@@ -88,14 +91,14 @@ impl TenantRegistry {
         if !matches!(meta.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) {
             return Err(DbError::TenantSuspended(slug.into()));
         }
-        let eff_roles = if role_names.is_empty() && direct_grants.is_empty() { vec![default_role.to_string()] } else { role_names };
+        let eff_roles = if apply_default_role && role_names.is_empty() && direct_grants.is_empty() { vec![default_role.to_string()] } else { role_names };
         let grants = resolve_tenant_grants(&meta, &eff_roles, &direct_grants);
         let can_write = grants.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select));
         let role = if can_write { ApiKeyRole::ReadWrite } else { ApiKeyRole::ReadOnly };
         Ok(TenantContext {
             tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(),
             migrating_read_only: meta.status == TenantStatus::MigratingReadOnly,
-            principal: format!("oidc:{subject}"), rbac_roles: eff_roles, grants,
+            principal: format!("oidc:{subject}"), rbac_roles: eff_roles, grants, enforce_rbac: true,
         })
     }
     pub async fn create_tenant(&self, slug: String, quota: Option<TenantQuota>) -> DbResult<(TenantMeta, String)> {
@@ -127,6 +130,7 @@ impl TenantRegistry {
     pub async fn upsert_rbac_role(&self, slug: &str, role: RbacRole) -> DbResult<TenantMeta> {
         let name = role.name.trim().to_string();
         if name.is_empty() || name.len() > 64 { return Err(DbError::SemanticError("invalid RBAC role name".into())); }
+        if is_builtin_rbac_role(&name) { return Err(DbError::SemanticError(format!("cannot redefine built-in RBAC role '{name}'"))); }
         let mut r = role; r.name = name;
         Ok(self.mutate_tenant(slug, |m| {
             if let Some(ex) = m.rbac_roles.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&r.name)) { *ex = r; } else { m.rbac_roles.push(r); }
@@ -134,9 +138,10 @@ impl TenantRegistry {
         }).await?.0)
     }
     pub async fn delete_rbac_role(&self, slug: &str, role_name: &str) -> DbResult<TenantMeta> {
+        let target = role_name.trim();
         Ok(self.mutate_tenant(slug, |m| {
             let n = m.rbac_roles.len();
-            m.rbac_roles.retain(|r| !r.name.eq_ignore_ascii_case(role_name));
+            m.rbac_roles.retain(|r| !r.name.eq_ignore_ascii_case(target));
             (m.rbac_roles.len() < n).then_some(()).ok_or_else(|| DbError::SemanticError(format!("RBAC role '{role_name}' not found")))
         }).await?.0)
     }
@@ -147,14 +152,15 @@ impl TenantRegistry {
         if !is_valid_tenant_slug(&meta.slug) { return Err(DbError::SemanticError(format!("invalid tenant slug '{}'", meta.slug))); }
         let _w = self.write_mu.lock().await; if let Some(mut ex) = self.load_fresh(&meta.slug).await? {
             if matches!(ex.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) { return Err(DbError::TenantExists(format!("target tenant '{}' is already active on destination cell", ex.slug))); }
-            if ex.status == TenantStatus::Suspended { ex.api_keys = meta.api_keys; ex.quota = meta.quota;
+            if ex.status == TenantStatus::Deleting { self.engine.drop_tenant(ex.tenant_id).await?; }
+            if ex.status == TenantStatus::Suspended { ex.api_keys = meta.api_keys; ex.quota = meta.quota; ex.rbac_roles = meta.rbac_roles;
             self.commit_meta(vec![WriteOp::Put { key: encode_tenant_slug_key(&ex.slug), value: enc_json(&ex)? }], &ex).await?;
             return Ok(ex); } } let nid = self.next_tid().await?; meta.tenant_id = nid; meta.status = TenantStatus::Suspended;
         self.commit_meta(vec![ WriteOp::Put { key: encode_tenant_slug_key(&meta.slug), value: enc_json(&meta)? },
         WriteOp::Put { key: encode_tenant_next_id_key(), value: Bytes::from((nid + 1).to_le_bytes().to_vec()) }, ], &meta).await?; Ok(meta)
         }
-    pub async fn sync_imported_tenant(&self, slug: &str, api_keys: Vec<ApiKeyRecord>, quota: TenantQuota, status: TenantStatus) -> DbResult<TenantMeta> {
-        Ok(self.mutate_tenant(slug, |m| { m.api_keys = api_keys; m.quota = quota; m.status = status; Ok(()) }).await?.0) }
+    pub async fn sync_imported_tenant(&self, slug: &str, api_keys: Vec<ApiKeyRecord>, quota: TenantQuota, rbac_roles: Vec<RbacRole>, status: TenantStatus) -> DbResult<TenantMeta> {
+        Ok(self.mutate_tenant(slug, |m| { m.api_keys = api_keys; m.quota = quota; m.rbac_roles = rbac_roles; m.status = status; Ok(()) }).await?.0) }
     pub async fn delete_tenant(&self, slug: &str) -> DbResult<TenantId> { if self.engine.is_read_only() { return Err(DbError::ReadOnly); }
         if slug == DEFAULT_TENANT_SLUG { return Err(DbError::Forbidden("cannot delete built-in default tenant".into())); }
         let _w = self.write_mu.lock().await;
@@ -162,5 +168,5 @@ impl TenantRegistry {
         meta.status = TenantStatus::Deleting; let sk = encode_tenant_slug_key(slug);
         self.engine.commit_batch(0, vec![WriteOp::Put { key: sk.clone(), value: enc_json(&meta)? }], Durability::Sync).await?;
         self.cache_by_slug.remove(slug); *self.list_cache.write() = None; self.engine.drop_tenant(meta.tenant_id).await?;
-        let _ = self.engine.commit_batch(0, vec![WriteOp::Delete { key: sk }], Durability::Sync).await;
+        self.engine.commit_batch(0, vec![WriteOp::Delete { key: sk }], Durability::Sync).await?;
         self.cache_by_slug.remove(slug); *self.list_cache.write() = None; Ok(meta.tenant_id) } }

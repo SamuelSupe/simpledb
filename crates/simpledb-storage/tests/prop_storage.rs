@@ -190,6 +190,7 @@ proptest! {
                 writer_epoch: 1, wal_seq: 99999, min_ts: 1, max_ts: 99999, commit_unix_ms: 1, is_fence_marker: false,
                 records: vec![TxnWalRecord { commit_ts: 99999, tenant_id: 1, ops: vec![WriteOp::Put { key: k_t1.clone(), value: Bytes::from_static(b"STALE") }] }],
                 dropped_tenants: Vec::new(),
+                required_manifest_id: 0,
             };
             let ret_lsn = rep.apply_pushed_wal(stale_seg.encode().unwrap()).await.unwrap();
             assert_eq!(ret_lsn, lsn_before);
@@ -287,6 +288,65 @@ proptest! {
             let t3_bytes: u64 = post_l4.l0_ssts.iter().chain(post_l4.levels.iter().flatten())
                 .map(|s| s.tenant_bytes.get(&3).copied().unwrap_or(0)).sum();
             assert_eq!(t3_bytes, 0, "dropped tenant 3 bytes must be physically purged even from bottommost L4");
+        });
+    }
+
+    // Bug fixes: MemTable::count_visible_sorted_slices duplicate-key tombstone resurrection (both <8 and >=8),
+    // CompactionIoLimiter GCRA rate bound & immediate cancel, fenced coordinator run_gc guard, and dropped_tenants preservation!
+    #[test]
+    fn prop_memtable_sorted_count_tombstone_gcra_and_fenced_gc(
+        entries in prop::collection::vec((1u8..=16, 1u64..=8, prop::option::of(any::<u8>())), 4..32),
+        mut query_keys in prop::collection::vec(1u8..=18, 1..24),
+        read_ts in 1u64..=8,
+    ) {
+        use simpledb_storage::compaction::{CompactionIoLimiter, run_gc};
+        use simpledb_storage::manifest::{ManifestCoordinator, RetiredObject};
+        use simpledb_storage::memtable::{EntryValue, MemTable};
+        use simpledb_storage::store::ObjectStoreClient;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. count_visible_sorted_slices with duplicate keys & tombstones matches get_visible oracle!
+        let mem = MemTable::new();
+        for (k, ts, val) in &entries {
+            let uk = encode_row_key(1, 1, &[Datum::Int64(*k as i64)]);
+            let ev = match val { Some(v) => EntryValue::Put(Bytes::from(vec![*v])), None => EntryValue::Delete };
+            mem.insert(&uk, *ts, ev, *ts);
+        }
+        query_keys.sort();
+        let encoded_keys: Vec<Bytes> = query_keys.iter().map(|&k| encode_row_key(1, 1, &[Datum::Int64(k as i64)])).collect();
+        let slices: Vec<&[u8]> = encoded_keys.iter().map(|b| b.as_ref()).collect();
+        let got = mem.count_visible_sorted_slices(&slices, read_ts, |_, _| false);
+        let expected: u64 = encoded_keys.iter().filter(|k| matches!(mem.get_visible(k, read_ts), Some((_, EntryValue::Put(_))))).count() as u64;
+        prop_assert_eq!(got, expected, "count_visible_sorted_slices must match get_visible oracle even with duplicates & tombstones");
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            // 2. CompactionIoLimiter cancels immediately when cancel() is true
+            let lim = CompactionIoLimiter::new(100); // tiny rate: 100 B/s
+            let cancelled = AtomicBool::new(true);
+            let t0 = Instant::now();
+            lim.throttle(10_000, &|| cancelled.load(Ordering::Relaxed)).await;
+            assert!(t0.elapsed() < Duration::from_millis(50), "cancelled GCRA limiter must not sleep");
+
+            // 3. Fenced ManifestCoordinator MUST fail run_gc BEFORE deleting retired objects!
+            let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+            let retired_path = "sst/retired_check.sst".to_string();
+            store.put(&retired_path, Bytes::from_static(b"keep-me")).await.unwrap();
+            let coord = ManifestCoordinator::open_and_fence(store.clone(), Arc::new(AtomicBool::new(false))).await.unwrap();
+            coord.update(|m| { m.retired_objects.push(RetiredObject { path: retired_path.clone(), retired_at_unix_secs: 0 }); }).await.unwrap();
+            coord.mark_fenced();
+            assert!(run_gc(&store, &coord, 0).await.is_err());
+            assert!(store.get(&retired_path).await.unwrap().is_some(), "fenced run_gc must NOT delete retired object!");
+
+            // 4. PrimaryStorage::drop_tenant persists dropped_tenants even across flush + compaction!
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, memtable_size_bytes: 256, ..StorageConfig::default() };
+            let p = PrimaryStorage::open(cfg).await.unwrap();
+            let rk = encode_row_key(9, 1, &[Datum::Int64(1)]);
+            p.commit_batch(9, vec![WriteOp::Put { key: rk.clone(), value: Bytes::from_static(b"v") }], Durability::Sync).await.unwrap();
+            p.drop_tenant(9).await.unwrap();
+            p.flush_memtable().await.unwrap();
+            assert_eq!(p.get_raw(&rk, p.visible_lsn()).await.unwrap(), None);
+            p.graceful_shutdown().await.unwrap();
         });
     }
 }

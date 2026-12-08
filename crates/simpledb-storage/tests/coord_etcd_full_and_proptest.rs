@@ -421,6 +421,7 @@ async fn test_etcd_full_zero_conditional_put_full_lifecycle_and_offline_pitr() {
             ops: vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"EVIL_ORPHAN") }],
         }],
         dropped_tenants: Vec::new(),
+        required_manifest_id: 0,
     };
     store.put(&zombie_wal_path, zombie_seg.encode().unwrap()).await.unwrap();
 

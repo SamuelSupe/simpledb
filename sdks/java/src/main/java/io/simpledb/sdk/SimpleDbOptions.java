@@ -13,6 +13,7 @@ public final class SimpleDbOptions {
     public String caCertPath;
     public String clientCertPath;
     public String clientKeyPath;
+    public java.net.http.HttpClient httpClient;
 
     public static SimpleDbOptions of(String url) {
         SimpleDbOptions o = new SimpleDbOptions();
@@ -25,6 +26,7 @@ public final class SimpleDbOptions {
     public SimpleDbOptions apiKey(String k) { this.apiKey = k; return this; }
     public SimpleDbOptions durability(String d) { this.durability = d; return this; }
     public SimpleDbOptions readPreference(String rp) { this.readPreference = rp; return this; }
+    public SimpleDbOptions httpClient(java.net.http.HttpClient client) { this.httpClient = client; return this; }
     public SimpleDbOptions tls(String ca, String cert, String key) {
         this.caCertPath = ca;
         this.clientCertPath = cert;

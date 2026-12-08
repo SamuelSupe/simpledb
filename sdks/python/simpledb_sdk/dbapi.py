@@ -63,8 +63,13 @@ def _map_error(err: SimpleDbError) -> DatabaseError:
     return OperationalError(str(err))
 
 
-def convert_format_placeholders(sql: str) -> str:
-    """Converts DB-API `%s` (and `%%` -> `%`) placeholders outside quoted literals and SQL comments into `?`."""
+def convert_format_placeholders(sql: str, unescape_quoted_percent: bool = False) -> str:
+    """Converts DB-API `%s` (and `%%` -> `%`) placeholders into `?`.
+
+    When `unescape_quoted_percent=True` (used whenever `parameters` are provided),
+    escaped `%%` sequences inside `'...'` and `"..."` string literals are also
+    collapsed to `%` per PEP 249 `paramstyle="format"` semantics (e.g. `LIKE '%%foo%%'`).
+    """
     out: List[str] = []
     i = 0
     n = len(sql)
@@ -72,6 +77,10 @@ def convert_format_placeholders(sql: str) -> str:
     while i < n:
         ch = sql[i]
         if in_quote is not None:
+            if unescape_quoted_percent and in_quote != "`" and ch == "%" and i + 1 < n and sql[i + 1] == "%":
+                out.append("%")
+                i += 2
+                continue
             out.append(ch)
             if ch == "\\" and in_quote != "`" and i + 1 < n:
                 out.append(sql[i + 1])
@@ -138,7 +147,7 @@ class Cursor:
 
     def execute(self, operation: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
         self._ensure_open()
-        sql = convert_format_placeholders(operation)
+        sql = convert_format_placeholders(operation, unescape_quoted_percent=(parameters is not None))
         params = list(parameters) if parameters is not None else []
         try:
             res = self._conn._execute_raw(sql, params)
@@ -162,7 +171,7 @@ class Cursor:
 
     def executemany(self, operation: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
         self._ensure_open()
-        sql = convert_format_placeholders(operation)
+        sql = convert_format_placeholders(operation, unescape_quoted_percent=True)
         param_lists = [list(p) for p in seq_of_parameters]
         if not param_lists:
             self.rowcount = 0

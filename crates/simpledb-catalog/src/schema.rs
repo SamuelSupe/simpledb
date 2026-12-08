@@ -11,13 +11,71 @@ pub struct TenantMeta {
     pub api_keys: Vec<ApiKeyRecord>, pub created_at_unix: u64,
     #[serde(default)] pub rbac_roles: Vec<RbacRole>,
 }
+mod typed_datum {
+    use bytes::BytesMut;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use simpledb_common::Datum;
+    use simpledb_common::codec::{decode_datum_memcomparable, encode_datum_memcomparable};
+    #[derive(Serialize, Deserialize)]
+    struct Tagged { #[serde(rename = "$smdb_datum")] hex: String }
+    pub fn to_val(d: &Datum) -> serde_json::Value {
+        let mut buf = BytesMut::with_capacity(24);
+        encode_datum_memcomparable(d, &mut buf);
+        serde_json::json!({ "$smdb_datum": hex::encode(&buf) })
+    }
+    pub fn from_val(v: serde_json::Value) -> Result<Datum, String> {
+        if let Some(h) = v.as_object().and_then(|o| o.get("$smdb_datum")).and_then(|x| x.as_str()) {
+            let raw = hex::decode(h).map_err(|e| format!("bad datum hex: {e}"))?;
+            return decode_datum_memcomparable(&raw).map(|(d, _)| d).map_err(|e| e.to_string());
+        }
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+    pub fn serialize<S: Serializer>(d: &Datum, s: S) -> Result<S::Ok, S::Error> {
+        let mut buf = BytesMut::with_capacity(24);
+        encode_datum_memcomparable(d, &mut buf);
+        Tagged { hex: hex::encode(&buf) }.serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Datum, D::Error> {
+        from_val(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+    pub mod opt {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &Option<Datum>, s: S) -> Result<S::Ok, S::Error> {
+            match v { Some(d) => super::serialize(d, s), None => s.serialize_none() }
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Datum>, D::Error> {
+            match Option::<serde_json::Value>::deserialize(d)? {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => from_val(v).map(Some).map_err(serde::de::Error::custom),
+            }
+        }
+    }
+    pub mod mcv {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &[(Datum, u64)], s: S) -> Result<S::Ok, S::Error> {
+            let items: Vec<(serde_json::Value, u64)> = v.iter().map(|(d, c)| (to_val(d), *c)).collect();
+            items.serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(Datum, u64)>, D::Error> {
+            let items = Vec::<(serde_json::Value, u64)>::deserialize(d)?;
+            items.into_iter().map(|(v, c)| from_val(v).map(|dt| (dt, c)).map_err(serde::de::Error::custom)).collect()
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistBucket { pub lower: Datum, pub upper: Datum, pub count: u64, pub ndv: u64 }
+pub struct HistBucket {
+    #[serde(with = "typed_datum")] pub lower: Datum,
+    #[serde(with = "typed_datum")] pub upper: Datum,
+    pub count: u64, pub ndv: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ColumnStats {
-    pub ndv: u64, pub null_count: u64, pub min_val: Option<Datum>, pub max_val: Option<Datum>,
-    pub mcv: Vec<(Datum, u64)>, pub histogram: Vec<HistBucket>,
+    pub ndv: u64, pub null_count: u64,
+    #[serde(with = "typed_datum::opt")] pub min_val: Option<Datum>,
+    #[serde(with = "typed_datum::opt")] pub max_val: Option<Datum>,
+    #[serde(with = "typed_datum::mcv")] pub mcv: Vec<(Datum, u64)>,
+    pub histogram: Vec<HistBucket>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStats {

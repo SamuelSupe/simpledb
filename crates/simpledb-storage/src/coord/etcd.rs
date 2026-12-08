@@ -123,12 +123,13 @@ impl EtcdLeaseBackend {
 pub struct EtcdMetadataBackend { client: Client, store: ObjectStoreClient, keys: EtcdKeys, last_manifest_path: SyncMutex<Option<(u64, String)>> }
 impl EtcdMetadataBackend {
     pub async fn connect(cfg: EtcdConfig, store: ObjectStoreClient) -> DbResult<Self> { Ok(Self { client: connect_etcd(&cfg).await?, store, keys: EtcdKeys::new(&cfg), last_manifest_path: SyncMutex::new(None) }) }
-    async fn read_epoch_and_head(&self) -> DbResult<((Epoch, i64), (Option<ManifestEntryRef>, i64))> {
-        let resp = self.client.clone().txn(Txn::new().and_then([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(self.keys.meta_manifest_head(), None)])).await.map_err(|e| map_etcd_err("txn read epoch+head", e))?;
+    async fn read_epoch_and_head(&self) -> DbResult<((Epoch, i64), (Option<ManifestEntryRef>, i64), i64)> {
+        let resp = self.client.clone().txn(Txn::new().and_then([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(self.keys.meta_manifest_head(), None), TxnOp::get(self.keys.meta_wal_head(), None)])).await.map_err(|e| map_etcd_err("txn read epoch+head", e))?;
         let mut ops = resp.op_responses().into_iter();
         let ep = match ops.next() { Some(TxnOpResponse::Get(g)) => g.kvs().first().map_or((0, 0), |kv| (kv.value_str().unwrap_or("0").parse().unwrap_or(0), kv.mod_revision())), _ => (0, 0) };
         let head = match ops.next() { Some(TxnOpResponse::Get(g)) => match g.kvs().first() { Some(kv) => (Some(dec_json(kv.value())?), kv.mod_revision()), None => (None, 0) }, _ => (None, 0) };
-        Ok((ep, head)) } }
+        let wal_head_rev = match ops.next() { Some(TxnOpResponse::Get(g)) => g.kvs().first().map_or(0, |kv| kv.mod_revision()), _ => 0 };
+        Ok((ep, head, wal_head_rev)) } }
 fn merge_epoch_wal_history(existing: &[EpochWalRange], wal_refs: &[WalEntryRef]) -> Vec<EpochWalRange> {
     let mut by_ep: BTreeMap<Epoch, (u64, u64)> = BTreeMap::new();
     for r in existing { by_ep.entry(r.writer_epoch).and_modify(|(f, l)| { *f = (*f).min(r.first_wal_seq); *l = (*l).max(r.last_wal_seq); }).or_insert((r.first_wal_seq, r.last_wal_seq)); }
@@ -144,7 +145,7 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
     async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> { self.load_latest_manifest_after(0).await }
     async fn open_and_fence_manifest(&self, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> {
         let mut cli = self.client.clone(); for _ in 0..8 {
-            let ((prev_epoch, epoch_rev), (prev_head, head_rev)) = self.read_epoch_and_head().await?; let next = match prev_head {
+            let ((prev_epoch, epoch_rev), (prev_head, head_rev), wal_head_rev) = self.read_epoch_and_head().await?; let next = match prev_head {
             None => Manifest { writer_epoch: prev_epoch + 1, lease_term, ..Manifest::initial() }, Some(href) => {
             if href.lease_term > 0 && lease_term < href.lease_term { return Err(DbError::WriterFenced); }
             let mut prev = Manifest::decode(&self.store.get(&href.object_path).await?.ok_or_else(|| DbError::Storage(format!("manifest blob missing: {}", href.object_path)))?)?;
@@ -154,7 +155,7 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
             let (digest, obj_path) = (crate::coord::blob_digest(&encoded), epoch_manifest_path_unique(next.writer_epoch, next.manifest_id));
             self.store.put(&obj_path, encoded).await?;
             let ref_json = enc_json(&ManifestEntryRef { manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term, object_path: obj_path.clone(), last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: Some(digest) })?.to_vec();
-            let mut compares = vec![Compare::mod_revision(self.keys.meta_epoch(), CompareOp::Equal, epoch_rev), Compare::mod_revision(self.keys.meta_manifest_head(), CompareOp::Equal, head_rev)];
+            let mut compares = vec![Compare::mod_revision(self.keys.meta_epoch(), CompareOp::Equal, epoch_rev), Compare::mod_revision(self.keys.meta_manifest_head(), CompareOp::Equal, head_rev), Compare::mod_revision(self.keys.meta_wal_head(), CompareOp::Equal, wal_head_rev)];
             if let Some(lid) = ha_lease_id { compares.push(Compare::lease(self.keys.ha_leader_claim(), CompareOp::Equal, lid)); }
             let resp = cli.txn(Txn::new().when(compares).and_then([TxnOp::put(self.keys.meta_epoch(), next.writer_epoch.to_string(), None), TxnOp::put(self.keys.meta_manifest_head(), ref_json.clone(), None), TxnOp::put(self.keys.meta_manifest_log(next.manifest_id), ref_json, None)])).await.map_err(|e| map_etcd_err("txn open_and_fence_manifest", e))?;
             if resp.succeeded() { *self.last_manifest_path.lock() = Some((next.manifest_id, obj_path));

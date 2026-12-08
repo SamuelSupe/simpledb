@@ -6,6 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.4.0] - 2026-12-08
+
+### Performance & Structural Efficiency
+- **100× Hot-Path Acceleration**: Added zero-allocation row/key codec fast paths, `O(1)` copy-on-write (`Arc::make_mut`) transaction `WriteBuffer` snapshots, range-bounded lazy `ConcatScanSstCursor` for disjoint L1–L4 SSTable levels with bounded parallel L0 opens (fixing `LIMIT 1` full-level open amplification), PK/index multi-point & semi-join count fast paths, and `O(N)` cursor-based NDJSON framing in the Rust SDK.
+- **Non-Blocking Storage & Cache Pipelines**: Offloaded streaming ELR spill-to-SST LZ4/Bloom construction into `tokio::task::spawn_blocking`, moved L2 disk cache eviction unlinks onto an async worker channel with in-memory `l2_index` lookup gating, moved `ReplicaStorage::pull_newer_manifest` active-memtable copy outside the write lock, and decoupled slow webhook/OTLP audit delivery from durable object-store archival.
+- **Eliminated Dropped-Tenant Compaction Amplification**: Recorded exact `0`-byte tenant presence markers in SSTable metadata (`tenant_bytes`) and gated bottommost compaction on `sst_has_dropped_tenant`, eliminating full-DB compaction loops after `DROP TENANT`.
+- **Codebase Streamlining**: Eliminated duplicated hot-path logic across storage, SQL, server, and CLI while adding 45+ `proptest!` invariant test suites.
+
+### Fixed (P0 / P1 Correctness, Durability & Security)
+- **Storage, WAL & Recovery**:
+  - Added WAL v4 (`SMDBWAL4`) with `required_manifest_id` so replicas pull the referenced manifest before advancing `visible_lsn` on streaming ELR marker segments.
+  - Hardened `commit_stream_elr` against ambiguous manifest update errors (no premature SST deletion) and added retry/fencing on marker `AlreadyExists`.
+  - Fixed `drain_immutables_fifo` to trigger L0 compaction when `l0_ssts >= l0_compaction_trigger` even when `immutables` is empty (preventing permanent `ServerBusy` write livelock).
+  - Reordered `bump_meta_epochs` before `visible_lsn` publication across primary and replica apply paths to close catalog/tenant cache staleness windows.
+  - Guarded etcd `prune_wal_index_le` inside successful `wal/` listing, fenced `open_and_fence_manifest` with `meta/wal/head` `mod_revision`, and fixed offline PITR tip ranking (`writer_epoch` before `last_flushed_ts`) with lazy `prev_manifest_path` walking and `min_retained_gc_ts` preservation.
+  - Added streaming spill-to-disk commit (eliminating commit-time OOM spikes), startup orphan `.spill` cleanup, and startup orphan migration/PITR snapshot pin reclamation (`clear_orphan_pins`).
+- **MVCC & Transactions**:
+  - Enforced strict ELR durability (`ensure_external_read_durable` using `max_observed_read_ts` on empty-write commits and interactive read transactions).
+  - Made `ReadCommitted` statement snapshots atomic (`stmt_read_ts`) and added RAII `StmtRollbackGuard` so errored or cancelled interactive statements always roll back uncommitted writes and newly acquired locks (`unlock_provisional`).
+  - Pinned standalone read-only queries (`ReadSnapshotGuard`) and tracked per-tenant RW snapshot watermarks for online `CREATE INDEX` backfill + cancel-safe spawned backfill with bounded job registry eviction.
+- **SQL & Optimizer**:
+  - Fixed `FastPlan::try_compile` to reject multi-table `UPDATE ... FROM` / `DELETE ... USING`.
+  - Hardened multi-table `UPDATE ... JOIN` and `DELETE ... JOIN` with canonical `(table_id, epk)` locking, post-lock row refresh, `ON`/`WHERE` re-verification, and pre-update RHS evaluation.
+  - Fixed `MultiValued` JSON index pushdown (preventing silent row drops on JSON scalars and fractional numeric predicates), rejected window functions inside correlated `IN` unnesting, preserved table aliases/subqueries across `GROUP BY` + Window execution, and fixed `StrictSnapshot` `InvertedIndexScan` visibility of newly allocated JSON path IDs.
+  - Fixed `ALTER TABLE ADD/MODIFY/CHANGE COLUMN` to reject unsupported column options and properly delete/re-externalize oversized JSON `BlobRef`s; bounded `ANALYZE TABLE` scans with pagination and write-gate safety; enforced `max_scan_rows + 1` caps and cooperative timeout/memory checks across scans, joins, projections, and window functions; and checked both committed + uncommitted inbound FKs under parent schema lock.
+- **Server, Security, HA, Migration & Router**:
+  - **Idempotency & RBAC Isolation**: Scoped idempotency keys by principal, bound payload hashes to privilege fingerprints and prepared-statement SQL text, and rejected `ApiKeyRole::ReadOnly` before idempotency replay.
+  - **OIDC / JWT Hardening**: Rejected malformed/non-string `tenant` claims, enforced `aud` fallback to `client_id` when `audience` is unset, enabled rate-limited JWKS refresh on key rotation without `kid`, and serialized + negative-cached OIDC discovery fetches.
+  - **`/v1/query/batch` & Quota Hardening**: Tracked intra-batch `PREPARE`/`EXECUTE`/`DEALLOCATE` statements so `PREPARE ... INSERT; EXECUTE` is write-gated; rejected `rate_per_sec = 0` immediately; checked concurrency limits before deducting QPS tokens; held `/v1/query/stream` concurrency guards until stream completion/disconnect; and prevented unauthenticated replica `X-DB-Min-LSN` DoS while preserving post-revocation re-auth (`R4-N3`).
+  - **HA, SSE & TLS**: Bounded `renew_lease` with remaining fence deadline timeout (guaranteed self-fencing), added graceful shutdown checks & retry backoff for standby failover and router primary notification, emitted SSE sync frames on broadcast lag with connection/idle timeouts & EOF backoff, wired `TokioTimer` + header read timeout + connection semaphore in TLS serving, and reported live `NodeRole` in `/v1/metrics`.
+  - **Live Migration & Router CAS**: Made live migration and PITR clone cancel-safe via detached tasks, chunked migration imports by byte budget (`<= 1 MiB`) with 32 MiB server route limit, advanced target cell LSN (`advance_lsn_at_least`) for seamless post-migration RYW, added parent-nonce Router CAS ABA detection with `set_primary_authoritative`, failed closed on empty router `admin_token`, and retried transient Router HA watcher init failures.
+  - **Secret Redaction**: Redacted cloud credentials/tokens in `ObjectStoreConfig` `Debug` output and startup URI logs (`redact_storage_uri`).
+- **CLI & All 5 Multi-Language SDKs (Rust, Go, Python, TypeScript, Java)**:
+  - Fixed trailing `429` after an ambiguous commit error (`502`/`503`/`504`/transport) across **all 5 SDKs** so `transaction()` / `WithTransaction()` never double-commits.
+  - Separated streaming HTTP client (no total request timeout) and awaited explicit rollback before transaction retries in Rust SDK; added PEP 249 `%% -> %` unescaping inside quoted literals for parameterized queries in Python DB-API; added header timeout, `Object.create(null)` body normalization, and non-retryable JSON parse handling in TypeScript SDK; implemented `AutoCloseable` + shared `HttpClient` option in Java SDK; and upgraded `simpledb-cli dump/load` to stream NDJSON/JSONL with bounded timeouts, retries, and propagated `SHOW TRIGGERS` errors.
+
+---
+
 ## [1.3.0] - 2026-12-08
 
 ### Added

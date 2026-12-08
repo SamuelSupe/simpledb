@@ -32,50 +32,69 @@ fn write_local_atomic(root: &Path, rel: &str, data: &[u8], if_not_exists: bool) 
         if let Err(e) = std::fs::rename(&tmp, &target) { let _ = std::fs::remove_file(&tmp);
             return Err(ConditionalPutError::Other(DbError::Storage(format!("local atomic rename '{rel}': {e}")))); }
         sync_parent_dir(&target); Ok(()) } }
-impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> { let mut local_root = None; let op = match config {
-            ObjectStoreConfig::Memory => Operator::new(Memory::default()).map_err(|e| DbError::Storage(format!("opendal memory init: {e}")))?.layer(RetryLayer::new()),
+impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> {
+        let wrap = |res: opendal::Result<Operator>, kind: &str| -> DbResult<Operator> {
+            Ok(res.map_err(|e| DbError::Storage(format!("opendal {kind} init: {e}")))?.layer(RetryLayer::new()))
+        };
+        fn ne(o: &Option<String>) -> Option<&str> { o.as_deref().filter(|s| !s.is_empty()) }
+        let mut local_root = None;
+        let op = match config {
+            ObjectStoreConfig::Memory => wrap(Operator::new(Memory::default()), "memory")?,
             ObjectStoreConfig::LocalFs { root } => {
-            std::fs::create_dir_all(root).map_err(|e| DbError::Storage(format!("create local fs storage dir '{root}': {e}")))?;
-            local_root = Some(Arc::new(PathBuf::from(root)));
-            Operator::new(Fs::default().root(root)).map_err(|e| DbError::Storage(format!("opendal fs init: {e}")))?.layer(RetryLayer::new())
-            } ObjectStoreConfig::S3(s3) => { let mut b = S3::default().bucket(&s3.bucket).region(&s3.region);
-            if !s3.prefix.is_empty() { b = b.root(&s3.prefix); }
-            if let Some(ep) = &s3.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
-            if let Some(ak) = &s3.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
-            if let Some(sk) = &s3.secret_access_key && !sk.is_empty() { b = b.secret_access_key(sk); }
-            if s3.enable_virtual_host_style { b = b.enable_virtual_host_style(); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal s3 init: {e}")))?.layer(RetryLayer::new()) }
-            ObjectStoreConfig::Gcs(gcs) => { let mut b = Gcs::default().bucket(&gcs.bucket);
-            if !gcs.prefix.is_empty() { b = b.root(&gcs.prefix); }
-            if let Some(ep) = &gcs.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
-            if let Some(cred) = &gcs.credential && !cred.is_empty() { b = b.credential(cred); }
-            if let Some(cp) = &gcs.credential_path && !cp.is_empty() { b = b.credential_path(cp); }
-            if let Some(sa) = &gcs.service_account && !sa.is_empty() { b = b.service_account(sa); }
-            if let Some(sc) = &gcs.scope && !sc.is_empty() { b = b.scope(sc); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal gcs init: {e}")))?.layer(RetryLayer::new()) }
-            ObjectStoreConfig::Azblob(az) => { let mut b = Azblob::default().container(&az.container);
-            if !az.prefix.is_empty() { b = b.root(&az.prefix); }
-            if let Some(ep) = &az.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
-            if let Some(an) = &az.account_name && !an.is_empty() { b = b.account_name(an); }
-            if let Some(ak) = &az.account_key && !ak.is_empty() { b = b.account_key(ak); }
-            if let Some(sas) = &az.sas_token && !sas.is_empty() { b = b.sas_token(sas); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal azblob init: {e}")))?.layer(RetryLayer::new()) }
-            ObjectStoreConfig::Oss(oss) => { let mut b = Oss::default().bucket(&oss.bucket);
-            if !oss.prefix.is_empty() { b = b.root(&oss.prefix); }
-            if let Some(ep) = &oss.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
-            if let Some(ak) = &oss.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
-            if let Some(sk) = &oss.access_key_secret && !sk.is_empty() { b = b.access_key_secret(sk); }
-            if let Some(st) = &oss.security_token && !st.is_empty() { b = b.security_token(st); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal oss init: {e}")))?.layer(RetryLayer::new()) }
+                std::fs::create_dir_all(root).map_err(|e| DbError::Storage(format!("create local fs storage dir '{root}': {e}")))?;
+                local_root = Some(Arc::new(PathBuf::from(root)));
+                wrap(Operator::new(Fs::default().root(root)), "fs")?
+            }
+            ObjectStoreConfig::S3(s3) => {
+                let mut b = S3::default().bucket(&s3.bucket).region(&s3.region);
+                if !s3.prefix.is_empty() { b = b.root(&s3.prefix); }
+                if let Some(v) = ne(&s3.endpoint) { b = b.endpoint(v); }
+                if let Some(v) = ne(&s3.access_key_id) { b = b.access_key_id(v); }
+                if let Some(v) = ne(&s3.secret_access_key) { b = b.secret_access_key(v); }
+                if s3.enable_virtual_host_style { b = b.enable_virtual_host_style(); }
+                wrap(Operator::new(b), "s3")?
+            }
+            ObjectStoreConfig::Gcs(gcs) => {
+                let mut b = Gcs::default().bucket(&gcs.bucket);
+                if !gcs.prefix.is_empty() { b = b.root(&gcs.prefix); }
+                if let Some(v) = ne(&gcs.endpoint) { b = b.endpoint(v); }
+                if let Some(v) = ne(&gcs.credential) { b = b.credential(v); }
+                if let Some(v) = ne(&gcs.credential_path) { b = b.credential_path(v); }
+                if let Some(v) = ne(&gcs.service_account) { b = b.service_account(v); }
+                if let Some(v) = ne(&gcs.scope) { b = b.scope(v); }
+                wrap(Operator::new(b), "gcs")?
+            }
+            ObjectStoreConfig::Azblob(az) => {
+                let mut b = Azblob::default().container(&az.container);
+                if !az.prefix.is_empty() { b = b.root(&az.prefix); }
+                let ep = ne(&az.endpoint).map(String::from)
+                    .or_else(|| ne(&az.account_name).map(|an| format!("https://{an}.blob.core.windows.net")));
+                if let Some(v) = ep.as_deref() { b = b.endpoint(v); }
+                if let Some(v) = ne(&az.account_name) { b = b.account_name(v); }
+                if let Some(v) = ne(&az.account_key) { b = b.account_key(v); }
+                if let Some(v) = ne(&az.sas_token) { b = b.sas_token(v); }
+                wrap(Operator::new(b), "azblob")?
+            }
+            ObjectStoreConfig::Oss(oss) => {
+                let mut b = Oss::default().bucket(&oss.bucket);
+                if !oss.prefix.is_empty() { b = b.root(&oss.prefix); }
+                if let Some(v) = ne(&oss.endpoint) { b = b.endpoint(v); }
+                if let Some(v) = ne(&oss.access_key_id) { b = b.access_key_id(v); }
+                if let Some(v) = ne(&oss.access_key_secret) { b = b.access_key_secret(v); }
+                if let Some(v) = ne(&oss.security_token) { b = b.security_token(v); }
+                wrap(Operator::new(b), "oss")?
+            }
             ObjectStoreConfig::R2(r2) => {
-            let ep = r2.endpoint.as_deref().filter(|s| !s.is_empty()).map(String::from)
-                .or_else(|| r2.account_id.as_deref().filter(|s| !s.is_empty()).map(|aid| format!("https://{aid}.r2.cloudflarestorage.com")))
-                .ok_or_else(|| DbError::Storage("opendal r2 init: endpoint or account_id is required".into()))?;
-            let mut b = S3::default().bucket(&r2.bucket).region("auto").endpoint(&ep);
-            if !r2.prefix.is_empty() { b = b.root(&r2.prefix); }
-            if let Some(ak) = &r2.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
-            if let Some(sk) = &r2.secret_access_key && !sk.is_empty() { b = b.secret_access_key(sk); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal r2 init: {e}")))?.layer(RetryLayer::new()) } };
+                let ep = ne(&r2.endpoint).map(String::from)
+                    .or_else(|| ne(&r2.account_id).map(|aid| format!("https://{aid}.r2.cloudflarestorage.com")))
+                    .ok_or_else(|| DbError::Storage("opendal r2 init: endpoint or account_id is required".into()))?;
+                let mut b = S3::default().bucket(&r2.bucket).region("auto").endpoint(&ep);
+                if !r2.prefix.is_empty() { b = b.root(&r2.prefix); }
+                if let Some(v) = ne(&r2.access_key_id) { b = b.access_key_id(v); }
+                if let Some(v) = ne(&r2.secret_access_key) { b = b.secret_access_key(v); }
+                wrap(Operator::new(b), "r2")?
+            }
+        };
         Ok(Self { op, local_root, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
         }
     pub fn with_conditional_put_disabled(&self) -> Self { Self { op: self.op.clone(), local_root: self.local_root.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) } }

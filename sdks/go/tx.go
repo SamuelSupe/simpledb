@@ -136,9 +136,13 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 			if apiErr.HTTPStatus == 429 && attempt+1 < maxAttempts {
 				continue
 			}
-			if apiErr.HTTPStatus == 404 && priorTransportErr != nil {
+			if (apiErr.HTTPStatus == 502 || apiErr.HTTPStatus == 503 || apiErr.HTTPStatus == 504) && attempt+1 < maxAttempts {
+				priorTransportErr = err
+				continue
+			}
+			if priorTransportErr != nil {
 				t.closed = true
-				return 0, &Error{HTTPStatus: 503, Code: 1205, SQLState: "HY000", Message: priorTransportErr.Error(), Retryable: true}
+				return 0, priorTransportErr
 			}
 			if apiErr.HTTPStatus == 404 || apiErr.HTTPStatus == 502 || apiErr.HTTPStatus == 503 || apiErr.HTTPStatus == 504 {
 				t.closed = true
@@ -147,6 +151,7 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 		}
 		priorTransportErr = err
 		if attempt+1 >= maxAttempts {
+			t.closed = true
 			return 0, err
 		}
 	}
@@ -194,7 +199,7 @@ func (c *Client) WithTransaction(ctx context.Context, opts *TxOptions, fn func(t
 		if err != nil {
 			return 0, err
 		}
-		lsn, err := func() (uint64, error) {
+		lsn, commitPhase, err := func() (uint64, bool, error) {
 			defer func() {
 				if r := recover(); r != nil {
 					_ = tx.Rollback(context.Background())
@@ -203,17 +208,21 @@ func (c *Client) WithTransaction(ctx context.Context, opts *TxOptions, fn func(t
 			}()
 			if err := fn(tx); err != nil {
 				_ = tx.Rollback(ctx)
-				return 0, err
+				return 0, false, err
 			}
 			lsn, err := tx.Commit(ctx)
 			if err != nil && !tx.closed {
 				_ = tx.Rollback(ctx)
 			}
-			return lsn, err
+			return lsn, true, err
 		}()
 		if err != nil {
 			var se *Error
 			if errors.As(err, &se) && se.Retryable && attempt+1 < maxAttempts {
+				// Never re-run fn(tx) if Commit failed with an ambiguous error (transport or 502/503/504)
+				if commitPhase && (se.HTTPStatus == 0 || se.HTTPStatus == 502 || se.HTTPStatus == 503 || se.HTTPStatus == 504) {
+					return 0, err
+				}
 				lastErr = err
 				continue
 			}

@@ -26,11 +26,16 @@ struct Cli { #[command(subcommand)] command: Command }
         }, }
 #[derive(Clone)] struct HttpClient { client: reqwest::Client, url: String, tenant: String, api_key: Option<String>, database: String }
 impl HttpClient { fn new(conn: &ConnOpts, pool: usize) -> Result<Self> {
-        let mut b = reqwest::Client::builder().tcp_nodelay(true).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64));
+        let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(10)).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64));
         if let Some(ca) = &conn.tls_ca { b = b.add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(ca)?)?); }
-        if let (Some(cp), Some(kp)) = (&conn.tls_client_cert, &conn.tls_client_key) {
-            let mut pem = std::fs::read(cp)?; pem.push(b'\n'); pem.extend(std::fs::read(kp)?);
-            b = b.identity(reqwest::Identity::from_pem(&pem)?); }
+        match (&conn.tls_client_cert, &conn.tls_client_key) {
+            (Some(cp), Some(kp)) => {
+                let mut pem = std::fs::read(cp)?; pem.push(b'\n'); pem.extend(std::fs::read(kp)?);
+                b = b.identity(reqwest::Identity::from_pem(&pem)?);
+            }
+            (None, None) => {}
+            _ => bail!("both --tls-client-cert and --tls-client-key must be provided together"),
+        }
         Ok(Self { client: b.build()?, url: conn.url.trim_end_matches('/').into(), tenant: conn.tenant.clone(), api_key: conn.api_key.clone(), database: conn.database.clone() })
         } fn req(&self, path: &str) -> reqwest::RequestBuilder {
         let mut r = self.client.post(format!("{}{path}", self.url)).header("x-db-tenant", &self.tenant).header("x-db-database", &self.database);
@@ -38,22 +43,78 @@ impl HttpClient { fn new(conn: &ConnOpts, pool: usize) -> Result<Self> {
     async fn query_ex(&self, tx_id: Option<&str>, min_lsn: Option<u64>, as_of_lsn: Option<u64>, sql: &str, params: Vec<Value>) -> Result<Value> {
         self.query_ex_idem(tx_id, min_lsn, as_of_lsn, None, sql, params).await }
     async fn query_ex_idem(&self, tx_id: Option<&str>, min_lsn: Option<u64>, as_of_lsn: Option<u64>, idem_key: Option<&str>, sql: &str, params: Vec<Value>) -> Result<Value> {
-        let mut r = self.req("/v1/query"); if let Some(t) = tx_id { r = r.header("x-tx-id", t); }
-        if let Some(l) = min_lsn { r = r.header("x-db-min-lsn", l.to_string()); }
-        if let Some(a) = as_of_lsn { r = r.header("x-db-as-of-lsn", a.to_string()); }
-        if let Some(ik) = idem_key { r = r.header("idempotency-key", ik); }
-        let resp = r.json(&json!({ "sql": sql, "params": params })).send().await?;
-        let (status, v): (_, Value) = (resp.status(), resp.json().await?); if !status.is_success() { bail!("HTTP {status}: {v}"); } Ok(v) }
-    async fn stream_at_lsn(&self, as_of_lsn: u64, sql: &str) -> Result<(Value, Vec<Vec<Value>>)> {
-        let resp = self.req("/v1/query/stream").header("x-db-as-of-lsn", as_of_lsn.to_string()).json(&json!({ "sql": sql, "params": [] })).send().await?;
-        let (status, text) = (resp.status(), resp.text().await?); if !status.is_success() { bail!("HTTP {status}: {text}"); }
-        let mut lines = text.lines().filter(|l| !l.trim().is_empty()); let hdr: Value = serde_json::from_str(lines.next().unwrap_or("{}"))?;
-        Ok((hdr, lines.map(serde_json::from_str).collect::<std::result::Result<Vec<_>, _>>()?)) }
+        self.query_ex_full(tx_id, min_lsn, as_of_lsn, idem_key, None, sql, params).await }
+    #[allow(clippy::too_many_arguments)]
+    async fn query_ex_full(&self, tx_id: Option<&str>, min_lsn: Option<u64>, as_of_lsn: Option<u64>, idem_key: Option<&str>, read_pref: Option<&str>, sql: &str, params: Vec<Value>) -> Result<Value> {
+        let can_retry = tx_id.is_none() && (idem_key.is_some() || as_of_lsn.is_some() || sql.trim_start().get(..6).is_some_and(|p| p.eq_ignore_ascii_case("SELECT") || p.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("SHOW"))));
+        let max_attempts = if can_retry { 4usize } else { 1 };
+        let body = json!({ "sql": sql, "params": params });
+        for attempt in 0..max_attempts {
+            let mut r = self.req("/v1/query").timeout(Duration::from_secs(60));
+            if let Some(t) = tx_id { r = r.header("x-tx-id", t); }
+            if let Some(l) = min_lsn { r = r.header("x-db-min-lsn", l.to_string()); }
+            if let Some(a) = as_of_lsn { r = r.header("x-db-as-of-lsn", a.to_string()); }
+            if let Some(ik) = idem_key { r = r.header("idempotency-key", ik); }
+            if let Some(rp) = read_pref { r = r.header("x-db-read-preference", rp); }
+            match r.json(&body).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if matches!(status.as_u16(), 429 | 502..=504) && attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(100u64 << attempt)).await;
+                        continue;
+                    }
+                    let v: Value = resp.json().await?;
+                    if !status.is_success() { bail!("HTTP {status}: {v}"); }
+                    return Ok(v);
+                }
+                Err(_) if attempt + 1 < max_attempts => {
+                    tokio::time::sleep(Duration::from_millis(100u64 << attempt)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("query retries exhausted") }
+    async fn stream_at_lsn_each<S, FH, FR>(&self, as_of_lsn: u64, sql: &str, on_header: FH, mut on_row: FR) -> Result<()>
+    where FH: FnOnce(&Value) -> Result<S>, FR: FnMut(&S, Vec<Value>) -> Result<()> {
+        let mut resp = self.req("/v1/query/stream").header("x-db-as-of-lsn", as_of_lsn.to_string()).json(&json!({ "sql": sql, "params": [] })).send().await?;
+        let status = resp.status();
+        if !status.is_success() { bail!("HTTP {status}: {}", resp.text().await.unwrap_or_default()); }
+        let (mut buf, mut pos, mut on_hdr, mut state) = (Vec::<u8>::with_capacity(64 * 1024), 0usize, Some(on_header), None::<S>);
+        while let Some(chunk) = resp.chunk().await? {
+            buf.extend_from_slice(&chunk);
+            while let Some(rel) = buf[pos..].iter().position(|&b| b == b'\n') {
+                let line = std::str::from_utf8(&buf[pos..pos + rel])?.trim();
+                pos += rel + 1;
+                if line.is_empty() { continue; }
+                if let Some(f) = on_hdr.take() { let hdr: Value = serde_json::from_str(line)?; state = Some(f(&hdr)?); }
+                else if let Some(ref st) = state { on_row(st, serde_json::from_str(line)?)?; }
+            }
+            if pos >= 65_536 && pos * 2 >= buf.len() { buf.drain(..pos); pos = 0; }
+        }
+        if pos < buf.len() {
+            let line = std::str::from_utf8(&buf[pos..])?.trim();
+            if !line.is_empty() {
+                if let Some(f) = on_hdr.take() { let hdr: Value = serde_json::from_str(line)?; let _ = f(&hdr)?; }
+                else if let Some(ref st) = state { on_row(st, serde_json::from_str(line)?)?; }
+            }
+        }
+        Ok(()) }
     async fn tx_batch(&self, stmts: Vec<Value>, idem_key: &str) -> Result<()> {
-        let resp = self.req("/v1/tx/batch").header("idempotency-key", idem_key).json(&json!({ "statements": stmts })).send().await?;
-        if !resp.status().is_success() { bail!("tx_batch HTTP {}: {}", resp.status(), resp.text().await.unwrap_or_default()); } Ok(()) }
+        let body = json!({ "statements": stmts });
+        for attempt in 0..4usize {
+            match self.req("/v1/tx/batch").timeout(Duration::from_secs(60)).header("idempotency-key", idem_key).json(&body).send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && attempt < 3 => {
+                    tokio::time::sleep(Duration::from_millis(100u64 << attempt)).await;
+                }
+                Ok(resp) => bail!("tx_batch HTTP {}: {}", resp.status(), resp.text().await.unwrap_or_default()),
+                Err(_) if attempt < 3 => { tokio::time::sleep(Duration::from_millis(100u64 << attempt)).await; }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("tx_batch retries exhausted") }
     async fn bench_post(&self, path: &str, durability: &str, body: &Value) -> Result<String> {
-        let resp = self.req(path).header("x-db-durability", durability).json(body).send().await?;
+        let resp = self.req(path).timeout(Duration::from_secs(60)).header("x-db-durability", durability).json(body).send().await?;
         if !resp.status().is_success() { bail!("HTTP {}", resp.status()); }
         let role = resp.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()).unwrap_or("primary").into();
         let _ = resp.bytes().await?; Ok(role) } }
@@ -214,12 +275,24 @@ fn split_sql_statements(input: &str) -> Vec<String> {
         if b == b';' && begin_depth == 0 { let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); in_trigger = false; prev_word.clear(); i += 1; continue;
             } let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); }
     let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } out }
-fn deterministic_load_run_id(tenant: &str, database: &str, content: &str) -> String { let mut h = Sha256::new();
-    h.update(tenant.as_bytes()); h.update([0u8]); h.update(database.as_bytes()); h.update([0u8]); h.update(content.as_bytes());
-    h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect() }
+fn deterministic_load_run_id_file(tenant: &str, database: &str, path: &str) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(tenant.as_bytes()); h.update([0u8]); h.update(database.as_bytes()); h.update([0u8]);
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect())
+}
 async fn run_dump(conn: ConnOpts, format: DumpFormat, output_path: &str, as_of_lsn: Option<u64>) -> Result<()> {
     let hc = HttpClient::new(&conn, 4)?;
-    let snap_lsn = match as_of_lsn { Some(l) => l, None => hc.query_ex(None, None, None, "SELECT 1", vec![]).await?["lsn"].as_u64().unwrap_or(0) };
+    let snap_lsn = match as_of_lsn {
+        Some(l) => l,
+        None => hc.query_ex_full(None, None, None, None, Some("primary"), "SELECT 1", vec![]).await?["lsn"].as_u64().unwrap_or(0),
+    };
     let tables_resp = hc.query_ex(None, None, Some(snap_lsn), "SHOW FULL TABLES", vec![]).await?;
     let (mut base_tables, mut views) = (Vec::new(), Vec::new()); for r in tables_resp["rows"].as_array().cloned().unwrap_or_default() {
         if let Some(arr) = r.as_array() && let Some(name) = arr.first().and_then(Value::as_str) {
@@ -230,6 +303,21 @@ async fn run_dump(conn: ConnOpts, format: DumpFormat, output_path: &str, as_of_l
     let ordered_tables = topo_sort_tables(raw_ddls); let mut view_ddls = Vec::with_capacity(views.len()); for v in &views {
         let ddl_resp = hc.query_ex(None, None, Some(snap_lsn), &format!("SHOW CREATE VIEW {}", quote_ident(v)), vec![]).await?;
         if let Some(ddl) = ddl_resp["rows"][0][1].as_str() { view_ddls.push((v.clone(), ddl.to_string())); } }
+    let mut trigger_ddls = Vec::new();
+    let trig_resp = hc.query_ex(None, None, Some(snap_lsn), "SHOW TRIGGERS", vec![]).await?;
+    for r in trig_resp["rows"].as_array().cloned().unwrap_or_default() {
+        if let Some(arr) = r.as_array()
+            && let (Some(name), Some(ev), Some(tbl), Some(body), Some(timing)) = (
+                arr.first().and_then(Value::as_str), arr.get(1).and_then(Value::as_str),
+                arr.get(2).and_then(Value::as_str), arr.get(3).and_then(Value::as_str),
+                arr.get(4).and_then(Value::as_str),
+            )
+        {
+            let trimmed = body.trim().trim_end_matches(';').trim();
+            let ddl = format!("CREATE TRIGGER {} {timing} {ev} ON {} FOR EACH ROW BEGIN {trimmed}; END", quote_ident(name), quote_ident(tbl));
+            trigger_ddls.push((name.to_string(), ddl));
+        }
+    }
     let (mut f, mut total_rows) = (std::io::BufWriter::new(std::fs::File::create(output_path)?), 0usize); match format {
         DumpFormat::Sql => writeln!(f, "-- SimpleDB logical dump (tenant={}, db={}, as_of_lsn={snap_lsn})", conn.tenant, conn.database)?,
         DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "meta", "tenant": conn.tenant, "database": conn.database, "as_of_lsn": snap_lsn}))?,
@@ -239,44 +327,80 @@ async fn run_dump(conn: ConnOpts, format: DumpFormat, output_path: &str, as_of_l
         let col_info = hc.query_ex(None, None, Some(snap_lsn), &format!("SHOW COLUMNS FROM {qtbl}"), vec![]).await?;
         let gen_cols: HashSet<String> = col_info["rows"].as_array().into_iter().flatten().filter_map(|r| { let a = r.as_array()?;
             a.get(5).and_then(Value::as_str).unwrap_or("").to_ascii_uppercase().contains("GENERATED").then(|| a[0].as_str().unwrap_or("").to_ascii_lowercase())
-            }).collect(); let (hdr, rows) = hc.stream_at_lsn(snap_lsn, &format!("SELECT * FROM {qtbl}")).await?;
-        let keep: Vec<(usize, String, String)> = hdr["columns"].as_array().cloned().unwrap_or_default().iter().enumerate().filter_map(|(i, c)| {
-            let name = c["name"].as_str()?;
-            (!gen_cols.contains(&name.to_ascii_lowercase())).then(|| (i, name.to_string(), c["type"].as_str().or_else(|| c["data_type"].as_str()).unwrap_or("").to_string()))
             }).collect();
-        let (col_names, col_types): (Vec<String>, Vec<String>) = (keep.iter().map(|(_, n, _)| n.clone()).collect(), keep.iter().map(|(_, _, t)| t.clone()).collect());
-        let col_list = col_names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", "); for r in rows { match format {
-            DumpFormat::Sql => writeln!(f, "INSERT INTO {qtbl} ({col_list}) VALUES ({});", keep.iter().map(|(i, _, ct)| sql_literal_for_col(r.get(*i).unwrap_or(&Value::Null), ct)).collect::<Vec<_>>().join(", "))?,
-            DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "row", "table": tbl, "columns": col_names, "column_types": col_types, "values": keep.iter().map(|(i, _, _)| r.get(*i).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()}))?,
-            } total_rows += 1; } } for (v, ddl) in &view_ddls {
+        let tbl_ref = tbl.as_str();
+        let qtbl_ref = qtbl.as_str();
+        hc.stream_at_lsn_each(
+            snap_lsn,
+            &format!("SELECT * FROM {qtbl}"),
+            |hdr| {
+                let keep: Vec<(usize, String, String)> = hdr["columns"].as_array().cloned().unwrap_or_default().iter().enumerate().filter_map(|(i, c)| {
+                    let name = c["name"].as_str()?;
+                    (!gen_cols.contains(&name.to_ascii_lowercase())).then(|| (i, name.to_string(), c["type"].as_str().or_else(|| c["data_type"].as_str()).unwrap_or("").to_string()))
+                }).collect();
+                let col_names: Vec<String> = keep.iter().map(|(_, n, _)| n.clone()).collect();
+                let col_types: Vec<String> = keep.iter().map(|(_, _, t)| t.clone()).collect();
+                let col_list = col_names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+                Ok((keep, col_names, col_types, col_list))
+            },
+            |(keep, col_names, col_types, col_list), r| {
+                match format {
+                    DumpFormat::Sql => writeln!(f, "INSERT INTO {qtbl_ref} ({col_list}) VALUES ({});", keep.iter().map(|(i, _, ct)| sql_literal_for_col(r.get(*i).unwrap_or(&Value::Null), ct)).collect::<Vec<_>>().join(", "))?,
+                    DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "row", "table": tbl_ref, "columns": col_names, "column_types": col_types, "values": keep.iter().map(|(i, _, _)| r.get(*i).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()}))?,
+                }
+                total_rows += 1;
+                Ok(())
+            },
+        ).await?; } for (v, ddl) in &view_ddls {
         match format { DumpFormat::Sql => writeln!(f, "{ddl};")?, DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "view": v, "sql": ddl}))? }
+        } for (tr, ddl) in &trigger_ddls {
+        match format { DumpFormat::Sql => writeln!(f, "{ddl};")?, DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "trigger": tr, "sql": ddl}))? }
         } f.flush()?;
-    println!("Dumped {} tables, {} views, {} rows at as_of_lsn={snap_lsn} -> {output_path}", ordered_tables.len(), view_ddls.len(), total_rows);
+    println!("Dumped {} tables, {} views, {} triggers, {} rows at as_of_lsn={snap_lsn} -> {output_path}", ordered_tables.len(), view_ddls.len(), trigger_ddls.len(), total_rows);
     Ok(()) }
 async fn run_load(conn: ConnOpts, input_path: &str, format: LoadFormat, batch_size: usize) -> Result<()> {
-    let (hc, content) = (HttpClient::new(&conn, 8)?, std::fs::read_to_string(input_path)?); let is_jsonl = match format {
+    let hc = HttpClient::new(&conn, 8)?;
+    let first_non_empty = std::io::BufReader::new(std::fs::File::open(input_path)?).lines().find_map(|l| l.ok().filter(|s| !s.trim().is_empty()));
+    let is_jsonl = match format {
         LoadFormat::Jsonl => true, LoadFormat::Sql => false,
-        LoadFormat::Auto => input_path.ends_with(".jsonl") || content.lines().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('{')),
-        };
+        LoadFormat::Auto => input_path.ends_with(".jsonl") || first_non_empty.is_some_and(|l| l.trim_start().starts_with('{')),
+    };
     let (bs, mut batch, mut ddl_cnt, mut row_cnt, mut batch_idx) = (batch_size.max(1), Vec::with_capacity(batch_size.max(1)), 0usize, 0usize, 0usize);
-    let run_id = deterministic_load_run_id(&conn.tenant, &conn.database, &content);
+    let run_id = deterministic_load_run_id_file(&conn.tenant, &conn.database, input_path)?;
     macro_rules! flush_batch { () => { if !batch.is_empty() { batch_idx += 1; hc.tx_batch(std::mem::take(&mut batch), &format!("load-{run_id}-{batch_idx}")).await?; } }; }
-    if is_jsonl { for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) { let rec: Value = serde_json::from_str(line)?;
+    if is_jsonl {
+        let reader = std::io::BufReader::new(std::fs::File::open(input_path)?);
+        for line_res in reader.lines() {
+            let line = line_res?;
+            let line = line.trim();
+            if line.is_empty() { continue; }
+            let rec: Value = serde_json::from_str(line)?;
             match rec["type"].as_str() {
-            Some("ddl") => { flush_batch!(); if let Some(sql) = rec["sql"].as_str() { ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), sql, vec![]).await?; } }
-            Some("row") => { let tbl = rec["table"].as_str().unwrap_or("");
-            let cols: Vec<String> = rec["columns"].as_array().cloned().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(quote_ident)).collect();
-            let ctypes: Vec<String> = rec["column_types"].as_array().cloned().unwrap_or_default().into_iter().map(|v| v.as_str().unwrap_or("").into()).collect();
-            let (mut exprs, mut params) = (Vec::new(), Vec::new());
-            for (idx, val) in rec["values"].as_array().cloned().unwrap_or_default().into_iter().enumerate() {
-            let ct = ctypes.get(idx).map(String::as_str).unwrap_or("");
-            if is_blob_type(ct) && let Value::String(ref hx) = val && is_valid_hex_str(hx) { exprs.push(format!("X'{hx}'")); }
-            else if is_json_type(ct) && !val.is_null() { exprs.push("?".into()); params.push(Value::String(serde_json::to_string(&val)?)); }
-            else { exprs.push("?".into()); params.push(val); } }
-            batch.push(json!({"sql": format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(tbl), cols.join(", "), exprs.join(", ")), "params": params}));
-            row_cnt += 1; if batch.len() >= bs { flush_batch!(); } } _ => {} } } } else { for stmt in split_sql_statements(&content) {
+                Some("ddl") => { flush_batch!(); if let Some(sql) = rec["sql"].as_str() { ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), sql, vec![]).await?; } }
+                Some("row") => {
+                    let tbl = rec["table"].as_str().unwrap_or("");
+                    let cols: Vec<String> = rec["columns"].as_array().cloned().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(quote_ident)).collect();
+                    let ctypes: Vec<String> = rec["column_types"].as_array().cloned().unwrap_or_default().into_iter().map(|v| v.as_str().unwrap_or("").into()).collect();
+                    let (mut exprs, mut params) = (Vec::new(), Vec::new());
+                    for (idx, val) in rec["values"].as_array().cloned().unwrap_or_default().into_iter().enumerate() {
+                        let ct = ctypes.get(idx).map(String::as_str).unwrap_or("");
+                        if is_blob_type(ct) && let Value::String(ref hx) = val && is_valid_hex_str(hx) { exprs.push(format!("X'{hx}'")); }
+                        else if is_json_type(ct) && !val.is_null() { exprs.push("?".into()); params.push(Value::String(serde_json::to_string(&val)?)); }
+                        else { exprs.push("?".into()); params.push(val); }
+                    }
+                    batch.push(json!({"sql": format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(tbl), cols.join(", "), exprs.join(", ")), "params": params}));
+                    row_cnt += 1; if batch.len() >= bs { flush_batch!(); }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let content = std::fs::read_to_string(input_path)?;
+        for stmt in split_sql_statements(&content) {
             let first = stmt.split_whitespace().next().unwrap_or("");
             if first.eq_ignore_ascii_case("CREATE") || first.eq_ignore_ascii_case("ALTER") || first.eq_ignore_ascii_case("DROP") {
-            flush_batch!(); ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), &stmt, vec![]).await?;
-            } else { batch.push(json!({"sql": stmt, "params": []})); row_cnt += 1; if batch.len() >= bs { flush_batch!(); } } } }
+                flush_batch!(); ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), &stmt, vec![]).await?;
+            } else { batch.push(json!({"sql": stmt, "params": []})); row_cnt += 1; if batch.len() >= bs { flush_batch!(); } }
+        }
+    }
     flush_batch!(); println!("Loaded {ddl_cnt} DDL statements and {row_cnt} rows ({batch_idx} batches) from {input_path}"); Ok(()) }

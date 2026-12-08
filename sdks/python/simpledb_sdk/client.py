@@ -290,8 +290,14 @@ class SimpleDbTransaction:
                 if err.http_status == 429 and attempt + 1 < max_attempts:
                     time.sleep(self._client.retry.delay_for(attempt))
                     continue
-                if err.http_status == 404 and prior_transport_err is not None:
+                if err.http_status in (502, 503, 504) and attempt + 1 < max_attempts:
+                    prior_transport_err = err
+                    time.sleep(self._client.retry.delay_for(attempt))
+                    continue
+                if prior_transport_err is not None:
                     self._finished = True
+                    if isinstance(prior_transport_err, SimpleDbError):
+                        raise prior_transport_err from None
                     raise SimpleDbError(503, 1205, "HY000", str(prior_transport_err), retryable=True) from None
                 if err.http_status in (404, 502, 503, 504):
                     self._finished = True
@@ -301,6 +307,7 @@ class SimpleDbTransaction:
                 if attempt + 1 < max_attempts:
                     time.sleep(self._client.retry.delay_for(attempt))
                     continue
+                self._finished = True
                 raise
         raise RuntimeError("Transaction commit retries exhausted")
 
@@ -666,11 +673,35 @@ class SimpleDbClient:
     ) -> T:
         max_attempts = self.retry.max_retries + 1
         for attempt in range(max_attempts):
+            tx = self.begin_tx(isolation=isolation, durability=durability)
             try:
-                with self.transaction(isolation=isolation, durability=durability) as tx:
-                    return fn(tx)
+                res = fn(tx)
             except SimpleDbError as err:
+                try:
+                    tx.rollback()
+                except Exception:
+                    pass
                 if err.retryable and attempt + 1 < max_attempts:
+                    time.sleep(self.retry.delay_for(attempt))
+                    continue
+                raise
+            except Exception:
+                try:
+                    tx.rollback()
+                except Exception:
+                    pass
+                raise
+            try:
+                tx.commit()
+                return res
+            except SimpleDbError as err:
+                if not tx._finished:
+                    try:
+                        tx.rollback()
+                    except Exception:
+                        pass
+                # Never re-run fn(tx) on ambiguous commit outcome (502/503/504/network)
+                if err.retryable and err.http_status not in (0, 502, 503, 504) and attempt + 1 < max_attempts:
                     time.sleep(self.retry.delay_for(attempt))
                     continue
                 raise

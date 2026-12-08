@@ -1,11 +1,11 @@
-use std::cmp::Ordering; use std::ops::ControlFlow; use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::cmp::Ordering; use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock}; use chrono::Utc; use dashmap::DashMap; use rust_decimal::Decimal; use rust_decimal::prelude::ToPrimitive;
 use simpledb_common::json_schema::CompiledSchema; use simpledb_common::jsonb::{JsonPath, Jsonb, JsonbRef};
 use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, cmp_str_ci};
-use sqlparser::ast::{BinaryOperator, CastKind, DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, TimezoneInfo, UnaryOperator, Value, visit_expressions_mut};
+use sqlparser::ast::{BinaryOperator, CastKind, DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, TimezoneInfo, UnaryOperator, Value, visit_expressions, visit_expressions_mut};
 static JSON_PATH_CACHE: OnceLock<DashMap<String, Arc<JsonPath>>> = OnceLock::new();
 static JSON_SCHEMA_CACHE: OnceLock<DashMap<String, Arc<CompiledSchema>>> = OnceLock::new();
-static IN_SET_NEXT_ID: AtomicU64 = AtomicU64::new(1); static IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledInSet>>> = OnceLock::new();
+static IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledInSet>>> = OnceLock::new();
 static IN_SET_FN_TEMPLATE: OnceLock<sqlparser::ast::Function> = OnceLock::new();
 pub struct CompiledInSet { pub has_null: bool, pub has_json: bool, pub vals: Vec<Datum>, ci_set: OnceLock<Vec<Datum>> }
 impl CompiledInSet { pub fn new(items: Vec<Datum>) -> Arc<Self> {
@@ -21,8 +21,19 @@ impl CompiledInSet { pub fn new(items: Vec<Datum>) -> Arc<Self> {
             ci.binary_search(&normalize_datum_for_collation(tv, col)).is_ok() } else { self.vals.binary_search(tv).is_ok() };
         if hit { Datum::Bool(!negated) } else if self.has_null { Datum::Null } else { Datum::Bool(negated) } } }
 #[derive(Default)] pub struct InSetScope(Vec<u64>); impl InSetScope { pub fn new() -> Self { Self(Vec::new()) }
-    pub fn register(&mut self, items: Vec<Datum>) -> u64 { let id = IN_SET_NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        IN_SET_MAP.get_or_init(DashMap::new).insert(id, CompiledInSet::new(items)); self.0.push(id); id } }
+    pub fn register(&mut self, items: Vec<Datum>) -> u64 {
+        let map = IN_SET_MAP.get_or_init(DashMap::new);
+        let set = CompiledInSet::new(items);
+        loop {
+            let id = uuid::Uuid::new_v4().as_u64_pair().0;
+            if id == 0 { continue; }
+            if let dashmap::mapref::entry::Entry::Vacant(v) = map.entry(id) {
+                v.insert(set);
+                self.0.push(id);
+                return id;
+            }
+        }
+    } }
 impl Drop for InSetScope { fn drop(&mut self) { if let Some(m) = IN_SET_MAP.get() { for id in &self.0 { m.remove(id); } } } }
 pub fn lookup_in_set(id: u64) -> Option<Arc<CompiledInSet>> { IN_SET_MAP.get()?.get(&id).map(|e| e.value().clone()) }
 pub fn make_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr {
@@ -35,9 +46,37 @@ pub fn parse_in_set_call(expr: &Expr) -> Option<(&Expr, Arc<CompiledInSet>, bool
     if args.len() != 3 { return None; } let Expr::Value(id_vw) = args[1] else { return None; };
     let Value::Number(id_str, _) = &id_vw.value else { return None; };
     Some((args[0], lookup_in_set(id_str.parse().ok()?)?, matches!(args[2], Expr::Value(vw) if vw.value == Value::Boolean(true)))) }
+pub enum CompiledLikePat {
+    Ascii { pat: Vec<LikePat<u8>>, ci: bool },
+    Unicode { pat: Vec<LikePat<char>>, ci: bool },
+}
+impl CompiledLikePat {
+    pub fn compile(pattern: &str, ci: bool, esc: Option<char>) -> Self {
+        if pattern.is_ascii() && esc.is_none_or(|c| c.is_ascii()) {
+            Self::Ascii { pat: compile_like_pat(pattern.as_bytes(), b'_', b'%', esc.map(|c| c as u8)), ci }
+        } else {
+            Self::Unicode { pat: compile_unicode_like_pat(pattern, ci, esc), ci }
+        }
+    }
+    #[inline]
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Ascii { pat, ci } if text.is_ascii() => like_loop(text.as_bytes(), pat, |a, b| if *ci { a.eq_ignore_ascii_case(&b) } else { a == b }),
+            Self::Ascii { pat, ci } => {
+                let u_pat: Vec<LikePat<char>> = pat.iter().map(|t| match *t { LikePat::Any => LikePat::Any, LikePat::One => LikePat::One, LikePat::Lit(b) => LikePat::Lit(if *ci { (b as char).to_ascii_lowercase() } else { b as char }) }).collect();
+                like_loop(&text_like_chars(text, *ci), &u_pat, |a, b| a == b)
+            }
+            Self::Unicode { pat, ci } => like_loop(&text_like_chars(text, *ci), pat, |a, b| a == b),
+        }
+    }
+}
+#[inline] fn text_like_chars(text: &str, ci: bool) -> Vec<char> { if ci { text.to_lowercase().chars().collect() } else { text.chars().collect() } }
 pub enum CompiledPred { ColCmpConst { col: usize, op: BinaryOperator, val: Datum, collation: Collation },
+    ColCmpCol { left: usize, op: BinaryOperator, right: usize, collation: Collation },
+    ColBetween { col: usize, low: Datum, high: Datum, negated: bool, collation: Collation },
+    ColLike { col: usize, pat: CompiledLikePat, negated: bool },
     ColInSet { col: usize, set: Arc<CompiledInSet>, negated: bool, collation: Collation }, ColIsNull { col: usize, negated: bool },
-    ConstBool(bool), And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), }
+    ConstBool(bool), Not(Box<Self>), And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), }
 fn resolve_plain_col(e: &Expr, scope: &RowScope) -> Option<(usize, Collation)> { match e {
         Expr::Identifier(id) => Some((scope.resolve(None, &id.value).ok()?, scope.collation_of(None, &id.value).unwrap_or(Collation::Utf8mb4Bin))),
         Expr::CompoundIdentifier(ids) if ids.len() >= 2 => {
@@ -55,9 +94,24 @@ impl CompiledPred { pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<
             Expr::BinaryOp { left, op: BinaryOperator::And, right } => Some(Self::And(Box::new(Self::try_compile(left, scope)?), Box::new(Self::try_compile(right, scope)?))),
             Expr::BinaryOp { left, op: BinaryOperator::Or, right } => Some(Self::Or(Box::new(Self::try_compile(left, scope)?), Box::new(Self::try_compile(right, scope)?))),
             Expr::BinaryOp { left, op: op @ (BinaryOperator::Eq | BinaryOperator::NotEq | BinaryOperator::Lt | BinaryOperator::LtEq | BinaryOperator::Gt | BinaryOperator::GtEq), right } => {
-            if let (Some((col, collation)), Some(val)) = (resolve_plain_col(left, scope), eval_const_lit(right)) { Some(Self::ColCmpConst { col, op: op.clone(), val, collation }) }
-            else if let (Some(val), Some((col, collation))) = (eval_const_lit(left), resolve_plain_col(right, scope)) { Some(Self::ColCmpConst { col, op: flip_cmp_op(op), val, collation }) }
-            else { None } } Expr::In { expr: target, target: InTarget::List(list), negated, .. } => {
+                if let (Some((col, collation)), Some(val)) = (resolve_plain_col(left, scope), eval_const_lit(right)) { Some(Self::ColCmpConst { col, op: op.clone(), val, collation }) }
+                else if let (Some(val), Some((col, collation))) = (eval_const_lit(left), resolve_plain_col(right, scope)) { Some(Self::ColCmpConst { col, op: flip_cmp_op(op), val, collation }) }
+                else if let (Some((l, lc)), Some((r, rc))) = (resolve_plain_col(left, scope), resolve_plain_col(right, scope)) { Some(Self::ColCmpCol { left: l, op: op.clone(), right: r, collation: combine_collation(lc, rc) }) }
+                else { None }
+            }
+            Expr::Between { expr: target, negated, low, high } => {
+                let (col, collation) = resolve_plain_col(target, scope)?;
+                let (lv, hv) = (eval_const_lit(low)?, eval_const_lit(high)?);
+                if lv.is_null() || hv.is_null() { return None; }
+                Some(Self::ColBetween { col, low: lv, high: hv, negated: *negated, collation })
+            }
+            Expr::Like { negated, expr: t, pattern: p, escape_char: None, .. } | Expr::ILike { negated, expr: t, pattern: p, escape_char: None, .. } => {
+                let (col, collation) = resolve_plain_col(t, scope)?;
+                let Datum::String(pat_s) = eval_const_lit(p)? else { return None; };
+                let ci = matches!(expr, Expr::ILike { .. }) || collation.is_case_insensitive();
+                Some(Self::ColLike { col, pat: CompiledLikePat::compile(&pat_s, ci, Some('\\')), negated: *negated })
+            }
+            Expr::In { expr: target, target: InTarget::List(list), negated, .. } => {
             let (col, collation) = resolve_plain_col(target, scope)?;
             let vals: Vec<Datum> = list.iter().map(eval_const_lit).collect::<Option<_>>()?;
             Some(Self::ColInSet { col, set: CompiledInSet::new(vals), negated: *negated, collation }) } _ => {
@@ -66,11 +120,76 @@ impl CompiledPred { pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<
     #[inline] pub fn eval(&self, row: &[Datum]) -> DbResult<bool> { Ok(match self { Self::ConstBool(b) => *b,
             Self::ColIsNull { col, negated } => { let n = row.get(*col).is_none_or(Datum::is_null); if *negated { !n } else { n } }
             Self::ColCmpConst { col, op, val, collation } => {
-            let Some(lv) = row.get(*col).filter(|lv| !lv.is_null() && !val.is_null()) else { return Ok(false); };
-            if matches!(lv, Datum::Jsonb(_)) || matches!(val, Datum::Jsonb(_)) { return Ok(eval_binary_datum(lv, op, val, *collation)?.as_bool() == Some(true)); }
-            cmp_ord(cmp_datum_collation(lv, val, *collation), op) }
+                let Some(lv) = row.get(*col).filter(|lv| !lv.is_null() && !val.is_null()) else { return Ok(false); };
+                if matches!(lv, Datum::Jsonb(_)) || matches!(val, Datum::Jsonb(_)) { return Ok(eval_binary_datum(lv, op, val, *collation)?.as_bool() == Some(true)); }
+                cmp_ord(cmp_datum_collation(lv, val, *collation), op)
+            }
+            Self::ColCmpCol { left, op, right, collation } => {
+                let (Some(lv), Some(rv)) = (row.get(*left), row.get(*right)) else { return Ok(false); };
+                if lv.is_null() || rv.is_null() { return Ok(false); }
+                if matches!(lv, Datum::Jsonb(_)) || matches!(rv, Datum::Jsonb(_)) { return Ok(eval_binary_datum(lv, op, rv, *collation)?.as_bool() == Some(true)); }
+                cmp_ord(cmp_datum_collation(lv, rv, *collation), op)
+            }
+            Self::ColBetween { col, low, high, negated, collation } => {
+                let Some(tv) = row.get(*col).filter(|v| !v.is_null()) else { return Ok(false); };
+                let inside = cmp_datum_collation(tv, low, *collation) != Ordering::Less && cmp_datum_collation(tv, high, *collation) != Ordering::Greater;
+                if *negated { !inside } else { inside }
+            }
+            Self::ColLike { col, pat, negated } => {
+                let Some(tv) = row.get(*col).filter(|v| !v.is_null()) else { return Ok(false); };
+                let m = match tv { Datum::String(s) => pat.matches(s), o => pat.matches(&o.to_string_lossy().unwrap_or_default()) };
+                if *negated { !m } else { m }
+            }
             Self::ColInSet { col, set, negated, collation } => set.eval(row.get(*col).unwrap_or(&Datum::Null), *negated, *collation).as_bool() == Some(true),
+            Self::Not(a) => !a.eval(row)?,
             Self::And(a, b) => a.eval(row)? && b.eval(row)?, Self::Or(a, b) => a.eval(row)? || b.eval(row)?, }) } }
+#[inline] pub fn is_agg_fn_name(s: &str) -> bool { matches!(s, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG") }
+#[inline] pub fn try_resolve_col(e: &Expr, s: &RowScope) -> Option<usize> {
+    match e { Expr::Identifier(id) => s.resolve(None, &id.value).ok(), Expr::CompoundIdentifier(ids) if ids.len() >= 2 => s.resolve(Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value).ok(), _ => None }
+}
+pub fn has_explicit_collate(expr: &Expr) -> bool {
+    visit_expressions(expr, |e| if matches!(e, Expr::Collate { .. }) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+pub fn expr_has_subquery(expr: &Expr) -> bool {
+    visit_expressions(expr, |e| if matches!(e, Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { target: InTarget::Subquery(_), .. }) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+pub fn expr_any_no_subquery(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool {
+    if pred(expr) { return true; }
+    match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => false,
+        Expr::In { expr: inner, target, .. } => expr_any_no_subquery(inner, pred) || matches!(target, InTarget::List(l) if l.iter().any(|e| expr_any_no_subquery(e, pred))),
+        Expr::Function(f) => fn_arg_exprs(&f.args).into_iter().any(|e| expr_any_no_subquery(e, pred)),
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_any_no_subquery(left, pred) || expr_any_no_subquery(right, pred),
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => expr_any_no_subquery(i, pred) || substring_from.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)) || substring_for.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
+        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_any_no_subquery(i, pred),
+        Expr::Trim { expr: i, trim_what, .. } => expr_any_no_subquery(i, pred) || trim_what.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
+        Expr::Between { expr: t, low, high, .. } => expr_any_no_subquery(t, pred) || expr_any_no_subquery(low, pred) || expr_any_no_subquery(high, pred),
+        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)) || conditions.iter().any(|c| expr_any_no_subquery(&c.condition, pred) || expr_any_no_subquery(&c.result, pred)) || else_result.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
+        _ => false,
+    }
+}
+pub fn expr_visit_no_subquery_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> DbResult<bool>) -> DbResult<()> {
+    if matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }) || !f(expr)? { return Ok(()); }
+    match expr {
+        Expr::In { expr: inner, target, .. } => { expr_visit_no_subquery_mut(inner, f)?; if let InTarget::List(l) = target { for it in l { expr_visit_no_subquery_mut(it, f)?; } } }
+        Expr::Function(func) => if let FunctionArguments::List(ref mut list) = func.args { for a in &mut list.args { if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a { expr_visit_no_subquery_mut(e, f)?; } } }
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { expr_visit_no_subquery_mut(left, f)?; expr_visit_no_subquery_mut(right, f)?; }
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => {
+            expr_visit_no_subquery_mut(i, f)?;
+            if let Some(x) = substring_from { expr_visit_no_subquery_mut(x, f)?; }
+            if let Some(x) = substring_for { expr_visit_no_subquery_mut(x, f)?; }
+        }
+        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_visit_no_subquery_mut(i, f)?,
+        Expr::Trim { expr: i, trim_what, .. } => { expr_visit_no_subquery_mut(i, f)?; if let Some(w) = trim_what { expr_visit_no_subquery_mut(w, f)?; } }
+        Expr::Between { expr: t, low, high, .. } => { expr_visit_no_subquery_mut(t, f)?; expr_visit_no_subquery_mut(low, f)?; expr_visit_no_subquery_mut(high, f)?; }
+        Expr::Case { operand, conditions, else_result, .. } => { if let Some(o) = operand { expr_visit_no_subquery_mut(o, f)?; } for c in conditions { expr_visit_no_subquery_mut(&mut c.condition, f)?; expr_visit_no_subquery_mut(&mut c.result, f)?; } if let Some(e) = else_result { expr_visit_no_subquery_mut(e, f)?; } }
+        _ => {}
+    }
+    Ok(())
+}
+pub fn expr_contains_agg(expr: &Expr) -> bool {
+    expr_any_no_subquery(expr, &|e| matches!(e, Expr::Function(f) if f.over.is_none() && is_agg_fn_name(&object_name_last(&f.name).to_ascii_uppercase())))
+}
 pub fn get_compiled_json_schema_str(s: &str) -> DbResult<Arc<CompiledSchema>> { let cache = JSON_SCHEMA_CACHE.get_or_init(DashMap::new);
     if let Some(hit) = cache.get(s) { return Ok(hit.value().clone()); }
     let arc = Arc::new(CompiledSchema::compile(&serde_json::from_str(s).map_err(|e| DbError::InvalidJson(format!("invalid JSON schema: {e}")))?));
@@ -129,9 +248,19 @@ pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercib
         _ => (Collation::Utf8mb4Bin, Coercibility::Default), } }
 #[inline] pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation { expr_collation_info(expr, scope).0 }
 pub fn bind_params_in_expr(expr: &mut Expr, params: &[Datum], cursor: &mut usize) -> DbResult<()> { match visit_expressions_mut(expr, |e| {
-        if let Expr::Value(vw) = e && matches!(vw.value, Value::Placeholder(_)) {
-            let Some(d) = params.get(*cursor) else { return ControlFlow::Break(DbError::SemanticError(format!("missing query parameter at placeholder index {}", *cursor))); };
-            *cursor += 1; *e = datum_to_ast_expr(d); } ControlFlow::Continue(())
+        if let Expr::Value(vw) = e && let Value::Placeholder(p) = &vw.value {
+            let idx = if p == "?" {
+                let i = *cursor; *cursor += 1; i
+            } else if let Some(n) = p.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()) {
+                let Some(i) = n.checked_sub(1) else {
+                    return ControlFlow::Break(DbError::SemanticError(format!("invalid query parameter placeholder '{p}'")));
+                };
+                i
+            } else {
+                let i = *cursor; *cursor += 1; i
+            };
+            let Some(d) = params.get(idx) else { return ControlFlow::Break(DbError::SemanticError(format!("missing query parameter at placeholder index {idx}"))); };
+            *e = datum_to_ast_expr(d); } ControlFlow::Continue(())
         }) { ControlFlow::Break(err) => Err(err), ControlFlow::Continue(()) => Ok(()) } }
 pub fn datum_to_ast_expr(d: &Datum) -> Expr {
     let num = |neg: bool, s: String| { let lit = Expr::Value(Value::Number(s, false).into()); if neg { Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(lit) } } else { lit } };
@@ -466,33 +595,21 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "JSON_VALID" => Ok(match args.first() { Some(Datum::Jsonb(_)) => Datum::Bool(true), Some(Datum::String(s)) => Datum::Bool(serde_json::from_str::<serde_json::Value>(s).is_ok()), Some(Datum::Null) | None => Datum::Null, _ => Datum::Bool(false) }),
         _ => Err(DbError::Unsupported(format!("unsupported SQL function '{name}'"))), } }
 fn eval_floor_ceil(arg: &Datum, is_floor: bool, name: &str) -> DbResult<Datum> {
+    let from_dec = |d: Decimal| { let r = if is_floor { d.floor() } else { d.ceil() }; Ok(r.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(r))) };
+    let from_f64 = |f: f64| {
+        if !f.is_finite() { return Err(DbError::DataOutOfRange(format!("{name} of non-finite float"))); }
+        let r = if is_floor { f.floor() } else { f.ceil() };
+        Ok(if r >= (i64::MIN as f64) && r < 9_223_372_036_854_775_808.0 { Datum::Int64(r as i64) } else { Datum::Float64(r) })
+    };
     match arg {
-        Datum::Null => Ok(Datum::Null),
-        Datum::Int64(i) => Ok(Datum::Int64(*i)),
-        Datum::Bool(b) => Ok(Datum::Int64(i64::from(*b))),
-        Datum::Decimal(d) => {
-            let r = if is_floor { d.floor() } else { d.ceil() };
-            Ok(r.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(r)))
-        }
-        Datum::Float64(f) => {
-            if !f.is_finite() { return Err(DbError::DataOutOfRange(format!("{name} of non-finite float"))); }
-            let r = if is_floor { f.floor() } else { f.ceil() };
-            if r >= (i64::MIN as f64) && r < 9_223_372_036_854_775_808.0 { Ok(Datum::Int64(r as i64)) } else { Ok(Datum::Float64(r)) }
-        }
-        other => {
-            if let Some(d) = other.as_decimal() {
-                let r = if is_floor { d.floor() } else { d.ceil() };
-                Ok(r.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(r)))
-            } else if let Some(f) = other.as_f64() && f.is_finite() {
-                let r = if is_floor { f.floor() } else { f.ceil() };
-                if r >= (i64::MIN as f64) && r < 9_223_372_036_854_775_808.0 { Ok(Datum::Int64(r as i64)) } else { Ok(Datum::Float64(r)) }
-            } else { Err(DbError::TypeError(format!("{name} expects numeric"))) }
-        }
+        Datum::Null => Ok(Datum::Null), Datum::Int64(i) => Ok(Datum::Int64(*i)), Datum::Bool(b) => Ok(Datum::Int64(i64::from(*b))),
+        Datum::Decimal(d) => from_dec(*d), Datum::Float64(f) => from_f64(*f),
+        other => other.as_decimal().map(from_dec).or_else(|| other.as_f64().filter(|f| f.is_finite()).map(from_f64)).unwrap_or_else(|| Err(DbError::TypeError(format!("{name} expects numeric")))),
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LikePat<T> { Any, One, Lit(T) }
+pub enum LikePat<T> { Any, One, Lit(T) }
 
 fn compile_like_pat<T: Copy + PartialEq>(p: &[T], one: T, any: T, esc: Option<T>) -> Vec<LikePat<T>> {
     let mut out = Vec::with_capacity(p.len());
@@ -532,23 +649,13 @@ pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool
     sql_like_match_escape(text, pattern, case_insensitive, Some('\\'))
 }
 
-pub fn sql_like_match_escape(text: &str, pattern: &str, case_insensitive: bool, escape_char: Option<char>) -> bool {
-    if text.is_ascii() && pattern.is_ascii() && escape_char.is_none_or(|c| c.is_ascii()) {
-        let pat = compile_like_pat(pattern.as_bytes(), b'_', b'%', escape_char.map(|c| c as u8));
-        return like_loop(text.as_bytes(), &pat, |a, b| if case_insensitive { a.eq_ignore_ascii_case(&b) } else { a == b });
-    }
-    let norm = |c: char| if case_insensitive { c.to_lowercase().next().unwrap_or(c) } else { c };
-    let t_chars: Vec<char> = if case_insensitive { text.to_lowercase().chars().collect() } else { text.chars().collect() };
+fn compile_unicode_like_pat(pattern: &str, case_insensitive: bool, escape_char: Option<char>) -> Vec<LikePat<char>> {
     let mut p_toks = Vec::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         if escape_char == Some(c) {
             let lit = chars.next().unwrap_or(c);
-            if case_insensitive {
-                for lc in lit.to_lowercase() { p_toks.push(LikePat::Lit(lc)); }
-            } else {
-                p_toks.push(LikePat::Lit(lit));
-            }
+            if case_insensitive { for lc in lit.to_lowercase() { p_toks.push(LikePat::Lit(lc)); } } else { p_toks.push(LikePat::Lit(lit)); }
         } else if c == '%' {
             if !matches!(p_toks.last(), Some(LikePat::Any)) { p_toks.push(LikePat::Any); }
         } else if c == '_' {
@@ -556,8 +663,12 @@ pub fn sql_like_match_escape(text: &str, pattern: &str, case_insensitive: bool, 
         } else if case_insensitive {
             for lc in c.to_lowercase() { p_toks.push(LikePat::Lit(lc)); }
         } else {
-            p_toks.push(LikePat::Lit(norm(c)));
+            p_toks.push(LikePat::Lit(c));
         }
     }
-    like_loop(&t_chars, &p_toks, |a, b| a == b)
+    p_toks
+}
+
+pub fn sql_like_match_escape(text: &str, pattern: &str, case_insensitive: bool, escape_char: Option<char>) -> bool {
+    CompiledLikePat::compile(pattern, case_insensitive, escape_char).matches(text)
 }

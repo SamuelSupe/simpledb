@@ -3275,7 +3275,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simpledb-bin"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3284,14 +3284,18 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "hex",
  "proptest",
  "reqwest 0.12.28",
  "serde_json",
+ "simpledb-catalog",
  "simpledb-common",
  "simpledb-router",
+ "simpledb-sdk",
  "simpledb-server",
  "simpledb-sql",
  "simpledb-storage",
+ "simpledb-txn",
  "tempfile",
  "tokio",
  "tracing",
@@ -3301,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-catalog"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -3310,6 +3314,7 @@ dependencies = [
  "moka",
  "parking_lot",
  "proptest",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3323,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-cli"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3338,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-common"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -3354,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-router"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3374,11 +3379,13 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sdk"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "bytes",
  "futures",
+ "hex",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "simpledb-common",
@@ -3392,7 +3399,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-server"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -3404,6 +3411,7 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
+ "moka",
  "parking_lot",
  "reqwest 0.12.28",
  "rustls",
@@ -3428,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sql"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -3452,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-storage"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3477,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-txn"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "bytes",
  "dashmap",

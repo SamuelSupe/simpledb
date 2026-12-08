@@ -44,7 +44,6 @@ pub fn encode_trigger_table_prefix(tid: TenantId, db: DatabaseId, tbl: &str) -> 
 pub fn encode_trigger_db_prefix(tid: TenantId, db: DatabaseId) -> Bytes { cat_key(tid, b"trig/", &[db], &[]) }
 pub fn encode_seq_key(tid: TenantId, t: TableId) -> Bytes { cat_key(tid, b"seq/", &[t], &[]) }
 pub fn encode_table_stats_key(tid: TenantId, db: DatabaseId, t: TableId) -> Bytes { cat_key(tid, b"stats/", &[db, t], &[]) }
-pub fn encode_table_stats_prefix(tid: TenantId, db: DatabaseId) -> Bytes { cat_key(tid, b"stats/", &[db], &[]) }
 pub fn encode_catalog_version_key(tid: TenantId) -> Bytes { cat_key(tid, b"meta/catalog_version", &[], &[]) }
 pub fn encode_next_object_id_key(tid: TenantId) -> Bytes { cat_key(tid, b"meta/next_object_id", &[], &[]) }
 pub fn encode_jpath_key(tid: TenantId, t: TableId, i: IndexId, p: &str) -> Bytes { cat_key(tid, b"jpath/", &[t, i], p.as_bytes()) }
@@ -53,9 +52,16 @@ pub fn encode_idem_key(tid: TenantId, k: &str) -> Bytes { cat_key(tid, b"idem/",
 #[inline] pub fn is_idem_key(k: &[u8]) -> bool { k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_CATALOG && k[10..15] == *b"idem/" }
 pub fn encode_idem_value(exp_ms: u64, payload: &[u8]) -> Bytes { let mut b = BytesMut::with_capacity(12 + payload.len()); b.put_slice(&IDEM_VAL_MAGIC); b.put_u64_le(exp_ms); b.put_slice(payload); b.freeze() }
 #[inline] pub fn decode_idem_value(raw: &Bytes) -> (Option<u64>, Bytes) {
-    if raw.len() >= 12 && raw[..4] == IDEM_VAL_MAGIC { (Some(u64::from_le_bytes(raw[4..12].try_into().unwrap())), raw.slice(12..)) } else { (None, raw.clone()) }
-    }
-#[inline] pub fn is_idem_value_expired(raw: &[u8], now_ms: u64) -> bool { raw.len() >= 12 && raw[..4] == IDEM_VAL_MAGIC && now_ms >= u64::from_le_bytes(raw[4..12].try_into().unwrap()) }
+    if raw.len() >= 12 && raw[..4] == IDEM_VAL_MAGIC {
+        let exp = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        (if exp == 0 { None } else { Some(exp) }, raw.slice(12..))
+    } else { (None, raw.clone()) }
+}
+#[inline] pub fn is_idem_value_expired(raw: &[u8], now_ms: u64) -> bool {
+    if raw.len() < 12 || raw[..4] != IDEM_VAL_MAGIC { return false; }
+    let exp = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+    exp > 0 && now_ms >= exp
+}
 pub fn encode_table_row_prefix(tid: TenantId, t: TableId) -> Bytes { data_pfx(tid, t, Some(DATA_TAG_ROW), 0).freeze() }
 pub fn encode_table_all_data_prefix(tid: TenantId, t: TableId) -> Bytes { data_pfx(tid, t, None, 0).freeze() }
 pub fn encode_row_key(tid: TenantId, t: TableId, pk: &[Datum]) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_ROW), 16); for v in pk { encode_datum_memcomparable(v, &mut b); } b.freeze() }

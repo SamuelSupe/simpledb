@@ -3,7 +3,7 @@ export type ReadPreference = "auto" | "primary" | "replica" | "replica_prefer";
 export type IsolationLevel = "read_committed" | "repeatable_read" | "strict_snapshot";
 export type NodeRole = "primary" | "replica" | "router";
 
-export type SqlParam = string | number | boolean | null | Record<string, unknown> | unknown[];
+export type SqlParam = string | number | bigint | boolean | null | Uint8Array | Record<string, unknown> | unknown[];
 
 export interface ColumnMeta {
   name: string;
@@ -182,12 +182,15 @@ function normalizeJsonBody(v: unknown): unknown {
     return Number.isSafeInteger(n) ? n : v.toString();
   }
   if (Array.isArray(v)) return v.map(normalizeJsonBody);
-  if (v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
-    const out: Record<string, unknown> = {};
-    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-      if (val !== undefined) out[k] = normalizeJsonBody(val);
+  if (v && typeof v === "object") {
+    const proto = Object.getPrototypeOf(v);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        if (val !== undefined) out[k] = normalizeJsonBody(val);
+      }
+      return out;
     }
-    return out;
   }
   return v;
 }
@@ -264,8 +267,14 @@ export class SimpleDbTransaction {
             await sleep(this.client._backoffDelayMs(attempt, null));
             continue;
           }
-          if (err.httpStatus === 404 && priorTransportErr !== null) {
+          if ((err.httpStatus === 502 || err.httpStatus === 503 || err.httpStatus === 504) && attempt + 1 < maxAttempts) {
+            priorTransportErr = err;
+            await sleep(this.client._backoffDelayMs(attempt, null));
+            continue;
+          }
+          if (priorTransportErr !== null) {
             this.finished = true;
+            if (priorTransportErr instanceof SimpleDbError) throw priorTransportErr;
             throw new SimpleDbError(503, 1205, "HY000", String(priorTransportErr), true);
           }
           if (err.httpStatus === 404 || err.httpStatus === 502 || err.httpStatus === 503 || err.httpStatus === 504) {
@@ -278,6 +287,7 @@ export class SimpleDbTransaction {
           await sleep(this.client._backoffDelayMs(attempt, null));
           continue;
         }
+        this.finished = true;
         throw err;
       }
     }
@@ -434,7 +444,11 @@ export class SimpleDbClient {
 
         const text = await resp.text();
         if (resp.ok) {
-          return (text ? JSON.parse(text) : {}) as T;
+          try {
+            return (text ? JSON.parse(text) : {}) as T;
+          } catch (parseErr) {
+            throw new SimpleDbError(resp.status, 1105, "HY000", `invalid JSON response: ${String(parseErr)}`, false);
+          }
         }
         const err = parseServerError(resp.status, text);
         if (allowRetry && attempt + 1 < maxAttempts && err.retryable) {
@@ -528,11 +542,19 @@ export class SimpleDbClient {
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
 
-    const resp = await this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
-      method: "POST",
-      headers: this.buildHeaders(extra),
-      body: JSON.stringify(normalizeJsonBody({ sql, params })),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let resp: Response;
+    try {
+      resp = await this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
+        method: "POST",
+        headers: this.buildHeaders(extra),
+        body: JSON.stringify(normalizeJsonBody({ sql, params })),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
     if (!resp.ok) {
       throw parseServerError(resp.status, await resp.text());
     }
@@ -641,13 +663,32 @@ export class SimpleDbClient {
     const maxAttempts = this.maxRetries + 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const tx = await this.beginTx(opts);
+      let result: T;
       try {
-        const result = await fn(tx);
+        result = await fn(tx);
+      } catch (err) {
+        await tx.rollback().catch(() => {});
+        if (err instanceof SimpleDbError && err.retryable && attempt + 1 < maxAttempts) {
+          await sleep(this.backoffDelayMs(attempt, null));
+          continue;
+        }
+        throw err;
+      }
+      try {
         await tx.commit();
         return result;
       } catch (err) {
         await tx.rollback().catch(() => {});
-        if (err instanceof SimpleDbError && err.retryable && attempt + 1 < maxAttempts) {
+        // Never re-run fn(tx) after an ambiguous commit error (502/503/504/network)
+        if (
+          err instanceof SimpleDbError &&
+          err.retryable &&
+          err.httpStatus !== 0 &&
+          err.httpStatus !== 502 &&
+          err.httpStatus !== 503 &&
+          err.httpStatus !== 504 &&
+          attempt + 1 < maxAttempts
+        ) {
           await sleep(this.backoffDelayMs(attempt, null));
           continue;
         }

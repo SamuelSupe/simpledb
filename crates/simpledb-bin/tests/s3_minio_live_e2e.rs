@@ -109,7 +109,7 @@ async fn test_live_minio_s3_primary_replica_compaction_and_recovery() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let (st, rep_res) = sql_exec(&cli, &replica.url(), "SELECT COUNT(*), SUM(qty) FROM s3_items WHERE tag = 'g0'").await;
     assert_eq!(st, 200, "replica query failed: {rep_res}");
-    assert_eq!(rep_res["rows"], json!([[10, 2200]]));
+    assert_eq!(rep_res["rows"], json!([[10, "2200"]]));
 
     // 2. Shut down Primary + Replica + Router and recover fresh Primary directly from MinIO S3!
     router.shutdown().await;
@@ -127,6 +127,6 @@ async fn test_live_minio_s3_primary_replica_compaction_and_recovery() {
     .unwrap();
     let (st, rec_res) = sql_exec(&cli, &recovered.url(), "SELECT COUNT(*), SUM(qty) FROM s3_items").await;
     assert_eq!(st, 200, "recovered query failed: {rec_res}");
-    assert_eq!(rec_res["rows"], json!([[40, 8200]]));
+    assert_eq!(rec_res["rows"], json!([[40, "8200"]]));
     recovered.shutdown().await;
 }

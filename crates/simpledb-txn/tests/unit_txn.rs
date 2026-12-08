@@ -350,3 +350,87 @@ async fn sharded_deadlock_graphs_and_rw_snapshot_watermark_isolation() {
     assert_eq!(mgr.lock_manager().deadlocks_total(), 2);
     assert_eq!(mgr.lock_manager().recent_deadlocks().len(), 2);
 }
+
+#[tokio::test]
+async fn test_elr_empty_write_commit_waits_for_max_observed_read_ts_and_orphan_spill_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spill_dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        ..Default::default()
+    };
+    let storage = PrimaryStorage::open(scfg).await.unwrap();
+    let mgr = TxnManager::new(
+        "cell-1",
+        TxnConfig {
+            lock_wait_timeout_ms: 2000,
+            write_buffer_spill_threshold_bytes: 1024,
+            spill_dir: Some(spill_dir.path().to_string_lossy().into()),
+            ..TxnConfig::default()
+        },
+        storage.clone(),
+    );
+    let t = TenantContext::default_tenant();
+    let sc = mgr.scoped_storage(1);
+    let k1 = encode_row_key(1, 1, &[Datum::Int64(1)]);
+
+    // 1. ReadCommitted empty-write commit must track & wait on the newer visible_lsn read (not stale tx.read_ts)
+    let (tok_rc, rc_start_lsn) = mgr.begin(&t, IsolationLevel::ReadCommitted, false).unwrap();
+    let lsn_after = sc.commit_ops(vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"v_new") }], Durability::Sync).await.unwrap();
+    assert!(lsn_after > rc_start_lsn);
+    {
+        let arc = mgr.get_tx(1, tok_rc.tx_id).await.unwrap();
+        let tx = arc.lock().await;
+        let got = tx.get_snapshot(mgr.engine(), &sc, &k1).await.unwrap();
+        assert_eq!(got, Some(Bytes::from_static(b"v_new")));
+        assert_eq!(tx.max_observed_read_ts(), lsn_after);
+    }
+    let commit_lsn = mgr.commit(1, tok_rc.tx_id, Durability::Sync, None).await.unwrap();
+    assert_eq!(commit_lsn, lsn_after, "empty-write RC commit must return & ensure durability up to observed LSN");
+
+    // 2. RepeatableRead current-read (0-row DML / lock_and_get_latest) empty-write commit must also wait on newer visible_lsn
+    let (tok_rr, rr_start_lsn) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let k2 = encode_row_key(1, 1, &[Datum::Int64(2)]);
+    let lsn_after2 = sc.commit_ops(vec![WriteOp::Put { key: k2.clone(), value: Bytes::from_static(b"v2") }], Durability::Sync).await.unwrap();
+    assert!(lsn_after2 > rr_start_lsn);
+    {
+        let arc = mgr.get_tx(1, tok_rr.tx_id).await.unwrap();
+        let mut tx = arc.lock().await;
+        let got = tx.lock_and_get_latest(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap();
+        assert_eq!(got, Some(Bytes::from_static(b"v2")));
+        assert_eq!(tx.max_observed_read_ts(), lsn_after2);
+    }
+    let commit_lsn_rr = mgr.commit(1, tok_rr.tx_id, Durability::Sync, None).await.unwrap();
+    assert_eq!(commit_lsn_rr, lsn_after2, "empty-write RR current-read commit must cover observed visible_lsn");
+
+    // 3. Startup orphan `.spill` cleanup removes unlocked SIGKILL leftovers while preserving live locked `.spill` files
+    let orphan_path = spill_dir.path().join("simpledb-tx-deadbeef000011112222333344445555-deadbeef.spill");
+    std::fs::write(&orphan_path, b"orphaned-crash-bytes").unwrap();
+    assert!(orphan_path.exists());
+
+    let (tok_live, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let live_spill_path = {
+        let arc = mgr.get_tx(1, tok_live.tx_id).await.unwrap();
+        let mut tx = arc.lock().await;
+        for i in 0..8i64 {
+            let k = encode_row_key(1, 2, &[Datum::Int64(i)]);
+            tx.put(mgr.engine(), &sc, mgr.lock_manager(), k, Bytes::from(vec![b'X'; 512])).await.unwrap();
+        }
+        assert!(tx.write_buffer.is_spilled());
+        tx.write_buffer.spill_file_path().unwrap().to_path_buf()
+    };
+    assert!(live_spill_path.exists());
+
+    // Starting a new TxnManager on the same spill_dir must delete the orphan while sparing the live locked file!
+    let _mgr2 = TxnManager::new(
+        "cell-1",
+        TxnConfig { spill_dir: Some(spill_dir.path().to_string_lossy().into()), ..TxnConfig::default() },
+        storage.clone(),
+    );
+    assert!(!orphan_path.exists(), "orphan .spill file from crashed process must be removed on startup");
+    assert!(live_spill_path.exists(), "active locked .spill file must NOT be deleted by startup sweep");
+
+    mgr.rollback(1, tok_live.tx_id).await.unwrap();
+    assert!(!live_spill_path.exists(), "live .spill file must be unlinked on rollback");
+}

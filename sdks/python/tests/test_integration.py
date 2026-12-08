@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import sys
+import threading
 import unittest
 import urllib.error
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from simpledb_sdk import SimpleDbClient, SimpleDbError, Statement
+from simpledb_sdk import RetryPolicy, SimpleDbClient, SimpleDbError, Statement
 
 
 class TestSimpleDbPythonSdk(unittest.TestCase):
@@ -109,6 +111,61 @@ class TestSimpleDbPythonSdk(unittest.TestCase):
         no_cert = SimpleDbClient(mtls_url, tls_ca_file=ca_file)
         with self.assertRaises((urllib.error.URLError, OSError)):
             no_cert.health()
+
+    def test_run_transaction_no_double_commit_on_ambiguous_503(self) -> None:
+        commit_calls = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                nonlocal commit_calls
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/v1/tx/begin":
+                    body = b'{"tx_id":"tx-py","read_lsn":1,"expires_in_secs":30,"node_role":"primary"}'
+                    code = 200
+                elif self.path == "/v1/query":
+                    body = b'{"columns":[],"rows":[],"rows_affected":1,"lsn":2,"node_role":"primary","execution_ms":0.1}'
+                    code = 200
+                elif self.path == "/v1/tx/commit":
+                    commit_calls += 1
+                    body = b'{"error":{"code":1205,"sql_state":"HY000","message":"ambiguous","retryable":true}}'
+                    code = 503
+                else:
+                    body = b'{"rolled_back":true}'
+                    code = 200
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cli = SimpleDbClient(
+                f"http://127.0.0.1:{port}",
+                retry=RetryPolicy(max_retries=2, base_backoff_secs=0.005, max_backoff_secs=0.02),
+            )
+            fn_calls = 0
+
+            def work(tx):
+                nonlocal fn_calls
+                fn_calls += 1
+                tx.query("INSERT INTO x VALUES (1)")
+
+            with self.assertRaises(SimpleDbError):
+                cli.run_transaction(work)
+            self.assertEqual(fn_calls, 1, "run_transaction must NOT re-run closure on ambiguous 503 commit")
+            self.assertEqual(commit_calls, 3, "commit must retry with same Idempotency-Key")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -217,3 +217,118 @@ async fn test_online_create_index_concurrent_backfill_and_unique_rollback() {
     let schema = sql.catalog().get_table(tc.tenant_id, "default", "users", None).await.unwrap().unwrap();
     assert!(!schema.indexes.iter().any(|i| i.name == "uk_score"), "failed UNIQUE index must be cleaned up from catalog");
 }
+
+#[tokio::test]
+async fn test_rc_atomic_statement_snapshot_strict_lock_rollback_and_streaming_spill_commit() {
+    use simpledb_storage::{ReplicaStorage, StorageEngine};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let spill_dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        memtable_size_bytes: 256 * 1024, // 256 KiB chunk cap -> multi-SST streaming ingest!
+        ..StorageConfig::default()
+    };
+    let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
+    let tenants = TenantRegistry::new(storage.clone());
+    tenants.bootstrap().await.unwrap();
+    let catalog = CatalogManager::new(storage.clone());
+    let txn_cfg = TxnConfig {
+        lock_wait_timeout_ms: 300,
+        write_buffer_spill_threshold_bytes: 1024,
+        spill_dir: Some(spill_dir.path().to_string_lossy().into()),
+        ..TxnConfig::default()
+    };
+    let txn_mgr = TxnManager::new("p2-fix", txn_cfg, storage.clone());
+    let sql = SqlEngine::new(storage.clone(), txn_mgr.clone(), catalog, tenants, 4096, 500);
+    let tc = TenantContext::default_tenant();
+
+    // 1. ReadCommitted atomic statement-level snapshot: pinning keeps effective_read_ts invariant across concurrent commits
+    sql.execute(&tc, opts(None), "CREATE TABLE rc_t (id BIGINT PRIMARY KEY, v BIGINT)", &[]).await.unwrap();
+    sql.execute(&tc, opts(None), "INSERT INTO rc_t VALUES (1, 10)", &[]).await.unwrap();
+    let (tok_rc, _) = txn_mgr.begin(&tc, IsolationLevel::ReadCommitted, true).unwrap();
+    {
+        let arc = txn_mgr.get_tx(tc.tenant_id, tok_rc.tx_id).await.unwrap();
+        let mut tx = arc.lock().await;
+        let pinned = tx.begin_statement_snapshot(sql.storage());
+        // Concurrent commit advances visible_lsn while statement snapshot is pinned
+        sql.execute(&tc, opts(None), "UPDATE rc_t SET v = 20 WHERE id = 1", &[]).await.unwrap();
+        assert!(sql.storage().visible_lsn() > pinned);
+        assert_eq!(tx.effective_read_ts(sql.storage()), pinned, "ReadCommitted must stay pinned within one statement");
+        tx.clear_statement_snapshot();
+        assert_eq!(tx.effective_read_ts(sql.storage()), sql.storage().visible_lsn(), "next statement must advance snapshot");
+    }
+    txn_mgr.rollback(tc.tenant_id, tok_rc.tx_id).await.unwrap();
+
+    // 2. StrictSnapshot interactive multi-row UPDATE hitting WriteConflict on row 2 releases newly acquired lock on row 1
+    sql.execute(&tc, opts(None), "CREATE TABLE ss_t (id BIGINT PRIMARY KEY, v BIGINT)", &[]).await.unwrap();
+    sql.execute(&tc, opts(None), "INSERT INTO ss_t VALUES (1, 10), (2, 20)", &[]).await.unwrap();
+    let (tok_ss, _) = txn_mgr.begin(&tc, IsolationLevel::StrictSnapshot, false).unwrap();
+    // Concurrent writer commits update to row 2 (lsn > tok_ss.read_ts)
+    sql.execute(&tc, opts(None), "UPDATE ss_t SET v = 22 WHERE id = 2", &[]).await.unwrap();
+    // Interactive StrictSnapshot UPDATE touches row 1 (locks & stages) then hits WriteConflict on row 2
+    let conflict_err = sql.execute(&tc, opts(Some(tok_ss.tx_id)), "UPDATE ss_t SET v = 99 WHERE id IN (1, 2)", &[]).await.unwrap_err();
+    assert!(matches!(conflict_err, DbError::WriteConflict(_)), "expected WriteConflict, got {conflict_err:?}");
+    // Verify row 1's newly acquired lock was released on statement rollback so another writer succeeds immediately!
+    {
+        let arc = txn_mgr.get_tx(tc.tenant_id, tok_ss.tx_id).await.unwrap();
+        assert!(arc.lock().await.held_locks.is_empty(), "aborted statement must release newly acquired locks");
+    }
+    sql.execute(&tc, opts(None), "UPDATE ss_t SET v = 111 WHERE id = 1", &[]).await.unwrap();
+    txn_mgr.rollback(tc.tenant_id, tok_ss.tx_id).await.unwrap();
+
+    // 2b. Pre-existing lock acquired by an earlier statement MUST still be preserved when a later statement aborts
+    let (tok_keep, _) = txn_mgr.begin(&tc, IsolationLevel::StrictSnapshot, false).unwrap();
+    sql.execute(&tc, opts(Some(tok_keep.tx_id)), "SELECT v FROM ss_t WHERE id = 1 FOR UPDATE", &[]).await.unwrap();
+    sql.execute(&tc, opts(None), "UPDATE ss_t SET v = 23 WHERE id = 2", &[]).await.unwrap();
+    let err_keep = sql.execute(&tc, opts(Some(tok_keep.tx_id)), "UPDATE ss_t SET v = 88 WHERE id IN (1, 2)", &[]).await.unwrap_err();
+    assert!(matches!(err_keep, DbError::WriteConflict(_)));
+    {
+        let arc = txn_mgr.get_tx(tc.tenant_id, tok_keep.tx_id).await.unwrap();
+        assert_eq!(arc.lock().await.held_locks.len(), 1, "pre-existing FOR UPDATE lock on row 1 must be preserved");
+    }
+    txn_mgr.rollback(tc.tenant_id, tok_keep.tx_id).await.unwrap();
+
+    // 3. Large spilled transaction commits via bounded-RAM streaming SST direct-ingest (multi-SST + idempotency + replica + restart)
+    sql.execute(&tc, opts(None), "CREATE TABLE bulk_t (id BIGINT PRIMARY KEY, payload TEXT)", &[]).await.unwrap();
+    let (tok_big, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
+    let big_val = "Z".repeat(8192);
+    for i in 1..=90i64 {
+        sql.execute(&tc, opts(Some(tok_big.tx_id)), "INSERT INTO bulk_t VALUES (?, ?)", &[Datum::Int64(i), Datum::String(format!("{i:04}-{big_val}"))]).await.unwrap();
+    }
+    let spill_path = {
+        let arc = txn_mgr.get_tx(tc.tenant_id, tok_big.tx_id).await.unwrap();
+        let tx = arc.lock().await;
+        assert!(tx.write_buffer.is_spilled());
+        tx.write_buffer.spill_file_path().unwrap().to_path_buf()
+    };
+    let idem_payload = bytes::Bytes::from_static(br#"{"committed":true,"rows":90}"#);
+    let commit_lsn = txn_mgr.commit(tc.tenant_id, tok_big.tx_id, Durability::Sync, Some(("big-spill-idem".into(), idem_payload.clone()))).await.unwrap();
+    assert!(!spill_path.exists(), "spill file must be unlinked immediately on streaming commit");
+    assert!(storage.metrics_snapshot().l0_sst_count >= 2, "streaming commit > 700 KiB with 256 KiB chunk cap must produce >= 2 L0 SSTs");
+    assert_eq!(txn_mgr.lookup_idempotency(tc.tenant_id, "big-spill-idem").await.unwrap(), Some(idem_payload.clone()));
+
+    // Verify ReplicaStorage atomically observes the entire streamed commit via manifest pull
+    let replica = ReplicaStorage::open(scfg.clone()).await.unwrap();
+    assert!(replica.visible_lsn() >= commit_lsn);
+    let rep_tenants = TenantRegistry::new(replica.clone());
+    let rep_cat = CatalogManager::new(replica.clone());
+    let rep_tm = TxnManager::new("p2-rep", TxnConfig::default(), replica.clone());
+    let rep_sql = SqlEngine::new(replica, rep_tm, rep_cat, rep_tenants, 4096, 500);
+    let rep_cnt = rep_sql.execute(&tc, opts(None), "SELECT COUNT(*) FROM bulk_t", &[]).await.unwrap();
+    assert_eq!(rep_cnt.rows[0][0], Datum::Int64(90));
+
+    // Verify cold Primary restart recovers all 90 rows + idempotency key with RPO=0
+    storage.graceful_shutdown().await.unwrap();
+    drop(sql);
+    drop(txn_mgr);
+    drop(storage);
+    let rec = PrimaryStorage::open(scfg).await.unwrap();
+    let rec_tenants = TenantRegistry::new(rec.clone());
+    let rec_cat = CatalogManager::new(rec.clone());
+    let rec_tm = TxnManager::new("p2-rec", TxnConfig::default(), rec.clone());
+    let rec_sql = SqlEngine::new(rec, rec_tm.clone(), rec_cat, rec_tenants, 4096, 500);
+    assert_eq!(rec_sql.execute(&tc, opts(None), "SELECT COUNT(*) FROM bulk_t", &[]).await.unwrap().rows[0][0], Datum::Int64(90));
+    assert_eq!(rec_tm.lookup_idempotency(tc.tenant_id, "big-spill-idem").await.unwrap(), Some(idem_payload));
+}

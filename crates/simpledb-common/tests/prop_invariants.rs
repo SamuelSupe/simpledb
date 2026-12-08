@@ -6,14 +6,18 @@ use proptest::prelude::*;
 use rust_decimal::Decimal;
 use simpledb_common::codec::{
     InternalKey, cmp_internal_key, cmp_internal_key_parts, decode_datum_memcomparable,
-    decode_decimal_memcomparable, decode_row_cells, encode_bytes_ascending,
-    encode_canonical_json_val, encode_datum_memcomparable, encode_row_key, extract_tenant_id,
-    skip_bytes_ascending, skip_canonical_json_val, tenant_key_bounds_stack, tenant_key_end,
-    tenant_key_prefix,
+    decode_decimal_memcomparable, decode_idem_value, decode_row_cells, encode_bytes_ascending,
+    encode_canonical_json_val, encode_datum_memcomparable, encode_idem_value, encode_row_key,
+    extract_tenant_id, skip_bytes_ascending, skip_canonical_json_val, tenant_key_bounds_stack,
+    tenant_key_end, tenant_key_prefix,
 };
+use simpledb_common::config::{ClientTlsConfig, ObjectStoreConfig};
 use simpledb_common::json_schema::{CompiledSchema, regex_matches};
 use simpledb_common::jsonb::{CanonicalJsonVal, JsonPath, Jsonb};
-use simpledb_common::Datum;
+use simpledb_common::{
+    ApiKeyRole, Datum, Privilege, RbacGrant, TenantContext, expand_builtin_rbac_role,
+    is_builtin_rbac_role, rbac_pattern_matches,
+};
 
 fn hash_of<T: Hash>(v: &T) -> u64 { let mut h = DefaultHasher::new(); v.hash(&mut h); h.finish() }
 
@@ -217,5 +221,115 @@ proptest! {
         encode_bytes_ascending(&k1, &mut b);
         b.extend_from_slice(&tail);
         prop_assert_eq!(skip_bytes_ascending(&b).unwrap(), tail.as_slice());
+    }
+
+    // Bug fixes: RBAC empty/whitespace pattern never matches, read_write != Admin, enforce_rbac with empty grants denies all!
+    #[test]
+    fn prop_rbac_empty_pattern_read_write_and_enforce_rbac(
+        ws in "[ \t]{0,5}",
+        db in "[a-z_]{1,12}",
+        tbl in "[a-z_]{1,12}",
+    ) {
+        prop_assert!(!rbac_pattern_matches(&ws, &db));
+        prop_assert!(!rbac_pattern_matches("", &tbl));
+        prop_assert!(is_builtin_rbac_role("read_write"));
+        let rw_grants = expand_builtin_rbac_role("read_write").unwrap();
+        prop_assert!(rw_grants.iter().all(|g| !g.allows(Privilege::Admin)));
+        prop_assert!(rw_grants.iter().any(|g| g.allows(Privilege::Ddl)));
+
+        let mut strict_empty = TenantContext::default_tenant();
+        strict_empty.role = ApiKeyRole::ReadWrite;
+        strict_empty.enforce_rbac = true;
+        strict_empty.grants.clear();
+        strict_empty.rbac_roles.clear();
+        prop_assert!(!strict_empty.can_see_database(&db));
+        prop_assert!(!strict_empty.can_see_table(&db, &tbl));
+        prop_assert!(strict_empty.check_privilege(&db, Some(&tbl), Privilege::Select).is_err());
+        prop_assert!(strict_empty.check_privilege(&db, Some(&tbl), Privilege::Insert).is_err());
+        let g = RbacGrant { database: ws, table: "*".into(), privileges: vec![Privilege::Select] };
+        prop_assert!(!g.matches_db(&db));
+    }
+
+    // Bug fix: IDM1 envelope round-trips arbitrary payloads (including b"IDM1..." prefix) for TTL=0 (never expires) and TTL>0!
+    #[test]
+    fn prop_idem_value_roundtrip_ttl_zero_and_nonzero(
+        payload in prop::collection::vec(any::<u8>(), 0..48),
+        prepend_magic in any::<bool>(),
+        exp_ms in prop_oneof![Just(0u64), 1u64..1_000_000],
+    ) {
+        let mut raw = Vec::new();
+        if prepend_magic { raw.extend_from_slice(b"IDM1"); }
+        raw.extend_from_slice(&payload);
+        let enc = encode_idem_value(exp_ms, &raw);
+        let (dec_exp, dec_body) = decode_idem_value(&enc);
+        prop_assert_eq!(dec_exp, if exp_ms == 0 { None } else { Some(exp_ms) });
+        prop_assert_eq!(dec_body.as_ref(), raw.as_slice());
+    }
+
+    // Bug fixes: Multi-cloud URI parsing (percent-decode, #fragment strip, case-insensitive scheme,
+    // empty file:// rejected, Azblob default endpoint, R2 ?account_id= precedence, partial mTLS rejected).
+    #[test]
+    fn prop_multicloud_uri_parsing_invariants(
+        bucket in "[a-z][a-z0-9-]{2,12}",
+        acct in "[a-z0-9]{4,10}",
+        pfx in "[a-z0-9]{1,8}",
+        frag in "[a-z0-9_]{1,8}",
+    ) {
+        prop_assert!(ObjectStoreConfig::from_uri("file://").is_err());
+        prop_assert!(ObjectStoreConfig::from_uri("file://   #frag").is_err());
+
+        // Case-insensitive scheme + #fragment strip + percent decoding
+        let gcs_uri = format!("GS://{bucket}/{pfx}%20dir#{frag}");
+        let ObjectStoreConfig::Gcs(gcs) = ObjectStoreConfig::from_uri(&gcs_uri).unwrap() else { panic!("expected Gcs"); };
+        prop_assert_eq!(gcs.bucket, bucket.clone());
+        prop_assert_eq!(gcs.prefix, format!("{pfx} dir"));
+
+        // Azblob synthesizes default endpoint from account_name
+        let az_uri = format!("AZBLOB://{bucket}/{pfx}?account_name={acct}#{frag}");
+        let ObjectStoreConfig::Azblob(az) = ObjectStoreConfig::from_uri(&az_uri).unwrap() else { panic!("expected Azblob"); };
+        prop_assert_eq!(az.endpoint, Some(format!("https://{acct}.blob.core.windows.net")));
+
+        // R2 explicit ?account_id= derives R2 endpoint directly
+        let r2_uri = format!("R2://{bucket}/{pfx}?account_id={acct}");
+        let ObjectStoreConfig::R2(r2) = ObjectStoreConfig::from_uri(&r2_uri).unwrap() else { panic!("expected R2"); };
+        prop_assert_eq!(r2.endpoint, Some(format!("https://{acct}.r2.cloudflarestorage.com")));
+
+        // Partial mTLS (cert without key or key without cert) MUST fail cleanly
+        let bad_tls1 = ClientTlsConfig { ca_cert_path: None, client_cert_path: Some("/nonexistent.crt".into()), client_key_path: None };
+        let bad_tls2 = ClientTlsConfig { ca_cert_path: None, client_cert_path: None, client_key_path: Some("/nonexistent.key".into()) };
+        prop_assert!(bad_tls1.load_pem_parts().is_err());
+        prop_assert!(bad_tls2.load_pem_parts().is_err());
+    }
+
+    // Bug fix & 100x opt: Precompiled CompiledSchema NFA matches regex_matches oracle identically & depth guard blocks >64 nesting!
+    #[test]
+    fn prop_json_schema_precompiled_nfa_and_depth_guard(
+        pat in prop_oneof![
+            Just("^[a-z]+-[0-9]{1,3}$"),
+            Just("^(foo|bar)?[0-9]+$"),
+            Just("^[a-z0-9_]+@[a-z]+\\.[a-z]{2,4}$"),
+            Just("ab+c?d*"),
+        ],
+        txt in "[a-z0-9_@.-]{0,20}",
+        depth in 66usize..75,
+    ) {
+        let schema_v = serde_json::json!({ "type": "string", "pattern": pat });
+        let cs = CompiledSchema::compile(&schema_v);
+        let v = serde_json::Value::String(txt.clone());
+        let jb = Jsonb::from_serde_value(&v);
+        let expected = regex_matches(pat, &txt);
+        prop_assert_eq!(cs.validate_value(&v).is_ok(), expected);
+        prop_assert_eq!(cs.validate_jsonb(jb.as_ref()).is_ok(), expected);
+
+        // Deeply nested schema (>64) MUST fail with keyword "maxDepth" instead of stack overflow
+        let mut deep_schema = serde_json::json!({ "type": "object" });
+        let mut deep_val = serde_json::json!({});
+        for _ in 0..depth {
+            deep_schema = serde_json::json!({ "type": "object", "properties": { "a": deep_schema } });
+            deep_val = serde_json::json!({ "a": deep_val });
+        }
+        let dcs = CompiledSchema::compile(&deep_schema);
+        let err = dcs.validate_value(&deep_val).unwrap_err();
+        prop_assert_eq!(err.keyword, "maxDepth");
     }
 }

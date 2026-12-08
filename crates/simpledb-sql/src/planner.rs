@@ -1,5 +1,5 @@
 use std::cmp::Ordering; use std::collections::HashSet; use std::ops::ControlFlow; use rust_decimal::prelude::ToPrimitive;
-use simpledb_catalog::{IndexDef, IndexKind, IndexState, InvertedIndexOptions, TableSchema};
+use simpledb_catalog::{IndexDef, InvertedIndexOptions, TableSchema};
 use simpledb_common::jsonb::{CanonicalJsonVal, Jsonb}; use simpledb_common::{Collation, DataType, Datum};
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, visit_expressions};
 use crate::expr::{RowScope, datum_to_jsonb, eval_expr, fn_arg_exprs, get_compiled_json_path, normalize_datum_for_collation, object_name_last, parse_in_set_call};
@@ -47,43 +47,8 @@ pub(crate) fn match_col_sequence_in_list(schema: &TableSchema, rel: Option<&str>
             tuples.sort(); tuples.dedup(); return Some((idx + 1, tuples)); } break; } None }
 pub fn choose_access_path(schema: &TableSchema, filter: Option<&Expr>) -> AccessPath { choose_access_path_for(schema, None, filter) }
 pub fn choose_access_path_for(schema: &TableSchema, eff_rel: Option<&str>, filter: Option<&Expr>) -> AccessPath {
-    let Some(where_expr) = filter else { return AccessPath::TableScan; }; let mut conjuncts = Vec::new();
-    collect_and_conjuncts(where_expr, &mut conjuncts); if !schema.has_implicit_rowid && !schema.primary_key.is_empty() {
-        let mut pk_vals = Vec::with_capacity(schema.primary_key.len());
-        if schema.primary_key.iter().all(|pk| schema.column_index(pk).and_then(|ci| { let col = &schema.columns[ci];
-            find_col_eq_for(&conjuncts, eff_rel, pk, col.collation).and_then(|v| exact_eq_cast(&v, &col.data_type)).map(|c| normalize_datum_for_collation(&c, col.collation))
-            }).is_some_and(|c| { pk_vals.push(c); true })) { return AccessPath::PkPointGet { pk_vals }; }
-        if let Some((pinned_len, pk_vals_list)) = match_col_sequence_in_list(schema, eff_rel, &schema.primary_key, &conjuncts) && pinned_len == schema.primary_key.len() {
-            return AccessPath::PkMultiPointGet { pk_vals_list }; } }
-    let pk_cand = (!schema.has_implicit_rowid && !schema.primary_key.is_empty()).then(|| match_col_sequence_bounds(schema, eff_rel, &schema.primary_key, &conjuncts)).flatten();
-    let pk_eq_len = pk_cand.as_ref().map_or(0, |(eq, _, _, _)| eq.len());
-    type SecCand = (IndexDef, Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool, (usize, usize, usize));
-    let mut best_sec: Option<SecCand> = None; let mut best_sec_in: Option<(IndexDef, Vec<Vec<Datum>>, usize)> = None;
-    for idx in schema.indexes.iter().filter(|i| i.state == IndexState::Ready) { let matched = match &idx.kind {
-            IndexKind::BTree => match_col_sequence_bounds(schema, eff_rel, &idx.columns, &conjuncts),
-            IndexKind::Functional { expr_sql } => find_expr_sql_eq(&conjuncts, expr_sql, schema).map(|v| (vec![v], RangeBound::Unbounded, RangeBound::Unbounded, false)),
-            _ => None, }; if let Some((eq_prefix, low, high, has_range)) = matched {
-            if matches!(idx.kind, IndexKind::BTree) && !unique_btree_null_complete(schema, idx, eq_prefix.len() + usize::from(has_range)) { continue; }
-            let col_len = match &idx.kind { IndexKind::BTree => idx.columns.len(), _ => 1 };
-            let score = (usize::from(idx.is_unique && eq_prefix.len() == col_len && col_len > 0), eq_prefix.len(), usize::from(has_range));
-            if best_sec.as_ref().is_none_or(|b| score > b.5) { best_sec = Some((idx.clone(), eq_prefix, low, high, has_range, score)); }
-            } else if matches!(idx.kind, IndexKind::BTree) && let Some((pinned_len, tuples)) = match_col_sequence_in_list(schema, eff_rel, &idx.columns, &conjuncts) && unique_btree_null_complete(schema, idx, pinned_len) && best_sec_in.as_ref().is_none_or(|b| pinned_len > b.2) {
-            best_sec_in = Some((idx.clone(), tuples, pinned_len)); } }
-    if let Some((ref idx, ref eq_prefix, ref low, ref high, _, (full_unique, sec_eq_len, _))) = best_sec && sec_eq_len > 0 && (full_unique > 0 || sec_eq_len > pk_eq_len) {
-        return AccessPath::IndexScan { index: idx.clone(), eq_prefix: eq_prefix.clone(), low: low.clone(), high: high.clone() }; }
-    if let Some((ref eq_prefix, ref low, ref high, _)) = pk_cand && !eq_prefix.is_empty() {
-        return AccessPath::PkRangeScan { eq_prefix: eq_prefix.clone(), low: low.clone(), high: high.clone() }; }
-    if let Some((index, prefix_list, _)) = best_sec_in { return AccessPath::IndexMultiPointScan { index, prefix_list }; }
-    for idx in schema.indexes.iter().filter(|i| i.state == IndexState::Ready) {
-        if let IndexKind::MultiValued { expr_sql, elem_type } = &idx.kind && let Some((low, high)) = match_multivalued_bounds(&conjuncts, expr_sql, elem_type) {
-            return AccessPath::MultiValuedIndexScan { index: idx.clone(), low, high }; } }
-    for idx in schema.indexes.iter().filter(|i| i.state == IndexState::Ready) {
-        if let IndexKind::Inverted(opts) = &idx.kind && let Some(jcol) = idx.columns.first() {
-            let preds = extract_inverted_preds(&conjuncts, eff_rel, jcol, opts);
-            if !preds.is_empty() { return AccessPath::InvertedIndexScan { index: idx.clone(), preds }; } } }
-    if let Some((eq_prefix, low, high, has_range)) = pk_cand && (!eq_prefix.is_empty() || has_range) { return AccessPath::PkRangeScan { eq_prefix, low, high }; }
-    if let Some((index, eq_prefix, low, high, has_range, _)) = best_sec && (!eq_prefix.is_empty() || has_range) { return AccessPath::IndexScan { index, eq_prefix, low, high }; }
-    AccessPath::TableScan }
+    crate::cbo::choose_access_path_cbo_inner(schema, eff_rel, filter, None, 10_000, true, &|_| false).path
+}
 pub fn collect_referenced_col_ids(schema: &TableSchema, exprs: &[&Expr], select_star: bool) -> Option<HashSet<u16>> {
     if select_star { return None; }
     let mut ids: HashSet<u16> = schema.pk_col_indices().into_iter().map(|i| schema.columns[i].col_id).collect();
@@ -189,24 +154,17 @@ pub(crate) fn find_col_range_for(conjuncts: &[&Expr], rel: Option<&str>, col: &s
             if let Some(hi) = next_utf8_prefix(&lo_s) { high = tighten_bound(high, RangeBound::Excluded(Datum::String(hi)), Ordering::Greater, cmp_d); }
             matched = true; } } } _ => {} } } matched.then_some((low, high)) }
 pub(crate) fn match_multivalued_bounds(conjuncts: &[&Expr], idx_sql: &str, elem_type: &DataType) -> Option<(RangeBound<CanonicalJsonVal>, RangeBound<CanonicalJsonVal>)> {
-    let (target, mut low, mut high, mut matched) = (normalize_expr_key(idx_sql), RangeBound::Unbounded, RangeBound::Unbounded, false);
-    for expr in conjuncts { match expr { Expr::Function(f) => {
+    let target = normalize_expr_key(idx_sql);
+    for expr in conjuncts { if let Expr::Function(f) = expr {
             let (fname, es) = (object_name_last(&f.name).to_ascii_uppercase(), fn_arg_exprs(&f.args));
-            if fname == "__JSON_MEMBER_OF" && es.len() == 2 && normalize_expr_key(&es[1].to_string()) == target && let Some(cv) = eval_const(es[0]).and_then(|d| d.cast_to(elem_type).ok()).and_then(|d| CanonicalJsonVal::from_datum(&d)) {
+            if fname == "__JSON_MEMBER_OF" && es.len() == 2 && normalize_expr_key(&es[1].to_string()) == target && let Some(cv) = eval_const(es[0]).and_then(|d| exact_eq_cast(&d, elem_type)).and_then(|d| CanonicalJsonVal::from_datum(&d)) {
             return Some((RangeBound::Included(cv.clone()), RangeBound::Included(cv))); }
+            // Restrict JSON_CONTAINS pushdown to array targets (scalar targets can match non-array JSON scalars, which multi-valued array indexes do not index).
             if fname == "JSON_CONTAINS" && es.len() == 2 && normalize_expr_key(&es[0].to_string()) == target && let Some(jb) = eval_const(es[1]).and_then(|d| datum_to_jsonb(&d).ok()) {
             let r = jb.as_ref();
-            let sd = if r.array_len().is_some() { r.array_iter().next().filter(|e| e.object_len().is_none() && e.array_len().is_none()).map(|e| e.to_datum()) } else if r.object_len().is_none() { Some(r.to_datum()) } else { None };
-            if let Some(cv) = sd.and_then(|d| d.cast_to(elem_type).ok()).and_then(|d| CanonicalJsonVal::from_datum(&d)) { return Some((RangeBound::Included(cv.clone()), RangeBound::Included(cv))); }
-            } } Expr::BinaryOp { left, op, right } => {
-            let (eff_op, ve) = if normalize_expr_key(&left.to_string()) == target { (op.clone(), right) } else if normalize_expr_key(&right.to_string()) == target { let Some(f) = flip_cmp(op) else { continue; }; (f, left) } else { continue; };
-            let Some(d) = eval_const(ve) else { continue; };
-            let to_cv = |rb: RangeBound<Datum>| match rb { RangeBound::Included(v) => CanonicalJsonVal::from_datum(&v).map(RangeBound::Included), RangeBound::Excluded(v) => CanonicalJsonVal::from_datum(&v).map(RangeBound::Excluded), RangeBound::Unbounded => Some(RangeBound::Unbounded) };
-            match eff_op {
-            BinaryOperator::Eq => if let Some(cv) = exact_eq_cast(&d, elem_type).and_then(|v| CanonicalJsonVal::from_datum(&v)) { return Some((RangeBound::Included(cv.clone()), RangeBound::Included(cv))); },
-            BinaryOperator::Gt | BinaryOperator::GtEq => if let Some(b) = cast_range_bound(&d, elem_type, true, matches!(eff_op, BinaryOperator::GtEq)).and_then(to_cv) { low = tighten_bound(low, b, Ordering::Less, Ord::cmp); matched = true; },
-            BinaryOperator::Lt | BinaryOperator::LtEq => if let Some(b) = cast_range_bound(&d, elem_type, false, matches!(eff_op, BinaryOperator::LtEq)).and_then(to_cv) { high = tighten_bound(high, b, Ordering::Greater, Ord::cmp); matched = true; },
-            _ => {} } } _ => {} } } matched.then_some((low, high)) }
+            let sd = if r.array_len().is_some() { r.array_iter().next().filter(|e| e.object_len().is_none() && e.array_len().is_none()).map(|e| e.to_datum()) } else { None };
+            if let Some(cv) = sd.and_then(|d| exact_eq_cast(&d, elem_type)).and_then(|d| CanonicalJsonVal::from_datum(&d)) { return Some((RangeBound::Included(cv.clone()), RangeBound::Included(cv))); }
+            } } } None }
 pub(crate) fn path_covered(np: &str, depth: usize, opts: &InvertedIndexOptions) -> bool {
     depth <= opts.max_depth && !opts.exclude_paths.iter().any(|ex| np == ex || np.starts_with(&format!("{ex}.")) || np.starts_with(&format!("{ex}[")))
     }

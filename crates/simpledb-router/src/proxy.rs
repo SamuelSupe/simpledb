@@ -14,7 +14,7 @@ use tower_http::compression::predicate::SizeAbove; use tower_http::cors::CorsLay
 use crate::pool::{CellPool, NodeTarget, RouterDirectory};
 #[derive(Deserialize)] struct BatchItemPeek<'a> { #[serde(default, borrow)] sql: Option<Cow<'a, str>> }
 #[derive(Deserialize)] struct RoutingPeek<'a> {
-    #[serde(default, borrow)] sql: Option<Cow<'a, str>>, #[serde(default)] tx_id: Option<&'a str>,
+    #[serde(default, borrow)] sql: Option<Cow<'a, str>>, #[serde(default, borrow)] tx_id: Option<Cow<'a, str>>,
     #[serde(default)] min_lsn: Option<u64>, #[serde(default)] as_of_lsn: Option<u64>,
     #[serde(default, borrow)] queries: Option<Vec<BatchItemPeek<'a>>>, }
 #[derive(Debug, Clone, Default)] pub struct RouterOptions {
@@ -71,7 +71,7 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
 #[derive(Deserialize)] struct BindTenantCellReq { cell_id: String }
 async fn handle_router_control(state: &RouterState, method: &Method, path: &str, headers: &HeaderMap, body: &Bytes) -> Option<Response> {
     if !path.starts_with("/v1/router/") { return None; }
-    if let Some(expected) = &state.admin_token && !extract_bearer_token(headers).is_some_and(|g| const_time_eq(g.as_bytes(), expected.as_bytes())) {
+    if let Some(expected) = &state.admin_token && (expected.is_empty() || !extract_bearer_token(headers).is_some_and(|g| const_time_eq(g.as_bytes(), expected.as_bytes()))) {
         return Some(json_err(StatusCode::UNAUTHORIZED, 1045, "28000", "invalid or missing router admin token", false)); }
     if path == "/v1/router/topology" && *method == Method::GET { return Some(axum::Json(state.directory.topology_view()).into_response()); }
     if path == "/v1/router/cells" && *method == Method::POST {
@@ -157,7 +157,7 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
             json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("primary error: {e}"), true) } } }
 fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     query?.split('&').find_map(|pair| { let (k, v) = pair.split_once('=')?; (k == key && !v.is_empty()).then_some(v) }) }
-fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
+pub fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
     if !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty()) {
         return (false, ReadPreference::Primary, None); }
     let read_pref = header_str(headers, HDR_READ_PREFERENCE).map(|s| match s.to_ascii_lowercase().as_str() {
@@ -170,14 +170,16 @@ fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &B
         }
     let ro_hdr = matches!(path, "/v1/query" | "/v1/query/stream") && header_str(headers, HDR_READONLY).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if let Ok(peek) = serde_json::from_slice::<RoutingPeek<'_>>(body) {
-        if peek.tx_id.is_some_and(|s| !s.is_empty()) { return (false, ReadPreference::Primary, None); }
+        if peek.tx_id.as_deref().is_some_and(|s| !s.is_empty()) { return (false, ReadPreference::Primary, None); }
         let min_lsn = [min_lsn_hdr, peek.min_lsn, as_of_hdr, peek.as_of_lsn].into_iter().flatten().max();
-        if ro_hdr { return (true, read_pref, min_lsn); }
         if path == "/v1/query/batch" {
             return (peek.queries.as_ref().is_some_and(|qs| !qs.is_empty() && qs.iter().all(|q| q.sql.as_deref().is_some_and(|s| classify_sql(s) == StatementKind::ReadOnly))), read_pref, min_lsn);
-            }
-        if let Some(sql) = peek.sql.as_deref() { return (classify_sql(sql) == StatementKind::ReadOnly, read_pref, min_lsn); } }
-    if ro_hdr { return (true, read_pref, [min_lsn_hdr, as_of_hdr].into_iter().flatten().max()); }
+        }
+        if let Some(sql) = peek.sql.as_deref() {
+            return (classify_sql(sql) == StatementKind::ReadOnly, read_pref, min_lsn);
+        }
+        if ro_hdr { return (true, read_pref, min_lsn); }
+    }
     (false, ReadPreference::Primary, min_lsn_hdr) }
 #[allow(clippy::too_many_arguments)] async fn forward_request(
 client: &reqwest::Client, target: &NodeTarget, method: &Method, path_and_query: &str,

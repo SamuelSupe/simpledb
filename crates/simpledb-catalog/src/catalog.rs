@@ -7,13 +7,13 @@ use tokio::sync::Mutex as AsyncMutex; use crate::schema::{DatabaseSchema, Foreig
 const AUTO_INC_BLOCK: u64 = 1000;
 struct AutoIncState { next_val: u64, persisted_hi: u64, loaded: bool }
 #[derive(Default)] struct PathDictEntry { fast_read: SyncRwLock<HashMap<String, PathId>>, alloc_mu: AsyncMutex<(PathId, bool)> }
-type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>; type ScopedKey = (TenantId, String, String);
+type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>; type ScopedKey = (TenantId, String, String); type StatsEntry = (u64, Option<Arc<TableStats>>);
 pub struct CatalogManager { engine: Arc<dyn StorageEngine>, auto_inc: DashMap<(TenantId, TableId), Arc<AsyncMutex<AutoIncState>>>,
     path_dicts: DashMap<(TenantId, TableId, IndexId), Arc<PathDictEntry>>, version_cache: Cache<TenantId, (u64, u64)>,
     db_cache: Cache<(TenantId, String), (u64, DatabaseSchema)>, table_cache: Cache<ScopedKey, (u64, Arc<TableSchema>)>,
     views_cache: Cache<ScopedKey, (u64, ViewSchema)>, triggers_cache: Cache<ScopedKey, (u64, Arc<Vec<TriggerSchema>>)>,
     inbound_fk_cache: Cache<ScopedKey, (u64, InboundFkList)>,
-    stats_cache: Cache<(TenantId, DatabaseId, TableId), Arc<TableStats>>, }
+    stats_cache: Cache<(TenantId, DatabaseId, TableId), StatsEntry>, }
 fn mk_cache<K: Eq + Hash + Send + Sync + 'static, V: Clone + Send + Sync + 'static>(n: u64) -> Cache<K, V> { Cache::builder().max_capacity(n).build() }
 impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         Arc::new(Self { engine, auto_inc: DashMap::new(), path_dicts: DashMap::new(), version_cache: mk_cache(8_192), db_cache: mk_cache(8_192), table_cache: mk_cache(32_768), views_cache: mk_cache(8_192), triggers_cache: mk_cache(8_192), inbound_fk_cache: mk_cache(8_192), stats_cache: mk_cache(16_384) })
@@ -21,7 +21,7 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
     #[inline] fn scoped(&self, tid: TenantId) -> TenantScopedStorage { TenantScopedStorage::new(self.engine.clone(), tid) }
     #[inline] fn cache_st(&self, tid: TenantId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> (u64, bool) {
         let (ep, clsn) = self.engine.tenant_catalog_meta(tid); let ok = match (as_of, tx) {
-            (Some(l), _) => tx.is_none_or(|t| t.write_buffer.is_empty()) && l >= clsn,
+            (Some(l), _) => l >= clsn,
             (None, Some(t)) => t.write_buffer.is_empty() && t.read_ts >= clsn, (None, None) => self.engine.visible_lsn() >= clsn, };
         (ep, ok) }
     async fn cached_opt<K, V, F, Fut>(&self, tid: TenantId, cache: &Cache<K, (u64, V)>, key: K, tx: Option<&Transaction>, as_of: Option<Lsn>, load: F) -> DbResult<Option<V>>
@@ -34,12 +34,12 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
     where K: Eq + Hash + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'static, F: FnOnce() -> Fut, Fut: Future<Output = DbResult<V>> {
         Ok(self.cached_opt(tid, cache, key, tx, as_of, || async { Ok(Some(load().await?)) }).await?.unwrap()) }
     async fn read_key(&self, tid: TenantId, key: &[u8], tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Option<Bytes>> {
-        let sc = self.scoped(tid); if let Some(lsn) = as_of {
-            if let Some(t) = tx && let Some(b) = t.write_buffer.get(key)? { return Ok(b); } return sc.get(key, lsn).await; }
+        let sc = self.scoped(tid);
+        if let Some(lsn) = as_of { return sc.get(key, lsn).await; }
         match tx { Some(t) => t.get_snapshot(&self.engine, &sc, key).await, None => sc.get(key, self.engine.visible_lsn()).await } }
     async fn list_sorted<T: for<'de> Deserialize<'de>>(&self, tid: TenantId, pfx: &[u8], tx: Option<&Transaction>, as_of: Option<Lsn>, kf: impl Fn(&T) -> &str) -> DbResult<Vec<T>> {
         let (end, sc) = (prefix_end(pfx).unwrap(), self.scoped(tid)); let raw = match (as_of, tx) {
-            (Some(l), Some(t)) => t.scan_at(&sc, pfx, &end, l).await?, (Some(l), None) => sc.scan(pfx, &end, l).await?,
+            (Some(l), _) => sc.scan(pfx, &end, l).await?,
             (None, Some(t)) => t.scan_snapshot(&self.engine, &sc, pfx, &end).await?, (None, None) => sc.scan(pfx, &end, self.engine.visible_lsn()).await?,
             }; let mut out: Vec<T> = raw.into_iter().map(|(_, v)| dec_json(&v)).collect::<DbResult<_>>()?;
         out.sort_by(|a, b| kf(a).cmp(kf(b))); Ok(out) }
@@ -86,7 +86,10 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         let mut dropped_tids = Vec::new();
         let tp = encode_table_db_prefix(tid, d.db_id);
         for (ck, cv) in tx.scan_at(&sc, &tp, &prefix_end(&tp).unwrap(), vis).await? {
-            if let Ok(ts) = dec_json::<TableSchema>(&cv) { dropped_tids.push(ts.table_id); }
+            if let Ok(ts) = dec_json::<TableSchema>(&cv) {
+                dropped_tids.push(ts.table_id);
+                tx.delete(&self.engine, &sc, lm, encode_table_stats_key(tid, d.db_id, ts.table_id)).await?;
+            }
             tx.delete(&self.engine, &sc, lm, ck).await?;
         }
         for p in [encode_view_db_prefix(tid, d.db_id), encode_trigger_db_prefix(tid, d.db_id)] {
@@ -141,14 +144,48 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         let (lo, ln, sc) = (old_tbl.to_ascii_lowercase(), new_tbl.to_ascii_lowercase(), self.scoped(tid));
         if lo == ln { return self.get_table_for_update(tid, db, old_tbl, tx, lm).await?.ok_or(DbError::TableNotFound(lo)); }
         let (ok, nk) = (encode_table_key(tid, d.db_id, &lo), encode_table_key(tid, d.db_id, &ln));
-        let Some(raw) = tx.lock_and_get_latest(&self.engine, &sc, lm, ok.clone(), LockMode::Exclusive).await? else { return Err(DbError::TableNotFound(lo)); };
-        if tx.lock_and_get_latest(&self.engine, &sc, lm, nk.clone(), LockMode::Exclusive).await?.is_some() { return Err(DbError::TableExists(ln)); }
+        // Acquire locks in canonical sorted key order to prevent AB-BA deadlocks on concurrent renames.
+        let (raw_old, raw_new) = if ok < nk {
+            let a = tx.lock_and_get_latest(&self.engine, &sc, lm, ok.clone(), LockMode::Exclusive).await?;
+            let b = tx.lock_and_get_latest(&self.engine, &sc, lm, nk.clone(), LockMode::Exclusive).await?;
+            (a, b)
+        } else {
+            let b = tx.lock_and_get_latest(&self.engine, &sc, lm, nk.clone(), LockMode::Exclusive).await?;
+            let a = tx.lock_and_get_latest(&self.engine, &sc, lm, ok.clone(), LockMode::Exclusive).await?;
+            (a, b)
+        };
+        let Some(raw) = raw_old else { return Err(DbError::TableNotFound(lo)); };
+        if raw_new.is_some() { return Err(DbError::TableExists(ln)); }
         let mut s: TableSchema = dec_json(&raw)?;
         s.name = ln.clone();
+        for fk in &mut s.foreign_keys {
+            if fk.ref_table.eq_ignore_ascii_case(&lo) { fk.ref_table = ln.clone(); }
+        }
         tx.delete(&self.engine, &sc, lm, ok).await?;
         tx.put(&self.engine, &sc, lm, nk, enc_json(&s)?).await?;
+        // Update inbound foreign keys in child tables so RESTRICT/CASCADE/SET NULL stay intact.
+        let tbp = encode_table_db_prefix(tid, d.db_id);
+        let vis = self.engine.visible_lsn();
+        let mut child_keys: Vec<Bytes> = tx.scan_at(&sc, &tbp, &prefix_end(&tbp).unwrap(), vis).await?
+            .into_iter()
+            .filter_map(|(ck, cv)| {
+                let cs: TableSchema = dec_json(&cv).ok()?;
+                (cs.table_id != s.table_id && cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&lo))).then_some(ck)
+            })
+            .collect();
+        child_keys.sort();
+        for ck in child_keys {
+            if let Some(cv) = tx.lock_and_get_latest(&self.engine, &sc, lm, ck.clone(), LockMode::Exclusive).await? {
+                let mut cs: TableSchema = dec_json(&cv)?;
+                let mut changed = false;
+                for fk in &mut cs.foreign_keys {
+                    if fk.ref_table.eq_ignore_ascii_case(&lo) { fk.ref_table = ln.clone(); changed = true; }
+                }
+                if changed { tx.put(&self.engine, &sc, lm, ck, enc_json(&cs)?).await?; }
+            }
+        }
         let tp = encode_trigger_table_prefix(tid, d.db_id, &lo);
-        for (gk, gv) in tx.scan_at(&sc, &tp, &prefix_end(&tp).unwrap(), self.engine.visible_lsn()).await? {
+        for (gk, gv) in tx.scan_at(&sc, &tp, &prefix_end(&tp).unwrap(), vis).await? {
             let mut tr: TriggerSchema = dec_json(&gv)?;
             tr.table_name = ln.clone();
             tx.delete(&self.engine, &sc, lm, gk).await?;
@@ -162,6 +199,7 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         let (l, sc) = (tbl.to_ascii_lowercase(), self.scoped(tid)); let k = encode_table_key(tid, d.db_id, &l);
         let Some(ex) = tx.lock_and_get_latest(&self.engine, &sc, lm, k.clone(), LockMode::Exclusive).await? else { return if if_ex { Ok(None) } else { Err(DbError::TableNotFound(l)) }; };
         let s: TableSchema = dec_json(&ex)?; tx.delete(&self.engine, &sc, lm, k).await?;
+        tx.delete(&self.engine, &sc, lm, encode_table_stats_key(tid, d.db_id, s.table_id)).await?;
         let tp = encode_trigger_table_prefix(tid, d.db_id, &l);
         for (gk, _) in tx.scan_at(&sc, &tp, &prefix_end(&tp).unwrap(), self.engine.visible_lsn()).await? { tx.delete(&self.engine, &sc, lm, gk).await?; }
         self.bump_ver(tid, tx, lm).await?; Ok(Some(s)) }
@@ -253,24 +291,30 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         Ok(out) }
     pub async fn get_table_stats(&self, tid: TenantId, db_id: DatabaseId, tbl_id: TableId) -> DbResult<Option<Arc<TableStats>>> {
         let key = (tid, db_id, tbl_id);
-        if let Some(hit) = self.stats_cache.get(&key) { return Ok(Some(hit)); }
+        let (ep, ok) = self.cache_st(tid, None, None);
+        if ok && let Some((cep, val)) = self.stats_cache.get(&key) && cep == ep { return Ok(val); }
         let sc = self.scoped(tid);
-        if let Some(raw) = sc.get(&encode_table_stats_key(tid, db_id, tbl_id), self.engine.visible_lsn()).await?
-            && let Ok(st) = dec_json::<TableStats>(&raw)
-        {
-            let arc = Arc::new(st);
-            self.stats_cache.insert(key, arc.clone());
-            return Ok(Some(arc));
-        }
-        Ok(None)
+        let loaded = match sc.get(&encode_table_stats_key(tid, db_id, tbl_id), self.engine.visible_lsn()).await? {
+            Some(raw) => dec_json::<TableStats>(&raw).ok().map(Arc::new),
+            None => None,
+        };
+        let (ep2, ok2) = self.cache_st(tid, None, None);
+        if ok && ok2 && ep2 == ep { self.stats_cache.insert(key, (ep, loaded.clone())); }
+        Ok(loaded)
     }
     pub async fn save_table_stats(&self, tid: TenantId, stats: TableStats) -> DbResult<Arc<TableStats>> {
         let key = (tid, stats.db_id, stats.table_id);
         let raw = enc_json(&stats)?;
         self.scoped(tid).commit_ops(vec![WriteOp::Put { key: encode_table_stats_key(tid, stats.db_id, stats.table_id), value: raw }], Durability::Sync).await?;
         let arc = Arc::new(stats);
-        self.stats_cache.insert(key, arc.clone());
+        let (ep, ok) = self.cache_st(tid, None, None);
+        if ok { self.stats_cache.insert(key, (ep, Some(arc.clone()))); } else { self.stats_cache.invalidate(&key); }
         Ok(arc)
+    }
+    pub async fn delete_table_stats_in_tx(&self, tid: TenantId, db_id: DatabaseId, tbl_id: TableId, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> {
+        tx.delete(&self.engine, &self.scoped(tid), lm, encode_table_stats_key(tid, db_id, tbl_id)).await?;
+        self.stats_cache.invalidate(&(tid, db_id, tbl_id));
+        Ok(())
     }
     pub fn invalidate_table_stats(&self, tid: TenantId, db_id: DatabaseId, tbl_id: TableId) {
         self.stats_cache.invalidate(&(tid, db_id, tbl_id));
