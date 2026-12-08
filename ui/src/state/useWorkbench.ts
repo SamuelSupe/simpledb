@@ -90,14 +90,16 @@ export function useWorkbench() {
   }, [snippets]);
 
   const addTab = useCallback((initialSql = '', title?: string) => {
-    let createdId = '';
+    const id = makeId('tab');
     setTabs((prev) => {
-      const tab = createInitialTab(title ?? `Query ${prev.length + 1}`, initialSql);
-      createdId = tab.id;
+      const tab: SqlTab = {
+        ...createInitialTab(title ?? `Query ${prev.length + 1}`, initialSql),
+        id,
+      };
       return [...prev, tab];
     });
-    if (createdId) setActiveTabId(createdId);
-    return createdId;
+    setActiveTabId(id);
+    return id;
   }, []);
 
   const closeTab = useCallback(

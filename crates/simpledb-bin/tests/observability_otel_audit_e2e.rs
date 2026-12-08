@@ -168,8 +168,14 @@ async fn test_audit_sinks_otel_tracing_and_openapi_e2e() {
     let mut jsonl_files = Vec::new();
     find_jsonl_files(audit_tmp.path(), &mut jsonl_files);
     assert!(!jsonl_files.is_empty(), "expected audit JSONL file in object store");
-    let content = std::fs::read_to_string(&jsonl_files[0]).unwrap();
-    let lines: Vec<serde_json::Value> = content.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    jsonl_files.sort();
+    let mut lines: Vec<serde_json::Value> = Vec::new();
+    for path in &jsonl_files {
+        let content = std::fs::read_to_string(path).unwrap();
+        for l in content.lines().filter(|l| !l.trim().is_empty()) {
+            lines.push(serde_json::from_str(l).unwrap());
+        }
+    }
     assert!(lines.iter().any(|e| e["action"] == "ddl.execute"), "DDL audit missing in JSONL: {lines:?}");
 
     // 6. Verify Webhook HMAC-SHA256 Signed Delivery

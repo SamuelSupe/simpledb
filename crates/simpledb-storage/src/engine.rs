@@ -418,10 +418,24 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Ok(Err(ConditionalPutError::Other(e))) => {
             if !matches!(inner.meta_backend.get_wal_ref(wal_seq).await, Ok(None)) { inner.fenced.store(true, Ordering::Release); inner.durable_notify.notify_waiters(); } else { wal_seq -= 1; }
             return Err(e); } Err(_) => return Err(DbError::Internal("wal persister dropped".into())), }
-            let mid = inner.install_manifest(inner.manifest_coord.update(|m| { m.dropped_tenants.entry(tid).or_insert(drop_lsn); }).await?);
+            inner.core.apply_wal_drops(&[(tid, drop_lsn)]);
             let mut drop_cat = TouchedCatalogTenants::default(); drop_cat.record(tid);
             inner.core.visible_lsn.store(drop_lsn, Ordering::Release); inner.core.bump_meta_epochs(true, &drop_cat, false, drop_lsn);
-            inner.emit_manifest_event(mid); inner.publish_durable_wal(wal_seq, drop_lsn, mid, encoded); Ok(()) }.await;
+            match inner.manifest_coord.update(|m| { m.dropped_tenants.entry(tid).or_insert(drop_lsn); }).await {
+                Ok(m) => {
+                    let mid = inner.install_manifest(m);
+                    inner.emit_manifest_event(mid);
+                    inner.publish_durable_wal(wal_seq, drop_lsn, mid, encoded);
+                    Ok(())
+                }
+                Err(e) => {
+                    let cur_mid = inner.core.state.read().manifest.manifest_id;
+                    inner.publish_durable_wal(wal_seq, drop_lsn, cur_mid, encoded);
+                    inner.fenced.store(true, Ordering::Release);
+                    inner.durable_notify.notify_waiters();
+                    Err(e)
+                }
+            } }.await;
             let _ = resp_tx.send(res); } } let first = match deferred.pop_front() { Some(d) => d, None => match rx.try_recv() {
             Ok(CommitItem::Req(r)) => r, Ok(CommitItem::Drain(d)) => { pending_drains.push(d); continue; }
             Ok(CommitItem::DropTenant { tid, resp_tx }) => { pending_drops.push((tid, resp_tx)); continue; }

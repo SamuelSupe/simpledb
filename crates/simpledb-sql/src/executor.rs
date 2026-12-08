@@ -10,24 +10,34 @@ use rust_decimal::prelude::ToPrimitive; use simpledb_catalog::{
     encode_pk_suffix, encode_row_cells, encode_row_key, encode_row_key_from_pk_bytes,
     encode_table_all_data_prefix, encode_table_key, encode_table_row_prefix, extract_pk_from_inverted_key, prefix_end, };
 use simpledb_common::json_schema::CompiledSchema; use simpledb_common::jsonb::{CanonicalJsonVal, JsonPath, Jsonb, PathSegment};
-use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult, IndexId, IsolationLevel, Lsn, PathId, Row, TenantContext, TenantId};
+use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult, IndexId, IsolationLevel, Lsn, PathId, Privilege, Row, TenantContext, TenantId};
 use simpledb_storage::{StorageEngine, TenantScopedStorage}; use simpledb_txn::{LockManager, LockMode, Transaction}; use sqlparser::ast::{
-    AlterTableOperation, Assignment, AssignmentTarget, BinaryOperator, ColumnOption, CreateIndex,
+    AlterColumnOperation, AlterIndexOperation, AlterTableOperation, Analyze, Assignment, AssignmentTarget, BinaryOperator, ColumnOption, CreateIndex,
     CreateTable, Delete, Distinct, DuplicateTreatment, Expr, FromTable,
     FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, Insert, Join,
     JoinConstraint, JoinOperator, LimitClause, LockType, ObjectName, ObjectType, OnInsert, OrderBy,
-    OrderByExpr, OrderByKind, OrderBySort, Query, Select, SelectItem,
+    OrderByExpr, OrderByKind, OrderBySort, Query, RenameTableNameKind, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, ShowCreateObject,
     Statement, TableConstraint, TableFactor, TableObject, TableWithJoins,
     TriggerEvent as AstTriggerEvent, TriggerPeriod, Use, Value, visit_expressions, visit_expressions_mut, };
-use crate::constraints::{check_table_constraints, enforce_parent_foreign_keys, validate_child_foreign_keys}; use crate::expr::{
+use crate::cbo::{AutoAnalyzeTracker, PhysicalJoinKind, analyze_table_storage, choose_access_path_cbo, choose_physical_join, estimate_filter_selectivity};
+use crate::constraints::{check_table_constraints, enforce_parent_foreign_keys, validate_child_foreign_keys};
+use crate::info_schema::{
+    execute_show_indexes, execute_show_status, execute_show_table_status, execute_show_triggers,
+    execute_show_variables, extract_show_like_pattern, load_information_schema_table, match_show_like,
+};
+use crate::qos::{QueryQos, approx_row_bytes};
+use crate::unnest::{
+    UnnestSpec, apply_exists_unnest, apply_in_unnest, apply_scalar_agg_cmp_unnest,
+    build_outer_corr_key, build_scalar_agg_map, try_plan_scalar_proj_unnest, try_plan_where_unnest,
+}; use crate::expr::{
     ColumnBinding, CompiledPred, InSetScope, RowScope, bind_params_in_expr, cmp_datum_collation,
     combine_collation, combine_collation_info, datum_to_ast_expr, datum_to_jsonb,
     datum_to_jsonb_value, eval_arithmetic, eval_binary_datum, eval_expr, eval_predicate,
     expr_collation, expr_collation_info, fn_arg_exprs, get_compiled_json_path,
     get_compiled_json_schema, get_compiled_json_schema_str, ident_name, make_in_set_expr,
     normalize_datum_for_collation, object_name_last, parse_in_set_call, sql_type_to_data_type, validate_datum_against_schema, };
-use crate::parser::parse_mysql_sql; use crate::planner::{ AccessPath, InvertedPred, RangeBound, choose_access_path, choose_access_path_for,
+use crate::parser::{ExtendedCommand, parse_mysql_sql}; use crate::planner::{ AccessPath, InvertedPred, RangeBound, choose_access_path, choose_access_path_for,
     collect_referenced_col_ids, explicit_collation_conflicts, path_covered, to_inverted_val, unique_btree_null_complete, };
 use crate::row_io::{ apply_row_update, backfill_index, build_index_def, decode_row_from_cells, decode_row_with_mask,
     decode_row_with_pruning, delete_row_and_indexes, encode_table_pk_suffix,
@@ -45,10 +55,20 @@ impl ExecutionOutput {
 struct QueryOut { out: ExecutionOutput, collations: Vec<Collation> }
 #[derive(Clone, Copy)] pub struct ExecCtx<'a> {
     pub engine: &'a Arc<dyn StorageEngine>, pub scoped: &'a TenantScopedStorage, pub lock_mgr: &'a LockManager,
-    pub catalog: &'a CatalogManager, pub tenants: &'a TenantRegistry, pub tenant: &'a TenantContext,
+    pub catalog: &'a Arc<CatalogManager>, pub tenants: &'a TenantRegistry, pub tenant: &'a TenantContext,
     pub database: &'a str, pub snapshot_lsn: Lsn, pub is_as_of: bool, pub blob_inline_threshold: usize,
-    pub inverted_index_hint: bool, pub view_depth: usize, pub trigger_depth: usize, }
-impl ExecCtx<'_> { #[inline] pub(crate) fn catalog_as_of(&self) -> Option<Lsn> { self.is_as_of.then_some(self.snapshot_lsn) } }
+    pub inverted_index_hint: bool, pub view_depth: usize, pub trigger_depth: usize,
+    pub qos: &'a QueryQos, pub auto_analyze: Option<&'a Arc<AutoAnalyzeTracker>>, }
+impl ExecCtx<'_> {
+    #[inline] pub(crate) fn catalog_as_of(&self) -> Option<Lsn> { self.is_as_of.then_some(self.snapshot_lsn) }
+    #[inline] pub(crate) fn check_timeout(&self) -> DbResult<()> { self.qos.check_deadline() }
+    #[inline] pub(crate) fn charge_mem(&self, bytes: u64) -> DbResult<()> { self.qos.try_alloc(bytes) }
+    #[inline] pub(crate) fn notify_table_write(&self, schema: &Arc<TableSchema>, rows_delta: u64) {
+        if let Some(aa) = self.auto_analyze {
+            aa.record_write_and_maybe_spawn(self.engine.clone(), self.catalog.clone(), self.tenant.tenant_id, self.database, schema.clone(), rows_delta);
+        }
+    }
+}
 #[derive(Debug, Clone)] pub(crate) enum FastVal { Param(usize), Const(Datum) } impl FastVal {
     #[inline] fn resolve(&self, params: &[Datum]) -> DbResult<Datum> {
         match self { Self::Param(i) => params.get(*i).cloned().ok_or_else(|| DbError::SemanticError(format!("missing query parameter at placeholder index {i}"))), Self::Const(d) => Ok(d.clone()) }
@@ -160,7 +180,7 @@ impl FastPlan {
             return Some(Self::PkPointSelect { table, pk_col, pk_val, proj, lock_mode, cache: new_fast_cache() }); }
             if q.locks.is_empty() && let (0, limit) = parse_limit_offset(q).ok()? && let Some((jcol, norm_path, path_depth, val)) = extract_jarrow_eq(sel_expr, eff_rel, &mut cur) {
             return Some(Self::InvertedIndexEqLimit { table, jcol, norm_path, path_depth, val, limit, proj, cache: new_fast_cache() }); }
-            None } Statement::Update(upd) => { if !upd.table.joins.is_empty() || upd.limit.is_some() { return None; }
+            None } Statement::Update(upd) => { if !upd.table.joins.is_empty() || upd.limit.is_some() || upd.returning.is_some() { return None; }
             let (table, tbl_alias) = extract_table_name_and_alias(&upd.table.relation).ok()?;
             let eff_rel = tbl_alias.as_deref().unwrap_or(&table); let mut assigns = Vec::with_capacity(upd.assignments.len());
             for a in &upd.assignments { let col = match &a.target {
@@ -177,7 +197,7 @@ impl FastPlan {
             } else { return None; }; assigns.push((col, op)); }
             let (pk_col, pk_val) = extract_pk_eq(upd.selection.as_ref()?, eff_rel, &mut cur)?;
             Some(Self::PkPointUpdate { table, pk_col, pk_val, assigns, cache: new_fast_cache() }) } Statement::Delete(del) => {
-            if del.limit.is_some() { return None; }
+            if del.limit.is_some() || del.returning.is_some() || !del.tables.is_empty() { return None; }
             let tables = match &del.from { FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t };
             if tables.len() != 1 || !tables[0].joins.is_empty() { return None; }
             let (table, tbl_alias) = extract_table_name_and_alias(&tables[0].relation).ok()?;
@@ -219,7 +239,10 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let compiled = match compiled_const { Some(c) => c.clone(), None => get_compiled_json_schema(schema_d.as_ref().unwrap())? };
             Datum::Bool(validate_datum_against_schema(&compiled, &doc)?.is_ok()) };
             Ok(Some(ExecutionOutput { columns: columns.clone(), rows: vec![vec![res_d]], rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None }))
-            } FastPlan::PkPointSelect { table, pk_col, pk_val, proj, lock_mode, cache } => { let key = ckey();
+            } FastPlan::PkPointSelect { table, pk_col, pk_val, proj, lock_mode, cache } => {
+            ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Select)?;
+            if lock_mode.is_some() && tx.as_deref().is_some_and(|t| t.read_only) { return Err(DbError::ReadOnly); }
+            let key = ckey();
             let resolved = if can_cache && let Some(c) = cache.get(&key).filter(|c| c.epoch == ep) { c } else {
             let Some(schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, table, tx.as_deref(), ctx.catalog_as_of()).await? else { return Ok(None); };
             if !schema.is_fast_read_eligible() || schema.has_implicit_rowid || schema.primary_key.len() != 1 || !schema.primary_key[0].eq_ignore_ascii_case(pk_col) { return Ok(None); }
@@ -237,6 +260,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             } else { Vec::new() } } else { Vec::new() };
             Ok(Some(ExecutionOutput { columns: resolved.columns.clone(), rows, rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None }))
             } FastPlan::InvertedIndexEqLimit { table, jcol, norm_path, path_depth, val, limit, proj, cache } => {
+            ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Select)?;
             let raw_v = val.resolve(params)?; let Some(cv) = to_inverted_val(&raw_v, true) else { return Ok(None); }; let key = ckey();
             let resolved = if can_cache && let Some(c) = cache.get(&key).filter(|c| c.epoch == ep) { c } else {
             let Some(schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, table, tx.as_deref(), ctx.catalog_as_of()).await? else { return Ok(None); };
@@ -248,15 +272,19 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             return Ok(Some(ExecutionOutput { columns: cols, rows: Vec::new(), rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None }));
             }; let Some((ops, columns, mask)) = compile_fast_proj_ops(&schema, proj, None)? else { return Ok(None); };
             let covering = if !norm_path.contains("[*]") && !norm_path.contains(".*") && !schema.has_implicit_rowid && schema.primary_key.len() == 1
-            && let (Some(pk_ci), Some(jc_ci)) = (schema.column_index(&schema.primary_key[0]), schema.column_index(jcol)) {
+            && let (Some(pk_ci), Some(jc_ci)) = (schema.column_index(&schema.primary_key[0]), schema.column_index(jcol))
+            && is_covering_lossless_col(&schema.columns[pk_ci]) {
             ops.iter().map(|op| match op { ResolvedProjOp::Col(ci) if *ci == pk_ci => Some(true),
             ResolvedProjOp::JsonArrow { ci, path, unquote: true } if *ci == jc_ci && !path.has_wildcard && path.normalized_inverted_path() == *norm_path => Some(false),
             _ => None, }).collect::<Option<Vec<bool>>>() } else { None };
             let entry = Arc::new(CachedFastInv { epoch: ep, schema, idx_id, pid, mask, ops, covering, columns });
             if can_cache && ctx.engine.tenant_catalog_meta(ctx.tenant.tenant_id).0 == ep { cache.insert(key, entry.clone()); } entry };
             if *limit == Some(0) { return Ok(Some(ExecutionOutput { columns: resolved.columns.clone(), rows: Vec::new(), rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None })); }
+            let max_scan = ctx.tenant.quota.max_scan_rows as usize;
+            let eff_lim = match *limit { Some(l) if l <= max_scan => Some(l), _ => Some(max_scan.saturating_add(1)) };
             let pfx = encode_inverted_val_prefix(ctx.tenant.tenant_id, resolved.schema.table_id, resolved.idx_id, resolved.pid, &cv);
-            let kvs = scan_range_limit(ctx, tx.as_deref(), &pfx, &prefix_end(&pfx).unwrap(), *limit).await?;
+            let kvs = scan_range_limit(ctx, tx.as_deref(), &pfx, &prefix_end(&pfx).unwrap(), eff_lim).await?;
+            if kvs.len() > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
             let mut rows = Vec::with_capacity(kvs.len());
             if let Some(cov) = &resolved.covering && matches!(cv, CanonicalJsonVal::String(_)) && matches!(raw_v, Datum::String(_)) {
             for (k, _) in kvs { if let Ok(epk) = extract_pk_from_inverted_key(&k) && let Ok((pk_v, _)) = decode_datum_memcomparable(epk) {
@@ -268,6 +296,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             } } }
             Ok(Some(ExecutionOutput { columns: resolved.columns.clone(), rows, rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None }))
             } FastPlan::PkPointUpdate { table, pk_col, pk_val, assigns, cache } => { let tx = tx.ok_or(DbError::ReadOnly)?;
+            ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Update)?;
             let Some(resolved) = resolve_fast_dml_cached(ctx, tx, table, cache, can_cache, ep, |schema, cep| {
             if !schema.is_fast_write_eligible() || schema.has_implicit_rowid || schema.primary_key.len() != 1 || !schema.primary_key[0].eq_ignore_ascii_case(pk_col) { return Ok(None); }
             let pk_ci = schema.column_index(pk_col).unwrap(); let mut col_idxs = Vec::with_capacity(assigns.len()); for (cn, _) in assigns {
@@ -289,8 +318,9 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             populate_generated_columns(&resolved.schema, &mut new_row)?; check_not_null(&resolved.schema, &new_row)?;
             let sp = tx.savepoint();
             match write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &new_row, Some((&old_row, &old_cells)), Some(&epk)).await {
-            Ok(_) => Ok(Some(ExecutionOutput::affected(1, None, tx.read_ts))), Err(e) => { tx.rollback_to(sp); Err(e) } } }
+            Ok(_) => { ctx.notify_table_write(&resolved.schema, 1); Ok(Some(ExecutionOutput::affected(1, None, tx.read_ts))) } Err(e) => { tx.rollback_to(sp); Err(e) } } }
         FastPlan::PkPointDelete { table, pk_col, pk_val, cache } => { let tx = tx.ok_or(DbError::ReadOnly)?;
+            ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Delete)?;
             let Some(resolved) = resolve_fast_dml_cached(ctx, tx, table, cache, can_cache, ep, |schema, cep| {
             if !schema.is_fast_write_eligible() || schema.has_implicit_rowid || schema.primary_key.len() != 1 || !schema.primary_key[0].eq_ignore_ascii_case(pk_col) { return Ok(None); }
             Ok(Some(Arc::new(CachedFastDelete { epoch: cep, pk_ci: schema.column_index(pk_col).unwrap(), schema })))
@@ -303,8 +333,9 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let old_cells = decode_row_cells_bytes(&raw)?;
             let old_row = decode_row_from_cells(ctx, Some(tx), &resolved.schema, &epk, &old_cells, None, true).await?;
             let sp = tx.savepoint(); match delete_row_and_indexes(ctx, tx, &resolved.schema, &old_row, &old_cells).await {
-            Ok(()) => Ok(Some(ExecutionOutput::affected(1, None, tx.read_ts))), Err(e) => { tx.rollback_to(sp); Err(e) } } }
-        FastPlan::PkPointInsert { table, cols, rows, cache } => { let tx = tx.ok_or(DbError::ReadOnly)?; check_tenant_quota(ctx)?;
+            Ok(()) => { ctx.notify_table_write(&resolved.schema, 1); Ok(Some(ExecutionOutput::affected(1, None, tx.read_ts))) } Err(e) => { tx.rollback_to(sp); Err(e) } } }
+        FastPlan::PkPointInsert { table, cols, rows, cache } => { let tx = tx.ok_or(DbError::ReadOnly)?;
+            ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Insert)?; check_tenant_quota(ctx)?;
             let Some(resolved) = resolve_fast_dml_cached(ctx, tx, table, cache, can_cache, ep, |schema, cep| {
             if !schema.is_fast_write_eligible() || schema.has_implicit_rowid { return Ok(None); }
             let targets: Vec<usize> = if cols.is_empty() { schema.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect() } else {
@@ -332,7 +363,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             return Err(DbError::DuplicateKey("PRIMARY".into())); } check_not_null(&resolved.schema, &row)?;
             write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &row, None, Some(&epk)).await?; } Ok((rows.len() as u64, last_id))
             }.await;
-            match ins_res { Ok((aff, lid)) => Ok(Some(ExecutionOutput::affected(aff, lid, tx.read_ts))), Err(e) => { tx.rollback_to(sp); Err(e) } }
+            match ins_res { Ok((aff, lid)) => { ctx.notify_table_write(&resolved.schema, aff); Ok(Some(ExecutionOutput::affected(aff, lid, tx.read_ts))) } Err(e) => { tx.rollback_to(sp); Err(e) } }
             } } }
 fn check_tenant_quota(ctx: &ExecCtx<'_>) -> DbResult<()> {
     if ctx.tenants.approx_storage_bytes(ctx.tenant.tenant_id) >= ctx.tenant.quota.max_storage_bytes {
@@ -347,32 +378,140 @@ fn simple_rows_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> Executi
 fn map_ref_action(act: Option<sqlparser::ast::ReferentialAction>) -> ReferentialAction {
     match act { Some(sqlparser::ast::ReferentialAction::Cascade) => ReferentialAction::Cascade, Some(sqlparser::ast::ReferentialAction::SetNull) => ReferentialAction::SetNull, Some(sqlparser::ast::ReferentialAction::NoAction) => ReferentialAction::NoAction, _ => ReferentialAction::Restrict }
     }
+fn extract_show_opts_like(opts: &sqlparser::ast::ShowStatementOptions) -> Option<String> {
+    match &opts.filter_position {
+        Some(sqlparser::ast::ShowStatementFilterPosition::Infix(f))
+        | Some(sqlparser::ast::ShowStatementFilterPosition::Suffix(f)) => extract_show_like_pattern(&Some(f.clone())),
+        None => None,
+    }
+}
+
+async fn execute_describe_table(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, db: &str, tn: &str, like: Option<&str>, lsn: Lsn) -> DbResult<ExecutionOutput> {
+    ctx.tenant.check_privilege(db, Some(tn), Privilege::Select)?;
+    let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, db, tn, tx, ctx.catalog_as_of()).await?.ok_or_else(|| DbError::TableNotFound(tn.into()))?;
+    let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, like)).map(|(_, c)| {
+        let key = if !s.has_implicit_rowid && s.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&c.name)) { "PRI" }
+            else if s.indexes.iter().any(|i| i.state == IndexState::Ready && i.is_unique && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&c.name)) { "UNI" }
+            else if s.indexes.iter().any(|i| i.state == IndexState::Ready && i.columns.first().is_some_and(|fc| fc.eq_ignore_ascii_case(&c.name))) { "MUL" }
+            else { "" };
+        let extra = if c.auto_increment { "auto_increment" } else if let Some(g) = &c.generated { if g.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" } } else { "" };
+        vec![Datum::String(c.name.clone()), Datum::String(c.data_type.to_string()), Datum::String(if c.nullable { "YES" } else { "NO" }.into()), Datum::String(key.into()), c.default_expr_sql.clone().map(Datum::String).unwrap_or(Datum::Null), Datum::String(extra.into())]
+    }).collect();
+    Ok(simple_rows_out(vec![("Field","VARCHAR"),("Type","VARCHAR"),("Null","VARCHAR"),("Key","VARCHAR"),("Default","VARCHAR"),("Extra","VARCHAR")], rows, lsn))
+}
+
+pub async fn execute_extended_command(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, cmd: ExtendedCommand) -> DbResult<ExecutionOutput> {
+    let ro_lsn = tx.as_ref().map_or(ctx.snapshot_lsn, |t| t.read_ts);
+    match cmd {
+        ExtendedCommand::RenameIndex { table, old_name, new_name } => {
+            let tx = tx.ok_or(DbError::ReadOnly)?;
+            ctx.tenant.check_privilege(ctx.database, Some(&table), Privilege::Ddl)?;
+            let mut schema = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, &table, tx, ctx.lock_mgr).await?.ok_or(DbError::TableNotFound(table))?;
+            if schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&new_name)) {
+                return Err(DbError::IndexExists(new_name));
+            }
+            let idx = schema.indexes.iter_mut().find(|i| i.name.eq_ignore_ascii_case(&old_name))
+                .ok_or(DbError::IndexNotFound(old_name))?;
+            idx.name = new_name;
+            ctx.catalog.save_table_schema(ctx.tenant.tenant_id, &schema, tx, ctx.lock_mgr).await?;
+            Ok(ExecutionOutput::empty_ok(tx.read_ts))
+        }
+        ExtendedCommand::ShowIndexes { table, database } => execute_show_indexes(ctx, tx.as_deref(), &table, database.as_deref(), ro_lsn).await,
+        ExtendedCommand::ShowTableStatus { database, like } => execute_show_table_status(ctx, tx.as_deref(), database.as_deref(), like.as_deref(), ro_lsn).await,
+        ExtendedCommand::ShowTriggers { database, like } => execute_show_triggers(ctx, tx.as_deref(), database.as_deref(), like.as_deref(), ro_lsn).await,
+        ExtendedCommand::ShowEngines => {
+            let (rows, _, _) = load_information_schema_table(ctx, tx.as_deref(), "engines", None).await?;
+            Ok(simple_rows_out(vec![("Engine","VARCHAR"),("Support","VARCHAR"),("Comment","VARCHAR"),("Transactions","VARCHAR"),("XA","VARCHAR"),("Savepoints","VARCHAR")], rows, ro_lsn))
+        }
+        ExtendedCommand::ShowCreateDatabase { database } => {
+            if !ctx.tenant.can_see_database(&database) { return Err(DbError::Forbidden(format!("access denied to database '{database}'"))); }
+            let d = ctx.catalog.get_database_at(ctx.tenant.tenant_id, &database, tx.as_deref(), ctx.catalog_as_of()).await?.ok_or(DbError::DatabaseNotFound(database))?;
+            Ok(simple_rows_out(vec![("Database","VARCHAR"),("Create Database","TEXT")], vec![vec![Datum::String(d.name.clone()), Datum::String(format!("CREATE DATABASE `{}` DEFAULT CHARACTER SET utf8mb4", d.name))]], ro_lsn))
+        }
+    }
+}
+
+async fn execute_analyze(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, an: Analyze) -> DbResult<ExecutionOutput> {
+    if ctx.engine.is_read_only() || ctx.tenant.is_read_only() { return Err(DbError::ReadOnly); }
+    let lsn = tx.as_ref().map_or(ctx.snapshot_lsn, |t| t.read_ts);
+    let tables_to_analyze: Vec<TableSchema> = if let Some(obj) = an.table_name {
+        let tn = object_name_last(&obj);
+        ctx.tenant.check_privilege(ctx.database, Some(&tn), Privilege::Ddl)?;
+        let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), None).await?.ok_or(DbError::TableNotFound(tn))?;
+        vec![s]
+    } else {
+        ctx.tenant.check_privilege(ctx.database, None, Privilege::Ddl)?;
+        ctx.catalog.list_tables_at(ctx.tenant.tenant_id, ctx.database, tx.as_deref(), None).await?
+    };
+    let mut rows = Vec::with_capacity(tables_to_analyze.len());
+    for s in tables_to_analyze {
+        let st = analyze_table_storage(ctx.engine, ctx.catalog, ctx.tenant.tenant_id, &s, ctx.engine.visible_lsn()).await?;
+        rows.push(vec![
+            Datum::String(format!("{}.{}", ctx.database, s.name)),
+            Datum::String("analyze".into()),
+            Datum::String("status".into()),
+            Datum::String(format!("OK (rows={}, sampled={})", st.row_count, st.sample_rows)),
+        ]);
+    }
+    Ok(simple_rows_out(vec![("Table","VARCHAR"),("Op","VARCHAR"),("Msg_type","VARCHAR"),("Msg_text","VARCHAR")], rows, lsn))
+}
+
 pub fn execute_statement<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, mut stmt: Statement, params: &'a [Datum]) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
     Box::pin(async move { if !params.is_empty() { let mut cur = 0usize;
             if let ControlFlow::Break(err) = visit_expressions_mut(&mut stmt, |e| match bind_params_in_expr(e, params, &mut cur) { Ok(()) => ControlFlow::Continue(()), Err(err) => ControlFlow::Break(err) }) { return Err(err); }
             } let ro_lsn = tx.as_ref().map_or(ctx.snapshot_lsn, |t| t.read_ts); match stmt { Statement::Use(u) => {
             let db = match u { Use::Object(n) | Use::Database(n) | Use::Schema(n) => object_name_last(&n), _ => return Err(DbError::Unsupported("USE syntax".into())) };
-            if ctx.catalog.get_database_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?.is_none() { return Err(DbError::DatabaseNotFound(db)); }
+            if !db.eq_ignore_ascii_case("information_schema") {
+                if !ctx.tenant.can_see_database(&db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
+                if ctx.catalog.get_database_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?.is_none() { return Err(DbError::DatabaseNotFound(db)); }
+            }
             let mut out = ExecutionOutput::empty_ok(ctx.engine.visible_lsn()); out.new_database = Some(db.to_ascii_lowercase()); Ok(out) }
-            Statement::ShowDatabases { .. } => Ok(simple_rows_out(vec![("Database", "VARCHAR")], ctx.catalog.list_databases_at(ctx.tenant.tenant_id, tx.as_deref(), ctx.catalog_as_of()).await?.into_iter().map(|d| vec![Datum::String(d.name)]).collect(), ro_lsn)),
+            Statement::ShowDatabases { show_options, .. } | Statement::ShowSchemas { show_options, .. } => {
+                let like = extract_show_opts_like(&show_options);
+                let rows = ctx.catalog.list_databases_at(ctx.tenant.tenant_id, tx.as_deref(), ctx.catalog_as_of()).await?
+                    .into_iter().filter(|d| ctx.tenant.can_see_database(&d.name) && match_show_like(&d.name, like.as_deref()))
+                    .map(|d| vec![Datum::String(d.name)]).collect();
+                Ok(simple_rows_out(vec![("Database", "VARCHAR")], rows, ro_lsn))
+            }
             Statement::ShowTables { full, show_options, .. } => {
-            let db = show_options.show_in.and_then(|s| s.parent_name).map(|n| object_name_last(&n)).unwrap_or_else(|| ctx.database.into());
-            let (tables, views) = (ctx.catalog.list_tables_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?, ctx.catalog.list_views_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?);
-            let mut cols = vec![ColumnMeta { name: format!("Tables_in_{db}"), data_type: "VARCHAR".into() }];
-            if full { cols.push(ColumnMeta { name: "Table_type".into(), data_type: "VARCHAR".into() }); }
-            let mut rows: Vec<Row> = tables.into_iter().map(|t| if full { vec![Datum::String(t.name), Datum::String("BASE TABLE".into())] } else { vec![Datum::String(t.name)] }).collect();
-            rows.extend(views.into_iter().map(|v| if full { vec![Datum::String(v.name), Datum::String("VIEW".into())] } else { vec![Datum::String(v.name)] }));
-            Ok(ExecutionOutput { columns: cols, rows, rows_affected: 0, last_insert_id: None, lsn: ro_lsn, new_database: None }) }
+                let like = extract_show_opts_like(&show_options);
+                let db = show_options.show_in.and_then(|s| s.parent_name).map(|n| object_name_last(&n)).unwrap_or_else(|| ctx.database.into());
+                if !ctx.tenant.can_see_database(&db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
+                let (tables, views) = (ctx.catalog.list_tables_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?, ctx.catalog.list_views_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?);
+                let mut cols = vec![ColumnMeta { name: format!("Tables_in_{db}"), data_type: "VARCHAR".into() }];
+                if full { cols.push(ColumnMeta { name: "Table_type".into(), data_type: "VARCHAR".into() }); }
+                let mut rows: Vec<Row> = tables.into_iter().filter(|t| ctx.tenant.can_see_table(&db, &t.name) && match_show_like(&t.name, like.as_deref())).map(|t| if full { vec![Datum::String(t.name), Datum::String("BASE TABLE".into())] } else { vec![Datum::String(t.name)] }).collect();
+                rows.extend(views.into_iter().filter(|v| ctx.tenant.can_see_table(&db, &v.name) && match_show_like(&v.name, like.as_deref())).map(|v| if full { vec![Datum::String(v.name), Datum::String("VIEW".into())] } else { vec![Datum::String(v.name)] }));
+                Ok(ExecutionOutput { columns: cols, rows, rows_affected: 0, last_insert_id: None, lsn: ro_lsn, new_database: None })
+            }
+            Statement::ShowViews { show_options, .. } => {
+                let like = extract_show_opts_like(&show_options);
+                let db = show_options.show_in.and_then(|s| s.parent_name).map(|n| object_name_last(&n)).unwrap_or_else(|| ctx.database.into());
+                let rows = ctx.catalog.list_views_at(ctx.tenant.tenant_id, &db, tx.as_deref(), ctx.catalog_as_of()).await?
+                    .into_iter().filter(|v| ctx.tenant.can_see_table(&db, &v.name) && match_show_like(&v.name, like.as_deref()))
+                    .map(|v| vec![Datum::String(v.name)]).collect();
+                Ok(simple_rows_out(vec![("View", "VARCHAR")], rows, ro_lsn))
+            }
             Statement::ShowColumns { show_options, .. } => {
-            let tn = show_options.show_in.and_then(|s| s.parent_name).map(|n| object_name_last(&n)).ok_or_else(|| DbError::SyntaxError("SHOW COLUMNS missing table name".into()))?;
-            let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await?.ok_or(DbError::TableNotFound(tn))?;
-            let rows = s.visible_columns().into_iter().map(|(_, c)| {
-            let key = if s.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&c.name)) { "PRI" } else if s.indexes.iter().any(|i| i.state == IndexState::Ready && i.columns.first().is_some_and(|fc| fc.eq_ignore_ascii_case(&c.name))) { "MUL" } else { "" };
-            let extra = if c.auto_increment { "auto_increment" } else if let Some(g) = &c.generated { if g.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" } } else { "" };
-            vec![Datum::String(c.name.clone()), Datum::String(c.data_type.to_string()), Datum::String(if c.nullable { "YES" } else { "NO" }.into()), Datum::String(key.into()), c.default_expr_sql.clone().map(Datum::String).unwrap_or(Datum::Null), Datum::String(extra.into())]
-            }).collect();
-            Ok(simple_rows_out(vec![("Field","VARCHAR"),("Type","VARCHAR"),("Null","VARCHAR"),("Key","VARCHAR"),("Default","VARCHAR"),("Extra","VARCHAR")], rows, ro_lsn))
-            } Statement::ShowCreate { obj_type, obj_name } => { let tn = object_name_last(&obj_name);
+                let like = extract_show_opts_like(&show_options);
+                let tn = show_options.show_in.and_then(|s| s.parent_name).map(|n| object_name_last(&n)).ok_or_else(|| DbError::SyntaxError("SHOW COLUMNS missing table name".into()))?;
+                execute_describe_table(ctx, tx.as_deref(), ctx.database, &tn, like.as_deref(), ro_lsn).await
+            }
+            Statement::ExplainTable { table_name, .. } => {
+                let tn = object_name_last(&table_name);
+                execute_describe_table(ctx, tx.as_deref(), ctx.database, &tn, None, ro_lsn).await
+            }
+            Statement::ShowVariables { filter, .. } => Ok(execute_show_variables(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
+            Statement::ShowStatus { filter, .. } => Ok(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
+            Statement::ShowCollation { filter } => {
+                let like = extract_show_like_pattern(&filter);
+                let rows = [("utf8mb4_bin", "utf8mb4", "Yes"), ("utf8mb4_general_ci", "utf8mb4", ""), ("utf8mb4_unicode_ci", "utf8mb4", "")]
+                    .into_iter().filter(|(n, _, _)| match_show_like(n, like.as_deref()))
+                    .map(|(n, cs, d)| vec![Datum::String(n.into()), Datum::String(cs.into()), Datum::String(d.into())]).collect();
+                Ok(simple_rows_out(vec![("Collation","VARCHAR"),("Charset","VARCHAR"),("Default","VARCHAR")], rows, ro_lsn))
+            }
+            Statement::ShowCreate { obj_type, obj_name } => { let tn = object_name_last(&obj_name);
+            ctx.tenant.check_privilege(ctx.database, Some(&tn), Privilege::Select)?;
             if matches!(obj_type, ShowCreateObject::View) {
             let v = ctx.catalog.get_view_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await?.ok_or(DbError::TableNotFound(tn))?;
             let cols = if v.columns.is_empty() { String::new() } else { format!(" ({})", v.columns.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")) };
@@ -381,24 +520,54 @@ pub fn execute_statement<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transactio
             let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await?.ok_or(DbError::TableNotFound(tn))?;
             Ok(simple_rows_out(vec![("Table","VARCHAR"),("Create Table","TEXT")], vec![vec![Datum::String(s.name.clone()), Datum::String(s.show_create_table())]], ro_lsn))
             }
+            Statement::Analyze(an) => execute_analyze(ctx, tx, an).await,
             Statement::Explain { format, statement, .. } => execute_explain(ctx, tx.as_deref(), format.as_ref().is_some_and(|f| format!("{f:?}").to_uppercase().contains("JSON")), *statement).await,
-            Statement::CreateDatabase { db_name, if_not_exists, .. } => { let tx = tx.ok_or(DbError::ReadOnly)?; ctx.catalog.create_database(ctx.tenant.tenant_id, &object_name_last(&db_name), if_not_exists, tx, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
+            Statement::CreateDatabase { db_name, if_not_exists, .. } => {
+                let tx = tx.ok_or(DbError::ReadOnly)?; let dbn = object_name_last(&db_name);
+                ctx.tenant.check_privilege(&dbn, None, Privilege::Ddl)?;
+                ctx.catalog.create_database(ctx.tenant.tenant_id, &dbn, if_not_exists, tx, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
             Statement::CreateTable(ct) => execute_create_table(ctx, tx.ok_or(DbError::ReadOnly)?, ct).await, Statement::CreateView(cv) => {
-            let tx = tx.ok_or(DbError::ReadOnly)?;
-            let view = ViewSchema { db_id: 0, name: object_name_last(&cv.name), query_sql: cv.query.to_string(), columns: cv.columns.into_iter().map(|c| ident_name(&c.name)).collect() };
+            let tx = tx.ok_or(DbError::ReadOnly)?; let vname = object_name_last(&cv.name);
+            ctx.tenant.check_privilege(ctx.database, Some(&vname), Privilege::Ddl)?;
+            let view = ViewSchema { db_id: 0, name: vname, query_sql: cv.query.to_string(), columns: cv.columns.into_iter().map(|c| ident_name(&c.name)).collect() };
             ctx.catalog.create_view(ctx.tenant.tenant_id, ctx.database, view, cv.or_replace || cv.or_alter, cv.if_not_exists, tx, ctx.lock_mgr).await?;
             Ok(ExecutionOutput::empty_ok(tx.read_ts)) } Statement::CreateTrigger(ct) => { let tx = tx.ok_or(DbError::ReadOnly)?;
+            let tname = object_name_last(&ct.table_name);
+            ctx.tenant.check_privilege(ctx.database, Some(&tname), Privilege::Ddl)?;
             let timing = match ct.period { Some(TriggerPeriod::Before) => TriggerTiming::Before, Some(TriggerPeriod::After) => TriggerTiming::After, o => return Err(DbError::Unsupported(format!("trigger timing: {o:?}"))) };
             let event = match ct.events.first() { Some(AstTriggerEvent::Insert) => TriggerEvent::Insert, Some(AstTriggerEvent::Update(_)) => TriggerEvent::Update, Some(AstTriggerEvent::Delete) => TriggerEvent::Delete, o => return Err(DbError::Unsupported(format!("trigger event: {o:?}"))) };
             let body_sql = ct.statements.ok_or_else(|| DbError::SyntaxError("CREATE TRIGGER missing body statement(s)".into()))?.statements().iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
-            ctx.catalog.create_trigger(ctx.tenant.tenant_id, ctx.database, TriggerSchema { db_id: 0, name: object_name_last(&ct.name), table_name: object_name_last(&ct.table_name), timing, event, body_sql }, ct.or_replace || ct.or_alter, tx, ctx.lock_mgr).await?;
+            ctx.catalog.create_trigger(ctx.tenant.tenant_id, ctx.database, TriggerSchema { db_id: 0, name: object_name_last(&ct.name), table_name: tname, timing, event, body_sql }, ct.or_replace || ct.or_alter, tx, ctx.lock_mgr).await?;
             Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
-            Statement::DropTrigger(dt) => { ctx.catalog.drop_trigger(ctx.tenant.tenant_id, ctx.database, &object_name_last(&dt.trigger_name), dt.if_exists, tx.ok_or(DbError::ReadOnly)?, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(ro_lsn)) }
+            Statement::DropTrigger(dt) => {
+                ctx.tenant.check_privilege(ctx.database, None, Privilege::Ddl)?;
+                ctx.catalog.drop_trigger(ctx.tenant.tenant_id, ctx.database, &object_name_last(&dt.trigger_name), dt.if_exists, tx.ok_or(DbError::ReadOnly)?, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(ro_lsn))
+            }
             Statement::CreateIndex(ci) => execute_create_index(ctx, tx.ok_or(DbError::ReadOnly)?, ci).await,
+            Statement::AlterIndex { name, operation } => {
+                let tx = tx.ok_or(DbError::ReadOnly)?;
+                let AlterIndexOperation::RenameIndex { index_name } = operation;
+                let (old_n, new_n) = (object_name_last(&name), object_name_last(&index_name));
+                let target_tbl = ctx.catalog.list_tables(ctx.tenant.tenant_id, ctx.database, Some(tx)).await?
+                    .into_iter().find(|s| s.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&old_n))).map(|s| s.name)
+                    .ok_or_else(|| DbError::IndexNotFound(old_n.clone()))?;
+                execute_extended_command(ctx, Some(tx), ExtendedCommand::RenameIndex { table: target_tbl, old_name: old_n, new_name: new_n }).await
+            }
+            Statement::RenameTable(renames) => {
+                let tx = tx.ok_or(DbError::ReadOnly)?;
+                for r in renames {
+                    let (old_t, new_t) = (object_name_last(&r.old_name), object_name_last(&r.new_name));
+                    ctx.tenant.check_privilege(ctx.database, Some(&old_t), Privilege::Ddl)?;
+                    ctx.tenant.check_privilege(ctx.database, Some(&new_t), Privilege::Ddl)?;
+                    let _ = ctx.catalog.rename_table(ctx.tenant.tenant_id, ctx.database, &old_t, &new_t, tx, ctx.lock_mgr).await?;
+                }
+                Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
             Statement::Drop { object_type, if_exists, names, .. } => execute_drop(ctx, tx.ok_or(DbError::ReadOnly)?, object_type, if_exists, names).await,
             Statement::AlterTable(at) => execute_alter_table(ctx, tx.ok_or(DbError::ReadOnly)?, &object_name_last(&at.name), at.operations).await,
             Statement::Insert(ins) => execute_insert(ctx, tx.ok_or(DbError::ReadOnly)?, ins).await,
-            Statement::Update(upd) => execute_update(ctx, tx.ok_or(DbError::ReadOnly)?, upd.table, upd.assignments, upd.selection, upd.order_by, upd.limit).await,
+            Statement::Update(upd) => execute_update(ctx, tx.ok_or(DbError::ReadOnly)?, upd.table, upd.assignments, upd.selection, upd.order_by, upd.limit, upd.returning).await,
             Statement::Delete(del) => execute_delete(ctx, tx.ok_or(DbError::ReadOnly)?, del).await,
             Statement::Savepoint { name } => { let tx = tx.ok_or_else(|| DbError::SavepointNotFound(ident_name(&name)))?; tx.set_named_savepoint(ident_name(&name)); Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
             Statement::ReleaseSavepoint { name } => { let tx = tx.ok_or_else(|| DbError::SavepointNotFound(ident_name(&name)))?; tx.release_named_savepoint(&ident_name(&name))?; Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
@@ -417,6 +586,7 @@ async fn delete_prefix(ctx: &ExecCtx<'_>, tx: &mut Transaction, pfx: &[u8]) -> D
 async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: CreateTable) -> DbResult<ExecutionOutput> {
     let (mut columns, mut pk_cols, mut indexes, mut foreign_keys, mut check_constraints, mut next_col_id, mut next_index_id) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 1u16, 1u32);
     let (table_name, opts_str) = (object_name_last(&ct.name), format!("{:?}", ct.table_options).to_ascii_lowercase());
+    ctx.tenant.check_privilege(ctx.database, Some(&table_name), Privilege::Ddl)?;
     let tbl_col = if opts_str.contains("unicode_ci") { Collation::Utf8mb4UnicodeCi } else if opts_str.contains("_ci") { Collation::Utf8mb4GeneralCi } else { Collation::Utf8mb4Bin };
     let mut pending_col_fks = Vec::new(); for col in ct.columns {
         let (cname, data_type) = (ident_name(&col.name), sql_type_to_data_type(&col.data_type)?);
@@ -468,6 +638,7 @@ async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: Creat
     Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
 async fn execute_create_index(ctx: &ExecCtx<'_>, tx: &mut Transaction, ci: CreateIndex) -> DbResult<ExecutionOutput> {
     let tname = object_name_last(&ci.table_name);
+    ctx.tenant.check_privilege(ctx.database, Some(&tname), Privilege::Ddl)?;
     let mut schema = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.lock_mgr).await?.ok_or(DbError::TableNotFound(tname))?;
     let idx_name = ci.name.as_ref().map(object_name_last).unwrap_or_else(|| format!("idx_{}", schema.next_index_id));
     if schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&idx_name)) { return if ci.if_not_exists { Ok(ExecutionOutput::empty_ok(tx.read_ts)) } else { Err(DbError::IndexExists(idx_name)) }; }
@@ -485,31 +656,124 @@ pub(crate) fn classify_functional_or_mv_index(expr: &Expr) -> DbResult<(IndexKin
     Ok((IndexKind::Functional { expr_sql: expr.to_string() }, Vec::new())) }
 async fn execute_drop(ctx: &ExecCtx<'_>, tx: &mut Transaction, object_type: ObjectType, if_exists: bool, names: Vec<ObjectName>) -> DbResult<ExecutionOutput> {
     match object_type { ObjectType::Database | ObjectType::Schema => for n in names { let db_name = object_name_last(&n);
-            if ctx.catalog.get_database(ctx.tenant.tenant_id, &db_name, Some(tx)).await?.is_some() {
-            for s in ctx.catalog.list_tables(ctx.tenant.tenant_id, &db_name, Some(tx)).await? {
-            delete_prefix(ctx, tx, &encode_table_all_data_prefix(ctx.tenant.tenant_id, s.table_id)).await?;
-            ctx.catalog.invalidate_table_caches(ctx.tenant.tenant_id, s.table_id); } }
-            ctx.catalog.drop_database(ctx.tenant.tenant_id, &db_name, if_exists, tx, ctx.lock_mgr).await?; },
+            ctx.tenant.check_privilege(&db_name, None, Privilege::Ddl)?;
+            let dropped_tids = ctx.catalog.drop_database_returning_table_ids(ctx.tenant.tenant_id, &db_name, if_exists, tx, ctx.lock_mgr).await?;
+            for table_id in dropped_tids {
+            delete_prefix(ctx, tx, &encode_table_all_data_prefix(ctx.tenant.tenant_id, table_id)).await?;
+            ctx.catalog.invalidate_table_caches(ctx.tenant.tenant_id, table_id); } },
         ObjectType::Table => for n in names { let tn = object_name_last(&n);
+            ctx.tenant.check_privilege(ctx.database, Some(&tn), Privilege::Ddl)?;
             if let Some((child, fk)) = ctx.catalog.list_inbound_fks(ctx.tenant.tenant_id, ctx.database, &tn, Some(tx)).await?.iter().find(|(c, _)| !c.name.eq_ignore_ascii_case(&tn)) {
             return Err(DbError::ForeignKeyReferenced(format!("cannot drop table '{tn}': referenced by foreign key '{}' on '{}'", fk.name, child.name)));
             }
             if let Some(s) = ctx.catalog.drop_table(ctx.tenant.tenant_id, ctx.database, &tn, if_exists, tx, ctx.lock_mgr).await? {
             delete_prefix(ctx, tx, &encode_table_all_data_prefix(ctx.tenant.tenant_id, s.table_id)).await?;
             ctx.catalog.invalidate_table_caches(ctx.tenant.tenant_id, s.table_id); } },
-        ObjectType::View => for n in names { ctx.catalog.drop_view(ctx.tenant.tenant_id, ctx.database, &object_name_last(&n), if_exists, tx, ctx.lock_mgr).await?; },
+        ObjectType::View => for n in names { let vn = object_name_last(&n); ctx.tenant.check_privilege(ctx.database, Some(&vn), Privilege::Ddl)?; ctx.catalog.drop_view(ctx.tenant.tenant_id, ctx.database, &vn, if_exists, tx, ctx.lock_mgr).await?; },
         ObjectType::Index => for n in names { let (idx_name, mut found) = (object_name_last(&n), false);
             let target_tbl = ctx.catalog.list_tables(ctx.tenant.tenant_id, ctx.database, Some(tx)).await?.into_iter().find(|s| s.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&idx_name))).map(|s| s.name);
-            if let Some(tname) = target_tbl && let Some(mut s) = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.lock_mgr).await? && let Some(pos) = s.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(&idx_name)) {
+            if let Some(tname) = target_tbl {
+            ctx.tenant.check_privilege(ctx.database, Some(&tname), Privilege::Ddl)?;
+            if let Some(mut s) = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.lock_mgr).await? && let Some(pos) = s.indexes.iter().position(|i| i.name.eq_ignore_ascii_case(&idx_name)) {
             let rem = s.indexes.remove(pos);
             let pfx = match rem.kind { IndexKind::Inverted(_) | IndexKind::MultiValued { .. } => encode_inverted_index_prefix(ctx.tenant.tenant_id, s.table_id, rem.index_id), _ => encode_index_prefix(ctx.tenant.tenant_id, s.table_id, rem.index_id) };
             delete_prefix(ctx, tx, &pfx).await?; ctx.catalog.save_table_schema(ctx.tenant.tenant_id, &s, tx, ctx.lock_mgr).await?;
-            found = true; }
+            found = true; } }
             if !found && !if_exists { return Err(DbError::IndexNotFound(idx_name)); } },
         other => return Err(DbError::Unsupported(format!("DROP {other:?}"))), } Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
+fn rename_column_refs_in_schema(schema: &mut TableSchema, old_name: &str, new_name: &str) {
+    for pk in &mut schema.primary_key { if pk.eq_ignore_ascii_case(old_name) { *pk = new_name.into(); } }
+    for idx in &mut schema.indexes {
+        for c in &mut idx.columns { if c.eq_ignore_ascii_case(old_name) { *c = new_name.into(); } }
+    }
+    for fk in &mut schema.foreign_keys {
+        for c in &mut fk.columns { if c.eq_ignore_ascii_case(old_name) { *c = new_name.into(); } }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_modify_or_change_column(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    schema: &mut TableSchema,
+    pfx: &[u8],
+    old_name: &str,
+    new_name: &str,
+    new_dt: DataType,
+    options: Vec<ColumnOption>,
+) -> DbResult<()> {
+    let pos = schema.column_index(old_name).ok_or_else(|| DbError::ColumnNotFound(old_name.into()))?;
+    let renaming = !old_name.eq_ignore_ascii_case(new_name);
+    if renaming && schema.column_index(new_name).is_some() {
+        return Err(DbError::SemanticError(format!("duplicate column '{new_name}'")));
+    }
+    let is_pk = schema.primary_key.iter().any(|p| p.eq_ignore_ascii_case(old_name));
+    if is_pk && schema.columns[pos].data_type != new_dt {
+        return Err(DbError::SemanticError(format!("cannot change data type of PRIMARY KEY column '{old_name}'")));
+    }
+    let mut nullable = !is_pk;
+    let mut def_sql = None;
+    let mut auto_inc = false;
+    let mut collation = schema.columns[pos].collation;
+    for opt in options {
+        match opt {
+            ColumnOption::Null => if !is_pk { nullable = true; },
+            ColumnOption::NotNull => nullable = false,
+            ColumnOption::Default(e) => def_sql = Some(e.to_string()),
+            ColumnOption::Collation(c) => collation = Collation::from_name(&c.to_string()),
+            ColumnOption::DialectSpecific(toks) if toks.iter().any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) => auto_inc = true,
+            other if other.to_string().to_ascii_uppercase().contains("AUTO_INCREMENT") => auto_inc = true,
+            _ => {}
+        }
+    }
+    let type_or_coll_changed = schema.columns[pos].data_type != new_dt || schema.columns[pos].collation != collation;
+    let old_nullable = schema.columns[pos].nullable;
+    schema.columns[pos].name = new_name.to_string();
+    schema.columns[pos].data_type = new_dt.clone();
+    schema.columns[pos].nullable = nullable;
+    schema.columns[pos].default_expr_sql = def_sql;
+    schema.columns[pos].auto_increment = auto_inc;
+    schema.columns[pos].collation = collation;
+    if renaming { rename_column_refs_in_schema(schema, old_name, new_name); }
+
+    if type_or_coll_changed || (old_nullable && !nullable) {
+        let rows = tx.scan_at(ctx.scoped, pfx, &prefix_end(pfx).unwrap(), ctx.engine.visible_lsn()).await?;
+        for (rk, rv) in rows {
+            let epk = &rk[pfx.len()..];
+            let mut row = decode_row_with_pruning(ctx, Some(tx), schema, epk, &rv, None, true).await?;
+            let val = row[pos].cast_to(&new_dt)?;
+            if !nullable && val.is_null() { return Err(DbError::NotNullViolation(new_name.into())); }
+            row[pos] = val;
+            check_table_constraints(schema, &row)?;
+            let mut cells = decode_row_cells_bytes(&rv)?;
+            while cells.len() < schema.columns.len() { cells.push(StoredCell::Inline(Datum::Null)); }
+            cells[pos] = StoredCell::Inline(row[pos].clone());
+            tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, encode_row_cells(&cells)).await?;
+        }
+        if type_or_coll_changed {
+            let affected_idxs: Vec<IndexDef> = schema.indexes.iter()
+                .filter(|i| i.columns.iter().any(|c| c.eq_ignore_ascii_case(new_name)))
+                .cloned()
+                .collect();
+            for idx in affected_idxs {
+                let ipfx = match idx.kind {
+                    IndexKind::Inverted(_) | IndexKind::MultiValued { .. } => encode_inverted_index_prefix(ctx.tenant.tenant_id, schema.table_id, idx.index_id),
+                    _ => encode_index_prefix(ctx.tenant.tenant_id, schema.table_id, idx.index_id),
+                };
+                delete_prefix(ctx, tx, &ipfx).await?;
+                backfill_index(ctx, tx, schema, &idx).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name: &str, ops: Vec<AlterTableOperation>) -> DbResult<ExecutionOutput> {
+    ctx.tenant.check_privilege(ctx.database, Some(table_name), Privilege::Ddl)?;
     let mut schema = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, table_name, tx, ctx.lock_mgr).await?.ok_or_else(|| DbError::TableNotFound(table_name.into()))?;
-    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id); for op in ops { match op {
+    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
+    let mut renamed_table_to: Option<String> = None;
+    for op in ops { match op {
             AlterTableOperation::AddColumn { column_def, .. } => { let cname = ident_name(&column_def.name);
             if schema.column_index(&cname).is_some() { return Err(DbError::SemanticError(format!("duplicate column '{cname}'"))); }
             let (mut nullable, mut def_sql, mut collation) = (true, None, Collation::Utf8mb4Bin);
@@ -524,7 +788,60 @@ async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name
             cells.push(StoredCell::Inline(dv.clone())); tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, encode_row_cells(&cells)).await?; }
             } }
             schema.columns.push(ColumnDef { col_id: schema.next_col_id, name: cname, data_type: dt, nullable, default_expr_sql: def_sql, auto_increment: false, generated: None, collation });
-            schema.next_col_id += 1; } AlterTableOperation::DropColumn { column_names, if_exists, .. } => for cn in column_names {
+            schema.next_col_id += 1; }
+            AlterTableOperation::ModifyColumn { col_name, data_type, options, .. } => {
+                let cname = ident_name(&col_name);
+                let dt = sql_type_to_data_type(&data_type)?;
+                apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &cname, &cname, dt, options).await?;
+            }
+            AlterTableOperation::ChangeColumn { old_name, new_name, data_type, options, .. } => {
+                let (old_n, new_n) = (ident_name(&old_name), ident_name(&new_name));
+                let dt = sql_type_to_data_type(&data_type)?;
+                apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &old_n, &new_n, dt, options).await?;
+            }
+            AlterTableOperation::RenameColumn { old_column_name, new_column_name } => {
+                let (old_n, new_n) = (ident_name(&old_column_name), ident_name(&new_column_name));
+                let pos = schema.column_index(&old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.clone()))?;
+                if !old_n.eq_ignore_ascii_case(&new_n) && schema.column_index(&new_n).is_some() {
+                    return Err(DbError::SemanticError(format!("duplicate column '{new_n}'")));
+                }
+                schema.columns[pos].name = new_n.clone();
+                rename_column_refs_in_schema(&mut schema, &old_n, &new_n);
+            }
+            AlterTableOperation::AlterColumn { column_name, op } => {
+                let cname = ident_name(&column_name);
+                let pos = schema.column_index(&cname).ok_or_else(|| DbError::ColumnNotFound(cname.clone()))?;
+                match op {
+                    AlterColumnOperation::SetDefault { value } => schema.columns[pos].default_expr_sql = Some(value.to_string()),
+                    AlterColumnOperation::DropDefault => schema.columns[pos].default_expr_sql = None,
+                    AlterColumnOperation::DropNotNull => {
+                        if schema.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&cname)) {
+                            return Err(DbError::SemanticError(format!("PRIMARY KEY column '{cname}' cannot be nullable")));
+                        }
+                        schema.columns[pos].nullable = true;
+                    }
+                    AlterColumnOperation::SetNotNull => {
+                        for (rk, rv) in tx.scan_at(ctx.scoped, &pfx, &prefix_end(&pfx).unwrap(), ctx.engine.visible_lsn()).await? {
+                            let row = decode_row_with_pruning(ctx, Some(tx), &schema, &rk[pfx.len()..], &rv, None, true).await?;
+                            if row[pos].is_null() { return Err(DbError::NotNullViolation(cname)); }
+                        }
+                        schema.columns[pos].nullable = false;
+                    }
+                    AlterColumnOperation::SetDataType { data_type, .. } => {
+                        let dt = sql_type_to_data_type(&data_type)?;
+                        let mut opts = Vec::new();
+                        if !schema.columns[pos].nullable { opts.push(ColumnOption::NotNull); }
+                        apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &cname, &cname, dt, opts).await?;
+                    }
+                    other => return Err(DbError::Unsupported(format!("ALTER COLUMN {other}"))),
+                }
+            }
+            AlterTableOperation::RenameTable { table_name: target } => {
+                let new_t = match target { RenameTableNameKind::As(n) | RenameTableNameKind::To(n) => object_name_last(&n) };
+                ctx.tenant.check_privilege(ctx.database, Some(&new_t), Privilege::Ddl)?;
+                renamed_table_to = Some(new_t);
+            }
+            AlterTableOperation::DropColumn { column_names, if_exists, .. } => for cn in column_names {
             let cname = ident_name(&cn); if let Some(pos) = schema.column_index(&cname) {
             if schema.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&cname)) { return Err(DbError::SemanticError(format!("cannot drop PRIMARY KEY column '{cname}'"))); }
             if schema.foreign_keys.iter().any(|f| f.columns.iter().any(|c| c.eq_ignore_ascii_case(&cname))) { return Err(DbError::SemanticError(format!("cannot drop foreign key column '{cname}': drop constraint first"))); }
@@ -565,7 +882,12 @@ async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name
             schema.check_constraints.retain(|c| !c.name.eq_ignore_ascii_case(&cname));
             if schema.foreign_keys.len() == b_fk && schema.check_constraints.len() == b_ck && !if_exists { return Err(DbError::SemanticError(format!("constraint '{cname}' not found"))); }
             } other => return Err(DbError::Unsupported(format!("ALTER TABLE {other}"))), } }
-    ctx.catalog.save_table_schema(ctx.tenant.tenant_id, &schema, tx, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
+    ctx.catalog.save_table_schema(ctx.tenant.tenant_id, &schema, tx, ctx.lock_mgr).await?;
+    if let Some(new_t) = renamed_table_to {
+        let _ = ctx.catalog.rename_table(ctx.tenant.tenant_id, ctx.database, &schema.name, &new_t, tx, ctx.lock_mgr).await?;
+    }
+    ctx.catalog.invalidate_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id);
+    Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
 async fn commit_validated_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, epk: &[u8], old_row: &Row, old_cells: &[StoredCell], new_row: &mut Row) -> DbResult<()> {
     fire_triggers(ctx, tx, schema, TriggerTiming::Before, TriggerEvent::Update, Some(old_row), Some(new_row)).await?;
     let (eff_cells, eff_row) = if schema.has_triggers {
@@ -585,8 +907,32 @@ async fn delete_locked_row_full(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema:
         } else { (old_cells, old_row) }; delete_row_and_indexes(ctx, tx, schema, &er, &ec).await?;
     enforce_parent_foreign_keys(ctx, tx, schema, &er, None, 0).await?;
     fire_triggers(ctx, tx, schema, TriggerTiming::After, TriggerEvent::Delete, Some(&er), None).await?; Ok(true) }
+#[allow(clippy::too_many_arguments)]
+async fn project_returning_rows(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    returning: &[SelectItem],
+    rows: Vec<Row>,
+    affected: u64,
+    last_id: Option<u64>,
+    lsn: Lsn,
+) -> DbResult<ExecutionOutput> {
+    let scope = table_scope(schema, alias);
+    let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
+    let empty_ctes = CteMap::new();
+    let outer_aliases = HashSet::from([alias.unwrap_or(&schema.name).to_ascii_lowercase()]);
+    let (columns, out_rows, _) = execute_projection_owned(ctx, tx, returning, rows, &scope, &col_types, &empty_ctes, &outer_aliases).await?;
+    Ok(ExecutionOutput { columns, rows: out_rows, rows_affected: affected, last_insert_id: last_id, lsn, new_database: None })
+}
+
 async fn execute_insert(ctx: &ExecCtx<'_>, tx: &mut Transaction, ins: Insert) -> DbResult<ExecutionOutput> {
     let table_name = match &ins.table { TableObject::TableName(n) => object_name_last(n), o => return Err(DbError::Unsupported(format!("INSERT target {o}"))) };
+    ctx.tenant.check_privilege(ctx.database, Some(&table_name), Privilege::Insert)?;
+    let (replace_into, ignore_errs, on_dup, returning) = (ins.replace_into, ins.ignore, match ins.on { Some(OnInsert::DuplicateKeyUpdate(a)) => Some(a), _ => None }, ins.returning);
+    if replace_into || on_dup.is_some() { ctx.tenant.check_privilege(ctx.database, Some(&table_name), Privilege::Update)?; }
+    if replace_into { ctx.tenant.check_privilege(ctx.database, Some(&table_name), Privilege::Delete)?; }
     let schema = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, &table_name, tx, ctx.lock_mgr).await?.ok_or(DbError::TableNotFound(table_name))?;
     check_tenant_quota(ctx)?;
     let targets: Vec<usize> = if ins.columns.is_empty() { schema.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect() }
@@ -595,11 +941,13 @@ async fn execute_insert(ctx: &ExecCtx<'_>, tx: &mut Transaction, ins: Insert) ->
     let raw_rows: Vec<Vec<Datum>> = match *src.body {
         SetExpr::Values(v) => v.rows.into_iter().map(|rp| rp.content.into_iter().map(|e| eval_expr(&e, &[], &RowScope::default())).collect::<DbResult<_>>()).collect::<DbResult<_>>()?,
         _ => execute_query_with_ctes(ctx, Some(tx), *src, &CteMap::new()).await?.out.rows, };
-    let (replace_into, ignore_errs, on_dup) = (ins.replace_into, ins.ignore, match ins.on { Some(OnInsert::DuplicateKeyUpdate(a)) => Some(a), _ => None });
-    let sp = tx.savepoint(); let res: DbResult<(u64, Option<u64>)> = async {
-        let (mut affected, mut last_id, empty) = (0u64, None, RowScope::default()); for in_row in raw_rows {
+    let want_ret = returning.is_some();
+    let sp = tx.savepoint(); let res: DbResult<(u64, Option<u64>, Vec<Row>)> = async {
+        let (mut affected, mut last_id, mut ret_rows, empty) = (0u64, None, Vec::new(), RowScope::default());
+        for in_row in raw_rows {
+            ctx.check_timeout()?;
             if in_row.len() != targets.len() { return Err(DbError::SemanticError(format!("column count ({}) != value count ({})", targets.len(), in_row.len()))); }
-            let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: DbResult<(u64, Option<u64>)> = async {
+            let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: DbResult<(u64, Option<u64>, Option<Row>)> = async {
             let (mut row, mut prov, mut row_last_id) = (vec![Datum::Null; schema.columns.len()], vec![false; schema.columns.len()], None);
             for (&ci, val) in targets.iter().zip(in_row) { row[ci] = val.cast_to(&schema.columns[ci].data_type)?; prov[ci] = true; }
             for (i, col) in schema.columns.iter().enumerate() {
@@ -619,22 +967,63 @@ async fn execute_insert(ctx: &ExecCtx<'_>, tx: &mut Transaction, ins: Insert) ->
             if delete_locked_row_full(ctx, tx, &schema, crk, &cpk, oc, or).await? { row_aff += 1; } }
             let _ = write_row_and_indexes(ctx, tx, &schema, &row, None).await?; validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
             fire_triggers(ctx, tx, &schema, TriggerTiming::After, TriggerEvent::Insert, None, Some(&mut row)).await?;
-            return Ok((row_aff + 1, row_last_id)); }
+            return Ok((row_aff + 1, row_last_id, want_ret.then_some(row))); }
             let conflict = if !pk_has_null && let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rkey, LockMode::Exclusive).await? { Some((epk.clone(), raw)) }
             else if on_dup.is_some() && let Some(upk) = find_unique_conflict_pk(ctx, tx, &schema, &row).await? && let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, schema.table_id, &upk), LockMode::Exclusive).await? { Some((upk, raw)) } else { None };
             if let Some((cpk, old_raw)) = conflict {
             let Some(assigns) = &on_dup else { return Err(DbError::DuplicateKey("PRIMARY".into())); };
             let oc = decode_row_cells_bytes(&old_raw)?; let or = decode_row_from_cells(ctx, Some(tx), &schema, &cpk, &oc, None, true).await?;
             let (mut upd, scope) = (or.clone(), table_scope(&schema, None));
-            for a in assigns { let cn = assignment_col_name(&a.target)?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?; upd[ci] = eval_expr(&a.value, &upd, &scope)?.cast_to(&schema.columns[ci].data_type)?; }
-            commit_validated_update(ctx, tx, &schema, &cpk, &or, &oc, &mut upd).await?; Ok((2, row_last_id)) } else {
+            for a in assigns {
+                let cn = assignment_col_name(&a.target)?;
+                let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
+                let mut ve = a.value.clone();
+                let mut val_err: Option<DbError> = None;
+                let _ = visit_expressions_mut(&mut ve, |e| {
+                    if let Expr::Function(f) = e && object_name_last(&f.name).eq_ignore_ascii_case("VALUES") {
+                        let args = fn_arg_exprs(&f.args);
+                        if args.len() == 1 {
+                            let col_opt = match args[0] {
+                                Expr::Identifier(id) => Some(id.value.as_str()),
+                                Expr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
+                                _ => None,
+                            };
+                            if let Some(col_name) = col_opt {
+                                match schema.column_index(col_name) {
+                                    Some(vci) => { *e = datum_to_ast_expr(&row[vci]); }
+                                    None => { val_err = Some(DbError::ColumnNotFound(col_name.into())); return ControlFlow::Break(()); }
+                                }
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                if let Some(err) = val_err { return Err(err); }
+                upd[ci] = eval_expr(&ve, &or, &scope)?.cast_to(&schema.columns[ci].data_type)?;
+            }
+            commit_validated_update(ctx, tx, &schema, &cpk, &or, &oc, &mut upd).await?; Ok((2, row_last_id, want_ret.then_some(upd))) } else {
             check_not_null(&schema, &row)?; check_table_constraints(&schema, &row)?;
             let _ = write_row_and_indexes(ctx, tx, &schema, &row, None).await?; validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
-            fire_triggers(ctx, tx, &schema, TriggerTiming::After, TriggerEvent::Insert, None, Some(&mut row)).await?; Ok((1, row_last_id)) }
-            }.await; match row_res { Ok((a, lid)) => { affected += a; if lid.is_some() { last_id = lid; } }
+            fire_triggers(ctx, tx, &schema, TriggerTiming::After, TriggerEvent::Insert, None, Some(&mut row)).await?; Ok((1, row_last_id, want_ret.then_some(row))) }
+            }.await; match row_res { Ok((a, lid, rr)) => {
+                affected += a;
+                if lid.is_some() { last_id = lid; }
+                if let Some(r) = rr { ret_rows.push(r); }
+            }
             Err(e) if ignore_errs && matches!(e, DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_) | DbError::ForeignKeyViolation(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_)) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
-            Err(e) => return Err(e), } } Ok((affected, last_id)) }.await;
-    match res { Ok((a, lid)) => Ok(ExecutionOutput::affected(a, lid, tx.read_ts)), Err(e) => { tx.rollback_to(sp); Err(e) } } }
+            Err(e) => return Err(e), } } Ok((affected, last_id, ret_rows)) }.await;
+    match res {
+        Ok((a, lid, ret_rows)) => {
+            ctx.notify_table_write(&schema, a);
+            if let Some(ret_items) = returning {
+                project_returning_rows(ctx, Some(tx), &schema, None, &ret_items, ret_rows, a, lid, tx.read_ts).await
+            } else {
+                Ok(ExecutionOutput::affected(a, lid, tx.read_ts))
+            }
+        }
+        Err(e) => { tx.rollback_to(sp); Err(e) }
+    }
+}
 fn snapshot_tx_for_dml(tx: &Transaction) -> Transaction {
     let mut c = Transaction::new(tx.tx_id, tx.tenant_id, tx.read_ts, tx.isolation, true, std::time::Duration::from_secs(1));
     c.write_buffer = tx.write_buffer.clone_snapshot(); c }
@@ -672,8 +1061,10 @@ eff_rel: &str, scope: &RowScope, selection: Option<&Expr>, order_by: &[OrderByEx
             keyed.push((epk, order_by.iter().map(|o| eval_expr(&o.expr, &row, scope)).collect::<DbResult<Vec<_>>>()?)); }
         keyed.sort_by(|a, b| cmp_key_vecs(&a.1, &b.1, &dirs, &cols_ci)); pks = keyed.into_iter().map(|(k, _)| k).collect(); } Ok(pks) }
 enum DmlOp { Update(Vec<Assignment>), Delete }
-async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFactor, mut op: DmlOp, selection: Option<Expr>, order_by: Vec<OrderByExpr>, limit: Option<Expr>) -> DbResult<ExecutionOutput> {
+#[allow(clippy::too_many_arguments)]
+async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFactor, mut op: DmlOp, selection: Option<Expr>, order_by: Vec<OrderByExpr>, limit: Option<Expr>, returning: Option<Vec<SelectItem>>) -> DbResult<ExecutionOutput> {
     let (tname, alias) = extract_table_name_and_alias(rel)?;
+    ctx.tenant.check_privilege(ctx.database, Some(&tname), match &op { DmlOp::Update(_) => Privilege::Update, DmlOp::Delete => Privilege::Delete })?;
     let schema = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.lock_mgr).await?.ok_or(DbError::TableNotFound(tname))?;
     let (eff_rel, empty_ctes, scope) = (alias.as_deref().unwrap_or(&schema.name), CteMap::new(), table_scope(&schema, alias.as_deref()));
     let limit_n = limit.as_ref().and_then(|e| eval_expr(e, &[], &RowScope::default()).ok()?.as_i64().map(|n| n.max(0) as usize));
@@ -687,7 +1078,9 @@ async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFa
         o => o, }; let assign_sq = matches!(&op, DmlOp::Update(a) if a.iter().any(|x| expr_has_subquery(&x.value)));
     let pre_tx = (selection.as_ref().is_some_and(expr_has_subquery) || assign_sq).then(|| snapshot_tx_for_dml(tx));
     let pks = discover_and_order_dml_pks(ctx, tx, pre_tx.as_ref(), &schema, eff_rel, &scope, selection.as_ref(), &order_by, &empty_ctes).await?;
-    let sp = tx.savepoint(); let res: DbResult<u64> = async { let mut cnt = 0u64; for epk in pks {
+    let want_ret = returning.is_some();
+    let sp = tx.savepoint(); let res: DbResult<(u64, Vec<Row>)> = async { let (mut cnt, mut ret_rows) = (0u64, Vec::new()); for epk in pks {
+            ctx.check_timeout()?;
             if limit_n.is_some_and(|l| cnt as usize >= l) { break; }
             let rk = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, schema.table_id, &epk);
             let (raw_opt, newly_locked) = tx.lock_and_get_latest_provisional(ctx.engine, ctx.scoped, ctx.lock_mgr, rk.clone(), LockMode::Exclusive).await?;
@@ -701,17 +1094,217 @@ async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFa
             let mut rs = InSetScope::new();
             let ve = if expr_has_subquery(&a.value) { materialize_subqueries_impl(ctx, pre_tx.as_ref(), a.value.clone(), Some((&old_row, &scope)), &empty_ctes, &mut rs).await? } else { a.value.clone() };
             new_row[ci] = eval_expr(&ve, &old_row, &scope)?.cast_to(&schema.columns[ci].data_type)?; }
-            commit_validated_update(ctx, tx, &schema, &epk, &old_row, &old_cells, &mut new_row).await?; cnt += 1; }
-            DmlOp::Delete => if delete_locked_row_full(ctx, tx, &schema, rk, &epk, old_cells, old_row).await? { cnt += 1; }, } } Ok(cnt)
-        }.await; match res { Ok(c) => Ok(ExecutionOutput::affected(c, None, tx.read_ts)), Err(e) => { tx.rollback_to(sp); Err(e) } } }
-async fn execute_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, table: TableWithJoins, assignments: Vec<Assignment>, selection: Option<Expr>, order_by: Vec<OrderByExpr>, limit: Option<Expr>) -> DbResult<ExecutionOutput> {
-    if !table.joins.is_empty() { return Err(DbError::Unsupported("multi-table UPDATE ... JOIN is not supported".into())); }
-    execute_dml_scan(ctx, tx, &table.relation, DmlOp::Update(assignments), selection, order_by, limit).await }
+            commit_validated_update(ctx, tx, &schema, &epk, &old_row, &old_cells, &mut new_row).await?; cnt += 1; if want_ret { ret_rows.push(new_row); } }
+            DmlOp::Delete => { let ret_copy = want_ret.then(|| old_row.clone()); if delete_locked_row_full(ctx, tx, &schema, rk, &epk, old_cells, old_row).await? { cnt += 1; if let Some(rc) = ret_copy { ret_rows.push(rc); } } }, } } Ok((cnt, ret_rows))
+        }.await; match res {
+        Ok((c, ret_rows)) => {
+            ctx.notify_table_write(&schema, c);
+            if let Some(ret_items) = returning {
+                project_returning_rows(ctx, Some(tx), &schema, alias.as_deref(), &ret_items, ret_rows, c, None, tx.read_ts).await
+            } else {
+                Ok(ExecutionOutput::affected(c, None, tx.read_ts))
+            }
+        }
+        Err(e) => { tx.rollback_to(sp); Err(e) }
+    } }
+
+struct MultiJoinPart {
+    schema: Arc<TableSchema>,
+    alias_lower: String,
+    pk_col_slot: usize,
+}
+
+async fn load_joined_rows_with_pks(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    twj_list: &[TableWithJoins],
+    selection: Option<&Expr>,
+) -> DbResult<(Vec<MultiJoinPart>, Vec<Row>, RowScope, Vec<DataType>)> {
+    let scan_ts = resolve_scan_ts(ctx, Some(tx), true);
+    let max_scan = ctx.tenant.quota.max_scan_rows as usize;
+    let load_one = |schema: Arc<TableSchema>, alias: Option<String>| {
+        let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
+        let scope_base = table_scope(&schema, alias.as_deref());
+        let mut types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
+        types.push(DataType::Blob); // hidden slot for encoded PK bytes
+        let mut bindings = scope_base.bindings;
+        bindings.push(ColumnBinding { table_alias: None, col_name: format!("__epk_{}", schema.table_id), index: schema.columns.len(), collation: Collation::Utf8mb4Bin });
+        (pfx, RowScope { bindings }, types, alias.unwrap_or_else(|| schema.name.clone()).to_ascii_lowercase())
+    };
+    let mut parts = Vec::new();
+    let mut cur_rows: Option<Vec<Row>> = None;
+    let mut cur_scope = RowScope::default();
+    let mut cur_types: Vec<DataType> = Vec::new();
+
+    for twj in twj_list {
+        let mut items: Vec<(&TableFactor, SimpleJoinKind, Option<&Expr>)> = vec![(&twj.relation, SimpleJoinKind::Inner, None)];
+        push_joins(&mut items, &twj.joins)?;
+        for (factor, kind, on_expr) in items {
+            let (tname, alias) = extract_table_name_and_alias(factor)?;
+            ctx.tenant.check_privilege(ctx.database, Some(&tname), Privilege::Select)?;
+            let schema = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.lock_mgr).await?.ok_or(DbError::TableNotFound(tname))?;
+            let (pfx, r_scope, r_types, eff_alias) = load_one(schema.clone(), alias);
+            let kvs = scan_range_at_limit(ctx, Some(tx), &pfx, &prefix_end(&pfx).unwrap(), scan_ts, Some(max_scan.saturating_add(1))).await?;
+            if kvs.len() > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
+            let mut r_rows = Vec::with_capacity(kvs.len());
+            for (k, v) in kvs {
+                ctx.check_timeout()?;
+                let epk = k.slice(pfx.len()..);
+                let mut row = decode_row_with_pruning(ctx, Some(tx), &schema, &epk, &v, None, true).await?;
+                row.push(Datum::Bytes(epk));
+                ctx.charge_mem(approx_row_bytes(&row))?;
+                r_rows.push(row);
+            }
+            let pk_col_slot = cur_types.len() + schema.columns.len();
+            parts.push(MultiJoinPart { schema, alias_lower: eff_alias, pk_col_slot });
+            match cur_rows.take() {
+                None => { cur_rows = Some(r_rows); cur_scope = r_scope; cur_types = r_types; }
+                Some(l_rows) => {
+                    let (lw, rw) = (cur_types.len(), r_types.len());
+                    let mut cb = cur_scope.bindings.clone();
+                    cb.extend(r_scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
+                    let cs = RowScope { bindings: cb };
+                    let joined = execute_join_op(ctx, kind, l_rows, r_rows, lw, rw, &cur_types, &r_types, &cur_scope, &r_scope, &cs, on_expr, false, false)?;
+                    cur_rows = Some(joined);
+                    cur_types.extend(r_types);
+                    cur_scope = cs;
+                }
+            }
+        }
+    }
+    let mut rows = cur_rows.unwrap_or_default();
+    if let Some(we) = selection {
+        let mut filtered = Vec::with_capacity(rows.len());
+        let empty_ctes = CteMap::new();
+        for r in rows {
+            ctx.check_timeout()?;
+            let mut rs = InSetScope::new();
+            let eff = if expr_has_subquery(we) { materialize_subqueries_impl(ctx, Some(tx), we.clone(), Some((&r, &cur_scope)), &empty_ctes, &mut rs).await? } else { we.clone() };
+            if eval_predicate(&eff, &r, &cur_scope)? { filtered.push(r); }
+        }
+        rows = filtered;
+    }
+    Ok((parts, rows, cur_scope, cur_types))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, table: TableWithJoins, assignments: Vec<Assignment>, selection: Option<Expr>, order_by: Vec<OrderByExpr>, limit: Option<Expr>, returning: Option<Vec<SelectItem>>) -> DbResult<ExecutionOutput> {
+    if table.joins.is_empty() {
+        return execute_dml_scan(ctx, tx, &table.relation, DmlOp::Update(assignments), selection, order_by, limit, returning).await;
+    }
+    if returning.is_some() { return Err(DbError::Unsupported("RETURNING is not supported with multi-table UPDATE ... JOIN".into())); }
+    let (parts, joined_rows, scope, _types) = load_joined_rows_with_pks(ctx, tx, std::slice::from_ref(&table), selection.as_ref()).await?;
+    // Resolve each assignment target to (part_idx, col_idx_in_table)
+    let mut grouped: Vec<(usize, usize, Expr)> = Vec::with_capacity(assignments.len());
+    let mut target_parts: BTreeSet<usize> = BTreeSet::new();
+    for a in assignments {
+        let AssignmentTarget::ColumnName(obj) = &a.target else { return Err(DbError::Unsupported(format!("assignment target {}", a.target))); };
+        let (part_idx, col_idx) = if obj.0.len() >= 2 {
+            let tbl_ref = obj.0[obj.0.len() - 2].to_string();
+            let tbl_clean = tbl_ref.trim_matches('`').to_ascii_lowercase();
+            let col_n = object_name_last(obj);
+            let pi = parts.iter().position(|p| p.alias_lower == tbl_clean || p.schema.name.eq_ignore_ascii_case(&tbl_clean))
+                .ok_or(DbError::TableNotFound(tbl_clean))?;
+            let ci = parts[pi].schema.column_index(&col_n).ok_or(DbError::ColumnNotFound(col_n))?;
+            (pi, ci)
+        } else {
+            let col_n = object_name_last(obj);
+            let matches: Vec<(usize, usize)> = parts.iter().enumerate().filter_map(|(pi, p)| p.schema.column_index(&col_n).map(|ci| (pi, ci))).collect();
+            if matches.is_empty() { return Err(DbError::ColumnNotFound(col_n)); }
+            if matches.len() > 1 { return Err(DbError::SemanticError(format!("column '{col_n}' in field list is ambiguous"))); }
+            matches[0]
+        };
+        target_parts.insert(part_idx);
+        grouped.push((part_idx, col_idx, a.value));
+    }
+    for &pi in &target_parts {
+        ctx.tenant.check_privilege(ctx.database, Some(&parts[pi].schema.name), Privilege::Update)?;
+    }
+    let sp = tx.savepoint();
+    let res: DbResult<u64> = async {
+        let mut updated_pks: HashSet<(usize, Bytes)> = HashSet::new();
+        let mut cnt = 0u64;
+        for jrow in &joined_rows {
+            ctx.check_timeout()?;
+            for &pi in &target_parts {
+                let Datum::Bytes(epk) = &jrow[parts[pi].pk_col_slot] else { continue; };
+                if !updated_pks.insert((pi, epk.clone())) { continue; }
+                let schema = &parts[pi].schema;
+                let rk = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, schema.table_id, epk);
+                let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, LockMode::Exclusive).await? else { continue; };
+                let old_cells = decode_row_cells_bytes(&raw)?;
+                let old_row = decode_row_from_cells(ctx, Some(tx), schema, epk, &old_cells, None, true).await?;
+                let mut new_row = old_row.clone();
+                for (tpi, ci, val_expr) in &grouped {
+                    if *tpi != pi { continue; }
+                    new_row[*ci] = eval_expr(val_expr, jrow, &scope)?.cast_to(&schema.columns[*ci].data_type)?;
+                }
+                commit_validated_update(ctx, tx, schema, epk, &old_row, &old_cells, &mut new_row).await?;
+                cnt += 1;
+            }
+        }
+        Ok(cnt)
+    }.await;
+    match res {
+        Ok(c) => {
+            for &pi in &target_parts { ctx.notify_table_write(&parts[pi].schema, c); }
+            Ok(ExecutionOutput::affected(c, None, tx.read_ts))
+        }
+        Err(e) => { tx.rollback_to(sp); Err(e) }
+    }
+}
+
 async fn execute_delete(ctx: &ExecCtx<'_>, tx: &mut Transaction, del: Delete) -> DbResult<ExecutionOutput> {
     let tables = match del.from { FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t };
-    if tables.len() > 1 || !del.tables.is_empty() || tables.first().is_some_and(|t| !t.joins.is_empty()) { return Err(DbError::Unsupported("multi-table DELETE ... JOIN is not supported".into())); }
-    let rel = &tables.first().ok_or_else(|| DbError::SyntaxError("DELETE missing table".into()))?.relation;
-    execute_dml_scan(ctx, tx, rel, DmlOp::Delete, del.selection, del.order_by, del.limit).await }
+    let is_multi = tables.len() > 1 || !del.tables.is_empty() || tables.first().is_some_and(|t| !t.joins.is_empty()) || del.using.is_some();
+    if !is_multi {
+        let rel = &tables.first().ok_or_else(|| DbError::SyntaxError("DELETE missing table".into()))?.relation;
+        return execute_dml_scan(ctx, tx, rel, DmlOp::Delete, del.selection, del.order_by, del.limit, del.returning).await;
+    }
+    if del.returning.is_some() { return Err(DbError::Unsupported("RETURNING is not supported with multi-table DELETE ... JOIN".into())); }
+    let join_sources: Vec<TableWithJoins> = if let Some(using_tbls) = del.using { using_tbls } else { tables.clone() };
+    let (parts, joined_rows, _scope, _types) = load_joined_rows_with_pks(ctx, tx, &join_sources, del.selection.as_ref()).await?;
+    let target_names: Vec<String> = if !del.tables.is_empty() {
+        del.tables.iter().map(|n| object_name_last(n).to_ascii_lowercase()).collect()
+    } else {
+        tables.iter().filter_map(|twj| extract_table_name_and_alias(&twj.relation).ok().map(|(tn, al)| al.unwrap_or(tn).to_ascii_lowercase())).collect()
+    };
+    let mut target_parts = BTreeSet::new();
+    for tn in target_names {
+        let pi = parts.iter().position(|p| p.alias_lower == tn || p.schema.name.eq_ignore_ascii_case(&tn))
+            .ok_or(DbError::TableNotFound(tn))?;
+        target_parts.insert(pi);
+    }
+    for &pi in &target_parts {
+        ctx.tenant.check_privilege(ctx.database, Some(&parts[pi].schema.name), Privilege::Delete)?;
+    }
+    let sp = tx.savepoint();
+    let res: DbResult<u64> = async {
+        let mut deleted_pks: HashSet<(usize, Bytes)> = HashSet::new();
+        let mut cnt = 0u64;
+        for jrow in &joined_rows {
+            ctx.check_timeout()?;
+            for &pi in &target_parts {
+                let Datum::Bytes(epk) = &jrow[parts[pi].pk_col_slot] else { continue; };
+                if !deleted_pks.insert((pi, epk.clone())) { continue; }
+                let schema = &parts[pi].schema;
+                let rk = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, schema.table_id, epk);
+                let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rk.clone(), LockMode::Exclusive).await? else { continue; };
+                let old_cells = decode_row_cells_bytes(&raw)?;
+                let old_row = decode_row_from_cells(ctx, Some(tx), schema, epk, &old_cells, None, true).await?;
+                if delete_locked_row_full(ctx, tx, schema, rk, epk, old_cells, old_row).await? { cnt += 1; }
+            }
+        }
+        Ok(cnt)
+    }.await;
+    match res {
+        Ok(c) => {
+            for &pi in &target_parts { ctx.notify_table_write(&parts[pi].schema, c); }
+            Ok(ExecutionOutput::affected(c, None, tx.read_ts))
+        }
+        Err(e) => { tx.rollback_to(sp); Err(e) }
+    }
+}
 #[allow(clippy::too_many_arguments)]
 fn record_explain_table_ap(s: &TableSchema, ap: &AccessPath, needed: Option<&HashSet<u16>>, filter: Option<&Expr>, possible_keys: &mut Vec<String>, access_type: &mut String, used_key: &mut Option<String>, extra_parts: &mut Vec<String>) -> usize {
     let pruned_blobs = needed.map_or(0, |ids| s.columns.iter().filter(|c| matches!(c.data_type, DataType::Json | DataType::Blob | DataType::Text) && !ids.contains(&c.col_id)).count());
@@ -725,10 +1318,41 @@ fn record_explain_table_ap(s: &TableSchema, ap: &AccessPath, needed: Option<&Has
         AccessPath::MultiValuedIndexScan { index, .. } => { *access_type = "range".into(); *used_key = Some(index.name.clone()); extra_parts.push("Using multivalued index".into()); }
         AccessPath::InvertedIndexScan { index, .. } => { *access_type = "index_merge".into(); *used_key = Some(index.name.clone()); extra_parts.push("Using inverted index".into()); }
         AccessPath::TableScan => *access_type = "ALL".into(), } pruned_blobs }
+fn is_info_schema_name(ctx: &ExecCtx<'_>, obj: &ObjectName) -> Option<String> {
+    if obj.0.len() >= 2 {
+        let schema_part = obj.0[obj.0.len() - 2].to_string();
+        if schema_part.trim_matches('`').eq_ignore_ascii_case("information_schema") {
+            return Some(object_name_last(obj));
+        }
+    }
+    if obj.0.len() == 1 && ctx.database.eq_ignore_ascii_case("information_schema") {
+        return Some(object_name_last(obj));
+    }
+    None
+}
+
+async fn cbo_access_path_for_table(
+    ctx: &ExecCtx<'_>,
+    schema: &TableSchema,
+    eff_rel: Option<&str>,
+    filter: Option<&Expr>,
+    needed: Option<&HashSet<u16>>,
+) -> crate::cbo::CboAccessChoice {
+    let stats = ctx.catalog.get_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id).await.ok().flatten();
+    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
+    let approx = ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap()).max(1);
+    let eval_we = filter.filter(|f| !expr_has_subquery(f));
+    choose_access_path_cbo(schema, eff_rel, eval_we, stats.as_deref(), approx, |idx| {
+        try_build_covering_index_map(schema, idx, needed, eval_we).is_some()
+    })
+}
+
 async fn execute_explain(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, is_json: bool, stmt: Statement) -> DbResult<ExecutionOutput> {
     let (mut plan_parts, mut cte_names, mut possible_keys, mut extra_parts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut select_type, mut tbl_name, mut access_type, mut used_key) = ("SIMPLE".to_string(), String::new(), "ALL".to_string(), None::<String>);
-    let (mut has_win, mut has_agg, mut has_sort, mut has_lim, mut pruned_blobs) = (false, false, false, false, 0usize); match stmt {
+    let (mut has_win, mut has_agg, mut has_sort, mut has_lim, mut pruned_blobs) = (false, false, false, false, 0usize);
+    let (mut est_rows, mut est_cost, mut used_stats) = (0u64, 0.0f64, false);
+    match stmt {
         Statement::Query(q) => { if let Some(w) = &q.with { if w.recursive { select_type = "RECURSIVE_CTE".into(); }
             cte_names = w.cte_tables.iter().map(|c| ident_name(&c.alias.name)).collect();
             plan_parts.push(format!("WithCTE({})", cte_names.join(", "))); } match *q.body { SetExpr::Select(sel) => {
@@ -737,6 +1361,10 @@ async fn execute_explain(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, is_json: b
             (has_sort, has_lim) = (q.order_by.is_some(), q.limit_clause.is_some());
             if let Some(first) = sel.from.first() && let Ok((tname, talias)) = extract_table_name_and_alias(&first.relation) {
             tbl_name = tname.clone();
+            if let TableFactor::Table { name: obj_n, .. } = &first.relation && let Some(ist) = is_info_schema_name(ctx, obj_n) {
+                access_type = "SYSTEM".into();
+                plan_parts.push(format!("InformationSchemaScan({ist})"));
+            } else {
             let (single_exp, (star, refs)) = (sel.from.len() == 1 && first.joins.is_empty(), collect_select_ref_exprs(&sel, q.order_by.as_ref()));
             let unique_aliases_exp = if single_exp { HashSet::new() } else { collect_unique_table_aliases(&sel) };
             let cte_set_exp: HashSet<String> = cte_names.iter().map(|c| c.to_ascii_lowercase()).collect(); let mut cbo_handled = false;
@@ -744,26 +1372,52 @@ async fn execute_explain(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, is_json: b
             && let Some(cbo) = try_cbo_plan_inner_joins(ctx, tx, &first.relation, &pending_exp, sel.selection.as_ref(), &unique_aliases_exp, &cte_set_exp).await?
             { cbo_handled = true; let drv = &cbo.nodes[cbo.driving_idx]; tbl_name = drv.table_name.clone();
             let needed_drv = collect_referenced_col_ids(&drv.schema, &refs, star);
-            let ap = choose_access_path(&drv.schema, drv.pushed_filter.as_ref());
+            let choice = cbo_access_path_for_table(ctx, &drv.schema, None, drv.pushed_filter.as_ref(), needed_drv.as_ref()).await;
+            (est_rows, est_cost, used_stats) = (choice.est_rows, choice.est_cost, choice.used_stats);
+            let ap = choice.path;
             pruned_blobs = record_explain_table_ap(&drv.schema, &ap, needed_drv.as_ref(), drv.pushed_filter.as_ref(), &mut possible_keys, &mut access_type, &mut used_key, &mut extra_parts);
             extra_parts.push("CBO join reorder".into()); if pruned_blobs > 0 { extra_parts.push(format!("Pruned blobs={pruned_blobs}")); }
             plan_parts.push(ap.describe(&drv.schema.name, pruned_blobs));
-            let (mut cur_scope, mut cur_types) = (drv.scope.clone(), drv.types.clone()); for step in &cbo.steps {
+            let (mut cur_scope, mut cur_types, mut cur_rows_est) = (drv.scope.clone(), drv.types.clone(), drv.est_rows);
+            let mut cur_sorted_pk = is_pk_ordered_ap(&ap);
+            for step in &cbo.steps {
             let (rn, lw) = (&cbo.nodes[step.table_idx], cur_types.len());
             let mut cb = cur_scope.bindings.clone(); cb.extend(rn.scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
             let cs = RowScope { bindings: cb };
-            let jl = step.on_expr.as_ref().and_then(|oe| choose_inlj_plan(&rn.schema, &cur_types, &rn.types, &cur_scope, &rn.scope, &cs, oe)).map_or_else(|| format!("HashJoin({})", rn.table_name), |jp| jp.describe(&rn.table_name));
-            plan_parts.push(jl.clone()); extra_parts.push(jl); cur_types.extend(rn.types.iter().cloned()); cur_scope = cs; } }
-            if !cbo_handled { let mut exp_join_state: Option<(RowScope, Vec<DataType>)> = None;
+            let inlj = step.on_expr.as_ref().and_then(|oe| choose_inlj_plan(&rn.schema, &cur_types, &rn.types, &cur_scope, &rn.scope, &cs, oe));
+            let (mut eqs, mut _rest) = (Vec::new(), Vec::new());
+            if let Some(oe) = &step.on_expr { split_join_equi(oe, &cur_types, &rn.types, &cur_scope, &rn.scope, &cs, &mut eqs, &mut _rest); }
+            let inlj_u = inlj.as_ref().is_some_and(|jp| match jp { JoinIndexPlan::PkPoint { .. } => true, JoinIndexPlan::SecondaryIndex { index, pairs } => index.is_unique && pairs.len() == index.columns.len(), _ => false });
+            let l_sorted = cur_sorted_pk && !eqs.is_empty() && is_eq_cols_pk_prefix(&drv.schema, &eqs.iter().map(|e| e.0).collect::<Vec<_>>());
+            let r_sorted = !eqs.is_empty() && is_eq_cols_pk_prefix(&rn.schema, &eqs.iter().map(|e| e.1).collect::<Vec<_>>());
+            let phys = choose_physical_join(!eqs.is_empty(), inlj.is_some(), inlj_u, true, cur_rows_est, rn.est_rows, l_sorted, r_sorted, false, (ctx.tenant.quota.max_query_memory_bytes / 128).max(64));
+            let jl = match (phys, inlj) {
+                (PhysicalJoinKind::Inlj, Some(jp)) => jp.describe(&rn.table_name),
+                (PhysicalJoinKind::MergeJoin { .. }, _) => format!("MergeJoin({})", rn.table_name),
+                (PhysicalJoinKind::HashJoin { .. }, _) => format!("HashJoin({})", rn.table_name),
+                _ => format!("NestedLoopJoin({})", rn.table_name),
+            };
+            plan_parts.push(jl.clone()); extra_parts.push(jl);
+            cur_rows_est = cur_rows_est.min(rn.est_rows).max(1);
+            cur_sorted_pk = false;
+            cur_types.extend(rn.types.iter().cloned()); cur_scope = cs; } }
+            let mut full_scope_for_unnest: Option<RowScope> = None;
+            type ExpJoinState = (RowScope, Vec<DataType>, u64, Option<Arc<TableSchema>>, bool);
+            if !cbo_handled { let mut exp_join_state: Option<ExpJoinState> = None;
             if cte_names.iter().any(|c| c.eq_ignore_ascii_case(&tname)) { access_type = "CTE".into(); plan_parts.push(format!("CteScan({tname})")); }
-            else if let Some(s) = ctx.catalog.get_table_at(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.catalog_as_of()).await? {
+            else if let Some(s) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.catalog_as_of()).await? {
+            ctx.tenant.check_privilege(ctx.database, Some(&s.name), Privilege::Select)?;
             let t_scope = table_scope(&s, talias.as_deref());
-            exp_join_state = Some((t_scope.clone(), s.columns.iter().map(|c| c.data_type.clone()).collect()));
             let needed_ids = collect_referenced_col_ids(&s, &refs, star);
             let (eff_exp_rel, shadow_exp) = (talias.as_deref().unwrap_or(&s.name), collect_shadowing_aliases(&sel.projection, &t_scope));
             let oe_exp = q.order_by.as_ref().and_then(|ob| match &ob.kind { OrderByKind::Expressions(e) => Some(e.as_slice()), _ => None });
-            let (ap, rev_scan, order_sat) = if single_exp && !has_agg && !has_win && sel.having.is_none() && sel.distinct.is_none() { choose_ordered_access_path(&s, Some(eff_exp_rel), &t_scope, sel.selection.as_ref(), oe_exp, &shadow_exp, has_lim) }
-            else { (choose_access_path_for(&s, Some(eff_exp_rel), sel.selection.as_ref()), false, false) };
+            let choice = cbo_access_path_for_table(ctx, &s, Some(eff_exp_rel), sel.selection.as_ref(), needed_ids.as_ref()).await;
+            (est_rows, est_cost, used_stats) = (choice.est_rows, choice.est_cost, choice.used_stats);
+            let (ap, rev_scan, order_sat) = if single_exp && !has_agg && !has_win && sel.having.is_none() && sel.distinct.is_none() {
+                choose_ordered_access_path_with_base(&s, &t_scope, choice.path, oe_exp, &shadow_exp, has_lim)
+            } else { (choice.path, false, false) };
+            let l_is_pk_ord = is_pk_ordered_ap(&ap);
+            exp_join_state = Some((t_scope.clone(), s.columns.iter().map(|c| c.data_type.clone()).collect(), est_rows, Some(s.clone()), l_is_pk_ord));
             if order_sat { has_sort = false; }
             if rev_scan { extra_parts.push("Backward index scan".into()); }
             pruned_blobs = record_explain_table_ap(&s, &ap, needed_ids.as_ref(), sel.selection.as_ref(), &mut possible_keys, &mut access_type, &mut used_key, &mut extra_parts);
@@ -771,20 +1425,49 @@ async fn execute_explain(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, is_json: b
             plan_parts.push(ap.describe(&s.name, pruned_blobs));
             } else if ctx.catalog.get_view_at(ctx.tenant.tenant_id, ctx.database, &tname, tx, ctx.catalog_as_of()).await?.is_some() {
             select_type = "VIEW".into(); access_type = "VIEW".into(); plan_parts.push(format!("ViewScan({tname})"));
-            } else { return Err(DbError::TableNotFound(tname)); } for j in &first.joins {
+            } else { return Err(DbError::TableNotFound(tname)); }
+            for j in &first.joins {
             if let Ok((jt, jalias)) = extract_table_name_and_alias(&j.relation) { let (jkind, jon) = match &j.join_operator {
             JoinOperator::Inner(JoinConstraint::On(e)) | JoinOperator::Join(JoinConstraint::On(e)) => (Some(SimpleJoinKind::Inner), Some(e)),
             JoinOperator::LeftOuter(JoinConstraint::On(e)) | JoinOperator::Left(JoinConstraint::On(e)) => (Some(SimpleJoinKind::Left), Some(e)),
             JoinOperator::RightOuter(JoinConstraint::On(e)) | JoinOperator::Right(JoinConstraint::On(e)) => (Some(SimpleJoinKind::Right), Some(e)),
             _ => (None, None), }; let mut jl = format!("HashJoin({jt})");
             if let Some(rs_schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &jt, tx, ctx.catalog_as_of()).await? {
+            let r_est = estimate_filtered_rows_cbo(ctx, &rs_schema, None).await;
             let (r_scope, r_types) = (table_scope(&rs_schema, jalias.as_deref()), rs_schema.columns.iter().map(|c| c.data_type.clone()).collect::<Vec<_>>());
-            if let Some((l_scope, mut l_types)) = exp_join_state.take() { let lw = l_types.len();
+            if let Some((l_scope, mut l_types, l_est, l_schema_opt, l_pk_ord)) = exp_join_state.take() { let lw = l_types.len();
             let mut cb = l_scope.bindings.clone(); cb.extend(r_scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
             let cs = RowScope { bindings: cb };
-            if matches!(jkind, Some(SimpleJoinKind::Inner | SimpleJoinKind::Left)) && let Some(on_e) = jon && let Some(jp) = choose_inlj_plan(&rs_schema, &l_types, &r_types, &l_scope, &r_scope, &cs, on_e) { jl = jp.describe(&jt); }
-            l_types.extend(r_types); exp_join_state = Some((cs, l_types)); } } else { exp_join_state = None; }
-            plan_parts.push(jl.clone()); extra_parts.push(jl); } } }
+            let inlj = if matches!(jkind, Some(SimpleJoinKind::Inner | SimpleJoinKind::Left)) && let Some(on_e) = jon {
+                choose_inlj_plan(&rs_schema, &l_types, &r_types, &l_scope, &r_scope, &cs, on_e)
+            } else { None };
+            let (mut eqs, mut _rest) = (Vec::new(), Vec::new());
+            if let Some(on_e) = jon { split_join_equi(on_e, &l_types, &r_types, &l_scope, &r_scope, &cs, &mut eqs, &mut _rest); }
+            let inlj_u = inlj.as_ref().is_some_and(|jp| match jp { JoinIndexPlan::PkPoint { .. } => true, JoinIndexPlan::SecondaryIndex { index, pairs } => index.is_unique && pairs.len() == index.columns.len(), _ => false });
+            let l_sorted = l_pk_ord && l_schema_opt.as_ref().is_some_and(|ls| !eqs.is_empty() && is_eq_cols_pk_prefix(ls, &eqs.iter().map(|e| e.0).collect::<Vec<_>>()));
+            let r_sorted = !eqs.is_empty() && is_eq_cols_pk_prefix(&rs_schema, &eqs.iter().map(|e| e.1).collect::<Vec<_>>());
+            let phys = choose_physical_join(!eqs.is_empty(), inlj.is_some(), inlj_u, matches!(jkind, Some(SimpleJoinKind::Inner)), l_est, r_est, l_sorted, r_sorted, false, (ctx.tenant.quota.max_query_memory_bytes / 128).max(64));
+            jl = match (phys, inlj) {
+                (PhysicalJoinKind::Inlj, Some(jp)) => jp.describe(&jt),
+                (PhysicalJoinKind::MergeJoin { .. }, _) => format!("MergeJoin({jt})"),
+                (PhysicalJoinKind::HashJoin { .. }, _) => format!("HashJoin({jt})"),
+                _ => format!("NestedLoopJoin({jt})"),
+            };
+            l_types.extend(r_types); exp_join_state = Some((cs, l_types, l_est.min(r_est).max(1), None, false)); } } else { exp_join_state = None; }
+            plan_parts.push(jl.clone()); extra_parts.push(jl); } }
+            if let Some((sc, _, _, _, _)) = exp_join_state { full_scope_for_unnest = Some(sc); } }
+            // Check unnestable correlated subqueries in WHERE for EXPLAIN visibility
+            if let (Some(we), Some(ref fscope)) = (sel.selection.as_ref(), full_scope_for_unnest) && expr_has_subquery(we) {
+                let mut wconj = Vec::new();
+                collect_top_and_conjuncts(we, &mut wconj);
+                for c in wconj {
+                    if let Some(spec) = try_plan_where_unnest_sync(ctx, tx, c, fscope).await {
+                        let d = spec.describe().to_string();
+                        plan_parts.push(d.clone()); extra_parts.push(d);
+                    }
+                }
+            } }
+            if used_stats { extra_parts.push(format!("Using table stats (est_rows={est_rows})")); }
             if sel.selection.is_some() { plan_parts.push("Filter".into()); extra_parts.push("Using where".into()); }
             if has_agg { plan_parts.push("HashAggregate".into()); extra_parts.push("Using temporary".into()); }
             if has_win { plan_parts.push("Window".into()); extra_parts.push("Using window".into()); }
@@ -794,7 +1477,7 @@ async fn execute_explain(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, is_json: b
             SetExpr::SetOperation { op, .. } => { select_type = format!("{op:?}").to_uppercase(); plan_parts.push(format!("SetOperation({op:?})")); }
             _ => plan_parts.push("Query".into()), } } other => plan_parts.push(format!("DirectExecution({other})")), }
     let plan_str = plan_parts.join(" -> "); if is_json {
-        let j = serde_json::json!({ "query_block": { "select_type": select_type, "table": tbl_name, "access_type": access_type, "possible_keys": possible_keys, "key": used_key, "plan": plan_str, "ctes": cte_names, "has_window": has_win, "has_aggregate": has_agg, "has_sort": has_sort, "has_limit": has_lim, "pruned_blobs": pruned_blobs, "extra": extra_parts.join("; ") } });
+        let j = serde_json::json!({ "query_block": { "select_type": select_type, "table": tbl_name, "access_type": access_type, "possible_keys": possible_keys, "key": used_key, "rows": est_rows, "cost": (est_cost * 100.0).round() / 100.0, "used_stats": used_stats, "plan": plan_str, "ctes": cte_names, "has_window": has_win, "has_aggregate": has_agg, "has_sort": has_sort, "has_limit": has_lim, "pruned_blobs": pruned_blobs, "extra": extra_parts.join("; ") } });
         return Ok(simple_rows_out(vec![("EXPLAIN", "JSON")], vec![vec![Datum::Jsonb(Jsonb::from_serde_value(&j))]], ctx.snapshot_lsn)); }
     Ok(simple_rows_out(
     vec![("Plan","TEXT"),("select_type","VARCHAR"),("table","VARCHAR"),("type","VARCHAR"),("possible_keys","VARCHAR"),("key","VARCHAR"),("Extra","VARCHAR")],
@@ -856,7 +1539,11 @@ fn execute_set_expr<'a>(ctx: &'a ExecCtx<'a>, mut tx: Option<&'a mut Transaction
             SetExpr::Query(q) => execute_query_with_ctes(ctx, tx, *q, ctes).await,
             SetExpr::SetOperation { op, set_quantifier, left, right } => {
             let mut l = execute_set_expr(ctx, tx.as_deref_mut(), *left, lock_mode, ctes).await?;
-            let r = execute_set_expr(ctx, tx, *right, lock_mode, ctes).await?; let is_all = matches!(set_quantifier, SetQuantifier::All);
+            let r = execute_set_expr(ctx, tx, *right, lock_mode, ctes).await?;
+            if l.out.columns.len() != r.out.columns.len() {
+                return Err(DbError::SemanticError(format!("set operation column count mismatch: {} vs {}", l.out.columns.len(), r.out.columns.len())));
+            }
+            let is_all = matches!(set_quantifier, SetQuantifier::All);
             let eff_cols: Vec<Collation> = l.collations.iter().enumerate().map(|(i, &lc)| combine_collation(lc, r.collations.get(i).copied().unwrap_or(Collation::Utf8mb4Bin))).collect();
             match op { SetOperator::Union => { l.out.rows.extend(r.out.rows); if !is_all { dedup_rows(&mut l.out.rows, &eff_cols); } }
             SetOperator::Intersect | SetOperator::Except => { let keep_in = matches!(op, SetOperator::Intersect); if is_all {
@@ -896,8 +1583,10 @@ fn is_exact_single_pk_filter(schema: &TableSchema, eff_rel: &str, we: &Expr) -> 
         } }
 async fn try_fast_single_table_agg(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, sel: &Select, limit_n: Option<usize>, ctes: &CteMap) -> DbResult<Option<QueryOut>> {
     let TableFactor::Table { name, alias, .. } = &sel.from[0].relation else { return Ok(None); };
+    if is_info_schema_name(ctx, name).is_some() { return Ok(None); }
     let (tn, alias_name) = (object_name_last(name), alias.as_ref().map(|a| ident_name(&a.name)));
     if ctes.contains_key(&tn.to_ascii_lowercase()) { return Ok(None); }
+    ctx.tenant.check_privilege(ctx.database, Some(&tn), Privilege::Select)?;
     let Some(schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await? else { return Ok(None); };
     let (eff_rel, scope) = (alias_name.as_deref().unwrap_or(&schema.name), table_scope(&schema, alias_name.as_deref()));
     let (mut cols, mut ocols, mut ops) = (Vec::with_capacity(sel.projection.len()), Vec::with_capacity(sel.projection.len()), Vec::with_capacity(sel.projection.len()));
@@ -968,8 +1657,11 @@ async fn try_pk_semijoin_count(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, sel:
     let SetExpr::Select(isel) = &*sq.body else { return Ok(None); };
     if isel.projection.len() != 1 || isel.from.len() != 1 || !isel.from[0].joins.is_empty() || isel.having.is_some() || !matches!(isel.group_by, GroupByExpr::Expressions(ref e, _) if e.is_empty()) || has_aggregate_in_projection(&isel.projection) || projection_has_window(&isel.projection) { return Ok(None); }
     let (TableFactor::Table { name: an, alias: aa, .. }, TableFactor::Table { name: bn, alias: ba, .. }) = (&sel.from[0].relation, &isel.from[0].relation) else { return Ok(None); };
+    if is_info_schema_name(ctx, an).is_some() || is_info_schema_name(ctx, bn).is_some() { return Ok(None); }
     let (atn, btn) = (object_name_last(an), object_name_last(bn));
     if ctes.contains_key(&atn.to_ascii_lowercase()) || ctes.contains_key(&btn.to_ascii_lowercase()) { return Ok(None); }
+    ctx.tenant.check_privilege(ctx.database, Some(&atn), Privilege::Select)?;
+    ctx.tenant.check_privilege(ctx.database, Some(&btn), Privilege::Select)?;
     let (Some(sa), Some(sb)) = (ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &atn, tx, ctx.catalog_as_of()).await?, ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &btn, tx, ctx.catalog_as_of()).await?) else { return Ok(None); };
     if sa.has_implicit_rowid || sb.has_implicit_rowid || sa.primary_key.len() != 1 || sb.primary_key.len() != 1 || sa.has_ci_pk() || sb.has_ci_pk() || sb.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) { return Ok(None); }
     let (apk, bpk) = (&sa.columns[sa.column_index(&sa.primary_key[0]).unwrap()], &sb.columns[sb.column_index(&sb.primary_key[0]).unwrap()]);
@@ -996,6 +1688,100 @@ async fn try_pk_semijoin_count(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, sel:
     let Some(cnt) = ctx.scoped.try_count_memtable_sorted(&refs, scan_ts)? else { return Ok(None); };
     Ok(Some(QueryOut { out: ExecutionOutput { columns: vec![ColumnMeta { name: out_name, data_type: "ANY".into() }], rows: if limit_n == Some(0) { Vec::new() } else { vec![vec![Datum::Int64(cnt as i64)]] }, rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None }, collations: vec![Collation::Utf8mb4Bin] }))
     }
+async fn collect_select_inner_cols_map(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, isel: &Select, ctes: &CteMap) -> HashSet<String> {
+    let empty_ectes = HashMap::new();
+    collect_set_expr_cols(ctx, tx, &SetExpr::Select(Box::new(isel.clone())), ctes, &empty_ectes, 0).await
+}
+
+async fn try_plan_where_unnest_sync(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, conjunct: &Expr, outer_scope: &RowScope) -> Option<UnnestSpec> {
+    let ctes = CteMap::new();
+    // Pre-collect inner cols for the subquery if present
+    let inner_cols = match conjunct {
+        Expr::Exists { subquery, .. } | Expr::In { target: InTarget::Subquery(subquery), .. } => {
+            if let SetExpr::Select(isel) = &*subquery.body { collect_select_inner_cols_map(ctx, tx, isel, &ctes).await } else { HashSet::new() }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            if let Expr::Subquery(sq) = right.as_ref() && let SetExpr::Select(isel) = &*sq.body { collect_select_inner_cols_map(ctx, tx, isel, &ctes).await }
+            else if let Expr::Subquery(sq) = left.as_ref() && let SetExpr::Select(isel) = &*sq.body { collect_select_inner_cols_map(ctx, tx, isel, &ctes).await }
+            else { HashSet::new() }
+        }
+        _ => HashSet::new(),
+    };
+    try_plan_where_unnest(conjunct, outer_scope, &|_| inner_cols.clone())
+}
+
+async fn filter_rows_with_unnest(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    mut rows: Vec<Row>,
+    pe: &Expr,
+    scope: &RowScope,
+    ctes: &CteMap,
+) -> DbResult<Vec<Row>> {
+    if !expr_has_subquery(pe) {
+        let mut f = Vec::with_capacity(rows.len());
+        if let Some(fp) = CompiledPred::try_compile(pe, scope) {
+            for r in rows { ctx.check_timeout()?; if fp.eval(&r)? { f.push(r); } }
+        } else {
+            for r in rows { ctx.check_timeout()?; if eval_predicate(pe, &r, scope)? { f.push(r); } }
+        }
+        return Ok(f);
+    }
+    let mut conjuncts = Vec::new();
+    collect_top_and_conjuncts(pe, &mut conjuncts);
+    let mut remaining: Vec<&Expr> = Vec::new();
+    for c in conjuncts {
+        if expr_has_subquery(c) {
+            let inner_cols = match c {
+                Expr::Exists { subquery, .. } | Expr::In { target: InTarget::Subquery(subquery), .. } => {
+                    if let SetExpr::Select(isel) = &*subquery.body { collect_select_inner_cols_map(ctx, tx, isel, ctes).await } else { HashSet::new() }
+                }
+                Expr::BinaryOp { left, right, .. } => {
+                    if let Expr::Subquery(sq) = right.as_ref() && let SetExpr::Select(isel) = &*sq.body { collect_select_inner_cols_map(ctx, tx, isel, ctes).await }
+                    else if let Expr::Subquery(sq) = left.as_ref() && let SetExpr::Select(isel) = &*sq.body { collect_select_inner_cols_map(ctx, tx, isel, ctes).await }
+                    else { HashSet::new() }
+                }
+                _ => HashSet::new(),
+            };
+            if let Some(spec) = try_plan_where_unnest(c, scope, &|_| inner_cols.clone()) {
+                match spec {
+                    UnnestSpec::Exists { negated, corr_eqs, inner_query } => {
+                        let iq = execute_query_ro_with_ctes(ctx, tx, inner_query, ctes).await?;
+                        rows = apply_exists_unnest(rows, negated, &corr_eqs, iq.out.rows, &iq.collations);
+                    }
+                    UnnestSpec::InSubquery { negated, lhs_expr, corr_eqs, inner_query } => {
+                        let iq = execute_query_ro_with_ctes(ctx, tx, inner_query, ctes).await?;
+                        rows = apply_in_unnest(rows, scope, negated, &lhs_expr, &corr_eqs, iq.out.rows, &iq.collations)?;
+                    }
+                    UnnestSpec::ScalarAggCmp { lhs_expr, op, agg_kind, corr_eqs, inner_query, subquery_on_left } => {
+                        let iq = execute_query_ro_with_ctes(ctx, tx, inner_query, ctes).await?;
+                        rows = apply_scalar_agg_cmp_unnest(rows, scope, &lhs_expr, &op, agg_kind, subquery_on_left, &corr_eqs, iq.out.rows, &iq.collations)?;
+                    }
+                }
+                continue;
+            }
+        }
+        remaining.push(c);
+    }
+    for rem in remaining {
+        let mut f = Vec::with_capacity(rows.len());
+        if expr_has_subquery(rem) {
+            for r in rows {
+                ctx.check_timeout()?;
+                let mut rs = InSetScope::new();
+                let b = materialize_subqueries_impl(ctx, tx, rem.clone(), Some((&r, scope)), ctes, &mut rs).await?;
+                if eval_predicate(&b, &r, scope)? { f.push(r); }
+            }
+        } else if let Some(fp) = CompiledPred::try_compile(rem, scope) {
+            for r in rows { ctx.check_timeout()?; if fp.eval(&r)? { f.push(r); } }
+        } else {
+            for r in rows { ctx.check_timeout()?; if eval_predicate(rem, &r, scope)? { f.push(r); } }
+        }
+        rows = f;
+    }
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_select_query(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, sel: &mut Select, order_by: Option<&OrderBy>, lock_mode: Option<LockMode>, offset_n: usize, limit_n: Option<usize>, ctes: &CteMap) -> DbResult<QueryOut> {
     if lock_mode.is_none() && order_by.is_none() && offset_n == 0 && let Some(fast) = try_pk_semijoin_count(ctx, tx.as_deref(), sel, limit_n, ctes).await? { return Ok(fast); }
@@ -1016,10 +1802,8 @@ async fn execute_select_query(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction
     let (mut rows, mut scope, mut col_types, filter_applied, order_satisfied) = if sel.from.is_empty() { (vec![Vec::new()], RowScope::default(), Vec::new(), false, false) }
     else { execute_from_and_joins_ext(ctx, tx.as_deref_mut(), sel, order_by, lock_mode, early_limit, order_push_hint, ctes).await? };
     for pe in [(!filter_applied).then_some(sel.selection.as_ref()).flatten(), (!is_agg).then_some(sel.having.as_ref()).flatten()].into_iter().flatten() {
-        let mut f = Vec::with_capacity(rows.len()); if expr_has_subquery(pe) {
-            for r in rows { let mut rs = InSetScope::new(); let b = materialize_subqueries_impl(ctx, tx.as_deref(), pe.clone(), Some((&r, &scope)), ctes, &mut rs).await?; if eval_predicate(&b, &r, &scope)? { f.push(r); } }
-            } else if let Some(fp) = CompiledPred::try_compile(pe, &scope) { for r in rows { if fp.eval(&r)? { f.push(r); } } } else {
-            for r in rows { if eval_predicate(pe, &r, &scope)? { f.push(r); } } } rows = f; }
+        rows = filter_rows_with_unnest(ctx, tx.as_deref(), rows, pe, &scope, ctes).await?;
+    }
     if has_win && !is_agg { evaluate_windows(&mut sel.projection, &mut rows, &mut scope, &mut col_types)?; }
     let distinct = match &sel.distinct { None | Some(Distinct::All) => false, Some(Distinct::Distinct) => true, Some(o) => return Err(DbError::Unsupported(format!("SELECT {o:?} is not supported"))) };
     let (eff_order_exprs, explicit_aliases) = (if order_satisfied { None } else { order_exprs }, collect_explicit_alias_map(&sel.projection));
@@ -1153,8 +1937,10 @@ fn choose_inlj_plan(r_schema: &TableSchema, l_types: &[DataType], r_types: &[Dat
 async fn try_load_join_right_fast(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, rel: &TableFactor, kind: SimpleJoinKind, on_expr: Option<&Expr>, l_rows: &[Row], l_scope: &RowScope, l_types: &[DataType], r_pushed: Option<&Expr>, lock_mode: Option<LockMode>, proj_refs: Option<(bool, &[&Expr])>, ctes: &CteMap) -> DbResult<Option<(Vec<Row>, RowScope, Vec<DataType>)>> {
     if lock_mode.is_some() || !matches!(kind, SimpleJoinKind::Inner | SimpleJoinKind::Left) { return Ok(None); }
     let TableFactor::Table { name, alias, .. } = rel else { return Ok(None); };
+    if is_info_schema_name(ctx, name).is_some() { return Ok(None); }
     let (tn, alias_name) = (object_name_last(name), alias.as_ref().map(|a| ident_name(&a.name)));
     if ctes.contains_key(&tn.to_ascii_lowercase()) { return Ok(None); }
+    ctx.tenant.check_privilege(ctx.database, Some(&tn), Privilege::Select)?;
     let Some(r_schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await? else { return Ok(None); };
     let (r_scope, r_types) = (table_scope(&r_schema, alias_name.as_deref()), r_schema.columns.iter().map(|c| c.data_type.clone()).collect::<Vec<_>>());
     if l_rows.is_empty() { return Ok(Some((Vec::new(), r_scope, r_types))); }
@@ -1204,17 +1990,34 @@ async fn try_load_join_right_fast(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transac
 struct CboTableNode<'a> { factor: &'a TableFactor, table_name: String, schema: Arc<TableSchema>, scope: RowScope, types: Vec<DataType>, pushed_filter: Option<Expr>, est_rows: u64 }
 struct CboJoinStep { table_idx: usize, on_expr: Option<Expr> }
 struct CboInnerJoinPlan<'a> { nodes: Vec<CboTableNode<'a>>, driving_idx: usize, steps: Vec<CboJoinStep> }
-fn estimate_filtered_rows(ctx: &ExecCtx<'_>, schema: &TableSchema, filter: Option<&Expr>) -> u64 {
+fn is_pk_ordered_ap(ap: &AccessPath) -> bool {
+    matches!(ap, AccessPath::TableScan | AccessPath::PkRangeScan { .. } | AccessPath::PkPointGet { .. })
+}
+
+fn is_eq_cols_pk_prefix(schema: &TableSchema, cols: &[usize]) -> bool {
+    if schema.has_implicit_rowid || schema.primary_key.is_empty() || cols.is_empty() { return false; }
+    let pk_idx = schema.pk_col_indices();
+    cols.len() <= pk_idx.len() && cols.iter().zip(&pk_idx).all(|(a, b)| a == b)
+}
+
+async fn estimate_filtered_rows_cbo(ctx: &ExecCtx<'_>, schema: &TableSchema, filter: Option<&Expr>) -> u64 {
+    let stats = ctx.catalog.get_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id).await.ok().flatten();
     let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
-    let base = ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap()).max(1); match choose_access_path(schema, filter) {
-        AccessPath::PkPointGet { .. } => 1, AccessPath::PkMultiPointGet { pk_vals_list } => (pk_vals_list.len() as u64).max(1),
-        AccessPath::IndexScan { index, eq_prefix, .. } => { let cl = match &index.kind { IndexKind::BTree => index.columns.len(), _ => 1 };
-            if index.is_unique && eq_prefix.len() == cl && cl > 0 { 1 } else { (base / (1u64 << (4 * eq_prefix.len().min(4)))).max(2) } }
-        AccessPath::IndexMultiPointScan { prefix_list, .. } => (prefix_list.len() as u64).saturating_mul(2).max(1),
-        AccessPath::PkRangeScan { eq_prefix, .. } => (base / if eq_prefix.is_empty() { 4 } else { 1u64 << (4 * eq_prefix.len().min(4)) }).max(2),
-        AccessPath::InvertedIndexScan { preds, .. } => (base / (8 * preds.len().max(1) as u64)).max(2),
-        AccessPath::MultiValuedIndexScan { .. } => (base / 8).max(2),
-        AccessPath::TableScan => if filter.is_some() { (base / 3).max(2) } else { base }, } }
+    let approx = ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap()).max(1);
+    let base = stats.as_ref().map_or(approx, |s| s.row_count.max(1));
+    match filter {
+        Some(f) if !expr_has_subquery(f) => {
+            if let Some(ref st) = stats {
+                let sel = estimate_filter_selectivity(schema, Some(st), None, f);
+                ((base as f64) * sel).round().max(1.0) as u64
+            } else {
+                choose_access_path_cbo(schema, None, Some(f), None, base, |_| false).est_rows
+            }
+        }
+        _ => base,
+    }
+}
+
 fn classify_join_conjunct_tables(expr: &Expr, nodes: &[CboTableNode<'_>], alias_map: &HashMap<String, usize>) -> Option<u8> {
     let mut mask = 0u8; visit_expressions(expr, |sub| match sub { Expr::CompoundIdentifier(ids) => {
             if ids.len() != 2 { return ControlFlow::Break(()); }
@@ -1229,14 +2032,16 @@ async fn try_cbo_plan_inner_joins<'a>(ctx: &ExecCtx<'_>, tx: Option<&Transaction
     if pending.is_empty() || pending.len() > 6 || pending.iter().any(|(_, k, _)| *k != SimpleJoinKind::Inner) { return Ok(None); }
     let (mut nodes, mut alias_map) = (Vec::with_capacity(1 + pending.len()), HashMap::with_capacity(1 + pending.len()));
     for (idx, factor) in std::iter::once(first_rel).chain(pending.iter().map(|(r, _, _)| *r)).enumerate() {
-        let TableFactor::Table { name, alias, .. } = factor else { return Ok(None); }; let tn = object_name_last(name);
+        let TableFactor::Table { name, alias, .. } = factor else { return Ok(None); };
+        if is_info_schema_name(ctx, name).is_some() { return Ok(None); }
+        let tn = object_name_last(name);
         if cte_names_lower.contains(&tn.to_ascii_lowercase()) { return Ok(None); }
         let alias_str = alias.as_ref().map(|a| ident_name(&a.name));
         let eff_alias = alias_str.as_deref().unwrap_or(&tn).to_ascii_lowercase();
         if !unique_aliases.contains(&eff_alias) { return Ok(None); }
         let Some(schema) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &tn, tx, ctx.catalog_as_of()).await? else { return Ok(None); };
         let (scope, types, pushed_filter) = (table_scope(&schema, alias_str.as_deref()), schema.columns.iter().map(|c| c.data_type.clone()).collect(), extract_pushed_join_filter(factor, selection, unique_aliases));
-        let est_rows = estimate_filtered_rows(ctx, &schema, pushed_filter.as_ref()); alias_map.insert(eff_alias, idx);
+        let est_rows = estimate_filtered_rows_cbo(ctx, &schema, pushed_filter.as_ref()).await; alias_map.insert(eff_alias, idx);
         nodes.push(CboTableNode { factor, table_name: tn, schema, scope, types, pushed_filter, est_rows }); }
     let mut conjuncts = Vec::new(); for &(_, _, on_opt) in pending { if let Some(on_e) = on_opt {
             if expr_has_subquery(on_e) { return Ok(None); } let mut parts = Vec::new(); collect_top_and_conjuncts(on_e, &mut parts);
@@ -1277,7 +2082,7 @@ async fn eval_table_with_joins(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transactio
             }; let (lw, rw) = (types.len(), r_types.len());
             let mut cb = scope.bindings.clone(); cb.extend(r_scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
             let cs = RowScope { bindings: cb };
-            rows = execute_join_op(SimpleJoinKind::Inner, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, step.on_expr.as_ref())?;
+            rows = execute_join_op(ctx, SimpleJoinKind::Inner, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, step.on_expr.as_ref(), false, false)?;
             types.extend(r_types); scope = cs; }
             let (mut orig_bindings, mut orig_types, mut col_perm) = (Vec::with_capacity(types.len()), Vec::with_capacity(types.len()), Vec::with_capacity(types.len()));
             for (ti, n) in cbo.nodes.iter().enumerate() { let (base_out, reord_off) = (orig_types.len(), table_offsets[ti]);
@@ -1296,7 +2101,7 @@ async fn eval_table_with_joins(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transactio
             }; let (lw, rw) = (types.len(), r_types.len());
         let mut cb = scope.bindings.clone(); cb.extend(r_scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
         let cs = RowScope { bindings: cb };
-        rows = execute_join_op(kind, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, on_expr)?;
+        rows = execute_join_op(ctx, kind, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, on_expr, false, false)?;
         types.extend(r_types); scope = cs; } Ok((rows, scope, types, filter_applied && single, order_sat && single)) }
 #[allow(clippy::too_many_arguments)]
 async fn execute_from_and_joins_ext(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, sel: &Select, order_by: Option<&OrderBy>, lock_mode: Option<LockMode>, early_limit: Option<usize>, order_hint: Option<(&[OrderByExpr], Option<usize>)>, ctes: &CteMap) -> DbResult<(Vec<Row>, RowScope, Vec<DataType>, bool, bool)> {
@@ -1313,7 +2118,7 @@ async fn execute_from_and_joins_ext(ctx: &ExecCtx<'_>, mut tx: Option<&mut Trans
         let (lw, rw) = (types.len(), r_types.len());
         let mut cb = scope.bindings.clone(); cb.extend(r_scope.bindings.iter().cloned().map(|mut b| { b.index += lw; b }));
         let cs = RowScope { bindings: cb };
-        rows = execute_join_op(SimpleJoinKind::Inner, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, None)?;
+        rows = execute_join_op(ctx, SimpleJoinKind::Inner, rows, r_rows, lw, rw, &types, &r_types, &scope, &r_scope, &cs, None, false, false)?;
         types.extend(r_types); scope = cs; } Ok((rows, scope, types, filter_applied && single, order_sat && single)) }
 #[allow(clippy::too_many_arguments)]
 fn split_join_equi<'a>(expr: &'a Expr, ltypes: &[DataType], rtypes: &[DataType], ls: &RowScope, rs: &RowScope, cs: &RowScope, eqs: &mut Vec<(usize, usize, Collation)>, rest: &mut Vec<&'a Expr>) {
@@ -1325,34 +2130,229 @@ fn split_join_equi<'a>(expr: &'a Expr, ltypes: &[DataType], rtypes: &[DataType],
             let pair = try_resolve_col(left, ls).zip(try_resolve_col(right, rs)).or_else(|| try_resolve_col(right, ls).zip(try_resolve_col(left, rs)));
             if let Some((li, ri)) = pair && ltypes.get(li) != Some(&DataType::Json) && rtypes.get(ri) != Some(&DataType::Json) { eqs.push((li, ri, col)); } else { rest.push(expr); }
             } other => rest.push(other), } }
+fn cmp_norm_key_slices(a: &[Datum], b: &[Datum]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let o = x.cmp_total(y);
+        if o != Ordering::Equal { return o; }
+    }
+    a.len().cmp(&b.len())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn execute_join_op(kind: SimpleJoinKind, lrows: Vec<Row>, rrows: Vec<Row>, lw: usize, rw: usize, ltypes: &[DataType], rtypes: &[DataType], ls: &RowScope, rs: &RowScope, cs: &RowScope, on: Option<&Expr>) -> DbResult<Vec<Row>> {
+fn execute_merge_join(
+    ctx: &ExecCtx<'_>,
+    kind: SimpleJoinKind,
+    lrows: Vec<Row>,
+    rrows: Vec<Row>,
+    lw: usize,
+    rw: usize,
+    eqs: &[(usize, usize, Collation)],
+    rest: &[&Expr],
+    cs: &RowScope,
+    left_sorted: bool,
+    right_sorted: bool,
+) -> DbResult<Vec<Row>> {
+    let build_key = |row: &Row, is_left: bool| -> Option<Vec<Datum>> {
+        let mut k = Vec::with_capacity(eqs.len());
+        for &(li, ri, col) in eqs {
+            let v = &row[if is_left { li } else { ri }];
+            if v.is_null() { return None; }
+            k.push(normalize_datum_for_collation(v, col));
+        }
+        Some(k)
+    };
+    let check_rest = |c: &Row| -> DbResult<bool> {
+        for r in rest { if !eval_predicate(r, c, cs)? { return Ok(false); } }
+        Ok(true)
+    };
+
+    let mut l_valid: Vec<(Vec<Datum>, usize)> = Vec::with_capacity(lrows.len());
+    let mut l_nulls: Vec<usize> = Vec::new();
+    for (i, lr) in lrows.iter().enumerate() {
+        if i & 255 == 0 { ctx.check_timeout()?; }
+        match build_key(lr, true) { Some(k) => l_valid.push((k, i)), None => l_nulls.push(i) }
+    }
+    let mut r_valid: Vec<(Vec<Datum>, usize)> = Vec::with_capacity(rrows.len());
+    let mut r_nulls: Vec<usize> = Vec::new();
+    for (i, rr) in rrows.iter().enumerate() {
+        if i & 255 == 0 { ctx.check_timeout()?; }
+        match build_key(rr, false) { Some(k) => r_valid.push((k, i)), None => r_nulls.push(i) }
+    }
+    ctx.charge_mem(((l_valid.len() + r_valid.len()) as u64) * 48)?;
+
+    if !left_sorted || !l_valid.is_sorted_by(|a, b| cmp_norm_key_slices(&a.0, &b.0) != Ordering::Greater) {
+        l_valid.sort_by(|a, b| cmp_norm_key_slices(&a.0, &b.0));
+    }
+    if !right_sorted || !r_valid.is_sorted_by(|a, b| cmp_norm_key_slices(&a.0, &b.0) != Ordering::Greater) {
+        r_valid.sort_by(|a, b| cmp_norm_key_slices(&a.0, &b.0));
+    }
+
+    let mut out = Vec::new();
+    let (mut li, mut ri) = (0usize, 0usize);
+    let mut steps = 0usize;
+    while li < l_valid.len() && ri < r_valid.len() {
+        steps += 1;
+        if steps & 255 == 0 { ctx.check_timeout()?; }
+        match cmp_norm_key_slices(&l_valid[li].0, &r_valid[ri].0) {
+            Ordering::Less => {
+                if kind == SimpleJoinKind::Left {
+                    let mut c = Vec::with_capacity(lw + rw);
+                    c.extend_from_slice(&lrows[l_valid[li].1]);
+                    c.resize(lw + rw, Datum::Null);
+                    ctx.charge_mem(approx_row_bytes(&c))?;
+                    out.push(c);
+                }
+                li += 1;
+            }
+            Ordering::Greater => {
+                if kind == SimpleJoinKind::Right {
+                    let mut c = vec![Datum::Null; lw];
+                    c.extend_from_slice(&rrows[r_valid[ri].1]);
+                    ctx.charge_mem(approx_row_bytes(&c))?;
+                    out.push(c);
+                }
+                ri += 1;
+            }
+            Ordering::Equal => {
+                let mut l_end = li + 1;
+                while l_end < l_valid.len() && cmp_norm_key_slices(&l_valid[l_end].0, &l_valid[li].0) == Ordering::Equal { l_end += 1; }
+                let mut r_end = ri + 1;
+                while r_end < r_valid.len() && cmp_norm_key_slices(&r_valid[r_end].0, &r_valid[ri].0) == Ordering::Equal { r_end += 1; }
+
+                let mut r_matched = if kind == SimpleJoinKind::Right { vec![false; r_end - ri] } else { Vec::new() };
+                for l_pos in li..l_end {
+                    let lr = &lrows[l_valid[l_pos].1];
+                    let mut lm = false;
+                    for r_pos in ri..r_end {
+                        let rr = &rrows[r_valid[r_pos].1];
+                        let mut c = Vec::with_capacity(lw + rw);
+                        c.extend_from_slice(lr);
+                        c.extend_from_slice(rr);
+                        if check_rest(&c)? {
+                            ctx.charge_mem(approx_row_bytes(&c))?;
+                            out.push(c);
+                            lm = true;
+                            if kind == SimpleJoinKind::Right { r_matched[r_pos - ri] = true; }
+                        }
+                    }
+                    if !lm && kind == SimpleJoinKind::Left {
+                        let mut c = Vec::with_capacity(lw + rw);
+                        c.extend_from_slice(lr);
+                        c.resize(lw + rw, Datum::Null);
+                        ctx.charge_mem(approx_row_bytes(&c))?;
+                        out.push(c);
+                    }
+                }
+                if kind == SimpleJoinKind::Right {
+                    for (off, &m) in r_matched.iter().enumerate() {
+                        if !m {
+                            let mut c = vec![Datum::Null; lw];
+                            c.extend_from_slice(&rrows[r_valid[ri + off].1]);
+                            ctx.charge_mem(approx_row_bytes(&c))?;
+                            out.push(c);
+                        }
+                    }
+                }
+                li = l_end;
+                ri = r_end;
+            }
+        }
+    }
+    if kind == SimpleJoinKind::Left {
+        for &(_, idx) in &l_valid[li..] {
+            let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(&lrows[idx]); c.resize(lw + rw, Datum::Null);
+            ctx.charge_mem(approx_row_bytes(&c))?; out.push(c);
+        }
+        for idx in l_nulls {
+            let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(&lrows[idx]); c.resize(lw + rw, Datum::Null);
+            ctx.charge_mem(approx_row_bytes(&c))?; out.push(c);
+        }
+    } else if kind == SimpleJoinKind::Right {
+        for &(_, idx) in &r_valid[ri..] {
+            let mut c = vec![Datum::Null; lw]; c.extend_from_slice(&rrows[idx]);
+            ctx.charge_mem(approx_row_bytes(&c))?; out.push(c);
+        }
+        for idx in r_nulls {
+            let mut c = vec![Datum::Null; lw]; c.extend_from_slice(&rrows[idx]);
+            ctx.charge_mem(approx_row_bytes(&c))?; out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn rows_are_join_key_sorted(rows: &[Row], eqs: &[(usize, usize, Collation)], is_left: bool) -> bool {
+    if rows.len() < 2 { return true; }
+    let mut prev: Option<Vec<Datum>> = None;
+    for r in rows {
+        let mut cur = Vec::with_capacity(eqs.len());
+        let mut has_null = false;
+        for &(li, ri, col) in eqs {
+            let v = &r[if is_left { li } else { ri }];
+            if v.is_null() { has_null = true; break; }
+            cur.push(normalize_datum_for_collation(v, col));
+        }
+        if has_null { continue; }
+        if let Some(ref p) = prev && cmp_norm_key_slices(p, &cur) == Ordering::Greater {
+            return false;
+        }
+        prev = Some(cur);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_join_op(ctx: &ExecCtx<'_>, kind: SimpleJoinKind, lrows: Vec<Row>, rrows: Vec<Row>, lw: usize, rw: usize, ltypes: &[DataType], rtypes: &[DataType], ls: &RowScope, rs: &RowScope, cs: &RowScope, on: Option<&Expr>, left_sorted: bool, right_sorted: bool) -> DbResult<Vec<Row>> {
     if let Some(on_e) = on { let (mut eqs, mut rest) = (Vec::new(), Vec::new());
         split_join_equi(on_e, ltypes, rtypes, ls, rs, cs, &mut eqs, &mut rest); if !eqs.is_empty() {
+            let l_sorted = left_sorted || (lrows.len() >= 16 && rows_are_join_key_sorted(&lrows, &eqs, true));
+            let r_sorted = right_sorted || (rrows.len() >= 16 && rows_are_join_key_sorted(&rrows, &eqs, false));
+            let max_hash_rows = (ctx.tenant.quota.max_query_memory_bytes / 128).max(64);
+            let phys = choose_physical_join(true, false, false, kind == SimpleJoinKind::Inner, lrows.len() as u64, rrows.len() as u64, l_sorted, r_sorted, false, max_hash_rows);
+            if let PhysicalJoinKind::MergeJoin { left_sorted: ls_flag, right_sorted: rs_flag } = phys {
+                return execute_merge_join(ctx, kind, lrows, rrows, lw, rw, &eqs, &rest, cs, ls_flag, rs_flag);
+            }
             let build_key = |row: &Row, is_left: bool| -> Option<Vec<Datum>> { let mut k = Vec::with_capacity(eqs.len());
             for &(li, ri, col) in &eqs { let v = &row[if is_left { li } else { ri }]; if v.is_null() { return None; } k.push(normalize_datum_for_collation(v, col)); }
             Some(k) };
             let check_rest = |c: &Row| -> DbResult<bool> { for r in &rest { if !eval_predicate(r, c, cs)? { return Ok(false); } } Ok(true) };
             if kind == SimpleJoinKind::Inner && lrows.len() < rrows.len() {
             let mut ht: HashMap<Vec<Datum>, Vec<&Row>> = HashMap::with_capacity(lrows.len());
-            for lr in &lrows { if let Some(k) = build_key(lr, true) { ht.entry(k).or_default().push(lr); } } let mut out = Vec::new();
-            for rr in &rrows { if let Some(k) = build_key(rr, false) && let Some(ms) = ht.get(&k) { for lr in ms { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.extend_from_slice(rr); if check_rest(&c)? { out.push(c); } } } }
-            return Ok(out); } let mut ht: HashMap<Vec<Datum>, Vec<usize>> = HashMap::with_capacity(rrows.len());
-            for (ridx, rr) in rrows.iter().enumerate() { if let Some(k) = build_key(rr, false) { ht.entry(k).or_default().push(ridx); } }
-            let (mut rmatched, mut out) = (if kind == SimpleJoinKind::Right { vec![false; rrows.len()] } else { Vec::new() }, Vec::new());
-            for lr in &lrows { let mut lm = false; if let Some(k) = build_key(lr, true) && let Some(ms) = ht.get(&k) { for &ridx in ms {
-            let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.extend_from_slice(&rrows[ridx]);
-            if check_rest(&c)? { out.push(c); lm = true; if kind == SimpleJoinKind::Right { rmatched[ridx] = true; } } } }
-            if !lm && kind == SimpleJoinKind::Left { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.resize(lw + rw, Datum::Null); out.push(c); }
+            for (idx, lr) in lrows.iter().enumerate() {
+                if idx & 255 == 0 { ctx.check_timeout()?; }
+                if let Some(k) = build_key(lr, true) { ctx.charge_mem(64)?; ht.entry(k).or_default().push(lr); }
             }
-            if kind == SimpleJoinKind::Right { for (ridx, rr) in rrows.iter().enumerate() { if !rmatched[ridx] { let mut c = vec![Datum::Null; lw]; c.extend_from_slice(rr); out.push(c); } } }
-            return Ok(out); } } let (mut out, mut rmatched) = (Vec::new(), vec![false; rrows.len()]); for lr in &lrows { let mut lm = false;
+            let mut out = Vec::new();
+            for (idx, rr) in rrows.iter().enumerate() {
+                if idx & 255 == 0 { ctx.check_timeout()?; }
+                if let Some(k) = build_key(rr, false) && let Some(ms) = ht.get(&k) { for lr in ms { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.extend_from_slice(rr); if check_rest(&c)? { ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); } } }
+            }
+            return Ok(out); }
+            let mut ht: HashMap<Vec<Datum>, Vec<usize>> = HashMap::with_capacity(rrows.len());
+            for (ridx, rr) in rrows.iter().enumerate() {
+                if ridx & 255 == 0 { ctx.check_timeout()?; }
+                if let Some(k) = build_key(rr, false) { ctx.charge_mem(64)?; ht.entry(k).or_default().push(ridx); }
+            }
+            let (mut rmatched, mut out) = (if kind == SimpleJoinKind::Right { vec![false; rrows.len()] } else { Vec::new() }, Vec::new());
+            for (lidx, lr) in lrows.iter().enumerate() {
+                if lidx & 255 == 0 { ctx.check_timeout()?; }
+                let mut lm = false; if let Some(k) = build_key(lr, true) && let Some(ms) = ht.get(&k) { for &ridx in ms {
+                let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.extend_from_slice(&rrows[ridx]);
+                if check_rest(&c)? { ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); lm = true; if kind == SimpleJoinKind::Right { rmatched[ridx] = true; } } } }
+                if !lm && kind == SimpleJoinKind::Left { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.resize(lw + rw, Datum::Null); ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); }
+            }
+            if kind == SimpleJoinKind::Right { for (ridx, rr) in rrows.iter().enumerate() { if !rmatched[ridx] { let mut c = vec![Datum::Null; lw]; c.extend_from_slice(rr); ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); } } }
+            return Ok(out); } }
+    let (mut out, mut rmatched) = (Vec::new(), vec![false; rrows.len()]);
+    for (lidx, lr) in lrows.iter().enumerate() {
+        if lidx & 63 == 0 { ctx.check_timeout()?; }
+        let mut lm = false;
         for (ri, rr) in rrows.iter().enumerate() {
+            if ri & 255 == 0 { ctx.check_timeout()?; }
             let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.extend_from_slice(rr);
-            if on.map_or(Ok(true), |e| eval_predicate(e, &c, cs))? { out.push(c); lm = true; rmatched[ri] = true; } }
-        if !lm && kind == SimpleJoinKind::Left { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.resize(lw + rw, Datum::Null); out.push(c); }
+            if on.map_or(Ok(true), |e| eval_predicate(e, &c, cs))? { ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); lm = true; rmatched[ri] = true; } }
+        if !lm && kind == SimpleJoinKind::Left { let mut c = Vec::with_capacity(lw + rw); c.extend_from_slice(lr); c.resize(lw + rw, Datum::Null); ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); }
         }
-    if kind == SimpleJoinKind::Right { for (ri, rr) in rrows.iter().enumerate() { if !rmatched[ri] { let mut c = vec![Datum::Null; lw]; c.extend_from_slice(rr); out.push(c); } } }
+    if kind == SimpleJoinKind::Right { for (ri, rr) in rrows.iter().enumerate() { if !rmatched[ri] { let mut c = vec![Datum::Null; lw]; c.extend_from_slice(rr); ctx.charge_mem(approx_row_bytes(&c))?; out.push(c); } } }
     Ok(out) }
 fn try_resolve_col(e: &Expr, s: &RowScope) -> Option<usize> {
     match e { Expr::Identifier(id) => s.resolve(None, &id.value).ok(), Expr::CompoundIdentifier(ids) if ids.len() >= 2 => s.resolve(Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value).ok(), _ => None }
@@ -1390,7 +2390,7 @@ fn extract_uniform_order_cols(schema: &TableSchema, scope: &RowScope, order_expr
         if (!matches!(o.options.sort, Some(OrderBySort::Desc))) != asc { return None; }
         if let Expr::Identifier(id) = &o.expr && shadowed.contains(&id.value.to_ascii_lowercase()) { return None; }
         let ci = try_resolve_col(&o.expr, scope)?; let col = schema.columns.get(ci)?;
-        if explicit_collation_conflicts(&o.expr, col.collation) || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc) { return None; }
+        if matches!(col.data_type, DataType::Json) || explicit_collation_conflicts(&o.expr, col.collation) || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc) { return None; }
         cols.push(ci); } Some((cols, !asc)) }
 fn access_path_satisfies_order(schema: &TableSchema, ap: &AccessPath, order_cols: &[usize]) -> bool {
     let (key_cols, eq_len): (Vec<usize>, usize) = match ap { AccessPath::PkPointGet { .. } => return true,
@@ -1403,8 +2403,8 @@ fn access_path_satisfies_order(schema: &TableSchema, ap: &AccessPath, order_cols
             (kc, eq_prefix.len()) } _ => return false, }; let pinned_end = eq_len.min(key_cols.len());
     let (pinned, mut cursor) = (&key_cols[..pinned_end], pinned_end); for &oc in order_cols { if pinned.contains(&oc) { continue; }
         if key_cols.get(cursor) == Some(&oc) { cursor += 1; } else { return false; } } true }
-fn choose_ordered_access_path(schema: &TableSchema, eff_rel: Option<&str>, scope: &RowScope, filter: Option<&Expr>, order_exprs: Option<&[OrderByExpr]>, shadowed: &HashSet<String>, has_limit: bool) -> (AccessPath, bool, bool) {
-    let base_ap = choose_access_path_for(schema, eff_rel, filter); let Some(oe) = order_exprs else { return (base_ap, false, false); };
+fn choose_ordered_access_path_with_base(schema: &TableSchema, scope: &RowScope, base_ap: AccessPath, order_exprs: Option<&[OrderByExpr]>, shadowed: &HashSet<String>, has_limit: bool) -> (AccessPath, bool, bool) {
+    let Some(oe) = order_exprs else { return (base_ap, false, false); };
     let Some((order_cols, reverse)) = extract_uniform_order_cols(schema, scope, oe, shadowed) else { return (base_ap, false, false); };
     if access_path_satisfies_order(schema, &base_ap, &order_cols) { return (base_ap, reverse, true); }
     if has_limit && matches!(base_ap, AccessPath::TableScan) {
@@ -1415,21 +2415,29 @@ fn choose_ordered_access_path(schema: &TableSchema, eff_rel: Option<&str>, scope
 #[allow(clippy::too_many_arguments)]
 async fn load_table_factor_ext(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, factor: &TableFactor, filter: Option<&Expr>, lock_mode: Option<LockMode>, pruning: Option<(bool, &[&Expr])>, early_limit: Option<usize>, order_hint: Option<OrderPushHint<'_>>, ctes: &CteMap) -> DbResult<(Vec<Row>, RowScope, Vec<DataType>, bool, bool)> {
     match factor { TableFactor::Table { name, alias, .. } => {
-            let (tn, alias_name) = (object_name_last(name), alias.as_ref().map(|a| ident_name(&a.name)));
+            let alias_name = alias.as_ref().map(|a| ident_name(&a.name));
+            if let Some(info_tbl) = is_info_schema_name(ctx, name) {
+                let (rows, scope, types) = load_information_schema_table(ctx, tx.as_deref(), &info_tbl, alias_name.as_deref()).await?;
+                return Ok((rows, scope, types, false, false));
+            }
+            let tn = object_name_last(name);
             if let Some((cols, col_collations, cte_rows)) = ctes.get(&tn.to_ascii_lowercase()) {
             let pairs: Vec<_> = cols.iter().zip(col_collations).map(|(c, &col)| (c.name.clone(), col)).collect();
             return Ok((cte_rows.clone(), RowScope::from_names_with_collations(Some(alias_name.unwrap_or(tn)), &pairs), vec![DataType::Text; pairs.len()], false, false));
             }
             if let Some(s) = ctx.catalog.get_table_arc_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await? {
+            ctx.tenant.check_privilege(ctx.database, Some(&s.name), Privilege::Select)?;
             let (eff_rel, scope, types) = (alias_name.as_deref().unwrap_or(&s.name), table_scope(&s, alias_name.as_deref()), s.columns.iter().map(|c| c.data_type.clone()).collect());
             let (needed, filter_applied) = (pruning.and_then(|(st, ex)| collect_referenced_col_ids(&s, ex, st)), filter.is_some_and(|f| !expr_has_subquery(f)));
+            let cbo_ap = cbo_access_path_for_table(ctx, &s, Some(eff_rel), filter, needed.as_ref()).await.path;
             let (ap, rev, order_sat, eff_limit) = if let Some((oe, lim_cap, ref shadow)) = order_hint && (filter.is_none() || filter_applied) {
-            let (ca, r, sat) = choose_ordered_access_path(&s, Some(eff_rel), &scope, filter, Some(oe), shadow, lim_cap.is_some());
+            let (ca, r, sat) = choose_ordered_access_path_with_base(&s, &scope, cbo_ap, Some(oe), shadow, lim_cap.is_some());
             (ca, r, sat, if sat { lim_cap } else { early_limit })
-            } else { (choose_access_path_for(&s, Some(eff_rel), filter), false, false, early_limit) };
+            } else { (cbo_ap, false, false, early_limit) };
             let rows = scan_rows_by_access_path_ordered(ctx, tx, &s, &ap, lock_mode, needed.as_ref(), &scope, filter, eff_limit, rev).await?;
             return Ok((rows, scope, types, filter_applied, order_sat)); }
             if let Some(view) = ctx.catalog.get_view_at(ctx.tenant.tenant_id, ctx.database, &tn, tx.as_deref(), ctx.catalog_as_of()).await? {
+            ctx.tenant.check_privilege(ctx.database, Some(&view.name), Privilege::Select)?;
             if ctx.view_depth >= MAX_VIEW_DEPTH { return Err(DbError::SemanticError(format!("view recursion depth limit ({MAX_VIEW_DEPTH}) exceeded on '{tn}'"))); }
             let Some(Statement::Query(vq)) = parse_mysql_sql(&view.query_sql)?.statements.into_iter().next() else { return Err(DbError::Corruption(format!("view '{tn}' has invalid SQL"))); };
             let mut child_ctx = *ctx; child_ctx.view_depth += 1;
@@ -1463,7 +2471,13 @@ async fn scan_rows_by_access_path_ordered(ctx: &ExecCtx<'_>, mut tx: Option<&mut
     let eval_we = filter.filter(|f| !expr_has_subquery(f)); let fast_pred = eval_we.and_then(|we| CompiledPred::try_compile(we, scope));
     let mask: Option<Vec<bool>> = needed.map(|ids| schema.columns.iter().map(|c| ids.contains(&c.col_id)).collect());
     let eval_filter = |r: &Row| match (&fast_pred, eval_we) { (Some(fp), _) => fp.eval(r), (None, Some(we)) => eval_predicate(we, r, scope), (None, None) => Ok(true) };
-    let push_if = |rows: &mut Vec<Row>, r: Row| -> DbResult<bool> { if !eval_filter(&r)? { return Ok(false); } rows.push(r); Ok(early_limit.is_some_and(|l| rows.len() >= l)) };
+    let push_if = |rows: &mut Vec<Row>, r: Row| -> DbResult<bool> {
+        if rows.len() & 63 == 0 { ctx.check_timeout()?; }
+        if !eval_filter(&r)? { return Ok(false); }
+        ctx.charge_mem(approx_row_bytes(&r))?;
+        rows.push(r);
+        Ok(early_limit.is_some_and(|l| rows.len() >= l))
+    };
     match ap { AccessPath::PkMultiPointGet { pk_vals_list } if !cur_read => {
             let (mut rows, mut scanned) = (Vec::with_capacity(early_limit.unwrap_or(pk_vals_list.len()).min(pk_vals_list.len())), 0usize);
             for pk_vals in pk_vals_list { scanned += 1;
@@ -1497,10 +2511,11 @@ async fn scan_rows_by_access_path_ordered(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let (mut fast_rows, mut scanned, mut hit_blob) = (Vec::with_capacity(early_limit.unwrap_or(64).min(1024)), 0usize, false);
             let (mut s_row, mut s_blobs) = (Vec::with_capacity(row_cap), Vec::<(usize, BlobRef)>::new());
             if let Some(res) = ctx.scoped.try_visit_memtable_puts(&s, &e, scan_ts, &mut |_uk, v| { scanned += 1;
+            if scanned & 63 == 0 { ctx.check_timeout()?; }
             if scanned > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
             decode_row_into(v, col_len, mask.as_deref(), &mut s_row, &mut s_blobs)?;
             if !s_blobs.is_empty() && s_blobs.iter().any(|&(idx, _)| mask.as_deref().is_none_or(|m| m.get(idx).copied().unwrap_or(false))) { hit_blob = true; return Ok(false); }
-            if eval_filter(&s_row)? { fast_rows.push(std::mem::replace(&mut s_row, Vec::with_capacity(row_cap)));
+            if eval_filter(&s_row)? { let out_r = std::mem::replace(&mut s_row, Vec::with_capacity(row_cap)); ctx.charge_mem(approx_row_bytes(&out_r))?; fast_rows.push(out_r);
             if early_limit.is_some_and(|l| fast_rows.len() >= l) { return Ok(false); } } Ok(true) }) { res?;
             if !hit_blob { return Ok(fast_rows); } } }
             if !cur_read && let Some(want) = early_limit {
@@ -1631,7 +2646,8 @@ async fn execute_projection_owned(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, i
     execute_projection_unified(ctx, tx, items, &rows, scope, col_types, ctes, outer_aliases).await }
 #[allow(clippy::too_many_arguments)]
 async fn execute_projection_unified(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, items: &[SelectItem], rows: &[Row], scope: &RowScope, col_types: &[DataType], ctes: &CteMap, outer_aliases: &HashSet<String>) -> DbResult<(Vec<ColumnMeta>, Vec<Row>, RowScope)> {
-    enum ProjSpec { DirectCol(usize), Expr(Box<Expr>) } let (mut cols, mut specs, mut ob) = (Vec::new(), Vec::new(), Vec::new());
+    enum ProjSpec { DirectCol(usize), Expr(Box<Expr>), UnnestedScalar { corr_eqs: Vec<crate::unnest::CorrEq>, inner_collations: Vec<Collation>, map: HashMap<Vec<Datum>, Datum>, empty_val: Datum } }
+    let (mut cols, mut specs, mut ob) = (Vec::new(), Vec::new(), Vec::new());
     let push_b = |b: &ColumnBinding, cols: &mut Vec<ColumnMeta>, sp: &mut Vec<ProjSpec>, ob: &mut Vec<ColumnBinding>| {
         ob.push(ColumnBinding { table_alias: b.table_alias.clone(), col_name: b.col_name.clone(), index: cols.len(), collation: b.collation });
         cols.push(ColumnMeta { name: b.col_name.clone(), data_type: col_types.get(b.index).map_or_else(|| "VARCHAR".into(), ToString::to_string) });
@@ -1656,12 +2672,32 @@ async fn execute_projection_unified(ctx: &ExecCtx<'_>, tx: Option<&Transaction>,
             _ => return Err(DbError::Unsupported("projection item".into())), } }
     let (mut proj_in_sets, mut has_corr) = (InSetScope::new(), false); for sp in &mut specs {
         if let ProjSpec::Expr(e) = sp && expr_has_subquery(e) {
-            if expr_has_correlated_subquery(ctx, tx, e, outer_aliases, ctes).await { has_corr = true; }
-            else { **e = materialize_subqueries_impl(ctx, tx, (**e).clone(), None, ctes, &mut proj_in_sets).await?; } } }
+            if expr_has_correlated_subquery(ctx, tx, e, outer_aliases, ctes).await {
+                if let Expr::Subquery(sq) = e.as_ref() && let SetExpr::Select(isel) = &*sq.body {
+                    let inner_cols = collect_select_inner_cols_map(ctx, tx, isel, ctes).await;
+                    if let Some(plan) = try_plan_scalar_proj_unnest(e, scope, &inner_cols) {
+                        let iq = execute_query_ro_with_ctes(ctx, tx, plan.inner_query, ctes).await?;
+                        let map = build_scalar_agg_map(plan.agg_kind, &plan.corr_eqs, iq.out.rows, &iq.collations);
+                        let empty_val = if matches!(plan.agg_kind, crate::unnest::ScalarAggKind::CountStar | crate::unnest::ScalarAggKind::CountExpr) { Datum::Int64(0) } else { Datum::Null };
+                        *sp = ProjSpec::UnnestedScalar { corr_eqs: plan.corr_eqs, inner_collations: iq.collations, map, empty_val };
+                        continue;
+                    }
+                }
+                has_corr = true;
+            } else { **e = materialize_subqueries_impl(ctx, tx, (**e).clone(), None, ctes, &mut proj_in_sets).await?; } } }
     let out_rows = if !has_corr {
-        rows.iter().map(|r| specs.iter().map(|sp| match sp { ProjSpec::DirectCol(idx) => Ok(r.get(*idx).cloned().unwrap_or(Datum::Null)), ProjSpec::Expr(e) => eval_expr(e, r, scope) }).collect::<DbResult<_>>()).collect::<DbResult<_>>()?
-        } else { let mut out = Vec::with_capacity(rows.len()); for r in rows { let mut out_r = Vec::with_capacity(specs.len());
+        rows.iter().map(|r| specs.iter().map(|sp| match sp {
+            ProjSpec::DirectCol(idx) => Ok(r.get(*idx).cloned().unwrap_or(Datum::Null)),
+            ProjSpec::Expr(e) => eval_expr(e, r, scope),
+            ProjSpec::UnnestedScalar { corr_eqs, inner_collations, map, empty_val } => {
+                Ok(build_outer_corr_key(r, corr_eqs, inner_collations).and_then(|k| map.get(&k).cloned()).unwrap_or_else(|| empty_val.clone()))
+            }
+        }).collect::<DbResult<_>>()).collect::<DbResult<_>>()?
+        } else { let mut out = Vec::with_capacity(rows.len()); for r in rows { ctx.check_timeout()?; let mut out_r = Vec::with_capacity(specs.len());
             for sp in &specs { match sp { ProjSpec::DirectCol(idx) => out_r.push(r.get(*idx).cloned().unwrap_or(Datum::Null)),
+            ProjSpec::UnnestedScalar { corr_eqs, inner_collations, map, empty_val } => {
+                out_r.push(build_outer_corr_key(r, corr_eqs, inner_collations).and_then(|k| map.get(&k).cloned()).unwrap_or_else(|| empty_val.clone()));
+            }
             ProjSpec::Expr(e) => { let mut rs = InSetScope::new();
             let eff = if expr_has_subquery(e) { materialize_subqueries_impl(ctx, tx, (**e).clone(), Some((r, scope)), ctes, &mut rs).await? } else { (**e).clone() };
             out_r.push(eval_expr(&eff, r, scope)?); } } } out.push(out_r); } out }; Ok((cols, out_rows, RowScope { bindings: ob })) }
@@ -1672,8 +2708,10 @@ fn has_aggregate_in_projection(items: &[SelectItem]) -> bool {
 fn expr_contains_agg(expr: &Expr) -> bool { match expr { Expr::Subquery(_) | Expr::Exists { .. } => false,
         Expr::In { expr: inner, target, .. } => expr_contains_agg(inner) || matches!(target, InTarget::List(l) if l.iter().any(expr_contains_agg)),
         Expr::Function(f) => (f.over.is_none() && is_agg_fn_name(&object_name_last(&f.name).to_ascii_uppercase())) || fn_arg_exprs(&f.args).into_iter().any(expr_contains_agg),
-        Expr::BinaryOp { left, right, .. } => expr_contains_agg(left) || expr_contains_agg(right),
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) => expr_contains_agg(i),
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_contains_agg(left) || expr_contains_agg(right),
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => expr_contains_agg(i) || substring_from.as_deref().is_some_and(expr_contains_agg) || substring_for.as_deref().is_some_and(expr_contains_agg),
+        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_contains_agg(i),
+        Expr::Trim { expr: i, trim_what, .. } => expr_contains_agg(i) || trim_what.as_deref().is_some_and(expr_contains_agg),
         Expr::Between { expr: t, low, high, .. } => expr_contains_agg(t) || expr_contains_agg(low) || expr_contains_agg(high),
         Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(expr_contains_agg) || conditions.iter().any(|c| expr_contains_agg(&c.condition) || expr_contains_agg(&c.result)) || else_result.as_deref().is_some_and(expr_contains_agg),
         _ => false, } }
@@ -1694,9 +2732,10 @@ async fn execute_group_and_aggregate(ctx: &ExecCtx<'_>, tx: Option<&Transaction>
             SelectItem::UnnamedExpr(pe) | SelectItem::ExprWithAlias { expr: pe, .. } | SelectItem::ExprWithAliases { expr: pe, .. } => Ok(pe.clone()),
             _ => Err(DbError::SemanticError(format!("cannot reference wildcard at GROUP BY position {pos}"))), } } else { Ok(e.clone()) }
             }).collect::<DbResult<_>>()?; let gcols: Vec<Collation> = resolved_ge.iter().map(|e| expr_collation(e, scope)).collect();
-        for r in rows {
+        for (ridx, r) in rows.iter().enumerate() {
+            if ridx & 255 == 0 { ctx.check_timeout()?; }
             let k = resolved_ge.iter().zip(&gcols).map(|(e, &c)| Ok(normalize_datum_for_collation(&eval_expr(e, r, scope)?, c))).collect::<DbResult<Vec<_>>>()?;
-            if !groups.contains_key(&k) { order.push(k.clone()); } groups.entry(k).or_default().push(r); } }
+            if !groups.contains_key(&k) { ctx.charge_mem(96)?; order.push(k.clone()); } groups.entry(k).or_default().push(r); } }
     let (mut cols, mut pexprs, mut ob) = (Vec::new(), Vec::new(), Vec::new()); for item in &sel.projection { let (e, n) = match item {
             SelectItem::UnnamedExpr(e) => (e.clone(), infer_expr_name(e)),
             SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), ident_name(alias)),
@@ -1728,8 +2767,15 @@ fn replace_agg_leaves_no_subquery(expr: &mut Expr, grp: &[&Row], scope: &RowScop
             if let FunctionArguments::List(ref mut list) = f.args {
             for a in &mut list.args { if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a { replace_agg_leaves_no_subquery(e, grp, scope)?; } }
             } Ok(()) }
-        Expr::BinaryOp { left, right, .. } => { replace_agg_leaves_no_subquery(left, grp, scope)?; replace_agg_leaves_no_subquery(right, grp, scope) }
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) => replace_agg_leaves_no_subquery(i, grp, scope),
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { replace_agg_leaves_no_subquery(left, grp, scope)?; replace_agg_leaves_no_subquery(right, grp, scope) }
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => {
+            replace_agg_leaves_no_subquery(i, grp, scope)?;
+            if let Some(f) = substring_from { replace_agg_leaves_no_subquery(f, grp, scope)?; }
+            if let Some(l) = substring_for { replace_agg_leaves_no_subquery(l, grp, scope)?; }
+            Ok(())
+        }
+        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => replace_agg_leaves_no_subquery(i, grp, scope),
+        Expr::Trim { expr: i, trim_what, .. } => { replace_agg_leaves_no_subquery(i, grp, scope)?; if let Some(w) = trim_what { replace_agg_leaves_no_subquery(w, grp, scope)?; } Ok(()) }
         Expr::Between { expr: t, low, high, .. } => { replace_agg_leaves_no_subquery(t, grp, scope)?; replace_agg_leaves_no_subquery(low, grp, scope)?; replace_agg_leaves_no_subquery(high, grp, scope) }
         Expr::Case { operand, conditions, else_result, .. } => {
             if let Some(o) = operand { replace_agg_leaves_no_subquery(o, grp, scope)?; }
@@ -1740,9 +2786,10 @@ fn eval_agg_expr(expr: &Expr, grp: &[&Row], scope: &RowScope) -> DbResult<Datum>
         Expr::Collate { expr: i, .. } | Expr::Nested(i) => eval_agg_expr(i, grp, scope),
         Expr::BinaryOp { left, op, right } => eval_binary_datum(&eval_agg_expr(left, grp, scope)?, op, &eval_agg_expr(right, grp, scope)?, combine_collation_info(expr_collation_info(left, scope), expr_collation_info(right, scope)).0),
         Expr::Case { operand, conditions, else_result, .. } => {
-            let op_v = operand.as_deref().map(|e| eval_agg_expr(e, grp, scope)).transpose()?; for cw in conditions {
+            let op_v = match operand { Some(e) => Some((eval_agg_expr(e, grp, scope)?, expr_collation_info(e, scope))), None => None };
+            for cw in conditions {
             let cond = eval_agg_expr(&cw.condition, grp, scope)?;
-            if match &op_v { Some(ov) => !ov.is_null() && !cond.is_null() && ov.cmp_sql(&cond) == Ordering::Equal, None => cond.as_bool() == Some(true) } { return eval_agg_expr(&cw.result, grp, scope); }
+            if match &op_v { Some((ov, ocol)) => !ov.is_null() && !cond.is_null() && cmp_datum_collation(ov, &cond, combine_collation_info(*ocol, expr_collation_info(&cw.condition, scope)).0) == Ordering::Equal, None => cond.as_bool() == Some(true) } { return eval_agg_expr(&cw.result, grp, scope); }
             } match else_result { Some(e) => eval_agg_expr(e, grp, scope), None => Ok(Datum::Null) } } Expr::Function(f) => {
             let fn_name = object_name_last(&f.name).to_ascii_uppercase();
             if f.over.is_none() && is_agg_fn_name(&fn_name) { return eval_aggregate_fn(&fn_name, &f.args, grp, scope); }
@@ -1844,7 +2891,16 @@ fn bind_outer_refs_in_expr<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a Transaction>
             Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => {
             bind_outer_refs_in_expr(ctx, tx, left, orow, oscope, ctes, ectes, sa, sc).await; bind_outer_refs_in_expr(ctx, tx, right, orow, oscope, ctes, ectes, sa, sc).await;
             }
-            Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) => bind_outer_refs_in_expr(ctx, tx, i, orow, oscope, ctes, ectes, sa, sc).await,
+            Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => bind_outer_refs_in_expr(ctx, tx, i, orow, oscope, ctes, ectes, sa, sc).await,
+            Expr::Trim { expr: i, trim_what, .. } => {
+                bind_outer_refs_in_expr(ctx, tx, i, orow, oscope, ctes, ectes, sa, sc).await;
+                if let Some(w) = trim_what { bind_outer_refs_in_expr(ctx, tx, w, orow, oscope, ctes, ectes, sa, sc).await; }
+            }
+            Expr::Substring { expr: i, substring_from, substring_for, .. } => {
+                bind_outer_refs_in_expr(ctx, tx, i, orow, oscope, ctes, ectes, sa, sc).await;
+                if let Some(f) = substring_from { bind_outer_refs_in_expr(ctx, tx, f, orow, oscope, ctes, ectes, sa, sc).await; }
+                if let Some(l) = substring_for { bind_outer_refs_in_expr(ctx, tx, l, orow, oscope, ctes, ectes, sa, sc).await; }
+            }
             Expr::Between { expr: t, low, high, .. } => for sub in [t, low, high] { bind_outer_refs_in_expr(ctx, tx, sub, orow, oscope, ctes, ectes, sa, sc).await; },
             Expr::Case { operand, conditions, else_result, .. } => {
             if let Some(o) = operand { bind_outer_refs_in_expr(ctx, tx, o, orow, oscope, ctes, ectes, sa, sc).await; }
@@ -1904,6 +2960,14 @@ fn materialize_subqueries_impl<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a Transact
             if out.rows.len() > 1 { return Err(DbError::SemanticError("scalar subquery returned more than 1 row".into())); }
             Ok(datum_to_ast_expr(out.rows.first().and_then(|r| r.first()).unwrap_or(&Datum::Null))) }
             Expr::BinaryOp { left, op, right } => Ok(Expr::BinaryOp { left: Box::new(materialize_subqueries_impl(ctx, tx, *left, outer, ctes, in_sets).await?), op, right: Box::new(materialize_subqueries_impl(ctx, tx, *right, outer, ctes, in_sets).await?) }),
+            Expr::Like { negated, any, expr: t, pattern: p, escape_char } => Ok(Expr::Like { negated, any, expr: Box::new(materialize_subqueries_impl(ctx, tx, *t, outer, ctes, in_sets).await?), pattern: Box::new(materialize_subqueries_impl(ctx, tx, *p, outer, ctes, in_sets).await?), escape_char }),
+            Expr::ILike { negated, any, expr: t, pattern: p, escape_char } => Ok(Expr::ILike { negated, any, expr: Box::new(materialize_subqueries_impl(ctx, tx, *t, outer, ctes, in_sets).await?), pattern: Box::new(materialize_subqueries_impl(ctx, tx, *p, outer, ctes, in_sets).await?), escape_char }),
+            Expr::Substring { expr: i, substring_from, substring_for, special, shorthand } => {
+                let i = Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?);
+                let substring_from = match substring_from { Some(f) => Some(Box::new(materialize_subqueries_impl(ctx, tx, *f, outer, ctes, in_sets).await?)), None => None };
+                let substring_for = match substring_for { Some(l) => Some(Box::new(materialize_subqueries_impl(ctx, tx, *l, outer, ctes, in_sets).await?)), None => None };
+                Ok(Expr::Substring { expr: i, substring_from, substring_for, special, shorthand })
+            }
             Expr::Nested(i) => Ok(Expr::Nested(Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?))),
             Expr::UnaryOp { op, expr: i } => Ok(Expr::UnaryOp { op, expr: Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?) }),
             Expr::IsNull(i) => Ok(Expr::IsNull(Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?))),
@@ -1912,6 +2976,13 @@ fn materialize_subqueries_impl<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a Transact
             Expr::IsFalse(i) => Ok(Expr::IsFalse(Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?))),
             Expr::Collate { expr: i, collation } => Ok(Expr::Collate { expr: Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?), collation }),
             Expr::Cast { kind, expr: i, data_type, format } => Ok(Expr::Cast { kind, expr: Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?), data_type, format }),
+            Expr::Floor { expr: i, field } => Ok(Expr::Floor { expr: Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?), field }),
+            Expr::Ceil { expr: i, field } => Ok(Expr::Ceil { expr: Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?), field }),
+            Expr::Trim { expr: i, trim_where, trim_what, trim_characters } => {
+                let i = Box::new(materialize_subqueries_impl(ctx, tx, *i, outer, ctes, in_sets).await?);
+                let trim_what = match trim_what { Some(w) => Some(Box::new(materialize_subqueries_impl(ctx, tx, *w, outer, ctes, in_sets).await?)), None => None };
+                Ok(Expr::Trim { expr: i, trim_where, trim_what, trim_characters })
+            }
             Expr::Between { expr: t, negated, low, high } => Ok(Expr::Between { expr: Box::new(materialize_subqueries_impl(ctx, tx, *t, outer, ctes, in_sets).await?), negated, low: Box::new(materialize_subqueries_impl(ctx, tx, *low, outer, ctes, in_sets).await?), high: Box::new(materialize_subqueries_impl(ctx, tx, *high, outer, ctes, in_sets).await?) }),
             Expr::Case { case_token, end_token, operand, conditions, else_result } => {
             let operand = match operand { Some(o) => Some(Box::new(materialize_subqueries_impl(ctx, tx, *o, outer, ctes, in_sets).await?)), None => None };

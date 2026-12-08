@@ -54,14 +54,15 @@ idx: IndexDef, job_id: String, blob_inline_threshold: usize, final_idem: Option<
             let cur = catalog.get_table_for_dml(tenant.tenant_id, &database, &table_name, &mut tx, txn_mgr.lock_manager()).await?;
             if !cur.as_ref().is_some_and(|s| s.table_id == expected_table_id && s.columns == schema.columns && s.indexes.iter().any(|i| i.index_id == idx.index_id)) {
             return Err(DbError::SemanticError(format!("online index build aborted: schema changed on '{table_name}'"))); }
-            let ctx = ExecCtx { engine: &engine, scoped: &scoped, lock_mgr: txn_mgr.lock_manager(), catalog: &catalog, tenants: &tenants, tenant: &tenant, database: &database, snapshot_lsn: tx.read_ts, is_as_of: false, blob_inline_threshold, inverted_index_hint: false, view_depth: 0, trigger_depth: 0 };
+            let qos = crate::qos::QueryQos::new(&tenant, Duration::from_secs(300), Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            let ctx = ExecCtx { engine: &engine, scoped: &scoped, lock_mgr: txn_mgr.lock_manager(), catalog: &catalog, tenants: &tenants, tenant: &tenant, database: &database, snapshot_lsn: tx.read_ts, is_as_of: false, blob_inline_threshold, inverted_index_hint: false, view_depth: 0, trigger_depth: 0, qos: &qos, auto_analyze: None };
             let mut chunk_scanned = 0u64; let step: DbResult<()> = async { for rk in &chunk {
             let Some(raw) = tx.lock_and_get_latest(&engine, &scoped, txn_mgr.lock_manager(), rk.clone(), LockMode::Shared).await? else { continue; };
             let epk = &rk[pfx.len()..];
             let row = decode_row_from_cells(&ctx, Some(&tx), &schema, epk, &decode_row_cells_bytes(&raw)?, None, true).await?;
             maintain_index_entry(&ctx, &mut tx, &schema, &idx, epk, Some(&row), None).await?; chunk_scanned += 1; } Ok(()) }.await;
             match step { Ok(()) => { tx.commit(Durability::Sync, None).await?; scanned += chunk_scanned; break; }
-            Err(e) if matches!(e, DbError::Deadlock | DbError::LockWaitTimeout) && attempt < 3 => { drop(tx); attempt += 1; tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt))).await; }
+            Err(e) if matches!(e, DbError::Deadlock | DbError::LockWaitTimeout | DbError::WriteConflict(_)) && attempt < 3 => { drop(tx); attempt += 1; tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt))).await; }
             Err(e) => return Err(e), } }
             if let Some(mut j) = jobs.get_mut(&job_id) { j.rows_scanned = scanned; }
             if is_last { break; }
@@ -76,7 +77,7 @@ idx: IndexDef, job_id: String, blob_inline_threshold: usize, final_idem: Option<
             tx_fin.commit(Durability::Sync, final_idem).await?; Ok(()) }.await, Err(e) => Err(e), }; match final_res {
         Ok(()) => { if let Some(mut j) = jobs.get_mut(&job_id) { j.state = "ready".into(); j.rows_scanned = scanned; } Ok(()) } Err(e) => {
             let _wgate = txn_mgr.acquire_tenant_write_gate(tenant.tenant_id).await;
-            if let Ok(raw_tx) = txn_mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false) {
+            if ensure_tenant_active(&tenants, &tenant).await.is_ok() && let Ok(raw_tx) = txn_mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false) {
             let mut tx_rb = EphemeralTxGuard::new(&txn_mgr, raw_tx);
             if let Some(mut cs) = catalog.get_table_for_update(tenant.tenant_id, &database, &table_name, &mut tx_rb, txn_mgr.lock_manager()).await.ok().flatten() && cs.table_id == expected_table_id {
             cs.indexes.retain(|i| i.index_id != idx.index_id);
@@ -89,7 +90,7 @@ idx: IndexDef, job_id: String, blob_inline_threshold: usize, final_idem: Option<
 pub async fn recover_orphan_write_only_indexes(engine: Arc<dyn StorageEngine>, txn_mgr: Arc<TxnManager>, catalog: Arc<CatalogManager>, tenants: Arc<TenantRegistry>, jobs: Arc<IndexJobRegistry>, blob_inline_threshold: usize) -> DbResult<usize> {
     if engine.is_read_only() { return Ok(0); } let metas = tenants.list_tenants().await?;
     let tcs: Vec<TenantContext> = if metas.is_empty() { vec![TenantContext::default_tenant()] } else {
-        metas.into_iter().filter(|m| m.status == TenantStatus::Active).map(|m| TenantContext { tenant_id: m.tenant_id, tenant_slug: m.slug, role: ApiKeyRole::ReadWrite, quota: m.quota, migrating_read_only: false }).collect()
+        metas.into_iter().filter(|m| m.status == TenantStatus::Active).map(|m| TenantContext { tenant_id: m.tenant_id, tenant_slug: m.slug, role: ApiKeyRole::ReadWrite, quota: m.quota, migrating_read_only: false, ..TenantContext::default_tenant() }).collect()
         }; let (mut recovered, phase_a_lsn) = (0usize, engine.visible_lsn()); for tc in tcs {
         for db in catalog.list_databases(tc.tenant_id, None).await? { for tbl in catalog.list_tables(tc.tenant_id, &db.name, None).await? {
             for idx in tbl.indexes.iter().filter(|i| i.state == IndexState::WriteOnly).cloned() {

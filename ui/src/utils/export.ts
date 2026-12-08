@@ -45,15 +45,23 @@ export function toJsonl(columns: ColumnMeta[], rows: unknown[][]): string {
     .join('\n');
 }
 
+function escapeSqlString(s: string): string {
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "''")
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\0/g, '\\0');
+}
+
 function sqlLiteral(val: unknown): string {
   if (val === null || val === undefined) return 'NULL';
   if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
   if (typeof val === 'number') return Number.isFinite(val) ? String(val) : 'NULL';
   if (typeof val === 'object') {
-    const str = JSON.stringify(val).replace(/'/g, "''");
-    return `'${str}'`;
+    return `'${escapeSqlString(JSON.stringify(val))}'`;
   }
-  return `'${String(val).replace(/'/g, "''")}'`;
+  return `'${escapeSqlString(String(val))}'`;
 }
 
 export function toSqlInsert(tableName: string, columns: ColumnMeta[], rows: unknown[][]): string {

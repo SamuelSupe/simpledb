@@ -58,6 +58,7 @@ impl TxnManager { pub fn new(cell_id: impl Into<String>, cfg: TxnConfig, engine:
         } pub fn begin_ephemeral(&self, t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> {
         self.init_tx(t, Uuid::from_u64_pair(self.ephemeral_prefix, self.ephemeral_seq.fetch_add(1, Ordering::Relaxed)), iso, ro) }
     pub fn begin(&self, t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<(TxToken, Lsn)> {
+        if !ro && self.engine.is_read_only() { return Err(DbError::ReadOnly); }
         let tx = self.init_tx(t, Uuid::new_v4(), iso, ro)?; let (id, tid, rts) = (tx.tx_id, tx.tenant_id, tx.read_ts);
         self.active_txns.insert(id, (tid, Arc::new(Mutex::new(tx))));
         Ok((TxToken::new(self.cell_id.clone(), self.engine.writer_epoch(), id), rts)) }
@@ -70,7 +71,9 @@ impl TxnManager { pub fn new(cell_id: impl Into<String>, cfg: TxnConfig, engine:
     pub async fn lookup_idempotency(&self, tid: TenantId, key: &str) -> DbResult<Option<Bytes>> { Ok(self.lookup_idempotency_with_lsn(tid, key).await?.map(|(b, _)| b)) }
     pub async fn lookup_idempotency_with_lsn(&self, tid: TenantId, key: &str) -> DbResult<Option<(Bytes, Lsn)>> {
         let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, key), self.engine.visible_lsn()).await? else { return Ok(None); };
-        Ok((!is_idem_value_expired(&raw, now_unix_ms())).then(|| (decode_idem_value(&raw).1, cts))) }
+        if is_idem_value_expired(&raw, now_unix_ms()) { return Ok(None); }
+        self.engine.ensure_external_read_durable(cts).await?;
+        Ok(Some((decode_idem_value(&raw).1, cts))) }
     async fn commit_inner(&self, tid: TenantId, read_ts: Lsn, mut ops: Vec<WriteOp>, dur: Durability, idem: Option<(String, Bytes)>, on_ord: Option<ElrReleaseFn>) -> DbResult<Lsn> {
         if ops.is_empty() && idem.is_none() { if let Some(cb) = on_ord { cb(); } self.engine.ensure_external_read_durable(read_ts).await?; return Ok(read_ts); }
         if let Some((ik, payload)) = idem {

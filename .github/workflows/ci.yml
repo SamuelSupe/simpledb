@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-lint-and-test:
+    name: Rust Lint & Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace Tests
+        run: cargo test --workspace --no-fail-fast
+
+  live-etcd-and-minio-e2e:
+    name: Live etcd v3 & MinIO S3 E2E
+    runs-on: ubuntu-latest
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.17
+        ports:
+          - 2379:2379
+        options: >-
+          --health-cmd "etcdctl --endpoints=http://127.0.0.1:2379 endpoint health"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 15
+        env:
+          ETCD_NAME: simpledb-ci
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start live MinIO S3 container & create test bucket
+        run: |
+          docker run -d --name simpledb-minio -p 19000:9000 \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            minio/minio:latest server /data
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:19000/minio/health/live; then break; fi
+            sleep 1
+          done
+          AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url http://127.0.0.1:19000 s3 mb s3://simpledb-ci-test
+      - name: Run live etcd v3 HA + PITR E2E
+        env:
+          SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
+        run: cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
+      - name: Run live MinIO S3 storage + compaction + recovery E2E
+        env:
+          SIMPLEDB_TEST_S3_ENDPOINT: http://127.0.0.1:19000
+          SIMPLEDB_TEST_S3_BUCKET: simpledb-ci-test
+          SIMPLEDB_TEST_S3_ACCESS_KEY: minioadmin
+          SIMPLEDB_TEST_S3_SECRET_KEY: minioadmin
+          SIMPLEDB_TEST_S3_REGION: us-east-1
+        run: cargo test -p simpledb-bin --test s3_minio_live_e2e -- --ignored --nocapture
+      - name: Stop MinIO container
+        if: always()
+        run: docker rm -f simpledb-minio || true
+
+  multi-sdk-e2e:
+    name: Multi-Language SDK Live E2E (Go / Python / TS / Java)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build simpledb binary
+        run: cargo build --bin simpledb
+      - name: Start SimpleDB Standalone cluster (1 Primary + 2 Replicas + Router)
+        run: |
+          rm -rf /tmp/simpledb-ci-sdk
+          mkdir -p /tmp/simpledb-ci-sdk
+          ./target/debug/simpledb standalone \
+            --listen 127.0.0.1:18000 \
+            --storage file:///tmp/simpledb-ci-sdk \
+            --replicas 2 \
+            --group-commit-ms 2 \
+            --admin-token adm-secret > /tmp/simpledb-ci-sdk.log 2>&1 &
+          echo $! > /tmp/simpledb-ci-sdk.pid
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18000/v1/health | grep -q '"healthy_replicas":2'; then
+              echo "Standalone cluster ready!"
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:18000/v1/health
+      - name: Run Go SDK E2E
+        env:
+          SIMPLEDB_URL: http://127.0.0.1:18000
+        run: cd sdks/go && go test -v ./...
+      - name: Run Python SDK + DB-API + SQLAlchemy Dialect E2E
+        env:
+          SIMPLEDB_URL: http://127.0.0.1:18000
+          SIMPLEDB_ADMIN_TOKEN: adm-secret
+        run: cd sdks/python && python3 -m unittest discover -s tests -v
+      - name: Run TypeScript SDK + Drizzle + Prisma Adapter E2E
+        env:
+          SIMPLEDB_URL: http://127.0.0.1:18000
+          SIMPLEDB_ADMIN_TOKEN: adm-secret
+        run: cd sdks/typescript && npm test
+      - name: Run Java SDK E2E
+        env:
+          SIMPLEDB_URL: http://127.0.0.1:18000
+        run: |
+          cd sdks/java
+          mkdir -p build
+          javac -d build src/main/java/io/simpledb/sdk/*.java src/test/java/io/simpledb/sdk/*.java
+          java -cp build io.simpledb.sdk.SimpleDbClientTest
+      - name: Stop SimpleDB Standalone cluster
+        if: always()
+        run: |
+          if [ -f /tmp/simpledb-ci-sdk.pid ]; then
+            kill "$(cat /tmp/simpledb-ci-sdk.pid)" || true
+          fi
+          tail -n 50 /tmp/simpledb-ci-sdk.log || true
+
+  studio-ui:
+    name: Studio UI Test, Build & Embedded Asset Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Install UI dependencies
+        run: cd ui && npm ci
+      - name: Run Vitest unit tests
+        run: cd ui && npm test
+      - name: Type-check and build embedded assets
+        run: cd ui && npm run build
+      - name: Verify embedded ui-assets are up-to-date
+        run: git diff --exit-code crates/simpledb-server/ui-assets/
+
+  docker-build:
+    name: Docker Image Build Check
+    runs-on: ubuntu-latest
+    needs: [rust-lint-and-test, studio-ui]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: simpledb:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

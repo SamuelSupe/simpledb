@@ -1,5 +1,6 @@
 import type {
   ApiErrorBody,
+  AuthMeResponse,
   BatchTxRequest,
   BatchTxResponse,
   BeginTxRequest,
@@ -10,6 +11,7 @@ import type {
   Durability,
   HealthInfo,
   NodeRole,
+  OidcPublicConfig,
   QueryBatchRequest,
   QueryBatchResponse,
   QueryRequest,
@@ -45,6 +47,7 @@ export interface RequestOverrides {
   minLsn?: number;
   asOfLsn?: number;
   durability?: Durability;
+  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -94,6 +97,10 @@ function buildHeaders(
     headers['X-DB-As-Of-LSN'] = String(opts.asOfLsn);
   } else if (opts.minLsn !== undefined && opts.minLsn > 0) {
     headers['X-DB-Min-LSN'] = String(opts.minLsn);
+  }
+  const timeoutMs = opts.timeoutMs ?? profile.timeoutMs;
+  if (timeoutMs !== undefined && timeoutMs > 0) {
+    headers['X-DB-Timeout-Ms'] = String(Math.floor(timeoutMs));
   }
   return headers;
 }
@@ -165,6 +172,31 @@ export async function fetchHealth(
   };
 }
 
+export async function fetchOidcConfig(
+  profile: ConnectionProfile,
+  signal?: AbortSignal,
+): Promise<OidcPublicConfig> {
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/auth/oidc/config'), {
+    method: 'GET',
+    signal,
+  });
+  await throwIfNotOk(resp);
+  return (await resp.json()) as OidcPublicConfig;
+}
+
+export async function fetchAuthMe(
+  profile: ConnectionProfile,
+  signal?: AbortSignal,
+): Promise<AuthMeResponse> {
+  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/auth/me'), {
+    method: 'GET',
+    headers: buildHeaders(profile, {}, false),
+    signal,
+  });
+  await throwIfNotOk(resp);
+  return (await resp.json()) as AuthMeResponse;
+}
+
 export async function fetchSchema(
   profile: ConnectionProfile,
   opts: RequestOverrides = {},
@@ -205,6 +237,7 @@ export async function executeQuery(
     as_of_lsn: req.as_of_lsn ?? opts.asOfLsn,
     min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
     durability: req.durability ?? opts.durability ?? profile.durability,
+    timeout_ms: req.timeout_ms ?? opts.timeoutMs ?? profile.timeoutMs,
   };
   const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query'), {
     method: 'POST',
@@ -290,6 +323,7 @@ export async function streamQuery(
     as_of_lsn: req.as_of_lsn ?? opts.asOfLsn,
     min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
     durability: req.durability ?? opts.durability ?? profile.durability,
+    timeout_ms: req.timeout_ms ?? opts.timeoutMs ?? profile.timeoutMs,
   };
   const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query/stream'), {
     method: 'POST',
@@ -317,43 +351,51 @@ export async function streamQuery(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (value) {
-      buffer += decoder.decode(value, { stream: !done });
-      let nl = buffer.indexOf('\n');
-      while (nl !== -1) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        if (line.length > 0) {
-          if (!gotHeader) {
-            gotHeader = true;
-            const hdr = JSON.parse(line) as StreamHeaderPayload;
-            callbacks.onHeader(hdr, initialMeta);
-          } else {
-            pendingRows.push(JSON.parse(line) as unknown[]);
-            if (pendingRows.length >= 256 || performance.now() - lastFlush > 60) {
-              flushRows();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done });
+      } else if (done) {
+        buffer += decoder.decode();
+      }
+      if (value || done) {
+        let nl = buffer.indexOf('\n');
+        while (nl !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (line.length > 0) {
+            if (!gotHeader) {
+              gotHeader = true;
+              const hdr = JSON.parse(line) as StreamHeaderPayload;
+              callbacks.onHeader(hdr, initialMeta);
+            } else {
+              pendingRows.push(JSON.parse(line) as unknown[]);
+              if (pendingRows.length >= 256 || performance.now() - lastFlush > 60) {
+                flushRows();
+              }
             }
           }
-        }
-        nl = buffer.indexOf('\n');
-      }
-    }
-    if (done) {
-      const tail = buffer.trim();
-      if (tail.length > 0) {
-        if (!gotHeader) {
-          gotHeader = true;
-          callbacks.onHeader(JSON.parse(tail) as StreamHeaderPayload, initialMeta);
-        } else {
-          pendingRows.push(JSON.parse(tail) as unknown[]);
+          nl = buffer.indexOf('\n');
         }
       }
-      flushRows();
-      callbacks.onDone({ ...initialMeta, clientMs: performance.now() - start });
-      break;
+      if (done) {
+        const tail = buffer.trim();
+        if (tail.length > 0) {
+          if (!gotHeader) {
+            gotHeader = true;
+            callbacks.onHeader(JSON.parse(tail) as StreamHeaderPayload, initialMeta);
+          } else {
+            pendingRows.push(JSON.parse(tail) as unknown[]);
+          }
+        }
+        flushRows();
+        callbacks.onDone({ ...initialMeta, clientMs: performance.now() - start });
+        break;
+      }
     }
+  } finally {
+    reader.cancel().catch(() => {});
   }
 }
 

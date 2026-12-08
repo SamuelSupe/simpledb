@@ -1,5 +1,5 @@
 use std::io::Write; use std::path::{Component, Path, PathBuf}; use std::sync::Arc; use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use bytes::Bytes; use opendal::layers::RetryLayer; use opendal::services::{Fs, Memory, S3}; use opendal::{ErrorKind, Operator};
+use bytes::Bytes; use opendal::layers::RetryLayer; use opendal::services::{Azblob, Fs, Gcs, Memory, Oss, S3}; use opendal::{ErrorKind, Operator};
 use simpledb_common::config::ObjectStoreConfig; use simpledb_common::{DbError, DbResult};
 #[derive(Debug)] pub enum ConditionalPutError { AlreadyExists, Other(DbError) }
 #[derive(Debug, Default)] pub struct ObjectStoreMetrics { pub gets: AtomicU64, pub range_gets: AtomicU64, pub puts: AtomicU64,
@@ -44,7 +44,38 @@ impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self
             if let Some(ak) = &s3.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
             if let Some(sk) = &s3.secret_access_key && !sk.is_empty() { b = b.secret_access_key(sk); }
             if s3.enable_virtual_host_style { b = b.enable_virtual_host_style(); }
-            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal s3 init: {e}")))?.layer(RetryLayer::new()) } };
+            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal s3 init: {e}")))?.layer(RetryLayer::new()) }
+            ObjectStoreConfig::Gcs(gcs) => { let mut b = Gcs::default().bucket(&gcs.bucket);
+            if !gcs.prefix.is_empty() { b = b.root(&gcs.prefix); }
+            if let Some(ep) = &gcs.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
+            if let Some(cred) = &gcs.credential && !cred.is_empty() { b = b.credential(cred); }
+            if let Some(cp) = &gcs.credential_path && !cp.is_empty() { b = b.credential_path(cp); }
+            if let Some(sa) = &gcs.service_account && !sa.is_empty() { b = b.service_account(sa); }
+            if let Some(sc) = &gcs.scope && !sc.is_empty() { b = b.scope(sc); }
+            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal gcs init: {e}")))?.layer(RetryLayer::new()) }
+            ObjectStoreConfig::Azblob(az) => { let mut b = Azblob::default().container(&az.container);
+            if !az.prefix.is_empty() { b = b.root(&az.prefix); }
+            if let Some(ep) = &az.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
+            if let Some(an) = &az.account_name && !an.is_empty() { b = b.account_name(an); }
+            if let Some(ak) = &az.account_key && !ak.is_empty() { b = b.account_key(ak); }
+            if let Some(sas) = &az.sas_token && !sas.is_empty() { b = b.sas_token(sas); }
+            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal azblob init: {e}")))?.layer(RetryLayer::new()) }
+            ObjectStoreConfig::Oss(oss) => { let mut b = Oss::default().bucket(&oss.bucket);
+            if !oss.prefix.is_empty() { b = b.root(&oss.prefix); }
+            if let Some(ep) = &oss.endpoint && !ep.is_empty() { b = b.endpoint(ep); }
+            if let Some(ak) = &oss.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
+            if let Some(sk) = &oss.access_key_secret && !sk.is_empty() { b = b.access_key_secret(sk); }
+            if let Some(st) = &oss.security_token && !st.is_empty() { b = b.security_token(st); }
+            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal oss init: {e}")))?.layer(RetryLayer::new()) }
+            ObjectStoreConfig::R2(r2) => {
+            let ep = r2.endpoint.as_deref().filter(|s| !s.is_empty()).map(String::from)
+                .or_else(|| r2.account_id.as_deref().filter(|s| !s.is_empty()).map(|aid| format!("https://{aid}.r2.cloudflarestorage.com")))
+                .ok_or_else(|| DbError::Storage("opendal r2 init: endpoint or account_id is required".into()))?;
+            let mut b = S3::default().bucket(&r2.bucket).region("auto").endpoint(&ep);
+            if !r2.prefix.is_empty() { b = b.root(&r2.prefix); }
+            if let Some(ak) = &r2.access_key_id && !ak.is_empty() { b = b.access_key_id(ak); }
+            if let Some(sk) = &r2.secret_access_key && !sk.is_empty() { b = b.secret_access_key(sk); }
+            Operator::new(b).map_err(|e| DbError::Storage(format!("opendal r2 init: {e}")))?.layer(RetryLayer::new()) } };
         Ok(Self { op, local_root, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
         }
     pub fn with_conditional_put_disabled(&self) -> Self { Self { op: self.op.clone(), local_root: self.local_root.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) } }

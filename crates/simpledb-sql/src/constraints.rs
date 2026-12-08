@@ -15,7 +15,7 @@ pub async fn validate_child_foreign_keys(ctx: &ExecCtx<'_>, tx: &mut Transaction
     for fk in &schema.foreign_keys { let (mut vals, mut any_null) = (Vec::with_capacity(fk.columns.len()), false); for c in &fk.columns {
             let ci = schema.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
             if row[ci].is_null() { any_null = true; break; } vals.push(row[ci].clone()); }
-        if any_null { continue; } let parent = ctx.catalog.get_table_arc(ctx.tenant.tenant_id, ctx.database, &fk.ref_table, Some(tx)).await?
+        if any_null { continue; } let parent = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, &fk.ref_table, tx, ctx.lock_mgr).await?
         .ok_or_else(|| DbError::ForeignKeyViolation(format!("{}: referenced table '{}' not found", fk.name, fk.ref_table)))?;
         if !parent_row_exists_and_lock(ctx, tx, &parent, &fk.ref_columns, &vals).await? {
             return Err(DbError::ForeignKeyViolation(format!("{} (`{}` -> `{}`)", fk.name, schema.name, fk.ref_table))); } } Ok(()) }

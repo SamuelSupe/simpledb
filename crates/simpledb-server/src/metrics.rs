@@ -1,5 +1,5 @@
 use std::fmt::Write; use std::sync::Arc; use std::sync::atomic::{AtomicU64, Ordering}; use dashmap::DashMap;
-use simpledb_catalog::TenantRegistry; use simpledb_common::NodeRole; use simpledb_storage::StorageMetricsSnapshot;
+use simpledb_catalog::TenantRegistry; use simpledb_common::NodeRole; use simpledb_sql::SqlEngine; use simpledb_storage::StorageMetricsSnapshot;
 use simpledb_txn::LockManager; use crate::diagnostics::DiagnosticsStore; const MAX_PROMETHEUS_TENANTS: usize = 500;
 #[derive(Default)]
 struct TenantMetrics { queries_total: AtomicU64, writes_total: AtomicU64, rate_limited_total: AtomicU64, rows_returned_total: AtomicU64, latency_us_sum: AtomicU64 }
@@ -12,7 +12,7 @@ impl ServerMetrics { pub fn new(role: NodeRole) -> Arc<Self> { Arc::new(Self { r
         m.rows_returned_total.fetch_add(rows, Ordering::Relaxed); m.latency_us_sum.fetch_add(latency_us, Ordering::Relaxed); }
     pub fn record_rate_limited(&self, tenant_slug: &str) { self.tenant(tenant_slug).rate_limited_total.fetch_add(1, Ordering::Relaxed); }
     pub fn remove_tenant(&self, tenant_slug: &str) { self.per_tenant.remove(tenant_slug); }
-    pub async fn render_prometheus(&self, s: &StorageMetricsSnapshot, active_txns: usize, tenants: &TenantRegistry, locks: &LockManager, diagnostics: &DiagnosticsStore) -> String {
+    pub async fn render_prometheus(&self, s: &StorageMetricsSnapshot, active_txns: usize, tenants: &TenantRegistry, locks: &LockManager, diagnostics: &DiagnosticsStore, sql: &SqlEngine) -> String {
         let (mut out, r) = (String::with_capacity(2048), self.role); let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
         for (name, val) in [
         ("simpledb_visible_lsn", s.visible_lsn), ("simpledb_durable_lsn", s.durable_lsn), ("simpledb_writer_epoch", s.writer_epoch), ("simpledb_manifest_id", s.manifest_id),
@@ -34,5 +34,6 @@ impl ServerMetrics { pub fn new(role: NodeRole) -> Arc<Self> { Arc::new(Self { r
             ] { let _ = writeln!(out, "{name}{{role=\"{r}\",tenant=\"{slug}\"}} {val}"); } }
         if let Ok(all) = tenants.list_tenants_arc().await { for t in all.iter().take(MAX_PROMETHEUS_TENANTS) {
             let _ = writeln!(out, "simpledb_tenant_approx_storage_bytes{{role=\"{r}\",tenant=\"{}\"}} {}", t.slug, tenants.approx_storage_bytes(t.tenant_id));
+            let _ = writeln!(out, "simpledb_tenant_memory_bytes_in_use{{role=\"{r}\",tenant=\"{}\"}} {}", t.slug, sql.tenant_memory_in_use(t.tenant_id));
             } omitted_s = all.len().saturating_sub(MAX_PROMETHEUS_TENANTS); } let omitted = omitted_q.max(omitted_s);
         if omitted > 0 { let _ = writeln!(out, "simpledb_tenants_omitted_from_metrics{{role=\"{r}\"}} {omitted}"); } out } }

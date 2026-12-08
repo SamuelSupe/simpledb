@@ -23,10 +23,31 @@ export interface DrizzleSimpleDbProxy {
   batch: DrizzleBatchCallback;
 }
 
+function stripLeadingSqlNoise(sql: string): string {
+  let s = sql;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      s = nl === -1 ? "" : s.slice(nl + 1);
+    } else if (s.startsWith("#")) {
+      const nl = s.indexOf("\n");
+      s = nl === -1 ? "" : s.slice(nl + 1);
+    } else if (s.startsWith("/*")) {
+      const end = s.indexOf("*/", 2);
+      s = end === -1 ? "" : s.slice(end + 2);
+    } else if (s.startsWith("(")) {
+      s = s.slice(1);
+    } else {
+      return s;
+    }
+  }
+}
+
 function isWriteMethodOrSql(sql: string, method: DrizzleMethod): boolean {
   if (method === "execute") return true;
-  const trimmed = sql.trimStart();
-  const first = trimmed.split(/\s+/, 1)[0]?.toUpperCase() ?? "";
+  const trimmed = stripLeadingSqlNoise(sql);
+  const first = trimmed.split(/\s+/, 1)[0]?.replace(/;+$/, "").toUpperCase() ?? "";
   if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
     const upper = trimmed.toUpperCase();
     return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchHealth, fetchSchema, SimpleDbApiError } from '../api/client';
-import type { ConnectionProfile, HealthInfo, SchemaResponse } from '../api/types';
+import { fetchAuthMe, fetchHealth, fetchOidcConfig, fetchSchema, SimpleDbApiError } from '../api/client';
+import type { AuthMeResponse, ConnectionProfile, HealthInfo, OidcPublicConfig, SchemaResponse } from '../api/types';
+import { consumeOidcCallback, startOidcLogin } from '../utils/oidc';
 
 const PROFILES_KEY = 'simpledb_studio_profiles_v1';
 const ACTIVE_PROFILE_KEY = 'simpledb_studio_active_profile_v1';
@@ -72,6 +73,9 @@ export function useConnection(activeTxId?: string) {
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthStatus, setHealthStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
+  const [oidcConfig, setOidcConfig] = useState<OidcPublicConfig | null>(null);
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [oidcError, setOidcError] = useState<string | null>(null);
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<{ message: string; isAuth: boolean } | null>(null);
@@ -174,6 +178,74 @@ export function useConnection(activeTxId?: string) {
     [asOfLsn, activeTxId, minLsn, updateActiveProfile],
   );
 
+  // Reset cluster-scoped LSN cursors when switching connection profile or endpoint
+  useEffect(() => {
+    setMinLsn(0);
+    setAsOfLsn(undefined);
+  }, [activeProfile.id, activeProfile.baseUrl]);
+
+  // Consume OIDC PKCE callback (?code=...&state=...) on initial load
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await consumeOidcCallback();
+        if (!active || !res) return;
+        if (res.error) {
+          setOidcError(res.error);
+          return;
+        }
+        if (res.token) {
+          setOidcError(null);
+          const targetId = res.profileId || profileRef.current.id;
+          setProfiles((prev) =>
+            prev.map((p) =>
+              p.id === targetId ? { ...p, authMode: 'oidc', apiKey: res.token!, persistApiKey: false } : p,
+            ),
+          );
+          if (res.profileId) setActiveProfileId(res.profileId);
+        }
+      } catch (err) {
+        if (active) setOidcError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Load server OIDC public config when endpoint changes
+  useEffect(() => {
+    const ac = new AbortController();
+    fetchOidcConfig(profileRef.current, ac.signal)
+      .then((cfg) => setOidcConfig(cfg))
+      .catch(() => setOidcConfig(null));
+    return () => ac.abort();
+  }, [activeProfile.baseUrl]);
+
+  // Load current principal & RBAC roles when credentials or tenant change
+  useEffect(() => {
+    const ac = new AbortController();
+    fetchAuthMe(profileRef.current, ac.signal)
+      .then((me) => setAuthMe(me))
+      .catch(() => setAuthMe(null));
+    return () => ac.abort();
+  }, [activeProfile.baseUrl, activeProfile.tenant, activeProfile.apiKey]);
+
+  const startSsoLogin = useCallback(async (profileOverride?: ConnectionProfile) => {
+    const target = profileOverride ?? profileRef.current;
+    setOidcError(null);
+    const cfg = await fetchOidcConfig(target);
+    setOidcConfig(cfg);
+    await startOidcLogin(cfg, target.id);
+  }, []);
+
+  const logoutSso = useCallback(() => {
+    setAuthMe(null);
+    setOidcError(null);
+    updateActiveProfile({ apiKey: '' });
+  }, [updateActiveProfile]);
+
   // Poll health every 5s and on profile endpoint change
   useEffect(() => {
     setHealthStatus('connecting');
@@ -215,6 +287,11 @@ export function useConnection(activeTxId?: string) {
     health,
     healthStatus,
     refreshHealth,
+    oidcConfig,
+    authMe,
+    oidcError,
+    startSsoLogin,
+    logoutSso,
     schema,
     schemaLoading,
     schemaError,

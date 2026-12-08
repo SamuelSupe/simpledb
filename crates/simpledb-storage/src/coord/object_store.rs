@@ -39,7 +39,20 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
             Err(ConditionalPutError::AlreadyExists) => continue, Err(ConditionalPutError::Other(e)) => return Err(e), } }
         Err(DbError::WriterFenced) }
     async fn commit_manifest(&self, next: &Manifest, _expected_epoch: Epoch, _expected_rev: u64) -> Result<u64, ConditionalPutError> {
-        self.store.put_if_not_exists(&manifest_path(next.manifest_id), next.encode().map_err(ConditionalPutError::Other)?).await?; Ok(0) }
+        let path = manifest_path(next.manifest_id);
+        let encoded = next.encode().map_err(ConditionalPutError::Other)?;
+        match self.store.put_if_not_exists(&path, encoded.clone()).await {
+            Ok(()) => Ok(0),
+            Err(ConditionalPutError::AlreadyExists) => {
+                if matches!(self.store.get(&path).await, Ok(Some(existing)) if existing == encoded) {
+                    Ok(0)
+                } else {
+                    Err(ConditionalPutError::AlreadyExists)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
     async fn load_latest_manifest_after(&self, after_id: u64) -> DbResult<Option<Manifest>> {
         let (mut cur_mid, mut latest) = (after_id, None);
         while let Some(raw) = self.store.get(&manifest_path(cur_mid + 1)).await? { let m = Manifest::decode(&raw)?; cur_mid = m.manifest_id; latest = Some(m); }
@@ -50,7 +63,18 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
             out.push(ManifestEntryRef { manifest_id: id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None });
             } } Ok(out) }
     async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, _expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
-        self.store.put_if_not_exists(&seg_meta.object_path, encoded_bytes).await }
+        match self.store.put_if_not_exists(&seg_meta.object_path, encoded_bytes.clone()).await {
+            Ok(()) => Ok(()),
+            Err(ConditionalPutError::AlreadyExists) => {
+                if matches!(self.store.get(&seg_meta.object_path).await, Ok(Some(existing)) if existing == encoded_bytes) {
+                    Ok(())
+                } else {
+                    Err(ConditionalPutError::AlreadyExists)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
     async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
         let mut seqs: Vec<(u64, String)> = self.store.list_prefix("wal/").await?.into_iter().filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).filter(|(s, _)| *s > after_seq).collect();
         seqs.sort_by_key(|(s, _)| *s);

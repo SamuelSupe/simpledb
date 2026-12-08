@@ -386,6 +386,44 @@ RELEASE SAVEPOINT sp1;
 -- Commit via POST /v1/tx/commit
 ```
 
+### 5.6 CBO Table Statistics, Merge Join, Subquery Unnesting & MySQL Parity (v1.3)
+
+```sql
+-- 1. Collect table/column histograms, NDV & MCV stats (also triggered automatically in the background)
+ANALYZE TABLE employees;
+EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1 AND salary > 20000;
+
+-- 2. Automatic correlated subquery unnesting (EXISTS / NOT EXISTS / IN / NOT IN / scalar aggregates)
+SELECT e.name,
+       (SELECT COUNT(*) FROM orders o WHERE o.emp_id = e.id) AS order_cnt
+FROM employees e
+WHERE EXISTS (SELECT 1 FROM departments d WHERE d.id = e.dept_id AND d.active = 1);
+
+-- 3. Multi-table UPDATE ... JOIN / DELETE ... JOIN & DML RETURNING
+UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.delta WHERE b.approved = 1;
+DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
+INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
+
+-- 4. Extended Online ALTER TABLE & RENAME TABLE
+ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
+ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
+ALTER TABLE employees RENAME TO staff;
+
+-- 5. INFORMATION_SCHEMA, SHOW views & SQL Prepared Statements
+SELECT TABLE_NAME, TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'default';
+SHOW INDEX FROM staff;
+SHOW TABLE STATUS LIKE 'st%';
+DESCRIBE staff;
+
+PREPARE find_staff FROM 'SELECT id, email FROM staff WHERE id = ?';
+EXECUTE find_staff USING 99;
+DEALLOCATE PREPARE find_staff;
+
+-- 6. Statement-level timeout hint (also supported via X-DB-Timeout-Ms header or timeout_ms field)
+SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
+```
+
 ---
 
 ## 6. HTTP/JSON Protocol & API Reference
@@ -404,6 +442,7 @@ RELEASE SAVEPOINT sp1;
 | `X-DB-Read-Preference` | Request | `auto` (default), `primary`, or `replica` (returns `503` if no healthy caught-up replica exists). |
 | `X-DB-Durability` | Request | `sync` (default, waits for WAL persistence) or `async` (acknowledges in memory and persists serially in the background). |
 | `X-DB-Async-DDL` | Request | Set to `true` to run `CREATE INDEX` backfill asynchronously. |
+| `X-DB-Timeout-Ms` | Request | Per-request SQL execution timeout in ms (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`). |
 | `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
 
@@ -414,6 +453,9 @@ RELEASE SAVEPOINT sp1;
 | `POST /v1/query` | Single parameterized query: `{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
 | `POST /v1/query/batch` | 1-RTT pipelined query batch (read-only batches route to Replicas): `{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | True streaming NDJSON query response (first line = column metadata, subsequent lines = row JSON arrays) |
+| `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | Create, list, and deallocate server-side prepared statements (automatically routed to Primary by Router) |
+| `POST /v1/execute` | Execute a cached prepared statement by `stmt_id` with bound `params` |
+| `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | Public OIDC discovery config for Studio PKCE SSO & authenticated principal / RBAC roles inspection |
 | `POST /v1/tx/begin` | Begin interactive transaction: `{"isolation": "repeatable_read", "read_only": false}` → returns `tx_id` |
 | `POST /v1/tx/commit` | Commit interactive transaction: `{"tx_id": "..."}` (supports `Idempotency-Key`) |
 | `POST /v1/tx/rollback` | Roll back interactive transaction: `{"tx_id": "..."}` |
@@ -455,8 +497,9 @@ Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configure
 | `GET /v1/admin/tenants` | List all tenants with exact restart-safe storage usage |
 | `POST /v1/admin/tenants` | Create a tenant and return its initial API key: `{"slug": "acme", "quota": {...}}` |
 | `GET / PATCH / DELETE /v1/admin/tenants/{slug}` | Inspect, update status/quota, or safely delete a tenant (freezes writes & aborts active txns) |
-| `POST /v1/admin/tenants/{slug}/keys` | Issue a scoped API key: `{"role": "read_write"}` (`admin`, `read_write`, `read_only`) |
+| `POST /v1/admin/tenants/{slug}/keys` | Issue a scoped API key: `{"role": "read_write", "rbac_roles": ["app_dml"], "grants": [...]}` |
 | `DELETE /v1/admin/tenants/{slug}/keys/{key_id}` | Revoke an API key |
+| `GET / POST /v1/admin/tenants/{slug}/roles` · `DELETE .../roles/{role}` | Manage custom per-tenant DB/table RBAC roles (`select`/`insert`/`update`/`delete`/`ddl`/`admin` separation) |
 | `POST /v1/admin/compact` | Trigger manual LSM compaction |
 
 #### Real-Time Diagnostics & Jobs
@@ -694,13 +737,31 @@ Enable concurrent non-blocking audit log shipping (S3 JSONL, HMAC-SHA256 Webhook
 ### 9.2 Prometheus Metrics
 
 Scrape `GET /v1/metrics` on any node. Key metrics include:
-- `simpledb_tenant_queries_total`, `simpledb_tenant_writes_total`, `simpledb_tenant_rate_limited_total`, `simpledb_tenant_approx_storage_bytes`
+- `simpledb_tenant_queries_total`, `simpledb_tenant_writes_total`, `simpledb_tenant_rate_limited_total`, `simpledb_tenant_approx_storage_bytes`, `simpledb_tenant_memory_bytes_in_use`
 - `simpledb_slow_queries_total`, `simpledb_deadlocks_total`, `simpledb_held_locks`, `simpledb_auth_failures_total`
 - `simpledb_visible_lsn`, `simpledb_writer_epoch`, `simpledb_active_txns`
 - `simpledb_block_cache_hits_l1_total`, `simpledb_block_cache_hits_l2_total`, `simpledb_block_cache_misses_total`
 - `simpledb_audit_exported_total`, `simpledb_audit_dropped_total`
 
-### 9.3 Built-In Benchmarks
+### 9.3 Multi-Cloud Object Storage, QoS Governance & Fine-Grained RBAC / OIDC SSO (v1.3)
+
+#### 1. Native Multi-Cloud Object Storage URIs (Apache OpenDAL 0.59)
+In addition to `memory://`, `file:///path`, and `s3://bucket/prefix`, v1.3.0 natively supports:
+- **Google Cloud Storage**: `gs://my-bucket/cell-1` (`GOOGLE_APPLICATION_CREDENTIALS`, `GCS_ENDPOINT`, or `?credential_path=...`)
+- **Azure Blob Storage**: `azblob://my-container/cell-1` (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `AZURE_STORAGE_SAS_TOKEN`)
+- **Alibaba Cloud OSS**: `oss://my-bucket/cell-1?endpoint=https://oss-cn-hangzhou.aliyuncs.com` (`OSS_ACCESS_KEY_ID`, `OSS_ACCESS_KEY_SECRET`)
+- **Cloudflare R2**: `r2://my-bucket/cell-1?account_id=<id>` (`CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`)
+
+#### 2. Multi-Tenant QoS & Compaction I/O Throttling
+- **Memory & Timeout Quotas**: Configure `max_query_memory_bytes` (default 64 MiB), `max_tenant_memory_bytes` (default 256 MiB), and `max_query_timeout_ms` (default 30s) in `TenantQuota` to isolate tenants from runaway queries.
+- **Compaction I/O Rate Limit**: Pass `--compaction-io-limit-bps 67108864` (or `SIMPLEDB_COMPACTION_IO_LIMIT_BPS` / `storage.compaction_io_limit_bytes_per_sec`) to throttle background compaction I/O and protect online P99 latency.
+
+#### 3. Fine-Grained DB/Table RBAC & OIDC/JWT SSO
+- Enable `oidc` in `simpledb.json` (supports `HS256`, `RS256`, and `ES256` with automatic OIDC Discovery & JWKS caching).
+- Define custom roles with `POST /v1/admin/tenants/{slug}/roles` separating read-only (`select`), DML (`select`/`insert`/`update`/`delete`), and DDL (`ddl`) privileges per database/table wildcard pattern; bind them to API keys or map them from JWT `roles` claims.
+- Open **SimpleDB Studio (`/ui`)** Connection Settings to switch between **API Key** and **OIDC SSO / JWT** authentication with built-in Web Crypto PKCE S256 login.
+
+### 9.4 Built-In Benchmarks
 
 #### 1. In-Process Engine Micro-Benchmark (Point SELECT, L1 SST, JSON Inverted, Async UPDATE, Window, FK, JSON Schema, Spill-to-Disk, Uncorrelated IN)
 
@@ -728,7 +789,7 @@ Scrape `GET /v1/metrics` on any node. Key metrics include:
   --batch-size 100
 ```
 
-### 9.4 Troubleshooting FAQ
+### 9.5 Troubleshooting FAQ
 
 | Symptom | Resolution |
 |---|---|

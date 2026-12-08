@@ -1,12 +1,24 @@
 use std::sync::Arc; use bytes::Bytes; use dashmap::DashMap; use parking_lot::RwLock; use sha2::{Digest, Sha256};
 use simpledb_common::codec::{encode_catalog_version_key, encode_db_key, encode_next_object_id_key, encode_tenant_next_id_key, encode_tenant_slug_key, encode_tenant_slug_prefix, prefix_end};
-use simpledb_common::{ApiKeyRole, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, TenantContext, TenantId, TenantQuota, TenantStatus, const_time_eq, dec_json, enc_json, now_unix_secs, short_id};
+use simpledb_common::{ApiKeyRole, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, Privilege, RbacGrant, RbacRole, TenantContext, TenantId, TenantQuota, TenantStatus, const_time_eq, dec_json, enc_json, expand_builtin_rbac_role, now_unix_secs, short_id};
 use simpledb_storage::{StorageEngine, WriteOp}; use tokio::sync::Mutex; use uuid::Uuid;
 use crate::schema::{ApiKeyRecord, DatabaseSchema, TenantMeta};
 pub fn hash_api_key(raw: &str) -> String { hex::encode(Sha256::digest(raw.as_bytes())) }
-fn gen_api_key(role: ApiKeyRole) -> (String, ApiKeyRecord) {
+fn gen_api_key(role: ApiKeyRole, rbac_roles: Vec<String>, grants: Vec<RbacGrant>) -> (String, ApiKeyRecord) {
     let raw = format!("{}{}", if role == ApiKeyRole::ReadWrite { "smdb_rw_" } else { "smdb_ro_" }, Uuid::new_v4().simple());
-    (raw.clone(), ApiKeyRecord { key_id: short_id("key", 12), key_hash: hash_api_key(&raw), role, created_at_unix: now_unix_secs() }) }
+    (raw.clone(), ApiKeyRecord { key_id: short_id("key", 12), key_hash: hash_api_key(&raw), role, created_at_unix: now_unix_secs(), rbac_roles, grants }) }
+pub fn resolve_tenant_grants(meta: &TenantMeta, role_names: &[String], direct_grants: &[RbacGrant]) -> Vec<RbacGrant> {
+    let mut out = Vec::new();
+    for rn in role_names {
+        if let Some(custom) = meta.rbac_roles.iter().find(|r| r.name.eq_ignore_ascii_case(rn)) {
+            out.extend(custom.grants.iter().cloned());
+        } else if let Some(builtin) = expand_builtin_rbac_role(rn) {
+            out.extend(builtin);
+        }
+    }
+    out.extend(direct_grants.iter().cloned());
+    out
+}
 pub fn is_valid_tenant_slug(slug: &str) -> bool { !slug.is_empty() && slug.len() <= 64 && slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') }
 pub struct TenantRegistry { engine: Arc<dyn StorageEngine>, cache_by_slug: DashMap<String, (u64, Arc<TenantMeta>)>,
     list_cache: RwLock<Option<(u64, Arc<Vec<TenantMeta>>)>>, write_mu: Mutex<()>, }
@@ -29,7 +41,7 @@ impl TenantRegistry {
         Ok(match self.engine.get_raw(&encode_tenant_next_id_key(), self.engine.visible_lsn()).await? { Some(b) if b.len() == 8 => u64::from_le_bytes(b.as_ref().try_into().unwrap()), _ => DEFAULT_TENANT_ID + 1 })
         } pub async fn bootstrap(&self) -> DbResult<()> { if self.engine.is_read_only() { return Ok(()); }
         let _w = self.write_mu.lock().await; if self.load_fresh(DEFAULT_TENANT_SLUG).await?.is_some() { return Ok(()); }
-        self.persist_new(&TenantMeta { tenant_id: DEFAULT_TENANT_ID, slug: DEFAULT_TENANT_SLUG.into(), status: TenantStatus::Active, quota: TenantQuota::default(), api_keys: Vec::new(), created_at_unix: now_unix_secs() }).await
+        self.persist_new(&TenantMeta { tenant_id: DEFAULT_TENANT_ID, slug: DEFAULT_TENANT_SLUG.into(), status: TenantStatus::Active, quota: TenantQuota::default(), api_keys: Vec::new(), created_at_unix: now_unix_secs(), rbac_roles: Vec::new() }).await
         } pub fn record_storage_delta(&self, _tid: TenantId, _delta: i64) {}
     pub fn approx_storage_bytes(&self, tid: TenantId) -> u64 { self.engine.tenant_storage_bytes(tid) }
     pub async fn get_tenant_arc(&self, slug: &str) -> DbResult<Option<Arc<TenantMeta>>> {
@@ -53,18 +65,49 @@ impl TenantRegistry {
             None if !auth_on && slug == DEFAULT_TENANT_SLUG => return Ok(TenantContext::default_tenant()),
             None => return Err(DbError::TenantNotFound(slug.into())), };
         if !matches!(meta.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) { return Err(DbError::TenantSuspended(slug.into())); }
-        let role = match raw_key {
-            Some(raw) => { let h = hash_api_key(raw); meta.api_keys.iter().find(|k| const_time_eq(k.key_hash.as_bytes(), h.as_bytes())).map(|k| k.role).ok_or_else(|| DbError::Unauthorized("invalid tenant API key".into()))? }
+        let (role, principal, rbac_roles, grants) = match raw_key {
+            Some(raw) => {
+                let h = hash_api_key(raw);
+                let rec = meta.api_keys.iter().find(|k| const_time_eq(k.key_hash.as_bytes(), h.as_bytes())).ok_or_else(|| DbError::Unauthorized("invalid tenant API key".into()))?;
+                let eff_grants = if !rec.rbac_roles.is_empty() || !rec.grants.is_empty() {
+                    resolve_tenant_grants(&meta, &rec.rbac_roles, &rec.grants)
+                } else { Vec::new() };
+                (rec.role, format!("apikey:{}", rec.key_id), rec.rbac_roles.clone(), eff_grants)
+            }
             None if auth_on => return Err(DbError::Unauthorized("missing Authorization Bearer API key".into())),
-            None => ApiKeyRole::ReadWrite, };
-        Ok(TenantContext { tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(), migrating_read_only: meta.status == TenantStatus::MigratingReadOnly })
-        } pub async fn create_tenant(&self, slug: String, quota: Option<TenantQuota>) -> DbResult<(TenantMeta, String)> {
+            None => (ApiKeyRole::ReadWrite, "anonymous".into(), Vec::new(), Vec::new()),
+        };
+        Ok(TenantContext { tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(), migrating_read_only: meta.status == TenantStatus::MigratingReadOnly, principal, rbac_roles, grants })
+    }
+    pub async fn authenticate_jwt_principal(&self, slug: &str, subject: String, role_names: Vec<String>, direct_grants: Vec<RbacGrant>, default_role: &str) -> DbResult<TenantContext> {
+        let meta = match self.get_tenant_arc(slug).await? {
+            Some(m) => m,
+            None if slug == DEFAULT_TENANT_SLUG => Arc::new(TenantMeta { tenant_id: DEFAULT_TENANT_ID, slug: DEFAULT_TENANT_SLUG.into(), status: TenantStatus::Active, quota: TenantQuota::default(), api_keys: Vec::new(), created_at_unix: now_unix_secs(), rbac_roles: Vec::new() }),
+            None => return Err(DbError::TenantNotFound(slug.into())),
+        };
+        if !matches!(meta.status, TenantStatus::Active | TenantStatus::MigratingReadOnly) {
+            return Err(DbError::TenantSuspended(slug.into()));
+        }
+        let eff_roles = if role_names.is_empty() && direct_grants.is_empty() { vec![default_role.to_string()] } else { role_names };
+        let grants = resolve_tenant_grants(&meta, &eff_roles, &direct_grants);
+        let can_write = grants.iter().any(|g| g.privileges.iter().any(|p| *p != Privilege::Select));
+        let role = if can_write { ApiKeyRole::ReadWrite } else { ApiKeyRole::ReadOnly };
+        Ok(TenantContext {
+            tenant_id: meta.tenant_id, tenant_slug: meta.slug.clone(), role, quota: meta.quota.clone(),
+            migrating_read_only: meta.status == TenantStatus::MigratingReadOnly,
+            principal: format!("oidc:{subject}"), rbac_roles: eff_roles, grants,
+        })
+    }
+    pub async fn create_tenant(&self, slug: String, quota: Option<TenantQuota>) -> DbResult<(TenantMeta, String)> {
         if self.engine.is_read_only() { return Err(DbError::ReadOnly); }
         if !is_valid_tenant_slug(&slug) { return Err(DbError::SemanticError(format!("invalid tenant slug '{slug}'"))); }
         let _w = self.write_mu.lock().await;
-        if let Some(ex) = self.load_fresh(&slug).await? && ex.status != TenantStatus::Deleting { return Err(DbError::TenantExists(slug)); }
-        let (raw, rec) = gen_api_key(ApiKeyRole::ReadWrite);
-        let meta = TenantMeta { tenant_id: self.next_tid().await?, slug, status: TenantStatus::Active, quota: quota.unwrap_or_default(), api_keys: vec![rec], created_at_unix: now_unix_secs() };
+        if let Some(ex) = self.load_fresh(&slug).await? {
+            if ex.status != TenantStatus::Deleting { return Err(DbError::TenantExists(slug)); }
+            self.engine.drop_tenant(ex.tenant_id).await?;
+        }
+        let (raw, rec) = gen_api_key(ApiKeyRole::ReadWrite, Vec::new(), Vec::new());
+        let meta = TenantMeta { tenant_id: self.next_tid().await?, slug, status: TenantStatus::Active, quota: quota.unwrap_or_default(), api_keys: vec![rec], created_at_unix: now_unix_secs(), rbac_roles: Vec::new() };
         self.persist_new(&meta).await?; Ok((meta, raw)) }
     async fn mutate_tenant<R>(&self, slug: &str, f: impl FnOnce(&mut TenantMeta) -> DbResult<R>) -> DbResult<(TenantMeta, R)> {
         if self.engine.is_read_only() { return Err(DbError::ReadOnly); } let _w = self.write_mu.lock().await;
@@ -76,7 +119,27 @@ impl TenantRegistry {
         Ok(self.mutate_tenant(slug, |m| { if let Some(s) = status { m.status = s; }
             if let Some(q) = quota { m.quota = q; } Ok(()) }).await?.0) }
     pub async fn issue_api_key(&self, slug: &str, role: ApiKeyRole) -> DbResult<(ApiKeyRecord, String)> {
-        Ok(self.mutate_tenant(slug, |m| { let (raw, rec) = gen_api_key(role); m.api_keys.push(rec.clone()); Ok((rec, raw)) }).await?.1) }
+        self.issue_api_key_scoped(slug, role, Vec::new(), Vec::new()).await
+    }
+    pub async fn issue_api_key_scoped(&self, slug: &str, role: ApiKeyRole, rbac_roles: Vec<String>, grants: Vec<RbacGrant>) -> DbResult<(ApiKeyRecord, String)> {
+        Ok(self.mutate_tenant(slug, |m| { let (raw, rec) = gen_api_key(role, rbac_roles, grants); m.api_keys.push(rec.clone()); Ok((rec, raw)) }).await?.1)
+    }
+    pub async fn upsert_rbac_role(&self, slug: &str, role: RbacRole) -> DbResult<TenantMeta> {
+        let name = role.name.trim().to_string();
+        if name.is_empty() || name.len() > 64 { return Err(DbError::SemanticError("invalid RBAC role name".into())); }
+        let mut r = role; r.name = name;
+        Ok(self.mutate_tenant(slug, |m| {
+            if let Some(ex) = m.rbac_roles.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&r.name)) { *ex = r; } else { m.rbac_roles.push(r); }
+            Ok(())
+        }).await?.0)
+    }
+    pub async fn delete_rbac_role(&self, slug: &str, role_name: &str) -> DbResult<TenantMeta> {
+        Ok(self.mutate_tenant(slug, |m| {
+            let n = m.rbac_roles.len();
+            m.rbac_roles.retain(|r| !r.name.eq_ignore_ascii_case(role_name));
+            (m.rbac_roles.len() < n).then_some(()).ok_or_else(|| DbError::SemanticError(format!("RBAC role '{role_name}' not found")))
+        }).await?.0)
+    }
     pub async fn revoke_api_key(&self, slug: &str, key_id: &str) -> DbResult<()> {
         self.mutate_tenant(slug, |m| { let n = m.api_keys.len(); m.api_keys.retain(|k| k.key_id != key_id); (m.api_keys.len() < n).then_some(()).ok_or_else(|| DbError::SemanticError(format!("api key '{key_id}' not found"))) }).await.map(|_| ())
         } pub async fn ensure_imported_tenant(&self, mut meta: TenantMeta) -> DbResult<TenantMeta> {

@@ -30,14 +30,7 @@ async fn setup_engine(spill_threshold: usize, spill_dir: Option<String>) -> (tem
 }
 
 fn opts(tx_id: Option<simpledb_common::TxId>) -> QueryRequestOpts {
-    QueryRequestOpts {
-        database: "default".into(),
-        tx_id,
-        durability: Durability::Sync,
-        min_lsn: None,
-        as_of_lsn: None,
-        idempotency_key: None,
-    }
+    QueryRequestOpts { tx_id, ..QueryRequestOpts::default() }
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use std::cmp::Ordering; use std::ops::ControlFlow; use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock}; use chrono::Utc; use dashmap::DashMap; use rust_decimal::Decimal;
+use std::sync::{Arc, OnceLock}; use chrono::Utc; use dashmap::DashMap; use rust_decimal::Decimal; use rust_decimal::prelude::ToPrimitive;
 use simpledb_common::json_schema::CompiledSchema; use simpledb_common::jsonb::{JsonPath, Jsonb, JsonbRef};
 use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, cmp_str_ci};
 use sqlparser::ast::{BinaryOperator, CastKind, DataType as SqlDataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget, ObjectName, TimezoneInfo, UnaryOperator, Value, visit_expressions_mut};
@@ -205,11 +205,23 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             let ge = (!tv.is_null() && !lv.is_null()).then(|| cmp_datum_collation(&tv, &lv, col) != Ordering::Less);
             let le = (!tv.is_null() && !hv.is_null()).then(|| cmp_datum_collation(&tv, &hv, col) != Ordering::Greater);
             Ok(match (ge, le) { (Some(false), _) | (_, Some(false)) => Datum::Bool(*negated), (Some(true), Some(true)) => Datum::Bool(!*negated), _ => Datum::Null })
-            } Expr::Like { negated, expr: t, pattern: p, .. } | Expr::ILike { negated, expr: t, pattern: p, .. } => {
+            } Expr::Like { negated, expr: t, pattern: p, escape_char, .. } | Expr::ILike { negated, expr: t, pattern: p, escape_char, .. } => {
             let ci = matches!(expr, Expr::ILike { .. }) || combine_collation_info(expr_collation_info(t, scope), expr_collation_info(p, scope)).0.is_case_insensitive();
+            let esc = match escape_char {
+                None => Some('\\'),
+                Some(ee) => {
+                    let ev = eval_expr(ee, row, scope)?;
+                    if ev.is_null() { return Ok(Datum::Null); }
+                    let s = ev.to_string_lossy().unwrap_or_default();
+                    let mut chars = s.chars();
+                    let first = chars.next();
+                    if chars.next().is_some() { return Err(DbError::SyntaxError("ESCAPE argument must be a single character".into())); }
+                    first
+                }
+            };
             let (tv, pv) = (eval_expr(t, row, scope)?, eval_expr(p, row, scope)?);
             if tv.is_null() || pv.is_null() { return Ok(Datum::Null); }
-            let m = sql_like_match(&tv.to_string_lossy().unwrap_or_default(), &pv.to_string_lossy().unwrap_or_default(), ci);
+            let m = sql_like_match_escape(&tv.to_string_lossy().unwrap_or_default(), &pv.to_string_lossy().unwrap_or_default(), ci, esc);
             Ok(Datum::Bool(if *negated { !m } else { m })) }
         Expr::Cast { expr: inner, data_type, .. } => eval_expr(inner, row, scope)?.cast_to(&sql_type_to_data_type(data_type)?),
         Expr::Case { operand, conditions, else_result, .. } => {
@@ -221,7 +233,32 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
         Expr::Substring { expr: inner, substring_from, substring_for, .. } => {
             let (s_val, from_val) = (eval_expr(inner, row, scope)?, match substring_from { Some(e) => eval_expr(e, row, scope)?, None => Datum::Int64(1) });
             let for_val = match substring_for { Some(e) => Some(eval_expr(e, row, scope)?), None => None };
-            eval_substring(&s_val, &from_val, for_val.as_ref()) } Expr::Function(func) => eval_function(func, row, scope),
+            eval_substring(&s_val, &from_val, for_val.as_ref()) }
+        Expr::Floor { expr: inner, .. } => eval_floor_ceil(&eval_expr(inner, row, scope)?, true, "FLOOR"),
+        Expr::Ceil { expr: inner, .. } => eval_floor_ceil(&eval_expr(inner, row, scope)?, false, "CEIL"),
+        Expr::Trim { expr: inner, trim_where, trim_what, .. } => {
+            let v = eval_expr(inner, row, scope)?;
+            if v.is_null() { return Ok(Datum::Null); }
+            let s = v.to_string_lossy().unwrap_or_default();
+            let what_s = match trim_what {
+                Some(w) => {
+                    let wv = eval_expr(w, row, scope)?;
+                    if wv.is_null() { return Ok(Datum::Null); }
+                    Some(wv.to_string_lossy().unwrap_or_default())
+                }
+                None => None,
+            };
+            let trimmed = match (trim_where, what_s.as_deref()) {
+                (Some(sqlparser::ast::TrimWhereField::Leading), Some(w)) => s.trim_start_matches(w),
+                (Some(sqlparser::ast::TrimWhereField::Trailing), Some(w)) => s.trim_end_matches(w),
+                (_, Some(w)) => s.trim_start_matches(w).trim_end_matches(w),
+                (Some(sqlparser::ast::TrimWhereField::Leading), None) => s.trim_start(),
+                (Some(sqlparser::ast::TrimWhereField::Trailing), None) => s.trim_end(),
+                (_, None) => s.trim(),
+            };
+            Ok(Datum::String(trimmed.to_string()))
+        }
+        Expr::Function(func) => eval_function(func, row, scope),
         other => Err(DbError::Unsupported(format!("unsupported expression: {other}"))), } }
 pub fn eval_predicate(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<bool> { Ok(eval_expr(expr, row, scope)?.as_bool() == Some(true)) }
 fn eval_value(val: &Value) -> DbResult<Datum> { match val { Value::Null => Ok(Datum::Null), Value::Boolean(b) => Ok(Datum::Bool(*b)),
@@ -337,15 +374,50 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "ABS" => match args.first().cloned().unwrap_or(Datum::Null) {
             Datum::Null => Ok(Datum::Null), Datum::Int64(i) => i.checked_abs().map(Datum::Int64).ok_or_else(|| DbError::DataOutOfRange("ABS(BIGINT) overflow".into())),
             Datum::Float64(f) => Ok(Datum::Float64(f.abs())), Datum::Decimal(d) => Ok(Datum::Decimal(d.abs())), _ => Err(DbError::TypeError("ABS expects numeric".into())),
-            }, "ROUND" => { let a = args.first().cloned().unwrap_or(Datum::Null); if a.is_null() { return Ok(Datum::Null); }
-            let dp = args.get(1).and_then(Datum::as_i64).unwrap_or(0).max(0) as u32;
-            if let Some(d) = a.as_decimal() { Ok(Datum::Decimal(d.round_dp(dp))) }
-            else if let Some(f) = a.as_f64() { let k = 10f64.powi(dp as i32); Ok(Datum::Float64((f * k).round() / k)) }
-            else { Err(DbError::TypeError("ROUND expects numeric".into())) } }
-        "FLOOR" => Ok(args.first().and_then(|a| (!a.is_null()).then(|| Datum::Int64(a.as_f64().unwrap_or(0.0).floor() as i64))).unwrap_or(Datum::Null)),
-        "CEIL" | "CEILING" => Ok(args.first().and_then(|a| (!a.is_null()).then(|| Datum::Int64(a.as_f64().unwrap_or(0.0).ceil() as i64))).unwrap_or(Datum::Null)),
+            }, "ROUND" => {
+            let a = args.first().cloned().unwrap_or(Datum::Null);
+            if a.is_null() { return Ok(Datum::Null); }
+            let dp = match args.get(1) {
+                None => 0i64,
+                Some(Datum::Null) => return Ok(Datum::Null),
+                Some(v) => v.as_i64().ok_or_else(|| DbError::TypeError("ROUND precision expects integer".into()))?,
+            };
+            if let Some(d) = a.as_decimal() {
+                if dp >= 0 {
+                    Ok(Datum::Decimal(d.round_dp(dp.min(28) as u32)))
+                } else {
+                    let shift = (-dp) as u64;
+                    if shift >= 29 {
+                        Ok(Datum::Decimal(Decimal::ZERO))
+                    } else {
+                        let factor = Decimal::from(10i128.pow(shift as u32));
+                        let rounded = (d / factor).round_dp(0);
+                        rounded.checked_mul(factor).map(Datum::Decimal).ok_or_else(|| DbError::DataOutOfRange("ROUND(DECIMAL) overflow".into()))
+                    }
+                }
+            } else if let Some(f) = a.as_f64() {
+                if !f.is_finite() { return Ok(Datum::Float64(f)); }
+                if dp >= 0 {
+                    if dp > 300 { Ok(Datum::Float64(f)) } else { let k = 10f64.powi(dp as i32); let v = (f * k).round() / k; Ok(Datum::Float64(if v.is_finite() { v } else { f })) }
+                } else {
+                    let shift = (-dp) as u64;
+                    if shift > 308 { Ok(Datum::Float64(0.0)) } else { let k = 10f64.powi(shift as i32); Ok(Datum::Float64((f / k).round() * k)) }
+                }
+            } else { Err(DbError::TypeError("ROUND expects numeric".into())) }
+        }
+        "FLOOR" | "CEIL" | "CEILING" => {
+            req(1)?;
+            eval_floor_ceil(&args[0], name == "FLOOR", &name)
+        }
         "NOW" | "CURRENT_TIMESTAMP" => Ok(Datum::Timestamp(Utc::now().timestamp_micros())),
-        "UNIX_TIMESTAMP" => Ok(Datum::Int64(Utc::now().timestamp())), "GREATEST" | "LEAST" => {
+        "UNIX_TIMESTAMP" => match args.first() {
+            None => Ok(Datum::Int64(Utc::now().timestamp())),
+            Some(Datum::Null) => Ok(Datum::Null),
+            Some(v) => {
+                let Datum::Timestamp(us) = v.cast_to(&DataType::Timestamp)? else { unreachable!() };
+                Ok(Datum::Int64(us.div_euclid(1_000_000)))
+            }
+        }, "GREATEST" | "LEAST" => {
             if args.iter().any(Datum::is_null) { return Ok(Datum::Null); }
             let col = arg_exprs.iter().fold((Collation::Utf8mb4Bin, Coercibility::Default), |acc, e| combine_collation_info(acc, expr_collation_info(e, scope))).0;
             Ok(if name == "GREATEST" { args.into_iter().max_by(|a, b| cmp_datum_collation(a, b, col)) } else { args.into_iter().min_by(|a, b| cmp_datum_collation(a, b, col)) }.unwrap_or(Datum::Null))
@@ -371,7 +443,7 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
             } Ok(Datum::Jsonb(doc)) } "JSON_REMOVE" => { req(2)?; if args[0].is_null() { return Ok(Datum::Null); }
             let mut doc = datum_to_jsonb(&args[0])?; for p in &args[1..] { doc = doc.json_remove(&*str_path(p)?)?; } Ok(Datum::Jsonb(doc)) }
         "JSON_MERGE_PATCH" => { req(2)?; if args.iter().any(Datum::is_null) { return Ok(Datum::Null); }
-            let mut acc = datum_to_jsonb(&args[0])?; for p in &args[1..] { acc = acc.json_merge_patch(&as_jsonb(p)?.into_owned()); }
+            let mut acc = datum_to_jsonb(&args[0])?; for p in &args[1..] { acc = acc.try_json_merge_patch(&as_jsonb(p)?.into_owned())?; }
             Ok(Datum::Jsonb(acc)) } "JSON_CONTAINS" => { req(2)?; if args[0].is_null() || args[1].is_null() { return Ok(Datum::Null); }
             let (cand, target) = (as_jsonb(&args[1])?, as_jsonb(&args[0])?); if let Some(p) = args.get(2) {
             if p.is_null() { return Ok(Datum::Null); }
@@ -393,13 +465,99 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "JSON_DEPTH" => Ok(match args.first() { Some(a) if !a.is_null() => Datum::Int64(as_jsonb(a)?.as_ref().json_depth() as i64), _ => Datum::Null }),
         "JSON_VALID" => Ok(match args.first() { Some(Datum::Jsonb(_)) => Datum::Bool(true), Some(Datum::String(s)) => Datum::Bool(serde_json::from_str::<serde_json::Value>(s).is_ok()), Some(Datum::Null) | None => Datum::Null, _ => Datum::Bool(false) }),
         _ => Err(DbError::Unsupported(format!("unsupported SQL function '{name}'"))), } }
-fn like_loop<T: Copy + PartialEq>(t: &[T], p: &[T], one: T, any: T, eq: impl Fn(T, T) -> bool) -> bool {
-    let (mut ti, mut pi, mut sp, mut st) = (0, 0, None, 0); while ti < t.len() {
-        if pi < p.len() && (p[pi] == one || eq(p[pi], t[ti])) { ti += 1; pi += 1; }
-        else if pi < p.len() && p[pi] == any { sp = Some(pi); pi += 1; st = ti; } else if let Some(s) = sp { pi = s + 1; st += 1; ti = st; }
-        else { return false; } } while pi < p.len() && p[pi] == any { pi += 1; } pi == p.len() }
-pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool { if text.is_ascii() && pattern.is_ascii() {
-        return like_loop(text.as_bytes(), pattern.as_bytes(), b'_', b'%', |a, b| if case_insensitive { a.eq_ignore_ascii_case(&b) } else { a == b });
+fn eval_floor_ceil(arg: &Datum, is_floor: bool, name: &str) -> DbResult<Datum> {
+    match arg {
+        Datum::Null => Ok(Datum::Null),
+        Datum::Int64(i) => Ok(Datum::Int64(*i)),
+        Datum::Bool(b) => Ok(Datum::Int64(i64::from(*b))),
+        Datum::Decimal(d) => {
+            let r = if is_floor { d.floor() } else { d.ceil() };
+            Ok(r.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(r)))
         }
-    let to_u32 = |s: &str| if case_insensitive { s.to_lowercase().chars().map(|c| c as u32).collect::<Vec<_>>() } else { s.chars().map(|c| c as u32).collect::<Vec<_>>() };
-    like_loop(&to_u32(text), &to_u32(pattern), '_' as u32, '%' as u32, |a, b| a == b) }
+        Datum::Float64(f) => {
+            if !f.is_finite() { return Err(DbError::DataOutOfRange(format!("{name} of non-finite float"))); }
+            let r = if is_floor { f.floor() } else { f.ceil() };
+            if r >= (i64::MIN as f64) && r < 9_223_372_036_854_775_808.0 { Ok(Datum::Int64(r as i64)) } else { Ok(Datum::Float64(r)) }
+        }
+        other => {
+            if let Some(d) = other.as_decimal() {
+                let r = if is_floor { d.floor() } else { d.ceil() };
+                Ok(r.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(r)))
+            } else if let Some(f) = other.as_f64() && f.is_finite() {
+                let r = if is_floor { f.floor() } else { f.ceil() };
+                if r >= (i64::MIN as f64) && r < 9_223_372_036_854_775_808.0 { Ok(Datum::Int64(r as i64)) } else { Ok(Datum::Float64(r)) }
+            } else { Err(DbError::TypeError(format!("{name} expects numeric"))) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LikePat<T> { Any, One, Lit(T) }
+
+fn compile_like_pat<T: Copy + PartialEq>(p: &[T], one: T, any: T, esc: Option<T>) -> Vec<LikePat<T>> {
+    let mut out = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        if esc == Some(p[i]) {
+            if i + 1 < p.len() { out.push(LikePat::Lit(p[i + 1])); i += 2; } else { out.push(LikePat::Lit(p[i])); i += 1; }
+        } else if p[i] == any {
+            if !matches!(out.last(), Some(LikePat::Any)) { out.push(LikePat::Any); }
+            i += 1;
+        } else if p[i] == one {
+            out.push(LikePat::One);
+            i += 1;
+        } else {
+            out.push(LikePat::Lit(p[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn like_loop<T: Copy + PartialEq>(t: &[T], p: &[LikePat<T>], eq: impl Fn(T, T) -> bool) -> bool {
+    let (mut ti, mut pi, mut sp, mut st) = (0, 0, None, 0);
+    while ti < t.len() {
+        match p.get(pi).copied() {
+            Some(LikePat::One) => { ti += 1; pi += 1; }
+            Some(LikePat::Lit(pc)) if eq(pc, t[ti]) => { ti += 1; pi += 1; }
+            Some(LikePat::Any) => { sp = Some(pi); pi += 1; st = ti; }
+            _ => if let Some(s) = sp { pi = s + 1; st += 1; ti = st; } else { return false; }
+        }
+    }
+    while matches!(p.get(pi), Some(LikePat::Any)) { pi += 1; }
+    pi == p.len()
+}
+
+pub fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    sql_like_match_escape(text, pattern, case_insensitive, Some('\\'))
+}
+
+pub fn sql_like_match_escape(text: &str, pattern: &str, case_insensitive: bool, escape_char: Option<char>) -> bool {
+    if text.is_ascii() && pattern.is_ascii() && escape_char.is_none_or(|c| c.is_ascii()) {
+        let pat = compile_like_pat(pattern.as_bytes(), b'_', b'%', escape_char.map(|c| c as u8));
+        return like_loop(text.as_bytes(), &pat, |a, b| if case_insensitive { a.eq_ignore_ascii_case(&b) } else { a == b });
+    }
+    let norm = |c: char| if case_insensitive { c.to_lowercase().next().unwrap_or(c) } else { c };
+    let t_chars: Vec<char> = if case_insensitive { text.to_lowercase().chars().collect() } else { text.chars().collect() };
+    let mut p_toks = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if escape_char == Some(c) {
+            let lit = chars.next().unwrap_or(c);
+            if case_insensitive {
+                for lc in lit.to_lowercase() { p_toks.push(LikePat::Lit(lc)); }
+            } else {
+                p_toks.push(LikePat::Lit(lit));
+            }
+        } else if c == '%' {
+            if !matches!(p_toks.last(), Some(LikePat::Any)) { p_toks.push(LikePat::Any); }
+        } else if c == '_' {
+            p_toks.push(LikePat::One);
+        } else if case_insensitive {
+            for lc in c.to_lowercase() { p_toks.push(LikePat::Lit(lc)); }
+        } else {
+            p_toks.push(LikePat::Lit(norm(c)));
+        }
+    }
+    like_loop(&t_chars, &p_toks, |a, b| a == b)
+}

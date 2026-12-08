@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
-from .client import SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement
+from .client import SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _strip_leading_sql_noise
 
 apilevel = "2.0"
 threadsafety = 1
@@ -85,8 +85,8 @@ def convert_format_placeholders(sql: str) -> str:
                 in_quote = None
             i += 1
             continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            end = sql.find("\n", i + 2)
+        if ch == "#" or (ch == "-" and i + 1 < n and sql[i + 1] == "-"):
+            end = sql.find("\n", i + (1 if ch == "#" else 2))
             if end == -1:
                 out.append(sql[i:])
                 break
@@ -263,7 +263,8 @@ class Connection:
         self._closed = False
 
     def _execute_raw(self, sql: str, params: List[Any]) -> Any:
-        first = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        stripped = _strip_leading_sql_noise(sql)
+        first = stripped.split(None, 1)[0].upper() if stripped else ""
         if self.autocommit or first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
             if self._tx is not None and first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
                 self.commit()

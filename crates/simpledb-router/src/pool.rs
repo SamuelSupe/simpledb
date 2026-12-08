@@ -112,6 +112,36 @@ impl RouterDirectory {
         revs.sort_by_key(|(r, _)| *r);
         if let Some((_, latest_path)) = revs.last() && let Some(raw) = store.get(latest_path).await? { return Ok(Some(dec_json(&raw)?)); }
         store.get(ROUTER_TOPOLOGY_OBJECT_PATH).await?.map(|r| dec_json(&r)).transpose() }
+    fn restore_topology_snapshot(&self, snap: &PersistedRouterTopology) {
+        self.topology_revision.store(snap.revision, Ordering::Release);
+        let keep_cells: std::collections::HashSet<&str> = snap.cells.iter().map(|c| c.cell_id.as_str()).collect();
+        let def_id = self.default_cell.cell_id.clone();
+        self.cells.retain(|cid, _| cid == &def_id || keep_cells.contains(cid.as_str()));
+        for spec in &snap.cells {
+            match self.cells.get(&spec.cell_id) {
+                Some(ex) => {
+                    let p = ex.value().clone();
+                    p.primary_term.store(spec.primary_term, Ordering::Release);
+                    p.set_primary_with_term(spec.primary_url.clone(), (spec.primary_term > 0).then_some(spec.primary_term));
+                    p.sync_replicas(&spec.replica_urls);
+                }
+                None => {
+                    let p = CellPool::new(spec.cell_id.clone(), spec.primary_url.clone(), spec.replica_urls.clone());
+                    if spec.primary_term > 0 { p.primary_term.store(spec.primary_term, Ordering::Release); }
+                    self.cells.insert(spec.cell_id.clone(), p);
+                }
+            }
+            if spec.ha_storage.is_some() || spec.ha_coordinator.is_some() {
+                self.cell_ha_configs.insert(spec.cell_id.clone(), (spec.ha_storage.clone(), spec.ha_coordinator.clone()));
+            } else {
+                self.cell_ha_configs.remove(&spec.cell_id);
+            }
+        }
+        self.tenant_cell_ids.retain(|slug, _| snap.tenant_bindings.contains_key(slug));
+        for (slug, cid) in &snap.tenant_bindings {
+            if self.cells.contains_key(cid) { self.tenant_cell_ids.insert(slug.clone(), cid.clone()); }
+        }
+    }
     async fn apply_loaded_topology(self: &Arc<Self>, topo: PersistedRouterTopology) {
         self.topology_revision.store(topo.revision, Ordering::Release); for spec in topo.cells {
             let pool = match self.cells.get(&spec.cell_id) { Some(ex) => { let p = ex.value().clone();
@@ -122,16 +152,20 @@ impl RouterDirectory {
             self.cells.insert(spec.cell_id.clone(), p.clone()); p } };
             if spec.ha_storage.is_some() || spec.ha_coordinator.is_some() { self.ensure_cell_ha_watcher(spec.cell_id, spec.ha_storage, spec.ha_coordinator).await; }
             self.probe_cell(&pool).await; }
+        self.tenant_cell_ids.retain(|slug, _| topo.tenant_bindings.contains_key(slug));
         for (slug, cid) in topo.tenant_bindings { if self.cells.contains_key(&cid) { self.tenant_cell_ids.insert(slug, cid); } } }
     pub async fn cas_mutate_topology<R>(self: &Arc<Self>, mut mutate: impl FnMut(&Arc<Self>) -> R) -> DbResult<R> {
         let Some(store) = self.topology_store.read().clone() else { return Ok(mutate(self)); };
         let _guard = self.topology_cas_lock.lock().await; for _ in 0..16 { let cur_rev = self.topology_revision.load(Ordering::Acquire);
             if let Some(newer) = self.load_latest_topology_from_store(&store, cur_rev).await? && newer.revision > cur_rev { self.apply_loaded_topology(newer).await; }
-            let (next_rev, out) = (self.topology_revision.load(Ordering::Acquire) + 1, mutate(self));
+            let base_rev = self.topology_revision.load(Ordering::Acquire);
+            let prev_snap = self.export_persisted_topology(base_rev);
+            let (next_rev, out) = (base_rev + 1, mutate(self));
             match store.put_if_not_exists(&router_topology_version_path(next_rev), enc_json(&self.export_persisted_topology(next_rev))?).await {
             Ok(()) => { self.topology_revision.store(next_rev, Ordering::Release);
             if next_rev > ROUTER_TOPOLOGY_KEEP_VERSIONS { let _ = store.delete(&router_topology_version_path(next_rev - ROUTER_TOPOLOGY_KEEP_VERSIONS)).await; }
-            return Ok(out); } Err(ConditionalPutError::AlreadyExists) => continue, Err(ConditionalPutError::Other(e)) => return Err(e), } }
+            return Ok(out); } Err(ConditionalPutError::AlreadyExists) => { self.restore_topology_snapshot(&prev_snap); continue; }
+            Err(ConditionalPutError::Other(e)) => { self.restore_topology_snapshot(&prev_snap); return Err(e); } } }
         Err(DbError::ServerBusy("router topology CAS contention exceeded retry budget".into())) }
     pub async fn persist_topology(self: &Arc<Self>) -> DbResult<()> { self.cas_mutate_topology(|_| ()).await }
     pub async fn sync_topology_from_store(self: &Arc<Self>) -> DbResult<bool> {
@@ -154,7 +188,8 @@ impl RouterDirectory {
             let (l, pool) = (lease?, dir.get_cell(&cell_id)?); if l.term > *lt { *lt = l.term;
             if pool.primary().url != l.advertise_url.trim_end_matches('/') {
             tracing::info!(cell = %cell_id, term = l.term, leader = %l.advertise_url, "Router HA watcher detected new cell leader");
-            return Some((pool, l.term, l.advertise_url)); } } None }; let init = lease_rx.borrow().clone();
+            }
+            return Some((pool, l.term, l.advertise_url)); } None }; let init = lease_rx.borrow().clone();
             if let Some((pool, term, url)) = apply(init, &mut last_term) && pool.set_primary_with_term(url, Some(term)) { dir.probe_cell(&pool).await; }
             loop { tokio::select! { res = s_rx.changed() => { if res.is_err() || *s_rx.borrow() { break; } } res = lease_rx.changed() => {
             if res.is_err() { break; } let cur = lease_rx.borrow().clone();
@@ -181,6 +216,6 @@ impl RouterDirectory {
             let resp = cli.get(format!("{}/v1/health", node.url)).timeout(Duration::from_millis(500)).send().await.ok()?;
             resp.status().is_success().then_some(())?; resp.json::<HealthProbe>().await.ok() }).await;
             match res {
-                Ok(Some(p)) if is_primary || p.role.as_deref() != Some("primary") => { node.healthy.store(true, Ordering::Release); node.observe_lsn(p.visible_lsn); }
+                Ok(Some(p)) if (is_primary && p.role.as_deref() != Some("replica")) || (!is_primary && p.role.as_deref() != Some("primary")) => { node.healthy.store(true, Ordering::Release); node.observe_lsn(p.visible_lsn); }
                 _ => node.healthy.store(false, Ordering::Release),
             } }); } while js.join_next().await.is_some() {} } }

@@ -65,11 +65,28 @@ impl SimpleDbClientBuilder { pub fn new(base_url: impl Into<String>) -> Self { S
             last_lsn: Arc::new(AtomicU64::new(0)), }) } }
 struct ClientInner { http: reqwest::Client, base_url: String, tenant: String, database: String, api_key: Option<String>,
     admin_token: Option<String>, durability: Durability, read_preference: ReadPreference, retry: RetryPolicy, }
-#[derive(Clone)] pub struct SimpleDbClient { inner: Arc<ClientInner>, last_lsn: Arc<AtomicU64> } fn looks_like_write(sql: &str) -> bool {
-    let first = sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-    if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") { let u = sql.to_ascii_uppercase();
+#[derive(Clone)] pub struct SimpleDbClient { inner: Arc<ClientInner>, last_lsn: Arc<AtomicU64> } fn strip_leading_sql_noise(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.find('\n').map_or("", |n| &rest[n + 1..]);
+        } else if let Some(rest) = s.strip_prefix('#') {
+            s = rest.find('\n').map_or("", |n| &rest[n + 1..]);
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.find("*/").map_or("", |n| &rest[n + 2..]);
+        } else if let Some(rest) = s.strip_prefix('(') {
+            s = rest;
+        } else {
+            return s;
+        }
+    }
+}
+fn looks_like_write(sql: &str) -> bool {
+    let trimmed = strip_leading_sql_noise(sql);
+    let first = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") { let u = trimmed.to_ascii_uppercase();
         return ["FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k)); }
-    if first == "WITH" { let u = sql.to_ascii_uppercase();
+    if first == "WITH" { let u = trimmed.to_ascii_uppercase();
         return ["INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k)); }
     !first.is_empty() }
 fn set_hdr(h: &mut HeaderMap, name: &'static str, val: &str) {
@@ -142,7 +159,9 @@ impl SimpleDbClient { pub fn builder(base_url: impl Into<String>) -> SimpleDbCli
             if eof { return None; } match bs.next().await { Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
             Some(Err(e)) => return Some((Err(SdkError::Transport(e)), (bs, buf, true))), None => eof = true, } } });
         Ok(QueryStream { header, rows: Box::pin(rows) }) } pub async fn begin_tx(&self, opts: TxOptions) -> SdkResult<TransactionHandle> {
-        let resp: BeginTxResp = self.post_json("/v1/tx/begin", self.base_headers(None, opts.durability, Some(ReadPreference::Primary)), &json!({ "isolation": opts.isolation, "read_only": opts.read_only }), true).await?;
+        let mut h = self.base_headers(None, opts.durability, Some(ReadPreference::Primary));
+        if self.last_lsn() > 0 { set_hdr(&mut h, "x-db-min-lsn", &self.last_lsn().to_string()); }
+        let resp: BeginTxResp = self.post_json("/v1/tx/begin", h, &json!({ "isolation": opts.isolation, "read_only": opts.read_only }), true).await?;
         self.observe_lsn(resp.read_lsn);
         Ok(TransactionHandle { client: self.clone(), tx_id: resp.tx_id, read_lsn: resp.read_lsn, expires_in_secs: resp.expires_in_secs, durability: opts.durability, finished: false })
         } pub async fn transaction<T, F, Fut>(&self, opts: TxOptions, mut f: F) -> SdkResult<T>

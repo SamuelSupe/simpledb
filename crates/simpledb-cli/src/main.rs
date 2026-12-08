@@ -184,20 +184,34 @@ fn topo_sort_tables(table_ddls: Vec<(String, String)>) -> Vec<(String, String)> 
     ordered.extend(ddl_map); ordered }
 fn split_sql_statements(input: &str) -> Vec<String> {
     let (bytes, mut out, mut cur, mut i) = (input.as_bytes(), Vec::new(), String::new(), 0usize);
-    let (mut quote, mut line_cmt, mut blk_cmt, mut begin_depth, mut word) = (None::<u8>, false, false, 0usize, String::new());
-    let flush_word = |w: &mut String, bd: &mut usize| {
-        if w.eq_ignore_ascii_case("BEGIN") { *bd += 1; } else if w.eq_ignore_ascii_case("END") { *bd = bd.saturating_sub(1); } w.clear(); };
+    let (mut quote, mut line_cmt, mut blk_cmt, mut begin_depth, mut in_trigger, mut prev_word, mut word) = (None::<u8>, false, false, 0usize, false, String::new(), String::new());
+    let flush_word = |w: &mut String, prev: &mut String, in_trig: &mut bool, bd: &mut usize| {
+        if !w.is_empty() {
+            if w.eq_ignore_ascii_case("TRIGGER") && (prev.eq_ignore_ascii_case("CREATE") || prev.eq_ignore_ascii_case("REPLACE")) {
+                *in_trig = true;
+            } else if (w.eq_ignore_ascii_case("BEGIN") && *in_trig) || (w.eq_ignore_ascii_case("CASE") && *bd > 0) {
+                *bd += 1;
+            } else if w.eq_ignore_ascii_case("END") && *bd > 0 {
+                *bd -= 1;
+                if *bd == 0 { *in_trig = false; }
+            }
+            prev.clear();
+            prev.push_str(w);
+            w.clear();
+        }
+    };
     while i < bytes.len() { let b = bytes[i]; if line_cmt { if b == b'\n' { line_cmt = false; cur.push('\n'); } i += 1; continue; }
         if blk_cmt { if b == b'*' && bytes.get(i + 1) == Some(&b'/') { blk_cmt = false; cur.push(' '); i += 2; } else { i += 1; } continue; }
         if let Some(q) = quote {
             if b == b'\\' && q != b'`' && i + 1 < bytes.len() { cur.push('\\'); let ch = input[i + 1..].chars().next().unwrap(); cur.push(ch); i += 1 + ch.len_utf8(); continue; }
             if b == q { if bytes.get(i + 1) == Some(&q) { cur.push(q as char); cur.push(q as char); i += 2; continue; } quote = None; }
             let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); continue; }
-        if b == b'#' || (b == b'-' && bytes.get(i + 1) == Some(&b'-')) { flush_word(&mut word, &mut begin_depth); line_cmt = true; i += if b == b'#' { 1 } else { 2 }; continue; }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') { flush_word(&mut word, &mut begin_depth); blk_cmt = true; i += 2; continue; }
-        if matches!(b, b'\'' | b'"' | b'`') { flush_word(&mut word, &mut begin_depth); quote = Some(b); cur.push(b as char); i += 1; continue; }
-        if b.is_ascii_alphanumeric() || b == b'_' { word.push(b as char); } else { flush_word(&mut word, &mut begin_depth); }
-        if b == b';' && begin_depth == 0 { let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); i += 1; continue;
+        if b == b'#' || (b == b'-' && bytes.get(i + 1) == Some(&b'-') && bytes.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control())) {
+            flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); line_cmt = true; i += if b == b'#' { 1 } else { 2 }; continue; }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); blk_cmt = true; i += 2; continue; }
+        if matches!(b, b'\'' | b'"' | b'`') { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); quote = Some(b); cur.push(b as char); i += 1; continue; }
+        if b.is_ascii_alphanumeric() || b == b'_' { word.push(b as char); } else { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); }
+        if b == b';' && begin_depth == 0 { let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); in_trigger = false; prev_word.clear(); i += 1; continue;
             } let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); }
     let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } out }
 fn deterministic_load_run_id(tenant: &str, database: &str, content: &str) -> String { let mut h = Sha256::new();

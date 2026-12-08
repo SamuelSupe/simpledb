@@ -168,14 +168,16 @@ fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &B
     if path == "/v1/schema" { if extract_query_param(query, "tx_id").is_some() { return (false, ReadPreference::Primary, None); }
         return (true, read_pref, [min_lsn_hdr, extract_query_param(query, "min_lsn").and_then(|v| v.parse().ok()), as_of_hdr, extract_query_param(query, "as_of_lsn").and_then(|v| v.parse().ok())].into_iter().flatten().max());
         }
-    if matches!(path, "/v1/query" | "/v1/query/stream") && header_str(headers, HDR_READONLY).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
-        return (true, read_pref, [min_lsn_hdr, as_of_hdr].into_iter().flatten().max()); }
+    let ro_hdr = matches!(path, "/v1/query" | "/v1/query/stream") && header_str(headers, HDR_READONLY).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if let Ok(peek) = serde_json::from_slice::<RoutingPeek<'_>>(body) {
         if peek.tx_id.is_some_and(|s| !s.is_empty()) { return (false, ReadPreference::Primary, None); }
-        let min_lsn = [min_lsn_hdr, peek.min_lsn, as_of_hdr, peek.as_of_lsn].into_iter().flatten().max(); if path == "/v1/query/batch" {
+        let min_lsn = [min_lsn_hdr, peek.min_lsn, as_of_hdr, peek.as_of_lsn].into_iter().flatten().max();
+        if ro_hdr { return (true, read_pref, min_lsn); }
+        if path == "/v1/query/batch" {
             return (peek.queries.as_ref().is_some_and(|qs| !qs.is_empty() && qs.iter().all(|q| q.sql.as_deref().is_some_and(|s| classify_sql(s) == StatementKind::ReadOnly))), read_pref, min_lsn);
             }
         if let Some(sql) = peek.sql.as_deref() { return (classify_sql(sql) == StatementKind::ReadOnly, read_pref, min_lsn); } }
+    if ro_hdr { return (true, read_pref, [min_lsn_hdr, as_of_hdr].into_iter().flatten().max()); }
     (false, ReadPreference::Primary, min_lsn_hdr) }
 #[allow(clippy::too_many_arguments)] async fn forward_request(
 client: &reqwest::Client, target: &NodeTarget, method: &Method, path_and_query: &str,

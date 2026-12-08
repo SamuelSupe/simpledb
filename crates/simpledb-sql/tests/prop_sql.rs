@@ -21,7 +21,7 @@ async fn new_engine() -> (Arc<SqlEngine>, TenantContext) {
 }
 
 fn opts() -> QueryRequestOpts {
-    QueryRequestOpts { database: "default".into(), tx_id: None, durability: Durability::Async, min_lsn: None, as_of_lsn: None, idempotency_key: None }
+    QueryRequestOpts { durability: Durability::Async, ..QueryRequestOpts::default() }
 }
 
 proptest! {

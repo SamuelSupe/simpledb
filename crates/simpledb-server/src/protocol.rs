@@ -1,7 +1,7 @@
 use axum::Json; use axum::http::{HeaderMap, HeaderValue, StatusCode}; use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use simpledb_catalog::{ApiKeyRecord, CheckConstraintDef, ForeignKeyDef, IndexDef, IndexKind, IndexState, TableSchema, TenantMeta, TriggerEvent, TriggerSchema, TriggerTiming, ViewSchema};
-use simpledb_common::{ApiKeyRole, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_SLUG, Datum, DbError, Durability, Epoch, IsolationLevel, Lsn, NodeRole, TenantId, TenantQuota, TenantStatus};
+use simpledb_common::{ApiKeyRole, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_SLUG, Datum, DbError, Durability, Epoch, IsolationLevel, Lsn, NodeRole, RbacGrant, RbacRole, TenantId, TenantQuota, TenantStatus};
 use simpledb_sql::ExecutionOutput; pub const HDR_TENANT: &str = "x-db-tenant"; pub const HDR_DATABASE: &str = "x-db-database";
 pub const HDR_TX_ID: &str = "x-tx-id"; pub const HDR_IDEMPOTENCY_KEY: &str = "idempotency-key";
 pub const HDR_MIN_LSN: &str = "x-db-min-lsn"; pub const HDR_AS_OF_LSN: &str = "x-db-as-of-lsn";
@@ -9,10 +9,27 @@ pub const HDR_READ_PREFERENCE: &str = "x-db-read-preference"; pub const HDR_READ
 pub const HDR_DURABILITY: &str = "x-db-durability"; pub const HDR_LSN: &str = "x-db-lsn";
 pub const HDR_DURABLE_LSN: &str = "x-db-durable-lsn"; pub const HDR_NODE_ROLE: &str = "x-db-node-role";
 pub const HDR_EXECUTION_MS: &str = "x-db-execution-ms";
+pub const HDR_TIMEOUT_MS: &str = "x-db-timeout-ms";
 #[derive(Debug, Clone, Deserialize, Serialize)] pub struct QueryRequest {
     pub sql: String, #[serde(default)] pub params: Vec<Datum>, #[serde(default)] pub database: Option<String>,
     #[serde(default)] pub tx_id: Option<String>, #[serde(default)] pub min_lsn: Option<Lsn>,
-    #[serde(default)] pub as_of_lsn: Option<Lsn>, #[serde(default)] pub durability: Option<Durability>, }
+    #[serde(default)] pub as_of_lsn: Option<Lsn>, #[serde(default)] pub durability: Option<Durability>,
+    #[serde(default)] pub timeout_ms: Option<u64>, }
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct PrepareRequest {
+    pub sql: String, #[serde(default)] pub name: Option<String>, #[serde(default)] pub database: Option<String>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct ExecutePreparedRequest {
+    pub stmt_id: String, #[serde(default)] pub params: Vec<Datum>, #[serde(default)] pub tx_id: Option<String>,
+    #[serde(default)] pub min_lsn: Option<Lsn>, #[serde(default)] pub as_of_lsn: Option<Lsn>,
+    #[serde(default)] pub durability: Option<Durability>, #[serde(default)] pub timeout_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct UpsertRoleRequest {
+    pub name: String, #[serde(default)] pub grants: Vec<RbacGrant>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct AuthMeResponse {
+    pub authenticated: bool, pub principal: String, pub tenant: String, pub role: ApiKeyRole,
+    pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub is_admin: bool,
+}
 #[derive(Debug, Clone, Serialize)] pub struct QueryResponse {
     pub columns: Vec<ColumnMeta>, pub rows: Vec<Vec<Datum>>, pub rows_affected: u64, pub last_insert_id: Option<u64>,
     pub lsn: Lsn, pub node_role: NodeRole, pub execution_ms: f64, #[serde(skip_serializing_if = "Option::is_none")] pub new_database: Option<String>,
@@ -87,16 +104,32 @@ impl TriggerSchemaSummary {
 #[derive(Debug, Clone, Deserialize, Serialize)] pub struct CreateTenantRequest { pub slug: String, #[serde(default)] pub quota: Option<TenantQuota> }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct CreateTenantResponse { pub tenant: TenantSummary, pub initial_api_key: String }
 #[derive(Debug, Clone, Deserialize, Serialize, Default)] pub struct UpdateTenantRequest { #[serde(default)] pub status: Option<TenantStatus>, #[serde(default)] pub quota: Option<TenantQuota> }
-#[derive(Debug, Clone, Deserialize, Serialize)] pub struct IssueKeyRequest { pub role: ApiKeyRole }
-#[derive(Debug, Clone, Serialize, Deserialize)] pub struct IssueKeyResponse { pub key_id: String, pub role: ApiKeyRole, pub api_key: String }
+#[derive(Debug, Clone, Deserialize, Serialize)] pub struct IssueKeyRequest {
+    pub role: ApiKeyRole,
+    #[serde(default)] pub rbac_roles: Vec<String>,
+    #[serde(default)] pub grants: Vec<RbacGrant>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct IssueKeyResponse {
+    pub key_id: String, pub role: ApiKeyRole, pub api_key: String,
+    #[serde(default)] pub rbac_roles: Vec<String>,
+    #[serde(default)] pub grants: Vec<RbacGrant>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct TenantSummary {
     pub tenant_id: TenantId, pub slug: String, pub status: TenantStatus, pub quota: TenantQuota,
-    pub api_keys: Vec<ApiKeySummary>, pub approx_storage_bytes: u64, pub created_at_unix: u64, }
-#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ApiKeySummary { pub key_id: String, pub role: ApiKeyRole, pub created_at_unix: u64 }
+    pub api_keys: Vec<ApiKeySummary>, pub approx_storage_bytes: u64, pub created_at_unix: u64,
+    #[serde(default)] pub rbac_roles: Vec<RbacRole>, }
+#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ApiKeySummary {
+    pub key_id: String, pub role: ApiKeyRole, pub created_at_unix: u64,
+    #[serde(default)] pub rbac_roles: Vec<String>,
+    #[serde(default)] pub grants: Vec<RbacGrant>,
+}
 impl TenantSummary { pub fn from_meta(m: &TenantMeta, approx_storage_bytes: u64) -> Self { Self {
             tenant_id: m.tenant_id, slug: m.slug.clone(), status: m.status, quota: m.quota.clone(),
-            api_keys: m.api_keys.iter().map(|k: &ApiKeyRecord| ApiKeySummary { key_id: k.key_id.clone(), role: k.role, created_at_unix: k.created_at_unix }).collect(),
-            approx_storage_bytes, created_at_unix: m.created_at_unix, } } }
+            api_keys: m.api_keys.iter().map(|k: &ApiKeyRecord| ApiKeySummary {
+                key_id: k.key_id.clone(), role: k.role, created_at_unix: k.created_at_unix,
+                rbac_roles: k.rbac_roles.clone(), grants: k.grants.clone(),
+            }).collect(),
+            approx_storage_bytes, created_at_unix: m.created_at_unix, rbac_roles: m.rbac_roles.clone(), } } }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct ErrorBody { pub code: u16, pub sql_state: String, pub message: String, pub retryable: bool }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct ErrorResponse { pub error: ErrorBody } pub struct ApiError(pub DbError);
 impl From<DbError> for ApiError { fn from(e: DbError) -> Self { Self(e) } }

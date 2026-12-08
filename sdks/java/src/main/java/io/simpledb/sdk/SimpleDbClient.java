@@ -56,7 +56,10 @@ public final class SimpleDbClient {
         HttpClient.Builder b = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_2)
                 .connectTimeout(Duration.ofMillis(opts.timeoutMs));
-        if (opts.caCertPath != null || opts.clientCertPath != null) {
+        if (opts.caCertPath != null || opts.clientCertPath != null || opts.clientKeyPath != null) {
+            if ((opts.clientCertPath != null && !opts.clientCertPath.isEmpty()) != (opts.clientKeyPath != null && !opts.clientKeyPath.isEmpty())) {
+                throw new IllegalArgumentException("both clientCertPath and clientKeyPath must be provided for mTLS");
+            }
             b.sslContext(buildSslContext(opts.caCertPath, opts.clientCertPath, opts.clientKeyPath));
         }
         this.http = b.build();
@@ -280,10 +283,31 @@ public final class SimpleDbClient {
         return new SimpleDbError(status, status, "HY000", body, status == 429 || status == 502 || status == 503 || status == 504);
     }
 
+    private static String stripLeadingSqlNoise(String sql) {
+        String s = sql;
+        while (true) {
+            s = s.stripLeading();
+            if (s.startsWith("--")) {
+                int nl = s.indexOf('\n');
+                s = nl < 0 ? "" : s.substring(nl + 1);
+            } else if (s.startsWith("#")) {
+                int nl = s.indexOf('\n');
+                s = nl < 0 ? "" : s.substring(nl + 1);
+            } else if (s.startsWith("/*")) {
+                int end = s.indexOf("*/", 2);
+                s = end < 0 ? "" : s.substring(end + 2);
+            } else if (s.startsWith("(")) {
+                s = s.substring(1);
+            } else {
+                return s;
+            }
+        }
+    }
+
     private static boolean looksLikeWrite(String sql) {
-        String t = sql.trim();
+        String t = stripLeadingSqlNoise(sql);
         if (t.isEmpty()) return false;
-        String first = t.split("\\s+", 2)[0].toUpperCase();
+        String first = t.split("\\s+", 2)[0].replaceAll(";+$", "").toUpperCase();
         return switch (first) {
             case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN" -> {
                 String u = t.toUpperCase();

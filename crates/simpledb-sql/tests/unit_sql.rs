@@ -17,7 +17,7 @@ async fn setup_sql() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
     (tmp, sql, TenantContext::default_tenant())
 }
 fn default_opts() -> QueryRequestOpts {
-    QueryRequestOpts { database: "default".into(), tx_id: None, durability: Durability::Sync, min_lsn: None, as_of_lsn: None, idempotency_key: None }
+    QueryRequestOpts::default()
 }
 
 #[tokio::test]
@@ -134,12 +134,13 @@ async fn audit_round3_all_10_sql_and_catalog_severe_bug_regressions() {
     q("INSERT INTO nums VALUES (1), (5), (20)").await.unwrap();
     assert_eq!(q("SELECT id FROM nums WHERE id < '5' ORDER BY id").await.unwrap().rows, q("SELECT id FROM nums WHERE id + 0 < '5' ORDER BY id").await.unwrap().rows);
 
-    // BUG-Q10: UPDATE/DELETE JOIN rejected (no silent wipe), window SELECT * hides __win_0, transitive VIRTUAL generated col
+    // BUG-Q10: UPDATE/DELETE JOIN with empty right table affects 0 rows (no silent wipe!), window SELECT * hides __win_0, transitive VIRTUAL generated col
     q("CREATE TABLE j_a (id INT PRIMARY KEY, v INT)").await.unwrap();
     q("CREATE TABLE j_b (id INT PRIMARY KEY)").await.unwrap();
     q("INSERT INTO j_a VALUES (1, 10), (2, 20)").await.unwrap();
-    assert!(matches!(q("UPDATE j_a JOIN j_b ON j_a.id = j_b.id SET j_a.v = 0").await, Err(DbError::Unsupported(_))));
-    assert!(matches!(q("DELETE j_a FROM j_a JOIN j_b ON j_a.id = j_b.id").await, Err(DbError::Unsupported(_))));
+    assert_eq!(q("UPDATE j_a JOIN j_b ON j_a.id = j_b.id SET j_a.v = 0").await.unwrap().rows_affected, 0);
+    assert_eq!(q("DELETE j_a FROM j_a JOIN j_b ON j_a.id = j_b.id").await.unwrap().rows_affected, 0);
+    assert_eq!(q("SELECT id, v FROM j_a ORDER BY id").await.unwrap().rows, vec![vec![Datum::Int64(1), Datum::Int64(10)], vec![Datum::Int64(2), Datum::Int64(20)]]);
     let wr = q("SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM j_a").await.unwrap();
     assert_eq!(wr.columns.len(), 3, "window SELECT * must NOT leak __win_0: {:?}", wr.columns);
     q("CREATE TABLE gen_t (id INT PRIMARY KEY, a INT, g1 INT GENERATED ALWAYS AS (a + 1) VIRTUAL, g2 INT GENERATED ALWAYS AS (g1 * 2) VIRTUAL)").await.unwrap();
@@ -460,6 +461,7 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
         role: simpledb_common::ApiKeyRole::ReadWrite,
         quota: t2_meta.quota,
         migrating_read_only: false,
+        ..TenantContext::default_tenant()
     };
     let opts_tx = |tx_id| QueryRequestOpts { tx_id, ..default_opts() };
 
@@ -866,5 +868,118 @@ async fn round4_covering_index_reverse_order_by_limit_and_cbo_join_reordering() 
             vec![Datum::Int64(110), Datum::Int64(11), Datum::String("user_4".into())],
             vec![Datum::Int64(120), Datum::Int64(12), Datum::String("user_4".into())],
         ]
+    );
+}
+
+#[tokio::test]
+async fn deep_audit_sql_correctness_regressions() {
+    use rust_decimal::Decimal;
+    use simpledb_common::{DbError, IsolationLevel};
+
+    let (_tmp, sql, tenant) = setup_sql().await;
+    sql.execute(&tenant, default_opts(), "CREATE TABLE audit_t (id INT PRIMARY KEY, a INT, b INT, s VARCHAR(64))", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "INSERT INTO audit_t VALUES (1, 10, 20, '100% legit_val'), (2, 30, 40, '1000 legitXval')", &[]).await.unwrap();
+
+    // 1. FastPlan::PkPointSelect with FOR UPDATE / FOR SHARE MUST be rejected in BEGIN READ ONLY!
+    let (ro_tok, _) = sql.txn_manager().begin(&tenant, IsolationLevel::RepeatableRead, true).unwrap();
+    let mut ro_opts = default_opts();
+    ro_opts.tx_id = Some(ro_tok.tx_id);
+    assert!(matches!(
+        sql.execute(&tenant, ro_opts.clone(), "SELECT id, a FROM audit_t WHERE id = 1 FOR UPDATE", &[]).await,
+        Err(DbError::ReadOnly)
+    ));
+    assert!(matches!(
+        sql.execute(&tenant, ro_opts, "SELECT id, a FROM audit_t WHERE id = 1 FOR SHARE", &[]).await,
+        Err(DbError::ReadOnly)
+    ));
+    sql.txn_manager().rollback(tenant.tenant_id, ro_tok.tx_id).await.unwrap();
+
+    // 2. DROP DATABASE default MUST fail WITHOUT deleting tables or rows in default!
+    assert!(matches!(sql.execute(&tenant, default_opts(), "DROP DATABASE default", &[]).await, Err(DbError::Forbidden(_))));
+    assert_eq!(sql.execute(&tenant, default_opts(), "SELECT COUNT(*) FROM audit_t", &[]).await.unwrap().rows, vec![vec![Datum::Int64(2)]]);
+
+    // 3. ON DUPLICATE KEY UPDATE supports VALUES(col) AND simultaneous assignment (a = b, b = a)!
+    sql.execute(
+        &tenant,
+        default_opts(),
+        "INSERT INTO audit_t (id, a, b, s) VALUES (1, 99, 88, 'proposed') ON DUPLICATE KEY UPDATE a = b, b = a, s = VALUES(s)",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), "SELECT a, b, s FROM audit_t WHERE id = 1", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(20), Datum::Int64(10), Datum::String("proposed".into())]]
+    );
+
+    // 4. Set operations reject mismatched column counts
+    assert!(matches!(
+        sql.execute(&tenant, default_opts(), "SELECT 1, 2 UNION SELECT 3", &[]).await,
+        Err(DbError::SemanticError(_))
+    ));
+
+    // 5. InvertedIndexEqLimit enforces max_scan_rows AND preserves DECIMAL PK scale (no lossy covering decode)!
+    sql.execute(&tenant, default_opts(), "CREATE TABLE inv_dec (id DECIMAL(10,2) PRIMARY KEY, doc JSON NOT NULL)", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "CREATE INDEX idx_inv_dec ON inv_dec (doc) USING INVERTED", &[]).await.unwrap();
+    for i in 1..=5i64 {
+        sql.execute(&tenant, default_opts(), &format!("INSERT INTO inv_dec VALUES ({i}.50, '{{\"tag\":\"hot\"}}')"), &[]).await.unwrap();
+    }
+    let dec_rows = sql.execute(&tenant, default_opts(), "SELECT id, doc->>'$.tag' FROM inv_dec WHERE doc->>'$.tag' = 'hot' LIMIT 2", &[]).await.unwrap().rows;
+    assert_eq!(dec_rows.len(), 2);
+    assert_eq!(dec_rows[0][0].to_string_lossy().unwrap(), "1.50", "DECIMAL PK scale must be preserved");
+    let mut tiny_quota = tenant.clone();
+    tiny_quota.quota.max_scan_rows = 2;
+    assert!(matches!(
+        sql.execute(&tiny_quota, default_opts(), "SELECT id, doc->>'$.tag' FROM inv_dec WHERE doc->>'$.tag' = 'hot' LIMIT 5", &[]).await,
+        Err(DbError::QueryLimitExceeded(_))
+    ));
+
+    // 6. ORDER BY json_col uses semantic Jsonb ordering, NOT memcomparable index bytes!
+    sql.execute(&tenant, default_opts(), "CREATE TABLE j_ord (id INT PRIMARY KEY, j JSON NOT NULL, INDEX idx_j (j))", &[]).await.unwrap();
+    sql.execute(&tenant, default_opts(), "INSERT INTO j_ord VALUES (1, 'true'), (2, '10'), (3, '\"abc\"'), (4, 'null'), (5, '-5')", &[]).await.unwrap();
+    let ordered: Vec<String> = sql.execute(&tenant, default_opts(), "SELECT j FROM j_ord ORDER BY j ASC", &[]).await.unwrap()
+        .rows.into_iter().map(|r| r[0].to_string_lossy().unwrap()).collect();
+    assert_eq!(ordered, vec!["null", "true", "-5", "10", "\"abc\""]);
+
+    // 7. LIKE escape_char (default `\` and custom `ESCAPE '!'`) + LIKE/SUBSTRING in aggregates & subqueries!
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), r"SELECT id FROM audit_t WHERE s LIKE '100\% legit\_val'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(2)]]
+            .into_iter().filter(|_| false).collect::<Vec<_>>() // id=1 was updated to 'proposed', insert fresh row
+    );
+    sql.execute(&tenant, default_opts(), "INSERT INTO audit_t VALUES (3, 1, 2, '100% legit_val')", &[]).await.unwrap();
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), r"SELECT id FROM audit_t WHERE s LIKE '100\% legit\_val'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(3)]]
+    );
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), "SELECT id FROM audit_t WHERE s LIKE '100!% legit!_val' ESCAPE '!'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(3)]]
+    );
+    // SUBSTRING and LIKE wrapping aggregates
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), "SELECT SUBSTRING(MAX(s), 1, 3), MAX(s) LIKE 'pro%' FROM audit_t", &[]).await.unwrap().rows,
+        vec![vec![Datum::String("pro".into()), Datum::Bool(true)]]
+    );
+    // SUBSTRING inside window projection
+    let win_out = sql.execute(&tenant, default_opts(), "SELECT ROW_NUMBER() OVER (ORDER BY id), SUBSTRING(LAG(s) OVER (ORDER BY id), 1, 3) FROM audit_t ORDER BY id", &[]).await.unwrap();
+    assert_eq!(win_out.columns[0].data_type, "BIGINT");
+    assert_eq!(win_out.rows[1][1], Datum::String("pro".into()));
+
+    // 8. ROUND negative/large precision, FLOOR/CEIL type checking & Decimal precision, UNIX_TIMESTAMP(arg)
+    assert_eq!(sql.execute(&tenant, default_opts(), "SELECT ROUND(1234, -2)", &[]).await.unwrap().rows[0][0], Datum::Decimal(Decimal::from(1200)));
+    let r_big = sql.execute(&tenant, default_opts(), "SELECT ROUND(1.25, 500)", &[]).await.unwrap().rows[0][0].clone();
+    assert_eq!(r_big, Datum::Decimal(Decimal::new(125, 2)));
+    assert_eq!(sql.execute(&tenant, default_opts(), "SELECT FLOOR(3.7), CEIL(3.2), TRIM('  hi  '), TRIM(LEADING 'x' FROM 'xxxhi')", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(3), Datum::Int64(4), Datum::String("hi".into()), Datum::String("hi".into())]]);
+    assert!(matches!(sql.execute(&tenant, default_opts(), "SELECT FLOOR('not_a_number')", &[]).await, Err(DbError::TypeError(_))));
+    assert!(matches!(sql.execute(&tenant, default_opts(), "SELECT CEIL('not_a_number')", &[]).await, Err(DbError::TypeError(_))));
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), "SELECT UNIX_TIMESTAMP('2025-01-01 00:00:00')", &[]).await.unwrap().rows[0][0],
+        Datum::Int64(1735689600)
+    );
+
+    // 9. MEMBER OF with escaped quotes and CASE THEN/ELSE
+    assert_eq!(
+        sql.execute(&tenant, default_opts(), r#"SELECT CASE WHEN 1=1 THEN 'it\'s' MEMBER OF ('["it\'s","ok"]') ELSE FALSE END"#, &[]).await.unwrap().rows[0][0],
+        Datum::Bool(true)
     );
 }

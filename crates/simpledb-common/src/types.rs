@@ -10,12 +10,21 @@ pub struct TxToken { pub cell_id: String, pub writer_epoch: Epoch, pub tx_id: Tx
 impl TxToken {
     pub fn new(cell_id: impl Into<String>, writer_epoch: Epoch, tx_id: TxId) -> Self { Self { cell_id: cell_id.into(), writer_epoch, tx_id } }
     pub fn encode(&self) -> String { format!("{}.{}.{}", self.cell_id, self.writer_epoch, self.tx_id) }
-    pub fn decode(raw: &str) -> DbResult<Self> { let mut p = raw.splitn(3, '.'); match (p.next(), p.next(), p.next()) {
-            (Some(c), Some(e), Some(id)) => Ok(Self { cell_id: c.into(),
-            writer_epoch: e.parse().map_err(|_| DbError::TransactionNotFound(format!("invalid tx token epoch: {raw}")))?,
-            tx_id: Uuid::parse_str(id).map_err(|_| DbError::TransactionNotFound(format!("invalid tx token uuid: {raw}")))?, }),
-            _ => Ok(Self { cell_id: DEFAULT_DATABASE.into(), writer_epoch: 0, tx_id: Uuid::parse_str(raw).map_err(|_| DbError::TransactionNotFound(format!("invalid tx token: {raw}")))? }),
-            } } }
+    pub fn decode(raw: &str) -> DbResult<Self> {
+        let mut p = raw.rsplitn(3, '.');
+        match (p.next(), p.next(), p.next()) {
+            (Some(id), Some(e), Some(c)) if !c.is_empty() => Ok(Self {
+                cell_id: c.into(),
+                writer_epoch: e.parse().map_err(|_| DbError::TransactionNotFound(format!("invalid tx token epoch: {raw}")))?,
+                tx_id: Uuid::parse_str(id).map_err(|_| DbError::TransactionNotFound(format!("invalid tx token uuid: {raw}")))?,
+            }),
+            _ => Ok(Self {
+                cell_id: DEFAULT_DATABASE.into(),
+                writer_epoch: 0,
+                tx_id: Uuid::parse_str(raw).map_err(|_| DbError::TransactionNotFound(format!("invalid tx token: {raw}")))?,
+            }),
+        }
+    } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum ApiKeyRole { ReadWrite, ReadOnly }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum TenantStatus { Active, Suspended, Deleting, MigratingReadOnly }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "snake_case")] pub enum IsolationLevel { #[default] RepeatableRead, StrictSnapshot, ReadCommitted }
@@ -23,16 +32,104 @@ impl TxToken {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "snake_case")] pub enum ReadPreference { #[default] Auto, Primary, Replica, ReplicaPrefer }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum NodeRole { Primary, Replica, Router }
 impl fmt::Display for NodeRole { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(match self { Self::Primary => "primary", Self::Replica => "replica", Self::Router => "router" }) } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Privilege { Select, Insert, Update, Delete, Ddl, Admin }
+fn default_rbac_wildcard() -> String { "*".into() }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TenantQuota { pub max_qps: u32, pub max_write_qps: u32, pub max_concurrent_queries: u32, pub max_active_txns: u32, pub max_query_timeout_ms: u64, pub max_scan_rows: u64, pub max_storage_bytes: u64 }
+pub struct RbacGrant {
+    #[serde(default = "default_rbac_wildcard")] pub database: String,
+    #[serde(default = "default_rbac_wildcard")] pub table: String,
+    pub privileges: Vec<Privilege>,
+}
+impl RbacGrant {
+    pub fn all() -> Self { Self { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Ddl, Privilege::Admin] } }
+    pub fn read_only() -> Self { Self { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select] } }
+    pub fn matches_db(&self, db: &str) -> bool { rbac_pattern_matches(&self.database, db) }
+    pub fn matches_table(&self, db: &str, tbl: &str) -> bool { self.matches_db(db) && rbac_pattern_matches(&self.table, tbl) }
+    pub fn allows(&self, priv_req: Privilege) -> bool { self.privileges.contains(&Privilege::Admin) || self.privileges.contains(&priv_req) }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RbacRole { pub name: String, pub grants: Vec<RbacGrant> }
+pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" { return true; }
+    let pl = p.to_ascii_lowercase(); let vl = value.to_ascii_lowercase();
+    if !pl.contains('*') { return pl == vl; }
+    let parts: Vec<&str> = pl.split('*').collect();
+    let mut rest = vl.as_str();
+    if let Some(first) = parts.first() && !first.is_empty() {
+        let Some(r) = rest.strip_prefix(first) else { return false; };
+        rest = r;
+    }
+    if let Some(last) = parts.last() && parts.len() > 1 && !last.is_empty() {
+        let Some(r) = rest.strip_suffix(last) else { return false; };
+        rest = r;
+    }
+    for mid in &parts[1..parts.len().saturating_sub(1)] {
+        if mid.is_empty() { continue; }
+        let Some(pos) = rest.find(mid) else { return false; };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
+}
+pub fn expand_builtin_rbac_role(name: &str) -> Option<Vec<RbacGrant>> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "reader" | "read_only" | "readonly" | "viewer" => Some(vec![RbacGrant::read_only()]),
+        "writer" | "dml" => Some(vec![RbacGrant { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete] }]),
+        "ddl" | "ddl_admin" => Some(vec![RbacGrant { database: "*".into(), table: "*".into(), privileges: vec![Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Ddl] }]),
+        "read_write" | "readwrite" | "admin" | "owner" | "simpledb_admin" => Some(vec![RbacGrant::all()]),
+        _ => None,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TenantQuota {
+    pub max_qps: u32, pub max_write_qps: u32, pub max_concurrent_queries: u32, pub max_active_txns: u32,
+    pub max_query_timeout_ms: u64, pub max_scan_rows: u64, pub max_storage_bytes: u64,
+    pub max_query_memory_bytes: u64, pub max_tenant_memory_bytes: u64,
+}
 impl Default for TenantQuota {
-    fn default() -> Self { Self { max_qps: 10_000_000, max_write_qps: 5_000_000, max_concurrent_queries: 1024, max_active_txns: 1024, max_query_timeout_ms: 30_000, max_scan_rows: 1_000_000, max_storage_bytes: 100 << 30 } }
+    fn default() -> Self { Self { max_qps: 10_000_000, max_write_qps: 5_000_000, max_concurrent_queries: 1024, max_active_txns: 1024, max_query_timeout_ms: 30_000, max_scan_rows: 1_000_000, max_storage_bytes: 100 << 30, max_query_memory_bytes: 64 << 20, max_tenant_memory_bytes: 256 << 20 } }
     }
 #[derive(Debug, Clone)]
-pub struct TenantContext { pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota, pub migrating_read_only: bool }
+pub struct TenantContext {
+    pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota,
+    pub migrating_read_only: bool, pub principal: String, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>,
+}
 impl TenantContext {
-    pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false } }
-    pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only } }
+    pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new() } }
+    pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only }
+    pub fn has_custom_grants(&self) -> bool { !self.grants.is_empty() || !self.rbac_roles.is_empty() }
+    pub fn check_privilege(&self, database: &str, table: Option<&str>, priv_req: Privilege) -> DbResult<()> {
+        if priv_req != Privilege::Select && (self.migrating_read_only || self.role == ApiKeyRole::ReadOnly) {
+            return Err(DbError::ReadOnly);
+        }
+        if database.eq_ignore_ascii_case("information_schema") && priv_req == Privilege::Select {
+            return Ok(());
+        }
+        if !self.has_custom_grants() { return Ok(()); }
+        let ok = self.grants.iter().any(|g| {
+            if !g.allows(priv_req) { return false; }
+            match table {
+                Some(t) => g.matches_table(database, t),
+                None => g.matches_db(database) && (priv_req == Privilege::Select || g.table == "*"),
+            }
+        });
+        if ok { Ok(()) } else {
+            let target = match table { Some(t) => format!("{database}.{t}"), None => database.to_string() };
+            Err(DbError::Forbidden(format!("principal '{}' lacks {:?} privilege on '{}'", self.principal, priv_req, target)))
+        }
+    }
+    pub fn can_see_database(&self, database: &str) -> bool {
+        if !self.has_custom_grants() { return true; }
+        self.grants.iter().any(|g| g.matches_db(database) && !g.privileges.is_empty())
+    }
+    pub fn can_see_table(&self, database: &str, table: &str) -> bool {
+        if !self.has_custom_grants() { return true; }
+        self.grants.iter().any(|g| g.matches_table(database, table) && !g.privileges.is_empty())
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)] #[serde(rename_all = "snake_case")]
 pub enum Collation { #[default] Utf8mb4Bin, Utf8mb4GeneralCi, Utf8mb4UnicodeCi }
 impl Collation { pub fn from_name(n: &str) -> Self { let l = n.trim().trim_matches('`').trim_matches('\'').to_ascii_lowercase();
@@ -101,7 +198,7 @@ impl Datum {
             Self::Null => return None, Self::Bool(b) => if *b { "1" } else { "0" }.into(), Self::Int64(i) => i.to_string(),
             Self::Float64(f) => f.to_string(), Self::Decimal(d) => d.to_string(), Self::String(s) => s.clone(),
             Self::Bytes(b) => String::from_utf8_lossy(b).into_owned(), Self::Jsonb(j) => j.as_ref().to_json_string(),
-            Self::Date(d) => (NaiveDate::from_ymd_opt(1970, 1, 1)? + chrono::Duration::days(*d as i64)).format("%Y-%m-%d").to_string(),
+            Self::Date(d) => NaiveDate::from_ymd_opt(1970, 1, 1)?.checked_add_signed(chrono::Duration::days(*d as i64))?.format("%Y-%m-%d").to_string(),
             Self::Timestamp(us) => DateTime::<Utc>::from_timestamp_micros(*us)?.format("%Y-%m-%d %H:%M:%S%.6f").to_string(), }) }
     pub fn cast_to(&self, ty: &DataType) -> DbResult<Datum> { if self.is_null() { return Ok(Datum::Null); }
         let inner = match self { Self::Jsonb(j) if !matches!(ty, DataType::Json | DataType::Blob | DataType::Varchar(_) | DataType::Text) => Some(j.as_ref().to_datum()), _ => None };
@@ -133,7 +230,7 @@ impl Datum {
             Self::String(s) => Ok(Self::Date((NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| DbError::TypeError(format!("invalid DATE '{s}'")))? - ep).num_days() as i32)),
             _ => Err(te()), } } DataType::DateTime | DataType::Timestamp => match src {
             Self::Timestamp(us) => Ok(Self::Timestamp(*us)), Self::Int64(s) => Ok(Self::Timestamp(s.saturating_mul(1_000_000))),
-            Self::Date(d) => Ok(Self::Timestamp((*d as i64) * 86_400_000_000)), Self::String(s) => parse_timestamp_str(s).map(Self::Timestamp),
+            Self::Date(d) => Ok(Self::Timestamp((*d as i64).checked_mul(86_400_000_000).ok_or_else(|| DbError::DataOutOfRange(format!("DATE {d} out of TIMESTAMP range")))?)), Self::String(s) => parse_timestamp_str(s).map(Self::Timestamp),
             _ => Err(te()), }, DataType::Json => match self {
             Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())), Self::String(s) => Ok(Self::Jsonb(Jsonb::from_json_str(s)?)),
             Self::Bool(b) => Ok(Self::Jsonb(Jsonb::from_serde_value(&serde_json::Value::Bool(*b)))),

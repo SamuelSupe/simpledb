@@ -13,6 +13,18 @@ pub fn replication_sse_stream(primary: Arc<PrimaryStorage>, mut shutdown_rx: wat
         });
     Sse::new(base.take_until(async move { while !*shutdown_rx.borrow() { if shutdown_rx.changed().await.is_err() { break; } } })).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
     }
+const MAX_SSE_BUF_BYTES: usize = 64 * 1024 * 1024;
+fn next_sse_frame(buf: &mut String) -> Option<String> {
+    let (pos, sep_len) = match (buf.find("\n\n"), buf.find("\r\n\r\n")) {
+        (Some(a), Some(b)) if b < a => (b, 4),
+        (Some(a), _) => (a, 2),
+        (None, Some(b)) => (b, 4),
+        (None, None) => return None,
+    };
+    let block = buf[..pos].to_string();
+    buf.drain(..pos + sep_len);
+    Some(block)
+}
 async fn shutdown_signaled(rx: &mut watch::Receiver<bool>) -> bool { rx.changed().await.is_err() || *rx.borrow() }
 pub fn spawn_hybrid_follower(primary_url: String, replica: Arc<ReplicaStorage>, client: reqwest::Client, admin_token: Option<String>, mut shutdown_rx: watch::Receiver<bool>) {
     tokio::spawn(async move { let (events_url, mut backoff_ms) = (format!("{}/internal/events", primary_url.trim_end_matches('/')), 100u64);
@@ -22,8 +34,10 @@ pub fn spawn_hybrid_follower(primary_url: String, replica: Arc<ReplicaStorage>, 
             Ok(resp) if resp.status().is_success() => { backoff_ms = 100; let _ = replica.sync_once().await;
             let (mut stream, mut buf) = (resp.bytes_stream(), String::new()); loop {
             let Some(Ok(bytes)) = (tokio::select! { stop = shutdown_signaled(&mut shutdown_rx) => if stop { return } else { continue }, c = stream.next() => c }) else { break; };
-            buf.push_str(&String::from_utf8_lossy(&bytes)); while let Some(pos) = buf.find("\n\n") { let block = buf[..pos].to_string();
-            buf.drain(..pos + 2); process_sse_block(&client, &primary_url, admin_token.as_deref(), &replica, &block).await; } } } _ => {
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            if buf.len() > MAX_SSE_BUF_BYTES { tracing::warn!("SSE follower frame buffer exceeded limit — reconnecting"); break; }
+            while let Some(block) = next_sse_frame(&mut buf) {
+            process_sse_block(&client, &primary_url, admin_token.as_deref(), &replica, &block).await; } } } _ => {
             tokio::select! { stop = shutdown_signaled(&mut shutdown_rx) => if stop { break }, _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {} }
             backoff_ms = (backoff_ms * 2).min(2_000); } } } }); }
 fn select_ha_sse_target(lease: Option<&LeaseRecord>, fallback: Option<&str>, self_norm: &str) -> Option<String> {
@@ -96,9 +110,8 @@ pub fn spawn_ha_hybrid_follower(
                         };
                         let Some(Ok(bytes)) = next_chunk else { break; };
                         buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(pos) = buf.find("\n\n") {
-                            let block = buf[..pos].to_string();
-                            buf.drain(..pos + 2);
+                        if buf.len() > MAX_SSE_BUF_BYTES { tracing::warn!("HA SSE follower frame buffer exceeded limit — reconnecting"); break; }
+                        while let Some(block) = next_sse_frame(&mut buf) {
                             process_sse_block(&client, &primary_url, admin_token.as_deref(), &replica, &block).await;
                         }
                     }

@@ -16,7 +16,7 @@ impl Hash for SemanticJsonbRef<'_> { fn hash<H: Hasher>(&self, s: &mut H) { self
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] pub struct JsonPath { pub raw: String, pub segments: Vec<PathSegment>, pub has_wildcard: bool }
 fn push_escaped_path_key(out: &mut String, k: &str) { out.push('.');
-    if !k.is_empty() && !k.bytes().any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\\' | b'*')) { out.push_str(k); return; }
+    if !k.is_empty() && k.trim() == k && !k.bytes().any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\\' | b'*') || b.is_ascii_control()) { out.push_str(k); return; }
     out.push('"'); for ch in k.chars() { if matches!(ch, '"' | '\\') { out.push('\\'); } out.push(ch); } out.push('"'); }
 impl JsonPath { pub fn parse(raw: &str) -> DbResult<Self> { let s = raw.trim();
         if !s.starts_with('$') { return Err(DbError::InvalidJson(format!("JSON path must start with '$': {raw}"))); }
@@ -85,7 +85,16 @@ impl Jsonb { pub fn null() -> Self { Self(Bytes::from_static(&[TAG_NULL])) }
     pub fn json_replace(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { self.apply_mod(p, v, Mode::Replace) }
     pub fn json_array_append(&self, p: &JsonPath, v: &Jsonb) -> DbResult<Jsonb> { self.apply_mod(p, v, Mode::ArrayAppend) }
     pub fn json_remove(&self, p: &JsonPath) -> DbResult<Jsonb> { if p.segments.is_empty() { return Err(DbError::InvalidJson("cannot remove root path '$'".into())); } Ok(modify_jsonb(self.as_ref(), &p.segments, None, Mode::Remove).unwrap_or_else(|| self.clone())) }
-    pub fn json_merge_patch(&self, patch: &Jsonb) -> Jsonb { let mut t = self.as_ref().to_serde_value(); merge_patch(&mut t, patch.as_ref().to_serde_value()); Jsonb::from_serde_value(&t) }
+    pub fn json_merge_patch(&self, patch: &Jsonb) -> Jsonb {
+        self.try_json_merge_patch(patch).unwrap_or_else(|_| self.clone())
+    }
+    pub fn try_json_merge_patch(&self, patch: &Jsonb) -> DbResult<Jsonb> {
+        let mut t = self.as_ref().to_serde_value();
+        merge_patch(&mut t, patch.as_ref().to_serde_value(), 0)?;
+        let out = Jsonb::from_serde_value(&t);
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
     }
 impl Serialize for Jsonb { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.as_ref().serialize(s) } }
 impl<'de> Deserialize<'de> for Jsonb { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(Jsonb::from_serde_value(&serde_json::Value::deserialize(d)?)) } }
@@ -286,7 +295,17 @@ fn enc_ref_dir(r: JsonbRef<'_>, st: usize, ep: usize, out: &mut BytesMut) { matc
             TAG_INT32 if s.len() >= 5 => { out[ep] = TAG_INT32; out[ep + 1..ep + 5].copy_from_slice(&s[1..5]); }
             tag => { let (l, vo) = (node_len(s), (out.len() - st) as u32); out.put_slice(&s[..l]); out[ep] = tag; out[ep + 1..ep + 5].copy_from_slice(&vo.to_le_bytes()); }
             }, } }
-fn merge_patch(t: &mut serde_json::Value, p: serde_json::Value) { if let serde_json::Value::Object(pm) = p {
-        if !t.is_object() { *t = serde_json::Value::Object(Default::default()); } let tm = t.as_object_mut().unwrap();
-        for (k, v) in pm { if v.is_null() { tm.remove(&k); } else { merge_patch(tm.entry(k).or_insert(serde_json::Value::Null), v); } }
-        } else { *t = p; } }
+fn merge_patch(t: &mut serde_json::Value, p: serde_json::Value, depth: usize) -> DbResult<()> {
+    if depth > MAX_JSONB_DEPTH {
+        return Err(DbError::InvalidJson("jsonb exceeds max depth".into()));
+    }
+    if let serde_json::Value::Object(pm) = p {
+        if !t.is_object() { *t = serde_json::Value::Object(Default::default()); }
+        let tm = t.as_object_mut().unwrap();
+        for (k, v) in pm {
+            if v.is_null() { tm.remove(&k); }
+            else { merge_patch(tm.entry(k).or_insert(serde_json::Value::Null), v, depth + 1)?; }
+        }
+    } else { *t = p; }
+    Ok(())
+}

@@ -30,14 +30,14 @@ pub fn unique_btree_null_complete(schema: &TableSchema, idx: &IndexDef, non_null
 pub(crate) fn explicit_collation_conflicts(e: &Expr, col_collation: Collation) -> bool { match e {
         Expr::Collate { collation, .. } => Collation::from_name(&collation.to_string()).is_case_insensitive() != col_collation.is_case_insensitive(),
         Expr::Nested(inner) => explicit_collation_conflicts(inner, col_collation), _ => false, } }
-type SeqBounds = (Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool); const MAX_MULTI_POINT_KEYS: usize = 4096;
-fn match_col_sequence_bounds(schema: &TableSchema, rel: Option<&str>, cols: &[String], conjuncts: &[&Expr]) -> Option<SeqBounds> {
+pub(crate) type SeqBounds = (Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool); const MAX_MULTI_POINT_KEYS: usize = 4096;
+pub(crate) fn match_col_sequence_bounds(schema: &TableSchema, rel: Option<&str>, cols: &[String], conjuncts: &[&Expr]) -> Option<SeqBounds> {
     let mut eq_prefix = Vec::new(); for col_name in cols { let col = &schema.columns[schema.column_index(col_name)?];
         let eq = find_col_eq_for(conjuncts, rel, col_name, col.collation).or_else(|| col.generated.as_ref().and_then(|g| find_expr_sql_eq(conjuncts, &g.expr_sql, schema)));
         if let Some(c) = eq.and_then(|v| exact_eq_cast(&v, &col.data_type)).map(|c| normalize_datum_for_collation(&c, col.collation)) { eq_prefix.push(c); continue; }
         if let Some((low, high)) = find_col_range_for(conjuncts, rel, col_name, &col.data_type, col.collation) { return Some((eq_prefix, low, high, true)); }
         break; } (!eq_prefix.is_empty()).then_some((eq_prefix, RangeBound::Unbounded, RangeBound::Unbounded, false)) }
-fn match_col_sequence_in_list(schema: &TableSchema, rel: Option<&str>, cols: &[String], conjuncts: &[&Expr]) -> Option<(usize, Vec<Vec<Datum>>)> {
+pub(crate) fn match_col_sequence_in_list(schema: &TableSchema, rel: Option<&str>, cols: &[String], conjuncts: &[&Expr]) -> Option<(usize, Vec<Vec<Datum>>)> {
     let mut eq_prefix = Vec::new(); for (idx, col_name) in cols.iter().enumerate() {
         let col = &schema.columns[schema.column_index(col_name)?];
         if let Some(v) = find_col_eq_for(conjuncts, rel, col_name, col.collation).and_then(|v| exact_eq_cast(&v, &col.data_type)).map(|c| normalize_datum_for_collation(&c, col.collation)) {
@@ -95,11 +95,11 @@ fn collect_expr_cols(expr: &Expr, schema: &TableSchema, out: &mut HashSet<u16>) 
         let name = match e { Expr::Identifier(id) => Some(id.value.as_str()), Expr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()), _ => None };
         if let Some(n) = name && let Some(ci) = schema.column_index(n) { out.insert(schema.columns[ci].col_id); }
         ControlFlow::<()>::Continue(()) }); }
-fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr { Expr::Nested(i) => collect_and_conjuncts(i, out), Expr::BinaryOp { left, op: BinaryOperator::And, right } => { collect_and_conjuncts(left, out); collect_and_conjuncts(right, out); } other => out.push(other) }
     }
-fn eval_const(expr: &Expr) -> Option<Datum> { eval_expr(expr, &[], &RowScope::default()).ok() }
-fn is_col_ref_for(expr: &Expr, rel: Option<&str>, col: &str) -> bool { match expr {
+pub(crate) fn eval_const(expr: &Expr) -> Option<Datum> { eval_expr(expr, &[], &RowScope::default()).ok() }
+pub(crate) fn is_col_ref_for(expr: &Expr, rel: Option<&str>, col: &str) -> bool { match expr {
         Expr::Identifier(id) => id.value.eq_ignore_ascii_case(col),
         Expr::CompoundIdentifier(ids) => match rel { Some(r) => ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(r) && ids[1].value.eq_ignore_ascii_case(col), None => ids.last().is_some_and(|id| id.value.eq_ignore_ascii_case(col)) },
         Expr::Nested(inner) => is_col_ref_for(inner, rel, col), _ => false, } }
@@ -108,8 +108,8 @@ fn find_eq_matching(conjuncts: &[&Expr], pred: impl Fn(&Expr) -> bool, col_colla
             if let Some(cc) = col_collation && (explicit_collation_conflicts(left, cc) || explicit_collation_conflicts(right, cc)) { continue; }
             if pred(left) && let Some(v) = eval_const(right) && !v.is_null() { return Some(v); }
             if pred(right) && let Some(v) = eval_const(left) && !v.is_null() { return Some(v); } } } None }
-fn find_col_eq_for(c: &[&Expr], rel: Option<&str>, col: &str, collation: Collation) -> Option<Datum> { find_eq_matching(c, |e| is_col_ref_for(e, rel, col), Some(collation)) }
-fn find_col_in_list_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<Vec<Datum>> {
+pub(crate) fn find_col_eq_for(c: &[&Expr], rel: Option<&str>, col: &str, collation: Collation) -> Option<Datum> { find_eq_matching(c, |e| is_col_ref_for(e, rel, col), Some(collation)) }
+pub(crate) fn find_col_in_list_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<Vec<Datum>> {
     for c in conjuncts {
         if let Some((target, set, false)) = parse_in_set_call(c) && is_col_ref_for(target, rel, col) && !explicit_collation_conflicts(target, collation) && set.vals.len() <= MAX_MULTI_POINT_KEYS {
             return Some(set.vals.iter().filter_map(|v| exact_eq_cast(v, col_ty).map(|cd| normalize_datum_for_collation(&cd, collation))).collect());
@@ -127,7 +127,7 @@ fn normalize_expr_key(s: &str) -> String {
             else if c == q { if chars.peek() == Some(&q) { out.push(chars.next().unwrap()); } else { in_quote = None; } }
             } else if c == '\'' || c == '"' { in_quote = Some(c); out.push(c); }
         else if !c.is_whitespace() && c != '`' { out.push(c.to_ascii_lowercase()); } } out }
-fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema) -> Option<Datum> {
+pub(crate) fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema) -> Option<Datum> {
     let (target, parsed, scope) = (normalize_expr_key(idx_sql), crate::row_io::parse_single_expr(idx_sql).ok(), crate::row_io::table_scope(schema, None));
     let col_coll = parsed.as_deref().map_or(Collation::Utf8mb4Bin, |e| crate::expr::expr_collation(e, &scope));
     let cast_inner = parsed.as_deref().and_then(|e| match e { Expr::Cast { expr: i, data_type, .. } => crate::expr::sql_type_to_data_type(data_type).ok().map(|dt| (normalize_expr_key(&i.to_string()), dt)), _ => None });
@@ -138,7 +138,7 @@ fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema) -> Option<
         } else { return None; };
     let v = if let Datum::Jsonb(ref j) = raw && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() { j.as_ref().to_datum() } else { raw };
     Some(normalize_datum_for_collation(&crate::row_io::canonicalize_functional_datum(v), col_coll)) }
-fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> { let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c) }
+pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> { let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c) }
 fn cast_range_bound(d: &Datum, ty: &DataType, is_low: bool, inclusive: bool) -> Option<RangeBound<Datum>> { if d.is_null() { return None; }
     let wrap = |c| if inclusive { RangeBound::Included(c) } else { RangeBound::Excluded(c) }; match ty {
         DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => match d {
@@ -166,7 +166,7 @@ fn tighten_bound<T: Clone>(cur: RangeBound<T>, cand: RangeBound<T>, take_cand: O
             o if o == take_cand => cand,
             Ordering::Equal => if matches!(cur, RangeBound::Excluded(_)) || matches!(cand, RangeBound::Excluded(_)) { RangeBound::Excluded(a.clone()) } else { RangeBound::Included(a.clone()) },
             _ => cur, }, } }
-fn find_col_range_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<(RangeBound<Datum>, RangeBound<Datum>)> {
+pub(crate) fn find_col_range_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<(RangeBound<Datum>, RangeBound<Datum>)> {
     let norm = |b: RangeBound<Datum>| match b { RangeBound::Included(d) => RangeBound::Included(normalize_datum_for_collation(&d, collation)), RangeBound::Excluded(d) => RangeBound::Excluded(normalize_datum_for_collation(&d, collation)), RangeBound::Unbounded => RangeBound::Unbounded };
     let cmp_d = |a: &Datum, b: &Datum| a.cmp_sql(b);
     let (mut low, mut high, mut matched) = (RangeBound::Unbounded, RangeBound::Unbounded, false); for c in conjuncts { match c {
@@ -188,7 +188,7 @@ fn find_col_range_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty:
             low = tighten_bound(low, RangeBound::Included(Datum::String(lo_s.clone())), Ordering::Less, cmp_d);
             if let Some(hi) = next_utf8_prefix(&lo_s) { high = tighten_bound(high, RangeBound::Excluded(Datum::String(hi)), Ordering::Greater, cmp_d); }
             matched = true; } } } _ => {} } } matched.then_some((low, high)) }
-fn match_multivalued_bounds(conjuncts: &[&Expr], idx_sql: &str, elem_type: &DataType) -> Option<(RangeBound<CanonicalJsonVal>, RangeBound<CanonicalJsonVal>)> {
+pub(crate) fn match_multivalued_bounds(conjuncts: &[&Expr], idx_sql: &str, elem_type: &DataType) -> Option<(RangeBound<CanonicalJsonVal>, RangeBound<CanonicalJsonVal>)> {
     let (target, mut low, mut high, mut matched) = (normalize_expr_key(idx_sql), RangeBound::Unbounded, RangeBound::Unbounded, false);
     for expr in conjuncts { match expr { Expr::Function(f) => {
             let (fname, es) = (object_name_last(&f.name).to_ascii_uppercase(), fn_arg_exprs(&f.args));
@@ -210,7 +210,7 @@ fn match_multivalued_bounds(conjuncts: &[&Expr], idx_sql: &str, elem_type: &Data
 pub(crate) fn path_covered(np: &str, depth: usize, opts: &InvertedIndexOptions) -> bool {
     depth <= opts.max_depth && !opts.exclude_paths.iter().any(|ex| np == ex || np.starts_with(&format!("{ex}.")) || np.starts_with(&format!("{ex}[")))
     }
-fn extract_inverted_preds(conjuncts: &[&Expr], rel: Option<&str>, json_col: &str, opts: &InvertedIndexOptions) -> Vec<InvertedPred> {
+pub(crate) fn extract_inverted_preds(conjuncts: &[&Expr], rel: Option<&str>, json_col: &str, opts: &InvertedIndexOptions) -> Vec<InvertedPred> {
     let mut preds = Vec::new(); for c in conjuncts { if let Expr::BinaryOp { left, op, right } = c {
             let ((np, depth, unq, is_wc), ve, eff_op) = if let Some(r) = extract_json_path_ref(left, rel, json_col) { (r, right, op.clone()) }
             else if let Some(r) = extract_json_path_ref(right, rel, json_col) { let Some(f) = flip_cmp(op) else { continue; }; (r, left, f) } else { continue; };

@@ -22,7 +22,8 @@ pub async fn apply_imported_batch(rt: &NodeRuntime, req: ImportTenantBatchReq) -
     let target_meta = rt.sql.tenants().ensure_imported_tenant(req.meta.clone()).await?;
     let (dst_tid, b64, mut ops) = (target_meta.tenant_id, base64::engine::general_purpose::STANDARD, Vec::with_capacity(req.changes.len()));
     if req.reset { let (p, e) = (tenant_key_prefix(dst_tid), tenant_key_end(dst_tid));
-        for (k, _) in rt.sql.storage().scan_raw(&p, &e, rt.sql.storage().visible_lsn()).await? { ops.push(WriteOp::Delete { key: k }); } }
+        let dels: Vec<WriteOp> = rt.sql.storage().scan_raw(&p, &e, rt.sql.storage().visible_lsn()).await?.into_iter().map(|(k, _)| WriteOp::Delete { key: k }).collect();
+        for chunk in dels.chunks(500) { rt.sql.storage().commit_batch(dst_tid, chunk.to_vec(), Durability::Sync).await?; } }
     for item in req.changes {
         let mapped_k = remap_tenant_key(&b64.decode(&item.key_b64).map_err(|e| DbError::Internal(format!("decode key: {e}")))?, dst_tid)?;
         match item.val_b64 {
@@ -46,7 +47,9 @@ pub async fn clone_tenant_at_lsn(rt: &NodeRuntime, req: PitrCloneRequest) -> DbR
             let (prefix, end, idem_prefix) = (tenant_key_prefix(src_meta.tenant_id), tenant_key_end(src_meta.tenant_id), encode_idem_key(src_meta.tenant_id, ""));
             let rows = rt.sql.storage().scan_raw(&prefix, &end, req.as_of_lsn).await?;
             let (dst_p, dst_e) = (tenant_key_prefix(dst_meta.tenant_id), tenant_key_end(dst_meta.tenant_id));
-            let (mut ops, mut count): (Vec<WriteOp>, usize) = (rt.sql.storage().scan_raw(&dst_p, &dst_e, rt.sql.storage().visible_lsn()).await?.into_iter().map(|(k, _)| WriteOp::Delete { key: k }).collect(), 0);
+            let dels: Vec<WriteOp> = rt.sql.storage().scan_raw(&dst_p, &dst_e, rt.sql.storage().visible_lsn()).await?.into_iter().map(|(k, _)| WriteOp::Delete { key: k }).collect();
+            for chunk in dels.chunks(500) { rt.sql.storage().commit_batch(dst_meta.tenant_id, chunk.to_vec(), Durability::Sync).await?; }
+            let (mut ops, mut count): (Vec<WriteOp>, usize) = (Vec::with_capacity(rows.len()), 0);
             for (k, v) in rows {
             if !k.starts_with(&idem_prefix) { ops.push(WriteOp::Put { key: remap_tenant_key(&k, dst_meta.tenant_id)?, value: v }); count += 1; }
             } for chunk in ops.chunks(500) { rt.sql.storage().commit_batch(dst_meta.tenant_id, chunk.to_vec(), Durability::Sync).await?; }
@@ -66,7 +69,11 @@ pub async fn execute_live_migration(state: AppState, registry: Arc<MigrationRegi
     registry.insert(job_id.clone(), status.clone());
     let (pin_name, snap_lsn, mut status_mutated) = (format!("migration_{job_id}"), rt.sql.storage().visible_lsn(), false);
     rt.sql.storage().pin_snapshot(pin_name.clone(), snap_lsn).await?;
-    let outcome = run_migration_stages(&state, &rt, &src_meta, &req, snap_lsn, &mut status, &registry, &mut status_mutated).await;
+    let outcome = if snap_lsn < rt.sql.storage().min_retained_gc_ts() {
+        Err(DbError::Storage(format!("migration snapshot {snap_lsn} precedes compacted GC watermark {}", rt.sql.storage().min_retained_gc_ts())))
+    } else {
+        run_migration_stages(&state, &rt, &src_meta, &req, snap_lsn, &mut status, &registry, &mut status_mutated).await
+    };
     let _ = rt.sql.storage().unpin_snapshot(&pin_name).await; match outcome { Ok(()) => {
             status.phase = "completed".into(); registry.insert(job_id, status.clone());
             state.diagnostics.record_audit("tenant.migrate", "admin", Some(req.tenant_slug), &req.target_cell_id, "ok", format!("job={} keys={} delta={} cutover_lsn={}", status.job_id, status.keys_copied, status.delta_applied, status.cutover_lsn));

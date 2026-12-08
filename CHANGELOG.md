@@ -6,6 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.3.0] - 2026-12-08
+
+### Added
+
+#### True Cost-Based Optimizer (CBO), Table Statistics, Merge Join & Subquery Unnesting
+- **Table Statistics & Histograms (`ANALYZE TABLE` + Auto-Sampling)**: Implemented `ANALYZE TABLE <tbl>` and non-blocking background auto-sampling (`AutoAnalyzeTracker`) persisting `TableStats` (row count, reservoir sample up to 4,096 rows, Chao-extrapolated NDV, Top-8 MCV frequencies, and 32-bucket equi-depth histograms) in the catalog.
+- **Cost-Based Multi-Index Selection**: Unified cost model (`choose_access_path_cbo`) comparing `TableScan`, PK point/multi-point/range scans, and all `Ready` B-Tree / Functional / Multi-Valued / Inverted indexes (with covering-index bonus) using MCV/NDV equality selectivity and histogram range interpolation. `EXPLAIN FORMAT=JSON` now exposes `used_stats`, `rows`, and `cost`.
+- **Hash Join & Merge Join Execution (`choose_physical_join`)**: Added full `MergeJoin` (supporting `INNER`, `LEFT`, and `RIGHT` joins with zero-sort fast path on PK-ordered inputs and residual non-equi predicates) alongside build-smaller `HashJoin` and `INLJ`, preventing large-table join degradation.
+- **Correlated Subquery Unnesting**: Decorrelates correlated `EXISTS` / `NOT EXISTS` (Hash Semi/Anti-Join), correlated `IN` / `NOT IN` (grouped Hash Semi/Anti-Join preserving exact 3-valued SQL `NULL` semantics), and correlated scalar aggregates (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` in `WHERE` and `SELECT` projection, preserving empty-group `COUNT -> 0` and other aggregates -> `NULL`).
+
+#### High-Frequency MySQL Grammar Parity & Prepared Statement Cache
+- **Multi-Table `UPDATE ... JOIN` & `DELETE ... JOIN`**: Full transactional multi-table update/delete with row locking, FK/check constraint enforcement, and trigger firing.
+- **Extended Online `ALTER TABLE` & `RENAME TABLE`**: Added `MODIFY COLUMN`, `CHANGE COLUMN`, `RENAME COLUMN`, `ALTER COLUMN SET/DROP DEFAULT`, `DROP COLUMN`, `ALTER TABLE ... RENAME INDEX|KEY old TO new`, and atomic `RENAME TABLE`.
+- **DML `RETURNING`**: Added `INSERT ... RETURNING`, `UPDATE ... RETURNING`, and `DELETE ... RETURNING`.
+- **Complete `INFORMATION_SCHEMA` & `SHOW` Introspection**: Virtual `INFORMATION_SCHEMA` views (`SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`, `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `VIEWS`, `TRIGGERS`, `ENGINES`) plus `DESCRIBE`, `SHOW INDEX`, `SHOW TABLE STATUS`, `SHOW TRIGGERS`, `SHOW ENGINES`, `SHOW VARIABLES`, `SHOW STATUS`, and `SHOW CREATE DATABASE` — all respecting tenant isolation, `as_of_lsn`, `TableStats`, and RBAC.
+- **Server-Side Prepared Statement Cache**: Added SQL `PREPARE name FROM '...'` / `EXECUTE name USING ...` / `DEALLOCATE PREPARE name` and HTTP APIs (`POST/GET /v1/prepare`, `POST /v1/execute`, `DELETE /v1/prepare/{stmt_id}`) with automatic Primary routing in Router for cache affinity.
+
+#### Multi-Tenant QoS Governance & Compaction I/O Rate Limiting
+- **Per-Query & Per-Tenant Memory Quotas**: Added `TenantQuota.max_query_memory_bytes` (default 64 MiB) and `max_tenant_memory_bytes` (default 256 MiB) with atomic RAII `Drop` accounting (`QueryQos`) and `simpledb_tenant_memory_bytes_in_use` Prometheus gauge.
+- **SQL Statement-Level Timeout**: Cooperative deadline checks across scans, joins, sorting, and DML supporting `QueryRequest.timeout_ms`, `X-DB-Timeout-Ms` header, `/*+ MAX_EXECUTION_TIME(N) */` SQL hint, and `TenantQuota.max_query_timeout_ms`.
+- **Background Compaction I/O Throttling**: Implemented async token-bucket `CompactionIoLimiter` (`StorageConfig.compaction_io_limit_bytes_per_sec` / `--compaction-io-limit-bps` / `SIMPLEDB_COMPACTION_IO_LIMIT_BPS`) to bound background compaction read/write bandwidth and protect online P99 latency.
+
+#### Multi-Cloud Native Object Storage
+- Enabled Apache OpenDAL 0.59 native cloud services (`services-s3`, `services-gcs`, `services-azblob`, `services-oss`, `services-fs`, `services-memory`) with structured configs and URI parsing for **`gs://` / `gcs://` (Google Cloud Storage)**, **`azblob://` (Azure Blob Storage)**, **`oss://` (Alibaba Cloud OSS)**, and **`r2://` (Cloudflare R2)** alongside `s3://`, `file://`, and `memory://`.
+
+#### Fine-Grained DB/Table RBAC & OIDC/JWT SSO (Server + Studio UI)
+- **Database/Table-Level RBAC**: Added `Privilege` (`select`, `insert`, `update`, `delete`, `ddl`, `admin`), wildcard `RbacGrant` rules, custom per-tenant role CRUD endpoints (`GET/POST/DELETE /v1/admin/tenants/{slug}/roles`), scoped API key issuance (`rbac_roles` + `grants`), SQL enforcement across DML/DDL/DQL/FastPlan, and RBAC-filtered `/v1/schema` / `INFORMATION_SCHEMA` / `SHOW` visibility.
+- **OIDC / JWT SSO Authentication**: Added `aws-lc-rs`-backed `OidcVerifier` (`HS256`, `RS256`, `ES256`) with OIDC Discovery + JWKS caching/refresh, `iss`/`aud`/`exp`/`nbf` checks, cross-tenant claim isolation, admin-role elevation, `GET /v1/auth/oidc/config`, and `GET /v1/auth/me`.
+- **SimpleDB Studio OIDC PKCE & JWT Login**: Added Web Crypto PKCE S256 login flow, manual JWT Bearer mode, principal/role badge & sign-out controls, and per-profile `X-DB-Timeout-Ms` setting in embedded Studio UI.
+
+#### GitHub Actions CI & Live E2E Pipeline
+- Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) covering `cargo clippy -D warnings`, workspace tests, live **etcd v3** & **MinIO S3** E2E (`etcd_live_e2e` & `s3_minio_live_e2e`), live 4-language SDK E2E (Go, Python DB-API/SQLAlchemy, TypeScript/Drizzle/Prisma, Java), Studio UI Vitest/build & embedded asset drift check, and Docker Buildx check.
+
+### Fixed
+- Completed a comprehensive workspace-wide correctness & stability audit across storage, transactions, SQL execution, HA failover, router, SDKs, and UI — hardening conditional-put idempotency, dropped-tenant catalog compaction, lock/deadlock cancellation, JSONB & JSON Schema edge cases, SQL window/expression/constraint semantics, HA term fencing, SSE & mTLS handling, and multi-language SDK edge cases.
+
+---
+
 ## [1.2.0] - 2026-12-08
 
 ### Added

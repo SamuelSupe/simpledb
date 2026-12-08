@@ -126,6 +126,8 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
         inTriggerBlock = true;
       } else if (upper === 'BEGIN' && inTriggerBlock) {
         beginEndDepth++;
+      } else if (upper === 'CASE' && beginEndDepth > 0) {
+        beginEndDepth++;
       } else if (upper === 'END' && beginEndDepth > 0) {
         beginEndDepth--;
         if (beginEndDepth === 0) inTriggerBlock = false;

@@ -170,3 +170,89 @@ fn audit_round4_jsonb_dag_bomb_and_iterative_regex_nfa_regressions() {
     assert!(uniq_schema.validate_value(&arr_val).is_ok());
     assert!(uniq_schema.validate_jsonb(Jsonb::from_serde_value(&arr_val).as_ref()).is_ok());
 }
+
+#[test]
+fn deep_audit_common_regressions() {
+    use rust_decimal::Decimal;
+    use simpledb_common::codec::{StoredCell, decode_row_cells, encode_row_cells};
+    use simpledb_common::json_schema::{CompiledSchema, regex_matches};
+    use simpledb_common::jsonb::JsonPath;
+    use simpledb_common::{DataType, Datum, DbError, TxToken};
+
+    // 1. TxToken::decode supports cell_id containing '.'
+    let uuid = uuid::Uuid::new_v4();
+    let tok = TxToken::new("cell.us-east.1", 42, uuid);
+    assert_eq!(TxToken::decode(&tok.encode()).unwrap(), tok);
+
+    // 2. Extreme Datum::Date never panics in to_string_lossy() or cast_to(Timestamp)
+    assert!(Datum::Date(i32::MAX).to_string_lossy().is_none());
+    assert!(Datum::Date(i32::MIN).to_string_lossy().is_none());
+    assert!(matches!(Datum::Date(i32::MAX).cast_to(&DataType::Timestamp), Err(DbError::DataOutOfRange(_))));
+    assert!(matches!(Datum::Date(i32::MIN).cast_to(&DataType::Timestamp), Err(DbError::DataOutOfRange(_))));
+    assert_eq!(Datum::Date(1).cast_to(&DataType::Timestamp).unwrap(), Datum::Timestamp(86_400_000_000));
+
+    // 3. Corrupted CELL_DECIMAL bytes (scale > 28 or bad flag bits) rejected as Corruption
+    let valid_dec = encode_row_cells(&[StoredCell::Inline(Datum::Decimal(Decimal::new(-12345, 28)))]);
+    assert_eq!(decode_row_cells(&valid_dec).unwrap().len(), 1);
+    let mut bad_scale = valid_dec.to_vec();
+    bad_scale[5] = 29; // count(2) + tag(1) + b[0..2](2) -> b[2] = scale
+    assert!(matches!(decode_row_cells(&bad_scale), Err(DbError::Corruption(_))));
+    let mut bad_flags = valid_dec.to_vec();
+    bad_flags[6] = 0x01; // b[3] non-sign bit set
+    assert!(matches!(decode_row_cells(&bad_flags), Err(DbError::Corruption(_))));
+
+    // 4. JsonPath round-trip quotes keys with leading/trailing whitespace
+    let p = JsonPath::parse(r#"$. " a "."b ""#).unwrap_or_else(|_| JsonPath::parse(r#"$." a "."b ""#).unwrap());
+    let norm = p.normalized_inverted_path();
+    assert_eq!(JsonPath::parse(&norm).unwrap().segments, p.segments);
+
+    // 5. try_json_merge_patch enforces MAX_JSONB_DEPTH
+    let mut deep_a = serde_json::json!({"x": 1});
+    let mut deep_b = serde_json::json!({"y": 2});
+    for _ in 0..70 {
+        deep_a = serde_json::json!({"a": deep_a});
+        deep_b = serde_json::json!({"b": deep_b});
+    }
+    let jb_a = Jsonb::from_serde_value(&deep_a);
+    let jb_b = Jsonb::from_serde_value(&deep_b);
+    let mut deep_patch = serde_json::json!({"leaf": 1});
+    for _ in 0..70 {
+        deep_patch = serde_json::json!({"b": deep_patch});
+    }
+    // Constructing a combined >128 depth document via nested patch key
+    let mut nest = serde_json::json!(1);
+    for _ in 0..100 { nest = serde_json::json!({"k": nest}); }
+    let mut wrapper = nest.clone();
+    for _ in 0..35 { wrapper = serde_json::json!({"w": wrapper}); }
+    assert!(jb_a.try_json_merge_patch(&jb_b).is_ok());
+    let base_70 = Jsonb::from_serde_value(&deep_a);
+    let mut patch_target = serde_json::json!({"p": deep_patch});
+    for _ in 0..70 { patch_target = serde_json::json!({"a": patch_target}); }
+    let res = base_70.try_json_merge_patch(&Jsonb::from_serde_value(&patch_target));
+    assert!(matches!(res, Err(DbError::InvalidJson(_))), "expected depth limit error, got {res:?}");
+
+    // 6. Thompson NFA supports groups, nested alternation, bounded quantifiers, and escaped class chars
+    assert!(regex_matches("^(foo|bar)$", "foo"));
+    assert!(regex_matches("^(foo|bar)$", "bar"));
+    assert!(!regex_matches("^(foo|bar)$", "foobar"));
+    assert!(regex_matches(r"^\d{4}-\d{2}-\d{2}$", "2026-12-08"));
+    assert!(!regex_matches(r"^\d{4}-\d{2}-\d{2}$", "2026-12-8"));
+    assert!(regex_matches("^(?:ab|cd){2,3}$", "abcd"));
+    assert!(regex_matches("^(?:ab|cd){2,3}$", "ababab"));
+    assert!(!regex_matches("^(?:ab|cd){2,3}$", "ab"));
+    assert!(!regex_matches("^(?:ab|cd){2,3}$", "abcdabcd"));
+    assert!(regex_matches("^a{0}b$", "b"));
+    assert!(!regex_matches("^a{0}b$", "ab"));
+    assert!(regex_matches("^a{2,}$", "aa"));
+    assert!(regex_matches("^a{2,}$", "aaaaa"));
+    assert!(!regex_matches("^a{2,}$", "a"));
+    // Escaped hyphen in character class must NOT form `\`..`a` range
+    assert!(regex_matches(r"^[\-a]+$", "-a-"));
+    assert!(!regex_matches(r"^[\-a]+$", "_")); // '_' lies between '\\' (92) and 'a' (97)!
+
+    // 7. JSON Schema multipleOf handles u64 > i64::MAX
+    let big_u64 = (i64::MAX as u64) + 1; // 9223372036854775808
+    let ms = CompiledSchema::compile(&serde_json::json!({"multipleOf": big_u64}));
+    assert!(ms.validate_value(&serde_json::json!(big_u64)).is_ok());
+    assert!(ms.validate_value(&serde_json::json!(big_u64 + 1)).is_err());
+}

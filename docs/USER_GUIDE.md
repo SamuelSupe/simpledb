@@ -386,6 +386,44 @@ RELEASE SAVEPOINT sp1;
 -- 最后调用 /v1/tx/commit 提交
 ```
 
+### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法（v1.3）
+
+```sql
+-- 1. 收集表/列直方图、NDV 与 MCV 统计信息（同时后台在累计写入后自动触发采样）
+ANALYZE TABLE employees;
+EXPLAIN FORMAT=JSON SELECT * FROM employees WHERE dept_id = 1 AND salary > 20000;
+
+-- 2. 关联子查询自动去关联（EXISTS / NOT EXISTS / IN / NOT IN / 标量聚合）
+SELECT e.name,
+       (SELECT COUNT(*) FROM orders o WHERE o.emp_id = e.id) AS order_cnt
+FROM employees e
+WHERE EXISTS (SELECT 1 FROM departments d WHERE d.id = e.dept_id AND d.active = 1);
+
+-- 3. 多表 UPDATE ... JOIN / DELETE ... JOIN 与 DML RETURNING
+UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.delta WHERE b.approved = 1;
+DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
+INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
+
+-- 4. 在线 ALTER TABLE 与 RENAME TABLE
+ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
+ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
+ALTER TABLE employees RENAME TO staff;
+
+-- 5. INFORMATION_SCHEMA、SHOW 视图与 SQL Prepared Statement
+SELECT TABLE_NAME, TABLE_ROWS FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'default';
+SHOW INDEX FROM staff;
+SHOW TABLE STATUS LIKE 'st%';
+DESCRIBE staff;
+
+PREPARE find_staff FROM 'SELECT id, email FROM staff WHERE id = ?';
+EXECUTE find_staff USING 99;
+DEALLOCATE PREPARE find_staff;
+
+-- 6. 语句级超时 Hint（也可使用 X-DB-Timeout-Ms 请求头或 timeout_ms 字段）
+SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
+```
+
 ---
 
 ## 6. HTTP/JSON 协议与完整 API 参考
@@ -404,6 +442,7 @@ RELEASE SAVEPOINT sp1;
 | `X-DB-Read-Preference` | 请求 | 读路由策略：`auto`（默认）、`primary`、`replica`（无健康副本返回 `503`）。 |
 | `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
 | `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
+| `X-DB-Timeout-Ms` | 请求 | 单条 SQL 语句执行超时（毫秒），也可通过请求体 `timeout_ms` 或 `/*+ MAX_EXECUTION_TIME(N) */` 指定。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
 
@@ -414,6 +453,9 @@ RELEASE SAVEPOINT sp1;
 | `POST /v1/query` | 单条参数化 SQL 查询：`{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
 | `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
+| `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | 服务端 Prepared Statement 缓存注册、列出与释放（Router 自动路由至 Primary） |
+| `POST /v1/execute` | 按 `stmt_id` 与 `params` 执行已缓存的 Prepared Statement |
+| `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | 获取 OIDC Discovery 公开配置（供 Studio UI PKCE 登录）与查询当前认证主体/RBAC 角色 |
 | `POST /v1/tx/begin` | 开启交互式事务：`{"isolation": "repeatable_read", "read_only": false}` → 返回 `tx_id` |
 | `POST /v1/tx/commit` | 提交交互式事务：`{"tx_id": "..."}`（支持 `Idempotency-Key`） |
 | `POST /v1/tx/rollback` | 回滚交互式事务：`{"tx_id": "..."}` |
@@ -453,8 +495,9 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 | `GET /v1/admin/tenants` | 列出所有租户与精确存储占用 |
 | `POST /v1/admin/tenants` | 创建租户并返回初始密钥：`{"slug": "acme", "quota": {...}}` |
 | `GET / PATCH / DELETE /v1/admin/tenants/{slug}` | 查询 / 更新状态与配额 / 安全删除租户（冻结写入并中止活跃事务） |
-| `POST /v1/admin/tenants/{slug}/keys` | 签发租户 API Key：`{"role": "read_write"}`（支持 `admin` / `read_write` / `read_only`） |
+| `POST /v1/admin/tenants/{slug}/keys` | 签发租户 API Key：`{"role": "read_write", "rbac_roles": ["app_dml"], "grants": [...]}` |
 | `DELETE /v1/admin/tenants/{slug}/keys/{key_id}` | 吊销指定 API Key |
+| `GET / POST /v1/admin/tenants/{slug}/roles` · `DELETE .../roles/{role}` | 管理租户自定义库/表级 RBAC 角色（支持 `select`/`insert`/`update`/`delete`/`ddl`/`admin` 权限分离） |
 | `POST /v1/admin/compact` | 手动触发存储 Compaction |
 
 #### 实时诊断与在线作业
@@ -692,13 +735,31 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 ### 9.2 Prometheus 监控指标
 
 访问任意节点的 `GET /v1/metrics`，重点关注：
-- `simpledb_tenant_queries_total` / `simpledb_tenant_writes_total` / `simpledb_tenant_rate_limited_total` / `simpledb_tenant_approx_storage_bytes`
+- `simpledb_tenant_queries_total` / `simpledb_tenant_writes_total` / `simpledb_tenant_rate_limited_total` / `simpledb_tenant_approx_storage_bytes` / `simpledb_tenant_memory_bytes_in_use`
 - `simpledb_slow_queries_total` / `simpledb_deadlocks_total` / `simpledb_held_locks` / `simpledb_auth_failures_total`
 - `simpledb_visible_lsn` / `simpledb_writer_epoch` / `simpledb_active_txns`
 - `simpledb_block_cache_hits_l1_total` / `simpledb_block_cache_hits_l2_total` / `simpledb_block_cache_misses_total`
 - `simpledb_audit_exported_total` / `simpledb_audit_dropped_total`
 
-### 9.3 内置性能压测工具
+### 9.3 多云对象存储、QoS 治理与细粒度 RBAC / OIDC SSO（v1.3）
+
+#### 1. 多云对象存储 URI（Apache OpenDAL 0.59）
+除 `memory://`、`file:///path`、`s3://bucket/prefix` 外，v1.3.0 原生支持：
+- **Google Cloud Storage**：`gs://my-bucket/cell-1`（支持 `GOOGLE_APPLICATION_CREDENTIALS` / `GCS_ENDPOINT` / `?credential_path=...`）
+- **Azure Blob Storage**：`azblob://my-container/cell-1`（支持 `AZURE_STORAGE_ACCOUNT_NAME` / `AZURE_STORAGE_ACCOUNT_KEY` / `AZURE_STORAGE_SAS_TOKEN`）
+- **阿里云 OSS**：`oss://my-bucket/cell-1?endpoint=https://oss-cn-hangzhou.aliyuncs.com`（支持 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`）
+- **Cloudflare R2**：`r2://my-bucket/cell-1?account_id=<id>`（支持 `CLOUDFLARE_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`）
+
+#### 2. 多租户 QoS 与 Compaction I/O 限速
+- **内存与超时配额**：创建/更新租户时可在 `quota` 中设置 `max_query_memory_bytes`（默认 64 MiB）、`max_tenant_memory_bytes`（默认 256 MiB）、`max_query_timeout_ms`（默认 30s），防止单条大查询拖垮集群。
+- **后台 Compaction I/O 限速**：启动节点时传入 `--compaction-io-limit-bps 67108864`（或环境变量 `SIMPLEDB_COMPACTION_IO_LIMIT_BPS` / JSON 配置 `storage.compaction_io_limit_bytes_per_sec`），平滑限制后台合并带宽，保障在线 P99 延迟。
+
+#### 3. 库/表级 RBAC 与 OIDC/JWT SSO
+- 在节点配置 `simpledb.json` 中启用 `oidc`（支持 `HS256`、`RS256`、`ES256` 与自动 JWKS 缓存刷新）；
+- 通过 `POST /v1/admin/tenants/{slug}/roles` 定义库/表通配权限角色（如 `public_*` 只读、`app.*` DML、`app.*` DDL 独立分离），签发绑定 `rbac_roles` 的 API Key 或通过 OIDC JWT `roles` Claim 映射权限；
+- 打开 **SimpleDB Studio (`/ui`)** 连接弹窗，可切换 **OIDC SSO / JWT** 模式一键发起 PKCE S256 登录或粘贴 JWT，顶栏自动展示当前认证主体与角色。
+
+### 9.4 内置性能压测工具
 
 #### 1. 进程内引擎微基准（测试 SQL / SST / JSON 倒排 / JSON Schema / 窗口 / 外键 / Spill / 子查询）
 
@@ -726,7 +787,7 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
   --batch-size 100
 ```
 
-### 9.4 常见问题排查（FAQ）
+### 9.5 常见问题排查（FAQ）
 
 | 现象 | 排查建议 |
 |---|---|

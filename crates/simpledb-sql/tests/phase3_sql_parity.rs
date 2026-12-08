@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{Datum, Durability, TenantContext};
+use simpledb_common::{Datum, TenantContext};
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
 use simpledb_storage::PrimaryStorage;
 use simpledb_txn::TxnManager;
@@ -26,14 +26,7 @@ async fn setup_engine() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
 }
 
 fn default_opts() -> QueryRequestOpts {
-    QueryRequestOpts {
-        database: "default".into(),
-        tx_id: None,
-        durability: Durability::Sync,
-        min_lsn: None,
-        as_of_lsn: None,
-        idempotency_key: None,
-    }
+    QueryRequestOpts::default()
 }
 
 async fn exec(sql: &SqlEngine, tenant: &TenantContext, q: &str) -> simpledb_sql::ExecutionOutput {

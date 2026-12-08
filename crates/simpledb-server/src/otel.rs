@@ -33,7 +33,7 @@ impl TraceContext { pub fn from_headers_or_new(headers: &HeaderMap) -> Self {
         if let Ok(v) = HeaderValue::from_str(&self.child_traceparent()) { resp.headers_mut().insert(HDR_TRACEPARENT, v); } } }
 pub fn parse_traceparent(raw: &str) -> Option<(String, String, u8)> { let mut parts = raw.trim().split('-');
     let (ver, tid, pid, flags) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    if ver.len() != 2 || !ver.bytes().all(|b| b.is_ascii_hexdigit()) || ver.eq_ignore_ascii_case("ff") || (ver == "00" && parts.next().is_some()) || !is_valid_hex(tid, 32) || !is_valid_hex(pid, 16) || flags.len() != 2 { return None; }
+    if ver.len() != 2 || !ver.bytes().all(|b| b.is_ascii_hexdigit()) || ver.eq_ignore_ascii_case("ff") || (ver == "00" && parts.next().is_some()) || !is_valid_hex(tid, 32) || !is_valid_hex(pid, 16) || flags.len() != 2 || !flags.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     Some((tid.to_ascii_lowercase(), pid.to_ascii_lowercase(), u8::from_str_radix(flags, 16).ok()?)) }
 #[derive(Debug, Clone)] pub struct SpanRecord {
     pub trace_id: String, pub span_id: String, pub parent_span_id: Option<String>, pub name: String, pub kind: u8,

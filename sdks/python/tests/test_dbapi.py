@@ -7,12 +7,16 @@ from simpledb_sdk import SimpleDbDialect, dbapi
 
 class TestDbApiAndSqlAlchemyDialect(unittest.TestCase):
     def test_placeholder_conversion_preserves_quoted_strings(self):
-        sql = "SELECT * FROM t /* keep %s */ WHERE a = %s AND note = '100%% %s kept' AND b = %s -- %s comment"
+        from simpledb_sdk.client import _looks_like_write
+        sql = "SELECT * FROM t /* keep %s */ WHERE a = %s AND note = '100%% %s kept' AND b = %s # %s hash\n-- %s comment"
         converted = dbapi.convert_format_placeholders(sql)
         self.assertEqual(
             converted,
-            "SELECT * FROM t /* keep %s */ WHERE a = ? AND note = '100%% %s kept' AND b = ? -- %s comment",
+            "SELECT * FROM t /* keep %s */ WHERE a = ? AND note = '100%% %s kept' AND b = ? # %s hash\n-- %s comment",
         )
+        self.assertFalse(_looks_like_write("/* leading comment */ SELECT 1"))
+        self.assertTrue(_looks_like_write("-- comment\nINSERT INTO t VALUES (1)"))
+        self.assertFalse(_looks_like_write("(SELECT 1)"))
 
     def test_sqlalchemy_dialect_connect_args(self):
         dialect = SimpleDbDialect()

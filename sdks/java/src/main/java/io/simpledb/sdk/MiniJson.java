@@ -163,7 +163,7 @@ public final class MiniJson {
         }
 
         String parseString() {
-            if (s.charAt(pos) != '"') throw new IllegalArgumentException("expected '\"' at " + pos);
+            if (pos >= s.length() || s.charAt(pos) != '"') throw new IllegalArgumentException("expected '\"' at " + pos);
             pos++;
             StringBuilder sb = new StringBuilder();
             while (pos < s.length()) {
@@ -181,7 +181,13 @@ public final class MiniJson {
                         case 't' -> sb.append('\t');
                         case 'u' -> {
                             if (pos + 4 > s.length()) throw new IllegalArgumentException("truncated unicode escape");
-                            int code = Integer.parseInt(s.substring(pos, pos + 4), 16);
+                            String hex = s.substring(pos, pos + 4);
+                            for (int i = 0; i < 4; i++) {
+                                if (Character.digit(hex.charAt(i), 16) < 0) {
+                                    throw new IllegalArgumentException("invalid unicode escape \\u" + hex);
+                                }
+                            }
+                            int code = Integer.parseInt(hex, 16);
                             pos += 4;
                             sb.append((char) code);
                         }

@@ -32,6 +32,12 @@ pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router,
     loop { let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
         let (tcp, peer) = match accepted { Ok(p) => p, Err(e) => { tracing::warn!("TLS listener accept error: {e}"); continue; } };
         let _ = tcp.set_nodelay(true); let (acc, app) = (acceptor.clone(), router.clone()); tokio::spawn(async move {
-            if let Ok(tls_stream) = acc.accept(tcp).await.inspect_err(|e| tracing::debug!("TLS handshake rejected from {peer}: {e}"))
-            && let Err(e) = HyperAutoBuilder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app)).await
-            { tracing::debug!("TLS connection error from {peer}: {e}"); } }); } }
+            match tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await {
+                Ok(Ok(tls_stream)) => {
+                    if let Err(e) = HyperAutoBuilder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app)).await {
+                        tracing::debug!("TLS connection error from {peer}: {e}");
+                    }
+                }
+                Ok(Err(e)) => tracing::debug!("TLS handshake rejected from {peer}: {e}"),
+                Err(_) => tracing::debug!("TLS handshake timed out from {peer}"),
+            } }); } }

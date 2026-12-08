@@ -1,7 +1,7 @@
 pub mod codec; pub mod config; pub mod error; pub mod json_schema; pub mod jsonb; pub mod types; pub use error::{DbError, DbResult};
 pub use types::{ ApiKeyRole, Collation, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG,
     DataType, DatabaseId, Datum, Durability, Epoch, IndexId, IsolationLevel, Lsn, NodeRole, PathId,
-    ReadPreference, Row, RowBatch, TableId, TenantContext, TenantId, TenantQuota, TenantStatus, TxId, TxToken, cmp_str_ci, };
+    Privilege, RbacGrant, RbacRole, ReadPreference, Row, RowBatch, TableId, TenantContext, TenantId, TenantQuota, TenantStatus, TxId, TxToken, cmp_str_ci, expand_builtin_rbac_role, rbac_pattern_matches, };
 use std::time::{SystemTime, UNIX_EPOCH};
 #[inline] fn since_epoch() -> std::time::Duration { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() }
 #[inline] pub fn now_unix_nanos() -> u64 { since_epoch().as_nanos() as u64 }

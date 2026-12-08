@@ -198,7 +198,10 @@ func NewClient(cfg Config) (*Client, error) {
 			IdleConnTimeout:     90 * time.Second,
 			ForceAttemptHTTP2:   true,
 		}
-		if cfg.CACertPath != "" || cfg.ClientCertPath != "" {
+		if cfg.CACertPath != "" || cfg.ClientCertPath != "" || cfg.ClientKeyPath != "" {
+			if (cfg.ClientCertPath == "") != (cfg.ClientKeyPath == "") {
+				return nil, errors.New("simpledb: both ClientCertPath and ClientKeyPath must be provided for mTLS")
+			}
 			tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 			if cfg.CACertPath != "" {
 				pemBytes, err := os.ReadFile(cfg.CACertPath)
@@ -251,18 +254,49 @@ func (c *Client) observeLSN(lsn uint64) {
 	}
 }
 
+func stripLeadingSQLNoise(sql string) string {
+	s := sql
+	for {
+		s = strings.TrimLeft(s, " \t\r\n")
+		if strings.HasPrefix(s, "--") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = s[idx+1:]
+			} else {
+				return ""
+			}
+		} else if strings.HasPrefix(s, "#") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = s[idx+1:]
+			} else {
+				return ""
+			}
+		} else if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
+				s = s[idx+4:]
+			} else {
+				return ""
+			}
+		} else if strings.HasPrefix(s, "(") {
+			s = s[1:]
+		} else {
+			return s
+		}
+	}
+}
+
 func looksLikeWrite(sql string) bool {
-	fields := strings.Fields(strings.TrimSpace(sql))
+	trimmed := stripLeadingSQLNoise(sql)
+	fields := strings.Fields(trimmed)
 	if len(fields) == 0 {
 		return false
 	}
-	first := strings.ToUpper(fields[0])
+	first := strings.ToUpper(strings.TrimRight(fields[0], ";"))
 	switch first {
 	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN":
-		u := strings.ToUpper(sql)
+		u := strings.ToUpper(trimmed)
 		return strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	case "WITH":
-		u := strings.ToUpper(sql)
+		u := strings.ToUpper(trimmed)
 		return strings.Contains(u, "INSERT") || strings.Contains(u, "UPDATE") || strings.Contains(u, "DELETE") || strings.Contains(u, "REPLACE") ||
 			strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	default:

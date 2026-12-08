@@ -49,8 +49,22 @@ impl TxnWriteBuffer { pub fn new(tx_id: TxId, spill_threshold_bytes: usize, spil
             self.spill = Some(Arc::new(SpillHandle { path, file, buf: Mutex::new(SpillBuf { flushed_pos: 0, write_pos: 0, pending: Vec::with_capacity(SPILL_CAP) }) }));
             } Ok(self.spill.as_ref().unwrap()) } fn spill_inline(&mut self) -> DbResult<()> { if self.inline_bytes() == 0 { return Ok(()); }
         let h = self.ensure_spill()?.clone();
-        for s in self.entries.values_mut() { if let WriteSlot::Inline(Some(ref b)) = *s { let (offset, len) = h.append(b)?; *s = WriteSlot::Spilled { offset, len }; } }
-        for (_, p) in &mut self.undo_log { if let Some(WriteSlot::Inline(Some(ref b))) = *p { let (offset, len) = h.append(b)?; *p = Some(WriteSlot::Spilled { offset, len }); } }
+        for s in self.entries.values_mut() {
+            if let WriteSlot::Inline(Some(ref b)) = *s {
+                let blen = b.len();
+                let (offset, len) = h.append(b)?;
+                *s = WriteSlot::Spilled { offset, len };
+                self.inline_bytes = self.inline_bytes.saturating_sub(blen);
+            }
+        }
+        for (_, p) in &mut self.undo_log {
+            if let Some(WriteSlot::Inline(Some(ref b))) = *p {
+                let blen = b.len();
+                let (offset, len) = h.append(b)?;
+                *p = Some(WriteSlot::Spilled { offset, len });
+                self.undo_inline_bytes = self.undo_inline_bytes.saturating_sub(blen);
+            }
+        }
         self.inline_bytes = 0; self.undo_inline_bytes = 0; Ok(()) }
     pub fn insert(&mut self, key: Bytes, val: Option<Bytes>) -> DbResult<()> { let slot = match val { None => WriteSlot::Inline(None),
             Some(b) => if self.spill.is_some() || self.inline_bytes() + b.len() > self.spill_threshold_bytes {

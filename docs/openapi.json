@@ -2,16 +2,16 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.2.0",
-    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with S3-backed MVCC storage, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
+    "version": "1.3.0",
+    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
     { "url": "/", "description": "Current SimpleDB Server or Router" }
   ],
   "components": {
     "securitySchemes": {
-      "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write or read_only)" },
-      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster / Router administrator token" }
+      "TenantApiKey": { "type": "http", "scheme": "bearer", "description": "Tenant API key (read_write / read_only, with optional RBAC roles & DB/table grants) or OIDC/JWT Bearer token" },
+      "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster / Router administrator token or OIDC JWT with configured admin_role" }
     },
     "parameters": {
       "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
@@ -23,6 +23,7 @@
       "DurabilityHeader": { "name": "X-DB-Durability", "in": "header", "required": false, "schema": { "type": "string", "enum": ["sync", "async"] } },
       "IdempotencyKeyHeader": { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
       "AsyncDdlHeader": { "name": "X-DB-Async-DDL", "in": "header", "required": false, "schema": { "type": "boolean" }, "description": "Return immediately for online CREATE INDEX background backfill" },
+      "TimeoutMsHeader": { "name": "X-DB-Timeout-Ms", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Per-request SQL execution timeout in milliseconds" },
       "TraceparentHeader": { "name": "traceparent", "in": "header", "required": false, "schema": { "type": "string" }, "description": "W3C Trace Context header" }
     },
     "schemas": {
@@ -36,7 +37,8 @@
           "tx_id": { "type": "string" },
           "durability": { "type": "string", "enum": ["sync", "async"] },
           "min_lsn": { "type": "integer" },
-          "as_of_lsn": { "type": "integer" }
+          "as_of_lsn": { "type": "integer" },
+          "timeout_ms": { "type": "integer" }
         }
       },
       "QueryResponse": {
@@ -98,6 +100,51 @@
         "responses": { "200": { "description": "application/x-ndjson stream" } }
       }
     },
+    "/v1/prepare": {
+      "get": {
+        "tags": ["Prepared Statements"],
+        "summary": "List cached server-side prepared statements for the authenticated tenant",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Prepared statement list" } }
+      },
+      "post": {
+        "tags": ["Prepared Statements"],
+        "summary": "Prepare and cache a parameterized SQL statement on the server",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "201": { "description": "Prepared statement metadata and stmt_id" } }
+      }
+    },
+    "/v1/prepare/{stmt_id}": {
+      "delete": {
+        "tags": ["Prepared Statements"],
+        "summary": "Deallocate a server-side prepared statement",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Deallocated" } }
+      }
+    },
+    "/v1/execute": {
+      "post": {
+        "tags": ["Prepared Statements"],
+        "summary": "Execute a server-side prepared statement by stmt_id with bound params",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Query execution response" } }
+      }
+    },
+    "/v1/auth/oidc/config": {
+      "get": {
+        "tags": ["Auth & SSO"],
+        "summary": "Public OIDC configuration and discovered endpoints for Studio UI PKCE SSO",
+        "responses": { "200": { "description": "OIDC public config" } }
+      }
+    },
+    "/v1/auth/me": {
+      "get": {
+        "tags": ["Auth & SSO"],
+        "summary": "Return authenticated principal, tenant, RBAC roles, effective grants, and admin status",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Authenticated identity and RBAC grants" } }
+      }
+    },
     "/v1/tx/begin": {
       "post": {
         "tags": ["Transactions"],
@@ -154,10 +201,17 @@
       "delete": { "tags": ["Admin"], "summary": "Soft-delete and reclaim tenant data", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deleted" } } }
     },
     "/v1/admin/tenants/{slug}/keys": {
-      "post": { "tags": ["Admin"], "summary": "Issue a new read_write or read_only API key", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Issued key" } } }
+      "post": { "tags": ["Admin"], "summary": "Issue a scoped API key (optional rbac_roles and DB/table grants)", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Issued key" } } }
     },
     "/v1/admin/tenants/{slug}/keys/{key_id}": {
       "delete": { "tags": ["Admin"], "summary": "Revoke a tenant API key", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Revoked" } } }
+    },
+    "/v1/admin/tenants/{slug}/roles": {
+      "get": { "tags": ["RBAC"], "summary": "List custom and built-in RBAC roles for a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "RBAC roles" } } },
+      "post": { "tags": ["RBAC"], "summary": "Create or update a custom DB/table RBAC role for a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated tenant summary" } } }
+    },
+    "/v1/admin/tenants/{slug}/roles/{role_name}": {
+      "delete": { "tags": ["RBAC"], "summary": "Delete a custom RBAC role from a tenant", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Role deleted" } } }
     },
     "/v1/admin/compact": { "post": { "tags": ["Admin"], "summary": "Trigger manual LSM compaction", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Compacted" } } } },
     "/v1/admin/diagnostics/slow-queries": { "get": { "tags": ["Diagnostics"], "summary": "Inspect recent slow queries", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Slow query ring buffer" } } } },

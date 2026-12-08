@@ -1007,3 +1007,49 @@ async fn test_k8s_statefulset_symmetric_auto_promote_and_rolling_restart() {
     router.shutdown().await;
     for n in nodes { n.shutdown().await; }
 }
+
+#[tokio::test]
+async fn deep_audit_router_role_health_tx_readonly_routing_and_replica_begin_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        replica_poll_interval_ms: 20,
+        ..StorageConfig::default()
+    };
+    let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", scfg.clone(), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let replica = start_replica_node("127.0.0.1:0".parse().unwrap(), "c1", scfg, TxnConfig::default(), AuthConfig::default(), Some(primary.url())).await.unwrap();
+    let c = http();
+
+    // 1. Replica MUST reject read-write /v1/tx/begin immediately (403 ReadOnly)
+    let rw_beg = c.post(format!("{}/v1/tx/begin", replica.url())).json(&json!({"read_only": false})).send().await.unwrap();
+    assert_eq!(rw_beg.status(), 403, "replica must reject RW /v1/tx/begin");
+
+    // 2. Router pointing its primary_url at a Replica MUST NOT mark primary_healthy = true!
+    let bad_router = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), replica.url(), vec![], RouterOptions::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let bh: Value = c.get(format!("{}/v1/health", bad_router.url())).send().await.unwrap().json().await.unwrap();
+    assert_eq!(bh["primary_healthy"], json!(false), "router must not mark a replica node as a healthy primary");
+    bad_router.shutdown().await;
+
+    // 3. Router with x-db-readonly: 1 header AND tx_id in JSON body MUST still route to Primary (not Replica)!
+    let router = start_router_node_with_options("127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()], RouterOptions::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(c.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "CREATE TABLE r_tx (id INT PRIMARY KEY, v INT)"})).send().await.unwrap().status(), 200);
+    let tx_resp: Value = c.post(format!("{}/v1/tx/begin", router.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx_id = tx_resp["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(c.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "INSERT INTO r_tx VALUES (1, 99)", "tx_id": tx_id})).send().await.unwrap().status(), 200);
+    let q_ro_tx = c.post(format!("{}/v1/query", router.url()))
+        .header("x-db-readonly", "1")
+        .json(&json!({"sql": "SELECT v FROM r_tx WHERE id = 1", "tx_id": tx_id}))
+        .send().await.unwrap();
+    assert_eq!(q_ro_tx.status(), 200, "body tx_id with x-db-readonly header must route to primary and see uncommitted write");
+    assert_eq!(q_ro_tx.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()), Some("primary"));
+    let q_body: Value = q_ro_tx.json().await.unwrap();
+    assert_eq!(q_body["rows"][0][0], json!(99));
+    let _ = c.post(format!("{}/v1/tx/rollback", router.url())).json(&json!({"tx_id": tx_id})).send().await.unwrap();
+
+    router.shutdown().await;
+    replica.shutdown().await;
+    primary.shutdown().await;
+}

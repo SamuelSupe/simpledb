@@ -565,3 +565,179 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
     p.ensure_external_read_durable(p.visible_lsn()).await.unwrap();
     p.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn deep_audit_object_store_idempotent_retry_and_catalog_drop_compaction() {
+    use simpledb_common::codec::encode_db_key;
+    use simpledb_common::config::CoordinatorConfig;
+    use simpledb_storage::coord::{WalEntryRef, build_metadata_backend};
+    use simpledb_storage::manifest::Manifest;
+    use simpledb_storage::store::{ConditionalPutError, ObjectStoreClient};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
+    let backend = build_metadata_backend(&CoordinatorConfig::ObjectStore, store.clone()).await.unwrap();
+
+    // 1. Idempotent retry on AlreadyExists succeeds when bytes match, fences when bytes differ!
+    let wref = WalEntryRef {
+        wal_seq: 1,
+        writer_epoch: 1,
+        max_ts: 1,
+        commit_unix_ms: 1000,
+        object_path: "wal/00000000000000000001.wal".into(),
+        is_fence_marker: false,
+        content_digest: None,
+    };
+    let payload_a = Bytes::from_static(b"same-wal-bytes-epoch-1");
+    let payload_b = Bytes::from_static(b"other-primary-wal-epoch-2");
+    backend.commit_wal_segment(&wref, payload_a.clone(), 1).await.unwrap();
+    assert!(backend.commit_wal_segment(&wref, payload_a, 1).await.is_ok(), "identical WAL retry must be idempotent");
+    assert!(matches!(backend.commit_wal_segment(&wref, payload_b, 1).await, Err(ConditionalPutError::AlreadyExists)), "different WAL bytes must fence");
+
+    let m1 = Manifest { manifest_id: 1, writer_epoch: 1, ..Manifest::initial() };
+    let m1_other = Manifest { manifest_id: 1, writer_epoch: 2, ..Manifest::initial() };
+    backend.commit_manifest(&m1, 1, 0).await.unwrap();
+    assert!(backend.commit_manifest(&m1, 1, 0).await.is_ok(), "identical manifest retry must be idempotent");
+    assert!(matches!(backend.commit_manifest(&m1_other, 2, 0).await, Err(ConditionalPutError::AlreadyExists)), "different manifest bytes must fence");
+
+    // 2. Catalog-only dropped tenant in L2+ SST is physically purged during sweep_deeper compaction!
+    let tmp2 = tempfile::tempdir().unwrap();
+    let cfg2 = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp2.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let p = PrimaryStorage::open(cfg2).await.unwrap();
+    let cat_key = encode_db_key(77, "only_catalog_db");
+    let l1 = p.commit_batch(77, vec![WriteOp::Put { key: cat_key.clone(), value: Bytes::from_static(b"{}") }], Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+    p.compact_now(l1).await.unwrap();
+    assert!(p.compact_level_with_budget(0, 1, l1).await.unwrap(), "push catalog-only tenant SST to L2");
+    p.drop_tenant(77).await.unwrap();
+    let after_drop = p.visible_lsn();
+    p.compact_now(after_drop).await.unwrap();
+    assert_eq!(p.get_raw(&cat_key, after_drop).await.unwrap(), None);
+    // Even querying historical snapshot after bottommost purge sees purged state
+    assert_eq!(p.get_raw(&cat_key, l1).await.unwrap(), None);
+    p.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
+    // 1. Multi-cloud ObjectStoreConfig URI parsing & JSON serialization round-trip
+    let gcs = ObjectStoreConfig::from_uri(
+        "gs://prod-bucket/simpledb/cell1?endpoint=https://storage.googleapis.com&credential_path=/etc/gcp.json",
+    )
+    .unwrap();
+    match &gcs {
+        ObjectStoreConfig::Gcs(c) => {
+            assert_eq!(c.bucket, "prod-bucket");
+            assert_eq!(c.prefix, "simpledb/cell1");
+            assert_eq!(c.endpoint.as_deref(), Some("https://storage.googleapis.com"));
+            assert_eq!(c.credential_path.as_deref(), Some("/etc/gcp.json"));
+        }
+        other => panic!("expected Gcs, got {other:?}"),
+    }
+    let gcs_alias = ObjectStoreConfig::from_uri("gcs://b2/root2").unwrap();
+    assert!(matches!(gcs_alias, ObjectStoreConfig::Gcs(ref c) if c.bucket == "b2" && c.prefix == "root2"));
+
+    let az = ObjectStoreConfig::from_uri(
+        "azblob://my-container/prefix?endpoint=https://acct.blob.core.windows.net&account_name=acct&account_key=c2VjcmV0",
+    )
+    .unwrap();
+    match &az {
+        ObjectStoreConfig::Azblob(c) => {
+            assert_eq!(c.container, "my-container");
+            assert_eq!(c.prefix, "prefix");
+            assert_eq!(c.account_name.as_deref(), Some("acct"));
+            assert_eq!(c.account_key.as_deref(), Some("c2VjcmV0"));
+        }
+        other => panic!("expected Azblob, got {other:?}"),
+    }
+
+    let oss = ObjectStoreConfig::from_uri(
+        "oss://cn-bucket/db?endpoint=https://oss-cn-hangzhou.aliyuncs.com&access_key_id=ak&access_key_secret=sk",
+    )
+    .unwrap();
+    match &oss {
+        ObjectStoreConfig::Oss(c) => {
+            assert_eq!(c.bucket, "cn-bucket");
+            assert_eq!(c.prefix, "db");
+            assert_eq!(c.endpoint.as_deref(), Some("https://oss-cn-hangzhou.aliyuncs.com"));
+            assert_eq!(c.access_key_id.as_deref(), Some("ak"));
+            assert_eq!(c.access_key_secret.as_deref(), Some("sk"));
+        }
+        other => panic!("expected Oss, got {other:?}"),
+    }
+
+    let r2 = ObjectStoreConfig::from_uri(
+        "r2://edge-db/cell-a?account_id=acct1234&access_key_id=r2ak&secret_access_key=r2sk",
+    )
+    .unwrap();
+    match &r2 {
+        ObjectStoreConfig::R2(c) => {
+            assert_eq!(c.bucket, "edge-db");
+            assert_eq!(c.account_id.as_deref(), Some("acct1234"));
+            assert_eq!(c.endpoint.as_deref(), Some("https://acct1234.r2.cloudflarestorage.com"));
+            assert_eq!(c.prefix, "cell-a");
+        }
+        other => panic!("expected R2, got {other:?}"),
+    }
+    // R2 without account_id or endpoint fails cleanly when constructing ObjectStoreClient
+    let r2_missing = ObjectStoreConfig::from_uri("r2://edge-db/no-acct").unwrap();
+    assert!(simpledb_storage::ObjectStoreClient::new(&r2_missing).is_err());
+
+    // Verify OpenDAL clients construct cleanly for all 4 cloud providers (without issuing network calls)
+    for cfg in [&gcs, &az, &oss, &r2] {
+        let json = serde_json::to_string(cfg).unwrap();
+        let back: ObjectStoreConfig = serde_json::from_str(&json).unwrap();
+        let _client = simpledb_storage::ObjectStoreClient::new(&back).unwrap();
+    }
+
+    // 2. Background compaction I/O throttling limits throughput while preserving exact key durability
+    let tmp = tempfile::tempdir().unwrap();
+    let throttled_cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        gc_grace_period_secs: 0,
+        compaction_io_limit_bytes_per_sec: 128 * 1024, // 128 KiB/s
+        ..StorageConfig::default()
+    };
+    let p = PrimaryStorage::open(throttled_cfg).await.unwrap();
+    // Write ~60 KiB of incompressible-ish data across 2 L0 SSTs so compaction must read + write > 80 KiB
+    let mut expected = Vec::new();
+    for batch in 0..2u32 {
+        let mut ops = Vec::new();
+        for i in 0..100u32 {
+            let k = Bytes::from(format!("t1/row/{batch:02}/{i:04}"));
+            let mut val = vec![0u8; 400];
+            for (j, b) in val.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(31) ^ (j as u32).wrapping_mul(17) ^ batch.wrapping_mul(7)) & 0xff) as u8;
+            }
+            let v = Bytes::from(val);
+            expected.push((k.clone(), v.clone()));
+            ops.push(WriteOp::Put { key: k, value: v });
+        }
+        p.commit_batch(1, ops, Durability::Sync).await.unwrap();
+        p.flush_memtable().await.unwrap();
+    }
+    let lsn = p.visible_lsn();
+    let t0 = std::time::Instant::now();
+    p.compact_now(lsn).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "expected throttled compaction to take >= 120ms at 128 KiB/s, took {elapsed:?}"
+    );
+    for (k, v) in expected {
+        assert_eq!(p.get_raw(&k, lsn).await.unwrap(), Some(v));
+    }
+    p.graceful_shutdown().await.unwrap();
+}

@@ -19,6 +19,7 @@ export interface QueryRequest {
   min_lsn?: number;
   as_of_lsn?: number;
   durability?: Durability;
+  timeout_ms?: number;
 }
 
 export interface QueryResponse {
@@ -180,16 +181,45 @@ export interface ApiErrorBody {
   retryable: boolean;
 }
 
+export type AuthMode = 'api_key' | 'oidc';
+
+export interface RbacGrant {
+  database: string;
+  table: string;
+  privileges: string[];
+}
+
+export interface OidcPublicConfig {
+  enabled: boolean;
+  issuer: string;
+  client_id?: string;
+  authorization_endpoint?: string;
+  token_endpoint?: string;
+  scopes: string;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  principal: string;
+  tenant: string;
+  role: 'read_write' | 'read_only';
+  rbac_roles: string[];
+  grants: RbacGrant[];
+  is_admin: boolean;
+}
+
 export interface ConnectionProfile {
   id: string;
   name: string;
   baseUrl: string; // "" for same-origin
   tenant: string;
   database: string;
+  authMode?: AuthMode;
   apiKey: string;
   persistApiKey: boolean;
   readPreference: ReadPreference;
   durability: Durability;
+  timeoutMs?: number;
 }
 
 export type ParamValueType = 'auto' | 'string' | 'number' | 'boolean' | 'null' | 'json' | 'hex';

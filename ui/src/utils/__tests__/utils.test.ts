@@ -39,6 +39,18 @@ describe('sqlParser', () => {
     expect(stmts).toHaveLength(2);
     expect(stmts[0].text).toContain('END');
     expect(stmts[1].text).toBe('SELECT * FROM orders');
+
+    const caseTrigger = `
+      CREATE TRIGGER trg_case AFTER INSERT ON orders FOR EACH ROW
+      BEGIN
+        INSERT INTO audit_log(msg) VALUES (CASE WHEN NEW.id > 0 THEN 'pos' ELSE 'neg' END);
+      END;
+      SELECT 2;
+    `;
+    const caseStmts = splitSqlStatements(caseTrigger);
+    expect(caseStmts).toHaveLength(2);
+    expect(caseStmts[0].text).toContain('CASE WHEN');
+    expect(caseStmts[1].text).toBe('SELECT 2');
   });
 
   it('finds active statement at cursor', () => {
@@ -101,6 +113,7 @@ describe('export utilities', () => {
     expect(json[0].meta.city).toBe('Shanghai');
     expect(toJsonl(cols, rows).split('\n')).toHaveLength(2);
     expect(toSqlInsert('users', cols, rows)).toContain("INSERT INTO `users` (`id`, `name`, `meta`) VALUES (1, 'Alice, \"VIP\"', '{\"city\":\"Shanghai\"}');");
+    expect(toSqlInsert('users', [{ name: 's', type: 'VARCHAR' }], [['a\\b\nc']])).toBe("INSERT INTO `users` (`s`) VALUES ('a\\\\b\\nc');");
     expect(toMarkdownTable(cols, rows)).toContain('| *NULL* |');
   });
 });

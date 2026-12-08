@@ -4,11 +4,12 @@
 
 ### Cloud-Native, Multi-Tenant OLTP SQL & JSON Database on Object Storage
 
-*Written in Rust (Edition 2024) · S3-Backed Multi-Level LSM · MySQL-Dialect SQL · Zero-Dependency SDKs · Embedded Studio UI*
+*Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.2.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.3.0)
+[![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20FS%20%7C%20Memory%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
+[![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-HTTP%2F2%20%2B%20TLS%201.3%20%2F%20mTLS-6f42c1?style=flat-square)](docs/openapi.json)
 [![Coordinator](https://img.shields.io/badge/HA-ObjectStore%20%7C%20etcd%20v3-0969da?style=flat-square)](docs/USER_GUIDE_EN.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-lightgrey?style=flat-square)](https://www.apache.org/licenses/LICENSE-2.0)
@@ -26,13 +27,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>🧱 S3-Native Multi-Level LSM Storage</h3>
+      <h3>🧱 Multi-Cloud Native LSM Storage</h3>
       <ul>
-        <li><b>Multi-Level Leveled Compaction</b> (<code>L0 → L1 → L2 → L3 → L4</code>) with byte budgets, overlapping-only merges, and bottommost tombstone / idempotency GC.</li>
-        <li><b>Block-Streaming K-Way Merge (Fwd &amp; Rev)</b> (<code>SstCursor</code> / <code>MemCursor</code>) with lazy block Range-Gets and <code>O(LIMIT)</code> early stop.</li>
-        <li><b>Early Lock Release (ELR) &amp; Pipelined Group Commit</b> for high-concurrency hot-row OLTP writes with strict <code>X-DB-Durable-LSN</code> guarantees.</li>
-        <li><b>Tiered L1 + Sharded L2 Disk Cache</b> (LZ4 + CRC32 blocks, Bloom filters) &amp; <b>O(1)-memory streaming PITR</b>.</li>
-        <li><b>Durable LSN Watermark</b> exposed via <code>X-DB-Durable-LSN</code> and <code>simpledb_durable_lsn</code>.</li>
+        <li><b>Native Multi-Cloud Object Storage (OpenDAL 0.59)</b>: <code>s3://</code> (AWS S3 / MinIO), <code>gs://</code> (GCS), <code>azblob://</code> (Azure Blob), <code>oss://</code> (Alibaba OSS), <code>r2://</code> (Cloudflare R2), <code>file://</code>, and <code>memory://</code>.</li>
+        <li><b>Multi-Level Leveled Compaction</b> (<code>L0 → L4</code>) with <b>Compaction I/O Rate Limiting</b> (<code>CompactionIoLimiter</code>) to protect online P99 latency, plus bottommost tombstone &amp; idempotency GC.</li>
+        <li><b>Block-Streaming K-Way Merge (Fwd &amp; Rev)</b> with lazy block Range-Gets, <code>O(LIMIT)</code> early stop, and <b>O(1)-memory streaming PITR</b>.</li>
+        <li><b>Early Lock Release (ELR) &amp; Pipelined Group Commit</b> with strict <code>X-DB-Durable-LSN</code> watermarks and tiered L1 + sharded L2 disk cache.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -47,21 +47,21 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>⚡ MySQL-Dialect SQL &amp; JSONB Engine</h3>
+      <h3>⚡ True CBO SQL &amp; JSONB Engine</h3>
       <ul>
-        <li><b>Compiled OLTP <code>FastPlan</code></b> for PK point <code>SELECT</code> / <code>INSERT</code> / <code>UPDATE</code> / <code>DELETE</code>.</li>
-        <li><b>Index Nested Loop Join (INLJ)</b> (<code>PkLookupJoin</code>, <code>PkPrefixLookupJoin</code>, secondary B-Tree <code>IndexNestedLoopJoin</code>) + empty-driving short-circuit.</li>
-        <li><b>Covering Index Scans &amp; <code>ORDER BY DESC LIMIT</code> Sort Elimination</b> (<code>Using index</code> + reverse streaming scans), lightweight CBO <code>INNER JOIN</code> reordering, and <code>O(1)</code> streaming aggregates.</li>
-        <li><b>Semi-Structured JSONB</b> with covering inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, CTEs (<code>WITH RECURSIVE</code>), window functions, FKs, views, triggers &amp; <code>EXPLAIN</code>.</li>
+        <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
+        <li><b>Correlated Subquery Unnesting</b>: Automatic decorrelation for <code>EXISTS</code>/<code>NOT EXISTS</code>, <code>IN</code>/<code>NOT IN</code> (3-valued <code>NULL</code> safe), and correlated scalar aggregates.</li>
+        <li><b>High-Frequency MySQL Parity</b>: Multi-table <code>UPDATE/DELETE ... JOIN</code>, online <code>ALTER TABLE</code> (<code>MODIFY</code>/<code>CHANGE</code>/<code>DROP</code>/<code>RENAME COLUMN</code>/<code>RENAME INDEX</code>), <code>RETURNING</code>, full <code>INFORMATION_SCHEMA</code> &amp; <code>SHOW</code> views, and server-side Prepared Statements (SQL &amp; HTTP).</li>
+        <li><b>Semi-Structured JSONB &amp; FastPlan</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🌐 Multi-Cell HA, Studio UI &amp; Security</h3>
+      <h3>🌐 Multi-Tenant QoS, RBAC, OIDC SSO &amp; HA</h3>
       <ul>
-        <li><b>Kubernetes Ready (<code>s3-only</code> &amp; <code>s3-etcd</code>)</b>: Multi-stage <code>Dockerfile</code>, symmetric auto-promote <code>StatefulSet</code>, active-active CAS multi-router, <code>SIGTERM</code> graceful drain &amp; EKS IRSA support.</li>
-        <li><b>Cursor-Paginated Live Tenant Migration</b> across cells with ID remapping &amp; zero-downtime cutover.</li>
-        <li><b>Embedded SimpleDB Studio</b> at <code>GET /ui</code> + structured <code>GET /v1/schema</code> + OpenAPI 3.1 at <code>/v1/docs</code>.</li>
-        <li><b>Production Hardening</b>: TLS 1.3 / mTLS, fenced primary reads, cross-cell / stale-epoch <code>TxToken</code> validation, constant-time API key auth, Prometheus cardinality guard, OTel tracing &amp; S3/Webhook/OTLP audit sinks.</li>
+        <li><b>Fine-Grained DB/Table RBAC &amp; OIDC/JWT SSO</b>: ReadOnly/DML/DDL/Admin role separation, custom per-tenant roles &amp; wildcard grants, <code>HS256</code>/<code>RS256</code>/<code>ES256</code> JWKS verification, plus <b>Studio UI OIDC PKCE &amp; JWT login</b>.</li>
+        <li><b>Multi-Tenant QoS Governance</b>: Per-tenant QPS, concurrency, working-memory quotas (<code>max_query_memory_bytes</code> / <code>max_tenant_memory_bytes</code>), and statement timeouts (<code>X-DB-Timeout-Ms</code> &amp; <code>/*+ MAX_EXECUTION_TIME(N) */</code>).</li>
+        <li><b>Kubernetes Ready (<code>s3-only</code> &amp; <code>s3-etcd</code>)</b>: Multi-stage <code>Dockerfile</code>, symmetric auto-promote <code>StatefulSet</code>, active-active CAS multi-router, live cross-cell tenant migration, and <code>SIGTERM</code> graceful drain.</li>
+        <li><b>Production Observability &amp; Security</b>: TLS 1.3 / mTLS, fenced primary reads, Prometheus metrics, OTel tracing, S3/Webhook/OTLP audit sinks, and OpenAPI 3.1 at <code>/v1/docs</code>.</li>
       </ul>
     </td>
   </tr>
@@ -83,13 +83,13 @@ flowchart TB
     end
 
     subgraph Cell["Compute Cell (Stateless Compute)"]
-        Primary["simpledb primary\nSQL FastPlan / INLJ · MVCC 3-Tier Isolation\n64-Shard Deadlock Graph · Group-Commit WAL"]
+        Primary["simpledb primary\nCBO · Hash/Merge/INLJ · Unnesting · Prepared Cache\nMVCC 3-Tier Isolation · QoS · RBAC/OIDC · Group-Commit WAL"]
         Replica1["simpledb replica 1\nHybrid SSE Push + Pull · L1/L2 Cache"]
         Replica2["simpledb replica 2\nAuto-Promote Standby · Time-Travel Reads"]
     end
 
     subgraph Storage["Shared Persistence & Coordination"]
-        ObjStore[("Object Storage (Apache OpenDAL)\nS3 · LocalFS · Memory\nMulti-Level SSTables (L0-L4) · WAL · Manifest · router/topology.json")]
+        ObjStore[("Object Storage (Apache OpenDAL 0.59)\nS3 · GCS · Azure Blob · OSS · R2 · LocalFS · Memory\nMulti-Level SSTables (L0-L4) · WAL · Manifest · router/topology")]
         Coord["Coordinator (Pluggable)\nObjectStore CAS or etcd v3 (Full / LeaseOnly)"]
     end
 
@@ -194,6 +194,7 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
     "memtable_size_bytes": 16777216,
     "block_cache_bytes": 268435456,
     "local_disk_cache_dir": "/var/cache/simpledb/l2",
+    "compaction_io_limit_bytes_per_sec": 67108864,
     "gc_grace_period_secs": 300
   },
   "txn": {
@@ -204,6 +205,13 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
   "auth": {
     "auth_enabled": true,
     "admin_token": "replace-with-strong-secret"
+  },
+  "oidc": {
+    "enabled": true,
+    "issuer": "https://idp.example.com",
+    "audience": "simpledb-studio",
+    "client_id": "simpledb-studio",
+    "admin_role": "simpledb_admin"
   },
   "diagnostics": {
     "slow_query_threshold_ms": 100
@@ -219,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.2.0 .
+docker build -t simpledb:v1.3.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -274,7 +282,11 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `X-DB-LSN` / `X-DB-Durable-LSN` | Visible commit LSN & confirmed object-storage durable LSN returned on responses |
 | `X-DB-Readonly: 1` | Fast-path read-only routing hint allowing Router to dispatch to replicas without SQL body parsing |
 | `X-Tx-Id` / `Idempotency-Key` | Cell- and epoch-validated transaction token & exactly-once write replay key |
-| `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench & structured schema introspection API |
+| `X-DB-Timeout-Ms` | Per-request SQL execution timeout in milliseconds (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`) |
+| `POST /v1/prepare` · `POST /v1/execute` | Server-side Prepared Statement cache (`GET /v1/prepare`, `DELETE /v1/prepare/{stmt_id}`) |
+| `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | OIDC discovery config for Studio SSO & authenticated principal / RBAC roles inspection |
+| `GET/POST/DELETE /v1/admin/tenants/{slug}/roles` | Custom per-tenant DB/table RBAC role management |
+| `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench (with OIDC PKCE / JWT login) & RBAC-filtered schema API |
 | `GET /v1/docs` · `GET /v1/openapi.json` | Interactive OpenAPI 3.1 documentation explorer & schema |
 | `GET /v1/metrics` · `GET /v1/health` | Prometheus metrics (with 500-tenant cardinality guard) & leader/fenced health checks |
 
@@ -282,7 +294,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-SimpleDB ships with **95+ unit, property-based (`proptest`), and end-to-end cluster tests** covering MVCC isolation, crash recovery, multi-level compaction, streaming PITR, multi-cell live migration, HA failover, mTLS, and Studio UI:
+SimpleDB ships with **115+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash
 # Strict lint check (zero warnings enforced)
@@ -308,13 +320,15 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.2.0
+## 📋 What's New in v1.3.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights include:
-- **Kubernetes Production Deployment (`s3-only` & `s3-etcd`)**: Multi-stage [`Dockerfile`](Dockerfile), Kustomize overlays ([`deploy/k8s/`](deploy/k8s/README.md)), `SIGTERM` graceful shutdown, `SIMPLEDB_*` env bindings, EKS IRSA support, HA-aware dynamic SSE follower, and CAS-guarded multi-standby election (`try_claim_term_after`)
-- **Early Lock Release (ELR) & Pipelined Group Commit**: High-concurrency hot-row `Durability::Sync` updates with `X-DB-Durable-LSN` guarantees
-- **Active-Active Multi-Router CAS Topology**: Optimistic versioned `router/topology/{rev}.json` merges across concurrent Router replicas with zero lost updates
-- **SQL Optimizer Upgrades**: Covering Index Scans (`Using index`), reverse K-Way merge & `ORDER BY ... DESC LIMIT` sort elimination, lightweight CBO `INNER JOIN` reordering, and multi-point semi-join / `MIN`/`MAX` pushdown
+- **True CBO & Table Statistics**: `ANALYZE TABLE` + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, **Hash Join / Merge Join**, and **Correlated Subquery Unnesting** (`EXISTS`/`NOT EXISTS`/`IN`/`NOT IN`/scalar aggregates)
+- **High-Frequency MySQL Parity & Prepared Statements**: Multi-table `UPDATE ... JOIN` / `DELETE ... JOIN`, online `ALTER TABLE` (`MODIFY`/`CHANGE`/`DROP`/`RENAME COLUMN`, `RENAME INDEX`, `RENAME TABLE`), `INSERT`/`UPDATE`/`DELETE ... RETURNING`, full `INFORMATION_SCHEMA` & `SHOW` views, and SQL + HTTP Prepared Statement cache (`/v1/prepare`, `/v1/execute`)
+- **Multi-Tenant QoS & Compaction I/O Rate Limiting**: Per-query & per-tenant working-memory quotas (`simpledb_tenant_memory_bytes_in_use`), cooperative statement timeout (`X-DB-Timeout-Ms` & `/*+ MAX_EXECUTION_TIME(N) */`), and token-bucket `CompactionIoLimiter` (`--compaction-io-limit-bps`)
+- **Native Multi-Cloud Object Storage**: OpenDAL 0.59 native support for `gs://` (GCS), `azblob://` (Azure Blob), `oss://` (Alibaba OSS), and `r2://` (Cloudflare R2) alongside `s3://`, `file://`, and `memory://`
+- **Fine-Grained DB/Table RBAC & OIDC/JWT SSO**: Per-tenant custom roles (`ReadOnly`/`DML`/`DDL`/`Admin` separation), scoped API keys, `HS256`/`RS256`/`ES256` JWKS verification (`/v1/auth/oidc/config`, `/v1/auth/me`), and **Studio UI OIDC PKCE & JWT login**
+- **GitHub Actions CI**: Automated lint/test, real **etcd v3** + **MinIO S3** E2E, live Go/Python/TypeScript/Java SDK E2E, Studio UI asset check, and Docker build validation
 
 ---
 

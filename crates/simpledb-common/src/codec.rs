@@ -43,6 +43,8 @@ pub fn encode_trigger_key(tid: TenantId, db: DatabaseId, tbl: &str, trig: &str) 
 pub fn encode_trigger_table_prefix(tid: TenantId, db: DatabaseId, tbl: &str) -> Bytes { encode_trigger_key(tid, db, tbl, "") }
 pub fn encode_trigger_db_prefix(tid: TenantId, db: DatabaseId) -> Bytes { cat_key(tid, b"trig/", &[db], &[]) }
 pub fn encode_seq_key(tid: TenantId, t: TableId) -> Bytes { cat_key(tid, b"seq/", &[t], &[]) }
+pub fn encode_table_stats_key(tid: TenantId, db: DatabaseId, t: TableId) -> Bytes { cat_key(tid, b"stats/", &[db, t], &[]) }
+pub fn encode_table_stats_prefix(tid: TenantId, db: DatabaseId) -> Bytes { cat_key(tid, b"stats/", &[db], &[]) }
 pub fn encode_catalog_version_key(tid: TenantId) -> Bytes { cat_key(tid, b"meta/catalog_version", &[], &[]) }
 pub fn encode_next_object_id_key(tid: TenantId) -> Bytes { cat_key(tid, b"meta/next_object_id", &[], &[]) }
 pub fn encode_jpath_key(tid: TenantId, t: TableId, i: IndexId, p: &str) -> Bytes { cat_key(tid, b"jpath/", &[t, i], p.as_bytes()) }
@@ -230,7 +232,13 @@ fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>,
             CELL_NULL => StoredCell::Inline(Datum::Null), CELL_BOOL => StoredCell::Inline(Datum::Bool(take(raw, &mut pos, 1)?[0] != 0)),
             CELL_INT64 => StoredCell::Inline(Datum::Int64(i64::from_le_bytes(take(raw, &mut pos, 8)?.try_into().unwrap()))),
             CELL_FLOAT64 => StoredCell::Inline(Datum::Float64(f64::from_le_bytes(take(raw, &mut pos, 8)?.try_into().unwrap()))),
-            CELL_DECIMAL => StoredCell::Inline(Datum::Decimal(Decimal::deserialize(take(raw, &mut pos, 16)?.try_into().unwrap()))),
+            CELL_DECIMAL => {
+                let b: [u8; 16] = take(raw, &mut pos, 16)?.try_into().unwrap();
+                if b[0] != 0 || b[1] != 0 || b[2] > 28 || (b[3] & 0x7f) != 0 {
+                    return Err(DbError::Corruption("invalid decimal payload in row".into()));
+                }
+                StoredCell::Inline(Datum::Decimal(Decimal::deserialize(b)))
+            }
             CELL_STRING => { let l = rd_len(&mut pos)?; StoredCell::Inline(Datum::String(std::str::from_utf8(take(raw, &mut pos, l)?).map_err(|_| DbError::Corruption("invalid utf8 in row".into()))?.to_owned())) }
             CELL_BYTES => { let l = rd_len(&mut pos)?; let st = pos; let _ = take(raw, &mut pos, l)?; StoredCell::Inline(Datum::Bytes(slice_b(st, l))) }
             CELL_DATE => StoredCell::Inline(Datum::Date(i32::from_le_bytes(take(raw, &mut pos, 4)?.try_into().unwrap()))),

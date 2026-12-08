@@ -70,7 +70,10 @@ function mapColumnType(col: ColumnMeta, colIdx: number, rows: unknown[][]): Pris
       const v = r[colIdx];
       if (v === null || v === undefined) continue;
       if (typeof v === "boolean") return PrismaColumnType.Boolean;
-      if (typeof v === "number") return Number.isInteger(v) ? PrismaColumnType.Int32 : PrismaColumnType.Double;
+      if (typeof v === "number") {
+        if (!Number.isInteger(v)) return PrismaColumnType.Double;
+        return v >= -2147483648 && v <= 2147483647 ? PrismaColumnType.Int32 : PrismaColumnType.Int64;
+      }
       if (typeof v === "object") return PrismaColumnType.Json;
       break;
     }
@@ -129,6 +132,7 @@ export function createPrismaAdapter(client: SimpleDbClient, defaultOpts?: QueryO
     async startTransaction(): Promise<PrismaResult<PrismaTransaction>> {
       try {
         const tx: SimpleDbTransaction = await client.beginTx({
+          database: defaultOpts?.database,
           isolation: "repeatable_read",
           durability: defaultOpts?.durability,
         });

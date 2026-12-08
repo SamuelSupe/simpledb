@@ -440,8 +440,31 @@ async fn test_round3_durable_lsn_header_tx_token_validation_and_node_config_file
     assert!(wc_msg.contains("belongs to cell 'cell-alpha', not 'cell-beta'"), "expected cell mismatch diagnostic, got: {wc_msg}");
 
     // 5. Stale writer_epoch TxToken rejection after Primary failover/restart (epoch 1 -> epoch 2)!
+    //    Also verify an ALREADY-COMMITTED tx with Idempotency-Key replays 200 OK across restart/epoch bump!
+    let beg_idem: Value = client.post(format!("{}/v1/tx/begin", primary_a.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx_idem = beg_idem["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(client.post(format!("{}/v1/query", primary_a.url())).header("x-tx-id", &tx_idem)
+        .json(&json!({"sql": "CREATE TABLE idem_restart_t (id INT PRIMARY KEY)"})).send().await.unwrap().status(), 200);
+    assert_eq!(client.post(format!("{}/v1/query", primary_a.url())).header("x-tx-id", &tx_idem)
+        .json(&json!({"sql": "INSERT INTO idem_restart_t VALUES (7)"})).send().await.unwrap().status(), 200);
+    let c1 = client.post(format!("{}/v1/tx/commit", primary_a.url()))
+        .header("idempotency-key", "commit-across-restart-key-1")
+        .json(&json!({"tx_id": tx_idem})).send().await.unwrap();
+    assert_eq!(c1.status(), 200);
+    let c1_body: Value = c1.json().await.unwrap();
+    let orig_commit_lsn = c1_body["commit_lsn"].as_u64().unwrap();
+
     primary_a.shutdown().await;
     let primary_a_restarted = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "cell-alpha", scfg_a, txn_cfg, auth_cfg, opts).await.unwrap();
+    // Retrying the committed tx with the same Idempotency-Key MUST replay 200 OK even though writer_epoch bumped!
+    let c2 = client.post(format!("{}/v1/tx/commit", primary_a_restarted.url()))
+        .header("idempotency-key", "commit-across-restart-key-1")
+        .json(&json!({"tx_id": tx_idem})).send().await.unwrap();
+    assert_eq!(c2.status(), 200, "idempotent commit retry across primary restart must replay 200 OK");
+    assert_eq!(c2.headers().get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));
+    let c2_body: Value = c2.json().await.unwrap();
+    assert_eq!(c2_body["commit_lsn"].as_u64(), Some(orig_commit_lsn));
+
     let stale_ep = client.post(format!("{}/v1/tx/commit", primary_a_restarted.url()))
         .json(&json!({"tx_id": tx_tok}))
         .send().await.unwrap();
@@ -449,6 +472,9 @@ async fn test_round3_durable_lsn_header_tx_token_validation_and_node_config_file
     let stale_body: Value = stale_ep.json().await.unwrap();
     let se_msg = stale_body["error"]["message"].as_str().unwrap_or("");
     assert!(se_msg.contains("stale writer_epoch"), "expected stale writer_epoch diagnostic, got: {se_msg}");
+
+    // 6. Verify W3C traceparent rejects invalid non-hex flags like "+1"
+    assert!(simpledb_server::otel::parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1").is_none());
 
     primary_a_restarted.shutdown().await;
     primary_b.shutdown().await;

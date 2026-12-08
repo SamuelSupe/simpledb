@@ -1,7 +1,30 @@
 use serde::{Deserialize, Serialize};
-use simpledb_common::{ApiKeyRole, Collation, DataType, DatabaseId, IndexId, TableId, TenantId, TenantQuota, TenantStatus};
-#[derive(Debug, Clone, Serialize, Deserialize)] pub struct ApiKeyRecord { pub key_id: String, pub key_hash: String, pub role: ApiKeyRole, pub created_at_unix: u64 }
-#[derive(Debug, Clone, Serialize, Deserialize)] pub struct TenantMeta { pub tenant_id: TenantId, pub slug: String, pub status: TenantStatus, pub quota: TenantQuota, pub api_keys: Vec<ApiKeyRecord>, pub created_at_unix: u64 }
+use simpledb_common::{ApiKeyRole, Collation, DataType, DatabaseId, Datum, IndexId, Lsn, RbacGrant, RbacRole, TableId, TenantId, TenantQuota, TenantStatus};
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub key_id: String, pub key_hash: String, pub role: ApiKeyRole, pub created_at_unix: u64,
+    #[serde(default)] pub rbac_roles: Vec<String>, #[serde(default)] pub grants: Vec<RbacGrant>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantMeta {
+    pub tenant_id: TenantId, pub slug: String, pub status: TenantStatus, pub quota: TenantQuota,
+    pub api_keys: Vec<ApiKeyRecord>, pub created_at_unix: u64,
+    #[serde(default)] pub rbac_roles: Vec<RbacRole>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistBucket { pub lower: Datum, pub upper: Datum, pub count: u64, pub ndv: u64 }
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ColumnStats {
+    pub ndv: u64, pub null_count: u64, pub min_val: Option<Datum>, pub max_val: Option<Datum>,
+    pub mcv: Vec<(Datum, u64)>, pub histogram: Vec<HistBucket>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableStats {
+    pub db_id: DatabaseId, pub table_id: TableId, pub row_count: u64, pub sample_rows: u64,
+    pub updated_at_unix: u64, pub analyzed_lsn: Lsn,
+    #[serde(default)] pub columns: std::collections::HashMap<String, ColumnStats>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct DatabaseSchema { pub db_id: DatabaseId, pub name: String }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct GeneratedColumnDef { pub expr_sql: String, pub stored: bool }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

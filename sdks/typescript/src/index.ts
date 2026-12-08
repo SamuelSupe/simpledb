@@ -110,9 +110,30 @@ export class SimpleDbError extends Error {
   }
 }
 
+function stripLeadingSqlNoise(sql: string): string {
+  let s = sql;
+  while (true) {
+    s = s.trimStart();
+    if (s.startsWith("--")) {
+      const nl = s.indexOf("\n");
+      s = nl === -1 ? "" : s.slice(nl + 1);
+    } else if (s.startsWith("#")) {
+      const nl = s.indexOf("\n");
+      s = nl === -1 ? "" : s.slice(nl + 1);
+    } else if (s.startsWith("/*")) {
+      const end = s.indexOf("*/", 2);
+      s = end === -1 ? "" : s.slice(end + 2);
+    } else if (s.startsWith("(")) {
+      s = s.slice(1);
+    } else {
+      return s;
+    }
+  }
+}
+
 function looksLikeWrite(sql: string): boolean {
-  const trimmed = sql.trimStart();
-  const first = trimmed.split(/\s+/, 1)[0]?.toUpperCase() ?? "";
+  const trimmed = stripLeadingSqlNoise(sql);
+  const first = trimmed.split(/\s+/, 1)[0]?.replace(/;+$/, "").toUpperCase() ?? "";
   if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
     const upper = trimmed.toUpperCase();
     return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");
@@ -523,30 +544,35 @@ export class SimpleDbClient {
       let headerLine: string | null = null;
       let done = false;
 
-      while (headerLine === null) {
-        const nl = buf.indexOf("\n");
-        if (nl >= 0) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (line.length > 0) headerLine = line;
-          continue;
+      let header: StreamHeader;
+      try {
+        while (headerLine === null) {
+          const nl = buf.indexOf("\n");
+          if (nl >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (line.length > 0) headerLine = line;
+            continue;
+          }
+          const chunk = await reader.read();
+          if (chunk.done) {
+            done = true;
+            buf += decoder.decode();
+            const trimmed = buf.trim();
+            buf = "";
+            if (trimmed.length > 0) headerLine = trimmed;
+            break;
+          }
+          buf += decoder.decode(chunk.value, { stream: true });
         }
-        const chunk = await reader.read();
-        if (chunk.done) {
-          done = true;
-          buf += decoder.decode();
-          const trimmed = buf.trim();
-          buf = "";
-          if (trimmed.length > 0) headerLine = trimmed;
-          break;
+        if (!headerLine) {
+          throw new Error("Empty NDJSON stream response");
         }
-        buf += decoder.decode(chunk.value, { stream: true });
+        header = JSON.parse(headerLine) as StreamHeader;
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        throw err;
       }
-      if (!headerLine) {
-        reader.releaseLock();
-        throw new Error("Empty NDJSON stream response");
-      }
-      const header = JSON.parse(headerLine) as StreamHeader;
       this.observeLsn(header.lsn);
 
       async function* streamGen(): AsyncGenerator<unknown[], void, unknown> {
@@ -595,6 +621,7 @@ export class SimpleDbClient {
 
   async beginTx(opts: TxOptions = {}): Promise<SimpleDbTransaction> {
     const extra: Record<string, string> = { "x-db-read-preference": "primary" };
+    if (this._lastLsn > 0) extra["x-db-min-lsn"] = String(this._lastLsn);
     if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
     const resp = await this._requestJson<{ tx_id: string; read_lsn: number; expires_in_secs: number }>(
       "POST",

@@ -69,6 +69,7 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
     #[arg(long)] cache_dir: Option<String>,
     #[arg(long, default_value_t = false)] auth_enabled: bool,
     #[arg(long)] slow_query_ms: Option<u64>,
+    #[arg(long, env = "SIMPLEDB_COMPACTION_IO_LIMIT_BPS")] compaction_io_limit_bps: Option<u64>,
     #[command(flatten)] coord: CoordArgs,
     #[command(flatten)] tls: ServerTlsArgs,
     #[command(flatten)] ha: HaArgs,
@@ -80,12 +81,26 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
         if let Some(ref uri) = self.storage { scfg.object_store = ObjectStoreConfig::from_uri(uri).map_err(|e| anyhow::anyhow!(e))?; }
         if let Some(gc) = cli_gc_ms { scfg.group_commit_interval_ms = gc; }
         if let Some(ref dir) = self.cache_dir { scfg.local_disk_cache_dir = Some(dir.clone()); }
+        if let Some(bps) = self.compaction_io_limit_bps { scfg.compaction_io_limit_bytes_per_sec = bps; }
         if self.coord.coord_backend != CoordBackendArg::ObjectStore { scfg.coordinator = self.coord.to_coordinator(&cell_id)?; }
         let mut auth_cfg = file.auth.unwrap_or_default(); if self.auth_enabled { auth_cfg.auth_enabled = true; }
         if let Some(tok) = cli_tok { auth_cfg.admin_token = Some(tok); } let mut diagnostics = file.diagnostics.unwrap_or_default();
-        if let Some(ms) = self.slow_query_ms { diagnostics.slow_query_threshold_ms = ms; } let opts = ServerOptions {
+        if let Some(ms) = self.slow_query_ms { diagnostics.slow_query_threshold_ms = ms; }
+        let ha = match (self.ha.to_config(), file.ha) {
+            (Some(cli_ha), _) => Some(cli_ha),
+            (None, Some(mut fha)) => {
+                if let Some(ref id) = self.ha.node_id { fha.node_id = id.clone(); }
+                if let Some(ref adv) = self.ha.advertise_url { fha.advertise_url = Some(adv.clone()); }
+                if let Some(ref rurl) = self.ha.router_url { fha.router_url = Some(rurl.clone()); }
+                if let Some(ref rtok) = self.ha.router_admin_token { fha.router_admin_token = Some(rtok.clone()); }
+                Some(fha)
+            }
+            (None, None) => None,
+        };
+        let opts = ServerOptions {
             tls: self.tls.to_config()?.or(file.tls), client_tls: cli_ctls.or(file.client_tls), diagnostics,
-            ha: self.ha.to_config().or(file.ha), audit_sink: self.obs.to_audit_sink()?.or(file.audit_sink), otel: self.obs.to_otel(svc).or(file.otel),
+            ha, audit_sink: self.obs.to_audit_sink()?.or(file.audit_sink), otel: self.obs.to_otel(svc).or(file.otel),
+            oidc: file.oidc,
             }; Ok((cell_id, scfg, file.txn.unwrap_or_default(), auth_cfg, opts)) } }
 #[derive(Subcommand, Debug)] enum Command {
     Primary { #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] group_commit_ms: Option<u64>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String> },
@@ -169,7 +184,10 @@ async fn shutdown_signal() {
         Command::Pitr { source, target, cell_id, to_lsn, to_time, coord } => {
             let (src, dst) = (parse_uri(Some(&source))?.unwrap(), parse_uri(Some(&target))?.unwrap()); let pt = match (to_lsn, to_time) {
             (Some(lsn), _) => PitrTarget::Lsn(lsn),
-            (None, Some(ts)) => PitrTarget::TimestampMs(match ts.parse() { Ok(v) => v, Err(_) => chrono::DateTime::parse_from_rfc3339(&ts).map_err(|e| anyhow::anyhow!("invalid --to-time '{ts}': {e}"))?.timestamp_millis() as u64 }),
+            (None, Some(ts)) => PitrTarget::TimestampMs(match ts.parse() { Ok(v) => v, Err(_) => {
+                let ms = chrono::DateTime::parse_from_rfc3339(&ts).map_err(|e| anyhow::anyhow!("invalid --to-time '{ts}': {e}"))?.timestamp_millis();
+                u64::try_from(ms).map_err(|_| anyhow::anyhow!("--to-time '{ts}' precedes Unix epoch"))?
+            } }),
             (None, None) => bail!("must provide either --to-lsn or --to-time"), };
             println!("{}", serde_json::to_string_pretty(&restore_pitr_with_coord(&src, &coord.to_coordinator(&cell_id)?, &dst, pt).await?)?);
             } Command::CoordBootstrap { storage, cell_id, force, coord } => {
@@ -178,7 +196,7 @@ async fn shutdown_signal() {
 async fn run_inproc_bench(storage: &str, rows: usize, iters: usize) -> Result<()> {
     let node = start_primary_node("127.0.0.1:0".parse()?, "bench", storage_cfg(storage, 2)?, TxnConfig::default(), AuthConfig::default()).await?;
     let (sql, t) = (node.state.sql(), TenantContext::default_tenant());
-    let opts = |d| QueryRequestOpts { database: "default".into(), tx_id: None, durability: d, min_lsn: None, as_of_lsn: None, idempotency_key: None };
+    let opts = |d| QueryRequestOpts { durability: d, ..QueryRequestOpts::default() };
     for ddl in ["CREATE TABLE kv (id BIGINT PRIMARY KEY, val VARCHAR(64), cnt BIGINT)", "CREATE TABLE ev (id BIGINT PRIMARY KEY, payload JSON NOT NULL)", "CREATE INDEX idx_ev ON ev (payload) USING INVERTED"] {
         sql.execute(&t, opts(Durability::Sync), ddl, &[]).await?; } let cities = ["Shanghai", "Beijing", "Tokyo", "London", "NYC"];
     for i in 1..=rows {

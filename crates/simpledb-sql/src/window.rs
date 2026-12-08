@@ -10,9 +10,12 @@ pub fn projection_has_window(items: &[SelectItem]) -> bool {
 pub fn expr_has_window(expr: &Expr) -> bool { match expr { Expr::Subquery(_) | Expr::Exists { .. } => false,
         Expr::In { expr: inner, target, .. } => expr_has_window(inner) || matches!(target, InTarget::List(l) if l.iter().any(expr_has_window)),
         Expr::Function(f) => f.over.is_some() || fn_arg_exprs(&f.args).into_iter().any(expr_has_window),
-        Expr::BinaryOp { left, right, .. } => expr_has_window(left) || expr_has_window(right),
+        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_has_window(left) || expr_has_window(right),
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => expr_has_window(i) || substring_from.as_deref().is_some_and(expr_has_window) || substring_for.as_deref().is_some_and(expr_has_window),
         Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. }
-        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) => expr_has_window(i),
+        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i)
+        | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_has_window(i),
+        Expr::Trim { expr: i, trim_what, .. } => expr_has_window(i) || trim_what.as_deref().is_some_and(expr_has_window),
         Expr::Between { expr: t, low, high, .. } => expr_has_window(t) || expr_has_window(low) || expr_has_window(high),
         Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(expr_has_window) || conditions.iter().any(|c| expr_has_window(&c.condition) || expr_has_window(&c.result)) || else_result.as_deref().is_some_and(expr_has_window),
         _ => false, } }
@@ -23,9 +26,16 @@ fn extract_window_funcs_mut(expr: &mut Expr, out: &mut Vec<(String, Function)>) 
             *expr = Expr::Identifier(Ident::new(synth)); } else if let FunctionArguments::List(ref mut list) = f.args {
             for a in &mut list.args {
             if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a { extract_window_funcs_mut(e, out); }
-            } }, Expr::BinaryOp { left, right, .. } => { extract_window_funcs_mut(left, out); extract_window_funcs_mut(right, out); }
+            } }, Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { extract_window_funcs_mut(left, out); extract_window_funcs_mut(right, out); }
+        Expr::Substring { expr: i, substring_from, substring_for, .. } => {
+            extract_window_funcs_mut(i, out);
+            if let Some(f) = substring_from { extract_window_funcs_mut(f, out); }
+            if let Some(l) = substring_for { extract_window_funcs_mut(l, out); }
+        }
         Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. }
-        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) => extract_window_funcs_mut(i, out),
+        | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i)
+        | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => extract_window_funcs_mut(i, out),
+        Expr::Trim { expr: i, trim_what, .. } => { extract_window_funcs_mut(i, out); if let Some(w) = trim_what { extract_window_funcs_mut(w, out); } }
         Expr::Between { expr: t, low, high, .. } => { extract_window_funcs_mut(t, out); extract_window_funcs_mut(low, out); extract_window_funcs_mut(high, out); }
         Expr::Case { operand, conditions, else_result, .. } => { if let Some(o) = operand { extract_window_funcs_mut(o, out); }
             for c in conditions { extract_window_funcs_mut(&mut c.condition, out); extract_window_funcs_mut(&mut c.result, out); }
@@ -34,8 +44,18 @@ pub fn evaluate_windows(projection: &mut [SelectItem], rows: &mut [Row], scope: 
     let mut win_funcs = Vec::new(); for item in projection.iter_mut() {
         if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } | SelectItem::ExprWithAliases { expr: e, .. } = item { extract_window_funcs_mut(e, &mut win_funcs); }
         } for (synth, func) in win_funcs { let (vals, wcol) = eval_single_window(&func, rows, scope)?;
+        let fname = object_name_last(&func.name).to_ascii_uppercase();
+        let wty = match fname.as_str() {
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => DataType::BigInt,
+            "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD" => fn_arg_exprs(&func.args)
+                .first()
+                .and_then(|e| try_fast_col(e, scope))
+                .and_then(|ci| col_types.get(ci).cloned())
+                .unwrap_or(DataType::Double),
+            _ => DataType::Double,
+        };
         scope.bindings.push(ColumnBinding { table_alias: None, col_name: synth, index: col_types.len(), collation: wcol });
-        col_types.push(DataType::Double); for (row, val) in rows.iter_mut().zip(vals) { row.push(val); } } Ok(()) }
+        col_types.push(wty); for (row, val) in rows.iter_mut().zip(vals) { row.push(val); } } Ok(()) }
 #[derive(Clone)]
 enum ResolvedBound { UnboundedStart, UnboundedEnd, CurrentRow, RowsOffset(isize), RangeOffset { delta: Datum, preceding: bool } }
 struct CompiledFrame { is_range: bool, start: ResolvedBound, end: ResolvedBound }
@@ -151,7 +171,7 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope) -> DbResu
             let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize); for (pos, &ri) in part.iter().enumerate() {
             let (lo, hi) = get_bounds(pos)?; if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
             let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo]; if cnt == 0 { out[ri] = Datum::Null; continue; }
-            if lo < ql || hi + 1 < qr { q.clear(); ql = lo; qr = lo; } while qr <= hi { q.push(fvals[qr]); qr += 1; }
+            if lo < ql || hi + 1 < qr || qr < lo { q.clear(); ql = lo; qr = lo; } while qr <= hi { q.push(fvals[qr]); qr += 1; }
             while ql < lo { q.pop(); ql += 1; } let s = q.sum(); out[ri] = Datum::Float64(if fname == "AVG" { s / cnt as f64 } else { s });
             } } } "FIRST_VALUE" | "LAST_VALUE" => {
             let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;

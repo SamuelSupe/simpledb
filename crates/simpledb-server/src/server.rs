@@ -3,9 +3,9 @@ use axum::body::Body; use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode}; use axum::response::{IntoResponse, Response}; use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router}; use bytes::Bytes; use dashmap::DashMap; use parking_lot::RwLock; use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256}; use simpledb_catalog::{CatalogManager, TenantRegistry};
-use simpledb_common::config::{AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig, DiagnosticsConfig, HaConfig, OtelConfig, StorageConfig, TlsConfig, TxnConfig};
+use simpledb_common::config::{AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig, DiagnosticsConfig, HaConfig, OidcConfig, OtelConfig, StorageConfig, TlsConfig, TxnConfig};
 pub use simpledb_common::const_time_eq;
-use simpledb_common::{DEFAULT_TENANT_SLUG, DbError, DbResult, IsolationLevel, Lsn, NodeRole, TenantContext, TenantId, TenantStatus, TxId, TxToken};
+use simpledb_common::{ApiKeyRole, DEFAULT_TENANT_SLUG, DbError, DbResult, IsolationLevel, Lsn, NodeRole, RbacRole, TenantContext, TenantId, TenantStatus, TxId, TxToken};
 use simpledb_sql::{QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
 use simpledb_storage::{ClaimedLease, LeaseBackend, PrimaryStorage, ReplicaStorage, StorageEngine, build_lease_backend};
 use simpledb_txn::TxnManager; use tokio::net::TcpListener;
@@ -15,21 +15,23 @@ use tower_http::decompression::RequestDecompressionLayer; use uuid::Uuid; use cr
 use crate::auth_quota::{ConcurrencyGuard, QuotaEnforcer}; use crate::diagnostics::DiagnosticsStore;
 use crate::ha::{probe_primary_alive, spawn_primary_lease_loop_with_backend, spawn_standby_failover_loop}; use crate::metrics::ServerMetrics;
 use crate::migration::{ImportTenantBatchReq, MigrationRegistry, PitrCloneRequest, StartMigrationRequest, apply_imported_batch, clone_tenant_at_lsn, execute_live_migration};
+use crate::oidc::{OidcPublicConfig, OidcVerifier};
 use crate::openapi::{handle_docs_html, handle_openapi_json}; use crate::otel::{OtelTracer, TraceContext}; use crate::protocol::{
-    ApiError, BatchTxRequest, BatchTxResponse, BeginTxRequest, BeginTxResponse, CommitTxRequest, CommitTxResponse, CreateTenantRequest, CreateTenantResponse,
-    HDR_AS_OF_LSN, HDR_IDEMPOTENCY_KEY, HDR_MIN_LSN, HDR_TX_ID, HealthResponse, IssueKeyRequest, IssueKeyResponse, QueryBatchRequest, QueryBatchResponse,
+    ApiError, AuthMeResponse, BatchTxRequest, BatchTxResponse, BeginTxRequest, BeginTxResponse, CommitTxRequest, CommitTxResponse, CreateTenantRequest, CreateTenantResponse,
+    ExecutePreparedRequest, HDR_AS_OF_LSN, HDR_IDEMPOTENCY_KEY, HDR_MIN_LSN, HDR_TIMEOUT_MS, HDR_TX_ID, HealthResponse, IssueKeyRequest, IssueKeyResponse, PrepareRequest, QueryBatchRequest, QueryBatchResponse,
     QueryRequest, QueryResponse, RollbackTxRequest, RollbackTxResponse, SchemaResponse, TableSchemaSummary, TenantSummary, TriggerSchemaSummary,
-    UpdateTenantRequest, ViewSchemaSummary, attach_db_headers, attach_durable_lsn_header, extract_bearer_token, extract_database, extract_durability,
+    UpdateTenantRequest, UpsertRoleRequest, ViewSchemaSummary, attach_db_headers, attach_durable_lsn_header, extract_bearer_token, extract_database, extract_durability,
     extract_tenant_slug, extract_u64_header, header_str, }; use crate::sse::{replication_sse_stream, spawn_ha_hybrid_follower, spawn_hybrid_follower};
 use crate::tls::{build_http_client, build_tls_acceptor, serve_axum_with_optional_tls}; use crate::ui::{handle_ui_index, handle_ui_wildcard};
 type IdemLockMap = DashMap<(TenantId, String), Arc<AsyncMutex<()>>>;
 #[derive(Debug, Clone, Default)] pub struct ServerOptions {
     pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig,
-    pub ha: Option<HaConfig>, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, }
+    pub ha: Option<HaConfig>, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>,
+    pub oidc: Option<OidcConfig>, }
 pub struct NodeRuntime { pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>> }
 #[derive(Clone)] pub struct AppState {
     pub cell_id: String, pub runtime: Arc<RwLock<Arc<NodeRuntime>>>, pub storage_cfg: StorageConfig, pub client_tls: Option<ClientTlsConfig>,
-    pub auth_cfg: AuthConfig, pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>, pub diagnostics: Arc<DiagnosticsStore>,
+    pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>, pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>, pub diagnostics: Arc<DiagnosticsStore>,
     pub otel: OtelTracer, pub ha_term: Arc<AtomicU64>, pub ha_demoted: Arc<AtomicBool>, pub migrations: Arc<MigrationRegistry>,
     pub active_migrations: Arc<dashmap::DashSet<String>>, pub idem_locks: Arc<IdemLockMap>, pub shutdown_rx: watch::Receiver<bool>,
     pub lease_shutdown_rx: watch::Receiver<bool>, pub ha_lease_handle: Arc<AsyncMutex<Option<JoinHandle<()>>>>, }
@@ -59,6 +61,22 @@ impl FromRequestParts<AppState> for AdminRt { type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> { let rt = state.current_runtime();
         if rt.role != NodeRole::Primary { return Err(ApiError(DbError::ReadOnly)); }
         if state.is_primary_fenced(&rt) { return Err(ApiError(DbError::ServerBusy("primary node fenced/demoted — retry against new leader".into()))); }
+        if let Some(tok) = extract_bearer_token(&parts.headers)
+            && let Some(verifier) = &state.oidc
+            && OidcVerifier::looks_like_jwt(tok)
+        {
+            match verifier.verify_jwt(tok).await {
+                Ok(claims) if claims.is_admin => return Ok(Self(rt)),
+                Ok(claims) => {
+                    state.diagnostics.record_audit("auth.admin", &claims.subject, claims.tenant, "admin", "denied", "OIDC principal lacks admin role");
+                    return Err(ApiError(DbError::Forbidden("OIDC principal lacks admin role".into())));
+                }
+                Err(e) => {
+                    state.diagnostics.record_audit("auth.admin", "jwt", None, "admin", "denied", e.to_string());
+                    return Err(ApiError(e));
+                }
+            }
+        }
         match &state.auth_cfg.admin_token {
             Some(exp) if !extract_bearer_token(&parts.headers).is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())) => {
             state.diagnostics.record_audit("auth.admin", "unknown", None, "admin", "denied", "invalid or missing admin token");
@@ -79,7 +97,8 @@ impl TenantReq {
     async fn begin_ex(state: &AppState, headers: &HeaderMap, is_write: bool, quota_cost: Option<u32>, allow_migrating_commit: bool, min_wait_lsn: Option<Lsn>) -> Result<Self, ApiError> {
         let (start, tc, rt) = (Instant::now(), TraceContext::from_headers_or_new(headers), state.current_runtime());
         if rt.role == NodeRole::Primary && state.is_primary_fenced(&rt) { return Err(ApiError(DbError::ServerBusy("primary node demoted/fenced — retry against new leader".into()))); }
-        if rt.role == NodeRole::Replica && let Some(req_lsn) = min_wait_lsn { rt.sql.storage().wait_for_lsn(req_lsn, Duration::from_millis(500)).await?; }
+        if is_write && rt.role != NodeRole::Primary { return Err(ApiError(DbError::ReadOnly)); }
+        if rt.role == NodeRole::Replica && let Some(req_lsn) = min_wait_lsn { rt.sql.storage().wait_for_lsn(req_lsn, Duration::from_millis(state.storage_cfg.replica_lsn_wait_timeout_ms)).await?; }
         let mut tenant = authenticate_tenant(state, &rt, headers).await?; let _wgate = if is_write {
             let g = rt.sql.txn_manager().acquire_tenant_write_gate(tenant.tenant_id).await;
             match rt.sql.tenants().get_tenant_arc(&tenant.tenant_slug).await? { Some(m) => {
@@ -120,7 +139,32 @@ impl TenantReq {
         self.tc.attach_response_headers(&mut resp); resp } }
 async fn authenticate_tenant(state: &AppState, rt: &NodeRuntime, headers: &HeaderMap) -> Result<TenantContext, ApiError> {
     let slug = extract_tenant_slug(headers);
-    rt.sql.tenants().authenticate(slug, extract_bearer_token(headers), state.auth_cfg.auth_enabled).await.map_err(|e| {
+    let tok = extract_bearer_token(headers);
+    if let Some(verifier) = &state.oidc && let Some(raw) = tok && OidcVerifier::looks_like_jwt(raw) {
+        let claims = verifier.verify_jwt(raw).await.map_err(|e| {
+            state.diagnostics.record_audit("auth.oidc", "jwt", Some(slug.into()), slug, "denied", e.to_string());
+            ApiError(e)
+        })?;
+        if let Some(ref claim_tenant) = claims.tenant && !claims.is_admin && !claim_tenant.eq_ignore_ascii_case(slug) {
+            let msg = format!("JWT tenant '{claim_tenant}' is not allowed to access tenant '{slug}'");
+            state.diagnostics.record_audit("auth.oidc", &claims.subject, Some(slug.into()), slug, "denied", &msg);
+            return Err(ApiError(DbError::Forbidden(msg)));
+        }
+        let mut roles = claims.roles;
+        if claims.is_admin && roles.is_empty() && claims.grants.is_empty() {
+            roles.push("admin".into());
+        }
+        return rt.sql.tenants()
+            .authenticate_jwt_principal(slug, claims.subject, roles, claims.grants, &verifier.config().default_role)
+            .await
+            .map_err(|e| {
+                if matches!(e, DbError::Unauthorized(_) | DbError::Forbidden(_) | DbError::TenantSuspended(_)) {
+                    state.diagnostics.record_audit("auth.oidc", "jwt", Some(slug.into()), slug, "denied", e.to_string());
+                }
+                ApiError(e)
+            });
+    }
+    rt.sql.tenants().authenticate(slug, tok, state.auth_cfg.auth_enabled).await.map_err(|e| {
         if matches!(e, DbError::Unauthorized(_) | DbError::Forbidden(_) | DbError::TenantSuspended(_)) {
             state.diagnostics.record_audit("auth.tenant", "client", Some(slug.into()), slug, "denied", e.to_string()); } ApiError(e) }) }
 #[allow(clippy::too_many_arguments)] async fn start_node(
@@ -131,11 +175,12 @@ shutdown_tx: watch::Sender<bool>, shutdown_rx: watch::Receiver<bool>, ) -> DbRes
     let tls_acceptor = opts.tls.as_ref().map(build_tls_acceptor).transpose()?;
     let (tls_enabled, rt, obs_cli, mut bg_handles) = (tls_acceptor.is_some(), build_node_runtime(cell_id.clone(), role, engine, primary_storage, storage_cfg, txn_cfg.clone()).await?, build_http_client(None, 4, 5)?, Vec::new());
     let audit = opts.audit_sink.and_then(|c| spawn_audit_sink(cell_id.clone(), c, obs_cli.clone(), shutdown_rx.clone())).map(|(h, j)| { bg_handles.push(j); h });
+    let oidc = opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs_cli.clone()));
     let otel = match opts.otel {
         Some(c) => { let (t, j) = OtelTracer::spawn_with_handle(c, obs_cli, shutdown_rx.clone()); if let Some(jh) = j { bg_handles.push(jh); } t }
         None => OtelTracer::disabled(format!("simpledb-{role}")), }; let (lease_shutdown_tx, lease_shutdown_rx) = watch::channel(false);
     let state = AppState {
-        cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg: storage_cfg.clone(), client_tls: opts.client_tls, auth_cfg, txn_cfg,
+        cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg: storage_cfg.clone(), client_tls: opts.client_tls, auth_cfg, oidc, txn_cfg,
         quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(opts.diagnostics, audit), otel,
         ha_term: Arc::new(AtomicU64::new(preclaimed_ha.as_ref().map_or(0, |(l, _)| l.record.term))), ha_demoted: Arc::new(AtomicBool::new(false)),
         migrations: Arc::new(DashMap::new()), active_migrations: Arc::new(dashmap::DashSet::new()), idem_locks: Arc::new(DashMap::new()),
@@ -194,6 +239,9 @@ pub async fn start_replica_node_with_options(listen: SocketAddr, cell_id: impl I
     }
 pub fn build_router(state: AppState) -> Router { Router::new()
     .route("/v1/query", post(handle_query)).route("/v1/query/batch", post(handle_query_batch)).route("/v1/query/stream", post(handle_query_stream))
+    .route("/v1/prepare", get(handle_list_prepared).post(handle_prepare)).route("/v1/prepare/{stmt_id}", delete(handle_deallocate_prepared))
+    .route("/v1/execute", post(handle_execute_prepared))
+    .route("/v1/auth/oidc/config", get(handle_auth_oidc_config)).route("/v1/auth/me", get(handle_auth_me))
     .route("/v1/schema", get(handle_schema))
     .route("/v1/tx/begin", post(handle_tx_begin)).route("/v1/tx/commit", post(handle_tx_commit)).route("/v1/tx/rollback", post(handle_tx_rollback)).route("/v1/tx/batch", post(handle_tx_batch))
     .route("/v1/health", get(handle_health)).route("/v1/ready", get(handle_health)).route("/v1/metrics", get(handle_metrics))
@@ -202,6 +250,7 @@ pub fn build_router(state: AppState) -> Router { Router::new()
     .route("/v1/admin/tenants", get(handle_list_tenants).post(handle_create_tenant))
     .route("/v1/admin/tenants/{slug}", get(handle_get_tenant).patch(handle_update_tenant).delete(handle_delete_tenant))
     .route("/v1/admin/tenants/{slug}/keys", post(handle_issue_key)).route("/v1/admin/tenants/{slug}/keys/{key_id}", delete(handle_revoke_key))
+    .route("/v1/admin/tenants/{slug}/roles", get(handle_list_roles).post(handle_upsert_role)).route("/v1/admin/tenants/{slug}/roles/{role_name}", delete(handle_delete_role))
     .route("/v1/admin/compact", post(handle_admin_compact))
     .route("/v1/admin/diagnostics/slow-queries", get(handle_diag_slow_queries)).route("/v1/admin/diagnostics/config", patch(handle_diag_update_config))
     .route("/v1/admin/diagnostics/locks", get(handle_diag_locks)).route("/v1/admin/diagnostics/deadlocks", get(handle_diag_deadlocks))
@@ -222,6 +271,7 @@ fn parse_query_opts(state: &AppState, rt: &NodeRuntime, headers: &HeaderMap, req
     Ok(QueryRequestOpts {
         database: extract_database(headers, req.database.as_deref()), tx_id, durability: extract_durability(headers, req.durability),
         min_lsn: req.min_lsn.or_else(|| extract_u64_header(headers, HDR_MIN_LSN)), as_of_lsn: req.as_of_lsn.or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN)), idempotency_key,
+        timeout_ms: req.timeout_ms.or_else(|| extract_u64_header(headers, HDR_TIMEOUT_MS)),
         }) }
 async fn handle_query(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
     let stmt_kind = classify_sql(&req.sql); let is_write = matches!(stmt_kind, StatementKind::Write | StatementKind::Ddl);
@@ -252,13 +302,15 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
     let min_req = req.min_lsn.or_else(|| extract_u64_header(&headers, HDR_MIN_LSN)).into_iter().chain(as_of).max();
     let tr = TenantReq::begin_with_lsn(&state, &headers, has_write, Some(req.queries.len().max(1) as u32), min_req).await?;
     let (mut db, dur) = (extract_database(&headers, req.database.as_deref()), extract_durability(&headers, req.durability));
-    if let Some(m) = min_req { tr.rt.sql.storage().wait_for_lsn(m, Duration::from_millis(500)).await?; }
+    if let Some(m) = min_req { tr.rt.sql.storage().wait_for_lsn(m, Duration::from_millis(state.storage_cfg.replica_lsn_wait_timeout_ms)).await?; }
     let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or_else(|| tr.rt.sql.storage().visible_lsn()), 0u64);
+    let timeout_ms = extract_u64_header(&headers, HDR_TIMEOUT_MS);
     for q in req.queries {
-        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None }, &q.sql, &q.params).await {
+        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms }, &q.sql, &q.params).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&state, "simpledb.query_batch", e)), };
         if let Some(ref ndb) = out.new_database { db = ndb.clone(); }
         lsn = lsn.max(out.lsn); rows += out.rows.len() as u64; results.push(QueryResponse::from_output(out, tr.rt.role, 0.0)); }
+    if results.is_empty() && let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(lsn).await { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
     let (lbl, ms) = (format!("<batch {} queries>", results.len()), tr.exec_ms());
     Ok(tr.finish_ok(&state, ("simpledb.query_batch", "/v1/query/batch"), (&db, &lbl), (rows, lsn), Json(QueryBatchResponse { results, lsn, node_role: tr.rt.role, duration_ms: ms }).into_response()))
     }
@@ -286,13 +338,19 @@ async fn handle_tx_begin(State(state): State<AppState>, headers: HeaderMap, body
 async fn handle_tx_commit(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<CommitTxRequest>>) -> Result<Response, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
     let raw_tx = req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)).ok_or_else(|| ApiError(DbError::TransactionNotFound("missing tx_id".into())))?;
+    let tok = TxToken::decode(raw_tx)?;
+    if tok.cell_id != state.cell_id { return Err(ApiError(DbError::TransactionNotFound(format!("transaction token belongs to cell '{}', not '{}'", tok.cell_id, state.cell_id)))); }
     let rt_pre = state.current_runtime();
-    let (tenant_pre, tx_id) = (authenticate_tenant(&state, &rt_pre, &headers).await?, validate_tx_token(&state, &rt_pre, raw_tx)?);
-    let tx_ro = rt_pre.sql.txn_manager().is_tx_read_only(tenant_pre.tenant_id, tx_id).await.unwrap_or(false);
+    let tenant_pre = authenticate_tenant(&state, &rt_pre, &headers).await?;
+    let cur_epoch_pre = rt_pre.sql.storage().writer_epoch();
+    let tx_ro = if rt_pre.role == NodeRole::Primary && tok.writer_epoch != cur_epoch_pre { false } else {
+        rt_pre.sql.txn_manager().is_tx_read_only(tenant_pre.tenant_id, tok.tx_id).await.unwrap_or(false)
+    };
     let tr = TenantReq::begin_ex(&state, &headers, !tx_ro, Some(1), true, None).await?; let req_hash = hash_req(&raw_tx);
     let (scoped_ik, _ig) = if !tx_ro && tr.tenant.role != simpledb_common::ApiKeyRole::ReadOnly {
         match tr.check_idem(&state, &headers, "tx_commit", &req_hash).await? {
             Ok(Some((ik, g))) => (Some(ik), Some(g)), Ok(None) => (None, None), Err(replay) => return Ok(replay), } } else { (None, None) };
+    let tx_id = validate_tx_token(&state, &tr.rt, raw_tx)?;
     let preview = serde_json::to_value(CommitTxResponse { commit_lsn: 0, duration_ms: 0.0 }).unwrap_or_default();
     let lsn = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&headers, req.durability), scoped_ik.map(|k| (k, wrap_idem(&req_hash, &preview)))).await?;
     let mut resp = Json(CommitTxResponse { commit_lsn: lsn, duration_ms: tr.exec_ms() }).into_response();
@@ -336,11 +394,14 @@ async fn handle_schema(State(state): State<AppState>, headers: HeaderMap, Query(
         let lsn = match (as_of, tx_ref) { (Some(a), _) => a, (None, Some(t)) => t.effective_read_ts(tr.rt.sql.storage()), (None, None) => tr.rt.sql.storage().visible_lsn() };
         let (raw_dbs, raw_tables, raw_views, raw_triggers) = tokio::try_join!(catalog.list_databases_at(tid, tx_ref, as_of), catalog.list_tables_at(tid, &db, tx_ref, as_of), catalog.list_views_at(tid, &db, tx_ref, as_of), catalog.list_triggers_at(tid, &db, tx_ref, as_of))?;
         Ok(SchemaResponse {
-            tenant: tr.tenant.tenant_slug.clone(), current_database: db.clone(), databases: raw_dbs.into_iter().map(|d| d.name).collect(),
-            tables: raw_tables.iter().map(TableSchemaSummary::from_schema).collect(), views: raw_views.iter().map(ViewSchemaSummary::from_schema).collect(),
-            triggers: raw_triggers.iter().map(TriggerSchemaSummary::from_schema).collect(), lsn, as_of_lsn: as_of, node_role: tr.rt.role, })
+            tenant: tr.tenant.tenant_slug.clone(), current_database: db.clone(),
+            databases: raw_dbs.into_iter().filter(|d| tr.tenant.can_see_database(&d.name)).map(|d| d.name).collect(),
+            tables: raw_tables.iter().filter(|t| tr.tenant.can_see_table(&db, &t.name)).map(TableSchemaSummary::from_schema).collect(),
+            views: raw_views.iter().filter(|v| tr.tenant.can_see_table(&db, &v.name)).map(ViewSchemaSummary::from_schema).collect(),
+            triggers: raw_triggers.iter().filter(|t| tr.tenant.can_see_table(&db, &t.table_name)).map(TriggerSchemaSummary::from_schema).collect(),
+            lsn, as_of_lsn: as_of, node_role: tr.rt.role, })
         }.await; let payload = match load_res { Ok(v) => v, Err(e) => return Ok(tr.err_resp(&state, "simpledb.schema", e)) };
-    if tx_id.is_none() && let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(payload.lsn).await { return Ok(tr.err_resp(&state, "simpledb.schema", e)); }
+    if let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(payload.lsn).await { return Ok(tr.err_resp(&state, "simpledb.schema", e)); }
     let (count, lsn) = ((payload.tables.len() + payload.views.len()) as u64, payload.lsn);
     Ok(tr.finish_ok(&state, ("simpledb.schema", "/v1/schema"), (&db, "GET /v1/schema"), (count, lsn), Json(payload).into_response())) }
 async fn handle_health(State(s): State<AppState>) -> (StatusCode, Json<HealthResponse>) { let rt = s.current_runtime();
@@ -350,7 +411,7 @@ async fn handle_health(State(s): State<AppState>) -> (StatusCode, Json<HealthRes
         visible_lsn: rt.sql.storage().visible_lsn(), writer_epoch: rt.sql.storage().writer_epoch(), active_txns: rt.sql.txn_manager().active_txn_count(),
         })) }
 async fn handle_metrics(State(s): State<AppState>) -> Response { let rt = s.current_runtime();
-    let body = s.metrics.render_prometheus(&rt.sql.storage().metrics_snapshot(), rt.sql.txn_manager().active_txn_count(), rt.sql.tenants(), rt.sql.txn_manager().lock_manager(), &s.diagnostics).await;
+    let body = s.metrics.render_prometheus(&rt.sql.storage().metrics_snapshot(), rt.sql.txn_manager().active_txn_count(), rt.sql.tenants(), rt.sql.txn_manager().lock_manager(), &s.diagnostics, &rt.sql).await;
     Response::builder().status(StatusCode::OK).header("content-type", "text/plain; version=0.0.4; charset=utf-8").body(Body::from(body)).unwrap()
     }
 #[derive(Deserialize, Default)] struct LimitQuery { #[serde(default)] limit: Option<usize> }
@@ -379,18 +440,118 @@ async fn handle_update_tenant(State(s): State<AppState>, AdminRt(rt): AdminRt, P
     s.diagnostics.record_audit("tenant.update", "admin", Some(slug.clone()), &slug, "ok", detail);
     Ok(Json(TenantSummary::from_meta(&m, rt.sql.tenants().approx_storage_bytes(m.tenant_id)))) }
 async fn handle_delete_tenant(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    if s.active_migrations.contains(&slug.to_ascii_lowercase()) {
+        return Err(ApiError(DbError::ServerBusy(format!("tenant '{slug}' is currently migrating — retry after migration completes"))));
+    }
     let meta = rt.sql.tenants().get_tenant(&slug).await?.ok_or_else(|| ApiError(DbError::TenantNotFound(slug.clone())))?;
     let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await;
     rt.sql.txn_manager().abort_tenant_txns(meta.tenant_id).await; let tid = rt.sql.tenants().delete_tenant(&slug).await?;
-    s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug);
+    s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid);
     s.diagnostics.record_audit("tenant.delete", "admin", Some(slug.clone()), &slug, "ok", format!("tenant_id={tid}"));
     Ok(Json(serde_json::json!({ "deleted": true, "tenant_id": tid, "slug": slug }))) }
 async fn handle_issue_key(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>, Json(r): Json<IssueKeyRequest>) -> Result<Response, ApiError> {
-    let (rec, api_key) = rt.sql.tenants().issue_api_key(&slug, r.role).await?;
-    s.diagnostics.record_audit("apikey.issue", "admin", Some(slug), &rec.key_id, "ok", format!("role={:?}", rec.role));
-    let mut resp = (StatusCode::CREATED, Json(IssueKeyResponse { key_id: rec.key_id, role: rec.role, api_key })).into_response();
+    let (rec, api_key) = rt.sql.tenants().issue_api_key_scoped(&slug, r.role, r.rbac_roles, r.grants).await?;
+    s.diagnostics.record_audit("apikey.issue", "admin", Some(slug), &rec.key_id, "ok", format!("role={:?} rbac_roles={:?}", rec.role, rec.rbac_roles));
+    let mut resp = (StatusCode::CREATED, Json(IssueKeyResponse { key_id: rec.key_id, role: rec.role, api_key, rbac_roles: rec.rbac_roles, grants: rec.grants })).into_response();
     attach_db_headers(&mut resp, rt.sql.storage().visible_lsn(), rt.role, 0.0);
     attach_durable_lsn_header(&mut resp, rt.sql.storage().durable_lsn()); Ok(resp) }
+async fn handle_list_roles(AdminRt(rt): AdminRt, Path(slug): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    let m = rt.sql.tenants().get_tenant(&slug).await?.ok_or(ApiError(DbError::TenantNotFound(slug)))?;
+    Ok(Json(serde_json::json!({ "tenant": m.slug, "roles": m.rbac_roles, "builtin_roles": ["readonly", "read_write", "dml", "ddl", "admin"] })))
+}
+async fn handle_upsert_role(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>, Json(r): Json<UpsertRoleRequest>) -> Result<Json<TenantSummary>, ApiError> {
+    let role_name = r.name.clone();
+    let m = rt.sql.tenants().upsert_rbac_role(&slug, RbacRole { name: r.name, grants: r.grants }).await?;
+    s.diagnostics.record_audit("rbac.role_upsert", "admin", Some(slug), &role_name, "ok", "upserted");
+    Ok(Json(TenantSummary::from_meta(&m, rt.sql.tenants().approx_storage_bytes(m.tenant_id))))
+}
+async fn handle_delete_role(State(s): State<AppState>, AdminRt(rt): AdminRt, Path((slug, role_name)): Path<(String, String)>) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = rt.sql.tenants().delete_rbac_role(&slug, &role_name).await?;
+    s.diagnostics.record_audit("rbac.role_delete", "admin", Some(slug), &role_name, "ok", "deleted");
+    Ok(Json(serde_json::json!({ "deleted": true, "role": role_name })))
+}
+async fn handle_auth_oidc_config(State(s): State<AppState>) -> Json<OidcPublicConfig> {
+    if let Some(ref v) = s.oidc {
+        Json(v.public_config().await)
+    } else {
+        Json(OidcPublicConfig { enabled: false, issuer: String::new(), client_id: None, authorization_endpoint: None, token_endpoint: None, scopes: "openid profile email".into() })
+    }
+}
+async fn handle_auth_me(State(s): State<AppState>, headers: HeaderMap) -> Result<Json<AuthMeResponse>, ApiError> {
+    let rt = s.current_runtime();
+    let tok = extract_bearer_token(&headers);
+    if let Some(raw) = tok && let Some(ref exp) = s.auth_cfg.admin_token && const_time_eq(raw.as_bytes(), exp.as_bytes()) {
+        return Ok(Json(AuthMeResponse {
+            authenticated: true,
+            principal: "admin".into(),
+            tenant: extract_tenant_slug(&headers).into(),
+            role: ApiKeyRole::ReadWrite,
+            rbac_roles: vec!["admin".into()],
+            grants: simpledb_common::expand_builtin_rbac_role("admin").unwrap_or_default(),
+            is_admin: true,
+        }));
+    }
+    let jwt_is_admin = if let Some(raw) = tok && let Some(ref v) = s.oidc && OidcVerifier::looks_like_jwt(raw) {
+        v.verify_jwt(raw).await.map(|c| c.is_admin).unwrap_or(false)
+    } else { false };
+    let tenant = authenticate_tenant(&s, &rt, &headers).await?;
+    let authenticated = tok.is_some() || s.auth_cfg.auth_enabled;
+    let is_admin = jwt_is_admin || tenant.grants.iter().any(|g| g.database == "*" && g.table == "*" && g.privileges.contains(&simpledb_common::Privilege::Admin));
+    Ok(Json(AuthMeResponse {
+        authenticated,
+        principal: tenant.principal,
+        tenant: tenant.tenant_slug,
+        role: tenant.role,
+        rbac_roles: tenant.rbac_roles,
+        grants: tenant.grants,
+        is_admin,
+    }))
+}
+async fn handle_prepare(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<PrepareRequest>) -> Result<Response, ApiError> {
+    let tr = TenantReq::begin(&state, &headers, false, Some(1)).await?;
+    let db = extract_database(&headers, req.database.as_deref());
+    let info = match tr.rt.sql.prepare_statement(&tr.tenant, &db, req.name, &req.sql) {
+        Ok(i) => i,
+        Err(e) => return Ok(tr.err_resp(&state, "simpledb.prepare", e)),
+    };
+    let lsn = tr.rt.sql.storage().visible_lsn();
+    Ok(tr.finish_ok(&state, ("simpledb.prepare", "/v1/prepare"), (&db, &req.sql), (0, lsn), (StatusCode::CREATED, Json(info)).into_response()))
+}
+async fn handle_list_prepared(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, ApiError> {
+    let tr = TenantReq::begin(&state, &headers, false, Some(1)).await?;
+    let stmts = tr.rt.sql.list_prepared_statements(tr.tenant.tenant_id);
+    Ok(Json(serde_json::json!({ "statements": stmts })))
+}
+async fn handle_deallocate_prepared(State(state): State<AppState>, headers: HeaderMap, Path(stmt_id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    let tr = TenantReq::begin(&state, &headers, false, Some(1)).await?;
+    let removed = tr.rt.sql.deallocate_prepared(&tr.tenant, &stmt_id)?;
+    Ok(Json(serde_json::json!({ "deallocated": removed, "stmt_id": stmt_id })))
+}
+async fn handle_execute_prepared(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ExecutePreparedRequest>) -> Result<Response, ApiError> {
+    let rt_pre = state.current_runtime();
+    let tenant_pre = authenticate_tenant(&state, &rt_pre, &headers).await?;
+    let kind = rt_pre.sql.get_prepared_kind(tenant_pre.tenant_id, &req.stmt_id)
+        .ok_or_else(|| ApiError(DbError::SemanticError(format!("prepared statement '{}' does not exist", req.stmt_id))))?;
+    let is_write = matches!(kind, StatementKind::Write | StatementKind::Ddl);
+    let wait_lsn = req.min_lsn.or_else(|| extract_u64_header(&headers, HDR_MIN_LSN)).into_iter().chain(req.as_of_lsn.or_else(|| extract_u64_header(&headers, HDR_AS_OF_LSN))).max();
+    let tr = TenantReq::begin_with_lsn(&state, &headers, is_write, Some(1), wait_lsn).await?;
+    let tx_id = match req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)) { Some(r) if !r.is_empty() => Some(validate_tx_token(&state, &tr.rt, r)?), _ => None };
+    let opts = QueryRequestOpts {
+        database: header_str(&headers, crate::protocol::HDR_DATABASE).unwrap_or("").to_string(),
+        tx_id,
+        durability: extract_durability(&headers, req.durability),
+        min_lsn: req.min_lsn.or_else(|| extract_u64_header(&headers, HDR_MIN_LSN)),
+        as_of_lsn: req.as_of_lsn.or_else(|| extract_u64_header(&headers, HDR_AS_OF_LSN)),
+        idempotency_key: None,
+        timeout_ms: req.timeout_ms.or_else(|| extract_u64_header(&headers, HDR_TIMEOUT_MS)),
+    };
+    let out = match tr.rt.sql.execute_prepared(&tr.tenant, opts, &req.stmt_id, &req.params).await {
+        Ok(o) => o,
+        Err(e) => return Ok(tr.err_resp(&state, "simpledb.execute_prepared", e)),
+    };
+    let (rows, lsn, ms) = (out.rows.len() as u64, out.lsn, tr.exec_ms());
+    Ok(tr.finish_ok(&state, ("simpledb.execute_prepared", "/v1/execute"), ("prepared", &req.stmt_id), (rows, lsn), Json(QueryResponse::from_output(out, tr.rt.role, ms)).into_response()))
+}
 async fn handle_revoke_key(State(s): State<AppState>, AdminRt(rt): AdminRt, Path((slug, key_id)): Path<(String, String)>) -> Result<Json<serde_json::Value>, ApiError> {
     rt.sql.tenants().revoke_api_key(&slug, &key_id).await?;
     s.diagnostics.record_audit("apikey.revoke", "admin", Some(slug), &key_id, "ok", "revoked");

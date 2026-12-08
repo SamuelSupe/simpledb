@@ -7,13 +7,15 @@ import {
   Globe,
   HelpCircle,
   Layers,
+  LogOut,
   Moon,
   PanelLeft,
   Settings,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
-import type { ConnectionProfile, HealthInfo } from '../api/types';
+import type { AuthMeResponse, ConnectionProfile, HealthInfo } from '../api/types';
 import { useI18n } from '../i18n';
 import type { Theme } from '../state/useTheme';
 
@@ -21,6 +23,7 @@ interface TopBarProps {
   profile: ConnectionProfile;
   health: HealthInfo | null;
   healthStatus: 'connecting' | 'connected' | 'disconnected';
+  authMe?: AuthMeResponse | null;
   databases: string[];
   asOfLsn?: number;
   minLsn: number;
@@ -31,6 +34,7 @@ interface TopBarProps {
   onSelectDatabase: (db: string) => void;
   onChangeAsOfLsn: (lsn: number | undefined) => void;
   onOpenConnectionModal: () => void;
+  onLogoutSso?: () => void;
   onOpenShortcuts: () => void;
   onToggleTheme: () => void;
   onRefreshHealth: () => void;
@@ -40,6 +44,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   profile,
   health,
   healthStatus,
+  authMe,
   databases,
   asOfLsn,
   minLsn,
@@ -50,6 +55,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectDatabase,
   onChangeAsOfLsn,
   onOpenConnectionModal,
+  onLogoutSso,
   onOpenShortcuts,
   onToggleTheme,
   onRefreshHealth,
@@ -374,8 +380,35 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      {/* Right: Connection Settings, Docs, Lang, Theme, Shortcuts */}
+      {/* Right: Principal Badge, Connection Settings, Docs, Lang, Theme, Shortcuts */}
       <div className="flex items-center gap-1 shrink-0">
+        {authMe?.authenticated && (
+          <div
+            className="hidden lg:flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px]"
+            style={{
+              backgroundColor: 'var(--emerald-soft)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--emerald)',
+            }}
+            title={`${authMe.principal} (${authMe.rbac_roles.join(', ') || authMe.role})`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="font-mono-code max-w-[120px] truncate">{authMe.principal}</span>
+            {authMe.rbac_roles.length > 0 && (
+              <span className="text-[10px] opacity-85">({authMe.rbac_roles[0]})</span>
+            )}
+            {onLogoutSso && profile.apiKey && (
+              <button
+                type="button"
+                onClick={onLogoutSso}
+                title={t('oidcSignOut')}
+                className="ml-0.5 p-0.5 rounded hover:bg-black/15"
+              >
+                <LogOut className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
         <button
           type="button"
           onClick={onOpenConnectionModal}

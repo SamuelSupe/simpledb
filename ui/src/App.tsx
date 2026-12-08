@@ -940,6 +940,7 @@ export const App: React.FC = () => {
         profile={conn.activeProfile}
         health={conn.health}
         healthStatus={conn.healthStatus}
+        authMe={conn.authMe}
         databases={conn.schema?.databases ?? [conn.activeProfile.database]}
         asOfLsn={conn.asOfLsn}
         minLsn={conn.minLsn}
@@ -955,6 +956,7 @@ export const App: React.FC = () => {
           conn.setAsOfLsn(lsn);
         }}
         onOpenConnectionModal={() => setConnModalOpen(true)}
+        onLogoutSso={conn.logoutSso}
         onOpenShortcuts={() => setShortcutsOpen(true)}
         onToggleTheme={toggleTheme}
         onRefreshHealth={() => {
@@ -1019,6 +1021,11 @@ export const App: React.FC = () => {
         open={connModalOpen}
         profiles={conn.profiles}
         activeProfile={conn.activeProfile}
+        oidcConfig={conn.oidcConfig}
+        authMe={conn.authMe}
+        oidcError={conn.oidcError}
+        onStartSsoLogin={conn.startSsoLogin}
+        onLogoutSso={conn.logoutSso}
         onClose={() => setConnModalOpen(false)}
         onSelectProfile={conn.setActiveProfileId}
         onSaveProfile={(p) => conn.upsertProfile(p, true)}

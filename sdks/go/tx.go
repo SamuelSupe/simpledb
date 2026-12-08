@@ -205,7 +205,11 @@ func (c *Client) WithTransaction(ctx context.Context, opts *TxOptions, fn func(t
 				_ = tx.Rollback(ctx)
 				return 0, err
 			}
-			return tx.Commit(ctx)
+			lsn, err := tx.Commit(ctx)
+			if err != nil && !tx.closed {
+				_ = tx.Rollback(ctx)
+			}
+			return lsn, err
 		}()
 		if err != nil {
 			var se *Error

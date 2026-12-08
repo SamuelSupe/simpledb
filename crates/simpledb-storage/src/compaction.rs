@@ -1,4 +1,4 @@
-use std::cmp::Reverse; use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque}; use bytes::Bytes;
+use std::cmp::Reverse; use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque}; use std::time::{Duration, Instant}; use bytes::Bytes;
 use simpledb_common::codec::{InternalKey, decode_mvcc_key, extract_tenant_id, is_idem_key, is_idem_value_expired};
 use simpledb_common::config::StorageConfig; use simpledb_common::{DbResult, Lsn, TenantId, now_unix_ms, now_unix_secs}; use ulid::Ulid;
 use crate::cache::TieredCache;
@@ -6,6 +6,29 @@ use crate::manifest::{EpochWalRange, Manifest, ManifestCoordinator, RetiredObjec
 use crate::memtable::{EntryValue, MemTable}; use crate::sstable::{SstBuilder, SstCursor, SstReader}; use crate::store::ObjectStoreClient;
 use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
 const LEVEL_BUDGET_BYTES: [u64; 3] = [256 * 1024 * 1024, 2_560 * 1024 * 1024, 25_600 * 1024 * 1024];
+struct CompactionIoLimiter { rate_bps: u64, burst_bytes: f64, tokens: f64, last: Instant }
+impl CompactionIoLimiter {
+    fn new(rate_bps: u64) -> Self {
+        let burst = (rate_bps as f64 / 4.0).clamp(16_384.0, 2.0 * 1024.0 * 1024.0);
+        Self { rate_bps, burst_bytes: burst, tokens: burst, last: Instant::now() }
+    }
+    async fn throttle(&mut self, bytes: u64) {
+        if self.rate_bps == 0 || bytes == 0 { return; }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.rate_bps as f64).min(self.burst_bytes);
+        self.tokens -= bytes as f64;
+        if self.tokens < 0.0 {
+            let wait_secs = (-self.tokens) / self.rate_bps as f64;
+            let sleep_dur = Duration::from_secs_f64(wait_secs.min(10.0));
+            tokio::time::sleep(sleep_dur).await;
+            let after = Instant::now();
+            self.tokens = (self.tokens + after.duration_since(self.last).as_secs_f64() * self.rate_bps as f64).min(self.burst_bytes);
+            self.last = after;
+        }
+    }
+}
 pub(crate) async fn write_sst(store: &ObjectStoreClient, level: u8, dir: &str, builder: SstBuilder) -> DbResult<SstMeta> {
     let built = builder.finish()?; let (id, file_size) = (Ulid::new().to_string(), built.bytes.len() as u64);
     let path = format!("sst/{dir}/{id}.sst"); store.put(&path, built.bytes).await?;
@@ -56,14 +79,22 @@ store: &ObjectStoreClient, target_level_num: u8, dir: &str, mut sources: Vec<Com
 dropped_tenants: &BTreeMap<TenantId, Lsn>, gc_watermark: Lsn, drop_gc_ts: Lsn, is_bottommost: bool, cfg: &StorageConfig,
 ) -> DbResult<Vec<SstMeta>> {
     let (now_ms, mut heap, mut pending_vals) = (now_unix_ms(), BinaryHeap::with_capacity(sources.len()), vec![None; sources.len()]);
+    let (mut limiter, mut pending_read_bytes) = (CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec), 0u64);
     for (idx, src) in sources.iter_mut().enumerate() {
-        if let Some((ikey, val)) = src.next_internal().await? { pending_vals[idx] = Some(val); heap.push(Reverse((InternalKey::from_raw(ikey), idx))); }
+        if let Some((ikey, val)) = src.next_internal().await? {
+            pending_read_bytes += (ikey.len() + val.approx_len()) as u64;
+            pending_vals[idx] = Some(val); heap.push(Reverse((InternalKey::from_raw(ikey), idx)));
         }
+    }
     let (mut out_ssts, mut builder, mut approx_bytes, mut cur_sst_uk) = (Vec::new(), SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key), 0usize, None::<Bytes>);
     let (mut last_ikey, mut last_ukey, mut seen_base) = (None::<Bytes>, None::<Bytes>, false);
     while let Some(Reverse((InternalKey(ikey), src_idx))) = heap.pop() {
         let val = pending_vals[src_idx].take().expect("pending merge value");
-        if let Some((nk, nv)) = sources[src_idx].next_internal().await? { pending_vals[src_idx] = Some(nv); heap.push(Reverse((InternalKey::from_raw(nk), src_idx))); }
+        if let Some((nk, nv)) = sources[src_idx].next_internal().await? {
+            pending_read_bytes += (nk.len() + nv.approx_len()) as u64;
+            if pending_read_bytes >= 65_536 { limiter.throttle(pending_read_bytes).await; pending_read_bytes = 0; }
+            pending_vals[src_idx] = Some(nv); heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+        }
         if last_ikey.as_ref() == Some(&ikey) { continue; } let (uk, ts) = decode_mvcc_key(&ikey)?;
         if extract_tenant_id(uk).is_some_and(|t| dropped_tenants.get(&t).is_some_and(|&d| d <= drop_gc_ts)) { continue; }
         if last_ukey.as_deref() != Some(uk) { last_ukey = Some(Bytes::copy_from_slice(uk)); seen_base = false; }
@@ -72,9 +103,16 @@ dropped_tenants: &BTreeMap<TenantId, Lsn>, gc_watermark: Lsn, drop_gc_ts: Lsn, i
             } last_ikey = Some(ikey.clone());
         if approx_bytes >= 32 * 1024 * 1024 && cur_sst_uk.as_deref() != Some(uk) && !builder.is_empty() {
             let flushed = std::mem::replace(&mut builder, SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key));
-            out_ssts.push(write_sst(store, target_level_num, dir, flushed).await?); approx_bytes = 0; }
+            let meta = write_sst(store, target_level_num, dir, flushed).await?;
+            limiter.throttle(meta.file_size).await;
+            out_ssts.push(meta); approx_bytes = 0; }
         cur_sst_uk = Some(ikey.slice(..uk.len())); approx_bytes += ikey.len() + val.approx_len() + 16; builder.add(ikey, val)?; }
-    if !builder.is_empty() { out_ssts.push(write_sst(store, target_level_num, dir, builder).await?); } Ok(out_ssts) }
+    if pending_read_bytes > 0 { limiter.throttle(pending_read_bytes).await; }
+    if !builder.is_empty() {
+        let meta = write_sst(store, target_level_num, dir, builder).await?;
+        limiter.throttle(meta.file_size).await;
+        out_ssts.push(meta);
+    } Ok(out_ssts) }
 pub async fn compact_l0_to_l1_opts(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, force_l1_gc: bool) -> DbResult<Option<Manifest>> {
     let manifest = manifest_coord.current().await;
     let (l0, l1, deeper_nonempty) = (manifest.l0_ssts.clone(), manifest.levels.first().cloned().unwrap_or_default(), manifest.levels.iter().skip(1).any(|lv| !lv.is_empty()));
@@ -105,16 +143,25 @@ pub async fn compact_l0_to_l1_opts(store: &ObjectStoreClient, cache: &TieredCach
         while let Some(u) = compact_level_if_over_budget(store, cache, manifest_coord, safe_gc_ts, cfg, src_idx, if sweep_deeper { 0 } else { budget }).await? {
             latest_manifest = Some(u); } }
     if sweep_deeper { let cur_m = manifest_coord.current().await; if let Some(bot_idx) = cur_m.levels.len().checked_sub(1) {
+            let (cur_drop_gc_ts, cur_gc_watermark, cur_eff_retained_ts, _) = gc_watermarks(&cur_m, safe_gc_ts);
             let bot = cur_m.levels[bot_idx].clone();
-            if !bot.is_empty() && (force_l1_gc || bot.iter().any(|s| s.tenant_bytes.iter().any(|(t, &b)| b > 0 && cur_m.dropped_tenants.get(t).is_some_and(|&d| d <= drop_gc_ts)))) {
+            let bot_has_dropped = bot.iter().any(|s| {
+                cur_m.dropped_tenants.iter().any(|(&t, &d)| {
+                    if d > cur_drop_gc_ts { return false; }
+                    if s.tenant_bytes.get(&t).copied().unwrap_or(0) > 0 { return true; }
+                    let (tp, te, te_len) = simpledb_common::codec::tenant_key_bounds_stack(t);
+                    s.max_user_key.as_ref() >= tp.as_slice() && s.min_user_key.as_ref() < &te[..te_len]
+                })
+            });
+            if !bot.is_empty() && (force_l1_gc || bot_has_dropped) {
             let mut srcs = Vec::with_capacity(bot.len());
             push_sst_sources(&mut srcs, store, cache, cfg.sst_small_whole_read_bytes, &bot, false).await?;
             let lvl_num = (bot_idx + 1) as u8;
-            let rewritten = stream_merge_into_ssts(store, lvl_num, &format!("l{lvl_num}"), srcs, &cur_m.dropped_tenants, gc_watermark, drop_gc_ts, true, cfg).await?;
+            let rewritten = stream_merge_into_ssts(store, lvl_num, &format!("l{lvl_num}"), srcs, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, true, cfg).await?;
             let (new_paths, orig_ids, ret): (Vec<String>, Vec<String>, _) = (rewritten.iter().map(|s| s.path.clone()).collect(), bot.iter().map(|s| s.id.clone()).collect(), retire_list(bot.iter()));
             match manifest_coord.try_update(|m| {
-            if bot_idx >= m.levels.len() || !same_ids(&m.levels[bot_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < eff_retained_ts) { return false; }
-            m.levels[bot_idx] = rewritten; m.min_retained_gc_ts = m.min_retained_gc_ts.max(eff_retained_ts); m.retired_objects.extend(ret); true
+            if bot_idx >= m.levels.len() || !same_ids(&m.levels[bot_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
+            m.levels[bot_idx] = rewritten; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(ret); true
             }).await? { Some(u) => latest_manifest = Some(u), None => for p in new_paths { let _ = store.delete(&p).await; }, } } } }
     Ok(latest_manifest) }
 pub async fn compact_level_if_over_budget(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, src_level: usize, budget_bytes: u64) -> DbResult<Option<Manifest>> {
@@ -145,7 +192,7 @@ pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordina
     let (mut manifest, backend, now) = (manifest_coord.current().await, manifest_coord.backend(), now_unix_secs());
     let is_old = |mtime: Option<u64>| mtime.map_or(grace_secs == 0, |t| now.saturating_sub(t) >= grace_secs);
     let (mut deleted, mut expired) = (0usize, BTreeSet::new()); for obj in &manifest.retired_objects {
-        if now.saturating_sub(obj.retired_at_unix_secs) >= grace_secs { let _ = store.delete(&obj.path).await; expired.insert(obj.path.clone()); deleted += 1; }
+        if now.saturating_sub(obj.retired_at_unix_secs) >= grace_secs && store.delete(&obj.path).await.is_ok() { expired.insert(obj.path.clone()); deleted += 1; }
         }
     if !expired.is_empty() && let Ok(u) = manifest_coord.update(|m| m.retired_objects.retain(|o| !expired.contains(&o.path))).await { manifest = u; }
     if manifest.last_flushed_wal_seq > 16 { let (cutoff, mut min_kept_seq) = (manifest.last_flushed_wal_seq - 16, None::<u64>);
@@ -161,9 +208,9 @@ pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordina
         let cur_epoch = manifest.writer_epoch;
         if let (Ok(cw), Ok(entries)) = (backend.list_wal_refs_after(0).await, store.list_prefix_with_meta("wal/").await) {
             let canon: HashSet<String> = cw.into_iter().map(|r| r.object_path).collect();
-            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_wal_path(&p).is_some_and(|(ep, _)| ep < cur_epoch) && !canon.contains(&p) { let _ = store.delete(&p).await; deleted += 1; } }
+            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_wal_path(&p).is_some_and(|(ep, _)| ep < cur_epoch) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
             }
         if let (Ok(cm), Ok(entries)) = (backend.list_manifest_refs().await, store.list_prefix_with_meta("manifest/").await) {
             let canon: HashSet<String> = cm.into_iter().map(|r| r.object_path).collect();
-            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_manifest_path(&p).is_some_and(|(ep, id)| ep < cur_epoch && id > min_indexed_mid) && !canon.contains(&p) { let _ = store.delete(&p).await; deleted += 1; } }
+            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_manifest_path(&p).is_some_and(|(ep, id)| ep < cur_epoch && id > min_indexed_mid) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
             } } Ok(deleted) }

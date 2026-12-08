@@ -138,10 +138,29 @@ class QueryStream:
 _SAVEPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
+def _strip_leading_sql_noise(sql: str) -> str:
+    s = sql
+    while True:
+        s = s.lstrip()
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = "" if nl == -1 else s[nl + 1 :]
+        elif s.startswith("#"):
+            nl = s.find("\n")
+            s = "" if nl == -1 else s[nl + 1 :]
+        elif s.startswith("/*"):
+            end = s.find("*/", 2)
+            s = "" if end == -1 else s[end + 2 :]
+        elif s.startswith("("):
+            s = s[1:]
+        else:
+            return s
+
+
 def _looks_like_write(sql: str) -> bool:
-    trimmed = sql.lstrip()
+    trimmed = _strip_leading_sql_noise(sql)
     parts = trimmed.split(None, 1)
-    first = parts[0].upper() if parts else ""
+    first = parts[0].rstrip(";").upper() if parts else ""
     if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
         upper = trimmed.upper()
         return "FOR UPDATE" in upper or "FOR SHARE" in upper or "LOCK IN SHARE MODE" in upper
@@ -426,7 +445,10 @@ class SimpleDbClient:
                         self.observe_lsn(int(lsn_hdr))
                     return resp.read()
             except urllib.error.HTTPError as exc:
-                raw = exc.read()
+                try:
+                    raw = exc.read()
+                finally:
+                    exc.close()
                 err = _parse_server_error(exc.code, raw)
                 if allow_retry and attempt + 1 < max_attempts and err.retryable:
                     time.sleep(self.retry.delay_for(attempt, exc.headers.get("retry-after")))
@@ -570,7 +592,10 @@ class SimpleDbClient:
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx)
         except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            try:
+                raw = exc.read()
+            finally:
+                exc.close()
             raise _parse_server_error(exc.code, raw) from None
 
         header_line = ""
@@ -605,6 +630,8 @@ class SimpleDbClient:
         durability: Optional[str] = None,
     ) -> SimpleDbTransaction:
         extra: Dict[str, str] = {"x-db-read-preference": "primary"}
+        if self._last_lsn > 0:
+            extra["x-db-min-lsn"] = str(self._last_lsn)
         if durability:
             extra["x-db-durability"] = durability.lower()
         body: Dict[str, Any] = {"read_only": read_only}
