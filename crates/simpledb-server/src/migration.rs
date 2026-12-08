@@ -65,7 +65,8 @@ pub async fn apply_imported_batch(rt: &NodeRuntime, req: ImportTenantBatchReq) -
     if let Some(min_lsn) = req.min_lsn { rt.sql.storage().advance_lsn_at_least(min_lsn).await?; }
     if req.activate {
         let _ = rt.sql.tenants().sync_imported_tenant(&target_meta.slug, req.meta.api_keys, req.meta.quota, req.meta.rbac_roles, TenantStatus::Active).await?;
-        rt.sql.catalog().invalidate_tenant_caches(dst_tid); } Ok((dst_tid, count)) }
+        rt.sql.catalog().invalidate_tenant_caches(dst_tid);
+        let _ = rt.sql.recover_orphan_write_only_indexes().await; } Ok((dst_tid, count)) }
 pub async fn clone_tenant_at_lsn(rt: Arc<NodeRuntime>, req: PitrCloneRequest) -> DbResult<(TenantMeta, String, usize)> {
     // Run inside a detached task so client HTTP disconnect never leaks the snapshot pin or leaves a half-cloned tenant.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -107,8 +108,15 @@ async fn clone_tenant_at_lsn_inner(rt: &NodeRuntime, req: PitrCloneRequest) -> D
                 let mut next_cur = BytesMut::with_capacity(last_k.len() + 1);
                 next_cur.extend_from_slice(&last_k); next_cur.put_u8(0); cursor = next_cur.freeze();
             }
+            if count == 0 {
+                return Err(DbError::SemanticError(format!("source tenant '{}' did not exist or had no data at as_of_lsn {}", req.source_tenant, req.as_of_lsn)));
+            }
             rt.sql.catalog().invalidate_tenant_caches(dst_meta.tenant_id); Ok(count) }.await; match copy_res {
-            Ok(count) => Ok((rt.sql.tenants().sync_imported_tenant(&dst_meta.slug, dst_meta.api_keys, dst_meta.quota, src_meta.rbac_roles, TenantStatus::Active).await?, initial_key, count)),
+            Ok(count) => {
+                let meta = rt.sql.tenants().sync_imported_tenant(&dst_meta.slug, dst_meta.api_keys, dst_meta.quota, src_meta.rbac_roles, TenantStatus::Active).await?;
+                let _ = rt.sql.recover_orphan_write_only_indexes().await;
+                Ok((meta, initial_key, count))
+            }
             Err(e) => { let _ = rt.sql.tenants().delete_tenant(&dst_meta.slug).await; Err(e) } } }.await;
     let _ = rt.sql.storage().unpin_snapshot(&pin_name).await; res }
 struct ActiveMigrationGuard { set: Arc<dashmap::DashSet<String>>, slug: String }
@@ -204,7 +212,20 @@ async fn run_migration_stages(state: &AppState, rt: &NodeRuntime, src_meta: &Ten
     push_chunks(&client, &import_url, tok, &fresh_meta, final_deltas, false, true, Some(final_lsn)).await?;
     let mut r_rb = client.put(format!("{}/v1/router/tenants/{}/cell", req.router_url.trim_end_matches('/'), req.tenant_slug)).timeout(Duration::from_secs(5)).json(&json!({ "cell_id": req.target_cell_id }));
     if let Some(ref rtok) = req.router_admin_token { r_rb = r_rb.header("authorization", format!("Bearer {rtok}")); }
-    let r_resp = r_rb.send().await; if !r_resp.as_ref().is_ok_and(|r| r.status().is_success()) {
+    let r_resp = r_rb.send().await;
+    let mut cutover_confirmed = r_resp.as_ref().is_ok_and(|r| r.status().is_success());
+    if !cutover_confirmed {
+        // Verify whether the router actually committed the cutover before a transport/timeout failure.
+        let mut topo_rb = client.get(format!("{}/v1/router/topology", req.router_url.trim_end_matches('/'))).timeout(Duration::from_secs(3));
+        if let Some(ref rtok) = req.router_admin_token { topo_rb = topo_rb.header("authorization", format!("Bearer {rtok}")); }
+        if let Ok(tr) = topo_rb.send().await && tr.status().is_success()
+            && let Ok(val) = tr.json::<serde_json::Value>().await
+            && val.get("tenant_bindings").and_then(|m| m.get(&req.tenant_slug)).and_then(|v| v.as_str()) == Some(req.target_cell_id.as_str())
+        {
+            cutover_confirmed = true;
+        }
+    }
+    if !cutover_confirmed {
         let mut s_rb = client.patch(format!("{}/v1/admin/tenants/{}", req.target_primary_url.trim_end_matches('/'), req.tenant_slug)).timeout(Duration::from_secs(3)).json(&json!({ "status": "suspended" }));
         if let Some(t) = tok { s_rb = s_rb.header("authorization", format!("Bearer {t}")); } let _ = s_rb.send().await;
         return match r_resp { Ok(r) => Err(DbError::Internal(format!("router cutover HTTP {}", r.status()))), Err(e) => Err(DbError::Internal(format!("router cutover failed: {e}"))) };

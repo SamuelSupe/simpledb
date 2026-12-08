@@ -46,8 +46,9 @@ existing_coord: Option<Arc<dyn LeaseBackend>>, mut shutdown_rx: watch::Receiver<
                 demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
                 if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break;
             }
+            let renew_started = Instant::now();
             match tokio::time::timeout(rem, coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch())).await {
-                Ok(Ok(true)) => last_renew_ok = Instant::now(),
+                Ok(Ok(true)) => last_renew_ok = renew_started,
                 Ok(Ok(false)) => { tracing::warn!("HA primary term {} preempted or lease expired — stepping down & fencing", lease.record.term);
                     demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
                     if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
@@ -80,7 +81,8 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
                 }
             }
         };
-        let (ttl, mut ticker) = (Duration::from_millis(ha.lease_ttl_ms.max(600)), tokio::time::interval(Duration::from_millis((ha.lease_ttl_ms / 4).clamp(100, 500))));
+        let ttl_ms = ha.lease_ttl_ms.max(600);
+        let (ttl, mut ticker) = (Duration::from_millis(ttl_ms), tokio::time::interval(Duration::from_millis((ttl_ms / 4).clamp(100, 500))));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (mut failover_rx, mut last_seen_key, mut last_progress) = (coord.subscribe_failover_trigger(shutdown_rx.clone()).await.ok().flatten(), None::<(u64, u64)>, Instant::now());
         loop {
@@ -98,8 +100,8 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
             Some(lease_opt.as_ref().map_or(0, |l| l.term))
             } else { None };
             let claim_res = match expected_term {
-                Some(exp) => coord.try_claim_term_after(exp, ha.node_id.clone(), advertise_url.clone(), 0, ha.lease_ttl_ms).await,
-                None => coord.try_claim_term_only(ha.node_id.clone(), advertise_url.clone(), 0, ha.lease_ttl_ms).await,
+                Some(exp) => coord.try_claim_term_after(exp, ha.node_id.clone(), advertise_url.clone(), 0, ttl_ms).await,
+                None => coord.try_claim_term_only(ha.node_id.clone(), advertise_url.clone(), 0, ttl_ms).await,
             };
             let claimed = match claim_res {
             Ok(Some(l)) => l, Ok(None) => { last_progress = Instant::now(); continue; } Err(e) => { tracing::warn!("HA term claim error: {e}"); continue; }
@@ -115,7 +117,9 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
                 let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; break;
             }
             if matches!(coord.publish_lease(&active_lease).await, Ok(true)) {
+            let _ha_guard = state.ha_lifecycle_lock.lock().await;
             if *shutdown_rx.borrow() {
+                drop(_ha_guard);
                 let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; break;
             }
             let _ = follower_stop_tx.send(true);

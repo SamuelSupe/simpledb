@@ -349,7 +349,7 @@ enum PersistJob {
     Wal { wref: WalEntryRef, seg: Option<Box<WalSegment>>, encoded: Option<Bytes>, manifest_id: u64, sync_waiters: Vec<(oneshot::Sender<DbResult<Lsn>>, Lsn)>, ack: Option<oneshot::Sender<Result<(), ConditionalPutError>>> },
     Drain(oneshot::Sender<()>), }
 struct PrimaryInner { core: LsmCore, manifest_coord: Arc<ManifestCoordinator>, meta_backend: Arc<dyn MetadataCommitBackend>,
-    writer_epoch: Epoch, fenced: Arc<AtomicBool>, apply_lock: SyncMutex<()>, flush_lock: AsyncMutex<()>, compaction_lock: AsyncMutex<()>,
+    writer_epoch: Epoch, fenced: Arc<AtomicBool>, apply_lock: SyncMutex<()>, flush_lock: AsyncMutex<()>, compaction_lock: AsyncMutex<()>, gc_lock: AsyncMutex<()>,
     flush_notify: Notify, durable_wal_seq: AtomicU64, durable_lsn: AtomicU64, max_sync_elr_lsn: AtomicU64, durable_notify: Notify,
     wal_ring: WalRingBuffer, repl_tx: broadcast::Sender<ReplicationEvent>, group_commit_batches: AtomicU64, group_commit_txns: AtomicU64,
     shutdown: AtomicBool, watermark_fn: RwLock<Option<WatermarkFn>>, io_limiter: CompactionIoLimiter, }
@@ -417,6 +417,13 @@ impl PrimaryInner {
         }
         Ok(()) } }
 pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
+impl Drop for PrimaryStorage {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.flush_notify.notify_one();
+        self.inner.durable_notify.notify_waiters();
+    }
+}
 impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self>> { Self::open_with_lease_context(cfg, 0, None).await }
     pub async fn open_with_lease_term(cfg: StorageConfig, lease_term: u64) -> DbResult<Arc<Self>> { Self::open_with_lease_context(cfg, lease_term, None).await }
     pub async fn open_with_lease_context(cfg: StorageConfig, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<Arc<Self>> {
@@ -451,7 +458,7 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
         let ((commit_tx, commit_rx), (repl_tx, _), wal_ring_bytes, io_limit_bps) = (mpsc::unbounded_channel(), broadcast::channel(1024), cfg.wal_ring_buffer_bytes, cfg.compaction_io_limit_bytes_per_sec);
         let inner = Arc::new(PrimaryInner {
             core: LsmCore::new(cfg, store, cache, active, manifest, max_ts), manifest_coord, meta_backend: meta, writer_epoch, fenced,
-            apply_lock: SyncMutex::new(()), flush_lock: AsyncMutex::new(()), compaction_lock: AsyncMutex::new(()), flush_notify: Notify::new(),
+            apply_lock: SyncMutex::new(()), flush_lock: AsyncMutex::new(()), compaction_lock: AsyncMutex::new(()), gc_lock: AsyncMutex::new(()), flush_notify: Notify::new(),
             durable_wal_seq: AtomicU64::new(max_wal_seq), durable_lsn: AtomicU64::new(max_ts), max_sync_elr_lsn: AtomicU64::new(max_ts), durable_notify: Notify::new(),
             wal_ring: WalRingBuffer::new(wal_ring_bytes), repl_tx, group_commit_batches: AtomicU64::new(0), group_commit_txns: AtomicU64::new(0), shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None),
             io_limiter: CompactionIoLimiter::new(io_limit_bps),
@@ -460,7 +467,7 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
     pub fn subscribe_replication(&self) -> broadcast::Receiver<ReplicationEvent> { self.inner.repl_tx.subscribe() }
     pub fn get_wal_from_ring(&self, wal_seq: u64) -> Option<Bytes> { self.inner.wal_ring.get(wal_seq) }
     pub fn is_fenced(&self) -> bool { self.inner.fenced.load(Ordering::Acquire) }
-    pub fn mark_fenced(&self) { self.inner.fenced.store(true, Ordering::Release); self.inner.durable_notify.notify_waiters(); }
+    pub fn mark_fenced(&self) { self.inner.fenced.store(true, Ordering::Release); self.inner.flush_notify.notify_one(); self.inner.durable_notify.notify_waiters(); }
     pub async fn compact_level_with_budget(&self, src_level_idx: usize, budget_bytes: u64, safe_gc_ts: Lsn) -> DbResult<bool> {
         let _cg = self.inner.compaction_lock.lock().await;
         let cancel = || self.inner.compaction_cancelled();
@@ -592,7 +599,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 let chunk_cap = cfg.memtable_size_bytes.clamp(256 * 1024, 8 * 1024 * 1024);
                 let (blk_sz, bloom_bits) = (cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
                 // Offload blocking spill-file reads + LZ4/Bloom SST chunk building off the Tokio sequencer worker!
-                let (chunk_tx, mut chunk_rx) = mpsc::channel::<DbResult<crate::sstable::BuiltSst>>(2);
+                let (chunk_tx, mut chunk_rx) = mpsc::channel::<DbResult<crate::sstable::BuiltSst>>(8);
                 let build_handle = tokio::task::spawn_blocking(move || -> DbResult<(bool, TouchedCatalogTenants)> {
                     let mut ops = ops;
                     let (mut builder, mut approx_bytes) = (SstBuilder::new(blk_sz, bloom_bits), 0usize);
@@ -626,16 +633,38 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                     }
                     Ok((tc, tcat))
                 });
+                // Upload SST chunks with bounded concurrency (up to 8 in-flight PUTs, preserving ascending key order).
                 let mut new_ssts = Vec::new();
                 let mut upload_err = None::<DbError>;
-                while let Some(chunk_res) = chunk_rx.recv().await {
-                    match chunk_res {
-                        Ok(built) => match write_built_sst(&inner.core.store, 0, "l0", built).await {
+                let mut in_flight = futures::stream::FuturesOrdered::new();
+                let mut rx_open = true;
+                while rx_open || !in_flight.is_empty() {
+                    if let Err(e) = inner.check_unfenced() { upload_err = Some(e); break; }
+                    if in_flight.len() < 8 && rx_open {
+                        tokio::select! {
+                            biased;
+                            Some(done) = in_flight.next(), if !in_flight.is_empty() => match done {
+                                Ok(meta) => new_ssts.push(meta),
+                                Err(e) => { upload_err = Some(e); break; }
+                            },
+                            chunk_opt = chunk_rx.recv() => match chunk_opt {
+                                Some(Ok(built)) => {
+                                    let store = inner.core.store.clone();
+                                    in_flight.push_back(async move { write_built_sst(&store, 0, "l0", built).await });
+                                }
+                                Some(Err(e)) => { upload_err = Some(e); break; }
+                                None => rx_open = false,
+                            },
+                        }
+                    } else if let Some(done) = in_flight.next().await {
+                        match done {
                             Ok(meta) => new_ssts.push(meta),
                             Err(e) => { upload_err = Some(e); break; }
-                        },
-                        Err(e) => { upload_err = Some(e); break; }
+                        }
                     }
+                }
+                while let Some(done) = in_flight.next().await {
+                    if let Ok(meta) = done { new_ssts.push(meta); }
                 }
                 drop(chunk_rx);
                 let build_res = build_handle.await.map_err(|e| DbError::Internal(format!("spill stream builder task failed: {e}")))?;
@@ -782,7 +811,14 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
     let mut gc_tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(30), Duration::from_secs(30));
     while !inner.shutdown.load(Ordering::Acquire) && !inner.fenced.load(Ordering::Acquire) { tokio::select! {
             _ = inner.flush_notify.notified() => {}
-            _ = gc_tick.tick() => { let _ = run_gc(&inner.core.store, &inner.manifest_coord, inner.core.cfg.gc_grace_period_secs).await; } }
+            _ = gc_tick.tick() => {
+                if !inner.shutdown.load(Ordering::Acquire) && !inner.fenced.load(Ordering::Acquire)
+                    && let Ok(_gcg) = inner.gc_lock.try_lock()
+                {
+                    let _ = run_gc(&inner.core.store, &inner.manifest_coord, inner.core.cfg.gc_grace_period_secs).await;
+                }
+            } }
+        if inner.shutdown.load(Ordering::Acquire) || inner.fenced.load(Ordering::Acquire) { break; }
         if let Err(e) = inner.drain_immutables_fifo(true).await && !matches!(e, DbError::WriterFenced) { tracing::error!("memtable flush failed: {e}"); }
         } }
 #[async_trait] impl StorageEngine for PrimaryStorage { fn visible_lsn(&self) -> Lsn { self.inner.core.visible_lsn.load(Ordering::Acquire) }
@@ -862,6 +898,7 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
             let cancel = || self.inner.compaction_cancelled();
             if let Some(u) = compact_l0_to_l1_with_limiter(&self.inner.core.store, &self.inner.core.cache, &self.inner.manifest_coord, self.inner.effective_gc_ts(safe_gc_ts), &self.inner.core.cfg, true, &self.inner.io_limiter, &cancel).await? {
             self.inner.emit_manifest_event(self.inner.install_manifest(u)); } }
+        let _gcg = self.inner.gc_lock.lock().await;
         let _ = run_gc(&self.inner.core.store, &self.inner.manifest_coord, self.inner.core.cfg.gc_grace_period_secs).await; Ok(()) }
     fn metrics_snapshot(&self) -> StorageMetricsSnapshot { self.inner.core.base_metrics(self.durable_lsn(), self.inner.writer_epoch, self.inner.group_commit_batches.load(Ordering::Relaxed), self.inner.group_commit_txns.load(Ordering::Relaxed), 0) }
     fn tenant_storage_bytes(&self, tid: TenantId) -> u64 { self.inner.core.tenant_storage_bytes(tid) } }

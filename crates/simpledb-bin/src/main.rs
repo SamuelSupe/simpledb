@@ -107,7 +107,7 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
     Replica { #[arg(long, default_value = "127.0.0.1:8081")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] primary_url: Option<String>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] upstream_tls: ClientTlsArgs },
     Router {
         #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr, #[arg(long)] primary: String, #[arg(long, value_delimiter = ',')] replicas: Vec<String>,
-        #[arg(long, env = "SIMPLEDB_CELL_ID", default_value = "default")] cell_id: String, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, env = "SIMPLEDB_HA_STORAGE")] ha_storage: Option<String>,
+        #[arg(long, env = "SIMPLEDB_CELL_ID", default_value = "default")] cell_id: String, #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, env = "SIMPLEDB_HA_STORAGE")] ha_storage: Option<String>,
         #[arg(long, env = "SIMPLEDB_TOPOLOGY_STORAGE")] topology_storage: Option<String>, #[arg(long)] otlp_traces_endpoint: Option<String>,
         #[command(flatten)] coord: CoordArgs, #[command(flatten)] tls: ServerTlsArgs, #[command(flatten)] upstream_tls: ClientTlsArgs, },
     Standalone {
@@ -161,11 +161,11 @@ async fn shutdown_signal() {
             let node = start_replica_node_with_options(listen, cell_id, scfg, txn_cfg, auth_cfg, primary_url.clone(), opts).await?;
             tracing::info!("SimpleDB Replica listening on {} (storage={desc}, primary={primary_url:?}, ui={}/ui)", node.url(), node.url());
             shutdown_signal().await; node.shutdown().await; }
-        Command::Router { listen, primary, replicas, cell_id, admin_token, ha_storage, topology_storage, otlp_traces_endpoint, coord, tls, upstream_tls } => {
+        Command::Router { listen, primary, replicas, cell_id, auth_enabled, admin_token, ha_storage, topology_storage, otlp_traces_endpoint, coord, tls, upstream_tls } => {
             let (ha_storage, topology_storage) = (parse_uri(ha_storage.as_deref())?, parse_uri(topology_storage.as_deref())?);
             let ha_coordinator = match coord.coord_backend { CoordBackendArg::Etcd => Some(coord.to_coordinator(&cell_id)?), CoordBackendArg::ObjectStore => ha_storage.as_ref().map(|_| CoordinatorConfig::ObjectStore) };
             let router = start_router_node_with_options(listen, primary.clone(), replicas.clone(), RouterOptions {
-            tls: tls.to_config()?, upstream_tls: upstream_tls.to_config(), admin_token, ha_storage, ha_coordinator, topology_storage,
+            tls: tls.to_config()?, upstream_tls: upstream_tls.to_config(), admin_token, auth_enabled, ha_storage, ha_coordinator, topology_storage,
             default_cell_id: Some(cell_id), otel: otlp_traces_endpoint.map(|ep| OtelConfig { otlp_traces_endpoint: Some(ep), service_name: "simpledb-router".into(), ..OtelConfig::default() }),
             }).await?;
             tracing::info!("SimpleDB Router listening on {} (primary={primary}, replicas={replicas:?}, ui={}/ui)", router.url(), router.url());
@@ -178,7 +178,7 @@ async fn shutdown_signal() {
             let (mut reps, mut rurls) = (Vec::with_capacity(replicas), Vec::with_capacity(replicas)); for _ in 0..replicas {
             let r = start_replica_node_with_options("127.0.0.1:0".parse()?, "default", scfg.clone(), TxnConfig::default(), acfg.clone(), Some(primary.url()), nopts.clone()).await?;
             rurls.push(r.url()); reps.push(r); }
-            let router = start_router_node_with_options(listen, primary.url(), rurls, RouterOptions { tls: tls.to_config()?, admin_token, ..RouterOptions::default() }).await?;
+            let router = start_router_node_with_options(listen, primary.url(), rurls, RouterOptions { tls: tls.to_config()?, admin_token, auth_enabled, ..RouterOptions::default() }).await?;
             let safe_storage = simpledb_common::config::redact_storage_uri(&storage);
             tracing::info!("SimpleDB Standalone ready at {} (1 Primary + {replicas} Replicas, storage={safe_storage}, ui={}/ui)", router.url(), router.url());
             shutdown_signal().await; router.shutdown().await; for r in reps { r.shutdown().await; } primary.shutdown().await; }

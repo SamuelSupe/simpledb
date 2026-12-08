@@ -162,17 +162,26 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
             if fk.ref_table.eq_ignore_ascii_case(&lo) { fk.ref_table = ln.clone(); }
         }
         tx.delete(&self.engine, &sc, lm, ok).await?;
-        tx.put(&self.engine, &sc, lm, nk, enc_json(&s)?).await?;
+        tx.put(&self.engine, &sc, lm, nk.clone(), enc_json(&s)?).await?;
         // Update inbound foreign keys in child tables so RESTRICT/CASCADE/SET NULL stay intact.
         let tbp = encode_table_db_prefix(tid, d.db_id);
         let vis = self.engine.visible_lsn();
-        let mut child_keys: Vec<Bytes> = tx.scan_at(&sc, &tbp, &prefix_end(&tbp).unwrap(), vis).await?
-            .into_iter()
-            .filter_map(|(ck, cv)| {
-                let cs: TableSchema = dec_json(&cv).ok()?;
-                (cs.table_id != s.table_id && cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&lo))).then_some(ck)
-            })
-            .collect();
+        let mut child_keys: Vec<Bytes> = Vec::new();
+        let mut has_inbound_for_new = s.has_inbound_fks;
+        for (ck, cv) in tx.scan_at(&sc, &tbp, &prefix_end(&tbp).unwrap(), vis).await? {
+            let Ok(cs) = dec_json::<TableSchema>(&cv) else { continue; };
+            if cs.table_id == s.table_id { continue; }
+            if cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&lo)) {
+                child_keys.push(ck);
+            }
+            if cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&ln)) {
+                has_inbound_for_new = true;
+            }
+        }
+        if has_inbound_for_new && !s.has_inbound_fks {
+            s.has_inbound_fks = true;
+            tx.put(&self.engine, &sc, lm, nk, enc_json(&s)?).await?;
+        }
         child_keys.sort();
         for ck in child_keys {
             if let Some(cv) = tx.lock_and_get_latest(&self.engine, &sc, lm, ck.clone(), LockMode::Exclusive).await? {

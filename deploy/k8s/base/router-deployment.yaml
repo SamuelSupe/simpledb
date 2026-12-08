@@ -49,7 +49,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: simpledb-router
-          image: simpledb:v1.4.0
+          image: simpledb:v1.5.0
           imagePullPolicy: IfNotPresent
           args:
             - router

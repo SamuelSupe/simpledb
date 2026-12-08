@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import datetime
+from decimal import Decimal
 import http.client
 import json
 import re
@@ -138,16 +140,24 @@ class QueryStream:
 _SAVEPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 
 
+_FIRST_IDENT_RE = re.compile(r"^[A-Za-z0-9_]+")
+
+
 def _strip_leading_sql_noise(sql: str) -> str:
     s = sql
     while True:
         s = s.lstrip()
-        if s.startswith("--"):
+        if s.startswith("--") and (len(s) == 2 or ord(s[2]) <= 32):
             nl = s.find("\n")
             s = "" if nl == -1 else s[nl + 1 :]
         elif s.startswith("#"):
             nl = s.find("\n")
             s = "" if nl == -1 else s[nl + 1 :]
+        elif s.startswith("/*!"):
+            i = 3
+            while i < len(s) and i < 9 and s[i].isdigit():
+                i += 1
+            s = s[i:]
         elif s.startswith("/*"):
             end = s.find("*/", 2)
             s = "" if end == -1 else s[end + 2 :]
@@ -159,13 +169,13 @@ def _strip_leading_sql_noise(sql: str) -> str:
 
 def _looks_like_write(sql: str) -> bool:
     trimmed = _strip_leading_sql_noise(sql)
-    parts = trimmed.split(None, 1)
-    first = parts[0].rstrip(";").upper() if parts else ""
+    m = _FIRST_IDENT_RE.match(trimmed)
+    first = m.group(0).upper() if m else ""
     if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
-        upper = trimmed.upper()
+        upper = " ".join(trimmed.split()).upper()
         return "FOR UPDATE" in upper or "FOR SHARE" in upper or "LOCK IN SHARE MODE" in upper
     if first == "WITH":
-        upper = trimmed.upper()
+        upper = " ".join(trimmed.split()).upper()
         return any(k in upper for k in ("INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"))
     return bool(first)
 
@@ -173,6 +183,12 @@ def _looks_like_write(sql: str) -> bool:
 def _json_default(obj: Any) -> Any:
     if isinstance(obj, (bytes, bytearray, memoryview)):
         return {"$smdb_hex": bytes(obj).hex()}
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, datetime.datetime):
+        return obj.isoformat(sep=" ")
+    if isinstance(obj, datetime.date):
+        return obj.isoformat()
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 

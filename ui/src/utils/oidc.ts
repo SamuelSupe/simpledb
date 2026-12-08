@@ -1,6 +1,20 @@
 import type { OidcPublicConfig } from '../api/types';
 
 const PKCE_STATE_KEY = 'simpledb_studio_oidc_pkce_v1';
+const PKCE_TTL_MS = 10 * 60 * 1000;
+
+function assertHttpUrl(raw: string, label: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Invalid OIDC ${label} URL`);
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error(`OIDC ${label} must use http:// or https:// protocol`);
+  }
+  return url;
+}
 
 interface StoredPkceState {
   state: string;
@@ -40,7 +54,7 @@ export function buildOidcAuthorizeUrl(params: {
   state: string;
   codeChallenge: string;
 }): string {
-  const url = new URL(params.authorizationEndpoint);
+  const url = assertHttpUrl(params.authorizationEndpoint, 'authorization_endpoint');
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', params.clientId);
   url.searchParams.set('redirect_uri', params.redirectUri);
@@ -54,6 +68,10 @@ export function buildOidcAuthorizeUrl(params: {
 export async function startOidcLogin(config: OidcPublicConfig, profileId: string): Promise<void> {
   if (!config.enabled || !config.authorization_endpoint || !config.client_id) {
     throw new Error('OIDC authorization_endpoint and client_id must be configured on the server');
+  }
+  assertHttpUrl(config.authorization_endpoint, 'authorization_endpoint');
+  if (config.token_endpoint) {
+    assertHttpUrl(config.token_endpoint, 'token_endpoint');
   }
   const verifier = generateCodeVerifier();
   const state = generateCodeVerifier(24);
@@ -97,14 +115,12 @@ export async function consumeOidcCallback(): Promise<OidcCallbackOutcome | null>
     return { error: `OIDC login failed: ${desc}` };
   }
 
-  // Implicit / fragment token fallback (if IdP returns id_token or access_token in fragment)
+  // Reject implicit / fragment tokens (unauthenticated CSRF/token-injection vector)
   const fragToken = hash.get('id_token') ?? hash.get('access_token');
   if (fragToken) {
-    const rawState = sessionStorage.getItem(PKCE_STATE_KEY);
     sessionStorage.removeItem(PKCE_STATE_KEY);
-    const parsed = rawState ? (JSON.parse(rawState) as StoredPkceState) : null;
     window.history.replaceState({}, document.title, window.location.pathname);
-    return { profileId: parsed?.profileId, token: fragToken };
+    return { error: 'Implicit/fragment OIDC tokens are disabled; use Authorization Code + PKCE' };
   }
 
   const code = search.get('code');
@@ -118,12 +134,27 @@ export async function consumeOidcCallback(): Promise<OidcCallbackOutcome | null>
   if (!rawStored) {
     return { error: 'OIDC PKCE session expired or missing; please retry SSO login' };
   }
-  const stored = JSON.parse(rawStored) as StoredPkceState;
+  let stored: StoredPkceState;
+  try {
+    stored = JSON.parse(rawStored) as StoredPkceState;
+  } catch {
+    return { error: 'OIDC PKCE session is corrupted; please retry SSO login' };
+  }
+  const now = Date.now();
+  if (!Number.isFinite(stored.createdAt) || now - stored.createdAt > PKCE_TTL_MS || now + 60_000 < stored.createdAt) {
+    return { error: 'OIDC PKCE session expired; please retry SSO login' };
+  }
   if (stored.state !== state) {
     return { error: 'OIDC state mismatch (possible CSRF); login rejected' };
   }
   if (!stored.tokenEndpoint) {
     return { error: 'OIDC token_endpoint is not configured on the server' };
+  }
+  let tokenUrl: URL;
+  try {
+    tokenUrl = assertHttpUrl(stored.tokenEndpoint, 'token_endpoint');
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : 'Invalid OIDC token_endpoint URL' };
   }
 
   const body = new URLSearchParams({
@@ -133,7 +164,7 @@ export async function consumeOidcCallback(): Promise<OidcCallbackOutcome | null>
     client_id: stored.clientId,
     code_verifier: stored.verifier,
   });
-  const resp = await fetch(stored.tokenEndpoint, {
+  const resp = await fetch(tokenUrl.toString(), {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),

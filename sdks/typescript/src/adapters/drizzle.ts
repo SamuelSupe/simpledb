@@ -1,4 +1,4 @@
-import type { QueryOptions, SimpleDbClient, SqlParam, Statement } from "../index.ts";
+import { looksLikeWrite, type QueryOptions, type SimpleDbClient, type SqlParam, type Statement } from "../index.ts";
 
 export type DrizzleMethod = "all" | "execute";
 
@@ -23,48 +23,9 @@ export interface DrizzleSimpleDbProxy {
   batch: DrizzleBatchCallback;
 }
 
-function stripLeadingSqlNoise(sql: string): string {
-  let s = sql;
-  while (true) {
-    s = s.trimStart();
-    if (s.startsWith("--")) {
-      const nl = s.indexOf("\n");
-      s = nl === -1 ? "" : s.slice(nl + 1);
-    } else if (s.startsWith("#")) {
-      const nl = s.indexOf("\n");
-      s = nl === -1 ? "" : s.slice(nl + 1);
-    } else if (s.startsWith("/*")) {
-      const end = s.indexOf("*/", 2);
-      s = end === -1 ? "" : s.slice(end + 2);
-    } else if (s.startsWith("(")) {
-      s = s.slice(1);
-    } else {
-      return s;
-    }
-  }
-}
-
 function isWriteMethodOrSql(sql: string, method: DrizzleMethod): boolean {
   if (method === "execute") return true;
-  const trimmed = stripLeadingSqlNoise(sql);
-  const first = trimmed.split(/\s+/, 1)[0]?.replace(/;+$/, "").toUpperCase() ?? "";
-  if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
-    const upper = trimmed.toUpperCase();
-    return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");
-  }
-  if (first === "WITH") {
-    const upper = trimmed.toUpperCase();
-    return (
-      upper.includes("INSERT") ||
-      upper.includes("UPDATE") ||
-      upper.includes("DELETE") ||
-      upper.includes("REPLACE") ||
-      upper.includes("FOR UPDATE") ||
-      upper.includes("FOR SHARE") ||
-      upper.includes("LOCK IN SHARE MODE")
-    );
-  }
-  return first.length > 0;
+  return looksLikeWrite(sql);
 }
 
 /**

@@ -1,8 +1,65 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SimpleDbClient, createDrizzleProxy, createPrismaAdapter, PrismaColumnType } from "../src/index.ts";
+import { SimpleDbClient, createDrizzleProxy, createPrismaAdapter, looksLikeWrite, PrismaColumnType } from "../src/index.ts";
 
 const URL = process.env.SIMPLEDB_URL;
+
+test("SQL write classifier and Prisma adapter Bytes decoding & isolation level mapping", async () => {
+  assert.equal(looksLikeWrite("/*!50000 INSERT INTO t VALUES (1) */"), true);
+  assert.equal(looksLikeWrite("SELECT * FROM t FOR\nUPDATE"), true);
+  assert.equal(looksLikeWrite("SELECT * FROM t LOCK\nIN  SHARE\tMODE"), true);
+  assert.equal(looksLikeWrite("SELECT --1"), false);
+  assert.equal(looksLikeWrite("/*+ MAX_EXECUTION_TIME(100) */ SELECT 1"), false);
+
+  let capturedIsolation: string | undefined;
+  const fakeClient = {
+    async query() {
+      return {
+        columns: [
+          { name: "id", data_type: "INT" },
+          { name: "raw", data_type: "BLOB" },
+        ],
+        rows: [
+          [1, "deadbeef"],
+          [2, null],
+        ],
+        rows_affected: 0,
+        last_insert_id: null,
+        lsn: 1,
+        node_role: "primary" as const,
+        execution_ms: 0.1,
+      };
+    },
+    async beginTx(opts?: { isolation?: string }) {
+      capturedIsolation = opts?.isolation;
+      return {
+        async query() {
+          return { columns: [], rows: [], rows_affected: 0, last_insert_id: null, lsn: 1, node_role: "primary" as const, execution_ms: 0.1 };
+        },
+        async commit() { return 2; },
+        async rollback() {},
+      };
+    },
+  } as unknown as SimpleDbClient;
+
+  const prisma = createPrismaAdapter(fakeClient);
+  const res = await prisma.queryRaw({ sql: "SELECT id, raw FROM blobs", args: [] });
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.value.columnTypes[1], PrismaColumnType.Bytes);
+    assert.ok(res.value.rows[0][1] instanceof Uint8Array);
+    assert.deepEqual(Array.from(res.value.rows[0][1] as Uint8Array), [0xde, 0xad, 0xbe, 0xef]);
+    assert.equal(res.value.rows[1][1], null);
+  }
+
+  const tx1 = await prisma.startTransaction("SERIALIZABLE");
+  assert.equal(tx1.ok, true);
+  assert.equal(capturedIsolation, "strict_snapshot");
+
+  const tx2 = await prisma.startTransaction("READ COMMITTED");
+  assert.equal(tx2.ok, true);
+  assert.equal(capturedIsolation, "read_committed");
+});
 
 test("Drizzle ORM HTTP Proxy & Prisma Driver Adapter live E2E", { skip: !URL }, async () => {
   const client = new SimpleDbClient({ url: URL!, tenant: "default" });

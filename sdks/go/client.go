@@ -258,7 +258,7 @@ func stripLeadingSQLNoise(sql string) string {
 	s := sql
 	for {
 		s = strings.TrimLeft(s, " \t\r\n")
-		if strings.HasPrefix(s, "--") {
+		if strings.HasPrefix(s, "--") && (len(s) == 2 || s[2] <= ' ') {
 			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 				s = s[idx+1:]
 			} else {
@@ -270,6 +270,12 @@ func stripLeadingSQLNoise(sql string) string {
 			} else {
 				return ""
 			}
+		} else if strings.HasPrefix(s, "/*!") {
+			i := 3
+			for i < len(s) && i < 9 && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			s = s[i:]
 		} else if strings.HasPrefix(s, "/*") {
 			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
 				s = s[idx+4:]
@@ -290,17 +296,22 @@ func looksLikeWrite(sql string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	first := strings.ToUpper(strings.TrimRight(fields[0], ";"))
+	firstTok := fields[0]
+	end := 0
+	for end < len(firstTok) && ((firstTok[end] >= 'a' && firstTok[end] <= 'z') || (firstTok[end] >= 'A' && firstTok[end] <= 'Z') || (firstTok[end] >= '0' && firstTok[end] <= '9') || firstTok[end] == '_') {
+		end++
+	}
+	first := strings.ToUpper(firstTok[:end])
 	switch first {
 	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN":
-		u := strings.ToUpper(trimmed)
+		u := strings.ToUpper(strings.Join(fields, " "))
 		return strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	case "WITH":
-		u := strings.ToUpper(trimmed)
+		u := strings.ToUpper(strings.Join(fields, " "))
 		return strings.Contains(u, "INSERT") || strings.Contains(u, "UPDATE") || strings.Contains(u, "DELETE") || strings.Contains(u, "REPLACE") ||
 			strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	default:
-		return true
+		return first != ""
 	}
 }
 

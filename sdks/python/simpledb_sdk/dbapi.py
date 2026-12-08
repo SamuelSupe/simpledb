@@ -254,6 +254,7 @@ class Connection:
         database: str = "default",
         api_key: Optional[str] = None,
         autocommit: bool = False,
+        read_only: bool = False,
         ca_cert: Optional[str] = None,
         client_cert: Optional[str] = None,
         client_key: Optional[str] = None,
@@ -268,6 +269,7 @@ class Connection:
             tls_client_key=client_key,
         )
         self.autocommit = autocommit
+        self.read_only = read_only
         self._tx: Optional[SimpleDbTransaction] = None
         self._closed = False
 
@@ -279,7 +281,7 @@ class Connection:
                 self.commit()
             return self._client.query(sql, params)
         if self._tx is None:
-            self._tx = self._client.begin_tx()
+            self._tx = self._client.begin_tx(read_only=self.read_only)
         return self._tx.query(sql, params)
 
     def cursor(self) -> Cursor:
@@ -296,6 +298,11 @@ class Connection:
             try:
                 tx.commit()
             except SimpleDbError as e:
+                if not getattr(tx, "_finished", True):
+                    try:
+                        tx.rollback()
+                    except Exception:
+                        pass
                 raise _map_error(e) from e
 
     def rollback(self) -> None:
@@ -323,11 +330,13 @@ class Connection:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is not None:
-            self.rollback()
-        else:
-            self.commit()
-        self.close()
+        try:
+            if exc_type is not None:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()
 
 
 def connect(
@@ -337,6 +346,7 @@ def connect(
     database: str = "default",
     api_key: Optional[str] = None,
     autocommit: bool = False,
+    read_only: bool = False,
     ca_cert: Optional[str] = None,
     client_cert: Optional[str] = None,
     client_key: Optional[str] = None,
@@ -347,6 +357,7 @@ def connect(
         database=database,
         api_key=api_key,
         autocommit=autocommit,
+        read_only=read_only,
         ca_cert=ca_cert,
         client_cert=client_cert,
         client_key=client_key,

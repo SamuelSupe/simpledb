@@ -45,12 +45,20 @@ export interface PrismaTransaction {
   rollback(): Promise<PrismaResult<void>>;
 }
 
+export type PrismaIsolationLevel =
+  | "READ UNCOMMITTED"
+  | "READ COMMITTED"
+  | "REPEATABLE READ"
+  | "SNAPSHOT"
+  | "SERIALIZABLE"
+  | (string & {});
+
 export interface PrismaDriverAdapter {
   readonly provider: "mysql";
   readonly adapterName: string;
   queryRaw(query: PrismaQuery): Promise<PrismaResult<PrismaResultSet>>;
   executeRaw(query: PrismaQuery): Promise<PrismaResult<number>>;
-  startTransaction(): Promise<PrismaResult<PrismaTransaction>>;
+  startTransaction(isolationLevel?: PrismaIsolationLevel): Promise<PrismaResult<PrismaTransaction>>;
 }
 
 function mapColumnType(col: ColumnMeta, colIdx: number, rows: unknown[][]): PrismaColumnTypeValue {
@@ -89,11 +97,35 @@ function toPrismaError<T>(err: unknown): PrismaResult<T> {
   return { ok: false, error: { kind: "Mysql", code: 1105, message: String(err), state: "HY000" } };
 }
 
+function decodeHexBytes(v: unknown): unknown {
+  if (v === null || v === undefined || v instanceof Uint8Array) return v;
+  if (typeof v === "string" && v.length % 2 === 0 && /^[0-9a-fA-F]*$/.test(v)) {
+    const out = new Uint8Array(v.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      out[i] = parseInt(v.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+  return v;
+}
+
+function mapIsolationLevel(level?: string): "read_committed" | "repeatable_read" | "strict_snapshot" {
+  const u = (level ?? "").trim().toUpperCase().replace(/_/g, " ");
+  if (u === "READ COMMITTED" || u === "READ UNCOMMITTED") return "read_committed";
+  if (u === "SERIALIZABLE" || u === "STRICT SNAPSHOT") return "strict_snapshot";
+  return "repeatable_read";
+}
+
 function toResultSet(columns: ColumnMeta[], rows: unknown[][], lastInsertId: number | null): PrismaResultSet {
+  const columnTypes = columns.map((c, idx) => mapColumnType(c, idx, rows));
+  const hasBytes = columnTypes.some((t) => t === PrismaColumnType.Bytes);
+  const normalizedRows = hasBytes
+    ? rows.map((r) => r.map((v, idx) => (columnTypes[idx] === PrismaColumnType.Bytes ? decodeHexBytes(v) : v)))
+    : rows;
   const rs: PrismaResultSet = {
     columnNames: columns.map((c) => c.name),
-    columnTypes: columns.map((c, idx) => mapColumnType(c, idx, rows)),
-    rows,
+    columnTypes,
+    rows: normalizedRows,
   };
   if (lastInsertId !== null && lastInsertId !== undefined) {
     rs.lastInsertId = String(lastInsertId);
@@ -129,11 +161,11 @@ export function createPrismaAdapter(client: SimpleDbClient, defaultOpts?: QueryO
       }
     },
 
-    async startTransaction(): Promise<PrismaResult<PrismaTransaction>> {
+    async startTransaction(isolationLevel?: PrismaIsolationLevel): Promise<PrismaResult<PrismaTransaction>> {
       try {
         const tx: SimpleDbTransaction = await client.beginTx({
           database: defaultOpts?.database,
-          isolation: "repeatable_read",
+          isolation: mapIsolationLevel(isolationLevel),
           durability: defaultOpts?.durability,
         });
         const ptx: PrismaTransaction = {

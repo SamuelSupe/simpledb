@@ -243,38 +243,124 @@ fn topo_sort_tables(table_ddls: Vec<(String, String)>) -> Vec<(String, String)> 
         if let Some(ch) = children.remove(&name) {
             for c in ch { if let Some(d) = indeg.get_mut(&c) { *d = d.saturating_sub(1); if *d == 0 { ready.insert(c); } } } } }
     ordered.extend(ddl_map); ordered }
-fn split_sql_statements(input: &str) -> Vec<String> {
-    let (bytes, mut out, mut cur, mut i) = (input.as_bytes(), Vec::new(), String::new(), 0usize);
-    let (mut quote, mut line_cmt, mut blk_cmt, mut begin_depth, mut in_trigger, mut prev_word, mut word) = (None::<u8>, false, false, 0usize, false, String::new(), String::new());
-    let flush_word = |w: &mut String, prev: &mut String, in_trig: &mut bool, bd: &mut usize| {
-        if !w.is_empty() {
-            if w.eq_ignore_ascii_case("TRIGGER") && (prev.eq_ignore_ascii_case("CREATE") || prev.eq_ignore_ascii_case("REPLACE")) {
-                *in_trig = true;
-            } else if (w.eq_ignore_ascii_case("BEGIN") && *in_trig) || (w.eq_ignore_ascii_case("CASE") && *bd > 0) {
-                *bd += 1;
-            } else if w.eq_ignore_ascii_case("END") && *bd > 0 {
-                *bd -= 1;
-                if *bd == 0 { *in_trig = false; }
+#[derive(Default)]
+struct SqlSplitter {
+    cur: String,
+    quote: Option<u8>,
+    line_cmt: bool,
+    blk_cmt: bool,
+    begin_depth: usize,
+    in_trigger: bool,
+    prev_word: String,
+    word: String,
+    pending_escape: bool,
+}
+impl SqlSplitter {
+    fn flush_word(&mut self) {
+        if !self.word.is_empty() {
+            if self.word.eq_ignore_ascii_case("TRIGGER") && (self.prev_word.eq_ignore_ascii_case("CREATE") || self.prev_word.eq_ignore_ascii_case("REPLACE")) {
+                self.in_trigger = true;
+            } else if (self.word.eq_ignore_ascii_case("BEGIN") && self.in_trigger) || (self.word.eq_ignore_ascii_case("CASE") && self.begin_depth > 0) {
+                self.begin_depth += 1;
+            } else if self.word.eq_ignore_ascii_case("END") && self.begin_depth > 0 {
+                self.begin_depth -= 1;
+                if self.begin_depth == 0 { self.in_trigger = false; }
             }
-            prev.clear();
-            prev.push_str(w);
-            w.clear();
+            self.prev_word.clear();
+            self.prev_word.push_str(&self.word);
+            self.word.clear();
         }
-    };
-    while i < bytes.len() { let b = bytes[i]; if line_cmt { if b == b'\n' { line_cmt = false; cur.push('\n'); } i += 1; continue; }
-        if blk_cmt { if b == b'*' && bytes.get(i + 1) == Some(&b'/') { blk_cmt = false; cur.push(' '); i += 2; } else { i += 1; } continue; }
-        if let Some(q) = quote {
-            if b == b'\\' && q != b'`' && i + 1 < bytes.len() { cur.push('\\'); let ch = input[i + 1..].chars().next().unwrap(); cur.push(ch); i += 1 + ch.len_utf8(); continue; }
-            if b == q { if bytes.get(i + 1) == Some(&q) { cur.push(q as char); cur.push(q as char); i += 2; continue; } quote = None; }
-            let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); continue; }
-        if b == b'#' || (b == b'-' && bytes.get(i + 1) == Some(&b'-') && bytes.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control())) {
-            flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); line_cmt = true; i += if b == b'#' { 1 } else { 2 }; continue; }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); blk_cmt = true; i += 2; continue; }
-        if matches!(b, b'\'' | b'"' | b'`') { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); quote = Some(b); cur.push(b as char); i += 1; continue; }
-        if b.is_ascii_alphanumeric() || b == b'_' { word.push(b as char); } else { flush_word(&mut word, &mut prev_word, &mut in_trigger, &mut begin_depth); }
-        if b == b';' && begin_depth == 0 { let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } cur.clear(); in_trigger = false; prev_word.clear(); i += 1; continue;
-            } let ch = input[i..].chars().next().unwrap(); cur.push(ch); i += ch.len_utf8(); }
-    let t = cur.trim(); if !t.is_empty() { out.push(t.to_string()); } out }
+    }
+    fn feed_line(&mut self, input: &str, out: &mut Vec<String>) {
+        let (bytes, mut i) = (input.as_bytes(), 0usize);
+        while i < bytes.len() {
+            let b = bytes[i];
+            if self.line_cmt {
+                if b == b'\n' { self.line_cmt = false; self.cur.push('\n'); }
+                i += 1;
+                continue;
+            }
+            if self.blk_cmt {
+                if b == b'*' && bytes.get(i + 1) == Some(&b'/') { self.blk_cmt = false; self.cur.push(' '); i += 2; }
+                else { i += 1; }
+                continue;
+            }
+            if let Some(q) = self.quote {
+                if self.pending_escape {
+                    self.pending_escape = false;
+                    let ch = input[i..].chars().next().unwrap();
+                    self.cur.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+                if b == b'\\' && q != b'`' {
+                    self.cur.push('\\');
+                    if i + 1 < bytes.len() {
+                        let ch = input[i + 1..].chars().next().unwrap();
+                        self.cur.push(ch);
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        self.pending_escape = true;
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == q {
+                    if bytes.get(i + 1) == Some(&q) { self.cur.push(q as char); self.cur.push(q as char); i += 2; continue; }
+                    self.quote = None;
+                }
+                let ch = input[i..].chars().next().unwrap();
+                self.cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'#' || (b == b'-' && bytes.get(i + 1) == Some(&b'-') && bytes.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control())) {
+                self.flush_word();
+                self.line_cmt = true;
+                i += if b == b'#' { 1 } else { 2 };
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                self.flush_word();
+                self.blk_cmt = true;
+                i += 2;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                self.flush_word();
+                self.quote = Some(b);
+                self.cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' { self.word.push(b as char); } else { self.flush_word(); }
+            if b == b';' && self.begin_depth == 0 {
+                let t = self.cur.trim();
+                if !t.is_empty() { out.push(t.to_string()); }
+                self.cur.clear();
+                self.in_trigger = false;
+                self.prev_word.clear();
+                i += 1;
+                continue;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            self.cur.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    fn finish(&mut self, out: &mut Vec<String>) {
+        let t = self.cur.trim();
+        if !t.is_empty() { out.push(t.to_string()); }
+        self.cur.clear();
+    }
+}
+#[allow(dead_code)]
+fn split_sql_statements(input: &str) -> Vec<String> {
+    let (mut splitter, mut out) = (SqlSplitter::default(), Vec::new());
+    for line in input.split_inclusive('\n') { splitter.feed_line(line, &mut out); }
+    splitter.finish(&mut out);
+    out
+}
 fn deterministic_load_run_id_file(tenant: &str, database: &str, path: &str) -> Result<String> {
     let mut h = Sha256::new();
     h.update(tenant.as_bytes()); h.update([0u8]); h.update(database.as_bytes()); h.update([0u8]);
@@ -365,9 +451,10 @@ async fn run_load(conn: ConnOpts, input_path: &str, format: LoadFormat, batch_si
         LoadFormat::Jsonl => true, LoadFormat::Sql => false,
         LoadFormat::Auto => input_path.ends_with(".jsonl") || first_non_empty.is_some_and(|l| l.trim_start().starts_with('{')),
     };
-    let (bs, mut batch, mut ddl_cnt, mut row_cnt, mut batch_idx) = (batch_size.max(1), Vec::with_capacity(batch_size.max(1)), 0usize, 0usize, 0usize);
+    const MAX_LOAD_BATCH_BYTES: usize = 1024 * 1024;
+    let (bs, mut batch, mut batch_bytes, mut ddl_cnt, mut row_cnt, mut batch_idx) = (batch_size.max(1), Vec::with_capacity(batch_size.max(1)), 0usize, 0usize, 0usize, 0usize);
     let run_id = deterministic_load_run_id_file(&conn.tenant, &conn.database, input_path)?;
-    macro_rules! flush_batch { () => { if !batch.is_empty() { batch_idx += 1; hc.tx_batch(std::mem::take(&mut batch), &format!("load-{run_id}-{batch_idx}")).await?; } }; }
+    macro_rules! flush_batch { () => { if !batch.is_empty() { batch_idx += 1; batch_bytes = 0; hc.tx_batch(std::mem::take(&mut batch), &format!("load-{run_id}-{batch_idx}")).await?; } }; }
     if is_jsonl {
         let reader = std::io::BufReader::new(std::fs::File::open(input_path)?);
         for line_res in reader.lines() {
@@ -381,26 +468,47 @@ async fn run_load(conn: ConnOpts, input_path: &str, format: LoadFormat, batch_si
                     let tbl = rec["table"].as_str().unwrap_or("");
                     let cols: Vec<String> = rec["columns"].as_array().cloned().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(quote_ident)).collect();
                     let ctypes: Vec<String> = rec["column_types"].as_array().cloned().unwrap_or_default().into_iter().map(|v| v.as_str().unwrap_or("").into()).collect();
-                    let (mut exprs, mut params) = (Vec::new(), Vec::new());
+                    let (mut exprs, mut params) = (Vec::<&str>::new(), Vec::new());
                     for (idx, val) in rec["values"].as_array().cloned().unwrap_or_default().into_iter().enumerate() {
                         let ct = ctypes.get(idx).map(String::as_str).unwrap_or("");
-                        if is_blob_type(ct) && let Value::String(ref hx) = val && is_valid_hex_str(hx) { exprs.push(format!("X'{hx}'")); }
-                        else if is_json_type(ct) && !val.is_null() { exprs.push("?".into()); params.push(Value::String(serde_json::to_string(&val)?)); }
-                        else { exprs.push("?".into()); params.push(val); }
+                        if is_blob_type(ct) && let Value::String(ref hx) = val && is_valid_hex_str(hx) { exprs.push("?"); params.push(json!({"$smdb_hex": hx})); }
+                        else if is_json_type(ct) && !val.is_null() { exprs.push("?"); params.push(Value::String(serde_json::to_string(&val)?)); }
+                        else { exprs.push("?"); params.push(val); }
                     }
-                    batch.push(json!({"sql": format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(tbl), cols.join(", "), exprs.join(", ")), "params": params}));
-                    row_cnt += 1; if batch.len() >= bs { flush_batch!(); }
+                    let stmt_obj = json!({"sql": format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(tbl), cols.join(", "), exprs.join(", ")), "params": params});
+                    let est = line.len() + 128;
+                    if !batch.is_empty() && batch_bytes + est > MAX_LOAD_BATCH_BYTES { flush_batch!(); }
+                    batch_bytes += est;
+                    batch.push(stmt_obj);
+                    row_cnt += 1; if batch.len() >= bs || batch_bytes >= MAX_LOAD_BATCH_BYTES { flush_batch!(); }
                 }
                 _ => {}
             }
         }
     } else {
-        let content = std::fs::read_to_string(input_path)?;
-        for stmt in split_sql_statements(&content) {
-            let first = stmt.split_whitespace().next().unwrap_or("");
-            if first.eq_ignore_ascii_case("CREATE") || first.eq_ignore_ascii_case("ALTER") || first.eq_ignore_ascii_case("DROP") {
-                flush_batch!(); ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), &stmt, vec![]).await?;
-            } else { batch.push(json!({"sql": stmt, "params": []})); row_cnt += 1; if batch.len() >= bs { flush_batch!(); } }
+        let mut reader = std::io::BufReader::new(std::fs::File::open(input_path)?);
+        let (mut splitter, mut line_buf, mut ready) = (SqlSplitter::default(), String::new(), Vec::new());
+        loop {
+            line_buf.clear();
+            let n = reader.read_line(&mut line_buf)?;
+            if n == 0 {
+                splitter.finish(&mut ready);
+            } else {
+                splitter.feed_line(&line_buf, &mut ready);
+            }
+            for stmt in ready.drain(..) {
+                let first = stmt.split_whitespace().next().unwrap_or("");
+                if first.eq_ignore_ascii_case("CREATE") || first.eq_ignore_ascii_case("ALTER") || first.eq_ignore_ascii_case("DROP") {
+                    flush_batch!(); ddl_cnt += 1; hc.query_ex_idem(None, None, None, Some(&format!("load-{run_id}-ddl-{ddl_cnt}")), &stmt, vec![]).await?;
+                } else {
+                    let est = stmt.len() + 32;
+                    if !batch.is_empty() && batch_bytes + est > MAX_LOAD_BATCH_BYTES { flush_batch!(); }
+                    batch_bytes += est;
+                    batch.push(json!({"sql": stmt, "params": []}));
+                    row_cnt += 1; if batch.len() >= bs || batch_bytes >= MAX_LOAD_BATCH_BYTES { flush_batch!(); }
+                }
+            }
+            if n == 0 { break; }
         }
     }
-    flush_batch!(); println!("Loaded {ddl_cnt} DDL statements and {row_cnt} rows ({batch_idx} batches) from {input_path}"); Ok(()) }
+    flush_batch!(); let _ = batch_bytes; println!("Loaded {ddl_cnt} DDL statements and {row_cnt} rows ({batch_idx} batches) from {input_path}"); Ok(()) }

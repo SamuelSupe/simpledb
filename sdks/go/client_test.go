@@ -181,3 +181,24 @@ func TestWithTransactionNoDoubleCommitOnAmbiguous503(t *testing.T) {
 		t.Fatalf("Commit should retry with same Idempotency-Key (3 attempts), got %d", got)
 	}
 }
+
+func TestLooksLikeWriteEdgeCases(t *testing.T) {
+	cases := []struct {
+		sql  string
+		want bool
+	}{
+		{"/*!50000 INSERT INTO t VALUES (1) */", true},
+		{"/*! UPDATE t SET v = 1 */", true},
+		{"SELECT * FROM t FOR\nUPDATE", true},
+		{"SELECT * FROM t FOR\tSHARE", true},
+		{"SELECT * FROM t LOCK\nIN  SHARE\tMODE", true},
+		{"SELECT --1", false},
+		{"/*+ MAX_EXECUTION_TIME(500) */ SELECT 1", false},
+		{"/*!50000 SELECT 1 */", false},
+	}
+	for _, tc := range cases {
+		if got := looksLikeWrite(tc.sql); got != tc.want {
+			t.Fatalf("looksLikeWrite(%q) = %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+}

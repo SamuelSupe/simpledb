@@ -91,13 +91,17 @@ impl SimpleDbClientBuilder { pub fn new(base_url: impl Into<String>) -> Self { S
             last_lsn: Arc::new(AtomicU64::new(0)), }) } }
 struct ClientInner { http: reqwest::Client, stream_http: reqwest::Client, base_url: String, tenant: String, database: String, api_key: Option<String>,
     admin_token: Option<String>, durability: Durability, read_preference: ReadPreference, retry: RetryPolicy, }
-#[derive(Clone)] pub struct SimpleDbClient { inner: Arc<ClientInner>, last_lsn: Arc<AtomicU64> } fn strip_leading_sql_noise(mut s: &str) -> &str {
+#[derive(Clone)] pub struct SimpleDbClient { inner: Arc<ClientInner>, last_lsn: Arc<AtomicU64> }
+fn strip_leading_sql_noise(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("--") {
+        if let Some(rest) = s.strip_prefix("--") && rest.as_bytes().first().is_none_or(|&b| b.is_ascii_whitespace() || b.is_ascii_control()) {
             s = rest.find('\n').map_or("", |n| &rest[n + 1..]);
         } else if let Some(rest) = s.strip_prefix('#') {
             s = rest.find('\n').map_or("", |n| &rest[n + 1..]);
+        } else if let Some(rest) = s.strip_prefix("/*!") {
+            let digits = rest.bytes().take(6).take_while(u8::is_ascii_digit).count();
+            s = &rest[digits..];
         } else if let Some(rest) = s.strip_prefix("/*") {
             s = rest.find("*/").map_or("", |n| &rest[n + 2..]);
         } else if let Some(rest) = s.strip_prefix('(') {
@@ -107,14 +111,32 @@ struct ClientInner { http: reqwest::Client, stream_http: reqwest::Client, base_u
         }
     }
 }
-fn looks_like_write(sql: &str) -> bool {
+fn collapse_ws_upper(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws { out.push(' '); prev_ws = true; }
+        } else {
+            out.push(ch.to_ascii_uppercase());
+            prev_ws = false;
+        }
+    }
+    out
+}
+pub fn looks_like_write(sql: &str) -> bool {
     let trimmed = strip_leading_sql_noise(sql);
     let first = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") { let u = trimmed.to_ascii_uppercase();
-        return ["FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k)); }
-    if first == "WITH" { let u = trimmed.to_ascii_uppercase();
-        return ["INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k)); }
-    !first.is_empty() }
+    if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") {
+        let u = collapse_ws_upper(trimmed);
+        return ["FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k));
+    }
+    if first == "WITH" {
+        let u = collapse_ws_upper(trimmed);
+        return ["INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k));
+    }
+    !first.is_empty()
+}
 fn set_hdr(h: &mut HeaderMap, name: &'static str, val: &str) {
     if let Ok(v) = HeaderValue::from_str(val) { h.insert(HeaderName::from_static(name), v); } }
 impl SimpleDbClient { pub fn builder(base_url: impl Into<String>) -> SimpleDbClientBuilder { SimpleDbClientBuilder::new(base_url) }

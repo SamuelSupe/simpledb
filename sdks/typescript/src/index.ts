@@ -110,16 +110,20 @@ export class SimpleDbError extends Error {
   }
 }
 
-function stripLeadingSqlNoise(sql: string): string {
+export function stripLeadingSqlNoise(sql: string): string {
   let s = sql;
   while (true) {
     s = s.trimStart();
-    if (s.startsWith("--")) {
+    if (s.startsWith("--") && (s.length === 2 || s.charCodeAt(2) <= 32)) {
       const nl = s.indexOf("\n");
       s = nl === -1 ? "" : s.slice(nl + 1);
     } else if (s.startsWith("#")) {
       const nl = s.indexOf("\n");
       s = nl === -1 ? "" : s.slice(nl + 1);
+    } else if (s.startsWith("/*!")) {
+      let i = 3;
+      while (i < s.length && i < 9 && s.charCodeAt(i) >= 48 && s.charCodeAt(i) <= 57) i++;
+      s = s.slice(i);
     } else if (s.startsWith("/*")) {
       const end = s.indexOf("*/", 2);
       s = end === -1 ? "" : s.slice(end + 2);
@@ -131,15 +135,15 @@ function stripLeadingSqlNoise(sql: string): string {
   }
 }
 
-function looksLikeWrite(sql: string): boolean {
+export function looksLikeWrite(sql: string): boolean {
   const trimmed = stripLeadingSqlNoise(sql);
-  const first = trimmed.split(/\s+/, 1)[0]?.replace(/;+$/, "").toUpperCase() ?? "";
+  const first = (/^[A-Za-z0-9_]+/.exec(trimmed)?.[0] ?? "").toUpperCase();
   if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
-    const upper = trimmed.toUpperCase();
+    const upper = trimmed.replace(/\s+/g, " ").toUpperCase();
     return upper.includes("FOR UPDATE") || upper.includes("FOR SHARE") || upper.includes("LOCK IN SHARE MODE");
   }
   if (first === "WITH") {
-    const upper = trimmed.toUpperCase();
+    const upper = trimmed.replace(/\s+/g, " ").toUpperCase();
     return (
       upper.includes("INSERT") ||
       upper.includes("UPDATE") ||

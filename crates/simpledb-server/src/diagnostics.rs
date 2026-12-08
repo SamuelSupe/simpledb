@@ -37,7 +37,7 @@ impl DiagnosticsStore { pub fn new(cfg: DiagnosticsConfig) -> Arc<Self> { Self::
         self.slow_queries.push(SlowQueryRecord { timestamp_unix_ms: now_unix_ms(), tenant: tenant.into(), database: database.into(), endpoint: endpoint.into(), sql: snippet, duration_ms, rows, is_write, lsn, node_role });
         }
     pub fn record_audit(&self, action: impl Into<String>, actor: impl Into<String>, tenant: Option<String>, target: impl Into<String>, outcome: impl Into<String>, detail: impl Into<String>) {
-        let (action, actor, target, outcome, detail) = (action.into(), actor.into(), target.into(), outcome.into(), detail.into());
+        let (action, actor, target, outcome, detail) = (action.into(), actor.into(), target.into(), outcome.into(), truncate_sql(&detail.into(), 1024));
         if outcome == "denied" { self.auth_failures_total.fetch_add(1, Ordering::Relaxed); }
         tracing::info!(target: "simpledb::audit", %action, %actor, ?tenant, %target, %outcome, %detail, "audit event");
         let ev = AuditEvent { timestamp_unix_ms: now_unix_ms(), action, actor, tenant, target, outcome, detail };

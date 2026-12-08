@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.4.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.4.0)
+[![Release](https://img.shields.io/badge/release-v1.5.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.5.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -227,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.4.0 .
+docker build -t simpledb:v1.5.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -320,14 +320,20 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.4.0
+## 📋 What's New in v1.5.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights include:
-- **100× Hot-Path Acceleration & Zero-Alloc Engine Optimizations**: Zero-allocation row/key codec fast paths, O(1) CoW transaction write-buffer snapshots, range-bounded lazy L1–L4 SSTable cursors (`ConcatScanSstCursor`) with bounded parallel L0 opening, multi-point PK/index lookup acceleration, offloaded `spawn_blocking` streaming ELR SST builds, and async L2 cache eviction
-- **Deep P0/P1 Storage, MVCC & Transaction Hardening**: WAL v4 (`SMDBWAL4`) `required_manifest_id` manifest-before-WAL replica barrier, streaming spill-to-disk commit + startup orphan `.spill` cleanup, strict ELR durability barrier (`max_observed_read_ts`), atomic `ReadCommitted` statement snapshots, RAII cancel-safe statement lock & write rollback (`StmtRollbackGuard`), per-tenant MVCC GC watermarks & standalone query snapshot pinning, PITR `min_retained_gc_ts` preservation + lazy manifest walking, and etcd CAS `wal_head` revision fencing
-- **SQL & Optimizer Correctness**: Deadlock-free canonical row locking with post-lock re-validation for multi-table `UPDATE ... JOIN` / `DELETE ... JOIN`, `FastPlan` multi-table guard, safe `MultiValued` JSON index bounds, correlated `IN` window-function unnesting guard, `GROUP BY` + Window alias/subquery preservation, `StrictSnapshot` `InvertedIndexScan` path visibility, bounded `ANALYZE TABLE` pagination, and strict `ALTER TABLE` constraint & `BlobRef` handling
-- **Security, HA, Migration, Router & Multi-Language SDK Reliability**: Principal- and privilege-scoped idempotency keys, strict OIDC `tenant` claim validation & `client_id` audience fallback, `/v1/query/batch` `PREPARE`+`EXECUTE` write gating, unauthenticated replica `X-DB-Min-LSN` DoS guard, bounded HA lease renewal timeout self-fencing, cancel-safe & RYW-continuous live tenant migration (`advance_lsn_at_least`), parent-nonce Router CAS ABA guard, fail-closed empty router `admin_token`, streaming `simpledb-cli dump/load`, secret redaction across logs/URIs, and **no-double-commit protection on trailing `429` after ambiguous commit errors across all 5 SDKs** (Rust, Go, Python, TypeScript, Java)
-- **45+ Property-Based (`proptest!`) Suites & Comprehensive Mainstream E2E Verification**: Formal invariant suites and full-stack regression coverage across all 10 crates, CLI, mTLS, Web Studio, and all 5 SDKs
+- **Storage, Compaction, etcd Coordinator & Streaming Throughput**:
+  - Two-phase etcd `open_and_fence_manifest` (fast etcd-only epoch fencing before object-store upload) and pre-RPC keepalive deadline tracking (`ka_started`) for strict lease fencing safety
+  - Bounded parallel SST uploads (`FuturesOrdered`, 8 concurrent) in streaming ELR flush, targeted dropped-tenant SST rewrite (avoiding full-DB L4 compaction scans), `ObjectStoreMetadataBackend` manifest fast-jump when lagging >= 3 manifests, serialized `gc_lock` between `gc_tick` & `compact_now`, orphan-manifest GC protection, and `PrimaryStorage::Drop` wakeup of blocked commit waiters
+- **SQL Engine, DDL, FK, Window, Unnesting & Security Hardening**:
+  - Fixed UTF-8 panic on unclosed `/*+` optimizer hints and unary `--1` comment misclassification; added ANSI SQL `FILTER (WHERE ...)` support for aggregates and window functions plus `DISTINCT` on window aggregates
+  - Closed FK RBAC bypass (`REFERENCES` requires `SELECT` on parent), `RETURNING` RBAC bypass (`SELECT` required), and `EXPLAIN` privilege/existence oracle (checked recursively before catalog lookup); validated all DDL PK/index/FK/duplicate columns; preserved inbound FK enforcement across `RENAME TABLE` and `ALTER TABLE MODIFY/CHANGE/DROP COLUMN`; and wired `db.table` cross-database qualification consistently across DDL/DML/SELECT/views/triggers/CBO
+  - Fixed multi-table `UPDATE`/`DELETE ... RIGHT JOIN` unmatched-row preservation, exact `Decimal` `AVG` and runtime `Jsonb` fallback in subquery unnesting, collation propagation (`MIN`/`MAX`/`TRIM`/`SUBSTRING`, `IN`/scalar subqueries, positional `ORDER BY N`), `IN (..., NULL)` PK index fast-path cliff, `i64::MIN` / `ROUND` overflow safety, prepared statement TOCTOU fencing (`require_read_only`), `PREPARE`/`EXECUTE` in `/v1/tx/batch` with accurate `executed_ddl` auditing, and comprehensive `QueryQos` timeout/memory enforcement
+- **Server HA, Live Migration, Router CAS, CLI, Studio OIDC & All 5 SDKs**:
+  - Serialized HA promotion & shutdown (`ha_lifecycle_lock`, background task join before primary flush), clamped `lease_ttl_ms >= 600`, unified HTTP/TLS connection bounding & header timeout (`Semaphore(4096)` + 15s `header_read_timeout`), raised query/batch body limit to 16 MiB, verified Router topology on ambiguous live-migration cutover errors, cleaned up failed PITR clones when source tenant did not exist at `as_of_lsn`, and recovered orphan write-only indexes after migration/PITR
+  - Isolated Router CAS mutations onto drafts (`cas_mutate_draft`) before live publication, preserved higher HA-watcher `primary_term`, failed closed on `/v1/router/*` when `--auth-enabled` is set without `--admin-token`, and fixed Router ABA `max_rev > next_rev` check
+  - Streamed `simpledb-cli load` line-by-line with 1 MiB batch byte caps & parameterized `$smdb_hex` BLOB loading; hardened Studio OIDC PKCE (`http(s)` URL validation, 10m TTL, disabled implicit fragment tokens); hardened SQL write classification across all 5 SDKs (`/*!` executable comments, `--1`, multiline `FOR\nUPDATE`), Python `Decimal`/`date`/`datetime` + DB-API `read_only` + rollback-on-commit-failure, Prisma `Bytes` hex decoding + isolation-level mapping, and Java commit interrupt/non-retryable guard
 
 ---
 

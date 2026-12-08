@@ -304,16 +304,20 @@ public final class SimpleDbClient implements AutoCloseable {
         return new SimpleDbError(status, status, "HY000", body, status == 429 || status == 502 || status == 503 || status == 504);
     }
 
-    private static String stripLeadingSqlNoise(String sql) {
+    static String stripLeadingSqlNoise(String sql) {
         String s = sql;
         while (true) {
             s = s.stripLeading();
-            if (s.startsWith("--")) {
+            if (s.startsWith("--") && (s.length() == 2 || s.charAt(2) <= ' ')) {
                 int nl = s.indexOf('\n');
                 s = nl < 0 ? "" : s.substring(nl + 1);
             } else if (s.startsWith("#")) {
                 int nl = s.indexOf('\n');
                 s = nl < 0 ? "" : s.substring(nl + 1);
+            } else if (s.startsWith("/*!")) {
+                int i = 3;
+                while (i < s.length() && i < 9 && s.charAt(i) >= '0' && s.charAt(i) <= '9') i++;
+                s = s.substring(i);
             } else if (s.startsWith("/*")) {
                 int end = s.indexOf("*/", 2);
                 s = end < 0 ? "" : s.substring(end + 2);
@@ -325,17 +329,24 @@ public final class SimpleDbClient implements AutoCloseable {
         }
     }
 
-    private static boolean looksLikeWrite(String sql) {
+    static boolean looksLikeWrite(String sql) {
         String t = stripLeadingSqlNoise(sql);
         if (t.isEmpty()) return false;
-        String first = t.split("\\s+", 2)[0].replaceAll(";+$", "").toUpperCase();
+        int end = 0;
+        while (end < t.length()) {
+            char c = t.charAt(end);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') end++;
+            else break;
+        }
+        String first = t.substring(0, end).toUpperCase();
+        if (first.isEmpty()) return false;
         return switch (first) {
             case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN" -> {
-                String u = t.toUpperCase();
+                String u = t.replaceAll("\\s+", " ").toUpperCase();
                 yield u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
             }
             case "WITH" -> {
-                String u = t.toUpperCase();
+                String u = t.replaceAll("\\s+", " ").toUpperCase();
                 yield u.contains("INSERT") || u.contains("UPDATE") || u.contains("DELETE") || u.contains("REPLACE")
                         || u.contains("FOR UPDATE") || u.contains("FOR SHARE") || u.contains("LOCK IN SHARE MODE");
             }

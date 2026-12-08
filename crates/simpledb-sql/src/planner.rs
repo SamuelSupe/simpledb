@@ -103,7 +103,7 @@ pub(crate) fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema)
         } else { return None; };
     let v = if let Datum::Jsonb(ref j) = raw && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() { j.as_ref().to_datum() } else { raw };
     Some(normalize_datum_for_collation(&crate::row_io::canonicalize_functional_datum(v), col_coll)) }
-pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> { let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c) }
+pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> { if d.is_null() { return None; } let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c) }
 fn cast_range_bound(d: &Datum, ty: &DataType, is_low: bool, inclusive: bool) -> Option<RangeBound<Datum>> { if d.is_null() { return None; }
     let wrap = |c| if inclusive { RangeBound::Included(c) } else { RangeBound::Excluded(c) }; match ty {
         DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => match d {

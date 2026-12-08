@@ -1,7 +1,8 @@
 use std::ops::ControlFlow;
 use sqlparser::ast::{Expr, LockType, Statement, Value, visit_expressions, visit_expressions_mut};
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::parser::Parser;
+use sqlparser::dialect::{BindPlaceholderStyle, Dialect, MySqlDialect};
+use sqlparser::keywords::Keyword;
+use sqlparser::parser::{Parser, ParserError};
 use simpledb_common::{DbError, DbResult};
 use crate::expr::object_name_last;
 
@@ -10,7 +11,7 @@ pub enum StatementKind { ReadOnly, Write, Ddl, TxBegin { read_only: bool }, TxCo
 
 #[derive(Debug, Clone)]
 pub enum ExtendedCommand {
-    RenameIndex { table: String, old_name: String, new_name: String },
+    RenameIndex { database: Option<String>, table: String, old_name: String, new_name: String },
     ShowIndexes { table: String, database: Option<String> },
     ShowTableStatus { database: Option<String>, like: Option<String> },
     ShowTriggers { database: Option<String>, like: Option<String> },
@@ -28,7 +29,7 @@ impl<'a> SqlWords<'a> {
             match b[self.pos] {
                 c if c.is_ascii_whitespace() => self.pos += 1,
                 b'#' => { self.pos += 1; while self.pos < b.len() && b[self.pos] != b'\n' { self.pos += 1; } }
-                b'-' if self.pos + 1 < b.len() && b[self.pos + 1] == b'-' => { self.pos += 2; while self.pos < b.len() && b[self.pos] != b'\n' { self.pos += 1; } }
+                b'-' if self.pos + 1 < b.len() && b[self.pos + 1] == b'-' && b.get(self.pos + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control()) => { self.pos += 2; while self.pos < b.len() && b[self.pos] != b'\n' { self.pos += 1; } }
                 b'/' if self.pos + 1 < b.len() && b[self.pos + 1] == b'*' => {
                     self.pos += 2;
                     if self.pos < b.len() && b[self.pos] == b'!' {
@@ -100,11 +101,14 @@ fn extract_max_execution_time_hint(sql: &str) -> Option<u64> {
                 }
             }
             b'#' => { i += 1; while i < b.len() && b[i] != b'\n' { i += 1; } }
-            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => { i += 2; while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'-' && b.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control()) => { i += 2; while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'/' if i + 2 < b.len() && b[i + 1] == b'*' && b[i + 2] == b'+' => {
                 let start = i + 3;
                 let mut end = start;
                 while end + 1 < b.len() && !(b[end] == b'*' && b[end + 1] == b'/') { end += 1; }
+                if !(end + 1 < b.len() && b[end] == b'*' && b[end + 1] == b'/') {
+                    break;
+                }
                 let hint = &sql[start..end];
                 let up = hint.to_ascii_uppercase();
                 if let Some(pos) = up.find("MAX_EXECUTION_TIME") {
@@ -116,7 +120,7 @@ fn extract_max_execution_time_hint(sql: &str) -> Option<u64> {
                         return Some(ms);
                     }
                 }
-                i = (end + 2).min(b.len());
+                i = end + 2;
             }
             _ => i += 1,
         }
@@ -198,8 +202,60 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> {
     Ok(ParsedSql { statements, inverted_index_hint, max_execution_time_ms, extended: None })
 }
 
+/// MySQL dialect extended with ANSI SQL `FILTER (WHERE ...)` support for aggregates and window functions.
+#[derive(Debug, Default)]
+struct SimpleDbDialect(MySqlDialect);
+
+impl Dialect for SimpleDbDialect {
+    fn dialect(&self) -> std::any::TypeId { self.0.dialect() }
+    fn supports_filter_during_aggregation(&self) -> bool { true }
+    fn supports_string_literal_table_alias(&self, explicit: bool) -> bool { self.0.supports_string_literal_table_alias(explicit) }
+    fn is_identifier_start(&self, ch: char) -> bool { self.0.is_identifier_start(ch) }
+    fn is_identifier_part(&self, ch: char) -> bool { self.0.is_identifier_part(ch) }
+    fn is_delimited_identifier_start(&self, ch: char) -> bool { self.0.is_delimited_identifier_start(ch) }
+    fn identifier_quote_style(&self, identifier: &str) -> Option<char> { self.0.identifier_quote_style(identifier) }
+    fn ordered_bind_placeholder_style(&self) -> Option<BindPlaceholderStyle> { self.0.ordered_bind_placeholder_style() }
+    fn supports_string_literal_backslash_escape(&self) -> bool { self.0.supports_string_literal_backslash_escape() }
+    fn supports_string_literal_concatenation(&self) -> bool { self.0.supports_string_literal_concatenation() }
+    fn ignores_wildcard_escapes(&self) -> bool { self.0.ignores_wildcard_escapes() }
+    fn supports_numeric_prefix(&self) -> bool { self.0.supports_numeric_prefix() }
+    fn supports_literal_prefix_in_qualified_name(&self) -> bool { self.0.supports_literal_prefix_in_qualified_name() }
+    fn supports_bitwise_shift_operators(&self) -> bool { self.0.supports_bitwise_shift_operators() }
+    fn supports_singular_value_keyword(&self) -> bool { self.0.supports_singular_value_keyword() }
+    fn supports_multiline_comment_hints(&self) -> bool { self.0.supports_multiline_comment_hints() }
+    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> { self.0.parse_infix(parser, expr, precedence) }
+    fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { self.0.parse_statement(parser) }
+    fn require_interval_qualifier(&self) -> bool { self.0.require_interval_qualifier() }
+    fn supports_limit_comma(&self) -> bool { self.0.supports_limit_comma() }
+    fn supports_create_table_select(&self) -> bool { self.0.supports_create_table_select() }
+    fn supports_insert_set(&self) -> bool { self.0.supports_insert_set() }
+    fn supports_user_host_grantee(&self) -> bool { self.0.supports_user_host_grantee() }
+    fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool { self.0.is_table_factor_alias(explicit, kw, parser) }
+    fn supports_table_hints(&self) -> bool { self.0.supports_table_hints() }
+    fn requires_single_line_comment_whitespace(&self) -> bool { self.0.requires_single_line_comment_whitespace() }
+    fn supports_hash_comment(&self) -> bool { self.0.supports_hash_comment() }
+    fn supports_match_against(&self) -> bool { self.0.supports_match_against() }
+    fn supports_select_modifiers(&self) -> bool { self.0.supports_select_modifiers() }
+    fn supports_set_names(&self) -> bool { self.0.supports_set_names() }
+    fn supports_comma_separated_set_assignments(&self) -> bool { self.0.supports_comma_separated_set_assignments() }
+    fn supports_alter_column_position(&self) -> bool { self.0.supports_alter_column_position() }
+    fn supports_update_order_by(&self) -> bool { self.0.supports_update_order_by() }
+    fn supports_data_type_signed_suffix(&self) -> bool { self.0.supports_data_type_signed_suffix() }
+    fn supports_data_type_zerofill_suffix(&self) -> bool { self.0.supports_data_type_zerofill_suffix() }
+    fn supports_cross_join_constraint(&self) -> bool { self.0.supports_cross_join_constraint() }
+    fn supports_double_ampersand_operator(&self) -> bool { self.0.supports_double_ampersand_operator() }
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> { self.0.get_next_precedence(parser) }
+    fn supports_binary_kw_as_cast(&self) -> bool { self.0.supports_binary_kw_as_cast() }
+    fn supports_table_partitions(&self) -> bool { self.0.supports_table_partitions() }
+    fn supports_comment_optimizer_hint(&self) -> bool { self.0.supports_comment_optimizer_hint() }
+    fn supports_constraint_keyword_without_name(&self) -> bool { self.0.supports_constraint_keyword_without_name() }
+    fn supports_key_column_option(&self) -> bool { self.0.supports_key_column_option() }
+    fn supports_group_by_with_modifier(&self) -> bool { self.0.supports_group_by_with_modifier() }
+    fn supports_left_associative_joins_without_parens(&self) -> bool { self.0.supports_left_associative_joins_without_parens() }
+}
+
 pub fn parse_sql(sql: &str) -> DbResult<Vec<Statement>> {
-    Parser::parse_sql(&MySqlDialect {}, sql).map_err(|e| DbError::SyntaxError(e.to_string()))
+    Parser::parse_sql(&SimpleDbDialect::default(), sql).map_err(|e| DbError::SyntaxError(e.to_string()))
 }
 
 fn unquote_ident(tok: &str) -> String {
@@ -275,9 +331,15 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> {
         && (toks[4].eq_ignore_ascii_case("INDEX") || toks[4].eq_ignore_ascii_case("KEY"))
         && toks[6].eq_ignore_ascii_case("TO")
     {
-        let raw_tbl = toks[2].rsplit('.').next().unwrap_or(&toks[2]);
+        let (database, table) = if let Some((d, t)) = toks[2].split_once('.') {
+            if t.contains('.') { return None; }
+            (Some(unquote_ident(d)), unquote_ident(t))
+        } else {
+            (None, unquote_ident(&toks[2]))
+        };
         return Some(ExtendedCommand::RenameIndex {
-            table: unquote_ident(raw_tbl),
+            database,
+            table,
             old_name: unquote_ident(&toks[5]),
             new_name: unquote_ident(&toks[7]),
         });

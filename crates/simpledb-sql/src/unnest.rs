@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use simpledb_common::{Collation, Datum, DbError, DbResult, Row};
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, InTarget,
@@ -412,10 +413,14 @@ impl ScalarAggAcc {
             }
             ScalarAggKind::Avg => {
                 if self.count == 0 { return Datum::Null; }
-                let total = if self.has_float { self.sum_f64 }
-                else if self.has_dec { self.sum_dec.and_then(|d| d.to_string().parse::<f64>().ok()).unwrap_or(0.0) }
-                else { self.sum_i64.unwrap_or(0) as f64 };
-                Datum::Float64(total / self.count as f64)
+                if self.has_float {
+                    Datum::Float64(self.sum_f64 / self.count as f64)
+                } else {
+                    let sum = if self.has_dec { self.sum_dec.unwrap_or(Decimal::ZERO) } else { Decimal::from(self.sum_i64.unwrap_or(0)) };
+                    sum.checked_div(Decimal::from(self.count))
+                        .map(Datum::Decimal)
+                        .unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / self.count as f64))
+                }
             }
             ScalarAggKind::Min => self.min_val.clone().unwrap_or(Datum::Null),
             ScalarAggKind::Max => self.max_val.clone().unwrap_or(Datum::Null),
@@ -448,18 +453,30 @@ pub fn build_outer_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[
     build_corr_key(row, corr_eqs, inner_collations, |_, ce| ce.outer_col_idx)
 }
 
+pub fn has_json_corr_values(outer_rows: &[Row], inner_rows: &[Row], corr_eqs: &[CorrEq], check_inner_val_col: bool) -> bool {
+    let klen = corr_eqs.len();
+    outer_rows.iter().any(|r| corr_eqs.iter().any(|ce| matches!(r.get(ce.outer_col_idx), Some(Datum::Jsonb(_)))))
+        || inner_rows.iter().any(|ir| {
+            (0..klen).any(|i| matches!(ir.get(i), Some(Datum::Jsonb(_))))
+                || (check_inner_val_col && matches!(ir.get(klen), Some(Datum::Jsonb(_))))
+        })
+}
+
 pub fn build_scalar_agg_map(
     kind: ScalarAggKind,
     corr_eqs: &[CorrEq],
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
+    qos: &crate::qos::QueryQos,
 ) -> DbResult<HashMap<Vec<Datum>, Datum>> {
     let klen = corr_eqs.len();
     let val_coll = inner_collations.get(klen).copied().unwrap_or(Collation::Utf8mb4Bin);
     let mut groups: HashMap<Vec<Datum>, ScalarAggAcc> = HashMap::new();
-    for row in inner_rows {
+    for (idx, row) in inner_rows.into_iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
         let Some(key) = build_inner_corr_key(&row, corr_eqs, inner_collations) else { continue; };
         let val = row.get(klen).cloned().unwrap_or(Datum::Null);
+        if !groups.contains_key(&key) { qos.try_alloc(96)?; }
         groups.entry(key).or_default().feed(kind, val, val_coll)?;
     }
     Ok(groups.into_iter().map(|(k, acc)| (k, acc.finalize(kind))).collect())
@@ -471,19 +488,25 @@ pub fn apply_exists_unnest(
     corr_eqs: &[CorrEq],
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
-) -> Vec<Row> {
+    qos: &crate::qos::QueryQos,
+) -> DbResult<Vec<Row>> {
     let mut set: HashSet<Vec<Datum>> = HashSet::with_capacity(inner_rows.len());
-    for ir in inner_rows {
-        if let Some(key) = build_inner_corr_key(&ir, corr_eqs, inner_collations) { set.insert(key); }
+    for (idx, ir) in inner_rows.into_iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
+        if let Some(key) = build_inner_corr_key(&ir, corr_eqs, inner_collations) && set.insert(key) {
+            qos.try_alloc(64)?;
+        }
     }
-    rows.into_iter()
-        .filter(|r| {
-            let exists = build_outer_corr_key(r, corr_eqs, inner_collations).is_some_and(|k| set.contains(&k));
-            if negated { !exists } else { exists }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for (idx, r) in rows.into_iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
+        let exists = build_outer_corr_key(&r, corr_eqs, inner_collations).is_some_and(|k| set.contains(&k));
+        if if negated { !exists } else { exists } { out.push(r); }
+    }
+    Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_in_unnest(
     rows: Vec<Row>,
     outer_scope: &RowScope,
@@ -492,27 +515,33 @@ pub fn apply_in_unnest(
     corr_eqs: &[CorrEq],
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
-) -> DbResult<Vec<Row>> {
+    qos: &crate::qos::QueryQos,
+) -> DbResult<Result<Vec<Row>, Vec<Row>>> {
     let klen = corr_eqs.len();
     let inner_val_coll = inner_collations.get(klen).copied().unwrap_or(Collation::Utf8mb4Bin);
     let val_coll = combine_collation_info(expr_collation_info(lhs_expr, outer_scope), (inner_val_coll, Coercibility::Column)).0;
     let mut groups: HashMap<Vec<Datum>, (HashSet<Datum>, bool)> = HashMap::new();
-    for ir in inner_rows {
+    for (idx, ir) in inner_rows.into_iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
         let Some(key) = build_inner_corr_key(&ir, corr_eqs, inner_collations) else { continue; };
         let elem = ir.get(klen).cloned().unwrap_or(Datum::Null);
+        let is_new_grp = !groups.contains_key(&key);
+        if is_new_grp { qos.try_alloc(96)?; }
         let entry = groups.entry(key).or_insert_with(|| (HashSet::new(), false));
         if elem.is_null() {
             entry.1 = true;
-        } else {
-            entry.0.insert(normalize_datum_for_collation(&elem, val_coll));
+        } else if entry.0.insert(normalize_datum_for_collation(&elem, val_coll)) {
+            qos.try_alloc(48)?;
         }
     }
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let matched = match build_outer_corr_key(&r, corr_eqs, inner_collations).and_then(|k| groups.get(&k)) {
+    let mut keep = Vec::with_capacity(rows.len());
+    for (idx, r) in rows.iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
+        let matched = match build_outer_corr_key(r, corr_eqs, inner_collations).and_then(|k| groups.get(&k)) {
             None => negated,
             Some((vset, has_null)) => {
-                let lhs = eval_expr(lhs_expr, &r, outer_scope)?;
+                let lhs = eval_expr(lhs_expr, r, outer_scope)?;
+                if matches!(lhs, Datum::Jsonb(_)) { return Ok(Err(rows)); }
                 if lhs.is_null() {
                     false
                 } else {
@@ -521,9 +550,10 @@ pub fn apply_in_unnest(
                 }
             }
         };
-        if matched { out.push(r); }
+        keep.push(matched);
     }
-    Ok(out)
+    let out = rows.into_iter().zip(keep).filter_map(|(r, m)| m.then_some(r)).collect();
+    Ok(Ok(out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,8 +567,9 @@ pub fn apply_scalar_agg_cmp_unnest(
     corr_eqs: &[CorrEq],
     inner_rows: Vec<Row>,
     inner_collations: &[Collation],
+    qos: &crate::qos::QueryQos,
 ) -> DbResult<Vec<Row>> {
-    let agg_map = build_scalar_agg_map(agg_kind, corr_eqs, inner_rows, inner_collations)?;
+    let agg_map = build_scalar_agg_map(agg_kind, corr_eqs, inner_rows, inner_collations, qos)?;
     let empty_val = if matches!(agg_kind, ScalarAggKind::CountStar | ScalarAggKind::CountExpr) {
         Datum::Int64(0)
     } else {
@@ -551,7 +582,8 @@ pub fn apply_scalar_agg_cmp_unnest(
     };
     let eff_coll = combine_collation_info(expr_collation_info(lhs_expr, outer_scope), (inner_val_coll, Coercibility::Column)).0;
     let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
+    for (idx, r) in rows.into_iter().enumerate() {
+        if idx & 255 == 0 { qos.check_deadline()?; }
         let other_v = eval_expr(lhs_expr, &r, outer_scope)?;
         let sq_v = build_outer_corr_key(&r, corr_eqs, inner_collations)
             .and_then(|k| agg_map.get(&k).cloned())

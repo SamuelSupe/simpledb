@@ -17,6 +17,25 @@ class TestDbApiAndSqlAlchemyDialect(unittest.TestCase):
         self.assertFalse(_looks_like_write("/* leading comment */ SELECT 1"))
         self.assertTrue(_looks_like_write("-- comment\nINSERT INTO t VALUES (1)"))
         self.assertFalse(_looks_like_write("(SELECT 1)"))
+        self.assertTrue(_looks_like_write("/*!50000 INSERT INTO t VALUES (1) */"))
+        self.assertTrue(_looks_like_write("SELECT * FROM t FOR\nUPDATE"))
+        self.assertTrue(_looks_like_write("SELECT * FROM t LOCK\nIN  SHARE\tMODE"))
+        self.assertFalse(_looks_like_write("SELECT --1"))
+        self.assertFalse(_looks_like_write("/*+ MAX_EXECUTION_TIME(100) */ SELECT 1"))
+
+    def test_json_default_and_readonly_dbapi_option(self):
+        import datetime
+        from decimal import Decimal
+        from simpledb_sdk.client import _json_default
+
+        self.assertEqual(_json_default(b"\xde\xad"), {"$smdb_hex": "dead"})
+        self.assertEqual(_json_default(Decimal("1234567890123456.7890")), "1234567890123456.7890")
+        self.assertEqual(_json_default(datetime.date(2026, 5, 1)), "2026-05-01")
+        self.assertEqual(_json_default(datetime.datetime(2026, 5, 1, 10, 20, 30)), "2026-05-01 10:20:30")
+
+        conn = dbapi.connect("http://127.0.0.1:1", read_only=True)
+        self.assertTrue(conn.read_only)
+        conn.close()
 
     def test_sqlalchemy_dialect_connect_args(self):
         dialect = SimpleDbDialect()

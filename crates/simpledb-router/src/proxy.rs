@@ -11,7 +11,7 @@ use simpledb_server::server::const_time_eq; use simpledb_server::tls::{build_htt
 use simpledb_server::ui::{handle_ui_index, handle_ui_wildcard}; use simpledb_sql::{StatementKind, classify_sql};
 use tokio::net::TcpListener; use tokio::sync::watch; use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::SizeAbove; use tower_http::cors::CorsLayer;
-use crate::pool::{CellPool, NodeTarget, RouterDirectory};
+use crate::pool::{CellPool, NodeTarget, PersistedCellSpec, RouterDirectory};
 #[derive(Deserialize)] struct BatchItemPeek<'a> { #[serde(default, borrow)] sql: Option<Cow<'a, str>> }
 #[derive(Deserialize)] struct RoutingPeek<'a> {
     #[serde(default, borrow)] sql: Option<Cow<'a, str>>, #[serde(default, borrow)] tx_id: Option<Cow<'a, str>>,
@@ -19,9 +19,9 @@ use crate::pool::{CellPool, NodeTarget, RouterDirectory};
     #[serde(default, borrow)] queries: Option<Vec<BatchItemPeek<'a>>>, }
 #[derive(Debug, Clone, Default)] pub struct RouterOptions {
     pub tls: Option<TlsConfig>, pub upstream_tls: Option<ClientTlsConfig>, pub admin_token: Option<String>,
-    pub ha_storage: Option<ObjectStoreConfig>, pub ha_coordinator: Option<CoordinatorConfig>,
+    pub auth_enabled: bool, pub ha_storage: Option<ObjectStoreConfig>, pub ha_coordinator: Option<CoordinatorConfig>,
     pub topology_storage: Option<ObjectStoreConfig>, pub default_cell_id: Option<String>, pub otel: Option<OtelConfig>, }
-#[derive(Clone)] pub struct RouterState { pub directory: Arc<RouterDirectory>, pub admin_token: Option<String>, pub otel: OtelTracer,
+#[derive(Clone)] pub struct RouterState { pub directory: Arc<RouterDirectory>, pub admin_token: Option<String>, pub auth_enabled: bool, pub otel: OtelTracer,
     pub primary_routed: Arc<AtomicU64>, pub replica_routed: Arc<AtomicU64>, pub replica_fallbacks: Arc<AtomicU64>, }
 pub struct RunningRouter { pub addr: SocketAddr, pub tls_enabled: bool, pub state: RouterState,
     shutdown_tx: watch::Sender<bool>, join_handle: tokio::task::JoinHandle<()>, bg_handles: Vec<tokio::task::JoinHandle<()>>, }
@@ -42,7 +42,7 @@ pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: Str
     let otel = match opts.otel {
         Some(cfg) => { let (t, h) = OtelTracer::spawn_with_handle(cfg, build_http_client(None, 4, 5)?, rx.clone()); if let Some(h) = h { bg_handles.push(h); } t }
         None => OtelTracer::disabled("simpledb-router"), };
-    let state = RouterState { directory, admin_token: opts.admin_token, otel, primary_routed: Arc::new(AtomicU64::new(0)), replica_routed: Arc::new(AtomicU64::new(0)), replica_fallbacks: Arc::new(AtomicU64::new(0)) };
+    let state = RouterState { directory, admin_token: opts.admin_token, auth_enabled: opts.auth_enabled, otel, primary_routed: Arc::new(AtomicU64::new(0)), replica_routed: Arc::new(AtomicU64::new(0)), replica_fallbacks: Arc::new(AtomicU64::new(0)) };
     let ui_routes = Router::new().route("/ui", get(handle_ui_index)).route("/ui/", get(handle_ui_index)).route("/ui/{*path}", get(handle_ui_wildcard)).layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
     let app = Router::new().merge(ui_routes).fallback(any(handle_proxy)).layer(tower_http::decompression::RequestDecompressionLayer::new()).layer(CorsLayer::permissive()).with_state(state.clone());
     let listener = TcpListener::bind(listen).await.map_err(|e| DbError::Internal(format!("router bind {listen}: {e}")))?;
@@ -71,40 +71,83 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
 #[derive(Deserialize)] struct BindTenantCellReq { cell_id: String }
 async fn handle_router_control(state: &RouterState, method: &Method, path: &str, headers: &HeaderMap, body: &Bytes) -> Option<Response> {
     if !path.starts_with("/v1/router/") { return None; }
+    if state.admin_token.is_none() && state.auth_enabled {
+        return Some(json_err(StatusCode::UNAUTHORIZED, 1045, "28000", "router control endpoints disabled: admin_token required when auth is enabled", false));
+    }
     if let Some(expected) = &state.admin_token && (expected.is_empty() || !extract_bearer_token(headers).is_some_and(|g| const_time_eq(g.as_bytes(), expected.as_bytes()))) {
         return Some(json_err(StatusCode::UNAUTHORIZED, 1045, "28000", "invalid or missing router admin token", false)); }
     if path == "/v1/router/topology" && *method == Method::GET { return Some(axum::Json(state.directory.topology_view()).into_response()); }
     if path == "/v1/router/cells" && *method == Method::POST {
         let req: UpsertCellReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) };
-        let (cid, purl, rurls, ha_s, ha_c) = (req.cell_id, req.primary_url, req.replica_urls, req.ha_storage, req.ha_coordinator);
-        let pool = match state.directory.cas_mutate_topology(|dir| {
-            if ha_s.is_some() || ha_c.is_some() { dir.record_cell_ha_config(cid.clone(), ha_s.clone(), ha_c.clone()); }
-            let p = dir.upsert_cell(cid.clone(), purl.clone(), rurls.clone()); p.sync_replicas(&rurls); p }).await {
-            Ok(p) => p, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)), };
+        let (cid, purl, rurls, ha_s, ha_c) = (req.cell_id, req.primary_url.trim_end_matches('/').to_string(), req.replica_urls.into_iter().map(|u| u.trim_end_matches('/').to_string()).collect::<Vec<_>>(), req.ha_storage, req.ha_coordinator);
+        if let Err(e) = state.directory.cas_mutate_draft(|draft| {
+            if let Some(ex) = draft.cells.iter_mut().find(|c| c.cell_id == cid) {
+                ex.primary_url = purl.clone();
+                ex.replica_urls = rurls.iter().filter(|u| *u != &purl).cloned().collect();
+                if ha_s.is_some() || ha_c.is_some() { ex.ha_storage = ha_s.clone(); ex.ha_coordinator = ha_c.clone(); }
+            } else {
+                draft.cells.push(PersistedCellSpec { cell_id: cid.clone(), primary_url: purl.clone(), primary_term: 0, replica_urls: rurls.iter().filter(|u| *u != &purl).cloned().collect(), ha_storage: ha_s.clone(), ha_coordinator: ha_c.clone() });
+                draft.cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+            }
+        }).await {
+            return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true));
+        }
+        let Some(pool) = state.directory.get_cell(&cid) else { return Some(json_err(StatusCode::INTERNAL_SERVER_ERROR, 1105, "HY000", "upserted cell missing after commit", true)); };
         if ha_s.is_some() || ha_c.is_some() { let _ = state.directory.ensure_cell_ha_watcher(cid, ha_s, ha_c).await; }
         state.directory.probe_cell(&pool).await; return Some((StatusCode::CREATED, axum::Json(pool.view())).into_response()); }
     if let Some(rest) = path.strip_prefix("/v1/router/cells/") {
         if let Some(cid) = rest.strip_suffix("/primary") && *method == Method::PUT {
             let req: SetPrimaryReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) };
-            let (purl, term) = (req.primary_url, req.term);
-            let Some((pool, updated)) = (match state.directory.cas_mutate_topology(|dir| dir.get_cell(cid).map(|p| { let ok = p.set_primary_with_term(purl.clone(), term); (p, ok) })).await {
-            Ok(v) => v, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)),
-            }) else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
+            let (purl, term) = (req.primary_url.trim_end_matches('/').to_string(), req.term);
+            let updated_opt = match state.directory.cas_mutate_draft(|draft| {
+                let spec = draft.cells.iter_mut().find(|c| c.cell_id == cid)?;
+                if let Some(t) = term {
+                    if t < spec.primary_term || (t == spec.primary_term && spec.primary_term > 0 && spec.primary_url != purl) {
+                        return Some(false);
+                    }
+                    spec.primary_term = t;
+                }
+                if spec.primary_url == purl { return Some(true); }
+                let was_replica = spec.replica_urls.iter().any(|u| u == &purl);
+                let old_primary = std::mem::replace(&mut spec.primary_url, purl.clone());
+                spec.replica_urls.retain(|u| u != &purl);
+                if was_replica && !old_primary.is_empty() && !spec.replica_urls.iter().any(|u| u == &old_primary) {
+                    spec.replica_urls.push(old_primary);
+                }
+                Some(true)
+            }).await {
+                Ok(v) => v, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)),
+            };
+            let Some(updated) = updated_opt else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
+            let Some(pool) = state.directory.get_cell(cid) else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
             if updated { state.directory.probe_cell(&pool).await; } return Some(axum::Json(pool.view()).into_response()); }
         if let Some(cid) = rest.strip_suffix("/replicas") && matches!(*method, Method::POST | Method::DELETE) {
             let req: ReplicaUrlReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) };
-            let (rurl, is_add, mut existed, mut checked) = (req.url, *method == Method::POST, false, false);
-            let Some(pool) = (match state.directory.cas_mutate_topology(|dir| dir.get_cell(cid).inspect(|pool| {
-            if !checked { existed = pool.snapshot().replicas.iter().any(|r| r.url == rurl.trim_end_matches('/')); checked = true; }
-            if is_add { let _ = pool.add_replica(rurl.clone()); } else { let _ = pool.remove_replica(&rurl); } })).await {
-            Ok(v) => v, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)),
-            }) else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
+            let (rurl, is_add) = (req.url.trim_end_matches('/').to_string(), *method == Method::POST);
+            let existed_opt = match state.directory.cas_mutate_draft(|draft| {
+                let spec = draft.cells.iter_mut().find(|c| c.cell_id == cid)?;
+                let existed = spec.replica_urls.iter().any(|u| u == &rurl);
+                if is_add {
+                    if spec.primary_url != rurl && !existed { spec.replica_urls.push(rurl.clone()); }
+                } else {
+                    spec.replica_urls.retain(|u| u != &rurl);
+                }
+                Some(existed)
+            }).await {
+                Ok(v) => v, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)),
+            };
+            let Some(existed) = existed_opt else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
+            let Some(pool) = state.directory.get_cell(cid) else { return Some((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()); };
             if is_add { state.directory.probe_cell(&pool).await; }
             let resp = if is_add { serde_json::json!({ "added": !existed, "cell": pool.view() }) } else { serde_json::json!({ "removed": existed, "cell": pool.view() }) };
             return Some(axum::Json(resp).into_response()); } }
     if let Some(slug) = path.strip_prefix("/v1/router/tenants/").and_then(|r| r.strip_suffix("/cell")) && *method == Method::PUT {
         let req: BindTenantCellReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) }; let target_cid = req.cell_id;
-        let ok = match state.directory.cas_mutate_topology(|dir| dir.bind_tenant_to_cell(slug.into(), target_cid.clone())).await {
+        let ok = match state.directory.cas_mutate_draft(|draft| {
+            if !draft.cells.iter().any(|c| c.cell_id == target_cid) { return false; }
+            draft.tenant_bindings.insert(slug.to_string(), target_cid.clone());
+            true
+        }).await {
             Ok(b) => b, Err(e) => return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &e.to_string(), true)), };
         if !ok { return Some((StatusCode::NOT_FOUND, format!("cell '{target_cid}' not found")).into_response()); }
         return Some(axum::Json(serde_json::json!({ "tenant": slug, "cell_id": target_cid })).into_response()); }

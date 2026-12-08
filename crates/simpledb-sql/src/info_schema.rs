@@ -11,7 +11,7 @@ use crate::expr::{RowScope, sql_like_match};
 pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput {
     ExecutionOutput {
         columns: cols.into_iter().map(|(n, t)| ColumnMeta { name: n.into(), data_type: t.into() }).collect(),
-        rows, rows_affected: 0, last_insert_id: None, lsn, new_database: None,
+        rows, rows_affected: 0, last_insert_id: None, lsn, new_database: None, executed_ddl: false,
     }
 }
 
@@ -231,7 +231,7 @@ fn kv_show_out(pairs: impl IntoIterator<Item = (&'static str, String)>, like: Op
 
 pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
     kv_show_out([
-        ("version", "8.0.36-SimpleDB-1.4.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
+        ("version", "8.0.36-SimpleDB-1.5.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
         ("character_set_server", "utf8mb4".into()), ("character_set_client", "utf8mb4".into()), ("character_set_connection", "utf8mb4".into()), ("character_set_results", "utf8mb4".into()),
         ("collation_server", "utf8mb4_bin".into()), ("collation_connection", "utf8mb4_bin".into()), ("transaction_isolation", "REPEATABLE-READ".into()), ("autocommit", "ON".into()),
         ("sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()), ("max_execution_time", ctx.tenant.quota.max_query_timeout_ms.to_string()),

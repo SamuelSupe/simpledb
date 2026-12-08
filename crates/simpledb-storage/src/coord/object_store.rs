@@ -54,9 +54,14 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
         }
     }
     async fn load_latest_manifest_after(&self, after_id: u64) -> DbResult<Option<Manifest>> {
-        let (mut cur_mid, mut latest) = (after_id, None);
-        while let Some(raw) = self.store.get(&manifest_path(cur_mid + 1)).await? { let m = Manifest::decode(&raw)?; cur_mid = m.manifest_id; latest = Some(m); }
-        Ok(latest) } async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> {
+        let Some(raw1) = self.store.get(&manifest_path(after_id + 1)).await? else { return Ok(None); };
+        let m1 = Manifest::decode(&raw1)?;
+        let Some(raw2) = self.store.get(&manifest_path(m1.manifest_id + 1)).await? else { return Ok(Some(m1)); };
+        let m2 = Manifest::decode(&raw2)?;
+        if self.store.get(&manifest_path(m2.manifest_id + 1)).await?.is_none() { return Ok(Some(m2)); }
+        // Lagging >= 3 manifests: jump straight to the latest manifest in O(1) round trips instead of O(K) serial GETs.
+        Ok(load_latest_manifest(&self.store).await?.filter(|m| m.manifest_id > after_id).or(Some(m2)))
+    } async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> {
         let mut items: Vec<(u64, String)> = self.store.list_prefix("manifest/").await?.into_iter().filter_map(|p| parse_manifest_id(&p).map(|id| (id, p))).collect();
         items.sort_by_key(|(id, _)| *id); let mut out = Vec::with_capacity(items.len()); for (id, path) in items {
             if let Some(raw) = self.store.get(&path).await? { let m = Manifest::decode(&raw)?;

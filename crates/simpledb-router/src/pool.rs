@@ -139,9 +139,7 @@ impl RouterDirectory {
         if let Some((_, latest_path)) = revs.last() && let Some(raw) = store.get(latest_path).await? { return Ok(Some(dec_json(&raw)?)); }
         if after_rev == 0 { store.get(ROUTER_TOPOLOGY_OBJECT_PATH).await?.map(|r| dec_json(&r)).transpose() } else { Ok(None) }
     }
-    fn restore_topology_snapshot(&self, snap: &PersistedRouterTopology) {
-        self.topology_revision.store(snap.revision, Ordering::Release);
-        *self.topology_nonce.write() = snap.write_nonce.clone();
+    fn apply_topology_preserve_higher_terms(&self, snap: &PersistedRouterTopology, allow_term_downgrade: bool) {
         let keep_cells: std::collections::HashSet<&str> = snap.cells.iter().map(|c| c.cell_id.as_str()).collect();
         let def_id = self.default_cell.cell_id.clone();
         self.cells.retain(|cid, _| cid == &def_id || keep_cells.contains(cid.as_str()));
@@ -149,7 +147,10 @@ impl RouterDirectory {
             match self.cells.get(&spec.cell_id) {
                 Some(ex) => {
                     let p = ex.value().clone();
-                    p.set_primary_authoritative(spec.primary_url.clone(), spec.primary_term);
+                    let cur_term = p.primary_term();
+                    if allow_term_downgrade || cur_term == 0 || spec.primary_term >= cur_term {
+                        p.set_primary_authoritative(spec.primary_url.clone(), spec.primary_term);
+                    }
                     p.sync_replicas(&spec.replica_urls);
                 }
                 None => {
@@ -169,6 +170,11 @@ impl RouterDirectory {
             if self.cells.contains_key(cid) { self.tenant_cell_ids.insert(slug.clone(), cid.clone()); }
         }
     }
+    fn restore_topology_snapshot(&self, snap: &PersistedRouterTopology) {
+        self.topology_revision.store(snap.revision, Ordering::Release);
+        *self.topology_nonce.write() = snap.write_nonce.clone();
+        self.apply_topology_preserve_higher_terms(snap, false);
+    }
     async fn apply_loaded_topology(self: &Arc<Self>, topo: PersistedRouterTopology) {
         self.topology_revision.store(topo.revision, Ordering::Release);
         *self.topology_nonce.write() = topo.write_nonce;
@@ -183,6 +189,67 @@ impl RouterDirectory {
             self.probe_cell(&pool).await; }
         self.tenant_cell_ids.retain(|slug, _| topo.tenant_bindings.contains_key(slug));
         for (slug, cid) in topo.tenant_bindings { if self.cells.contains_key(&cid) { self.tenant_cell_ids.insert(slug, cid); } } }
+    /// Atomically mutates topology on an isolated draft and commits to live in-memory routing ONLY after object-store CAS succeeds.
+    pub async fn cas_mutate_draft<R>(self: &Arc<Self>, mut mutate_draft: impl FnMut(&mut PersistedRouterTopology) -> R) -> DbResult<R> {
+        let Some(store) = self.topology_store.read().clone() else {
+            let mut draft = self.export_persisted_topology(self.topology_revision.load(Ordering::Acquire));
+            let out = mutate_draft(&mut draft);
+            self.apply_topology_preserve_higher_terms(&draft, false);
+            return Ok(out);
+        };
+        let _guard = self.topology_cas_lock.lock().await;
+        for _ in 0..32 {
+            let cur_rev = self.topology_revision.load(Ordering::Acquire);
+            if let Some(newer) = self.load_latest_topology_from_store(&store, cur_rev).await? && newer.revision > cur_rev {
+                self.apply_loaded_topology(newer).await;
+            }
+            let base_rev = self.topology_revision.load(Ordering::Acquire);
+            let mut next_topo = self.export_persisted_topology(base_rev + 1);
+            let parent_nonce = next_topo.write_nonce.clone();
+            let my_nonce = simpledb_common::short_id("tn", 12);
+            let out = mutate_draft(&mut next_topo);
+            let next_rev = base_rev + 1;
+            next_topo.revision = next_rev;
+            next_topo.write_nonce = Some(my_nonce.clone());
+            next_topo.prev_nonce = parent_nonce;
+            match store.put_if_not_exists(&router_topology_version_path(next_rev), enc_json(&next_topo)?).await {
+                Ok(()) => {
+                    let mut live_revs: Vec<u64> = store.list_prefix(ROUTER_TOPOLOGY_VERSION_PREFIX).await?.into_iter()
+                        .filter_map(|p| parse_router_topology_rev(&p)).collect();
+                    live_revs.sort_unstable();
+                    let max_rev = live_revs.last().copied().unwrap_or(next_rev);
+                    let has_self = live_revs.binary_search(&next_rev).is_ok();
+                    if max_rev > next_rev {
+                        let successor_is_child = if live_revs.binary_search(&(next_rev + 1)).is_ok() {
+                            store.get(&router_topology_version_path(next_rev + 1)).await?
+                                .and_then(|raw| dec_json::<PersistedRouterTopology>(&raw).ok())
+                                .is_some_and(|succ| succ.prev_nonce.as_deref() == Some(my_nonce.as_str()))
+                        } else {
+                            false
+                        };
+                        if !successor_is_child {
+                            if has_self { let _ = store.delete(&router_topology_version_path(next_rev)).await; }
+                            continue;
+                        }
+                    }
+                    self.apply_topology_preserve_higher_terms(&next_topo, false);
+                    self.topology_revision.store(next_rev, Ordering::Release);
+                    *self.topology_nonce.write() = Some(my_nonce);
+                    if next_rev > ROUTER_TOPOLOGY_KEEP_VERSIONS {
+                        for r in live_revs {
+                            if r + ROUTER_TOPOLOGY_KEEP_VERSIONS <= next_rev {
+                                let _ = store.delete(&router_topology_version_path(r)).await;
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                Err(ConditionalPutError::AlreadyExists) => continue,
+                Err(ConditionalPutError::Other(e)) => return Err(e),
+            }
+        }
+        Err(DbError::ServerBusy("router topology CAS contention exceeded retry budget".into()))
+    }
     pub async fn cas_mutate_topology<R>(self: &Arc<Self>, mut mutate: impl FnMut(&Arc<Self>) -> R) -> DbResult<R> {
         let Some(store) = self.topology_store.read().clone() else { return Ok(mutate(self)); };
         let _guard = self.topology_cas_lock.lock().await; for _ in 0..32 { let cur_rev = self.topology_revision.load(Ordering::Acquire);
@@ -204,7 +271,7 @@ impl RouterDirectory {
                 live_revs.sort_unstable();
                 let max_rev = live_revs.last().copied().unwrap_or(next_rev);
                 let has_self = live_revs.binary_search(&next_rev).is_ok();
-                if has_self && max_rev > next_rev {
+                if max_rev > next_rev {
                     let successor_is_child = if live_revs.binary_search(&(next_rev + 1)).is_ok() {
                         store.get(&router_topology_version_path(next_rev + 1)).await?
                             .and_then(|raw| dec_json::<PersistedRouterTopology>(&raw).ok())
@@ -213,7 +280,7 @@ impl RouterDirectory {
                         false
                     };
                     if !successor_is_child {
-                        let _ = store.delete(&router_topology_version_path(next_rev)).await;
+                        if has_self { let _ = store.delete(&router_topology_version_path(next_rev)).await; }
                         self.restore_topology_snapshot(&prev_snap);
                         continue;
                     }

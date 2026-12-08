@@ -1,7 +1,7 @@
-use std::cmp::Ordering; use std::collections::{HashMap, VecDeque}; use rust_decimal::Decimal; use rust_decimal::prelude::ToPrimitive;
+use std::cmp::Ordering; use std::collections::{HashMap, HashSet, VecDeque}; use rust_decimal::Decimal; use rust_decimal::prelude::ToPrimitive;
 use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, Row}; use sqlparser::ast::{
-    BinaryOperator, Expr, Function, Ident, OrderByExpr, OrderBySort, SelectItem, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, }; use crate::expr::{
-    ColumnBinding, RowScope, cmp_datum_collation, eval_arithmetic, eval_expr, expr_any_no_subquery,
+    BinaryOperator, DuplicateTreatment, Expr, Function, FunctionArguments, Ident, OrderByExpr, OrderBySort, SelectItem, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType, }; use crate::expr::{
+    ColumnBinding, RowScope, cmp_datum_collation, eval_arithmetic, eval_expr, eval_predicate, expr_any_no_subquery,
     expr_collation, expr_visit_no_subquery_mut, fn_arg_exprs, normalize_datum_for_collation, object_name_last, try_resolve_col, };
 pub fn projection_has_window(items: &[SelectItem]) -> bool {
     items.iter().any(|it| matches!(it, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } | SelectItem::ExprWithAliases { expr: e, .. } if expr_has_window(e)))
@@ -73,6 +73,13 @@ impl TwoStackSum { fn new() -> Self { Self { front: Vec::new(), back: Vec::new()
     fn sum(&self) -> f64 { self.front.last().map_or(0.0, |&(_, s)| s) + self.back.last().map_or(0.0, |&(_, s)| s) } }
 fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &crate::qos::QueryQos) -> DbResult<(Vec<Datum>, Collation)> { let n = rows.len();
     let (fname, arg_exprs) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
+    let is_distinct = matches!(&func.args, FunctionArguments::List(l) if matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct)));
+    if is_distinct && !matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+        return Err(DbError::Unsupported(format!("DISTINCT is not supported for window function '{fname}'")));
+    }
+    if func.filter.is_some() && !matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
+        return Err(DbError::Unsupported(format!("FILTER is not supported for window function '{fname}'")));
+    }
     let arg0_col = arg_exprs.first().map_or(Collation::Utf8mb4Bin, |e| expr_collation(e, scope));
     let out_col = if matches!(fname.as_str(), "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD") { arg0_col } else { Collation::Utf8mb4Bin };
     let mut out = vec![Datum::Null; n]; if n == 0 { return Ok((out, out_col)); }
@@ -90,7 +97,7 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
     let need_ok = matches!(frame.start, ResolvedBound::RangeOffset { .. }) || matches!(frame.end, ResolvedBound::RangeOffset { .. });
     let single_ord_fast = (spec.order_by.len() == 1).then(|| try_resolve_col(&spec.order_by[0].expr, scope)).flatten();
     let arg0_fast = arg_exprs.first().filter(|e| !matches!(e, Expr::Wildcard(_))).and_then(|e| try_resolve_col(e, scope));
-    if spec.partition_by.is_empty() && frame.units == FrameUnits::Rows && matches!(fname.as_str(), "MIN" | "MAX") && let Some(aci) = arg0_fast
+    if func.filter.is_none() && spec.partition_by.is_empty() && frame.units == FrameUnits::Rows && matches!(fname.as_str(), "MIN" | "MAX") && let Some(aci) = arg0_fast
     && (spec.order_by.is_empty() || single_ord_fast.is_some_and(|oci| rows.windows(2).all(|w| cmp_one_datum(&w[0][oci], &w[1][oci], order_dirs[0].0, order_dirs[0].1, order_cols[0]) != Ordering::Greater)))
     && rows.iter().all(|r| matches!(r[aci], Datum::Int64(_) | Datum::Null)) { let rb = |b: &ResolvedBound, pos: usize| match b {
             ResolvedBound::UnboundedStart => 0, ResolvedBound::UnboundedEnd => (n as isize) - 1, ResolvedBound::CurrentRow => pos as isize,
@@ -139,10 +146,20 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
         }
         let arg0_vals: Option<Vec<Datum>> = if let Some(aci) = arg0_fast { Some(part.iter().map(|&ri| rows[ri][aci].clone()).collect()) }
         else if let Some(a0) = arg_exprs.first() && !matches!(a0, Expr::Wildcard(_)) { Some(part.iter().map(|&ri| eval_expr(a0, &rows[ri], scope)).collect::<DbResult<_>>()?) } else { None };
+        let filter_mask: Option<Vec<bool>> = match &func.filter {
+            Some(fe) => Some(part.iter().enumerate().map(|(pos, &ri)| {
+                if pos & 255 == 0 { qos.check_deadline()?; }
+                eval_predicate(fe, &rows[ri], scope)
+            }).collect::<DbResult<_>>()?),
+            None => None,
+        };
+        let is_inc = |p: usize| filter_mask.as_ref().is_none_or(|m| m[p]);
         let get_bounds = |pos: usize| resolve_frame_bounds(&frame, pos, plen, &peer_lo, &peer_hi, &group_bounds, &row_group, &order_keys, &order_dirs, &order_cols);
-        match fname.as_str() { "ROW_NUMBER" => for (pos, &ri) in part.iter().enumerate() { out[ri] = Datum::Int64((pos + 1) as i64); },
-            "RANK" => for (pos, &ri) in part.iter().enumerate() { out[ri] = Datum::Int64((peer_lo[pos] + 1) as i64); }, "DENSE_RANK" => {
-            let mut r = 1i64; for (pos, &ri) in part.iter().enumerate() { if pos > 0 && peer_lo[pos] != peer_lo[pos - 1] { r += 1; }
+        match fname.as_str() { "ROW_NUMBER" => for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } out[ri] = Datum::Int64((pos + 1) as i64); },
+            "RANK" => for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } out[ri] = Datum::Int64((peer_lo[pos] + 1) as i64); }, "DENSE_RANK" => {
+            let mut r = 1i64; for (pos, &ri) in part.iter().enumerate() {
+                if pos & 255 == 0 { qos.check_deadline()?; }
+                if pos > 0 && peer_lo[pos] != peer_lo[pos - 1] { r += 1; }
             out[ri] = Datum::Int64(r); } } "NTILE" => {
             let d = arg_exprs.first().ok_or_else(|| DbError::SemanticError("NTILE requires argument".into()))?;
             let buckets = eval_expr(d, &rows[part[0]], scope)?.as_i64().filter(|&n| n >= 1).ok_or_else(|| DbError::SemanticError("NTILE argument must be a positive integer".into()))? as usize;
@@ -150,43 +167,91 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
             for b in 0..buckets.min(plen) { for _ in 0..(base + usize::from(b < rem)) { if cur < plen { out[part[cur]] = Datum::Int64((b + 1) as i64); cur += 1; } } }
             } "LAG" | "LEAD" => {
             let vals = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires expression argument")))?;
-            for (pos, &ri) in part.iter().enumerate() { let offset = if let Some(oe) = arg_exprs.get(1) {
+            for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let offset = if let Some(oe) = arg_exprs.get(1) {
             let od = eval_expr(oe, &rows[ri], scope)?; if od.is_null() { out[ri] = Datum::Null; continue; }
             let n = od.as_i64().ok_or_else(|| DbError::SemanticError(format!("{fname} offset must be integer")))?;
             if n < 0 { return Err(DbError::SemanticError(format!("{fname} offset cannot be negative"))); } n as usize } else { 1 };
             let target = if fname == "LAG" { pos.checked_sub(offset) } else { pos.checked_add(offset).filter(|&p| p < plen) };
             out[ri] = match target { Some(tp) => vals[tp].clone(), None => match arg_exprs.get(2) { Some(e) => eval_expr(e, &rows[ri], scope)?, None => Datum::Null } };
-            } } "COUNT" => { let mut prefix_nn = Vec::with_capacity(plen + 1); prefix_nn.push(0usize);
-            if let Some(ref vs) = arg0_vals { let mut acc = 0; for v in vs { if !v.is_null() { acc += 1; } prefix_nn.push(acc); } }
-            for (pos, &ri) in part.iter().enumerate() { let (lo, hi) = get_bounds(pos)?;
-            out[ri] = Datum::Int64(if lo > hi || lo >= plen { 0 } else { let hi = hi.min(plen - 1); (if arg0_vals.is_none() { hi - lo + 1 } else { prefix_nn[hi + 1] - prefix_nn[lo] }) as i64 });
+            } } "COUNT" => {
+            if is_distinct {
+                let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SyntaxError("COUNT(DISTINCT *) is invalid".into()))?;
+                for (pos, &ri) in part.iter().enumerate() {
+                    if pos & 255 == 0 { qos.check_deadline()?; }
+                    let (lo, hi) = get_bounds(pos)?;
+                    if lo > hi || lo >= plen { out[ri] = Datum::Int64(0); continue; }
+                    let hi = hi.min(plen - 1);
+                    let mut seen = HashSet::new();
+                    for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
+                        if is_inc(p) && !v.is_null() { seen.insert(normalize_datum_for_collation(v, arg0_col)); }
+                    }
+                    out[ri] = Datum::Int64(seen.len() as i64);
+                }
+            } else {
+                let mut prefix_nn = Vec::with_capacity(plen + 1); prefix_nn.push(0usize);
+                let mut acc = 0usize;
+                for p in 0..plen {
+                    if is_inc(p) && arg0_vals.as_ref().is_none_or(|vs| !vs[p].is_null()) { acc += 1; }
+                    prefix_nn.push(acc);
+                }
+                for (pos, &ri) in part.iter().enumerate() {
+                    if pos & 255 == 0 { qos.check_deadline()?; }
+                    let (lo, hi) = get_bounds(pos)?;
+                    out[ri] = Datum::Int64(if lo > hi || lo >= plen { 0 } else { let hi = hi.min(plen - 1); (prefix_nn[hi + 1] - prefix_nn[lo]) as i64 });
+                }
             } } "SUM" | "AVG" => { let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;
-            let (mut pcnt, mut pdec, mut all_i64, mut has_dec) = (Vec::with_capacity(plen + 1), Some(Vec::with_capacity(plen + 1)), true, false);
-            pcnt.push(0u64); if let Some(ref mut pd) = pdec { pd.push(Decimal::ZERO); }
-            let (mut cnt_acc, mut d_acc) = (0u64, Decimal::ZERO); for v in vs { if !v.is_null() { cnt_acc += 1;
-            if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
-            if let Some(ref mut pd) = pdec { if let Some(dec) = v.as_decimal() && let Some(nx) = d_acc.checked_add(dec) { d_acc = nx; pd.push(d_acc); } else { pdec = None; } }
-            } else if let Some(ref mut pd) = pdec { pd.push(d_acc); } pcnt.push(cnt_acc); }
-            if let Some(pd) = pdec { for (pos, &ri) in part.iter().enumerate() { let (lo, hi) = get_bounds(pos)?;
-            if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; } let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo];
-            if cnt == 0 { out[ri] = Datum::Null; continue; } let sum = pd[hi + 1] - pd[lo]; out[ri] = if fname == "AVG" {
-            if has_dec { sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64)) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64) }
-            } else if all_i64 { sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(sum)) } else if has_dec { Datum::Decimal(sum) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0)) };
-            } } else { let fvals: Vec<f64> = vs.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
-            let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize); for (pos, &ri) in part.iter().enumerate() {
-            let (lo, hi) = get_bounds(pos)?; if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
-            let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo]; if cnt == 0 { out[ri] = Datum::Null; continue; }
-            if lo < ql || hi + 1 < qr || qr < lo { q.clear(); ql = lo; qr = lo; } while qr <= hi { q.push(fvals[qr]); qr += 1; }
-            while ql < lo { q.pop(); ql += 1; } let s = q.sum(); out[ri] = Datum::Float64(if fname == "AVG" { s / cnt as f64 } else { s });
-            } } } "FIRST_VALUE" | "LAST_VALUE" => {
+            if is_distinct {
+                for (pos, &ri) in part.iter().enumerate() {
+                    if pos & 255 == 0 { qos.check_deadline()?; }
+                    let (lo, hi) = get_bounds(pos)?;
+                    if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
+                    let hi = hi.min(plen - 1);
+                    let (mut seen, mut cnt, mut has_float, mut has_dec, mut all_i64, mut f_sum, mut d_sum) = (HashSet::new(), 0u64, false, false, true, 0.0f64, Decimal::ZERO);
+                    for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
+                        if !is_inc(p) || v.is_null() || !seen.insert(normalize_datum_for_collation(v, arg0_col)) { continue; }
+                        cnt += 1;
+                        if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
+                        if has_float { f_sum += v.as_f64().unwrap_or(0.0); }
+                        else if let Datum::Float64(f) = v { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + *f; }
+                        else if let Some(dec) = v.as_decimal() && let Some(nx) = d_sum.checked_add(dec) { d_sum = nx; }
+                        else { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + v.as_f64().unwrap_or(0.0); }
+                    }
+                    if cnt == 0 { out[ri] = Datum::Null; continue; }
+                    out[ri] = if has_float { Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum }) }
+                    else if fname == "AVG" {
+                        if has_dec { d_sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(d_sum.to_f64().unwrap_or(0.0) / cnt as f64)) }
+                        else { Datum::Float64(d_sum.to_f64().unwrap_or(0.0) / cnt as f64) }
+                    } else if all_i64 { d_sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(d_sum)) }
+                    else if has_dec { Datum::Decimal(d_sum) } else { Datum::Float64(d_sum.to_f64().unwrap_or(0.0)) };
+                }
+            } else {
+                let (mut pcnt, mut pdec, mut all_i64, mut has_dec) = (Vec::with_capacity(plen + 1), Some(Vec::with_capacity(plen + 1)), true, false);
+                pcnt.push(0u64); if let Some(ref mut pd) = pdec { pd.push(Decimal::ZERO); }
+                let (mut cnt_acc, mut d_acc) = (0u64, Decimal::ZERO); for (p, v) in vs.iter().enumerate() { if is_inc(p) && !v.is_null() { cnt_acc += 1;
+                if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
+                if let Some(ref mut pd) = pdec { if let Some(dec) = v.as_decimal() && let Some(nx) = d_acc.checked_add(dec) { d_acc = nx; pd.push(d_acc); } else { pdec = None; } }
+                } else if let Some(ref mut pd) = pdec { pd.push(d_acc); } pcnt.push(cnt_acc); }
+                if let Some(pd) = pdec { for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
+                if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; } let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo];
+                if cnt == 0 { out[ri] = Datum::Null; continue; } let sum = pd[hi + 1] - pd[lo]; out[ri] = if fname == "AVG" {
+                if has_dec { sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64)) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64) }
+                } else if all_i64 { sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(sum)) } else if has_dec { Datum::Decimal(sum) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0)) };
+                } } else { let fvals: Vec<f64> = vs.iter().enumerate().map(|(p, v)| if is_inc(p) && !v.is_null() { v.as_f64().unwrap_or(0.0) } else { 0.0 }).collect();
+                let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize); for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; }
+                let (lo, hi) = get_bounds(pos)?; if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
+                let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo]; if cnt == 0 { out[ri] = Datum::Null; continue; }
+                if lo < ql || hi + 1 < qr || qr < lo { q.clear(); ql = lo; qr = lo; } while qr <= hi { q.push(fvals[qr]); qr += 1; }
+                while ql < lo { q.pop(); ql += 1; } let s = q.sum(); out[ri] = Datum::Float64(if fname == "AVG" { s / cnt as f64 } else { s });
+                } }
+            } } "FIRST_VALUE" | "LAST_VALUE" => {
             let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;
-            for (pos, &ri) in part.iter().enumerate() { let (lo, hi) = get_bounds(pos)?;
+            for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
             out[ri] = if lo > hi || lo >= plen { Datum::Null } else if fname == "FIRST_VALUE" { vs[lo].clone() } else { vs[hi.min(plen - 1)].clone() };
             } } "MIN" | "MAX" => { let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;
             let (is_min, mut dq, mut rp, mut prev_lo) = (fname == "MIN", VecDeque::<usize>::new(), 0usize, 0usize);
-            for (pos, &ri) in part.iter().enumerate() { let (lo, hi) = get_bounds(pos)?;
+            for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
             if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; } let hi = hi.min(plen - 1);
-            if lo < prev_lo || hi + 1 < rp || rp < lo { dq.clear(); rp = lo; } prev_lo = lo; while rp <= hi { if !vs[rp].is_null() {
+            if lo < prev_lo || hi + 1 < rp || rp < lo { dq.clear(); rp = lo; } prev_lo = lo; while rp <= hi { if is_inc(rp) && !vs[rp].is_null() {
             while dq.back().is_some_and(|&b| { let ord = cmp_datum_collation(&vs[b], &vs[rp], arg0_col); if is_min { ord != Ordering::Less } else { ord != Ordering::Greater } }) { dq.pop_back(); }
             dq.push_back(rp); } rp += 1; } while dq.front().is_some_and(|&f| f < lo) { dq.pop_front(); }
             out[ri] = dq.front().map_or(Datum::Null, |&idx| vs[idx].clone()); } }

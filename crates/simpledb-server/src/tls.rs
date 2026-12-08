@@ -27,8 +27,6 @@ pub fn build_http_client(client_tls: Option<&ClientTlsConfig>, pool_max_idle: us
             } } b.build().map_err(|e| DbError::Internal(format!("build HTTP client: {e}"))) }
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) { while !*rx.borrow() { if rx.changed().await.is_err() { break; } } }
 pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, mut shutdown_rx: watch::Receiver<bool>) {
-    let Some(acceptor) = tls else {
-        let _ = axum::serve(listener, router).with_graceful_shutdown(async move { wait_shutdown(&mut shutdown_rx).await }).await; return; };
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(4096));
     loop {
         let permit = tokio::select! {
@@ -36,23 +34,49 @@ pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router,
             p = conn_sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
         };
         let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
-        let (tcp, peer) = match accepted { Ok(p) => p, Err(e) => { drop(permit); tracing::warn!("TLS listener accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; continue; } };
-        let _ = tcp.set_nodelay(true); let (acc, app, mut conn_sd) = (acceptor.clone(), router.clone(), shutdown_rx.clone()); tokio::spawn(async move {
+        let (tcp, peer) = match accepted {
+            Ok(p) => p,
+            Err(e) => {
+                drop(permit);
+                tracing::warn!("HTTP listener accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let (tls_opt, app, mut conn_sd) = (tls.clone(), router.clone(), shutdown_rx.clone());
+        tokio::spawn(async move {
             let _permit = permit;
-            match tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await {
-                Ok(Ok(tls_stream)) => {
-                    let mut builder = HyperAutoBuilder::new(TokioExecutor::new());
-                    builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
-                    let conn = builder.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app));
+            let mut builder = HyperAutoBuilder::new(TokioExecutor::new());
+            builder.http1().timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(15));
+            match tls_opt {
+                Some(acc) => match tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)).await {
+                    Ok(Ok(tls_stream)) => {
+                        let conn = builder.serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(app));
+                        let mut conn = std::pin::pin!(conn);
+                        tokio::select! {
+                            res = conn.as_mut() => if let Err(e) = res { tracing::debug!("TLS connection error from {peer}: {e}"); },
+                            _ = wait_shutdown(&mut conn_sd) => {
+                                conn.as_mut().graceful_shutdown();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => tracing::debug!("TLS handshake rejected from {peer}: {e}"),
+                    Err(_) => tracing::debug!("TLS handshake timed out from {peer}"),
+                },
+                None => {
+                    let conn = builder.serve_connection(TokioIo::new(tcp), TowerToHyperService::new(app));
                     let mut conn = std::pin::pin!(conn);
                     tokio::select! {
-                        res = conn.as_mut() => if let Err(e) = res { tracing::debug!("TLS connection error from {peer}: {e}"); },
+                        res = conn.as_mut() => if let Err(e) = res { tracing::debug!("HTTP connection error from {peer}: {e}"); },
                         _ = wait_shutdown(&mut conn_sd) => {
                             conn.as_mut().graceful_shutdown();
                             let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
                         }
                     }
                 }
-                Ok(Err(e)) => tracing::debug!("TLS handshake rejected from {peer}: {e}"),
-                Err(_) => tracing::debug!("TLS handshake timed out from {peer}"),
-            } }); } }
+            }
+        });
+    }
+}

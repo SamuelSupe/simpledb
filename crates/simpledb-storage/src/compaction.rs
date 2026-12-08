@@ -162,17 +162,52 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             m.l0_ssts.retain(|s| !retired_ids.contains(&s.id)); if m.levels.is_empty() { m.levels.push(Vec::new()); }
             m.levels[0] = final_l1; m.min_retained_gc_ts = m.min_retained_gc_ts.max(eff_retained_ts); m.retired_objects.extend(newly_retired); true
             }).await?; if updated.is_none() { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); }
-        latest_manifest = updated; } let sweep_deeper = (force_l1_gc || has_gcable_drop) && deeper_nonempty;
+        latest_manifest = updated; }
+    let sweep_deeper = force_l1_gc && deeper_nonempty;
     for (src_idx, &budget) in LEVEL_BUDGET_BYTES.iter().enumerate() {
         while let Some(u) = compact_level_if_over_budget_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, src_idx, if sweep_deeper { 0 } else { budget }, limiter, cancel).await? {
             latest_manifest = Some(u); } }
+    if !force_l1_gc && has_gcable_drop {
+        // Rewrite ONLY SSTs that actually contain dropped-tenant data in-place per level (avoiding whole-DB cascade across active tenants).
+        let cur_m = manifest_coord.current().await;
+        let (cur_drop_gc_ts, cur_gc_watermark, cur_eff_retained_ts, _) = gc_watermarks(&cur_m, safe_gc_ts);
+        for lvl_idx in 0..cur_m.levels.len() {
+            let lvl = cur_m.levels[lvl_idx].clone();
+            let dirty_indices: Vec<usize> = lvl.iter().enumerate()
+                .filter(|(_, s)| sst_has_dropped_tenant(s, &cur_m.dropped_tenants, cur_drop_gc_ts, false))
+                .map(|(i, _)| i)
+                .collect();
+            if dirty_indices.is_empty() { continue; }
+            let lvl_num = (lvl_idx + 1) as u8;
+            let dir = if lvl_idx == 0 { "compacted".to_string() } else { format!("l{lvl_num}") };
+            let mut next_lvl = Vec::with_capacity(lvl.len());
+            let mut new_paths = Vec::new();
+            let mut retired = Vec::new();
+            let dirty_set: BTreeSet<usize> = dirty_indices.into_iter().collect();
+            for (idx, sst) in lvl.iter().enumerate() {
+                if !dirty_set.contains(&idx) { next_lvl.push(sst.clone()); continue; }
+                let is_bot = !level_has_overlap(cur_m.levels.get(lvl_idx + 1..).unwrap_or(&[]), &sst.min_user_key, &sst.max_user_key);
+                let src = vec![CompSource::Single(Box::new(SstReader::open(store.clone(), cache.clone(), sst, cfg.sst_small_whole_read_bytes).await?.into_cursor_all()))];
+                let rewritten = stream_merge_into_ssts(store, lvl_num, &dir, src, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, is_bot, cfg, limiter, cancel).await?;
+                new_paths.extend(rewritten.iter().map(|s| s.path.clone()));
+                next_lvl.extend(rewritten);
+                retired.extend(retire_list(std::iter::once(sst)));
+            }
+            let orig_ids: Vec<String> = lvl.iter().map(|s| s.id.clone()).collect();
+            match manifest_coord.try_update(|m| {
+                if lvl_idx >= m.levels.len() || !same_ids(&m.levels[lvl_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
+                m.levels[lvl_idx] = next_lvl; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(retired); true
+            }).await? { Some(u) => latest_manifest = Some(u), None => for p in new_paths { let _ = store.delete(&p).await; }, }
+        }
+    }
     if sweep_deeper { let cur_m = manifest_coord.current().await; if let Some(bot_idx) = cur_m.levels.len().checked_sub(1) {
             let (cur_drop_gc_ts, cur_gc_watermark, cur_eff_retained_ts, _) = gc_watermarks(&cur_m, safe_gc_ts);
             let bot = cur_m.levels[bot_idx].clone();
             let bot_has_dropped = bot.iter().any(|s| sst_has_dropped_tenant(s, &cur_m.dropped_tenants, cur_drop_gc_ts, force_l1_gc));
             if !bot.is_empty() && (force_l1_gc || bot_has_dropped) {
-            let mut srcs = Vec::with_capacity(bot.len());
-            push_sst_sources(&mut srcs, store, cache, cfg.sst_small_whole_read_bytes, &bot, false).await?;
+            let bot_disjoint = bot.windows(2).all(|w| w[0].max_user_key < w[1].min_user_key);
+            let mut srcs = Vec::with_capacity(if bot_disjoint { 1 } else { bot.len() });
+            push_sst_sources(&mut srcs, store, cache, cfg.sst_small_whole_read_bytes, &bot, bot_disjoint).await?;
             let lvl_num = (bot_idx + 1) as u8;
             let rewritten = stream_merge_into_ssts(store, lvl_num, &format!("l{lvl_num}"), srcs, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, true, cfg, limiter, cancel).await?;
             let (new_paths, orig_ids, ret): (Vec<String>, Vec<String>, _) = (rewritten.iter().map(|s| s.path.clone()).collect(), bot.iter().map(|s| s.id.clone()).collect(), retire_list(bot.iter()));
@@ -240,7 +275,8 @@ pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordina
             let canon: HashSet<String> = cw.into_iter().map(|r| r.object_path).collect();
             for (p, mtime) in entries { if is_old(mtime) && parse_epoch_wal_path(&p).is_some_and(|(ep, seq)| ep < cur_epoch && seq > min_indexed_wal) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
             }
-        if let (Ok(cm), Ok(entries)) = (backend.list_manifest_refs().await, store.list_prefix_with_meta("manifest/").await) {
+        if let (Ok(cm), Ok(entries)) = (backend.list_manifest_refs().await, store.list_prefix_with_meta("manifest/").await) && !cm.is_empty() {
+            let eff_min_mid = cm.first().map_or(u64::MAX, |r| r.manifest_id.saturating_sub(1)).max(min_indexed_mid);
             let canon: HashSet<String> = cm.into_iter().map(|r| r.object_path).collect();
-            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_manifest_path(&p).is_some_and(|(ep, id)| ep < cur_epoch && id > min_indexed_mid) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
+            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_manifest_path(&p).is_some_and(|(ep, id)| ep < cur_epoch && id > eff_min_mid) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
             } } Ok(deleted) }
