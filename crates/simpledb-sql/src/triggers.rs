@@ -2,17 +2,39 @@ use std::ops::ControlFlow; use std::sync::{Arc, OnceLock}; use dashmap::DashMap;
 use simpledb_catalog::{TableSchema, TriggerEvent, TriggerTiming}; use simpledb_common::{Datum, DbError, DbResult, Row};
 use simpledb_txn::Transaction; use sqlparser::ast::{Expr, ObjectName, Set, Statement, visit_expressions_mut};
 use crate::executor::{ExecCtx, execute_statement};
-use crate::expr::{ColumnBinding, RowScope, datum_to_ast_expr, eval_expr, object_name_last}; use crate::parser::parse_mysql_sql;
+use crate::expr::{ColumnBinding, RowScope, datum_to_ast_expr, eval_expr, object_name_last, wrap_column_collation}; use crate::parser::parse_mysql_sql;
 pub const MAX_TRIGGER_DEPTH: usize = 16; static TRIGGER_BODY_CACHE: OnceLock<DashMap<String, Arc<Vec<Statement>>>> = OnceLock::new();
 fn parse_trigger_body_cached(body_sql: &str) -> DbResult<Arc<Vec<Statement>>> { let cache = TRIGGER_BODY_CACHE.get_or_init(DashMap::new);
     if let Some(hit) = cache.get(body_sql) { return Ok(hit.value().clone()); } let parsed = Arc::new(parse_mysql_sql(body_sql)?.statements);
     if cache.len() < 4_096 { cache.insert(body_sql.to_string(), parsed.clone()); } Ok(parsed) }
+pub fn validate_trigger_statements(stmts: &[Statement], timing: TriggerTiming, event: TriggerEvent) -> DbResult<()> {
+    if stmts.is_empty() {
+        return Err(DbError::SyntaxError("CREATE TRIGGER missing body statement(s)".into()));
+    }
+    for stmt in stmts {
+        match stmt {
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Query(_) => {}
+            Statement::Set(_) if timing == TriggerTiming::Before && event != TriggerEvent::Delete => {}
+            Statement::Set(_) => {
+                return Err(DbError::SemanticError("SET NEW.col is only allowed in BEFORE INSERT/UPDATE triggers".into()));
+            }
+            other => {
+                return Err(DbError::Unsupported(format!(
+                    "statement not allowed inside trigger body: {other}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 pub async fn fire_triggers(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, timing: TriggerTiming, event: TriggerEvent, old_row: Option<&Row>, mut new_row: Option<&mut Row>) -> DbResult<()> {
     if !schema.has_triggers { return Ok(()); }
     if ctx.trigger_depth >= MAX_TRIGGER_DEPTH { return Err(DbError::SemanticError(format!("trigger recursion depth limit ({MAX_TRIGGER_DEPTH}) exceeded on '{}'", schema.name))); }
-    for trig in ctx.catalog.list_triggers_for_table_arc(ctx.tenant.tenant_id, ctx.database, &schema.name, Some(tx)).await?.iter() {
+    for trig in ctx.catalog.list_triggers_for_dml(ctx.tenant.tenant_id, ctx.database, &schema.name, tx).await?.iter() {
         if trig.timing != timing || trig.event != event { continue; }
-        for mut stmt in parse_trigger_body_cached(&trig.body_sql)?.iter().cloned() {
+        let stmts = parse_trigger_body_cached(&trig.body_sql)?;
+        validate_trigger_statements(&stmts, timing, event)?;
+        for mut stmt in stmts.iter().cloned() {
             if timing == TriggerTiming::Before && let Statement::Set(ref set_stmt) = stmt && let Some(nr) = new_row.as_deref_mut() {
             apply_before_trigger_set(schema, set_stmt, old_row, nr)?; continue; }
             substitute_new_old_refs(&mut stmt, schema, old_row, new_row.as_deref())?;
@@ -38,5 +60,7 @@ fn substitute_new_old_refs(stmt: &mut Statement, schema: &TableSchema, old_row: 
             if let Some((opt_r, tag, bad)) = p.eq_ignore_ascii_case("NEW").then_some((new_row, "NEW", "DELETE")).or_else(|| p.eq_ignore_ascii_case("OLD").then_some((old_row, "OLD", "INSERT"))) {
             let Some(r) = opt_r else { return ControlFlow::Break(DbError::SemanticError(format!("{tag} row is not available in {bad} trigger"))); };
             let Some(ci) = schema.column_index(col) else { return ControlFlow::Break(DbError::ColumnNotFound(format!("{tag}.{col}"))); };
-            *e = datum_to_ast_expr(r.get(ci).unwrap_or(&Datum::Null)); } } ControlFlow::Continue(())
+            let val = r.get(ci).unwrap_or(&Datum::Null);
+            let lit = datum_to_ast_expr(val);
+            *e = if matches!(val, Datum::String(_)) { wrap_column_collation(lit, schema.columns[ci].collation) } else { lit }; } } ControlFlow::Continue(())
         }) { ControlFlow::Break(err) => Err(err), ControlFlow::Continue(()) => Ok(()) } }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.5.0",
+    "version": "1.6.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -14,7 +14,7 @@
       "AdminToken": { "type": "http", "scheme": "bearer", "description": "Cluster / Router administrator token or OIDC JWT with configured admin_role" }
     },
     "parameters": {
-      "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
+      "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default", "pattern": "^[a-z0-9_-]{1,64}$" } },
       "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
       "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },

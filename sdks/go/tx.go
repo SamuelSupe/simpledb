@@ -121,6 +121,10 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 			}
 			select {
 			case <-ctx.Done():
+				if priorTransportErr != nil {
+					t.closed = true
+					return 0, priorTransportErr
+				}
 				return 0, ctx.Err()
 			case <-time.After(backoff):
 			}
@@ -200,19 +204,30 @@ func (c *Client) WithTransaction(ctx context.Context, opts *TxOptions, fn func(t
 			return 0, err
 		}
 		lsn, commitPhase, err := func() (uint64, bool, error) {
+			cleanupRollback := func() {
+				rbCtx := ctx
+				var cancel context.CancelFunc
+				if rbCtx == nil || rbCtx.Err() != nil {
+					rbCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+				}
+				_ = tx.Rollback(rbCtx)
+			}
 			defer func() {
 				if r := recover(); r != nil {
-					_ = tx.Rollback(context.Background())
+					rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = tx.Rollback(rbCtx)
 					panic(r)
 				}
 			}()
 			if err := fn(tx); err != nil {
-				_ = tx.Rollback(ctx)
+				cleanupRollback()
 				return 0, false, err
 			}
 			lsn, err := tx.Commit(ctx)
 			if err != nil && !tx.closed {
-				_ = tx.Rollback(ctx)
+				cleanupRollback()
 			}
 			return lsn, true, err
 		}()

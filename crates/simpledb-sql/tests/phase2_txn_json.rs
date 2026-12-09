@@ -278,15 +278,21 @@ async fn test_rc_atomic_statement_snapshot_strict_lock_rollback_and_streaming_sp
     sql.execute(&tc, opts(None), "UPDATE ss_t SET v = 111 WHERE id = 1", &[]).await.unwrap();
     txn_mgr.rollback(tc.tenant_id, tok_ss.tx_id).await.unwrap();
 
-    // 2b. Pre-existing lock acquired by an earlier statement MUST still be preserved when a later statement aborts
+    // 2b. Pre-existing locks acquired by an earlier statement MUST still be preserved when a later statement aborts
     let (tok_keep, _) = txn_mgr.begin(&tc, IsolationLevel::StrictSnapshot, false).unwrap();
     sql.execute(&tc, opts(Some(tok_keep.tx_id)), "SELECT v FROM ss_t WHERE id = 1 FOR UPDATE", &[]).await.unwrap();
+    let locks_before = {
+        let arc = txn_mgr.get_tx(tc.tenant_id, tok_keep.tx_id).await.unwrap();
+        let held = arc.lock().await.held_locks.clone();
+        assert_eq!(held.len(), 2, "FOR UPDATE must hold both table Shared schema lock and row 1 Exclusive lock");
+        held
+    };
     sql.execute(&tc, opts(None), "UPDATE ss_t SET v = 23 WHERE id = 2", &[]).await.unwrap();
     let err_keep = sql.execute(&tc, opts(Some(tok_keep.tx_id)), "UPDATE ss_t SET v = 88 WHERE id IN (1, 2)", &[]).await.unwrap_err();
     assert!(matches!(err_keep, DbError::WriteConflict(_)));
     {
         let arc = txn_mgr.get_tx(tc.tenant_id, tok_keep.tx_id).await.unwrap();
-        assert_eq!(arc.lock().await.held_locks.len(), 1, "pre-existing FOR UPDATE lock on row 1 must be preserved");
+        assert_eq!(arc.lock().await.held_locks, locks_before, "pre-existing FOR UPDATE locks on schema & row 1 must be preserved");
     }
     txn_mgr.rollback(tc.tenant_id, tok_keep.tx_id).await.unwrap();
 

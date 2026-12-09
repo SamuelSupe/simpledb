@@ -33,9 +33,11 @@ pub struct NodeRuntime { pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primar
     pub cell_id: String, pub runtime: Arc<RwLock<Arc<NodeRuntime>>>, pub storage_cfg: StorageConfig, pub client_tls: Option<ClientTlsConfig>,
     pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>, pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>, pub diagnostics: Arc<DiagnosticsStore>,
     pub otel: OtelTracer, pub ha_term: Arc<AtomicU64>, pub ha_demoted: Arc<AtomicBool>, pub migrations: Arc<MigrationRegistry>,
-    pub active_migrations: Arc<dashmap::DashSet<String>>, pub idem_locks: Arc<IdemLockMap>, pub shutdown_rx: watch::Receiver<bool>,
+    pub active_migrations: Arc<dashmap::DashSet<String>>, pub idem_locks: Arc<IdemLockMap>,
+    pub import_locks: Arc<DashMap<String, Arc<AsyncMutex<()>>>>, pub import_jobs: Arc<DashMap<String, String>>,
+    pub shutdown_rx: watch::Receiver<bool>,
     pub lease_shutdown_rx: watch::Receiver<bool>, pub ha_lease_handle: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
-    pub ha_lifecycle_lock: Arc<AsyncMutex<()>>, }
+    pub ha_lifecycle_lock: Arc<AsyncMutex<()>>, pub last_replica_auth_sync_ms: Arc<AtomicU64>, }
 impl AppState { pub fn current_runtime(&self) -> Arc<NodeRuntime> { self.runtime.read().clone() }
     pub fn role(&self) -> NodeRole { self.runtime.read().role } pub fn sql(&self) -> Arc<SqlEngine> { self.runtime.read().sql.clone() }
     pub fn primary_storage(&self) -> Option<Arc<PrimaryStorage>> { self.runtime.read().primary_storage.clone() }
@@ -89,8 +91,13 @@ impl FromRequestParts<AppState> for AdminRt { type Rejection = ApiError;
             return Err(ApiError(DbError::Unauthorized("admin endpoints disabled: admin_token or OIDC admin JWT required".into())));
         }
         Ok(Self(rt)) } }
-struct IdemLockGuard { map: Arc<IdemLockMap>, key: (TenantId, String), _guard: OwnedMutexGuard<()> }
-impl Drop for IdemLockGuard { fn drop(&mut self) { self.map.remove_if(&self.key, |_, a| Arc::strong_count(a) <= 2); } }
+struct IdemLockGuard { map: Arc<IdemLockMap>, key: (TenantId, String), guard: Option<OwnedMutexGuard<()>> }
+impl Drop for IdemLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.map.remove_if(&self.key, |_, a| Arc::strong_count(a) <= 1);
+    }
+}
 #[derive(Serialize, Deserialize)] struct IdemEnvelope { h: String, b: serde_json::Value }
 fn hash_req<T: Serialize>(v: &T) -> String { hex::encode(Sha256::digest(serde_json::to_vec(v).unwrap_or_default())) }
 fn wrap_idem(h: &str, b: &serde_json::Value) -> Bytes { Bytes::from(serde_json::to_vec(&IdemEnvelope { h: h.into(), b: b.clone() }).unwrap_or_default()) }
@@ -108,19 +115,32 @@ impl TenantReq {
         let vis_before = rt.sql.storage().visible_lsn();
         let mut tenant = match authenticate_tenant(state, &rt, headers).await {
             Ok(t) => t,
-            Err(e) if rt.role == NodeRole::Replica && min_wait_lsn.is_some() && matches!(e.0, DbError::TenantNotFound(_) | DbError::Unauthorized(_)) => {
-                let req_lsn = min_wait_lsn.unwrap();
-                if req_lsn > vis_before && req_lsn.saturating_sub(vis_before) <= 100_000 && let Ok(_p) = UNAUTH_LSN_WAIT_SEM.try_acquire() {
-                    let cap_ms = state.storage_cfg.replica_lsn_wait_timeout_ms.min(1_000);
-                    let _ = rt.sql.storage().wait_for_lsn(req_lsn, Duration::from_millis(cap_ms)).await;
-                    authenticate_tenant(state, &rt, headers).await?
+            Err(e) if rt.role == NodeRole::Replica && matches!(e.0, DbError::TenantNotFound(_) | DbError::Unauthorized(_) | DbError::TenantSuspended(_)) => {
+                if let Some(req_lsn) = min_wait_lsn {
+                    if !matches!(e.0, DbError::TenantSuspended(_)) && req_lsn > vis_before && req_lsn.saturating_sub(vis_before) <= 100_000 && let Ok(_p) = UNAUTH_LSN_WAIT_SEM.try_acquire() {
+                        let cap_ms = state.storage_cfg.replica_lsn_wait_timeout_ms.min(1_000);
+                        let _ = rt.sql.storage().wait_for_lsn(req_lsn, Duration::from_millis(cap_ms)).await;
+                        authenticate_tenant(state, &rt, headers).await?
+                    } else {
+                        return Err(e);
+                    }
                 } else {
-                    return Err(e);
+                    let now_ms = simpledb_common::now_unix_ms();
+                    let prev_ms = state.last_replica_auth_sync_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_ms) >= 100
+                        && state.last_replica_auth_sync_ms.compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                        && let Ok(_p) = UNAUTH_LSN_WAIT_SEM.try_acquire()
+                    {
+                        let _ = rt.sql.storage().wait_for_lsn(vis_before.saturating_add(1), Duration::ZERO).await;
+                        authenticate_tenant(state, &rt, headers).await?
+                    } else {
+                        return Err(e);
+                    }
                 }
             }
             Err(e) => return Err(e),
         };
-        if rt.role == NodeRole::Replica && let Some(req_lsn) = min_wait_lsn && req_lsn > rt.sql.storage().visible_lsn() {
+        if let Some(req_lsn) = min_wait_lsn && req_lsn > rt.sql.storage().visible_lsn() {
             rt.sql.storage().wait_for_lsn(req_lsn, Duration::from_millis(state.storage_cfg.replica_lsn_wait_timeout_ms)).await?;
             // Re-authenticate at the newer LSN so a key revoked before `req_lsn` cannot read post-revocation data.
             tenant = authenticate_tenant(state, &rt, headers).await?;
@@ -152,12 +172,13 @@ impl TenantReq {
         hash_req(&(&self.tenant.role, &self.tenant.rbac_roles, &self.tenant.grants))
     }
     async fn check_idem(&self, state: &AppState, headers: &HeaderMap, scope: &str, req_hash: &str) -> Result<Result<Option<(String, IdemLockGuard)>, Response>, ApiError> {
-        let Some(raw) = header_str(headers, HDR_IDEMPOTENCY_KEY) else { return Ok(Ok(None)); };
-        let ik = format!("{scope}:{}:{raw}", self.tenant.principal);
+        let Some(raw) = header_str(headers, HDR_IDEMPOTENCY_KEY).filter(|s| !s.is_empty()) else { return Ok(Ok(None)); };
+        let ik = format!("{scope}:{}:{raw}", hash_req(&self.tenant.principal));
         let eff_hash = format!("{req_hash}:{}", self.authz_fingerprint());
         let key = (self.tenant.tenant_id, ik.clone());
-        let mu = state.idem_locks.entry(key.clone()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).value().clone();
-        let guard = IdemLockGuard { map: state.idem_locks.clone(), key, _guard: mu.lock_owned().await };
+        let mut guard = IdemLockGuard { map: state.idem_locks.clone(), key: key.clone(), guard: None };
+        let mu = state.idem_locks.entry(key).or_insert_with(|| Arc::new(AsyncMutex::new(()))).value().clone();
+        guard.guard = Some(mu.lock_owned().await);
         if let Some((cached, lsn)) = self.rt.sql.txn_manager().lookup_idempotency_with_lsn(self.tenant.tenant_id, &ik).await? {
             let body = if let Ok(mut env) = serde_json::from_slice::<IdemEnvelope>(&cached) {
             if env.h != eff_hash { return Err(ApiError(DbError::SemanticError("Idempotency-Key reused with different request payload or privileges".into()))); }
@@ -242,7 +263,8 @@ shutdown_tx: watch::Sender<bool>, shutdown_rx: watch::Receiver<bool>, ) -> DbRes
         quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(opts.diagnostics, audit), otel,
         ha_term: Arc::new(AtomicU64::new(preclaimed_ha.as_ref().map_or(0, |(l, _)| l.record.term))), ha_demoted: Arc::new(AtomicBool::new(false)),
         migrations: Arc::new(DashMap::new()), active_migrations: Arc::new(dashmap::DashSet::new()), idem_locks: Arc::new(DashMap::new()),
-        shutdown_rx: shutdown_rx.clone(), lease_shutdown_rx: lease_shutdown_rx.clone(), ha_lease_handle: Arc::new(AsyncMutex::new(None)), ha_lifecycle_lock: Arc::new(AsyncMutex::new(())), };
+        import_locks: Arc::new(DashMap::new()), import_jobs: Arc::new(DashMap::new()),
+        shutdown_rx: shutdown_rx.clone(), lease_shutdown_rx: lease_shutdown_rx.clone(), ha_lease_handle: Arc::new(AsyncMutex::new(None)), ha_lifecycle_lock: Arc::new(AsyncMutex::new(())), last_replica_auth_sync_ms: Arc::new(AtomicU64::new(0)), };
     let addr = listener.local_addr().map_err(|e| DbError::Internal(format!("local_addr: {e}")))?;
     let bound_url = format!("{}://{addr}", if tls_enabled { "https" } else { "http" }); if let Some(ha) = opts.ha && ha.enabled {
         let adv = ha.advertise_url.clone().unwrap_or(bound_url); if role == NodeRole::Primary {
@@ -272,7 +294,7 @@ pub async fn start_primary_node_with_options(listen: SocketAddr, cell_id: impl I
         let mut lease = claimed.ok_or_else(|| DbError::ServerBusy("HA primary failed to acquire initial lease term — another leader is active".into()))?;
         let primary = match PrimaryStorage::open_with_lease_context(storage_cfg.clone(), lease.record.term, lease.backend_lease_id).await {
             Ok(p) => p, Err(e) => { let _ = coord.revoke_lease(&lease).await; return Err(e); } };
-        lease.record.writer_epoch = primary.writer_epoch(); if !matches!(coord.publish_lease(&lease).await, Ok(true)) {
+        lease.record.writer_epoch = primary.writer_epoch(); if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
             let _ = coord.revoke_lease(&lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await;
             return Err(DbError::ServerBusy(format!("HA primary term {} preempted before publish", lease.record.term))); }
         (primary, Some((lease, coord))) } else { (PrimaryStorage::open(storage_cfg.clone()).await?, None) };
@@ -368,21 +390,26 @@ fn make_query_idem_fmt(scoped_ik: Option<String>, role: NodeRole, req_hash: Opti
 fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantSummary {
     TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id))
 }
+const MAX_BATCH_STATEMENTS: usize = 4096;
 async fn handle_query(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
     let wait_lsn = resolve_wait_lsn(&headers, req.min_lsn, req.as_of_lsn);
     let (mut tr, stmt_kind) = begin_sql_req(&state, &headers, &req.sql, wait_lsn).await?;
     let is_write = matches!(stmt_kind, StatementKind::Write | StatementKind::Ddl);
-    let resolved_db = extract_database(&headers, req.database.as_deref());
-    let req_hash = (is_write && header_str(&headers, HDR_IDEMPOTENCY_KEY).is_some()).then(|| hash_req(&(&req.sql, &req.params, &resolved_db)));
-    let idem_eff_hash = req_hash.as_deref().map(|h| format!("{h}:{}", tr.authz_fingerprint()));
-    let (scoped_ik, _ig) = if is_write { match tr.check_idem(&state, &headers, "query", req_hash.as_deref().unwrap_or("")).await? {
-            Ok(Some((ik, g))) => (Some(ik), Some(g)), Ok(None) => (None, None), Err(replay) => return Ok(replay), } } else { (None, None) };
-    let opts = parse_query_opts(&state, &tr.rt, &headers, &req, scoped_ik.clone(), !tr.is_write)?;
+    let mut opts = parse_query_opts(&state, &tr.rt, &headers, &req, None, !tr.is_write)?;
     let (db, async_ddl) = (opts.database.clone(), header_str(&headers, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1"));
-    let exec_res = if stmt_kind == StatementKind::Ddl && opts.tx_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
+    let has_idem = header_str(&headers, HDR_IDEMPOTENCY_KEY).is_some_and(|s| !s.is_empty());
+    let req_hash = (is_write && opts.tx_id.is_none() && has_idem).then(|| hash_req(&(&req.sql, &req.params, &db, async_ddl)));
+    let idem_eff_hash = req_hash.as_deref().map(|h| format!("{h}:{}", tr.authz_fingerprint()));
+    let (scoped_ik, _ig) = if is_write && opts.tx_id.is_none() {
+        match tr.check_idem(&state, &headers, "query", req_hash.as_deref().unwrap_or("")).await? {
+            Ok(Some((ik, g))) => (Some(ik), Some(g)), Ok(None) => (None, None), Err(replay) => return Ok(replay),
+        }
+    } else { (None, None) };
+    opts.idempotency_key = scoped_ik.clone();
+    let exec_res = if stmt_kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
         drop(tr._wgate.take());
-        let preview = serde_json::to_value(QueryResponse::from_output(simpledb_sql::ExecutionOutput::empty_ok(0), tr.rt.role, 0.0)).unwrap_or_default();
-        tr.rt.sql.execute_create_index_online_with_idem(&tr.tenant, &db, &req.sql, async_ddl, scoped_ik.map(|k| (k, wrap_idem(idem_eff_hash.as_deref().unwrap_or(""), &preview)))).await
+        let idem_fmt = make_query_idem_fmt(scoped_ik, tr.rt.role, idem_eff_hash);
+        tr.rt.sql.execute_create_index_online_with_idem(&tr.tenant, &db, &req.sql, async_ddl, idem_fmt).await
         } else if is_write && opts.tx_id.is_none() && scoped_ik.is_some() {
         let idem_fmt = make_query_idem_fmt(scoped_ik, tr.rt.role, idem_eff_hash);
         tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, idem_fmt).await
@@ -393,6 +420,9 @@ async fn handle_query(State(state): State<AppState>, headers: HeaderMap, Json(re
     Ok(tr.finish_ok(&state, ("simpledb.query", "/v1/query"), (&db, &req.sql), (rows, lsn), Json(QueryResponse::from_output(out, tr.rt.role, ms)).into_response()))
     }
 async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryBatchRequest>) -> Result<Response, ApiError> {
+    if req.queries.len() > MAX_BATCH_STATEMENTS {
+        return Err(ApiError(DbError::QueryLimitExceeded(format!("query batch exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"))));
+    }
     let has_prepared = req.queries.iter().any(|q| classify_sql(&q.sql) == StatementKind::Prepared);
     let static_write = req.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Write | StatementKind::Ddl));
     let as_of = req.as_of_lsn.or_else(|| extract_u64_header(&headers, HDR_AS_OF_LSN));
@@ -410,9 +440,19 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
     if let Some(m) = min_req { tr.rt.sql.storage().wait_for_lsn(m, Duration::from_millis(state.storage_cfg.replica_lsn_wait_timeout_ms)).await?; }
     let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or_else(|| tr.rt.sql.storage().visible_lsn()), 0u64);
     let timeout_ms = extract_u64_header(&headers, HDR_TIMEOUT_MS);
+    let max_ms = tr.tenant.quota.max_query_timeout_ms.max(1);
+    let batch_timeout = Duration::from_millis(timeout_ms.filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)));
+    let batch_deadline = Instant::now() + batch_timeout;
+    let batch_qos = simpledb_sql::QueryQos::new(&tr.tenant, batch_timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id));
     for q in req.queries {
-        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms, require_read_only: !tr.is_write }, &q.sql, &q.params).await {
+        let rem_ms = batch_deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if rem_ms == 0 {
+            return Ok(tr.err_resp(&state, "simpledb.query_batch", DbError::QueryLimitExceeded("query execution timeout exceeded".into())));
+        }
+        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms: Some(rem_ms), require_read_only: !tr.is_write }, &q.sql, &q.params).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&state, "simpledb.query_batch", e)), };
+        let out_bytes: u64 = out.rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(64);
+        if let Err(e) = batch_qos.try_alloc(out_bytes) { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
         if out.executed_ddl { state.diagnostics.record_audit("ddl.execute", &tr.tenant.principal, Some(tr.tenant.tenant_slug.clone()), &db, "ok", &q.sql); }
         if let Some(ref ndb) = out.new_database { db = ndb.clone(); }
         lsn = lsn.max(out.lsn); rows += out.rows.len() as u64; results.push(QueryResponse::from_output(out, tr.rt.role, 0.0)); }
@@ -429,24 +469,30 @@ async fn handle_query_stream(State(state): State<AppState>, headers: HeaderMap, 
     let (rc, lsn, rows) = (out.rows.len() as u64, out.lsn, out.rows);
     let mut hdr = serde_json::to_vec(&serde_json::json!({ "columns": out.columns, "lsn": lsn, "node_role": tr.rt.role, "rows_affected": out.rows_affected })).unwrap_or_default();
     hdr.push(b'\n');
-    // Move the concurrency guard into the response stream so it stays held until the client drains or disconnects.
+    // Charge working-memory QoS for the materialized stream buffer and hold it until the stream drains or disconnects.
+    let rows_bytes = rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(hdr.len() as u64);
+    let stream_qos = simpledb_sql::QueryQos::new(&tr.tenant, Duration::from_secs(0), tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id));
+    if let Err(e) = stream_qos.try_alloc(rows_bytes) {
+        return Ok(tr.err_resp(&state, "simpledb.query_stream", e));
+    }
+    // Move the concurrency guard and working-memory QoS guard into the response stream until the client drains or disconnects.
     let hold_quota = tr._quota.take();
-    let stream = futures::stream::unfold(
-        (Some(Bytes::from(hdr)), rows, 0usize, hold_quota),
-        |(mut first_hdr, rows, off, hold)| async move {
+    let stream = futures::StreamExt::fuse(futures::stream::unfold(
+        (Some(Bytes::from(hdr)), rows, 0usize, hold_quota, stream_qos),
+        |(mut first_hdr, rows, off, hold, sqos)| async move {
             if let Some(h) = first_hdr.take() {
-                return Some((Ok::<Bytes, std::io::Error>(h), (None, rows, off, hold)));
+                return Some((Ok::<Bytes, std::io::Error>(h), (None, rows, off, hold, sqos)));
             }
             if off >= rows.len() {
-                drop(hold);
+                drop((hold, sqos));
                 return None;
             }
             let end = (off + 64).min(rows.len());
             let mut chunk = Vec::with_capacity((end - off) * 64);
             for r in &rows[off..end] { let _ = serde_json::to_writer(&mut chunk, r); chunk.push(b'\n'); }
-            Some((Ok(Bytes::from(chunk)), (None, rows, end, hold)))
+            Some((Ok(Bytes::from(chunk)), (None, rows, end, hold, sqos)))
         },
-    );
+    ));
     Ok(tr.finish_ok(&state, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), (rc, lsn), Response::builder().status(StatusCode::OK).header("content-type", "application/x-ndjson").body(Body::from_stream(stream)).unwrap()))
     }
 async fn handle_tx_begin(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<BeginTxRequest>>) -> Result<Response, ApiError> {
@@ -459,10 +505,9 @@ async fn handle_tx_commit(State(state): State<AppState>, headers: HeaderMap, bod
     let req = body.map(|b| b.0).unwrap_or_default();
     let raw_tx = req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)).ok_or_else(|| ApiError(DbError::TransactionNotFound("missing tx_id".into())))?;
     let tok = TxToken::decode(raw_tx)?;
-    if tok.cell_id != state.cell_id { return Err(ApiError(DbError::TransactionNotFound(format!("transaction token belongs to cell '{}', not '{}'", tok.cell_id, state.cell_id)))); }
     let (start, tc, rt, tenant) = TenantReq::prepare(&state, &headers, None, None).await?;
     let cur_epoch = rt.sql.storage().writer_epoch();
-    let tx_ro = if rt.role == NodeRole::Primary && tok.writer_epoch != cur_epoch { false } else {
+    let tx_ro = if tok.cell_id != state.cell_id || (rt.role == NodeRole::Primary && tok.writer_epoch != cur_epoch) { false } else {
         rt.sql.txn_manager().is_tx_read_only(tenant.tenant_id, tok.tx_id).await.unwrap_or(false)
     };
     let tr = TenantReq::finalize(&state, start, tc, rt, tenant, !tx_ro, Some(1), true).await?; let req_hash = hash_req(&raw_tx);
@@ -482,9 +527,12 @@ async fn handle_tx_rollback(State(state): State<AppState>, headers: HeaderMap, b
     rt.sql.txn_manager().rollback(tenant.tenant_id, validate_tx_token(&state, &rt, raw_tx)?).await?;
     Ok(Json(RollbackTxResponse { rolled_back: true })) }
 async fn handle_tx_batch(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<BatchTxRequest>) -> Result<Response, ApiError> {
-    let tr = TenantReq::begin(&state, &headers, true, Some(req.statements.len().max(1) as u32)).await?;
+    if req.statements.len() > MAX_BATCH_STATEMENTS {
+        return Err(ApiError(DbError::QueryLimitExceeded(format!("transaction batch exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"))));
+    }
+    let tr = TenantReq::begin_with_lsn(&state, &headers, true, Some(req.statements.len().max(1) as u32), extract_u64_header(&headers, HDR_MIN_LSN)).await?;
     let db = extract_database(&headers, req.database.as_deref());
-    let req_hash = header_str(&headers, HDR_IDEMPOTENCY_KEY).map(|_| hash_req(&(&req, &db)));
+    let req_hash = header_str(&headers, HDR_IDEMPOTENCY_KEY).filter(|s| !s.is_empty()).map(|_| hash_req(&(&req, &db)));
     let idem_eff_hash = req_hash.as_deref().map(|h| format!("{h}:{}", tr.authz_fingerprint()));
     let (scoped_ik, _ig) = match tr.check_idem(&state, &headers, "tx_batch", req_hash.as_deref().unwrap_or("")).await? {
         Ok(Some((ik, g))) => (Some(ik), Some(g)), Ok(None) => (None, None), Err(replay) => return Ok(replay), };
@@ -495,7 +543,8 @@ async fn handle_tx_batch(State(state): State<AppState>, headers: HeaderMap, Json
         let results = outs.iter().cloned().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, 0.0) }).collect();
         wrap_idem(&hc, &serde_json::to_value(BatchTxResponse { results, commit_lsn: lsn, duration_ms: 0.0 }).unwrap_or_default())
         }) as Box<dyn FnOnce(&[simpledb_sql::ExecutionOutput], Lsn) -> Bytes + Send>));
-    let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_idem(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&headers, req.durability), stmts, idem_fmt).await {
+    let timeout_ms = extract_u64_header(&headers, HDR_TIMEOUT_MS);
+    let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_idem_timeout(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&headers, req.durability), stmts, timeout_ms, idem_fmt).await {
         Ok(r) => r, Err(e) => return Ok(tr.err_resp(&state, "simpledb.tx_batch", e)), };
     for (o, ssql) in outs.iter().zip(stmt_sqls.iter()) {
         if o.executed_ddl { state.diagnostics.record_audit("ddl.execute", &tr.tenant.principal, Some(tr.tenant.tenant_slug.clone()), &db, "ok", ssql); }
@@ -519,16 +568,29 @@ async fn handle_schema(State(state): State<AppState>, headers: HeaderMap, Query(
             let min_gc = tr.rt.sql.storage().min_retained_gc_ts();
             if a < min_gc { return Err(DbError::Storage(format!("as_of_lsn {a} precedes compacted GC watermark {min_gc} (historical MVCC versions were pruned)"))); }
         }
-        let tx_arc = match tx_id { Some(id) => Some(tr.rt.sql.txn_manager().get_tx(tid, id).await?), None => None };
-        let mut tx_guard = match &tx_arc { Some(arc) => Some(arc.lock().await), None => None };
-        let lsn = match (as_of, tx_guard.as_deref_mut()) {
-            (Some(a), _) => a,
-            (None, Some(t)) => t.begin_statement_snapshot(tr.rt.sql.storage()),
-            (None, None) => tr.rt.sql.storage().visible_lsn(),
+        struct SchemaTxGuard(OwnedMutexGuard<simpledb_txn::Transaction>);
+        impl Drop for SchemaTxGuard {
+            fn drop(&mut self) { self.0.clear_statement_snapshot(); self.0.touch(); }
+        }
+        let tx_guard = match tx_id {
+            Some(id) => {
+                let mut g = tr.rt.sql.txn_manager().lock_tx(tid, id).await?;
+                g.begin_statement_snapshot(tr.rt.sql.storage());
+                Some(SchemaTxGuard(g))
+            }
+            None => None,
         };
-        let tx_ref = tx_guard.as_deref();
-        let cat_res = tokio::try_join!(catalog.list_databases_at(tid, tx_ref, as_of), catalog.list_tables_at(tid, &db, tx_ref, as_of), catalog.list_views_at(tid, &db, tx_ref, as_of), catalog.list_triggers_at(tid, &db, tx_ref, as_of));
-        if let Some(t) = tx_guard.as_deref_mut() { t.clear_statement_snapshot(); }
+        let read_snap = (as_of.is_none() && tx_guard.is_none()).then(|| tr.rt.sql.txn_manager().pin_read_snapshot());
+        let (lsn, read_at) = match (as_of, &tx_guard, &read_snap) {
+            (Some(a), _, _) => (a, Some(a)),
+            (None, Some(tg), _) => (tg.0.effective_read_ts(tr.rt.sql.storage()), None),
+            (None, None, Some(rs)) => (rs.read_ts(), Some(rs.read_ts())),
+            (None, None, None) => { let v = tr.rt.sql.storage().visible_lsn(); (v, Some(v)) }
+        };
+        let tx_ref = tx_guard.as_ref().map(|g| &*g.0);
+        let cat_res = tokio::try_join!(catalog.list_databases_at(tid, tx_ref, read_at), catalog.list_tables_at(tid, &db, tx_ref, read_at), catalog.list_views_at(tid, &db, tx_ref, read_at), catalog.list_triggers_at(tid, &db, tx_ref, read_at));
+        drop(tx_guard);
+        drop(read_snap);
         let (raw_dbs, raw_tables, raw_views, raw_triggers) = cat_res?;
         if let Some(a) = as_of {
             let post_gc = tr.rt.sql.storage().min_retained_gc_ts();
@@ -576,18 +638,34 @@ async fn handle_get_tenant(AdminRt(rt): AdminRt, Path(slug): Path<String>) -> Re
     let m = rt.sql.tenants().get_tenant(&slug).await?.ok_or(ApiError(DbError::TenantNotFound(slug)))?;
     Ok(Json(tenant_summary(&rt, &m))) }
 async fn handle_update_tenant(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>, Json(r): Json<UpdateTenantRequest>) -> Result<Json<TenantSummary>, ApiError> {
+    let slug_key = slug.to_ascii_lowercase();
+    if r.status.is_some() && s.active_migrations.contains(&slug_key) {
+        return Err(ApiError(DbError::ServerBusy(format!("tenant '{slug}' is currently migrating — cannot modify status"))));
+    }
+    let _imp_lock = crate::migration::lock_tenant_import(&s, &slug_key).await;
     let detail = format!("status={:?} quota_updated={}", r.status, r.quota.is_some());
     let m = rt.sql.tenants().update_tenant(&slug, r.status, r.quota).await?;
+    if r.status == Some(TenantStatus::Suspended) {
+        // Fence any in-flight or delayed migration activation for this slug so it cannot re-activate after suspension.
+        s.import_jobs.insert(slug_key, format!("__fenced_suspended_{}", uuid::Uuid::new_v4()));
+    }
     s.diagnostics.record_audit("tenant.update", "admin", Some(slug.clone()), &slug, "ok", detail);
     Ok(Json(tenant_summary(&rt, &m))) }
 async fn handle_delete_tenant(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
-    if s.active_migrations.contains(&slug.to_ascii_lowercase()) {
+    let slug_key = slug.to_ascii_lowercase();
+    if s.active_migrations.contains(&slug_key) {
+        return Err(ApiError(DbError::ServerBusy(format!("tenant '{slug}' is currently migrating — retry after migration completes"))));
+    }
+    let _imp_lock = crate::migration::lock_tenant_import(&s, &slug_key).await;
+    if s.active_migrations.contains(&slug_key) {
         return Err(ApiError(DbError::ServerBusy(format!("tenant '{slug}' is currently migrating — retry after migration completes"))));
     }
     let meta = rt.sql.tenants().get_tenant(&slug).await?.ok_or_else(|| ApiError(DbError::TenantNotFound(slug.clone())))?;
     let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await;
     rt.sql.txn_manager().abort_tenant_txns(meta.tenant_id).await; let tid = rt.sql.tenants().delete_tenant(&slug).await?;
     s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid);
+    s.idem_locks.retain(|(t, _), _| *t != tid);
+    s.import_jobs.insert(slug_key, format!("__fenced_deleted_{}", uuid::Uuid::new_v4()));
     s.diagnostics.record_audit("tenant.delete", "admin", Some(slug.clone()), &slug, "ok", format!("tenant_id={tid}"));
     Ok(Json(serde_json::json!({ "deleted": true, "tenant_id": tid, "slug": slug }))) }
 async fn handle_issue_key(State(s): State<AppState>, AdminRt(rt): AdminRt, Path(slug): Path<String>, Json(r): Json<IssueKeyRequest>) -> Result<Response, ApiError> {
@@ -673,14 +751,15 @@ async fn handle_execute_prepared(State(state): State<AppState>, headers: HeaderM
     let is_write = matches!(kind, StatementKind::Write | StatementKind::Ddl);
     let tr = TenantReq::finalize(&state, start, tc, rt, tenant, is_write, Some(1), false).await?;
     let entry_db = entry.database().to_string();
-    let req_hash = (is_write && header_str(&headers, HDR_IDEMPOTENCY_KEY).is_some()).then(|| hash_req(&(&req.stmt_id, entry.sql(), &req.params, &entry_db)));
+    let tx_id = match req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)) { Some(r) if !r.is_empty() => Some(validate_tx_token(&state, &tr.rt, r)?), _ => None };
+    let has_idem = header_str(&headers, HDR_IDEMPOTENCY_KEY).is_some_and(|s| !s.is_empty());
+    let req_hash = (is_write && tx_id.is_none() && has_idem).then(|| hash_req(&(&req.stmt_id, entry.sql(), &req.params, &entry_db)));
     let idem_eff_hash = req_hash.as_deref().map(|h| format!("{h}:{}", tr.authz_fingerprint()));
-    let (scoped_ik, _ig) = if is_write {
+    let (scoped_ik, _ig) = if is_write && tx_id.is_none() {
         match tr.check_idem(&state, &headers, "execute_prepared", req_hash.as_deref().unwrap_or("")).await? {
             Ok(Some((ik, g))) => (Some(ik), Some(g)), Ok(None) => (None, None), Err(replay) => return Ok(replay),
         }
     } else { (None, None) };
-    let tx_id = match req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)) { Some(r) if !r.is_empty() => Some(validate_tx_token(&state, &tr.rt, r)?), _ => None };
     let opts = QueryRequestOpts {
         database: entry_db.clone(),
         tx_id,
@@ -733,8 +812,8 @@ async fn handle_diag_audit(State(s): State<AppState>, _rt: AdminRt, Query(q): Qu
     Ok(Json(serde_json::json!({ "auth_failures_total": s.diagnostics.auth_failures_total(), "events": s.diagnostics.recent_audit_events(q.limit.unwrap_or(100).min(512)) })))
     }
 async fn handle_admin_index_jobs(AdminRt(rt): AdminRt) -> Result<Json<serde_json::Value>, ApiError> { Ok(Json(serde_json::json!({ "jobs": rt.sql.list_index_jobs() }))) }
-async fn handle_internal_tenant_import(AdminRt(rt): AdminRt, Json(r): Json<ImportTenantBatchReq>) -> Result<Json<serde_json::Value>, ApiError> {
-    let (dst_tid, applied) = apply_imported_batch(&rt, r).await?;
+async fn handle_internal_tenant_import(State(s): State<AppState>, AdminRt(rt): AdminRt, Json(r): Json<ImportTenantBatchReq>) -> Result<Json<serde_json::Value>, ApiError> {
+    let (dst_tid, applied) = apply_imported_batch(&s, &rt, r).await?;
     Ok(Json(serde_json::json!({ "ok": true, "tenant_id": dst_tid, "applied": applied }))) }
 async fn handle_admin_pitr_clone(State(s): State<AppState>, AdminRt(rt): AdminRt, Json(r): Json<PitrCloneRequest>) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let (src, dst, lsn) = (r.source_tenant.clone(), r.target_tenant.clone(), r.as_of_lsn);

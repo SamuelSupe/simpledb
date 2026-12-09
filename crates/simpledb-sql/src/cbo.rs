@@ -65,6 +65,10 @@ impl AutoAnalyzeTracker {
         self.mutations.retain(|(t, _, _), _| *t != tid);
         self.in_flight.retain(|(t, _, _)| *t != tid);
     }
+    pub fn remove_table(&self, tid: TenantId, table_id: TableId) {
+        self.mutations.retain(|(t, _, tb), _| !(*t == tid && *tb == table_id));
+        self.in_flight.retain(|(t, _, tb)| !(*t == tid && *tb == table_id));
+    }
 
     pub fn record_write_and_maybe_spawn(
         self: &Arc<Self>,
@@ -89,7 +93,8 @@ impl AutoAnalyzeTracker {
         drop(entry);
         let tracker = self.clone();
         tokio::spawn(async move {
-            let _wgate = match tracker.txn_mgr.as_ref().and_then(Weak::upgrade) {
+            let tm_opt = tracker.txn_mgr.as_ref().and_then(Weak::upgrade);
+            let _wgate = match &tm_opt {
                 Some(tm) => Some(tm.acquire_tenant_write_gate(tid).await),
                 None => None,
             };
@@ -102,10 +107,18 @@ impl AutoAnalyzeTracker {
                 let still_same = catalog.get_table_arc(tid, &db_lower, &schema.name, None).await.ok().flatten()
                     .is_some_and(|cur| cur.table_id == schema.table_id);
                 if still_same
-                    && let Ok(st) = analyze_table_storage(&engine, &catalog, tid, &schema, lsn).await
-                    && let Some(e) = tracker.mutations.get(&key)
+                    && let Ok(stats) = compute_table_stats_storage(&engine, tid, &schema, lsn, None).await
                 {
-                    e.1.store((st.row_count / 5).max(256), AtomicOrdering::Relaxed);
+                    let col_ids: Vec<u16> = schema.columns.iter().map(|c| c.col_id).collect();
+                    let saved = match &tm_opt {
+                        Some(tm) => catalog.save_table_stats_checked(tid, &schema.name, &col_ids, stats, tm.lock_manager()).await.ok().flatten(),
+                        None => catalog.save_table_stats(tid, stats).await.ok(),
+                    };
+                    if let Some(st) = saved
+                        && let Some(e) = tracker.mutations.get(&key)
+                    {
+                        e.1.store((st.row_count / 5).max(256), AtomicOrdering::Relaxed);
+                    }
                 }
             }
             tracker.in_flight.remove(&key);
@@ -113,13 +126,13 @@ impl AutoAnalyzeTracker {
     }
 }
 
-pub async fn analyze_table_storage(
+pub async fn compute_table_stats_storage(
     engine: &Arc<dyn StorageEngine>,
-    catalog: &Arc<CatalogManager>,
     tid: TenantId,
     schema: &TableSchema,
     snapshot_lsn: Lsn,
-) -> DbResult<Arc<TableStats>> {
+    tx: Option<&simpledb_txn::Transaction>,
+) -> DbResult<TableStats> {
     let scoped = TenantScopedStorage::new(engine.clone(), tid);
     let pfx = encode_table_row_prefix(tid, schema.table_id);
     let end = prefix_end(&pfx).unwrap();
@@ -147,13 +160,19 @@ pub async fn analyze_table_storage(
         Ok(total_rows < MAX_SCAN_ROWS)
     };
     let mut capped = false;
-    if let Some(res) = scoped.try_visit_memtable_puts(&pfx, &end, snapshot_lsn, &mut |_k, v| feed(v)) {
+    let use_tx = tx.filter(|t| !t.write_buffer.is_empty());
+    if use_tx.is_none()
+        && let Some(res) = scoped.try_visit_memtable_puts(&pfx, &end, snapshot_lsn, &mut |_k, v| feed(v))
+    {
         res?;
     } else {
         const PAGE: usize = 1024;
         let mut cursor = pfx.clone();
         loop {
-            let page = scoped.scan_limit(&cursor, &end, snapshot_lsn, PAGE).await?;
+            let page = match use_tx {
+                Some(t) => t.scan_at_limit(&scoped, &cursor, &end, snapshot_lsn, PAGE).await?,
+                None => scoped.scan_limit(&cursor, &end, snapshot_lsn, PAGE).await?,
+            };
             if page.is_empty() { break; }
             let is_last = page.len() < PAGE;
             let last_key = page.last().unwrap().0.clone();
@@ -169,7 +188,17 @@ pub async fn analyze_table_storage(
     }
     if total_rows >= MAX_SCAN_ROWS { capped = true; }
     let est_total = if capped { total_rows.max(scoped.approx_range_entries(&pfx, &end)) } else { total_rows };
-    let stats = build_table_stats_from_sample(schema, est_total, snapshot_lsn, &sample);
+    Ok(build_table_stats_from_sample(schema, est_total, snapshot_lsn, &sample))
+}
+
+pub async fn analyze_table_storage(
+    engine: &Arc<dyn StorageEngine>,
+    catalog: &Arc<CatalogManager>,
+    tid: TenantId,
+    schema: &TableSchema,
+    snapshot_lsn: Lsn,
+) -> DbResult<Arc<TableStats>> {
+    let stats = compute_table_stats_storage(engine, tid, schema, snapshot_lsn, None).await?;
     catalog.save_table_stats(tid, stats).await
 }
 
@@ -590,7 +619,9 @@ pub(crate) fn choose_access_path_cbo_inner(
                 }
             }
             IndexKind::Inverted(opts) => {
-                if let Some(jcol) = idx.columns.first() {
+                if let Some(jcol) = idx.columns.first()
+                    && schema.column_index(jcol).is_some_and(|ci| schema.columns[ci].data_type == simpledb_common::DataType::Json)
+                {
                     let preds = extract_inverted_preds(&conjuncts, eff_rel, jcol, opts);
                     if !preds.is_empty() {
                         let sel = 0.08f64.powi(preds.len().min(3) as i32);

@@ -27,13 +27,14 @@ pub fn build_http_client(client_tls: Option<&ClientTlsConfig>, pool_max_idle: us
             } } b.build().map_err(|e| DbError::Internal(format!("build HTTP client: {e}"))) }
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) { while !*rx.borrow() { if rx.changed().await.is_err() { break; } } }
 pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router, tls: Option<TlsAcceptor>, mut shutdown_rx: watch::Receiver<bool>) {
-    let conn_sem = Arc::new(tokio::sync::Semaphore::new(4096));
+    const MAX_CONNS: u32 = 4096;
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONNS as usize));
     loop {
         let permit = tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => break,
             p = conn_sem.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
         };
-        let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => break, res = listener.accept() => res };
+        let accepted = tokio::select! { _ = wait_shutdown(&mut shutdown_rx) => { drop(permit); break; } res = listener.accept() => res };
         let (tcp, peer) = match accepted {
             Ok(p) => p,
             Err(e) => {
@@ -79,4 +80,6 @@ pub async fn serve_axum_with_optional_tls(listener: TcpListener, router: Router,
             }
         });
     }
+    // Wait for all in-flight connections to finish graceful shutdown before returning.
+    let _ = conn_sem.acquire_many(MAX_CONNS).await;
 }

@@ -28,38 +28,61 @@ existing_coord: Option<Arc<dyn LeaseBackend>>, mut shutdown_rx: watch::Receiver<
             let Some(l) = claimed else { tracing::error!("HA primary failed to acquire initial lease term — self-fencing"); demote_primary(&state); return; };
             l } }; let term = lease.record.term; state.ha_term.store(term, Ordering::Release);
         { let (st, ha_c, adv) = (state.clone(), ha.clone(), advertise_url.clone()); tokio::spawn(async move { notify_router_primary(&st, &ha_c, &adv, term).await; }); }
-        let (mut last_renew_ok, mut ticker) = (Instant::now(), tokio::time::interval(renew_every));
+        let (mut last_renew_ok, mut ticker) = (lease.claimed_at, tokio::time::interval(renew_every));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        async fn fence_primary(state: &AppState, rt: &crate::server::NodeRuntime, coord: &Arc<dyn LeaseBackend>, lease: &ClaimedLease) {
+            demote_primary(state);
+            let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(lease)).await;
+            if let Some(p) = &rt.primary_storage { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
+        }
         loop {
             if *shutdown_rx.borrow() {
                 let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
                 break;
             }
+            let eff_deadline = {
+                let local_dl = last_renew_ok + fence_ttl;
+                coord.fence_deadline(&lease).map_or(local_dl, |dl| dl.min(local_dl))
+            };
+            if Instant::now() >= eff_deadline {
+                tracing::error!("HA lease fence deadline reached without renewal — self-fencing primary");
+                let rt = state.current_runtime();
+                fence_primary(&state, &rt, &coord, &lease).await;
+                break;
+            }
             tokio::select! {
             res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(eff_deadline)) => {
+                tracing::error!("HA lease fence deadline reached without renewal — self-fencing primary");
+                let rt = state.current_runtime();
+                fence_primary(&state, &rt, &coord, &lease).await;
+                break;
+            }
             _ = ticker.tick() => { let rt = state.current_runtime();
             if rt.role != NodeRole::Primary { let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; }
             if rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) { demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; break; }
-            let rem = fence_ttl.saturating_sub(last_renew_ok.elapsed());
+            let eff_dl = {
+                let local_dl = last_renew_ok + fence_ttl;
+                coord.fence_deadline(&lease).map_or(local_dl, |dl| dl.min(local_dl))
+            };
+            let rem = eff_dl.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary");
-                demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
-                if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break;
+                fence_primary(&state, &rt, &coord, &lease).await;
+                break;
             }
             let renew_started = Instant::now();
             match tokio::time::timeout(rem, coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch())).await {
                 Ok(Ok(true)) => last_renew_ok = renew_started,
                 Ok(Ok(false)) => { tracing::warn!("HA primary term {} preempted or lease expired — stepping down & fencing", lease.record.term);
-                    demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
-                    if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
+                    fence_primary(&state, &rt, &coord, &lease).await; break; }
                 Ok(Err(e)) => {
                     tracing::warn!("HA lease renewal error: {e}");
-                    if last_renew_ok.elapsed() >= fence_ttl { tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary"); demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await; if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break; }
+                    if Instant::now() >= eff_dl { tracing::error!("HA lease TTL approaching expiry without renewal — self-fencing primary"); fence_primary(&state, &rt, &coord, &lease).await; break; }
                 }
                 Err(_) => {
                     tracing::error!("HA lease renewal timed out past fence deadline — self-fencing primary");
-                    demote_primary(&state); let _ = tokio::time::timeout(Duration::from_secs(2), coord.revoke_lease(&lease)).await;
-                    if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; } break;
+                    fence_primary(&state, &rt, &coord, &lease).await; break;
                 }
             } } } } }) }
 pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url: String, follower_stop_tx: watch::Sender<bool>, mut shutdown_rx: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
@@ -116,7 +139,7 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
             if *shutdown_rx.borrow() {
                 let _ = coord.revoke_lease(&active_lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await; break;
             }
-            if matches!(coord.publish_lease(&active_lease).await, Ok(true)) {
+            if matches!(coord.publish_lease(&mut active_lease).await, Ok(true)) {
             let _ha_guard = state.ha_lifecycle_lock.lock().await;
             if *shutdown_rx.borrow() {
                 drop(_ha_guard);

@@ -9,10 +9,10 @@ use simpledb_common::{Lsn, TenantId};
 #[derive(Debug, Clone, PartialEq, Eq)] pub enum EntryValue { Put(Bytes), Delete }
 impl EntryValue { pub fn approx_len(&self) -> usize { match self { Self::Put(b) => b.len() + 1, Self::Delete => 1 } } }
 pub struct MemTable { map: SkipMap<InternalKey, EntryValue>, approx_bytes: AtomicUsize,
-    tenant_bytes: Mutex<HashMap<TenantId, u64>>, max_wal_seq: AtomicU64, max_ts: AtomicU64, }
+    tenant_bytes: Mutex<HashMap<TenantId, u64>>, max_wal_seq: AtomicU64, max_ts: AtomicU64, max_commit_ms: AtomicU64, }
 impl Default for MemTable { fn default() -> Self { Self::new() } }
 impl MemTable {
-    pub fn new() -> Self { Self { map: SkipMap::new(), approx_bytes: AtomicUsize::new(0), tenant_bytes: Mutex::new(HashMap::new()), max_wal_seq: AtomicU64::new(0), max_ts: AtomicU64::new(0) } }
+    pub fn new() -> Self { Self { map: SkipMap::new(), approx_bytes: AtomicUsize::new(0), tenant_bytes: Mutex::new(HashMap::new()), max_wal_seq: AtomicU64::new(0), max_ts: AtomicU64::new(0), max_commit_ms: AtomicU64::new(0) } }
     pub fn insert(&self, user_key: &[u8], ts: Lsn, val: EntryValue, wal_seq: u64) {
         if let Some((tid, tb)) = tenant_data_entry_bytes(user_key, &val) { *self.tenant_bytes.lock().entry(tid).or_insert(0) += tb; }
         self.insert_raw(user_key, ts, val, wal_seq); }
@@ -25,7 +25,10 @@ impl MemTable {
     pub fn approx_size(&self) -> usize { self.approx_bytes.load(Ordering::Relaxed) }
     pub fn tenant_bytes(&self, tid: TenantId) -> u64 { self.tenant_bytes.lock().get(&tid).copied().unwrap_or(0) }
     pub fn max_wal_seq(&self) -> u64 { self.max_wal_seq.load(Ordering::Relaxed) }
-    pub fn max_ts(&self) -> Lsn { self.max_ts.load(Ordering::Relaxed) } pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn max_ts(&self) -> Lsn { self.max_ts.load(Ordering::Relaxed) }
+    pub fn max_commit_ms(&self) -> u64 { self.max_commit_ms.load(Ordering::Relaxed) }
+    pub(crate) fn record_commit_ms(&self, commit_ms: u64) { self.max_commit_ms.fetch_max(commit_ms, Ordering::Relaxed); }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
     pub fn get_visible(&self, user_key: &[u8], read_ts: Lsn) -> Option<(Lsn, EntryValue)> {
         let entry = self.map.range((Bound::Included(InternalKey::new(user_key, read_ts)), Bound::Unbounded)).next()?;
         let (ek, ts) = decode_mvcc_key(entry.key().as_bytes()).ok()?; (ek == user_key).then(|| (ts, entry.value().clone())) }
@@ -50,10 +53,10 @@ impl MemTable {
             } } cnt }
     pub fn visit_puts_filtered<E>(&self, start: &[u8], end: &[u8], read_ts: Lsn, mut skip: impl FnMut(&[u8], Lsn) -> bool, mut on_put: impl FnMut(&Bytes, usize, &Bytes) -> Result<bool, E>) -> Result<(), E> {
         if start >= end { return Ok(()); }
-        let (lo, hi, mut last_uk) = (InternalKey::new(start, u64::MAX), InternalKey::new(end, u64::MAX), Vec::with_capacity(32));
+        let (lo, hi, mut last_uk, mut has_last) = (InternalKey::new(start, u64::MAX), InternalKey::new(end, u64::MAX), Vec::with_capacity(32), false);
         for entry in self.map.range((Bound::Included(lo), Bound::Excluded(hi))) { let raw = &entry.key().0;
-            if let Ok((uk, ts)) = decode_mvcc_key(raw) && uk >= start && uk < end && ts <= read_ts && last_uk.as_slice() != uk {
-            last_uk.clear(); last_uk.extend_from_slice(uk);
+            if let Ok((uk, ts)) = decode_mvcc_key(raw) && uk >= start && uk < end && ts <= read_ts && (!has_last || last_uk.as_slice() != uk) {
+            has_last = true; last_uk.clear(); last_uk.extend_from_slice(uk);
             if !skip(uk, ts) && let EntryValue::Put(v) = entry.value() && !on_put(raw, uk.len(), v)? { break; } } } Ok(()) }
     pub fn scan_puts_filtered(&self, start: &[u8], end: &[u8], read_ts: Lsn, limit: Option<usize>, skip: impl FnMut(&[u8], Lsn) -> bool) -> Vec<(Bytes, Bytes)> {
         if limit == Some(0) { return Vec::new(); } let mut out = Vec::with_capacity(limit.unwrap_or(0).min(1024));
@@ -86,6 +89,7 @@ impl MemTable {
             if let Ok((uk, _)) = decode_mvcc_key(ikey.as_bytes()) && let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *tenant_deltas.entry(tid).or_insert(0) += tb; }
             max_ts = max_ts.max(ts); next.map.insert(ikey, val); } } next.approx_bytes.store(total_bytes, Ordering::Relaxed);
         next.max_ts.store(max_ts, Ordering::Relaxed); next.max_wal_seq.store(self.max_wal_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+        if max_ts > 0 { next.max_commit_ms.store(self.max_commit_ms.load(Ordering::Relaxed), Ordering::Relaxed); }
         if !tenant_deltas.is_empty() { next.add_tenant_bytes_batch(tenant_deltas); } next } }
 pub struct MemCursor { mem: Arc<MemTable>, lo: Bound<InternalKey>, hi: Option<InternalKey>, buf: VecDeque<(Bytes, EntryValue)>, exhausted: bool }
 impl MemCursor { pub fn next_internal(&mut self, skip_uk: Option<&[u8]>) -> Option<(Bytes, EntryValue)> { loop {

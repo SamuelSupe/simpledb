@@ -136,7 +136,9 @@ impl From<DbError> for ApiError { fn from(e: DbError) -> Self { Self(e) } }
 impl IntoResponse for ApiError { fn into_response(self) -> Response { let e = self.0;
         let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut resp = (status, Json(ErrorResponse { error: ErrorBody { code: e.mysql_errno(), sql_state: e.sql_state().into(), message: e.to_string(), retryable: e.is_retryable() } })).into_response();
-        if status == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); } resp } }
+        if status == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); }
+        if matches!(e, DbError::TenantSuspended(_)) { resp.headers_mut().insert("x-db-tenant-suspended", HeaderValue::from_static("1")); }
+        resp } }
 pub fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> { h.get(name).and_then(|v| v.to_str().ok()).map(str::trim) }
 pub fn extract_tenant_slug(h: &HeaderMap) -> &str { header_str(h, HDR_TENANT).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_TENANT_SLUG) }
 pub fn extract_bearer_token(h: &HeaderMap) -> Option<&str> { header_str(h, "authorization").and_then(|r| r.strip_prefix("Bearer ").or_else(|| r.strip_prefix("bearer "))).map(str::trim) }

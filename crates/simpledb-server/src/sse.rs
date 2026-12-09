@@ -83,7 +83,11 @@ async fn run_sse_follower_loop(
         if let Some(ref tok) = admin_token { rb = rb.header("authorization", format!("Bearer {tok}")); }
         let resp_res = tokio::select! {
             stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; } else { continue; },
-            res = target_rx.changed() => { if res.is_err() { break; } backoff_ms = 100; continue; },
+            res = target_rx.changed() => {
+                if res.is_err() { break; }
+                if target_rx.borrow().as_deref() != Some(primary_url.as_str()) { backoff_ms = 100; }
+                continue;
+            },
             r = tokio::time::timeout(Duration::from_secs(10), rb.send()) => r,
         };
         let mut need_backoff = true;
@@ -117,7 +121,10 @@ async fn run_sse_follower_loop(
         if need_backoff {
             tokio::select! {
                 stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; },
-                res = target_rx.changed() => { if res.is_err() { break; } backoff_ms = 100; continue; },
+                res = target_rx.changed() => {
+                    if res.is_err() { break; }
+                    if target_rx.borrow().as_deref() != Some(primary_url.as_str()) { backoff_ms = 100; continue; }
+                },
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
             backoff_ms = (backoff_ms * 2).min(2_000);
@@ -174,9 +181,9 @@ pub fn spawn_ha_hybrid_follower(
                 tokio::select! {
                     stop = shutdown_signaled(&mut bridge_shutdown) => if stop { break; },
                     res = lease_rx.changed() => {
-                        if res.is_err() { break; }
+                        if res.is_err() || target_tx.is_closed() { break; }
                         let next = select_ha_sse_target(lease_rx.borrow().as_ref(), initial_primary_url.as_deref(), &self_norm);
-                        if target_tx.send(next).is_err() { break; }
+                        target_tx.send_if_modified(|cur| if *cur != next { *cur = next; true } else { false });
                     }
                 }
             }

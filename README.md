@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.5.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.5.0)
+[![Release](https://img.shields.io/badge/release-v1.6.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.6.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -227,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.5.0 .
+docker build -t simpledb:v1.6.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -280,6 +280,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `X-DB-Tenant` / `X-DB-Database` | Multi-tenant namespace and database routing |
 | `X-DB-Min-LSN` / `X-DB-As-Of-LSN` | Causal Read-Your-Writes barrier & MVCC time-travel snapshot reads |
 | `X-DB-LSN` / `X-DB-Durable-LSN` | Visible commit LSN & confirmed object-storage durable LSN returned on responses |
+| `X-DB-Tenant-Suspended` | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync without reacting to RBAC/ReadOnly `403`s |
 | `X-DB-Readonly: 1` | Fast-path read-only routing hint allowing Router to dispatch to replicas without SQL body parsing |
 | `X-Tx-Id` / `Idempotency-Key` | Cell- and epoch-validated transaction token & exactly-once write replay key |
 | `X-DB-Timeout-Ms` | Per-request SQL execution timeout in milliseconds (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`) |
@@ -294,7 +295,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-SimpleDB ships with **165+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
+SimpleDB ships with **177+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash
 # Strict lint check (zero warnings enforced)
@@ -320,20 +321,18 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.5.0
+## 📋 What's New in v1.6.0
 
-See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights include:
-- **Storage, Compaction, etcd Coordinator & Streaming Throughput**:
-  - Two-phase etcd `open_and_fence_manifest` (fast etcd-only epoch fencing before object-store upload) and pre-RPC keepalive deadline tracking (`ka_started`) for strict lease fencing safety
-  - Bounded parallel SST uploads (`FuturesOrdered`, 8 concurrent) in streaming ELR flush, targeted dropped-tenant SST rewrite (avoiding full-DB L4 compaction scans), `ObjectStoreMetadataBackend` manifest fast-jump when lagging >= 3 manifests, serialized `gc_lock` between `gc_tick` & `compact_now`, orphan-manifest GC protection, and `PrimaryStorage::Drop` wakeup of blocked commit waiters
-- **SQL Engine, DDL, FK, Window, Unnesting & Security Hardening**:
-  - Fixed UTF-8 panic on unclosed `/*+` optimizer hints and unary `--1` comment misclassification; added ANSI SQL `FILTER (WHERE ...)` support for aggregates and window functions plus `DISTINCT` on window aggregates
-  - Closed FK RBAC bypass (`REFERENCES` requires `SELECT` on parent), `RETURNING` RBAC bypass (`SELECT` required), and `EXPLAIN` privilege/existence oracle (checked recursively before catalog lookup); validated all DDL PK/index/FK/duplicate columns; preserved inbound FK enforcement across `RENAME TABLE` and `ALTER TABLE MODIFY/CHANGE/DROP COLUMN`; and wired `db.table` cross-database qualification consistently across DDL/DML/SELECT/views/triggers/CBO
-  - Fixed multi-table `UPDATE`/`DELETE ... RIGHT JOIN` unmatched-row preservation, exact `Decimal` `AVG` and runtime `Jsonb` fallback in subquery unnesting, collation propagation (`MIN`/`MAX`/`TRIM`/`SUBSTRING`, `IN`/scalar subqueries, positional `ORDER BY N`), `IN (..., NULL)` PK index fast-path cliff, `i64::MIN` / `ROUND` overflow safety, prepared statement TOCTOU fencing (`require_read_only`), `PREPARE`/`EXECUTE` in `/v1/tx/batch` with accurate `executed_ddl` auditing, and comprehensive `QueryQos` timeout/memory enforcement
-- **Server HA, Live Migration, Router CAS, CLI, Studio OIDC & All 5 SDKs**:
-  - Serialized HA promotion & shutdown (`ha_lifecycle_lock`, background task join before primary flush), clamped `lease_ttl_ms >= 600`, unified HTTP/TLS connection bounding & header timeout (`Semaphore(4096)` + 15s `header_read_timeout`), raised query/batch body limit to 16 MiB, verified Router topology on ambiguous live-migration cutover errors, cleaned up failed PITR clones when source tenant did not exist at `as_of_lsn`, and recovered orphan write-only indexes after migration/PITR
-  - Isolated Router CAS mutations onto drafts (`cas_mutate_draft`) before live publication, preserved higher HA-watcher `primary_term`, failed closed on `/v1/router/*` when `--auth-enabled` is set without `--admin-token`, and fixed Router ABA `max_rev > next_rev` check
-  - Streamed `simpledb-cli load` line-by-line with 1 MiB batch byte caps & parameterized `$smdb_hex` BLOB loading; hardened Studio OIDC PKCE (`http(s)` URL validation, 10m TTL, disabled implicit fragment tokens); hardened SQL write classification across all 5 SDKs (`/*!` executable comments, `--1`, multiline `FOR\nUPDATE`), Python `Decimal`/`date`/`datetime` + DB-API `read_only` + rollback-on-commit-failure, Prisma `Bytes` hex decoding + isolation-level mapping, and Java commit interrupt/non-retryable guard
+See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights across 5 deep P0/P1 audit & hardening rounds include:
+- **Storage, Coordinator, PITR, GC & JSONB Hardening**:
+  - Etcd-Full transport-error orphan S3 blob cleanup, same-epoch non-canonical WAL/manifest GC pruning, ULID-based offline PITR tie-breaking, and strict `min_retained_gc_ts <= last_flushed_ts` invariant preservation across `drop_tenant`, `flush_memtable`, compaction, and `ReplicaStorage` reads
+  - Canonical JSON numeric keys (`1` / `1.0` / `-0.0`) for PK/UNIQUE/FK, `MAX_JSONB_DEPTH` enforcement across all JSONB constructors/extractors/aggregates (`JSON_ARRAY`, `JSON_OBJECT`, multi-path `JSON_EXTRACT`, `JSON_ARRAYAGG`, wildcards), iterative Thompson NFA regex, and epoch-validated `CatalogManager::path_dicts` on replicas
+- **MVCC Transactions, SQL Parser, Planner, Foreign Keys & Query Engine**:
+  - Enforced `kill_requested` across `TxnManager::commit`/`lock_tx`/`get_tx`, cancel-safe lock waits without ghost holders, and lowercase `[a-z0-9_-]` tenant slugs with case-insensitive `default` protection
+  - Closed `check_sql_token_complexity` bypasses (`CASE..END` frame stack + `<=>`/`==`/`IN`/`COLLATE`/`DIV`/`MOD`/`REGEXP`/`RLIKE`); fixed `Jsonb` `IN`-list multi-point scans, root-path `'$'` inverted-index scans, duplicate composite index columns, self-referencing `UPDATE` FK double-cascades, non-unique parent sibling FKs, trigger `NEW`/`OLD` collation & `BEFORE DELETE` validation, correlated scalar JSONB unnesting, window `IGNORE NULLS`/named-window guards, recursive CTE `UNION` collation merging, and `GROUP BY` + aliased window resolution
+- **Server, Router, CLI & All 5 Multi-Language SDKs**:
+  - Added `X-DB-Tenant-Suspended: 1` selective 403 cross-cell redirect with 250ms reactive-sync debounce, debounced single-shot Replica auth-miss sync for freshly issued keys/tenants, field-by-field `--config` + `--ha-enabled`/`--auto-promote` merging, and `standalone --storage memory:// --replicas > 0` validation
+  - Added path-segment percent-encoding in Rust & Python SDKs, unbounded `bufio.Reader` NDJSON line streaming (>16 MiB rows) in Go SDK, precise Python DB-API `404` `TransactionNotFound` (`1305`/`25000`) cleanup (preserving live transactions on `TableNotFound`), non-finite float/Decimal rejection, top-level-only `$smdb_*` envelopes, and `int64`/`uint64`/`BigInt` fidelity across all 5 SDKs
 
 ---
 

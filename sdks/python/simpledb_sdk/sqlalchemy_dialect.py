@@ -30,11 +30,11 @@ class SimpleDbDialect(_BaseDialect):
         return simpledb_dbapi
 
     def create_connect_args(self, url: Any) -> Tuple[List[Any], Dict[str, Any]]:
-        scheme = "https" if getattr(url, "query", {}).get("tls") in ("1", "true") else "http"
+        query = dict(getattr(url, "query", {}) or {})
+        scheme = "https" if query.get("tls") in ("1", "true") else "http"
         host = getattr(url, "host", None) or "127.0.0.1"
         port = getattr(url, "port", None) or 8000
         database = getattr(url, "database", None) or "default"
-        query = dict(getattr(url, "query", {}) or {})
         kwargs: Dict[str, Any] = {
             "tenant": getattr(url, "username", None) or query.get("tenant", "default"),
             "database": database,
@@ -44,6 +44,24 @@ class SimpleDbDialect(_BaseDialect):
             "client_key": query.get("client_key"),
         }
         return [f"{scheme}://{host}:{port}"], kwargs
+
+    def _detect_charset(self, connection: Any) -> str:
+        return "utf8mb4"
+
+    def _extract_error_code(self, exception: Any) -> Any:
+        errno = getattr(exception, "errno", None)
+        if errno is not None:
+            return errno
+        if getattr(exception, "args", None) and isinstance(exception.args[0], int):
+            return exception.args[0]
+        return None
+
+    def do_ping(self, dbapi_connection: Any) -> bool:
+        try:
+            dbapi_connection.ping(False)
+            return True
+        except simpledb_dbapi.OperationalError:
+            return False
 
 
 def register_sqlalchemy_dialect() -> bool:

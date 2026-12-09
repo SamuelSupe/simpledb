@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.6.0] - 2026-12-09
+
+### Fixed (5 Rounds of Deep P0 / P1 Correctness, Durability, Security & Concurrency Hardening)
+
+- **Storage, Compaction, PITR & Coordinator (`simpledb-storage`, `simpledb-common`)**:
+  - **Etcd-Full Orphan Cleanup, Same-Epoch GC & Offline PITR**: Probed etcd on transport errors in `publish_fenced_manifest`, `commit_manifest`, and `commit_wal_segment` to immediately delete uncommitted S3 blobs; extended `run_gc_with_cb` to reap non-canonical same-epoch WAL/manifest blobs (with `grace_secs.max(60)` safety margin for unindexed tail orphans); tie-broke offline PITR (`discover_offline_epoch_history`) same-`(writer_epoch, manifest_id)` manifests by newer ULID filename; rejected missing WALs, post-manifest WAL sequence gaps, and `required_manifest_id` mismatches during PITR restore.
+  - **GC Watermarks, `drop_tenant` & Replica Sync Safety**: Strictly enforced `min_retained_gc_ts <= last_flushed_ts` via `PrimaryInner::effective_gc_ts` and metadata-WAL `last_flushed_*` / `durable_commit_ms` advancement in `flush_memtable()`; moved `writer_epoch`, `bump_meta_epochs`, and `visible_lsn` updates inside `ReplicaStorage::pull_newer_manifest`'s write lock; enforced `min_retained_gc_ts` checks on `ReplicaStorage` reads and `scan_changes_since`; guarded `ObjectStore` LocalFS atomic temp-file writes, L2 disk-cache atomic replacement & weak-reference lifecycle, empty-key bounds, and fenced `advance_lsn_at_least`.
+  - **JSONB, Canonical Numbering & JSON Schema**: Canonicalized JSON numbers (`1` / `1.0` / `-0.0`) for PK/UNIQUE/FK keys while preserving `JSON_TYPE`; differentiated JSON `null` from SQL `NULL`; enforced `MAX_JSONB_DEPTH` (128) across `from_json_str`, `Deserialize`, `try_from_serde_value`, `try_extract_path`, `try_json_merge_patch`, `JSON_ARRAY`, `JSON_OBJECT`, multi-path `JSON_EXTRACT`, and `JSON_ARRAYAGG`; hardened `Decimal` precision, JSON Schema DAG/depth guards, iterative Thompson NFA regex evaluation, and Unicode `utf8mb4_general_ci` sigma folding.
+
+- **Transactions, Locking & Catalog (`simpledb-txn`, `simpledb-catalog`)**:
+  - **Kill & Abort Safety**: Honored `meta.kill_requested` across `TxnManager::commit`, `lock_tx`, and `get_tx` so killed or tenant-aborted transactions can never commit; made lock waits cancellable without leaking ghost holders or corrupting RW transaction counters; prevented `release_res` underflow, savepoint rollback races, and lock-log leakage on conflict.
+  - **Catalog, Tenant & Path Dictionary Integrity**: Validated `CatalogManager::path_dicts` against per-tenant catalog epochs (and bumped epochs on `jpath/` deletes) so replicas never serve stale `PathId`s after suspended-tenant `reset=true` re-imports; enforced lowercase ASCII `[a-z0-9_-]` tenant slugs with case-insensitive `default` tenant protection; guarded `TenantStatus::Deleting` transitions, `AUTO_INCREMENT` `u64::MAX` exhaustion, and table stats cache invalidation.
+
+- **SQL Parser, Planner, Constraints, Triggers, Windows, CTEs & Executor (`simpledb-sql`)**:
+  - **Parser Complexity & DoS Hardening**: Closed `check_sql_token_complexity` bypasses using a `Paren`/`Case` nesting stack (preventing `CASE..END` operator resets and deep unparenthesized `CASE` nesting) and counted `<=>`, `==`, `IN`, `COLLATE`, `DIV`, `MOD`, `REGEXP`, and `RLIKE` operator chains.
+  - **Planner & Index Correctness**: Prevented `find_col_in_list_for` from dropping `Datum::Jsonb` constants or `DataType::Json` columns into empty multi-point scans; disabled `InvertedIndexScan` on root path `'$'` so JSON object/array rows are never dropped; rejected duplicate columns in composite `PRIMARY KEY` / `UNIQUE` / `INDEX` definitions and ignored duplicate-column indexes in `find_matching_btree_index`; fixed online write-only index replacement and quota-exempt rollback cleanup.
+  - **Foreign Keys, Self-Referencing Updates & Triggers**: Fixed self-referencing `UPDATE` modifying referencing and referenced columns together (eliminating double-cascade, `SET NULL` wipe, and false `RESTRICT` rejection) and supported cyclic PK/UNIQUE cascade swaps; avoided cascading/nulling/restricting non-unique parent FKs when sibling parent rows still hold `old_vals` (locking the surviving sibling with `LockMode::Shared`); preserved column collation on trigger `NEW`/`OLD` substitution and rejected `SET NEW.col` in `BEFORE DELETE` triggers.
+  - **Subqueries, Windows, CTEs & DML Parity**: Unwrapped scalar `Datum::Jsonb` in correlated scalar aggregate unnesting (`SUM`/`AVG`); rejected unsupported `IGNORE NULLS` and named window references `OVER (w ...)` (including on 0-row tables); merged recursive branch collations in `WITH RECURSIVE ... UNION`; fixed `GROUP BY` + window function alias shadowing (`ambiguous column`); fixed `DELETE ... USING`, generated PK columns, CTAS, cross-DB/multi-FK enforcement, `COALESCE`/`IF`/`CASE` short-circuiting with correlated subqueries, and in-transaction DDL isolation.
+
+- **Server, HA, Live Migration, Router & CLI (`simpledb-server`, `simpledb-router`, `simpledb-bin`)**:
+  - **Router Storm Protection & Replica Auth Consistency**: Tagged `DbError::TenantSuspended` responses with `X-DB-Tenant-Suspended: 1` so Router only triggers 403 cross-cell topology sync for suspended/migrating tenants (not normal RBAC/ReadOnly 403s), added 250ms reactive-sync debounce for unchanged topologies, and added 100ms-debounced single-shot sync retry on Replica `Unauthorized`/`TenantNotFound` auth misses when `X-DB-Min-LSN` is absent.
+  - **Server, Migration & CLI Fixes**: Hardened cross-cell `/v1/tx/commit` idempotency replay, migration fencing & batch limits, streaming QoS teardown, and demoted-replica health reporting; rejected `simpledb standalone --storage memory://` with `--replicas > 0`; and merged CLI `--ha-enabled` / `--auto-promote` / `--lease-ttl-ms` flags field-by-field onto `--config` `file.ha` instead of discarding file settings.
+
+- **Multi-Language SDKs (Rust, Go, Python, TypeScript, Java)**:
+  - **Security & Large-Stream Support**: Added RFC 3986 path-segment percent-encoding in Rust SDK (`admin_get_tenant`, `admin_diagnostics`, `admin_kill_txn`) and Python SDK (`admin_diagnostics`); replaced Go SDK `QueryStream`'s 16 MiB `bufio.Scanner` cap with unbounded `bufio.Reader.ReadBytes('\n')`.
+  - **Type Fidelity, Error Handling & Transaction Safety**: Fixed Python DB-API `_execute_raw` to only clear dead transactions on `TransactionNotFound` (`404`, code `1305` / SQLSTATE `25000`) while preserving live transactions on ordinary 404 SQL errors like `TableNotFound`; rejected non-finite `NaN`/`Infinity` params client-side across Rust, Python, TypeScript, and Java; enforced top-level-only `$smdb_*` envelopes, `int64`/`uint64`/`BigInt` fidelity (with JSON-safe Prisma normalization), `executemany` chunking (`<= 1000`), and cancel-safe transaction rollback across all 5 SDKs.
+
+---
+
 ## [1.5.0] - 2026-12-08
 
 ### Fixed (P0 / P1 Correctness, Durability, Security & Performance)

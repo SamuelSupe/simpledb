@@ -76,11 +76,19 @@ impl CellPool { pub fn new(cell_id: impl Into<String>, primary_url: String, repl
         let replicas: Vec<_> = g.replicas.iter().filter(|r| if r.url == norm { r.draining.store(true, Ordering::Release); removed = true; false } else { true }).cloned().collect();
         if removed { *g = Arc::new(CellTopology { primary: g.primary.clone(), replicas }); } removed }
     pub fn sync_replicas(&self, desired_urls: &[String]) {
+        self.sync_replicas_marking_demoted(desired_urls, None);
+    }
+    pub fn sync_replicas_marking_demoted(&self, desired_urls: &[String], demoted_url: Option<&str>) {
         let desired: Vec<String> = desired_urls.iter().map(|u| u.trim_end_matches('/').to_string()).collect();
         let (mut g, mut changed) = (self.topology.write(), false); let mut next: Vec<Arc<NodeTarget>> = Vec::with_capacity(desired.len());
         for r in &g.replicas { if r.url != g.primary.url && desired.contains(&r.url) { next.push(r.clone()); }
             else { r.draining.store(true, Ordering::Release); changed = true; } } for url in desired {
-            if url != g.primary.url && !next.iter().any(|r| r.url == url) { next.push(NodeTarget::new(url)); changed = true; } }
+            if url != g.primary.url && !next.iter().any(|r| r.url == url) {
+                let node = NodeTarget::new(url.clone());
+                if demoted_url.is_some_and(|d| d == url) { node.healthy.store(false, Ordering::Release); }
+                next.push(node);
+                changed = true;
+            } }
         if changed { *g = Arc::new(CellTopology { primary: g.primary.clone(), replicas: next }); } }
     pub fn view(&self) -> CellTopologyView { let topo = self.snapshot();
         CellTopologyView { cell_id: self.cell_id.clone(), primary: NodeStatusView::from_target(&topo.primary), replicas: topo.replicas.iter().map(|r| NodeStatusView::from_target(r)).collect() }
@@ -96,6 +104,8 @@ impl CellPool { pub fn new(cell_id: impl Into<String>, primary_url: String, repl
     pub default_cell: Arc<CellPool>, pub cells: DashMap<String, Arc<CellPool>>, pub tenant_cell_ids: DashMap<String, String>, pub client: reqwest::Client,
     cell_ha_configs: DashMap<String, (Option<ObjectStoreConfig>, Option<CoordinatorConfig>)>, watched_cells: DashMap<String, ()>,
     topology_store: RwLock<Option<ObjectStoreClient>>, topology_revision: AtomicU64, topology_nonce: RwLock<Option<String>>, topology_cas_lock: tokio::sync::Mutex<()>,
+    last_sync_started: RwLock<Option<std::time::Instant>>,
+    last_unchanged_reactive_sync: RwLock<Option<std::time::Instant>>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>, _owned_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>, }
 impl RouterDirectory {
     pub fn new(default_cell: Arc<CellPool>) -> Arc<Self> { Self::new_with_tls(default_cell, None).expect("default router HTTP client") }
@@ -108,6 +118,8 @@ impl RouterDirectory {
         cells.insert(default_cell.cell_id.clone(), default_cell.clone()); let dir = Arc::new(Self {
             default_cell, cells, tenant_cell_ids: DashMap::new(), client, cell_ha_configs: DashMap::new(), watched_cells: DashMap::new(),
             topology_store: RwLock::new(None), topology_revision: AtomicU64::new(0), topology_nonce: RwLock::new(None), topology_cas_lock: tokio::sync::Mutex::new(()),
+            last_sync_started: RwLock::new(None),
+            last_unchanged_reactive_sync: RwLock::new(None),
             shutdown_rx: shutdown_rx.clone(), _owned_shutdown_tx: owned_tx, });
         let (poller, mut poll_shutdown) = (dir.clone(), shutdown_rx); tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(200));
@@ -117,6 +129,7 @@ impl RouterDirectory {
             for c in all { let p = poller.clone(); js.spawn(async move { p.probe_cell(&c).await; }); }
             while js.join_next().await.is_some() {} } } } }); Ok(dir) }
     pub fn set_topology_store(&self, store: ObjectStoreClient) { *self.topology_store.write() = Some(store); }
+    pub fn has_topology_store(&self) -> bool { self.topology_store.read().is_some() }
     pub fn topology_revision(&self) -> u64 { self.topology_revision.load(Ordering::Acquire) }
     pub fn export_persisted_topology(&self, revision: u64) -> PersistedRouterTopology {
         let mut cells: Vec<PersistedCellSpec> = self.cells.iter().map(|e| { let (pool, snap) = (e.value(), e.value().snapshot());
@@ -148,10 +161,13 @@ impl RouterDirectory {
                 Some(ex) => {
                     let p = ex.value().clone();
                     let cur_term = p.primary_term();
-                    if allow_term_downgrade || cur_term == 0 || spec.primary_term >= cur_term {
+                    let prev_primary = p.primary().url.clone();
+                    let primary_changed = prev_primary != spec.primary_url.trim_end_matches('/');
+                    let apply_primary = allow_term_downgrade || cur_term == 0 || spec.primary_term >= cur_term;
+                    if apply_primary {
                         p.set_primary_authoritative(spec.primary_url.clone(), spec.primary_term);
                     }
-                    p.sync_replicas(&spec.replica_urls);
+                    p.sync_replicas_marking_demoted(&spec.replica_urls, (apply_primary && primary_changed).then_some(prev_primary.as_str()));
                 }
                 None => {
                     let p = CellPool::new(spec.cell_id.clone(), spec.primary_url.clone(), spec.replica_urls.clone());
@@ -175,33 +191,42 @@ impl RouterDirectory {
         *self.topology_nonce.write() = snap.write_nonce.clone();
         self.apply_topology_preserve_higher_terms(snap, false);
     }
-    async fn apply_loaded_topology(self: &Arc<Self>, topo: PersistedRouterTopology) {
+    async fn apply_loaded_topology(self: &Arc<Self>, topo: PersistedRouterTopology) -> Vec<Arc<CellPool>> {
+        self.apply_topology_preserve_higher_terms(&topo, false);
         self.topology_revision.store(topo.revision, Ordering::Release);
         *self.topology_nonce.write() = topo.write_nonce;
+        let mut to_probe = Vec::with_capacity(topo.cells.len());
         for spec in topo.cells {
-            let pool = match self.cells.get(&spec.cell_id) { Some(ex) => { let p = ex.value().clone();
-            if p.primary_term() == 0 || spec.primary_term >= p.primary_term() { p.set_primary_authoritative(spec.primary_url, spec.primary_term); }
-            p.sync_replicas(&spec.replica_urls); p } None => {
-            let p = CellPool::new(spec.cell_id.clone(), spec.primary_url, spec.replica_urls);
-            if spec.primary_term > 0 { p.primary_term.store(spec.primary_term, Ordering::Release); }
-            self.cells.insert(spec.cell_id.clone(), p.clone()); p } };
-            if spec.ha_storage.is_some() || spec.ha_coordinator.is_some() { self.ensure_cell_ha_watcher(spec.cell_id, spec.ha_storage, spec.ha_coordinator).await; }
-            self.probe_cell(&pool).await; }
-        self.tenant_cell_ids.retain(|slug, _| topo.tenant_bindings.contains_key(slug));
-        for (slug, cid) in topo.tenant_bindings { if self.cells.contains_key(&cid) { self.tenant_cell_ids.insert(slug, cid); } } }
+            if let Some(pool) = self.get_cell(&spec.cell_id) { to_probe.push(pool); }
+            if spec.ha_storage.is_some() || spec.ha_coordinator.is_some() {
+                self.ensure_cell_ha_watcher(spec.cell_id, spec.ha_storage, spec.ha_coordinator).await;
+            }
+        }
+        to_probe
+    }
+    pub async fn probe_cells_concurrently(self: &Arc<Self>, pools: Vec<Arc<CellPool>>) {
+        let mut js = tokio::task::JoinSet::new();
+        for pool in pools {
+            let dir = self.clone();
+            js.spawn(async move { dir.probe_cell(&pool).await; });
+        }
+        while js.join_next().await.is_some() {}
+    }
     /// Atomically mutates topology on an isolated draft and commits to live in-memory routing ONLY after object-store CAS succeeds.
     pub async fn cas_mutate_draft<R>(self: &Arc<Self>, mut mutate_draft: impl FnMut(&mut PersistedRouterTopology) -> R) -> DbResult<R> {
+        let _guard = self.topology_cas_lock.lock().await;
         let Some(store) = self.topology_store.read().clone() else {
             let mut draft = self.export_persisted_topology(self.topology_revision.load(Ordering::Acquire));
             let out = mutate_draft(&mut draft);
             self.apply_topology_preserve_higher_terms(&draft, false);
             return Ok(out);
         };
-        let _guard = self.topology_cas_lock.lock().await;
         for _ in 0..32 {
             let cur_rev = self.topology_revision.load(Ordering::Acquire);
             if let Some(newer) = self.load_latest_topology_from_store(&store, cur_rev).await? && newer.revision > cur_rev {
-                self.apply_loaded_topology(newer).await;
+                let pools = self.apply_loaded_topology(newer).await;
+                let dir = self.clone();
+                tokio::spawn(async move { dir.probe_cells_concurrently(pools).await; });
             }
             let base_rev = self.topology_revision.load(Ordering::Acquire);
             let mut next_topo = self.export_persisted_topology(base_rev + 1);
@@ -251,9 +276,14 @@ impl RouterDirectory {
         Err(DbError::ServerBusy("router topology CAS contention exceeded retry budget".into()))
     }
     pub async fn cas_mutate_topology<R>(self: &Arc<Self>, mut mutate: impl FnMut(&Arc<Self>) -> R) -> DbResult<R> {
+        let _guard = self.topology_cas_lock.lock().await;
         let Some(store) = self.topology_store.read().clone() else { return Ok(mutate(self)); };
-        let _guard = self.topology_cas_lock.lock().await; for _ in 0..32 { let cur_rev = self.topology_revision.load(Ordering::Acquire);
-            if let Some(newer) = self.load_latest_topology_from_store(&store, cur_rev).await? && newer.revision > cur_rev { self.apply_loaded_topology(newer).await; }
+        for _ in 0..32 { let cur_rev = self.topology_revision.load(Ordering::Acquire);
+            if let Some(newer) = self.load_latest_topology_from_store(&store, cur_rev).await? && newer.revision > cur_rev {
+                let pools = self.apply_loaded_topology(newer).await;
+                let dir = self.clone();
+                tokio::spawn(async move { dir.probe_cells_concurrently(pools).await; });
+            }
             let base_rev = self.topology_revision.load(Ordering::Acquire);
             let prev_snap = self.export_persisted_topology(base_rev);
             let parent_nonce = prev_snap.write_nonce.clone();
@@ -287,6 +317,7 @@ impl RouterDirectory {
                 }
                 self.topology_revision.store(next_rev, Ordering::Release);
                 *self.topology_nonce.write() = Some(my_nonce);
+                *self.last_unchanged_reactive_sync.write() = None;
                 if next_rev > ROUTER_TOPOLOGY_KEEP_VERSIONS {
                     for r in live_revs {
                         if r + ROUTER_TOPOLOGY_KEEP_VERSIONS <= next_rev {
@@ -301,10 +332,52 @@ impl RouterDirectory {
         Err(DbError::ServerBusy("router topology CAS contention exceeded retry budget".into())) }
     pub async fn persist_topology(self: &Arc<Self>) -> DbResult<()> { self.cas_mutate_topology(|_| ()).await }
     pub async fn sync_topology_from_store(self: &Arc<Self>) -> DbResult<bool> {
-        let Some(store) = self.topology_store.read().clone() else { return Ok(false); }; let _guard = self.topology_cas_lock.lock().await;
-        let cur_rev = self.topology_revision.load(Ordering::Acquire);
-        let Some(topo) = self.load_latest_topology_from_store(&store, cur_rev).await? else { return Ok(false); };
-        if topo.revision <= cur_rev { return Ok(false); } self.apply_loaded_topology(topo).await; Ok(true) }
+        let Some(store) = self.topology_store.read().clone() else { return Ok(false); };
+        let pools = {
+            let _guard = self.topology_cas_lock.lock().await;
+            let started = std::time::Instant::now();
+            let cur_rev = self.topology_revision.load(Ordering::Acquire);
+            let loaded = self.load_latest_topology_from_store(&store, cur_rev).await?;
+            *self.last_sync_started.write() = Some(started);
+            *self.last_unchanged_reactive_sync.write() = None;
+            let Some(topo) = loaded else { return Ok(false); };
+            if topo.revision <= cur_rev { return Ok(false); }
+            self.apply_loaded_topology(topo).await
+        };
+        self.probe_cells_concurrently(pools).await;
+        Ok(true)
+    }
+    pub async fn sync_topology_if_stale(self: &Arc<Self>, min_started: std::time::Instant) -> DbResult<bool> {
+        const REACTIVE_SYNC_COOLDOWN: Duration = Duration::from_millis(250);
+        let Some(store) = self.topology_store.read().clone() else { return Ok(false); };
+        if self.last_unchanged_reactive_sync.read().is_some_and(|t| t.elapsed() < REACTIVE_SYNC_COOLDOWN) {
+            return Ok(false);
+        }
+        let pools = {
+            let _guard = self.topology_cas_lock.lock().await;
+            if self.last_sync_started.read().is_some_and(|t| t >= min_started) { return Ok(false); }
+            if self.last_unchanged_reactive_sync.read().is_some_and(|t| t.elapsed() < REACTIVE_SYNC_COOLDOWN) {
+                return Ok(false);
+            }
+            let started = std::time::Instant::now();
+            let cur_rev = self.topology_revision.load(Ordering::Acquire);
+            let loaded = self.load_latest_topology_from_store(&store, cur_rev).await?;
+            *self.last_sync_started.write() = Some(started);
+            let Some(topo) = loaded else {
+                *self.last_unchanged_reactive_sync.write() = Some(std::time::Instant::now());
+                return Ok(false);
+            };
+            if topo.revision <= cur_rev {
+                *self.last_unchanged_reactive_sync.write() = Some(std::time::Instant::now());
+                return Ok(false);
+            }
+            *self.last_unchanged_reactive_sync.write() = None;
+            self.apply_loaded_topology(topo).await
+        };
+        let dir = self.clone();
+        tokio::spawn(async move { dir.probe_cells_concurrently(pools).await; });
+        Ok(true)
+    }
     pub fn record_cell_ha_config(&self, cell_id: String, ha_storage: Option<ObjectStoreConfig>, ha_coordinator: Option<CoordinatorConfig>) {
         if ha_storage.is_some() || ha_coordinator.is_some() { self.cell_ha_configs.insert(cell_id, (ha_storage, ha_coordinator)); } }
     pub async fn ensure_cell_ha_watcher(self: &Arc<Self>, cell_id: String, ha_storage: Option<ObjectStoreConfig>, ha_coordinator: Option<CoordinatorConfig>) -> Option<tokio::task::JoinHandle<()>> {

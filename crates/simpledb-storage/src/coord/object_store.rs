@@ -1,4 +1,4 @@
-use std::time::Duration; use async_trait::async_trait; use bytes::Bytes; use simpledb_common::{DbError, DbResult, Epoch};
+use std::time::{Duration, Instant}; use async_trait::async_trait; use bytes::Bytes; use simpledb_common::{DbError, DbResult, Epoch};
 use tokio::sync::{mpsc, watch};
 use crate::coord::{ClaimedLease, LeaseBackend, LeaseWatchEvent, ManifestEntryRef, MetadataCommitBackend, WalEntryRef};
 use crate::lease::{LeaseCoordinator, LeaseRecord}; use crate::manifest::{Manifest, load_latest_manifest, manifest_path, parse_manifest_id};
@@ -6,13 +6,20 @@ use crate::store::{ConditionalPutError, ObjectStoreClient}; use crate::wal::{par
 pub type ObjectStoreLeaseBackend = LeaseCoordinator;
 #[async_trait] impl LeaseBackend for LeaseCoordinator {
     async fn try_claim_term_only(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
-        Ok(LeaseCoordinator::try_claim_term_only(self, leader_id, advertise_url, writer_epoch, ttl_ms).await?.map(|record| ClaimedLease { record, backend_lease_id: None }))
+        let claimed_at = Instant::now();
+        Ok(LeaseCoordinator::try_claim_term_only(self, leader_id, advertise_url, writer_epoch, ttl_ms).await?.map(|record| ClaimedLease { record, backend_lease_id: None, claimed_at }))
         }
     async fn try_claim_term_after(&self, expected_term: u64, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
         if self.latest_claimed_term().await? != expected_term { return Ok(None); }
-        Ok(LeaseCoordinator::try_claim_specific_term(self, expected_term + 1, leader_id, advertise_url, writer_epoch, ttl_ms).await?.map(|record| ClaimedLease { record, backend_lease_id: None }))
+        let claimed_at = Instant::now();
+        Ok(LeaseCoordinator::try_claim_specific_term(self, expected_term + 1, leader_id, advertise_url, writer_epoch, ttl_ms).await?.map(|record| ClaimedLease { record, backend_lease_id: None, claimed_at }))
         }
-    async fn publish_lease(&self, claimed: &ClaimedLease) -> DbResult<bool> { LeaseCoordinator::publish_lease(self, &claimed.record).await }
+    async fn publish_lease(&self, claimed: &mut ClaimedLease) -> DbResult<bool> {
+        let pub_started = Instant::now();
+        claimed.record.lease_seq = claimed.record.lease_seq.max(2);
+        let ok = LeaseCoordinator::publish_lease(self, &claimed.record).await?;
+        if ok { claimed.claimed_at = pub_started; }
+        Ok(ok) }
     async fn renew_lease(&self, claimed: &mut ClaimedLease, writer_epoch: Epoch) -> DbResult<bool> { LeaseCoordinator::renew_lease(self, &mut claimed.record, writer_epoch).await }
     async fn revoke_lease(&self, _claimed: &ClaimedLease) -> DbResult<()> { Ok(()) }
     async fn read_published_lease(&self) -> DbResult<Option<LeaseRecord>> { LeaseCoordinator::read_published_lease(self).await }
@@ -86,4 +93,4 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
         Ok(seqs.into_iter().map(|(wal_seq, object_path)| WalEntryRef { wal_seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path, is_fence_marker: false, content_digest: None }).collect())
         } async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> { let path = wal_path(seq);
         Ok(self.store.get(&path).await?.map(|_| WalEntryRef { wal_seq: seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path: path, is_fence_marker: false, content_digest: None }))
-        } async fn prune_wal_index_le(&self, _max_wal_seq: u64) -> DbResult<()> { Ok(()) } }
+        } async fn prune_wal_index_le(&self, _max_wal_seq: u64, _expected_epoch: Epoch) -> DbResult<()> { Ok(()) } }

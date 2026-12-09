@@ -220,7 +220,7 @@ async fn audit_round4_all_12_sql_severe_bug_regressions() {
 
     // R4-Q9: SQL 3VL BETWEEN / NOT BETWEEN with NULL bounds + SUBSTRING edge cases
     assert_eq!(q("SELECT 1 NOT BETWEEN 5 AND NULL, 10 NOT BETWEEN NULL AND 5, 1 BETWEEN 5 AND NULL").await.unwrap().rows, vec![vec![Datum::Bool(true), Datum::Bool(true), Datum::Bool(false)]]);
-    assert_eq!(q("SELECT SUBSTRING('abc', -9223372036854775808), SUBSTRING('abc', 1, NULL)").await.unwrap().rows, vec![vec![Datum::String("abc".into()), Datum::Null]]);
+    assert_eq!(q("SELECT SUBSTRING('abc', -9223372036854775808), SUBSTRING('abc', -2), SUBSTRING('abc', 1, NULL)").await.unwrap().rows, vec![vec![Datum::String("".into()), Datum::String("bc".into()), Datum::Null]]);
 
     // R4-Q10: MV index fractional range bound & Inverted index CAST/container unquote accuracy
     q("CREATE TABLE mv_r (id INT PRIMARY KEY, doc JSON, KEY idx_mv ((CAST(doc->'$.nums' AS SIGNED ARRAY))))").await.unwrap();

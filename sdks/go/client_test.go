@@ -2,6 +2,7 @@ package simpledb
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -195,10 +196,232 @@ func TestLooksLikeWriteEdgeCases(t *testing.T) {
 		{"SELECT --1", false},
 		{"/*+ MAX_EXECUTION_TIME(500) */ SELECT 1", false},
 		{"/*!50000 SELECT 1 */", false},
+		{"/*!50000*/ INSERT INTO t VALUES (1)", true},
+		{"/*!50000 */ SELECT 1", false},
+		{"@@@ unknown", true},
+		{"   /* only comment */ ", false},
 	}
 	for _, tc := range cases {
 		if got := looksLikeWrite(tc.sql); got != tc.want {
 			t.Fatalf("looksLikeWrite(%q) = %v, want %v", tc.sql, got, tc.want)
 		}
 	}
+}
+
+func TestV17Int64FidelityTimeEnvelopeAndCancelledCtxRollback(t *testing.T) {
+	var rollbackCalled atomic.Int32
+	var capturedBody string
+	const bigID int64 = 9007199254740993 // 2^53 + 1 (corrupted if decoded as float64)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/query":
+			b := make([]byte, 4096)
+			n, _ := r.Body.Read(b)
+			capturedBody = string(b[:n])
+			_, _ = w.Write([]byte(`{"columns":[{"name":"id","type":"BIGINT"},{"name":"ratio","type":"DOUBLE"}],"rows":[[9007199254740993,1.5]],"rows_affected":0,"lsn":5,"node_role":"primary","execution_ms":0.1}`))
+		case "/v1/tx/begin":
+			_, _ = w.Write([]byte(`{"tx_id":"tx-cancel","read_lsn":5,"expires_in_secs":30,"node_role":"primary"}`))
+		case "/v1/tx/rollback":
+			rollbackCalled.Add(1)
+			_, _ = w.Write([]byte(`{"rolled_back":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{URL: srv.URL, DisableRetries: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ts := time.Date(2026, 5, 1, 10, 20, 30, 0, time.UTC)
+	res, err := c.Query(context.Background(), "SELECT id, ratio FROM t WHERE ts = ?", []any{ts}, nil)
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	gotID, ok := res.Rows[0][0].(int64)
+	if !ok || gotID != bigID {
+		t.Fatalf("expected exact int64 %d, got %T (%v)", bigID, res.Rows[0][0], res.Rows[0][0])
+	}
+	gotFloat, ok := res.Rows[0][1].(float64)
+	if !ok || gotFloat != 1.5 {
+		t.Fatalf("expected float64 1.5, got %T (%v)", res.Rows[0][1], res.Rows[0][1])
+	}
+	if want := `"$smdb_timestamp":"2026-05-01 10:20:30"`; len(capturedBody) == 0 || !containsStr(capturedBody, want) {
+		t.Fatalf("expected typed timestamp envelope %s in body, got: %s", want, capturedBody)
+	}
+
+	// WithTransaction MUST still send rollback on server even if caller ctx was cancelled inside fn!
+	ctx, cancel := context.WithCancel(context.Background())
+	_, err = c.WithTransaction(ctx, nil, func(tx *Tx) error {
+		cancel()
+		return ctx.Err()
+	})
+	if err == nil {
+		t.Fatalf("expected cancelled context error")
+	}
+	if got := rollbackCalled.Load(); got != 1 {
+		t.Fatalf("expected server rollback call even after ctx cancel, got %d", got)
+	}
+}
+
+func TestV18TopLevelOnlyEnvelopesAndNilBytes(t *testing.T) {
+	ts := time.Date(2026, 5, 1, 10, 20, 30, 0, time.UTC)
+	var nilBytes []byte
+	payload := map[string]any{
+		"sql": "INSERT INTO docs VALUES (?, ?, ?, ?)",
+		"params": []any{
+			nilBytes,
+			[]byte{0xde, 0xad},
+			ts,
+			map[string]any{
+				"createdAt": ts,
+				"raw":       []byte{0xca, 0xfe},
+				"empty":     nilBytes,
+				"list":      []any{ts, []byte{0x01}},
+			},
+		},
+	}
+	norm := normalizePayload(payload).(map[string]any)
+	params := norm["params"].([]any)
+	if params[0] != nil {
+		t.Fatalf("expected nil []byte top-level param to become nil (JSON null), got %#v", params[0])
+	}
+	hexEnv, ok := params[1].(map[string]string)
+	if !ok || hexEnv["$smdb_hex"] != "dead" {
+		t.Fatalf("expected top-level []byte to use $smdb_hex envelope, got %#v", params[1])
+	}
+	tsEnv, ok := params[2].(map[string]string)
+	if !ok || tsEnv["$smdb_timestamp"] != "2026-05-01 10:20:30" {
+		t.Fatalf("expected top-level time.Time to use $smdb_timestamp envelope, got %#v", params[2])
+	}
+	doc := params[3].(map[string]any)
+	if _, isStr := doc["createdAt"].(string); !isStr {
+		t.Fatalf("expected nested time.Time to encode as plain string (no $smdb_* envelope), got %#v", doc["createdAt"])
+	}
+	if rawStr, ok := doc["raw"].(string); !ok || rawStr != "cafe" {
+		t.Fatalf("expected nested []byte to encode as plain hex string (no $smdb_* envelope), got %#v", doc["raw"])
+	}
+	if doc["empty"] != nil {
+		t.Fatalf("expected nested nil []byte to encode as nil, got %#v", doc["empty"])
+	}
+	list := doc["list"].([]any)
+	if _, isStr := list[0].(string); !isStr {
+		t.Fatalf("expected nested slice time.Time to be plain string, got %#v", list[0])
+	}
+}
+
+func TestV19Uint64JSONFidelityAndCommitCancelAmbiguity(t *testing.T) {
+	// 1. normalizeJSONValue preserves u64::MAX (uint64) and >u64::MAX (json.Number) without lossy float64 rounding
+	raw := []byte(`{"u64":18446744073709551615,"huge":123456789012345678901234567890,"i64":-9223372036854775808,"flt":1.5}`)
+	var parsed map[string]any
+	if err := decodeJSONWithNumbers(raw, &parsed); err != nil {
+		t.Fatalf("decodeJSONWithNumbers: %v", err)
+	}
+	norm := normalizeJSONValue(parsed).(map[string]any)
+	if u, ok := norm["u64"].(uint64); !ok || u != ^uint64(0) {
+		t.Fatalf("expected exact uint64 max, got %T %v", norm["u64"], norm["u64"])
+	}
+	if jn, ok := norm["huge"].(json.Number); !ok || jn.String() != "123456789012345678901234567890" {
+		t.Fatalf("expected exact json.Number for >uint64 integer, got %T %v", norm["huge"], norm["huge"])
+	}
+	if i, ok := norm["i64"].(int64); !ok || i != -9223372036854775808 {
+		t.Fatalf("expected exact int64 min, got %T %v", norm["i64"], norm["i64"])
+	}
+	if f, ok := norm["flt"].(float64); !ok || f != 1.5 {
+		t.Fatalf("expected float64 1.5, got %T %v", norm["flt"], norm["flt"])
+	}
+
+	// 2. Tx.Commit cancelled during retry backoff after ambiguous 503 marks t.closed=true so WithTransaction does NOT send Rollback!
+	var commitHits, rollbackHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/tx/begin":
+			_, _ = w.Write([]byte(`{"tx_id":"tx-v19-cancel","read_lsn":1,"expires_in_secs":30}`))
+		case "/v1/tx/commit":
+			atomic.AddInt32(&commitHits, 1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":1105,"sql_state":"HY000","message":"overloaded","retryable":true}}`))
+		case "/v1/tx/rollback":
+			atomic.AddInt32(&rollbackHits, 1)
+			_, _ = w.Write([]byte(`{"rolled_back":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(Config{URL: srv.URL, MaxRetries: 3, BaseBackoff: 500 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	_, err = cli.WithTransaction(ctx, nil, func(tx *Tx) error { return nil })
+	if err == nil {
+		t.Fatalf("expected error on ambiguous 503 commit cancelled during backoff")
+	}
+	if atomic.LoadInt32(&commitHits) != 1 {
+		t.Fatalf("expected 1 commit attempt before cancel, got %d", commitHits)
+	}
+	if atomic.LoadInt32(&rollbackHits) != 0 {
+		t.Fatalf("ambiguous commit cancelled during backoff MUST NOT send rollback; got %d rollbacks", rollbackHits)
+	}
+}
+
+func TestV20QueryStreamOver16MiBLine(t *testing.T) {
+	// Construct an NDJSON row exceeding 17 MiB (above old 16 MiB bufio.Scanner limit) plus a final row with no trailing newline.
+	const bigLen = 17*1024*1024 + 128
+	bigStr := make([]byte, bigLen)
+	for i := range bigStr {
+		bigStr[i] = 'a'
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = w.Write([]byte(`{"columns":[{"name":"id","type":"INT"},{"name":"payload","type":"TEXT"}],"lsn":42,"node_role":"primary"}` + "\n"))
+		_, _ = w.Write([]byte(`[1,"`))
+		_, _ = w.Write(bigStr)
+		_, _ = w.Write([]byte("\"]\n[2,\"tail-no-newline\"]"))
+	}))
+	defer srv.Close()
+
+	cli, err := NewClient(Config{URL: srv.URL, DisableRetries: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	var rows [][]any
+	hdr, err := cli.QueryStream(context.Background(), "SELECT id, payload FROM big_rows", nil, nil, func(row []any) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("QueryStream failed on >16 MiB line: %v", err)
+	}
+	if hdr == nil || hdr.LSN != 42 {
+		t.Fatalf("unexpected header: %#v", hdr)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 streamed rows, got %d", len(rows))
+	}
+	s0, ok := rows[0][1].(string)
+	if !ok || len(s0) != bigLen {
+		t.Fatalf("expected row 0 string len %d, got ok=%v len=%d", bigLen, ok, len(s0))
+	}
+	if s1, ok := rows[1][1].(string); !ok || s1 != "tail-no-newline" {
+		t.Fatalf("expected trailing row without newline, got %#v", rows[1])
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(sub) == 0 || indexStr(s, sub) >= 0)
+}
+
+func indexStr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
 }

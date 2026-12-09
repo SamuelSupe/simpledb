@@ -282,6 +282,8 @@ func stripLeadingSQLNoise(sql string) string {
 			} else {
 				return ""
 			}
+		} else if strings.HasPrefix(s, "*/") {
+			s = s[2:]
 		} else if strings.HasPrefix(s, "(") {
 			s = s[1:]
 		} else {
@@ -311,7 +313,7 @@ func looksLikeWrite(sql string) bool {
 		return strings.Contains(u, "INSERT") || strings.Contains(u, "UPDATE") || strings.Contains(u, "DELETE") || strings.Contains(u, "REPLACE") ||
 			strings.Contains(u, "FOR UPDATE") || strings.Contains(u, "FOR SHARE") || strings.Contains(u, "LOCK IN SHARE MODE")
 	default:
-		return first != ""
+		return true
 	}
 }
 
@@ -365,34 +367,105 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, o
 	return c.doJSONWithTx(ctx, method, path, payload, opts, idem, "", allowRetry)
 }
 
-func normalizePayload(v any) any {
+func normalizeNestedJSON(v any) any {
 	switch x := v.(type) {
 	case []byte:
-		return map[string]string{"$smdb_hex": hex.EncodeToString(x)}
+		if x == nil {
+			return nil
+		}
+		return hex.EncodeToString(x)
+	case time.Time:
+		return x.UTC().Format(time.RFC3339Nano)
+	case *time.Time:
+		if x == nil {
+			return nil
+		}
+		return x.UTC().Format(time.RFC3339Nano)
 	case []any:
+		if x == nil {
+			return nil
+		}
 		out := make([]any, len(x))
 		for i, item := range x {
-			out[i] = normalizePayload(item)
+			out[i] = normalizeNestedJSON(item)
 		}
 		return out
+	case map[string]any:
+		if x == nil {
+			return nil
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeNestedJSON(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func normalizeParam(v any) any {
+	switch x := v.(type) {
+	case []byte:
+		if x == nil {
+			return nil
+		}
+		return map[string]string{"$smdb_hex": hex.EncodeToString(x)}
+	case time.Time:
+		return map[string]string{"$smdb_timestamp": x.UTC().Format("2006-01-02 15:04:05.999999")}
+	case *time.Time:
+		if x == nil {
+			return nil
+		}
+		return map[string]string{"$smdb_timestamp": x.UTC().Format("2006-01-02 15:04:05.999999")}
+	case []any:
+		return normalizeNestedJSON(x)
+	case map[string]any:
+		return normalizeNestedJSON(x)
+	default:
+		return v
+	}
+}
+
+func normalizeParams(params []any) []any {
+	if params == nil {
+		return []any{}
+	}
+	out := make([]any, len(params))
+	for i, item := range params {
+		out[i] = normalizeParam(item)
+	}
+	return out
+}
+
+func normalizePayload(v any) any {
+	switch x := v.(type) {
 	case []Statement:
 		out := make([]map[string]any, len(x))
 		for i, st := range x {
-			params := st.Params
-			if params == nil {
-				params = []any{}
-			}
-			out[i] = map[string]any{"sql": st.SQL, "params": normalizePayload(params)}
+			out[i] = map[string]any{"sql": st.SQL, "params": normalizeParams(st.Params)}
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = normalizePayload(val)
+			if k == "params" {
+				if ps, ok := val.([]any); ok {
+					out[k] = normalizeParams(ps)
+					continue
+				}
+			}
+			if (k == "queries" || k == "statements") {
+				if sts, ok := val.([]Statement); ok {
+					out[k] = normalizePayload(sts)
+					continue
+				}
+			}
+			out[k] = val
 		}
 		return out
 	default:
-		return v
+		return normalizeParam(v)
 	}
 }
 
@@ -510,6 +583,52 @@ func (c *Client) Query(ctx context.Context, sql string, params []any, opts *Quer
 	return c.queryInternal(ctx, sql, params, "", opts)
 }
 
+func normalizeJSONValue(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			if i, err := x.Int64(); err == nil {
+				return i
+			}
+			if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+				return u
+			}
+			return x
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return s
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeJSONValue(item)
+		}
+		return x
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalizeJSONValue(val)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func decodeJSONWithNumbers(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
+func normalizeRows(rows [][]any) {
+	for i := range rows {
+		for j := range rows[i] {
+			rows[i][j] = normalizeJSONValue(rows[i][j])
+		}
+	}
+}
+
 func (c *Client) queryInternal(ctx context.Context, sql string, params []any, txID string, opts *QueryOptions) (*QueryResult, error) {
 	if params == nil {
 		params = []any{}
@@ -536,9 +655,10 @@ func (c *Client) queryInternal(ctx context.Context, sql string, params []any, tx
 		return nil, err
 	}
 	var out QueryResult
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := decodeJSONWithNumbers(raw, &out); err != nil {
 		return nil, err
 	}
+	normalizeRows(out.Rows)
 	out.TraceID = hdr.Get("X-DB-Trace-Id")
 	c.observeLSN(out.LSN)
 	return &out, nil
@@ -561,8 +681,11 @@ func (c *Client) QueryBatch(ctx context.Context, queries []Statement, opts *Quer
 		return nil, err
 	}
 	var out QueryBatchResult
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := decodeJSONWithNumbers(raw, &out); err != nil {
 		return nil, err
+	}
+	for i := range out.Results {
+		normalizeRows(out.Results[i].Rows)
 	}
 	c.observeLSN(out.LSN)
 	return &out, nil
@@ -598,8 +721,11 @@ func (c *Client) TxBatch(ctx context.Context, statements []Statement, txOpts *Tx
 		return nil, err
 	}
 	var out BatchTxResult
-	if err := json.Unmarshal(raw, &out); err != nil {
+	if err := decodeJSONWithNumbers(raw, &out); err != nil {
 		return nil, err
+	}
+	for i := range out.Results {
+		normalizeRows(out.Results[i].Rows)
 	}
 	c.observeLSN(out.CommitLSN)
 	return &out, nil
@@ -642,31 +768,51 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 		return nil, parseAPIError(resp.StatusCode, raw)
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	if !scanner.Scan() {
-		if err := scanner.Err(); err != nil {
-			return nil, err
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	readLine := func() ([]byte, error) {
+		for {
+			raw, err := reader.ReadBytes('\n')
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			line := bytes.TrimSpace(raw)
+			if len(line) > 0 {
+				return line, nil
+			}
+			if errors.Is(err, io.EOF) {
+				return nil, io.EOF
+			}
 		}
-		return nil, errors.New("simpledb: empty NDJSON stream")
+	}
+	hdrLine, err := readLine()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("simpledb: empty NDJSON stream")
+		}
+		return nil, err
 	}
 	var hdr StreamHeader
-	if err := json.Unmarshal(scanner.Bytes(), &hdr); err != nil {
+	if err := json.Unmarshal(hdrLine, &hdr); err != nil {
 		return nil, err
 	}
 	c.observeLSN(hdr.LSN)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
+	for {
+		line, err := readLine()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return &hdr, nil
+			}
+			return &hdr, err
 		}
 		var row []any
-		if err := json.Unmarshal(line, &row); err != nil {
+		if err := decodeJSONWithNumbers(line, &row); err != nil {
 			return &hdr, err
+		}
+		for i := range row {
+			row[i] = normalizeJSONValue(row[i])
 		}
 		if err := onRow(row); err != nil {
 			return &hdr, err
 		}
 	}
-	return &hdr, scanner.Err()
 }

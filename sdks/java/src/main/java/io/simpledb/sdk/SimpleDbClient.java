@@ -98,7 +98,7 @@ public final class SimpleDbClient implements AutoCloseable {
     QueryResult queryInternal(String sql, List<Object> params, String txId, String traceparent) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("sql", sql);
-        body.put("params", params == null ? List.of() : params);
+        body.put("params", MiniJson.sqlParams(params));
         if (txId != null) body.put("tx_id", txId);
         boolean isWrite = txId == null && looksLikeWrite(sql);
         ResponseEnvelope env = sendJson("POST", "/v1/query", body, isWrite, txId == null, traceparent, txId);
@@ -113,7 +113,7 @@ public final class SimpleDbClient implements AutoCloseable {
         boolean hasWrite = false;
         for (Statement st : statements) {
             if (looksLikeWrite(st.sql())) hasWrite = true;
-            qs.add(Map.of("sql", st.sql(), "params", st.params() == null ? List.of() : st.params()));
+            qs.add(Map.of("sql", st.sql(), "params", MiniJson.sqlParams(st.params())));
         }
         ResponseEnvelope env = sendJson("POST", "/v1/query/batch", Map.of("queries", qs), false, !hasWrite, null, null);
         observeLsn(QueryResult.asLong(env.body.get("lsn"), 0L));
@@ -130,7 +130,7 @@ public final class SimpleDbClient implements AutoCloseable {
     public long txBatch(List<Statement> statements, String isolation) {
         List<Map<String, Object>> stmts = new ArrayList<>(statements.size());
         for (Statement st : statements) {
-            stmts.add(Map.of("sql", st.sql(), "params", st.params() == null ? List.of() : st.params()));
+            stmts.add(Map.of("sql", st.sql(), "params", MiniJson.sqlParams(st.params())));
         }
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("statements", stmts);
@@ -145,7 +145,7 @@ public final class SimpleDbClient implements AutoCloseable {
     public Map<String, Object> queryStream(String sql, List<Object> params, Consumer<List<Object>> onRow) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("sql", sql);
-        body.put("params", params == null ? List.of() : params);
+        body.put("params", MiniJson.sqlParams(params));
         HttpRequest req = buildRequest("POST", "/v1/query/stream", MiniJson.stringify(body), null, null, null);
         try {
             HttpResponse<java.io.InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
@@ -321,6 +321,8 @@ public final class SimpleDbClient implements AutoCloseable {
             } else if (s.startsWith("/*")) {
                 int end = s.indexOf("*/", 2);
                 s = end < 0 ? "" : s.substring(end + 2);
+            } else if (s.startsWith("*/")) {
+                s = s.substring(2);
             } else if (s.startsWith("(")) {
                 s = s.substring(1);
             } else {
@@ -339,7 +341,7 @@ public final class SimpleDbClient implements AutoCloseable {
             else break;
         }
         String first = t.substring(0, end).toUpperCase();
-        if (first.isEmpty()) return false;
+        if (first.isEmpty()) return true;
         return switch (first) {
             case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN" -> {
                 String u = t.replaceAll("\\s+", " ").toUpperCase();

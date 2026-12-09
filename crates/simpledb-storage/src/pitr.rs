@@ -31,9 +31,11 @@ pub(crate) async fn discover_offline_epoch_history(src: &ObjectStoreClient, all_
         .map(|(_, _, p)| p.clone())
         .collect();
     let tip_decoded: Vec<(String, Manifest)> = stream::iter(tip_candidates).map(|p| { let s = src.clone(); async move { s.get(&p).await?.map(|r| Manifest::decode(&r).map(|m| (p, m))).transpose() } }).buffered(16).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
-    let (tip_path, tip_manifest) = tip_decoded.into_iter().max_by_key(|(_, m)| {
-        let ep_wal = wal_max_by_epoch.get(&m.writer_epoch).copied().unwrap_or(0);
-        (ep_wal > 0, m.writer_epoch, m.manifest_id, m.last_flushed_wal_seq.max(ep_wal), m.last_flushed_ts)
+    let (tip_path, tip_manifest) = tip_decoded.into_iter().max_by(|(pa, ma), (pb, mb)| {
+        let ep_wal_a = wal_max_by_epoch.get(&ma.writer_epoch).copied().unwrap_or(0);
+        let ep_wal_b = wal_max_by_epoch.get(&mb.writer_epoch).copied().unwrap_or(0);
+        (ep_wal_a > 0, ma.writer_epoch, ma.manifest_id, pa.as_str())
+            .cmp(&(ep_wal_b > 0, mb.writer_epoch, mb.manifest_id, pb.as_str()))
     }).ok_or_else(|| DbError::Storage("source storage has no manifest to restore".into()))?;
     let (mut chain, mut visited, tip_epoch, wal_history, mut cur_opt) = (vec![(tip_manifest.manifest_id, tip_path.clone())], HashSet::from([tip_path]), tip_manifest.writer_epoch, tip_manifest.epoch_wal_history.clone(), tip_manifest.prev_manifest_path);
     while let Some(path) = cur_opt { if !visited.insert(path.clone()) { break; }
@@ -66,15 +68,82 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
             let mut ws: Vec<(u64, String)> = src.list_prefix("wal/").await?.into_iter().filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).collect();
             ms.sort_by_key(|(id, _)| *id); ws.sort_by_key(|(s, _)| *s); (ms, ws) } };
     if manifest_paths.is_empty() { return Err(DbError::Storage("source storage has no manifest to restore".into())); }
-    let mut wal_cache: HashMap<usize, WalSegment> = HashMap::new(); let target_lsn = match target { PitrTarget::Lsn(l) => l,
-        PitrTarget::TimestampMs(ts_ms) => { let (mut lo, mut hi) = (0usize, wal_paths.len()); while lo < hi { let mid = lo + (hi - lo) / 2;
-            if load_wal_cached(&src, &wal_paths, &mut wal_cache, mid).await?.map_or(0, |s| s.commit_unix_ms) <= ts_ms { lo = mid + 1; } else { hi = mid; }
-            } let mut best = None; for i in (0..lo).rev() {
-            if let Some(seg) = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await? && !seg.is_fence_marker && seg.commit_unix_ms > 0 && seg.commit_unix_ms <= ts_ms { best = Some(seg.max_ts); break; }
+    let latest_manifest = Manifest::decode(&src.get(&manifest_paths.last().unwrap().1).await?.ok_or_else(|| DbError::Storage("missing latest manifest".into()))?)?;
+    let mut wal_cache: HashMap<usize, WalSegment> = HashMap::new();
+    let target_lsn = match target {
+        PitrTarget::Lsn(l) => l,
+        PitrTarget::TimestampMs(ts_ms) => {
+            let (mut lo, mut hi) = (0usize, wal_paths.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, mid).await?
+                    .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[mid].1)))?;
+                if seg.commit_unix_ms <= ts_ms { lo = mid + 1; } else { hi = mid; }
+            }
+            let mut best: Option<Lsn> = None;
+            if lo > 0 {
+                let last_le_seq = wal_paths[lo - 1].0;
+                if lo < wal_paths.len() && wal_paths[lo].0 > last_le_seq + 1 {
+                    return Err(DbError::Storage(format!(
+                        "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} (next retained is {})",
+                        last_le_seq + 1,
+                        wal_paths[lo].0
+                    )));
+                }
+                if lo == wal_paths.len()
+                    && latest_manifest.last_flushed_wal_seq > last_le_seq
+                    && (latest_manifest.last_flushed_unix_ms == 0 || latest_manifest.last_flushed_unix_ms > ts_ms)
+                {
+                    return Err(DbError::Storage(format!(
+                        "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} before latest manifest flush {}",
+                        last_le_seq + 1,
+                        latest_manifest.last_flushed_wal_seq
+                    )));
+                }
+            }
+            for i in (0..lo).rev() {
+                let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await?
+                    .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1)))?;
+                if !seg.is_fence_marker && seg.commit_unix_ms > 0 && seg.commit_unix_ms <= ts_ms {
+                    best = Some(seg.max_ts);
+                    break;
+                }
+            }
+            if latest_manifest.last_flushed_unix_ms > 0 {
+                if latest_manifest.last_flushed_unix_ms <= ts_ms {
+                    let post_idx = wal_paths.partition_point(|(s, _)| *s <= latest_manifest.last_flushed_wal_seq);
+                    if post_idx < wal_paths.len() && wal_paths[post_idx].0 > latest_manifest.last_flushed_wal_seq + 1 {
+                        return Err(DbError::Storage(format!(
+                            "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} after latest manifest flush {}",
+                            latest_manifest.last_flushed_wal_seq + 1,
+                            latest_manifest.last_flushed_wal_seq
+                        )));
+                    }
+                    best = Some(best.map_or(latest_manifest.last_flushed_ts, |b| b.max(latest_manifest.last_flushed_ts)));
+                } else {
+                    let (mut mlo, mut mhi) = (0usize, manifest_paths.len());
+                    while mlo < mhi {
+                        let mid = mlo + (mhi - mlo) / 2;
+                        let m = Manifest::decode(&src.get(&manifest_paths[mid].1).await?.ok_or_else(|| DbError::Storage("missing manifest".into()))?)?;
+                        if m.last_flushed_unix_ms <= ts_ms { mlo = mid + 1; } else { mhi = mid; }
+                    }
+                    for i in (0..mlo).rev() {
+                        let m = Manifest::decode(&src.get(&manifest_paths[i].1).await?.ok_or_else(|| DbError::Storage("missing manifest".into()))?)?;
+                        if m.last_flushed_unix_ms > 0 && m.last_flushed_unix_ms <= ts_ms {
+                            // Only accept an older manifest's flush watermark if the very next WAL is still retained
+                            // (proving no committed transactions between `m` and `ts_ms` were GC'd).
+                            let next_seq = m.last_flushed_wal_seq + 1;
+                            if wal_paths.binary_search_by_key(&next_seq, |(s, _)| *s).is_ok() {
+                                best = Some(best.map_or(m.last_flushed_ts, |b| b.max(m.last_flushed_ts)));
+                            }
+                            break;
+                        }
+                    }
+                }
             }
             best.ok_or_else(|| DbError::Storage(format!("PITR timestamp {ts_ms} precedes all retained WAL history (cannot safely resolve exact point-in-time LSN)")))?
-            } };
-    let latest_manifest = Manifest::decode(&src.get(&manifest_paths.last().unwrap().1).await?.ok_or_else(|| DbError::Storage("missing latest manifest".into()))?)?;
+        }
+    };
     let chosen_manifest = if latest_manifest.min_retained_gc_ts <= target_lsn { latest_manifest } else {
         let (mut lo, mut hi, mut m_cache) = (0usize, manifest_paths.len(), HashMap::<usize, Manifest>::new()); while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -86,8 +155,12 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
     if target_lsn > chosen_manifest.last_flushed_ts {
         let (mut expected_seq, mut covered_max_ts) = (start_seq, chosen_manifest.last_flushed_ts);
         for i in wal_paths.partition_point(|(s, _)| *s < start_seq)..wal_paths.len() {
-            let Some(seg) = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await?.cloned() else { continue; };
+            let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await?.cloned()
+                .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1)))?;
             if seg.wal_seq > expected_seq && covered_max_ts < target_lsn { return Err(DbError::Storage(format!("PITR WAL discontinuity: missing wal_seq {expected_seq} (found {}) before target_lsn {target_lsn}", seg.wal_seq))); }
+            if seg.required_manifest_id > chosen_manifest.manifest_id && seg.min_ts <= target_lsn {
+                return Err(DbError::Storage(format!("PITR WAL seq {} requires manifest_id {} > chosen manifest_id {} (streaming commit SSTs unavailable at chosen manifest)", seg.wal_seq, seg.required_manifest_id, chosen_manifest.manifest_id)));
+            }
             expected_seq = seg.wal_seq + 1; covered_max_ts = covered_max_ts.max(seg.max_ts);
             let past = seg.min_ts > target_lsn && !seg.is_fence_marker; if !past { replay_wals.push(seg); }
             if covered_max_ts >= target_lsn && past { break; } }

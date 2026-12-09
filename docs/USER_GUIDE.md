@@ -99,6 +99,8 @@ cargo check -p simpledb-storage --no-default-features
 
 该命令会在单进程内拉起 1 个 Primary、2 个 Replicas 和 1 个监听在 `127.0.0.1:8000` 的 Router。
 
+> 注意：若使用 `--storage memory://` 运行 `standalone`，必须显式传入 `--replicas 0`（内存存储无法在多节点间共享）；需要多副本体验请使用 `file:///...` 或 `s3://...` 等共享存储 URI。使用 `--config` 搭配 `--ha-enabled` / `--auto-promote` / `--lease-ttl-ms` 时，CLI 参数会按字段合并覆盖配置文件中的 `ha` 段，不会丢弃其它字段。
+
 ### 第二步：使用交互式 CLI 连接与查询
 
 新开一个终端窗口：
@@ -433,7 +435,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | Header | 方向 | 说明 |
 |---|---|---|
 | `Authorization: Bearer <token>` | 请求 | 数据面传租户 API Key；`/v1/admin/*` 与 `/v1/router/*` 传 `--admin-token`。 |
-| `X-DB-Tenant` | 请求 | 租户 Slug（默认 `default`）。 |
+| `X-DB-Tenant` | 请求 | 租户 Slug（默认 `default`；仅允许小写 ASCII 字母、数字、`_`、`-`，最长 64 字符）。 |
 | `X-DB-Database` | 请求 | 目标数据库名（默认 `default`）。 |
 | `X-Tx-Id` | 请求 | 交互式事务 ID（存在时强制路由至 Primary）。 |
 | `Idempotency-Key` | 请求 | 写请求/事务提交幂等键；同键重放返回原结果，同键不同载荷返回 `409`。 |
@@ -445,6 +447,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Timeout-Ms` | 请求 | 单条 SQL 语句执行超时（毫秒），也可通过请求体 `timeout_ms` 或 `/*+ MAX_EXECUTION_TIME(N) */` 指定。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
+| `X-DB-Tenant-Suspended` | 响应 | 当租户处于暂停/迁移切流状态返回 `403` 时附带 `1`，供多 Cell Router 精准触发跨 Cell 拓扑同步与重定向（普通 RBAC/ReadOnly `403` 不附带此头）。 |
 
 ### 6.2 数据面端点
 

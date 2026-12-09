@@ -7,7 +7,7 @@ use crate::server::{AppState, NodeRuntime}; use crate::tls::build_http_client;
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct ImportTenantBatchReq {
     pub meta: TenantMeta, pub source_tenant_id: TenantId, pub changes: Vec<KvEncoded>,
     #[serde(default)] pub activate: bool, #[serde(default)] pub reset: bool,
-    #[serde(default)] pub min_lsn: Option<Lsn>, }
+    #[serde(default)] pub min_lsn: Option<Lsn>, #[serde(default)] pub job_id: Option<String>, }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct StartMigrationRequest {
     pub tenant_slug: String, pub target_cell_id: String, pub target_primary_url: String, pub router_url: String,
     #[serde(default)] pub target_admin_token: Option<String>, #[serde(default)] pub router_admin_token: Option<String>, }
@@ -51,7 +51,60 @@ async fn delete_all_tenant_keys(rt: &NodeRuntime, tid: TenantId) -> DbResult<()>
     }
     Ok(())
 }
-pub async fn apply_imported_batch(rt: &NodeRuntime, req: ImportTenantBatchReq) -> DbResult<(TenantId, usize)> {
+pub(crate) struct ImportLockGuard {
+    map: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    key: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+impl Drop for ImportLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.map.remove_if(&self.key, |_, a| Arc::strong_count(a) <= 1);
+    }
+}
+pub(crate) async fn lock_tenant_import(state: &AppState, slug_lower: &str) -> ImportLockGuard {
+    let key = slug_lower.to_string();
+    let mut lock_guard = ImportLockGuard { map: state.import_locks.clone(), key: key.clone(), guard: None };
+    let mu = state.import_locks.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).value().clone();
+    lock_guard.guard = Some(mu.lock_owned().await);
+    lock_guard
+}
+pub async fn apply_imported_batch(state: &AppState, rt: &NodeRuntime, req: ImportTenantBatchReq) -> DbResult<(TenantId, usize)> {
+    let slug_key = req.meta.slug.to_ascii_lowercase();
+    let lock_guard = lock_tenant_import(state, &slug_key).await;
+    match req.job_id {
+        Some(ref jid) => {
+            if req.reset {
+                state.import_jobs.insert(slug_key.clone(), jid.clone());
+            } else {
+                match state.import_jobs.get(&slug_key) {
+                    Some(active) if active.value() == jid => {}
+                    Some(active) => {
+                        return Err(DbError::ServerBusy(format!(
+                            "stale migration import job '{}' fenced by active job '{}'",
+                            jid, active.value()
+                        )));
+                    }
+                    None => {
+                        return Err(DbError::ServerBusy(format!(
+                            "migration import job '{}' has no active reset session (reset=true required)",
+                            jid
+                        )));
+                    }
+                }
+            }
+        }
+        None => {
+            if req.reset {
+                state.import_jobs.remove(&slug_key);
+            } else if let Some(active) = state.import_jobs.get(&slug_key) {
+                return Err(DbError::ServerBusy(format!(
+                    "untracked migration import rejected while fenced/active job '{}' exists",
+                    active.value()
+                )));
+            }
+        }
+    }
     let target_meta = rt.sql.tenants().ensure_imported_tenant(req.meta.clone()).await?;
     let (dst_tid, b64, mut ops) = (target_meta.tenant_id, base64::engine::general_purpose::STANDARD, Vec::with_capacity(req.changes.len()));
     if req.reset { delete_all_tenant_keys(rt, dst_tid).await?; }
@@ -66,7 +119,9 @@ pub async fn apply_imported_batch(rt: &NodeRuntime, req: ImportTenantBatchReq) -
     if req.activate {
         let _ = rt.sql.tenants().sync_imported_tenant(&target_meta.slug, req.meta.api_keys, req.meta.quota, req.meta.rbac_roles, TenantStatus::Active).await?;
         rt.sql.catalog().invalidate_tenant_caches(dst_tid);
-        let _ = rt.sql.recover_orphan_write_only_indexes().await; } Ok((dst_tid, count)) }
+        let _ = rt.sql.recover_orphan_write_only_indexes().await; }
+    drop(lock_guard);
+    Ok((dst_tid, count)) }
 pub async fn clone_tenant_at_lsn(rt: Arc<NodeRuntime>, req: PitrCloneRequest) -> DbResult<(TenantMeta, String, usize)> {
     // Run inside a detached task so client HTTP disconnect never leaks the snapshot pin or leaves a half-cloned tenant.
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -83,9 +138,8 @@ async fn clone_tenant_at_lsn_inner(rt: &NodeRuntime, req: PitrCloneRequest) -> D
     let res = async { let min_gc = rt.sql.storage().min_retained_gc_ts();
         if req.as_of_lsn < min_gc { return Err(DbError::Storage(format!("as_of_lsn {} precedes compacted GC watermark {min_gc}", req.as_of_lsn))); }
         let src_meta = rt.sql.tenants().get_tenant(&req.source_tenant).await?.ok_or_else(|| DbError::TenantNotFound(req.source_tenant.clone()))?;
-        let (dst_meta, initial_key) = rt.sql.tenants().create_tenant(req.target_tenant.clone(), Some(src_meta.quota)).await?;
-        let _ = rt.sql.tenants().update_tenant(&dst_meta.slug, Some(TenantStatus::Suspended), None).await;
-        let copy_res: DbResult<usize> = async {
+        let (dst_meta, initial_key) = rt.sql.tenants().create_tenant_with_status(req.target_tenant.clone(), Some(src_meta.quota), TenantStatus::Suspended).await?;
+        let copy_res: DbResult<(TenantMeta, usize)> = async {
             let (prefix, end, idem_prefix) = (tenant_key_prefix(src_meta.tenant_id), tenant_key_end(src_meta.tenant_id), encode_idem_key(src_meta.tenant_id, ""));
             delete_all_tenant_keys(rt, dst_meta.tenant_id).await?;
             let (mut cursor, mut count) = (prefix, 0usize);
@@ -111,12 +165,11 @@ async fn clone_tenant_at_lsn_inner(rt: &NodeRuntime, req: PitrCloneRequest) -> D
             if count == 0 {
                 return Err(DbError::SemanticError(format!("source tenant '{}' did not exist or had no data at as_of_lsn {}", req.source_tenant, req.as_of_lsn)));
             }
-            rt.sql.catalog().invalidate_tenant_caches(dst_meta.tenant_id); Ok(count) }.await; match copy_res {
-            Ok(count) => {
-                let meta = rt.sql.tenants().sync_imported_tenant(&dst_meta.slug, dst_meta.api_keys, dst_meta.quota, src_meta.rbac_roles, TenantStatus::Active).await?;
-                let _ = rt.sql.recover_orphan_write_only_indexes().await;
-                Ok((meta, initial_key, count))
-            }
+            rt.sql.catalog().invalidate_tenant_caches(dst_meta.tenant_id);
+            let meta = rt.sql.tenants().sync_imported_tenant(&dst_meta.slug, dst_meta.api_keys.clone(), dst_meta.quota.clone(), src_meta.rbac_roles.clone(), TenantStatus::Active).await?;
+            let _ = rt.sql.recover_orphan_write_only_indexes().await;
+            Ok((meta, count)) }.await; match copy_res {
+            Ok((meta, count)) => Ok((meta, initial_key, count)),
             Err(e) => { let _ = rt.sql.tenants().delete_tenant(&dst_meta.slug).await; Err(e) } } }.await;
     let _ = rt.sql.storage().unpin_snapshot(&pin_name).await; res }
 struct ActiveMigrationGuard { set: Arc<dashmap::DashSet<String>>, slug: String }
@@ -135,6 +188,12 @@ async fn execute_live_migration_inner(state: AppState, registry: Arc<MigrationRe
     if !state.active_migrations.insert(slug_key.clone()) { return Err(DbError::ServerBusy(format!("migration already in progress for tenant '{}'", req.tenant_slug))); }
     let _mig_guard = ActiveMigrationGuard { set: state.active_migrations.clone(), slug: slug_key };
     let src_meta = rt.sql.tenants().get_tenant(&req.tenant_slug).await?.ok_or_else(|| DbError::TenantNotFound(req.tenant_slug.clone()))?;
+    if src_meta.status != TenantStatus::Active {
+        return Err(DbError::SemanticError(format!(
+            "cannot start live migration for tenant '{}' with status {:?} (must be Active)",
+            req.tenant_slug, src_meta.status
+        )));
+    }
     let (orig_status, job_id) = (src_meta.status, short_id("mig", 12));
     let mut status = MigrationJobStatus { job_id: job_id.clone(), tenant_slug: req.tenant_slug.clone(), target_cell_id: req.target_cell_id.clone(), phase: "snapshot_copy".into(), keys_copied: 0, delta_applied: 0, cutover_lsn: 0, error: None };
     prune_migration_registry(&registry);
@@ -150,12 +209,17 @@ async fn execute_live_migration_inner(state: AppState, registry: Arc<MigrationRe
             status.phase = "completed".into(); registry.insert(job_id, status.clone()); prune_migration_registry(&registry);
             state.diagnostics.record_audit("tenant.migrate", "admin", Some(req.tenant_slug), &req.target_cell_id, "ok", format!("job={} keys={} delta={} cutover_lsn={}", status.job_id, status.keys_copied, status.delta_applied, status.cutover_lsn));
             Ok(status) } Err(e) => {
-            if status_mutated { let _ = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(orig_status), None).await; }
+            if status_mutated {
+                let _ = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(orig_status), None).await;
+                if orig_status == TenantStatus::Active {
+                    let _ = rt.sql.recover_orphan_write_only_indexes().await;
+                }
+            }
             status.phase = "failed".into(); status.error = Some(e.to_string()); registry.insert(job_id, status); prune_migration_registry(&registry); Err(e) } } }
 #[allow(clippy::too_many_arguments)]
-async fn push_chunks(client: &reqwest::Client, url: &str, token: Option<&str>, meta: &TenantMeta, items: Vec<KvEncoded>, reset_first: bool, activate_last: bool, min_lsn: Option<Lsn>) -> DbResult<()> {
+async fn push_chunks(client: &reqwest::Client, url: &str, token: Option<&str>, job_id: &str, meta: &TenantMeta, items: Vec<KvEncoded>, reset_first: bool, activate_last: bool, min_lsn: Option<Lsn>) -> DbResult<()> {
     let send_one = |changes: Vec<KvEncoded>, reset: bool, activate: bool, lsn_opt: Option<Lsn>| {
-        let mut rb = client.post(url).timeout(Duration::from_secs(30)).json(&ImportTenantBatchReq { meta: meta.clone(), source_tenant_id: meta.tenant_id, changes, activate, reset, min_lsn: lsn_opt });
+        let mut rb = client.post(url).timeout(Duration::from_secs(30)).json(&ImportTenantBatchReq { meta: meta.clone(), source_tenant_id: meta.tenant_id, changes, activate, reset, min_lsn: lsn_opt, job_id: Some(job_id.to_string()) });
         if let Some(tok) = token { rb = rb.header("authorization", format!("Bearer {tok}")); } rb.send() };
     if items.is_empty() {
         let resp = send_one(Vec::new(), reset_first, activate_last, min_lsn).await.map_err(|e| DbError::Internal(format!("migration push failed: {e}")))?;
@@ -185,20 +249,21 @@ async fn push_chunks(client: &reqwest::Client, url: &str, token: Option<&str>, m
 async fn run_migration_stages(state: &AppState, rt: &NodeRuntime, src_meta: &TenantMeta, req: &StartMigrationRequest, snap_lsn: Lsn, status: &mut MigrationJobStatus, registry: &MigrationRegistry, status_mutated: &mut bool) -> DbResult<()> {
     let (client, b64) = (build_http_client(state.client_tls.as_ref(), 8, 5)?, base64::engine::general_purpose::STANDARD);
     let (prefix, end, import_url, tok) = (tenant_key_prefix(src_meta.tenant_id), tenant_key_end(src_meta.tenant_id), format!("{}/internal/tenant/import", req.target_primary_url.trim_end_matches('/')), req.target_admin_token.as_deref());
+    let job_id = status.job_id.clone();
     let (mut cursor, mut page_idx) = (prefix.clone(), 0usize); loop {
         let page = rt.sql.storage().scan_raw_limit(&cursor, &end, snap_lsn, 500).await?; if page.is_empty() {
-            if page_idx == 0 { push_chunks(&client, &import_url, tok, src_meta, Vec::new(), true, false, None).await?; } break; }
+            if page_idx == 0 { push_chunks(&client, &import_url, tok, &job_id, src_meta, Vec::new(), true, false, None).await?; } break; }
         let (is_last, last_k) = (page.len() < 500, page.last().unwrap().0.clone());
         let snap_encoded: Vec<KvEncoded> = page.into_iter().map(|(k, v)| KvEncoded { key_b64: b64.encode(&k), val_b64: Some(b64.encode(&v)) }).collect();
         status.keys_copied += snap_encoded.len() as u64;
-        push_chunks(&client, &import_url, tok, src_meta, snap_encoded, page_idx == 0, false, None).await?;
+        push_chunks(&client, &import_url, tok, &job_id, src_meta, snap_encoded, page_idx == 0, false, None).await?;
         registry.insert(status.job_id.clone(), status.clone()); page_idx += 1; if is_last { break; }
         let mut next_cur = BytesMut::with_capacity(last_k.len() + 1);
         next_cur.extend_from_slice(&last_k); next_cur.put_u8(0); cursor = next_cur.freeze(); }
     status.phase = "incremental_catchup".into(); registry.insert(status.job_id.clone(), status.clone()); let mut synced_lsn = snap_lsn;
     for _ in 0..3 { let cur = rt.sql.storage().visible_lsn(); if cur <= synced_lsn { break; }
         let deltas: Vec<KvEncoded> = rt.sql.storage().scan_changes_since(&prefix, &end, synced_lsn, cur).await?.into_iter().map(|(k, v)| KvEncoded { key_b64: b64.encode(&k), val_b64: v.map(|b| b64.encode(&b)) }).collect();
-        if !deltas.is_empty() { status.delta_applied += deltas.len() as u64; push_chunks(&client, &import_url, tok, src_meta, deltas, false, false, None).await?; }
+        if !deltas.is_empty() { status.delta_applied += deltas.len() as u64; push_chunks(&client, &import_url, tok, &job_id, src_meta, deltas, false, false, None).await?; }
         synced_lsn = cur; } status.phase = "freeze_and_cutover".into(); registry.insert(status.job_id.clone(), status.clone());
     rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::MigratingReadOnly), None).await?; *status_mutated = true;
     let drain_deadline = Instant::now() + Duration::from_secs(2);
@@ -208,30 +273,71 @@ async fn run_migration_stages(state: &AppState, rt: &NodeRuntime, src_meta: &Ten
     let (fresh_meta, final_lsn) = (rt.sql.tenants().get_tenant(&req.tenant_slug).await?.ok_or_else(|| DbError::TenantNotFound(req.tenant_slug.clone()))?, rt.sql.storage().visible_lsn());
     let final_deltas: Vec<KvEncoded> = rt.sql.storage().scan_changes_since(&prefix, &end, synced_lsn, final_lsn).await?.into_iter().map(|(k, v)| KvEncoded { key_b64: b64.encode(&k), val_b64: v.map(|b| b64.encode(&b)) }).collect();
     status.delta_applied += final_deltas.len() as u64;
-    // Advance target LSN >= final_lsn so RYW clients carrying X-DB-Min-LSN from Source Cell never stall on Target Cell.
-    push_chunks(&client, &import_url, tok, &fresh_meta, final_deltas, false, true, Some(final_lsn)).await?;
+    // Push final deltas first (without activation), then perform explicit activation so ambiguous activation errors
+    // go through the same Target-suspension & Source-fencing guard as router cutover errors (preventing split-brain).
+    if !final_deltas.is_empty() {
+        push_chunks(&client, &import_url, tok, &job_id, &fresh_meta, final_deltas, false, false, None).await?;
+    }
+    if let Err(act_err) = push_chunks(&client, &import_url, tok, &job_id, &fresh_meta, Vec::new(), false, true, Some(final_lsn)).await {
+        let mut s_rb = client.patch(format!("{}/v1/admin/tenants/{}", req.target_primary_url.trim_end_matches('/'), req.tenant_slug)).timeout(Duration::from_secs(3)).json(&json!({ "status": "suspended" }));
+        if let Some(t) = tok { s_rb = s_rb.header("authorization", format!("Bearer {t}")); }
+        let target_suspended = s_rb.send().await.is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND);
+        if !target_suspended {
+            *status_mutated = false;
+            return Err(DbError::Internal(format!(
+                "migration target activation failed ({act_err}) and target suspension could not be confirmed; source '{}' left in MigratingReadOnly pending reconciliation",
+                req.tenant_slug
+            )));
+        }
+        return Err(act_err);
+    }
     let mut r_rb = client.put(format!("{}/v1/router/tenants/{}/cell", req.router_url.trim_end_matches('/'), req.tenant_slug)).timeout(Duration::from_secs(5)).json(&json!({ "cell_id": req.target_cell_id }));
     if let Some(ref rtok) = req.router_admin_token { r_rb = r_rb.header("authorization", format!("Bearer {rtok}")); }
     let r_resp = r_rb.send().await;
     let mut cutover_confirmed = r_resp.as_ref().is_ok_and(|r| r.status().is_success());
-    if !cutover_confirmed {
-        // Verify whether the router actually committed the cutover before a transport/timeout failure.
+    let mut definitely_not_cutover = r_resp.as_ref().is_ok_and(|r| r.status().is_client_error());
+    if !cutover_confirmed && !definitely_not_cutover {
+        // Verify whether the router actually committed the cutover before a transport/5xx failure.
         let mut topo_rb = client.get(format!("{}/v1/router/topology", req.router_url.trim_end_matches('/'))).timeout(Duration::from_secs(3));
         if let Some(ref rtok) = req.router_admin_token { topo_rb = topo_rb.header("authorization", format!("Bearer {rtok}")); }
         if let Ok(tr) = topo_rb.send().await && tr.status().is_success()
             && let Ok(val) = tr.json::<serde_json::Value>().await
-            && val.get("tenant_bindings").and_then(|m| m.get(&req.tenant_slug)).and_then(|v| v.as_str()) == Some(req.target_cell_id.as_str())
         {
-            cutover_confirmed = true;
+            if val.get("tenant_bindings").and_then(|m| m.get(&req.tenant_slug)).and_then(|v| v.as_str()) == Some(req.target_cell_id.as_str()) {
+                cutover_confirmed = true;
+            } else {
+                definitely_not_cutover = true;
+            }
         }
     }
     if !cutover_confirmed {
         let mut s_rb = client.patch(format!("{}/v1/admin/tenants/{}", req.target_primary_url.trim_end_matches('/'), req.tenant_slug)).timeout(Duration::from_secs(3)).json(&json!({ "status": "suspended" }));
-        if let Some(t) = tok { s_rb = s_rb.header("authorization", format!("Bearer {t}")); } let _ = s_rb.send().await;
+        if let Some(t) = tok { s_rb = s_rb.header("authorization", format!("Bearer {t}")); }
+        let target_suspended = s_rb.send().await.is_ok_and(|r| r.status().is_success() || r.status() == reqwest::StatusCode::NOT_FOUND);
+        // Only allow reverting Source back to Active when BOTH non-cutover AND target suspension are positively confirmed;
+        // otherwise keep Source safely fenced in MigratingReadOnly to prevent active-active split-brain.
+        if !(definitely_not_cutover && target_suspended) {
+            *status_mutated = false;
+            return Err(DbError::Internal(format!(
+                "router cutover outcome or target suspension could not be confirmed (not_cutover={definitely_not_cutover}, target_suspended={target_suspended}); source '{}' left in MigratingReadOnly pending reconciliation",
+                req.tenant_slug
+            )));
+        }
         return match r_resp { Ok(r) => Err(DbError::Internal(format!("router cutover HTTP {}", r.status()))), Err(e) => Err(DbError::Internal(format!("router cutover failed: {e}"))) };
     }
-    if let Err(e) = rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::Suspended), None).await {
-        tracing::error!(tenant = %req.tenant_slug, "failed to suspend source tenant after router cutover: {e}");
-    }
     *status_mutated = false;
+    let mut last_suspend_err = None;
+    for attempt in 0..5u32 {
+        match rt.sql.tenants().update_tenant(&req.tenant_slug, Some(TenantStatus::Suspended), None).await {
+            Ok(_) => { last_suspend_err = None; break; }
+            Err(e) => {
+                last_suspend_err = Some(e);
+                if attempt + 1 < 5 { tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await; }
+            }
+        }
+    }
+    if let Some(e) = last_suspend_err {
+        tracing::error!(tenant = %req.tenant_slug, "failed to suspend source tenant after router cutover: {e}");
+        return Err(DbError::Internal(format!("router cutover succeeded, but failed to suspend source tenant '{}': {e}", req.tenant_slug)));
+    }
     status.cutover_lsn = final_lsn; Ok(()) }

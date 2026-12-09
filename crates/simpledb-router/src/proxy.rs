@@ -50,7 +50,7 @@ pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: Str
     if let Some(ref topo_cfg) = opts.topology_storage { match simpledb_storage::ObjectStoreClient::new(topo_cfg) { Ok(store) => {
             state.directory.set_topology_store(store); let _ = state.directory.sync_topology_from_store().await;
             let (sync_dir, mut sync_rx) = (state.directory.clone(), rx.clone()); bg_handles.push(tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_secs(2));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); loop { tokio::select! {
             res = sync_rx.changed() => { if res.is_err() || *sync_rx.borrow() { break; } }
             _ = ticker.tick() => { let _ = sync_dir.sync_topology_from_store().await; } } } })); }
@@ -76,7 +76,14 @@ async fn handle_router_control(state: &RouterState, method: &Method, path: &str,
     }
     if let Some(expected) = &state.admin_token && (expected.is_empty() || !extract_bearer_token(headers).is_some_and(|g| const_time_eq(g.as_bytes(), expected.as_bytes()))) {
         return Some(json_err(StatusCode::UNAUTHORIZED, 1045, "28000", "invalid or missing router admin token", false)); }
-    if path == "/v1/router/topology" && *method == Method::GET { return Some(axum::Json(state.directory.topology_view()).into_response()); }
+    if path == "/v1/router/topology" && *method == Method::GET {
+        if state.directory.has_topology_store()
+            && let Err(e) = state.directory.sync_topology_from_store().await
+        {
+            return Some(json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("failed to sync topology from store: {e}"), true));
+        }
+        return Some(axum::Json(state.directory.topology_view()).into_response());
+    }
     if path == "/v1/router/cells" && *method == Method::POST {
         let req: UpsertCellReq = match parse_body(body) { Ok(r) => r, Err(r) => return Some(r) };
         let (cid, purl, rurls, ha_s, ha_c) = (req.cell_id, req.primary_url.trim_end_matches('/').to_string(), req.replica_urls.into_iter().map(|u| u.trim_end_matches('/').to_string()).collect::<Vec<_>>(), req.ha_storage, req.ha_coordinator);
@@ -178,26 +185,51 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
     if let Some(ctrl_resp) = handle_router_control(&state, &parts.method, path, &parts.headers, &body_bytes).await { return ctrl_resp; }
     let (tenant, is_stream) = (extract_tenant_slug(&parts.headers), path == "/v1/query/stream");
     let cell = state.directory.resolve_cell(tenant);
-    let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes); if route_to_replica {
+    let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
+    let (resp, ambiguous_transport) = forward_to_cell(&state, &cell, &parts.method, path_and_query, path, &parts.headers, &body_bytes, tenant, &tc, &child_tp, is_stream, route_to_replica, read_pref, min_lsn).await;
+    let has_idem_key = header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty());
+    let idem_enforced_route = matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit");
+    let safe_retry_on_503 = route_to_replica
+        || parts.method == Method::GET
+        || (!ambiguous_transport && idem_enforced_route && has_idem_key);
+    let tenant_suspended = resp.status() == StatusCode::FORBIDDEN && resp.headers().get("x-db-tenant-suspended").is_some();
+    let should_retry_cross_cell = (tenant_suspended && !ambiguous_transport)
+        || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_retry_on_503);
+    if should_retry_cross_cell && state.directory.has_topology_store() {
+        let miss_ts = Instant::now();
+        let _ = state.directory.sync_topology_if_stale(miss_ts).await;
+        let new_cell = state.directory.resolve_cell(tenant);
+        if new_cell.cell_id != cell.cell_id {
+            return forward_to_cell(&state, &new_cell, &parts.method, path_and_query, path, &parts.headers, &body_bytes, tenant, &tc, &child_tp, is_stream, route_to_replica, read_pref, min_lsn).await.0;
+        }
+    }
+    resp }
+#[allow(clippy::too_many_arguments)]
+async fn forward_to_cell(
+    state: &RouterState, cell: &CellPool, method: &Method, path_and_query: &str, path: &str,
+    headers: &HeaderMap, body_bytes: &Bytes, tenant: &str, tc: &TraceContext, child_tp: &str,
+    is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn>,
+) -> (Response, bool) {
+    if route_to_replica {
         if let Some(replica) = cell.pick_replica(min_lsn) {
-            match forward_request(&state.directory.client, &replica, &parts.method, path_and_query, &parts.headers, &body_bytes, &child_tp, &tc.trace_id, is_stream).await {
+            match forward_request(&state.directory.client, &replica, method, path_and_query, headers, body_bytes, child_tp, &tc.trace_id, is_stream).await {
             Ok(resp) if resp.status() != StatusCode::SERVICE_UNAVAILABLE || read_pref == ReadPreference::Replica => {
             state.replica_routed.fetch_add(1, Ordering::Relaxed);
-            state.otel.record_span_with(&tc, "router.forward", 3, resp.status().is_success(), || vec![("db.tenant".into(), tenant.into()), ("http.route".into(), path.into()), ("simpledb.target_role".into(), "replica".into()), ("simpledb.target_url".into(), replica.url.clone())]);
-            return resp; }
+            state.otel.record_span_with(tc, "router.forward", 3, resp.status().is_success(), || vec![("db.tenant".into(), tenant.into()), ("http.route".into(), path.into()), ("simpledb.target_role".into(), "replica".into()), ("simpledb.target_url".into(), replica.url.clone())]);
+            return (resp, false); }
             Err(_) if read_pref != ReadPreference::Replica => { replica.healthy.store(false, Ordering::Release); state.replica_fallbacks.fetch_add(1, Ordering::Relaxed); }
             Ok(_) if read_pref != ReadPreference::Replica => { state.replica_fallbacks.fetch_add(1, Ordering::Relaxed); }
-            Ok(resp) => return resp,
-            Err(e) => { replica.healthy.store(false, Ordering::Release); return json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("replica error: {e}"), true); }
+            Ok(resp) => return (resp, false),
+            Err(e) => { replica.healthy.store(false, Ordering::Release); return (json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("replica error: {e}"), true), !e.is_connect()); }
             } } else if read_pref == ReadPreference::Replica {
-            return json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", "no healthy replica available for read_preference=replica", true);
+            return (json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", "no healthy replica available for read_preference=replica", true), false);
             } } let primary = cell.primary(); state.primary_routed.fetch_add(1, Ordering::Relaxed);
-    match forward_request(&state.directory.client, &primary, &parts.method, path_and_query, &parts.headers, &body_bytes, &child_tp, &tc.trace_id, is_stream).await {
+    match forward_request(&state.directory.client, &primary, method, path_and_query, headers, body_bytes, child_tp, &tc.trace_id, is_stream).await {
         Ok(resp) => {
-            state.otel.record_span_with(&tc, "router.forward", 3, resp.status().is_success(), || vec![("db.tenant".into(), tenant.into()), ("http.route".into(), path.into()), ("simpledb.target_role".into(), "primary".into()), ("simpledb.target_url".into(), primary.url.clone())]);
-            resp } Err(e) => {
-            state.otel.record_span_with(&tc, "router.forward", 3, false, || vec![("db.tenant".into(), tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), e.to_string())]);
-            json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("primary error: {e}"), true) } } }
+            state.otel.record_span_with(tc, "router.forward", 3, resp.status().is_success(), || vec![("db.tenant".into(), tenant.into()), ("http.route".into(), path.into()), ("simpledb.target_role".into(), "primary".into()), ("simpledb.target_url".into(), primary.url.clone())]);
+            (resp, false) } Err(e) => {
+            state.otel.record_span_with(tc, "router.forward", 3, false, || vec![("db.tenant".into(), tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), e.to_string())]);
+            (json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", &format!("primary error: {e}"), true), !e.is_connect()) } } }
 fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     query?.split('&').find_map(|pair| { let (k, v) = pair.split_once('=')?; (k == key && !v.is_empty()).then_some(v) }) }
 pub fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
@@ -224,14 +256,32 @@ pub fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body
         if ro_hdr { return (true, read_pref, min_lsn); }
     }
     (false, ReadPreference::Primary, min_lsn_hdr) }
+enum ForwardError { Reqwest(reqwest::Error), HeaderTimeout }
+impl ForwardError {
+    fn is_connect(&self) -> bool { matches!(self, Self::Reqwest(e) if e.is_connect()) }
+}
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reqwest(e) => write!(f, "{e}"),
+            Self::HeaderTimeout => write!(f, "upstream streaming response header timed out"),
+        }
+    }
+}
 #[allow(clippy::too_many_arguments)] async fn forward_request(
 client: &reqwest::Client, target: &NodeTarget, method: &Method, path_and_query: &str,
-headers: &HeaderMap, body: &Bytes, child_traceparent: &str, trace_id: &str, stream_body: bool, ) -> Result<Response, reqwest::Error> {
+headers: &HeaderMap, body: &Bytes, child_traceparent: &str, trace_id: &str, stream_body: bool, ) -> Result<Response, ForwardError> {
     let start = Instant::now();
     let mut rb = client.request(reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST), format!("{}{}", target.url, path_and_query)).body(body.clone());
     if !stream_body { rb = rb.timeout(Duration::from_secs(60)); } for (k, v) in headers {
         if !matches!(k.as_str(), "host" | "content-length" | "content-encoding" | "connection" | "transfer-encoding" | "accept-encoding" | "traceparent") && let Ok(val) = v.to_str() {
-            rb = rb.header(k.as_str(), val); } } let upstream = rb.header(HDR_TRACEPARENT, child_traceparent).send().await?;
+            rb = rb.header(k.as_str(), val); } }
+    let send_fut = rb.header(HDR_TRACEPARENT, child_traceparent).send();
+    let upstream = if stream_body {
+        tokio::time::timeout(Duration::from_secs(60), send_fut).await.map_err(|_| ForwardError::HeaderTimeout)?.map_err(ForwardError::Reqwest)?
+    } else {
+        send_fut.await.map_err(ForwardError::Reqwest)?
+    };
     target.observe_latency_us(start.elapsed().as_micros() as u64);
     let (mut builder, mut has_trace_hdr) = (Response::builder().status(StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)), false);
     for (k, v) in upstream.headers() { let name = k.as_str();

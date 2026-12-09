@@ -41,7 +41,7 @@ impl JsonPath { pub fn parse(raw: &str) -> DbResult<Self> { let s = raw.trim();
         let mut out = String::from("$"); for seg in &self.segments {
             match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*") }
             } out } } pub type JsonLeaf = (String, CanonicalJsonVal);
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum CanonicalJsonVal { Null, Bool(bool), Number(CanonicalNum), String(String) }
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)] pub enum CanonicalJsonVal { Null, Bool(bool), Number(CanonicalNum), String(String), Container }
 impl CanonicalJsonVal { pub fn number(v: f64) -> Self { Self::Number(CanonicalNum::from_f64(v)) }
     pub fn from_i64(v: i64) -> Self { Self::Number(CanonicalNum::from_i64(v)) } pub fn from_datum(d: &Datum) -> Option<Self> { match d {
             Datum::Null => Some(Self::Null), Datum::Bool(b) => Some(Self::Bool(*b)),
@@ -69,9 +69,24 @@ impl Jsonb { pub fn null() -> Self { Self(Bytes::from_static(&[TAG_NULL])) }
     #[inline] pub fn from_trusted_bytes(b: Bytes) -> Self { Self(b) } pub fn as_bytes(&self) -> &Bytes { &self.0 }
     pub fn len(&self) -> usize { self.0.len() } pub fn is_empty(&self) -> bool { self.0.is_empty() }
     #[inline] pub fn as_ref(&self) -> JsonbRef<'_> { JsonbRef::Slice(&self.0) }
-    pub fn from_json_str(s: &str) -> DbResult<Self> { Ok(Self::from_serde_value(&serde_json::from_str(s).map_err(|e| DbError::InvalidJson(e.to_string()))?)) }
+    pub fn from_json_str(s: &str) -> DbResult<Self> { Self::try_from_serde_value(&serde_json::from_str(s).map_err(|e| DbError::InvalidJson(e.to_string()))?) }
+    pub fn try_from_serde_value(v: &serde_json::Value) -> DbResult<Self> {
+        check_serde_depth(v, 0)?;
+        let mut b = BytesMut::new();
+        encode_serde_value(v, &mut b);
+        let out = Self(b.freeze());
+        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        Ok(out)
+    }
     pub fn from_serde_value(v: &serde_json::Value) -> Self { let mut b = BytesMut::new(); encode_serde_value(v, &mut b); Self(b.freeze()) }
     pub fn fingerprint(&self) -> u64 { fnv1a_64(&self.0) }
+    /// Re-encodes JSONB so semantically equal numbers (`1`, `1.0`, `1e0`, `0`, `-0.0`) always
+    /// produce byte-identical output for memcomparable PK / UNIQUE / FK / index keys.
+    pub fn canonicalize_for_key(&self) -> Jsonb {
+        let mut out = BytesMut::with_capacity(self.0.len());
+        encode_canonical_key_ref(self.as_ref(), &mut out);
+        Jsonb(out.freeze())
+    }
     pub fn extract_leaves(&self, max_d: usize, excl: &[String]) -> BTreeSet<JsonLeaf> { let (mut o, mut p) = (BTreeSet::new(), "$".into()); extract_leaves_rec(self.as_ref(), &mut p, 0, max_d, excl, &mut o); o }
     pub fn diff_leaves(old: &Jsonb, new: &Jsonb, max_d: usize, excl: &[String]) -> (Vec<JsonLeaf>, Vec<JsonLeaf>) {
         if old.0 == new.0 { return (Vec::new(), Vec::new()); } let (mut os, mut ns, mut p) = (BTreeSet::new(), BTreeSet::new(), "$".into());
@@ -91,13 +106,11 @@ impl Jsonb { pub fn null() -> Self { Self(Bytes::from_static(&[TAG_NULL])) }
     pub fn try_json_merge_patch(&self, patch: &Jsonb) -> DbResult<Jsonb> {
         let mut t = self.as_ref().to_serde_value();
         merge_patch(&mut t, patch.as_ref().to_serde_value(), 0)?;
-        let out = Jsonb::from_serde_value(&t);
-        validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
-        Ok(out)
+        Jsonb::try_from_serde_value(&t)
     }
     }
 impl Serialize for Jsonb { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.as_ref().serialize(s) } }
-impl<'de> Deserialize<'de> for Jsonb { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(Jsonb::from_serde_value(&serde_json::Value::deserialize(d)?)) } }
+impl<'de> Deserialize<'de> for Jsonb { fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Jsonb::try_from_serde_value(&serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom) } }
 #[inline] fn rd_u32(s: &[u8], off: usize) -> usize { u32::from_le_bytes(s[off..off + 4].try_into().unwrap()) as usize }
 impl<'a> JsonbRef<'a> {
     #[inline] pub fn tag(&self) -> u8 { match self { Self::InlineNull => TAG_NULL, Self::InlineFalse => TAG_FALSE, Self::InlineTrue => TAG_TRUE, Self::InlineInt32(_) => TAG_INT32, Self::Slice(s) => s.first().copied().unwrap_or(TAG_NULL) } }
@@ -125,6 +138,13 @@ impl<'a> JsonbRef<'a> {
         if !p.has_wildcard { return self.get_by_simple_path(p).map(|r| r.to_owned_jsonb()); }
         let mut m = Vec::new(); collect_matches(*self, &p.segments, &mut m);
         (!m.is_empty()).then(|| build_array_raw(&m.into_iter().map(RawNode::Borrowed).collect::<Vec<_>>())) }
+    pub fn try_extract_path(&self, p: &JsonPath) -> DbResult<Option<Jsonb>> {
+        let Some(out) = self.extract_path(p) else { return Ok(None); };
+        if p.has_wildcard {
+            validate_node(&out.0, 0).map_err(|_| DbError::InvalidJson("jsonb exceeds max depth".into()))?;
+        }
+        Ok(Some(out))
+    }
     pub fn to_owned_jsonb(&self) -> Jsonb { match self {
             Self::InlineNull => Jsonb(Bytes::from_static(&[TAG_NULL])), Self::InlineFalse => Jsonb(Bytes::from_static(&[TAG_FALSE])),
             Self::InlineTrue => Jsonb(Bytes::from_static(&[TAG_TRUE])),
@@ -227,6 +247,21 @@ fn write_container<V>(tag: u8, keys: Option<&[&str]>, vals: &[V], out: &mut Byte
             out.put_slice(k.as_bytes()); out[p..p + 4].copy_from_slice(&ko.to_le_bytes()); out[p + 4..p + 8].copy_from_slice(&kl.to_le_bytes());
             } } for (i, v) in vals.iter().enumerate() { wf(v, st, vdir + i * 5, out); }
     let tot = (out.len() - st) as u32; out[st + 5..st + 9].copy_from_slice(&tot.to_le_bytes()); }
+fn check_serde_depth(val: &serde_json::Value, depth: usize) -> DbResult<()> {
+    if depth > MAX_JSONB_DEPTH {
+        return Err(DbError::InvalidJson("jsonb exceeds max depth".into()));
+    }
+    match val {
+        serde_json::Value::Array(a) => {
+            for e in a { check_serde_depth(e, depth + 1)?; }
+        }
+        serde_json::Value::Object(m) => {
+            for (_, v) in m { check_serde_depth(v, depth + 1)?; }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 fn encode_serde_value(val: &serde_json::Value, out: &mut BytesMut) { match val {
         serde_json::Value::Null => out.put_u8(TAG_NULL), serde_json::Value::Bool(b) => out.put_u8(if *b { TAG_TRUE } else { TAG_FALSE }),
         serde_json::Value::Number(n) => if let Some(i) = n.as_i64() {
@@ -241,6 +276,78 @@ fn enc_val_dir(val: &serde_json::Value, st: usize, ep: usize, out: &mut BytesMut
         serde_json::Value::Number(n) if n.as_i64().and_then(|i| i32::try_from(i).ok()).is_some() => { out[ep] = TAG_INT32; out[ep + 1..ep + 5].copy_from_slice(&(n.as_i64().unwrap() as i32 as u32).to_le_bytes()); }
         _ => { let vo = (out.len() - st) as u32; encode_serde_value(val, out); out[ep] = out[st + vo as usize]; out[ep + 1..ep + 5].copy_from_slice(&vo.to_le_bytes()); }
         } }
+#[inline]
+fn canonical_json_int(r: JsonbRef<'_>) -> Option<i64> {
+    if let Some(i) = r.as_i64() {
+        return Some(i);
+    }
+    if r.tag() == TAG_FLOAT64 {
+        let f = r.as_f64()?;
+        if f == 0.0 {
+            return Some(0);
+        }
+        if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0 {
+            return Some(f as i64);
+        }
+    }
+    None
+}
+fn encode_canonical_key_ref(r: JsonbRef<'_>, out: &mut BytesMut) {
+    match r.tag() {
+        TAG_NULL => out.put_u8(TAG_NULL),
+        TAG_FALSE => out.put_u8(TAG_FALSE),
+        TAG_TRUE => out.put_u8(TAG_TRUE),
+        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => {
+            if let Some(i) = canonical_json_int(r) {
+                if let Ok(v) = i32::try_from(i) {
+                    out.put_u8(TAG_INT32);
+                    out.put_i32_le(v);
+                } else {
+                    out.put_u8(TAG_INT64);
+                    out.put_i64_le(i);
+                }
+            } else {
+                let f = r.as_f64().unwrap_or(0.0);
+                let norm = if f == 0.0 { 0.0 } else { f };
+                out.put_u8(TAG_FLOAT64);
+                out.put_f64_le(norm);
+            }
+        }
+        TAG_STRING => {
+            let s = r.as_str().unwrap_or("");
+            out.put_u8(TAG_STRING);
+            out.put_u32_le(s.len() as u32);
+            out.put_slice(s.as_bytes());
+        }
+        TAG_ARRAY => {
+            let vals: Vec<JsonbRef<'_>> = r.array_iter().collect();
+            write_container(TAG_ARRAY, None, &vals, out, enc_canonical_key_dir);
+        }
+        TAG_OBJECT => {
+            let (ks, vs): (Vec<&str>, Vec<JsonbRef<'_>>) = r.object_iter().unzip();
+            write_container(TAG_OBJECT, Some(&ks), &vs, out, enc_canonical_key_dir);
+        }
+        _ => out.put_u8(TAG_NULL),
+    }
+}
+fn enc_canonical_key_dir(r: &JsonbRef<'_>, st: usize, ep: usize, out: &mut BytesMut) {
+    match r.tag() {
+        TAG_NULL => out[ep] = TAG_NULL,
+        TAG_FALSE => out[ep] = TAG_FALSE,
+        TAG_TRUE => out[ep] = TAG_TRUE,
+        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 if canonical_json_int(*r).and_then(|i| i32::try_from(i).ok()).is_some() => {
+            let v = canonical_json_int(*r).unwrap() as i32;
+            out[ep] = TAG_INT32;
+            out[ep + 1..ep + 5].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        _ => {
+            let vo = (out.len() - st) as u32;
+            encode_canonical_key_ref(*r, out);
+            out[ep] = out[st + vo as usize];
+            out[ep + 1..ep + 5].copy_from_slice(&vo.to_le_bytes());
+        }
+    }
+}
 fn collect_matches<'a>(cur: JsonbRef<'a>, segs: &[PathSegment], out: &mut Vec<JsonbRef<'a>>) {
     let Some((first, rest)) = segs.split_first() else { out.push(cur); return; }; match first {
         PathSegment::Field(k) => if let Some(n) = cur.get_field(k) { collect_matches(n, rest, out); },
@@ -249,8 +356,14 @@ fn collect_matches<'a>(cur: JsonbRef<'a>, segs: &[PathSegment], out: &mut Vec<Js
         PathSegment::WildcardObject => for (_, v) in cur.object_iter() { collect_matches(v, rest, out); }, } }
 fn extract_leaves_rec(n: JsonbRef<'_>, p: &mut String, d: usize, md: usize, excl: &[String], out: &mut BTreeSet<JsonLeaf>) {
     if d > md || excl.iter().any(|x| x == p.as_str()) { return; } let prev = p.len(); match n.tag() {
-        TAG_OBJECT => for (k, v) in n.object_iter() { push_escaped_path_key(p, k); extract_leaves_rec(v, p, d + 1, md, excl, out); p.truncate(prev); },
-        TAG_ARRAY => { p.push_str("[*]"); for e in n.array_iter() { extract_leaves_rec(e, p, d + 1, md, excl, out); } p.truncate(prev); }
+        TAG_OBJECT => {
+            if d > 0 { out.insert((p.clone(), CanonicalJsonVal::Container)); }
+            for (k, v) in n.object_iter() { push_escaped_path_key(p, k); extract_leaves_rec(v, p, d + 1, md, excl, out); p.truncate(prev); }
+        }
+        TAG_ARRAY => {
+            if d > 0 { out.insert((p.clone(), CanonicalJsonVal::Container)); }
+            p.push_str("[*]"); for e in n.array_iter() { extract_leaves_rec(e, p, d + 1, md, excl, out); } p.truncate(prev);
+        }
         _ => if let Some(leaf) = CanonicalJsonVal::from_jsonb_ref(&n) { out.insert((p.clone(), leaf)); }, } }
 #[allow(clippy::too_many_arguments)]
 fn diff_leaves_rec(old: JsonbRef<'_>, new: JsonbRef<'_>, p: &mut String, d: usize, md: usize, excl: &[String], oo: &mut BTreeSet<JsonLeaf>, no: &mut BTreeSet<JsonLeaf>) {

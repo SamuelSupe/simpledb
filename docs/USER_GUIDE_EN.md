@@ -99,6 +99,8 @@ cargo check -p simpledb-storage --no-default-features
 
 This starts 1 Primary, 2 Replicas, and 1 Router listening on `127.0.0.1:8000` in a single process.
 
+> Note: Running `standalone` with `--storage memory://` requires `--replicas 0` (in-memory stores are not shared across nodes); use a shared storage URI such as `file:///...` or `s3://...` for multi-replica clusters. When combining `--config` with `--ha-enabled`, `--auto-promote`, or `--lease-ttl-ms`, CLI flags merge field-by-field onto the config file's `ha` section without discarding other settings.
+
 ### Step 2: Connect via Interactive CLI
 
 In another terminal:
@@ -433,7 +435,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | Header | Direction | Description |
 |---|---|---|
 | `Authorization: Bearer <token>` | Request | Tenant API Key on data routes; `--admin-token` on `/v1/admin/*` and `/v1/router/*`. |
-| `X-DB-Tenant` | Request | Tenant slug (default: `default`). |
+| `X-DB-Tenant` | Request | Tenant slug (default: `default`; lowercase ASCII `[a-z0-9_-]`, max 64 chars). |
 | `X-DB-Database` | Request | Target database name (default: `default`). |
 | `X-Tx-Id` | Request | Interactive transaction ID (always routed to Primary). |
 | `Idempotency-Key` | Request | Idempotency key for writes/commits; identical retries replay the cached response, mismatched payloads return `409`. |
@@ -445,6 +447,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Timeout-Ms` | Request | Per-request SQL execution timeout in ms (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`). |
 | `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
+| `X-DB-Tenant-Suspended` | Response | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync and redirect (ordinary RBAC/ReadOnly `403`s omit this header). |
 
 ### 6.2 Data-Plane Endpoints
 

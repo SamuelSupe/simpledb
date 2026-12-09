@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf}; use std::sync::Arc; use std::sync::atomic::{AtomicU64, Ordering}; use bytes::Bytes; use moka::sync::Cache;
+use std::path::{Path, PathBuf}; use std::sync::{Arc, OnceLock, Weak}; use std::sync::atomic::{AtomicU64, Ordering}; use bytes::Bytes; use moka::notification::RemovalCause; use moka::sync::Cache;
 use simpledb_common::fnv1a_64; use tokio::sync::Semaphore; use ulid::Ulid; use crate::sstable::{DecodedBlock, SstFooterMeta};
 static L2_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[inline] pub fn sst_id_key(id: &str) -> u128 { Ulid::from_string(id).map_or_else(|_| ((fnv1a_64(id.as_bytes()) as u128) << 64) | (id.len() as u128), |u| u.0) }
@@ -17,19 +17,34 @@ fn hydrate_l2_dir(root: &Path, idx: &Cache<String, u32>) { let Ok(entries) = std
 #[derive(Debug, Clone, Default)]
 pub struct CacheMetricsSnapshot { pub block_hits_l1: u64, pub block_hits_l2: u64, pub block_misses: u64, pub meta_hits: u64, pub meta_misses: u64 }
 #[derive(Clone)] pub struct TieredCache { l1_blocks: Cache<BlockCacheKey, Arc<DecodedBlock>>, l1_meta: Cache<u128, Arc<SstFooterMeta>>,
-    l2_dir: Option<PathBuf>, l2_index: Option<Cache<String, u32>>, l2_write_sem: Arc<Semaphore>, counters: Arc<[AtomicU64; 5]>, }
+    l2_dir: Option<PathBuf>, l2_index: Option<Arc<Cache<String, u32>>>, l2_write_sem: Arc<Semaphore>, counters: Arc<[AtomicU64; 5]>, }
 impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Option<String>) -> Self {
         let l1_blocks = Cache::builder().max_capacity(block_cache_bytes.max(1024 * 1024)).weigher(|_: &BlockCacheKey, v: &Arc<DecodedBlock>| v.approx_bytes.try_into().unwrap_or(u32::MAX)).build();
         let l2_dir = local_disk_cache_dir.map(PathBuf::from); let l2_index = l2_dir.as_ref().map(|dir| {
             let _ = std::fs::create_dir_all(dir); let evict_dir = dir.clone();
-            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<PathBuf>(2048);
+            let cache_ref: Arc<OnceLock<Weak<Cache<String, u32>>>> = Arc::new(OnceLock::new());
+            let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<(String, PathBuf)>(2048);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move { while let Some(p) = ev_rx.recv().await { let _ = tokio::fs::remove_file(p).await; } });
+                let task_cache_ref = cache_ref.clone();
+                handle.spawn(async move {
+                    while let Some((rel, p)) = ev_rx.recv().await {
+                        if !task_cache_ref.get().and_then(Weak::upgrade).is_some_and(|c| c.contains_key(&rel)) {
+                            let _ = tokio::fs::remove_file(p).await;
+                        }
+                    }
+                });
             }
-            let cache = Cache::builder().max_capacity(block_cache_bytes.saturating_mul(4).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)).weigher(|_: &String, &sz: &u32| sz.max(1)).eviction_listener(move |rel: Arc<String>, _, _| {
+            let listener_cache_ref = cache_ref.clone();
+            let cache = Arc::new(Cache::builder().max_capacity(block_cache_bytes.saturating_mul(4).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)).weigher(|_: &String, &sz: &u32| sz.max(1)).eviction_listener(move |rel: Arc<String>, _, cause| {
+                if matches!(cause, RemovalCause::Replaced) { return; }
                 let p = evict_dir.join(rel.as_str());
-                if ev_tx.try_send(p.clone()).is_err() { let _ = std::fs::remove_file(p); }
-            }).build();
+                if ev_tx.try_send((rel.as_ref().clone(), p.clone())).is_err()
+                    && !listener_cache_ref.get().and_then(Weak::upgrade).is_some_and(|c| c.contains_key(rel.as_str()))
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }).build());
+            let _ = cache_ref.set(Arc::downgrade(&cache));
             hydrate_l2_dir(dir, &cache); cache });
         Self { l1_blocks, l1_meta: Cache::builder().max_capacity(16_384).build(), l2_dir, l2_index, l2_write_sem: Arc::new(Semaphore::new(64)), counters: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))) }
         }
@@ -55,7 +70,7 @@ impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Opti
             tokio::spawn(async move { let _permit = permit;
             if let Some(bdir) = bucket_dir { let _ = tokio::fs::create_dir_all(&bdir).await; }
             if tokio::fs::write(&tmp_path, raw.as_ref()).await.is_ok() && tokio::fs::rename(&tmp_path, &final_path).await.is_ok() {
-            if let Some(i) = idx { i.insert(rel, sz); } } else { let _ = tokio::fs::remove_file(&tmp_path).await; } }); } }
+            if let Some(i) = idx { i.entry(rel).or_insert(sz); } } else { let _ = tokio::fs::remove_file(&tmp_path).await; } }); } }
     pub fn metrics(&self) -> CacheMetricsSnapshot { let c = &self.counters;
         CacheMetricsSnapshot { block_hits_l1: c[0].load(Ordering::Relaxed), block_hits_l2: c[1].load(Ordering::Relaxed), block_misses: c[2].load(Ordering::Relaxed), meta_hits: c[3].load(Ordering::Relaxed), meta_misses: c[4].load(Ordering::Relaxed) }
         } }

@@ -1,19 +1,20 @@
 pub mod object_store;
-#[cfg(feature = "etcd")] pub mod etcd; use std::sync::Arc; use async_trait::async_trait; use bytes::Bytes;
+#[cfg(feature = "etcd")] pub mod etcd; use std::sync::Arc; use std::time::Instant; use async_trait::async_trait; use bytes::Bytes;
 use serde::{Deserialize, Serialize}; use simpledb_common::config::{CoordinatorConfig, EtcdConfig, EtcdCoordMode, ObjectStoreConfig};
 use simpledb_common::{DbError, DbResult, Epoch, Lsn}; use tokio::sync::{mpsc, watch}; use crate::lease::LeaseRecord;
 use crate::manifest::Manifest; use crate::store::{ConditionalPutError, ObjectStoreClient};
-#[derive(Debug, Clone)] pub struct ClaimedLease { pub record: LeaseRecord, pub backend_lease_id: Option<i64> }
+#[derive(Debug, Clone)] pub struct ClaimedLease { pub record: LeaseRecord, pub backend_lease_id: Option<i64>, pub claimed_at: Instant }
 #[derive(Debug, Clone)] pub enum LeaseWatchEvent { Updated(LeaseRecord), ExpiredOrDeleted }
 #[async_trait] pub trait LeaseBackend: Send + Sync {
     async fn try_claim_term_only(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>>;
     async fn try_claim_term_after(&self, _expected_term: u64, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
         self.try_claim_term_only(leader_id, advertise_url, writer_epoch, ttl_ms).await }
-    async fn publish_lease(&self, claimed: &ClaimedLease) -> DbResult<bool>;
+    async fn publish_lease(&self, claimed: &mut ClaimedLease) -> DbResult<bool>;
     async fn try_claim_next_term(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
-        let Some(claimed) = self.try_claim_term_only(leader_id, advertise_url, writer_epoch, ttl_ms).await? else { return Ok(None); };
-        if !self.publish_lease(&claimed).await? { let _ = self.revoke_lease(&claimed).await; return Ok(None); } Ok(Some(claimed)) }
+        let Some(mut claimed) = self.try_claim_term_only(leader_id, advertise_url, writer_epoch, ttl_ms).await? else { return Ok(None); };
+        if !self.publish_lease(&mut claimed).await? { let _ = self.revoke_lease(&claimed).await; return Ok(None); } Ok(Some(claimed)) }
     async fn renew_lease(&self, claimed: &mut ClaimedLease, writer_epoch: Epoch) -> DbResult<bool>;
+    fn fence_deadline(&self, _claimed: &ClaimedLease) -> Option<Instant> { None }
     async fn revoke_lease(&self, claimed: &ClaimedLease) -> DbResult<()>;
     async fn read_published_lease(&self) -> DbResult<Option<LeaseRecord>>; async fn read_lease(&self) -> DbResult<Option<LeaseRecord>>;
     async fn watch_published_lease(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<watch::Receiver<Option<LeaseRecord>>>;
@@ -36,8 +37,8 @@ pub struct CoordBootstrapReport { pub writer_epoch: Epoch, pub manifest_id: u64,
     async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError>;
     async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>>;
     async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>>;
-    async fn prune_wal_index_le(&self, max_wal_seq: u64) -> DbResult<()>;
-    async fn prune_manifest_index_le(&self, _max_manifest_id: u64) -> DbResult<()> { Ok(()) }
+    async fn prune_wal_index_le(&self, max_wal_seq: u64, expected_epoch: Epoch) -> DbResult<()>;
+    async fn prune_manifest_index_le(&self, _max_manifest_id: u64, _expected_epoch: Epoch) -> DbResult<()> { Ok(()) }
     async fn watch_metadata_notify(&self, _shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<()>>> { Ok(None) } }
 pub async fn build_lease_backend(coord_cfg: &CoordinatorConfig, store_cfg: Option<&ObjectStoreConfig>) -> DbResult<Arc<dyn LeaseBackend>> {
     match coord_cfg {

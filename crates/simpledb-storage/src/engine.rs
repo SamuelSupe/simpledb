@@ -4,7 +4,7 @@ use futures::stream::{self, StreamExt}; use parking_lot::{Mutex as SyncMutex, Rw
 use simpledb_common::codec::{InternalKey, NS_CLUSTER_META, NS_TENANT, TENANT_NS_CATALOG, decode_mvcc_key, encode_mvcc_key, extract_tenant_id, tenant_key_bounds_stack};
 use simpledb_common::config::StorageConfig; use simpledb_common::{DbError, DbResult, Durability, Epoch, Lsn, TenantId, now_unix_ms};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch}; use crate::cache::{CacheMetricsSnapshot, TieredCache};
-use crate::compaction::{CompactionIoLimiter, compact_l0_to_l1_with_limiter, compact_level_if_over_budget_with_limiter, flush_memtable_to_l0, run_gc, write_built_sst};
+use crate::compaction::{CompactionIoLimiter, compact_l0_to_l1_with_limiter, compact_level_if_over_budget_with_limiter, flush_memtable_to_l0, run_gc_with_cb, write_built_sst};
 use crate::coord::{MetadataCommitBackend, WalEntryRef, build_metadata_backend};
 use crate::manifest::{EpochWalRange, Manifest, ManifestCoordinator, SstMeta}; use crate::memtable::{EntryValue, MemCursor, MemRevCursor, MemTable};
 use crate::sstable::{SstBuilder, SstCursor, SstReader, SstRevCursor};
@@ -154,7 +154,7 @@ impl RevScanMergeSource { async fn prev_visible(&mut self, below_uk: Option<&[u8
 fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, TouchedCatalogTenants) {
     let (mut tc, mut tcat, mut single_tid, mut single_bytes, mut multi) = (false, TouchedCatalogTenants::default(), None::<TenantId>, 0u64, None::<HashMap<TenantId, u64>>);
     for rec in &seg.records { for op in &rec.ops { let key = op.key(); if key.first() == Some(&NS_CLUSTER_META) { tc = true; }
-            else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG && !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !key[10..].starts_with(b"jpath/") && let Some(ctid) = extract_tenant_id(key) {
+            else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG && !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !(matches!(op, WriteOp::Put { .. }) && key[10..].starts_with(b"jpath/")) && let Some(ctid) = extract_tenant_id(key) {
             tcat.record(ctid); }
             let val = match op { WriteOp::Put { value, .. } => EntryValue::Put(value.clone()), WriteOp::Delete { .. } => EntryValue::Delete };
             if let Some((tid, b)) = crate::memtable::tenant_data_entry_bytes(key, &val) {
@@ -162,6 +162,7 @@ fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, TouchedCatalogTenan
             else if let Some(prev) = single_tid { let mut m = HashMap::from([(prev, single_bytes)]); *m.entry(tid).or_insert(0) += b; multi = Some(m); }
             else { single_tid = Some(tid); single_bytes = b; } } mem.insert_raw(key, rec.commit_ts, val, seg.wal_seq); } }
     if let Some(m) = multi { mem.add_tenant_bytes_batch(m); } else if let Some(tid) = single_tid { mem.add_tenant_bytes_batch([(tid, single_bytes)]); }
+    if seg.commit_unix_ms > 0 { mem.record_commit_ms(seg.commit_unix_ms); }
     (tc, tcat) }
 impl LsmCore {
     fn new(cfg: StorageConfig, store: ObjectStoreClient, cache: TieredCache, active: Arc<MemTable>, manifest: Manifest, visible_lsn: Lsn) -> Self {
@@ -185,7 +186,11 @@ impl LsmCore {
             e.1 = e.1.max(max_ts); e.0 = e.0.saturating_add(1); });
             self.catalog_meta_lsn.fetch_max(max_ts, Ordering::AcqRel); self.catalog_meta_epoch.fetch_add(1, Ordering::Release); } }
     async fn read_entry(&self, uk: &[u8], read_ts: Lsn) -> DbResult<Option<(Lsn, EntryValue)>> { let (active, imms, manifest) = {
-            let g = self.state.read(); if is_dropped_at(&g.manifest.dropped_tenants, uk, read_ts) { return Ok(None); }
+            let g = self.state.read();
+            if read_ts < g.manifest.min_retained_gc_ts {
+                return Err(DbError::Storage(format!("snapshot read_ts {read_ts} precedes compacted GC watermark {} (historical MVCC versions were pruned)", g.manifest.min_retained_gc_ts)));
+            }
+            if is_dropped_at(&g.manifest.dropped_tenants, uk, read_ts) { return Ok(None); }
             (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone()) };
         if let Some(hit) = active.get_visible(uk, read_ts) { return Ok(Some(hit)); }
         for imm in imms.iter().rev() { if let Some(hit) = imm.get_visible(uk, read_ts) { return Ok(Some(hit)); } }
@@ -202,7 +207,9 @@ impl LsmCore {
     async fn read_point(&self, uk: &[u8], read_ts: Lsn) -> DbResult<Option<(Lsn, Bytes)>> {
         Ok(match self.read_entry(uk, read_ts).await? { Some((ts, EntryValue::Put(b))) => Some((ts, b)), _ => None }) }
     fn mem_only_snapshot(&self, start: &[u8], end_inc_or_exc: &[u8], inc_end: bool, read_ts: Lsn) -> Option<(Arc<MemTable>, Arc<Manifest>)> {
-        let g = self.state.read(); let has_sst = g.manifest.l0_ssts.iter().chain(g.manifest.levels.iter().flatten()).any(|s| {
+        let g = self.state.read();
+        if read_ts < g.manifest.min_retained_gc_ts { return None; }
+        let has_sst = g.manifest.l0_ssts.iter().chain(g.manifest.levels.iter().flatten()).any(|s| {
             s.min_ts <= read_ts && s.max_user_key.as_ref() >= start && if inc_end { s.min_user_key.as_ref() <= end_inc_or_exc } else { s.min_user_key.as_ref() < end_inc_or_exc }
             }); (g.immutables.is_empty() && !has_sst).then(|| (g.active.clone(), g.manifest.clone())) }
     fn try_count_memtable_sorted(&self, sorted_keys: &[&[u8]], read_ts: Lsn) -> Option<u64> {
@@ -219,7 +226,16 @@ impl LsmCore {
         let mut c = 0u64; for k in sorted_keys { if self.read_point(k, read_ts).await?.is_some() { c += 1; } } Ok(c) }
     async fn scan_core(&self, start: &[u8], end: &[u8], after_lsn: Option<Lsn>, read_ts: Lsn, limit: Option<usize>, puts_only: bool) -> DbResult<Vec<(Bytes, EntryValue)>> {
         if start >= end || limit == Some(0) || after_lsn.is_some_and(|a| a >= read_ts) { return Ok(Vec::new()); }
-        let (active, imms, manifest) = { let g = self.state.read(); (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone()) };
+        let (active, imms, manifest) = {
+            let g = self.state.read();
+            if read_ts < g.manifest.min_retained_gc_ts {
+                return Err(DbError::Storage(format!("snapshot read_ts {read_ts} precedes compacted GC watermark {} (historical MVCC versions were pruned)", g.manifest.min_retained_gc_ts)));
+            }
+            if let Some(a) = after_lsn && a < g.manifest.min_retained_gc_ts {
+                return Err(DbError::Storage(format!("change scan after_lsn {a} precedes compacted GC watermark {} (historical tombstones were pruned)", g.manifest.min_retained_gc_ts)));
+            }
+            (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone())
+        };
         let l0_ssts: Vec<SstMeta> = manifest.l0_ssts.iter()
             .filter(|s| s.min_ts <= read_ts && after_lsn.is_none_or(|a| s.max_ts > a) && s.max_user_key.as_ref() >= start && s.min_user_key.as_ref() < end).cloned().collect();
         let mut lvl_groups: Vec<(Vec<SstMeta>, bool)> = Vec::with_capacity(manifest.levels.len());
@@ -279,7 +295,13 @@ impl LsmCore {
         }
     async fn scan_range_reverse(&self, start: &[u8], end: &[u8], read_ts: Lsn, limit: Option<usize>) -> DbResult<Vec<(Bytes, Bytes)>> {
         if start >= end || limit == Some(0) { return Ok(Vec::new()); }
-        let (active, imms, manifest) = { let g = self.state.read(); (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone()) };
+        let (active, imms, manifest) = {
+            let g = self.state.read();
+            if read_ts < g.manifest.min_retained_gc_ts {
+                return Err(DbError::Storage(format!("snapshot read_ts {read_ts} precedes compacted GC watermark {} (historical MVCC versions were pruned)", g.manifest.min_retained_gc_ts)));
+            }
+            (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone())
+        };
         let l0_ssts: Vec<SstMeta> = manifest.l0_ssts.iter().filter(|s| s.min_ts <= read_ts && s.max_user_key.as_ref() >= start && s.min_user_key.as_ref() < end).cloned().collect();
         let mut sources: Vec<RevScanMergeSource> = Vec::with_capacity(1 + imms.len() + l0_ssts.len() + manifest.levels.len());
         if !active.is_empty() { sources.push(RevScanMergeSource::Mem(active.cursor_range_rev(start, end, read_ts))); }
@@ -350,11 +372,12 @@ enum PersistJob {
     Drain(oneshot::Sender<()>), }
 struct PrimaryInner { core: LsmCore, manifest_coord: Arc<ManifestCoordinator>, meta_backend: Arc<dyn MetadataCommitBackend>,
     writer_epoch: Epoch, fenced: Arc<AtomicBool>, apply_lock: SyncMutex<()>, flush_lock: AsyncMutex<()>, compaction_lock: AsyncMutex<()>, gc_lock: AsyncMutex<()>,
-    flush_notify: Notify, durable_wal_seq: AtomicU64, durable_lsn: AtomicU64, max_sync_elr_lsn: AtomicU64, durable_notify: Notify,
+    flush_notify: Notify, durable_wal_seq: AtomicU64, durable_lsn: AtomicU64, durable_commit_ms: AtomicU64, max_sync_elr_lsn: AtomicU64, durable_notify: Notify,
     wal_ring: WalRingBuffer, repl_tx: broadcast::Sender<ReplicationEvent>, group_commit_batches: AtomicU64, group_commit_txns: AtomicU64,
     shutdown: AtomicBool, watermark_fn: RwLock<Option<WatermarkFn>>, io_limiter: CompactionIoLimiter, }
 impl PrimaryInner {
     #[inline] fn check_unfenced(&self) -> DbResult<()> { if self.fenced.load(Ordering::Acquire) { Err(DbError::WriterFenced) } else { Ok(()) } }
+    #[inline] fn check_writable(&self) -> DbResult<()> { if self.fenced.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) { Err(DbError::WriterFenced) } else { Ok(()) } }
     #[inline] fn compaction_cancelled(&self) -> bool { self.shutdown.load(Ordering::Acquire) || self.fenced.load(Ordering::Acquire) }
     fn install_manifest(&self, mut u: Manifest) -> u64 { let mut g = self.core.state.write();
         if u.manifest_id > g.manifest.manifest_id {
@@ -363,12 +386,14 @@ impl PrimaryInner {
         } else { g.manifest.manifest_id }
         } fn emit_manifest_event(&self, manifest_id: u64) {
         if self.repl_tx.receiver_count() > 0 { let _ = self.repl_tx.send(ReplicationEvent { wal_seq: 0, commit_lsn: self.core.visible_lsn.load(Ordering::Acquire), manifest_id, writer_epoch: self.writer_epoch, inline_wal_bytes: None }); }
-        } fn publish_durable_wal(&self, wal_seq: u64, commit_lsn: Lsn, manifest_id: u64, encoded: Bytes) {
+        } fn publish_durable_wal(&self, wal_seq: u64, commit_lsn: Lsn, commit_ms: u64, manifest_id: u64, encoded: Bytes) {
         self.durable_wal_seq.fetch_max(wal_seq, Ordering::AcqRel); self.durable_lsn.fetch_max(commit_lsn, Ordering::AcqRel);
+        self.durable_commit_ms.fetch_max(commit_ms, Ordering::AcqRel);
         self.durable_notify.notify_waiters(); self.wal_ring.push(wal_seq, encoded.clone());
         if self.repl_tx.receiver_count() > 0 { let _ = self.repl_tx.send(ReplicationEvent { wal_seq, commit_lsn, manifest_id, writer_epoch: self.writer_epoch, inline_wal_bytes: (encoded.len() <= INLINE_SSE_WAL_MAX_BYTES).then_some(encoded) }); }
         } fn effective_gc_ts(&self, hint: Lsn) -> Lsn { let vis = self.core.visible_lsn.load(Ordering::Acquire);
-        hint.min(vis).min(self.watermark_fn.read().as_ref().map_or(vis, |f| f())) }
+        let flushed = self.core.state.read().manifest.last_flushed_ts;
+        hint.min(vis).min(flushed).min(self.watermark_fn.read().as_ref().map_or(vis, |f| f())) }
     async fn wait_atomic_ge(&self, atom: &AtomicU64, req: u64) -> DbResult<()> { while atom.load(Ordering::Acquire) < req {
             self.check_unfenced()?; let fut = self.durable_notify.notified(); tokio::pin!(fut); fut.as_mut().enable();
             if atom.load(Ordering::Acquire) >= req { break; } self.check_unfenced()?; fut.await; } Ok(()) }
@@ -379,6 +404,7 @@ impl PrimaryInner {
             loop {
                 let Some(imm) = self.core.state.read().immutables.front().cloned() else { break; };
                 self.wait_atomic_ge(&self.durable_wal_seq, imm.max_wal_seq()).await?;
+                self.check_unfenced()?;
                 match flush_memtable_to_l0(&self.core.store, &self.manifest_coord, &imm, &self.core.cfg).await {
                     Ok(opt_m) => {
                         let (mid, l0_len) = {
@@ -411,8 +437,11 @@ impl PrimaryInner {
             let _cg = self.compaction_lock.lock().await;
             let safe = self.effective_gc_ts(self.core.visible_lsn.load(Ordering::Acquire));
             let cancel = || self.compaction_cancelled();
-            if let Ok(Some(cm)) = compact_l0_to_l1_with_limiter(&self.core.store, &self.core.cache, &self.manifest_coord, safe, &self.core.cfg, false, &self.io_limiter, &cancel).await {
-                self.emit_manifest_event(self.install_manifest(cm));
+            let on_m = |cm: Manifest| { self.emit_manifest_event(self.install_manifest(cm)); };
+            if let Err(e) = compact_l0_to_l1_with_limiter(&self.core.store, &self.core.cache, &self.manifest_coord, safe, &self.core.cfg, false, &self.io_limiter, &cancel, &on_m).await
+                && !matches!(e, DbError::WriterFenced)
+            {
+                tracing::error!("background compaction failed: {e}");
             }
         }
         Ok(()) } }
@@ -430,11 +459,70 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
         let store = ObjectStoreClient::new(&cfg.object_store)?; let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
         Self::open_with_backends(cfg, store, meta, lease_term, ha_lease_id).await }
     pub async fn open_with_backends(cfg: StorageConfig, store: ObjectStoreClient, meta: Arc<dyn MetadataCommitBackend>, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<Arc<Self>> {
-        let (cache, fenced) = (TieredCache::new(cfg.block_cache_bytes, cfg.local_disk_cache_dir.clone()), Arc::new(AtomicBool::new(false)));
+        let fenced = Arc::new(AtomicBool::new(false));
         let manifest_coord = Arc::new(ManifestCoordinator::open_with_backend(meta.clone(), fenced.clone(), lease_term, ha_lease_id).await?);
+        let cache = TieredCache::new(cfg.block_cache_bytes, cfg.local_disk_cache_dir.clone());
         let mut manifest = manifest_coord.current().await; let (writer_epoch, active) = (manifest.writer_epoch, Arc::new(MemTable::new()));
         let (mut max_wal_seq, replay_ts, mut max_commit_ms, _, mut replayed_drops) = replay_wals_after(&store, &*meta, &active, manifest.last_flushed_wal_seq, Some(writer_epoch), None, false).await
         .inspect_err(|e| { if matches!(e, DbError::WriterFenced) { fenced.store(true, Ordering::Release); } })?;
+        max_commit_ms = max_commit_ms.max(manifest.last_flushed_unix_ms);
+        if max_commit_ms == 0 && manifest.last_flushed_wal_seq > 0
+            && let Ok(Some(wref)) = meta.get_wal_ref(manifest.last_flushed_wal_seq).await
+        {
+            if wref.commit_unix_ms > 0 {
+                max_commit_ms = max_commit_ms.max(wref.commit_unix_ms);
+            } else if let Ok(Some(raw)) = store.get(&wref.object_path).await
+                && let Ok(seg) = WalSegment::decode(&raw)
+            {
+                max_commit_ms = max_commit_ms.max(seg.commit_unix_ms);
+            }
+        }
+        let mut backfilled_wal_seq = None;
+        if manifest.last_flushed_wal_seq > 0 && meta.get_wal_ref(manifest.last_flushed_wal_seq).await?.is_none() {
+            let backfill_seq = manifest.last_flushed_wal_seq;
+            let backfill_ms = manifest.last_flushed_unix_ms.max(max_commit_ms).max(now_unix_ms());
+            max_commit_ms = max_commit_ms.max(backfill_ms);
+            let marker = WalSegment {
+                writer_epoch,
+                wal_seq: backfill_seq,
+                min_ts: manifest.last_flushed_ts,
+                max_ts: manifest.last_flushed_ts,
+                commit_unix_ms: backfill_ms,
+                is_fence_marker: false,
+                records: vec![TxnWalRecord { commit_ts: manifest.last_flushed_ts, tenant_id: 0, ops: Vec::new() }],
+                dropped_tenants: Vec::new(),
+                required_manifest_id: manifest.manifest_id,
+            };
+            let wref = WalEntryRef {
+                wal_seq: backfill_seq,
+                writer_epoch,
+                max_ts: manifest.last_flushed_ts,
+                commit_unix_ms: backfill_ms,
+                object_path: wal_object_path_for(&*meta, writer_epoch, backfill_seq),
+                is_fence_marker: false,
+                content_digest: None,
+            };
+            match meta.commit_wal_segment(&wref, marker.encode()?, writer_epoch).await {
+                Ok(()) => { backfilled_wal_seq = Some(backfill_seq); }
+                Err(ConditionalPutError::AlreadyExists) => match meta.get_wal_ref(backfill_seq).await? {
+                    Some(ex) if ex.writer_epoch <= writer_epoch => {
+                        let Some(raw) = store.get(&ex.object_path).await? else {
+                            return Err(DbError::Corruption(format!("missing WAL object during backfill recovery: {}", ex.object_path)));
+                        };
+                        let seg = WalSegment::decode(&raw)?;
+                        if seg.writer_epoch > writer_epoch {
+                            fenced.store(true, Ordering::Release);
+                            return Err(DbError::WriterFenced);
+                        }
+                    }
+                    _ => {
+                        fenced.store(true, Ordering::Release);
+                        return Err(DbError::WriterFenced);
+                    }
+                },
+                Err(ConditionalPutError::Other(e)) => return Err(e),
+            }
+        }
         let mut max_ts = manifest.last_flushed_ts.max(replay_ts); loop { let fseq = max_wal_seq + 1;
             max_commit_ms = max_commit_ms.max(now_unix_ms());
             let fence_seg = WalSegment::fence_marker_at(writer_epoch, fseq, max_ts, max_commit_ms);
@@ -452,14 +540,26 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
             }
             _ => { fenced.store(true, Ordering::Release); return Err(DbError::WriterFenced); } },
             Err(ConditionalPutError::Other(e)) => return Err(e), } }
-        if replayed_drops.iter().any(|(tid, dlsn)| manifest.dropped_tenants.get(tid).is_none_or(|cur| *cur > *dlsn)) {
-            manifest = manifest_coord.update(|m| { for &(tid, dlsn) in &replayed_drops { m.dropped_tenants.entry(tid).and_modify(|cur| *cur = (*cur).min(dlsn)).or_insert(dlsn); } }).await?;
-            }
+        let need_drop_update = replayed_drops.iter().any(|(tid, dlsn)| manifest.dropped_tenants.get(tid).is_none_or(|cur| *cur > *dlsn));
+        let need_backfill_epoch = backfilled_wal_seq.is_some() && meta.uses_epoch_paths();
+        if need_drop_update || need_backfill_epoch {
+            manifest = manifest_coord.update(|m| {
+                for &(tid, dlsn) in &replayed_drops { m.dropped_tenants.entry(tid).and_modify(|cur| *cur = (*cur).min(dlsn)).or_insert(dlsn); }
+                if let Some(bseq) = backfilled_wal_seq && need_backfill_epoch {
+                    if let Some(last) = m.epoch_wal_history.iter_mut().find(|r| r.writer_epoch == writer_epoch) {
+                        last.first_wal_seq = last.first_wal_seq.min(bseq);
+                        last.last_wal_seq = last.last_wal_seq.max(bseq);
+                    } else {
+                        m.epoch_wal_history.push(EpochWalRange { writer_epoch, first_wal_seq: bseq, last_wal_seq: bseq });
+                    }
+                }
+            }).await?;
+        }
         let ((commit_tx, commit_rx), (repl_tx, _), wal_ring_bytes, io_limit_bps) = (mpsc::unbounded_channel(), broadcast::channel(1024), cfg.wal_ring_buffer_bytes, cfg.compaction_io_limit_bytes_per_sec);
         let inner = Arc::new(PrimaryInner {
             core: LsmCore::new(cfg, store, cache, active, manifest, max_ts), manifest_coord, meta_backend: meta, writer_epoch, fenced,
             apply_lock: SyncMutex::new(()), flush_lock: AsyncMutex::new(()), compaction_lock: AsyncMutex::new(()), gc_lock: AsyncMutex::new(()), flush_notify: Notify::new(),
-            durable_wal_seq: AtomicU64::new(max_wal_seq), durable_lsn: AtomicU64::new(max_ts), max_sync_elr_lsn: AtomicU64::new(max_ts), durable_notify: Notify::new(),
+            durable_wal_seq: AtomicU64::new(max_wal_seq), durable_lsn: AtomicU64::new(max_ts), durable_commit_ms: AtomicU64::new(max_commit_ms), max_sync_elr_lsn: AtomicU64::new(max_ts), durable_notify: Notify::new(),
             wal_ring: WalRingBuffer::new(wal_ring_bytes), repl_tx, group_commit_batches: AtomicU64::new(0), group_commit_txns: AtomicU64::new(0), shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None),
             io_limiter: CompactionIoLimiter::new(io_limit_bps),
             }); tokio::spawn(run_group_commit_loop(inner.clone(), max_wal_seq, max_commit_ms, commit_rx));
@@ -471,11 +571,15 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
     pub async fn compact_level_with_budget(&self, src_level_idx: usize, budget_bytes: u64, safe_gc_ts: Lsn) -> DbResult<bool> {
         let _cg = self.inner.compaction_lock.lock().await;
         let cancel = || self.inner.compaction_cancelled();
-        if let Some(u) = compact_level_if_over_budget_with_limiter(&self.inner.core.store, &self.inner.core.cache, &self.inner.manifest_coord, self.inner.effective_gc_ts(safe_gc_ts), &self.inner.core.cfg, src_level_idx, budget_bytes, &self.inner.io_limiter, &cancel).await? {
-            self.inner.emit_manifest_event(self.inner.install_manifest(u)); return Ok(true); } Ok(false) }
-    pub async fn graceful_shutdown(&self) -> DbResult<()> { let (done_tx, done_rx) = oneshot::channel();
+        let on_m = |u: Manifest| { self.inner.emit_manifest_event(self.inner.install_manifest(u)); };
+        Ok(compact_level_if_over_budget_with_limiter(&self.inner.core.store, &self.inner.core.cache, &self.inner.manifest_coord, self.inner.effective_gc_ts(safe_gc_ts), &self.inner.core.cfg, src_level_idx, budget_bytes, &self.inner.io_limiter, &cancel, &on_m).await?.is_some()) }
+    pub async fn graceful_shutdown(&self) -> DbResult<()> {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.flush_notify.notify_one();
+        let (done_tx, done_rx) = oneshot::channel();
         if self.commit_tx.send(CommitItem::Drain(done_tx)).is_ok() { let _ = done_rx.await; }
-        self.inner.shutdown.store(true, Ordering::Release); self.inner.flush_notify.notify_one(); let _ = self.flush_memtable().await;
+        if !self.is_fenced() { let _ = self.flush_memtable().await; }
+        self.mark_fenced();
         Ok(()) } }
 fn try_add_to_batch(req: CommitRequest, batch: &mut Vec<CommitRequest>, batch_bytes: &mut usize, tenant_bytes: &mut HashMap<TenantId, usize>, deferred: &mut VecDeque<CommitRequest>, cap: usize) -> bool {
     let tb = tenant_bytes.get(&req.tenant_id).copied().unwrap_or(0);
@@ -508,7 +612,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Err(ConditionalPutError::Other(e)) => { r = Err(ConditionalPutError::Other(e)); if attempt < 4 { tokio::time::sleep(Duration::from_millis(10u64 << attempt)).await; } }
             } } r } }; if let Some(tx) = ack { if res.is_err() { p_inner.durable_notify.notify_waiters(); }
             let _ = tx.send(res.map(|_| ())); } else { match res {
-            Ok(bytes) => { p_inner.publish_durable_wal(wref.wal_seq, wref.max_ts, manifest_id, bytes); for (tx, ts) in sync_waiters { let _ = tx.send(Ok(ts)); } }
+            Ok(bytes) => { p_inner.publish_durable_wal(wref.wal_seq, wref.max_ts, wref.commit_unix_ms, manifest_id, bytes); for (tx, ts) in sync_waiters { let _ = tx.send(Ok(ts)); } }
             Err(err) => { tracing::error!(wal_seq = wref.wal_seq, "pipelined WAL persist failed; fencing primary");
             p_inner.fenced.store(true, Ordering::Release); p_inner.durable_notify.notify_waiters();
             let db_err = match err { ConditionalPutError::AlreadyExists => DbError::WriterFenced, ConditionalPutError::Other(e) => e };
@@ -534,12 +638,12 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 Ok(m) => {
                     let mid = inner.install_manifest(m);
                     inner.emit_manifest_event(mid);
-                    inner.publish_durable_wal(wal_seq, drop_lsn, mid, encoded);
+                    inner.publish_durable_wal(wal_seq, drop_lsn, last_commit_ms, mid, encoded);
                     Ok(())
                 }
                 Err(e) => {
                     let cur_mid = inner.core.state.read().manifest.manifest_id;
-                    inner.publish_durable_wal(wal_seq, drop_lsn, cur_mid, encoded);
+                    inner.publish_durable_wal(wal_seq, drop_lsn, last_commit_ms, cur_mid, encoded);
                     inner.fenced.store(true, Ordering::Release);
                     inner.durable_notify.notify_waiters();
                     Err(e)
@@ -571,13 +675,17 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 }
                 let cur_mid = inner.core.state.read().manifest.manifest_id;
                 inner.core.visible_lsn.store(target_min_lsn, Ordering::Release);
-                inner.publish_durable_wal(wal_seq, target_min_lsn, cur_mid, encoded);
+                inner.publish_durable_wal(wal_seq, target_min_lsn, last_commit_ms, cur_mid, encoded);
                 Ok(target_min_lsn)
             }.await;
             let _ = resp_tx.send(res);
         } }
         if deferred.is_empty() && !pending_streams.is_empty() { for req in pending_streams.drain(..) {
             let StreamCommitRequest { tenant_id, ops, durability, on_ordered, resp_tx } = req;
+            if resp_tx.is_closed() {
+                if let Some(cb) = on_ordered { cb(); }
+                continue;
+            }
             let res: DbResult<Lsn> = async {
                 let (dtx, drx) = oneshot::channel();
                 persist_tx.send(PersistJob::Drain(dtx)).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
@@ -611,7 +719,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                             return Err(DbError::Internal("streaming commit keys must be strictly ascending".into()));
                         }
                         if key.first() == Some(&NS_CLUSTER_META) { tc = true; }
-                        else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG && !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !key[10..].starts_with(b"jpath/") && let Some(ctid) = extract_tenant_id(&key) {
+                        else if key.first() == Some(&NS_TENANT) && key.len() > 10 && key[9] == TENANT_NS_CATALOG && !key[10..].starts_with(b"seq/") && !key[10..].starts_with(b"idem/") && !(matches!(op, WriteOp::Put { .. }) && key[10..].starts_with(b"jpath/")) && let Some(ctid) = extract_tenant_id(&key) {
                             tcat.record(ctid);
                         }
                         let val = match op { WriteOp::Put { value, .. } => EntryValue::Put(value), WriteOp::Delete { .. } => EntryValue::Delete };
@@ -680,6 +788,10 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                     }
                 };
                 if new_ssts.is_empty() { return Ok(inner.core.visible_lsn.load(Ordering::Acquire)); }
+                if resp_tx.is_closed() {
+                    for s in &new_ssts { let _ = inner.core.store.delete(&s.path).await; }
+                    return Err(DbError::Storage("streaming commit caller cancelled".into()));
+                }
                 let uses_epoch = inner.manifest_coord.backend().uses_epoch_paths();
                 // NEVER delete `new_ssts` on ambiguous `manifest_coord.update` error (the manifest may have committed on S3/etcd)!
                 let updated_manifest = inner.manifest_coord.update(|m| {
@@ -687,6 +799,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                     let prev_seq = m.last_flushed_wal_seq;
                     m.last_flushed_wal_seq = m.last_flushed_wal_seq.max(next_wal_seq);
                     m.last_flushed_ts = m.last_flushed_ts.max(commit_ts);
+                    m.last_flushed_unix_ms = m.last_flushed_unix_ms.max(commit_ms);
                     if uses_epoch && next_wal_seq > 0 {
                         let cur_ep = m.writer_epoch;
                         if let Some(last) = m.epoch_wal_history.iter_mut().find(|r| r.writer_epoch == cur_ep) { last.last_wal_seq = last.last_wal_seq.max(next_wal_seq); }
@@ -706,26 +819,42 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                     dropped_tenants: Vec::new(),
                     required_manifest_id: req_mid,
                 };
-                if let Ok(encoded_marker) = marker_seg.encode() {
-                    let wref = WalEntryRef { wal_seq, writer_epoch: inner.writer_epoch, max_ts: commit_ts, commit_unix_ms: commit_ms, object_path: wal_object_path_for(&*inner.meta_backend, inner.writer_epoch, wal_seq), is_fence_marker: false, content_digest: None };
-                    for attempt in 0..4u32 {
-                        match inner.meta_backend.commit_wal_segment(&wref, encoded_marker.clone(), inner.writer_epoch).await {
-                            Ok(()) => break,
-                            Err(ConditionalPutError::AlreadyExists) => {
-                                inner.fenced.store(true, Ordering::Release);
-                                inner.durable_notify.notify_waiters();
-                                break;
-                            }
-                            Err(ConditionalPutError::Other(_)) if attempt < 3 => {
-                                tokio::time::sleep(Duration::from_millis(10u64 << attempt)).await;
-                            }
-                            Err(ConditionalPutError::Other(e)) => {
-                                tracing::warn!(wal_seq, "streaming commit timestamp marker WAL failed after retries: {e}");
-                                break;
-                            }
+                let encoded_marker = match marker_seg.encode() {
+                    Ok(b) => b,
+                    Err(e) => {
+                        inner.fenced.store(true, Ordering::Release);
+                        inner.durable_notify.notify_waiters();
+                        return Err(e);
+                    }
+                };
+                let wref = WalEntryRef { wal_seq, writer_epoch: inner.writer_epoch, max_ts: commit_ts, commit_unix_ms: commit_ms, object_path: wal_object_path_for(&*inner.meta_backend, inner.writer_epoch, wal_seq), is_fence_marker: false, content_digest: None };
+                let mut marker_err: Option<DbError> = None;
+                for attempt in 0..4u32 {
+                    match inner.meta_backend.commit_wal_segment(&wref, encoded_marker.clone(), inner.writer_epoch).await {
+                        Ok(()) => {
+                            inner.wal_ring.push(wal_seq, encoded_marker.clone());
+                            marker_err = None;
+                            break;
+                        }
+                        Err(ConditionalPutError::AlreadyExists) => {
+                            inner.fenced.store(true, Ordering::Release);
+                            inner.durable_notify.notify_waiters();
+                            marker_err = Some(DbError::WriterFenced);
+                            break;
+                        }
+                        Err(ConditionalPutError::Other(_)) if attempt < 3 => {
+                            tokio::time::sleep(Duration::from_millis(10u64 << attempt)).await;
+                        }
+                        Err(ConditionalPutError::Other(e)) => {
+                            tracing::error!(wal_seq, "streaming commit timestamp marker WAL failed after retries; fencing primary to avoid WAL gap: {e}");
+                            inner.fenced.store(true, Ordering::Release);
+                            inner.durable_notify.notify_waiters();
+                            marker_err = Some(e);
+                            break;
                         }
                     }
                 }
+                if let Some(e) = marker_err { return Err(e); }
                 let l0_len = updated_manifest.l0_ssts.len();
                 let mid = inner.install_manifest(updated_manifest);
                 if durability == Durability::Sync { inner.max_sync_elr_lsn.fetch_max(commit_ts, Ordering::Release); }
@@ -733,6 +862,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 inner.core.visible_lsn.store(commit_ts, Ordering::Release);
                 inner.durable_wal_seq.fetch_max(wal_seq, Ordering::AcqRel);
                 inner.durable_lsn.fetch_max(commit_ts, Ordering::AcqRel);
+                inner.durable_commit_ms.fetch_max(commit_ms, Ordering::AcqRel);
                 inner.durable_notify.notify_waiters();
                 inner.emit_manifest_event(mid);
                 inner.group_commit_batches.fetch_add(1, Ordering::Relaxed);
@@ -782,9 +912,18 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Ok(Some(CommitItem::DropTenant { tid, resp_tx })) => { pending_drops.push((tid, resp_tx)); break; } _ => break, } } }
         if inner.fenced.load(Ordering::Acquire) {
             for r in batch { if let Some(cb) = r.on_ordered { cb(); } let _ = r.resp_tx.send(Err(DbError::WriterFenced)); } continue; }
+        let mut live_batch = Vec::with_capacity(batch.len());
+        for req in batch {
+            if req.resp_tx.is_closed() {
+                if let Some(cb) = req.on_ordered { cb(); }
+            } else {
+                live_batch.push(req);
+            }
+        }
+        if live_batch.is_empty() { continue; }
         wal_seq += 1; last_commit_ms = last_commit_ms.max(now_unix_ms()); let base_ts = inner.core.visible_lsn.load(Ordering::Acquire);
-        let (mut cur_ts, mut records, mut sync_w, mut async_w, mut elr_cbs) = (base_ts, Vec::with_capacity(batch.len()), Vec::new(), Vec::new(), Vec::with_capacity(batch.len()));
-        for req in batch { cur_ts += 1; records.push(TxnWalRecord { commit_ts: cur_ts, tenant_id: req.tenant_id, ops: req.ops });
+        let (mut cur_ts, mut records, mut sync_w, mut async_w, mut elr_cbs) = (base_ts, Vec::with_capacity(live_batch.len()), Vec::new(), Vec::new(), Vec::with_capacity(live_batch.len()));
+        for req in live_batch { cur_ts += 1; records.push(TxnWalRecord { commit_ts: cur_ts, tenant_id: req.tenant_id, ops: req.ops });
             if let Some(cb) = req.on_ordered { elr_cbs.push(cb); }
             if req.durability == Durability::Async { async_w.push((req.resp_tx, cur_ts)); } else { sync_w.push((req.resp_tx, cur_ts)); } }
         let seg = WalSegment { writer_epoch: inner.writer_epoch, wal_seq, min_ts: base_ts + 1, max_ts: cur_ts, commit_unix_ms: last_commit_ms, is_fence_marker: false, records, dropped_tenants: Vec::new(), required_manifest_id: 0 };
@@ -799,10 +938,13 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
         let encoded = match seg.encode() { Ok(b) => b,
             Err(e) => { wal_seq -= 1; for cb in elr_cbs { cb(); } for (tx, _) in sync_w.into_iter().chain(async_w) { let _ = tx.send(Err(e.clone())); } continue; }
             }; let (freeze, mid) = apply_memtable_only(&inner, &seg, cur_ts, true); for cb in elr_cbs { cb(); }
-        if freeze { inner.flush_notify.notify_one(); } for (tx, ts) in async_w { let _ = tx.send(Ok(ts)); }
         if let Err(mpsc::error::SendError(PersistJob::Wal { sync_waiters, .. })) = persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded), manifest_id: mid, sync_waiters: sync_w, ack: None }).await {
             inner.fenced.store(true, Ordering::Release); inner.durable_notify.notify_waiters();
-            for (tx, _) in sync_waiters { let _ = tx.send(Err(DbError::Internal("wal persister closed".into()))); } } }
+            for (tx, _) in sync_waiters.into_iter().chain(async_w) { let _ = tx.send(Err(DbError::Internal("wal persister closed".into()))); }
+            continue;
+        }
+        if freeze { inner.flush_notify.notify_one(); }
+        for (tx, ts) in async_w { let _ = tx.send(Ok(ts)); } }
     for (_, resp_tx) in pending_advances { let _ = resp_tx.send(Err(DbError::Storage("group commit sequencer closed".into()))); }
     for s in pending_streams { if let Some(cb) = s.on_ordered { cb(); } let _ = s.resp_tx.send(Err(DbError::Storage("group commit sequencer closed".into()))); }
     for (_, resp_tx) in pending_drops { let _ = resp_tx.send(Err(DbError::Storage("group commit sequencer closed".into()))); }
@@ -815,7 +957,8 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
                 if !inner.shutdown.load(Ordering::Acquire) && !inner.fenced.load(Ordering::Acquire)
                     && let Ok(_gcg) = inner.gc_lock.try_lock()
                 {
-                    let _ = run_gc(&inner.core.store, &inner.manifest_coord, inner.core.cfg.gc_grace_period_secs).await;
+                    let on_m = |u: Manifest| { inner.emit_manifest_event(inner.install_manifest(u)); };
+                    let _ = run_gc_with_cb(&inner.core.store, &inner.manifest_coord, inner.core.cfg.gc_grace_period_secs, &on_m).await;
                 }
             } }
         if inner.shutdown.load(Ordering::Acquire) || inner.fenced.load(Ordering::Acquire) { break; }
@@ -846,15 +989,19 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         if min_lsn > cur { Err(DbError::ReplicaStale { local_lsn: cur, required_lsn: min_lsn }) } else { Ok(cur) } }
     async fn commit_batch(&self, tenant_id: TenantId, ops: Vec<WriteOp>, durability: Durability) -> DbResult<Lsn> { self.commit_batch_elr(tenant_id, ops, durability, None).await }
     async fn commit_batch_elr(&self, tenant_id: TenantId, ops: Vec<WriteOp>, durability: Durability, on_ordered: Option<ElrReleaseFn>) -> DbResult<Lsn> {
-        self.inner.check_unfenced()?;
+        self.inner.check_writable()?;
         let (l0, imm) = { let g = self.inner.core.state.read(); (g.manifest.l0_ssts.len(), g.immutables.len()) };
         if l0 >= self.inner.core.cfg.l0_stop_trigger || imm >= self.inner.core.cfg.max_imm_memtables * 2 { return Err(DbError::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})"))); }
         if l0 >= self.inner.core.cfg.l0_slowdown_trigger { tokio::time::sleep(Duration::from_millis(5)).await; }
         let (approx_bytes, (resp_tx, resp_rx)) = (ops.iter().map(WriteOp::approx_bytes).sum::<usize>().max(1), oneshot::channel());
         self.commit_tx.send(CommitItem::Req(CommitRequest { tenant_id, ops, approx_bytes, durability, on_ordered, resp_tx })).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
-        resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))? }
+        let ts = resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))??;
+        if durability == Durability::Async {
+            self.ensure_external_read_durable(ts).await?;
+        }
+        Ok(ts) }
     async fn commit_stream_elr(&self, tenant_id: TenantId, ops: WriteOpStream, durability: Durability, on_ordered: Option<ElrReleaseFn>) -> DbResult<Lsn> {
-        self.inner.check_unfenced()?;
+        self.inner.check_writable()?;
         let (l0, imm) = { let g = self.inner.core.state.read(); (g.manifest.l0_ssts.len(), g.immutables.len()) };
         if l0 >= self.inner.core.cfg.l0_stop_trigger || imm >= self.inner.core.cfg.max_imm_memtables * 2 { return Err(DbError::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})"))); }
         if l0 >= self.inner.core.cfg.l0_slowdown_trigger { tokio::time::sleep(Duration::from_millis(5)).await; }
@@ -866,13 +1013,13 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         if self.inner.durable_lsn.load(Ordering::Acquire) >= sync_target { Ok(()) } else { self.inner.wait_atomic_ge(&self.inner.durable_lsn, sync_target).await }
         }
     async fn advance_lsn_at_least(&self, min_lsn: Lsn) -> DbResult<Lsn> {
-        self.inner.check_unfenced()?;
-        let cur = self.visible_lsn();
+        self.inner.check_writable()?;
+        let cur = self.durable_lsn();
         if cur >= min_lsn { return Ok(cur); }
         let (resp_tx, resp_rx) = oneshot::channel();
         self.commit_tx.send(CommitItem::AdvanceLsn { min_lsn, resp_tx }).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
         resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))? }
-    async fn drop_tenant(&self, tid: TenantId) -> DbResult<()> { self.inner.check_unfenced()?;
+    async fn drop_tenant(&self, tid: TenantId) -> DbResult<()> { self.inner.check_writable()?;
         let (resp_tx, resp_rx) = oneshot::channel();
         self.commit_tx.send(CommitItem::DropTenant { tid, resp_tx }).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
         resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))? }
@@ -888,18 +1035,66 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         }).await?;
         self.inner.install_manifest(updated);
         Ok(removed) }
-    async fn flush_memtable(&self) -> DbResult<()> { let (done_tx, done_rx) = oneshot::channel();
+    async fn flush_memtable(&self) -> DbResult<()> {
+        let (done_tx, done_rx) = oneshot::channel();
         if self.commit_tx.send(CommitItem::Drain(done_tx)).is_ok() { let _ = done_rx.await; }
-        { let _alock = self.inner.apply_lock.lock();
+        let (snap_wal_seq, snap_lsn, snap_ms) = {
+            let _alock = self.inner.apply_lock.lock();
             let mut g = self.inner.core.state.write();
-            if !g.active.is_empty() { let f = std::mem::replace(&mut g.active, Arc::new(MemTable::new())); g.immutables.push_back(f); } }
-        self.inner.drain_immutables_fifo(false).await } async fn compact_now(&self, safe_gc_ts: Lsn) -> DbResult<()> {
+            if !g.active.is_empty() {
+                let f = std::mem::replace(&mut g.active, Arc::new(MemTable::new()));
+                g.immutables.push_back(f);
+            }
+            (
+                self.inner.durable_wal_seq.load(Ordering::Acquire),
+                self.inner.durable_lsn.load(Ordering::Acquire),
+                self.inner.durable_commit_ms.load(Ordering::Acquire),
+            )
+        };
+        self.inner.drain_immutables_fifo(false).await?;
+        let need_advance = {
+            let g = self.inner.core.state.read();
+            snap_wal_seq > g.manifest.last_flushed_wal_seq || snap_lsn > g.manifest.last_flushed_ts
+        };
+        if need_advance {
+            let _fg = self.inner.flush_lock.lock().await;
+            self.inner.check_unfenced()?;
+            let still_need = {
+                let g = self.inner.core.state.read();
+                snap_wal_seq > g.manifest.last_flushed_wal_seq || snap_lsn > g.manifest.last_flushed_ts
+            };
+            if still_need {
+                let uses_epoch = self.inner.manifest_coord.backend().uses_epoch_paths();
+                let updated = self.inner.manifest_coord.update(|m| {
+                    let prev_seq = m.last_flushed_wal_seq;
+                    m.last_flushed_wal_seq = m.last_flushed_wal_seq.max(snap_wal_seq);
+                    m.last_flushed_ts = m.last_flushed_ts.max(snap_lsn);
+                    m.last_flushed_unix_ms = m.last_flushed_unix_ms.max(snap_ms);
+                    if uses_epoch && snap_wal_seq > prev_seq {
+                        let cur_ep = m.writer_epoch;
+                        if let Some(last) = m.epoch_wal_history.iter_mut().find(|r| r.writer_epoch == cur_ep) {
+                            last.last_wal_seq = last.last_wal_seq.max(snap_wal_seq);
+                        } else {
+                            let first = prev_seq.max(m.epoch_wal_history.iter().filter(|r| r.writer_epoch != cur_ep).map(|r| r.last_wal_seq).max().unwrap_or(0)).saturating_add(1);
+                            if snap_wal_seq >= first {
+                                m.epoch_wal_history.push(EpochWalRange { writer_epoch: cur_ep, first_wal_seq: first, last_wal_seq: snap_wal_seq });
+                            }
+                        }
+                    }
+                }).await?;
+                let mid = self.inner.install_manifest(updated);
+                self.inner.emit_manifest_event(mid);
+            }
+        }
+        Ok(())
+    } async fn compact_now(&self, safe_gc_ts: Lsn) -> DbResult<()> {
         self.flush_memtable().await?; { let _cg = self.inner.compaction_lock.lock().await;
             let cancel = || self.inner.compaction_cancelled();
-            if let Some(u) = compact_l0_to_l1_with_limiter(&self.inner.core.store, &self.inner.core.cache, &self.inner.manifest_coord, self.inner.effective_gc_ts(safe_gc_ts), &self.inner.core.cfg, true, &self.inner.io_limiter, &cancel).await? {
-            self.inner.emit_manifest_event(self.inner.install_manifest(u)); } }
+            let on_m = |u: Manifest| { self.inner.emit_manifest_event(self.inner.install_manifest(u)); };
+            let _ = compact_l0_to_l1_with_limiter(&self.inner.core.store, &self.inner.core.cache, &self.inner.manifest_coord, self.inner.effective_gc_ts(safe_gc_ts), &self.inner.core.cfg, true, &self.inner.io_limiter, &cancel, &on_m).await?; }
         let _gcg = self.inner.gc_lock.lock().await;
-        let _ = run_gc(&self.inner.core.store, &self.inner.manifest_coord, self.inner.core.cfg.gc_grace_period_secs).await; Ok(()) }
+        let on_m = |u: Manifest| { self.inner.emit_manifest_event(self.inner.install_manifest(u)); };
+        let _ = run_gc_with_cb(&self.inner.core.store, &self.inner.manifest_coord, self.inner.core.cfg.gc_grace_period_secs, &on_m).await; Ok(()) }
     fn metrics_snapshot(&self) -> StorageMetricsSnapshot { self.inner.core.base_metrics(self.durable_lsn(), self.inner.writer_epoch, self.inner.group_commit_batches.load(Ordering::Relaxed), self.inner.group_commit_txns.load(Ordering::Relaxed), 0) }
     fn tenant_storage_bytes(&self, tid: TenantId) -> u64 { self.inner.core.tenant_storage_bytes(tid) } }
 pub struct ReplicaStorage { core: LsmCore, meta_backend: Arc<dyn MetadataCommitBackend>, last_wal_seq: AtomicU64, writer_epoch: AtomicU64,
@@ -920,7 +1115,10 @@ impl ReplicaStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
         let replica = Arc::new(Self { core: LsmCore::new(cfg, store, cache, active, manifest, visible_lsn), meta_backend: meta, last_wal_seq: AtomicU64::new(last_wal_seq), writer_epoch: AtomicU64::new(writer_epoch), lsn_notify: Notify::new(), sync_lock: AsyncMutex::new(()), pushed_wal_applied: AtomicU64::new(0), shutdown_tx });
         let bg = Arc::downgrade(&replica); tokio::spawn(async move { let mut t = tokio::time::interval(Duration::from_millis(poll_ms));
             loop { tokio::select! { res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break; },
-            _ = async { if let Some(rx) = watch_rx.as_mut() { rx.recv().await } else { std::future::pending::<Option<()>>().await } } => { let Some(r) = bg.upgrade() else { break; }; let _ = r.sync_once().await; }
+            ev = async { if let Some(rx) = watch_rx.as_mut() { rx.recv().await } else { std::future::pending::<Option<()>>().await } } => {
+                if ev.is_none() { watch_rx = None; continue; }
+                let Some(r) = bg.upgrade() else { break; }; let _ = r.sync_once().await;
+            }
             _ = t.tick() => { let Some(r) = bg.upgrade() else { break; }; let _ = r.sync_once().await; } } } }); Ok(replica) }
     fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn { let active = self.core.state.read().active.clone();
         let (tc, mut tcat) = apply_wal_ops(&active, seg); if !seg.dropped_tenants.is_empty() {
@@ -942,10 +1140,10 @@ impl ReplicaStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
             for (&tid, &dlsn) in &g.manifest.dropped_tenants { m.dropped_tenants.entry(tid).and_modify(|cur| *cur = (*cur).min(dlsn)).or_insert(dlsn); }
             g.manifest = Arc::new(m);
             if let Some(new_active) = rebuilt_active { g.active = new_active; }
-            if fseq >= cur_seq { self.last_wal_seq.store(fseq, Ordering::Release); } }
-        self.writer_epoch.fetch_max(ep, Ordering::AcqRel);
-        if fseq > cur_seq { self.core.bump_meta_epochs(true, &TouchedCatalogTenants::default(), true, fts); }
-        self.core.visible_lsn.fetch_max(fts, Ordering::AcqRel);
+            if fseq >= cur_seq { self.last_wal_seq.store(fseq, Ordering::Release); }
+            self.writer_epoch.fetch_max(ep, Ordering::AcqRel);
+            if fseq > cur_seq { self.core.bump_meta_epochs(true, &TouchedCatalogTenants::default(), true, fts); }
+            self.core.visible_lsn.fetch_max(fts, Ordering::AcqRel); }
         Ok(true) }
     pub async fn apply_pushed_wal(&self, raw_wal_bytes: Bytes) -> DbResult<Lsn> { let seg = WalSegment::decode(&raw_wal_bytes)?;
         let _guard = self.sync_lock.lock().await;
@@ -979,7 +1177,7 @@ impl ReplicaStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
             break; } }
         if advanced || manifest_changed { self.lsn_notify.notify_waiters(); } Ok(self.visible_lsn()) } }
 macro_rules! retry_replica {
-    ($s:expr, $op:expr) => { match $op.await { Err(DbError::Storage(_)) => { let _ = $s.sync_once().await; $op.await } other => other } };
+    ($s:expr, $ts:expr, $op:expr) => { match $op.await { Err(DbError::Storage(_)) if $ts >= $s.min_retained_gc_ts() => { let _ = $s.sync_once().await; $op.await } other => other } };
 }
 #[async_trait] impl StorageEngine for ReplicaStorage { fn visible_lsn(&self) -> Lsn { self.core.visible_lsn.load(Ordering::Acquire) }
     fn writer_epoch(&self) -> Epoch { self.writer_epoch.load(Ordering::Acquire) } fn is_read_only(&self) -> bool { true }
@@ -989,17 +1187,17 @@ macro_rules! retry_replica {
     fn catalog_meta_lsn(&self) -> Lsn { self.core.catalog_meta_lsn.load(Ordering::Acquire) }
     fn tenant_catalog_meta(&self, tid: TenantId) -> (u64, Lsn) { self.core.tenant_catalog_meta(tid) }
     fn min_retained_gc_ts(&self) -> Lsn { self.core.state.read().manifest.min_retained_gc_ts }
-    async fn get_raw_with_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<(Lsn, Bytes)>> { retry_replica!(self, self.core.read_point(k, ts)) }
+    async fn get_raw_with_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<(Lsn, Bytes)>> { retry_replica!(self, ts, self.core.read_point(k, ts)) }
     async fn get_raw(&self, k: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> { Ok(self.get_raw_with_ts(k, ts).await?.map(|(_, v)| v)) }
-    async fn count_existing_raw(&self, sorted_keys: &[Bytes], ts: Lsn) -> DbResult<u64> { retry_replica!(self, self.core.count_existing_sorted(sorted_keys, ts)) }
+    async fn count_existing_raw(&self, sorted_keys: &[Bytes], ts: Lsn) -> DbResult<u64> { retry_replica!(self, ts, self.core.count_existing_sorted(sorted_keys, ts)) }
     fn try_count_memtable_sorted(&self, sorted_keys: &[&[u8]], ts: Lsn) -> Option<u64> { self.core.try_count_memtable_sorted(sorted_keys, ts) }
     fn try_visit_memtable_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: &mut dyn FnMut(&[u8], &Bytes) -> DbResult<bool>) -> Option<DbResult<()>> { self.core.try_visit_memtable_puts(s, e, ts, f) }
-    async fn get_latest_commit_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<Lsn>> { Ok(self.core.read_entry(k, ts).await?.map(|(t, _)| t)) }
-    async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, self.core.scan_range_limit(s, e, ts, None)) }
-    async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, self.core.scan_range_limit(s, e, ts, Some(limit))) }
-    async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, self.core.scan_range_ordered(s, e, ts, limit, reverse)) }
+    async fn get_latest_commit_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<Lsn>> { Ok(retry_replica!(self, ts, self.core.read_entry(k, ts))?.map(|(t, _)| t)) }
+    async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_limit(s, e, ts, None)) }
+    async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_limit(s, e, ts, Some(limit))) }
+    async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_ordered(s, e, ts, limit, reverse)) }
     fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.core.approx_range_entries(s, e) }
-    async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> DbResult<Vec<(Bytes, Option<Bytes>)>> { self.core.scan_changes_since(s, e, a, u).await }
+    async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> DbResult<Vec<(Bytes, Option<Bytes>)>> { retry_replica!(self, a.min(u), self.core.scan_changes_since(s, e, a, u)) }
     async fn wait_for_lsn(&self, min_lsn: Lsn, timeout: Duration) -> DbResult<Lsn> {
         if self.visible_lsn() >= min_lsn || self.sync_once().await? >= min_lsn { return Ok(self.visible_lsn()); }
         let deadline = tokio::time::Instant::now() + timeout; loop { let cur = self.visible_lsn(); if cur >= min_lsn { return Ok(cur); }

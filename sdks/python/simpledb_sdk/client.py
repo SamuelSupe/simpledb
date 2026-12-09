@@ -4,6 +4,7 @@ import datetime
 from decimal import Decimal
 import http.client
 import json
+import math
 import re
 import socket
 import ssl
@@ -62,7 +63,7 @@ class Statement:
     params: Sequence[Any] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"sql": self.sql, "params": list(self.params)}
+        return {"sql": self.sql, "params": _encode_params(self.params)}
 
 
 @dataclass
@@ -161,6 +162,8 @@ def _strip_leading_sql_noise(sql: str) -> str:
         elif s.startswith("/*"):
             end = s.find("*/", 2)
             s = "" if end == -1 else s[end + 2 :]
+        elif s.startswith("*/"):
+            s = s[2:]
         elif s.startswith("("):
             s = s[1:]
         else:
@@ -169,6 +172,8 @@ def _strip_leading_sql_noise(sql: str) -> str:
 
 def _looks_like_write(sql: str) -> bool:
     trimmed = _strip_leading_sql_noise(sql)
+    if not trimmed:
+        return False
     m = _FIRST_IDENT_RE.match(trimmed)
     first = m.group(0).upper() if m else ""
     if first in ("SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN"):
@@ -177,19 +182,67 @@ def _looks_like_write(sql: str) -> bool:
     if first == "WITH":
         upper = " ".join(trimmed.split()).upper()
         return any(k in upper for k in ("INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"))
-    return bool(first)
+    return True
 
 
 def _json_default(obj: Any) -> Any:
     if isinstance(obj, (bytes, bytearray, memoryview)):
         return {"$smdb_hex": bytes(obj).hex()}
     if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal ({obj}) is not a valid SimpleDB parameter")
+        return {"$smdb_decimal": str(obj)}
+    if isinstance(obj, datetime.datetime):
+        return {"$smdb_timestamp": obj.isoformat(sep=" ")}
+    if isinstance(obj, datetime.date):
+        return {"$smdb_date": obj.isoformat()}
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _json_default_nested(obj: Any) -> Any:
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj).hex()
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal ({obj}) is not valid JSON")
         return str(obj)
     if isinstance(obj, datetime.datetime):
         return obj.isoformat(sep=" ")
     if isinstance(obj, datetime.date):
         return obj.isoformat()
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
+
+
+def _encode_nested_json(obj: Any) -> Any:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"Non-finite float ({obj}) is not valid JSON")
+    if isinstance(obj, dict):
+        return {k: _encode_nested_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_encode_nested_json(v) for v in obj]
+    if isinstance(obj, (bytes, bytearray, memoryview, Decimal, datetime.datetime, datetime.date)):
+        return _json_default_nested(obj)
+    return obj
+
+
+def _encode_param(obj: Any) -> Any:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"Non-finite float ({obj}) is not a valid SimpleDB parameter")
+    if not isinstance(obj, bool) and isinstance(obj, int) and (obj < _I64_MIN or obj > _I64_MAX):
+        return {"$smdb_decimal": str(obj)}
+    if isinstance(obj, (bytes, bytearray, memoryview, Decimal, datetime.datetime, datetime.date)):
+        return _json_default(obj)
+    if isinstance(obj, (dict, list, tuple)):
+        return _encode_nested_json(obj)
+    return obj
+
+
+def _encode_params(params: Optional[Sequence[Any]]) -> List[Any]:
+    return [_encode_param(p) for p in (params or [])]
 
 
 def _parse_server_error(status: int, raw: bytes) -> SimpleDbError:
@@ -241,7 +294,15 @@ class SimpleDbTransaction:
         if self._finished:
             return
         if exc_type is None:
-            self.commit()
+            try:
+                self.commit()
+            except Exception:
+                if not self._finished:
+                    try:
+                        self.rollback()
+                    except Exception:
+                        pass
+                raise
         else:
             try:
                 self.rollback()
@@ -261,7 +322,7 @@ class SimpleDbTransaction:
             "POST",
             "/v1/query",
             extra,
-            {"sql": sql, "params": list(params or []), "tx_id": self.tx_id},
+            {"sql": sql, "params": _encode_params(params), "tx_id": self.tx_id},
             allow_retry=False,
         )
         return QueryResult.from_dict(data)
@@ -318,7 +379,7 @@ class SimpleDbTransaction:
                 if err.http_status in (404, 502, 503, 504):
                     self._finished = True
                 raise
-            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException) as exc:
+            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
                 prior_transport_err = exc
                 if attempt + 1 < max_attempts:
                     time.sleep(self._client.retry.delay_for(attempt))
@@ -455,7 +516,7 @@ class SimpleDbClient:
     ) -> bytes:
         url = f"{self.base_url}{path}"
         headers = self._build_headers(extra_headers, is_admin=is_admin)
-        payload = None if body is None else json.dumps(body, default=_json_default).encode("utf-8")
+        payload = None if body is None else json.dumps(body, default=_json_default_nested, allow_nan=False).encode("utf-8")
         max_attempts = (self.retry.max_retries + 1) if allow_retry else 1
         last_err: Optional[Exception] = None
 
@@ -478,7 +539,7 @@ class SimpleDbClient:
                     last_err = err
                     continue
                 raise err from None
-            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException) as exc:
+            except (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
                 if allow_retry and attempt + 1 < max_attempts:
                     time.sleep(self.retry.delay_for(attempt))
                     last_err = exc
@@ -535,7 +596,7 @@ class SimpleDbClient:
             "POST",
             "/v1/query",
             extra,
-            {"sql": sql, "params": list(params or [])},
+            {"sql": sql, "params": _encode_params(params)},
             allow_retry=True,
         )
         res = QueryResult.from_dict(data)
@@ -574,6 +635,8 @@ class SimpleDbClient:
             "x-db-read-preference": "primary",
             "idempotency-key": str(uuid.uuid4()),
         }
+        if self._last_lsn > 0:
+            extra["x-db-min-lsn"] = str(self._last_lsn)
         body: Dict[str, Any] = {"statements": [s.to_dict() for s in statements]}
         if isolation:
             body["isolation"] = isolation
@@ -610,7 +673,7 @@ class SimpleDbClient:
 
         url = f"{self.base_url}/v1/query/stream"
         headers = self._build_headers(extra)
-        payload = json.dumps({"sql": sql, "params": list(params or [])}, default=_json_default).encode("utf-8")
+        payload = json.dumps({"sql": sql, "params": _encode_params(params)}, default=_json_default_nested, allow_nan=False).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx)
@@ -737,8 +800,9 @@ class SimpleDbClient:
         return self._request_json("POST", "/v1/admin/tenants", None, body, allow_retry=False, is_admin=True)
 
     def admin_diagnostics(self, kind: str) -> Dict[str, Any]:
+        encoded = urllib.parse.quote(kind, safe="")
         return self._request_json(
-            "GET", f"/v1/admin/diagnostics/{kind}", None, None, allow_retry=True, is_admin=True
+            "GET", f"/v1/admin/diagnostics/{encoded}", None, None, allow_retry=True, is_admin=True
         )
 
     def admin_kill_txn(self, tx_id: str) -> Dict[str, Any]:

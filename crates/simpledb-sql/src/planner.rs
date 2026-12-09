@@ -4,8 +4,8 @@ use simpledb_common::jsonb::{CanonicalJsonVal, Jsonb}; use simpledb_common::{Col
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, visit_expressions};
 use crate::expr::{RowScope, datum_to_jsonb, eval_expr, fn_arg_exprs, get_compiled_json_path, normalize_datum_for_collation, object_name_last, parse_in_set_call};
 #[derive(Debug, Clone)] pub enum RangeBound<T> { Unbounded, Included(T), Excluded(T) }
-#[derive(Debug, Clone)] pub enum InvertedPred { Eq { norm_path: String, val: CanonicalJsonVal },
-    Range { norm_path: String, low: RangeBound<CanonicalJsonVal>, high: RangeBound<CanonicalJsonVal> }, }
+#[derive(Debug, Clone)] pub enum InvertedPred { Eq { norm_path: String, val: CanonicalJsonVal, also_array_wildcard: bool },
+    Range { norm_path: String, low: RangeBound<CanonicalJsonVal>, high: RangeBound<CanonicalJsonVal>, also_array_wildcard: bool }, }
 #[derive(Debug, Clone)] pub enum AccessPath { PkPointGet { pk_vals: Vec<Datum> }, PkMultiPointGet { pk_vals_list: Vec<Vec<Datum>> },
     PkRangeScan { eq_prefix: Vec<Datum>, low: RangeBound<Datum>, high: RangeBound<Datum> },
     IndexScan { index: IndexDef, eq_prefix: Vec<Datum>, low: RangeBound<Datum>, high: RangeBound<Datum> },
@@ -27,13 +27,22 @@ impl AccessPath { pub fn describe(&self, table: &str, pruned_blobs: usize) -> St
 pub fn unique_btree_null_complete(schema: &TableSchema, idx: &IndexDef, non_null_prefix_len: usize) -> bool {
     !idx.is_unique || idx.columns.get(non_null_prefix_len..).is_none_or(|tail| tail.iter().all(|cn| schema.column_index(cn).is_some_and(|ci| !schema.columns[ci].nullable)))
     }
-pub(crate) fn explicit_collation_conflicts(e: &Expr, col_collation: Collation) -> bool { match e {
-        Expr::Collate { collation, .. } => Collation::from_name(&collation.to_string()).is_case_insensitive() != col_collation.is_case_insensitive(),
-        Expr::Nested(inner) => explicit_collation_conflicts(inner, col_collation), _ => false, } }
+pub(crate) fn explicit_collation_conflicts(e: &Expr, col_collation: Collation) -> bool {
+    let (c, coerc) = crate::expr::expr_collation_info(e, &RowScope::default());
+    (coerc == crate::expr::Coercibility::Explicit && c.is_case_insensitive() != col_collation.is_case_insensitive())
+        || (coerc == crate::expr::Coercibility::Column && c.is_case_insensitive() && !col_collation.is_case_insensitive())
+}
 pub(crate) type SeqBounds = (Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool); const MAX_MULTI_POINT_KEYS: usize = 4096;
 pub(crate) fn match_col_sequence_bounds(schema: &TableSchema, rel: Option<&str>, cols: &[String], conjuncts: &[&Expr]) -> Option<SeqBounds> {
     let mut eq_prefix = Vec::new(); for col_name in cols { let col = &schema.columns[schema.column_index(col_name)?];
-        let eq = find_col_eq_for(conjuncts, rel, col_name, col.collation).or_else(|| col.generated.as_ref().and_then(|g| find_expr_sql_eq(conjuncts, &g.expr_sql, schema)));
+        let eq = find_col_eq_for(conjuncts, rel, col_name, col.collation).or_else(|| {
+            col.generated.as_ref().and_then(|g| {
+                let scope = crate::row_io::table_scope(schema, rel);
+                let expr_ci = crate::row_io::parse_single_expr(&g.expr_sql).ok().is_some_and(|pe| crate::expr::expr_collation(&pe, &scope).is_case_insensitive());
+                if expr_ci && !col.collation.is_case_insensitive() { return None; }
+                find_expr_sql_eq(conjuncts, &g.expr_sql, schema)
+            })
+        });
         if let Some(c) = eq.and_then(|v| exact_eq_cast(&v, &col.data_type)).map(|c| normalize_datum_for_collation(&c, col.collation)) { eq_prefix.push(c); continue; }
         if let Some((low, high)) = find_col_range_for(conjuncts, rel, col_name, &col.data_type, col.collation) { return Some((eq_prefix, low, high, true)); }
         break; } (!eq_prefix.is_empty()).then_some((eq_prefix, RangeBound::Unbounded, RangeBound::Unbounded, false)) }
@@ -75,14 +84,23 @@ fn find_eq_matching(conjuncts: &[&Expr], pred: impl Fn(&Expr) -> bool, col_colla
             if pred(right) && let Some(v) = eval_const(left) && !v.is_null() { return Some(v); } } } None }
 pub(crate) fn find_col_eq_for(c: &[&Expr], rel: Option<&str>, col: &str, collation: Collation) -> Option<Datum> { find_eq_matching(c, |e| is_col_ref_for(e, rel, col), Some(collation)) }
 pub(crate) fn find_col_in_list_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<Vec<Datum>> {
+    if matches!(col_ty, DataType::Json) { return None; }
     for c in conjuncts {
-        if let Some((target, set, false)) = parse_in_set_call(c) && is_col_ref_for(target, rel, col) && !explicit_collation_conflicts(target, collation) && set.vals.len() <= MAX_MULTI_POINT_KEYS {
+        if let Some((target, set, false)) = parse_in_set_call(c)
+            && !set.has_json
+            && is_col_ref_for(target, rel, col)
+            && !explicit_collation_conflicts(target, collation)
+            && !(set.coercibility == crate::expr::Coercibility::Explicit && set.collation.is_case_insensitive() != collation.is_case_insensitive())
+            && (!set.collation.is_case_insensitive() || collation.is_case_insensitive())
+            && set.vals.len() <= MAX_MULTI_POINT_KEYS
+        {
             return Some(set.vals.iter().filter_map(|v| exact_eq_cast(v, col_ty).map(|cd| normalize_datum_for_collation(&cd, collation))).collect());
-            }
+        }
         if let Expr::In { expr: target, target: InTarget::List(list), negated: false, .. } = c && is_col_ref_for(target, rel, col) && !explicit_collation_conflicts(target, collation) && list.len() <= MAX_MULTI_POINT_KEYS {
             let (mut out, mut all_const) = (Vec::with_capacity(list.len()), true); for item in list {
             if explicit_collation_conflicts(item, collation) { all_const = false; break; }
             let Some(v) = eval_const(item) else { all_const = false; break; };
+            if matches!(v, Datum::Jsonb(_)) { all_const = false; break; }
             if let Some(cd) = exact_eq_cast(&v, col_ty) { out.push(normalize_datum_for_collation(&cd, collation)); } }
             if all_const { return Some(out); } } } None }
 fn normalize_expr_key(s: &str) -> String {
@@ -92,18 +110,42 @@ fn normalize_expr_key(s: &str) -> String {
             else if c == q { if chars.peek() == Some(&q) { out.push(chars.next().unwrap()); } else { in_quote = None; } }
             } else if c == '\'' || c == '"' { in_quote = Some(c); out.push(c); }
         else if !c.is_whitespace() && c != '`' { out.push(c.to_ascii_lowercase()); } } out }
+fn is_json_extract_expr(mut e: &Expr) -> bool {
+    while let Expr::Nested(inner) = e { e = inner; }
+    match e {
+        Expr::BinaryOp { op: BinaryOperator::Arrow, .. } => true,
+        Expr::Function(f) if object_name_last(&f.name).eq_ignore_ascii_case("JSON_EXTRACT") => true,
+        _ => false,
+    }
+}
 pub(crate) fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema) -> Option<Datum> {
     let (target, parsed, scope) = (normalize_expr_key(idx_sql), crate::row_io::parse_single_expr(idx_sql).ok(), crate::row_io::table_scope(schema, None));
+    if parsed.as_deref().is_some_and(is_json_extract_expr) {
+        return None;
+    }
     let col_coll = parsed.as_deref().map_or(Collation::Utf8mb4Bin, |e| crate::expr::expr_collation(e, &scope));
-    let cast_inner = parsed.as_deref().and_then(|e| match e { Expr::Cast { expr: i, data_type, .. } => crate::expr::sql_type_to_data_type(data_type).ok().map(|dt| (normalize_expr_key(&i.to_string()), dt)), _ => None });
+    let cast_inner = parsed.as_deref().and_then(|mut e| {
+        while let Expr::Nested(inner) = e { e = inner; }
+        match e {
+            Expr::Cast { expr: i, data_type, .. } if !is_json_extract_expr(i) => {
+                let inner_ci = crate::expr::expr_collation(i, &scope).is_case_insensitive();
+                crate::expr::sql_type_to_data_type(data_type).ok().map(|dt| (normalize_expr_key(&i.to_string()), dt, inner_ci))
+            }
+            _ => None,
+        }
+    });
     let raw = if let Some(v) = find_eq_matching(c, |e| normalize_expr_key(&e.to_string()) == target, Some(col_coll)) {
-        match &cast_inner { Some((_, dt)) => exact_eq_cast(&v, dt)?, None => crate::row_io::canonicalize_functional_datum(v) }
-        } else if let Some((inner_k, dt)) = &cast_inner {
-        exact_eq_cast(&find_eq_matching(c, |e| normalize_expr_key(&e.to_string()) == *inner_k, Some(col_coll))?, dt)?
+        match &cast_inner { Some((_, dt, _)) => exact_eq_cast(&v, dt)?, None => crate::row_io::canonicalize_functional_datum(v) }
+        } else if let Some((inner_k, dt, inner_ci)) = &cast_inner {
+            if *inner_ci && !col_coll.is_case_insensitive() { return None; }
+            exact_eq_cast(&find_eq_matching(c, |e| normalize_expr_key(&e.to_string()) == *inner_k, Some(col_coll))?, dt)?
         } else { return None; };
     let v = if let Datum::Jsonb(ref j) = raw && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() { j.as_ref().to_datum() } else { raw };
     Some(normalize_datum_for_collation(&crate::row_io::canonicalize_functional_datum(v), col_coll)) }
-pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> { if d.is_null() { return None; } let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c) }
+pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> {
+    if d.is_null() || matches!(ty, DataType::Json) || matches!(d, Datum::Jsonb(_)) { return None; }
+    let c = d.cast_to(ty).ok()?; (c.cmp_sql(d) == Ordering::Equal).then_some(c)
+}
 fn cast_range_bound(d: &Datum, ty: &DataType, is_low: bool, inclusive: bool) -> Option<RangeBound<Datum>> { if d.is_null() { return None; }
     let wrap = |c| if inclusive { RangeBound::Included(c) } else { RangeBound::Excluded(c) }; match ty {
         DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => match d {
@@ -169,31 +211,50 @@ pub(crate) fn path_covered(np: &str, depth: usize, opts: &InvertedIndexOptions) 
     depth <= opts.max_depth && !opts.exclude_paths.iter().any(|ex| np == ex || np.starts_with(&format!("{ex}.")) || np.starts_with(&format!("{ex}[")))
     }
 pub(crate) fn extract_inverted_preds(conjuncts: &[&Expr], rel: Option<&str>, json_col: &str, opts: &InvertedIndexOptions) -> Vec<InvertedPred> {
-    let mut preds = Vec::new(); for c in conjuncts { if let Expr::BinaryOp { left, op, right } = c {
+    let mut preds = Vec::new();
+    for c in conjuncts { if let Expr::BinaryOp { left, op, right } = c {
+            if explicit_collation_conflicts(left, Collation::Utf8mb4Bin) || explicit_collation_conflicts(right, Collation::Utf8mb4Bin) { continue; }
             let ((np, depth, unq, is_wc), ve, eff_op) = if let Some(r) = extract_json_path_ref(left, rel, json_col) { (r, right, op.clone()) }
             else if let Some(r) = extract_json_path_ref(right, rel, json_col) { let Some(f) = flip_cmp(op) else { continue; }; (r, left, f) } else { continue; };
             if !path_covered(&np, depth, opts) { continue; }
-            let Some(cv) = eval_const(ve).and_then(|v| to_inverted_val_ex(&v, unq, is_wc)) else { continue; };
-            if unq && !matches!(eff_op, BinaryOperator::Eq) { continue; } match eff_op {
-            BinaryOperator::Eq => preds.push(InvertedPred::Eq { norm_path: np, val: cv }),
-            BinaryOperator::Gt => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Excluded(cv), high: RangeBound::Unbounded }),
-            BinaryOperator::GtEq => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Included(cv), high: RangeBound::Unbounded }),
-            BinaryOperator::Lt => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Unbounded, high: RangeBound::Excluded(cv) }),
-            BinaryOperator::LtEq => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Unbounded, high: RangeBound::Included(cv) }),
-            _ => {} } } } preds }
+            let also_array_wildcard = !unq && !is_wc;
+            if also_array_wildcard && !path_covered(&format!("{np}[*]"), depth + 1, opts) { continue; }
+            let Some(raw_v) = eval_const(ve) else { continue; };
+            if also_array_wildcard && let Datum::String(ref s) = raw_v
+                && let Ok(jb) = Jsonb::from_json_str(s)
+                && CanonicalJsonVal::from_jsonb_ref(&jb.as_ref()).is_none_or(|parsed_cv| parsed_cv != CanonicalJsonVal::String(s.clone()))
+            {
+                continue;
+            }
+            let Some(cv) = to_inverted_val_ex(&raw_v, unq, is_wc) else { continue; };
+            if unq && !matches!(eff_op, BinaryOperator::Eq) { continue; }
+            match eff_op {
+                BinaryOperator::Eq => preds.push(InvertedPred::Eq { norm_path: np, val: cv, also_array_wildcard }),
+                BinaryOperator::Gt => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Excluded(cv), high: RangeBound::Unbounded, also_array_wildcard }),
+                BinaryOperator::GtEq => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Included(cv), high: RangeBound::Unbounded, also_array_wildcard }),
+                BinaryOperator::Lt => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Unbounded, high: RangeBound::Excluded(cv), also_array_wildcard }),
+                BinaryOperator::LtEq => preds.push(InvertedPred::Range { norm_path: np, low: RangeBound::Unbounded, high: RangeBound::Included(cv), also_array_wildcard }),
+                _ => {}
+            } } }
+    preds }
 fn extract_json_path_ref(expr: &Expr, rel: Option<&str>, json_col: &str) -> Option<(String, usize, bool, bool)> { match expr {
         Expr::Nested(inner) => extract_json_path_ref(inner, rel, json_col),
         Expr::BinaryOp { left, op: op @ (BinaryOperator::Arrow | BinaryOperator::LongArrow), right } if is_col_ref_for(left, rel, json_col) => {
             let Datum::String(p) = eval_const(right)? else { return None; }; let jp = get_compiled_json_path(&p).ok()?;
+            if jp.segments.is_empty() || jp.segments.iter().any(|s| matches!(s, simpledb_common::jsonb::PathSegment::WildcardObject)) { return None; }
             Some((jp.normalized_inverted_path(), jp.segments.len(), matches!(op, BinaryOperator::LongArrow), jp.has_wildcard)) }
         Expr::Function(f) if object_name_last(&f.name).eq_ignore_ascii_case("JSON_EXTRACT") => { let es = fn_arg_exprs(&f.args);
             if es.len() != 2 || !is_col_ref_for(es[0], rel, json_col) { return None; }
             let Datum::String(p) = eval_const(es[1])? else { return None; }; let jp = get_compiled_json_path(&p).ok()?;
+            if jp.segments.is_empty() || jp.segments.iter().any(|s| matches!(s, simpledb_common::jsonb::PathSegment::WildcardObject)) { return None; }
             Some((jp.normalized_inverted_path(), jp.segments.len(), false, jp.has_wildcard)) } _ => None, } }
 pub(crate) fn to_inverted_val(d: &Datum, is_unquote: bool) -> Option<CanonicalJsonVal> { to_inverted_val_ex(d, is_unquote, false) }
 fn to_inverted_val_ex(d: &Datum, is_unquote: bool, is_wildcard: bool) -> Option<CanonicalJsonVal> { if d.is_null() { return None; }
     if is_unquote { return match d { Datum::String(s) => { let t = s.trim();
             (!matches!(t, "true" | "false" | "null") && !t.starts_with('{') && !t.starts_with('[') && t.parse::<f64>().is_err()).then(|| CanonicalJsonVal::String(s.clone()))
             } _ => None, }; } match d {
-        Datum::String(s) if is_wildcard => Jsonb::from_json_str(s).ok().and_then(|jb| CanonicalJsonVal::from_jsonb_ref(&jb.as_ref())).or_else(|| Some(CanonicalJsonVal::String(s.clone()))),
+        Datum::String(s) if is_wildcard => match Jsonb::from_json_str(s) {
+            Ok(jb) => CanonicalJsonVal::from_jsonb_ref(&jb.as_ref()),
+            Err(_) => Some(CanonicalJsonVal::String(s.clone())),
+        },
         Datum::String(s) => Some(CanonicalJsonVal::String(s.clone())), other => CanonicalJsonVal::from_datum(other), } }

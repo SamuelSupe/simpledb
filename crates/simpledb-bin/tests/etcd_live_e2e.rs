@@ -68,7 +68,7 @@ async fn test_live_etcd_full_mode_ha_watch_failover_router_and_pitr() {
     // P0-2A: Contended claim while lease held MUST return Ok(None) cleanly and revoke transient lease!
     assert!(probe_lease_backend.try_claim_term_only("contender".into(), "http://127.0.0.1:10".into(), 0, 2000).await.unwrap().is_none());
     // P1-11: After publish + renew, `read_lease()` MUST reflect advancing `lease_seq` from live `ha/leader`!
-    assert!(probe_lease_backend.publish_lease(&tmp_claim).await.unwrap());
+    assert!(probe_lease_backend.publish_lease(&mut tmp_claim).await.unwrap());
     assert!(probe_lease_backend.renew_lease(&mut tmp_claim, 1).await.unwrap());
     assert_eq!(probe_lease_backend.read_lease().await.unwrap().unwrap().lease_seq, 2, "P1-11: read_lease must see live ha/leader lease_seq");
     probe_lease_backend.revoke_lease(&tmp_claim).await.unwrap();

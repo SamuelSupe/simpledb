@@ -80,10 +80,16 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
     if func.filter.is_some() && !matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
         return Err(DbError::Unsupported(format!("FILTER is not supported for window function '{fname}'")));
     }
+    if matches!(func.null_treatment, Some(sqlparser::ast::NullTreatment::IgnoreNulls)) {
+        return Err(DbError::Unsupported(format!("IGNORE NULLS is not supported for window function '{fname}'")));
+    }
+    let Some(WindowType::WindowSpec(spec)) = &func.over else { return Err(DbError::Unsupported(format!("window specification: {:?}", func.over))); };
+    if spec.window_name.is_some() {
+        return Err(DbError::Unsupported("named window reference in OVER (...) is not supported".into()));
+    }
     let arg0_col = arg_exprs.first().map_or(Collation::Utf8mb4Bin, |e| expr_collation(e, scope));
     let out_col = if matches!(fname.as_str(), "MIN" | "MAX" | "FIRST_VALUE" | "LAST_VALUE" | "LAG" | "LEAD") { arg0_col } else { Collation::Utf8mb4Bin };
     let mut out = vec![Datum::Null; n]; if n == 0 { return Ok((out, out_col)); }
-    let Some(WindowType::WindowSpec(spec)) = &func.over else { return Err(DbError::Unsupported(format!("window specification: {:?}", func.over))); };
     let frame = compile_frame(spec)?; let partitions: Vec<Vec<usize>> = if spec.partition_by.is_empty() { vec![(0..n).collect()] } else {
         let pcols: Vec<Collation> = spec.partition_by.iter().map(|e| expr_collation(e, scope)).collect();
         let mut map: HashMap<Vec<Datum>, Vec<usize>> = HashMap::new(); for (idx, row) in rows.iter().enumerate() {
@@ -229,13 +235,31 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
                 pcnt.push(0u64); if let Some(ref mut pd) = pdec { pd.push(Decimal::ZERO); }
                 let (mut cnt_acc, mut d_acc) = (0u64, Decimal::ZERO); for (p, v) in vs.iter().enumerate() { if is_inc(p) && !v.is_null() { cnt_acc += 1;
                 if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
-                if let Some(ref mut pd) = pdec { if let Some(dec) = v.as_decimal() && let Some(nx) = d_acc.checked_add(dec) { d_acc = nx; pd.push(d_acc); } else { pdec = None; } }
+                if matches!(v, Datum::Float64(_)) { pdec = None; }
+                else if let Some(ref mut pd) = pdec { if let Some(dec) = v.as_decimal() && let Some(nx) = d_acc.checked_add(dec) { d_acc = nx; pd.push(d_acc); } else { pdec = None; } }
                 } else if let Some(ref mut pd) = pdec { pd.push(d_acc); } pcnt.push(cnt_acc); }
                 if let Some(pd) = pdec { for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
                 if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; } let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo];
-                if cnt == 0 { out[ri] = Datum::Null; continue; } let sum = pd[hi + 1] - pd[lo]; out[ri] = if fname == "AVG" {
-                if has_dec { sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64)) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64) }
-                } else if all_i64 { sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(sum)) } else if has_dec { Datum::Decimal(sum) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0)) };
+                if cnt == 0 { out[ri] = Datum::Null; continue; }
+                let sum_opt = pd[hi + 1].checked_sub(pd[lo]).or_else(|| {
+                    let mut acc = Decimal::ZERO;
+                    for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
+                        if is_inc(p) && !v.is_null() { acc = acc.checked_add(v.as_decimal()?)?; }
+                    }
+                    Some(acc)
+                });
+                out[ri] = match sum_opt {
+                    Some(sum) => if fname == "AVG" {
+                        if has_dec { sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64)) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64) }
+                    } else if all_i64 { sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(sum)) } else if has_dec { Datum::Decimal(sum) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0)) },
+                    None => {
+                        let mut f_sum = 0.0f64;
+                        for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
+                            if is_inc(p) && !v.is_null() { f_sum += v.as_f64().unwrap_or(0.0); }
+                        }
+                        Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum })
+                    }
+                };
                 } } else { let fvals: Vec<f64> = vs.iter().enumerate().map(|(p, v)| if is_inc(p) && !v.is_null() { v.as_f64().unwrap_or(0.0) } else { 0.0 }).collect();
                 let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize); for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; }
                 let (lo, hi) = get_bounds(pos)?; if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
@@ -279,9 +303,7 @@ fn resolve_frame_bounds(frame: &CompiledFrame, pos: usize, plen: usize, peer_lo:
             Ok(t) => Some(Ok(t)), Err(DbError::DataOutOfRange(_)) => Some(Err(sub)), Err(e) => return Err(e), } };
             let cmp_to = |k: &Datum| -> Ordering { if let Some(wide) = wide_int {
             if let Datum::Int64(ki) = k { let o = (*ki as i128).cmp(&wide); return if asc { o } else { o.reverse() }; }
-            if wide < i64::MIN as i128 { return if asc { Ordering::Greater } else { Ordering::Less }; }
-            if wide > i64::MAX as i128 { return if asc { Ordering::Less } else { Ordering::Greater }; }
-            return cmp_one_datum(k, &Datum::Int64(wide as i64), asc, nf, col); } match arith.as_ref().unwrap() {
+            return cmp_one_datum(k, &Datum::Decimal(Decimal::from(wide)), asc, nf, col); } match arith.as_ref().unwrap() {
             Ok(target) => cmp_one_datum(k, target, asc, nf, col),
             Err(underflow) => { let r = if *underflow { Ordering::Greater } else { Ordering::Less }; if asc { r } else { r.reverse() } } }
             };

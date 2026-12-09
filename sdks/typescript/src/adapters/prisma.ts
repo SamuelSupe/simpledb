@@ -78,6 +78,7 @@ function mapColumnType(col: ColumnMeta, colIdx: number, rows: unknown[][]): Pris
       const v = r[colIdx];
       if (v === null || v === undefined) continue;
       if (typeof v === "boolean") return PrismaColumnType.Boolean;
+      if (typeof v === "bigint") return PrismaColumnType.Int64;
       if (typeof v === "number") {
         if (!Number.isInteger(v)) return PrismaColumnType.Double;
         return v >= -2147483648 && v <= 2147483647 ? PrismaColumnType.Int32 : PrismaColumnType.Int64;
@@ -116,12 +117,27 @@ function mapIsolationLevel(level?: string): "read_committed" | "repeatable_read"
   return "repeatable_read";
 }
 
+function sanitizePrismaValue(v: unknown): unknown {
+  if (typeof v === "bigint") return v.toString();
+  if (Array.isArray(v)) return v.map(sanitizePrismaValue);
+  if (v && typeof v === "object" && !(v instanceof Uint8Array)) {
+    const proto = Object.getPrototypeOf(v);
+    if (proto === Object.prototype || proto === null) {
+      const out: Record<string, unknown> = {};
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out[k] = sanitizePrismaValue(val);
+      }
+      return out;
+    }
+  }
+  return v;
+}
+
 function toResultSet(columns: ColumnMeta[], rows: unknown[][], lastInsertId: number | null): PrismaResultSet {
   const columnTypes = columns.map((c, idx) => mapColumnType(c, idx, rows));
-  const hasBytes = columnTypes.some((t) => t === PrismaColumnType.Bytes);
-  const normalizedRows = hasBytes
-    ? rows.map((r) => r.map((v, idx) => (columnTypes[idx] === PrismaColumnType.Bytes ? decodeHexBytes(v) : v)))
-    : rows;
+  const normalizedRows = rows.map((r) =>
+    r.map((v, idx) => (columnTypes[idx] === PrismaColumnType.Bytes ? decodeHexBytes(v) : sanitizePrismaValue(v))),
+  );
   const rs: PrismaResultSet = {
     columnNames: columns.map((c) => c.name),
     columnTypes,
@@ -193,6 +209,7 @@ export function createPrismaAdapter(client: SimpleDbClient, defaultOpts?: QueryO
               await tx.commit();
               return { ok: true, value: undefined };
             } catch (err) {
+              await tx.rollback().catch(() => {});
               return toPrismaError(err);
             }
           },

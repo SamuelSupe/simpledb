@@ -3,6 +3,7 @@ use sqlparser::ast::{Expr, LockType, Statement, Value, visit_expressions, visit_
 use sqlparser::dialect::{BindPlaceholderStyle, Dialect, MySqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use simpledb_common::{DbError, DbResult};
 use crate::expr::object_name_last;
 
@@ -144,9 +145,21 @@ pub fn classify_sql(sql: &str) -> StatementKind {
     else { parse_sql(sql).ok().and_then(|s| s.first().map(classify_statement)).unwrap_or(StatementKind::Write) }
 }
 
+fn set_expr_has_locks(body: &sqlparser::ast::SetExpr) -> bool {
+    match body {
+        sqlparser::ast::SetExpr::Query(q) => query_has_locks(q),
+        sqlparser::ast::SetExpr::SetOperation { left, right, .. } => set_expr_has_locks(left) || set_expr_has_locks(right),
+        _ => false,
+    }
+}
+
+fn query_has_locks(q: &sqlparser::ast::Query) -> bool {
+    q.locks.iter().any(|l| matches!(l.lock_type, LockType::Update | LockType::Share)) || set_expr_has_locks(&q.body)
+}
+
 pub fn classify_statement(stmt: &Statement) -> StatementKind {
     match stmt {
-        Statement::Query(q) => if q.locks.iter().any(|l| matches!(l.lock_type, LockType::Update | LockType::Share)) { StatementKind::Write } else { StatementKind::ReadOnly },
+        Statement::Query(q) => if query_has_locks(q) { StatementKind::Write } else { StatementKind::ReadOnly },
         Statement::Explain { .. } | Statement::ExplainTable { .. } | Statement::ShowTables { .. } | Statement::ShowDatabases { .. }
         | Statement::ShowSchemas { .. } | Statement::ShowCreate { .. } | Statement::ShowColumns { .. } | Statement::ShowVariables { .. }
         | Statement::ShowStatus { .. } | Statement::ShowVariable { .. } | Statement::ShowViews { .. } | Statement::ShowCollation { .. } => StatementKind::ReadOnly,
@@ -254,8 +267,127 @@ impl Dialect for SimpleDbDialect {
     fn supports_left_associative_joins_without_parens(&self) -> bool { self.0.supports_left_associative_joins_without_parens() }
 }
 
+const MAX_SQL_PAREN_DEPTH: usize = 64;
+const MAX_SQL_SET_OP_CHAIN: usize = 64;
+const MAX_SQL_EXPR_OP_CHAIN: usize = 512;
+
+fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NestKind { Paren, Case }
+    let mut nest_stack: Vec<NestKind> = Vec::new();
+    let mut expr_ops: Vec<usize> = vec![0];
+    let mut set_ops: Vec<usize> = vec![0];
+    let bump_op = |expr_ops: &mut [usize]| -> DbResult<()> {
+        if let Some(top) = expr_ops.last_mut() {
+            *top += 1;
+            if *top > MAX_SQL_EXPR_OP_CHAIN {
+                return Err(DbError::SyntaxError(format!(
+                    "SQL expression operator chain exceeds limit ({MAX_SQL_EXPR_OP_CHAIN})"
+                )));
+            }
+        }
+        Ok(())
+    };
+    for tw in tokens {
+        match &tw.token {
+            Token::LParen | Token::LBracket => {
+                if nest_stack.len() >= MAX_SQL_PAREN_DEPTH {
+                    return Err(DbError::SyntaxError(format!(
+                        "SQL nesting depth exceeds limit ({MAX_SQL_PAREN_DEPTH})"
+                    )));
+                }
+                nest_stack.push(NestKind::Paren);
+                expr_ops.push(0);
+                set_ops.push(0);
+            }
+            Token::RParen | Token::RBracket => {
+                while let Some(NestKind::Case) = nest_stack.last() {
+                    nest_stack.pop();
+                    expr_ops.pop();
+                }
+                if matches!(nest_stack.last(), Some(NestKind::Paren)) {
+                    nest_stack.pop();
+                    expr_ops.pop();
+                    set_ops.pop();
+                }
+            }
+            Token::Comma | Token::SemiColon => {
+                if let Some(top) = expr_ops.last_mut() { *top = 0; }
+                if matches!(tw.token, Token::SemiColon) && let Some(top) = set_ops.last_mut() {
+                    *top = 0;
+                }
+            }
+            Token::Word(w) => match w.keyword {
+                Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT => {
+                    if let Some(top) = expr_ops.last_mut() { *top = 0; }
+                    if let Some(top) = set_ops.last_mut() {
+                        *top += 1;
+                        if *top > MAX_SQL_SET_OP_CHAIN {
+                            return Err(DbError::SyntaxError(format!(
+                                "SQL set-operation chain exceeds limit ({MAX_SQL_SET_OP_CHAIN})"
+                            )));
+                        }
+                    }
+                }
+                Keyword::CASE => {
+                    if nest_stack.len() >= MAX_SQL_PAREN_DEPTH {
+                        return Err(DbError::SyntaxError(format!(
+                            "SQL nesting depth exceeds limit ({MAX_SQL_PAREN_DEPTH})"
+                        )));
+                    }
+                    nest_stack.push(NestKind::Case);
+                    expr_ops.push(0);
+                }
+                Keyword::WHEN | Keyword::THEN | Keyword::ELSE => {
+                    if matches!(nest_stack.last(), Some(NestKind::Case))
+                        && let Some(top) = expr_ops.last_mut()
+                    {
+                        *top = 0;
+                    }
+                }
+                Keyword::END => {
+                    if matches!(nest_stack.last(), Some(NestKind::Case)) {
+                        nest_stack.pop();
+                        expr_ops.pop();
+                    }
+                }
+                Keyword::SELECT | Keyword::FROM | Keyword::WHERE | Keyword::SET | Keyword::VALUES
+                | Keyword::HAVING | Keyword::ORDER | Keyword::GROUP | Keyword::ON | Keyword::JOIN
+                | Keyword::LIMIT | Keyword::OFFSET => {
+                    if let Some(top) = expr_ops.last_mut() { *top = 0; }
+                }
+                Keyword::AND | Keyword::OR | Keyword::XOR | Keyword::NOT | Keyword::LIKE
+                | Keyword::ILIKE | Keyword::BETWEEN | Keyword::IS | Keyword::IN
+                | Keyword::COLLATE | Keyword::DIV | Keyword::MOD | Keyword::REGEXP
+                | Keyword::RLIKE => {
+                    bump_op(&mut expr_ops)?;
+                }
+                _ => {}
+            },
+            Token::Plus | Token::Minus | Token::Mul | Token::Div | Token::Mod | Token::Eq
+            | Token::DoubleEq | Token::Spaceship | Token::Neq | Token::Lt | Token::LtEq
+            | Token::Gt | Token::GtEq | Token::Arrow | Token::LongArrow | Token::StringConcat
+            | Token::Ampersand | Token::Pipe | Token::Caret | Token::ShiftLeft
+            | Token::ShiftRight | Token::Tilde | Token::ExclamationMark => {
+                bump_op(&mut expr_ops)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_sql(sql: &str) -> DbResult<Vec<Statement>> {
-    Parser::parse_sql(&SimpleDbDialect::default(), sql).map_err(|e| DbError::SyntaxError(e.to_string()))
+    let dialect = SimpleDbDialect::default();
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|e| DbError::SyntaxError(e.to_string()))?;
+    check_sql_token_complexity(&tokens)?;
+    Parser::new(&dialect)
+        .with_recursion_limit(MAX_SQL_PAREN_DEPTH)
+        .with_tokens_with_locations(tokens)
+        .parse_statements()
+        .map_err(|e| DbError::SyntaxError(e.to_string()))
 }
 
 fn unquote_ident(tok: &str) -> String {
@@ -395,22 +527,23 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> {
     None
 }
 
-fn rewrite_mysql_prepare(sql: &str) -> DbResult<Option<String>> {
+fn rewrite_mysql_prepare(sql: &str) -> DbResult<Option<(String, bool)>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let toks = split_simple_tokens(trimmed);
     if toks.len() < 4 || !toks[0].eq_ignore_ascii_case("PREPARE") || !toks[2].eq_ignore_ascii_case("FROM") {
         return Ok(None);
     }
     let name = unquote_ident(&toks[1]);
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+        return Err(DbError::SyntaxError(format!("invalid PREPARE statement name '{name}'")));
+    }
     let inner_tok = toks[3..].join(" ");
     let inner = unquote_sql_string(&inner_tok).ok_or_else(|| DbError::SyntaxError("PREPARE ... FROM expects a SQL string literal".into()))?;
-    Ok(Some(format!("PREPARE `{name}` AS {inner}")))
+    let (inner_rw, hint) = preprocess_mysql_body(&inner);
+    Ok(Some((format!("PREPARE `{name}` AS {inner_rw}"), hint)))
 }
 
-fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool)> {
-    if let Some(rewritten_prep) = rewrite_mysql_prepare(sql)? {
-        return Ok((rewritten_prep, false));
-    }
+fn preprocess_mysql_body(sql: &str) -> (String, bool) {
     let (mut hint, mut out) = (false, sql.trim().to_string());
     if out.as_bytes().get(..22).is_some_and(|b| b.eq_ignore_ascii_case(b"CREATE INVERTED INDEX ")) { hint = true; out = format!("CREATE INDEX {}", &out[22..]); }
     let tr = out.trim_end().trim_end_matches(';').trim_end();
@@ -427,25 +560,35 @@ fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool)> {
         let ub = body.to_ascii_uppercase();
         if !body.is_empty() && !ub.starts_with("BEGIN") && !ub.starts_with("EXECUTE") { out = format!("{} BEGIN {}; END", &out[..end_pos], body); }
     }
-    Ok((out, hint))
+    (out, hint)
+}
+
+fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool)> {
+    if let Some((rewritten_prep, hint)) = rewrite_mysql_prepare(sql)? {
+        return Ok((rewritten_prep, hint));
+    }
+    Ok(preprocess_mysql_body(sql))
 }
 
 fn rewrite_member_of(sql: &str) -> String {
-    let Some((ms, me)) = find_keyword_seq_span(sql, &["MEMBER", "OF"]) else { return sql.to_string(); };
-    let (before, after) = (&sql[..ms], sql[me..].trim_start());
-    if !after.starts_with('(') { return sql.to_string(); }
-    let lhs_s = find_lhs_start(before);
-    let (mut depth, mut in_q, mut close, mut chars) = (0i32, false, None, after.char_indices().peekable());
-    while let Some((i, ch)) = chars.next() {
-        if in_q {
-            if ch == '\\' { let _ = chars.next(); }
-            else if ch == '\'' { if chars.peek().is_some_and(|&(_, nc)| nc == '\'') { let _ = chars.next(); } else { in_q = false; } }
-        } else if ch == '\'' { in_q = true; }
-        else if ch == '(' { depth += 1; }
-        else if ch == ')' { depth -= 1; if depth == 0 { close = Some(i); break; } }
+    let mut cur = sql.to_string();
+    loop {
+        let Some((ms, me)) = find_keyword_seq_span(&cur, &["MEMBER", "OF"]) else { return cur; };
+        let (before, after) = (&cur[..ms], cur[me..].trim_start());
+        if !after.starts_with('(') { return cur; }
+        let lhs_s = find_lhs_start(before);
+        let (mut depth, mut in_q, mut close, mut chars) = (0i32, false, None, after.char_indices().peekable());
+        while let Some((i, ch)) = chars.next() {
+            if in_q {
+                if ch == '\\' { let _ = chars.next(); }
+                else if ch == '\'' { if chars.peek().is_some_and(|&(_, nc)| nc == '\'') { let _ = chars.next(); } else { in_q = false; } }
+            } else if ch == '\'' { in_q = true; }
+            else if ch == '(' { depth += 1; }
+            else if ch == ')' { depth -= 1; if depth == 0 { close = Some(i); break; } }
+        }
+        let Some(c) = close else { return cur; };
+        cur = format!("{} __json_member_of({}, {}) {}", &before[..lhs_s], before[lhs_s..].trim(), &after[1..c], &after[c + 1..]);
     }
-    let Some(c) = close else { return sql.to_string(); };
-    rewrite_member_of(&format!("{} __json_member_of({}, {}) {}", &before[..lhs_s], before[lhs_s..].trim(), &after[1..c], &after[c + 1..]))
 }
 
 fn find_lhs_start(before: &str) -> usize {

@@ -3,7 +3,7 @@ export type ReadPreference = "auto" | "primary" | "replica" | "replica_prefer";
 export type IsolationLevel = "read_committed" | "repeatable_read" | "strict_snapshot";
 export type NodeRole = "primary" | "replica" | "router";
 
-export type SqlParam = string | number | bigint | boolean | null | Uint8Array | Record<string, unknown> | unknown[];
+export type SqlParam = string | number | bigint | boolean | null | Date | Uint8Array | Record<string, unknown> | unknown[];
 
 export interface ColumnMeta {
   name: string;
@@ -127,6 +127,8 @@ export function stripLeadingSqlNoise(sql: string): string {
     } else if (s.startsWith("/*")) {
       const end = s.indexOf("*/", 2);
       s = end === -1 ? "" : s.slice(end + 2);
+    } else if (s.startsWith("*/")) {
+      s = s.slice(2);
     } else if (s.startsWith("(")) {
       s = s.slice(1);
     } else {
@@ -137,6 +139,7 @@ export function stripLeadingSqlNoise(sql: string): string {
 
 export function looksLikeWrite(sql: string): boolean {
   const trimmed = stripLeadingSqlNoise(sql);
+  if (!trimmed) return false;
   const first = (/^[A-Za-z0-9_]+/.exec(trimmed)?.[0] ?? "").toUpperCase();
   if (first === "SELECT" || first === "SHOW" || first === "DESCRIBE" || first === "DESC" || first === "EXPLAIN") {
     const upper = trimmed.replace(/\s+/g, " ").toUpperCase();
@@ -154,7 +157,7 @@ export function looksLikeWrite(sql: string): boolean {
       upper.includes("LOCK IN SHARE MODE")
     );
   }
-  return first.length > 0;
+  return true;
 }
 
 function validateSavepointName(name: string): string {
@@ -175,28 +178,134 @@ function randomUuid(): string {
   return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`;
 }
 
-function normalizeJsonBody(v: unknown): unknown {
+const I64_MIN_BIGINT = -9223372036854775808n;
+const I64_MAX_BIGINT = 9223372036854775807n;
+const SAFE_INT_MIN_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const SAFE_INT_MAX_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function parseJsonPreservingBigInts<T>(text: string): T {
+  if (!/\d{16}/.test(text)) {
+    return JSON.parse(text) as T;
+  }
+  let sentinel = "__SMDB_BI_";
+  while (text.includes(sentinel)) sentinel += "_";
+  sentinel += ":";
+  let out = "";
+  let i = 0;
+  let last = 0;
+  let replaced = false;
+  const n = text.length;
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+    if (ch === 34) {
+      i++;
+      while (i < n) {
+        const c = text.charCodeAt(i);
+        if (c === 92) {
+          i += 2;
+          continue;
+        }
+        if (c === 34) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === 45 || (ch >= 48 && ch <= 57)) {
+      const start = i;
+      if (ch === 45) i++;
+      const digitsStart = i;
+      while (i < n) {
+        const d = text.charCodeAt(i);
+        if (d < 48 || d > 57) break;
+        i++;
+      }
+      const digitLen = i - digitsStart;
+      const nextCh = i < n ? text.charCodeAt(i) : 0;
+      const isFloat = nextCh === 46 || nextCh === 101 || nextCh === 69;
+      if (isFloat) {
+        while (i < n) {
+          const fc = text.charCodeAt(i);
+          if ((fc >= 48 && fc <= 57) || fc === 46 || fc === 101 || fc === 69 || fc === 43 || fc === 45) i++;
+          else break;
+        }
+        continue;
+      }
+      if (digitLen >= 16) {
+        const raw = text.slice(start, i);
+        const bi = BigInt(raw);
+        if (bi < SAFE_INT_MIN_BIGINT || bi > SAFE_INT_MAX_BIGINT) {
+          out += text.slice(last, start) + `"${sentinel}${raw}"`;
+          last = i;
+          replaced = true;
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  if (!replaced) return JSON.parse(text) as T;
+  out += text.slice(last);
+  return JSON.parse(out, (_k, v) =>
+    typeof v === "string" && v.startsWith(sentinel) ? BigInt(v.slice(sentinel.length)) : v,
+  ) as T;
+}
+
+function normalizeNestedJson(v: unknown): unknown {
+  if (typeof v === "number" && !Number.isFinite(v)) {
+    throw new TypeError(`Non-finite number (${String(v)}) is not valid JSON`);
+  }
   if (v instanceof Uint8Array) {
     let hex = "";
     for (let i = 0; i < v.length; i++) hex += v[i].toString(16).padStart(2, "0");
-    return { $smdb_hex: hex };
+    return hex;
+  }
+  if (v instanceof Date) {
+    return v.toISOString();
   }
   if (typeof v === "bigint") {
     const n = Number(v);
     return Number.isSafeInteger(n) ? n : v.toString();
   }
-  if (Array.isArray(v)) return v.map(normalizeJsonBody);
+  if (Array.isArray(v)) return v.map(normalizeNestedJson);
   if (v && typeof v === "object") {
     const proto = Object.getPrototypeOf(v);
     if (proto === Object.prototype || proto === null) {
       const out: Record<string, unknown> = {};
       for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-        if (val !== undefined) out[k] = normalizeJsonBody(val);
+        if (val !== undefined) out[k] = normalizeNestedJson(val);
       }
       return out;
     }
   }
   return v;
+}
+
+function normalizeSqlParam(v: unknown): unknown {
+  if (typeof v === "number" && !Number.isFinite(v)) {
+    throw new TypeError(`Non-finite number (${String(v)}) is not a valid SimpleDB parameter`);
+  }
+  if (v instanceof Uint8Array) {
+    let hex = "";
+    for (let i = 0; i < v.length; i++) hex += v[i].toString(16).padStart(2, "0");
+    return { $smdb_hex: hex };
+  }
+  if (v instanceof Date) {
+    return { $smdb_timestamp: v.toISOString() };
+  }
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    if (Number.isSafeInteger(n)) return n;
+    if (v >= I64_MIN_BIGINT && v <= I64_MAX_BIGINT) return { $smdb_i64: v.toString() };
+    return { $smdb_decimal: v.toString() };
+  }
+  return normalizeNestedJson(v);
+}
+
+function normalizeSqlParams(params: SqlParam[] = []): unknown[] {
+  return params.map(normalizeSqlParam);
 }
 
 export class SimpleDbTransaction {
@@ -230,7 +339,7 @@ export class SimpleDbTransaction {
         ...(db ? { "x-db-database": db } : {}),
         ...(dur ? { "x-db-durability": dur.toLowerCase() } : {}),
       },
-      { sql, params, tx_id: this.txId },
+      { sql, params: normalizeSqlParams(params), tx_id: this.txId },
       false,
     );
   }
@@ -429,7 +538,7 @@ export class SimpleDbClient {
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers = this.buildHeaders(extraHeaders, isAdmin);
-    const payload = body === undefined ? undefined : JSON.stringify(normalizeJsonBody(body));
+    const payload = body === undefined ? undefined : JSON.stringify(body);
     const maxAttempts = allowRetry ? this.maxRetries + 1 : 1;
 
     let lastErr: unknown;
@@ -449,7 +558,7 @@ export class SimpleDbClient {
         const text = await resp.text();
         if (resp.ok) {
           try {
-            return (text ? JSON.parse(text) : {}) as T;
+            return (text ? parseJsonPreservingBigInts<T>(text) : {}) as T;
           } catch (parseErr) {
             throw new SimpleDbError(resp.status, 1105, "HY000", `invalid JSON response: ${String(parseErr)}`, false);
           }
@@ -487,7 +596,7 @@ export class SimpleDbClient {
     const idem = opts.idempotencyKey ?? (looksLikeWrite(sql) ? randomUuid() : undefined);
     if (idem) extra["idempotency-key"] = idem;
 
-    const res = await this._requestJson<QueryResult>("POST", "/v1/query", extra, { sql, params }, true);
+    const res = await this._requestJson<QueryResult>("POST", "/v1/query", extra, { sql, params: normalizeSqlParams(params) }, true);
     this.observeLsn(res.lsn);
     return res;
   }
@@ -505,7 +614,7 @@ export class SimpleDbClient {
       "POST",
       "/v1/query/batch",
       extra,
-      { queries: queries.map((q) => ({ sql: q.sql, params: q.params ?? [] })) },
+      { queries: queries.map((q) => ({ sql: q.sql, params: normalizeSqlParams(q.params ?? []) })) },
       !hasWrite,
     );
     this.observeLsn(res.lsn);
@@ -517,6 +626,7 @@ export class SimpleDbClient {
       "x-db-read-preference": "primary",
       "idempotency-key": randomUuid(),
     };
+    if (this._lastLsn > 0) extra["x-db-min-lsn"] = String(this._lastLsn);
     if (opts.database) extra["x-db-database"] = opts.database;
     if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
     const res = await this._requestJson<BatchTxResult>(
@@ -526,7 +636,7 @@ export class SimpleDbClient {
       {
         ...(opts.isolation ? { isolation: opts.isolation } : {}),
         ...(opts.durability ? { durability: opts.durability } : {}),
-        statements: statements.map((s) => ({ sql: s.sql, params: s.params ?? [] })),
+        statements: statements.map((s) => ({ sql: s.sql, params: normalizeSqlParams(s.params ?? []) })),
       },
       true,
     );
@@ -553,7 +663,7 @@ export class SimpleDbClient {
       resp = await this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
         method: "POST",
         headers: this.buildHeaders(extra),
-        body: JSON.stringify(normalizeJsonBody({ sql, params })),
+        body: JSON.stringify({ sql, params: normalizeSqlParams(params) }),
         signal: controller.signal,
       });
     } finally {
@@ -609,7 +719,7 @@ export class SimpleDbClient {
             while (nl >= 0) {
               const line = buf.slice(0, nl).trim();
               buf = buf.slice(nl + 1);
-              if (line.length > 0) yield JSON.parse(line) as unknown[];
+              if (line.length > 0) yield parseJsonPreservingBigInts<unknown[]>(line);
               nl = buf.indexOf("\n");
             }
             if (isDone) break;
@@ -619,7 +729,7 @@ export class SimpleDbClient {
               buf += decoder.decode();
               const rest = buf.trim();
               buf = "";
-              if (rest.length > 0) yield JSON.parse(rest) as unknown[];
+              if (rest.length > 0) yield parseJsonPreservingBigInts<unknown[]>(rest);
               break;
             }
             buf += decoder.decode(chunk.value, { stream: true });
@@ -639,7 +749,7 @@ export class SimpleDbClient {
 
     async function* rowGen(): AsyncGenerator<unknown[], void, unknown> {
       for (let i = 1; i < lines.length; i++) {
-        yield JSON.parse(lines[i]) as unknown[];
+        yield parseJsonPreservingBigInts<unknown[]>(lines[i]);
       }
     }
     return { header, rows: rowGen() };

@@ -96,9 +96,35 @@ impl CompiledSchema {
             JNode::B(b) if b.object_len().is_some() => self.validate_object(s, b.object_iter().map(|(k, v)| (k, JNode::B(v))), b.object_len().unwrap(), |rk| b.get_field(rk).is_some(), segs, depth)?,
             JNode::V(Value::Object(m)) => self.validate_object(s, m.iter().map(|(k, v)| (k.as_str(), JNode::V(v))), m.len(), |rk| m.contains_key(rk), segs, depth)?,
             _ => {} } for sub in &s.all_of { sub.validate_node(doc, segs, depth + 1)?; }
-        if let Some(ref a) = s.any_of && !a.iter().any(|sub| sub.validate_node(doc, segs, depth + 1).is_ok()) { return Err(err(segs, "anyOf", "value does not match any schema in anyOf")); }
-        if let Some(ref o) = s.one_of { let c = o.iter().filter(|sub| sub.validate_node(doc, segs, depth + 1).is_ok()).count(); if c != 1 { return Err(err(segs, "oneOf", format!("value matched {c} schemas in oneOf (expected exactly 1)"))); } }
-        if let Some(ref n) = s.not && n.validate_node(doc, segs, depth + 1).is_ok() { return Err(err(segs, "not", "value must not match schema in 'not'")); }
+        if let Some(ref a) = s.any_of {
+            let mut matched = false;
+            for sub in a {
+                match sub.validate_node(doc, segs, depth + 1) {
+                    Ok(()) => { matched = true; break; }
+                    Err(e) if e.keyword == "maxDepth" => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if !matched { return Err(err(segs, "anyOf", "value does not match any schema in anyOf")); }
+        }
+        if let Some(ref o) = s.one_of {
+            let mut c = 0usize;
+            for sub in o {
+                match sub.validate_node(doc, segs, depth + 1) {
+                    Ok(()) => c += 1,
+                    Err(e) if e.keyword == "maxDepth" => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            if c != 1 { return Err(err(segs, "oneOf", format!("value matched {c} schemas in oneOf (expected exactly 1)"))); }
+        }
+        if let Some(ref n) = s.not {
+            match n.validate_node(doc, segs, depth + 1) {
+                Ok(()) => return Err(err(segs, "not", "value must not match schema in 'not'")),
+                Err(e) if e.keyword == "maxDepth" => return Err(e),
+                Err(_) => {}
+            }
+        }
         Ok(()) }
     #[allow(clippy::too_many_arguments)]
     fn validate_array<'a>(&self, s: &ObjSchema, iter: impl Iterator<Item = JNode<'a>> + Clone, alen: usize, segs: &mut Vec<PathSeg<'a>>, raw_b: Option<JsonbRef<'a>>, raw_v: Option<&'a [Value]>, depth: usize) -> Result<(), SchemaValidationError> {

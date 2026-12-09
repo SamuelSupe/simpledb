@@ -7,7 +7,7 @@ pub const DATA_TAG_ROW: u8 = 0x01; pub const DATA_TAG_INDEX: u8 = 0x02;
 pub const DATA_TAG_INVERTED: u8 = 0x03; pub const DATA_TAG_BLOB: u8 = 0x04;
 const MC_NULL: u8 = 0; const MC_BOOL: u8 = 1; const MC_INT64: u8 = 2; const MC_FLOAT64: u8 = 3; const MC_STRING: u8 = 4;
 const MC_BYTES: u8 = 5; const MC_DECIMAL: u8 = 6; const MC_DATE: u8 = 7; const MC_TIMESTAMP: u8 = 8; const MC_JSONB: u8 = 9;
-const CJ_NULL: u8 = 0; const CJ_BOOL: u8 = 1; const CJ_NUMBER: u8 = 2; const CJ_STRING: u8 = 3;
+const CJ_NULL: u8 = 0; const CJ_BOOL: u8 = 1; const CJ_NUMBER: u8 = 2; const CJ_STRING: u8 = 3; const CJ_CONTAINER: u8 = 4;
 const CN_NEG_INF: u8 = 0x00; const CN_NEG_HUGE: u8 = 0x10; const CN_NEG_DEC: u8 = 0x20; const CN_NEG_TINY: u8 = 0x30;
 const CN_ZERO: u8 = 0x40; const CN_POS_TINY: u8 = 0x50; const CN_POS_DEC: u8 = 0x60; const CN_POS_HUGE: u8 = 0x70;
 const CN_POS_INF: u8 = 0x80; const CN_NAN: u8 = 0x90; const IDEM_VAL_MAGIC: [u8; 4] = *b"IDM1";
@@ -110,7 +110,7 @@ pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) { match d {
         Datum::Decimal(d) => { out.put_u8(MC_DECIMAL); encode_decimal_memcomparable(*d, out); }
         Datum::Date(d) => { out.put_u8(MC_DATE); encode_i64_memcomparable(*d as i64, out); }
         Datum::Timestamp(us) => { out.put_u8(MC_TIMESTAMP); encode_i64_memcomparable(*us, out); }
-        Datum::Jsonb(j) => { out.put_u8(MC_JSONB); encode_bytes_ascending(j.as_bytes(), out); } } }
+        Datum::Jsonb(j) => { out.put_u8(MC_JSONB); let cj = j.canonicalize_for_key(); encode_bytes_ascending(cj.as_bytes(), out); } } }
 pub fn decode_datum_memcomparable(input: &[u8]) -> DbResult<(Datum, &[u8])> {
     let (&tag, r) = input.split_first().ok_or_else(|| DbError::Corruption("empty memcomparable key".into()))?; match tag {
         MC_NULL => Ok((Datum::Null, r)),
@@ -134,10 +134,11 @@ pub fn encode_canonical_json_val(val: &CanonicalJsonVal, out: &mut BytesMut) { m
             CanonicalNum::PosFin(f) => { out.put_u8(CN_POS_DEC); encode_fin_memcomparable(f, out); }
             CanonicalNum::PosHuge(b) => { out.put_u8(CN_POS_HUGE); out.put_u64(b); }
             CanonicalNum::PosInf => out.put_u8(CN_POS_INF), CanonicalNum::Nan => out.put_u8(CN_NAN), } }
-        CanonicalJsonVal::String(s) => { out.put_u8(CJ_STRING); encode_bytes_ascending(s.as_bytes(), out); } } }
+        CanonicalJsonVal::String(s) => { out.put_u8(CJ_STRING); encode_bytes_ascending(s.as_bytes(), out); }
+        CanonicalJsonVal::Container => out.put_u8(CJ_CONTAINER), } }
 pub fn skip_canonical_json_val(input: &[u8]) -> DbResult<&[u8]> {
     let (&tag, r) = input.split_first().ok_or_else(|| DbError::Corruption("empty canonical json value".into()))?; match tag {
-        CJ_NULL => Ok(r), CJ_BOOL => r.get(1..).ok_or_else(|| DbError::Corruption("truncated canonical bool".into())),
+        CJ_NULL | CJ_CONTAINER => Ok(r), CJ_BOOL => r.get(1..).ok_or_else(|| DbError::Corruption("truncated canonical bool".into())),
         CJ_NUMBER => match *r.first().ok_or_else(|| DbError::Corruption("truncated canonical number".into()))? {
             CN_NEG_INF | CN_ZERO | CN_POS_INF | CN_NAN => Ok(&r[1..]),
             CN_NEG_HUGE | CN_NEG_TINY | CN_POS_TINY | CN_POS_HUGE => r.get(9..).ok_or_else(|| DbError::Corruption("truncated canonical number".into())),

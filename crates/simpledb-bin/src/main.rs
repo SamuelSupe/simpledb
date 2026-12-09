@@ -43,14 +43,28 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
     #[arg(long, default_value_t = false)] ha_enabled: bool,
     #[arg(long, env = "SIMPLEDB_NODE_ID")] node_id: Option<String>,
     #[arg(long, env = "SIMPLEDB_ADVERTISE_URL")] advertise_url: Option<String>,
-    #[arg(long, default_value_t = 3000)] lease_ttl_ms: u64,
+    #[arg(long)] lease_ttl_ms: Option<u64>,
     #[arg(long, default_value_t = false)] auto_promote: bool,
     #[arg(long, env = "SIMPLEDB_ROUTER_URL")] router_url: Option<String>,
-    #[arg(long, env = "SIMPLEDB_ROUTER_ADMIN_TOKEN")] router_admin_token: Option<String>, } impl HaArgs { fn to_config(&self) -> Option<HaConfig> {
-        (self.ha_enabled || self.auto_promote).then(|| HaConfig {
-            enabled: true, node_id: self.node_id.clone().unwrap_or_else(|| HaConfig::default().node_id),
-            advertise_url: self.advertise_url.clone(), lease_ttl_ms: self.lease_ttl_ms, auto_promote: self.auto_promote,
-            router_url: self.router_url.clone(), router_admin_token: self.router_admin_token.clone(), }) } }
+    #[arg(long, env = "SIMPLEDB_ROUTER_ADMIN_TOKEN")] router_admin_token: Option<String>, }
+impl HaArgs {
+    fn merge_into(&self, base: Option<HaConfig>) -> Option<HaConfig> {
+        let has_enable = self.ha_enabled || self.auto_promote;
+        let mut cfg = match (base, has_enable) {
+            (Some(b), _) => b,
+            (None, true) => HaConfig { enabled: true, ..HaConfig::default() },
+            (None, false) => return None,
+        };
+        if self.ha_enabled { cfg.enabled = true; }
+        if self.auto_promote { cfg.enabled = true; cfg.auto_promote = true; }
+        if let Some(ref id) = self.node_id { cfg.node_id = id.clone(); }
+        if let Some(ref adv) = self.advertise_url { cfg.advertise_url = Some(adv.clone()); }
+        if let Some(ttl) = self.lease_ttl_ms { cfg.lease_ttl_ms = ttl; }
+        if let Some(ref rurl) = self.router_url { cfg.router_url = Some(rurl.clone()); }
+        if let Some(ref rtok) = self.router_admin_token { cfg.router_admin_token = Some(rtok.clone()); }
+        Some(cfg)
+    }
+}
 #[derive(Args, Debug, Clone)] struct ObsArgs {
     #[arg(long)] audit_storage: Option<String>,
     #[arg(long)] audit_webhook: Option<String>,
@@ -86,17 +100,7 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
         let mut auth_cfg = file.auth.unwrap_or_default(); if self.auth_enabled { auth_cfg.auth_enabled = true; }
         if let Some(tok) = cli_tok { auth_cfg.admin_token = Some(tok); } let mut diagnostics = file.diagnostics.unwrap_or_default();
         if let Some(ms) = self.slow_query_ms { diagnostics.slow_query_threshold_ms = ms; }
-        let ha = match (self.ha.to_config(), file.ha) {
-            (Some(cli_ha), _) => Some(cli_ha),
-            (None, Some(mut fha)) => {
-                if let Some(ref id) = self.ha.node_id { fha.node_id = id.clone(); }
-                if let Some(ref adv) = self.ha.advertise_url { fha.advertise_url = Some(adv.clone()); }
-                if let Some(ref rurl) = self.ha.router_url { fha.router_url = Some(rurl.clone()); }
-                if let Some(ref rtok) = self.ha.router_admin_token { fha.router_admin_token = Some(rtok.clone()); }
-                Some(fha)
-            }
-            (None, None) => None,
-        };
+        let ha = self.ha.merge_into(file.ha);
         let opts = ServerOptions {
             tls: self.tls.to_config()?.or(file.tls), client_tls: cli_ctls.or(file.client_tls), diagnostics,
             ha, audit_sink: self.obs.to_audit_sink()?.or(file.audit_sink), otel: self.obs.to_otel(svc).or(file.otel),
@@ -122,6 +126,12 @@ impl ClientTlsArgs { fn to_config(&self) -> Option<ClientTlsConfig> {
 fn storage_cfg(uri: &str, group_commit_ms: u64) -> Result<StorageConfig> {
     Ok(StorageConfig { object_store: ObjectStoreConfig::from_uri(uri).map_err(|e| anyhow::anyhow!(e))?, group_commit_interval_ms: group_commit_ms, ..StorageConfig::default() })
     }
+fn validate_standalone_storage(scfg: &StorageConfig, replicas: usize) -> Result<()> {
+    if matches!(scfg.object_store, ObjectStoreConfig::Memory) && replicas > 0 {
+        bail!("standalone mode with memory:// storage cannot run with --replicas {replicas} (each node would use an isolated in-memory store); pass --replicas 0 or use a shared file:///... / s3://... storage URI");
+    }
+    Ok(())
+}
 fn parse_uri(u: Option<&str>) -> Result<Option<ObjectStoreConfig>> { u.map(|s| ObjectStoreConfig::from_uri(s).map_err(|e| anyhow::anyhow!(e))).transpose() }
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -172,6 +182,7 @@ async fn shutdown_signal() {
             shutdown_signal().await; router.shutdown().await; }
         Command::Standalone { listen, storage, replicas, group_commit_ms, auth_enabled, admin_token, slow_query_ms, tls } => {
             let scfg = storage_cfg(&storage, group_commit_ms)?;
+            validate_standalone_storage(&scfg, replicas)?;
             let nopts = ServerOptions { diagnostics: DiagnosticsConfig { slow_query_threshold_ms: slow_query_ms, ..DiagnosticsConfig::default() }, ..ServerOptions::default() };
             let acfg = AuthConfig { auth_enabled, admin_token: admin_token.clone() };
             let primary = start_primary_node_with_options("127.0.0.1:0".parse()?, "default", scfg.clone(), TxnConfig::default(), acfg.clone(), nopts.clone()).await?;
@@ -274,3 +285,63 @@ async fn run_inproc_bench(storage: &str, rows: usize, iters: usize) -> Result<()
     println!("Uncorrelated IN (1000x1000):      {:.1} qps ({:.2} ms/q)", 50.0 / dt_sub.as_secs_f64(), dt_sub.as_secs_f64() * 1e3 / 50.0);
     println!("Index MIN/MAX (2000r O(1) seek):  {:.0} qps ({:.2} us/q)", 2000.0 / dt_mm.as_secs_f64(), dt_mm.as_secs_f64() * 1e6 / 2000.0);
     node.shutdown().await; Ok(()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v20_standalone_memory_replicas_validation() {
+        let mem = storage_cfg("memory://", 5).unwrap();
+        assert!(validate_standalone_storage(&mem, 2).is_err(), "memory:// with replicas > 0 must be rejected");
+        assert!(validate_standalone_storage(&mem, 0).is_ok(), "memory:// with replicas == 0 must succeed");
+        let fs = storage_cfg("file:///tmp/simpledb_v20_test", 5).unwrap();
+        assert!(validate_standalone_storage(&fs, 2).is_ok(), "file:// with replicas > 0 must succeed");
+    }
+
+    #[test]
+    fn test_v20_ha_cli_flags_preserve_file_ha_config() {
+        let dir = std::env::temp_dir().join(format!("smdb_v20_cfg_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("node.json");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({
+                "cell_id": "cell-x",
+                "ha": {
+                    "enabled": false,
+                    "node_id": "file-node-1",
+                    "advertise_url": "http://10.0.0.1:8080",
+                    "lease_ttl_ms": 9500,
+                    "auto_promote": false,
+                    "router_url": "http://10.0.0.9:8000",
+                    "router_admin_token": "file-router-tok"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "simpledb",
+            "primary",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--ha-enabled",
+            "--auto-promote",
+        ])
+        .unwrap();
+        let Command::Primary { common, .. } = cli.command else { panic!("expected Primary") };
+        let (_cell, _scfg, _tcfg, _acfg, opts) = common.resolve(None, None, None, "simpledb-primary").unwrap();
+        let ha = opts.ha.expect("merged HaConfig must be present");
+        assert!(ha.enabled);
+        assert!(ha.auto_promote);
+        assert_eq!(ha.node_id, "file-node-1");
+        assert_eq!(ha.advertise_url.as_deref(), Some("http://10.0.0.1:8080"));
+        assert_eq!(ha.lease_ttl_ms, 9500);
+        assert_eq!(ha.router_url.as_deref(), Some("http://10.0.0.9:8000"));
+        assert_eq!(ha.router_admin_token.as_deref(), Some("file-router-tok"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

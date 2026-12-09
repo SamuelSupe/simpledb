@@ -105,11 +105,12 @@ impl LeaseBackend for MockEtcdCluster {
         st.ha_leader = None;
         let _ = self.claim_tx.send(LeaseWatchEvent::Updated(rec.clone()));
         let _ = self.leader_tx.send(None);
-        Ok(Some(ClaimedLease { record: rec, backend_lease_id: Some(lid) }))
+        Ok(Some(ClaimedLease { record: rec, backend_lease_id: Some(lid), claimed_at: std::time::Instant::now() }))
     }
 
-    async fn publish_lease(&self, claimed: &ClaimedLease) -> DbResult<bool> {
+    async fn publish_lease(&self, claimed: &mut ClaimedLease) -> DbResult<bool> {
         let Some(lid) = claimed.backend_lease_id else { return Ok(false); };
+        let pub_started = std::time::Instant::now();
         let mut st = self.state.lock();
         if !st.active_leases.contains_key(&lid) { return Ok(false); }
         if st.ha_claim.as_ref().is_none_or(|(c_lid, _)| *c_lid != lid) || st.ha_term != claimed.record.term {
@@ -118,6 +119,7 @@ impl LeaseBackend for MockEtcdCluster {
         st.bump();
         st.ha_leader = Some((lid, claimed.record.clone()));
         let _ = self.leader_tx.send(Some(claimed.record.clone()));
+        claimed.claimed_at = pub_started;
         Ok(true)
     }
 
@@ -305,8 +307,10 @@ impl MetadataCommitBackend for MockEtcdCluster {
         Ok(self.state.lock().wal_log.get(&seq).cloned())
     }
 
-    async fn prune_wal_index_le(&self, max_wal_seq: u64) -> DbResult<()> {
-        self.state.lock().wal_log.retain(|&s, _| s > max_wal_seq);
+    async fn prune_wal_index_le(&self, max_wal_seq: u64, expected_epoch: Epoch) -> DbResult<()> {
+        let mut st = self.state.lock();
+        if st.meta_epoch != expected_epoch { return Err(DbError::WriterFenced); }
+        st.wal_log.retain(|&s, _| s > max_wal_seq);
         Ok(())
     }
 
@@ -353,12 +357,12 @@ async fn test_etcd_full_zero_conditional_put_full_lifecycle_and_offline_pitr() {
     let etcd = Arc::new(MockEtcdCluster::new(store.clone()));
 
     // 1. Primary 1 claims term 1 (half-promoted check: INV-GA-01A!)
-    let claim1 = etcd.try_claim_term_only("p1".into(), "http://p1".into(), 0, 3000).await.unwrap().unwrap();
+    let mut claim1 = etcd.try_claim_term_only("p1".into(), "http://p1".into(), 0, 3000).await.unwrap().unwrap();
     assert!(etcd.read_published_lease().await.unwrap().is_none(), "INV-GA-01A: unpublished claim must be invisible to Router");
 
     let p1 = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), claim1.record.term, claim1.backend_lease_id).await.unwrap();
     assert_eq!(p1.writer_epoch(), 1);
-    assert!(etcd.publish_lease(&claim1).await.unwrap());
+    assert!(etcd.publish_lease(&mut claim1).await.unwrap());
     assert_eq!(etcd.read_published_lease().await.unwrap().unwrap().leader_id, "p1");
 
     // 2. Replica connects using Watch metadata notifications + disabled conditional-put store
@@ -381,13 +385,13 @@ async fn test_etcd_full_zero_conditional_put_full_lifecycle_and_offline_pitr() {
 
     // 3. Simulate Primary 1 lease expiry -> Standby promotes to Primary 2 (term 2, epoch 2)
     etcd.expire_lease(claim1.backend_lease_id.unwrap());
-    let claim2 = etcd.try_claim_term_only("p2".into(), "http://p2".into(), 0, 3000).await.unwrap().unwrap();
+    let mut claim2 = etcd.try_claim_term_only("p2".into(), "http://p2".into(), 0, 3000).await.unwrap().unwrap();
     assert_eq!(claim2.record.term, 2);
 
     // INV-GA-01B: Stale term 1 cannot open after term 2 opens!
     let p2 = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), claim2.record.term, claim2.backend_lease_id).await.unwrap();
     assert_eq!(p2.writer_epoch(), 2);
-    assert!(etcd.publish_lease(&claim2).await.unwrap());
+    assert!(etcd.publish_lease(&mut claim2).await.unwrap());
     assert!(matches!(
         PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), 1, None).await,
         Err(DbError::WriterFenced)
@@ -506,9 +510,9 @@ proptest! {
             let store = ObjectStoreClient::new(&cfg.object_store).unwrap().with_conditional_put_disabled();
             let etcd = Arc::new(MockEtcdCluster::new(store.clone()));
 
-            let claim0 = etcd.try_claim_term_only("n0".into(), "http://n0".into(), 0, 3000).await.unwrap().unwrap();
+            let mut claim0 = etcd.try_claim_term_only("n0".into(), "http://n0".into(), 0, 3000).await.unwrap().unwrap();
             let mut active = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), claim0.record.term, claim0.backend_lease_id).await.unwrap();
-            assert!(etcd.publish_lease(&claim0).await.unwrap());
+            assert!(etcd.publish_lease(&mut claim0).await.unwrap());
             let mut active_claim = claim0;
             let mut zombies: Vec<Arc<PrimaryStorage>> = Vec::new();
             let mut model: BTreeMap<u8, u32> = BTreeMap::new();
@@ -543,9 +547,9 @@ proptest! {
                         // Half-promoted node crashes -> its lease expires -> recover with a healthy new primary!
                         etcd.expire_lease(half.backend_lease_id.unwrap());
                         let id2 = node_seq.fetch_add(1, Ordering::Relaxed);
-                        let next_claim = etcd.try_claim_term_only(format!("n{id2}"), format!("http://n{id2}"), 0, 3000).await.unwrap().unwrap();
+                        let mut next_claim = etcd.try_claim_term_only(format!("n{id2}"), format!("http://n{id2}"), 0, 3000).await.unwrap().unwrap();
                         let next_p = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), next_claim.record.term, next_claim.backend_lease_id).await.unwrap();
-                        assert!(etcd.publish_lease(&next_claim).await.unwrap());
+                        assert!(etcd.publish_lease(&mut next_claim).await.unwrap());
                         zombies.push(active);
                         active = next_p;
                         active_claim = next_claim;
@@ -557,11 +561,11 @@ proptest! {
                             etcd.expire_lease(active_claim.backend_lease_id.unwrap());
                         }
                         let id = node_seq.fetch_add(1, Ordering::Relaxed);
-                        let next_claim = etcd.try_claim_term_only(format!("n{id}"), format!("http://n{id}"), 0, 3000).await.unwrap().unwrap();
+                        let mut next_claim = etcd.try_claim_term_only(format!("n{id}"), format!("http://n{id}"), 0, 3000).await.unwrap().unwrap();
                         assert!(next_claim.record.term > active_claim.record.term);
                         let next_p = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), next_claim.record.term, next_claim.backend_lease_id).await.unwrap();
                         assert!(next_p.writer_epoch() > active.writer_epoch());
-                        assert!(etcd.publish_lease(&next_claim).await.unwrap());
+                        assert!(etcd.publish_lease(&mut next_claim).await.unwrap());
                         zombies.push(active);
                         active = next_p;
                         active_claim = next_claim;
@@ -623,9 +627,9 @@ proptest! {
             let store = ObjectStoreClient::new(&cfg.object_store).unwrap().with_conditional_put_disabled();
             let etcd = Arc::new(MockEtcdCluster::new(store.clone()));
 
-            let c1 = etcd.try_claim_term_only("p1".into(), "http://p1".into(), 0, 3000).await.unwrap().unwrap();
+            let mut c1 = etcd.try_claim_term_only("p1".into(), "http://p1".into(), 0, 3000).await.unwrap().unwrap();
             let p1 = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), c1.record.term, c1.backend_lease_id).await.unwrap();
-            assert!(etcd.publish_lease(&c1).await.unwrap());
+            assert!(etcd.publish_lease(&mut c1).await.unwrap());
             let k = encode_row_key(1, 1, &[Datum::Int64(1)]);
             p1.commit_batch(1, vec![WriteOp::Put { key: k.clone(), value: Bytes::from(v1.to_le_bytes().to_vec()) }], Durability::Sync).await.unwrap();
             p1.flush_memtable().await.unwrap();
@@ -635,9 +639,9 @@ proptest! {
 
             // Failover to epoch 2, commit & flush!
             etcd.revoke_lease(&c1).await.unwrap();
-            let c2 = etcd.try_claim_term_only("p2".into(), "http://p2".into(), 0, 3000).await.unwrap().unwrap();
+            let mut c2 = etcd.try_claim_term_only("p2".into(), "http://p2".into(), 0, 3000).await.unwrap().unwrap();
             let p2 = PrimaryStorage::open_with_backends(cfg.clone(), store.clone(), etcd.clone(), c2.record.term, c2.backend_lease_id).await.unwrap();
-            assert!(etcd.publish_lease(&c2).await.unwrap());
+            assert!(etcd.publish_lease(&mut c2).await.unwrap());
             let lsn2 = p2.commit_batch(1, vec![WriteOp::Put { key: k.clone(), value: Bytes::from(v2.to_le_bytes().to_vec()) }], Durability::Sync).await.unwrap();
             p2.flush_memtable().await.unwrap();
 

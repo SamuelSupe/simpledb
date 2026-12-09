@@ -624,8 +624,10 @@ async fn deep_audit_object_store_idempotent_retry_and_catalog_drop_compaction() 
     let after_drop = p.visible_lsn();
     p.compact_now(after_drop).await.unwrap();
     assert_eq!(p.get_raw(&cat_key, after_drop).await.unwrap(), None);
-    // Even querying historical snapshot after bottommost purge sees purged state
-    assert_eq!(p.get_raw(&cat_key, l1).await.unwrap(), None);
+    // Physical SST purge confirmed + historical snapshot below compacted GC watermark fails closed!
+    let m_purged = p.metrics_snapshot();
+    assert_eq!((m_purged.l0_sst_count, m_purged.l1_sst_count, m_purged.l2_plus_sst_count), (0, 0, 0));
+    assert!(matches!(p.get_raw(&cat_key, l1).await, Err(DbError::Storage(_))));
     p.graceful_shutdown().await.unwrap();
 }
 
@@ -740,4 +742,271 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
         assert_eq!(p.get_raw(&k, lsn).await.unwrap(), Some(v));
     }
     p.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
+    use serde::Serialize;
+    use simpledb_common::now_unix_ms;
+    use simpledb_storage::manifest::{EpochWalRange, Manifest, SstMeta};
+    use simpledb_storage::pitr::{PitrTarget, restore_pitr};
+    use simpledb_storage::wal::WalSegment;
+
+    // 1. Manifest::decode must seamlessly decode V2 (without trailing last_flushed_unix_ms)
+    #[derive(Serialize)]
+    struct ManifestV2Compat {
+        manifest_id: u64,
+        writer_epoch: u64,
+        compactor_epoch: u64,
+        last_flushed_wal_seq: u64,
+        last_flushed_ts: u64,
+        l0_ssts: Vec<SstMeta>,
+        levels: Vec<Vec<SstMeta>>,
+        dropped_tenants: std::collections::BTreeMap<u64, u64>,
+        pinned_snapshots: std::collections::BTreeMap<String, u64>,
+        retired_objects: Vec<simpledb_storage::manifest::RetiredObject>,
+        lease_term: u64,
+        min_retained_gc_ts: u64,
+        prev_manifest_path: Option<String>,
+        epoch_wal_history: Vec<EpochWalRange>,
+    }
+    let v2 = ManifestV2Compat {
+        manifest_id: 7,
+        writer_epoch: 3,
+        compactor_epoch: 2,
+        last_flushed_wal_seq: 9,
+        last_flushed_ts: 42,
+        l0_ssts: vec![],
+        levels: vec![vec![]; 4],
+        dropped_tenants: std::collections::BTreeMap::new(),
+        pinned_snapshots: std::collections::BTreeMap::new(),
+        retired_objects: vec![],
+        lease_term: 5,
+        min_retained_gc_ts: 10,
+        prev_manifest_path: Some("manifest/e0000000003_m00000000000000000006.manifest".into()),
+        epoch_wal_history: vec![EpochWalRange { writer_epoch: 3, first_wal_seq: 1, last_wal_seq: 9 }],
+    };
+    let raw_v2 = bincode::serialize(&v2).unwrap();
+    let decoded = Manifest::decode(&raw_v2).unwrap();
+    assert_eq!(decoded.manifest_id, 7);
+    assert_eq!(decoded.writer_epoch, 3);
+    assert_eq!(decoded.last_flushed_ts, 42);
+    assert_eq!(decoded.last_flushed_unix_ms, 0);
+    assert_eq!(decoded.lease_term, 5);
+
+    // 2. Durability::Async commits wait for external-read durability barrier before returning,
+    //    and graceful_shutdown rejects subsequent writes.
+    let tmp_async = tempfile::tempdir().unwrap();
+    let cfg_async = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: tmp_async.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let p_async = PrimaryStorage::open(cfg_async.clone()).await.unwrap();
+    let sk = encode_row_key(1, 1, &[Datum::Int64(98)]);
+    let sv = Bytes::from_static(b"sync-elr-val");
+    let s_lsn = p_async
+        .commit_batch(1, vec![WriteOp::Put { key: sk.clone(), value: sv.clone() }], Durability::Sync)
+        .await
+        .unwrap();
+    let ak = encode_row_key(1, 1, &[Datum::Int64(99)]);
+    let av = Bytes::from_static(b"async-durable-val");
+    let a_lsn = p_async
+        .commit_batch(1, vec![WriteOp::Put { key: ak.clone(), value: av.clone() }], Durability::Async)
+        .await
+        .unwrap();
+    assert!(a_lsn > s_lsn);
+    assert!(p_async.durable_lsn() >= s_lsn, "Async commit return must satisfy prior Sync ELR durability barrier");
+    p_async.graceful_shutdown().await.unwrap();
+    let post_sd = p_async
+        .commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(100)]), value: Bytes::from_static(b"nope") }], Durability::Sync)
+        .await;
+    assert!(post_sd.is_err(), "writes after graceful_shutdown must be rejected");
+    drop(p_async);
+    let p_reopen = PrimaryStorage::open(cfg_async).await.unwrap();
+    assert_eq!(p_reopen.get_raw(&sk, p_reopen.visible_lsn()).await.unwrap(), Some(sv));
+    assert_eq!(p_reopen.get_raw(&ak, p_reopen.visible_lsn()).await.unwrap(), Some(av));
+    p_reopen.graceful_shutdown().await.unwrap();
+
+    // 3. PITR TimestampMs resolves accurately via manifest.last_flushed_unix_ms even after all WALs are GC'd,
+    //    and PITR rejects missing WAL objects & required_manifest_id violations.
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_cfg = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
+    let scfg = StorageConfig {
+        object_store: src_cfg.clone(),
+        group_commit_interval_ms: 1,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let p = PrimaryStorage::open(scfg).await.unwrap();
+    let k1 = encode_row_key(1, 1, &[Datum::Int64(1)]);
+    let v1 = Bytes::from_static(b"v1-before-gc");
+    let lsn1 = p.commit_batch(1, vec![WriteOp::Put { key: k1.clone(), value: v1.clone() }], Durability::Sync).await.unwrap();
+    p.flush_memtable().await.unwrap();
+    let ts_after_flush = now_unix_ms() + 10;
+    let store = simpledb_storage::ObjectStoreClient::new(&src_cfg).unwrap();
+    // Delete all flushed WAL files to simulate completed WAL GC
+    for wp in store.list_prefix("wal/").await.unwrap() {
+        let _ = store.delete(&wp).await;
+    }
+    p.graceful_shutdown().await.unwrap();
+    drop(p);
+
+    // Restore by TimestampMs when WALs were already GC'd -> must resolve via manifest.last_flushed_unix_ms!
+    let dst_dir = tempfile::tempdir().unwrap();
+    let dst_cfg = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let report = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::TimestampMs(ts_after_flush)).await.unwrap();
+    assert!(report.resolved_target_lsn >= lsn1);
+    let p_restored = PrimaryStorage::open(StorageConfig { object_store: dst_cfg, ..StorageConfig::default() }).await.unwrap();
+    assert_eq!(p_restored.get_raw(&k1, p_restored.visible_lsn()).await.unwrap(), Some(v1));
+    p_restored.graceful_shutdown().await.unwrap();
+
+    // 4. PITR required_manifest_id violation: craft a WAL with required_manifest_id > chosen_manifest.manifest_id
+    let dst_dir2 = tempfile::tempdir().unwrap();
+    let dst_cfg2 = ObjectStoreConfig::LocalFs { root: dst_dir2.path().to_string_lossy().into() };
+    let bad_wal = WalSegment {
+        wal_seq: 999,
+        writer_epoch: 1,
+        min_ts: lsn1 + 1,
+        max_ts: lsn1 + 1,
+        commit_unix_ms: ts_after_flush + 100,
+        is_fence_marker: false,
+        records: vec![],
+        dropped_tenants: vec![],
+        required_manifest_id: 99999,
+    };
+    store.put("wal/00000000000000000999.wal", bad_wal.encode().unwrap()).await.unwrap();
+    let err_req = restore_pitr(&src_cfg, &dst_cfg2, PitrTarget::Lsn(lsn1 + 1)).await;
+    assert!(err_req.is_err(), "PITR must reject WAL whose required_manifest_id exceeds chosen manifest");
+}
+
+#[tokio::test]
+async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
+    use std::sync::Arc;
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use simpledb_common::{DbResult, Epoch};
+    use simpledb_storage::compaction::run_gc;
+    use simpledb_storage::coord::{ManifestEntryRef, MetadataCommitBackend, WalEntryRef};
+    use simpledb_storage::manifest::{Manifest, ManifestCoordinator, epoch_manifest_path_unique};
+    use simpledb_storage::pitr::{PitrTarget, restore_pitr};
+    use simpledb_storage::store::{ConditionalPutError, ObjectStoreClient};
+    use simpledb_storage::wal::epoch_wal_path_unique;
+
+    struct MemEpochMetaBackend {
+        store: ObjectStoreClient,
+        epoch: Mutex<Epoch>,
+        head: Mutex<Option<(ManifestEntryRef, u64)>>,
+        manifest_log: Mutex<Vec<ManifestEntryRef>>,
+        wal_log: Mutex<Vec<WalEntryRef>>,
+        rev: Mutex<u64>,
+    }
+
+    #[async_trait]
+    impl MetadataCommitBackend for MemEpochMetaBackend {
+        fn uses_epoch_paths(&self) -> bool { true }
+        async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> {
+            let href = self.head.lock().as_ref().map(|(h, _)| h.clone());
+            match href {
+                None => Ok(None),
+                Some(h) => Ok(self.store.get(&h.object_path).await?.map(|b| Manifest::decode(&b)).transpose()?),
+            }
+        }
+        async fn open_and_fence_manifest(&self, lease_term: u64, _ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> {
+            let next_ep = { let mut ep = self.epoch.lock(); *ep += 1; *ep };
+            let m = Manifest { writer_epoch: next_ep, lease_term, ..Manifest::initial() };
+            let path = epoch_manifest_path_unique(next_ep, m.manifest_id);
+            self.store.put(&path, m.encode()?).await?;
+            let r = { let mut rev = self.rev.lock(); *rev += 1; *rev };
+            let href = ManifestEntryRef {
+                manifest_id: m.manifest_id, writer_epoch: m.writer_epoch, lease_term: m.lease_term,
+                object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None,
+            };
+            *self.head.lock() = Some((href.clone(), r));
+            self.manifest_log.lock().push(href);
+            Ok((m, r))
+        }
+        async fn commit_manifest(&self, next: &Manifest, expected_epoch: Epoch, _expected_rev: u64) -> Result<u64, ConditionalPutError> {
+            let path = epoch_manifest_path_unique(expected_epoch, next.manifest_id);
+            let enc = next.encode().map_err(ConditionalPutError::Other)?;
+            self.store.put(&path, enc).await.map_err(ConditionalPutError::Other)?;
+            let r = { let mut rev = self.rev.lock(); *rev += 1; *rev };
+            let href = ManifestEntryRef {
+                manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term,
+                object_path: path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: None,
+            };
+            *self.head.lock() = Some((href.clone(), r));
+            self.manifest_log.lock().push(href);
+            Ok(r)
+        }
+        async fn load_latest_manifest_after(&self, after_id: u64) -> DbResult<Option<Manifest>> {
+            let href = self.head.lock().as_ref().map(|(h, _)| h.clone());
+            match href {
+                Some(h) if h.manifest_id > after_id => Ok(self.store.get(&h.object_path).await?.map(|b| Manifest::decode(&b)).transpose()?),
+                _ => Ok(None),
+            }
+        }
+        async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> { Ok(self.manifest_log.lock().clone()) }
+        async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
+            let path = epoch_wal_path_unique(expected_epoch, seg_meta.wal_seq);
+            self.store.put(&path, encoded_bytes).await.map_err(ConditionalPutError::Other)?;
+            let mut s = seg_meta.clone();
+            s.object_path = path;
+            self.wal_log.lock().push(s);
+            Ok(())
+        }
+        async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
+            Ok(self.wal_log.lock().iter().filter(|w| w.wal_seq > after_seq).cloned().collect())
+        }
+        async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> {
+            Ok(self.wal_log.lock().iter().find(|w| w.wal_seq == seq).cloned())
+        }
+        async fn prune_wal_index_le(&self, max_wal_seq: u64, _expected_epoch: Epoch) -> DbResult<()> {
+            self.wal_log.lock().retain(|w| w.wal_seq > max_wal_seq);
+            Ok(())
+        }
+        async fn prune_manifest_index_le(&self, max_manifest_id: u64, _expected_epoch: Epoch) -> DbResult<()> {
+            self.manifest_log.lock().retain(|m| m.manifest_id > max_manifest_id);
+            Ok(())
+        }
+    }
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_cfg = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
+    let dst_cfg = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let store = ObjectStoreClient::new(&src_cfg).unwrap();
+    let backend = Arc::new(MemEpochMetaBackend {
+        store: store.clone(),
+        epoch: Mutex::new(0),
+        head: Mutex::new(None),
+        manifest_log: Mutex::new(Vec::new()),
+        wal_log: Mutex::new(Vec::new()),
+        rev: Mutex::new(0),
+    });
+    let coord = ManifestCoordinator::open_with_backend(backend.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), 1, None).await.unwrap();
+    let wref = WalEntryRef { wal_seq: 1, writer_epoch: 1, max_ts: 1, commit_unix_ms: 1000, object_path: String::new(), is_fence_marker: false, content_digest: None };
+    backend.commit_wal_segment(&wref, Bytes::from_static(b"canon-wal"), 1).await.unwrap();
+    let orphan_same_ep_wal = epoch_wal_path_unique(1, 1);
+    store.put(&orphan_same_ep_wal, Bytes::from_static(b"orphan-wal")).await.unwrap();
+
+    let orphan_same_ep_manifest = epoch_manifest_path_unique(1, 2);
+    let mut bad_m = coord.current().await;
+    bad_m.manifest_id = 2;
+    bad_m.last_flushed_ts = 9999; // Artificially high ts on an older uncommitted ULID
+    store.put(&orphan_same_ep_manifest, bad_m.encode().unwrap()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // Commit canonical manifest id=2 (newer ULID, real last_flushed_ts=0)
+    coord.update(|m| { m.last_flushed_ts = 0; }).await.unwrap();
+
+    // Offline PITR must tie-break same (writer_epoch, manifest_id) by newer ULID, NOT higher last_flushed_ts
+    let pitr_rep = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::Lsn(0)).await.unwrap();
+    assert_eq!(pitr_rep.resolved_target_lsn, 0);
+
+    // run_gc(grace=0) must delete both same-epoch non-canonical WAL and manifest blobs
+    let deleted = run_gc(&store, &coord, 0).await.unwrap();
+    assert!(deleted >= 2, "expected >=2 same-epoch orphans deleted, got {deleted}");
+    assert!(store.get(&orphan_same_ep_wal).await.unwrap().is_none(), "same-epoch orphan WAL must be GC'd");
+    assert!(store.get(&orphan_same_ep_manifest).await.unwrap().is_none(), "same-epoch orphan manifest must be GC'd");
 }

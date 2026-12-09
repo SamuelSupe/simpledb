@@ -1,4 +1,4 @@
-use std::future::Future; use std::pin::Pin; use std::sync::Arc; use std::sync::atomic::{AtomicU64, Ordering}; use std::time::Duration;
+use std::future::Future; use std::pin::Pin; use std::sync::Arc; use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}; use std::time::Duration;
 use bytes::Bytes; use futures::{Stream, StreamExt}; use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize}; use serde_json::{Value, json}; use simpledb_common::config::ClientTlsConfig;
 use simpledb_common::{ColumnMeta, Datum, Durability, IsolationLevel, Lsn, NodeRole, ReadPreference}; use thiserror::Error; use uuid::Uuid;
@@ -30,11 +30,34 @@ impl Statement { pub fn new(sql: impl Into<String>, params: Vec<Datum>) -> Self 
 struct WireDatum<'a>(&'a Datum);
 impl Serialize for WireDatum<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
         match self.0 {
             Datum::Bytes(b) => {
-                use serde::ser::SerializeMap;
                 let mut m = s.serialize_map(Some(1))?;
                 m.serialize_entry("$smdb_hex", &hex::encode(b))?;
+                m.end()
+            }
+            Datum::Decimal(d) => {
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("$smdb_decimal", &d.to_string())?;
+                m.end()
+            }
+            Datum::Float64(f) => {
+                if !f.is_finite() {
+                    return Err(serde::ser::Error::custom("non-finite float (NaN/Infinity) is not a valid SQL/JSON parameter"));
+                }
+                s.serialize_f64(*f)
+            }
+            Datum::Date(_) => {
+                let ds = self.0.to_string_lossy().ok_or_else(|| serde::ser::Error::custom("DATE parameter out of range"))?;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("$smdb_date", &ds)?;
+                m.end()
+            }
+            Datum::Timestamp(_) => {
+                let ts = self.0.to_string_lossy().ok_or_else(|| serde::ser::Error::custom("TIMESTAMP parameter out of range"))?;
+                let mut m = s.serialize_map(Some(1))?;
+                m.serialize_entry("$smdb_timestamp", &ts)?;
                 m.end()
             }
             other => other.serialize(s),
@@ -44,6 +67,10 @@ impl Serialize for WireDatum<'_> {
 fn wire_params(params: &[Datum]) -> Vec<WireDatum<'_>> { params.iter().map(WireDatum).collect() }
 #[derive(Serialize)] struct WireStatement<'a> { sql: &'a str, params: Vec<WireDatum<'a>> }
 fn wire_stmts(stmts: &[Statement]) -> Vec<WireStatement<'_>> { stmts.iter().map(|s| WireStatement { sql: &s.sql, params: wire_params(&s.params) }).collect() }
+#[derive(Serialize)] struct WireQueryReq<'a> { sql: &'a str, params: Vec<WireDatum<'a>> }
+#[derive(Serialize)] struct WireTxQueryReq<'a> { sql: &'a str, params: Vec<WireDatum<'a>>, tx_id: &'a str }
+#[derive(Serialize)] struct WireQueryBatchReq<'a> { queries: Vec<WireStatement<'a>> }
+#[derive(Serialize)] struct WireTxBatchReq<'a> { isolation: Option<IsolationLevel>, durability: Option<Durability>, statements: Vec<WireStatement<'a>> }
 #[derive(Debug, Clone, Deserialize)] pub struct QueryResult {
     pub columns: Vec<ColumnMeta>, pub rows: Vec<Vec<Datum>>, pub rows_affected: u64, pub last_insert_id: Option<u64>,
     pub lsn: Lsn, pub node_role: NodeRole, pub execution_ms: f64, #[serde(default)] pub new_database: Option<String>, }
@@ -104,6 +131,8 @@ fn strip_leading_sql_noise(mut s: &str) -> &str {
             s = &rest[digits..];
         } else if let Some(rest) = s.strip_prefix("/*") {
             s = rest.find("*/").map_or("", |n| &rest[n + 2..]);
+        } else if let Some(rest) = s.strip_prefix("*/") {
+            s = rest;
         } else if let Some(rest) = s.strip_prefix('(') {
             s = rest;
         } else {
@@ -126,6 +155,7 @@ fn collapse_ws_upper(s: &str) -> String {
 }
 pub fn looks_like_write(sql: &str) -> bool {
     let trimmed = strip_leading_sql_noise(sql);
+    if trimmed.is_empty() { return false; }
     let first = trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("").to_ascii_uppercase();
     if matches!(first.as_str(), "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") {
         let u = collapse_ws_upper(trimmed);
@@ -135,7 +165,7 @@ pub fn looks_like_write(sql: &str) -> bool {
         let u = collapse_ws_upper(trimmed);
         return ["INSERT", "UPDATE", "DELETE", "REPLACE", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| u.contains(k));
     }
-    !first.is_empty()
+    true
 }
 fn set_hdr(h: &mut HeaderMap, name: &'static str, val: &str) {
     if let Ok(v) = HeaderValue::from_str(val) { h.insert(HeaderName::from_static(name), v); } }
@@ -182,21 +212,23 @@ impl SimpleDbClient { pub fn builder(base_url: impl Into<String>) -> SimpleDbCli
         if let Some(l) = opts.min_lsn.or_else(|| { let l = self.last_lsn(); (l > 0).then_some(l) }) { set_hdr(&mut h, "x-db-min-lsn", &l.to_string()); }
         if let Some(a) = opts.as_of_lsn { set_hdr(&mut h, "x-db-as-of-lsn", &a.to_string()); }
         if let Some(ik) = opts.idempotency_key.or_else(|| looks_like_write(sql).then(|| Uuid::new_v4().to_string())) { set_hdr(&mut h, "idempotency-key", &ik); }
-        let res: QueryResult = self.post_json("/v1/query", h, &json!({ "sql": sql, "params": wire_params(&params) }), true).await?;
+        let res: QueryResult = self.post_json("/v1/query", h, &WireQueryReq { sql, params: wire_params(&params) }, true).await?;
         self.observe_lsn(res.lsn); Ok(res) } pub async fn query_batch(&self, queries: Vec<Statement>) -> SdkResult<QueryBatchResult> {
         let mut h = self.base_headers(None, None, None);
         if self.last_lsn() > 0 { set_hdr(&mut h, "x-db-min-lsn", &self.last_lsn().to_string()); }
-        let res: QueryBatchResult = self.post_json("/v1/query/batch", h, &json!({ "queries": wire_stmts(&queries) }), !queries.iter().any(|q| looks_like_write(&q.sql))).await?;
+        let res: QueryBatchResult = self.post_json("/v1/query/batch", h, &WireQueryBatchReq { queries: wire_stmts(&queries) }, !queries.iter().any(|q| looks_like_write(&q.sql))).await?;
         self.observe_lsn(res.lsn); Ok(res) }
     pub async fn tx_batch(&self, statements: Vec<Statement>, opts: TxOptions) -> SdkResult<BatchTxResult> {
         let mut h = self.base_headers(None, opts.durability, Some(ReadPreference::Primary));
+        if self.last_lsn() > 0 { set_hdr(&mut h, "x-db-min-lsn", &self.last_lsn().to_string()); }
         set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string());
-        let res: BatchTxResult = self.post_json("/v1/tx/batch", h, &json!({ "isolation": opts.isolation, "durability": opts.durability, "statements": wire_stmts(&statements) }), true).await?;
+        let res: BatchTxResult = self.post_json("/v1/tx/batch", h, &WireTxBatchReq { isolation: opts.isolation, durability: opts.durability, statements: wire_stmts(&statements) }, true).await?;
         self.observe_lsn(res.commit_lsn); Ok(res) }
     pub async fn query_stream(&self, sql: &str, params: Vec<Datum>) -> SdkResult<QueryStream> {
         let mut h = self.base_headers(None, None, None);
         if self.last_lsn() > 0 { set_hdr(&mut h, "x-db-min-lsn", &self.last_lsn().to_string()); }
-        let resp = self.inner.stream_http.post(format!("{}/v1/query/stream", self.inner.base_url)).headers(h).json(&json!({ "sql": sql, "params": wire_params(&params) })).send().await?;
+        let raw = serde_json::to_vec(&WireQueryReq { sql, params: wire_params(&params) }).map_err(|e| SdkError::Protocol(format!("encode /v1/query/stream: {e}")))?;
+        let resp = self.inner.stream_http.post(format!("{}/v1/query/stream", self.inner.base_url)).headers(h).header(CONTENT_TYPE, "application/json").body(raw).send().await?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) { return Err(parse_server_error(status, &resp.bytes().await?)); }
         let (mut bs, mut buf) = (resp.bytes_stream(), NdjsonBuf::default()); let header: StreamHeader = loop {
@@ -210,41 +242,102 @@ impl SimpleDbClient { pub fn builder(base_url: impl Into<String>) -> SimpleDbCli
                 return Some((parsed, (bs, buf, eof)));
             }
             if eof { return None; } match bs.next().await { Some(Ok(chunk)) => buf.push(&chunk),
-            Some(Err(e)) => return Some((Err(SdkError::Transport(e)), (bs, buf, true))), None => eof = true, } } });
+            Some(Err(e)) => return Some((Err(SdkError::Transport(e)), (bs, buf, true))), None => eof = true, } } }).fuse();
         Ok(QueryStream { header, rows: Box::pin(rows) }) } pub async fn begin_tx(&self, opts: TxOptions) -> SdkResult<TransactionHandle> {
         let mut h = self.base_headers(None, opts.durability, Some(ReadPreference::Primary));
         if self.last_lsn() > 0 { set_hdr(&mut h, "x-db-min-lsn", &self.last_lsn().to_string()); }
         let resp: BeginTxResp = self.post_json("/v1/tx/begin", h, &json!({ "isolation": opts.isolation, "read_only": opts.read_only }), true).await?;
         self.observe_lsn(resp.read_lsn);
-        Ok(TransactionHandle { client: self.clone(), tx_id: resp.tx_id, read_lsn: resp.read_lsn, expires_in_secs: resp.expires_in_secs, durability: opts.durability, finished: false })
+        Ok(TransactionHandle {
+            client: self.clone(),
+            tx_id: resp.tx_id,
+            read_lsn: resp.read_lsn,
+            expires_in_secs: resp.expires_in_secs,
+            durability: opts.durability,
+            finished: Arc::new(AtomicBool::new(false)),
+            managed_by_helper: false,
+        })
         } pub async fn transaction<T, F, Fut>(&self, opts: TxOptions, mut f: F) -> SdkResult<T>
     where F: FnMut(TransactionHandle) -> Fut, Fut: Future<Output = SdkResult<(TransactionHandle, T)>> {
+        struct TxHelperGuard {
+            client: SimpleDbClient,
+            tx_id: String,
+            headers: HeaderMap,
+            finished: Arc<AtomicBool>,
+        }
+        impl Drop for TxHelperGuard {
+            fn drop(&mut self) {
+                if self.finished.swap(true, Ordering::SeqCst) { return; }
+                let (client, tx_id, h) = (self.client.clone(), self.tx_id.clone(), self.headers.clone());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = client.inner.http.post(format!("{}/v1/tx/rollback", client.inner.base_url))
+                            .headers(h).json(&json!({ "tx_id": tx_id })).send().await;
+                    });
+                }
+            }
+        }
         let max_attempts = self.inner.retry.max_retries + 1; for attempt in 0..max_attempts {
-            let tx = self.begin_tx(opts.clone()).await?;
+            let mut tx = self.begin_tx(opts.clone()).await?;
+            tx.managed_by_helper = true;
             let (tx_id_c, tx_h) = (tx.tx_id.clone(), tx.tx_headers());
+            let guard = TxHelperGuard {
+                client: self.clone(),
+                tx_id: tx_id_c.clone(),
+                headers: tx_h.clone(),
+                finished: tx.finished.clone(),
+            };
             match f(tx).await {
                 Ok((tx, val)) => match tx.commit().await {
                     Ok(_) => return Ok(val),
                     Err(e) if attempt + 1 < max_attempts && e.is_safe_to_retry_after_commit() => {
-                        let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                        if !guard.finished.swap(true, Ordering::SeqCst) {
+                            let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                        }
                         tokio::time::sleep(self.inner.retry.delay_for(attempt, None)).await;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        if matches!(e, SdkError::Transport(_) | SdkError::Server { http_status: 404 | 502 | 503 | 504, .. }) {
+                            guard.finished.store(true, Ordering::SeqCst);
+                        } else if !guard.finished.swap(true, Ordering::SeqCst) {
+                            let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                        }
+                        return Err(e);
+                    }
                 },
                 Err(e) if attempt + 1 < max_attempts && e.is_retryable() => {
                     // Explicitly await rollback before retrying so row locks held by the failed attempt are released immediately.
-                    let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                    if !guard.finished.swap(true, Ordering::SeqCst) {
+                        let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                    }
                     tokio::time::sleep(self.inner.retry.delay_for(attempt, None)).await;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if !guard.finished.swap(true, Ordering::SeqCst) {
+                        let _ = self.post_json::<Value>("/v1/tx/rollback", tx_h, &json!({ "tx_id": tx_id_c }), false).await;
+                    }
+                    return Err(e);
+                }
             } } Err(SdkError::Protocol("transaction retries exhausted".into())) }
     pub async fn health(&self) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::GET, "/v1/health", HeaderMap::new(), None, true).await }
     pub async fn admin_create_tenant(&self, slug: &str, quota: Option<Value>) -> SdkResult<Value> { let mut body = json!({ "slug": slug });
         if let Some(q) = quota { body["quota"] = q; } self.post_json("/v1/admin/tenants", self.admin_headers(), &body, false).await }
-    pub async fn admin_get_tenant(&self, slug: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::GET, &format!("/v1/admin/tenants/{slug}"), self.admin_headers(), None, true).await }
-    pub async fn admin_diagnostics(&self, kind: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::GET, &format!("/v1/admin/diagnostics/{kind}"), self.admin_headers(), None, true).await }
-    pub async fn admin_kill_txn(&self, tx_id: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::POST, &format!("/v1/admin/diagnostics/txns/{tx_id}/kill"), self.admin_headers(), None, false).await }
+    pub async fn admin_get_tenant(&self, slug: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::GET, &format!("/v1/admin/tenants/{}", encode_path_segment(slug)), self.admin_headers(), None, true).await }
+    pub async fn admin_diagnostics(&self, kind: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::GET, &format!("/v1/admin/diagnostics/{}", encode_path_segment(kind)), self.admin_headers(), None, true).await }
+    pub async fn admin_kill_txn(&self, tx_id: &str) -> SdkResult<Value> { self.send_json_with_retry(reqwest::Method::POST, &format!("/v1/admin/diagnostics/txns/{}/kill", encode_path_segment(tx_id)), self.admin_headers(), None, false).await }
     }
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
 /// Amortized O(1) cursor-based NDJSON line framer (eliminates O(N^2) Vec::drain per row).
 #[derive(Default)]
 pub struct NdjsonBuf { data: Vec<u8>, pos: usize }
@@ -280,23 +373,23 @@ impl NdjsonBuf {
         }
     }
 }
-pub struct TransactionHandle { client: SimpleDbClient, tx_id: String, read_lsn: Lsn, expires_in_secs: u64, durability: Option<Durability>, finished: bool }
+pub struct TransactionHandle { client: SimpleDbClient, tx_id: String, read_lsn: Lsn, expires_in_secs: u64, durability: Option<Durability>, finished: Arc<AtomicBool>, managed_by_helper: bool }
 impl TransactionHandle { pub fn tx_id(&self) -> &str { &self.tx_id } pub fn read_lsn(&self) -> Lsn { self.read_lsn }
     pub fn expires_in_secs(&self) -> u64 { self.expires_in_secs } fn tx_headers(&self) -> HeaderMap {
         let mut h = self.client.base_headers(None, self.durability, Some(ReadPreference::Primary));
         set_hdr(&mut h, "x-tx-id", &self.tx_id); h }
     pub async fn query(&mut self, sql: &str, params: Vec<Datum>) -> SdkResult<QueryResult> {
-        self.client.post_json("/v1/query", self.tx_headers(), &json!({ "sql": sql, "params": wire_params(&params), "tx_id": self.tx_id }), false).await }
-    pub async fn commit(mut self) -> SdkResult<Lsn> { let mut h = self.tx_headers();
+        self.client.post_json("/v1/query", self.tx_headers(), &WireTxQueryReq { sql, params: wire_params(&params), tx_id: &self.tx_id }, false).await }
+    pub async fn commit(self) -> SdkResult<Lsn> { let mut h = self.tx_headers();
         set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string());
         let (body, max_attempts, mut prior_ambiguous_err) = (json!({ "tx_id": self.tx_id, "durability": self.durability }), self.client.inner.retry.max_retries.saturating_add(1), None);
         for attempt in 0..max_attempts { match self.client.post_json::<CommitTxResp>("/v1/tx/commit", h.clone(), &body, false).await {
-            Ok(resp) => { self.finished = true; self.client.observe_lsn(resp.commit_lsn); return Ok(resp.commit_lsn); }
+            Ok(resp) => { self.finished.store(true, Ordering::SeqCst); self.client.observe_lsn(resp.commit_lsn); return Ok(resp.commit_lsn); }
             Err(err @ SdkError::Server { http_status: 429, .. }) => {
                 if attempt + 1 < max_attempts {
                     tokio::time::sleep(self.client.inner.retry.delay_for(attempt, None)).await;
                 } else if let Some(prior) = prior_ambiguous_err {
-                    self.finished = true;
+                    self.finished.store(true, Ordering::SeqCst);
                     return Err(prior);
                 } else {
                     return Err(err);
@@ -307,7 +400,7 @@ impl TransactionHandle { pub fn tx_id(&self) -> &str { &self.tx_id } pub fn read
                 if attempt + 1 < max_attempts {
                     tokio::time::sleep(self.client.inner.retry.delay_for(attempt, None)).await;
                 } else {
-                    self.finished = true;
+                    self.finished.store(true, Ordering::SeqCst);
                     return Err(prior_ambiguous_err.unwrap());
                 }
             }
@@ -316,19 +409,19 @@ impl TransactionHandle { pub fn tx_id(&self) -> &str { &self.tx_id } pub fn read
                 if attempt + 1 < max_attempts {
                     tokio::time::sleep(self.client.inner.retry.delay_for(attempt, None)).await;
                 } else {
-                    self.finished = true;
+                    self.finished.store(true, Ordering::SeqCst);
                     return Err(prior_ambiguous_err.unwrap());
                 }
             }
-            Err(_) if prior_ambiguous_err.is_some() => { self.finished = true; return Err(prior_ambiguous_err.unwrap()); }
-            Err(err @ SdkError::Server { http_status: 404, .. }) => { self.finished = true; return Err(err); }
+            Err(_) if prior_ambiguous_err.is_some() => { self.finished.store(true, Ordering::SeqCst); return Err(prior_ambiguous_err.unwrap()); }
+            Err(err @ SdkError::Server { http_status: 404, .. }) => { self.finished.store(true, Ordering::SeqCst); return Err(err); }
             Err(err) => return Err(err), } }
-        self.finished = true;
+        self.finished.store(true, Ordering::SeqCst);
         Err(prior_ambiguous_err.unwrap_or_else(|| SdkError::Protocol("commit retries exhausted".into()))) }
-    pub async fn rollback(mut self) -> SdkResult<()> { self.finished = true;
+    pub async fn rollback(self) -> SdkResult<()> { self.finished.store(true, Ordering::SeqCst);
         let _: Value = self.client.post_json("/v1/tx/rollback", self.tx_headers(), &json!({ "tx_id": self.tx_id }), false).await?; Ok(()) }
     }
-impl Drop for TransactionHandle { fn drop(&mut self) { if self.finished { return; }
+impl Drop for TransactionHandle { fn drop(&mut self) { if self.managed_by_helper || self.finished.swap(true, Ordering::SeqCst) { return; }
         let (client, tx_id, h) = (self.client.clone(), self.tx_id.clone(), self.tx_headers());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { let _ = client.inner.http.post(format!("{}/v1/tx/rollback", client.inner.base_url)).headers(h).json(&json!({ "tx_id": tx_id })).send().await; });

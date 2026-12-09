@@ -1,9 +1,14 @@
 """PEP 249 (DB-API 2.0) compliant synchronous driver for SimpleDB over HTTP/2 & mTLS."""
 from __future__ import annotations
 
+import http.client
+import socket
+import urllib.error
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
-from .client import SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _strip_leading_sql_noise
+from .client import SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _looks_like_write, _strip_leading_sql_noise
+
+_TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError)
 
 apilevel = "2.0"
 threadsafety = 1
@@ -53,14 +58,25 @@ class NotSupportedError(DatabaseError):
 def _map_error(err: SimpleDbError) -> DatabaseError:
     state = (err.sql_state or "").upper()
     if state.startswith("23"):
-        return IntegrityError(str(err))
-    if state.startswith("42"):
-        return ProgrammingError(str(err))
-    if state.startswith("22"):
-        return DataError(str(err))
-    if state.startswith("0A"):
-        return NotSupportedError(str(err))
-    return OperationalError(str(err))
+        exc: DatabaseError = IntegrityError(str(err))
+    elif state.startswith("42"):
+        exc = ProgrammingError(str(err))
+    elif state.startswith("22"):
+        exc = DataError(str(err))
+    elif state.startswith("0A"):
+        exc = NotSupportedError(str(err))
+    else:
+        exc = OperationalError(str(err))
+    exc.errno = err.code  # type: ignore[attr-defined]
+    exc.sqlstate = err.sql_state  # type: ignore[attr-defined]
+    return exc
+
+
+def _map_transport_error(err: Exception) -> OperationalError:
+    exc = OperationalError(str(err))
+    exc.errno = 2013  # type: ignore[attr-defined]
+    exc.sqlstate = "08S01"  # type: ignore[attr-defined]
+    return exc
 
 
 def convert_format_placeholders(sql: str, unescape_quoted_percent: bool = False) -> str:
@@ -94,7 +110,7 @@ def convert_format_placeholders(sql: str, unescape_quoted_percent: bool = False)
                 in_quote = None
             i += 1
             continue
-        if ch == "#" or (ch == "-" and i + 1 < n and sql[i + 1] == "-"):
+        if ch == "#" or (ch == "-" and i + 1 < n and sql[i + 1] == "-" and (i + 2 == n or ord(sql[i + 2]) <= 32)):
             end = sql.find("\n", i + (1 if ch == "#" else 2))
             if end == -1:
                 out.append(sql[i:])
@@ -103,6 +119,13 @@ def convert_format_placeholders(sql: str, unescape_quoted_percent: bool = False)
             i = end + 1
             continue
         if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                j = i + 3
+                while j < n and j < i + 9 and sql[j].isdigit():
+                    j += 1
+                out.append(sql[i:j])
+                i = j
+                continue
             end = sql.find("*/", i + 2)
             if end == -1:
                 out.append(sql[i:])
@@ -147,12 +170,14 @@ class Cursor:
 
     def execute(self, operation: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
         self._ensure_open()
-        sql = convert_format_placeholders(operation, unescape_quoted_percent=(parameters is not None))
+        sql = convert_format_placeholders(operation, unescape_quoted_percent=True) if parameters is not None else operation
         params = list(parameters) if parameters is not None else []
         try:
             res = self._conn._execute_raw(sql, params)
         except SimpleDbError as e:
             raise _map_error(e) from e
+        except _TRANSPORT_ERRORS as e:
+            raise _map_transport_error(e) from e
 
         if res.columns:
             self.description = [
@@ -179,11 +204,21 @@ class Cursor:
         total = 0
         try:
             if self._conn._tx is None and self._conn.autocommit:
-                stmts = [Statement(sql, p) for p in param_lists]
-                out = self._conn._client.tx_batch(stmts)
-                total = sum(int(r.rows_affected) for r in out.results)
-                if out.results:
-                    self.lastrowid = out.results[-1].last_insert_id
+                is_write = _looks_like_write(sql)
+                if self._conn.read_only and is_write:
+                    raise OperationalError("connection is read-only")
+                batch_limit = 1000
+                for start in range(0, len(param_lists), batch_limit):
+                    chunk = [Statement(sql, p) for p in param_lists[start : start + batch_limit]]
+                    if is_write:
+                        out = self._conn._client.tx_batch(chunk)
+                        results = out.results
+                    else:
+                        out = self._conn._client.query_batch(chunk)
+                        results = out.results
+                    total += sum(int(r.rows_affected) for r in results)
+                    if results:
+                        self.lastrowid = results[-1].last_insert_id
             else:
                 for p in param_lists:
                     res = self._conn._execute_raw(sql, p)
@@ -191,6 +226,8 @@ class Cursor:
                     self.lastrowid = res.last_insert_id
         except SimpleDbError as e:
             raise _map_error(e) from e
+        except _TRANSPORT_ERRORS as e:
+            raise _map_transport_error(e) from e
         self.description = None
         self._rows = []
         self._pos = 0
@@ -268,26 +305,55 @@ class Connection:
             tls_client_cert=client_cert,
             tls_client_key=client_key,
         )
-        self.autocommit = autocommit
+        self._autocommit = autocommit
         self.read_only = read_only
         self._tx: Optional[SimpleDbTransaction] = None
         self._closed = False
 
+    @property
+    def autocommit(self) -> bool:
+        return self._autocommit
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        flag = bool(value)
+        if flag and self._tx is not None and not self._closed:
+            self.commit()
+        self._autocommit = flag
+
     def _execute_raw(self, sql: str, params: List[Any]) -> Any:
+        if self.read_only and _looks_like_write(sql):
+            raise OperationalError("connection is read-only")
         stripped = _strip_leading_sql_noise(sql)
         first = stripped.split(None, 1)[0].upper() if stripped else ""
-        if self.autocommit or first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
+        if self._autocommit or first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
             if self._tx is not None and first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
                 self.commit()
             return self._client.query(sql, params)
         if self._tx is None:
             self._tx = self._client.begin_tx(read_only=self.read_only)
-        return self._tx.query(sql, params)
+        try:
+            return self._tx.query(sql, params)
+        except SimpleDbError as err:
+            if err.http_status == 404 and (err.code == 1305 or err.sql_state == "25000") and self._tx is not None:
+                self._tx._finished = True
+                self._tx = None
+            raise
 
     def cursor(self) -> Cursor:
         if self._closed:
             raise InterfaceError("connection is closed")
         return Cursor(self)
+
+    def ping(self, reconnect: bool = False) -> None:
+        if self._closed:
+            raise InterfaceError("connection is closed")
+        try:
+            self._client.health()
+        except SimpleDbError as e:
+            raise _map_error(e) from e
+        except _TRANSPORT_ERRORS as e:
+            raise _map_transport_error(e) from e
 
     def commit(self) -> None:
         if self._closed:
@@ -304,6 +370,13 @@ class Connection:
                     except Exception:
                         pass
                 raise _map_error(e) from e
+            except _TRANSPORT_ERRORS as e:
+                if not getattr(tx, "_finished", True):
+                    try:
+                        tx.rollback()
+                    except Exception:
+                        pass
+                raise _map_transport_error(e) from e
 
     def rollback(self) -> None:
         if self._closed:
@@ -314,7 +387,11 @@ class Connection:
             try:
                 tx.rollback()
             except SimpleDbError as e:
+                if e.http_status == 404:
+                    return
                 raise _map_error(e) from e
+            except _TRANSPORT_ERRORS as e:
+                raise _map_transport_error(e) from e
 
     def close(self) -> None:
         if not self._closed:

@@ -31,7 +31,7 @@ async fn load_live_stats(ctx: &ExecCtx<'_>, db_id: u32, tbl_id: u32) -> Option<s
 }
 
 async fn load_visible_tables(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, vis_dbs: &[String]) -> DbResult<Vec<(String, TableSchema)>> {
-    let (tid, as_of, mut out) = (ctx.tenant.tenant_id, ctx.catalog_as_of(), Vec::new());
+    let (tid, as_of, mut out) = (ctx.tenant.tenant_id, ctx.catalog_lsn(tx), Vec::new());
     for db in vis_dbs {
         for t in ctx.catalog.list_tables_at(tid, db, tx, as_of).await? {
             if ctx.tenant.can_see_table(db, &t.name) { out.push((db.clone(), t)); }
@@ -70,7 +70,7 @@ pub async fn load_information_schema_table(
     table_name: &str,
     alias: Option<&str>,
 ) -> DbResult<(Vec<Row>, RowScope, Vec<DataType>)> {
-    let (tid, as_of) = (ctx.tenant.tenant_id, ctx.catalog_as_of());
+    let (tid, as_of) = (ctx.tenant.tenant_id, ctx.catalog_lsn(tx));
     let vis_dbs: Vec<String> = ctx.catalog.list_databases_at(tid, tx, as_of).await?.into_iter()
         .filter(|d| ctx.tenant.can_see_database(&d.name)).map(|d| d.name).collect();
 
@@ -192,7 +192,7 @@ pub async fn load_information_schema_table(
 pub async fn execute_show_indexes(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, table: &str, db_opt: Option<&str>, lsn: Lsn) -> DbResult<ExecutionOutput> {
     let db = db_opt.unwrap_or(ctx.database);
     ctx.tenant.check_privilege(db, Some(table), simpledb_common::Privilege::Select)?;
-    let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, db, table, tx, ctx.catalog_as_of()).await?.ok_or_else(|| DbError::TableNotFound(table.into()))?;
+    let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, db, table, tx, ctx.catalog_lsn(tx)).await?.ok_or_else(|| DbError::TableNotFound(table.into()))?;
     let stats = load_live_stats(ctx, s.db_id, s.table_id).await;
     let mut rows = Vec::new();
     push_table_index_rows(&s, stats.as_deref(), |non_u, iname, seq, col, card, itype, expr_s| {
@@ -205,7 +205,7 @@ pub async fn execute_show_table_status(ctx: &ExecCtx<'_>, tx: Option<&Transactio
     let db = db_opt.unwrap_or(ctx.database);
     if !ctx.tenant.can_see_database(db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
     let mut rows = Vec::new();
-    for t in ctx.catalog.list_tables_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_as_of()).await? {
+    for t in ctx.catalog.list_tables_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_lsn(tx)).await? {
         if !ctx.tenant.can_see_table(db, &t.name) || !match_show_like(&t.name, like) { continue; }
         let rc = load_live_stats(ctx, t.db_id, t.table_id).await.map_or(0i64, |s| s.row_count as i64);
         rows.push(vec![dstr(t.name), dstr("SimpleDB-LSM"), Datum::Int64(rc), Datum::Int64(rc.saturating_mul(128)), dstr("utf8mb4_bin")]);
@@ -217,7 +217,7 @@ pub async fn execute_show_triggers(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, 
     let db = db_opt.unwrap_or(ctx.database);
     if !ctx.tenant.can_see_database(db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
     let mut rows = Vec::new();
-    for tr in ctx.catalog.list_triggers_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_as_of()).await? {
+    for tr in ctx.catalog.list_triggers_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_lsn(tx)).await? {
         if !ctx.tenant.can_see_table(db, &tr.table_name) || !match_show_like(&tr.table_name, like) { continue; }
         rows.push(vec![dstr(tr.name), dstr(format!("{:?}", tr.event).to_ascii_uppercase()), dstr(tr.table_name), dstr(tr.body_sql), dstr(format!("{:?}", tr.timing).to_ascii_uppercase())]);
     }
@@ -231,7 +231,7 @@ fn kv_show_out(pairs: impl IntoIterator<Item = (&'static str, String)>, like: Op
 
 pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
     kv_show_out([
-        ("version", "8.0.36-SimpleDB-1.5.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
+        ("version", "8.0.36-SimpleDB-1.6.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
         ("character_set_server", "utf8mb4".into()), ("character_set_client", "utf8mb4".into()), ("character_set_connection", "utf8mb4".into()), ("character_set_results", "utf8mb4".into()),
         ("collation_server", "utf8mb4_bin".into()), ("collation_connection", "utf8mb4_bin".into()), ("transaction_isolation", "REPEATABLE-READ".into()), ("autocommit", "ON".into()),
         ("sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()), ("max_execution_time", ctx.tenant.quota.max_query_timeout_ms.to_string()),

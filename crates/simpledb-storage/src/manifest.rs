@@ -21,19 +21,28 @@ pub fn parse_any_manifest_path(path: &str) -> Option<(Option<Epoch>, u64)> {
     manifest_id: u64, writer_epoch: Epoch, compactor_epoch: Epoch, last_flushed_wal_seq: u64, last_flushed_ts: Lsn,
     l0_ssts: Vec<SstMeta>, levels: Vec<Vec<SstMeta>>, dropped_tenants: BTreeMap<TenantId, Lsn>,
     pinned_snapshots: BTreeMap<String, Lsn>, retired_objects: Vec<RetiredObject>, lease_term: u64, min_retained_gc_ts: Lsn, }
+#[derive(Deserialize)] struct ManifestV2 {
+    manifest_id: u64, writer_epoch: Epoch, compactor_epoch: Epoch, last_flushed_wal_seq: u64, last_flushed_ts: Lsn,
+    l0_ssts: Vec<SstMeta>, levels: Vec<Vec<SstMeta>>, dropped_tenants: BTreeMap<TenantId, Lsn>,
+    pinned_snapshots: BTreeMap<String, Lsn>, retired_objects: Vec<RetiredObject>, lease_term: u64, min_retained_gc_ts: Lsn,
+    prev_manifest_path: Option<String>, epoch_wal_history: Vec<EpochWalRange>, }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct Manifest {
     pub manifest_id: u64, pub writer_epoch: Epoch, pub compactor_epoch: Epoch, pub last_flushed_wal_seq: u64, pub last_flushed_ts: Lsn,
     pub l0_ssts: Vec<SstMeta>, pub levels: Vec<Vec<SstMeta>>, pub dropped_tenants: BTreeMap<TenantId, Lsn>, pub pinned_snapshots: BTreeMap<String, Lsn>,
     pub retired_objects: Vec<RetiredObject>, pub lease_term: u64, pub min_retained_gc_ts: Lsn,
-    #[serde(default)] pub prev_manifest_path: Option<String>, #[serde(default)] pub epoch_wal_history: Vec<EpochWalRange>, } impl Manifest {
+    #[serde(default)] pub prev_manifest_path: Option<String>, #[serde(default)] pub epoch_wal_history: Vec<EpochWalRange>,
+    #[serde(default)] pub last_flushed_unix_ms: u64, } impl Manifest {
     pub fn initial() -> Self {
-        Self { manifest_id: 1, writer_epoch: 1, compactor_epoch: 1, last_flushed_wal_seq: 0, last_flushed_ts: 0, l0_ssts: Vec::new(), levels: vec![Vec::new(); 4], dropped_tenants: BTreeMap::new(), pinned_snapshots: BTreeMap::new(), retired_objects: Vec::new(), lease_term: 0, min_retained_gc_ts: 0, prev_manifest_path: None, epoch_wal_history: Vec::new() }
+        Self { manifest_id: 1, writer_epoch: 1, compactor_epoch: 1, last_flushed_wal_seq: 0, last_flushed_ts: 0, l0_ssts: Vec::new(), levels: vec![Vec::new(); 4], dropped_tenants: BTreeMap::new(), pinned_snapshots: BTreeMap::new(), retired_objects: Vec::new(), lease_term: 0, min_retained_gc_ts: 0, prev_manifest_path: None, epoch_wal_history: Vec::new(), last_flushed_unix_ms: 0 }
         } pub fn empty_replica() -> Self { Self { manifest_id: 0, writer_epoch: 0, ..Self::initial() } }
     pub fn min_pinned_lsn(&self) -> Option<Lsn> { self.pinned_snapshots.values().copied().min() }
     pub fn encode(&self) -> DbResult<Bytes> { bincode::serialize(self).map(Bytes::from).map_err(|e| DbError::Internal(format!("encode manifest: {e}"))) }
     pub fn decode(raw: &[u8]) -> DbResult<Self> { if let Ok(m) = bincode::deserialize::<Self>(raw) { return Ok(m); }
+        if let Ok(v2) = bincode::deserialize::<ManifestV2>(raw) {
+            return Ok(Self { manifest_id: v2.manifest_id, writer_epoch: v2.writer_epoch, compactor_epoch: v2.compactor_epoch, last_flushed_wal_seq: v2.last_flushed_wal_seq, last_flushed_ts: v2.last_flushed_ts, l0_ssts: v2.l0_ssts, levels: v2.levels, dropped_tenants: v2.dropped_tenants, pinned_snapshots: v2.pinned_snapshots, retired_objects: v2.retired_objects, lease_term: v2.lease_term, min_retained_gc_ts: v2.min_retained_gc_ts, prev_manifest_path: v2.prev_manifest_path, epoch_wal_history: v2.epoch_wal_history, last_flushed_unix_ms: 0 });
+        }
         let o: ManifestLegacy = bincode::deserialize(raw).map_err(|e| DbError::Corruption(format!("decode manifest: {e}")))?;
-        Ok(Self { manifest_id: o.manifest_id, writer_epoch: o.writer_epoch, compactor_epoch: o.compactor_epoch, last_flushed_wal_seq: o.last_flushed_wal_seq, last_flushed_ts: o.last_flushed_ts, l0_ssts: o.l0_ssts, levels: o.levels, dropped_tenants: o.dropped_tenants, pinned_snapshots: o.pinned_snapshots, retired_objects: o.retired_objects, lease_term: o.lease_term, min_retained_gc_ts: o.min_retained_gc_ts, prev_manifest_path: None, epoch_wal_history: Vec::new() })
+        Ok(Self { manifest_id: o.manifest_id, writer_epoch: o.writer_epoch, compactor_epoch: o.compactor_epoch, last_flushed_wal_seq: o.last_flushed_wal_seq, last_flushed_ts: o.last_flushed_ts, l0_ssts: o.l0_ssts, levels: o.levels, dropped_tenants: o.dropped_tenants, pinned_snapshots: o.pinned_snapshots, retired_objects: o.retired_objects, lease_term: o.lease_term, min_retained_gc_ts: o.min_retained_gc_ts, prev_manifest_path: None, epoch_wal_history: Vec::new(), last_flushed_unix_ms: 0 })
         } }
 pub async fn load_latest_manifest(store: &ObjectStoreClient) -> DbResult<Option<Manifest>> {
     let paths = store.list_prefix("manifest/").await?;

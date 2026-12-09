@@ -199,7 +199,7 @@ impl Datum {
     pub fn as_bool(&self) -> Option<bool> { match self { Self::Bool(b) => Some(*b), Self::Int64(i) => Some(*i != 0), Self::Float64(f) => Some(*f != 0.0), Self::Decimal(d) => Some(!d.is_zero()), _ => None } }
     pub fn as_i64(&self) -> Option<i64> { match self { Self::Int64(i) => Some(*i), Self::Bool(b) => Some(i64::from(*b)), Self::Float64(f) => Some(*f as i64), Self::Decimal(d) => d.to_i64(), Self::String(s) => s.trim().parse().ok(), _ => None } }
     pub fn as_f64(&self) -> Option<f64> { match self { Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64), Self::Decimal(d) => d.to_f64(), Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None } }
-    pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::String(s) => s.trim().parse().ok(), Self::Bool(b) => Some(Decimal::from(i64::from(*b))), _ => None } }
+    pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::String(s) => { let t = s.trim(); t.parse().ok().or_else(|| Decimal::from_scientific(t).ok()) }, Self::Bool(b) => Some(Decimal::from(i64::from(*b))), _ => None } }
     pub fn as_str(&self) -> Option<&str> { match self { Self::String(s) => Some(s.as_str()), _ => None } }
     pub fn to_string_lossy(&self) -> Option<String> { Some(match self {
             Self::Null => return None, Self::Bool(b) => if *b { "1" } else { "0" }.into(), Self::Int64(i) => i.to_string(),
@@ -225,7 +225,19 @@ impl Datum {
             let (lo, hi) = match ty { DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64), DataType::SmallInt => (i16::MIN as i64, i16::MAX as i64), DataType::Int => (i32::MIN as i64, i32::MAX as i64), _ => (i64::MIN, i64::MAX) };
             if v < lo || v > hi { return Err(oor(&v)); } Ok(Self::Int64(v)) }
             DataType::Float | DataType::Double => src.as_f64().map(Self::Float64).ok_or_else(te),
-            DataType::Decimal { scale, .. } => Ok(Self::Decimal(src.as_decimal().ok_or_else(te)?.round_dp(*scale as u32))),
+            DataType::Decimal { precision, scale } => {
+                let rounded = src.as_decimal().ok_or_else(te)?.round_dp(*scale as u32);
+                let max_int_digits = precision.saturating_sub(*scale) as usize;
+                let int_part = rounded.abs().trunc().to_u128().ok_or_else(|| DbError::DataOutOfRange(format!("{rounded} out of DECIMAL({precision}, {scale}) range")))?;
+                if max_int_digits == 0 {
+                    if int_part != 0 { return Err(DbError::DataOutOfRange(format!("{rounded} out of DECIMAL({precision}, {scale}) range"))); }
+                } else if int_part > 0 {
+                    let (mut digits, mut x) = (0usize, int_part);
+                    while x > 0 { x /= 10; digits += 1; }
+                    if digits > max_int_digits { return Err(DbError::DataOutOfRange(format!("{rounded} out of DECIMAL({precision}, {scale}) range"))); }
+                }
+                Ok(Self::Decimal(rounded))
+            }
             DataType::Varchar(max) => {
             let s = match self { Self::Jsonb(j) => j.as_ref().unquote(), o => o.to_string_lossy().unwrap_or_default() };
             if let Some(lim) = max && s.chars().count() > *lim as usize { return Err(DbError::DataOutOfRange(format!("string length exceeds VARCHAR({lim})"))); }
@@ -250,7 +262,21 @@ impl Datum {
             serde_json::Value::Number(n) => n.as_i64().map(Self::Int64)
             .or_else(|| n.as_u64().map(|u| if u <= i64::MAX as u64 { Self::Int64(u as i64) } else { Self::Decimal(Decimal::from(u)) }))
             .unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0))), serde_json::Value::String(s) => Self::String(s.clone()),
-            serde_json::Value::Object(m) if m.len() == 1 && let Some(serde_json::Value::String(hx)) = m.get("$smdb_hex") && let Ok(raw) = hex::decode(hx) => Self::Bytes(Bytes::from(raw)),
+            serde_json::Value::Object(m) if m.len() == 1 => {
+                if let Some(serde_json::Value::String(hx)) = m.get("$smdb_hex") && let Ok(raw) = hex::decode(hx) { return Self::Bytes(Bytes::from(raw)); }
+                if let Some(serde_json::Value::String(s)) = m.get("$smdb_i64") && let Ok(i) = s.trim().parse::<i64>() { return Self::Int64(i); }
+                if let Some(serde_json::Value::String(s)) = m.get("$smdb_decimal")
+                    && let Ok(d) = s.trim().parse::<Decimal>().or_else(|_| Decimal::from_scientific(s.trim()))
+                { return Self::Decimal(d); }
+                if let Some(serde_json::Value::String(s)) = m.get("$smdb_date")
+                    && let Ok(nd) = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                {
+                    let ep = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+                    return Self::Date((nd - ep).num_days() as i32);
+                }
+                if let Some(serde_json::Value::String(s)) = m.get("$smdb_timestamp") && let Ok(us) = parse_timestamp_str(s) { return Self::Timestamp(us); }
+                Self::Jsonb(Jsonb::from_serde_value(val))
+            }
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => Self::Jsonb(Jsonb::from_serde_value(val)), } }
     pub fn to_http_json(&self) -> serde_json::Value { serde_json::to_value(self).unwrap_or(serde_json::Value::Null) }
     #[inline] fn canonical_parts(&self) -> CanonicalDatum<'_> { match self {
@@ -259,7 +285,7 @@ impl Datum {
             Self::Decimal(d) => CanonicalDatum::Num(CanonicalNum::from_decimal(*d)), Self::String(s) => CanonicalDatum::Str(s),
             Self::Bytes(b) => CanonicalDatum::Bytes(b), Self::Date(d) => CanonicalDatum::Date(*d), Self::Timestamp(t) => CanonicalDatum::Timestamp(*t),
             Self::Jsonb(j) => { let r = j.as_ref(); match r.tag() {
-            0 => CanonicalDatum::Null, 1 => CanonicalDatum::Bool(false), 2 => CanonicalDatum::Bool(true),
+            0 => CanonicalDatum::JsonNull, 1 => CanonicalDatum::Bool(false), 2 => CanonicalDatum::Bool(true),
             3..=5 => CanonicalDatum::Num(r.as_canonical_num().unwrap_or(CanonicalNum::Nan)),
             6 => CanonicalDatum::Str(r.as_str().unwrap_or("")), _ => CanonicalDatum::JsonRaw(SemanticJsonbRef(r)), } } } }
     #[inline] pub fn cmp_total(&self, o: &Self) -> Ordering { match (self, o) {
@@ -271,7 +297,7 @@ impl Datum {
             _ => self.canonical_parts().cmp(&o.canonical_parts()), } }
     #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { self.cmp_total(o) } }
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum CanonicalDatum<'a> { Null, Bool(bool), Num(CanonicalNum), Str(&'a str), Bytes(&'a [u8]), Date(i32), Timestamp(i64), JsonRaw(SemanticJsonbRef<'a>) }
+enum CanonicalDatum<'a> { Null, JsonNull, Bool(bool), Num(CanonicalNum), Str(&'a str), Bytes(&'a [u8]), Date(i32), Timestamp(i64), JsonRaw(SemanticJsonbRef<'a>) }
 impl PartialEq for Datum { #[inline] fn eq(&self, o: &Self) -> bool { self.cmp_total(o) == Ordering::Equal } }
 impl Eq for Datum {}
 impl PartialOrd for Datum { #[inline] fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }

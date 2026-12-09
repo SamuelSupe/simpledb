@@ -43,10 +43,11 @@ pub(crate) async fn write_sst(store: &ObjectStoreClient, level: u8, dir: &str, b
 pub async fn flush_memtable_to_l0(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, mem: &MemTable, cfg: &StorageConfig) -> DbResult<Option<Manifest>> {
     if mem.is_empty() { return Ok(None); } let mut builder = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
     for (ikey, val) in mem.iter_all_internal() { builder.add(ikey, val)?; }
-    let (flush_wal_seq, flush_ts, uses_epoch) = (mem.max_wal_seq(), mem.max_ts(), manifest_coord.backend().uses_epoch_paths());
+    let (flush_wal_seq, flush_ts, flush_commit_ms, uses_epoch) = (mem.max_wal_seq(), mem.max_ts(), mem.max_commit_ms(), manifest_coord.backend().uses_epoch_paths());
     let sst = if builder.is_empty() { None } else { Some(write_sst(store, 0, "l0", builder).await?) }; Ok(Some(manifest_coord.update(|m| {
         if let Some(s) = sst { m.l0_ssts.push(s); } let prev_seq = m.last_flushed_wal_seq;
         m.last_flushed_wal_seq = m.last_flushed_wal_seq.max(flush_wal_seq); m.last_flushed_ts = m.last_flushed_ts.max(flush_ts);
+        m.last_flushed_unix_ms = m.last_flushed_unix_ms.max(flush_commit_ms);
         if uses_epoch && flush_wal_seq > 0 { let cur_ep = m.writer_epoch;
             if let Some(last) = m.epoch_wal_history.iter_mut().find(|r| r.writer_epoch == cur_ep) { last.last_wal_seq = last.last_wal_seq.max(flush_wal_seq); }
             else {
@@ -135,9 +136,9 @@ limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync),
 pub async fn compact_l0_to_l1_opts(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, force_l1_gc: bool) -> DbResult<Option<Manifest>> {
     let limiter = CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec);
     let cancel = || manifest_coord.is_fenced();
-    compact_l0_to_l1_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, force_l1_gc, &limiter, &cancel).await }
+    compact_l0_to_l1_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, force_l1_gc, &limiter, &cancel, &|_| {}).await }
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, force_l1_gc: bool, limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync)) -> DbResult<Option<Manifest>> {
+pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, force_l1_gc: bool, limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync), on_manifest: &(dyn Fn(Manifest) + Send + Sync)) -> DbResult<Option<Manifest>> {
     let manifest = manifest_coord.current().await;
     let (l0, l1, deeper_nonempty) = (manifest.l0_ssts.clone(), manifest.levels.first().cloned().unwrap_or_default(), manifest.levels.iter().skip(1).any(|lv| !lv.is_empty()));
     let (drop_gc_ts, gc_watermark, eff_retained_ts, has_gcable_drop) = gc_watermarks(&manifest, safe_gc_ts);
@@ -161,11 +162,13 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             if !same_ids(m.levels.first().map(Vec::as_slice).unwrap_or(&[]), &orig_l1_ids) || m.min_pinned_lsn().is_some_and(|p| p < eff_retained_ts) { return false; }
             m.l0_ssts.retain(|s| !retired_ids.contains(&s.id)); if m.levels.is_empty() { m.levels.push(Vec::new()); }
             m.levels[0] = final_l1; m.min_retained_gc_ts = m.min_retained_gc_ts.max(eff_retained_ts); m.retired_objects.extend(newly_retired); true
-            }).await?; if updated.is_none() { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); }
-        latest_manifest = updated; }
+            }).await?;
+        let Some(u) = updated else { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); };
+        on_manifest(u.clone());
+        latest_manifest = Some(u); }
     let sweep_deeper = force_l1_gc && deeper_nonempty;
     for (src_idx, &budget) in LEVEL_BUDGET_BYTES.iter().enumerate() {
-        while let Some(u) = compact_level_if_over_budget_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, src_idx, if sweep_deeper { 0 } else { budget }, limiter, cancel).await? {
+        while let Some(u) = compact_level_if_over_budget_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, src_idx, if sweep_deeper { 0 } else { budget }, limiter, cancel, on_manifest).await? {
             latest_manifest = Some(u); } }
     if !force_l1_gc && has_gcable_drop {
         // Rewrite ONLY SSTs that actually contain dropped-tenant data in-place per level (avoiding whole-DB cascade across active tenants).
@@ -197,7 +200,7 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             match manifest_coord.try_update(|m| {
                 if lvl_idx >= m.levels.len() || !same_ids(&m.levels[lvl_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
                 m.levels[lvl_idx] = next_lvl; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(retired); true
-            }).await? { Some(u) => latest_manifest = Some(u), None => for p in new_paths { let _ = store.delete(&p).await; }, }
+            }).await? { Some(u) => { on_manifest(u.clone()); latest_manifest = Some(u); }, None => for p in new_paths { let _ = store.delete(&p).await; }, }
         }
     }
     if sweep_deeper { let cur_m = manifest_coord.current().await; if let Some(bot_idx) = cur_m.levels.len().checked_sub(1) {
@@ -214,14 +217,14 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             match manifest_coord.try_update(|m| {
             if bot_idx >= m.levels.len() || !same_ids(&m.levels[bot_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
             m.levels[bot_idx] = rewritten; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(ret); true
-            }).await? { Some(u) => latest_manifest = Some(u), None => for p in new_paths { let _ = store.delete(&p).await; }, } } } }
+            }).await? { Some(u) => { on_manifest(u.clone()); latest_manifest = Some(u); }, None => for p in new_paths { let _ = store.delete(&p).await; }, } } } }
     Ok(latest_manifest) }
 pub async fn compact_level_if_over_budget(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, src_level: usize, budget_bytes: u64) -> DbResult<Option<Manifest>> {
     let limiter = CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec);
     let cancel = || manifest_coord.is_fenced();
-    compact_level_if_over_budget_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, src_level, budget_bytes, &limiter, &cancel).await }
+    compact_level_if_over_budget_with_limiter(store, cache, manifest_coord, safe_gc_ts, cfg, src_level, budget_bytes, &limiter, &cancel, &|_| {}).await }
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn compact_level_if_over_budget_with_limiter(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, src_level: usize, budget_bytes: u64, limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync)) -> DbResult<Option<Manifest>> {
+pub(crate) async fn compact_level_if_over_budget_with_limiter(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, src_level: usize, budget_bytes: u64, limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync), on_manifest: &(dyn Fn(Manifest) + Send + Sync)) -> DbResult<Option<Manifest>> {
     let (manifest, dst_level) = (manifest_coord.current().await, src_level + 1);
     if dst_level >= manifest.levels.len() || manifest.levels[src_level].is_empty() || manifest.levels[src_level].iter().map(|s| s.file_size).sum::<u64>() <= budget_bytes { return Ok(None); }
     let (drop_gc_ts, gc_watermark, eff_retained_ts, _) = gc_watermarks(&manifest, safe_gc_ts);
@@ -244,8 +247,13 @@ pub(crate) async fn compact_level_if_over_budget_with_limiter(store: &ObjectStor
     let updated = manifest_coord.try_update(|m| {
         if dst_level >= m.levels.len() || !same_ids(&m.levels[src_level], &orig_src_ids) || !same_ids(&m.levels[dst_level], &orig_dst_ids) || m.min_pinned_lsn().is_some_and(|p| p < eff_retained_ts) { return false; }
         m.levels[src_level].remove(pick_idx); m.levels[dst_level] = final_dst; m.min_retained_gc_ts = m.min_retained_gc_ts.max(eff_retained_ts); m.retired_objects.extend(newly_retired); true
-        }).await?; if updated.is_none() { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); } Ok(updated) }
+        }).await?;
+    let Some(u) = updated else { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); };
+    on_manifest(u.clone());
+    Ok(Some(u)) }
 pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, grace_secs: u64) -> DbResult<usize> {
+    run_gc_with_cb(store, manifest_coord, grace_secs, &|_| {}).await }
+pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, grace_secs: u64, on_manifest: &(dyn Fn(Manifest) + Send + Sync)) -> DbResult<usize> {
     if manifest_coord.is_fenced() { return Err(DbError::WriterFenced); }
     let (mut manifest, backend, now) = (manifest_coord.current().await, manifest_coord.backend(), now_unix_secs());
     if backend.load_latest_manifest_after(manifest.manifest_id).await?.is_some_and(|m| m.writer_epoch > manifest.writer_epoch) {
@@ -256,27 +264,94 @@ pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordina
     let (mut deleted, mut expired) = (0usize, BTreeSet::new()); for obj in &manifest.retired_objects {
         if now.saturating_sub(obj.retired_at_unix_secs) >= grace_secs && store.delete(&obj.path).await.is_ok() { expired.insert(obj.path.clone()); deleted += 1; }
         }
-    if !expired.is_empty() && let Ok(u) = manifest_coord.update(|m| m.retired_objects.retain(|o| !expired.contains(&o.path))).await { manifest = u; }
+    if !expired.is_empty() {
+        match manifest_coord.update(|m| m.retired_objects.retain(|o| !expired.contains(&o.path))).await {
+            Ok(u) => { on_manifest(u.clone()); manifest = u; }
+            Err(DbError::WriterFenced) => return Err(DbError::WriterFenced),
+            Err(_) => {}
+        }
+    }
+    if manifest_coord.is_fenced() { return Err(DbError::WriterFenced); }
     let mut pruned_wal_seq = 0u64;
-    if manifest.last_flushed_wal_seq > 16 { let (cutoff, mut min_kept_seq) = (manifest.last_flushed_wal_seq - 16, None::<u64>);
-        if let Ok(entries) = store.list_prefix_with_meta("wal/").await { for (p, mtime) in entries {
-            if let Some((_, s)) = parse_any_wal_path(&p) && s <= cutoff {
-            if is_old(mtime) && store.delete(&p).await.is_ok() { deleted += 1; } else { min_kept_seq = Some(min_kept_seq.map_or(s, |cur| cur.min(s))); }
-            } }
-            let prune_cutoff = min_kept_seq.map(|m| m.saturating_sub(1)).unwrap_or(cutoff);
-            if prune_cutoff > 0 && backend.prune_wal_index_le(prune_cutoff).await.is_ok() { pruned_wal_seq = prune_cutoff; } } }
+    if manifest.last_flushed_wal_seq > 16 {
+        let cutoff = manifest.last_flushed_wal_seq - 16;
+        if let Ok(entries) = store.list_prefix_with_meta("wal/").await {
+            let mut by_seq: BTreeMap<u64, Vec<(String, Option<u64>)>> = BTreeMap::new();
+            for (p, mtime) in entries {
+                if let Some((_, s)) = parse_any_wal_path(&p) && s <= cutoff {
+                    by_seq.entry(s).or_default().push((p, mtime));
+                }
+            }
+            let mut contig_cutoff = cutoff;
+            for (&s, objs) in &by_seq {
+                if !objs.iter().all(|(_, mtime)| is_old(*mtime)) {
+                    contig_cutoff = s.saturating_sub(1);
+                    break;
+                }
+            }
+            if contig_cutoff > 0 {
+                match backend.prune_wal_index_le(contig_cutoff, manifest.writer_epoch).await {
+                    Ok(()) => {
+                        pruned_wal_seq = contig_cutoff;
+                        for (_, objs) in by_seq.range(..=contig_cutoff) {
+                            for (p, _) in objs {
+                                if store.delete(p).await.is_ok() { deleted += 1; }
+                            }
+                        }
+                    }
+                    Err(DbError::WriterFenced) => {
+                        manifest_coord.mark_fenced();
+                        return Err(DbError::WriterFenced);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
     let min_indexed_mid = manifest.manifest_id.saturating_sub(1000);
-    if min_indexed_mid > 0 { let _ = backend.prune_manifest_index_le(min_indexed_mid).await; }
+    if min_indexed_mid > 0
+        && let Err(DbError::WriterFenced) = backend.prune_manifest_index_le(min_indexed_mid, manifest.writer_epoch).await
+    {
+        manifest_coord.mark_fenced();
+        return Err(DbError::WriterFenced);
+    }
     if backend.uses_epoch_paths() {
         if backend.load_latest_manifest_after(manifest.manifest_id).await.ok().flatten().is_some_and(|m| m.writer_epoch > manifest.writer_epoch) { return Ok(deleted); }
         let cur_epoch = manifest.writer_epoch;
+        let tail_orphan_grace = grace_secs.max(60);
+        let is_old_tail_orphan = |mtime: Option<u64>| mtime.is_some_and(|t| now.saturating_sub(t) >= tail_orphan_grace);
         if let (Ok(cw), Ok(entries)) = (backend.list_wal_refs_after(0).await, store.list_prefix_with_meta("wal/").await) {
             let min_indexed_wal = cw.first().map_or(pruned_wal_seq, |r| r.wal_seq.saturating_sub(1)).max(pruned_wal_seq);
+            let max_indexed_wal = cw.last().map_or(manifest.last_flushed_wal_seq, |r| r.wal_seq).max(manifest.last_flushed_wal_seq);
             let canon: HashSet<String> = cw.into_iter().map(|r| r.object_path).collect();
-            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_wal_path(&p).is_some_and(|(ep, seq)| ep < cur_epoch && seq > min_indexed_wal) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
+            for (p, mtime) in entries {
+                if let Some((ep, seq)) = parse_epoch_wal_path(&p)
+                    && seq > min_indexed_wal
+                    && !canon.contains(&p)
+                    && ((ep < cur_epoch && is_old(mtime))
+                        || (ep == cur_epoch && seq <= max_indexed_wal && is_old(mtime))
+                        || (ep == cur_epoch && seq > max_indexed_wal && is_old_tail_orphan(mtime)))
+                    && store.delete(&p).await.is_ok()
+                {
+                    deleted += 1;
+                }
             }
+        }
         if let (Ok(cm), Ok(entries)) = (backend.list_manifest_refs().await, store.list_prefix_with_meta("manifest/").await) && !cm.is_empty() {
             let eff_min_mid = cm.first().map_or(u64::MAX, |r| r.manifest_id.saturating_sub(1)).max(min_indexed_mid);
+            let max_indexed_mid = cm.last().map_or(0, |r| r.manifest_id);
             let canon: HashSet<String> = cm.into_iter().map(|r| r.object_path).collect();
-            for (p, mtime) in entries { if is_old(mtime) && parse_epoch_manifest_path(&p).is_some_and(|(ep, id)| ep < cur_epoch && id > eff_min_mid) && !canon.contains(&p) && store.delete(&p).await.is_ok() { deleted += 1; } }
-            } } Ok(deleted) }
+            for (p, mtime) in entries {
+                if let Some((ep, id)) = parse_epoch_manifest_path(&p)
+                    && id > eff_min_mid
+                    && !canon.contains(&p)
+                    && ((ep < cur_epoch && is_old(mtime))
+                        || (ep == cur_epoch && id <= manifest.manifest_id.min(max_indexed_mid) && is_old(mtime))
+                        || (ep == cur_epoch && id > manifest.manifest_id.min(max_indexed_mid) && is_old_tail_orphan(mtime)))
+                    && store.delete(&p).await.is_ok()
+                {
+                    deleted += 1;
+                }
+            }
+        }
+    } Ok(deleted) }

@@ -1,5 +1,10 @@
 package io.simpledb.sdk;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,29 +16,107 @@ import java.util.Map;
 public final class MiniJson {
     private MiniJson() {}
 
+    static final class SqlParams {
+        final List<Object> items;
+        SqlParams(List<Object> items) { this.items = items == null ? List.of() : items; }
+    }
+
+    static SqlParams sqlParams(List<Object> params) {
+        return new SqlParams(params);
+    }
+
     public static String stringify(Object val) {
         StringBuilder sb = new StringBuilder(128);
         writeVal(val, sb);
         return sb.toString();
     }
 
+    private static String formatLocalDateTime(LocalDateTime ldt) {
+        String base = String.format("%04d-%02d-%02d %02d:%02d:%02d",
+                ldt.getYear(), ldt.getMonthValue(), ldt.getDayOfMonth(),
+                ldt.getHour(), ldt.getMinute(), ldt.getSecond());
+        int nanos = ldt.getNano();
+        if (nanos == 0) return base;
+        String frac = String.format("%09d", nanos).replaceFirst("0+$", "");
+        return base + "." + frac;
+    }
+
+    private static String bytesToHex(byte[] raw) {
+        StringBuilder hx = new StringBuilder(raw.length * 2);
+        for (byte b : raw) hx.append(String.format("%02x", b & 0xff));
+        return hx.toString();
+    }
+
+    private static void writeParamVal(Object val, StringBuilder sb) {
+        if (val instanceof BigDecimal bd) {
+            sb.append("{\"$smdb_decimal\":");
+            writeStr(bd.toPlainString(), sb);
+            sb.append('}');
+        } else if (val instanceof BigInteger bi) {
+            if (bi.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0 || bi.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                sb.append("{\"$smdb_decimal\":");
+                writeStr(bi.toString(), sb);
+                sb.append('}');
+            } else {
+                sb.append(bi);
+            }
+        } else if (val instanceof LocalDate ld) {
+            sb.append("{\"$smdb_date\":");
+            writeStr(ld.toString(), sb);
+            sb.append('}');
+        } else if (val instanceof LocalDateTime ldt) {
+            sb.append("{\"$smdb_timestamp\":");
+            writeStr(formatLocalDateTime(ldt), sb);
+            sb.append('}');
+        } else if (val instanceof Instant inst) {
+            sb.append("{\"$smdb_timestamp\":");
+            writeStr(inst.toString(), sb);
+            sb.append('}');
+        } else if (val instanceof byte[] raw) {
+            sb.append("{\"$smdb_hex\":");
+            writeStr(bytesToHex(raw), sb);
+            sb.append('}');
+        } else {
+            writeVal(val, sb);
+        }
+    }
+
     private static void writeVal(Object val, StringBuilder sb) {
         if (val == null) {
             sb.append("null");
+        } else if (val instanceof SqlParams sp) {
+            sb.append('[');
+            for (int i = 0; i < sp.items.size(); i++) {
+                if (i > 0) sb.append(',');
+                writeParamVal(sp.items.get(i), sb);
+            }
+            sb.append(']');
         } else if (val instanceof String s) {
             writeStr(s, sb);
         } else if (val instanceof Double d) {
-            sb.append(Double.isFinite(d) ? d : "null");
+            if (!Double.isFinite(d)) throw new IllegalArgumentException("Non-finite Double (" + d + ") is not valid JSON");
+            sb.append(d);
         } else if (val instanceof Float f) {
-            sb.append(Float.isFinite(f) ? f : "null");
+            if (!Float.isFinite(f)) throw new IllegalArgumentException("Non-finite Float (" + f + ") is not valid JSON");
+            sb.append(f);
+        } else if (val instanceof BigDecimal bd) {
+            writeStr(bd.toPlainString(), sb);
+        } else if (val instanceof BigInteger bi) {
+            if (bi.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0 || bi.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                writeStr(bi.toString(), sb);
+            } else {
+                sb.append(bi);
+            }
+        } else if (val instanceof LocalDate ld) {
+            writeStr(ld.toString(), sb);
+        } else if (val instanceof LocalDateTime ldt) {
+            writeStr(formatLocalDateTime(ldt), sb);
+        } else if (val instanceof Instant inst) {
+            writeStr(inst.toString(), sb);
         } else if (val instanceof Boolean || val instanceof Number) {
             sb.append(val);
         } else if (val instanceof byte[] raw) {
-            StringBuilder hx = new StringBuilder(raw.length * 2);
-            for (byte b : raw) hx.append(String.format("%02x", b & 0xff));
-            sb.append("{\"$smdb_hex\":");
-            writeStr(hx.toString(), sb);
-            sb.append('}');
+            writeStr(bytesToHex(raw), sb);
         } else if (val instanceof Map<?, ?> m) {
             sb.append('{');
             boolean first = true;
@@ -213,6 +296,7 @@ public final class MiniJson {
             String num = s.substring(start, pos);
             if (!isFloat) {
                 try { return Long.parseLong(num); } catch (NumberFormatException ignored) {}
+                return new BigInteger(num);
             }
             return Double.parseDouble(num);
         }

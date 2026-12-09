@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque}; use std::sync::atomic::{AtomicUsize, Ordering}; use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque}; use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering}; use std::time::Duration;
 use bytes::Bytes; use parking_lot::Mutex; use serde::Serialize; use simpledb_common::codec::extract_tenant_id;
 use simpledb_common::{DbError, DbResult, TxId, fnv1a_64, now_unix_ms}; use tokio::sync::oneshot; const MAX_DL_HIST: usize = 64;
 const SHARDS: usize = 64;
@@ -74,8 +74,15 @@ impl LockManager {
             e.holders.insert(w.tx_id, w.mode); if w.wake.send(Ok(())).is_err() { e.holders.restore(w.tx_id, w.prev_held); } }
             if e.holders.is_empty() && e.waiters.is_empty() { sh.remove(key); } }
         if sync || had { self.wait_graphs[wg_idx(key)].lock().sync_key(key, sh.get(key)); } }
-    pub async fn lock(&self, tx_id: TxId, key: Bytes, mode: LockMode, timeout: Duration) -> DbResult<()> { let (rx, prev_held) = {
-            let mut sh = self.shards[s_idx(&key)].lock(); let e = sh.entry(key.clone()).or_default();
+    pub async fn lock(&self, tx_id: TxId, key: Bytes, mode: LockMode, timeout: Duration) -> DbResult<()> {
+        self.lock_cancellable(tx_id, key, mode, timeout, None).await
+    }
+    pub async fn lock_cancellable(&self, tx_id: TxId, key: Bytes, mode: LockMode, timeout: Duration, kill_requested: Option<&AtomicBool>) -> DbResult<()> { let (rx, prev_held) = {
+            let mut sh = self.shards[s_idx(&key)].lock();
+            if kill_requested.is_some_and(|k| k.load(Ordering::Acquire)) {
+                return Err(DbError::TransactionNotFound(tx_id.to_string()));
+            }
+            let e = sh.entry(key.clone()).or_default();
             if try_grant(e, tx_id, mode) { return Ok(()); } let (prev_held, mut blockers) = (e.holders.get(&tx_id), HashSet::new());
             let upg = prev_held.is_some(); e.holders.blockers(tx_id, mode, &mut blockers);
             if !upg { for w in &e.waiters { if w.tx_id != tx_id && !LockMode::compat(w.mode, mode) { blockers.insert(w.tx_id); } } }

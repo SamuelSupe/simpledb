@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::{hmac, rsa, signature};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures::StreamExt;
 use moka::sync::Cache;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use simpledb_common::config::OidcConfig;
@@ -12,8 +14,25 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const MIN_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const OIDC_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_OIDC_RESPONSE_BYTES: usize = 1024 * 1024;
 const VERIFIED_JWT_CACHE_CAP: u64 = 4_096;
 const VERIFIED_JWT_CACHE_TTL: Duration = Duration::from_secs(60);
+
+async fn read_capped_json<T: DeserializeOwned>(resp: reqwest::Response, max_bytes: usize, label: &str) -> DbResult<T> {
+    if let Some(len) = resp.content_length() && len > max_bytes as u64 {
+        return Err(DbError::Unauthorized(format!("{label} response exceeds max size ({max_bytes} bytes)")));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| DbError::Unauthorized(format!("failed to read {label} response: {e}")))?;
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(DbError::Unauthorized(format!("{label} response exceeds max size ({max_bytes} bytes)")));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    serde_json::from_slice(&buf).map_err(|e| DbError::Unauthorized(format!("invalid {label} response: {e}")))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OidcPublicConfig {
@@ -138,6 +157,7 @@ struct CachedOidcMeta {
     discovery: Option<(Instant, OidcDiscoveryDoc)>,
     discovery_neg_until: Option<Instant>,
     jwks: Option<(Instant, Arc<Vec<ParsedJwk>>)>,
+    jwks_neg_until: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -229,7 +249,7 @@ impl OidcVerifier {
         let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'));
         let fetched = async {
             let resp = self.http.get(&url).timeout(OIDC_HTTP_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
-            resp.json::<OidcDiscoveryDoc>().await.ok()
+            read_capped_json::<OidcDiscoveryDoc>(resp, MAX_OIDC_RESPONSE_BYTES, "OIDC discovery").await.ok()
         }.await;
         let mut g = self.cache.lock().await;
         match fetched {
@@ -281,6 +301,12 @@ impl OidcVerifier {
                     return Ok(set.clone());
                 }
             }
+            if g.jwks_neg_until.is_some_and(|until| Instant::now() < until) {
+                if let Some((_, ref set)) = g.jwks {
+                    return Ok(set.clone());
+                }
+                return Err(DbError::Unauthorized("OIDC JWKS temporarily unavailable".into()));
+            }
         }
         let _refresh_guard = self.jwks_refresh_lock.lock().await;
         {
@@ -291,22 +317,38 @@ impl OidcVerifier {
                     return Ok(set.clone());
                 }
             }
+            if g.jwks_neg_until.is_some_and(|until| Instant::now() < until) {
+                if let Some((_, ref set)) = g.jwks {
+                    return Ok(set.clone());
+                }
+                return Err(DbError::Unauthorized("OIDC JWKS temporarily unavailable".into()));
+            }
         }
-        let jwks_url = match self.cfg.jwks_uri.clone() {
-            Some(u) if !u.is_empty() => u,
-            _ => self.fetch_discovery().await.and_then(|d| d.jwks_uri)
-                .ok_or_else(|| DbError::Unauthorized("OIDC jwks_uri unavailable".into()))?,
-        };
-        let resp = self.http.get(&jwks_url).timeout(OIDC_HTTP_TIMEOUT).send().await
-            .map_err(|e| DbError::Unauthorized(format!("failed to fetch OIDC JWKS: {e}")))?
-            .error_for_status()
-            .map_err(|e| DbError::Unauthorized(format!("OIDC JWKS HTTP error: {e}")))?;
-        let set = parse_jwk_set(
-            resp.json::<JwkSet>().await
-                .map_err(|e| DbError::Unauthorized(format!("invalid OIDC JWKS response: {e}")))?,
-        );
-        self.cache.lock().await.jwks = Some((Instant::now(), set.clone()));
-        Ok(set)
+        let fetched: DbResult<Arc<Vec<ParsedJwk>>> = async {
+            let jwks_url = match self.cfg.jwks_uri.clone() {
+                Some(u) if !u.is_empty() => u,
+                _ => self.fetch_discovery().await.and_then(|d| d.jwks_uri)
+                    .ok_or_else(|| DbError::Unauthorized("OIDC jwks_uri unavailable".into()))?,
+            };
+            let resp = self.http.get(&jwks_url).timeout(OIDC_HTTP_TIMEOUT).send().await
+                .map_err(|e| DbError::Unauthorized(format!("failed to fetch OIDC JWKS: {e}")))?
+                .error_for_status()
+                .map_err(|e| DbError::Unauthorized(format!("OIDC JWKS HTTP error: {e}")))?;
+            let jwk_set = read_capped_json::<JwkSet>(resp, MAX_OIDC_RESPONSE_BYTES, "OIDC JWKS").await?;
+            Ok(parse_jwk_set(jwk_set))
+        }.await;
+        let mut g = self.cache.lock().await;
+        match fetched {
+            Ok(set) => {
+                g.jwks = Some((Instant::now(), set.clone()));
+                g.jwks_neg_until = None;
+                Ok(set)
+            }
+            Err(e) => {
+                g.jwks_neg_until = Some(Instant::now() + MIN_JWKS_REFRESH_INTERVAL);
+                Err(e)
+            }
+        }
     }
 
     fn verify_with_parsed_jwk(alg: &str, key: &ParsedJwk, signing_input: &[u8], sig: &[u8]) -> bool {
@@ -377,16 +419,20 @@ impl OidcVerifier {
                 for force in [false, true] {
                     if force && self.static_jwks.is_some() { break; }
                     let jwks = self.load_jwks(force).await?;
+                    let mut kid_found = false;
                     for k in jwks.iter() {
-                        if let Some(ref kid) = header.kid && k.kid.as_deref() != Some(kid.as_str()) {
-                            continue;
+                        if let Some(ref kid) = header.kid {
+                            if k.kid.as_deref() != Some(kid.as_str()) {
+                                continue;
+                            }
+                            kid_found = true;
                         }
                         if Self::verify_with_parsed_jwk(&header.alg, k, signing_input.as_bytes(), &sig_bytes) {
                             verified = true;
                             break;
                         }
                     }
-                    if verified { break; }
+                    if verified || (header.kid.is_some() && kid_found) { break; }
                 }
                 if !verified {
                     return Err(DbError::Unauthorized(format!("invalid JWT {} signature", header.alg)));
