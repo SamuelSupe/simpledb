@@ -152,6 +152,32 @@ impl SstReader { pub async fn open(store: ObjectStoreClient, cache: TieredCache,
             if uk >= start && ts <= read_ts && last_uk.as_deref() != Some(uk) { let sliced = k.slice(..uk.len());
             last_uk = Some(sliced.clone()); if !skip(uk, ts) && !(puts_only && matches!(v, EntryValue::Delete)) {
             out.push((sliced, ts, v.clone())); if limit.is_some_and(|l| out.len() >= l) { return Ok(out); } } } } } Ok(out) }
+    pub async fn scan_puts_budgeted(&self, start: &[u8], end: &[u8], read_ts: Lsn, max_rows: usize, max_bytes: usize, mut skip: impl FnMut(&[u8], Lsn) -> bool) -> DbResult<(Vec<(Bytes, Bytes)>, bool)> {
+        if max_rows == 0 || start >= end || end <= self.footer.bounds.min_user_key.as_ref() || start > self.footer.bounds.max_user_key.as_ref() { return Ok((Vec::new(), false)); }
+        let idx = &self.footer.index;
+        let start_blk = idx.partition_point(|b| cmp_internal_key_parts(&b.first_internal_key, start, u64::MAX) != Ordering::Greater).saturating_sub(1);
+        let (mut out, mut last_uk, mut used_bytes): (Vec<(Bytes, Bytes)>, Option<Bytes>, usize) = (Vec::with_capacity(max_rows.min(1024)), None, 0);
+        for blk in &idx[start_blk..] {
+            if cmp_internal_key_parts(&blk.first_internal_key, end, u64::MAX) != Ordering::Less { break; }
+            for (k, v) in &self.read_block(blk).await?.entries {
+                let (uk, ts) = decode_mvcc_key(k)?;
+                if uk >= end { return Ok((out, false)); }
+                if uk >= start && ts <= read_ts && last_uk.as_deref() != Some(uk) {
+                    let sliced = k.slice(..uk.len());
+                    last_uk = Some(sliced.clone());
+                    if !skip(uk, ts) && let EntryValue::Put(val) = v {
+                        let entry_bytes = sliced.len().saturating_add(val.len()).saturating_add(64);
+                        if !out.is_empty() && (out.len() >= max_rows || used_bytes.saturating_add(entry_bytes) > max_bytes) {
+                            return Ok((out, true));
+                        }
+                        used_bytes = used_bytes.saturating_add(entry_bytes);
+                        out.push((sliced, val.clone()));
+                    }
+                }
+            }
+        }
+        Ok((out, false))
+    }
     pub fn into_cursor_all(self) -> SstCursor { SstCursor { reader: self, next_blk: 0, start_uk: None, end_uk: None, cur_blk: None, entry_idx: 0 } }
     pub fn into_cursor_range(self, start: &[u8], end: &[u8]) -> SstCursor { let idx_len = self.footer.index.len();
         if start >= end || end <= self.footer.bounds.min_user_key.as_ref() || start > self.footer.bounds.max_user_key.as_ref() {

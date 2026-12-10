@@ -48,7 +48,7 @@ spec:
                 topologyKey: kubernetes.io/hostname
       containers:
         - name: simpledb
-          image: simpledb:v1.6.0
+          image: simpledb:v1.7.0
           imagePullPolicy: IfNotPresent
           # All 3 StatefulSet pods start symmetrically as auto-promoting replicas.
           # One pod automatically acquires the HA lease and becomes Primary; on crash

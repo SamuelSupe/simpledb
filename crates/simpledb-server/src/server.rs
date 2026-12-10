@@ -13,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, wa
 use tower_http::compression::CompressionLayer; use tower_http::compression::predicate::SizeAbove; use tower_http::cors::CorsLayer;
 use tower_http::decompression::RequestDecompressionLayer; use uuid::Uuid; use crate::audit_sink::spawn_audit_sink;
 use crate::auth_quota::{ConcurrencyGuard, QuotaEnforcer}; use crate::diagnostics::DiagnosticsStore;
+use crate::dump::{CreateDumpSessionRequest, DUMP_PIN_PREFIX, DumpScanRequest, DumpSessionManager, spawn_dump_session_reaper};
 use crate::ha::{probe_primary_alive, spawn_primary_lease_loop_with_backend, spawn_standby_failover_loop}; use crate::metrics::ServerMetrics;
 use crate::migration::{ImportTenantBatchReq, MigrationRegistry, PitrCloneRequest, StartMigrationRequest, apply_imported_batch, clone_tenant_at_lsn, execute_live_migration};
 use crate::oidc::{OidcPublicConfig, OidcVerifier};
@@ -35,6 +36,7 @@ pub struct NodeRuntime { pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primar
     pub otel: OtelTracer, pub ha_term: Arc<AtomicU64>, pub ha_demoted: Arc<AtomicBool>, pub migrations: Arc<MigrationRegistry>,
     pub active_migrations: Arc<dashmap::DashSet<String>>, pub idem_locks: Arc<IdemLockMap>,
     pub import_locks: Arc<DashMap<String, Arc<AsyncMutex<()>>>>, pub import_jobs: Arc<DashMap<String, String>>,
+    pub dump_sessions: Arc<DumpSessionManager>,
     pub shutdown_rx: watch::Receiver<bool>,
     pub lease_shutdown_rx: watch::Receiver<bool>, pub ha_lease_handle: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
     pub ha_lifecycle_lock: Arc<AsyncMutex<()>>, pub last_replica_auth_sync_ms: Arc<AtomicU64>, }
@@ -53,6 +55,8 @@ impl RunningNode { pub fn url(&self) -> String { format!("{}://{}", if self.tls_
         let mut h = self.join_handle; if tokio::time::timeout(Duration::from_millis(drain_ms), &mut h).await.is_err() { h.abort(); }
         for mut bg in self.bg_handles { if tokio::time::timeout(Duration::from_secs(2), &mut bg).await.is_err() { bg.abort(); } }
         let _ha_guard = self.state.ha_lifecycle_lock.lock().await;
+        let cur_rt = self.state.current_runtime();
+        self.state.dump_sessions.close_all_sessions(&cur_rt).await;
         if let Some(p) = self.state.primary_storage() { let _ = p.graceful_shutdown().await; } let _ = self.lease_shutdown_tx.send(true);
         if let Some(mut lh) = self.state.ha_lease_handle.lock().await.take() && tokio::time::timeout(Duration::from_secs(2), &mut lh).await.is_err() { lh.abort(); } } }
 pub(crate) async fn build_node_runtime(cell_id: String, role: NodeRole, engine: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, storage_cfg: &StorageConfig, txn_cfg: TxnConfig) -> DbResult<Arc<NodeRuntime>> {
@@ -263,8 +267,9 @@ shutdown_tx: watch::Sender<bool>, shutdown_rx: watch::Receiver<bool>, ) -> DbRes
         quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(opts.diagnostics, audit), otel,
         ha_term: Arc::new(AtomicU64::new(preclaimed_ha.as_ref().map_or(0, |(l, _)| l.record.term))), ha_demoted: Arc::new(AtomicBool::new(false)),
         migrations: Arc::new(DashMap::new()), active_migrations: Arc::new(dashmap::DashSet::new()), idem_locks: Arc::new(DashMap::new()),
-        import_locks: Arc::new(DashMap::new()), import_jobs: Arc::new(DashMap::new()),
+        import_locks: Arc::new(DashMap::new()), import_jobs: Arc::new(DashMap::new()), dump_sessions: DumpSessionManager::new(),
         shutdown_rx: shutdown_rx.clone(), lease_shutdown_rx: lease_shutdown_rx.clone(), ha_lease_handle: Arc::new(AsyncMutex::new(None)), ha_lifecycle_lock: Arc::new(AsyncMutex::new(())), last_replica_auth_sync_ms: Arc::new(AtomicU64::new(0)), };
+    bg_handles.push(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone()));
     let addr = listener.local_addr().map_err(|e| DbError::Internal(format!("local_addr: {e}")))?;
     let bound_url = format!("{}://{addr}", if tls_enabled { "https" } else { "http" }); if let Some(ha) = opts.ha && ha.enabled {
         let adv = ha.advertise_url.clone().unwrap_or(bound_url); if role == NodeRole::Primary {
@@ -298,7 +303,7 @@ pub async fn start_primary_node_with_options(listen: SocketAddr, cell_id: impl I
             let _ = coord.revoke_lease(&lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await;
             return Err(DbError::ServerBusy(format!("HA primary term {} preempted before publish", lease.record.term))); }
         (primary, Some((lease, coord))) } else { (PrimaryStorage::open(storage_cfg.clone()).await?, None) };
-    let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_"]).await;
+    let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_", DUMP_PIN_PREFIX]).await;
     let (tx, rx) = watch::channel(false);
     start_node(listener, cell_id.into(), NodeRole::Primary, primary.clone(), Some(primary), &storage_cfg, txn_cfg, auth_cfg, opts, None, preclaimed_ha, tx, rx).await
     }
@@ -324,6 +329,9 @@ pub fn build_router(state: AppState) -> Router { Router::new()
     .route("/v1/execute", post(handle_execute_prepared))
     .route("/v1/auth/oidc/config", get(handle_auth_oidc_config)).route("/v1/auth/me", get(handle_auth_me))
     .route("/v1/schema", get(handle_schema))
+    .route("/v1/dump/sessions", post(handle_dump_session_create))
+    .route("/v1/dump/sessions/{session_id}/scan", post(handle_dump_session_scan))
+    .route("/v1/dump/sessions/{session_id}", delete(handle_dump_session_close))
     .route("/v1/tx/begin", post(handle_tx_begin)).route("/v1/tx/commit", post(handle_tx_commit)).route("/v1/tx/rollback", post(handle_tx_rollback))
     .route("/v1/health", get(handle_health)).route("/v1/ready", get(handle_health)).route("/v1/metrics", get(handle_metrics))
     .route("/v1/openapi.json", get(handle_openapi_json)).route("/v1/docs", get(handle_docs_html))
@@ -607,6 +615,42 @@ async fn handle_schema(State(state): State<AppState>, headers: HeaderMap, Query(
     if let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(payload.lsn).await { return Ok(tr.err_resp(&state, "simpledb.schema", e)); }
     let (count, lsn) = ((payload.tables.len() + payload.views.len()) as u64, payload.lsn);
     Ok(tr.finish_ok(&state, ("simpledb.schema", "/v1/schema"), (&db, "GET /v1/schema"), (count, lsn), Json(payload).into_response())) }
+async fn handle_dump_session_create(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<CreateDumpSessionRequest>>) -> Result<Response, ApiError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let tr = TenantReq::begin(&state, &headers, false, Some(1)).await?;
+    let db = extract_database(&headers, req.database.as_deref());
+    let as_of = req.as_of_lsn.or_else(|| extract_u64_header(&headers, HDR_AS_OF_LSN));
+    let created = match state.dump_sessions.create_session(&tr.rt, &tr.tenant, db.clone(), as_of, req.ttl_secs).await {
+        Ok(c) => c,
+        Err(e) => return Ok(tr.err_resp(&state, "simpledb.dump_create", e)),
+    };
+    let (objs, lsn) = ((created.tables.len() + created.views.len()) as u64, created.as_of_lsn);
+    Ok(tr.finish_ok(&state, ("simpledb.dump_create", "/v1/dump/sessions"), (&db, "POST /v1/dump/sessions"), (objs, lsn), (StatusCode::CREATED, Json(created)).into_response()))
+}
+async fn handle_dump_session_scan(State(state): State<AppState>, headers: HeaderMap, Path(session_id): Path<String>, Json(req): Json<DumpScanRequest>) -> Result<Response, ApiError> {
+    let tr = TenantReq::begin(&state, &headers, false, Some(1)).await?;
+    let tbl_lbl = format!("DUMP SCAN {}", req.table);
+    let out = match state.dump_sessions.scan_batch(&tr.rt, &tr.tenant, &session_id, &req).await {
+        Ok(o) => o,
+        Err(e) => return Ok(tr.err_resp(&state, "simpledb.dump_scan", e)),
+    };
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(out.body))
+        .unwrap();
+    Ok(tr.finish_ok(&state, ("simpledb.dump_scan", "/v1/dump/sessions/:id/scan"), (&out.database, &tbl_lbl), (out.row_count, out.as_of_lsn), resp))
+}
+async fn handle_dump_session_close(State(state): State<AppState>, headers: HeaderMap, Path(session_id): Path<String>) -> Result<Response, ApiError> {
+    let tr = TenantReq::begin(&state, &headers, false, None).await?;
+    let closed = match state.dump_sessions.close_session(&tr.rt, &tr.tenant, &session_id).await {
+        Ok(c) => c,
+        Err(e) => return Ok(tr.err_resp(&state, "simpledb.dump_close", e)),
+    };
+    let mut resp = Json(serde_json::json!({ "closed": true, "was_active": closed, "session_id": session_id })).into_response();
+    tr.attach(&mut resp, tr.rt.sql.storage().visible_lsn());
+    Ok(resp)
+}
 async fn handle_health(State(s): State<AppState>) -> (StatusCode, Json<HealthResponse>) { let rt = s.current_runtime();
     let fenced = rt.role == NodeRole::Primary && s.is_primary_fenced(&rt);
     (if fenced { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, Json(HealthResponse {
@@ -662,6 +706,7 @@ async fn handle_delete_tenant(State(s): State<AppState>, AdminRt(rt): AdminRt, P
     }
     let meta = rt.sql.tenants().get_tenant(&slug).await?.ok_or_else(|| ApiError(DbError::TenantNotFound(slug.clone())))?;
     let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await;
+    s.dump_sessions.close_tenant_sessions(&rt, meta.tenant_id).await;
     rt.sql.txn_manager().abort_tenant_txns(meta.tenant_id).await; let tid = rt.sql.tenants().delete_tenant(&slug).await?;
     s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid);
     s.idem_locks.retain(|(t, _), _| *t != tid);

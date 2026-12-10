@@ -1,6 +1,6 @@
 {
   "name": "@simpledb/sdk",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Zero-dependency TypeScript / Edge HTTP client SDK for SimpleDB (Node 24+, Deno, Bun, Cloudflare Workers)",
   "type": "module",
   "main": "./src/index.ts",

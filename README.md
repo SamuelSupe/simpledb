@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.6.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.6.0)
+[![Release](https://img.shields.io/badge/release-v1.7.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.7.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -227,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.6.0 .
+docker build -t simpledb:v1.7.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -254,7 +254,7 @@ SimpleDB is cleanly factored into **10 focused Rust crates** plus embedded Studi
 | [`simpledb-server`](crates/simpledb-server) | HTTP/1.1 & HTTP/2 Axum server, TLS 1.3 / mTLS, Lease HA auto-failover, cursor-paginated live migration, SSE WAL push, `TxToken` fencing, audit sinks, OTel tracing, Prometheus metrics, `/v1/schema`, `/v1/docs`, `/ui` |
 | [`simpledb-router`](crates/simpledb-router) | Persistent multi-cell topology router (`router/topology.json`), per-cell HA Lease Watchers, streaming proxy, RYW (`X-DB-Min-LSN`), `X-DB-Readonly` fast path, monotonic primary term fencing |
 | [`simpledb-bin`](crates/simpledb-bin) | Unified server CLI binary (`standalone`, `primary`, `replica`, `router`, `pitr`, `coord-bootstrap`, `bench-inproc`) |
-| [`simpledb-cli`](crates/simpledb-cli) | Interactive SQL shell, SQL/JSONL snapshot `dump` & idempotent `load`, HTTP OLTP benchmark runner |
+| [`simpledb-cli`](crates/simpledb-cli) | Interactive SQL shell, pinned-snapshot paginated SQL/JSONL `dump` (atomic publish) & idempotent `load`, HTTP OLTP benchmark runner |
 | [`simpledb-sdk`](crates/simpledb-sdk) | Official Rust client SDK with automatic RYW tracking, idempotent retries, RAII transactions & mTLS |
 
 ---
@@ -287,6 +287,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `POST /v1/prepare` · `POST /v1/execute` | Server-side Prepared Statement cache (`GET /v1/prepare`, `DELETE /v1/prepare/{stmt_id}`) |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | OIDC discovery config for Studio SSO & authenticated principal / RBAC roles inspection |
 | `GET/POST/DELETE /v1/admin/tenants/{slug}/roles` | Custom per-tenant DB/table RBAC role management |
+| `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions (bounded memory under default 64 MiB quota) |
 | `GET /ui` · `GET /v1/schema` | Embedded **SimpleDB Studio** Web Workbench (with OIDC PKCE / JWT login) & RBAC-filtered schema API |
 | `GET /v1/docs` · `GET /v1/openapi.json` | Interactive OpenAPI 3.1 documentation explorer & schema |
 | `GET /v1/metrics` · `GET /v1/health` | Prometheus metrics (with 500-tenant cardinality guard) & leader/fenced health checks |
@@ -321,7 +322,17 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.6.0
+## 📋 What's New in v1.7.0
+
+See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights in **v1.7.0** include:
+- **Pinned-Snapshot, Budgeted Paginated Logical Dump (`simpledb-storage`, `simpledb-server`, `simpledb-cli`)**:
+  - Added row- & byte-budgeted storage scanning (`scan_raw_budgeted` / `scan_puts_budgeted`) across MemTable, single SST, and multi-source LSM merges, advancing strictly by full storage primary-key suffix (single PK, composite PK, and implicit `_rowid`)
+  - Added `/v1/dump/sessions`, `/v1/dump/sessions/{session_id}/scan`, and `DELETE /v1/dump/sessions/{session_id}` endpoints that pin a durable LSN via `pin_snapshot`, capture consistent FK-ordered table DDLs, views, and triggers at that single LSN, enforce per-batch `QueryQos` memory accounting across raw scan, `TEXT`/`BLOB`/off-page `JSON` decoding, and serialization (keeping the default 64 MiB query quota intact), report exact table & PK/`_rowid` on oversized single rows, and automatically reclaim abandoned pins via idle-TTL reaper and startup/failover orphan cleanup
+  - Updated `simpledb-cli dump` (preserving existing CLI flags and SQL/JSONL formats) to stream pages into a same-directory temporary file and atomically `rename` only after all pages and `sync_all` succeed, leaving existing backups untouched on error or disk-full failures
+
+---
+
+## 📋 Highlights from v1.6.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights across 5 deep P0/P1 audit & hardening rounds include:
 - **Storage, Coordinator, PITR, GC & JSONB Hardening**:

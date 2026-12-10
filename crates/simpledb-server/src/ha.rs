@@ -133,7 +133,7 @@ pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, advertise_url:
             match PrimaryStorage::open_with_lease_context(state.storage_cfg.clone(), claimed.record.term, claimed.backend_lease_id).await {
             Ok(primary) => { let (new_epoch, mut active_lease) = (primary.writer_epoch(), claimed);
             active_lease.record.writer_epoch = new_epoch;
-            let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_"]).await;
+            let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_", crate::dump::DUMP_PIN_PREFIX]).await;
             match build_node_runtime(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), &state.storage_cfg, state.txn_cfg.clone()).await {
             Ok(new_rt) => {
             if *shutdown_rx.borrow() {

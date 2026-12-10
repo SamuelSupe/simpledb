@@ -456,6 +456,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `POST /v1/query` | Single parameterized query: `{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
 | `POST /v1/query/batch` | 1-RTT pipelined query batch (read-only batches route to Replicas): `{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | True streaming NDJSON query response (first line = column metadata, subsequent lines = row JSON arrays) |
+| `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions: pins a durable LSN via `pin_snapshot`, enforces per-batch memory budgets under the default 64 MiB query quota, and auto-reclaims pins on close or idle TTL expiration (routed to Primary by Router) |
 | `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | Create, list, and deallocate server-side prepared statements (automatically routed to Primary by Router) |
 | `POST /v1/execute` | Execute a cached prepared statement by `stmt_id` with bound `params` |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | Public OIDC discovery config for Studio PKCE SSO & authenticated principal / RBAC roles inspection |
@@ -534,7 +535,11 @@ Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configure
 
 ### 7.1 Logical Snapshot Dump & Idempotent Load (`simpledb-cli`)
 
-Exports consistent snapshots (`X-DB-As-Of-LSN`) with FK-topological table ordering, lossless `BLOB`/JSON encoding, views, and triggers:
+`simpledb-cli dump` uses server-side pinned-snapshot dump sessions (`/v1/dump/sessions`) for consistent, memory-bounded logical backups:
+
+- **Pinned Durable Snapshot**: Selects a durable LSN on startup (or validates an explicit `--as-of-lsn`, failing immediately if already pruned by compaction) and pins it via `pin_snapshot` until completion or idle timeout (default 60s, configurable via `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS`). FK-ordered table DDLs, row data (`TEXT`, `BLOB`, and off-page `JSON`), views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.
+- **Primary-Key / `_rowid` Budgeted Pagination**: Bounds rows and bytes directly at the storage scan layer and resumes strictly after the last emitted storage key (handling single PK, composite PK, and implicit `_rowid` tables). Per-batch memory budgets cover scanning, decoding, and serialization so large tables export safely under the default 64 MiB query memory quota without raising peak memory; oversized single rows report the exact table name and PK/`_rowid`.
+- **Atomic Backup Publication**: Streams output into a hidden temporary file in the same directory, flushes and `sync_all`s after all pages succeed, and atomically `rename`s onto `--output`. Any read failure, pruned snapshot, or disk-full error removes the temp file, releases the server-side pin, preserves any existing backup file, and exits non-zero.
 
 ```bash
 # Export to SQL (optional --as-of-lsn <LSN> for historical snapshots)

@@ -70,11 +70,11 @@ deploy/k8s/
 在仓库根目录使用多阶段 [Dockerfile](../../Dockerfile) 构建镜像（已内置 `simpledb`、`simpledb-cli`、Embedded Studio UI 与 OpenAPI 文档）：
 
 ```bash
-docker build -t <your-registry>/simpledb:v1.6.0 .
-docker push <your-registry>/simpledb:v1.6.0
+docker build -t <your-registry>/simpledb:v1.7.0 .
+docker push <your-registry>/simpledb:v1.7.0
 ```
 
-> 本地 kind / minikube / OrbStack 集群可直接加载本地镜像（例如 `kind load docker-image simpledb:v1.6.0`），无需推送远程仓库。
+> 本地 kind / minikube / OrbStack 集群可直接加载本地镜像（例如 `kind load docker-image simpledb:v1.7.0`），无需推送远程仓库。
 >
 > **v1.3.0 多云存储与限速提示**：除 `s3://` 外，`SIMPLEDB_STORAGE` 亦原生支持 `gs://`（GCS）、`azblob://`（Azure Blob）、`oss://`（阿里云 OSS）与 `r2://`（Cloudflare R2）；可通过环境变量 `SIMPLEDB_COMPACTION_IO_LIMIT_BPS` 限制后台 Compaction 带宽以保护在线 P99 延迟。
 

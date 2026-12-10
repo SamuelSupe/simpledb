@@ -456,6 +456,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `POST /v1/query` | 单条参数化 SQL 查询：`{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
 | `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
+| `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | 固定持久化快照的分批逻辑导出会话：复用 `pin_snapshot` 防 Compaction 回收，按主键/隐式 `_rowid` 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照（Router 自动路由至 Primary） |
 | `POST / GET /v1/prepare` · `DELETE /v1/prepare/{stmt_id}` | 服务端 Prepared Statement 缓存注册、列出与释放（Router 自动路由至 Primary） |
 | `POST /v1/execute` | 按 `stmt_id` 与 `params` 执行已缓存的 Prepared Statement |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | 获取 OIDC Discovery 公开配置（供 Studio UI PKCE 登录）与查询当前认证主体/RBAC 角色 |
@@ -532,7 +533,11 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 
 ### 7.1 `simpledb-cli` 逻辑快照导出与幂等导入
 
-支持在一致性快照（`X-DB-As-Of-LSN`）下无损导出表结构（按外键拓扑排序）、数据（含 `BLOB` 与 JSON）、视图与触发器：
+`simpledb-cli dump` 通过服务端固定快照会话（`/v1/dump/sessions`）执行无损逻辑导出，具有以下保障：
+
+- **全局一致快照与防回收 Pin**：开始导出时自动选定已持久化的 `durable_lsn`（或校验显式 `--as-of-lsn` 未被 Compaction 回收，否则启动阶段立即报错），复用 `pin_snapshot` 保留快照直至导出完成或空闲超时（服务端默认 60 秒，可通过 `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS` 调整）。表结构（按外键拓扑排序）、数据（含 `TEXT`/`BLOB`/离页 `JSON`）、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。
+- **按主键 / `_rowid` 预算分批**：在存储扫描层限制每批行数与字节数，从上一批最后存储键继续推进（支持复合主键与无显式主键表的内部 `_rowid`），并将扫描、解码与序列化纳入每批内存预算。在默认 64 MiB 查询内存配额下大表导出仅增加批次数而不膨胀峰值内存；若单行本身超预算则明确报告表名和主键/`_rowid`。
+- **原子发布备份文件**：先写入目标路径同目录的隐藏临时文件，全部页读取、写入并 `sync_all` 成功后原子重命名为 `--output`；若中途读取失败、快照失效或磁盘写满，自动清理临时文件、释放服务端快照 Pin、保留原有备份文件完好并返回非零退出码。
 
 ```bash
 # 导出为 SQL 文件（可附加 --as-of-lsn <LSN> 导出历史快照）

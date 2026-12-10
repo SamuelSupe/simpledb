@@ -1010,3 +1010,109 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
     assert!(store.get(&orphan_same_ep_wal).await.unwrap().is_none(), "same-epoch orphan WAL must be GC'd");
     assert!(store.get(&orphan_same_ep_manifest).await.unwrap().is_none(), "same-epoch orphan manifest must be GC'd");
 }
+
+#[tokio::test]
+async fn test_scan_raw_budgeted_memtable_sst_and_merge() {
+    use simpledb_common::codec::{encode_table_row_prefix, prefix_end};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+        group_commit_interval_ms: 1,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let p = PrimaryStorage::open(cfg).await.unwrap();
+    let pfx = encode_table_row_prefix(1, 77);
+    let end = prefix_end(&pfx).unwrap();
+
+    // Helper to collect all entries via scan_raw_budgeted pagination
+    async fn scan_all_pages(
+        p: &PrimaryStorage,
+        pfx: &Bytes,
+        end: &Bytes,
+        ts: u64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> (Vec<(Bytes, Bytes)>, usize) {
+        let mut cursor = pfx.clone();
+        let mut all = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let page = p.scan_raw_budgeted(&cursor, end, ts, max_rows, max_bytes).await.unwrap();
+            pages += 1;
+            let last = page.entries.last().map(|(k, _)| k.clone());
+            all.extend(page.entries);
+            if !page.has_more {
+                break;
+            }
+            let lk = last.expect("has_more=true must return at least one entry");
+            let mut next = Vec::with_capacity(lk.len() + 1);
+            next.extend_from_slice(&lk);
+            next.push(0);
+            cursor = Bytes::from(next);
+        }
+        (all, pages)
+    }
+
+    // 1. MemTable-only fast path: 20 rows, some ~512B, row 10 is oversized (4096B > max_bytes=1024B)
+    let mut ops = Vec::new();
+    let mut expected_v1 = Vec::new();
+    for i in 1..=20i64 {
+        let k = encode_row_key(1, 77, &[Datum::Int64(i)]);
+        let v = if i == 10 {
+            Bytes::from(vec![b'X'; 4096])
+        } else {
+            Bytes::from(vec![b'a' + (i as u8 % 26); 400])
+        };
+        ops.push(WriteOp::Put { key: k.clone(), value: v.clone() });
+        expected_v1.push((k, v));
+    }
+    let lsn1 = p.commit_batch(1, ops, Durability::Sync).await.unwrap();
+    let (got_mem, pages_mem) = scan_all_pages(&p, &pfx, &end, lsn1, 5, 1024).await;
+    assert_eq!(got_mem, expected_v1, "memtable budgeted scan must match exact rows in order");
+    assert!(pages_mem >= 8, "byte budget should split 20x400B + 4KiB into multiple pages, got {pages_mem}");
+    // Exact row boundary: max_rows=20, huge max_bytes -> 1 page with has_more=false
+    let exact_page = p.scan_raw_budgeted(&pfx, &end, lsn1, 20, 1 << 20).await.unwrap();
+    assert_eq!(exact_page.entries.len(), 20);
+    assert!(!exact_page.has_more, "exact boundary must report has_more=false");
+
+    // 2. Single SST fast path (flush memtable, active is empty)
+    p.flush_memtable().await.unwrap();
+    let (got_sst, pages_sst) = scan_all_pages(&p, &pfx, &end, lsn1, 5, 1024).await;
+    assert_eq!(got_sst, expected_v1, "single-SST budgeted scan must match exact rows in order");
+    assert!(pages_sst >= 8);
+
+    // 3. Multi-source LSM merge path (SST + new MemTable updates/deletes/inserts at lsn2 > lsn1)
+    let mut ops2 = Vec::new();
+    // Delete even rows 2,4,6; update odd rows 1,3,5; insert 21..=25
+    for i in [2i64, 4, 6] {
+        ops2.push(WriteOp::Delete { key: encode_row_key(1, 77, &[Datum::Int64(i)]) });
+    }
+    for i in [1i64, 3, 5] {
+        ops2.push(WriteOp::Put { key: encode_row_key(1, 77, &[Datum::Int64(i)]), value: Bytes::from(vec![b'U'; 600]) });
+    }
+    for i in 21..=25i64 {
+        ops2.push(WriteOp::Put { key: encode_row_key(1, 77, &[Datum::Int64(i)]), value: Bytes::from(vec![b'N'; 400]) });
+    }
+    let lsn2 = p.commit_batch(1, ops2, Durability::Sync).await.unwrap();
+
+    // Historical read at lsn1 across SST + MemTable merge must still match expected_v1!
+    let (got_merge_v1, _) = scan_all_pages(&p, &pfx, &end, lsn1, 4, 1024).await;
+    assert_eq!(got_merge_v1, expected_v1, "merge-path historical scan at lsn1 must match v1");
+
+    // Current read at lsn2 must reflect deletes, updates, and inserts cleanly
+    let (got_merge_v2, pages_v2) = scan_all_pages(&p, &pfx, &end, lsn2, 4, 1024).await;
+    assert_eq!(got_merge_v2.len(), 20 - 3 + 5);
+    assert!(pages_v2 >= 8);
+    assert_eq!(got_merge_v2[0].1.len(), 600);
+    assert!(got_merge_v2[0].1.iter().all(|&b| b == b'U'));
+
+    // 4. Pin snapshot inspection
+    p.pin_snapshot("dump_unit_test".into(), lsn1).await.unwrap();
+    assert!(p.pinned_snapshots().iter().any(|(n, l)| n == "dump_unit_test" && *l == lsn1));
+    p.unpin_snapshot("dump_unit_test").await.unwrap();
+    assert!(!p.pinned_snapshots().iter().any(|(n, _)| n == "dump_unit_test"));
+
+    p.graceful_shutdown().await.unwrap();
+}

@@ -2,7 +2,7 @@ pub mod bloom; pub mod cache; pub mod compaction; pub mod coord; pub mod engine;
 pub mod pitr; pub mod sstable; pub mod store; pub mod wal; pub use coord::{
     ClaimedLease, CoordBootstrapReport, LeaseBackend, LeaseWatchEvent, ManifestEntryRef,
     MetadataCommitBackend, WalEntryRef, bootstrap_etcd_from_object_store, build_lease_backend, build_metadata_backend, };
-pub use engine::{ElrReleaseFn, PrimaryStorage, ReplicaStorage, StorageEngine, StorageMetricsSnapshot, TenantScopedStorage};
+pub use engine::{ElrReleaseFn, PrimaryStorage, ReplicaStorage, ScanPage, StorageEngine, StorageMetricsSnapshot, TenantScopedStorage};
 pub use lease::{LeaseCoordinator, LeaseRecord}; pub use manifest::{EpochWalRange, Manifest, SstMeta};
 pub use pitr::{PitrReport, PitrTarget, restore_pitr, restore_pitr_with_coord}; pub use store::ObjectStoreClient;
 pub use wal::{ReplicationEvent, WriteOp, WriteOpStream};

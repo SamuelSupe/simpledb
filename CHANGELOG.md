@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.7.0] - 2026-12-10
+
+### Added & Improved (Pinned-Snapshot, Budgeted Paginated Logical Dump)
+
+- **Storage Layer (`simpledb-storage`)**:
+  - Added `ScanPage` and row- & byte-budgeted forward range scanning (`StorageEngine::scan_raw_budgeted`, `TenantScopedStorage::scan_budgeted`, `SstReader::scan_puts_budgeted`) across MemTable, single-SST, and multi-source LSM merge paths, returning exact `has_more` boundaries and advancing cleanly via `last_key || 0x00`.
+  - Exposed `StorageEngine::pinned_snapshots()` for snapshot pin inspection.
+
+- **Server Logical Dump Sessions (`simpledb-server`)**:
+  - Added pinned-snapshot paginated dump endpoints: `POST /v1/dump/sessions`, `POST /v1/dump/sessions/{session_id}/scan`, and `DELETE /v1/dump/sessions/{session_id}` (automatically routed to Primary via `simpledb-router`).
+  - **Consistent Pinned Snapshot**: On session creation, selects a durable LSN (or validates explicit `--as-of-lsn` against `visible_lsn` and `min_retained_gc_ts`, failing immediately with a clear error when pruned), pins the snapshot via `pin_snapshot("dump_<id>", snap_lsn)` with post-pin GC watermark verification, and captures FK-topologically sorted table schemas, views, and triggers at that exact LSN.
+  - **Bounded Per-Batch Memory Under Default 64 MiB Quota**: Advances cursors strictly by full storage primary-key suffix (supporting single PK, composite PK, and implicit `_rowid` tables). Per-batch `QueryQos` accounts for raw storage scans, `TEXT`/`BLOB`/off-page `JSON` decoding, and JSON serialization so growing table sizes only add batches rather than raising peak memory. Single rows exceeding the memory budget fail explicitly with table name and PK/`_rowid`.
+  - **Leak-Free Pin Lifecycle**: Releases snapshot pins immediately on `DELETE`, automatically via a 1-second background idle-TTL reaper (`SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS`, default 60s) on disconnect or process kill, during graceful shutdown and tenant deletion, and via orphan `dump_` pin cleanup on primary startup and HA failover.
+
+- **CLI Logical Backup & Atomic Publish (`simpledb-cli`)**:
+  - Migrated `simpledb-cli dump` from full-table `SELECT *` `/v1/query/stream` to the pinned paginated `/v1/dump/sessions` API while keeping existing CLI flags and SQL/JSONL output formats unchanged.
+  - Writes to a unique hidden temporary file in the target directory, flushes and `sync_all`s after all pages and DDLs succeed, and publishes atomically via `rename`; any read error, pruned snapshot, or disk-write failure removes the temporary file, closes the dump session pin, preserves any existing backup file intact, and exits non-zero.
+
+- **Tests (`simpledb-storage`, `simpledb-bin`)**:
+  - Added storage unit tests (`test_scan_raw_budgeted_memtable_sst_and_merge`) and 5 end-to-end acceptance tests (`crates/simpledb-bin/tests/logical_dump_e2e.rs`) covering 20,000–40,000 row large-TEXT export/restore under the default 64 MiB quota, concurrent DML + compaction consistency (composite PK, implicit `_rowid`, large `TEXT`/`BLOB`/off-page `JSON`, generated columns, FKs, views, triggers), oversized single-row diagnostics, disconnect/`SIGKILL`/disk-limit recovery, and router-proxied dumps.
+
+---
+
 ## [1.6.0] - 2026-12-09
 
 ### Fixed (5 Rounds of Deep P0 / P1 Correctness, Durability, Security & Concurrency Hardening)

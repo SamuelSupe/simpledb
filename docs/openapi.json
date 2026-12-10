@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -186,6 +186,69 @@
         "summary": "Structured tenant schema introspection (databases, tables, columns, indexes, FKs, checks, views, triggers) with optional as_of_lsn / tx_id",
         "security": [{ "TenantApiKey": [] }],
         "responses": { "200": { "description": "Structured schema response" } }
+      }
+    },
+    "/v1/dump/sessions": {
+      "post": {
+        "tags": ["Backup & Dump"],
+        "summary": "Create a pinned-snapshot logical dump session at a durable LSN (or explicit as_of_lsn) and return FK-ordered table DDLs, views, and triggers",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "database": { "type": "string" },
+                  "as_of_lsn": { "type": "integer", "format": "uint64" },
+                  "ttl_secs": { "type": "integer", "format": "uint64" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Dump session created with pinned snapshot LSN and consistent metadata" },
+          "500": { "description": "Requested as_of_lsn precedes compacted GC watermark" }
+        }
+      }
+    },
+    "/v1/dump/sessions/{session_id}/scan": {
+      "post": {
+        "tags": ["Backup & Dump"],
+        "summary": "Scan the next budgeted batch of rows for a table in a pinned dump session by primary key or implicit _rowid cursor",
+        "security": [{ "TenantApiKey": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["table"],
+                "properties": {
+                  "table": { "type": "string" },
+                  "after_key_b64": { "type": "string" },
+                  "max_rows": { "type": "integer" },
+                  "max_bytes": { "type": "integer" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Paginated row batch with has_more flag, next_key_b64 cursor, and peak_batch_memory_bytes" },
+          "404": { "description": "Dump session not found or expired" },
+          "408": { "description": "Single row exceeds query memory budget (error reports table and PK/_rowid)" }
+        }
+      }
+    },
+    "/v1/dump/sessions/{session_id}": {
+      "delete": {
+        "tags": ["Backup & Dump"],
+        "summary": "Close a logical dump session and immediately release its pinned snapshot",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Dump session closed and snapshot pin released" } }
       }
     },
     "/v1/openapi.json": { "get": { "tags": ["Observability"], "summary": "OpenAPI 3.1.0 machine-readable specification", "responses": { "200": { "description": "OpenAPI JSON" } } } },

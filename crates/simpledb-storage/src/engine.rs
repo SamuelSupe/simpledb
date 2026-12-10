@@ -12,6 +12,7 @@ use crate::store::{ConditionalPutError, ObjectStoreClient, ObjectStoreMetricsSna
 use crate::wal::{ReplicationEvent, TxnWalRecord, WalRingBuffer, WalSegment, WriteOp, WriteOpStream, epoch_wal_path, wal_path};
 const INLINE_SSE_WAL_MAX_BYTES: usize = 256 * 1024; const TENANT_CAT_SHARDS: usize = 64;
 type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>; pub type ElrReleaseFn = Box<dyn FnOnce() + Send>;
+#[derive(Debug, Clone, Default)] pub struct ScanPage { pub entries: Vec<(Bytes, Bytes)>, pub has_more: bool }
 #[derive(Debug, Clone, Default)] pub struct StorageMetricsSnapshot {
     pub visible_lsn: Lsn, pub durable_lsn: Lsn, pub writer_epoch: Epoch, pub manifest_id: u64,
     pub active_memtable_bytes: usize, pub l0_sst_count: usize, pub l1_sst_count: usize, pub l2_plus_sst_count: usize,
@@ -32,6 +33,20 @@ type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>; pub type ElrReleaseFn = B
     async fn scan_raw(&self, start_key: &[u8], end_key: &[u8], read_ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>>;
     async fn scan_raw_limit(&self, start_key: &[u8], end_key: &[u8], read_ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> {
         let mut out = self.scan_raw(start_key, end_key, read_ts).await?; out.truncate(limit); Ok(out) }
+    async fn scan_raw_budgeted(&self, start_key: &[u8], end_key: &[u8], read_ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> {
+        if max_rows == 0 || start_key >= end_key { return Ok(ScanPage::default()); }
+        let raw = self.scan_raw_limit(start_key, end_key, read_ts, max_rows.saturating_add(1)).await?;
+        let (mut out, mut used_bytes, mut has_more) = (Vec::with_capacity(max_rows.min(raw.len())), 0usize, false);
+        for (k, v) in raw {
+            let entry_bytes = k.len().saturating_add(v.len()).saturating_add(64);
+            if !out.is_empty() && (out.len() >= max_rows || used_bytes.saturating_add(entry_bytes) > max_bytes) {
+                has_more = true; break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_bytes);
+            out.push((k, v));
+        }
+        Ok(ScanPage { entries: out, has_more })
+    }
     async fn scan_raw_ordered(&self, start_key: &[u8], end_key: &[u8], read_ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> {
         if !reverse { return match limit { Some(l) => self.scan_raw_limit(start_key, end_key, read_ts, l).await, None => self.scan_raw(start_key, end_key, read_ts).await }; }
         let mut out = self.scan_raw(start_key, end_key, read_ts).await?; out.reverse(); if let Some(l) = limit { out.truncate(l); } Ok(out)
@@ -50,6 +65,7 @@ type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>; pub type ElrReleaseFn = B
     async fn drop_tenant(&self, _tid: TenantId) -> DbResult<()> { Err(DbError::ReadOnly) }
     async fn pin_snapshot(&self, _name: String, _lsn: Lsn) -> DbResult<()> { Err(DbError::ReadOnly) }
     async fn unpin_snapshot(&self, _name: &str) -> DbResult<()> { Err(DbError::ReadOnly) }
+    fn pinned_snapshots(&self) -> Vec<(String, Lsn)> { Vec::new() }
     async fn clear_orphan_pins(&self, _prefixes: &[&str]) -> DbResult<usize> { Err(DbError::ReadOnly) }
     async fn flush_memtable(&self) -> DbResult<()> { Err(DbError::ReadOnly) }
     async fn compact_now(&self, _safe_gc_ts: Lsn) -> DbResult<()> { Err(DbError::ReadOnly) } }
@@ -77,6 +93,9 @@ impl TenantScopedStorage { pub fn new(engine: Arc<dyn StorageEngine>, tenant_id:
     pub async fn scan_limit(&self, s: &[u8], e: &[u8], ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> {
         let (cs, ce) = self.clamp(s, e);
         if cs >= ce || limit == 0 { Ok(Vec::new()) } else { self.engine.scan_raw_limit(cs, ce, ts, limit).await } }
+    pub async fn scan_budgeted(&self, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> {
+        let (cs, ce) = self.clamp(s, e);
+        if cs >= ce || max_rows == 0 { Ok(ScanPage::default()) } else { self.engine.scan_raw_budgeted(cs, ce, ts, max_rows, max_bytes).await } }
     pub async fn scan_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> {
         let (cs, ce) = self.clamp(s, e);
         if cs >= ce || limit == Some(0) { Ok(Vec::new()) } else { self.engine.scan_raw_ordered(cs, ce, ts, limit, reverse).await } }
@@ -293,6 +312,108 @@ impl LsmCore {
             }
         Ok(self.scan_core(start, end, None, read_ts, limit, true).await?.into_iter().filter_map(|(k, v)| match v { EntryValue::Put(b) => Some((k, b)), EntryValue::Delete => None }).collect())
         }
+    async fn scan_range_budgeted(&self, start: &[u8], end: &[u8], read_ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> {
+        if start >= end || max_rows == 0 { return Ok(ScanPage::default()); }
+        let mem_budgeted = |active: &MemTable, dropped: &BTreeMap<TenantId, Lsn>| -> ScanPage {
+            let (mut out, mut used_bytes, mut has_more) = (Vec::with_capacity(max_rows.min(1024)), 0usize, false);
+            let _ = active.visit_puts_filtered::<()>(start, end, read_ts, |uk, _| is_dropped_at(dropped, uk, read_ts), |raw, ulen, val| {
+                let entry_bytes = ulen.saturating_add(val.len()).saturating_add(64);
+                if !out.is_empty() && (out.len() >= max_rows || used_bytes.saturating_add(entry_bytes) > max_bytes) {
+                    has_more = true;
+                    return Ok(false);
+                }
+                used_bytes = used_bytes.saturating_add(entry_bytes);
+                out.push((raw.slice(..ulen), val.clone()));
+                Ok(true)
+            });
+            ScanPage { entries: out, has_more }
+        };
+        if let Some((active, manifest)) = self.mem_only_snapshot(start, end, false, read_ts) {
+            return Ok(mem_budgeted(&active, &manifest.dropped_tenants));
+        }
+        let (active, imms, manifest) = {
+            let g = self.state.read();
+            if read_ts < g.manifest.min_retained_gc_ts {
+                return Err(DbError::Storage(format!("snapshot read_ts {read_ts} precedes compacted GC watermark {} (historical MVCC versions were pruned)", g.manifest.min_retained_gc_ts)));
+            }
+            (g.active.clone(), g.immutables.iter().cloned().collect::<Vec<_>>(), g.manifest.clone())
+        };
+        let l0_ssts: Vec<SstMeta> = manifest.l0_ssts.iter()
+            .filter(|s| s.min_ts <= read_ts && s.max_user_key.as_ref() >= start && s.min_user_key.as_ref() < end).cloned().collect();
+        let mut lvl_groups: Vec<(Vec<SstMeta>, bool)> = Vec::with_capacity(manifest.levels.len());
+        let mut total_ssts = l0_ssts.len();
+        for lvl in &manifest.levels {
+            let matching: Vec<SstMeta> = lvl.iter()
+                .filter(|s| s.min_ts <= read_ts && s.max_user_key.as_ref() >= start && s.min_user_key.as_ref() < end).cloned().collect();
+            if !matching.is_empty() {
+                total_ssts += matching.len();
+                let disjoint = matching.len() > 1 && matching.windows(2).all(|w| w[0].max_user_key < w[1].min_user_key);
+                lvl_groups.push((matching, disjoint));
+            }
+        }
+        let dropped = &manifest.dropped_tenants;
+        if imms.is_empty() && total_ssts == 0 {
+            return Ok(mem_budgeted(&active, dropped));
+        }
+        if active.is_empty() && imms.is_empty() && total_ssts == 1 {
+            let single = l0_ssts.first().or_else(|| lvl_groups.first().and_then(|(v, _)| v.first())).unwrap();
+            let r = SstReader::open(self.store.clone(), self.cache.clone(), single, self.cfg.sst_small_whole_read_bytes).await?;
+            let (entries, has_more) = r.scan_puts_budgeted(start, end, read_ts, max_rows, max_bytes, |uk, _| is_dropped_at(dropped, uk, read_ts)).await?;
+            return Ok(ScanPage { entries, has_more });
+        }
+        let mut sources: Vec<ScanMergeSource> = Vec::with_capacity(1 + imms.len() + l0_ssts.len() + lvl_groups.len());
+        if !active.is_empty() { sources.push(ScanMergeSource::Mem(active.cursor_range(start, end))); }
+        for imm in imms.into_iter().rev() { if !imm.is_empty() { sources.push(ScanMergeSource::Mem(imm.cursor_range(start, end))); } }
+        let mut eager_ssts = l0_ssts;
+        for (matching, disjoint) in lvl_groups {
+            if disjoint {
+                sources.push(ScanMergeSource::Concat(Box::new(ConcatScanSstCursor::new(self.store.clone(), self.cache.clone(), self.cfg.sst_small_whole_read_bytes, matching, start, end))));
+            } else {
+                eager_ssts.extend(matching);
+            }
+        }
+        let opened: Vec<SstReader> = stream::iter(eager_ssts).map(|sst| {
+            let (st, ca, sm) = (self.store.clone(), self.cache.clone(), self.cfg.sst_small_whole_read_bytes);
+            async move { SstReader::open(st, ca, &sst, sm).await }
+        }).buffered(16).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?;
+        for reader in opened { sources.push(ScanMergeSource::Sst(Box::new(reader.into_cursor_range(start, end)))); }
+        let (mut heap, mut pending_vals) = (BinaryHeap::with_capacity(sources.len()), vec![None; sources.len()]);
+        for (idx, src) in sources.iter_mut().enumerate() {
+            if let Some((ikey, val)) = src.next_internal(None).await? {
+                pending_vals[idx] = Some(val);
+                heap.push(Reverse((InternalKey::from_raw(ikey), idx)));
+            }
+        }
+        let (mut out, mut emitted_uk, mut used_bytes, mut has_more) = (Vec::with_capacity(max_rows.min(1024)), None::<Bytes>, 0usize, false);
+        while let Some(Reverse((InternalKey(ikey), src_idx))) = heap.pop() {
+            let val = pending_vals[src_idx].take().expect("pending scan value");
+            let (uk, ts) = decode_mvcc_key(&ikey)?;
+            if emitted_uk.as_deref() == Some(uk) || ts > read_ts {
+                let skip = (emitted_uk.as_deref() == Some(uk)).then_some(uk);
+                if let Some((nk, nv)) = sources[src_idx].next_internal(skip).await? {
+                    pending_vals[src_idx] = Some(nv);
+                    heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+                }
+                continue;
+            }
+            let resolved_uk = ikey.slice(..uk.len());
+            if let Some((nk, nv)) = sources[src_idx].next_internal(Some(&resolved_uk)).await? {
+                pending_vals[src_idx] = Some(nv);
+                heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
+            }
+            emitted_uk = Some(resolved_uk.clone());
+            if is_dropped_at(dropped, &resolved_uk, read_ts) { continue; }
+            let EntryValue::Put(b) = val else { continue; };
+            let entry_bytes = resolved_uk.len().saturating_add(b.len()).saturating_add(64);
+            if !out.is_empty() && (out.len() >= max_rows || used_bytes.saturating_add(entry_bytes) > max_bytes) {
+                has_more = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_bytes);
+            out.push((resolved_uk, b));
+        }
+        Ok(ScanPage { entries: out, has_more })
+    }
     async fn scan_range_reverse(&self, start: &[u8], end: &[u8], read_ts: Lsn, limit: Option<usize>) -> DbResult<Vec<(Bytes, Bytes)>> {
         if start >= end || limit == Some(0) { return Ok(Vec::new()); }
         let (active, imms, manifest) = {
@@ -982,6 +1103,7 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
     async fn get_latest_commit_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<Lsn>> { self.inner.check_unfenced()?; Ok(self.inner.core.read_entry(k, ts).await?.map(|(t, _)| t)) }
     async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> { self.inner.check_unfenced()?; self.inner.core.scan_range_limit(s, e, ts, None).await }
     async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> { self.inner.check_unfenced()?; self.inner.core.scan_range_limit(s, e, ts, Some(limit)).await }
+    async fn scan_raw_budgeted(&self, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> { self.inner.check_unfenced()?; self.inner.core.scan_range_budgeted(s, e, ts, max_rows, max_bytes).await }
     async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> { self.inner.check_unfenced()?; self.inner.core.scan_range_ordered(s, e, ts, limit, reverse).await }
     fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.inner.core.approx_range_entries(s, e) }
     async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> DbResult<Vec<(Bytes, Option<Bytes>)>> { self.inner.check_unfenced()?; self.inner.core.scan_changes_since(s, e, a, u).await }
@@ -1025,6 +1147,7 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))? }
     async fn pin_snapshot(&self, name: String, lsn: Lsn) -> DbResult<()> { self.inner.install_manifest(self.inner.manifest_coord.update(|m| { m.pinned_snapshots.insert(name, lsn); }).await?); Ok(()) }
     async fn unpin_snapshot(&self, name: &str) -> DbResult<()> { self.inner.install_manifest(self.inner.manifest_coord.update(|m| { m.pinned_snapshots.remove(name); }).await?); Ok(()) }
+    fn pinned_snapshots(&self) -> Vec<(String, Lsn)> { self.inner.core.state.read().manifest.pinned_snapshots.iter().map(|(k, &v)| (k.clone(), v)).collect() }
     async fn clear_orphan_pins(&self, prefixes: &[&str]) -> DbResult<usize> {
         let mut removed = 0usize;
         let pfx_owned: Vec<String> = prefixes.iter().map(|s| (*s).to_string()).collect();
@@ -1195,6 +1318,8 @@ macro_rules! retry_replica {
     async fn get_latest_commit_ts(&self, k: &[u8], ts: Lsn) -> DbResult<Option<Lsn>> { Ok(retry_replica!(self, ts, self.core.read_entry(k, ts))?.map(|(t, _)| t)) }
     async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_limit(s, e, ts, None)) }
     async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, limit: usize) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_limit(s, e, ts, Some(limit))) }
+    async fn scan_raw_budgeted(&self, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> { retry_replica!(self, ts, self.core.scan_range_budgeted(s, e, ts, max_rows, max_bytes)) }
+    fn pinned_snapshots(&self) -> Vec<(String, Lsn)> { self.core.state.read().manifest.pinned_snapshots.iter().map(|(k, &v)| (k.clone(), v)).collect() }
     async fn scan_raw_ordered(&self, s: &[u8], e: &[u8], ts: Lsn, limit: Option<usize>, reverse: bool) -> DbResult<Vec<(Bytes, Bytes)>> { retry_replica!(self, ts, self.core.scan_range_ordered(s, e, ts, limit, reverse)) }
     fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.core.approx_range_entries(s, e) }
     async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> DbResult<Vec<(Bytes, Option<Bytes>)>> { retry_replica!(self, a.min(u), self.core.scan_changes_since(s, e, a, u)) }
