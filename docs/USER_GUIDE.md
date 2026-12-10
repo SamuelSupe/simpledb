@@ -406,9 +406,10 @@ UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.d
 DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
 INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
 
--- 4. 在线 ALTER TABLE 与 RENAME TABLE
+-- 4. 在线 ALTER TABLE（含只升不降 AUTO_INCREMENT 水位设置）与 RENAME TABLE
 ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
 ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE employees AUTO_INCREMENT = 1001;
 ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
 ALTER TABLE employees RENAME TO staff;
 
@@ -535,7 +536,8 @@ curl -sS -X POST http://127.0.0.1:8000/v1/tx/batch \
 
 `simpledb-cli dump` 通过服务端固定快照会话（`/v1/dump/sessions`）执行无损逻辑导出，具有以下保障：
 
-- **全局一致快照与防回收 Pin**：开始导出时自动选定已持久化的 `durable_lsn`（或校验显式 `--as-of-lsn` 未被 Compaction 回收，否则启动阶段立即报错），复用 `pin_snapshot` 保留快照直至导出完成或空闲超时（服务端默认 60 秒，可通过 `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS` 调整）。表结构（按外键拓扑排序）、数据（含 `TEXT`/`BLOB`/离页 `JSON`）、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。
+- **全局一致快照与防回收 Pin**：开始导出时自动选定已持久化的 `durable_lsn`（或校验显式 `--as-of-lsn` 未被 Compaction 回收，否则启动阶段立即报错），复用 `pin_snapshot` 保留快照直至导出完成或空闲超时（服务端默认 60 秒，可通过 `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS` 调整）。表结构、数据（含 `TEXT`/`BLOB`/离页 `JSON`）、自增号段上界、外键约束、视图与触发器全部从同一 LSN 读取，导出期间并发读写与 Compaction 不影响一致性。
+- **分阶段无损恢复（自引用/循环外键 + 自增水位保护）**：备份按 **建表（不含外键，保留主键/唯一键/索引）→ 导入数据 → `ALTER TABLE ... AUTO_INCREMENT = N` 恢复序列水位 → `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...` 分批校验并恢复外键 → 视图与触发器** 顺序输出（SQL 与 JSONL 均支持）。自引用与跨表循环外键无需手工调整导入顺序，大表外键校验按列裁剪并分批读取以受控在默认 64 MiB 内存配额内，且自增水位只升不降并同步持久化，避免恢复后复用已删除的自增 ID。
 - **按主键 / `_rowid` 预算分批**：在存储扫描层限制每批行数与字节数，从上一批最后存储键继续推进（支持复合主键与无显式主键表的内部 `_rowid`），并将扫描、解码与序列化纳入每批内存预算。在默认 64 MiB 查询内存配额下大表导出仅增加批次数而不膨胀峰值内存；若单行本身超预算则明确报告表名和主键/`_rowid`。
 - **原子发布备份文件**：先写入目标路径同目录的隐藏临时文件，全部页读取、写入并 `sync_all` 成功后原子重命名为 `--output`；若中途读取失败、快照失效或磁盘写满，自动清理临时文件、释放服务端快照 Pin、保留原有备份文件完好并返回非零退出码。
 

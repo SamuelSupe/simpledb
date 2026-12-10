@@ -71,6 +71,235 @@ impl TwoStackSum { fn new() -> Self { Self { front: Vec::new(), back: Vec::new()
         if self.front.is_empty() { while let Some((v, _)) = self.back.pop() { let acc = self.front.last().map_or(v, |&(_, s)| s + v); self.front.push((v, acc)); } }
         let _ = self.front.pop(); }
     fn sum(&self) -> f64 { self.front.last().map_or(0.0, |&(_, s)| s) + self.back.last().map_or(0.0, |&(_, s)| s) } }
+
+/// Signed 256-bit two's-complement integer for exact fixed-scale Decimal prefix sums.
+/// Any `Decimal` scaled up to `10^28` has magnitude `< 2^190`, so prefix sums over any
+/// in-memory partition cannot overflow `I256`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct I256([u64; 4]);
+
+impl I256 {
+    const ZERO: Self = Self([0; 4]);
+
+    #[inline]
+    fn wrapping_add(self, rhs: Self) -> Self {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let sum = (self.0[i] as u128) + (rhs.0[i] as u128) + carry;
+            out[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        Self(out)
+    }
+
+    #[inline]
+    fn wrapping_neg(self) -> Self {
+        Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]]).wrapping_add(Self([1, 0, 0, 0]))
+    }
+
+    #[inline]
+    fn wrapping_sub(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs.wrapping_neg())
+    }
+
+    #[inline]
+    fn abs_u256(self) -> (bool, [u64; 4]) {
+        let neg = (self.0[3] >> 63) != 0;
+        (neg, if neg { self.wrapping_neg().0 } else { self.0 })
+    }
+
+    fn from_decimal_at_scale(d: Decimal, target_scale: u32) -> Self {
+        let shift = target_scale.saturating_sub(d.scale());
+        let m = d.mantissa();
+        let neg = m < 0;
+        let mag = m.unsigned_abs();
+        let mut u = [mag as u64, (mag >> 64) as u64, 0, 0];
+        if shift > 0 {
+            let s1 = shift.min(19);
+            u = mul_u256_u64(u, 10u64.pow(s1)).0;
+            if shift > 19 {
+                u = mul_u256_u64(u, 10u64.pow(shift - 19)).0;
+            }
+        }
+        if neg { Self(u).wrapping_neg() } else { Self(u) }
+    }
+}
+
+#[inline]
+fn mul_u256_u64(a: [u64; 4], m: u64) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let prod = (a[i] as u128) * (m as u128) + carry;
+        out[i] = prod as u64;
+        carry = prod >> 64;
+    }
+    (out, carry as u64)
+}
+
+#[inline]
+fn add_u256_u64(mut a: [u64; 4], v: u64) -> ([u64; 4], bool) {
+    let mut carry = v as u128;
+    for limb in &mut a {
+        let sum = (*limb as u128) + carry;
+        *limb = sum as u64;
+        carry = sum >> 64;
+        if carry == 0 { break; }
+    }
+    (a, carry != 0)
+}
+
+#[inline]
+fn div_rem_u256_u64(a: [u64; 4], d: u64) -> ([u64; 4], u64) {
+    let mut q = [0u64; 4];
+    let mut rem = 0u128;
+    let du = d as u128;
+    for i in (0..4).rev() {
+        let cur = (rem << 64) | (a[i] as u128);
+        q[i] = (cur / du) as u64;
+        rem = cur % du;
+    }
+    (q, rem as u64)
+}
+
+#[inline]
+fn fits_96(a: [u64; 4]) -> bool {
+    a[2] == 0 && a[3] == 0 && (a[1] >> 32) == 0
+}
+
+fn u256_to_decimal_exact(neg: bool, mut mag: [u64; 4], mut scale: u32) -> Option<Decimal> {
+    if mag == [0; 4] {
+        return Some(Decimal::from_parts(0, 0, 0, false, scale));
+    }
+    while scale > 0 && !fits_96(mag) {
+        let (q, rem) = div_rem_u256_u64(mag, 10);
+        if rem != 0 { return None; }
+        mag = q;
+        scale -= 1;
+    }
+    if !fits_96(mag) { return None; }
+    Some(Decimal::from_parts(mag[0] as u32, (mag[0] >> 32) as u32, mag[1] as u32, neg, scale))
+}
+
+fn u256_to_decimal_rounded(neg: bool, mut mag: [u64; 4], mut scale: u32, mut sticky: bool) -> Option<Decimal> {
+    if mag == [0; 4] {
+        return Some(Decimal::from_parts(0, 0, 0, false, scale));
+    }
+    let mut last_digit = 0u64;
+    let mut shifted = false;
+    while scale > 0 && !fits_96(mag) {
+        if shifted && last_digit != 0 { sticky = true; }
+        let (q, rem) = div_rem_u256_u64(mag, 10);
+        mag = q;
+        last_digit = rem;
+        scale -= 1;
+        shifted = true;
+    }
+    if shifted {
+        let round_up = last_digit > 5 || (last_digit == 5 && (sticky || (mag[0] & 1) != 0));
+        if round_up {
+            let (inc, ov) = add_u256_u64(mag, 1);
+            if ov { return None; }
+            mag = inc;
+            if !fits_96(mag) {
+                if scale == 0 { return None; }
+                let (q, rem) = div_rem_u256_u64(mag, 10);
+                mag = q;
+                scale -= 1;
+                if rem > 5 || (rem == 5 && (mag[0] & 1) != 0) {
+                    let (inc2, _) = add_u256_u64(mag, 1);
+                    mag = inc2;
+                }
+            }
+        }
+    }
+    if !fits_96(mag) { return None; }
+    Some(Decimal::from_parts(mag[0] as u32, (mag[0] >> 32) as u32, mag[1] as u32, neg, scale))
+}
+
+fn i256_avg_to_decimal(sum: I256, scale: u32, cnt: u64) -> Option<Decimal> {
+    let (neg, mag) = sum.abs_u256();
+    if let Some(d_sum) = u256_to_decimal_exact(neg, mag, scale)
+        && let Some(avg) = d_sum.checked_div(Decimal::from(cnt))
+    {
+        return Some(avg);
+    }
+    let (mut q, mut rem) = div_rem_u256_u64(mag, cnt);
+    let mut s = scale;
+    let cnt128 = cnt as u128;
+    while rem != 0 && s < 28 {
+        let (q10, ov) = mul_u256_u64(q, 10);
+        if ov != 0 { break; }
+        let rem10 = (rem as u128) * 10;
+        let digit = (rem10 / cnt128) as u64;
+        let new_rem = (rem10 % cnt128) as u64;
+        let (cand, ov2) = add_u256_u64(q10, digit);
+        if ov2 || !fits_96(cand) { break; }
+        q = cand;
+        rem = new_rem;
+        s += 1;
+    }
+    let sticky = if fits_96(q) {
+        if rem != 0 {
+            let twice_rem = (rem as u128) * 2;
+            if twice_rem > cnt128 || (twice_rem == cnt128 && (q[0] & 1) != 0) {
+                let (inc, ov) = add_u256_u64(q, 1);
+                if ov { return None; }
+                q = inc;
+            }
+        }
+        false
+    } else {
+        rem != 0
+    };
+    u256_to_decimal_rounded(neg, q, s, sticky)
+}
+
+enum WinNum {
+    Float(f64),
+    Exact { dec: Decimal, is_i64: bool },
+}
+
+#[inline]
+fn unwrap_win_datum(v: &Datum) -> Option<Datum> {
+    if v.is_null() { return None; }
+    if let Datum::Jsonb(j) = v && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() {
+        let d = j.as_ref().to_datum();
+        return (!d.is_null()).then_some(d);
+    }
+    Some(v.clone())
+}
+
+#[inline]
+fn classify_win_num(v: &Datum) -> WinNum {
+    match v {
+        Datum::Float64(f) => WinNum::Float(*f),
+        Datum::Int64(i) => WinNum::Exact { dec: Decimal::from(*i), is_i64: true },
+        Datum::Decimal(d) => WinNum::Exact { dec: *d, is_i64: false },
+        other => {
+            if let Some(d) = other.as_decimal() { WinNum::Exact { dec: d, is_i64: false } }
+            else if let Some(f) = other.as_f64() { WinNum::Float(f) }
+            else { WinNum::Exact { dec: Decimal::ZERO, is_i64: false } }
+        }
+    }
+}
+
+fn finalize_exact_window_agg(fname: &str, sum: I256, scale: u32, cnt: u64, all_i64: bool) -> DbResult<Datum> {
+    if fname == "AVG" {
+        let avg = i256_avg_to_decimal(sum, scale, cnt)
+            .ok_or_else(|| DbError::DataOutOfRange("window aggregate AVG overflow".into()))?;
+        return Ok(Datum::Decimal(avg));
+    }
+    let (neg, mag) = sum.abs_u256();
+    let dec = u256_to_decimal_rounded(neg, mag, scale, false)
+        .ok_or_else(|| DbError::DataOutOfRange("window aggregate DECIMAL overflow".into()))?;
+    if all_i64 {
+        Ok(dec.to_i64().map(Datum::Int64).unwrap_or_else(|| Datum::Decimal(dec.normalize())))
+    } else {
+        Ok(Datum::Decimal(dec))
+    }
+}
 fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &crate::qos::QueryQos) -> DbResult<(Vec<Datum>, Collation)> { let n = rows.len();
     let (fname, arg_exprs) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
     let is_distinct = matches!(&func.args, FunctionArguments::List(l) if matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct)));
@@ -212,61 +441,102 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
                     let (lo, hi) = get_bounds(pos)?;
                     if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
                     let hi = hi.min(plen - 1);
-                    let (mut seen, mut cnt, mut has_float, mut has_dec, mut all_i64, mut f_sum, mut d_sum) = (HashSet::new(), 0u64, false, false, true, 0.0f64, Decimal::ZERO);
-                    for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
-                        if !is_inc(p) || v.is_null() || !seen.insert(normalize_datum_for_collation(v, arg0_col)) { continue; }
-                        cnt += 1;
-                        if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
-                        if has_float { f_sum += v.as_f64().unwrap_or(0.0); }
-                        else if let Datum::Float64(f) = v { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + *f; }
-                        else if let Some(dec) = v.as_decimal() && let Some(nx) = d_sum.checked_add(dec) { d_sum = nx; }
-                        else { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + v.as_f64().unwrap_or(0.0); }
+                    let mut seen = HashSet::new();
+                    let mut vals = Vec::new();
+                    let (mut has_float, mut all_i64, mut max_scale) = (false, true, 0u32);
+                    for (p, raw_v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
+                        if !is_inc(p) { continue; }
+                        let Some(v) = unwrap_win_datum(raw_v) else { continue; };
+                        if !seen.insert(normalize_datum_for_collation(&v, arg0_col)) { continue; }
+                        match classify_win_num(&v) {
+                            WinNum::Float(f) => { has_float = true; all_i64 = false; vals.push(WinNum::Float(f)); }
+                            WinNum::Exact { dec, is_i64 } => {
+                                if !is_i64 { all_i64 = false; }
+                                max_scale = max_scale.max(dec.scale());
+                                vals.push(WinNum::Exact { dec, is_i64 });
+                            }
+                        }
                     }
+                    let cnt = vals.len() as u64;
                     if cnt == 0 { out[ri] = Datum::Null; continue; }
-                    out[ri] = if has_float { Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum }) }
-                    else if fname == "AVG" {
-                        if has_dec { d_sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(d_sum.to_f64().unwrap_or(0.0) / cnt as f64)) }
-                        else { Datum::Float64(d_sum.to_f64().unwrap_or(0.0) / cnt as f64) }
-                    } else if all_i64 { d_sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(d_sum)) }
-                    else if has_dec { Datum::Decimal(d_sum) } else { Datum::Float64(d_sum.to_f64().unwrap_or(0.0)) };
+                    if has_float {
+                        let f_sum: f64 = vals.iter().map(|n| match *n { WinNum::Float(f) => f, WinNum::Exact { dec, .. } => dec.to_f64().unwrap_or(0.0) }).sum();
+                        out[ri] = Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum });
+                    } else {
+                        let mut sum = I256::ZERO;
+                        for n in &vals {
+                            if let WinNum::Exact { dec, .. } = *n {
+                                sum = sum.wrapping_add(I256::from_decimal_at_scale(dec, max_scale));
+                            }
+                        }
+                        out[ri] = finalize_exact_window_agg(&fname, sum, max_scale, cnt, all_i64)?;
+                    }
                 }
             } else {
-                let (mut pcnt, mut pdec, mut all_i64, mut has_dec) = (Vec::with_capacity(plen + 1), Some(Vec::with_capacity(plen + 1)), true, false);
-                pcnt.push(0u64); if let Some(ref mut pd) = pdec { pd.push(Decimal::ZERO); }
-                let (mut cnt_acc, mut d_acc) = (0u64, Decimal::ZERO); for (p, v) in vs.iter().enumerate() { if is_inc(p) && !v.is_null() { cnt_acc += 1;
-                if matches!(v, Datum::Decimal(_)) { has_dec = true; all_i64 = false; } else if !matches!(v, Datum::Int64(_)) { all_i64 = false; }
-                if matches!(v, Datum::Float64(_)) { pdec = None; }
-                else if let Some(ref mut pd) = pdec { if let Some(dec) = v.as_decimal() && let Some(nx) = d_acc.checked_add(dec) { d_acc = nx; pd.push(d_acc); } else { pdec = None; } }
-                } else if let Some(ref mut pd) = pdec { pd.push(d_acc); } pcnt.push(cnt_acc); }
-                if let Some(pd) = pdec { for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
-                if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; } let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo];
-                if cnt == 0 { out[ri] = Datum::Null; continue; }
-                let sum_opt = pd[hi + 1].checked_sub(pd[lo]).or_else(|| {
-                    let mut acc = Decimal::ZERO;
-                    for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
-                        if is_inc(p) && !v.is_null() { acc = acc.checked_add(v.as_decimal()?)?; }
+                let mut parsed: Vec<Option<WinNum>> = Vec::with_capacity(plen);
+                let mut max_scale = 0u32;
+                let mut any_float = false;
+                for (p, raw_v) in vs.iter().enumerate() {
+                    if !is_inc(p) { parsed.push(None); continue; }
+                    let Some(v) = unwrap_win_datum(raw_v) else { parsed.push(None); continue; };
+                    let num = classify_win_num(&v);
+                    match num {
+                        WinNum::Float(_) => any_float = true,
+                        WinNum::Exact { dec, .. } => max_scale = max_scale.max(dec.scale()),
                     }
-                    Some(acc)
-                });
-                out[ri] = match sum_opt {
-                    Some(sum) => if fname == "AVG" {
-                        if has_dec { sum.checked_div(Decimal::from(cnt)).map(Datum::Decimal).unwrap_or_else(|| Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64)) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0) / cnt as f64) }
-                    } else if all_i64 { sum.to_i64().map(Datum::Int64).unwrap_or(Datum::Decimal(sum)) } else if has_dec { Datum::Decimal(sum) } else { Datum::Float64(sum.to_f64().unwrap_or(0.0)) },
-                    None => {
-                        let mut f_sum = 0.0f64;
-                        for (p, v) in vs.iter().enumerate().take(hi + 1).skip(lo) {
-                            if is_inc(p) && !v.is_null() { f_sum += v.as_f64().unwrap_or(0.0); }
+                    parsed.push(Some(num));
+                }
+                let mut pcnt = Vec::with_capacity(plen + 1);
+                let mut pfloat = Vec::with_capacity(plen + 1);
+                let mut pnon_i64 = Vec::with_capacity(plen + 1);
+                let mut pexact = Vec::with_capacity(plen + 1);
+                pcnt.push(0u64);
+                pfloat.push(0u64);
+                pnon_i64.push(0u64);
+                pexact.push(I256::ZERO);
+                let (mut cnt_acc, mut float_acc, mut non_i64_acc, mut exact_acc) = (0u64, 0u64, 0u64, I256::ZERO);
+                for item in &parsed {
+                    match item {
+                        Some(WinNum::Float(_)) => { cnt_acc += 1; float_acc += 1; non_i64_acc += 1; }
+                        Some(WinNum::Exact { dec, is_i64 }) => {
+                            cnt_acc += 1;
+                            if !*is_i64 { non_i64_acc += 1; }
+                            exact_acc = exact_acc.wrapping_add(I256::from_decimal_at_scale(*dec, max_scale));
                         }
-                        Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum })
+                        None => {}
                     }
-                };
-                } } else { let fvals: Vec<f64> = vs.iter().enumerate().map(|(p, v)| if is_inc(p) && !v.is_null() { v.as_f64().unwrap_or(0.0) } else { 0.0 }).collect();
-                let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize); for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; }
-                let (lo, hi) = get_bounds(pos)?; if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
-                let hi = hi.min(plen - 1); let cnt = pcnt[hi + 1] - pcnt[lo]; if cnt == 0 { out[ri] = Datum::Null; continue; }
-                if lo < ql || hi + 1 < qr || qr < lo { q.clear(); ql = lo; qr = lo; } while qr <= hi { q.push(fvals[qr]); qr += 1; }
-                while ql < lo { q.pop(); ql += 1; } let s = q.sum(); out[ri] = Datum::Float64(if fname == "AVG" { s / cnt as f64 } else { s });
-                } }
+                    pcnt.push(cnt_acc);
+                    pfloat.push(float_acc);
+                    pnon_i64.push(non_i64_acc);
+                    pexact.push(exact_acc);
+                }
+                let fvals: Vec<f64> = if any_float {
+                    parsed.iter().map(|it| match it {
+                        Some(WinNum::Float(f)) => *f,
+                        Some(WinNum::Exact { dec, .. }) => dec.to_f64().unwrap_or(0.0),
+                        None => 0.0,
+                    }).collect()
+                } else { Vec::new() };
+                let (mut q, mut ql, mut qr) = (TwoStackSum::new(), 0usize, 0usize);
+                for (pos, &ri) in part.iter().enumerate() {
+                    if pos & 255 == 0 { qos.check_deadline()?; }
+                    let (lo, hi) = get_bounds(pos)?;
+                    if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
+                    let hi = hi.min(plen - 1);
+                    let cnt = pcnt[hi + 1] - pcnt[lo];
+                    if cnt == 0 { out[ri] = Datum::Null; continue; }
+                    if any_float && pfloat[hi + 1] > pfloat[lo] {
+                        if lo < ql || hi + 1 < qr || qr < lo { q.clear(); ql = lo; qr = lo; }
+                        while qr <= hi { q.push(fvals[qr]); qr += 1; }
+                        while ql < lo { q.pop(); ql += 1; }
+                        let s = q.sum();
+                        out[ri] = Datum::Float64(if fname == "AVG" { s / cnt as f64 } else { s });
+                    } else {
+                        let sum = pexact[hi + 1].wrapping_sub(pexact[lo]);
+                        let all_i64 = pnon_i64[hi + 1] == pnon_i64[lo];
+                        out[ri] = finalize_exact_window_agg(&fname, sum, max_scale, cnt, all_i64)?;
+                    }
+                }
             } } "FIRST_VALUE" | "LAST_VALUE" => {
             let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;
             for (pos, &ri) in part.iter().enumerate() { if pos & 255 == 0 { qos.check_deadline()?; } let (lo, hi) = get_bounds(pos)?;
@@ -320,3 +590,33 @@ fn resolve_frame_bounds(frame: &CompiledFrame, pos: usize, plen: usize, peer_lo:
 fn cmp_datum_slices(a: &[Datum], b: &[Datum], dirs: &[(bool, Option<bool>)], cols: &[Collation]) -> Ordering {
     for (((va, vb), &(asc, nf)), &col) in a.iter().zip(b).zip(dirs).zip(cols) { let o = cmp_one_datum(va, vb, asc, nf, col);
         if o != Ordering::Equal { return o; } } Ordering::Equal }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn i256_prefix_sum_and_avg_exact() {
+        let d5 = Decimal::from_str("50000000000000000000000000000").unwrap();
+        let dm5 = -d5;
+        let d1 = Decimal::from(1);
+        let acc1 = I256::from_decimal_at_scale(d5, 0);
+        let acc2 = acc1.wrapping_add(I256::from_decimal_at_scale(d5, 0)); // 1e29 > Decimal::MAX
+        let acc3 = acc2.wrapping_add(I256::from_decimal_at_scale(dm5, 0));
+        let acc4 = acc3.wrapping_add(I256::from_decimal_at_scale(d1, 0));
+        // Window [d5, dm5, d1] = acc4 - acc1 = 1
+        let w = acc4.wrapping_sub(acc1);
+        assert_eq!(finalize_exact_window_agg("SUM", w, 0, 3, false).unwrap(), Datum::Decimal(d1));
+        // Window [d5, d5] = acc2 overflows Decimal for SUM, but AVG == d5 fits in Decimal!
+        assert!(matches!(finalize_exact_window_agg("SUM", acc2, 0, 2, false), Err(DbError::DataOutOfRange(_))));
+        assert_eq!(finalize_exact_window_agg("AVG", acc2, 0, 2, false).unwrap(), Datum::Decimal(d5));
+        // BIGINT 2^53 + 1 exact AVG
+        let big = Decimal::from(9007199254740993i64);
+        let s_big = I256::from_decimal_at_scale(big, 0);
+        assert_eq!(finalize_exact_window_agg("AVG", s_big, 0, 1, true).unwrap(), Datum::Decimal(big));
+        // Mixed scales: 5e28 (scale 0) at target_scale 4 still converts back cleanly
+        let s_scaled = I256::from_decimal_at_scale(d5, 4);
+        assert_eq!(finalize_exact_window_agg("SUM", s_scaled, 4, 1, false).unwrap(), Datum::Decimal(d5));
+    }
+}

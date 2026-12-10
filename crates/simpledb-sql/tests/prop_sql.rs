@@ -619,21 +619,25 @@ proptest! {
             assert!(sql.execute(&t, opts(), "INSERT INTO alt_c VALUES (1, 1)", &[]).await.is_ok());
             assert!(sql.execute(&t, opts(), "INSERT INTO alt_c VALUES (2, 999)", &[]).await.is_err());
 
-            // 2. Multi-table UPDATE ... JOIN multi-match accumulation + DELETE FROM a USING b
+            // 2. Multi-table UPDATE ... JOIN updates each target row at most once (MySQL semantics) + DELETE FROM a USING b
             sql.execute(&t, opts(), "CREATE TABLE acc (id BIGINT PRIMARY KEY, bal BIGINT)", &[]).await.unwrap();
             sql.execute(&t, opts(), "CREATE TABLE txns (tid BIGINT PRIMARY KEY, aid BIGINT, amt BIGINT)", &[]).await.unwrap();
             for id in 1..=5i64 {
                 sql.execute(&t, opts(), "INSERT INTO acc VALUES (?, 100)", &[Datum::Int64(id)]).await.unwrap();
             }
             let mut oracle: std::collections::BTreeMap<i64, i64> = (1..=5).map(|i| (i, 100)).collect();
+            let mut seen_aid = std::collections::HashSet::new();
             for (i, &(aid, amt)) in deltas.iter().enumerate() {
                 sql.execute(&t, opts(), "INSERT INTO txns VALUES (?, ?, ?)", &[Datum::Int64(i as i64 + 1), Datum::Int64(aid), Datum::Int64(amt)]).await.unwrap();
-                *oracle.get_mut(&aid).unwrap() += amt;
+                if seen_aid.insert(aid) {
+                    *oracle.get_mut(&aid).unwrap() += amt;
+                }
             }
             // ORDER BY / LIMIT on multi-table UPDATE must be rejected cleanly
             assert!(sql.execute(&t, opts(), "UPDATE acc a JOIN txns tx ON a.id = tx.aid SET a.bal = a.bal + tx.amt LIMIT 1", &[]).await.is_err());
-            // Multi-match accumulation: each matching txn adds into live acc.bal!
-            sql.execute(&t, opts(), "UPDATE acc a JOIN txns tx ON a.id = tx.aid SET a.bal = a.bal + tx.amt", &[]).await.unwrap();
+            // Single-update-per-target-row: each matched acc row is updated once (first matching txn), not accumulated!
+            let upd = sql.execute(&t, opts(), "UPDATE acc a JOIN txns tx ON a.id = tx.aid SET a.bal = a.bal + tx.amt", &[]).await.unwrap();
+            assert_eq!(upd.rows_affected, seen_aid.len() as u64);
             let got_bal: Vec<(i64, i64)> = sql.execute(&t, opts(), "SELECT id, bal FROM acc ORDER BY id", &[]).await.unwrap().rows
                 .into_iter().map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap())).collect();
             let exp_bal: Vec<(i64, i64)> = oracle.iter().map(|(&k, &v)| (k, v)).collect();

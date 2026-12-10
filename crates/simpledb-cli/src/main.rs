@@ -285,10 +285,19 @@ struct DumpTriggerInfo {
     ddl: String,
 }
 #[derive(Debug, Deserialize)]
+struct DumpDdlItem {
+    table: String,
+    sql: String,
+}
+#[derive(Debug, Deserialize)]
 struct DumpSessionInfo {
     session_id: String,
     as_of_lsn: u64,
     tables: Vec<DumpTableInfo>,
+    #[serde(default)]
+    sequence_ddls: Vec<DumpDdlItem>,
+    #[serde(default)]
+    foreign_key_ddls: Vec<DumpDdlItem>,
     views: Vec<DumpViewInfo>,
     triggers: Vec<DumpTriggerInfo>,
 }
@@ -510,6 +519,18 @@ async fn write_dump_to_temp(
                 bail!("dump scan reported has_more=true without next_key_b64 for table '{}'", tbl.name);
             };
             cursor = Some(next_k);
+        }
+    }
+    for seq in &session.sequence_ddls {
+        match format {
+            DumpFormat::Sql => writeln!(f, "{};", seq.sql)?,
+            DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "table": seq.table, "sql": seq.sql}))?,
+        }
+    }
+    for fk in &session.foreign_key_ddls {
+        match format {
+            DumpFormat::Sql => writeln!(f, "{};", fk.sql)?,
+            DumpFormat::Jsonl => writeln!(f, "{}", json!({"type": "ddl", "table": fk.table, "sql": fk.sql}))?,
         }
     }
     for v in &session.views {

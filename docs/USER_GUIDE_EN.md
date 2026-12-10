@@ -406,9 +406,10 @@ UPDATE employees e JOIN bonus b ON e.id = b.emp_id SET e.salary = e.salary + b.d
 DELETE e FROM employees e JOIN terminated_ids t ON e.id = t.emp_id;
 INSERT INTO employees (id, email, salary) VALUES (99, 'new@corp.io', 18000) RETURNING id, email;
 
--- 4. Extended Online ALTER TABLE & RENAME TABLE
+-- 4. Extended Online ALTER TABLE (including monotonic AUTO_INCREMENT) & RENAME TABLE
 ALTER TABLE employees MODIFY COLUMN email VARCHAR(255) NOT NULL;
 ALTER TABLE employees CHANGE COLUMN salary base_salary BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE employees AUTO_INCREMENT = 1001;
 ALTER TABLE employees RENAME INDEX idx_dept TO idx_dept_v2;
 ALTER TABLE employees RENAME TO staff;
 
@@ -537,7 +538,8 @@ Requires `Authorization: Bearer <admin-token>` when `--admin-token` is configure
 
 `simpledb-cli dump` uses server-side pinned-snapshot dump sessions (`/v1/dump/sessions`) for consistent, memory-bounded logical backups:
 
-- **Pinned Durable Snapshot**: Selects a durable LSN on startup (or validates an explicit `--as-of-lsn`, failing immediately if already pruned by compaction) and pins it via `pin_snapshot` until completion or idle timeout (default 60s, configurable via `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS`). FK-ordered table DDLs, row data (`TEXT`, `BLOB`, and off-page `JSON`), views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.
+- **Pinned Durable Snapshot**: Selects a durable LSN on startup (or validates an explicit `--as-of-lsn`, failing immediately if already pruned by compaction) and pins it via `pin_snapshot` until completion or idle timeout (default 60s, configurable via `SIMPLEDB_DUMP_SESSION_IDLE_TTL_SECS`). Table DDLs, row data (`TEXT`, `BLOB`, and off-page `JSON`), persisted `AUTO_INCREMENT` high watermarks, foreign keys, views, and triggers are all read from that exact LSN, unaffected by concurrent writes or compaction.
+- **Staged Logical Restore (Cyclic FKs & Sequence Watermarks)**: Emits backups in four stages — FK-free `CREATE TABLE` (preserving PKs, UNIQUE keys, and indexes) → row data (`INSERT`) → `ALTER TABLE ... AUTO_INCREMENT = N` sequence watermarks → deferred `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...` → views and triggers (supported in both SQL and JSONL). Self-referencing and cross-table cyclic FKs restore cleanly, large-table FK validation uses column-pruned batched scans under the default 64 MiB quota, and monotonic sync-persisted `AUTO_INCREMENT` watermarks prevent reusing previously deleted IDs.
 - **Primary-Key / `_rowid` Budgeted Pagination**: Bounds rows and bytes directly at the storage scan layer and resumes strictly after the last emitted storage key (handling single PK, composite PK, and implicit `_rowid` tables). Per-batch memory budgets cover scanning, decoding, and serialization so large tables export safely under the default 64 MiB query memory quota without raising peak memory; oversized single rows report the exact table name and PK/`_rowid`.
 - **Atomic Backup Publication**: Streams output into a hidden temporary file in the same directory, flushes and `sync_all`s after all pages succeed, and atomically `rename`s onto `--output`. Any read failure, pruned snapshot, or disk-full error removes the temp file, releases the server-side pin, preserves any existing backup file, and exits non-zero.
 

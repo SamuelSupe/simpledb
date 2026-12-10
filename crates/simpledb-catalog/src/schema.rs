@@ -113,8 +113,23 @@ impl TableSchema {
     pub fn has_ci_pk(&self) -> bool { self.pk_col_indices().into_iter().any(|i| self.columns[i].collation.is_case_insensitive()) }
     pub fn is_fast_read_eligible(&self) -> bool { !self.has_ci_pk() }
     pub fn is_fast_write_eligible(&self) -> bool { self.foreign_keys.is_empty() && self.check_constraints.is_empty() && !self.has_inbound_fks && !self.has_triggers && !self.columns.iter().any(|c| c.collation.is_case_insensitive()) }
-    pub fn show_create_table(&self) -> String { let fmt = |v: &[String]| v.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
-        let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| { let mut s = format!("`{}` {}", c.name, c.data_type);
+    pub fn show_create_table(&self) -> String { self.show_create_table_opts(true) }
+    pub fn show_create_table_without_fks(&self) -> String { self.show_create_table_opts(false) }
+    pub fn show_add_foreign_key_ddls(&self) -> Vec<String> {
+        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let fmt = |v: &[String]| v.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        self.foreign_keys.iter().map(|fk| {
+            format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}",
+                q(&self.name), q(&fk.name), fmt(&fk.columns), q(&fk.ref_table), fmt(&fk.ref_columns),
+                fk.on_delete.sql_name(), fk.on_update.sql_name()
+            )
+        }).collect()
+    }
+    fn show_create_table_opts(&self, include_fks: bool) -> String {
+        let q = |s: &str| format!("`{}`", s.replace('`', "``"));
+        let fmt = |v: &[String]| v.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| { let mut s = format!("{} {}", q(&c.name), c.data_type);
             if c.collation.is_case_insensitive() { s.push_str(&format!(" COLLATE {}", c.collation.sql_name())); }
             if let Some(g) = &c.generated { s.push_str(&format!(" GENERATED ALWAYS AS ({}) {}", g.expr_sql, if g.stored { "STORED" } else { "VIRTUAL" })); }
             if !c.nullable { s.push_str(" NOT NULL"); }
@@ -122,10 +137,12 @@ impl TableSchema {
             if let Some(d) = &c.default_expr_sql { s.push_str(&format!(" DEFAULT {d}")); } s }).collect();
         if !self.has_implicit_rowid && !self.primary_key.is_empty() { parts.push(format!("PRIMARY KEY ({})", fmt(&self.primary_key))); }
         for idx in self.indexes.iter().filter(|i| i.state == IndexState::Ready) { let u = if idx.is_unique { "UNIQUE " } else { "" };
-            parts.push(match &idx.kind { IndexKind::BTree => format!("{u}KEY `{}` ({})", idx.name, fmt(&idx.columns)),
-            IndexKind::Functional { expr_sql } => format!("{u}KEY `{}` (({expr_sql}))", idx.name),
-            IndexKind::MultiValued { expr_sql, elem_type } => format!("{u}KEY `{}` ((CAST({expr_sql} AS {elem_type} ARRAY)))", idx.name),
-            IndexKind::Inverted(_) => format!("KEY `{}` ({}) USING INVERTED", idx.name, fmt(&idx.columns)), }); }
-        for fk in &self.foreign_keys { parts.push(format!("CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}) ON DELETE {} ON UPDATE {}", fk.name, fmt(&fk.columns), fk.ref_table, fmt(&fk.ref_columns), fk.on_delete.sql_name(), fk.on_update.sql_name())); }
-        for ck in &self.check_constraints { parts.push(format!("CONSTRAINT `{}` CHECK ({})", ck.name, ck.expr_sql)); }
-        format!("CREATE TABLE `{}` (\n  {}\n)", self.name, parts.join(",\n  ")) } }
+            parts.push(match &idx.kind { IndexKind::BTree => format!("{u}KEY {} ({})", q(&idx.name), fmt(&idx.columns)),
+            IndexKind::Functional { expr_sql } => format!("{u}KEY {} (({expr_sql}))", q(&idx.name)),
+            IndexKind::MultiValued { expr_sql, elem_type } => format!("{u}KEY {} ((CAST({expr_sql} AS {elem_type} ARRAY)))", q(&idx.name)),
+            IndexKind::Inverted(_) => format!("KEY {} ({}) USING INVERTED", q(&idx.name), fmt(&idx.columns)), }); }
+        if include_fks {
+            for fk in &self.foreign_keys { parts.push(format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}", q(&fk.name), fmt(&fk.columns), q(&fk.ref_table), fmt(&fk.ref_columns), fk.on_delete.sql_name(), fk.on_update.sql_name())); }
+        }
+        for ck in &self.check_constraints { parts.push(format!("CONSTRAINT {} CHECK ({})", q(&ck.name), ck.expr_sql)); }
+        format!("CREATE TABLE {} (\n  {}\n)", q(&self.name), parts.join(",\n  ")) } }

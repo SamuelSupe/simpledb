@@ -983,3 +983,246 @@ async fn deep_audit_sql_correctness_regressions() {
         Datum::Bool(true)
     );
 }
+
+#[tokio::test]
+async fn test_window_avg_sum_precision_and_group_by_select_alias() {
+    use rust_decimal::Decimal;
+    use simpledb_common::DbError;
+    let (_tmp, sql, tenant) = setup_sql().await;
+    let q = |s: &'static str| {
+        let sql = &sql;
+        let tenant = &tenant;
+        async move { sql.execute(tenant, default_opts(), s, &[]).await }
+    };
+
+    // --- 1. Window AVG() precision on BIGINT beyond 2^53 (9007199254740993) ---
+    q("CREATE TABLE big_win (id INT PRIMARY KEY, v BIGINT)").await.unwrap();
+    q("INSERT INTO big_win VALUES (1, 9007199254740993), (2, 9007199254740993), (3, 9007199254740995)").await.unwrap();
+    let plain_avg = q("SELECT AVG(v) FROM big_win WHERE id = 1").await.unwrap().rows[0][0].clone();
+    assert_eq!(plain_avg, Datum::Decimal("9007199254740993".parse().unwrap()));
+    let win_avg = q("SELECT id, AVG(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW), AVG(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), AVG(DISTINCT v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM big_win ORDER BY id").await.unwrap();
+    assert_eq!(win_avg.rows[0][1], Datum::Decimal("9007199254740993".parse().unwrap()));
+    assert_eq!(win_avg.rows[1][2], Datum::Decimal("9007199254740993".parse().unwrap()));
+    assert_eq!(win_avg.rows[2][2], Datum::Decimal("9007199254740994".parse().unwrap()));
+    assert_eq!(win_avg.rows[2][3], Datum::Decimal("9007199254740994".parse().unwrap()));
+
+    // --- 2. Window SUM() after earlier Decimal prefix-sum overflow ---
+    q("CREATE TABLE dec_ov (id INT PRIMARY KEY, d DECIMAL(29, 0))").await.unwrap();
+    q("INSERT INTO dec_ov VALUES (1, 50000000000000000000000000000), (2, 50000000000000000000000000000), (3, -50000000000000000000000000000), (4, 1)").await.unwrap();
+    // Prefix sum after row 2 is 1e29 (> Decimal::MAX), but every window in ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING fits in Decimal!
+    let r_ov = q("SELECT id, SUM(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM dec_ov ORDER BY id").await.unwrap();
+    assert_eq!(r_ov.rows[0][1], Datum::Decimal("50000000000000000000000000000".parse().unwrap()));
+    assert_eq!(r_ov.rows[1][1], Datum::Decimal(Decimal::from(1)), "window [5e28, -5e28, 1] must equal exact 1, not 0.0");
+    assert_eq!(r_ov.rows[2][1], Datum::Decimal("-49999999999999999999999999999".parse().unwrap()));
+    assert_eq!(r_ov.rows[3][1], Datum::Decimal(Decimal::from(1)));
+
+    // Single-row window after overflowing prefix returns exact Decimal(1)
+    let r_single = q("SELECT id, SUM(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM dec_ov ORDER BY id").await.unwrap();
+    assert_eq!(r_single.rows[3][1], Datum::Decimal(Decimal::from(1)));
+
+    // Cancellation inside a single window [5e28, 5e28, -5e28, -5e28, 1] == 1
+    q("CREATE TABLE dec_cancel (id INT PRIMARY KEY, d DECIMAL(29, 0))").await.unwrap();
+    q("INSERT INTO dec_cancel VALUES (1, 50000000000000000000000000000), (2, 50000000000000000000000000000), (3, -50000000000000000000000000000), (4, -50000000000000000000000000000), (5, 1)").await.unwrap();
+    let r_cancel = q("SELECT id, SUM(d) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM dec_cancel ORDER BY id").await.unwrap();
+    for row in &r_cancel.rows {
+        assert_eq!(row[1], Datum::Decimal(Decimal::from(1)));
+    }
+    assert!(matches!(
+        q("SELECT id, SUM(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 4 FOLLOWING) FROM dec_cancel ORDER BY id").await,
+        Err(DbError::DataOutOfRange(_))
+    ));
+
+    // Window whose true sum genuinely overflows Decimal::MAX must return DataOutOfRange (not silent Float64)
+    let err_ov = q("SELECT id, SUM(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM dec_ov ORDER BY id").await;
+    assert!(matches!(err_ov, Err(DbError::DataOutOfRange(_))), "overflowing Decimal window SUM must error, got {err_ov:?}");
+
+    // Window AVG() of [5e28, 5e28] fits in Decimal (5e28) even though intermediate sum is 1e29
+    let r_avg_ov = q("SELECT id, AVG(d) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM dec_ov ORDER BY id").await.unwrap();
+    assert_eq!(r_avg_ov.rows[1][1], Datum::Decimal("50000000000000000000000000000".parse().unwrap()));
+
+    // --- 3. GROUP BY using SELECT aliases (MySQL 8.4 compatibility) ---
+    q("CREATE TABLE sample (id INT PRIMARY KEY, n INT, tag VARCHAR(16))").await.unwrap();
+    q("INSERT INTO sample VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'a'), (4, 3, 'c')").await.unwrap();
+
+    // Direct reproduction: SELECT n+1 AS bucket, COUNT(*) FROM sample GROUP BY bucket
+    let gb_alias = q("SELECT n+1 AS bucket, COUNT(*) FROM sample GROUP BY bucket ORDER BY bucket").await.unwrap();
+    let gb_expr = q("SELECT n+1 AS bucket, COUNT(*) FROM sample GROUP BY n+1 ORDER BY bucket").await.unwrap();
+    let gb_pos = q("SELECT n+1 AS bucket, COUNT(*) FROM sample GROUP BY 1 ORDER BY bucket").await.unwrap();
+    assert_eq!(gb_alias.rows, vec![
+        vec![Datum::Int64(2), Datum::Int64(2)],
+        vec![Datum::Int64(3), Datum::Int64(1)],
+        vec![Datum::Int64(4), Datum::Int64(1)],
+    ]);
+    assert_eq!(gb_alias.rows, gb_expr.rows);
+    assert_eq!(gb_alias.rows, gb_pos.rows);
+
+    // Case-insensitive alias, expression over alias, HAVING with alias & aggregate alias
+    let gb_ci = q("SELECT n+1 AS bucket, COUNT(*) AS cnt FROM sample GROUP BY BUCKET HAVING bucket >= 2 AND cnt >= 1 ORDER BY bucket").await.unwrap();
+    assert_eq!(gb_ci.rows, gb_alias.rows);
+    let gb_expr_alias = q("SELECT n+1 AS bucket, COUNT(*) AS cnt FROM sample GROUP BY bucket + 10 HAVING cnt = 2").await.unwrap();
+    assert_eq!(gb_expr_alias.rows, vec![vec![Datum::Int64(2), Datum::Int64(2)]]);
+
+    // Non-aggregate HAVING with SELECT alias
+    let hav_no_agg = q("SELECT id, n+1 AS bucket FROM sample HAVING bucket >= 3 ORDER BY id").await.unwrap();
+    assert_eq!(hav_no_agg.rows, vec![
+        vec![Datum::Int64(3), Datum::Int64(3)],
+        vec![Datum::Int64(4), Datum::Int64(4)],
+    ]);
+
+    // WHERE must still reject SELECT aliases
+    assert!(matches!(q("SELECT n+1 AS bucket FROM sample WHERE bucket > 2").await, Err(DbError::ColumnNotFound(_))));
+    // Qualified table.alias must be rejected
+    assert!(matches!(q("SELECT n+1 AS bucket, COUNT(*) FROM sample GROUP BY sample.bucket").await, Err(DbError::ColumnNotFound(_))));
+
+    // MySQL 8.4 precedence: FROM column beats SELECT alias in GROUP BY (but ORDER BY prefers SELECT alias)
+    q("CREATE TABLE gb_prec (id INT PRIMARY KEY, a INT, b INT)").await.unwrap();
+    q("INSERT INTO gb_prec VALUES (1, 1, 100), (2, 2, 100), (3, 1, 200)").await.unwrap();
+    // GROUP BY a groups by table column gb_prec.a (values 1 and 2 -> 2 groups), NOT alias `b AS a`
+    let r_prec = q("SELECT a, b AS a_val, COUNT(*) FROM gb_prec GROUP BY a ORDER BY a").await.unwrap();
+    assert_eq!(r_prec.rows.len(), 2);
+    let r_prec2 = q("SELECT a + 10 AS a, COUNT(*) FROM gb_prec GROUP BY a ORDER BY a").await.unwrap();
+    assert_eq!(r_prec2.rows, vec![
+        vec![Datum::Int64(11), Datum::Int64(2)],
+        vec![Datum::Int64(12), Datum::Int64(1)],
+    ]);
+
+    // GROUP BY alias referencing an aggregate, window, or ambiguous duplicate alias must error
+    assert!(q("SELECT COUNT(*) AS cnt FROM sample GROUP BY cnt").await.is_err());
+    assert!(q("SELECT COUNT(*) FROM sample GROUP BY 1").await.is_err());
+    assert!(q("SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM sample GROUP BY rn").await.is_err());
+    assert!(q("SELECT n+1 AS bucket, n+2 AS bucket FROM sample GROUP BY bucket").await.is_err());
+
+    // GROUP BY alias combined with window function
+    let gb_win = q("SELECT n+1 AS bucket, COUNT(*) AS cnt, RANK() OVER (ORDER BY COUNT(*) DESC, bucket ASC) AS rk FROM sample GROUP BY bucket ORDER BY bucket").await.unwrap();
+    assert_eq!(gb_win.rows, vec![
+        vec![Datum::Int64(2), Datum::Int64(2), Datum::Int64(1)],
+        vec![Datum::Int64(3), Datum::Int64(1), Datum::Int64(2)],
+        vec![Datum::Int64(4), Datum::Int64(1), Datum::Int64(3)],
+    ]);
+
+    // Correlated subquery with its own GROUP BY alias when outer table has a column of the same name
+    q("CREATE TABLE outer_b (id INT PRIMARY KEY, bucket INT)").await.unwrap();
+    q("INSERT INTO outer_b VALUES (1, 999)").await.unwrap();
+    let r_corr = q("SELECT o.id, (SELECT COUNT(*) FROM (SELECT s.n + 1 AS bucket, COUNT(*) AS c FROM sample s WHERE s.id >= o.id GROUP BY bucket) sub) FROM outer_b o").await.unwrap();
+    assert_eq!(r_corr.rows, vec![vec![Datum::Int64(1), Datum::Int64(3)]]);
+}
+
+#[tokio::test]
+async fn test_update_join_updates_target_row_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open_engine = || {
+        let root = tmp.path().to_string_lossy().to_string();
+        async move {
+            let scfg = StorageConfig {
+                object_store: ObjectStoreConfig::LocalFs { root },
+                group_commit_interval_ms: 2,
+                blob_inline_threshold_bytes: 128,
+                ..Default::default()
+            };
+            let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
+            let tenants = TenantRegistry::new(storage.clone());
+            tenants.bootstrap().await.unwrap();
+            let sql = SqlEngine::new(
+                storage.clone(),
+                TxnManager::new("c1", TxnConfig::default(), storage.clone()),
+                CatalogManager::new(storage.clone()),
+                tenants,
+                scfg.blob_inline_threshold_bytes,
+                500,
+            );
+            (storage, sql, TenantContext::default_tenant())
+        }
+    };
+    let sync_opts = || QueryRequestOpts { durability: Durability::Sync, ..Default::default() };
+
+    {
+        let (_storage, sql, tenant) = open_engine().await;
+        let q = |s: &'static str| {
+            let sql = &sql;
+            let tenant = &tenant;
+            async move { sql.execute(tenant, sync_opts(), s, &[]).await.unwrap() }
+        };
+
+        // 1. Same target row matches 3 source rows (unindexed source column): qty 10 + 5 == 15 (not 25), rows_affected == 1
+        q("CREATE TABLE inv_t (id INT PRIMARY KEY, qty INT)").await;
+        q("CREATE TABLE src_no_idx (sid INT PRIMARY KEY, tid INT)").await;
+        q("INSERT INTO inv_t VALUES (1, 10), (2, 20)").await;
+        q("INSERT INTO src_no_idx VALUES (1, 1), (2, 1), (3, 1)").await;
+        let out1 = q("UPDATE inv_t t JOIN src_no_idx s ON t.id = s.tid SET t.qty = t.qty + 5").await;
+        assert_eq!(out1.rows_affected, 1);
+        assert_eq!(q("SELECT id, qty FROM inv_t ORDER BY id").await.rows, vec![
+            vec![Datum::Int64(1), Datum::Int64(15)],
+            vec![Datum::Int64(2), Datum::Int64(20)],
+        ]);
+
+        // 2. Indexed source join column & target on the right of JOIN: still updates once!
+        q("CREATE TABLE src_idx (sid INT PRIMARY KEY, tid INT, INDEX idx_tid (tid))").await;
+        q("INSERT INTO src_idx VALUES (1, 2), (2, 2), (3, 2)").await;
+        let out2 = q("UPDATE src_idx s JOIN inv_t t ON s.tid = t.id SET t.qty = t.qty + 5").await;
+        assert_eq!(out2.rows_affected, 1);
+        assert_eq!(q("SELECT id, qty FROM inv_t WHERE id = 2").await.rows, vec![vec![Datum::Int64(2), Datum::Int64(25)]]);
+
+        // 3. Triggers fire ONCE (not 3 times), including for constant assignment!
+        q("CREATE TABLE trig_log (lid INT PRIMARY KEY AUTO_INCREMENT, tid INT, old_qty INT, new_qty INT)").await;
+        q("CREATE TRIGGER trg_inv_upd AFTER UPDATE ON inv_t FOR EACH ROW INSERT INTO trig_log (tid, old_qty, new_qty) VALUES (NEW.id, OLD.qty, NEW.qty)").await;
+        let out_const = q("UPDATE inv_t t JOIN src_no_idx s ON t.id = s.tid SET t.qty = 99").await;
+        assert_eq!(out_const.rows_affected, 1);
+        assert_eq!(q("SELECT qty FROM inv_t WHERE id = 1").await.rows, vec![vec![Datum::Int64(99)]]);
+        assert_eq!(
+            q("SELECT tid, old_qty, new_qty FROM trig_log ORDER BY lid").await.rows,
+            vec![vec![Datum::Int64(1), Datum::Int64(15), Datum::Int64(99)]],
+            "AFTER UPDATE trigger must execute once per distinct target row, not once per join match"
+        );
+        // Test sync-commit durability across restart on a dedicated table
+        q("DROP TRIGGER trg_inv_upd").await;
+        q("CREATE TABLE persist_t (id INT PRIMARY KEY, qty INT)").await;
+        q("INSERT INTO persist_t VALUES (1, 10)").await;
+        let out_p = q("UPDATE persist_t t JOIN src_no_idx s ON t.id = s.tid SET t.qty = t.qty + 5").await;
+        assert_eq!(out_p.rows_affected, 1);
+        assert_eq!(q("SELECT qty FROM persist_t WHERE id = 1").await.rows, vec![vec![Datum::Int64(15)]]);
+
+        // 4. ON UPDATE CASCADE: parent PK and child FK both change from 1 -> 11 (not 31)
+        q("CREATE TABLE fk_parent (id INT PRIMARY KEY, label VARCHAR(16))").await;
+        q("CREATE TABLE fk_child (cid INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES fk_parent(id) ON UPDATE CASCADE)").await;
+        q("INSERT INTO fk_parent VALUES (1, 'p1')").await;
+        q("INSERT INTO fk_child VALUES (10, 1), (11, 1)").await;
+        let out_fk = q("UPDATE fk_parent p JOIN src_no_idx s ON p.id = s.tid SET p.id = p.id + 10").await;
+        assert_eq!(out_fk.rows_affected, 1);
+        assert_eq!(q("SELECT id, label FROM fk_parent").await.rows, vec![vec![Datum::Int64(11), Datum::String("p1".into())]]);
+        assert_eq!(q("SELECT cid, pid FROM fk_child ORDER BY cid").await.rows, vec![
+            vec![Datum::Int64(10), Datum::Int64(11)],
+            vec![Datum::Int64(11), Datum::Int64(11)],
+        ]);
+
+        // 5. Self-join updating two aliases on the same physical row commits once
+        q("CREATE TABLE self_t (id INT PRIMARY KEY, x INT, y INT)").await;
+        q("CREATE TABLE self_log (lid INT PRIMARY KEY AUTO_INCREMENT, x INT, y INT)").await;
+        q("CREATE TRIGGER trg_self_upd AFTER UPDATE ON self_t FOR EACH ROW INSERT INTO self_log (x, y) VALUES (NEW.x, NEW.y)").await;
+        q("INSERT INTO self_t VALUES (1, 10, 20)").await;
+        let out_self = q("UPDATE self_t a JOIN self_t b ON a.id = b.id SET a.x = a.x + 1, b.y = b.y + 2").await;
+        assert_eq!(out_self.rows_affected, 1);
+        assert_eq!(q("SELECT x, y FROM self_t WHERE id = 1").await.rows, vec![vec![Datum::Int64(11), Datum::Int64(22)]]);
+        assert_eq!(q("SELECT x, y FROM self_log").await.rows, vec![vec![Datum::Int64(11), Datum::Int64(22)]]);
+    }
+
+    // 6. Reopen from disk (simulated restart after Durability::Sync): persisted values remain exact!
+    {
+        let (_storage, sql, tenant) = open_engine().await;
+        assert_eq!(
+            sql.execute(&tenant, default_opts(), "SELECT qty FROM persist_t WHERE id = 1", &[]).await.unwrap().rows,
+            vec![vec![Datum::Int64(15)]]
+        );
+        assert_eq!(
+            sql.execute(&tenant, default_opts(), "SELECT COUNT(*) FROM trig_log", &[]).await.unwrap().rows,
+            vec![vec![Datum::Int64(1)]]
+        );
+        assert_eq!(
+            sql.execute(&tenant, default_opts(), "SELECT id FROM fk_parent", &[]).await.unwrap().rows,
+            vec![vec![Datum::Int64(11)]]
+        );
+        assert_eq!(
+            sql.execute(&tenant, default_opts(), "SELECT cid, pid FROM fk_child ORDER BY cid", &[]).await.unwrap().rows,
+            vec![vec![Datum::Int64(10), Datum::Int64(11)], vec![Datum::Int64(11), Datum::Int64(11)]]
+        );
+    }
+}

@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.8.0] - 2026-12-11
+
+### Added & Improved (Staged Logical Restore, `ALTER TABLE ... AUTO_INCREMENT`, & MySQL 8.4 SQL Parity)
+
+- **Staged Logical Backup & Restore (`simpledb-catalog`, `simpledb-txn`, `simpledb-sql`, `simpledb-server`, `simpledb-cli`)**:
+  - **Deferred Foreign Keys for Self-Referencing & Cyclic Schemas**: Split `CREATE TABLE` output in logical dumps (`POST /v1/dump/sessions` & `simpledb-cli dump`) into four stages: FK-free `CREATE TABLE` (retaining PKs, UNIQUE constraints, CHECKs, and indexes) → row data (`INSERT`) → `AUTO_INCREMENT` sequence watermarks (`sequence_ddls`) → `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...` (`foreign_key_ddls`, preserving constraint names and `ON DELETE`/`ON UPDATE` actions) → views & triggers. Handles self-referencing and cross-table cyclic FKs cleanly without load-order failures.
+  - **Column-Pruned Batched Foreign Key Validation**: Replaced full-table memory buffering in `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY` with `validate_fk_for_existing_rows_batched` over `Transaction::scan_at_budgeted` (<= 512 rows / <= 1 MiB per batch, column-pruned decoding, O(1) parent PK lookup / secondary index probe / budgeted parent scan, and a 4096-entry verified parent cache) so large-table FK checks stay well within default query memory quotas and reject orphan rows cleanly with MySQL error `1452`.
+  - **Monotonic `ALTER TABLE ... AUTO_INCREMENT = N` & Watermark Preservation**: Added `CatalogManager::get_auto_increment_persisted_hi_at` (reading the persisted allocation-range high watermark at the exact dump snapshot LSN) and `CatalogManager::raise_auto_increment` (raise-only, `Durability::Sync`, idempotent, safe to retry). `ALTER TABLE ... AUTO_INCREMENT = N` raises the table's next allocatable ID to at least `max(requested, max_existing_id + 1, current_next)` so deleted IDs are never reused after logical restore. Both SQL and JSONL (`ddl` records) carry the `ALTER TABLE` watermark statements.
+
+- **SQL Correctness & MySQL 8.4 Compatibility (`simpledb-sql`)**:
+  - **Exact Window `AVG()` & Overflow-Safe Window `SUM()`**: Replaced `f64` fallback and narrow prefix sums in `window.rs` with a signed 256-bit fixed-scale exact accumulator (`I256`) across both `DISTINCT` and non-`DISTINCT` paths. Window `AVG() OVER (...)` on `BIGINT` values beyond `2^53` (e.g., `9007199254740993`) now matches ordinary `AVG()` with exact `Decimal` precision; earlier large `Decimal` prefixes no longer degrade subsequent windows to `f64` or cancel exact sums to `0.0`; genuine window `SUM` overflows return `DataOutOfRange` instead of silent corrupted `Float64`.
+  - **`GROUP BY` & `HAVING` `SELECT` Alias Resolution**: Added MySQL 8.4-compatible `SELECT` alias resolution in `GROUP BY` and `HAVING` (searching `FROM` columns first, then case-insensitive explicit `SELECT` aliases, supporting expressions over aliases, window functions, and correlated subqueries while rejecting ambiguous duplicate aliases, aggregate/window `GROUP BY` aliases, `WHERE` aliases, and qualified `table.alias` references).
+  - **MySQL Single-Update-Per-Target-Row `UPDATE ... JOIN` Semantics**: Deduplicated physical target rows (`(table_id, orig_epk)`) during Phase 2 of multi-table `UPDATE ... JOIN` so a target row matched by multiple source rows (indexed or unindexed) is updated at most once, fires `BEFORE`/`AFTER UPDATE` triggers once (including on constant assignments), triggers `ON UPDATE CASCADE` once, and persists the single update cleanly across sync-commit restarts, while still updating all distinct rows of every target table in 1:N multi-target joins.
+
+- **Tests (`simpledb-bin`, `simpledb-sql`)**:
+  - Expanded `crates/simpledb-bin/tests/logical_dump_e2e.rs` (7 tests) covering self-referencing & cyclic FK staged restore, orphan FK `1452` rejection, 256 KiB tight-quota batched FK validation, and `AUTO_INCREMENT` watermark preservation across restarts.
+  - Added unit and integration tests in `crates/simpledb-sql/src/window.rs` (`i256_prefix_sum_and_avg_exact`) and `crates/simpledb-sql/tests/unit_sql.rs` (`test_window_avg_sum_precision_and_group_by_select_alias`, `test_update_join_updates_target_row_once`), and aligned `prop_sql.rs`, `mainstream_e2e.rs`, and `p0_p1_regressions_v17.rs` with MySQL `UPDATE ... JOIN` semantics.
+
+---
+
 ## [1.7.0] - 2026-12-10
 
 ### Added & Improved (Pinned-Snapshot, Budgeted Paginated Logical Dump)

@@ -393,7 +393,8 @@ pub fn parse_sql(sql: &str) -> DbResult<Vec<Statement>> {
 fn unquote_ident(tok: &str) -> String {
     let t = tok.trim();
     if t.len() >= 2 && ((t.starts_with('`') && t.ends_with('`')) || (t.starts_with('"') && t.ends_with('"'))) {
-        t[1..t.len() - 1].to_string()
+        let inner = &t[1..t.len() - 1];
+        if t.starts_with('`') { inner.replace("``", "`") } else { inner.replace("\"\"", "\"") }
     } else {
         t.to_string()
     }

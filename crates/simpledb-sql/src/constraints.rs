@@ -1,10 +1,11 @@
-use std::cmp::Ordering; use std::collections::{BTreeSet, HashMap}; use std::future::Future; use std::pin::Pin; use bytes::{Bytes, BytesMut};
+use std::cmp::Ordering; use std::collections::{BTreeSet, HashMap, HashSet}; use std::future::Future; use std::pin::Pin; use bytes::{BufMut, Bytes, BytesMut};
 use simpledb_catalog::{ForeignKeyDef, IndexDef, IndexKind, IndexState, ReferentialAction, TableSchema, TriggerEvent, TriggerTiming};
-use simpledb_common::codec::{ decode_datum_memcomparable, decode_row_cells_bytes, encode_datum_memcomparable, encode_index_key,
+use simpledb_common::codec::{ decode_datum_memcomparable, decode_row_cells_bytes, decode_row_into, encode_blob_key, encode_datum_memcomparable, encode_index_key,
     encode_index_prefix, encode_pk_suffix, encode_row_key_from_pk_bytes, encode_table_db_prefix, encode_table_row_prefix, prefix_end, };
-use simpledb_common::{Datum, DbError, DbResult, Row, dec_json}; use simpledb_txn::{LockMode, Transaction}; use crate::executor::ExecCtx;
+use simpledb_common::jsonb::Jsonb;
+use simpledb_common::{Datum, DbError, DbResult, Lsn, Row, dec_json}; use simpledb_txn::{LockMode, Transaction}; use crate::executor::ExecCtx;
 use crate::expr::{cmp_datum_collation, eval_expr, normalize_datum_for_collation};
-use crate::row_io::{BlobReadMode, apply_row_update, decode_row_from_cells, delete_row_and_indexes, encode_table_pk_suffix, parse_single_expr, populate_generated_columns, table_scope, write_row_and_indexes_with_epk};
+use crate::row_io::{BlobReadMode, apply_row_update, decode_row_from_cells, decode_row_with_mask, delete_row_and_indexes, encode_table_pk_suffix, parse_single_expr, populate_generated_columns, table_scope, write_row_and_indexes_with_epk};
 use crate::triggers::fire_triggers; const MAX_CASCADE_DEPTH: usize = 32;
 pub fn check_table_constraints(schema: &TableSchema, row: &Row) -> DbResult<()> { if schema.check_constraints.is_empty() { return Ok(()); }
     let scope = table_scope(schema, None); for ck in &schema.check_constraints {
@@ -19,6 +20,200 @@ pub async fn validate_child_foreign_keys(ctx: &ExecCtx<'_>, tx: &mut Transaction
         .ok_or_else(|| DbError::ForeignKeyViolation(format!("{}: referenced table '{}' not found", fk.name, fk.ref_table)))?;
         if !parent_row_exists_and_lock(ctx, tx, &parent, &fk.ref_columns, &vals).await? {
             return Err(DbError::ForeignKeyViolation(format!("{} (`{}` -> `{}`)", fk.name, schema.name, fk.ref_table))); } } Ok(()) }
+fn build_fk_col_mask(schema: &TableSchema, col_indices: &[usize]) -> (Vec<bool>, bool) {
+    let needs_virtual = col_indices
+        .iter()
+        .any(|&ci| schema.columns[ci].generated.as_ref().is_some_and(|g| !g.stored));
+    if needs_virtual {
+        return (vec![true; schema.columns.len()], true);
+    }
+    let mut mask = vec![false; schema.columns.len()];
+    for &ci in col_indices {
+        mask[ci] = true;
+    }
+    (mask, false)
+}
+#[allow(clippy::too_many_arguments)]
+async fn decode_pruned_row_at(
+    ctx: &ExecCtx<'_>,
+    tx: &Transaction,
+    schema: &TableSchema,
+    epk: &[u8],
+    rv: &Bytes,
+    mask: &[bool],
+    needs_virtual: bool,
+    scan_ts: Lsn,
+    row_buf: &mut Vec<Datum>,
+    blobs_buf: &mut Vec<(usize, simpledb_common::codec::BlobRef)>,
+) -> DbResult<()> {
+    if needs_virtual {
+        *row_buf = decode_row_with_mask(ctx, Some(tx), schema, epk, rv, mask, BlobReadMode::At(scan_ts)).await?;
+        return Ok(());
+    }
+    decode_row_into(rv, schema.columns.len(), Some(mask), row_buf, blobs_buf)?;
+    for &(bi, ref br) in blobs_buf.iter() {
+        let bkey = encode_blob_key(ctx.tenant.tenant_id, schema.table_id, epk, br.col_id);
+        row_buf[bi] = match tx.get_at(ctx.scoped, &bkey, scan_ts).await? {
+            Some(b) => Datum::Jsonb(Jsonb::from_trusted_bytes(b)),
+            None => Datum::Null,
+        };
+    }
+    Ok(())
+}
+#[allow(clippy::too_many_arguments)]
+async fn parent_row_exists_unlocked_batched(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    parent: &TableSchema,
+    ridxs: &[usize],
+    vals: &[Datum],
+    casted: &[Datum],
+    pk_sig: &Bytes,
+    parent_pk_match: bool,
+    parent_idx: Option<(&IndexDef, &[usize])>,
+    parent_mask: &[bool],
+    parent_needs_virtual: bool,
+    batch_bytes: usize,
+    scan_ts: Lsn,
+) -> DbResult<bool> {
+    if parent_pk_match {
+        let rk = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, parent.table_id, pk_sig);
+        return Ok(tx.get_at(ctx.scoped, &rk, scan_ts).await?.is_some());
+    }
+    let row_matches = |r: &[Datum]| -> bool {
+        ridxs.iter().zip(vals).all(|(&ci, v)| {
+            v.cast_to(&parent.columns[ci].data_type).is_ok_and(|cv| {
+                cv.cmp_sql(v) == Ordering::Equal
+                    && cmp_datum_collation(&r[ci], &cv, parent.columns[ci].collation) == Ordering::Equal
+            })
+        })
+    };
+    let mut p_row = Vec::with_capacity(parent.columns.len());
+    let mut p_blobs = Vec::new();
+    if let Some((idx, perm)) = parent_idx {
+        let ordered: Vec<Datum> = perm.iter().map(|&p| casted[p].clone()).collect();
+        for epk in scan_index_candidate_epks(ctx, tx, parent, idx, &ordered).await? {
+            let rk = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, parent.table_id, &epk);
+            let Some(raw) = tx.get_at(ctx.scoped, &rk, scan_ts).await? else { continue; };
+            decode_pruned_row_at(ctx, tx, parent, &epk, &raw, parent_mask, parent_needs_virtual, scan_ts, &mut p_row, &mut p_blobs).await?;
+            if row_matches(&p_row) { return Ok(true); }
+        }
+        return Ok(false);
+    }
+    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, parent.table_id);
+    let end = prefix_end(&pfx).unwrap();
+    let mut cursor = pfx.clone();
+    loop {
+        ctx.qos.check_deadline()?;
+        let page = tx.scan_at_budgeted(ctx.scoped, &cursor, &end, scan_ts, 512, batch_bytes).await?;
+        if page.entries.is_empty() { break; }
+        let last_k = page.entries.last().unwrap().0.clone();
+        let has_more = page.has_more;
+        for (rk, cand) in &page.entries {
+            let epk = &rk[pfx.len()..];
+            decode_pruned_row_at(ctx, tx, parent, epk, cand, parent_mask, parent_needs_virtual, scan_ts, &mut p_row, &mut p_blobs).await?;
+            if row_matches(&p_row) { return Ok(true); }
+        }
+        drop(page);
+        if !has_more { break; }
+        let mut next = BytesMut::with_capacity(last_k.len() + 1);
+        next.extend_from_slice(&last_k);
+        next.put_u8(0);
+        cursor = next.freeze();
+    }
+    Ok(false)
+}
+pub async fn validate_fk_for_existing_rows_batched(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    child: &TableSchema,
+    parent: &TableSchema,
+    fk: &ForeignKeyDef,
+) -> DbResult<()> {
+    const FK_VALIDATE_BATCH_ROWS: usize = 512;
+    const VERIFIED_CACHE_CAP: usize = 4096;
+    let cidxs: Vec<usize> = fk.columns.iter()
+        .map(|c| child.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone())))
+        .collect::<DbResult<_>>()?;
+    let ridxs: Vec<usize> = fk.ref_columns.iter()
+        .map(|c| parent.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone())))
+        .collect::<DbResult<_>>()?;
+    let (child_mask, child_needs_virtual) = build_fk_col_mask(child, &cidxs);
+    let (parent_mask, parent_needs_virtual) = build_fk_col_mask(parent, &ridxs);
+    let eff_mem = ctx.tenant.quota.max_query_memory_bytes
+        .min(ctx.tenant.quota.max_tenant_memory_bytes)
+        .max(64 * 1024) as usize;
+    let batch_bytes = (eff_mem / 8).clamp(64 * 1024, 1024 * 1024);
+
+    let parent_pk_match = !parent.has_implicit_rowid
+        && parent.primary_key.len() == fk.ref_columns.len()
+        && parent.primary_key.iter().zip(&fk.ref_columns).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    let parent_idx_owned = (!parent_pk_match)
+        .then(|| find_matching_btree_index(parent, &fk.ref_columns, &vec![false; fk.ref_columns.len()]))
+        .flatten();
+    let parent_idx_ref = parent_idx_owned.as_ref().map(|(idx, perm)| (*idx, perm.as_slice()));
+
+    let child_pfx = encode_table_row_prefix(ctx.tenant.tenant_id, child.table_id);
+    let child_end = prefix_end(&child_pfx).unwrap();
+    let mut child_cursor = child_pfx.clone();
+    let scan_ts = ctx.engine.visible_lsn();
+    let mut child_row = Vec::with_capacity(child.columns.len());
+    let mut child_blobs = Vec::new();
+    let mut vals = Vec::with_capacity(cidxs.len());
+    let mut casted = Vec::with_capacity(ridxs.len());
+    let mut verified_cache: HashSet<Bytes> = HashSet::new();
+
+    loop {
+        ctx.qos.check_deadline()?;
+        let page = tx.scan_at_budgeted(ctx.scoped, &child_cursor, &child_end, scan_ts, FK_VALIDATE_BATCH_ROWS, batch_bytes).await?;
+        if page.entries.is_empty() { break; }
+        let last_k = page.entries.last().unwrap().0.clone();
+        let has_more = page.has_more;
+        for (rk, rv) in &page.entries {
+            let epk = &rk[child_pfx.len()..];
+            decode_pruned_row_at(ctx, tx, child, epk, rv, &child_mask, child_needs_virtual, scan_ts, &mut child_row, &mut child_blobs).await?;
+            vals.clear();
+            let mut any_null = false;
+            for &ci in &cidxs {
+                if child_row[ci].is_null() { any_null = true; break; }
+                vals.push(child_row[ci].clone());
+            }
+            if any_null { continue; }
+            casted.clear();
+            let mut cast_ok = true;
+            for (&rci, v) in ridxs.iter().zip(&vals) {
+                match v.cast_to(&parent.columns[rci].data_type) {
+                    Ok(c) if c.cmp_sql(v) == Ordering::Equal => {
+                        casted.push(normalize_datum_for_collation(&c, parent.columns[rci].collation));
+                    }
+                    _ => { cast_ok = false; break; }
+                }
+            }
+            if !cast_ok {
+                return Err(DbError::ForeignKeyViolation(format!("{} (`{}` -> `{}`)", fk.name, child.name, fk.ref_table)));
+            }
+            let pk_sig = encode_pk_suffix(&casted);
+            if verified_cache.contains(&pk_sig) { continue; }
+            let exists = parent_row_exists_unlocked_batched(
+                ctx, tx, parent, &ridxs, &vals, &casted, &pk_sig, parent_pk_match,
+                parent_idx_ref, &parent_mask, parent_needs_virtual, batch_bytes, scan_ts,
+            ).await?;
+            if !exists {
+                return Err(DbError::ForeignKeyViolation(format!("{} (`{}` -> `{}`)", fk.name, child.name, fk.ref_table)));
+            }
+            if verified_cache.len() < VERIFIED_CACHE_CAP {
+                verified_cache.insert(pk_sig);
+            }
+        }
+        drop(page);
+        if !has_more { break; }
+        let mut next = BytesMut::with_capacity(last_k.len() + 1);
+        next.extend_from_slice(&last_k);
+        next.put_u8(0);
+        child_cursor = next.freeze();
+    }
+    Ok(())
+}
 fn ref_cols_are_unique_in_parent(parent: &TableSchema, ref_cols: &[String]) -> bool {
     if !parent.has_implicit_rowid && !parent.primary_key.is_empty() && parent.primary_key.len() <= ref_cols.len()
         && parent.primary_key.iter().all(|pk| ref_cols.iter().any(|rc| rc.eq_ignore_ascii_case(pk)))

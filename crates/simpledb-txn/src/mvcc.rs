@@ -1,6 +1,6 @@
 use std::cmp::Ordering; use std::collections::HashMap; use std::path::PathBuf; use std::sync::Arc; use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering}; use std::time::{Duration, Instant};
 use bytes::Bytes; use simpledb_common::{DbError, DbResult, IsolationLevel, Lsn, TenantId, TxId, now_unix_ms};
-use simpledb_storage::{StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream}; use crate::lock_manager::{LockManager, LockMode};
+use simpledb_storage::{ScanPage, StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream}; use crate::lock_manager::{LockManager, LockMode};
 use crate::write_buf::TxnWriteBuffer;
 #[derive(Debug)] pub(crate) struct ActiveTxnMeta {
     pub tx_id: TxId, pub tenant_id: TenantId, pub read_ts: Lsn, pub isolation: IsolationLevel, pub read_only: bool,
@@ -85,6 +85,79 @@ impl Transaction {
         if delta.is_empty() { return sc.scan_ordered(s, e, ts, lim, rev).await; }
         let dels = delta.iter().filter(|(_, v)| v.is_none()).count();
         let base = sc.scan_ordered(s, e, ts, lim.map(|l| l.saturating_add(dels)), rev).await?; Ok(merge_ordered_kv(base, delta, lim, rev)) }
+    pub async fn scan_at_budgeted(&self, sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> {
+        self.observe_read_ts(ts);
+        if s >= e || max_rows == 0 { return Ok(ScanPage::default()); }
+        if self.write_buffer.is_empty() { return sc.scan_budgeted(s, e, ts, max_rows, max_bytes).await; }
+        let delta = self.write_buffer.range_resolved(s, e)?;
+        if delta.is_empty() { return sc.scan_budgeted(s, e, ts, max_rows, max_bytes).await; }
+        let (mut out, mut used_bytes, mut has_more) = (Vec::with_capacity(max_rows.min(1024)), 0usize, false);
+        let (mut di, mut cur_start) = (0usize, Bytes::copy_from_slice(s));
+        let mut base_done = false;
+        let mut base_page: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut bi = 0usize;
+        let push_or_stop = |k: Bytes, v: Bytes, out: &mut Vec<(Bytes, Bytes)>, used: &mut usize| -> bool {
+            let eb = k.len().saturating_add(v.len()).saturating_add(64);
+            if !out.is_empty() && (out.len() >= max_rows || used.saturating_add(eb) > max_bytes) {
+                return false;
+            }
+            *used = used.saturating_add(eb);
+            out.push((k, v));
+            true
+        };
+        loop {
+            if bi >= base_page.len() && !base_done {
+                let page = sc.scan_budgeted(&cur_start, e, ts, max_rows, max_bytes).await?;
+                if let Some((last_k, _)) = page.entries.last() {
+                    let mut next = Vec::with_capacity(last_k.len() + 1);
+                    next.extend_from_slice(last_k);
+                    next.push(0);
+                    cur_start = Bytes::from(next);
+                }
+                base_done = !page.has_more;
+                base_page = page.entries;
+                bi = 0;
+            }
+            match (base_page.get(bi), delta.get(di)) {
+                (Some((bk, bv)), Some((dk, dv))) => match bk.cmp(dk) {
+                    std::cmp::Ordering::Less => {
+                        if !push_or_stop(bk.clone(), bv.clone(), &mut out, &mut used_bytes) { has_more = true; break; }
+                        bi += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if let Some(v) = dv
+                            && !push_or_stop(dk.clone(), v.clone(), &mut out, &mut used_bytes)
+                        {
+                            has_more = true; break;
+                        }
+                        bi += 1; di += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if let Some(v) = dv
+                            && !push_or_stop(dk.clone(), v.clone(), &mut out, &mut used_bytes)
+                        {
+                            has_more = true; break;
+                        }
+                        di += 1;
+                    }
+                },
+                (Some((bk, bv)), None) => {
+                    if !push_or_stop(bk.clone(), bv.clone(), &mut out, &mut used_bytes) { has_more = true; break; }
+                    bi += 1;
+                }
+                (None, Some((dk, dv))) => {
+                    if let Some(v) = dv
+                        && !push_or_stop(dk.clone(), v.clone(), &mut out, &mut used_bytes)
+                    {
+                        has_more = true; break;
+                    }
+                    di += 1;
+                }
+                (None, None) => break,
+            }
+        }
+        Ok(ScanPage { entries: out, has_more })
+    }
     pub async fn scan_snapshot(&self, eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, s: &[u8], e: &[u8]) -> DbResult<Vec<(Bytes, Bytes)>> { self.scan_at(sc, s, e, self.effective_read_ts(eng)).await }
     pub async fn acquire_lock(&mut self, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<()> {
         if self.meta.kill_requested.load(AtomicOrdering::Acquire) { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); }

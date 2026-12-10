@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.7.0",
+    "version": "1.8.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -191,7 +191,7 @@
     "/v1/dump/sessions": {
       "post": {
         "tags": ["Backup & Dump"],
-        "summary": "Create a pinned-snapshot logical dump session at a durable LSN (or explicit as_of_lsn) and return FK-ordered table DDLs, views, and triggers",
+        "summary": "Create a pinned-snapshot logical dump session at a durable LSN (or explicit as_of_lsn) and return staged restore DDLs (FK-free CREATE TABLE, sequence_ddls, foreign_key_ddls, views, triggers)",
         "security": [{ "TenantApiKey": [] }],
         "requestBody": {
           "required": false,
@@ -209,7 +209,7 @@
           }
         },
         "responses": {
-          "201": { "description": "Dump session created with pinned snapshot LSN and consistent metadata" },
+          "201": { "description": "Dump session created with pinned snapshot LSN, FK-free table DDLs, AUTO_INCREMENT sequence_ddls, deferred foreign_key_ddls, views, and triggers" },
           "500": { "description": "Requested as_of_lsn precedes compacted GC watermark" }
         }
       }

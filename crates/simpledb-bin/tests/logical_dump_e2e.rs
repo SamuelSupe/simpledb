@@ -1346,3 +1346,406 @@ async fn test_dump_via_router_routes_to_primary_and_restores() {
     router.shutdown().await;
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table_fk_validation() {
+    let (node, _data_dir) = start_test_primary(4096).await;
+    let work_dir = tempfile::tempdir().unwrap();
+    let url = node.url();
+    let http = reqwest::Client::new();
+
+    // 1. Self-referencing FK (child id=1 references parent id=100, so child precedes parent in PK order!)
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE categories (id BIGINT PRIMARY KEY, parent_id BIGINT, name VARCHAR(64) NOT NULL, UNIQUE KEY uk_cat_name (name), CONSTRAINT fk_cat_parent FOREIGN KEY (parent_id) REFERENCES categories (id) ON DELETE SET NULL ON UPDATE CASCADE)",
+    )
+    .await;
+    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (100, NULL, 'root')").await;
+    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (1, 100, 'child-before-parent')").await;
+    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (50, 1, 'grandchild')").await;
+
+    // 2. Cross-table circular FKs: dept.mgr_id -> emp.id AND emp.dept_id -> dept.id
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE dept (id BIGINT PRIMARY KEY, mgr_id BIGINT, name VARCHAR(64) NOT NULL)",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT, name VARCHAR(64) NOT NULL, CONSTRAINT fk_emp_dept FOREIGN KEY (dept_id) REFERENCES dept (id) ON DELETE CASCADE ON UPDATE RESTRICT)",
+    )
+    .await;
+    exec_sql(&node, "default", "INSERT INTO dept (id, mgr_id, name) VALUES (1, NULL, 'eng')").await;
+    exec_sql(&node, "default", "INSERT INTO emp (id, dept_id, name) VALUES (10, 1, 'alice')").await;
+    exec_sql(&node, "default", "UPDATE dept SET mgr_id = 10 WHERE id = 1").await;
+    exec_sql(
+        &node,
+        "default",
+        "ALTER TABLE dept ADD CONSTRAINT fk_dept_mgr FOREIGN KEY (mgr_id) REFERENCES emp (id) ON DELETE SET NULL ON UPDATE CASCADE",
+    )
+    .await;
+
+    // Dump in BOTH SQL and JSONL formats
+    let sql_path = work_dir.path().join("fks.sql");
+    let jsonl_path = work_dir.path().join("fks.jsonl");
+    let sql_str = sql_path.to_string_lossy().to_string();
+    let jsonl_str = jsonl_path.to_string_lossy().to_string();
+
+    for (fmt, out_str) in [("sql", &sql_str), ("jsonl", &jsonl_str)] {
+        let out = tokio::task::spawn_blocking({
+            let url = url.clone();
+            let out_str = out_str.clone();
+            move || run_cli(&["dump", "--url", &url, "--format", fmt, "--output", &out_str], &[])
+        })
+        .await
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI {fmt} dump failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify SQL dump separates CREATE TABLE (no FOREIGN KEY, keeps PK & UNIQUE) from post-data ALTER TABLE ADD CONSTRAINT
+    let sql_text = std::fs::read_to_string(&sql_path).unwrap();
+    let last_insert_pos = sql_text.rfind("INSERT INTO").expect("expected INSERT statements");
+    let first_fk_pos = sql_text.find("ADD CONSTRAINT").expect("expected deferred ADD CONSTRAINT FOREIGN KEY");
+    assert!(
+        first_fk_pos > last_insert_pos,
+        "all foreign key ALTER TABLE statements must appear after all INSERT statements"
+    );
+    let create_section = &sql_text[..sql_text.find("INSERT INTO").unwrap()];
+    assert!(!create_section.contains("FOREIGN KEY"), "CREATE TABLE section must not contain inline FOREIGN KEY");
+    assert!(create_section.contains("UNIQUE KEY `uk_cat_name`"), "CREATE TABLE must keep UNIQUE KEY");
+
+    // Restore BOTH SQL and JSONL into fresh databases
+    for (db, in_str) in [("fk_sql", &sql_str), ("fk_jsonl", &jsonl_str)] {
+        exec_sql(&node, "default", &format!("CREATE DATABASE {db}")).await;
+        let load_out = tokio::task::spawn_blocking({
+            let url = url.clone();
+            let db = db.to_string();
+            let in_str = in_str.clone();
+            move || run_cli(&["load", "--url", &url, "--database", &db, "--input", &in_str], &[])
+        })
+        .await
+        .unwrap();
+        assert!(
+            load_out.status.success(),
+            "CLI load into {db} failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&load_out.stdout),
+            String::from_utf8_lossy(&load_out.stderr)
+        );
+
+        let cats = exec_sql(&node, db, "SELECT id, parent_id, name FROM categories ORDER BY id").await;
+        assert_eq!(cats.rows.len(), 3);
+        assert_eq!(cats.rows[0][1], Datum::Int64(100));
+        assert_eq!(cats.rows[2][1], Datum::Null);
+
+        let show_cat = exec_sql(&node, db, "SHOW CREATE TABLE categories").await;
+        let cat_ddl = show_cat.rows[0][1].as_str().unwrap();
+        assert!(
+            cat_ddl.contains("CONSTRAINT `fk_cat_parent` FOREIGN KEY (`parent_id`) REFERENCES `categories` (`id`) ON DELETE SET NULL ON UPDATE CASCADE"),
+            "restored self-ref FK definition mismatch in {db}: {cat_ddl}"
+        );
+        let show_dept = exec_sql(&node, db, "SHOW CREATE TABLE dept").await;
+        let dept_ddl = show_dept.rows[0][1].as_str().unwrap();
+        assert!(dept_ddl.contains("CONSTRAINT `fk_dept_mgr` FOREIGN KEY (`mgr_id`) REFERENCES `emp` (`id`) ON DELETE SET NULL ON UPDATE CASCADE"));
+        let show_emp = exec_sql(&node, db, "SHOW CREATE TABLE emp").await;
+        let emp_ddl = show_emp.rows[0][1].as_str().unwrap();
+        assert!(emp_ddl.contains("CONSTRAINT `fk_emp_dept` FOREIGN KEY (`dept_id`) REFERENCES `dept` (`id`) ON DELETE CASCADE ON UPDATE RESTRICT"));
+
+        // Verify live FK enforcement (orphan insert -> 1452; delete parent -> ON DELETE SET NULL)
+        let rt = node.state.current_runtime();
+        let bad_ins = rt
+            .sql
+            .execute(
+                &TenantContext::default_tenant(),
+                QueryRequestOpts { database: db.into(), ..Default::default() },
+                "INSERT INTO categories (id, parent_id, name) VALUES (99, 9999, 'orphan')",
+                &[],
+            )
+            .await;
+        assert!(matches!(bad_ins, Err(simpledb_common::DbError::ForeignKeyViolation(_))));
+        exec_sql(&node, db, "DELETE FROM categories WHERE id = 100").await;
+        let c1 = exec_sql(&node, db, "SELECT parent_id FROM categories WHERE id = 1").await;
+        assert_eq!(c1.rows[0][0], Datum::Null, "ON DELETE SET NULL must fire on restored self-ref FK");
+    }
+
+    // 3. Orphan record during ALTER TABLE ADD CONSTRAINT FOREIGN KEY returns 1452 & does NOT write constraint
+    exec_sql(&node, "default", "CREATE TABLE orphan_t (id BIGINT PRIMARY KEY, pid BIGINT)").await;
+    exec_sql(&node, "default", "INSERT INTO orphan_t (id, pid) VALUES (1, 999)").await;
+    let err_fk = node
+        .state
+        .current_runtime()
+        .sql
+        .execute(
+            &TenantContext::default_tenant(),
+            QueryRequestOpts::default(),
+            "ALTER TABLE orphan_t ADD CONSTRAINT fk_bad FOREIGN KEY (pid) REFERENCES orphan_t (id)",
+            &[],
+        )
+        .await
+        .expect_err("orphan record must reject ADD CONSTRAINT FOREIGN KEY");
+    assert_eq!(err_fk.mysql_errno(), 1452);
+    let show_orph = exec_sql(&node, "default", "SHOW CREATE TABLE orphan_t").await;
+    assert!(
+        !show_orph.rows[0][1].as_str().unwrap().contains("fk_bad"),
+        "failed FK constraint must not be persisted"
+    );
+
+    // 4. Batched column-pruned FK validation under tight 256 KiB memory quota on a >1 MiB table (1,000 rows x 1 KiB TEXT)
+    let created: Value = http
+        .post(format!("{url}/v1/admin/tenants"))
+        .json(&json!({
+            "slug": "fk_mem_tight",
+            "quota": {
+                "max_query_memory_bytes": 256 * 1024,
+                "max_tenant_memory_bytes": 512 * 1024
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tight_key = created["initial_api_key"].as_str().unwrap().to_string();
+    let run_tight = |sql: &str, params: Value| {
+        let http = http.clone();
+        let url = url.clone();
+        let key = tight_key.clone();
+        let sql = sql.to_string();
+        async move {
+            http.post(format!("{url}/v1/query"))
+                .bearer_auth(&key)
+                .header("x-db-tenant", "fk_mem_tight")
+                .json(&json!({ "sql": sql, "params": params }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        run_tight(
+            "CREATE TABLE big_self_fk (id BIGINT PRIMARY KEY, pid BIGINT, pad TEXT NOT NULL)",
+            json!([])
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    // Insert 1,000 rows (~1 MiB raw > 256 KiB quota!): rows 1..=999 reference row 1000 (child before parent!)
+    for start in (1..=1000i64).step_by(50) {
+        let end = (start + 49).min(1000);
+        let mut sql = String::from("INSERT INTO big_self_fk (id, pid, pad) VALUES ");
+        let mut params = Vec::new();
+        for id in start..=end {
+            if id > start { sql.push(','); }
+            sql.push_str("(?, ?, ?)");
+            params.push(json!(id));
+            params.push(if id == 1000 { Value::Null } else { json!(1000) });
+            params.push(json!(make_text_field("FKPAD", id, 1024)));
+        }
+        assert!(run_tight(&sql, Value::Array(params)).await.status().is_success());
+    }
+    // Adding self-ref FK must succeed via batched column-pruned scan despite 256 KiB memory quota!
+    let add_fk_resp = run_tight(
+        "ALTER TABLE big_self_fk ADD CONSTRAINT fk_big_self FOREIGN KEY (pid) REFERENCES big_self_fk (id) ON DELETE RESTRICT ON UPDATE CASCADE",
+        json!([]),
+    )
+    .await;
+    assert!(
+        add_fk_resp.status().is_success(),
+        "batched FK validation must stay under 256 KiB quota, got: {}",
+        add_fk_resp.text().await.unwrap_or_default()
+    );
+    // Full dump + load of this >1 MiB self-ref table under 256 KiB quota also succeeds end-to-end!
+    let tight_dump = work_dir.path().join("tight_fk.sql");
+    let tight_dump_str = tight_dump.to_string_lossy().to_string();
+    let td_out = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let tight_key = tight_key.clone();
+        let tight_dump_str = tight_dump_str.clone();
+        move || {
+            run_cli(
+                &["dump", "--url", &url, "--tenant", "fk_mem_tight", "--api-key", &tight_key, "--output", &tight_dump_str],
+                &[],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(td_out.status.success(), "tight dump failed: {}", String::from_utf8_lossy(&td_out.stderr));
+    assert!(run_tight("CREATE DATABASE tight_restored", json!([])).await.status().is_success());
+    let tl_out = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let tight_key = tight_key.clone();
+        let tight_dump_str = tight_dump_str.clone();
+        move || {
+            run_cli(
+                &[
+                    "load", "--url", &url, "--tenant", "fk_mem_tight", "--api-key", &tight_key,
+                    "--database", "tight_restored", "--input", &tight_dump_str,
+                ],
+                &[],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(tl_out.status.success(), "tight load failed: {}", String::from_utf8_lossy(&tl_out.stderr));
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
+    let (node, _data_dir) = start_test_primary(4096).await;
+    let work_dir = tempfile::tempdir().unwrap();
+    let url = node.url();
+
+    // 1. Source tables: one with tail rows deleted, one completely emptied after allocation
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE seq_orders (id BIGINT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(64) NOT NULL)",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE seq_empty (id BIGINT PRIMARY KEY AUTO_INCREMENT, tag VARCHAR(64) NOT NULL)",
+    )
+    .await;
+    for i in 1..=5 {
+        exec_sql(&node, "default", &format!("INSERT INTO seq_orders (tag) VALUES ('o-{i}')")).await;
+    }
+    exec_sql(&node, "default", "DELETE FROM seq_orders WHERE id >= 3").await;
+    for i in 1..=3 {
+        exec_sql(&node, "default", &format!("INSERT INTO seq_empty (tag) VALUES ('e-{i}')")).await;
+    }
+    exec_sql(&node, "default", "DELETE FROM seq_empty").await;
+
+    // Dump in BOTH SQL and JSONL formats
+    let sql_path = work_dir.path().join("seq.sql");
+    let jsonl_path = work_dir.path().join("seq.jsonl");
+    let sql_str = sql_path.to_string_lossy().to_string();
+    let jsonl_str = jsonl_path.to_string_lossy().to_string();
+
+    for (fmt, out_str) in [("sql", &sql_str), ("jsonl", &jsonl_str)] {
+        let out = tokio::task::spawn_blocking({
+            let url = url.clone();
+            let out_str = out_str.clone();
+            move || run_cli(&["dump", "--url", &url, "--format", fmt, "--output", &out_str], &[])
+        })
+        .await
+        .unwrap();
+        assert!(out.status.success(), "dump {fmt} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let sql_text = std::fs::read_to_string(&sql_path).unwrap();
+    assert!(
+        sql_text.contains("ALTER TABLE `seq_orders` AUTO_INCREMENT = 1001;"),
+        "SQL dump must include AUTO_INCREMENT watermark for seq_orders:\n{sql_text}"
+    );
+    assert!(
+        sql_text.contains("ALTER TABLE `seq_empty` AUTO_INCREMENT = 1001;"),
+        "SQL dump must include AUTO_INCREMENT watermark for emptied table:\n{sql_text}"
+    );
+    let jsonl_text = std::fs::read_to_string(&jsonl_path).unwrap();
+    assert!(
+        jsonl_text.contains(r#""type":"ddl""#) && jsonl_text.contains("ALTER TABLE `seq_orders` AUTO_INCREMENT = 1001"),
+        "JSONL dump must emit AUTO_INCREMENT via existing ddl record:\n{jsonl_text}"
+    );
+
+    // Restore both SQL and JSONL dumps and confirm next allocated IDs are >= 1001 (never reusing deleted IDs!)
+    for (db, in_str) in [("seq_sql", &sql_str), ("seq_jsonl", &jsonl_str)] {
+        exec_sql(&node, "default", &format!("CREATE DATABASE {db}")).await;
+        let load_out = tokio::task::spawn_blocking({
+            let url = url.clone();
+            let db = db.to_string();
+            let in_str = in_str.clone();
+            move || run_cli(&["load", "--url", &url, "--database", &db, "--input", &in_str], &[])
+        })
+        .await
+        .unwrap();
+        assert!(load_out.status.success(), "load {db} failed: {}", String::from_utf8_lossy(&load_out.stderr));
+
+        exec_sql(&node, db, "INSERT INTO seq_orders (tag) VALUES ('after-restore')").await;
+        let max_o = exec_sql(&node, db, "SELECT MAX(id) FROM seq_orders").await;
+        let Datum::Int64(got_o) = max_o.rows[0][0] else { panic!("expected Int64") };
+        assert!(got_o >= 1001, "restored seq_orders must allocate >= 1001 (got {got_o}) in {db}");
+
+        exec_sql(&node, db, "INSERT INTO seq_empty (tag) VALUES ('after-restore')").await;
+        let max_e = exec_sql(&node, db, "SELECT MAX(id) FROM seq_empty").await;
+        let Datum::Int64(got_e) = max_e.rows[0][0] else { panic!("expected Int64") };
+        assert!(got_e >= 1001, "restored seq_empty must allocate >= 1001 (got {got_e}) in {db}");
+    }
+
+    // 2. Direct ALTER TABLE ... AUTO_INCREMENT semantics: raise-only, idempotent retry, 3-way max, syntax variants
+    exec_sql(&node, "default", "CREATE TABLE ai_sem (id BIGINT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(16))").await;
+    // Raise to 5000, retry identically (idempotent -> still allocates 5000, not 6000), try lowering to 100 (raise-only!)
+    exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 5000").await;
+    exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT=5000").await;
+    exec_sql(&node, "default", "ALTER TABLE `default`.`ai_sem` AUTO_INCREMENT 100").await;
+    exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('first')").await;
+    let first_id = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'first'").await;
+    assert_eq!(first_id.rows[0][0], Datum::Int64(5000));
+
+    // Explicit higher row id=8000 -> ALTER TABLE ... AUTO_INCREMENT = 2000 must still yield >= 8001
+    exec_sql(&node, "default", "INSERT INTO ai_sem (id, v) VALUES (8000, 'explicit')").await;
+    exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 2000").await;
+    exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('after-8000')").await;
+    let after_8000 = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'after-8000'").await;
+    assert_eq!(after_8000.rows[0][0], Datum::Int64(8001));
+
+    // Negative / invalid AUTO_INCREMENT rejected
+    let bad_ai = node
+        .state
+        .current_runtime()
+        .sql
+        .execute(&TenantContext::default_tenant(), QueryRequestOpts::default(), "ALTER TABLE ai_sem AUTO_INCREMENT = -5", &[])
+        .await;
+    assert!(bad_ai.is_err(), "negative AUTO_INCREMENT value must be rejected");
+
+    // 3. Synchronous durability across restart: restore SQL dump onto a fresh persistent node,
+    //    shut down BEFORE any post-restore insert, reopen from disk, then verify next ID >= 1001!
+    let persist_dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: persist_dir.path().to_string_lossy().into() },
+        group_commit_interval_ms: 1,
+        gc_grace_period_secs: 0,
+        ..StorageConfig::default()
+    };
+    let target1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "seq-dur", scfg.clone(), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let t1_url = target1.url();
+    let load_p = tokio::task::spawn_blocking({
+        let t1_url = t1_url.clone();
+        let sql_str = sql_str.clone();
+        move || run_cli(&["load", "--url", &t1_url, "--input", &sql_str], &[])
+    })
+    .await
+    .unwrap();
+    assert!(load_p.status.success(), "persistent load failed: {}", String::from_utf8_lossy(&load_p.stderr));
+    target1.shutdown().await;
+
+    let target2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "seq-dur", scfg, TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    exec_sql(&target2, "default", "INSERT INTO seq_orders (tag) VALUES ('post-restart')").await;
+    let post_o = exec_sql(&target2, "default", "SELECT MAX(id) FROM seq_orders").await;
+    let Datum::Int64(post_oid) = post_o.rows[0][0] else { panic!("expected Int64") };
+    assert!(post_oid >= 1001, "persisted AUTO_INCREMENT watermark must survive restart (got {post_oid})");
+
+    exec_sql(&target2, "default", "INSERT INTO seq_empty (tag) VALUES ('post-restart')").await;
+    let post_e = exec_sql(&target2, "default", "SELECT MAX(id) FROM seq_empty").await;
+    let Datum::Int64(post_eid) = post_e.rows[0][0] else { panic!("expected Int64") };
+    assert!(post_eid >= 1001, "persisted empty-table AUTO_INCREMENT watermark must survive restart (got {post_eid})");
+
+    target2.shutdown().await;
+    node.shutdown().await;
+}

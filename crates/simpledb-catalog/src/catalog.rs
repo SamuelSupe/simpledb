@@ -372,6 +372,33 @@ impl CatalogManager { pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
             },
         };
         Ok(alloc) }
+    pub async fn get_auto_increment_persisted_hi_at(&self, tid: TenantId, tbl_id: TableId, as_of: Lsn) -> DbResult<u64> {
+        let (sc, sk) = (self.scoped(tid), encode_seq_key(tid, tbl_id));
+        Ok(match sc.get(&sk, as_of).await? {
+            Some(b) if b.len() == 8 => u64::from_le_bytes(b.as_ref().try_into().unwrap()),
+            _ => 0,
+        })
+    }
+    pub async fn raise_auto_increment(&self, tid: TenantId, tbl_id: TableId, min_next: u64) -> DbResult<u64> {
+        let target_next = min_next.max(1);
+        let cell = self.auto_inc.entry((tid, tbl_id)).or_insert_with(|| Arc::new(AsyncMutex::new(AutoIncState { next_val: Some(1), persisted_hi: 0, loaded: false }))).value().clone();
+        let (mut st, sc, sk) = (cell.lock().await, self.scoped(tid), encode_seq_key(tid, tbl_id));
+        if !st.loaded {
+            st.persisted_hi = match sc.get(&sk, self.engine.visible_lsn()).await? { Some(b) if b.len() == 8 => u64::from_le_bytes(b.as_ref().try_into().unwrap()), _ => 0 };
+            st.next_val = st.persisted_hi.checked_add(1);
+            st.loaded = true;
+        }
+        let eff_next = st.next_val.map(|cur| cur.max(target_next));
+        let needed_hi = eff_next.map_or(u64::MAX, |n| n.saturating_sub(1));
+        if needed_hi > st.persisted_hi {
+            st.loaded = false;
+            sc.commit_ops(vec![WriteOp::Put { key: sk, value: Bytes::from(needed_hi.to_le_bytes().to_vec()) }], Durability::Sync).await?;
+            st.persisted_hi = needed_hi;
+            st.loaded = true;
+        }
+        st.next_val = eff_next;
+        Ok(eff_next.unwrap_or(u64::MAX))
+    }
     fn path_cell(&self, tid: TenantId, tbl: TableId, idx: IndexId) -> Arc<PathDictEntry> {
         self.path_dicts.entry((tid, tbl, idx)).or_insert_with(|| {
             let ep = self.engine.tenant_catalog_meta(tid).0;

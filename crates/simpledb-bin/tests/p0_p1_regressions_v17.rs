@@ -377,13 +377,13 @@ async fn test_v17_sql_suite_1_generated_pk_ctas_cross_join_cross_db_multi_fk_and
     cli.query("DELETE FROM fk_p WHERE id = 1", vec![]).await.unwrap();
     assert_eq!(rows_to_json(&cli.query("SELECT id, p1, p2 FROM fk_c_sn", vec![]).await.unwrap().rows), vec![vec![json!(10), Value::Null, Value::Null]]);
 
-    // 6. Multi-table UPDATE JOIN: mutating join key in 1:N join MUST update ALL matching siblings!
+    // 6. Multi-table UPDATE JOIN: mutating join key in 1:N join updates parent ONCE and ALL matching siblings ONCE!
     cli.query("CREATE TABLE uj_a (id INT PRIMARY KEY, k INT, bal INT)", vec![]).await.unwrap();
     cli.query("CREATE TABLE uj_b (id INT PRIMARY KEY, k INT, w INT)", vec![]).await.unwrap();
     cli.query("INSERT INTO uj_a VALUES (1, 10, 100)", vec![]).await.unwrap();
     cli.query("INSERT INTO uj_b VALUES (1, 10, 5), (2, 10, 6)", vec![]).await.unwrap();
     cli.query("UPDATE uj_a a JOIN uj_b b ON a.k = b.k SET a.k = 99, b.w = b.w + 1, a.bal = a.bal + b.w", vec![]).await.unwrap();
-    assert_eq!(rows_to_json(&cli.query("SELECT id, k, bal FROM uj_a", vec![]).await.unwrap().rows), vec![vec![json!(1), json!(99), json!(111)]]);
+    assert_eq!(rows_to_json(&cli.query("SELECT id, k, bal FROM uj_a", vec![]).await.unwrap().rows), vec![vec![json!(1), json!(99), json!(105)]]);
     assert_eq!(rows_to_json(&cli.query("SELECT id, w FROM uj_b ORDER BY id", vec![]).await.unwrap().rows), vec![vec![json!(1), json!(6)], vec![json!(2), json!(7)]]);
 
     // 7. ALTER TABLE MODIFY column type on FK parent stages schema before FK validation/cascade

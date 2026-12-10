@@ -148,11 +148,11 @@ async fn test_full_mainstream_production_e2e_over_router_cluster() {
     let ev_cnt = db.query("SELECT COUNT(*) FROM order_events", vec![]).await.unwrap();
     assert_eq!(ev_cnt.rows[0][0], Datum::Int64(3));
 
-    // 5. Multi-table UPDATE ... JOIN (multi-match accumulation + INLJ) & DELETE FROM ... USING
+    // 5. Multi-table UPDATE ... JOIN (MySQL single-update-per-target-row + INLJ) & DELETE FROM ... USING
     db.query("UPDATE customers c JOIN orders o ON c.id = o.cust_id SET c.balance = c.balance - o.amount WHERE o.status = 'paid'", vec![]).await.unwrap();
-    // Alice: 550.00 - 120.50 - 79.50 = 350.00
+    // Alice matches 2 paid orders (120.50, 79.50); MySQL UPDATE ... JOIN updates Alice once: 550.00 - 120.50 = 429.50
     let a_bal = db.query("SELECT balance FROM customers WHERE id = 1", vec![]).await.unwrap();
-    assert_eq!(a_bal.rows[0][0].as_str(), Some("350.00"));
+    assert_eq!(a_bal.rows[0][0].as_str(), Some("429.50"));
 
     // Time-Travel at mid_lsn STILL sees Alice's balance = 550.00!
     let (st, tt, _) = req_json(&http, reqwest::Method::POST, &format!("{rurl}/v1/query"), Some(&acme_key), Some("acme"), Some("commerce"), &[("x-db-as-of-lsn", &mid_lsn.to_string())], Some(json!({ "sql": "SELECT balance FROM customers WHERE id = 1" }))).await;

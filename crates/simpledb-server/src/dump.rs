@@ -70,11 +70,21 @@ pub struct DumpTriggerInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DumpDdlItem {
+    pub table: String,
+    pub sql: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateDumpSessionResponse {
     pub session_id: String,
     pub as_of_lsn: Lsn,
     pub expires_in_secs: u64,
     pub tables: Vec<DumpTableInfo>,
+    #[serde(default)]
+    pub sequence_ddls: Vec<DumpDdlItem>,
+    #[serde(default)]
+    pub foreign_key_ddls: Vec<DumpDdlItem>,
     pub views: Vec<DumpViewInfo>,
     pub triggers: Vec<DumpTriggerInfo>,
     pub node_role: NodeRole,
@@ -225,6 +235,8 @@ impl DumpSessionManager {
 
             let mut table_map = HashMap::with_capacity(ordered_tables.len());
             let mut table_infos = Vec::with_capacity(ordered_tables.len());
+            let mut sequence_ddls = Vec::new();
+            let mut foreign_key_ddls = Vec::new();
             for t in ordered_tables {
                 let cols = export_columns(&t)
                     .into_iter()
@@ -233,9 +245,25 @@ impl DumpSessionManager {
                         data_type: c.data_type.to_string(),
                     })
                     .collect();
+                if t.visible_columns().iter().any(|(_, c)| c.auto_increment) {
+                    let persisted_hi = catalog.get_auto_increment_persisted_hi_at(tid, t.table_id, snap_lsn).await?;
+                    if persisted_hi > 0 {
+                        let next_val = persisted_hi.saturating_add(1);
+                        sequence_ddls.push(DumpDdlItem {
+                            table: t.name.clone(),
+                            sql: format!("ALTER TABLE {} AUTO_INCREMENT = {next_val}", quote_ident(&t.name)),
+                        });
+                    }
+                }
+                for fk_ddl in t.show_add_foreign_key_ddls() {
+                    foreign_key_ddls.push(DumpDdlItem {
+                        table: t.name.clone(),
+                        sql: fk_ddl,
+                    });
+                }
                 let info = DumpTableInfo {
                     name: t.name.clone(),
-                    ddl: t.show_create_table(),
+                    ddl: t.show_create_table_without_fks(),
                     columns: cols,
                 };
                 table_map.insert(t.name.to_ascii_lowercase(), Arc::new(t));
@@ -271,6 +299,8 @@ impl DumpSessionManager {
                 as_of_lsn: snap_lsn,
                 expires_in_secs: idle_ttl.as_secs(),
                 tables: table_infos,
+                sequence_ddls,
+                foreign_key_ddls,
                 views: view_infos,
                 triggers: trigger_infos,
                 node_role: rt.role,

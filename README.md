@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.7.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.7.0)
+[![Release](https://img.shields.io/badge/release-v1.8.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.8.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -227,7 +227,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.7.0 .
+docker build -t simpledb:v1.8.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -322,7 +322,20 @@ cargo test --workspace
 
 ---
 
-## 📋 What's New in v1.7.0
+## 📋 What's New in v1.8.0
+
+See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights in **v1.8.0** include:
+- **Staged Logical Backup/Restore, Batched FK Validation & `AUTO_INCREMENT` Watermarks (`simpledb-catalog`, `simpledb-sql`, `simpledb-server`, `simpledb-cli`)**:
+  - Split logical dump/restore into stages: FK-free `CREATE TABLE` → row `INSERT`s → `ALTER TABLE ... AUTO_INCREMENT = N` sequence watermarks (captured at the pinned snapshot LSN) → deferred `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...` → views & triggers, supporting self-referencing and cross-table cyclic FKs out of the box
+  - Added monotonic, `Durability::Sync`, idempotent `ALTER TABLE ... AUTO_INCREMENT = N` so deleted auto-increment IDs are never reused after restore, and migrated existing-row FK validation to column-pruned, memory-budgeted batch scans (`validate_fk_for_existing_rows_batched`)
+- **MySQL 8.4 SQL Correctness & Compatibility (`simpledb-sql`)**:
+  - Replaced window `SUM`/`AVG` `f64` fallback with an exact 256-bit fixed-scale accumulator (`I256`), fixing `BIGINT` `AVG() OVER (...)` precision loss beyond `2^53` and preventing earlier `Decimal` prefix overflows from corrupting subsequent windows
+  - Added MySQL 8.4-compatible `SELECT` alias resolution in `GROUP BY` and `HAVING` (with `FROM`-first precedence and aggregate/ambiguous alias guards)
+  - Fixed multi-table `UPDATE ... JOIN` to update each distinct physical target row at most once per statement, ensuring exact arithmetic, single trigger execution, and single `ON UPDATE CASCADE` propagation
+
+---
+
+## 📋 Highlights from v1.7.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights in **v1.7.0** include:
 - **Pinned-Snapshot, Budgeted Paginated Logical Dump (`simpledb-storage`, `simpledb-server`, `simpledb-cli`)**:
