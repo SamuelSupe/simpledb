@@ -92,7 +92,7 @@ pub(crate) fn find_col_in_list_for(conjuncts: &[&Expr], rel: Option<&str>, col: 
     if matches!(col_ty, DataType::Json) { return None; }
     for c in conjuncts {
         if let Some((target, set, false)) = parse_in_set_call(c)
-            && !set.has_json
+            && !set.needs_sql_comparison
             && is_col_ref_for(target, rel, col)
             && !explicit_collation_conflicts(target, collation)
             && !(set.coercibility == crate::expr::Coercibility::Explicit && set.collation != collation)

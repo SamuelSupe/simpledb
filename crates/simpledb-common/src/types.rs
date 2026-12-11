@@ -348,7 +348,17 @@ impl Datum {
             (Self::Date(a), Self::Date(b)) => a.cmp(b), (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b), (Self::Null, Self::Null) => Ordering::Equal,
             _ => self.canonical_parts().cmp(&o.canonical_parts()), } }
-    #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { self.cmp_total(o) } }
+    #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering {
+        use Datum::*;
+        match (self, o) {
+            (Bool(b), Int64(_) | UInt64(_) | Float64(_) | Decimal(_) | WideDecimal(_)) =>
+                Int64(i64::from(*b)).cmp_total(o),
+            (Int64(_) | UInt64(_) | Float64(_) | Decimal(_) | WideDecimal(_), Bool(b)) =>
+                self.cmp_total(&Int64(i64::from(*b))),
+            _ => self.cmp_total(o),
+        }
+    }
+}
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CanonicalDatum<'a> { Null, JsonNull, Bool(bool), Num(CanonicalNum), Wide(&'a bigdecimal::BigDecimal), Str(&'a str), Bytes(&'a [u8]), Date(i32), Timestamp(i64), JsonRaw(SemanticJsonbRef<'a>) }
 impl PartialEq for Datum { #[inline] fn eq(&self, o: &Self) -> bool { self.cmp_total(o) == Ordering::Equal } }

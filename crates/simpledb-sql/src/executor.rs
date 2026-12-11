@@ -3708,18 +3708,25 @@ fn split_join_equi<'a>(expr: &'a Expr, ltypes: &[DataType], rtypes: &[DataType],
 #[derive(PartialEq, Eq, Hash)]
 enum JoinKey { One(Datum), Multi(Vec<Datum>) }
 impl JoinKey {
+    fn component(value: &Datum, collation: Collation) -> Datum {
+        match value {
+            Datum::Bool(b) => Datum::Int64(i64::from(*b)),
+            value => normalize_datum_for_collation(value, collation),
+        }
+    }
+
     #[inline]
     fn build(row: &Row, eqs: &[(usize, usize, Collation)], is_left: bool) -> Option<Self> {
         if eqs.len() == 1 {
             let (li, ri, col) = eqs[0];
             let v = &row[if is_left { li } else { ri }];
-            (!v.is_null()).then(|| Self::One(normalize_datum_for_collation(v, col)))
+            (!v.is_null()).then(|| Self::One(Self::component(v, col)))
         } else {
             let mut k = Vec::with_capacity(eqs.len());
             for &(li, ri, col) in eqs {
                 let v = &row[if is_left { li } else { ri }];
                 if v.is_null() { return None; }
-                k.push(normalize_datum_for_collation(v, col));
+                k.push(Self::component(v, col));
             }
             Some(Self::Multi(k))
         }

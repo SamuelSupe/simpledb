@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+- SQLAlchemy 2.x discovers the Python HTTP dialect at installation and uses a server session per pooled connection. ORM reads preserve exact decimal, JSON, timestamp and binary values. MySQL numeric comparisons accept boolean operands, and binary lengths count bytes.
+
 - Added native ENUM columns, exact DECIMAL up to 38 digits, unsigned integer ranges, MySQL text/blob size aliases, automatic timestamp updates, and column positioning in ALTER TABLE.
 - Added row-constructor IN, JSON_SEARCH and JSON_QUOTE, numeric JSON predicates, LOCATE, BINARY comparisons, HEX, REGEXP, GBK ordering, and HTTP SQL sessions for named locks.
 - New text columns inherit the MySQL 5.7 utf8mb4_general_ci table default. Ordinary DDL implicitly commits interactive transactions. Multi-row inserts report the first generated ID.

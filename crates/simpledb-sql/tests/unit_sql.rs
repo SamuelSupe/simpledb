@@ -1236,6 +1236,16 @@ async fn test_update_join_updates_target_row_once() {
 async fn mysql_backend_predicates_and_pagination() {
     let (_dir, sql, t) = setup_sql().await;
     let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE orm_visibility (hidden TINYINT(1) PRIMARY KEY)").await.unwrap();
+    run("INSERT INTO orm_visibility VALUES (0),(1),(2)").await.unwrap();
+    assert_eq!(
+        run("SELECT hidden FROM orm_visibility WHERE hidden = false").await.unwrap().rows,
+        vec![vec![Datum::Int64(0)]],
+    );
+    assert_eq!(
+        run("SELECT hidden FROM orm_visibility WHERE hidden IN (true, false) ORDER BY hidden").await.unwrap().rows,
+        vec![vec![Datum::Int64(0)], vec![Datum::Int64(1)]],
+    );
     let row = run(r#"SELECT JSON_CONTAINS('["prod"]', JSON_QUOTE('prod'))=1,
         JSON_CONTAINS_PATH('{}','one','$.sent')=0, JSON_CONTAINS(NULL,'1')=1,
         JSON_UNQUOTE(JSON_SEARCH('[{"uuid":"hk"}]', 'one', 'hk', NULL, '$[*].uuid')),

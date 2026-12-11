@@ -61,8 +61,13 @@ impl Sessions {
     }
 
     pub fn close(&self, tenant: &TenantContext, id: Uuid) -> DbResult<()> {
-        self.touch(tenant, id)?;
-        self.0.lock().unwrap().remove(&id);
+        let mut sessions = self.0.lock().unwrap();
+        if let Some(session) = sessions.get(&id)
+            && (session.tenant != tenant.tenant_id || session.principal != tenant.principal)
+        {
+            return Err(invalid());
+        }
+        sessions.remove(&id);
         Ok(())
     }
 }

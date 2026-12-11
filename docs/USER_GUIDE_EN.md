@@ -709,6 +709,8 @@ with db.transaction() as tx:
 - **PEP 249 DB-API 2.0**: [`sdks/python/simpledb_sdk/dbapi.py`](../sdks/python/simpledb_sdk/dbapi.py)
 - **SQLAlchemy Dialect**: [`sdks/python/simpledb_sdk/sqlalchemy_dialect.py`](../sdks/python/simpledb_sdk/sqlalchemy_dialect.py)
 
+After installing the Python SDK and SQLAlchemy 2.x, use `create_engine("simpledb+http://127.0.0.1:8000/default", pool_pre_ping=True)`. Each physical connection owns one SQL session. Explicitly release named locks before returning the connection to the pool.
+
 ### 8.4 Go SDK (`sdks/go`)
 
 ```go

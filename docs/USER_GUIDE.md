@@ -707,6 +707,8 @@ with db.transaction() as tx:
 - **PEP 249 DB-API 2.0**：见 [`sdks/python/simpledb_sdk/dbapi.py`](../sdks/python/simpledb_sdk/dbapi.py)
 - **SQLAlchemy Dialect**：见 [`sdks/python/simpledb_sdk/sqlalchemy_dialect.py`](../sdks/python/simpledb_sdk/sqlalchemy_dialect.py)
 
+安装 Python SDK 和 SQLAlchemy 2.x 后，可直接使用 `create_engine("simpledb+http://127.0.0.1:8000/default", pool_pre_ping=True)`。每个物理连接拥有独立 SQL 会话，归还连接池前应显式释放命名锁。
+
 ### 8.4 Go SDK（`sdks/go`）
 
 ```go

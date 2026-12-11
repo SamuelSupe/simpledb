@@ -35,18 +35,18 @@ static JSON_SCHEMA_CACHE: OnceLock<DashMap<String, Arc<CompiledSchema>>> = OnceL
 static IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledInSet>>> = OnceLock::new();
 static IN_SET_FN_TEMPLATE: OnceLock<sqlparser::ast::Function> = OnceLock::new();
 static COL_CI_FN_TEMPLATE: OnceLock<sqlparser::ast::Function> = OnceLock::new();
-pub struct CompiledInSet { pub has_null: bool, pub has_json: bool, pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>, ci_set: OnceLock<(Collation, Vec<Datum>)> }
+pub struct CompiledInSet { pub has_null: bool, pub(crate) needs_sql_comparison: bool, pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>, ci_set: OnceLock<(Collation, Vec<Datum>)> }
 impl CompiledInSet {
     pub fn new(items: Vec<Datum>) -> Arc<Self> { Self::new_with_collation_info(items, (Collation::Utf8mb4Bin, Coercibility::Default)) }
     pub fn new_with_collation(items: Vec<Datum>, collation: Collation) -> Arc<Self> { Self::new_with_collation_info(items, (collation, Coercibility::Column)) }
     pub fn new_with_collation_info(items: Vec<Datum>, (collation, coercibility): (Collation, Coercibility)) -> Arc<Self> {
-        let (mut has_null, mut has_json, mut vals) = (false, false, Vec::with_capacity(items.len())); for d in items {
-            if d.is_null() { has_null = true; } else { if matches!(d, Datum::Jsonb(_)) { has_json = true; } vals.push(d); } }
-        vals.sort_unstable(); vals.dedup(); Arc::new(Self { has_null, has_json, collation, coercibility, vals, ci_set: OnceLock::new() }) }
+        let (mut has_null, mut needs_sql_comparison, mut vals) = (false, false, Vec::with_capacity(items.len())); for d in items {
+            if d.is_null() { has_null = true; } else { if matches!(d, Datum::Jsonb(_) | Datum::Bool(_)) { needs_sql_comparison = true; } vals.push(d); } }
+        vals.sort_unstable(); vals.dedup(); Arc::new(Self { has_null, needs_sql_comparison, collation, coercibility, vals, ci_set: OnceLock::new() }) }
     #[inline] pub fn eval(&self, tv: &Datum, negated: bool, col: Collation) -> Datum {
         if self.vals.is_empty() && !self.has_null { return Datum::Bool(negated); }
         if tv.is_null() { return Datum::Null; }
-        let hit = if self.has_json || matches!(tv, Datum::Jsonb(_)) { self.vals.iter().any(|iv| cmp_datum_collation(tv, iv, col) == Ordering::Equal) }
+        let hit = if self.needs_sql_comparison || matches!(tv, Datum::Jsonb(_) | Datum::Bool(_)) { self.vals.iter().any(|iv| cmp_datum_collation(tv, iv, col) == Ordering::Equal) }
         else if col.is_case_insensitive() && tv.as_str().is_some() {
             let (cached_col, ci) = self.ci_set.get_or_init(|| {
                 let mut values: Vec<_> = self.vals.iter().map(|d| normalize_datum_for_collation(d, col)).collect();
@@ -763,6 +763,7 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "CONCAT_WS" => { if args.first().is_none_or(Datum::is_null) { return Ok(Datum::Null); }
             Ok(Datum::String(args[1..].iter().filter(|a| !a.is_null()).filter_map(Datum::to_string_lossy).collect::<Vec<_>>().join(&args[0].to_string_lossy().unwrap_or_default())))
             } "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" => { req(1)?; if args[0].is_null() { return Ok(Datum::Null); }
+            if let Datum::Bytes(bytes) = &args[0] { return Ok(Datum::Int64(bytes.len() as i64)); }
             let s = args[0].to_string_lossy().unwrap_or_default();
             Ok(Datum::Int64(if name == "LENGTH" { s.len() } else { s.chars().count() } as i64)) }
         "LOWER" | "LCASE" => Ok(args.first().and_then(|a| (!a.is_null()).then(|| Datum::String(a.to_string_lossy().unwrap_or_default().to_lowercase()))).unwrap_or(Datum::Null)),
