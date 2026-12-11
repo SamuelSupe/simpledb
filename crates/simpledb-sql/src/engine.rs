@@ -25,6 +25,7 @@ const MAX_PREPARED_PER_TENANT: usize = 256;
 pub struct QueryRequestOpts {
     pub database: String,
     pub tx_id: Option<TxId>,
+    pub session_id: Option<uuid::Uuid>,
     pub durability: Durability,
     pub min_lsn: Option<Lsn>,
     pub as_of_lsn: Option<Lsn>,
@@ -37,6 +38,7 @@ impl Default for QueryRequestOpts {
     fn default() -> Self {
         Self {
             database: DEFAULT_DATABASE.into(),
+            session_id: None,
             tx_id: None,
             durability: Durability::Sync,
             min_lsn: None,
@@ -112,6 +114,7 @@ fn kind_name(k: StatementKind) -> &'static str {
 }
 
 pub struct SqlEngine {
+    pub sessions: Arc<crate::session::Sessions>,
     engine: Arc<dyn StorageEngine>,
     txn_mgr: Arc<TxnManager>,
     catalog: Arc<CatalogManager>,
@@ -136,6 +139,7 @@ impl SqlEngine {
     ) -> Arc<Self> {
         let auto_analyze = AutoAnalyzeTracker::new_with_gates(&txn_mgr, &tenants);
         Arc::new(Self {
+            sessions: Default::default(),
             engine,
             txn_mgr,
             catalog,
@@ -399,13 +403,15 @@ impl SqlEngine {
     }
 
     async fn run_plan(&self, ctx: &ExecCtx<'_>, mut tx: Option<&mut simpledb_txn::Transaction>, plan: &CachedPlan, params: &[Datum]) -> DbResult<ExecutionOutput> {
-        if let Some(ext) = &plan.parsed.extended {
-            return Box::pin(execute_extended_command(ctx, tx, ext.clone())).await;
-        }
-        if let Some(fp) = &plan.fast && let Some(out) = try_execute_fast_plan(ctx, tx.as_deref_mut(), fp, params).await? {
-            return Ok(out);
-        }
-        Box::pin(execute_statement(ctx, tx, plan.parsed.statements[0].clone(), params)).await
+        crate::qos::STATEMENT_MICROS.scope(ctx.qos.statement_micros, Box::pin(async {
+            if let Some(ext) = &plan.parsed.extended {
+                return Box::pin(execute_extended_command(ctx, tx, ext.clone())).await;
+            }
+            if let Some(fp) = &plan.fast && let Some(out) = Box::pin(try_execute_fast_plan(ctx, tx.as_deref_mut(), fp, params)).await? {
+                return Ok(out);
+            }
+            Box::pin(execute_statement(ctx, tx, plan.parsed.statements[0].clone(), params)).await
+        })).await
     }
 
     pub async fn execute(&self, tenant: &TenantContext, opts: QueryRequestOpts, sql: &str, params: &[Datum]) -> DbResult<ExecutionOutput> {
@@ -474,6 +480,12 @@ impl SqlEngine {
         params: &[Datum],
         idempotency: Option<(String, Box<dyn FnOnce(&ExecutionOutput) -> bytes::Bytes + Send>)>,
     ) -> DbResult<ExecutionOutput> {
+        if let Some(id) = opts.session_id {
+            if self.engine.is_read_only() { return Err(DbError::ReadOnly); }
+            self.sessions.touch(tenant,id)?;
+            let next = QueryRequestOpts { session_id: None, ..opts };
+            return crate::session::ACTIVE.scope((self.sessions.clone(), id), Box::pin(self.execute_plan_with_idem(tenant,next,plan,params,idempotency))).await;
+        }
         if let Some(min_lsn) = opts.min_lsn { self.engine.wait_for_lsn(min_lsn, self.replica_lsn_wait_timeout).await?; }
         if plan.parsed.extended.is_none() && plan.parsed.statements.is_empty() {
             return Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()));
@@ -491,6 +503,11 @@ impl SqlEngine {
             return Box::pin(self.execute_as_of_plan(tenant, opts, plan, params, as_of)).await;
         }
         if let Some(tx_id) = opts.tx_id {
+            if plan.kind == StatementKind::Ddl || matches!(plan.parsed.statements.first(), Some(Statement::Truncate { .. })) {
+                if self.txn_mgr.is_tx_read_only(tenant.tenant_id, tx_id).await? { return Err(DbError::ReadOnly); }
+                self.txn_mgr.commit(tenant.tenant_id, tx_id, opts.durability, None).await?;
+                return Box::pin(self.execute_ephemeral_tx_plan(tenant, QueryRequestOpts { tx_id: None, ..opts }, plan, params, idempotency)).await;
+            }
             return Box::pin(self.execute_interactive_tx_plan(tenant, opts, plan, params, tx_id)).await;
         }
         if matches!(plan.kind, StatementKind::ReadOnly | StatementKind::UseDatabase) {

@@ -441,10 +441,10 @@ async fn test_round3_durable_lsn_header_tx_token_validation_and_node_config_file
 
     // 5. Stale writer_epoch TxToken rejection after Primary failover/restart (epoch 1 -> epoch 2)!
     //    Also verify an ALREADY-COMMITTED tx with Idempotency-Key replays 200 OK across restart/epoch bump!
+    assert_eq!(client.post(format!("{}/v1/query", primary_a.url()))
+        .json(&json!({"sql": "CREATE TABLE idem_restart_t (id INT PRIMARY KEY)"})).send().await.unwrap().status(), 200);
     let beg_idem: Value = client.post(format!("{}/v1/tx/begin", primary_a.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
     let tx_idem = beg_idem["tx_id"].as_str().unwrap().to_string();
-    assert_eq!(client.post(format!("{}/v1/query", primary_a.url())).header("x-tx-id", &tx_idem)
-        .json(&json!({"sql": "CREATE TABLE idem_restart_t (id INT PRIMARY KEY)"})).send().await.unwrap().status(), 200);
     assert_eq!(client.post(format!("{}/v1/query", primary_a.url())).header("x-tx-id", &tx_idem)
         .json(&json!({"sql": "INSERT INTO idem_restart_t VALUES (7)"})).send().await.unwrap().status(), 200);
     let c1 = client.post(format!("{}/v1/tx/commit", primary_a.url()))

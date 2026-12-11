@@ -35,7 +35,7 @@ static JSON_SCHEMA_CACHE: OnceLock<DashMap<String, Arc<CompiledSchema>>> = OnceL
 static IN_SET_MAP: OnceLock<DashMap<u64, Arc<CompiledInSet>>> = OnceLock::new();
 static IN_SET_FN_TEMPLATE: OnceLock<sqlparser::ast::Function> = OnceLock::new();
 static COL_CI_FN_TEMPLATE: OnceLock<sqlparser::ast::Function> = OnceLock::new();
-pub struct CompiledInSet { pub has_null: bool, pub has_json: bool, pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>, ci_set: OnceLock<Vec<Datum>> }
+pub struct CompiledInSet { pub has_null: bool, pub has_json: bool, pub collation: Collation, pub coercibility: Coercibility, pub vals: Vec<Datum>, ci_set: OnceLock<(Collation, Vec<Datum>)> }
 impl CompiledInSet {
     pub fn new(items: Vec<Datum>) -> Arc<Self> { Self::new_with_collation_info(items, (Collation::Utf8mb4Bin, Coercibility::Default)) }
     pub fn new_with_collation(items: Vec<Datum>, collation: Collation) -> Arc<Self> { Self::new_with_collation_info(items, (collation, Coercibility::Column)) }
@@ -47,9 +47,15 @@ impl CompiledInSet {
         if self.vals.is_empty() && !self.has_null { return Datum::Bool(negated); }
         if tv.is_null() { return Datum::Null; }
         let hit = if self.has_json || matches!(tv, Datum::Jsonb(_)) { self.vals.iter().any(|iv| cmp_datum_collation(tv, iv, col) == Ordering::Equal) }
-        else if col.is_case_insensitive() && matches!(tv, Datum::String(_)) {
-            let ci = self.ci_set.get_or_init(|| { let mut v: Vec<Datum> = self.vals.iter().map(|d| normalize_datum_for_collation(d, col)).collect(); v.sort_unstable(); v.dedup(); v });
-            ci.binary_search(&normalize_datum_for_collation(tv, col)).is_ok() } else { self.vals.binary_search(tv).is_ok() };
+        else if col.is_case_insensitive() && tv.as_str().is_some() {
+            let (cached_col, ci) = self.ci_set.get_or_init(|| {
+                let mut values: Vec<_> = self.vals.iter().map(|d| normalize_datum_for_collation(d, col)).collect();
+                values.sort_unstable();
+                values.dedup();
+                (col, values)
+            });
+            if *cached_col == col { ci.binary_search(&normalize_datum_for_collation(tv, col)).is_ok() }
+            else { self.vals.iter().any(|v| cmp_datum_collation(tv, v, col) == Ordering::Equal) } } else { self.vals.binary_search(tv).is_ok() };
         if hit { Datum::Bool(!negated) } else if self.has_null { Datum::Null } else { Datum::Bool(negated) } } }
 #[derive(Default)] pub struct InSetScope(Vec<u64>); impl InSetScope { pub fn new() -> Self { Self(Vec::new()) }
     pub fn register(&mut self, items: Vec<Datum>) -> u64 { self.register_with_collation_info(items, (Collation::Utf8mb4Bin, Coercibility::Default)) }
@@ -75,19 +81,18 @@ pub fn make_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr {
         list.args[1] = FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Number(id.to_string(), false).into())));
         list.args[2] = FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::Boolean(negated).into()))); } Expr::Function(f) }
 pub fn wrap_column_collation(expr: Expr, col: Collation) -> Expr {
-    if !col.is_case_insensitive() { return expr; }
+    if !col.is_case_insensitive() && !matches!(&expr, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_))) { return expr; }
     let mut f = COL_CI_FN_TEMPLATE.get_or_init(|| match crate::row_io::parse_single_expr("__smdb_col_ci(0)").unwrap().as_ref() { Expr::Function(func) => func.clone(), _ => unreachable!() }).clone();
     if let FunctionArguments::List(ref mut list) = f.args {
         list.args[0] = FunctionArg::Unnamed(FunctionArgExpr::Expr(expr));
+        if col != Collation::Utf8mb4GeneralCi {
+            list.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(Value::SingleQuotedString(col.sql_name().into()).into()))));
+        }
     }
     Expr::Function(f)
 }
 pub fn wrap_explicit_collation(expr: Expr, col: Collation) -> Expr {
-    let cname = match col {
-        Collation::Utf8mb4Bin => "utf8mb4_bin",
-        Collation::Utf8mb4GeneralCi => "utf8mb4_general_ci",
-        Collation::Utf8mb4UnicodeCi => "utf8mb4_unicode_ci",
-    };
+    let cname = col.sql_name();
     Expr::Collate {
         expr: Box::new(expr),
         collation: ObjectName(vec![sqlparser::ast::ObjectNamePart::Identifier(Ident::new(cname))]),
@@ -161,6 +166,7 @@ impl CompiledPred { pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<
             Expr::Like { negated, expr: t, pattern: p, escape_char: None, .. } | Expr::ILike { negated, expr: t, pattern: p, escape_char: None, .. } => {
                 let (col, collation) = resolve_plain_col(t, scope)?;
                 let Datum::String(pat_s) = eval_const_lit(p)? else { return None; };
+                if collation == Collation::MysqlGeneralCi { return None; }
                 let ci = matches!(expr, Expr::ILike { .. }) || collation.is_case_insensitive();
                 Some(Self::ColLike { col, pat: CompiledLikePat::compile(&pat_s, ci, Some('\\')), negated: *negated })
             }
@@ -201,6 +207,13 @@ impl CompiledPred { pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<
 #[inline] pub fn try_resolve_col(e: &Expr, s: &RowScope) -> Option<usize> {
     match e { Expr::Identifier(id) => s.resolve(None, &id.value).ok(), Expr::CompoundIdentifier(ids) if ids.len() >= 2 => s.resolve(Some(&ids[ids.len() - 2].value), &ids[ids.len() - 1].value).ok(), _ => None }
 }
+pub(crate) fn is_deterministic_expr(e: &Expr) -> bool { visit_expressions(e, |sub| {
+        if let Expr::Function(f) = sub {
+            let up = object_name_last(&f.name).to_ascii_uppercase();
+            if matches!(up.as_str(), "GET_LOCK" | "RELEASE_LOCK" | "UTC_TIMESTAMP" | "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURDATE" | "CURRENT_DATE" | "SYSDATE" | "UUID" | "RAND" | "RANDOM" | "DATABASE" | "SCHEMA" | "CONNECTION_ID" | "USER")
+                || (up == "UNIX_TIMESTAMP" && fn_arg_exprs(&f.args).is_empty())
+            { return ControlFlow::Break(()); }
+        } ControlFlow::Continue(()) }).is_continue() }
 pub fn has_explicit_collate(expr: &Expr) -> bool {
     visit_expressions(expr, |e| if matches!(e, Expr::Collate { .. }) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
@@ -211,13 +224,14 @@ pub fn expr_any_no_subquery(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool 
     if pred(expr) { return true; }
     match expr {
         Expr::Subquery(_) | Expr::Exists { .. } => false,
+        Expr::Tuple(items) => items.iter().any(|e| expr_any_no_subquery(e, pred)),
         Expr::In { expr: inner, target, .. } => expr_any_no_subquery(inner, pred) || matches!(target, InTarget::List(l) if l.iter().any(|e| expr_any_no_subquery(e, pred))),
         Expr::Function(f) => fn_arg_exprs(&f.args).into_iter().any(|e| expr_any_no_subquery(e, pred))
             || f.filter.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred))
             || matches!(&f.over, Some(WindowType::WindowSpec(spec)) if spec.partition_by.iter().any(|e| expr_any_no_subquery(e, pred)) || spec.order_by.iter().any(|o| expr_any_no_subquery(&o.expr, pred))),
-        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_any_no_subquery(left, pred) || expr_any_no_subquery(right, pred),
+        Expr::BinaryOp { left, right, .. } | Expr::RLike { expr: left, pattern: right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => expr_any_no_subquery(left, pred) || expr_any_no_subquery(right, pred),
         Expr::Substring { expr: i, substring_from, substring_for, .. } => expr_any_no_subquery(i, pred) || substring_from.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)) || substring_for.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_any_no_subquery(i, pred),
+        Expr::Convert { expr: i, .. } | Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_any_no_subquery(i, pred),
         Expr::Trim { expr: i, trim_what, .. } => expr_any_no_subquery(i, pred) || trim_what.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
         Expr::Between { expr: t, low, high, .. } => expr_any_no_subquery(t, pred) || expr_any_no_subquery(low, pred) || expr_any_no_subquery(high, pred),
         Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)) || conditions.iter().any(|c| expr_any_no_subquery(&c.condition, pred) || expr_any_no_subquery(&c.result, pred)) || else_result.as_deref().is_some_and(|e| expr_any_no_subquery(e, pred)),
@@ -227,6 +241,7 @@ pub fn expr_any_no_subquery(expr: &Expr, pred: &impl Fn(&Expr) -> bool) -> bool 
 pub fn expr_visit_no_subquery_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> DbResult<bool>) -> DbResult<()> {
     if matches!(expr, Expr::Subquery(_) | Expr::Exists { .. }) || !f(expr)? { return Ok(()); }
     match expr {
+        Expr::Tuple(items) => { for item in items { expr_visit_no_subquery_mut(item, f)?; } }
         Expr::In { expr: inner, target, .. } => { expr_visit_no_subquery_mut(inner, f)?; if let InTarget::List(l) = target { for it in l { expr_visit_no_subquery_mut(it, f)?; } } }
         Expr::Function(func) => {
             if let FunctionArguments::List(ref mut list) = func.args { for a in &mut list.args { if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a { expr_visit_no_subquery_mut(e, f)?; } } }
@@ -236,13 +251,13 @@ pub fn expr_visit_no_subquery_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr)
                 for o in &mut spec.order_by { expr_visit_no_subquery_mut(&mut o.expr, f)?; }
             }
         }
-        Expr::BinaryOp { left, right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { expr_visit_no_subquery_mut(left, f)?; expr_visit_no_subquery_mut(right, f)?; }
+        Expr::BinaryOp { left, right, .. } | Expr::RLike { expr: left, pattern: right, .. } | Expr::Like { expr: left, pattern: right, .. } | Expr::ILike { expr: left, pattern: right, .. } => { expr_visit_no_subquery_mut(left, f)?; expr_visit_no_subquery_mut(right, f)?; }
         Expr::Substring { expr: i, substring_from, substring_for, .. } => {
             expr_visit_no_subquery_mut(i, f)?;
             if let Some(x) = substring_from { expr_visit_no_subquery_mut(x, f)?; }
             if let Some(x) = substring_for { expr_visit_no_subquery_mut(x, f)?; }
         }
-        Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_visit_no_subquery_mut(i, f)?,
+        Expr::Convert { expr: i, .. } | Expr::UnaryOp { expr: i, .. } | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. } | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i) | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => expr_visit_no_subquery_mut(i, f)?,
         Expr::Trim { expr: i, trim_what, .. } => { expr_visit_no_subquery_mut(i, f)?; if let Some(w) = trim_what { expr_visit_no_subquery_mut(w, f)?; } }
         Expr::Between { expr: t, low, high, .. } => { expr_visit_no_subquery_mut(t, f)?; expr_visit_no_subquery_mut(low, f)?; expr_visit_no_subquery_mut(high, f)?; }
         Expr::Case { operand, conditions, else_result, .. } => { if let Some(o) = operand { expr_visit_no_subquery_mut(o, f)?; } for c in conditions { expr_visit_no_subquery_mut(&mut c.condition, f)?; expr_visit_no_subquery_mut(&mut c.result, f)?; } if let Some(e) = else_result { expr_visit_no_subquery_mut(e, f)?; } }
@@ -299,10 +314,37 @@ impl<'a> JsonbCow<'a> {
 #[inline] pub fn combine_collation_info(a: (Collation, Coercibility), b: (Collation, Coercibility)) -> (Collation, Coercibility) {
     match a.1.cmp(&b.1) { Ordering::Less => a, Ordering::Greater => b, Ordering::Equal => (combine_collation(a.0, b.0), a.1) } }
 #[inline] pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum {
-    match d { Datum::String(s) if col.is_case_insensitive() => Datum::String(s.chars().flat_map(char::to_lowercase).collect()), other => other.clone() } }
+    match (col, d.as_str()) {
+        (Collation::MysqlGeneralCi, Some(s)) => Datum::String(s.trim_end_matches(' ').chars().map(crate::collations::general_weight).collect()),
+        (Collation::GbkChineseCi, Some(s)) => Datum::Bytes(crate::collations::gbk_key(s).into()),
+        (_, Some(s)) if col.is_case_insensitive() => Datum::String(s.chars().flat_map(char::to_lowercase).collect()),
+        _ => d.clone(),
+    }
+}
 #[inline] pub fn cmp_datum_collation(a: &Datum, b: &Datum, col: Collation) -> Ordering {
-    if col.is_case_insensitive() && let (Datum::String(sa), Datum::String(sb)) = (a, b) { cmp_str_ci(sa, sb) } else { a.cmp_sql(b) } }
+    match (a,b) {
+        (Datum::Bytes(a), Datum::String(b)) => return a.as_ref().cmp(b.as_bytes()),
+        (Datum::String(a), Datum::Bytes(b)) => return a.as_bytes().cmp(b.as_ref()),
+        _ => {}
+    }
+    if let (Some(a),Some(b)) = (a.as_str(),b.as_str()) {
+        match col {
+            Collation::MysqlGeneralCi => return a.trim_end_matches(' ').chars().map(crate::collations::general_weight).cmp(b.trim_end_matches(' ').chars().map(crate::collations::general_weight)),
+            Collation::GbkChineseCi => return crate::collations::gbk_key(a).cmp(&crate::collations::gbk_key(b)),
+            _ if col.is_case_insensitive() => return cmp_str_ci(a, b),
+            _ => {}
+        }
+    }
+    a.cmp_sql(b)
+}
 pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercibility) { match expr {
+        Expr::BinaryOp { op: BinaryOperator::LongArrow, right, .. } => {
+            if let Expr::Collate { collation, .. } = right.as_ref() { (Collation::from_name(&collation.to_string()), Coercibility::Explicit) }
+            else { (Collation::Utf8mb4Bin, Coercibility::Column) }
+        }
+        Expr::Cast { data_type: SqlDataType::Binary(_) | SqlDataType::Varbinary(_), .. } => (Collation::Utf8mb4Bin, Coercibility::Explicit),
+        Expr::Convert { charset: Some(c), .. } if object_name_last(c).eq_ignore_ascii_case("gbk") => (Collation::GbkChineseCi, Coercibility::Column),
+        Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)) => (Collation::MysqlGeneralCi, Coercibility::Default),
         Expr::Collate { collation, .. } => (Collation::from_name(&collation.to_string()), Coercibility::Explicit),
         Expr::Identifier(id) => scope.collation_of(None, &id.value).map_or((Collation::Utf8mb4Bin, Coercibility::Default), |c| (c, Coercibility::Column)),
         Expr::CompoundIdentifier(ids) => {
@@ -312,7 +354,14 @@ pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercib
         Expr::Trim { expr: inner, .. } | Expr::Substring { expr: inner, .. } => expr_collation_info(inner, scope),
         Expr::Function(f) => {
             let fname = object_name_last(&f.name).to_ascii_uppercase();
-            if fname == "__SMDB_COL_CI" { return (Collation::Utf8mb4GeneralCi, Coercibility::Column); }
+            if fname == "JSON_UNQUOTE" { return (Collation::Utf8mb4Bin, Coercibility::Column); }
+            if fname == "__SMDB_COL_CI" {
+                let col = match fn_arg_exprs(&f.args).get(1) {
+                    Some(Expr::Value(v)) => match &v.value { Value::SingleQuotedString(s) => Collation::from_name(s), _ => Collation::Utf8mb4GeneralCi },
+                    _ => Collation::Utf8mb4GeneralCi,
+                };
+                return (col,Coercibility::Column);
+            }
             if matches!(fname.as_str(), "COALESCE" | "IFNULL" | "IF" | "NULLIF" | "LOWER" | "UPPER" | "LCASE" | "UCASE" | "TRIM" | "SUBSTRING" | "SUBSTR" | "MIN" | "MAX" | "GREATEST" | "LEAST" | "CONCAT" | "CONCAT_WS") {
             let args = fn_arg_exprs(&f.args); let slice = if fname == "IF" && args.len() >= 3 { &args[1..3] } else { &args[..] };
             slice.iter().fold((Collation::Utf8mb4Bin, Coercibility::Default), |acc, e| combine_collation_info(acc, expr_collation_info(e, scope)))
@@ -342,6 +391,9 @@ pub fn datum_to_ast_expr(d: &Datum) -> Expr {
         Datum::Int64(i64::MIN) => cast_str(i64::MIN.to_string(), SqlDataType::BigInt(None)),
         Datum::Int64(i) => num(*i < 0, i.unsigned_abs().to_string()),
         Datum::Float64(f) => cast_str(f.to_string(), SqlDataType::Double(sqlparser::ast::ExactNumberInfo::None)),
+        Datum::UInt64(u) => Expr::Value(Value::Number(u.to_string(), false).into()),
+        Datum::Enum(_,v) => Expr::Value(Value::SingleQuotedString(v.clone()).into()),
+        Datum::WideDecimal(d) => Expr::Value(Value::Number(d.to_plain_string(), false).into()),
         Datum::Decimal(dec) => cast_str(dec.to_string(), SqlDataType::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(29, dec.scale() as i64))),
         Datum::String(s) => Expr::Value(Value::SingleQuotedString(s.clone()).into()),
         Datum::Bytes(b) => Expr::Value(Value::HexStringLiteral(hex::encode(b)).into()),
@@ -350,30 +402,48 @@ pub fn datum_to_ast_expr(d: &Datum) -> Expr {
         Datum::Jsonb(j) => cast_str(j.as_ref().to_json_string(), SqlDataType::JSON), } }
 pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> { match dt {
         SqlDataType::Boolean | SqlDataType::Bool => Ok(DataType::Boolean),
-        SqlDataType::TinyInt(_) | SqlDataType::TinyIntUnsigned(_) => Ok(DataType::TinyInt),
-        SqlDataType::SmallInt(_) | SqlDataType::SmallIntUnsigned(_) | SqlDataType::Int2(_) => Ok(DataType::SmallInt),
-        SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::IntUnsigned(_) | SqlDataType::IntegerUnsigned(_) | SqlDataType::MediumInt(_) => Ok(DataType::Int),
-        SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::BigIntUnsigned(_) | SqlDataType::Int64 => Ok(DataType::BigInt),
+        SqlDataType::TinyInt(_) => Ok(DataType::TinyInt),
+        SqlDataType::SmallInt(_) | SqlDataType::Int2(_) => Ok(DataType::SmallInt),
+        SqlDataType::Int(_) | SqlDataType::Integer(_) | SqlDataType::Int4(_) | SqlDataType::MediumInt(_) => Ok(DataType::Int),
+        SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => Ok(DataType::BigInt),
+        SqlDataType::TinyIntUnsigned(_) => Ok(DataType::UnsignedTinyInt),
+        SqlDataType::SmallIntUnsigned(_) => Ok(DataType::UnsignedSmallInt),
+        SqlDataType::IntUnsigned(_) | SqlDataType::IntegerUnsigned(_) => Ok(DataType::UnsignedInt),
+        SqlDataType::BigIntUnsigned(_) => Ok(DataType::UnsignedBigInt),
+        SqlDataType::Enum(values, None) => {
+            let members = values.iter().map(|value| match value {
+                sqlparser::ast::EnumMember::Name(s) => Ok(s.trim_end_matches(' ').to_owned()),
+                _ => Err(DbError::SemanticError("invalid ENUM member".into())),
+            }).collect::<DbResult<Vec<_>>>()?;
+            if members.is_empty() || members.len() > u16::MAX as usize {
+                return Err(DbError::SemanticError("ENUM must have 1 to 65535 members".into()));
+            }
+            Ok(DataType::Enum(members))
+        }
         SqlDataType::Float(_) | SqlDataType::Real => Ok(DataType::Float),
         SqlDataType::Double(_) | SqlDataType::DoublePrecision | SqlDataType::Float64 => Ok(DataType::Double),
         SqlDataType::Decimal(i) | SqlDataType::Numeric(i) | SqlDataType::Dec(i) => {
             let (precision, scale) = match i {
                 sqlparser::ast::ExactNumberInfo::None => (18u8, 2u8),
                 sqlparser::ast::ExactNumberInfo::Precision(p) => {
-                    if *p == 0 || *p > 29 { return Err(DbError::SemanticError(format!("DECIMAL precision {p} out of range (1..=29)"))); }
+                    if *p == 0 || *p > 38 { return Err(DbError::SemanticError(format!("DECIMAL precision {p} out of range (1..=38)"))); }
                     (*p as u8, 0u8)
                 }
                 sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, s) => {
-                    if *p == 0 || *p > 29 { return Err(DbError::SemanticError(format!("DECIMAL precision {p} out of range (1..=29)"))); }
-                    if *s < 0 || *s > 28 || (*s as u64) > *p { return Err(DbError::SemanticError(format!("DECIMAL scale {s} out of range for precision {p}"))); }
+                    if *p == 0 || *p > 38 { return Err(DbError::SemanticError(format!("DECIMAL precision {p} out of range (1..=38)"))); }
+                    if *s < 0 || *s > 38 || (*s as u64) > *p { return Err(DbError::SemanticError(format!("DECIMAL scale {s} out of range for precision {p}"))); }
                     (*p as u8, *s as u8)
                 }
             };
             Ok(DataType::Decimal { precision, scale }) }
         SqlDataType::Varchar(len) | SqlDataType::Char(len) | SqlDataType::CharacterVarying(len) | SqlDataType::CharVarying(len) =>
         Ok(DataType::Varchar(len.and_then(|l| match l { sqlparser::ast::CharacterLength::IntegerLength { length, .. } => Some(length as u32), _ => None }))),
-        SqlDataType::Text | SqlDataType::String(_) => Ok(DataType::Text),
-        SqlDataType::Blob(_) | SqlDataType::Binary(_) | SqlDataType::Varbinary(_) | SqlDataType::Bytea => Ok(DataType::Blob),
+        SqlDataType::Text | SqlDataType::TinyText | SqlDataType::MediumText | SqlDataType::LongText | SqlDataType::String(_) => Ok(DataType::Text),
+        SqlDataType::Blob(_) | SqlDataType::TinyBlob | SqlDataType::MediumBlob | SqlDataType::LongBlob | SqlDataType::Binary(_) | SqlDataType::Varbinary(_) | SqlDataType::Bytea => Ok(DataType::Blob),
+        SqlDataType::Timestamp(Some(p),_) | SqlDataType::Datetime(Some(p)) => {
+            let p = u8::try_from(*p).ok().filter(|&v| v<=6).ok_or_else(|| DbError::SemanticError("timestamp precision must be 0..6".into()))?;
+            Ok(if matches!(dt,SqlDataType::Datetime(_)) { DataType::DateTimeFsp(p) } else { DataType::TimestampFsp(p) })
+        }
         SqlDataType::Date => Ok(DataType::Date), SqlDataType::Datetime(_) => Ok(DataType::DateTime),
         SqlDataType::Timestamp(_, _) => Ok(DataType::Timestamp), SqlDataType::JSON | SqlDataType::JSONB => Ok(DataType::Json),
         SqlDataType::Custom(name, _) => match object_name_last(name).to_ascii_uppercase().as_str() {
@@ -402,6 +472,7 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             UnaryOperator::Not => Ok(Datum::Bool(!v.as_bool().unwrap_or(false))), UnaryOperator::Plus => Ok(v),
             UnaryOperator::Minus => match v {
             Datum::Int64(i) => Ok(Datum::Int64(i.checked_neg().ok_or_else(|| DbError::DataOutOfRange("integer negation overflow".into()))?)),
+            Datum::WideDecimal(d) => Ok(Datum::WideDecimal(-d)), Datum::UInt64(u) => Ok(Datum::Decimal(-Decimal::from(u))),
             Datum::Float64(f) => Ok(Datum::Float64(-f)),
             Datum::Decimal(d) => Ok(Datum::Decimal(d.checked_mul(Decimal::NEGATIVE_ONE).ok_or_else(|| DbError::DataOutOfRange("decimal negation overflow".into()))?)),
             _ => Err(DbError::TypeError(format!("cannot negate {v:?}"))), }, _ => Err(DbError::Unsupported(format!("unary operator {op}"))),
@@ -412,6 +483,9 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
         Expr::IsFalse(e) => Ok(Datum::Bool(eval_expr(e, row, scope)?.as_bool() == Some(false))),
         Expr::In { expr: target, target: in_target, negated, .. } => {
             let InTarget::List(list) = in_target else { return Err(DbError::Unsupported("unmaterialized IN target".into())); };
+            if let Expr::Tuple(fields) = target.as_ref() {
+                return mysql::tuple_in(fields, list, *negated, row, scope);
+            }
             if list.is_empty() { return Ok(Datum::Bool(*negated)); } let tv = eval_expr(target, row, scope)?;
             if tv.is_null() { return Ok(Datum::Null); } let (tcol, mut has_null) = (expr_collation_info(target, scope), false);
             for item in list { let iv = eval_expr(item, row, scope)?; if iv.is_null() { has_null = true; }
@@ -438,8 +512,31 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             };
             let (tv, pv) = (eval_expr(t, row, scope)?, eval_expr(p, row, scope)?);
             if tv.is_null() || pv.is_null() { return Ok(Datum::Null); }
+            let col = combine_collation_info(expr_collation_info(t, scope), expr_collation_info(p, scope)).0;
+            if col == Collation::MysqlGeneralCi {
+                let text = tv.to_string_lossy().unwrap_or_default().chars().map(crate::collations::general_weight).collect::<Vec<_>>();
+                let pattern = pv.to_string_lossy().unwrap_or_default().chars().collect::<Vec<_>>();
+                let tokens = compile_like_pat(&pattern,'_','%',esc);
+                let m = like_loop(&text, &tokens, |a,b| crate::collations::general_weight(a) == b);
+                return Ok(Datum::Bool(m != *negated));
+            }
             let m = sql_like_match_escape(&tv.to_string_lossy().unwrap_or_default(), &pv.to_string_lossy().unwrap_or_default(), ci, esc);
             Ok(Datum::Bool(if *negated { !m } else { m })) }
+        Expr::Convert { expr, charset: Some(charset), .. } if object_name_last(charset).eq_ignore_ascii_case("gbk") => {
+            let value = eval_expr(expr, row, scope)?;
+            Ok(match value.to_string_lossy() {
+                None => Datum::Null,
+                Some(text) => Datum::String(crate::collations::gbk_text(&text)),
+            })
+        }
+        Expr::RLike { negated, expr, pattern, .. } => {
+            let value = eval_expr(expr, row, scope)?;
+            let pattern_value = eval_expr(pattern, row, scope)?;
+            let (Some(value), Some(pattern_text)) = (value.to_string_lossy(), pattern_value.to_string_lossy()) else { return Ok(Datum::Null) };
+            let ci = combine_collation_info(expr_collation_info(expr, scope), expr_collation_info(pattern, scope)).0.is_case_insensitive();
+            let re = mysql::compiled_regex(pattern_text, ci)?;
+            Ok(Datum::Bool(re.is_match(&value) != *negated))
+        }
         Expr::Cast { expr: inner, data_type, .. } => eval_expr(inner, row, scope)?.cast_to(&sql_type_to_data_type(data_type)?),
         Expr::Case { operand, conditions, else_result, .. } => {
             let op_val = match operand { Some(op) => Some((eval_expr(op, row, scope)?, expr_collation_info(op, scope))), None => None };
@@ -479,7 +576,14 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
         other => Err(DbError::Unsupported(format!("unsupported expression: {other}"))), } }
 pub fn eval_predicate(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<bool> { Ok(eval_expr(expr, row, scope)?.as_bool() == Some(true)) }
 fn eval_value(val: &Value) -> DbResult<Datum> { match val { Value::Null => Ok(Datum::Null), Value::Boolean(b) => Ok(Datum::Bool(*b)),
-        Value::Number(n, _) => n.parse::<i64>().map(Datum::Int64).or_else(|_| n.parse::<Decimal>().map(Datum::Decimal)).or_else(|_| n.parse::<f64>().map(Datum::Float64)).map_err(|_| DbError::SyntaxError(format!("invalid numeric literal: {n}"))),
+        Value::Number(n, _) => {
+            if let Ok(i) = n.parse::<i64>() { return Ok(Datum::Int64(i)); }
+            if !n.contains(['e','E']) {
+                if let Ok(d) = Decimal::from_str_exact(n) { return Ok(Datum::Decimal(d)); }
+                if let Ok(d) = n.parse::<bigdecimal::BigDecimal>() { return Ok(Datum::WideDecimal(d)); }
+            }
+            n.parse::<f64>().map(Datum::Float64).map_err(|_| DbError::SyntaxError(format!("invalid numeric literal: {n}")))
+        },
         Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(Datum::String(s.clone())),
         Value::HexStringLiteral(h) => hex::decode(h).map(|b| Datum::Bytes(b.into())).map_err(|e| DbError::SyntaxError(format!("invalid hex literal: {e}"))),
         other => Err(DbError::Unsupported(format!("literal value: {other:?}"))), } }
@@ -539,6 +643,14 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             BinaryOperator::Divide => if b == 0.0 { Err(DbError::DivisionByZero) } else { Ok(Datum::Float64(a / b)) },
             BinaryOperator::Modulo => if b == 0.0 { Err(DbError::DivisionByZero) } else { Ok(Datum::Float64(a % b)) }, _ => unreachable!(),
             } }
+        (Datum::WideDecimal(_), _) | (_, Datum::WideDecimal(_)) | (Datum::UInt64(_), _) | (_, Datum::UInt64(_)) => {
+            let a = lv.as_big_decimal().ok_or_else(|| DbError::TypeError("numeric operand required".into()))?;
+            let b = rv.as_big_decimal().ok_or_else(|| DbError::TypeError("numeric operand required".into()))?;
+            if b == 0 && matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) { return Err(DbError::DivisionByZero); }
+            let d = match op { BinaryOperator::Plus => a+b, BinaryOperator::Minus => a-b, BinaryOperator::Multiply => a*b,
+                BinaryOperator::Divide => (a/b).round(38).normalized(), BinaryOperator::Modulo => a%b, _ => return Err(DbError::Unsupported(op.to_string())) };
+            Ok(Datum::exact_decimal(d))
+        }
         (Datum::Decimal(_), _) | (_, Datum::Decimal(_)) => {
             let (a, b) = (lv.as_decimal().ok_or_else(|| DbError::TypeError("non-numeric operand".into()))?, rv.as_decimal().ok_or_else(|| DbError::TypeError("non-numeric operand".into()))?);
             match op {
@@ -588,7 +700,7 @@ fn eval_substring(s: &Datum, from: &Datum, len: Option<&Datum>) -> DbResult<Datu
     Ok(Datum::String(chars[s_idx..end].iter().collect())) }
 fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let (name, arg_exprs) = (object_name_last(&func.name).to_ascii_uppercase(), fn_arg_exprs(&func.args));
-    if name == "__SMDB_COL_CI" && arg_exprs.len() == 1 { return eval_expr(arg_exprs[0], row, scope); }
+    if name == "__SMDB_COL_CI" && (1..=2).contains(&arg_exprs.len()) { return eval_expr(arg_exprs[0], row, scope); }
     if name == "__SMDB_IN_SET" && arg_exprs.len() == 3 && let Expr::Value(id_vw) = arg_exprs[1] && let Value::Number(id_s, _) = &id_vw.value && let Ok(id) = id_s.parse::<u64>() && let Some(set) = lookup_in_set(id) {
         let eff_col = combine_collation_info(expr_collation_info(arg_exprs[0], scope), (set.collation, set.coercibility)).0;
         return Ok(set.eval(&eval_expr(arg_exprs[0], row, scope)?, matches!(arg_exprs[2], Expr::Value(vw) if vw.value == Value::Boolean(true)), eff_col));
@@ -617,6 +729,25 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
     let req = |min: usize| (args.len() >= min).then_some(()).ok_or_else(|| DbError::SemanticError(format!("{name} requires at least {min} arguments")));
     let str_path = |d: &Datum| get_compiled_json_path(d.as_str().ok_or_else(|| DbError::InvalidJson("JSON path must be string".into()))?);
     match name.as_str() {
+        "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(name == "GET_LOCK", &args),
+        "JSON_SEARCH" => mysql::json_search(&args),
+        "JSON_QUOTE" => match args.as_slice() {
+            [Datum::Null] => Ok(Datum::Null),
+            [Datum::String(s)] => Ok(Datum::String(serde_json::Value::String(s.clone()).to_string())),
+            _ => Err(DbError::TypeError("JSON_QUOTE requires one string".into())),
+        },
+        "HEX" => match args.as_slice() {
+            [Datum::Null] => Ok(Datum::Null),
+            [Datum::Bytes(b)] => Ok(Datum::String(hex::encode_upper(b))),
+            [Datum::String(s)] => Ok(Datum::String(hex::encode_upper(s))),
+            [v] => v.as_i64().map(|n| n as u64).or_else(|| v.as_decimal()?.to_u64()).map(|n| Datum::String(format!("{n:X}"))).ok_or_else(|| DbError::TypeError("invalid HEX argument".into())),
+            _ => Err(DbError::SemanticError("HEX requires one argument".into())),
+        },
+        "LOCATE" => {
+            req(2)?;
+            let col = combine_collation_info(expr_collation_info(arg_exprs[0], scope), expr_collation_info(arg_exprs[1], scope)).0;
+            mysql::locate(&args, col.is_case_insensitive())
+        }
         "JSON_SCHEMA_VALID" => { req(2)?; if args[0].is_null() || args[1].is_null() { Ok(Datum::Null) } else { Ok(Datum::Bool(validate_datum_against_schema(get_compiled_json_schema(&args[0])?.as_ref(), &args[1])?.is_ok())) } }
         "JSON_SCHEMA_VALIDATION_REPORT" => { req(2)?; if args[0].is_null() || args[1].is_null() { return Ok(Datum::Null); }
             let report = match validate_datum_against_schema(get_compiled_json_schema(&args[0])?.as_ref(), &args[1])? {
@@ -640,6 +771,7 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
         "SUBSTRING" | "SUBSTR" => { req(2)?; eval_substring(&args[0], &args[1], args.get(2)) }
         "ABS" => match args.first().cloned().unwrap_or(Datum::Null) {
             Datum::Null => Ok(Datum::Null), Datum::Int64(i) => i.checked_abs().map(Datum::Int64).ok_or_else(|| DbError::DataOutOfRange("ABS(BIGINT) overflow".into())),
+            Datum::WideDecimal(d) => Ok(Datum::WideDecimal(d.abs())), Datum::UInt64(u) => Ok(Datum::UInt64(u)),
             Datum::Float64(f) => Ok(Datum::Float64(f.abs())), Datum::Decimal(d) => Ok(Datum::Decimal(d.abs())), _ => Err(DbError::TypeError("ABS expects numeric".into())),
             }, "ROUND" => {
             let a = args.first().cloned().unwrap_or(Datum::Null);
@@ -649,6 +781,9 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
                 Some(Datum::Null) => return Ok(Datum::Null),
                 Some(v) => v.as_i64().ok_or_else(|| DbError::TypeError("ROUND precision expects integer".into()))?,
             };
+            if let Datum::WideDecimal(d) = &a {
+                return Ok(Datum::WideDecimal(d.with_scale_round(dp.clamp(-65, 65), bigdecimal::RoundingMode::HalfUp)));
+            }
             if let Some(d) = a.as_decimal() {
                 if dp >= 0 {
                     Ok(Datum::Decimal(d.round_dp(dp.min(28) as u32)))
@@ -676,7 +811,16 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
             req(1)?;
             eval_floor_ceil(&args[0], name == "FLOOR", &name)
         }
-        "NOW" | "CURRENT_TIMESTAMP" => Ok(Datum::Timestamp(Utc::now().timestamp_micros())),
+        "NOW" | "CURRENT_TIMESTAMP" | "UTC_TIMESTAMP" => {
+            let precision = match args.as_slice() {
+                [] => 0,
+                [Datum::Int64(n @ 0..=6)] => *n as u32,
+                _ => return Err(DbError::SemanticError(format!("{name} precision must be 0..6"))),
+            };
+            let unit = 10_i64.pow(6 - precision);
+            let micros = crate::qos::STATEMENT_MICROS.try_with(|&us| us).unwrap_or_else(|_| Utc::now().timestamp_micros());
+            Ok(Datum::Timestamp(micros / unit * unit))
+        }
         "UNIX_TIMESTAMP" => match args.first() {
             None => Ok(Datum::Int64(Utc::now().timestamp())),
             Some(Datum::Null) => Ok(Datum::Null),
@@ -717,14 +861,14 @@ fn eval_function(func: &sqlparser::ast::Function, row: &[Datum], scope: &RowScop
             Ok(Datum::Jsonb(acc)) } "JSON_CONTAINS" => { req(2)?; if args[0].is_null() || args[1].is_null() { return Ok(Datum::Null); }
             let (cand, target) = (as_jsonb(&args[1])?, as_jsonb(&args[0])?); if let Some(p) = args.get(2) {
             if p.is_null() { return Ok(Datum::Null); }
-            let Some(sub) = target.as_ref().extract_path(&*str_path(p)?) else { return Ok(Datum::Bool(false)); };
-            Ok(Datum::Bool(sub.as_ref().contains(&cand.as_ref()))) } else { Ok(Datum::Bool(target.as_ref().contains(&cand.as_ref()))) } }
+            let Some(sub) = target.as_ref().extract_path(&*str_path(p)?) else { return Ok(Datum::Int64(0)); };
+            Ok(Datum::Int64(i64::from(sub.as_ref().contains(&cand.as_ref())))) } else { Ok(Datum::Int64(i64::from(target.as_ref().contains(&cand.as_ref())))) } }
         "JSON_CONTAINS_PATH" => { req(3)?; if args[0].is_null() || args[1].is_null() || args[2..].iter().any(Datum::is_null) { return Ok(Datum::Null); }
             let doc = as_jsonb(&args[0])?;
             let check_all = match args[1].as_str().unwrap_or("").to_ascii_lowercase().as_str() { "all" => true, "one" => false, _ => return Err(DbError::InvalidJson("JSON_CONTAINS_PATH mode must be 'one' or 'all'".into())) };
             let (mut any, mut all) = (false, true);
             for p in &args[2..] { let f = doc.as_ref().extract_path(&*str_path(p)?).is_some(); any |= f; all &= f; }
-            Ok(Datum::Bool(if check_all { all } else { any })) }
+            Ok(Datum::Int64(i64::from(if check_all { all } else { any }))) }
         "JSON_OVERLAPS" => { req(2)?; if args[0].is_null() || args[1].is_null() { Ok(Datum::Null) } else { Ok(Datum::Bool(as_jsonb(&args[0])?.as_ref().overlaps(&as_jsonb(&args[1])?.as_ref()))) } }
         "__JSON_MEMBER_OF" => { req(2)?; if args[0].is_null() || args[1].is_null() { return Ok(Datum::Null); }
             let (elem, arr) = (datum_to_jsonb_value(&args[0]), as_jsonb(&args[1])?);
@@ -744,6 +888,7 @@ fn eval_floor_ceil(arg: &Datum, is_floor: bool, name: &str) -> DbResult<Datum> {
     };
     match arg {
         Datum::Null => Ok(Datum::Null), Datum::Int64(i) => Ok(Datum::Int64(*i)), Datum::Bool(b) => Ok(Datum::Int64(i64::from(*b))),
+        Datum::WideDecimal(d) => Ok(Datum::exact_decimal(d.with_scale_round(0, if is_floor { bigdecimal::RoundingMode::Floor } else { bigdecimal::RoundingMode::Ceiling }))),
         Datum::Decimal(d) => from_dec(*d), Datum::Float64(f) => from_f64(*f),
         other => other.as_decimal().map(from_dec).or_else(|| other.as_f64().filter(|f| f.is_finite()).map(from_f64)).unwrap_or_else(|| Err(DbError::TypeError(format!("{name} expects numeric")))),
     }
@@ -813,3 +958,6 @@ fn compile_unicode_like_pat(pattern: &str, case_insensitive: bool, escape_char: 
 pub fn sql_like_match_escape(text: &str, pattern: &str, case_insensitive: bool, escape_char: Option<char>) -> bool {
     CompiledLikePat::compile(pattern, case_insensitive, escape_char).matches(text)
 }
+
+#[path = "mysql_expr.rs"]
+mod mysql;

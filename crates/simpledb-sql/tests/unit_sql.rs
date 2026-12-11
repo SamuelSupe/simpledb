@@ -9,12 +9,17 @@ use simpledb_txn::TxnManager;
 
 async fn setup_sql() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
     let tmp = tempfile::tempdir().unwrap();
-    let scfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }, group_commit_interval_ms: 2, blob_inline_threshold_bytes: 128, ..Default::default() };
+    let (_, sql) = open_sql(tmp.path()).await;
+    (tmp, sql, TenantContext::default_tenant())
+}
+
+async fn open_sql(dir: &std::path::Path) -> (Arc<PrimaryStorage>, Arc<SqlEngine>) {
+    let scfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: dir.to_string_lossy().into() }, group_commit_interval_ms: 2, blob_inline_threshold_bytes: 128, ..Default::default() };
     let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
     let tenants = TenantRegistry::new(storage.clone());
     tenants.bootstrap().await.unwrap();
-    let sql = SqlEngine::new(storage.clone(), TxnManager::new("c1", TxnConfig::default(), storage.clone()), CatalogManager::new(storage), tenants, scfg.blob_inline_threshold_bytes, 500);
-    (tmp, sql, TenantContext::default_tenant())
+    let sql = SqlEngine::new(storage.clone(), TxnManager::new("c1", TxnConfig::default(), storage.clone()), CatalogManager::new(storage.clone()), tenants, scfg.blob_inline_threshold_bytes, 500);
+    (storage, sql)
 }
 fn default_opts() -> QueryRequestOpts {
     QueryRequestOpts::default()
@@ -26,7 +31,7 @@ async fn mysql_core_ddl_dml_join_agg_and_on_duplicate() {
     sql.execute(&tenant, default_opts(), "CREATE TABLE users (id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(64) NOT NULL, dept VARCHAR(32), salary DECIMAL(10,2))", &[]).await.unwrap();
     sql.execute(&tenant, default_opts(), "CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL, amount DECIMAL(10,2), INDEX idx_uid (user_id))", &[]).await.unwrap();
     let r = sql.execute(&tenant, default_opts(), "INSERT INTO users (name, dept, salary) VALUES ('Alice', 'eng', 120.50), ('Bob', 'eng', 100.00), ('Carol', 'sales', 90.00)", &[]).await.unwrap();
-    assert_eq!((r.rows_affected, r.last_insert_id), (3, Some(3)));
+    assert_eq!((r.rows_affected, r.last_insert_id), (3, Some(1)));
     sql.execute(&tenant, default_opts(), "INSERT INTO users (id, name, dept, salary) VALUES (1, 'Alice', 'eng', 150.00) ON DUPLICATE KEY UPDATE salary = 150.00", &[]).await.unwrap();
     sql.execute(&tenant, default_opts(), "INSERT INTO orders (id, user_id, amount) VALUES (10, 1, 50.00), (11, 1, 75.00), (12, 2, 30.00)", &[]).await.unwrap();
     let res = sql.execute(&tenant, default_opts(), "SELECT u.name, COUNT(o.id) AS cnt, SUM(o.amount) AS total FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY u.name ASC", &[]).await.unwrap();
@@ -1225,4 +1230,307 @@ async fn test_update_join_updates_target_row_once() {
             vec![vec![Datum::Int64(10), Datum::Int64(11)], vec![Datum::Int64(11), Datum::Int64(11)]]
         );
     }
+}
+
+#[tokio::test]
+async fn mysql_backend_predicates_and_pagination() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    let row = run(r#"SELECT JSON_CONTAINS('["prod"]', JSON_QUOTE('prod'))=1,
+        JSON_CONTAINS_PATH('{}','one','$.sent')=0, JSON_CONTAINS(NULL,'1')=1,
+        JSON_UNQUOTE(JSON_SEARCH('[{"uuid":"hk"}]', 'one', 'hk', NULL, '$[*].uuid')),
+        JSON_SEARCH('[{"uuid":"hk"}]', 'one', 'uk', NULL, '$[*].uuid'),
+        LOCATE(':','主机:prod'), LOCATE('x','主机:prod'), HEX('Ab'),
+        BINARY 'Env' = 'Env', BINARY 'Env' = 'env', ' ' REGEXP '[^[:space:]]', 'a@b' REGEXP '[^[:space:]]'"#)
+    .await
+    .unwrap()
+    .rows;
+    assert_eq!(
+        row[0],
+        vec![
+            Datum::Bool(true),
+            Datum::Bool(true),
+            Datum::Null,
+            Datum::String("$[0].uuid".into()),
+            Datum::Null,
+            Datum::Int64(3),
+            Datum::Int64(0),
+            Datum::String("4162".into()),
+            Datum::Bool(true),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(true)
+        ]
+    );
+    let defaults = run("SHOW VARIABLES LIKE 'collation_server'").await.unwrap();
+    assert_eq!(defaults.rows[0][1].as_str(), Some("utf8mb4_general_ci"));
+    let collations = run("SHOW COLLATION LIKE 'utf8mb4_general_ci'").await.unwrap();
+    assert_eq!(collations.rows[0][2].as_str(), Some("Yes"));
+    run("CREATE TABLE batches(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY)")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("INSERT INTO batches VALUES (9),(10)").await.unwrap().last_insert_id,
+        Some(10)
+    );
+    assert_eq!(
+        run("INSERT INTO batches VALUES (24),(NULL),(40),(NULL)")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(25)
+    );
+    run("CREATE TABLE flags(env VARCHAR(12), rev INT, PRIMARY KEY(env,rev))")
+        .await
+        .unwrap();
+    run("INSERT INTO flags VALUES ('prod',7),('test',9),('prod',9),('test',7)")
+        .await
+        .unwrap();
+    let hits = sql
+        .execute(
+            &t,
+            default_opts(),
+            "SELECT env,rev FROM flags WHERE (env,rev) IN ((?,7),('test',?)) ORDER BY env",
+            &[Datum::String("prod".into()), Datum::Int64(9)],
+        )
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        hits,
+        vec![
+            vec![Datum::String("prod".into()), Datum::Int64(7)],
+            vec![Datum::String("test".into()), Datum::Int64(9)]
+        ]
+    );
+    assert_eq!(
+        run("SELECT (1,NULL) IN ((2,NULL)), (1,NULL) NOT IN ((1,7))")
+            .await
+            .unwrap()
+            .rows[0],
+        vec![Datum::Bool(false), Datum::Null]
+    );
+    run("ALTER TABLE flags ADD COLUMN payload LONGBLOB, ADD COLUMN query_text MEDIUMTEXT").await.unwrap();
+    run("UPDATE flags SET payload=X'00FF', query_text='主机' WHERE env='prod' AND rev=7").await.unwrap();
+    run("ALTER TABLE flags MODIFY COLUMN payload MEDIUMBLOB AFTER env").await.unwrap();
+    assert_eq!(
+        run("SELECT HEX(payload),query_text FROM flags WHERE env='prod' AND rev=7").await.unwrap().rows[0],
+        [Datum::String("00FF".into()), Datum::String("主机".into())]
+    );
+    run("CREATE TABLE files(n VARCHAR(20) PRIMARY KEY)").await.unwrap();
+    run("INSERT INTO files VALUES ('中'),('丂'),('阿'),('北'),('一')")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT n FROM files ORDER BY CONVERT(n USING gbk) LIMIT 3 OFFSET 1")
+            .await
+            .unwrap()
+            .rows,
+        ["北", "丂", "一"].map(|s| vec![Datum::String(s.into())])
+    );
+    run("INSERT INTO files VALUES ('Résumé')").await.unwrap();
+    assert!(run("INSERT INTO files VALUES ('resume')").await.is_err());
+    assert_eq!(
+        run("SELECT n FROM files WHERE n='RESUME'").await.unwrap().rows[0][0],
+        Datum::String("Résumé".into())
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_column_types_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE budgets(id INT UNSIGNED PRIMARY KEY, amount DECIMAL(38,12) UNIQUE, state ENUM('refused','completed') DEFAULT 'refused', quota BIGINT UNSIGNED)").await.unwrap();
+    run("INSERT INTO budgets(id,amount,quota) VALUES (4294967295,12345678901234567890123456.123456789012,18446744073709551615)").await.unwrap();
+    run("INSERT INTO budgets VALUES (1,-12345678901234567890123456.123456789012,'completed',0)")
+        .await
+        .unwrap();
+    assert!(run("INSERT INTO budgets(id) VALUES (-1)").await.is_err());
+    assert!(run("UPDATE budgets SET state='bad' WHERE id=1").await.is_err());
+    let rows = run("SELECT state, amount+0.000000000001, quota FROM budgets ORDER BY state")
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0][0].to_string_lossy().unwrap(), "refused");
+    assert_eq!(
+        rows[0][1].to_string_lossy().unwrap(),
+        "12345678901234567890123456.123456789013"
+    );
+    assert_eq!(rows[0][2].to_http_json(), serde_json::json!(u64::MAX));
+    let total = run("SELECT SUM(amount), AVG(amount) FROM budgets").await.unwrap();
+    assert!(total.rows[0].iter().all(|v| v.as_big_decimal().unwrap() == 0));
+    let window = run("SELECT SUM(amount) OVER (ORDER BY id) FROM budgets ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        window.rows[0][0].to_string_lossy().unwrap(),
+        "-12345678901234567890123456.123456789012"
+    );
+    assert!(window.rows[1][0].as_big_decimal().unwrap() == 0);
+    run("CREATE TABLE stages(id INT PRIMARY KEY, state ENUM('new','done') NOT NULL, INDEX by_state(state))")
+        .await
+        .unwrap();
+    run("INSERT INTO stages(id) VALUES (1)").await.unwrap();
+    assert_eq!(
+        run("SELECT id FROM stages WHERE state IN ('NEW','DONE')")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(1)]]
+    );
+    assert!(
+        run("ALTER TABLE stages ALTER COLUMN state SET DEFAULT 'missing'")
+            .await
+            .is_err()
+    );
+    assert!(run("CREATE TABLE ambiguous_enum(e ENUM('one','ONE'))").await.is_err());
+    run("ALTER TABLE stages ADD COLUMN mark ENUM('Ready','Closed') NOT NULL FIRST")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT mark FROM stages").await.unwrap().rows[0][0].as_str(),
+        Some("Ready")
+    );
+    run("ALTER TABLE budgets ADD COLUMN name VARCHAR(16) AFTER id")
+        .await
+        .unwrap();
+    run("ALTER TABLE budgets CHANGE COLUMN state status ENUM('refused','completed') DEFAULT 'completed' FIRST")
+        .await
+        .unwrap();
+    storage.graceful_shutdown().await.unwrap();
+    drop(sql);
+    drop(storage);
+    let (_, restored) = open_sql(dir.path()).await;
+    let out = restored
+        .execute(&t, default_opts(), "SELECT * FROM budgets ORDER BY amount", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        out.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["status", "id", "name", "amount", "quota"]
+    );
+    assert_eq!(out.rows[0][0].to_string_lossy().unwrap(), "completed");
+    assert_eq!(
+        out.rows[1][3].to_string_lossy().unwrap(),
+        "12345678901234567890123456.123456789012"
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_timestamp_and_ddl_commit() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE versions(id INT PRIMARY KEY, v INT, changed DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6))").await.unwrap();
+    run("INSERT INTO versions VALUES (1,0,'2000-01-01')").await.unwrap();
+    run("UPDATE versions SET v=v").await.unwrap();
+    let before = run("SELECT changed FROM versions").await.unwrap().rows[0][0].clone();
+    assert_eq!(before.to_string_lossy().as_deref(), Some("2000-01-01 00:00:00.000000"));
+    assert_eq!(
+        run("SELECT UTC_TIMESTAMP(6)=CURRENT_TIMESTAMP(6)").await.unwrap().rows[0][0],
+        Datum::Bool(true)
+    );
+    run("UPDATE versions SET v=1, changed=changed").await.unwrap();
+    assert_eq!(run("SELECT changed FROM versions").await.unwrap().rows[0][0], before);
+    run("UPDATE versions SET v=2 WHERE id=1").await.unwrap();
+    assert!(
+        run("SELECT changed,UTC_TIMESTAMP(6) FROM versions").await.unwrap().rows[0]
+            .iter()
+            .all(|v| matches!(v, Datum::Timestamp(_)) && v > &before)
+    );
+    let (token, _) = sql
+        .txn_manager()
+        .begin(&t, simpledb_common::IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let opts = QueryRequestOpts {
+        tx_id: Some(token.tx_id),
+        ..default_opts()
+    };
+    sql.execute(&t, opts.clone(), "INSERT INTO versions(id,v) VALUES (2,0)", &[])
+        .await
+        .unwrap();
+    assert!(
+        sql.execute(&t, opts, "CREATE TABLE versions(id INT)", &[])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run("SELECT COUNT(*) FROM versions").await.unwrap().rows[0][0],
+        Datum::Int64(2)
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_named_lock_competing_sessions() {
+    let (_dir, sql, t) = setup_sql().await;
+    let a = sql.sessions.open(&t).unwrap();
+    let b = sql.sessions.open(&t).unwrap();
+    let request = |id, stmt: &'static str| {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id: Some(id),
+                ..default_opts()
+            },
+            stmt,
+            &[],
+        )
+    };
+    let begin = || {
+        sql.txn_manager()
+            .begin(&t, simpledb_common::IsolationLevel::RepeatableRead, false)
+            .unwrap()
+            .0
+            .tx_id
+    };
+    let (tx_a, tx_b) = (begin(), begin());
+    let acquire = |session_id, tx_id| {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id: Some(session_id),
+                tx_id: Some(tx_id),
+                ..default_opts()
+            },
+            "SELECT GET_LOCK('publish',0)",
+            &[],
+        )
+    };
+    let (one, two) = tokio::join!(acquire(a, tx_a), acquire(b, tx_b));
+    let won = one.unwrap().rows[0][0].as_i64().unwrap();
+    assert_eq!(won + two.unwrap().rows[0][0].as_i64().unwrap(), 1);
+    let (owner, other) = if won == 1 { (a, b) } else { (b, a) };
+    for tx in [tx_a, tx_b] {
+        sql.txn_manager()
+            .commit(t.tenant_id, tx, Durability::Sync, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        request(other, "SELECT GET_LOCK('publish',0)").await.unwrap().rows[0][0],
+        Datum::Int64(0)
+    );
+    assert_eq!(
+        request(owner, "SELECT RELEASE_LOCK('publish')").await.unwrap().rows[0][0],
+        Datum::Int64(1)
+    );
+    assert_eq!(
+        request(other, "SELECT GET_LOCK('publish',0)").await.unwrap().rows[0][0],
+        Datum::Int64(1)
+    );
+    sql.sessions.close(&t, other).unwrap();
+    assert_eq!(
+        request(owner, "SELECT GET_LOCK('publish',0)").await.unwrap().rows[0][0],
+        Datum::Int64(1)
+    );
+    request(owner, "CREATE TABLE choices (s ENUM('r','c'))").await.unwrap();
+    request(owner, "SET SESSION sql_mode=''").await.unwrap();
+    request(owner, "INSERT INTO choices VALUES ('x')").await.unwrap();
+    assert_eq!(
+        request(owner, "SELECT s FROM choices").await.unwrap().rows[0][0]
+            .to_string_lossy()
+            .unwrap(),
+        ""
+    );
 }

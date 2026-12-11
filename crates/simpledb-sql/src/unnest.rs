@@ -377,6 +377,7 @@ struct ScalarAggAcc {
     count: i64,
     sum_i64: Option<i64>,
     sum_dec: Option<Decimal>,
+    wide: Option<bigdecimal::BigDecimal>,
     sum_f64: f64,
     has_float: bool,
     has_dec: bool,
@@ -403,12 +404,15 @@ impl ScalarAggAcc {
                 if self.has_float {
                     if let Some(f) = val.as_f64() { self.sum_f64 += f; }
                 } else if let Datum::Float64(f) = val {
-                    self.sum_f64 = if self.has_dec {
+                    self.sum_f64 = if let Some(wide) = &self.wide { wide.to_f64().unwrap_or(0.0) } else if self.has_dec {
                         self.sum_dec.and_then(|d| d.to_f64()).unwrap_or(0.0)
                     } else {
                         self.sum_i64.unwrap_or(0) as f64
                     } + f;
                     self.has_float = true;
+                } else if self.wide.is_some() || matches!(val,Datum::WideDecimal(_)) {
+                    let total = self.wide.get_or_insert_with(|| self.sum_dec.map(|d| Datum::Decimal(d).as_big_decimal().unwrap()).unwrap_or_else(|| self.sum_i64.unwrap_or(0).into()));
+                    if let Some(n) = val.as_big_decimal() { *total += n; }
                 } else if let Datum::Int64(i) = val {
                     if self.has_dec {
                         let base = self.sum_dec.unwrap_or(Decimal::ZERO);
@@ -424,7 +428,7 @@ impl ScalarAggAcc {
                     self.has_dec = true;
                     self.sum_dec = Some(base.checked_add(d).ok_or_else(|| DbError::DataOutOfRange("aggregate DECIMAL overflow".into()))?);
                 } else if let Some(f) = val.as_f64() {
-                    self.sum_f64 = if self.has_dec {
+                    self.sum_f64 = if let Some(wide) = &self.wide { wide.to_f64().unwrap_or(0.0) } else if self.has_dec {
                         self.sum_dec.and_then(|d| d.to_f64()).unwrap_or(0.0)
                     } else {
                         self.sum_i64.unwrap_or(0) as f64
@@ -452,6 +456,7 @@ impl ScalarAggAcc {
             ScalarAggKind::Sum => {
                 if self.count == 0 { return Datum::Null; }
                 if self.has_float { Datum::Float64(self.sum_f64) }
+                else if let Some(d) = &self.wide { Datum::exact_decimal(d.clone()) }
                 else if self.has_dec { Datum::Decimal(self.sum_dec.unwrap_or(Decimal::ZERO)) }
                 else { Datum::Int64(self.sum_i64.unwrap_or(0)) }
             }
@@ -459,7 +464,7 @@ impl ScalarAggAcc {
                 if self.count == 0 { return Datum::Null; }
                 if self.has_float {
                     Datum::Float64(self.sum_f64 / self.count as f64)
-                } else {
+                } else if let Some(d) = &self.wide { Datum::exact_decimal((d / bigdecimal::BigDecimal::from(self.count)).round(38).normalized()) } else {
                     let sum = if self.has_dec { self.sum_dec.unwrap_or(Decimal::ZERO) } else { Decimal::from(self.sum_i64.unwrap_or(0)) };
                     sum.checked_div(Decimal::from(self.count))
                         .map(Datum::Decimal)
@@ -474,11 +479,7 @@ impl ScalarAggAcc {
 
 #[inline]
 fn corr_eff_coll(ce: &CorrEq, inner_collations: &[Collation], i: usize) -> Collation {
-    if ce.outer_collation.is_case_insensitive() || inner_collations.get(i).is_some_and(|c| c.is_case_insensitive()) {
-        Collation::Utf8mb4GeneralCi
-    } else {
-        Collation::Utf8mb4Bin
-    }
+    crate::expr::combine_collation(ce.outer_collation, inner_collations.get(i).copied().unwrap_or_default())
 }
 
 fn build_corr_key(row: &Row, corr_eqs: &[CorrEq], inner_collations: &[Collation], idx_of: impl Fn(usize, &CorrEq) -> usize) -> Option<Vec<Datum>> {

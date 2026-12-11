@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Unreleased
+
+- Added native ENUM columns, exact DECIMAL up to 38 digits, unsigned integer ranges, MySQL text/blob size aliases, automatic timestamp updates, and column positioning in ALTER TABLE.
+- Added row-constructor IN, JSON_SEARCH and JSON_QUOTE, numeric JSON predicates, LOCATE, BINARY comparisons, HEX, REGEXP, GBK ordering, and HTTP SQL sessions for named locks.
+- New text columns inherit the MySQL 5.7 utf8mb4_general_ci table default. Ordinary DDL implicitly commits interactive transactions. Multi-row inserts report the first generated ID.
+
 ## [1.8.0] - 2026-12-11
 
 ### Added & Improved (Staged Logical Restore, `ALTER TABLE ... AUTO_INCREMENT`, & MySQL 8.4 SQL Parity)

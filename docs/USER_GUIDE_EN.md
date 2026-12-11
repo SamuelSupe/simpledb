@@ -307,6 +307,12 @@ CREATE TABLE employees (
 - Supports `CHECK` constraints and recursive foreign keys (`RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL`).
 - Supports `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`, and expression-level `COLLATE`.
 
+New tables use the MySQL 5.7 `utf8mb4_general_ci` default for text and ENUM columns. Equality, unique keys and ordering use these weights. Specify `COLLATE utf8mb4_bin` for case-sensitive identifiers. Existing table metadata retains its stored collation. Use `ORDER BY CONVERT(fileName USING gbk), id` for Chinese lists with a stable tie-breaker. MySQL TINY, MEDIUM and LONG text and binary large-object declarations map to SimpleDB TEXT and BLOB storage types.
+
+`ENUM('refused','completed')` reads as text and sorts in declaration order. Strict mode rejects unknown members. Exact `DECIMAL(p,s)` supports up to 38 digits. Send money over HTTP as a string or a typed decimal parameter to preserve its precision. Unsigned integer columns support their full declared ranges, including `18446744073709551615` for `BIGINT UNSIGNED`.
+
+`ON UPDATE CURRENT_TIMESTAMP(6)` refreshes a temporal column when another value changes, unless the statement explicitly assigns that column. `UTC_TIMESTAMP(6)` uses microsecond precision. Column positions in `ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` also apply to existing rows. For multi-row inserts, `last_insert_id` identifies the first generated ID.
+
 ### 5.2 Binary JSONB, Inverted & Wildcard Array Indexes, and JSON Schema Validation
 
 ```sql
@@ -387,6 +393,10 @@ ROLLBACK TO SAVEPOINT sp1;
 RELEASE SAVEPOINT sp1;
 -- Commit via POST /v1/tx/commit
 ```
+
+Ordinary table and index DDL in an interactive transaction commits prior work before executing the DDL. This ends the transaction token even if the DDL fails during execution. Begin a new transaction for subsequent work. The explicit atomic `/v1/tx/batch` endpoint retains its all-or-nothing contract.
+
+For cross-request locks, call `POST /v1/sessions`, then pass the returned UUID in `X-DB-Session-ID` on each SQL request. `GET_LOCK('publish',0)` returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching `RELEASE_LOCK('publish')`. Commit and rollback preserve locks. `DELETE /v1/sessions/{id}` releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
 
 ### 5.6 CBO Table Statistics, Merge Join, Subquery Unnesting & MySQL Parity (v1.3)
 

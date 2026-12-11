@@ -233,7 +233,7 @@ async fn forward_to_cell(
 fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     query?.split('&').find_map(|pair| { let (k, v) = pair.split_once('=')?; (k == key && !v.is_empty()).then_some(v) }) }
 pub fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
-    if !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty()) {
+    if !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema") || headers.contains_key("x-db-session-id") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty()) {
         return (false, ReadPreference::Primary, None); }
     let read_pref = header_str(headers, HDR_READ_PREFERENCE).map(|s| match s.to_ascii_lowercase().as_str() {
         "primary" => ReadPreference::Primary, "replica" => ReadPreference::Replica, "replica_prefer" => ReadPreference::ReplicaPrefer, _ => ReadPreference::Auto,

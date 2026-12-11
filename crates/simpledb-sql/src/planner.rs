@@ -29,7 +29,7 @@ pub fn unique_btree_null_complete(schema: &TableSchema, idx: &IndexDef, non_null
     }
 pub(crate) fn explicit_collation_conflicts(e: &Expr, col_collation: Collation) -> bool {
     let (c, coerc) = crate::expr::expr_collation_info(e, &RowScope::default());
-    (coerc == crate::expr::Coercibility::Explicit && c.is_case_insensitive() != col_collation.is_case_insensitive())
+    (coerc == crate::expr::Coercibility::Explicit && c != col_collation)
         || (coerc == crate::expr::Coercibility::Column && c.is_case_insensitive() && !col_collation.is_case_insensitive())
 }
 pub(crate) type SeqBounds = (Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool); const MAX_MULTI_POINT_KEYS: usize = 4096;
@@ -72,7 +72,10 @@ fn collect_expr_cols(expr: &Expr, schema: &TableSchema, out: &mut HashSet<u16>) 
 pub(crate) fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr { Expr::Nested(i) => collect_and_conjuncts(i, out), Expr::BinaryOp { left, op: BinaryOperator::And, right } => { collect_and_conjuncts(left, out); collect_and_conjuncts(right, out); } other => out.push(other) }
     }
-pub(crate) fn eval_const(expr: &Expr) -> Option<Datum> { eval_expr(expr, &[], &RowScope::default()).ok() }
+pub(crate) fn eval_const(expr: &Expr) -> Option<Datum> {
+    if !crate::expr::is_deterministic_expr(expr) { return None; }
+    eval_expr(expr, &[], &RowScope::default()).ok()
+}
 pub(crate) fn is_col_ref_for(expr: &Expr, rel: Option<&str>, col: &str) -> bool { match expr {
         Expr::Identifier(id) => id.value.eq_ignore_ascii_case(col),
         Expr::CompoundIdentifier(ids) => match rel { Some(r) => ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(r) && ids[1].value.eq_ignore_ascii_case(col), None => ids.last().is_some_and(|id| id.value.eq_ignore_ascii_case(col)) },
@@ -84,13 +87,15 @@ fn find_eq_matching(conjuncts: &[&Expr], pred: impl Fn(&Expr) -> bool, col_colla
             if pred(right) && let Some(v) = eval_const(left) && !v.is_null() { return Some(v); } } } None }
 pub(crate) fn find_col_eq_for(c: &[&Expr], rel: Option<&str>, col: &str, collation: Collation) -> Option<Datum> { find_eq_matching(c, |e| is_col_ref_for(e, rel, col), Some(collation)) }
 pub(crate) fn find_col_in_list_for(conjuncts: &[&Expr], rel: Option<&str>, col: &str, col_ty: &DataType, collation: Collation) -> Option<Vec<Datum>> {
+    // A differently cased ENUM label may still match under the column collation.
+    if matches!(col_ty, DataType::Enum(_)) { return None; }
     if matches!(col_ty, DataType::Json) { return None; }
     for c in conjuncts {
         if let Some((target, set, false)) = parse_in_set_call(c)
             && !set.has_json
             && is_col_ref_for(target, rel, col)
             && !explicit_collation_conflicts(target, collation)
-            && !(set.coercibility == crate::expr::Coercibility::Explicit && set.collation.is_case_insensitive() != collation.is_case_insensitive())
+            && !(set.coercibility == crate::expr::Coercibility::Explicit && set.collation != collation)
             && (!set.collation.is_case_insensitive() || collation.is_case_insensitive())
             && set.vals.len() <= MAX_MULTI_POINT_KEYS
         {
@@ -190,8 +195,8 @@ pub(crate) fn find_col_range_for(conjuncts: &[&Expr], rel: Option<&str>, col: &s
             Expr::Like { negated: false, expr: t, pattern: p, escape_char: None, .. } if is_col_ref_for(t, rel, col) && matches!(col_ty, DataType::Varchar(_) | DataType::Text) && !explicit_collation_conflicts(t, collation) && !explicit_collation_conflicts(p, collation) => {
             if let Some(Datum::String(pat)) = eval_const(p) && !pat.contains('\\') {
             let lit = &pat[..pat.find(['%', '_']).unwrap_or(pat.len())];
-            if !lit.is_empty() && (!collation.is_case_insensitive() || lit.is_ascii()) {
-            let lo_s = if collation.is_case_insensitive() { lit.to_ascii_lowercase() } else { lit.to_string() };
+            if !lit.is_empty() && collation != Collation::GbkChineseCi && (!collation.is_case_insensitive() || lit.is_ascii()) {
+            let lo_s = if collation == Collation::MysqlGeneralCi { lit.to_ascii_uppercase() } else if collation.is_case_insensitive() { lit.to_ascii_lowercase() } else { lit.to_string() };
             low = tighten_bound(low, RangeBound::Included(Datum::String(lo_s.clone())), Ordering::Less, cmp_d);
             if let Some(hi) = next_utf8_prefix(&lo_s) { high = tighten_bound(high, RangeBound::Excluded(Datum::String(hi)), Ordering::Greater, cmp_d); }
             matched = true; } } } _ => {} } } matched.then_some((low, high)) }

@@ -451,7 +451,7 @@ impl DumpSessionManager {
             let epk = k.get(pfx.len()..).unwrap_or(&[]);
             let raw_bytes = (k.len() as u64).saturating_add(v.len() as u64).saturating_add(64);
             if let Err(e) = page_qos.try_alloc(raw_bytes) {
-                return Err(single_row_budget_err(&schema, epk, &e));
+                return Err(single_row_budget_err(&schema, epk, v, &e));
             }
         } else if !scan_page.entries.is_empty() {
             let raw_bytes: u64 = scan_page
@@ -505,7 +505,7 @@ impl DumpSessionManager {
             }
             if let Err(e) = page_qos.try_alloc(est_inline_decode) {
                 if emitted_rows == 0 {
-                    return Err(single_row_budget_err(&schema, epk, &e));
+                    return Err(single_row_budget_err(&schema, epk, v, &e));
                 }
                 stopped_early = true;
                 break;
@@ -524,7 +524,7 @@ impl DumpSessionManager {
                 }
                 if let Err(e) = page_qos.try_alloc(offpage_bytes) {
                     if emitted_rows == 0 {
-                        return Err(single_row_budget_err(&schema, epk, &e));
+                        return Err(single_row_budget_err(&schema, epk, v, &e));
                     }
                     stopped_early = true;
                     break;
@@ -549,7 +549,7 @@ impl DumpSessionManager {
             }
             if let Err(e) = page_qos.try_alloc(est_ser) {
                 if emitted_rows == 0 {
-                    return Err(single_row_budget_err(&schema, epk, &e));
+                    return Err(single_row_budget_err(&schema, epk, v, &e));
                 }
                 stopped_early = true;
                 break;
@@ -573,7 +573,7 @@ impl DumpSessionManager {
                 && let Err(e) = page_qos.try_alloc(extra_ser)
             {
                 if emitted_rows == 0 {
-                    return Err(single_row_budget_err(&schema, epk, &e));
+                    return Err(single_row_budget_err(&schema, epk, v, &e));
                 }
                 stopped_early = true;
                 break;
@@ -760,9 +760,10 @@ fn estimate_datum_json_bytes(d: &Datum) -> u64 {
     match d {
         Datum::Null => 4,
         Datum::Bool(_) => 5,
-        Datum::Int64(_) | Datum::Float64(_) | Datum::Date(_) => 20,
+        Datum::UInt64(_) | Datum::Int64(_) | Datum::Float64(_) | Datum::Date(_) => 20,
+        Datum::WideDecimal(d) => d.digits()+4,
         Datum::Decimal(_) | Datum::Timestamp(_) => 32,
-        Datum::String(s) => (s.len() as u64).saturating_add(2),
+        Datum::Enum(_,s) | Datum::String(s) => (s.len() as u64).saturating_add(2),
         Datum::Bytes(b) => (b.len() as u64).saturating_mul(2).saturating_add(2),
         Datum::Jsonb(j) => (j.len() as u64).saturating_add(16),
     }
@@ -775,7 +776,8 @@ fn format_datum_brief(d: &Datum) -> String {
         Datum::Int64(i) => i.to_string(),
         Datum::Float64(f) => f.to_string(),
         Datum::Decimal(dec) => dec.to_string(),
-        Datum::String(s) => {
+        Datum::WideDecimal(d) => d.to_plain_string(), Datum::UInt64(u) => u.to_string(),
+        Datum::Enum(_,s) | Datum::String(s) => {
             let mut out = String::from("'");
             for ch in s.chars().take(64) {
                 out.push(ch);
@@ -806,7 +808,17 @@ fn format_datum_brief(d: &Datum) -> String {
     }
 }
 
-fn format_row_pk(schema: &TableSchema, epk: &[u8]) -> String {
+fn format_row_pk(schema: &TableSchema, epk: &[u8], raw: &Bytes) -> String {
+    // A case-insensitive index key stores weights. Recover the original spelling for diagnostics.
+    let pk_indices = schema.pk_col_indices();
+    if pk_indices.iter().any(|&i| schema.columns[i].collation.is_case_insensitive()) {
+        let mut mask = vec![false; schema.columns.len()];
+        for &i in &pk_indices { mask[i] = true; }
+        let mut row = Vec::new();
+        if decode_row_into(raw, mask.len(), Some(&mask), &mut row, &mut Vec::new()).is_ok() {
+            return pk_indices.iter().map(|&i| format!("{}={}", schema.columns[i].name, format_datum_brief(&row[i]))).collect::<Vec<_>>().join(", ");
+        }
+    }
     let mut rem = epk;
     let mut parts = Vec::with_capacity(schema.primary_key.len());
     for pk_col in &schema.primary_key {
@@ -825,11 +837,11 @@ fn format_row_pk(schema: &TableSchema, epk: &[u8]) -> String {
     }
 }
 
-fn single_row_budget_err(schema: &TableSchema, epk: &[u8], inner: &DbError) -> DbError {
+fn single_row_budget_err(schema: &TableSchema, epk: &[u8], raw: &Bytes, inner: &DbError) -> DbError {
     DbError::QueryLimitExceeded(format!(
         "dump row in table '{}' ({}) exceeds memory budget: {inner}",
         schema.name,
-        format_row_pk(schema, epk)
+        format_row_pk(schema, epk, raw)
     ))
 }
 

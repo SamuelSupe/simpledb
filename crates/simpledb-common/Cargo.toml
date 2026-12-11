@@ -8,6 +8,7 @@ license.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true
+bigdecimal.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

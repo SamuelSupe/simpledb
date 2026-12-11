@@ -15,6 +15,7 @@
     },
     "parameters": {
       "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default", "pattern": "^[a-z0-9_-]{1,64}$" } },
+      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "Primary SQL session owning named locks and session SQL mode" },
       "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
       "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
@@ -47,7 +48,7 @@
           "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "data_type": { "type": "string" } } } },
           "rows": { "type": "array", "items": { "type": "array", "items": {} } },
           "rows_affected": { "type": "integer" },
-          "last_insert_id": { "type": ["integer", "null"] },
+          "last_insert_id": { "type": ["integer", "null"], "description": "First generated ID, or the last explicit auto-increment value if the statement generated none" },
           "lsn": { "type": "integer" },
           "node_role": { "type": "string", "enum": ["primary", "replica", "router"] },
           "execution_time_ms": { "type": "number" }
@@ -70,8 +71,27 @@
     }
   },
   "paths": {
+    "/v1/sessions": {
+      "post": {
+        "tags": ["Data Plane"],
+        "summary": "Open a primary-local SQL session for the authenticated tenant and principal",
+        "description": "The session expires after one idle hour or a primary failover.",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Session opened", "content": { "application/json": { "schema": { "type": "object", "required": ["session_id"], "properties": { "session_id": { "type": "string", "format": "uuid" } } } } } } }
+      }
+    },
+    "/v1/sessions/{id}": {
+      "delete": {
+        "tags": ["Data Plane"],
+        "summary": "Close a SQL session and release its named locks",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "204": { "description": "Session closed" } }
+      }
+    },
     "/v1/query": {
       "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
         "summary": "Execute a single SQL statement (DQL, DML, DDL, SAVEPOINT, EXPLAIN)",
         "security": [{ "TenantApiKey": [] }],
@@ -86,6 +106,7 @@
     },
     "/v1/query/batch": {
       "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
         "summary": "Execute multiple SQL statements in a single HTTP pipelined round-trip",
         "security": [{ "TenantApiKey": [] }],
@@ -94,6 +115,7 @@
     },
     "/v1/query/stream": {
       "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
         "summary": "Stream query result rows as NDJSON chunks",
         "security": [{ "TenantApiKey": [] }],
@@ -124,6 +146,7 @@
     },
     "/v1/execute": {
       "post": {
+        "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Prepared Statements"],
         "summary": "Execute a server-side prepared statement by stmt_id with bound params",
         "security": [{ "TenantApiKey": [] }],

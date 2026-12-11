@@ -328,6 +328,7 @@ pub fn build_router(state: AppState) -> Router { Router::new()
     .route("/v1/prepare", get(handle_list_prepared).post(handle_prepare)).route("/v1/prepare/{stmt_id}", delete(handle_deallocate_prepared))
     .route("/v1/execute", post(handle_execute_prepared))
     .route("/v1/auth/oidc/config", get(handle_auth_oidc_config)).route("/v1/auth/me", get(handle_auth_me))
+    .route("/v1/sessions", post(open_sql_session)).route("/v1/sessions/{id}", delete(close_sql_session))
     .route("/v1/schema", get(handle_schema))
     .route("/v1/dump/sessions", post(handle_dump_session_create))
     .route("/v1/dump/sessions/{session_id}/scan", post(handle_dump_session_scan))
@@ -362,9 +363,23 @@ fn validate_tx_token(state: &AppState, rt: &NodeRuntime, raw: &str) -> Result<Tx
     let cur_epoch = rt.sql.storage().writer_epoch(); if rt.role == NodeRole::Primary && tok.writer_epoch != cur_epoch {
         return Err(ApiError(DbError::TransactionNotFound(format!("transaction token from stale writer_epoch {} (current {}); primary failover occurred — retry transaction", tok.writer_epoch, cur_epoch))));
         } Ok(tok.tx_id) }
+async fn open_sql_session(State(state): State<AppState>, headers: HeaderMap) -> Result<Response,ApiError> {
+    let tr = TenantReq::begin(&state, &headers, true, Some(1)).await?;
+    let id = tr.rt.sql.sessions.open(&tr.tenant)?;
+    Ok(Json(serde_json::json!({ "session_id": id })).into_response())
+}
+async fn close_sql_session(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<Uuid>) -> Result<Response,ApiError> {
+    let tr = TenantReq::begin(&state, &headers, true, Some(1)).await?;
+    tr.rt.sql.sessions.close(&tr.tenant,id)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+fn sql_session_header(headers: &HeaderMap) -> Result<Option<Uuid>,ApiError> {
+    header_str(headers,"x-db-session-id").map(|s| Uuid::parse_str(s).map_err(|_| ApiError(DbError::SemanticError("invalid SQL session ID".into())))).transpose()
+}
 fn parse_query_opts(state: &AppState, rt: &NodeRuntime, headers: &HeaderMap, req: &QueryRequest, idempotency_key: Option<String>, require_read_only: bool) -> Result<QueryRequestOpts, ApiError> {
     let tx_id = match req.tx_id.as_deref().or_else(|| header_str(headers, HDR_TX_ID)) { Some(r) if !r.is_empty() => Some(validate_tx_token(state, rt, r)?), _ => None };
     Ok(QueryRequestOpts {
+        session_id: sql_session_header(headers)?,
         database: extract_database(headers, req.database.as_deref()), tx_id, durability: extract_durability(headers, req.durability),
         min_lsn: req.min_lsn.or_else(|| extract_u64_header(headers, HDR_MIN_LSN)), as_of_lsn: req.as_of_lsn.or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN)), idempotency_key,
         timeout_ms: req.timeout_ms.or_else(|| extract_u64_header(headers, HDR_TIMEOUT_MS)),
@@ -457,7 +472,7 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
         if rem_ms == 0 {
             return Ok(tr.err_resp(&state, "simpledb.query_batch", DbError::QueryLimitExceeded("query execution timeout exceeded".into())));
         }
-        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms: Some(rem_ms), require_read_only: !tr.is_write }, &q.sql, &q.params).await {
+        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { session_id: sql_session_header(&headers)?, database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms: Some(rem_ms), require_read_only: !tr.is_write }, &q.sql, &q.params).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&state, "simpledb.query_batch", e)), };
         let out_bytes: u64 = out.rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(64);
         if let Err(e) = batch_qos.try_alloc(out_bytes) { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
@@ -806,6 +821,7 @@ async fn handle_execute_prepared(State(state): State<AppState>, headers: HeaderM
         }
     } else { (None, None) };
     let opts = QueryRequestOpts {
+        session_id: sql_session_header(&headers)?,
         database: entry_db.clone(),
         tx_id,
         durability: extract_durability(&headers, req.durability),

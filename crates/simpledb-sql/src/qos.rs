@@ -37,6 +37,7 @@ impl TenantMemRegistry {
 
 pub struct QueryQos {
     pub deadline: Instant,
+    pub statement_micros: i64,
     max_query_mem: u64,
     max_tenant_mem: u64,
     query_mem: AtomicU64,
@@ -47,6 +48,7 @@ pub struct QueryQos {
 impl QueryQos {
     pub fn new(tenant: &TenantContext, timeout: Duration, tenant_mem: Arc<AtomicU64>) -> Self {
         Self {
+            statement_micros: chrono::Utc::now().timestamp_micros(),
             deadline: Instant::now() + timeout,
             max_query_mem: tenant.quota.max_query_memory_bytes.max(64 * 1024),
             max_tenant_mem: tenant.quota.max_tenant_memory_bytes.max(64 * 1024),
@@ -120,3 +122,5 @@ pub fn approx_row_bytes(row: &[Datum]) -> u64 {
     }
     n
 }
+
+tokio::task_local! { pub(crate) static STATEMENT_MICROS: i64; }
