@@ -450,6 +450,27 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
 | `X-DB-Tenant-Suspended` | Response | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync and redirect (ordinary RBAC/ReadOnly `403`s omit this header). |
 
+An ordinary autocommit `SELECT` on the Primary can complete at the newest readable snapshot while a later synchronous commit persists. `X-DB-LSN` identifies the snapshot the query used. A request carrying `X-DB-Min-LSN` must read at or above that floor. `X-DB-As-Of-LSN` still selects an exact snapshot. Set `storage.readable_snapshots=false` to restore reads that choose the latest applied snapshot and then wait for persistence.
+
+The Primary checks the WAL queue before assigning a commit LSN. The defaults permit 1,024 pending transactions, approximately 64 MiB globally and 32 MiB per tenant. New writes receive a retryable `503` when the oldest pending write exceeds one second. Set `storage.wal_max_pending_transactions`, `wal_max_pending_bytes`, `wal_max_pending_tenant_bytes`, and `wal_max_pending_age_ms` to change these limits. An age limit of `0` skips the age check. A large transaction may consume the entire applicable byte budget and remains atomic. An asynchronous acknowledgment retains its budget until persistence finishes. Adaptive batching measures the collection interval from the previous synchronous dispatch, so the first write after an idle period can leave immediately. Waiting for an outstanding WAL is bounded by `group_commit_interval_ms`, up to 5 ms. Set `storage.adaptive_group_commit=false` to restore the fixed synchronous batching wait.
+
+`simpledb_wal_admission_rejected_oldest_age_total` counts requests rejected for the age of the oldest pending write while the transaction, global byte and tenant byte budgets still have room. It is a subset of `simpledb_wal_admission_rejected_total`. Several consecutive slow syncs can push the oldest transaction past its age limit even with few pending writes. Compare `simpledb_wal_oldest_pending_us`, `simpledb_wal_pending_transactions` and `simpledb_durable_lsn` when investigating these stalls.
+
+### Prototype append WAL on a private local volume
+
+Stop writes, copy the complete data volume and mount the copy exclusively on one Primary. Set `{"storage":{"local_append_wal":true}}` in the node JSON and run `simpledb primary --config node.json --storage file:///data`. The first open converts the WAL directory on the copy. Use object-store coordination. Keep older binaries, Replicas and HA nodes off this private mount.
+
+One frame holds each synchronous batch, with its original WAL segment, sequence, epoch, checksums and completion marker. The commit coordinator acknowledges the batch after the active file's data sync succeeds. Once the file reaches 2,048 frames or 8 MiB, the next append links it into the sealed directory and syncs that directory before atomically replacing the active file and syncing the volume directory. A large transaction may exceed the soft limit. On Linux the active file is opened with O_DSYNC. A vectored write covers the header, payload and completion marker, and the writer waits for all bytes before confirming the batch. Other platforms explicitly sync the completed frame. Ordinary writes create no per-frame legacy files. GC can remove a fully eligible sealed file directly. Partial GC and offline export first materialize its legacy segments.
+
+In private local append mode the adaptive sequencer drains requests that arrived during the preceding sync before dispatch. Small groups can collect until the configured deadline. Once eight transactions are ready, the sequencer dispatches without waiting for the timer.
+
+Startup validates sealed files and the active journal and rebuilds a per-frame offset index. Recovery may truncate an incomplete final frame in the active file. A corrupt complete frame, a truncated sealed file or a conflict with valid history stops recovery. Startup scanning and index memory grow with retained history. Local volumes containing etcd epoch-indexed history cannot be imported.
+
+Offline PITR can read a stopped append volume directly. Before switching to the legacy write path or v1.8.0, stop the Primary and run `simpledb wal-export --storage file:///data` with the new binary on the private mount. Hand the volume to the older binary after the command succeeds. An interrupted conversion can be retried.
+
+
+`/v1/metrics` exposes the readable LSN, WAL pending transactions and bytes, oldest pending age, and cumulative time spent in the commit queue, encoding, persistence, and waiting for visibility. Cumulative fields ending in `_us_total` use microseconds.
+
 ### 6.2 Data-Plane Endpoints
 
 | Method & Path | Description |

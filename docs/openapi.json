@@ -48,7 +48,7 @@
           "rows": { "type": "array", "items": { "type": "array", "items": {} } },
           "rows_affected": { "type": "integer" },
           "last_insert_id": { "type": ["integer", "null"] },
-          "lsn": { "type": "integer" },
+          "lsn": { "type": "integer", "description": "Actual read snapshot or write commit LSN" },
           "node_role": { "type": "string", "enum": ["primary", "replica", "router"] },
           "execution_time_ms": { "type": "number" }
         }

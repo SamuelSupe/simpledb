@@ -450,6 +450,27 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
 | `X-DB-Tenant-Suspended` | 响应 | 当租户处于暂停/迁移切流状态返回 `403` 时附带 `1`，供多 Cell Router 精准触发跨 Cell 拓扑同步与重定向（普通 RBAC/ReadOnly `403` 不附带此头）。 |
 
+Primary 上的普通自动提交 `SELECT` 可以在最新的可读快照上完成，即使更晚的同步提交仍在落盘。`X-DB-LSN` 对应该查询实际读取的快照。携带 `X-DB-Min-LSN` 时，快照至少达到指定水位。`X-DB-As-Of-LSN` 仍指定确切快照。通过配置 `storage.readable_snapshots=false` 可恢复读取最新应用快照后等待持久化的路径。
+
+Primary 在为事务分配提交 LSN 前检查 WAL 队列。默认最多允许 1,024 笔待写事务、全局约 64 MiB 和每租户约 32 MiB 的待处理写入。最老待写入超过 1 秒时暂停接纳新事务并返回可重试的 `503`。可以通过 `storage.wal_max_pending_transactions`、`wal_max_pending_bytes`、`wal_max_pending_tenant_bytes` 和 `wal_max_pending_age_ms` 调整，年龄设为 `0` 时跳过年龄检查。单笔大型事务可以占用整个相关字节预算并维持原子性。异步确认后预算仍保留到持久化结束。自适应合批从上一次同步批次发出时开始计时，空闲后的首笔写入可以立即发出。有前一批仍在落盘时，等待其完成的时间由 `group_commit_interval_ms` 限制，最多 5 ms。`storage.adaptive_group_commit=false` 恢复固定的同步合批等待。
+
+指标 `simpledb_wal_admission_rejected_oldest_age_total` 统计笔数、全局字节和租户字节均有余量，但因最老待写事务达到时限而被拒绝的请求。它是 `simpledb_wal_admission_rejected_total` 的子集。在待写事务数量很少时，连续多个慢同步批次也可能让最老事务的累计等待超过时限。可同时观察 `simpledb_wal_oldest_pending_us`、`simpledb_wal_pending_transactions` 和 `simpledb_durable_lsn` 来定位这种停顿。
+
+### 私有本地卷上的追加 WAL 原型
+
+停写后把完整数据卷复制到独立的本地卷，仅挂载给一个 Primary。在节点 JSON 中设置 `{"storage":{"local_append_wal":true}}`，用 `simpledb primary --config node.json --storage file:///data` 启动。首次打开会转换该副本的 WAL 目录。原型要求对象存储协调模式和独占卷，不可在同一卷并行运行旧二进制、Replica 或 HA 节点。
+
+每个同步批次追加一帧，包含原有 WAL 段、序号、任期、校验和及完成标记。活动日志的数据同步成功后，提交器才确认该批次。活动日志达到 2,048 帧或 8 MiB 时，下一次追加先把原文件封存，完成封存目录同步，再原子替换活动文件并同步卷目录。单个大事务可以完整跨过软上限。Linux 使用数据同步方式打开活动文件，通过向量写一次提交帧头、负载和完成标记；只有完整帧写入成功后才应答。其余平台对完整帧显式执行数据同步。正常写入时无需为每帧创建旧格式文件。回收整个封存文件时可直接删除，部分回收和离线导出会先转换为旧格式段。
+
+在私有本地追加模式下，自适应提交器在上一批同步期间接收的事务会赶上下一批。等待结束后先取出就绪事务。小批可以等到配置的收集期限，已有 8 笔就绪时立即发出，避免继续等待定时器。
+
+重启校验封存文件和活动日志，重新建立每帧的位置索引。只有活动日志末尾未完成的帧可截除。完整帧损坏、封存文件截断或与另一份有效历史内容冲突会使恢复失败。启动扫描时间和内存索引大小随保留历史增长。带 etcd 任期索引的本地卷不适用于此模式。
+
+停止 Primary 后可直接执行离线 PITR。切回旧写入路径或 v1.8.0 前，在同一私有挂载上用新二进制执行 `simpledb wal-export --storage file:///data`。命令成功退出后才把卷交给旧版。转换可在中断后重试。
+
+
+`/v1/metrics` 导出可读 LSN、WAL 待处理笔数和字节、最老待写入年龄，以及合批排队、编码、持久化和可见性等待累计时间。累计时间字段以 `_us_total` 结尾，单位为微秒。
+
 ### 6.2 数据面端点
 
 | 方法与路径 | 说明 |

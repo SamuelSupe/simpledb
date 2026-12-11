@@ -10,8 +10,21 @@ impl ObjectStoreMetrics { pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot {
             gets: self.gets.load(Ordering::Relaxed), range_gets: self.range_gets.load(Ordering::Relaxed), puts: self.puts.load(Ordering::Relaxed),
             conditional_puts: self.conditional_puts.load(Ordering::Relaxed), deletes: self.deletes.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed), bytes_written: self.bytes_written.load(Ordering::Relaxed), } } }
+use crate::local_wal::LocalWal;
+fn local_wal_seq(path: &str) -> Option<u64> {
+    let name = path.strip_prefix("wal/")?.strip_suffix(".wal")?;
+    if name.len() != 20 || !name.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    name.parse().ok()
+}
+use parking_lot::Mutex;
+
+fn wal_io(e: std::io::Error) -> DbError { DbError::Storage(format!("local append WAL: {e}")) }
+async fn wal_task<T: Send + 'static>(work: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> DbResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| DbError::Internal(format!("append WAL worker: {e}")))?.map_err(wal_io)
+}
+
 #[derive(Clone)]
-pub struct ObjectStoreClient { op: Operator, local_root: Option<Arc<PathBuf>>, metrics: Arc<ObjectStoreMetrics>, conditional_put_disabled: Arc<AtomicBool> }
+pub struct ObjectStoreClient { op: Operator, append_wal: Option<Arc<Mutex<LocalWal>>>, local_root: Option<Arc<PathBuf>>, metrics: Arc<ObjectStoreMetrics>, conditional_put_disabled: Arc<AtomicBool> }
 fn resolve_local_path(root: &Path, rel: &str) -> DbResult<PathBuf> { let mut out = root.to_path_buf();
     for comp in Path::new(rel.trim_start_matches('/')).components() {
         match comp { Component::Normal(c) => out.push(c), Component::CurDir => {} _ => return Err(DbError::Storage(format!("invalid object path '{rel}'"))) }
@@ -32,7 +45,20 @@ fn write_local_atomic(root: &Path, rel: &str, data: &[u8], if_not_exists: bool) 
         if let Err(e) = std::fs::rename(&tmp, &target) { let _ = std::fs::remove_file(&tmp);
             return Err(ConditionalPutError::Other(DbError::Storage(format!("local atomic rename '{rel}': {e}")))); }
         sync_parent_dir(&target); Ok(()) } }
-impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> {
+impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> { Self::open(config, false) }
+    pub(crate) fn offline_source(config: &ObjectStoreConfig) -> DbResult<Self> {
+        let append = matches!(config, ObjectStoreConfig::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(wal_io)?);
+        Self::open(config, append)
+    }
+    pub(crate) fn uses_append_wal(&self) -> bool { self.append_wal.is_some() }
+    pub(crate) fn open(config: &ObjectStoreConfig, append: bool) -> DbResult<Self> {
+        let append_wal = match config {
+            ObjectStoreConfig::LocalFs { root } if append => Some(Arc::new(Mutex::new(LocalWal::open(Path::new(root)).map_err(wal_io)?))),
+            ObjectStoreConfig::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(wal_io)? =>
+                return Err(DbError::Storage("this volume requires local append WAL or offline wal-export".into())),
+            _ if append => return Err(DbError::Storage("append WAL requires a private file:// volume".into())),
+            _ => None,
+        };
         let wrap = |res: opendal::Result<Operator>, kind: &str| -> DbResult<Operator> {
             Ok(res.map_err(|e| DbError::Storage(format!("opendal {kind} init: {e}")))?.layer(RetryLayer::new()))
         };
@@ -95,9 +121,30 @@ impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self
                 wrap(Operator::new(b), "r2")?
             }
         };
-        Ok(Self { op, local_root, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
+        Ok(Self { op, append_wal, local_root, metrics: Arc::new(ObjectStoreMetrics::default()), conditional_put_disabled: Arc::new(AtomicBool::new(false)) })
         }
-    pub fn with_conditional_put_disabled(&self) -> Self { Self { op: self.op.clone(), local_root: self.local_root.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) } }
+    pub fn with_conditional_put_disabled(&self) -> Self { Self { op: self.op.clone(), append_wal: self.append_wal.clone(), local_root: self.local_root.clone(), metrics: self.metrics.clone(), conditional_put_disabled: Arc::new(AtomicBool::new(true)) } }
+    /// Restore the legacy WAL directory on a stopped, exclusively mounted append volume.
+    pub fn export_local_wal(root: &Path) -> DbResult<()> { LocalWal::finish(root).map_err(wal_io) }
+    pub(crate) async fn prune_local_wal(&self, through: u64) -> DbResult<()> {
+        if let Some(journal) = self.append_wal.clone() {
+            wal_task(move || journal.lock().prune(through)).await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: Bytes) -> Result<(), ConditionalPutError> {
+        let Some(journal) = self.append_wal.clone() else { return self.put_if_not_exists(&wal.object_path, data).await; };
+        if self.conditional_put_disabled.load(Ordering::Acquire) {
+            return Err(ConditionalPutError::Other(DbError::Storage("conditional WAL publication is disabled".into())));
+        }
+        let (seq, epoch, len) = (wal.wal_seq, wal.writer_epoch, data.len());
+        self.metrics.conditional_puts.fetch_add(1, Ordering::Relaxed);
+        if !wal_task(move || journal.lock().append(seq, epoch, data)).await.map_err(ConditionalPutError::Other)? {
+            return Err(ConditionalPutError::AlreadyExists);
+        }
+        self.metrics.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
+        Ok(())
+    }
     pub fn metrics(&self) -> ObjectStoreMetricsSnapshot { self.metrics.snapshot() }
     pub async fn put_if_not_exists(&self, path: &str, data: Bytes) -> Result<(), ConditionalPutError> {
         if self.conditional_put_disabled.load(Ordering::Acquire) { return Err(ConditionalPutError::Other(DbError::Storage(format!("conditional put (If-None-Match: *) disabled/unsupported on object store for '{path}'")))); }
@@ -115,21 +162,37 @@ impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self
             } else { self.op.write(path, data).await.map_err(|e| DbError::Storage(format!("opendal put '{path}': {e}")))?; }
         self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed); Ok(()) }
     pub async fn get(&self, path: &str) -> DbResult<Option<Bytes>> { self.metrics.gets.fetch_add(1, Ordering::Relaxed);
+        if let Some(journal) = self.append_wal.clone() && let Some(seq) = local_wal_seq(path) {
+            let data = wal_task(move || journal.lock().get(seq)).await?;
+            if let Some(bytes) = &data { self.metrics.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed); }
+            return Ok(data);
+        }
         match self.op.read(path).await {
             Ok(buf) => { let bytes = buf.to_bytes(); self.metrics.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed); Ok(Some(bytes)) }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None), Err(e) => Err(DbError::Storage(format!("opendal get '{path}': {e}"))), }
         } pub async fn get_range(&self, path: &str, start: u64, end: u64) -> DbResult<Bytes> {
         self.metrics.range_gets.fetch_add(1, Ordering::Relaxed);
+        if self.append_wal.is_some() && local_wal_seq(path).is_some() {
+            let data = self.get(path).await?.ok_or_else(|| DbError::Storage(format!("missing WAL object {path}")))?;
+            if start > end || end > data.len() as u64 { return Err(DbError::Storage("invalid WAL byte range".into())); }
+            return Ok(data.slice(start as usize..end as usize));
+        }
         let bytes = self.op.read_with(path).range(start..end).await.map_err(|e| DbError::Storage(format!("opendal range get '{path}' ({start}..{end}): {e}")))?.to_bytes();
         self.metrics.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed); Ok(bytes) }
     pub async fn list_prefix(&self, prefix: &str) -> DbResult<Vec<String>> { Ok(self.list_prefix_with_meta(prefix).await?.into_iter().map(|(p, _)| p).collect()) }
     pub async fn list_prefix_with_meta(&self, prefix: &str) -> DbResult<Vec<(String, Option<u64>)>> {
         let dir = if prefix.is_empty() || prefix.ends_with('/') { prefix.to_string() } else { format!("{prefix}/") };
+        if dir == "wal/" && let Some(journal) = self.append_wal.clone() {
+            return wal_task(move || journal.lock().list()).await;
+        }
         let entries = match self.op.list(&dir).await {
             Ok(l) => l, Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(DbError::Storage(format!("opendal list '{dir}': {e}"))),
             };
         let mut out: Vec<(String, Option<u64>)> = entries.into_iter().filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_")).map(|e| (e.path().to_string(), e.metadata().last_modified().map(|ts| ts.into_inner().as_second().max(0) as u64))).collect();
         out.sort_by(|a, b| a.0.cmp(&b.0)); Ok(out) } pub async fn delete(&self, path: &str) -> DbResult<()> {
         self.metrics.deletes.fetch_add(1, Ordering::Relaxed);
+        if let Some(journal) = self.append_wal.clone() && let Some(seq) = local_wal_seq(path) {
+            return wal_task(move || journal.lock().delete(seq)).await;
+        }
         match self.op.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(DbError::Storage(format!("opendal delete '{path}': {e}"))) }
         } }

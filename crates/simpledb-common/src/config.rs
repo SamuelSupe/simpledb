@@ -170,8 +170,11 @@ def_cfg! { pub struct EtcdConfig {
         pub connect_timeout_ms: u64 = 3_000, pub request_timeout_ms: u64 = 2_000, pub keep_alive_interval_ms: u64 = 1_000, }}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(tag = "backend", rename_all = "snake_case")] #[allow(clippy::large_enum_variant)]
 pub enum CoordinatorConfig { #[default] ObjectStore, Etcd(EtcdConfig) } def_cfg! { pub struct StorageConfig {
-        pub object_store: ObjectStoreConfig = ObjectStoreConfig::Memory, pub group_commit_interval_ms: u64 = 5, pub group_commit_max_bytes: usize = 2 << 20,
+        pub object_store: ObjectStoreConfig = ObjectStoreConfig::Memory, pub local_append_wal: bool = false, pub group_commit_interval_ms: u64 = 5, pub group_commit_max_bytes: usize = 2 << 20,
         pub group_commit_tenant_max_bytes: usize = 1 << 20, pub memtable_size_bytes: usize = 16 << 20, pub max_imm_memtables: usize = 4,
+        pub adaptive_group_commit: bool = true, pub readable_snapshots: bool = true,
+        pub wal_max_pending_transactions: usize = 1024, pub wal_max_pending_bytes: usize = 64 << 20,
+        pub wal_max_pending_tenant_bytes: usize = 32 << 20, pub wal_max_pending_age_ms: u64 = 1_000,
         pub l0_compaction_trigger: usize = 4, pub l0_slowdown_trigger: usize = 12, pub l0_stop_trigger: usize = 20, pub sst_block_size_bytes: usize = 64 << 10,
         pub sst_small_whole_read_bytes: usize = 256 << 10, pub bloom_bits_per_key: usize = 10, pub block_cache_bytes: u64 = 256 << 20,
         pub local_disk_cache_dir: Option<String> = None, pub wal_ring_buffer_bytes: usize = 64 << 20, pub gc_grace_period_secs: u64 = 300,

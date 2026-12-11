@@ -446,7 +446,7 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
     };
     let (mut db, dur) = (extract_database(&headers, req.database.as_deref()), extract_durability(&headers, req.durability));
     if let Some(m) = min_req { tr.rt.sql.storage().wait_for_lsn(m, Duration::from_millis(state.storage_cfg.replica_lsn_wait_timeout_ms)).await?; }
-    let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or_else(|| tr.rt.sql.storage().visible_lsn()), 0u64);
+    let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or(0), 0u64);
     let timeout_ms = extract_u64_header(&headers, HDR_TIMEOUT_MS);
     let max_ms = tr.tenant.quota.max_query_timeout_ms.max(1);
     let batch_timeout = Duration::from_millis(timeout_ms.filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)));
@@ -457,14 +457,17 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
         if rem_ms == 0 {
             return Ok(tr.err_resp(&state, "simpledb.query_batch", DbError::QueryLimitExceeded("query execution timeout exceeded".into())));
         }
-        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: None, as_of_lsn: as_of, idempotency_key: None, timeout_ms: Some(rem_ms), require_read_only: !tr.is_write }, &q.sql, &q.params).await {
+        let out = match tr.rt.sql.execute(&tr.tenant, QueryRequestOpts { database: db.clone(), tx_id: None, durability: dur, min_lsn: min_req, as_of_lsn: as_of, idempotency_key: None, timeout_ms: Some(rem_ms), require_read_only: !tr.is_write }, &q.sql, &q.params).await {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&state, "simpledb.query_batch", e)), };
         let out_bytes: u64 = out.rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(64);
         if let Err(e) = batch_qos.try_alloc(out_bytes) { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
         if out.executed_ddl { state.diagnostics.record_audit("ddl.execute", &tr.tenant.principal, Some(tr.tenant.tenant_slug.clone()), &db, "ok", &q.sql); }
         if let Some(ref ndb) = out.new_database { db = ndb.clone(); }
         lsn = lsn.max(out.lsn); rows += out.rows.len() as u64; results.push(QueryResponse::from_output(out, tr.rt.role, 0.0)); }
-    if results.is_empty() && let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(lsn).await { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
+    if results.is_empty() {
+        lsn = as_of.unwrap_or_else(|| tr.rt.sql.storage().visible_lsn());
+        if let Err(e) = tr.rt.sql.storage().ensure_external_read_durable(lsn).await { return Ok(tr.err_resp(&state, "simpledb.query_batch", e)); }
+    }
     let (lbl, ms) = (format!("<batch {} queries>", results.len()), tr.exec_ms());
     Ok(tr.finish_ok(&state, ("simpledb.query_batch", "/v1/query/batch"), (&db, &lbl), (rows, lsn), Json(QueryBatchResponse { results, lsn, node_role: tr.rt.role, duration_ms: ms }).into_response()))
     }

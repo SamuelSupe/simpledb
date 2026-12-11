@@ -3474,6 +3474,7 @@ dependencies = [
  "opendal",
  "parking_lot",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "simpledb-common",

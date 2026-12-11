@@ -14,6 +14,7 @@ use simpledb_router::start_router_node;
 use simpledb_sdk::{SimpleDbClient, Statement, TxOptions};
 use simpledb_server::oidc::sign_hs256_jwt;
 use simpledb_server::{ServerOptions, start_primary_node_with_options, start_replica_node_with_options};
+use simpledb_storage::StorageEngine;
 
 #[allow(clippy::too_many_arguments)]
 async fn req_json(
@@ -38,6 +39,106 @@ async fn req_json(
     let text = resp.text().await.unwrap();
     let val = serde_json::from_str(&text).unwrap_or(Value::String(text));
     (st, val, hdrs)
+}
+
+#[test]
+fn readable_snapshot_and_wal_admission_while_sync_commit_is_paused() {
+    for local_append_wal in [false, true] { check_wal_admission(local_append_wal); }
+}
+
+fn check_wal_admission(local_append_wal: bool) {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(1).enable_all().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_str().unwrap().into() },
+            local_append_wal,
+            wal_max_pending_transactions: 2,
+            wal_max_pending_age_ms: 0,
+            ..StorageConfig::default()
+        };
+        let node = start_primary_node_with_options("127.0.0.1:0".parse().unwrap(), "wal-perf", cfg, TxnConfig::default(), AuthConfig::default(), ServerOptions::default()).await.unwrap();
+        let storage = node.state.primary_storage().unwrap();
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let url = format!("{}/v1/query", node.url());
+        let post = |body: Value| http.post(&url).json(&body).send();
+        for sql in ["CREATE TABLE t (id INT PRIMARY KEY, n INT)", "INSERT INTO t VALUES (1, 10), (2, 20)"] {
+            post(json!({"sql":sql})).await.unwrap().error_for_status().unwrap();
+        }
+        let before = storage.durable_lsn();
+
+        // Local file WAL persistence needs a blocking worker after the new row version is applied.
+        let pause_wal = || async {
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let (unblock, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || { ready.send(()).unwrap(); let _ = blocked.recv(); });
+            started.await.unwrap();
+            (unblock, blocker)
+        };
+        let (unblock, blocker) = pause_wal().await;
+        let sync = tokio::spawn(post(json!({"sql":"UPDATE t SET n=11 WHERE id=1","durability":"sync"})));
+        let wait_applied = |lsn| {
+            let storage = &storage;
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while storage.visible_lsn() < lsn { tokio::task::yield_now().await; }
+                }).await.unwrap();
+            }
+        };
+        wait_applied(before + 1).await;
+        let asynchronous = tokio::spawn(post(json!({"sql":"UPDATE t SET n=21 WHERE id=2","durability":"async"})));
+        wait_applied(before + 2).await;
+        assert_eq!(storage.durable_lsn(), before);
+        assert_eq!(storage.metrics_snapshot().wal_commit.pending_transactions, 2);
+        assert!(!sync.is_finished() && !asynchronous.is_finished());
+
+        let bounded = post(json!({"sql":"INSERT INTO t VALUES (3, 30)"})).await.unwrap();
+        assert_eq!(bounded.status(), 503);
+        assert_eq!(storage.metrics_snapshot().wal_commit.rejected_oldest_age_total, 0);
+        let ordinary: Value = tokio::time::timeout(Duration::from_millis(300), post(json!({"sql":"SELECT n FROM t WHERE id=1","min_lsn":before}))).await.unwrap().unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(ordinary["rows"], json!([[10]]));
+        assert_eq!(ordinary["lsn"], before);
+        let batch: Value = http.post(format!("{}/v1/query/batch", node.url())).json(&json!({"queries":[{"sql":"SELECT n FROM t WHERE id=2"}]})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(batch["results"][0]["rows"], json!([[20]]));
+        assert_eq!(batch["lsn"], before);
+        let mut causal = tokio::spawn(post(json!({"sql":"SELECT n FROM t WHERE id=1","min_lsn":before+1})));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut causal).await.is_err());
+
+        unblock.send(()).unwrap();
+        blocker.await.unwrap();
+        sync.await.unwrap().unwrap().error_for_status().unwrap();
+        asynchronous.await.unwrap().unwrap().error_for_status().unwrap();
+        let causal: Value = causal.await.unwrap().unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(causal["rows"], json!([[11]]));
+        let after: Value = post(json!({"sql":"SELECT id,n FROM t ORDER BY id"})).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(after["rows"], json!([[1,11],[2,21]]));
+
+        let (unblock, blocker) = pause_wal().await;
+        for id in [3, 4] {
+            let ack: Value = post(json!({"sql":format!("INSERT INTO t VALUES ({id}, 30)"),"durability":"async"})).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert!(ack["lsn"].as_u64().unwrap() > storage.durable_lsn());
+        }
+        assert_eq!(storage.metrics_snapshot().wal_commit.pending_transactions, 2);
+        assert_eq!(post(json!({"sql":"INSERT INTO t VALUES (5,50)","durability":"async"})).await.unwrap().status(), 503);
+        unblock.send(()).unwrap();
+        blocker.await.unwrap();
+        let last = storage.visible_lsn();
+        storage.advance_lsn_at_least(last).await.unwrap();
+        assert_eq!(storage.metrics_snapshot().wal_commit.pending_transactions, 0);
+
+        let (unblock, blocker) = pause_wal().await;
+        let fenced = tokio::spawn(post(json!({"sql":"UPDATE t SET n=100 WHERE id=1","durability":"sync"})));
+        wait_applied(last + 1).await;
+        let next_sync = tokio::spawn(post(json!({"sql":"UPDATE t SET n=101 WHERE id=2","durability":"sync"})));
+        wait_applied(last + 2).await;
+        assert_eq!(storage.durable_lsn(), last);
+        storage.mark_fenced();
+        unblock.send(()).unwrap();
+        blocker.await.unwrap();
+        assert!(!fenced.await.unwrap().unwrap().status().is_success());
+        assert!(!next_sync.await.unwrap().unwrap().status().is_success());
+        node.shutdown().await;
+        assert_eq!(storage.metrics_snapshot().wal_commit.pending_transactions, 0);
+    });
 }
 
 #[tokio::test]

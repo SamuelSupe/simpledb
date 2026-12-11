@@ -191,6 +191,13 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
   "storage": {
     "object_store": { "LocalFs": { "root": "/var/lib/simpledb/data" } },
     "group_commit_interval_ms": 5,
+    "local_append_wal": false,
+    "adaptive_group_commit": true,
+    "readable_snapshots": true,
+    "wal_max_pending_transactions": 1024,
+    "wal_max_pending_bytes": 67108864,
+    "wal_max_pending_tenant_bytes": 33554432,
+    "wal_max_pending_age_ms": 1000,
     "memtable_size_bytes": 16777216,
     "block_cache_bytes": 268435456,
     "local_disk_cache_dir": "/var/cache/simpledb/l2",
@@ -307,6 +314,9 @@ cargo test --workspace
 
 # Run in-process OLTP micro-benchmarks
 ./target/release/simpledb bench-inproc --rows 500 --iters 50000
+
+# After stopping an opt-in private local append-WAL primary, export for a legacy reader
+simpledb wal-export --storage file:///path/to/private-volume
 
 # Offline streaming PITR restore to a target LSN or RFC3339 timestamp
 ./target/release/simpledb pitr \

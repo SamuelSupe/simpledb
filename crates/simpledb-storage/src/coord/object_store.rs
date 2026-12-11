@@ -75,7 +75,7 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
             out.push(ManifestEntryRef { manifest_id: id, writer_epoch: m.writer_epoch, lease_term: m.lease_term, object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None });
             } } Ok(out) }
     async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, _expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
-        match self.store.put_if_not_exists(&seg_meta.object_path, encoded_bytes.clone()).await {
+        match self.store.put_wal(seg_meta, encoded_bytes.clone()).await {
             Ok(()) => Ok(()),
             Err(ConditionalPutError::AlreadyExists) => {
                 if matches!(self.store.get(&seg_meta.object_path).await, Ok(Some(existing)) if existing == encoded_bytes) {
@@ -93,4 +93,4 @@ impl ObjectStoreMetadataBackend { pub fn new(store: ObjectStoreClient) -> Self {
         Ok(seqs.into_iter().map(|(wal_seq, object_path)| WalEntryRef { wal_seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path, is_fence_marker: false, content_digest: None }).collect())
         } async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> { let path = wal_path(seq);
         Ok(self.store.get(&path).await?.map(|_| WalEntryRef { wal_seq: seq, writer_epoch: 0, max_ts: 0, commit_unix_ms: 0, object_path: path, is_fence_marker: false, content_digest: None }))
-        } async fn prune_wal_index_le(&self, _max_wal_seq: u64, _expected_epoch: Epoch) -> DbResult<()> { Ok(()) } }
+        } async fn prune_wal_index_le(&self, max_wal_seq: u64, _expected_epoch: Epoch) -> DbResult<()> { self.store.prune_local_wal(max_wal_seq).await } }

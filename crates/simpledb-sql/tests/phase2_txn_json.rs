@@ -228,6 +228,8 @@ async fn test_rc_atomic_statement_snapshot_strict_lock_rollback_and_streaming_sp
         object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
         group_commit_interval_ms: 2,
         memtable_size_bytes: 256 * 1024, // 256 KiB chunk cap -> multi-SST streaming ingest!
+        // Inspect the ingested files before background compaction can replace them.
+        l0_compaction_trigger: 64,
         ..StorageConfig::default()
     };
     let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();

@@ -1,10 +1,11 @@
 use std::cmp::Reverse; use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque}; use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}; use std::time::Duration; use async_trait::async_trait; use bytes::Bytes;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering}; use std::time::{Duration, Instant}; use async_trait::async_trait; use bytes::Bytes;
 use futures::stream::{self, StreamExt}; use parking_lot::{Mutex as SyncMutex, RwLock};
 use simpledb_common::codec::{InternalKey, NS_CLUSTER_META, NS_TENANT, TENANT_NS_CATALOG, decode_mvcc_key, encode_mvcc_key, extract_tenant_id, tenant_key_bounds_stack};
 use simpledb_common::config::StorageConfig; use simpledb_common::{DbError, DbResult, Durability, Epoch, Lsn, TenantId, now_unix_ms};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch}; use crate::cache::{CacheMetricsSnapshot, TieredCache};
 use crate::compaction::{CompactionIoLimiter, compact_l0_to_l1_with_limiter, compact_level_if_over_budget_with_limiter, flush_memtable_to_l0, run_gc_with_cb, write_built_sst};
+use crate::commit_queue::{CommitPermit, CommitQueue, WalCommitMetrics};
 use crate::coord::{MetadataCommitBackend, WalEntryRef, build_metadata_backend};
 use crate::manifest::{EpochWalRange, Manifest, ManifestCoordinator, SstMeta}; use crate::memtable::{EntryValue, MemCursor, MemRevCursor, MemTable};
 use crate::sstable::{SstBuilder, SstCursor, SstReader, SstRevCursor};
@@ -17,8 +18,11 @@ type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>; pub type ElrReleaseFn = B
     pub visible_lsn: Lsn, pub durable_lsn: Lsn, pub writer_epoch: Epoch, pub manifest_id: u64,
     pub active_memtable_bytes: usize, pub l0_sst_count: usize, pub l1_sst_count: usize, pub l2_plus_sst_count: usize,
     pub group_commit_batches: u64, pub group_commit_txns: u64, pub pushed_wal_applied: u64,
+    pub readable_lsn: Lsn, pub wal_commit: WalCommitMetrics,
     pub object_store: ObjectStoreMetricsSnapshot, pub cache: CacheMetricsSnapshot, }
 #[async_trait] pub trait StorageEngine: Send + Sync { fn visible_lsn(&self) -> Lsn; fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
+    fn readable_lsn(&self) -> Option<Lsn> { None }
+    fn check_readable_snapshot(&self) -> DbResult<()> { Ok(()) }
     fn writer_epoch(&self) -> Epoch; fn is_read_only(&self) -> bool; fn cluster_meta_epoch(&self) -> u64;
     fn cluster_meta_lsn(&self) -> Lsn { 0 } fn catalog_meta_epoch(&self) -> u64; fn catalog_meta_lsn(&self) -> Lsn;
     fn tenant_catalog_meta(&self, _tid: TenantId) -> (u64, Lsn) { (self.catalog_meta_epoch(), self.catalog_meta_lsn()) }
@@ -461,6 +465,7 @@ impl LsmCore {
             active_memtable_bytes: g.active.approx_size(), l0_sst_count: g.manifest.l0_ssts.len(),
             l1_sst_count: g.manifest.levels.first().map_or(0, Vec::len), l2_plus_sst_count: g.manifest.levels.iter().skip(1).map(Vec::len).sum(),
             group_commit_batches: batches, group_commit_txns: txns, pushed_wal_applied: pushed, object_store: self.store.metrics(), cache: self.cache.metrics(),
+            readable_lsn: self.visible_lsn.load(Ordering::Relaxed), wal_commit: WalCommitMetrics::default(),
             } } fn tenant_storage_bytes(&self, tid: TenantId) -> u64 { let g = self.state.read();
         if g.manifest.dropped_tenants.contains_key(&tid) { return 0; } let mut total = g.active.tenant_bytes(tid);
         for imm in &g.immutables { total = total.saturating_add(imm.tenant_bytes(tid)); }
@@ -485,15 +490,16 @@ async fn replay_wals_after(store: &ObjectStoreClient, meta: &dyn MetadataCommitB
     Ok((max_seq, max_ts, max_ms, hit_gap, drops)) }
 fn wal_object_path_for(meta: &dyn MetadataCommitBackend, writer_epoch: Epoch, seq: u64) -> String {
     if meta.uses_epoch_paths() { epoch_wal_path(writer_epoch, seq) } else { wal_path(seq) } }
-struct CommitRequest { tenant_id: TenantId, ops: Vec<WriteOp>, approx_bytes: usize, durability: Durability, on_ordered: Option<ElrReleaseFn>, resp_tx: oneshot::Sender<DbResult<Lsn>> }
-struct StreamCommitRequest { tenant_id: TenantId, ops: WriteOpStream, durability: Durability, on_ordered: Option<ElrReleaseFn>, resp_tx: oneshot::Sender<DbResult<Lsn>> }
+struct CommitRequest { tenant_id: TenantId, ops: Vec<WriteOp>, approx_bytes: usize, durability: Durability, on_ordered: Option<ElrReleaseFn>, resp_tx: oneshot::Sender<DbResult<Lsn>>, permit: CommitPermit }
+struct StreamCommitRequest { tenant_id: TenantId, ops: WriteOpStream, durability: Durability, on_ordered: Option<ElrReleaseFn>, resp_tx: oneshot::Sender<DbResult<Lsn>>, permit: CommitPermit }
 enum CommitItem { Req(CommitRequest), StreamReq(StreamCommitRequest), AdvanceLsn { min_lsn: Lsn, resp_tx: oneshot::Sender<DbResult<Lsn>> }, Drain(oneshot::Sender<()>), DropTenant { tid: TenantId, resp_tx: oneshot::Sender<DbResult<()>> } }
 enum PersistJob {
-    Wal { wref: WalEntryRef, seg: Option<Box<WalSegment>>, encoded: Option<Bytes>, manifest_id: u64, sync_waiters: Vec<(oneshot::Sender<DbResult<Lsn>>, Lsn)>, ack: Option<oneshot::Sender<Result<(), ConditionalPutError>>> },
+    Wal { wref: WalEntryRef, seg: Option<Box<WalSegment>>, encoded: Option<Bytes>, manifest_id: u64, sync_waiters: Vec<(oneshot::Sender<DbResult<Lsn>>, Lsn)>, ack: Option<oneshot::Sender<Result<(), ConditionalPutError>>>, permits: Vec<CommitPermit> },
     Drain(oneshot::Sender<()>), }
 struct PrimaryInner { core: LsmCore, manifest_coord: Arc<ManifestCoordinator>, meta_backend: Arc<dyn MetadataCommitBackend>,
     writer_epoch: Epoch, fenced: Arc<AtomicBool>, apply_lock: SyncMutex<()>, flush_lock: AsyncMutex<()>, compaction_lock: AsyncMutex<()>, gc_lock: AsyncMutex<()>,
     flush_notify: Notify, durable_wal_seq: AtomicU64, durable_lsn: AtomicU64, durable_commit_ms: AtomicU64, max_sync_elr_lsn: AtomicU64, durable_notify: Notify,
+    readable_lsn: AtomicU64, commit_queue: Arc<CommitQueue>,
     wal_ring: WalRingBuffer, repl_tx: broadcast::Sender<ReplicationEvent>, group_commit_batches: AtomicU64, group_commit_txns: AtomicU64,
     shutdown: AtomicBool, watermark_fn: RwLock<Option<WatermarkFn>>, io_limiter: CompactionIoLimiter, }
 impl PrimaryInner {
@@ -509,12 +515,14 @@ impl PrimaryInner {
         if self.repl_tx.receiver_count() > 0 { let _ = self.repl_tx.send(ReplicationEvent { wal_seq: 0, commit_lsn: self.core.visible_lsn.load(Ordering::Acquire), manifest_id, writer_epoch: self.writer_epoch, inline_wal_bytes: None }); }
         } fn publish_durable_wal(&self, wal_seq: u64, commit_lsn: Lsn, commit_ms: u64, manifest_id: u64, encoded: Bytes) {
         self.durable_wal_seq.fetch_max(wal_seq, Ordering::AcqRel); self.durable_lsn.fetch_max(commit_lsn, Ordering::AcqRel);
+        self.readable_lsn.fetch_max(commit_lsn, Ordering::Release);
         self.durable_commit_ms.fetch_max(commit_ms, Ordering::AcqRel);
         self.durable_notify.notify_waiters(); self.wal_ring.push(wal_seq, encoded.clone());
         if self.repl_tx.receiver_count() > 0 { let _ = self.repl_tx.send(ReplicationEvent { wal_seq, commit_lsn, manifest_id, writer_epoch: self.writer_epoch, inline_wal_bytes: (encoded.len() <= INLINE_SSE_WAL_MAX_BYTES).then_some(encoded) }); }
         } fn effective_gc_ts(&self, hint: Lsn) -> Lsn { let vis = self.core.visible_lsn.load(Ordering::Acquire);
         let flushed = self.core.state.read().manifest.last_flushed_ts;
-        hint.min(vis).min(flushed).min(self.watermark_fn.read().as_ref().map_or(vis, |f| f())) }
+        let readable = if self.core.cfg.readable_snapshots { self.readable_lsn.load(Ordering::Acquire) } else { vis };
+        hint.min(vis).min(flushed).min(readable).min(self.watermark_fn.read().as_ref().map_or(vis, |f| f())) }
     async fn wait_atomic_ge(&self, atom: &AtomicU64, req: u64) -> DbResult<()> { while atom.load(Ordering::Acquire) < req {
             self.check_unfenced()?; let fut = self.durable_notify.notified(); tokio::pin!(fut); fut.as_mut().enable();
             if atom.load(Ordering::Acquire) >= req { break; } self.check_unfenced()?; fut.await; } Ok(()) }
@@ -577,9 +585,15 @@ impl Drop for PrimaryStorage {
 impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self>> { Self::open_with_lease_context(cfg, 0, None).await }
     pub async fn open_with_lease_term(cfg: StorageConfig, lease_term: u64) -> DbResult<Arc<Self>> { Self::open_with_lease_context(cfg, lease_term, None).await }
     pub async fn open_with_lease_context(cfg: StorageConfig, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<Arc<Self>> {
-        let store = ObjectStoreClient::new(&cfg.object_store)?; let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
+        if cfg.local_append_wal && (lease_term != 0 || ha_lease_id.is_some() || !matches!(cfg.coordinator, simpledb_common::config::CoordinatorConfig::ObjectStore)) {
+            return Err(DbError::Storage("local append WAL requires a private primary without HA or etcd".into()));
+        }
+        let store = ObjectStoreClient::open(&cfg.object_store, cfg.local_append_wal)?; let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
         Self::open_with_backends(cfg, store, meta, lease_term, ha_lease_id).await }
     pub async fn open_with_backends(cfg: StorageConfig, store: ObjectStoreClient, meta: Arc<dyn MetadataCommitBackend>, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<Arc<Self>> {
+        if cfg.local_append_wal != store.uses_append_wal() || (cfg.local_append_wal && (lease_term != 0 || ha_lease_id.is_some() || meta.uses_epoch_paths())) {
+            return Err(DbError::Storage("append WAL requires matching private local storage and object coordination".into()));
+        }
         let fenced = Arc::new(AtomicBool::new(false));
         let manifest_coord = Arc::new(ManifestCoordinator::open_with_backend(meta.clone(), fenced.clone(), lease_term, ha_lease_id).await?);
         let cache = TieredCache::new(cfg.block_cache_bytes, cfg.local_disk_cache_dir.clone());
@@ -677,10 +691,12 @@ impl PrimaryStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self
             }).await?;
         }
         let ((commit_tx, commit_rx), (repl_tx, _), wal_ring_bytes, io_limit_bps) = (mpsc::unbounded_channel(), broadcast::channel(1024), cfg.wal_ring_buffer_bytes, cfg.compaction_io_limit_bytes_per_sec);
+        let commit_queue = CommitQueue::new(&cfg);
         let inner = Arc::new(PrimaryInner {
             core: LsmCore::new(cfg, store, cache, active, manifest, max_ts), manifest_coord, meta_backend: meta, writer_epoch, fenced,
             apply_lock: SyncMutex::new(()), flush_lock: AsyncMutex::new(()), compaction_lock: AsyncMutex::new(()), gc_lock: AsyncMutex::new(()), flush_notify: Notify::new(),
             durable_wal_seq: AtomicU64::new(max_wal_seq), durable_lsn: AtomicU64::new(max_ts), durable_commit_ms: AtomicU64::new(max_commit_ms), max_sync_elr_lsn: AtomicU64::new(max_ts), durable_notify: Notify::new(),
+            readable_lsn: AtomicU64::new(max_ts), commit_queue,
             wal_ring: WalRingBuffer::new(wal_ring_bytes), repl_tx, group_commit_batches: AtomicU64::new(0), group_commit_txns: AtomicU64::new(0), shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None),
             io_limiter: CompactionIoLimiter::new(io_limit_bps),
             }); tokio::spawn(run_group_commit_loop(inner.clone(), max_wal_seq, max_commit_ms, commit_rx));
@@ -715,25 +731,43 @@ fn apply_memtable_only(inner: &PrimaryInner, seg: &WalSegment, cur_ts: Lsn, has_
             let frozen = std::mem::replace(&mut g.active, Arc::new(MemTable::new())); g.immutables.push_back(frozen); true } else { false }
             }; (freeze, mid, tc, tcat) }; if has_sync { inner.max_sync_elr_lsn.fetch_max(cur_ts, Ordering::Release); }
     inner.core.bump_meta_epochs(tc, &tcat, false, seg.max_ts); inner.core.visible_lsn.store(cur_ts, Ordering::Release);
+    // An async batch may extend the readable prefix only past already durable sync batches.
+    if !has_sync && inner.durable_lsn.load(Ordering::Acquire) >= inner.max_sync_elr_lsn.load(Ordering::Acquire) {
+        inner.readable_lsn.fetch_max(cur_ts, Ordering::Release);
+    }
     inner.group_commit_batches.fetch_add(1, Ordering::Relaxed);
     inner.group_commit_txns.fetch_add(seg.records.len() as u64, Ordering::Relaxed); (should_freeze, manifest_id) }
 async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut last_commit_ms: u64, mut rx: mpsc::UnboundedReceiver<CommitItem>) {
     let (mut deferred, mut pending_drains, mut pending_drops, mut pending_streams, mut pending_advances, cfg) = (VecDeque::new(), Vec::new(), Vec::<(TenantId, oneshot::Sender<DbResult<()>>)>::new(), Vec::<StreamCommitRequest>::new(), Vec::<(Lsn, oneshot::Sender<DbResult<Lsn>>)>::new(), &inner.core.cfg);
     let flush_window = Duration::from_millis(cfg.group_commit_interval_ms.max(1));
+    let mut last_sync_dispatch = None::<tokio::time::Instant>;
     let ((persist_tx, mut persist_rx), p_inner) = (mpsc::channel::<PersistJob>(4096), inner.clone());
     let persist_handle = tokio::spawn(async move { while let Some(job) = persist_rx.recv().await { match job {
             PersistJob::Drain(done) => { let _ = done.send(()); }
-            PersistJob::Wal { wref, seg, encoded, manifest_id, sync_waiters, ack } => {
-            let data = match encoded { Some(b) => Ok(b), None => seg.as_ref().unwrap().encode().map_err(ConditionalPutError::Other) };
+            PersistJob::Wal { wref, seg, encoded, manifest_id, sync_waiters, ack, permits } => {
+            let data = match encoded { Some(b) => Ok(b), None => {
+                let started = Instant::now();
+                let data = seg.as_ref().unwrap().encode().map_err(ConditionalPutError::Other);
+                p_inner.commit_queue.record_encode(started);
+                data
+            } };
+            let started = Instant::now();
             let res = match data { Err(e) => Err(e), Ok(bytes) => { let mut r = Err(ConditionalPutError::AlreadyExists);
             for attempt in 0..5u32 { if p_inner.fenced.load(Ordering::Acquire) { r = Err(ConditionalPutError::AlreadyExists); break; }
             match p_inner.meta_backend.commit_wal_segment(&wref, bytes.clone(), p_inner.writer_epoch).await {
             Ok(()) => { r = Ok(bytes); break; }
             Err(ConditionalPutError::AlreadyExists) => { p_inner.fenced.store(true, Ordering::Release); r = Err(ConditionalPutError::AlreadyExists); break; }
             Err(ConditionalPutError::Other(e)) => { r = Err(ConditionalPutError::Other(e)); if attempt < 4 { tokio::time::sleep(Duration::from_millis(10u64 << attempt)).await; } }
-            } } r } }; if let Some(tx) = ack { if res.is_err() { p_inner.durable_notify.notify_waiters(); }
+            } } r } };
+            let res = if res.is_ok() && p_inner.fenced.load(Ordering::Acquire) { Err(ConditionalPutError::AlreadyExists) } else { res };
+            p_inner.commit_queue.record_persist(started, res.is_ok());
+            drop(permits);
+            if let Some(tx) = ack { if res.is_err() { p_inner.durable_notify.notify_waiters(); }
             let _ = tx.send(res.map(|_| ())); } else { match res {
-            Ok(bytes) => { p_inner.publish_durable_wal(wref.wal_seq, wref.max_ts, wref.commit_unix_ms, manifest_id, bytes); for (tx, ts) in sync_waiters { let _ = tx.send(Ok(ts)); } }
+            Ok(bytes) => { p_inner.publish_durable_wal(wref.wal_seq, wref.max_ts, wref.commit_unix_ms, manifest_id, bytes);
+                let confirmed = sync_waiters.into_iter().map(|(tx, ts)| usize::from(tx.send(Ok(ts)).is_ok())).sum();
+                p_inner.commit_queue.record_sync_confirmed(confirmed);
+            }
             Err(err) => { tracing::error!(wal_seq = wref.wal_seq, "pipelined WAL persist failed; fencing primary");
             p_inner.fenced.store(true, Ordering::Release); p_inner.durable_notify.notify_waiters();
             let db_err = match err { ConditionalPutError::AlreadyExists => DbError::WriterFenced, ConditionalPutError::Other(e) => e };
@@ -747,7 +781,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             let seg = WalSegment { writer_epoch: inner.writer_epoch, wal_seq, min_ts: drop_lsn, max_ts: drop_lsn, commit_unix_ms: last_commit_ms, is_fence_marker: false, records: vec![TxnWalRecord { commit_ts: drop_lsn, tenant_id: 0, ops: Vec::new() }], dropped_tenants: vec![(tid, drop_lsn)], required_manifest_id: 0 };
             let (encoded, (ack_tx, ack_rx)) = (seg.encode()?, oneshot::channel());
             let wref = WalEntryRef { wal_seq, writer_epoch: inner.writer_epoch, max_ts: drop_lsn, commit_unix_ms: last_commit_ms, object_path: wal_object_path_for(&*inner.meta_backend, inner.writer_epoch, wal_seq), is_fence_marker: false, content_digest: None };
-            persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded.clone()), manifest_id: 0, sync_waiters: Vec::new(), ack: Some(ack_tx) }).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
+            persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded.clone()), manifest_id: 0, sync_waiters: Vec::new(), ack: Some(ack_tx), permits: Vec::new() }).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
             match ack_rx.await { Ok(Ok(())) => {} Ok(Err(ConditionalPutError::AlreadyExists)) => return Err(DbError::WriterFenced),
             Ok(Err(ConditionalPutError::Other(e))) => {
             if !matches!(inner.meta_backend.get_wal_ref(wal_seq).await, Ok(None)) { inner.fenced.store(true, Ordering::Release); inner.durable_notify.notify_waiters(); } else { wal_seq -= 1; }
@@ -784,7 +818,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 let seg = WalSegment::fence_marker_at(inner.writer_epoch, wal_seq, target_min_lsn, last_commit_ms);
                 let (encoded, (ack_tx, ack_rx)) = (seg.encode()?, oneshot::channel());
                 let wref = WalEntryRef { wal_seq, writer_epoch: inner.writer_epoch, max_ts: target_min_lsn, commit_unix_ms: last_commit_ms, object_path: wal_object_path_for(&*inner.meta_backend, inner.writer_epoch, wal_seq), is_fence_marker: true, content_digest: None };
-                persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded.clone()), manifest_id: 0, sync_waiters: Vec::new(), ack: Some(ack_tx) }).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
+                persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded.clone()), manifest_id: 0, sync_waiters: Vec::new(), ack: Some(ack_tx), permits: Vec::new() }).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
                 match ack_rx.await {
                     Ok(Ok(())) => {}
                     Ok(Err(ConditionalPutError::AlreadyExists)) => return Err(DbError::WriterFenced),
@@ -802,11 +836,12 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             let _ = resp_tx.send(res);
         } }
         if deferred.is_empty() && !pending_streams.is_empty() { for req in pending_streams.drain(..) {
-            let StreamCommitRequest { tenant_id, ops, durability, on_ordered, resp_tx } = req;
+            let StreamCommitRequest { tenant_id, ops, durability, on_ordered, resp_tx, permit } = req;
             if resp_tx.is_closed() {
                 if let Some(cb) = on_ordered { cb(); }
                 continue;
             }
+            permit.record_dequeued();
             let res: DbResult<Lsn> = async {
                 let (dtx, drx) = oneshot::channel();
                 persist_tx.send(PersistJob::Drain(dtx)).await.map_err(|_| DbError::Internal("wal persister closed".into()))?;
@@ -983,6 +1018,7 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 inner.core.visible_lsn.store(commit_ts, Ordering::Release);
                 inner.durable_wal_seq.fetch_max(wal_seq, Ordering::AcqRel);
                 inner.durable_lsn.fetch_max(commit_ts, Ordering::AcqRel);
+                inner.readable_lsn.fetch_max(commit_ts, Ordering::Release);
                 inner.durable_commit_ms.fetch_max(commit_ms, Ordering::AcqRel);
                 inner.durable_notify.notify_waiters();
                 inner.emit_manifest_event(mid);
@@ -992,7 +1028,9 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
                 Ok(commit_ts)
             }.await;
             if let Some(cb) = on_ordered { cb(); }
-            let _ = resp_tx.send(res);
+            drop(permit);
+            let confirmed = res.is_ok() && durability == Durability::Sync;
+            if resp_tx.send(res).is_ok() && confirmed { inner.commit_queue.record_sync_confirmed(1); }
         } }
         let first = match deferred.pop_front() { Some(d) => d, None => match rx.try_recv() {
             Ok(CommitItem::Req(r)) => r, Ok(CommitItem::StreamReq(s)) => { pending_streams.push(s); continue; }
@@ -1005,6 +1043,16 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Some(CommitItem::Drain(d)) => { pending_drains.push(d); continue; }
             Some(CommitItem::DropTenant { tid, resp_tx }) => { pending_drops.push((tid, resp_tx)); continue; } None => break, }, }, };
         let (mut batch, mut batch_bytes, mut tenant_bytes) = (Vec::with_capacity(32), 0usize, HashMap::new());
+        // Local append has one serial sync. Accumulate arrivals while it runs, then
+        // drain the ready requests even when the device used the whole wait budget.
+        let local_sync_batching = cfg.local_append_wal && cfg.adaptive_group_commit;
+        if local_sync_batching && first.durability == Durability::Sync
+            && deferred.is_empty() && pending_drains.is_empty() && pending_drops.is_empty()
+            && pending_streams.is_empty() && pending_advances.is_empty()
+            && inner.durable_wal_seq.load(Ordering::Acquire) < wal_seq {
+            let _ = tokio::time::timeout(flush_window.min(Duration::from_millis(5)),
+                inner.wait_atomic_ge(&inner.durable_wal_seq, wal_seq)).await;
+        }
         try_add_to_batch(first, &mut batch, &mut batch_bytes, &mut tenant_bytes, &mut deferred, cfg.group_commit_tenant_max_bytes);
         while batch.len() < 256 && batch_bytes < cfg.group_commit_max_bytes { let req = match deferred.pop_front() { Some(d) => d,
             None => match rx.try_recv() { Ok(CommitItem::Req(r)) => r, Ok(CommitItem::StreamReq(s)) => { pending_streams.push(s); break; }
@@ -1013,10 +1061,29 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Ok(CommitItem::DropTenant { tid, resp_tx }) => { pending_drops.push((tid, resp_tx)); break; } Err(_) => break, }, };
             if !try_add_to_batch(req, &mut batch, &mut batch_bytes, &mut tenant_bytes, &mut deferred, cfg.group_commit_tenant_max_bytes) { break; }
             }
-        if !batch.iter().all(|r| r.durability == Durability::Async) && deferred.is_empty() && pending_drains.is_empty() && pending_drops.is_empty() && pending_streams.is_empty() && pending_advances.is_empty() && batch.len() < 256 && batch_bytes < cfg.group_commit_max_bytes {
-            let max_c = flush_window.min(Duration::from_micros(1200));
-            let (deadline, linger) = (tokio::time::Instant::now() + max_c, Duration::from_micros(180).min(max_c));
-            while batch.len() < 256 && batch_bytes < cfg.group_commit_max_bytes { let now = tokio::time::Instant::now();
+        // A light trickle can otherwise issue a sync per arrival. On the local
+        // path, stop the timed collection once several writers can share the sync.
+        let collection_target = if local_sync_batching { 8 } else { 256 };
+        if batch.len() < collection_target && !batch.iter().all(|r| r.durability == Durability::Async) && deferred.is_empty() && pending_drains.is_empty() && pending_drops.is_empty() && pending_streams.is_empty() && pending_advances.is_empty() && batch.len() < 256 && batch_bytes < cfg.group_commit_max_bytes {
+            let now = tokio::time::Instant::now();
+            // Charge the collection window against the previous dispatch. Idle writers go
+            // immediately; concurrent writers can share one sync even across an arrival gap.
+            let (deadline, linger) = if cfg.adaptive_group_commit {
+                let interval = flush_window.min(Duration::from_millis(5));
+                let mut deadline = last_sync_dispatch.map_or(now, |last| last + interval);
+                if !local_sync_batching && inner.durable_wal_seq.load(Ordering::Acquire) < wal_seq {
+                    // Writers released by the prior WAL can join this batch. Bound the wait
+                    // so a stalled backend cannot indefinitely delay ordering or control jobs.
+                    let wait = inner.wait_atomic_ge(&inner.durable_wal_seq, wal_seq);
+                    if let Ok(Ok(())) = tokio::time::timeout(interval, wait).await {
+                        deadline = deadline.max(tokio::time::Instant::now() + Duration::from_micros(350));
+                    }
+                }
+                (deadline, interval)
+            } else {
+                (now + flush_window.min(Duration::from_micros(1200)), Duration::from_micros(180))
+            };
+            while batch.len() < collection_target && batch_bytes < cfg.group_commit_max_bytes { let now = tokio::time::Instant::now();
             if now >= deadline { break; } match tokio::time::timeout((deadline - now).min(linger), rx.recv()).await {
             Ok(Some(CommitItem::Req(req))) => {
             if !try_add_to_batch(req, &mut batch, &mut batch_bytes, &mut tenant_bytes, &mut deferred, cfg.group_commit_tenant_max_bytes) { break; }
@@ -1044,22 +1111,28 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
         if live_batch.is_empty() { continue; }
         wal_seq += 1; last_commit_ms = last_commit_ms.max(now_unix_ms()); let base_ts = inner.core.visible_lsn.load(Ordering::Acquire);
         let (mut cur_ts, mut records, mut sync_w, mut async_w, mut elr_cbs) = (base_ts, Vec::with_capacity(live_batch.len()), Vec::new(), Vec::new(), Vec::with_capacity(live_batch.len()));
+        let mut permits = Vec::with_capacity(live_batch.len());
         for req in live_batch { cur_ts += 1; records.push(TxnWalRecord { commit_ts: cur_ts, tenant_id: req.tenant_id, ops: req.ops });
+            req.permit.record_dequeued(); permits.push(req.permit);
             if let Some(cb) = req.on_ordered { elr_cbs.push(cb); }
             if req.durability == Durability::Async { async_w.push((req.resp_tx, cur_ts)); } else { sync_w.push((req.resp_tx, cur_ts)); } }
         let seg = WalSegment { writer_epoch: inner.writer_epoch, wal_seq, min_ts: base_ts + 1, max_ts: cur_ts, commit_unix_ms: last_commit_ms, is_fence_marker: false, records, dropped_tenants: Vec::new(), required_manifest_id: 0 };
         let wref = WalEntryRef { wal_seq, writer_epoch: inner.writer_epoch, max_ts: cur_ts, commit_unix_ms: last_commit_ms, object_path: wal_object_path_for(&*inner.meta_backend, inner.writer_epoch, wal_seq), is_fence_marker: false, content_digest: None };
         if sync_w.is_empty() { let (freeze, mid) = apply_memtable_only(&inner, &seg, cur_ts, false); for cb in elr_cbs { cb(); }
-            if persist_tx.send(PersistJob::Wal { wref, seg: Some(Box::new(seg)), encoded: None, manifest_id: mid, sync_waiters: Vec::new(), ack: None }).await.is_err() {
+            if persist_tx.send(PersistJob::Wal { wref, seg: Some(Box::new(seg)), encoded: None, manifest_id: mid, sync_waiters: Vec::new(), ack: None, permits }).await.is_err() {
                 inner.fenced.store(true, Ordering::Release); inner.durable_notify.notify_waiters();
                 for (tx, _) in async_w { let _ = tx.send(Err(DbError::Internal("wal persister closed".into()))); }
                 continue;
             }
             if freeze { inner.flush_notify.notify_one(); } for (tx, ts) in async_w { let _ = tx.send(Ok(ts)); } continue; }
-        let encoded = match seg.encode() { Ok(b) => b,
+        let started = Instant::now();
+        let encoded = seg.encode();
+        inner.commit_queue.record_encode(started);
+        let encoded = match encoded { Ok(b) => b,
             Err(e) => { wal_seq -= 1; for cb in elr_cbs { cb(); } for (tx, _) in sync_w.into_iter().chain(async_w) { let _ = tx.send(Err(e.clone())); } continue; }
             }; let (freeze, mid) = apply_memtable_only(&inner, &seg, cur_ts, true); for cb in elr_cbs { cb(); }
-        if let Err(mpsc::error::SendError(PersistJob::Wal { sync_waiters, .. })) = persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded), manifest_id: mid, sync_waiters: sync_w, ack: None }).await {
+        last_sync_dispatch = Some(tokio::time::Instant::now());
+        if let Err(mpsc::error::SendError(PersistJob::Wal { sync_waiters, .. })) = persist_tx.send(PersistJob::Wal { wref, seg: None, encoded: Some(encoded), manifest_id: mid, sync_waiters: sync_w, ack: None, permits }).await {
             inner.fenced.store(true, Ordering::Release); inner.durable_notify.notify_waiters();
             for (tx, _) in sync_waiters.into_iter().chain(async_w) { let _ = tx.send(Err(DbError::Internal("wal persister closed".into()))); }
             continue;
@@ -1087,6 +1160,10 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         } }
 #[async_trait] impl StorageEngine for PrimaryStorage { fn visible_lsn(&self) -> Lsn { self.inner.core.visible_lsn.load(Ordering::Acquire) }
     fn durable_lsn(&self) -> Lsn { self.inner.durable_lsn.load(Ordering::Acquire) }
+    fn readable_lsn(&self) -> Option<Lsn> {
+        self.inner.core.cfg.readable_snapshots.then(|| self.inner.readable_lsn.load(Ordering::Acquire))
+    }
+    fn check_readable_snapshot(&self) -> DbResult<()> { self.inner.check_unfenced() }
     fn writer_epoch(&self) -> Epoch { self.inner.writer_epoch } fn is_read_only(&self) -> bool { false }
     fn cluster_meta_epoch(&self) -> u64 { self.inner.core.cluster_meta_epoch.load(Ordering::Acquire) }
     fn cluster_meta_lsn(&self) -> Lsn { self.inner.core.cluster_meta_lsn.load(Ordering::Acquire) }
@@ -1115,11 +1192,14 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         let (l0, imm) = { let g = self.inner.core.state.read(); (g.manifest.l0_ssts.len(), g.immutables.len()) };
         if l0 >= self.inner.core.cfg.l0_stop_trigger || imm >= self.inner.core.cfg.max_imm_memtables * 2 { return Err(DbError::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})"))); }
         if l0 >= self.inner.core.cfg.l0_slowdown_trigger { tokio::time::sleep(Duration::from_millis(5)).await; }
-        let (approx_bytes, (resp_tx, resp_rx)) = (ops.iter().map(WriteOp::approx_bytes).sum::<usize>().max(1), oneshot::channel());
-        self.commit_tx.send(CommitItem::Req(CommitRequest { tenant_id, ops, approx_bytes, durability, on_ordered, resp_tx })).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
+        let approx_bytes = ops.iter().map(WriteOp::approx_bytes).sum::<usize>().max(1);
+        let permit = self.inner.commit_queue.admit(tenant_id, approx_bytes)?;
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.commit_tx.send(CommitItem::Req(CommitRequest { tenant_id, ops, approx_bytes, durability, on_ordered, resp_tx, permit })).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
         let ts = resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))??;
         if durability == Durability::Async {
             self.ensure_external_read_durable(ts).await?;
+            self.inner.readable_lsn.fetch_max(ts, Ordering::Release);
         }
         Ok(ts) }
     async fn commit_stream_elr(&self, tenant_id: TenantId, ops: WriteOpStream, durability: Durability, on_ordered: Option<ElrReleaseFn>) -> DbResult<Lsn> {
@@ -1127,13 +1207,20 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         let (l0, imm) = { let g = self.inner.core.state.read(); (g.manifest.l0_ssts.len(), g.immutables.len()) };
         if l0 >= self.inner.core.cfg.l0_stop_trigger || imm >= self.inner.core.cfg.max_imm_memtables * 2 { return Err(DbError::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})"))); }
         if l0 >= self.inner.core.cfg.l0_slowdown_trigger { tokio::time::sleep(Duration::from_millis(5)).await; }
+        // The spill file stays on disk. Charge one builder chunk while the stream is queued.
+        let chunk_bytes = self.inner.core.cfg.memtable_size_bytes.clamp(256 * 1024, 8 * 1024 * 1024);
+        let permit = self.inner.commit_queue.admit(tenant_id, chunk_bytes)?;
         let (resp_tx, resp_rx) = oneshot::channel();
-        self.commit_tx.send(CommitItem::StreamReq(StreamCommitRequest { tenant_id, ops, durability, on_ordered, resp_tx })).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
+        self.commit_tx.send(CommitItem::StreamReq(StreamCommitRequest { tenant_id, ops, durability, on_ordered, resp_tx, permit })).map_err(|_| DbError::Storage("group commit sequencer closed".into()))?;
         resp_rx.await.map_err(|_| DbError::Storage("group commit waiter dropped".into()))? }
     async fn ensure_external_read_durable(&self, read_ts: Lsn) -> DbResult<()> { self.inner.check_unfenced()?;
         let sync_target = read_ts.min(self.inner.max_sync_elr_lsn.load(Ordering::Acquire));
-        if self.inner.durable_lsn.load(Ordering::Acquire) >= sync_target { Ok(()) } else { self.inner.wait_atomic_ge(&self.inner.durable_lsn, sync_target).await }
-        }
+        if self.inner.durable_lsn.load(Ordering::Acquire) >= sync_target { return Ok(()); }
+        let started = Instant::now();
+        let result = self.inner.wait_atomic_ge(&self.inner.durable_lsn, sync_target).await;
+        self.inner.commit_queue.record_durability_wait(started);
+        result
+    }
     async fn advance_lsn_at_least(&self, min_lsn: Lsn) -> DbResult<Lsn> {
         self.inner.check_writable()?;
         let cur = self.durable_lsn();
@@ -1218,12 +1305,19 @@ async fn run_background_flush_compaction(inner: Arc<PrimaryInner>) {
         let _gcg = self.inner.gc_lock.lock().await;
         let on_m = |u: Manifest| { self.inner.emit_manifest_event(self.inner.install_manifest(u)); };
         let _ = run_gc_with_cb(&self.inner.core.store, &self.inner.manifest_coord, self.inner.core.cfg.gc_grace_period_secs, &on_m).await; Ok(()) }
-    fn metrics_snapshot(&self) -> StorageMetricsSnapshot { self.inner.core.base_metrics(self.durable_lsn(), self.inner.writer_epoch, self.inner.group_commit_batches.load(Ordering::Relaxed), self.inner.group_commit_txns.load(Ordering::Relaxed), 0) }
+    fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
+        let mut metrics = self.inner.core.base_metrics(self.durable_lsn(), self.inner.writer_epoch, self.inner.group_commit_batches.load(Ordering::Relaxed), self.inner.group_commit_txns.load(Ordering::Relaxed), 0);
+        metrics.readable_lsn = self.inner.readable_lsn.load(Ordering::Acquire);
+        metrics.wal_commit = self.inner.commit_queue.snapshot();
+        metrics
+    }
     fn tenant_storage_bytes(&self, tid: TenantId) -> u64 { self.inner.core.tenant_storage_bytes(tid) } }
 pub struct ReplicaStorage { core: LsmCore, meta_backend: Arc<dyn MetadataCommitBackend>, last_wal_seq: AtomicU64, writer_epoch: AtomicU64,
     lsn_notify: Notify, sync_lock: AsyncMutex<()>, pushed_wal_applied: AtomicU64, shutdown_tx: watch::Sender<bool>, }
 impl Drop for ReplicaStorage { fn drop(&mut self) { let _ = self.shutdown_tx.send(true); } }
-impl ReplicaStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self>> { let store = ObjectStoreClient::new(&cfg.object_store)?;
+impl ReplicaStorage { pub async fn open(cfg: StorageConfig) -> DbResult<Arc<Self>> {
+        if cfg.local_append_wal { return Err(DbError::Storage("local append WAL requires a private primary".into())); }
+        let store = ObjectStoreClient::new(&cfg.object_store)?;
         let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?; Self::open_with_backends(cfg, store, meta).await }
     pub async fn open_with_backends(cfg: StorageConfig, store: ObjectStoreClient, meta: Arc<dyn MetadataCommitBackend>) -> DbResult<Arc<Self>> {
         let cache = TieredCache::new(cfg.block_cache_bytes, cfg.local_disk_cache_dir.clone());

@@ -497,7 +497,10 @@ impl SqlEngine {
             let scoped = self.txn_mgr.scoped_storage(tenant.tenant_id);
             let timeout = self.effective_timeout(tenant, &opts, &plan);
             let qos = QueryQos::new(tenant, timeout, self.tenant_mem.counter_for(tenant.tenant_id));
-            let _snap_guard = self.txn_mgr.pin_read_snapshot();
+            let readable = matches!(plan.parsed.statements.first(), Some(Statement::Query(_)))
+                .then(|| self.txn_mgr.pin_readable_snapshot(opts.min_lsn)).flatten();
+            let already_readable = readable.is_some();
+            let _snap_guard = readable.unwrap_or_else(|| self.txn_mgr.pin_read_snapshot());
             let snap_lsn = _snap_guard.read_ts();
             let ctx = ExecCtx {
                 engine: &self.engine, scoped: &scoped, lock_mgr: self.txn_mgr.lock_manager(), catalog: &self.catalog,
@@ -505,11 +508,15 @@ impl SqlEngine {
                 blob_inline_threshold: self.blob_inline_threshold, inverted_index_hint: plan.parsed.inverted_index_hint,
                 view_depth: 0, trigger_depth: 0, qos: &qos, auto_analyze: Some(&self.auto_analyze),
             };
-            if let Some(fp) = &plan.fast && fp.is_instant_readonly() && let Some(mut out) = try_execute_fast_plan(&ctx, None, fp, params).await? {
-                self.engine.ensure_external_read_durable(snap_lsn).await?; out.lsn = snap_lsn; return Ok(out);
-            }
-            let mut out = tokio::time::timeout(timeout, Box::pin(self.run_plan(&ctx, None, &plan, params))).await.map_err(|_| DbError::QueryLimitExceeded("query execution timeout exceeded".into()))??;
-            self.engine.ensure_external_read_durable(snap_lsn).await?; out.lsn = snap_lsn; return Ok(out);
+            let mut out = if let Some(fp) = &plan.fast && fp.is_instant_readonly() && let Some(out) = try_execute_fast_plan(&ctx, None, fp, params).await? {
+                out
+            } else {
+                tokio::time::timeout(timeout, Box::pin(self.run_plan(&ctx, None, &plan, params))).await.map_err(|_| DbError::QueryLimitExceeded("query execution timeout exceeded".into()))??
+            };
+            if already_readable { self.engine.check_readable_snapshot()?; }
+            else { self.engine.ensure_external_read_durable(snap_lsn).await?; }
+            out.lsn = snap_lsn;
+            return Ok(out);
         }
         Box::pin(self.execute_ephemeral_tx_plan(tenant, opts, plan, params, idempotency)).await
     }

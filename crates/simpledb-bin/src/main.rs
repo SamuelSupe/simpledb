@@ -101,6 +101,9 @@ impl HaArgs {
         if let Some(tok) = cli_tok { auth_cfg.admin_token = Some(tok); } let mut diagnostics = file.diagnostics.unwrap_or_default();
         if let Some(ms) = self.slow_query_ms { diagnostics.slow_query_threshold_ms = ms; }
         let ha = self.ha.merge_into(file.ha);
+        if scfg.local_append_wal && (ha.as_ref().is_some_and(|h| h.enabled) || svc != "simpledb-primary") {
+            bail!("local append WAL requires a private primary without HA");
+        }
         let opts = ServerOptions {
             tls: self.tls.to_config()?.or(file.tls), client_tls: cli_ctls.or(file.client_tls), diagnostics,
             ha, audit_sink: self.obs.to_audit_sink()?.or(file.audit_sink), otel: self.obs.to_otel(svc).or(file.otel),
@@ -120,6 +123,8 @@ impl HaArgs {
         #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>,
         #[arg(long, default_value_t = 100)] slow_query_ms: u64, #[command(flatten)] tls: ServerTlsArgs, },
     Pitr { #[arg(long)] source: String, #[arg(long)] target: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long)] to_lsn: Option<u64>, #[arg(long)] to_time: Option<String>, #[command(flatten)] coord: CoordArgs },
+    /// Convert a stopped private append-WAL volume to the legacy per-segment directory.
+    WalExport { #[arg(long)] storage: String },
     CoordBootstrap { #[arg(long)] storage: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long, default_value_t = false)] force: bool, #[command(flatten)] coord: CoordArgs },
     BenchInproc { #[arg(long, default_value = "memory://")] storage: String, #[arg(long, default_value_t = 500)] rows: usize, #[arg(long, default_value_t = 20_000)] iters: usize },
     }
@@ -159,7 +164,12 @@ async fn shutdown_signal() {
 }
 #[tokio::main] async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?)).init();
-    match Cli::parse().command { Command::Primary { listen, common, group_commit_ms, admin_token } => {
+    match Cli::parse().command {
+        Command::WalExport { storage } => {
+            let ObjectStoreConfig::LocalFs { root } = ObjectStoreConfig::from_uri(&storage).map_err(anyhow::Error::msg)? else { bail!("wal-export requires a local file:// volume"); };
+            simpledb_storage::ObjectStoreClient::export_local_wal(std::path::Path::new(&root))?;
+        }
+        Command::Primary { listen, common, group_commit_ms, admin_token } => {
             let (cell_id, scfg, txn_cfg, auth_cfg, opts) = common.resolve(group_commit_ms, admin_token, None, "simpledb-primary")?;
             let desc = format!("{:?}", scfg.object_store);
             let node = start_primary_node_with_options(listen, cell_id, scfg, txn_cfg, auth_cfg, opts).await?;

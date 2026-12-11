@@ -52,7 +52,7 @@ pub(crate) async fn discover_offline_epoch_history(src: &ObjectStoreClient, all_
 pub async fn restore_pitr(source_cfg: &ObjectStoreConfig, target_cfg: &ObjectStoreConfig, target: PitrTarget) -> DbResult<PitrReport> {
     restore_pitr_with_coord(source_cfg, &CoordinatorConfig::ObjectStore, target_cfg, target).await }
 pub async fn restore_pitr_with_coord(source_cfg: &ObjectStoreConfig, source_coord: &CoordinatorConfig, target_cfg: &ObjectStoreConfig, target: PitrTarget) -> DbResult<PitrReport> {
-    let (src, dst) = (ObjectStoreClient::new(source_cfg)?, ObjectStoreClient::new(target_cfg)?);
+    let (src, dst) = (ObjectStoreClient::offline_source(source_cfg)?, ObjectStoreClient::new(target_cfg)?);
     let meta = match source_coord { CoordinatorConfig::Etcd(ec) if ec.mode == EtcdCoordMode::Full => Some(build_metadata_backend(source_coord, src.clone()).await?), _ => None };
     restore_pitr_with_backends(src, meta, dst, target).await }
 pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc<dyn MetadataCommitBackend>>, dst: ObjectStoreClient, target: PitrTarget) -> DbResult<PitrReport> {

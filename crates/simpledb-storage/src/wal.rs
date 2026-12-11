@@ -18,7 +18,7 @@ impl WriteOp {
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct TxnWalRecord { pub commit_ts: Lsn, pub tenant_id: TenantId, pub ops: Vec<WriteOp> }
 #[derive(Deserialize)] struct WalSegmentV1 { writer_epoch: Epoch, wal_seq: u64, min_ts: Lsn, max_ts: Lsn, is_fence_marker: bool, records: Vec<TxnWalRecord> }
 #[derive(Deserialize)] struct WalSegmentV2 { writer_epoch: Epoch, wal_seq: u64, min_ts: Lsn, max_ts: Lsn, commit_unix_ms: u64, is_fence_marker: bool, records: Vec<TxnWalRecord> }
-#[derive(Serialize, Deserialize)] struct WalSegmentV3 { writer_epoch: Epoch, wal_seq: u64, min_ts: Lsn, max_ts: Lsn, commit_unix_ms: u64, is_fence_marker: bool, records: Vec<TxnWalRecord>, dropped_tenants: Vec<(TenantId, Lsn)> }
+#[derive(Serialize, Deserialize)] struct WalSegmentV3<Records = Vec<TxnWalRecord>, Drops = Vec<(TenantId, Lsn)>> { writer_epoch: Epoch, wal_seq: u64, min_ts: Lsn, max_ts: Lsn, commit_unix_ms: u64, is_fence_marker: bool, records: Records, dropped_tenants: Drops }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct WalSegment {
     pub writer_epoch: Epoch, pub wal_seq: u64, pub min_ts: Lsn, pub max_ts: Lsn,
     pub commit_unix_ms: u64, pub is_fence_marker: bool, pub records: Vec<TxnWalRecord>, pub dropped_tenants: Vec<(TenantId, Lsn)>,
@@ -31,7 +31,7 @@ impl WalSegment {
         let (magic, raw) = if self.required_manifest_id > 0 {
             (WAL_MAGIC_V4, bincode::serialize(self).map_err(|e| DbError::Internal(format!("serialize wal v4 segment: {e}")))?)
         } else {
-            let v3 = WalSegmentV3 { writer_epoch: self.writer_epoch, wal_seq: self.wal_seq, min_ts: self.min_ts, max_ts: self.max_ts, commit_unix_ms: self.commit_unix_ms, is_fence_marker: self.is_fence_marker, records: self.records.clone(), dropped_tenants: self.dropped_tenants.clone() };
+            let v3 = WalSegmentV3 { writer_epoch: self.writer_epoch, wal_seq: self.wal_seq, min_ts: self.min_ts, max_ts: self.max_ts, commit_unix_ms: self.commit_unix_ms, is_fence_marker: self.is_fence_marker, records: &self.records, dropped_tenants: &self.dropped_tenants };
             (WAL_MAGIC_V3, bincode::serialize(&v3).map_err(|e| DbError::Internal(format!("serialize wal v3 segment: {e}")))?)
         };
         let comp = lz4_flex::compress_prepend_size(&raw);

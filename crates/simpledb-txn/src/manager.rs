@@ -112,6 +112,13 @@ impl TxnManager { pub fn new(cell_id: impl Into<String>, cfg: TxnConfig, engine:
     pub fn pin_read_snapshot(&self) -> ReadSnapshotGuard<'_> {
         let ts = { let _sg = self.inner.snap_gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(0, ts, false, true); ts };
         ReadSnapshotGuard { mgr: self, read_ts: ts } }
+    pub fn pin_readable_snapshot(&self, min_lsn: Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> {
+        let _sg = self.inner.snap_gate.read();
+        let ts = self.inner.engine.readable_lsn()?;
+        if min_lsn.is_some_and(|min| ts < min) { return None; }
+        self.inner.mod_snap(0, ts, false, true);
+        Some(ReadSnapshotGuard { mgr: self, read_ts: ts })
+    }
     pub fn remove_tenant(&self, tid: TenantId) {
         self.inner.tenant_tx_counts.remove(&tid); self.inner.tenant_rw_tx_counts.remove(&tid);
         self.inner.tenant_write_gates.remove(&tid); self.inner.tenant_rw_snapshots.remove(&tid); }

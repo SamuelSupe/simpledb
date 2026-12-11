@@ -17,6 +17,14 @@ impl ServerMetrics { pub fn new(_role: NodeRole) -> Arc<Self> { Arc::new(Self { 
         let mut out = String::with_capacity(2048); let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
         for (name, val) in [
         ("simpledb_visible_lsn", s.visible_lsn), ("simpledb_durable_lsn", s.durable_lsn), ("simpledb_writer_epoch", s.writer_epoch), ("simpledb_manifest_id", s.manifest_id),
+        ("simpledb_readable_lsn", s.readable_lsn),
+        ("simpledb_wal_pending_transactions", s.wal_commit.pending_transactions), ("simpledb_wal_pending_bytes", s.wal_commit.pending_bytes),
+        ("simpledb_wal_oldest_pending_us", s.wal_commit.oldest_pending_us), ("simpledb_wal_admission_rejected_total", s.wal_commit.rejected_total),
+        ("simpledb_wal_admission_rejected_oldest_age_total", s.wal_commit.rejected_oldest_age_total),
+        ("simpledb_wal_queue_us_total", s.wal_commit.queue_us_total), ("simpledb_wal_encode_us_total", s.wal_commit.encode_us_total),
+        ("simpledb_wal_persist_us_total", s.wal_commit.persist_us_total), ("simpledb_wal_persisted_batches_total", s.wal_commit.persisted_batches_total),
+        ("simpledb_wal_sync_confirmed_total", s.wal_commit.sync_confirmed_total),
+        ("simpledb_wal_durability_waits_total", s.wal_commit.durability_waits_total), ("simpledb_wal_durability_wait_us_total", s.wal_commit.durability_wait_us_total),
         ("simpledb_active_txns", active_txns as u64), ("simpledb_held_locks", locks.held_entry_count() as u64), ("simpledb_deadlocks_total", locks.deadlocks_total()),
         ("simpledb_slow_queries_total", diagnostics.slow_queries_total()), ("simpledb_auth_failures_total", diagnostics.auth_failures_total()),
         ("simpledb_audit_exported_total", diagnostics.audit_exported_total()), ("simpledb_audit_dropped_total", diagnostics.audit_dropped_total()),

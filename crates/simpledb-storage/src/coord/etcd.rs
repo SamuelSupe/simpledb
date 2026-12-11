@@ -328,11 +328,12 @@ pub async fn bootstrap_etcd_from_object_store_impl(store_cfg: &ObjectStoreConfig
         log_ops.push((keys.meta_wal_log(wref.wal_seq), enc_json(wref)?.to_vec()));
         latest_wal_seq = latest_wal_seq.max(wref.wal_seq);
     }
+    let bootstrap_txn = || {
+        let txn = Txn::new();
+        if force { txn } else { txn.when([Compare::create_revision(keys.meta_epoch(), CompareOp::Equal, 0)]) }
+    };
     for chunk in log_ops.chunks(128) {
-        let mut txn = Txn::new().and_then(chunk.iter().map(|(k, v)| TxnOp::put(k.as_str(), v.clone(), None)).collect::<Vec<_>>());
-        if !force {
-            txn = txn.when([Compare::create_revision(keys.meta_epoch(), CompareOp::Equal, 0)]);
-        }
+        let txn = bootstrap_txn().and_then(chunk.iter().map(|(k, v)| TxnOp::put(k.as_str(), v.clone(), None)).collect::<Vec<_>>());
         let resp = cli.txn(txn).await.map_err(|e| map_etcd_err("bootstrap log txn", e))?;
         if !force && !resp.succeeded() {
             return Err(DbError::Storage(format!("etcd coordinator keyspace '{}' was concurrently initialized during bootstrap", keys.base)));
@@ -344,10 +345,7 @@ pub async fn bootstrap_etcd_from_object_store_impl(store_cfg: &ObjectStoreConfig
     let ha_term = latest_m.lease_term.max(LeaseCoordinator::new(store).latest_claimed_term().await?);
     if ha_term > 0 { head_ops.push((keys.ha_term(), ha_term.to_string().into_bytes())); }
     head_ops.push((keys.meta_epoch(), latest_m.writer_epoch.to_string().into_bytes()));
-    let mut final_txn = Txn::new().and_then(head_ops.iter().map(|(k, v)| TxnOp::put(k.as_str(), v.clone(), None)).collect::<Vec<_>>());
-    if !force {
-        final_txn = final_txn.when([Compare::create_revision(keys.meta_epoch(), CompareOp::Equal, 0)]);
-    }
+    let final_txn = bootstrap_txn().and_then(head_ops.iter().map(|(k, v)| TxnOp::put(k.as_str(), v.clone(), None)).collect::<Vec<_>>());
     let final_resp = cli.txn(final_txn).await.map_err(|e| map_etcd_err("bootstrap head txn", e))?;
     if !force && !final_resp.succeeded() {
         return Err(DbError::Storage(format!("etcd coordinator keyspace '{}' was concurrently initialized during bootstrap", keys.base)));
