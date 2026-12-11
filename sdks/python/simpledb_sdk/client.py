@@ -434,6 +434,7 @@ class SimpleDbClient:
         self._tls_client_key = tls_client_key
         self._ssl_ctx: Optional[ssl.SSLContext] = self._build_ssl_context()
         self._last_lsn = 0
+        self.sql_session_id: Optional[str] = None
 
     def _build_ssl_context(self) -> Optional[ssl.SSLContext]:
         if not (self._tls_ca_file or self._tls_client_cert or self.base_url.startswith("https://")):
@@ -467,6 +468,18 @@ class SimpleDbClient:
             tls_client_key=self._tls_client_key,
         )
 
+    def open_sql_session(self) -> None:
+        if self.sql_session_id is None:
+            result = self._request_json("POST", "/v1/sessions", None, {}, allow_retry=False)
+            self.sql_session_id = result["session_id"]
+
+    def close_sql_session(self) -> None:
+        if self.sql_session_id is not None:
+            try:
+                self._request_raw("DELETE", f"/v1/sessions/{self.sql_session_id}", None, None, allow_retry=False)
+            finally:
+                self.sql_session_id = None
+
     def for_tenant(self, tenant: str, api_key: Optional[str] = None) -> "SimpleDbClient":
         return SimpleDbClient(
             self.base_url,
@@ -498,6 +511,8 @@ class SimpleDbClient:
                 "x-db-durability": self.durability.lower(),
                 "x-db-read-preference": self.read_preference,
             }
+            if self.sql_session_id:
+                hdrs["X-DB-Session-ID"] = self.sql_session_id
             if self.api_key:
                 hdrs["Authorization"] = f"Bearer {self.api_key}"
         if extra:

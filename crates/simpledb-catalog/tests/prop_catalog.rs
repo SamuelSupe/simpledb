@@ -35,8 +35,9 @@ proptest! {
             let tx_old = txn_mgr.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, true).unwrap();
             let mut tx_ddl = txn_mgr.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false).unwrap();
             let schema = TableSchema {
+                default_collation: Default::default(),
                 table_id: 0, db_id: 0, name: "snap_tbl".into(),
-                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, auto_increment: true, generated: None, collation: simpledb_common::Collation::Utf8mb4Bin }],
+                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: true, generated: None, collation: simpledb_common::Collation::Utf8mb4Bin }],
                 primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
                 foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
                 next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 1024,
@@ -133,8 +134,9 @@ proptest! {
 
             // 3. as_of ignores uncommitted tx.write_buffer, rename_table updates self & child FKs, negative stats_cache invalidates!
             let mk_schema = |name: &str, fks: Vec<ForeignKeyDef>| TableSchema {
+                default_collation: Default::default(),
                 table_id: 0, db_id: 0, name: name.into(),
-                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, auto_increment: false, generated: None, collation: simpledb_common::Collation::Utf8mb4Bin }],
+                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: simpledb_common::Collation::Utf8mb4Bin }],
                 primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
                 foreign_keys: fks, check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
                 next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 1024,

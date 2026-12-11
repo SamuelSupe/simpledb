@@ -307,6 +307,12 @@ CREATE TABLE employees (
 - 支持 `CHECK` 约束与外键 `RESTRICT` / `NO ACTION` / `CASCADE` / `SET NULL` 递归级联。
 - 支持 `utf8mb4_bin`、`utf8mb4_general_ci`、`utf8mb4_unicode_ci` 与查询内显式 `COLLATE`。
 
+新建表的文本和枚举列默认使用 MySQL 5.7 的 `utf8mb4_general_ci` 权重进行比较、唯一性检查和排序。标识符需要区分大小写时可显式声明 `COLLATE utf8mb4_bin`。已有表沿用元数据中保存的排序规则。中文列表可用 `ORDER BY CONVERT(fileName USING gbk), id`，其中 `id` 用来固定同权重文件名的分页顺序。MySQL 的 TINY、MEDIUM 和 LONG 文本及二进制大对象声明分别映射到 SimpleDB 的 TEXT 和 BLOB 存储类型。
+
+`ENUM('refused','completed')` 读回成员文本，按声明顺序排序，严格模式拒绝未声明的成员。`DECIMAL(p,s)` 支持最多 38 位有效数字；通过 HTTP 传金额时可使用字符串或带类型的十进制参数保留精度。无符号整数支持各自的完整范围，`BIGINT UNSIGNED` 最大为 `18446744073709551615`。
+
+`ON UPDATE CURRENT_TIMESTAMP(6)` 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。`UTC_TIMESTAMP(6)` 提供微秒精度。`ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` 同时调整旧行的列位置。批量插入时，`last_insert_id` 返回首个自动生成的 ID。
+
 ### 5.2 半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验
 
 ```sql
@@ -387,6 +393,10 @@ ROLLBACK TO SAVEPOINT sp1;
 RELEASE SAVEPOINT sp1;
 -- 最后调用 /v1/tx/commit 提交
 ```
+
+在交互式事务中执行普通表或索引 DDL 时，引擎先提交已有写入，再执行 DDL。即使 DDL 在执行时报错，先前的事务令牌也已结束。后续写入可重新开启事务。`/v1/tx/batch` 仍按接口约定原子执行整批语句。
+
+跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头。`GET_LOCK('publish',0)` 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 `RELEASE_LOCK('publish')`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
 
 ### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法（v1.3）
 
@@ -696,6 +706,8 @@ with db.transaction() as tx:
 
 - **PEP 249 DB-API 2.0**：见 [`sdks/python/simpledb_sdk/dbapi.py`](../sdks/python/simpledb_sdk/dbapi.py)
 - **SQLAlchemy Dialect**：见 [`sdks/python/simpledb_sdk/sqlalchemy_dialect.py`](../sdks/python/simpledb_sdk/sqlalchemy_dialect.py)
+
+安装 Python SDK 和 SQLAlchemy 2.x 后，可直接使用 `create_engine("simpledb+http://127.0.0.1:8000/default", pool_pre_ping=True)`。每个物理连接拥有独立 SQL 会话，归还连接池前应显式释放命名锁。
 
 ### 8.4 Go SDK（`sdks/go`）
 

@@ -251,11 +251,11 @@ async fn test_v19_sql_indexes_correlated_limit_recursion_lazy_windows_and_alter(
     assert_eq!(q("SELECT SUBSTRING('abcdef', -2), SUBSTRING('abcdef', 0), SUBSTRING('abcdef', -20)").await.unwrap().rows, vec![vec![Datum::String("ef".into()), Datum::String("".into()), Datum::String("".into())]]);
     assert_eq!(q(r#"SELECT JSON_SET('{"a":1}', NULL, 2), JSON_REMOVE('{"a":1}', NULL), JSON_EXTRACT('{"a":1}', '$.a', NULL), JSON_LENGTH('{"a":1}', NULL), JSON_KEYS('{"a":1}', NULL), JSON_CONTAINS_PATH('{"a":1}', 'one', NULL)"#).await.unwrap().rows, vec![vec![Datum::Null; 6]]);
 
-    // 14. ALTER TABLE FIRST/AFTER rejected & MODIFY VARCHAR CI -> INT resets collation to binary
+    // 14. ALTER TABLE FIRST/AFTER reorder columns & MODIFY VARCHAR CI -> INT resets collation to binary
     q("CREATE TABLE alt_p (id INT PRIMARY KEY, s VARCHAR(16) COLLATE utf8mb4_unicode_ci)").await.unwrap();
-    assert!(matches!(q("ALTER TABLE alt_p ADD COLUMN b INT FIRST").await, Err(DbError::Unsupported(_))));
-    assert!(matches!(q("ALTER TABLE alt_p MODIFY COLUMN s VARCHAR(16) AFTER id").await, Err(DbError::Unsupported(_))));
-    q("INSERT INTO alt_p VALUES (1, '10')").await.unwrap();
+    q("ALTER TABLE alt_p ADD COLUMN b INT FIRST").await.unwrap();
+    q("ALTER TABLE alt_p MODIFY COLUMN s VARCHAR(16) AFTER id").await.unwrap();
+    q("INSERT INTO alt_p (id,s) VALUES (1, '10')").await.unwrap();
     q("ALTER TABLE alt_p MODIFY COLUMN s INT").await.unwrap();
     // After MODIFY to INT, s must NOT retain CI collation
     assert_eq!(q("SELECT CONCAT(s, 'a') = '10A' FROM alt_p").await.unwrap().rows[0][0], Datum::Bool(false));
@@ -290,7 +290,7 @@ async fn test_v19_triggers_unique_inv_mv_intx_ddl_isolation_and_drop_cleanup() {
     q("UPDATE bl_t SET flag = 1 WHERE doc->>'$.tag' = 'keep'").await.unwrap();
     assert_eq!(q("SELECT flag FROM bl_t WHERE id = 1").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
 
-    // 4. In-transaction CREATE INDEX / ALTER TABLE under RepeatableRead & StrictSnapshot detects concurrent post-snapshot writes!
+    // 4. In-transaction CREATE INDEX / ALTER TABLE under RepeatableRead & StrictSnapshot includes concurrent post-snapshot writes after implicit commit.
     q("CREATE TABLE iso_t (id INT PRIMARY KEY, v INT, note VARCHAR(16))").await.unwrap();
     q("INSERT INTO iso_t VALUES (1, 10, 'init')").await.unwrap();
     for iso in [IsolationLevel::RepeatableRead, IsolationLevel::StrictSnapshot] {
@@ -299,11 +299,10 @@ async fn test_v19_triggers_unique_inv_mv_intx_ddl_isolation_and_drop_cleanup() {
         assert_eq!(sql.execute(&tc, tx_opts.clone(), "SELECT id, v FROM iso_t WHERE id = 1", &[]).await.unwrap().rows.len(), 1);
         // Concurrent autocommit write after T1 began
         q("UPDATE iso_t SET v = v + 1 WHERE id = 1").await.unwrap();
-        let ci_err = sql.execute(&tc, tx_opts.clone(), "CREATE INDEX idx_iso_v ON iso_t (v)", &[]).await;
-        assert!(matches!(ci_err, Err(DbError::WriteConflict(_))), "expected WriteConflict on in-tx CREATE INDEX under {iso:?}, got {ci_err:?}");
-        let alt_err = sql.execute(&tc, tx_opts, "ALTER TABLE iso_t ADD COLUMN extra INT DEFAULT 0", &[]).await;
-        assert!(matches!(alt_err, Err(DbError::WriteConflict(_))), "expected WriteConflict on in-tx ALTER TABLE under {iso:?}, got {alt_err:?}");
-        txn_mgr.rollback(tc.tenant_id, tok.tx_id).await.unwrap();
+        let name = format!("idx_{iso:?}");
+        sql.execute(&tc, tx_opts, &format!("CREATE INDEX {name} ON iso_t (v)"), &[]).await.unwrap();
+        assert!(txn_mgr.get_tx(tc.tenant_id,tok.tx_id).await.is_err());
+        assert_eq!(q("SELECT v FROM iso_t WHERE v=(SELECT MAX(v) FROM iso_t)").await.unwrap().rows.len(),1);
     }
 
     // 5. DROP INDEX / DROP TABLE removes jpath/ and seq/ keys from storage

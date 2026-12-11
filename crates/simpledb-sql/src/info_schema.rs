@@ -17,13 +17,13 @@ pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> E
 
 pub fn match_show_like(val: &str, pat: Option<&str>) -> bool { pat.is_none_or(|p| sql_like_match(val, p, true)) }
 
-pub fn col_key_and_extra(t: &TableSchema, c: &simpledb_catalog::ColumnDef) -> (&'static str, &'static str) {
+pub fn col_key_and_extra(t: &TableSchema, c: &simpledb_catalog::ColumnDef) -> (&'static str, String) {
     let key = if !t.has_implicit_rowid && t.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&c.name)) { "PRI" }
         else if t.indexes.iter().any(|i| i.state == IndexState::Ready && i.is_unique && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&c.name)) { "UNI" }
         else if t.indexes.iter().any(|i| i.state == IndexState::Ready && i.columns.first().is_some_and(|fc| fc.eq_ignore_ascii_case(&c.name))) { "MUL" }
         else { "" };
     let extra = if c.auto_increment { "auto_increment" } else if let Some(g) = &c.generated { if g.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" } } else { "" };
-    (key, extra)
+    (key, c.on_update_precision.map_or_else(|| extra.to_owned(), |p| format!("on update CURRENT_TIMESTAMP({p})")))
 }
 
 async fn load_live_stats(ctx: &ExecCtx<'_>, db_id: u32, tbl_id: u32) -> Option<std::sync::Arc<TableStats>> {
@@ -77,13 +77,13 @@ pub async fn load_information_schema_table(
     let (col_defs, rows): (Vec<(&str, DataType)>, Vec<Row>) = match table_name.to_ascii_lowercase().as_str() {
         "schemata" => (
             vec![vc("CATALOG_NAME", 64), vc("SCHEMA_NAME", 64), vc("DEFAULT_CHARACTER_SET_NAME", 32), vc("DEFAULT_COLLATION_NAME", 64)],
-            vis_dbs.iter().map(|d| vec![dstr("def"), dstr(d), dstr("utf8mb4"), dstr("utf8mb4_bin")]).collect(),
+            vis_dbs.iter().map(|d| vec![dstr("def"), dstr(d), dstr("utf8mb4"), dstr("utf8mb4_general_ci")]).collect(),
         ),
         "tables" => {
             let mut rows = Vec::new();
             for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
                 let row_est = load_live_stats(ctx, t.db_id, t.table_id).await.map_or(0i64, |s| s.row_count as i64);
-                rows.push(vec![dstr("def"), dstr(&d), dstr(t.name), dstr("BASE TABLE"), dstr("SimpleDB-LSM"), Datum::Int64(row_est), Datum::Int64(row_est.saturating_mul(128)), dstr("utf8mb4_bin")]);
+                rows.push(vec![dstr("def"), dstr(&d), dstr(t.name), dstr("BASE TABLE"), dstr("SimpleDB-LSM"), Datum::Int64(row_est), Datum::Int64(row_est.saturating_mul(128)), dstr(t.default_collation.sql_name())]);
             }
             for d in &vis_dbs {
                 for v in ctx.catalog.list_views_at(tid, d, tx, as_of).await? {
@@ -100,7 +100,7 @@ pub async fn load_information_schema_table(
                 for (ord, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let (key, extra) = col_key_and_extra(&t, c);
                     let dt_full = c.data_type.to_string();
-                    let dt_base = dt_full.split('(').next().unwrap_or(&dt_full).to_ascii_lowercase();
+                    let dt_base = dt_full.split(['(', ' ']).next().unwrap_or(&dt_full).to_ascii_lowercase();
                     rows.push(vec![
                         dstr("def"), dstr(&d), dstr(&t.name), dstr(&c.name), Datum::Int64((ord + 1) as i64),
                         c.default_expr_sql.clone().map(Datum::String).unwrap_or(Datum::Null), dstr(if c.nullable { "YES" } else { "NO" }),
@@ -208,7 +208,7 @@ pub async fn execute_show_table_status(ctx: &ExecCtx<'_>, tx: Option<&Transactio
     for t in ctx.catalog.list_tables_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_lsn(tx)).await? {
         if !ctx.tenant.can_see_table(db, &t.name) || !match_show_like(&t.name, like) { continue; }
         let rc = load_live_stats(ctx, t.db_id, t.table_id).await.map_or(0i64, |s| s.row_count as i64);
-        rows.push(vec![dstr(t.name), dstr("SimpleDB-LSM"), Datum::Int64(rc), Datum::Int64(rc.saturating_mul(128)), dstr("utf8mb4_bin")]);
+        rows.push(vec![dstr(t.name), dstr("SimpleDB-LSM"), Datum::Int64(rc), Datum::Int64(rc.saturating_mul(128)), dstr(t.default_collation.sql_name())]);
     }
     Ok(simple_out(vec![("Name","VARCHAR"),("Engine","VARCHAR"),("Rows","BIGINT"),("Data_length","BIGINT"),("Collation","VARCHAR")], rows, lsn))
 }
@@ -233,8 +233,8 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
     kv_show_out([
         ("version", "8.0.36-SimpleDB-1.8.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
         ("character_set_server", "utf8mb4".into()), ("character_set_client", "utf8mb4".into()), ("character_set_connection", "utf8mb4".into()), ("character_set_results", "utf8mb4".into()),
-        ("collation_server", "utf8mb4_bin".into()), ("collation_connection", "utf8mb4_bin".into()), ("transaction_isolation", "REPEATABLE-READ".into()), ("autocommit", "ON".into()),
-        ("sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into()), ("max_execution_time", ctx.tenant.quota.max_query_timeout_ms.to_string()),
+        ("collation_server", Collation::MysqlGeneralCi.sql_name().into()), ("collation_connection", Collation::MysqlGeneralCi.sql_name().into()), ("transaction_isolation", "REPEATABLE-READ".into()), ("autocommit", "ON".into()),
+        ("sql_mode", crate::session::sql_mode()), ("max_execution_time", ctx.tenant.quota.max_query_timeout_ms.to_string()),
         ("max_query_memory_bytes", ctx.tenant.quota.max_query_memory_bytes.to_string()), ("max_tenant_memory_bytes", ctx.tenant.quota.max_tenant_memory_bytes.to_string()),
         ("max_scan_rows", ctx.tenant.quota.max_scan_rows.to_string()), ("lower_case_table_names", "1".into()), ("time_zone", "UTC".into()),
     ], like, lsn)

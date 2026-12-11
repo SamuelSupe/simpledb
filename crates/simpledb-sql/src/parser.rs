@@ -236,6 +236,14 @@ impl Dialect for SimpleDbDialect {
     fn supports_bitwise_shift_operators(&self) -> bool { self.0.supports_bitwise_shift_operators() }
     fn supports_singular_value_keyword(&self) -> bool { self.0.supports_singular_value_keyword() }
     fn supports_multiline_comment_hints(&self) -> bool { self.0.supports_multiline_comment_hints() }
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if parser.parse_keyword(Keyword::BINARY) {
+            return Some(parser.parse_subexpr(self.prec_value(sqlparser::dialect::Precedence::MulDivModOp)).map(|e| Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast, expr: Box::new(e), data_type: sqlparser::ast::DataType::Binary(None), format: None,
+            }));
+        }
+        self.0.parse_prefix(parser)
+    }
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> { self.0.parse_infix(parser, expr, precedence) }
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { self.0.parse_statement(parser) }
     fn require_interval_qualifier(&self) -> bool { self.0.require_interval_qualifier() }

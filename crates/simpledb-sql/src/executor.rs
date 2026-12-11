@@ -36,7 +36,7 @@ use crate::unnest::{
     datum_to_jsonb_value, eval_arithmetic, eval_binary_datum, eval_expr, eval_predicate,
     expr_collation, expr_collation_info, expr_contains_agg, expr_has_subquery, expr_visit_no_subquery_mut,
     fn_arg_exprs, get_compiled_json_path, get_compiled_json_schema, get_compiled_json_schema_str,
-    has_explicit_collate, ident_name, is_agg_fn_name, make_in_set_expr, normalize_datum_for_collation,
+    has_explicit_collate, ident_name, is_deterministic_expr, is_agg_fn_name, make_in_set_expr, normalize_datum_for_collation,
     object_name_last, parse_in_set_call, sql_type_to_data_type, try_resolve_col, validate_datum_against_schema, wrap_column_collation, wrap_explicit_collation, };
 use crate::parser::{ExtendedCommand, parse_mysql_sql}; use crate::planner::{ AccessPath, InvertedPred, RangeBound, choose_access_path, choose_access_path_for,
     collect_and_conjuncts as collect_top_and_conjuncts, collect_referenced_col_ids, explicit_collation_conflicts, path_covered, to_inverted_val, unique_btree_null_complete, };
@@ -119,15 +119,8 @@ impl FastDmlCached for CachedFastInsert { fn epoch(&self) -> u64 { self.epoch } 
     PkPointUpdate { table: String, pk_col: String, pk_val: FastVal, assigns: Vec<(String, FastAssignOp)>, cache: FastPlanCache<CachedFastUpdate> },
     PkPointDelete { table: String, pk_col: String, pk_val: FastVal, cache: FastPlanCache<CachedFastDelete> },
     PkPointInsert { table: String, cols: Vec<String>, rows: Vec<Vec<FastVal>>, cache: FastPlanCache<CachedFastInsert> }, }
-fn is_deterministic_fast_expr(e: &Expr) -> bool { visit_expressions(e, |sub| {
-        if let Expr::Function(f) = sub {
-            let up = object_name_last(&f.name).to_ascii_uppercase();
-            if matches!(up.as_str(), "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "CURDATE" | "CURRENT_DATE" | "SYSDATE" | "UUID" | "RAND" | "RANDOM" | "DATABASE" | "SCHEMA" | "CONNECTION_ID" | "USER")
-                || (up == "UNIX_TIMESTAMP" && fn_arg_exprs(&f.args).is_empty())
-            { return ControlFlow::Break(()); }
-        } ControlFlow::Continue(()) }).is_continue() }
 fn parse_fast_val(e: &Expr, cur: &mut usize) -> Option<FastVal> {
-    if has_explicit_collate(e) || !is_deterministic_fast_expr(e) { return None; }
+    if has_explicit_collate(e) || !is_deterministic_expr(e) { return None; }
     if let Expr::Value(vw) = e && let Value::Placeholder(p) = &vw.value {
         let i = if p == "?" { let i = *cur; *cur += 1; i }
             else { p.strip_prefix('$').and_then(|s| s.parse::<usize>().ok()).and_then(|n| n.checked_sub(1))? };
@@ -264,12 +257,48 @@ can_cache: bool, ep: u64, compile: impl Fn(Arc<TableSchema>, u64) -> DbResult<Op
     let schema = ctx.catalog.get_table_for_dml(ctx.tenant.tenant_id, ctx.database, table, tx, ctx.lock_mgr).await?.ok_or_else(|| DbError::TableNotFound(table.into()))?;
     let Some(entry) = compile(schema, ep)? else { return Ok(None); };
     if can_cache && ctx.engine.tenant_catalog_meta(ctx.tenant.tenant_id).0 == ep { cache.insert(key, entry.clone()); } Ok(Some(entry)) }
-async fn assign_auto_inc_col(ctx: &ExecCtx<'_>, table_id: u32, col: &ColumnDef, slot: &mut Datum, last_id: &mut Option<u64>) -> DbResult<()> {
-    if slot.is_null() { let nid = ctx.catalog.next_auto_increment(ctx.tenant.tenant_id, table_id, None).await?;
-        *slot = Datum::Int64(i64::try_from(nid).map_err(|_| DbError::DataOutOfRange(format!("AUTO_INCREMENT value {nid} overflows BIGINT")))?).cast_to(&col.data_type)?;
-        *last_id = Some(nid); } else if let Some(ev) = slot.as_i64() && ev > 0 {
-        let _ = ctx.catalog.next_auto_increment(ctx.tenant.tenant_id, table_id, Some(ev as u64)).await?; *last_id = Some(ev as u64); }
-    Ok(()) }
+#[derive(Default)]
+struct InsertIds {
+    first_generated: Option<u64>,
+    last_explicit: Option<u64>,
+}
+
+impl InsertIds {
+    fn absorb(&mut self, row: Self) {
+        self.first_generated = self.first_generated.or(row.first_generated);
+        self.last_explicit = row.last_explicit.or(self.last_explicit);
+    }
+
+    fn reported(self) -> Option<u64> {
+        self.first_generated.or(self.last_explicit)
+    }
+}
+
+async fn assign_auto_inc_col(
+    ctx: &ExecCtx<'_>,
+    table_id: u32,
+    col: &ColumnDef,
+    slot: &mut Datum,
+    ids: &mut InsertIds,
+) -> DbResult<()> {
+    if slot.is_null() {
+        let next = ctx
+            .catalog
+            .next_auto_increment(ctx.tenant.tenant_id, table_id, None)
+            .await?;
+        *slot = Datum::UInt64(next).cast_to(&col.data_type)?;
+        ids.first_generated.get_or_insert(next);
+    } else if let Some(explicit) = slot.as_decimal().and_then(|d| d.to_u64())
+        && explicit > 0
+    {
+        ctx.catalog
+            .next_auto_increment(ctx.tenant.tenant_id, table_id, Some(explicit))
+            .await?;
+        ids.last_explicit = Some(explicit);
+    }
+    Ok(())
+}
+
 pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, plan: &FastPlan, params: &[Datum]) -> DbResult<Option<ExecutionOutput>> {
     if !matches!(plan, FastPlan::JsonSchemaValid { .. }) && ctx.database.eq_ignore_ascii_case("information_schema") { return Ok(None); }
     let (ep, tcat_lsn) = ctx.engine.tenant_catalog_meta(ctx.tenant.tenant_id);
@@ -388,7 +417,8 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             FastAssignOp::Set(v) => v.resolve(params)?,
             FastAssignOp::AddSub { op, rhs } => { let rv = rhs.resolve(params)?; if old_row[ci].is_null() || rv.is_null() { Datum::Null } else { eval_arithmetic(&old_row[ci], op, &rv)? } }
             FastAssignOp::JsonSet { path, rhs } => if old_row[ci].is_null() { Datum::Null } else { Datum::Jsonb(datum_to_jsonb(&old_row[ci])?.json_set(path, &datum_to_jsonb_value(&rhs.resolve(params)?))?) },
-            }; new_row[ci] = val.cast_to(&resolved.schema.columns[ci].data_type)?; }
+            }; new_row[ci] = cast_column(&val, &resolved.schema.columns[ci])?; }
+            refresh_timestamps(ctx, &resolved.schema, &old_row, &mut new_row, |i| resolved.col_idxs.contains(&i));
             populate_generated_columns(&resolved.schema, &mut new_row)?; check_not_null(&resolved.schema, &new_row)?;
             let sp = tx.savepoint();
             match write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &new_row, Some((&old_row, &old_cells)), Some(&epk)).await {
@@ -420,26 +450,27 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let mut ts = Vec::with_capacity(cols.len()); for cn in cols {
             let ci = schema.column_index(cn).ok_or_else(|| DbError::ColumnNotFound(cn.clone()))?;
             if schema.columns[ci].generated.is_some() { return Ok(None); } ts.push(ci); } ts };
-            let (mut template_row, mut provided, empty_scope, mut auto_inc_cols) = (vec![Datum::Null; schema.columns.len()], vec![false; schema.columns.len()], RowScope::default(), Vec::new());
+            let (mut template_row, mut provided, mut auto_inc_cols) = (vec![Datum::Null; schema.columns.len()], vec![false; schema.columns.len()], Vec::new());
             for &ci in &targets { provided[ci] = true; } for (i, col) in schema.columns.iter().enumerate() {
             if col.generated.is_none() && col.auto_increment { auto_inc_cols.push(i); }
-            else if col.generated.is_none() && !provided[i] && let Some(ds) = &col.default_expr_sql { let pe = parse_single_expr(ds)?;
-            if !is_deterministic_fast_expr(&pe) { return Ok(None); }
-            template_row[i] = eval_expr(&pe, &[], &empty_scope)?.cast_to(&col.data_type)?; } }
+            else if col.generated.is_none() && !provided[i] {
+                if let Some(ds) = &col.default_expr_sql && !is_deterministic_expr(&*parse_single_expr(ds)?) { return Ok(None); }
+                template_row[i] = default_column_value(col)?;
+            } }
             let (pk_indices, has_generated) = (schema.pk_col_indices(), schema.has_generated_columns());
             Ok(Some(Arc::new(CachedFastInsert { epoch: cep, schema, targets, template_row, auto_inc_cols, pk_indices, has_generated })))
             }).await? else { return Ok(None); }; let sp = tx.savepoint(); let ins_res: DbResult<(u64, Option<u64>)> = async {
-            let mut last_id = None; for in_vals in rows {
+            let mut ids = InsertIds::default(); for in_vals in rows {
             if in_vals.len() != resolved.targets.len() { return Err(DbError::SemanticError(format!("column count ({}) != value count ({})", resolved.targets.len(), in_vals.len()))); }
             let mut row = resolved.template_row.clone();
-            for (&ci, fv) in resolved.targets.iter().zip(in_vals) { row[ci] = fv.resolve(params)?.cast_to(&resolved.schema.columns[ci].data_type)?; }
-            for &ai in &resolved.auto_inc_cols { assign_auto_inc_col(ctx, resolved.schema.table_id, &resolved.schema.columns[ai], &mut row[ai], &mut last_id).await?; }
+            for (&ci, fv) in resolved.targets.iter().zip(in_vals) { row[ci] = cast_column(&fv.resolve(params)?, &resolved.schema.columns[ci])?; }
+            for &ai in &resolved.auto_inc_cols { assign_auto_inc_col(ctx, resolved.schema.table_id, &resolved.schema.columns[ai], &mut row[ai], &mut ids).await?; }
             if resolved.has_generated { populate_generated_columns(&resolved.schema, &mut row)?; }
             let pk_has_null = resolved.pk_indices.iter().any(|&i| row[i].is_null());
             let epk = encode_table_pk_suffix(&resolved.schema, &row);
             if !pk_has_null && tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, resolved.schema.table_id, &epk), LockMode::Exclusive).await?.is_some() {
             return Err(DbError::DuplicateKey("PRIMARY".into())); } check_not_null(&resolved.schema, &row)?;
-            write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &row, None, Some(&epk)).await?; } Ok((rows.len() as u64, last_id))
+            write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &row, None, Some(&epk)).await?; } Ok((rows.len() as u64, ids.reported()))
             }.await;
             match ins_res { Ok((aff, lid)) => { ctx.notify_table_write(&resolved.schema, aff); Ok(Some(ExecutionOutput::affected(aff, lid, tx.read_ts))) } Err(e) => { tx.rollback_to(sp); Err(e) } }
             } } }
@@ -592,7 +623,7 @@ pub fn execute_statement<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transactio
             Statement::ShowStatus { filter, .. } => Ok(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
             Statement::ShowCollation { filter } => {
                 let like = extract_show_like_pattern(&filter);
-                let rows = [("utf8mb4_bin", "utf8mb4", "Yes"), ("utf8mb4_general_ci", "utf8mb4", ""), ("utf8mb4_unicode_ci", "utf8mb4", "")]
+                let rows = [("utf8mb4_bin", "utf8mb4", ""), ("utf8mb4_general_ci", "utf8mb4", "Yes"), ("utf8mb4_unicode_ci", "utf8mb4", "")]
                     .into_iter().filter(|(n, _, _)| match_show_like(n, like.as_deref()))
                     .map(|(n, cs, d)| vec![Datum::String(n.into()), Datum::String(cs.into()), Datum::String(d.into())]).collect();
                 Ok(simple_rows_out(vec![("Collation","VARCHAR"),("Charset","VARCHAR"),("Default","VARCHAR")], rows, ro_lsn))
@@ -613,6 +644,11 @@ pub fn execute_statement<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transactio
                 let tx = tx.ok_or(DbError::ReadOnly)?; let dbn = object_name_last(&db_name);
                 ctx.tenant.check_privilege(&dbn, None, Privilege::Ddl)?;
                 ctx.catalog.create_database(ctx.tenant.tenant_id, &dbn, if_not_exists, tx, ctx.lock_mgr).await?; Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
+            Statement::Set(sqlparser::ast::Set::SingleAssignment { variable, values, .. }) if object_name_last(&variable).eq_ignore_ascii_case("sql_mode") && values.len() == 1 => {
+                let v = eval_expr(&values[0], &[], &RowScope::default())?;
+                crate::session::set_mode(v.as_str().ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?)?;
+                Ok(ExecutionOutput::empty_ok(ro_lsn))
             }
             Statement::CreateTable(ct) => execute_create_table(ctx, tx.ok_or(DbError::ReadOnly)?, ct).await, Statement::CreateView(cv) => {
             let tx = tx.ok_or(DbError::ReadOnly)?; let (eff_db, vname) = resolve_db_and_table(ctx.database, &cv.name)?;
@@ -711,18 +747,26 @@ async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: Creat
     local_ctx.database = &eff_db;
     let ctx = &local_ctx;
     let (mut columns, mut pk_cols, mut indexes, mut foreign_keys, mut check_constraints, mut next_col_id, mut next_index_id) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 1u16, 1u32);
-    let opts_str = format!("{:?}", ct.table_options).to_ascii_lowercase();
     ctx.tenant.check_privilege(ctx.database, Some(&table_name), Privilege::Ddl)?;
-    let tbl_col = if opts_str.contains("unicode_ci") { Collation::Utf8mb4UnicodeCi } else if opts_str.contains("_ci") { Collation::Utf8mb4GeneralCi } else { Collation::Utf8mb4Bin };
+    let tbl_col = match &ct.table_options {
+        sqlparser::ast::CreateTableOptions::Plain(options) => options.iter().rev().find_map(|opt| match opt {
+            sqlparser::ast::SqlOption::KeyValue { key, value } if matches!(object_name_last(key).as_str(), "COLLATE" | "DEFAULT COLLATE") =>
+                Some(Collation::from_name(&value.to_string())),
+            _ => None,
+        }),
+        _ => None,
+    }.unwrap_or(Collation::MysqlGeneralCi);
     let mut seen_cols: HashSet<String> = HashSet::with_capacity(ct.columns.len());
     let mut pending_col_fks = Vec::new(); for col in ct.columns {
         let (cname, data_type) = (ident_name(&col.name), sql_type_to_data_type(&col.data_type)?);
         if !seen_cols.insert(cname.to_ascii_lowercase()) {
             return Err(DbError::SemanticError(format!("duplicate column '{cname}'")));
         }
-        let (mut nullable, mut def_sql, mut auto_inc, mut is_pk, mut is_uk, mut generated, mut collation) = (true, None, false, false, false, None, if matches!(data_type, DataType::Varchar(_) | DataType::Text) { tbl_col } else { Collation::Utf8mb4Bin });
+        let (mut nullable, mut def_sql, mut auto_inc, mut is_pk, mut is_uk, mut generated, mut collation) = (true, None, false, false, false, None, if matches!(data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) { tbl_col } else { Collation::Utf8mb4Bin });
+        let mut on_update_precision = None;
         for opt in col.options { match opt.option { ColumnOption::Null => nullable = true, ColumnOption::NotNull => nullable = false,
             ColumnOption::Default(e) => def_sql = Some(e.to_string()), ColumnOption::PrimaryKey(_) => { is_pk = true; nullable = false; }
+            ColumnOption::OnUpdate(e) => on_update_precision = Some(timestamp_update_precision(&data_type, &e)?),
             ColumnOption::Unique(_) => is_uk = true,
             ColumnOption::Check(chk) => check_constraints.push(CheckConstraintDef { name: opt.name.map(|n| ident_name(&n)).unwrap_or_else(|| format!("chk_{cname}_{}", check_constraints.len() + 1)), expr_sql: chk.expr.to_string() }),
             ColumnOption::ForeignKey(fk) => pending_col_fks.push((opt.name.map(|n| ident_name(&n)), cname.clone(), fk)),
@@ -732,7 +776,7 @@ async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: Creat
             other if other.to_string().to_ascii_uppercase().contains("AUTO_INCREMENT") => auto_inc = true, _ => {} } }
         if is_pk { pk_cols.push(cname.clone()); }
         if is_uk && !is_pk { indexes.push(IndexDef { index_id: next_index_id, name: format!("uk_{cname}"), columns: vec![cname.clone()], is_unique: true, kind: IndexKind::BTree, state: IndexState::Ready }); next_index_id += 1; }
-        columns.push(ColumnDef { col_id: next_col_id, name: cname, data_type, nullable, default_expr_sql: def_sql, auto_increment: auto_inc, generated, collation });
+        columns.push(ColumnDef { col_id: next_col_id, name: cname, data_type, nullable, default_expr_sql: def_sql, on_update_precision, auto_increment: auto_inc, generated, collation });
         next_col_id += 1; }
     generated_col_eval_order(&columns)?;
     let mut pending_tbl_fks = Vec::new(); for constraint in ct.constraints { match constraint {
@@ -802,8 +846,10 @@ async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: Creat
             for rc in &ref_columns { if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(rc)) { return Err(DbError::ColumnNotFound(rc.clone())); } }
         }
         foreign_keys.push(ForeignKeyDef { name: fk.name.map(|n| ident_name(&n)).unwrap_or_else(|| format!("fk_{table_name}_{}", cols.join("_"))), columns: cols, ref_table, ref_columns, on_delete: map_ref_action(fk.on_delete), on_update: map_ref_action(fk.on_update) });
-        } let has_implicit_rowid = pk_cols.is_empty(); if has_implicit_rowid {
-        columns.push(ColumnDef { col_id: next_col_id, name: "_rowid".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, auto_increment: true, generated: None, collation: Collation::Utf8mb4Bin });
+        }
+    for column in &columns { validate_enum_definition(column)?; }
+    let has_implicit_rowid = pk_cols.is_empty(); if has_implicit_rowid {
+        columns.push(ColumnDef { col_id: next_col_id, name: "_rowid".into(), data_type: DataType::BigInt, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: true, generated: None, collation: Collation::Utf8mb4Bin });
         next_col_id += 1; pk_cols.push("_rowid".into()); }
     // Lock target table key and referenced parent table keys in canonical sorted order BEFORE scanning inbound FKs
     // so concurrent CREATE TABLE child REFERENCES parent and CREATE TABLE parent serialize deterministically.
@@ -818,7 +864,7 @@ async fn execute_create_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, ct: Creat
     for fk in &foreign_keys { if fk.ref_table.eq_ignore_ascii_case(&table_name) { self_ref = true; }
         else if let Some(mut parent) = ctx.catalog.get_table_for_update(ctx.tenant.tenant_id, ctx.database, &fk.ref_table, tx, ctx.lock_mgr).await? {
             parent.has_inbound_fks = true; ctx.catalog.save_table_schema(ctx.tenant.tenant_id, &parent, tx, ctx.lock_mgr).await?; } }
-    let schema = TableSchema { table_id: 0, db_id: 0, name: table_name, columns, primary_key: pk_cols, has_implicit_rowid, indexes, foreign_keys, check_constraints, has_inbound_fks: self_ref, has_triggers: false, next_col_id, next_index_id, blob_inline_threshold_bytes: ctx.blob_inline_threshold };
+    let schema = TableSchema { default_collation: tbl_col, table_id: 0, db_id: 0, name: table_name, columns, primary_key: pk_cols, has_implicit_rowid, indexes, foreign_keys, check_constraints, has_inbound_fks: self_ref, has_triggers: false, next_col_id, next_index_id, blob_inline_threshold_bytes: ctx.blob_inline_threshold };
     ctx.catalog.create_table(ctx.tenant.tenant_id, ctx.database, schema, ct.if_not_exists, tx, ctx.lock_mgr).await?;
     Ok(ExecutionOutput::empty_ok(tx.read_ts)) }
 async fn ensure_no_concurrent_table_writes(ctx: &ExecCtx<'_>, tx: &Transaction, table_id: u32, table_name: &str) -> DbResult<()> {
@@ -978,6 +1024,7 @@ async fn apply_modify_or_change_column(
     let mut nullable = !is_pk;
     let mut def_sql = None;
     let mut auto_inc = false;
+    let mut on_update_precision = None;
     let old_collation = schema.columns[pos].collation;
     let mut collation = old_collation;
     let mut explicit_collation = false;
@@ -986,6 +1033,7 @@ async fn apply_modify_or_change_column(
             ColumnOption::Null => if !is_pk { nullable = true; },
             ColumnOption::NotNull => nullable = false,
             ColumnOption::Default(e) => def_sql = Some(e.to_string()),
+            ColumnOption::OnUpdate(e) => on_update_precision = Some(timestamp_update_precision(&new_dt, &e)?),
             ColumnOption::Collation(c) => { collation = Collation::from_name(&c.to_string()); explicit_collation = true; }
             ColumnOption::DialectSpecific(toks) if toks.iter().any(|t| t.to_string().eq_ignore_ascii_case("AUTO_INCREMENT")) => auto_inc = true,
             ColumnOption::Comment(_) | ColumnOption::CharacterSet(_) => {}
@@ -993,8 +1041,12 @@ async fn apply_modify_or_change_column(
             other => return Err(DbError::Unsupported(format!("ALTER TABLE MODIFY/CHANGE COLUMN option: {other}"))),
         }
     }
-    if !explicit_collation && !matches!(new_dt, DataType::Varchar(_) | DataType::Text) {
-        collation = Collation::Utf8mb4Bin;
+    if !explicit_collation {
+        if !matches!(new_dt, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) {
+            collation = Collation::Utf8mb4Bin;
+        } else if !matches!(schema.columns[pos].data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) {
+            collation = schema.default_collation;
+        }
     }
     if is_pk && (schema.columns[pos].data_type != new_dt || old_collation != collation) {
         return Err(DbError::SemanticError(format!("cannot change data type or collation of PRIMARY KEY column '{old_name}'")));
@@ -1020,7 +1072,9 @@ async fn apply_modify_or_change_column(
     schema.columns[pos].nullable = nullable;
     schema.columns[pos].default_expr_sql = def_sql;
     schema.columns[pos].auto_increment = auto_inc;
+    schema.columns[pos].on_update_precision = on_update_precision;
     schema.columns[pos].collation = collation;
+    validate_enum_definition(&schema.columns[pos])?;
 
     let mut max_pos_auto_inc: u64 = 0;
     let mut scanned_for_auto_inc = false;
@@ -1035,9 +1089,9 @@ async fn apply_modify_or_change_column(
             let epk = &rk[pfx.len()..];
             let mut row = decode_row_with_pruning(ctx, Some(tx), schema, epk, &rv, None, true).await?;
             let old_row = track_fk_rows.then(|| row.clone());
-            let val = row[pos].cast_to(&new_dt)?;
+            let val = cast_column(&row[pos], &schema.columns[pos])?;
             if !nullable && val.is_null() { return Err(DbError::NotNullViolation(new_name.into())); }
-            if auto_inc && !old_auto_inc && let Datum::Int64(v) = val && v > 0 { max_pos_auto_inc = max_pos_auto_inc.max(v as u64); }
+            if auto_inc && !old_auto_inc && let Some(v) = val.as_decimal().and_then(|d| d.to_u64()) { max_pos_auto_inc = max_pos_auto_inc.max(v); }
             row[pos] = val;
             if has_gen {
                 populate_generated_columns(schema, &mut row)?;
@@ -1139,7 +1193,7 @@ async fn apply_modify_or_change_column(
             let rows = tx.scan_at(ctx.scoped, pfx, &prefix_end(pfx).unwrap(), ctx.engine.visible_lsn()).await?;
             for (rk, rv) in rows {
                 let row = decode_row_with_mask(ctx, Some(tx), schema, &rk[pfx.len()..], &rv, &mask, true).await?;
-                if let Datum::Int64(v) = row[pos] && v > 0 { max_pos_auto_inc = max_pos_auto_inc.max(v as u64); }
+                if let Some(v) = row[pos].as_decimal().and_then(|d| d.to_u64()) { max_pos_auto_inc = max_pos_auto_inc.max(v); }
             }
         }
         if max_pos_auto_inc > 0 {
@@ -1164,8 +1218,8 @@ async fn find_max_auto_inc_in_table(ctx: &ExecCtx<'_>, tx: &Transaction, schema:
         let last = tx.scan_at_ordered(ctx.scoped, &pfx, &end, scan_ts, Some(1), true).await?;
         if let Some((_, rv)) = last.first() {
             decode_row_into(rv, schema.columns.len(), Some(&mask), &mut row_buf, &mut blobs_buf)?;
-            if let Some(v) = row_buf[col_idx].as_i64() && v > 0 {
-                return Ok(v as u64);
+            if let Some(v) = row_buf[col_idx].as_decimal().and_then(|d| d.to_u64()) {
+                return Ok(v);
             }
         }
         return Ok(0);
@@ -1184,8 +1238,8 @@ async fn find_max_auto_inc_in_table(ctx: &ExecCtx<'_>, tx: &Transaction, schema:
         let has_more = page.has_more;
         for (_, rv) in &page.entries {
             decode_row_into(rv, schema.columns.len(), Some(&mask), &mut row_buf, &mut blobs_buf)?;
-            if let Some(v) = row_buf[col_idx].as_i64() && v > 0 {
-                max_val = max_val.max(v as u64);
+            if let Some(v) = row_buf[col_idx].as_decimal().and_then(|d| d.to_u64()) {
+                max_val = max_val.max(v);
             }
         }
         drop(page);
@@ -1196,6 +1250,54 @@ async fn find_max_auto_inc_in_table(ctx: &ExecCtx<'_>, tx: &Transaction, schema:
         cursor = next.freeze();
     }
     Ok(max_val)
+}
+
+async fn reposition_column(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    schema: &mut TableSchema,
+    prefix: &[u8],
+    name: &str,
+    position: Option<sqlparser::ast::MySQLColumnPosition>,
+) -> DbResult<()> {
+    use sqlparser::ast::MySQLColumnPosition;
+    let Some(position) = position else { return Ok(()) };
+    let from = schema
+        .column_index(name)
+        .ok_or_else(|| DbError::ColumnNotFound(name.into()))?;
+    let to = match position {
+        MySQLColumnPosition::First => 0,
+        MySQLColumnPosition::After(id) => {
+            let after = schema
+                .column_index(&id.value)
+                .filter(|&i| i != from)
+                .ok_or_else(|| DbError::ColumnNotFound(id.value.clone()))?;
+            if after < from { after + 1 } else { after }
+        }
+    };
+    if to == from {
+        return Ok(());
+    }
+    // Rows are positional; blob keys and indexes reference stable column IDs or names.
+    for (key, raw) in tx
+        .scan_at(
+            ctx.scoped,
+            prefix,
+            &prefix_end(prefix).unwrap(),
+            ctx.engine.visible_lsn(),
+        )
+        .await?
+    {
+        let mut cells = decode_row_cells_bytes(&raw)?;
+        cells.resize(schema.columns.len(), StoredCell::Inline(Datum::Null));
+        let moved = cells.remove(from);
+        cells.insert(to, moved);
+        tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, key, encode_row_cells(&cells))
+            .await?;
+    }
+    let moved = schema.columns.remove(from);
+    schema.columns.insert(to, moved);
+    Ok(())
 }
 
 async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name: &str, ops: Vec<AlterTableOperation>) -> DbResult<ExecutionOutput> {
@@ -1211,46 +1313,44 @@ async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name
         }
         match op {
             AlterTableOperation::AddColumn { column_def, column_position, .. } => {
-            if column_position.is_some() {
-                return Err(DbError::Unsupported("ALTER TABLE ADD COLUMN positioning (FIRST / AFTER) is not supported".into()));
-            }
             let cname = ident_name(&column_def.name);
             if schema.column_index(&cname).is_some() { return Err(DbError::SemanticError(format!("duplicate column '{cname}'"))); }
-            let (mut nullable, mut def_sql, mut collation) = (true, None, Collation::Utf8mb4Bin);
+            let dt = sql_type_to_data_type(&column_def.data_type)?;
+            let mut on_update_precision = None;
+            let (mut nullable, mut def_sql, mut collation) = (true, None, if matches!(dt,DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) { schema.default_collation } else { Collation::Utf8mb4Bin });
             for o in column_def.options { match o.option {
                 ColumnOption::Null => nullable = true,
                 ColumnOption::NotNull => nullable = false,
+                ColumnOption::OnUpdate(e) => on_update_precision = Some(timestamp_update_precision(&dt, &e)?),
                 ColumnOption::Default(e) => def_sql = Some(e.to_string()),
                 ColumnOption::Collation(c) => collation = Collation::from_name(&c.to_string()),
                 ColumnOption::Comment(_) | ColumnOption::CharacterSet(_) => {}
                 other => return Err(DbError::Unsupported(format!("ALTER TABLE ADD COLUMN option: {other}"))),
             } }
-            let dt = sql_type_to_data_type(&column_def.data_type)?;
-            let def_val = def_sql.as_deref().map(|ds| eval_expr(&*parse_single_expr(ds)?, &[], &RowScope::default())?.cast_to(&dt)).transpose()?;
+            let column = ColumnDef { col_id: schema.next_col_id, name: cname.clone(), data_type: dt, nullable, default_expr_sql: def_sql, on_update_precision, auto_increment: false, generated: None, collation };
+            validate_enum_definition(&column)?;
+            let def_val = default_column_value(&column)?;
             let existing = tx.scan_at(ctx.scoped, &pfx, &prefix_end(&pfx).unwrap(), ctx.engine.visible_lsn()).await?;
             if !existing.is_empty() {
-            if !nullable && def_val.as_ref().is_none_or(Datum::is_null) { return Err(DbError::NotNullViolation(cname)); }
-            if let Some(dv) = def_val { let pre_len = schema.columns.len(); for (rk, rv) in existing {
+            if !nullable && def_val.is_null() { return Err(DbError::NotNullViolation(cname)); }
+            if !def_val.is_null() { let pre_len = schema.columns.len(); for (rk, rv) in existing {
             let mut cells = decode_row_cells_bytes(&rv)?; while cells.len() < pre_len { cells.push(StoredCell::Inline(Datum::Null)); }
-            cells.push(StoredCell::Inline(dv.clone())); tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, encode_row_cells(&cells)).await?; }
+            cells.push(StoredCell::Inline(def_val.clone())); tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, encode_row_cells(&cells)).await?; }
             } }
-            schema.columns.push(ColumnDef { col_id: schema.next_col_id, name: cname, data_type: dt, nullable, default_expr_sql: def_sql, auto_increment: false, generated: None, collation });
-            schema.next_col_id += 1; }
+            schema.columns.push(column);
+            schema.next_col_id += 1;
+            reposition_column(ctx, tx, &mut schema, &pfx, &cname, column_position).await?; }
             AlterTableOperation::ModifyColumn { col_name, data_type, options, column_position } => {
-                if column_position.is_some() {
-                    return Err(DbError::Unsupported("ALTER TABLE MODIFY COLUMN positioning (FIRST / AFTER) is not supported".into()));
-                }
                 let cname = ident_name(&col_name);
                 let dt = sql_type_to_data_type(&data_type)?;
                 apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &cname, &cname, dt, options).await?;
+                reposition_column(ctx, tx, &mut schema, &pfx, &cname, column_position).await?;
             }
             AlterTableOperation::ChangeColumn { old_name, new_name, data_type, options, column_position } => {
-                if column_position.is_some() {
-                    return Err(DbError::Unsupported("ALTER TABLE CHANGE COLUMN positioning (FIRST / AFTER) is not supported".into()));
-                }
                 let (old_n, new_n) = (ident_name(&old_name), ident_name(&new_name));
                 let dt = sql_type_to_data_type(&data_type)?;
                 apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &old_n, &new_n, dt, options).await?;
+                reposition_column(ctx, tx, &mut schema, &pfx, &new_n, column_position).await?;
             }
             AlterTableOperation::RenameColumn { old_column_name, new_column_name } => {
                 let (old_n, new_n) = (ident_name(&old_column_name), ident_name(&new_column_name));
@@ -1297,6 +1397,7 @@ async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name
                     }
                     other => return Err(DbError::Unsupported(format!("ALTER COLUMN {other}"))),
                 }
+                validate_enum_definition(&schema.columns[pos])?;
             }
             AlterTableOperation::RenameTable { table_name: target } => {
                 let (new_db, new_t) = match target { RenameTableNameKind::As(n) | RenameTableNameKind::To(n) => resolve_db_and_table(ctx.database, &n)? };
@@ -1395,6 +1496,110 @@ async fn execute_alter_table(ctx: &ExecCtx<'_>, tx: &mut Transaction, table_name
         ctx.catalog.delete_table_stats_in_tx(ctx.tenant.tenant_id, schema.db_id, schema.table_id, tx, ctx.lock_mgr).await?;
     }
     Ok(ExecutionOutput { executed_ddl: true, ..ExecutionOutput::empty_ok(tx.read_ts) }) }
+fn default_column_value(col: &ColumnDef) -> DbResult<Datum> {
+    if let Some(sql) = &col.default_expr_sql {
+        let value = eval_expr(&*parse_single_expr(sql)?, &[], &RowScope::default())?;
+        return cast_column(&value, col);
+    }
+    if !col.nullable
+        && let DataType::Enum(members) = &col.data_type
+    {
+        return Ok(Datum::Enum(1, members[0].clone()));
+    }
+    Ok(Datum::Null)
+}
+
+fn validate_enum_definition(col: &ColumnDef) -> DbResult<()> {
+    let DataType::Enum(members) = &col.data_type else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for label in members {
+        if !seen.insert(normalize_datum_for_collation(
+            &Datum::String(label.clone()),
+            col.collation,
+        )) {
+            return Err(DbError::SemanticError(format!("duplicate ENUM member '{label}'")));
+        }
+    }
+    let value = default_column_value(col)?;
+    if matches!(value, Datum::Enum(0, _)) || (!col.nullable && value.is_null()) {
+        return Err(DbError::SemanticError(format!("invalid default for '{}'", col.name)));
+    }
+    Ok(())
+}
+
+fn cast_column(value: &Datum, col: &ColumnDef) -> DbResult<Datum> {
+    if let DataType::Enum(labels) = &col.data_type
+        && !value.is_null()
+    {
+        if let Some(s) = value.as_str() {
+            if let Some((i, label)) = labels.iter().enumerate().find(|(_, l)| {
+                cmp_datum_collation(&Datum::String((*l).clone()), &Datum::String(s.into()), col.collation)
+                    == Ordering::Equal
+            }) {
+                return Ok(Datum::Enum((i + 1) as u16, label.clone()));
+            }
+            if let Ok(n) = s.parse::<i64>()
+                && let Ok(v) = Datum::Int64(n).cast_to(&col.data_type)
+            {
+                return Ok(v);
+            }
+        }
+        let cast = value.cast_to(&col.data_type);
+        if cast.is_err()
+            && !crate::session::sql_mode()
+                .split(',')
+                .any(|m| m.trim().starts_with("STRICT_"))
+        {
+            return Ok(Datum::Enum(0, String::new()));
+        }
+        return cast;
+    }
+    value.cast_to(&col.data_type)
+}
+
+fn timestamp_update_precision(ty: &DataType, expr: &Expr) -> DbResult<u8> {
+    if matches!(
+        ty,
+        DataType::Timestamp | DataType::DateTime | DataType::TimestampFsp(_) | DataType::DateTimeFsp(_)
+    ) {
+        let sql = expr.to_string().to_ascii_uppercase();
+        if sql == "CURRENT_TIMESTAMP" || sql == "CURRENT_TIMESTAMP()" {
+            return Ok(0);
+        }
+        if let Some(p) = sql
+            .strip_prefix("CURRENT_TIMESTAMP(")
+            .and_then(|s| s.strip_suffix(')'))
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|&p| p <= 6)
+        {
+            return Ok(p);
+        }
+    }
+    Err(DbError::SemanticError(format!("invalid ON UPDATE {expr} for {ty}")))
+}
+
+fn refresh_timestamps(
+    ctx: &ExecCtx<'_>,
+    schema: &TableSchema,
+    old: &[Datum],
+    new: &mut [Datum],
+    assigned: impl Fn(usize) -> bool,
+) {
+    if old == new {
+        return;
+    }
+    for (i, col) in schema.columns.iter().enumerate() {
+        if let Some(p) = col.on_update_precision
+            && !assigned(i)
+        {
+            let unit = 10_i64.pow(6 - u32::from(p));
+            new[i] = Datum::Timestamp(ctx.qos.statement_micros / unit * unit);
+        }
+    }
+}
+
 async fn commit_validated_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, schema: &TableSchema, epk: &[u8], old_row: &Row, old_cells: &[StoredCell], new_row: &mut Row) -> DbResult<()> {
     fire_triggers(ctx, tx, schema, TriggerTiming::Before, TriggerEvent::Update, Some(old_row), Some(new_row)).await?;
     let (eff_cells, eff_row) = if schema.has_triggers {
@@ -1477,15 +1682,15 @@ async fn execute_insert(ctx: &ExecCtx<'_>, tx: &mut Transaction, ins: Insert) ->
         _ => execute_query_with_ctes(orig_ctx, Some(tx), *src, &CteMap::new()).await?.out.rows, };
     let want_ret = returning.is_some();
     let sp = tx.savepoint(); let res: DbResult<(u64, Option<u64>, Vec<Row>)> = async {
-        let (mut affected, mut last_id, mut ret_rows, empty) = (0u64, None, Vec::new(), RowScope::default());
+        let (mut affected, mut ids, mut ret_rows) = (0u64, InsertIds::default(), Vec::new());
         for in_row in raw_rows {
             ctx.check_timeout()?;
             if in_row.len() != targets.len() { return Err(DbError::SemanticError(format!("column count ({}) != value count ({})", targets.len(), in_row.len()))); }
-            let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: DbResult<(u64, Option<u64>, Option<Row>)> = async {
-            let (mut row, mut prov, mut row_last_id) = (vec![Datum::Null; schema.columns.len()], vec![false; schema.columns.len()], None);
-            for (&ci, val) in targets.iter().zip(in_row) { row[ci] = val.cast_to(&schema.columns[ci].data_type)?; prov[ci] = true; }
+            let row_sp = ignore_errs.then(|| tx.savepoint()); let row_res: DbResult<(u64, InsertIds, Option<Row>)> = async {
+            let (mut row, mut prov, mut row_last_id) = (vec![Datum::Null; schema.columns.len()], vec![false; schema.columns.len()], InsertIds::default());
+            for (&ci, val) in targets.iter().zip(in_row) { row[ci] = cast_column(&val, &schema.columns[ci])?; prov[ci] = true; }
             for (i, col) in schema.columns.iter().enumerate() {
-            if col.generated.is_none() && !col.auto_increment && !prov[i] && let Some(ds) = &col.default_expr_sql { row[i] = eval_expr(&*parse_single_expr(ds)?, &[], &empty)?.cast_to(&col.data_type)?; }
+            if col.generated.is_none() && !col.auto_increment && !prov[i] { row[i] = default_column_value(col)?; }
             } fire_triggers(ctx, tx, &schema, TriggerTiming::Before, TriggerEvent::Insert, None, Some(&mut row)).await?;
             let pre_dup_conflict = if !replace_into && on_dup.is_some()
                 && schema.columns.iter().enumerate().any(|(i, c)| c.generated.is_none() && c.auto_increment && row[i].is_null())
@@ -1566,19 +1771,20 @@ async fn execute_insert(ctx: &ExecCtx<'_>, tx: &mut Transaction, ins: Insert) ->
                 let eff_ve = if expr_has_subquery(&ve) {
                     materialize_subqueries_impl(orig_ctx, Some(tx), ve, Some((&or, &scope)), &empty_ctes, &mut rs).await?
                 } else { ve };
-                upd[ci] = eval_expr(&eff_ve, &or, &scope)?.cast_to(&schema.columns[ci].data_type)?;
+                upd[ci] = cast_column(&eval_expr(&eff_ve, &or, &scope)?, &schema.columns[ci])?;
             }
-            commit_validated_update(ctx, tx, &schema, &cpk, &or, &oc, &mut upd).await?; Ok((2, None, want_ret.then_some(upd))) } else {
+            refresh_timestamps(ctx, &schema, &or, &mut upd, |i| assigns.iter().any(|a| assignment_col_name(&a.target).is_ok_and(|n| schema.columns[i].name.eq_ignore_ascii_case(&n))));
+            commit_validated_update(ctx, tx, &schema, &cpk, &or, &oc, &mut upd).await?; Ok((2, InsertIds::default(), want_ret.then_some(upd))) } else {
             check_not_null(&schema, &row)?; check_table_constraints(&schema, &row)?;
             let _ = write_row_and_indexes(ctx, tx, &schema, &row, None).await?; validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
             fire_triggers(ctx, tx, &schema, TriggerTiming::After, TriggerEvent::Insert, None, Some(&mut row)).await?; Ok((1, row_last_id, want_ret.then_some(row))) }
             }.await; match row_res { Ok((a, lid, rr)) => {
                 affected += a;
-                if lid.is_some() { last_id = lid; }
+                ids.absorb(lid);
                 if let Some(r) = rr { ret_rows.push(r); }
             }
             Err(e) if ignore_errs && matches!(e, DbError::DuplicateKey(_) | DbError::NotNullViolation(_) | DbError::CheckConstraintViolation(_) | DbError::ForeignKeyViolation(_) | DbError::DataOutOfRange(_) | DbError::TypeError(_)) => { if let Some(rsp) = row_sp { tx.rollback_to(rsp); } }
-            Err(e) => return Err(e), } } Ok((affected, last_id, ret_rows)) }.await;
+            Err(e) => return Err(e), } } Ok((affected, ids.reported(), ret_rows)) }.await;
     match res {
         Ok((a, lid, ret_rows)) => {
             ctx.notify_table_write(&schema, a);
@@ -1710,8 +1916,9 @@ async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFa
                     let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
                     let mut rs = InSetScope::new();
                     let ve = if expr_has_subquery(&a.value) { materialize_subqueries_impl(orig_ctx, pre_tx.as_ref(), a.value.clone(), Some((&old_row, &scope)), &empty_ctes, &mut rs).await? } else { a.value.clone() };
-                    new_row[ci] = eval_expr(&ve, &old_row, &scope)?.cast_to(&schema.columns[ci].data_type)?;
+                    new_row[ci] = cast_column(&eval_expr(&ve, &old_row, &scope)?, &schema.columns[ci])?;
                 }
+                refresh_timestamps(ctx, &schema, &old_row, &mut new_row, |i| assigns.iter().any(|a| assignment_col_name(&a.target).is_ok_and(|n| schema.columns[i].name.eq_ignore_ascii_case(&n))));
                 fire_triggers(ctx, tx, &schema, TriggerTiming::Before, TriggerEvent::Update, Some(&old_row), Some(&mut new_row)).await?;
                 let (eff_cells, eff_row) = if schema.has_triggers {
                     let Some(latest) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, LockMode::Exclusive).await? else { continue; };
@@ -1787,7 +1994,8 @@ async fn execute_dml_scan(ctx: &ExecCtx<'_>, tx: &mut Transaction, rel: &TableFa
             let cn = assignment_col_table_checked(&a.target, eff_rel)?; let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
             let mut rs = InSetScope::new();
             let ve = if expr_has_subquery(&a.value) { materialize_subqueries_impl(orig_ctx, pre_tx.as_ref(), a.value.clone(), Some((&old_row, &scope)), &empty_ctes, &mut rs).await? } else { a.value.clone() };
-            new_row[ci] = eval_expr(&ve, &old_row, &scope)?.cast_to(&schema.columns[ci].data_type)?; }
+            new_row[ci] = cast_column(&eval_expr(&ve, &old_row, &scope)?, &schema.columns[ci])?; }
+                refresh_timestamps(ctx, &schema, &old_row, &mut new_row, |i| assigns.iter().any(|a| assignment_col_name(&a.target).is_ok_and(|n| schema.columns[i].name.eq_ignore_ascii_case(&n))));
             commit_validated_update(ctx, tx, &schema, &epk, &old_row, &old_cells, &mut new_row).await?; cnt += 1; if want_ret { ret_rows.push(new_row); } }
             DmlOp::Delete => { let ret_copy = want_ret.then(|| old_row.clone()); if delete_locked_row_full(ctx, tx, &schema, rk, &epk, old_cells, old_row).await? { cnt += 1; if let Some(rc) = ret_copy { ret_rows.push(rc); } } }, } } Ok((cnt, ret_rows))
         }.await;
@@ -2162,7 +2370,7 @@ async fn execute_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, table: TableWit
                 } else {
                     val_expr.clone()
                 };
-                let v = eval_expr(&ve, &jrow, &scope)?.cast_to(&parts[*tpi].schema.columns[*ci].data_type)?;
+                let v = cast_column(&eval_expr(&ve, &jrow, &scope)?, &parts[*tpi].schema.columns[*ci])?;
                 eval_vals.push((*tpi, *ci, v));
             }
             let mut physical_targets: Vec<(TableId, Bytes, usize, Vec<usize>)> = Vec::with_capacity(pending_parts.len());
@@ -2200,6 +2408,7 @@ async fn execute_update(ctx: &ExecCtx<'_>, tx: &mut Transaction, table: TableWit
                 for (tpi, ci, v) in &eval_vals {
                     if pis.contains(tpi) { new_row[*ci] = v.clone(); }
                 }
+                refresh_timestamps(ctx, schema, &old_row, &mut new_row, |i| eval_vals.iter().any(|(pi, ci, _)| pis.contains(pi) && *ci == i));
                 let mut part_ctx = *ctx;
                 part_ctx.database = &parts[primary_pi].db_name;
                 commit_validated_update(&part_ctx, tx, schema, &cur_epk, &old_row, &old_cells, &mut new_row).await?;
@@ -2775,7 +2984,7 @@ fn is_exact_single_pk_filter(schema: &TableSchema, eff_rel: &str, we: &Expr) -> 
             !explicit_collation_conflicts(target, pk_col.collation) && simple_col_for_rel(target, eff_rel).is_some_and(|c| c.eq_ignore_ascii_case(pk_name))
             && list.iter().all(|it| !explicit_collation_conflicts(it, pk_col.collation) && eval_expr(it, &[], &RowScope::default()).is_ok())
             }
-        _ => parse_in_set_call(we).is_some_and(|(target, set, negated)| !negated && !(set.coercibility == Coercibility::Explicit && set.collation.is_case_insensitive() != pk_col.collation.is_case_insensitive()) && (!set.collation.is_case_insensitive() || pk_col.collation.is_case_insensitive()) && !explicit_collation_conflicts(target, pk_col.collation) && simple_col_for_rel(target, eff_rel).is_some_and(|c| c.eq_ignore_ascii_case(pk_name))),
+        _ => parse_in_set_call(we).is_some_and(|(target, set, negated)| !negated && !(set.coercibility == Coercibility::Explicit && set.collation != pk_col.collation) && (!set.collation.is_case_insensitive() || pk_col.collation.is_case_insensitive()) && !explicit_collation_conflicts(target, pk_col.collation) && simple_col_for_rel(target, eff_rel).is_some_and(|c| c.eq_ignore_ascii_case(pk_name))),
         } }
 async fn try_fast_single_table_agg(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, sel: &Select, limit_n: Option<usize>, ctes: &CteMap) -> DbResult<Option<QueryOut>> {
     let TableFactor::Table { name, alias, .. } = &sel.from[0].relation else { return Ok(None); };
@@ -3227,7 +3436,7 @@ fn cmp_key_vecs(a: &[Datum], b: &[Datum], dirs: &[(bool, Option<bool>)], collati
     for (((va, vb), &(asc, nf)), &col) in a.iter().zip(b).zip(dirs).zip(collations) { let o = match (va.is_null(), vb.is_null()) {
             (true, true) => Ordering::Equal, (true, false) => if nf.unwrap_or(asc) { Ordering::Less } else { Ordering::Greater },
             (false, true) => if nf.unwrap_or(asc) { Ordering::Greater } else { Ordering::Less },
-            (false, false) => { let c = if col.is_case_insensitive() && matches!((va, vb), (Datum::String(_), Datum::String(_))) { cmp_datum_collation(va, vb, col) } else { va.cmp_total(vb) }; if asc { c } else { c.reverse() } }
+            (false, false) => { let c = if let (Datum::Enum(a,_), Datum::Enum(b,_)) = (va,vb) { a.cmp(b) } else if col.is_case_insensitive() && matches!((va, vb), (Datum::String(_), Datum::String(_))) { cmp_datum_collation(va, vb, col) } else { va.cmp_total(vb) }; if asc { c } else { c.reverse() } }
             }; if o != Ordering::Equal { return o; } } Ordering::Equal }
 fn topn_sort<T>(items: &mut Vec<T>, offset_n: usize, limit_n: Option<usize>, cmp: impl Fn(&T, &T) -> Ordering) {
     if let Some(lim) = limit_n { let n = offset_n.saturating_add(lim); if n == 0 { items.clear(); return; }
@@ -3499,18 +3708,25 @@ fn split_join_equi<'a>(expr: &'a Expr, ltypes: &[DataType], rtypes: &[DataType],
 #[derive(PartialEq, Eq, Hash)]
 enum JoinKey { One(Datum), Multi(Vec<Datum>) }
 impl JoinKey {
+    fn component(value: &Datum, collation: Collation) -> Datum {
+        match value {
+            Datum::Bool(b) => Datum::Int64(i64::from(*b)),
+            value => normalize_datum_for_collation(value, collation),
+        }
+    }
+
     #[inline]
     fn build(row: &Row, eqs: &[(usize, usize, Collation)], is_left: bool) -> Option<Self> {
         if eqs.len() == 1 {
             let (li, ri, col) = eqs[0];
             let v = &row[if is_left { li } else { ri }];
-            (!v.is_null()).then(|| Self::One(normalize_datum_for_collation(v, col)))
+            (!v.is_null()).then(|| Self::One(Self::component(v, col)))
         } else {
             let mut k = Vec::with_capacity(eqs.len());
             for &(li, ri, col) in eqs {
                 let v = &row[if is_left { li } else { ri }];
                 if v.is_null() { return None; }
-                k.push(normalize_datum_for_collation(v, col));
+                k.push(Self::component(v, col));
             }
             Some(Self::Multi(k))
         }
@@ -3718,7 +3934,7 @@ fn extract_uniform_order_cols(schema: &TableSchema, scope: &RowScope, order_expr
         if (!matches!(o.options.sort, Some(OrderBySort::Desc))) != asc { return None; }
         if let Expr::Identifier(id) = &o.expr && shadowed.contains(&id.value.to_ascii_lowercase()) { return None; }
         let ci = try_resolve_col(&o.expr, scope)?; let col = schema.columns.get(ci)?;
-        if matches!(col.data_type, DataType::Json) || explicit_collation_conflicts(&o.expr, col.collation) || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc) { return None; }
+        if matches!(col.data_type, DataType::Json | DataType::Enum(_)) || explicit_collation_conflicts(&o.expr, col.collation) || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc) { return None; }
         cols.push(ci); } Some((cols, !asc)) }
 fn access_path_satisfies_order(schema: &TableSchema, ap: &AccessPath, order_cols: &[usize]) -> bool {
     let (key_cols, eq_len): (Vec<usize>, usize) = match ap { AccessPath::PkPointGet { .. } => return true,
@@ -4392,6 +4608,7 @@ async fn eval_aggregate_fn(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, fname: &
                 cnt += 1;
             } }
             Ok(Datum::Int64(cnt)) } "SUM" | "AVG" => {
+            let mut wide: Option<bigdecimal::BigDecimal> = None;
             let (mut cnt, mut has_float, mut f_sum, mut d_sum) = (0usize, false, 0.0f64, Decimal::ZERO); for (idx, r) in grp.iter().enumerate() {
             if idx & 255 == 0 { ctx.check_timeout()?; }
             if !eval_agg_row_filter(ctx, tx, ctes, scope, filter, flt_has_sq, r).await? { continue; }
@@ -4404,12 +4621,17 @@ async fn eval_aggregate_fn(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, fname: &
             if let Some(s) = seen.as_mut() { if !s.insert(normalize_datum_for_collation(&v, arg_col)) { continue; } ctx.charge_mem(64)?; }
             cnt += 1;
             if has_float { if let Some(f) = v.as_f64() { f_sum += f; } }
-            else if let Datum::Float64(f) = v { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + f; }
+            else if let Datum::Float64(f) = v { has_float = true; f_sum = wide.as_ref().and_then(ToPrimitive::to_f64).or_else(|| d_sum.to_f64()).unwrap_or(0.0) + f; }
+            else if wide.is_some() || matches!(v, Datum::WideDecimal(_)) {
+                let total = wide.get_or_insert_with(|| Datum::Decimal(d_sum).as_big_decimal().unwrap());
+                if let Some(n) = v.as_big_decimal() { *total += n; }
+            }
             else if let Some(d) = v.as_decimal() { d_sum = d_sum.checked_add(d).ok_or_else(|| DbError::DataOutOfRange("aggregate DECIMAL overflow".into()))?; }
             else if let Some(f) = v.as_f64() { has_float = true; f_sum = d_sum.to_f64().unwrap_or(0.0) + f; }
             }
             if cnt == 0 { return Ok(Datum::Null); }
             if has_float { Ok(Datum::Float64(if fname == "AVG" { f_sum / cnt as f64 } else { f_sum })) }
+            else if let Some(d) = wide { Ok(Datum::exact_decimal(if fname == "AVG" { (d / bigdecimal::BigDecimal::from(cnt as u64)).round(38).normalized() } else { d })) }
             else { Ok(Datum::Decimal(if fname == "AVG" { d_sum.checked_div(Decimal::from(cnt as i64)).ok_or_else(|| DbError::DataOutOfRange("aggregate AVG overflow".into()))? } else { d_sum })) }
             } "MIN" | "MAX" => { let (is_max, mut best) = (fname == "MAX", None::<Datum>); for (idx, r) in grp.iter().enumerate() {
             if idx & 255 == 0 { ctx.check_timeout()?; }
