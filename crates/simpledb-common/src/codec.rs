@@ -7,6 +7,7 @@ pub const DATA_TAG_ROW: u8 = 0x01; pub const DATA_TAG_INDEX: u8 = 0x02;
 pub const DATA_TAG_INVERTED: u8 = 0x03; pub const DATA_TAG_BLOB: u8 = 0x04;
 const MC_NULL: u8 = 0; const MC_BOOL: u8 = 1; const MC_INT64: u8 = 2; const MC_FLOAT64: u8 = 3; const MC_STRING: u8 = 4;
 const MC_BYTES: u8 = 5; const MC_DECIMAL: u8 = 6; const MC_DATE: u8 = 7; const MC_TIMESTAMP: u8 = 8; const MC_JSONB: u8 = 9;
+const MC_UINT64: u8 = 10; const MC_ENUM: u8 = 11;
 const CJ_NULL: u8 = 0; const CJ_BOOL: u8 = 1; const CJ_NUMBER: u8 = 2; const CJ_STRING: u8 = 3; const CJ_CONTAINER: u8 = 4;
 const CN_NEG_INF: u8 = 0x00; const CN_NEG_HUGE: u8 = 0x10; const CN_NEG_DEC: u8 = 0x20; const CN_NEG_TINY: u8 = 0x30;
 const CN_ZERO: u8 = 0x40; const CN_POS_TINY: u8 = 0x50; const CN_POS_DEC: u8 = 0x60; const CN_POS_HUGE: u8 = 0x70;
@@ -107,6 +108,21 @@ pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) { match d {
         Datum::Float64(f) => { out.put_u8(MC_FLOAT64); encode_f64_memcomparable(*f, out); }
         Datum::String(s) => { out.put_u8(MC_STRING); encode_bytes_ascending(s.as_bytes(), out); }
         Datum::Bytes(b) => { out.put_u8(MC_BYTES); encode_bytes_ascending(b, out); }
+        Datum::UInt64(u) => { out.put_u8(MC_UINT64); out.put_u64(*u); }
+        Datum::Enum(rank,label) => { out.put_u8(MC_ENUM); out.put_u16(*rank); encode_bytes_ascending(label.as_bytes(), out); }
+        Datum::WideDecimal(d) => {
+            out.put_u8(MC_DECIMAL);
+            let (coefficient, scale) = d.normalized().as_bigint_and_exponent();
+            let text = coefficient.to_string();
+            let digits = text.trim_start_matches('-');
+            if digits == "0" { out.put_u8(0x80); return; }
+            let start = out.len();
+            out.put_u8(0xc0);
+            out.put_u16((1000 + digits.len() as i64 - scale) as u16);
+            out.put_slice(digits.trim_end_matches('0').as_bytes());
+            out.put_u8(0);
+            if text.starts_with('-') { for b in &mut out[start..] { *b = !*b; } }
+        }
         Datum::Decimal(d) => { out.put_u8(MC_DECIMAL); encode_decimal_memcomparable(*d, out); }
         Datum::Date(d) => { out.put_u8(MC_DATE); encode_i64_memcomparable(*d as i64, out); }
         Datum::Timestamp(us) => { out.put_u8(MC_TIMESTAMP); encode_i64_memcomparable(*us, out); }
@@ -119,7 +135,13 @@ pub fn decode_datum_memcomparable(input: &[u8]) -> DbResult<(Datum, &[u8])> {
         MC_FLOAT64 => { let (v, r) = decode_f64_memcomparable(r)?; Ok((Datum::Float64(v), r)) }
         MC_STRING => { let (b, r) = decode_bytes_ascending(r)?; Ok((Datum::String(String::from_utf8(b).map_err(|_| DbError::Corruption("non-utf8 string in key".into()))?), r)) }
         MC_BYTES => { let (b, r) = decode_bytes_ascending(r)?; Ok((Datum::Bytes(Bytes::from(b)), r)) }
-        MC_DECIMAL => { let (d, r) = decode_decimal_memcomparable(r)?; Ok((Datum::Decimal(d), r)) }
+        MC_DECIMAL => decode_sql_decimal(r),
+        MC_UINT64 if r.len() >= 8 => Ok((Datum::UInt64(u64::from_be_bytes(r[..8].try_into().unwrap())), &r[8..])),
+        MC_ENUM if r.len() >= 2 => {
+            let rank = u16::from_be_bytes(r[..2].try_into().unwrap());
+            let (b, rest) = decode_bytes_ascending(&r[2..])?;
+            Ok((Datum::Enum(rank,String::from_utf8(b).map_err(|_| DbError::Corruption("invalid ENUM key".into()))?), rest))
+        }
         MC_DATE => { let (v, r) = decode_i64_memcomparable(r)?; Ok((Datum::Date(v as i32), r)) }
         MC_TIMESTAMP => { let (v, r) = decode_i64_memcomparable(r)?; Ok((Datum::Timestamp(v), r)) }
         MC_JSONB => { let (b, r) = decode_bytes_ascending(r)?; Ok((Datum::Jsonb(Jsonb::from_bytes(Bytes::from(b))?), r)) }
@@ -194,28 +216,54 @@ pub fn encode_decimal_memcomparable(dec: Decimal, out: &mut BytesMut) { let d = 
             let tpos = i[3..].iter().position(|&b| b == if tag == 0x3F { 0xFF } else { 0 }).ok_or_else(|| DbError::Corruption("unterminated decimal key".into()))?;
             Ok(&i[4 + tpos..]) } 0xC0 | 0x3F => Err(DbError::Corruption("truncated decimal key".into())),
         t => Err(DbError::Corruption(format!("invalid decimal sign tag {t}"))), } }
-pub fn decode_decimal_memcomparable(i: &[u8]) -> DbResult<(Decimal, &[u8])> { let rest = skip_decimal_memcomparable(i)?;
-    if i[0] == 0x80 { return Ok((Decimal::ZERO, rest)); } let (neg, tpos) = (i[0] == 0x3F, i.len() - rest.len() - 4);
-    if tpos == 0 || tpos > 29 { return Err(DbError::Corruption("invalid decimal digit count".into())); }
-    let exp = (u16::from_be_bytes(if neg { [!i[1], !i[2]] } else { [i[1], i[2]] }) as i32) - 1000;
-    if !(-28..=29).contains(&exp) { return Err(DbError::Corruption("decimal exponent out of bounds".into())); } let mut m = 0i128;
-    for &rb in &i[3..3 + tpos] { let b = if neg { !rb } else { rb };
-        if !b.is_ascii_digit() { return Err(DbError::Corruption("non-digit in decimal key".into())); }
-        m = m.checked_mul(10).and_then(|v| v.checked_add((b - b'0') as i128)).ok_or_else(|| DbError::Corruption("decimal mantissa overflow".into()))?;
-        } let (mut scale, dlen) = (0u32, tpos as i32);
-    if exp < dlen { let s = dlen - exp; if s > 28 { return Err(DbError::Corruption("decimal scale out of bounds".into())); } scale = s as u32; }
-    else { for _ in 0..(exp - dlen) { m = m.checked_mul(10).ok_or_else(|| DbError::Corruption("decimal scale overflow".into()))?; } }
-    if neg { m = -m; }
-    Ok((Decimal::try_from_i128_with_scale(m, scale).map_err(|e| DbError::Corruption(format!("invalid decoded decimal: {e}")))?, rest)) }
+pub fn decode_decimal_memcomparable(i: &[u8]) -> DbResult<(Decimal, &[u8])> {
+    match decode_sql_decimal(i)? { (Datum::Decimal(d),rest) => Ok((d,rest)), _ => Err(DbError::Corruption("decimal exceeds narrow format".into())) }
+}
+fn decode_sql_decimal(input: &[u8]) -> DbResult<(Datum, &[u8])> {
+    let rest = skip_decimal_memcomparable(input)?;
+    if input[0] == 0x80 {
+        return Ok((Datum::Decimal(Decimal::ZERO), rest));
+    }
+    let negative = input[0] == 0x3f;
+    let unsigned = |byte: u8| if negative { !byte } else { byte };
+    let exponent = i64::from(u16::from_be_bytes([unsigned(input[1]), unsigned(input[2])])) - 1000;
+    let digits = &input[3..input.len() - rest.len() - 1];
+    if digits.is_empty() || !digits.iter().all(|&b| unsigned(b).is_ascii_digit()) {
+        return Err(DbError::Corruption("invalid decimal mantissa in key".into()));
+    }
+    let scale = digits.len() as i64 - exponent;
+    // Preserve the narrow index representation and avoid allocating in its hot path.
+    if digits.len() <= 29 && exponent <= 29 && scale <= 28 {
+        let value = digits
+            .iter()
+            .fold(0_i128, |v, &b| v * 10 + i128::from(unsigned(b) - b'0'));
+        let value = if negative { -value } else { value };
+        let value = value * 10_i128.pow((-scale).max(0) as u32);
+        if let Ok(value) = Decimal::try_from_i128_with_scale(value, scale.max(0) as u32) {
+            return Ok((Datum::Decimal(value), rest));
+        }
+    }
+    // Functional indexes can contain the product of two 38-digit column values.
+    let bytes: Vec<u8> = digits.iter().copied().map(unsigned).collect();
+    let mantissa = bigdecimal::num_bigint::BigInt::parse_bytes(&bytes, 10)
+        .ok_or_else(|| DbError::Corruption("invalid wide decimal in key".into()))?;
+    let number = bigdecimal::BigDecimal::new(if negative { -mantissa } else { mantissa }, scale);
+    Ok((Datum::WideDecimal(number), rest))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct BlobRef { pub col_id: u16, pub byte_len: u32, pub fingerprint: u64 }
 #[derive(Debug, Clone)] pub enum StoredCell { Inline(Datum), BlobRef(BlobRef) }
 const CELL_NULL: u8 = 0; const CELL_BOOL: u8 = 1; const CELL_INT64: u8 = 2; const CELL_FLOAT64: u8 = 3;
 const CELL_DECIMAL: u8 = 4; const CELL_STRING: u8 = 5; const CELL_BYTES: u8 = 6; const CELL_DATE: u8 = 7;
 const CELL_TIMESTAMP: u8 = 8; const CELL_JSONB_INLINE: u8 = 9; const CELL_JSONB_BLOB_REF: u8 = 10;
+const CELL_UINT64: u8 = 11; const CELL_ENUM: u8 = 12; const CELL_WIDE_DECIMAL: u8 = 13;
 pub fn encode_row_cells(cells: &[StoredCell]) -> Bytes { let mut o = BytesMut::with_capacity(64); o.put_u16_le(cells.len() as u16);
     for c in cells { match c { StoredCell::Inline(d) => match d {
             Datum::Null => o.put_u8(CELL_NULL), Datum::Bool(b) => { o.put_u8(CELL_BOOL); o.put_u8(u8::from(*b)); }
             Datum::Int64(i) => { o.put_u8(CELL_INT64); o.put_i64_le(*i); } Datum::Float64(f) => { o.put_u8(CELL_FLOAT64); o.put_f64_le(*f); }
+            Datum::UInt64(u) => { o.put_u8(CELL_UINT64); o.put_u64_le(*u); }
+            Datum::Enum(rank,label) => { o.put_u8(CELL_ENUM); o.put_u32_le(2+label.len() as u32); o.put_u16_le(*rank); o.put_slice(label.as_bytes()); }
+            Datum::WideDecimal(d) => { let s = d.to_plain_string(); o.put_u8(CELL_WIDE_DECIMAL); o.put_u32_le(s.len() as u32); o.put_slice(s.as_bytes()); }
             Datum::Decimal(d) => { o.put_u8(CELL_DECIMAL); o.put_slice(&d.serialize()); }
             Datum::String(s) => { o.put_u8(CELL_STRING); o.put_u32_le(s.len() as u32); o.put_slice(s.as_bytes()); }
             Datum::Bytes(b) => { o.put_u8(CELL_BYTES); o.put_u32_le(b.len() as u32); o.put_slice(b); }
@@ -232,13 +280,27 @@ fn decode_cells_core(raw: &[u8], owner: Option<&Bytes>, needed: Option<&[bool]>,
     let slice_b = |s: usize, l: usize| owner.map_or_else(|| Bytes::copy_from_slice(&raw[s..s + l]), |b| b.slice(s..s + l));
     let rd_len = |p: &mut usize| -> DbResult<usize> { Ok(u32::from_le_bytes(take(raw, p, 4)?.try_into().unwrap()) as usize) };
     for idx in 0..count { let tag = take(raw, &mut pos, 1)?[0]; if !needed.is_none_or(|m| m.get(idx).copied().unwrap_or(false)) {
-            let skip = match tag { CELL_NULL => 0, CELL_BOOL => 1, CELL_DATE => 4, CELL_INT64 | CELL_FLOAT64 | CELL_TIMESTAMP => 8,
-            CELL_JSONB_BLOB_REF => 14, CELL_DECIMAL => 16, CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => rd_len(&mut pos)?,
+            let skip = match tag { CELL_NULL => 0, CELL_BOOL => 1, CELL_DATE => 4, CELL_UINT64 | CELL_INT64 | CELL_FLOAT64 | CELL_TIMESTAMP => 8,
+            CELL_JSONB_BLOB_REF => 14, CELL_DECIMAL => 16, CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => rd_len(&mut pos)?,
             o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))), };
             let _ = take(raw, &mut pos, skip)?; on_cell(idx, StoredCell::Inline(Datum::Null)); continue; } on_cell(idx, match tag {
             CELL_NULL => StoredCell::Inline(Datum::Null), CELL_BOOL => StoredCell::Inline(Datum::Bool(take(raw, &mut pos, 1)?[0] != 0)),
             CELL_INT64 => StoredCell::Inline(Datum::Int64(i64::from_le_bytes(take(raw, &mut pos, 8)?.try_into().unwrap()))),
             CELL_FLOAT64 => StoredCell::Inline(Datum::Float64(f64::from_le_bytes(take(raw, &mut pos, 8)?.try_into().unwrap()))),
+            CELL_UINT64 => StoredCell::Inline(Datum::UInt64(u64::from_le_bytes(take(raw,&mut pos,8)?.try_into().unwrap()))),
+            CELL_ENUM => {
+                let len = rd_len(&mut pos)?;
+                let payload = take(raw,&mut pos,len)?;
+                let label = payload.get(2..).and_then(|s| std::str::from_utf8(s).ok()).ok_or_else(|| DbError::Corruption("invalid ENUM payload".into()))?;
+                StoredCell::Inline(Datum::Enum(u16::from_le_bytes(payload[..2].try_into().unwrap()),label.into()))
+            }
+            CELL_WIDE_DECIMAL => {
+                let len = rd_len(&mut pos)?;
+                let d = std::str::from_utf8(take(raw,&mut pos,len)?).ok()
+                    .filter(|s| !s.contains(['e','E']))
+                    .and_then(|s| s.parse().ok()).ok_or_else(|| DbError::Corruption("invalid wide decimal".into()))?;
+                StoredCell::Inline(Datum::WideDecimal(d))
+            }
             CELL_DECIMAL => {
                 let b: [u8; 16] = take(raw, &mut pos, 16)?.try_into().unwrap();
                 if b[0] != 0 || b[1] != 0 || b[2] > 28 || (b[3] & 0x7f) != 0 {

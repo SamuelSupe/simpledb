@@ -86,7 +86,7 @@ pub struct TableStats {
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct DatabaseSchema { pub db_id: DatabaseId, pub name: String }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct GeneratedColumnDef { pub expr_sql: String, pub stored: bool }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColumnDef { pub col_id: u16, pub name: String, pub data_type: DataType, pub nullable: bool, pub default_expr_sql: Option<String>, pub auto_increment: bool, pub generated: Option<GeneratedColumnDef>, #[serde(default)] pub collation: Collation }
+pub struct ColumnDef { pub col_id: u16, pub name: String, pub data_type: DataType, pub nullable: bool, pub default_expr_sql: Option<String>, #[serde(default)] pub on_update_precision: Option<u8>, pub auto_increment: bool, pub generated: Option<GeneratedColumnDef>, #[serde(default)] pub collation: Collation }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct InvertedIndexOptions { pub max_depth: usize, pub exclude_paths: Vec<String> }
 impl Default for InvertedIndexOptions { fn default() -> Self { Self { max_depth: 12, exclude_paths: Vec::new() } } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)] #[serde(rename_all = "snake_case")] pub enum IndexState { WriteOnly, #[default] Ready }
@@ -101,7 +101,7 @@ impl ReferentialAction { pub fn sql_name(self) -> &'static str { match self { Se
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")] pub enum TriggerEvent { Insert, Update, Delete }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct TriggerSchema { pub db_id: DatabaseId, pub name: String, pub table_name: String, pub timing: TriggerTiming, pub event: TriggerEvent, pub body_sql: String }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct TableSchema {
-    pub table_id: TableId, pub db_id: DatabaseId, pub name: String, pub columns: Vec<ColumnDef>, pub primary_key: Vec<String>, pub has_implicit_rowid: bool,
+    #[serde(default)] pub default_collation: Collation, pub table_id: TableId, pub db_id: DatabaseId, pub name: String, pub columns: Vec<ColumnDef>, pub primary_key: Vec<String>, pub has_implicit_rowid: bool,
     pub indexes: Vec<IndexDef>, #[serde(default)] pub foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] pub check_constraints: Vec<CheckConstraintDef>,
     #[serde(default)] pub has_inbound_fks: bool, #[serde(default)] pub has_triggers: bool, pub next_col_id: u16, pub next_index_id: IndexId, pub blob_inline_threshold_bytes: usize,
     }
@@ -130,11 +130,12 @@ impl TableSchema {
         let q = |s: &str| format!("`{}`", s.replace('`', "``"));
         let fmt = |v: &[String]| v.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
         let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| { let mut s = format!("{} {}", q(&c.name), c.data_type);
-            if c.collation.is_case_insensitive() { s.push_str(&format!(" COLLATE {}", c.collation.sql_name())); }
+            if matches!(c.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) && c.collation != self.default_collation { s.push_str(&format!(" COLLATE {}", c.collation.sql_name())); }
             if let Some(g) = &c.generated { s.push_str(&format!(" GENERATED ALWAYS AS ({}) {}", g.expr_sql, if g.stored { "STORED" } else { "VIRTUAL" })); }
             if !c.nullable { s.push_str(" NOT NULL"); }
             if c.auto_increment { s.push_str(" AUTO_INCREMENT"); }
-            if let Some(d) = &c.default_expr_sql { s.push_str(&format!(" DEFAULT {d}")); } s }).collect();
+            if let Some(d) = &c.default_expr_sql { s.push_str(&format!(" DEFAULT {d}")); }
+            if let Some(p) = c.on_update_precision { s.push_str(&format!(" ON UPDATE CURRENT_TIMESTAMP({p})")); } s }).collect();
         if !self.has_implicit_rowid && !self.primary_key.is_empty() { parts.push(format!("PRIMARY KEY ({})", fmt(&self.primary_key))); }
         for idx in self.indexes.iter().filter(|i| i.state == IndexState::Ready) { let u = if idx.is_unique { "UNIQUE " } else { "" };
             parts.push(match &idx.kind { IndexKind::BTree => format!("{u}KEY {} ({})", q(&idx.name), fmt(&idx.columns)),
@@ -145,4 +146,4 @@ impl TableSchema {
             for fk in &self.foreign_keys { parts.push(format!("CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}", q(&fk.name), fmt(&fk.columns), q(&fk.ref_table), fmt(&fk.ref_columns), fk.on_delete.sql_name(), fk.on_update.sql_name())); }
         }
         for ck in &self.check_constraints { parts.push(format!("CONSTRAINT {} CHECK ({})", q(&ck.name), ck.expr_sql)); }
-        format!("CREATE TABLE {} (\n  {}\n)", q(&self.name), parts.join(",\n  ")) } }
+        format!("CREATE TABLE {} (\n  {}\n) COLLATE={}", q(&self.name), parts.join(",\n  "), self.default_collation.sql_name()) } }

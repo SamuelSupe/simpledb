@@ -250,7 +250,7 @@ class TestDbApiAndSqlAlchemyDialect(unittest.TestCase):
         try:
             begun = [0]
             tx1_calls = [0]
-            def fake_begin_tx(read_only=False):
+            def fake_begin_tx(read_only=False, isolation=None):
                 begun[0] += 1
                 tx = SimpleDbTransaction(conn._client, f"tx-{begun[0]}", 10, 30)
                 if begun[0] == 1:
@@ -366,6 +366,46 @@ class TestDbApiAndSqlAlchemyDialect(unittest.TestCase):
             self.assertEqual(rest, [(2, "Bob", 80), (3, "Cara", 95)])
         finally:
             conn.close()
+
+    @unittest.skipUnless(os.environ.get("SIMPLEDB_URL"), "SIMPLEDB_URL not set")
+    def test_live_sqlalchemy_types_transactions_and_named_locks(self):
+        from datetime import datetime
+        from decimal import Decimal
+        from uuid import uuid4
+        from urllib.parse import urlparse
+        try:
+            from sqlalchemy import Column, DateTime, Integer, JSON, LargeBinary, MetaData, Numeric, Table, create_engine, func, select, text
+        except ImportError:
+            self.skipTest("SQLAlchemy not installed")
+        from simpledb_sdk import register_sqlalchemy_dialect
+
+        register_sqlalchemy_dialect()
+        endpoint = urlparse(os.environ["SIMPLEDB_URL"])
+        tls = "?tls=true" if endpoint.scheme == "https" else ""
+        engine = create_engine(f"simpledb+http://{endpoint.netloc}/default{tls}", pool_pre_ping=True)
+        self.addCleanup(engine.dispose)
+        name = "orm_" + uuid4().hex
+        metadata = MetaData()
+        table = Table(name, metadata, Column("id", Integer, primary_key=True), Column("payload", LargeBinary),
+                      Column("doc", JSON), Column("amount", Numeric(38, 12)), Column("ts", DateTime))
+        now = datetime(2026, 1, 15, 10, 30, 45)
+        amount = Decimal("12345678901234567890123456.123456789012")
+        metadata.create_all(engine, checkfirst=False)
+        self.addCleanup(metadata.drop_all, engine, checkfirst=False)
+        with engine.connect() as a, engine.connect() as b:
+            a = a.execution_options(isolation_level="REPEATABLE READ")
+            a.execute(table.insert(), {"payload": b"\xff\xc3\xa9", "doc": {"scope": [2]}, "amount": amount, "ts": now})
+            self.assertEqual(a.execute(select(table.c.payload, table.c.doc, table.c.amount, table.c.ts,
+                                              func.length(table.c.payload))).one(),
+                             (b"\xff\xc3\xa9", {"scope": [2]}, amount, now, 3))
+            self.assertEqual(a.execute(select(func.sum(table.c.amount)).group_by(table.c.id)).scalar_one(), amount)
+            acquire = text("SELECT GET_LOCK(:name, 0)")
+            self.assertEqual(a.execute(acquire, {"name": name}).scalar_one(), 1)
+            a.rollback()
+            self.assertIsNone(b.execute(select(table.c.id)).first())
+            self.assertEqual(b.execute(acquire, {"name": name}).scalar_one(), 0)
+            a.invalidate()
+            self.assertEqual(b.execute(acquire, {"name": name}).scalar_one(), 1)
 
 
 if __name__ == "__main__":

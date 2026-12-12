@@ -227,7 +227,7 @@ async fn test_v18_txn_lock_kill_cancellable_nonblocking_list_stats_and_autoinc_e
     assert!(saved.is_some());
     // Dropping table under StrictSnapshot must succeed despite concurrent stats write!
     sql.execute(&tc, QueryRequestOpts { tx_id: Some(st_tok.tx_id), ..default_opts() }, "DROP TABLE st_t", &[]).await.unwrap();
-    txn_mgr.commit(tc.tenant_id, st_tok.tx_id, Durability::Sync, None).await.unwrap();
+
     // Stale auto-analyze trying to save stats for the dropped table MUST return Ok(None) and NOT resurrect stats!
     let res2 = catalog
         .save_table_stats_checked(

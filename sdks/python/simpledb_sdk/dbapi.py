@@ -1,6 +1,8 @@
 """PEP 249 (DB-API 2.0) compliant synchronous driver for SimpleDB over HTTP/2 & mTLS."""
 from __future__ import annotations
 
+import datetime
+from decimal import Decimal
 import http.client
 import socket
 import urllib.error
@@ -13,6 +15,7 @@ _TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, socket.timeout, http.c
 apilevel = "2.0"
 threadsafety = 1
 paramstyle = "format"
+Binary = bytes
 
 
 class Warning(Exception):
@@ -153,6 +156,15 @@ def convert_format_placeholders(sql: str, unescape_quoted_percent: bool = False)
     return "".join(out)
 
 
+_RESULT_DECODERS = {
+    "BLOB": bytes.fromhex,
+    "DECIMAL": Decimal,
+    "DATE": datetime.date.fromisoformat,
+    "DATETIME": datetime.datetime.fromisoformat,
+    "TIMESTAMP": datetime.datetime.fromisoformat,
+}
+
+
 class Cursor:
     def __init__(self, conn: "Connection") -> None:
         self._conn = conn
@@ -184,7 +196,12 @@ class Cursor:
                 (c.get("name"), c.get("type") or c.get("data_type"), None, None, None, None, True)
                 for c in res.columns
             ]
-            self._rows = [tuple(r) for r in res.rows]
+            decoders = [_RESULT_DECODERS.get((c[1] or "").partition("(")[0].upper()) for c in self.description]
+            self._rows = [
+                tuple(decode(value) if decode and isinstance(value, str) else value
+                      for decode, value in zip(decoders, row))
+                for row in res.rows
+            ]
             self.rowcount = len(self._rows)
         else:
             self.description = None
@@ -291,6 +308,7 @@ class Connection:
         database: str = "default",
         api_key: Optional[str] = None,
         autocommit: bool = False,
+        sql_session: bool = False,
         read_only: bool = False,
         ca_cert: Optional[str] = None,
         client_cert: Optional[str] = None,
@@ -305,6 +323,14 @@ class Connection:
             tls_client_cert=client_cert,
             tls_client_key=client_key,
         )
+        self.isolation_level = "REPEATABLE READ"
+        if sql_session:
+            try:
+                self._client.open_sql_session()
+            except SimpleDbError as e:
+                raise _map_error(e) from e
+            except _TRANSPORT_ERRORS as e:
+                raise _map_transport_error(e) from e
         self._autocommit = autocommit
         self.read_only = read_only
         self._tx: Optional[SimpleDbTransaction] = None
@@ -331,7 +357,7 @@ class Connection:
                 self.commit()
             return self._client.query(sql, params)
         if self._tx is None:
-            self._tx = self._client.begin_tx(read_only=self.read_only)
+            self._tx = self._client.begin_tx(read_only=self.read_only, isolation=self.isolation_level.lower().replace(" ", "_"))
         try:
             return self._tx.query(sql, params)
         except SimpleDbError as err:
@@ -349,7 +375,10 @@ class Connection:
         if self._closed:
             raise InterfaceError("connection is closed")
         try:
-            self._client.health()
+            if self._client.sql_session_id is None:
+                self._client.health()
+            else:
+                self._client.query("SELECT 1")
         except SimpleDbError as e:
             raise _map_error(e) from e
         except _TRANSPORT_ERRORS as e:
@@ -402,6 +431,12 @@ class Connection:
                     pass
                 self._tx = None
             self._closed = True
+            try:
+                self._client.close_sql_session()
+            except SimpleDbError as e:
+                raise _map_error(e) from e
+            except _TRANSPORT_ERRORS as e:
+                raise _map_transport_error(e) from e
 
     def __enter__(self) -> "Connection":
         return self
@@ -423,6 +458,7 @@ def connect(
     database: str = "default",
     api_key: Optional[str] = None,
     autocommit: bool = False,
+    sql_session: bool = False,
     read_only: bool = False,
     ca_cert: Optional[str] = None,
     client_cert: Optional[str] = None,
@@ -434,6 +470,7 @@ def connect(
         database=database,
         api_key=api_key,
         autocommit=autocommit,
+        sql_session=sql_session,
         read_only=read_only,
         ca_cert=ca_cert,
         client_cert=client_cert,

@@ -55,6 +55,7 @@ impl QueryResponse { pub fn from_output(o: ExecutionOutput, node_role: NodeRole,
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct HealthResponse { pub status: String, pub role: NodeRole, pub cell_id: String, pub visible_lsn: Lsn, pub writer_epoch: Epoch, pub active_txns: usize }
 #[derive(Debug, Clone, Serialize, Deserialize)] pub struct ColumnSchemaSummary {
     pub name: String, pub data_type: String, pub nullable: bool, pub primary_key: bool, pub auto_increment: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub on_update_precision: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")] pub default_expr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub generated_expr: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub generated_stored: Option<bool>, pub collation: String, }
@@ -81,7 +82,7 @@ impl TableSchemaSummary { pub fn from_schema(s: &TableSchema) -> Self {
         let columns = s.visible_columns().into_iter().map(|(_, c)| ColumnSchemaSummary {
             name: c.name.clone(), data_type: c.data_type.to_string(), nullable: c.nullable,
             primary_key: !s.has_implicit_rowid && s.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&c.name)),
-            auto_increment: c.auto_increment, default_expr: c.default_expr_sql.clone(),
+            on_update_precision: c.on_update_precision, auto_increment: c.auto_increment, default_expr: c.default_expr_sql.clone(),
             generated_expr: c.generated.as_ref().map(|g| g.expr_sql.clone()), generated_stored: c.generated.as_ref().map(|g| g.stored),
             collation: c.collation.sql_name().into(), }).collect(); Self {
             name: s.name.clone(), columns, primary_key: if s.has_implicit_rowid { Vec::new() } else { s.primary_key.clone() },

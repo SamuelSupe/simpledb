@@ -11,6 +11,10 @@ requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
 dependencies = []
 
+[project.entry-points."sqlalchemy.dialects"]
+"simpledb.http" = "simpledb_sdk.sqlalchemy_dialect:SimpleDbDialect"
+simpledb = "simpledb_sdk.sqlalchemy_dialect:SimpleDbDialect"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["simpledb_sdk*"]

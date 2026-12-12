@@ -435,7 +435,27 @@ fn eval_single_window(func: &Function, rows: &[Row], scope: &RowScope, qos: &cra
                     out[ri] = Datum::Int64(if lo > hi || lo >= plen { 0 } else { let hi = hi.min(plen - 1); (prefix_nn[hi + 1] - prefix_nn[lo]) as i64 });
                 }
             } } "SUM" | "AVG" => { let vs = arg0_vals.as_ref().ok_or_else(|| DbError::SemanticError(format!("{fname} requires argument")))?;
-            if is_distinct {
+            if vs.iter().any(|v| matches!(v,Datum::WideDecimal(_))) {
+                let mut sums = vec![bigdecimal::BigDecimal::from(0)];
+                let mut counts = vec![0_u64];
+                for (p,v) in vs.iter().enumerate() {
+                    let n = is_inc(p).then(|| v.as_big_decimal()).flatten();
+                    counts.push(counts[p] + u64::from(n.is_some()));
+                    sums.push(&sums[p] + n.unwrap_or_default());
+                }
+                for (pos,&ri) in part.iter().enumerate() {
+                    qos.check_deadline()?;
+                    let (lo,hi) = get_bounds(pos)?;
+                    if lo > hi || lo >= plen { out[ri] = Datum::Null; continue; }
+                    let end = hi.min(plen-1)+1;
+                    let (sum,count) = if is_distinct {
+                        let vals: HashSet<_> = (lo..end).filter(|&i| is_inc(i)).filter_map(|i| vs[i].as_big_decimal()).collect();
+                        let count = vals.len() as u64;
+                        (vals.into_iter().sum(), count)
+                    } else { (&sums[end]-&sums[lo], counts[end]-counts[lo]) };
+                    out[ri] = if count == 0 { Datum::Null } else { Datum::exact_decimal(if fname == "AVG" { (sum/bigdecimal::BigDecimal::from(count)).round(38).normalized() } else { sum }) };
+                }
+            } else if is_distinct {
                 for (pos, &ri) in part.iter().enumerate() {
                     if pos & 255 == 0 { qos.check_deadline()?; }
                     let (lo, hi) = get_bounds(pos)?;
@@ -585,7 +605,7 @@ fn resolve_frame_bounds(frame: &CompiledFrame, pos: usize, plen: usize, peer_lo:
     match (va.is_null(), vb.is_null()) { (true, true) => Ordering::Equal,
         (true, false) => if nulls_first.unwrap_or(asc) { Ordering::Less } else { Ordering::Greater },
         (false, true) => if nulls_first.unwrap_or(asc) { Ordering::Greater } else { Ordering::Less }, (false, false) => {
-            let o = if col.is_case_insensitive() && matches!((va, vb), (Datum::String(_), Datum::String(_))) { cmp_datum_collation(va, vb, col) } else { va.cmp_total(vb) };
+            let o = if let (Datum::Enum(a,_), Datum::Enum(b,_)) = (va,vb) { a.cmp(b) } else if col.is_case_insensitive() && matches!((va, vb), (Datum::String(_), Datum::String(_))) { cmp_datum_collation(va, vb, col) } else { va.cmp_total(vb) };
             if asc { o } else { o.reverse() } } } }
 fn cmp_datum_slices(a: &[Datum], b: &[Datum], dirs: &[(bool, Option<bool>)], cols: &[Collation]) -> Ordering {
     for (((va, vb), &(asc, nf)), &col) in a.iter().zip(b).zip(dirs).zip(cols) { let o = cmp_one_datum(va, vb, asc, nf, col);

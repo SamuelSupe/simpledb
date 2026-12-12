@@ -249,6 +249,11 @@ pub(crate) fn canonicalize_functional_datum(val: Datum) -> Datum { match val { D
             if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0 { return Datum::Int64(f as i64); }
             if let Ok(dec) = rust_decimal::Decimal::try_from(f) && CanonicalNum::from_decimal(dec) == CanonicalNum::from_f64(f) { return Datum::Decimal(dec.normalize()); }
             Datum::Float64(f) }
+        Datum::WideDecimal(d) => match Datum::exact_decimal(d.normalized()) {
+            Datum::Decimal(narrow) => canonicalize_functional_datum(Datum::Decimal(narrow)),
+            wide => wide,
+        },
+        Datum::UInt64(u) => canonicalize_functional_datum(Datum::Decimal(u.into())),
         Datum::Decimal(dec) => if dec.fract().is_zero() && let Some(i) = dec.to_i64() { Datum::Int64(i) } else { Datum::Decimal(dec.normalize()) },
         other => other, } }
 fn eval_index_values(schema: &TableSchema, idx: &IndexDef, row: &Row) -> DbResult<Vec<Datum>> { match &idx.kind {

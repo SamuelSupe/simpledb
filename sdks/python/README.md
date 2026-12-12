@@ -28,3 +28,19 @@ with db.transaction() as tx:
     tx.query("UPDATE accounts SET bal = bal - ? WHERE id = ?", [100, 1])
     tx.query("UPDATE accounts SET bal = bal + ? WHERE id = ?", [100, 2])
 ```
+
+
+## SQLAlchemy
+
+Install this package and SQLAlchemy 2.x in the application environment. SQLAlchemy discovers the HTTP dialect from the installed package.
+
+```python
+from sqlalchemy import create_engine, text
+
+engine = create_engine("simpledb+http://127.0.0.1:8000/default", pool_pre_ping=True)
+with engine.begin() as conn:
+    rows = conn.execute(text("SELECT id FROM orders WHERE amount > :minimum"), {"minimum": 100})
+    print(rows.all())
+```
+
+The URL username selects a tenant and its password supplies the API key. Add `?tls=true` for HTTPS. Each physical pooled connection owns an HTTP SQL session. A named lock survives a commit and a pool check-in. Release it explicitly before returning the connection to the pool. Closing the physical connection releases its locks. Supported SQLAlchemy isolation levels are `REPEATABLE READ`, `READ COMMITTED`, and `AUTOCOMMIT`.

@@ -147,7 +147,7 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
         .unwrap();
     assert!(cur_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "future_tbl"));
 
-    // 4. Interactive tx uncommitted DDL visibility on GET /v1/schema
+    // 4. Implicit DDL commit visibility on GET /v1/schema
     let begin: Value = http.post(format!("{}/v1/tx/begin", router.url())).json(&json!({})).send().await.unwrap().json().await.unwrap();
     let tx_id = begin["tx_id"].as_str().unwrap();
     let tx_ddl = http
@@ -159,17 +159,6 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
         .unwrap();
     assert_eq!(tx_ddl.status(), 200);
 
-    let inside_tx_schema: Value = http
-        .get(format!("{}/v1/schema?database=app_db", router.url()))
-        .header("x-tx-id", tx_id)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(inside_tx_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "tx_temp_tbl"));
-
     let outside_tx_schema: Value = http
         .get(format!("{}/v1/schema?database=app_db", router.url()))
         .send()
@@ -178,10 +167,10 @@ async fn test_embedded_ui_and_structured_schema_e2e() {
         .json()
         .await
         .unwrap();
-    assert!(!outside_tx_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "tx_temp_tbl"));
+    assert!(outside_tx_schema["tables"].as_array().unwrap().iter().any(|t| t["name"] == "tx_temp_tbl"));
 
     let rb = http.post(format!("{}/v1/tx/rollback", router.url())).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
-    assert_eq!(rb.status(), 200);
+    assert!(!rb.status().is_success());
 
     router.shutdown().await;
     replica.shutdown().await;

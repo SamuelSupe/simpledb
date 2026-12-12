@@ -59,7 +59,7 @@ async fn test_analyze_table_cbo_histograms_and_multi_index_selection() {
     assert_eq!(stats.row_count, 250);
     let status_st = stats.columns.get("status").unwrap();
     assert_eq!(status_st.ndv, 2);
-    assert!(status_st.mcv.iter().any(|(d, c)| d == &Datum::String("active".into()) && *c >= 200));
+    assert!(status_st.mcv.iter().any(|(d, c)| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case("active")) && *c >= 200));
     let score_st = stats.columns.get("score").unwrap();
     assert!(!score_st.histogram.is_empty());
 

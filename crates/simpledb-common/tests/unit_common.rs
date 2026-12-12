@@ -20,6 +20,14 @@ fn memcomparable_ordering_invariants() {
     let ed: Vec<_> = decs.iter().map(|s| enc(&Datum::Decimal(Decimal::from_str(s).unwrap()))).collect();
     for w in ed.windows(2) { assert!(w[0] < w[1]); }
     for (&o, e) in decs.iter().zip(&ed) { let (d, r) = decode_datum_memcomparable(e).unwrap(); assert!(r.is_empty() && d == Datum::Decimal(Decimal::from_str(o).unwrap())); }
+    let wide = ["-99999999999999999999999999.999999999999", "-0.00000000000000000000000000000000000001",
+        "0", "12345678901234567890123456.123456789012", "99999999999999999999999999999999999999",
+        "10000000000000000000000000000000000000001"].map(|s| Datum::WideDecimal(s.parse().unwrap()));
+    let keys = wide.each_ref().map(enc);
+    assert!(keys.windows(2).all(|w| w[0] < w[1]));
+    for (value, key) in wide.iter().zip(&keys) {
+        assert_eq!(decode_datum_memcomparable(key).unwrap(), (value.clone(), &[][..]));
+    }
 }
 
 #[test]

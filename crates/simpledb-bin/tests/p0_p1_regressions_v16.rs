@@ -130,7 +130,7 @@ async fn test_v16_sql_parser_window_collation_subquery_and_views() {
     assert_eq!(deep_res.rows[0][2], Datum::Bool(false));
 
     // 3. DECIMAL(p, s) bounds validation
-    assert!(cli.query("CREATE TABLE bad_dec1 (id INT PRIMARY KEY, d DECIMAL(35, 2))", vec![]).await.is_err());
+    assert!(cli.query("CREATE TABLE bad_dec1 (id INT PRIMARY KEY, d DECIMAL(39, 2))", vec![]).await.is_err());
     assert!(cli.query("CREATE TABLE bad_dec2 (id INT PRIMARY KEY, d DECIMAL(5, 8))", vec![]).await.is_err());
     cli.query("CREATE TABLE ok_dec (id INT PRIMARY KEY, d DECIMAL(29, 4))", vec![]).await.unwrap();
 
@@ -405,7 +405,7 @@ async fn test_v16_sql_dml_ddl_fk_indexes_triggers_and_locking() {
     // 8. DROP TABLE child, parent inside one statement succeeds (sees in-tx dropped child)
     sql.execute(&tc, qopt(None), "DROP TABLE mf_c, mf_p", &[]).await.unwrap();
 
-    // 9. Trigger created inside interactive tx fires immediately in same tx
+    // 9. CREATE TRIGGER commits the interactive transaction; subsequent writes observe it.
     sql.execute(&tc, qopt(None), "CREATE TABLE trig_src (id INT PRIMARY KEY)", &[]).await.unwrap();
     sql.execute(&tc, qopt(None), "CREATE TABLE trig_log (v INT PRIMARY KEY)", &[]).await.unwrap();
     let (ttok, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
@@ -417,6 +417,7 @@ async fn test_v16_sql_dml_ddl_fk_indexes_triggers_and_locking() {
     )
     .await
     .unwrap();
+    let (ttok, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
     sql.execute(&tc, qopt(Some(ttok.tx_id)), "INSERT INTO trig_src VALUES (77)", &[]).await.unwrap();
     let tlog = sql.execute(&tc, qopt(Some(ttok.tx_id)), "SELECT v FROM trig_log", &[]).await.unwrap();
     assert_eq!(rows_to_json(&tlog.rows), vec![vec![json!(77)]]);
