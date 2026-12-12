@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf}; use std::sync::{Arc, OnceLock, Weak}; use std::sync::atomic::{AtomicU64, Ordering}; use bytes::Bytes; use moka::notification::RemovalCause; use moka::sync::Cache;
-use simpledb_common::fnv1a_64; use tokio::sync::Semaphore; use ulid::Ulid; use crate::sstable::{DecodedBlock, SstFooterMeta};
+use simpledb_common::fnv1a_64; use tokio::sync::Semaphore; use ulid::Ulid; use crate::sstable::{DecodedBlock, SstFooterMeta, decode_data_block};
 static L2_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[inline] pub fn sst_id_key(id: &str) -> u128 { Ulid::from_string(id).map_or_else(|_| ((fnv1a_64(id.as_bytes()) as u128) << 64) | (id.len() as u128), |u| u.0) }
 #[inline] fn l2_rel_path(sst_id: &str, offset: u64) -> String { format!("{:02x}/{sst_id}_{offset}.blk", (fnv1a_64(sst_id.as_bytes()) & 0xFF) as u8) }
@@ -16,10 +16,65 @@ fn hydrate_l2_dir(root: &Path, idx: &Cache<String, u32>) { let Ok(entries) = std
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] pub struct BlockCacheKey { pub sst_id: u128, pub offset: u64 }
 #[derive(Debug, Clone, Default)]
 pub struct CacheMetricsSnapshot { pub block_hits_l1: u64, pub block_hits_l2: u64, pub block_misses: u64, pub meta_hits: u64, pub meta_misses: u64 }
-#[derive(Clone)] pub struct TieredCache { l1_blocks: Cache<BlockCacheKey, Arc<DecodedBlock>>, l1_meta: Cache<u128, Arc<SstFooterMeta>>,
+// Freshly uploaded blocks share the normal L1 budget. Keep them compressed
+// until the first lookup, so a write-only workload need not decode an SST.
+#[derive(Clone)]
+enum CachedBlock {
+    Encoded(Bytes),
+    Decoded(Arc<ResidentBlock>),
+}
+
+struct ResidentBlock {
+    data: Arc<DecodedBlock>,
+    first: OnceLock<Box<[u16]>>,
+}
+
+impl ResidentBlock {
+    fn new(data: Arc<DecodedBlock>) -> Arc<Self> {
+        Arc::new(Self { data, first: OnceLock::new() })
+    }
+
+    fn slots(&self) -> usize {
+        let n = self.data.entries.len();
+        // Bound construction work on the reader and reserve at most four
+        // bytes per row in the normal block cache, even before first use.
+        if (16..=4096).contains(&n) && self.data.approx_bytes <= 512 * 1024 {
+            n.next_power_of_two()
+        } else {
+            0
+        }
+    }
+
+    fn hint(&self, hash: u64) -> Option<usize> {
+        let slots = self.slots();
+        if slots == 0 { return None; }
+        let mask = slots - 1;
+        let first = self.first.get_or_init(|| {
+            let mut first = vec![0u16; slots];
+            // Internal keys sort newest first. Never replace a slot, even
+            // for an older version of the same key. A collision is a miss.
+            for (position, (raw, _)) in self.data.entries.iter().enumerate() {
+                let Ok((key, _)) = simpledb_common::codec::decode_mvcc_key(raw) else { continue; };
+                let slot = crate::bloom::double_hash(key).0 as usize & mask;
+                if first[slot] == 0 { first[slot] = (position + 1) as u16; }
+            }
+            first.into_boxed_slice()
+        });
+        (first[hash as usize & mask] as usize).checked_sub(1)
+    }
+}
+#[derive(Clone)] pub struct TieredCache { l1_blocks: Cache<BlockCacheKey, CachedBlock>, l1_meta: Cache<u128, Arc<SstFooterMeta>>,
     l2_dir: Option<PathBuf>, l2_index: Option<Arc<Cache<String, u32>>>, l2_write_sem: Arc<Semaphore>, counters: Arc<[AtomicU64; 5]>, }
 impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Option<String>) -> Self {
-        let l1_blocks = Cache::builder().max_capacity(block_cache_bytes.max(1024 * 1024)).weigher(|_: &BlockCacheKey, v: &Arc<DecodedBlock>| v.approx_bytes.try_into().unwrap_or(u32::MAX)).build();
+        let l1_blocks = Cache::builder().max_capacity(block_cache_bytes.max(1024 * 1024))
+            .weigher(|_: &BlockCacheKey, v: &CachedBlock| {
+                let weight = match v {
+                    CachedBlock::Encoded(data) => data.len(),
+                    CachedBlock::Decoded(block) => block.data.approx_bytes.saturating_add(
+                        std::mem::size_of::<ResidentBlock>() + 2 * block.slots()),
+                };
+                weight.try_into().unwrap_or(u32::MAX)
+            }).build();
         let l2_dir = local_disk_cache_dir.map(PathBuf::from); let l2_index = l2_dir.as_ref().map(|dir| {
             let _ = std::fs::create_dir_all(dir); let evict_dir = dir.clone();
             let cache_ref: Arc<OnceLock<Weak<Cache<String, u32>>>> = Arc::new(OnceLock::new());
@@ -51,8 +106,42 @@ impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Opti
     #[inline] pub fn get_meta(&self, sst_id_num: u128) -> Option<Arc<SstFooterMeta>> {
         match self.l1_meta.get(&sst_id_num) { Some(m) => { self.counters[3].fetch_add(1, Ordering::Relaxed); Some(m) } None => { self.counters[4].fetch_add(1, Ordering::Relaxed); None } }
         } pub fn put_meta(&self, sst_id_num: u128, meta: Arc<SstFooterMeta>) { self.l1_meta.insert(sst_id_num, meta); }
+    pub(crate) fn put_encoded(&self, key: BlockCacheKey, data: Bytes) {
+        self.l1_blocks.insert(key, CachedBlock::Encoded(data));
+    }
+    // A popular input SST can keep winning admission over its replacement.
+    // Existing readers retain their own footer and can reload any evicted
+    // blocks from the immutable file until normal storage GC reclaims it.
+    pub(crate) async fn retire_sst(&self, id: &str) -> usize {
+        let sst_id = sst_id_key(id);
+        let Some(footer) = self.l1_meta.remove(&sst_id) else { return 0; };
+        let mut removed = 0;
+        for (index, block) in footer.index.iter().enumerate() {
+            if index > 0 && index % 128 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let key = BlockCacheKey { sst_id, offset: block.offset };
+            removed += usize::from(self.l1_blocks.remove(&key).is_some());
+        }
+        removed
+    }
     #[inline] pub fn get_decoded_l1(&self, key: BlockCacheKey) -> Option<Arc<DecodedBlock>> {
-        self.l1_blocks.get(&key).inspect(|_| { self.counters[0].fetch_add(1, Ordering::Relaxed); }) }
+        self.get_block(key, None).map(|(data, _)| data)
+    }
+    pub(crate) fn get_block(&self, key: BlockCacheKey, hash: Option<u64>) -> Option<(Arc<DecodedBlock>, Option<usize>)> {
+        let block = match self.l1_blocks.get(&key)? {
+            CachedBlock::Decoded(block) => block,
+            CachedBlock::Encoded(data) => {
+                // On a bad cache entry fall through to the durable read path.
+                let block = ResidentBlock::new(Arc::new(decode_data_block(&data).ok()?));
+                self.l1_blocks.insert(key, CachedBlock::Decoded(block.clone()));
+                block
+            }
+        };
+        self.counters[0].fetch_add(1, Ordering::Relaxed);
+        let hint = hash.and_then(|h| block.hint(h));
+        Some((block.data.clone(), hint))
+    }
     pub async fn get_raw_l2(&self, sst_id: &str, offset: u64) -> Option<Bytes> { if let Some(dir) = &self.l2_dir {
             for rel in [l2_rel_path(sst_id, offset), format!("{sst_id}_{offset}.blk")] {
             if let Some(idx) = &self.l2_index && idx.get(&rel).is_none() { continue; }
@@ -63,7 +152,7 @@ impl TieredCache { pub fn new(block_cache_bytes: u64, local_disk_cache_dir: Opti
         if let Some(dir) = &self.l2_dir { for rel in [l2_rel_path(sst_id, offset), format!("{sst_id}_{offset}.blk")] {
             if let Some(idx) = &self.l2_index { idx.invalidate(&rel); } let _ = tokio::fs::remove_file(dir.join(&rel)).await; } } }
     pub fn put_decoded(&self, key: BlockCacheKey, sst_id: &str, decoded: Arc<DecodedBlock>, raw_for_l2: Option<Bytes>) {
-        self.l1_blocks.insert(key, decoded); if let (Some(dir), Some(raw)) = (&self.l2_dir, raw_for_l2) {
+        self.l1_blocks.insert(key, CachedBlock::Decoded(ResidentBlock::new(decoded))); if let (Some(dir), Some(raw)) = (&self.l2_dir, raw_for_l2) {
             let rel = l2_rel_path(sst_id, key.offset); if self.l2_index.as_ref().is_some_and(|idx| idx.contains_key(&rel)) { return; }
             let Ok(permit) = self.l2_write_sem.clone().try_acquire_owned() else { return; }; let final_path = dir.join(&rel);
             let (bucket_dir, tmp_path, idx, sz) = (final_path.parent().map(Path::to_path_buf), dir.join(format!("{:02x}/.{sst_id}_{}.{}.tmp", (fnv1a_64(sst_id.as_bytes()) & 0xFF) as u8, key.offset, L2_TMP_SEQ.fetch_add(1, Ordering::Relaxed))), self.l2_index.clone(), raw.len().try_into().unwrap_or(u32::MAX));

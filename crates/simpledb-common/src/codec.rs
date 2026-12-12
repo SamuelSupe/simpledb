@@ -84,10 +84,13 @@ pub fn extract_pk_from_inverted_key(k: &[u8]) -> DbResult<&[u8]> {
     if k.len() < 24 { return Err(DbError::Corruption("inverted index key too short".into())); } skip_canonical_json_val(&k[23..]) }
 pub fn encode_blob_key(tid: TenantId, t: TableId, pk: &[u8], col: u16) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_BLOB), pk.len() + 2); b.put_slice(pk); b.put_u16(col); b.freeze() }
 pub fn encode_mvcc_key(uk: &[u8], ts: Lsn) -> Bytes { let mut b = BytesMut::with_capacity(uk.len() + 8); b.put_slice(uk); b.put_u64(!ts); b.freeze() }
-pub fn decode_mvcc_key(k: &[u8]) -> DbResult<(&[u8], Lsn)> {
+#[inline] pub fn decode_mvcc_key(k: &[u8]) -> DbResult<(&[u8], Lsn)> {
     if k.len() < 8 { return Err(DbError::Corruption("mvcc internal key < 8 bytes".into())); }
     let s = k.len() - 8; Ok((&k[..s], !u64::from_be_bytes(k[s..].try_into().unwrap()))) }
-#[inline] pub fn cmp_internal_key(a: &[u8], b: &[u8]) -> Ordering { if a.len() < 8 || b.len() < 8 { return a.cmp(b); }
+#[inline] pub fn cmp_internal_key(a: &[u8], b: &[u8]) -> Ordering {
+    // With aligned timestamp suffixes a byte comparison orders the user
+    // keys first and then the inverted timestamps. Prefix keys need a split.
+    if a.len() == b.len() || a.len() < 8 || b.len() < 8 { return a.cmp(b); }
     let ((au, at), (bu, bt)) = (a.split_at(a.len() - 8), b.split_at(b.len() - 8)); au.cmp(bu).then_with(|| at.cmp(bt)) }
 #[inline] pub fn cmp_internal_key_parts(raw: &[u8], uk: &[u8], ts: Lsn) -> Ordering { if raw.len() < 8 { return raw.cmp(uk); }
     let (ru, rt) = raw.split_at(raw.len() - 8); ru.cmp(uk).then_with(|| rt.cmp(&(!ts).to_be_bytes())) }
@@ -100,8 +103,8 @@ pub fn decode_mvcc_key(k: &[u8]) -> DbResult<(&[u8], Lsn)> {
     }
 impl PartialEq for InternalKey { fn eq(&self, o: &Self) -> bool { self.0 == o.0 } }
 impl Eq for InternalKey {}
-impl PartialOrd for InternalKey { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
-impl Ord for InternalKey { fn cmp(&self, o: &Self) -> Ordering { cmp_internal_key(&self.0, &o.0) } }
+impl PartialOrd for InternalKey { #[inline] fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for InternalKey { #[inline] fn cmp(&self, o: &Self) -> Ordering { cmp_internal_key(&self.0, &o.0) } }
 pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) { match d {
         Datum::Null => out.put_u8(MC_NULL), Datum::Bool(b) => { out.put_u8(MC_BOOL); out.put_u8(u8::from(*b)); }
         Datum::Int64(v) => { out.put_u8(MC_INT64); encode_i64_memcomparable(*v, out); }

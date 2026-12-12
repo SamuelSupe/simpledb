@@ -302,6 +302,11 @@ pub async fn start_primary_node_with_options(listen: SocketAddr, cell_id: impl I
         lease.record.writer_epoch = primary.writer_epoch(); if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
             let _ = coord.revoke_lease(&lease).await; primary.mark_fenced(); let _ = primary.graceful_shutdown().await;
             return Err(DbError::ServerBusy(format!("HA primary term {} preempted before publish", lease.record.term))); }
+        if lease.backend_lease_id.is_some()
+            && let Err(e) = primary.bind_lease_fence(coord.clone(), &lease, Duration::from_millis(ttl_ms).mul_f64(0.8)) {
+            let _ = coord.revoke_lease(&lease).await;
+            return Err(e);
+        }
         (primary, Some((lease, coord))) } else { (PrimaryStorage::open(storage_cfg.clone()).await?, None) };
     let _ = primary.clear_orphan_pins(&["migration_", "pitr_clone_", DUMP_PIN_PREFIX]).await;
     let (tx, rx) = watch::channel(false);
@@ -354,7 +359,10 @@ pub fn build_router(state: AppState) -> Router { Router::new()
         .route("/v1/query/batch", post(handle_query_batch))
         .route("/v1/query/stream", post(handle_query_stream))
         .route("/v1/tx/batch", post(handle_tx_batch))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        // Axum clones route state on each call. Keep one copy of storage,
+        // TLS and auth configuration for the SQL request paths.
+        .with_state(Arc::new(state.clone())))
     .merge(Router::new().route("/internal/tenant/import", post(handle_internal_tenant_import)).layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
     .layer(CompressionLayer::new().compress_when(SizeAbove::new(4096))).layer(RequestDecompressionLayer::new()).layer(CorsLayer::permissive()).with_state(state)
     }
@@ -414,7 +422,7 @@ fn tenant_summary(rt: &NodeRuntime, m: &simpledb_catalog::TenantMeta) -> TenantS
     TenantSummary::from_meta(m, rt.sql.tenants().approx_storage_bytes(m.tenant_id))
 }
 const MAX_BATCH_STATEMENTS: usize = 4096;
-async fn handle_query(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
+async fn handle_query(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
     let wait_lsn = resolve_wait_lsn(&headers, req.min_lsn, req.as_of_lsn);
     let (mut tr, stmt_kind) = begin_sql_req(&state, &headers, &req.sql, wait_lsn).await?;
     let is_write = matches!(stmt_kind, StatementKind::Write | StatementKind::Ddl);
@@ -442,7 +450,7 @@ async fn handle_query(State(state): State<AppState>, headers: HeaderMap, Json(re
     let (rows, lsn, ms) = (out.rows.len() as u64, out.lsn, tr.exec_ms());
     Ok(tr.finish_ok(&state, ("simpledb.query", "/v1/query"), (&db, &req.sql), (rows, lsn), Json(QueryResponse::from_output(out, tr.rt.role, ms)).into_response()))
     }
-async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryBatchRequest>) -> Result<Response, ApiError> {
+async fn handle_query_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<QueryBatchRequest>) -> Result<Response, ApiError> {
     if req.queries.len() > MAX_BATCH_STATEMENTS {
         return Err(ApiError(DbError::QueryLimitExceeded(format!("query batch exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"))));
     }
@@ -486,7 +494,7 @@ async fn handle_query_batch(State(state): State<AppState>, headers: HeaderMap, J
     let (lbl, ms) = (format!("<batch {} queries>", results.len()), tr.exec_ms());
     Ok(tr.finish_ok(&state, ("simpledb.query_batch", "/v1/query/batch"), (&db, &lbl), (rows, lsn), Json(QueryBatchResponse { results, lsn, node_role: tr.rt.role, duration_ms: ms }).into_response()))
     }
-async fn handle_query_stream(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
+async fn handle_query_stream(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<QueryRequest>) -> Result<Response, ApiError> {
     let wait_lsn = resolve_wait_lsn(&headers, req.min_lsn, req.as_of_lsn);
     let (mut tr, stmt_kind) = begin_sql_req(&state, &headers, &req.sql, wait_lsn).await?;
     let opts = parse_query_opts(&state, &tr.rt, &headers, &req, None, !tr.is_write)?; let db = opts.database.clone();
@@ -552,7 +560,7 @@ async fn handle_tx_rollback(State(state): State<AppState>, headers: HeaderMap, b
     let raw_tx = req.tx_id.as_deref().or_else(|| header_str(&headers, HDR_TX_ID)).ok_or_else(|| ApiError(DbError::TransactionNotFound("missing tx_id".into())))?;
     rt.sql.txn_manager().rollback(tenant.tenant_id, validate_tx_token(&state, &rt, raw_tx)?).await?;
     Ok(Json(RollbackTxResponse { rolled_back: true })) }
-async fn handle_tx_batch(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<BatchTxRequest>) -> Result<Response, ApiError> {
+async fn handle_tx_batch(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<BatchTxRequest>) -> Result<Response, ApiError> {
     if req.statements.len() > MAX_BATCH_STATEMENTS {
         return Err(ApiError(DbError::QueryLimitExceeded(format!("transaction batch exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"))));
     }

@@ -1,3 +1,6 @@
+#[cfg(feature = "etcd")]
+pub mod wal_voter;
+mod wal_archive;
 mod local_wal;
 pub mod bloom; pub mod cache; mod commit_queue; pub mod compaction; pub mod coord; pub mod engine; pub mod lease; pub mod manifest; pub mod memtable;
 pub mod pitr; pub mod sstable; pub mod store; pub mod wal; pub use coord::{

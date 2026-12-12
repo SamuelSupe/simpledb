@@ -36,7 +36,7 @@ async fn test_analyze_table_cbo_histograms_and_multi_index_selection() {
     exec(
         &sql,
         &t,
-        "CREATE TABLE users (id BIGINT PRIMARY KEY, status VARCHAR(16), email_id BIGINT, score BIGINT, payload VARCHAR(64), INDEX idx_status (status), INDEX idx_email (email_id), INDEX idx_score (score))",
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, status VARCHAR(16), email_id BIGINT, score BIGINT, payload VARCHAR(64), INDEX idx_status (status, id), INDEX idx_email (email_id), INDEX idx_score (score))",
     )
     .await;
 
@@ -91,6 +91,14 @@ async fn test_analyze_table_cbo_histograms_and_multi_index_selection() {
     // Verify query results match exact expected counts
     let r = exec(&sql, &t, "SELECT COUNT(*) FROM users WHERE status = 'vip'").await;
     assert_eq!(r, vec![vec![Datum::Int64(10)]]);
+
+    // Model an append past the end of a 1% sample. The primary key range
+    // would need to test every status, even with a small ordered LIMIT.
+    let mut sampled = (*stats).clone();
+    sampled.row_count = sampled.sample_rows * 100;
+    let filter = simpledb_sql::row_io::parse_single_expr("status = 'vip' AND id >= 251").unwrap();
+    let choice = simpledb_sql::cbo::choose_access_path_cbo(&tbl, None, Some(&filter), Some(&sampled), sampled.row_count, |_| false);
+    assert!(matches!(choice.path, simpledb_sql::planner::AccessPath::IndexScan { index, .. } if index.name == "idx_status"));
 
     primary.graceful_shutdown().await.unwrap();
 }

@@ -192,6 +192,8 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
     "object_store": { "LocalFs": { "root": "/var/lib/simpledb/data" } },
     "group_commit_interval_ms": 5,
     "local_append_wal": false,
+    "wal_upload_concurrency": 1,
+    "replicated_wal": false,
     "adaptive_group_commit": true,
     "readable_snapshots": true,
     "wal_max_pending_transactions": 1024,
@@ -227,6 +229,8 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
 ```
 
 </details>
+
+In etcd full mode, synchronous commits wait for the shared WAL object and the ordered index update by default. The [optional three-voter WAL prototype](docs/USER_GUIDE_EN.md#three-voter-wal-prototype) can use the etcd Raft log or [three dedicated WAL voters](docs/USER_GUIDE_EN.md#dedicated-wal-voters). Both modes confirm small batches after majority persistence and archive them asynchronously. Losing all log volumes can lose recent acknowledged writes that have yet to reach object storage.
 
 ### 4. Kubernetes Deployment (`s3-only` & `s3-etcd`)
 

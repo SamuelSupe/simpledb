@@ -1,3 +1,5 @@
+mod deadline;
+pub use deadline::LeaseDeadline;
 pub mod object_store;
 #[cfg(feature = "etcd")] pub mod etcd; use std::sync::Arc; use std::time::Instant; use async_trait::async_trait; use bytes::Bytes;
 use serde::{Deserialize, Serialize}; use simpledb_common::config::{CoordinatorConfig, EtcdConfig, EtcdCoordMode, ObjectStoreConfig};
@@ -15,6 +17,9 @@ use crate::manifest::Manifest; use crate::store::{ConditionalPutError, ObjectSto
         if !self.publish_lease(&mut claimed).await? { let _ = self.revoke_lease(&claimed).await; return Ok(None); } Ok(Some(claimed)) }
     async fn renew_lease(&self, claimed: &mut ClaimedLease, writer_epoch: Epoch) -> DbResult<bool>;
     fn fence_deadline(&self, _claimed: &ClaimedLease) -> Option<Instant> { None }
+    /// Optional live view for frequent storage checks. It must track both
+    /// keepalive refresh and invalidation for this exact lease, including removal.
+    fn shared_fence_deadline(&self, _claimed: &ClaimedLease) -> Option<Arc<LeaseDeadline>> { None }
     async fn revoke_lease(&self, claimed: &ClaimedLease) -> DbResult<()>;
     async fn read_published_lease(&self) -> DbResult<Option<LeaseRecord>>; async fn read_lease(&self) -> DbResult<Option<LeaseRecord>>;
     async fn watch_published_lease(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<watch::Receiver<Option<LeaseRecord>>>;
@@ -28,7 +33,48 @@ use crate::manifest::Manifest; use crate::store::{ConditionalPutError, ObjectSto
     pub last_flushed_wal_seq: u64, pub last_flushed_ts: Lsn, #[serde(default)] pub content_digest: Option<u64>, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoordBootstrapReport { pub writer_epoch: Epoch, pub manifest_id: u64, pub manifests_registered: usize, pub wals_registered: usize, pub latest_wal_seq: u64 }
+/// Immutable WAL objects are private until the ordered publisher commits their references.
+#[async_trait]
+pub trait WalUploadBackend: Send + Sync {
+    async fn upload(&self, entry: &WalEntryRef, bytes: Bytes, epoch: Epoch) -> Result<WalEntryRef, ConditionalPutError>;
+    async fn publish(&self, uploaded: &WalEntryRef, epoch: Epoch) -> Result<(), ConditionalPutError>;
+}
+/// Progress against the pending prefix at the start of this archive pass.
+#[derive(Default)]
+pub struct ArchiveProgress {
+    pub archived: usize,
+    pub remaining: usize,
+}
+/// Optional three-voter storage for small committed WAL segments.
+#[async_trait]
+pub trait ReplicatedWal: Send + Sync {
+    async fn check_members(&self) -> DbResult<()>;
+    fn configure_voters(&self, _cfg: &simpledb_common::config::WalVoters, _enable: bool) -> DbResult<()> {
+        Err(DbError::Storage("dedicated WAL voters require etcd full".into()))
+    }
+    /// Speculatively replicate an ordered suffix. This cannot advance visibility.
+    fn stage(&self, _entry: &WalEntryRef, _bytes: Bytes, _epoch: Epoch) {}
+    async fn publish_prefix(&self, _epoch: Epoch, _barrier: bool) -> DbResult<()> { Ok(()) }
+    async fn replicate(&self, entry: &WalEntryRef, bytes: Bytes, epoch: Epoch) -> Result<(), ConditionalPutError>;
+    async fn read_pending(&self, seq: u64, path: &str) -> DbResult<Option<Bytes>>;
+    async fn archive(&self, epoch: Epoch) -> DbResult<ArchiveProgress>;
+}
+
+pub(crate) async fn read_wal(store: &ObjectStoreClient, meta: Option<&dyn MetadataCommitBackend>, seq: u64, path: &str) -> DbResult<Option<Bytes>> {
+    if path.ends_with(crate::wal_archive::PENDING_SUFFIX) {
+        let quorum = meta.and_then(|m| m.replicated_backend())
+            .ok_or_else(|| DbError::Storage("pending WAL requires the full etcd coordinator".into()))?;
+        quorum.read_pending(seq, path).await
+    } else {
+        store.get_wal(path).await
+    }
+}
+
 #[async_trait] pub trait MetadataCommitBackend: Send + Sync { fn uses_epoch_paths(&self) -> bool { false }
+    fn replicated_backend(&self) -> Option<&dyn ReplicatedWal> { None }
+    /// Include all writes acknowledged before the restore request in the WAL listing.
+    async fn pitr_barrier(&self) -> DbResult<()> { Ok(()) }
+    fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { None }
     async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>>;
     async fn open_and_fence_manifest(&self, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)>;
     async fn commit_manifest(&self, next: &Manifest, expected_epoch: Epoch, expected_rev: u64) -> Result<u64, ConditionalPutError>;
@@ -39,6 +85,9 @@ pub struct CoordBootstrapReport { pub writer_epoch: Epoch, pub manifest_id: u64,
     async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>>;
     async fn prune_wal_index_le(&self, max_wal_seq: u64, expected_epoch: Epoch) -> DbResult<()>;
     async fn prune_manifest_index_le(&self, _max_manifest_id: u64, _expected_epoch: Epoch) -> DbResult<()> { Ok(()) }
+    /// Return the latest manifest ID and WAL sequence at one revision, when
+    /// available. Used only to skip redundant background pulls on replicas.
+    async fn metadata_heads(&self) -> DbResult<Option<(u64, u64)>> { Ok(None) }
     async fn watch_metadata_notify(&self, _shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<()>>> { Ok(None) } }
 pub async fn build_lease_backend(coord_cfg: &CoordinatorConfig, store_cfg: Option<&ObjectStoreConfig>) -> DbResult<Arc<dyn LeaseBackend>> {
     match coord_cfg {

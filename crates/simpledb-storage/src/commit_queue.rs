@@ -160,10 +160,10 @@ pub(crate) struct CommitPermit {
 }
 
 impl CommitPermit {
-    pub(crate) fn record_dequeued(&self) {
-        self.queue
-            .queue_us
-            .fetch_add(elapsed_us(self.since), Ordering::Relaxed);
+    pub(crate) fn record_dequeued(&self) -> u64 {
+        let elapsed = elapsed_us(self.since);
+        self.queue.queue_us.fetch_add(elapsed, Ordering::Relaxed);
+        elapsed
     }
 }
 

@@ -386,7 +386,15 @@ pub fn estimate_range_selectivity(
     }
     let null_frac = (cs.null_count as f64 / sample_rows as f64).clamp(0.0, 1.0);
     let non_null_frac = (1.0 - null_frac).max(0.01);
-    ((covered / total_hist) * non_null_frac).clamp(1.0 / total_rows.max(1) as f64, non_null_frac)
+    // An open range beyond a sampled histogram can include an entire newly
+    // appended tail. A one-row estimate erases the selectivity advantage of
+    // an additional equality prefix on another index.
+    let resolution = if covered == 0.0 && matches!((low, high), (RangeBound::Unbounded, _) | (_, RangeBound::Unbounded)) {
+        sample_rows.min(total_rows)
+    } else {
+        total_rows
+    };
+    ((covered / total_hist) * non_null_frac).max(1.0 / resolution as f64).min(non_null_frac)
 }
 
 fn estimate_seq_selectivity(

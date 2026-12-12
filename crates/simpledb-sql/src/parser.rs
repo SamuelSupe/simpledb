@@ -129,11 +129,33 @@ fn extract_max_execution_time_hint(sql: &str) -> Option<u64> {
     None
 }
 
+// All lock clauses and CTE writes can be recognized in the same token
+// stream. Comments preserve adjacency, quoted text and punctuation break
+// it, and a qualified column is never the start of a keyword sequence.
+fn query_requires_writer(mut words: SqlWords<'_>, with: bool) -> bool {
+    let mut prev = [""; 3];
+    while let Some((_, _, token, punct, qualified)) = words.next_word() {
+        if punct { prev = [""; 3]; }
+        if qualified { continue; }
+        if token.eq_ignore_ascii_case("LAST_INSERT_ID")
+            || (with && ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|k| token.eq_ignore_ascii_case(k)))
+            || (prev[2].eq_ignore_ascii_case("FOR")
+                && (token.eq_ignore_ascii_case("UPDATE") || token.eq_ignore_ascii_case("SHARE")))
+            || (token.eq_ignore_ascii_case("MODE") && prev[2].eq_ignore_ascii_case("SHARE")
+                && prev[1].eq_ignore_ascii_case("IN") && prev[0].eq_ignore_ascii_case("LOCK"))
+        {
+            return true;
+        }
+        prev = [prev[1], prev[2], token];
+    }
+    false
+}
+
 pub fn classify_sql(sql: &str) -> StatementKind {
-    let Some((_, _, first, _, _)) = SqlWords::new(sql).next_word() else { return StatementKind::ReadOnly; };
+    let mut words = SqlWords::new(sql);
+    let Some((_, _, first, _, _)) = words.next_word() else { return StatementKind::ReadOnly; };
     if first.eq_ignore_ascii_case("SELECT") || first.eq_ignore_ascii_case("WITH") {
-        let dml_cte = first.eq_ignore_ascii_case("WITH") && ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|k| has_kw(sql, &[k]));
-        if dml_cte || has_kw(sql, &["FOR", "UPDATE"]) || has_kw(sql, &["FOR", "SHARE"]) || has_kw(sql, &["LOCK", "IN", "SHARE", "MODE"]) || has_kw(sql, &["LAST_INSERT_ID"]) { StatementKind::Write } else { StatementKind::ReadOnly }
+        if query_requires_writer(words, first.eq_ignore_ascii_case("WITH")) { StatementKind::Write } else { StatementKind::ReadOnly }
     } else if ["INSERT", "UPDATE", "DELETE", "REPLACE", "SAVEPOINT", "RELEASE"].iter().any(|k| first.eq_ignore_ascii_case(k)) { StatementKind::Write }
     else if ["CREATE", "DROP", "ALTER", "TRUNCATE", "ANALYZE", "RENAME"].iter().any(|k| first.eq_ignore_ascii_case(k)) { StatementKind::Ddl }
     else if ["SHOW", "DESCRIBE", "DESC", "EXPLAIN"].iter().any(|k| first.eq_ignore_ascii_case(k)) { StatementKind::ReadOnly }

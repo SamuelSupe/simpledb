@@ -72,6 +72,61 @@ async fn flush_compaction_mvcc_gc_and_tenant_drop() {
 }
 
 #[tokio::test]
+async fn point_snapshots_across_overlapping_files_and_split_versions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(tmp.path());
+    cfg.sst_block_size_bytes = 4096;
+    cfg.sst_small_whole_read_bytes = 0;
+    let db = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let keys: Vec<_> = (1..=42).map(|id| encode_row_key(1, 1, &[Datum::Int64(id)])).collect();
+    let old = db.commit_batch(1, keys.iter().map(|key| WriteOp::Put {
+        key: key.clone(), value: Bytes::from_static(b"old"),
+    }).collect(), Durability::Sync).await.unwrap();
+    db.pin_snapshot("before".into(), old).await.unwrap();
+    db.flush_memtable().await.unwrap();
+
+    // Two versions of the first key fall in different blocks. The second
+    // key falls within both file ranges but only exists in the older file.
+    let large = Bytes::from(vec![7; 4096]);
+    let mut changes = vec![
+        WriteOp::Put { key: keys[0].clone(), value: large.clone() },
+        WriteOp::Delete { key: keys[2].clone() },
+    ];
+    changes.extend(keys[3..].iter().enumerate().map(|(id, key)| WriteOp::Put {
+        key: key.clone(), value: Bytes::from(vec![id as u8]),
+    }));
+    let mid = db.commit_batch(1, changes, Durability::Sync).await.unwrap();
+    let mut changes = vec![WriteOp::Put {
+        key: keys[0].clone(), value: Bytes::from(vec![8; 4096]),
+    }];
+    changes.extend(keys[3..].iter().step_by(3).map(|key| WriteOp::Delete { key: key.clone() }));
+    let new = db.commit_batch(1, changes, Durability::Sync).await.unwrap();
+    db.flush_memtable().await.unwrap();
+    let check = async |p: &PrimaryStorage| {
+        assert_eq!(p.get_raw(&keys[0], mid).await.unwrap(), Some(large.clone()));
+        assert_eq!(p.get_raw(&keys[0], new).await.unwrap(), Some(Bytes::from(vec![8; 4096])));
+        assert_eq!(p.get_raw(&keys[1], new).await.unwrap().as_deref(), Some(b"old".as_slice()));
+        assert_eq!(p.get_raw(&keys[2], old).await.unwrap().as_deref(), Some(b"old".as_slice()));
+        assert_eq!(p.get_raw(&keys[2], new).await.unwrap(), None);
+        // Alternate snapshots on a warm block. Every third key is shadowed
+        // by a tombstone in that same block. Other keys have distinct values.
+        for (i, key) in keys[3..].iter().enumerate() {
+            let value = Bytes::from(vec![i as u8]);
+            for ts in [new, mid, old, new] {
+                let expected = if ts == old { Some(Bytes::from_static(b"old")) }
+                    else if ts == new && i % 3 == 0 { None } else { Some(value.clone()) };
+                assert_eq!(p.get_raw(key, ts).await.unwrap(), expected);
+            }
+        }
+    };
+    check(&db).await;
+    db.graceful_shutdown().await.unwrap();
+    let reopened = PrimaryStorage::open(cfg).await.unwrap();
+    check(&reopened).await;
+    reopened.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn replica_hybrid_push_and_opendal_pull_sync() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = test_cfg(tmp.path());
@@ -336,13 +391,15 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     let ops_sst1: Vec<WriteOp> = (0..350i64)
         .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2)]), value: Bytes::from(pad_a.clone()) })
         .collect();
-    p.commit_batch(1, ops_sst1, Durability::Sync).await.unwrap();
+    let earlier = p.commit_batch(1, ops_sst1, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
 
-    let ops_sst2: Vec<WriteOp> = (0..350i64)
+    let deleted = encode_row_key(1, 10, &[Datum::Int64(600)]);
+    let mut ops_sst2: Vec<WriteOp> = (0..350i64)
         .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2 + 1)]), value: Bytes::from(pad_b.clone()) })
         .collect();
-    p.commit_batch(1, ops_sst2, Durability::Sync).await.unwrap();
+    ops_sst2.push(WriteOp::Delete { key: deleted.clone() });
+    let later = p.commit_batch(1, ops_sst2, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
 
     // Also mutate active MemTable (delete key 1, overwrite key 2, insert negative key -1) so K-Way Merge spans MemTable + 2 SSTs!
@@ -380,6 +437,11 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
         range_ops_delta <= 6,
         "streaming K-Way Merge LIMIT 4 must stop after reading only the first block of each SST, but did {range_ops_delta} range gets"
     );
+    // Both footers are warm, but neither block near key 600 has been fetched.
+    let before = rep.metrics_snapshot().object_store.range_gets;
+    assert_eq!(rep.get_raw(&deleted, later).await.unwrap(), None);
+    assert_eq!(rep.metrics_snapshot().object_store.range_gets - before, 1);
+    assert_eq!(rep.get_raw(&deleted, earlier).await.unwrap().as_deref(), Some(pad_a.as_slice()));
     p.graceful_shutdown().await.unwrap();
 }
 
@@ -991,6 +1053,12 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
     let orphan_same_ep_wal = epoch_wal_path_unique(1, 1);
     store.put(&orphan_same_ep_wal, Bytes::from_static(b"orphan-wal")).await.unwrap();
 
+    // A younger sequence can finish its PUT while the index for an earlier one is stalled.
+    let pending_tail = epoch_wal_path_unique(1, 2);
+    store.put(&pending_tail, Bytes::from_static(b"unpublished")).await.unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::open(src_dir.path().join(&pending_tail)).unwrap().set_modified(old).unwrap();
+
     let orphan_same_ep_manifest = epoch_manifest_path_unique(1, 2);
     let mut bad_m = coord.current().await;
     bad_m.manifest_id = 2;
@@ -1006,6 +1074,7 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
 
     // run_gc(grace=0) must delete both same-epoch non-canonical WAL and manifest blobs
     let deleted = run_gc(&store, &coord, 0).await.unwrap();
+    assert!(store.get(&pending_tail).await.unwrap().is_some(), "GC must preserve the pending index tail");
     assert!(deleted >= 2, "expected >=2 same-epoch orphans deleted, got {deleted}");
     assert!(store.get(&orphan_same_ep_wal).await.unwrap().is_none(), "same-epoch orphan WAL must be GC'd");
     assert!(store.get(&orphan_same_ep_manifest).await.unwrap().is_none(), "same-epoch orphan manifest must be GC'd");

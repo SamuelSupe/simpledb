@@ -26,6 +26,87 @@ fn default_opts() -> QueryRequestOpts {
 }
 
 #[tokio::test]
+async fn point_literals_and_explicit_binds_keep_their_own_values() {
+    let (_tmp, sql, tenant) = setup_sql().await;
+    let q = |s: &str| {
+        let (sql, tenant, s) = (sql.clone(), tenant.clone(), s.to_owned());
+        async move { sql.execute(&tenant, default_opts(), &s, &[]).await }
+    };
+    q("CREATE TABLE slots (id BIGINT PRIMARY KEY, n BIGINT)").await.unwrap();
+    let before = q("INSERT INTO slots VALUES (1, 3), (22, 4), (33, 4)").await.unwrap().lsn;
+    for id in [1, 22, 1] {
+        q(&format!("UPDATE slots SET n=n+1 WHERE id={id}")).await.unwrap();
+    }
+    for (id, n) in [(22, 5), (33, 4), (1, 5)] {
+        let rows = q(&format!("SELECT n FROM slots WHERE id={id}")).await.unwrap().rows;
+        assert_eq!(rows, vec![vec![Datum::Int64(n)]]);
+    }
+    for (n, low, expected) in [(4, 2, 33), (5, 1, 1), (5, 12, 22)] {
+        let stmt = format!("SELECT id FROM slots WHERE n={n} AND id>={low} ORDER BY id LIMIT 1");
+        assert_eq!(q(&stmt).await.unwrap().rows, vec![vec![Datum::Int64(expected)]]);
+    }
+    let historical = QueryRequestOpts { as_of_lsn: Some(before), ..default_opts() };
+    let old = sql.execute(&tenant, historical, "SELECT id FROM slots WHERE n=4 AND id>=2 ORDER BY id LIMIT 1", &[]).await.unwrap();
+    assert_eq!(old.rows, vec![vec![Datum::Int64(22)]]);
+    let explicit = "SELECT id FROM slots WHERE n=? AND id>=? ORDER BY id LIMIT 1";
+    assert!(q(explicit).await.is_err());
+    let bound = sql.execute(&tenant, default_opts(), explicit, &[Datum::Int64(5), Datum::Int64(2)]).await.unwrap();
+    assert_eq!(bound.rows, vec![vec![Datum::Int64(22)]]);
+    assert_eq!(q("SELECT 'n=5' FROM slots WHERE id>=33").await.unwrap().rows, vec![vec![Datum::String("n=5".into())]]);
+    assert_eq!(q("SELECT id FROM slots WHERE id<=1.5 AND n>=5").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+    // Rejected fast plans also have to bind the right literal on fallback.
+    assert_eq!(q("SELECT id FROM slots WHERE n=5").await.unwrap().rows.len(), 2);
+    assert_eq!(q("SELECT id FROM slots WHERE n=4").await.unwrap().rows, vec![vec![Datum::Int64(33)]]);
+    assert!(q("UPDATE slots SET n=? WHERE id=1").await.is_err());
+    sql.execute(&tenant, default_opts(), "UPDATE slots SET n=? WHERE id=22", &[Datum::Int64(101)]).await.unwrap();
+    assert_eq!(q("SELECT n FROM slots WHERE id=22").await.unwrap().rows, vec![vec![Datum::Int64(101)]]);
+    assert_eq!(q("SELECT n FROM slots WHERE id=1 -- suffix=22").await.unwrap().rows, vec![vec![Datum::Int64(5)]]);
+    let updates = vec![
+        ("UPDATE slots SET n=n+1 WHERE id=1".into(), vec![]),
+        ("UPDATE slots SET n=n+1 WHERE id=22".into(), vec![]),
+        ("SELECT n FROM slots WHERE id=?".into(), vec![Datum::Int64(22)]),
+        ("SELECT id FROM slots WHERE n=102 AND id>=1 ORDER BY id LIMIT 1".into(), vec![]),
+    ];
+    let (results, _) = sql.execute_batch_tx(&tenant, "default", simpledb_common::IsolationLevel::RepeatableRead, Durability::Sync, updates, None).await.unwrap();
+    assert_eq!(results[2].rows, vec![vec![Datum::Int64(102)]]);
+    assert_eq!(results[3].rows, vec![vec![Datum::Int64(22)]]);
+    assert_eq!(q("SELECT n FROM slots WHERE id=1").await.unwrap().rows, vec![vec![Datum::Int64(6)]]);
+    assert_eq!(q("DELETE FROM slots WHERE id=22").await.unwrap().rows_affected, 1);
+    assert_eq!(q("DELETE FROM slots WHERE id=33").await.unwrap().rows_affected, 1);
+    assert_eq!(q("SELECT id FROM slots").await.unwrap().rows, vec![vec![Datum::Int64(1)]]);
+}
+
+#[tokio::test]
+async fn point_update_rechecks_indexes_after_ddl_and_rolls_back_on_null() {
+    use simpledb_common::{DbError, IsolationLevel};
+    let (_tmp, sql, tenant) = setup_sql().await;
+    let q = |s: &str| {
+        let (sql, tenant, s) = (sql.clone(), tenant.clone(), s.to_owned());
+        async move { sql.execute(&tenant, default_opts(), &s, &[]).await }
+    };
+    q("CREATE TABLE stock (id BIGINT PRIMARY KEY, grp INT, qty BIGINT NOT NULL, tag VARCHAR(20), INDEX by_grp(grp,id))").await.unwrap();
+    q("INSERT INTO stock VALUES (1,7,10,'first'),(2,8,12,NULL)").await.unwrap();
+    let increment = "UPDATE stock SET qty=qty+1 WHERE id=1";
+    q(increment).await.unwrap();
+    let batch = vec![
+        ("UPDATE stock SET qty=qty+1 WHERE id=2".into(), vec![]),
+        ("UPDATE stock SET qty=? WHERE id=1".into(), vec![Datum::Null]),
+    ];
+    let err = sql.execute_batch_tx(&tenant, "default", IsolationLevel::RepeatableRead, Durability::Sync, batch, None).await;
+    assert!(matches!(err, Err(DbError::NotNullViolation(_))));
+    assert_eq!(q("SELECT qty,tag FROM stock WHERE grp=8").await.unwrap().rows,
+        vec![vec![Datum::Int64(12), Datum::Null]]);
+    // Reuse exactly the warmed statement after its target becomes a unique key.
+    sql.execute_create_index_online(&tenant, "default", "CREATE UNIQUE INDEX uq_qty ON stock (qty)", false).await.unwrap();
+    assert!(matches!(q(increment).await, Err(DbError::DuplicateKey(_))));
+    q("UPDATE stock SET qty=qty+1 WHERE id=2").await.unwrap();
+    q(increment).await.unwrap();
+    assert!(q("SELECT id FROM stock WHERE qty=11").await.unwrap().rows.is_empty());
+    assert_eq!(q("SELECT id,tag FROM stock WHERE qty=12").await.unwrap().rows,
+        vec![vec![Datum::Int64(1), Datum::String("first".into())]]);
+}
+
+#[tokio::test]
 async fn mysql_core_ddl_dml_join_agg_and_on_duplicate() {
     let (_tmp, sql, tenant) = setup_sql().await;
     sql.execute(&tenant, default_opts(), "CREATE TABLE users (id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(64) NOT NULL, dept VARCHAR(32), salary DECIMAL(10,2))", &[]).await.unwrap();
@@ -50,6 +131,13 @@ async fn high_perf_semistructured_json_indexes_and_blob_pruning() {
         Datum::Int64(2), Datum::String(r#"{"user":{"tier":"vip","city":"Shanghai"},"metrics":{"score":100.5},"tags":["rust","s3"]}"#.into()),
         Datum::Int64(3), Datum::String(r#"{"user":{"tier":"free","city":"Beijing"},"metrics":{"score":45},"tags":["go"]}"#.into()),
     ]).await.unwrap();
+    let repeated = sql.execute(&tenant, default_opts(),
+        "SELECT status, payload, status AS again, payload->>'$.user.city' AS city FROM events WHERE id=1", &[]).await.unwrap();
+    let row = &repeated.rows[0];
+    assert_eq!(row[0], Datum::String("ok".into()));
+    assert_eq!(row[0], row[2]);
+    assert!(matches!(row[1], Datum::Jsonb(_)));
+    assert_eq!(row[3], Datum::String("Shanghai".into()));
     assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id FROM events WHERE payload->>'$.user.tier' = 'vip'", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("IndexScan(events USING idx_tier)"));
     assert!(sql.execute(&tenant, default_opts(), "EXPLAIN SELECT id, payload->>'$.user.city' FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND payload->'$.metrics.score' >= 100", &[]).await.unwrap().rows[0][0].to_string_lossy().unwrap().contains("InvertedIndexIntersect"));
     assert_eq!(sql.execute(&tenant, default_opts(), "SELECT id FROM events WHERE payload->>'$.user.city' = 'Shanghai' AND CAST(payload->'$.metrics.score' AS DOUBLE) >= 100 ORDER BY id", &[]).await.unwrap().rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]]);
@@ -64,7 +152,11 @@ async fn high_perf_semistructured_json_indexes_and_blob_pruning() {
 async fn audit_round3_all_10_sql_and_catalog_severe_bug_regressions() {
     use simpledb_common::{DbError, IsolationLevel};
     let (_tmp, sql, t) = setup_sql().await;
-    let q = |s: &str| { let (sql, t) = (sql.clone(), t.clone()); let owned = s.to_string(); async move { sql.execute(&t, default_opts(), &owned, &[]).await } };
+    // Keep the dozens of query futures in this test off the debug build's thread stack.
+    let q = |s: &str| {
+        let (sql, t, owned) = (sql.clone(), t.clone(), s.to_owned());
+        Box::pin(async move { sql.execute(&t, default_opts(), &owned, &[]).await })
+    };
 
     // BUG-Q5: Multi-byte UTF-8 SQL straddling byte index 22 / MEMBER OF must NEVER panic parser!
     let utf8_r = q("SELECT 'aaaaaaaaaaaa中'").await.unwrap();
@@ -430,6 +522,16 @@ async fn orthogonal_three_tier_isolation_two_phase_locking_and_scan_quota() {
 
     let mut small_q = t.clone();
     small_q.quota.max_scan_rows = 3;
+    for direction in ["ASC", "DESC"] {
+        for predicate in ["k = 1 AND v = 30", "id > 0 AND v = 30"] {
+            let query = format!("SELECT id FROM quota_t WHERE {predicate} ORDER BY id {direction} LIMIT 1");
+            assert_eq!(sql.execute(&small_q, opts_tx(None), &query, &[]).await.unwrap().rows, vec![vec![Datum::Int64(3)]]);
+        }
+    }
+    for predicate in ["k = 1 AND v <> 20", "id > 0 AND v <> 20"] {
+        let query = format!("SELECT id FROM quota_t WHERE {predicate} ORDER BY id LIMIT 1 OFFSET 1");
+        assert_eq!(sql.execute(&small_q, opts_tx(None), &query, &[]).await.unwrap().rows, vec![vec![Datum::Int64(3)]]);
+    }
     assert!(matches!(
         sql.execute(&small_q, opts_tx(None), "SELECT id FROM quota_t WHERE v = 999 LIMIT 1", &[]).await,
         Err(DbError::QueryLimitExceeded(_))

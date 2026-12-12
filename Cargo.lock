@@ -3522,11 +3522,13 @@ dependencies = [
  "parking_lot",
  "proptest",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "simpledb-common",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "ulid",
 ]

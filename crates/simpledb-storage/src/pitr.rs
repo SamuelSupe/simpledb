@@ -8,13 +8,23 @@ use crate::memtable::{EntryValue, MemCursor, MemTable}; use crate::sstable::{Sst
 use crate::store::ObjectStoreClient; use crate::wal::{WalSegment, WriteOp, parse_any_wal_path, parse_wal_seq};
 #[derive(Debug, Clone, Copy)] pub enum PitrTarget { Lsn(Lsn), TimestampMs(u64) }
 #[derive(Debug, Clone, Serialize)] pub struct PitrReport { pub resolved_target_lsn: Lsn, pub keys_restored: u64, pub sst_bytes: u64, pub manifest_id: u64 }
-async fn load_wal_cached<'a>(src: &ObjectStoreClient, paths: &[(u64, String)], cache: &'a mut HashMap<usize, WalSegment>, idx: usize) -> DbResult<Option<&'a WalSegment>> {
-    if !cache.contains_key(&idx) && let Some(raw) = src.get(&paths[idx].1).await? { cache.insert(idx, WalSegment::decode(&raw)?); }
+async fn load_wal_cached<'a>(src: &ObjectStoreClient, meta: Option<&dyn MetadataCommitBackend>, paths: &[(u64, String)], cache: &'a mut HashMap<usize, WalSegment>, idx: usize) -> DbResult<Option<&'a WalSegment>> {
+    if !cache.contains_key(&idx) && let Some(raw) = crate::coord::read_wal(src, meta, paths[idx].0, &paths[idx].1).await? {
+        let seg = WalSegment::decode(&raw)?;
+        if seg.wal_seq != paths[idx].0 { return Err(DbError::Corruption("PITR WAL sequence mismatch".into())); }
+        cache.insert(idx, seg);
+    }
     Ok(cache.get(&idx)) }
 pub(crate) async fn discover_offline_epoch_history(src: &ObjectStoreClient, all_manifests: &[String]) -> DbResult<(Vec<(u64, String)>, Vec<(u64, String)>)> {
     let mut wal_candidates: BTreeMap<u64, Vec<(Option<Epoch>, String)>> = BTreeMap::new();
     let mut wal_max_by_epoch: HashMap<Epoch, u64> = HashMap::new(); for p in src.list_prefix("wal/").await? {
-        if let Some((ep, seq)) = parse_any_wal_path(&p) {
+        if let Some((epoch, end)) = crate::wal_archive::pack_end(&p) {
+            let raw = src.get(&p).await?.ok_or_else(|| DbError::Corruption(format!("missing WAL archive {p}")))?;
+            for (seq, path) in crate::wal_archive::pack_entries(&p, &raw)? {
+                wal_candidates.entry(seq).or_default().push((Some(epoch), path));
+            }
+            wal_max_by_epoch.entry(epoch).and_modify(|s| *s = (*s).max(end)).or_insert(end);
+        } else if let Some((ep, seq)) = parse_any_wal_path(&p) {
             if let Some(e) = ep { wal_max_by_epoch.entry(e).and_modify(|s| *s = (*s).max(seq)).or_insert(seq); }
             wal_candidates.entry(seq).or_default().push((ep, p)); } }
     let mut parsed_manifests: Vec<(Option<Epoch>, u64, String)> = all_manifests.iter().filter_map(|p| parse_any_manifest_path(p).map(|(ep, id)| (ep, id, p.clone()))).collect();
@@ -59,6 +69,7 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
     if !dst.list_prefix("manifest/").await?.is_empty() || !dst.list_prefix("wal/").await?.is_empty() { return Err(DbError::Storage("PITR target storage must be empty".into())); }
     let cache = TieredCache::new(16 * 1024 * 1024, None);
     let (manifest_paths, wal_paths) = if let Some(ref mb) = meta && mb.uses_epoch_paths() {
+        mb.pitr_barrier().await?;
         let mut ms: Vec<(u64, String)> = mb.list_manifest_refs().await?.into_iter().map(|r| (r.manifest_id, r.object_path)).collect();
         let mut ws: Vec<(u64, String)> = mb.list_wal_refs_after(0).await?.into_iter().map(|r| (r.wal_seq, r.object_path)).collect();
         ms.sort_by_key(|(id, _)| *id); ws.sort_by_key(|(s, _)| *s); (ms, ws) } else {
@@ -76,7 +87,7 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
             let (mut lo, mut hi) = (0usize, wal_paths.len());
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, mid).await?
+                let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, mid).await?
                     .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[mid].1)))?;
                 if seg.commit_unix_ms <= ts_ms { lo = mid + 1; } else { hi = mid; }
             }
@@ -102,7 +113,7 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
                 }
             }
             for i in (0..lo).rev() {
-                let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await?
+                let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, i).await?
                     .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1)))?;
                 if !seg.is_fence_marker && seg.commit_unix_ms > 0 && seg.commit_unix_ms <= ts_ms {
                     best = Some(seg.max_ts);
@@ -155,7 +166,7 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
     if target_lsn > chosen_manifest.last_flushed_ts {
         let (mut expected_seq, mut covered_max_ts) = (start_seq, chosen_manifest.last_flushed_ts);
         for i in wal_paths.partition_point(|(s, _)| *s < start_seq)..wal_paths.len() {
-            let seg = load_wal_cached(&src, &wal_paths, &mut wal_cache, i).await?.cloned()
+            let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, i).await?.cloned()
                 .ok_or_else(|| DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1)))?;
             if seg.wal_seq > expected_seq && covered_max_ts < target_lsn { return Err(DbError::Storage(format!("PITR WAL discontinuity: missing wal_seq {expected_seq} (found {}) before target_lsn {target_lsn}", seg.wal_seq))); }
             if seg.required_manifest_id > chosen_manifest.manifest_id && seg.min_ts <= target_lsn {
@@ -196,9 +207,9 @@ pub async fn restore_pitr_with_backends(src: ObjectStoreClient, meta: Option<Arc
         if extract_tenant_id(&resolved_uk).is_some_and(|t| dropped.get(&t).is_some_and(|&d| d <= target_lsn)) || !matches!(val, EntryValue::Put(_)) { continue; }
         if approx_bytes >= 32 * 1024 * 1024 && cur_sst_uk.as_deref() != Some(resolved_uk.as_ref()) && !builder.is_empty() {
             let flushed = std::mem::replace(&mut builder, SstBuilder::new(64 * 1024, 10));
-            ssts.push(write_sst(&dst, 1, "compacted", flushed).await?); approx_bytes = 0; }
+            ssts.push(write_sst(&dst, 1, "compacted", flushed, None).await?); approx_bytes = 0; }
         cur_sst_uk = Some(resolved_uk); approx_bytes += ikey.len() + val.approx_len() + 16; builder.add(ikey, val)?; keys_restored += 1; }
-    if !builder.is_empty() { ssts.push(write_sst(&dst, 1, "compacted", builder).await?); }
+    if !builder.is_empty() { ssts.push(write_sst(&dst, 1, "compacted", builder, None).await?); }
     let sst_bytes = ssts.iter().map(|s| s.file_size).sum(); let mut dst_manifest = Manifest::initial();
     dst_manifest.last_flushed_ts = target_lsn; dst_manifest.min_retained_gc_ts = target_lsn; dst_manifest.levels[0] = ssts;
     dst.put(&manifest_path(dst_manifest.manifest_id), dst_manifest.encode()?).await?;

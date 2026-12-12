@@ -110,6 +110,14 @@ impl HaArgs {
             oidc: file.oidc,
             }; Ok((cell_id, scfg, file.txn.unwrap_or_default(), auth_cfg, opts)) } }
 #[derive(Subcommand, Debug)] enum Command {
+    /// Run a dedicated, mutually authenticated voter for the replicated WAL.
+    WalVoter {
+        #[arg(long)] listen: SocketAddr,
+        #[arg(long)] directory: std::path::PathBuf,
+        #[arg(long)] tls_cert: String,
+        #[arg(long)] tls_key: String,
+        #[arg(long)] tls_client_ca: String,
+    },
     Primary { #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] group_commit_ms: Option<u64>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String> },
     Replica { #[arg(long, default_value = "127.0.0.1:8081")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] primary_url: Option<String>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] upstream_tls: ClientTlsArgs },
     Router {
@@ -165,6 +173,12 @@ async fn shutdown_signal() {
 #[tokio::main] async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?)).init();
     match Cli::parse().command {
+        Command::WalVoter { listen, directory, tls_cert, tls_key, tls_client_ca } => {
+            let tls = simpledb_server::tls::build_tls_acceptor(&TlsConfig {
+                cert_path: tls_cert, key_path: tls_key, client_ca_path: Some(tls_client_ca),
+            })?;
+            simpledb_storage::wal_voter::serve(listen, &directory, tls).await?;
+        }
         Command::WalExport { storage } => {
             let ObjectStoreConfig::LocalFs { root } = ObjectStoreConfig::from_uri(&storage).map_err(anyhow::Error::msg)? else { bail!("wal-export requires a local file:// volume"); };
             simpledb_storage::ObjectStoreClient::export_local_wal(std::path::Path::new(&root))?;

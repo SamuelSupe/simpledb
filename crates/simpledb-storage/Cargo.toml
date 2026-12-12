@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["etcd"]
-etcd = ["dep:etcd-client"]
+etcd = ["dep:etcd-client", "dep:tokio-rustls", "dep:rustls-pki-types"]
 
 [dependencies]
 async-trait.workspace = true
@@ -24,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 simpledb-common.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 tracing.workspace = true
 ulid.workspace = true
 

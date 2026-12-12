@@ -369,7 +369,14 @@ pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercib
         Expr::Case { conditions, else_result, .. } => conditions.iter().fold(else_result.as_deref().map_or((Collation::Utf8mb4Bin, Coercibility::Default), |e| expr_collation_info(e, scope)), |acc, cw| combine_collation_info(acc, expr_collation_info(&cw.result, scope))),
         _ => (Collation::Utf8mb4Bin, Coercibility::Default), } }
 #[inline] pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation { expr_collation_info(expr, scope).0 }
-pub fn bind_params_in_expr(expr: &mut Expr, params: &[Datum], cursor: &mut usize) -> DbResult<()> { match visit_expressions_mut(expr, |e| {
+pub fn bind_params_in_expr(expr: &mut Expr, params: &[Datum], cursor: &mut usize) -> DbResult<()> {
+    bind_params(expr, params, cursor)
+}
+
+// Bind a statement in one traversal. Visiting every subtree once for each
+// ancestor was quadratic for long predicates, even with no parameters.
+pub(crate) fn bind_params<T: sqlparser::ast::VisitMut>(tree: &mut T, params: &[Datum], cursor: &mut usize) -> DbResult<()> {
+    match visit_expressions_mut(tree, |e| {
         if let Expr::Value(vw) = e && let Value::Placeholder(p) = &vw.value {
             let idx = if p == "?" {
                 let i = *cursor; *cursor += 1; i

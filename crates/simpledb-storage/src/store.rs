@@ -179,6 +179,34 @@ impl ObjectStoreClient { pub fn new(config: &ObjectStoreConfig) -> DbResult<Self
         }
         let bytes = self.op.read_with(path).range(start..end).await.map_err(|e| DbError::Storage(format!("opendal range get '{path}' ({start}..{end}): {e}")))?.to_bytes();
         self.metrics.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed); Ok(bytes) }
+    pub(crate) async fn delete_pruned_wals(&self, paths: &[&str], paced: bool) -> usize {
+        // Only the checkpointed prefix already pruned from the index may use
+        // this path. Keep at most one remote delete request outstanding.
+        let can_batch = self.append_wal.is_none() && self.op.info().capability().delete_max_size.is_some_and(|n| n > 1);
+        let mut deleted = 0;
+        let mut next = tokio::time::Instant::now();
+        for chunk in paths.chunks(if paced { 8 } else { 64 }) {
+            if paced && next > tokio::time::Instant::now() {
+                tokio::time::sleep_until(next).await;
+            }
+            let start = tokio::time::Instant::now();
+            next = start + std::time::Duration::from_millis(500);
+            let batched = can_batch && chunk.len() > 1
+                && self.op.delete_iter(chunk.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>()).await.is_ok();
+            if batched {
+                self.metrics.deletes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                deleted += chunk.len();
+            } else {
+                // A partial batch failure is safe to retry because delete is idempotent.
+                for path in chunk {
+                    if self.delete(path).await.is_ok() { deleted += 1; }
+                }
+            }
+            tracing::debug!(target: "simpledb_wal_timing", elapsed_ms = start.elapsed().as_millis() as u64,
+                objects = chunk.len(), batched, paced, "gc_wal_chunk");
+        }
+        deleted
+    }
     pub async fn list_prefix(&self, prefix: &str) -> DbResult<Vec<String>> { Ok(self.list_prefix_with_meta(prefix).await?.into_iter().map(|(p, _)| p).collect()) }
     pub async fn list_prefix_with_meta(&self, prefix: &str) -> DbResult<Vec<(String, Option<u64>)>> {
         let dir = if prefix.is_empty() || prefix.ends_with('/') { prefix.to_string() } else { format!("{prefix}/") };

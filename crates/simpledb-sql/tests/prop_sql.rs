@@ -170,6 +170,12 @@ proptest! {
         assert_eq!(classify_sql("WITH cte AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM cte"), StatementKind::Write);
         assert_eq!(classify_sql("WITH cte AS (SELECT 1 AS a) DELETE FROM t WHERE id IN (SELECT a FROM cte)"), StatementKind::Write);
         assert_eq!(classify_sql("WITH cte AS (SELECT 1 AS a) SELECT a FROM cte"), StatementKind::ReadOnly);
+        assert_eq!(classify_sql(&format!("SELECT 1 FOR /* {comment} */ SHARE")), StatementKind::Write);
+        assert_eq!(classify_sql(&format!("SELECT 1 LOCK IN # {comment}\nSHARE MODE")), StatementKind::Write);
+        assert_eq!(classify_sql(&format!("SELECT 1 /*!{ver} FOR UPDATE */")), StatementKind::Write);
+        assert_eq!(classify_sql("SELECT t.last_insert_id, 'FOR SHARE', 'lock in share mode' FROM t"), StatementKind::ReadOnly);
+        assert_eq!(classify_sql("SELECT LAST_INSERT_ID(5)"), StatementKind::Write);
+        assert_eq!(classify_sql("WITH a AS (SELECT t.update FROM t) SELECT a.id FROM a"), StatementKind::ReadOnly);
     }
 
     // P1-15 / INV-NEW-04: Historical `as_of_lsn` reads MUST use the catalog schema as of `as_of_lsn`, NOT current post-ALTER schema!

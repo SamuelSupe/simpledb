@@ -13,7 +13,7 @@ use simpledb_storage::StorageEngine;
 use simpledb_txn::{EphemeralTxGuard, TxnManager};
 use sqlparser::ast::{Expr, Statement, visit_expressions};
 use crate::cbo::AutoAnalyzeTracker;
-use crate::executor::{ExecCtx, ExecutionOutput, FastPlan, execute_extended_command, execute_statement, resolve_db_and_table, try_execute_fast_plan};
+use crate::executor::{ExecCtx, ExecutionOutput, FastPlan, FastVal, execute_extended_command, execute_statement, resolve_db_and_table, try_execute_fast_plan};
 use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
 use crate::online_index::{IndexBuildJob, IndexJobRegistry, recover_orphan_write_only_indexes, start_online_create_index};
 use crate::parser::{ExtendedCommand, ParsedSql, StatementKind, classify_statement, parse_mysql_sql};
@@ -395,6 +395,84 @@ impl SqlEngine {
         Ok(plan)
     }
 
+    // Ad-hoc point queries otherwise construct a plan (including its schema
+    // cache) for every distinct key. Only reuse a plan if the parser confirms
+    // the new placeholder is the lookup value, and there are no other binds.
+    fn integer_point_plan(&self, sql: &str) -> Option<(Arc<CachedPlan>, Datum)> {
+        let sql = sql.trim_ascii_end();
+        let prefix = sql.trim_end_matches(|c: char| c.is_ascii_digit());
+        if prefix.len() == sql.len() || !prefix.trim_ascii_end().ends_with('=')
+            || prefix.contains(['?', '$', ':', '@', ';', '#', '/']) || prefix.contains("--")
+        {
+            return None;
+        }
+        let value = sql[prefix.len()..].parse::<i64>().ok()?;
+        let plan = self.parse_cached(&format!("{prefix}?")).ok()?;
+        match plan.fast.as_ref()? {
+            FastPlan::PkPointSelect { pk_val: FastVal::Param(0), .. }
+            | FastPlan::PkPointUpdate { pk_val: FastVal::Param(0), .. }
+            | FastPlan::PkPointDelete { pk_val: FastVal::Param(0), .. } => Some((plan, Datum::Int64(value))),
+            _ => None,
+        }
+    }
+
+    // Only unquoted, nonnegative integer comparison operands can be replaced
+    // without changing the type or the projected expression's column name.
+    // Use the parsed WHERE tree as the authority for every placeholder.
+    fn integer_filter_plan(&self, sql: &str) -> Option<(Arc<CachedPlan>, Vec<Datum>)> {
+        use sqlparser::ast::{BinaryOperator, SetExpr, Value};
+
+        fn comparisons(expr: &Expr) -> Option<usize> {
+            let Expr::BinaryOp { left, op, right } = expr else { return None; };
+            match op {
+                BinaryOperator::And => Some(comparisons(left)? + comparisons(right)?),
+                BinaryOperator::Eq | BinaryOperator::Gt | BinaryOperator::GtEq
+                | BinaryOperator::Lt | BinaryOperator::LtEq
+                    if matches!(&**left, Expr::Identifier(_))
+                    && matches!(&**right, Expr::Value(v) if matches!(&v.value, Value::Placeholder(s) if s == "?")) => Some(1),
+                _ => None,
+            }
+        }
+
+        let sql = sql.trim_ascii();
+        if sql.len() > 4096 || !sql.get(..7)?.eq_ignore_ascii_case("SELECT ")
+            || !sql.bytes().all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace()
+                || matches!(b, b'_' | b'.' | b',' | b'*' | b'=' | b'<' | b'>'))
+        {
+            return None;
+        }
+        let mut rest = sql;
+        let mut template = String::new();
+        let mut values = Vec::new();
+        while let Some(i) = rest.find(['=', '<', '>']) {
+            let mut operand = &rest[i+1..];
+            if rest.as_bytes()[i] != b'=' {
+                operand = operand.strip_prefix('=').unwrap_or(operand);
+            }
+            operand = operand.trim_ascii_start();
+            let tail = operand.trim_start_matches(|c: char| c.is_ascii_digit());
+            let num = &operand[..operand.len() - tail.len()];
+            if values.len() == 8 || num.is_empty() || (num.len() > 1 && num.starts_with('0'))
+                || tail.as_bytes().first().is_some_and(|c| !c.is_ascii_whitespace())
+            {
+                return None;
+            }
+            values.push(Datum::Int64(num.parse().ok()?));
+            template.push_str(&rest[..rest.len() - operand.len()]);
+            template.push('?');
+            rest = tail;
+        }
+        if values.is_empty() { return None; }
+        template.push_str(rest);
+        let plan = self.parse_cached(&template).ok()?;
+        let [Statement::Query(query)] = plan.parsed.statements.as_slice() else { return None; };
+        let SetExpr::Select(select) = &*query.body else { return None; };
+        if plan.fast.is_some() || comparisons(select.selection.as_ref()?)? != values.len() {
+            return None;
+        }
+        Some((plan, values))
+    }
+
     fn effective_timeout(&self, tenant: &TenantContext, opts: &QueryRequestOpts, plan: &CachedPlan) -> Duration {
         let mut ms = tenant.quota.max_query_timeout_ms.max(1);
         if let Some(req_ms) = opts.timeout_ms && req_ms > 0 { ms = ms.min(req_ms); }
@@ -427,6 +505,14 @@ impl SqlEngine {
         params: &[Datum],
         idempotency: Option<(String, Box<dyn FnOnce(&ExecutionOutput) -> bytes::Bytes + Send>)>,
     ) -> DbResult<ExecutionOutput> {
+        if params.is_empty() {
+            if let Some((plan, value)) = self.integer_point_plan(sql) {
+                return self.execute_plan_with_idem(tenant, opts, plan, &[value], idempotency).await;
+            }
+            if let Some((plan, values)) = self.integer_filter_plan(sql) {
+                return self.execute_plan_with_idem(tenant, opts, plan, &values, idempotency).await;
+            }
+        }
         let plan = self.parse_cached(sql)?;
         // Handle SQL-level PREPARE / EXECUTE / DEALLOCATE at engine level
         if plan.parsed.statements.len() == 1 && let Some(stmt) = plan.parsed.statements.first() {
@@ -686,12 +772,19 @@ impl SqlEngine {
         let mut tx = EphemeralTxGuard::new(&self.txn_mgr, self.txn_mgr.begin_ephemeral(tenant, isolation, false)?);
         let (snap_lsn, scoped) = (tx.read_ts, self.txn_mgr.scoped_storage(tenant.tenant_id));
         let (mut results, mut cur_db) = (Vec::with_capacity(statements.len()), database.to_string());
-        for (sql, params) in statements {
+        for (sql, mut eff_params) in statements {
             batch_qos.check_deadline()?;
-            let mut plan = self.parse_cached(&sql)?;
+            let mut plan = if eff_params.is_empty() && let Some((plan, value)) = self.integer_point_plan(&sql) {
+                eff_params.push(value);
+                plan
+            } else if eff_params.is_empty() && let Some((plan, values)) = self.integer_filter_plan(&sql) {
+                eff_params = values;
+                plan
+            } else {
+                self.parse_cached(&sql)?
+            };
             if plan.parsed.extended.is_none() && plan.parsed.statements.is_empty() { results.push(ExecutionOutput::empty_ok(snap_lsn)); continue; }
             if plan.parsed.statements.len() > 1 { return Err(DbError::SemanticError("each statement entry in /v1/tx/batch must contain a single SQL statement".into())); }
-            let mut eff_params: Vec<Datum> = params;
             let mut eff_db = cur_db.clone();
             if let Some(stmt) = plan.parsed.statements.first() {
                 match stmt {

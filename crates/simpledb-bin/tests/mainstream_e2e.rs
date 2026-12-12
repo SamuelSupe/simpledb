@@ -112,6 +112,9 @@ fn check_wal_admission(local_append_wal: bool) {
         let after: Value = post(json!({"sql":"SELECT id,n FROM t ORDER BY id"})).await.unwrap().error_for_status().unwrap().json().await.unwrap();
         assert_eq!(after["rows"], json!([[1,11],[2,21]]));
 
+        // The prior async update is readable after its synchronous predecessor
+        // persists, but may still own one of the two WAL admission slots.
+        storage.advance_lsn_at_least(storage.visible_lsn()).await.unwrap();
         let (unblock, blocker) = pause_wal().await;
         for id in [3, 4] {
             let ack: Value = post(json!({"sql":format!("INSERT INTO t VALUES ({id}, 30)"),"durability":"async"})).await.unwrap().error_for_status().unwrap().json().await.unwrap();
@@ -312,8 +315,10 @@ async fn test_full_mainstream_production_e2e_over_router_cluster() {
     // 8. Server-side Prepared Statements (/v1/prepare + /v1/execute with Idempotency-Key + DELETE)
     let (st, prep, _) = req_json(&http, reqwest::Method::POST, &format!("{rurl}/v1/prepare"), Some(&acme_key), Some("acme"), Some("commerce"), &[], Some(json!({ "name": "add_order", "sql": "INSERT INTO orders (id, cust_id, grp, amount, status) VALUES ($1, $2, 3, $3, 'new')" }))).await;
     assert_eq!(st, 201, "prepare failed: {prep}");
-    let (st, _, _) = req_json(&http, reqwest::Method::POST, &format!("{rurl}/v1/execute"), Some(&acme_key), Some("acme"), Some("commerce"), &[("idempotency-key", "prep-idem-1")], Some(json!({ "stmt_id": "add_order", "params": [104, 2, "25.00"] }))).await;
+    let (st, inserted, _) = req_json(&http, reqwest::Method::POST, &format!("{rurl}/v1/execute"), Some(&acme_key), Some("acme"), Some("commerce"), &[("idempotency-key", "prep-idem-1")], Some(json!({ "stmt_id": "add_order", "params": [104, 2, "25.00"] }))).await;
     assert_eq!(st, 200);
+    // The SDK cannot infer the causal watermark of a write made by a separate HTTP client.
+    db.observe_lsn(inserted["lsn"].as_u64().unwrap());
     let (st, _, hdrs2) = req_json(&http, reqwest::Method::POST, &format!("{rurl}/v1/execute"), Some(&acme_key), Some("acme"), Some("commerce"), &[("idempotency-key", "prep-idem-1")], Some(json!({ "stmt_id": "add_order", "params": [104, 2, "25.00"] }))).await;
     assert_eq!(st, 200);
     assert_eq!(hdrs2.get("x-idempotency-replayed").and_then(|v| v.to_str().ok()), Some("true"));

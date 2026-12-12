@@ -33,19 +33,68 @@ impl CompactionIoLimiter {
         }
     }
 }
-pub(crate) async fn write_built_sst(store: &ObjectStoreClient, level: u8, dir: &str, built: crate::sstable::BuiltSst) -> DbResult<SstMeta> {
-    let (id, file_size) = (Ulid::new().to_string(), built.bytes.len() as u64);
-    let path = format!("sst/{dir}/{id}.sst"); store.put(&path, built.bytes).await?;
-    Ok(SstMeta { id, path, level, file_size, meta_tail_offset: built.meta_tail_offset, min_user_key: built.bounds.min_user_key, max_user_key: built.bounds.max_user_key, min_ts: built.bounds.min_ts, max_ts: built.bounds.max_ts, entry_count: built.bounds.entry_count, tenant_bytes: built.tenant_bytes })
+pub(crate) async fn write_built_sst(
+    store: &ObjectStoreClient, level: u8, dir: &str, built: crate::sstable::BuiltSst, cache: Option<&TieredCache>,
+) -> DbResult<SstMeta> {
+    let id = Ulid::new().to_string();
+    let meta = SstMeta {
+        path: format!("sst/{dir}/{id}.sst"), id, level, file_size: built.bytes.len() as u64,
+        meta_tail_offset: built.meta_tail_offset, min_user_key: built.bounds.min_user_key,
+        max_user_key: built.bounds.max_user_key, min_ts: built.bounds.min_ts, max_ts: built.bounds.max_ts,
+        entry_count: built.bounds.entry_count, tenant_bytes: built.tenant_bytes,
+    };
+    let warm = cache.map(|cache| (cache, built.bytes.clone()));
+    store.put(&meta.path, built.bytes).await?;
+    if let Some((cache, bytes)) = warm {
+        SstReader::cache_uploaded(cache, &meta, &bytes).await?;
     }
-pub(crate) async fn write_sst(store: &ObjectStoreClient, level: u8, dir: &str, builder: SstBuilder) -> DbResult<SstMeta> {
-    write_built_sst(store, level, dir, builder.finish()?).await }
+    Ok(meta)
+}
+pub(crate) async fn write_sst(
+    store: &ObjectStoreClient, level: u8, dir: &str, builder: SstBuilder, cache: Option<&TieredCache>,
+) -> DbResult<SstMeta> {
+    let built = if cache.is_some() {
+        tokio::task::spawn_blocking(move || builder.finish()).await
+            .map_err(|e| DbError::Internal(format!("finishing compaction SST: {e}")))??
+    } else {
+        builder.finish()?
+    };
+    write_built_sst(store, level, dir, built, cache).await
+}
+fn build_l0(mem: &MemTable, mut builder: SstBuilder) -> DbResult<crate::sstable::BuiltSst> {
+    for (ikey, val) in mem.internal_entries() { builder.add(ikey, val)?; }
+    builder.finish()
+}
 pub async fn flush_memtable_to_l0(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, mem: &MemTable, cfg: &StorageConfig) -> DbResult<Option<Manifest>> {
-    if mem.is_empty() { return Ok(None); } let mut builder = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
-    for (ikey, val) in mem.iter_all_internal() { builder.add(ikey, val)?; }
+    if mem.is_empty() { return Ok(None); }
+    let builder = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
+    install_l0(store, manifest_coord, mem, build_l0(mem, builder)?, None).await
+}
+pub(crate) async fn flush_memtable_cached(
+    store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, mem: &std::sync::Arc<MemTable>,
+    cfg: &StorageConfig, cache: Option<&TieredCache>,
+) -> DbResult<Option<Manifest>> {
+    if cache.is_none() { return flush_memtable_to_l0(store, manifest_coord, mem, cfg).await; }
+    if mem.is_empty() { return Ok(None); }
+    // A frozen skip list can be traversed without holding the LSM state lock.
+    // Keep this full-table CPU phase off the workers handling quorum replies.
+    let frozen = mem.clone();
+    let builder = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
+    let start = Instant::now();
+    let built = tokio::task::spawn_blocking(move || build_l0(&frozen, builder)).await
+        .map_err(|e| DbError::Internal(format!("building L0 SST: {e}")))??;
+    tracing::debug!(target: "simpledb_wal_timing", rows = built.bounds.entry_count,
+        elapsed_us = start.elapsed().as_micros() as u64, "l0_build");
+    install_l0(store, manifest_coord, mem, built, cache).await
+}
+async fn install_l0(
+    store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, mem: &MemTable,
+    built: crate::sstable::BuiltSst, cache: Option<&TieredCache>,
+) -> DbResult<Option<Manifest>> {
     let (flush_wal_seq, flush_ts, flush_commit_ms, uses_epoch) = (mem.max_wal_seq(), mem.max_ts(), mem.max_commit_ms(), manifest_coord.backend().uses_epoch_paths());
-    let sst = if builder.is_empty() { None } else { Some(write_sst(store, 0, "l0", builder).await?) }; Ok(Some(manifest_coord.update(|m| {
-        if let Some(s) = sst { m.l0_ssts.push(s); } let prev_seq = m.last_flushed_wal_seq;
+    let sst = write_built_sst(store, 0, "l0", built, cache).await?;
+    Ok(Some(manifest_coord.update(|m| {
+        m.l0_ssts.push(sst); let prev_seq = m.last_flushed_wal_seq;
         m.last_flushed_wal_seq = m.last_flushed_wal_seq.max(flush_wal_seq); m.last_flushed_ts = m.last_flushed_ts.max(flush_ts);
         m.last_flushed_unix_ms = m.last_flushed_unix_ms.max(flush_commit_ms);
         if uses_epoch && flush_wal_seq > 0 { let cur_ep = m.writer_epoch;
@@ -94,7 +143,7 @@ fn same_ids(cur: &[SstMeta], orig: &[String]) -> bool { cur.len() == orig.len() 
 fn retire_list<'a>(it: impl Iterator<Item = &'a SstMeta>) -> Vec<RetiredObject> { let now = now_unix_secs();
     it.map(|s| RetiredObject { path: s.path.clone(), retired_at_unix_secs: now }).collect() }
 #[allow(clippy::too_many_arguments)] async fn stream_merge_into_ssts(
-store: &ObjectStoreClient, target_level_num: u8, dir: &str, mut sources: Vec<CompSource>,
+store: &ObjectStoreClient, cache: &TieredCache, target_level_num: u8, dir: &str, mut sources: Vec<CompSource>,
 dropped_tenants: &BTreeMap<TenantId, Lsn>, gc_watermark: Lsn, drop_gc_ts: Lsn, is_bottommost: bool, cfg: &StorageConfig,
 limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> DbResult<Vec<SstMeta>> {
@@ -112,27 +161,50 @@ limiter: &CompactionIoLimiter, cancel: &(dyn Fn() -> bool + Send + Sync),
         let val = pending_vals[src_idx].take().expect("pending merge value");
         if let Some((nk, nv)) = sources[src_idx].next_internal().await? {
             pending_read_bytes += (nk.len() + nv.approx_len()) as u64;
-            if pending_read_bytes >= 65_536 { limiter.throttle(pending_read_bytes, cancel).await; pending_read_bytes = 0; }
+            if pending_read_bytes >= 65_536 {
+                limiter.throttle(pending_read_bytes, cancel).await;
+                pending_read_bytes = 0;
+                // Cached reads and an unlimited I/O limiter can both complete
+                // synchronously throughout an entire multi-file merge.
+                if cfg.replicated_wal { tokio::task::yield_now().await; }
+            }
             pending_vals[src_idx] = Some(nv); heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
         }
         if last_ikey.as_ref() == Some(&ikey) { continue; } let (uk, ts) = decode_mvcc_key(&ikey)?;
         if extract_tenant_id(uk).is_some_and(|t| dropped_tenants.get(&t).is_some_and(|&d| d <= drop_gc_ts)) { continue; }
-        if last_ukey.as_deref() != Some(uk) { last_ukey = Some(Bytes::copy_from_slice(uk)); seen_base = false; }
+        if last_ukey.as_deref() != Some(uk) { last_ukey = Some(ikey.slice(..uk.len())); seen_base = false; }
         if ts <= gc_watermark { if seen_base { continue; } seen_base = true;
             if is_bottommost && (matches!(val, EntryValue::Delete) || (is_idem_key(uk) && matches!(&val, EntryValue::Put(b) if is_idem_value_expired(b, now_ms)))) { continue; }
             } last_ikey = Some(ikey.clone());
         if approx_bytes >= 32 * 1024 * 1024 && cur_sst_uk.as_deref() != Some(uk) && !builder.is_empty() {
             let flushed = std::mem::replace(&mut builder, SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key));
-            let meta = write_sst(store, target_level_num, dir, flushed).await?;
+            let meta = write_sst(store, target_level_num, dir, flushed, cfg.replicated_wal.then_some(cache)).await?;
             limiter.throttle(meta.file_size, cancel).await;
             out_ssts.push(meta); approx_bytes = 0; }
         cur_sst_uk = Some(ikey.slice(..uk.len())); approx_bytes += ikey.len() + val.approx_len() + 16; builder.add(ikey, val)?; }
     if pending_read_bytes > 0 { limiter.throttle(pending_read_bytes, cancel).await; }
     if !builder.is_empty() {
-        let meta = write_sst(store, target_level_num, dir, builder).await?;
+        let meta = write_sst(store, target_level_num, dir, builder, cfg.replicated_wal.then_some(cache)).await?;
         limiter.throttle(meta.file_size, cancel).await;
         out_ssts.push(meta);
     } Ok(out_ssts) }
+// Only release the precise input set after the manifest switch succeeds.
+// Concurrent L0 flushes and untouched ranges of the next level stay warm.
+async fn release_inputs(
+    cache: &TieredCache,
+    cfg: &StorageConfig,
+    inputs: Vec<&SstMeta>,
+) {
+    if !cfg.replicated_wal { return; }
+    let start = Instant::now();
+    let mut removed = 0;
+    for sst in inputs {
+        removed += cache.retire_sst(&sst.id).await;
+    }
+    tracing::debug!(target: "simpledb_wal_timing", removed,
+        elapsed_us = start.elapsed().as_micros() as u64, "compaction_cache_release");
+}
+
 pub async fn compact_l0_to_l1_opts(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, force_l1_gc: bool) -> DbResult<Option<Manifest>> {
     let limiter = CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec);
     let cancel = || manifest_coord.is_fenced();
@@ -154,7 +226,7 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
         let mut sources = Vec::with_capacity(l0.len() + mid_l1.len().min(1));
         for sst in l0.iter().rev() { sources.push(CompSource::Single(Box::new(SstReader::open(store.clone(), cache.clone(), sst, cfg.sst_small_whole_read_bytes).await?.into_cursor_all()))); }
         push_sst_sources(&mut sources, store, cache, cfg.sst_small_whole_read_bytes, &mid_l1, l1_disjoint).await?;
-        let compacted_l1 = stream_merge_into_ssts(store, 1, "compacted", sources, &manifest.dropped_tenants, gc_watermark, drop_gc_ts, is_bottommost, cfg, limiter, cancel).await?;
+        let compacted_l1 = stream_merge_into_ssts(store, cache, 1, "compacted", sources, &manifest.dropped_tenants, gc_watermark, drop_gc_ts, is_bottommost, cfg, limiter, cancel).await?;
         let new_paths: Vec<String> = compacted_l1.iter().map(|s| s.path.clone()).collect();
         let mut final_l1 = left_l1; final_l1.extend(compacted_l1); final_l1.extend(right_l1);
         let (retired_ids, orig_l1_ids, newly_retired): (BTreeSet<String>, Vec<String>, _) = (l0.iter().chain(&mid_l1).map(|s| s.id.clone()).collect(), l1.iter().map(|s| s.id.clone()).collect(), retire_list(l0.iter().chain(&mid_l1)));
@@ -165,6 +237,7 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             }).await?;
         let Some(u) = updated else { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); };
         on_manifest(u.clone());
+        release_inputs(cache, cfg, l0.iter().chain(&mid_l1).collect()).await;
         latest_manifest = Some(u); }
     let sweep_deeper = force_l1_gc && deeper_nonempty;
     for (src_idx, &budget) in LEVEL_BUDGET_BYTES.iter().enumerate() {
@@ -191,7 +264,7 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
                 if !dirty_set.contains(&idx) { next_lvl.push(sst.clone()); continue; }
                 let is_bot = !level_has_overlap(cur_m.levels.get(lvl_idx + 1..).unwrap_or(&[]), &sst.min_user_key, &sst.max_user_key);
                 let src = vec![CompSource::Single(Box::new(SstReader::open(store.clone(), cache.clone(), sst, cfg.sst_small_whole_read_bytes).await?.into_cursor_all()))];
-                let rewritten = stream_merge_into_ssts(store, lvl_num, &dir, src, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, is_bot, cfg, limiter, cancel).await?;
+                let rewritten = stream_merge_into_ssts(store, cache, lvl_num, &dir, src, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, is_bot, cfg, limiter, cancel).await?;
                 new_paths.extend(rewritten.iter().map(|s| s.path.clone()));
                 next_lvl.extend(rewritten);
                 retired.extend(retire_list(std::iter::once(sst)));
@@ -200,7 +273,15 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             match manifest_coord.try_update(|m| {
                 if lvl_idx >= m.levels.len() || !same_ids(&m.levels[lvl_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
                 m.levels[lvl_idx] = next_lvl; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(retired); true
-            }).await? { Some(u) => { on_manifest(u.clone()); latest_manifest = Some(u); }, None => for p in new_paths { let _ = store.delete(&p).await; }, }
+             }).await? {
+                Some(u) => {
+                    on_manifest(u.clone());
+                    let inputs: Vec<_> = dirty_set.into_iter().map(|idx| &lvl[idx]).collect();
+                    release_inputs(cache, cfg, inputs).await;
+                    latest_manifest = Some(u);
+                }
+                None => for p in new_paths { let _ = store.delete(&p).await; },
+            }
         }
     }
     if sweep_deeper { let cur_m = manifest_coord.current().await; if let Some(bot_idx) = cur_m.levels.len().checked_sub(1) {
@@ -212,12 +293,19 @@ pub(crate) async fn compact_l0_to_l1_with_limiter(store: &ObjectStoreClient, cac
             let mut srcs = Vec::with_capacity(if bot_disjoint { 1 } else { bot.len() });
             push_sst_sources(&mut srcs, store, cache, cfg.sst_small_whole_read_bytes, &bot, bot_disjoint).await?;
             let lvl_num = (bot_idx + 1) as u8;
-            let rewritten = stream_merge_into_ssts(store, lvl_num, &format!("l{lvl_num}"), srcs, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, true, cfg, limiter, cancel).await?;
+            let rewritten = stream_merge_into_ssts(store, cache, lvl_num, &format!("l{lvl_num}"), srcs, &cur_m.dropped_tenants, cur_gc_watermark, cur_drop_gc_ts, true, cfg, limiter, cancel).await?;
             let (new_paths, orig_ids, ret): (Vec<String>, Vec<String>, _) = (rewritten.iter().map(|s| s.path.clone()).collect(), bot.iter().map(|s| s.id.clone()).collect(), retire_list(bot.iter()));
             match manifest_coord.try_update(|m| {
             if bot_idx >= m.levels.len() || !same_ids(&m.levels[bot_idx], &orig_ids) || m.min_pinned_lsn().is_some_and(|p| p < cur_eff_retained_ts) { return false; }
             m.levels[bot_idx] = rewritten; m.min_retained_gc_ts = m.min_retained_gc_ts.max(cur_eff_retained_ts); m.retired_objects.extend(ret); true
-            }).await? { Some(u) => { on_manifest(u.clone()); latest_manifest = Some(u); }, None => for p in new_paths { let _ = store.delete(&p).await; }, } } } }
+             }).await? {
+                Some(u) => {
+                    on_manifest(u.clone());
+                    release_inputs(cache, cfg, bot.iter().collect()).await;
+                    latest_manifest = Some(u);
+                }
+                None => for p in new_paths { let _ = store.delete(&p).await; },
+            } } } }
     Ok(latest_manifest) }
 pub async fn compact_level_if_over_budget(store: &ObjectStoreClient, cache: &TieredCache, manifest_coord: &ManifestCoordinator, safe_gc_ts: Lsn, cfg: &StorageConfig, src_level: usize, budget_bytes: u64) -> DbResult<Option<Manifest>> {
     let limiter = CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec);
@@ -240,7 +328,7 @@ pub(crate) async fn compact_level_if_over_budget_with_limiter(store: &ObjectStor
     let mut sources = vec![CompSource::Single(Box::new(SstReader::open(store.clone(), cache.clone(), &picked, cfg.sst_small_whole_read_bytes).await?.into_cursor_all()))];
     push_sst_sources(&mut sources, store, cache, cfg.sst_small_whole_read_bytes, &mid_dst, dst_disjoint).await?;
     let level_num = (dst_level + 1) as u8;
-    let compacted_dst = stream_merge_into_ssts(store, level_num, &format!("l{level_num}"), sources, &manifest.dropped_tenants, gc_watermark, drop_gc_ts, is_bottommost, cfg, limiter, cancel).await?;
+    let compacted_dst = stream_merge_into_ssts(store, cache, level_num, &format!("l{level_num}"), sources, &manifest.dropped_tenants, gc_watermark, drop_gc_ts, is_bottommost, cfg, limiter, cancel).await?;
     let new_paths: Vec<String> = compacted_dst.iter().map(|s| s.path.clone()).collect();
     let mut final_dst = left_dst; final_dst.extend(compacted_dst); final_dst.extend(right_dst);
     let (orig_src_ids, orig_dst_ids, newly_retired): (Vec<String>, Vec<String>, _) = (manifest.levels[src_level].iter().map(|s| s.id.clone()).collect(), dst_ssts.iter().map(|s| s.id.clone()).collect(), retire_list(std::iter::once(&picked).chain(&mid_dst)));
@@ -250,10 +338,19 @@ pub(crate) async fn compact_level_if_over_budget_with_limiter(store: &ObjectStor
         }).await?;
     let Some(u) = updated else { for p in new_paths { let _ = store.delete(&p).await; } return Ok(None); };
     on_manifest(u.clone());
+    release_inputs(cache, cfg, std::iter::once(&picked).chain(&mid_dst).collect()).await;
     Ok(Some(u)) }
 pub async fn run_gc(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, grace_secs: u64) -> DbResult<usize> {
     run_gc_with_cb(store, manifest_coord, grace_secs, &|_| {}).await }
 pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, grace_secs: u64, on_manifest: &(dyn Fn(Manifest) + Send + Sync)) -> DbResult<usize> {
+    run_gc_cycle(store, manifest_coord, grace_secs, on_manifest, WalGc::Full).await
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalGc { Skip, Paced, Full }
+pub(crate) async fn run_gc_cycle(
+    store: &ObjectStoreClient, manifest_coord: &ManifestCoordinator, grace_secs: u64,
+    on_manifest: &(dyn Fn(Manifest) + Send + Sync), wal_gc: WalGc,
+) -> DbResult<usize> {
     if manifest_coord.is_fenced() { return Err(DbError::WriterFenced); }
     let (mut manifest, backend, now) = (manifest_coord.current().await, manifest_coord.backend(), now_unix_secs());
     if backend.load_latest_manifest_after(manifest.manifest_id).await?.is_some_and(|m| m.writer_epoch > manifest.writer_epoch) {
@@ -272,14 +369,25 @@ pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &Manifest
         }
     }
     if manifest_coord.is_fenced() { return Err(DbError::WriterFenced); }
+    // List objects before reading the canonical index. A second listing could
+    // include uploads which were not yet present when the index was read.
+    let wal_objects = if wal_gc != WalGc::Skip && (manifest.last_flushed_wal_seq > 16 || backend.uses_epoch_paths()) {
+        let started = Instant::now();
+        let listing = store.list_prefix_with_meta("wal/").await;
+        tracing::debug!(target: "simpledb_wal_timing", elapsed_ms = started.elapsed().as_millis() as u64,
+            objects = listing.as_ref().map_or(0, Vec::len), ok = listing.is_ok(), "gc_wal_list");
+        listing.ok()
+    } else { None };
     let mut pruned_wal_seq = 0u64;
     if manifest.last_flushed_wal_seq > 16 {
         let cutoff = manifest.last_flushed_wal_seq - 16;
-        if let Ok(entries) = store.list_prefix_with_meta("wal/").await {
-            let mut by_seq: BTreeMap<u64, Vec<(String, Option<u64>)>> = BTreeMap::new();
+        if let Some(entries) = &wal_objects {
+            let mut by_seq: BTreeMap<u64, Vec<(&str, Option<u64>)>> = BTreeMap::new();
             for (p, mtime) in entries {
-                if let Some((_, s)) = parse_any_wal_path(&p) && s <= cutoff {
-                    by_seq.entry(s).or_default().push((p, mtime));
+                let seq = parse_any_wal_path(p).map(|(_, s)| s)
+                    .or_else(|| crate::wal_archive::pack_end(p).map(|(_, s)| s));
+                if let Some(s) = seq && s <= cutoff {
+                    by_seq.entry(s).or_default().push((p, *mtime));
                 }
             }
             let mut contig_cutoff = cutoff;
@@ -293,11 +401,13 @@ pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &Manifest
                 match backend.prune_wal_index_le(contig_cutoff, manifest.writer_epoch).await {
                     Ok(()) => {
                         pruned_wal_seq = contig_cutoff;
-                        for (_, objs) in by_seq.range(..=contig_cutoff) {
-                            for (p, _) in objs {
-                                if store.delete(p).await.is_ok() { deleted += 1; }
-                            }
-                        }
+                        let paths: Vec<_> = by_seq.range(..=contig_cutoff)
+                            .flat_map(|(_, objects)| objects.iter().map(|(p, _)| *p)).collect();
+                        let started = Instant::now();
+                        let count = store.delete_pruned_wals(&paths, wal_gc == WalGc::Paced).await;
+                        tracing::debug!(target: "simpledb_wal_timing", elapsed_ms = started.elapsed().as_millis() as u64,
+                            objects = paths.len(), deleted = count, "gc_wal_delete");
+                        deleted += count;
                     }
                     Err(DbError::WriterFenced) => {
                         manifest_coord.mark_fenced();
@@ -320,7 +430,13 @@ pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &Manifest
         let cur_epoch = manifest.writer_epoch;
         let tail_orphan_grace = grace_secs.max(60);
         let is_old_tail_orphan = |mtime: Option<u64>| mtime.is_some_and(|t| now.saturating_sub(t) >= tail_orphan_grace);
-        if let (Ok(cw), Ok(entries)) = (backend.list_wal_refs_after(0).await, store.list_prefix_with_meta("wal/").await) {
+        // Packs use the checkpointed prefix above. Only standalone .wal
+        // candidates need a canonical index scan for orphan detection.
+        if let Some(entries) = wal_objects
+            && entries.iter().any(|(p, mtime)| is_old(*mtime) &&
+                parse_epoch_wal_path(p).is_some_and(|(ep, seq)| ep <= cur_epoch && seq > pruned_wal_seq))
+            && let Ok(cw) = backend.list_wal_refs_after(0).await
+        {
             let min_indexed_wal = cw.first().map_or(pruned_wal_seq, |r| r.wal_seq.saturating_sub(1)).max(pruned_wal_seq);
             let max_indexed_wal = cw.last().map_or(manifest.last_flushed_wal_seq, |r| r.wal_seq).max(manifest.last_flushed_wal_seq);
             let canon: HashSet<String> = cw.into_iter().map(|r| r.object_path).collect();
@@ -329,8 +445,9 @@ pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &Manifest
                     && seq > min_indexed_wal
                     && !canon.contains(&p)
                     && ((ep < cur_epoch && is_old(mtime))
-                        || (ep == cur_epoch && seq <= max_indexed_wal && is_old(mtime))
-                        || (ep == cur_epoch && seq > max_indexed_wal && is_old_tail_orphan(mtime)))
+                        // A stalled PUT can wait arbitrarily long for an earlier index.
+                        // Its path becomes decidable once this sequence is published or the epoch ends.
+                        || (ep == cur_epoch && seq <= max_indexed_wal && is_old(mtime)))
                     && store.delete(&p).await.is_ok()
                 {
                     deleted += 1;
@@ -355,3 +472,36 @@ pub async fn run_gc_with_cb(store: &ObjectStoreClient, manifest_coord: &Manifest
             }
         }
     } Ok(deleted) }
+
+#[tokio::test]
+async fn uploaded_blocks_serve_the_same_mvcc_versions_as_cold_storage_without_readback() {
+    use simpledb_common::codec::encode_mvcc_key;
+    use simpledb_common::config::ObjectStoreConfig;
+
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let cache = TieredCache::new(1024 * 1024, None);
+    let mut builder = SstBuilder::new(4096, 10);
+    for id in 0..200 {
+        let key = format!("data/{id:04}");
+        builder.add(encode_mvcc_key(key.as_bytes(), 9), EntryValue::Delete).unwrap();
+        builder.add(encode_mvcc_key(key.as_bytes(), 3), EntryValue::Put(Bytes::from(key.clone()))).unwrap();
+    }
+    let sst = write_sst(&store, 0, "l0", builder, Some(&cache)).await.unwrap();
+    for (i, cache) in [cache, TieredCache::new(1024 * 1024, None)].into_iter().enumerate() {
+        let r = SstReader::open(store.clone(), cache.clone(), &sst, 0).await.unwrap();
+        for key in ["data/0000", "data/0100", "data/0199"] {
+            assert_eq!(r.get_latest_visible(key.as_bytes(), 10).await.unwrap(), Some((9, EntryValue::Delete)));
+            assert_eq!(r.get_latest_visible(key.as_bytes(), 6).await.unwrap(), Some((3, EntryValue::Put(Bytes::from_static(key.as_bytes())))));
+            assert!(r.get_latest_visible(key.as_bytes(), 2).await.unwrap().is_none());
+        }
+        let metrics = store.metrics();
+        assert_eq!(metrics.gets + metrics.range_gets == 0, i == 0);
+        if i == 0 {
+            // A scan can own this reader across a concurrent compaction.
+            assert!(cache.retire_sst(&sst.id).await > 1);
+            let old = r.get_latest_visible(b"data/0100", 6).await.unwrap();
+            assert_eq!(old, Some((3, EntryValue::Put(Bytes::from_static(b"data/0100")))));
+            assert!(store.metrics().range_gets > metrics.range_gets);
+        }
+    }
+}

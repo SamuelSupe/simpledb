@@ -186,6 +186,8 @@ SimpleDB supports two HA coordinator backends:
 
 Supports `--etcd-mode full` (linearizable Manifests, WAL index, epoch fencing, and leases in etcd) and `--etcd-mode lease-only` (leases/election in etcd, metadata on object storage).
 
+The examples use synchronous object persistence. See the [three-voter WAL prototype](#three-voter-wal-prototype) for the opt-in majority commit mode and its recovery limits.
+
 ```bash
 # 1. Start Primary (HA + etcd full mode)
 ./target/release/simpledb primary \
@@ -460,6 +462,20 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
 | `X-DB-Tenant-Suspended` | Response | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync and redirect (ordinary RBAC/ReadOnly `403`s omit this header). |
 
+Simple single-table lookups, updates and deletes without bound parameters can share a plan when only the trailing integer equality value changes. For example, `SELECT n FROM slots WHERE id=1` and `SELECT n FROM slots WHERE id=22` can use one plan. The parser must identify the lookup value. Each execution binds its own value and retains tenant, database and schema version checks. This also applies to individual statements within a transaction batch. Explicit parameters and prepared statements use their existing interfaces.
+
+For a single-column update by primary key, the engine can patch decoded inline cells without rebuilding unchanged index keys. This requires a complete inline row, no generated or JSON columns, and only B-tree secondary indexes that do not depend on the target. Schema changes, including new indexes, invalidate the decision. Row locking, conflict checks, casts, nullability checks and rollback still apply.
+
+An ordered, non-locking primary or secondary index scan with a pushed-down limit initially requests at most the number of keys needed for the result, including the offset. If filtering removes rows, the scan continues past the last key in the same snapshot. Scan and memory limits apply across all pages.
+
+The optimizer uses the row count from existing table statistics. It estimates cardinality from memtables and SSTs only when statistics are unavailable. For an open-ended range beyond a sampled histogram, the optimizer uses at least the weight of one sample when estimating selectivity. This reduces the likelihood of a large scan as new data arrives.
+
+A `SELECT` with simple integer comparisons may also reuse a parsed statement. For example, `WHERE n=4 AND id>=2 ORDER BY id LIMIT 1` binds both integers on each call and preserves the ordering and limit. Reuse requires the parse tree to confirm that all replacements are right-hand operands of column comparisons in `WHERE`. Quoted text, comments and other numeric types use the regular parser.
+
+For routing, SELECT and WITH statements use one token scan for locking reads, LAST_INSERT_ID and writes in a common table expression. Ordinary comments may occur between locking keywords. Quoted text and qualified column names after a dot do not act as locking keywords.
+
+After finding a visible version, point lookups skip L0 files with no newer timestamps. This applies to tombstones as well. Older snapshots continue to see their original values.
+
 An ordinary autocommit `SELECT` on the Primary can complete at the newest readable snapshot while a later synchronous commit persists. `X-DB-LSN` identifies the snapshot the query used. A request carrying `X-DB-Min-LSN` must read at or above that floor. `X-DB-As-Of-LSN` still selects an exact snapshot. Set `storage.readable_snapshots=false` to restore reads that choose the latest applied snapshot and then wait for persistence.
 
 The Primary checks the WAL queue before assigning a commit LSN. The defaults permit 1,024 pending transactions, approximately 64 MiB globally and 32 MiB per tenant. New writes receive a retryable `503` when the oldest pending write exceeds one second. Set `storage.wal_max_pending_transactions`, `wal_max_pending_bytes`, `wal_max_pending_tenant_bytes`, and `wal_max_pending_age_ms` to change these limits. An age limit of `0` skips the age check. A large transaction may consume the entire applicable byte budget and remains atomic. An asynchronous acknowledgment retains its budget until persistence finishes. Adaptive batching measures the collection interval from the previous synchronous dispatch, so the first write after an idle period can leave immediately. Waiting for an outstanding WAL is bounded by `group_commit_interval_ms`, up to 5 ms. Set `storage.adaptive_group_commit=false` to restore the fixed synchronous batching wait.
@@ -480,6 +496,80 @@ Offline PITR can read a stopped append volume directly. Before switching to the 
 
 
 `/v1/metrics` exposes the readable LSN, WAL pending transactions and bytes, oldest pending age, and cumulative time spent in the commit queue, encoding, persistence, and waiting for visibility. Cumulative fields ending in `_us_total` use microseconds.
+
+### Three-voter WAL prototype
+
+`storage.replicated_wal` defaults to `false`. The default mode confirms synchronous transactions after shared object persistence and index publication. The prototype supports either the existing etcd Raft log or [dedicated WAL voters](#dedicated-wal-voters). The following configuration uses three etcd voting members on reliable persistent volumes. The database processes remain one primary and two followers. Upgrade every node, PITR tool and bootstrap tool before enabling it. Configure etcd full and apply the following settings to all database nodes. The primary checks membership on open and promotion. Keep cluster membership fixed during the experiment.
+
+```json
+{
+  "storage": {
+    "replicated_wal": true,
+    "local_append_wal": false,
+    "wal_upload_concurrency": 1,
+    "group_commit_interval_ms": 2
+  }
+}
+```
+
+For small batches, a single etcd transaction checks the writer epoch and stores the WAL payload, index and head. Successful quorum commits advance the durable position and release synchronous waiters in order. Batches over 64 KiB, fence markers and new batches when archival lags by at least 2,048 sequence numbers take the synchronous object path. This bound covers live pending payloads. Allow additional etcd space for historical revisions, indexes and fragmentation. Monitor quota, compaction, disk sync latency and quorum health.
+
+Replicated mode starts one dedicated WAL thread per primary. It establishes the initial connection to the preferred log member, collects batches, submits them in order and confirms them. SQL requests, archival and lease keepalives stay on the original runtime. A new primary checks voting membership before writing. Failure to start the thread or verify membership prevents the primary from opening.
+
+The primary probes the configured etcd endpoints for up to 400 ms. If a member reports that it leads the verified cluster, the primary prefers it for small proposals with a 500 ms RPC timeout. An unsuccessful probe or a failed direct request falls back to the original endpoint pool. The archiver retries discovery at most once every two seconds, outside the foreground commit path. During failover the endpoint pool may replay the same conditional transaction twice within the original RPC budget, after 300 ms without a reply. For slow proposals the primary independently checks the epoch and slot with linearizable reads starting at approximately 40, 150 and 350 ms. Only a matching epoch, sequence, maximum timestamp and digest allow the ordered acknowledgment, subject to the primary’s lease check. An absent slot or a failed read still requires the proposal result or a safe retry.
+
+Adaptive batching targets 32 transactions. While the previous quorum commit is in flight it waits for up to ten collection intervals, capped at 20 ms. This overlaps the preceding commit. If that commit completes earlier, the queue is rechecked immediately. If the previous batch size plus the number of ready requests reaches 24, it allows one more interval, capped at 2 ms. If at least two requests are ready after the previous commit and the batch is below target, the worker compares the arrival rate during the extra wait with the rate between the last dispatch and the start of that wait. It counts at most the remaining slots or the previous batch size, whichever is smaller, and uses actual elapsed time. Each rate ratio is capped at 2 and contributes 25% of the new moving average. Below 0.75 it skips seven eligible waits before sampling again. From 0.75 up to 1 it skips three. For groups below the threshold of 24 the worker drains the queue immediately if at least two requests are ready after waiting for the last commit, or if the last batch had at most one request and the interval has elapsed. Other small groups get up to 400 µs of extra collection time. Timer resolution and scheduling affect the actual delay. Byte limits, tenant limits and acknowledgment order still apply.
+
+The archiver waits 150 ms at low volume or 750 ms after archiving at least 12 batches to reduce small objects. The next scan starts immediately if there is a known backlog or if a nonempty archive took at least 750 ms. This catches arrivals during a slow upload. Each `.wpack` contains up to 240 consecutive segments from one epoch and at most 4 MiB. After upload, each transaction switches up to 60 index entries and removes their pending data, guarded by epoch and key revisions. On interruption, subsequent pages remain available from the quorum log. These intervals do not bound archive lag or recovery time. Promotion, catch-up and coordinator-aware PITR can read committed payloads before archival. Object-only recovery depends on existing checkpoints and contiguous archived history. Losing all log volumes can lose recently acknowledged writes. Older binaries cannot read the pack format.
+
+In etcd full mode, replicas watch the WAL and manifest heads individually. This avoids delivering historical index updates during archival and pruning. Reconnection triggers a sync. With replicated WAL and a poll interval of 50 ms or less, the replica coalesces watch events until the next poll while pushes advance. With longer intervals, an advance can only satisfy one notification. If a poll sees only WAL lag and the stream has made progress, the replica gives it up to 4 ms to reach the observed sequence before falling back to a pull. Periodic polls still check both heads at the configured interval. In configurations that prefer streaming replication, the background poll reads both heads without holding the apply lock. It skips the pull when local progress has caught up. Explicit synchronization still uses the full check. A change to file layout or snapshot pins without a checkpoint advance reuses the active memtable. With replicated WAL enabled, replicas prune large memtables and release old tables on the blocking pool. WAL application remains serialized with the switch and preserves newer versions and tombstones.
+
+In this mode each memtable also has a key filter using at most 128 KiB. Only definite misses bypass the skip list. All possible matches still use the usual MVCC lookup.
+
+The primary uses a blocking thread pool to build SSTs from frozen memtables, reclaim those tables and finish compacted SSTs. Merges yield periodically even on cache hits. After a successful SST upload during flush or compaction, the primary adds the compressed blocks to L1. It verifies and decodes them on first use. Encoded and decoded blocks share the existing `storage.block_cache_bytes` budget. Decoded blocks with 16 to 4,096 entries and an estimated size up to 512 KiB can build an in-memory lookup table on the first cached point read. The budget reserves up to four bytes per entry for its slots. A hit still requires exact key and snapshot checks. Collisions and historical versions fall back to sorted lookup. The table is never serialized into the SST. Cache misses still use persistent storage. Once a compaction is published, the primary evicts cached input blocks using each file’s block index. Readers holding a prior snapshot can still reload the original file. The cache plays no role in commit acknowledgment or recovery.
+
+Startup, promotion and replica catch-up coalesce up to 60 consecutive frames from the same archive into one range read. Sequence and digest checks still apply to each frame.
+
+Reclamation still requires a checkpoint and the configured grace period. Each delete transaction checks the epoch and removes up to 1,024 etcd WAL index keys. Background removal of pruned WAL objects starts groups of up to eight objects at least 500 ms apart. Manual garbage collection bypasses this pacing.
+
+With `RUST_LOG=simpledb_wal_timing=debug`, `wal_raft_leader` identifies the preferred member. The `direct` field of `wal_replicated_txn` indicates a response from the preferred endpoint. A successful linearizable readback sets `reconciled=true`. `wal_archived` includes the sequence range, remaining count at scan time, read and packing time (`read_us`), upload time (`put_us`) and index publication time (`publish_us`). `wal_receivers_gone` reports the number of missing waiters (`dropped`) when persistence completes. Use client records to count successful responses. Inspect the etcd prefix `<prefix>/<cell_id>/replicated/pending/` to check the backlog. To return to default mode from a deployment without `wal_voters`, pause writes, wait for an empty prefix, stop the old primary and disable the option on all nodes. After fencing the old epoch, the new primary drains residual pending data before allowing synchronous object writes. Failure to drain prevents open. Keep binaries with pack support.
+
+#### Dedicated WAL voters
+
+To remove the per-batch etcd transaction from foreground commits, run three `wal-voter` processes for one cell and configure `storage.wal_voters` on all database nodes. This prototype requires HA leases and full coordination with three etcd voters. etcd still elects the primary, allocates writer epochs and holds the index. Put one database, etcd member and voter in each of three independent failure domains.
+
+Run the command below on each voter with an exclusive, persistent directory that supports file locking, sync and atomic rename. Put its address in the server certificate SAN. Use a private network and mutual TLS with a client CA dedicated to trusted database processes in this cell. Merge the JSON fragment into the existing HA and object store settings.
+
+```sh
+simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
+  --tls-cert /pki/server.crt --tls-key /pki/server.key --tls-client-ca /pki/client-ca.crt
+```
+
+```json
+{
+  "storage": {
+    "replicated_wal": true,
+    "local_append_wal": false,
+    "wal_upload_concurrency": 1,
+    "wal_voters": {
+      "endpoints": ["w1:7273", "w2:7273", "w3:7273"],
+      "tls": {
+        "ca_cert_path": "/pki/server-ca.crt",
+        "client_cert_path": "/pki/db.crt",
+        "client_key_path": "/pki/db.key"
+      }
+    }
+  }
+}
+```
+
+Stop older writers and start all three voters before the databases. The first open pins three distinct volume identities in endpoint order. Keep that order. Never clone a volume, substitute a blank directory or reattach a stale snapshot. This prototype has no online membership replacement. Subsequent promotions require durable promises from at least two original volumes. The new primary indexes the contiguous tail of the previous active epoch before opening for writes. Preserve these volumes even after an interrupted promotion.
+
+Small batches go to all three logs in parallel. Each voter syncs to disk before replying. The primary checks its lease and acknowledges a continuous prefix in order after at least two durable copies. Adaptive collection overlaps the next group with the preceding sync. When two groups remain outstanding it normally waits up to 20 ms for the earlier one, then drains ready requests. At 256 unindexed batches the writer waits for index publication. Batches larger than 64 KiB, control records and writes crossing the archive backlog limit still use synchronous objects. A timed-out or disconnected request can appear after recovery. Reconcile by transaction ID or use idempotent writes.
+
+The primary publishes the confirmed prefix to etcd in pages, then archives it to object storage. `voters=true` on `wal_replicated_txn` identifies dedicated voter acknowledgments. `wal_voter_index` records publication. To measure backlog, compare `meta/wal/head.max_ts` with the primary durable LSN and inspect `replicated/pending/`. Coordinator-aware PITR waits for an index covering the request or a completed handoff, and fails on timeout. Object-only recovery may omit newly acknowledged writes, particularly after loss of all log volumes.
+
+To switch back, pause writes and stop the database processes. Keep the voters running and the `wal_voters` settings intact. Set `replicated_wal` to `false`. Start one compatible primary and verify a successful open, absence of `replicated/active` and an empty `replicated/pending/` prefix. Only then remove `wal_voters` and stop the log processes. Current binaries refuse promotion without the configured voters while an active record exists. Older binaries lack this check. Do not downgrade directly.
 
 ### 6.2 Data-Plane Endpoints
 
@@ -778,6 +868,24 @@ Enable concurrent non-blocking audit log shipping (S3 JSONL, HMAC-SHA256 Webhook
 - Incoming W3C `traceparent` headers propagate across Router → Primary/Replica spans and return `X-DB-Trace-Id`.
 
 ### 9.2 Prometheus Metrics
+
+#### Shared object and coordinator timing
+
+In etcd full mode, promotion, replica catch-up and recovery page through WAL and manifest indexes at a pinned etcd revision. A temporarily unavailable endpoint triggers bounded retries of the same page. If etcd has compacted the revision, the reader restarts the scan once.
+
+In etcd full mode, `storage.wal_upload_concurrency` defaults to 1. Values from 2 to 4 cap concurrent PUTs and let later WAL uploads progress while an earlier index transaction waits for etcd. Indexes commit in sequence before the durable watermark advances and synchronous waiters receive confirmation. Control requests wait for preceding batches. With adaptive batching and parallel uploads, if two or more batches are outstanding, a new batch can wait up to two collection intervals (at most 5 ms) for the previous batch to persist before draining ready requests. Replicas with parallel uploads configured allow 4 ms for pushed WAL to arrive after a watch notification. Polling still reconciles missed events.
+
+Background GC runs separately from memtable flushes. In etcd full mode, each WAL sweep lists the object directory once. The minimum interval after a sweep follows `gc_grace_period_secs`, clamped to 30–300 seconds for scheduling only. Object retention still uses the configured grace period. Manual GC scans immediately. GC retains unindexed current-epoch tail objects until the index covers their sequence or the epoch ends. The etcd full index identifies published batches in the active tail. Use a verified committed LSN for object-only offline PITR of this tail.
+
+When the backend supports batch deletes, GC removes up to 64 old WAL objects per request after successful index pruning. Failed groups fall back to individual deletes. With `simpledb_wal_timing=debug`, the events `gc_wal_list`, `gc_wal_delete` and `gc_cycle` report elapsed milliseconds for WAL enumeration, deletion and the entire background cycle.
+
+Enable `simpledb_lease_timing=debug` to log renewal scheduling delay, remaining budget, RPC duration and outcome (`lease_renewal`), as well as the etcd keepalive latency and returned TTL (`lease_keepalive`). With the default 3-second TTL, the etcd primary schedules leader renewals every 250 ms and sets the keepalive interval to at most 300 ms. The earlier of the two safety deadlines remains binding. A late keepalive response cannot extend an expired deadline.
+
+If a keepalive is still pending after 350 ms, the client also opens a new stream. The first valid reply wins. Opening a stream verifies a positive TTL and a matching lease ID without exposing the TTL value. The keeper credits only a one-second lower bound and asks for the exact TTL after 50 ms. If a leader renewal takes longer than 350 ms, keep the original request pending while retrying (`lease_retry`) within the same safety deadline. At most two requests are outstanding at the client. The first transaction result wins. A retry never moves the fence and the new deadline is measured from the original send time. Each update checks ownership, term and the previous lease, preventing a late request from rolling back the sequence. Loss of quorum still fences the node at the original deadline.
+
+An etcd-leased primary checks both the keepalive and leader renewal deadlines before submitting WAL and after persistence returns. Storage reads the live monotonic deadlines for the bound lease directly. Stopping, revoking or replacing its keeper permanently invalidates the old binding. This includes timestamp markers for streamed transactions and the final manifest update for tenant deletion. A late response cannot acknowledge the write or revive the primary even if its timer ran late. An in-flight request can still commit on the quorum. After a timeout or fencing error, reconcile by business ID or use idempotent retries.
+
+Set `RUST_LOG=simpledb_wal_timing=debug` to correlate ordinary synchronous batches by `wal_seq`. Durations are in microseconds and cover collection, oldest admission to ordering, encoding, memtable apply, persistence worker queueing, object PUT, etcd index transaction, and server notification. Collection overlaps admission to ordering. PUT and index timings are part of persistence time. Retries emit additional attempt events. Measure client round-trip time at the client.
 
 Scrape `GET /v1/metrics` on any node. Key metrics include:
 - `simpledb_tenant_queries_total`, `simpledb_tenant_writes_total`, `simpledb_tenant_rate_limited_total`, `simpledb_tenant_approx_storage_bytes`, `simpledb_tenant_memory_bytes_in_use`

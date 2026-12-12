@@ -169,10 +169,19 @@ def_cfg! { pub struct EtcdConfig {
         pub mode: EtcdCoordMode = EtcdCoordMode::Full, pub username: Option<String> = None, pub password: Option<String> = None, pub tls: Option<ClientTlsConfig> = None,
         pub connect_timeout_ms: u64 = 3_000, pub request_timeout_ms: u64 = 2_000, pub keep_alive_interval_ms: u64 = 1_000, }}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(tag = "backend", rename_all = "snake_case")] #[allow(clippy::large_enum_variant)]
-pub enum CoordinatorConfig { #[default] ObjectStore, Etcd(EtcdConfig) } def_cfg! { pub struct StorageConfig {
+pub enum CoordinatorConfig { #[default] ObjectStore, Etcd(EtcdConfig) }
+/// A fixed set of three dedicated append logs, with a private client identity.
+/// Keep the endpoints in stable order across every primary and replica.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalVoters {
+    pub endpoints: [String; 3],
+    pub tls: ClientTlsConfig,
+}
+def_cfg! { pub struct StorageConfig {
         pub object_store: ObjectStoreConfig = ObjectStoreConfig::Memory, pub local_append_wal: bool = false, pub group_commit_interval_ms: u64 = 5, pub group_commit_max_bytes: usize = 2 << 20,
         pub group_commit_tenant_max_bytes: usize = 1 << 20, pub memtable_size_bytes: usize = 16 << 20, pub max_imm_memtables: usize = 4,
-        pub adaptive_group_commit: bool = true, pub readable_snapshots: bool = true,
+        pub wal_upload_concurrency: usize = 1, pub replicated_wal: bool = false,
+        pub wal_voters: Option<WalVoters> = None, pub adaptive_group_commit: bool = true, pub readable_snapshots: bool = true,
         pub wal_max_pending_transactions: usize = 1024, pub wal_max_pending_bytes: usize = 64 << 20,
         pub wal_max_pending_tenant_bytes: usize = 32 << 20, pub wal_max_pending_age_ms: u64 = 1_000,
         pub l0_compaction_trigger: usize = 4, pub l0_slowdown_trigger: usize = 12, pub l0_stop_trigger: usize = 20, pub sst_block_size_bytes: usize = 64 << 10,

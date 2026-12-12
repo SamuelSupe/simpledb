@@ -11,16 +11,22 @@ const FOOTER_LEN: usize = 64;
 pub struct SstFooterMeta { pub sst_id_num: u128, pub sst_id: Arc<str>, pub sst_path: Arc<str>, pub bloom: BloomFilter, pub index: Vec<BlockIndexEntry>, pub bounds: SstBounds }
 pub struct BuiltSst { pub bytes: Bytes, pub meta_tail_offset: u64, pub bounds: SstBounds, pub tenant_bytes: BTreeMap<TenantId, u64> }
 pub struct SstBuilder { target_block_size: usize, bloom_bits_per_key: usize, out: BytesMut, cur_entries: Vec<(Bytes, EntryValue)>,
-    cur_bytes: usize, index: Vec<BlockIndexEntry>, bloom_keys: Vec<Bytes>, min_uk: Option<Bytes>, max_uk: Option<Bytes>,
+    cur_bytes: usize, index: Vec<BlockIndexEntry>, bloom_hashes: Vec<(u64, u64)>, min_uk: Option<Bytes>, max_uk: Vec<u8>,
     min_ts: Lsn, max_ts: Lsn, entry_count: u64, tenant_bytes: BTreeMap<TenantId, u64>, }
 impl SstBuilder { pub fn new(target_block_size: usize, bloom_bits_per_key: usize) -> Self {
-        Self { target_block_size: target_block_size.max(4096), bloom_bits_per_key, out: BytesMut::with_capacity(64 * 1024), cur_entries: Vec::new(), cur_bytes: 0, index: Vec::new(), bloom_keys: Vec::new(), min_uk: None, max_uk: None, min_ts: u64::MAX, max_ts: 0, entry_count: 0, tenant_bytes: BTreeMap::new() }
+        Self { target_block_size: target_block_size.max(4096), bloom_bits_per_key, out: BytesMut::with_capacity(64 * 1024), cur_entries: Vec::new(), cur_bytes: 0, index: Vec::new(), bloom_hashes: Vec::new(), min_uk: None, max_uk: Vec::new(), min_ts: u64::MAX, max_ts: 0, entry_count: 0, tenant_bytes: BTreeMap::new() }
         } pub fn add(&mut self, internal_key: Bytes, value: EntryValue) -> DbResult<()> { let (uk, ts) = decode_mvcc_key(&internal_key)?;
-        if self.min_uk.is_none() { self.min_uk = Some(Bytes::copy_from_slice(uk)); } self.max_uk = Some(Bytes::copy_from_slice(uk));
+        if self.min_uk.is_none() { self.min_uk = Some(Bytes::copy_from_slice(uk)); }
+        // MVCC versions of a user key are adjacent. Keep its two Bloom hashes
+        // instead of retaining a separate key allocation for every row.
+        if self.entry_count == 0 || self.max_uk != uk {
+            self.bloom_hashes.push(crate::bloom::double_hash(uk));
+            self.max_uk.clear();
+            self.max_uk.extend_from_slice(uk);
+        }
         self.min_ts = self.min_ts.min(ts); self.max_ts = self.max_ts.max(ts); self.entry_count += 1;
         if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &value) { *self.tenant_bytes.entry(tid).or_insert(0) += tb; }
         else if let Some(tid) = extract_tenant_id(uk) { self.tenant_bytes.entry(tid).or_insert(0); }
-        if self.bloom_keys.last().map(Bytes::as_ref) != Some(uk) { self.bloom_keys.push(Bytes::copy_from_slice(uk)); }
         self.cur_bytes += 9 + internal_key.len() + value.approx_len(); self.cur_entries.push((internal_key, value));
         if self.cur_bytes >= self.target_block_size { self.flush_block(); } Ok(()) } fn flush_block(&mut self) {
         if self.cur_entries.is_empty() { return; }
@@ -33,10 +39,10 @@ impl SstBuilder { pub fn new(target_block_size: usize, bloom_bits_per_key: usize
         self.index.push(BlockIndexEntry { first_internal_key: first_key, offset, len: (self.out.len() as u64 - offset) as u32 }); }
     pub fn is_empty(&self) -> bool { self.entry_count == 0 } pub fn finish(mut self) -> DbResult<BuiltSst> {
         if self.entry_count == 0 { return Err(DbError::Internal("cannot finish empty SSTable".into())); } self.flush_block();
-        let meta_tail_offset = self.out.len() as u64; let key_refs: Vec<&[u8]> = self.bloom_keys.iter().map(Bytes::as_ref).collect();
-        let filter_bytes = BloomFilter::build(&key_refs, self.bloom_bits_per_key).encode();
+        let meta_tail_offset = self.out.len() as u64;
+        let filter_bytes = BloomFilter::from_hashes(self.bloom_hashes.into_iter(), self.bloom_bits_per_key).encode();
         let index_bytes = bincode::serialize(&self.index).map_err(|e| DbError::Internal(format!("serialize sst index: {e}")))?;
-        let bounds = SstBounds { min_user_key: self.min_uk.unwrap_or_default(), max_user_key: self.max_uk.unwrap_or_default(), min_ts: self.min_ts, max_ts: self.max_ts, entry_count: self.entry_count };
+        let bounds = SstBounds { min_user_key: self.min_uk.unwrap_or_default(), max_user_key: Bytes::from(self.max_uk), min_ts: self.min_ts, max_ts: self.max_ts, entry_count: self.entry_count };
         let meta_bytes = bincode::serialize(&bounds).map_err(|e| DbError::Internal(format!("serialize sst meta: {e}")))?;
         let mut footer = BytesMut::with_capacity(FOOTER_LEN);
         for slice in [filter_bytes.as_ref(), index_bytes.as_ref(), meta_bytes.as_ref()] { let off = self.out.len() as u64;
@@ -108,8 +114,91 @@ impl SstRevCursor { pub async fn prev_visible(&mut self, below_uk: Option<&[u8]>
             let pos = blk.entries[..end_pos].partition_point(|(k, _)| cmp_internal_key_parts(k, &uk_bytes, self.read_ts) == Ordering::Less);
             if let Some((k, v)) = blk.entries.get(pos).filter(|_| pos < end_pos) { let (ek, ts) = decode_mvcc_key(k)?;
             if ek == uk_bytes.as_ref() && ts <= self.read_ts { return Ok(Some((uk_bytes, ts, v.clone()))); } } } } } }
-impl SstReader { pub async fn open(store: ObjectStoreClient, cache: TieredCache, sst_meta: &SstMeta, small_bytes: usize) -> DbResult<Self> {
-        let id_num = sst_id_key(&sst_meta.id); if let Some(footer) = cache.get_meta(id_num) { return Ok(Self { footer, store, cache }); }
+pub(crate) struct PointLookup<'a> {
+    user_key: &'a [u8],
+    read_ts: Lsn,
+    hashes: (u64, u64),
+}
+impl<'a> PointLookup<'a> {
+    pub(crate) fn new(user_key: &'a [u8], read_ts: Lsn) -> Self {
+        Self { user_key, read_ts, hashes: crate::bloom::double_hash(user_key) }
+    }
+}
+impl SstFooterMeta {
+    async fn read_block(&self, store: &ObjectStoreClient, cache: &TieredCache, entry: &BlockIndexEntry,
+        hash: Option<u64>,
+    ) -> DbResult<(Arc<DecodedBlock>, Option<usize>)> {
+        let key = BlockCacheKey { sst_id: self.sst_id_num, offset: entry.offset };
+        if let Some(hit) = cache.get_block(key, hash) { return Ok(hit); }
+        if let Some(raw) = cache.get_raw_l2(&self.sst_id, entry.offset).await { if let Ok(dec) = decode_data_block(&raw) {
+            let decoded = Arc::new(dec); cache.put_decoded(key, &self.sst_id, decoded.clone(), None); return Ok((decoded, None)); }
+            cache.evict_l2(&self.sst_id, entry.offset).await; }
+        let raw = store.get_range(&self.sst_path, entry.offset, entry.offset + entry.len as u64).await?;
+        let decoded = Arc::new(decode_data_block(&raw)?); cache.put_decoded(key, &self.sst_id, decoded.clone(), Some(raw));
+        Ok((decoded, None)) }
+
+    pub(crate) async fn lookup(
+        &self, store: &ObjectStoreClient, cache: &TieredCache, point: &PointLookup<'_>,
+    ) -> DbResult<Option<(Lsn, EntryValue)>> {
+        let PointLookup { user_key, read_ts, hashes } = *point;
+        if user_key < self.bounds.min_user_key.as_ref() || user_key > self.bounds.max_user_key.as_ref()
+            || !self.bloom.may_contain_hashes(hashes) || self.index.is_empty()
+        {
+            return Ok(None);
+        }
+        let start = self.index.partition_point(|b| {
+            cmp_internal_key_parts(&b.first_internal_key, user_key, read_ts) != Ordering::Greater
+        }).saturating_sub(1);
+        // Versions of one key can span blocks. The first candidate may
+        // end with a newer version and the next start with a visible one.
+        for blk in self.index[start..].iter().take(2) {
+            let (decoded, hint) = self.read_block(store, cache, blk, Some(hashes.0)).await?;
+            // The hint is for the first version in this block. Never use a
+            // hash as proof of equality, or let a newer version hide history.
+            if let Some(pos) = hint {
+                let (raw, value) = &decoded.entries[pos];
+                let (key, ts) = decode_mvcc_key(raw)?;
+                if key == user_key && ts <= read_ts { return Ok(Some((ts, value.clone()))); }
+            }
+            let pos = decoded.entries.partition_point(|(k, _)| {
+                cmp_internal_key_parts(k, user_key, read_ts) == Ordering::Less
+            });
+            if let Some((k, v)) = decoded.entries.get(pos) {
+                let (ek, ts) = decode_mvcc_key(k)?;
+                if ek == user_key && ts <= read_ts { return Ok(Some((ts, v.clone()))); }
+                if ek > user_key { return Ok(None); }
+            }
+        }
+        Ok(None)
+    }
+}
+impl SstReader {
+    pub(crate) async fn cache_uploaded(cache: &TieredCache, sst: &SstMeta, bytes: &Bytes) -> DbResult<()> {
+        let id = sst_id_key(&sst.id);
+        let tail = bytes.get(sst.meta_tail_offset as usize..)
+            .ok_or_else(|| DbError::Corruption("missing SST tail".into()))?;
+        // Both the Bloom filter and each block may outlive the rest of this
+        // file. A slice here would pin an entire SST until its last eviction.
+        let footer = parse_tail(sst, id, &Bytes::copy_from_slice(tail), sst.meta_tail_offset)?;
+        for (index, entry) in footer.index.iter().enumerate() {
+            if index > 0 && index % 64 == 0 { tokio::task::yield_now().await; }
+            let block = bytes.get(entry.offset as usize..)
+                .and_then(|s| s.get(..entry.len as usize))
+                .ok_or_else(|| DbError::Corruption("invalid SST block range".into()))?;
+            cache.put_encoded(BlockCacheKey { sst_id: id, offset: entry.offset }, Bytes::copy_from_slice(block));
+        }
+        cache.put_meta(id, Arc::new(footer));
+        Ok(())
+    }
+
+    pub async fn open(store: ObjectStoreClient, cache: TieredCache, sst_meta: &SstMeta, small_bytes: usize) -> DbResult<Self> {
+        let footer = Self::load_footer(&store, &cache, sst_meta, small_bytes).await?;
+        Ok(Self { footer, store, cache })
+    }
+    pub(crate) async fn load_footer(
+        store: &ObjectStoreClient, cache: &TieredCache, sst_meta: &SstMeta, small_bytes: usize,
+    ) -> DbResult<Arc<SstFooterMeta>> {
+        let id_num = sst_id_key(&sst_meta.id); if let Some(footer) = cache.get_meta(id_num) { return Ok(footer); }
         let footer = if sst_meta.file_size <= small_bytes as u64 {
             let full = store.get(&sst_meta.path).await?.ok_or_else(|| DbError::Storage(format!("missing SST '{}'", sst_meta.path)))?;
             let tail_off = usize::try_from(sst_meta.meta_tail_offset).map_err(|_| DbError::Corruption("sst meta_tail_offset overflow".into()))?;
@@ -122,24 +211,13 @@ impl SstReader { pub async fn open(store: ObjectStoreClient, cache: TieredCache,
             if let Ok(decoded) = decode_data_block(&raw) { cache.put_decoded(BlockCacheKey { sst_id: id_num, offset: b.offset }, &sst_meta.id, Arc::new(decoded), Some(raw)); }
             } Arc::new(parsed) } else {
             Arc::new(parse_tail(sst_meta, id_num, &store.get_range(&sst_meta.path, sst_meta.meta_tail_offset, sst_meta.file_size).await?, sst_meta.meta_tail_offset)?)
-            }; cache.put_meta(id_num, footer.clone()); Ok(Self { footer, store, cache }) }
+            }; cache.put_meta(id_num, footer.clone()); Ok(footer) }
     async fn read_block(&self, entry: &BlockIndexEntry) -> DbResult<Arc<DecodedBlock>> {
-        let key = BlockCacheKey { sst_id: self.footer.sst_id_num, offset: entry.offset };
-        if let Some(hit) = self.cache.get_decoded_l1(key) { return Ok(hit); }
-        if let Some(raw) = self.cache.get_raw_l2(&self.footer.sst_id, entry.offset).await { if let Ok(dec) = decode_data_block(&raw) {
-            let decoded = Arc::new(dec); self.cache.put_decoded(key, &self.footer.sst_id, decoded.clone(), None); return Ok(decoded); }
-            self.cache.evict_l2(&self.footer.sst_id, entry.offset).await; }
-        let raw = self.store.get_range(&self.footer.sst_path, entry.offset, entry.offset + entry.len as u64).await?;
-        let decoded = Arc::new(decode_data_block(&raw)?); self.cache.put_decoded(key, &self.footer.sst_id, decoded.clone(), Some(raw));
-        Ok(decoded) } pub async fn get_latest_visible(&self, user_key: &[u8], read_ts: Lsn) -> DbResult<Option<(Lsn, EntryValue)>> {
-        if user_key < self.footer.bounds.min_user_key.as_ref() || user_key > self.footer.bounds.max_user_key.as_ref() || !self.footer.bloom.may_contain(user_key) || self.footer.index.is_empty() { return Ok(None); }
-        let idx = &self.footer.index;
-        let start_blk = idx.partition_point(|b| cmp_internal_key_parts(&b.first_internal_key, user_key, read_ts) != Ordering::Greater).saturating_sub(1);
-        for blk in &idx[start_blk..(start_blk + 2).min(idx.len())] { let decoded = self.read_block(blk).await?;
-            let e_pos = decoded.entries.partition_point(|(k, _)| cmp_internal_key_parts(k, user_key, read_ts) == Ordering::Less);
-            if let Some((k, v)) = decoded.entries.get(e_pos) { let (ek, ts) = decode_mvcc_key(k)?;
-            if ek == user_key && ts <= read_ts { return Ok(Some((ts, v.clone()))); }
-            if ek > user_key { return Ok(None); } } } Ok(None) }
+        Ok(self.footer.read_block(&self.store, &self.cache, entry, None).await?.0)
+    }
+    pub async fn get_latest_visible(&self, user_key: &[u8], read_ts: Lsn) -> DbResult<Option<(Lsn, EntryValue)>> {
+        self.footer.lookup(&self.store, &self.cache, &PointLookup::new(user_key, read_ts)).await
+    }
     pub async fn scan_range(&self, start: &[u8], end: &[u8], read_ts: Lsn) -> DbResult<Vec<(Bytes, Lsn, EntryValue)>> {
         self.scan_range_limit(start, end, read_ts, None, false, |_, _| false).await }
     pub async fn scan_range_limit(&self, start: &[u8], end: &[u8], read_ts: Lsn, limit: Option<usize>, puts_only: bool, mut skip: impl FnMut(&[u8], Lsn) -> bool) -> DbResult<Vec<(Bytes, Lsn, EntryValue)>> {

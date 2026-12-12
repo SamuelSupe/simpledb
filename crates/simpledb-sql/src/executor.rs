@@ -2,7 +2,7 @@ use std::borrow::Cow; use std::cmp::Ordering; use std::collections::{BTreeMap, B
 use std::pin::Pin; use std::sync::Arc; use bytes::{Bytes, BytesMut}; use moka::sync::Cache; use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive; use simpledb_catalog::{
     CatalogManager, CheckConstraintDef, ColumnDef, ForeignKeyDef, GeneratedColumnDef, IndexDef,
-    IndexKind, IndexState, InvertedIndexOptions, ReferentialAction, TableSchema, TenantRegistry,
+    IndexKind, IndexState, InvertedIndexOptions, ReferentialAction, TableSchema, TableStats, TenantRegistry,
     TriggerEvent, TriggerSchema, TriggerTiming, ViewSchema, }; use simpledb_common::codec::{
     BlobRef, StoredCell, decode_datum_memcomparable, decode_row_cells_bytes, decode_row_into,
     encode_blob_key, encode_canonical_json_val, encode_datum_memcomparable, encode_index_prefix,
@@ -31,7 +31,7 @@ use crate::unnest::{
     UnnestSpec, apply_exists_unnest, apply_in_unnest, apply_scalar_agg_cmp_unnest,
     build_outer_corr_key, build_scalar_agg_map, has_json_corr_values, try_plan_scalar_proj_unnest, try_plan_where_unnest,
 }; use crate::expr::{
-    Coercibility, ColumnBinding, CompiledPred, InSetScope, RowScope, bind_params_in_expr, cmp_datum_collation,
+    Coercibility, ColumnBinding, CompiledPred, InSetScope, RowScope, bind_params, cmp_datum_collation,
     combine_collation_info, datum_to_ast_expr, datum_to_jsonb,
     datum_to_jsonb_value, eval_arithmetic, eval_binary_datum, eval_expr, eval_predicate,
     expr_collation, expr_collation_info, expr_contains_agg, expr_has_subquery, expr_visit_no_subquery_mut,
@@ -102,10 +102,56 @@ impl ExecCtx<'_> {
 type FastPlanCache<T> = Cache<(TenantId, String), Arc<T>>;
 #[inline] fn new_fast_cache<T: Send + Sync + 'static>() -> FastPlanCache<T> { Cache::builder().max_capacity(256).build() }
 trait FastDmlCached { fn epoch(&self) -> u64; fn schema(&self) -> &TableSchema; }
-#[derive(Clone)] enum ResolvedProjOp { Col(usize), JsonArrow { ci: usize, path: Arc<JsonPath>, unquote: bool } }
+#[derive(Clone)] enum ResolvedProjOp { Col(usize), CopyCol(usize), JsonArrow { ci: usize, path: Arc<JsonPath>, unquote: bool } }
 pub(crate) struct CachedFastSelect { epoch: u64, schema: Arc<TableSchema>, pk_ci: usize, mask: Option<Vec<bool>>, ops: Vec<ResolvedProjOp>, columns: Vec<ColumnMeta> }
 pub(crate) struct CachedFastInv { epoch: u64, schema: Arc<TableSchema>, idx_id: IndexId, pid: PathId, mask: Option<Vec<bool>>, ops: Vec<ResolvedProjOp>, covering: Option<Vec<bool>>, columns: Vec<ColumnMeta> }
-pub(crate) struct CachedFastUpdate { epoch: u64, schema: Arc<TableSchema>, pk_ci: usize, col_idxs: Vec<usize> }
+pub(crate) struct CachedFastUpdate { epoch: u64, schema: Arc<TableSchema>, pk_ci: usize, col_idxs: Vec<usize>, inline_column: Option<usize> }
+
+impl FastAssignOp {
+    fn evaluate(&self, old: &Datum, params: &[Datum], col: &ColumnDef) -> DbResult<Datum> {
+        let value = match self {
+            Self::Set(v) => v.resolve(params)?,
+            Self::AddSub { op, rhs } => {
+                let rv = rhs.resolve(params)?;
+                if old.is_null() || rv.is_null() { Datum::Null } else { eval_arithmetic(old, op, &rv)? }
+            }
+            Self::JsonSet { path, rhs } => if old.is_null() { Datum::Null } else {
+                Datum::Jsonb(datum_to_jsonb(old)?.json_set(path, &datum_to_jsonb_value(&rhs.resolve(params)?))?)
+            },
+        };
+        cast_column(&value, col)
+    }
+}
+
+// Cache the proof with the schema epoch. Automatic timestamps and generated
+// values can change other cells even on a single-column update.
+fn inline_update_column(schema: &TableSchema, targets: &[usize]) -> Option<usize> {
+    let &[ci] = targets else { return None; };
+    if schema.columns.iter().any(|c| c.generated.is_some() || c.on_update_precision.is_some() || c.data_type == DataType::Json) {
+        return None;
+    }
+    schema.indexes.iter().all(|idx| matches!(idx.kind, IndexKind::BTree)
+        && idx.columns.iter().all(|name| schema.column_index(name).is_some_and(|i| i != ci))
+    ).then_some(ci)
+}
+
+impl CachedFastUpdate {
+    fn patch_inline(&self, cells: &mut [StoredCell], op: &FastAssignOp, params: &[Datum]) -> DbResult<bool> {
+        let Some(ci) = self.inline_column else { return Ok(false); };
+        // Older row formats and out-of-line cells need the full decoder.
+        if cells.len() != self.schema.columns.len() || !cells.iter().zip(&self.schema.columns).all(|(cell, col)| {
+            matches!(cell, StoredCell::Inline(d) if !matches!(d, Datum::Jsonb(_)) && (col.nullable || !d.is_null()))
+        }) {
+            return Ok(false);
+        }
+        let StoredCell::Inline(old) = &mut cells[ci] else { return Ok(false); };
+        let col = &self.schema.columns[ci];
+        let new = op.evaluate(old, params, col)?;
+        if !col.nullable && new.is_null() { return Err(DbError::NotNullViolation(col.name.clone())); }
+        *old = new;
+        Ok(true)
+    }
+}
 pub(crate) struct CachedFastDelete { epoch: u64, schema: Arc<TableSchema>, pk_ci: usize }
 pub(crate) struct CachedFastInsert { epoch: u64, schema: Arc<TableSchema>, targets: Vec<usize>, template_row: Vec<Datum>, auto_inc_cols: Vec<usize>, pk_indices: Vec<usize>, has_generated: bool }
 impl FastDmlCached for CachedFastSelect { fn epoch(&self) -> u64 { self.epoch } fn schema(&self) -> &TableSchema { &self.schema } }
@@ -168,9 +214,26 @@ fn compile_fast_proj_ops(schema: &TableSchema, proj: &FastProj, pk_ci: Option<us
             if schema.columns[ci].generated.as_ref().is_some_and(|g| !g.stored) { return Ok(None); }
             mask[ci] = true; ops.push(ResolvedProjOp::JsonArrow { ci, path: path.clone(), unquote: *unquote });
             cols.push(ColumnMeta { name: alias.clone(), data_type: if *unquote { "VARCHAR" } else { "JSON" }.into() }); } } }
+            // A decoded row is consumed by the projection. Only an earlier
+            // reference to the same value needs to copy it (including a later
+            // JSON expression that reads the column).
+            let mut used = vec![false; schema.columns.len()];
+            for op in ops.iter_mut().rev() {
+                match *op {
+                    ResolvedProjOp::Col(ci) if used[ci] => *op = ResolvedProjOp::CopyCol(ci),
+                    ResolvedProjOp::Col(ci) | ResolvedProjOp::CopyCol(ci) | ResolvedProjOp::JsonArrow { ci, .. } => used[ci] = true,
+                }
+            }
             Some((ops, cols, Some(mask))) } }) }
-fn project_fast_row(r: &[Datum], ops: &[ResolvedProjOp]) -> DbResult<Row> { let mut out = Vec::with_capacity(ops.len()); for op in ops {
-        match op { ResolvedProjOp::Col(ci) => out.push(r[*ci].clone()), ResolvedProjOp::JsonArrow { ci, path, unquote } => {
+fn project_fast_row(mut r: Row, ops: &[ResolvedProjOp]) -> DbResult<Row> {
+    if r.len() == ops.len() && ops.iter().enumerate().all(|(i, op)| matches!(op, ResolvedProjOp::Col(ci) if i == *ci)) {
+        return Ok(r);
+    }
+    let mut out = Vec::with_capacity(ops.len()); for op in ops {
+        match op {
+            ResolvedProjOp::Col(ci) => out.push(std::mem::replace(&mut r[*ci], Datum::Null)),
+            ResolvedProjOp::CopyCol(ci) => out.push(r[*ci].clone()),
+            ResolvedProjOp::JsonArrow { ci, path, unquote } => {
             let fmt = |n: simpledb_common::jsonb::JsonbRef<'_>| if *unquote { Datum::String(n.unquote()) } else { Datum::Jsonb(n.to_owned_jsonb()) };
             out.push(match &r[*ci] { Datum::Null => Datum::Null,
             Datum::Jsonb(jb) => jb.as_ref().get_by_simple_path(path).map_or(Datum::Null, fmt),
@@ -342,7 +405,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let rkey = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, resolved.schema.table_id, &epk);
             if lock_mode.is_some() && let Some(t) = tx.as_deref() && t.isolation == IsolationLevel::StrictSnapshot && t.get_snapshot(ctx.engine, ctx.scoped, &rkey).await?.is_none() { Vec::new() }
             else if let Some(raw) = read_row_key(ctx, tx.as_deref_mut(), rkey, *lock_mode).await? {
-            vec![project_fast_row(&decode_opt_mask(ctx, tx.as_deref(), &resolved.schema, &epk, &raw, resolved.mask.as_deref(), lock_mode.is_some()).await?, &resolved.ops)?]
+            vec![project_fast_row(decode_opt_mask(ctx, tx.as_deref(), &resolved.schema, &epk, &raw, resolved.mask.as_deref(), lock_mode.is_some()).await?, &resolved.ops)?]
             } else { Vec::new() } } else { Vec::new() };
             Ok(Some(ExecutionOutput { columns: resolved.columns.clone(), rows, rows_affected: 0, last_insert_id: None, lsn: ctx.snapshot_lsn, new_database: None, executed_ddl: false }))
             } FastPlan::InvertedIndexEqLimit { table, jcol, norm_path, path_depth, val, limit, proj, cache } => {
@@ -360,7 +423,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let covering = if !norm_path.contains("[*]") && !norm_path.contains(".*") && !schema.has_implicit_rowid && schema.primary_key.len() == 1
             && let (Some(pk_ci), Some(jc_ci)) = (schema.column_index(&schema.primary_key[0]), schema.column_index(jcol))
             && is_covering_lossless_col(&schema.columns[pk_ci]) {
-            ops.iter().map(|op| match op { ResolvedProjOp::Col(ci) if *ci == pk_ci => Some(true),
+            ops.iter().map(|op| match op { ResolvedProjOp::Col(ci) | ResolvedProjOp::CopyCol(ci) if *ci == pk_ci => Some(true),
             ResolvedProjOp::JsonArrow { ci, path, unquote: true } if *ci == jc_ci && !path.has_wildcard && path.normalized_inverted_path() == *norm_path => Some(false),
             _ => None, }).collect::<Option<Vec<bool>>>() } else { None };
             let entry = Arc::new(CachedFastInv { epoch: ep, schema, idx_id, pid, mask, ops, covering, columns });
@@ -387,7 +450,7 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
                     let Ok(epk) = extract_pk_from_inverted_key(&k) else { continue; };
                     let rkey = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, resolved.schema.table_id, epk);
                     if let Some(raw) = read_row_key(ctx, tx.as_deref_mut(), rkey, None).await? {
-                        let r = project_fast_row(&decode_opt_mask(ctx, tx.as_deref(), &resolved.schema, epk, &raw, resolved.mask.as_deref(), false).await?, &resolved.ops)?;
+                        let r = project_fast_row(decode_opt_mask(ctx, tx.as_deref(), &resolved.schema, epk, &raw, resolved.mask.as_deref(), false).await?, &resolved.ops)?;
                         ctx.charge_mem(approx_row_bytes(&r))?;
                         rows.push(r);
                     }
@@ -402,7 +465,9 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             if schema.columns[pk_ci].generated.is_some() || schema.columns[pk_ci].data_type == DataType::Json { return Ok(None); }
             let mut col_idxs = Vec::with_capacity(assigns.len()); for (cn, _) in assigns {
             let ci = schema.column_index(cn).ok_or_else(|| DbError::ColumnNotFound(cn.clone()))?; if ci == pk_ci { return Ok(None); }
-            col_idxs.push(ci); } Ok(Some(Arc::new(CachedFastUpdate { epoch: cep, schema, pk_ci, col_idxs })))
+            col_idxs.push(ci); }
+            let inline_column = inline_update_column(&schema, &col_idxs);
+            Ok(Some(Arc::new(CachedFastUpdate { epoch: cep, schema, pk_ci, col_idxs, inline_column })))
             }).await? else { return Ok(None); };
             let raw_pk = pk_val.resolve(params)?;
             if matches!(raw_pk, Datum::Jsonb(_)) { return Ok(None); }
@@ -410,18 +475,23 @@ pub(crate) async fn try_execute_fast_plan(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             let epk = encode_pk_suffix(std::slice::from_ref(&pk_d));
             let rkey = encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, resolved.schema.table_id, &epk);
             if tx.isolation == IsolationLevel::StrictSnapshot && tx.get_snapshot(ctx.engine, ctx.scoped, &rkey).await?.is_none() { return Ok(Some(ExecutionOutput::affected(0, None, tx.read_ts))); }
-            let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rkey, LockMode::Exclusive).await? else { return Ok(Some(ExecutionOutput::affected(0, None, tx.read_ts))); };
-            let old_cells = decode_row_cells_bytes(&raw)?;
-            let old_row = decode_row_from_cells(ctx, Some(tx), &resolved.schema, &epk, &old_cells, None, true).await?;
-            let mut new_row = old_row.clone(); for (&ci, (_, op)) in resolved.col_idxs.iter().zip(assigns) { let val = match op {
-            FastAssignOp::Set(v) => v.resolve(params)?,
-            FastAssignOp::AddSub { op, rhs } => { let rv = rhs.resolve(params)?; if old_row[ci].is_null() || rv.is_null() { Datum::Null } else { eval_arithmetic(&old_row[ci], op, &rv)? } }
-            FastAssignOp::JsonSet { path, rhs } => if old_row[ci].is_null() { Datum::Null } else { Datum::Jsonb(datum_to_jsonb(&old_row[ci])?.json_set(path, &datum_to_jsonb_value(&rhs.resolve(params)?))?) },
-            }; new_row[ci] = cast_column(&val, &resolved.schema.columns[ci])?; }
-            refresh_timestamps(ctx, &resolved.schema, &old_row, &mut new_row, |i| resolved.col_idxs.contains(&i));
-            populate_generated_columns(&resolved.schema, &mut new_row)?; check_not_null(&resolved.schema, &new_row)?;
+            let Some(raw) = tx.lock_and_get_latest(ctx.engine, ctx.scoped, ctx.lock_mgr, rkey.clone(), LockMode::Exclusive).await? else { return Ok(Some(ExecutionOutput::affected(0, None, tx.read_ts))); };
+            let mut old_cells = decode_row_cells_bytes(&raw)?;
             let sp = tx.savepoint();
-            match write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &new_row, Some((&old_row, &old_cells)), Some(&epk)).await {
+            let result = if let [(_, op)] = assigns.as_slice() && resolved.patch_inline(&mut old_cells, op, params)? {
+                tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, rkey, encode_row_cells(&old_cells)).await
+            } else {
+                let old_row = decode_row_from_cells(ctx, Some(tx), &resolved.schema, &epk, &old_cells, None, true).await?;
+                let mut new_row = old_row.clone();
+                for (&ci, (_, op)) in resolved.col_idxs.iter().zip(assigns) {
+                    new_row[ci] = op.evaluate(&old_row[ci], params, &resolved.schema.columns[ci])?;
+                }
+                refresh_timestamps(ctx, &resolved.schema, &old_row, &mut new_row, |i| resolved.col_idxs.contains(&i));
+                populate_generated_columns(&resolved.schema, &mut new_row)?;
+                check_not_null(&resolved.schema, &new_row)?;
+                write_row_and_indexes_with_epk(ctx, tx, &resolved.schema, &new_row, Some((&old_row, &old_cells)), Some(&epk)).await.map(|_| ())
+            };
+            match result {
             Ok(_) => { ctx.notify_table_write(&resolved.schema, 1); Ok(Some(ExecutionOutput::affected(1, None, tx.read_ts))) } Err(e) => { tx.rollback_to(sp); Err(e) } } }
         FastPlan::PkPointDelete { table, pk_col, pk_val, cache } => { let tx = tx.ok_or(DbError::ReadOnly)?;
             ctx.tenant.check_privilege(ctx.database, Some(table), Privilege::Delete)?;
@@ -573,8 +643,7 @@ async fn execute_analyze(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, an: An
 
 pub fn execute_statement<'a>(ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, mut stmt: Statement, params: &'a [Datum]) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> {
     Box::pin(async move {
-        let mut cur = 0usize;
-        if let ControlFlow::Break(err) = visit_expressions_mut(&mut stmt, |e| match bind_params_in_expr(e, params, &mut cur) { Ok(()) => ControlFlow::Continue(()), Err(err) => ControlFlow::Break(err) }) { return Err(err); }
+        bind_params(&mut stmt, params, &mut 0)?;
         let ro_lsn = tx.as_ref().map_or(ctx.snapshot_lsn, |t| t.read_ts); match stmt { Statement::Use(u) => {
             let db = match u { Use::Object(n) | Use::Database(n) | Use::Schema(n) => object_name_last(&n), _ => return Err(DbError::Unsupported("USE syntax".into())) };
             if !db.eq_ignore_ascii_case("information_schema") {
@@ -2634,6 +2703,17 @@ fn is_info_schema_name(ctx: &ExecCtx<'_>, obj: &ObjectName) -> Option<String> {
     None
 }
 
+async fn table_stats_and_rows(ctx: &ExecCtx<'_>, schema: &TableSchema) -> (Option<Arc<TableStats>>, u64) {
+    let stats = ctx.catalog.get_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id).await.ok().flatten();
+    // The fallback estimate walks up to 4096 entries per memtable, even for a
+    // query with a small LIMIT. Stored statistics already supply this count.
+    let rows = stats.as_ref().map_or_else(|| {
+        let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
+        ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap())
+    }, |stats| stats.row_count);
+    (stats, rows.max(1))
+}
+
 async fn cbo_access_path_for_table(
     ctx: &ExecCtx<'_>,
     schema: &TableSchema,
@@ -2641,11 +2721,9 @@ async fn cbo_access_path_for_table(
     filter: Option<&Expr>,
     needed: Option<&HashSet<u16>>,
 ) -> crate::cbo::CboAccessChoice {
-    let stats = ctx.catalog.get_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id).await.ok().flatten();
-    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
-    let approx = ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap()).max(1);
+    let (stats, base) = table_stats_and_rows(ctx, schema).await;
     let eval_we = filter.filter(|f| !expr_has_subquery(f));
-    choose_access_path_cbo(schema, eff_rel, eval_we, stats.as_deref(), approx, |idx| {
+    choose_access_path_cbo(schema, eff_rel, eval_we, stats.as_deref(), base, |idx| {
         try_build_covering_index_map(schema, idx, needed, eval_we).is_some()
     })
 }
@@ -3576,10 +3654,7 @@ fn is_eq_cols_pk_prefix(schema: &TableSchema, cols: &[usize]) -> bool {
 }
 
 async fn estimate_filtered_rows_cbo(ctx: &ExecCtx<'_>, schema: &TableSchema, filter: Option<&Expr>) -> u64 {
-    let stats = ctx.catalog.get_table_stats(ctx.tenant.tenant_id, schema.db_id, schema.table_id).await.ok().flatten();
-    let pfx = encode_table_row_prefix(ctx.tenant.tenant_id, schema.table_id);
-    let approx = ctx.scoped.approx_range_entries(&pfx, &prefix_end(&pfx).unwrap()).max(1);
-    let base = stats.as_ref().map_or(approx, |s| s.row_count.max(1));
+    let (stats, base) = table_stats_and_rows(ctx, schema).await;
     match filter {
         Some(f) if !expr_has_subquery(f) => {
             if let Some(ref st) = stats {
@@ -4022,6 +4097,19 @@ async fn lock_and_verify_kv(ctx: &ExecCtx<'_>, t: &mut Transaction, schema: &Tab
     let r = decode_opt_mask(ctx, Some(&*t), schema, epk, &lv, mask, true).await?;
     if let Some(we) = eval_we && !eval_predicate(we, &r, scope)? { if newly_locked { t.unlock_provisional(ctx.lock_mgr, rk); } return Ok(None); }
     Ok(Some(r)) }
+// Continue the same [start, end) snapshot without skipping keys that
+// extend the last key or re-charging rows rejected by a residual predicate.
+fn advance_ordered_page(start: &mut Bytes, end: &mut Bytes, last: &Bytes, reverse: bool, page: &mut usize) {
+    if reverse {
+        *end = last.clone();
+    } else {
+        let mut next = BytesMut::with_capacity(last.len() + 1);
+        next.extend_from_slice(last);
+        next.extend_from_slice(&[0]);
+        *start = next.freeze();
+    }
+    *page = page.saturating_mul(4).clamp(16, 1024);
+}
 #[allow(clippy::too_many_arguments)]
 async fn scan_rows_by_access_path_ordered(ctx: &ExecCtx<'_>, mut tx: Option<&mut Transaction>, schema: &TableSchema, ap: &AccessPath, lock_mode: Option<LockMode>, needed: Option<&HashSet<u16>>, scope: &RowScope, filter: Option<&Expr>, early_limit: Option<usize>, reverse: bool) -> DbResult<Vec<Row>> {
     if early_limit == Some(0) { return Ok(Vec::new()); }
@@ -4076,14 +4164,23 @@ async fn scan_rows_by_access_path_ordered(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             if early_limit.is_some_and(|l| fast_rows.len() >= l) { return Ok(false); } } Ok(true) }) { res?;
             if !hit_blob { return Ok(fast_rows); } } }
             if !cur_read && let Some(want) = early_limit {
-            let probe_lim = if filter.is_none() { want.min(max_scan.saturating_add(1)) } else { want.saturating_mul(4).clamp(16, 256).min(max_scan.saturating_add(1)) };
-            let kvs = scan_range_at_ordered(ctx, tx.as_deref(), &s, &e, scan_ts, Some(probe_lim), reverse).await?;
-            let (exhausted, mut rows, mut scanned) = (kvs.len() < probe_lim, Vec::with_capacity(want.min(kvs.len())), 0usize);
-            for (k, v) in kvs { scanned += 1;
-            if scanned > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
-            if push_if(&mut rows, decode_opt_mask(ctx, tx.as_deref(), schema, &k[pfx.len()..], &v, mask.as_deref(), BlobReadMode::At(scan_ts)).await?)? { return Ok(rows); }
+                let (mut s, mut e) = (s, e);
+                let mut page = want.min(256);
+                let (mut rows, mut scanned) = (Vec::with_capacity(page), 0usize);
+                loop {
+                    let cap = page.min(max_scan.saturating_sub(scanned).saturating_add(1));
+                    let kvs = scan_range_at_ordered(ctx, tx.as_deref(), &s, &e, scan_ts, Some(cap), reverse).await?;
+                    for (k, v) in &kvs {
+                        scanned += 1;
+                        if scanned > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
+                        if scanned & 63 == 0 { ctx.check_timeout()?; }
+                        let row = decode_opt_mask(ctx, tx.as_deref(), schema, &k[pfx.len()..], v, mask.as_deref(), BlobReadMode::At(scan_ts)).await?;
+                        if push_if(&mut rows, row)? { return Ok(rows); }
+                    }
+                    if kvs.len() < cap { return Ok(rows); }
+                    advance_ordered_page(&mut s, &mut e, &kvs.last().unwrap().0, reverse, &mut page);
+                }
             }
-            if exhausted || rows.len() >= want { return Ok(rows); } }
             let kvs = scan_range_at_ordered(ctx, tx.as_deref(), &s, &e, scan_ts, Some(max_scan.saturating_add(1)), reverse).await?;
             let (mut rows, mut scanned) = (Vec::with_capacity(early_limit.unwrap_or(kvs.len()).min(kvs.len())), 0usize);
             if !cur_read && !has_vgen { let (col_len, row_cap) = (schema.columns.len(), schema.columns.len() + 1);
@@ -4106,16 +4203,27 @@ async fn scan_rows_by_access_path_ordered(ctx: &ExecCtx<'_>, mut tx: Option<&mut
             } else if push_if(&mut rows, decode_opt_mask(ctx, tx.as_deref(), schema, epk, &v, mask.as_deref(), BlobReadMode::At(scan_ts)).await?)? { break; } }
             Ok(rows) } AccessPath::IndexScan { index, eq_prefix, low, high } if !cur_read => {
             let pfx = encode_index_prefix(ctx.tenant.tenant_id, schema.table_id, index.index_id);
-            let ((s, e), ncols, cov_map) = (build_prefixed_range_bounds(&pfx, eq_prefix, low, high), match &index.kind { IndexKind::BTree => index.columns.len(), _ => 1 }, try_build_covering_index_map(schema, index, needed, eval_we));
-            let caps: [Option<usize>; 2] = [early_limit.map(|w| if filter.is_none() && cov_map.is_some() { w.min(max_scan.saturating_add(1)) } else { w.saturating_mul(4).clamp(16, 256).min(max_scan.saturating_add(1)) }), Some(max_scan.saturating_add(1))];
-            for (pass, cap_opt) in caps.into_iter().enumerate() { let Some(cap) = cap_opt else { continue; };
-            let kvs = scan_range_at_ordered(ctx, tx.as_deref(), &s, &e, scan_ts, Some(cap), reverse).await?;
-            let (exhausted, mut rows, mut scanned) = (kvs.len() < cap, Vec::with_capacity(early_limit.unwrap_or(kvs.len()).min(kvs.len())), 0usize);
-            for (k, v) in kvs { scanned += 1;
-            if scanned > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
-            let Some(r) = decode_btree_index_row(ctx, tx.as_deref_mut(), schema, index, pfx.len(), ncols, &k, &v, cov_map.as_ref(), mask.as_deref(), None).await? else { continue; };
-            if push_if(&mut rows, r)? { return Ok(rows); } }
-            if pass == 1 || exhausted || early_limit.is_some_and(|w| rows.len() >= w) { return Ok(rows); } } Ok(Vec::new()) } _ => {
+            let (mut s, mut e) = build_prefixed_range_bounds(&pfx, eq_prefix, low, high);
+            let ncols = match &index.kind { IndexKind::BTree => index.columns.len(), _ => 1 };
+            let cov_map = try_build_covering_index_map(schema, index, needed, eval_we);
+            let mut page = early_limit.map_or(max_scan.saturating_add(1), |n| n.min(256));
+            let mut rows = Vec::with_capacity(page.min(256));
+            let mut scanned = 0;
+            loop {
+                let cap = page.min(max_scan.saturating_sub(scanned).saturating_add(1));
+                let kvs = scan_range_at_ordered(ctx, tx.as_deref(), &s, &e, scan_ts, Some(cap), reverse).await?;
+                for (k, v) in &kvs {
+                    scanned += 1;
+                    if scanned > max_scan { return Err(DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max_scan})"))); }
+                    if scanned & 63 == 0 { ctx.check_timeout()?; }
+                    let Some(r) = decode_btree_index_row(ctx, tx.as_deref_mut(), schema, index, pfx.len(), ncols, k, v, cov_map.as_ref(), mask.as_deref(), None).await? else { continue; };
+                    if push_if(&mut rows, r)? { return Ok(rows); }
+                }
+                if kvs.len() < cap { return Ok(rows); }
+                advance_ordered_page(&mut s, &mut e, &kvs.last().unwrap().0, reverse, &mut page);
+            }
+        }
+        _ => {
             let pks = scan_candidate_pks_at(ctx, tx.as_deref(), schema, ap, scan_ts).await?;
             let mut rows = Vec::with_capacity(early_limit.unwrap_or(pks.len()).min(pks.len())); for (i, epk) in pks.into_iter().enumerate() {
             if i & 63 == 0 { ctx.check_timeout()?; }

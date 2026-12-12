@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,7 +13,7 @@ use simpledb_common::{Datum, DbError, DbResult, Durability, Epoch};
 use simpledb_storage::compaction::run_gc;
 use simpledb_storage::coord::{
     ClaimedLease, LeaseBackend, LeaseWatchEvent, ManifestEntryRef, MetadataCommitBackend,
-    WalEntryRef,
+    WalEntryRef, WalUploadBackend,
 };
 use simpledb_storage::manifest::{EpochWalRange, Manifest, epoch_manifest_path};
 use simpledb_storage::pitr::{PitrTarget, restore_pitr_with_backends};
@@ -59,6 +59,7 @@ struct MockEtcdCluster {
     claim_tx: broadcast::Sender<LeaseWatchEvent>,
     meta_tx: broadcast::Sender<()>,
     store: ObjectStoreClient,
+    upload_gate: Option<Arc<UploadGate>>,
 }
 
 impl MockEtcdCluster {
@@ -66,7 +67,7 @@ impl MockEtcdCluster {
         let (leader_tx, _) = broadcast::channel(64);
         let (claim_tx, _) = broadcast::channel(64);
         let (meta_tx, _) = broadcast::channel(64);
-        Self { state: Arc::new(Mutex::new(MockEtcdState::new())), leader_tx, claim_tx, meta_tx, store }
+        Self { state: Arc::new(Mutex::new(MockEtcdState::new())), leader_tx, claim_tx, meta_tx, store, upload_gate: None }
     }
 
     /// Simulates server-side etcd Lease TTL expiry (deletes lease-bound keys and fires Watch DELETE).
@@ -91,6 +92,10 @@ impl MockEtcdCluster {
 
 #[async_trait]
 impl LeaseBackend for MockEtcdCluster {
+    fn fence_deadline(&self, _: &ClaimedLease) -> Option<Instant> {
+        self.upload_gate.as_ref().filter(|g| g.expired.load(Ordering::Acquire)).map(|_| Instant::now())
+    }
+
     async fn try_claim_term_only(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> DbResult<Option<ClaimedLease>> {
         let mut st = self.state.lock();
         if st.ha_claim.is_some() { return Ok(None); }
@@ -187,8 +192,51 @@ impl LeaseBackend for MockEtcdCluster {
     }
 }
 
+#[derive(Default)]
+struct UploadGate {
+    expired: AtomicBool,
+    first: AtomicU64,
+    first_started: tokio::sync::Notify,
+    later_uploaded: tokio::sync::Notify,
+    publishing: tokio::sync::Notify,
+    release_index: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    fail: bool,
+}
+
+#[async_trait]
+impl WalUploadBackend for MockEtcdCluster {
+    async fn upload(&self, entry: &WalEntryRef, bytes: Bytes, _: Epoch) -> Result<WalEntryRef, ConditionalPutError> {
+        let gate = self.upload_gate.as_ref().unwrap();
+        let first = gate.first.load(Ordering::SeqCst);
+        if entry.wal_seq == first {
+            gate.first_started.notify_one();
+            gate.release.notified().await;
+            if gate.fail { return Err(ConditionalPutError::AlreadyExists); }
+        }
+        self.store.put(&entry.object_path, bytes).await.map_err(ConditionalPutError::Other)?;
+        if entry.wal_seq > first { gate.later_uploaded.notify_one(); }
+        Ok(entry.clone())
+    }
+
+    async fn publish(&self, entry: &WalEntryRef, epoch: Epoch) -> Result<(), ConditionalPutError> {
+        let gate = self.upload_gate.as_ref().unwrap();
+        if entry.wal_seq == gate.first.load(Ordering::SeqCst) {
+            gate.publishing.notify_one();
+            gate.release_index.notified().await;
+        }
+        let mut state = self.state.lock();
+        assert_eq!(state.wal_head.as_ref().map_or(1, |head| head.wal_seq + 1), entry.wal_seq);
+        if state.meta_epoch != epoch { return Err(ConditionalPutError::AlreadyExists); }
+        state.wal_head = Some(entry.clone());
+        state.wal_log.insert(entry.wal_seq, entry.clone());
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl MetadataCommitBackend for MockEtcdCluster {
+    fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { self.upload_gate.as_ref().map(|_| self as &dyn WalUploadBackend) }
     fn uses_epoch_paths(&self) -> bool { true }
 
     async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> {
@@ -260,6 +308,10 @@ impl MetadataCommitBackend for MockEtcdCluster {
             manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term,
             object_path: obj_path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: None,
         };
+        if let Some(gate) = &self.upload_gate && !next.dropped_tenants.is_empty() {
+            gate.publishing.notify_one();
+            gate.release_index.notified().await;
+        }
         let mut st = self.state.lock();
         let cur_hrev = st.manifest_head.as_ref().map_or(0, |(r, _)| *r);
         if st.meta_epoch != expected_epoch || cur_hrev != expected_rev {
@@ -288,6 +340,12 @@ impl MetadataCommitBackend for MockEtcdCluster {
 
     async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
         self.store.put(&seg_meta.object_path, encoded_bytes).await.map_err(ConditionalPutError::Other)?;
+        if let Some(gate) = &self.upload_gate
+            && gate.first.load(Ordering::SeqCst) == seg_meta.wal_seq
+        {
+            gate.publishing.notify_one();
+            gate.release_index.notified().await;
+        }
         let mut st = self.state.lock();
         if st.meta_epoch != expected_epoch || st.wal_log.contains_key(&seg_meta.wal_seq) {
             return Err(ConditionalPutError::AlreadyExists);
@@ -676,4 +734,449 @@ proptest! {
             p_res.graceful_shutdown().await.unwrap();
         });
     }
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_long_wal_index_recovers_the_ordered_suffix() {
+    use etcd_client::{DeleteOptions, Txn, TxnOp};
+    use simpledb_common::config::EtcdConfig;
+    use simpledb_storage::coord::etcd::{EtcdMetadataBackend, connect_etcd};
+
+    let cfg = EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+        prefix: format!("/test-long-wal-{}", ulid::Ulid::new()),
+        ..Default::default()
+    };
+    let prefix = format!("{}/{}/meta/wal/log/", cfg.prefix, cfg.cell_id);
+    let mut client = connect_etcd(&cfg).await.unwrap();
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let backend = EtcdMetadataBackend::connect(cfg, store).await.unwrap();
+    // Legacy JSON references with long paths exceed the gRPC limit even on the first 256-key page.
+    let path = "w".repeat(20_000);
+    for batch in 0..10 {
+        let puts = (1..=56).map(|i| {
+            let seq = batch * 56 + i;
+            let entry = serde_json::json!({"wal_seq":seq, "writer_epoch":1, "max_ts":seq,
+                "commit_unix_ms":0, "object_path":path});
+            TxnOp::put(format!("{prefix}{seq:020}"), entry.to_string(), None)
+        });
+        client.txn(Txn::new().and_then(puts.collect::<Vec<_>>())).await.unwrap();
+    }
+    let recovered = backend.list_wal_refs_after(7).await;
+    client.delete(prefix, Some(DeleteOptions::new().with_prefix())).await.unwrap();
+    let entries = recovered.unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.wal_seq).collect::<Vec<_>>(), (8..=560).collect::<Vec<_>>());
+    assert!(entries.iter().all(|entry| entry.object_path == path && entry.content_digest.is_none()));
+}
+
+#[tokio::test]
+async fn late_wal_index_response_cannot_acknowledge_after_keeper_expiry() {
+    #[derive(Clone, Copy, Debug)]
+    enum Path { Batch, DropManifest, StreamMarker }
+    for path in [Path::Batch, Path::DropManifest, Path::StreamMarker] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let cfg = StorageConfig { wal_upload_concurrency: 2, ..Default::default() };
+            let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
+            let mut cluster = MockEtcdCluster::new(store.clone());
+            let gate = Arc::new(UploadGate::default());
+            cluster.upload_gate = Some(gate.clone());
+            let backend = Arc::new(cluster);
+            let mut lease = backend.try_claim_term_only("a".into(), "http://a".into(), 0, 10_000).await.unwrap().unwrap();
+            let primary = PrimaryStorage::open_with_backends(
+                cfg, store, backend.clone(), lease.record.term, lease.backend_lease_id,
+            ).await.unwrap();
+            lease.record.writer_epoch = primary.writer_epoch();
+            assert!(backend.publish_lease(&mut lease).await.unwrap());
+            primary.bind_lease_fence(backend.clone(), &lease, Duration::from_secs(8)).unwrap();
+            let previous = backend.state.lock().wal_head.as_ref().map_or(0, |r| r.wal_seq);
+            let lsn = primary.durable_lsn();
+            if !matches!(path, Path::DropManifest) {
+                gate.first.store(previous + 1, Ordering::SeqCst);
+            }
+            let writer = primary.clone();
+            let op = WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(1)]), value: Bytes::from_static(b"a") };
+            let pending = tokio::spawn(async move {
+                match path {
+                    Path::StreamMarker => {
+                        let ops = Box::new(std::iter::once(Ok(op)));
+                        writer.commit_stream_elr(1, ops, Durability::Sync, None).await.map(|_| ())
+                    }
+                    Path::DropManifest => writer.drop_tenant(1).await,
+                    Path::Batch => writer.commit_batch(1, vec![op], Durability::Sync).await.map(|_| ()),
+                }
+            });
+            if matches!(path, Path::Batch) {
+                gate.first_started.notified().await;
+                gate.release.notify_one();
+            }
+            gate.publishing.notified().await;
+            // Leave ownership intact in the mock. The transaction can commit
+            // remotely even when the old primary can no longer acknowledge it.
+            gate.expired.store(true, Ordering::Release);
+            gate.release_index.notify_one();
+            let outcome = pending.await.unwrap();
+            assert!(matches!(outcome, Err(DbError::WriterFenced)), "{path:?} {outcome:?}");
+            assert_eq!(backend.list_wal_refs_after(previous).await.unwrap().len(), 1);
+            assert_eq!(primary.durable_lsn(), lsn);
+            gate.expired.store(false, Ordering::Release);
+            assert!(matches!(primary.confirm_lease_renewal(Instant::now()), Err(DbError::WriterFenced)));
+            assert!(primary.is_fenced());
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn out_of_order_puts_wait_for_the_committed_prefix() {
+    for (limit, fail) in [(2, false), (2, true), (4, false), (4, true)] {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let cfg = StorageConfig { wal_upload_concurrency: limit, group_commit_interval_ms: 1, ..Default::default() };
+            let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
+            let mut cluster = MockEtcdCluster::new(store.clone());
+            let gate = Arc::new(UploadGate { fail, ..Default::default() });
+            cluster.upload_gate = Some(gate.clone());
+            let backend = Arc::new(cluster);
+            let primary = PrimaryStorage::open_with_backends(cfg, store, backend.clone(), 0, None).await.unwrap();
+            let previous = backend.state.lock().wal_head.as_ref().map_or(0, |r| r.wal_seq);
+            let lsn = primary.durable_lsn();
+            gate.first.store(previous + 1, Ordering::SeqCst);
+            let write = |id| {
+                let p = primary.clone();
+                tokio::spawn(async move {
+                    let key = encode_row_key(1, 1, &[Datum::Int64(id)]);
+                    p.commit_batch(1, vec![WriteOp::Put { key, value: Bytes::from_static(b"value") }], Durability::Sync).await
+                })
+            };
+            let mut writers = vec![write(1)];
+            gate.first_started.notified().await;
+            for id in 2..=limit {
+                writers.push(write(id as i64));
+                gate.later_uploaded.notified().await;
+            }
+            assert!(writers.iter().all(|w| !w.is_finished()));
+            assert!(backend.list_wal_refs_after(previous).await.unwrap().is_empty());
+            assert_eq!(primary.durable_lsn(), lsn);
+            gate.release.notify_one();
+            if !fail {
+                gate.publishing.notified().await;
+                // While the first index transaction is blocked, another PUT must
+                // finish without publishing or acknowledging any of the suffix.
+                writers.push(write(limit as i64 + 1));
+                gate.later_uploaded.notified().await;
+                assert!(writers.iter().all(|w| !w.is_finished()));
+                assert!(backend.list_wal_refs_after(previous).await.unwrap().is_empty());
+                assert_eq!(primary.durable_lsn(), lsn);
+                gate.release_index.notify_one();
+            }
+            let mut results = Vec::new();
+            for writer in writers { results.push(writer.await.unwrap()); }
+            let entries = backend.list_wal_refs_after(previous).await.unwrap();
+            if fail {
+                assert!(results.iter().all(Result::is_err) && entries.is_empty());
+                assert_eq!(primary.durable_lsn(), lsn);
+            } else {
+                let lsns: Vec<_> = results.into_iter().map(Result::unwrap).collect();
+                assert!(lsns.windows(2).all(|pair| pair[0] < pair[1]));
+                let expected: Vec<_> = (previous + 1..=previous + limit as u64 + 1).collect();
+                assert_eq!(entries.iter().map(|r| r.wal_seq).collect::<Vec<_>>(), expected);
+                assert_eq!(primary.durable_lsn(), *lsns.last().unwrap());
+            }
+        }).await.unwrap();
+    }
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_retry_after_index_commit_preserves_the_canonical_object() {
+    use etcd_client::DeleteOptions;
+    use simpledb_common::config::EtcdConfig;
+    use simpledb_storage::coord::etcd::{EtcdMetadataBackend, connect_etcd};
+
+    let cfg = EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+        prefix: format!("/test-upload-retry-{}", ulid::Ulid::new()),
+        ..Default::default()
+    };
+    let mut client = connect_etcd(&cfg).await.unwrap();
+    let namespace = format!("{}/", cfg.prefix);
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let backend = EtcdMetadataBackend::connect(cfg, store.clone()).await.unwrap();
+    let (manifest, _) = backend.open_and_fence_manifest(0, None).await.unwrap();
+    let epoch = manifest.writer_epoch;
+    let entry = WalEntryRef { wal_seq: 1, writer_epoch: epoch, max_ts: 1, commit_unix_ms: 1,
+        object_path: String::new(), is_fence_marker: false, content_digest: None };
+    let bytes = Bytes::from_static(b"immutable WAL");
+    let uploaded = backend.upload(&entry, bytes.clone(), epoch).await.unwrap();
+    assert!(backend.get_wal_ref(1).await.unwrap().is_none());
+    backend.publish(&uploaded, epoch).await.unwrap();
+    backend.publish(&uploaded, epoch).await.unwrap();
+    backend.open_and_fence_manifest(0, None).await.unwrap();
+    assert!(matches!(backend.publish(&uploaded, epoch).await, Err(ConditionalPutError::AlreadyExists)));
+    assert_eq!(backend.get_wal_ref(1).await.unwrap().unwrap(), uploaded);
+    assert_eq!(store.get(&uploaded.object_path).await.unwrap().unwrap(), bytes);
+    client.delete(namespace, Some(DeleteOptions::new().with_prefix())).await.unwrap();
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_lease_retries_cannot_overwrite_newer_renewals() {
+    use etcd_client::DeleteOptions;
+    use simpledb_common::config::EtcdConfig;
+    use simpledb_storage::coord::etcd::{EtcdLeaseBackend, connect_etcd};
+
+    let cfg = EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+        prefix: format!("/test-renew-{}", ulid::Ulid::new()),
+        ..Default::default()
+    };
+    let mut client = connect_etcd(&cfg).await.unwrap();
+    let namespace = format!("{}/", cfg.prefix);
+    let backend = EtcdLeaseBackend::connect(cfg).await.unwrap();
+    let mut published = backend.try_claim_next_term("one".into(), "http://one".into(), 1, 3000).await.unwrap().unwrap();
+    let mut repeat = published.clone();
+    let mut delayed = published.clone();
+    assert!(backend.renew_lease(&mut published, 2).await.unwrap());
+    // Replaying a request with an unknown outcome must not advance the sequence twice.
+    assert!(backend.renew_lease(&mut repeat, 2).await.unwrap());
+    assert_eq!(repeat.record, published.record);
+    assert!(backend.renew_lease(&mut published, 3).await.unwrap());
+    assert!(!backend.renew_lease(&mut delayed, 2).await.unwrap());
+    assert_eq!(backend.read_published_lease().await.unwrap(), Some(published.record.clone()));
+    backend.revoke_lease(&published).await.unwrap();
+
+    // The writer need not wait for the next renewal cycle to see revocation.
+    let backend = Arc::new(backend);
+    let writer = PrimaryStorage::open(StorageConfig { object_store: ObjectStoreConfig::Memory, ..Default::default() }).await.unwrap();
+    let mut next = backend.try_claim_next_term("two".into(), "http://two".into(), writer.writer_epoch(), 3000).await.unwrap().unwrap();
+    assert!(backend.publish_lease(&mut next).await.unwrap());
+    writer.bind_lease_fence(backend.clone(), &next, std::time::Duration::from_millis(2400)).unwrap();
+    assert!(!writer.is_fenced());
+    backend.revoke_lease(&next).await.unwrap();
+    assert!(writer.is_fenced());
+    assert!(matches!(writer.confirm_lease_renewal(std::time::Instant::now()), Err(DbError::WriterFenced)));
+    client.delete(namespace, Some(DeleteOptions::new().with_prefix())).await.unwrap();
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_replica_checkpoint_keeps_newer_values_and_tombstones() {
+    use simpledb_storage::compaction::flush_memtable_to_l0;
+    use simpledb_storage::coord::{ReplicatedWal, etcd::EtcdMetadataBackend};
+    use simpledb_storage::manifest::ManifestCoordinator;
+    use simpledb_storage::memtable::{EntryValue, MemTable};
+    use simpledb_storage::wal::TxnWalRecord;
+    let cfg = StorageConfig { replicated_wal: true, ..Default::default() };
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let backend = Arc::new(EtcdMetadataBackend::connect(simpledb_common::config::EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+        prefix: format!("/test-replica-flush-{}", ulid::Ulid::new()),
+        ..Default::default()
+    }, store.clone()).await.unwrap());
+    let coord = ManifestCoordinator::open_with_backend(backend.clone(), Arc::new(AtomicBool::new(false)), 0, None).await.unwrap();
+    let epoch = coord.current().await.writer_epoch;
+    let k = encode_row_key(1, 1, &[Datum::Int64(1)]);
+    let deleted = encode_row_key(1, 1, &[Datum::Int64(2)]);
+    let old = Bytes::from_static(b"before");
+    let new = Bytes::from(vec![7; 1024 * 1024]);
+    let prefix = MemTable::new();
+    for key in [&k, &deleted] {
+        prefix.insert(key, 1, EntryValue::Put(old.clone()), 1);
+    }
+    for (seq, ops) in [
+        (1, vec![WriteOp::Put { key: k.clone(), value: old.clone() }, WriteOp::Put { key: deleted.clone(), value: old.clone() }]),
+        (2, vec![WriteOp::Put { key: k.clone(), value: new.clone() }, WriteOp::Delete { key: deleted.clone() }]),
+    ] {
+        let seg = WalSegment {
+            records: vec![TxnWalRecord { commit_ts: seq, tenant_id: 1, ops }],
+            is_fence_marker: false, ..WalSegment::fence_marker_at(epoch, seq, seq, seq)
+        };
+        let entry = WalEntryRef {
+            wal_seq: seq, writer_epoch: epoch, max_ts: seq, commit_unix_ms: seq,
+            object_path: String::new(), is_fence_marker: false, content_digest: None,
+        };
+        backend.replicate(&entry, seg.encode().unwrap(), epoch).await.unwrap();
+    }
+    let replica = ReplicaStorage::open_with_backends(cfg.clone(), store.clone(), backend).await.unwrap();
+    assert_eq!(replica.visible_lsn(), 2);
+    // The primary flushed only the prefix, after both batches arrived via WAL.
+    let flushed = flush_memtable_to_l0(&store, &coord, &prefix, &cfg).await.unwrap().unwrap();
+    replica.sync_once().await.unwrap();
+    assert_eq!(replica.metrics_snapshot().manifest_id, flushed.manifest_id);
+    assert_eq!(replica.get_raw(&deleted, 1).await.unwrap(), Some(old.clone()));
+    assert_eq!(replica.get_raw(&deleted, 2).await.unwrap(), None);
+    coord.update(|m| { m.pinned_snapshots.insert("before".into(), 1); }).await.unwrap();
+    replica.sync_once().await.unwrap();
+    assert_eq!(replica.pinned_snapshots(), vec![("before".into(), 1)]);
+    assert_eq!(replica.get_raw(&k, 1).await.unwrap(), Some(old));
+    assert_eq!(replica.get_raw(&k, 2).await.unwrap(), Some(new));
+    assert_eq!(replica.get_raw(&deleted, 2).await.unwrap(), None);
+}
+
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_replicated_wal_survives_archive_switch_and_default_reopen() {
+    use etcd_client::{DeleteOptions, Txn, TxnOp};
+    use simpledb_common::config::EtcdConfig;
+    use simpledb_storage::coord::etcd::{EtcdMetadataBackend, connect_etcd};
+    use simpledb_storage::wal::TxnWalRecord;
+    use simpledb_storage::coord::ReplicatedWal;
+    let cfg = EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+        prefix: format!("/test-replicated-{}", ulid::Ulid::new()),
+        ..Default::default()
+    };
+    let mut client = connect_etcd(&cfg).await.unwrap();
+    let namespace = format!("{}/", cfg.prefix);
+    let cell = format!("{}{}", namespace, cfg.cell_id.trim_matches('/'));
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let backend = Arc::new(EtcdMetadataBackend::connect(cfg, store.clone()).await.unwrap());
+    if client.member_list().await.unwrap().members().len() == 1 {
+        assert!(backend.check_members().await.is_err());
+    }
+    // Drive individual protocol operations so the archive cannot race the checks.
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let mut changes = backend.watch_metadata_notify(shutdown).await.unwrap().unwrap();
+    let (manifest, _) = backend.open_and_fence_manifest(0, None).await.unwrap();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), changes.recv()).await.unwrap().is_some());
+    assert_eq!(backend.metadata_heads().await.unwrap(), Some((manifest.manifest_id, 0)));
+    let epoch = manifest.writer_epoch;
+    let key = encode_row_key(1, 1, &[Datum::Int64(5)]);
+    let segment = |seq, epoch| {
+        let seg = WalSegment {
+            wal_seq: seq, writer_epoch: epoch, min_ts: seq, max_ts: seq,
+            commit_unix_ms: seq, is_fence_marker: false, dropped_tenants: Vec::new(), required_manifest_id: 0,
+            records: vec![TxnWalRecord { commit_ts: seq, tenant_id: 1,
+                ops: vec![WriteOp::Put { key: key.clone(), value: Bytes::from(vec![seq as u8]) }] }],
+        };
+        let entry = WalEntryRef {
+            wal_seq: seq, writer_epoch: epoch, max_ts: seq, commit_unix_ms: seq, object_path: String::new(),
+            is_fence_marker: false, content_digest: None,
+        };
+        (entry, seg.encode().unwrap())
+    };
+    for seq in 1..=3 {
+        let (entry, bytes) = segment(seq, epoch);
+        backend.replicate(&entry, bytes.clone(), epoch).await.unwrap();
+        backend.replicate(&entry, bytes, epoch).await.unwrap();
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), changes.recv()).await.unwrap().is_some());
+    assert_eq!(backend.metadata_heads().await.unwrap(), Some((manifest.manifest_id, 3)));
+    let _ = stop.send(true);
+    assert!(store.list_prefix("wal/").await.unwrap().is_empty());
+    assert!(backend.prune_wal_index_le(3, epoch).await.is_err());
+    let stale = backend.get_wal_ref(1).await.unwrap().unwrap();
+    let replica = ReplicaStorage::open_with_backends(Default::default(), store.clone(), backend.clone()).await.unwrap();
+    assert_eq!(replica.get_raw(&key, 3).await.unwrap().unwrap()[0], 3);
+    assert_eq!(backend.archive(epoch).await.unwrap().archived, 3);
+    assert_eq!(store.list_prefix("wal/").await.unwrap().len(), 1);
+    assert_eq!(backend.metadata_heads().await.unwrap(), Some((manifest.manifest_id, 3)));
+    let before = store.metrics().range_gets;
+    let reopened = ReplicaStorage::open_with_backends(Default::default(), store.clone(), backend.clone()).await.unwrap();
+    for ts in 1..=3 {
+        assert_eq!(reopened.get_raw(&key, ts).await.unwrap().unwrap()[0], ts as u8);
+    }
+    assert_eq!(store.metrics().range_gets - before, 1, "replay must coalesce adjacent frames");
+    drop(reopened);
+    let (first, bytes) = segment(1, epoch);
+    assert_eq!(backend.read_pending(1, &stale.object_path).await.unwrap().unwrap(), bytes);
+    backend.replicate(&first, bytes, epoch).await.unwrap();
+    let (_, different) = segment(2, epoch);
+    assert!(matches!(backend.replicate(&first, different, epoch).await,
+        Err(ConditionalPutError::AlreadyExists)));
+    let (fourth, bytes) = segment(4, epoch);
+    backend.replicate(&fourth, bytes.clone(), epoch).await.unwrap();
+    // A successful object PUT followed by a failed epoch comparison must
+    // leave the pending payload discoverable for the next writer.
+    assert!(matches!(backend.archive(epoch + 1).await, Err(DbError::WriterFenced)));
+    let pending = backend.get_wal_ref(4).await.unwrap().unwrap();
+    assert_eq!(backend.read_pending(4, &pending.object_path).await.unwrap().unwrap(), bytes);
+    let primary = PrimaryStorage::open_with_backends(Default::default(), store.clone(), backend.clone(), 0, None).await.unwrap();
+    assert_ne!(backend.get_wal_ref(4).await.unwrap().unwrap().object_path, pending.object_path);
+    assert_eq!(primary.get_raw(&key, 4).await.unwrap().unwrap()[0], 4);
+    assert_eq!(backend.archive(primary.writer_epoch()).await.unwrap().archived, 0);
+    assert!(matches!(backend.replicate(&fourth, bytes, epoch).await, Err(ConditionalPutError::AlreadyExists)));
+    for coordinator in [None, Some(backend.clone() as Arc<dyn MetadataCommitBackend>)] {
+        let target = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+        let report = restore_pitr_with_backends(store.clone(), coordinator, target, PitrTarget::Lsn(2)).await.unwrap();
+        assert_eq!(report.resolved_target_lsn, 2);
+        assert_eq!(report.keys_restored, 1);
+    }
+    // Model a stalled archive on the same backend, after its cursor moved.
+    // The first overflow must be durable on S3. After a page is archived,
+    // small commits must resume using the replicated tail.
+    let epoch = primary.writer_epoch();
+    primary.graceful_shutdown().await.unwrap();
+    let next = backend.list_wal_refs_after(0).await.unwrap().last().unwrap().wal_seq + 1;
+    for seq in next..next + 2048 {
+        let (entry, bytes) = segment(seq, epoch);
+        backend.replicate(&entry, bytes, epoch).await.unwrap();
+    }
+    let (overflow, bytes) = segment(next + 2048, epoch);
+    assert!(backend.get_wal_ref(overflow.wal_seq).await.unwrap().is_none());
+    backend.replicate(&overflow, bytes.clone(), epoch).await.unwrap();
+    let object = backend.get_wal_ref(overflow.wal_seq).await.unwrap().unwrap();
+    assert_eq!(store.get(&object.object_path).await.unwrap().unwrap(), bytes);
+    // Change only the revision of a reference on page two. A successful
+    // prefix must remain readable, and a retry must start at the first
+    // unpublished frame, even though its bytes are already in the pack.
+    let boundary = next + 60;
+    let log_key = format!("{cell}/meta/wal/log/{boundary:020}");
+    let pending_key = format!("{cell}/replicated/pending/{boundary:020}");
+    let original = client.get(log_key.clone(), None).await.unwrap().kvs()[0].value().to_vec();
+    client.put(log_key.clone(), original.clone(), None).await.unwrap();
+    assert!(matches!(backend.archive(epoch).await, Err(DbError::WriterFenced)));
+    let prefix = backend.get_wal_ref(boundary - 1).await.unwrap().unwrap();
+    assert!(prefix.object_path.contains(".wpack#"));
+    let unpublished = backend.get_wal_ref(boundary).await.unwrap().unwrap();
+    assert!(unpublished.object_path.ends_with("_pending.wal"));
+    let (_, payload) = segment(boundary, epoch);
+    assert_eq!(backend.read_pending(boundary, &unpublished.object_path).await.unwrap().unwrap(), payload);
+    client.txn(Txn::new().and_then([
+        TxnOp::put(log_key, original, None),
+        TxnOp::put(pending_key, payload.to_vec(), None),
+    ])).await.unwrap();
+    let progress = backend.archive(epoch).await.unwrap();
+    assert!(progress.archived > 60 && progress.remaining > 0);
+    assert_eq!(progress.archived + progress.remaining, 2048 - 60);
+    let after = boundary + progress.archived as u64;
+    let first = backend.get_wal_ref(boundary).await.unwrap().unwrap();
+    let last = backend.get_wal_ref(after - 1).await.unwrap().unwrap();
+    let pending = backend.get_wal_ref(after).await.unwrap().unwrap();
+    assert!(last.object_path.contains(".wpack#"));
+    assert_eq!(first.object_path.split_once('#').unwrap().0, last.object_path.split_once('#').unwrap().0);
+    assert_eq!(backend.read_pending(boundary, &unpublished.object_path).await.unwrap().unwrap(), payload);
+    let restored = ReplicaStorage::open_with_backends(Default::default(), store.clone(), backend.clone()).await.unwrap();
+    for ts in [boundary - 1, boundary, after - 1, after] {
+        assert_eq!(restored.get_raw(&key, ts).await.unwrap().unwrap()[0], ts as u8);
+    }
+    drop(restored);
+    assert!(pending.object_path.ends_with("_pending.wal"));
+    let (resumed, bytes) = segment(next + 2049, epoch);
+    backend.replicate(&resumed, bytes.clone(), epoch).await.unwrap();
+    let tail = backend.get_wal_ref(resumed.wal_seq).await.unwrap().unwrap();
+    assert!(store.get(&tail.object_path).await.unwrap().is_none());
+    assert_eq!(backend.read_pending(resumed.wal_seq, &tail.object_path).await.unwrap().unwrap(), bytes);
+    // A control marker must still be readable from the synchronous object
+    // path even when its payload fits into one replicated proposal.
+    let seq = resumed.wal_seq + 1;
+    let marker = WalSegment::fence_marker_at(epoch, seq, seq, seq).encode().unwrap();
+    let entry = WalEntryRef { wal_seq: seq, max_ts: seq, commit_unix_ms: seq, is_fence_marker: true, ..resumed };
+    backend.replicate(&entry, marker.clone(), epoch).await.unwrap();
+    let reference = backend.get_wal_ref(seq).await.unwrap().unwrap();
+    assert!(reference.is_fence_marker);
+    assert_eq!(store.get(&reference.object_path).await.unwrap().unwrap(), marker);
+    while backend.archive(epoch).await.unwrap().archived != 0 {}
+    let target = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let report = restore_pitr_with_backends(store.clone(), None, target, PitrTarget::Lsn(after)).await.unwrap();
+    assert_eq!(report.resolved_target_lsn, after);
+    assert!(matches!(backend.prune_wal_index_le(seq - 1, epoch + 1).await, Err(DbError::WriterFenced)));
+    assert!(backend.get_wal_ref(next).await.unwrap().is_some());
+    backend.prune_wal_index_le(seq - 1, epoch).await.unwrap();
+    assert_eq!(backend.list_wal_refs_after(0).await.unwrap(), vec![reference]);
+    client.delete(namespace, Some(DeleteOptions::new().with_prefix())).await.unwrap();
 }

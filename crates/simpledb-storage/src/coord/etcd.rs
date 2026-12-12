@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, HashMap}; use std::sync::Arc; use std::sync::atomic::{AtomicBool, Ordering};
+mod direct;
+mod renewal;
+mod replicated;
+use std::collections::{BTreeMap, HashMap}; use std::sync::Arc; use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant}; use async_trait::async_trait; use bytes::Bytes;
 use etcd_client::{Certificate, Client, Compare, CompareOp, ConnectOptions, DeleteOptions, EventType, GetOptions, Identity, PutOptions, SortOrder, SortTarget, TlsOptions, Txn, TxnOp, TxnOpResponse, WatchOptions};
 use futures::stream::{self, StreamExt}; use parking_lot::Mutex as SyncMutex; use simpledb_common::codec::prefix_end;
 use simpledb_common::config::{EtcdConfig, ObjectStoreConfig}; use simpledb_common::{DbError, DbResult, Epoch, dec_json, enc_json};
 use tokio::sync::{mpsc, watch};
-use crate::coord::{ClaimedLease, CoordBootstrapReport, LeaseBackend, LeaseWatchEvent, ManifestEntryRef, MetadataCommitBackend, WalEntryRef};
+use crate::coord::{LeaseDeadline, ClaimedLease, CoordBootstrapReport, LeaseBackend, LeaseWatchEvent, ManifestEntryRef, MetadataCommitBackend, WalUploadBackend, WalEntryRef};
 use crate::lease::{LeaseCoordinator, LeaseRecord};
 use crate::manifest::{EpochWalRange, Manifest, epoch_manifest_path_unique, parse_epoch_manifest_path, parse_manifest_id};
 use crate::pitr::discover_offline_epoch_history; use crate::store::{ConditionalPutError, ObjectStoreClient};
@@ -28,18 +31,39 @@ pub async fn connect_etcd(cfg: &EtcdConfig) -> DbResult<Client> {
         if let Some(pem) = ca { tls = tls.ca_certificate(Certificate::from_pem(pem)); }
         if let Some((cert, key)) = id { tls = tls.identity(Identity::from_pem(cert, key)); } opts = opts.with_tls(tls); }
     Client::connect(&cfg.endpoints, Some(opts)).await.map_err(|e| map_etcd_err("connect", e)) }
+/// Pick live client endpoints for a takeover attempt. This never changes Raft
+/// membership. Re-probe the original configuration on the next attempt.
+pub async fn promotion_endpoints(cfg: &EtcdConfig) -> Option<EtcdConfig> {
+    if cfg.endpoints.len() < 2 { return None; }
+    let checks = cfg.endpoints.clone().into_iter().map(|endpoint| {
+        let mut single = cfg.clone();
+        single.endpoints = vec![endpoint.clone()];
+        async move {
+            let probe = async {
+                let mut client = connect_etcd(&single).await.ok()?;
+                client.status().await.ok()?;
+                Some(endpoint)
+            };
+            tokio::time::timeout(Duration::from_millis(400), probe).await.ok().flatten()
+        }
+    });
+    let endpoints: Vec<_> = futures::future::join_all(checks).await.into_iter().flatten().collect();
+    if endpoints.is_empty() || endpoints.len() == cfg.endpoints.len() { return None; }
+    Some(EtcdConfig { endpoints, ..cfg.clone() })
+}
+
 enum WatchMode { Leader(watch::Sender<Option<LeaseRecord>>), Failover(mpsc::Sender<LeaseWatchEvent>), MetaNotify(mpsc::Sender<()>) }
 async fn sleep_or_exit(rx: &mut watch::Receiver<bool>, ms: u64) -> bool {
     tokio::select! { res = rx.changed() => res.is_err() || *rx.borrow(), _ = tokio::time::sleep(Duration::from_millis(ms)) => false } }
-fn spawn_etcd_watcher(mut cli: Client, key: String, prefix: bool, mut last_rev: i64, mut shutdown_rx: watch::Receiver<bool>, mode: WatchMode) {
+fn spawn_etcd_watcher(mut cli: Client, key: String, mut last_rev: i64, mut shutdown_rx: watch::Receiver<bool>, mode: WatchMode) {
     tokio::spawn(async move { let mut first = true; loop { if *shutdown_rx.borrow() { break; }
-            if !first { match cli.get(key.as_str(), prefix.then(|| GetOptions::new().with_prefix().with_keys_only().with_limit(1))).await {
+            if !first { match cli.get(key.as_str(), None).await {
             Ok(full) => { last_rev = full.header().map_or(0, |h| h.revision()); match &mode {
             WatchMode::Leader(tx) => { let cur = full.kvs().first().and_then(|kv| serde_json::from_slice::<LeaseRecord>(kv.value()).ok()); if *tx.borrow() != cur { let _ = tx.send(cur); } }
             WatchMode::Failover(tx) => if full.kvs().is_empty() { let _ = tx.try_send(LeaseWatchEvent::ExpiredOrDeleted); },
             WatchMode::MetaNotify(tx) => { let _ = tx.try_send(()); } } }
             Err(_) => { if sleep_or_exit(&mut shutdown_rx, 150).await { break; } continue; } } } first = false;
-            let mut wopts = WatchOptions::new(); if prefix { wopts = wopts.with_prefix(); }
+            let mut wopts = WatchOptions::new();
             if last_rev > 0 { wopts = wopts.with_start_revision(last_rev + 1); }
             let Ok(mut stream) = cli.watch(key.as_str(), Some(wopts)).await else { if sleep_or_exit(&mut shutdown_rx, 200).await { break; } continue; };
             loop { tokio::select! { res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { return; },
@@ -51,35 +75,20 @@ fn spawn_etcd_watcher(mut cli: Client, key: String, prefix: bool, mut last_rev: 
             match ev.event_type() { EventType::Delete => { let _ = tx.try_send(LeaseWatchEvent::ExpiredOrDeleted); }
             EventType::Put => if let Some(kv) = ev.kv() && let Ok(rec) = serde_json::from_slice::<LeaseRecord>(kv.value()) { let _ = tx.try_send(LeaseWatchEvent::Updated(rec)); },
             } },
-            WatchMode::MetaNotify(tx) => if resp.events().iter().any(|ev| ev.kv().and_then(|kv| kv.key_str().ok()).is_some_and(|k| k.ends_with("/wal/head") || k.ends_with("/manifest/head"))) { let _ = tx.try_send(()); },
+            WatchMode::MetaNotify(tx) => if !resp.events().is_empty() { let _ = tx.try_send(()); },
             } } _ => { if sleep_or_exit(&mut shutdown_rx, 150).await { return; } break; } } } } } }); }
-struct ActiveKeeper { alive: Arc<AtomicBool>, deadline: Arc<SyncMutex<Instant>>, stop_tx: watch::Sender<bool> }
-impl ActiveKeeper { fn is_healthy(&self) -> bool { self.alive.load(Ordering::Acquire) && Instant::now() < *self.deadline.lock() } }
+struct ActiveKeeper { deadline: Arc<LeaseDeadline>, stop_tx: watch::Sender<bool> }
+impl ActiveKeeper { fn is_healthy(&self) -> bool { self.deadline.get() > Instant::now() } }
+impl Drop for ActiveKeeper {
+    fn drop(&mut self) {
+        self.deadline.expire();
+        let _ = self.stop_tx.send(true);
+    }
+}
 pub struct EtcdLeaseBackend { client: Client, cfg: EtcdConfig, keys: EtcdKeys, keepers: Arc<SyncMutex<HashMap<i64, ActiveKeeper>>> }
-impl Drop for EtcdLeaseBackend { fn drop(&mut self) { for (_, k) in self.keepers.lock().drain() { let _ = k.stop_tx.send(true); } } }
 impl EtcdLeaseBackend {
     pub async fn connect(cfg: EtcdConfig) -> DbResult<Self> { Ok(Self { keys: EtcdKeys::new(&cfg), client: connect_etcd(&cfg).await?, cfg, keepers: Arc::new(SyncMutex::new(HashMap::new())) }) }
-    async fn start_keeper(&self, lease_id: i64, ttl_ms: u64, granted_at: Instant) -> DbResult<()> { let mut cli = self.client.clone();
-        let (mut keeper, mut stream) = cli.lease_keep_alive(lease_id).await.map_err(|e| map_etcd_err("lease_keep_alive", e))?;
-        let ttl = Duration::from_millis(ttl_ms.max(2_000));
-        let (alive, deadline) = (Arc::new(AtomicBool::new(true)), Arc::new(SyncMutex::new(granted_at + ttl.mul_f64(0.8))));
-        let (interval_ms, req_timeout, (stop_tx, mut stop_rx)) = (self.cfg.keep_alive_interval_ms.min((ttl_ms / 3).max(200)).max(100), Duration::from_millis(self.cfg.request_timeout_ms.max(500)), watch::channel(false));
-        let (a_c, dl_c) = (alive.clone(), deadline.clone()); tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay); loop { tokio::select! {
-            res = stop_rx.changed() => if res.is_err() || *stop_rx.borrow() { break; }, _ = ticker.tick() => {
-            let ka_started = Instant::now();
-            let ok = tokio::time::timeout(req_timeout, keeper.keep_alive()).await.is_ok_and(|r| r.is_ok());
-            let ttl_opt = if ok { match tokio::time::timeout(req_timeout, stream.message()).await { Ok(Ok(Some(r))) => Some(r.ttl()), _ => None } } else { None };
-            match ttl_opt { Some(rem) if rem > 0 => {
-                let eff_ttl = Duration::from_secs(rem as u64).min(ttl);
-                *dl_c.lock() = ka_started + eff_ttl.mul_f64(0.8);
-            }
-            Some(_) => { a_c.store(false, Ordering::Release); break; } None => {
-            if Instant::now() >= *dl_c.lock() { a_c.store(false, Ordering::Release); break; }
-            if let Ok((nk, ns)) = cli.lease_keep_alive(lease_id).await { keeper = nk; stream = ns; } } } } } } });
-        self.keepers.lock().insert(lease_id, ActiveKeeper { alive, deadline, stop_tx }); Ok(()) }
-    fn stop_keeper(&self, lease_id: i64) { if let Some(k) = self.keepers.lock().remove(&lease_id) { let _ = k.stop_tx.send(true); } }
+    fn stop_keeper(&self, lease_id: i64) { self.keepers.lock().remove(&lease_id); }
     async fn put_leader_if_held(&self, lease_id: i64, rec: &LeaseRecord, ctx: &str) -> DbResult<bool> {
         let txn = Txn::new().when([Compare::lease(self.keys.ha_leader_claim(), CompareOp::Equal, lease_id), Compare::value(self.keys.ha_term(), CompareOp::Equal, rec.term.to_string())]).and_then([TxnOp::put(self.keys.ha_leader(), enc_json(rec)?.to_vec(), Some(PutOptions::new().with_lease(lease_id)))]);
         Ok(self.client.clone().txn(txn).await.map_err(|e| map_etcd_err(ctx, e))?.succeeded()) } }
@@ -108,14 +117,25 @@ impl EtcdLeaseBackend {
         let Some(lid) = claimed.backend_lease_id else { return Ok(false); };
         let kstate = self.keepers.lock().get(&lid).map(ActiveKeeper::is_healthy); match kstate {
             Some(false) => { self.stop_keeper(lid); return Ok(false); } None => self.start_keeper(lid, claimed.record.ttl_ms, claimed.claimed_at).await?,
-            Some(true) => {} } claimed.record.lease_seq += 1; claimed.record.writer_epoch = writer_epoch;
-        let ok = self.put_leader_if_held(lid, &claimed.record, "txn renew_lease").await?; if !ok { self.stop_keeper(lid); } Ok(ok) }
+            Some(true) => {} }
+        let mut next = claimed.record.clone();
+        next.lease_seq += 1;
+        next.writer_epoch = writer_epoch;
+        if self.renew_if_held(lid, &claimed.record, &next).await? {
+            claimed.record = next;
+            Ok(true)
+        } else {
+            self.stop_keeper(lid);
+            Ok(false)
+        }
+    }
     fn fence_deadline(&self, claimed: &ClaimedLease) -> Option<Instant> {
         let lid = claimed.backend_lease_id?;
-        Some(match self.keepers.lock().get(&lid) {
-            Some(k) if k.alive.load(Ordering::Acquire) => *k.deadline.lock(),
-            _ => Instant::now(),
-        })
+        Some(self.keepers.lock().get(&lid).map_or_else(Instant::now, |k| k.deadline.get()))
+    }
+    fn shared_fence_deadline(&self, claimed: &ClaimedLease) -> Option<Arc<LeaseDeadline>> {
+        let lid = claimed.backend_lease_id?;
+        self.keepers.lock().get(&lid).map(|k| k.deadline.clone())
     }
     async fn revoke_lease(&self, claimed: &ClaimedLease) -> DbResult<()> {
         if let Some(lid) = claimed.backend_lease_id { self.stop_keeper(lid); let _ = self.client.clone().lease_revoke(lid).await; } Ok(()) }
@@ -128,17 +148,84 @@ impl EtcdLeaseBackend {
         let key = self.keys.ha_leader();
         let init = self.client.clone().get(key.as_str(), None).await.map_err(|e| map_etcd_err("init get ha/leader", e))?;
         let (tx, rx) = watch::channel(init.kvs().first().and_then(|kv| serde_json::from_slice::<LeaseRecord>(kv.value()).ok()));
-        spawn_etcd_watcher(self.client.clone(), key, false, init.header().map_or(0, |h| h.revision()), shutdown_rx, WatchMode::Leader(tx));
+        spawn_etcd_watcher(self.client.clone(), key, init.header().map_or(0, |h| h.revision()), shutdown_rx, WatchMode::Leader(tx));
         Ok(rx) }
     async fn subscribe_failover_trigger(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<LeaseWatchEvent>>> {
         let key = self.keys.ha_leader_claim();
         let init = self.client.clone().get(key.as_str(), None).await.map_err(|e| map_etcd_err("init get ha/leader_claim", e))?;
         let (tx, rx) = mpsc::channel(32);
-        spawn_etcd_watcher(self.client.clone(), key, false, init.header().map_or(0, |h| h.revision()), shutdown_rx, WatchMode::Failover(tx));
+        spawn_etcd_watcher(self.client.clone(), key, init.header().map_or(0, |h| h.revision()), shutdown_rx, WatchMode::Failover(tx));
         Ok(Some(rx)) } }
-pub struct EtcdMetadataBackend { client: Client, store: ObjectStoreClient, keys: EtcdKeys, last_manifest_path: SyncMutex<Option<(u64, String)>> }
+pub struct EtcdMetadataBackend {
+    client: Client, store: ObjectStoreClient, keys: EtcdKeys,
+    cfg: EtcdConfig,
+    proposal: SyncMutex<replicated::ProposalRoute>,
+    voter_config: std::sync::OnceLock<(simpledb_common::config::WalVoters, bool)>,
+    voters: std::sync::OnceLock<crate::wal_voter::Group>,
+    last_manifest_path: SyncMutex<Option<(u64, String)>>,
+    archive_cursor: std::sync::atomic::AtomicU64,
+}
 impl EtcdMetadataBackend {
-    pub async fn connect(cfg: EtcdConfig, store: ObjectStoreClient) -> DbResult<Self> { Ok(Self { client: connect_etcd(&cfg).await?, store, keys: EtcdKeys::new(&cfg), last_manifest_path: SyncMutex::new(None) }) }
+    async fn list_index<T: serde::de::DeserializeOwned>(
+        &self, first: String, prefix: String, context: &str,
+    ) -> DbResult<Vec<T>> {
+        // etcd-client exposes the gRPC status but does not re-export tonic::Code.
+        const GRPC_UNAVAILABLE: i32 = 14;
+        let mut client = self.client.clone();
+        let end = prefix_end(prefix.as_bytes()).unwrap_or_else(|| Bytes::from_static(&[0]));
+        let mut cursor = first.as_bytes().to_vec();
+        let mut entries = Vec::new();
+        let mut revision = 0;
+        let mut limit = 256;
+        let mut restarted = false;
+        let mut transient_retries = 0;
+        loop {
+            // Pin the first page's revision so concurrent pruning cannot leave a hole.
+            let options = GetOptions::new().with_range(end.to_vec()).with_limit(limit)
+                .with_sort(SortTarget::Key, SortOrder::Ascend).with_revision(revision);
+            let page = match client.get(cursor.clone(), Some(options)).await {
+                Ok(page) => page,
+                Err(etcd_client::Error::GRpcStatus(status))
+                    if limit > 1 && status.message().contains("decoded message length too large") => {
+                    limit /= 2;
+                    continue;
+                }
+                Err(etcd_client::Error::GRpcStatus(status))
+                    if revision > 0 && !restarted && status.message().contains("required revision has been compacted") => {
+                    entries.clear();
+                    cursor = first.as_bytes().to_vec();
+                    revision = 0;
+                    restarted = true;
+                    continue;
+                }
+                // A balanced client may pick the failed member during takeover. Retry this
+                // read at the same revision and cursor without discarding earlier pages.
+                Err(etcd_client::Error::GRpcStatus(status))
+                    if status.code() as i32 == GRPC_UNAVAILABLE && transient_retries < 6 => {
+                    tokio::time::sleep(Duration::from_millis(10 << transient_retries)).await;
+                    transient_retries += 1;
+                    continue;
+                }
+                Err(e) => return Err(map_etcd_err(context, e)),
+            };
+            transient_retries = 0;
+            for kv in page.kvs() {
+                entries.push(dec_json(kv.value())?);
+            }
+            if !page.more() { return Ok(entries); }
+            if revision == 0 {
+                revision = page.header().ok_or_else(|| DbError::Storage(format!("etcd {context}: missing revision")))?.revision();
+            }
+            let last = page.kvs().last().ok_or_else(|| DbError::Storage(format!("etcd {context}: empty non-final page")))?;
+            cursor = last.key().to_vec();
+            cursor.push(0);
+        }
+    }
+    pub async fn connect(cfg: EtcdConfig, store: ObjectStoreClient) -> DbResult<Self> {
+        Ok(Self { client: connect_etcd(&cfg).await?, store, keys: EtcdKeys::new(&cfg),
+            cfg, voter_config: Default::default(), voters: Default::default(), proposal: Default::default(),
+            last_manifest_path: SyncMutex::new(None), archive_cursor: Default::default() })
+    }
     async fn read_epoch_and_head(&self) -> DbResult<((Epoch, i64), (Option<ManifestEntryRef>, i64))> {
         let resp = self.client.clone().txn(Txn::new().and_then([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(self.keys.meta_manifest_head(), None)])).await.map_err(|e| map_etcd_err("txn read epoch+head", e))?;
         let mut ops = resp.op_responses().into_iter();
@@ -156,6 +243,48 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
     let ep = match ops.next() { Some(TxnOpResponse::Get(g)) => g.kvs().first().and_then(|kv| kv.value_str().ok()?.parse().ok()).unwrap_or(0), _ => 0 };
     let kv = match ops.next() { Some(TxnOpResponse::Get(g)) => g.kvs().first().map(|kv| (kv.mod_revision(), kv.value().to_vec())), _ => None };
     (ep, kv) }
+#[async_trait]
+impl WalUploadBackend for EtcdMetadataBackend {
+    async fn upload(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<WalEntryRef, ConditionalPutError> {
+        let (digest, obj_path) = (crate::coord::blob_digest(&encoded_bytes), epoch_wal_path_unique(expected_epoch, seg_meta.wal_seq));
+        tracing::debug!(target: "simpledb_wal_timing", wal_seq = seg_meta.wal_seq, "wal_put_start");
+        let put_started = Instant::now();
+        let put = self.store.put(&obj_path, encoded_bytes).await;
+        tracing::debug!(target: "simpledb_wal_timing", wal_seq = seg_meta.wal_seq,
+            put_us = put_started.elapsed().as_micros() as u64, ok = put.is_ok(), "wal_object_put");
+        put.map_err(ConditionalPutError::Other)?;
+        let mut stamped = seg_meta.clone();
+        stamped.object_path = obj_path; stamped.content_digest = Some(digest);
+        Ok(stamped)
+    }
+
+    async fn publish(&self, stamped: &WalEntryRef, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
+        let (ref_json, log_key) = (enc_json(stamped).map_err(ConditionalPutError::Other)?.to_vec(), self.keys.meta_wal_log(stamped.wal_seq));
+        let txn = Txn::new().when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string()), Compare::create_revision(log_key.as_str(), CompareOp::Equal, 0)]).and_then([TxnOp::put(log_key.as_str(), ref_json.clone(), None), TxnOp::put(self.keys.meta_wal_head(), ref_json, None)]).or_else([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(log_key.as_str(), None)]);
+        let index_started = Instant::now();
+        let result = self.client.clone().txn(txn).await;
+        tracing::debug!(target: "simpledb_wal_timing", wal_seq = stamped.wal_seq,
+            index_us = index_started.elapsed().as_micros() as u64,
+            committed = result.as_ref().is_ok_and(|r| r.succeeded()), "wal_index_txn");
+        // A lost reply may already have committed this exact object. Keep it available for
+        // an idempotent retry, including when another epoch takes over before that retry.
+        let resp = result.map_err(|e| ConditionalPutError::Other(map_etcd_err("txn commit_wal", e)))?;
+        if resp.succeeded() { return Ok(()); }
+        let (epoch, existing) = parse_or_else_epoch_and_kv(&resp);
+        if let Some((_, value)) = existing {
+            let canonical: WalEntryRef = dec_json(&value).map_err(ConditionalPutError::Other)?;
+            if canonical.object_path != stamped.object_path {
+                let _ = self.store.delete(&stamped.object_path).await;
+            }
+            if epoch == expected_epoch && canonical.writer_epoch == stamped.writer_epoch
+                && canonical.wal_seq == stamped.wal_seq && canonical.max_ts == stamped.max_ts
+                && canonical.content_digest == stamped.content_digest {
+                return Ok(());
+            }
+        }
+        Err(ConditionalPutError::AlreadyExists)
+    }
+}
 #[async_trait] impl MetadataCommitBackend for EtcdMetadataBackend { fn uses_epoch_paths(&self) -> bool { true }
     async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> { self.load_latest_manifest_after(0).await }
     async fn open_and_fence_manifest(&self, lease_term: u64, ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> {
@@ -169,14 +298,24 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
             }
             let next_epoch = prev_epoch.max(prev_head.as_ref().map_or(0, |h| h.writer_epoch)) + 1;
             let mut compares = vec![Compare::mod_revision(self.keys.meta_epoch(), CompareOp::Equal, epoch_rev)];
+            // An opener without the voter configuration cannot prove that
+            // every previously confirmed slot has reached the shared index.
+            if self.voter_config.get().is_none() {
+                compares.push(Compare::create_revision(self.keys.active_voters(), CompareOp::Equal, 0));
+            }
             if let Some(lid) = ha_lease_id { compares.push(Compare::lease(self.keys.ha_leader_claim(), CompareOp::Equal, lid)); }
             let resp = cli.txn(Txn::new().when(compares).and_then([TxnOp::put(self.keys.meta_epoch(), next_epoch.to_string(), None)])).await.map_err(|e| map_etcd_err("txn fence_epoch", e))?;
             if resp.succeeded() { fenced_epoch = Some(next_epoch); break; }
+            if self.voter_config.get().is_none() && !cli.get(self.keys.active_voters(), None).await
+                .map_err(|e| map_etcd_err("check active voters", e))?.kvs().is_empty() {
+                return Err(DbError::Storage("active WAL voters required to recover or disable the direct log".into()));
+            }
             if let Some(lid) = ha_lease_id && cli.get(self.keys.ha_leader_claim(), None).await.map_err(|e| map_etcd_err("check ha lease", e))?.kvs().first().is_none_or(|kv| kv.lease() != lid) {
                 return Err(DbError::WriterFenced);
             }
         }
         let next_epoch = fenced_epoch.ok_or(DbError::WriterFenced)?;
+        self.recover_voters(next_epoch, ha_lease_id).await?;
         // Phase 2: With `meta/epoch == next_epoch` blocking all prior-epoch writes, read manifest + WAL refs and publish new manifest head.
         let ((cur_epoch, _), (prev_head, head_rev)) = self.read_epoch_and_head().await?;
         if cur_epoch != next_epoch { return Err(DbError::WriterFenced); }
@@ -219,6 +358,10 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
         let _ = self.store.delete(&obj_path).await;
         Err(DbError::WriterFenced) }
     async fn commit_manifest(&self, next: &Manifest, expected_epoch: Epoch, expected_rev: u64) -> Result<u64, ConditionalPutError> {
+        if let Some(g) = self.voters.get() && next.last_flushed_wal_seq > g.indexed() {
+            self.flush_voters().await.map_err(ConditionalPutError::Other)?;
+            if next.last_flushed_wal_seq > g.indexed() { return Err(ConditionalPutError::AlreadyExists); }
+        }
         let mut to_store = next.clone();
         if let Some((prev_id, prev_path)) = self.last_manifest_path.lock().clone() && prev_id.saturating_add(1) == to_store.manifest_id { to_store.prev_manifest_path = Some(prev_path); }
         let (obj_path, encoded) = (epoch_manifest_path_unique(expected_epoch, to_store.manifest_id), to_store.encode().map_err(ConditionalPutError::Other)?);
@@ -250,55 +393,94 @@ fn parse_or_else_epoch_and_kv(resp: &etcd_client::TxnResponse) -> (Epoch, Option
         if href.manifest_id <= after_id { return Ok(None); }
         Ok(Some(Manifest::decode(&self.store.get(&href.object_path).await?.ok_or_else(|| DbError::Storage(format!("manifest blob missing: {}", href.object_path)))?)?))
         } async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> {
-        self.client.clone().get(self.keys.meta_manifest_log_prefix(), Some(GetOptions::new().with_prefix().with_sort(SortTarget::Key, SortOrder::Ascend))).await.map_err(|e| map_etcd_err("list manifest/log", e))?.kvs().iter().map(|kv| dec_json(kv.value())).collect()
+        let prefix = self.keys.meta_manifest_log_prefix();
+        self.list_index(prefix.clone(), prefix, "list manifest/log").await
         }
-    async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
-        let (digest, obj_path) = (crate::coord::blob_digest(&encoded_bytes), epoch_wal_path_unique(expected_epoch, seg_meta.wal_seq));
-        self.store.put(&obj_path, encoded_bytes).await.map_err(ConditionalPutError::Other)?; let mut stamped = seg_meta.clone();
-        stamped.object_path = obj_path.clone(); stamped.content_digest = Some(digest);
-        let (ref_json, log_key) = (enc_json(&stamped).map_err(ConditionalPutError::Other)?.to_vec(), self.keys.meta_wal_log(seg_meta.wal_seq));
-        let txn = Txn::new().when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string()), Compare::create_revision(log_key.as_str(), CompareOp::Equal, 0)]).and_then([TxnOp::put(log_key.as_str(), ref_json.clone(), None), TxnOp::put(self.keys.meta_wal_head(), ref_json, None)]).or_else([TxnOp::get(self.keys.meta_epoch(), None), TxnOp::get(log_key.as_str(), None)]);
-        let resp = match self.client.clone().txn(txn).await {
-            Ok(r) => r,
-            Err(e) => {
-                if let Ok(probe) = self.client.clone().get(log_key.as_str(), None).await {
-                    let not_committed = match probe.kvs().first() {
-                        Some(kv) => dec_json::<WalEntryRef>(kv.value()).is_ok_and(|ex| ex.object_path != obj_path),
-                        None => self.client.clone().get(self.keys.meta_wal_head(), None).await.is_ok_and(|hr| {
-                            hr.kvs().first().is_none_or(|kv| dec_json::<WalEntryRef>(kv.value()).is_ok_and(|h| h.wal_seq < seg_meta.wal_seq))
-                        }),
-                    };
-                    if not_committed { let _ = self.store.delete(&obj_path).await; }
-                }
-                return Err(ConditionalPutError::Other(map_etcd_err("txn commit_wal", e)));
-            }
-        };
-        if resp.succeeded() { return Ok(()); } let (ep, kv) = parse_or_else_epoch_and_kv(&resp);
-        if ep == expected_epoch && let Some((_, val)) = kv && let Ok(ex) = serde_json::from_slice::<WalEntryRef>(&val) && ex.wal_seq == seg_meta.wal_seq && ex.writer_epoch == seg_meta.writer_epoch && ex.max_ts == seg_meta.max_ts && ex.content_digest == Some(digest) {
-            if ex.object_path != obj_path { let _ = self.store.delete(&obj_path).await; } return Ok(()); }
-        let _ = self.store.delete(&obj_path).await; Err(ConditionalPutError::AlreadyExists) }
+    fn replicated_backend(&self) -> Option<&dyn crate::coord::ReplicatedWal> { Some(self) }
+    async fn pitr_barrier(&self) -> DbResult<()> { self.wait_voter_index().await }
+    fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { Some(self) }
+    async fn commit_wal_segment(&self, entry: &WalEntryRef, bytes: Bytes, epoch: Epoch) -> Result<(), ConditionalPutError> {
+        self.flush_voters().await.map_err(ConditionalPutError::Other)?;
+        let uploaded = self.upload(entry, bytes, epoch).await?;
+        self.publish(&uploaded, epoch).await?;
+        if let Some(group) = self.voters.get() {
+            group.indexed_through(entry.wal_seq).map_err(ConditionalPutError::Other)?;
+        }
+        Ok(())
+    }
     async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
-        let end = prefix_end(self.keys.meta_wal_log_prefix().as_bytes()).map(|b| b.to_vec()).unwrap_or_else(|| vec![0]);
-        self.client.clone().get(self.keys.meta_wal_log(after_seq.saturating_add(1)), Some(GetOptions::new().with_range(end).with_sort(SortTarget::Key, SortOrder::Ascend))).await.map_err(|e| map_etcd_err("list wal/log", e))?.kvs().iter().map(|kv| dec_json(kv.value())).collect()
+        let Some(first) = after_seq.checked_add(1) else { return Ok(Vec::new()); };
+        self.list_index(self.keys.meta_wal_log(first), self.keys.meta_wal_log_prefix(), "list wal/log").await
         } async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> {
         self.client.clone().get(self.keys.meta_wal_log(seq), None).await.map_err(|e| map_etcd_err("get wal/log", e))?.kvs().first().map(|kv| dec_json(kv.value())).transpose()
         } async fn prune_wal_index_le(&self, max_wal_seq: u64, expected_epoch: Epoch) -> DbResult<()> {
-        let txn = Txn::new()
-            .when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string())])
-            .and_then([TxnOp::delete(self.keys.meta_wal_log(0), Some(DeleteOptions::new().with_range(self.keys.meta_wal_log(max_wal_seq.saturating_add(1)))))]);
-        let resp = self.client.clone().txn(txn).await.map_err(|e| map_etcd_err("txn prune wal/log", e))?;
-        if !resp.succeeded() { return Err(DbError::WriterFenced); }
-        Ok(()) } async fn prune_manifest_index_le(&self, max_manifest_id: u64, expected_epoch: Epoch) -> DbResult<()> { if max_manifest_id > 0 {
+        // A checkpoint can overtake an unhealthy archive writer. Never prune
+        // the index needed to locate an unarchived committed payload.
+        let pending = self.client.clone().get(self.keys.pending(0), Some(GetOptions::new()
+            .with_range(self.keys.pending(max_wal_seq.saturating_add(1))).with_limit(1).with_keys_only()))
+            .await.map_err(|e| map_etcd_err("check pending archive", e))?;
+        if !pending.kvs().is_empty() { return Err(DbError::Storage("WAL archive still pending".into())); }
+        // A single etcd range delete writes a tombstone for every key. Bound
+        // each Raft apply, including after long checkpoints and sparse epochs.
+        // The checkpoint already covers the prefix. On a partial failure the
+        // caller keeps all objects and a later run resumes from the first key.
+        const CHUNK: i64 = 1024;
+        let mut client = self.client.clone();
+        let mut start = self.keys.meta_wal_log(0).into_bytes();
+        let stop = self.keys.meta_wal_log(max_wal_seq.saturating_add(1)).into_bytes();
+        let mut deleted = 0;
+        let started = Instant::now();
+        loop {
+            let page = client.get(start.clone(), Some(GetOptions::new()
+                .with_range(stop.clone()).with_limit(CHUNK + 1).with_keys_only()))
+                .await.map_err(|e| map_etcd_err("scan wal/log before pruning", e))?;
+            let end = page.kvs().get(CHUNK as usize).map_or_else(|| stop.clone(), |kv| kv.key().to_vec());
+            let txn = Txn::new()
+                .when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string())])
+                .and_then([TxnOp::delete(start, Some(DeleteOptions::new().with_range(end.clone())))]);
+            let resp = client.txn(txn).await.map_err(|e| map_etcd_err("txn prune wal/log", e))?;
+            if !resp.succeeded() { return Err(DbError::WriterFenced); }
+            if let Some(TxnOpResponse::Delete(result)) = resp.op_responses().first() {
+                deleted += result.deleted();
+            }
+            if end == stop { break; }
+            start = end;
+        }
+        tracing::debug!(target: "simpledb_wal_timing", elapsed_ms = started.elapsed().as_millis() as u64,
+            deleted, max_wal_seq, "gc_wal_index");
+        Ok(())
+    }
+    async fn prune_manifest_index_le(&self, max_manifest_id: u64, expected_epoch: Epoch) -> DbResult<()> { if max_manifest_id > 0 {
             let txn = Txn::new()
                 .when([Compare::value(self.keys.meta_epoch(), CompareOp::Equal, expected_epoch.to_string())])
                 .and_then([TxnOp::delete(self.keys.meta_manifest_log(0), Some(DeleteOptions::new().with_range(self.keys.meta_manifest_log(max_manifest_id.saturating_add(1)))))]);
             let resp = self.client.clone().txn(txn).await.map_err(|e| map_etcd_err("txn prune manifest/log", e))?;
             if !resp.succeeded() { return Err(DbError::WriterFenced); }
-            } Ok(()) } async fn watch_metadata_notify(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<()>>> {
+            } Ok(()) }
+    async fn metadata_heads(&self) -> DbResult<Option<(u64, u64)>> {
+        let txn = Txn::new().and_then([
+            TxnOp::get(self.keys.meta_manifest_head(), None),
+            TxnOp::get(self.keys.meta_wal_head(), None),
+        ]);
+        let resp = self.client.clone().txn(txn).await.map_err(|e| map_etcd_err("read metadata heads", e))?;
+        let ops = resp.op_responses();
+        let [TxnOpResponse::Get(manifest), TxnOpResponse::Get(wal)] = ops.as_slice() else {
+            return Err(DbError::Storage("incomplete metadata head response".into()));
+        };
+        let mid = manifest.kvs().first().map(|kv| dec_json::<ManifestEntryRef>(kv.value())).transpose()?.map_or(0, |m| m.manifest_id);
+        let seq = wal.kvs().first().map(|kv| dec_json::<WalEntryRef>(kv.value())).transpose()?.map_or(0, |w| w.wal_seq);
+        Ok(Some((mid, seq)))
+    }
+    async fn watch_metadata_notify(&self, shutdown_rx: watch::Receiver<bool>) -> DbResult<Option<mpsc::Receiver<()>>> {
         let prefix = self.keys.meta_prefix();
         let init = self.client.clone().get(prefix.as_str(), Some(GetOptions::new().with_prefix().with_keys_only().with_limit(1))).await.map_err(|e| map_etcd_err("init watch meta/", e))?;
-        let (tx, rx) = mpsc::channel(16);
-        spawn_etcd_watcher(self.client.clone(), prefix, true, init.header().map_or(0, |h| h.revision()), shutdown_rx, WatchMode::MetaNotify(tx));
+        // Watch the two heads at the same revision. Watching the entire prefix
+        // also sends every archived or pruned index entry to each follower.
+        let (tx, rx) = mpsc::channel(1);
+        let revision = init.header().map_or(0, |h| h.revision());
+        for key in [self.keys.meta_wal_head(), self.keys.meta_manifest_head()] {
+            spawn_etcd_watcher(self.client.clone(), key, revision, shutdown_rx.clone(), WatchMode::MetaNotify(tx.clone()));
+        }
         Ok(Some(rx)) } }
 pub async fn bootstrap_etcd_from_object_store_impl(store_cfg: &ObjectStoreConfig, etcd_cfg: &EtcdConfig, force: bool) -> DbResult<CoordBootstrapReport> {
     let (store, mut cli, keys) = (ObjectStoreClient::new(store_cfg)?, connect_etcd(etcd_cfg).await?, EtcdKeys::new(etcd_cfg)); if !force {
@@ -315,7 +497,7 @@ pub async fn bootstrap_etcd_from_object_store_impl(store_cfg: &ObjectStoreConfig
     let m_loaded: Vec<(u64, String, Manifest)> = stream::iter(manifest_paths).map(|(id, path)| { let s = store.clone(); async move { s.get(&path).await?.map(|r| Manifest::decode(&r).map(|m| (id, path, m))).transpose() } }).buffered(32).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
     let Some((latest_mid, latest_mpath, latest_m)) = m_loaded.last().cloned() else { return Err(DbError::Storage("source object store has no manifest to bootstrap".into())); };
     let w_loaded: Vec<WalEntryRef> = stream::iter(wal_paths).map(|(seq, path)| { let s = store.clone(); async move {
-            s.get(&path).await?.map(|r| { let digest = crate::coord::blob_digest(&r);
+            s.get_wal(&path).await?.map(|r| { let digest = crate::coord::blob_digest(&r);
             WalSegment::decode(&r).map(|seg| WalEntryRef { wal_seq: seq, writer_epoch: seg.writer_epoch, max_ts: seg.max_ts, commit_unix_ms: seg.commit_unix_ms, object_path: path, is_fence_marker: seg.is_fence_marker, content_digest: Some(digest) })
             }).transpose() }
         }).buffered(32).collect::<Vec<_>>().await.into_iter().collect::<DbResult<Vec<_>>>()?.into_iter().flatten().collect();
