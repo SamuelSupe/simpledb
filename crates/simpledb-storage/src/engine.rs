@@ -1116,29 +1116,40 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             }
         // A light trickle can otherwise issue a sync per arrival. On the local
         // path, stop the timed collection once several writers can share the sync.
-        let collection_target = if local_sync_batching { 8 } else if cfg.replicated_wal && cfg.adaptive_group_commit { 32 } else { 256 };
+        let voter_batching = cfg.replicated_wal && cfg.adaptive_group_commit && cfg.wal_voters.is_some();
+        // With two groups in flight, the next durable advance is a better
+        // boundary than the previous batch size. A small batch must not
+        // force the next burst to split into equally small proposals.
+        let collection_target = if local_sync_batching { 8 }
+            else if cfg.replicated_wal && cfg.adaptive_group_commit && !voter_batching { 32 }
+            else { 256 };
         if batch.len() < collection_target && !batch.iter().all(|r| r.durability == Durability::Async) && deferred.is_empty() && pending_drains.is_empty() && pending_drops.is_empty() && pending_streams.is_empty() && pending_advances.is_empty() && batch.len() < 256 && batch_bytes < cfg.group_commit_max_bytes {
             let now = tokio::time::Instant::now();
             // Charge the collection window against the previous dispatch. Idle writers go
             // immediately; concurrent writers can share one sync even across an arrival gap.
             let mut drain_after_wait = false;
-            let (deadline, linger) = if cfg.adaptive_group_commit {
+            let mut voter_wait = None;
+            let (mut deadline, linger) = if cfg.adaptive_group_commit {
                 let interval = flush_window.min(Duration::from_millis(5));
                 let mut deadline = last_sync_dispatch.map_or(now, |last| last + interval);
                 let outstanding = wal_seq.saturating_sub(inner.durable_wal_seq.load(Ordering::Acquire));
-                if cfg.replicated_wal && cfg.wal_voters.is_some() {
-                    // Keep two groups flowing to independent disks. A voter can
-                    // combine consecutive arrivals into one sync. Bound the lead
-                    // of ordering over confirmations even when a disk stalls.
+                if voter_batching {
                     drain_after_wait = true;
+                    deadline = now;
                     if outstanding >= 2 {
-                        let started = Instant::now();
-                        let _ = tokio::time::timeout(Duration::from_millis(20),
-                            inner.wait_atomic_ge(&inner.durable_wal_seq, wal_seq - 1)).await;
-                        previous_wait_us = started.elapsed().as_micros() as u64;
+                        // Leave at most one earlier group outstanding on a
+                        // normal dispatch. A full group or a control record
+                        // can still interrupt the wait during a stalled sync.
+                        voter_wait = Some(wal_seq - 1);
+                        deadline = now + (interval * 10).min(Duration::from_millis(20));
+                    } else if batch.len() < 8 && last_sync_count < 8 {
+                        // Space out small groups in a trickle. Charge time
+                        // since the last dispatch so an idle write never waits.
+                        if let Some(last) = last_sync_dispatch {
+                            deadline = last + interval.min(Duration::from_millis(2));
+                        }
                     }
                     ready_after_wait = batch.len() + rx.len();
-                    deadline = tokio::time::Instant::now();
                 } else if cfg.replicated_wal {
                     drain_after_wait = true;
                     if outstanding > 0 {
@@ -1197,7 +1208,17 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             };
             while batch.len() < collection_target && batch_bytes < cfg.group_commit_max_bytes { let now = tokio::time::Instant::now();
             // Remote persistence can consume the entire collection budget while arrivals queue.
-            let item = if now < deadline {
+            let item = if let Some(target) = voter_wait && now < deadline {
+                tokio::select! {
+                    biased;
+                    _ = inner.wait_atomic_ge(&inner.durable_wal_seq, target) => {
+                        deadline = tokio::time::Instant::now();
+                        rx.try_recv().ok()
+                    }
+                    item = rx.recv() => item,
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            } else if now < deadline {
                 tokio::time::timeout((deadline - now).min(linger), rx.recv()).await.ok().flatten()
             } else if drain_after_wait {
                 rx.try_recv().ok()
@@ -1217,7 +1238,12 @@ async fn run_group_commit_loop(inner: Arc<PrimaryInner>, mut wal_seq: u64, mut l
             Some(CommitItem::StreamReq(s)) => { pending_streams.push(s); break; }
             Some(CommitItem::AdvanceLsn { min_lsn, resp_tx }) => { pending_advances.push((min_lsn, resp_tx)); break; }
             Some(CommitItem::Drain(d)) => { pending_drains.push(d); break; }
-            Some(CommitItem::DropTenant { tid, resp_tx }) => { pending_drops.push((tid, resp_tx)); break; } _ => break, } } }
+            Some(CommitItem::DropTenant { tid, resp_tx }) => { pending_drops.push((tid, resp_tx)); break; } _ => break, } }
+            if voter_wait.is_some() {
+                previous_wait_us = now.elapsed().as_micros() as u64;
+                ready_after_wait = batch.len() + rx.len();
+            }
+        }
         if inner.check_unfenced().is_err() {
             for r in batch { if let Some(cb) = r.on_ordered { cb(); } let _ = r.resp_tx.send(Err(DbError::WriterFenced)); } continue; }
         let collection_us = collection_started.elapsed().as_micros() as u64;

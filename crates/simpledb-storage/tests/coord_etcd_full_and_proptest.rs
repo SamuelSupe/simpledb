@@ -1178,5 +1178,30 @@ async fn live_replicated_wal_survives_archive_switch_and_default_reopen() {
     assert!(backend.get_wal_ref(next).await.unwrap().is_some());
     backend.prune_wal_index_le(seq - 1, epoch).await.unwrap();
     assert_eq!(backend.list_wal_refs_after(0).await.unwrap(), vec![reference]);
+
+    // A direct voter index transaction can straddle two archive pages.
+    // Reproduce a shared revision for the last two slots and the head.
+    for n in seq + 1..=seq + 61 {
+        let (entry, bytes) = segment(n, epoch);
+        backend.replicate(&entry, bytes, epoch).await.unwrap();
+    }
+    let mut ops = Vec::new();
+    for n in [seq + 60, seq + 61] {
+        for path in ["meta/wal/log", "replicated/pending"] {
+            let k = format!("{cell}/{path}/{n:020}");
+            let raw = client.get(k.clone(), None).await.unwrap().kvs()[0].value().to_vec();
+            ops.push(TxnOp::put(k, raw, None));
+        }
+    }
+    let head = format!("{cell}/meta/wal/head");
+    let raw = client.get(head.clone(), None).await.unwrap().kvs()[0].value().to_vec();
+    ops.push(TxnOp::put(head.clone(), raw, None));
+    client.txn(Txn::new().and_then(ops)).await.unwrap();
+    assert_eq!(backend.archive(epoch).await.unwrap().archived, 61);
+    let published = client.get(head, None).await.unwrap();
+    let tail: WalEntryRef = serde_json::from_slice(published.kvs()[0].value()).unwrap();
+    assert_eq!(tail.wal_seq, seq + 61);
+    assert!(tail.object_path.contains(".wpack#"));
+    assert_eq!(backend.get_wal_ref(seq + 61).await.unwrap().unwrap(), tail);
     client.delete(namespace, Some(DeleteOptions::new().with_prefix())).await.unwrap();
 }

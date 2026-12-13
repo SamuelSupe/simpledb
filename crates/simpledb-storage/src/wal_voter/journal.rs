@@ -22,7 +22,7 @@ struct State {
 }
 
 impl State {
-    fn apply(&mut self, request: &Request) -> Reply {
+    fn apply(&mut self, request: &Request, txns: &mut u64) -> Reply {
         match request {
             Request::Prepare {
                 scope,
@@ -91,6 +91,7 @@ impl State {
                 {
                     return Reply::Rejected;
                 }
+                let mut count = 0;
                 for (i, bytes) in entries.iter().enumerate() {
                     let seq = *first + i as u64;
                     if bytes.len() > MAX_ENTRY_BYTES
@@ -104,7 +105,9 @@ impl State {
                     if seg.writer_epoch != *epoch || seg.wal_seq != seq || seg.is_fence_marker {
                         return Reply::Rejected;
                     }
+                    count += seg.records.len() as u64;
                 }
+                *txns += count;
                 if !same {
                     self.accepted = *epoch;
                     self.tail.clear();
@@ -127,7 +130,17 @@ impl State {
     }
 }
 
+#[derive(Default)]
+struct SyncStats {
+    syncs: u64,
+    frames: u64,
+    entries: u64,
+    txns: u64,
+    rotations: u64,
+}
+
 pub(super) struct Journal {
+    stats: SyncStats,
     _lock: File,
     dir: PathBuf,
     data: File,
@@ -136,8 +149,16 @@ pub(super) struct Journal {
 }
 
 fn record(value: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0; 12];
-    bincode::serialize_into(&mut buf, value).map_err(invalid)?;
+    let mut buf = Vec::new();
+    append_record(&mut buf, value)?;
+    Ok(buf)
+}
+
+fn append_record(buf: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
+    let start = buf.len();
+    buf.resize(start + 12, 0);
+    bincode::serialize_into(&mut *buf, value).map_err(invalid)?;
+    let buf = &mut buf[start..];
     let n = buf.len() - 12;
     if n == 0 || n > MAX_FRAME {
         return Err(invalid("WAL voter record too large"));
@@ -147,7 +168,7 @@ fn record(value: &impl Serialize) -> io::Result<Vec<u8>> {
     buf[..4].copy_from_slice(&len);
     buf[4..8].copy_from_slice(&crc32fast::hash(&len).to_le_bytes());
     buf[8..12].copy_from_slice(&body_crc.to_le_bytes());
-    Ok(buf)
+    Ok(())
 }
 
 fn read_record(reader: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -208,7 +229,7 @@ impl Journal {
                 Err(e) => return Err(e),
             };
             let cmd: Request = bincode::deserialize(&raw).map_err(invalid)?;
-            if matches!(state.apply(&cmd), Reply::Rejected | Reply::Gap) {
+            if matches!(state.apply(&cmd, &mut 0), Reply::Rejected | Reply::Gap) {
                 return Err(invalid("inconsistent WAL voter history"));
             }
             end += 12 + raw.len() as u64;
@@ -222,6 +243,7 @@ impl Journal {
         data.sync_all()?;
         data.seek(SeekFrom::Start(end))?;
         Ok(Self {
+            stats: SyncStats::default(),
             _lock: lock,
             dir: dir.to_owned(),
             data,
@@ -246,20 +268,68 @@ impl Journal {
         Ok(file)
     }
 
-    pub(super) fn execute(&mut self, request: Request) -> io::Result<Reply> {
-        let reply = self.state.apply(&request);
-        if !matches!(reply, Reply::Gap | Reply::Rejected) {
-            if self.length >= ROTATE_BYTES {
-                self.data = Self::checkpoint(&self.dir, &self.state)?;
-                self.length = self.data.metadata()?.len();
-            } else {
-                let frame = record(&request)?;
-                self.data.write_all(&frame)?;
-                self.data.sync_data()?;
-                self.length += frame.len() as u64;
+    // The writer is exclusive. On an I/O error its owner must drop the
+    // journal and all outstanding replies, including any valid prefix.
+    pub(super) fn execute_batch<'a>(
+        &mut self,
+        requests: impl IntoIterator<Item = &'a Request>,
+    ) -> io::Result<Reply> {
+        let rotate = self.length >= ROTATE_BYTES;
+        let mut data = Vec::new();
+        let mut reply = Reply::Rejected;
+        let mut frames = 0;
+        let mut entries = 0;
+        let mut txns = 0;
+        for request in requests {
+            reply = self.state.apply(request, &mut txns);
+            if matches!(reply, Reply::Gap | Reply::Rejected) {
+                // An earlier valid frame can be replayed after reconnect.
+                // Never acknowledge the suffix beyond the failed frame.
+                break;
+            }
+            if !rotate {
+                append_record(&mut data, request)?;
+            }
+            if let Request::Append { entries: batch, .. } = request {
+                frames += 1;
+                entries += batch.len() as u64;
+            }
+        }
+        if frames == 0 && !matches!(reply, Reply::Promised { .. }) {
+            return Ok(reply);
+        }
+        if rotate {
+            self.data = Self::checkpoint(&self.dir, &self.state)?;
+            self.length = self.data.metadata()?.len();
+        } else {
+            self.data.write_all(&data)?;
+            self.data.sync_data()?;
+            self.length += data.len() as u64;
+        }
+        if frames != 0 {
+            let s = &mut self.stats;
+            s.syncs += 1;
+            s.rotations += u64::from(rotate);
+            s.frames += frames;
+            s.entries += entries;
+            s.txns += txns;
+            if s.syncs.is_multiple_of(256) {
+                tracing::info!(
+                    syncs = s.syncs,
+                    rotations = s.rotations,
+                    frames = s.frames,
+                    entries = s.entries,
+                    txns = s.txns,
+                    "wal_voter_sync"
+                );
             }
         }
         Ok(reply)
+    }
+
+    #[cfg(test)]
+    fn execute(&mut self, request: Request) -> io::Result<Reply> {
+        self.execute_batch([&request])
     }
 }
 
@@ -393,6 +463,63 @@ mod tests {
             Reply::Rejected
         );
         assert_eq!(promise(&mut j, 4, 3, 0), vec![(1, a), (2, b)]);
+    }
+
+    #[test]
+    fn group_sync_retains_individual_records_and_stops_at_the_first_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::open(dir.path()).unwrap();
+        promise(&mut j, 3, 0, 0);
+        let volume = j.state.volume;
+        let frame = |s| Request::Append {
+            epoch: 3,
+            volume,
+            indexed: 0,
+            first: s,
+            entries: vec![wal(3, s, s)],
+        };
+        let pos = j.length;
+        assert_eq!(
+            j.execute_batch(&[frame(1), frame(2)]).unwrap(),
+            Reply::Synced(2)
+        );
+        assert_eq!(j.stats.syncs, 1);
+        let mut bytes = record(&frame(1)).unwrap();
+        bytes.extend(record(&frame(2)).unwrap());
+        assert_eq!(
+            std::fs::read(dir.path().join("journal")).unwrap()[pos as usize..],
+            bytes
+        );
+        assert_eq!(
+            j.execute_batch(&[frame(3), frame(5), frame(4)]).unwrap(),
+            Reply::Gap
+        );
+        drop(j);
+        let mut j = Journal::open(dir.path()).unwrap();
+        assert_eq!(
+            promise(&mut j, 4, 3, 0),
+            vec![(1, wal(3, 1, 1)), (2, wal(3, 2, 2)), (3, wal(3, 3, 3))]
+        );
+    }
+
+    #[test]
+    fn failed_group_write_cannot_produce_a_durable_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = Journal::open(dir.path()).unwrap();
+        promise(&mut j, 3, 0, 0);
+        let volume = j.state.volume;
+        let frames = [1, 2].map(|s| Request::Append {
+            epoch: 3,
+            volume,
+            indexed: 0,
+            first: s,
+            entries: vec![wal(3, s, s)],
+        });
+        j.data = File::open(dir.path().join("journal")).unwrap();
+        assert!(j.execute_batch(&frames).is_err());
+        drop(j);
+        let mut j = Journal::open(dir.path()).unwrap();
+        assert!(promise(&mut j, 4, 3, 0).is_empty());
     }
 
     #[test]

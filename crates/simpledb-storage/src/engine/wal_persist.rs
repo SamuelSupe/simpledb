@@ -321,13 +321,13 @@ pub(super) async fn run_archiver(weak: std::sync::Weak<PrimaryInner>) {
     }
 }
 
-/// The voter journal is already the durable source of truth. Indexing a
-/// group here keeps the per-commit KV round trip off the acknowledgement
-/// path, even while an older S3 pack is being uploaded.
+/// Combine a bounded voter prefix with its PITR barrier. Idle databases
+/// still advance the barrier so readers can distinguish idle from fenced.
 pub(super) async fn run_indexer(weak: std::sync::Weak<PrimaryInner>) {
     let mut next_barrier = Instant::now();
+    let mut published = 0;
     loop {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         let Some(inner) = weak.upgrade() else {
             break;
         };
@@ -337,16 +337,29 @@ pub(super) async fn run_indexer(weak: std::sync::Weak<PrimaryInner>) {
         let Some(backend) = inner.meta_backend.replicated_backend() else {
             break;
         };
-        let barrier = Instant::now() >= next_barrier;
-        match backend.publish_prefix(inner.writer_epoch, barrier).await {
-            Ok(()) if barrier => next_barrier = Instant::now() + Duration::from_millis(250),
-            Ok(()) => {}
+        let durable = inner.durable_wal_seq.load(Ordering::Acquire);
+        // Small packs compete with journal syncs on shared volumes. Reuse
+        // the idle PITR deadline and leave over half the journal available
+        // to absorb arrivals while a busy prefix is being uploaded.
+        if Instant::now() < next_barrier
+            && durable.saturating_sub(published) < (2 * crate::wal_archive::PAGE) as u64
+        {
+            continue;
+        }
+        match backend.publish_prefix(inner.writer_epoch, true).await {
+            Ok(()) => {
+                published = durable;
+                next_barrier = Instant::now() + Duration::from_millis(250);
+            }
             Err(DbError::WriterFenced) => {
                 inner.fenced.store(true, Ordering::Release);
                 inner.durable_notify.notify_waiters();
                 break;
             }
-            Err(e) => tracing::warn!(error=%e, "WAL index publication deferred"),
+            Err(e) => {
+                tracing::warn!(error=%e, "WAL index publication deferred");
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
         }
     }
 }

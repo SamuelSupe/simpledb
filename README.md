@@ -232,6 +232,8 @@ SimpleDB supports unified JSON configuration files (`--config simpledb.json`) co
 
 In etcd full mode, synchronous commits wait for the shared WAL object and the ordered index update by default. The [optional three-voter WAL prototype](docs/USER_GUIDE_EN.md#three-voter-wal-prototype) can use the etcd Raft log or [three dedicated WAL voters](docs/USER_GUIDE_EN.md#dedicated-wal-voters). Both modes confirm small batches after majority persistence and archive them asynchronously. Losing all log volumes can lose recent acknowledged writes that have yet to reach object storage.
 
+On the dedicated WAL port, upgraded peers negotiate bounded pipelining over mutual TLS. Voters can sync contiguous frames together before returning a cumulative acknowledgement. Older peers continue to exchange one request at a time. The primary can collect new writes while waiting for durability. After quorum confirmation, the background publisher can upload an archive pack and index its references directly in etcd. Slow or failed uploads fall back to the pending WAL path. The client HTTP APIs and journal format are unchanged.
+
 ### 4. Kubernetes Deployment (`s3-only` & `s3-etcd`)
 
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize overlays under [`deploy/k8s/`](deploy/k8s/README.md):

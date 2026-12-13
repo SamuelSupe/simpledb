@@ -4,6 +4,10 @@ use crate::wal_archive::{Archive, MAX_ENTRY_BYTES, PACK_ENTRIES, PAGE, PENDING_S
 
 pub(super) const MAX_PENDING: u64 = 2048;
 
+pub(super) fn pending_path(epoch: Epoch, seq: u64) -> String {
+    format!("wal/e{epoch:010}_s{seq:020}{PENDING_SUFFIX}")
+}
+
 impl EtcdKeys {
     pub(super) fn pending(&self, seq: u64) -> String {
         // Keep payloads out of the metadata watch stream.
@@ -124,23 +128,22 @@ impl EtcdMetadataBackend {
             ));
         }
         let first = refs[0].wal_seq;
-        let last = refs.last().unwrap().wal_seq;
-        // Move the head reference with the last segment only if no newer batch
-        // committed while the archive object was being written.
+        let end = refs.last().unwrap();
+        let last = end.wal_seq;
+        // One voter index transaction can cross an archive page boundary.
+        // All those slots share the head's revision, but only the actual
+        // tail may replace its pending reference with the packed reference.
         let head = self.keys.meta_wal_head();
-        let last_revision = revisions[refs.len() - 1];
+        let mut pending = end.clone();
+        pending.object_path = pending_path(end.writer_epoch, last);
         changes.push(TxnOp::txn(
             Txn::new()
-                .when([Compare::mod_revision(
+                .when([Compare::value(
                     head.as_str(),
                     CompareOp::Equal,
-                    last_revision,
+                    enc_json(&pending)?.to_vec(),
                 )])
-                .and_then([TxnOp::put(
-                    head,
-                    enc_json(refs.last().unwrap())?.to_vec(),
-                    None,
-                )]),
+                .and_then([TxnOp::put(head, enc_json(end)?.to_vec(), None)]),
         ));
         changes.push(TxnOp::delete(
             self.keys.pending(first),
@@ -300,7 +303,7 @@ impl ReplicatedWal for EtcdMetadataBackend {
         }
         let mut reference = entry.clone();
         reference.content_digest = Some(crate::coord::blob_digest(&bytes));
-        reference.object_path = format!("wal/e{epoch:010}_s{:020}{PENDING_SUFFIX}", entry.wal_seq);
+        reference.object_path = pending_path(epoch, entry.wal_seq);
         let json = enc_json(&reference)
             .map_err(ConditionalPutError::Other)?
             .to_vec();
@@ -407,12 +410,16 @@ impl ReplicatedWal for EtcdMetadataBackend {
         let mut client = self.client.clone();
         let start = Instant::now();
         let mut cursor = self.archive_cursor.load(Ordering::Acquire);
+        // A direct pack or control record can leave holes in the pending
+        // keyspace. Sample the indexed bound before the linearizable scan.
+        let indexed = self.voters.get().map(|g| g.indexed());
         let mut archive = Archive::default();
         let mut revisions = Vec::with_capacity(PAGE);
         let mut revision = 0;
         let mut pending = 0;
         // Bound every read and CAS independently of object size. Pinning the
         // first revision also prevents following a moving tail indefinitely.
+        let mut scanned_all = false;
         'pack: loop {
             let options = GetOptions::new()
                 .with_range(self.keys.pending(u64::MAX))
@@ -424,6 +431,10 @@ impl ReplicatedWal for EtcdMetadataBackend {
                 .map_err(|e| map_etcd_err("scan replicated WAL", e))?;
             if revision == 0 {
                 if page.kvs().is_empty() {
+                    if let Some(high) = indexed {
+                        self.archive_cursor
+                            .fetch_max(high.saturating_add(1), Ordering::Release);
+                    }
                     return Ok(ArchiveProgress::default());
                 }
                 revision = page
@@ -446,7 +457,11 @@ impl ReplicatedWal for EtcdMetadataBackend {
                 cursor = seg.wal_seq.saturating_add(1);
                 revisions.push(kv.mod_revision());
             }
-            if !page.more() || revisions.len() >= PACK_ENTRIES {
+            if !page.more() {
+                scanned_all = true;
+                break;
+            }
+            if revisions.len() >= PACK_ENTRIES {
                 break;
             }
         }
@@ -458,6 +473,14 @@ impl ReplicatedWal for EtcdMetadataBackend {
         for (page, revs) in refs.chunks(PAGE).zip(revisions.chunks(PAGE)) {
             self.publish_archive_page(&mut client, epoch, page, revs)
                 .await?;
+        }
+        // A slow pending pack can be followed by many directly indexed packs.
+        // Once every pending key at this revision is archived, skip those
+        // holes without waiting for another poll. Later arrivals are beyond
+        // the indexed bound sampled before this scan.
+        if scanned_all && let Some(high) = indexed {
+            self.archive_cursor
+                .fetch_max(high.saturating_add(1), Ordering::Release);
         }
         let remaining = pending.saturating_sub(refs.len());
         tracing::debug!(target: "simpledb_wal_timing", first = refs[0].wal_seq,
