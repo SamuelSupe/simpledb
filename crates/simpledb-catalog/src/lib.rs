@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod schema;
+pub mod table_locks;
 pub mod tenant;
 pub use catalog::CatalogManager;
 pub use schema::{

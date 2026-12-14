@@ -1529,6 +1529,35 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
     let _g = EvalDepthGuard::enter()?;
     match expr {
         Expr::Value(vw) => eval_value(&vw.value),
+        Expr::Prefixed { prefix, value } => {
+            let Expr::Value(v) = value.as_ref() else {
+                return Err(DbError::Unsupported(
+                    "expected a character set literal".into(),
+                ));
+            };
+            let charset = prefix.value.to_ascii_lowercase();
+            let bytes = match eval_value(&v.value)? {
+                Datum::Bytes(b) => b,
+                Datum::String(s) => s.into(),
+                _ => return Err(DbError::TypeError("expected a string literal".into())),
+            };
+            match charset.as_str() {
+                "_binary" => Ok(Datum::Bytes(bytes)),
+                "_utf8" | "_utf8mb3" | "_utf8mb4" | "_ascii" => {
+                    let s = std::str::from_utf8(&bytes).map_err(|e| {
+                        DbError::TypeError(format!("invalid {charset} literal: {e}"))
+                    })?;
+                    if (charset == "_ascii" && !s.is_ascii())
+                        || (matches!(charset.as_str(), "_utf8" | "_utf8mb3")
+                            && s.chars().any(|c| c > '\u{ffff}'))
+                    {
+                        return Err(DbError::TypeError(format!("invalid {charset} literal")));
+                    }
+                    Ok(Datum::String(s.into()))
+                }
+                _ => Err(DbError::Unsupported(format!("character set {charset}"))),
+            }
+        }
         Expr::Identifier(id) => Ok(row
             .get(scope.resolve(None, &id.value)?)
             .cloned()
@@ -2471,6 +2500,10 @@ fn eval_function(
         )
     };
     match name.as_str() {
+        "VERSION" if matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty()) => {
+            Ok(Datum::String(crate::info_schema::MYSQL_VERSION.into()))
+        }
+        "VERSION" => Err(DbError::SemanticError("VERSION takes no arguments".into())),
         "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(name == "GET_LOCK", &args),
         "JSON_SEARCH" => mysql::json_search(&args),
         "JSON_QUOTE" => match args.as_slice() {

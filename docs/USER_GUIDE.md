@@ -400,6 +400,44 @@ RELEASE SAVEPOINT sp1;
 
 跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头。`GET_LOCK('publish',0)` 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 `RELEASE_LOCK('publish')`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
 
+#### MySQL 备份恢复、清表和监控
+
+从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 `simpledb-cli` 一起升级到 v1.9.1 或更高版本。
+
+`SELECT VERSION()` 与 `SHOW VARIABLES LIKE 'version'` 返回相同的版本字符串，包含 SimpleDB 产品名和构建版本。
+
+`TRUNCATE [TABLE] logs` 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。
+
+已有 SQL 备份可用新版 CLI 原样导入空的目标库。示例文件 `backup.sql` 包含以下内容。
+
+```sql
+CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
+LOCK TABLES `logs` WRITE;
+INSERT INTO logs VALUES (1, _utf8mb4 X'E4B8AD', _utf8mb4 0x7B7D, X'00FF'),
+                        (2, _utf8mb4 X'', NULL, NULL);
+UNLOCK TABLES;
+```
+
+```sh
+simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --input backup.sql
+```
+
+- `_utf8mb4` 以严格 UTF-8 解码，非法字节报错。还支持 `_utf8`、`_utf8mb3`、`_ascii`。`_binary` 和无前缀十六进制值保留原始字节。空串和 SQL NULL 分开处理。
+- CLI 会在锁语句前提交当前批次，以同一 SQL 会话执行锁语句与后续批次，结束或出错时关闭会话。错误会中止导入，已提交的批次仍保留。建议在独立目标库恢复并核验后再切换业务。
+- 自行通过 HTTP 恢复时，同一会话用独立的 `/v1/query` 请求执行 `LOCK TABLES` 和 `UNLOCK TABLES`，两者均放在交互事务和 `/v1/tx/batch` 之外。每次请求都带 `X-DB-Session-ID`，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。
+- 锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前主节点，新主节点和副本不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一主节点。
+
+`SHOW TABLE STATUS [LIKE 'logs']` 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 `max_scan_rows` 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。
+
+| 字段 | 计算口径 |
+|---|---|
+| `Rows` | 可见数据行数 |
+| `Data_length` | 行及外置 BLOB 的键和值字节数，含主键 |
+| `Index_length` | 二级索引和倒排索引的键和值字节数 |
+| `Avg_row_length` | 数据大小除以行数，向下取整，空表为 0 |
+
+总大小为 `Data_length + Index_length`，指标为 NULL 时总大小也应记为未知。
+
 ### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法（v1.3）
 
 ```sql

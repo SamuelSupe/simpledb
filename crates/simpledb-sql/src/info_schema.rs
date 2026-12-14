@@ -5,6 +5,8 @@ use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult,
 use simpledb_txn::Transaction;
 use sqlparser::ast::ShowStatementFilter;
 
+pub(crate) const MYSQL_VERSION: &str = concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION"));
+
 trait IntoD {
     fn d(self) -> Datum;
 }
@@ -584,14 +586,20 @@ pub async fn execute_show_table_status(
         .await?
     {
         if ctx.tenant.can_see_table(&db, &t.name) && match_show_like(&t.name, like) {
-            let n = live_stats(ctx, &t).await.map_or(0, |s| s.row_count as i64);
+            ctx.catalog
+                .table_locks
+                .check(ctx.tenant.tenant_id, &db, &t.name, false)?;
+            let usage = crate::table_data::usage(ctx, tx, t.table_id).await?;
+            let usage = usage.as_ref();
             let coll = t.default_collation.sql_name();
             rows.push(drow![
                 t.name,
                 "SimpleDB-LSM",
-                n,
-                n.saturating_mul(128),
-                coll
+                usage.map(|u| u.rows),
+                usage.map(|u| u.data),
+                coll,
+                usage.map(|u| u.indexes),
+                usage.map(|u| u.data.checked_div(u.rows).unwrap_or(0))
             ]);
         }
     }
@@ -602,6 +610,8 @@ pub async fn execute_show_table_status(
             ("Rows", "BIGINT"),
             ("Data_length", "BIGINT"),
             ("Collation", "VARCHAR"),
+            ("Index_length", "BIGINT"),
+            ("Avg_row_length", "BIGINT"),
         ],
         rows,
         lsn,
@@ -662,10 +672,7 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
     let (q, coll) = (&ctx.tenant.quota, Collation::MysqlGeneralCi.sql_name());
     kv_show_out(
         [
-            (
-                "version",
-                concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION")).into(),
-            ),
+            ("version", MYSQL_VERSION.into()),
             (
                 "version_comment",
                 "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),

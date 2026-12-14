@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.9.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.0)
+[![Release](https://img.shields.io/badge/release-v1.9.1-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.1)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -106,6 +106,8 @@ flowchart TB
 ---
 
 ## 🚀 Quick Start
+
+For Linux, download the [v1.9.1 release](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.1) for AMD64 or ARM64 and its `SHA256SUMS` file. Run `sha256sum --ignore-missing -c SHA256SUMS` in the download directory. Once your archive reports `OK`, extract it and run the commands in step 2 from the extracted directory with `./simpledb` in place of `./target/release/simpledb`.
 
 ### Prerequisites
 
@@ -240,7 +242,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.9.0 .
+docker build -t simpledb:v1.9.1 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -339,7 +341,17 @@ simpledb wal-export --storage file:///path/to/private-volume
 
 ---
 
-## 📋 What's New in v1.9.0
+## 📋 What's New in v1.9.1
+
+- Check the server version with `SELECT VERSION()`. Clear a table with `TRUNCATE TABLE` while retaining its indexes and resetting generated IDs to 1.
+- Restore SQL backups containing `LOCK TABLES`, `UNLOCK TABLES` and character set prefixes such as `_utf8mb4 X'E4B8AD'`. Use the v1.9.1 CLI and direct restore traffic to one primary.
+- Read row counts, logical data and index sizes, and average row size from `SHOW TABLE STATUS`. Metrics are `NULL` when a table exceeds the scan limit.
+
+See the [restore example and monitoring guide](docs/USER_GUIDE_EN.md#mysql-backup-restore-table-cleanup-and-monitoring) or [中文说明](docs/USER_GUIDE.md#mysql-备份恢复清表和监控).
+
+---
+
+## 📋 Highlights from v1.9.0
 
 - SQLAlchemy connections use HTTP sessions. MySQL-style DDL, exact decimals, JSON functions and binary results work with more application queries.
 - Repeated point reads, range scans and covering index lookups can reuse compiled query plans.

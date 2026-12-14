@@ -209,7 +209,7 @@ impl SqlEngine {
         let auto_analyze = AutoAnalyzeTracker::new_with_gates(&txn_mgr, &tenants);
         Arc::new(Self {
             engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
-            sessions: Default::default(),
+            sessions: Arc::new(crate::session::Sessions::new(catalog.table_locks.clone())),
             engine,
             txn_mgr,
             catalog,
@@ -746,10 +746,7 @@ impl SqlEngine {
         if self.engine.is_read_only() {
             return Err(DbError::ReadOnly);
         }
-        self.sessions.touch(tenant, id)?;
-        crate::session::ACTIVE
-            .scope((self.sessions.clone(), id), Box::pin(f))
-            .await
+        self.sessions.run(tenant, id, f).await
     }
 
     pub async fn execute(
@@ -834,9 +831,18 @@ impl SqlEngine {
             if let Some(as_of) = opts.as_of_lsn {
                 return Box::pin(self.execute_as_of_plan(tenant, opts, plan, params, as_of)).await;
             }
+            if let Some(stmt @ (Statement::LockTables { .. } | Statement::UnlockTables)) = plan.parsed.statements.first() {
+                if opts.tx_id.is_some() {
+                    return Err(DbError::Unsupported("issue LOCK/UNLOCK TABLES outside an interactive transaction".into()));
+                }
+                return tokio::time::timeout(
+                    self.effective_timeout(tenant, &opts, &plan),
+                    self.change_table_locks(tenant, &opts.database, stmt),
+                ).await.map_err(|_| DbError::LockWaitTimeout)?;
+            }
             if let Some(tx_id) = opts.tx_id {
-                if let Some(s @ Statement::Truncate { .. }) = plan.parsed.statements.first() {
-                    return Err(DbError::Unsupported(format!("unsupported SQL statement: {s}")));
+                if let Some(Statement::Truncate(tr)) = plan.parsed.statements.first() {
+                    crate::executor::truncate_target(tr)?;
                 }
                 if plan.kind == StatementKind::Ddl {
                     if self.txn_mgr.is_tx_read_only(tenant.tenant_id, tx_id).await? {
@@ -912,6 +918,79 @@ impl SqlEngine {
             Box::pin(self.execute_ephemeral_tx_plan(tenant, opts, plan, params, idempotency)).await
         })
         .await
+    }
+
+    async fn change_table_locks(
+        &self,
+        tenant: &TenantContext,
+        db: &str,
+        stmt: &Statement,
+    ) -> DbResult<ExecutionOutput> {
+        use simpledb_txn::LockMode;
+        use sqlparser::ast::LockTableType;
+        if crate::session::ACTIVE.try_with(|_| ()).is_err() {
+            return Err(DbError::SemanticError(
+                "LOCK/UNLOCK TABLES requires X-DB-Session-ID".into(),
+            ));
+        }
+        if matches!(stmt, Statement::UnlockTables) {
+            crate::session::set_table_locks(db, Default::default())?;
+            return Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()));
+        }
+        let mut requested = std::collections::BTreeMap::new();
+        if let Statement::LockTables { tables } = stmt {
+            for table in tables {
+                let name = table.table.value.to_ascii_lowercase();
+                let mode = match table.lock_type {
+                    LockTableType::Read { local: false } => LockMode::Shared,
+                    LockTableType::Write {
+                        low_priority: false,
+                    } => LockMode::Exclusive,
+                    _ => return Err(DbError::Unsupported(format!("LOCK TABLES {table}"))),
+                };
+                if table.alias.is_some() || requested.insert(name.clone(), mode).is_some() {
+                    return Err(DbError::Unsupported(
+                        "LOCK TABLES aliases or repeated tables".into(),
+                    ));
+                }
+                tenant.check_privilege(db, Some(&name), Privilege::Select)?;
+                if mode == LockMode::Exclusive {
+                    tenant.check_privilege(db, Some(&name), Privilege::Insert)?;
+                }
+            }
+        }
+        // Drain earlier writers in a fixed order. Keep all schema locks until the
+        // complete set is visible, without retaining a snapshot between requests.
+        let mut fence = EphemeralTxGuard::new(
+            &self.txn_mgr,
+            self.txn_mgr
+                .begin_ephemeral(tenant, IsolationLevel::RepeatableRead, false)?,
+        );
+        for (name, &mode) in &requested {
+            let schema = self
+                .catalog
+                .lock_table_schema(
+                    tenant.tenant_id,
+                    db,
+                    name,
+                    &mut fence,
+                    self.txn_mgr.lock_manager(),
+                    mode == LockMode::Exclusive,
+                )
+                .await?
+                .ok_or_else(|| DbError::TableNotFound(name.clone()))?;
+            if schema
+                .indexes
+                .iter()
+                .any(|i| i.state == simpledb_catalog::IndexState::WriteOnly)
+            {
+                return Err(DbError::ServerBusy(format!(
+                    "index build on '{name}' in progress"
+                )));
+            }
+        }
+        crate::session::set_table_locks(db, requested)?;
+        Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()))
     }
 
     async fn execute_as_of_plan(

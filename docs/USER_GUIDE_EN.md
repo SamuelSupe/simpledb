@@ -400,6 +400,44 @@ Ordinary table and index DDL in an interactive transaction commits prior work be
 
 For cross-request locks, call `POST /v1/sessions`, then pass the returned UUID in `X-DB-Session-ID` on each SQL request. `GET_LOCK('publish',0)` returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching `RELEASE_LOCK('publish')`. Commit and rollback preserve locks. `DELETE /v1/sessions/{id}` releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
 
+#### MySQL backup restore, table cleanup and monitoring
+
+Upgrade both the server and `simpledb-cli` to v1.9.1 or later before restoring SQL backups that use table locks.
+
+`SELECT VERSION()` returns the same product and build version string as `SHOW VARIABLES LIKE 'version'`.
+
+`TRUNCATE [TABLE] logs` empties a single table, preserves its columns, constraints, indexes and triggers, and skips row DELETE triggers. It works on empty tables and restarts generated IDs at 1. It requires DDL privileges and rejects tables referenced by other tables' foreign keys. Interactive transactions follow the DDL commit rules above. An atomic batch can roll back a truncate. Cleanup scans the old data in pages and deletes it in one transaction. Allow time and transaction space for large tables.
+
+Load a compatible SQL backup into an empty database with the updated CLI. For example, save the following statements as `backup.sql`.
+
+```sql
+CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
+LOCK TABLES `logs` WRITE;
+INSERT INTO logs VALUES (1, _utf8mb4 X'E4B8AD', _utf8mb4 0x7B7D, X'00FF'),
+                        (2, _utf8mb4 X'', NULL, NULL);
+UNLOCK TABLES;
+```
+
+```sh
+simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --input backup.sql
+```
+
+- `_utf8mb4` decodes strict UTF-8 and rejects invalid bytes. The other text introducers are `_utf8`, `_utf8mb3` and `_ascii`. Bare hex and `_binary` preserve raw bytes. Empty strings remain distinct from SQL NULL.
+- The loader flushes pending batches before lock commands and uses one SQL session across batches. It closes the session on success or failure. Errors stop the load and earlier committed batches remain. Restore into a separate database and verify it before switching traffic.
+- For direct HTTP restores, send `LOCK TABLES` and `UNLOCK TABLES` as individual `/v1/query` requests outside interactive transactions and atomic batches. Send the same `X-DB-Session-ID` on every request and close the session even after errors. Reacquire locks before retrying a failed write.
+- Lock multiple tables in the current database with one statement. READ permits shared reads and prevents writes. WRITE allows the owner to read and write and excludes other sessions. Both require SELECT, and WRITE also requires INSERT. Acquisition waits for outstanding writers. Conflicting accesses then fail with 1205. A new set replaces the previous one. Unlock, SQL execution failure, session close and idle expiry release table locks. Locks are local to the primary. Existing snapshot reads can finish, replicas do not inherit locks, and failover requires a new session. Direct affected traffic to the same primary during restore.
+
+`SHOW TABLE STATUS [LIKE 'logs']` scans visible keys in pages, including the current transaction's changes. Logical encoded sizes exclude historical versions, WAL, compression and file overhead. Use LIKE to narrow large scans. If a table exceeds `max_scan_rows`, all four metrics below are SQL NULL. Timeouts and storage errors fail the query.
+
+| Field | Meaning |
+|---|---|
+| `Rows` | Visible row count |
+| `Data_length` | Row and external BLOB key and value bytes, including primary keys |
+| `Index_length` | Secondary and inverted index key and value bytes |
+| `Avg_row_length` | Integer division of data length by row count, or zero for an empty table |
+
+Compute total logical size as `Data_length + Index_length`. A NULL operand means the total is unknown.
+
 ### 5.6 CBO Table Statistics, Merge Join, Subquery Unnesting & MySQL Parity (v1.3)
 
 ```sql

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.9.0",
+    "version": "1.9.1",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -15,7 +15,7 @@
     },
     "parameters": {
       "TenantHeader": { "name": "X-DB-Tenant", "in": "header", "required": false, "schema": { "type": "string", "default": "default", "pattern": "^[a-z0-9_-]{1,64}$" } },
-      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "Primary SQL session owning named locks and session SQL mode" },
+      "SessionHeader": { "name": "X-DB-Session-ID", "in": "header", "schema": { "type": "string", "format": "uuid" }, "description": "Primary SQL session owning named locks, table locks and session SQL mode. Use the same session on every request during a locked restore." },
       "DatabaseHeader": { "name": "X-DB-Database", "in": "header", "required": false, "schema": { "type": "string", "default": "default" } },
       "MinLsnHeader": { "name": "X-DB-Min-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "Read-Your-Writes consistency barrier LSN" },
       "AsOfLsnHeader": { "name": "X-DB-As-Of-LSN", "in": "header", "required": false, "schema": { "type": "integer", "format": "uint64" }, "description": "MVCC time-travel snapshot LSN" },
@@ -83,7 +83,7 @@
     "/v1/sessions/{id}": {
       "delete": {
         "tags": ["Data Plane"],
-        "summary": "Close a SQL session and release its named locks",
+        "summary": "Close a SQL session and release its named locks and table locks",
         "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
         "security": [{ "TenantApiKey": [] }],
         "responses": { "204": { "description": "Session closed" } }
@@ -94,6 +94,7 @@
         "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
         "summary": "Execute a single SQL statement (DQL, DML, DDL, SAVEPOINT, EXPLAIN)",
+        "description": "Send LOCK TABLES and UNLOCK TABLES individually with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors.",
         "security": [{ "TenantApiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryRequest" } } } },
         "responses": {

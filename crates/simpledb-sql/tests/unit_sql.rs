@@ -3414,3 +3414,378 @@ async fn mysql_backend_named_lock_competing_sessions() {
         ""
     );
 }
+
+#[tokio::test]
+async fn mysql_backend_version_and_restore_literals() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    let version = run("SHOW VARIABLES LIKE 'version'").await.unwrap().rows[0][1].clone();
+    assert_eq!(run("SELECT VERSION()").await.unwrap().rows, [[version]]);
+    assert!(run("SELECT VERSION(1)").await.is_err());
+
+    run("CREATE TABLE restored(id INT PRIMARY KEY, txt TEXT, doc TEXT, b BLOB)")
+        .await
+        .unwrap();
+    run("INSERT INTO restored VALUES
+        (1,_utf8mb4 X'E4B8AD27225CF09F9880',_UTF8MB4 0x7B2278223A22E4B8AD227D,X'00FF5C'),
+        (2,_utf8mb4 X'',_utf8 X'',_binary X''),
+        (3,NULL,NULL,NULL)")
+    .await
+    .unwrap();
+    let out = run("SELECT txt,doc,b FROM restored ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![
+                Datum::String("中'\"\\😀".into()),
+                Datum::String(r#"{"x":"中"}"#.into()),
+                Datum::Bytes(vec![0, 255, 92].into())
+            ],
+            vec![
+                Datum::String(String::new()),
+                Datum::String(String::new()),
+                Datum::Bytes(Default::default())
+            ],
+            vec![Datum::Null; 3],
+        ]
+    );
+    assert!(
+        run("INSERT INTO restored(id,txt) VALUES(4,'ok'),(5,_utf8mb4 X'FF')")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run("SELECT COUNT(*) FROM restored").await.unwrap().rows,
+        [[Datum::Int64(3)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_truncate_indexes_triggers_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE logs(id BIGINT AUTO_INCREMENT PRIMARY KEY, code INT UNIQUE, body TEXT)")
+        .await
+        .unwrap();
+    run("CREATE TABLE events(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    run("CREATE TRIGGER deleted AFTER DELETE ON logs FOR EACH ROW INSERT INTO events VALUES (OLD.id)").await.unwrap();
+    let ddl = run("SHOW CREATE TABLE logs").await.unwrap().rows;
+    run("TRUNCATE TABLE logs").await.unwrap();
+    let large = "中".repeat(1024);
+    sql.execute(
+        &t,
+        default_opts(),
+        "INSERT INTO logs(code, body) VALUES (8,?)",
+        &[Datum::String(large.clone())],
+    )
+    .await
+    .unwrap();
+    run("ANALYZE TABLE logs").await.unwrap();
+    let old_lsn = run("INSERT INTO logs(code,body) VALUES(9,'hi')")
+        .await
+        .unwrap()
+        .lsn;
+    let status = "SHOW TABLE STATUS LIKE 'logs'";
+    let metrics = |r: simpledb_sql::ExecutionOutput| {
+        ["Rows", "Data_length", "Index_length", "Avg_row_length"]
+            .map(|name| r.rows[0][r.columns.iter().position(|c| c.name == name).unwrap()].as_i64())
+    };
+    let full = metrics(run(status).await.unwrap());
+    assert_eq!(full[0], Some(2));
+    assert!(full[1].unwrap() > large.len() as i64);
+    assert!(full[2].unwrap() > 0);
+    assert_eq!(full[3], Some(full[1].unwrap() / 2));
+    let mut limited = t.clone();
+    limited.quota.max_scan_rows = 1;
+    assert_eq!(
+        metrics(
+            sql.execute(&limited, default_opts(), status, &[])
+                .await
+                .unwrap()
+        ),
+        [None; 4]
+    );
+
+    run("TRUNCATE `default`.`logs`").await.unwrap();
+    assert_eq!(metrics(run(status).await.unwrap()), [Some(0); 4]);
+    assert_eq!(
+        metrics(
+            sql.execute(
+                &t,
+                QueryRequestOpts {
+                    as_of_lsn: Some(old_lsn),
+                    ..default_opts()
+                },
+                status,
+                &[]
+            )
+            .await
+            .unwrap()
+        ),
+        full
+    );
+    assert_eq!(run("SHOW CREATE TABLE logs").await.unwrap().rows, ddl);
+    assert!(run("SELECT * FROM events").await.unwrap().rows.is_empty());
+    assert_eq!(
+        run("INSERT INTO logs(code) VALUES (8)")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(1)
+    );
+    assert!(run("INSERT INTO logs(code) VALUES (8)").await.is_err());
+    run("DELETE FROM logs WHERE code=8").await.unwrap();
+    assert_eq!(
+        run("SELECT * FROM events").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+    run("TRUNCATE TABLE logs").await.unwrap();
+    storage.graceful_shutdown().await.unwrap();
+    drop(sql);
+    drop(storage);
+    let (_, sql) = open_sql(dir.path()).await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    assert_eq!(
+        run("INSERT INTO logs(code) VALUES (8)")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(1)
+    );
+    run("CREATE TABLE child(id BIGINT PRIMARY KEY, FOREIGN KEY(id) REFERENCES logs(id))")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("TRUNCATE TABLE logs").await.unwrap_err().mysql_errno(),
+        1451
+    );
+    assert_eq!(
+        run("SELECT id FROM logs WHERE code=8").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_restore_lock_scope_and_cleanup() {
+    let (_dir, sql, t) = setup_sql().await;
+    let a = sql.sessions.open(&t).unwrap();
+    let b = sql.sessions.open(&t).unwrap();
+    let q = |session_id, s: &'static str| {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id,
+                ..default_opts()
+            },
+            s,
+            &[],
+        )
+    };
+    q(None, "CREATE TABLE items(id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    q(None, "CREATE TABLE tags(id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    q(None, "CREATE VIEW visible_items AS SELECT * FROM items")
+        .await
+        .unwrap();
+    let point = "SELECT * FROM items WHERE id=1";
+    q(None, point).await.unwrap();
+    assert!(q(None, "LOCK TABLES items WRITE").await.is_err());
+    q(Some(a), "LOCK TABLES `Items` WRITE, tags READ")
+        .await
+        .unwrap();
+    q(Some(a), "INSERT INTO items VALUES (1)").await.unwrap();
+    assert_eq!(q(Some(a), point).await.unwrap().rows, [[Datum::Int64(1)]]);
+    for stmt in [
+        point,
+        "SELECT * FROM visible_items",
+        "INSERT INTO items VALUES (2)",
+        "TRUNCATE TABLE items",
+        "ALTER TABLE items ADD COLUMN flag INT",
+        "INSERT INTO tags VALUES (1)",
+    ] {
+        assert_eq!(
+            q(None, stmt).await.unwrap_err().mysql_errno(),
+            1205,
+            "{stmt}"
+        );
+    }
+    q(Some(b), "LOCK TABLES tags READ").await.unwrap();
+    q(Some(b), "SELECT * FROM tags").await.unwrap();
+    q(Some(b), "UNLOCK TABLES").await.unwrap();
+    assert_eq!(
+        q(Some(b), "LOCK TABLES items WRITE")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1205
+    );
+    assert_eq!(
+        q(Some(a), "INSERT INTO items VALUES (1)")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1062
+    );
+    q(Some(b), "INSERT INTO tags VALUES (1)").await.unwrap();
+    q(Some(b), "LOCK TABLES items WRITE").await.unwrap();
+    q(Some(b), "UNLOCK TABLES").await.unwrap();
+    assert!(
+        q(Some(a), "LOCK TABLES items WRITE, missing WRITE")
+            .await
+            .is_err()
+    );
+    q(None, point).await.unwrap();
+    q(Some(a), "LOCK TABLES items READ").await.unwrap();
+    assert!(q(Some(a), "DELETE FROM items").await.is_err());
+    q(Some(a), "LOCK TABLES items WRITE").await.unwrap();
+    sql.sessions.close(&t, a).unwrap();
+    q(None, "INSERT INTO items VALUES (2)").await.unwrap();
+    sql.sessions.close(&t, b).unwrap();
+}
+
+#[tokio::test]
+async fn mysql_backend_truncate_transaction_boundaries() {
+    use simpledb_common::IsolationLevel::RepeatableRead;
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE records(id BIGINT PRIMARY KEY AUTO_INCREMENT, n INT UNIQUE)")
+        .await
+        .unwrap();
+    run("CREATE TABLE history(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    run("INSERT INTO records(n) VALUES(5)").await.unwrap();
+    let batch = |last: &'static str| {
+        sql.execute_batch_tx(
+            &t,
+            "default",
+            RepeatableRead,
+            Durability::Sync,
+            [
+                "TRUNCATE TABLE records",
+                "INSERT INTO records(n) VALUES (9)",
+                last,
+            ]
+            .into_iter()
+            .map(|s| (s.into(), vec![]))
+            .collect(),
+            None,
+        )
+    };
+    assert!(batch("INSERT INTO records(n) VALUES(9)").await.is_err());
+    assert_eq!(
+        run("SELECT * FROM records").await.unwrap().rows,
+        [[Datum::Int64(1), Datum::Int64(5)]]
+    );
+    let (out, _) = batch("SHOW TABLE STATUS LIKE 'records'").await.unwrap();
+    assert_eq!(out[1].last_insert_id, Some(1));
+    assert_eq!(out[2].rows[0][2], Datum::Int64(1));
+    let (token, _) = sql.txn_manager().begin(&t, RepeatableRead, false).unwrap();
+    let tx = QueryRequestOpts {
+        tx_id: Some(token.tx_id),
+        ..default_opts()
+    };
+    sql.execute(&t, tx.clone(), "INSERT INTO history VALUES (42)", &[])
+        .await
+        .unwrap();
+    sql.execute(&t, tx, "TRUNCATE TABLE records", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT * FROM history").await.unwrap().rows,
+        [[Datum::Int64(42)]]
+    );
+    assert!(run("SELECT * FROM records").await.unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn mysql_backend_table_lock_waits_for_prior_writes() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE pending(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let (tok, _) = sql
+        .txn_manager()
+        .begin(&t, simpledb_common::IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    sql.execute(
+        &t,
+        QueryRequestOpts {
+            tx_id: Some(tok.tx_id),
+            ..default_opts()
+        },
+        "INSERT INTO pending VALUES (1)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let id = sql.sessions.open(&t).unwrap();
+    let lock = || {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id: Some(id),
+                timeout_ms: Some(50),
+                ..default_opts()
+            },
+            "LOCK TABLES pending WRITE",
+            &[],
+        )
+    };
+    assert_eq!(lock().await.unwrap_err().mysql_errno(), 1205);
+    sql.txn_manager()
+        .commit(t.tenant_id, tok.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    lock().await.unwrap();
+    assert_eq!(
+        run("DELETE FROM pending").await.unwrap_err().mysql_errno(),
+        1205
+    );
+    sql.sessions.close(&t, id).unwrap();
+    assert_eq!(
+        run("SELECT * FROM pending").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_table_pages_cover_rows_and_indexes() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE paged(id INT PRIMARY KEY,n INT UNIQUE)")
+        .await
+        .unwrap();
+    let values = (1..=513)
+        .map(|i| format!("({i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert = format!("INSERT INTO paged VALUES {values}");
+    sql.execute(&t, default_opts(), &insert, &[]).await.unwrap();
+    assert_eq!(
+        run("SHOW TABLE STATUS").await.unwrap().rows[0][2],
+        Datum::Int64(513)
+    );
+    run("TRUNCATE TABLE paged").await.unwrap();
+    assert_eq!(
+        sql.execute(&t, default_opts(), &insert, &[])
+            .await
+            .unwrap()
+            .rows_affected,
+        513
+    );
+    assert_eq!(
+        run("SELECT id FROM paged WHERE n=513").await.unwrap().rows,
+        [[Datum::Int64(513)]]
+    );
+}

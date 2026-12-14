@@ -1029,6 +1029,9 @@ pub(crate) async fn execute_fast_read(
     }
     let eff_db = tpl.explicit_db.as_deref().unwrap_or(database);
     let tid = tenant.tenant_id;
+    catalog
+        .table_locks
+        .check(tid, eff_db, &tpl.table_name, false)?;
     let max_scan = tenant.quota.max_scan_rows as usize;
     if max_scan == 0 {
         return Ok(None);

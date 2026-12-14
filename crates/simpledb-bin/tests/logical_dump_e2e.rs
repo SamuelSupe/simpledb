@@ -2244,3 +2244,92 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
     target2.shutdown().await;
     node.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_sql_load_preserves_literals_and_releases_table_locks() {
+    let (node, work) = start_test_primary(128).await;
+    let load = |name: &str, sql: String| {
+        let path = work.path().join(name);
+        std::fs::write(&path, sql).unwrap();
+        let url = node.url();
+        tokio::task::spawn_blocking(move || {
+            run_cli(
+                &[
+                    "load",
+                    "--url",
+                    &url,
+                    "--input",
+                    path.to_str().unwrap(),
+                    "--batch-size",
+                    "1",
+                ],
+                &[],
+            )
+        })
+    };
+    let text = "中文 '引号' \" \\ 😀";
+    let json = serde_json::to_string(&json!({"label":text})).unwrap();
+    let ddl = "CREATE TABLE records(id INT PRIMARY KEY, label TEXT, doc TEXT, raw_data BLOB, INDEX ix_label(label))";
+    let dump = format!(
+        "{ddl};
+        LOCK TABLES `records` WRITE;
+        INSERT INTO records VALUES(1,_utf8mb4 X'{}',_utf8mb4 0x{},X'00FF5C');
+        INSERT INTO records VALUES(2,_utf8mb4 X'',NULL,X''),(3,NULL,NULL,NULL);
+        UNLOCK TABLES;",
+        hex::encode(text),
+        hex::encode(&json)
+    );
+    let out = load("backup.sql", dump).await.unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let restored = exec_sql(
+        &node,
+        "default",
+        "SELECT label,doc,raw_data FROM records ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        restored.rows,
+        [
+            vec![
+                Datum::String(text.into()),
+                Datum::String(json),
+                Datum::Bytes(vec![0, 255, 92].into())
+            ],
+            vec![
+                Datum::String(String::new()),
+                Datum::Null,
+                Datum::Bytes(Default::default())
+            ],
+            vec![Datum::Null; 3]
+        ]
+    );
+    assert!(
+        exec_sql(&node, "default", "SHOW INDEX FROM records")
+            .await
+            .rows
+            .iter()
+            .any(|row| row.iter().any(|v| v.as_str() == Some("ix_label")))
+    );
+
+    let failed = load(
+        "bad.sql",
+        "LOCK TABLES records WRITE;
+        INSERT INTO records VALUES (4,_utf8mb4 X'FF',NULL,NULL);
+        UNLOCK TABLES;"
+            .into(),
+    )
+    .await
+    .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("1366"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    exec_sql(&node, "default", "INSERT INTO records(id) VALUES (4)").await;
+    node.shutdown().await;
+}

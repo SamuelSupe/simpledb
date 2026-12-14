@@ -8,6 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [1.9.1] - 2026-12-14
+
+### MySQL compatibility and restore
+
+- `SELECT VERSION()` returns the same SimpleDB product and build version as `SHOW VARIABLES LIKE 'version'`.
+- `TRUNCATE [TABLE]` clears one table, keeps its schema and indexes, and restarts generated IDs at 1 even on an empty table. It requires DDL privileges and rejects tables referenced by other tables' foreign keys.
+- `LOCK TABLES ... READ/WRITE` and `UNLOCK TABLES` use a SQL session on one primary. SQL execution errors, session closure and idle expiry release table locks.
+- Character set prefixes on hex literals let SQL backups restore UTF-8 text and JSON text. Bare hex and `_binary` preserve bytes. Invalid UTF-8 raises an error.
+- `simpledb-cli load` keeps one session across locked SQL batches and reports the affected row count for multi-row inserts. Errors stop the import and leave earlier committed batches intact.
+
+### Monitoring
+
+- `SHOW TABLE STATUS` reports visible rows, logical data bytes, secondary index bytes (`Index_length`) and average row size (`Avg_row_length`). All four values are `NULL` when the table exceeds `max_scan_rows`.
+
+### Upgrade
+
+Upgrade both the server and CLI before restoring backups with table locks. Route affected traffic to the same primary. After failover, open a new session and reacquire locks. See the [English guide](docs/USER_GUIDE_EN.md#mysql-backup-restore-table-cleanup-and-monitoring) or [中文指南](docs/USER_GUIDE.md#mysql-备份恢复清表和监控).
+
 ## [1.9.0] - 2026-12-14
 
 ### SQL and SDK compatibility

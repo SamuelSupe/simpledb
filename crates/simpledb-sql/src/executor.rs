@@ -280,26 +280,39 @@ impl InsertIds {
         self.first_generated.or(self.last_explicit)
     }
 }
+async fn allocate_auto_increment(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    table: TableId,
+    explicit: Option<u64>,
+) -> DbResult<u64> {
+    if let Some(value) = ctx
+        .catalog
+        .advance_reset_sequence(tx, ctx.lock_mgr, table, explicit)
+        .await?
+    {
+        return Ok(value);
+    }
+    ctx.catalog
+        .next_auto_increment(ctx.tenant.tenant_id, table, explicit)
+        .await
+}
 async fn assign_auto_inc_col(
     ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
     table_id: u32,
     col: &ColumnDef,
     slot: &mut Datum,
     ids: &mut InsertIds,
 ) -> DbResult<()> {
     if slot.is_null() {
-        let next = ctx
-            .catalog
-            .next_auto_increment(ctx.tenant.tenant_id, table_id, None)
-            .await?;
+        let next = allocate_auto_increment(ctx, tx, table_id, None).await?;
         *slot = Datum::UInt64(next).cast_to(&col.data_type)?;
         ids.first_generated.get_or_insert(next);
     } else if let Some(explicit) = slot.as_decimal().and_then(|d| d.to_u64())
         && explicit > 0
     {
-        ctx.catalog
-            .next_auto_increment(ctx.tenant.tenant_id, table_id, Some(explicit))
-            .await?;
+        allocate_auto_increment(ctx, tx, table_id, Some(explicit)).await?;
         ids.last_explicit = Some(explicit);
     }
     Ok(())
@@ -997,6 +1010,36 @@ pub fn execute_statement<'a>(
                 ))
             }
             Statement::Analyze(an) => execute_analyze(ctx, tx, an).await,
+            Statement::Truncate(tr) => {
+                let tx = tx.ok_or(DbError::ReadOnly)?;
+                let (db, name) = resolve_db_and_table(ctx.database, truncate_target(&tr)?)?;
+                ctx.tenant
+                    .check_privilege(&db, Some(&name), Privilege::Ddl)?;
+                let tid = ctx.tenant.tenant_id;
+                let schema = ctx
+                    .catalog
+                    .get_table_for_update(tid, &db, &name, tx, ctx.lock_mgr)
+                    .await?
+                    .ok_or_else(|| DbError::TableNotFound(name.clone()))?;
+                if schema
+                    .indexes
+                    .iter()
+                    .any(|i| i.state == IndexState::WriteOnly)
+                {
+                    return Err(DbError::ServerBusy(format!(
+                        "index build on '{name}' in progress"
+                    )));
+                }
+                check_referencing_tables(ctx, &db, &name, tx, "truncate").await?;
+                crate::table_data::clear(ctx, tx, schema.table_id).await?;
+                if let Some(aa) = ctx.auto_analyze {
+                    aa.remove_table(tid, schema.table_id);
+                }
+                ctx.catalog
+                    .reset_table_storage(tid, schema, tx, ctx.lock_mgr)
+                    .await?;
+                Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
             Statement::Explain {
                 format, statement, ..
             } => {
@@ -1997,6 +2040,42 @@ pub(crate) fn classify_functional_or_mv_index(expr: &Expr) -> DbResult<(IndexKin
         Vec::new(),
     ))
 }
+pub(crate) fn truncate_target(tr: &sqlparser::ast::Truncate) -> DbResult<&ObjectName> {
+    if tr.table_names.len() != 1
+        || tr.partitions.is_some()
+        || tr.if_exists
+        || tr.identity.is_some()
+        || tr.cascade.is_some()
+        || tr.on_cluster.is_some()
+        || tr.table_names[0].only
+        || tr.table_names[0].has_asterisk
+    {
+        return Err(DbError::Unsupported(format!("TRUNCATE options: {tr}")));
+    }
+    Ok(&tr.table_names[0].name)
+}
+async fn check_referencing_tables(
+    ctx: &ExecCtx<'_>,
+    db: &str,
+    name: &str,
+    tx: &Transaction,
+    action: &str,
+) -> DbResult<()> {
+    for child in list_tables_for_ddl(ctx, db, tx).await? {
+        if !child.name.eq_ignore_ascii_case(name)
+            && let Some(fk) = child
+                .foreign_keys
+                .iter()
+                .find(|f| f.ref_table.eq_ignore_ascii_case(name))
+        {
+            return Err(DbError::ForeignKeyReferenced(format!(
+                "cannot {action} table '{name}': referenced by foreign key '{}' on '{}'",
+                fk.name, child.name
+            )));
+        }
+    }
+    Ok(())
+}
 async fn execute_drop(
     ctx: &ExecCtx<'_>,
     tx: &mut Transaction,
@@ -2046,19 +2125,7 @@ async fn execute_drop(
                     .await?
                     .is_some()
                 {
-                    for child in list_tables_for_ddl(ctx, &eff_db, tx).await? {
-                        if !child.name.eq_ignore_ascii_case(&tn)
-                            && let Some(fk) = child
-                                .foreign_keys
-                                .iter()
-                                .find(|f| f.ref_table.eq_ignore_ascii_case(&tn))
-                        {
-                            return Err(DbError::ForeignKeyReferenced(format!(
-                                "cannot drop table '{tn}': referenced by foreign key '{}' on '{}'",
-                                fk.name, child.name
-                            )));
-                        }
-                    }
+                    check_referencing_tables(ctx, &eff_db, &tn, tx, "drop").await?;
                 }
                 if let Some(s) = ctx
                     .catalog
@@ -2653,9 +2720,7 @@ async fn apply_modify_or_change_column(
             }
         }
         if max_pos_ai > 0 {
-            ctx.catalog
-                .next_auto_increment(ctx.tenant.tenant_id, schema.table_id, Some(max_pos_ai))
-                .await?;
+            allocate_auto_increment(ctx, tx, schema.table_id, Some(max_pos_ai)).await?;
         }
     }
     Ok(())
@@ -3309,10 +3374,16 @@ async fn execute_alter_table(
                                 .saturating_add(1),
                         )
                         .max(1);
-                    let _ = ctx
+                    if ctx
                         .catalog
-                        .raise_auto_increment(ctx.tenant.tenant_id, schema.table_id, floor)
-                        .await?;
+                        .advance_reset_sequence(tx, ctx.lock_mgr, schema.table_id, Some(floor - 1))
+                        .await?
+                        .is_none()
+                    {
+                        ctx.catalog
+                            .raise_auto_increment(ctx.tenant.tenant_id, schema.table_id, floor)
+                            .await?;
+                    }
                 }
             }
             other => return Err(DbError::Unsupported(format!("ALTER TABLE {other}"))),
@@ -3824,6 +3895,7 @@ async fn execute_insert(
                         if col.generated.is_none() && col.auto_increment {
                             assign_auto_inc_col(
                                 ctx,
+                                tx,
                                 schema.table_id,
                                 col,
                                 &mut row[i],
