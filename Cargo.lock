@@ -3318,12 +3318,13 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simpledb-bin"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "bincode",
  "bytes",
  "chrono",
  "clap",
@@ -3338,6 +3339,7 @@ dependencies = [
  "simpledb-server",
  "simpledb-sql",
  "simpledb-storage",
+ "simpledb-tso",
  "simpledb-txn",
  "tempfile",
  "tokio",
@@ -3348,10 +3350,12 @@ dependencies = [
 
 [[package]]
 name = "simpledb-catalog"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "dashmap",
+ "etcd-client",
  "hex",
  "moka",
  "parking_lot",
@@ -3370,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-cli"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3385,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-common"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "bigdecimal",
  "bytes",
@@ -3403,27 +3407,34 @@ dependencies = [
 
 [[package]]
 name = "simpledb-router"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "axum",
+ "bincode",
  "bytes",
  "dashmap",
+ "futures",
+ "hex",
  "parking_lot",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "simpledb-catalog",
  "simpledb-common",
  "simpledb-server",
  "simpledb-sql",
  "simpledb-storage",
+ "simpledb-tso",
+ "sqlparser",
  "tokio",
  "tower-http",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
 name = "simpledb-sdk"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "futures",
@@ -3443,11 +3454,12 @@ dependencies = [
 
 [[package]]
 name = "simpledb-server"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "bincode",
  "bytes",
  "chrono",
  "dashmap",
@@ -3480,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sql"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "bigdecimal",
  "bytes",
@@ -3507,15 +3519,17 @@ dependencies = [
 
 [[package]]
 name = "simpledb-storage"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "bincode",
  "bytes",
  "crc32fast",
  "crossbeam-skiplist",
+ "dashmap",
  "etcd-client",
  "futures",
+ "hex",
  "lz4_flex",
  "moka",
  "opendal",
@@ -3534,8 +3548,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "simpledb-tso"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "etcd-client",
+ "parking_lot",
+ "proptest",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "simpledb-common",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "simpledb-txn"
-version = "1.9.0"
+version = "2.0.0"
 dependencies = [
  "bytes",
  "dashmap",

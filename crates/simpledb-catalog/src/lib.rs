@@ -1,7 +1,17 @@
 pub mod catalog;
+pub mod global_catalog;
+pub mod partition;
 pub mod schema;
 pub mod tenant;
 pub use catalog::CatalogManager;
+pub use global_catalog::{
+    EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta,
+    MemoryGlobalCatalog,
+};
+pub use partition::{
+    HashAlgo, PartitionPlacement, PartitionSpec, PartitionState, PartitionStrategy,
+    RangePartitionDef,
+};
 pub use schema::{
     ApiKeyRecord, CheckConstraintDef, ColumnDef, ColumnStats, DatabaseSchema, ForeignKeyDef,
     GeneratedColumnDef, HistBucket, IndexDef, IndexKind, IndexState, InvertedIndexOptions,

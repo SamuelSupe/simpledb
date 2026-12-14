@@ -20,6 +20,14 @@ pub const DATA_TAG_ROW: u8 = 0x01;
 pub const DATA_TAG_INDEX: u8 = 0x02;
 pub const DATA_TAG_INVERTED: u8 = 0x03;
 pub const DATA_TAG_BLOB: u8 = 0x04;
+pub const DATA_TAG_MVCC_LOCK: u8 = 0x05;
+pub const DATA_TAG_MVCC_WRITE: u8 = 0x06;
+pub const DATA_TAG_MVCC_DATA: u8 = 0x07;
+
+/// Logical sub-tags inside Percolator MVCC logical keys so row & secondary index entries share
+/// the same atomic Lock/Write/Data protocol without prefix collisions.
+pub const MVCC_SUBTAG_ROW: u8 = 0x01;
+pub const MVCC_SUBTAG_INDEX: u8 = 0x02;
 
 const MC_NULL: u8 = 0;
 const MC_BOOL: u8 = 1;
@@ -295,6 +303,175 @@ pub fn encode_blob_key(tid: TenantId, t: TableId, pk: &[u8], col: u16) -> Bytes 
     b.put_slice(pk);
     b.put_u16(col);
     b.freeze()
+}
+
+/// Deterministic high-avalanche 64-bit hash (FNV-1a followed by SplitMix64/Murmur3 fmix64 finalizer).
+/// Avoids low-bit clustering on sequential integer partition keys.
+#[inline]
+pub fn partition_hash_fmix64(bytes: &[u8]) -> u64 {
+    let mut h = crate::fnv1a_64(bytes);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^ (h >> 33)
+}
+
+#[inline]
+pub fn encode_mvcc_row_logical_key(pk_bytes: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(1 + pk_bytes.len());
+    b.put_u8(MVCC_SUBTAG_ROW);
+    b.put_slice(pk_bytes);
+    b.freeze()
+}
+
+#[inline]
+pub fn encode_mvcc_index_logical_key(idx: IndexId, idx_key_suffix: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(5 + idx_key_suffix.len());
+    b.put_u8(MVCC_SUBTAG_INDEX);
+    b.put_u32(idx);
+    b.put_slice(idx_key_suffix);
+    b.freeze()
+}
+
+/// Encode Percolator Lock key: `[0x01][tid:8][0x01][tbl:4][0x05][logical_key]`.
+pub fn encode_mvcc_lock_key(tid: TenantId, t: TableId, logical_key: &[u8]) -> Bytes {
+    let mut b = data_pfx(tid, t, Some(DATA_TAG_MVCC_LOCK), logical_key.len());
+    b.put_slice(logical_key);
+    b.freeze()
+}
+
+pub fn encode_mvcc_lock_table_prefix(tid: TenantId, t: TableId) -> Bytes {
+    data_pfx(tid, t, Some(DATA_TAG_MVCC_LOCK), 0).freeze()
+}
+
+#[inline]
+pub fn is_mvcc_lock_key(k: &[u8]) -> bool {
+    k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_DATA && k[14] == DATA_TAG_MVCC_LOCK
+}
+
+#[inline]
+pub fn parse_mvcc_lock_key(k: &[u8]) -> Option<(TenantId, TableId, &[u8])> {
+    if !is_mvcc_lock_key(k) {
+        return None;
+    }
+    let tid = u64::from_be_bytes(k[1..9].try_into().unwrap());
+    let tbl = u32::from_be_bytes(k[10..14].try_into().unwrap());
+    Some((tid, tbl, &k[15..]))
+}
+
+/// Prefix for all `DATA_TAG_MVCC_WRITE` versions of `logical_key` (escaped with `encode_bytes_ascending`
+/// so no shorter logical_key can ever collide with a longer prefix during range scans).
+pub fn encode_mvcc_write_key_prefix(tid: TenantId, t: TableId, logical_key: &[u8]) -> Bytes {
+    let mut b = data_pfx(tid, t, Some(DATA_TAG_MVCC_WRITE), logical_key.len() + 4);
+    encode_bytes_ascending(logical_key, &mut b);
+    b.freeze()
+}
+
+/// Encode Percolator Write key: `[prefix][escaped(logical_key)][!commit_ts:8 BE]`.
+/// Descending `commit_ts` order guarantees the latest committed version appears first in LSM scans.
+pub fn encode_mvcc_write_key(
+    tid: TenantId,
+    t: TableId,
+    logical_key: &[u8],
+    commit_ts: u64,
+) -> Bytes {
+    let mut b = data_pfx(tid, t, Some(DATA_TAG_MVCC_WRITE), logical_key.len() + 12);
+    encode_bytes_ascending(logical_key, &mut b);
+    b.put_u64(!commit_ts);
+    b.freeze()
+}
+
+pub fn encode_mvcc_write_table_prefix(tid: TenantId, t: TableId) -> Bytes {
+    data_pfx(tid, t, Some(DATA_TAG_MVCC_WRITE), 0).freeze()
+}
+
+pub fn encode_mvcc_write_subtag_prefix(tid: TenantId, t: TableId, subtag: u8) -> Bytes {
+    // Escaped bytes start with the literal first byte when non-zero; subtag is 0x01/0x02 (never 0x00).
+    let mut b = data_pfx(tid, t, Some(DATA_TAG_MVCC_WRITE), 1);
+    b.put_u8(subtag);
+    b.freeze()
+}
+
+#[inline]
+pub fn is_mvcc_write_key(k: &[u8]) -> bool {
+    k.len() >= 25 && k[0] == NS_TENANT && k[9] == TENANT_NS_DATA && k[14] == DATA_TAG_MVCC_WRITE
+}
+
+/// Zero-allocation slice view over an MVCC write key: returns `(raw_logical_prefix, commit_ts)`.
+/// Two MVCC write keys share the exact same `(tid, tbl, logical_key)` iff their `raw_logical_prefix` slices are equal.
+#[inline]
+pub fn mvcc_write_key_prefix_and_ts(k: &[u8]) -> Option<(&[u8], u64)> {
+    if !is_mvcc_write_key(k) {
+        return None;
+    }
+    let split = k.len() - 8;
+    let commit_ts = !u64::from_be_bytes(k[split..].try_into().unwrap());
+    Some((&k[..split], commit_ts))
+}
+
+/// Zero-allocation unescape of an MVCC write key's logical key into a caller-owned scratch buffer.
+pub fn decode_mvcc_write_logical_into(k: &[u8], out: &mut Vec<u8>) -> DbResult<u64> {
+    if !is_mvcc_write_key(k) {
+        return Err(DbError::Corruption("invalid mvcc write key".into()));
+    }
+    out.clear();
+    let rest = walk_bytes_ascending(&k[15..], Some(out))?;
+    if rest.len() != 8 {
+        return Err(DbError::Corruption(
+            "mvcc write key missing 8-byte commit_ts tail".into(),
+        ));
+    }
+    Ok(!u64::from_be_bytes(rest.try_into().unwrap()))
+}
+
+pub fn decode_mvcc_write_key(k: &[u8]) -> DbResult<(TenantId, TableId, Vec<u8>, u64)> {
+    if !is_mvcc_write_key(k) {
+        return Err(DbError::Corruption("invalid mvcc write key".into()));
+    }
+    let tid = u64::from_be_bytes(k[1..9].try_into().unwrap());
+    let tbl = u32::from_be_bytes(k[10..14].try_into().unwrap());
+    let mut logical_key = Vec::with_capacity(k.len().saturating_sub(24));
+    let commit_ts = decode_mvcc_write_logical_into(k, &mut logical_key)?;
+    Ok((tid, tbl, logical_key, commit_ts))
+}
+
+/// Encode Percolator large-value Data key: `[prefix][escaped(logical_key)][!start_ts:8 BE]`.
+pub fn encode_mvcc_data_key(tid: TenantId, t: TableId, logical_key: &[u8], start_ts: u64) -> Bytes {
+    let mut b = data_pfx(tid, t, Some(DATA_TAG_MVCC_DATA), logical_key.len() + 12);
+    encode_bytes_ascending(logical_key, &mut b);
+    b.put_u64(!start_ts);
+    b.freeze()
+}
+
+pub fn encode_mvcc_data_table_prefix(tid: TenantId, t: TableId) -> Bytes {
+    data_pfx(tid, t, Some(DATA_TAG_MVCC_DATA), 0).freeze()
+}
+
+#[inline]
+pub fn is_mvcc_data_prefix(k: &[u8]) -> bool {
+    k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_DATA && k[14] == DATA_TAG_MVCC_DATA
+}
+
+#[inline]
+pub fn is_mvcc_data_key(k: &[u8]) -> bool {
+    k.len() >= 25 && k[0] == NS_TENANT && k[9] == TENANT_NS_DATA && k[14] == DATA_TAG_MVCC_DATA
+}
+
+pub fn decode_mvcc_data_key(k: &[u8]) -> DbResult<(TenantId, TableId, Vec<u8>, u64)> {
+    if !is_mvcc_data_key(k) {
+        return Err(DbError::Corruption("invalid mvcc data key".into()));
+    }
+    let tid = u64::from_be_bytes(k[1..9].try_into().unwrap());
+    let tbl = u32::from_be_bytes(k[10..14].try_into().unwrap());
+    let (logical_key, rest) = decode_bytes_ascending(&k[15..])?;
+    if rest.len() != 8 {
+        return Err(DbError::Corruption(
+            "mvcc data key missing 8-byte start_ts tail".into(),
+        ));
+    }
+    let start_ts = !u64::from_be_bytes(rest.try_into().unwrap());
+    Ok((tid, tbl, logical_key, start_ts))
 }
 pub fn encode_mvcc_key(uk: &[u8], ts: Lsn) -> Bytes {
     let mut b = BytesMut::with_capacity(uk.len() + 8);

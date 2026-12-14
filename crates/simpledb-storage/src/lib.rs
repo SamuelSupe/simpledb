@@ -8,7 +8,10 @@ pub mod lease;
 mod local_wal;
 pub mod manifest;
 pub mod memtable;
+pub mod mvcc_lock;
+pub mod percolator;
 pub mod pitr;
+pub mod split;
 pub mod sstable;
 pub mod store;
 pub mod wal;
@@ -26,7 +29,13 @@ pub use engine::{
     TenantScopedStorage,
 };
 pub use lease::{LeaseCoordinator, LeaseRecord};
-pub use manifest::{EpochWalRange, Manifest, SstMeta};
+pub use manifest::{EpochWalRange, Manifest, SstClipMeta, SstMeta};
+pub use mvcc_lock::{CellLockTable, LockKind, MvccLock, MvccWrite, MvccWriteKind};
+pub use percolator::{
+    MutationKind, PercolatorMutation, PercolatorStorage, PrewriteRequest, PrewriteResponse,
+    SecondaryLockCheck, TxnStatusResult,
+};
 pub use pitr::{PitrReport, PitrTarget, restore_pitr, restore_pitr_with_coord};
+pub use split::{SplitDeltaBatch, SplitSnapshotDescriptor};
 pub use store::ObjectStoreClient;
 pub use wal::{ReplicationEvent, WriteOp, WriteOpStream};

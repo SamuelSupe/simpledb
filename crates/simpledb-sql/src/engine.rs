@@ -343,6 +343,7 @@ impl SqlEngine {
                     inverted_index_hint: plan.parsed.inverted_index_hint,
                     max_execution_time_ms: plan.parsed.max_execution_time_ms,
                     extended: None,
+                    partition_clause: None,
                 };
                 let fast_read = compile_fast_read(&inner_parsed);
                 let inner = Arc::new(CachedPlan {
@@ -637,7 +638,12 @@ impl SqlEngine {
         }
         let parsed = parse_mysql_sql(sql)?;
         let kind = if let Some(ext) = &parsed.extended {
-            if matches!(ext, ExtendedCommand::RenameIndex { .. }) {
+            if matches!(
+                ext,
+                ExtendedCommand::RenameIndex { .. }
+                    | ExtendedCommand::SplitPartition { .. }
+                    | ExtendedCommand::CreateGlobalIndex { .. }
+            ) {
                 StatementKind::Ddl
             } else {
                 StatementKind::ReadOnly

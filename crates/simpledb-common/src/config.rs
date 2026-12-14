@@ -302,6 +302,32 @@ impl AuditSinkConfig {
 }
 def_cfg! { pub struct OtelConfig { pub otlp_traces_endpoint: Option<String> = None, pub service_name: String = "simpledb".into(), pub flush_interval_ms: u64 = 1_000 } }
 def_cfg! { pub struct OidcConfig { pub enabled: bool = false, pub issuer: String = String::new(), pub audience: Option<String> = None, pub client_id: Option<String> = None, pub authorization_endpoint: Option<String> = None, pub token_endpoint: Option<String> = None, pub jwks_uri: Option<String> = None, @secret secret pub hs256_secret: Option<String> = None, pub static_jwks: Option<serde_json::Value> = None, pub tenant_claim: String = "tenant".into(), pub roles_claim: String = "roles".into(), pub grants_claim: String = "grants".into(), pub admin_role: Option<String> = Some("simpledb_admin".into()), pub default_role: String = "reader".into(), pub jwks_cache_ttl_secs: u64 = 300, pub clock_skew_secs: u64 = 60, pub scopes: String = "openid profile email".into() } }
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum TsoMode {
+    #[default]
+    Embedded,
+    Remote {
+        endpoints: Vec<String>,
+    },
+}
+def_cfg! {
+    pub struct DistributedConfig {
+        pub enabled: bool = false,
+        pub tso_mode: TsoMode = TsoMode::Embedded,
+        pub tso_window_ms: u64 = 3_000,
+        pub tso_batch_wait_us: u64 = 50,
+        pub async_commit: bool = true,
+        pub async_commit_max_keys: usize = 256,
+        pub async_commit_max_secondary_bytes: usize = 4_096,
+        pub lock_ttl_ms: u32 = 3_000,
+        pub safe_ts_broadcast_interval_ms: u64 = 10,
+        pub gc_safepoint_interval_secs: u64 = 10,
+        pub default_hash_partitions: u32 = 16,
+        pub broadcast_join_max_bytes: usize = 4 << 20,
+        @secret secret pub internal_auth_token: Option<String> = None,
+    }
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeFileConfig {
@@ -316,6 +342,7 @@ pub struct NodeFileConfig {
     pub otel: Option<OtelConfig>,
     pub tls: Option<TlsConfig>,
     pub client_tls: Option<ClientTlsConfig>,
+    pub distributed: Option<DistributedConfig>,
 }
 impl NodeFileConfig {
     pub fn load_from_json_file(path: &str) -> DbResult<Self> {

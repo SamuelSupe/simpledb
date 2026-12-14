@@ -25,7 +25,7 @@ pub struct TenantMeta {
     #[serde(default)]
     pub rbac_roles: Vec<RbacRole>,
 }
-mod typed_datum {
+pub(crate) mod typed_datum {
     use bytes::BytesMut;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use simpledb_common::{
@@ -57,20 +57,32 @@ mod typed_datum {
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
     pub fn serialize<S: Serializer>(d: &Datum, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return d.serialize(s);
+        }
         Tagged { hex: enc_hex(d) }.serialize(s)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Datum, D::Error> {
+        if !d.is_human_readable() {
+            return Datum::deserialize(d);
+        }
         from_val(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
     }
     pub mod opt {
         use super::*;
         pub fn serialize<S: Serializer>(v: &Option<Datum>, s: S) -> Result<S::Ok, S::Error> {
+            if !s.is_human_readable() {
+                return v.serialize(s);
+            }
             match v {
                 Some(d) => super::serialize(d, s),
                 None => s.serialize_none(),
             }
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Datum>, D::Error> {
+            if !d.is_human_readable() {
+                return Option::<Datum>::deserialize(d);
+            }
             match Option::<serde_json::Value>::deserialize(d)? {
                 None | Some(serde_json::Value::Null) => Ok(None),
                 Some(v) => from_val(v).map(Some).map_err(serde::de::Error::custom),
@@ -80,12 +92,18 @@ mod typed_datum {
     pub mod mcv {
         use super::*;
         pub fn serialize<S: Serializer>(v: &[(Datum, u64)], s: S) -> Result<S::Ok, S::Error> {
+            if !s.is_human_readable() {
+                return v.serialize(s);
+            }
             v.iter()
                 .map(|(d, c)| (Tagged { hex: enc_hex(d) }, *c))
                 .collect::<Vec<_>>()
                 .serialize(s)
         }
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(Datum, u64)>, D::Error> {
+            if !d.is_human_readable() {
+                return Vec::<(Datum, u64)>::deserialize(d);
+            }
             Vec::<(serde_json::Value, u64)>::deserialize(d)?
                 .into_iter()
                 .map(|(v, c)| {
@@ -193,6 +211,8 @@ pub struct IndexDef {
     pub name: String,
     pub columns: Vec<String>,
     pub is_unique: bool,
+    #[serde(default)]
+    pub is_global: bool,
     pub kind: IndexKind,
     #[serde(default)]
     pub state: IndexState,
@@ -284,6 +304,12 @@ pub struct TableSchema {
     pub next_col_id: u16,
     pub next_index_id: IndexId,
     pub blob_inline_threshold_bytes: usize,
+    #[serde(default)]
+    pub partition: Option<crate::partition::PartitionSpec>,
+    #[serde(default)]
+    pub schema_version: u64,
+    #[serde(default)]
+    pub partition_group: Option<String>,
 }
 fn q_ident(s: &str) -> String {
     format!("`{}`", s.replace('`', "``"))
@@ -328,6 +354,10 @@ impl TableSchema {
         self.pk_col_indices()
             .into_iter()
             .any(|i| self.columns[i].collation.is_case_insensitive())
+    }
+    #[inline]
+    pub fn is_partitioned(&self) -> bool {
+        self.partition.is_some()
     }
     pub fn show_create_table(&self) -> String {
         self.show_create_table_opts(true)
@@ -433,11 +463,19 @@ impl TableSchema {
                 ck.expr_sql
             ));
         }
-        format!(
+        let mut ddl = format!(
             "CREATE TABLE {} (\n  {}\n) COLLATE={}",
             q_ident(&self.name),
             parts.join(",\n  "),
             self.default_collation.sql_name()
-        )
+        );
+        if let Some(ref pg) = self.partition_group {
+            ddl.push_str(&format!(" PARTITION GROUP {}", q_ident(pg)));
+        }
+        if let Some(ref p) = self.partition {
+            ddl.push(' ');
+            ddl.push_str(&p.show_partition_clause());
+        }
+        ddl
     }
 }

@@ -1,8 +1,9 @@
 use crate::cache::TieredCache;
 use crate::manifest::{
-    Manifest, ManifestCoordinator, RetiredObject, SstMeta, parse_epoch_manifest_path,
+    Manifest, ManifestCoordinator, RetiredObject, SstClipMeta, SstMeta, parse_epoch_manifest_path,
 };
 use crate::memtable::{EntryValue, MemTable};
+use crate::mvcc_lock::{MvccWrite, MvccWriteKind};
 use crate::sstable::{
     BuiltSst, ConcatSstCursor, MergeSource, SstBuilder, SstReader, is_level_disjoint,
     open_sst_readers,
@@ -12,10 +13,10 @@ use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
 use bytes::Bytes;
 use simpledb_common::codec::{
     InternalKey, decode_mvcc_key, extract_tenant_id, is_idem_key, is_idem_value_expired,
-    tenant_key_bounds_stack,
+    is_mvcc_lock_key, is_mvcc_write_key, mvcc_write_key_prefix_and_ts, tenant_key_bounds_stack,
 };
 use simpledb_common::config::StorageConfig;
-use simpledb_common::{DbError, DbResult, Lsn, TenantId, now_unix_ms, now_unix_secs};
+use simpledb_common::{DbError, DbResult, Lsn, TableId, TenantId, now_unix_ms, now_unix_secs};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::time::{Duration, Instant};
@@ -70,6 +71,7 @@ pub(crate) struct CompactionCtx<'a> {
     pub limiter: &'a CompactionIoLimiter,
     pub cancel: &'a (dyn Fn() -> bool + Send + Sync),
     pub on_manifest: &'a (dyn Fn(Manifest) + Send + Sync),
+    pub global_gc_safepoint: u64,
 }
 pub(crate) async fn write_built_sst(
     store: &ObjectStoreClient,
@@ -115,11 +117,22 @@ pub(crate) async fn write_sst(
     };
     write_built_sst(store, level, dir, built, cache).await
 }
-fn build_l0(mem: &MemTable, mut builder: SstBuilder) -> DbResult<BuiltSst> {
+fn build_l0(
+    mem: &MemTable,
+    mut builder: SstBuilder,
+) -> DbResult<(BuiltSst, Vec<(TenantId, TableId)>)> {
+    let mut lock_tables = BTreeSet::new();
     for (ikey, val) in mem.internal_entries() {
+        if let Ok((uk, _)) = decode_mvcc_key(&ikey)
+            && is_mvcc_lock_key(uk)
+        {
+            let tid = u64::from_be_bytes(uk[1..9].try_into().unwrap());
+            let tbl = u32::from_be_bytes(uk[10..14].try_into().unwrap());
+            lock_tables.insert((tid, tbl));
+        }
         builder.add(ikey, val)?;
     }
-    builder.finish()
+    Ok((builder.finish()?, lock_tables.into_iter().collect()))
 }
 pub async fn flush_memtable_to_l0(
     store: &ObjectStoreClient,
@@ -130,11 +143,11 @@ pub async fn flush_memtable_to_l0(
     if mem.is_empty() {
         return Ok(None);
     }
-    let built = build_l0(
+    let (built, lock_tables) = build_l0(
         mem,
         SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key),
     )?;
-    install_l0(store, manifest_coord, mem, built, None).await
+    install_l0(store, manifest_coord, mem, built, lock_tables, None).await
 }
 pub(crate) async fn flush_memtable_cached(
     store: &ObjectStoreClient,
@@ -147,7 +160,7 @@ pub(crate) async fn flush_memtable_cached(
         return Ok(None);
     }
     let builder = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
-    let built = if mem.approx_size() >= 256 * 1024 {
+    let (built, lock_tables) = if mem.approx_size() >= 256 * 1024 {
         let frozen = mem.clone();
         tokio::task::spawn_blocking(move || build_l0(&frozen, builder))
             .await
@@ -155,13 +168,14 @@ pub(crate) async fn flush_memtable_cached(
     } else {
         build_l0(mem, builder)?
     };
-    install_l0(store, manifest_coord, mem, built, cache).await
+    install_l0(store, manifest_coord, mem, built, lock_tables, cache).await
 }
 async fn install_l0(
     store: &ObjectStoreClient,
     manifest_coord: &ManifestCoordinator,
     mem: &MemTable,
     built: BuiltSst,
+    lock_tables: Vec<(TenantId, TableId)>,
     cache: Option<&TieredCache>,
 ) -> DbResult<Option<Manifest>> {
     let (seq, ts, ms, uses_ep) = (
@@ -175,37 +189,49 @@ async fn install_l0(
         manifest_coord
             .update(|m| {
                 m.l0_ssts.push(sst);
+                m.mvcc_lock_tables.extend(lock_tables);
                 m.record_flushed_wal(seq, ts, ms, uses_ep);
             })
             .await?,
     ))
 }
+type ClippedSource = (MergeSource, Option<SstClipMeta>);
+
 async fn push_sst_sources(
-    out: &mut Vec<MergeSource>,
+    out: &mut Vec<ClippedSource>,
     ctx: &CompactionCtx<'_>,
     ssts: &[SstMeta],
+    clips: &BTreeMap<String, SstClipMeta>,
     concat: bool,
 ) -> DbResult<()> {
     if ssts.is_empty() {
         return Ok(());
     }
-    if concat && ssts.len() > 1 {
-        out.push(MergeSource::Concat(Box::new(ConcatSstCursor::new_all(
-            ctx.store.clone(),
-            ctx.cache.clone(),
-            ctx.cfg.sst_small_whole_read_bytes,
-            ssts.to_vec(),
-        ))));
+    let any_clipped = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
+    if concat && !any_clipped && ssts.len() > 1 {
+        out.push((
+            MergeSource::Concat(Box::new(ConcatSstCursor::new_all(
+                ctx.store.clone(),
+                ctx.cache.clone(),
+                ctx.cfg.sst_small_whole_read_bytes,
+                ssts.to_vec(),
+            ))),
+            None,
+        ));
     } else {
-        for r in open_sst_readers(
+        let clip_metas: Vec<Option<SstClipMeta>> =
+            ssts.iter().map(|s| clips.get(&s.id).cloned()).collect();
+        for (r, clip) in open_sst_readers(
             ctx.store,
             ctx.cache,
             ctx.cfg.sst_small_whole_read_bytes,
             ssts.iter().cloned(),
         )
         .await?
+        .into_iter()
+        .zip(clip_metas)
         {
-            out.push(MergeSource::Sst(Box::new(r.into_cursor_all())));
+            out.push((MergeSource::Sst(Box::new(r.into_cursor_all())), clip));
         }
     }
     Ok(())
@@ -273,13 +299,19 @@ fn eff_ret_for<'a>(
 fn same_ids(cur: &[SstMeta], orig: &[String]) -> bool {
     cur.len() == orig.len() && cur.iter().zip(orig).all(|(s, id)| s.id == *id)
 }
-fn retire_list<'a>(it: impl Iterator<Item = &'a SstMeta>) -> Vec<RetiredObject> {
+/// BUG-V20-4b: Do NOT schedule shared Zero-Copy Split SSTs (`shared_ref_id.is_some()`) for
+/// physical S3 object deletion when compacted locally; the sibling Cell may still reference them!
+fn retire_list<'a>(
+    it: impl Iterator<Item = &'a SstMeta>,
+    clips: &BTreeMap<String, SstClipMeta>,
+) -> Vec<RetiredObject> {
     let now = now_unix_secs();
-    it.map(|s| RetiredObject {
-        path: s.path.clone(),
-        retired_at_unix_secs: now,
-    })
-    .collect()
+    it.filter(|s| clips.get(&s.id).is_none_or(|c| c.shared_ref_id.is_none()))
+        .map(|s| RetiredObject {
+            path: s.path.clone(),
+            retired_at_unix_secs: now,
+        })
+        .collect()
 }
 fn lvl_dir(lvl_idx: usize) -> String {
     if lvl_idx == 0 {
@@ -308,7 +340,7 @@ async fn stream_merge_into_ssts(
     ctx: &CompactionCtx<'_>,
     target_lvl: u8,
     dir: &str,
-    mut sources: Vec<MergeSource>,
+    mut sources: Vec<ClippedSource>,
     dropped: &BTreeMap<TenantId, Lsn>,
     gc_wm: Lsn,
     drop_gc_ts: Lsn,
@@ -320,7 +352,7 @@ async fn stream_merge_into_ssts(
         vec![None; sources.len()],
         0u64,
     );
-    for (idx, src) in sources.iter_mut().enumerate() {
+    for (idx, (src, _)) in sources.iter_mut().enumerate() {
         if let Some((ikey, val)) = src.next_internal(None).await? {
             pending_rb += (ikey.len() + val.approx_len()) as u64;
             pending_vals[idx] = Some(val);
@@ -334,9 +366,11 @@ async fn stream_merge_into_ssts(
         None::<Bytes>,
     );
     let (mut last_ikey, mut last_ukey, mut seen_base) = (None::<Bytes>, None::<Bytes>, false);
+    let (mut last_mvcc_pfx, mut seen_mvcc_base) = (Vec::<u8>::new(), false);
+    let mvcc_gc_sp = ctx.global_gc_safepoint;
     while let Some(Reverse((InternalKey(ikey), src_idx))) = heap.pop() {
         let val = pending_vals[src_idx].take().expect("pending merge value");
-        if let Some((nk, nv)) = sources[src_idx].next_internal(None).await? {
+        if let Some((nk, nv)) = sources[src_idx].0.next_internal(None).await? {
             pending_rb += (nk.len() + nv.approx_len()) as u64;
             if pending_rb >= 65_536 {
                 ctx.limiter.throttle(pending_rb, ctx.cancel).await;
@@ -346,10 +380,16 @@ async fn stream_merge_into_ssts(
             pending_vals[src_idx] = Some(nv);
             heap.push(Reverse((InternalKey::from_raw(nk), src_idx)));
         }
+        let (uk, ts) = decode_mvcc_key(&ikey)?;
+        // BUG-V20-4a: strictly enforce Zero-Copy Split `SstClipMeta` bounds during compaction!
+        if let Some(ref clip) = sources[src_idx].1
+            && !clip.allows_key(uk)
+        {
+            continue;
+        }
         if last_ikey.as_ref() == Some(&ikey) {
             continue;
         }
-        let (uk, ts) = decode_mvcc_key(&ikey)?;
         if extract_tenant_id(uk).is_some_and(|t| dropped.get(&t).is_some_and(|&d| d <= drop_gc_ts))
         {
             continue;
@@ -371,11 +411,50 @@ async fn stream_merge_into_ssts(
                 continue;
             }
         }
-        last_ikey = Some(ikey.clone());
-        if approx_bytes >= 32 * 1024 * 1024
-            && cur_sst_uk.as_deref() != Some(uk)
-            && !builder.is_empty()
+        // BUG-V20-9 (Invariant I6): only prune Percolator MVCC history when BOTH `commit_ts <= mvcc_gc_sp`
+        // AND `ts <= gc_wm` (preserving active physical snapshots).
+        if mvcc_gc_sp > 0
+            && ts <= gc_wm
+            && let Some((raw_pfx, commit_ts)) = mvcc_write_key_prefix_and_ts(uk)
         {
+            if last_mvcc_pfx.as_slice() != raw_pfx {
+                last_mvcc_pfx.clear();
+                last_mvcc_pfx.extend_from_slice(raw_pfx);
+                seen_mvcc_base = false;
+            }
+            if commit_ts <= mvcc_gc_sp {
+                if seen_mvcc_base {
+                    continue;
+                }
+                if let EntryValue::Put(ref raw) = val
+                    && let Ok(w) = MvccWrite::decode(raw)
+                {
+                    match w.kind {
+                        MvccWriteKind::Rollback if is_bot => continue,
+                        MvccWriteKind::Delete => {
+                            seen_mvcc_base = true;
+                            if is_bot {
+                                continue;
+                            }
+                        }
+                        _ => {
+                            seen_mvcc_base = true;
+                        }
+                    }
+                }
+            }
+        }
+        last_ikey = Some(ikey.clone());
+        // BUG-V20-9: NEVER split an output SST between two `DATA_TAG_MVCC_WRITE` versions of the
+        // same logical key (otherwise a bottom-level Delete tombstone in SST_1 could be dropped
+        // while an older Put in sibling SST_2 survives -> zombie resurrection!).
+        let same_logical_mvcc = cur_sst_uk.as_deref().is_some_and(|prev_uk| {
+            prev_uk == uk
+                || (is_mvcc_write_key(prev_uk)
+                    && is_mvcc_write_key(uk)
+                    && prev_uk[..prev_uk.len() - 8] == uk[..uk.len() - 8])
+        });
+        if approx_bytes >= 32 * 1024 * 1024 && !same_logical_mvcc && !builder.is_empty() {
             let next_b = SstBuilder::new(ctx.cfg.sst_block_size_bytes, ctx.cfg.bloom_bits_per_key);
             let meta = write_sst(
                 ctx.store,
@@ -439,6 +518,7 @@ pub async fn compact_l0_to_l1_opts(
         limiter: &limiter,
         cancel: &cancel,
         on_manifest: &|_| {},
+        global_gc_safepoint: 0,
     };
     compact_l0_to_l1_with_ctx(&ctx, safe_gc_ts, force_l1_gc).await
 }
@@ -462,9 +542,16 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
         let bot_idx = manifest.levels.len().saturating_sub(1);
         let mut sources = Vec::new();
         let l0_rev: Vec<SstMeta> = l0.iter().rev().cloned().collect();
-        push_sst_sources(&mut sources, ctx, &l0_rev, false).await?;
+        push_sst_sources(&mut sources, ctx, &l0_rev, &manifest.sst_clips, false).await?;
         for lvl in &manifest.levels {
-            push_sst_sources(&mut sources, ctx, lvl, is_level_disjoint(lvl)).await?;
+            push_sst_sources(
+                &mut sources,
+                ctx,
+                lvl,
+                &manifest.sst_clips,
+                is_level_disjoint(lvl),
+            )
+            .await?;
         }
         let all_in: Vec<&SstMeta> = l0.iter().chain(manifest.levels.iter().flatten()).collect();
         let eff_ret = eff_ret_for(&manifest, all_in.iter().copied(), drop_gc_ts, gc_wm);
@@ -480,13 +567,13 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
         )
         .await?;
         let new_paths: Vec<String> = comp.iter().map(|s| s.path.clone()).collect();
-        let ret_ids: BTreeSet<String> = l0.iter().map(|s| s.id.clone()).collect();
+        let ret_ids: BTreeSet<String> = all_in.iter().map(|s| s.id.clone()).collect();
         let orig_lvls: Vec<Vec<String>> = manifest
             .levels
             .iter()
             .map(|lv| lv.iter().map(|s| s.id.clone()).collect())
             .collect();
-        let retired = retire_list(all_in.iter().copied());
+        let retired = retire_list(all_in.iter().copied(), &manifest.sst_clips);
         return commit_compaction(ctx, new_paths, all_in, |m| {
             if m.levels.len() != orig_lvls.len()
                 || m.levels
@@ -498,6 +585,7 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
                 return false;
             }
             m.l0_ssts.retain(|s| !ret_ids.contains(&s.id));
+            m.sst_clips.retain(|id, _| !ret_ids.contains(id));
             for lv in &mut m.levels {
                 lv.clear();
             }
@@ -532,8 +620,8 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
         let eff_ret = eff_ret_for(&manifest, l0.iter().chain(&mid_l1), drop_gc_ts, gc_wm);
         let mut sources = Vec::with_capacity(l0.len() + 1);
         let l0_rev: Vec<SstMeta> = l0.iter().rev().cloned().collect();
-        push_sst_sources(&mut sources, ctx, &l0_rev, false).await?;
-        push_sst_sources(&mut sources, ctx, &mid_l1, l1_disjoint).await?;
+        push_sst_sources(&mut sources, ctx, &l0_rev, &manifest.sst_clips, false).await?;
+        push_sst_sources(&mut sources, ctx, &mid_l1, &manifest.sst_clips, l1_disjoint).await?;
         let comp = stream_merge_into_ssts(
             ctx,
             1,
@@ -551,7 +639,7 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
         let (ret_ids, orig_l1, retired): (BTreeSet<String>, Vec<String>, _) = (
             l0.iter().chain(&mid_l1).map(|s| s.id.clone()).collect(),
             l1.iter().map(|s| s.id.clone()).collect(),
-            retire_list(l0.iter().chain(&mid_l1)),
+            retire_list(l0.iter().chain(&mid_l1), &manifest.sst_clips),
         );
         let Some(u) = commit_compaction(ctx, new_paths, l0.iter().chain(&mid_l1).collect(), |m| {
             if !same_ids(m.levels.first().map(Vec::as_slice).unwrap_or(&[]), &orig_l1)
@@ -560,6 +648,7 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
                 return false;
             }
             m.l0_ssts.retain(|s| !ret_ids.contains(&s.id));
+            m.sst_clips.retain(|id, _| !ret_ids.contains(id));
             if m.levels.is_empty() {
                 m.levels.push(Vec::new());
             }
@@ -611,7 +700,14 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
                     &sst.max_user_key,
                 );
                 let mut src = Vec::new();
-                push_sst_sources(&mut src, ctx, std::slice::from_ref(sst), false).await?;
+                push_sst_sources(
+                    &mut src,
+                    ctx,
+                    std::slice::from_ref(sst),
+                    &cur_m.sst_clips,
+                    false,
+                )
+                .await?;
                 let rw = stream_merge_into_ssts(
                     ctx,
                     lvl_num,
@@ -625,8 +721,9 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
                 .await?;
                 new_paths.extend(rw.iter().map(|s| s.path.clone()));
                 next_lvl.extend(rw);
-                retired.extend(retire_list(std::iter::once(sst)));
+                retired.extend(retire_list(std::iter::once(sst), &cur_m.sst_clips));
             }
+            let dirty_ids: BTreeSet<String> = dirty_ssts.iter().map(|s| s.id.clone()).collect();
             let orig: Vec<String> = lvl.iter().map(|s| s.id.clone()).collect();
             if let Some(u) = commit_compaction(ctx, new_paths, dirty_ssts, |m| {
                 if lvl_idx >= m.levels.len()
@@ -635,6 +732,7 @@ pub(crate) async fn compact_l0_to_l1_with_ctx(
                 {
                     return false;
                 }
+                m.sst_clips.retain(|id, _| !dirty_ids.contains(id));
                 m.levels[lvl_idx] = next_lvl;
                 m.min_retained_gc_ts = m.min_retained_gc_ts.max(e_ret);
                 m.retired_objects.extend(retired);
@@ -667,6 +765,7 @@ pub async fn compact_level_if_over_budget(
         limiter: &limiter,
         cancel: &cancel,
         on_manifest: &|_| {},
+        global_gc_safepoint: 0,
     };
     compact_level_if_over_budget_with_ctx(&ctx, safe_gc_ts, src_level, budget_bytes).await
 }
@@ -731,6 +830,7 @@ pub(crate) async fn compact_level_if_over_budget_with_ctx(
     if mid_d.is_empty()
         && dst_dis
         && !is_bot
+        && !manifest.sst_clips.contains_key(&picked.id)
         && !sst_has_dropped_tenant(&picked, &manifest.dropped_tenants, d_gc, false)
     {
         let mut moved = picked;
@@ -752,8 +852,15 @@ pub(crate) async fn compact_level_if_over_budget_with_ctx(
         .await;
     }
     let mut srcs = Vec::new();
-    push_sst_sources(&mut srcs, ctx, std::slice::from_ref(&picked), false).await?;
-    push_sst_sources(&mut srcs, ctx, &mid_d, dst_dis).await?;
+    push_sst_sources(
+        &mut srcs,
+        ctx,
+        std::slice::from_ref(&picked),
+        &manifest.sst_clips,
+        false,
+    )
+    .await?;
+    push_sst_sources(&mut srcs, ctx, &mid_d, &manifest.sst_clips, dst_dis).await?;
     let comp = stream_merge_into_ssts(
         ctx,
         lvl_num,
@@ -768,7 +875,11 @@ pub(crate) async fn compact_level_if_over_budget_with_ctx(
     let (new_paths, mut final_d) = (comp.iter().map(|s| s.path.clone()).collect(), left_d);
     final_d.extend(comp);
     final_d.extend(right_d);
-    let ret = retire_list(std::iter::once(&picked).chain(&mid_d));
+    let ret = retire_list(std::iter::once(&picked).chain(&mid_d), &manifest.sst_clips);
+    let ret_ids: BTreeSet<String> = std::iter::once(&picked)
+        .chain(&mid_d)
+        .map(|s| s.id.clone())
+        .collect();
     commit_compaction(
         ctx,
         new_paths,
@@ -781,6 +892,7 @@ pub(crate) async fn compact_level_if_over_budget_with_ctx(
             {
                 return false;
             }
+            m.sst_clips.retain(|id, _| !ret_ids.contains(id));
             m.levels[src_level].remove(pick_idx);
             m.levels[dst_level] = final_d;
             m.min_retained_gc_ts = m.min_retained_gc_ts.max(eff_ret);

@@ -1,0 +1,23 @@
+[package]
+name = "simpledb-tso"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["etcd"]
+etcd = ["dep:etcd-client"]
+
+[dependencies]
+async-trait.workspace = true
+etcd-client = { workspace = true, optional = true }
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simpledb-common.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

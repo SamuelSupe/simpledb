@@ -818,6 +818,7 @@ async fn test_v18_online_index_write_only_replace_and_quota_exempt_rollback() {
         name: "idx_wo_u".into(),
         columns: vec!["u".into()],
         is_unique: true,
+        is_global: false,
         kind: IndexKind::BTree,
         state: IndexState::WriteOnly,
     };

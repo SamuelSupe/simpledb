@@ -195,6 +195,8 @@ pub struct HealthResponse {
     pub visible_lsn: Lsn,
     pub writer_epoch: Epoch,
     pub active_txns: usize,
+    #[serde(default)]
+    pub safe_ts: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnSchemaSummary {

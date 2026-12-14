@@ -621,6 +621,53 @@ pub async fn execute_extended_command(
                 ro_lsn,
             ))
         }
+        ExtendedCommand::ShowPartitions { database, table } => {
+            let eff_db = database.as_deref().unwrap_or(ctx.database);
+            let tbl = ctx
+                .catalog
+                .get_table_arc_at(
+                    ctx.tenant.tenant_id,
+                    eff_db,
+                    &table,
+                    tx.as_deref(),
+                    ctx.catalog_lsn(tx.as_deref()),
+                )
+                .await?
+                .ok_or_else(|| DbError::TableNotFound(table.clone()))?;
+            let rows: Vec<Row> = match &tbl.partition {
+                Some(spec) => spec
+                    .placements
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            Datum::Int64(p.partition_id as i64),
+                            Datum::String(p.name.clone()),
+                            Datum::String(p.cell_id.clone()),
+                            Datum::String(format!("{:?}", p.state)),
+                            Datum::Int64(spec.epoch as i64),
+                        ]
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok(simple_rows_out(
+                vec![
+                    ("partition_id", "BIGINT"),
+                    ("partition_name", "VARCHAR"),
+                    ("cell_id", "VARCHAR"),
+                    ("state", "VARCHAR"),
+                    ("epoch", "BIGINT"),
+                ],
+                rows,
+                ro_lsn,
+            ))
+        }
+        ExtendedCommand::ExplainDistributed { .. }
+        | ExtendedCommand::SplitPartition { .. }
+        | ExtendedCommand::CreateGlobalIndex { .. } => Err(DbError::Unsupported(
+            "distributed command must be executed through a distributed-enabled SimpleDB Router"
+                .into(),
+        )),
     }
 }
 async fn execute_analyze(
@@ -1623,6 +1670,7 @@ async fn execute_create_table(
                 name: format!("uk_{cname}"),
                 columns: vec![cname.clone()],
                 is_unique: true,
+                is_global: false,
                 kind: IndexKind::BTree,
                 state: IndexState::Ready,
             });
@@ -1704,6 +1752,7 @@ async fn execute_create_table(
                         .unwrap_or_else(|| format!("uk_{next_index_id}")),
                     columns: cols,
                     is_unique: true,
+                    is_global: false,
                     kind,
                     state: IndexState::Ready,
                 });
@@ -1762,6 +1811,7 @@ async fn execute_create_table(
                         .unwrap_or_else(|| format!("idx_{next_index_id}")),
                     columns: cols,
                     is_unique: false,
+                    is_global: false,
                     kind,
                     state: IndexState::Ready,
                 });
@@ -1871,6 +1921,9 @@ async fn execute_create_table(
         next_col_id,
         next_index_id,
         blob_inline_threshold_bytes: ctx.blob_inline_threshold,
+        partition: None,
+        schema_version: 0,
+        partition_group: None,
     };
     ctx.catalog
         .create_table(

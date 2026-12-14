@@ -326,6 +326,81 @@ impl ObjectStoreClient {
             .fetch_add(len as u64, Ordering::Relaxed);
         Ok(())
     }
+    pub fn local_root(&self) -> Option<&Path> {
+        self.local_root.as_deref().map(PathBuf::as_path)
+    }
+    pub async fn exists(&self, path: &str) -> DbResult<bool> {
+        if let Some(root) = self.local_root.clone() {
+            let rel = path.to_string();
+            return tokio::task::spawn_blocking(move || {
+                resolve_local_path(&root, &rel).map(|p| p.exists())
+            })
+            .await
+            .map_err(|e| DbError::Internal(format!("exists task: {e}")))?;
+        }
+        self.op
+            .exists(path)
+            .await
+            .map_err(|e| DbError::Storage(format!("opendal exists '{path}': {e}")))
+    }
+    /// Ensure an immutable SST object at `path` is readable from this Cell's store during P3 Online Split.
+    /// Returns `Ok(true)` when satisfied with zero data bytes copied (shared store or O(1) POSIX hardlink),
+    /// or `Ok(false)` if remote cross-store copy was required.
+    pub async fn ensure_sst_from_source(
+        &self,
+        path: &str,
+        src_cfg: Option<&ObjectStoreConfig>,
+    ) -> DbResult<bool> {
+        if !crate::split::is_valid_sst_path(path) {
+            return Err(DbError::Forbidden(format!(
+                "invalid split SST path '{path}'"
+            )));
+        }
+        if self.exists(path).await? {
+            return Ok(true);
+        }
+        let Some(src_cfg) = src_cfg else {
+            return Err(DbError::Storage(format!(
+                "split SST '{path}' missing and no source store config provided"
+            )));
+        };
+        // Fast path: POSIX O(1) hardlink between LocalFs roots on the same host (0 bytes copied!).
+        if let (ObjectStoreConfig::LocalFs { root: src_root }, Some(dst_root)) =
+            (src_cfg, self.local_root.clone())
+        {
+            let src_root = PathBuf::from(src_root);
+            let rel = path.to_string();
+            let linked = tokio::task::spawn_blocking(move || -> DbResult<bool> {
+                let src_p = resolve_local_path(&src_root, &rel)?;
+                let dst_p = resolve_local_path(&dst_root, &rel)?;
+                if dst_p.exists() {
+                    return Ok(true);
+                }
+                if let Some(parent) = dst_p.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| DbError::Storage(format!("create split sst dir: {e}")))?;
+                }
+                match std::fs::hard_link(&src_p, &dst_p) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
+                    Err(_) => Ok(false),
+                }
+            })
+            .await
+            .map_err(|e| DbError::Internal(format!("hardlink task: {e}")))??;
+            if linked {
+                return Ok(true);
+            }
+        }
+        // Fallback: read from source object store and write into destination object store.
+        let src_store = ObjectStoreClient::new(src_cfg)?;
+        let data = src_store
+            .get(path)
+            .await?
+            .ok_or_else(|| DbError::Storage(format!("source split SST '{path}' not found")))?;
+        self.put(path, data).await?;
+        Ok(false)
+    }
     pub fn metrics(&self) -> ObjectStoreMetricsSnapshot {
         self.metrics.snapshot()
     }

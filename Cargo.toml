@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/simpledb-common",
+    "crates/simpledb-tso",
     "crates/simpledb-storage",
     "crates/simpledb-txn",
     "crates/simpledb-catalog",
@@ -14,13 +15,14 @@ members = [
 ]
 
 [workspace.package]
-version = "1.9.0"
+version = "2.0.0"
 edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal crates
 simpledb-common = { path = "crates/simpledb-common" }
+simpledb-tso = { path = "crates/simpledb-tso" }
 simpledb-storage = { path = "crates/simpledb-storage" }
 simpledb-txn = { path = "crates/simpledb-txn" }
 simpledb-catalog = { path = "crates/simpledb-catalog" }

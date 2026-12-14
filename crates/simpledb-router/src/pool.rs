@@ -51,6 +51,7 @@ pub struct NodeTarget {
     pub healthy: AtomicBool,
     pub draining: AtomicBool,
     pub visible_lsn: AtomicU64,
+    pub safe_ts: AtomicU64,
     pub ewma_latency_us: AtomicU64,
 }
 impl NodeTarget {
@@ -60,11 +61,15 @@ impl NodeTarget {
             healthy: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             visible_lsn: AtomicU64::new(0),
+            safe_ts: AtomicU64::new(0),
             ewma_latency_us: AtomicU64::new(1000),
         })
     }
     pub fn observe_lsn(&self, lsn: Lsn) {
         self.visible_lsn.fetch_max(lsn, Ordering::AcqRel);
+    }
+    pub fn observe_safe_ts(&self, ts: u64) {
+        self.safe_ts.fetch_max(ts, Ordering::AcqRel);
     }
     pub fn observe_latency_us(&self, us: u64) {
         self.ewma_latency_us.store(
@@ -293,6 +298,8 @@ impl CellPool {
 #[derive(Deserialize)]
 struct HealthProbe {
     visible_lsn: Lsn,
+    #[serde(default)]
+    safe_ts: u64,
     #[serde(default)]
     role: Option<String>,
 }
@@ -974,6 +981,7 @@ impl RouterDirectory {
                     {
                         node.healthy.store(true, Ordering::Release);
                         node.observe_lsn(p.visible_lsn);
+                        node.observe_safe_ts(p.safe_ts);
                     }
                     _ => node.healthy.store(false, Ordering::Release),
                 }

@@ -46,7 +46,7 @@ pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<Expr>> {
     )))
 }
 /// Shared column-aware cast (BUG-39d: handles CI ENUM matching & non-strict SQL mode across DML, triggers, and FK cascades).
-pub(crate) fn cast_column(value: &Datum, col: &ColumnDef) -> DbResult<Datum> {
+pub fn cast_column(value: &Datum, col: &ColumnDef) -> DbResult<Datum> {
     if let DataType::Enum(labels) = &col.data_type
         && !value.is_null()
     {
@@ -170,6 +170,7 @@ pub fn build_index_def(
         name: idx_name,
         columns,
         is_unique: ci.unique,
+        is_global: false,
         kind,
         state,
     })

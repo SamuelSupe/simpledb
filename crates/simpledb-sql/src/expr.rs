@@ -1012,6 +1012,20 @@ pub struct RowScope {
     pub bindings: Vec<ColumnBinding>,
 }
 impl RowScope {
+    pub fn from_qualified(cols: &[(Option<String>, String)]) -> Self {
+        Self {
+            bindings: cols
+                .iter()
+                .enumerate()
+                .map(|(i, (alias, col))| ColumnBinding {
+                    table_alias: alias.clone(),
+                    col_name: col.clone(),
+                    index: i,
+                    collation: Collation::Utf8mb4Bin,
+                })
+                .collect(),
+        }
+    }
     pub fn from_names(table_alias: Option<String>, names: &[String]) -> Self {
         Self {
             bindings: names
@@ -1272,7 +1286,7 @@ pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation {
 pub fn bind_params_in_expr(expr: &mut Expr, params: &[Datum], cursor: &mut usize) -> DbResult<()> {
     bind_params(expr, params, cursor)
 }
-pub(crate) fn bind_params<T: sqlparser::ast::VisitMut>(
+pub fn bind_params<T: sqlparser::ast::VisitMut>(
     tree: &mut T,
     params: &[Datum],
     cursor: &mut usize,

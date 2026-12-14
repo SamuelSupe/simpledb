@@ -9,6 +9,8 @@ use crate::compaction::{
 use crate::coord::{MetadataCommitBackend, WalEntryRef, build_metadata_backend, read_wal};
 use crate::manifest::{Manifest, ManifestCoordinator, SstMeta};
 use crate::memtable::{EntryValue, MemRevCursor, MemTable};
+use crate::mvcc_lock::CellLockTable;
+use crate::split::{SplitSnapshotDescriptor, build_clip_meta};
 use crate::sstable::{
     ConcatSstCursor, MergeSource, PointLookup, SstBuilder, SstReader, SstRevCursor,
     is_level_disjoint, open_sst_readers,
@@ -24,7 +26,8 @@ use futures::stream::{self, StreamExt};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use simpledb_common::codec::{
     InternalKey, NS_CLUSTER_META, NS_TENANT, TENANT_NS_CATALOG, decode_mvcc_key, encode_mvcc_key,
-    extract_tenant_id, tenant_key_bounds_stack,
+    encode_mvcc_lock_table_prefix, extract_tenant_id, is_mvcc_lock_key, prefix_end,
+    tenant_key_bounds_stack,
 };
 use simpledb_common::config::StorageConfig;
 use simpledb_common::{DbError, DbResult, Durability, Epoch, Lsn, TenantId, now_unix_ms};
@@ -288,6 +291,24 @@ pub trait StorageEngine: Send + Sync {
     async fn compact_now(&self, _safe_gc_ts: Lsn) -> DbResult<()> {
         Err(DbError::ReadOnly)
     }
+    /// Per-Cell Percolator lock table (shared between Primary/Replica & `PercolatorStorage`).
+    fn lock_table(&self) -> Option<&Arc<CellLockTable>> {
+        None
+    }
+    /// Resolved distributed snapshot safe_ts (Invariant I7).
+    fn safe_ts(&self) -> u64 {
+        0
+    }
+    fn set_safe_ts(&self, _ts: u64) {}
+    /// BUG-V20-20 (Invariant I7): Advance Replica `safe_ts` ONLY when local `visible_lsn >= required_primary_lsn`.
+    fn advance_replica_safe_ts(&self, _ts: u64, _required_primary_lsn: Lsn) -> bool {
+        false
+    }
+    /// Global distributed GC safepoint for pruning `DATA_TAG_MVCC_WRITE` history (Invariant I6).
+    fn global_gc_safepoint(&self) -> u64 {
+        0
+    }
+    fn set_global_gc_safepoint(&self, _ts: u64) {}
 }
 #[derive(Clone)]
 pub struct TenantScopedStorage {
@@ -509,6 +530,9 @@ struct LsmCore {
     base_catalog_epoch: AtomicU64,
     base_catalog_lsn: AtomicU64,
     tenant_cat_shards: [RwLock<HashMap<TenantId, (u64, Lsn)>>; TENANT_CAT_SHARDS],
+    lock_table: Arc<CellLockTable>,
+    safe_ts: AtomicU64,
+    global_gc_safepoint: AtomicU64,
 }
 #[derive(Default)]
 struct TouchedCatalogTenants {
@@ -775,6 +799,62 @@ impl LsmCore {
             base_catalog_epoch: AtomicU64::new(1),
             base_catalog_lsn: AtomicU64::new(visible_lsn),
             tenant_cat_shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            lock_table: Arc::new(CellLockTable::new()),
+            safe_ts: AtomicU64::new(0),
+            global_gc_safepoint: AtomicU64::new(0),
+        }
+    }
+    fn effective_mvcc_gc_safepoint(&self) -> u64 {
+        let sp = self.global_gc_safepoint.load(Ordering::Acquire);
+        if sp == 0 {
+            return 0;
+        }
+        match self.lock_table.min_active_lock_start_ts() {
+            Some(min_lock) => sp.min(min_lock.saturating_sub(1)),
+            None => sp,
+        }
+    }
+    /// BUG-V20-5: Hydrate ALL active Percolator locks from BOTH MemTable AND flushed SSTs
+    /// (O(locks) table-scoped prefix scans using `manifest.mvcc_lock_tables` — zero object-store
+    /// I/O on databases with no flushed locks!).
+    async fn hydrate_locks_from_lsm(&self, vis: Lsn) {
+        self.lock_table.clear();
+        let (mts, mut lock_tables) = {
+            let st = self.state.read();
+            let mut mts = Vec::with_capacity(1 + st.immutables.len());
+            mts.push(st.active.clone());
+            mts.extend(st.immutables.iter().cloned());
+            (mts, st.manifest.mvcc_lock_tables.clone())
+        };
+        for mt in mts {
+            let mut cur = mt.cursor_range(&[NS_TENANT], &[NS_TENANT + 1]);
+            while let Some((ik, _)) = cur.next_internal(None) {
+                if let Ok((uk, _)) = decode_mvcc_key(&ik)
+                    && is_mvcc_lock_key(uk)
+                {
+                    let tid = u64::from_be_bytes(uk[1..9].try_into().unwrap());
+                    let tbl = u32::from_be_bytes(uk[10..14].try_into().unwrap());
+                    lock_tables.insert((tid, tbl));
+                }
+            }
+        }
+        if lock_tables.is_empty() {
+            return;
+        }
+        let lt = self.lock_table.clone();
+        for (tid, tbl) in lock_tables {
+            let pfx = encode_mvcc_lock_table_prefix(tid, tbl);
+            let Some(end) = prefix_end(&pfx) else {
+                continue;
+            };
+            let _ = self
+                .visit_puts(&pfx, &end, vis, &mut |uk, val| {
+                    if is_mvcc_lock_key(uk) {
+                        lt.apply_wal_lock_op(uk, Some(val));
+                    }
+                    Ok(true)
+                })
+                .await;
         }
     }
     #[inline]
@@ -845,14 +925,22 @@ impl LsmCore {
     }
     async fn probe_overlapping_ssts(
         &self,
+        manifest: &Manifest,
         ssts: &[SstMeta],
         uk: &[u8],
         read_ts: Lsn,
         point: &PointLookup<'_>,
     ) -> DbResult<Option<(Lsn, EntryValue)>> {
+        let has_clips = !manifest.sst_clips.is_empty();
         let mut best: Option<(Lsn, EntryValue)> = None;
         for sst in ssts.iter().rev() {
             if best.as_ref().is_some_and(|(ts, _)| *ts >= sst.max_ts) {
+                continue;
+            }
+            if has_clips
+                && let Some(clip) = manifest.sst_clips.get(&sst.id)
+                && !clip.allows_key(uk)
+            {
                 continue;
             }
             if uk >= sst.min_user_key.as_ref()
@@ -883,12 +971,13 @@ impl LsmCore {
     ) -> DbResult<Option<(Lsn, EntryValue)>> {
         let point = PointLookup::new(uk, read_ts);
         if let Some(hit) = self
-            .probe_overlapping_ssts(&manifest.l0_ssts, uk, read_ts, &point)
+            .probe_overlapping_ssts(manifest, &manifest.l0_ssts, uk, read_ts, &point)
             .await?
         {
             return Ok(Some(hit));
         }
         // BUG-68: verify level disjointness before single-SST binary search; fall back to full overlap probe if non-disjoint.
+        let has_clips = !manifest.sst_clips.is_empty();
         for level in &manifest.levels {
             if is_level_disjoint(level) {
                 let pos = level.partition_point(|s| s.max_user_key.as_ref() < uk);
@@ -896,6 +985,11 @@ impl LsmCore {
                     && uk >= sst.min_user_key.as_ref()
                     && uk <= sst.max_user_key.as_ref()
                     && sst.min_ts <= read_ts
+                    && (!has_clips
+                        || manifest
+                            .sst_clips
+                            .get(&sst.id)
+                            .is_none_or(|c| c.allows_key(uk)))
                 {
                     let footer = SstReader::load_footer(
                         &self.store,
@@ -909,7 +1003,7 @@ impl LsmCore {
                     }
                 }
             } else if let Some(hit) = self
-                .probe_overlapping_ssts(level, uk, read_ts, &point)
+                .probe_overlapping_ssts(manifest, level, uk, read_ts, &point)
                 .await?
             {
                 return Ok(Some(hit));
@@ -1021,6 +1115,7 @@ impl LsmCore {
             missed.iter().map(|&i| keys[i].as_ref()).min().unwrap(),
             missed.iter().map(|&i| keys[i].as_ref()).max().unwrap(),
         );
+        let has_clips = !manifest.sst_clips.is_empty();
         let mut l0_footers = Vec::with_capacity(manifest.l0_ssts.len());
         for sst in manifest.l0_ssts.iter().rev() {
             if sst.min_ts <= read_ts
@@ -1034,15 +1129,19 @@ impl LsmCore {
                     self.cfg.sst_small_whole_read_bytes,
                 )
                 .await?;
-                l0_footers.push((sst.max_ts, f));
+                let clip = has_clips.then(|| manifest.sst_clips.get(&sst.id)).flatten();
+                l0_footers.push((sst.max_ts, f, clip));
             }
         }
         for idx in missed {
             let uk = &keys[idx];
             let point = PointLookup::new(uk, read_ts);
             let mut best: Option<(Lsn, EntryValue)> = None;
-            for (max_ts, footer) in &l0_footers {
+            for (max_ts, footer, clip) in &l0_footers {
                 if best.as_ref().is_some_and(|(ts, _)| *ts >= *max_ts) {
+                    continue;
+                }
+                if clip.is_some_and(|c| !c.allows_key(uk)) {
                     continue;
                 }
                 if let Some((ts, val)) = footer.lookup(&self.store, &self.cache, &point).await?
@@ -1059,6 +1158,11 @@ impl LsmCore {
                             && uk.as_ref() >= sst.min_user_key.as_ref()
                             && uk.as_ref() <= sst.max_user_key.as_ref()
                             && sst.min_ts <= read_ts
+                            && (!has_clips
+                                || manifest
+                                    .sst_clips
+                                    .get(&sst.id)
+                                    .is_none_or(|c| c.allows_key(uk)))
                         {
                             let footer = SstReader::load_footer(
                                 &self.store,
@@ -1075,7 +1179,7 @@ impl LsmCore {
                             }
                         }
                     } else if let Some(hit) = self
-                        .probe_overlapping_ssts(level, uk, read_ts, &point)
+                        .probe_overlapping_ssts(&manifest, level, uk, read_ts, &point)
                         .await?
                     {
                         best = Some(hit);
@@ -1196,7 +1300,7 @@ impl LsmCore {
             );
         }
         let mut sources = self
-            .build_forward_sources(active, imms, l0, groups, start, end)
+            .build_forward_sources(active, imms, &manifest.sst_clips, l0, groups, start, end)
             .await?;
         // Position every source on its first visible entry and drop empty sources immediately.
         let mut i = 0;
@@ -1294,10 +1398,12 @@ impl LsmCore {
         }
         Ok(c)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn build_forward_sources(
         &self,
         active: Arc<MemTable>,
         imms: Vec<Arc<MemTable>>,
+        sst_clips: &BTreeMap<String, crate::manifest::SstClipMeta>,
         l0_ssts: Vec<SstMeta>,
         lvl_groups: Vec<(Vec<SstMeta>, bool)>,
         start: &[u8],
@@ -1313,8 +1419,9 @@ impl LsmCore {
             }
         }
         let mut eager = l0_ssts;
+        let has_clips = !sst_clips.is_empty();
         for (matching, disjoint) in lvl_groups {
-            if disjoint {
+            if disjoint && !has_clips {
                 sources.push(MergeSource::Concat(Box::new(ConcatSstCursor::new_range(
                     self.store.clone(),
                     self.cache.clone(),
@@ -1327,15 +1434,29 @@ impl LsmCore {
                 eager.extend(matching);
             }
         }
-        for r in open_sst_readers(
+        let eager_ids: Vec<String> = if has_clips {
+            eager.iter().map(|s| s.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        for (idx, r) in open_sst_readers(
             &self.store,
             &self.cache,
             self.cfg.sst_small_whole_read_bytes,
             eager,
         )
         .await?
+        .into_iter()
+        .enumerate()
         {
-            sources.push(MergeSource::Sst(Box::new(r.into_cursor_range(start, end))));
+            if let Some((es, ee)) = if has_clips && let Some(clip) = sst_clips.get(&eager_ids[idx])
+            {
+                clip.clip_range(start, end)
+            } else {
+                (start < end).then_some((start, end))
+            } {
+                sources.push(MergeSource::Sst(Box::new(r.into_cursor_range(es, ee))));
+            }
         }
         Ok(sources)
     }
@@ -1346,11 +1467,17 @@ impl LsmCore {
         after_lsn: Option<Lsn>,
         read_ts: Lsn,
     ) -> OverlappingSsts {
+        let has_clips = !manifest.sst_clips.is_empty();
         let keep = |s: &&SstMeta| {
             s.min_ts <= read_ts
                 && after_lsn.is_none_or(|a| s.max_ts > a)
                 && s.max_user_key.as_ref() >= start
                 && s.min_user_key.as_ref() < end
+                && (!has_clips
+                    || manifest
+                        .sst_clips
+                        .get(&s.id)
+                        .is_none_or(|c| c.overlaps_range(start, end)))
         };
         let l0: Vec<SstMeta> = manifest.l0_ssts.iter().filter(keep).cloned().collect();
         let (mut groups, mut total) = (Vec::with_capacity(manifest.levels.len()), l0.len());
@@ -1440,7 +1567,7 @@ impl LsmCore {
                 .map(|(uk, _, v)| (uk, v))
                 .collect());
         }
-        if active.is_empty() && imms.is_empty() && total == 1 {
+        if active.is_empty() && imms.is_empty() && total == 1 && manifest.sst_clips.is_empty() {
             let single = l0
                 .first()
                 .or_else(|| groups.first().and_then(|(v, _)| v.first()))
@@ -1462,7 +1589,7 @@ impl LsmCore {
                 .collect());
         }
         let sources = self
-            .build_forward_sources(active, imms, l0, groups, start, end)
+            .build_forward_sources(active, imms, &manifest.sst_clips, l0, groups, start, end)
             .await?;
         let mut out = Vec::with_capacity(limit.unwrap_or(0).min(1024));
         self.merge_forward(sources, dropped, after_lsn, read_ts, |uk, val| {
@@ -1533,7 +1660,7 @@ impl LsmCore {
         if imms.is_empty() && total == 0 {
             return Ok(mem_budgeted(&active, dropped));
         }
-        if active.is_empty() && imms.is_empty() && total == 1 {
+        if active.is_empty() && imms.is_empty() && total == 1 && manifest.sst_clips.is_empty() {
             let single = l0
                 .first()
                 .or_else(|| groups.first().and_then(|(v, _)| v.first()))
@@ -1553,7 +1680,7 @@ impl LsmCore {
             return Ok(ScanPage { entries, has_more });
         }
         let sources = self
-            .build_forward_sources(active, imms, l0, groups, start, end)
+            .build_forward_sources(active, imms, &manifest.sst_clips, l0, groups, start, end)
             .await?;
         let mut col = BudgetedCollector::new(max_rows, max_bytes);
         self.merge_forward(sources, dropped, None, read_ts, |uk, val| match val {
@@ -1574,6 +1701,7 @@ impl LsmCore {
             return Ok(Vec::new());
         }
         let (active, imms, manifest) = self.snapshot_for_read(read_ts, None)?;
+        let has_clips = !manifest.sst_clips.is_empty();
         let mut eager: Vec<SstMeta> = manifest
             .l0_ssts
             .iter()
@@ -1581,6 +1709,11 @@ impl LsmCore {
                 s.min_ts <= read_ts
                     && s.max_user_key.as_ref() >= start
                     && s.min_user_key.as_ref() < end
+                    && (!has_clips
+                        || manifest
+                            .sst_clips
+                            .get(&s.id)
+                            .is_none_or(|c| c.overlaps_range(start, end)))
             })
             .cloned()
             .collect();
@@ -1604,12 +1737,18 @@ impl LsmCore {
                     s.min_ts <= read_ts
                         && s.max_user_key.as_ref() >= start
                         && s.min_user_key.as_ref() < end
+                        && (!has_clips
+                            || manifest
+                                .sst_clips
+                                .get(&s.id)
+                                .is_none_or(|c| c.overlaps_range(start, end)))
                 })
                 .rev()
                 .cloned()
                 .collect();
-            // BUG-29b: verify disjointness before using ConcatRevSstCursor so overlapping level SSTs never lose keys.
-            if lvl_ssts.len() > 1
+            // BUG-29b + BUG-V20-4d: verify disjointness & no clips before using ConcatRevSstCursor.
+            if !has_clips
+                && lvl_ssts.len() > 1
                 && lvl_ssts
                     .windows(2)
                     .all(|w| w[0].min_user_key > w[1].max_user_key)
@@ -1629,17 +1768,32 @@ impl LsmCore {
                 eager.extend(lvl_ssts);
             }
         }
-        for r in open_sst_readers(
+        let eager_ids: Vec<String> = if has_clips {
+            eager.iter().map(|s| s.id.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        for (idx, r) in open_sst_readers(
             &self.store,
             &self.cache,
             self.cfg.sst_small_whole_read_bytes,
             eager,
         )
         .await?
+        .into_iter()
+        .enumerate()
         {
-            sources.push(RevScanMergeSource::Sst(Box::new(
-                r.into_cursor_range_rev(start, end, read_ts),
-            )));
+            if let Some((es, ee)) =
+                if has_clips && let Some(clip) = manifest.sst_clips.get(&eager_ids[idx]) {
+                    clip.clip_range(start, end)
+                } else {
+                    (start < end).then_some((start, end))
+                }
+            {
+                sources.push(RevScanMergeSource::Sst(Box::new(
+                    r.into_cursor_range_rev(es, ee, read_ts),
+                )));
+            }
         }
         let (mut heap, mut pvals) = (
             BinaryHeap::with_capacity(sources.len()),
@@ -2043,6 +2197,7 @@ impl PrimaryInner {
             limiter: &self.io_limiter,
             cancel,
             on_manifest,
+            global_gc_safepoint: self.core.effective_mvcc_gc_safepoint(),
         }
     }
     fn emit_manifest_event(&self, manifest_id: u64) {
@@ -2478,9 +2633,11 @@ impl PrimaryStorage {
             cfg.compaction_io_limit_bytes_per_sec,
         );
         let (commit_queue, flush_notify) = (CommitQueue::new(&cfg), Arc::new(Notify::new()));
+        let core = LsmCore::new(cfg, store, cache, active, manifest, max_ts);
+        core.hydrate_locks_from_lsm(max_ts).await;
         let inner = Arc::new(PrimaryInner {
             lease_fence: std::sync::OnceLock::new(),
-            core: LsmCore::new(cfg, store, cache, active, manifest, max_ts),
+            core,
             manifest_coord,
             meta_backend: meta,
             writer_epoch,
@@ -2537,6 +2694,39 @@ impl PrimaryStorage {
         self.inner.fenced.store(true, Ordering::Release);
         self.inner.flush_notify.notify_one();
         self.inner.durable_notify.notify_waiters();
+    }
+    pub fn current_manifest_snapshot(&self) -> Arc<Manifest> {
+        self.inner.core.state.read().manifest.clone()
+    }
+    pub(crate) fn object_store(&self) -> &ObjectStoreClient {
+        &self.inner.core.store
+    }
+    pub(crate) fn object_store_config(&self) -> &simpledb_common::config::ObjectStoreConfig {
+        &self.inner.core.cfg.object_store
+    }
+    pub(crate) async fn install_shared_split_ssts(
+        &self,
+        desc: &SplitSnapshotDescriptor,
+    ) -> DbResult<()> {
+        self.inner.check_unfenced()?;
+        let _cg = self.inner.compaction_lock.lock().await;
+        self.inner.check_unfenced()?;
+        let updated = self
+            .inner
+            .manifest_coord
+            .update(|m| {
+                for sst in &desc.shared_ssts {
+                    let mut cloned = sst.clone();
+                    cloned.level = 0;
+                    m.sst_clips
+                        .insert(cloned.id.clone(), build_clip_meta(desc, &cloned.id));
+                    m.l0_ssts.push(cloned);
+                }
+            })
+            .await?;
+        let mid = self.inner.install_manifest(updated);
+        self.inner.emit_manifest_event(mid);
+        Ok(())
     }
     pub async fn compact_level_with_budget(
         &self,
@@ -3486,6 +3676,30 @@ macro_rules! impl_core_meta_methods {
         fn all_tenant_storage_bytes(&self) -> HashMap<TenantId, u64> {
             self.$($f).+.all_tenant_storage_bytes()
         }
+        fn lock_table(&self) -> Option<&Arc<CellLockTable>> {
+            Some(&self.$($f).+.lock_table)
+        }
+        fn safe_ts(&self) -> u64 {
+            self.$($f).+.safe_ts.load(Ordering::Acquire)
+        }
+        fn set_safe_ts(&self, ts: u64) {
+            self.$($f).+.safe_ts.fetch_max(ts, Ordering::AcqRel);
+        }
+        fn advance_replica_safe_ts(&self, ts: u64, required_primary_lsn: Lsn) -> bool {
+            let vis = self.$($f).+.visible_lsn.load(Ordering::Acquire);
+            if vis < required_primary_lsn {
+                return false;
+            }
+            let eff = self.$($f).+.lock_table.compute_safe_ts(ts);
+            self.$($f).+.safe_ts.fetch_max(eff, Ordering::AcqRel);
+            true
+        }
+        fn global_gc_safepoint(&self) -> u64 {
+            self.$($f).+.global_gc_safepoint.load(Ordering::Acquire)
+        }
+        fn set_global_gc_safepoint(&self, ts: u64) {
+            self.$($f).+.global_gc_safepoint.fetch_max(ts, Ordering::AcqRel);
+        }
     };
 }
 #[async_trait]
@@ -3942,8 +4156,10 @@ impl ReplicaStorage {
             .await
             .ok()
             .flatten();
+        let core = LsmCore::new(cfg, store, cache, active, manifest, vis);
+        core.hydrate_locks_from_lsm(vis).await;
         let replica = Arc::new(Self {
-            core: LsmCore::new(cfg, store, cache, active, manifest, vis),
+            core,
             meta_backend: meta,
             last_wal_seq: AtomicU64::new(last_wal_seq),
             writer_epoch: AtomicU64::new(ep),
@@ -4011,6 +4227,19 @@ impl ReplicaStorage {
     fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
         let active = self.core.state.read().active.clone();
         let (tc, mut tcat) = apply_wal_ops(&active, seg);
+        for rec in &seg.records {
+            for op in &rec.ops {
+                let k = op.key();
+                if is_mvcc_lock_key(k) {
+                    match op {
+                        WriteOp::Put { value, .. } => {
+                            self.core.lock_table.apply_wal_lock_op(k, Some(value))
+                        }
+                        WriteOp::Delete { .. } => self.core.lock_table.apply_wal_lock_op(k, None),
+                    }
+                }
+            }
+        }
         if !seg.dropped_tenants.is_empty() {
             for &(dtid, _) in &seg.dropped_tenants {
                 tcat.record(dtid);
@@ -4100,10 +4329,15 @@ impl ReplicaStorage {
             }
             self.core.visible_lsn.fetch_max(fts, Ordering::AcqRel);
         }
+        let needs_lock_rehydrate = !same_cp && fseq >= cur_seq;
         if reclaim {
             tokio::task::spawn_blocking(move || drop(old_active))
                 .await
                 .map_err(|e| DbError::Internal(format!("reclaiming replica memtable: {e}")))?;
+        }
+        if needs_lock_rehydrate {
+            let vis = self.core.visible_lsn.load(Ordering::Acquire);
+            self.core.hydrate_locks_from_lsm(vis).await;
         }
         Ok(true)
     }

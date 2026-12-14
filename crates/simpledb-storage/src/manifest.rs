@@ -3,13 +3,69 @@ use crate::coord::object_store::ObjectStoreMetadataBackend;
 use crate::store::{ConditionalPutError, ObjectStoreClient};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use simpledb_common::{DbError, DbResult, Epoch, Lsn, TenantId};
-use std::collections::BTreeMap;
+use simpledb_common::{DbError, DbResult, Epoch, Lsn, TableId, TenantId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 const MANIFEST_MAGIC: &[u8; 8] = b"SMDBMNF2";
+const MANIFEST_MAGIC_V3: &[u8; 8] = b"SMDBMNF3";
+
+/// P3 Zero-Copy S3 Online Split metadata: logically clips a shared parent SST to `[clip_start, clip_end)`
+/// and links it to a global refcount entry (`shared_ref_id`) so S3 objects are only retired when all
+/// child Cells have compacted away their references.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SstClipMeta {
+    pub clip_start: Option<Bytes>,
+    pub clip_end: Option<Bytes>,
+    pub shared_ref_id: Option<String>,
+}
+
+impl SstClipMeta {
+    /// R2-SEC-6: Allow `DATA_TAG_MVCC_DATA` (`0x07`) passthrough ONLY for the exact split `(tid, tbl)`!
+    #[inline]
+    fn matches_data_owner(&self, key: &[u8]) -> bool {
+        simpledb_common::codec::is_mvcc_data_prefix(key)
+            && self
+                .clip_start
+                .as_deref()
+                .is_some_and(|s| s.len() >= 14 && key.len() >= 14 && key[..14] == s[..14])
+    }
+
+    #[inline]
+    pub fn allows_key(&self, uk: &[u8]) -> bool {
+        if self.matches_data_owner(uk) {
+            return true;
+        }
+        self.clip_start.as_deref().is_none_or(|s| uk >= s)
+            && self.clip_end.as_deref().is_none_or(|e| uk < e)
+    }
+
+    #[inline]
+    pub fn overlaps_range(&self, start: &[u8], end: &[u8]) -> bool {
+        if self.matches_data_owner(start) {
+            return true;
+        }
+        let lo_ok = self.clip_end.as_deref().is_none_or(|ce| start < ce);
+        let hi_ok = self.clip_start.as_deref().is_none_or(|cs| end > cs);
+        lo_ok && hi_ok
+    }
+
+    #[inline]
+    pub fn clip_range<'a>(
+        &'a self,
+        start: &'a [u8],
+        end: &'a [u8],
+    ) -> Option<(&'a [u8], &'a [u8])> {
+        if self.matches_data_owner(start) {
+            return (start < end).then_some((start, end));
+        }
+        let es = self.clip_start.as_deref().map_or(start, |c| start.max(c));
+        let ee = self.clip_end.as_deref().map_or(end, |c| end.min(c));
+        (es < ee).then_some((es, ee))
+    }
+}
 pub fn manifest_path(id: u64) -> String {
     format!("manifest/{id:020}.manifest")
 }
@@ -104,6 +160,14 @@ pub struct Manifest {
     pub epoch_wal_history: Vec<EpochWalRange>,
     #[serde(default)]
     pub last_flushed_unix_ms: u64,
+    /// P3 Zero-Copy Split per-SST logical clip & shared refcount metadata (excluded from V2 bincode;
+    /// framed under `SMDBMNF3` only when non-empty for 100% V2 backwards compatibility).
+    #[serde(skip)]
+    pub sst_clips: BTreeMap<String, SstClipMeta>,
+    /// Exact set of `(TenantId, TableId)` pairs that have ever flushed a `DATA_TAG_MVCC_LOCK` key to SST,
+    /// enabling O(locks) startup lock hydration with zero object-store I/O on non-lock databases.
+    #[serde(skip)]
+    pub mvcc_lock_tables: BTreeSet<(TenantId, TableId)>,
 }
 fn de_exact<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Option<T> {
     let mut cur = Cursor::new(raw);
@@ -132,6 +196,8 @@ impl Manifest {
             prev_manifest_path,
             epoch_wal_history,
             last_flushed_unix_ms: 0,
+            sst_clips: BTreeMap::new(),
+            mvcc_lock_tables: BTreeSet::new(),
         }
     }
     pub fn initial() -> Self {
@@ -151,6 +217,8 @@ impl Manifest {
             prev_manifest_path: None,
             epoch_wal_history: Vec::new(),
             last_flushed_unix_ms: 0,
+            sst_clips: BTreeMap::new(),
+            mvcc_lock_tables: BTreeSet::new(),
         }
     }
     pub fn empty_replica() -> Self {
@@ -173,15 +241,50 @@ impl Manifest {
     }
     // BUG-66: frame new manifests with magic + CRC32, and enforce exact byte consumption on all legacy tiers.
     pub fn encode(&self) -> DbResult<Bytes> {
-        let body = bincode::serialize(self)
-            .map_err(|e| DbError::Internal(format!("encode manifest: {e}")))?;
+        let (magic, body) = if self.sst_clips.is_empty() && self.mvcc_lock_tables.is_empty() {
+            (
+                MANIFEST_MAGIC,
+                bincode::serialize(self)
+                    .map_err(|e| DbError::Internal(format!("encode manifest: {e}")))?,
+            )
+        } else {
+            (
+                MANIFEST_MAGIC_V3,
+                bincode::serialize(&(self, &self.sst_clips, &self.mvcc_lock_tables))
+                    .map_err(|e| DbError::Internal(format!("encode manifest v3: {e}")))?,
+            )
+        };
         let mut out = BytesMut::with_capacity(12 + body.len());
-        out.put_slice(MANIFEST_MAGIC);
+        out.put_slice(magic);
         out.put_u32_le(crc32fast::hash(&body));
         out.put_slice(&body);
         Ok(out.freeze())
     }
     pub fn decode(raw: &[u8]) -> DbResult<Self> {
+        if let Some(rest) = raw.strip_prefix(MANIFEST_MAGIC_V3) {
+            if rest.len() < 4 {
+                return Err(DbError::Corruption("truncated manifest v3 header".into()));
+            }
+            let crc = u32::from_le_bytes(rest[..4].try_into().unwrap());
+            let body = &rest[4..];
+            if crc32fast::hash(body) != crc {
+                return Err(DbError::Corruption("manifest v3 crc32 mismatch".into()));
+            }
+            if let Some((mut m, clips, lock_tables)) = de_exact::<(
+                Self,
+                BTreeMap<String, SstClipMeta>,
+                BTreeSet<(TenantId, TableId)>,
+            )>(body)
+            {
+                m.sst_clips = clips;
+                m.mvcc_lock_tables = lock_tables;
+                return Ok(m);
+            }
+            let (mut m, clips) = de_exact::<(Self, BTreeMap<String, SstClipMeta>)>(body)
+                .ok_or_else(|| DbError::Corruption("invalid framed manifest v3 body".into()))?;
+            m.sst_clips = clips;
+            return Ok(m);
+        }
         if let Some(rest) = raw.strip_prefix(MANIFEST_MAGIC) {
             if rest.len() < 4 {
                 return Err(DbError::Corruption("truncated manifest header".into()));

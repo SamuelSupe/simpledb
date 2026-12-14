@@ -3,9 +3,12 @@ pub mod config;
 pub mod error;
 pub mod json_schema;
 pub mod jsonb;
+pub mod timestamp;
 pub mod types;
+pub use codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_LOCK, DATA_TAG_MVCC_WRITE};
 pub use error::{DbError, DbResult};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub use timestamp::GlobalTs;
 pub use types::{
     ApiKeyRole, Collation, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_ID, DEFAULT_TENANT_SLUG,
     DataType, DatabaseId, Datum, Durability, Epoch, IndexId, IsolationLevel, Lsn, NodeRole, PathId,

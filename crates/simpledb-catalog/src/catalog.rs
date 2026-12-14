@@ -738,7 +738,30 @@ impl CatalogManager {
                 Err(DbError::TableExists(s.name))
             };
         }
-        s.table_id = self.alloc_object_id(tid, tx, lm).await?;
+        if s.table_id == 0 {
+            s.table_id = self.alloc_object_id(tid, tx, lm).await?;
+        }
+        tx.put(&self.engine, &sc, lm, k, enc_json(&s)?).await?;
+        self.bump_ver(tid, tx, lm).await?;
+        Ok(s)
+    }
+    /// Upsert a distributed table schema onto a Cell using a router-assigned global `table_id`.
+    pub async fn upsert_distributed_table_schema(
+        &self,
+        tid: TenantId,
+        db: &str,
+        mut s: TableSchema,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<TableSchema> {
+        let d = self
+            .lock_db_shared(tid, db, tx, lm)
+            .await?
+            .ok_or_else(|| DbError::DatabaseNotFound(db.into()))?;
+        s.db_id = d.db_id;
+        s.name = s.name.to_ascii_lowercase();
+        let sc = self.scoped(tid);
+        let k = encode_table_key(tid, d.db_id, &s.name);
         tx.put(&self.engine, &sc, lm, k, enc_json(&s)?).await?;
         self.bump_ver(tid, tx, lm).await?;
         Ok(s)

@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use simpledb_common::config::{
-    AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig, DiagnosticsConfig, EtcdConfig,
-    EtcdCoordMode, HaConfig, NodeFileConfig, ObjectStoreConfig, OtelConfig, StorageConfig,
-    TlsConfig, TxnConfig,
+    AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig, DiagnosticsConfig,
+    DistributedConfig, EtcdConfig, EtcdCoordMode, HaConfig, NodeFileConfig, ObjectStoreConfig,
+    OtelConfig, StorageConfig, TlsConfig, TsoMode, TxnConfig,
 };
 use simpledb_common::{Datum, Durability, TenantContext};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
@@ -445,12 +445,32 @@ enum Command {
         topology_storage: Option<String>,
         #[arg(long)]
         otlp_traces_endpoint: Option<String>,
+        /// Enable SimpleDB v2.0 distributed partitioned tables, native cross-shard 2PC & global SQL execution.
+        #[arg(long, env = "SIMPLEDB_DISTRIBUTED", default_value_t = false)]
+        distributed: bool,
+        /// Enable 1-RTT Percolator Async Commit for cross-shard 2PC transactions (default true when --distributed).
+        #[arg(long, env = "SIMPLEDB_ASYNC_COMMIT", default_value_t = true)]
+        async_commit: bool,
+        /// Optional standalone TSO server endpoint (omit to use embedded TSO leader in Router).
+        #[arg(long, env = "SIMPLEDB_TSO_ENDPOINT")]
+        tso_endpoint: Option<String>,
         #[command(flatten)]
         coord: CoordArgs,
         #[command(flatten)]
         tls: ServerTlsArgs,
         #[command(flatten)]
         upstream_tls: ClientTlsArgs,
+    },
+    /// Run a dedicated standalone Global TSO (Timestamp Oracle) server for large distributed clusters.
+    Tso {
+        #[arg(long, default_value = "127.0.0.1:8010")]
+        listen: SocketAddr,
+        #[arg(long, default_value_t = 3_000)]
+        window_ms: u64,
+        #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+        #[command(flatten)]
+        coord: CoordArgs,
     },
     Standalone {
         #[arg(long, default_value = "127.0.0.1:8000")]
@@ -645,6 +665,9 @@ async fn main() -> Result<()> {
             ha_storage,
             topology_storage,
             otlp_traces_endpoint,
+            distributed,
+            async_commit,
+            tso_endpoint,
             coord,
             tls,
             upstream_tls,
@@ -659,6 +682,18 @@ async fn main() -> Result<()> {
                     ha_storage.as_ref().map(|_| CoordinatorConfig::ObjectStore)
                 }
             };
+            let dist_cfg = distributed.then(|| DistributedConfig {
+                enabled: true,
+                async_commit,
+                tso_mode: match tso_endpoint {
+                    Some(ep) => TsoMode::Remote {
+                        endpoints: vec![ep],
+                    },
+                    None => TsoMode::Embedded,
+                },
+                internal_auth_token: admin_token.clone(),
+                ..DistributedConfig::default()
+            });
             let router = start_router_node_with_options(
                 listen,
                 primary.clone(),
@@ -677,6 +712,7 @@ async fn main() -> Result<()> {
                         service_name: "simpledb-router".into(),
                         ..OtelConfig::default()
                     }),
+                    distributed: dist_cfg,
                 },
             )
             .await?;
@@ -687,6 +723,97 @@ async fn main() -> Result<()> {
             );
             shutdown_signal().await;
             router.shutdown().await;
+        }
+        Command::Tso {
+            listen,
+            window_ms,
+            admin_token,
+            coord,
+        } => {
+            use axum::{
+                Json, Router,
+                extract::{DefaultBodyLimit, State},
+                http::{HeaderMap, StatusCode},
+                routing::post,
+            };
+            use simpledb_common::timestamp::GlobalTs;
+            use simpledb_common::{DbError, const_time_eq};
+            use simpledb_server::internal_dist::INTERNAL_HDR_TOKEN;
+            use simpledb_server::protocol::{ApiError, extract_bearer_token, header_str};
+            use simpledb_tso::{
+                EtcdTsoBackend, MemoryTsoBackend, TsoAdvanceRequest, TsoAllocRequest,
+                TsoAllocResponse, TsoServer, TsoWindowBackend,
+            };
+            use std::sync::Arc;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            let bound = format!("http://{}", listener.local_addr()?);
+            let backend: Arc<dyn TsoWindowBackend> =
+                if coord.coord_backend == Some(CoordBackendArg::Etcd) || coord.has_etcd_overrides()
+                {
+                    let ecfg = coord.to_etcd_config("_global")?;
+                    EtcdTsoBackend::connect(&ecfg, &bound, 6).await?
+                } else {
+                    MemoryTsoBackend::new(0)
+                };
+            let srv = TsoServer::start(backend, window_ms).await?;
+            let check_auth = |tok: &Option<String>, h: &HeaderMap| -> Result<(), ApiError> {
+                match tok.as_deref() {
+                    Some("") => Err(ApiError(DbError::Unauthorized(
+                        "TSO disabled: empty admin_token".into(),
+                    ))),
+                    Some(exp) => {
+                        let given =
+                            header_str(h, INTERNAL_HDR_TOKEN).or_else(|| extract_bearer_token(h));
+                        if given.is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())) {
+                            Ok(())
+                        } else {
+                            Err(ApiError(DbError::Unauthorized(
+                                "invalid internal TSO auth token".into(),
+                            )))
+                        }
+                    }
+                    None => Ok(()),
+                }
+            };
+            let state = (srv.clone(), admin_token);
+            let app = Router::new()
+                .route(
+                    "/internal/tso/alloc",
+                    post(
+                        move |State((s, tok)): State<(Arc<TsoServer>, Option<String>)>,
+                              h: HeaderMap,
+                              Json(r): Json<TsoAllocRequest>| async move {
+                            check_auth(&tok, &h)?;
+                            match s.allocate_batch(r.count).await {
+                                Ok((first, count)) => Ok(Json(TsoAllocResponse {
+                                    first_ts: first.as_u64(),
+                                    count,
+                                })),
+                                Err(e) => Err(ApiError(e)),
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/internal/tso/advance",
+                    post(
+                        move |State((s, tok)): State<(Arc<TsoServer>, Option<String>)>,
+                              h: HeaderMap,
+                              Json(r): Json<TsoAdvanceRequest>| async move {
+                            check_auth(&tok, &h)?;
+                            s.try_advance_at_least(GlobalTs(r.min_ts))
+                                .map_err(ApiError)?;
+                            Ok::<_, ApiError>(StatusCode::OK)
+                        },
+                    ),
+                )
+                .layer(DefaultBodyLimit::max(64 * 1024))
+                .with_state(state);
+            tracing::info!("SimpleDB TSO Leader listening on {bound} (window_ms={window_ms})");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+            srv.shutdown();
         }
         Command::Standalone {
             listen,

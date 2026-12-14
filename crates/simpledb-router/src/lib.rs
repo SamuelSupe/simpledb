@@ -1,5 +1,8 @@
+pub mod dist_exec;
+pub mod dist_txn;
 pub mod pool;
 pub mod proxy;
+pub use dist_txn::DistributedRuntime;
 pub use pool::{
     CellPool, CellTopology, CellTopologyView, NodeStatusView, NodeTarget, PersistedCellSpec,
     PersistedRouterTopology, ROUTER_TOPOLOGY_OBJECT_PATH, ROUTER_TOPOLOGY_VERSION_PREFIX,

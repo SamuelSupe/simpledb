@@ -19,6 +19,30 @@ pub enum StatementKind {
     UseDatabase,
     Prepared,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedPartitionKind {
+    Hash {
+        columns: Vec<String>,
+        algo: simpledb_catalog::HashAlgo,
+        num_partitions: u32,
+    },
+    Key {
+        columns: Vec<String>,
+        num_partitions: u32,
+    },
+    Range {
+        column: String,
+        /// `(partition_name, Some(expr_sql) | None for MAXVALUE)`
+        ranges: Vec<(String, Option<String>)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPartitionClause {
+    pub kind: ParsedPartitionKind,
+    pub partition_group: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ExtendedCommand {
     RenameIndex {
@@ -43,6 +67,29 @@ pub enum ExtendedCommand {
     ShowCreateDatabase {
         database: String,
     },
+    ShowPartitions {
+        database: Option<String>,
+        table: String,
+    },
+    ExplainDistributed {
+        inner_sql: String,
+    },
+    SplitPartition {
+        database: Option<String>,
+        table: String,
+        target_partition: String,
+        split_at_sql: String,
+        left_name: String,
+        right_name: String,
+        target_cell: Option<String>,
+    },
+    CreateGlobalIndex {
+        unique: bool,
+        index_name: String,
+        database: Option<String>,
+        table: String,
+        columns: Vec<String>,
+    },
 }
 #[derive(Debug, Clone)]
 pub struct ParsedSql {
@@ -50,6 +97,7 @@ pub struct ParsedSql {
     pub inverted_index_hint: bool,
     pub max_execution_time_ms: Option<u64>,
     pub extended: Option<ExtendedCommand>,
+    pub partition_clause: Option<ParsedPartitionClause>,
 }
 fn skip_quoted(sql: &str, mut pos: usize) -> usize {
     let (b, q) = (sql.as_bytes(), sql.as_bytes()[pos]);
@@ -484,9 +532,11 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> {
             inverted_index_hint: false,
             max_execution_time_ms,
             extended: Some(ext),
+            partition_clause: None,
         });
     }
-    let (rewritten, inverted_index_hint) = preprocess_extended_mysql(sql)?;
+    let (sql_no_part, partition_clause) = extract_partition_clause(sql)?;
+    let (rewritten, inverted_index_hint) = preprocess_extended_mysql(&sql_no_part)?;
     if max_execution_time_ms.is_none() {
         max_execution_time_ms = extract_max_execution_time_hint(&rewritten);
     }
@@ -524,6 +574,7 @@ pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> {
         inverted_index_hint,
         max_execution_time_ms,
         extended: None,
+        partition_clause,
     })
 }
 #[derive(Debug, Default)]
@@ -882,6 +933,33 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> {
                 (Some(unquote_ident(d)), unquote_ident(t))
             })
     };
+    if eq(0, "EXPLAIN") && eq(1, "DISTRIBUTED") {
+        if let Some((_, end_pos)) = find_keyword_seq_span(sql, &["EXPLAIN", "DISTRIBUTED"]) {
+            let inner = sql[end_pos..].trim().trim_end_matches(';').trim();
+            if !inner.is_empty() {
+                return Some(ExtendedCommand::ExplainDistributed {
+                    inner_sql: inner.to_string(),
+                });
+            }
+        }
+    }
+    // ALTER TABLE [db.]tbl SPLIT PARTITION p0 AT (<expr>) INTO (PARTITION p0_a, PARTITION p0_b [ON CELL 'c2'])
+    if toks.len() >= 10 && eq(0, "ALTER") && eq(1, "TABLE") && eq(3, "SPLIT") && eq(4, "PARTITION")
+    {
+        if let Some(cmd) = parse_split_partition_cmd(sql) {
+            return Some(cmd);
+        }
+    }
+    // CREATE GLOBAL [UNIQUE] INDEX idx ON [db.]tbl (c1, c2)
+    if toks.len() >= 6
+        && eq(0, "CREATE")
+        && eq(1, "GLOBAL")
+        && ((eq(2, "INDEX")) || (eq(2, "UNIQUE") && eq(3, "INDEX")))
+    {
+        if let Some(cmd) = parse_create_global_index_cmd(sql) {
+            return Some(cmd);
+        }
+    }
     if toks.len() == 8
         && eq(0, "ALTER")
         && eq(1, "TABLE")
@@ -899,6 +977,17 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> {
     }
     if !eq(0, "SHOW") {
         return None;
+    }
+    if toks.len() >= 4 && eq(1, "PARTITIONS") && (eq(2, "FROM") || eq(2, "IN")) {
+        let (db_q, table) = split_qual(&toks[3]);
+        return Some(ExtendedCommand::ShowPartitions {
+            database: if toks.len() >= 6 && (eq(4, "FROM") || eq(4, "IN")) {
+                Some(unquote_ident(&toks[5]))
+            } else {
+                db_q
+            },
+            table,
+        });
     }
     if toks.len() == 2 && eq(1, "ENGINES") {
         return Some(ExtendedCommand::ShowEngines);
@@ -1122,4 +1211,368 @@ fn find_lhs_start(before: &str) -> usize {
         i -= 1;
     }
     0
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let (mut depth, mut i) = (0i32, open_idx);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => i = skip_quoted(s, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn split_top_level_csv(s: &str) -> Vec<String> {
+    let (mut parts, bytes, mut start, mut depth, mut i) = (Vec::new(), s.as_bytes(), 0, 0i32, 0);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => i = skip_quoted(s, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 0 => {
+                let p = s[start..i].trim();
+                if !p.is_empty() {
+                    parts.push(p.to_string());
+                }
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    parts
+}
+
+/// Extract trailing `PARTITION GROUP <g>` and/or `PARTITION BY HASH|KEY|RANGE ...` from CREATE TABLE SQL.
+pub fn extract_partition_clause(sql: &str) -> DbResult<(String, Option<ParsedPartitionClause>)> {
+    if !has_kw(sql, &["CREATE", "TABLE"]) && !has_kw(sql, &["CREATE", "TEMPORARY", "TABLE"]) {
+        return Ok((sql.to_string(), None));
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Locate the closing `)` of the column definition list so we never touch column definitions.
+    let Some(first_open) = trimmed.find('(') else {
+        return Ok((sql.to_string(), None));
+    };
+    let Some(cols_close) = find_matching_paren(trimmed, first_open) else {
+        return Ok((sql.to_string(), None));
+    };
+    let tail = &trimmed[cols_close + 1..];
+    let pg_span = find_keyword_seq_span(tail, &["PARTITION", "GROUP"]);
+    let pb_span = find_keyword_seq_span(tail, &["PARTITION", "BY"]);
+    if pg_span.is_none() && pb_span.is_none() {
+        return Ok((sql.to_string(), None));
+    }
+
+    let mut cut_at = tail.len();
+    let mut partition_group = None;
+    if let Some((ps, pe)) = pg_span {
+        cut_at = cut_at.min(ps);
+        let rest = tail[pe..].trim_start();
+        let end_tok = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == ';')
+            .unwrap_or(rest.len());
+        let raw_g = &rest[..end_tok];
+        partition_group = Some(unquote_sql_string(raw_g).unwrap_or_else(|| unquote_ident(raw_g)));
+    }
+
+    let Some((bs, be)) = pb_span else {
+        return Err(DbError::SyntaxError(
+            "PARTITION GROUP requires a PARTITION BY clause".into(),
+        ));
+    };
+    cut_at = cut_at.min(bs);
+    let after_by = tail[be..].trim();
+    let kind = parse_partition_by_tail(after_by)?;
+    let clean_sql = format!("{}{}", &trimmed[..=cols_close], tail[..cut_at].trim_end());
+    Ok((
+        clean_sql,
+        Some(ParsedPartitionClause {
+            kind,
+            partition_group,
+        }),
+    ))
+}
+
+fn parse_partition_by_tail(tail: &str) -> DbResult<ParsedPartitionKind> {
+    let mut w = SqlWords::new(tail);
+    let Some((_, kind_end, kind_tok, _, _)) = w.next_word() else {
+        return Err(DbError::SyntaxError(
+            "expected HASH, KEY, or RANGE after PARTITION BY".into(),
+        ));
+    };
+    let rest = tail[kind_end..].trim_start();
+    // Optional HASH_FMIX / HASH_CONSISTENT or standard HASH
+    if kind_tok.eq_ignore_ascii_case("HASH") || kind_tok.eq_ignore_ascii_case("KEY") {
+        let Some(open) = rest.find('(') else {
+            return Err(DbError::SyntaxError(
+                "PARTITION BY HASH/KEY requires (column_list)".into(),
+            ));
+        };
+        let Some(close) = find_matching_paren(rest, open) else {
+            return Err(DbError::SyntaxError(
+                "unclosed parenthesis in PARTITION BY HASH/KEY".into(),
+            ));
+        };
+        let cols: Vec<String> = split_top_level_csv(&rest[open + 1..close])
+            .into_iter()
+            .map(|c| unquote_ident(c.trim()))
+            .filter(|c| !c.is_empty())
+            .collect();
+        if cols.is_empty() {
+            return Err(DbError::SyntaxError(
+                "PARTITION BY HASH/KEY requires at least one column".into(),
+            ));
+        }
+        let after_cols = rest[close + 1..].trim();
+        let num_partitions =
+            if let Some((_, pe)) = find_keyword_seq_span(after_cols, &["PARTITIONS"]) {
+                let mut nw = SqlWords::new(&after_cols[pe..]);
+                let Some((_, _, num_s, _, _)) = nw.next_word() else {
+                    return Err(DbError::SyntaxError(
+                        "expected integer count after PARTITIONS".into(),
+                    ));
+                };
+                num_s.parse::<u32>().map_err(|_| {
+                    DbError::SyntaxError(format!("invalid PARTITIONS count '{num_s}'"))
+                })?
+            } else {
+                16
+            };
+        if kind_tok.eq_ignore_ascii_case("KEY") {
+            Ok(ParsedPartitionKind::Key {
+                columns: cols,
+                num_partitions,
+            })
+        } else {
+            let algo = if has_kw(after_cols, &["CONSISTENT"]) {
+                simpledb_catalog::HashAlgo::ConsistentFmix
+            } else {
+                simpledb_catalog::HashAlgo::ModInt
+            };
+            Ok(ParsedPartitionKind::Hash {
+                columns: cols,
+                algo,
+                num_partitions,
+            })
+        }
+    } else if kind_tok.eq_ignore_ascii_case("RANGE") {
+        // Support `RANGE (col)` and `RANGE COLUMNS (col)` (R2-SEC-4: UTF-8 boundary safe!)
+        let rest_r = if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("COLUMNS"))
+        {
+            rest[7..].trim_start()
+        } else {
+            rest
+        };
+        let Some(open) = rest_r.find('(') else {
+            return Err(DbError::SyntaxError(
+                "PARTITION BY RANGE requires (column)".into(),
+            ));
+        };
+        let Some(close) = find_matching_paren(rest_r, open) else {
+            return Err(DbError::SyntaxError(
+                "unclosed parenthesis in PARTITION BY RANGE column".into(),
+            ));
+        };
+        let col = unquote_ident(rest_r[open + 1..close].trim());
+        let defs_part = rest_r[close + 1..].trim_start();
+        let Some(d_open) = defs_part.find('(') else {
+            return Err(DbError::SyntaxError(
+                "PARTITION BY RANGE requires (PARTITION ... VALUES LESS THAN (...))".into(),
+            ));
+        };
+        let Some(d_close) = find_matching_paren(defs_part, d_open) else {
+            return Err(DbError::SyntaxError(
+                "unclosed parenthesis in RANGE partition definitions".into(),
+            ));
+        };
+        let mut ranges = Vec::new();
+        for item in split_top_level_csv(&defs_part[d_open + 1..d_close]) {
+            let mut iw = SqlWords::new(&item);
+            let Some((_, _, kw, _, _)) = iw.next_word() else {
+                continue;
+            };
+            if !kw.eq_ignore_ascii_case("PARTITION") {
+                return Err(DbError::SyntaxError(format!(
+                    "expected PARTITION in RANGE list, got '{kw}'"
+                )));
+            }
+            let Some((_, name_end, pname_raw, _, _)) = iw.next_word() else {
+                return Err(DbError::SyntaxError("missing RANGE partition name".into()));
+            };
+            let pname = unquote_ident(pname_raw);
+            let rem = item[name_end..].trim();
+            let Some((_, vlt_end)) = find_keyword_seq_span(rem, &["VALUES", "LESS", "THAN"]) else {
+                return Err(DbError::SyntaxError(format!(
+                    "RANGE partition '{pname}' missing VALUES LESS THAN"
+                )));
+            };
+            let bound_str = rem[vlt_end..].trim();
+            if bound_str.eq_ignore_ascii_case("MAXVALUE")
+                || bound_str.eq_ignore_ascii_case("(MAXVALUE)")
+            {
+                ranges.push((pname, None));
+            } else if bound_str.starts_with('(')
+                && let Some(bc) = find_matching_paren(bound_str, 0)
+            {
+                let inner = bound_str[1..bc].trim();
+                if inner.eq_ignore_ascii_case("MAXVALUE") {
+                    ranges.push((pname, None));
+                } else {
+                    ranges.push((pname, Some(inner.to_string())));
+                }
+            } else {
+                ranges.push((pname, Some(bound_str.to_string())));
+            }
+        }
+        if ranges.is_empty() {
+            return Err(DbError::SyntaxError(
+                "PARTITION BY RANGE requires at least one partition".into(),
+            ));
+        }
+        Ok(ParsedPartitionKind::Range {
+            column: col,
+            ranges,
+        })
+    } else {
+        Err(DbError::Unsupported(format!(
+            "unsupported PARTITION BY strategy '{kind_tok}' (expected HASH, KEY, or RANGE)"
+        )))
+    }
+}
+
+fn parse_split_partition_cmd(sql: &str) -> Option<ExtendedCommand> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let (_, sp_end) = find_keyword_seq_span(trimmed, &["SPLIT", "PARTITION"])?;
+    let before = trimmed[..find_keyword_seq_span(trimmed, &["SPLIT", "PARTITION"])?.0].trim();
+    let btoks = split_simple_tokens(before)?;
+    if btoks.len() != 3
+        || !btoks[0].eq_ignore_ascii_case("ALTER")
+        || !btoks[1].eq_ignore_ascii_case("TABLE")
+    {
+        return None;
+    }
+    let (database, table) = btoks[2]
+        .split_once('.')
+        .map_or((None, unquote_ident(&btoks[2])), |(d, t)| {
+            (Some(unquote_ident(d)), unquote_ident(t))
+        });
+    let after = trimmed[sp_end..].trim();
+    let mut w = SqlWords::new(after);
+    let (_, p_end, target_raw, _, _) = w.next_word()?;
+    let target_partition = unquote_ident(target_raw);
+    let rest = after[p_end..].trim();
+    let (_, at_end) = find_keyword_seq_span(rest, &["AT"])?;
+    let after_at = rest[at_end..].trim_start();
+    let at_close = find_matching_paren(after_at, 0)?;
+    let split_at_sql = after_at[1..at_close].trim().to_string();
+    let after_val = after_at[at_close + 1..].trim();
+    let (_, into_end) = find_keyword_seq_span(after_val, &["INTO"])?;
+    let into_rest = after_val[into_end..].trim_start();
+    let into_close = find_matching_paren(into_rest, 0)?;
+    let parts = split_top_level_csv(&into_rest[1..into_close]);
+    if parts.len() != 2 {
+        return None;
+    }
+    let extract_part = |s: &str| -> Option<(String, Option<String>)> {
+        let mut pw = SqlWords::new(s);
+        let (_, _, kw, _, _) = pw.next_word()?;
+        if !kw.eq_ignore_ascii_case("PARTITION") {
+            return None;
+        }
+        let (_, ne, name, _, _) = pw.next_word()?;
+        let rem = s[ne..].trim();
+        let cell = find_keyword_seq_span(rem, &["ON", "CELL"]).and_then(|(_, ce)| {
+            let cs = rem[ce..].trim();
+            unquote_sql_string(cs).or_else(|| Some(unquote_ident(cs)))
+        });
+        Some((unquote_ident(name), cell))
+    };
+    let (left_name, _) = extract_part(&parts[0])?;
+    let (right_name, target_cell) = extract_part(&parts[1])?;
+    Some(ExtendedCommand::SplitPartition {
+        database,
+        table,
+        target_partition,
+        split_at_sql,
+        left_name,
+        right_name,
+        target_cell,
+    })
+}
+
+fn parse_create_global_index_cmd(sql: &str) -> Option<ExtendedCommand> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let open = trimmed.find('(')?;
+    let close = find_matching_paren(trimmed, open)?;
+    let header = trimmed[..open].trim();
+    let htoks = split_simple_tokens(header)?;
+    let (unique, idx_pos) = if htoks.len() >= 5
+        && htoks[0].eq_ignore_ascii_case("CREATE")
+        && htoks[1].eq_ignore_ascii_case("GLOBAL")
+        && htoks[2].eq_ignore_ascii_case("UNIQUE")
+        && htoks[3].eq_ignore_ascii_case("INDEX")
+    {
+        (true, 4usize)
+    } else if htoks.len() >= 4
+        && htoks[0].eq_ignore_ascii_case("CREATE")
+        && htoks[1].eq_ignore_ascii_case("GLOBAL")
+        && htoks[2].eq_ignore_ascii_case("INDEX")
+    {
+        (false, 3usize)
+    } else {
+        return None;
+    };
+    if htoks.len() != idx_pos + 3 || !htoks[idx_pos + 1].eq_ignore_ascii_case("ON") {
+        return None;
+    }
+    let index_name = unquote_ident(&htoks[idx_pos]);
+    let (database, table) = htoks[idx_pos + 2]
+        .split_once('.')
+        .map_or((None, unquote_ident(&htoks[idx_pos + 2])), |(d, t)| {
+            (Some(unquote_ident(d)), unquote_ident(t))
+        });
+    let columns: Vec<String> = split_top_level_csv(&trimmed[open + 1..close])
+        .into_iter()
+        .map(|c| unquote_ident(c.trim()))
+        .filter(|c| !c.is_empty())
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+    Some(ExtendedCommand::CreateGlobalIndex {
+        unique,
+        index_name,
+        database,
+        table,
+        columns,
+    })
 }

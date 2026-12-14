@@ -128,7 +128,7 @@ impl AppState {
     pub fn swap_runtime(&self, next: Arc<NodeRuntime>) {
         *self.runtime.write() = next;
     }
-    fn is_primary_fenced(&self, rt: &NodeRuntime) -> bool {
+    pub(crate) fn is_primary_fenced(&self, rt: &NodeRuntime) -> bool {
         self.ha_demoted.load(Ordering::Acquire)
             || rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced())
     }
@@ -732,7 +732,7 @@ impl TenantReq {
         resp
     }
 }
-async fn authenticate_tenant(
+pub(crate) async fn authenticate_tenant(
     state: &AppState,
     rt: &NodeRuntime,
     headers: &HeaderMap,
@@ -1326,7 +1326,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(RequestDecompressionLayer::new())
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(crate::internal_dist::build_internal_dist_routes(Arc::new(
+            state,
+        )))
 }
 fn validate_tx_token(state: &AppState, rt: &NodeRuntime, raw: &str) -> Result<TxId, ApiError> {
     let tok = TxToken::decode(raw)?;
@@ -2323,6 +2326,7 @@ async fn handle_health(State(s): State<AppState>) -> (StatusCode, Json<HealthRes
             visible_lsn: rt.sql.storage().visible_lsn(),
             writer_epoch: rt.sql.storage().writer_epoch(),
             active_txns: rt.sql.txn_manager().active_txn_count(),
+            safe_ts: rt.sql.storage().safe_ts(),
         }),
     )
 }

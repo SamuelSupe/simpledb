@@ -3,6 +3,7 @@ pub mod auth_quota;
 pub mod diagnostics;
 pub mod dump;
 pub mod ha;
+pub mod internal_dist;
 pub mod metrics;
 pub mod migration;
 pub mod oidc;

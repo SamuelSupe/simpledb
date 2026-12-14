@@ -269,7 +269,7 @@ impl Default for TenantQuota {
         }
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantContext {
     pub tenant_id: TenantId,
     pub tenant_slug: String,
@@ -1303,8 +1303,60 @@ impl Hash for Datum {
         self.canonical_parts().hash(s);
     }
 }
+#[derive(Serialize)]
+enum DatumBinRef<'a> {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    Decimal([u8; 16]),
+    String(&'a str),
+    Bytes(&'a [u8]),
+    Date(i32),
+    Timestamp(i64),
+    Jsonb(&'a [u8]),
+    Enum(u16, &'a str),
+    UInt64(u64),
+    WideDecimal(String),
+}
+
+#[derive(Deserialize)]
+enum DatumBinOwned {
+    Null,
+    Bool(bool),
+    Int64(i64),
+    Float64(f64),
+    Decimal([u8; 16]),
+    String(String),
+    Bytes(Vec<u8>),
+    Date(i32),
+    Timestamp(i64),
+    Jsonb(Vec<u8>),
+    Enum(u16, String),
+    UInt64(u64),
+    WideDecimal(String),
+}
+
 impl Serialize for Datum {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            let wire = match self {
+                Self::Null => DatumBinRef::Null,
+                Self::Bool(b) => DatumBinRef::Bool(*b),
+                Self::Int64(i) => DatumBinRef::Int64(*i),
+                Self::Float64(f) => DatumBinRef::Float64(*f),
+                Self::Decimal(d) => DatumBinRef::Decimal(d.serialize()),
+                Self::String(v) => DatumBinRef::String(v),
+                Self::Bytes(b) => DatumBinRef::Bytes(b),
+                Self::Date(v) => DatumBinRef::Date(*v),
+                Self::Timestamp(v) => DatumBinRef::Timestamp(*v),
+                Self::Jsonb(j) => DatumBinRef::Jsonb(j.as_bytes()),
+                Self::Enum(idx, v) => DatumBinRef::Enum(*idx, v),
+                Self::UInt64(u) => DatumBinRef::UInt64(*u),
+                Self::WideDecimal(d) => DatumBinRef::WideDecimal(d.to_plain_string()),
+            };
+            return wire.serialize(s);
+        }
         match self {
             Self::WideDecimal(d) => s.serialize_str(&d.to_plain_string()),
             Self::UInt64(u) => s.serialize_u64(*u),
@@ -1324,6 +1376,28 @@ impl Serialize for Datum {
 }
 impl<'de> Deserialize<'de> for Datum {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if !d.is_human_readable() {
+            return match DatumBinOwned::deserialize(d)? {
+                DatumBinOwned::Null => Ok(Self::Null),
+                DatumBinOwned::Bool(b) => Ok(Self::Bool(b)),
+                DatumBinOwned::Int64(i) => Ok(Self::Int64(i)),
+                DatumBinOwned::Float64(f) => Ok(Self::Float64(f)),
+                DatumBinOwned::Decimal(raw) => Ok(Self::Decimal(Decimal::deserialize(raw))),
+                DatumBinOwned::String(s) => Ok(Self::String(s)),
+                DatumBinOwned::Bytes(b) => Ok(Self::Bytes(Bytes::from(b))),
+                DatumBinOwned::Date(v) => Ok(Self::Date(v)),
+                DatumBinOwned::Timestamp(v) => Ok(Self::Timestamp(v)),
+                DatumBinOwned::Jsonb(b) => Jsonb::from_bytes(Bytes::from(b))
+                    .map(Self::Jsonb)
+                    .map_err(serde::de::Error::custom),
+                DatumBinOwned::Enum(idx, v) => Ok(Self::Enum(idx, v)),
+                DatumBinOwned::UInt64(u) => Ok(Self::UInt64(u)),
+                DatumBinOwned::WideDecimal(s) => s
+                    .parse::<BigDecimal>()
+                    .map(Self::WideDecimal)
+                    .map_err(serde::de::Error::custom),
+            };
+        }
         struct DatumVisitor;
         impl<'de> serde::de::Visitor<'de> for DatumVisitor {
             type Value = Datum;
