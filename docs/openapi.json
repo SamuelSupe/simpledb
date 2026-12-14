@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.9.2",
+    "version": "1.9.3",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -45,13 +45,15 @@
       "QueryResponse": {
         "type": "object",
         "properties": {
-          "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "data_type": { "type": "string" } } } },
+          "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "type": { "type": "string" } } } },
           "rows": { "type": "array", "items": { "type": "array", "items": {} } },
           "rows_affected": { "type": "integer" },
           "last_insert_id": { "type": ["integer", "null"], "description": "First generated ID, or the last explicit auto-increment value if the statement generated none" },
           "lsn": { "type": "integer", "description": "Actual read snapshot or write commit LSN" },
           "node_role": { "type": "string", "enum": ["primary", "replica", "router"] },
-          "execution_time_ms": { "type": "number" }
+          "execution_ms": { "type": "number", "description": "Elapsed time for the request" },
+          "new_database": { "type": "string" },
+          "results": { "type": "array", "description": "Present for multiple statements only. One result per statement in execution order. Top-level rows and columns are empty. The summary reports total rows_affected, maximum lsn and last non-null last_insert_id.", "items": { "$ref": "#/components/schemas/QueryResponse" } }
         }
       },
       "ApiError": {
@@ -63,7 +65,8 @@
               "code": { "type": "integer" },
               "sql_state": { "type": "string" },
               "message": { "type": "string" },
-              "retryable": { "type": "boolean" }
+              "retryable": { "type": "boolean" },
+              "statement_index": { "type": "integer", "minimum": 1, "description": "One-based position of the failing statement in a SQL script" }
             }
           }
         }
@@ -93,14 +96,14 @@
       "post": {
         "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
-        "summary": "Execute a single SQL statement (DQL, DML, DDL, SAVEPOINT, EXPLAIN)",
-        "description": "Send LOCK TABLES and UNLOCK TABLES individually with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors. SET NAMES utf8mb4 accepts quoted and unquoted charset names without a session. The HTTP connection charset is fixed at utf8mb4.",
+        "summary": "Execute a SQL statement or a semicolon-separated script",
+        "description": "Submit up to 4096 statements in sql. The server executes them in order and stops at the first error, returning error.statement_index. Prior autocommit writes remain committed. Positional parameters span the entire request. Queries take separate snapshots unless a transaction or snapshot is specified. Send prepared commands and transaction control separately. Use LOCK TABLES and UNLOCK TABLES with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors. SET NAMES utf8mb4 accepts quoted and unquoted charset names without a session. The HTTP connection charset is fixed at utf8mb4.",
         "security": [{ "TenantApiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryRequest" } } } },
         "responses": {
           "200": { "description": "Query succeeded", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryResponse" } } } },
           "400": { "description": "SQL / constraint error", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
-          "409": { "description": "Deadlock / serialization conflict (retryable)" },
+          "409": { "description": "Constraint violation or transaction conflict. See error.retryable.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
           "503": { "description": "Read-only / LSN lag / migrating (retryable)" }
         }
       }

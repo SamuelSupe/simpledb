@@ -526,6 +526,12 @@ async fn run_repl(conn: ConnOpts) -> Result<()> {
     Ok(())
 }
 fn print_query_result(resp: &Value) {
+    if let Some(results) = resp["results"].as_array() {
+        for result in results {
+            print_query_result(result);
+        }
+        return;
+    }
     let (cols, rows) = (
         resp["columns"].as_array().cloned().unwrap_or_default(),
         resp["rows"].as_array().cloned().unwrap_or_default(),
@@ -752,6 +758,10 @@ fn is_json_type(ct: &str) -> bool {
     ct.trim().eq_ignore_ascii_case("JSON")
 }
 fn is_safe_ro_retry_sql(sql: &str) -> bool {
+    // A later statement may commit a write even when the first one is a SELECT.
+    if sql.trim_end().trim_end_matches(';').contains(';') {
+        return false;
+    }
     let first = sql.split_whitespace().next().unwrap_or("");
     if !matches!(
         first.to_ascii_uppercase().as_str(),

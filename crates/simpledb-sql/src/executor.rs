@@ -99,6 +99,8 @@ pub struct ExecutionOutput {
     pub lsn: Lsn,
     pub new_database: Option<String>,
     pub executed_ddl: bool,
+    /// One output per statement for a SQL script. Empty for a single statement.
+    pub results: Vec<ExecutionOutput>,
 }
 impl ExecutionOutput {
     pub fn empty_ok(lsn: Lsn) -> Self {
@@ -110,6 +112,7 @@ impl ExecutionOutput {
             lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         }
     }
     pub fn affected(rows_affected: u64, last_insert_id: Option<u64>, lsn: Lsn) -> Self {
@@ -121,6 +124,7 @@ impl ExecutionOutput {
             lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         }
     }
 }
@@ -862,6 +866,7 @@ pub fn execute_statement<'a>(
                     lsn: ro_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 })
             }
             Statement::ShowViews { show_options, .. } => {
@@ -3752,6 +3757,7 @@ async fn project_returning_rows(
         lsn,
         new_database: None,
         executed_ddl: false,
+        results: Vec::new(),
     })
 }
 async fn find_insert_conflict(
@@ -8021,6 +8027,7 @@ async fn try_fast_single_table_agg(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: ocoercs,
@@ -8360,6 +8367,7 @@ async fn try_fast_single_table_group_agg(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: vec![Collation::Utf8mb4Bin; n],
             coercibilities: vec![Coercibility::Default; n],
@@ -8726,6 +8734,7 @@ async fn try_fast_single_table_group_agg(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: vec![Collation::Utf8mb4Bin; n],
         coercibilities: vec![Coercibility::Default; n],
@@ -8837,6 +8846,7 @@ async fn try_fast_covering_inverted_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Default; n_cols],
@@ -8869,6 +8879,7 @@ async fn try_fast_covering_inverted_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Default; n_cols],
@@ -8935,6 +8946,7 @@ async fn try_fast_covering_inverted_select(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: vec![Coercibility::Default; n_cols],
@@ -9062,6 +9074,7 @@ async fn try_fast_covering_btree_eq_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Column; n_cols],
@@ -9144,6 +9157,7 @@ async fn try_fast_covering_btree_eq_select(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: vec![Coercibility::Column; n_cols],
@@ -9979,6 +9993,7 @@ async fn execute_select_query(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: out_collations,
         coercibilities: out_coercibilities,

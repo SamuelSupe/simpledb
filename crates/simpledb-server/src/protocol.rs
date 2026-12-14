@@ -96,6 +96,8 @@ pub struct QueryResponse {
     pub execution_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_database: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<QueryResponse>,
 }
 impl QueryResponse {
     pub fn from_output(o: ExecutionOutput, node_role: NodeRole, execution_ms: f64) -> Self {
@@ -108,6 +110,11 @@ impl QueryResponse {
             node_role,
             execution_ms,
             new_database: o.new_database,
+            results: o
+                .results
+                .into_iter()
+                .map(|r| Self::from_output(r, node_role, 0.0))
+                .collect(),
         }
     }
 }
@@ -487,6 +494,8 @@ pub struct ErrorBody {
     pub sql_state: String,
     pub message: String,
     pub retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement_index: Option<usize>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
@@ -500,6 +509,11 @@ impl From<DbError> for ApiError {
 }
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        self.at_statement(None)
+    }
+}
+impl ApiError {
+    pub(crate) fn at_statement(self, statement_index: Option<usize>) -> Response {
         let e = self.0;
         let status =
             StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -511,6 +525,7 @@ impl IntoResponse for ApiError {
                     sql_state: e.sql_state().into(),
                     message: e.to_string(),
                     retryable: e.is_retryable(),
+                    statement_index,
                 },
             }),
         )

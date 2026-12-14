@@ -52,6 +52,16 @@ func runFullSuite(t *testing.T, c *Client) {
 		t.Fatalf("expected ColumnMeta.DataType='INT' from wire 'type' field, got %+v", sel.Columns)
 	}
 
+	script, err := c.Query(ctx, "SELECT ? AS msg; SELECT COUNT(*) FROM go_sdk_items", []any{"a;b"}, nil)
+	if err != nil || len(script.Results) != 2 || script.Results[0].Rows[0][0] != "a;b" || script.Results[1].Rows[0][0] != int64(2) {
+		t.Fatalf("unexpected script results: %+v, err: %v", script, err)
+	}
+
+	_, err = c.Query(ctx, "SELECT 1; INSERT INTO go_sdk_items VALUES (1, 'dup', 0); DELETE FROM go_sdk_items", nil, nil)
+	if failure, ok := err.(*Error); !ok || failure.Code != 1062 || failure.StatementIndex != 2 {
+		t.Fatalf("expected duplicate key in statement 2, got %v", err)
+	}
+
 	// Pipelined QueryBatch
 	qb, err := c.QueryBatch(ctx, []Statement{
 		{SQL: "SELECT COUNT(*) FROM go_sdk_items"},

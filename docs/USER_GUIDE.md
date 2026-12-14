@@ -531,7 +531,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Read-Preference` | 请求 | 读路由策略：`auto`（默认）、`primary`、`replica`（无健康副本返回 `503`）。 |
 | `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
 | `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
-| `X-DB-Timeout-Ms` | 请求 | 单条 SQL 语句执行超时（毫秒），也可通过请求体 `timeout_ms` 或 `/*+ MAX_EXECUTION_TIME(N) */` 指定。 |
+| `X-DB-Timeout-Ms` | 请求 | 整个查询请求的超时（毫秒），也可通过请求体 `timeout_ms` 指定。可用 `/*+ MAX_EXECUTION_TIME(N) */` 缩短单条语句的限时。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
 | `X-DB-Tenant-Suspended` | 响应 | 当租户处于暂停/迁移切流状态返回 `403` 时附带 `1`，供多 Cell Router 精准触发跨 Cell 拓扑同步与重定向（普通 RBAC/ReadOnly `403` 不附带此头）。 |
@@ -661,7 +661,7 @@ simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
 
 | 方法与路径 | 说明 |
 |---|---|
-| `POST /v1/query` | 单条参数化 SQL 查询：`{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
+| `POST /v1/query` | 执行单条参数化 SQL 或以分号分隔的多条 SQL，按顺序返回结果 |
 | `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | 固定持久化快照的分批逻辑导出会话：复用 `pin_snapshot` 防 Compaction 回收，按主键/隐式 `_rowid` 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照（Router 自动路由至 Primary） |
@@ -675,6 +675,32 @@ simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
 | `GET /v1/health` / `GET /v1/ready` | 节点健康检查与当前 `visible_lsn` / `writer_epoch`（被围栏降级时返回 `503`） |
 | `GET /v1/metrics` | Prometheus 文本格式指标 |
 | `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 规范与交互式文档页面 |
+
+#### 一次提交多条 SQL
+
+从 v1.9.3 起，可将多条语句放在同一个 `sql` 字符串里。请先升级数据库节点、路由和客户端 SDK。下面的示例在空库中调用三次 `POST /v1/query`，依次建表并写入数据、替换索引、查询分页和总数。字符串、带引号的标识符和注释中的分号不会分隔语句。
+
+```python
+from simpledb_sdk import SimpleDbClient
+
+db = SimpleDbClient("http://127.0.0.1:8000")
+db.query('''CREATE TABLE test_multi_sql (
+    seq INT PRIMARY KEY, scriptSetId VARCHAR(64), KEY SCRIPT_TASK_ID (scriptSetId)
+);
+INSERT INTO test_multi_sql VALUES (1, 'a;b'), (2, 'b'), (3, 'c');''')
+db.query('''ALTER TABLE test_multi_sql DROP INDEX SCRIPT_TASK_ID;
+ALTER TABLE test_multi_sql ADD INDEX SCRIPT_SET_ID (scriptSetId);''')
+page, count = db.query('''SELECT seq, scriptSetId FROM test_multi_sql ORDER BY seq LIMIT 2 OFFSET 0;
+SELECT COUNT('*') AS `totalCount` FROM test_multi_sql;''').results
+assert page.rows == [[1, "a;b"], [2, "b"]]
+assert count.columns[0]["name"] == "totalCount" and count.rows == [[3]]
+```
+
+- 单条语句仍返回顶层 `columns` 和 `rows`。多条语句的顶层这两个数组为空，`results` 按执行顺序为每条语句保留一个结果，包括建表和写入。顶层 `rows_affected` 为合计值，`lsn` 为最大值，`last_insert_id` 取最后一个非空值。Python DB-API 用 `cursor.nextset()` 切换到下一项。
+- 共享一个参数数组。`?` 按整段 SQL 中出现的顺序取值，`$1` 始终引用第一个参数。`USE` 会改变后续语句的当前库。每次最多提交 4096 条非空语句，共享请求超时和结果内存预算，按语句数计入配额。
+- 首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 `error.statement_index`。自动提交时，先前成功的写入保留。用相同的 `Idempotency-Key` 和相同请求重试时，已有提交记录的写入不会重复执行，查询会重新读取数据。
+- 多条查询默认各自读取快照。分页与总数需要同一快照时，请使用可重复读事务。传入 `X-Tx-ID` 时沿用已有事务，DDL 仍会隐式提交。需要整批 DML 一起回滚时可使用 `/v1/tx/batch`。
+- 事务控制和预处理语句请单独发送。流式查询、预处理接口以及批量接口的每一项仍只接收一条语句。表锁仍需在同一 `X-DB-Session-ID` 下执行。
 
 #### `curl` 事务调用示例
 

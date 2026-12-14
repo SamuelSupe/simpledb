@@ -8,6 +8,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [1.9.3] - 2026-12-14
+
+### MySQL compatibility
+
+- Execute semicolon-separated SQL in one `POST /v1/query` request. Results appear in statement order, including DDL and DML acknowledgements. Single statements retain their existing response shape.
+- Stop at the first error and report its original code and one-based `error.statement_index`. Earlier autocommit writes remain committed.
+- Expose all results through the Rust, Python, Go, Java and TypeScript SDKs, the CLI and Python DB-API `cursor.nextset()`.
+- Route read-only scripts to eligible replicas and mixed scripts to the primary. Reusing the same request and `Idempotency-Key` skips writes with saved commit records and reruns reads.
+
+### Upgrade
+
+- Upgrade database nodes, routers and clients before using scripts. Clients that only read top-level `rows` must switch to `results` for multi-statement requests. See the [English example](docs/USER_GUIDE_EN.md#multiple-statements-in-one-request) or [中文示例](docs/USER_GUIDE.md#一次提交多条-sql).
+- Rust callers constructing `QueryResult` or `SdkError::Server` directly should include `results` or `statement_index`, respectively. For single statements use `Vec::new()` and `None`.
+
 ## [1.9.2] - 2026-12-14
 
 ### MySQL compatibility

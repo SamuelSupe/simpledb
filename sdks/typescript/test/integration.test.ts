@@ -31,6 +31,14 @@ describe("SimpleDB TypeScript SDK live integration", { skip: !URL }, () => {
     }
     assert.ok(replicaReads >= 4, `expected majority replica RYW reads, got ${replicaReads}/8`);
 
+    const script = await db.query("SELECT ? AS msg; SELECT COUNT(*) FROM ts_orders", ["a;b"]);
+    assert.deepEqual(script.results?.map(r => r.rows), [[["a;b"]], [[8]]]);
+
+    await assert.rejects(
+      db.query("SELECT 1; INSERT INTO ts_orders (id) VALUES (1); DELETE FROM ts_orders"),
+      (err: unknown) => err instanceof SimpleDbError && err.code === 1062 && err.statementIndex === 2,
+    );
+
     // 2. Pipelined read-only queryBatch -> Replica
     const batch = await db.queryBatch([
       { sql: "SELECT qty FROM ts_orders WHERE id = ?", params: [1] },

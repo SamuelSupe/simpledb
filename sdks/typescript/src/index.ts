@@ -28,6 +28,7 @@ export interface QueryResult {
   node_role: NodeRole;
   execution_ms: number;
   new_database?: string;
+  results?: QueryResult[];
 }
 
 export interface QueryBatchResult {
@@ -91,6 +92,7 @@ interface ErrorEnvelope {
     sql_state?: string;
     message?: string;
     retryable?: boolean;
+    statement_index?: number;
   };
 }
 
@@ -99,14 +101,16 @@ export class SimpleDbError extends Error {
   readonly code: number;
   readonly sqlState: string;
   readonly retryable: boolean;
+  readonly statementIndex?: number;
 
-  constructor(httpStatus: number, code: number, sqlState: string, message: string, retryable: boolean) {
+  constructor(httpStatus: number, code: number, sqlState: string, message: string, retryable: boolean, statementIndex?: number) {
     super(`SimpleDB error (HTTP ${httpStatus}, code=${code}, sql_state=${sqlState}): ${message}`);
     this.name = "SimpleDbError";
     this.httpStatus = httpStatus;
     this.code = code;
     this.sqlState = sqlState;
     this.retryable = retryable;
+    this.statementIndex = statementIndex;
   }
 }
 
@@ -593,7 +597,7 @@ export class SimpleDbClient {
     const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
-    const idem = opts.idempotencyKey ?? (looksLikeWrite(sql) ? randomUuid() : undefined);
+    const idem = opts.idempotencyKey ?? (sql.includes(";") || looksLikeWrite(sql) ? randomUuid() : undefined);
     if (idem) extra["idempotency-key"] = idem;
 
     const res = await this._requestJson<QueryResult>("POST", "/v1/query", extra, { sql, params: normalizeSqlParams(params) }, true);
@@ -841,6 +845,7 @@ function parseServerError(status: number, raw: string): SimpleDbError {
         parsed.error.sql_state ?? "HY000",
         parsed.error.message ?? raw,
         Boolean(parsed.error.retryable),
+        parsed.error.statement_index,
       );
     }
   } catch {

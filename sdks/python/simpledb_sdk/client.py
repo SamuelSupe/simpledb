@@ -29,6 +29,7 @@ class SimpleDbError(Exception):
         sql_state: str,
         message: str,
         retryable: bool = False,
+        statement_index: Optional[int] = None,
     ) -> None:
         super().__init__(
             f"SimpleDB error (HTTP {http_status}, code={code}, sql_state={sql_state}): {message}"
@@ -38,6 +39,7 @@ class SimpleDbError(Exception):
         self.sql_state = sql_state
         self.message = message
         self.retryable = retryable
+        self.statement_index = statement_index
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,7 @@ class QueryResult:
     node_role: str
     execution_ms: float
     new_database: Optional[str] = None
+    results: List[QueryResult] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "QueryResult":
@@ -88,6 +91,7 @@ class QueryResult:
             node_role=str(data.get("node_role", "primary")),
             execution_ms=float(data.get("execution_ms", 0.0)),
             new_database=data.get("new_database"),
+            results=[cls.from_dict(r) for r in data.get("results", [])],
         )
 
 
@@ -170,7 +174,25 @@ def _strip_leading_sql_noise(sql: str) -> str:
             return s
 
 
+_SQL_DELIMITERS = re.compile(
+    r"""'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|`(?:``|[^`])*`|/\*.*?\*/|(?:\#|--(?=\s|$))[^\n]*|;""",
+    re.DOTALL,
+)
+
+
 def _looks_like_write(sql: str) -> bool:
+    # A leading SELECT does not make the whole request safe on a read-only connection.
+    start = 0
+    if ";" in sql:
+        for token in _SQL_DELIMITERS.finditer(sql):
+            if token.group() == ";":
+                if _statement_looks_like_write(sql[start:token.start()]):
+                    return True
+                start = token.end()
+    return _statement_looks_like_write(sql[start:])
+
+
+def _statement_looks_like_write(sql: str) -> bool:
     trimmed = _strip_leading_sql_noise(sql)
     if not trimmed:
         return False
@@ -257,6 +279,7 @@ def _parse_server_error(status: int, raw: bytes) -> SimpleDbError:
                 sql_state=str(err.get("sql_state", "HY000")),
                 message=str(err.get("message", text)),
                 retryable=bool(err.get("retryable", False)),
+                statement_index=err.get("statement_index"),
             )
     except ValueError:
         pass

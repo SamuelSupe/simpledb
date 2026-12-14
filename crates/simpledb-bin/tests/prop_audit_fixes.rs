@@ -1127,7 +1127,7 @@ proptest! {
         let wd = Datum::from_json_param(&json!({"$smdb_decimal": "12345678901234567890123456789012345.12"}));
         let wire = serde_json::to_value(WireDatum(&wd)).unwrap();
         prop_assert_eq!(wire, json!({"$smdb_decimal": "12345678901234567890123456789012345.12"}));
-        let err = SdkError::Server { http_status: status, code: 0, sql_state: "HY000".into(), message: "m".into(), retryable };
+        let err = SdkError::Server { http_status: status, code: 0, sql_state: "HY000".into(), message: "m".into(), retryable, statement_index: None };
         prop_assert_eq!(err.is_safe_to_retry_after_commit(), retryable && matches!(status, 409 | 429));
         let q1 = format!("{cmt}INSERT INTO t VALUES (1)");
         let q2 = format!("{cmt}EXPLAIN ANALYZE DELETE FROM t");

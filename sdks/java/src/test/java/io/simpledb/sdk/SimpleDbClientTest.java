@@ -32,6 +32,18 @@ public final class SimpleDbClientTest {
         check(sel.rows.size() == 1 && "beta".equals(sel.rows.get(0).get(1)), label + ": RYW select");
         check(sel.columns.size() == 3 && "INT".equals(sel.columns.get(0).dataType()), label + ": wire 'type' column meta");
 
+        QueryResult script = client.query("SELECT ? AS msg; SELECT COUNT(*) FROM java_sdk_items", List.of("a;b"));
+        check(script.results.size() == 2, label + ": two statement results");
+        check("a;b".equals(script.results.get(0).rows.get(0).get(0)), label + ": bound value");
+        check(((Number) script.results.get(1).rows.get(0).get(0)).longValue() == 2, label + ": count");
+
+        try {
+            client.query("SELECT 1; INSERT INTO java_sdk_items VALUES (1, 'dup', 0); DELETE FROM java_sdk_items");
+            throw new AssertionError("Expected duplicate key in statement 2");
+        } catch (SimpleDbError err) {
+            check(err.code() == 1062 && Integer.valueOf(2).equals(err.statementIndex()), label + ": script error");
+        }
+
         List<QueryResult> batch = client.queryBatch(List.of(
                 new SimpleDbClient.Statement("SELECT COUNT(*) FROM java_sdk_items"),
                 new SimpleDbClient.Statement("SELECT SUM(qty) FROM java_sdk_items")

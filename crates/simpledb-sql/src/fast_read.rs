@@ -1114,6 +1114,7 @@ pub(crate) async fn execute_fast_read(
                 lsn: snap_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             }))
         }
 
@@ -1143,6 +1144,7 @@ pub(crate) async fn execute_fast_read(
                     lsn: snap_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 }));
             }
             let keys: Vec<Bytes> = ids
@@ -1194,6 +1196,7 @@ pub(crate) async fn execute_fast_read(
                 lsn: snap_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             }))
         }
 
@@ -1220,6 +1223,7 @@ pub(crate) async fn execute_fast_read(
                     lsn: snap_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 }));
             }
             let start_k = encode_row_key(tid, ts.table_id, &[Datum::Int64(lo_v)]);
@@ -1279,6 +1283,7 @@ pub(crate) async fn execute_fast_read(
                 lsn: snap_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             }))
         }
 
@@ -1307,6 +1312,7 @@ pub(crate) async fn execute_fast_read(
                     lsn: snap_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 }));
             }
             let cached = inv.cached_path_id.load(Ordering::Acquire);
@@ -1332,6 +1338,7 @@ pub(crate) async fn execute_fast_read(
                         lsn: snap_lsn,
                         new_database: None,
                         executed_ddl: false,
+                        results: Vec::new(),
                     }));
                 };
                 inv.cached_path_id
@@ -1393,6 +1400,7 @@ pub(crate) async fn execute_fast_read(
                 lsn: snap_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             }))
         }
 
@@ -1411,6 +1419,7 @@ pub(crate) async fn execute_fast_read(
                     lsn: snap_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 }));
             }
             let normalized = bt.collation.normalizes_keys();
@@ -1505,6 +1514,7 @@ pub(crate) async fn execute_fast_read(
                 lsn: snap_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             }))
         }
         _ => Ok(None),

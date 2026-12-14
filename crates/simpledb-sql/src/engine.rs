@@ -27,6 +27,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod script;
+
+/// Durable idempotency payload shared by whole-request and script-step replies.
+/// Older, whole-request entries do not have a script marker.
+#[derive(Serialize, Deserialize)]
+pub struct IdemEnvelope<T = serde_json::Value> {
+    pub h: String,
+    pub b: T,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub script_step: bool,
+}
+
 const MAX_PREPARED_PER_TENANT: usize = 256;
 type OutIdem = Option<(
     String,
@@ -553,7 +565,7 @@ impl SqlEngine {
         let plan = self.parse_cached(sql)?;
         if plan.parsed.statements.len() != 1 {
             return Err(DbError::SemanticError(
-                "use /v1/tx/batch to execute multiple statements in one request".into(),
+                "this operation requires a single SQL statement".into(),
             ));
         }
         let Some(Statement::CreateIndex(ci)) = plan.parsed.statements.first().cloned() else {
@@ -756,6 +768,12 @@ impl SqlEngine {
         sql: &str,
         params: &[Datum],
     ) -> DbResult<ExecutionOutput> {
+        if let Some(parts) = crate::parser::split_sql_statements(sql)? {
+            let mut out = ExecutionOutput::empty_ok(0);
+            // Keep the script's state machine off the single-statement future.
+            Box::pin(self.execute_script(tenant, opts, &parts, params, None, &mut out)).await?;
+            return Ok(out);
+        }
         self.execute_with_idem(tenant, opts, sql, params, None)
             .await
     }
@@ -816,7 +834,7 @@ impl SqlEngine {
             }
             if plan.parsed.statements.len() > 1 {
                 return Err(DbError::SemanticError(
-                    "use /v1/tx/batch to execute multiple statements in one request".into(),
+                    "this operation requires a single SQL statement".into(),
                 ));
             }
             let is_mut = matches!(plan.kind, StatementKind::Write | StatementKind::Ddl);

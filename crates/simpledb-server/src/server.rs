@@ -52,6 +52,8 @@ use simpledb_common::{
     ApiKeyRole, DEFAULT_TENANT_SLUG, DbError, DbResult, IsolationLevel, Lsn, NodeRole, RbacRole,
     TenantContext, TenantId, TenantStatus, TxId, TxToken,
 };
+use simpledb_sql::engine::IdemEnvelope;
+use simpledb_sql::parser::{MAX_BATCH_STATEMENTS, split_sql_statements};
 use simpledb_sql::{QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
 use simpledb_storage::{
     ClaimedLease, LeaseBackend, PrimaryStorage, ReplicaStorage, StorageEngine, build_lease_backend,
@@ -315,11 +317,6 @@ impl Drop for IdemLockGuard {
             .remove_if(&self.key, |_, a| Arc::strong_count(a) <= 1);
     }
 }
-#[derive(Serialize, Deserialize)]
-struct IdemEnvelope {
-    h: String,
-    b: serde_json::Value,
-}
 struct Sha256Writer(Sha256);
 impl std::io::Write for Sha256Writer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -340,6 +337,7 @@ fn wrap_idem(h: &str, b: &serde_json::Value) -> Bytes {
         serde_json::to_vec(&IdemEnvelope {
             h: h.into(),
             b: b.clone(),
+            script_step: false,
         })
         .unwrap_or_default(),
     )
@@ -609,6 +607,11 @@ impl TenantReq {
                             .into(),
                     )));
                 }
+                if env.script_step {
+                    // The first durable step owns the request key. Resume under the
+                    // same guard instead of returning just that step as the reply.
+                    return Ok(Ok(Some((ik, guard))));
+                }
                 if scope == "query_stream"
                     && let serde_json::Value::String(ndjson) = env.b
                 {
@@ -675,6 +678,16 @@ impl TenantReq {
         self.err_resp_with_lsn(state, span, e, 0)
     }
     fn err_resp_with_lsn(&self, state: &AppState, span: &str, e: DbError, lsn: Lsn) -> Response {
+        self.statement_error(state, span, e, lsn, None)
+    }
+    fn statement_error(
+        &self,
+        state: &AppState,
+        span: &str,
+        e: DbError,
+        lsn: Lsn,
+        index: Option<usize>,
+    ) -> Response {
         state.otel.record_span_with(&self.tc, span, 2, false, || {
             vec![
                 ("db.system".into(), "simpledb".into()),
@@ -683,7 +696,7 @@ impl TenantReq {
                 ("error.message".into(), e.to_string()),
             ]
         });
-        let mut resp = ApiError(e).into_response();
+        let mut resp = ApiError(e).at_statement(index);
         if lsn > 0 {
             self.attach(&mut resp, lsn);
         } else {
@@ -1506,19 +1519,28 @@ fn finish_single_sql(
     let resp = crate::protocol::encode_query_response_json(&out, tr.rt.role, ms);
     tr.finish_ok(state, span_route, (db, label), (rows, lsn), resp)
 }
-const MAX_BATCH_STATEMENTS: usize = 4096;
+
 async fn handle_query(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
 ) -> Result<Response, ApiError> {
-    let (mut tr, stmt_kind) = begin_sql_req(
-        &state,
-        &headers,
-        &req.sql,
-        resolve_wait_lsn(&headers, req.min_lsn, req.as_of_lsn),
-    )
-    .await?;
+    let parts = split_sql_statements(&req.sql)?;
+    let wait = resolve_wait_lsn(&headers, req.min_lsn, req.as_of_lsn);
+    let (mut tr, stmt_kind) = if let Some(parts) = &parts {
+        let kind = classify_sql(&req.sql);
+        let tr = TenantReq::begin_with_lsn(
+            &state,
+            &headers,
+            kind != StatementKind::ReadOnly,
+            Some(parts.len() as u32),
+            wait,
+        )
+        .await?;
+        (tr, kind)
+    } else {
+        begin_sql_req(&state, &headers, &req.sql, wait).await?
+    };
     let is_write = matches!(stmt_kind, StatementKind::Write | StatementKind::Ddl);
     let mut opts = parse_query_opts(&state, &tr.rt, &headers, &req, None, !tr.is_write)?;
     let (db, async_ddl) = (
@@ -1546,6 +1568,57 @@ async fn handle_query(
         (None, None)
     };
     opts.idempotency_key = scoped_ik.clone();
+    if let Some(parts) = parts {
+        let mut out = simpledb_sql::ExecutionOutput::empty_ok(0);
+        let result = tr
+            .rt
+            .sql
+            .execute_script(
+                &tr.tenant,
+                opts,
+                &parts,
+                &req.params,
+                idem_eff.as_deref(),
+                &mut out,
+            )
+            .await;
+        let mut current_db = db.as_str();
+        let mut rows = 0;
+        for (&stmt, result) in parts.iter().zip(&out.results) {
+            if result.executed_ddl {
+                state.diagnostics.record_audit(
+                    "ddl.execute",
+                    &tr.tenant.principal,
+                    Some(tr.tenant.tenant_slug.clone()),
+                    current_db,
+                    "ok",
+                    stmt,
+                );
+            }
+            if let Some(ndb) = &result.new_database {
+                current_db = ndb;
+            }
+            rows += result.rows.len() as u64;
+        }
+        if let Err(err) = result {
+            return Ok(tr.statement_error(
+                &state,
+                "simpledb.query",
+                err,
+                out.lsn,
+                Some(out.results.len() + 1),
+            ));
+        }
+        let lsn = out.lsn;
+        let response = QueryResponse::from_output(out, tr.rt.role, tr.exec_ms());
+        return Ok(tr.finish_ok(
+            &state,
+            ("simpledb.query", "/v1/query"),
+            (&db, &req.sql),
+            (rows, lsn),
+            Json(response).into_response(),
+        ));
+    }
     let exec_res = if stmt_kind == StatementKind::Ddl
         && opts.tx_id.is_none()
         && opts.as_of_lsn.is_none()
@@ -1576,7 +1649,7 @@ async fn handle_query(
     } else {
         tr.rt
             .sql
-            .execute(&tr.tenant, opts, &req.sql, &req.params)
+            .execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, None)
             .await
     };
     Ok(finish_single_sql(
@@ -1672,7 +1745,7 @@ async fn handle_query_batch(
         let out = match tr
             .rt
             .sql
-            .execute(
+            .execute_with_idem(
                 &tr.tenant,
                 QueryRequestOpts {
                     session_id: sql_session_header(&headers)?,
@@ -1687,6 +1760,7 @@ async fn handle_query_batch(
                 },
                 &q.sql,
                 &q.params,
+                None,
             )
             .await
         {
@@ -1813,7 +1887,7 @@ async fn handle_query_stream(
     } else {
         tr.rt
             .sql
-            .execute(&tr.tenant, opts, &req.sql, &req.params)
+            .execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, None)
             .await
     } {
         Ok(o) => o,
