@@ -4,20 +4,20 @@ use crate::expr::{
     normalize_datum_for_collation, object_name_last,
 };
 use crate::parser::parse_sql;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use rust_decimal::prelude::ToPrimitive;
 use simpledb_catalog::{
     ColumnDef, IndexDef, IndexKind, IndexState, InvertedIndexOptions, TableSchema,
 };
 use simpledb_common::codec::{
-    BlobRef, StoredCell, decode_row_datums, encode_blob_key, encode_index_key,
-    encode_inverted_index_key, encode_pk_suffix, encode_row_cells, encode_row_key_from_pk_bytes,
-    encode_table_row_prefix, prefix_end,
+    BlobRef, StoredCell, decode_row_datums, encode_blob_key, encode_datum_memcomparable,
+    encode_index_key, encode_inverted_index_key, encode_pk_suffix, encode_row_cells,
+    encode_row_key_from_pk_bytes, encode_table_row_prefix, prefix_end,
 };
 use simpledb_common::jsonb::{CanonicalJsonVal, Jsonb};
 use simpledb_common::types::CanonicalNum;
-use simpledb_common::{DataType, Datum, DbError, DbResult, Lsn, Row};
+use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, Lsn, Row};
 use simpledb_txn::{LockMode, Transaction};
 use sqlparser::ast::{CreateIndex, Expr, visit_expressions};
 use std::cmp::Ordering;
@@ -517,7 +517,7 @@ async fn find_unique_conflict_pks_scoped(
         {
             continue;
         }
-        let vals = eval_index_values(schema, idx, row)?;
+        let (vals, _) = eval_index_values(schema, idx, row)?;
         if vals.iter().any(Datum::is_null) {
             continue;
         }
@@ -711,17 +711,17 @@ pub async fn maintain_index_entry(
     let tid = ctx.scoped.tenant_id();
     match &idx.kind {
         IndexKind::BTree | IndexKind::Functional { .. } => {
-            // For single-column non-unique case-insensitive string B-Tree indexes, store a compact
-            // original-case payload (`[1]` when exact match with normalized key, `[2]||orig` otherwise)
-            // so covering B-Tree queries (`SELECT id, city WHERE city = ?`) preserve exact casing
+            // For single-column non-unique normalized string B-Tree indexes, store a compact
+            // original-value payload (`[1]` when exact match with normalized key, `[2]||orig` otherwise)
+            // so covering B-Tree queries (`SELECT id, city WHERE city = ?`) preserve the original text
             // without any primary-table lookup (while legacy empty-value SSTs fall back cleanly).
-            let ci_str_col =
+            let normalized_str_col =
                 if matches!(idx.kind, IndexKind::BTree) && !idx.is_unique && idx.columns.len() == 1
                 {
                     schema.column_index(&idx.columns[0]).filter(|&ci| {
                         let c = &schema.columns[ci];
                         matches!(c.data_type, DataType::Varchar(_) | DataType::Text)
-                            && c.collation.is_case_insensitive()
+                            && c.collation.normalizes_keys()
                     })
                 } else {
                     None
@@ -730,7 +730,7 @@ pub async fn maintain_index_entry(
                 let Some(row) = r else {
                     return Ok(None);
                 };
-                let vals = eval_index_values(schema, idx, row)?;
+                let (vals, originals) = eval_index_values(schema, idx, row)?;
                 if idx.is_unique && vals.iter().any(Datum::is_null) {
                     return Ok(None);
                 }
@@ -743,7 +743,7 @@ pub async fn maintain_index_entry(
                 );
                 let val = if idx.is_unique {
                     Bytes::copy_from_slice(epk)
-                } else if let Some(ci) = ci_str_col {
+                } else if let Some(ci) = normalized_str_col {
                     match (&row[ci], vals.first()) {
                         (Datum::String(orig), Some(Datum::String(norm))) => {
                             if orig == norm {
@@ -758,7 +758,7 @@ pub async fn maintain_index_entry(
                         _ => Bytes::new(),
                     }
                 } else {
-                    Bytes::new()
+                    originals
                 };
                 Ok(Some((key, val)))
             };
@@ -983,21 +983,34 @@ pub(crate) fn canonicalize_functional_datum(val: Datum) -> Datum {
         o => o,
     }
 }
-fn eval_index_values(schema: &TableSchema, idx: &IndexDef, row: &Row) -> DbResult<Vec<Datum>> {
-    match &idx.kind {
-        IndexKind::BTree => idx
-            .columns
-            .iter()
-            .map(|c| {
+fn eval_index_values(
+    schema: &TableSchema,
+    idx: &IndexDef,
+    row: &Row,
+) -> DbResult<(Vec<Datum>, Bytes)> {
+    let mut originals = BytesMut::new();
+    let values = match &idx.kind {
+        IndexKind::BTree => {
+            let mut values = Vec::with_capacity(idx.columns.len());
+            for (slot, c) in idx.columns.iter().enumerate() {
                 let ci = schema
                     .column_index(c)
                     .ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
-                Ok(normalize_datum_for_collation(
-                    &row[ci],
-                    schema.columns[ci].collation,
-                ))
-            })
-            .collect(),
+                let collation = schema.columns[ci].collation;
+                // Composite non-unique keys have a spare value. Store (slot, original)
+                // only for padded strings so index-only scans can return exact text.
+                if !idx.is_unique
+                    && idx.columns.len() > 1
+                    && collation == Collation::MysqlBin
+                    && matches!(&row[ci], Datum::String(s) if s.ends_with(' '))
+                {
+                    originals.extend_from_slice(&(slot as u32).to_be_bytes());
+                    encode_datum_memcomparable(&row[ci], &mut originals);
+                }
+                values.push(normalize_datum_for_collation(&row[ci], collation));
+            }
+            values
+        }
         IndexKind::Functional { expr_sql } => {
             let (parsed, compiled) = (parse_single_expr(expr_sql)?, compiled_table_eval(schema)?);
             let mut val = eval_expr(&parsed, row, &compiled.scope)?;
@@ -1007,13 +1020,14 @@ fn eval_index_values(schema: &TableSchema, idx: &IndexDef, row: &Row) -> DbResul
             {
                 val = j.as_ref().to_datum();
             }
-            Ok(vec![normalize_datum_for_collation(
+            vec![normalize_datum_for_collation(
                 &canonicalize_functional_datum(val),
                 expr_collation(&parsed, &compiled.scope),
-            )])
+            )]
         }
-        _ => Ok(Vec::new()),
-    }
+        _ => Vec::new(),
+    };
+    Ok((values, originals.freeze()))
 }
 fn eval_multivalued_elems(
     schema: &TableSchema,

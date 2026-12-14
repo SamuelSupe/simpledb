@@ -99,6 +99,8 @@ pub struct ExecutionOutput {
     pub lsn: Lsn,
     pub new_database: Option<String>,
     pub executed_ddl: bool,
+    /// One output per statement for a SQL script. Empty for a single statement.
+    pub results: Vec<ExecutionOutput>,
 }
 impl ExecutionOutput {
     pub fn empty_ok(lsn: Lsn) -> Self {
@@ -110,6 +112,7 @@ impl ExecutionOutput {
             lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         }
     }
     pub fn affected(rows_affected: u64, last_insert_id: Option<u64>, lsn: Lsn) -> Self {
@@ -121,6 +124,7 @@ impl ExecutionOutput {
             lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         }
     }
 }
@@ -280,26 +284,39 @@ impl InsertIds {
         self.first_generated.or(self.last_explicit)
     }
 }
+async fn allocate_auto_increment(
+    ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
+    table: TableId,
+    explicit: Option<u64>,
+) -> DbResult<u64> {
+    if let Some(value) = ctx
+        .catalog
+        .advance_reset_sequence(tx, ctx.lock_mgr, table, explicit)
+        .await?
+    {
+        return Ok(value);
+    }
+    ctx.catalog
+        .next_auto_increment(ctx.tenant.tenant_id, table, explicit)
+        .await
+}
 async fn assign_auto_inc_col(
     ctx: &ExecCtx<'_>,
+    tx: &mut Transaction,
     table_id: u32,
     col: &ColumnDef,
     slot: &mut Datum,
     ids: &mut InsertIds,
 ) -> DbResult<()> {
     if slot.is_null() {
-        let next = ctx
-            .catalog
-            .next_auto_increment(ctx.tenant.tenant_id, table_id, None)
-            .await?;
+        let next = allocate_auto_increment(ctx, tx, table_id, None).await?;
         *slot = Datum::UInt64(next).cast_to(&col.data_type)?;
         ids.first_generated.get_or_insert(next);
     } else if let Some(explicit) = slot.as_decimal().and_then(|d| d.to_u64())
         && explicit > 0
     {
-        ctx.catalog
-            .next_auto_increment(ctx.tenant.tenant_id, table_id, Some(explicit))
-            .await?;
+        allocate_auto_increment(ctx, tx, table_id, Some(explicit)).await?;
         ids.last_explicit = Some(explicit);
     }
     Ok(())
@@ -490,7 +507,7 @@ async fn execute_describe_table(
             let (key, extra) = col_key_and_extra(&s, c);
             vec![
                 Datum::String(c.name.clone()),
-                Datum::String(c.data_type.to_string()),
+                Datum::String(c.sql_type()),
                 Datum::String(if c.nullable { "YES" } else { "NO" }.into()),
                 Datum::String(key.into()),
                 c.default_expr_sql
@@ -896,6 +913,7 @@ pub fn execute_statement<'a>(
                     lsn: ro_lsn,
                     new_database: None,
                     executed_ddl: false,
+                    results: Vec::new(),
                 })
             }
             Statement::ShowViews { show_options, .. } => {
@@ -958,6 +976,7 @@ pub fn execute_statement<'a>(
                 let like = extract_show_like_pattern(&filter);
                 let rows = [
                     ("utf8mb4_bin", "utf8mb4", ""),
+                    ("utf8mb4_0900_bin", "utf8mb4", ""),
                     ("utf8mb4_general_ci", "utf8mb4", "Yes"),
                     ("utf8mb4_unicode_ci", "utf8mb4", ""),
                 ]
@@ -1034,16 +1053,56 @@ pub fn execute_statement<'a>(
                     )
                     .await?
                     .ok_or(DbError::TableNotFound(tn))?;
+                let mut ddl = s.show_create_table();
+                if s.has_visible_auto_increment() {
+                    let next = ctx
+                        .catalog
+                        .show_next_auto_increment(
+                            ctx.tenant.tenant_id,
+                            s.table_id,
+                            tx.as_deref(),
+                            ctx.catalog_as_of(),
+                        )
+                        .await?;
+                    ddl.push_str(&format!(" AUTO_INCREMENT={next}"));
+                }
                 Ok(simple_rows_out(
                     vec![("Table", "VARCHAR"), ("Create Table", "TEXT")],
-                    vec![vec![
-                        Datum::String(s.name.clone()),
-                        Datum::String(s.show_create_table()),
-                    ]],
+                    vec![vec![Datum::String(s.name.clone()), Datum::String(ddl)]],
                     ro_lsn,
                 ))
             }
             Statement::Analyze(an) => execute_analyze(ctx, tx, an).await,
+            Statement::Truncate(tr) => {
+                let tx = tx.ok_or(DbError::ReadOnly)?;
+                let (db, name) = resolve_db_and_table(ctx.database, truncate_target(&tr)?)?;
+                ctx.tenant
+                    .check_privilege(&db, Some(&name), Privilege::Ddl)?;
+                let tid = ctx.tenant.tenant_id;
+                let schema = ctx
+                    .catalog
+                    .get_table_for_update(tid, &db, &name, tx, ctx.lock_mgr)
+                    .await?
+                    .ok_or_else(|| DbError::TableNotFound(name.clone()))?;
+                if schema
+                    .indexes
+                    .iter()
+                    .any(|i| i.state == IndexState::WriteOnly)
+                {
+                    return Err(DbError::ServerBusy(format!(
+                        "index build on '{name}' in progress"
+                    )));
+                }
+                check_referencing_tables(ctx, &db, &name, tx, "truncate").await?;
+                crate::table_data::clear(ctx, tx, schema.table_id).await?;
+                if let Some(aa) = ctx.auto_analyze {
+                    aa.remove_table(tid, schema.table_id);
+                }
+                ctx.catalog
+                    .reset_table_storage(tid, schema, tx, ctx.lock_mgr)
+                    .await?;
+                Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
             Statement::Explain {
                 format, statement, ..
             } => {
@@ -1069,6 +1128,24 @@ pub fn execute_statement<'a>(
                     .create_database(ctx.tenant.tenant_id, &dbn, if_not_exists, tx, ctx.lock_mgr)
                     .await?;
                 Ok(ExecutionOutput::empty_ok(tx.read_ts))
+            }
+            // HTTP requests and results are always UTF-8, including without a SQL session.
+            Statement::Set(sqlparser::ast::Set::SetNames {
+                charset_name,
+                collation_name,
+            }) => {
+                if !charset_name
+                    .value
+                    .eq_ignore_ascii_case(crate::info_schema::CONNECTION_CHARSET)
+                    || collation_name.as_deref().is_some_and(|c| {
+                        !c.eq_ignore_ascii_case(Collation::MysqlGeneralCi.sql_name())
+                    })
+                {
+                    return Err(DbError::Unsupported(
+                        "SET NAMES supports only utf8mb4 with utf8mb4_general_ci".into(),
+                    ));
+                }
+                Ok(ExecutionOutput::empty_ok(ro_lsn))
             }
             Statement::Set(sqlparser::ast::Set::SingleAssignment {
                 variable, values, ..
@@ -1565,6 +1642,132 @@ async fn resolve_fk_def(
         on_update: map_ref_action(fk.on_update),
     })
 }
+fn declared_column_type(dt: &sqlparser::ast::DataType) -> Option<String> {
+    use sqlparser::ast::DataType as SqlType;
+    match dt {
+        SqlType::Char(_)
+        | SqlType::TinyText
+        | SqlType::MediumText
+        | SqlType::LongText
+        | SqlType::TinyBlob
+        | SqlType::MediumBlob
+        | SqlType::LongBlob
+        | SqlType::Binary(_)
+        | SqlType::Varbinary(_) => Some(dt.to_string()),
+        _ => None,
+    }
+}
+fn check_idx_cols(cols: &[String], what: &str, columns: &[ColumnDef]) -> DbResult<()> {
+    for (i, icn) in cols.iter().enumerate() {
+        if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(icn)) {
+            return Err(DbError::ColumnNotFound(icn.clone()));
+        }
+        if cols[..i].iter().any(|p| p.eq_ignore_ascii_case(icn)) {
+            return Err(DbError::SemanticError(format!(
+                "duplicate column '{icn}' in {what}"
+            )));
+        }
+    }
+    Ok(())
+}
+fn index_from_constraint(
+    constraint: TableConstraint,
+    columns: &[ColumnDef],
+    next_index_id: u32,
+) -> DbResult<IndexDef> {
+    let (name, keys, unique, inverted) = match constraint {
+        TableConstraint::Unique(uk) => (uk.name.or(uk.index_name), uk.columns, true, None),
+        TableConstraint::Index(ic) => {
+            let is_inverted = |s: String| {
+                let s = s.to_ascii_uppercase();
+                s.contains("INVERTED") || s.contains("GIN")
+            };
+            let inverted = if ic
+                .index_type
+                .as_ref()
+                .is_some_and(|t| is_inverted(t.to_string()))
+                || ic.index_options.iter().any(|o| is_inverted(o.to_string()))
+            {
+                Some(parse_inverted_index_options(&ic.index_options)?)
+            } else {
+                None
+            };
+            (ic.name, ic.columns, false, inverted)
+        }
+        other => {
+            return Err(DbError::Unsupported(format!(
+                "ALTER TABLE ADD CONSTRAINT {other}"
+            )));
+        }
+    };
+    let (kind, cols) = if let [key] = keys.as_slice()
+        && inverted.is_none()
+    {
+        match &key.column.expr {
+            Expr::Identifier(id) => (IndexKind::BTree, vec![ident_name(id)]),
+            Expr::Nested(i) => classify_functional_or_mv_index(i)?,
+            other => classify_functional_or_mv_index(other)?,
+        }
+    } else {
+        let cols = keys
+            .iter()
+            .map(|k| match &k.column.expr {
+                Expr::Identifier(id) => ident_name(id),
+                e => e.to_string().trim_matches('`').into(),
+            })
+            .collect();
+        (inverted.map_or(IndexKind::BTree, IndexKind::Inverted), cols)
+    };
+    check_idx_cols(
+        &cols,
+        if unique { "UNIQUE constraint" } else { "INDEX" },
+        columns,
+    )?;
+    if unique && matches!(kind, IndexKind::MultiValued { .. }) {
+        return Err(DbError::Unsupported(
+            "UNIQUE is not supported on multi-valued indexes".into(),
+        ));
+    }
+    if matches!(kind, IndexKind::Inverted(_)) {
+        let [column] = cols.as_slice() else {
+            return Err(DbError::Unsupported(
+                "inverted index must reference a single JSON column".into(),
+            ));
+        };
+        let cd = columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(column))
+            .unwrap();
+        if cd.data_type != DataType::Json {
+            return Err(DbError::SemanticError(format!(
+                "inverted index requires a JSON column, got {} for '{}'",
+                cd.data_type, column
+            )));
+        }
+    }
+    let prefix = if unique { "uk" } else { "idx" };
+    Ok(IndexDef {
+        index_id: next_index_id,
+        name: name
+            .map(|n| ident_name(&n))
+            .unwrap_or_else(|| format!("{prefix}_{next_index_id}")),
+        columns: cols,
+        is_unique: unique,
+        is_global: false,
+        kind,
+        state: IndexState::Ready,
+    })
+}
+fn parse_auto_increment(value: &Value) -> DbResult<u64> {
+    if let Value::Number(s, _) = value
+        && let Ok(n) = s.parse::<u64>()
+    {
+        return Ok(n.max(1));
+    }
+    Err(DbError::SemanticError(format!(
+        "invalid AUTO_INCREMENT value '{value}' (must be a non-negative integer)"
+    )))
+}
 async fn execute_create_table(
     ctx: &ExecCtx<'_>,
     tx: &mut Transaction,
@@ -1586,23 +1789,27 @@ async fn execute_create_table(
     let ctx = &lctx;
     ctx.tenant
         .check_privilege(ctx.database, Some(&table_name), Privilege::Ddl)?;
-    let tbl_col = match &ct.table_options {
-        sqlparser::ast::CreateTableOptions::Plain(opts) => {
-            opts.iter().rev().find_map(|o| match o {
-                sqlparser::ast::SqlOption::KeyValue { key, value }
-                    if matches!(
-                        object_name_last(key).to_ascii_uppercase().as_str(),
-                        "COLLATE" | "DEFAULT COLLATE"
-                    ) =>
-                {
-                    Some(Collation::from_name(&value.to_string()))
+    let mut tbl_col = Collation::MysqlGeneralCi;
+    let mut auto_increment_start = None;
+    if let sqlparser::ast::CreateTableOptions::Plain(opts) = &ct.table_options {
+        for opt in opts {
+            let sqlparser::ast::SqlOption::KeyValue { key, value } = opt else {
+                continue;
+            };
+            match object_name_last(key).to_ascii_uppercase().as_str() {
+                "COLLATE" | "DEFAULT COLLATE" => tbl_col = Collation::from_name(&value.to_string()),
+                "AUTO_INCREMENT" => {
+                    let Expr::Value(v) = value else {
+                        return Err(DbError::SemanticError(format!(
+                            "invalid AUTO_INCREMENT value '{value}'"
+                        )));
+                    };
+                    auto_increment_start = Some(parse_auto_increment(&v.value)?);
                 }
-                _ => None,
-            })
+                _ => {}
+            }
         }
-        _ => None,
     }
-    .unwrap_or(Collation::MysqlGeneralCi);
     let (
         mut columns,
         mut pk_cols,
@@ -1680,6 +1887,7 @@ async fn execute_create_table(
             col_id: next_col_id,
             name: cname,
             data_type,
+            declared_type: declared_column_type(&col.data_type),
             nullable: o.nullable,
             default_expr_sql: o.def_sql,
             on_update_precision: o.on_upd,
@@ -1690,19 +1898,6 @@ async fn execute_create_table(
         next_col_id += 1;
     }
     generated_col_eval_order(&columns)?;
-    let check_idx_cols = |cols: &[String], what: &str, columns: &[ColumnDef]| -> DbResult<()> {
-        for (i, icn) in cols.iter().enumerate() {
-            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(icn)) {
-                return Err(DbError::ColumnNotFound(icn.clone()));
-            }
-            if cols[..i].iter().any(|p| p.eq_ignore_ascii_case(icn)) {
-                return Err(DbError::SemanticError(format!(
-                    "duplicate column '{icn}' in {what}"
-                )));
-            }
-        }
-        Ok(())
-    };
     for constraint in ct.constraints {
         match constraint {
             TableConstraint::PrimaryKey(pk) => {
@@ -1720,101 +1915,8 @@ async fn execute_create_table(
                         .nullable = false;
                 }
             }
-            TableConstraint::Unique(uk) => {
-                let (kind, cols) = if uk.columns.len() == 1
-                    && !matches!(uk.columns[0].column.expr, Expr::Identifier(_))
-                {
-                    match &uk.columns[0].column.expr {
-                        Expr::Nested(i) => classify_functional_or_mv_index(i)?,
-                        o => classify_functional_or_mv_index(o)?,
-                    }
-                } else {
-                    (
-                        IndexKind::BTree,
-                        uk.columns
-                            .iter()
-                            .map(|c| c.column.expr.to_string().trim_matches('`').into())
-                            .collect(),
-                    )
-                };
-                check_idx_cols(&cols, "UNIQUE constraint", &columns)?;
-                if matches!(kind, IndexKind::Inverted(_) | IndexKind::MultiValued { .. }) {
-                    return Err(DbError::Unsupported(
-                        "UNIQUE is not supported on inverted or multi-valued indexes".into(),
-                    ));
-                }
-                indexes.push(IndexDef {
-                    index_id: next_index_id,
-                    name: uk
-                        .name
-                        .or(uk.index_name)
-                        .map(|n| ident_name(&n))
-                        .unwrap_or_else(|| format!("uk_{next_index_id}")),
-                    columns: cols,
-                    is_unique: true,
-                    is_global: false,
-                    kind,
-                    state: IndexState::Ready,
-                });
-                next_index_id += 1;
-            }
-            TableConstraint::Index(ic) => {
-                let is_inv = ic.index_type.as_ref().is_some_and(|t| {
-                    let s = t.to_string().to_ascii_uppercase();
-                    s.contains("INVERTED") || s.contains("GIN")
-                }) || ic.index_options.iter().any(|o| {
-                    let s = o.to_string().to_ascii_uppercase();
-                    s.contains("INVERTED") || s.contains("GIN")
-                });
-                let (kind, cols) = if is_inv || ic.columns.len() != 1 {
-                    (
-                        if is_inv {
-                            IndexKind::Inverted(parse_inverted_index_options(&ic.index_options)?)
-                        } else {
-                            IndexKind::BTree
-                        },
-                        ic.columns
-                            .iter()
-                            .map(|c| c.column.expr.to_string().trim_matches('`').into())
-                            .collect(),
-                    )
-                } else {
-                    match &ic.columns[0].column.expr {
-                        Expr::Identifier(id) => (IndexKind::BTree, vec![ident_name(id)]),
-                        Expr::Nested(i) => classify_functional_or_mv_index(i)?,
-                        o => classify_functional_or_mv_index(o)?,
-                    }
-                };
-                check_idx_cols(&cols, "INDEX", &columns)?;
-                if is_inv {
-                    if cols.len() != 1 {
-                        return Err(DbError::Unsupported(
-                            "inverted index must reference a single JSON column".into(),
-                        ));
-                    }
-                    let cd = columns
-                        .iter()
-                        .find(|c| c.name.eq_ignore_ascii_case(&cols[0]))
-                        .unwrap();
-                    if cd.data_type != DataType::Json {
-                        return Err(DbError::SemanticError(format!(
-                            "inverted index requires a JSON column, got {} for '{}'",
-                            cd.data_type, cols[0]
-                        )));
-                    }
-                }
-                indexes.push(IndexDef {
-                    index_id: next_index_id,
-                    name: ic
-                        .name
-                        .map(|n| ident_name(&n))
-                        .unwrap_or_else(|| format!("idx_{next_index_id}")),
-                    columns: cols,
-                    is_unique: false,
-                    is_global: false,
-                    kind,
-                    state: IndexState::Ready,
-                });
+            index @ (TableConstraint::Unique(_) | TableConstraint::Index(_)) => {
+                indexes.push(index_from_constraint(index, &columns, next_index_id)?);
                 next_index_id += 1;
             }
             TableConstraint::ForeignKey(fk) => pending_fks.push((
@@ -1845,6 +1947,7 @@ async fn execute_create_table(
         columns.push(ColumnDef {
             col_id: next_col_id,
             name: "_rowid".into(),
+            declared_type: None,
             data_type: DataType::BigInt,
             nullable: false,
             default_expr_sql: None,
@@ -1926,11 +2029,12 @@ async fn execute_create_table(
         partition_group: None,
     };
     ctx.catalog
-        .create_table(
+        .create_table_with_auto_increment(
             ctx.tenant.tenant_id,
             ctx.database,
             schema,
             ct.if_not_exists,
+            auto_increment_start,
             tx,
             ctx.lock_mgr,
         )
@@ -2050,6 +2154,42 @@ pub(crate) fn classify_functional_or_mv_index(expr: &Expr) -> DbResult<(IndexKin
         Vec::new(),
     ))
 }
+pub(crate) fn truncate_target(tr: &sqlparser::ast::Truncate) -> DbResult<&ObjectName> {
+    if tr.table_names.len() != 1
+        || tr.partitions.is_some()
+        || tr.if_exists
+        || tr.identity.is_some()
+        || tr.cascade.is_some()
+        || tr.on_cluster.is_some()
+        || tr.table_names[0].only
+        || tr.table_names[0].has_asterisk
+    {
+        return Err(DbError::Unsupported(format!("TRUNCATE options: {tr}")));
+    }
+    Ok(&tr.table_names[0].name)
+}
+async fn check_referencing_tables(
+    ctx: &ExecCtx<'_>,
+    db: &str,
+    name: &str,
+    tx: &Transaction,
+    action: &str,
+) -> DbResult<()> {
+    for child in list_tables_for_ddl(ctx, db, tx).await? {
+        if !child.name.eq_ignore_ascii_case(name)
+            && let Some(fk) = child
+                .foreign_keys
+                .iter()
+                .find(|f| f.ref_table.eq_ignore_ascii_case(name))
+        {
+            return Err(DbError::ForeignKeyReferenced(format!(
+                "cannot {action} table '{name}': referenced by foreign key '{}' on '{}'",
+                fk.name, child.name
+            )));
+        }
+    }
+    Ok(())
+}
 async fn execute_drop(
     ctx: &ExecCtx<'_>,
     tx: &mut Transaction,
@@ -2099,19 +2239,7 @@ async fn execute_drop(
                     .await?
                     .is_some()
                 {
-                    for child in list_tables_for_ddl(ctx, &eff_db, tx).await? {
-                        if !child.name.eq_ignore_ascii_case(&tn)
-                            && let Some(fk) = child
-                                .foreign_keys
-                                .iter()
-                                .find(|f| f.ref_table.eq_ignore_ascii_case(&tn))
-                        {
-                            return Err(DbError::ForeignKeyReferenced(format!(
-                                "cannot drop table '{tn}': referenced by foreign key '{}' on '{}'",
-                                fk.name, child.name
-                            )));
-                        }
-                    }
+                    check_referencing_tables(ctx, &eff_db, &tn, tx, "drop").await?;
                 }
                 if let Some(s) = ctx
                     .catalog
@@ -2430,9 +2558,10 @@ async fn apply_modify_or_change_column(
     pfx: &[u8],
     old_name: &str,
     new_name: &str,
-    new_dt: DataType,
+    declared_dt: &sqlparser::ast::DataType,
     options: Vec<ColumnOption>,
 ) -> DbResult<()> {
+    let new_dt = sql_type_to_data_type(declared_dt)?;
     if schema.has_implicit_rowid && old_name.eq_ignore_ascii_case("_rowid") {
         return Err(DbError::SemanticError(
             "cannot modify implicit '_rowid' column".into(),
@@ -2528,6 +2657,7 @@ async fn apply_modify_or_change_column(
     let c = &mut schema.columns[pos];
     c.name = new_name.to_string();
     c.data_type = new_dt;
+    c.declared_type = declared_column_type(declared_dt);
     c.nullable = nullable;
     c.default_expr_sql = def_sql;
     c.auto_increment = auto_inc;
@@ -2706,9 +2836,7 @@ async fn apply_modify_or_change_column(
             }
         }
         if max_pos_ai > 0 {
-            ctx.catalog
-                .next_auto_increment(ctx.tenant.tenant_id, schema.table_id, Some(max_pos_ai))
-                .await?;
+            allocate_auto_increment(ctx, tx, schema.table_id, Some(max_pos_ai)).await?;
         }
     }
     Ok(())
@@ -2918,6 +3046,7 @@ async fn execute_alter_table(
                     col_id: schema.next_col_id,
                     name: cname.clone(),
                     data_type: dt,
+                    declared_type: declared_column_type(&column_def.data_type),
                     nullable: o.nullable,
                     default_expr_sql: o.def_sql,
                     on_update_precision: o.on_upd,
@@ -2976,9 +3105,18 @@ async fn execute_alter_table(
                 options,
                 column_position,
             } => {
-                let (cn, dt) = (ident_name(&col_name), sql_type_to_data_type(&data_type)?);
-                apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &cn, &cn, dt, options)
-                    .await?;
+                let cn = ident_name(&col_name);
+                apply_modify_or_change_column(
+                    ctx,
+                    tx,
+                    &mut schema,
+                    &pfx,
+                    &cn,
+                    &cn,
+                    &data_type,
+                    options,
+                )
+                .await?;
                 reposition_column(ctx, tx, &mut schema, &pfx, &cn, column_position).await?;
             }
             AlterTableOperation::ChangeColumn {
@@ -2988,13 +3126,18 @@ async fn execute_alter_table(
                 options,
                 column_position,
             } => {
-                let (on, nn, dt) = (
-                    ident_name(&old_name),
-                    ident_name(&new_name),
-                    sql_type_to_data_type(&data_type)?,
-                );
-                apply_modify_or_change_column(ctx, tx, &mut schema, &pfx, &on, &nn, dt, options)
-                    .await?;
+                let (on, nn) = (ident_name(&old_name), ident_name(&new_name));
+                apply_modify_or_change_column(
+                    ctx,
+                    tx,
+                    &mut schema,
+                    &pfx,
+                    &on,
+                    &nn,
+                    &data_type,
+                    options,
+                )
+                .await?;
                 reposition_column(ctx, tx, &mut schema, &pfx, &nn, column_position).await?;
             }
             AlterTableOperation::RenameColumn {
@@ -3072,7 +3215,6 @@ async fn execute_alter_table(
                         schema.columns[pos].nullable = false;
                     }
                     AlterColumnOperation::SetDataType { data_type, .. } => {
-                        let dt = sql_type_to_data_type(&data_type)?;
                         let mut opts = Vec::new();
                         if !schema.columns[pos].nullable {
                             opts.push(ColumnOption::NotNull);
@@ -3094,7 +3236,7 @@ async fn execute_alter_table(
                             &pfx,
                             &cname,
                             &cname,
-                            dt,
+                            &data_type,
                             opts,
                         )
                         .await?;
@@ -3223,7 +3365,31 @@ async fn execute_alter_table(
                     }
                 }
             }
+            AlterTableOperation::DropIndex { name } => {
+                let name = ident_name(&name);
+                let pos = schema
+                    .indexes
+                    .iter()
+                    .position(|i| i.name.eq_ignore_ascii_case(&name))
+                    .ok_or_else(|| DbError::IndexNotFound(name.clone()))?;
+                let idx = schema.indexes.remove(pos);
+                drop_index_data(ctx, tx, schema.table_id, idx.index_id, &idx.kind).await?;
+            }
             AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
+                index @ (TableConstraint::Index(_) | TableConstraint::Unique(_)) => {
+                    let idx = index_from_constraint(index, &schema.columns, schema.next_index_id)?;
+                    if idx.name.eq_ignore_ascii_case("PRIMARY")
+                        || schema
+                            .indexes
+                            .iter()
+                            .any(|i| i.name.eq_ignore_ascii_case(&idx.name))
+                    {
+                        return Err(DbError::IndexExists(idx.name));
+                    }
+                    backfill_index(ctx, tx, &schema, &idx).await?;
+                    schema.next_index_id += 1;
+                    schema.indexes.push(idx);
+                }
                 TableConstraint::Check(chk) => {
                     schema.check_constraints.push(CheckConstraintDef {
                         name: chk.name.map(|n| ident_name(&n)).unwrap_or_else(|| {
@@ -3336,18 +3502,7 @@ async fn execute_alter_table(
                 }
             }
             AlterTableOperation::AutoIncrement { value, .. } => {
-                let next_v = match &value.value {
-                    Value::Number(s, _) => s.parse::<u64>().map_err(|_| {
-                        DbError::SemanticError(format!(
-                            "invalid AUTO_INCREMENT value '{s}' (must be a non-negative integer)"
-                        ))
-                    })?,
-                    other => {
-                        return Err(DbError::SemanticError(format!(
-                            "invalid AUTO_INCREMENT value '{other}' (must be a non-negative integer)"
-                        )));
-                    }
-                };
+                let next_v = parse_auto_increment(&value.value)?;
                 if let Some(ci) = schema
                     .visible_columns()
                     .into_iter()
@@ -3362,10 +3517,16 @@ async fn execute_alter_table(
                                 .saturating_add(1),
                         )
                         .max(1);
-                    let _ = ctx
+                    if ctx
                         .catalog
-                        .raise_auto_increment(ctx.tenant.tenant_id, schema.table_id, floor)
-                        .await?;
+                        .advance_reset_sequence(tx, ctx.lock_mgr, schema.table_id, Some(floor - 1))
+                        .await?
+                        .is_none()
+                    {
+                        ctx.catalog
+                            .raise_auto_increment(ctx.tenant.tenant_id, schema.table_id, floor)
+                            .await?;
+                    }
                 }
             }
             other => return Err(DbError::Unsupported(format!("ALTER TABLE {other}"))),
@@ -3648,6 +3809,7 @@ async fn project_returning_rows(
         lsn,
         new_database: None,
         executed_ddl: false,
+        results: Vec::new(),
     })
 }
 async fn find_insert_conflict(
@@ -3877,6 +4039,7 @@ async fn execute_insert(
                         if col.generated.is_none() && col.auto_increment {
                             assign_auto_inc_col(
                                 ctx,
+                                tx,
                                 schema.table_id,
                                 col,
                                 &mut row[i],
@@ -7484,7 +7647,7 @@ enum FastAggKind {
     MinMax { ci: usize, is_max: bool },
 }
 fn is_exact_single_pk_filter(schema: &TableSchema, eff_rel: &str, we: &Expr) -> bool {
-    if schema.has_implicit_rowid || schema.primary_key.len() != 1 || schema.has_ci_pk() {
+    if schema.has_implicit_rowid || schema.primary_key.len() != 1 || schema.has_normalized_pk() {
         return false;
     }
     let pk_name = &schema.primary_key[0];
@@ -7529,7 +7692,7 @@ fn is_exact_single_pk_filter(schema: &TableSchema, eff_rel: &str, we: &Expr) -> 
         _ => parse_in_set_call(we).is_some_and(|(t, set, neg)| {
             !neg && !(set.coercibility == Coercibility::Explicit
                 && set.collation != pk_col.collation)
-                && (!set.collation.is_case_insensitive() || pk_col.collation == set.collation)
+                && (!set.collation.normalizes_keys() || pk_col.collation == set.collation)
                 && !explicit_collation_conflicts(t, pk_col.collation)
                 && simple_col_for_rel(t, eff_rel).is_some_and(|c| c.eq_ignore_ascii_case(pk_name))
         }),
@@ -7724,7 +7887,7 @@ async fn try_fast_single_table_agg(
                     return Ok(None);
                 };
                 if matches!(rv, Datum::Jsonb(_))
-                    || (col.collation.is_case_insensitive() && matches!(rv, Datum::Bytes(_)))
+                    || (col.collation.normalizes_keys() && matches!(rv, Datum::Bytes(_)))
                 {
                     return Ok(None);
                 }
@@ -7916,6 +8079,7 @@ async fn try_fast_single_table_agg(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: ocoercs,
@@ -8255,6 +8419,7 @@ async fn try_fast_single_table_group_agg(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: vec![Collation::Utf8mb4Bin; n],
             coercibilities: vec![Coercibility::Default; n],
@@ -8621,6 +8786,7 @@ async fn try_fast_single_table_group_agg(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: vec![Collation::Utf8mb4Bin; n],
         coercibilities: vec![Coercibility::Default; n],
@@ -8732,6 +8898,7 @@ async fn try_fast_covering_inverted_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Default; n_cols],
@@ -8764,6 +8931,7 @@ async fn try_fast_covering_inverted_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Default; n_cols],
@@ -8830,6 +8998,7 @@ async fn try_fast_covering_inverted_select(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: vec![Coercibility::Default; n_cols],
@@ -8957,6 +9126,7 @@ async fn try_fast_covering_btree_eq_select(
                 lsn: ctx.snapshot_lsn,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             },
             collations: ocols,
             coercibilities: vec![Coercibility::Column; n_cols],
@@ -9039,6 +9209,7 @@ async fn try_fast_covering_btree_eq_select(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: ocols,
         coercibilities: vec![Coercibility::Column; n_cols],
@@ -9874,6 +10045,7 @@ async fn execute_select_query(
             lsn: ctx.snapshot_lsn,
             new_database: None,
             executed_ddl: false,
+            results: Vec::new(),
         },
         collations: out_collations,
         coercibilities: out_coercibilities,
@@ -10387,7 +10559,7 @@ fn choose_inlj_plan(
         if let (JoinKeySide::Col(li), JoinKeySide::Col(ri)) = (lside, rside)
             && let Some(rcol) = r_schema.columns.get(ri)
             && !matches!(rcol.data_type, DataType::Json | DataType::Blob)
-            && (!col.is_case_insensitive() || rcol.collation == col)
+            && (!col.normalizes_keys() || rcol.collation == col)
         {
             eq_by_rcol.entry(ri).or_insert(li);
         }
@@ -12130,7 +12302,7 @@ fn is_covering_lossless_col(col: &ColumnDef) -> bool {
             | DataType::DateTime
             | DataType::Timestamp
             | DataType::TimestampFsp(_) => true,
-            DataType::Varchar(_) | DataType::Text => !col.collation.is_case_insensitive(),
+            DataType::Varchar(_) | DataType::Text => !col.collation.normalizes_keys(),
             _ => false,
         }
 }
@@ -12169,7 +12341,12 @@ fn try_build_covering_index_map(
     for cn in &index.columns {
         let ci = schema.column_index(cn)?;
         let col = &schema.columns[ci];
-        if req_ids.contains(&col.col_id) && is_covering_lossless_col(col) {
+        let stores_original = !index.is_unique
+            && index.columns.len() > 1
+            && col.collation == Collation::MysqlBin
+            && matches!(col.data_type, DataType::Varchar(_) | DataType::Text)
+            && !col.generated.as_ref().is_some_and(|g| !g.stored);
+        if req_ids.contains(&col.col_id) && (is_covering_lossless_col(col) || stores_original) {
             covered.insert(ci);
             idx_to_col.push(Some(ci));
         } else {
@@ -12217,6 +12394,23 @@ fn decode_covering_index_row(
         rem = next;
         if let Some(ci) = slot {
             row[ci] = d;
+        }
+    }
+    if !index.is_unique && index.columns.len() > 1 {
+        let mut originals = v;
+        while !originals.is_empty() {
+            let (slot, bytes) = originals
+                .split_first_chunk::<4>()
+                .ok_or_else(|| DbError::Corruption("short composite index payload".into()))?;
+            let ci = map
+                .idx_to_col
+                .get(u32::from_be_bytes(*slot) as usize)
+                .ok_or_else(|| DbError::Corruption("invalid composite index slot".into()))?;
+            let (original, next) = decode_datum_memcomparable(bytes)?;
+            if let Some(ci) = ci {
+                row[*ci] = original;
+            }
+            originals = next;
         }
     }
     if map.needs_pk {
@@ -15626,7 +15820,7 @@ fn wrap_scalar_lit(val: &Datum, col: Collation, coerc: Coercibility) -> Expr {
     if matches!(val, Datum::String(_) | Datum::Enum(_, _)) {
         if coerc == Coercibility::Explicit {
             wrap_explicit_collation(lit, col)
-        } else if col.is_case_insensitive() {
+        } else if col.normalizes_keys() {
             wrap_column_collation(lit, col)
         } else {
             lit

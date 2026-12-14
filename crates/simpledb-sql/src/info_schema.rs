@@ -5,6 +5,9 @@ use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult,
 use simpledb_txn::Transaction;
 use sqlparser::ast::ShowStatementFilter;
 
+pub(crate) const CONNECTION_CHARSET: &str = "utf8mb4";
+pub(crate) const MYSQL_VERSION: &str = concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION"));
+
 trait IntoD {
     fn d(self) -> Datum;
 }
@@ -261,7 +264,7 @@ pub async fn load_information_schema_table(
             for (d, t) in vis_tables(ctx, tx, &dbs).await? {
                 for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let (key, extra) = col_key_and_extra(&t, c);
-                    let dt = c.data_type.to_string();
+                    let dt = c.sql_type();
                     let base = dt
                         .split(['(', ' '])
                         .next()
@@ -281,7 +284,7 @@ pub async fn load_information_schema_table(
                         dt,
                         key,
                         extra,
-                        c.collation.sql_name(),
+                        c.collation_name(),
                         gexpr
                     ]);
                 }
@@ -584,14 +587,20 @@ pub async fn execute_show_table_status(
         .await?
     {
         if ctx.tenant.can_see_table(&db, &t.name) && match_show_like(&t.name, like) {
-            let n = live_stats(ctx, &t).await.map_or(0, |s| s.row_count as i64);
+            ctx.catalog
+                .table_locks
+                .check(ctx.tenant.tenant_id, &db, &t.name, false)?;
+            let usage = crate::table_data::usage(ctx, tx, t.table_id).await?;
+            let usage = usage.as_ref();
             let coll = t.default_collation.sql_name();
             rows.push(drow![
                 t.name,
                 "SimpleDB-LSM",
-                n,
-                n.saturating_mul(128),
-                coll
+                usage.map(|u| u.rows),
+                usage.map(|u| u.data),
+                coll,
+                usage.map(|u| u.indexes),
+                usage.map(|u| u.data.checked_div(u.rows).unwrap_or(0))
             ]);
         }
     }
@@ -602,6 +611,8 @@ pub async fn execute_show_table_status(
             ("Rows", "BIGINT"),
             ("Data_length", "BIGINT"),
             ("Collation", "VARCHAR"),
+            ("Index_length", "BIGINT"),
+            ("Avg_row_length", "BIGINT"),
         ],
         rows,
         lsn,
@@ -662,18 +673,15 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
     let (q, coll) = (&ctx.tenant.quota, Collation::MysqlGeneralCi.sql_name());
     kv_show_out(
         [
-            (
-                "version",
-                concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION")).into(),
-            ),
+            ("version", MYSQL_VERSION.into()),
             (
                 "version_comment",
                 "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),
             ),
-            ("character_set_server", "utf8mb4".into()),
-            ("character_set_client", "utf8mb4".into()),
-            ("character_set_connection", "utf8mb4".into()),
-            ("character_set_results", "utf8mb4".into()),
+            ("character_set_server", CONNECTION_CHARSET.into()),
+            ("character_set_client", CONNECTION_CHARSET.into()),
+            ("character_set_connection", CONNECTION_CHARSET.into()),
+            ("character_set_results", CONNECTION_CHARSET.into()),
             ("collation_server", coll.into()),
             ("collation_connection", coll.into()),
             ("transaction_isolation", "REPEATABLE-READ".into()),

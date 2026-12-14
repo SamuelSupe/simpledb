@@ -15,6 +15,7 @@ pub mod planner;
 pub mod qos;
 pub mod row_io;
 pub mod session;
+mod table_data;
 pub mod triggers;
 pub mod unnest;
 pub mod window;

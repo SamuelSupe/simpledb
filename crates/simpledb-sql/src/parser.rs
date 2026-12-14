@@ -317,52 +317,108 @@ fn query_requires_writer(mut words: SqlWords<'_>, with: bool) -> bool {
     }
     false
 }
-// BUG-77: detect any unquoted non-trailing `;` followed by another token (multi-statement SQL).
-fn has_multi_statement_semi(sql: &str) -> bool {
-    let (b, mut i, mut seen_semi) = (sql.as_bytes(), 0, false);
-    while i < b.len() {
-        match b[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'\'' | b'"' | b'`' => {
-                if seen_semi {
-                    return true;
+/// Limit the number of results a single request can retain, just like /v1/query/batch.
+pub const MAX_BATCH_STATEMENTS: usize = 4096;
+
+/// Return slices of the original SQL. Each slice still goes through the normal
+/// parser, including its MySQL extensions, hints and per-statement limits.
+pub fn split_sql_statements(sql: &str) -> DbResult<Option<Vec<&str>>> {
+    if !sql.contains(';') {
+        return Ok(None);
+    }
+    let mut parts = statement_slices(sql);
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let mut statements = vec![first, second];
+    for part in parts {
+        if statements.len() == MAX_BATCH_STATEMENTS {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "query exceeds maximum statement limit ({MAX_BATCH_STATEMENTS})"
+            )));
+        }
+        statements.push(part);
+    }
+    Ok(Some(statements))
+}
+
+fn statement_slices(sql: &str) -> impl Iterator<Item = &str> {
+    let (b, mut i) = (sql.as_bytes(), 0);
+    std::iter::from_fn(move || {
+        let (mut start, mut has_token) = (i, false);
+        let mut trigger_body = None;
+        while i < b.len() {
+            match b[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'\'' | b'"' | b'`' => {
+                    has_token = true;
+                    i = skip_quoted(sql, i);
                 }
-                i = skip_quoted(sql, i);
-            }
-            b'#' => {
-                i += 1;
-                while i < b.len() && b[i] != b'\n' {
+                b'#' | b'-' if b[i] == b'#' || is_dash_comment(b, i) => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    if let Some(end) = sql[i + 2..].find("*/") {
+                        i += end + 4;
+                    } else {
+                        // Let the parser report the unterminated comment.
+                        has_token = true;
+                        i = b.len();
+                    }
+                }
+                b';' => {
+                    let end = i;
+                    i += 1;
+                    if !has_token {
+                        start = i;
+                        continue;
+                    }
+                    // Keep the separators inside CREATE TRIGGER ... BEGIN ... END.
+                    // END in a CASE expression does not follow a statement separator.
+                    if *trigger_body.get_or_insert_with(|| {
+                        find_keyword_seq_span(&sql[start..end], &["FOR", "EACH", "ROW", "BEGIN"])
+                            .is_some()
+                    }) {
+                        if matches!(SqlWords::new(&sql[i..]).next_word(),
+                            Some((_, _, word, false, false)) if word.eq_ignore_ascii_case("END"))
+                        {
+                            trigger_body = Some(false);
+                        }
+                        continue;
+                    }
+                    return Some(sql[start..end].trim());
+                }
+                _ => {
+                    has_token = true;
                     i += 1;
                 }
-            }
-            b'-' if is_dash_comment(b, i) => {
-                i += 2;
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..].find("*/").map_or(b.len(), |r| i + 2 + r + 2);
-            }
-            b';' => {
-                seen_semi = true;
-                i += 1;
-            }
-            _ => {
-                if seen_semi {
-                    return true;
-                }
-                i += 1;
             }
         }
-    }
-    false
+        has_token.then(|| sql[start..].trim())
+    })
 }
+
 pub fn classify_sql(sql: &str) -> StatementKind {
-    // BUG-77: multi-statement SQL must never be classified ReadOnly from its first keyword alone.
-    if has_multi_statement_semi(sql) {
-        return StatementKind::Write;
+    // A read prefix must never route a later mutation to a replica.
+    if sql.contains(';') {
+        let mut parts = statement_slices(sql);
+        if let (Some(first), Some(second)) = (parts.next(), parts.next()) {
+            return if [first, second]
+                .into_iter()
+                .chain(parts)
+                .all(|s| classify_single(s) == StatementKind::ReadOnly)
+            {
+                StatementKind::ReadOnly
+            } else {
+                StatementKind::Write
+            };
+        }
     }
+    classify_single(sql)
+}
+fn classify_single(sql: &str) -> StatementKind {
     let mut words = SqlWords::new(sql);
     let Some((_, _, first, _, _)) = words.next_word() else {
         return StatementKind::ReadOnly;
@@ -491,6 +547,7 @@ pub fn classify_statement(stmt: &Statement) -> StatementKind {
         | Statement::ShowSchemas { .. }
         | Statement::ShowCreate { .. }
         | Statement::ShowColumns { .. }
+        | Statement::Set(sqlparser::ast::Set::SetNames { .. })
         | Statement::ShowVariables { .. }
         | Statement::ShowStatus { .. }
         | Statement::ShowVariable { .. }

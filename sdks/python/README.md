@@ -30,6 +30,23 @@ with db.transaction() as tx:
 ```
 
 
+## Multiple statement results
+
+With SimpleDB and the Python SDK at v1.9.3 or later, each `query()` call can submit a semicolon-separated script. Use `response.results` to read the statements in order, including DDL and DML acknowledgements. Single statements still expose `response.rows` directly.
+
+```python
+from simpledb_sdk import dbapi
+
+with dbapi.connect("http://127.0.0.1:8000", autocommit=True) as conn:
+    cur = conn.cursor()
+    cur.execute("SELECT 'a;b' AS label; SELECT %s AS totalCount", (3,))
+    assert cur.fetchone() == ("a;b",)
+    assert cur.nextset() and cur.fetchone() == (3,)
+    assert cur.nextset() is None
+```
+
+`nextset()` discards unread rows. If a statement fails, `execute()` raises immediately with a one-based `statement_index`. Later statements do not run. Earlier autocommit writes remain committed.
+
 ## SQLAlchemy
 
 Install this package and SQLAlchemy 2.x in the application environment. SQLAlchemy discovers the HTTP dialect from the installed package.

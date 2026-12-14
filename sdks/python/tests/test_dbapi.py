@@ -335,6 +335,37 @@ class TestDbApiAndSqlAlchemyDialect(unittest.TestCase):
             conn_ro.close()
 
     @unittest.skipUnless(os.environ.get("SIMPLEDB_URL"), "SIMPLEDB_URL not set")
+    def test_live_script_results_and_errors(self):
+        url = os.environ["SIMPLEDB_URL"]
+        with dbapi.connect(url, autocommit=True) as conn:
+            cur = conn.cursor()
+            cur.execute("DROP TABLE IF EXISTS py_script; CREATE TABLE py_script(id INT PRIMARY KEY, val TEXT);"
+                        "INSERT INTO py_script VALUES (1,'a;b'), (2,'b'), (3,'c');")
+            self.assertTrue(cur.nextset())
+            self.assertTrue(cur.nextset())
+            self.assertEqual(cur.rowcount, 3)
+            self.assertIsNone(cur.nextset())
+            cur.execute("SELECT * FROM py_script WHERE id > %s ORDER BY id LIMIT 2;"
+                        "SELECT COUNT('*') AS `totalCount` FROM py_script WHERE id > %s", (0, 1))
+            self.assertEqual(cur.fetchone(), (1, "a;b"))
+            self.assertTrue(cur.nextset())  # discard the unread second row
+            self.assertEqual(cur.description[0][0], "totalCount")
+            self.assertEqual(cur.fetchall(), [(2,)])
+            self.assertIsNone(cur.nextset())
+            cur.execute("SELECT 1; SELECT 2")
+            with self.assertRaises(dbapi.IntegrityError) as err:
+                cur.execute("SELECT 1; INSERT INTO py_script VALUES (1,'dup'); DELETE FROM py_script")
+            self.assertEqual((err.exception.errno, err.exception.statement_index), (1062, 2))
+            self.assertIsNone(cur.nextset())
+        with dbapi.connect(url, autocommit=True, read_only=True) as conn:
+            cur = conn.cursor()
+            with self.assertRaises(dbapi.OperationalError):
+                cur.execute("SELECT 1; /* ; */ DELETE FROM py_script")
+            cur.execute("SELECT 'a;b'; SELECT COUNT(*) FROM py_script")
+            self.assertTrue(cur.nextset())
+            self.assertEqual(cur.fetchone(), (3,))
+
+    @unittest.skipUnless(os.environ.get("SIMPLEDB_URL"), "SIMPLEDB_URL not set")
     def test_live_dbapi_crud_executemany_commit_rollback(self):
         url = os.environ["SIMPLEDB_URL"]
         with dbapi.connect(url, autocommit=True) as conn:

@@ -585,7 +585,79 @@ pub fn plan_distributed_sql(
     params: &[Datum],
     cat: &GlobalCatalogCache,
 ) -> DbResult<Option<DistributedPlan>> {
+    if let Some(parts) = crate::parser::split_sql_statements(sql)? {
+        // The Cell executes a local script under a single session. Check all
+        // statements before allowing even its first write to reach the Cell.
+        let mut db = ddb.to_owned();
+        for part in parts {
+            let Ok(parsed) = parse_mysql_sql(part) else {
+                // The Cell reports the failing statement and completed prefix.
+                continue;
+            };
+            if references_global_table(slug, &db, &parsed, cat) {
+                return Err(DbError::Unsupported(
+                    "send partitioned statements separately or use /v1/tx/batch for DML".into(),
+                ));
+            }
+            use sqlparser::ast::Use;
+            if let [Statement::Use(Use::Object(n) | Use::Database(n) | Use::Schema(n))] =
+                parsed.statements.as_slice()
+            {
+                db = object_name_last(n);
+            }
+        }
+        return Ok(None);
+    }
     plan_distributed_sql_inner(slug, ddb, sql, params, cat, 0)
+}
+
+fn references_global_table(
+    slug: &str,
+    db: &str,
+    parsed: &crate::parser::ParsedSql,
+    cat: &GlobalCatalogCache,
+) -> bool {
+    use sqlparser::ast::ObjectType;
+    use std::ops::ControlFlow;
+    if parsed.partition_clause.is_some() {
+        return true;
+    }
+    match &parsed.extended {
+        Some(
+            ExtendedCommand::RenameIndex {
+                database, table, ..
+            }
+            | ExtendedCommand::ShowIndexes { database, table },
+        ) => {
+            return cat
+                .get_cached(slug, database.as_deref().unwrap_or(db), table)
+                .is_some();
+        }
+        Some(
+            ExtendedCommand::ShowPartitions { .. }
+            | ExtendedCommand::CreateGlobalIndex { .. }
+            | ExtendedCommand::SplitPartition { .. }
+            | ExtendedCommand::ExplainDistributed { .. },
+        ) => return true,
+        _ => {}
+    }
+    parsed.statements.iter().any(|stmt| {
+        if let Statement::Drop {
+            object_type: ObjectType::Database | ObjectType::Schema,
+            names,
+            ..
+        } = stmt
+        {
+            return names
+                .iter()
+                .any(|n| cat.has_tables_in_db(slug, &object_name_last(n)));
+        }
+        sqlparser::ast::visit_relations(stmt, |name| match resolve_db_and_table(db, name) {
+            Ok((d, t)) if cat.get_cached(slug, &d, &t).is_some() => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+    })
 }
 
 fn plan_distributed_sql_inner(

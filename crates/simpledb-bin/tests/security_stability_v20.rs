@@ -728,6 +728,7 @@ proptest! {
                         col_id: 1,
                         name: "id".into(),
                         data_type: DataType::BigInt,
+                        declared_type: None,
                         nullable: false,
                         default_expr_sql: None,
                         on_update_precision: None,

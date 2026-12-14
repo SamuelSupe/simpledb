@@ -106,6 +106,226 @@ fn hdr_str(r: &Response, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn mysql_script_install_upgrade_page_and_stop_on_error() {
+    let c = TestCluster::start(AuthConfig::default(), 1).await;
+    let primary = &[("x-db-read-preference", "primary")];
+    let setup = json!({"sql": "CREATE TABLE test_multi_sql (
+        seq INT PRIMARY KEY, scriptSetId VARCHAR(64), KEY SCRIPT_TASK_ID (scriptSetId)
+    ); INSERT INTO test_multi_sql VALUES (1, 'a;b'), (2, 'b'), (3, 'c');"});
+    let key = &[("idempotency-key", "install-multi")];
+    for _ in 0..2 {
+        let created = c.query_json(key, &setup).await;
+        assert_eq!(created["results"][1]["rows_affected"], 3);
+        assert_eq!(created["rows_affected"], 3);
+    }
+    for other_sql in [
+        "DELETE FROM test_multi_sql",
+        "DELETE FROM test_multi_sql; SELECT 1",
+    ] {
+        let reused = c.post("/v1/query", key, &json!({"sql":other_sql})).await;
+        assert!(!reused.status().is_success());
+        let err = reused.json::<Value>().await.unwrap();
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Idempotency-Key")
+        );
+    }
+    let upgrade = json!({"sql": "ALTER TABLE test_multi_sql DROP INDEX SCRIPT_TASK_ID;
+        ALTER TABLE test_multi_sql ADD INDEX SCRIPT_SET_ID (scriptSetId);"});
+    let upgraded = c.query_json(&[], &upgrade).await;
+    assert_eq!(upgraded["results"].as_array().unwrap().len(), 2);
+    let indexes = c
+        .query_json(primary, &json!({"sql":"SHOW INDEX FROM test_multi_sql"}))
+        .await;
+    assert!(indexes.get("results").is_none());
+    let names: Vec<_> = indexes["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[2].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["PRIMARY", "SCRIPT_SET_ID"]);
+    let page = c
+        .query_json(
+            &[],
+            &json!({
+                "sql": "SELECT seq, scriptSetId FROM test_multi_sql ORDER BY seq LIMIT 2 OFFSET 0;
+                    SELECT COUNT('*') AS `totalCount` FROM test_multi_sql;",
+                "min_lsn": upgraded["lsn"],
+            }),
+        )
+        .await;
+    let sets = page["results"].as_array().unwrap();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0]["rows"], json!([[1, "a;b"], [2, "b"]]));
+    assert_eq!(sets[1]["columns"][0]["name"], "totalCount");
+    assert_eq!(sets[1]["rows"], json!([[3]]));
+    let check = c
+        .query_json(
+            primary,
+            &json!({"sql": "EXPLAIN SELECT seq FROM test_multi_sql WHERE scriptSetId = 'c';
+        SELECT seq FROM test_multi_sql WHERE scriptSetId = 'c'"}),
+        )
+        .await;
+    assert!(
+        check["results"][0]["rows"][0][0]
+            .as_str()
+            .unwrap()
+            .contains("SCRIPT_SET_ID")
+    );
+    assert_eq!(check["results"][1]["rows"], json!([[3]]));
+
+    let fail = json!({"sql":"INSERT INTO test_multi_sql VALUES (4, 'ok');
+        INSERT INTO test_multi_sql VALUES (1, 'duplicate');
+        DELETE FROM test_multi_sql;"});
+    for _ in 0..2 {
+        let r = c
+            .post("/v1/query", &[("idempotency-key", "fail-multi")], &fail)
+            .await;
+        assert_eq!(r.status(), 409);
+        assert!(r.headers().contains_key("x-db-lsn"));
+        let err = r.json::<Value>().await.unwrap();
+        assert_eq!(err["error"]["code"], 1062);
+        assert_eq!(err["error"]["statement_index"], 2);
+    }
+    let intact = c
+        .query_json(
+            primary,
+            &json!({"sql":"SELECT * FROM test_multi_sql ORDER BY seq; -- ;"}),
+        )
+        .await;
+    assert_eq!(
+        intact["rows"],
+        json!([[1, "a;b"], [2, "b"], [3, "c"], [4, "ok"]])
+    );
+    assert!(intact.get("results").is_none());
+    let tables = (1..=26)
+        .map(|i| format!("CREATE TABLE install_{i} (id INT PRIMARY KEY);"))
+        .collect::<String>();
+    let install = c.query_json(&[], &json!({"sql":tables})).await;
+    assert_eq!(install["results"].as_array().unwrap().len(), 26);
+    let list = c
+        .query_json(primary, &json!({"sql":"SHOW TABLES LIKE 'install_%'"}))
+        .await;
+    assert_eq!(list["rows"].as_array().unwrap().len(), 26);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn mysql_script_routing_bindings_and_request_boundaries() {
+    let c = TestCluster::start(AuthConfig::default(), 1).await;
+    let db = simpledb_sdk::SimpleDbClient::builder(c.url())
+        .build()
+        .unwrap();
+    let script = db
+        .query(
+            ";; SELECT 'a;b' AS `a;b`, ? /* ; ? */ ; -- ; ?
+        SELECT 'x'';y', ?, $1; # trailing ;\n ;",
+            vec![
+                simpledb_common::Datum::Int64(1),
+                simpledb_common::Datum::Int64(2),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(script.results.len(), 2);
+    assert_eq!(script.results[0].columns[0].name, "a;b");
+    assert_eq!(script.results[0].rows[0][1].as_i64(), Some(1));
+    assert_eq!(script.results[1].rows[0][0].as_str(), Some("x';y"));
+    assert_eq!(script.results[1].rows[0][1].as_i64(), Some(2));
+    assert_eq!(script.results[1].rows[0][2].as_i64(), Some(1));
+    let mixed = c
+        .query_json(
+            &[],
+            &json!({"sql":"SELECT 1; CREATE TABLE mixed(id INT PRIMARY KEY);
+        INSERT INTO mixed VALUES (7); SELECT id FROM mixed;"}),
+        )
+        .await;
+    assert_eq!(mixed["node_role"], "primary");
+    assert_eq!(mixed["results"][3]["rows"], json!([[7]]));
+    assert!(matches!(
+        db.query(
+            "SELECT 1; INSERT INTO mixed VALUES (7); DELETE FROM mixed",
+            vec![]
+        )
+        .await,
+        Err(simpledb_sdk::SdkError::Server {
+            code: 1062,
+            statement_index: Some(2),
+            ..
+        })
+    ));
+    let begin = c
+        .post("/v1/tx/begin", &[], &json!({}))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let tx = begin["tx_id"].as_str().unwrap();
+    let within = c
+        .query_json(
+            &[("x-tx-id", tx)],
+            &json!({"sql":"INSERT INTO mixed VALUES (8); SELECT COUNT(*) FROM mixed"}),
+        )
+        .await;
+    assert_eq!(within["results"][1]["rows"], json!([[2]]));
+    assert!(
+        c.post("/v1/tx/rollback", &[("x-tx-id", tx)], &json!({}))
+            .await
+            .status()
+            .is_success()
+    );
+    let bad = c
+        .post(
+            "/v1/query",
+            &[],
+            &json!({"sql":"INSERT INTO mixed VALUES (9); SELECT * FROM ; DELETE FROM mixed;"}),
+        )
+        .await;
+    let err = bad.json::<Value>().await.unwrap();
+    assert_eq!(err["error"]["statement_index"], 2);
+    assert_eq!(err["error"]["code"], 1064);
+    let rows = c
+        .query_json(
+            &[("x-db-read-preference", "primary")],
+            &json!({"sql":"SELECT id FROM mixed ORDER BY id"}),
+        )
+        .await;
+    assert_eq!(rows["rows"], json!([[7], [9]]));
+    let trigger = c
+        .query_json(
+            &[],
+            &json!({"sql":"
+        CREATE DATABASE script_db; USE script_db;
+        CREATE TABLE script_log (id INT PRIMARY KEY);
+        CREATE TABLE src (id INT PRIMARY KEY);
+        CREATE TRIGGER log_ids AFTER INSERT ON src FOR EACH ROW BEGIN
+          INSERT INTO script_log VALUES (NEW.id);
+          INSERT INTO script_log VALUES (NEW.id + 1);
+        END;
+        INSERT INTO src VALUES (1); SELECT * FROM script_log ORDER BY id;
+    "}),
+        )
+        .await;
+    assert_eq!(trigger["new_database"], "script_db");
+    assert_eq!(trigger["results"][6]["rows"], json!([[1], [2]]));
+
+    let oversized = format!("DELETE FROM mixed;{}", "SELECT 1;".repeat(4096));
+    let rejected = c.post("/v1/query", &[], &json!({"sql":oversized})).await;
+    assert!(!rejected.status().is_success());
+    let count = c
+        .query_json(
+            &[("x-db-read-preference", "primary")],
+            &json!({"sql":"SELECT COUNT(*) FROM mixed"}),
+        )
+        .await;
+    assert_eq!(count["rows"], json!([[2]]));
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_cluster_read_write_splitting_and_causal_ryw() {
     let c = TestCluster::start(AuthConfig::default(), 2).await;
     let r_ddl = c.post("/v1/query", &[], &json!({"sql": "CREATE TABLE items (id BIGINT PRIMARY KEY, val VARCHAR(64), ver BIGINT)"})).await;

@@ -24,7 +24,7 @@ resources:
 images:
   - name: simpledb
     newName: simpledb
-    newTag: v1.9.0
+    newTag: v1.9.3
 
 configMapGenerator:
   - name: simpledb-env

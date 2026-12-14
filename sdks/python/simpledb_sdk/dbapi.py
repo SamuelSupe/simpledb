@@ -6,9 +6,9 @@ from decimal import Decimal
 import http.client
 import socket
 import urllib.error
-from typing import Any, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from .client import SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _looks_like_write, _strip_leading_sql_noise
+from .client import QueryResult, SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _looks_like_write, _strip_leading_sql_noise
 
 _TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError)
 
@@ -72,6 +72,7 @@ def _map_error(err: SimpleDbError) -> DatabaseError:
         exc = OperationalError(str(err))
     exc.errno = err.code  # type: ignore[attr-defined]
     exc.sqlstate = err.sql_state  # type: ignore[attr-defined]
+    exc.statement_index = err.statement_index  # type: ignore[attr-defined]
     return exc
 
 
@@ -175,6 +176,15 @@ class Cursor:
         self.lastrowid: Optional[int] = None
         self._rows: List[Tuple[Any, ...]] = []
         self._pos: int = 0
+        self._pending: Iterator[QueryResult] = iter(())
+
+    def _reset_results(self) -> None:
+        self._pending = iter(())
+        self._rows = []
+        self._pos = 0
+        self.description = None
+        self.rowcount = -1
+        self.lastrowid = None
 
     def _ensure_open(self) -> None:
         if self._closed or self._conn._closed:
@@ -182,6 +192,7 @@ class Cursor:
 
     def execute(self, operation: str, parameters: Optional[Sequence[Any]] = None) -> "Cursor":
         self._ensure_open()
+        self._reset_results()
         sql = convert_format_placeholders(operation, unescape_quoted_percent=True) if parameters is not None else operation
         params = list(parameters) if parameters is not None else []
         try:
@@ -191,6 +202,20 @@ class Cursor:
         except _TRANSPORT_ERRORS as e:
             raise _map_transport_error(e) from e
 
+        self._pending = iter(res.results)
+        self._select_result(next(self._pending, res))
+        return self
+
+    def nextset(self) -> Optional[bool]:
+        """Discard unread rows and advance to the next statement result."""
+        self._ensure_open()
+        result = next(self._pending, None)
+        if result is None:
+            return None
+        self._select_result(result)
+        return True
+
+    def _select_result(self, res: QueryResult) -> None:
         if res.columns:
             self.description = [
                 (c.get("name"), c.get("type") or c.get("data_type"), None, None, None, None, True)
@@ -209,10 +234,10 @@ class Cursor:
             self.rowcount = int(res.rows_affected)
         self.lastrowid = res.last_insert_id
         self._pos = 0
-        return self
 
     def executemany(self, operation: str, seq_of_parameters: Iterable[Sequence[Any]]) -> "Cursor":
         self._ensure_open()
+        self._reset_results()
         sql = convert_format_placeholders(operation, unescape_quoted_percent=True)
         param_lists = [list(p) for p in seq_of_parameters]
         if not param_lists:
@@ -275,6 +300,7 @@ class Cursor:
         return rest
 
     def close(self) -> None:
+        self._reset_results()
         self._closed = True
 
     def setinputsizes(self, sizes: Any) -> None:

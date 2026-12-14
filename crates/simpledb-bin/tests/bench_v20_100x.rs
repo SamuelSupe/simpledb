@@ -39,6 +39,7 @@ fn make_col(col_id: u16, name: &str, data_type: DataType) -> ColumnDef {
         col_id,
         name: name.to_string(),
         data_type,
+        declared_type: None,
         nullable: false,
         default_expr_sql: None,
         on_update_precision: None,

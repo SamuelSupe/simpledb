@@ -100,7 +100,7 @@ public final class SimpleDbClient implements AutoCloseable {
         body.put("sql", sql);
         body.put("params", MiniJson.sqlParams(params));
         if (txId != null) body.put("tx_id", txId);
-        boolean isWrite = txId == null && looksLikeWrite(sql);
+        boolean isWrite = txId == null && (sql.contains(";") || looksLikeWrite(sql));
         ResponseEnvelope env = sendJson("POST", "/v1/query", body, isWrite, txId == null, traceparent, txId);
         QueryResult res = QueryResult.fromMap(env.body, env.traceId);
         observeLsn(res.lsn);
@@ -298,7 +298,8 @@ public final class SimpleDbClient implements AutoCloseable {
                 String st = em.get("sql_state") != null ? String.valueOf(em.get("sql_state")) : "HY000";
                 String msg = em.get("message") != null ? String.valueOf(em.get("message")) : body;
                 boolean retry = Boolean.TRUE.equals(em.get("retryable"));
-                return new SimpleDbError(status, code, st, msg, retry);
+                Integer index = em.get("statement_index") instanceof Number n ? n.intValue() : null;
+                return new SimpleDbError(status, code, st, msg, retry, index);
             }
         } catch (RuntimeException ignored) {}
         return new SimpleDbError(status, status, "HY000", body, status == 429 || status == 502 || status == 503 || status == 504);

@@ -32,6 +32,7 @@ pub enum SdkError {
         sql_state: String,
         message: String,
         retryable: bool,
+        statement_index: Option<usize>,
     },
 }
 impl SdkError {
@@ -229,6 +230,9 @@ pub struct QueryResult {
     pub execution_ms: f64,
     #[serde(default)]
     pub new_database: Option<String>,
+    /// Ordered statement results when query() was given a SQL script.
+    #[serde(default)]
+    pub results: Vec<QueryResult>,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct QueryBatchResult {
@@ -276,6 +280,7 @@ struct ErrorDetail {
     sql_state: String,
     message: String,
     retryable: bool,
+    statement_index: Option<usize>,
 }
 #[derive(Debug, Deserialize)]
 struct BeginTxResp {
@@ -1652,6 +1657,7 @@ fn parse_server_error(status: u16, raw: &[u8]) -> SdkError {
             sql_state: env.error.sql_state,
             message: env.error.message,
             retryable: env.error.retryable,
+            statement_index: env.error.statement_index,
         }
     } else {
         SdkError::Server {
@@ -1660,6 +1666,7 @@ fn parse_server_error(status: u16, raw: &[u8]) -> SdkError {
             sql_state: "HY000".into(),
             message: String::from_utf8_lossy(raw).into_owned(),
             retryable: matches!(status, 429 | 502..=504),
+            statement_index: None,
         }
     }
 }

@@ -80,6 +80,7 @@ enum CatVal {
 }
 
 pub struct CatalogManager {
+    pub table_locks: Arc<crate::table_locks::TableLocks>,
     engine: Arc<dyn StorageEngine>,
     auto_inc: DashMap<(TenantId, TableId), Arc<AsyncMutex<AutoIncState>>>,
     path_dicts: DashMap<(TenantId, TableId, IndexId), Arc<PathDictEntry>>,
@@ -89,6 +90,7 @@ pub struct CatalogManager {
 impl CatalogManager {
     pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         Arc::new(Self {
+            table_locks: Default::default(),
             engine,
             auto_inc: DashMap::new(),
             path_dicts: DashMap::new(),
@@ -474,6 +476,7 @@ impl CatalogManager {
         {
             tx.delete_metadata_unchecked(lm, ck).await?;
             if let Ok(ts) = dec_json::<TableSchema>(&cv) {
+                self.table_locks.check(tid, db, &ts.name, true)?;
                 dropped.push(ts.table_id);
                 self.cleanup_table_meta(tid, d.db_id, &ts, tx, lm, vis)
                     .await?;
@@ -509,6 +512,7 @@ impl CatalogManager {
         as_of: Option<Lsn>,
     ) -> DbResult<Option<Arc<TableSchema>>> {
         let (ldb, ltbl) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase());
+        self.table_locks.check(tid, &ldb, &ltbl, false)?;
         self.cached_opt(
             tid,
             CatKey::Tbl(tid, ldb.clone(), ltbl.clone()),
@@ -561,19 +565,31 @@ impl CatalogManager {
         tx: &mut Transaction,
         lm: &LockManager,
     ) -> DbResult<Option<TableSchema>> {
+        self.lock_table_schema(tid, db, tbl, tx, lm, true).await
+    }
+    pub async fn lock_table_schema(
+        &self,
+        tid: TenantId,
+        db: &str,
+        tbl: &str,
+        tx: &mut Transaction,
+        lm: &LockManager,
+        write: bool,
+    ) -> DbResult<Option<TableSchema>> {
         let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
             return Ok(None);
         };
-        tx.lock_and_get_latest(
-            &self.engine,
-            &self.scoped(tid),
-            lm,
-            encode_table_key(tid, d.db_id, &tbl.to_ascii_lowercase()),
-            LockMode::Exclusive,
-        )
-        .await?
-        .map(|b| dec_json(&b))
-        .transpose()
+        let raw = tx
+            .lock_and_get_latest(
+                &self.engine,
+                &self.scoped(tid),
+                lm,
+                encode_table_key(tid, d.db_id, &tbl.to_ascii_lowercase()),
+                LockMode::Exclusive,
+            )
+            .await?;
+        self.table_locks.check(tid, db, tbl, write)?;
+        raw.map(|b| dec_json(&b)).transpose()
     }
     pub async fn get_table_for_dml(
         &self,
@@ -612,6 +628,7 @@ impl CatalogManager {
             release_prov(tx);
             return Ok(None);
         };
+        self.table_locks.check(tid, db, tbl, true)?;
         let (ep, clsn) = self.engine.tenant_catalog_meta(tid);
         let staged = tx.write_buffer.get(&k)?.is_some();
         if tx.isolation != IsolationLevel::ReadCommitted
@@ -716,8 +733,22 @@ impl CatalogManager {
         &self,
         tid: TenantId,
         db: &str,
+        s: TableSchema,
+        if_ne: bool,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<TableSchema> {
+        self.create_table_with_auto_increment(tid, db, s, if_ne, None, tx, lm)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_table_with_auto_increment(
+        &self,
+        tid: TenantId,
+        db: &str,
         mut s: TableSchema,
         if_ne: bool,
+        start: Option<u64>,
         tx: &mut Transaction,
         lm: &LockManager,
     ) -> DbResult<TableSchema> {
@@ -740,6 +771,11 @@ impl CatalogManager {
         }
         if s.table_id == 0 {
             s.table_id = self.alloc_object_id(tid, tx, lm).await?;
+        }
+        if let Some(start) = start
+            && s.has_visible_auto_increment()
+        {
+            self.stage_sequence(tid, s.table_id, start, tx, lm).await?;
         }
         tx.put(&self.engine, &sc, lm, k, enc_json(&s)?).await?;
         self.bump_ver(tid, tx, lm).await?;
@@ -829,6 +865,8 @@ impl CatalogManager {
                 b,
             )
         };
+        self.table_locks.check(tid, db, &lo, true)?;
+        self.table_locks.check(tid, db, &ln, true)?;
         let Some(raw) = raw_old else {
             return Err(DbError::TableNotFound(lo));
         };
@@ -908,6 +946,7 @@ impl CatalogManager {
                     .await?
                 {
                     let mut cs: TableSchema = dec_json(&cv)?;
+                    self.table_locks.check(tid, db, &cs.name, true)?;
                     let mut ch = false;
                     for fk in &mut cs.foreign_keys {
                         if fk.ref_table.eq_ignore_ascii_case(&lo) {
@@ -953,6 +992,24 @@ impl CatalogManager {
         self.bump_ver(tid, tx, lm).await?;
         Ok(s)
     }
+    /// Replace only the storage identity under the caller's exclusive schema lock.
+    /// New writes in the same batch must not reuse the old sequence or path dictionary.
+    pub async fn reset_table_storage(
+        &self,
+        tid: TenantId,
+        mut s: TableSchema,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<()> {
+        self.cleanup_table_meta(tid, s.db_id, &s, tx, lm, self.engine.visible_lsn())
+            .await?;
+        self.invalidate_table_caches(tid, s.table_id);
+        s.table_id = self.alloc_object_id(tid, tx, lm).await?;
+        if s.columns.iter().any(|c| c.auto_increment) {
+            self.stage_sequence(tid, s.table_id, 1, tx, lm).await?;
+        }
+        self.save_table_schema(tid, &s, tx, lm).await
+    }
     pub async fn drop_table(
         &self,
         tid: TenantId,
@@ -982,6 +1039,7 @@ impl CatalogManager {
             };
         };
         let (s, vis) = (dec_json::<TableSchema>(&ex)?, self.engine.visible_lsn());
+        self.table_locks.check(tid, db, &l, true)?;
         tx.delete(&self.engine, &sc, lm, k).await?;
         self.cleanup_table_meta(tid, d.db_id, &s, tx, lm, vis)
             .await?;
@@ -1375,6 +1433,87 @@ impl CatalogManager {
             })
             .value()
             .clone()
+    }
+    // New and truncated tables have no committed storage identity. Keep the initial
+    // high watermark in the DDL transaction, including inserts in the same batch.
+    async fn stage_sequence(
+        &self,
+        tid: TenantId,
+        table: TableId,
+        start: u64,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<()> {
+        self.auto_inc.remove(&(tid, table));
+        tx.put_metadata_unchecked(
+            lm,
+            encode_seq_key(tid, table),
+            Bytes::copy_from_slice(&start.saturating_sub(1).to_le_bytes()),
+        )
+        .await
+    }
+    fn staged_sequence(tx: &Transaction, table: TableId) -> DbResult<Option<u64>> {
+        if tx.write_buffer.catalog_write_count() == 0 {
+            return Ok(None);
+        }
+        let Some(Some(raw)) = tx.write_buffer.get(&encode_seq_key(tx.tenant_id, table))? else {
+            return Ok(None);
+        };
+        Ok(Some(u64::from_le_bytes(raw.as_ref().try_into().map_err(
+            |_| DbError::Corruption("bad sequence".into()),
+        )?)))
+    }
+    /// SHOW CREATE uses the next local ID. Historical reads and cold allocators
+    /// can only report the first ID beyond the persisted reservation.
+    pub async fn show_next_auto_increment(
+        &self,
+        tid: TenantId,
+        table: TableId,
+        tx: Option<&Transaction>,
+        as_of: Option<Lsn>,
+    ) -> DbResult<u64> {
+        if let Some(tx) = tx
+            && let Some(hi) = Self::staged_sequence(tx, table)?
+        {
+            return Ok(hi.saturating_add(1));
+        }
+        if as_of.is_none() {
+            let cell = self.auto_inc.get(&(tid, table)).map(|e| e.value().clone());
+            if let Some(cell) = cell {
+                let state = cell.lock().await;
+                if state.loaded {
+                    return Ok(state.next_val.unwrap_or(u64::MAX));
+                }
+            }
+        }
+        let at = as_of.unwrap_or_else(|| self.engine.visible_lsn());
+        Ok(self
+            .get_auto_increment_persisted_hi_at(tid, table, at)
+            .await?
+            .saturating_add(1))
+    }
+    pub async fn advance_reset_sequence(
+        &self,
+        tx: &mut Transaction,
+        lm: &LockManager,
+        table: TableId,
+        explicit: Option<u64>,
+    ) -> DbResult<Option<u64>> {
+        let Some(hi) = Self::staged_sequence(tx, table)? else {
+            return Ok(None);
+        };
+        let key = encode_seq_key(tx.tenant_id, table);
+        let value = match explicit {
+            Some(n) => n,
+            None => hi.checked_add(1).ok_or_else(|| {
+                DbError::DataOutOfRange("AUTO_INCREMENT sequence exhausted".into())
+            })?,
+        };
+        if value > hi {
+            tx.put_metadata_unchecked(lm, key, Bytes::copy_from_slice(&value.to_le_bytes()))
+                .await?;
+        }
+        Ok(Some(value))
     }
     pub async fn next_auto_increment(
         &self,

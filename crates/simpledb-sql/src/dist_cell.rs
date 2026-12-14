@@ -557,6 +557,7 @@ pub async fn cell_execute_select_with_overlay(
                 lsn: read_ts,
                 new_database: None,
                 executed_ddl: false,
+                results: Vec::new(),
             });
         }
     }
@@ -857,5 +858,6 @@ fn project_rows_generic(
         lsn,
         new_database: None,
         executed_ddl: false,
+        results: Vec::new(),
     })
 }

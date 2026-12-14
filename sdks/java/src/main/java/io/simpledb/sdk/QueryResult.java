@@ -16,6 +16,7 @@ public final class QueryResult {
     public final String nodeRole;
     public final double executionMs;
     public final String traceId;
+    public final List<QueryResult> results;
 
     public QueryResult(
             List<ColumnMeta> columns,
@@ -27,6 +28,13 @@ public final class QueryResult {
             double executionMs,
             String traceId
     ) {
+        this(columns, rows, rowsAffected, lastInsertId, lsn, nodeRole, executionMs, traceId, List.of());
+    }
+
+    private QueryResult(List<ColumnMeta> columns, List<List<Object>> rows, long rowsAffected,
+            Long lastInsertId, long lsn, String nodeRole, double executionMs, String traceId,
+            List<QueryResult> results) {
+        this.results = results;
         this.columns = columns;
         this.rows = rows;
         this.rowsAffected = rowsAffected;
@@ -61,7 +69,14 @@ public final class QueryResult {
         long lsn = asLong(m.get("lsn"), 0L);
         String role = m.get("node_role") != null ? String.valueOf(m.get("node_role")) : "primary";
         double execMs = m.get("execution_ms") instanceof Number n ? n.doubleValue() : 0.0;
-        return new QueryResult(Collections.unmodifiableList(cols), rows, affected, lid, lsn, role, execMs, traceId);
+        List<QueryResult> results = new ArrayList<>();
+        if (m.get("results") instanceof List<?> items) {
+            for (Object item : items) {
+                if (item instanceof Map<?, ?> result) results.add(fromMap((Map<String, Object>) result, traceId));
+            }
+        }
+        return new QueryResult(Collections.unmodifiableList(cols), rows, affected, lid, lsn, role, execMs,
+                traceId, List.copyOf(results));
     }
 
     static long asLong(Object o, long def) {

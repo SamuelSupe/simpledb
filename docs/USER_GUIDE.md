@@ -315,6 +315,42 @@ CREATE TABLE employees (
 
 `ON UPDATE CURRENT_TIMESTAMP(6)` 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。`UTC_TIMESTAMP(6)` 提供微秒精度。`ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` 同时调整旧行的列位置。批量插入时，`last_insert_id` 返回首个自动生成的 ID。
 
+#### MySQL 字符集、索引升级和建表语句
+
+从 v1.9.2 起，可以在固定使用 `utf8mb4` 的 HTTP 连接上执行 `SET NAMES`。`SET NAMES utf8mb4` 和 `SET NAMES 'utf8mb4'` 均可用，不需要预先创建 SQL 会话。其他字符集会返回错误。下面的三个连接变量也可用 `SHOW VARIABLES` 查询。
+
+```sql
+SET NAMES 'utf8mb4';
+SELECT @@character_set_client, @@character_set_connection, @@character_set_results;
+CREATE TABLE settings (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  label CHAR(12),
+  body LONGTEXT,
+  UNIQUE KEY scoped_key(scope, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT=123;
+INSERT INTO settings(scope, `key`, label, body) VALUES ('app','abc','zh','中文🧩');
+ALTER TABLE settings DROP INDEX old_label, ADD INDEX by_key(`key`, scope);
+SHOW INDEX FROM settings;
+SHOW CREATE TABLE settings;
+```
+
+- `ALTER TABLE` 可单独或组合执行 `DROP INDEX`、`ADD INDEX` 和 `ADD UNIQUE INDEX`。引擎持有表结构写锁，使用已有数据回填索引。组合语句中的任一操作失败时，整条语句回滚。大表需要预留回填时间和事务空间。
+- `utf8mb4_bin` 的等值比较和唯一索引忽略尾部普通空格（U+0020），保留大小写差异。在上例的同一 scope 下，`'abc '` 能查到 `'abc'`，再次写入会报 1062，`'ABC'` 可以写入。`LIKE` 仍按原文匹配。需要逐字节比较时使用 `BINARY`。
+- 新建或重新声明的列在 `SHOW CREATE TABLE` 中保留 `CHAR(n)`、`LONGTEXT` 等声明，内部仍复用 VARCHAR、TEXT 等存储类型。上例首次插入得到 123，随后主节点的建表语句包含 `AUTO_INCREMENT=124`。历史快照和重启后使用持久化号段上界的下一值，序号可能跳跃。CLI 逻辑备份仍单独恢复快照的自增水位。
+
+**从 v1.9.1 及更早版本迁移**。先升级所有节点，再创建或修改使用新排序规则的表。旧表的二进制索引保留原有尾空格语义，导出时以 `utf8mb4_0900_bin` 表示，以免恢复时合并不同的旧键。要切换到新的 `utf8mb4_bin` 规则，非主键列可按原定义执行以下操作，保留实际长度、可空性、默认值等属性。
+
+```sql
+ALTER TABLE settings
+  MODIFY COLUMN scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  MODIFY COLUMN `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL;
+```
+
+如果原表存在仅尾空格不同的重复键，迁移会报 1062 并保留原表。按业务规则解决冲突后重试。主键列需按新定义建表并迁移数据。旧版本已丢失的类型别名和未生效的自增起始值无法自动推断，请根据原始 DDL 用 `MODIFY COLUMN` 补回类型，并按需用 `ALTER TABLE ... AUTO_INCREMENT = N` 调高序列。
+
 ### 5.2 半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验
 
 ```sql
@@ -400,6 +436,44 @@ RELEASE SAVEPOINT sp1;
 
 跨 HTTP 请求持有命名锁时，先调用 `POST /v1/sessions`，再把返回的 UUID 放入每次 SQL 请求的 `X-DB-Session-ID` 请求头。`GET_LOCK('publish',0)` 取得锁返回 1，同租户的另一个会话已持有该锁时立即返回 0。重复获取需要对应次数的 `RELEASE_LOCK('publish')`。提交或回滚事务都保留锁，调用 `DELETE /v1/sessions/{id}` 可释放该会话的全部锁。会话空闲一小时后过期，主节点切换后需重新建立。会话默认启用严格模式，显式执行 `SET SESSION sql_mode=''` 后，非法枚举值写作错误成员（读回空字符串）。
 
+#### MySQL 备份恢复、清表和监控
+
+从 v1.9.1 起，恢复带表锁的 SQL 备份前，请将服务端和 `simpledb-cli` 一起升级到 v1.9.1 或更高版本。
+
+`SELECT VERSION()` 与 `SHOW VARIABLES LIKE 'version'` 返回相同的版本字符串，包含 SimpleDB 产品名和构建版本。
+
+`TRUNCATE [TABLE] logs` 清空单表，保留列、约束、索引和触发器，不触发逐行 DELETE 事件。空表也可以清空，下一次自动分配的 ID 从 1 开始。需要 DDL 权限。其他表通过外键引用该表时会拒绝清空。交互事务沿用上述 DDL 隐式提交规则，原子批次内的清表可随整批回滚。清理按页扫描并在一个事务中删除旧数据，大表应预留执行时间和事务空间。
+
+已有 SQL 备份可用新版 CLI 原样导入空的目标库。示例文件 `backup.sql` 包含以下内容。
+
+```sql
+CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
+LOCK TABLES `logs` WRITE;
+INSERT INTO logs VALUES (1, _utf8mb4 X'E4B8AD', _utf8mb4 0x7B7D, X'00FF'),
+                        (2, _utf8mb4 X'', NULL, NULL);
+UNLOCK TABLES;
+```
+
+```sh
+simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --input backup.sql
+```
+
+- `_utf8mb4` 以严格 UTF-8 解码，非法字节报错。还支持 `_utf8`、`_utf8mb3`、`_ascii`。`_binary` 和无前缀十六进制值保留原始字节。空串和 SQL NULL 分开处理。
+- CLI 会在锁语句前提交当前批次，以同一 SQL 会话执行锁语句与后续批次，结束或出错时关闭会话。错误会中止导入，已提交的批次仍保留。建议在独立目标库恢复并核验后再切换业务。
+- 自行通过 HTTP 恢复时，同一会话用独立的 `/v1/query` 请求执行 `LOCK TABLES` 和 `UNLOCK TABLES`，两者均放在交互事务和 `/v1/tx/batch` 之外。每次请求都带 `X-DB-Session-ID`，无论成功失败都要关闭会话。不要在收到错误后直接重试持锁写入，应先重新获取锁。
+- 锁可一次指定当前库的多张表。READ 允许共享读、禁止写，WRITE 允许持有者读写并阻止其他会话读写。锁定需要 SELECT 权限，WRITE 还需要 INSERT 权限。锁定前等待已有写事务结束，之后冲突访问返回 1205。新的锁集合替换原集合。解锁、会话 SQL 执行失败、关闭或空闲过期会释放表锁。锁限当前主节点，新主节点和副本不继承锁，已有快照读取可继续。恢复期间将相关读写定向到同一主节点。
+
+`SHOW TABLE STATUS [LIKE 'logs']` 分页扫描当前可见的键值对，包括事务自己的写入。大小为逻辑编码字节数，不含历史版本、WAL、压缩和文件开销。大库可使用 LIKE 缩小范围。单表行数超出 `max_scan_rows` 时以下四项均返回 SQL NULL，执行超时或存储异常会报错。
+
+| 字段 | 计算口径 |
+|---|---|
+| `Rows` | 可见数据行数 |
+| `Data_length` | 行及外置 BLOB 的键和值字节数，含主键 |
+| `Index_length` | 二级索引和倒排索引的键和值字节数 |
+| `Avg_row_length` | 数据大小除以行数，向下取整，空表为 0 |
+
+总大小为 `Data_length + Index_length`，指标为 NULL 时总大小也应记为未知。
+
 ### 5.6 CBO 统计信息、高级 Join、子查询去关联与 MySQL 高频语法（v1.3）
 
 ```sql
@@ -457,7 +531,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Read-Preference` | 请求 | 读路由策略：`auto`（默认）、`primary`、`replica`（无健康副本返回 `503`）。 |
 | `X-DB-Durability` | 请求 | 持久化级别：`sync`（默认，WAL 落盘后应答）或 `async`（内存确认并异步串行落盘）。 |
 | `X-DB-Async-DDL` | 请求 | 设为 `true` 时，`CREATE INDEX` 立即返回并在后台异步回填。 |
-| `X-DB-Timeout-Ms` | 请求 | 单条 SQL 语句执行超时（毫秒），也可通过请求体 `timeout_ms` 或 `/*+ MAX_EXECUTION_TIME(N) */` 指定。 |
+| `X-DB-Timeout-Ms` | 请求 | 整个查询请求的超时（毫秒），也可通过请求体 `timeout_ms` 指定。可用 `/*+ MAX_EXECUTION_TIME(N) */` 缩短单条语句的限时。 |
 | `traceparent` / `X-DB-Trace-Id` | 请求/响应 | W3C 分布式链路追踪透传与返回 Trace ID。 |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | 响应 | 当前响应对应的 LSN、实际执行节点角色（`primary`/`replica`）与耗时（ms）。 |
 | `X-DB-Tenant-Suspended` | 响应 | 当租户处于暂停/迁移切流状态返回 `403` 时附带 `1`，供多 Cell Router 精准触发跨 Cell 拓扑同步与重定向（普通 RBAC/ReadOnly `403` 不附带此头）。 |
@@ -587,7 +661,7 @@ simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
 
 | 方法与路径 | 说明 |
 |---|---|
-| `POST /v1/query` | 单条参数化 SQL 查询：`{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
+| `POST /v1/query` | 执行单条参数化 SQL 或以分号分隔的多条 SQL，按顺序返回结果 |
 | `POST /v1/query/batch` | 1-RTT 管线化批量查询（纯读自动路由 Replica）：`{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | 真流式 NDJSON 大结果集查询（首行为列元数据，后续每行为一行 JSON 数组） |
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | 固定持久化快照的分批逻辑导出会话：复用 `pin_snapshot` 防 Compaction 回收，按主键/隐式 `_rowid` 游标分页并受批次内存预算约束（默认 64 MiB 查询配额下安全导出大表），会话结束后或空闲超时自动释放快照（Router 自动路由至 Primary） |
@@ -601,6 +675,34 @@ simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
 | `GET /v1/health` / `GET /v1/ready` | 节点健康检查与当前 `visible_lsn` / `writer_epoch`（被围栏降级时返回 `503`） |
 | `GET /v1/metrics` | Prometheus 文本格式指标 |
 | `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 规范与交互式文档页面 |
+
+#### 一次提交多条 SQL
+
+启用 2.0 分布式路由时，单次脚本只支持本地表。包含分区表操作的脚本会在执行首条语句前被拒绝。请单独提交分区表语句，或用 `/v1/tx/batch` 提交支持的分布式 DML。
+
+从 v1.9.3 起，可将多条语句放在同一个 `sql` 字符串里。请先升级数据库节点、路由和客户端 SDK。下面的示例在空库中调用三次 `POST /v1/query`，依次建表并写入数据、替换索引、查询分页和总数。字符串、带引号的标识符和注释中的分号不会分隔语句。
+
+```python
+from simpledb_sdk import SimpleDbClient
+
+db = SimpleDbClient("http://127.0.0.1:8000")
+db.query('''CREATE TABLE test_multi_sql (
+    seq INT PRIMARY KEY, scriptSetId VARCHAR(64), KEY SCRIPT_TASK_ID (scriptSetId)
+);
+INSERT INTO test_multi_sql VALUES (1, 'a;b'), (2, 'b'), (3, 'c');''')
+db.query('''ALTER TABLE test_multi_sql DROP INDEX SCRIPT_TASK_ID;
+ALTER TABLE test_multi_sql ADD INDEX SCRIPT_SET_ID (scriptSetId);''')
+page, count = db.query('''SELECT seq, scriptSetId FROM test_multi_sql ORDER BY seq LIMIT 2 OFFSET 0;
+SELECT COUNT('*') AS `totalCount` FROM test_multi_sql;''').results
+assert page.rows == [[1, "a;b"], [2, "b"]]
+assert count.columns[0]["name"] == "totalCount" and count.rows == [[3]]
+```
+
+- 单条语句仍返回顶层 `columns` 和 `rows`。多条语句的顶层这两个数组为空，`results` 按执行顺序为每条语句保留一个结果，包括建表和写入。顶层 `rows_affected` 为合计值，`lsn` 为最大值，`last_insert_id` 取最后一个非空值。Python DB-API 用 `cursor.nextset()` 切换到下一项。
+- 共享一个参数数组。`?` 按整段 SQL 中出现的顺序取值，`$1` 始终引用第一个参数。`USE` 会改变后续语句的当前库。每次最多提交 4096 条非空语句，共享请求超时和结果内存预算，按语句数计入配额。
+- 首次报错立即停止，返回原错误码、SQLSTATE 和从 1 开始的 `error.statement_index`。自动提交时，先前成功的写入保留。用相同的 `Idempotency-Key` 和相同请求重试时，已有提交记录的写入不会重复执行，查询会重新读取数据。
+- 多条查询默认各自读取快照。分页与总数需要同一快照时，请使用可重复读事务。传入 `X-Tx-ID` 时沿用已有事务，DDL 仍会隐式提交。需要整批 DML 一起回滚时可使用 `/v1/tx/batch`。
+- 事务控制和预处理语句请单独发送。流式查询、预处理接口以及批量接口的每一项仍只接收一条语句。表锁仍需在同一 `X-DB-Session-ID` 下执行。
 
 #### `curl` 事务调用示例
 

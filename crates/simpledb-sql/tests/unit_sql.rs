@@ -3415,3 +3415,706 @@ async fn mysql_backend_named_lock_competing_sessions() {
         ""
     );
 }
+
+#[tokio::test]
+async fn mysql_backend_version_and_restore_literals() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    let version = run("SHOW VARIABLES LIKE 'version'").await.unwrap().rows[0][1].clone();
+    assert_eq!(run("SELECT VERSION()").await.unwrap().rows, [[version]]);
+    assert!(run("SELECT VERSION(1)").await.is_err());
+
+    run("CREATE TABLE restored(id INT PRIMARY KEY, txt TEXT, doc TEXT, b BLOB)")
+        .await
+        .unwrap();
+    run("INSERT INTO restored VALUES
+        (1,_utf8mb4 X'E4B8AD27225CF09F9880',_UTF8MB4 0x7B2278223A22E4B8AD227D,X'00FF5C'),
+        (2,_utf8mb4 X'',_utf8 X'',_binary X''),
+        (3,NULL,NULL,NULL)")
+    .await
+    .unwrap();
+    let out = run("SELECT txt,doc,b FROM restored ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        out.rows,
+        [
+            vec![
+                Datum::String("中'\"\\😀".into()),
+                Datum::String(r#"{"x":"中"}"#.into()),
+                Datum::Bytes(vec![0, 255, 92].into())
+            ],
+            vec![
+                Datum::String(String::new()),
+                Datum::String(String::new()),
+                Datum::Bytes(Default::default())
+            ],
+            vec![Datum::Null; 3],
+        ]
+    );
+    assert!(
+        run("INSERT INTO restored(id,txt) VALUES(4,'ok'),(5,_utf8mb4 X'FF')")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        run("SELECT COUNT(*) FROM restored").await.unwrap().rows,
+        [[Datum::Int64(3)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_truncate_indexes_triggers_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE logs(id BIGINT AUTO_INCREMENT PRIMARY KEY, code INT UNIQUE, body TEXT)")
+        .await
+        .unwrap();
+    run("CREATE TABLE events(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    run("CREATE TRIGGER deleted AFTER DELETE ON logs FOR EACH ROW INSERT INTO events VALUES (OLD.id)").await.unwrap();
+    let ddl = run("SHOW CREATE TABLE logs").await.unwrap().rows;
+    run("TRUNCATE TABLE logs").await.unwrap();
+    let large = "中".repeat(1024);
+    sql.execute(
+        &t,
+        default_opts(),
+        "INSERT INTO logs(code, body) VALUES (8,?)",
+        &[Datum::String(large.clone())],
+    )
+    .await
+    .unwrap();
+    run("ANALYZE TABLE logs").await.unwrap();
+    let old_lsn = run("INSERT INTO logs(code,body) VALUES(9,'hi')")
+        .await
+        .unwrap()
+        .lsn;
+    let status = "SHOW TABLE STATUS LIKE 'logs'";
+    let metrics = |r: simpledb_sql::ExecutionOutput| {
+        ["Rows", "Data_length", "Index_length", "Avg_row_length"]
+            .map(|name| r.rows[0][r.columns.iter().position(|c| c.name == name).unwrap()].as_i64())
+    };
+    let full = metrics(run(status).await.unwrap());
+    assert_eq!(full[0], Some(2));
+    assert!(full[1].unwrap() > large.len() as i64);
+    assert!(full[2].unwrap() > 0);
+    assert_eq!(full[3], Some(full[1].unwrap() / 2));
+    let mut limited = t.clone();
+    limited.quota.max_scan_rows = 1;
+    assert_eq!(
+        metrics(
+            sql.execute(&limited, default_opts(), status, &[])
+                .await
+                .unwrap()
+        ),
+        [None; 4]
+    );
+
+    run("TRUNCATE `default`.`logs`").await.unwrap();
+    assert_eq!(metrics(run(status).await.unwrap()), [Some(0); 4]);
+    assert_eq!(
+        metrics(
+            sql.execute(
+                &t,
+                QueryRequestOpts {
+                    as_of_lsn: Some(old_lsn),
+                    ..default_opts()
+                },
+                status,
+                &[]
+            )
+            .await
+            .unwrap()
+        ),
+        full
+    );
+    assert_eq!(run("SHOW CREATE TABLE logs").await.unwrap().rows, ddl);
+    assert!(run("SELECT * FROM events").await.unwrap().rows.is_empty());
+    assert_eq!(
+        run("INSERT INTO logs(code) VALUES (8)")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(1)
+    );
+    assert!(run("INSERT INTO logs(code) VALUES (8)").await.is_err());
+    run("DELETE FROM logs WHERE code=8").await.unwrap();
+    assert_eq!(
+        run("SELECT * FROM events").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+    run("TRUNCATE TABLE logs").await.unwrap();
+    storage.graceful_shutdown().await.unwrap();
+    drop(sql);
+    drop(storage);
+    let (_, sql) = open_sql(dir.path()).await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    assert_eq!(
+        run("INSERT INTO logs(code) VALUES (8)")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(1)
+    );
+    run("CREATE TABLE child(id BIGINT PRIMARY KEY, FOREIGN KEY(id) REFERENCES logs(id))")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("TRUNCATE TABLE logs").await.unwrap_err().mysql_errno(),
+        1451
+    );
+    assert_eq!(
+        run("SELECT id FROM logs WHERE code=8").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_restore_lock_scope_and_cleanup() {
+    let (_dir, sql, t) = setup_sql().await;
+    let a = sql.sessions.open(&t).unwrap();
+    let b = sql.sessions.open(&t).unwrap();
+    let q = |session_id, s: &'static str| {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id,
+                ..default_opts()
+            },
+            s,
+            &[],
+        )
+    };
+    q(None, "CREATE TABLE items(id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    q(None, "CREATE TABLE tags(id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    q(None, "CREATE VIEW visible_items AS SELECT * FROM items")
+        .await
+        .unwrap();
+    let point = "SELECT * FROM items WHERE id=1";
+    q(None, point).await.unwrap();
+    assert!(q(None, "LOCK TABLES items WRITE").await.is_err());
+    q(Some(a), "LOCK TABLES `Items` WRITE, tags READ")
+        .await
+        .unwrap();
+    q(Some(a), "INSERT INTO items VALUES (1)").await.unwrap();
+    assert_eq!(q(Some(a), point).await.unwrap().rows, [[Datum::Int64(1)]]);
+    for stmt in [
+        point,
+        "SELECT * FROM visible_items",
+        "INSERT INTO items VALUES (2)",
+        "TRUNCATE TABLE items",
+        "ALTER TABLE items ADD COLUMN flag INT",
+        "INSERT INTO tags VALUES (1)",
+    ] {
+        assert_eq!(
+            q(None, stmt).await.unwrap_err().mysql_errno(),
+            1205,
+            "{stmt}"
+        );
+    }
+    q(Some(b), "LOCK TABLES tags READ").await.unwrap();
+    q(Some(b), "SELECT * FROM tags").await.unwrap();
+    q(Some(b), "UNLOCK TABLES").await.unwrap();
+    assert_eq!(
+        q(Some(b), "LOCK TABLES items WRITE")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1205
+    );
+    assert_eq!(
+        q(Some(a), "INSERT INTO items VALUES (1)")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1062
+    );
+    q(Some(b), "INSERT INTO tags VALUES (1)").await.unwrap();
+    q(Some(b), "LOCK TABLES items WRITE").await.unwrap();
+    q(Some(b), "UNLOCK TABLES").await.unwrap();
+    assert!(
+        q(Some(a), "LOCK TABLES items WRITE, missing WRITE")
+            .await
+            .is_err()
+    );
+    q(None, point).await.unwrap();
+    q(Some(a), "LOCK TABLES items READ").await.unwrap();
+    assert!(q(Some(a), "DELETE FROM items").await.is_err());
+    q(Some(a), "LOCK TABLES items WRITE").await.unwrap();
+    sql.sessions.close(&t, a).unwrap();
+    q(None, "INSERT INTO items VALUES (2)").await.unwrap();
+    sql.sessions.close(&t, b).unwrap();
+}
+
+#[tokio::test]
+async fn mysql_backend_truncate_transaction_boundaries() {
+    use simpledb_common::IsolationLevel::RepeatableRead;
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE records(id BIGINT PRIMARY KEY AUTO_INCREMENT, n INT UNIQUE)")
+        .await
+        .unwrap();
+    run("CREATE TABLE history(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    run("INSERT INTO records(n) VALUES(5)").await.unwrap();
+    let batch = |last: &'static str| {
+        sql.execute_batch_tx(
+            &t,
+            "default",
+            RepeatableRead,
+            Durability::Sync,
+            [
+                "TRUNCATE TABLE records",
+                "INSERT INTO records(n) VALUES (9)",
+                last,
+            ]
+            .into_iter()
+            .map(|s| (s.into(), vec![]))
+            .collect(),
+            None,
+        )
+    };
+    assert!(batch("INSERT INTO records(n) VALUES(9)").await.is_err());
+    assert_eq!(
+        run("SELECT * FROM records").await.unwrap().rows,
+        [[Datum::Int64(1), Datum::Int64(5)]]
+    );
+    let (out, _) = batch("SHOW TABLE STATUS LIKE 'records'").await.unwrap();
+    assert_eq!(out[1].last_insert_id, Some(1));
+    assert_eq!(out[2].rows[0][2], Datum::Int64(1));
+    let (token, _) = sql.txn_manager().begin(&t, RepeatableRead, false).unwrap();
+    let tx = QueryRequestOpts {
+        tx_id: Some(token.tx_id),
+        ..default_opts()
+    };
+    sql.execute(&t, tx.clone(), "INSERT INTO history VALUES (42)", &[])
+        .await
+        .unwrap();
+    sql.execute(&t, tx, "TRUNCATE TABLE records", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT * FROM history").await.unwrap().rows,
+        [[Datum::Int64(42)]]
+    );
+    assert!(run("SELECT * FROM records").await.unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn mysql_backend_table_lock_waits_for_prior_writes() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE pending(id BIGINT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let (tok, _) = sql
+        .txn_manager()
+        .begin(&t, simpledb_common::IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    sql.execute(
+        &t,
+        QueryRequestOpts {
+            tx_id: Some(tok.tx_id),
+            ..default_opts()
+        },
+        "INSERT INTO pending VALUES (1)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let id = sql.sessions.open(&t).unwrap();
+    let lock = || {
+        sql.execute(
+            &t,
+            QueryRequestOpts {
+                session_id: Some(id),
+                timeout_ms: Some(50),
+                ..default_opts()
+            },
+            "LOCK TABLES pending WRITE",
+            &[],
+        )
+    };
+    assert_eq!(lock().await.unwrap_err().mysql_errno(), 1205);
+    sql.txn_manager()
+        .commit(t.tenant_id, tok.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    lock().await.unwrap();
+    assert_eq!(
+        run("DELETE FROM pending").await.unwrap_err().mysql_errno(),
+        1205
+    );
+    sql.sessions.close(&t, id).unwrap();
+    assert_eq!(
+        run("SELECT * FROM pending").await.unwrap().rows,
+        [[Datum::Int64(1)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_backend_table_pages_cover_rows_and_indexes() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE paged(id INT PRIMARY KEY,n INT UNIQUE)")
+        .await
+        .unwrap();
+    let values = (1..=513)
+        .map(|i| format!("({i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert = format!("INSERT INTO paged VALUES {values}");
+    sql.execute(&t, default_opts(), &insert, &[]).await.unwrap();
+    assert_eq!(
+        run("SHOW TABLE STATUS").await.unwrap().rows[0][2],
+        Datum::Int64(513)
+    );
+    run("TRUNCATE TABLE paged").await.unwrap();
+    assert_eq!(
+        sql.execute(&t, default_opts(), &insert, &[])
+            .await
+            .unwrap()
+            .rows_affected,
+        513
+    );
+    assert_eq!(
+        run("SELECT id FROM paged WHERE n=513").await.unwrap().rows,
+        [[Datum::Int64(513)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_alter_indexes_backfills_and_rolls_back_failed_replacement() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE items(id INT PRIMARY KEY, code VARCHAR(12) NOT NULL, n INT NOT NULL, KEY old_code(code))").await.unwrap();
+    run("INSERT INTO items VALUES(1,'x',4),(2,'x',5),(3,'y',4)")
+        .await
+        .unwrap();
+    let original = run("SELECT * FROM items ORDER BY id").await.unwrap().rows;
+    run("ALTER TABLE items DROP INDEX `old_code`")
+        .await
+        .unwrap();
+    assert_eq!(run("SHOW INDEX FROM items").await.unwrap().rows.len(), 1);
+    run("ALTER TABLE items ADD INDEX `by_n`(n,code)")
+        .await
+        .unwrap();
+    let indexes = run("SHOW INDEX FROM items").await.unwrap().rows;
+    assert_eq!(
+        indexes
+            .iter()
+            .filter(|r| r[2].as_str() == Some("by_n"))
+            .count(),
+        2
+    );
+    let plan = run("EXPLAIN SELECT id FROM items WHERE n=4 AND code='y'")
+        .await
+        .unwrap();
+    assert!(
+        plan.rows[0][0].as_str().unwrap().contains("by_n"),
+        "{:?}",
+        plan.rows
+    );
+    assert_eq!(
+        run("SELECT id FROM items WHERE n=4 AND code='y'")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(3)]]
+    );
+    let bad = run("ALTER TABLE items DROP INDEX by_n, ADD UNIQUE INDEX single_code(code)")
+        .await
+        .unwrap_err();
+    assert_eq!(bad.mysql_errno(), 1062);
+    assert_eq!(run("SHOW INDEX FROM items").await.unwrap().rows, indexes);
+    run("ALTER TABLE items DROP INDEX by_n, ADD UNIQUE INDEX by_n(code,n)")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("INSERT INTO items VALUES(4,'x',5)")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1062
+    );
+    assert_eq!(
+        run("SELECT * FROM items ORDER BY id").await.unwrap().rows,
+        original
+    );
+    assert!(run("ALTER TABLE items ADD INDEX by_n(n)").await.is_err());
+    assert!(run("ALTER TABLE items DROP INDEX old_code").await.is_err());
+}
+
+#[tokio::test]
+async fn mysql_set_names_and_connection_variables() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE messages(id INT PRIMARY KEY, body TEXT)")
+        .await
+        .unwrap();
+    for s in ["SET NAMES 'utf8mb4'", "SET NAMES utf8mb4"] {
+        run(s).await.unwrap();
+        let vars=run("SELECT @@character_set_client, @@session.character_set_connection, @@CHARACTER_SET_RESULTS").await.unwrap();
+        assert_eq!(vars.rows, [vec![Datum::String("utf8mb4".into()); 3]]);
+    }
+    for row in run("SHOW VARIABLES LIKE 'character_set_%'")
+        .await
+        .unwrap()
+        .rows
+    {
+        assert_eq!(row[1].as_str(), Some("utf8mb4"));
+    }
+    run("INSERT INTO messages VALUES (1,'北京☀️🧩')")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT body FROM messages").await.unwrap().rows,
+        [[Datum::String("北京☀️🧩".into())]]
+    );
+    assert!(run("SET NAMES latin1").await.is_err());
+    assert!(run("SELECT `@@character_set_client`").await.is_err());
+}
+
+#[tokio::test]
+async fn mysql_bin_pad_space_comparisons_indexes_and_like() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE store(id INT PRIMARY KEY, scope VARCHAR(8) COLLATE utf8mb4_bin NOT NULL, `key` VARCHAR(8) COLLATE utf8mb4_bin NOT NULL, UNIQUE KEY scoped(scope,`key`), KEY by_key(`key`))").await.unwrap();
+    run("INSERT INTO store VALUES(1,'app','abc'),(2,'app','ABC'),(3,'other','abc '),(4,'app','abc　')").await.unwrap();
+    let dup = run("INSERT INTO store VALUES(5,'app ','abc ')")
+        .await
+        .unwrap_err();
+    assert_eq!(dup.mysql_errno(), 1062);
+    assert_eq!(
+        run("SELECT id FROM store WHERE scope='app ' AND `key`='abc '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(1)]]
+    );
+    assert_eq!(
+        run("SELECT id FROM store WHERE `key` LIKE 'abc '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(3)]]
+    );
+    assert_eq!(
+        run("SELECT id FROM store WHERE `key` LIKE 'abc'")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(1)]]
+    );
+    assert_eq!(
+        run("SELECT id FROM store WHERE `key` IN ('abc  ','missing') ORDER BY id")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(1)], [Datum::Int64(3)]]
+    );
+    assert_eq!(
+        run("SELECT COUNT(DISTINCT `key`) FROM store")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(3)]]
+    );
+    for _ in 0..2 {
+        let mut rows = run("SELECT id,`key` FROM store WHERE `key`='abc '")
+            .await
+            .unwrap()
+            .rows;
+        rows.sort_by_key(|r| r[0].to_string_lossy());
+        assert_eq!(
+            rows,
+            [
+                [Datum::Int64(1), Datum::String("abc".into())],
+                [Datum::Int64(3), Datum::String("abc ".into())]
+            ]
+        );
+    }
+    assert_eq!(run("SELECT 'Abc ' COLLATE utf8mb4_bin = 'Abc', 'Abc' COLLATE utf8mb4_bin = 'abc', BINARY 'abc ' = BINARY 'abc'").await.unwrap().rows,[[Datum::Bool(true),Datum::Bool(false),Datum::Bool(false)]]);
+    run("CREATE TABLE codes(k VARCHAR(4) PRIMARY KEY) COLLATE=utf8mb4_bin")
+        .await
+        .unwrap();
+    run("INSERT INTO codes VALUES ('abc ')").await.unwrap();
+    assert_eq!(
+        run("SELECT k FROM codes WHERE k='abc   '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::String("abc ".into())]]
+    );
+    assert_eq!(
+        run("INSERT INTO codes VALUES ('abc')")
+            .await
+            .unwrap_err()
+            .mysql_errno(),
+        1062
+    );
+}
+
+#[tokio::test]
+async fn mysql_bin_covering_index_keeps_original_spaces() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE packed(id INT PRIMARY KEY, grp INT, a VARCHAR(16), b VARCHAR(16), extra TEXT) COLLATE=utf8mb4_bin").await.unwrap();
+    run("INSERT INTO packed VALUES(1,7,'a  ','b ','other')")
+        .await
+        .unwrap();
+    run("ALTER TABLE packed ADD INDEX by_group(grp,a,b)")
+        .await
+        .unwrap();
+    let plan = run("EXPLAIN SELECT id,a,b FROM packed WHERE grp=7")
+        .await
+        .unwrap();
+    assert!(plan.rows[0][6].as_str().unwrap().contains("Using index"));
+    assert_eq!(
+        run("SELECT id,a,b FROM packed WHERE grp=7")
+            .await
+            .unwrap()
+            .rows,
+        [[
+            Datum::Int64(1),
+            Datum::String("a  ".into()),
+            Datum::String("b ".into())
+        ]]
+    );
+    // Changing just the spaces leaves the normalized key unchanged.
+    run("UPDATE packed SET a='a', b='b   ' WHERE id=1")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("SELECT a FROM packed WHERE grp=7 AND b LIKE 'b   '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::String("a".into())]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_bin_legacy_keys_migrate_atomically() {
+    let (_dir, sql, t) = setup_sql().await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE legacy(id INT PRIMARY KEY, k VARCHAR(8) COLLATE utf8mb4_0900_bin UNIQUE)")
+        .await
+        .unwrap();
+    run("INSERT INTO legacy VALUES (1,'abc'),(2,'abc ')")
+        .await
+        .unwrap();
+    let ddl = run("SHOW CREATE TABLE legacy").await.unwrap();
+    let copy = ddl.rows[0][1]
+        .as_str()
+        .unwrap()
+        .replacen("`legacy`", "`old_copy`", 1);
+    sql.execute(&t, default_opts(), &copy, &[]).await.unwrap();
+    run("INSERT INTO old_copy SELECT * FROM legacy")
+        .await
+        .unwrap();
+    let alter = "ALTER TABLE legacy MODIFY COLUMN k VARCHAR(8) COLLATE utf8mb4_bin";
+    assert_eq!(run(alter).await.unwrap_err().mysql_errno(), 1062);
+    assert_eq!(
+        run("SELECT id FROM legacy WHERE k='abc '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(2)]]
+    );
+    run("UPDATE legacy SET k='other' WHERE id=2").await.unwrap();
+    run(alter).await.unwrap();
+    assert_eq!(
+        run("SELECT id FROM legacy WHERE k='abc '")
+            .await
+            .unwrap()
+            .rows,
+        [[Datum::Int64(1)]]
+    );
+}
+
+#[tokio::test]
+async fn mysql_show_create_round_trips_declared_types_and_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    run("CREATE TABLE notes(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, code CHAR(12), body LONGTEXT) ENGINE=InnoDB AUTO_INCREMENT=123 DEFAULT CHARSET=utf8mb4").await.unwrap();
+    run("CREATE TABLE IF NOT EXISTS notes(id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=999")
+        .await
+        .unwrap();
+    let original = run("SHOW CREATE TABLE notes").await.unwrap();
+    let ddl = original.rows[0][1].as_str().unwrap();
+    assert!(
+        ddl.contains("`code` CHAR(12)")
+            && ddl.contains("`body` LONGTEXT")
+            && ddl.contains("AUTO_INCREMENT=123"),
+        "{ddl}"
+    );
+    assert_eq!(
+        run("INSERT INTO notes(code,body) VALUES('n','内容🧩')")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(123)
+    );
+    let current = run("SHOW CREATE TABLE notes").await.unwrap();
+    let restore = current.rows[0][1]
+        .as_str()
+        .unwrap()
+        .replacen("`notes`", "`copy_notes`", 1);
+    sql.execute(&t, default_opts(), &restore, &[])
+        .await
+        .unwrap();
+    run("INSERT INTO copy_notes SELECT * FROM notes")
+        .await
+        .unwrap();
+    assert_eq!(
+        run("INSERT INTO copy_notes(code) VALUES('k')")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(124)
+    );
+    run("ALTER TABLE notes ADD COLUMN raw LONGBLOB, MODIFY COLUMN code CHAR(18), CHANGE COLUMN body content MEDIUMTEXT").await.unwrap();
+    run("ALTER TABLE notes AUTO_INCREMENT=2000").await.unwrap();
+    storage.graceful_shutdown().await.unwrap();
+    drop(sql);
+    drop(storage);
+    let (_, sql) = open_sql(dir.path()).await;
+    let run = |s: &'static str| sql.execute(&t, default_opts(), s, &[]);
+    let restored = run("SHOW CREATE TABLE notes").await.unwrap();
+    let ddl = restored.rows[0][1].as_str().unwrap();
+    for part in [
+        "`code` CHAR(18)",
+        "`content` MEDIUMTEXT",
+        "`raw` LONGBLOB",
+        "AUTO_INCREMENT=2000",
+    ] {
+        assert!(ddl.contains(part), "{ddl}");
+    }
+    assert_eq!(
+        run("INSERT INTO notes(code) VALUES('x')")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(2000)
+    );
+    run("TRUNCATE TABLE notes").await.unwrap();
+    assert_eq!(
+        run("INSERT INTO notes(code) VALUES('x')")
+            .await
+            .unwrap()
+            .last_insert_id,
+        Some(1)
+    );
+    assert!(run("CREATE TABLE too_big(id BIGINT PRIMARY KEY AUTO_INCREMENT) AUTO_INCREMENT=18446744073709551616").await.is_err());
+}

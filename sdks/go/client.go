@@ -109,15 +109,16 @@ type TxOptions struct {
 }
 
 type QueryResult struct {
-	Columns       []ColumnMeta `json:"columns"`
-	Rows          [][]any      `json:"rows"`
-	RowsAffected  uint64       `json:"rows_affected"`
-	LastInsertID  *uint64      `json:"last_insert_id"`
-	LSN           uint64       `json:"lsn"`
-	NodeRole      string       `json:"node_role"`
-	ExecutionMs   float64      `json:"execution_ms"`
-	NewDatabase   string       `json:"new_database,omitempty"`
-	TraceID       string       `json:"-"`
+	Columns      []ColumnMeta  `json:"columns"`
+	Rows         [][]any       `json:"rows"`
+	RowsAffected uint64        `json:"rows_affected"`
+	LastInsertID *uint64       `json:"last_insert_id"`
+	LSN          uint64        `json:"lsn"`
+	NodeRole     string        `json:"node_role"`
+	ExecutionMs  float64       `json:"execution_ms"`
+	NewDatabase  string        `json:"new_database,omitempty"`
+	Results      []QueryResult `json:"results,omitempty"`
+	TraceID      string        `json:"-"`
 }
 
 type QueryBatchResult struct {
@@ -141,11 +142,12 @@ type StreamHeader struct {
 }
 
 type Error struct {
-	HTTPStatus int
-	Code       int    `json:"code"`
-	SQLState   string `json:"sql_state"`
-	Message    string `json:"message"`
-	Retryable  bool   `json:"retryable"`
+	HTTPStatus     int
+	Code           int    `json:"code"`
+	SQLState       string `json:"sql_state"`
+	Message        string `json:"message"`
+	Retryable      bool   `json:"retryable"`
+	StatementIndex int    `json:"statement_index,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -646,7 +648,7 @@ func (c *Client) queryInternal(ctx context.Context, sql string, params []any, tx
 	idem := ""
 	if opts != nil && opts.IdempotencyKey != "" {
 		idem = opts.IdempotencyKey
-	} else if txID == "" && looksLikeWrite(sql) {
+	} else if txID == "" && (strings.Contains(sql, ";") || looksLikeWrite(sql)) {
 		idem = newUUIDv4()
 	}
 	allowRetry := txID == ""
@@ -660,6 +662,10 @@ func (c *Client) queryInternal(ctx context.Context, sql string, params []any, tx
 	}
 	normalizeRows(out.Rows)
 	out.TraceID = hdr.Get("X-DB-Trace-Id")
+	for i := range out.Results {
+		normalizeRows(out.Results[i].Rows)
+		out.Results[i].TraceID = out.TraceID
+	}
 	c.observeLSN(out.LSN)
 	return &out, nil
 }

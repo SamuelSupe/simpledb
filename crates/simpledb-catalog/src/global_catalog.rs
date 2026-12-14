@@ -445,6 +445,11 @@ impl GlobalCatalogCache {
     pub fn is_empty_fast(&self) -> bool {
         self.version.load(Ordering::Acquire) == 0 && self.snap.read().is_empty()
     }
+    pub fn has_tables_in_db(&self, tenant: &str, db: &str) -> bool {
+        self.snap.read().values().any(|m| {
+            m.tenant_slug.eq_ignore_ascii_case(tenant) && m.db_name.eq_ignore_ascii_case(db)
+        })
+    }
     pub fn get_cached(&self, t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> {
         lookup_key(&self.snap.read(), t, d, tbl).cloned()
     }

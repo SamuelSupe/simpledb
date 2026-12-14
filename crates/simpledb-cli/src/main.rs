@@ -106,6 +106,7 @@ enum Command {
 #[derive(Clone)]
 struct HttpClient {
     client: reqwest::Client,
+    sql_session: Option<String>,
     url: String,
     tenant: String,
     api_key: Option<String>,
@@ -137,6 +138,7 @@ impl HttpClient {
         }
         Ok(Self {
             client: b.build()?,
+            sql_session: None,
             url: conn.url.trim_end_matches('/').into(),
             tenant: conn.tenant.clone(),
             api_key: conn.api_key.clone(),
@@ -155,6 +157,9 @@ impl HttpClient {
         if let Some(k) = &self.api_key {
             r = r.header("authorization", format!("Bearer {k}"));
         }
+        if let Some(id) = &self.sql_session {
+            r = r.header("x-db-session-id", id);
+        }
         r
     }
     async fn post_retry_text(
@@ -164,6 +169,12 @@ impl HttpClient {
         body: &Value,
         max_attempts: usize,
     ) -> Result<String> {
+        // A server error may already have released the session's table locks.
+        let max_attempts = if self.sql_session.is_some() {
+            1
+        } else {
+            max_attempts
+        };
         for attempt in 0..max_attempts.max(1) {
             let mut r = self.req(path).timeout(Duration::from_secs(60));
             for (k, v) in hdrs {
@@ -283,14 +294,47 @@ impl HttpClient {
             bail!("HTTP {st}: {}", r.text().await.unwrap_or_default())
         }
     }
-    async fn tx_batch(&self, stmts: Vec<Value>, idem_key: &str) -> Result<()> {
-        self.post_retry_text(
-            "/v1/tx/batch",
-            &[("idempotency-key", idem_key.into())],
-            &json!({ "statements": stmts }),
-            4,
-        )
-        .await?;
+    async fn tx_batch(&self, stmts: Vec<Value>, idem_key: &str) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Batch {
+            results: Vec<Affected>,
+        }
+        #[derive(Deserialize)]
+        struct Affected {
+            rows_affected: u64,
+        }
+        let text = self
+            .post_retry_text(
+                "/v1/tx/batch",
+                &[("idempotency-key", idem_key.into())],
+                &json!({ "statements": stmts }),
+                4,
+            )
+            .await?;
+        let batch: Batch = serde_json::from_str(&text)?;
+        Ok(batch.results.iter().map(|r| r.rows_affected).sum())
+    }
+    async fn ensure_sql_session(&mut self) -> Result<()> {
+        if self.sql_session.is_none() {
+            #[derive(Deserialize)]
+            struct Session {
+                session_id: String,
+            }
+            let text = self
+                .post_retry_text("/v1/sessions", &[], &json!({}), 1)
+                .await?;
+            self.sql_session = Some(serde_json::from_str::<Session>(&text)?.session_id);
+        }
+        Ok(())
+    }
+    async fn close_sql_session(&mut self) -> Result<()> {
+        if let Some(id) = self.sql_session.take() {
+            self.req_method(reqwest::Method::DELETE, &format!("/v1/sessions/{id}"))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
         Ok(())
     }
     async fn bench_post(&self, path: &str, durability: &str, body: &Value) -> Result<String> {
@@ -482,6 +526,12 @@ async fn run_repl(conn: ConnOpts) -> Result<()> {
     Ok(())
 }
 fn print_query_result(resp: &Value) {
+    if let Some(results) = resp["results"].as_array() {
+        for result in results {
+            print_query_result(result);
+        }
+        return;
+    }
     let (cols, rows) = (
         resp["columns"].as_array().cloned().unwrap_or_default(),
         resp["rows"].as_array().cloned().unwrap_or_default(),
@@ -708,6 +758,10 @@ fn is_json_type(ct: &str) -> bool {
     ct.trim().eq_ignore_ascii_case("JSON")
 }
 fn is_safe_ro_retry_sql(sql: &str) -> bool {
+    // A later statement may commit a write even when the first one is a SELECT.
+    if sql.trim_end().trim_end_matches(';').contains(';') {
+        return false;
+    }
     let first = sql.split_whitespace().next().unwrap_or("");
     if !matches!(
         first.to_ascii_uppercase().as_str(),
@@ -1243,7 +1297,25 @@ async fn run_load(
     format: LoadFormat,
     batch_size: usize,
 ) -> Result<()> {
-    let hc = HttpClient::new(&conn, 8)?;
+    let mut hc = HttpClient::new(&conn, 8)?;
+    let result = load_file(&mut hc, input_path, format, batch_size).await;
+    let cleanup = hc.close_sql_session().await;
+    let (ddl_cnt, row_cnt, batch_idx) = match (result, cleanup) {
+        (Err(load), Err(close)) => bail!("{load:#}; failed to close SQL session: {close:#}"),
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+        (Ok(counts), Ok(())) => counts,
+    };
+    println!(
+        "Loaded {ddl_cnt} DDL statements and {row_cnt} rows ({batch_idx} batches) from {input_path}"
+    );
+    Ok(())
+}
+async fn load_file(
+    hc: &mut HttpClient,
+    input_path: &str,
+    format: LoadFormat,
+    batch_size: usize,
+) -> Result<(usize, u64, usize)> {
     let first_line = std::io::BufReader::new(std::fs::File::open(input_path)?)
         .lines()
         .find_map(|l| l.ok().filter(|s| !s.trim().is_empty()));
@@ -1261,20 +1333,21 @@ async fn run_load(
         Vec::with_capacity(batch_size.max(1)),
         0usize,
         0usize,
-        0usize,
+        0u64,
         0usize,
     );
-    let run_id = deterministic_load_run_id_file(&conn.tenant, &conn.database, input_path)?;
+    let run_id = deterministic_load_run_id_file(&hc.tenant, &hc.database, input_path)?;
     macro_rules! flush_batch {
         () => {
             if !batch.is_empty() {
                 batch_idx += 1;
                 batch_bytes = 0;
-                hc.tx_batch(
-                    std::mem::take(&mut batch),
-                    &format!("load-{run_id}-{batch_idx}"),
-                )
-                .await?;
+                row_cnt += hc
+                    .tx_batch(
+                        std::mem::take(&mut batch),
+                        &format!("load-{run_id}-{batch_idx}"),
+                    )
+                    .await?;
             }
         };
     }
@@ -1349,7 +1422,6 @@ async fn run_load(
                     }
                     batch_bytes += est;
                     batch.push(json!({"sql": format!("INSERT INTO {} ({}) VALUES ({})", quote_ident(tbl), cols.join(", "), exprs.join(", ")), "params": params}));
-                    row_cnt += 1;
                     if batch.len() >= bs || batch_bytes >= MAX_LOAD_BATCH_BYTES {
                         flush_batch!();
                     }
@@ -1374,9 +1446,14 @@ async fn run_load(
             }
             for stmt in ready.drain(..) {
                 let first = stmt.split_whitespace().next().unwrap_or("");
-                if first.eq_ignore_ascii_case("CREATE")
+                if first.eq_ignore_ascii_case("LOCK") || first.eq_ignore_ascii_case("UNLOCK") {
+                    flush_batch!();
+                    hc.ensure_sql_session().await?;
+                    hc.query_ex(None, None, None, None, &stmt, vec![]).await?;
+                } else if first.eq_ignore_ascii_case("CREATE")
                     || first.eq_ignore_ascii_case("ALTER")
                     || first.eq_ignore_ascii_case("DROP")
+                    || first.eq_ignore_ascii_case("TRUNCATE")
                 {
                     flush_batch!();
                     ddl_cnt += 1;
@@ -1396,7 +1473,6 @@ async fn run_load(
                     }
                     batch_bytes += est;
                     batch.push(json!({"sql": stmt, "params": []}));
-                    row_cnt += 1;
                     if batch.len() >= bs || batch_bytes >= MAX_LOAD_BATCH_BYTES {
                         flush_batch!();
                     }
@@ -1409,8 +1485,5 @@ async fn run_load(
     }
     flush_batch!();
     let _ = batch_bytes;
-    println!(
-        "Loaded {ddl_cnt} DDL statements and {row_cnt} rows ({batch_idx} batches) from {input_path}"
-    );
-    Ok(())
+    Ok((ddl_cnt, row_cnt, batch_idx))
 }

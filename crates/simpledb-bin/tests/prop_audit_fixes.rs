@@ -964,7 +964,7 @@ proptest! {
         });
     }
 
-    /// BUG-37: Unsupported TRUNCATE inside interactive tx is rejected BEFORE implicit commit.
+    /// BUG-37: Unsupported TRUNCATE options must fail before an implicit commit.
     #[test]
     fn prop_bug37_truncate_rejected_without_committing_active_tx(v in 1i64..100) {
         rt().block_on(async move {
@@ -973,8 +973,8 @@ proptest! {
             let (tok, _) = sql.txn_manager().begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
             let opts = QueryRequestOpts { tx_id: Some(tok.tx_id), ..QueryRequestOpts::default() };
             sql.execute(&tc, opts.clone(), &format!("INSERT INTO tr VALUES ({v})"), &[]).await.unwrap();
-            let err = sql.execute(&tc, opts, "TRUNCATE TABLE tr", &[]).await;
-            assert!(err.is_err());
+            let err = sql.execute(&tc, opts, "TRUNCATE TABLE tr PARTITION (p0)", &[]).await;
+            assert!(matches!(err, Err(DbError::Unsupported(_))));
             // Tx MUST still be uncommitted — rolling back must undo the INSERT!
             sql.txn_manager().rollback(tc.tenant_id, tok.tx_id).await.unwrap();
             let cnt = sql.execute(&tc, QueryRequestOpts::default(), "SELECT COUNT(*) FROM tr", &[]).await.unwrap().rows;
@@ -1127,7 +1127,7 @@ proptest! {
         let wd = Datum::from_json_param(&json!({"$smdb_decimal": "12345678901234567890123456789012345.12"}));
         let wire = serde_json::to_value(WireDatum(&wd)).unwrap();
         prop_assert_eq!(wire, json!({"$smdb_decimal": "12345678901234567890123456789012345.12"}));
-        let err = SdkError::Server { http_status: status, code: 0, sql_state: "HY000".into(), message: "m".into(), retryable };
+        let err = SdkError::Server { http_status: status, code: 0, sql_state: "HY000".into(), message: "m".into(), retryable, statement_index: None };
         prop_assert_eq!(err.is_safe_to_retry_after_commit(), retryable && matches!(status, 409 | 429));
         let q1 = format!("{cmt}INSERT INTO t VALUES (1)");
         let q2 = format!("{cmt}EXPLAIN ANALYZE DELETE FROM t");

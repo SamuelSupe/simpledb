@@ -666,5 +666,6 @@ pub fn merge_partial_agg_batches(
         lsn,
         new_database: None,
         executed_ddl: false,
+        results: Vec::new(),
     })
 }

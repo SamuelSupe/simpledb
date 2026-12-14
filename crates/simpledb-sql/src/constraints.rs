@@ -562,7 +562,7 @@ fn find_matching_btree_index<'a>(
                 continue 'outer;
             };
             if perm.contains(&pos)
-                || (req_colls[pos].is_case_insensitive()
+                || (req_colls[pos].normalizes_keys()
                     && schema.columns[ci].collation != req_colls[pos])
             {
                 continue 'outer;
@@ -831,7 +831,7 @@ fn enforce_parent_foreign_keys_transitions<'a>(
                         .zip(&req_colls)
                         .all(|((a, b), &rc)| {
                             a.eq_ignore_ascii_case(b)
-                                && (!rc.is_case_insensitive()
+                                && (!rc.normalizes_keys()
                                     || child
                                         .column_index(a)
                                         .is_some_and(|ci| child.columns[ci].collation == rc))

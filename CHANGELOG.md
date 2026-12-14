@@ -8,6 +8,51 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [1.9.3] - 2026-12-14
+
+### MySQL compatibility
+
+- Execute semicolon-separated SQL in one `POST /v1/query` request. Results appear in statement order, including DDL and DML acknowledgements. Single statements retain their existing response shape.
+- Stop at the first error and report its original code and one-based `error.statement_index`. Earlier autocommit writes remain committed.
+- Expose all results through the Rust, Python, Go, Java and TypeScript SDKs, the CLI and Python DB-API `cursor.nextset()`.
+- Route read-only scripts to eligible replicas and mixed scripts to the primary. Reusing the same request and `Idempotency-Key` skips writes with saved commit records and reruns reads.
+
+### Upgrade
+
+- Upgrade database nodes, routers and clients before using scripts. Clients that only read top-level `rows` must switch to `results` for multi-statement requests. See the [English example](docs/USER_GUIDE_EN.md#multiple-statements-in-one-request) or [中文示例](docs/USER_GUIDE.md#一次提交多条-sql).
+- Rust callers constructing `QueryResult` or `SdkError::Server` directly should include `results` or `statement_index`, respectively. For single statements use `Vec::new()` and `None`.
+
+## [1.9.2] - 2026-12-14
+
+### MySQL compatibility
+
+- Support `ALTER TABLE ... DROP INDEX`, `ADD INDEX` and `ADD UNIQUE INDEX` with transactional backfill and rollback.
+- Accept quoted and unquoted `SET NAMES utf8mb4` and expose the three connection charset variables through `@@` expressions.
+- Apply case-sensitive PAD SPACE comparison to new `utf8mb4_bin` columns, including unique keys. `LIKE` preserves trailing spaces.
+- Honor table-level `AUTO_INCREMENT` at creation and report the next generated ID in `SHOW CREATE TABLE`. Retain declared MySQL types such as `CHAR(n)` and `LONGTEXT` for schema export.
+
+### Upgrade
+
+Upgrade all nodes before creating tables with the new collation. Existing binary keys retain their previous behavior and export as `utf8mb4_0900_bin`. When migrating an existing unique index, resolve any keys that differ only in trailing spaces. A collision returns error 1062 and rolls back the change. Restore missing type declarations and sequence starts from the original DDL. See the [English guide](docs/USER_GUIDE_EN.md#mysql-connection-charset-index-changes-and-table-definitions) or [中文升级指南](docs/USER_GUIDE.md#mysql-字符集索引升级和建表语句).
+
+## [1.9.1] - 2026-12-14
+
+### MySQL compatibility and restore
+
+- `SELECT VERSION()` returns the same SimpleDB product and build version as `SHOW VARIABLES LIKE 'version'`.
+- `TRUNCATE [TABLE]` clears one table, keeps its schema and indexes, and restarts generated IDs at 1 even on an empty table. It requires DDL privileges and rejects tables referenced by other tables' foreign keys.
+- `LOCK TABLES ... READ/WRITE` and `UNLOCK TABLES` use a SQL session on one primary. SQL execution errors, session closure and idle expiry release table locks.
+- Character set prefixes on hex literals let SQL backups restore UTF-8 text and JSON text. Bare hex and `_binary` preserve bytes. Invalid UTF-8 raises an error.
+- `simpledb-cli load` keeps one session across locked SQL batches and reports the affected row count for multi-row inserts. Errors stop the import and leave earlier committed batches intact.
+
+### Monitoring
+
+- `SHOW TABLE STATUS` reports visible rows, logical data bytes, secondary index bytes (`Index_length`) and average row size (`Avg_row_length`). All four values are `NULL` when the table exceeds `max_scan_rows`.
+
+### Upgrade
+
+Upgrade both the server and CLI before restoring backups with table locks. Route affected traffic to the same primary. After failover, open a new session and reacquire locks. See the [English guide](docs/USER_GUIDE_EN.md#mysql-backup-restore-table-cleanup-and-monitoring) or [中文指南](docs/USER_GUIDE.md#mysql-备份恢复清表和监控).
+
 ## [1.9.0] - 2026-12-14
 
 ### SQL and SDK compatibility

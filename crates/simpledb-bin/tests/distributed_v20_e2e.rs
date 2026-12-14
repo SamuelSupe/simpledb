@@ -1061,6 +1061,31 @@ async fn test_v20_p3_global_unique_secondary_index() {
 // T8: Single-Cell Non-Partitioned Zero-Regression Fast-Path
 // ---------------------------------------------------------------------------
 #[tokio::test]
+async fn router_keeps_local_script_results_and_rejects_mixed_scripts_before_writing() {
+    let c = ThreeCellCluster::start(false, false).await;
+    c.query("CREATE TABLE spread_script (id INT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
+        .await;
+    let result = c.query("CREATE TABLE local_script (id INT PRIMARY KEY); INSERT INTO local_script VALUES (7); SELECT id, 'a;b' FROM local_script").await;
+    assert_eq!(result["results"][2]["rows"], json!([[7, "a;b"]]));
+    for sql in [
+        "INSERT INTO local_script VALUES (8); SELECT * FROM spread_script",
+        "INSERT INTO spread_script VALUES (1); SELECT * FROM local_script",
+        "INSERT INTO local_script VALUES (9); SHOW PARTITIONS FROM spread_script",
+    ] {
+        assert_eq!(c.query_raw(sql).await.0, 400, "{sql}");
+    }
+    assert_eq!(
+        c.query("SELECT id FROM local_script").await["rows"],
+        json!([[7]])
+    );
+    assert_eq!(
+        c.query("SELECT id FROM spread_script").await["rows"],
+        json!([])
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_v20_single_cell_non_partitioned_zero_regression() {
     let c = ThreeCellCluster::start(true, false).await;
 

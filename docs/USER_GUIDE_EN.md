@@ -315,6 +315,42 @@ New tables use the MySQL 5.7 `utf8mb4_general_ci` default for text and ENUM colu
 
 `ON UPDATE CURRENT_TIMESTAMP(6)` refreshes a temporal column when another value changes, unless the statement explicitly assigns that column. `UTC_TIMESTAMP(6)` uses microsecond precision. Column positions in `ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` also apply to existing rows. For multi-row inserts, `last_insert_id` identifies the first generated ID.
 
+#### MySQL connection charset, index changes and table definitions
+
+Starting with v1.9.2, HTTP connections accept `SET NAMES` for the fixed `utf8mb4` charset. Both `SET NAMES utf8mb4` and `SET NAMES 'utf8mb4'` work without an explicit SQL session. Other character sets raise an error. The three connection variables below are also available through `SHOW VARIABLES`.
+
+```sql
+SET NAMES 'utf8mb4';
+SELECT @@character_set_client, @@character_set_connection, @@character_set_results;
+CREATE TABLE settings (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  label CHAR(12),
+  body LONGTEXT,
+  UNIQUE KEY scoped_key(scope, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT=123;
+INSERT INTO settings(scope, `key`, label, body) VALUES ('app','abc','zh','中文🧩');
+ALTER TABLE settings DROP INDEX old_label, ADD INDEX by_key(`key`, scope);
+SHOW INDEX FROM settings;
+SHOW CREATE TABLE settings;
+```
+
+- Use `DROP INDEX`, `ADD INDEX` and `ADD UNIQUE INDEX` separately or together in one `ALTER TABLE`. The engine holds an exclusive schema lock while backfilling from existing rows. A failed operation rolls back the entire statement. Allow time and transaction space for large backfills.
+- Equality and unique keys under `utf8mb4_bin` ignore trailing ASCII spaces (U+0020) and preserve case distinctions. In the same scope, `'abc '` finds `'abc'` and a duplicate insert fails with 1062. Inserting `'ABC'` succeeds. `LIKE` matches the original text. Use `BINARY` for byte comparisons.
+- `SHOW CREATE TABLE` preserves declarations such as `CHAR(n)` and `LONGTEXT` for new or redeclared columns. They still use VARCHAR and TEXT storage internally. The first insert above receives 123 and the primary then reports `AUTO_INCREMENT=124`. Historical snapshots and restarts use the next value beyond the persisted reservation, so gaps are possible. CLI dumps restore the snapshot sequence watermark separately.
+
+**Upgrading from v1.9.1 or earlier**. Upgrade all nodes before creating or modifying tables with the new collation. Existing binary indexes retain their original trailing-space semantics. Generated DDL uses `utf8mb4_0900_bin` for these columns so distinct old keys survive a restore. To adopt `utf8mb4_bin`, redefine non-primary columns as below, keeping the actual lengths, nullability, defaults and other attributes.
+
+```sql
+ALTER TABLE settings
+  MODIFY COLUMN scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  MODIFY COLUMN `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL;
+```
+
+If trailing spaces are the only difference between unique keys, the migration fails with 1062 and leaves the original table intact. Resolve those conflicts before retrying. For primary keys, create a table with the new definition and migrate the rows. Earlier versions discarded some type aliases and ignored initial sequence values. Use the original DDL to redeclare those types with `MODIFY COLUMN` and raise the sequence with `ALTER TABLE ... AUTO_INCREMENT = N` as needed.
+
 ### 5.2 Binary JSONB, Inverted & Wildcard Array Indexes, and JSON Schema Validation
 
 ```sql
@@ -400,6 +436,44 @@ Ordinary table and index DDL in an interactive transaction commits prior work be
 
 For cross-request locks, call `POST /v1/sessions`, then pass the returned UUID in `X-DB-Session-ID` on each SQL request. `GET_LOCK('publish',0)` returns 1 on acquisition and 0 when another session of the same tenant owns it. Each successful acquisition requires a matching `RELEASE_LOCK('publish')`. Commit and rollback preserve locks. `DELETE /v1/sessions/{id}` releases them all. Sessions expire after one idle hour and must be reopened after primary failover. Session SQL mode defaults to strict. Use `SET SESSION sql_mode=''` to enable the empty error member for invalid ENUM assignments.
 
+#### MySQL backup restore, table cleanup and monitoring
+
+Upgrade both the server and `simpledb-cli` to v1.9.1 or later before restoring SQL backups that use table locks.
+
+`SELECT VERSION()` returns the same product and build version string as `SHOW VARIABLES LIKE 'version'`.
+
+`TRUNCATE [TABLE] logs` empties a single table, preserves its columns, constraints, indexes and triggers, and skips row DELETE triggers. It works on empty tables and restarts generated IDs at 1. It requires DDL privileges and rejects tables referenced by other tables' foreign keys. Interactive transactions follow the DDL commit rules above. An atomic batch can roll back a truncate. Cleanup scans the old data in pages and deletes it in one transaction. Allow time and transaction space for large tables.
+
+Load a compatible SQL backup into an empty database with the updated CLI. For example, save the following statements as `backup.sql`.
+
+```sql
+CREATE TABLE logs (id BIGINT PRIMARY KEY, msg TEXT, doc TEXT, payload BLOB);
+LOCK TABLES `logs` WRITE;
+INSERT INTO logs VALUES (1, _utf8mb4 X'E4B8AD', _utf8mb4 0x7B7D, X'00FF'),
+                        (2, _utf8mb4 X'', NULL, NULL);
+UNLOCK TABLES;
+```
+
+```sh
+simpledb-cli load --url http://127.0.0.1:8000 --database default --format sql --input backup.sql
+```
+
+- `_utf8mb4` decodes strict UTF-8 and rejects invalid bytes. The other text introducers are `_utf8`, `_utf8mb3` and `_ascii`. Bare hex and `_binary` preserve raw bytes. Empty strings remain distinct from SQL NULL.
+- The loader flushes pending batches before lock commands and uses one SQL session across batches. It closes the session on success or failure. Errors stop the load and earlier committed batches remain. Restore into a separate database and verify it before switching traffic.
+- For direct HTTP restores, send `LOCK TABLES` and `UNLOCK TABLES` as individual `/v1/query` requests outside interactive transactions and atomic batches. Send the same `X-DB-Session-ID` on every request and close the session even after errors. Reacquire locks before retrying a failed write.
+- Lock multiple tables in the current database with one statement. READ permits shared reads and prevents writes. WRITE allows the owner to read and write and excludes other sessions. Both require SELECT, and WRITE also requires INSERT. Acquisition waits for outstanding writers. Conflicting accesses then fail with 1205. A new set replaces the previous one. Unlock, SQL execution failure, session close and idle expiry release table locks. Locks are local to the primary. Existing snapshot reads can finish, replicas do not inherit locks, and failover requires a new session. Direct affected traffic to the same primary during restore.
+
+`SHOW TABLE STATUS [LIKE 'logs']` scans visible keys in pages, including the current transaction's changes. Logical encoded sizes exclude historical versions, WAL, compression and file overhead. Use LIKE to narrow large scans. If a table exceeds `max_scan_rows`, all four metrics below are SQL NULL. Timeouts and storage errors fail the query.
+
+| Field | Meaning |
+|---|---|
+| `Rows` | Visible row count |
+| `Data_length` | Row and external BLOB key and value bytes, including primary keys |
+| `Index_length` | Secondary and inverted index key and value bytes |
+| `Avg_row_length` | Integer division of data length by row count, or zero for an empty table |
+
+Compute total logical size as `Data_length + Index_length`. A NULL operand means the total is unknown.
+
 ### 5.6 CBO Table Statistics, Merge Join, Subquery Unnesting & MySQL Parity (v1.3)
 
 ```sql
@@ -457,7 +531,7 @@ SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM staff;
 | `X-DB-Read-Preference` | Request | `auto` (default), `primary`, or `replica` (returns `503` if no healthy caught-up replica exists). |
 | `X-DB-Durability` | Request | `sync` (default, waits for WAL persistence) or `async` (acknowledges in memory and persists serially in the background). |
 | `X-DB-Async-DDL` | Request | Set to `true` to run `CREATE INDEX` backfill asynchronously. |
-| `X-DB-Timeout-Ms` | Request | Per-request SQL execution timeout in ms (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`). |
+| `X-DB-Timeout-Ms` | Request | Request timeout in ms. The body also accepts `timeout_ms`. A `/*+ MAX_EXECUTION_TIME(N) */` hint can shorten the limit for one statement. |
 | `traceparent` / `X-DB-Trace-Id` | Req / Resp | W3C Trace Context propagation and returned trace ID. |
 | `X-DB-LSN` / `X-DB-Node-Role` / `X-DB-Execution-Ms` | Response | Executed LSN, serving node role (`primary`/`replica`), and execution time in ms. |
 | `X-DB-Tenant-Suspended` | Response | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync and redirect (ordinary RBAC/ReadOnly `403`s omit this header). |
@@ -587,7 +661,7 @@ To switch back, pause writes and stop the database processes. Keep the voters ru
 
 | Method & Path | Description |
 |---|---|
-| `POST /v1/query` | Single parameterized query: `{"sql": "SELECT * FROM t WHERE id = ?", "params": [1]}` |
+| `POST /v1/query` | Execute one parameterized statement or a semicolon-separated SQL script and return results in order |
 | `POST /v1/query/batch` | 1-RTT pipelined query batch (read-only batches route to Replicas): `{"queries": [{"sql": "...", "params": [...]}]}` |
 | `POST /v1/query/stream` | True streaming NDJSON query response (first line = column metadata, subsequent lines = row JSON arrays) |
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE /v1/dump/sessions/{id}` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions: pins a durable LSN via `pin_snapshot`, enforces per-batch memory budgets under the default 64 MiB query quota, and auto-reclaims pins on close or idle TTL expiration (routed to Primary by Router) |
@@ -601,6 +675,34 @@ To switch back, pause writes and stop the database processes. Keep the voters ru
 | `GET /v1/health` / `GET /v1/ready` | Node health, `visible_lsn`, and `writer_epoch` (returns `503` when fenced/demoted) |
 | `GET /v1/metrics` | Prometheus text exposition metrics |
 | `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 specification and interactive API docs |
+
+#### Multiple statements in one request
+
+With distributed routing enabled in 2.0, scripts can use local tables only. The Router rejects scripts containing partitioned table operations before executing the first statement. Submit those statements individually or use `/v1/tx/batch` for supported distributed DML.
+
+Starting with v1.9.3, pass a semicolon-separated string in `sql`. Upgrade database nodes, routers and the client SDK before using this feature. Starting with an empty database, the three `POST /v1/query` calls below create and populate a table, replace an index, then fetch a page and its total count. Semicolons in strings, quoted identifiers and comments stay inside the statement.
+
+```python
+from simpledb_sdk import SimpleDbClient
+
+db = SimpleDbClient("http://127.0.0.1:8000")
+db.query('''CREATE TABLE test_multi_sql (
+    seq INT PRIMARY KEY, scriptSetId VARCHAR(64), KEY SCRIPT_TASK_ID (scriptSetId)
+);
+INSERT INTO test_multi_sql VALUES (1, 'a;b'), (2, 'b'), (3, 'c');''')
+db.query('''ALTER TABLE test_multi_sql DROP INDEX SCRIPT_TASK_ID;
+ALTER TABLE test_multi_sql ADD INDEX SCRIPT_SET_ID (scriptSetId);''')
+page, count = db.query('''SELECT seq, scriptSetId FROM test_multi_sql ORDER BY seq LIMIT 2 OFFSET 0;
+SELECT COUNT('*') AS `totalCount` FROM test_multi_sql;''').results
+assert page.rows == [[1, "a;b"], [2, "b"]]
+assert count.columns[0]["name"] == "totalCount" and count.rows == [[3]]
+```
+
+- Single statements still return top-level `columns` and `rows`. Scripts leave those two arrays empty and return one entry per statement in `results`, including DDL and DML acknowledgements. The top level reports the sum of `rows_affected`, the highest `lsn` and the last non-null `last_insert_id`. Python DB-API cursors advance with `cursor.nextset()`.
+- All statements share one parameter array. Each `?` consumes the next positional parameter across the script and `$1` always refers to the first parameter. `USE` changes the database for subsequent statements. A request accepts up to 4096 nonempty statements, shares one timeout and result memory budget, and counts each statement towards the quota.
+- Execution stops at the first error. The response preserves the error code and SQLSTATE and includes a one-based `error.statement_index`. In autocommit mode earlier writes remain committed. Retrying the same request with the same `Idempotency-Key` skips writes with saved commit records and reruns reads.
+- Each query normally takes its own snapshot. For a consistent page and count, use a repeatable-read transaction. `X-Tx-ID` reuses an existing transaction and DDL still implicitly commits it. Use `/v1/tx/batch` for atomic DML.
+- Send transaction control and prepared commands separately. Streaming, preparation and individual batch entries still accept one statement each. Table locks require a shared `X-DB-Session-ID`.
 
 #### `curl` Examples
 

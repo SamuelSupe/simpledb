@@ -354,11 +354,18 @@ pub enum Collation {
     Utf8mb4UnicodeCi,
     MysqlGeneralCi,
     GbkChineseCi,
+    // Older schemas store Utf8mb4Bin keys verbatim. Keep their on-disk keys readable
+    // until the column is explicitly rebuilt with the PAD SPACE collation.
+    MysqlBin,
 }
 impl Collation {
     pub fn from_name(n: &str) -> Self {
         let l = n.trim().trim_matches(['`', '\'']).to_ascii_lowercase();
-        if l == "gbk_chinese_ci" {
+        if l == "utf8mb4_0900_bin" {
+            Self::Utf8mb4Bin
+        } else if l == "utf8mb4_bin" {
+            Self::MysqlBin
+        } else if l == "gbk_chinese_ci" {
             Self::GbkChineseCi
         } else if l.ends_with("general_ci") {
             Self::MysqlGeneralCi
@@ -372,7 +379,19 @@ impl Collation {
     }
     #[inline]
     pub fn is_case_insensitive(self) -> bool {
-        !matches!(self, Self::Utf8mb4Bin)
+        !matches!(self, Self::Utf8mb4Bin | Self::MysqlBin)
+    }
+    #[inline]
+    pub fn pad_space(self) -> bool {
+        matches!(
+            self,
+            Self::MysqlBin | Self::MysqlGeneralCi | Self::GbkChineseCi
+        )
+    }
+    /// Whether an index key can lose the original case or trailing spaces.
+    #[inline]
+    pub fn normalizes_keys(self) -> bool {
+        self.is_case_insensitive() || self.pad_space()
     }
     pub fn sql_name(self) -> &'static str {
         match self {
@@ -380,7 +399,9 @@ impl Collation {
             Self::MysqlGeneralCi => "utf8mb4_general_ci",
             // BUG-56b: preserve NO PAD semantics on SHOW CREATE TABLE round-trip.
             Self::Utf8mb4GeneralCi => "utf8mb4_0900_ai_ci",
-            Self::Utf8mb4Bin => "utf8mb4_bin",
+            // Preserve the unpadded key format when replaying legacy table definitions.
+            Self::Utf8mb4Bin => "utf8mb4_0900_bin",
+            Self::MysqlBin => "utf8mb4_bin",
             Self::Utf8mb4UnicodeCi => "utf8mb4_unicode_ci",
         }
     }

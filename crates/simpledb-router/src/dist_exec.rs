@@ -1166,6 +1166,7 @@ fn rows_out(columns: Vec<ColumnMeta>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutp
         lsn,
         new_database: None,
         executed_ddl: false,
+        results: Vec::new(),
     }
 }
 fn show_partitions_out(meta: &GlobalTableMeta) -> ExecutionOutput {

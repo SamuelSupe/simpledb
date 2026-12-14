@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod global_catalog;
 pub mod partition;
 pub mod schema;
+pub mod table_locks;
 pub mod tenant;
 pub use catalog::CatalogManager;
 pub use global_catalog::{
