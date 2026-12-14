@@ -55,12 +55,12 @@ async fn load_manifest_cached<'a>(
     cache: &'a mut HashMap<usize, Manifest>,
     idx: usize,
 ) -> DbResult<&'a Manifest> {
-    if !cache.contains_key(&idx) {
+    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(idx) {
         let raw = src
             .get(&paths[idx].1)
             .await?
             .ok_or_else(|| DbError::Storage("missing manifest".into()))?;
-        cache.insert(idx, Manifest::decode(&raw)?);
+        e.insert(Manifest::decode(&raw)?);
     }
     Ok(cache.get(&idx).unwrap())
 }
@@ -92,10 +92,8 @@ pub(crate) async fn discover_offline_epoch_history(
     src: &ObjectStoreClient,
     all_manifests: &[String],
 ) -> DbResult<(Vec<(u64, String)>, Vec<(u64, String)>)> {
-    let (mut wal_candidates, mut wal_epochs): (
-        BTreeMap<u64, Vec<(Option<Epoch>, String)>>,
-        HashSet<Epoch>,
-    ) = (BTreeMap::new(), HashSet::new());
+    let mut wal_candidates = BTreeMap::<u64, Vec<(Option<Epoch>, String)>>::new();
+    let mut wal_epochs = HashSet::new();
     for p in src.list_prefix("wal/").await? {
         if let Some((epoch, _)) = crate::wal_archive::pack_end(&p) {
             // BUG-22: warn and skip corrupt/unreadable orphan `.wpack` files rather than bricking offline discovery.
@@ -125,7 +123,8 @@ pub(crate) async fn discover_offline_epoch_history(
             wal_candidates.entry(seq).or_default().push((ep, p));
         }
     }
-    let mut by_epoch: BTreeMap<Epoch, (HashSet<u64>, u64, Vec<(u64, String)>)> = BTreeMap::new();
+    type EpochManifests = (HashSet<u64>, u64, Vec<(u64, String)>);
+    let mut by_epoch = BTreeMap::<Epoch, EpochManifests>::new();
     for p in all_manifests {
         if let Some((ep, id)) = parse_any_manifest_path(p) {
             let entry = by_epoch

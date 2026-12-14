@@ -82,8 +82,9 @@ struct CachedPlan {
     fast_read: Option<FastReadTemplate>,
 }
 
+type PlanCacheEntry = (u64, Arc<str>, Arc<CachedPlan>);
 thread_local! {
-    static TLS_PLAN_CACHE: std::cell::RefCell<Vec<(u64, Arc<str>, Arc<CachedPlan>)>> =
+    static TLS_PLAN_CACHE: std::cell::RefCell<Vec<PlanCacheEntry>> =
         std::cell::RefCell::new(Vec::with_capacity(8));
 }
 pub struct PreparedStmtEntry {

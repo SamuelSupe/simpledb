@@ -13,6 +13,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   rust-lint-and-test:
@@ -21,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -29,7 +31,9 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Workspace Tests
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          cargo build --locked --bin simpledb-cli
+          cargo test --locked --workspace --no-fail-fast
 
   live-etcd-and-minio-e2e:
     name: Live etcd v3 & MinIO S3 E2E
@@ -39,11 +43,6 @@ jobs:
         image: quay.io/coreos/etcd:v3.5.17
         ports:
           - 2379:2379
-        options: >-
-          --health-cmd "etcdctl --endpoints=http://127.0.0.1:2379 endpoint health"
-          --health-interval 3s
-          --health-timeout 3s
-          --health-retries 15
         env:
           ETCD_NAME: simpledb-ci
           ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
@@ -51,9 +50,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Wait for etcd from the runner
+        run: curl -fsS --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:2379/health | grep -q '"health":"true"'
       - name: Start live MinIO S3 container & create test bucket
         run: |
           docker run -d --name simpledb-minio -p 19000:9000 \
@@ -69,7 +70,9 @@ jobs:
       - name: Run live etcd v3 HA + PITR E2E
         env:
           SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
-        run: cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
+        run: |
+          cargo test -p simpledb-storage -- --ignored --nocapture
+          cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
       - name: Run live MinIO S3 storage + compaction + recovery E2E
         env:
           SIMPLEDB_TEST_S3_ENDPOINT: http://127.0.0.1:19000
@@ -88,7 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake build-essential pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake build-essential pkg-config
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-go@v5
@@ -133,7 +136,9 @@ jobs:
         env:
           SIMPLEDB_URL: http://127.0.0.1:18000
           SIMPLEDB_ADMIN_TOKEN: adm-secret
-        run: cd sdks/python && python3 -m unittest discover -s tests -v
+        run: |
+          python3 -m pip install 'SQLAlchemy>=2,<3'
+          cd sdks/python && python3 -m unittest discover -s tests -v
       - name: Run TypeScript SDK + Drizzle + Prisma Adapter E2E
         env:
           SIMPLEDB_URL: http://127.0.0.1:18000

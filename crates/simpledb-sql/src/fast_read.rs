@@ -603,10 +603,9 @@ pub(crate) fn compile_fast_read(parsed: &ParsedSql) -> Option<FastReadTemplate> 
         } if q.order_by.is_none() => {
             let (where_col, arg) = if let Some(c) = extract_col_name_for_rel(left, &eff_rel) {
                 (c, extract_arg(right, &mut next_qmark)?)
-            } else if let Some(c) = extract_col_name_for_rel(right, &eff_rel) {
-                (c, extract_arg(left, &mut next_qmark)?)
             } else {
-                return None;
+                let c = extract_col_name_for_rel(right, &eff_rel)?;
+                (c, extract_arg(left, &mut next_qmark)?)
             };
             let min_params = match arg {
                 FastArg::Param(i) => i + 1,

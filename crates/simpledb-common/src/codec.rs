@@ -838,12 +838,12 @@ pub fn decode_f64_memcomparable(i: &[u8]) -> DbResult<(f64, &[u8])> {
 }
 
 pub fn encode_bytes_ascending(data: &[u8], out: &mut BytesMut) {
-    let mut ch = data.chunks_exact(8);
-    for c in &mut ch {
+    let (ch, rem) = data.as_chunks::<8>();
+    for c in ch {
         out.put_slice(c);
         out.put_u8(0xFF);
     }
-    let (rem, pad) = (ch.remainder(), 8 - ch.remainder().len());
+    let pad = 8 - rem.len();
     out.put_slice(rem);
     out.put_bytes(0, pad);
     out.put_u8(0xFF - pad as u8);

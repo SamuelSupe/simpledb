@@ -497,7 +497,7 @@ async fn execute_describe_table(
                     .clone()
                     .map(Datum::String)
                     .unwrap_or(Datum::Null),
-                Datum::String(extra.into()),
+                Datum::String(extra),
             ]
         })
         .collect();
@@ -1468,6 +1468,7 @@ fn parse_col_opts(
     }
     Ok(o)
 }
+#[allow(clippy::too_many_arguments)]
 async fn resolve_fk_def(
     ctx: &ExecCtx<'_>,
     tx: &Transaction,
@@ -5356,7 +5357,8 @@ async fn load_joined_rows_with_pks(
     }
     Ok((parts, rows, cur_scope, cur_types))
 }
-type ValidJoinTuple = (Row, Vec<Option<(TableId, Bytes)>>);
+type JoinRowKeys = Vec<Option<(TableId, Bytes)>>;
+type ValidJoinTuple = (Row, JoinRowKeys);
 type PreStmtData = HashMap<(TableId, Bytes), (Vec<StoredCell>, Row)>;
 /// Unified Phase-1 locking & revalidation for multi-table UPDATE/DELETE JOIN.
 /// BUG-39e: Preserves LEFT/RIGHT outer-join rows as NULL-padded when a nullable match vanishes or fails ON concurrently!
@@ -5427,18 +5429,12 @@ async fn lock_and_revalidate_join_tuples(
         Vec::with_capacity(joined_rows.len()),
         HashSet::new(),
     );
-    let mut matched_left: HashSet<(usize, Vec<Option<(TableId, Bytes)>>)> = HashSet::new();
+    let mut matched_left: HashSet<(usize, JoinRowKeys)> = HashSet::new();
     let mut matched_right: HashSet<(usize, (TableId, Bytes))> = HashSet::new();
-    let mut deferred_outer: Vec<(
-        usize,
-        bool,
-        Vec<Option<(TableId, Bytes)>>,
-        Row,
-        Vec<Option<(TableId, Bytes)>>,
-    )> = Vec::new();
+    let mut deferred_outer: Vec<(usize, bool, JoinRowKeys, Row, JoinRowKeys)> = Vec::new();
     for mut jrow in joined_rows {
         ctx.check_timeout()?;
-        let mut part_keys: Vec<Option<(TableId, Bytes)>> = vec![None; parts.len()];
+        let mut part_keys: JoinRowKeys = vec![None; parts.len()];
         let (mut missing_parts, mut hard_missing) = (Vec::new(), false);
         for (pi, p) in parts.iter().enumerate() {
             if let Datum::Bytes(orig_epk) = &jrow[p.pk_col_slot] {
@@ -5453,7 +5449,7 @@ async fn lock_and_revalidate_join_tuples(
                 }
             }
         }
-        let mut outer_fallback: Option<(usize, bool, Vec<Option<(TableId, Bytes)>>)> = None;
+        let mut outer_fallback: Option<(usize, bool, JoinRowKeys)> = None;
         for &mp in &missing_parts {
             if let Some(&(ts, rp, SimpleJoinKind::Left, _)) = join_ons
                 .iter()
@@ -8029,7 +8025,7 @@ impl PrimGroupState {
     }
 }
 fn i128_to_sum_datum(sum: i128) -> Datum {
-    match Decimal::try_from(sum) {
+    match Decimal::try_from_i128_with_scale(sum, 0) {
         Ok(d) => Datum::Decimal(d),
         Err(_) => Datum::exact_decimal(bigdecimal::BigDecimal::from(sum)),
     }
@@ -8512,7 +8508,7 @@ async fn try_fast_single_table_group_agg(
                     if st.aggs[s].cnt == 0 {
                         Datum::Null
                     } else {
-                        let sum = Decimal::try_from(st.aggs[s].sum).ok();
+                        let sum = Decimal::try_from_i128_with_scale(st.aggs[s].sum, 0).ok();
                         match sum.and_then(|d| d.checked_div(Decimal::from(st.aggs[s].cnt as i64)))
                         {
                             Some(q) => Datum::Decimal(q),
@@ -10362,7 +10358,8 @@ fn choose_inlj_plan(
             return Some(JoinIndexPlan::PkPoint { pairs: pk_pairs });
         }
     }
-    let mut best_sec: Option<(IndexDef, Vec<(usize, usize)>, (usize, usize))> = None;
+    type IndexCandidate = (IndexDef, Vec<(usize, usize)>, (usize, usize));
+    let mut best_sec: Option<IndexCandidate> = None;
     for idx in r_schema
         .indexes
         .iter()
@@ -10995,7 +10992,8 @@ async fn try_cbo_plan_inner_joins<'a>(
         Vec::with_capacity(nodes.len() - 1),
     );
     for _ in 1..nodes.len() {
-        let mut best: Option<(usize, Option<Expr>, Vec<usize>, (u8, u64, usize))> = None;
+        type JoinCandidate = (usize, Option<Expr>, Vec<usize>, (u8, u64, usize));
+        let mut best: Option<JoinCandidate> = None;
         for (cand, cn) in nodes.iter().enumerate() {
             if (joined_mask & (1u8 << cand)) != 0 {
                 continue;
@@ -12995,10 +12993,7 @@ async fn scan_rows_by_access_path_ordered(
                             check_scan_limit(scanned, max_scan)?;
                             let r =
                                 decode_covering_index_row(schema, index, pfx.len(), k, v, cmap)?;
-                            if push_if(&mut fast_rows, r)? {
-                                return Ok(false);
-                            }
-                            Ok(true)
+                            Ok(!push_if(&mut fast_rows, r)?)
                         })
                 {
                     res?;
@@ -15678,7 +15673,7 @@ fn materialize_subqueries_impl<'a>(
                         })
                         .collect();
                     if let Expr::In { expr, target, .. } = &mut orig {
-                        *expr = Box::new(Expr::Tuple(lhs_exprs));
+                        **expr = Expr::Tuple(lhs_exprs);
                         *target = InTarget::List(tuple_rows);
                     }
                     return Ok(orig);
@@ -16170,4 +16165,12 @@ fn collect_select_ref_exprs<'a>(sel: &'a Select, ob: Option<&'a OrderBy>) -> (bo
         exprs.extend(oes.iter().map(|o| &o.expr));
     }
     (star, exprs)
+}
+
+#[test]
+fn grouped_integer_sum_preserves_values_outside_decimal_range() {
+    let first_wide = Decimal::MAX.mantissa() + 1;
+    for sum in [first_wide, -first_wide, i128::MAX, i128::MIN] {
+        assert_eq!(i128_to_sum_datum(sum).as_big_decimal(), Some(sum.into()));
+    }
 }

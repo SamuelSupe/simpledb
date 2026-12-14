@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.8.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.8.0)
+[![Release](https://img.shields.io/badge/release-v1.9.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -240,7 +240,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.8.0 .
+docker build -t simpledb:v1.9.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -309,14 +309,15 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-SimpleDB ships with **177+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
+SimpleDB ships with **360+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash
 # Strict lint check (zero warnings enforced)
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Run full workspace test suite (unit + proptest + cluster E2E)
-cargo test --workspace
+cargo build --locked --bin simpledb-cli  # used by logical dump and restore tests
+cargo test --locked --workspace --no-fail-fast
 
 # Run in-process OLTP micro-benchmarks
 ./target/release/simpledb bench-inproc --rows 500 --iters 50000
@@ -338,7 +339,18 @@ simpledb wal-export --storage file:///path/to/private-volume
 
 ---
 
-## 📋 What's New in v1.8.0
+## 📋 What's New in v1.9.0
+
+- SQLAlchemy connections use HTTP sessions. MySQL-style DDL, exact decimals, JSON functions and binary results work with more application queries.
+- Repeated point reads, range scans and covering index lookups can reuse compiled query plans.
+- Synchronous shared object storage remains the default. The optional [three-voter WAL prototype](docs/USER_GUIDE_EN.md#three-voter-wal-prototype) supports pipelined replication and batched archival. Read the upgrade and recovery instructions before enabling it.
+- Large integer aggregates use wide decimals when needed. Negative-precision `ROUND` handles 29-digit inputs at the half-way boundary.
+
+See [CHANGELOG.md](CHANGELOG.md) for details and rollback instructions.
+
+---
+
+## 📋 Highlights from v1.8.0
 
 See [**CHANGELOG.md**](CHANGELOG.md) for the complete release notes — highlights in **v1.8.0** include:
 - **Staged Logical Backup/Restore, Batched FK Validation & `AUTO_INCREMENT` Watermarks (`simpledb-catalog`, `simpledb-sql`, `simpledb-server`, `simpledb-cli`)**:

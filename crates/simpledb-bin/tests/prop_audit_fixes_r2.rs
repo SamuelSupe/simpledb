@@ -723,7 +723,7 @@ proptest! {
         hi_k in 0u8..14,
     ) {
         let mt = MemTable::new();
-        let mut hist: BTreeMap<Vec<u8>, Vec<(u64, Option<Vec<u8>>)>> = BTreeMap::new();
+        let mut hist = BTreeMap::<Vec<u8>, Vec<(u64, Option<Vec<u8>>)>>::new();
         for (i, (k, is_put, v)) in ops.into_iter().enumerate() {
             let ts = (i + 1) as u64;
             let kb = vec![b'k', k];
@@ -744,8 +744,8 @@ proptest! {
         } else {
             let mut exp = Vec::new();
             for (k, vers) in &hist {
-                if k >= &lo && k < &hi {
-                    if let Some(&(vts, ref val)) = vers.iter().rev().find(|(ts, _)| *ts <= read_ts) {
+                if k >= &lo && k < &hi
+                    && let Some(&(vts, ref val)) = vers.iter().rev().find(|(ts, _)| *ts <= read_ts) {
                         exp.push((
                             Bytes::from(k.clone()),
                             vts,
@@ -755,7 +755,6 @@ proptest! {
                             },
                         ));
                     }
-                }
             }
             prop_assert_eq!(got, exp);
         }
@@ -1276,7 +1275,7 @@ proptest! {
                 "bug84",
                 StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, ..StorageConfig::default() },
                 TxnConfig::default(),
-                AuthConfig { auth_enabled: true, admin_token: Some("adm".into()), ..AuthConfig::default() },
+                AuthConfig { auth_enabled: true, admin_token: Some("adm".into()) },
             ).await.unwrap();
             let base = format!("http://{}", node.addr);
             let hc = reqwest::Client::new();
@@ -1437,8 +1436,10 @@ proptest! {
             prop_assert!(matches!(res, Err(SdkError::Config(_))));
         }
         let ok_cli = SimpleDbClientBuilder::new("http://127.0.0.1:1").build().unwrap();
-        let mut opts = QueryOptions::default();
-        opts.idempotency_key = Some(format!("ik{bad_ch}bad"));
+        let opts = QueryOptions {
+            idempotency_key: Some(format!("ik{bad_ch}bad")),
+            ..QueryOptions::default()
+        };
         let res2 = rt().block_on(ok_cli.query_with_opts("INSERT INTO t VALUES (1)", vec![], opts));
         prop_assert!(matches!(res2, Err(SdkError::Config(_))));
     }

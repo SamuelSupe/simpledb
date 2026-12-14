@@ -1124,7 +1124,7 @@ fn encode_serde_value(
                 .into_iter()
                 .unzip();
             write_container(TAG_OBJECT, Some(&ks), &vs, out, |v, st, ep, o| {
-                enc_dir(*v, st, ep, o)
+                enc_dir(v, st, ep, o)
             })?;
         }
     }
@@ -1443,7 +1443,7 @@ fn diff_leaves_rec(
     }
     if old.tag() == TAG_ARRAY
         && new.tag() == TAG_ARRAY
-        && d + 1 <= md
+        && d < md
         && !excl.iter().any(|x| x == &format!("{p}[*]"))
         && try_fast_scalar_array_diff(old, new, p, del, ins)
     {

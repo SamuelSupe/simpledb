@@ -112,6 +112,7 @@ impl CatalogManager {
         };
         (ep, ok)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn cached_opt<V, F, Fut>(
         &self,
         tid: TenantId,

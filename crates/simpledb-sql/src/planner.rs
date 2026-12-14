@@ -606,13 +606,13 @@ pub fn exact_eq_cast_for_collation(d: &Datum, ty: &DataType, col: Collation) -> 
         }
     }
     // BUG-100: match ENUM members using column collation (CI + PAD SPACE) instead of case-sensitive cast_to.
-    if let DataType::Enum(members) = ty {
-        if let Some((i, m)) = members.iter().enumerate().find(|(_, m)| {
+    if let DataType::Enum(members) = ty
+        && let Some((i, m)) = members.iter().enumerate().find(|(_, m)| {
             crate::expr::cmp_datum_collation(&Datum::String((*m).clone()), d, col)
                 == Ordering::Equal
-        }) {
-            return Some(Datum::Enum((i + 1) as u16, m.clone()));
-        }
+        })
+    {
+        return Some(Datum::Enum((i + 1) as u16, m.clone()));
     }
     let c = d.cast_to(ty).ok()?;
     (crate::expr::cmp_datum_collation(&c, d, col) == Ordering::Equal).then_some(c)

@@ -2524,6 +2524,28 @@ async fn deep_audit_sql_correctness_regressions() {
             .rows[0][0],
         Datum::Decimal(Decimal::from(1200))
     );
+    let rounded = sql
+        .execute(
+            &tenant,
+            default_opts(),
+            "SELECT ROUND(49999999999999999999999999999, -29),
+                ROUND(50000000000000000000000000000, -29),
+                ROUND(-50000000000000000000000000000, -29),
+                ROUND(79228162514264337593543950335, -30)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let unit = bigdecimal::BigDecimal::from(10i128.pow(29));
+    assert_eq!(
+        rounded.rows[0],
+        vec![
+            Datum::Decimal(Decimal::ZERO),
+            Datum::WideDecimal(unit.clone()),
+            Datum::WideDecimal(-unit),
+            Datum::Decimal(Decimal::ZERO)
+        ]
+    );
     let r_big = sql
         .execute(&tenant, default_opts(), "SELECT ROUND(1.25, 500)", &[])
         .await

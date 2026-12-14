@@ -186,7 +186,8 @@ pub(crate) fn spawn_primary_lease_loop_with_backend(
                     let reply = tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut pending).await;
                     if matches!(reply, Ok(Ok(false))) { break Some(Ok(false)); }
                     let cur = coord.fence_deadline(&claim).map_or(local, |dl| dl.min(local));
-                    if Instant::now() >= cur { break None; } if let Ok(r) = reply { break Some(r); }
+                    if Instant::now() >= cur { break None; }
+                    if let Ok(r) = reply { break Some(r); }
                     if cur <= until { break None; } until = cur; } }.filter(|r| !matches!(r, Ok(true)) || rt.primary_storage.as_ref().is_none_or(|p| p.confirm_lease_renewal(renew_started).is_ok()));
             match renewal { Some(Ok(true)) => last_renew_ok = renew_started,
                 Some(Ok(false)) => { tracing::warn!("HA primary term {} preempted — stepping down", lease.record.term); fence_primary(&state, &rt, &coord, &lease).await; break; }

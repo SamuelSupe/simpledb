@@ -279,7 +279,8 @@ struct CompiledTableEval {
     scope: RowScope,
     gen_steps: Vec<(usize, u16, bool, Arc<Expr>)>,
 }
-fn table_eval_key(schema: &TableSchema) -> (u32, u64, u64) {
+type TableEvalKey = (u32, u64, u64);
+fn table_eval_key(schema: &TableSchema) -> TableEvalKey {
     let (mut h1, mut h2) = (
         simpledb_common::fnv1a_64(&schema.table_id.to_le_bytes()),
         0x9e37_79b9_7f4a_7c15u64 ^ (schema.columns.len() as u64),
@@ -305,10 +306,10 @@ fn table_eval_key(schema: &TableSchema) -> (u32, u64, u64) {
 fn compiled_table_eval(schema: &TableSchema) -> DbResult<Arc<CompiledTableEval>> {
     use std::cell::RefCell;
     use std::sync::OnceLock;
-    static CACHE: OnceLock<moka::sync::Cache<(u32, u64, u64), Arc<CompiledTableEval>>> =
+    static CACHE: OnceLock<moka::sync::Cache<TableEvalKey, Arc<CompiledTableEval>>> =
         OnceLock::new();
     thread_local! {
-        static LAST: RefCell<Option<((u32, u64, u64), Arc<CompiledTableEval>)>> = const { RefCell::new(None) };
+        static LAST: RefCell<Option<(TableEvalKey, Arc<CompiledTableEval>)>> = const { RefCell::new(None) };
     }
     let key = table_eval_key(schema);
     if let Some(hit) = LAST.with(|c| {
@@ -785,8 +786,8 @@ pub async fn maintain_index_entry(
                 tx.delete(ctx.engine, ctx.scoped, ctx.lock_mgr, ok).await?;
             }
             if let Some((nk, nv)) = new_kv {
-                if idx.is_unique {
-                    if let Some(ex) = tx
+                if idx.is_unique
+                    && let Some(ex) = tx
                         .lock_and_get_latest(
                             ctx.engine,
                             ctx.scoped,
@@ -795,10 +796,9 @@ pub async fn maintain_index_entry(
                             LockMode::Exclusive,
                         )
                         .await?
-                        && ex.as_ref() != epk
-                    {
-                        return Err(DbError::DuplicateKey(idx.name.clone()));
-                    }
+                    && ex.as_ref() != epk
+                {
+                    return Err(DbError::DuplicateKey(idx.name.clone()));
                 }
                 tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, nk, nv).await?;
             }

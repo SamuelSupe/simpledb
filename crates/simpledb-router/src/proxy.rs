@@ -663,7 +663,7 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
         &body_bytes,
         tenant,
         &tc,
-        &child_tp,
+        child_tp,
         is_stream,
         route_to_replica,
         read_pref,
@@ -696,7 +696,7 @@ async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Respons
                 &body_bytes,
                 tenant,
                 &tc,
-                &child_tp,
+                child_tp,
                 is_stream,
                 route_to_replica,
                 read_pref,
@@ -1228,6 +1228,7 @@ fn maybe_nominated_headers<'a>(
     }
     set
 }
+#[allow(clippy::too_many_arguments)]
 async fn forward_request(
     client: &reqwest::Client,
     target: &NodeTarget,

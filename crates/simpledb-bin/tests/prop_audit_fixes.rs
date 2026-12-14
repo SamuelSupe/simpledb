@@ -348,10 +348,10 @@ proptest! {
             // t2 waits on k1(X) which is held by t1(S) who waits on k2(X) held by t2 -> cycle!
             let dl = lm.lock(t2, k1.clone(), LockMode::Exclusive, Duration::from_secs(1)).await;
             assert!(matches!(dl, Err(DbError::Deadlock)));
-            lm.release_all(t2, &[k2.clone()]);
+            lm.release_all(t2, std::slice::from_ref(&k2));
             h.await.unwrap().unwrap();
             lm.release_all(t1, &[k1.clone(), k2]);
-            for s in s_holders { lm.release_all(s, &[k1.clone()]); }
+            for s in s_holders { lm.release_all(s, std::slice::from_ref(&k1)); }
             assert_eq!(lm.held_entry_count(), 0);
         });
     }
@@ -381,7 +381,7 @@ proptest! {
             // Another tx requesting Shared still succeeds, Exclusive times out because Shared was preserved!
             let other = Uuid::new_v4();
             lm.lock(other, key.clone(), LockMode::Shared, Duration::from_millis(50)).await.unwrap();
-            lm.release_all(other, &[key.clone()]);
+            lm.release_all(other, std::slice::from_ref(&key));
             lm.release_all(tx.tx_id, &[key]);
         });
     }
@@ -1190,7 +1190,7 @@ proptest! {
         prop_assert_eq!(dec.dropped_tenants, vec![(drop_tid, drop_lsn)]);
         prop_assert_eq!(dec.required_manifest_id, req_mid);
         // Flip magic byte 7 to EVERY other valid version ('1','2','3','4' != original): must fail closed!
-        for target_ver in [b'1', b'2', b'3', b'4'] {
+        for target_ver in *b"1234" {
             if target_ver == enc[7] { continue; }
             let mut mutated = enc.to_vec();
             mutated[7] = target_ver;

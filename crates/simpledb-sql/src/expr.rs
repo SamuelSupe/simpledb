@@ -2643,7 +2643,16 @@ fn eval_function(
                         dp.min(28) as u32,
                         RoundingStrategy::MidpointAwayFromZero,
                     )))
-                } else if dp.unsigned_abs() >= 29 {
+                } else if dp == -29 {
+                    // Decimal can reach 7.92e28, but a rounded multiple of 1e29 needs wider storage.
+                    if d.scale() == 0 && d.mantissa().unsigned_abs() >= 5 * 10u128.pow(28) {
+                        Ok(Datum::exact_decimal(bigdecimal::BigDecimal::from(
+                            d.mantissa().signum() * 10i128.pow(29),
+                        )))
+                    } else {
+                        Ok(Datum::Decimal(Decimal::ZERO))
+                    }
+                } else if dp < -29 {
                     Ok(Datum::Decimal(Decimal::ZERO))
                 } else {
                     let factor = Decimal::from(10i128.pow(dp.unsigned_abs() as u32));
@@ -2783,7 +2792,7 @@ fn eval_function(
                 ));
             }
             let mut map = serde_json::Map::new();
-            for pair in args.chunks_exact(2) {
+            for pair in args.as_chunks::<2>().0 {
                 if pair[0].is_null() {
                     return Err(DbError::InvalidJson(
                         "JSON_OBJECT key cannot be NULL".into(),
@@ -2807,11 +2816,11 @@ fn eval_function(
                     "{name} requires (doc, path, val, ...)"
                 )));
             }
-            if args[0].is_null() || args[1..].chunks_exact(2).any(|p| p[0].is_null()) {
+            if args[0].is_null() || args[1..].as_chunks::<2>().0.iter().any(|p| p[0].is_null()) {
                 return Ok(Datum::Null);
             }
             let mut doc = datum_to_jsonb(&args[0])?;
-            for pair in args[1..].chunks_exact(2) {
+            for pair in args[1..].as_chunks::<2>().0 {
                 let (path, v) = (str_path(&pair[0])?, datum_to_jsonb_value(&pair[1]));
                 doc = match name.as_str() {
                     "JSON_SET" => doc.json_set(&path, &v)?,
@@ -3090,8 +3099,8 @@ fn compile_unicode_like_pat(pattern: &str, ci: bool, esc: Option<char>) -> Vec<L
     out
 }
 pub fn sql_like_match_escape(text: &str, pattern: &str, ci: bool, esc: Option<char>) -> bool {
-    static CACHE: OnceLock<moka::sync::Cache<(String, bool, Option<char>), Arc<CompiledLikePat>>> =
-        OnceLock::new();
+    type LikeCache = moka::sync::Cache<(String, bool, Option<char>), Arc<CompiledLikePat>>;
+    static CACHE: OnceLock<LikeCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| moka::sync::Cache::new(512));
     let key = (pattern.to_owned(), ci, esc);
     let compiled = cache.get_with(key, || Arc::new(CompiledLikePat::compile(pattern, ci, esc)));

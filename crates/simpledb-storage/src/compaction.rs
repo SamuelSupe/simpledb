@@ -303,6 +303,7 @@ fn partition_disjoint(
         (Vec::new(), lvl.to_vec(), Vec::new())
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn stream_merge_into_ssts(
     ctx: &CompactionCtx<'_>,
     target_lvl: u8,
@@ -867,8 +868,8 @@ pub(crate) async fn run_gc_cycle(
         && let Some(entries) = &wal_objects
     {
         let cutoff = manifest.last_flushed_wal_seq - 16;
-        let (mut by_seq, mut contig_cutoff): (BTreeMap<u64, Vec<(&str, Option<u64>)>>, u64) =
-            (BTreeMap::new(), cutoff);
+        let mut by_seq = BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new();
+        let mut contig_cutoff = cutoff;
         for (p, mtime) in entries {
             if let Some((_, first, end)) = crate::wal_archive::pack_bounds(p) {
                 // BUG-20: never prune etcd WAL index entries belonging to a `.wpack` younger than `grace_secs`.

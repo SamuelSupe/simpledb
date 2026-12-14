@@ -662,7 +662,10 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
     let (q, coll) = (&ctx.tenant.quota, Collation::MysqlGeneralCi.sql_name());
     kv_show_out(
         [
-            ("version", "8.0.36-SimpleDB-1.8.0".into()),
+            (
+                "version",
+                concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION")).into(),
+            ),
             (
                 "version_comment",
                 "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),

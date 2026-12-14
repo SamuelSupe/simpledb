@@ -36,6 +36,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch};
 const INLINE_SSE_WAL_MAX_BYTES: usize = 256 * 1024;
 const TENANT_CAT_SHARDS: usize = 64;
+type ReadSnapshot = (Arc<MemTable>, Vec<Arc<MemTable>>, Arc<Manifest>);
+type OverlappingSsts = (Vec<SstMeta>, Vec<(Vec<SstMeta>, bool)>, usize);
 type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>;
 pub type ElrReleaseFn = Box<dyn FnOnce() + Send>;
 #[derive(Debug, Clone, Default)]
@@ -819,11 +821,7 @@ impl LsmCore {
             self.catalog_meta_epoch.fetch_add(1, Ordering::Release);
         }
     }
-    fn snapshot_for_read(
-        &self,
-        read_ts: Lsn,
-        after_lsn: Option<Lsn>,
-    ) -> DbResult<(Arc<MemTable>, Vec<Arc<MemTable>>, Arc<Manifest>)> {
+    fn snapshot_for_read(&self, read_ts: Lsn, after_lsn: Option<Lsn>) -> DbResult<ReadSnapshot> {
         let g = self.state.read();
         if read_ts < g.manifest.min_retained_gc_ts {
             return Err(DbError::Storage(format!(
@@ -1347,7 +1345,7 @@ impl LsmCore {
         end: &[u8],
         after_lsn: Option<Lsn>,
         read_ts: Lsn,
-    ) -> (Vec<SstMeta>, Vec<(Vec<SstMeta>, bool)>, usize) {
+    ) -> OverlappingSsts {
         let keep = |s: &&SstMeta| {
             s.min_ts <= read_ts
                 && after_lsn.is_none_or(|a| s.max_ts > a)

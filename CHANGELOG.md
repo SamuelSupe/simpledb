@@ -8,11 +8,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [1.9.0] - 2026-12-14
+
+### SQL and SDK compatibility
+
 - SQLAlchemy 2.x discovers the Python HTTP dialect at installation and uses a server session per pooled connection. ORM reads preserve exact decimal, JSON, timestamp and binary values. MySQL numeric comparisons accept boolean operands, and binary lengths count bytes.
 
 - Added native ENUM columns, exact DECIMAL up to 38 digits, unsigned integer ranges, MySQL text/blob size aliases, automatic timestamp updates, and column positioning in ALTER TABLE.
 - Added row-constructor IN, JSON_SEARCH and JSON_QUOTE, numeric JSON predicates, LOCATE, BINARY comparisons, HEX, REGEXP, GBK ordering, and HTTP SQL sessions for named locks.
 - New text columns inherit the MySQL 5.7 utf8mb4_general_ci table default. Ordinary DDL implicitly commits interactive transactions. Multi-row inserts report the first generated ID.
+
+### Storage and query execution
+
+- Reuse compiled read plans for primary-key lookups, multi-key reads, ordered ranges and eligible covering indexes. The client interface remains HTTP.
+- Batch synchronous WAL commits and publish archives in groups. Optional replicated WAL supports three dedicated voters with mutual TLS and ordered acknowledgements. Shared object storage remains the default.
+- Added a private local append WAL option and a `wal-export` command. Extended regression coverage for recovery, replica catch-up, transaction isolation, SQL queries and SDK retries.
+
+### Correctness and verification
+
+- Fixed `ROUND` with precision −29 for positive and negative magnitudes of at least 5 × 10²⁸ in the compact decimal representation.
+- Use checked conversion for grouped integer `SUM` and `AVG` so accumulators beyond the compact decimal range can use the existing wide decimal fallback.
+- Report the workspace version in `SHOW VARIABLES`. Build the CLI before dump tests, install Protobuf headers in CI and container builds, and run live storage and SQLAlchemy tests in CI.
+
+### Upgrade and rollback
+
+Upgrade all nodes and recovery tools before enabling replicated WAL. For existing dedicated voters, upgrade voters one at a time before database nodes. Drain replicated WAL with a compatible primary before removing voters. For private append volumes, stop the primary and run `simpledb wal-export` before returning to v1.8.0. See the [English guide](docs/USER_GUIDE_EN.md#three-voter-wal-prototype) or [Chinese guide](docs/USER_GUIDE.md) for the full procedure.
+
+---
 
 ## [1.8.0] - 2026-12-11
 

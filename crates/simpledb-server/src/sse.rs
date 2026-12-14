@@ -144,9 +144,17 @@ async fn run_sse_follower_loop(
         if let Some(ref tok) = admin_token {
             rb = rb.header("authorization", format!("Bearer {tok}"));
         }
-        let resp_res = tokio::select! { stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; } else { continue; },
-        res = target_rx.changed() => { if res.is_err() { break; } if target_rx.borrow().as_deref() != Some(primary_url.as_str()) { backoff_ms = 100; } continue; },
-        r = tokio::time::timeout(Duration::from_secs(10), rb.send()) => r, };
+        let resp_res = tokio::select! {
+            stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; } else { continue; },
+            res = target_rx.changed() => {
+                if res.is_err() { break; }
+                if target_rx.borrow().as_deref() != Some(primary_url.as_str()) {
+                    backoff_ms = 100;
+                }
+                continue;
+            },
+            r = tokio::time::timeout(Duration::from_secs(10), rb.send()) => r,
+        };
         let mut need_backoff = true;
         if let Ok(Ok(resp)) = resp_res
             && resp.status().is_success()
@@ -156,9 +164,18 @@ async fn run_sse_follower_loop(
             let (mut stream, mut framer) = (resp.bytes_stream(), SseFramer::default());
             loop {
                 let next_chunk = tokio::select! {
-                stop = shutdown_signaled(&mut shutdown_rx) => if stop { return; } else { continue; },
-                res = target_rx.changed() => { if res.is_err() { return; } if target_rx.borrow().as_deref() != Some(primary_url.as_str()) { need_backoff = false; backoff_ms = 100; break; } continue; },
-                c = tokio::time::timeout(Duration::from_secs(30), stream.next()) => c, };
+                    stop = shutdown_signaled(&mut shutdown_rx) => if stop { return; } else { continue; },
+                    res = target_rx.changed() => {
+                        if res.is_err() { return; }
+                        if target_rx.borrow().as_deref() != Some(primary_url.as_str()) {
+                            need_backoff = false;
+                            backoff_ms = 100;
+                            break;
+                        }
+                        continue;
+                    },
+                    c = tokio::time::timeout(Duration::from_secs(30), stream.next()) => c,
+                };
                 let Ok(Some(Ok(bytes))) = next_chunk else {
                     break;
                 };
@@ -186,9 +203,17 @@ async fn run_sse_follower_loop(
             }
         }
         if need_backoff {
-            tokio::select! { stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; },
-            res = target_rx.changed() => { if res.is_err() { break; } if target_rx.borrow().as_deref() != Some(primary_url.as_str()) { backoff_ms = 100; continue; } },
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {} }
+            tokio::select! {
+                stop = shutdown_signaled(&mut shutdown_rx) => if stop { break; },
+                res = target_rx.changed() => {
+                    if res.is_err() { break; }
+                    if target_rx.borrow().as_deref() != Some(primary_url.as_str()) {
+                        backoff_ms = 100;
+                        continue;
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
             backoff_ms = (backoff_ms * 2).min(2_000);
         }
     }

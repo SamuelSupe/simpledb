@@ -78,7 +78,7 @@ impl TenantGuardState {
             let Some(next) = cur.max(min_ns).checked_add(step_ns) else {
                 return Some(false);
             };
-            if next >= QPS_FP_SENTINEL || next > now_ns {
+            if next == QPS_FP_SENTINEL || next > now_ns {
                 return Some(false);
             }
             match self
@@ -192,7 +192,7 @@ impl QuotaEnforcer {
                     let now_ns = st.now_ns();
                     let min_ns = now_ns - ONE_SEC_NS;
                     let cand_w = (*w_next).max(min_ns).checked_add(w_step_ns);
-                    if cand_w.is_none_or(|cw| cw >= QPS_FP_SENTINEL || cw > now_ns) {
+                    if cand_w.is_none_or(|cw| cw == QPS_FP_SENTINEL || cw > now_ns) {
                         return Err(DbError::RateLimited(format!(
                             "tenant '{}' exceeded max_write_qps ({})",
                             tenant.tenant_slug, tenant.quota.max_write_qps

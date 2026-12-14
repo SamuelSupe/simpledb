@@ -863,7 +863,7 @@ impl SimpleDbClient {
             return vec![(None, self.inner.base_url.as_str())];
         }
         let cursor = pool.rr_cursor.fetch_add(1, Ordering::Relaxed);
-        if pref == ReadPreference::Auto && cursor % (n + 1) == 0 {
+        if pref == ReadPreference::Auto && cursor.is_multiple_of(n + 1) {
             return vec![(None, self.inner.base_url.as_str())];
         }
         let now_ms = self.now_ms();
