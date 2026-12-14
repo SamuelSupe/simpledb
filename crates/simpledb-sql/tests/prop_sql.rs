@@ -3,7 +3,9 @@ use std::sync::Arc;
 use proptest::prelude::*;
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{ApiKeyRole, Datum, DbError, Durability, IsolationLevel, Privilege, RbacGrant, TenantContext};
+use simpledb_common::{
+    ApiKeyRole, Datum, DbError, Durability, IsolationLevel, Privilege, RbacGrant, TenantContext,
+};
 use simpledb_sql::{QueryRequestOpts, SqlEngine, StatementKind, classify_sql};
 use simpledb_storage::PrimaryStorage;
 use simpledb_txn::TxnManager;
@@ -11,17 +13,29 @@ use simpledb_txn::TxnManager;
 async fn new_engine() -> (Arc<SqlEngine>, TenantContext) {
     let cfg = StorageConfig {
         object_store: ObjectStoreConfig::Memory,
-        group_commit_interval_ms: 1, blob_inline_threshold_bytes: 32, ..StorageConfig::default()
+        group_commit_interval_ms: 1,
+        blob_inline_threshold_bytes: 32,
+        ..StorageConfig::default()
     };
     let storage = PrimaryStorage::open(cfg.clone()).await.unwrap();
     let tenants = TenantRegistry::new(storage.clone());
     tenants.bootstrap().await.unwrap();
-    let sql = SqlEngine::new(storage.clone(), TxnManager::new("c", TxnConfig::default(), storage.clone()), CatalogManager::new(storage), tenants, cfg.blob_inline_threshold_bytes, 500);
+    let sql = SqlEngine::new(
+        storage.clone(),
+        TxnManager::new("c", TxnConfig::default(), storage.clone()),
+        CatalogManager::new(storage),
+        tenants,
+        cfg.blob_inline_threshold_bytes,
+        500,
+    );
     (sql, TenantContext::default_tenant())
 }
 
 fn opts() -> QueryRequestOpts {
-    QueryRequestOpts { durability: Durability::Async, ..QueryRequestOpts::default() }
+    QueryRequestOpts {
+        durability: Durability::Async,
+        ..QueryRequestOpts::default()
+    }
 }
 
 proptest! {

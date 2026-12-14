@@ -10,23 +10,79 @@ use simpledb_txn::{LockMode, TxnManager};
 
 async fn make_mgr(ttl_secs: u64) -> (tempfile::TempDir, Arc<TxnManager>) {
     let tmp = tempfile::tempdir().unwrap();
-    let scfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }, group_commit_interval_ms: 2, ..Default::default() };
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
+        group_commit_interval_ms: 2,
+        ..Default::default()
+    };
     let storage = PrimaryStorage::open(scfg).await.unwrap();
-    (tmp, TxnManager::new("cell-1", TxnConfig { lock_wait_timeout_ms: 2000, interactive_tx_idle_ttl_secs: ttl_secs, idempotency_ttl_secs: 600, ..TxnConfig::default() }, storage))
+    (
+        tmp,
+        TxnManager::new(
+            "cell-1",
+            TxnConfig {
+                lock_wait_timeout_ms: 2000,
+                interactive_tx_idle_ttl_secs: ttl_secs,
+                idempotency_ttl_secs: 600,
+                ..TxnConfig::default()
+            },
+            storage,
+        ),
+    )
 }
 
 #[tokio::test]
 async fn deadlock_detected_immediately() {
     let (_tmp, mgr) = make_mgr(30).await;
     let t = TenantContext::default_tenant();
-    let ((ta, _), (tb, _)) = (mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap(), mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap());
-    let (k1, k2) = (encode_row_key(1, 1, &[Datum::Int64(1)]), encode_row_key(1, 1, &[Datum::Int64(2)]));
-    mgr.lock_manager().lock(ta.tx_id, k1.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
-    mgr.lock_manager().lock(tb.tx_id, k2.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
-    let (lm, a_id, b_id, k1c, k2c) = (mgr.lock_manager().clone(), ta.tx_id, tb.tx_id, k1.clone(), k2.clone());
-    let h_a = tokio::spawn(async move { lm.lock(a_id, k2c, LockMode::Exclusive, Duration::from_secs(2)).await });
+    let ((ta, _), (tb, _)) = (
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false)
+            .unwrap(),
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false)
+            .unwrap(),
+    );
+    let (k1, k2) = (
+        encode_row_key(1, 1, &[Datum::Int64(1)]),
+        encode_row_key(1, 1, &[Datum::Int64(2)]),
+    );
+    mgr.lock_manager()
+        .lock(
+            ta.tx_id,
+            k1.clone(),
+            LockMode::Exclusive,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    mgr.lock_manager()
+        .lock(
+            tb.tx_id,
+            k2.clone(),
+            LockMode::Exclusive,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let (lm, a_id, b_id, k1c, k2c) = (
+        mgr.lock_manager().clone(),
+        ta.tx_id,
+        tb.tx_id,
+        k1.clone(),
+        k2.clone(),
+    );
+    let h_a = tokio::spawn(async move {
+        lm.lock(a_id, k2c, LockMode::Exclusive, Duration::from_secs(2))
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(matches!(mgr.lock_manager().lock(b_id, k1c, LockMode::Exclusive, Duration::from_secs(2)).await, Err(DbError::Deadlock)));
+    assert!(matches!(
+        mgr.lock_manager()
+            .lock(b_id, k1c, LockMode::Exclusive, Duration::from_secs(2))
+            .await,
+        Err(DbError::Deadlock)
+    ));
     mgr.lock_manager().release_all(b_id, &[k2]);
     h_a.await.unwrap().unwrap();
     mgr.lock_manager().release_all(a_id, &[k1]);
@@ -36,8 +92,21 @@ async fn deadlock_detected_immediately() {
 async fn concurrent_bank_transfers_preserve_total_balance() {
     let (_tmp, mgr) = make_mgr(30).await;
     let (t, scoped) = (TenantContext::default_tenant(), mgr.scoped_storage(1));
-    let keys: Vec<Bytes> = (0..10).map(|i| encode_row_key(1, 1, &[Datum::Int64(i)])).collect();
-    scoped.commit_ops(keys.iter().map(|k| WriteOp::Put { key: k.clone(), value: Bytes::from(1000i64.to_le_bytes().to_vec()) }).collect(), Durability::Sync).await.unwrap();
+    let keys: Vec<Bytes> = (0..10)
+        .map(|i| encode_row_key(1, 1, &[Datum::Int64(i)]))
+        .collect();
+    scoped
+        .commit_ops(
+            keys.iter()
+                .map(|k| WriteOp::Put {
+                    key: k.clone(),
+                    value: Bytes::from(1000i64.to_le_bytes().to_vec()),
+                })
+                .collect(),
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     let mut handles = Vec::new();
     for w in 0..40usize {
         let (m, ks, tc) = (mgr.clone(), keys.clone(), t.clone());
@@ -45,21 +114,84 @@ async fn concurrent_bank_transfers_preserve_total_balance() {
             let sc = m.scoped_storage(1);
             for s in 0..5usize {
                 let (a, b) = ((w + s) % 10, (w * 3 + s + 1) % 10);
-                if a == b { continue; }
+                if a == b {
+                    continue;
+                }
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                let mut tx = m.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false).unwrap();
-                let ba = i64::from_le_bytes(tx.lock_and_get_latest(m.engine(), &sc, m.lock_manager(), ks[lo].clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
-                let bb = i64::from_le_bytes(tx.lock_and_get_latest(m.engine(), &sc, m.lock_manager(), ks[hi].clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
-                tx.put(m.engine(), &sc, m.lock_manager(), ks[lo].clone(), Bytes::from((ba - 1).to_le_bytes().to_vec())).await.unwrap();
-                tx.put(m.engine(), &sc, m.lock_manager(), ks[hi].clone(), Bytes::from((bb + 1).to_le_bytes().to_vec())).await.unwrap();
-                m.commit_ephemeral(tx, Durability::Sync, None).await.unwrap();
+                let mut tx = m
+                    .begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false)
+                    .unwrap();
+                let ba = i64::from_le_bytes(
+                    tx.lock_and_get_latest(
+                        m.engine(),
+                        &sc,
+                        m.lock_manager(),
+                        ks[lo].clone(),
+                        LockMode::Exclusive,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+                );
+                let bb = i64::from_le_bytes(
+                    tx.lock_and_get_latest(
+                        m.engine(),
+                        &sc,
+                        m.lock_manager(),
+                        ks[hi].clone(),
+                        LockMode::Exclusive,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+                );
+                tx.put(
+                    m.engine(),
+                    &sc,
+                    m.lock_manager(),
+                    ks[lo].clone(),
+                    Bytes::from((ba - 1).to_le_bytes().to_vec()),
+                )
+                .await
+                .unwrap();
+                tx.put(
+                    m.engine(),
+                    &sc,
+                    m.lock_manager(),
+                    ks[hi].clone(),
+                    Bytes::from((bb + 1).to_le_bytes().to_vec()),
+                )
+                .await
+                .unwrap();
+                m.commit_ephemeral(tx, Durability::Sync, None)
+                    .await
+                    .unwrap();
             }
         }));
     }
-    for h in handles { h.await.unwrap(); }
+    for h in handles {
+        h.await.unwrap();
+    }
     let lsn = mgr.engine().visible_lsn();
     let mut total = 0i64;
-    for k in &keys { total += i64::from_le_bytes(scoped.get(k, lsn).await.unwrap().unwrap().as_ref().try_into().unwrap()); }
+    for k in &keys {
+        total += i64::from_le_bytes(
+            scoped
+                .get(k, lsn)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref()
+                .try_into()
+                .unwrap(),
+        );
+    }
     assert_eq!(total, 10_000);
     assert_eq!(mgr.lock_manager().held_entry_count(), 0);
 }
@@ -67,11 +199,29 @@ async fn concurrent_bank_transfers_preserve_total_balance() {
 #[tokio::test]
 async fn cross_tenant_tx_hijack_blocked_and_idempotency_works() {
     let (_tmp, mgr) = make_mgr(30).await;
-    let (t1, payload) = (TenantContext::default_tenant(), Bytes::from_static(br#"{"ok":true}"#));
-    let (tok, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
-    assert!(matches!(mgr.get_tx(2, tok.tx_id).await, Err(DbError::Forbidden(_))));
-    mgr.commit(1, tok.tx_id, Durability::Sync, Some(("order-123".into(), payload.clone()))).await.unwrap();
-    assert_eq!(mgr.lookup_idempotency(1, "order-123").await.unwrap(), Some(payload));
+    let (t1, payload) = (
+        TenantContext::default_tenant(),
+        Bytes::from_static(br#"{"ok":true}"#),
+    );
+    let (tok, _) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    assert!(matches!(
+        mgr.get_tx(2, tok.tx_id).await,
+        Err(DbError::Forbidden(_))
+    ));
+    mgr.commit(
+        1,
+        tok.tx_id,
+        Durability::Sync,
+        Some(("order-123".into(), payload.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mgr.lookup_idempotency(1, "order-123").await.unwrap(),
+        Some(payload)
+    );
     assert_eq!(mgr.lookup_idempotency(2, "order-123").await.unwrap(), None);
 }
 
@@ -85,12 +235,27 @@ async fn audit_round3_lock_graph_cancel_upgrade_and_tenant_isolation_regressions
     // lock request does NOT trigger a false Deadlock.
     let k1 = encode_row_key(1, 1, &[Datum::Int64(101)]);
     let k2 = encode_row_key(1, 1, &[Datum::Int64(102)]);
-    lm.lock(tx(1), k1.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
-    lm.lock(tx(2), k2.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    lm.lock(
+        tx(1),
+        k1.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    lm.lock(
+        tx(2),
+        k2.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     let lm_b = lm.clone();
     let k1_b = k1.clone();
     let h_b = tokio::spawn(async move {
-        lm_b.lock(tx(2), k1_b, LockMode::Exclusive, Duration::from_secs(5)).await
+        lm_b.lock(tx(2), k1_b, LockMode::Exclusive, Duration::from_secs(5))
+            .await
     });
     tokio::time::sleep(Duration::from_millis(25)).await;
     h_b.abort();
@@ -103,7 +268,14 @@ async fn audit_round3_lock_graph_cancel_upgrade_and_tenant_isolation_regressions
         tokio::time::sleep(Duration::from_millis(30)).await;
         lm_rel.release_all(tx(2), &[k2_rel]);
     });
-    lm.lock(tx(1), k2.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+    lm.lock(
+        tx(1),
+        k2.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
     lm.release_all(tx(1), &[k1, k2]);
 
     // BUG-T2b: 3-way deadlock after lock upgrade push_front + intermediate waiter cancel
@@ -112,31 +284,61 @@ async fn audit_round3_lock_graph_cancel_upgrade_and_tenant_isolation_regressions
     // T2 requests X(kb) => cycle T2 -> T3 -> T1 -> T2 MUST be detected immediately.
     let ka = encode_row_key(1, 1, &[Datum::Int64(201)]);
     let kb = encode_row_key(1, 1, &[Datum::Int64(202)]);
-    lm.lock(tx(11), ka.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
-    lm.lock(tx(12), ka.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
-    lm.lock(tx(13), kb.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    lm.lock(tx(11), ka.clone(), LockMode::Shared, Duration::from_secs(5))
+        .await
+        .unwrap();
+    lm.lock(tx(12), ka.clone(), LockMode::Shared, Duration::from_secs(5))
+        .await
+        .unwrap();
+    lm.lock(
+        tx(13),
+        kb.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
 
     let h_t4 = {
         let (lm, ka) = (lm.clone(), ka.clone());
-        tokio::spawn(async move { lm.lock(tx(14), ka, LockMode::Exclusive, Duration::from_secs(5)).await })
+        tokio::spawn(async move {
+            lm.lock(tx(14), ka, LockMode::Exclusive, Duration::from_secs(5))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
     let h_t3 = {
         let (lm, ka) = (lm.clone(), ka.clone());
-        tokio::spawn(async move { lm.lock(tx(13), ka, LockMode::Shared, Duration::from_secs(5)).await })
+        tokio::spawn(async move {
+            lm.lock(tx(13), ka, LockMode::Shared, Duration::from_secs(5))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
     let h_t1 = {
         let (lm, ka) = (lm.clone(), ka.clone());
-        tokio::spawn(async move { lm.lock(tx(11), ka, LockMode::Exclusive, Duration::from_secs(5)).await })
+        tokio::spawn(async move {
+            lm.lock(tx(11), ka, LockMode::Exclusive, Duration::from_secs(5))
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(20)).await;
     h_t4.abort();
     let _ = h_t4.await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let res = lm.lock(tx(12), kb.clone(), LockMode::Exclusive, Duration::from_secs(5)).await;
-    assert!(matches!(res, Err(DbError::Deadlock)), "expected 3-way deadlock, got {res:?}");
+    let res = lm
+        .lock(
+            tx(12),
+            kb.clone(),
+            LockMode::Exclusive,
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(
+        matches!(res, Err(DbError::Deadlock)),
+        "expected 3-way deadlock, got {res:?}"
+    );
     lm.release_all(tx(12), std::slice::from_ref(&ka));
     h_t1.await.unwrap().unwrap();
     lm.release_all(tx(11), std::slice::from_ref(&ka));
@@ -146,18 +348,36 @@ async fn audit_round3_lock_graph_cancel_upgrade_and_tenant_isolation_regressions
 
     // BUG-T4 & BUG-N4: read-only tx commit skips WAL write & abort_tenant_txns only aborts target tenant
     let t1 = TenantContext::default_tenant();
-    let t2 = TenantContext { tenant_id: 2, tenant_slug: "t2".into(), ..TenantContext::default_tenant() };
-    let (tok_ro, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    let t2 = TenantContext {
+        tenant_id: 2,
+        tenant_slug: "t2".into(),
+        ..TenantContext::default_tenant()
+    };
+    let (tok_ro, _) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, true)
+        .unwrap();
     assert!(mgr.is_tx_read_only(1, tok_ro.tx_id).await.unwrap());
     let lsn_before = mgr.engine().visible_lsn();
     let commit_lsn = mgr
-        .commit(1, tok_ro.tx_id, Durability::Sync, Some(("ro-idem".into(), Bytes::from_static(b"{}"))))
+        .commit(
+            1,
+            tok_ro.tx_id,
+            Durability::Sync,
+            Some(("ro-idem".into(), Bytes::from_static(b"{}"))),
+        )
         .await
         .unwrap();
-    assert_eq!(commit_lsn, lsn_before, "read-only commit must not append a WAL record");
+    assert_eq!(
+        commit_lsn, lsn_before,
+        "read-only commit must not append a WAL record"
+    );
 
-    let (tok_t1, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
-    let (tok_t2, _) = mgr.begin(&t2, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_t1, _) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let (tok_t2, _) = mgr
+        .begin(&t2, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     mgr.abort_tenant_txns(1).await;
     assert!(mgr.get_tx(1, tok_t1.tx_id).await.is_err());
     assert!(mgr.get_tx(2, tok_t2.tx_id).await.is_ok());
@@ -173,9 +393,18 @@ async fn audit_round4_cancel_guard_no_ghost_holder_and_rw_txn_counter_regression
     // R4-T2: If tx1 is aborted mid-upgrade AND release_all(tx1) runs BEFORE CancelLockGuard::drop,
     // CancelLockGuard::drop MUST NOT re-insert tx1 as a ghost Shared holder alongside tx3's Exclusive lock!
     let k = encode_row_key(1, 1, &[Datum::Int64(9001)]);
-    lm.lock(tx(1), k.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
-    lm.lock(tx(2), k.clone(), LockMode::Shared, Duration::from_secs(5)).await.unwrap();
-    let upg_fut = lm.lock(tx(1), k.clone(), LockMode::Exclusive, Duration::from_secs(5));
+    lm.lock(tx(1), k.clone(), LockMode::Shared, Duration::from_secs(5))
+        .await
+        .unwrap();
+    lm.lock(tx(2), k.clone(), LockMode::Shared, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let upg_fut = lm.lock(
+        tx(1),
+        k.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    );
     let mut upg_box = Box::pin(upg_fut);
     // Poll once so tx1 registers as waiting for upgrade & arms CancelLockGuard with prev_held = Some(Shared)
     let waker = std::task::Waker::noop();
@@ -185,22 +414,44 @@ async fn audit_round4_cancel_guard_no_ghost_holder_and_rw_txn_counter_regression
     // and tx3 acquires Exclusive lock on k!
     lm.release_all(tx(1), std::slice::from_ref(&k));
     lm.release_all(tx(2), std::slice::from_ref(&k));
-    lm.lock(tx(3), k.clone(), LockMode::Exclusive, Duration::from_secs(5)).await.unwrap();
+    lm.lock(
+        tx(3),
+        k.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     // Now drop the cancelled upgrade future (triggers CancelLockGuard::drop)!
     drop(upg_box);
     // Release tx3; key k MUST have zero holders (no ghost tx1 Shared holder!)
     lm.release_all(tx(3), std::slice::from_ref(&k));
-    assert_eq!(lm.held_entry_count(), 0, "R4-T2: CancelLockGuard::drop must never re-insert a released holder!");
+    assert_eq!(
+        lm.held_entry_count(),
+        0,
+        "R4-T2: CancelLockGuard::drop must never re-insert a released holder!"
+    );
     // And tx4 must be able to acquire Exclusive(k) immediately
-    lm.lock(tx(4), k.clone(), LockMode::Exclusive, Duration::from_secs(1)).await.unwrap();
+    lm.lock(
+        tx(4),
+        k.clone(),
+        LockMode::Exclusive,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
     lm.release_all(tx(4), std::slice::from_ref(&k));
 
     // R4-N10: active_tenant_rw_txn_count tracks only read-write transactions (not read-only)
     let t1 = TenantContext::default_tenant();
-    let (tok_ro, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    let (tok_ro, _) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, true)
+        .unwrap();
     assert_eq!(mgr.active_tenant_txn_count(1), 1);
     assert_eq!(mgr.active_tenant_rw_txn_count(1), 0);
-    let (tok_rw, _) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_rw, _) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     assert_eq!(mgr.active_tenant_txn_count(1), 2);
     assert_eq!(mgr.active_tenant_rw_txn_count(1), 1);
     mgr.rollback(1, tok_rw.tx_id).await.unwrap();
@@ -216,7 +467,9 @@ async fn idempotency_ttl_expiration_and_provisional_lock_release() {
 
     let tmp = tempfile::tempdir().unwrap();
     let scfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,
         ..Default::default()
@@ -224,7 +477,12 @@ async fn idempotency_ttl_expiration_and_provisional_lock_release() {
     let storage = PrimaryStorage::open(scfg).await.unwrap();
     let mgr = TxnManager::new(
         "cell-ttl",
-        TxnConfig { lock_wait_timeout_ms: 500, interactive_tx_idle_ttl_secs: 30, idempotency_ttl_secs: 1, ..TxnConfig::default() },
+        TxnConfig {
+            lock_wait_timeout_ms: 500,
+            interactive_tx_idle_ttl_secs: 30,
+            idempotency_ttl_secs: 1,
+            ..TxnConfig::default()
+        },
         storage.clone(),
     );
     let t = TenantContext::default_tenant();
@@ -233,49 +491,119 @@ async fn idempotency_ttl_expiration_and_provisional_lock_release() {
     // 1. Legacy unprefixed idempotency record remains readable (backward compatibility)
     let legacy_payload = Bytes::from_static(br#"{"legacy":true}"#);
     sc.commit_ops(
-        vec![WriteOp::Put { key: encode_idem_key(1, "legacy-order"), value: legacy_payload.clone() }],
+        vec![WriteOp::Put {
+            key: encode_idem_key(1, "legacy-order"),
+            value: legacy_payload.clone(),
+        }],
         Durability::Sync,
     )
     .await
     .unwrap();
-    assert_eq!(mgr.lookup_idempotency(1, "legacy-order").await.unwrap(), Some(legacy_payload));
+    assert_eq!(
+        mgr.lookup_idempotency(1, "legacy-order").await.unwrap(),
+        Some(legacy_payload)
+    );
 
     // 2. Commit with TTL=1s returns unwrapped payload immediately, expires after TTL, and is physically dropped on compaction
     let payload = Bytes::from_static(br#"{"rows_affected":1}"#);
-    let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok, _) = mgr
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     let k1 = encode_row_key(1, 1, &[Datum::Int64(1)]);
     {
         let arc = mgr.get_tx(1, tok.tx_id).await.unwrap();
         let mut tx = arc.lock().await;
-        tx.put(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), Bytes::from_static(b"v1")).await.unwrap();
+        tx.put(
+            mgr.engine(),
+            &sc,
+            mgr.lock_manager(),
+            k1.clone(),
+            Bytes::from_static(b"v1"),
+        )
+        .await
+        .unwrap();
     }
-    let commit_lsn = mgr.commit(1, tok.tx_id, Durability::Sync, Some(("ttl-order-1".into(), payload.clone()))).await.unwrap();
-    assert_eq!(mgr.lookup_idempotency_with_lsn(1, "ttl-order-1").await.unwrap(), Some((payload, commit_lsn)));
+    let commit_lsn = mgr
+        .commit(
+            1,
+            tok.tx_id,
+            Durability::Sync,
+            Some(("ttl-order-1".into(), payload.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.lookup_idempotency_with_lsn(1, "ttl-order-1")
+            .await
+            .unwrap(),
+        Some((payload, commit_lsn))
+    );
 
     tokio::time::sleep(Duration::from_millis(1150)).await;
-    assert_eq!(mgr.lookup_idempotency_with_lsn(1, "ttl-order-1").await.unwrap(), None, "expired idempotency key must return None");
+    assert_eq!(
+        mgr.lookup_idempotency_with_lsn(1, "ttl-order-1")
+            .await
+            .unwrap(),
+        None,
+        "expired idempotency key must return None"
+    );
 
     storage.flush_memtable().await.unwrap();
     let gc_lsn = storage.visible_lsn();
     storage.compact_now(gc_lsn).await.unwrap();
     assert_eq!(
-        storage.get_raw(&encode_idem_key(1, "ttl-order-1"), gc_lsn).await.unwrap(),
+        storage
+            .get_raw(&encode_idem_key(1, "ttl-order-1"), gc_lsn)
+            .await
+            .unwrap(),
         None,
         "expired idempotency key must be physically deleted from bottommost SSTable"
     );
 
     // 3. Provisional lock acquisition and release (semi-consistent read unlock)
     let k2 = encode_row_key(1, 1, &[Datum::Int64(2)]);
-    let (tok_a, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_a, _) = mgr
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     {
         let arc = mgr.get_tx(1, tok_a.tx_id).await.unwrap();
         let mut tx = arc.lock().await;
-        let (_, newly_locked_1) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap();
+        let (_, newly_locked_1) = tx
+            .lock_and_get_latest_provisional(
+                mgr.engine(),
+                &sc,
+                mgr.lock_manager(),
+                k1.clone(),
+                LockMode::Exclusive,
+            )
+            .await
+            .unwrap();
         assert!(newly_locked_1);
-        let (_, newly_locked_again) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap();
-        assert!(!newly_locked_again, "re-locking an already held key must report newly_locked=false");
+        let (_, newly_locked_again) = tx
+            .lock_and_get_latest_provisional(
+                mgr.engine(),
+                &sc,
+                mgr.lock_manager(),
+                k1.clone(),
+                LockMode::Exclusive,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !newly_locked_again,
+            "re-locking an already held key must report newly_locked=false"
+        );
 
-        let (_, newly_locked_k2) = tx.lock_and_get_latest_provisional(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap();
+        let (_, newly_locked_k2) = tx
+            .lock_and_get_latest_provisional(
+                mgr.engine(),
+                &sc,
+                mgr.lock_manager(),
+                k2.clone(),
+                LockMode::Exclusive,
+            )
+            .await
+            .unwrap();
         assert!(newly_locked_k2);
         // Release provisional lock on k2 (simulating post-lock predicate miss); must NOT keep k2 locked
         if newly_locked_k2 {
@@ -283,8 +611,18 @@ async fn idempotency_ttl_expiration_and_provisional_lock_release() {
         }
     }
     // Another transaction can immediately acquire Exclusive lock on k2 while tok_a is still open!
-    let (tok_b, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
-    mgr.lock_manager().lock(tok_b.tx_id, k2.clone(), LockMode::Exclusive, Duration::from_millis(100)).await.unwrap();
+    let (tok_b, _) = mgr
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    mgr.lock_manager()
+        .lock(
+            tok_b.tx_id,
+            k2.clone(),
+            LockMode::Exclusive,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
     mgr.lock_manager().release_all(tok_b.tx_id, &[k2]);
     mgr.rollback(1, tok_b.tx_id).await.unwrap();
     mgr.rollback(1, tok_a.tx_id).await.unwrap();
@@ -295,15 +633,24 @@ async fn idempotency_ttl_expiration_and_provisional_lock_release() {
 async fn sharded_deadlock_graphs_and_rw_snapshot_watermark_isolation() {
     let (_tmp, mgr) = make_mgr(30).await;
     let t1 = TenantContext::default_tenant();
-    let t2 = TenantContext { tenant_id: 2, tenant_slug: "t2".into(), ..TenantContext::default_tenant() };
+    let t2 = TenantContext {
+        tenant_id: 2,
+        tenant_slug: "t2".into(),
+        ..TenantContext::default_tenant()
+    };
 
     // 1. Read-only interactive snapshot holds min_active_snapshot_lsn for MVCC GC,
     //    but MUST NOT hold back min_active_rw_snapshot_lsn (used by online CREATE INDEX)!
-    let (tok_ro, ro_lsn) = mgr.begin(&t1, IsolationLevel::RepeatableRead, true).unwrap();
+    let (tok_ro, ro_lsn) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, true)
+        .unwrap();
     let sc1 = mgr.scoped_storage(1);
     let new_lsn = sc1
         .commit_ops(
-            vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(1)]), value: Bytes::from_static(b"v") }],
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(1)]),
+                value: Bytes::from_static(b"v"),
+            }],
             Durability::Sync,
         )
         .await
@@ -312,10 +659,15 @@ async fn sharded_deadlock_graphs_and_rw_snapshot_watermark_isolation() {
     assert_eq!(mgr.min_active_snapshot_lsn(), ro_lsn);
     assert_eq!(mgr.min_active_rw_snapshot_lsn(), mgr.engine().visible_lsn());
 
-    let (tok_rw, rw_lsn) = mgr.begin(&t1, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_rw, rw_lsn) = mgr
+        .begin(&t1, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     let newer_lsn = sc1
         .commit_ops(
-            vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(2)]), value: Bytes::from_static(b"v2") }],
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(2)]),
+                value: Bytes::from_static(b"v2"),
+            }],
             Durability::Sync,
         )
         .await
@@ -329,18 +681,47 @@ async fn sharded_deadlock_graphs_and_rw_snapshot_watermark_isolation() {
     // 2. Per-tenant sharded deadlock graphs detect deadlocks independently on tenant 1 & tenant 2 and aggregate diagnostics!
     for tc in [&t1, &t2] {
         let ((ta, _), (tb, _)) = (
-            mgr.begin(tc, IsolationLevel::RepeatableRead, false).unwrap(),
-            mgr.begin(tc, IsolationLevel::RepeatableRead, false).unwrap(),
+            mgr.begin(tc, IsolationLevel::RepeatableRead, false)
+                .unwrap(),
+            mgr.begin(tc, IsolationLevel::RepeatableRead, false)
+                .unwrap(),
         );
         let ka = encode_row_key(tc.tenant_id, 1, &[Datum::Int64(10)]);
         let kb = encode_row_key(tc.tenant_id, 1, &[Datum::Int64(20)]);
         let lm = mgr.lock_manager().clone();
-        lm.lock(ta.tx_id, ka.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
-        lm.lock(tb.tx_id, kb.clone(), LockMode::Exclusive, Duration::from_secs(2)).await.unwrap();
+        lm.lock(
+            ta.tx_id,
+            ka.clone(),
+            LockMode::Exclusive,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        lm.lock(
+            tb.tx_id,
+            kb.clone(),
+            LockMode::Exclusive,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
         let (lm_bg, a_id, kb_bg) = (lm.clone(), ta.tx_id, kb.clone());
-        let h = tokio::spawn(async move { lm_bg.lock(a_id, kb_bg, LockMode::Exclusive, Duration::from_secs(2)).await });
+        let h = tokio::spawn(async move {
+            lm_bg
+                .lock(a_id, kb_bg, LockMode::Exclusive, Duration::from_secs(2))
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(matches!(lm.lock(tb.tx_id, ka.clone(), LockMode::Exclusive, Duration::from_secs(2)).await, Err(DbError::Deadlock)));
+        assert!(matches!(
+            lm.lock(
+                tb.tx_id,
+                ka.clone(),
+                LockMode::Exclusive,
+                Duration::from_secs(2)
+            )
+            .await,
+            Err(DbError::Deadlock)
+        ));
         lm.release_all(tb.tx_id, &[kb]);
         h.await.unwrap().unwrap();
         lm.release_all(ta.tx_id, &[ka]);
@@ -356,7 +737,9 @@ async fn test_elr_empty_write_commit_waits_for_max_observed_read_ts_and_orphan_s
     let tmp = tempfile::tempdir().unwrap();
     let spill_dir = tempfile::tempdir().unwrap();
     let scfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         ..Default::default()
     };
@@ -377,7 +760,16 @@ async fn test_elr_empty_write_commit_waits_for_max_observed_read_ts_and_orphan_s
 
     // 1. ReadCommitted empty-write commit must track & wait on the newer visible_lsn read (not stale tx.read_ts)
     let (tok_rc, rc_start_lsn) = mgr.begin(&t, IsolationLevel::ReadCommitted, false).unwrap();
-    let lsn_after = sc.commit_ops(vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"v_new") }], Durability::Sync).await.unwrap();
+    let lsn_after = sc
+        .commit_ops(
+            vec![WriteOp::Put {
+                key: k1.clone(),
+                value: Bytes::from_static(b"v_new"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     assert!(lsn_after > rc_start_lsn);
     {
         let arc = mgr.get_tx(1, tok_rc.tx_id).await.unwrap();
@@ -386,36 +778,80 @@ async fn test_elr_empty_write_commit_waits_for_max_observed_read_ts_and_orphan_s
         assert_eq!(got, Some(Bytes::from_static(b"v_new")));
         assert_eq!(tx.max_observed_read_ts(), lsn_after);
     }
-    let commit_lsn = mgr.commit(1, tok_rc.tx_id, Durability::Sync, None).await.unwrap();
-    assert_eq!(commit_lsn, lsn_after, "empty-write RC commit must return & ensure durability up to observed LSN");
+    let commit_lsn = mgr
+        .commit(1, tok_rc.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_lsn, lsn_after,
+        "empty-write RC commit must return & ensure durability up to observed LSN"
+    );
 
     // 2. RepeatableRead current-read (0-row DML / lock_and_get_latest) empty-write commit must also wait on newer visible_lsn
-    let (tok_rr, rr_start_lsn) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_rr, rr_start_lsn) = mgr
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     let k2 = encode_row_key(1, 1, &[Datum::Int64(2)]);
-    let lsn_after2 = sc.commit_ops(vec![WriteOp::Put { key: k2.clone(), value: Bytes::from_static(b"v2") }], Durability::Sync).await.unwrap();
+    let lsn_after2 = sc
+        .commit_ops(
+            vec![WriteOp::Put {
+                key: k2.clone(),
+                value: Bytes::from_static(b"v2"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     assert!(lsn_after2 > rr_start_lsn);
     {
         let arc = mgr.get_tx(1, tok_rr.tx_id).await.unwrap();
         let mut tx = arc.lock().await;
-        let got = tx.lock_and_get_latest(mgr.engine(), &sc, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap();
+        let got = tx
+            .lock_and_get_latest(
+                mgr.engine(),
+                &sc,
+                mgr.lock_manager(),
+                k2.clone(),
+                LockMode::Exclusive,
+            )
+            .await
+            .unwrap();
         assert_eq!(got, Some(Bytes::from_static(b"v2")));
         assert_eq!(tx.max_observed_read_ts(), lsn_after2);
     }
-    let commit_lsn_rr = mgr.commit(1, tok_rr.tx_id, Durability::Sync, None).await.unwrap();
-    assert_eq!(commit_lsn_rr, lsn_after2, "empty-write RR current-read commit must cover observed visible_lsn");
+    let commit_lsn_rr = mgr
+        .commit(1, tok_rr.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        commit_lsn_rr, lsn_after2,
+        "empty-write RR current-read commit must cover observed visible_lsn"
+    );
 
     // 3. Startup orphan `.spill` cleanup removes unlocked SIGKILL leftovers while preserving live locked `.spill` files
-    let orphan_path = spill_dir.path().join("simpledb-tx-deadbeef000011112222333344445555-deadbeef.spill");
+    let orphan_path = spill_dir
+        .path()
+        .join("simpledb-tx-deadbeef000011112222333344445555-deadbeef.spill");
     std::fs::write(&orphan_path, b"orphaned-crash-bytes").unwrap();
     assert!(orphan_path.exists());
 
-    let (tok_live, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    let (tok_live, _) = mgr
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
     let live_spill_path = {
         let arc = mgr.get_tx(1, tok_live.tx_id).await.unwrap();
         let mut tx = arc.lock().await;
         for i in 0..8i64 {
             let k = encode_row_key(1, 2, &[Datum::Int64(i)]);
-            tx.put(mgr.engine(), &sc, mgr.lock_manager(), k, Bytes::from(vec![b'X'; 512])).await.unwrap();
+            tx.put(
+                mgr.engine(),
+                &sc,
+                mgr.lock_manager(),
+                k,
+                Bytes::from(vec![b'X'; 512]),
+            )
+            .await
+            .unwrap();
         }
         assert!(tx.write_buffer.is_spilled());
         tx.write_buffer.spill_file_path().unwrap().to_path_buf()
@@ -425,12 +861,24 @@ async fn test_elr_empty_write_commit_waits_for_max_observed_read_ts_and_orphan_s
     // Starting a new TxnManager on the same spill_dir must delete the orphan while sparing the live locked file!
     let _mgr2 = TxnManager::new(
         "cell-1",
-        TxnConfig { spill_dir: Some(spill_dir.path().to_string_lossy().into()), ..TxnConfig::default() },
+        TxnConfig {
+            spill_dir: Some(spill_dir.path().to_string_lossy().into()),
+            ..TxnConfig::default()
+        },
         storage.clone(),
     );
-    assert!(!orphan_path.exists(), "orphan .spill file from crashed process must be removed on startup");
-    assert!(live_spill_path.exists(), "active locked .spill file must NOT be deleted by startup sweep");
+    assert!(
+        !orphan_path.exists(),
+        "orphan .spill file from crashed process must be removed on startup"
+    );
+    assert!(
+        live_spill_path.exists(),
+        "active locked .spill file must NOT be deleted by startup sweep"
+    );
 
     mgr.rollback(1, tok_live.tx_id).await.unwrap();
-    assert!(!live_spill_path.exists(), "live .spill file must be unlinked on rollback");
+    assert!(
+        !live_spill_path.exists(),
+        "live .spill file must be unlinked on rollback"
+    );
 }

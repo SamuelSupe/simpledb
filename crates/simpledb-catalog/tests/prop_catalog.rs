@@ -10,7 +10,9 @@ use simpledb_catalog::{
 };
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::jsonb::Jsonb;
-use simpledb_common::{DataType, Datum, Durability, IsolationLevel, Privilege, RbacGrant, RbacRole, TenantContext};
+use simpledb_common::{
+    DataType, Datum, Durability, IsolationLevel, Privilege, RbacGrant, RbacRole, TenantContext,
+};
 use simpledb_storage::{PrimaryStorage, StorageEngine};
 use simpledb_txn::TxnManager;
 

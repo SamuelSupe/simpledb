@@ -1,69 +1,192 @@
+use crate::executor::{ExecCtx, ExecutionOutput};
+use crate::expr::{RowScope, sql_like_match};
 use simpledb_catalog::{IndexKind, IndexState, TableSchema, TableStats};
 use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult, Lsn, Row};
 use simpledb_txn::Transaction;
 use sqlparser::ast::ShowStatementFilter;
-use crate::executor::{ExecCtx, ExecutionOutput};
-use crate::expr::{RowScope, sql_like_match};
 
-#[inline] fn dstr(v: impl Into<String>) -> Datum { Datum::String(v.into()) }
-#[inline] fn vc(n: &'static str, len: u32) -> (&'static str, DataType) { (n, DataType::Varchar(Some(len))) }
-
-pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput {
-    ExecutionOutput {
-        columns: cols.into_iter().map(|(n, t)| ColumnMeta { name: n.into(), data_type: t.into() }).collect(),
-        rows, rows_affected: 0, last_insert_id: None, lsn, new_database: None, executed_ddl: false,
+trait IntoD {
+    fn d(self) -> Datum;
+}
+impl IntoD for Datum {
+    fn d(self) -> Datum {
+        self
+    }
+}
+impl IntoD for &str {
+    fn d(self) -> Datum {
+        Datum::String(self.into())
+    }
+}
+impl IntoD for String {
+    fn d(self) -> Datum {
+        Datum::String(self)
+    }
+}
+impl IntoD for &String {
+    fn d(self) -> Datum {
+        Datum::String(self.clone())
+    }
+}
+impl IntoD for i64 {
+    fn d(self) -> Datum {
+        Datum::Int64(self)
+    }
+}
+impl<T: IntoD> IntoD for Option<T> {
+    fn d(self) -> Datum {
+        self.map_or(Datum::Null, IntoD::d)
     }
 }
 
-pub fn match_show_like(val: &str, pat: Option<&str>) -> bool { pat.is_none_or(|p| sql_like_match(val, p, true)) }
-
-pub fn col_key_and_extra(t: &TableSchema, c: &simpledb_catalog::ColumnDef) -> (&'static str, String) {
-    let key = if !t.has_implicit_rowid && t.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&c.name)) { "PRI" }
-        else if t.indexes.iter().any(|i| i.state == IndexState::Ready && i.is_unique && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&c.name)) { "UNI" }
-        else if t.indexes.iter().any(|i| i.state == IndexState::Ready && i.columns.first().is_some_and(|fc| fc.eq_ignore_ascii_case(&c.name))) { "MUL" }
-        else { "" };
-    let extra = if c.auto_increment { "auto_increment" } else if let Some(g) = &c.generated { if g.stored { "STORED GENERATED" } else { "VIRTUAL GENERATED" } } else { "" };
-    (key, c.on_update_precision.map_or_else(|| extra.to_owned(), |p| format!("on update CURRENT_TIMESTAMP({p})")))
+macro_rules! drow {
+    ($($e:expr),* $(,)?) => { vec![$(IntoD::d($e)),*] };
 }
 
-async fn load_live_stats(ctx: &ExecCtx<'_>, db_id: u32, tbl_id: u32) -> Option<std::sync::Arc<TableStats>> {
-    if ctx.is_as_of { None } else { ctx.catalog.get_table_stats(ctx.tenant.tenant_id, db_id, tbl_id).await.ok().flatten() }
+const V4: DataType = DataType::Varchar(Some(4));
+const V8: DataType = DataType::Varchar(Some(8));
+const V16: DataType = DataType::Varchar(Some(16));
+const V32: DataType = DataType::Varchar(Some(32));
+const V64: DataType = DataType::Varchar(Some(64));
+const V128: DataType = DataType::Varchar(Some(128));
+const V255: DataType = DataType::Varchar(Some(255));
+const INT: DataType = DataType::Int;
+const BIG: DataType = DataType::BigInt;
+const TXT: DataType = DataType::Text;
+
+pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput {
+    let columns = cols
+        .into_iter()
+        .map(|(n, t)| ColumnMeta {
+            name: n.into(),
+            data_type: t.into(),
+        })
+        .collect();
+    ExecutionOutput {
+        columns,
+        rows,
+        lsn,
+        ..ExecutionOutput::empty_ok(lsn)
+    }
 }
 
-async fn load_visible_tables(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, vis_dbs: &[String]) -> DbResult<Vec<(String, TableSchema)>> {
+pub fn match_show_like(val: &str, pat: Option<&str>) -> bool {
+    pat.is_none_or(|p| sql_like_match(val, p, true))
+}
+
+pub fn extract_show_like_pattern(filter: &Option<ShowStatementFilter>) -> Option<String> {
+    match filter {
+        Some(ShowStatementFilter::Like(s) | ShowStatementFilter::ILike(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+pub fn col_key_and_extra(
+    t: &TableSchema,
+    c: &simpledb_catalog::ColumnDef,
+) -> (&'static str, String) {
+    let eq = |n: &str| n.eq_ignore_ascii_case(&c.name);
+    let key = if !t.has_implicit_rowid && t.primary_key.iter().any(|p| eq(p)) {
+        "PRI"
+    } else if t.indexes.iter().any(|i| {
+        i.state == IndexState::Ready && i.is_unique && i.columns.len() == 1 && eq(&i.columns[0])
+    }) {
+        "UNI"
+    } else if t
+        .indexes
+        .iter()
+        .any(|i| i.state == IndexState::Ready && i.columns.first().is_some_and(|fc| eq(fc)))
+    {
+        "MUL"
+    } else {
+        ""
+    };
+    let extra = if c.auto_increment {
+        "auto_increment"
+    } else if let Some(g) = &c.generated {
+        if g.stored {
+            "STORED GENERATED"
+        } else {
+            "VIRTUAL GENERATED"
+        }
+    } else {
+        ""
+    };
+    let extra = c.on_update_precision.map_or_else(
+        || extra.to_owned(),
+        |p| format!("on update CURRENT_TIMESTAMP({p})"),
+    );
+    (key, extra)
+}
+
+async fn live_stats(ctx: &ExecCtx<'_>, t: &TableSchema) -> Option<std::sync::Arc<TableStats>> {
+    if ctx.is_as_of {
+        return None;
+    }
+    ctx.catalog
+        .get_table_stats(ctx.tenant.tenant_id, t.db_id, t.table_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn vis_tables(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    dbs: &[String],
+) -> DbResult<Vec<(String, TableSchema)>> {
     let (tid, as_of, mut out) = (ctx.tenant.tenant_id, ctx.catalog_lsn(tx), Vec::new());
-    for db in vis_dbs {
+    for db in dbs {
         for t in ctx.catalog.list_tables_at(tid, db, tx, as_of).await? {
-            if ctx.tenant.can_see_table(db, &t.name) { out.push((db.clone(), t)); }
+            if ctx.tenant.can_see_table(db, &t.name) {
+                out.push((db.clone(), t));
+            }
         }
     }
     Ok(out)
 }
 
-fn push_table_index_rows(t: &TableSchema, stats: Option<&TableStats>, mut emit: impl FnMut(i64, &str, i64, Option<&str>, i64, &str, Option<&str>)) {
-    let card_of = |c: &str| stats.and_then(|s| s.columns.get(&c.to_ascii_lowercase())).map_or(0i64, |cs| cs.ndv as i64);
+fn emit_index_rows(
+    t: &TableSchema,
+    stats: Option<&TableStats>,
+    mut emit: impl FnMut(i64, &str, i64, Option<&str>, i64, &str, Option<&str>),
+) {
+    let card = |c: &str| {
+        stats
+            .and_then(|s| s.columns.get(&c.to_ascii_lowercase()))
+            .map_or(0, |cs| cs.ndv as i64)
+    };
     if !t.has_implicit_rowid {
-        for (seq, pkc) in t.primary_key.iter().enumerate() { emit(0, "PRIMARY", (seq + 1) as i64, Some(pkc), card_of(pkc), "BTREE", None); }
+        for (i, c) in t.primary_key.iter().enumerate() {
+            emit(
+                0,
+                "PRIMARY",
+                (i + 1) as i64,
+                Some(c),
+                card(c),
+                "BTREE",
+                None,
+            );
+        }
     }
     for idx in t.indexes.iter().filter(|i| i.state == IndexState::Ready) {
-        let (itype, expr_s) = match &idx.kind {
+        let (it, ex) = match &idx.kind {
             IndexKind::BTree => ("BTREE", None),
             IndexKind::Functional { expr_sql } => ("BTREE", Some(expr_sql.as_str())),
             IndexKind::MultiValued { expr_sql, .. } => ("MULTIVALUED", Some(expr_sql.as_str())),
             IndexKind::Inverted(_) => ("INVERTED", None),
         };
-        let non_u = i64::from(!idx.is_unique);
-        if idx.columns.is_empty() { emit(non_u, &idx.name, 1, None, 0, itype, expr_s); }
-        else { for (seq, col) in idx.columns.iter().enumerate() { emit(non_u, &idx.name, (seq + 1) as i64, Some(col), card_of(col), itype, expr_s); } }
+        let nu = i64::from(!idx.is_unique);
+        if idx.columns.is_empty() {
+            emit(nu, &idx.name, 1, None, 0, it, ex);
+        } else {
+            for (i, c) in idx.columns.iter().enumerate() {
+                emit(nu, &idx.name, (i + 1) as i64, Some(c), card(c), it, ex);
+            }
+        }
     }
 }
 
-pub fn extract_show_like_pattern(filter: &Option<ShowStatementFilter>) -> Option<String> {
-    match filter { Some(ShowStatementFilter::Like(s)) | Some(ShowStatementFilter::ILike(s)) => Some(s.clone()), _ => None }
-}
-
-/// Load a virtual `information_schema.<table_name>` relation respecting tenant isolation,
-/// `as_of_lsn` snapshots, active transaction writes, `TableStats`, and RBAC visibility.
 pub async fn load_information_schema_table(
     ctx: &ExecCtx<'_>,
     tx: Option<&Transaction>,
@@ -71,182 +194,527 @@ pub async fn load_information_schema_table(
     alias: Option<&str>,
 ) -> DbResult<(Vec<Row>, RowScope, Vec<DataType>)> {
     let (tid, as_of) = (ctx.tenant.tenant_id, ctx.catalog_lsn(tx));
-    let vis_dbs: Vec<String> = ctx.catalog.list_databases_at(tid, tx, as_of).await?.into_iter()
-        .filter(|d| ctx.tenant.can_see_database(&d.name)).map(|d| d.name).collect();
-
-    let (col_defs, rows): (Vec<(&str, DataType)>, Vec<Row>) = match table_name.to_ascii_lowercase().as_str() {
-        "schemata" => (
-            vec![vc("CATALOG_NAME", 64), vc("SCHEMA_NAME", 64), vc("DEFAULT_CHARACTER_SET_NAME", 32), vc("DEFAULT_COLLATION_NAME", 64)],
-            vis_dbs.iter().map(|d| vec![dstr("def"), dstr(d), dstr("utf8mb4"), dstr("utf8mb4_general_ci")]).collect(),
-        ),
-        "tables" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
-                let row_est = load_live_stats(ctx, t.db_id, t.table_id).await.map_or(0i64, |s| s.row_count as i64);
-                rows.push(vec![dstr("def"), dstr(&d), dstr(t.name), dstr("BASE TABLE"), dstr("SimpleDB-LSM"), Datum::Int64(row_est), Datum::Int64(row_est.saturating_mul(128)), dstr(t.default_collation.sql_name())]);
+    let dbs: Vec<String> = ctx
+        .catalog
+        .list_databases_at(tid, tx, as_of)
+        .await?
+        .into_iter()
+        .filter(|d| ctx.tenant.can_see_database(&d.name))
+        .map(|d| d.name)
+        .collect();
+    let mut rows = Vec::new();
+    let cols: &[(&str, DataType)] = match table_name.to_ascii_lowercase().as_str() {
+        "schemata" => {
+            for d in &dbs {
+                rows.push(drow!["def", d, "utf8mb4", "utf8mb4_general_ci"]);
             }
-            for d in &vis_dbs {
+            &[
+                ("CATALOG_NAME", V64),
+                ("SCHEMA_NAME", V64),
+                ("DEFAULT_CHARACTER_SET_NAME", V32),
+                ("DEFAULT_COLLATION_NAME", V64),
+            ]
+        }
+        "tables" => {
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                let n = live_stats(ctx, &t).await.map_or(0, |s| s.row_count as i64);
+                let coll = t.default_collation.sql_name();
+                rows.push(drow![
+                    "def",
+                    &d,
+                    t.name,
+                    "BASE TABLE",
+                    "SimpleDB-LSM",
+                    n,
+                    n.saturating_mul(128),
+                    coll
+                ]);
+            }
+            for d in &dbs {
                 for v in ctx.catalog.list_views_at(tid, d, tx, as_of).await? {
                     if ctx.tenant.can_see_table(d, &v.name) {
-                        rows.push(vec![dstr("def"), dstr(d), dstr(v.name), dstr("VIEW"), Datum::Null, Datum::Int64(0), Datum::Int64(0), Datum::Null]);
+                        rows.push(drow![
+                            "def",
+                            d,
+                            v.name,
+                            "VIEW",
+                            Datum::Null,
+                            0i64,
+                            0i64,
+                            Datum::Null
+                        ]);
                     }
                 }
             }
-            (vec![vc("TABLE_CATALOG", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), vc("TABLE_TYPE", 32), vc("ENGINE", 32), ("TABLE_ROWS", DataType::BigInt), ("DATA_LENGTH", DataType::BigInt), vc("TABLE_COLLATION", 64)], rows)
+            &[
+                ("TABLE_CATALOG", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("TABLE_TYPE", V32),
+                ("ENGINE", V32),
+                ("TABLE_ROWS", BIG),
+                ("DATA_LENGTH", BIG),
+                ("TABLE_COLLATION", V64),
+            ]
         }
         "columns" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
-                for (ord, (_, c)) in t.visible_columns().into_iter().enumerate() {
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let (key, extra) = col_key_and_extra(&t, c);
-                    let dt_full = c.data_type.to_string();
-                    let dt_base = dt_full.split(['(', ' ']).next().unwrap_or(&dt_full).to_ascii_lowercase();
-                    rows.push(vec![
-                        dstr("def"), dstr(&d), dstr(&t.name), dstr(&c.name), Datum::Int64((ord + 1) as i64),
-                        c.default_expr_sql.clone().map(Datum::String).unwrap_or(Datum::Null), dstr(if c.nullable { "YES" } else { "NO" }),
-                        dstr(dt_base), dstr(dt_full), dstr(key), dstr(extra), dstr(c.collation.sql_name()),
-                        dstr(c.generated.as_ref().map_or_else(String::new, |g| g.expr_sql.clone())),
+                    let dt = c.data_type.to_string();
+                    let base = dt
+                        .split(['(', ' '])
+                        .next()
+                        .unwrap_or(&dt)
+                        .to_ascii_lowercase();
+                    let gexpr = c.generated.as_ref().map_or("", |g| g.expr_sql.as_str());
+                    let nul = if c.nullable { "YES" } else { "NO" };
+                    rows.push(drow![
+                        "def",
+                        &d,
+                        &t.name,
+                        &c.name,
+                        (i + 1) as i64,
+                        c.default_expr_sql.as_deref(),
+                        nul,
+                        base,
+                        dt,
+                        key,
+                        extra,
+                        c.collation.sql_name(),
+                        gexpr
                     ]);
                 }
             }
-            (vec![vc("TABLE_CATALOG", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), vc("COLUMN_NAME", 64), ("ORDINAL_POSITION", DataType::Int), ("COLUMN_DEFAULT", DataType::Text), vc("IS_NULLABLE", 8), vc("DATA_TYPE", 64), vc("COLUMN_TYPE", 128), vc("COLUMN_KEY", 8), vc("EXTRA", 64), vc("COLLATION_NAME", 64), ("GENERATION_EXPRESSION", DataType::Text)], rows)
+            &[
+                ("TABLE_CATALOG", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("COLUMN_NAME", V64),
+                ("ORDINAL_POSITION", INT),
+                ("COLUMN_DEFAULT", TXT),
+                ("IS_NULLABLE", V8),
+                ("DATA_TYPE", V64),
+                ("COLUMN_TYPE", V128),
+                ("COLUMN_KEY", V8),
+                ("EXTRA", V64),
+                ("COLLATION_NAME", V64),
+                ("GENERATION_EXPRESSION", TXT),
+            ]
         }
         "statistics" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
-                let stats = load_live_stats(ctx, t.db_id, t.table_id).await;
-                push_table_index_rows(&t, stats.as_deref(), |non_u, iname, seq, col, card, itype, expr_s| {
-                    rows.push(vec![dstr("def"), dstr(&d), dstr(&t.name), Datum::Int64(non_u), dstr(&d), dstr(iname), Datum::Int64(seq), col.map(dstr).unwrap_or(Datum::Null), dstr("A"), Datum::Int64(card), dstr(itype), expr_s.map(dstr).unwrap_or(Datum::Null)]);
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                let st = live_stats(ctx, &t).await;
+                emit_index_rows(&t, st.as_deref(), |nu, n, seq, c, card, it, ex| {
+                    rows.push(drow![
+                        "def", &d, &t.name, nu, &d, n, seq, c, "A", card, it, ex
+                    ]);
                 });
             }
-            (vec![vc("TABLE_CATALOG", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), ("NON_UNIQUE", DataType::Int), vc("INDEX_SCHEMA", 64), vc("INDEX_NAME", 64), ("SEQ_IN_INDEX", DataType::Int), vc("COLUMN_NAME", 64), vc("COLLATION", 4), ("CARDINALITY", DataType::BigInt), vc("INDEX_TYPE", 32), ("EXPRESSION", DataType::Text)], rows)
+            &[
+                ("TABLE_CATALOG", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("NON_UNIQUE", INT),
+                ("INDEX_SCHEMA", V64),
+                ("INDEX_NAME", V64),
+                ("SEQ_IN_INDEX", INT),
+                ("COLUMN_NAME", V64),
+                ("COLLATION", V4),
+                ("CARDINALITY", BIG),
+                ("INDEX_TYPE", V32),
+                ("EXPRESSION", TXT),
+            ]
         }
         "table_constraints" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
-                if !t.has_implicit_rowid && !t.primary_key.is_empty() { rows.push(vec![dstr("def"), dstr(&d), dstr("PRIMARY"), dstr(&d), dstr(&t.name), dstr("PRIMARY KEY")]); }
-                for idx in t.indexes.iter().filter(|i| i.is_unique && i.state == IndexState::Ready) { rows.push(vec![dstr("def"), dstr(&d), dstr(&idx.name), dstr(&d), dstr(&t.name), dstr("UNIQUE")]); }
-                for fk in &t.foreign_keys { if ctx.tenant.can_see_table(&d, &fk.ref_table) { rows.push(vec![dstr("def"), dstr(&d), dstr(&fk.name), dstr(&d), dstr(&t.name), dstr("FOREIGN KEY")]); } }
-                for ck in &t.check_constraints { rows.push(vec![dstr("def"), dstr(&d), dstr(&ck.name), dstr(&d), dstr(&t.name), dstr("CHECK")]); }
-            }
-            (vec![vc("CONSTRAINT_CATALOG", 64), vc("CONSTRAINT_SCHEMA", 64), vc("CONSTRAINT_NAME", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), vc("CONSTRAINT_TYPE", 32)], rows)
-        }
-        "key_column_usage" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
-                if !t.has_implicit_rowid {
-                    for (i, c) in t.primary_key.iter().enumerate() { rows.push(vec![dstr("def"), dstr(&d), dstr("PRIMARY"), dstr("def"), dstr(&d), dstr(&t.name), dstr(c), Datum::Int64((i + 1) as i64), Datum::Null, Datum::Null, Datum::Null]); }
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                if !t.has_implicit_rowid && !t.primary_key.is_empty() {
+                    rows.push(drow!["def", &d, "PRIMARY", &d, &t.name, "PRIMARY KEY"]);
                 }
-                for fk in &t.foreign_keys {
-                    if !ctx.tenant.can_see_table(&d, &fk.ref_table) { continue; }
-                    for (i, c) in fk.columns.iter().enumerate() {
-                        rows.push(vec![dstr("def"), dstr(&d), dstr(&fk.name), dstr("def"), dstr(&d), dstr(&t.name), dstr(c), Datum::Int64((i + 1) as i64), dstr(&d), dstr(&fk.ref_table), fk.ref_columns.get(i).cloned().map(Datum::String).unwrap_or(Datum::Null)]);
-                    }
+                for i in t
+                    .indexes
+                    .iter()
+                    .filter(|i| i.is_unique && i.state == IndexState::Ready)
+                {
+                    rows.push(drow!["def", &d, &i.name, &d, &t.name, "UNIQUE"]);
                 }
-            }
-            (vec![vc("CONSTRAINT_CATALOG", 64), vc("CONSTRAINT_SCHEMA", 64), vc("CONSTRAINT_NAME", 64), vc("TABLE_CATALOG", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), vc("COLUMN_NAME", 64), ("ORDINAL_POSITION", DataType::Int), vc("REFERENCED_TABLE_SCHEMA", 64), vc("REFERENCED_TABLE_NAME", 64), vc("REFERENCED_COLUMN_NAME", 64)], rows)
-        }
-        "referential_constraints" => {
-            let mut rows = Vec::new();
-            for (d, t) in load_visible_tables(ctx, tx, &vis_dbs).await? {
                 for fk in &t.foreign_keys {
                     if ctx.tenant.can_see_table(&d, &fk.ref_table) {
-                        rows.push(vec![dstr("def"), dstr(&d), dstr(&fk.name), dstr("PRIMARY"), dstr(fk.on_update.sql_name()), dstr(fk.on_delete.sql_name()), dstr(&t.name), dstr(&fk.ref_table)]);
+                        rows.push(drow!["def", &d, &fk.name, &d, &t.name, "FOREIGN KEY"]);
+                    }
+                }
+                for ck in &t.check_constraints {
+                    rows.push(drow!["def", &d, &ck.name, &d, &t.name, "CHECK"]);
+                }
+            }
+            &[
+                ("CONSTRAINT_CATALOG", V64),
+                ("CONSTRAINT_SCHEMA", V64),
+                ("CONSTRAINT_NAME", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("CONSTRAINT_TYPE", V32),
+            ]
+        }
+        "key_column_usage" => {
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                let mut push_key = |kname: &str, kcols: &[String]| {
+                    for (i, c) in kcols.iter().enumerate() {
+                        rows.push(drow![
+                            "def",
+                            &d,
+                            kname,
+                            "def",
+                            &d,
+                            &t.name,
+                            c,
+                            (i + 1) as i64,
+                            Datum::Null,
+                            Datum::Null,
+                            Datum::Null
+                        ]);
+                    }
+                };
+                if !t.has_implicit_rowid {
+                    push_key("PRIMARY", &t.primary_key);
+                }
+                for idx in t.indexes.iter().filter(|i| {
+                    i.is_unique && i.state == IndexState::Ready && !i.columns.is_empty()
+                }) {
+                    push_key(&idx.name, &idx.columns);
+                }
+                for fk in &t.foreign_keys {
+                    if ctx.tenant.can_see_table(&d, &fk.ref_table) {
+                        for (i, c) in fk.columns.iter().enumerate() {
+                            let rc = fk.ref_columns.get(i).map(String::as_str);
+                            rows.push(drow![
+                                "def",
+                                &d,
+                                &fk.name,
+                                "def",
+                                &d,
+                                &t.name,
+                                c,
+                                (i + 1) as i64,
+                                &d,
+                                &fk.ref_table,
+                                rc
+                            ]);
+                        }
                     }
                 }
             }
-            (vec![vc("CONSTRAINT_CATALOG", 64), vc("CONSTRAINT_SCHEMA", 64), vc("CONSTRAINT_NAME", 64), vc("UNIQUE_CONSTRAINT_NAME", 64), vc("UPDATE_RULE", 32), vc("DELETE_RULE", 32), vc("TABLE_NAME", 64), vc("REFERENCED_TABLE_NAME", 64)], rows)
+            &[
+                ("CONSTRAINT_CATALOG", V64),
+                ("CONSTRAINT_SCHEMA", V64),
+                ("CONSTRAINT_NAME", V64),
+                ("TABLE_CATALOG", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("COLUMN_NAME", V64),
+                ("ORDINAL_POSITION", INT),
+                ("REFERENCED_TABLE_SCHEMA", V64),
+                ("REFERENCED_TABLE_NAME", V64),
+                ("REFERENCED_COLUMN_NAME", V64),
+            ]
+        }
+        "referential_constraints" => {
+            for (d, t) in vis_tables(ctx, tx, &dbs).await? {
+                for fk in &t.foreign_keys {
+                    if ctx.tenant.can_see_table(&d, &fk.ref_table) {
+                        rows.push(drow![
+                            "def",
+                            &d,
+                            &fk.name,
+                            "PRIMARY",
+                            fk.on_update.sql_name(),
+                            fk.on_delete.sql_name(),
+                            &t.name,
+                            &fk.ref_table
+                        ]);
+                    }
+                }
+            }
+            &[
+                ("CONSTRAINT_CATALOG", V64),
+                ("CONSTRAINT_SCHEMA", V64),
+                ("CONSTRAINT_NAME", V64),
+                ("UNIQUE_CONSTRAINT_NAME", V64),
+                ("UPDATE_RULE", V32),
+                ("DELETE_RULE", V32),
+                ("TABLE_NAME", V64),
+                ("REFERENCED_TABLE_NAME", V64),
+            ]
         }
         "views" => {
-            let mut rows = Vec::new();
-            for d in &vis_dbs {
+            for d in &dbs {
                 for v in ctx.catalog.list_views_at(tid, d, tx, as_of).await? {
-                    if ctx.tenant.can_see_table(d, &v.name) { rows.push(vec![dstr("def"), dstr(d), dstr(v.name), dstr(v.query_sql), dstr("NO")]); }
-                }
-            }
-            (vec![vc("TABLE_CATALOG", 64), vc("TABLE_SCHEMA", 64), vc("TABLE_NAME", 64), ("VIEW_DEFINITION", DataType::Text), vc("IS_UPDATABLE", 8)], rows)
-        }
-        "triggers" => {
-            let mut rows = Vec::new();
-            for d in &vis_dbs {
-                for tr in ctx.catalog.list_triggers_at(tid, d, tx, as_of).await? {
-                    if ctx.tenant.can_see_table(d, &tr.table_name) {
-                        rows.push(vec![dstr("def"), dstr(d), dstr(tr.name), dstr(format!("{:?}", tr.event).to_ascii_uppercase()), dstr(d), dstr(tr.table_name), dstr(tr.body_sql), dstr(format!("{:?}", tr.timing).to_ascii_uppercase())]);
+                    if ctx.tenant.can_see_table(d, &v.name) {
+                        rows.push(drow!["def", d, v.name, v.query_sql, "NO"]);
                     }
                 }
             }
-            (vec![vc("TRIGGER_CATALOG", 64), vc("TRIGGER_SCHEMA", 64), vc("TRIGGER_NAME", 64), vc("EVENT_MANIPULATION", 16), vc("EVENT_OBJECT_SCHEMA", 64), vc("EVENT_OBJECT_TABLE", 64), ("ACTION_STATEMENT", DataType::Text), vc("ACTION_TIMING", 16)], rows)
+            &[
+                ("TABLE_CATALOG", V64),
+                ("TABLE_SCHEMA", V64),
+                ("TABLE_NAME", V64),
+                ("VIEW_DEFINITION", TXT),
+                ("IS_UPDATABLE", V8),
+            ]
         }
-        "engines" => (
-            vec![vc("ENGINE", 32), vc("SUPPORT", 16), vc("COMMENT", 255), vc("TRANSACTIONS", 8), vc("XA", 8), vc("SAVEPOINTS", 8)],
-            vec![vec![dstr("SimpleDB-LSM"), dstr("DEFAULT"), dstr("Cloud-Native S3/Multi-Cloud Multi-Level LSM MVCC Engine"), dstr("YES"), dstr("NO"), dstr("YES")]],
-        ),
-        other => return Err(DbError::TableNotFound(format!("information_schema.{other}"))),
+        "triggers" => {
+            for d in &dbs {
+                for tr in ctx.catalog.list_triggers_at(tid, d, tx, as_of).await? {
+                    if ctx.tenant.can_see_table(d, &tr.table_name) {
+                        let ev = format!("{:?}", tr.event).to_ascii_uppercase();
+                        let tm = format!("{:?}", tr.timing).to_ascii_uppercase();
+                        rows.push(drow![
+                            "def",
+                            d,
+                            tr.name,
+                            ev,
+                            d,
+                            tr.table_name,
+                            tr.body_sql,
+                            tm
+                        ]);
+                    }
+                }
+            }
+            &[
+                ("TRIGGER_CATALOG", V64),
+                ("TRIGGER_SCHEMA", V64),
+                ("TRIGGER_NAME", V64),
+                ("EVENT_MANIPULATION", V16),
+                ("EVENT_OBJECT_SCHEMA", V64),
+                ("EVENT_OBJECT_TABLE", V64),
+                ("ACTION_STATEMENT", TXT),
+                ("ACTION_TIMING", V16),
+            ]
+        }
+        "engines" => {
+            rows.push(drow![
+                "SimpleDB-LSM",
+                "DEFAULT",
+                "Cloud-Native S3/Multi-Cloud Multi-Level LSM MVCC Engine",
+                "YES",
+                "NO",
+                "YES"
+            ]);
+            &[
+                ("ENGINE", V32),
+                ("SUPPORT", V16),
+                ("COMMENT", V255),
+                ("TRANSACTIONS", V8),
+                ("XA", V8),
+                ("SAVEPOINTS", V8),
+            ]
+        }
+        o => return Err(DbError::TableNotFound(format!("information_schema.{o}"))),
     };
-
-    let pairs: Vec<(String, Collation)> = col_defs.iter().map(|(n, _)| ((*n).to_string(), Collation::Utf8mb4GeneralCi)).collect();
-    let types: Vec<DataType> = col_defs.into_iter().map(|(_, dt)| dt).collect();
-    Ok((rows, RowScope::from_names_with_collations(Some(alias.unwrap_or(table_name).to_string()), &pairs), types))
+    let pairs: Vec<_> = cols
+        .iter()
+        .map(|(n, _)| ((*n).into(), Collation::Utf8mb4GeneralCi))
+        .collect();
+    let types = cols.iter().map(|(_, dt)| dt.clone()).collect();
+    let scope =
+        RowScope::from_names_with_collations(Some(alias.unwrap_or(table_name).into()), &pairs);
+    Ok((rows, scope, types))
 }
 
-pub async fn execute_show_indexes(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, table: &str, db_opt: Option<&str>, lsn: Lsn) -> DbResult<ExecutionOutput> {
+pub async fn execute_show_indexes(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    table: &str,
+    db_opt: Option<&str>,
+    lsn: Lsn,
+) -> DbResult<ExecutionOutput> {
     let db = db_opt.unwrap_or(ctx.database);
-    ctx.tenant.check_privilege(db, Some(table), simpledb_common::Privilege::Select)?;
-    let s = ctx.catalog.get_table_at(ctx.tenant.tenant_id, db, table, tx, ctx.catalog_lsn(tx)).await?.ok_or_else(|| DbError::TableNotFound(table.into()))?;
-    let stats = load_live_stats(ctx, s.db_id, s.table_id).await;
+    ctx.tenant
+        .check_privilege(db, Some(table), simpledb_common::Privilege::Select)?;
+    let s = ctx
+        .catalog
+        .get_table_at(ctx.tenant.tenant_id, db, table, tx, ctx.catalog_lsn(tx))
+        .await?
+        .ok_or_else(|| DbError::TableNotFound(table.into()))?;
+    let st = live_stats(ctx, &s).await;
     let mut rows = Vec::new();
-    push_table_index_rows(&s, stats.as_deref(), |non_u, iname, seq, col, card, itype, expr_s| {
-        rows.push(vec![dstr(&s.name), Datum::Int64(non_u), dstr(iname), Datum::Int64(seq), col.map(dstr).unwrap_or(Datum::Null), dstr("A"), Datum::Int64(card), dstr(itype), expr_s.map(dstr).unwrap_or(Datum::Null)]);
+    emit_index_rows(&s, st.as_deref(), |nu, n, seq, c, card, it, ex| {
+        rows.push(drow![&s.name, nu, n, seq, c, "A", card, it, ex]);
     });
-    Ok(simple_out(vec![("Table","VARCHAR"),("Non_unique","INT"),("Key_name","VARCHAR"),("Seq_in_index","INT"),("Column_name","VARCHAR"),("Collation","VARCHAR"),("Cardinality","BIGINT"),("Index_type","VARCHAR"),("Expression","TEXT")], rows, lsn))
+    Ok(simple_out(
+        vec![
+            ("Table", "VARCHAR"),
+            ("Non_unique", "INT"),
+            ("Key_name", "VARCHAR"),
+            ("Seq_in_index", "INT"),
+            ("Column_name", "VARCHAR"),
+            ("Collation", "VARCHAR"),
+            ("Cardinality", "BIGINT"),
+            ("Index_type", "VARCHAR"),
+            ("Expression", "TEXT"),
+        ],
+        rows,
+        lsn,
+    ))
 }
 
-pub async fn execute_show_table_status(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, db_opt: Option<&str>, like: Option<&str>, lsn: Lsn) -> DbResult<ExecutionOutput> {
+fn check_db_vis(ctx: &ExecCtx<'_>, db_opt: Option<&str>) -> DbResult<String> {
     let db = db_opt.unwrap_or(ctx.database);
-    if !ctx.tenant.can_see_database(db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
-    let mut rows = Vec::new();
-    for t in ctx.catalog.list_tables_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_lsn(tx)).await? {
-        if !ctx.tenant.can_see_table(db, &t.name) || !match_show_like(&t.name, like) { continue; }
-        let rc = load_live_stats(ctx, t.db_id, t.table_id).await.map_or(0i64, |s| s.row_count as i64);
-        rows.push(vec![dstr(t.name), dstr("SimpleDB-LSM"), Datum::Int64(rc), Datum::Int64(rc.saturating_mul(128)), dstr(t.default_collation.sql_name())]);
+    if !ctx.tenant.can_see_database(db) {
+        return Err(DbError::Forbidden(format!(
+            "access denied to database '{db}'"
+        )));
     }
-    Ok(simple_out(vec![("Name","VARCHAR"),("Engine","VARCHAR"),("Rows","BIGINT"),("Data_length","BIGINT"),("Collation","VARCHAR")], rows, lsn))
+    Ok(db.into())
 }
 
-pub async fn execute_show_triggers(ctx: &ExecCtx<'_>, tx: Option<&Transaction>, db_opt: Option<&str>, like: Option<&str>, lsn: Lsn) -> DbResult<ExecutionOutput> {
-    let db = db_opt.unwrap_or(ctx.database);
-    if !ctx.tenant.can_see_database(db) { return Err(DbError::Forbidden(format!("access denied to database '{db}'"))); }
+pub async fn execute_show_table_status(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    db_opt: Option<&str>,
+    like: Option<&str>,
+    lsn: Lsn,
+) -> DbResult<ExecutionOutput> {
+    let db = check_db_vis(ctx, db_opt)?;
     let mut rows = Vec::new();
-    for tr in ctx.catalog.list_triggers_at(ctx.tenant.tenant_id, db, tx, ctx.catalog_lsn(tx)).await? {
-        if !ctx.tenant.can_see_table(db, &tr.table_name) || !match_show_like(&tr.table_name, like) { continue; }
-        rows.push(vec![dstr(tr.name), dstr(format!("{:?}", tr.event).to_ascii_uppercase()), dstr(tr.table_name), dstr(tr.body_sql), dstr(format!("{:?}", tr.timing).to_ascii_uppercase())]);
+    for t in ctx
+        .catalog
+        .list_tables_at(ctx.tenant.tenant_id, &db, tx, ctx.catalog_lsn(tx))
+        .await?
+    {
+        if ctx.tenant.can_see_table(&db, &t.name) && match_show_like(&t.name, like) {
+            let n = live_stats(ctx, &t).await.map_or(0, |s| s.row_count as i64);
+            let coll = t.default_collation.sql_name();
+            rows.push(drow![
+                t.name,
+                "SimpleDB-LSM",
+                n,
+                n.saturating_mul(128),
+                coll
+            ]);
+        }
     }
-    Ok(simple_out(vec![("Trigger","VARCHAR"),("Event","VARCHAR"),("Table","VARCHAR"),("Statement","TEXT"),("Timing","VARCHAR")], rows, lsn))
+    Ok(simple_out(
+        vec![
+            ("Name", "VARCHAR"),
+            ("Engine", "VARCHAR"),
+            ("Rows", "BIGINT"),
+            ("Data_length", "BIGINT"),
+            ("Collation", "VARCHAR"),
+        ],
+        rows,
+        lsn,
+    ))
 }
 
-fn kv_show_out(pairs: impl IntoIterator<Item = (&'static str, String)>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
-    let rows = pairs.into_iter().filter(|(k, _)| match_show_like(k, like)).map(|(k, v)| vec![dstr(k), dstr(v)]).collect();
-    simple_out(vec![("Variable_name", "VARCHAR"), ("Value", "VARCHAR")], rows, lsn)
+pub async fn execute_show_triggers(
+    ctx: &ExecCtx<'_>,
+    tx: Option<&Transaction>,
+    db_opt: Option<&str>,
+    like: Option<&str>,
+    lsn: Lsn,
+) -> DbResult<ExecutionOutput> {
+    let db = check_db_vis(ctx, db_opt)?;
+    let mut rows = Vec::new();
+    for tr in ctx
+        .catalog
+        .list_triggers_at(ctx.tenant.tenant_id, &db, tx, ctx.catalog_lsn(tx))
+        .await?
+    {
+        if ctx.tenant.can_see_table(&db, &tr.table_name) && match_show_like(&tr.table_name, like) {
+            let ev = format!("{:?}", tr.event).to_ascii_uppercase();
+            let tm = format!("{:?}", tr.timing).to_ascii_uppercase();
+            rows.push(drow![tr.name, ev, tr.table_name, tr.body_sql, tm]);
+        }
+    }
+    Ok(simple_out(
+        vec![
+            ("Trigger", "VARCHAR"),
+            ("Event", "VARCHAR"),
+            ("Table", "VARCHAR"),
+            ("Statement", "TEXT"),
+            ("Timing", "VARCHAR"),
+        ],
+        rows,
+        lsn,
+    ))
+}
+
+fn kv_show_out(
+    pairs: impl IntoIterator<Item = (&'static str, String)>,
+    like: Option<&str>,
+    lsn: Lsn,
+) -> ExecutionOutput {
+    let rows = pairs
+        .into_iter()
+        .filter(|(k, _)| match_show_like(k, like))
+        .map(|(k, v)| drow![k, v])
+        .collect();
+    simple_out(
+        vec![("Variable_name", "VARCHAR"), ("Value", "VARCHAR")],
+        rows,
+        lsn,
+    )
 }
 
 pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
-    kv_show_out([
-        ("version", "8.0.36-SimpleDB-1.8.0".into()), ("version_comment", "SimpleDB Cloud-Native OLTP SQL & JSON Database".into()),
-        ("character_set_server", "utf8mb4".into()), ("character_set_client", "utf8mb4".into()), ("character_set_connection", "utf8mb4".into()), ("character_set_results", "utf8mb4".into()),
-        ("collation_server", Collation::MysqlGeneralCi.sql_name().into()), ("collation_connection", Collation::MysqlGeneralCi.sql_name().into()), ("transaction_isolation", "REPEATABLE-READ".into()), ("autocommit", "ON".into()),
-        ("sql_mode", crate::session::sql_mode()), ("max_execution_time", ctx.tenant.quota.max_query_timeout_ms.to_string()),
-        ("max_query_memory_bytes", ctx.tenant.quota.max_query_memory_bytes.to_string()), ("max_tenant_memory_bytes", ctx.tenant.quota.max_tenant_memory_bytes.to_string()),
-        ("max_scan_rows", ctx.tenant.quota.max_scan_rows.to_string()), ("lower_case_table_names", "1".into()), ("time_zone", "UTC".into()),
-    ], like, lsn)
+    let (q, coll) = (&ctx.tenant.quota, Collation::MysqlGeneralCi.sql_name());
+    kv_show_out(
+        [
+            ("version", "8.0.36-SimpleDB-1.8.0".into()),
+            (
+                "version_comment",
+                "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),
+            ),
+            ("character_set_server", "utf8mb4".into()),
+            ("character_set_client", "utf8mb4".into()),
+            ("character_set_connection", "utf8mb4".into()),
+            ("character_set_results", "utf8mb4".into()),
+            ("collation_server", coll.into()),
+            ("collation_connection", coll.into()),
+            ("transaction_isolation", "REPEATABLE-READ".into()),
+            ("autocommit", "ON".into()),
+            ("sql_mode", crate::session::sql_mode()),
+            ("max_execution_time", q.max_query_timeout_ms.to_string()),
+            (
+                "max_query_memory_bytes",
+                q.max_query_memory_bytes.to_string(),
+            ),
+            (
+                "max_tenant_memory_bytes",
+                q.max_tenant_memory_bytes.to_string(),
+            ),
+            ("max_scan_rows", q.max_scan_rows.to_string()),
+            ("lower_case_table_names", "1".into()),
+            ("time_zone", "UTC".into()),
+        ],
+        like,
+        lsn,
+    )
 }
 
 pub fn execute_show_status(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -> ExecutionOutput {
-    let snap = ctx.engine.metrics_snapshot();
-    kv_show_out([
-        ("Visible_lsn", snap.visible_lsn.to_string()), ("Durable_lsn", snap.durable_lsn.to_string()), ("Writer_epoch", snap.writer_epoch.to_string()),
-        ("Manifest_id", snap.manifest_id.to_string()), ("Active_memtable_bytes", snap.active_memtable_bytes.to_string()),
-        ("L0_sst_count", snap.l0_sst_count.to_string()), ("L1_sst_count", snap.l1_sst_count.to_string()), ("L2_plus_sst_count", snap.l2_plus_sst_count.to_string()),
-        ("Group_commit_batches", snap.group_commit_batches.to_string()), ("Group_commit_txns", snap.group_commit_txns.to_string()),
-        ("Object_store_gets", snap.object_store.gets.to_string()), ("Object_store_puts", (snap.object_store.puts + snap.object_store.conditional_puts).to_string()),
-    ], like, lsn)
+    let s = ctx.engine.metrics_snapshot();
+    kv_show_out(
+        [
+            ("Visible_lsn", s.visible_lsn.to_string()),
+            ("Durable_lsn", s.durable_lsn.to_string()),
+            ("Writer_epoch", s.writer_epoch.to_string()),
+            ("Manifest_id", s.manifest_id.to_string()),
+            ("Active_memtable_bytes", s.active_memtable_bytes.to_string()),
+            ("L0_sst_count", s.l0_sst_count.to_string()),
+            ("L1_sst_count", s.l1_sst_count.to_string()),
+            ("L2_plus_sst_count", s.l2_plus_sst_count.to_string()),
+            ("Group_commit_batches", s.group_commit_batches.to_string()),
+            ("Group_commit_txns", s.group_commit_txns.to_string()),
+            ("Object_store_gets", s.object_store.gets.to_string()),
+            (
+                "Object_store_puts",
+                (s.object_store.puts + s.object_store.conditional_puts).to_string(),
+            ),
+        ],
+        like,
+        lsn,
+    )
 }

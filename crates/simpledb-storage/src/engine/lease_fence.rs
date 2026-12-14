@@ -1,6 +1,5 @@
 use super::*;
 use crate::coord::{ClaimedLease, LeaseBackend, LeaseDeadline};
-
 pub(super) struct LeaseFence {
     backend: Arc<dyn LeaseBackend>,
     claim: ClaimedLease,
@@ -8,21 +7,17 @@ pub(super) struct LeaseFence {
     leader_until: LeaseDeadline,
     keeper: Option<Arc<LeaseDeadline>>,
 }
-
 impl LeaseFence {
     fn valid(&self, leader_until: Instant) -> bool {
-        let keeper = match &self.keeper {
-            Some(clock) => Some(clock.get()),
-            None => self.backend.fence_deadline(&self.claim),
-        };
-        let until = keeper.map_or(leader_until, |k| k.min(leader_until));
-        Instant::now() < until
+        let keeper = self
+            .keeper
+            .as_ref()
+            .map(|c| c.get())
+            .or_else(|| self.backend.fence_deadline(&self.claim));
+        Instant::now() < keeper.map_or(leader_until, |k| k.min(leader_until))
     }
 }
-
 impl PrimaryInner {
-    // Timer delivery can lag behind a ready WAL response. The persister must
-    // check both clocks itself, including after a retry or a stalled fsync.
     pub(super) fn lease_expired(&self) -> bool {
         let Some(fence) = self.lease_fence.get() else {
             return false;
@@ -41,10 +36,7 @@ impl PrimaryInner {
         true
     }
 }
-
 impl PrimaryStorage {
-    /// Bind the published HA claim before exposing the primary to requests.
-    /// Rebinding a running writer or starting with an expired lease fails closed.
     pub fn bind_lease_fence(
         &self,
         backend: Arc<dyn LeaseBackend>,
@@ -64,11 +56,15 @@ impl PrimaryStorage {
             self.mark_fenced();
             return Err(DbError::WriterFenced);
         }
+        // BUG-21: also attach lease expiry check to ManifestCoordinator so compaction, GC, and snapshot pins respect lease fence.
+        let weak = Arc::downgrade(&self.inner);
+        self.inner
+            .manifest_coord
+            .bind_lease_check(Arc::new(move || {
+                weak.upgrade().is_none_or(|i| i.lease_expired())
+            }));
         self.inner.check_unfenced()
     }
-
-    /// Apply a successful leader transaction using its send time. A late
-    /// response cannot revive the claim, even if the keepalive is healthy.
     pub fn confirm_lease_renewal(&self, sent: Instant) -> DbResult<()> {
         let Some(fence) = self.inner.lease_fence.get() else {
             return Ok(());

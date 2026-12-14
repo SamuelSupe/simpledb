@@ -5,13 +5,19 @@ use std::path::{Path, PathBuf};
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     println!("cargo:rerun-if-changed={}", dir.display());
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             collect_files(root, &path, out);
         } else if path.is_file() {
-            if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.') || n.contains(' ')) {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.') || n.contains(' '))
+            {
                 continue;
             }
             println!("cargo:rerun-if-changed={}", path.display());
@@ -33,7 +39,13 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn mime_for(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+    match path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",

@@ -27,7 +27,6 @@ simpledb-catalog = { path = "crates/simpledb-catalog" }
 simpledb-sql = { path = "crates/simpledb-sql" }
 simpledb-server = { path = "crates/simpledb-server" }
 simpledb-router = { path = "crates/simpledb-router" }
-simpledb-cli = { path = "crates/simpledb-cli" }
 simpledb-sdk = { path = "crates/simpledb-sdk" }
 
 # Async runtime & networking
@@ -70,6 +69,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 bincode = "1"
 bigdecimal = "0.4"
+regex = "1"
 rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
 chrono = { version = "0.4", features = ["serde"] }
 

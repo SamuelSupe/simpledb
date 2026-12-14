@@ -1,17 +1,12 @@
-//! Direct quorum WAL. The metadata CAS allocates the epoch, not the right to
-//! overwrite voter history. Before installing a new active epoch the opener
-//! obtains durable promises and publishes the complete intersecting suffix.
 use super::*;
 use crate::wal_archive::{Archive, MAX_ENTRY_BYTES, PAGE};
 use crate::wal_voter::Group;
 use serde::{Deserialize, Serialize};
-
 #[derive(Serialize, Deserialize)]
 struct Active {
     epoch: u64,
     members: [u128; 3],
 }
-
 impl EtcdKeys {
     pub(super) fn active_voters(&self) -> String {
         self.k("replicated/active")
@@ -20,78 +15,19 @@ impl EtcdKeys {
         self.k("replicated/read-through")
     }
 }
-
-fn classify(e: DbError) -> ConditionalPutError {
+pub(super) fn classify(e: DbError) -> ConditionalPutError {
     match e {
         DbError::WriterFenced => ConditionalPutError::AlreadyExists,
-        other => ConditionalPutError::Other(other),
+        o => ConditionalPutError::Other(o),
     }
 }
-
 impl EtcdMetadataBackend {
-    // Older archivers could rewind the head to a page boundary inside
-    // one committed index transaction. Only that same contiguous creation
-    // revision is authoritative. A missing slot or another revision is
-    // not proof of a recoverable prefix.
-    async fn archived_suffix(
-        &self,
-        client: &mut Client,
-        head: u64,
-    ) -> DbResult<Option<(WalEntryRef, WalEntryRef)>> {
-        let prefix = self.keys.meta_wal_log_prefix();
-        let end = prefix_end(prefix.as_bytes()).ok_or(DbError::WriterFenced)?;
-        let page = client
-            .get(
-                self.keys.meta_wal_log(head),
-                Some(
-                    GetOptions::new()
-                        .with_range(end.to_vec())
-                        .with_limit(PAGE as i64 + 1),
-                ),
-            )
-            .await
-            .map_err(|e| map_etcd_err("check archived WAL suffix", e))?;
-        let Some(first) = page.kvs().first() else {
-            return Ok(None);
-        };
-        if page.kvs().len() == 1 && first.key() == self.keys.meta_wal_log(head).as_bytes() {
-            return Ok(None);
-        }
-        let old: WalEntryRef = dec_json(first.value())?;
-        if page.more() || page.kvs().len() > PAGE || !old.object_path.contains(".wpack#") {
-            return Err(DbError::Corruption(
-                "unexpected WAL index beyond head".into(),
-            ));
-        }
-        let mut last = old.clone();
-        for (offset, kv) in page.kvs().iter().enumerate() {
-            let seq = head
-                .checked_add(offset as u64)
-                .ok_or(DbError::WriterFenced)?;
-            let entry: WalEntryRef = dec_json(kv.value())?;
-            if kv.create_revision() != first.create_revision()
-                || kv.key() != self.keys.meta_wal_log(seq).as_bytes()
-                || entry.wal_seq != seq
-                || entry.writer_epoch != old.writer_epoch
-                || entry.max_ts < last.max_ts
-                || entry.content_digest.is_none()
-                || entry.is_fence_marker
-            {
-                return Err(DbError::Corruption(format!(
-                    "invalid archived WAL suffix at {seq}"
-                )));
-            }
-            last = entry;
-        }
-        Ok(Some((old, last)))
-    }
-
     pub(super) async fn recover_voters(&self, epoch: u64, lease: Option<i64>) -> DbResult<()> {
         let Some((config, enable)) = self.voter_config.get() else {
             return Ok(());
         };
-        let mut client = self.client.clone();
-        let active = client
+        let mut cli = self.client.clone();
+        let active = cli
             .get(self.keys.active_voters(), None)
             .await
             .map_err(|e| map_etcd_err("voter epoch", e))?;
@@ -107,25 +43,16 @@ impl EtcdMetadataBackend {
             .header()
             .ok_or_else(|| DbError::Storage("no cluster identity".into()))?
             .cluster_id();
-        let scope = format!("{cluster}:{}", self.keys.base);
         let head = self.metadata_heads().await?.ok_or(DbError::WriterFenced)?.1;
-        let repair = if previous.is_some() && head != 0 {
-            self.archived_suffix(&mut client, head).await?
-        } else {
-            None
-        };
-        let head = repair.as_ref().map_or(head, |(_, last)| last.wal_seq);
         let (group, tail) = Group::prepare(
             config,
-            scope,
+            format!("{cluster}:{}", self.keys.base),
             epoch,
             previous.as_ref().map_or(0, |a| a.epoch),
             head,
             previous.map(|a| a.members),
         )
         .await?;
-        // Do not discard the previous epoch's promise record if publication
-        // stops halfway. The next attempt resumes at the new canonical head.
         self.index_pages(&group, head, &tail, &[]).await?;
         let mut checks = vec![Compare::value(
             self.keys.meta_epoch(),
@@ -139,45 +66,29 @@ impl EtcdMetadataBackend {
                 id,
             ));
         }
-        let change = if *enable {
-            let record = Active {
-                epoch,
-                members: group.members,
-            };
-            TxnOp::put(self.keys.active_voters(), enc_json(&record)?.to_vec(), None)
+        let updates = vec![if *enable {
+            TxnOp::put(
+                self.keys.active_voters(),
+                enc_json(&Active {
+                    epoch,
+                    members: group.members,
+                })?
+                .to_vec(),
+                None,
+            )
         } else {
             TxnOp::delete(self.keys.active_voters(), None)
-        };
-        let mut updates = vec![change];
-        if let Some((old, last)) = &repair
-            && tail.is_empty()
-        {
-            // A new suffix already published by index_pages supersedes the
-            // stale head. Otherwise repair it atomically with activation.
-            let key = self.keys.meta_wal_head();
-            checks.push(Compare::value(
-                key.as_str(),
-                CompareOp::Equal,
-                enc_json(old)?.to_vec(),
-            ));
-            updates.push(TxnOp::put(key, enc_json(last)?.to_vec(), None));
-        }
-        let result = client
+        }];
+        if !cli
             .txn(Txn::new().when(checks).and_then(updates))
             .await
-            .map_err(|e| map_etcd_err("activate voters", e))?;
-        if !result.succeeded() {
+            .map_err(|e| map_etcd_err("activate voters", e))?
+            .succeeded()
+        {
             return Err(DbError::WriterFenced);
         }
-        tracing::info!(
-            epoch,
-            indexed = head,
-            recovered = tail.len(),
-            enable,
-            "WAL voter recovery complete"
-        );
         if *enable {
-            let oldest = client
+            let oldest = cli
                 .get(
                     self.keys.pending(0),
                     Some(
@@ -201,10 +112,6 @@ impl EtcdMetadataBackend {
         }
         Ok(())
     }
-
-    // Publish one bounded prefix at a time. Repeating a timed-out call can
-    // overlap a different page boundary, so reconcile using the actual head
-    // and compare each candidate frame's identity before releasing it.
     async fn index_pages(
         &self,
         group: &Group,
@@ -212,28 +119,24 @@ impl EtcdMetadataBackend {
         data: &[Bytes],
         packed: &[WalEntryRef],
     ) -> DbResult<()> {
-        let mut offset = 0;
-        while offset < data.len() {
-            // Keep the two publication forms on separate pages. A lost reply
-            // may be retried using either form, so always check both keys.
-            let archived = offset < packed.len();
+        let mut off = 0;
+        while off < data.len() {
+            let archived = off < packed.len();
             let stop = if archived { packed.len() } else { data.len() };
             let mut checks = vec![Compare::value(
                 self.keys.meta_epoch(),
                 CompareOp::Equal,
                 group.epoch().to_string(),
             )];
-            let mut ops = Vec::new();
-            let mut entries = Vec::new();
-            let mut bytes = 0;
-            let mut head = Vec::new();
-            for raw in data[offset..stop].iter().take(PAGE) {
+            let (mut ops, mut entries, mut bytes, mut head) =
+                (Vec::new(), Vec::new(), 0usize, Vec::new());
+            for raw in data[off..stop].iter().take(PAGE) {
                 if !archived && bytes + raw.len() > 1024 * 1024 {
                     break;
                 }
-                let seq = base + offset as u64 + entries.len() as u64 + 1;
+                let seq = base + off as u64 + entries.len() as u64 + 1;
                 let r = if archived {
-                    packed[offset + entries.len()].clone()
+                    packed[off + entries.len()].clone()
                 } else {
                     let seg = WalSegment::decode(raw)?;
                     WalEntryRef {
@@ -252,8 +155,7 @@ impl EtcdMetadataBackend {
                     )));
                 }
                 head = enc_json(&r)?.to_vec();
-                let key = self.keys.meta_wal_log(seq);
-                let payload = self.keys.pending(seq);
+                let (key, payload) = (self.keys.meta_wal_log(seq), self.keys.pending(seq));
                 checks.push(Compare::create_revision(&key[..], CompareOp::Equal, 0));
                 checks.push(Compare::create_revision(&payload[..], CompareOp::Equal, 0));
                 if !archived {
@@ -263,27 +165,26 @@ impl EtcdMetadataBackend {
                 bytes += raw.len();
                 entries.push(r);
             }
-            ops.push(TxnOp::put(self.keys.meta_wal_head(), head, None));
-            let txn = Txn::new().when(checks).and_then(ops).or_else([
-                TxnOp::get(self.keys.meta_epoch(), None),
-                TxnOp::get(self.keys.meta_wal_head(), None),
-            ]);
+            let last_seq = entries.last().map_or(base, |r| r.wal_seq);
+            ops.push(self.wal_head_put_op(last_seq, head));
             let resp = self
                 .client
                 .clone()
-                .txn(txn)
+                .txn(Txn::new().when(checks).and_then(ops).or_else([
+                    TxnOp::get(self.keys.meta_epoch(), None),
+                    TxnOp::get(self.keys.meta_wal_head(), None),
+                ]))
                 .await
                 .map_err(|e| map_etcd_err("index voter prefix", e))?;
-            let published_pack = archived && resp.succeeded();
+            let pub_pack = archived && resp.succeeded();
             let count = if resp.succeeded() {
                 entries.len()
             } else {
-                let (current, slot) = parse_or_else_epoch_and_kv(&resp);
-                if current != group.epoch() {
+                let (cur, slot) = parse_or_else_epoch_and_kv(&resp);
+                if cur != group.epoch() {
                     return Err(DbError::WriterFenced);
                 }
-                let (_, raw) = slot.ok_or(DbError::WriterFenced)?;
-                let last = dec_json::<WalEntryRef>(&raw)?.wal_seq;
+                let last = dec_json::<WalEntryRef>(&slot.ok_or(DbError::WriterFenced)?.1)?.wal_seq;
                 let mut matched = 0;
                 for r in &entries {
                     if r.wal_seq > last {
@@ -307,23 +208,19 @@ impl EtcdMetadataBackend {
                 }
                 matched
             };
-            offset += count;
-            group.indexed_through(base + offset as u64)?;
-            if published_pack {
-                // Never jump over a pending prefix, including a prior
-                // ambiguous creation reconciled from its canonical index.
+            off += count;
+            group.indexed_through(base + off as u64)?;
+            if pub_pack {
                 let _ = self.archive_cursor.compare_exchange(
                     entries[0].wal_seq,
-                    base + offset as u64 + 1,
+                    base + off as u64 + 1,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 );
             }
-            tracing::debug!(target:"simpledb_wal_timing", first=entries[0].wal_seq, last=base+offset as u64, count, bytes, published_pack, "wal_voter_index");
         }
         Ok(())
     }
-
     pub(super) async fn flush_voters(&self) -> DbResult<()> {
         if let Some(g) = self.voters.get() {
             let _guard = g.publish.lock().await;
@@ -332,16 +229,13 @@ impl EtcdMetadataBackend {
         }
         Ok(())
     }
-
-    pub(super) fn can_stage(&self, entry: &WalEntryRef, bytes: &Bytes) -> bool {
-        !entry.is_fence_marker
+    pub(super) fn can_stage(&self, e: &WalEntryRef, bytes: &Bytes) -> bool {
+        !e.is_fence_marker
             && bytes.len() <= MAX_ENTRY_BYTES
-            && entry
-                .wal_seq
+            && e.wal_seq
                 .saturating_sub(self.archive_cursor.load(Ordering::Acquire))
                 < super::replicated::MAX_PENDING
     }
-
     pub(super) async fn commit_direct(
         &self,
         group: &Group,
@@ -353,42 +247,36 @@ impl EtcdMetadataBackend {
             return self.commit_wal_segment(entry, bytes, epoch).await;
         }
         let seq = entry.wal_seq;
-        let start = Instant::now();
         if !group.stage(epoch, seq, bytes.clone()).map_err(classify)? {
             self.flush_voters().await.map_err(classify)?;
-            if !group.stage(epoch, seq, bytes.clone()).map_err(classify)? {
+            if !group.stage(epoch, seq, bytes).map_err(classify)? {
                 return Err(ConditionalPutError::AlreadyExists);
             }
         }
-        // A timeout is ambiguous. Never reuse a proposed sequence. Let the
-        // next owner intersect the voting set before accepting new work.
+        // BUG-139: transient quorum confirm timeout MUST be retryable (`Other`), NOT
+        // `AlreadyExists` (which bypasses retry and falsely self-fences a healthy primary).
+        // Real epoch preemption still fails fast via `WriterFenced` -> `AlreadyExists` once
+        // >= 2 voters return `Reply::Rejected` or the HA lease fence triggers.
         tokio::time::timeout(
-            Duration::from_millis(self.cfg.request_timeout_ms.max(500)),
+            Duration::from_millis(self.cfg.request_timeout_ms.max(3_000)),
             group.confirm(seq),
         )
         .await
-        .map_err(|_| ConditionalPutError::AlreadyExists)?
-        .map_err(classify)?;
-        tracing::debug!(target:"simpledb_wal_timing",wal_seq=seq,index_us=start.elapsed().as_micros() as u64,
-            direct=true,committed=true,payload_bytes=bytes.len(),indexed=group.indexed(),voters=true,"wal_replicated_txn");
-        Ok(())
+        .map_err(|_| {
+            ConditionalPutError::Other(DbError::Storage(format!(
+                "WAL voter quorum confirm timed out at wal_seq={seq}"
+            )))
+        })?
+        .map_err(classify)
     }
-
-    // Only the periodic publisher tries a pack. Drains, takeover, and a full
-    // voter queue must still be able to index while object storage is down.
     async fn publish_confirmed(&self, group: &Group) -> DbResult<()> {
         let through = group.committed();
         let (base, data) = group.prefix(through);
         if data.is_empty() {
             return Ok(());
         }
-        // A stalled pending prefix already has an archiver. Preserve the
-        // remaining backlog budget for that writer instead of repeatedly
-        // racing it with speculative PUTs to the same object store.
-        let oldest = self.archive_cursor.load(Ordering::Acquire);
-        if base.saturating_add(1).saturating_sub(oldest) >= replicated::MAX_PENDING / 2 {
-            return self.flush_voters().await;
-        }
+        // BUG-71: always prefer S3 pack upload under backlog (avoid dumping raw 64KB payloads into etcd pending/),
+        // and clean up timed-out orphan `.wpack` uploads.
         let mut archive = Archive::default();
         for (i, raw) in data.iter().enumerate() {
             let seg = WalSegment::decode(raw)?;
@@ -404,36 +292,34 @@ impl EtcdMetadataBackend {
             archive.push(&seg, raw);
         }
         let (path, body, refs) = archive.finish()?;
-        let size = body.len();
-        let start = Instant::now();
-        // The pack name is unique. An ambiguous PUT cannot be published or
-        // deleted here. Normal pack GC can collect it after the checkpoint.
         let uploaded = matches!(
             tokio::time::timeout(Duration::from_millis(60), self.store.put(&path, body)).await,
             Ok(Ok(()))
         );
-        let put_us = start.elapsed().as_micros() as u64;
+        if !uploaded {
+            let (st, p) = (self.store.clone(), path);
+            tokio::spawn(async move {
+                let _ = st.delete(&p).await;
+            });
+        }
         let _guard = group.publish.lock().await;
         let indexed = group.indexed();
         if indexed >= through {
             return Ok(());
         }
-        // A foreground drain may have advanced the canonical prefix during
-        // the PUT. Only its not-yet-indexed suffix is still ours to publish.
         let skip = (indexed - base) as usize;
-        let packed = if uploaded {
-            refs.get(skip..).unwrap_or_default()
-        } else {
-            &[]
-        };
-        tracing::debug!(target:"simpledb_wal_timing", first=base+1, through, size, put_us, uploaded, skip, "wal_voter_pack");
-        self.index_pages(group, indexed, &data[skip..], packed)
-            .await
+        self.index_pages(
+            group,
+            indexed,
+            &data[skip..],
+            if uploaded {
+                refs.get(skip..).unwrap_or_default()
+            } else {
+                &[]
+            },
+        )
+        .await
     }
-
-    // PITR only has a coordinator, not the live primary's RAM. Publish a
-    // read revision acquired *before* snapshotting the confirmed prefix.
-    // A reader waits for a strictly later revision or a completed handoff.
     pub(super) async fn checkpoint_voters(&self, epoch: u64) -> DbResult<()> {
         let Some(group) = self.voters.get() else {
             return Ok(());
@@ -441,14 +327,16 @@ impl EtcdMetadataBackend {
         if group.epoch() != epoch {
             return Err(DbError::WriterFenced);
         }
-        let mut client = self.client.clone();
-        let read = client
+        let mut cli = self.client.clone();
+        let rev = cli
             .get(self.keys.meta_epoch(), None)
             .await
-            .map_err(|e| map_etcd_err("WAL read barrier", e))?;
-        let rev = read.header().ok_or(DbError::WriterFenced)?.revision();
+            .map_err(|e| map_etcd_err("WAL read barrier", e))?
+            .header()
+            .ok_or(DbError::WriterFenced)?
+            .revision();
         self.publish_confirmed(group).await?;
-        let resp = client
+        let resp = cli
             .txn(
                 Txn::new()
                     .when([Compare::value(
@@ -465,34 +353,32 @@ impl EtcdMetadataBackend {
         }
         Ok(())
     }
-
     pub(super) async fn wait_voter_index(&self) -> DbResult<()> {
-        let mut client = self.client.clone();
-        let snapshot = client
+        let mut cli = self.client.clone();
+        let snap = cli
             .get(self.keys.active_voters(), None)
             .await
             .map_err(|e| map_etcd_err("inspect voter mode", e))?;
-        if snapshot.kvs().is_empty() {
+        if snap.kvs().is_empty() {
             return Ok(());
         }
-        let start = snapshot.header().ok_or(DbError::WriterFenced)?.revision();
+        let start = snap.header().ok_or(DbError::WriterFenced)?.revision();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let req = Txn::new().and_then([
-                    TxnOp::get(self.keys.active_voters(), None),
-                    TxnOp::get(self.keys.read_through(), None),
-                ]);
-                let resp = client
-                    .txn(req)
+                let resp = cli
+                    .txn(Txn::new().and_then([
+                        TxnOp::get(self.keys.active_voters(), None),
+                        TxnOp::get(self.keys.read_through(), None),
+                    ]))
                     .await
                     .map_err(|e| map_etcd_err("WAL visibility barrier", e))?;
                 let ops = resp.op_responses();
-                let [TxnOpResponse::Get(mode), TxnOpResponse::Get(barrier)] = ops.as_slice() else {
+                let [TxnOpResponse::Get(mode), TxnOpResponse::Get(bar)] = ops.as_slice() else {
                     return Err(DbError::Storage("missing WAL visibility barrier".into()));
                 };
                 if mode.kvs().is_empty()
                     || mode.kvs()[0].mod_revision() > start
-                    || barrier
+                    || bar
                         .kvs()
                         .first()
                         .and_then(|kv| kv.value_str().ok()?.parse::<i64>().ok())
@@ -507,7 +393,6 @@ impl EtcdMetadataBackend {
         .map_err(|_| DbError::Storage("PITR requires the active voter WAL to be indexed".into()))?
     }
 }
-
 #[cfg(test)]
 #[tokio::test]
 #[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
@@ -523,17 +408,18 @@ async fn live_pack_retry_preserves_pending_predecessor_and_excludes_unconfirmed_
         prefix: format!("/test-voter-pack-{}", ulid::Ulid::new()),
         ..Default::default()
     };
-    let namespace = format!("{}/", cfg.prefix);
-    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let (ns, store) = (
+        format!("{}/", cfg.prefix),
+        ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(),
+    );
     let backend = EtcdMetadataBackend::connect(cfg, store.clone())
         .await
         .unwrap();
     let (manifest, _) = backend.open_and_fence_manifest(0, None).await.unwrap();
-    let epoch = manifest.writer_epoch;
-    let end = PAGE as u64 + 2;
+    let (epoch, end) = (manifest.writer_epoch, PAGE as u64 + 2);
     let group = Group::test_group(epoch, [end, end, 0]);
     for seq in 1..=end + 1 {
-        let seg = WalSegment {
+        let raw = WalSegment {
             writer_epoch: epoch,
             wal_seq: seq,
             min_ts: seq,
@@ -547,21 +433,26 @@ async fn live_pack_retry_preserves_pending_predecessor_and_excludes_unconfirmed_
             }],
             dropped_tenants: vec![],
             required_manifest_id: 0,
-        };
-        let raw = seg.encode().unwrap();
+        }
+        .encode()
+        .unwrap();
         if seq == 1 {
-            // The first payload and head reached etcd, but the original
-            // publisher did not receive the reply before retrying as a pack.
-            let entry = WalEntryRef {
-                wal_seq: seq,
-                writer_epoch: epoch,
-                max_ts: seq,
-                commit_unix_ms: seq,
-                object_path: String::new(),
-                is_fence_marker: false,
-                content_digest: None,
-            };
-            backend.replicate(&entry, raw.clone(), epoch).await.unwrap();
+            backend
+                .replicate(
+                    &WalEntryRef {
+                        wal_seq: seq,
+                        writer_epoch: epoch,
+                        max_ts: seq,
+                        commit_unix_ms: seq,
+                        object_path: String::new(),
+                        is_fence_marker: false,
+                        content_digest: None,
+                    },
+                    raw.clone(),
+                    epoch,
+                )
+                .await
+                .unwrap();
         }
         assert!(group.stage(epoch, seq, raw).unwrap());
         if seq <= end {
@@ -575,15 +466,13 @@ async fn live_pack_retry_preserves_pending_predecessor_and_excludes_unconfirmed_
     assert_eq!(pending.object_path, replicated::pending_path(epoch, 1));
     let refs = backend.list_wal_refs_after(1).await.unwrap();
     assert_eq!(refs.len() as u64, end - 1);
-    for (offset, entry) in refs.iter().enumerate() {
-        assert!(entry.object_path.contains(".wpack#"));
-        let raw = store.get_wal(&entry.object_path).await.unwrap().unwrap();
-        assert_eq!(WalSegment::decode(&raw).unwrap().wal_seq, offset as u64 + 2);
-        assert_eq!(entry.content_digest, Some(crate::coord::blob_digest(&raw)));
+    for (off, e) in refs.iter().enumerate() {
+        assert!(e.object_path.contains(".wpack#"));
+        let raw = store.get_wal(&e.object_path).await.unwrap().unwrap();
+        assert_eq!(WalSegment::decode(&raw).unwrap().wal_seq, off as u64 + 2);
+        assert_eq!(e.content_digest, Some(crate::coord::blob_digest(&raw)));
     }
     assert_eq!(backend.metadata_heads().await.unwrap().unwrap().1, end);
-    // The same small write at the pressure boundary must become eligible
-    // immediately after the sole pending key is archived, before the next poll.
     let probe = WalEntryRef {
         wal_seq: end + replicated::MAX_PENDING,
         ..pending.clone()
@@ -602,7 +491,7 @@ async fn live_pack_retry_preserves_pending_predecessor_and_excludes_unconfirmed_
     backend
         .client
         .clone()
-        .delete(namespace, Some(DeleteOptions::new().with_prefix()))
+        .delete(ns, Some(DeleteOptions::new().with_prefix()))
         .await
         .unwrap();
 }

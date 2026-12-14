@@ -1,6 +1,5 @@
 use super::*;
 use simpledb_common::jsonb::PathSegment;
-
 pub(super) fn tuple_in(
     fields: &[Expr],
     list: &[Expr],
@@ -8,11 +7,13 @@ pub(super) fn tuple_in(
     row: &[Datum],
     scope: &RowScope,
 ) -> DbResult<Datum> {
-    let left = fields
-        .iter()
-        .map(|f| eval_expr(f, row, scope))
-        .collect::<DbResult<Vec<_>>>()?;
-    let mut has_unknown = false;
+    let (left, mut has_unk) = (
+        fields
+            .iter()
+            .map(|f| eval_expr(f, row, scope))
+            .collect::<DbResult<Vec<_>>>()?,
+        false,
+    );
     for item in list {
         let Expr::Tuple(values) = item else {
             return Err(DbError::SemanticError("IN row constructor expected".into()));
@@ -22,11 +23,11 @@ pub(super) fn tuple_in(
                 "IN rows have different widths".into(),
             ));
         }
-        let mut equal = Some(true);
+        let mut eq = Some(true);
         for ((lhs, field), expr) in left.iter().zip(fields).zip(values) {
             let rhs = eval_expr(expr, row, scope)?;
             if lhs.is_null() || rhs.is_null() {
-                equal = None;
+                eq = None;
             } else if cmp_datum_collation(
                 lhs,
                 &rhs,
@@ -37,37 +38,74 @@ pub(super) fn tuple_in(
                 .0,
             ) != Ordering::Equal
             {
-                equal = Some(false);
+                eq = Some(false);
                 break;
             }
         }
-        if equal == Some(true) {
+        if eq == Some(true) {
             return Ok(Datum::Bool(!negated));
         }
-        has_unknown |= equal.is_none();
+        has_unk |= eq.is_none();
     }
-    Ok(if has_unknown {
+    Ok(if has_unk {
         Datum::Null
     } else {
         Datum::Bool(negated)
     })
 }
-
 pub(super) fn compiled_regex(pattern: String, ci: bool) -> DbResult<regex::Regex> {
     static CACHE: OnceLock<moka::sync::Cache<(String, bool), regex::Regex>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| moka::sync::Cache::new(64));
-    let key = (pattern, ci);
-    if let Some(regex) = cache.get(&key) {
-        return Ok(regex);
+    let (cache, key) = (
+        CACHE.get_or_init(|| moka::sync::Cache::new(64)),
+        (pattern, ci),
+    );
+    if let Some(r) = cache.get(&key) {
+        return Ok(r);
     }
-    let regex = regex::RegexBuilder::new(&key.0)
+    let r = regex::RegexBuilder::new(&key.0)
         .case_insensitive(ci)
+        .size_limit(2 * 1024 * 1024)
+        .dfa_size_limit(2 * 1024 * 1024)
         .build()
-        .map_err(|err| DbError::SemanticError(format!("invalid regular expression: {err}")))?;
-    cache.insert(key, regex.clone());
-    Ok(regex)
+        .map_err(|e| DbError::SemanticError(format!("invalid regular expression: {e}")))?;
+    cache.insert(key, r.clone());
+    Ok(r)
 }
-
+/// Zero-regex case-insensitive substring search returning 0-based char offset in `haystack` (Bench #08).
+fn find_char_offset_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+        if nb.len() > hb.len() {
+            return None;
+        }
+        let (b0_lo, b0_hi) = (nb[0].to_ascii_lowercase(), nb[0].to_ascii_uppercase());
+        return (0..=(hb.len() - nb.len())).find(|&i| {
+            (hb[i] == b0_lo || hb[i] == b0_hi) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb)
+        });
+    }
+    let n_lc: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if n_lc.is_empty() {
+        return Some(0);
+    }
+    let mut h_lc: Vec<(usize, char)> = Vec::with_capacity(haystack.len());
+    for (ci, ch) in haystack.chars().enumerate() {
+        for lc in ch.to_lowercase() {
+            h_lc.push((ci, lc));
+        }
+    }
+    if n_lc.len() > h_lc.len() {
+        return None;
+    }
+    (0..=(h_lc.len() - n_lc.len()))
+        .find(|&i| {
+            (i == 0 || h_lc[i].0 != h_lc[i - 1].0)
+                && h_lc[i..i + n_lc.len()]
+                    .iter()
+                    .zip(&n_lc)
+                    .all(|(&(_, a), &b)| a == b)
+        })
+        .map(|i| h_lc[i].0)
+}
 pub(super) fn locate(args: &[Datum], ci: bool) -> DbResult<Datum> {
     if !(2..=3).contains(&args.len()) {
         return Err(DbError::SemanticError(
@@ -78,11 +116,13 @@ pub(super) fn locate(args: &[Datum], ci: bool) -> DbResult<Datum> {
         return Ok(Datum::Null);
     }
     let start = args.get(2).map_or(Some(1), Datum::as_i64).unwrap_or(0);
-    let text = args[1].to_string_lossy().unwrap_or_default();
-    let needle = args[0].to_string_lossy().unwrap_or_default();
     if start <= 0 {
         return Ok(Datum::Int64(0));
     }
+    let (needle, text) = (
+        args[0].to_string_lossy().unwrap_or_default(),
+        args[1].to_string_lossy().unwrap_or_default(),
+    );
     let mut chars = text.chars();
     for _ in 1..start {
         if chars.next().is_none() {
@@ -93,17 +133,13 @@ pub(super) fn locate(args: &[Datum], ci: bool) -> DbResult<Datum> {
     if needle.is_empty() {
         return Ok(Datum::Int64(start));
     }
-    let offset = if ci {
-        let pattern = compiled_regex(regex::escape(&needle), true)?;
-        pattern.find(rest).map(|m| m.start())
+    let off = if ci {
+        find_char_offset_ci(rest, &needle)
     } else {
-        rest.find(&needle)
+        rest.find(&needle).map(|i| rest[..i].chars().count())
     };
-    Ok(Datum::Int64(
-        offset.map_or(0, |i| start + rest[..i].chars().count() as i64),
-    ))
+    Ok(Datum::Int64(off.map_or(0, |c| start + c as i64)))
 }
-
 pub(super) fn json_search(args: &[Datum]) -> DbResult<Datum> {
     if args.len() < 3 {
         return Err(DbError::SemanticError(
@@ -129,51 +165,54 @@ pub(super) fn json_search(args: &[Datum]) -> DbResult<Datum> {
     let escape = match args.get(3) {
         None | Some(Datum::Null) => Some('\\'),
         Some(v) => {
-            let text = v
+            let mut cs = v
                 .as_str()
-                .ok_or_else(|| DbError::SemanticError("invalid JSON_SEARCH escape".into()))?;
-            let mut chars = text.chars();
-            let escape = chars.next();
-            if chars.next().is_some() {
+                .ok_or_else(|| DbError::SemanticError("invalid JSON_SEARCH escape".into()))?
+                .chars();
+            let e = cs.next();
+            if cs.next().is_some() {
                 return Err(DbError::SemanticError("invalid JSON_SEARCH escape".into()));
             }
-            escape
+            // BUG-79: empty escape string '' defaults to MySQL '\\'.
+            e.or(Some('\\'))
         }
     };
-    let pattern = args[2].to_string_lossy().unwrap_or_default();
+    let (pattern, doc, mut found) = (
+        args[2].to_string_lossy().unwrap_or_default(),
+        as_jsonb(&args[0])?,
+        Vec::new(),
+    );
     let filters = args
         .iter()
         .skip(4)
         .map(|p| get_compiled_json_path(p.as_str().unwrap_or("")))
         .collect::<DbResult<Vec<_>>>()?;
-    let doc = as_jsonb(&args[0])?;
-    let mut found = Vec::new();
     fn walk(
-        node: JsonbRef<'_>,
-        path: &mut Vec<PathSegment>,
-        visit: &mut impl FnMut(&[PathSegment], &str) -> bool,
+        n: JsonbRef<'_>,
+        p: &mut Vec<PathSegment>,
+        v: &mut impl FnMut(&[PathSegment], &str) -> bool,
     ) -> bool {
-        if let Some(value) = node.as_str() {
-            return visit(path, value);
+        if let Some(s) = n.as_str() {
+            return v(p, s);
         }
-        for (idx, child) in node.array_iter().enumerate() {
-            path.push(PathSegment::Index(idx));
-            if walk(child, path, visit) {
+        for (i, c) in n.array_iter().enumerate() {
+            p.push(PathSegment::Index(i));
+            if walk(c, p, v) {
                 return true;
             }
-            path.pop();
+            p.pop();
         }
-        for (key, child) in node.object_iter() {
-            path.push(PathSegment::Field(key.into()));
-            if walk(child, path, visit) {
+        for (k, c) in n.object_iter() {
+            p.push(PathSegment::Field(k.into()));
+            if walk(c, p, v) {
                 return true;
             }
-            path.pop();
+            p.pop();
         }
         false
     }
-    walk(doc.as_ref(), &mut Vec::new(), &mut |path, value| {
-        let in_scope = filters.is_empty()
+    walk(doc.as_ref(), &mut Vec::new(), &mut |path, val| {
+        if !(filters.is_empty()
             || filters.iter().any(|p| {
                 p.segments.len() <= path.len()
                     && p.segments.iter().zip(path).all(|(a, b)| {
@@ -184,8 +223,9 @@ pub(super) fn json_search(args: &[Datum]) -> DbResult<Datum> {
                                     | (PathSegment::WildcardObject, PathSegment::Field(_))
                             )
                     })
-            });
-        if !in_scope || !sql_like_match_escape(value, &pattern, false, escape) {
+            }))
+            || !sql_like_match_escape(val, &pattern, false, escape)
+        {
             return false;
         }
         let mut name = String::from("$");
@@ -209,10 +249,9 @@ pub(super) fn json_search(args: &[Datum]) -> DbResult<Datum> {
         found.push(serde_json::Value::String(name));
         one
     });
-    let result = match found.len() {
-        0 => return Ok(Datum::Null),
-        1 => found.pop().unwrap(),
-        _ => serde_json::Value::Array(found),
-    };
-    Ok(Datum::Jsonb(Jsonb::from_serde_value(&result)))
+    Ok(match found.len() {
+        0 => Datum::Null,
+        1 => Datum::Jsonb(Jsonb::from_serde_value(&found.pop().unwrap())),
+        _ => Datum::Jsonb(Jsonb::from_serde_value(&serde_json::Value::Array(found))),
+    })
 }

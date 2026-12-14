@@ -12,14 +12,24 @@ use simpledb_storage::wal::{TxnWalRecord, WalSegment};
 use simpledb_storage::{PrimaryStorage, ReplicaStorage, StorageEngine, WriteOp};
 
 #[derive(Debug, Clone)]
-enum Op { Put(u64, i64, u8, bool), Del(u64, i64, bool), Flush, Compact }
+enum Op {
+    Put(u64, i64, u8, bool),
+    Del(u64, i64, bool),
+    Flush,
+    Compact,
+}
 
 fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
-    prop::collection::vec(prop_oneof![
-        (1u64..=3, 1i64..=12, any::<u8>(), any::<bool>()).prop_map(|(t, k, v, a)| Op::Put(t, k, v, a)),
-        (1u64..=3, 1i64..=12, any::<bool>()).prop_map(|(t, k, a)| Op::Del(t, k, a)),
-        Just(Op::Flush), Just(Op::Compact),
-    ], 4..20)
+    prop::collection::vec(
+        prop_oneof![
+            (1u64..=3, 1i64..=12, any::<u8>(), any::<bool>())
+                .prop_map(|(t, k, v, a)| Op::Put(t, k, v, a)),
+            (1u64..=3, 1i64..=12, any::<bool>()).prop_map(|(t, k, a)| Op::Del(t, k, a)),
+            Just(Op::Flush),
+            Just(Op::Compact),
+        ],
+        4..20,
+    )
 }
 
 proptest! {

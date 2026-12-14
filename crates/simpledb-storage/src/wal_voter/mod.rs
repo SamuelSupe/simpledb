@@ -1,6 +1,3 @@
-//! A dedicated voter owns one durable log, scoped to a single etcd cluster
-//! and cell. Election and allocation of writer epochs remain with etcd.
-//! Only a quorum of durable promises may precede recovery and a new writer.
 mod client;
 mod journal;
 use bytes::Bytes;
@@ -11,11 +8,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_rustls::TlsAcceptor;
-
 const MAX_FRAME: usize = 24 << 20;
 pub(crate) const MAX_TAIL: usize = 256;
 type VolumeId = u128;
-
+const STREAM: &[u8] = b"simpledb-wal/2";
+const WINDOW: usize = 4;
 #[derive(Serialize, Deserialize, Debug)]
 enum Request {
     Prepare {
@@ -33,7 +30,6 @@ enum Request {
         entries: Vec<Bytes>,
     },
 }
-
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 enum Reply {
     Promised {
@@ -44,42 +40,37 @@ enum Reply {
     Gap,
     Rejected,
 }
-
 fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
-
 fn encode<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
-    let mut frame = vec![0; 4];
-    bincode::serialize_into(&mut frame, msg).map_err(invalid)?;
-    let n = frame.len() - 4;
+    let mut f = vec![0; 4];
+    bincode::serialize_into(&mut f, msg).map_err(invalid)?;
+    let n = f.len() - 4;
     if n > MAX_FRAME {
         return Err(invalid("oversize WAL frame"));
     }
-    frame[..4].copy_from_slice(&(n as u32).to_le_bytes());
-    Ok(frame)
+    f[..4].copy_from_slice(&(n as u32).to_le_bytes());
+    Ok(f)
 }
-
-async fn receive<T: DeserializeOwned>(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
-    let n = frame_len(stream).await?;
-    decode_frame(stream, n).await
+async fn receive<T: DeserializeOwned>(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
+    let n = frame_len(s).await?;
+    decode_frame(s, n).await
 }
-
-async fn frame_len(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usize> {
-    let n = stream.read_u32_le().await? as usize;
+async fn frame_len(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usize> {
+    let n = s.read_u32_le().await? as usize;
     if n == 0 || n > MAX_FRAME {
         return Err(invalid("invalid WAL frame size"));
     }
     Ok(n)
 }
-
 async fn decode_frame<T: DeserializeOwned>(
-    stream: &mut (impl AsyncReadExt + Unpin),
+    s: &mut (impl AsyncReadExt + Unpin),
     n: usize,
 ) -> io::Result<T> {
     use bincode::Options;
     let mut data = vec![0; n];
-    stream.read_exact(&mut data).await?;
+    s.read_exact(&mut data).await?;
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(n as u64)
@@ -87,19 +78,11 @@ async fn decode_frame<T: DeserializeOwned>(
         .deserialize(&data)
         .map_err(invalid)
 }
-
-// ALPN selects the four-frame, cumulative-ack protocol. Without it, keep
-// exactly one request per reply, even during a rolling upgrade.
-const STREAM: &[u8] = b"simpledb-wal/2";
-const WINDOW: usize = 4;
-
 struct Frame {
     request: Request,
     _bytes: tokio::sync::OwnedSemaphorePermit,
 }
-
 type Job = (Vec<Frame>, oneshot::Sender<Reply>);
-
 impl Request {
     fn follows(&self, prev: &Self) -> bool {
         match (prev, self) {
@@ -124,15 +107,16 @@ impl Request {
         }
     }
 }
-
 async fn session(
     stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
     pipeline: bool,
     tx: mpsc::Sender<Job>,
     budget: Arc<Semaphore>,
 ) -> io::Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (send, mut received) = mpsc::channel::<Frame>(if pipeline { WINDOW } else { 1 });
+    let ((mut reader, mut writer), (send, mut received)) = (
+        tokio::io::split(stream),
+        mpsc::channel::<Frame>(if pipeline { WINDOW } else { 1 }),
+    );
     let read = async {
         while let Ok(slot) = send.reserve().await {
             let next = async {
@@ -142,14 +126,12 @@ async fn session(
                     .acquire_many_owned(n as u32)
                     .await
                     .map_err(invalid)?;
-                let request = decode_frame(&mut reader, n).await?;
                 Ok::<_, io::Error>(Frame {
-                    request,
+                    request: decode_frame(&mut reader, n).await?,
                     _bytes: bytes,
                 })
             };
-            let frame = tokio::time::timeout(Duration::from_secs(60), next).await??;
-            slot.send(frame);
+            slot.send(tokio::time::timeout(Duration::from_secs(60), next).await??);
         }
         Ok(())
     };
@@ -157,14 +139,12 @@ async fn session(
         let mut deferred = None;
         loop {
             let first = match deferred.take() {
-                Some(frame) => frame,
+                Some(f) => f,
                 None => received
                     .recv()
                     .await
                     .ok_or_else(|| invalid("WAL reader closed"))?,
             };
-            // Never delay a lone write. Drain only what arrived during the
-            // previous sync, and keep promises and discontinuities separate.
             let mut batch = vec![first];
             while pipeline && batch.len() < WINDOW {
                 let Ok(next) = received.try_recv() else {
@@ -188,65 +168,59 @@ async fn session(
             }
         }
     };
-    tokio::select! { result = read => result, result = respond => result }
+    tokio::select! { r = read => r, r = respond => r }
 }
-
-/// Serve a private voter on an authenticated TLS listener. Its directory is
-/// exclusive to this process. A failed write or sync stops the voter before
-/// another acknowledgement can be sent.
 pub async fn serve(addr: SocketAddr, directory: &Path, tls: TlsAcceptor) -> io::Result<()> {
     let mut journal = journal::Journal::open(directory)?;
     let mut cfg = (**tls.config()).clone();
     cfg.alpn_protocols = vec![STREAM.to_vec()];
     let tls = TlsAcceptor::from(Arc::new(cfg));
-    let budget = Arc::new(Semaphore::new(MAX_FRAME * 2));
-    let listener = TcpListener::bind(addr).await?;
-    let (tx, mut rx) = mpsc::channel::<Job>(32);
+    let (budget, listener, (tx, mut rx)) = (
+        Arc::new(Semaphore::new(MAX_FRAME * 2)),
+        TcpListener::bind(addr).await?,
+        mpsc::channel::<Job>(32),
+    );
     let mut writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
         while let Some((batch, done)) = rx.blocking_recv() {
-            let reply = journal.execute_batch(batch.iter().map(|f| &f.request))?;
-            let _ = done.send(reply);
+            let _ = done.send(journal.execute_batch(batch.iter().map(|f| &f.request))?);
         }
         Ok(())
     });
-    let connections = Arc::new(Semaphore::new(16));
+    let conns = Arc::new(Semaphore::new(16));
     tracing::info!(%addr, "WAL voter listening");
     loop {
-        let incoming = tokio::select! {
-            result = &mut writer => return result?,
-            incoming = listener.accept() => incoming,
-        };
-        let (tcp, peer) = incoming?;
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let (tcp, peer) =
+            tokio::select! { r = &mut writer => return r?, inc = listener.accept() => inc }?;
+        let Ok(permit) = conns.clone().try_acquire_owned() else {
             continue;
         };
         let (tx, tls, budget) = (tx.clone(), tls.clone(), budget.clone());
         tokio::spawn(async move {
-            let _permit = permit;
-            let session: io::Result<()> = async {
+            let _p = permit;
+            let res: io::Result<()> = async {
                 tcp.set_nodelay(true)?;
                 let stream =
                     tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
-                let pipeline = stream.get_ref().1.alpn_protocol() == Some(STREAM);
-                session(stream, pipeline, tx, budget).await
+                let pipe = stream.get_ref().1.alpn_protocol() == Some(STREAM);
+                session(stream, pipe, tx, budget).await
             }
             .await;
-            if let Err(error) = session {
+            if let Err(error) = res {
                 tracing::debug!(%peer, %error, "WAL voter session ended");
             }
         });
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn queued_appends_share_a_reply_but_a_new_promise_is_a_barrier() {
-        let (mut client, server) = tokio::io::duplex(4096);
-        let (tx, mut jobs) = mpsc::channel(4);
-        let budget = Arc::new(Semaphore::new(4096));
+        let ((mut client, server), (tx, mut jobs), budget) = (
+            tokio::io::duplex(4096),
+            mpsc::channel(4),
+            Arc::new(Semaphore::new(4096)),
+        );
         let task = tokio::spawn(session(server, true, tx, budget.clone()));
         let append = |first| Request::Append {
             epoch: 1,
@@ -267,15 +241,14 @@ mod tests {
             after: 0,
             expected: Some(9),
         };
-        let mut remaining = budget.available_permits();
+        let mut rem = budget.available_permits();
         for req in [append(2), append(3), promise, append(4)] {
-            let frame = encode(&req).unwrap();
-            remaining -= frame.len() - 4;
-            client.write_all(&frame).await.unwrap();
+            let f = encode(&req).unwrap();
+            rem -= f.len() - 4;
+            client.write_all(&f).await.unwrap();
         }
-        // Hold the disk reply until all four later frames are in the voter.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while budget.available_permits() != remaining {
+            while budget.available_permits() != rem {
                 tokio::task::yield_now().await;
             }
         })

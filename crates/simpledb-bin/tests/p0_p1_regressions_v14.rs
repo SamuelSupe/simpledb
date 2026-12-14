@@ -10,12 +10,16 @@ use simpledb_common::config::{
     AuthConfig, AzblobConfig, GcsConfig, ObjectStoreConfig, OidcConfig, OssConfig, R2Config,
     S3Config, StorageConfig, TxnConfig, redact_storage_uri,
 };
-use simpledb_common::{Datum, Durability, IsolationLevel, TenantContext, TenantQuota, now_unix_secs};
+use simpledb_common::{
+    Datum, Durability, IsolationLevel, TenantContext, TenantQuota, now_unix_secs,
+};
 use simpledb_router::{CellPool, RouterOptions, start_router_node_with_options};
 use simpledb_sdk::{RetryPolicy, SimpleDbClient, TxOptions};
 use simpledb_server::auth_quota::QuotaEnforcer;
 use simpledb_server::oidc::{OidcVerifier, sign_hs256_jwt};
-use simpledb_server::{ServerOptions, start_primary_node, start_primary_node_with_options, start_replica_node};
+use simpledb_server::{
+    ServerOptions, start_primary_node, start_primary_node_with_options, start_replica_node,
+};
 use simpledb_storage::wal::WalSegment;
 use simpledb_storage::{PrimaryStorage, StorageEngine};
 
@@ -120,10 +124,22 @@ async fn test_wal_v4_required_manifest_id_and_primary_helpers() {
     assert!(advanced >= cur + 100);
     assert!(primary.visible_lsn() >= cur + 100);
 
-    primary.pin_snapshot("migration_stale_1".into(), 1).await.unwrap();
-    primary.pin_snapshot("pitr_clone_stale_2".into(), 1).await.unwrap();
-    primary.pin_snapshot("user_keep_pin".into(), 1).await.unwrap();
-    let cleared = primary.clear_orphan_pins(&["migration_", "pitr_clone_"]).await.unwrap();
+    primary
+        .pin_snapshot("migration_stale_1".into(), 1)
+        .await
+        .unwrap();
+    primary
+        .pin_snapshot("pitr_clone_stale_2".into(), 1)
+        .await
+        .unwrap();
+    primary
+        .pin_snapshot("user_keep_pin".into(), 1)
+        .await
+        .unwrap();
+    let cleared = primary
+        .clear_orphan_pins(&["migration_", "pitr_clone_"])
+        .await
+        .unwrap();
     assert_eq!(cleared, 2);
     let _ = primary.unpin_snapshot("user_keep_pin").await;
     primary.graceful_shutdown().await.unwrap();
@@ -140,7 +156,10 @@ async fn test_quota_enforcer_zero_rate_oversized_batch_and_concurrency_order() {
         max_concurrent_queries: 10,
         ..TenantQuota::default()
     };
-    assert!(enforcer.acquire(&t, false).is_err(), "max_qps=0 must reject immediately");
+    assert!(
+        enforcer.acquire(&t, false).is_err(),
+        "max_qps=0 must reject immediately"
+    );
 
     t.tenant_id = 102;
     t.quota = TenantQuota {
@@ -150,7 +169,10 @@ async fn test_quota_enforcer_zero_rate_oversized_batch_and_concurrency_order() {
         ..TenantQuota::default()
     };
     assert!(enforcer.acquire(&t, false).is_ok());
-    assert!(enforcer.acquire(&t, true).is_err(), "max_write_qps=0 must reject writes immediately");
+    assert!(
+        enforcer.acquire(&t, true).is_err(),
+        "max_write_qps=0 must reject writes immediately"
+    );
 
     // Batch exceeding burst window (cost > max_qps) must be rejected per BUG-N7 burst limit
     t.tenant_id = 103;
@@ -160,8 +182,14 @@ async fn test_quota_enforcer_zero_rate_oversized_batch_and_concurrency_order() {
         max_concurrent_queries: 10,
         ..TenantQuota::default()
     };
-    assert!(enforcer.acquire_n(&t, false, 25).is_err(), "batch cost > max_qps must be rejected");
-    assert!(enforcer.acquire_n(&t, false, 5).is_ok(), "batch within max_qps must succeed");
+    assert!(
+        enforcer.acquire_n(&t, false, 25).is_err(),
+        "batch cost > max_qps must be rejected"
+    );
+    assert!(
+        enforcer.acquire_n(&t, false, 5).is_ok(),
+        "batch within max_qps must succeed"
+    );
 
     // Concurrency rejection must NOT burn QPS tokens
     t.tenant_id = 104;
@@ -173,10 +201,16 @@ async fn test_quota_enforcer_zero_rate_oversized_batch_and_concurrency_order() {
     };
     let g1 = enforcer.acquire(&t, false).unwrap();
     for _ in 0..5 {
-        assert!(enforcer.acquire(&t, false).is_err(), "2nd concurrent request must be rejected");
+        assert!(
+            enforcer.acquire(&t, false).is_err(),
+            "2nd concurrent request must be rejected"
+        );
     }
     drop(g1);
-    assert!(enforcer.acquire(&t, false).is_ok(), "QPS token must remain available after concurrency rejections");
+    assert!(
+        enforcer.acquire(&t, false).is_ok(),
+        "QPS token must remain available after concurrency rejections"
+    );
 }
 
 #[tokio::test]
@@ -230,7 +264,10 @@ async fn test_server_security_idempotency_batch_prepare_and_replica_dos_guard() 
         "c1",
         mem_cfg(),
         TxnConfig::default(),
-        AuthConfig { auth_enabled: true, admin_token: Some(admin_tok.clone()) },
+        AuthConfig {
+            auth_enabled: true,
+            admin_token: Some(admin_tok.clone()),
+        },
         ServerOptions::default(),
     )
     .await
@@ -358,7 +395,11 @@ async fn test_server_security_idempotency_batch_prepare_and_replica_dos_guard() 
         .send()
         .await
         .unwrap();
-    assert_eq!(pe2.status(), StatusCode::BAD_REQUEST, "re-prepared stmt with different SQL must fail idempotency hash check");
+    assert_eq!(
+        pe2.status(),
+        StatusCode::BAD_REQUEST,
+        "re-prepared stmt with different SQL must fail idempotency hash check"
+    );
 
     // SRV-P0-3: /v1/query/batch PREPARE + EXECUTE write must be blocked for ReadOnly key, while PREPARE + EXECUTE SELECT succeeds!
     let batch_write_ro = http
@@ -399,7 +440,10 @@ async fn test_server_security_idempotency_batch_prepare_and_replica_dos_guard() 
         "c1",
         rep_cfg,
         TxnConfig::default(),
-        AuthConfig { auth_enabled: true, admin_token: Some(admin_tok) },
+        AuthConfig {
+            auth_enabled: true,
+            admin_token: Some(admin_tok),
+        },
         None,
     )
     .await
@@ -414,8 +458,14 @@ async fn test_server_security_idempotency_batch_prepare_and_replica_dos_guard() 
         .send()
         .await
         .unwrap();
-    assert!(dos_resp.status() == StatusCode::UNAUTHORIZED || dos_resp.status() == StatusCode::NOT_FOUND);
-    assert!(t0.elapsed() < Duration::from_secs(1), "unauthenticated huge min_lsn must fail fast, took {:?}", t0.elapsed());
+    assert!(
+        dos_resp.status() == StatusCode::UNAUTHORIZED || dos_resp.status() == StatusCode::NOT_FOUND
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "unauthenticated huge min_lsn must fail fast, took {:?}",
+        t0.elapsed()
+    );
 
     replica.shutdown().await;
     primary.shutdown().await;
@@ -434,20 +484,65 @@ async fn test_sql_p0_p1_regressions() {
     .unwrap();
     let sql = node.state.sql();
     let t = TenantContext::default_tenant();
-    let opts = || simpledb_sql::QueryRequestOpts { durability: Durability::Sync, ..Default::default() };
+    let opts = || simpledb_sql::QueryRequestOpts {
+        durability: Durability::Sync,
+        ..Default::default()
+    };
 
     // 1. FastPlan must NOT bypass DELETE ... USING!
-    sql.execute(&t, opts(), "CREATE TABLE du_a (id INT PRIMARY KEY, v INT)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "CREATE TABLE du_b (id INT PRIMARY KEY)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "INSERT INTO du_a VALUES (1, 10), (2, 20), (3, 30)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "INSERT INTO du_b VALUES (2)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "DELETE FROM du_a USING du_a JOIN du_b ON du_a.id = du_b.id WHERE du_a.id = 2", &[]).await.unwrap();
-    let r = sql.execute(&t, opts(), "SELECT id FROM du_a ORDER BY id", &[]).await.unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE TABLE du_a (id INT PRIMARY KEY, v INT)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(&t, opts(), "CREATE TABLE du_b (id INT PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "INSERT INTO du_a VALUES (1, 10), (2, 20), (3, 30)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(&t, opts(), "INSERT INTO du_b VALUES (2)", &[])
+        .await
+        .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "DELETE FROM du_a USING du_a JOIN du_b ON du_a.id = du_b.id WHERE du_a.id = 2",
+        &[],
+    )
+    .await
+    .unwrap();
+    let r = sql
+        .execute(&t, opts(), "SELECT id FROM du_a ORDER BY id", &[])
+        .await
+        .unwrap();
     assert_eq!(r.rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(3)]]);
 
     // 2. Correlated IN subquery with Window function must NOT be mis-unnested
-    sql.execute(&t, opts(), "CREATE TABLE scores (id INT PRIMARY KEY, grp INT, val INT)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "INSERT INTO scores VALUES (1, 1, 10), (2, 1, 30), (3, 2, 50), (4, 2, 20)", &[]).await.unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE TABLE scores (id INT PRIMARY KEY, grp INT, val INT)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "INSERT INTO scores VALUES (1, 1, 10), (2, 1, 30), (3, 2, 50), (4, 2, 20)",
+        &[],
+    )
+    .await
+    .unwrap();
     let w = sql.execute(
         &t,
         opts(),
@@ -467,40 +562,160 @@ async fn test_sql_p0_p1_regressions() {
     assert_eq!(gb.rows[0][2], Datum::Int64(50));
 
     // 4. MultiValued index pushdown: scalar JSON & fractional numeric range must NOT silently drop rows
-    sql.execute(&t, opts(), "CREATE TABLE mv_t (id INT PRIMARY KEY, doc JSON NOT NULL)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "CREATE INDEX idx_mv ON mv_t ((CAST(doc->'$.nums' AS SIGNED ARRAY)))", &[]).await.unwrap();
-    sql.execute(&t, opts(), r#"INSERT INTO mv_t VALUES (1, '{"nums": 5}'), (2, '{"nums": [1, 2, 5]}')"#, &[]).await.unwrap();
-    let mv_scalar = sql.execute(&t, opts(), "SELECT id FROM mv_t WHERE JSON_CONTAINS(doc->'$.nums', '5') ORDER BY id", &[]).await.unwrap();
-    assert_eq!(mv_scalar.rows, vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]], "JSON_CONTAINS on JSON scalar must not be dropped by MV index");
-    let mv_frac = sql.execute(&t, opts(), "SELECT id FROM mv_t WHERE 1.5 MEMBER OF(doc->'$.nums')", &[]).await.unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE TABLE mv_t (id INT PRIMARY KEY, doc JSON NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE INDEX idx_mv ON mv_t ((CAST(doc->'$.nums' AS SIGNED ARRAY)))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        r#"INSERT INTO mv_t VALUES (1, '{"nums": 5}'), (2, '{"nums": [1, 2, 5]}')"#,
+        &[],
+    )
+    .await
+    .unwrap();
+    let mv_scalar = sql
+        .execute(
+            &t,
+            opts(),
+            "SELECT id FROM mv_t WHERE JSON_CONTAINS(doc->'$.nums', '5') ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mv_scalar.rows,
+        vec![vec![Datum::Int64(1)], vec![Datum::Int64(2)]],
+        "JSON_CONTAINS on JSON scalar must not be dropped by MV index"
+    );
+    let mv_frac = sql
+        .execute(
+            &t,
+            opts(),
+            "SELECT id FROM mv_t WHERE 1.5 MEMBER OF(doc->'$.nums')",
+            &[],
+        )
+        .await
+        .unwrap();
     assert!(mv_frac.rows.is_empty());
 
     // 5. StrictSnapshot InvertedIndexScan sees newly inserted JSON path allocated in same transaction
-    sql.execute(&t, opts(), "CREATE TABLE inv_tx (id INT PRIMARY KEY, payload JSON NOT NULL)", &[]).await.unwrap();
-    sql.execute(&t, opts(), "CREATE INDEX idx_inv_tx ON inv_tx (payload) USING INVERTED", &[]).await.unwrap();
-    let (tok, _) = sql.txn_manager().begin(&t, IsolationLevel::StrictSnapshot, false).unwrap();
-    let tx_opts = || simpledb_sql::QueryRequestOpts { tx_id: Some(tok.tx_id), durability: Durability::Sync, ..Default::default() };
-    sql.execute(&t, tx_opts(), r#"INSERT INTO inv_tx VALUES (1, '{"brand_new_key_v14": "eureka"}')"#, &[]).await.unwrap();
-    let inv_res = sql.execute(&t, tx_opts(), "SELECT id FROM inv_tx WHERE payload->>'$.brand_new_key_v14' = 'eureka'", &[]).await.unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE TABLE inv_tx (id INT PRIMARY KEY, payload JSON NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        opts(),
+        "CREATE INDEX idx_inv_tx ON inv_tx (payload) USING INVERTED",
+        &[],
+    )
+    .await
+    .unwrap();
+    let (tok, _) = sql
+        .txn_manager()
+        .begin(&t, IsolationLevel::StrictSnapshot, false)
+        .unwrap();
+    let tx_opts = || simpledb_sql::QueryRequestOpts {
+        tx_id: Some(tok.tx_id),
+        durability: Durability::Sync,
+        ..Default::default()
+    };
+    sql.execute(
+        &t,
+        tx_opts(),
+        r#"INSERT INTO inv_tx VALUES (1, '{"brand_new_key_v14": "eureka"}')"#,
+        &[],
+    )
+    .await
+    .unwrap();
+    let inv_res = sql
+        .execute(
+            &t,
+            tx_opts(),
+            "SELECT id FROM inv_tx WHERE payload->>'$.brand_new_key_v14' = 'eureka'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(inv_res.rows, vec![vec![Datum::Int64(1)]]);
-    sql.txn_manager().commit(t.tenant_id, tok.tx_id, Durability::Sync, None).await.unwrap();
+    sql.txn_manager()
+        .commit(t.tenant_id, tok.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
 
     // 6. ALTER TABLE ADD/MODIFY COLUMN rejects unsupported constraints instead of silently dropping them
-    assert!(sql.execute(&t, opts(), "ALTER TABLE du_a ADD COLUMN u INT UNIQUE", &[]).await.is_err());
-    assert!(sql.execute(&t, opts(), "ALTER TABLE du_a MODIFY COLUMN v INT UNIQUE", &[]).await.is_err());
+    assert!(
+        sql.execute(&t, opts(), "ALTER TABLE du_a ADD COLUMN u INT UNIQUE", &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        sql.execute(
+            &t,
+            opts(),
+            "ALTER TABLE du_a MODIFY COLUMN v INT UNIQUE",
+            &[]
+        )
+        .await
+        .is_err()
+    );
 
     // 7. Interactive tx statement rollback on error releases newly acquired row locks
-    let (tok1, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
-    let (tok2, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
-    let t1_opts = simpledb_sql::QueryRequestOpts { tx_id: Some(tok1.tx_id), ..opts() };
-    let t2_opts = simpledb_sql::QueryRequestOpts { tx_id: Some(tok2.tx_id), ..opts() };
+    let (tok1, _) = sql
+        .txn_manager()
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let (tok2, _) = sql
+        .txn_manager()
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let t1_opts = simpledb_sql::QueryRequestOpts {
+        tx_id: Some(tok1.tx_id),
+        ..opts()
+    };
+    let t2_opts = simpledb_sql::QueryRequestOpts {
+        tx_id: Some(tok2.tx_id),
+        ..opts()
+    };
     // Cause a mid-statement error (duplicate PK on row 2 after locking/mutating row 1)
-    let err = sql.execute(&t, t1_opts.clone(), "UPDATE du_a SET id = 3 WHERE id = 1", &[]).await;
+    let err = sql
+        .execute(
+            &t,
+            t1_opts.clone(),
+            "UPDATE du_a SET id = 3 WHERE id = 1",
+            &[],
+        )
+        .await;
     assert!(err.is_err());
     // Tx2 must be able to immediately update id=1 without being blocked by a leaked lock from Tx1's failed statement!
-    sql.execute(&t, t2_opts, "UPDATE du_a SET v = 999 WHERE id = 1", &[]).await.unwrap();
-    sql.txn_manager().commit(t.tenant_id, tok2.tx_id, Durability::Sync, None).await.unwrap();
-    sql.txn_manager().rollback(t.tenant_id, tok1.tx_id).await.unwrap();
+    sql.execute(&t, t2_opts, "UPDATE du_a SET v = 999 WHERE id = 1", &[])
+        .await
+        .unwrap();
+    sql.txn_manager()
+        .commit(t.tenant_id, tok2.tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    sql.txn_manager()
+        .rollback(t.tenant_id, tok1.tx_id)
+        .await
+        .unwrap();
 
     node.shutdown().await;
 }
@@ -520,12 +735,19 @@ async fn test_router_authoritative_primary_and_empty_admin_token_fail_closed() {
         "127.0.0.1:0".parse().unwrap(),
         "http://127.0.0.1:4001".into(),
         vec![],
-        RouterOptions { admin_token: Some(String::new()), ..Default::default() },
+        RouterOptions {
+            admin_token: Some(String::new()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
     let http = reqwest::Client::new();
-    let r1 = http.get(format!("{}/v1/router/topology", router.url())).send().await.unwrap();
+    let r1 = http
+        .get(format!("{}/v1/router/topology", router.url()))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
     let r2 = http
         .get(format!("{}/v1/router/topology", router.url()))
@@ -575,7 +797,9 @@ async fn test_sdk_trailing_429_after_503_commit_never_double_commits() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
 
     let cli = SimpleDbClient::builder(format!("http://{addr}"))
         .retry_policy(RetryPolicy {
@@ -598,7 +822,11 @@ async fn test_sdk_trailing_429_after_503_commit_never_double_commits() {
         })
         .await;
     assert!(res.is_err());
-    assert_eq!(closure_runs.load(Ordering::SeqCst), 1, "client.transaction() MUST NOT re-run closure after ambiguous 503 + trailing 429!");
+    assert_eq!(
+        closure_runs.load(Ordering::SeqCst),
+        1,
+        "client.transaction() MUST NOT re-run closure after ambiguous 503 + trailing 429!"
+    );
     assert_eq!(begin_calls.load(Ordering::SeqCst), 1);
     assert_eq!(commit_calls.load(Ordering::SeqCst), 2);
     srv.abort();

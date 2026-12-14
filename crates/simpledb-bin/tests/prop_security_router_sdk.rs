@@ -11,7 +11,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
+use simpledb_common::config::{
+    AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig,
+};
 use simpledb_common::{Datum, now_unix_secs};
 use simpledb_router::{
     CellPool, PersistedCellSpec, PersistedRouterTopology, RouterDirectory, decide_routing,
@@ -24,7 +26,8 @@ use simpledb_storage::ObjectStoreClient;
 use tokio::net::TcpListener;
 
 fn sign_es256(claims: &Value, kp: &EcdsaKeyPair, kid: &str) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT", "kid": kid })).unwrap());
+    let hdr = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT", "kid": kid })).unwrap());
     let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
     let input = format!("{hdr}.{pay}");
     let sig = kp.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
@@ -102,6 +105,7 @@ proptest! {
                 tenant_bindings: Default::default(),
                 write_nonce: None,
                 prev_nonce: None,
+                recent_nonces: Vec::new(),
             };
             store.put(&router_topology_version_path(latest_rev), Bytes::from(serde_json::to_vec(&topo).unwrap())).await.unwrap();
             let synced = dir.sync_topology_from_store().await.unwrap();

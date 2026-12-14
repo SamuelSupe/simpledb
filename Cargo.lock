@@ -3350,7 +3350,6 @@ dependencies = [
 name = "simpledb-catalog"
 version = "1.8.0"
 dependencies = [
- "bincode",
  "bytes",
  "dashmap",
  "hex",
@@ -3393,6 +3392,7 @@ dependencies = [
  "chrono",
  "hex",
  "proptest",
+ "regex",
  "rust_decimal",
  "serde",
  "serde_json",

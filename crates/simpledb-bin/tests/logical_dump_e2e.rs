@@ -38,7 +38,9 @@ fn resolve_cli_bin() -> PathBuf {
     );
 }
 
-async fn start_test_primary(blob_inline_threshold_bytes: usize) -> (RunningNode, tempfile::TempDir) {
+async fn start_test_primary(
+    blob_inline_threshold_bytes: usize,
+) -> (RunningNode, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let scfg = StorageConfig {
         object_store: ObjectStoreConfig::LocalFs {
@@ -223,7 +225,14 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
     let out_sql = tokio::task::spawn_blocking({
         let url = url.clone();
         let sql_str = sql_str.clone();
-        move || run_cli(&["dump", "--url", &url, "--format", "sql", "--output", &sql_str], &[])
+        move || {
+            run_cli(
+                &[
+                    "dump", "--url", &url, "--format", "sql", "--output", &sql_str,
+                ],
+                &[],
+            )
+        }
     })
     .await
     .unwrap();
@@ -237,7 +246,14 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
     let out_jsonl = tokio::task::spawn_blocking({
         let url = url.clone();
         let jsonl_str = jsonl_str.clone();
-        move || run_cli(&["dump", "--url", &url, "--format", "jsonl", "--output", &jsonl_str], &[])
+        move || {
+            run_cli(
+                &[
+                    "dump", "--url", &url, "--format", "jsonl", "--output", &jsonl_str,
+                ],
+                &[],
+            )
+        }
     })
     .await
     .unwrap();
@@ -249,7 +265,12 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
     );
 
     // No lingering dump pins
-    let pins = node.state.current_runtime().sql.storage().pinned_snapshots();
+    let pins = node
+        .state
+        .current_runtime()
+        .sql
+        .storage()
+        .pinned_snapshots();
     assert!(
         !pins.iter().any(|(n, _)| n.starts_with("dump_")),
         "dump pins must be released after dump, found: {pins:?}"
@@ -319,7 +340,11 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
 
     for db in ["restore_sql", "restore_jsonl"] {
         let cnt = exec_sql(&node, db, "SELECT COUNT(*) FROM repro_docs").await;
-        assert_eq!(cnt.rows[0][0], Datum::Int64(20_000), "row count mismatch in {db}");
+        assert_eq!(
+            cnt.rows[0][0],
+            Datum::Int64(20_000),
+            "row count mismatch in {db}"
+        );
         let mut lo = 1i64;
         while lo <= 20_000 {
             let hi = (lo + 999).min(20_000);
@@ -352,7 +377,10 @@ async fn test_dump_load_20k_repro_default_64mib_quota_and_scaling_peak_memory() 
     let (rows_20k, batches_20k, peak_20k) =
         scan_table_via_dump_api(&http, &url, "default", "repro_docs").await;
     assert_eq!(rows_20k, 20_000);
-    assert!(batches_20k >= 20, "expected multi-batch scan for 20k rows, got {batches_20k}");
+    assert!(
+        batches_20k >= 20,
+        "expected multi-batch scan for 20k rows, got {batches_20k}"
+    );
     assert!(
         peak_20k <= 8 * 1024 * 1024,
         "peak batch memory for 20k rows ({peak_20k}) must stay bounded well under 64 MiB"
@@ -474,13 +502,21 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
         exec_sql(
             &node,
             "default",
-            &format!("INSERT INTO child_ref (cid, parent_id, label) VALUES ({id}, {id}, 'child-{id}')"),
+            &format!(
+                "INSERT INTO child_ref (cid, parent_id, label) VALUES ({id}, {id}, 'child-{id}')"
+            ),
         )
         .await;
     }
 
     // Flush memtable so baseline data spans SSTs before concurrent writes + compaction
-    node.state.current_runtime().sql.storage().flush_memtable().await.unwrap();
+    node.state
+        .current_runtime()
+        .sql
+        .storage()
+        .flush_memtable()
+        .await
+        .unwrap();
 
     // 1. Deterministic step-by-step session test: pin snapshot, mutate & compact mid-dump, finish dump
     let sess: Value = http
@@ -498,9 +534,16 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     let snap_lsn = sess["as_of_lsn"].as_u64().unwrap();
 
     // Pin must exist in manifest right now
-    let pins_active = node.state.current_runtime().sql.storage().pinned_snapshots();
+    let pins_active = node
+        .state
+        .current_runtime()
+        .sql
+        .storage()
+        .pinned_snapshots();
     assert!(
-        pins_active.iter().any(|(n, l)| n == &format!("dump_{sid}") && *l == snap_lsn),
+        pins_active
+            .iter()
+            .any(|(n, l)| n == &format!("dump_{sid}") && *l == snap_lsn),
         "expected active dump pin at snap_lsn={snap_lsn}, got {pins_active:?}"
     );
 
@@ -520,14 +563,42 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     assert!(page1["has_more"].as_bool().unwrap());
 
     // Now perform heavy concurrent mutations (INSERT, UPDATE, DELETE, DDL) AND forced compaction!
-    exec_sql(&node, "default", "UPDATE orders_cpk SET note = 'MUTATED' WHERE seq <= 40").await;
+    exec_sql(
+        &node,
+        "default",
+        "UPDATE orders_cpk SET note = 'MUTATED' WHERE seq <= 40",
+    )
+    .await;
     exec_sql(&node, "default", "DELETE FROM orders_cpk WHERE seq > 40").await;
-    exec_sql(&node, "default", "INSERT INTO orders_cpk (tenant_k, seq, note) VALUES ('zeta', 999, 'post-snap')").await;
-    exec_sql(&node, "default", "UPDATE audit_nopk SET msg = 'MUTATED-NOPK'").await;
-    exec_sql(&node, "default", "DELETE FROM audit_nopk WHERE tag IN ('tag-001', 'tag-050', 'tag-080')").await;
-    exec_sql(&node, "default", "INSERT INTO audit_nopk (tag, msg, raw_bin) VALUES ('tag-999', 'post', X'DEADBEEF')").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO orders_cpk (tenant_k, seq, note) VALUES ('zeta', 999, 'post-snap')",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "UPDATE audit_nopk SET msg = 'MUTATED-NOPK'",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "DELETE FROM audit_nopk WHERE tag IN ('tag-001', 'tag-050', 'tag-080')",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO audit_nopk (tag, msg, raw_bin) VALUES ('tag-999', 'post', X'DEADBEEF')",
+    )
+    .await;
     exec_sql(&node, "default", "DELETE FROM child_ref WHERE cid > 15").await;
-    let mutated_json = format!(r#"{{"id":1,"ver":"v2-mutated","pad":"{}"}}"#, "M".repeat(1024));
+    let mutated_json = format!(
+        r#"{{"id":1,"ver":"v2-mutated","pad":"{}"}}"#,
+        "M".repeat(1024)
+    );
     node.state
         .current_runtime()
         .sql
@@ -540,16 +611,30 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
         .await
         .unwrap();
     exec_sql(&node, "default", "DELETE FROM big_fields WHERE id > 15").await;
-    exec_sql(&node, "default", "CREATE TABLE post_snap_table (k BIGINT PRIMARY KEY)").await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE post_snap_table (k BIGINT PRIMARY KEY)",
+    )
+    .await;
     exec_sql(&node, "default", "DROP VIEW v_orders_a").await;
 
     // Force multiple compactions while dump session holds pin!
     for _ in 0..2 {
-        let comp = http.post(format!("{url}/v1/admin/compact")).send().await.unwrap();
+        let comp = http
+            .post(format!("{url}/v1/admin/compact"))
+            .send()
+            .await
+            .unwrap();
         assert!(comp.status().is_success());
     }
     assert!(
-        node.state.current_runtime().sql.storage().min_retained_gc_ts() <= snap_lsn,
+        node.state
+            .current_runtime()
+            .sql
+            .storage()
+            .min_retained_gc_ts()
+            <= snap_lsn,
         "compaction must not advance min_retained_gc_ts past pinned dump snap_lsn={snap_lsn}"
     );
 
@@ -575,7 +660,11 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
             None
         };
     }
-    assert_eq!(cpk_rows.len(), 180, "composite PK dump must contain all 180 snapshot rows");
+    assert_eq!(
+        cpk_rows.len(),
+        180,
+        "composite PK dump must contain all 180 snapshot rows"
+    );
     for r in &cpk_rows {
         let tk = r[0].as_str().unwrap();
         let seq = r[1].as_i64().unwrap();
@@ -669,10 +758,19 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     );
 
     // Verify orders_cpk (composite PK)
-    let r_cpk = exec_sql(&node, "snap_restored", "SELECT tenant_k, seq, note FROM orders_cpk ORDER BY tenant_k, seq").await;
+    let r_cpk = exec_sql(
+        &node,
+        "snap_restored",
+        "SELECT tenant_k, seq, note FROM orders_cpk ORDER BY tenant_k, seq",
+    )
+    .await;
     assert_eq!(r_cpk.rows.len(), 180);
     for (idx, r) in r_cpk.rows.iter().enumerate() {
-        let tk = match idx / 60 { 0 => "alpha", 1 => "beta", _ => "gamma" };
+        let tk = match idx / 60 {
+            0 => "alpha",
+            1 => "beta",
+            _ => "gamma",
+        };
         let seq = (idx % 60 + 1) as i64;
         assert_eq!(r[0], Datum::String(tk.into()));
         assert_eq!(r[1], Datum::Int64(seq));
@@ -680,13 +778,21 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     }
 
     // Verify audit_nopk (implicit _rowid table)
-    let r_nopk = exec_sql(&node, "snap_restored", "SELECT tag, msg, raw_bin FROM audit_nopk ORDER BY tag").await;
+    let r_nopk = exec_sql(
+        &node,
+        "snap_restored",
+        "SELECT tag, msg, raw_bin FROM audit_nopk ORDER BY tag",
+    )
+    .await;
     assert_eq!(r_nopk.rows.len(), 80);
     for i in 1..=80i64 {
         let row = &r_nopk.rows[(i - 1) as usize];
         assert_eq!(row[0], Datum::String(format!("tag-{i:03}")));
         assert_eq!(row[1], Datum::String(format!("msg-v1-{i}")));
-        assert_eq!(row[2], Datum::Bytes(vec![(i as u8).wrapping_mul(7); 512].into()));
+        assert_eq!(
+            row[2],
+            Datum::Bytes(vec![(i as u8).wrapping_mul(7); 512].into())
+        );
     }
 
     // Verify big_fields (large TEXT, BLOB, off-page JSON, generated column) & child_ref (FK)
@@ -701,7 +807,10 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
         let row = &r_big.rows[(id - 1) as usize];
         assert_eq!(row[0], Datum::Int64(id));
         assert_eq!(row[1], Datum::String(make_text_field("TXT", id, 4096)));
-        assert_eq!(row[2], Datum::Bytes(vec![(id as u8).wrapping_add(13); 2048].into()));
+        assert_eq!(
+            row[2],
+            Datum::Bytes(vec![(id as u8).wrapping_add(13); 2048].into())
+        );
         assert_eq!(row[3], Datum::String("v1".into()));
         assert_eq!(row[4], Datum::Int64(4096));
     }
@@ -716,7 +825,10 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     assert_eq!(r_trig.rows[0][0], Datum::String("trg_child_ins".into()));
     let r_tables = exec_sql(&node, "snap_restored", "SHOW TABLES").await;
     assert!(
-        !r_tables.rows.iter().any(|r| r[0] == Datum::String("post_snap_table".into())),
+        !r_tables
+            .rows
+            .iter()
+            .any(|r| r[0] == Datum::String("post_snap_table".into())),
         "post-snapshot table must not appear in restored snapshot"
     );
 
@@ -750,7 +862,10 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
                     )
                     .await;
                 if n % 5 == 0 {
-                    let _ = http_bg.post(format!("{url_bg}/v1/admin/compact")).send().await;
+                    let _ = http_bg
+                        .post(format!("{url_bg}/v1/admin/compact"))
+                        .send()
+                        .await;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -763,7 +878,15 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
         let live_dump_str = live_dump_str.clone();
         move || {
             run_cli(
-                &["dump", "--url", &url, "--format", "sql", "--output", &live_dump_str],
+                &[
+                    "dump",
+                    "--url",
+                    &url,
+                    "--format",
+                    "sql",
+                    "--output",
+                    &live_dump_str,
+                ],
                 &[("SIMPLEDB_DUMP_BATCH_ROWS", "10")],
             )
         }
@@ -782,22 +905,48 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     let load_live = tokio::task::spawn_blocking({
         let url = url.clone();
         let live_dump_str = live_dump_str.clone();
-        move || run_cli(&["load", "--url", &url, "--database", "live_restored", "--input", &live_dump_str], &[])
+        move || {
+            run_cli(
+                &[
+                    "load",
+                    "--url",
+                    &url,
+                    "--database",
+                    "live_restored",
+                    "--input",
+                    &live_dump_str,
+                ],
+                &[],
+            )
+        }
     })
     .await
     .unwrap();
     assert!(load_live.status.success());
 
     // 3. After pins are released, force compaction so snap_lsn is pruned, then verify --as-of-lsn fails cleanly!
-    exec_sql(&node, "default", "INSERT INTO post_snap_table (k) VALUES (1), (2)").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO post_snap_table (k) VALUES (1), (2)",
+    )
+    .await;
     http.post(format!("{url}/v1/admin/compact"))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    let gc_wm = node.state.current_runtime().sql.storage().min_retained_gc_ts();
-    assert!(gc_wm > snap_lsn, "compaction after unpin must advance GC watermark ({gc_wm} > {snap_lsn})");
+    let gc_wm = node
+        .state
+        .current_runtime()
+        .sql
+        .storage()
+        .min_retained_gc_ts();
+    assert!(
+        gc_wm > snap_lsn,
+        "compaction after unpin must advance GC watermark ({gc_wm} > {snap_lsn})"
+    );
 
     let original_backup_bytes = std::fs::read(&snap_sql).unwrap();
     let stale_out = tokio::task::spawn_blocking({
@@ -821,7 +970,10 @@ async fn test_dump_consistent_snapshot_under_concurrent_dml_and_compaction() {
     })
     .await
     .unwrap();
-    assert!(!stale_out.status.success(), "dump at pruned --as-of-lsn must exit non-zero");
+    assert!(
+        !stale_out.status.success(),
+        "dump at pruned --as-of-lsn must exit non-zero"
+    );
     let stale_err = String::from_utf8_lossy(&stale_out.stderr);
     assert!(
         stale_err.contains("compacted GC watermark") || stale_err.contains("pruned"),
@@ -882,8 +1034,16 @@ async fn test_dump_oversized_single_row_reports_table_and_row() {
     };
 
     // 1. Single-PK table with one normal row and one oversized row (id=42, 160 KiB TEXT -> scan+decode+ser > 256 KiB)
-    run_q("CREATE TABLE single_pk_big (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)", json!([])).await;
-    run_q("INSERT INTO single_pk_big (id, payload) VALUES (1, 'ok-small')", json!([])).await;
+    run_q(
+        "CREATE TABLE single_pk_big (id BIGINT PRIMARY KEY, payload TEXT NOT NULL)",
+        json!([]),
+    )
+    .await;
+    run_q(
+        "INSERT INTO single_pk_big (id, payload) VALUES (1, 'ok-small')",
+        json!([]),
+    )
+    .await;
     run_q(
         "INSERT INTO single_pk_big (id, payload) VALUES (?, ?)",
         json!([42, "Z".repeat(160 * 1024)]),
@@ -924,7 +1084,10 @@ async fn test_dump_oversized_single_row_reports_table_and_row() {
         stderr.contains("single_pk_big") && stderr.contains("id=42"),
         "error must report table name and PK row, got: {stderr}"
     );
-    assert_eq!(std::fs::read(&out_file).unwrap(), b"-- existing good backup\n");
+    assert_eq!(
+        std::fs::read(&out_file).unwrap(),
+        b"-- existing good backup\n"
+    );
     assert!(
         !node
             .state
@@ -971,7 +1134,9 @@ async fn test_dump_oversized_single_row_reports_table_and_row() {
     assert!(!res_cpk.status.success());
     let stderr_cpk = String::from_utf8_lossy(&res_cpk.stderr);
     assert!(
-        stderr_cpk.contains("comp_pk_big") && stderr_cpk.contains("k1='acme'") && stderr_cpk.contains("k2=77"),
+        stderr_cpk.contains("comp_pk_big")
+            && stderr_cpk.contains("k1='acme'")
+            && stderr_cpk.contains("k2=77"),
         "error must report composite PK table and full PK, got: {stderr_cpk}"
     );
 
@@ -979,7 +1144,11 @@ async fn test_dump_oversized_single_row_reports_table_and_row() {
     run_q("DROP TABLE comp_pk_big", json!([])).await;
     run_q("CREATE TABLE nopk_big (val TEXT NOT NULL)", json!([])).await;
     run_q("INSERT INTO nopk_big (val) VALUES ('small-1')", json!([])).await;
-    run_q("INSERT INTO nopk_big (val) VALUES (?)", json!(["Q".repeat(160 * 1024)])).await;
+    run_q(
+        "INSERT INTO nopk_big (val) VALUES (?)",
+        json!(["Q".repeat(160 * 1024)]),
+    )
+    .await;
     let res_nopk = tokio::task::spawn_blocking({
         let url = url.clone();
         let api_key = api_key.clone();
@@ -1039,7 +1208,12 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
             params.push(Datum::String(make_text_field("RES", id, 1024)));
         }
         rt.sql
-            .execute(&TenantContext::default_tenant(), QueryRequestOpts::default(), &sql, &params)
+            .execute(
+                &TenantContext::default_tenant(),
+                QueryRequestOpts::default(),
+                &sql,
+                &params,
+            )
             .await
             .unwrap();
     }
@@ -1050,7 +1224,20 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
     let init_dump = tokio::task::spawn_blocking({
         let url = url.clone();
         let backup_str = backup_str.clone();
-        move || run_cli(&["dump", "--url", &url, "--format", "sql", "--output", &backup_str], &[])
+        move || {
+            run_cli(
+                &[
+                    "dump",
+                    "--url",
+                    &url,
+                    "--format",
+                    "sql",
+                    "--output",
+                    &backup_str,
+                ],
+                &[],
+            )
+        }
     })
     .await
     .unwrap();
@@ -1105,7 +1292,10 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
         if !has_pin {
             break;
         }
-        assert!(Instant::now() < deadline, "abandoned dump session pin was not reclaimed before timeout");
+        assert!(
+            Instant::now() < deadline,
+            "abandoned dump session pin was not reclaimed before timeout"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Expired session scan must now fail
@@ -1117,19 +1307,39 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
         .unwrap();
     assert_eq!(expired_scan.status().as_u16(), 404);
     // Compaction can now advance min_retained_gc_ts past snap_lsn
-    exec_sql(&node, "default", "UPDATE resilient_tbl SET payload = 'after-timeout' WHERE id = 1").await;
+    exec_sql(
+        &node,
+        "default",
+        "UPDATE resilient_tbl SET payload = 'after-timeout' WHERE id = 1",
+    )
+    .await;
     http.post(format!("{url}/v1/admin/compact"))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(node.state.current_runtime().sql.storage().min_retained_gc_ts() > snap_lsn);
+    assert!(
+        node.state
+            .current_runtime()
+            .sql
+            .storage()
+            .min_retained_gc_ts()
+            > snap_lsn
+    );
 
     // 2. Kill CLI process (SIGKILL) mid-dump -> existing backup untouched, pin reclaimed by reaper
     let cli_bin = resolve_cli_bin();
     let mut child = Command::new(&cli_bin)
-        .args(["dump", "--url", &url, "--format", "sql", "--output", &backup_str])
+        .args([
+            "dump",
+            "--url",
+            &url,
+            "--format",
+            "sql",
+            "--output",
+            &backup_str,
+        ])
         .env("SIMPLEDB_DUMP_BATCH_ROWS", "1")
         .env("SIMPLEDB_DUMP_TTL_SECS", "1")
         .stdout(Stdio::null())
@@ -1152,8 +1362,14 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
     }
     let _ = child.kill();
     let kill_status = child.wait().unwrap();
-    assert!(saw_session, "expected to observe active dump session before SIGKILL");
-    assert!(!kill_status.success(), "SIGKILLed dump process must not report success");
+    assert!(
+        saw_session,
+        "expected to observe active dump session before SIGKILL"
+    );
+    assert!(
+        !kill_status.success(),
+        "SIGKILLed dump process must not report success"
+    );
     assert_eq!(
         std::fs::read(&backup_path).unwrap(),
         orig_backup,
@@ -1174,7 +1390,10 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
         if !has_dump_pin && node.state.dump_sessions.active_count() == 0 {
             break;
         }
-        assert!(Instant::now() < deadline_kill, "killed CLI dump pin was not reclaimed");
+        assert!(
+            Instant::now() < deadline_kill,
+            "killed CLI dump pin was not reclaimed"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Clean any leftover .tmp file from SIGKILL before disk-full test
@@ -1229,7 +1448,10 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| n.contains(".tmp."))
         .collect();
-    assert!(leftover_tmps.is_empty(), "temp file must be cleaned up on write error, found: {leftover_tmps:?}");
+    assert!(
+        leftover_tmps.is_empty(),
+        "temp file must be cleaned up on write error, found: {leftover_tmps:?}"
+    );
     // Snapshot pin must have been released immediately on write error!
     assert!(
         !node
@@ -1272,10 +1494,23 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
         String::from_utf8_lossy(&restore_old.stdout),
         String::from_utf8_lossy(&restore_old.stderr)
     );
-    let restored_cnt = exec_sql(&node, "verify_preserved", "SELECT COUNT(*) FROM resilient_tbl").await;
+    let restored_cnt = exec_sql(
+        &node,
+        "verify_preserved",
+        "SELECT COUNT(*) FROM resilient_tbl",
+    )
+    .await;
     assert_eq!(restored_cnt.rows[0][0], Datum::Int64(600));
-    let restored_row1 = exec_sql(&node, "verify_preserved", "SELECT payload FROM resilient_tbl WHERE id = 1").await;
-    assert_eq!(restored_row1.rows[0][0], Datum::String(make_text_field("RES", 1, 1024)));
+    let restored_row1 = exec_sql(
+        &node,
+        "verify_preserved",
+        "SELECT payload FROM resilient_tbl WHERE id = 1",
+    )
+    .await;
+    assert_eq!(
+        restored_row1.rows[0][0],
+        Datum::String(make_text_field("RES", 1, 1024))
+    );
 
     node.shutdown().await;
 }
@@ -1283,19 +1518,26 @@ async fn test_dump_abort_timeout_kill_and_disk_full_reclaim_pins_and_preserve_ba
 #[tokio::test]
 async fn test_dump_via_router_routes_to_primary_and_restores() {
     let (node, _data_dir) = start_test_primary(4096).await;
-    let router = simpledb_router::start_router_node(
-        "127.0.0.1:0".parse().unwrap(),
-        node.url(),
-        vec![],
-    )
-    .await
-    .unwrap();
+    let router =
+        simpledb_router::start_router_node("127.0.0.1:0".parse().unwrap(), node.url(), vec![])
+            .await
+            .unwrap();
     let work_dir = tempfile::tempdir().unwrap();
     let rurl = router.url();
 
-    exec_sql(&node, "default", "CREATE TABLE routed_t (k BIGINT PRIMARY KEY, v TEXT NOT NULL)").await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE routed_t (k BIGINT PRIMARY KEY, v TEXT NOT NULL)",
+    )
+    .await;
     for i in 1..=50i64 {
-        exec_sql(&node, "default", &format!("INSERT INTO routed_t (k, v) VALUES ({i}, 'val-{i}')")).await;
+        exec_sql(
+            &node,
+            "default",
+            &format!("INSERT INTO routed_t (k, v) VALUES ({i}, 'val-{i}')"),
+        )
+        .await;
     }
 
     let out_jsonl = work_dir.path().join("routed.jsonl");
@@ -1305,7 +1547,9 @@ async fn test_dump_via_router_routes_to_primary_and_restores() {
         let out_str = out_str.clone();
         move || {
             run_cli(
-                &["dump", "--url", &rurl, "--format", "jsonl", "--output", &out_str],
+                &[
+                    "dump", "--url", &rurl, "--format", "jsonl", "--output", &out_str,
+                ],
                 &[("SIMPLEDB_DUMP_BATCH_ROWS", "15")],
             )
         }
@@ -1334,12 +1578,30 @@ async fn test_dump_via_router_routes_to_primary_and_restores() {
     let load_out = tokio::task::spawn_blocking({
         let rurl = rurl.clone();
         let out_str = out_str.clone();
-        move || run_cli(&["load", "--url", &rurl, "--database", "routed_restored", "--input", &out_str], &[])
+        move || {
+            run_cli(
+                &[
+                    "load",
+                    "--url",
+                    &rurl,
+                    "--database",
+                    "routed_restored",
+                    "--input",
+                    &out_str,
+                ],
+                &[],
+            )
+        }
     })
     .await
     .unwrap();
     assert!(load_out.status.success());
-    let rows = exec_sql(&node, "routed_restored", "SELECT k, v FROM routed_t ORDER BY k").await;
+    let rows = exec_sql(
+        &node,
+        "routed_restored",
+        "SELECT k, v FROM routed_t ORDER BY k",
+    )
+    .await;
     assert_eq!(rows.rows.len(), 50);
     assert_eq!(rows.rows[49][1], Datum::String("val-50".into()));
 
@@ -1361,9 +1623,24 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
         "CREATE TABLE categories (id BIGINT PRIMARY KEY, parent_id BIGINT, name VARCHAR(64) NOT NULL, UNIQUE KEY uk_cat_name (name), CONSTRAINT fk_cat_parent FOREIGN KEY (parent_id) REFERENCES categories (id) ON DELETE SET NULL ON UPDATE CASCADE)",
     )
     .await;
-    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (100, NULL, 'root')").await;
-    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (1, 100, 'child-before-parent')").await;
-    exec_sql(&node, "default", "INSERT INTO categories (id, parent_id, name) VALUES (50, 1, 'grandchild')").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO categories (id, parent_id, name) VALUES (100, NULL, 'root')",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO categories (id, parent_id, name) VALUES (1, 100, 'child-before-parent')",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO categories (id, parent_id, name) VALUES (50, 1, 'grandchild')",
+    )
+    .await;
 
     // 2. Cross-table circular FKs: dept.mgr_id -> emp.id AND emp.dept_id -> dept.id
     exec_sql(
@@ -1378,8 +1655,18 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
         "CREATE TABLE emp (id BIGINT PRIMARY KEY, dept_id BIGINT, name VARCHAR(64) NOT NULL, CONSTRAINT fk_emp_dept FOREIGN KEY (dept_id) REFERENCES dept (id) ON DELETE CASCADE ON UPDATE RESTRICT)",
     )
     .await;
-    exec_sql(&node, "default", "INSERT INTO dept (id, mgr_id, name) VALUES (1, NULL, 'eng')").await;
-    exec_sql(&node, "default", "INSERT INTO emp (id, dept_id, name) VALUES (10, 1, 'alice')").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO dept (id, mgr_id, name) VALUES (1, NULL, 'eng')",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO emp (id, dept_id, name) VALUES (10, 1, 'alice')",
+    )
+    .await;
     exec_sql(&node, "default", "UPDATE dept SET mgr_id = 10 WHERE id = 1").await;
     exec_sql(
         &node,
@@ -1398,7 +1685,12 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
         let out = tokio::task::spawn_blocking({
             let url = url.clone();
             let out_str = out_str.clone();
-            move || run_cli(&["dump", "--url", &url, "--format", fmt, "--output", &out_str], &[])
+            move || {
+                run_cli(
+                    &["dump", "--url", &url, "--format", fmt, "--output", &out_str],
+                    &[],
+                )
+            }
         })
         .await
         .unwrap();
@@ -1412,15 +1704,25 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
 
     // Verify SQL dump separates CREATE TABLE (no FOREIGN KEY, keeps PK & UNIQUE) from post-data ALTER TABLE ADD CONSTRAINT
     let sql_text = std::fs::read_to_string(&sql_path).unwrap();
-    let last_insert_pos = sql_text.rfind("INSERT INTO").expect("expected INSERT statements");
-    let first_fk_pos = sql_text.find("ADD CONSTRAINT").expect("expected deferred ADD CONSTRAINT FOREIGN KEY");
+    let last_insert_pos = sql_text
+        .rfind("INSERT INTO")
+        .expect("expected INSERT statements");
+    let first_fk_pos = sql_text
+        .find("ADD CONSTRAINT")
+        .expect("expected deferred ADD CONSTRAINT FOREIGN KEY");
     assert!(
         first_fk_pos > last_insert_pos,
         "all foreign key ALTER TABLE statements must appear after all INSERT statements"
     );
     let create_section = &sql_text[..sql_text.find("INSERT INTO").unwrap()];
-    assert!(!create_section.contains("FOREIGN KEY"), "CREATE TABLE section must not contain inline FOREIGN KEY");
-    assert!(create_section.contains("UNIQUE KEY `uk_cat_name`"), "CREATE TABLE must keep UNIQUE KEY");
+    assert!(
+        !create_section.contains("FOREIGN KEY"),
+        "CREATE TABLE section must not contain inline FOREIGN KEY"
+    );
+    assert!(
+        create_section.contains("UNIQUE KEY `uk_cat_name`"),
+        "CREATE TABLE must keep UNIQUE KEY"
+    );
 
     // Restore BOTH SQL and JSONL into fresh databases
     for (db, in_str) in [("fk_sql", &sql_str), ("fk_jsonl", &jsonl_str)] {
@@ -1429,7 +1731,12 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
             let url = url.clone();
             let db = db.to_string();
             let in_str = in_str.clone();
-            move || run_cli(&["load", "--url", &url, "--database", &db, "--input", &in_str], &[])
+            move || {
+                run_cli(
+                    &["load", "--url", &url, "--database", &db, "--input", &in_str],
+                    &[],
+                )
+            }
         })
         .await
         .unwrap();
@@ -1440,7 +1747,12 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
             String::from_utf8_lossy(&load_out.stderr)
         );
 
-        let cats = exec_sql(&node, db, "SELECT id, parent_id, name FROM categories ORDER BY id").await;
+        let cats = exec_sql(
+            &node,
+            db,
+            "SELECT id, parent_id, name FROM categories ORDER BY id",
+        )
+        .await;
         assert_eq!(cats.rows.len(), 3);
         assert_eq!(cats.rows[0][1], Datum::Int64(100));
         assert_eq!(cats.rows[2][1], Datum::Null);
@@ -1464,20 +1776,40 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
             .sql
             .execute(
                 &TenantContext::default_tenant(),
-                QueryRequestOpts { database: db.into(), ..Default::default() },
+                QueryRequestOpts {
+                    database: db.into(),
+                    ..Default::default()
+                },
                 "INSERT INTO categories (id, parent_id, name) VALUES (99, 9999, 'orphan')",
                 &[],
             )
             .await;
-        assert!(matches!(bad_ins, Err(simpledb_common::DbError::ForeignKeyViolation(_))));
+        assert!(matches!(
+            bad_ins,
+            Err(simpledb_common::DbError::ForeignKeyViolation(_))
+        ));
         exec_sql(&node, db, "DELETE FROM categories WHERE id = 100").await;
         let c1 = exec_sql(&node, db, "SELECT parent_id FROM categories WHERE id = 1").await;
-        assert_eq!(c1.rows[0][0], Datum::Null, "ON DELETE SET NULL must fire on restored self-ref FK");
+        assert_eq!(
+            c1.rows[0][0],
+            Datum::Null,
+            "ON DELETE SET NULL must fire on restored self-ref FK"
+        );
     }
 
     // 3. Orphan record during ALTER TABLE ADD CONSTRAINT FOREIGN KEY returns 1452 & does NOT write constraint
-    exec_sql(&node, "default", "CREATE TABLE orphan_t (id BIGINT PRIMARY KEY, pid BIGINT)").await;
-    exec_sql(&node, "default", "INSERT INTO orphan_t (id, pid) VALUES (1, 999)").await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE orphan_t (id BIGINT PRIMARY KEY, pid BIGINT)",
+    )
+    .await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO orphan_t (id, pid) VALUES (1, 999)",
+    )
+    .await;
     let err_fk = node
         .state
         .current_runtime()
@@ -1546,13 +1878,20 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
         let mut sql = String::from("INSERT INTO big_self_fk (id, pid, pad) VALUES ");
         let mut params = Vec::new();
         for id in start..=end {
-            if id > start { sql.push(','); }
+            if id > start {
+                sql.push(',');
+            }
             sql.push_str("(?, ?, ?)");
             params.push(json!(id));
             params.push(if id == 1000 { Value::Null } else { json!(1000) });
             params.push(json!(make_text_field("FKPAD", id, 1024)));
         }
-        assert!(run_tight(&sql, Value::Array(params)).await.status().is_success());
+        assert!(
+            run_tight(&sql, Value::Array(params))
+                .await
+                .status()
+                .is_success()
+        );
     }
     // Adding self-ref FK must succeed via batched column-pruned scan despite 256 KiB memory quota!
     let add_fk_resp = run_tight(
@@ -1574,24 +1913,16 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
         let tight_dump_str = tight_dump_str.clone();
         move || {
             run_cli(
-                &["dump", "--url", &url, "--tenant", "fk_mem_tight", "--api-key", &tight_key, "--output", &tight_dump_str],
-                &[],
-            )
-        }
-    })
-    .await
-    .unwrap();
-    assert!(td_out.status.success(), "tight dump failed: {}", String::from_utf8_lossy(&td_out.stderr));
-    assert!(run_tight("CREATE DATABASE tight_restored", json!([])).await.status().is_success());
-    let tl_out = tokio::task::spawn_blocking({
-        let url = url.clone();
-        let tight_key = tight_key.clone();
-        let tight_dump_str = tight_dump_str.clone();
-        move || {
-            run_cli(
                 &[
-                    "load", "--url", &url, "--tenant", "fk_mem_tight", "--api-key", &tight_key,
-                    "--database", "tight_restored", "--input", &tight_dump_str,
+                    "dump",
+                    "--url",
+                    &url,
+                    "--tenant",
+                    "fk_mem_tight",
+                    "--api-key",
+                    &tight_key,
+                    "--output",
+                    &tight_dump_str,
                 ],
                 &[],
             )
@@ -1599,7 +1930,47 @@ async fn test_dump_load_self_ref_and_cyclic_fks_plus_orphan_1452_and_large_table
     })
     .await
     .unwrap();
-    assert!(tl_out.status.success(), "tight load failed: {}", String::from_utf8_lossy(&tl_out.stderr));
+    assert!(
+        td_out.status.success(),
+        "tight dump failed: {}",
+        String::from_utf8_lossy(&td_out.stderr)
+    );
+    assert!(
+        run_tight("CREATE DATABASE tight_restored", json!([]))
+            .await
+            .status()
+            .is_success()
+    );
+    let tl_out = tokio::task::spawn_blocking({
+        let url = url.clone();
+        let tight_key = tight_key.clone();
+        let tight_dump_str = tight_dump_str.clone();
+        move || {
+            run_cli(
+                &[
+                    "load",
+                    "--url",
+                    &url,
+                    "--tenant",
+                    "fk_mem_tight",
+                    "--api-key",
+                    &tight_key,
+                    "--database",
+                    "tight_restored",
+                    "--input",
+                    &tight_dump_str,
+                ],
+                &[],
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        tl_out.status.success(),
+        "tight load failed: {}",
+        String::from_utf8_lossy(&tl_out.stderr)
+    );
 
     node.shutdown().await;
 }
@@ -1624,11 +1995,21 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
     )
     .await;
     for i in 1..=5 {
-        exec_sql(&node, "default", &format!("INSERT INTO seq_orders (tag) VALUES ('o-{i}')")).await;
+        exec_sql(
+            &node,
+            "default",
+            &format!("INSERT INTO seq_orders (tag) VALUES ('o-{i}')"),
+        )
+        .await;
     }
     exec_sql(&node, "default", "DELETE FROM seq_orders WHERE id >= 3").await;
     for i in 1..=3 {
-        exec_sql(&node, "default", &format!("INSERT INTO seq_empty (tag) VALUES ('e-{i}')")).await;
+        exec_sql(
+            &node,
+            "default",
+            &format!("INSERT INTO seq_empty (tag) VALUES ('e-{i}')"),
+        )
+        .await;
     }
     exec_sql(&node, "default", "DELETE FROM seq_empty").await;
 
@@ -1642,11 +2023,20 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
         let out = tokio::task::spawn_blocking({
             let url = url.clone();
             let out_str = out_str.clone();
-            move || run_cli(&["dump", "--url", &url, "--format", fmt, "--output", &out_str], &[])
+            move || {
+                run_cli(
+                    &["dump", "--url", &url, "--format", fmt, "--output", &out_str],
+                    &[],
+                )
+            }
         })
         .await
         .unwrap();
-        assert!(out.status.success(), "dump {fmt} failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "dump {fmt} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let sql_text = std::fs::read_to_string(&sql_path).unwrap();
@@ -1660,7 +2050,8 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
     );
     let jsonl_text = std::fs::read_to_string(&jsonl_path).unwrap();
     assert!(
-        jsonl_text.contains(r#""type":"ddl""#) && jsonl_text.contains("ALTER TABLE `seq_orders` AUTO_INCREMENT = 1001"),
+        jsonl_text.contains(r#""type":"ddl""#)
+            && jsonl_text.contains("ALTER TABLE `seq_orders` AUTO_INCREMENT = 1001"),
         "JSONL dump must emit AUTO_INCREMENT via existing ddl record:\n{jsonl_text}"
     );
 
@@ -1671,38 +2062,92 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
             let url = url.clone();
             let db = db.to_string();
             let in_str = in_str.clone();
-            move || run_cli(&["load", "--url", &url, "--database", &db, "--input", &in_str], &[])
+            move || {
+                run_cli(
+                    &["load", "--url", &url, "--database", &db, "--input", &in_str],
+                    &[],
+                )
+            }
         })
         .await
         .unwrap();
-        assert!(load_out.status.success(), "load {db} failed: {}", String::from_utf8_lossy(&load_out.stderr));
+        assert!(
+            load_out.status.success(),
+            "load {db} failed: {}",
+            String::from_utf8_lossy(&load_out.stderr)
+        );
 
-        exec_sql(&node, db, "INSERT INTO seq_orders (tag) VALUES ('after-restore')").await;
+        exec_sql(
+            &node,
+            db,
+            "INSERT INTO seq_orders (tag) VALUES ('after-restore')",
+        )
+        .await;
         let max_o = exec_sql(&node, db, "SELECT MAX(id) FROM seq_orders").await;
-        let Datum::Int64(got_o) = max_o.rows[0][0] else { panic!("expected Int64") };
-        assert!(got_o >= 1001, "restored seq_orders must allocate >= 1001 (got {got_o}) in {db}");
+        let Datum::Int64(got_o) = max_o.rows[0][0] else {
+            panic!("expected Int64")
+        };
+        assert!(
+            got_o >= 1001,
+            "restored seq_orders must allocate >= 1001 (got {got_o}) in {db}"
+        );
 
-        exec_sql(&node, db, "INSERT INTO seq_empty (tag) VALUES ('after-restore')").await;
+        exec_sql(
+            &node,
+            db,
+            "INSERT INTO seq_empty (tag) VALUES ('after-restore')",
+        )
+        .await;
         let max_e = exec_sql(&node, db, "SELECT MAX(id) FROM seq_empty").await;
-        let Datum::Int64(got_e) = max_e.rows[0][0] else { panic!("expected Int64") };
-        assert!(got_e >= 1001, "restored seq_empty must allocate >= 1001 (got {got_e}) in {db}");
+        let Datum::Int64(got_e) = max_e.rows[0][0] else {
+            panic!("expected Int64")
+        };
+        assert!(
+            got_e >= 1001,
+            "restored seq_empty must allocate >= 1001 (got {got_e}) in {db}"
+        );
     }
 
     // 2. Direct ALTER TABLE ... AUTO_INCREMENT semantics: raise-only, idempotent retry, 3-way max, syntax variants
-    exec_sql(&node, "default", "CREATE TABLE ai_sem (id BIGINT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(16))").await;
+    exec_sql(
+        &node,
+        "default",
+        "CREATE TABLE ai_sem (id BIGINT PRIMARY KEY AUTO_INCREMENT, v VARCHAR(16))",
+    )
+    .await;
     // Raise to 5000, retry identically (idempotent -> still allocates 5000, not 6000), try lowering to 100 (raise-only!)
     exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 5000").await;
     exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT=5000").await;
-    exec_sql(&node, "default", "ALTER TABLE `default`.`ai_sem` AUTO_INCREMENT 100").await;
+    exec_sql(
+        &node,
+        "default",
+        "ALTER TABLE `default`.`ai_sem` AUTO_INCREMENT 100",
+    )
+    .await;
     exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('first')").await;
     let first_id = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'first'").await;
     assert_eq!(first_id.rows[0][0], Datum::Int64(5000));
 
     // Explicit higher row id=8000 -> ALTER TABLE ... AUTO_INCREMENT = 2000 must still yield >= 8001
-    exec_sql(&node, "default", "INSERT INTO ai_sem (id, v) VALUES (8000, 'explicit')").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO ai_sem (id, v) VALUES (8000, 'explicit')",
+    )
+    .await;
     exec_sql(&node, "default", "ALTER TABLE ai_sem AUTO_INCREMENT = 2000").await;
-    exec_sql(&node, "default", "INSERT INTO ai_sem (v) VALUES ('after-8000')").await;
-    let after_8000 = exec_sql(&node, "default", "SELECT id FROM ai_sem WHERE v = 'after-8000'").await;
+    exec_sql(
+        &node,
+        "default",
+        "INSERT INTO ai_sem (v) VALUES ('after-8000')",
+    )
+    .await;
+    let after_8000 = exec_sql(
+        &node,
+        "default",
+        "SELECT id FROM ai_sem WHERE v = 'after-8000'",
+    )
+    .await;
     assert_eq!(after_8000.rows[0][0], Datum::Int64(8001));
 
     // Negative / invalid AUTO_INCREMENT rejected
@@ -1710,20 +2155,38 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
         .state
         .current_runtime()
         .sql
-        .execute(&TenantContext::default_tenant(), QueryRequestOpts::default(), "ALTER TABLE ai_sem AUTO_INCREMENT = -5", &[])
+        .execute(
+            &TenantContext::default_tenant(),
+            QueryRequestOpts::default(),
+            "ALTER TABLE ai_sem AUTO_INCREMENT = -5",
+            &[],
+        )
         .await;
-    assert!(bad_ai.is_err(), "negative AUTO_INCREMENT value must be rejected");
+    assert!(
+        bad_ai.is_err(),
+        "negative AUTO_INCREMENT value must be rejected"
+    );
 
     // 3. Synchronous durability across restart: restore SQL dump onto a fresh persistent node,
     //    shut down BEFORE any post-restore insert, reopen from disk, then verify next ID >= 1001!
     let persist_dir = tempfile::tempdir().unwrap();
     let scfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: persist_dir.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: persist_dir.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 1,
         gc_grace_period_secs: 0,
         ..StorageConfig::default()
     };
-    let target1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "seq-dur", scfg.clone(), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let target1 = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "seq-dur",
+        scfg.clone(),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
     let t1_url = target1.url();
     let load_p = tokio::task::spawn_blocking({
         let t1_url = t1_url.clone();
@@ -1732,19 +2195,51 @@ async fn test_dump_load_auto_increment_watermark_and_alter_auto_increment() {
     })
     .await
     .unwrap();
-    assert!(load_p.status.success(), "persistent load failed: {}", String::from_utf8_lossy(&load_p.stderr));
+    assert!(
+        load_p.status.success(),
+        "persistent load failed: {}",
+        String::from_utf8_lossy(&load_p.stderr)
+    );
     target1.shutdown().await;
 
-    let target2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "seq-dur", scfg, TxnConfig::default(), AuthConfig::default()).await.unwrap();
-    exec_sql(&target2, "default", "INSERT INTO seq_orders (tag) VALUES ('post-restart')").await;
+    let target2 = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "seq-dur",
+        scfg,
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    exec_sql(
+        &target2,
+        "default",
+        "INSERT INTO seq_orders (tag) VALUES ('post-restart')",
+    )
+    .await;
     let post_o = exec_sql(&target2, "default", "SELECT MAX(id) FROM seq_orders").await;
-    let Datum::Int64(post_oid) = post_o.rows[0][0] else { panic!("expected Int64") };
-    assert!(post_oid >= 1001, "persisted AUTO_INCREMENT watermark must survive restart (got {post_oid})");
+    let Datum::Int64(post_oid) = post_o.rows[0][0] else {
+        panic!("expected Int64")
+    };
+    assert!(
+        post_oid >= 1001,
+        "persisted AUTO_INCREMENT watermark must survive restart (got {post_oid})"
+    );
 
-    exec_sql(&target2, "default", "INSERT INTO seq_empty (tag) VALUES ('post-restart')").await;
+    exec_sql(
+        &target2,
+        "default",
+        "INSERT INTO seq_empty (tag) VALUES ('post-restart')",
+    )
+    .await;
     let post_e = exec_sql(&target2, "default", "SELECT MAX(id) FROM seq_empty").await;
-    let Datum::Int64(post_eid) = post_e.rows[0][0] else { panic!("expected Int64") };
-    assert!(post_eid >= 1001, "persisted empty-table AUTO_INCREMENT watermark must survive restart (got {post_eid})");
+    let Datum::Int64(post_eid) = post_e.rows[0][0] else {
+        panic!("expected Int64")
+    };
+    assert!(
+        post_eid >= 1001,
+        "persisted empty-table AUTO_INCREMENT watermark must survive restart (got {post_eid})"
+    );
 
     target2.shutdown().await;
     node.shutdown().await;

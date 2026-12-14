@@ -15,14 +15,13 @@ use uuid::Uuid;
 fn build_minio_s3_config(prefix: &str) -> ObjectStoreConfig {
     let endpoint = std::env::var("SIMPLEDB_TEST_S3_ENDPOINT")
         .unwrap_or_else(|_| "http://127.0.0.1:9000".into());
-    let bucket = std::env::var("SIMPLEDB_TEST_S3_BUCKET")
-        .unwrap_or_else(|_| "simpledb-ci-test".into());
-    let access_key_id = std::env::var("SIMPLEDB_TEST_S3_ACCESS_KEY")
-        .unwrap_or_else(|_| "minioadmin".into());
-    let secret_access_key = std::env::var("SIMPLEDB_TEST_S3_SECRET_KEY")
-        .unwrap_or_else(|_| "minioadmin".into());
-    let region = std::env::var("SIMPLEDB_TEST_S3_REGION")
-        .unwrap_or_else(|_| "us-east-1".into());
+    let bucket =
+        std::env::var("SIMPLEDB_TEST_S3_BUCKET").unwrap_or_else(|_| "simpledb-ci-test".into());
+    let access_key_id =
+        std::env::var("SIMPLEDB_TEST_S3_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".into());
+    let secret_access_key =
+        std::env::var("SIMPLEDB_TEST_S3_SECRET_KEY").unwrap_or_else(|_| "minioadmin".into());
+    let region = std::env::var("SIMPLEDB_TEST_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
     ObjectStoreConfig::S3(S3Config {
         bucket,
         prefix: prefix.to_string(),
@@ -94,20 +93,38 @@ async fn test_live_minio_s3_primary_replica_compaction_and_recovery() {
         let (st, _) = sql_exec(
             &cli,
             &router.url(),
-            &format!("INSERT INTO s3_items VALUES ({i}, 'g{}', {})", i % 4, i * 10),
+            &format!(
+                "INSERT INTO s3_items VALUES ({i}, 'g{}', {})",
+                i % 4,
+                i * 10
+            ),
         )
         .await;
         assert_eq!(st, 200);
     }
-    assert_eq!(sql_exec(&cli, &router.url(), "ANALYZE TABLE s3_items").await.0, 200);
+    assert_eq!(
+        sql_exec(&cli, &router.url(), "ANALYZE TABLE s3_items")
+            .await
+            .0,
+        200
+    );
 
     // Trigger compaction to flush SST + Manifest to MinIO S3
-    let cmp = cli.post(format!("{}/v1/admin/compact", primary.url())).send().await.unwrap();
+    let cmp = cli
+        .post(format!("{}/v1/admin/compact", primary.url()))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(cmp.status(), 200);
 
     // Read directly from Replica backed by MinIO S3
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (st, rep_res) = sql_exec(&cli, &replica.url(), "SELECT COUNT(*), SUM(qty) FROM s3_items WHERE tag = 'g0'").await;
+    let (st, rep_res) = sql_exec(
+        &cli,
+        &replica.url(),
+        "SELECT COUNT(*), SUM(qty) FROM s3_items WHERE tag = 'g0'",
+    )
+    .await;
     assert_eq!(st, 200, "replica query failed: {rep_res}");
     assert_eq!(rep_res["rows"], json!([[10, "2200"]]));
 
@@ -125,7 +142,12 @@ async fn test_live_minio_s3_primary_replica_compaction_and_recovery() {
     )
     .await
     .unwrap();
-    let (st, rec_res) = sql_exec(&cli, &recovered.url(), "SELECT COUNT(*), SUM(qty) FROM s3_items").await;
+    let (st, rec_res) = sql_exec(
+        &cli,
+        &recovered.url(),
+        "SELECT COUNT(*), SUM(qty) FROM s3_items",
+    )
+    .await;
     assert_eq!(st, 200, "recovered query failed: {rec_res}");
     assert_eq!(rec_res["rows"], json!([[40, "8200"]]));
     recovered.shutdown().await;

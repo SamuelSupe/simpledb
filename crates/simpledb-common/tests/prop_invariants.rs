@@ -19,20 +19,49 @@ use simpledb_common::{
     is_builtin_rbac_role, rbac_pattern_matches,
 };
 
-fn hash_of<T: Hash>(v: &T) -> u64 { let mut h = DefaultHasher::new(); v.hash(&mut h); h.finish() }
+fn hash_of<T: Hash>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
 
 fn arb_datum() -> impl Strategy<Value = Datum> {
     prop_oneof![
         Just(Datum::Null),
         any::<bool>().prop_map(Datum::Bool),
-        prop_oneof![any::<i64>(), Just(0), Just(100), Just(1i64 << 53), Just((1i64 << 53) + 1), Just(i64::MIN), Just(i64::MAX)].prop_map(Datum::Int64),
-        prop_oneof![any::<f64>(), Just(0.0), Just(-0.0), Just(100.0), Just(f64::NAN), Just(f64::INFINITY), Just(f64::NEG_INFINITY)].prop_map(Datum::Float64),
+        prop_oneof![
+            any::<i64>(),
+            Just(0),
+            Just(100),
+            Just(1i64 << 53),
+            Just((1i64 << 53) + 1),
+            Just(i64::MIN),
+            Just(i64::MAX)
+        ]
+        .prop_map(Datum::Int64),
+        prop_oneof![
+            any::<f64>(),
+            Just(0.0),
+            Just(-0.0),
+            Just(100.0),
+            Just(f64::NAN),
+            Just(f64::INFINITY),
+            Just(f64::NEG_INFINITY)
+        ]
+        .prop_map(Datum::Float64),
         (-1_000_000i64..1_000_000, 0u32..=4).prop_map(|(m, s)| Datum::Decimal(Decimal::new(m, s))),
         ".{0,16}".prop_map(Datum::String),
         prop::collection::vec(any::<u8>(), 0..16).prop_map(|v| Datum::Bytes(Bytes::from(v))),
         (-10_000i32..10_000).prop_map(Datum::Date),
         (-1_000_000_000i64..1_000_000_000).prop_map(Datum::Timestamp),
-        prop_oneof![Just("null"), Just("100"), Just("100.0"), Just(r#"{"a":1}"#), Just("[1,2]")].prop_map(|s| Datum::Jsonb(Jsonb::from_json_str(s).unwrap())),
+        prop_oneof![
+            Just("null"),
+            Just("100"),
+            Just("100.0"),
+            Just(r#"{"a":1}"#),
+            Just("[1,2]")
+        ]
+        .prop_map(|s| Datum::Jsonb(Jsonb::from_json_str(s).unwrap())),
     ]
 }
 
@@ -40,8 +69,11 @@ fn arb_canonical_json_val() -> impl Strategy<Value = CanonicalJsonVal> {
     prop_oneof![
         Just(CanonicalJsonVal::Null),
         any::<bool>().prop_map(CanonicalJsonVal::Bool),
-        prop_oneof![any::<i64>(), Just(1i64 << 53), Just((1i64 << 53) + 1)].prop_map(CanonicalJsonVal::from_i64),
-        any::<f64>().prop_filter("finite", |f| f.is_finite()).prop_map(CanonicalJsonVal::number),
+        prop_oneof![any::<i64>(), Just(1i64 << 53), Just((1i64 << 53) + 1)]
+            .prop_map(CanonicalJsonVal::from_i64),
+        any::<f64>()
+            .prop_filter("finite", |f| f.is_finite())
+            .prop_map(CanonicalJsonVal::number),
         ".{0,16}".prop_map(CanonicalJsonVal::String),
     ]
 }

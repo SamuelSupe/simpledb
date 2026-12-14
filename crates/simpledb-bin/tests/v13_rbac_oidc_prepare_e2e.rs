@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use axum::routing::get;
@@ -6,11 +5,16 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
-use simpledb_common::config::{AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig};
+use simpledb_common::config::{
+    AuthConfig, ObjectStoreConfig, OidcConfig, StorageConfig, TxnConfig,
+};
 use simpledb_common::now_unix_secs;
 use simpledb_router::start_router_node;
 use simpledb_server::oidc::sign_hs256_jwt;
-use simpledb_server::{ServerOptions, start_primary_node_with_options, start_replica_node_with_options};
+use simpledb_server::{
+    ServerOptions, start_primary_node_with_options, start_replica_node_with_options,
+};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 
 async fn spawn_mock_oidc_idp(es256_kp: &EcdsaKeyPair) -> (String, tokio::task::JoinHandle<()>) {
@@ -65,7 +69,8 @@ async fn spawn_mock_oidc_idp(es256_kp: &EcdsaKeyPair) -> (String, tokio::task::J
 }
 
 fn sign_es256_jwt(claims: &Value, kp: &EcdsaKeyPair, kid: &str) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT", "kid": kid })).unwrap());
+    let hdr = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&json!({ "alg": "ES256", "typ": "JWT", "kid": kid })).unwrap());
     let pay = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
     let input = format!("{hdr}.{pay}");
     let rng = SystemRandom::new();
@@ -82,11 +87,16 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
 
     let tmp = tempfile::tempdir().unwrap();
     let scfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         ..StorageConfig::default()
     };
-    let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-v13-secret".into()) };
+    let auth = AuthConfig {
+        auth_enabled: true,
+        admin_token: Some("adm-v13-secret".into()),
+    };
     let hs_secret = "super-secret-hs256-signing-key-32b";
     let oidc_cfg = OidcConfig {
         enabled: true,
@@ -97,7 +107,10 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
         admin_role: Some("platform_admin".into()),
         ..OidcConfig::default()
     };
-    let opts = ServerOptions { oidc: Some(oidc_cfg), ..ServerOptions::default() };
+    let opts = ServerOptions {
+        oidc: Some(oidc_cfg),
+        ..ServerOptions::default()
+    };
 
     let primary = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(),
@@ -120,18 +133,35 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
     )
     .await
     .unwrap();
-    let router = start_router_node("127.0.0.1:0".parse().unwrap(), primary.url(), vec![replica.url()])
-        .await
-        .unwrap();
+    let router = start_router_node(
+        "127.0.0.1:0".parse().unwrap(),
+        primary.url(),
+        vec![replica.url()],
+    )
+    .await
+    .unwrap();
     let cli = reqwest::Client::new();
     let base = router.url();
 
     // 1. OIDC public discovery config endpoint works without auth
-    let disc: Value = cli.get(format!("{base}/v1/auth/oidc/config")).send().await.unwrap().json().await.unwrap();
+    let disc: Value = cli
+        .get(format!("{base}/v1/auth/oidc/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(disc["enabled"], json!(true));
     assert_eq!(disc["client_id"], json!("studio-client"));
-    assert_eq!(disc["authorization_endpoint"], json!(format!("{issuer}/oauth2/authorize")));
-    assert_eq!(disc["token_endpoint"], json!(format!("{issuer}/oauth2/token")));
+    assert_eq!(
+        disc["authorization_endpoint"],
+        json!(format!("{issuer}/oauth2/authorize"))
+    );
+    assert_eq!(
+        disc["token_endpoint"],
+        json!(format!("{issuer}/oauth2/token"))
+    );
 
     // 2. Create tenant "acme" & custom RBAC roles separating ReadOnly / DML / DDL
     let create_t: Value = cli
@@ -240,7 +270,12 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
         .json()
         .await
         .unwrap();
-    let tbl_names: Vec<&str> = schema_r["tables"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let tbl_names: Vec<&str> = schema_r["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
     assert_eq!(tbl_names, vec!["public_items"]);
 
     // DML key can INSERT into public_items, CANNOT run CREATE TABLE (DDL denied!)
@@ -412,7 +447,13 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
         .json()
         .await
         .unwrap();
-    assert!(list_ps["statements"].as_array().unwrap().iter().any(|s| s["stmt_id"] == json!("ins_item") && s["exec_count"] == json!(1)));
+    assert!(
+        list_ps["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["stmt_id"] == json!("ins_item") && s["exec_count"] == json!(1))
+    );
 
     let del_ps: Value = cli
         .delete(format!("{base}/v1/prepare/ins_item"))
@@ -427,7 +468,14 @@ async fn test_v13_rbac_oidc_sso_prepared_api_and_qos_e2e() {
     assert_eq!(del_ps["deallocated"], json!(true));
 
     // 6. Prometheus metrics include per-tenant working memory gauge
-    let metrics_txt = cli.get(format!("{}/v1/metrics", primary.url())).send().await.unwrap().text().await.unwrap();
+    let metrics_txt = cli
+        .get(format!("{}/v1/metrics", primary.url()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(metrics_txt.contains("simpledb_tenant_memory_bytes_in_use"));
 
     // Clean up custom role via DELETE API

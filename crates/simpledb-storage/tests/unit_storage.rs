@@ -5,16 +5,37 @@ use simpledb_common::codec::encode_row_key;
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
 use simpledb_common::{Datum, DbError, DbResult, Durability, Lsn, TenantId};
 use simpledb_storage::bloom::BloomFilter;
-use simpledb_storage::{PrimaryStorage, ReplicaStorage, StorageEngine, TenantScopedStorage, WriteOp};
+use simpledb_storage::{
+    PrimaryStorage, ReplicaStorage, StorageEngine, TenantScopedStorage, WriteOp,
+};
 
 fn test_cfg(dir: &std::path::Path) -> StorageConfig {
     StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.to_string_lossy().into() },
-        group_commit_interval_ms: 2, memtable_size_bytes: 64 * 1024, gc_grace_period_secs: 0, replica_poll_interval_ms: 20, ..StorageConfig::default()
+        object_store: ObjectStoreConfig::LocalFs {
+            root: dir.to_string_lossy().into(),
+        },
+        group_commit_interval_ms: 2,
+        memtable_size_bytes: 64 * 1024,
+        gc_grace_period_secs: 0,
+        replica_poll_interval_ms: 20,
+        ..StorageConfig::default()
     }
 }
-async fn put_one(p: &PrimaryStorage, tid: TenantId, key: Bytes, val: &'static [u8]) -> DbResult<Lsn> {
-    p.commit_batch(tid, vec![WriteOp::Put { key, value: Bytes::from_static(val) }], Durability::Sync).await
+async fn put_one(
+    p: &PrimaryStorage,
+    tid: TenantId,
+    key: Bytes,
+    val: &'static [u8],
+) -> DbResult<Lsn> {
+    p.commit_batch(
+        tid,
+        vec![WriteOp::Put {
+            key,
+            value: Bytes::from_static(val),
+        }],
+        Durability::Sync,
+    )
+    .await
 }
 
 #[test]
@@ -22,19 +43,39 @@ fn bloom_zero_false_negatives_and_low_fpr() {
     let owned: Vec<String> = (0..10_000).map(|i| format!("tenant1:row:{i:08}")).collect();
     let refs: Vec<&[u8]> = owned.iter().map(|s| s.as_bytes()).collect();
     let decoded = BloomFilter::decode(BloomFilter::build(&refs, 10).encode()).unwrap();
-    for s in &owned { assert!(decoded.may_contain(s.as_bytes())); }
-    let fps = (10_000..20_000).filter(|i| decoded.may_contain(format!("tenant1:row:{i:08}").as_bytes())).count();
+    for s in &owned {
+        assert!(decoded.may_contain(s.as_bytes()));
+    }
+    let fps = (10_000..20_000)
+        .filter(|i| decoded.may_contain(format!("tenant1:row:{i:08}").as_bytes()))
+        .count();
     assert!(fps < 250, "unexpectedly high bloom FPR: {fps}/10000");
 }
 
 #[tokio::test]
 async fn crash_recovery_zero_data_loss_from_wal() {
     let tmp = tempfile::tempdir().unwrap();
-    let (k1, k2) = (encode_row_key(1, 1, &[Datum::Int64(101)]), encode_row_key(1, 1, &[Datum::Int64(102)]));
-    { let p1 = PrimaryStorage::open(test_cfg(tmp.path())).await.unwrap(); let l1 = put_one(&p1, 1, k1.clone(), b"alice").await.unwrap(); assert!(put_one(&p1, 1, k2.clone(), b"bob").await.unwrap() > l1); }
+    let (k1, k2) = (
+        encode_row_key(1, 1, &[Datum::Int64(101)]),
+        encode_row_key(1, 1, &[Datum::Int64(102)]),
+    );
+    {
+        let p1 = PrimaryStorage::open(test_cfg(tmp.path())).await.unwrap();
+        let l1 = put_one(&p1, 1, k1.clone(), b"alice").await.unwrap();
+        assert!(put_one(&p1, 1, k2.clone(), b"bob").await.unwrap() > l1);
+    }
     let p2 = PrimaryStorage::open(test_cfg(tmp.path())).await.unwrap();
     let lsn = p2.visible_lsn();
-    assert_eq!((p2.get_raw(&k1, lsn).await.unwrap(), p2.get_raw(&k2, lsn).await.unwrap()), (Some(Bytes::from_static(b"alice")), Some(Bytes::from_static(b"bob"))));
+    assert_eq!(
+        (
+            p2.get_raw(&k1, lsn).await.unwrap(),
+            p2.get_raw(&k2, lsn).await.unwrap()
+        ),
+        (
+            Some(Bytes::from_static(b"alice")),
+            Some(Bytes::from_static(b"bob"))
+        )
+    );
     assert!(p2.writer_epoch() >= 2);
 }
 
@@ -42,33 +83,67 @@ async fn crash_recovery_zero_data_loss_from_wal() {
 async fn dual_fencing_blocks_zombie_primary() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = test_cfg(tmp.path());
-    let (p1, k1) = (PrimaryStorage::open(cfg.clone()).await.unwrap(), encode_row_key(1, 1, &[Datum::Int64(1)]));
+    let (p1, k1) = (
+        PrimaryStorage::open(cfg.clone()).await.unwrap(),
+        encode_row_key(1, 1, &[Datum::Int64(1)]),
+    );
     put_one(&p1, 1, k1.clone(), b"v1").await.unwrap();
     let p2 = PrimaryStorage::open(cfg).await.unwrap();
-    assert!(p2.writer_epoch() > p1.writer_epoch() && matches!(put_one(&p1, 1, k1.clone(), b"zombie").await, Err(DbError::WriterFenced)) && p1.is_fenced());
+    assert!(
+        p2.writer_epoch() > p1.writer_epoch()
+            && matches!(
+                put_one(&p1, 1, k1.clone(), b"zombie").await,
+                Err(DbError::WriterFenced)
+            )
+            && p1.is_fenced()
+    );
     let lsn = put_one(&p2, 1, k1.clone(), b"v2").await.unwrap();
-    assert_eq!(p2.get_raw(&k1, lsn).await.unwrap(), Some(Bytes::from_static(b"v2")));
+    assert_eq!(
+        p2.get_raw(&k1, lsn).await.unwrap(),
+        Some(Bytes::from_static(b"v2"))
+    );
 }
 
 #[tokio::test]
 async fn flush_compaction_mvcc_gc_and_tenant_drop() {
     let tmp = tempfile::tempdir().unwrap();
     let p = PrimaryStorage::open(test_cfg(tmp.path())).await.unwrap();
-    let (t1_k, t2_k) = (encode_row_key(1, 1, &[Datum::Int64(1)]), encode_row_key(2, 1, &[Datum::Int64(1)]));
+    let (t1_k, t2_k) = (
+        encode_row_key(1, 1, &[Datum::Int64(1)]),
+        encode_row_key(2, 1, &[Datum::Int64(1)]),
+    );
     let l1 = put_one(&p, 1, t1_k.clone(), b"old").await.unwrap();
     p.pin_snapshot("backup_v1".into(), l1).await.unwrap();
     p.flush_memtable().await.unwrap();
-    let (l2, l3) = (put_one(&p, 1, t1_k.clone(), b"new").await.unwrap(), put_one(&p, 2, t2_k.clone(), b"t2").await.unwrap());
+    let (l2, l3) = (
+        put_one(&p, 1, t1_k.clone(), b"new").await.unwrap(),
+        put_one(&p, 2, t2_k.clone(), b"t2").await.unwrap(),
+    );
     p.flush_memtable().await.unwrap();
     p.drop_tenant(2).await.unwrap();
     let cur = p.visible_lsn();
     p.compact_now(cur).await.unwrap();
     // P1-14 / INV-NEW-03: historical snapshot at `l3 < drop_lsn` still sees tenant 2; `cur >= drop_lsn` sees None!
     assert_eq!(
-        (p.get_raw(&t1_k, l1).await.unwrap(), p.get_raw(&t1_k, l2).await.unwrap(), p.get_raw(&t2_k, l3).await.unwrap(), p.get_raw(&t2_k, cur).await.unwrap()),
-        (Some(Bytes::from_static(b"old")), Some(Bytes::from_static(b"new")), Some(Bytes::from_static(b"t2")), None),
+        (
+            p.get_raw(&t1_k, l1).await.unwrap(),
+            p.get_raw(&t1_k, l2).await.unwrap(),
+            p.get_raw(&t2_k, l3).await.unwrap(),
+            p.get_raw(&t2_k, cur).await.unwrap()
+        ),
+        (
+            Some(Bytes::from_static(b"old")),
+            Some(Bytes::from_static(b"new")),
+            Some(Bytes::from_static(b"t2")),
+            None
+        ),
     );
-    assert!(TenantScopedStorage::new(p, 1).get(&t2_k, cur).await.is_err());
+    assert!(
+        TenantScopedStorage::new(p, 1)
+            .get(&t2_k, cur)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -78,10 +153,22 @@ async fn point_snapshots_across_overlapping_files_and_split_versions() {
     cfg.sst_block_size_bytes = 4096;
     cfg.sst_small_whole_read_bytes = 0;
     let db = PrimaryStorage::open(cfg.clone()).await.unwrap();
-    let keys: Vec<_> = (1..=42).map(|id| encode_row_key(1, 1, &[Datum::Int64(id)])).collect();
-    let old = db.commit_batch(1, keys.iter().map(|key| WriteOp::Put {
-        key: key.clone(), value: Bytes::from_static(b"old"),
-    }).collect(), Durability::Sync).await.unwrap();
+    let keys: Vec<_> = (1..=42)
+        .map(|id| encode_row_key(1, 1, &[Datum::Int64(id)]))
+        .collect();
+    let old = db
+        .commit_batch(
+            1,
+            keys.iter()
+                .map(|key| WriteOp::Put {
+                    key: key.clone(),
+                    value: Bytes::from_static(b"old"),
+                })
+                .collect(),
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     db.pin_snapshot("before".into(), old).await.unwrap();
     db.flush_memtable().await.unwrap();
 
@@ -89,32 +176,58 @@ async fn point_snapshots_across_overlapping_files_and_split_versions() {
     // key falls within both file ranges but only exists in the older file.
     let large = Bytes::from(vec![7; 4096]);
     let mut changes = vec![
-        WriteOp::Put { key: keys[0].clone(), value: large.clone() },
-        WriteOp::Delete { key: keys[2].clone() },
+        WriteOp::Put {
+            key: keys[0].clone(),
+            value: large.clone(),
+        },
+        WriteOp::Delete {
+            key: keys[2].clone(),
+        },
     ];
     changes.extend(keys[3..].iter().enumerate().map(|(id, key)| WriteOp::Put {
-        key: key.clone(), value: Bytes::from(vec![id as u8]),
+        key: key.clone(),
+        value: Bytes::from(vec![id as u8]),
     }));
     let mid = db.commit_batch(1, changes, Durability::Sync).await.unwrap();
     let mut changes = vec![WriteOp::Put {
-        key: keys[0].clone(), value: Bytes::from(vec![8; 4096]),
+        key: keys[0].clone(),
+        value: Bytes::from(vec![8; 4096]),
     }];
-    changes.extend(keys[3..].iter().step_by(3).map(|key| WriteOp::Delete { key: key.clone() }));
+    changes.extend(
+        keys[3..]
+            .iter()
+            .step_by(3)
+            .map(|key| WriteOp::Delete { key: key.clone() }),
+    );
     let new = db.commit_batch(1, changes, Durability::Sync).await.unwrap();
     db.flush_memtable().await.unwrap();
     let check = async |p: &PrimaryStorage| {
         assert_eq!(p.get_raw(&keys[0], mid).await.unwrap(), Some(large.clone()));
-        assert_eq!(p.get_raw(&keys[0], new).await.unwrap(), Some(Bytes::from(vec![8; 4096])));
-        assert_eq!(p.get_raw(&keys[1], new).await.unwrap().as_deref(), Some(b"old".as_slice()));
-        assert_eq!(p.get_raw(&keys[2], old).await.unwrap().as_deref(), Some(b"old".as_slice()));
+        assert_eq!(
+            p.get_raw(&keys[0], new).await.unwrap(),
+            Some(Bytes::from(vec![8; 4096]))
+        );
+        assert_eq!(
+            p.get_raw(&keys[1], new).await.unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
+        assert_eq!(
+            p.get_raw(&keys[2], old).await.unwrap().as_deref(),
+            Some(b"old".as_slice())
+        );
         assert_eq!(p.get_raw(&keys[2], new).await.unwrap(), None);
         // Alternate snapshots on a warm block. Every third key is shadowed
         // by a tombstone in that same block. Other keys have distinct values.
         for (i, key) in keys[3..].iter().enumerate() {
             let value = Bytes::from(vec![i as u8]);
             for ts in [new, mid, old, new] {
-                let expected = if ts == old { Some(Bytes::from_static(b"old")) }
-                    else if ts == new && i % 3 == 0 { None } else { Some(value.clone()) };
+                let expected = if ts == old {
+                    Some(Bytes::from_static(b"old"))
+                } else if ts == new && i % 3 == 0 {
+                    None
+                } else {
+                    Some(value.clone())
+                };
                 assert_eq!(p.get_raw(key, ts).await.unwrap(), expected);
             }
         }
@@ -130,38 +243,112 @@ async fn point_snapshots_across_overlapping_files_and_split_versions() {
 async fn replica_hybrid_push_and_opendal_pull_sync() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = test_cfg(tmp.path());
-    let (primary, replica) = (PrimaryStorage::open(cfg.clone()).await.unwrap(), ReplicaStorage::open(cfg).await.unwrap());
-    let (mut rx, k, k2) = (primary.subscribe_replication(), encode_row_key(1, 1, &[Datum::Int64(42)]), encode_row_key(1, 1, &[Datum::Int64(43)]));
+    let (primary, replica) = (
+        PrimaryStorage::open(cfg.clone()).await.unwrap(),
+        ReplicaStorage::open(cfg).await.unwrap(),
+    );
+    let (mut rx, k, k2) = (
+        primary.subscribe_replication(),
+        encode_row_key(1, 1, &[Datum::Int64(42)]),
+        encode_row_key(1, 1, &[Datum::Int64(43)]),
+    );
     let lsn = put_one(&primary, 1, k.clone(), b"fast-push").await.unwrap();
-    assert_eq!(replica.apply_pushed_wal(rx.recv().await.unwrap().inline_wal_bytes.unwrap()).await.unwrap(), lsn);
-    assert_eq!(replica.get_raw(&k, lsn).await.unwrap(), Some(Bytes::from_static(b"fast-push")));
-    let lsn2 = put_one(&primary, 1, k2.clone(), b"pull-fallback").await.unwrap();
-    let synced = replica.wait_for_lsn(lsn2, Duration::from_secs(2)).await.unwrap();
-    assert!(synced >= lsn2 && replica.get_raw(&k2, synced).await.unwrap() == Some(Bytes::from_static(b"pull-fallback")));
+    assert_eq!(
+        replica
+            .apply_pushed_wal(rx.recv().await.unwrap().inline_wal_bytes.unwrap())
+            .await
+            .unwrap(),
+        lsn
+    );
+    assert_eq!(
+        replica.get_raw(&k, lsn).await.unwrap(),
+        Some(Bytes::from_static(b"fast-push"))
+    );
+    let lsn2 = put_one(&primary, 1, k2.clone(), b"pull-fallback")
+        .await
+        .unwrap();
+    let synced = replica
+        .wait_for_lsn(lsn2, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        synced >= lsn2
+            && replica.get_raw(&k2, synced).await.unwrap()
+                == Some(Bytes::from_static(b"pull-fallback"))
+    );
 }
 
 #[tokio::test]
 async fn tenant_storage_bytes_survives_flush_compact_and_cold_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = test_cfg(tmp.path());
-    let (k1, k2, k3) = (encode_row_key(1, 1, &[Datum::Int64(1)]), encode_row_key(1, 1, &[Datum::Int64(2)]), encode_row_key(2, 1, &[Datum::Int64(1)]));
-    let (expected_t1, expected_t2) = ((k1.len() + 100 + k2.len() + 200) as u64, (k3.len() + 150) as u64);
+    let (k1, k2, k3) = (
+        encode_row_key(1, 1, &[Datum::Int64(1)]),
+        encode_row_key(1, 1, &[Datum::Int64(2)]),
+        encode_row_key(2, 1, &[Datum::Int64(1)]),
+    );
+    let (expected_t1, expected_t2) = (
+        (k1.len() + 100 + k2.len() + 200) as u64,
+        (k3.len() + 150) as u64,
+    );
     {
         let p1 = PrimaryStorage::open(cfg.clone()).await.unwrap();
-        p1.commit_batch(1, vec![WriteOp::Put { key: k1.clone(), value: Bytes::from(vec![b'a'; 100]) }], Durability::Sync).await.unwrap();
+        p1.commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: k1.clone(),
+                value: Bytes::from(vec![b'a'; 100]),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
         p1.flush_memtable().await.unwrap();
-        p1.commit_batch(1, vec![WriteOp::Put { key: k2.clone(), value: Bytes::from(vec![b'b'; 200]) }], Durability::Sync).await.unwrap();
-        p1.commit_batch(2, vec![WriteOp::Put { key: k3.clone(), value: Bytes::from(vec![b'c'; 150]) }], Durability::Sync).await.unwrap();
-        assert_eq!((p1.tenant_storage_bytes(1), p1.tenant_storage_bytes(2)), (expected_t1, expected_t2));
+        p1.commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: k2.clone(),
+                value: Bytes::from(vec![b'b'; 200]),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+        p1.commit_batch(
+            2,
+            vec![WriteOp::Put {
+                key: k3.clone(),
+                value: Bytes::from(vec![b'c'; 150]),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (p1.tenant_storage_bytes(1), p1.tenant_storage_bytes(2)),
+            (expected_t1, expected_t2)
+        );
         p1.compact_now(p1.visible_lsn()).await.unwrap();
-        assert_eq!((p1.tenant_storage_bytes(1), p1.tenant_storage_bytes(2)), (expected_t1, expected_t2));
+        assert_eq!(
+            (p1.tenant_storage_bytes(1), p1.tenant_storage_bytes(2)),
+            (expected_t1, expected_t2)
+        );
     }
     let p2 = PrimaryStorage::open(cfg.clone()).await.unwrap();
-    assert_eq!((p2.tenant_storage_bytes(1), p2.tenant_storage_bytes(2)), (expected_t1, expected_t2));
+    assert_eq!(
+        (p2.tenant_storage_bytes(1), p2.tenant_storage_bytes(2)),
+        (expected_t1, expected_t2)
+    );
     let rep = ReplicaStorage::open(cfg).await.unwrap();
-    assert_eq!((rep.tenant_storage_bytes(1), rep.tenant_storage_bytes(2)), (expected_t1, expected_t2));
+    assert_eq!(
+        (rep.tenant_storage_bytes(1), rep.tenant_storage_bytes(2)),
+        (expected_t1, expected_t2)
+    );
     p2.drop_tenant(2).await.unwrap();
-    assert_eq!((p2.tenant_storage_bytes(2), p2.tenant_storage_bytes(1)), (0, expected_t1));
+    assert_eq!(
+        (p2.tenant_storage_bytes(2), p2.tenant_storage_bytes(1)),
+        (0, expected_t1)
+    );
 }
 
 #[tokio::test]
@@ -170,41 +357,126 @@ async fn audit_round3_wait_lsn_fencing_replica_cow_and_lease_toctou_regressions(
     use simpledb_storage::{LeaseCoordinator, ObjectStoreClient};
 
     let tmp = tempfile::tempdir().unwrap();
-    let store_cfg = ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() };
-    let cfg = StorageConfig { object_store: store_cfg.clone(), group_commit_interval_ms: 2, ..StorageConfig::default() };
+    let store_cfg = ObjectStoreConfig::LocalFs {
+        root: tmp.path().to_string_lossy().into(),
+    };
+    let cfg = StorageConfig {
+        object_store: store_cfg.clone(),
+        group_commit_interval_ms: 2,
+        ..StorageConfig::default()
+    };
 
     let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
-    let lsn1 = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(1)]), value: Bytes::from_static(b"v1") }], Durability::Sync).await.unwrap();
+    let lsn1 = p
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(1)]),
+                value: Bytes::from_static(b"v1"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     // BUG-S4: PrimaryStorage::wait_for_lsn MUST reject future LSN > visible_lsn and reject fenced primaries!
-    assert_eq!(p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50)).await.unwrap(), lsn1);
-    assert!(matches!(p.wait_for_lsn(lsn1 + 100, std::time::Duration::from_millis(50)).await, Err(DbError::ReplicaStale { .. })));
+    assert_eq!(
+        p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50))
+            .await
+            .unwrap(),
+        lsn1
+    );
+    assert!(matches!(
+        p.wait_for_lsn(lsn1 + 100, std::time::Duration::from_millis(50))
+            .await,
+        Err(DbError::ReplicaStale { .. })
+    ));
 
     // BUG-S6: flush_memtable drains Async WALs before flushing
-    let lsn_a = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(2)]), value: Bytes::from_static(b"v2") }], Durability::Async).await.unwrap();
+    let lsn_a = p
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(2)]),
+                value: Bytes::from_static(b"v2"),
+            }],
+            Durability::Async,
+        )
+        .await
+        .unwrap();
     p.flush_memtable().await.unwrap();
 
     // BUG-S3: Replica pull_newer_manifest uses copy-on-write MemTable (never mutates shared MemTable in-place)
     let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
-    assert_eq!(rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(2)]), lsn_a).await.unwrap(), Some(Bytes::from_static(b"v2")));
-    let lsn3 = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(3)]), value: Bytes::from_static(b"v3") }], Durability::Sync).await.unwrap();
+    assert_eq!(
+        rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(2)]), lsn_a)
+            .await
+            .unwrap(),
+        Some(Bytes::from_static(b"v2"))
+    );
+    let lsn3 = p
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(3)]),
+                value: Bytes::from_static(b"v3"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     rep.sync_once().await.unwrap();
     p.flush_memtable().await.unwrap();
     rep.sync_once().await.unwrap();
-    assert_eq!(rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(3)]), lsn3).await.unwrap(), Some(Bytes::from_static(b"v3")));
+    assert_eq!(
+        rep.get_raw(&encode_row_key(1, 1, &[Datum::Int64(3)]), lsn3)
+            .await
+            .unwrap(),
+        Some(Bytes::from_static(b"v3"))
+    );
 
     p.mark_fenced();
-    assert!(matches!(p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50)).await, Err(DbError::WriterFenced)));
+    assert!(matches!(
+        p.wait_for_lsn(lsn1, std::time::Duration::from_millis(50))
+            .await,
+        Err(DbError::WriterFenced)
+    ));
 
     // BUG-S7: ObjectStore LeaseCoordinator per-term lease file prevents stale-term overwrite from blackholing read_published_lease!
     let ltmp = tempfile::tempdir().unwrap();
-    let lc = LeaseCoordinator::new(ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: ltmp.path().to_string_lossy().into() }).unwrap());
-    let rec1 = lc.try_claim_next_term("n1".into(), "http://127.0.0.1:8081".into(), 1, 1500).await.unwrap().unwrap();
-    let rec2 = lc.try_claim_next_term("n2".into(), "http://127.0.0.1:8082".into(), 2, 1500).await.unwrap().unwrap();
+    let lc = LeaseCoordinator::new(
+        ObjectStoreClient::new(&ObjectStoreConfig::LocalFs {
+            root: ltmp.path().to_string_lossy().into(),
+        })
+        .unwrap(),
+    );
+    let rec1 = lc
+        .try_claim_next_term("n1".into(), "http://127.0.0.1:8081".into(), 1, 1500)
+        .await
+        .unwrap()
+        .unwrap();
+    let rec2 = lc
+        .try_claim_next_term("n2".into(), "http://127.0.0.1:8082".into(), 2, 1500)
+        .await
+        .unwrap()
+        .unwrap();
     // Simulate a paused term-1 leader overwriting the legacy `leader/lease.json`
-    let raw_store = ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: ltmp.path().to_string_lossy().into() }).unwrap();
-    raw_store.put("leader/lease.json", simpledb_common::enc_json(&rec1).unwrap()).await.unwrap();
+    let raw_store = ObjectStoreClient::new(&ObjectStoreConfig::LocalFs {
+        root: ltmp.path().to_string_lossy().into(),
+    })
+    .unwrap();
+    raw_store
+        .put(
+            "leader/lease.json",
+            simpledb_common::enc_json(&rec1).unwrap(),
+        )
+        .await
+        .unwrap();
     // read_published_lease MUST still return term 2 from `leader/lease_term_00000000000000000002.json`!
-    let pub_l = lc.read_published_lease().await.unwrap().expect("must NOT blackhole term 2!");
+    let pub_l = lc
+        .read_published_lease()
+        .await
+        .unwrap()
+        .expect("must NOT blackhole term 2!");
     assert_eq!(pub_l.term, rec2.term);
     assert_eq!(pub_l.advertise_url, "http://127.0.0.1:8082");
 }
@@ -213,40 +485,87 @@ async fn audit_round3_wait_lsn_fencing_replica_cow_and_lease_toctou_regressions(
 async fn audit_round4_atomic_localfs_drop_wal_sstable_corrupt_and_gc_clamp_regressions() {
     // R4-S3: LocalFs atomic put & put_if_not_exists never expose 0-byte torn files or temp files in list_prefix
     let dir = tempfile::tempdir().unwrap();
-    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() }).unwrap();
+    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs {
+        root: dir.path().to_string_lossy().into(),
+    })
+    .unwrap();
     let payload_a = Bytes::from(vec![b'A'; 4096]);
     let payload_b = Bytes::from(vec![b'B'; 4096]);
-    store.put_if_not_exists("atomic/obj1", payload_a.clone()).await.unwrap();
+    store
+        .put_if_not_exists("atomic/obj1", payload_a.clone())
+        .await
+        .unwrap();
     assert!(matches!(
-        store.put_if_not_exists("atomic/obj1", payload_b.clone()).await,
+        store
+            .put_if_not_exists("atomic/obj1", payload_b.clone())
+            .await,
         Err(simpledb_storage::store::ConditionalPutError::AlreadyExists)
     ));
-    assert_eq!(store.get("atomic/obj1").await.unwrap(), Some(payload_a.clone()));
+    assert_eq!(
+        store.get("atomic/obj1").await.unwrap(),
+        Some(payload_a.clone())
+    );
     // Concurrent overwrites via atomic rename must NEVER be observed as 0-byte or partial
     let s_w = store.clone();
     let pb = payload_b.clone();
     let writer = tokio::spawn(async move {
         for i in 0..40 {
-            s_w.put("atomic/obj1", if i % 2 == 0 { pb.clone() } else { Bytes::from(vec![b'A'; 4096]) }).await.unwrap();
+            s_w.put(
+                "atomic/obj1",
+                if i % 2 == 0 {
+                    pb.clone()
+                } else {
+                    Bytes::from(vec![b'A'; 4096])
+                },
+            )
+            .await
+            .unwrap();
         }
     });
     for _ in 0..40 {
         let got = store.get("atomic/obj1").await.unwrap().unwrap();
-        assert_eq!(got.len(), 4096, "LocalFs atomic put must never expose partial/0-byte file");
+        assert_eq!(
+            got.len(),
+            4096,
+            "LocalFs atomic put must never expose partial/0-byte file"
+        );
         assert!(got.iter().all(|&b| b == got[0]));
     }
     writer.await.unwrap();
     let listed = store.list_prefix("atomic/").await.unwrap();
-    assert_eq!(listed, vec!["atomic/obj1".to_string()], "temp files must never leak into list_prefix");
+    assert_eq!(
+        listed,
+        vec!["atomic/obj1".to_string()],
+        "temp files must never leak into list_prefix"
+    );
 
     // R4-S4 + R4-S5: Replica applying drop_tenant WAL directly (even BEFORE pulling manifest!) MUST NOT resurrect dropped tenant data
     let sdir = tempfile::tempdir().unwrap();
-    let cfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: sdir.path().to_string_lossy().into() }, group_commit_interval_ms: 2, ..Default::default() };
+    let cfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs {
+            root: sdir.path().to_string_lossy().into(),
+        },
+        group_commit_interval_ms: 2,
+        ..Default::default()
+    };
     let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
     let k1 = encode_row_key(2, 1, &[Datum::Int64(1)]);
-    let lsn1 = p.commit_batch(2, vec![WriteOp::Put { key: k1.clone(), value: Bytes::from_static(b"secret") }], Durability::Sync).await.unwrap();
+    let lsn1 = p
+        .commit_batch(
+            2,
+            vec![WriteOp::Put {
+                key: k1.clone(),
+                value: Bytes::from_static(b"secret"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
-    assert_eq!(rep.get_raw(&k1, lsn1).await.unwrap(), Some(Bytes::from_static(b"secret")));
+    assert_eq!(
+        rep.get_raw(&k1, lsn1).await.unwrap(),
+        Some(Bytes::from_static(b"secret"))
+    );
 
     let mut sub = p.subscribe_replication();
     p.drop_tenant(2).await.unwrap();
@@ -260,13 +579,36 @@ async fn audit_round4_atomic_localfs_drop_wal_sstable_corrupt_and_gc_clamp_regre
         }
     }
     assert!(applied_drop_wal);
-    assert_eq!(rep.wait_for_lsn(drop_lsn, std::time::Duration::from_millis(50)).await.unwrap(), drop_lsn);
-    assert_eq!(rep.get_raw(&k1, drop_lsn).await.unwrap(), None, "R4-S4: dropped tenant data must NEVER be resurrected on Replica!");
+    assert_eq!(
+        rep.wait_for_lsn(drop_lsn, std::time::Duration::from_millis(50))
+            .await
+            .unwrap(),
+        drop_lsn
+    );
+    assert_eq!(
+        rep.get_raw(&k1, drop_lsn).await.unwrap(),
+        None,
+        "R4-S4: dropped tenant data must NEVER be resurrected on Replica!"
+    );
 
     // R4-S10: compact_now(u64::MAX) clamps min_retained_gc_ts to visible_lsn (never u64::MAX!)
-    let lsn_live = p.commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(9)]), value: Bytes::from_static(b"v9") }], Durability::Sync).await.unwrap();
+    let lsn_live = p
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(9)]),
+                value: Bytes::from_static(b"v9"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     p.compact_now(u64::MAX).await.unwrap();
-    assert!(p.min_retained_gc_ts() <= lsn_live, "R4-S10: compact_now(u64::MAX) must clamp min_retained_gc_ts <= visible_lsn, got {}", p.min_retained_gc_ts());
+    assert!(
+        p.min_retained_gc_ts() <= lsn_live,
+        "R4-S10: compact_now(u64::MAX) must clamp min_retained_gc_ts <= visible_lsn, got {}",
+        p.min_retained_gc_ts()
+    );
     p.graceful_shutdown().await.unwrap();
 
     // R4-S9: decode_data_block rejects u32::MAX entry count without OOM and rejects invalid entry tag
@@ -276,14 +618,20 @@ async fn audit_round4_atomic_localfs_drop_wal_sstable_corrupt_and_gc_clamp_regre
         comp
     };
     let oom_block = make_raw_block(&u32::MAX.to_le_bytes());
-    assert!(matches!(simpledb_storage::sstable::decode_data_block(&oom_block), Err(DbError::Corruption(_))));
+    assert!(matches!(
+        simpledb_storage::sstable::decode_data_block(&oom_block),
+        Err(DbError::Corruption(_))
+    ));
     let mut bad_tag_plain = Vec::new();
     bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // count = 1
     bad_tag_plain.extend_from_slice(&1u32.to_le_bytes()); // klen = 1
     bad_tag_plain.push(99u8); // invalid tag
     bad_tag_plain.extend_from_slice(&0u32.to_le_bytes()); // vlen = 0
     bad_tag_plain.push(b'k');
-    assert!(matches!(simpledb_storage::sstable::decode_data_block(&make_raw_block(&bad_tag_plain)), Err(DbError::Corruption(_))));
+    assert!(matches!(
+        simpledb_storage::sstable::decode_data_block(&make_raw_block(&bad_tag_plain)),
+        Err(DbError::Corruption(_))
+    ));
 }
 
 #[tokio::test]
@@ -303,9 +651,18 @@ async fn fenced_primary_rejects_reads_and_compaction_physically_reclaims_expired
     p.commit_batch(
         1,
         vec![
-            WriteOp::Put { key: k_expired.clone(), value: v_expired.clone() },
-            WriteOp::Put { key: k_live.clone(), value: v_live.clone() },
-            WriteOp::Put { key: k_row.clone(), value: v_row.clone() },
+            WriteOp::Put {
+                key: k_expired.clone(),
+                value: v_expired.clone(),
+            },
+            WriteOp::Put {
+                key: k_live.clone(),
+                value: v_live.clone(),
+            },
+            WriteOp::Put {
+                key: k_row.clone(),
+                value: v_row.clone(),
+            },
         ],
         Durability::Sync,
     )
@@ -315,7 +672,10 @@ async fn fenced_primary_rejects_reads_and_compaction_physically_reclaims_expired
     let expected_data_bytes = (k_row.len() + v_row.len()) as u64;
     assert_eq!(p.tenant_storage_bytes(1), expected_data_bytes);
 
-    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() }).unwrap();
+    let store = simpledb_storage::ObjectStoreClient::new(&ObjectStoreConfig::LocalFs {
+        root: tmp.path().to_string_lossy().into(),
+    })
+    .unwrap();
     let meta = simpledb_storage::coord::object_store::ObjectStoreMetadataBackend::new(store);
     use simpledb_storage::coord::MetadataCommitBackend;
 
@@ -323,7 +683,10 @@ async fn fenced_primary_rejects_reads_and_compaction_physically_reclaims_expired
     // expired idem/ entry must be physically purged (L1 entry_count == 2, zero tombstones)!
     p.flush_memtable().await.unwrap();
     let m_flushed = meta.load_latest_manifest().await.unwrap().unwrap();
-    assert_eq!(m_flushed.l0_ssts.iter().map(|s| s.entry_count).sum::<u64>(), 3);
+    assert_eq!(
+        m_flushed.l0_ssts.iter().map(|s| s.entry_count).sum::<u64>(),
+        3
+    );
 
     let cur = p.visible_lsn();
     p.compact_now(cur).await.unwrap();
@@ -331,23 +694,48 @@ async fn fenced_primary_rejects_reads_and_compaction_physically_reclaims_expired
     let m_compacted = meta.load_latest_manifest().await.unwrap().unwrap();
     assert!(m_compacted.l0_ssts.is_empty());
     assert_eq!(
-        m_compacted.levels[0].iter().map(|s| s.entry_count).sum::<u64>(),
+        m_compacted.levels[0]
+            .iter()
+            .map(|s| s.entry_count)
+            .sum::<u64>(),
         2,
         "expired idem/ entry must be physically dropped from bottommost L1 SSTable without writing a tombstone"
     );
-    assert_eq!(p.get_raw(&k_expired, cur).await.unwrap(), None, "expired idem/ key must be physically reclaimed by L1 compaction");
+    assert_eq!(
+        p.get_raw(&k_expired, cur).await.unwrap(),
+        None,
+        "expired idem/ key must be physically reclaimed by L1 compaction"
+    );
     assert_eq!(p.get_raw(&k_live, cur).await.unwrap(), Some(v_live));
     assert_eq!(p.get_raw(&k_row, cur).await.unwrap(), Some(v_row));
     assert_eq!(p.tenant_storage_bytes(1), expected_data_bytes);
 
     // Once fenced, PrimaryStorage must reject all point/range/change reads with WriterFenced
     p.mark_fenced();
-    assert!(matches!(p.get_raw(&k_row, cur).await, Err(DbError::WriterFenced)));
-    assert!(matches!(p.get_raw_with_ts(&k_row, cur).await, Err(DbError::WriterFenced)));
-    assert!(matches!(p.get_latest_commit_ts(&k_row, cur).await, Err(DbError::WriterFenced)));
-    assert!(matches!(p.scan_raw(&k_row, b"\xff", cur).await, Err(DbError::WriterFenced)));
-    assert!(matches!(p.scan_raw_limit(&k_row, b"\xff", cur, 10).await, Err(DbError::WriterFenced)));
-    assert!(matches!(p.scan_changes_since(&k_row, b"\xff", 0, cur).await, Err(DbError::WriterFenced)));
+    assert!(matches!(
+        p.get_raw(&k_row, cur).await,
+        Err(DbError::WriterFenced)
+    ));
+    assert!(matches!(
+        p.get_raw_with_ts(&k_row, cur).await,
+        Err(DbError::WriterFenced)
+    ));
+    assert!(matches!(
+        p.get_latest_commit_ts(&k_row, cur).await,
+        Err(DbError::WriterFenced)
+    ));
+    assert!(matches!(
+        p.scan_raw(&k_row, b"\xff", cur).await,
+        Err(DbError::WriterFenced)
+    ));
+    assert!(matches!(
+        p.scan_raw_limit(&k_row, b"\xff", cur, 10).await,
+        Err(DbError::WriterFenced)
+    ));
+    assert!(matches!(
+        p.scan_changes_since(&k_row, b"\xff", 0, cur).await,
+        Err(DbError::WriterFenced)
+    ));
 }
 
 #[tokio::test]
@@ -360,7 +748,9 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     std::fs::write(l2_dir.path().join(".orphan_123.tmp"), b"stale").unwrap();
 
     let cfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: data_dir.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: data_dir.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         sst_block_size_bytes: 4096,
         sst_small_whole_read_bytes: 0, // Force lazy per-block Range-Get reads!
@@ -370,35 +760,53 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     };
 
     let p = PrimaryStorage::open(cfg.clone()).await.unwrap();
-    assert!(!l2_dir.path().join(".orphan_123.tmp").exists(), "TieredCache startup must clean stale .tmp files");
+    assert!(
+        !l2_dir.path().join(".orphan_123.tmp").exists(),
+        "TieredCache startup must clean stale .tmp files"
+    );
 
     // 1. Per-tenant catalog epoch/LSN isolation: tenant 1 DDL key does NOT bump tenant 2!
     let t2_meta_before = p.tenant_catalog_meta(2);
     let t1_meta_before = p.tenant_catalog_meta(1);
     p.commit_batch(
         1,
-        vec![WriteOp::Put { key: encode_table_key(1, 1, "orders"), value: Bytes::from_static(b"{}") }],
+        vec![WriteOp::Put {
+            key: encode_table_key(1, 1, "orders"),
+            value: Bytes::from_static(b"{}"),
+        }],
         Durability::Sync,
     )
     .await
     .unwrap();
     assert!(p.tenant_catalog_meta(1).0 > t1_meta_before.0);
-    assert_eq!(p.tenant_catalog_meta(2), t2_meta_before, "tenant 1 catalog mutation must never invalidate tenant 2 catalog meta");
+    assert_eq!(
+        p.tenant_catalog_meta(2),
+        t2_meta_before,
+        "tenant 1 catalog mutation must never invalidate tenant 2 catalog meta"
+    );
 
     // 2. Write two multi-block L0 SSTables (~16 blocks each) + active MemTable entries
     let pad_a = vec![b'A'; 180];
     let pad_b = vec![b'B'; 180];
     let ops_sst1: Vec<WriteOp> = (0..350i64)
-        .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2)]), value: Bytes::from(pad_a.clone()) })
+        .map(|i| WriteOp::Put {
+            key: encode_row_key(1, 10, &[Datum::Int64(i * 2)]),
+            value: Bytes::from(pad_a.clone()),
+        })
         .collect();
     let earlier = p.commit_batch(1, ops_sst1, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
 
     let deleted = encode_row_key(1, 10, &[Datum::Int64(600)]);
     let mut ops_sst2: Vec<WriteOp> = (0..350i64)
-        .map(|i| WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(i * 2 + 1)]), value: Bytes::from(pad_b.clone()) })
+        .map(|i| WriteOp::Put {
+            key: encode_row_key(1, 10, &[Datum::Int64(i * 2 + 1)]),
+            value: Bytes::from(pad_b.clone()),
+        })
         .collect();
-    ops_sst2.push(WriteOp::Delete { key: deleted.clone() });
+    ops_sst2.push(WriteOp::Delete {
+        key: deleted.clone(),
+    });
     let later = p.commit_batch(1, ops_sst2, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
 
@@ -406,9 +814,17 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     p.commit_batch(
         1,
         vec![
-            WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(-1)]), value: Bytes::from_static(b"mem-neg1") },
-            WriteOp::Delete { key: encode_row_key(1, 10, &[Datum::Int64(1)]) },
-            WriteOp::Put { key: encode_row_key(1, 10, &[Datum::Int64(2)]), value: Bytes::from_static(b"mem-override-2") },
+            WriteOp::Put {
+                key: encode_row_key(1, 10, &[Datum::Int64(-1)]),
+                value: Bytes::from_static(b"mem-neg1"),
+            },
+            WriteOp::Delete {
+                key: encode_row_key(1, 10, &[Datum::Int64(1)]),
+            },
+            WriteOp::Put {
+                key: encode_row_key(1, 10, &[Datum::Int64(2)]),
+                value: Bytes::from_static(b"mem-override-2"),
+            },
         ],
         Durability::Sync,
     )
@@ -419,17 +835,35 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     let end = encode_row_key(1, 10, &[Datum::Int64(10_000)]);
 
     // Open a cold Replica (empty L1 block cache, sst_small_whole_read_bytes=0) to measure exact block Range-Gets on LIMIT 4!
-    let rep_cfg = StorageConfig { local_disk_cache_dir: None, ..cfg.clone() };
+    let rep_cfg = StorageConfig {
+        local_disk_cache_dir: None,
+        ..cfg.clone()
+    };
     let rep = ReplicaStorage::open(rep_cfg).await.unwrap();
     let range_ops_before = rep.metrics_snapshot().object_store.range_gets;
-    let top4 = rep.scan_raw_limit(&start, &end, rep.visible_lsn(), 4).await.unwrap();
+    let top4 = rep
+        .scan_raw_limit(&start, &end, rep.visible_lsn(), 4)
+        .await
+        .unwrap();
     let range_ops_delta = rep.metrics_snapshot().object_store.range_gets - range_ops_before;
 
     // Expected keys: -1 (mem), 0 (sst1), [1 deleted in mem!], 2 (mem-override-2), 3 (sst2)
     assert_eq!(top4.len(), 4);
-    assert_eq!(top4[0], (encode_row_key(1, 10, &[Datum::Int64(-1)]), Bytes::from_static(b"mem-neg1")));
+    assert_eq!(
+        top4[0],
+        (
+            encode_row_key(1, 10, &[Datum::Int64(-1)]),
+            Bytes::from_static(b"mem-neg1")
+        )
+    );
     assert_eq!(top4[1].0, encode_row_key(1, 10, &[Datum::Int64(0)]));
-    assert_eq!(top4[2], (encode_row_key(1, 10, &[Datum::Int64(2)]), Bytes::from_static(b"mem-override-2")));
+    assert_eq!(
+        top4[2],
+        (
+            encode_row_key(1, 10, &[Datum::Int64(2)]),
+            Bytes::from_static(b"mem-override-2")
+        )
+    );
     assert_eq!(top4[3].0, encode_row_key(1, 10, &[Datum::Int64(3)]));
 
     // 2 footer tail Range-Gets + at most 1 first-block Range-Get per SST = <= 4 Range-Gets (vs >30 blocks if full SSTs were read!)
@@ -441,7 +875,10 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
     let before = rep.metrics_snapshot().object_store.range_gets;
     assert_eq!(rep.get_raw(&deleted, later).await.unwrap(), None);
     assert_eq!(rep.metrics_snapshot().object_store.range_gets - before, 1);
-    assert_eq!(rep.get_raw(&deleted, earlier).await.unwrap().as_deref(), Some(pad_a.as_slice()));
+    assert_eq!(
+        rep.get_raw(&deleted, earlier).await.unwrap().as_deref(),
+        Some(pad_a.as_slice())
+    );
     p.graceful_shutdown().await.unwrap();
 }
 
@@ -449,8 +886,12 @@ async fn streaming_kway_merge_limit_early_stop_l2_sharded_cache_and_tenant_catal
 async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
     let src_dir = tempfile::tempdir().unwrap();
     let dst_dir = tempfile::tempdir().unwrap();
-    let src_store = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
-    let dst_store = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let src_store = ObjectStoreConfig::LocalFs {
+        root: src_dir.path().to_string_lossy().into(),
+    };
+    let dst_store = ObjectStoreConfig::LocalFs {
+        root: dst_dir.path().to_string_lossy().into(),
+    };
     let cfg = StorageConfig {
         object_store: src_store.clone(),
         group_commit_interval_ms: 2,
@@ -464,41 +905,73 @@ async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
 
     // 1. Write 3 overlapping generations & flush to L0 -> compact L0->L1 -> force cascade L1->L2->L3!
     let batch1: Vec<WriteOp> = (1..=60i64)
-        .map(|i| WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(i)]), value: Bytes::from(format!("v1-{i:04}-{}", "x".repeat(64))) })
+        .map(|i| WriteOp::Put {
+            key: encode_row_key(1, 20, &[Datum::Int64(i)]),
+            value: Bytes::from(format!("v1-{i:04}-{}", "x".repeat(64))),
+        })
         .collect();
     let l1 = p.commit_batch(1, batch1, Durability::Sync).await.unwrap();
-    assert_eq!(p.durable_lsn(), l1, "Sync commit must advance durable_lsn to visible_lsn");
+    assert_eq!(
+        p.durable_lsn(),
+        l1,
+        "Sync commit must advance durable_lsn to visible_lsn"
+    );
     assert_eq!(p.metrics_snapshot().durable_lsn, l1);
     p.flush_memtable().await.unwrap();
     p.compact_now(l1).await.unwrap();
 
     // Push L1 (levels[0]) down to L2 (levels[1]), then L2 (levels[1]) down to L3 (levels[2]) using a tiny budget!
-    assert!(p.compact_level_with_budget(0, 1, l1).await.unwrap(), "L1 -> L2 compaction must run when over budget");
-    assert!(p.compact_level_with_budget(1, 1, l1).await.unwrap(), "L2 -> L3 compaction must run when over budget");
-    assert!(p.metrics_snapshot().l2_plus_sst_count > 0, "L2/L3 levels must contain compacted SSTables");
+    assert!(
+        p.compact_level_with_budget(0, 1, l1).await.unwrap(),
+        "L1 -> L2 compaction must run when over budget"
+    );
+    assert!(
+        p.compact_level_with_budget(1, 1, l1).await.unwrap(),
+        "L2 -> L3 compaction must run when over budget"
+    );
+    assert!(
+        p.metrics_snapshot().l2_plus_sst_count > 0,
+        "L2/L3 levels must contain compacted SSTables"
+    );
 
     // 2. Write a second generation & flush to L0 (overwriting even keys 2..=40 and deleting keys 51..=60)
     //    so MemTable + L0 + L3 are all populated simultaneously!
     let mut batch2 = Vec::new();
     for i in (2..=40i64).step_by(2) {
-        batch2.push(WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(i)]), value: Bytes::from(format!("v2-{i:04}")) });
+        batch2.push(WriteOp::Put {
+            key: encode_row_key(1, 20, &[Datum::Int64(i)]),
+            value: Bytes::from(format!("v2-{i:04}")),
+        });
     }
     for i in 51..=60i64 {
-        batch2.push(WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(i)]) });
+        batch2.push(WriteOp::Delete {
+            key: encode_row_key(1, 20, &[Datum::Int64(i)]),
+        });
     }
     let _l2 = p.commit_batch(1, batch2, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
     let m_multi = p.metrics_snapshot();
-    assert!(m_multi.l0_sst_count > 0 && m_multi.l2_plus_sst_count > 0, "both L0 and L2/L3 must be populated before PITR");
+    assert!(
+        m_multi.l0_sst_count > 0 && m_multi.l2_plus_sst_count > 0,
+        "both L0 and L2/L3 must be populated before PITR"
+    );
 
     // 3. Write an incremental WAL-only batch (key 10 -> v3-0010, key 61 -> v3-0061, delete key 5) and capture PITR target LSN
     let pitr_lsn = p
         .commit_batch(
             1,
             vec![
-                WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(10)]), value: Bytes::from_static(b"v3-0010") },
-                WriteOp::Put { key: encode_row_key(1, 20, &[Datum::Int64(61)]), value: Bytes::from_static(b"v3-0061") },
-                WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(5)]) },
+                WriteOp::Put {
+                    key: encode_row_key(1, 20, &[Datum::Int64(10)]),
+                    value: Bytes::from_static(b"v3-0010"),
+                },
+                WriteOp::Put {
+                    key: encode_row_key(1, 20, &[Datum::Int64(61)]),
+                    value: Bytes::from_static(b"v3-0061"),
+                },
+                WriteOp::Delete {
+                    key: encode_row_key(1, 20, &[Datum::Int64(5)]),
+                },
             ],
             Durability::Sync,
         )
@@ -508,16 +981,41 @@ async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
     // Verify reads & scans across MemTable + L0 + L3 simultaneously
     let start = encode_row_key(1, 20, &[Datum::Int64(0)]);
     let end = encode_row_key(1, 20, &[Datum::Int64(100)]);
-    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(10)]), pitr_lsn).await.unwrap(), Some(Bytes::from_static(b"v3-0010")));
-    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(5)]), pitr_lsn).await.unwrap(), None);
-    assert_eq!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(55)]), pitr_lsn).await.unwrap(), None);
-    assert!(p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(3)]), pitr_lsn).await.unwrap().unwrap().starts_with(b"v1-0003-"));
+    assert_eq!(
+        p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(10)]), pitr_lsn)
+            .await
+            .unwrap(),
+        Some(Bytes::from_static(b"v3-0010"))
+    );
+    assert_eq!(
+        p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(5)]), pitr_lsn)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(55)]), pitr_lsn)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        p.get_raw(&encode_row_key(1, 20, &[Datum::Int64(3)]), pitr_lsn)
+            .await
+            .unwrap()
+            .unwrap()
+            .starts_with(b"v1-0003-")
+    );
     let expected_at_pitr = p.scan_raw(&start, &end, pitr_lsn).await.unwrap();
     // 60 initial - 10 deleted (51..=60) - 1 deleted (5) + 1 added (61) = 50 keys
     assert_eq!(expected_at_pitr.len(), 50);
 
     // 4. Commit a post-PITR accidental wipe & compact (exercising full bottommost tombstone sweep!) so live DB diverges from pitr_lsn
-    let wipe_ops: Vec<WriteOp> = (1..=30i64).map(|i| WriteOp::Delete { key: encode_row_key(1, 20, &[Datum::Int64(i)]) }).collect();
+    let wipe_ops: Vec<WriteOp> = (1..=30i64)
+        .map(|i| WriteOp::Delete {
+            key: encode_row_key(1, 20, &[Datum::Int64(i)]),
+        })
+        .collect();
     let wipe_lsn = p.commit_batch(1, wipe_ops, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
     p.compact_now(wipe_lsn).await.unwrap();
@@ -525,15 +1023,30 @@ async fn round3_multilevel_leveled_compaction_streaming_pitr_and_durable_lsn() {
     p.graceful_shutdown().await.unwrap();
 
     // 5. Streaming O(1)-memory PITR restore across multi-level SSTables (L0 + L3) + incremental WAL!
-    let report = simpledb_storage::restore_pitr(&src_store, &dst_store, simpledb_storage::PitrTarget::Lsn(pitr_lsn))
-        .await
-        .unwrap();
+    let report = simpledb_storage::restore_pitr(
+        &src_store,
+        &dst_store,
+        simpledb_storage::PitrTarget::Lsn(pitr_lsn),
+    )
+    .await
+    .unwrap();
     assert_eq!(report.resolved_target_lsn, pitr_lsn);
     assert_eq!(report.keys_restored, 50);
 
-    let restored = PrimaryStorage::open(StorageConfig { object_store: dst_store, ..cfg }).await.unwrap();
-    let actual = restored.scan_raw(&start, &end, restored.visible_lsn()).await.unwrap();
-    assert_eq!(actual, expected_at_pitr, "streaming PITR restore must match multi-level snapshot byte-for-byte");
+    let restored = PrimaryStorage::open(StorageConfig {
+        object_store: dst_store,
+        ..cfg
+    })
+    .await
+    .unwrap();
+    let actual = restored
+        .scan_raw(&start, &end, restored.visible_lsn())
+        .await
+        .unwrap();
+    assert_eq!(
+        actual, expected_at_pitr,
+        "streaming PITR restore must match multi-level snapshot byte-for-byte"
+    );
     restored.graceful_shutdown().await.unwrap();
 }
 
@@ -544,7 +1057,9 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         memtable_size_bytes: 512 * 1024,
         sst_block_size_bytes: 4096,
@@ -558,15 +1073,24 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
 
     // 1. Build multi-block SST in L2 (even keys 0..700) + multi-block SST in L0 (odd keys 1..700)
     let even_ops: Vec<WriteOp> = (0..350i64)
-        .map(|i| WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(i * 2)]), value: Bytes::from(pad.clone()) })
+        .map(|i| WriteOp::Put {
+            key: encode_row_key(1, 30, &[Datum::Int64(i * 2)]),
+            value: Bytes::from(pad.clone()),
+        })
         .collect();
     let l_even = p.commit_batch(1, even_ops, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
     p.compact_now(l_even).await.unwrap();
-    assert!(p.compact_level_with_budget(0, 1, l_even).await.unwrap(), "push even SST to L2");
+    assert!(
+        p.compact_level_with_budget(0, 1, l_even).await.unwrap(),
+        "push even SST to L2"
+    );
 
     let odd_ops: Vec<WriteOp> = (0..350i64)
-        .map(|i| WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(i * 2 + 1)]), value: Bytes::from(pad.clone()) })
+        .map(|i| WriteOp::Put {
+            key: encode_row_key(1, 30, &[Datum::Int64(i * 2 + 1)]),
+            value: Bytes::from(pad.clone()),
+        })
         .collect();
     p.commit_batch(1, odd_ops, Durability::Sync).await.unwrap();
     p.flush_memtable().await.unwrap();
@@ -575,9 +1099,17 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
     p.commit_batch(
         1,
         vec![
-            WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(705)]), value: Bytes::from_static(b"top-705") },
-            WriteOp::Delete { key: encode_row_key(1, 30, &[Datum::Int64(698)]) },
-            WriteOp::Put { key: encode_row_key(1, 30, &[Datum::Int64(697)]), value: Bytes::from_static(b"override-697") },
+            WriteOp::Put {
+                key: encode_row_key(1, 30, &[Datum::Int64(705)]),
+                value: Bytes::from_static(b"top-705"),
+            },
+            WriteOp::Delete {
+                key: encode_row_key(1, 30, &[Datum::Int64(698)]),
+            },
+            WriteOp::Put {
+                key: encode_row_key(1, 30, &[Datum::Int64(697)]),
+                value: Bytes::from_static(b"override-697"),
+            },
         ],
         Durability::Sync,
     )
@@ -588,20 +1120,41 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
     let end = encode_row_key(1, 30, &[Datum::Int64(10_000)]);
 
     // Verify Primary reverse scan across MemTable + L0 + L2
-    let top4_p = p.scan_raw_ordered(&start, &end, p.visible_lsn(), Some(4), true).await.unwrap();
+    let top4_p = p
+        .scan_raw_ordered(&start, &end, p.visible_lsn(), Some(4), true)
+        .await
+        .unwrap();
     assert_eq!(top4_p.len(), 4);
-    assert_eq!(top4_p[0], (encode_row_key(1, 30, &[Datum::Int64(705)]), Bytes::from_static(b"top-705")));
+    assert_eq!(
+        top4_p[0],
+        (
+            encode_row_key(1, 30, &[Datum::Int64(705)]),
+            Bytes::from_static(b"top-705")
+        )
+    );
     assert_eq!(top4_p[1].0, encode_row_key(1, 30, &[Datum::Int64(699)]));
-    assert_eq!(top4_p[2], (encode_row_key(1, 30, &[Datum::Int64(697)]), Bytes::from_static(b"override-697")));
+    assert_eq!(
+        top4_p[2],
+        (
+            encode_row_key(1, 30, &[Datum::Int64(697)]),
+            Bytes::from_static(b"override-697")
+        )
+    );
     assert_eq!(top4_p[3].0, encode_row_key(1, 30, &[Datum::Int64(696)]));
 
     // Cold Replica reverse scan LIMIT 4 must read ONLY SST footers + 1 tail block per SST (<= 6 Range-Gets vs >30 blocks!)
     let rep = ReplicaStorage::open(cfg.clone()).await.unwrap();
     let rg_before = rep.metrics_snapshot().object_store.range_gets;
-    let top4_r = rep.scan_raw_ordered(&start, &end, rep.visible_lsn(), Some(4), true).await.unwrap();
+    let top4_r = rep
+        .scan_raw_ordered(&start, &end, rep.visible_lsn(), Some(4), true)
+        .await
+        .unwrap();
     let rg_delta = rep.metrics_snapshot().object_store.range_gets - rg_before;
     assert_eq!(top4_r, top4_p);
-    assert!(rg_delta <= 6, "reverse K-Way Merge LIMIT 4 must read only tail blocks, got {rg_delta} range_gets");
+    assert!(
+        rg_delta <= 6,
+        "reverse K-Way Merge LIMIT 4 must read only tail blocks, got {rg_delta} range_gets"
+    );
 
     // 2. Early Lock Release (`commit_batch_elr`) + Pipelined Group Commit concurrency
     let elr_fired = Arc::new(AtomicUsize::new(0));
@@ -610,10 +1163,15 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
         let ps = p.clone();
         let cnt = elr_fired.clone();
         handles.push(tokio::spawn(async move {
-            let cb = Box::new(move || { cnt.fetch_add(1, Ordering::AcqRel); });
+            let cb = Box::new(move || {
+                cnt.fetch_add(1, Ordering::AcqRel);
+            });
             ps.commit_batch_elr(
                 1,
-                vec![WriteOp::Put { key: encode_row_key(1, 31, &[Datum::Int64(i)]), value: Bytes::from(format!("elr-{i}")) }],
+                vec![WriteOp::Put {
+                    key: encode_row_key(1, 31, &[Datum::Int64(i)]),
+                    value: Bytes::from(format!("elr-{i}")),
+                }],
                 Durability::Sync,
                 Some(cb),
             )
@@ -621,10 +1179,18 @@ async fn round4_reverse_kway_merge_limit_early_stop_and_elr_pipelined_commit() {
             .unwrap()
         }));
     }
-    for h in handles { h.await.unwrap(); }
-    assert_eq!(elr_fired.load(Ordering::Acquire), 24, "every Sync ELR commit must invoke its on_ordered lock-release callback");
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(
+        elr_fired.load(Ordering::Acquire),
+        24,
+        "every Sync ELR commit must invoke its on_ordered lock-release callback"
+    );
     assert_eq!(p.durable_lsn(), p.visible_lsn());
-    p.ensure_external_read_durable(p.visible_lsn()).await.unwrap();
+    p.ensure_external_read_durable(p.visible_lsn())
+        .await
+        .unwrap();
     p.graceful_shutdown().await.unwrap();
 }
 
@@ -638,13 +1204,17 @@ async fn deep_audit_object_store_idempotent_retry_and_catalog_drop_compaction() 
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,
         ..StorageConfig::default()
     };
     let store = ObjectStoreClient::new(&cfg.object_store).unwrap();
-    let backend = build_metadata_backend(&CoordinatorConfig::ObjectStore, store.clone()).await.unwrap();
+    let backend = build_metadata_backend(&CoordinatorConfig::ObjectStore, store.clone())
+        .await
+        .unwrap();
 
     // 1. Idempotent retry on AlreadyExists succeeds when bytes match, fences when bytes differ!
     let wref = WalEntryRef {
@@ -658,38 +1228,95 @@ async fn deep_audit_object_store_idempotent_retry_and_catalog_drop_compaction() 
     };
     let payload_a = Bytes::from_static(b"same-wal-bytes-epoch-1");
     let payload_b = Bytes::from_static(b"other-primary-wal-epoch-2");
-    backend.commit_wal_segment(&wref, payload_a.clone(), 1).await.unwrap();
-    assert!(backend.commit_wal_segment(&wref, payload_a, 1).await.is_ok(), "identical WAL retry must be idempotent");
-    assert!(matches!(backend.commit_wal_segment(&wref, payload_b, 1).await, Err(ConditionalPutError::AlreadyExists)), "different WAL bytes must fence");
+    backend
+        .commit_wal_segment(&wref, payload_a.clone(), 1)
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .commit_wal_segment(&wref, payload_a, 1)
+            .await
+            .is_ok(),
+        "identical WAL retry must be idempotent"
+    );
+    assert!(
+        matches!(
+            backend.commit_wal_segment(&wref, payload_b, 1).await,
+            Err(ConditionalPutError::AlreadyExists)
+        ),
+        "different WAL bytes must fence"
+    );
 
-    let m1 = Manifest { manifest_id: 1, writer_epoch: 1, ..Manifest::initial() };
-    let m1_other = Manifest { manifest_id: 1, writer_epoch: 2, ..Manifest::initial() };
+    let m1 = Manifest {
+        manifest_id: 1,
+        writer_epoch: 1,
+        ..Manifest::initial()
+    };
+    let m1_other = Manifest {
+        manifest_id: 1,
+        writer_epoch: 2,
+        ..Manifest::initial()
+    };
     backend.commit_manifest(&m1, 1, 0).await.unwrap();
-    assert!(backend.commit_manifest(&m1, 1, 0).await.is_ok(), "identical manifest retry must be idempotent");
-    assert!(matches!(backend.commit_manifest(&m1_other, 2, 0).await, Err(ConditionalPutError::AlreadyExists)), "different manifest bytes must fence");
+    assert!(
+        backend.commit_manifest(&m1, 1, 0).await.is_ok(),
+        "identical manifest retry must be idempotent"
+    );
+    assert!(
+        matches!(
+            backend.commit_manifest(&m1_other, 2, 0).await,
+            Err(ConditionalPutError::AlreadyExists)
+        ),
+        "different manifest bytes must fence"
+    );
 
     // 2. Catalog-only dropped tenant in L2+ SST is physically purged during sweep_deeper compaction!
     let tmp2 = tempfile::tempdir().unwrap();
     let cfg2 = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp2.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp2.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,
         ..StorageConfig::default()
     };
     let p = PrimaryStorage::open(cfg2).await.unwrap();
     let cat_key = encode_db_key(77, "only_catalog_db");
-    let l1 = p.commit_batch(77, vec![WriteOp::Put { key: cat_key.clone(), value: Bytes::from_static(b"{}") }], Durability::Sync).await.unwrap();
+    let l1 = p
+        .commit_batch(
+            77,
+            vec![WriteOp::Put {
+                key: cat_key.clone(),
+                value: Bytes::from_static(b"{}"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     p.flush_memtable().await.unwrap();
     p.compact_now(l1).await.unwrap();
-    assert!(p.compact_level_with_budget(0, 1, l1).await.unwrap(), "push catalog-only tenant SST to L2");
+    assert!(
+        p.compact_level_with_budget(0, 1, l1).await.unwrap(),
+        "push catalog-only tenant SST to L2"
+    );
     p.drop_tenant(77).await.unwrap();
     let after_drop = p.visible_lsn();
     p.compact_now(after_drop).await.unwrap();
     assert_eq!(p.get_raw(&cat_key, after_drop).await.unwrap(), None);
     // Physical SST purge confirmed + historical snapshot below compacted GC watermark fails closed!
     let m_purged = p.metrics_snapshot();
-    assert_eq!((m_purged.l0_sst_count, m_purged.l1_sst_count, m_purged.l2_plus_sst_count), (0, 0, 0));
-    assert!(matches!(p.get_raw(&cat_key, l1).await, Err(DbError::Storage(_))));
+    assert_eq!(
+        (
+            m_purged.l0_sst_count,
+            m_purged.l1_sst_count,
+            m_purged.l2_plus_sst_count
+        ),
+        (0, 0, 0)
+    );
+    assert!(matches!(
+        p.get_raw(&cat_key, l1).await,
+        Err(DbError::Storage(_))
+    ));
     p.graceful_shutdown().await.unwrap();
 }
 
@@ -704,13 +1331,18 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
         ObjectStoreConfig::Gcs(c) => {
             assert_eq!(c.bucket, "prod-bucket");
             assert_eq!(c.prefix, "simpledb/cell1");
-            assert_eq!(c.endpoint.as_deref(), Some("https://storage.googleapis.com"));
+            assert_eq!(
+                c.endpoint.as_deref(),
+                Some("https://storage.googleapis.com")
+            );
             assert_eq!(c.credential_path.as_deref(), Some("/etc/gcp.json"));
         }
         other => panic!("expected Gcs, got {other:?}"),
     }
     let gcs_alias = ObjectStoreConfig::from_uri("gcs://b2/root2").unwrap();
-    assert!(matches!(gcs_alias, ObjectStoreConfig::Gcs(ref c) if c.bucket == "b2" && c.prefix == "root2"));
+    assert!(
+        matches!(gcs_alias, ObjectStoreConfig::Gcs(ref c) if c.bucket == "b2" && c.prefix == "root2")
+    );
 
     let az = ObjectStoreConfig::from_uri(
         "azblob://my-container/prefix?endpoint=https://acct.blob.core.windows.net&account_name=acct&account_key=c2VjcmV0",
@@ -734,7 +1366,10 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
         ObjectStoreConfig::Oss(c) => {
             assert_eq!(c.bucket, "cn-bucket");
             assert_eq!(c.prefix, "db");
-            assert_eq!(c.endpoint.as_deref(), Some("https://oss-cn-hangzhou.aliyuncs.com"));
+            assert_eq!(
+                c.endpoint.as_deref(),
+                Some("https://oss-cn-hangzhou.aliyuncs.com")
+            );
             assert_eq!(c.access_key_id.as_deref(), Some("ak"));
             assert_eq!(c.access_key_secret.as_deref(), Some("sk"));
         }
@@ -749,7 +1384,10 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
         ObjectStoreConfig::R2(c) => {
             assert_eq!(c.bucket, "edge-db");
             assert_eq!(c.account_id.as_deref(), Some("acct1234"));
-            assert_eq!(c.endpoint.as_deref(), Some("https://acct1234.r2.cloudflarestorage.com"));
+            assert_eq!(
+                c.endpoint.as_deref(),
+                Some("https://acct1234.r2.cloudflarestorage.com")
+            );
             assert_eq!(c.prefix, "cell-a");
         }
         other => panic!("expected R2, got {other:?}"),
@@ -768,7 +1406,9 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
     // 2. Background compaction I/O throttling limits throughput while preserving exact key durability
     let tmp = tempfile::tempdir().unwrap();
     let throttled_cfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,
         compaction_io_limit_bytes_per_sec: 128 * 1024, // 128 KiB/s
@@ -783,7 +1423,8 @@ async fn v13_multicloud_uri_configs_and_compaction_io_throttling() {
             let k = Bytes::from(format!("t1/row/{batch:02}/{i:04}"));
             let mut val = vec![0u8; 400];
             for (j, b) in val.iter_mut().enumerate() {
-                *b = ((i.wrapping_mul(31) ^ (j as u32).wrapping_mul(17) ^ batch.wrapping_mul(7)) & 0xff) as u8;
+                *b = ((i.wrapping_mul(31) ^ (j as u32).wrapping_mul(17) ^ batch.wrapping_mul(7))
+                    & 0xff) as u8;
             }
             let v = Bytes::from(val);
             expected.push((k.clone(), v.clone()));
@@ -846,7 +1487,11 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
         lease_term: 5,
         min_retained_gc_ts: 10,
         prev_manifest_path: Some("manifest/e0000000003_m00000000000000000006.manifest".into()),
-        epoch_wal_history: vec![EpochWalRange { writer_epoch: 3, first_wal_seq: 1, last_wal_seq: 9 }],
+        epoch_wal_history: vec![EpochWalRange {
+            writer_epoch: 3,
+            first_wal_seq: 1,
+            last_wal_seq: 9,
+        }],
     };
     let raw_v2 = bincode::serialize(&v2).unwrap();
     let decoded = Manifest::decode(&raw_v2).unwrap();
@@ -860,7 +1505,9 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
     //    and graceful_shutdown rejects subsequent writes.
     let tmp_async = tempfile::tempdir().unwrap();
     let cfg_async = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: tmp_async.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: tmp_async.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 2,
         gc_grace_period_secs: 0,
         ..StorageConfig::default()
@@ -869,32 +1516,67 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
     let sk = encode_row_key(1, 1, &[Datum::Int64(98)]);
     let sv = Bytes::from_static(b"sync-elr-val");
     let s_lsn = p_async
-        .commit_batch(1, vec![WriteOp::Put { key: sk.clone(), value: sv.clone() }], Durability::Sync)
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: sk.clone(),
+                value: sv.clone(),
+            }],
+            Durability::Sync,
+        )
         .await
         .unwrap();
     let ak = encode_row_key(1, 1, &[Datum::Int64(99)]);
     let av = Bytes::from_static(b"async-durable-val");
     let a_lsn = p_async
-        .commit_batch(1, vec![WriteOp::Put { key: ak.clone(), value: av.clone() }], Durability::Async)
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: ak.clone(),
+                value: av.clone(),
+            }],
+            Durability::Async,
+        )
         .await
         .unwrap();
     assert!(a_lsn > s_lsn);
-    assert!(p_async.durable_lsn() >= s_lsn, "Async commit return must satisfy prior Sync ELR durability barrier");
+    assert!(
+        p_async.durable_lsn() >= s_lsn,
+        "Async commit return must satisfy prior Sync ELR durability barrier"
+    );
     p_async.graceful_shutdown().await.unwrap();
     let post_sd = p_async
-        .commit_batch(1, vec![WriteOp::Put { key: encode_row_key(1, 1, &[Datum::Int64(100)]), value: Bytes::from_static(b"nope") }], Durability::Sync)
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: encode_row_key(1, 1, &[Datum::Int64(100)]),
+                value: Bytes::from_static(b"nope"),
+            }],
+            Durability::Sync,
+        )
         .await;
-    assert!(post_sd.is_err(), "writes after graceful_shutdown must be rejected");
+    assert!(
+        post_sd.is_err(),
+        "writes after graceful_shutdown must be rejected"
+    );
     drop(p_async);
     let p_reopen = PrimaryStorage::open(cfg_async).await.unwrap();
-    assert_eq!(p_reopen.get_raw(&sk, p_reopen.visible_lsn()).await.unwrap(), Some(sv));
-    assert_eq!(p_reopen.get_raw(&ak, p_reopen.visible_lsn()).await.unwrap(), Some(av));
+    assert_eq!(
+        p_reopen.get_raw(&sk, p_reopen.visible_lsn()).await.unwrap(),
+        Some(sv)
+    );
+    assert_eq!(
+        p_reopen.get_raw(&ak, p_reopen.visible_lsn()).await.unwrap(),
+        Some(av)
+    );
     p_reopen.graceful_shutdown().await.unwrap();
 
     // 3. PITR TimestampMs resolves accurately via manifest.last_flushed_unix_ms even after all WALs are GC'd,
     //    and PITR rejects missing WAL objects & required_manifest_id violations.
     let src_dir = tempfile::tempdir().unwrap();
-    let src_cfg = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
+    let src_cfg = ObjectStoreConfig::LocalFs {
+        root: src_dir.path().to_string_lossy().into(),
+    };
     let scfg = StorageConfig {
         object_store: src_cfg.clone(),
         group_commit_interval_ms: 1,
@@ -904,7 +1586,17 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
     let p = PrimaryStorage::open(scfg).await.unwrap();
     let k1 = encode_row_key(1, 1, &[Datum::Int64(1)]);
     let v1 = Bytes::from_static(b"v1-before-gc");
-    let lsn1 = p.commit_batch(1, vec![WriteOp::Put { key: k1.clone(), value: v1.clone() }], Durability::Sync).await.unwrap();
+    let lsn1 = p
+        .commit_batch(
+            1,
+            vec![WriteOp::Put {
+                key: k1.clone(),
+                value: v1.clone(),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
     p.flush_memtable().await.unwrap();
     let ts_after_flush = now_unix_ms() + 10;
     let store = simpledb_storage::ObjectStoreClient::new(&src_cfg).unwrap();
@@ -917,16 +1609,33 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
 
     // Restore by TimestampMs when WALs were already GC'd -> must resolve via manifest.last_flushed_unix_ms!
     let dst_dir = tempfile::tempdir().unwrap();
-    let dst_cfg = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
-    let report = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::TimestampMs(ts_after_flush)).await.unwrap();
+    let dst_cfg = ObjectStoreConfig::LocalFs {
+        root: dst_dir.path().to_string_lossy().into(),
+    };
+    let report = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::TimestampMs(ts_after_flush))
+        .await
+        .unwrap();
     assert!(report.resolved_target_lsn >= lsn1);
-    let p_restored = PrimaryStorage::open(StorageConfig { object_store: dst_cfg, ..StorageConfig::default() }).await.unwrap();
-    assert_eq!(p_restored.get_raw(&k1, p_restored.visible_lsn()).await.unwrap(), Some(v1));
+    let p_restored = PrimaryStorage::open(StorageConfig {
+        object_store: dst_cfg,
+        ..StorageConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        p_restored
+            .get_raw(&k1, p_restored.visible_lsn())
+            .await
+            .unwrap(),
+        Some(v1)
+    );
     p_restored.graceful_shutdown().await.unwrap();
 
     // 4. PITR required_manifest_id violation: craft a WAL with required_manifest_id > chosen_manifest.manifest_id
     let dst_dir2 = tempfile::tempdir().unwrap();
-    let dst_cfg2 = ObjectStoreConfig::LocalFs { root: dst_dir2.path().to_string_lossy().into() };
+    let dst_cfg2 = ObjectStoreConfig::LocalFs {
+        root: dst_dir2.path().to_string_lossy().into(),
+    };
     let bad_wal = WalSegment {
         wal_seq: 999,
         writer_epoch: 1,
@@ -938,14 +1647,19 @@ async fn v16_storage_manifest_v2_shutdown_async_elr_pitr_and_gc_safety() {
         dropped_tenants: vec![],
         required_manifest_id: 99999,
     };
-    store.put("wal/00000000000000000999.wal", bad_wal.encode().unwrap()).await.unwrap();
+    store
+        .put("wal/00000000000000000999.wal", bad_wal.encode().unwrap())
+        .await
+        .unwrap();
     let err_req = restore_pitr(&src_cfg, &dst_cfg2, PitrTarget::Lsn(lsn1 + 1)).await;
-    assert!(err_req.is_err(), "PITR must reject WAL whose required_manifest_id exceeds chosen manifest");
+    assert!(
+        err_req.is_err(),
+        "PITR must reject WAL whose required_manifest_id exceeds chosen manifest"
+    );
 }
 
 #[tokio::test]
 async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
-    use std::sync::Arc;
     use async_trait::async_trait;
     use parking_lot::Mutex;
     use simpledb_common::{DbResult, Epoch};
@@ -955,6 +1669,7 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
     use simpledb_storage::pitr::{PitrTarget, restore_pitr};
     use simpledb_storage::store::{ConditionalPutError, ObjectStoreClient};
     use simpledb_storage::wal::epoch_wal_path_unique;
+    use std::sync::Arc;
 
     struct MemEpochMetaBackend {
         store: ObjectStoreClient,
@@ -967,36 +1682,81 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
 
     #[async_trait]
     impl MetadataCommitBackend for MemEpochMetaBackend {
-        fn uses_epoch_paths(&self) -> bool { true }
+        fn uses_epoch_paths(&self) -> bool {
+            true
+        }
         async fn load_latest_manifest(&self) -> DbResult<Option<Manifest>> {
             let href = self.head.lock().as_ref().map(|(h, _)| h.clone());
             match href {
                 None => Ok(None),
-                Some(h) => Ok(self.store.get(&h.object_path).await?.map(|b| Manifest::decode(&b)).transpose()?),
+                Some(h) => Ok(self
+                    .store
+                    .get(&h.object_path)
+                    .await?
+                    .map(|b| Manifest::decode(&b))
+                    .transpose()?),
             }
         }
-        async fn open_and_fence_manifest(&self, lease_term: u64, _ha_lease_id: Option<i64>) -> DbResult<(Manifest, u64)> {
-            let next_ep = { let mut ep = self.epoch.lock(); *ep += 1; *ep };
-            let m = Manifest { writer_epoch: next_ep, lease_term, ..Manifest::initial() };
+        async fn open_and_fence_manifest(
+            &self,
+            lease_term: u64,
+            _ha_lease_id: Option<i64>,
+        ) -> DbResult<(Manifest, u64)> {
+            let next_ep = {
+                let mut ep = self.epoch.lock();
+                *ep += 1;
+                *ep
+            };
+            let m = Manifest {
+                writer_epoch: next_ep,
+                lease_term,
+                ..Manifest::initial()
+            };
             let path = epoch_manifest_path_unique(next_ep, m.manifest_id);
             self.store.put(&path, m.encode()?).await?;
-            let r = { let mut rev = self.rev.lock(); *rev += 1; *rev };
+            let r = {
+                let mut rev = self.rev.lock();
+                *rev += 1;
+                *rev
+            };
             let href = ManifestEntryRef {
-                manifest_id: m.manifest_id, writer_epoch: m.writer_epoch, lease_term: m.lease_term,
-                object_path: path, last_flushed_wal_seq: m.last_flushed_wal_seq, last_flushed_ts: m.last_flushed_ts, content_digest: None,
+                manifest_id: m.manifest_id,
+                writer_epoch: m.writer_epoch,
+                lease_term: m.lease_term,
+                object_path: path,
+                last_flushed_wal_seq: m.last_flushed_wal_seq,
+                last_flushed_ts: m.last_flushed_ts,
+                content_digest: None,
             };
             *self.head.lock() = Some((href.clone(), r));
             self.manifest_log.lock().push(href);
             Ok((m, r))
         }
-        async fn commit_manifest(&self, next: &Manifest, expected_epoch: Epoch, _expected_rev: u64) -> Result<u64, ConditionalPutError> {
+        async fn commit_manifest(
+            &self,
+            next: &Manifest,
+            expected_epoch: Epoch,
+            _expected_rev: u64,
+        ) -> Result<u64, ConditionalPutError> {
             let path = epoch_manifest_path_unique(expected_epoch, next.manifest_id);
             let enc = next.encode().map_err(ConditionalPutError::Other)?;
-            self.store.put(&path, enc).await.map_err(ConditionalPutError::Other)?;
-            let r = { let mut rev = self.rev.lock(); *rev += 1; *rev };
+            self.store
+                .put(&path, enc)
+                .await
+                .map_err(ConditionalPutError::Other)?;
+            let r = {
+                let mut rev = self.rev.lock();
+                *rev += 1;
+                *rev
+            };
             let href = ManifestEntryRef {
-                manifest_id: next.manifest_id, writer_epoch: next.writer_epoch, lease_term: next.lease_term,
-                object_path: path, last_flushed_wal_seq: next.last_flushed_wal_seq, last_flushed_ts: next.last_flushed_ts, content_digest: None,
+                manifest_id: next.manifest_id,
+                writer_epoch: next.writer_epoch,
+                lease_term: next.lease_term,
+                object_path: path,
+                last_flushed_wal_seq: next.last_flushed_wal_seq,
+                last_flushed_ts: next.last_flushed_ts,
+                content_digest: None,
             };
             *self.head.lock() = Some((href.clone(), r));
             self.manifest_log.lock().push(href);
@@ -1005,39 +1765,79 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
         async fn load_latest_manifest_after(&self, after_id: u64) -> DbResult<Option<Manifest>> {
             let href = self.head.lock().as_ref().map(|(h, _)| h.clone());
             match href {
-                Some(h) if h.manifest_id > after_id => Ok(self.store.get(&h.object_path).await?.map(|b| Manifest::decode(&b)).transpose()?),
+                Some(h) if h.manifest_id > after_id => Ok(self
+                    .store
+                    .get(&h.object_path)
+                    .await?
+                    .map(|b| Manifest::decode(&b))
+                    .transpose()?),
                 _ => Ok(None),
             }
         }
-        async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> { Ok(self.manifest_log.lock().clone()) }
-        async fn commit_wal_segment(&self, seg_meta: &WalEntryRef, encoded_bytes: Bytes, expected_epoch: Epoch) -> Result<(), ConditionalPutError> {
+        async fn list_manifest_refs(&self) -> DbResult<Vec<ManifestEntryRef>> {
+            Ok(self.manifest_log.lock().clone())
+        }
+        async fn commit_wal_segment(
+            &self,
+            seg_meta: &WalEntryRef,
+            encoded_bytes: Bytes,
+            expected_epoch: Epoch,
+        ) -> Result<(), ConditionalPutError> {
             let path = epoch_wal_path_unique(expected_epoch, seg_meta.wal_seq);
-            self.store.put(&path, encoded_bytes).await.map_err(ConditionalPutError::Other)?;
+            self.store
+                .put(&path, encoded_bytes)
+                .await
+                .map_err(ConditionalPutError::Other)?;
             let mut s = seg_meta.clone();
             s.object_path = path;
             self.wal_log.lock().push(s);
             Ok(())
         }
         async fn list_wal_refs_after(&self, after_seq: u64) -> DbResult<Vec<WalEntryRef>> {
-            Ok(self.wal_log.lock().iter().filter(|w| w.wal_seq > after_seq).cloned().collect())
+            Ok(self
+                .wal_log
+                .lock()
+                .iter()
+                .filter(|w| w.wal_seq > after_seq)
+                .cloned()
+                .collect())
         }
         async fn get_wal_ref(&self, seq: u64) -> DbResult<Option<WalEntryRef>> {
-            Ok(self.wal_log.lock().iter().find(|w| w.wal_seq == seq).cloned())
+            Ok(self
+                .wal_log
+                .lock()
+                .iter()
+                .find(|w| w.wal_seq == seq)
+                .cloned())
         }
-        async fn prune_wal_index_le(&self, max_wal_seq: u64, _expected_epoch: Epoch) -> DbResult<()> {
+        async fn prune_wal_index_le(
+            &self,
+            max_wal_seq: u64,
+            _expected_epoch: Epoch,
+        ) -> DbResult<()> {
             self.wal_log.lock().retain(|w| w.wal_seq > max_wal_seq);
             Ok(())
         }
-        async fn prune_manifest_index_le(&self, max_manifest_id: u64, _expected_epoch: Epoch) -> DbResult<()> {
-            self.manifest_log.lock().retain(|m| m.manifest_id > max_manifest_id);
+        async fn prune_manifest_index_le(
+            &self,
+            max_manifest_id: u64,
+            _expected_epoch: Epoch,
+        ) -> DbResult<()> {
+            self.manifest_log
+                .lock()
+                .retain(|m| m.manifest_id > max_manifest_id);
             Ok(())
         }
     }
 
     let src_dir = tempfile::tempdir().unwrap();
     let dst_dir = tempfile::tempdir().unwrap();
-    let src_cfg = ObjectStoreConfig::LocalFs { root: src_dir.path().to_string_lossy().into() };
-    let dst_cfg = ObjectStoreConfig::LocalFs { root: dst_dir.path().to_string_lossy().into() };
+    let src_cfg = ObjectStoreConfig::LocalFs {
+        root: src_dir.path().to_string_lossy().into(),
+    };
+    let dst_cfg = ObjectStoreConfig::LocalFs {
+        root: dst_dir.path().to_string_lossy().into(),
+    };
     let store = ObjectStoreClient::new(&src_cfg).unwrap();
     let backend = Arc::new(MemEpochMetaBackend {
         store: store.clone(),
@@ -1047,37 +1847,86 @@ async fn audit_round5_same_epoch_orphan_gc_and_pitr_tiebreak() {
         wal_log: Mutex::new(Vec::new()),
         rev: Mutex::new(0),
     });
-    let coord = ManifestCoordinator::open_with_backend(backend.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)), 1, None).await.unwrap();
-    let wref = WalEntryRef { wal_seq: 1, writer_epoch: 1, max_ts: 1, commit_unix_ms: 1000, object_path: String::new(), is_fence_marker: false, content_digest: None };
-    backend.commit_wal_segment(&wref, Bytes::from_static(b"canon-wal"), 1).await.unwrap();
+    let coord = ManifestCoordinator::open_with_backend(
+        backend.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let wref = WalEntryRef {
+        wal_seq: 1,
+        writer_epoch: 1,
+        max_ts: 1,
+        commit_unix_ms: 1000,
+        object_path: String::new(),
+        is_fence_marker: false,
+        content_digest: None,
+    };
+    backend
+        .commit_wal_segment(&wref, Bytes::from_static(b"canon-wal"), 1)
+        .await
+        .unwrap();
     let orphan_same_ep_wal = epoch_wal_path_unique(1, 1);
-    store.put(&orphan_same_ep_wal, Bytes::from_static(b"orphan-wal")).await.unwrap();
+    store
+        .put(&orphan_same_ep_wal, Bytes::from_static(b"orphan-wal"))
+        .await
+        .unwrap();
 
     // A younger sequence can finish its PUT while the index for an earlier one is stalled.
     let pending_tail = epoch_wal_path_unique(1, 2);
-    store.put(&pending_tail, Bytes::from_static(b"unpublished")).await.unwrap();
+    store
+        .put(&pending_tail, Bytes::from_static(b"unpublished"))
+        .await
+        .unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(120);
-    std::fs::File::open(src_dir.path().join(&pending_tail)).unwrap().set_modified(old).unwrap();
+    std::fs::File::open(src_dir.path().join(&pending_tail))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
 
     let orphan_same_ep_manifest = epoch_manifest_path_unique(1, 2);
     let mut bad_m = coord.current().await;
     bad_m.manifest_id = 2;
     bad_m.last_flushed_ts = 9999; // Artificially high ts on an older uncommitted ULID
-    store.put(&orphan_same_ep_manifest, bad_m.encode().unwrap()).await.unwrap();
+    store
+        .put(&orphan_same_ep_manifest, bad_m.encode().unwrap())
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
     // Commit canonical manifest id=2 (newer ULID, real last_flushed_ts=0)
-    coord.update(|m| { m.last_flushed_ts = 0; }).await.unwrap();
+    coord
+        .update(|m| {
+            m.last_flushed_ts = 0;
+        })
+        .await
+        .unwrap();
 
     // Offline PITR must tie-break same (writer_epoch, manifest_id) by newer ULID, NOT higher last_flushed_ts
-    let pitr_rep = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::Lsn(0)).await.unwrap();
+    let pitr_rep = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::Lsn(0))
+        .await
+        .unwrap();
     assert_eq!(pitr_rep.resolved_target_lsn, 0);
 
     // run_gc(grace=0) must delete both same-epoch non-canonical WAL and manifest blobs
     let deleted = run_gc(&store, &coord, 0).await.unwrap();
-    assert!(store.get(&pending_tail).await.unwrap().is_some(), "GC must preserve the pending index tail");
-    assert!(deleted >= 2, "expected >=2 same-epoch orphans deleted, got {deleted}");
-    assert!(store.get(&orphan_same_ep_wal).await.unwrap().is_none(), "same-epoch orphan WAL must be GC'd");
-    assert!(store.get(&orphan_same_ep_manifest).await.unwrap().is_none(), "same-epoch orphan manifest must be GC'd");
+    assert!(
+        store.get(&pending_tail).await.unwrap().is_some(),
+        "GC must preserve the pending index tail"
+    );
+    assert!(
+        deleted >= 2,
+        "expected >=2 same-epoch orphans deleted, got {deleted}"
+    );
+    assert!(
+        store.get(&orphan_same_ep_wal).await.unwrap().is_none(),
+        "same-epoch orphan WAL must be GC'd"
+    );
+    assert!(
+        store.get(&orphan_same_ep_manifest).await.unwrap().is_none(),
+        "same-epoch orphan manifest must be GC'd"
+    );
 }
 
 #[tokio::test]
@@ -1086,7 +1935,9 @@ async fn test_scan_raw_budgeted_memtable_sst_and_merge() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+        object_store: ObjectStoreConfig::LocalFs {
+            root: dir.path().to_string_lossy().into(),
+        },
         group_commit_interval_ms: 1,
         gc_grace_period_secs: 0,
         ..StorageConfig::default()
@@ -1108,7 +1959,10 @@ async fn test_scan_raw_budgeted_memtable_sst_and_merge() {
         let mut all = Vec::new();
         let mut pages = 0usize;
         loop {
-            let page = p.scan_raw_budgeted(&cursor, end, ts, max_rows, max_bytes).await.unwrap();
+            let page = p
+                .scan_raw_budgeted(&cursor, end, ts, max_rows, max_bytes)
+                .await
+                .unwrap();
             pages += 1;
             let last = page.entries.last().map(|(k, _)| k.clone());
             all.extend(page.entries);
@@ -1134,41 +1988,70 @@ async fn test_scan_raw_budgeted_memtable_sst_and_merge() {
         } else {
             Bytes::from(vec![b'a' + (i as u8 % 26); 400])
         };
-        ops.push(WriteOp::Put { key: k.clone(), value: v.clone() });
+        ops.push(WriteOp::Put {
+            key: k.clone(),
+            value: v.clone(),
+        });
         expected_v1.push((k, v));
     }
     let lsn1 = p.commit_batch(1, ops, Durability::Sync).await.unwrap();
     let (got_mem, pages_mem) = scan_all_pages(&p, &pfx, &end, lsn1, 5, 1024).await;
-    assert_eq!(got_mem, expected_v1, "memtable budgeted scan must match exact rows in order");
-    assert!(pages_mem >= 8, "byte budget should split 20x400B + 4KiB into multiple pages, got {pages_mem}");
+    assert_eq!(
+        got_mem, expected_v1,
+        "memtable budgeted scan must match exact rows in order"
+    );
+    assert!(
+        pages_mem >= 8,
+        "byte budget should split 20x400B + 4KiB into multiple pages, got {pages_mem}"
+    );
     // Exact row boundary: max_rows=20, huge max_bytes -> 1 page with has_more=false
-    let exact_page = p.scan_raw_budgeted(&pfx, &end, lsn1, 20, 1 << 20).await.unwrap();
+    let exact_page = p
+        .scan_raw_budgeted(&pfx, &end, lsn1, 20, 1 << 20)
+        .await
+        .unwrap();
     assert_eq!(exact_page.entries.len(), 20);
-    assert!(!exact_page.has_more, "exact boundary must report has_more=false");
+    assert!(
+        !exact_page.has_more,
+        "exact boundary must report has_more=false"
+    );
 
     // 2. Single SST fast path (flush memtable, active is empty)
     p.flush_memtable().await.unwrap();
     let (got_sst, pages_sst) = scan_all_pages(&p, &pfx, &end, lsn1, 5, 1024).await;
-    assert_eq!(got_sst, expected_v1, "single-SST budgeted scan must match exact rows in order");
+    assert_eq!(
+        got_sst, expected_v1,
+        "single-SST budgeted scan must match exact rows in order"
+    );
     assert!(pages_sst >= 8);
 
     // 3. Multi-source LSM merge path (SST + new MemTable updates/deletes/inserts at lsn2 > lsn1)
     let mut ops2 = Vec::new();
     // Delete even rows 2,4,6; update odd rows 1,3,5; insert 21..=25
     for i in [2i64, 4, 6] {
-        ops2.push(WriteOp::Delete { key: encode_row_key(1, 77, &[Datum::Int64(i)]) });
+        ops2.push(WriteOp::Delete {
+            key: encode_row_key(1, 77, &[Datum::Int64(i)]),
+        });
     }
     for i in [1i64, 3, 5] {
-        ops2.push(WriteOp::Put { key: encode_row_key(1, 77, &[Datum::Int64(i)]), value: Bytes::from(vec![b'U'; 600]) });
+        ops2.push(WriteOp::Put {
+            key: encode_row_key(1, 77, &[Datum::Int64(i)]),
+            value: Bytes::from(vec![b'U'; 600]),
+        });
     }
     for i in 21..=25i64 {
-        ops2.push(WriteOp::Put { key: encode_row_key(1, 77, &[Datum::Int64(i)]), value: Bytes::from(vec![b'N'; 400]) });
+        ops2.push(WriteOp::Put {
+            key: encode_row_key(1, 77, &[Datum::Int64(i)]),
+            value: Bytes::from(vec![b'N'; 400]),
+        });
     }
     let lsn2 = p.commit_batch(1, ops2, Durability::Sync).await.unwrap();
 
     // Historical read at lsn1 across SST + MemTable merge must still match expected_v1!
     let (got_merge_v1, _) = scan_all_pages(&p, &pfx, &end, lsn1, 4, 1024).await;
-    assert_eq!(got_merge_v1, expected_v1, "merge-path historical scan at lsn1 must match v1");
+    assert_eq!(
+        got_merge_v1, expected_v1,
+        "merge-path historical scan at lsn1 must match v1"
+    );
 
     // Current read at lsn2 must reflect deletes, updates, and inserts cleanly
     let (got_merge_v2, pages_v2) = scan_all_pages(&p, &pfx, &end, lsn2, 4, 1024).await;
@@ -1179,9 +2062,17 @@ async fn test_scan_raw_budgeted_memtable_sst_and_merge() {
 
     // 4. Pin snapshot inspection
     p.pin_snapshot("dump_unit_test".into(), lsn1).await.unwrap();
-    assert!(p.pinned_snapshots().iter().any(|(n, l)| n == "dump_unit_test" && *l == lsn1));
+    assert!(
+        p.pinned_snapshots()
+            .iter()
+            .any(|(n, l)| n == "dump_unit_test" && *l == lsn1)
+    );
     p.unpin_snapshot("dump_unit_test").await.unwrap();
-    assert!(!p.pinned_snapshots().iter().any(|(n, _)| n == "dump_unit_test"));
+    assert!(
+        !p.pinned_snapshots()
+            .iter()
+            .any(|(n, _)| n == "dump_unit_test")
+    );
 
     p.graceful_shutdown().await.unwrap();
 }
