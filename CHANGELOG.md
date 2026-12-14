@@ -8,6 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [1.9.2] - 2026-12-14
+
+### MySQL compatibility
+
+- Support `ALTER TABLE ... DROP INDEX`, `ADD INDEX` and `ADD UNIQUE INDEX` with transactional backfill and rollback.
+- Accept quoted and unquoted `SET NAMES utf8mb4` and expose the three connection charset variables through `@@` expressions.
+- Apply case-sensitive PAD SPACE comparison to new `utf8mb4_bin` columns, including unique keys. `LIKE` preserves trailing spaces.
+- Honor table-level `AUTO_INCREMENT` at creation and report the next generated ID in `SHOW CREATE TABLE`. Retain declared MySQL types such as `CHAR(n)` and `LONGTEXT` for schema export.
+
+### Upgrade
+
+Upgrade all nodes before creating tables with the new collation. Existing binary keys retain their previous behavior and export as `utf8mb4_0900_bin`. When migrating an existing unique index, resolve any keys that differ only in trailing spaces. A collision returns error 1062 and rolls back the change. Restore missing type declarations and sequence starts from the original DDL. See the [English guide](docs/USER_GUIDE_EN.md#mysql-connection-charset-index-changes-and-table-definitions) or [中文升级指南](docs/USER_GUIDE.md#mysql-字符集索引升级和建表语句).
+
 ## [1.9.1] - 2026-12-14
 
 ### MySQL compatibility and restore

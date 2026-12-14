@@ -299,7 +299,7 @@ impl TableSchemaSummary {
             .into_iter()
             .map(|(_, c)| ColumnSchemaSummary {
                 name: c.name.clone(),
-                data_type: c.data_type.to_string(),
+                data_type: c.sql_type(),
                 nullable: c.nullable,
                 primary_key: !s.has_implicit_rowid
                     && s.primary_key
@@ -310,7 +310,7 @@ impl TableSchemaSummary {
                 default_expr: c.default_expr_sql.clone(),
                 generated_expr: c.generated.as_ref().map(|g| g.expr_sql.clone()),
                 generated_stored: c.generated.as_ref().map(|g| g.stored),
-                collation: c.collation.sql_name().into(),
+                collation: c.collation_name().into(),
             })
             .collect();
         Self {

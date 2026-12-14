@@ -315,6 +315,42 @@ CREATE TABLE employees (
 
 `ON UPDATE CURRENT_TIMESTAMP(6)` 在其他列的值实际变化时刷新时间，显式赋给时间列的值优先。`UTC_TIMESTAMP(6)` 提供微秒精度。`ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` 同时调整旧行的列位置。批量插入时，`last_insert_id` 返回首个自动生成的 ID。
 
+#### MySQL 字符集、索引升级和建表语句
+
+从 v1.9.2 起，可以在固定使用 `utf8mb4` 的 HTTP 连接上执行 `SET NAMES`。`SET NAMES utf8mb4` 和 `SET NAMES 'utf8mb4'` 均可用，不需要预先创建 SQL 会话。其他字符集会返回错误。下面的三个连接变量也可用 `SHOW VARIABLES` 查询。
+
+```sql
+SET NAMES 'utf8mb4';
+SELECT @@character_set_client, @@character_set_connection, @@character_set_results;
+CREATE TABLE settings (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  label CHAR(12),
+  body LONGTEXT,
+  UNIQUE KEY scoped_key(scope, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT=123;
+INSERT INTO settings(scope, `key`, label, body) VALUES ('app','abc','zh','中文🧩');
+ALTER TABLE settings DROP INDEX old_label, ADD INDEX by_key(`key`, scope);
+SHOW INDEX FROM settings;
+SHOW CREATE TABLE settings;
+```
+
+- `ALTER TABLE` 可单独或组合执行 `DROP INDEX`、`ADD INDEX` 和 `ADD UNIQUE INDEX`。引擎持有表结构写锁，使用已有数据回填索引。组合语句中的任一操作失败时，整条语句回滚。大表需要预留回填时间和事务空间。
+- `utf8mb4_bin` 的等值比较和唯一索引忽略尾部普通空格（U+0020），保留大小写差异。在上例的同一 scope 下，`'abc '` 能查到 `'abc'`，再次写入会报 1062，`'ABC'` 可以写入。`LIKE` 仍按原文匹配。需要逐字节比较时使用 `BINARY`。
+- 新建或重新声明的列在 `SHOW CREATE TABLE` 中保留 `CHAR(n)`、`LONGTEXT` 等声明，内部仍复用 VARCHAR、TEXT 等存储类型。上例首次插入得到 123，随后主节点的建表语句包含 `AUTO_INCREMENT=124`。历史快照和重启后使用持久化号段上界的下一值，序号可能跳跃。CLI 逻辑备份仍单独恢复快照的自增水位。
+
+**从 v1.9.1 及更早版本迁移**。先升级所有节点，再创建或修改使用新排序规则的表。旧表的二进制索引保留原有尾空格语义，导出时以 `utf8mb4_0900_bin` 表示，以免恢复时合并不同的旧键。要切换到新的 `utf8mb4_bin` 规则，非主键列可按原定义执行以下操作，保留实际长度、可空性、默认值等属性。
+
+```sql
+ALTER TABLE settings
+  MODIFY COLUMN scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  MODIFY COLUMN `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL;
+```
+
+如果原表存在仅尾空格不同的重复键，迁移会报 1062 并保留原表。按业务规则解决冲突后重试。主键列需按新定义建表并迁移数据。旧版本已丢失的类型别名和未生效的自增起始值无法自动推断，请根据原始 DDL 用 `MODIFY COLUMN` 补回类型，并按需用 `ALTER TABLE ... AUTO_INCREMENT = N` 调高序列。
+
 ### 5.2 半结构化 JSONB、倒排/数组通配索引与 JSON Schema 校验
 
 ```sql

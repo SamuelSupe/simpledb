@@ -145,6 +145,9 @@ pub struct ColumnDef {
     pub col_id: u16,
     pub name: String,
     pub data_type: DataType,
+    /// MySQL declaration when multiple SQL types share the same storage type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_type: Option<String>,
     pub nullable: bool,
     pub default_expr_sql: Option<String>,
     #[serde(default)]
@@ -153,6 +156,26 @@ pub struct ColumnDef {
     pub generated: Option<GeneratedColumnDef>,
     #[serde(default)]
     pub collation: Collation,
+}
+impl ColumnDef {
+    pub fn collation_name(&self) -> &'static str {
+        // Non-text columns use the binary placeholder in existing schema responses.
+        if self.collation == Collation::Utf8mb4Bin
+            && !matches!(
+                self.data_type,
+                DataType::Varchar(_) | DataType::Text | DataType::Enum(_)
+            )
+        {
+            "utf8mb4_bin"
+        } else {
+            self.collation.sql_name()
+        }
+    }
+    pub fn sql_type(&self) -> String {
+        self.declared_type
+            .clone()
+            .unwrap_or_else(|| self.data_type.to_string())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -329,6 +352,16 @@ impl TableSchema {
             .into_iter()
             .any(|i| self.columns[i].collation.is_case_insensitive())
     }
+    pub fn has_visible_auto_increment(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|c| c.auto_increment && !(self.has_implicit_rowid && c.name == "_rowid"))
+    }
+    pub fn has_normalized_pk(&self) -> bool {
+        self.pk_col_indices()
+            .into_iter()
+            .any(|i| self.columns[i].collation.normalizes_keys())
+    }
     pub fn show_create_table(&self) -> String {
         self.show_create_table_opts(true)
     }
@@ -352,7 +385,7 @@ impl TableSchema {
             .visible_columns()
             .into_iter()
             .map(|(_, c)| {
-                let mut s = format!("{} {}", q_ident(&c.name), c.data_type);
+                let mut s = format!("{} {}", q_ident(&c.name), c.sql_type());
                 if matches!(
                     c.data_type,
                     DataType::Varchar(_) | DataType::Text | DataType::Enum(_)

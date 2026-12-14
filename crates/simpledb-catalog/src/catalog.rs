@@ -733,8 +733,22 @@ impl CatalogManager {
         &self,
         tid: TenantId,
         db: &str,
+        s: TableSchema,
+        if_ne: bool,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<TableSchema> {
+        self.create_table_with_auto_increment(tid, db, s, if_ne, None, tx, lm)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_table_with_auto_increment(
+        &self,
+        tid: TenantId,
+        db: &str,
         mut s: TableSchema,
         if_ne: bool,
+        start: Option<u64>,
         tx: &mut Transaction,
         lm: &LockManager,
     ) -> DbResult<TableSchema> {
@@ -756,6 +770,11 @@ impl CatalogManager {
             };
         }
         s.table_id = self.alloc_object_id(tid, tx, lm).await?;
+        if let Some(start) = start
+            && s.has_visible_auto_increment()
+        {
+            self.stage_sequence(tid, s.table_id, start, tx, lm).await?;
+        }
         tx.put(&self.engine, &sc, lm, k, enc_json(&s)?).await?;
         self.bump_ver(tid, tx, lm).await?;
         Ok(s)
@@ -964,13 +983,7 @@ impl CatalogManager {
         self.invalidate_table_caches(tid, s.table_id);
         s.table_id = self.alloc_object_id(tid, tx, lm).await?;
         if s.columns.iter().any(|c| c.auto_increment) {
-            self.auto_inc.remove(&(tid, s.table_id));
-            tx.put_metadata_unchecked(
-                lm,
-                encode_seq_key(tid, s.table_id),
-                Bytes::from_static(&[0; 8]),
-            )
-            .await?;
+            self.stage_sequence(tid, s.table_id, 1, tx, lm).await?;
         }
         self.save_table_schema(tid, &s, tx, lm).await
     }
@@ -1398,8 +1411,64 @@ impl CatalogManager {
             .value()
             .clone()
     }
-    /// A freshly truncated table has no committed storage identity yet. Keep its
-    /// sequence in the batch so a rollback cannot reserve IDs for the next attempt.
+    // New and truncated tables have no committed storage identity. Keep the initial
+    // high watermark in the DDL transaction, including inserts in the same batch.
+    async fn stage_sequence(
+        &self,
+        tid: TenantId,
+        table: TableId,
+        start: u64,
+        tx: &mut Transaction,
+        lm: &LockManager,
+    ) -> DbResult<()> {
+        self.auto_inc.remove(&(tid, table));
+        tx.put_metadata_unchecked(
+            lm,
+            encode_seq_key(tid, table),
+            Bytes::copy_from_slice(&start.saturating_sub(1).to_le_bytes()),
+        )
+        .await
+    }
+    fn staged_sequence(tx: &Transaction, table: TableId) -> DbResult<Option<u64>> {
+        if tx.write_buffer.catalog_write_count() == 0 {
+            return Ok(None);
+        }
+        let Some(Some(raw)) = tx.write_buffer.get(&encode_seq_key(tx.tenant_id, table))? else {
+            return Ok(None);
+        };
+        Ok(Some(u64::from_le_bytes(raw.as_ref().try_into().map_err(
+            |_| DbError::Corruption("bad sequence".into()),
+        )?)))
+    }
+    /// SHOW CREATE uses the next local ID. Historical reads and cold allocators
+    /// can only report the first ID beyond the persisted reservation.
+    pub async fn show_next_auto_increment(
+        &self,
+        tid: TenantId,
+        table: TableId,
+        tx: Option<&Transaction>,
+        as_of: Option<Lsn>,
+    ) -> DbResult<u64> {
+        if let Some(tx) = tx
+            && let Some(hi) = Self::staged_sequence(tx, table)?
+        {
+            return Ok(hi.saturating_add(1));
+        }
+        if as_of.is_none() {
+            let cell = self.auto_inc.get(&(tid, table)).map(|e| e.value().clone());
+            if let Some(cell) = cell {
+                let state = cell.lock().await;
+                if state.loaded {
+                    return Ok(state.next_val.unwrap_or(u64::MAX));
+                }
+            }
+        }
+        let at = as_of.unwrap_or_else(|| self.engine.visible_lsn());
+        Ok(self
+            .get_auto_increment_persisted_hi_at(tid, table, at)
+            .await?
+            .saturating_add(1))
+    }
     pub async fn advance_reset_sequence(
         &self,
         tx: &mut Transaction,
@@ -1407,18 +1476,10 @@ impl CatalogManager {
         table: TableId,
         explicit: Option<u64>,
     ) -> DbResult<Option<u64>> {
-        if tx.write_buffer.catalog_write_count() == 0 {
-            return Ok(None);
-        }
-        let key = encode_seq_key(tx.tenant_id, table);
-        let Some(Some(raw)) = tx.write_buffer.get(&key)? else {
+        let Some(hi) = Self::staged_sequence(tx, table)? else {
             return Ok(None);
         };
-        let hi = u64::from_le_bytes(
-            raw.as_ref()
-                .try_into()
-                .map_err(|_| DbError::Corruption("bad sequence".into()))?,
-        );
+        let key = encode_seq_key(tx.tenant_id, table);
         let value = match explicit {
             Some(n) => n,
             None => hi.checked_add(1).ok_or_else(|| {

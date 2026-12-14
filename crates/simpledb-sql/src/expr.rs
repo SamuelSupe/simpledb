@@ -135,7 +135,7 @@ impl CompiledInSet {
             self.vals
                 .iter()
                 .any(|iv| cmp_datum_collation(tv, iv, col) == Ordering::Equal)
-        } else if col.is_case_insensitive() && tv.as_str().is_some() {
+        } else if col.normalizes_keys() && tv.as_str().is_some() {
             let (cc, ci) = self.ci_set.get_or_init(|| {
                 let mut vs: Vec<_> = self
                     .vals
@@ -235,7 +235,7 @@ pub fn make_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr {
     Expr::Function(f)
 }
 pub fn wrap_column_collation(expr: Expr, col: Collation) -> Expr {
-    if !col.is_case_insensitive()
+    if !col.normalizes_keys()
         && !matches!(&expr, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)))
     {
         return expr;
@@ -1079,7 +1079,11 @@ impl RowScope {
 }
 #[inline]
 pub fn combine_collation(a: Collation, b: Collation) -> Collation {
-    if a.is_case_insensitive() { a } else { b }
+    if a.is_case_insensitive() || (!b.is_case_insensitive() && a == Collation::MysqlBin) {
+        a
+    } else {
+        b
+    }
 }
 #[inline]
 pub fn combine_collation_info(
@@ -1095,6 +1099,7 @@ pub fn combine_collation_info(
 #[inline]
 pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum {
     match (col, d.as_str()) {
+        (Collation::MysqlBin, Some(s)) => Datum::String(s.trim_end_matches(' ').into()),
         (Collation::MysqlGeneralCi, Some(s)) => Datum::String(
             s.trim_end_matches(' ')
                 .chars()
@@ -1111,6 +1116,7 @@ pub fn normalize_datum_for_collation(d: &Datum, col: Collation) -> Datum {
 #[inline]
 fn cmp_str_with_collation(a: &str, b: &str, col: Collation) -> Ordering {
     match col {
+        Collation::MysqlBin => a.trim_end_matches(' ').cmp(b.trim_end_matches(' ')),
         Collation::MysqlGeneralCi => a
             .trim_end_matches(' ')
             .chars()
@@ -1525,6 +1531,15 @@ pub fn fn_arg_exprs(args: &FunctionArguments) -> Vec<&Expr> {
         _ => Vec::new(),
     }
 }
+fn is_charset_variable(name: &str) -> bool {
+    [
+        "character_set_client",
+        "character_set_connection",
+        "character_set_results",
+    ]
+    .iter()
+    .any(|s| name.eq_ignore_ascii_case(s))
+}
 pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let _g = EvalDepthGuard::enter()?;
     match expr {
@@ -1557,6 +1572,18 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
                 }
                 _ => Err(DbError::Unsupported(format!("character set {charset}"))),
             }
+        }
+        Expr::Identifier(id)
+            if id.quote_style.is_none()
+                && id.value.strip_prefix("@@").is_some_and(is_charset_variable) =>
+        {
+            Ok(Datum::String(crate::info_schema::CONNECTION_CHARSET.into()))
+        }
+        Expr::CompoundIdentifier(ids)
+            if matches!(ids.as_slice(), [prefix, name] if prefix.quote_style.is_none()
+            && prefix.value.eq_ignore_ascii_case("@@session") && is_charset_variable(&name.value)) =>
+        {
+            Ok(Datum::String(crate::info_schema::CONNECTION_CHARSET.into()))
         }
         Expr::Identifier(id) => Ok(row
             .get(scope.resolve(None, &id.value)?)

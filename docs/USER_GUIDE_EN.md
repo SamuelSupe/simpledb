@@ -315,6 +315,42 @@ New tables use the MySQL 5.7 `utf8mb4_general_ci` default for text and ENUM colu
 
 `ON UPDATE CURRENT_TIMESTAMP(6)` refreshes a temporal column when another value changes, unless the statement explicitly assigns that column. `UTC_TIMESTAMP(6)` uses microsecond precision. Column positions in `ALTER TABLE ... ADD/MODIFY/CHANGE COLUMN ... FIRST/AFTER` also apply to existing rows. For multi-row inserts, `last_insert_id` identifies the first generated ID.
 
+#### MySQL connection charset, index changes and table definitions
+
+Starting with v1.9.2, HTTP connections accept `SET NAMES` for the fixed `utf8mb4` charset. Both `SET NAMES utf8mb4` and `SET NAMES 'utf8mb4'` work without an explicit SQL session. Other character sets raise an error. The three connection variables below are also available through `SHOW VARIABLES`.
+
+```sql
+SET NAMES 'utf8mb4';
+SELECT @@character_set_client, @@character_set_connection, @@character_set_results;
+CREATE TABLE settings (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY,
+  scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  label CHAR(12),
+  body LONGTEXT,
+  UNIQUE KEY scoped_key(scope, `key`),
+  KEY old_label(label)
+) AUTO_INCREMENT=123;
+INSERT INTO settings(scope, `key`, label, body) VALUES ('app','abc','zh','中文🧩');
+ALTER TABLE settings DROP INDEX old_label, ADD INDEX by_key(`key`, scope);
+SHOW INDEX FROM settings;
+SHOW CREATE TABLE settings;
+```
+
+- Use `DROP INDEX`, `ADD INDEX` and `ADD UNIQUE INDEX` separately or together in one `ALTER TABLE`. The engine holds an exclusive schema lock while backfilling from existing rows. A failed operation rolls back the entire statement. Allow time and transaction space for large backfills.
+- Equality and unique keys under `utf8mb4_bin` ignore trailing ASCII spaces (U+0020) and preserve case distinctions. In the same scope, `'abc '` finds `'abc'` and a duplicate insert fails with 1062. Inserting `'ABC'` succeeds. `LIKE` matches the original text. Use `BINARY` for byte comparisons.
+- `SHOW CREATE TABLE` preserves declarations such as `CHAR(n)` and `LONGTEXT` for new or redeclared columns. They still use VARCHAR and TEXT storage internally. The first insert above receives 123 and the primary then reports `AUTO_INCREMENT=124`. Historical snapshots and restarts use the next value beyond the persisted reservation, so gaps are possible. CLI dumps restore the snapshot sequence watermark separately.
+
+**Upgrading from v1.9.1 or earlier**. Upgrade all nodes before creating or modifying tables with the new collation. Existing binary indexes retain their original trailing-space semantics. Generated DDL uses `utf8mb4_0900_bin` for these columns so distinct old keys survive a restore. To adopt `utf8mb4_bin`, redefine non-primary columns as below, keeping the actual lengths, nullability, defaults and other attributes.
+
+```sql
+ALTER TABLE settings
+  MODIFY COLUMN scope VARCHAR(64) COLLATE utf8mb4_bin NOT NULL,
+  MODIFY COLUMN `key` VARCHAR(64) COLLATE utf8mb4_bin NOT NULL;
+```
+
+If trailing spaces are the only difference between unique keys, the migration fails with 1062 and leaves the original table intact. Resolve those conflicts before retrying. For primary keys, create a table with the new definition and migrate the rows. Earlier versions discarded some type aliases and ignored initial sequence values. Use the original DDL to redeclare those types with `MODIFY COLUMN` and raise the sequence with `ALTER TABLE ... AUTO_INCREMENT = N` as needed.
+
 ### 5.2 Binary JSONB, Inverted & Wildcard Array Indexes, and JSON Schema Validation
 
 ```sql

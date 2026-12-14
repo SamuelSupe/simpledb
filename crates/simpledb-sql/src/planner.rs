@@ -124,11 +124,11 @@ pub fn unique_btree_null_complete(
             })
         })
 }
-// BUG-32: Require exact collation equality when column/expr collation is case-insensitive.
+// A differently normalized lookup can miss keys even with a residual filter.
 pub(crate) fn explicit_collation_conflicts(e: &Expr, col_collation: Collation) -> bool {
     let (c, coerc) = crate::expr::expr_collation_info(e, &RowScope::default());
     (coerc == Coercibility::Explicit && c != col_collation)
-        || (coerc == Coercibility::Column && c.is_case_insensitive() && c != col_collation)
+        || (coerc == Coercibility::Column && c.normalizes_keys() && c != col_collation)
 }
 pub(crate) type SeqBounds = (Vec<Datum>, RangeBound<Datum>, RangeBound<Datum>, bool);
 const MAX_MULTI_POINT_KEYS: usize = 4096;
@@ -148,7 +148,7 @@ pub(crate) fn match_col_sequence_bounds(
                     .map(|pe| {
                         crate::expr::expr_collation(&pe, &crate::row_io::table_scope(schema, rel))
                     });
-                (!ec.is_some_and(|ec| ec.is_case_insensitive() && ec != col.collation))
+                (!ec.is_some_and(|ec| ec.normalizes_keys() && ec != col.collation))
                     .then(|| find_expr_sql_eq(conjuncts, &g.expr_sql, schema))
                     .flatten()
             })
@@ -431,7 +431,7 @@ pub(crate) fn find_col_in_list_for(
             && is_col_ref_for(target, rel, col)
             && !explicit_collation_conflicts(target, collation)
             && !(set.coercibility == Coercibility::Explicit && set.collation != collation)
-            && (!set.collation.is_case_insensitive() || set.collation == collation)
+            && (!set.collation.normalizes_keys() || set.collation == collation)
             && set.vals.len() <= MAX_MULTI_POINT_KEYS
         {
             return Some(
@@ -547,7 +547,7 @@ pub(crate) fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema)
             None => crate::row_io::canonicalize_functional_datum(v),
         }
     } else if let Some((inner_k, dt, inner_col)) = &cast_inner {
-        if inner_col.is_case_insensitive() && *inner_col != col_coll {
+        if inner_col.normalizes_keys() && *inner_col != col_coll {
             return None;
         }
         exact_eq_cast_for_collation(
@@ -578,13 +578,13 @@ pub(crate) fn find_expr_sql_eq(c: &[&Expr], idx_sql: &str, schema: &TableSchema)
 pub(crate) fn exact_eq_cast(d: &Datum, ty: &DataType) -> Option<Datum> {
     exact_eq_cast_for_collation(d, ty, Collation::Utf8mb4Bin)
 }
-// BUG-73: under PAD SPACE collations (MysqlGeneralCi / GbkChineseCi), trim trailing ASCII spaces
+// BUG-73: under PAD SPACE collations, trim trailing ASCII spaces
 // before VARCHAR(N) length validation so `'alice   '` matches `VARCHAR(5)` `'alice'`.
 pub fn exact_eq_cast_for_collation(d: &Datum, ty: &DataType, col: Collation) -> Option<Datum> {
     if d.is_null() || matches!(ty, DataType::Json) || matches!(d, Datum::Jsonb(_)) {
         return None;
     }
-    let pad_space = matches!(col, Collation::MysqlGeneralCi | Collation::GbkChineseCi);
+    let pad_space = col.pad_space();
     if matches!(ty, DataType::Varchar(_) | DataType::Text) {
         let raw_s = match d {
             Datum::String(s) => Some(s.as_str()),
@@ -832,8 +832,8 @@ pub(crate) fn find_col_range_for(
                     && !pat.contains('\\')
                 {
                     let raw = &pat[..pat.find(['%', '_']).unwrap_or(pat.len())];
-                    // BUG-30: Under MysqlGeneralCi (PAD SPACE), trailing spaces are stripped in index keys!
-                    let lit = if collation == Collation::MysqlGeneralCi {
+                    // PAD SPACE keys omit trailing spaces. Keep LIKE as a residual filter on the original row.
+                    let lit = if collation.pad_space() {
                         raw.trim_end_matches(' ')
                     } else {
                         raw

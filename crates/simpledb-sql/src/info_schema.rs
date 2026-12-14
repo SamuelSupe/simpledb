@@ -5,6 +5,7 @@ use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult,
 use simpledb_txn::Transaction;
 use sqlparser::ast::ShowStatementFilter;
 
+pub(crate) const CONNECTION_CHARSET: &str = "utf8mb4";
 pub(crate) const MYSQL_VERSION: &str = concat!("8.0.36-SimpleDB-", env!("CARGO_PKG_VERSION"));
 
 trait IntoD {
@@ -263,7 +264,7 @@ pub async fn load_information_schema_table(
             for (d, t) in vis_tables(ctx, tx, &dbs).await? {
                 for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let (key, extra) = col_key_and_extra(&t, c);
-                    let dt = c.data_type.to_string();
+                    let dt = c.sql_type();
                     let base = dt
                         .split(['(', ' '])
                         .next()
@@ -283,7 +284,7 @@ pub async fn load_information_schema_table(
                         dt,
                         key,
                         extra,
-                        c.collation.sql_name(),
+                        c.collation_name(),
                         gexpr
                     ]);
                 }
@@ -677,10 +678,10 @@ pub fn execute_show_variables(ctx: &ExecCtx<'_>, like: Option<&str>, lsn: Lsn) -
                 "version_comment",
                 "SimpleDB Cloud-Native OLTP SQL & JSON Database".into(),
             ),
-            ("character_set_server", "utf8mb4".into()),
-            ("character_set_client", "utf8mb4".into()),
-            ("character_set_connection", "utf8mb4".into()),
-            ("character_set_results", "utf8mb4".into()),
+            ("character_set_server", CONNECTION_CHARSET.into()),
+            ("character_set_client", CONNECTION_CHARSET.into()),
+            ("character_set_connection", CONNECTION_CHARSET.into()),
+            ("character_set_results", CONNECTION_CHARSET.into()),
             ("collation_server", coll.into()),
             ("collation_connection", coll.into()),
             ("transaction_isolation", "REPEATABLE-READ".into()),

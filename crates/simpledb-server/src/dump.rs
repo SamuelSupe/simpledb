@@ -230,8 +230,8 @@ impl DumpSessionManager {
             let ordered = topo_sort_table_schemas(visible_tables);
             let (mut tmap, mut tables, mut sequence_ddls, mut foreign_key_ddls) = (HashMap::with_capacity(ordered.len()), Vec::with_capacity(ordered.len()), Vec::new(), Vec::new());
             for t in ordered {
-                let columns = export_columns(&t).into_iter().map(|(_, c)| DumpColumnInfo { name: c.name.clone(), data_type: c.data_type.to_string() }).collect();
-                if t.visible_columns().iter().any(|(_, c)| c.auto_increment) {
+                let columns = export_columns(&t).into_iter().map(|(_, c)| DumpColumnInfo { name: c.name.clone(), data_type: c.sql_type() }).collect();
+                if t.has_visible_auto_increment() {
                     let hi = catalog.get_auto_increment_persisted_hi_at(tid, t.table_id, snap_lsn).await?;
                     if hi > 0 { sequence_ddls.push(DumpDdlItem { table: t.name.clone(), sql: format!("ALTER TABLE {} AUTO_INCREMENT = {}", quote_ident(&t.name), hi.saturating_add(1)) }); } }
                 for sql in t.show_add_foreign_key_ddls() { foreign_key_ddls.push(DumpDdlItem { table: t.name.clone(), sql }); }
@@ -728,7 +728,7 @@ fn format_row_pk(schema: &TableSchema, epk: &[u8], raw: &Bytes) -> String {
     let pk_indices = schema.pk_col_indices();
     if pk_indices
         .iter()
-        .any(|&i| schema.columns[i].collation.is_case_insensitive())
+        .any(|&i| schema.columns[i].collation.normalizes_keys())
     {
         let mut mask = vec![false; schema.columns.len()];
         for &i in &pk_indices {

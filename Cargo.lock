@@ -3318,7 +3318,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simpledb-bin"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-catalog"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bytes",
  "dashmap",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-cli"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-common"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bigdecimal",
  "bytes",
@@ -3403,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-router"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "axum",
  "bytes",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sdk"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bytes",
  "futures",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-server"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -3480,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-sql"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bigdecimal",
  "bytes",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-storage"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -3535,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "simpledb-txn"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "bytes",
  "dashmap",

@@ -739,7 +739,7 @@ fn is_covering_lossless_col(col: &ColumnDef) -> bool {
             | DataType::DateTime
             | DataType::Timestamp
             | DataType::TimestampFsp(_) => true,
-            DataType::Varchar(_) | DataType::Text => !col.collation.is_case_insensitive(),
+            DataType::Varchar(_) | DataType::Text => !col.collation.normalizes_keys(),
             _ => false,
         }
 }
@@ -910,13 +910,14 @@ fn resolve_plan_for_schema(tpl: &FastReadTemplate, schema: &TableSchema) -> Reso
                     data_type: schema.columns[ci].data_type.to_string(),
                 });
             }
-            // Lossless covering check: exact-collation cols are always lossless; case-insensitive
-            // non-unique VARCHAR/TEXT cols carry their original case in the index entry value
+            // Lossless covering check: exact-collation cols are always lossless; normalized
+            // non-unique VARCHAR/TEXT cols carry their original value in the index entry value
             // (`[1]` = exact normalized, `[2]||orig` = original UTF-8).
-            let ci_supported = matches!(idx_col.data_type, DataType::Varchar(_) | DataType::Text)
-                && idx_col.collation.is_case_insensitive()
-                && (!needs_idx_val || !index.is_unique);
-            if !is_covering_lossless_col(idx_col) && !ci_supported {
+            let normalized_supported =
+                matches!(idx_col.data_type, DataType::Varchar(_) | DataType::Text)
+                    && idx_col.collation.normalizes_keys()
+                    && (!needs_idx_val || !index.is_unique);
+            if !is_covering_lossless_col(idx_col) && !normalized_supported {
                 return ResolvedPlan::Unsupported;
             }
             ResolvedPlan::CoveringBTreeEq(ResolvedBTreeEq {
@@ -1412,8 +1413,8 @@ pub(crate) async fn execute_fast_read(
                     executed_ddl: false,
                 }));
             }
-            let is_ci = bt.collation.is_case_insensitive();
-            let norm_val = if is_ci {
+            let normalized = bt.collation.normalizes_keys();
+            let norm_val = if normalized {
                 normalize_datum_for_collation(&eq_val, bt.collation)
             } else {
                 eq_val.clone()
@@ -1451,7 +1452,7 @@ pub(crate) async fn execute_fast_read(
                     }
                     let idx_datum = if !needs_idx_val {
                         Datum::Null
-                    } else if !is_ci {
+                    } else if !normalized {
                         eq_val.clone()
                     } else {
                         match v.as_ref() {

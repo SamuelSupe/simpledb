@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.9.1",
+    "version": "1.9.2",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -94,7 +94,7 @@
         "parameters": [{ "$ref": "#/components/parameters/SessionHeader" }],
         "tags": ["Data Plane"],
         "summary": "Execute a single SQL statement (DQL, DML, DDL, SAVEPOINT, EXPLAIN)",
-        "description": "Send LOCK TABLES and UNLOCK TABLES individually with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors.",
+        "description": "Send LOCK TABLES and UNLOCK TABLES individually with X-DB-Session-ID outside interactive transactions and atomic batches. Table locks apply on the current primary and are released on SQL execution errors. SET NAMES utf8mb4 accepts quoted and unquoted charset names without a session. The HTTP connection charset is fixed at utf8mb4.",
         "security": [{ "TenantApiKey": [] }],
         "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryRequest" } } } },
         "responses": {

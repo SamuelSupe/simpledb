@@ -443,6 +443,7 @@ pub fn classify_statement(stmt: &Statement) -> StatementKind {
         | Statement::ShowSchemas { .. }
         | Statement::ShowCreate { .. }
         | Statement::ShowColumns { .. }
+        | Statement::Set(sqlparser::ast::Set::SetNames { .. })
         | Statement::ShowVariables { .. }
         | Statement::ShowStatus { .. }
         | Statement::ShowVariable { .. }
