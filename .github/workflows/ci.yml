@@ -60,13 +60,14 @@ jobs:
           docker run -d --name simpledb-minio -p 19000:9000 \
             -e MINIO_ROOT_USER=minioadmin \
             -e MINIO_ROOT_PASSWORD=minioadmin \
-            minio/minio:latest server /data
+            -e MINIO_DEFAULT_BUCKETS=simpledb-ci-test \
+            bitnamilegacy/minio:2025.7.23@sha256:8935e75fa5d11295c17171e4aa49efe390a1193cd7f12e4d21b92af9ffef09d7
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:19000/minio/health/live; then break; fi
+            if docker exec simpledb-minio mc stat local/simpledb-ci-test; then break; fi
             sleep 1
           done
-          AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin AWS_DEFAULT_REGION=us-east-1 \
-            aws --endpoint-url http://127.0.0.1:19000 s3 mb s3://simpledb-ci-test
+          docker exec simpledb-minio mc stat local/simpledb-ci-test
+          curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:19000/minio/health/live
       - name: Run live etcd v3 HA + PITR E2E
         env:
           SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
