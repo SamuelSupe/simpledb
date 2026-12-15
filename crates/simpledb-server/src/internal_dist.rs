@@ -58,6 +58,9 @@ pub mod wire {
             PartialAgg(TableTarget, PartialAggPlan, Vec<PercolatorMutation>), Select(TableTarget, String, Vec<Datum>, #[serde(default)] Vec<PercolatorMutation>),
             ColocatedJoin(TableTarget, TableTarget, String, Vec<Datum>), ScanAllRows(TableTarget), ScanUnpartTable(String),
             IndexOwners(TableTarget, Bytes, usize, bool), SelectKeys(TableTarget, String, Vec<Datum>, Vec<Bytes>),
+            ScanPage(TableTarget, Option<Bytes>, Option<Vec<bool>>),
+            PartitionWeights(TableTarget, Option<Bytes>),
+            JoinPage(TableTarget, Option<Bytes>, dist_cell::join::JoinScan),
         }
         pub enum DistRpcReq {
             AuthenticateTenant(String, Option<String>), DraftTable(TableTarget, String, TableId, PartitionSpec, Option<String>),
@@ -70,6 +73,8 @@ pub mod wire {
             LocalBatch(u64, u64, Vec<(TableTarget, u32, Vec<PercolatorMutation>)>), InspectTables(Vec<(String, TableId)>),
             LoadGeneration(u64, String, TableSchema, String, u64, Vec<Row>), History(TableTarget, u64, u64, u64), RestoreCheck(String, Vec<(String, String)>),
             LocalBatchAt(u64, u64, Vec<(TableTarget, u32, Vec<(PercolatorMutation, u64)>)>),
+            HistoryPage(TableTarget, u64, u64, Option<Bytes>),
+            CopyGenerationPage { job: u64, source: TableTarget, dest: TableSchema, cell: String, snapshot: u64, after: Option<Bytes>, start_ts: u64 },
         }
         pub enum DistRpcResp {
             Ok(Lsn, Lsn), Authenticated(TenantContext), Created(TenantId, u32, TableSchema),
@@ -80,10 +85,128 @@ pub mod wire {
             Replay(Option<(u64, Bytes)>), Locks(Option<u64>, Vec<PendingLock>), History(Vec<simpledb_storage::RowVersion>),
             Registered(u64, u64, bool), PendingDdl(Option<simpledb_catalog::ddl::DdlJob>),
             UnpartTable(TableSchema, Vec<ColumnMeta>, Vec<Row>),
+            RowPage(Vec<Row>, Option<Bytes>),
+            PartitionWeights(Vec<(u32, u64)>, Option<Bytes>),
+            HistoryPage(Vec<simpledb_storage::RowVersion>, Option<Bytes>),
+            ReplayBinding(String, bool),
+            CopiedPage { high: u64, moved: Vec<Row>, next: Option<Bytes>, weights: Vec<(u32, u64)> },
         }
     }
 }
 use wire::*;
+
+async fn scan_row_page(
+    eng: &Arc<dyn StorageEngine>,
+    schema: &TableSchema,
+    tid: TenantId,
+    rts: u64,
+    after: Option<Bytes>,
+    mut weights: Option<&mut HashMap<u32, u64>>,
+) -> DbResult<(Vec<Row>, Option<Bytes>)> {
+    const PAGE_BYTES: u64 = 2 << 20;
+    const PAGE_ROWS: usize = 512;
+    let table = schema.table_id;
+    let prefix = codec::encode_mvcc_write_subtag_prefix(tid, table, codec::MVCC_SUBTAG_ROW);
+    let end = codec::prefix_end(&prefix).ok_or_else(|| cor_err("invalid row prefix"))?;
+    // Resume past all versions of the last logical row, including older puts below tombstones.
+    let start = if let Some(key) = after {
+        bail_if!(
+            key.first() != Some(&codec::MVCC_SUBTAG_ROW),
+            sem_err("invalid row cursor")
+        );
+        codec::prefix_end(&codec::encode_mvcc_write_key_prefix(tid, table, &key))
+            .ok_or_else(|| sem_err("invalid row cursor"))?
+    } else {
+        prefix
+    };
+    let mut rows = Vec::new();
+    let mut size = 0u64;
+    let mut last = Vec::new();
+    let mut more = false;
+    PercolatorStorage::new(eng.clone())
+        .mvcc_visit_puts(tid, table, &start, &end, rts, |key, raw| {
+            let row = dist_cell::decode_row_inline(schema, raw)?;
+            size = size.saturating_add(simpledb_sql::qos::approx_row_bytes(&row));
+            if !rows.is_empty() && size > PAGE_BYTES {
+                more = true;
+                return Ok(false);
+            }
+            if let Some(totals) = weights.as_deref_mut() {
+                let spec = schema
+                    .partition
+                    .as_ref()
+                    .ok_or_else(|| sem_err("missing placement"))?;
+                let pid = dist_plan::route_row(schema, spec, &row)?;
+                *totals.entry(pid).or_default() += raw.len() as u64;
+            }
+            rows.push(row);
+            last.clear();
+            last.extend_from_slice(key);
+            more = rows.len() == PAGE_ROWS;
+            Ok(!more)
+        })
+        .await?;
+    Ok((rows, more.then(|| Bytes::from(last))))
+}
+
+async fn load_generation_rows(
+    rt: &NodeRuntime,
+    ten: &TenantContext,
+    mut schema: TableSchema,
+    cell: &str,
+    start: u64,
+    rows: Vec<Row>,
+    forward: bool,
+) -> DbResult<(u64, u64, Vec<Row>)> {
+    let _wg = write_gate(rt, ten, true).await?;
+    let spec = schema
+        .partition
+        .as_ref()
+        .ok_or_else(|| sem_err("missing placement"))?;
+    spec.validate_against_schema(&schema)?;
+    let (mut local, mut moved) = (Vec::with_capacity(rows.len()), Vec::new());
+    for row in rows {
+        bail_if!(
+            row.len() != schema.columns.len(),
+            cor_err("wrong column count")
+        );
+        let pid = dist_plan::route_row(&schema, spec, &row)?;
+        let owner = spec
+            .placement_for(pid)
+            .ok_or_else(|| cor_err("unplaced partition"))?;
+        if owner.cell_id == cell {
+            local.push(row);
+        } else if forward {
+            moved.push(row);
+        } else {
+            return Err(cor_err("invalid row placement"));
+        }
+    }
+    if local.is_empty() {
+        return Ok((start, 0, moved));
+    }
+    schema.table_id = spec.physical_id(schema.table_id);
+    let store = rt.sql.storage();
+    let (n, muts) = dist_cell::cell_stage_insert_rows_with_overlay(
+        store,
+        &schema,
+        ten.tenant_id,
+        &local,
+        false,
+        start,
+        &mut HashMap::new(),
+    )
+    .await?;
+    bail_if!(
+        n != local.len() as u64,
+        cor_err("generation row count mismatch")
+    );
+    check_dist_quota(rt, ten, &muts)?;
+    let ts = PercolatorStorage::new(store.clone())
+        .commit_1pc(ten.tenant_id, schema.table_id, start, muts)
+        .await?;
+    Ok((ts, n, moved))
+}
 
 fns! {
     fn rows_resp(o: ExecutionOutput) -> DistRpcResp { DistRpcResp::Rows(o.columns, o.rows) }
@@ -279,6 +402,30 @@ afns! {
                 let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect();
                 Ok(DistRpcResp::Rows(cols, rows))
             }
+            DistReadOp::JoinPage(tbl, after, scan) => {
+                let (t, s) = resolve_tbl(rt, &tbl).await?;
+                let (rows, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, None).await?;
+                Ok(DistRpcResp::RowPage(scan.apply(&s, rows)?, next))
+            }
+            DistReadOp::ScanPage(tbl, after, projection) => {
+                let (t, s) = resolve_tbl(rt, &tbl).await?;
+                let (mut rows, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, None).await?;
+                if let Some(keep) = projection {
+                    bail_if!(keep.len() != s.columns.len(), sem_err("invalid projection"));
+                    for row in &mut rows {
+                        for (col, used) in row.iter_mut().zip(&keep) {
+                            when!(!used => *col = Datum::Null);
+                        }
+                    }
+                }
+                Ok(DistRpcResp::RowPage(rows, next))
+            }
+            DistReadOp::PartitionWeights(tbl, after) => {
+                let (t, s) = resolve_tbl(rt, &tbl).await?;
+                let mut weights = HashMap::new();
+                let (_, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, Some(&mut weights)).await?;
+                Ok(DistRpcResp::PartitionWeights(weights.into_iter().collect(), next))
+            }
             DistReadOp::ScanUnpartTable(tbl) => {
                 let ten = resolve_tenant(rt, &tenant).await?;
                 let sch = rt.sql.catalog().get_table_arc(ten.tenant_id, &db, &tbl, None).await?.ok_or_else(|| DbError::TableNotFound(tbl.clone()))?;
@@ -301,7 +448,8 @@ afns! {
         }
         let _sr = match &req {
             DistRpcReq::Stage(..) | DistRpcReq::ExecPrewrite(..) | DistRpcReq::PartialRead(..)
-            | DistRpcReq::LoadGeneration(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::Commit2pc(..)
+            | DistRpcReq::LoadGeneration(..) | DistRpcReq::CopyGenerationPage { .. }
+            | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::Commit2pc(..)
             | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..) | DistRpcReq::CheckTxnStatus(..)
             | DistRpcReq::CheckSecondaries(..) => Some(rt.control.schema_gate.read().await),
             _ => None,
@@ -361,33 +509,43 @@ afns! {
                 let (a, m, d) = stage_op(&rt, &s, t.tenant_id, sts, op, &ov).await?; check_dist_quota(&rt, &t, &m)?;
                 Ok(DistRpcResp::Staged(a, m, d))
             }
-            DistRpcReq::History(tbl, low, high, limit) => {
-                let (t, s) = resolve_tbl(&rt, &tbl).await?;
+            DistRpcReq::History(ref tbl, low, high, _) | DistRpcReq::HistoryPage(ref tbl, low, high, _) => {
+                let (t, s) = resolve_tbl(&rt, tbl).await?;
                 let bad = low <= store.global_gc_safepoint() || low > high || s.partition.as_ref().is_none_or(|p| p.readable_since > low);
                 bail_if!(bad, DbError::TransactionAborted("requested history unavailable".into()));
-                let rows = perc().row_history(t.tenant_id, s.table_id, low, high, limit.min(MAX_DIST_RPC_BYTES) as usize).await?;
-                store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(DistRpcResp::History(rows))
+                let out = match req {
+                    DistRpcReq::HistoryPage(_, _, _, cursor) => {
+                        let (rows, next) = perc().row_history_page(t.tenant_id, s.table_id, low, high, cursor).await?;
+                        DistRpcResp::HistoryPage(rows, next)
+                    }
+                    DistRpcReq::History(_, _, _, limit) => DistRpcResp::History(perc().row_history(t.tenant_id, s.table_id, low, high, limit.min(MAX_DIST_RPC_BYTES) as usize).await?),
+                    _ => unreachable!(),
+                };
+                store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(out)
             }
             DistRpcReq::RestoreCheck(slug, names) => {
                 let (ten, cat) = (resolve_tenant(&rt, &slug).await?, rt.sql.catalog());
                 for (db, name) in names { bail_if!(cat.get_table(ten.tenant_id, &db, &name, None).await?.is_some(), DbError::TableExists(name)); }
                 Ok(DistRpcResp::Ok(ten.tenant_id, 0))
             }
-            DistRpcReq::LoadGeneration(id, slug, mut sch, cell, sts, rows) => {
+            DistRpcReq::LoadGeneration(id, slug, sch, cell, sts, rows) => {
                 crate::dist_control::seal_ddl(store.as_ref(), id, true).await?;
                 let ten = resolve_tenant(&rt, &slug).await?;
-                let _wg = write_gate(&rt, &ten, true).await?;
-                let p = sch.partition.as_ref().ok_or_else(|| sem_err("missing placement"))?;
-                p.validate_against_schema(&sch)?;
-                for r in &rows {
-                    let owner = p.placement_for(dist_plan::route_row(&sch, p, r)?);
-                    bail_if!(r.len() != sch.columns.len() || !owner.is_some_and(|x| x.cell_id == cell), cor_err("invalid row placement"));
-                }
-                sch.table_id = p.physical_id(sch.table_id);
-                let (n, muts) = dist_cell::cell_stage_insert_rows_with_overlay(store, &sch, ten.tenant_id, &rows, false, sts, &mut HashMap::new()).await?;
-                check_dist_quota(&rt, &ten, &muts)?;
-                let cts = perc().commit_1pc(ten.tenant_id, sch.table_id, sts, muts).await?;
+                let (cts, n, _) = load_generation_rows(&rt, &ten, sch, &cell, sts, rows, false).await?;
                 Ok(DistRpcResp::Ok(cts, n))
+            }
+            DistRpcReq::CopyGenerationPage { job, source, dest, cell, snapshot, after, start_ts } => {
+                crate::dist_control::seal_ddl(store.as_ref(), job, true).await?;
+                chk_gc_sp(store.as_ref(), snapshot)?;
+                let (ten, old) = resolve_tbl(&rt, &source).await?;
+                let p = dest.partition.as_ref().ok_or_else(|| sem_err("missing placement"))?;
+                bail_if!(source.stamp.map(|s| s.0) != Some(dest.table_id) || old.table_id != p.previous_storage_id
+                    || p.storage_id == 0 || p.storage_id == old.table_id, conflict_err("generation changed"));
+                let mut weights = HashMap::new();
+                let (rows, next) = scan_row_page(store, &old, ten.tenant_id, snapshot, after, Some(&mut weights)).await?;
+                let (high, _, moved) = load_generation_rows(&rt, &ten, dest, &cell, start_ts, rows, true).await?;
+                store.ensure_external_read_durable(store.visible_lsn()).await?;
+                Ok(DistRpcResp::CopiedPage { high, moved, next, weights: weights.into_iter().collect() })
             }
             DistRpcReq::LocalBatch(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs.into_iter().map(|(t, p, ms)| (t, p, ms.into_iter().map(|m| (m, 0)).collect())).collect()).await,
             DistRpcReq::LocalBatchAt(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs).await,
@@ -458,7 +616,14 @@ afns! {
             }
             DistRpcReq::Commit2pc(t, sts, cts, ks, sync) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; perc().commit_2pc(ten.tenant_id, tid, sts, cts, &ks, if sync { Durability::Sync } else { Durability::Async }).await?; Ok(DistRpcResp::Ok(cts, store.visible_lsn())) }
             DistRpcReq::Rollback2pc(t, sts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; perc().rollback_2pc(ten.tenant_id, tid, sts, &ks).await?; let v = store.visible_lsn(); Ok(DistRpcResp::Ok(v, v)) }
-            DistRpcReq::CheckTxnStatus(t, pk, sts, caller, rb) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::TxnStatus(perc().check_txn_status(ten.tenant_id, tid, &pk, sts, caller, now_unix_ms(), rb).await?)) }
+            DistRpcReq::CheckTxnStatus(t, pk, sts, caller, rb) => {
+                let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?;
+                let status = perc().check_txn_status(ten.tenant_id, tid, &pk, sts, caller, now_unix_ms(), rb).await?;
+                if matches!(status, TxnStatusResult::Committed { .. } | TxnStatusResult::RolledBack) {
+                    store.ensure_external_read_durable(store.visible_lsn()).await?;
+                }
+                Ok(DistRpcResp::TxnStatus(status))
+            }
             DistRpcReq::CheckSecondaries(t, sts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::SecondaryCheck(perc().check_secondary_locks(ten.tenant_id, tid, sts, &ks).await?)) }
             DistRpcReq::ResolveLock(t, sts, cts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::Resolved(perc().resolve_lock(ten.tenant_id, tid, sts, cts, &ks).await?)) }
             DistRpcReq::PartialRead(tenant, db, rts, wait_ms, op) => {
@@ -490,12 +655,20 @@ afns! {
                 let b = match crate::server::read_body_limited(body, MAX_DIST_RPC_BYTES as usize).await { Ok(b) => b, Err(code) => return code.into_response() };
                 async {
                     let req = bincode_decode_rpc(&b)?;
-                    if matches!(&req, DistRpcReq::ExecPrewrite(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::LoadGeneration(..)
+                    let txn = matches!(&req, DistRpcReq::ExecPrewrite(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..)
                         | DistRpcReq::Commit2pc(..) | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..)
-                        | DistRpcReq::CheckTxnStatus(..) | DistRpcReq::CheckSecondaries(..))
+                        | DistRpcReq::CheckTxnStatus(..) | DistRpcReq::CheckSecondaries(..));
+                    if (txn || matches!(&req, DistRpcReq::LoadGeneration(..) | DistRpcReq::CopyGenerationPage { .. }))
                         && let Some(p) = &st.current_runtime().primary_storage
                     { p.wait_for_wal_progress().await; }
-                    dispatch_rpc(&st, req).await
+                    // Keep latches until WAL completion even if the Router goes
+                    // away. This includes single-Cell batches with replay rows.
+                    if txn || matches!(&req, DistRpcReq::Control(crate::dist_control::Control::ReplayOwner(..)))
+                    {
+                        tokio::spawn(async move { dispatch_rpc(&st, req).await }).await.map_err(int_err)?
+                    } else {
+                        dispatch_rpc(&st, req).await
+                    }
                 }.await
             }
         };
@@ -504,4 +677,64 @@ afns! {
             Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("bincode: {e}")).into_response(),
         }
     }
+}
+
+#[tokio::test]
+async fn local_batch_finishes_after_router_cancels_its_wait() {
+    let node = crate::start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "cell-1",
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let rt = node.state.current_runtime();
+    for (index, sts) in [100, 200].into_iter().enumerate() {
+        let mut key = vec![3; 33];
+        key[1] = index as u8;
+        let key = Bytes::from(key);
+        let target = TableTarget::new("default", "", "");
+        let value = Bytes::from_static(b"decision");
+        let m = PercolatorMutation {
+            logical_key: key.clone(),
+            kind: MutationKind::Put(value.clone()),
+        };
+        let req = if index == 0 {
+            DistRpcReq::LocalBatch(sts, sts + 1, vec![(target, 0, vec![m])])
+        } else {
+            DistRpcReq::LocalBatchAt(sts, sts + 1, vec![(target, 0, vec![(m, sts)])])
+        };
+        // Hold dispatch at the schema gate, then drop just the response
+        // future. The accepted batch must still finish after the gate opens.
+        let gate = rt.control.schema_gate.write().await;
+        let mut response = Box::pin(handle_dist_rpc(
+            State(Arc::new(node.state.clone())),
+            HeaderMap::new(),
+            Body::from(bincode::serialize(&req).unwrap()),
+        ));
+        assert!(futures::poll!(response.as_mut()).is_pending());
+        drop(response);
+        drop(gate);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let clock = rt.sql.storage().lock_table().unwrap().max_read_ts();
+                let read = DistRpcReq::Replay("default".into(), key.clone(), clock.max(sts) + 2);
+                match dispatch_rpc(&node.state, read).await {
+                    Ok(DistRpcResp::Replay(Some((_, v)))) => {
+                        assert_eq!(v, value);
+                        break;
+                    }
+                    Ok(DistRpcResp::Replay(None)) | Err(DbError::KeyLocked { .. }) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    other => panic!("unexpected batch replay: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    node.shutdown().await;
 }

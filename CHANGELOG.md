@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+- Fixed a cross-Cell Async Commit race between coordinator rollback and expired-lock recovery. The primary decision now gates secondary cleanup and commit, including after a lost prewrite response.
+- Protected primary decisions during GC when a writer finishes prewriting mid-scan. A Router missing a required Cell now returns a retryable 503 before the batch starts prewriting.
+- Kept snapshot reads progressing across independent locks, preserved blocking locks on rejected WAL writes, and allowed accepted local batches to finish after Router cancellation.
+- Bound distributed HAVING aggregates by expression. Added paged, filtered partition reads and disk-backed hash partitions for non-colocated joins.
+- Paged split, rebalancing and global index backfill. Unrelated tables remain writable during copying. Fixed DDL takeover after a bootstrap restart.
+- Streamed distributed PITR archives through temporary storage with bounded history pages, retaining SDB2PIT1 compatibility. Large etcd catalogs publish in one visible version.
+- Local statements skip distributed access registration after a catalog version check. Current requests can share a short etcd registration. New catalogs place idempotency decisions in fixed buckets.
+- LocalFs now reports parent directory sync failures on object publication and retry. Upgrade Cells and Routers together.
+
 ## [2.0.0] - 2026-12-15
 
 ### Distributed Partitioning, Cross-Shard 2PC & Global SQL

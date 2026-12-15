@@ -4,14 +4,26 @@ use crate::{busy_err, conflict_err, cor_err, int_err};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use simpledb_common::{DbError, DbResult};
+use simpledb_server::dist_control::Control;
 use simpledb_server::internal_dist::bincode_decode_rpc;
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp, TableTarget};
+use simpledb_sql::DistributedPlan;
 use simpledb_storage::{MutationKind, PercolatorMutation};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-structs! { pub struct ReplayKey { key: Bytes, digest: [u8; 32], replayed: AtomicBool } }
+structs! { pub struct ReplayKey { key: Bytes, digest: [u8; 32], owner: OnceLock<String>, replayed: AtomicBool } }
 
 fns! {
+    pub(crate) fn preferred_cell(plan: &DistributedPlan) -> Option<&str> {
+        match plan {
+            DistributedPlan::DistributedDml { targets, .. } => Some(&targets.first()?.cell_id),
+            DistributedPlan::DistributedInsert { meta, per_partition_rows, .. } => {
+                Some(&meta.schema.partition.as_ref()?.placement_for(per_partition_rows.first()?.0)?.cell_id)
+            }
+            _ => None,
+        }
+    }
     fn hash(parts: &[&[u8]]) -> [u8; 32] {
         let mut sha = Sha256::new();
         for p in parts { sha.update((p.len() as u64).to_be_bytes()); sha.update(p); }
@@ -24,17 +36,32 @@ impl ReplayKey {
             let mut enc = Vec::with_capacity(33);
             enc.push(3);
             enc.extend_from_slice(&hash(&[principal.as_bytes(), key.as_bytes()]));
-            Self { key: enc.into(), digest: hash(&[path.as_bytes(), db.as_bytes(), tx_id.as_bytes(), body]), replayed: AtomicBool::new(false) }
+            Self { key: enc.into(), owner: OnceLock::new(), digest: hash(&[path.as_bytes(), db.as_bytes(), tx_id.as_bytes(), body]), replayed: AtomicBool::new(false) }
         }
         pub fn replayed(&self) -> bool { self.replayed.load(Ordering::Relaxed) }
-        pub fn stage(&self, rt: &DistributedRuntime, staged: &mut StagedMap, aff: &[u64]) -> DbResult<()> {
+        pub fn stage(&self, staged: &mut StagedMap, aff: &[u64]) -> DbResult<()> {
             let data = bincode::serialize(&(self.digest, aff)).map_err(int_err)?;
-            staged.decision(&rt.directory.default_cell.cell_id, PercolatorMutation { logical_key: self.key.clone(), kind: MutationKind::Put(data.into()) })
+            staged.decision(self.owner.get().ok_or_else(|| int_err("missing decision Cell"))?, PercolatorMutation { logical_key: self.key.clone(), kind: MutationKind::Put(data.into()) })
         }
     }
     afns! {
-        pub async fn lookup(&self, rt: &DistributedRuntime, slug: &str, mut ts: u64) -> DbResult<Option<(u64, Vec<u64>)>> {
-            let cell = &rt.directory.default_cell.cell_id;
+        pub async fn lookup(&self, rt: &DistributedRuntime, slug: &str, mut ts: u64, preferred: Option<&str>) -> DbResult<Option<(u64, Vec<u64>)>> {
+            let boot = &rt.tso.bootstrap;
+            let default = &rt.directory.default_cell.cell_id;
+            // The hash excludes request contents and routing metadata: mismatched payloads,
+            // moves and retries through another Router must all meet at the same MVCC key.
+            let bucket = u16::from_be_bytes([self.key[1], self.key[2]]) % 4096;
+            let cell = if !boot.sharded_replay.load(Ordering::Acquire) {
+                default.clone()
+            } else if let Some(entry) = rt.replay_owners.get(&bucket) {
+                entry.value().clone()
+            } else {
+                let cmd = Control::ReplayOwner(bucket, preferred.unwrap_or(default).to_owned());
+                let DistRpcResp::Bound(owner) = boot.call(cmd).await? else { return Err(cor_err("missing decision Cell")); };
+                rt.replay_owners.insert(bucket, owner.clone());
+                owner
+            };
+            let cell = self.owner.get_or_init(|| cell);
             for attempt in 0..3 {
                 if attempt > 0 { ts = rt.alloc_u64().await?; }
                 match rt.rpc_cell(cell, &DistRpcReq::Replay(slug.into(), self.key.clone(), ts)).await {

@@ -101,6 +101,7 @@ mod ddl;
 pub mod dist_exec;
 pub mod dist_txn;
 mod generation;
+mod join;
 pub mod pool;
 pub mod proxy;
 mod replay;

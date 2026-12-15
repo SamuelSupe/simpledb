@@ -55,7 +55,7 @@ structs! {
     #[derive(Clone)] pub struct RouterState { pub directory: Arc<RouterDirectory>, pub admin_token: Option<String>, pub auth_enabled: bool, pub otel: OtelTracer, pub primary_routed: Arc<AtomicU64>, pub replica_routed: Arc<AtomicU64>, pub replica_fallbacks: Arc<AtomicU64>, pub dist: Option<Arc<DistributedRuntime>> }
     pub struct RunningRouter { pub addr: SocketAddr, pub tls_enabled: bool, pub state: RouterState, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>> }
     struct ForwardCtx<'a> { method: &'a Method, pq: &'a str, path: &'a str, headers: &'a HeaderMap, body: &'a Bytes, tenant: &'a str, tc: &'a TraceContext, child_tp: &'a str, is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn> }
-    struct SharedAccessGuard { access: Option<crate::control::Access>, dist: Arc<DistributedRuntime>, defer: bool }
+    struct SharedAccessGuard { access: Option<Arc<crate::control::Access>>, dist: Arc<DistributedRuntime>, defer: bool }
 }
 impl Drop for SharedAccessGuard {
     fn drop(&mut self) {
@@ -67,11 +67,60 @@ impl Drop for SharedAccessGuard {
             let d = self.dist.clone();
             h.spawn(async move {
                 d.wait_detached_2pc().await;
-                a.release().await;
+                release_shared(a).await;
             });
         }
     }
 }
+async fn release_shared(a: Arc<crate::control::Access>) {
+    if let Some(last) = Arc::into_inner(a) {
+        last.release().await;
+    }
+}
+
+// Only coalesce current reads/writes. A history pin, an interactive transaction
+// or a DDL copy reader needs its own lifetime and admission checks.
+async fn request_access(
+    dist: &DistributedRuntime,
+    snapshot: Option<u64>,
+    exclusive: bool,
+    share: bool,
+) -> DbResult<Arc<crate::control::Access>> {
+    if !share || exclusive || snapshot.is_some() || dist.tso.bootstrap.etcd.is_none() {
+        return dist.acquire(snapshot, exclusive).await.map(Arc::new);
+    }
+    const WINDOW: Duration = Duration::from_millis(10);
+    // A slow registration (for example, a pending DDL) must not serialize
+    // every request behind a sequence of long acquisition retries.
+    let Ok(mut cached) = tokio::time::timeout(WINDOW, dist.shared_access.lock()).await else {
+        return dist.acquire(None, false).await.map(Arc::new);
+    };
+    if let Some((start, weak)) = cached.as_ref()
+        && start.elapsed() < WINDOW
+        && let Some(a) = weak.upgrade()
+    {
+        return Ok(a);
+    }
+    let burst = cached
+        .as_ref()
+        .is_some_and(|(start, _)| start.elapsed() < WINDOW * 3);
+    let start = Instant::now();
+    let access = Arc::new(dist.acquire(None, false).await?);
+    if access.copying.is_none() && start.elapsed() < WINDOW {
+        *cached = Some((start, Arc::downgrade(&access)));
+        // Bound idle time from admission, never from the latest hit. A waiting
+        // writer can drain a busy Router even under continuous read traffic.
+        if burst {
+            let keep = access.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until((start + WINDOW).into()).await;
+                release_shared(keep).await;
+            });
+        }
+    }
+    Ok(access)
+}
+
 const MAX_RAW_BODY_BYTES: usize = 16 << 20;
 const STD_HOP_BY_HOP: [&str; 9] = [
     "connection",
@@ -193,7 +242,7 @@ fns! {
         Ok(format!("{}://{addr}", if tls { "https" } else { "http" }))
     }
     fn mk_bootstrap(etcd: Option<Arc<EtcdGlobalCatalog>>, directory: Arc<RouterDirectory>, client: reqwest::Client, tso_client: reqwest::Client, token: Option<String>) -> Arc<crate::control::Bootstrap> {
-        Arc::new(crate::control::Bootstrap { observed_ts: Default::default(), etcd, directory, client, tso_client, token })
+        Arc::new(crate::control::Bootstrap { sharded_replay: Default::default(), observed_ts: Default::default(), etcd, directory, client, tso_client, token })
     }
     fn mk_router_state(directory: Arc<RouterDirectory>, admin_token: Option<String>, auth_enabled: bool, otel: OtelTracer, dist: Option<Arc<DistributedRuntime>>) -> RouterState {
         RouterState { directory, admin_token, auth_enabled, otel, primary_routed: Default::default(), replica_routed: Default::default(), replica_fallbacks: Default::default(), dist }
@@ -202,8 +251,11 @@ fns! {
         RunningRouter { addr, tls_enabled, state, shutdown_tx, join_handle, bg_handles }
     }
     fn raw_body_limit(path: &str) -> usize {
-        if path == "/v1/router/distributed/restore" || path.starts_with("/v1/admin/import") || path.starts_with("/v1/dump") || path.starts_with("/internal/tenant/import") {
-            crate::archive::LIMIT
+        if path == "/v1/router/distributed/restore" {
+            // Authenticated restores spool the request to disk before validation.
+            usize::MAX
+        } else if path.starts_with("/v1/admin/import") || path.starts_with("/v1/dump") || path.starts_with("/internal/tenant/import") {
+            64 << 20
         } else { MAX_RAW_BODY_BYTES }
     }
     fn stream_upstream_body(up: reqwest::Response, evict: Option<Arc<NodeTarget>>) -> Body {
@@ -451,20 +503,15 @@ async fn mutate_cell_draft<R>(
     }
 }
 afns! {
-    async fn handle_router_control(state: &RouterState, method: &Method, path: &str, headers: &HeaderMap, body: &Bytes) -> Result<Response, Response> {
+    async fn handle_router_control(state: &RouterState, method: &Method, path: &str, body: &Bytes) -> Result<Response, Response> {
         let (dir, cas_err) = (&state.directory, |e: DbError| busy_json(&e.to_string()));
         if *method == Method::POST && let Some(sub) = path.strip_prefix("/v1/router/distributed/") {
             let dist = state.dist.as_ref().ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
             return Ok(match sub {
                 "backup" => match dist.backup(&parse_body::<BackupReq>(body)?.tenant).await {
-                    Ok((b, f, l)) => Response::builder().header("content-type", "application/octet-stream").header("x-db-pitr-from", f).header("x-db-pitr-through", l).body(Body::from(b)).unwrap(),
+                    Ok((b, f, l)) => Response::builder().header("content-type", "application/octet-stream").header("x-db-pitr-from", f).header("x-db-pitr-through", l).body(b).unwrap(),
                     Err(e) => ApiError(e).into_response(),
                 },
-                "restore" => {
-                    let at = extract_u64_header(headers, HDR_AS_OF_LSN);
-                    ret_if!(headers.contains_key(HDR_AS_OF_LSN) && at.is_none(), Ok(ApiError(sem_err("invalid restore timestamp")).into_response()));
-                    api_json(dist.restore(body, at).await)
-                }
                 "rebalance" => { let r: RebalanceReq = parse_body(body)?; api_json(dist.rebalance(Some(&r.tenant), r.dry_run).await) }
                 _ => (StatusCode::NOT_FOUND, "unknown router control route").into_response(),
             });
@@ -528,12 +575,17 @@ afns! {
                 if let Err(msg) = verify_token(state.admin_token.as_deref(), state.auth_enabled, extract_bearer_token(&parts.headers), "router control endpoints disabled: admin_token required when auth is enabled", "invalid or missing router admin token") {
                     return json_err(StatusCode::UNAUTHORIZED, 1045, "28000", msg, false);
                 }
-                let cap = if p == "/v1/router/distributed/restore" { crate::archive::LIMIT } else { 1024 * 1024 };
-                let bytes = match axum::body::to_bytes(body, cap).await {
+                if p == "/v1/router/distributed/restore" && parts.method == Method::POST {
+                    let Some(dist) = &state.dist else { return StatusCode::NOT_FOUND.into_response() };
+                    let at = extract_u64_header(&parts.headers, HDR_AS_OF_LSN);
+                    ret_if!(parts.headers.contains_key(HDR_AS_OF_LSN) && at.is_none(), ApiError(sem_err("invalid restore timestamp")).into_response());
+                    return api_json(dist.restore(body, at).await);
+                }
+                let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
                     Ok(b) => b,
                     Err(e) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("router control body too large: {e}")).into_response(),
                 };
-                return handle_router_control(&state, &parts.method, p, &parts.headers, &bytes).await.unwrap_or_else(|r| r);
+                return handle_router_control(&state, &parts.method, p, &bytes).await.unwrap_or_else(|r| r);
             }
             _ => {}
         }
@@ -730,6 +782,22 @@ afns! {
             let exclusive = path == "/v1/query" && !has_gtx && query.as_ref().is_some_and(|r| classify_sql(&r.sql) == StatementKind::Ddl);
             let snap = (path == "/v1/query" && !exclusive && !has_gtx).then(|| query.as_ref().and_then(|r| r.as_of_lsn).or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN))).flatten();
             let ttl = Duration::from_secs(ACCESS_TTL_SECS - 5);
+            // A current local statement has no distributed snapshot to pin. Prove
+            // that the catalog used to classify it is still current before forwarding.
+            let standalone = path == "/v1/query" && !has_gtx && !exclusive && snap.is_none()
+                && header_str(headers, HDR_TX_ID).is_none() && query.as_ref().is_some_and(|q| q.tx_id.is_none());
+            if standalone && let Some(q) = query.as_ref() {
+                let db = extract_database(headers, q.database.as_deref());
+                let v = dist.catalog.cached_version();
+                if matches!(classify_sql(&q.sql), StatementKind::ReadOnly | StatementKind::Write)
+                    && !q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"))
+                    && (dist.catalog.is_empty_fast() || matches!(references_partitioned(tenant, &db, &q.sql, &dist.catalog), Ok(false)))
+                    && matches!(simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog), Ok(None))
+                    && v == dist.catalog.store().schema_version().await?
+                {
+                    return Ok(None);
+                }
+            }
             if exclusive || snap.is_some() {
                 let Some(q) = query.as_ref() else { return Ok(None) };
                 let is_dist = with_guard!(g = dist.acquire(None, false).await?; ttl => {
@@ -739,9 +807,9 @@ afns! {
                 }).map_err(|_| DbError::TransactionAborted("distributed request lease expired".into()))??;
                 ret_if!(!is_dist, Ok(None));
             }
-            let mut hold = SharedAccessGuard { access: Some(dist.acquire(snap, exclusive).await?), dist: dist.clone(), defer: !exclusive };
+            let mut hold = SharedAccessGuard { access: Some(request_access(dist, snap, exclusive, standalone || path == "/v1/tx/batch").await?), dist: dist.clone(), defer: !exclusive };
             let out = tokio::time::timeout(ttl, async {
-                let guard = hold.access.as_ref().unwrap();
+                let guard = hold.access.as_deref().unwrap();
                 if guard.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
                 if matches!(path, "/v1/query/batch" | "/v1/prepare" | "/v1/query/stream") {
                     let uses = if path == "/v1/query/batch" {
@@ -772,7 +840,7 @@ afns! {
                 Ok(Some(r))
             }).await;
             let err_out = !matches!(&out, Ok(Ok(None))) && !matches!(&out, Ok(Ok(Some(r))) if !r.status().is_server_error() && !matches!(r.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT));
-            if !(hold.defer && dist.has_detached_2pc() && err_out) && let Some(a) = hold.access.take() { a.release().await; }
+            if !(hold.defer && dist.has_detached_2pc() && err_out) && let Some(a) = hold.access.take() { release_shared(a).await; }
             out.unwrap_or_else(|_| Err(DbError::TransactionAborted("distributed request lease expired".into())))
         }.await;
         match res { Ok(opt) => opt, Err(e) => Some(ApiError(e).into_response()) }
@@ -830,7 +898,7 @@ afns! {
                 let Ok(req) = serde_json::from_slice::<BatchTxRequest>(body_bytes) else { return Ok(None) };
                 let db = extract_database(headers, req.database.as_deref());
                 let key = replay(&db, "");
-                let fut = dist.try_execute_tx_batch(tenant, &db, &req.statements, auth_ctx.as_ref(), key.as_ref());
+                let fut = dist.try_execute_tx_batch(guard, tenant, &db, &req.statements, auth_ctx.as_ref(), key.as_ref());
                 let Some(b) = run_with_timeout(None, headers, auth_ctx.as_ref(), "batch", fut).await? else { return Ok(None) };
                 let (lsn, ms) = (b.commit_lsn, b.duration_ms);
                 finish_dist_resp(Json(b).into_response(), lsn, ms, key.as_ref(), true)
@@ -850,7 +918,7 @@ afns! {
             "/v1/tx/commit" => {
                 let Some(tx) = extract_global_tx_id(headers, body_bytes) else { return Ok(None) };
                 let key = replay("", &tx);
-                let r = dist.commit_interactive_tx(tenant, auth_ctx.as_ref().map(|c| c.principal.as_str()), principal_ro, &tx, key.as_ref()).await?;
+                let r = dist.commit_interactive_tx(guard, tenant, auth_ctx.as_ref().map(|c| c.principal.as_str()), principal_ro, &tx, key.as_ref()).await?;
                 let (lsn, ms) = (r.commit_lsn, r.duration_ms);
                 finish_dist_resp(Json(r).into_response(), lsn, ms, key.as_ref(), false)
             }

@@ -2,7 +2,6 @@
 use crate::dist_plan::{self as dp, CompiledPointSql, FastSetVal, PointOp};
 use crate::executor::ExecutionOutput as ExecOut;
 use crate::expr::*;
-use crate::partial_agg::{PartialAggOp as Ao, PartialAggState};
 use crate::planner::{AccessPath, choose_access_path_for, comparison_key};
 use crate::qos::approx_row_bytes;
 use crate::row_io::{self as rio, cast_column, parse_single_expr, table_scope};
@@ -19,6 +18,8 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+pub mod join;
+
 macro_rules! go {
     (bail $c:expr => $e:expr) => {
         if $c {
@@ -606,118 +607,17 @@ pub fn execute_hash_join_collated(left: &Schema, right: Option<&Schema>, la: &st
     l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
     sql: &str, params: &[D], lsn: Lsn) -> DbResult<(ExecOut, Vec<C>)> {
     execute_hash_join_inner(left, right, la, lc, l_rows, l_ki, ra, rc, r_rows, r_ki, is_left,
-        sql, params, lsn, &mut CellBudget::new())
+        sql, params, lsn, CellBudget::new())
 }
 #[allow(clippy::too_many_arguments)]
 fn execute_hash_join_inner(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
     l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
-    sql: &str, params: &[D], lsn: Lsn, b: &mut CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
-    let col_of = |s: &Schema, cs: &[CM], i: usize| cs.get(i).and_then(|c| s.column_index(&c.name))
-        .or(Some(i)).and_then(|ci| s.columns.get(ci)).map_or(C::Utf8mb4Bin, |c| c.collation);
-    let col = col_of(left, lc, l_ki);
-    let kc = right.map_or(col, |s| combine_collation(col, col_of(s, rc, r_ki)));
-    let is_sp = |d: &D| matches!(d, D::Jsonb(_)) || (kc.normalizes_keys() && matches!(d, D::Bytes(_)));
-    let slow = r_rows.iter().any(|r| r.get(r_ki).is_some_and(is_sp))
-        || l_rows.iter().any(|r| r.get(l_ki).is_some_and(is_sp));
-    let mut ht: HashMap<EqKey, Vec<&Row>> = HashMap::with_capacity(go!(iff slow => 0, r_rows.len()));
-    for (i, rr) in r_rows.iter().enumerate().take(go!(iff slow => 0, r_rows.len())) {
-        b.tick(i)?;
-        if let Some(k) = rr.get(r_ki).filter(|d| !d.is_null()) {
-            let ek = EqKey::from_datum(k, kc);
-            let add = if ht.contains_key(&ek) { 8 } else { approx_row_bytes(std::slice::from_ref(k)) + 48 };
-            b.charge_mem(add)?;
-            ht.entry(ek).or_default().push(rr);
-        }
-    }
-    let (null_r, mut joined) = (vec![D::Null; rc.len()], Vec::new());
-    for (i, lr) in l_rows.iter().enumerate() {
-        b.tick(i)?;
-        let (k, mut sm) = (lr.get(l_ki).filter(|d| !d.is_null()), Vec::new());
-        if slow && let Some(lk) = k {
-            for (j, rr) in r_rows.iter().enumerate() {
-                b.tick(j)?;
-                go!(do rr.get(r_ki).is_some_and(|rk| !rk.is_null() && cmp_datum_collation(lk, rk, kc) == Ordering::Equal) => sm.push(rr));
-            }
-        }
-        let ms = if slow { (!sm.is_empty()).then_some(sm.as_slice()) } else { k.and_then(|d| ht.get(&EqKey::from_datum(d, kc)).map(Vec::as_slice)) };
-        if let Some(ms) = ms {
-            for rr in ms { let row = [lr.as_slice(), rr.as_slice()].concat(); b.charge_row(&row)?; joined.push(row); }
-        } else if is_left {
-            let row = [lr.as_slice(), &null_r].concat(); b.charge_row(&row)?; joined.push(row);
-        }
-    }
-    let sn: Vec<_> = lc.iter().map(|c| (Some(la.into()), c.name.clone()))
-        .chain(rc.iter().map(|c| (Some(ra.into()), c.name.clone()))).collect();
-    let mut sc = RowScope::from_qualified(&sn);
-    go!(for (i, b) in sc.bindings.iter_mut().take(lc.len()).enumerate() =>
-        b.collation = col_of(left, lc, i));
-    if let Some(rs) = right {
-        go!(for (i, b) in sc.bindings.iter_mut().skip(lc.len()).enumerate() =>
-            b.collation = col_of(rs, rc, i));
-    }
-    let (sel, _, _) = parse_select(sql, params)?;
-    if let Some(we) = &sel.selection {
-        let mut f = Vec::with_capacity(joined.len());
-        for (i, r) in joined.into_iter().enumerate() {
-            b.tick(i)?;
-            if eval_predicate(we, &r, &sc)? { f.push(r); }
-        }
-        joined = f;
-    }
-    if dp::query_has_agg(&sel) {
-        let no_g = matches!(sel.group_by, ast::GroupByExpr::Expressions(ref v, _) if v.is_empty());
-        go!(bail sel.having.is_some() || !no_g => unsup("grouped distributed JOIN"));
-        let (mut cols, mut colls, mut row) = (Vec::new(), Vec::new(), Vec::new());
-        for it in &sel.projection {
-            let (e, name) = match it {
-                SelectItem::UnnamedExpr(e) => (e, e.to_string()),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, ident_name(alias)),
-                _ => return Err(unsup("invalid JOIN aggregate")),
-            };
-            let E::Function(f) = e else { return Err(unsup("JOIN aggregate expression")) };
-            let op = dp::parse_agg_op(f).ok_or_else(|| unsup("JOIN aggregate function"))?;
-            let (mut st, mut cc) = (PartialAggState::empty_for(&op), C::Utf8mb4Bin);
-            match &op {
-                Ao::CountStar => st = PartialAggState::Count(joined.len() as u64),
-                Ao::CountExpr { expr_sql: es, distinct }
-                | Ao::Sum { expr_sql: es, distinct }
-                | Ao::Avg { expr_sql: es, distinct } => {
-                    let ae = parse_single_expr(es)?;
-                    cc = expr_collation(&ae, &sc);
-                    let mut seen = distinct.then(HashSet::new);
-                    for (i, r) in joined.iter().enumerate() {
-                        b.tick(i)?;
-                        let mut v = eval_expr(&ae, r, &sc)?;
-                        if matches!(&op, Ao::Sum { .. } | Ao::Avg { .. }) && let Some(u) = crate::partial_agg::unwrap_json_ref(&v) { v = u; }
-                        go!(cont v.is_null());
-                        if let Some(s) = seen.as_mut() {
-                            go!(cont !s.insert(EqKey::from_datum(&v, cc)));
-                            go!(bail s.len() > MAX_DIST_DISTINCT => DbError::QueryLimitExceeded(
-                                format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
-                            ));
-                            b.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 48)?;
-                        }
-                        st.feed_collated(&v, cc)?;
-                    }
-                }
-                Ao::Min { expr_sql: es } | Ao::Max { expr_sql: es } => {
-                    let ae = parse_single_expr(es)?;
-                    cc = expr_collation(&ae, &sc);
-                    for (i, r) in joined.iter().enumerate() {
-                        b.tick(i)?;
-                        st.feed_collated(&eval_expr(&ae, r, &sc)?, cc)?;
-                    }
-                }
-            }
-            cols.push(meta(name, "ANY"));
-            colls.push(expr_collation(e, &sc));
-            row.push(st.finalize_collated(&op, cc));
-        }
-        return Ok((rows_out(cols, vec![row], lsn), colls));
-    }
-    let li: Vec<_> = (0..lc.len()).collect();
-    let ri: Vec<_> = (lc.len()..lc.len() + rc.len()).collect();
-    project(&[(la, lc, &li), (ra, rc, &ri)], &sel, &sc, joined, lsn, b)
+    sql: &str, params: &[D], lsn: Lsn, budget: CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
+    let mut op = join::Join::new(left, right, la, lc, l_ki, ra, rc, r_ki, is_left, sql, params, lsn)?;
+    op.budget = budget;
+    let build = op.build(r_rows)?;
+    op.probe(&build, l_rows)?;
+    op.finish()
 }
 pub async fn cell_execute_colocated_join(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
     tid: TenantId, sql: &str, ps: &[D], ts: u64) -> DbResult<ExecOut> {
@@ -740,7 +640,7 @@ pub async fn cell_execute_colocated_join(e: &Arc<dyn Engine>, ls: &Schema, rs: &
     let lr = scan_rows_budgeted(e, ls, tid, ts, &mut b).await?;
     let rr = scan_rows_budgeted(e, rs, tid, ts, &mut b).await?;
     let (lc, rc) = (col_metas(ls, false).0, col_metas(rs, false).0);
-    execute_hash_join_inner(ls, Some(rs), &la, &lc, &lr, lk, &ra, &rc, &rr, rk, left, sql, ps, ts, &mut b)
+    execute_hash_join_inner(ls, Some(rs), &la, &lc, &lr, lk, &ra, &rc, &rr, rk, left, sql, ps, ts, b)
         .map(|(o, _)| o)
 }
 async fn scan_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
@@ -779,44 +679,59 @@ pub async fn scan_index_owners(engine: &Arc<dyn Engine>, schema: &Schema, tid: T
 }
 fn project(t: &[ProjTbl<'_>], s: &Select, sc: &RowScope, rs: Vec<Row>, lsn: Lsn, b: &mut CellBudget)
     -> DbResult<(ExecOut, Vec<C>)> {
-    let (mut cols, mut colls, mut steps) = (Vec::new(), Vec::new(), Vec::new());
-    for it in &s.projection {
-        match it {
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                let qn = match it {
-                    SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(o), _) => Some(object_name_last(o)),
-                    SelectItem::QualifiedWildcard(q, _) => Some(q.to_string().trim_end_matches(".*").trim_matches(['`', '"']).into()),
-                    _ => None,
-                };
-                for &(al, cs, is) in t {
-                    go!(cont !qn.as_deref().is_none_or(|q| al.eq_ignore_ascii_case(q)));
-                    cols.extend(cs.iter().cloned());
-                    colls.extend(is.iter().map(|&i| sc.bindings.get(i).map_or(C::Utf8mb4Bin, |b| b.collation)));
-                    steps.extend(is.iter().map(|&i| Ok(i)));
-                }
-            }
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                let nm = match it {
-                    SelectItem::ExprWithAlias { alias, .. } => ident_name(alias),
-                    _ => dp::col_id_bare(e).unwrap_or_else(|| e.to_string()),
-                };
-                cols.push(meta(nm, "ANY"));
-                colls.push(expr_collation(e, sc));
-                steps.push(Err(e));
-            }
-            _ => return Err(unsup("unsupported projection item")),
-        }
-    }
+    let plan = Projection::compile(t, s, sc)?;
     let mut out = Vec::with_capacity(rs.len());
     for (i, r) in rs.into_iter().enumerate() {
         b.tick(i)?;
-        let pr: Row = steps.iter().map(|x| match x {
-            Ok(idx) => Ok(r.get(*idx).cloned().unwrap_or(D::Null)),
-            Err(e) => eval_expr(e, &r, sc),
-        }).collect::<DbResult<_>>()?;
+        let pr = plan.eval(&r, sc)?;
         b.charge_mem(approx_row_bytes(&pr))?;
         out.push(pr);
     }
-    Ok((rows_out(cols, out, lsn), colls))
+    Ok((rows_out(plan.cols, out, lsn), plan.colls))
+}
+enum ProjectionStep { Column(usize), Expr(Box<E>) }
+struct Projection {
+    cols: Vec<CM>,
+    colls: Vec<C>,
+    steps: Vec<ProjectionStep>,
+}
+impl Projection {
+    fn eval(&self, r: &Row, sc: &RowScope) -> DbResult<Row> {
+        self.steps.iter().map(|x| match x {
+            ProjectionStep::Column(idx) => Ok(r.get(*idx).cloned().unwrap_or(D::Null)),
+            ProjectionStep::Expr(e) => eval_expr(e, r, sc),
+        }).collect()
+    }
+    fn compile(t: &[ProjTbl<'_>], s: &Select, sc: &RowScope) -> DbResult<Self> {
+        let (mut cols, mut colls, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        for it in &s.projection {
+            match it {
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
+                    let qn = match it {
+                        SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(o), _) => Some(object_name_last(o)),
+                        SelectItem::QualifiedWildcard(q, _) => Some(q.to_string().trim_end_matches(".*").trim_matches(['`', '"']).into()),
+                        _ => None,
+                    };
+                    for &(al, cs, is) in t {
+                        go!(cont !qn.as_deref().is_none_or(|q| al.eq_ignore_ascii_case(q)));
+                        cols.extend(cs.iter().cloned());
+                        colls.extend(is.iter().map(|&i| sc.bindings.get(i).map_or(C::Utf8mb4Bin, |b| b.collation)));
+                        steps.extend(is.iter().map(|&i| ProjectionStep::Column(i)));
+                    }
+                }
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                    let nm = match it {
+                        SelectItem::ExprWithAlias { alias, .. } => ident_name(alias),
+                        _ => dp::col_id_bare(e).unwrap_or_else(|| e.to_string()),
+                    };
+                    cols.push(meta(nm, "ANY"));
+                    colls.push(expr_collation(e, sc));
+                    steps.push(ProjectionStep::Expr(Box::new(e.clone())));
+                }
+                _ => return Err(unsup("unsupported projection item")),
+            }
+        }
+        Ok(Self { cols, colls, steps })
+    }
 }
 }

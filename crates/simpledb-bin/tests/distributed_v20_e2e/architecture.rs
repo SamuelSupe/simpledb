@@ -59,6 +59,51 @@ async fn restart(c: &mut ThreeCellCluster) {
 }
 
 #[tokio::test]
+async fn restarted_router_waits_for_all_batch_routes_before_prewrite() {
+    let c = ThreeCellCluster::start(true, false).await;
+    c.query("CREATE TABLE in_flight(id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("INSERT INTO in_flight VALUES (1,100),(2,100)")
+        .await;
+    let r = router(&c.primaries[0], None).await;
+    r.state
+        .directory
+        .upsert_cell("cell-2".into(), c.primaries[1].url(), vec![]);
+    c.query("SELECT * FROM in_flight").await;
+    let before = c.primaries[1]
+        .state
+        .primary_storage()
+        .unwrap()
+        .visible_lsn();
+    let batch = json!({"statements":[
+        {"sql":"UPDATE in_flight SET v=v-10 WHERE id=1"},
+        {"sql":"UPDATE in_flight SET v=v+10 WHERE id=2"}
+    ]});
+    let (status, err) = post(&r.url(), "/v1/tx/batch", batch.clone()).await;
+    assert_eq!(status, 503, "{err}");
+    assert_eq!(err["error"]["retryable"], true);
+    assert_eq!(
+        c.primaries[1]
+            .state
+            .primary_storage()
+            .unwrap()
+            .visible_lsn(),
+        before,
+        "an incomplete route set must not prewrite the first account"
+    );
+    r.state
+        .directory
+        .upsert_cell("cell-3".into(), c.primaries[2].url(), vec![]);
+    let (status, res) = post(&r.url(), "/v1/tx/batch", batch).await;
+    assert_eq!(status, 200, "{res}");
+    assert_eq!(
+        c.query("SELECT id,v FROM in_flight ORDER BY id").await["rows"],
+        json!([[1, 90], [2, 110]])
+    );
+    r.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn restart_preserves_identity_and_contents() {
     let mut c = ThreeCellCluster::start(true, false).await;
     c.query("CREATE TABLE old_logs (id BIGINT PRIMARY KEY, val BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
@@ -72,6 +117,164 @@ async fn restart_preserves_identity_and_contents() {
     );
     c.shutdown().await;
 }
+#[tokio::test]
+async fn gc_scan_cannot_erase_a_late_async_delete_before_secondary_recovery() {
+    use simpledb_server::dist_control::Control;
+    let c = ThreeCellCluster::start(true, false).await;
+    c.query("CREATE TABLE pending_gc(id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("INSERT INTO pending_gc VALUES(1,10)").await;
+    c.query("INSERT INTO pending_gc VALUES(2,20)").await;
+    let d = c.router.state.dist.as_ref().unwrap();
+    let m = d
+        .catalog
+        .get_cached("default", "default", "pending_gc")
+        .unwrap();
+    let target = simpledb_router::dist_txn::meta_target(&m);
+    let pk = |id| encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+    let boot = &d.tso.bootstrap;
+    let prior = d.tso.allocate().await.unwrap().as_u64();
+    assert_eq!(boot.number(Control::Gc(prior)).await.unwrap(), prior);
+    let request = boot.enter(None, false).await.unwrap();
+    let sts = d.tso.allocate().await.unwrap().as_u64();
+    // The transaction predates the GC candidate, but neither Cell has
+    // received its prewrite at the time the inventory is taken.
+    let candidate = sts + (1000 << 18);
+    d.tso.try_advance_at_least(candidate).await.unwrap();
+    let limit = boot.number(Control::GcLimit(candidate)).await.unwrap();
+    for cid in ["cell-2", "cell-3"] {
+        let inventory = d.rpc_cell(cid, &DistRpcReq::InspectLocks).await.unwrap();
+        assert!(matches!(inventory, DistRpcResp::Locks(None, _)));
+    }
+    let mut cts = 0;
+    for (cid, sql, secondaries) in [
+        (
+            "cell-2",
+            "DELETE FROM pending_gc WHERE id=1",
+            vec![(2, pk(2))],
+        ),
+        ("cell-3", "UPDATE pending_gc SET v=v+10 WHERE id=2", vec![]),
+    ] {
+        let req = DistRpcReq::ExecPrewrite(ExecPrewriteReq {
+            target: target.clone(),
+            expected_epoch: m.partition_epoch,
+            start_ts: sts,
+            primary_key: pk(1),
+            primary_partition: 1,
+            ttl_ms: 30,
+            use_async_commit: true,
+            secondaries,
+            min_commit_ts: sts + 1,
+            is_1pc: false,
+            op: DistWriteOp::SqlStatements(vec![(sql.into(), vec![])]),
+        });
+        let DistRpcResp::Prewritten(ts, _, affected, _) = d.rpc_cell(cid, &req).await.unwrap()
+        else {
+            panic!("expected prewrite")
+        };
+        assert_eq!(affected, [1]);
+        cts = cts.max(ts);
+    }
+    d.tso
+        .try_advance_at_least(cts.max(candidate))
+        .await
+        .unwrap();
+    d.rpc_cell(
+        "cell-2",
+        &DistRpcReq::Commit2pc(target, sts, cts, vec![pk(1)], true),
+    )
+    .await
+    .unwrap();
+    // Only the primary got phase two. The coordinator is gone and the delayed
+    // GC publication may now race the secondary's next read.
+    request.release().await;
+    let floor = boot.number(Control::Gc(limit)).await.unwrap();
+    let store = c.primaries[1].state.primary_storage().unwrap();
+    store.set_global_gc_safepoint(floor);
+    store.compact_now(u64::MAX).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        c.query("SELECT id,v FROM pending_gc ORDER BY id").await["rows"],
+        json!([[2, 30]]),
+        "compaction lost async decision: sts={sts}, cts={cts}, floor={floor}"
+    );
+    assert!(floor < sts);
+    // The protection ends once both participants have reached a final state.
+    let next = d.tso.allocate().await.unwrap().as_u64();
+    let limit = boot.number(Control::GcLimit(next)).await.unwrap();
+    for cid in ["cell-2", "cell-3"] {
+        let inventory = d.rpc_cell(cid, &DistRpcReq::InspectLocks).await.unwrap();
+        assert!(matches!(inventory, DistRpcResp::Locks(None, _)));
+    }
+    assert_eq!(boot.number(Control::Gc(limit)).await.unwrap(), next);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_snapshot_can_resolve_many_independent_committed_secondaries() {
+    let c = ThreeCellCluster::start(false, false).await;
+    c.query("CREATE TABLE hot_scan(id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
+        .await;
+    let values = (0..12)
+        .flat_map(|i| [3 * i, 3 * i + 1])
+        .chain([2])
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    c.query(&format!("INSERT INTO hot_scan VALUES {values}"))
+        .await;
+    let d = c.router.state.dist.as_ref().unwrap();
+    let meta = d
+        .catalog
+        .get_cached("default", "default", "hot_scan")
+        .unwrap();
+    let target = simpledb_router::dist_txn::meta_target(&meta);
+    let pk = |id| encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+    for i in 0..12 {
+        // Lose phase two on the same Cell for twelve *different* transactions.
+        let mut commit = 0;
+        let ts = d.tso.allocate().await.unwrap().as_u64();
+        for (cid, key) in [("cell-1", pk(3 * i)), ("cell-2", pk(3 * i + 1))] {
+            let req = DistRpcReq::ExecPrewrite(ExecPrewriteReq {
+                target: target.clone(),
+                expected_epoch: meta.partition_epoch,
+                start_ts: ts,
+                primary_key: pk(3 * i),
+                primary_partition: 0,
+                ttl_ms: 30_000,
+                use_async_commit: false,
+                secondaries: vec![],
+                min_commit_ts: ts + 1,
+                is_1pc: false,
+                op: DistWriteOp::RawMutations(vec![PercolatorMutation {
+                    logical_key: key,
+                    kind: MutationKind::Delete,
+                }]),
+            });
+            let DistRpcResp::Prewritten(min, ..) = d.rpc_cell(cid, &req).await.unwrap() else {
+                panic!("expected prewrite");
+            };
+            commit = commit.max(min);
+        }
+        d.tso.try_advance_at_least(commit).await.unwrap();
+        d.rpc_cell(
+            "cell-1",
+            &DistRpcReq::Commit2pc(target.clone(), ts, commit, vec![pk(3 * i)], true),
+        )
+        .await
+        .unwrap();
+    }
+    let (status, rows) = c.query_raw("SELECT id FROM hot_scan ORDER BY id").await;
+    assert_eq!(status, 200, "{rows}");
+    assert_eq!(rows["rows"], json!([[2]]));
+    assert!(matches!(
+        d.rpc_cell("cell-2", &DistRpcReq::InspectLocks)
+            .await
+            .unwrap(),
+        DistRpcResp::Locks(None, _)
+    ));
+    c.shutdown().await;
+}
+
 #[tokio::test]
 async fn cross_table_commit_survives_missing_second_phase() {
     let c = ThreeCellCluster::start(false, false).await;
@@ -318,6 +521,13 @@ async fn retries_survive_router_restart() {
     )
     .await;
     c.query("INSERT INTO wallet VALUES (1,100),(2,100)").await;
+    let runtime = c.router.state.dist.as_ref().unwrap().clone();
+    let one_pc = || {
+        runtime
+            .tx_1pc_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = one_pc();
     for (path, key, body, field) in [
         (
             "/v1/query",
@@ -353,10 +563,15 @@ async fn retries_survive_router_restart() {
         }
     }
     assert_eq!(
+        one_pc() - before,
+        1,
+        "non-default single-Cell update must stay local"
+    );
+    assert_eq!(
         c.client
             .post(format!("{}/v1/query", c.url()))
             .header("Idempotency-Key", "inc")
-            .json(&json!({"sql":"UPDATE wallet SET n=n+2 WHERE id=1"}))
+            .json(&json!({"sql":"UPDATE wallet SET n=n+2 WHERE id=2"}))
             .send()
             .await
             .unwrap()
@@ -367,6 +582,86 @@ async fn retries_survive_router_restart() {
         c.query("SELECT * FROM wallet ORDER BY id").await["rows"],
         json!([[1, 102], [2, 99]])
     );
+    c.shutdown().await;
+}
+#[tokio::test]
+async fn conflicting_first_use_of_a_key_on_different_routers_has_one_winner() {
+    let c = ThreeCellCluster::start(true, false).await;
+    c.query("CREATE TABLE decision_race(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("INSERT INTO decision_race VALUES(1,0),(2,0)").await;
+    let other = router(&c.primaries[0], None).await;
+    for i in 2..=3 {
+        other
+            .state
+            .directory
+            .upsert_cell(format!("cell-{i}"), c.primaries[i - 1].url(), vec![]);
+    }
+    let update = |url: String, id: usize| {
+        c.client
+            .post(format!("{url}/v1/query"))
+            .header("Idempotency-Key", "first-assignment")
+            .json(&json!({"sql":format!("UPDATE decision_race SET v=v+1 WHERE id={id}")}))
+            .send()
+    };
+    let (x, y) = tokio::join!(update(c.url(), 1), update(other.url(), 2));
+    let (x, y) = (x.unwrap(), y.unwrap());
+    assert_ne!(
+        x.status().is_success(),
+        y.status().is_success(),
+        "{x:?} {y:?}"
+    );
+    let (winner, loser) = if x.status().is_success() {
+        (1, 2)
+    } else {
+        (2, 1)
+    };
+    let replay = update(other.url(), winner).await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.headers()["x-idempotency-replayed"], "true");
+    assert_eq!(update(c.url(), loser).await.unwrap().status(), 409);
+    assert_eq!(
+        c.query("SELECT id FROM decision_race WHERE v=1").await["rows"],
+        json!([[winner]])
+    );
+    assert_eq!(
+        c.query("SELECT SUM(v) FROM decision_race").await["rows"],
+        json!([[1]])
+    );
+    other.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_statements_bypass_distributed_ddl_and_refresh_on_remote_publish() {
+    let c = ThreeCellCluster::start(true, false).await;
+    c.query("CREATE TABLE local_state (id BIGINT PRIMARY KEY)")
+        .await;
+    let d = c.router.state.dist.as_ref().unwrap();
+    let exclusive = d.tso.bootstrap.enter(None, true).await.unwrap();
+    c.query("INSERT INTO local_state VALUES(5)").await;
+    assert_eq!(
+        c.query("SELECT id FROM local_state").await["rows"],
+        json!([[5]])
+    );
+    exclusive.release().await;
+    let other = router(&c.primaries[0], None).await;
+    for i in 2..=3 {
+        other
+            .state
+            .directory
+            .upsert_cell(format!("cell-{i}"), c.primaries[i - 1].url(), vec![]);
+    }
+    run(
+        &other,
+        "CREATE TABLE remote_table (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3",
+    )
+    .await;
+    run(&other, "INSERT INTO remote_table VALUES(1)").await;
+    assert_eq!(
+        c.query("SELECT * FROM remote_table").await["rows"],
+        json!([[1]])
+    );
+    other.shutdown().await;
     c.shutdown().await;
 }
 #[tokio::test]
@@ -555,6 +850,25 @@ async fn two_routers_share_first_ddl_gc_pins_and_tso_failover() {
     st.flush_memtable().await.unwrap();
     let sql = "SELECT v FROM multi WHERE id=1";
     assert_eq!(run(&b, sql).await["rows"], json!([[10]]));
+    // A writer may release its registration between the initial lock
+    // inventory and publication. A newly pinned reader must also be counted.
+    let clock = &a.state.dist.as_ref().unwrap().tso;
+    let store = b
+        .state
+        .dist
+        .as_ref()
+        .unwrap()
+        .tso
+        .bootstrap
+        .etcd
+        .as_ref()
+        .unwrap();
+    let earlier = clock.allocate().await.unwrap().as_u64();
+    let lease = clock.bootstrap.enter(Some(earlier), false).await.unwrap();
+    let proposal = clock.allocate().await.unwrap().as_u64();
+    let limit = store.gc_limit(proposal).await.unwrap();
+    lease.release().await;
+    assert!(store.collect_until(limit).await.unwrap() < earlier);
     let (_, begin) = post(&a.url(), "/v1/tx/begin", json!({})).await;
     let snap = begin["read_lsn"].as_u64().unwrap();
     let body = json!({"sql":sql,"tx_id":begin["tx_id"]});

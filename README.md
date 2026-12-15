@@ -40,7 +40,7 @@
       <ul>
         <li><b>3 Isolation Levels</b>: <code>ReadCommitted</code> (including per-key <code>conflict_ts</code> in multi-statement distributed txns), <code>RepeatableRead</code> (current-read DML &amp; locking <code>SELECT</code>), and <code>StrictSnapshot</code> (exact write-write SI conflict detection).</li>
         <li><b>Native Cross-Shard Percolator 2PC &amp; Async Commit</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), 1PC single-cell fast commits, 1-RTT Async Commit, interactive global txns (<code>gtx:</code>), cross-router idempotent replay &amp; automatic orphan lock recovery.</li>
-        <li><b>Horizontal Partitioning &amp; Global Indexes</b>: <code>PARTITION BY HASH/KEY/RANGE</code>, <code>PARTITION GROUP</code> colocation, online <code>SPLIT PARTITION</code>, zero-copy clipped SST splits, auto-rebalance &amp; <code>CREATE GLOBAL [UNIQUE] INDEX</code>.</li>
+        <li><b>Horizontal Partitioning &amp; Global Indexes</b>: <code>PARTITION BY HASH/KEY/RANGE</code>, <code>PARTITION GROUP</code> colocation, paged <code>SPLIT PARTITION</code> with Cell-local copying, auto-rebalance &amp; <code>CREATE GLOBAL [UNIQUE] INDEX</code>.</li>
         <li><b>64-Shard Deadlock Detection &amp; Online DDL</b>: Undo-log spill-to-disk, nested SQL <code>SAVEPOINT</code>, and non-blocking online <code>CREATE INDEX</code> with crash recovery.</li>
       </ul>
     </td>

@@ -154,11 +154,13 @@ class Cluster:
             self.args.bin, "primary", "--listen", f"127.0.0.1:{p}",
             "--cell-id", f"cell-{i+1}", "--storage", (self.root / f"db{i}").as_uri()]))
 
-    def router(self, i):
+    def router(self, i, tso=None):
         p = self.routers[i]
         cmd = [self.args.bin, "router", "--listen", f"127.0.0.1:{p}",
                "--primary", url(self.cells[0]), "--distributed", "--cell-id", "cell-1"]
-        if self.args.mode != "ddl":
+        if tso:
+            cmd.extend(["--tso-endpoint", tso, "--async-commit"])
+        elif self.args.mode != "ddl":
             cmd.extend(["--coord-backend", "etcd", "--etcd-endpoints",
                         ",".join(map(url, self.etcd)), "--etcd-prefix", self.prefix])
         eventually(self.spawn(p, cmd))
@@ -204,6 +206,24 @@ def drill(c):
         return call(router, "/v1/tx/batch", batch, key=f"transfer-{n}", timeout=12)
 
     check(a, 0)
+
+    def revisions(sql):
+        def current():
+            return int(call(c.etcd[0], "/v3/maintenance/status", {})[0]["header"]["revision"])
+
+        query(a, sql)
+        before = current()
+        for _ in range(100):
+            assert query(a, sql)["rows"] == [[1]]
+        time.sleep(.03)  # include the last release and any background activity
+        return current() - before
+
+    query(a, "CREATE TABLE ordinary (id BIGINT PRIMARY KEY)")
+    query(a, "INSERT INTO ordinary VALUES (1)")
+    local = revisions("SELECT id FROM ordinary WHERE id=1")
+    partitioned = revisions("SELECT id FROM bank WHERE id=1")
+    log(stage="access_revisions", queries_per_table=100, local=local, partitioned=partitioned)
+    assert local < 100, "local reads registered distributed leases"
     first = eventually(c.leader)
     c.stop(first)
     start = time.monotonic()
@@ -481,7 +501,9 @@ def interrupt_ddl(c):
     statement = index if before_publish else split
     if not before_publish:
         query(a, index, timeout=90)
+        query(a, "CREATE TABLE side_work(id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
     phase = "prepared" if before_publish else "committed"
+    checked_copy = False
 
     def match_job(data, event):
         plain = re.sub(rb"\x1b\[[0-9;]*m", b"", data)
@@ -497,6 +519,17 @@ def interrupt_ddl(c):
             until = time.monotonic()+90
             while time.monotonic() < until:
                 seen.extend(stream.read())
+                if not before_publish and not checked_copy and match_job(seen, "copying"):
+                    assert query(b, "SELECT id FROM moves WHERE v=20000")["rows"] == [[19999]]
+                    query(b, "INSERT INTO side_work VALUES (1)")
+                    try:
+                        query(b, "UPDATE moves SET v=30000 WHERE id=19999")
+                    except HttpError as e:
+                        assert e.status == 409, e
+                    else:
+                        raise AssertionError("target write admitted during split")
+                    checked_copy = True
+                    log(stage="copy_admission", target_read=True, unrelated_write=True, target_write=409)
                 ids = match_job(seen, phase)
                 if ids:
                     job_id = ids[-1]
@@ -533,6 +566,8 @@ def interrupt_ddl(c):
     for k in (0, 5000, 15999, 16000, count-1):
         assert query(b, f"SELECT id FROM moves WHERE v={k+1}")["rows"] == [[k]]
     if not before_publish:
+        assert checked_copy
+        assert query(b, "SELECT id FROM side_work")["rows"] == [[1]]
         parts = query(b, "SHOW PARTITIONS FROM moves")["rows"]
         assert len(parts) == 4 and any("right_p" in row and "cell-2" in row for row in parts), parts
     try:

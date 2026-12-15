@@ -121,6 +121,68 @@ async fn split_preserves_sibling_rows_and_unique_keys() {
 }
 
 #[tokio::test]
+async fn split_balance_and_backfill_stream_large_sibling_partitions() {
+    let c = ThreeCellCluster::start(false, false).await;
+    c.query("CREATE TABLE wide(id BIGINT PRIMARY KEY,tag BIGINT,payload VARCHAR(8192)) PARTITION BY RANGE(id) (PARTITION small VALUES LESS THAN (100),PARTITION mid VALUES LESS THAN (10000),PARTITION tail VALUES LESS THAN MAXVALUE)").await;
+    c.query("INSERT INTO wide VALUES(1,1,'a'),(51,51,'b'),(52,52,'c')")
+        .await;
+    // Two sibling partitions together exceed the 64 MiB result budget, while
+    // the partition being split contains only three rows.
+    let payload = "x".repeat(8_000);
+    for first in [1_000, 10_000] {
+        for start in (first..first + 4_352).step_by(128) {
+            let tuples = (start..start + 128)
+                .map(|id| format!("({id},{id},?)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            c.query_params(
+                &format!("INSERT INTO wide VALUES {tuples}"),
+                json!(vec![&payload; 128]),
+            )
+            .await;
+        }
+    }
+    c.query("UPDATE wide SET tag=77777 WHERE id=1260").await;
+    c.query("DELETE FROM wide WHERE id=1261").await;
+    c.query("ALTER TABLE wide SPLIT PARTITION small AT (50) INTO (PARTITION lo, PARTITION hi ON CELL 'cell-2')").await;
+    for dry in [true, false] {
+        let (status, body) = post(
+            &c.url(),
+            "/v1/router/distributed/rebalance",
+            json!({"tenant":"default","dry_run":dry}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["moves"][0]["partition"], "hi", "{body}");
+        assert_eq!(body["moves"][0]["to"], "cell-1", "{body}");
+        assert_eq!(
+            c.query("SELECT COUNT(*) FROM wide").await["rows"],
+            json!([[8706]])
+        );
+    }
+    c.query("CREATE GLOBAL UNIQUE INDEX by_tag ON wide(tag)")
+        .await;
+    for (tag, expected) in [
+        (51, json!([[51]])),
+        (77777, json!([[1260]])),
+        (1260, json!([])),
+        (1261, json!([])),
+        (14351, json!([[14351]])),
+    ] {
+        assert_eq!(
+            c.query(&format!("SELECT id FROM wide WHERE tag={tag}"))
+                .await["rows"],
+            expected
+        );
+    }
+    assert_eq!(
+        c.query("SELECT payload FROM wide WHERE id=14351").await["rows"],
+        json!([[payload]])
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn split_rebuilds_unique_in_moved_range() {
     let c = ThreeCellCluster::start(false, false).await;
     c.query("CREATE TABLE eu(area BIGINT NOT NULL,id BIGINT NOT NULL,v BIGINT,PRIMARY KEY(area,id), UNIQUE KEY uq(area,v)) PARTITION BY RANGE(area) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN MAXVALUE)").await;
@@ -447,7 +509,24 @@ async fn subscribed_catalog_and_leases_survive_bootstrap_outage() {
     assert_eq!(store.collect_until(marker + 1).await.unwrap(), marker - 1);
     history.release().await;
     p.shutdown().await;
-    run(&b, "UPDATE healthy SET v=v+1 WHERE id=1").await;
+    let body = json!({"sql":"UPDATE healthy SET v=v+1 WHERE id=1"});
+    let mut commit = None;
+    for router in [&a, &b] {
+        let response = Client::new()
+            .post(format!("{}/v1/query", router.url()))
+            .header("Idempotency-Key", "healthy-on-cell-2")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+        assert_eq!(
+            response.headers().contains_key("x-idempotency-replayed"),
+            commit.is_some()
+        );
+        let row = response.json::<Value>().await.unwrap();
+        assert_eq!(*commit.get_or_insert(row["lsn"].clone()), row["lsn"]);
+    }
     assert_eq!(
         run(&b, "SELECT v FROM healthy WHERE id=1").await["rows"],
         json!([[12]])
@@ -481,6 +560,78 @@ async fn rebalance_moves_only_when_load_improves() {
         c.query("SELECT v FROM weights WHERE id=3").await["rows"],
         json!([[20]])
     );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn rebalance_discards_a_move_that_loses_its_gain_during_planning() {
+    use simpledb_server::internal_dist::{bincode_decode_rpc, wire::DistReadOp};
+
+    let c = ThreeCellCluster::start(false, false).await;
+    c.query(
+        "CREATE TABLE changing(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 6",
+    )
+    .await;
+    c.query("INSERT INTO changing VALUES (0,10),(3,20)").await;
+    let before = c.query("SHOW PARTITIONS FROM changing").await;
+    let url = format!("{}{INTERNAL_DIST_RPC_PATH}", c.primaries[2].url());
+    let client = c.client.clone();
+    let router = c.url();
+    // Insert into the proposed destination after the weight snapshot. The
+    // benefit from moving one of the two equally sized partitions disappears.
+    let handler = move |body: Bytes| {
+        let (url, client, router) = (url.clone(), client.clone(), router.clone());
+        async move {
+            let stats = matches!(
+                bincode_decode_rpc::<DistRpcReq>(&body).unwrap(),
+                DistRpcReq::PartialRead(_, _, _, _, DistReadOp::PartitionWeights(..))
+            );
+            let reply = client
+                .post(url)
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            if stats {
+                let (status, result) = post(
+                    &router,
+                    "/v1/query",
+                    json!({"sql":"INSERT INTO changing VALUES (1,30)"}),
+                )
+                .await;
+                assert_eq!(status, 200, "{result}");
+            }
+            reply
+        }
+    };
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let app = axum::Router::new().route(INTERNAL_DIST_RPC_PATH, axum::routing::post(handler));
+    let listener = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+    c.router
+        .state
+        .directory
+        .upsert_cell("cell-3".into(), format!("http://{addr}"), vec![]);
+    let (status, body) = post(
+        &c.url(),
+        "/v1/router/distributed/rebalance",
+        json!({"tenant":"default","dry_run":false}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["moves"], json!([]));
+    assert_eq!(
+        c.query("SHOW PARTITIONS FROM changing").await["rows"],
+        before["rows"]
+    );
+    assert_eq!(
+        c.query("SELECT * FROM changing ORDER BY id").await["rows"],
+        json!([[0, 10], [1, 30], [3, 20]])
+    );
+    listener.abort();
     c.shutdown().await;
 }
 
@@ -577,9 +728,19 @@ async fn global_pitr_restores_multiple_cells_indexes_and_large_values() {
         json!([large]),
     )
     .await;
+    let pin = begin(&src).await;
     let ts = src.query("INSERT INTO audit VALUES (0,100)").await["lsn"]
         .as_u64()
         .unwrap();
+    // Keep one key's history across page boundaries, with a tombstone at
+    // the head and the point-in-time value on the last page.
+    for version in 0..5 {
+        src.query_params(
+            "UPDATE balances SET note=? WHERE id=2",
+            json!([format!("{version}{}", "x".repeat(1 << 20))]),
+        )
+        .await;
+    }
     let (status,v)=src.tx_batch(json!([{"sql":"UPDATE balances SET v=11 WHERE id=1"},{"sql":"DELETE FROM balances WHERE id=2"},{"sql":"INSERT INTO audit VALUES(2,200)"}])).await;
     assert_eq!(status, 200, "{v}");
     let archive = src
@@ -601,6 +762,7 @@ async fn global_pitr_restores_multiple_cells_indexes_and_large_values() {
         .unwrap();
     assert!(low <= ts && ts < high, "{low} {ts} {high}");
     let bytes = archive.bytes().await.unwrap();
+    assert_eq!(finish(&src, &pin, "rollback").await, 200);
     src.shutdown().await;
     for target in [ts, high] {
         let mut dest = ThreeCellCluster::start(false, false).await;
@@ -615,6 +777,13 @@ async fn global_pitr_restores_multiple_cells_indexes_and_large_values() {
         let mut corrupt = bytes.to_vec();
         *corrupt.last_mut().unwrap() ^= 1;
         assert_eq!(restore(corrupt.into(), target).await.unwrap().status(), 400);
+        assert_eq!(
+            restore(bytes.slice(..bytes.len() - 1), target)
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
         for t in [low - 1, high + 1] {
             assert_eq!(restore(bytes.clone(), t).await.unwrap().status(), 400);
         }
@@ -623,6 +792,12 @@ async fn global_pitr_restores_multiple_cells_indexes_and_large_values() {
         assert_eq!(restore(bytes.clone(), target).await.unwrap().status(), 409);
         restart(&mut dest).await;
         let early = target == ts;
+        if early {
+            assert_eq!(
+                dest.query("SELECT note FROM balances WHERE id=2").await["rows"],
+                json!([["small"]])
+            );
+        }
         assert_eq!(
             dest.query("SELECT id,v FROM balances ORDER BY id").await["rows"],
             if early {
@@ -653,6 +828,98 @@ async fn global_pitr_restores_multiple_cells_indexes_and_large_values() {
         );
         dest.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn global_pitr_streams_a_single_cell_larger_than_one_rpc() {
+    let src = ThreeCellCluster::start(false, false).await;
+    src.query(
+        "CREATE TABLE docs(id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH(id) PARTITIONS 1",
+    )
+    .await;
+    const ROW_BYTES: usize = 128 << 10;
+    const ROWS: usize = 17 * 32;
+    let value = "z".repeat(ROW_BYTES);
+    for start in (0..ROWS).step_by(32) {
+        let tuples = (start..start + 32)
+            .map(|n| format!("({n},?)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        src.query_params(
+            &format!("INSERT INTO docs VALUES {tuples}"),
+            json!(vec![&value; 32]),
+        )
+        .await;
+    }
+    let backup = src
+        .post(
+            "/v1/router/distributed/backup",
+            &json!({"tenant":"default"}),
+        )
+        .await;
+    assert_eq!(backup.status(), 200, "{}", backup.text().await.unwrap());
+    let dest = ThreeCellCluster::start(false, false).await;
+    let restored = dest
+        .client
+        .post(format!("{}/v1/router/distributed/restore", dest.url()))
+        .body(reqwest::Body::wrap_stream(backup.bytes_stream()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    assert_eq!(restored.json::<Value>().await.unwrap()["rows"], ROWS);
+    assert_eq!(
+        dest.query("SELECT COUNT(*), SUM(id) FROM docs").await["rows"],
+        json!([[ROWS, ROWS * (ROWS - 1) / 2]])
+    );
+    for id in [0, 31, 32, ROWS - 1] {
+        let r = dest
+            .query(&format!("SELECT body FROM docs WHERE id={id}"))
+            .await;
+        assert_eq!(r["rows"][0][0].as_str().unwrap().len(), ROW_BYTES);
+        assert!(r["rows"][0][0] == value);
+    }
+    src.shutdown().await;
+    dest.shutdown().await;
+}
+
+#[tokio::test]
+async fn global_pitr_publishes_more_than_a_hundred_tables_together() {
+    let src = ThreeCellCluster::start(false, false).await;
+    for n in 0..101 {
+        src.query(&format!(
+            "CREATE TABLE t{n}(id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 1"
+        ))
+        .await;
+    }
+    src.query("INSERT INTO t100 VALUES (99)").await;
+    let backup = src
+        .post(
+            "/v1/router/distributed/backup",
+            &json!({"tenant":"default"}),
+        )
+        .await;
+    assert_eq!(backup.status(), 200, "{}", backup.text().await.unwrap());
+    let bytes = backup.bytes().await.unwrap();
+    src.shutdown().await;
+    let dest = ThreeCellCluster::start(false, false).await;
+    let restored = dest
+        .client
+        .post(format!("{}/v1/router/distributed/restore", dest.url()))
+        .body(bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), 200, "{}", restored.text().await.unwrap());
+    assert_eq!(
+        dest.query("SELECT COUNT(*) FROM t0").await["rows"],
+        json!([[0]])
+    );
+    assert_eq!(
+        dest.query("SELECT * FROM t100").await["rows"],
+        json!([[99]])
+    );
+    dest.shutdown().await;
 }
 
 #[tokio::test]
@@ -762,7 +1029,7 @@ async fn abandoned_generation_is_removed_and_late_load_is_fenced() {
         "CREATE TABLE durable(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3",
     )
     .await;
-    c.query("INSERT INTO durable VALUES(0,17)").await;
+    c.query("INSERT INTO durable VALUES(0,17),(1,18)").await;
     let d = c.router.state.dist.as_ref().unwrap().clone();
     let old = d
         .catalog
@@ -771,7 +1038,10 @@ async fn abandoned_generation_is_removed_and_late_load_is_fenced() {
     let guard = d.tso.bootstrap.enter(None, true).await.unwrap();
     let next = d.catalog.store().alloc_global_table_id().await.unwrap();
     let mut draft = old.schema.clone();
-    draft.partition.as_mut().unwrap().storage_id = next;
+    let spec = draft.partition.as_mut().unwrap();
+    spec.previous_storage_id = old.physical_id();
+    spec.storage_id = next;
+    spec.placements[1].cell_id = "cell-1".into();
     let job = DdlJob {
         id: d.tso.allocate().await.unwrap().as_u64(),
         version: guard.version,
@@ -790,13 +1060,41 @@ async fn abandoned_generation_is_removed_and_late_load_is_fenced() {
     d.rpc_cell("cell-1", &request(DdlAction::Prepare))
         .await
         .unwrap();
+    // Only the partition that changes owner should travel through the Router.
+    let copy = |cell: &str| DistRpcReq::CopyGenerationPage {
+        job: job.id,
+        source: simpledb_router::dist_txn::meta_target(&old),
+        dest: draft.clone(),
+        cell: cell.into(),
+        snapshot: job.id,
+        after: None,
+        start_ts: job.id,
+    };
+    let local = copy("cell-1");
+    let DistRpcResp::CopiedPage {
+        high,
+        moved,
+        next: None,
+        ..
+    } = d.rpc_cell("cell-1", &local).await.unwrap()
+    else {
+        panic!("expected one local page");
+    };
+    assert!(high > job.id && moved.is_empty());
+    let DistRpcResp::CopiedPage {
+        moved, next: None, ..
+    } = d.rpc_cell("cell-2", &copy("cell-2")).await.unwrap()
+    else {
+        panic!("expected one moved page");
+    };
+    assert_eq!(moved, vec![vec![Datum::Int64(1), Datum::Int64(18)]]);
     let load = DistRpcReq::LoadGeneration(
         job.id,
         "default".into(),
         draft,
         "cell-1".into(),
-        job.id,
-        vec![vec![Datum::Int64(0), Datum::Int64(999)]],
+        high,
+        moved,
     );
     d.rpc_cell("cell-1", &load).await.unwrap();
     let engine = c.primaries[0].state.current_runtime().sql.storage().clone();
@@ -816,13 +1114,146 @@ async fn abandoned_generation_is_removed_and_late_load_is_fenced() {
     restart(&mut c).await;
     let survivor = c.router.state.dist.as_ref().unwrap();
     assert_eq!(
-        c.query("SELECT * FROM durable").await["rows"],
-        json!([[0, 17]])
+        c.query("SELECT * FROM durable ORDER BY id").await["rows"],
+        json!([[0, 17], [1, 18]])
     );
     assert!(empty().await);
+    assert!(survivor.rpc_cell("cell-1", &local).await.is_err());
     assert!(survivor.rpc_cell("cell-1", &load).await.is_err());
     assert!(survivor.rpc_cell("cell-1", &late).await.is_err());
     assert!(empty().await);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn backfill_allows_reads_and_unrelated_writes_but_fences_every_index_writer() {
+    use simpledb_catalog::ddl::{DdlAction, DdlEntry, DdlJob};
+    use simpledb_server::dist_control::Control;
+    let mut c = ThreeCellCluster::start(false, false).await;
+    for table in ["moving", "other_table"] {
+        c.query(&format!(
+            "CREATE TABLE {table}(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3"
+        )).await;
+    }
+    c.query("CREATE GLOBAL UNIQUE INDEX by_v ON moving(v)")
+        .await;
+    c.query("INSERT INTO moving VALUES(1,10)").await;
+    let tx_id = begin(&c).await;
+    assert_eq!(
+        tx(&c, &tx_id, "UPDATE moving SET v=11 WHERE id=1").await.0,
+        200
+    );
+    assert_eq!(
+        tx(&c, &tx_id, "INSERT INTO other_table VALUES(1,2)")
+            .await
+            .0,
+        200
+    );
+    let d = c.router.state.dist.as_ref().unwrap();
+    let guard = d.tso.bootstrap.enter(None, true).await.unwrap();
+    // Simulate a rebalance of just the backing index. The base table is absent
+    // from the DDL journal, so checking only the statement's target would fail.
+    let index = d
+        .catalog
+        .cached_tables()
+        .into_iter()
+        .find(|m| m.schema.name.starts_with("__gidx_"))
+        .unwrap();
+    let job = DdlJob {
+        id: d.tso.allocate().await.unwrap().as_u64(),
+        version: guard.version,
+        cells: vec!["cell-1".into(), "cell-2".into(), "cell-3".into()],
+        entries: vec![DdlEntry {
+            tenant: index.tenant_slug.clone(),
+            db: index.db_name.clone(),
+            name: index.schema.name.clone(),
+            table_id: index.schema.table_id,
+            before: index.physical_id(),
+            after: index.physical_id(),
+        }],
+    };
+    let ddl = |act| Control::Ddl(guard.key().into(), job.clone(), act);
+    let store = &d.tso.bootstrap;
+    store.number(ddl(DdlAction::Prepare)).await.unwrap();
+    store.number(ddl(DdlAction::OpenCopy)).await.unwrap();
+    assert_eq!(
+        c.query("SELECT id FROM moving WHERE v=10").await["rows"],
+        json!([[1]])
+    );
+    c.query("INSERT INTO other_table VALUES(2,20)").await;
+    assert_eq!(c.query_raw("INSERT INTO moving VALUES(2,20)").await.0, 409);
+    let batch = json!([
+        {"sql":"UPDATE other_table SET v=0 WHERE id=2"},
+        {"sql":"UPDATE moving SET v=0 WHERE id=1"}
+    ]);
+    assert_eq!(c.tx_batch(batch).await.0, 409);
+    assert_eq!(finish(&c, &tx_id, "commit").await, 409);
+    let borrow = |key: &str| DistRpcReq::Control(Control::EnterCopy(key.into()));
+    assert!(matches!(
+        d.rpc_cell("cell-1", &borrow("held")).await.unwrap(),
+        DistRpcResp::PendingDdl(Some(_))
+    ));
+    store.number(ddl(DdlAction::CloseCopy)).await.unwrap();
+    assert!(matches!(
+        d.rpc_cell("cell-1", &borrow("late")).await.unwrap(),
+        DistRpcResp::PendingDdl(None)
+    ));
+    assert_eq!(store.number(Control::CopyDrained).await.unwrap(), 0);
+    let publish = DdlAction::Publish(vec![(*index).clone()], job.id);
+    assert!(store.number(ddl(publish)).await.is_err());
+    store.number(Control::Leave("held".into())).await.unwrap();
+    assert_eq!(store.number(Control::CopyDrained).await.unwrap(), 1);
+    store.number(ddl(DdlAction::Finish)).await.unwrap();
+    guard.release().await;
+    assert_eq!(
+        c.query("SELECT * FROM moving").await["rows"],
+        json!([[1, 10]])
+    );
+    assert_eq!(
+        c.query("SELECT * FROM other_table").await["rows"],
+        json!([[2, 20]])
+    );
+    // A replacement bootstrap can fence a dead owner immediately, but it must
+    // not mistake the surviving request for an owner-only lease.
+    let owner = store.enter(None, true).await.unwrap();
+    let interrupted = DdlJob {
+        id: d.tso.allocate().await.unwrap().as_u64(),
+        ..job
+    };
+    for action in [DdlAction::Prepare, DdlAction::OpenCopy] {
+        store
+            .number(Control::Ddl(
+                owner.key().into(),
+                interrupted.clone(),
+                action,
+            ))
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        d.rpc_cell("cell-1", &borrow("survivor")).await.unwrap(),
+        DistRpcResp::PendingDdl(Some(_))
+    ));
+    c.primaries.remove(0).shutdown().await;
+    drop(owner);
+    c.primaries.insert(0, standalone_node(&c._dirs[0]).await);
+    restart(&mut c).await;
+    let next = c.router.state.dist.as_ref().unwrap();
+    let takeover = DistRpcReq::Control(Control::Enter {
+        key: "takeover".into(),
+        snapshot: None,
+        exclusive: true,
+    });
+    assert!(matches!(
+        next.rpc_cell("cell-1", &takeover).await,
+        Err(simpledb_common::DbError::WriteConflict(_))
+    ));
+    assert!(matches!(
+        next.rpc_cell("cell-1", &borrow("after-restart"))
+            .await
+            .unwrap(),
+        DistRpcResp::PendingDdl(None)
+    ));
     c.shutdown().await;
 }
 
@@ -873,11 +1304,27 @@ async fn published_drop_completes_after_router_loss_without_removing_recreated_t
         true,
     );
     d.rpc_cell("cell-2", &apply).await.unwrap();
-    guard.release().await;
+    // Lose the bootstrap's in-memory owner as well as the Router. A pending
+    // journal permits recovery, but must not unpin an older reader's snapshot.
+    d.tso
+        .bootstrap
+        .number(Control::Pin("old_reader".into(), job.id))
+        .await
+        .unwrap();
+    c.primaries.remove(0).shutdown().await;
+    drop(guard);
+    c.primaries.insert(0, standalone_node(&c._dirs[0]).await);
     restart(&mut c).await;
     c.query(sql).await;
     c.query("INSERT INTO recycle VALUES(1,11)").await;
     let survivor = c.router.state.dist.as_ref().unwrap();
+    let floor = survivor
+        .tso
+        .bootstrap
+        .number(Control::Gc(job.id + 1))
+        .await
+        .unwrap();
+    assert!(floor < job.id);
     assert!(survivor.rpc_cell("cell-2", &apply).await.is_err());
     assert_eq!(
         c.query("SELECT * FROM recycle").await["rows"],

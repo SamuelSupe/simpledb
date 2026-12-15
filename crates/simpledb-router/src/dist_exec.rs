@@ -12,7 +12,7 @@ use simpledb_common::{TenantContext, now_unix_ms};
 use simpledb_server::dist_control::Control;
 use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcReq, DistRpcResp};
 use simpledb_server::internal_dist::wire::{DistWriteOp, TableTarget};
-use simpledb_sql::dist_cell::{execute_hash_join_collated, sort_and_slice_collated_nf};
+use simpledb_sql::dist_cell::sort_and_slice_collated_nf;
 use simpledb_sql::{DistributedPlan, ExecutionOutput, ParsedPartitionClause, ParsedPartitionKind};
 use simpledb_sql::{ShuffleJoinType, SortLimit, dist_plan, expr, partial_agg};
 use simpledb_sql::{plan_distributed_sql, row_io};
@@ -21,7 +21,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-const MAX_READ_RETRIES: usize = 6;
+const MAX_RETRIES_PER_LOCK: usize = 6;
+const MAX_LOCK_RESOLUTIONS: usize = 128;
+const READ_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_FANOUT_CONCURRENCY: usize = 16;
 const MAX_FANOUT_ROWS: usize = 1_000_000;
 const MAX_FANOUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -81,10 +83,10 @@ fns! {
     fn ddl_ok(ver: Lsn) -> ExecutionOutput { ExecutionOutput { executed_ddl: true, ..ExecutionOutput::empty_ok(ver) } }
     fn rows_out(columns: Vec<ColumnMeta>, rows: Vec<Row>, lsn: Lsn) -> ExecutionOutput { ExecutionOutput { columns, rows, ..ExecutionOutput::empty_ok(lsn) } }
     fn dedup_cells(ts: &[PartitionPlacement]) -> Vec<String> { let mut o = Vec::new(); for t in ts { if !o.contains(&t.cell_id) { o.push(t.cell_id.clone()); } } o }
-    fn indexed_row(base: &GlobalTableMeta, idx: &IndexDef, r: &Row) -> bool {
+    pub(crate) fn indexed_row(base: &GlobalTableMeta, idx: &IndexDef, r: &Row) -> bool {
         idx.columns.iter().all(|c| base.schema.column_index(c).and_then(|i| r.get(i)).is_some_and(|v| !matches!(v, Datum::Null)))
     }
-    fn global_index_row(base: &GlobalTableMeta, idx: &IndexDef, gspec: &PartitionSpec, r: &Row) -> DbResult<(u32, Bytes, Row)> {
+    pub(crate) fn global_index_row(base: &GlobalTableMeta, idx: &IndexDef, gspec: &PartitionSpec, r: &Row) -> DbResult<(u32, Bytes, Row)> {
         let bspec = base.schema.partition.as_ref().ok_or_else(|| int_err("missing base partition spec"))?;
         let kvs: Vec<_> = idx.columns.iter().map(|c| {
             let ci = base.schema.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
@@ -189,6 +191,19 @@ impl DistributedRuntime {
                 self.catalog.get_cached(&m.tenant_slug, &m.db_name, &name).ok_or(DbError::TableNotFound(name))
             }).collect()
         }
+        pub(crate) fn check_copy_plan(&self, guard: &crate::control::Access, plan: &DistributedPlan) -> DbResult<()> {
+            let Some(job) = &guard.copying else { return Ok(()) };
+            match plan {
+                DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                    bail_if!(job.covers(meta) || self.global_indexes(meta)?.iter().any(|m| job.covers(m)), conflict_err("table or global index is being migrated"));
+                }
+                DistributedPlan::ShowPartitions { .. } | DistributedPlan::DistributedSelect { .. } |
+                DistributedPlan::TwoStageAgg { .. } | DistributedPlan::DistributedJoin { .. } |
+                DistributedPlan::ExplainDistributed { .. } => {}
+                _ => return Err(conflict_err("distributed DDL in progress")),
+            }
+            Ok(())
+        }
         fn replica_snapshot_ts(&self, plan: &DistributedPlan) -> Option<u64> {
             let mut cids = match plan {
                 DistributedPlan::DistributedSelect { meta, targets, sl, .. } if !targets.is_empty() => {
@@ -215,12 +230,14 @@ impl DistributedRuntime {
             let bad_hist = as_of_lsn.is_some() && matches!(plan, DistributedPlan::DistributedJoin { right_unpart: Some(_), .. });
             bail_if!(bad_hist, unsup_err("a local table cannot participate in a global historical snapshot"));
             if let Some(ctx) = auth_ctx { check_plan_rbac(ctx, &plan)?; }
+            self.check_copy_plan(guard, &plan)?;
             if let Some(tid) = tx_id && tid.starts_with(GLOBAL_TX_PREFIX) {
                 let mut s = self.lock_owned_session(slug, auth_ctx.map(|c| c.principal.as_str()), tid, "access", false).await?;
                 self.validate_session(&s)?;
                 for (tdb, tbl) in plan.referenced_tables() {
                     let m = self.catalog.get_cached(slug, &tdb, &tbl).ok_or_else(|| unsup_err("mixed distributed and local tables"))?;
                     for t in std::iter::once(m.clone()).chain(self.global_indexes(&m)?) {
+                        bail_if!(guard.copying.as_ref().is_some_and(|job| job.covers(&t)), conflict_err("transaction references a table being migrated"));
                         bail_if!(t.schema_version > s.catalog_version, conflict_err("table changed after transaction began"));
                         s.tables.insert((tdb.clone(), t.schema.name.clone()), t.schema_version);
                     }
@@ -296,25 +313,36 @@ impl DistributedRuntime {
                 return Ok(ExecutionOutput::affected(aff.into_iter().sum(), None, cts));
             }
             let (sts, mut staged) = (self.tso.allocate().await?.as_u64(), StagedMap::new());
-            if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts).await? { return Ok(ExecutionOutput::affected(rows[0], None, ts)); }
+            if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts, crate::replay::preferred_cell(&plan)).await? { return Ok(ExecutionOutput::affected(rows[0], None, ts)); }
             let mut out = self.stage_plan_into_map(slug, db, sts, plan, &mut staged).await?;
-            if let Some(k) = key { k.stage(self, &mut staged, &[out.rows_affected])?; }
+            if let Some(k) = key { k.stage(&mut staged, &[out.rows_affected])?; }
             out.lsn = self.commit_staged_mutations(slug, sts, staged).await?;
             Ok(out)
         }
         #[allow(clippy::too_many_arguments)]
-        async fn partial_read_retry(&self, meta: &GlobalTableMeta, extra_meta: Option<&GlobalTableMeta>, cid: &str, read_ts: u64, read_pref: ReadPreference, op: DistReadOp) -> DbResult<DistRpcResp> {
+        pub(crate) async fn partial_read_retry(&self, meta: &GlobalTableMeta, extra_meta: Option<&GlobalTableMeta>, cid: &str, read_ts: u64, read_pref: ReadPreference, op: DistReadOp) -> DbResult<DistRpcResp> {
             let (mut force_p, mut busy) = (read_pref == ReadPreference::Primary, 0u64);
-            for attempt in 0..=MAX_READ_RETRIES {
+            // A Cell reports just the first blocking lock. Retrying the same
+            // snapshot may uncover another already decided transaction.
+            let mut attempts = BTreeMap::<u64, usize>::new();
+            let mut resolution_start = None;
+            let mut resolutions = 0;
+            loop {
                 let (target, rep) = self.pick_read_target(cid, read_ts, read_pref, force_p)?;
                 let req = DistRpcReq::PartialRead(meta.tenant_slug.clone(), meta.db_name.clone(), read_ts, if rep { 10 } else { 0 }, op.clone());
                 match self.rpc_url(&target.url, &req).await {
                     Ok(r) => return Ok(r),
-                    Err(e @ (DbError::ServerBusy(_) | DbError::TransactionAborted(_) | DbError::ReplicaStale { .. } | DbError::WriteConflict(_) | DbError::StalePartitionEpoch { .. } | DbError::TableNotFound(_))) if rep && read_pref != ReadPreference::Replica && attempt < MAX_READ_RETRIES => {
+                    Err(e @ (DbError::ServerBusy(_) | DbError::TransactionAborted(_) | DbError::ReplicaStale { .. } | DbError::WriteConflict(_) | DbError::StalePartitionEpoch { .. } | DbError::TableNotFound(_))) if rep && read_pref != ReadPreference::Replica => {
                         when!(matches!(e, DbError::ServerBusy(_)) => target.healthy.store(false, Ordering::Release));
                         force_p = true;
                     }
                     Err(DbError::KeyLocked { primary_key_hex, primary_partition, start_ts, ttl_ms }) => {
+                        let since = resolution_start.get_or_insert_with(std::time::Instant::now);
+                        let n = attempts.entry(start_ts).or_default();
+                        bail_if!(*n >= MAX_RETRIES_PER_LOCK || resolutions >= MAX_LOCK_RESOLUTIONS
+                            || since.elapsed() >= READ_LOCK_BUDGET, DbError::LockWaitTimeout);
+                        *n += 1;
+                        resolutions += 1;
                         let r = match extra_meta {
                             Some(em) => match (
                                 self.resolve_encountered_lock_ttl(meta, &primary_key_hex, primary_partition, start_ts, read_ts, ttl_ms, Some(cid)).await,
@@ -327,7 +355,7 @@ impl DistributedRuntime {
                         };
                         match r {
                             Ok(()) | Err(DbError::TransactionAborted(_) | DbError::WriteConflict(_)) => {}
-                            Err(DbError::ServerBusy(_)) if busy < 2 && attempt < MAX_READ_RETRIES => { busy += 1; tokio::time::sleep(std::time::Duration::from_millis(50 * busy)).await; }
+                            Err(DbError::ServerBusy(_)) if busy < 2 => { busy += 1; tokio::time::sleep(std::time::Duration::from_millis(50 * busy)).await; }
                             Err(e) => return Err(e),
                         }
                     }
@@ -337,22 +365,6 @@ impl DistributedRuntime {
                     }
                 }
             }
-            Err(DbError::LockWaitTimeout)
-        }
-        pub(crate) async fn scan_entire_table(&self, meta: &GlobalTableMeta, read_ts: u64, primary_only: bool, staged: Option<&StagedMap>) -> DbResult<(Vec<ColumnMeta>, Vec<Row>)> {
-            self.scan_entire_table_pref(meta, read_ts, if primary_only { ReadPreference::Primary } else { ReadPreference::ReplicaPrefer }, staged).await
-        }
-        async fn scan_entire_table_pref(&self, meta: &GlobalTableMeta, read_ts: u64, read_pref: ReadPreference, staged: Option<&StagedMap>) -> DbResult<(Vec<ColumnMeta>, Vec<Row>)> {
-            let cells = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?.distinct_cell_ids();
-            let futs: Vec<_> = cells.into_iter().map(|cid| {
-                let m = meta.clone();
-                let op = match staged {
-                    Some(st) => DistReadOp::Select(meta_target(&m), format!("SELECT * FROM `{}`", esc_id(&m.schema.name)), vec![], Self::collect_overlay(st, &m.db_name, &m.schema.name, &cid)),
-                    None => DistReadOp::ScanAllRows(meta_target(&m)),
-                };
-                async move { self.partial_read_retry(&m, None, &cid, read_ts, read_pref, op).await }
-            }).collect();
-            collect_bounded_rows(futs).await
         }
         async fn draft_table(&self, (slug, db, tbl): (&str, &str, &str), base_sql: &str, part: ParsedPartitionClause) -> DbResult<GlobalTableMeta> {
             let (cells, gid) = (self.cell_ids(), self.catalog.store().alloc_global_table_id().await?);
@@ -372,9 +384,7 @@ impl DistributedRuntime {
             let col = &meta.schema.columns[meta.schema.column_index(column).ok_or_else(|| DbError::ColumnNotFound(column.clone()))?];
             let sb = row_io::cast_column(&split_at, col)?;
             spec.split_range_partition(target_part, if matches!(col.data_type, DataType::Enum(_)) { sb } else { expr::normalize_datum_for_collation(&sb, col.collation) }, left, right, dst)?;
-            let ts = self.tso.allocate().await?.as_u64();
-            let (_, rows) = self.scan_entire_table(meta, ts, true, None).await?;
-            self.publish_generation(guard, meta, upd, rows).await?;
+            self.publish_generation(guard, meta, upd).await?;
             self.splits_total.fetch_add(1, Ordering::Relaxed);
             Ok(ddl_ok(self.catalog.cached_version()))
         }
@@ -382,16 +392,14 @@ impl DistributedRuntime {
             bail_if!(meta.schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(idx_name)), DbError::IndexExists(idx_name.into()));
             let (gtbl, base_sql, part) = build_gidx_ddl(meta, unique, idx_name, cols, self.all_cells().len())?;
             let mut index_meta = self.draft_table((&meta.tenant_slug, &meta.db_name, &gtbl), &base_sql, part).await?;
-            let (_, base_rows) = self.scan_entire_table(meta, self.tso.allocate().await?.as_u64(), true, None).await?;
             let mut cand = meta.clone();
             cand.schema.schema_version += 1;
             let idx_id = cand.schema.next_index_id;
             cand.schema.next_index_id += 1;
             cand.schema.indexes.push(mk_index_def(idx_id, idx_name, cols, unique));
-            let (idx, gspec) = (cand.schema.indexes.last().unwrap(), index_meta.schema.partition.as_ref().unwrap());
-            let rows = base_rows.iter().filter(|r| indexed_row(meta, idx, r)).map(|r| global_index_row(meta, idx, gspec, r).map(|(_, _, row)| row)).collect::<DbResult<Vec<_>>>()?;
+            let idx = cand.schema.indexes.last().unwrap();
             let job = self.prepare_ddl(guard, [(&cand, false), (&index_meta, false)]).await?;
-            self.load_generation(job.id, &meta.tenant_slug, &mut index_meta.schema, rows).await?;
+            self.copy_generation(guard, &job, meta, &mut index_meta.schema, Some(idx)).await?;
             self.publish_ddl(guard, &job, vec![cand, index_meta]).await.map(ddl_ok)
         }
         pub async fn stage_global_index_deltas(&self, slug: &str, db: &str, base: &GlobalTableMeta, deltas: &[(Option<Row>, Option<Row>)], sts: u64, staged: &mut StagedMap) -> DbResult<()> {
@@ -477,26 +485,11 @@ impl DistributedRuntime {
                     if tx_staged.is_none() && colocated && let Some(ref rm) = right_meta {
                         return self.fanout_rows((&left_meta, Some(rm)), &targets, read, &sl, |_| DistReadOp::ColocatedJoin(meta_target(&left_meta), meta_target(rm), sql.clone(), params.clone())).await;
                     }
-                    let lf = self.scan_entire_table_pref(&left_meta, read_ts, eff_pref, tx_staged);
-                    let rf = async {
-                        if let Some(ref rm) = right_meta {
-                            let (c, r) = self.scan_entire_table_pref(rm, read_ts, eff_pref, tx_staged).await?;
-                            Ok((None, c, r))
-                        } else if let Some((rdb, rtbl)) = right_unpart {
-                            let base = self.directory.resolve_cell(slug).primary().url.clone();
-                            let req = DistRpcReq::PartialRead(slug.into(), rdb, 0, 0, DistReadOp::ScanUnpartTable(rtbl));
-                            match self.rpc_url(&base, &req).await? {
-                                DistRpcResp::UnpartTable(sch, c, r) => Ok((Some(sch), c, r)),
-                                DistRpcResp::Rows(c, r) => Ok((None, c, r)),
-                                _ => Err(int_err("expected UnpartTable from ScanUnpartTable")),
-                            }
-                        } else { Err(int_err("ShuffleJoin missing right")) }
-                    };
-                    let ((lc, lr), (unpart_sch, rc, rr)) = tokio::try_join!(lf, rf)?;
-                    let right_sch = right_meta.as_ref().map(|r| &r.schema).or(unpart_sch.as_ref());
-                    let col_idx = |cs: &[ColumnMeta], name: String| cs.iter().position(|c| c.name.eq_ignore_ascii_case(&name)).ok_or(DbError::ColumnNotFound(name));
-                    let (l_ki, r_ki) = (col_idx(&lc, left_join_col)?, col_idx(&rc, right_join_col)?);
-                    let (mut out, out_colls) = execute_hash_join_collated(&left_meta.schema, right_sch, &left_alias, &lc, &lr, l_ki, &right_alias, &rc, &rr, r_ki, join_type == ShuffleJoinType::Left, &sql, &params, read_ts)?;
+                    let (mut out, out_colls) = self.paged_join(
+                        slug, &left_meta, right_meta.as_deref(), right_unpart,
+                        &left_alias, &left_join_col, &right_alias, &right_join_col,
+                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged,
+                    ).await?;
                     sl.collations = out_colls;
                     sort_and_slice_named(&mut out.columns, &mut out.rows, &sl)?;
                     Ok(out)

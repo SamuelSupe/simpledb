@@ -3430,6 +3430,7 @@ dependencies = [
  "simpledb-storage",
  "simpledb-tso",
  "sqlparser",
+ "tempfile",
  "tokio",
  "tower-http",
  "tracing",

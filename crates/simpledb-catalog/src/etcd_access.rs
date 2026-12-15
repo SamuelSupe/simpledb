@@ -1,7 +1,7 @@
 //! Access and GC decisions share one etcd revision domain with the catalog.
 use super::{
-    EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, dec_json,
-    enc_json, parse_u64,
+    EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta,
+    dec_json, enc_json, parse_u64,
 };
 use crate::ddl::{DdlAction, DdlJob};
 use etcd_client::{
@@ -60,6 +60,79 @@ impl EtcdGlobalCatalog {
         pub async fn history_fence(version: u64, ts: u64) -> DbResult<u64> => { let key = self.k("history"); if ts == 0 { let (v, t) = self.get_raw(&key, false).await?.first().map(|b| dec_json::<(u64, u64)>(b)).transpose()?.unwrap_or_default(); return Ok(if v == version { t } else { 0 }); } self.cas_txn(&self.k("schema_version"), |old| { if old.map_or(0, parse_u64) != version { return Err(DbError::WriteConflict("catalog changed".into())); } Ok((vec![TxnOp::put(key.clone(), enc_json(&(version, ts))?, None)], ts)) }).await };
         pub async fn pending_ddl() -> DbResult<Option<DdlJob>> => self.get_raw(&self.k("ddl"), false).await?.first().map(|v| dec_json(v)).transpose();
     }
+    /// Admit a scoped request under the original DDL owner. Its normal reader
+    /// lease also blocks a replacement owner if the migration is interrupted.
+    pub async fn enter_copy(&self, id: &str) -> DbResult<Option<DdlJob>> {
+        let key = self.k("copy_owner");
+        let Some(owner) = self.get_raw(&key, false).await?.into_iter().next() else {
+            return Ok(None);
+        };
+        let owner = String::from_utf8(owner).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let txn = Txn::new()
+            .when([
+                Compare::value(key, CompareOp::Equal, owner.clone()),
+                Compare::version(
+                    self.k(&format!("access/request/w/{owner}")),
+                    CompareOp::Greater,
+                    0,
+                ),
+            ])
+            .and_then([
+                TxnOp::get(self.k("ddl"), None),
+                TxnOp::put(
+                    self.k(&format!("access/request/r/{id}")),
+                    reader_value(0),
+                    Some(PutOptions::new().with_lease(self.lease().await?)),
+                ),
+            ]);
+        let res = self.client.active().txn(txn).await.map_err(storage)?;
+        if !res.succeeded() {
+            return Ok(None);
+        }
+        let ops = res.op_responses();
+        let Some(TxnOpResponse::Get(job)) = ops.first() else {
+            return Err(DbError::Corruption("missing copy lease result".into()));
+        };
+        let kv = job
+            .kvs()
+            .first()
+            .ok_or_else(|| DbError::Corruption("missing copy job".into()))?;
+        dec_json(kv.value()).map(Some)
+    }
+    pub async fn copy_drained(&self) -> DbResult<bool> {
+        let opts = GetOptions::new().with_prefix().with_count_only();
+        let r = self
+            .client
+            .active()
+            .get(self.k("access/request/r/"), Some(opts))
+            .await
+            .map_err(storage)?;
+        Ok(r.count() == 0)
+    }
+    /// Pick the first writer's Cell once. A lost response or concurrent first writer
+    /// must always converge on that same decision record.
+    pub async fn replay_owner(&self, bucket: u16, preferred: &str) -> DbResult<String> {
+        let key = self.k(&format!("replay_owner/{bucket}"));
+        let txn = Txn::new()
+            .when([Compare::version(key.clone(), CompareOp::Equal, 0)])
+            .and_then([TxnOp::put(key.clone(), preferred, None)])
+            .or_else([TxnOp::get(key, None)]);
+        let r = self.access_txn(txn).await?;
+        if r.succeeded() {
+            return Ok(preferred.to_owned());
+        }
+        if let Some(TxnOpResponse::Get(get)) = r.op_responses().first()
+            && let Some(kv) = get.kvs().first()
+        {
+            return std::str::from_utf8(kv.value())
+                .map(str::to_owned)
+                .map_err(|e| DbError::Corruption(e.to_string()));
+        }
+        Err(DbError::Corruption(
+            "missing replay bucket assignment".into(),
+        ))
+    }
+
     pub async fn register(
         &self,
         id: &str,
@@ -166,7 +239,17 @@ impl EtcdGlobalCatalog {
         let v = ver.kvs().first().map_or(0, |v| parse_u64(v.value()));
         Ok((floor, v, job.count() > 0))
     }
+    /// Read the current cap before inspecting locks. Publishing repeats the
+    /// lease check so snapshots registered during the inventory are protected.
+    pub async fn gc_limit(&self, candidate: u64) -> DbResult<u64> {
+        self.gc_bound(candidate, false).await
+    }
+
     pub async fn collect_until(&self, candidate: u64) -> DbResult<u64> {
+        self.gc_bound(candidate, true).await
+    }
+
+    async fn gc_bound(&self, candidate: u64, publish: bool) -> DbResult<u64> {
         if candidate == 0 {
             return self.get_gc_safepoint().await.map(|v| v.safe_ts);
         }
@@ -196,8 +279,8 @@ impl EtcdGlobalCatalog {
                 let raw = k.value().strip_prefix(b"~").unwrap_or(k.value());
                 v.min(parse_u64(raw).saturating_sub(1))
             });
-            if next <= prev {
-                return Ok(prev);
+            if !publish || next <= prev {
+                return Ok(next.max(prev));
             }
             let sp = GlobalGcSafePoint {
                 safe_ts: next,
@@ -222,16 +305,107 @@ impl EtcdGlobalCatalog {
         }
         Err(DbError::ServerBusy("concurrent GC registration".into()))
     }
+    // Restore creates only absent tables. Their metadata can be written in
+    // small transactions at the *next* version and exposed by one version CAS.
+    // Read the version and rows at the same revision, including on cold start.
+    pub(super) async fn published_tables(
+        &self,
+        key: String,
+        all: bool,
+    ) -> DbResult<Vec<GlobalTableMeta>> {
+        let opts = all.then(|| GetOptions::new().with_prefix());
+        let txn = Txn::new().and_then([
+            TxnOp::get(self.k("schema_version"), None),
+            TxnOp::get(key, opts),
+        ]);
+        let ops = self.access_txn(txn).await?.op_responses();
+        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(tables)] = ops.as_slice() else {
+            return Err(DbError::Corruption("missing catalog response".into()));
+        };
+        let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value()));
+        let mut found = Vec::new();
+        for kv in tables.kvs() {
+            let meta: GlobalTableMeta = dec_json(kv.value())?;
+            if meta.schema_version <= version {
+                found.push(meta);
+            }
+        }
+        Ok(found)
+    }
+
+    async fn apply_ddl(&self, checks: Vec<Compare>, ops: Vec<TxnOp>) -> DbResult<()> {
+        let txn = Txn::new().when(checks).and_then(ops);
+        if !self
+            .client
+            .active()
+            .txn(txn)
+            .await
+            .map_err(storage)?
+            .succeeded()
+        {
+            return Err(DbError::WriteConflict(
+                "stale DDL owner or catalog version".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn discard_unpublished(&self, job: &DdlJob, checks: &[Compare]) -> DbResult<()> {
+        let version = self.schema_version().await?;
+        if job.published(version)? {
+            return Ok(());
+        }
+        for group in job.entries.chunks(32) {
+            let keys = group.iter().map(|e| self.tk(&e.tenant, &e.db, &e.name));
+            let read = Txn::new().and_then(keys.map(|k| TxnOp::get(k, None)).collect::<Vec<_>>());
+            let responses = self.access_txn(read).await?.op_responses();
+            let mut conditions = checks.to_vec();
+            conditions.push(self.version_check(version));
+            let mut deletes = Vec::new();
+            for (entry, response) in group.iter().zip(responses) {
+                let TxnOpResponse::Get(get) = response else {
+                    return Err(DbError::Corruption("missing staged table".into()));
+                };
+                if let Some(kv) = get.kvs().first() {
+                    let m: GlobalTableMeta = dec_json(kv.value())?;
+                    // A create conflict may have prevented this batch from
+                    // staging. Never discard an already published table.
+                    if m.schema_version <= version {
+                        continue;
+                    }
+                    if m.schema_version != version + 1 || m.schema.table_id != entry.table_id {
+                        return Err(DbError::Corruption("staged table identity changed".into()));
+                    }
+                    conditions.push(Compare::mod_revision(
+                        kv.key(),
+                        CompareOp::Equal,
+                        kv.mod_revision(),
+                    ));
+                    deletes.push(TxnOp::delete(kv.key(), None));
+                }
+            }
+            if !deletes.is_empty() {
+                self.apply_ddl(conditions, deletes).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn version_check(&self, version: u64) -> Compare {
+        let key = self.k("schema_version");
+        if version == 0 {
+            Compare::version(key, CompareOp::Equal, 0)
+        } else {
+            Compare::value(key, CompareOp::Equal, version.to_string())
+        }
+    }
+
     pub async fn ddl(&self, owner: &str, job: &DdlJob, action: DdlAction) -> DbResult<()> {
         let (key, vk) = (self.k("ddl"), self.k("schema_version"));
         let ok = self.k(&format!("access/request/w/{owner}"));
         let mut checks = vec![Compare::version(ok.clone(), CompareOp::Greater, 0)];
         if !matches!(action, DdlAction::Finish | DdlAction::Renew) {
-            checks.push(if job.version == 0 {
-                Compare::version(vk.clone(), CompareOp::Equal, 0)
-            } else {
-                Compare::value(vk.clone(), CompareOp::Equal, job.version.to_string())
-            });
+            checks.push(self.version_check(job.version));
         }
         checks.push(if matches!(action, DdlAction::Prepare) {
             Compare::version(key.clone(), CompareOp::Equal, 0)
@@ -254,39 +428,63 @@ impl EtcdGlobalCatalog {
                 Some(PutOptions::new().with_lease(lease)),
             ));
         }
+        let staged =
+            job.entries.len() > 32 && job.entries.iter().all(|e| e.before == 0 && e.after != 0);
         match action {
             DdlAction::Renew => {}
             DdlAction::Prepare => ops.push(TxnOp::put(key, enc_json(job)?, None)),
-            DdlAction::Finish => ops.push(TxnOp::delete(key, None)),
+            DdlAction::OpenCopy => ops.push(TxnOp::put(self.k("copy_owner"), owner, None)),
+            DdlAction::CloseCopy => ops.push(TxnOp::delete(self.k("copy_owner"), None)),
+            DdlAction::Finish => {
+                checks.push(
+                    Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0)
+                        .with_prefix(),
+                );
+                ops.push(TxnOp::delete(self.k("copy_owner"), None));
+                if staged {
+                    self.discard_unpublished(job, &checks).await?;
+                }
+                ops.push(TxnOp::delete(key, None));
+            }
             DdlAction::Publish(tables, ts) => {
+                checks.push(Compare::version(self.k("copy_owner"), CompareOp::Equal, 0));
+                checks.push(
+                    Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0)
+                        .with_prefix(),
+                );
                 job.validate(&tables)?;
                 let ver = job.version + 1;
-                ops.push(TxnOp::put(vk, ver.to_string(), None));
-                ops.push(TxnOp::put(self.k("history"), enc_json(&(ver, ts))?, None));
+                let mut stage_checks = checks.clone();
+                let mut bytes = 0;
                 for mut m in tables {
                     (m.schema_version, m.updated_at_ms) = (ver, now_unix_ms());
                     let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name);
-                    ops.push(TxnOp::put(tk, enc_json(&m)?, None));
+                    let payload = enc_json(&m)?;
+                    if staged {
+                        if !ops.is_empty() && (ops.len() >= 32 || bytes + payload.len() > 512 << 10)
+                        {
+                            self.apply_ddl(stage_checks, std::mem::take(&mut ops))
+                                .await?;
+                            stage_checks = checks.clone();
+                            bytes = 0;
+                        }
+                        stage_checks.push(Compare::version(tk.clone(), CompareOp::Equal, 0));
+                        bytes += payload.len();
+                    }
+                    ops.push(TxnOp::put(tk, payload, None));
                 }
+                if staged {
+                    self.apply_ddl(stage_checks, std::mem::take(&mut ops))
+                        .await?;
+                }
+                ops.push(TxnOp::put(vk, ver.to_string(), None));
+                ops.push(TxnOp::put(self.k("history"), enc_json(&(ver, ts))?, None));
                 for e in job.entries.iter().filter(|e| e.after == 0) {
                     ops.push(TxnOp::delete(self.tk(&e.tenant, &e.db, &e.name), None));
                 }
             }
         }
-        let txn = Txn::new().when(checks).and_then(ops);
-        if !self
-            .client
-            .active()
-            .txn(txn)
-            .await
-            .map_err(storage)?
-            .succeeded()
-        {
-            return Err(DbError::WriteConflict(
-                "stale DDL owner or catalog version".into(),
-            ));
-        }
-        Ok(())
+        self.apply_ddl(checks, ops).await
     }
     pub fn subscribe(
         self: &Arc<Self>,

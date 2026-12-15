@@ -105,6 +105,104 @@ fn make_meta(tid: TableId, name: &str, spec: PartitionSpec) -> GlobalTableMeta {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires live etcd v3 (SIMPLEDB_TEST_ETCD_ENDPOINTS)"]
+async fn etcd_large_restore_rolls_back_invisible_staging_before_next_version() {
+    use simpledb_catalog::EtcdGlobalCatalog;
+    use simpledb_catalog::ddl::{DdlAction, DdlEntry, DdlJob};
+    use simpledb_common::config::EtcdConfig;
+
+    let cfg = EtcdConfig {
+        endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS")
+            .unwrap()
+            .split(',')
+            .map(String::from)
+            .collect(),
+        prefix: format!("/test/{}", uuid::Uuid::new_v4()),
+        cell_id: "cell-1".into(),
+        ..Default::default()
+    };
+    let catalog = EtcdGlobalCatalog::connect(&cfg).await.unwrap();
+    let cells = vec!["cell-1".into()];
+    let spec = PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 1, &cells).unwrap();
+    let tables: Vec<_> = (1..=130)
+        .map(|i| make_meta(i, &format!("t{i}"), spec.clone()))
+        .collect();
+    // Force a create conflict in the final batch, after earlier batches
+    // have reached etcd. Restart the owner before aborting the restore.
+    catalog
+        .upsert_table(make_meta(999, "t130", spec))
+        .await
+        .unwrap();
+    let (_, version, _) = catalog.register("owner", None, Some(true)).await.unwrap();
+    let mut job = DdlJob {
+        id: 1,
+        version,
+        cells,
+        entries: tables
+            .iter()
+            .map(|m| DdlEntry {
+                tenant: m.tenant_slug.clone(),
+                db: m.db_name.clone(),
+                name: m.schema.name.clone(),
+                table_id: m.schema.table_id,
+                before: 0,
+                after: m.physical_id(),
+            })
+            .collect(),
+    };
+    catalog
+        .ddl("owner", &job, DdlAction::Prepare)
+        .await
+        .unwrap();
+    let publish = DdlAction::Publish(tables, 100);
+    assert!(catalog.ddl("owner", &job, publish.clone()).await.is_err());
+    catalog.leave("owner").await.unwrap();
+    let fresh = EtcdGlobalCatalog::connect(&cfg).await.unwrap();
+    assert_eq!(
+        fresh
+            .register("recovery", None, Some(true))
+            .await
+            .unwrap()
+            .1,
+        version
+    );
+    assert!(
+        fresh
+            .get_table("default", "default", "t1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fresh.list_all_tables().await.unwrap().len(), 1);
+    fresh
+        .ddl("recovery", &job, DdlAction::Finish)
+        .await
+        .unwrap();
+    assert!(
+        fresh
+            .delete_table("default", "default", "t130")
+            .await
+            .unwrap()
+    );
+    assert!(fresh.list_all_tables().await.unwrap().is_empty());
+
+    job.id += 1;
+    job.version = fresh.schema_version().await.unwrap();
+    fresh
+        .ddl("recovery", &job, DdlAction::Prepare)
+        .await
+        .unwrap();
+    fresh.ddl("recovery", &job, publish).await.unwrap();
+    assert_eq!(catalog.schema_version().await.unwrap(), job.version + 1);
+    assert_eq!(catalog.list_all_tables().await.unwrap().len(), 130);
+    fresh
+        .ddl("recovery", &job, DdlAction::Finish)
+        .await
+        .unwrap();
+    fresh.leave("recovery").await.unwrap();
+}
+
 fn open_storage_cfg(dir: &TempDir) -> StorageConfig {
     StorageConfig {
         object_store: ObjectStoreConfig::LocalFs {
@@ -617,6 +715,85 @@ proptest! {
             assert_eq!(perc.mvcc_get(tid, tbl, &lk, pushed_min).await.unwrap(), Some(Bytes::from_static(b"x")));
         });
     }
+}
+
+#[tokio::test]
+async fn rejected_wal_write_cannot_make_an_undecided_lock_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = PrimaryStorage::open(StorageConfig {
+        wal_max_pending_transactions: 1,
+        ..open_storage_cfg(&dir)
+    })
+    .await
+    .unwrap();
+    let perc = PercolatorStorage::new(st.clone());
+    let key = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)]));
+    let req = PrewriteRequest {
+        tenant_id: 1,
+        table_id: 77,
+        start_ts: 100,
+        primary_key: key.clone(),
+        primary_partition: 0,
+        ttl_ms: 60_000,
+        use_async_commit: false,
+        secondaries: vec![],
+        min_commit_ts: 101,
+        mutations: vec![PercolatorMutation {
+            logical_key: key.clone(),
+            kind: MutationKind::Put(Bytes::from_static(b"new")),
+        }],
+    };
+    perc.prewrite(req.clone()).await.unwrap();
+    // On a single-thread runtime, reserve the only WAL slot without
+    // yielding to the commit worker until both attempts have been rejected.
+    let mut blocker = std::pin::pin!(st.commit_batch(
+        1,
+        vec![WriteOp::Put {
+            key: Bytes::from_static(b"other"),
+            value: Bytes::from_static(b"data"),
+        }],
+        Durability::Sync
+    ));
+    tokio::select! {
+        biased;
+        r = &mut blocker => panic!("expected pending WAL, got {r:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let push = perc.check_txn_status(1, 77, &key, 100, 120, 0, false).await;
+    assert!(matches!(push, Err(DbError::ServerBusy(_))), "{push:?}");
+    let after_push = perc.mvcc_get(1, 77, &key, 120).await;
+    let retry = perc
+        .prewrite(PrewriteRequest {
+            min_commit_ts: 141,
+            ..req
+        })
+        .await;
+    assert!(matches!(retry, Err(DbError::ServerBusy(_))), "{retry:?}");
+    let after_retry = perc.mvcc_get(1, 77, &key, 140).await;
+    blocker.await.unwrap();
+    assert!(
+        matches!(after_push, Err(DbError::KeyLocked { .. })),
+        "{after_push:?}"
+    );
+    assert!(
+        matches!(after_retry, Err(DbError::KeyLocked { .. })),
+        "{after_retry:?}"
+    );
+    // A coordinator could already have selected 111 before either failed push.
+    perc.commit_2pc(
+        1,
+        77,
+        100,
+        111,
+        std::slice::from_ref(&key),
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        perc.mvcc_get(1, 77, &key, 120).await.unwrap(),
+        Some(Bytes::from_static(b"new"))
+    );
 }
 
 // ===========================================================================

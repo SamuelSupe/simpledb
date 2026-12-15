@@ -69,8 +69,8 @@ afns! {
 }
 
 structs! {
-    pub struct Bootstrap { pub(crate) observed_ts: AtomicU64, pub etcd: Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>, pub directory: Arc<RouterDirectory>, pub client: reqwest::Client, pub(crate) tso_client: reqwest::Client, pub token: Option<String> }
-    pub struct Access { pub pending: bool, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String> }
+    pub struct Bootstrap { pub(crate) sharded_replay: AtomicBool, pub(crate) observed_ts: AtomicU64, pub etcd: Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>, pub directory: Arc<RouterDirectory>, pub client: reqwest::Client, pub(crate) tso_client: reqwest::Client, pub token: Option<String> }
+    pub struct Access { pub pending: bool, pub(crate) copying: Option<Arc<DdlJob>>, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String> }
     struct EnterGuard { owner: Arc<Bootstrap>, key: Option<String> }
     pub struct RouterClock { pub bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, current: RwLock<Option<Arc<TsoBatchClient>>>, elect: tokio::sync::Mutex<()>, stopped: AtomicBool }
 }
@@ -103,7 +103,7 @@ fns! {
         });
     }
     fn mk_access(pending: bool, version: u64, owner: Arc<Bootstrap>, key: String) -> Access {
-        Access { pending, heartbeat: Default::default(), version, owner, key: Some(key) }
+        Access { pending, copying: None, heartbeat: Default::default(), version, owner, key: Some(key) }
     }
     fn mk_gc_sp(safe_ts: u64) -> GlobalGcSafePoint { GlobalGcSafePoint { safe_ts, updated_at_ms: now_unix_ms() } }
     fn mk_clock(bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>) -> RouterClock {
@@ -131,9 +131,13 @@ impl Bootstrap {
                         }
                         Control::Pin(key, ts) => st.register(key, Some(*ts), None).await?.0,
                         Control::Leave(key) => { tokio::time::timeout(Duration::from_secs(3), st.leave(key)).await.map_err(|_| busy_err("etcd leave timeout"))??; 0 }
+                        Control::GcLimit(ts) => st.gc_limit(*ts).await?,
                         Control::Gc(ts) => st.collect_until(*ts).await?,
                         Control::HistoryFence(v, ts) => st.history_fence(*v, *ts).await?,
+                        Control::ReplayOwner(bucket, preferred) => return Ok(DistRpcResp::Bound(st.replay_owner(*bucket, preferred).await?)),
                         Control::PendingDdl => return Ok(DistRpcResp::PendingDdl(st.pending_ddl().await?)),
+                        Control::EnterCopy(key) => return Ok(DistRpcResp::PendingDdl(st.enter_copy(key).await?)),
+                        Control::CopyDrained => u64::from(st.copy_drained().await?),
                         Control::Ddl(owner, job, act) => { st.ddl(owner, job, act.clone()).await?; 0 }
                         _ => return self.cell(cmd).await,
                     };
@@ -152,17 +156,45 @@ impl Bootstrap {
         pub async fn bind(&self, catalog: &str, mode: &TsoMode) -> DbResult<String> {
             let clock = match mode { TsoMode::Embedded => "embedded", TsoMode::Remote { endpoints } => endpoints.first().ok_or_else(|| DbError::TsoUnavailable("missing remote TSO endpoint".into()))? };
             let dom = serde_json::to_string(&(catalog, &self.directory.default_cell.cell_id, clock)).map_err(int_err)?;
-            match self.call(Control::Bind(dom)).await? { DistRpcResp::Bound(id) => Ok(id), _ => Err(cor_err("expected bootstrap identity")) }
+            match self.call(Control::BindReplay(dom)).await? {
+                DistRpcResp::ReplayBinding(id, sharded) => {
+                    self.sharded_replay.store(sharded, Ordering::Release);
+                    Ok(id)
+                }
+                _ => Err(cor_err("expected bootstrap identity")),
+            }
         }
         pub async fn number(&self, cmd: Control) -> DbResult<u64> {
             match self.call(cmd).await? { DistRpcResp::Ok(n, _) => Ok(n), _ => Err(cor_err("control response")) }
         }
         pub async fn enter(self: &Arc<Self>, snapshot: Option<u64>, exclusive: bool) -> DbResult<Access> {
+            self.enter_inner(snapshot, exclusive, false).await
+        }
+        pub(crate) async fn pin_snapshot(self: &Arc<Self>, ts: u64) -> DbResult<Access> {
+            let key = uuid::Uuid::new_v4().to_string();
+            let guard = mk_access(false, 0, self.clone(), key.clone());
+            self.number(Control::Pin(key, ts)).await?;
+            Ok(guard)
+        }
+        pub(crate) async fn enter_inner(self: &Arc<Self>, snapshot: Option<u64>, exclusive: bool, allow_copy: bool) -> DbResult<Access> {
             let key = uuid::Uuid::new_v4().to_string();
             let mut guard = EnterGuard { owner: self.clone(), key: Some(key.clone()) };
             for n in 0..=24 {
                 match self.call(Control::Enter { key: key.clone(), snapshot, exclusive }).await {
-                    Err(DbError::WriteConflict(_)) if n < 24 => tokio::time::sleep(Duration::from_millis(2 << n.min(5))).await,
+                    Err(DbError::WriteConflict(_)) if n < 24 => {
+                        if allow_copy && !exclusive && snapshot.is_none() {
+                            match self.call(Control::EnterCopy(key.clone())).await? {
+                                DistRpcResp::PendingDdl(Some(job)) => {
+                                    let mut access = mk_access(false, job.version, self.clone(), guard.key.take().unwrap());
+                                    access.copying = Some(Arc::new(job));
+                                    return Ok(access);
+                                }
+                                DistRpcResp::PendingDdl(None) => {}
+                                _ => return Err(cor_err("expected DDL copy lease")),
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(2 << n.min(5))).await;
+                    }
                     Err(e @ DbError::WriteConflict(_)) => { when!(!exclusive => guard.key = None); return Err(e); }
                     Err(e) => return Err(e),
                     Ok(DistRpcResp::Registered(_, version, pending)) => {

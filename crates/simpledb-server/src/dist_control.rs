@@ -49,12 +49,18 @@ pub enum Control {
     HistoryFence(u64, u64),
     PendingDdl,
     Ddl(String, DdlJob, DdlAction),
+    EnterCopy(String),
+    CopyDrained,
+    BindReplay(String),
+    ReplayOwner(u16, String),
+    /// Cap an upcoming lock inventory at the oldest active access without publishing.
+    GcLimit(u64),
 }
 structs! {
     #[derive(Default, Serialize, Deserialize)]
-    struct Directory { binding: Option<(String, String)>, version: u64, next: u32, tables: BTreeMap<String, GlobalTableMeta>, refs: BTreeMap<String, BTreeSet<String>>, #[serde(default)] history: (u64, u64), #[serde(default)] ddl: Option<DdlJob> }
+    struct Directory { binding: Option<(String, String)>, version: u64, next: u32, tables: BTreeMap<String, GlobalTableMeta>, refs: BTreeMap<String, BTreeSet<String>>, #[serde(default)] history: (u64, u64), #[serde(default)] ddl: Option<DdlJob>, #[serde(default)] copy_readers: bool }
     #[derive(Default)]
-    struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)>, persisted_until_ms: u64, persisted_min_ts: u64, restored_until_ms: u64, restored_min_ts: u64 }
+    struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)>, persisted_until_ms: u64, persisted_min_ts: u64, restored_until_ms: u64, restored_min_ts: u64, restored_exclusive: bool, copy_owner: Option<String> }
     #[derive(Default)]
     pub(crate) struct CellControl { directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
 }
@@ -71,7 +77,11 @@ afns! {
         Ok(u64::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid distributed watermark"))?))
     }
     async fn load_dir(eng: &dyn StorageEngine) -> DbResult<Directory> {
-        match eng.get_raw(CATALOG, eng.visible_lsn()).await? { Some(b) => serde_json::from_slice(&b).map_err(cor_err), None => Ok(Directory::default()) }
+        let Some((lsn, b)) = eng.get_raw_with_ts(CATALOG, eng.visible_lsn()).await? else { return Ok(Directory::default()) };
+        // A cancelled catalog write may be visible before its WAL flush.
+        // Admission and recovery must rely only on a durable journal.
+        eng.ensure_external_read_durable(lsn).await?;
+        serde_json::from_slice(&b).map_err(cor_err)
     }
     async fn load_barrier(eng: &dyn StorageEngine) -> DbResult<(u64, u64)> { match eng.get_raw(LEASE_BARRIER, eng.visible_lsn()).await? { Some(b) => { let v = u128::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid lease barrier"))?); Ok(((v >> 64) as u64, v as u64)) } None => Ok((0, 0)) } }
     async fn sync_barrier(eng: &dyn StorageEngine, reg: &mut Leases, now_ms: u64, ts: u64) -> DbResult<()> {
@@ -120,7 +130,17 @@ impl CellControl {
             when!(reg.pending_exclusive.as_ref().is_some_and(|(_, t)| *t <= now) => reg.pending_exclusive = None);
             let floor = match reg.floor {
                 Some(f) => f,
-                None => { let (f, (u, m)) = (load_u64(eng, FLOOR).await?, load_barrier(eng).await?); (reg.floor, reg.persisted_until_ms, reg.persisted_min_ts, reg.restored_until_ms, reg.restored_min_ts) = (Some(f), u, m, u, m); f }
+                None => {
+                    let (f, (u, m)) = (load_u64(eng, FLOOR).await?, load_barrier(eng).await?);
+                    // Prepare drained all old requests. An interrupted copy can
+                    // bypass the barrier only if it admitted no new readers.
+                    if u > now_unix_ms() {
+                        let d = load_dir(eng).await?;
+                        reg.restored_exclusive = d.ddl.is_some() && !d.copy_readers;
+                    }
+                    (reg.floor, reg.persisted_until_ms, reg.persisted_min_ts, reg.restored_until_ms, reg.restored_min_ts) = (Some(f), u, m, u, m);
+                    f
+                }
             };
             let now_ms = now_unix_ms(); when!(reg.restored_until_ms <= now_ms => (reg.restored_until_ms, reg.restored_min_ts) = (0, 0));
             let end = now + Duration::from_secs(ACCESS_TTL_SECS);
@@ -131,7 +151,7 @@ impl CellControl {
                     if let Some(ts) = snapshot { valid(ts)?; }
                     let (has_excl, other_waiter) = (reg.requests.values().any(|v| v.2), reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k != &key));
                     if exclusive {
-                        bail_if!(has_excl || other_waiter || reg.restored_until_ms > now_ms, conflict_err("distributed DDL in progress"));
+                        bail_if!(has_excl || other_waiter || (reg.restored_until_ms > now_ms && !reg.restored_exclusive), conflict_err("distributed DDL in progress"));
                         if !reg.requests.is_empty() {
                             reg.pending_exclusive = Some((key, now + Duration::from_secs(5)));
                             return Err(conflict_err("distributed DDL in progress"));
@@ -149,16 +169,39 @@ impl CellControl {
                     Ok(DistRpcResp::Registered(floor, ver, pend))
                 }
                 Control::Pin(key, ts) => { valid(ts)?; sync_barrier(eng, &mut reg, now_ms, ts).await?; reg.pins.insert(key, (ts, end)); Ok(DistRpcResp::Ok(floor, 0)) }
+                Control::EnterCopy(key) => {
+                    let live = reg.copy_owner.as_ref().and_then(|id| reg.requests.get(id)).is_some_and(|r| r.2);
+                    ret_if!(!live, Ok(DistRpcResp::PendingDdl(None)));
+                    let mut state = self.directory.lock().await;
+                    when!(state.is_none() => *state = Some(load_dir(eng).await?));
+                    let mut d = state.take().unwrap();
+                    let job = d.ddl.clone().ok_or_else(|| cor_err("missing copy job"))?;
+                    bail_if!(job.version != d.version, conflict_err("stale copy job"));
+                    // A restart must still fence any previously admitted request,
+                    // even after the DDL owner's much shorter lease has expired.
+                    if !d.copy_readers {
+                        d.copy_readers = true;
+                        put(eng, CATALOG, serde_json::to_vec(&d).map_err(int_err)?.into()).await?;
+                    }
+                    *state = Some(d);
+                    let lb = floor.max(reg.last_proposal).saturating_add(1);
+                    sync_barrier(eng, &mut reg, now_ms, lb).await?;
+                    reg.requests.insert(key, (lb, end, false));
+                    Ok(DistRpcResp::PendingDdl(Some(job)))
+                }
+                Control::CopyDrained => Ok(DistRpcResp::Ok(u64::from(!reg.requests.values().any(|r| !r.2)), 0)),
                 Control::Leave(key) => {
                     reg.pins.remove(&key); reg.requests.remove(&key);
                     when!(reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k == &key) => reg.pending_exclusive = None);
                     Ok(DistRpcResp::Ok(floor, 0))
                 }
-                Control::Gc(cand) => {
+                Control::Gc(cand) | Control::GcLimit(cand) => {
+                    // New requests start after the proposal even if an older
+                    // reader prevents this pass from advancing the actual floor.
                     reg.last_proposal = reg.last_proposal.max(cand);
                     let min = reg.pins.values().map(|v| v.0).chain(reg.requests.values().map(|r| r.0)).chain((reg.restored_until_ms > now_ms && reg.restored_min_ts > 0).then_some(reg.restored_min_ts)).min().unwrap_or(u64::MAX);
                     let next = cand.min(min.saturating_sub(1)).max(floor);
-                    if next > floor { put_u64(eng, FLOOR, next).await?; reg.floor = Some(next); }
+                    if matches!(cmd, Control::Gc(_)) && next > floor { put_u64(eng, FLOOR, next).await?; reg.floor = Some(next); }
                     Ok(DistRpcResp::Ok(next, 0))
                 }
                 _ => unreachable!(),
@@ -178,7 +221,7 @@ impl CellControl {
                         _ => unreachable!(),
                     };
                 }
-                Control::Gc(_) | Control::Enter { .. } | Control::Leave(_) | Control::Pin(..) => return self.exec_lease(eng.as_ref(), cmd).await,
+                Control::Gc(_) | Control::GcLimit(_) | Control::Enter { .. } | Control::Leave(_) | Control::Pin(..) | Control::EnterCopy(_) | Control::CopyDrained => return self.exec_lease(eng.as_ref(), cmd).await,
                 _ => {}
             }
             let mut owner_lease = if let Control::Ddl(owner, ..) = &cmd {
@@ -195,6 +238,29 @@ impl CellControl {
                     bail_if!(b != dom, sto_err("bootstrap Cell is bound to a different distributed catalog or clock"));
                     return Ok(DistRpcResp::Bound(id.clone()));
                 }
+                Control::BindReplay(dom) if dir.binding.is_some() => {
+                    let (b, id) = dir.binding.as_ref().unwrap();
+                    let sharded = *b == format!("replay-v1:{dom}");
+                    bail_if!(!sharded && b != dom, sto_err("bootstrap Cell is bound to a different distributed catalog or clock"));
+                    return Ok(DistRpcResp::ReplayBinding(id.clone(), sharded));
+                }
+                Control::ReplayOwner(bucket, preferred) => {
+                    // Serialized by the directory lock. Bucket assignments survive topology changes.
+                    let key = Bytes::from(format!("\0dist/replay_owner/{bucket}"));
+                    let lsn = eng.visible_lsn();
+                    let cell = match eng.get_raw(&key, lsn).await? {
+                        Some(v) => {
+                            eng.ensure_external_read_durable(lsn).await?;
+                            std::str::from_utf8(&v).map_err(cor_err)?.to_owned()
+                        }
+                        None => {
+                            let value = Bytes::copy_from_slice(preferred.as_bytes());
+                            eng.commit_batch(0, vec![WriteOp::Put { key, value }], Durability::Sync).await?;
+                            preferred.clone()
+                        }
+                    };
+                    return Ok(DistRpcResp::Bound(cell));
+                }
                 Control::Version => return Ok(DistRpcResp::Ok(dir.version, 0)),
                 Control::PendingDdl => return Ok(DistRpcResp::PendingDdl(dir.ddl.clone())),
                 Control::HistoryFence(v, 0) => return Ok(DistRpcResp::Ok(if *v == dir.history.0 { dir.history.1 } else { 0 }, 0)),
@@ -202,12 +268,16 @@ impl CellControl {
                 _ => {}
             }
             let mut d = state.take().unwrap();
+            let sharded = matches!(cmd, Control::BindReplay(_));
             let resp = match cmd {
-                Control::Bind(dom) => {
+                Control::Bind(dom) | Control::BindReplay(dom) => {
                     let mut tids: BTreeSet<_> = rt.sql.tenants().list_tenants().await?.into_iter().map(|t| t.tenant_id).collect();
                     tids.insert(DEFAULT_TENANT_ID);
                     for tid in tids { for db in rt.sql.catalog().list_databases(tid, None).await? { bail_if!(rt.sql.catalog().list_tables(tid, &db.name, None).await?.iter().any(|t| t.partition.is_some()), sto_err("unbound legacy partitioned data: migrate distributed catalog first")); } }
-                    let id = uuid::Uuid::new_v4().to_string(); d.binding = Some((dom, id.clone())); DistRpcResp::Bound(id)
+                    let id = uuid::Uuid::new_v4().to_string();
+                    // The versioned domain prevents older Routers from silently using a different decision Cell.
+                    d.binding = Some((if sharded { format!("replay-v1:{dom}") } else { dom }, id.clone()));
+                    if sharded { DistRpcResp::ReplayBinding(id, true) } else { DistRpcResp::Bound(id) }
                 }
                 Control::AllocateTable => { d.next = d.next.max(1 << 31).checked_add(1).ok_or_else(|| sto_err("table IDs exhausted"))?; DistRpcResp::Ok(d.next as u64, 0) }
                 Control::HistoryFence(v, ts) => { bail_if!(v != d.version, conflict_err("catalog changed")); d.history = (v, ts); DistRpcResp::Ok(ts, 0) }
@@ -215,16 +285,29 @@ impl CellControl {
                     let bad_ver = !matches!(action, DdlAction::Finish | DdlAction::Renew) && job.version != d.version;
                     let bad_ddl = match action { DdlAction::Prepare => d.ddl.is_some(), _ => d.ddl.as_ref() != Some(&job) };
                     bail_if!(bad_ver || bad_ddl, conflict_err("stale DDL job"));
-                    when!(matches!(action, DdlAction::Prepare | DdlAction::Renew) => owner_lease.as_mut().unwrap().requests.get_mut(&owner).unwrap().1 = Instant::now() + Duration::from_secs(OWNER_TTL_SECS));
+                    let leases = owner_lease.as_mut().unwrap();
+                    when!(matches!(action, DdlAction::Prepare | DdlAction::Renew) => leases.requests.get_mut(&owner).unwrap().1 = Instant::now() + Duration::from_secs(OWNER_TTL_SECS));
                     match action {
                         DdlAction::Renew => { *state = Some(d); return Ok(DistRpcResp::Ok(0, 0)); }
+                        DdlAction::OpenCopy | DdlAction::CloseCopy => {
+                            leases.copy_owner = matches!(action, DdlAction::OpenCopy).then_some(owner);
+                            *state = Some(d);
+                            return Ok(DistRpcResp::Ok(0, 0));
+                        }
                         DdlAction::Prepare => d.ddl = Some(job),
                         DdlAction::Publish(tables, ts) => {
+                            bail_if!(leases.copy_owner.is_some() || leases.requests.values().any(|r| !r.2 && r.1 > Instant::now()), conflict_err("DDL readers in progress"));
+                            d.copy_readers = false;
                             job.validate(&tables)?; (d.version, d.history) = (d.version + 1, (d.version + 1, ts));
                             for mut m in tables { (m.schema_version, m.updated_at_ms) = (d.version, now_unix_ms()); d.tables.insert(tkey(&m.tenant_slug, &m.db_name, &m.schema.name), m); }
                             for e in job.entries.iter().filter(|e| e.after == 0) { d.tables.remove(&tkey(&e.tenant, &e.db, &e.name)); }
                         }
-                        DdlAction::Finish => d.ddl = None,
+                        DdlAction::Finish => {
+                            bail_if!(leases.requests.values().any(|r| !r.2 && r.1 > Instant::now()), conflict_err("DDL readers in progress"));
+                            leases.copy_owner = None;
+                            d.copy_readers = false;
+                            d.ddl = None;
+                        }
                     }
                     DistRpcResp::Ok(d.version, 0)
                 }

@@ -66,7 +66,7 @@ pub enum PartialAggOp {
 }
 impl PartialAggOp {
     fns! {
-        fn parts(&self) -> Option<(&'static str, &str, bool)> => match self {
+        pub(crate) fn parts(&self) -> Option<(&'static str, &str, bool)> => match self {
             Self::CountStar => None,
             Self::CountExpr { expr_sql, distinct } => Some(("COUNT", expr_sql, *distinct)),
             Self::Sum { expr_sql, distinct } => Some(("SUM", expr_sql, *distinct)),
@@ -241,12 +241,12 @@ pub struct PartialAggBatch {
     pub groups: Vec<(Vec<D>, Vec<PartialAggState>)>,
     pub rows_scanned: u64,
 }
-enum AccState {
+pub(crate) enum AccState {
     Wire(St),
     Distinct(HashSet<EqKey>, Vec<D>, bool),
 }
 impl AccState {
-    fn empty_for(op: &Op) -> Self {
+    pub(crate) fn empty_for(op: &Op) -> Self {
         if matches!(op.parts(), Some((_, _, true))) {
             Self::Distinct(
                 HashSet::new(),
@@ -257,7 +257,7 @@ impl AccState {
             Self::Wire(St::empty_for(op))
         }
     }
-    fn feed(&mut self, v: &D, coll: C, b: &mut CellBudget) -> DbResult<()> {
+    pub(crate) fn feed(&mut self, v: &D, coll: C, b: &mut CellBudget) -> DbResult<()> {
         match self {
             Self::Distinct(seen, vs, unj) => {
                 let un = (*unj).then(|| unwrap_json_ref(v)).flatten();
@@ -307,7 +307,7 @@ impl AccState {
             Self::Distinct(_, vs, _) => St::Distinct(vs),
         }
     }
-    fn finalize(self, op: &Op, coll: C) -> D {
+    pub(crate) fn finalize(self, op: &Op, coll: C) -> D {
         match (self, op) {
             (Self::Distinct(_, vs, _), Op::CountExpr { .. }) => D::Int64(vs.len() as i64),
             (Self::Distinct(_, vs, _), Op::Sum { .. } | Op::Avg { .. }) => {
@@ -424,10 +424,15 @@ fns! {
             merged.insert(Vec::new(), (Vec::new(), empty_acc_states(plan)));
         }
         let having = plan.having_sql.as_deref().map(|hsql| -> DbResult<_> {
-            let norm = |s: String| s.to_ascii_lowercase().replace(' ', "");
-            let mut hn: Vec<_> = cols.iter().map(|c| c.name.clone())
-                .chain((0..plan.agg_items.len()).map(|i| format!("__agg_{i}"))).collect();
-            let reps: Vec<_> = plan.agg_items.iter().map(|i| norm(i.op.canonical_sql())).collect();
+            // Use the planner's aggregate identity. Folding SQL text would also fold
+            // spaces and case inside string literals and bind HAVING to the wrong slot.
+            let mut hn: Vec<_> = cols.iter().map(|c| c.name.clone()).collect();
+            let mut prefix = "__agg_".to_owned();
+            while hn.iter().chain(&plan.group_out_names)
+                .any(|n| n.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))) {
+                prefix.push('_');
+            }
+            hn.extend((0..plan.agg_items.len()).map(|i| format!("{prefix}{i}")));
             // SQL-P0-3: Bind unprojected GROUP BY columns into HAVING scope.
             let mut ex_i = Vec::new();
             for (gi, g) in plan.group_out_names.iter().enumerate() {
@@ -438,10 +443,10 @@ fns! {
             let mut he = (*parse_single_expr(hsql)?).clone();
             let _ = visit_expressions_mut(&mut he, |sub| {
                 let op = match &*sub { Expr::Function(f) => crate::dist_plan::parse_agg_op(f), _ => None };
-                if let Some(k) = op.map(|o| norm(o.canonical_sql()))
-                    && let Some(i) = reps.iter().position(|r| *r == k)
+                if let Some(k) = op
+                    && let Some(i) = plan.agg_items.iter().position(|item| item.op == k)
                 {
-                    *sub = Expr::Identifier(Ident::new(format!("__agg_{i}")));
+                    *sub = Expr::Identifier(Ident::new(hn[cols.len() + i].clone()));
                 }
                 ControlFlow::<()>::Continue(())
             });

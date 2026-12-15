@@ -25,9 +25,17 @@ pub enum DdlAction {
     Renew,
     Publish(Vec<GlobalTableMeta>, u64),
     Finish,
+    OpenCopy,
+    CloseCopy,
 }
 
 impl DdlJob {
+    pub fn covers(&self, meta: &GlobalTableMeta) -> bool {
+        self.entries.iter().any(|e| {
+            e.table_id == meta.schema.table_id && e.tenant.eq_ignore_ascii_case(&meta.tenant_slug)
+        })
+    }
+
     pub fn published(&self, version: u64) -> DbResult<bool> {
         match version {
             v if v == self.version => Ok(false),
@@ -38,28 +46,26 @@ impl DdlJob {
         }
     }
     pub fn validate(&self, tables: &[GlobalTableMeta]) -> DbResult<()> {
-        let exp: Vec<_> = self.entries.iter().filter(|e| e.after != 0).collect();
-        if self.entries.is_empty() || self.entries.len() > 100 || tables.len() != exp.len() {
-            return Err(DbError::Corruption("DDL target mismatch".into()));
-        }
-        let mut seen = std::collections::HashSet::with_capacity(tables.len());
-        for m in tables {
-            let key = (
-                m.tenant_slug.to_ascii_lowercase(),
-                m.db_name.to_ascii_lowercase(),
-                m.schema.name.to_ascii_lowercase(),
-            );
-            if !seen.insert(key) {
+        let key = |t: &str, d: &str, n: &str| {
+            (
+                t.to_ascii_lowercase(),
+                d.to_ascii_lowercase(),
+                n.to_ascii_lowercase(),
+            )
+        };
+        let mut expected = std::collections::HashMap::with_capacity(tables.len());
+        for e in self.entries.iter().filter(|e| e.after != 0) {
+            let target = key(&e.tenant, &e.db, &e.name);
+            if expected.insert(target, (e.table_id, e.after)).is_some() {
                 return Err(DbError::Corruption("duplicate DDL target".into()));
             }
-            let ok = exp.iter().any(|e| {
-                e.tenant.eq_ignore_ascii_case(&m.tenant_slug)
-                    && e.db.eq_ignore_ascii_case(&m.db_name)
-                    && e.name.eq_ignore_ascii_case(&m.schema.name)
-                    && e.table_id == m.schema.table_id
-                    && e.after == m.physical_id()
-            });
-            if !ok {
+        }
+        if self.entries.is_empty() || tables.len() != expected.len() {
+            return Err(DbError::Corruption("DDL target mismatch".into()));
+        }
+        for m in tables {
+            let target = key(&m.tenant_slug, &m.db_name, &m.schema.name);
+            if expected.remove(&target) != Some((m.schema.table_id, m.physical_id())) {
                 return Err(DbError::Corruption("DDL target mismatch".into()));
             }
         }

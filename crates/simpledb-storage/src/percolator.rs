@@ -94,7 +94,12 @@ impl PercolatorStorage {
             Ok(sc.get(wk, self.0.visible_lsn()).await?.and_then(|b| Mw::decode(&b).ok()).is_some_and(|w| w.kind == Wk::Rollback || w.has_overlapped_rollback))
         }
         async fn commit_unlock(&self, sc: &Tss, ops: Vec<Wo>, unl: Vec<B>, s: u64, d: Dur) -> R<()> {
-            ret_if!(ops.is_empty(), Ok(()));
+            if ops.is_empty() {
+                // An idempotent retry can observe a previous decision without
+                // submitting a new WAL batch. It still owes the same durability.
+                if matches!(d, Dur::Sync) { self.0.ensure_external_read_durable(self.0.visible_lsn()).await?; }
+                return Ok(());
+            }
             sc.commit_ops(ops, d).await?;
             unl.iter().for_each(|lk| _ = self.1.remove_if_owned(lk, s));
             Ok(())
@@ -322,12 +327,16 @@ impl PercolatorStorage {
                     rmin = rmin.max(cts); written_keys.push(m.logical_key); continue;
                 }
                 bail_if!(self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await?, E::TransactionAborted(format!("rb {s}")));
-                if st == 2 && let Some(l) = self.1.get_lock(&lk).filter(|l| l.start_ts == s && l.use_async_commit) {
+                let l = self.1.get_lock(&lk).filter(|l| l.start_ts == s).ok_or_else(|| E::TransactionAborted(format!("lock {s} evicted")))?;
+                if st == 2 && l.use_async_commit {
                     let lm = l.min_commit_ts | 1;
                     bail_if!(lm == u64::MAX, E::SemanticError("start_ts overflow".into()));
                     fmin = fmin.max(lm); rmin = rmin.max(lm); written_keys.push(m.logical_key); continue;
                 }
-                let eff = self.1.push_min_commit_ts(&lk, s, fmin).ok_or_else(|| E::TransactionAborted(format!("lock {s} evicted")))?;
+                // Only WAL application may expose a higher bound to readers.
+                // A rejected retry must leave the original lock blocking.
+                let mut eff = (*l).clone();
+                eff.min_commit_ts = eff.min_commit_ts.max(fmin);
                 fmin = fmin.max(eff.min_commit_ts | 1);
                 bail_if!(fmin == u64::MAX, E::SemanticError("start_ts overflow".into()));
                 rmin = rmin.max(fmin); ops.push(Wo::put(lk, eff.encode()?));
@@ -414,8 +423,11 @@ impl PercolatorStorage {
                             Err(e) => Err(e),
                         };
                     }
-                    if caller > 0 && min_commit_ts <= caller && wr && let Some(u) = self.1.push_min_commit_ts(&lk, s, caller.saturating_add(1)) {
-                        sc.commit_ops(vec![Wo::put(lk.clone(), u.encode()?)], Dur::Sync).await?;
+                    if caller > 0 && min_commit_ts <= caller && wr {
+                        // Keep the old bound visible until the WAL batch is applied.
+                        let mut u = (*l).clone();
+                        u.min_commit_ts = caller.saturating_add(1);
+                        sc.commit_ops(vec![Wo::put(lk, u.encode()?)], Dur::Sync).await?;
                         min_commit_ts = u.min_commit_ts;
                     }
                     vec![]
@@ -427,29 +439,103 @@ impl PercolatorStorage {
             when!(rb_miss && wr => self.rollback_locked(t, b, s, &[B::copy_from_slice(pk)]).await?; return Ok(Tsr::RolledBack));
             Ok(Tsr::LockNotFound)
         }
-        pub async fn row_history(&self, t: Tid, b: Tbl, lo: u64, hi: u64, lim: usize) -> R<Vec<Rv>> {
-            let s = sub_pfx(t, b, MVCC_SUBTAG_ROW);
-            let (e, sc, mut rows, mut refs, mut size) = (prefix_end(&s).ok_or_else(|| cor("row prefix"))?, self.sc(t), vec![], vec![], 0);
-            let ovf = || E::Unsupported("distributed archive exceeds size limit".into());
-            self.visit_writes(&sc, &s, &e, (self.0.visible_lsn(), hi), |k, commit_ts, w, done| {
-                let value = match w.kind { Wk::Delete | Wk::Rollback => None, Wk::PutInline(v) => Some(v), Wk::PutDataRef => { refs.push((rows.len(), w.start_ts)); None } };
-                *done = commit_ts <= lo;
-                let mut logical = Vec::new();
-                dec_log(k, &mut logical)?;
-                size += logical.len() + value.as_ref().map_or(0, B::len) + 32;
-                bail_if!(size > lim, ovf());
-                rows.push(Rv { key: logical.into(), commit_ts, value });
-                Ok(true)
-            }).await?;
-            if !refs.is_empty() {
-                let rks: Vec<_> = refs.iter().map(|&(i, s)| dk_key(t, b, &rows[i].key, s)).collect();
-                for ((i, _), val) in refs.into_iter().zip(self.fetch_refs(&sc, &rks, self.0.visible_lsn()).await?) {
-                    let data = val.ok_or_else(|| cor("missing archived data value"))?;
-                    size += data.len(); bail_if!(size > lim, ovf());
-                    rows[i].value = Some(data);
-                }
+    }
+
+    /// Cursor is the first unreturned physical write key. A logical row can
+    /// have more versions than fit in one RPC, including its base at `lo`.
+    pub async fn row_history_page(
+        &self,
+        t: Tid,
+        b: Tbl,
+        lo: u64,
+        hi: u64,
+        cursor: Option<B>,
+    ) -> R<(Vec<Rv>, Option<B>)> {
+        const PAGE: usize = 4 << 20;
+        let prefix = sub_pfx(t, b, MVCC_SUBTAG_ROW);
+        let end = prefix_end(&prefix).ok_or_else(|| cor("row prefix"))?;
+        let start = cursor.as_deref().unwrap_or(&prefix);
+        if !start.starts_with(&prefix) {
+            return Err(E::SemanticError("invalid history cursor".into()));
+        }
+        if let Some(lock) = self
+            .1
+            .record_range_read_and_check_overlap(t, b, start, &end, hi)
+        {
+            return Err(locked_err(&lock));
+        }
+        let (sc, snap) = (self.sc(t), self.0.visible_lsn());
+        let (mut pending, mut next, mut size, mut refs) = (Vec::new(), None, 0, 0);
+        self.visit_writes(&sc, start, &end, (snap, hi), |k, commit_ts, w, done| {
+            if pending.len() >= 4096 || refs >= 64 || size >= PAGE {
+                next = Some(B::copy_from_slice(k));
+                return Ok(false);
             }
-            Ok(rows)
+            *done = commit_ts <= lo;
+            let mut logical = Vec::new();
+            dec_log(k, &mut logical)?;
+            let (value, data_ts) = match w.kind {
+                Wk::Delete | Wk::Rollback => (None, None),
+                Wk::PutInline(v) => (Some(v), None),
+                Wk::PutDataRef => {
+                    refs += 1;
+                    (None, Some(w.start_ts))
+                }
+            };
+            size += logical.len() + value.as_ref().map_or(0, B::len) + 32;
+            pending.push((
+                Rv {
+                    key: logical.into(),
+                    commit_ts,
+                    value,
+                },
+                data_ts,
+            ));
+            Ok(true)
+        })
+        .await?;
+        // References carry no length. Resolve them incrementally so a page
+        // never fetches thousands of external values into a single buffer.
+        let (mut rows, mut bytes) = (Vec::with_capacity(pending.len()), 0);
+        for (mut row, data_ts) in pending {
+            if bytes >= PAGE {
+                next = Some(wk_key(t, b, &row.key, row.commit_ts));
+                break;
+            }
+            if let Some(ts) = data_ts {
+                let data = sc
+                    .get(&dk_key(t, b, &row.key, ts), snap)
+                    .await?
+                    .ok_or_else(|| cor("missing archived data value"))?;
+                if !rows.is_empty() && bytes + data.len() > PAGE {
+                    next = Some(wk_key(t, b, &row.key, row.commit_ts));
+                    break;
+                }
+                row.value = Some(data);
+            }
+            bytes += row.key.len() + row.value.as_ref().map_or(0, B::len) + 32;
+            rows.push(row);
+        }
+        Ok((rows, next))
+    }
+
+    pub async fn row_history(&self, t: Tid, b: Tbl, lo: u64, hi: u64, lim: usize) -> R<Vec<Rv>> {
+        let (mut rows, mut cursor, mut size) = (Vec::new(), None, 0);
+        loop {
+            let (page, next) = self.row_history_page(t, b, lo, hi, cursor).await?;
+            for row in page {
+                size += row.key.len() + row.value.as_ref().map_or(0, B::len) + 32;
+                if size > lim {
+                    return Err(E::Unsupported(
+                        "distributed archive exceeds size limit".into(),
+                    ));
+                }
+                rows.push(row);
+            }
+            if next.is_none() {
+                return Ok(rows);
+            }
+            cursor = next;
         }
     }
 }

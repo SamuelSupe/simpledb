@@ -47,7 +47,11 @@ def_fns! {
         }
         Ok(out)
     }
-    fn write_local(root: &Path, rel: &str, data: &[u8], nx: bool) -> Result<(), Cpe> {
+    fn sync_local_dir(dir: &Path) -> R<()> {
+        std::fs::File::open(dir).and_then(|d| d.sync_all())
+            .map_err(|e| sto(format!("sync directory '{}': {e}", dir.display())))
+    }
+    fn write_local(root: &Path, rel: &str, data: &[u8], nx: bool, sync_dir: impl FnOnce(&Path) -> R<()>) -> Result<(), Cpe> {
         let err = |m: String| Cpe::Other(sto(m));
         let dst = resolve_local(root, rel).map_err(Cpe::Other)?;
         let par = dst.parent().ok_or_else(|| err(format!("invalid target path '{rel}'")))?;
@@ -66,11 +70,29 @@ def_fns! {
         } else {
             std::fs::rename(&tmp, &dst).inspect_err(|_| _ = std::fs::remove_file(&tmp))
         };
-        match commit {
-            Ok(()) => { when!(let Ok(d) = std::fs::File::open(par) => d.sync_all().ok()); Ok(()) }
+        let published = match commit {
+            Ok(()) => Ok(()),
             Err(e) if nx && e.kind() == std::io::ErrorKind::AlreadyExists => Err(Cpe::AlreadyExists),
-            Err(e) => Err(err(format!("local atomic {} '{rel}': {e}", pick!(nx => "link" ; "rename")))),
+            Err(e) => return Err(err(format!("local atomic {} '{rel}': {e}", pick!(nx => "link" ; "rename")))),
+        };
+        // An earlier link may have succeeded but failed to sync. A retry can
+        // accept identical bytes as durable only after this barrier succeeds.
+        sync_dir(par).map_err(Cpe::Other)?;
+        published
+    }
+    fn link_local_sst(root: &Path, source: Option<&Path>, rel: &str) -> R<bool> {
+        let dst = resolve_local(root, rel)?;
+        let par = dst.parent().ok_or_else(|| sto(format!("invalid SST path '{rel}'")))?;
+        if !dst.try_exists().map_err(|e| sto(format!("stat '{rel}': {e}")))? {
+            let Some(source) = source else { return Ok(false) };
+            std::fs::create_dir_all(par).map_err(|e| sto(format!("split dir: {e}")))?;
+            if let Err(e) = std::fs::hard_link(resolve_local(source, rel)?, &dst)
+                && e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Ok(false);
+            }
         }
+        sync_local_dir(par)?;
+        Ok(true)
     }
 }
 async fn wal_task<T: Send + 'static>(
@@ -79,6 +101,37 @@ async fn wal_task<T: Send + 'static>(
     blocking("append WAL worker", w)
         .await?
         .map_err(|e| sto(format!("local append WAL: {e}")))
+}
+
+#[cfg(test)]
+#[test]
+fn local_publication_requires_parent_sync_even_on_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "wal/entry";
+    let dst = root.path().join(path);
+    let fail = |dir: &Path| {
+        assert_eq!(dir, dst.parent().unwrap());
+        Err(sto("injected directory sync failure"))
+    };
+    // The first hard link is visible despite the sync failure. Repeating the
+    // same conditional put must not turn that failed write into a durable one.
+    for _ in 0..2 {
+        assert!(matches!(
+            write_local(root.path(), path, b"first", true, fail),
+            Err(Cpe::Other(E::Storage(_)))
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"first");
+    }
+    assert!(matches!(
+        write_local(root.path(), path, b"first", true, sync_local_dir),
+        Err(Cpe::AlreadyExists)
+    ));
+    assert!(matches!(
+        write_local(root.path(), path, b"second", false, fail),
+        Err(Cpe::Other(E::Storage(_)))
+    ));
+    assert_eq!(std::fs::read(&dst).unwrap(), b"second");
+    write_local(root.path(), path, b"second", false, sync_local_dir).unwrap();
 }
 def_struct! {
     #[derive(Clone)]
@@ -200,20 +253,18 @@ impl ObjectStoreClient {
     }
     pub async fn ensure_sst_from_source(&self, path: &str, src_cfg: Option<&Ocfg>) -> R<bool> {
         bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'")));
-        ret_if!(self.exists(path).await?, Ok(true));
-        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?;
-        if let (Ocfg::LocalFs { root: sr }, Some(dr)) = (src, self.2.clone()) {
-            let (sr, rel) = (PathBuf::from(sr), path.to_string());
-            let linked = blocking("hardlink", move || -> R<bool> {
-                let (sp, dp) = (resolve_local(&sr, &rel)?, resolve_local(&dr, &rel)?);
-                ret_if!(dp.exists(), Ok(true));
-                when!(let Some(p) = dp.parent() =>
-                    std::fs::create_dir_all(p).map_err(|e| sto(format!("split dir: {e}")))?);
-                Ok(std::fs::hard_link(&sp, &dp)
-                    .map_or_else(|e| e.kind() == std::io::ErrorKind::AlreadyExists, |()| true))
-            }).await??;
+        if let Some(dr) = self.2.clone() {
+            let rel = path.to_string();
+            let sr = match src_cfg {
+                Some(Ocfg::LocalFs { root }) => Some(PathBuf::from(root)),
+                _ => None,
+            };
+            let linked = blocking("hardlink", move || link_local_sst(&dr, sr.as_deref(), &rel)).await??;
             ret_if!(linked, Ok(true));
+        } else if self.exists(path).await? {
+            return Ok(true);
         }
+        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?;
         let data = Self::new(src)?.get(path).await?
             .ok_or_else(|| sto(format!("source SST '{path}' missing")))?;
         self.put(path, data).await?;
@@ -224,7 +275,7 @@ impl ObjectStoreClient {
         pick!(nx => &self.3.conditional_puts ; &self.3.puts).fetch_add(1, RLX);
         let res = if let Some(root) = self.2.clone() {
             let rel = path.to_string();
-            blocking("local atomic", move || write_local(&root, &rel, &data, nx)).await.map_err(Cpe::Other)?
+            blocking("local atomic", move || write_local(&root, &rel, &data, nx, sync_local_dir)).await.map_err(Cpe::Other)?
         } else if nx {
             match self.0.write_with(path, data).if_not_exists(true).await {
                 Ok(_) => Ok(()),

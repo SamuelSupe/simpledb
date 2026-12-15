@@ -24,6 +24,7 @@ simpledb-sql.workspace = true
 simpledb-storage.workspace = true
 simpledb-tso.workspace = true
 sqlparser.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

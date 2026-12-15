@@ -33,7 +33,7 @@ impl DistributedRuntime {
     afns! {
         pub(crate) async fn acquire(&self, snapshot: Option<u64>, exclusive: bool) -> DbResult<Access> {
             for _ in 0..3 {
-                let access = self.tso.bootstrap.enter(snapshot, exclusive).await?;
+                let access = self.tso.bootstrap.enter_inner(snapshot, exclusive, true).await?;
                 ret_if!(!access.pending, Ok(access));
                 access.release().await;
                 self.recover_ddl().await?;
@@ -46,9 +46,23 @@ impl DistributedRuntime {
         async fn transition(&self, g: &Access, job: &DdlJob, act: DdlAction) -> DbResult<()> {
             self.tso.bootstrap.number(Control::Ddl(g.key().into(), job.clone(), act)).await?; Ok(())
         }
+        pub(crate) async fn open_copy(&self, g: &Access, job: &DdlJob) -> DbResult<()> {
+            self.transition(g, job, DdlAction::OpenCopy).await?;
+            tracing::info!(ddl_id = job.id, "distributed DDL copying");
+            Ok(())
+        }
+        pub(crate) async fn close_copy(&self, g: &Access, job: &DdlJob) -> DbResult<()> {
+            self.transition(g, job, DdlAction::CloseCopy).await?;
+            // Stop admission first. Publish also checks for readers atomically.
+            while self.tso.bootstrap.number(Control::CopyDrained).await? == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        }
         pub(crate) async fn publish_ddl(&self, g: &Access, job: &DdlJob, tables: Vec<GlobalTableMeta>) -> DbResult<u64> {
             let ts = self.tso.allocate().await?.as_u64();
             self.transition(g, job, DdlAction::Publish(tables, ts)).await?;
+            tracing::info!(ddl_id = job.id, version = job.version + 1, "distributed DDL committed");
             self.reconcile_ddl(g, job, true).await?;
             Ok(job.version + 1)
         }
@@ -64,7 +78,7 @@ impl DistributedRuntime {
                 Ok(())
             }).map_err(|_| DbError::LockWaitTimeout)?
         }
-        async fn reconcile_ddl(&self, g: &Access, job: &DdlJob, published: bool) -> DbResult<()> {
+        pub(crate) async fn reconcile_ddl(&self, g: &Access, job: &DdlJob, published: bool) -> DbResult<()> {
             let ver = self.catalog.refresh().await?;
             bail_if!(job.published(ver)? != published, conflict_err("DDL version changed"));
             let mut entries = Vec::with_capacity(job.entries.len());
@@ -89,7 +103,7 @@ impl DistributedRuntime {
                 when!(old.is_none() => creates.push((m.db_name.clone(), m.schema.name.clone())));
                 entries.push(mk_entry(m, old.map_or(0, |v| v.physical_id()), drop_t));
             }
-            bail_if!(entries.is_empty() || entries.len() > 100 || cells.is_empty(), unsup_err("expected 1..100 DDL targets and a non-empty placement"));
+            bail_if!(entries.is_empty() || cells.is_empty(), unsup_err("expected DDL targets and a non-empty placement"));
             for cid in &cells { bail_if!(!self.is_cell_healthy(cid), busy_err(format!("cell '{cid}' is unhealthy"))); }
             let probe = if !creates.is_empty() { DistRpcReq::RestoreCheck(entries[0].tenant.clone(), creates) } else { DistRpcReq::InspectTables(vec![]) };
             futures::future::try_join_all(cells.iter().map(|c| self.rpc_cell_timeout(c, &probe, Duration::from_secs(3)))).await?;

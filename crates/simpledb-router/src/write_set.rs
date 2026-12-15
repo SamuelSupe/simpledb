@@ -32,7 +32,11 @@ impl Drop for Statement<'_> {
 impl WriteSet {
     fns! {
         pub fn new() -> Self { Self::default() }
+        pub(crate) fn writes_table(&self, table_id: u32) -> bool {
+            self.entries.range((table_id, Bytes::new())..).next().is_some_and(|((id, _), _)| *id == table_id)
+        }
         pub fn checkpoint(&mut self) -> usize { self.depth += 1; self.undo.len() }
+        pub(crate) fn first_cell(&self) -> Option<String> { self.entries.values().next().map(|i| i.target.2.clone()) }
         pub fn decision(&mut self, cell: &str, m: PercolatorMutation) -> DbResult<()> { self.put(0, (String::new(), String::new(), cell.into()), 0, m, 0) }
         pub(crate) fn statement(&mut self, conflict_ts: u64) -> Statement<'_> { debug_assert_eq!(self.depth, 0); self.stmt_ts = conflict_ts; let mark = self.checkpoint(); Statement { writes: self, mark, committed: false } }
         pub fn finish(&mut self, mark: usize, success: bool) {

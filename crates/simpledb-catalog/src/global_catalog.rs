@@ -315,8 +315,8 @@ impl EtcdGlobalCatalog {
 impl_gc_store! { EtcdGlobalCatalog; self;
     schema_version() -> u64 => Ok(self.get_raw(&self.k("schema_version"), false).await?.first().map_or(0, |b| parse_u64(b)));
     alloc_global_table_id() -> TableId => self.cas(&self.k("next_table_id"), |c| { let n = c.map_or(0, parse_u64).max(1 << 31).checked_add(1).filter(|&v| v <= u32::MAX as u64).ok_or_else(|| DbError::DataOutOfRange("distributed table ID overflow".into()))?; Ok((Some(n.to_string().into_bytes()), n as TableId)) }).await;
-    get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => self.get_raw(&self.tk(t, d, tbl), false).await?.first().map(|b| dec_json(b)).transpose();
-    list_all_tables() -> Vec<GlobalTableMeta> => self.get_raw(&format!("{}/tables/", self.base), true).await?.iter().map(|b| dec_json(b)).collect();
+    get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => Ok(self.published_tables(self.tk(t, d, tbl), false).await?.pop());
+    list_all_tables() -> Vec<GlobalTableMeta> => self.published_tables(self.k("tables/"), true).await;
     upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name); let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into()); Ok(self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap()) };
     delete_table(t: &str, d: &str, tbl: &str) -> bool => { let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}")); Ok(self.mutate_table_cas(&tk, true, err, |_| Ok((TxnOp::delete(tk.as_str(), None), ()))).await?.is_some()) };
     get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.get_raw(&self.k("gc/safepoint"), false).await?.first().and_then(|b| dec_json(b).ok()).unwrap_or_default());
