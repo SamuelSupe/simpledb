@@ -1,6 +1,7 @@
 //! Distributed commit coordinator, interactive sessions, and lock recovery.
 use crate::control::RouterClock;
 use crate::pool::{CellPool, NodeTarget, RouterDirectory};
+use crate::write_turn::{HotRows, Turn};
 use crate::{busy_err, conflict_err, cor_err, elapsed_ms, int_err, spawn_poller, unsup_err};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -123,7 +124,7 @@ structs! {
         pub rpc_client: reqwest::Client, pub internal_token: Option<String>,
         pub sessions: DashMap<String, Arc<AsyncMutex<DistTxSession>>>,
         pub(crate) shared_access: AsyncMutex<Option<(Instant, std::sync::Weak<crate::control::Access>)>>,
-        pub(crate) replay_owners: DashMap<u16, String>,
+        pub(crate) replay_owners: DashMap<u16, String>, pub(crate) hot_rows: HotRows,
         pub(crate) local_commit_replays: DashMap<(String, String, String), (String, String, String, Instant)>,
         pub active_tx_ts: DashMap<u64, u64>, detached_2pc: Arc<(AtomicUsize, Notify)>, async_commit_sem: Arc<Semaphore>, gc_sp: AtomicU64,
         stop_tx: watch::Sender<bool>, bg_handles: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>, pub tx_1pc_total: AtomicU64,
@@ -138,7 +139,7 @@ impl DistributedRuntime {
             let (stop_tx, stop_rx) = watch::channel(false);
             let rt = Arc::new(Self {
                 cfg, directory, catalog, tso, rpc_client, internal_token,
-                sessions: DashMap::new(), shared_access: Default::default(), replay_owners: DashMap::new(), local_commit_replays: DashMap::new(), active_tx_ts: DashMap::new(),
+                sessions: DashMap::new(), shared_access: Default::default(), replay_owners: DashMap::new(), hot_rows: HotRows::default(), local_commit_replays: DashMap::new(), active_tx_ts: DashMap::new(),
                 detached_2pc: Arc::new((AtomicUsize::new(0), Notify::new())), async_commit_sem: Arc::new(Semaphore::new(4_096)), gc_sp: Default::default(), stop_tx,
                 bg_handles: parking_lot::Mutex::new(Vec::new()),
                 tx_1pc_total: Default::default(), tx_2pc_async_total: Default::default(), tx_2pc_classic_total: Default::default(),
@@ -302,7 +303,7 @@ impl DistributedRuntime {
             let ((slug, db, tbl, cid), (pk_hex, lpp, lts, ttl_rem_ms), (sts, attempt, req_dec)) = (loc, lk, ctx);
             if let Some(meta) = self.catalog.get_cached(slug, db, tbl) { let _ = self.resolve_encountered_lock_ttl(&meta, pk_hex, lpp, lts, sts, ttl_rem_ms, Some(cid)).await; return true; }
             if (!req_dec || (db.is_empty() && tbl.is_empty())) && let Ok(pk) = hex::decode(pk_hex) {
-                let _ = self.rpc_cell(cid, &DistRpcReq::CheckTxnStatus(TableTarget::new(slug, "", ""), pk.into(), lts, sts, ttl_rem_ms == 0)).await;
+                let _ = self.rpc_cell(cid, &DistRpcReq::CheckTxnStatus(TableTarget::new(slug, "", ""), pk.into(), lts, 0, ttl_rem_ms == 0)).await;
                 sleep_ms(2 << attempt.min(5)).await;
                 return true;
             }
@@ -315,11 +316,11 @@ impl DistributedRuntime {
             self.tso.try_advance_at_least(cts).await?;
             Ok((aff, cts))
         }
-        async fn stage_and_commit(self: &Arc<Self>, loc: (&str, &str, u64), plans: Vec<DistributedPlan>, key: Option<&crate::replay::ReplayKey>) -> DbResult<(Vec<QueryResponse>, Lsn)> {
+        async fn stage_and_commit(self: &Arc<Self>, loc: (&str, &str, u64), plans: Vec<DistributedPlan>, key: Option<&crate::replay::ReplayKey>, turn: Option<Turn>) -> DbResult<(Vec<QueryResponse>, Lsn)> {
             let ((slug, db, sts), mut staged, mut results) = (loc, StagedMap::new(), Vec::with_capacity(plans.len()));
             for p in plans { results.push(QueryResponse::from_output(self.stage_plan_into_map(slug, db, sts, p, &mut staged).await?, NodeRole::Primary, 0.0)); }
             if let Some(k) = key { k.stage(&mut staged, &results.iter().map(|r| r.rows_affected).collect::<Vec<_>>())?; }
-            let lsn = self.commit_staged_mutations(slug, sts, staged).await?;
+            let lsn = self.commit_staged_with_turn(slug, sts, staged, turn).await?;
             for r in &mut results { r.lsn = lsn; }
             Ok((results, lsn))
         }
@@ -346,7 +347,7 @@ impl DistributedRuntime {
             }
             Err(DbError::LockWaitTimeout)
         }
-        async fn finish_2pc(self: &Arc<Self>, slug: &str, (sts, max_min, use_async): (u64, u64, bool), pid: (&str, &str, &str), ok_parts: Vec<CommitPart>) -> DbResult<Lsn> {
+        async fn finish_2pc(self: &Arc<Self>, slug: &str, (sts, max_min, use_async): (u64, u64, bool), pid: (&str, &str, &str), ok_parts: Vec<CommitPart>, turn: Option<Turn>) -> DbResult<Lsn> {
             if use_async {
                 let mut last_err = None;
                 for d in [0u64, 20, 40, 80, 160, 320] {
@@ -356,7 +357,7 @@ impl DistributedRuntime {
                             let (primary, secs) = split_primary(ok_parts, pid);
                             let primary = primary.ok_or_else(|| cor_err("missing async primary"))?;
                             self.tx_2pc_async_total.fetch_add(1, Ordering::Relaxed);
-                            self.spawn_commit_async(slug.into(), sts, max_min, Some(primary), secs).await;
+                            self.spawn_commit_async(slug.into(), sts, max_min, Some(primary), secs, turn).await;
                             return Ok(max_min);
                         }
                         Err(e) => last_err = Some(e),
@@ -384,7 +385,7 @@ impl DistributedRuntime {
                 return Err(e);
             }
             self.tx_2pc_classic_total.fetch_add(1, Ordering::Relaxed);
-            if !secs.is_empty() { self.spawn_commit_async(slug.into(), sts, cts, None, secs).await; }
+            if !secs.is_empty() { self.spawn_commit_async(slug.into(), sts, cts, None, secs, turn).await; }
             Ok(cts)
         }
         async fn handle_retryable(&self, meta: &GlobalTableMeta, err: &DbError, caller: u64, attempt: usize, enc_cid: Option<&str>) -> DbResult<bool> {
@@ -415,7 +416,7 @@ impl DistributedRuntime {
             self.rollback_parts(slug, sts, parts).await;
             Ok(())
         }
-        async fn spawn_commit_async(self: &Arc<Self>, slug: String, sts: u64, cts: u64, primary: Option<CommitPart>, parts: Vec<CommitPart>) {
+        async fn spawn_commit_async(self: &Arc<Self>, slug: String, sts: u64, cts: u64, primary: Option<CommitPart>, parts: Vec<CommitPart>, turn: Option<Turn>) {
             let mut sd = self.stop_tx.subscribe();
             let permit = tokio::select! {
                 biased;
@@ -429,7 +430,8 @@ impl DistributedRuntime {
             };
             let rt_bg = self.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                // Retain admission through the background phase, without delaying the acknowledgement.
+                let (_permit, _turn) = (permit, turn);
                 let commit = |(db, tbl, cid, ks): CommitPart| {
                     let (req, rt, mut sd) = (DistRpcReq::Commit2pc(TableTarget::new(&slug, db, tbl), sts, cts, ks, true), rt_bg.clone(), rt_bg.stop_tx.subscribe());
                     async move {
@@ -698,7 +700,10 @@ impl DistributedRuntime {
             if let Some(raw) = pk.strip_prefix(PRIMARY_V1) {
                 let (tgt, cell, key): (TableTarget, String, Bytes) = bincode_decode_rpc(raw).map_err(cor_err)?;
                 bail_if!(!tgt.tenant.eq_ignore_ascii_case(&meta.tenant_slug), cor_err("primary tenant mismatch"));
-                let chk = DistRpcReq::CheckTxnStatus(tgt, key, lock_ts, caller_ts, rb_miss);
+                // This is a secondary. Pushing a remote primary's timestamp
+                // cannot let this read bypass the secondary, and may abort
+                // the winner between timestamp selection and primary commit.
+                let chk = DistRpcReq::CheckTxnStatus(tgt, key, lock_ts, 0, rb_miss);
                 let cts = match self.rpc_tmo(&cell, &chk, tmo).await? {
                     DistRpcResp::TxnStatus(TxnStatusResult::Committed { commit_ts }) => commit_ts,
                     DistRpcResp::TxnStatus(TxnStatusResult::RolledBack) => 0,
@@ -785,17 +790,39 @@ impl DistributedRuntime {
                 if let Some(ctx) = auth_ctx { for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; } }
                 for plan in &plans { self.check_copy_plan(guard, plan)?; }
             }
+            use crate::replay::ReplayRead;
+            let preferred = plans.iter().find_map(crate::replay::preferred_cell);
+            let replay = |ts, aff| Some(build_batch_resp(plans.len(), vec![((0..plans.len()).collect(), aff)], ts, started));
+            let (turn, phase) = if let Some(k) = key && let Some(anchor) = crate::write_turn::anchor(&plans) {
+                // Return durable hits without queuing. A miss or live lock is
+                // provisional until checked again at a fresh snapshot.
+                {
+                    let ts = self.alloc_u64().await?;
+                    let _pin = self.pin_active_ts(ts);
+                    if let Some((ts, aff)) = k.lookup_phase(self, slug, ts, preferred, ReplayRead::BeforeTurn).await? {
+                        return Ok(replay(ts, aff));
+                    }
+                }
+                (self.write_turn(anchor).await, ReplayRead::AfterTurn)
+            } else { (None, ReplayRead::Normal) };
             let sts = self.alloc_u64().await?;
             let _pin = self.pin_active_ts(sts);
-            if let Some(k) = key && let Some((ts, aff)) = k.lookup(self, slug, sts, plans.iter().find_map(crate::replay::preferred_cell)).await? {
-                return Ok(Some(build_batch_resp(plans.len(), vec![((0..plans.len()).collect(), aff)], ts, started)));
+            if let Some(k) = key && let Some((ts, aff)) = k.lookup_phase(self, slug, sts, preferred, phase).await? {
+                return Ok(replay(ts, aff));
             }
-            let (results, commit_lsn) = self.stage_and_commit((slug, db, sts), plans, key).await?;
+            let (results, commit_lsn) = self.stage_and_commit((slug, db, sts), plans, key, turn).await?;
             Ok(Some(batch_resp(results, commit_lsn, started)))
         }
         async fn exec_fused_batch(self: &Arc<Self>, ctx: (&str, &str, &[BatchStatement], Instant), mut meta: Arc<GlobalTableMeta>, mut plans: Vec<DistributedPlan>) -> DbResult<Option<BatchTxResponse>> {
             let (slug, db, stmts, started) = ctx;
+            let mut schedule = true;
             for attempt in 0..=MAX_2PC_RETRIES {
+                let turn = if schedule && let Some(anchor) = self.hot_anchor(&plans) {
+                    let turn = self.write_turn(anchor).await;
+                    // A stalled scheduler must not consume each retry's budget.
+                    schedule = turn.is_some();
+                    turn
+                } else { None };
                 let sts = self.alloc_u64().await?;
                 let _pin = self.pin_active_ts(sts);
                 let mut groups: BTreeMap<String, FusedGroup> = BTreeMap::new();
@@ -852,7 +879,7 @@ impl DistributedRuntime {
                     }
                     let eff_async = use_async && all_locked;
                     if !alive.load(Ordering::Acquire) && !eff_async { rt.rollback_parts(&tslug, sts, ok_parts).await; return FusedOutcome::FatalErr(DbError::TransactionAborted("client disconnected before commit".into())); }
-                    match rt.finish_2pc(&tslug, (sts, max_min, eff_async), (p_db.as_str(), p_tbl.as_str(), p_cid.as_str()), ok_parts).await {
+                    match rt.finish_2pc(&tslug, (sts, max_min, eff_async), (p_db.as_str(), p_tbl.as_str(), p_cid.as_str()), ok_parts, turn).await {
                         Ok(cts) => FusedOutcome::Committed(cts, affs), Err(e) => FusedOutcome::FatalErr(e),
                     }
                 }).await.map_err(|e| int_err(format!("2pc task failed: {e}")))?;
@@ -860,8 +887,10 @@ impl DistributedRuntime {
                 match outcome {
                     FusedOutcome::Committed(cts, affs) => return Ok(Some(build_batch_resp(plans.len(), gvec.into_iter().zip(affs).map(|((_, (idxs, _, _)), a)| (idxs, a)).collect(), cts, started))),
                     FusedOutcome::Empty(affs) => return Ok(Some(build_batch_resp(plans.len(), gvec.into_iter().zip(affs).map(|((_, (idxs, _, _)), a)| (idxs, a)).collect(), sts, started))),
-                    FusedOutcome::Restage => { let next = self.alloc_u64().await?; let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, None).await?; return Ok(Some(batch_resp(results, commit_lsn, started))); }
-                    FusedOutcome::RetryableErr(ecid, err) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &err, sts, attempt, Some(&ecid)).await? => { ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans), Ok(None)); continue; }
+                    FusedOutcome::Restage => { let next = self.alloc_u64().await?; let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, None, None).await?; return Ok(Some(batch_resp(results, commit_lsn, started))); }
+                    FusedOutcome::RetryableErr(ecid, err) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &err, sts, attempt, Some(&ecid)).await? => {
+                        if matches!(err, DbError::KeyLocked { .. } | DbError::WriteConflict(_)) { self.track_contention(&plans); }
+                        ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans), Ok(None)); continue; }
                     FusedOutcome::RetryableErr(_, err) | FusedOutcome::FatalErr(err) => return Err(err),
                 }
             }
@@ -922,6 +951,9 @@ impl DistributedRuntime {
             Ok(ExecutionOutput::affected(aff, None, sts))
         }
         pub async fn commit_staged_mutations(self: &Arc<Self>, slug: &str, sts: u64, staged: StagedMap) -> DbResult<Lsn> {
+            self.commit_staged_with_turn(slug, sts, staged, None).await
+        }
+        async fn commit_staged_with_turn(self: &Arc<Self>, slug: &str, sts: u64, staged: StagedMap, turn: Option<Turn>) -> DbResult<Lsn> {
             let by_ct = staged.batches();
             ret_if!(by_ct.is_empty(), Ok(sts));
             let target = |db: &str, tbl: &str| -> DbResult<TableTarget> {
@@ -1016,7 +1048,7 @@ impl DistributedRuntime {
                         return Err(DbError::TransactionAborted("client disconnected before commit".into()));
                     }
                     let pid = (p_db_s.as_str(), p_tbl_s.as_str(), p_cid_s.as_str());
-                    return rt.finish_2pc(&slug_s, (sts, max_min, use_async), pid, all_ok_parts).await;
+                    return rt.finish_2pc(&slug_s, (sts, max_min, use_async), pid, all_ok_parts, turn).await;
                 }
                 rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
                 Err(DbError::LockWaitTimeout)

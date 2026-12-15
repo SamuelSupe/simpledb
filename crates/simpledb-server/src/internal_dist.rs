@@ -75,6 +75,7 @@ pub mod wire {
             LocalBatchAt(u64, u64, Vec<(TableTarget, u32, Vec<(PercolatorMutation, u64)>)>),
             HistoryPage(TableTarget, u64, u64, Option<Bytes>),
             CopyGenerationPage { job: u64, source: TableTarget, dest: TableSchema, cell: String, snapshot: u64, after: Option<Bytes>, start_ts: u64 },
+            AcquireWriteTurn(u64, u128), ReleaseWriteTurn(u64, u128),
         }
         pub enum DistRpcResp {
             Ok(Lsn, Lsn), Authenticated(TenantContext), Created(TenantId, u32, TableSchema),
@@ -90,6 +91,7 @@ pub mod wire {
             HistoryPage(Vec<simpledb_storage::RowVersion>, Option<Bytes>),
             ReplayBinding(String, bool),
             CopiedPage { high: u64, moved: Vec<Row>, next: Option<Bytes>, weights: Vec<(u32, u64)> },
+            WriteTurn { granted: bool, waited: bool },
         }
     }
 }
@@ -437,7 +439,6 @@ afns! {
     async fn dispatch_rpc(st: &AppState, req: DistRpcReq) -> DbResult<DistRpcResp> {
         let rt = st.current_runtime();
         let store = rt.sql.storage();
-        let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
         let perc = || PercolatorStorage::new(store.clone());
         // RTR-P0-2: Guard all primary RPCs (incl. CheckTxnStatus/CheckSecondaries/Primary SafeTs).
         let needs_p = !matches!(req, DistRpcReq::AuthenticateTenant(..) | DistRpcReq::PartialRead(..))
@@ -446,6 +447,9 @@ afns! {
             bail_if!(rt.role != NodeRole::Primary, DbError::ReadOnly);
             bail_if!(st.is_primary_fenced(&rt), busy_err("primary fenced — retry"));
         }
+        // Wait without pinning a storage snapshot or holding the schema gate.
+        let _snap_pin = (!matches!(req, DistRpcReq::AcquireWriteTurn(..) | DistRpcReq::ReleaseWriteTurn(..)))
+            .then(|| rt.sql.txn_manager().pin_read_snapshot());
         let _sr = match &req {
             DistRpcReq::Stage(..) | DistRpcReq::ExecPrewrite(..) | DistRpcReq::PartialRead(..)
             | DistRpcReq::LoadGeneration(..) | DistRpcReq::CopyGenerationPage { .. }
@@ -456,6 +460,14 @@ afns! {
         };
         let _sw = match &req { DistRpcReq::ApplyDdl(..) | DistRpcReq::DraftTable(..) => Some(rt.control.schema_gate.write().await), _ => None };
         match req {
+            DistRpcReq::AcquireWriteTurn(key, id) => {
+                let turn = rt.control.write_turns.acquire(key, id).await;
+                Ok(DistRpcResp::WriteTurn { granted: turn.is_some(), waited: turn.unwrap_or(true) })
+            }
+            DistRpcReq::ReleaseWriteTurn(key, id) => {
+                rt.control.write_turns.release(key, id);
+                Ok(DistRpcResp::Ok(0, 0))
+            }
             DistRpcReq::Control(cmd) => rt.control.execute(&rt, cmd).await,
             DistRpcReq::AuthenticateTenant(slug, bearer) => {
                 let mut h = HeaderMap::new();

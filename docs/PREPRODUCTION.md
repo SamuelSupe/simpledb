@@ -15,8 +15,8 @@ drill=crates/simpledb-bin/tests/preproduction.py
 # 默认 10 项。加上 --include-timeouts，额外两项会分别等待真实的 30 秒预写超时。
 python3 crates/simpledb-bin/tests/async_commit_drill.py --bin "$bin" --include-timeouts
 # 两个独立热点场景。每轮都会重建集群、注入进程故障并冷启动对账。
-python3 crates/simpledb-bin/tests/hot_async_drill.py --bin "$bin" --workers 64 --groups 12 --seconds 1800 --fault-every 55
-python3 crates/simpledb-bin/tests/hot_replay_drill.py --bin "$bin" --etcd "$etcd" --workers 64 --groups 8 --seconds 300
+python3 crates/simpledb-bin/tests/hot_async_drill.py --bin "$bin" --workers 64 --groups 12 --seconds 1200 --fault-every 50
+python3 crates/simpledb-bin/tests/hot_replay_drill.py --bin "$bin" --etcd "$etcd" --workers 64 --groups 8 --seconds 600
 python3 "$drill" drill --bin "$bin" --etcd "$etcd"
 python3 "$drill" ddl --bin "$bin" --etcd "$etcd"
 python3 "$drill" ddl-etcd --bin "$bin" --etcd "$etcd"
@@ -46,6 +46,11 @@ python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 24
 [无幂等键的演练](../crates/simpledb-bin/tests/hot_async_drill.py)为每个写线程分配独立的回执行，每行用 40 位记录 40 次转账尝试。每笔业务写只发一次。成功响应须有对应位，冲突返回 409 的请求不得落账。超时、暂不可用或连接中断时结果未知，按实际回执判断是否提交。每位还对应可重建的金额，回执计数必须等于置位数。账户余额和笔数必须与这些回执完全一致。报告中的 `unknown_committed` 是未知结果中实际提交的笔数。Router 重启前最后一次采样可能漏记仍在完成的事务，`async_lower_bound` 仅供确认该路径确实被执行。每个进程的多项指标从同一份响应取值，采样暂时失败时最多额外尝试 3 次并记录 `metric_retry`。持续失败或缺少必要指标会中止演练。
 
 [幂等键演练](../crates/simpledb-bin/tests/hot_replay_drill.py)仅用原键和原始请求重试。成功逻辑事务数、重放次数、写重试和读重试分开报告。两组演练都会检查故障期间读到的成功快照。故障和争用期间可能出现可重试的 408、409 或 503，需同时检查重试次数和恢复后的积压。
+
+两组演练都输出 `write_window`，用于同配置、同故障计划的前后对照。窗口包含故障停顿和最后在途写入的耗时，不含冷启动和对账。分位数按最近秩计算，单位为毫秒。`http_attempt` 包括失败的写请求。
+
+- 带键组的 `logical` 从同时发往两台 Router 开始，到两份结果都收到为止，包含退避和重试。每键的两次初始请求均不算重试。`keys_per_sec` 表示每秒完成的唯一键数，`retries / keys` 表示每键额外写请求数。`retry_reasons` 区分版本冲突、选定提交时间低于最小值、锁冲突和在途决议等。首次丢应答演练及冷启动后的逐键查验仅纳入全程统计，最终以 `verified` 为准。
+- 无键组的 `ack` 只统计成功应答，`committed_per_sec` 根据实际回执计算。对照 `hot_committed` 和 `committed_by_group` 检查热点账户是否持续前进。`router_tx_retries_lower_bound` 是两台 Router 各自采样的内部重试下界，重启时可能漏记最后几笔。它与带键组的客户端写重试口径不同。检查 `drained` 和 `reconciled` 的未决锁和 WAL 积压，并核对计划故障是否全部执行。
 
 ### 独立账户压力测试
 

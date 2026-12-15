@@ -4,6 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import math
 from pathlib import Path
 import tempfile
 import threading
@@ -14,6 +15,37 @@ from preproduction import Cluster, HttpError, call, eventually, log, query
 
 PATH = "/v1/tx/batch"
 READ = "SELECT id,v,n FROM hot ORDER BY id"
+
+
+def latency_ms(samples):
+    ordered = sorted(samples)
+    return dict(count=len(ordered), max_ms=round(ordered[-1] / 1e6, 3),
+                **{f"p{q}_ms": round(ordered[math.ceil(len(ordered)*q/100)-1] / 1e6, 3)
+                   for q in (50, 95, 99)})
+
+
+def retry_reason(err, category):
+    if category not in ("http_409", "http_503"):
+        return category
+    message = err.error.get("message", "")
+    if category == "http_409":
+        if err.error.get("code") == 1020:
+            if ": cts " in message and " < min " in message:
+                return "409_commit_below_min"
+            if ": conflict " in message or ": 1PC conflict " in message:
+                return "409_newer_version"
+            return "409_write_conflict"
+        if message.startswith("distributed transaction aborted:"):
+            return "409_rolled_back" if ": rb " in message else "409_aborted"
+        if message.startswith("stale partition epoch"):
+            return "409_stale_epoch"
+    elif "WAL commit queue" in message:
+        return "503_wal_queue"
+    elif "rpc " in message:
+        return "503_rpc"
+    elif "etcd" in message or "TSO" in message:
+        return "503_coordinator"
+    return category + "_other"
 
 
 def transfer(i, groups):
@@ -47,6 +79,8 @@ def run(c):
     receipts = {}
     snapshots = []
     stats = Counter()
+    reasons = Counter()
+    logical_ns, http_ns = [], []
     lock = threading.Lock()
 
     def read(router):
@@ -63,16 +97,21 @@ def run(c):
                 raise
         return eventually(attempt)
 
-    def submit(router, key, body):
+    def submit(router, key, body, measure=False):
         deadline = time.monotonic() + 45
         tries = 0
         while True:
+            sent = time.perf_counter_ns()
             try:
                 res, h = call(router, PATH, body, key=key, timeout=15)
+                if measure:
+                    http_ns.append(time.perf_counter_ns() - sent)
                 lsn = res["commit_lsn"]
                 assert [(r["lsn"], r["rows_affected"]) for r in res["results"]] == [(lsn, 1)] * 2, res
                 return lsn, h.get("x-idempotency-replayed") == "true"
             except (HttpError, OSError, http.client.HTTPException) as e:
+                if measure:
+                    http_ns.append(time.perf_counter_ns() - sent)
                 if isinstance(e, HttpError):
                     if (e.status not in (408, 409, 503) or e.error.get("retryable") is not True
                             or "Idempotency-Key reused" in str(e)):
@@ -88,6 +127,8 @@ def run(c):
                     raise
                 with lock:
                     stats[category] += 1
+                    if measure:
+                        reasons[retry_reason(e, category)] += 1
                 time.sleep(min(.2, .003 * 2 ** min(tries, 7)))
                 tries += 1
 
@@ -106,7 +147,7 @@ def run(c):
         totals = Counter()
         for router in c.routers:
             for line in call(router, "/v1/metrics").splitlines():
-                if line.startswith("simpledb_dist_tx_2pc_"):
+                if line.startswith(("simpledb_dist_tx_", "simpledb_dist_locks_resolved_total ")):
                     name, value = line.split()
                     totals[name] += int(value)
         return totals
@@ -136,13 +177,16 @@ def run(c):
             i = w + 1
             while not stop.is_set():
                 key, body, *_ = transfer(i, groups)
-                x = peer.submit(submit, a, key, body)
-                right, replay_b = submit(b, key, body)
+                sent = time.perf_counter_ns()
+                x = peer.submit(submit, a, key, body, True)
+                right, replay_b = submit(b, key, body, True)
                 left, replay_a = x.result()
+                logical_ns.append(time.perf_counter_ns() - sent)
                 assert left == right and (replay_a or replay_b), (key, left, right, replay_a, replay_b)
                 record(i, left)
                 i += pairs
 
+    before_load = counters()
     start = time.monotonic()
     last = 0
     with ThreadPoolExecutor(max_workers=pairs) as pool:
@@ -177,7 +221,18 @@ def run(c):
             stop.set()
         for job in futures:
             job.result()
+    elapsed = time.monotonic() - start
+    after_load = counters()
     assert fault is None and len(receipts) > pairs
+    # Measure only live pairs (including retries and draining in-flight pairs).
+    # The lost-response probe and cold replays remain in the original totals.
+    assert len(logical_ns) == len(receipts)-1
+    assert len(http_ns) == 2*len(logical_ns) + sum(reasons.values())
+    log(stage="write_window", seconds=round(elapsed, 3), keys=len(logical_ns),
+        keys_per_sec=round(len(logical_ns)/elapsed, 3), logical=latency_ms(logical_ns),
+        http_attempt=latency_ms(http_ns), retries=sum(reasons.values()), retry_reasons=reasons,
+        read_retries=stats["read_retries"],
+        router_delta={n.removeprefix("simpledb_dist_"): after_load[n]-before_load[n] for n in after_load})
 
     # Match every observed snapshot against the exact set of committed keys at
     # that timestamp. Conservation alone would miss a stale but balanced read.

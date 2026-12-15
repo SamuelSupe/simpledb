@@ -48,13 +48,17 @@ async fn router(p: &RunningNode, coord: Option<CoordinatorConfig>) -> RunningRou
     .await
     .unwrap()
 }
-async fn restart(c: &mut ThreeCellCluster) {
+async fn peer_router(c: &ThreeCellCluster) -> RunningRouter {
     let next = router(&c.primaries[0], None).await;
     for i in 2..=3 {
         next.state
             .directory
             .upsert_cell(format!("cell-{i}"), c.primaries[i - 1].url(), vec![]);
     }
+    next
+}
+async fn restart(c: &mut ThreeCellCluster) {
+    let next = peer_router(c).await;
     std::mem::replace(&mut c.router, next).shutdown().await;
 }
 
@@ -344,6 +348,16 @@ async fn cross_table_commit_survives_missing_second_phase() {
         min_ts = min_ts.max(ts);
     }
     let cts = dist.tso.allocate().await.unwrap().as_u64().max(min_ts);
+    // A newer reader of the secondary must wait for the primary decision.
+    // Probing it must not invalidate the coordinator's chosen commit time.
+    let m = dist
+        .catalog
+        .get_cached("default", "default", "acct_b")
+        .unwrap();
+    let locator = simpledb_router::dist_txn::primary_reference(&ta, &ca, &ka).unwrap();
+    dist.resolve_encountered_lock(&m, &hex::encode(locator), p1, sts, cts + 1, Some(&cb))
+        .await
+        .unwrap();
     dist.rpc_cell(&ca, &DistRpcReq::Commit2pc(ta, sts, cts, vec![ka], true))
         .await
         .unwrap();
@@ -585,17 +599,98 @@ async fn retries_survive_router_restart() {
     c.shutdown().await;
 }
 #[tokio::test]
+async fn hot_batches_replay_the_original_commit_across_routers() {
+    async fn receipt(r: Response) -> (u64, bool) {
+        let status = r.status();
+        let replayed = r
+            .headers()
+            .get("x-idempotency-replayed")
+            .is_some_and(|v| v == "true");
+        let ts = r
+            .headers()
+            .get("x-db-global-ts")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let commit = body["commit_lsn"].as_u64().unwrap();
+        assert!(commit > 0);
+        assert_eq!(ts, Some(commit));
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for row in results {
+            assert_eq!(row["lsn"], commit);
+            assert_eq!(row["rows_affected"], 1);
+        }
+        (commit, replayed)
+    }
+
+    let c = ThreeCellCluster::start(true, false).await;
+    c.query(
+        "CREATE TABLE hot_bank(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3",
+    )
+    .await;
+    c.query("INSERT INTO hot_bank VALUES(1,100),(2,0),(3,0)")
+        .await;
+    let other = peer_router(&c).await;
+    let sql = "SELECT id,v FROM hot_bank ORDER BY id";
+    assert_eq!(
+        run(&other, sql).await["rows"],
+        json!([[1, 100], [2, 0], [3, 0]])
+    );
+    let send = |url: String, key: &str, body: &Value| {
+        c.client
+            .post(format!("{url}/v1/tx/batch"))
+            .header("Idempotency-Key", key)
+            .json(body)
+            .send()
+    };
+    // Both transfers debit the same row. The second one visits its credit
+    // Cell first. Send both copies of each key without client retries.
+    let debit_first = json!({"statements":[
+        {"sql":"UPDATE hot_bank SET v=v-7 WHERE id=1"},
+        {"sql":"UPDATE hot_bank SET v=v+7 WHERE id=2"}
+    ]});
+    let credit_first = json!({"statements":[
+        {"sql":"UPDATE hot_bank SET v=v+13 WHERE id=3"},
+        {"sql":"UPDATE hot_bank SET v=v-13 WHERE id=1"}
+    ]});
+    let (a, b, x, y) = tokio::join!(
+        send(c.url(), "move-a", &debit_first),
+        send(other.url(), "move-a", &debit_first),
+        send(other.url(), "move-b", &credit_first),
+        send(c.url(), "move-b", &credit_first),
+    );
+    for (key, body, left, right) in [
+        ("move-a", &debit_first, a, b),
+        ("move-b", &credit_first, x, y),
+    ] {
+        let (ts, replayed) = receipt(left.unwrap()).await;
+        assert_eq!(receipt(right.unwrap()).await, (ts, !replayed));
+        assert_eq!(
+            receipt(send(other.url(), key, body).await.unwrap()).await,
+            (ts, true)
+        );
+    }
+    assert_eq!(
+        send(c.url(), "move-a", &credit_first)
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    for r in [&c.router, &other] {
+        assert_eq!(run(r, sql).await["rows"], json!([[1, 80], [2, 7], [3, 13]]));
+    }
+    other.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn conflicting_first_use_of_a_key_on_different_routers_has_one_winner() {
     let c = ThreeCellCluster::start(true, false).await;
     c.query("CREATE TABLE decision_race(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
     c.query("INSERT INTO decision_race VALUES(1,0),(2,0)").await;
-    let other = router(&c.primaries[0], None).await;
-    for i in 2..=3 {
-        other
-            .state
-            .directory
-            .upsert_cell(format!("cell-{i}"), c.primaries[i - 1].url(), vec![]);
-    }
+    let other = peer_router(&c).await;
     let update = |url: String, id: usize| {
         c.client
             .post(format!("{url}/v1/query"))

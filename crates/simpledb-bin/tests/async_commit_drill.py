@@ -59,6 +59,15 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
             conn.close()
 
     def reply(self, code, data):
+        try:
+            self.send_reply(code, data)
+        except (BrokenPipeError, ConnectionResetError):
+            # In-flight Cell and clock calls lose their reader when the
+            # scenario deliberately stops the coordinator.
+            if not self.server.coordinator_lost:
+                raise
+
+    def send_reply(self, code, data):
         self.send_response(code)
         self.send_header("Connection", "close")
         self.send_header("Content-Type", self.headers.get_content_type())
@@ -106,13 +115,7 @@ def locks(c, i):
 class CellHandler(FixtureHandler):
     """Withhold a real Cell reply after the lock transition has persisted."""
     def do_GET(self):
-        response = self.forward(self.server.target, None)
-        try:
-            self.reply(*response)
-        except (BrokenPipeError, ConnectionResetError):
-            # The coordinator can exit in the middle of a background poll.
-            if not self.server.coordinator_lost:
-                raise
+        self.reply(*self.forward(self.server.target, None))
 
     def do_POST(self):
         gate = self.server

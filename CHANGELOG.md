@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+- Reduced repeat prewrites on contended multi-Cell point batches. Routers now check durable replays before queuing, take a fresh snapshot after admission and avoid advancing a remote primary's commit time when inspecting a secondary.
 - Fixed a cross-Cell Async Commit race between coordinator rollback and expired-lock recovery. The primary decision now gates secondary cleanup and commit, including after a lost prewrite response.
 - Protected primary decisions during GC when a writer finishes prewriting mid-scan. A Router missing a required Cell now returns a retryable 503 before the batch starts prewriting.
 - Kept snapshot reads progressing across independent locks, preserved blocking locks on rejected WAL writes, and allowed accepted local batches to finish after Router cancellation.

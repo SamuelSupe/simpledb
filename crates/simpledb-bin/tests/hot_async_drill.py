@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from hot_replay_drill import latency_ms
 from preproduction import Cluster, HttpError, call, eventually, log, query
 
 # Each receipt row holds 40 distinct tickets. Each writer owns disjoint rows,
@@ -59,9 +60,9 @@ def run(c, args):
     # Exclude initial DDL and the cross-Cell seed INSERT. Counters on a
     # restarted Router begin at zero, so retain its final sample separately.
     def commits(p):
-        names = ("dist_tx_2pc_async_total", "dist_tx_2pc_classic_total")
+        names = ("dist_tx_2pc_async_total", "dist_tx_2pc_classic_total", "dist_tx_retries_total")
         sample = metrics(p, names)
-        return Counter({"async": sample[names[0]], "classic": sample[names[1]]})
+        return Counter({"async": sample[names[0]], "classic": sample[names[1]], p: sample[names[2]]})
 
     retired = Counter()
     for p in c.routers:
@@ -75,6 +76,8 @@ def run(c, args):
 
     stats = [Counter() for _ in range(workers + 2)]
     outcomes = [bytearray() for _ in range(workers)]
+    durations = [[] for _ in range(workers)]
+    writer_end = [0.0] * workers
     stop = threading.Event()
     observed = set()
     start = time.monotonic()
@@ -115,17 +118,21 @@ def run(c, args):
                 {"sql": f"UPDATE hot SET v=v-{value},n=n-1 WHERE id={base}"},
                 {"sql": f"UPDATE hot SET v=v+{value} WHERE id={base+1}"},
                 {"sql": f"UPDATE hot SET tickets=tickets+{1 << bit},n=n+1 WHERE id={key}"}]}
+            sent = time.perf_counter_ns()
             try:
                 resp, headers = call(p, "/v1/tx/batch", batch, timeout=20)
             except TRANSIENT as err:
+                durations[w].append(time.perf_counter_ns() - sent)
                 status = fail(w, err, "write")
                 record.append(0 if status == 409 else 2)
             else:
+                durations[w].append(time.perf_counter_ns() - sent)
                 lsn = resp["commit_lsn"]
                 assert 0 < lsn == int(headers["x-db-global-ts"]), resp
                 assert [(r["lsn"], r["rows_affected"]) for r in resp["results"]] == [(lsn, 1)] * 3, resp
                 record.append(1)
                 counter["ack"] += 1
+        writer_end[w] = time.monotonic()
 
     def reader(i):
         pairs = f"SELECT id,v,n FROM hot WHERE id < {3*groups} ORDER BY id"
@@ -160,6 +167,7 @@ def run(c, args):
         log(stage=stage, seconds=round(time.monotonic()-start, 2),
             attempts=sum(map(len, outcomes)), min_ack=min(x["ack"] for x in stats[:workers]),
             async_lower_bound=counts["async"], classic=counts["classic"],
+            router_tx_retries_lower_bound=[counts[p] for p in c.routers],
             **s, **cell_stats())
 
     def interrupt(i):
@@ -250,12 +258,28 @@ def run(c, args):
                 got = actual.pop(k, (0, 0, 0))
                 assert got == expected, ("mismatched account", k, got, expected)
         assert not actual, list(actual.items())[:4]
-        return sum(counts.values()), uncertain, receipts
+        return sum(counts.values()), uncertain, receipts, [counts[g*3] for g in range(groups)]
 
     result = reconcile(a)
     assert result == reconcile(b)
     counts = totals()
     assert 0 < counts["async"] <= result[0] and counts["classic"] == 0, counts
+    # Times include outages, seed work and outstanding writes, excluding the
+    # reader tail and reconciliation. Request latencies exclude seed INSERTs.
+    elapsed = max(writer_end) - start
+    per_group = [0] * groups
+    for w, samples in enumerate(durations):
+        assert len(samples) == len(outcomes[w])
+        per_group[group(w, groups)] += stats[w]["ack"]
+    ack = latency_ms(ns for w, samples in enumerate(durations)
+                     for ns, status in zip(samples, outcomes[w]) if status == 1)
+    assert ack["count"] == sum(per_group) == result[0] - result[1]
+    log(stage="write_window", seconds=round(elapsed, 3), ack=ack,
+        http_attempt=latency_ms(ns for samples in durations for ns in samples),
+        ack_per_sec=round(ack["count"]/elapsed, 3), committed_per_sec=round(result[0]/elapsed, 3),
+        router_tx_retries_lower_bound=[counts[p] for p in c.routers],
+        hot_ack=per_group[0], other_ack=sum(per_group[1:]), ack_by_group=per_group,
+        hot_committed=result[3][0], other_committed=sum(result[3][1:]), committed_by_group=result[3])
     before = time.monotonic()
     for p in c.cells:
         c.stop(p)

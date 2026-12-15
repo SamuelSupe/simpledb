@@ -62,7 +62,7 @@ structs! {
     #[derive(Default)]
     struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)>, persisted_until_ms: u64, persisted_min_ts: u64, restored_until_ms: u64, restored_min_ts: u64, restored_exclusive: bool, copy_owner: Option<String> }
     #[derive(Default)]
-    pub(crate) struct CellControl { directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
+    pub(crate) struct CellControl { pub(crate) write_turns: crate::write_turn::WriteTurns, directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
 }
 fns! {
     fn tkey(t: &str, d: &str, n: &str) -> String { format!("{}:{}{}:{}{}", t.len(), t.to_ascii_lowercase(), d.len(), d.to_ascii_lowercase(), n.to_ascii_lowercase()) }

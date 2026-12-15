@@ -106,6 +106,7 @@ pub mod pool;
 pub mod proxy;
 mod replay;
 pub mod write_set;
+mod write_turn;
 
 pub use dist_txn::DistributedRuntime;
 pub use pool::router_topology_version_path;

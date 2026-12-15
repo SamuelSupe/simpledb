@@ -118,6 +118,7 @@ pub mod server;
 pub mod sse;
 pub mod tls;
 pub mod ui;
+mod write_turn;
 
 pub use audit_sink::{AuditSinkHandle, compute_hmac_sha256_hex};
 pub use diagnostics::{AuditEvent, DiagnosticsStore, SlowQueryRecord};

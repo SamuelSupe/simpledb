@@ -12,6 +12,13 @@ use simpledb_storage::{MutationKind, PercolatorMutation};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ReplayRead {
+    Normal,
+    BeforeTurn,
+    AfterTurn,
+}
+
 structs! { pub struct ReplayKey { key: Bytes, digest: [u8; 32], owner: OnceLock<String>, replayed: AtomicBool } }
 
 fns! {
@@ -45,7 +52,10 @@ impl ReplayKey {
         }
     }
     afns! {
-        pub async fn lookup(&self, rt: &DistributedRuntime, slug: &str, mut ts: u64, preferred: Option<&str>) -> DbResult<Option<(u64, Vec<u64>)>> {
+        pub async fn lookup(&self, rt: &DistributedRuntime, slug: &str, ts: u64, preferred: Option<&str>) -> DbResult<Option<(u64, Vec<u64>)>> {
+            self.lookup_phase(rt, slug, ts, preferred, ReplayRead::Normal).await
+        }
+        pub(crate) async fn lookup_phase(&self, rt: &DistributedRuntime, slug: &str, mut ts: u64, preferred: Option<&str>, phase: ReplayRead) -> DbResult<Option<(u64, Vec<u64>)>> {
             let boot = &rt.tso.bootstrap;
             let default = &rt.directory.default_cell.cell_id;
             // The hash excludes request contents and routing metadata: mismatched payloads,
@@ -62,7 +72,14 @@ impl ReplayKey {
                 owner
             };
             let cell = self.owner.get_or_init(|| cell);
-            for attempt in 0..3 {
+            // Split the same three-read budget across the fast probe and
+            // post-admission lookup. A locked probe never authorizes a write.
+            let reads = match phase {
+                ReplayRead::Normal => 3,
+                ReplayRead::BeforeTurn => 1,
+                ReplayRead::AfterTurn => 2,
+            };
+            for attempt in 0..reads {
                 if attempt > 0 { ts = rt.alloc_u64().await?; }
                 match rt.rpc_cell(cell, &DistRpcReq::Replay(slug.into(), self.key.clone(), ts)).await {
                     Ok(DistRpcResp::Replay(Some((cts, raw)))) => {
@@ -72,6 +89,7 @@ impl ReplayKey {
                         return Ok(Some((cts, aff)));
                     }
                     Ok(DistRpcResp::Replay(None)) => return Ok(None),
+                    Err(DbError::KeyLocked { .. }) if phase == ReplayRead::BeforeTurn => return Ok(None),
                     Err(DbError::KeyLocked { start_ts, ttl_ms, .. }) => {
                         rt.rpc_cell(cell, &DistRpcReq::CheckTxnStatus(TableTarget::new(slug, "", ""), self.key.clone(), start_ts, 0, ttl_ms == 0)).await?;
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
