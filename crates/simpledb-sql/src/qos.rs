@@ -1,92 +1,67 @@
 use dashmap::DashMap;
 use simpledb_common::{Datum, DbError, DbResult, TenantContext, TenantId};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
+
+macro_rules! qos_fns {
+    ($s:ident;
+     $(@a $av:vis fn $an:ident($($aa:ident:$at:ty),*) -> $ar:ty => $ab:expr;)*
+     $($(#[$m:meta])* $v:vis fn $n:ident($($a:ident:$t:ty),*) $(->$r:ty)? => $b:expr;)*) => {
+        $($av fn $an($($aa: $at),*) -> $ar { $ab })*
+        $($(#[$m])* $v fn $n(&$s, $($a: $t),*) $(-> $r)? { $b })*
+    };
+}
 #[derive(Default)]
-pub struct TenantMemRegistry {
-    by_tenant: DashMap<TenantId, Arc<AtomicU64>>,
-}
+pub struct TenantMemRegistry(DashMap<TenantId, Arc<AtomicU64>>);
 impl TenantMemRegistry {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-    pub fn counter_for(&self, tid: TenantId) -> Arc<AtomicU64> {
-        self.by_tenant
-            .get(&tid)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| {
-                self.by_tenant
-                    .entry(tid)
-                    .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-                    .value()
-                    .clone()
-            })
-    }
-    pub fn in_use_bytes(&self, tid: TenantId) -> u64 {
-        self.by_tenant
-            .get(&tid)
-            .map_or(0, |e| e.value().load(Ordering::Relaxed))
-    }
-    pub fn remove_tenant(&self, tid: TenantId) {
-        self.by_tenant.remove(&tid);
+    qos_fns! { self;
+        @a pub fn new() -> Arc<Self> => Arc::new(Self::default());
+        pub fn counter_for(tid: TenantId) -> Arc<AtomicU64> => self.0.get(&tid).map_or_else(
+            || self.0.entry(tid).or_insert_with(Arc::default).value().clone(),
+            |e| e.value().clone(),
+        );
+        pub fn in_use_bytes(t: TenantId) -> u64 =>
+            self.0.get(&t).map_or(0, |e| e.value().load(Relaxed));
+        pub fn remove_tenant(tid: TenantId) => drop(self.0.remove(&tid));
     }
 }
-pub struct QosMemTracker {
-    max_query_mem: u64,
-    max_tenant_mem: u64,
-    query_mem: AtomicU64,
-    tenant_mem: Arc<AtomicU64>,
-    tenant_slug: String,
-}
+pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String);
 impl QosMemTracker {
-    #[inline]
-    pub fn try_alloc(&self, bytes: u64) -> DbResult<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        let new_q = self
-            .query_mem
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
-        if new_q > self.max_query_mem {
-            self.query_mem.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(DbError::QueryLimitExceeded(format!(
-                "query memory quota exceeded ({new_q} > {} bytes)",
-                self.max_query_mem
-            )));
-        }
-        let mut cur = self.tenant_mem.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(bytes);
-            if next > self.max_tenant_mem {
-                self.query_mem.fetch_sub(bytes, Ordering::Relaxed);
-                return Err(DbError::QueryLimitExceeded(format!(
-                    "tenant '{}' working memory quota exceeded ({next} > {} bytes)",
-                    self.tenant_slug, self.max_tenant_mem
-                )));
+    qos_fns! { self;
+        #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => {
+            let next = (bytes > 0).then(|| self.2.fetch_add(bytes, Relaxed).saturating_add(bytes));
+            next.filter(|&n| n > self.0 || n > self.3.load(Acquire))
+                .map_or(Ok(()), |n| self.slow_alloc(bytes, n))
+        };
+        pub fn used_bytes() -> u64 => self.2.load(Relaxed);
+        #[cold] fn slow_alloc(bytes: u64, next: u64) -> DbResult<()> => {
+            let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire));
+            let fail = |is_t: bool, g, l| {
+                self.2.fetch_sub(bytes, Relaxed);
+                let p = if is_t { format!("tenant '{s}' working") } else { "query".into() };
+                let msg = format!("{p} memory quota exceeded ({g} > {l} bytes)");
+                Err(DbError::QueryLimitExceeded(msg))
+            };
+            if next > q { return fail(false, next, q); }
+            while next > res {
+                let (nd, cap) = (next - res, (64u64 << 10).min(q.saturating_sub(res)));
+                let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });
+                let add = |c: u64| [nd, want][usize::from(c.saturating_add(want) <= t)];
+                let upd = |c: u64| (c.saturating_add(add(c)) <= t).then(|| c + add(c));
+                match self.4.try_update(AcqRel, Relaxed, upd) {
+                    Ok(c) => res = self.3.fetch_add(add(c), AcqRel).saturating_add(add(c)),
+                    Err(c) => return fail(true, c.saturating_add(nd), t),
+                }
             }
-            match self.tenant_mem.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(a) => cur = a,
-            }
-        }
-    }
-    pub fn used_bytes(&self) -> u64 {
-        self.query_mem.load(Ordering::Relaxed)
+            Ok(())
+        };
     }
 }
 impl Drop for QosMemTracker {
     fn drop(&mut self) {
-        let used = self.query_mem.load(Ordering::Relaxed);
-        if used > 0 {
-            self.tenant_mem.fetch_sub(used, Ordering::AcqRel);
-        }
+        let r = *self.3.get_mut();
+        let _ = (r > 0).then(|| self.4.fetch_sub(r, AcqRel));
     }
 }
 pub struct QueryQos {
@@ -95,48 +70,30 @@ pub struct QueryQos {
     mem: Arc<QosMemTracker>,
 }
 impl QueryQos {
-    pub fn new(tenant: &TenantContext, timeout: Duration, tenant_mem: Arc<AtomicU64>) -> Self {
-        Self {
-            statement_micros: chrono::Utc::now().timestamp_micros(),
-            deadline: Instant::now() + timeout,
-            mem: Arc::new(QosMemTracker {
-                max_query_mem: tenant.quota.max_query_memory_bytes.max(64 * 1024),
-                max_tenant_mem: tenant.quota.max_tenant_memory_bytes.max(64 * 1024),
-                query_mem: AtomicU64::new(0),
-                tenant_mem,
-                tenant_slug: tenant.tenant_slug.clone(),
-            }),
-        }
-    }
-    pub fn mem_tracker(&self) -> Arc<QosMemTracker> {
-        self.mem.clone()
-    }
-    #[inline]
-    pub fn check_deadline(&self) -> DbResult<()> {
-        if Instant::now() >= self.deadline {
-            Err(DbError::QueryLimitExceeded(
-                "query execution timeout exceeded".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    }
-    #[inline]
-    pub fn try_alloc(&self, bytes: u64) -> DbResult<()> {
-        self.mem.try_alloc(bytes)
-    }
-    pub fn used_bytes(&self) -> u64 {
-        self.mem.used_bytes()
+    qos_fns! { self;
+        @a pub fn new(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>) -> Self => {
+            let (q, f, s) = (&tenant.quota, 64u64 << 10, tenant.tenant_slug.clone());
+            let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
+            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s));
+            let (deadline, statement_micros) =
+                (Instant::now() + timeout, chrono::Utc::now().timestamp_micros());
+            Self { deadline, statement_micros, mem }
+        };
+        pub fn mem_tracker() -> Arc<QosMemTracker> => self.mem.clone();
+        #[inline] pub fn check_deadline() -> DbResult<()> => (Instant::now() < self.deadline)
+            .then_some(())
+            .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
+        #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.mem.try_alloc(bytes);
+        pub fn used_bytes() -> u64 => self.mem.used_bytes();
     }
 }
 #[inline]
 pub fn approx_row_bytes(row: &[Datum]) -> u64 {
-    row.iter()
-        .fold(32u64 + (row.len() as u64) * 24, |n, d| match d {
-            Datum::String(s) => n.saturating_add(s.len() as u64),
-            Datum::Bytes(b) => n.saturating_add(b.len() as u64),
-            Datum::Jsonb(j) => n.saturating_add(j.as_bytes().len() as u64),
-            _ => n,
-        })
+    row.iter().fold(32 + row.len() as u64 * 24, |n, d| match d {
+        Datum::String(s) => n.saturating_add(s.len() as u64),
+        Datum::Bytes(b) => n.saturating_add(b.len() as u64),
+        Datum::Jsonb(j) => n.saturating_add(j.as_bytes().len() as u64),
+        _ => n,
+    })
 }
 tokio::task_local! { pub(crate) static STATEMENT_MICROS: i64; }

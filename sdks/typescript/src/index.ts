@@ -24,7 +24,7 @@ export interface QueryResult {
   rows: unknown[][];
   rows_affected: number;
   last_insert_id: number | null;
-  lsn: number;
+  lsn: number | bigint;
   node_role: NodeRole;
   execution_ms: number;
   new_database?: string;
@@ -33,20 +33,20 @@ export interface QueryResult {
 
 export interface QueryBatchResult {
   results: QueryResult[];
-  lsn: number;
+  lsn: number | bigint;
   node_role: NodeRole;
   duration_ms: number;
 }
 
 export interface BatchTxResult {
   results: QueryResult[];
-  commit_lsn: number;
+  commit_lsn: number | bigint;
   duration_ms: number;
 }
 
 export interface StreamHeader {
   columns: ColumnMeta[];
-  lsn: number;
+  lsn: number | bigint;
   node_role: NodeRole;
   rows_affected: number;
 }
@@ -74,8 +74,8 @@ export interface QueryOptions {
   database?: string;
   durability?: Durability;
   readPreference?: ReadPreference;
-  minLsn?: number;
-  asOfLsn?: number;
+  minLsn?: number | bigint;
+  asOfLsn?: number | bigint;
   idempotencyKey?: string;
 }
 
@@ -287,6 +287,21 @@ function normalizeNestedJson(v: unknown): unknown {
   return v;
 }
 
+function isSingleSentinelObject(v: unknown): boolean {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const rec = v as Record<string, unknown>;
+  let count = 0;
+  let onlyKey = "";
+  for (const k of Object.keys(rec)) {
+    const val = rec[k];
+    if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+    count++;
+    if (count > 1) return false;
+    onlyKey = k;
+  }
+  return count === 1 && onlyKey.startsWith("$smdb_");
+}
+
 function normalizeSqlParam(v: unknown): unknown {
   if (typeof v === "number" && !Number.isFinite(v)) {
     throw new TypeError(`Non-finite number (${String(v)}) is not a valid SimpleDB parameter`);
@@ -305,7 +320,21 @@ function normalizeSqlParam(v: unknown): unknown {
     if (v >= I64_MIN_BIGINT && v <= I64_MAX_BIGINT) return { $smdb_i64: v.toString() };
     return { $smdb_decimal: v.toString() };
   }
-  return normalizeNestedJson(v);
+  const normalized = normalizeNestedJson(v);
+  if (normalized && typeof normalized === "object" && !Array.isArray(normalized)) {
+    const maybeToJson = (normalized as { toJSON?: unknown }).toJSON;
+    if (typeof maybeToJson === "function") {
+      const jsonVal = (maybeToJson as () => unknown).call(normalized);
+      if (isSingleSentinelObject(jsonVal)) {
+        return { $smdb_json: normalizeNestedJson(jsonVal) };
+      }
+      return normalized;
+    }
+    if (isSingleSentinelObject(normalized)) {
+      return { $smdb_json: normalized };
+    }
+  }
+  return normalized;
 }
 
 function normalizeSqlParams(params: SqlParam[] = []): unknown[] {
@@ -314,14 +343,14 @@ function normalizeSqlParams(params: SqlParam[] = []): unknown[] {
 
 export class SimpleDbTransaction {
   readonly txId: string;
-  readonly readLsn: number;
+  readonly readLsn: number | bigint;
   readonly expiresInSecs: number;
   private readonly client: SimpleDbClient;
   private readonly durability?: Durability;
   private readonly database?: string;
   private finished = false;
 
-  constructor(client: SimpleDbClient, txId: string, readLsn: number, expiresInSecs: number, durability?: Durability, database?: string) {
+  constructor(client: SimpleDbClient, txId: string, readLsn: number | bigint, expiresInSecs: number, durability?: Durability, database?: string) {
     this.client = client;
     this.txId = txId;
     this.readLsn = readLsn;
@@ -360,7 +389,7 @@ export class SimpleDbTransaction {
     await this.query(`ROLLBACK TO SAVEPOINT ${validateSavepointName(name)}`);
   }
 
-  async commit(): Promise<number> {
+  async commit(): Promise<number | bigint> {
     if (this.finished) throw new Error("Transaction is already finished");
     const idem = randomUuid();
     const headers: Record<string, string> = {
@@ -374,9 +403,8 @@ export class SimpleDbTransaction {
     let priorTransportErr: unknown = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        const resp = await this.client._requestJson<{ commit_lsn: number }>("POST", "/v1/tx/commit", headers, body, false);
+        const resp = await this.client._requestJson<{ commit_lsn: number | bigint }>("POST", "/v1/tx/commit", headers, body, false);
         this.finished = true;
-        this.client.observeLsn(resp.commit_lsn);
         return resp.commit_lsn;
       } catch (err) {
         if (err instanceof SimpleDbError) {
@@ -438,6 +466,9 @@ export class SimpleDbClient {
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
   private _lastLsn = 0;
+  private _lastGlobalTs = 0n;
+
+  get lastGlobalTs(): bigint { return this._lastGlobalTs; }
 
   constructor(opts: SimpleDbClientOptions) {
     this.baseUrl = opts.url.replace(/\/+$/, "");
@@ -458,7 +489,14 @@ export class SimpleDbClient {
     return this._lastLsn;
   }
 
-  observeLsn(lsn: number): void {
+  observeLsn(lsn: number | bigint): void {
+    if (typeof lsn === "bigint") {
+      const n = Number(lsn);
+      if (Number.isSafeInteger(n) && n > this._lastLsn) {
+        this._lastLsn = n;
+      }
+      return;
+    }
     if (Number.isFinite(lsn) && lsn > this._lastLsn) {
       this._lastLsn = lsn;
     }
@@ -508,6 +546,7 @@ export class SimpleDbClient {
       "x-db-database": this.database,
       "x-db-durability": this.durability.toLowerCase(),
       "x-db-read-preference": this.readPreference,
+      ...(this._lastGlobalTs && !extra["x-db-as-of-lsn"] ? { "x-db-min-global-ts": String(this._lastGlobalTs) } : {}),
       ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
       ...extra,
     };
@@ -557,12 +596,23 @@ export class SimpleDbClient {
           signal: controller.signal,
         });
         const lsnHdr = resp.headers.get("x-db-lsn");
-        if (lsnHdr) this.observeLsn(Number(lsnHdr));
+        const globalTs = resp.headers.get("x-db-global-ts");
+        const catalog = resp.headers.get("x-db-catalog-version");
+        if (globalTs && /^\d+$/.test(globalTs)) {
+          const ts = BigInt(globalTs);
+          if (ts > this._lastGlobalTs) this._lastGlobalTs = ts;
+        } else if (lsnHdr && !catalog) this.observeLsn(Number(lsnHdr));
 
         const text = await resp.text();
         if (resp.ok) {
           try {
-            return (text ? parseJsonPreservingBigInts<T>(text) : {}) as T;
+            const result = (text ? parseJsonPreservingBigInts<T>(text) : {}) as T;
+            if (!isAdmin && !lsnHdr && !globalTs && !catalog && result && typeof result === "object") {
+              const obj = result as Record<string, unknown>;
+              const value = obj.lsn ?? obj.commit_lsn ?? obj.read_lsn;
+              if (typeof value === "number") this.observeLsn(value);
+            }
+            return result;
           } catch (parseErr) {
             throw new SimpleDbError(resp.status, 1105, "HY000", `invalid JSON response: ${String(parseErr)}`, false);
           }
@@ -594,14 +644,13 @@ export class SimpleDbClient {
     if (opts.database) extra["x-db-database"] = opts.database;
     if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
     if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
-    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    const minLsn = opts.minLsn ?? (opts.asOfLsn === undefined && this._lastLsn > 0 ? this._lastLsn : undefined);
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
     const idem = opts.idempotencyKey ?? (sql.includes(";") || looksLikeWrite(sql) ? randomUuid() : undefined);
     if (idem) extra["idempotency-key"] = idem;
 
     const res = await this._requestJson<QueryResult>("POST", "/v1/query", extra, { sql, params: normalizeSqlParams(params) }, true);
-    this.observeLsn(res.lsn);
     return res;
   }
 
@@ -610,7 +659,7 @@ export class SimpleDbClient {
     if (opts.database) extra["x-db-database"] = opts.database;
     if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
     if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
-    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    const minLsn = opts.minLsn ?? (opts.asOfLsn === undefined && this._lastLsn > 0 ? this._lastLsn : undefined);
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
     const hasWrite = queries.some((q) => looksLikeWrite(q.sql));
@@ -621,7 +670,6 @@ export class SimpleDbClient {
       { queries: queries.map((q) => ({ sql: q.sql, params: normalizeSqlParams(q.params ?? []) })) },
       !hasWrite,
     );
-    this.observeLsn(res.lsn);
     return res;
   }
 
@@ -644,7 +692,6 @@ export class SimpleDbClient {
       },
       true,
     );
-    this.observeLsn(res.commit_lsn);
     return res;
   }
 
@@ -656,33 +703,106 @@ export class SimpleDbClient {
     const extra: Record<string, string> = {};
     if (opts.database) extra["x-db-database"] = opts.database;
     if (opts.readPreference) extra["x-db-read-preference"] = opts.readPreference;
-    const minLsn = opts.minLsn ?? (this._lastLsn > 0 ? this._lastLsn : undefined);
+    const minLsn = opts.minLsn ?? (opts.asOfLsn === undefined && this._lastLsn > 0 ? this._lastLsn : undefined);
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
 
+    const timeoutMs = this.timeoutMs;
+    const makeTimeoutError = () => new Error(`SimpleDB queryStream timed out after ${timeoutMs}ms`);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let headerTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+      () => controller.abort(makeTimeoutError()),
+      timeoutMs,
+    );
+    const clearHeaderTimer = () => {
+      if (headerTimer !== undefined) {
+        clearTimeout(headerTimer);
+        headerTimer = undefined;
+      }
+    };
+    const raceWithAbort = <T>(p: Promise<T>): Promise<T> => {
+      if (controller.signal.aborted) {
+        p.catch(() => {});
+        return Promise.reject(controller.signal.reason ?? makeTimeoutError());
+      }
+      p.catch(() => {});
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(controller.signal.reason ?? makeTimeoutError());
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        p.then(
+          (v) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve(v);
+          },
+          (e) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            reject(e);
+          },
+        );
+      });
+    };
+
     let resp: Response;
     try {
-      resp = await this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
-        method: "POST",
-        headers: this.buildHeaders(extra),
-        body: JSON.stringify({ sql, params: normalizeSqlParams(params) }),
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
+      resp = await raceWithAbort(
+        this.fetchImpl(`${this.baseUrl}/v1/query/stream`, {
+          method: "POST",
+          headers: this.buildHeaders(extra),
+          body: JSON.stringify({ sql, params: normalizeSqlParams(params) }),
+          signal: controller.signal,
+        }),
+      );
+      if (!resp.ok) {
+        const errText = await raceWithAbort(resp.text());
+        throw parseServerError(resp.status, errText);
+      }
+    } catch (err) {
+      clearHeaderTimer();
+      throw err;
     }
-    if (!resp.ok) {
-      throw parseServerError(resp.status, await resp.text());
+
+    const lsnHdr = resp.headers.get("x-db-lsn");
+    const globalTs = resp.headers.get("x-db-global-ts");
+    const catalog = resp.headers.get("x-db-catalog-version");
+    if (globalTs && /^\d+$/.test(globalTs)) {
+      const ts = BigInt(globalTs);
+      if (ts > this._lastGlobalTs) this._lastGlobalTs = ts;
+    } else if (lsnHdr && !catalog) {
+      this.observeLsn(Number(lsnHdr));
     }
 
     if (resp.body && typeof resp.body.getReader === "function") {
+      // Headers arrived on 200 OK; clear initial header timer and enforce per-read idle timeout.
+      clearHeaderTimer();
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = "";
       let headerLine: string | null = null;
       let done = false;
+
+      const readWithTimeout = async () => {
+        let readTimer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutErr = makeTimeoutError();
+        const readPromise = reader.read();
+        readPromise.catch(() => {});
+        try {
+          return await Promise.race([
+            readPromise,
+            new Promise<never>((_, reject) => {
+              readTimer = setTimeout(() => {
+                controller.abort(timeoutErr);
+                reader.cancel(timeoutErr).catch(() => {});
+                reject(timeoutErr);
+              }, timeoutMs);
+            }),
+          ]);
+        } finally {
+          if (readTimer !== undefined) {
+            clearTimeout(readTimer);
+            readTimer = undefined;
+          }
+        }
+      };
 
       let header: StreamHeader;
       try {
@@ -694,7 +814,7 @@ export class SimpleDbClient {
             if (line.length > 0) headerLine = line;
             continue;
           }
-          const chunk = await reader.read();
+          const chunk = await readWithTimeout();
           if (chunk.done) {
             done = true;
             buf += decoder.decode();
@@ -708,16 +828,19 @@ export class SimpleDbClient {
         if (!headerLine) {
           throw new Error("Empty NDJSON stream response");
         }
-        header = JSON.parse(headerLine) as StreamHeader;
+        header = parseJsonPreservingBigInts<StreamHeader>(headerLine);
       } catch (err) {
-        await reader.cancel().catch(() => {});
+        if (!done && !controller.signal.aborted) controller.abort();
+        reader.cancel().catch(() => {});
         throw err;
       }
-      this.observeLsn(header.lsn);
+      if (!lsnHdr && !globalTs && !catalog && (typeof header.lsn === "number" || typeof header.lsn === "bigint")) {
+        this.observeLsn(header.lsn);
+      }
 
       async function* streamGen(): AsyncGenerator<unknown[], void, unknown> {
+        let isDone = done;
         try {
-          let isDone = done;
           while (true) {
             let nl = buf.indexOf("\n");
             while (nl >= 0) {
@@ -727,7 +850,7 @@ export class SimpleDbClient {
               nl = buf.indexOf("\n");
             }
             if (isDone) break;
-            const chunk = await reader.read();
+            const chunk = await readWithTimeout();
             if (chunk.done) {
               isDone = true;
               buf += decoder.decode();
@@ -739,17 +862,25 @@ export class SimpleDbClient {
             buf += decoder.decode(chunk.value, { stream: true });
           }
         } finally {
+          if (!isDone && !controller.signal.aborted) controller.abort();
           reader.cancel().catch(() => {});
         }
       }
       return { header, rows: streamGen() };
     }
 
-    const text = await resp.text();
+    let text: string;
+    try {
+      text = await raceWithAbort(resp.text());
+    } finally {
+      clearHeaderTimer();
+    }
     const lines = text.split("\n").filter((l) => l.trim().length > 0);
     if (lines.length === 0) throw new Error("Empty NDJSON stream response");
-    const header = JSON.parse(lines[0]) as StreamHeader;
-    this.observeLsn(header.lsn);
+    const header = parseJsonPreservingBigInts<StreamHeader>(lines[0]);
+    if (!lsnHdr && !globalTs && !catalog && (typeof header.lsn === "number" || typeof header.lsn === "bigint")) {
+      this.observeLsn(header.lsn);
+    }
 
     async function* rowGen(): AsyncGenerator<unknown[], void, unknown> {
       for (let i = 1; i < lines.length; i++) {
@@ -763,7 +894,7 @@ export class SimpleDbClient {
     const extra: Record<string, string> = { "x-db-read-preference": "primary" };
     if (this._lastLsn > 0) extra["x-db-min-lsn"] = String(this._lastLsn);
     if (opts.durability) extra["x-db-durability"] = opts.durability.toLowerCase();
-    const resp = await this._requestJson<{ tx_id: string; read_lsn: number; expires_in_secs: number }>(
+    const resp = await this._requestJson<{ tx_id: string; read_lsn: number | bigint; expires_in_secs: number }>(
       "POST",
       "/v1/tx/begin",
       extra,
@@ -773,7 +904,6 @@ export class SimpleDbClient {
       },
       true,
     );
-    this.observeLsn(resp.read_lsn);
     return new SimpleDbTransaction(this, resp.tx_id, resp.read_lsn, resp.expires_in_secs, opts.durability, opts.database);
   }
 

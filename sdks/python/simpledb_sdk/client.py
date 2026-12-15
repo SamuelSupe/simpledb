@@ -175,7 +175,7 @@ def _strip_leading_sql_noise(sql: str) -> str:
 
 
 _SQL_DELIMITERS = re.compile(
-    r"""'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|`(?:``|[^`])*`|/\*.*?\*/|(?:\#|--(?=\s|$))[^\n]*|;""",
+    r"""'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"|`(?:``|[^`])*`|/\*(?!!).*?\*/|(?:\#|--(?=\s|$))[^\n]*|;""",
     re.DOTALL,
 )
 
@@ -258,7 +258,14 @@ def _encode_param(obj: Any) -> Any:
         return {"$smdb_decimal": str(obj)}
     if isinstance(obj, (bytes, bytearray, memoryview, Decimal, datetime.datetime, datetime.date)):
         return _json_default(obj)
-    if isinstance(obj, (dict, list, tuple)):
+    if isinstance(obj, dict):
+        encoded = _encode_nested_json(obj)
+        if len(encoded) == 1:
+            only_key = next(iter(encoded))
+            if isinstance(only_key, str) and only_key.startswith("$smdb_"):
+                return {"$smdb_json": encoded}
+        return encoded
+    if isinstance(obj, (list, tuple)):
         return _encode_nested_json(obj)
     return obj
 
@@ -384,7 +391,6 @@ class SimpleDbTransaction:
                 data = self._client._request_json("POST", "/v1/tx/commit", extra, body, allow_retry=False)
                 self._finished = True
                 commit_lsn = int(data["commit_lsn"])
-                self._client.observe_lsn(commit_lsn)
                 return commit_lsn
             except SimpleDbError as err:
                 if err.http_status == 429 and attempt + 1 < max_attempts:
@@ -457,6 +463,7 @@ class SimpleDbClient:
         self._tls_client_key = tls_client_key
         self._ssl_ctx: Optional[ssl.SSLContext] = self._build_ssl_context()
         self._last_lsn = 0
+        self._last_global_ts = 0
         self.sql_session_id: Optional[str] = None
 
     def _build_ssl_context(self) -> Optional[ssl.SSLContext]:
@@ -470,6 +477,10 @@ class SimpleDbClient:
     @property
     def last_lsn(self) -> int:
         return self._last_lsn
+
+    @property
+    def last_global_ts(self) -> int:
+        return self._last_global_ts
 
     def observe_lsn(self, lsn: int) -> None:
         if lsn > self._last_lsn:
@@ -534,6 +545,8 @@ class SimpleDbClient:
                 "x-db-durability": self.durability.lower(),
                 "x-db-read-preference": self.read_preference,
             }
+            if self._last_global_ts and not (extra and "x-db-as-of-lsn" in extra):
+                hdrs["x-db-min-global-ts"] = str(self._last_global_ts)
             if self.sql_session_id:
                 hdrs["X-DB-Session-ID"] = self.sql_session_id
             if self.api_key:
@@ -551,7 +564,7 @@ class SimpleDbClient:
         *,
         allow_retry: bool,
         is_admin: bool = False,
-    ) -> bytes:
+    ) -> tuple[bytes, bool]:
         url = f"{self.base_url}{path}"
         headers = self._build_headers(extra_headers, is_admin=is_admin)
         payload = None if body is None else json.dumps(body, default=_json_default_nested, allow_nan=False).encode("utf-8")
@@ -563,9 +576,13 @@ class SimpleDbClient:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx) as resp:
                     lsn_hdr = resp.headers.get("x-db-lsn")
-                    if lsn_hdr and lsn_hdr.isdigit():
+                    global_ts = resp.headers.get("x-db-global-ts")
+                    catalog = resp.headers.get("x-db-catalog-version")
+                    if global_ts and global_ts.isdigit():
+                        self._last_global_ts = max(self._last_global_ts, int(global_ts))
+                    elif not catalog and lsn_hdr and lsn_hdr.isdigit():
                         self.observe_lsn(int(lsn_hdr))
-                    return resp.read()
+                    return resp.read(), bool(global_ts or catalog or lsn_hdr)
             except urllib.error.HTTPError as exc:
                 try:
                     raw = exc.read()
@@ -597,10 +614,15 @@ class SimpleDbClient:
         allow_retry: bool,
         is_admin: bool = False,
     ) -> Any:
-        raw = self._request_raw(
+        raw, observed = self._request_raw(
             method, path, extra_headers, body, allow_retry=allow_retry, is_admin=is_admin
         )
-        return json.loads(raw.decode("utf-8")) if raw else {}
+        result = json.loads(raw.decode("utf-8")) if raw else {}
+        if not observed and isinstance(result, dict) and not is_admin:
+            for field in ("lsn", "commit_lsn", "read_lsn"):
+                if isinstance(result.get(field), int):
+                    self.observe_lsn(result[field])
+        return result
 
     def query(
         self,
@@ -621,7 +643,7 @@ class SimpleDbClient:
             extra["x-db-durability"] = durability.lower()
         if read_preference:
             extra["x-db-read-preference"] = read_preference
-        eff_min_lsn = min_lsn if min_lsn is not None else (self._last_lsn if self._last_lsn > 0 else None)
+        eff_min_lsn = min_lsn if min_lsn is not None else (self._last_lsn if as_of_lsn is None and self._last_lsn > 0 else None)
         if eff_min_lsn is not None:
             extra["x-db-min-lsn"] = str(eff_min_lsn)
         if as_of_lsn is not None:
@@ -638,7 +660,6 @@ class SimpleDbClient:
             allow_retry=True,
         )
         res = QueryResult.from_dict(data)
-        self.observe_lsn(res.lsn)
         return res
 
     def query_batch(self, queries: Sequence[Statement]) -> QueryBatchResult:
@@ -654,7 +675,6 @@ class SimpleDbClient:
             allow_retry=not has_write,
         )
         lsn = int(data.get("lsn", 0))
-        self.observe_lsn(lsn)
         return QueryBatchResult(
             results=[QueryResult.from_dict(r) for r in data.get("results", [])],
             lsn=lsn,
@@ -683,7 +703,6 @@ class SimpleDbClient:
             body["durability"] = durability
         data = self._request_json("POST", "/v1/tx/batch", extra, body, allow_retry=True)
         commit_lsn = int(data["commit_lsn"])
-        self.observe_lsn(commit_lsn)
         return BatchTxResult(
             results=[QueryResult.from_dict(r) for r in data.get("results", [])],
             commit_lsn=commit_lsn,
@@ -704,7 +723,7 @@ class SimpleDbClient:
             extra["x-db-database"] = database
         if read_preference:
             extra["x-db-read-preference"] = read_preference
-        if self._last_lsn > 0:
+        if as_of_lsn is None and self._last_lsn > 0:
             extra["x-db-min-lsn"] = str(self._last_lsn)
         if as_of_lsn is not None:
             extra["x-db-as-of-lsn"] = str(as_of_lsn)
@@ -763,7 +782,6 @@ class SimpleDbClient:
             body["isolation"] = isolation
         data = self._request_json("POST", "/v1/tx/begin", extra, body, allow_retry=True)
         read_lsn = int(data["read_lsn"])
-        self.observe_lsn(read_lsn)
         return SimpleDbTransaction(
             self,
             tx_id=str(data["tx_id"]),

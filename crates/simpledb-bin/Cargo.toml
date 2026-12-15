@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -19,6 +20,7 @@ simpledb-router.workspace = true
 simpledb-server.workspace = true
 simpledb-sql.workspace = true
 simpledb-storage.workspace = true
+simpledb-tso.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -27,6 +29,7 @@ tracing-subscriber.workspace = true
 aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
+bincode.workspace = true
 hex.workspace = true
 proptest.workspace = true
 reqwest.workspace = true

@@ -1,128 +1,63 @@
-use super::{MAX_FRAME, MAX_TAIL, Reply, Request, VolumeId, invalid};
-use crate::wal::WalSegment;
-use crate::wal_archive::MAX_ENTRY_BYTES;
-use bytes::Bytes;
+use super::{MAX_FRAME, MAX_TAIL, Reply, Request, VolumeId};
+use crate::{prelude::*, rest_all_zero, u32_le, wal::WalSegment, wal_archive::MAX_ENTRY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
 const LEGACY_MAGIC: &[u8] = b"SMDBVOT1";
 const MAGIC: &[u8] = b"SMDBVOT2";
 const END_MARKER: &[u8; 8] = b"SMDBVEND";
 const ROTATE_BYTES: u64 = 16 << 20;
 const ROTATE_JITTER_BYTES: u64 = 4 << 20;
-#[cfg(target_os = "linux")]
-fn preallocate_keep_size(f: &File, len: u64) {
-    // Item 1 & BUG-109: use safe rustix fallocate(KEEP_SIZE) (ABI-safe on 32-bit & 64-bit Linux).
-    let _ = rustix::fs::fallocate(f, rustix::fs::FallocateFlags::KEEP_SIZE, 0, len);
+fn preallocate_keep_size(_f: &File, _len: u64) {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::fs::fallocate(_f, rustix::fs::FallocateFlags::KEEP_SIZE, 0, _len);
 }
-#[cfg(not(target_os = "linux"))]
-fn preallocate_keep_size(_f: &File, _len: u64) {}
-#[derive(Serialize, Deserialize)]
-struct State {
-    volume: VolumeId,
-    scope: String,
-    promised: u64,
-    accepted: u64,
-    indexed: u64,
-    tail: BTreeMap<u64, Bytes>,
+def_struct! {
+    #[derive(Default, Serialize, Deserialize)]
+    struct State { volume: VolumeId, scope: String, promised: u64, accepted: u64, indexed: u64, tail: BTreeMap<u64, B> }
+    pub(super) struct Journal { #[cfg(test)] syncs: u64, _lock: File, dir: PathBuf, data: File, length: u64, state: State }
 }
 impl State {
-    fn apply(&mut self, request: &Request, txns: &mut u64) -> Reply {
-        match request {
-            Request::Prepare {
-                scope,
-                epoch,
-                previous,
-                after,
-                expected,
-            } => {
-                if *epoch == 0
-                    || *epoch < self.promised
-                    || scope.is_empty()
-                    || scope.len() > 4096
-                    || (!self.scope.is_empty() && scope != &self.scope)
-                    || expected.is_some_and(|v| v != self.volume)
-                {
-                    return Reply::Rejected;
-                }
+    def_fns! {
+    fn apply(&mut self, req: &Request, txns: &mut u64) -> Reply {
+        match req {
+            Request::Prepare { scope, epoch, previous, after, expected } => {
+                let bad = *epoch == 0 || *epoch < self.promised || scope.is_empty()
+                    || scope.len() > 4096 || (!self.scope.is_empty() && scope != &self.scope)
+                    || expected.is_some_and(|v| v != self.volume);
+                ret_if!(bad, Reply::Rejected);
                 self.scope.clone_from(scope);
                 self.promised = *epoch;
-                let tail = if self.accepted == *previous {
-                    self.tail
-                        .range(after.saturating_add(1)..)
-                        .map(|(&k, v)| (k, v.clone()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                Reply::Promised {
-                    volume: self.volume,
-                    tail,
-                }
+                let tail = pick!(self.accepted == *previous =>
+                    self.tail.range(after.saturating_add(1)..).map(|(&k, v)| (k, v.clone())).collect() ; vec![]);
+                Reply::Promised { volume: self.volume, tail }
             }
-            Request::Append {
-                epoch,
-                volume,
-                indexed,
-                first,
-                entries,
-            } => {
-                if *epoch == 0
-                    || *epoch != self.promised
-                    || *volume != self.volume
-                    || *first <= *indexed
-                    || entries.is_empty()
-                    || entries.len() > MAX_TAIL
-                {
-                    return Reply::Rejected;
-                }
-                let Some(last) = first.checked_add(entries.len() as u64 - 1) else {
-                    return Reply::Rejected;
-                };
+            Request::Append { epoch, volume, indexed, first, entries } => {
+                let bad = *epoch == 0 || *epoch != self.promised || *volume != self.volume
+                    || *first <= *indexed || entries.is_empty() || entries.len() > MAX_TAIL;
+                ret_if!(bad, Reply::Rejected);
+                let last = some_or!(first.checked_add(entries.len() as u64 - 1) => return Reply::Rejected);
                 let same = self.accepted == *epoch;
-                let local = if same {
-                    self.tail.last_key_value().map_or(self.indexed, |(&s, _)| s)
-                } else {
-                    0
-                };
-                if *first > local.max(*indexed).saturating_add(1) {
-                    return Reply::Gap;
-                }
-                if last.saturating_sub(*indexed) > MAX_TAIL as u64
-                    || (same && *first <= self.indexed)
-                {
-                    return Reply::Rejected;
-                }
-                let mut count = 0;
-                for (i, bytes) in entries.iter().enumerate() {
+                let loc = pick!(same => self.tail.last_key_value().map_or(self.indexed, |(&s, _)| s) ; 0);
+                ret_if!(*first > loc.max(*indexed).saturating_add(1), Reply::Gap);
+                let ov = last.saturating_sub(*indexed) > MAX_TAIL as u64 || (same && *first <= self.indexed);
+                ret_if!(ov, Reply::Rejected);
+                let mut cnt = 0;
+                for (i, b) in entries.iter().enumerate() {
                     let seq = *first + i as u64;
-                    if bytes.len() > MAX_ENTRY_BYTES
-                        || (same && self.tail.get(&seq).is_some_and(|b| b != bytes))
-                    {
-                        return Reply::Rejected;
-                    }
-                    let Ok(seg) = WalSegment::decode(bytes) else {
-                        return Reply::Rejected;
-                    };
-                    if seg.writer_epoch != *epoch || seg.wal_seq != seq || seg.is_fence_marker {
-                        return Reply::Rejected;
-                    }
-                    count += seg.records.len() as u64;
+                    let dup = same && self.tail.get(&seq).is_some_and(|x| x != b);
+                    ret_if!(b.len() > MAX_ENTRY_BYTES || dup, Reply::Rejected);
+                    let seg = ok_or!(WalSegment::decode(b) => return Reply::Rejected);
+                    ret_if!(seg.writer_epoch != *epoch || seg.wal_seq != seq || seg.is_fence_marker, Reply::Rejected);
+                    cnt += seg.records.len() as u64;
                 }
-                *txns += count;
-                if !same {
-                    self.accepted = *epoch;
-                    self.tail.clear();
-                    self.indexed = *indexed;
-                }
+                *txns += cnt;
+                when!(!same => (self.accepted, self.indexed) = (*epoch, *indexed); self.tail.clear());
                 self.indexed = self.indexed.max(*indexed);
-                while self
-                    .tail
-                    .first_key_value()
-                    .is_some_and(|(&k, _)| k <= self.indexed)
-                {
+                while self.tail.first_key_value().is_some_and(|(&k, _)| k <= self.indexed) {
                     self.tail.pop_first();
                 }
                 for (i, b) in entries.iter().enumerate() {
@@ -132,190 +67,93 @@ impl State {
             }
         }
     }
-}
-pub(super) struct Journal {
-    #[cfg(test)]
-    syncs: u64,
-    _lock: File,
-    dir: PathBuf,
-    data: File,
-    length: u64,
-    state: State,
-}
-fn record(v: &impl Serialize) -> io::Result<Vec<u8>> {
-    let mut b = Vec::new();
-    append_record(&mut b, v)?;
-    Ok(b)
-}
-fn append_record(buf: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
-    let start = buf.len();
-    buf.resize(start + 12, 0);
-    bincode::serialize_into(&mut *buf, value).map_err(invalid)?;
-    let frame = &mut buf[start..];
-    let n = frame.len() - 12;
-    if n == 0 || n > MAX_FRAME {
-        return Err(invalid("WAL voter record too large"));
-    }
-    let (len, bcrc) = (
-        (n as u32).to_le_bytes(),
-        crc32fast::hash(&frame[12..]).to_le_bytes(),
-    );
-    frame[..4].copy_from_slice(&len);
-    frame[4..8].copy_from_slice(&crc32fast::hash(&len).to_le_bytes());
-    frame[8..12].copy_from_slice(&bcrc);
-    buf.extend_from_slice(END_MARKER);
-    Ok(())
-}
-fn rest_all_zero(r: &mut impl Read) -> io::Result<bool> {
-    let mut buf = [0u8; 4096];
-    loop {
-        let k = r.read(&mut buf)?;
-        if k == 0 {
-            return Ok(true);
-        }
-        if buf[..k].iter().any(|&b| b != 0) {
-            return Ok(false);
-        }
     }
 }
-fn read_record(
-    r: &mut impl Read,
-    allow_zero_eof: bool,
-    has_footer: bool,
-) -> io::Result<Option<Vec<u8>>> {
+def_fns! {
+    fn record(v: &impl Serialize) -> io::Result<Vec<u8>> { let mut b = Vec::new(); append_record(&mut b, v)?; Ok(b) }
+    fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+        match r.read_exact(buf) { Ok(()) => Ok(true), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false), Err(e) => Err(e) }
+    }
+    fn append_record(buf: &mut Vec<u8>, value: &impl Serialize) -> io::Result<()> {
+        let st = buf.len();
+        buf.resize(st + 12, 0);
+        bincode::serialize_into(&mut *buf, value).map_err(inv)?;
+        let frame = &mut buf[st..];
+        let n = frame.len() - 12;
+        bail_if!(n == 0 || n > MAX_FRAME, inv("WAL voter record too large"));
+        let len = (n as u32).to_le_bytes();
+        (frame[..4].copy_from_slice(&len), frame[4..8].copy_from_slice(&crc32fast::hash(&len).to_le_bytes()));
+        let crc = crc32fast::hash(&frame[12..]).to_le_bytes();
+        frame[8..12].copy_from_slice(&crc);
+        buf.extend_from_slice(END_MARKER);
+        Ok(())
+    }
+    fn read_record(r: &mut impl Read, z_eof: bool, footer: bool) -> io::Result<Option<Vec<u8>>> {
     let mut h = [0u8; 12];
-    if let Err(e) = r.read_exact(&mut h) {
-        return if e.kind() == io::ErrorKind::UnexpectedEof {
-            Ok(None)
-        } else {
-            Err(e)
-        };
-    }
-    // BUG-23: an all-zero EOF tail from power-loss file extension is a torn uncommitted write, not record corruption.
-    if allow_zero_eof && h == [0u8; 12] {
-        return if rest_all_zero(r)? {
-            Ok(None)
-        } else {
-            Err(invalid("WAL voter record length"))
-        };
-    }
-    let n = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
+    ret_if!(!read_exact_or_eof(r, &mut h)?, Ok(None));
+    when!(z_eof && h == [0; 12] => return pick!(rest_all_zero(r)? => Ok(None) ; Err(inv("voter record len"))));
+    let n = u32_le(&h, 0) as usize;
     if crc32fast::hash(&h[..4]).to_le_bytes() != h[4..8] || n == 0 || n > MAX_FRAME {
-        // BUG-129: Unaligned v2 header straddling a sector boundary over preallocated zero extents
-        // leaves partial header bytes followed solely by zeros to EOF. Committed v2 records always
-        // end with non-zero `END_MARKER`, so `rest_all_zero(r)` cannot mask committed record damage.
-        if allow_zero_eof && has_footer && h[7] == 0 && h[8..12] == [0; 4] && rest_all_zero(r)? {
-            return Ok(None);
-        }
-        return Err(invalid("WAL voter record length"));
+        ret_if!(z_eof && footer && h[7] == 0 && h[8..12] == [0; 4] && rest_all_zero(r)?, Ok(None));
+        return Err(inv("WAL voter record length"));
     }
     let mut body = vec![0; n];
-    if let Err(e) = r.read_exact(&mut body) {
-        return if e.kind() == io::ErrorKind::UnexpectedEof {
-            Ok(None)
-        } else {
-            Err(e)
-        };
-    }
-    if has_footer {
-        let mut footer = [0u8; 8];
-        if let Err(e) = r.read_exact(&mut footer) {
-            return if e.kind() == io::ErrorKind::UnexpectedEof {
-                Ok(None)
-            } else {
-                Err(e)
-            };
-        }
-        if footer != *END_MARKER {
-            // BUG-109 + BUG-129: Multi-block torn write over preallocated zero extents leaves
-            // either an all-zero footer or a sector-straddling prefix of `END_MARKER` followed
-            // solely by zero bytes to EOF.
-            let z = footer.iter().position(|&b| b == 0).unwrap_or(8);
-            if allow_zero_eof
-                && footer[..z] == END_MARKER[..z]
-                && footer[z..].iter().all(|&b| b == 0)
-                && rest_all_zero(r)?
-            {
-                return Ok(None);
-            }
-            return Err(invalid("WAL voter record footer"));
+    ret_if!(!read_exact_or_eof(r, &mut body)?, Ok(None));
+    if footer {
+        let mut f = [0u8; 8];
+        ret_if!(!read_exact_or_eof(r, &mut f)?, Ok(None));
+        if f != *END_MARKER {
+            ret_if!(z_eof && crate::torn_zero_prefix(&f, END_MARKER, &[], r)?, Ok(None));
+            return Err(inv("WAL voter record footer"));
         }
     }
     if crc32fast::hash(&body).to_le_bytes() != h[8..12] {
-        // BUG-70: valid header + all-zero body to EOF on legacy v1 files is a torn tail.
-        if !has_footer && allow_zero_eof && body.iter().all(|&b| b == 0) && rest_all_zero(r)? {
-            return Ok(None);
-        }
-        return Err(invalid("WAL voter record checksum"));
+        ret_if!(!footer && z_eof && body.iter().all(|&b| b == 0) && rest_all_zero(r)?, Ok(None));
+        return Err(inv("WAL voter record checksum"));
     }
     Ok(Some(body))
 }
+}
 impl Journal {
+    def_fns! {
     pub(super) fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let lock = OpenOptions::new().write(true).create(true).truncate(false)
             .open(dir.join("voter.lock"))?;
         lock.try_lock()?;
-        let mut data = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("journal"))
-        {
+        let mut data = match OpenOptions::new().read(true).write(true).open(dir.join("journal")) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::checkpoint(
-                dir,
-                &State {
-                    volume: ulid::Ulid::new().0,
-                    scope: String::new(),
-                    promised: 0,
-                    accepted: 0,
-                    indexed: 0,
-                    tail: BTreeMap::new(),
-                },
-            )?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Self::checkpoint(dir, &State { volume: ulid::Ulid::new().0, ..Default::default() })?
+            }
             Err(e) => return Err(e),
         };
         data.seek(SeekFrom::Start(0))?;
-        let mut reader = BufReader::new(&data);
-        let mut magic = [0; 8];
-        reader.read_exact(&mut magic)?;
-        let has_footer = if magic == MAGIC {
-            true
-        } else if magic == LEGACY_MAGIC {
-            false
-        } else {
-            return Err(invalid("invalid WAL voter file"));
+        let (mut rd, mut magic) = (BufReader::new(&data), [0; 8]);
+        rd.read_exact(&mut magic)?;
+        let has_footer = match magic.as_slice() {
+            m if m == MAGIC => true,
+            m if m == LEGACY_MAGIC => false,
+            _ => return Err(inv("invalid WAL voter file")),
         };
-        let overhead = if has_footer { 20u64 } else { 12u64 };
-        let raw = read_record(&mut reader, false, has_footer)?
+        let ovh = pick!(has_footer => 20u64 ; 12u64);
+        let raw = read_record(&mut rd, false, has_footer)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-        let (mut state, mut end, len): (State, u64, u64) = (
-            bincode::deserialize(&raw).map_err(invalid)?,
-            8 + overhead + raw.len() as u64,
-            data.metadata()?.len(),
-        );
+        let mut state: State = bincode::deserialize(&raw).map_err(inv)?;
+        let (mut end, len) = (8 + ovh + raw.len() as u64, data.metadata()?.len());
         while end < len {
-            let Some(raw) = read_record(&mut reader, true, has_footer)? else {
-                break;
-            };
-            let cmd: Request = bincode::deserialize(&raw).map_err(invalid)?;
-            if matches!(state.apply(&cmd, &mut 0), Reply::Rejected | Reply::Gap) {
-                return Err(invalid("inconsistent WAL voter history"));
-            }
-            end += overhead + raw.len() as u64;
+            let raw = some_or!(read_record(&mut rd, true, has_footer)? => break);
+            let cmd: Request = bincode::deserialize(&raw).map_err(inv)?;
+            let bad = matches!(state.apply(&cmd, &mut 0), Reply::Rejected | Reply::Gap);
+            bail_if!(bad, inv("inconsistent WAL voter history"));
+            end += ovh + raw.len() as u64;
         }
-        drop(reader);
-        // Upgrade legacy v1 journal to v2 on open so future appends always write completion footers.
+        drop(rd);
         if !has_footer {
             data = Self::checkpoint(dir, &state)?;
             end = data.metadata()?.len();
         } else {
-            if end != len {
-                data.set_len(end)?;
-            }
+            when!(end != len => data.set_len(end)?);
             data.sync_all()?;
             preallocate_keep_size(&data, ROTATE_BYTES + ROTATE_JITTER_BYTES);
         }
@@ -323,91 +161,55 @@ impl Journal {
         Ok(Self {
             #[cfg(test)]
             syncs: 0,
-            _lock: lock,
-            dir: dir.to_owned(),
-            data,
-            length: end,
-            state,
+            _lock: lock, dir: dir.to_owned(), data, length: end, state,
         })
     }
     fn checkpoint(dir: &Path, state: &State) -> io::Result<File> {
         let p = dir.join("journal.next");
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(true)
-            .truncate(true)
-            .open(&p)?;
-        f.write_all(MAGIC)?;
-        f.write_all(&record(state)?)?;
-        f.sync_all()?;
+        let mut f = OpenOptions::new().create(true).write(true).read(true).truncate(true).open(&p)?;
+        (f.write_all(MAGIC)?, f.write_all(&record(state)?)?, f.sync_all()?);
         preallocate_keep_size(&f, ROTATE_BYTES + ROTATE_JITTER_BYTES);
         std::fs::rename(p, dir.join("journal"))?;
         File::open(dir)?.sync_all()?;
         Ok(f)
     }
     fn rotate_threshold(&self) -> u64 {
-        // BUG-140: stagger checkpoint rotation per voter volume across [16 MiB, 20 MiB)
-        // so all 3 voters never hit sync_all + fallocate + rename on the exact same wal_seq.
         ROTATE_BYTES + (self.state.volume as u64 % ROTATE_JITTER_BYTES)
     }
     pub(super) fn execute_batch<'a>(
-        &mut self,
-        requests: impl IntoIterator<Item = &'a Request>,
+        &mut self, requests: impl IntoIterator<Item = &'a Request>,
     ) -> io::Result<Reply> {
-        let (rotate, mut data, mut reply, mut txns, mut mutated) = (
-            self.length >= self.rotate_threshold(),
-            Vec::new(),
-            Reply::Rejected,
-            0,
-            false,
-        );
+        let rot = self.length >= self.rotate_threshold();
+        let (mut data, mut reply, mut txns, mut mutated) = (Vec::new(), Reply::Rejected, 0, false);
         #[cfg(test)]
         let mut frames = 0usize;
         for req in requests {
-            let (prev_promised, prev_scope_empty) =
-                (self.state.promised, self.state.scope.is_empty());
+            let (prev_p, prev_e) = (self.state.promised, self.state.scope.is_empty());
             reply = self.state.apply(req, &mut txns);
-            if matches!(reply, Reply::Gap | Reply::Rejected) {
-                break;
-            }
-            // BUG-140: an idempotent same-epoch reconnect Prepare changes no durable state
-            // (promised & scope are already fsynced on disk), so skip redundant disk append/fsync.
-            let changed = match req {
-                Request::Prepare { .. } => self.state.promised != prev_promised || prev_scope_empty,
-                Request::Append { .. } => true,
-            };
-            if changed {
+            brk_if!(matches!(reply, Reply::Gap | Reply::Rejected));
+            if matches!(req, Request::Append { .. }) || self.state.promised != prev_p || prev_e {
                 mutated = true;
-                if !rotate {
-                    append_record(&mut data, req)?;
-                }
+                when!(!rot => append_record(&mut data, req)?);
             }
             #[cfg(test)]
-            if matches!(req, Request::Append { .. }) {
-                frames += 1;
-            }
+            when!(matches!(req, Request::Append { .. }) => frames += 1);
         }
-        if !mutated {
-            return Ok(reply);
-        }
-        if rotate {
+        ret_if!(!mutated, Ok(reply));
+        if rot {
             self.data = Self::checkpoint(&self.dir, &self.state)?;
             self.length = self.data.metadata()?.len();
         } else {
-            self.data.write_all(&data)?;
-            self.data.sync_data()?;
+            (self.data.write_all(&data)?, self.data.sync_data()?);
             self.length += data.len() as u64;
         }
         #[cfg(test)]
-        if frames != 0 {
-            self.syncs += 1;
-        }
+        when!(frames != 0 => self.syncs += 1);
         Ok(reply)
     }
     #[cfg(test)]
     fn execute(&mut self, req: Request) -> io::Result<Reply> {
         self.execute_batch([&req])
+    }
     }
 }
 #[cfg(test)]

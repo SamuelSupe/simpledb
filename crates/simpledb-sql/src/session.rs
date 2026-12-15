@@ -1,237 +1,130 @@
+use parking_lot::Mutex;
 use simpledb_catalog::table_locks::{SESSION_ID, TableLocks};
-use simpledb_common::{Datum, DbError, DbResult, TenantContext, TenantId};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use simpledb_common::{Datum, Datum::Int64 as I, DbError as E, DbResult, TenantContext, TenantId};
+use simpledb_txn::LockMode;
+use std::collections::{BTreeMap, HashMap as H};
+use std::{sync::Arc, time::Duration, time::Instant};
 use uuid::Uuid;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
-const DEFAULT_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
-struct Session {
-    serial: Arc<tokio::sync::Mutex<()>>,
-    tenant: TenantId,
-    principal: String,
-    last_seen: Instant,
-    locks: HashMap<String, u32>,
-    sql_mode: String,
-}
+const IDLE: Duration = Duration::from_secs(3600);
+const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,";
+struct Sess(
+    Arc<tokio::sync::Mutex<()>>,
+    (TenantId, String),
+    Instant,
+    H<String, u32>,
+    String,
+);
 #[derive(Default)]
-pub struct Sessions {
-    entries: Mutex<HashMap<Uuid, Session>>,
-    table_locks: Arc<TableLocks>,
-}
-
-struct ReleaseOnError<'a> {
-    locks: &'a TableLocks,
-    id: Uuid,
-    success: bool,
-}
-impl Drop for ReleaseOnError<'_> {
+pub struct Sessions(Mutex<H<Uuid, Sess>>, Arc<TableLocks>);
+struct G<'a>(&'a TableLocks, Uuid, bool);
+impl Drop for G<'_> {
     fn drop(&mut self) {
-        if !self.success {
-            self.locks.release(self.id);
-        }
+        let _ = (!self.2).then(|| self.0.release(self.1));
     }
 }
-fn invalid() -> DbError {
-    DbError::SemanticError("invalid or expired SQL session".into())
+fn invalid() -> E {
+    E::SemanticError("invalid or expired SQL session".into())
 }
 impl Sessions {
     pub(crate) fn new(locks: Arc<TableLocks>) -> Self {
-        Self {
-            entries: Mutex::default(),
-            table_locks: locks,
-        }
+        Self(Mutex::default(), locks)
     }
-    pub fn open(&self, tenant: &TenantContext) -> DbResult<Uuid> {
-        let mut sessions = self.entries.lock().unwrap();
-        sessions.retain(|id, s| {
-            let live = s.last_seen.elapsed() < IDLE_TIMEOUT;
-            if !live {
-                self.table_locks.release(*id);
-            }
-            live
-        });
-        if sessions
-            .values()
-            .filter(|s| s.tenant == tenant.tenant_id)
-            .count()
-            >= tenant.quota.max_active_txns as usize
-        {
-            return Err(DbError::QueryLimitExceeded(
+    pub fn open(&self, t: &TenantContext) -> DbResult<Uuid> {
+        let mut m = self.0.lock();
+        m.retain(|id, s| s.2.elapsed() < IDLE || (self.1.release(*id), false).1);
+        if m.values().filter(|s| s.1.0 == t.tenant_id).count() >= t.quota.max_active_txns as usize {
+            return Err(E::QueryLimitExceeded(
                 "tenant SQL session limit reached".into(),
             ));
         }
-        let id = Uuid::new_v4();
-        sessions.insert(
-            id,
-            Session {
-                serial: Default::default(),
-                tenant: tenant.tenant_id,
-                principal: tenant.principal.clone(),
-                last_seen: Instant::now(),
-                locks: HashMap::new(),
-                sql_mode: DEFAULT_MODE.into(),
-            },
-        );
-        Ok(id)
+        let (id, o) = (Uuid::new_v4(), (t.tenant_id, t.principal.clone()));
+        let s = Sess(Arc::default(), o, Instant::now(), H::new(), M[..42].into());
+        (m.insert(id, s), Ok(id)).1
     }
-    fn touch(&self, tenant: &TenantContext, id: Uuid) -> DbResult<Arc<tokio::sync::Mutex<()>>> {
-        let mut sessions = self.entries.lock().unwrap();
-        let s = sessions
-            .get_mut(&id)
-            .filter(|s| {
-                s.tenant == tenant.tenant_id
-                    && s.principal == tenant.principal
-                    && s.last_seen.elapsed() < IDLE_TIMEOUT
-            })
-            .ok_or_else(invalid)?;
-        s.last_seen = Instant::now();
-        self.table_locks.refresh(id, s.last_seen + IDLE_TIMEOUT);
-        Ok(s.serial.clone())
+    fn touch(&self, t: &TenantContext, id: Uuid) -> DbResult<Arc<tokio::sync::Mutex<()>>> {
+        let (mut m, o) = (self.0.lock(), (t.tenant_id, &t.principal));
+        let ok = |s: &&mut Sess| (s.1.0, &s.1.1) == o && s.2.elapsed() < IDLE;
+        let s = m.get_mut(&id).filter(ok).ok_or_else(invalid)?;
+        s.2 = Instant::now();
+        (self.1.refresh(id, s.2 + IDLE), Ok(s.0.clone())).1
     }
     pub(crate) async fn run<T>(
         self: &Arc<Self>,
-        tenant: &TenantContext,
+        t: &TenantContext,
         id: Uuid,
+        timeout: Duration,
         f: impl Future<Output = DbResult<T>>,
     ) -> DbResult<T> {
-        // An UNLOCK or a failed request must not race a restore on the same connection.
-        let serial = self.touch(tenant, id)?;
-        let _request = match serial.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                let guard = serial.lock().await;
-                self.touch(tenant, id)?;
-                guard
-            }
-        };
-        let mut guard = ReleaseOnError {
-            locks: &self.table_locks,
-            id,
-            success: false,
-        };
-        let result = SESSION_ID
-            .scope(id, ACTIVE.scope((self.clone(), id), Box::pin(f)))
-            .await;
-        guard.success = result.is_ok();
-        result
+        let s = self.touch(t, id)?;
+        let to = || E::QueryLimitExceeded("query execution timeout exceeded".into());
+        let _r = tokio::time::timeout(timeout, s.lock())
+            .await
+            .map_err(|_| to())?;
+        let _ = self.touch(t, id)?;
+        let fut = ACTIVE.scope((self.clone(), id), Box::pin(f));
+        let (mut g, res) = (G(&self.1, id, false), SESSION_ID.scope(id, fut).await);
+        (g.2 = res.is_ok(), res).1
     }
-    pub fn close(&self, tenant: &TenantContext, id: Uuid) -> DbResult<()> {
-        let mut sessions = self.entries.lock().unwrap();
-        if sessions
-            .get(&id)
-            .is_some_and(|s| s.tenant != tenant.tenant_id || s.principal != tenant.principal)
-        {
-            return Err(invalid());
-        }
-        sessions.remove(&id);
-        self.table_locks.release(id);
-        Ok(())
+    pub fn close(&self, t: &TenantContext, id: Uuid) -> DbResult<()> {
+        let (mut m, o) = (self.0.lock(), (t.tenant_id, &t.principal));
+        let ok = m.get(&id).is_none_or(|s| (s.1.0, &s.1.1) == o);
+        let _ = (ok.then_some(()).ok_or_else(invalid)?, m.remove(&id));
+        Ok(self.1.release(id))
     }
     pub fn remove_tenant(&self, tid: TenantId) {
-        self.entries.lock().unwrap().retain(|id, s| {
-            if s.tenant == tid {
-                self.table_locks.release(*id);
-            }
-            s.tenant != tid
-        });
+        let mut m = self.0.lock();
+        m.retain(|id, s| s.1.0 != tid || (self.1.release(*id), false).1);
     }
 }
 tokio::task_local! { pub(crate) static ACTIVE: (Arc<Sessions>, Uuid); }
-pub(crate) fn set_table_locks(
-    db: &str,
-    tables: BTreeMap<String, simpledb_txn::LockMode>,
-) -> DbResult<()> {
-    with_session(|sessions, id| {
-        let s = &sessions[&id];
-        ACTIVE.with(|(registry, _)| {
-            if tables.is_empty() {
-                registry.table_locks.release(id);
-            } else {
-                registry
-                    .table_locks
-                    .install(id, s.tenant, db, tables, s.last_seen + IDLE_TIMEOUT);
-            }
-        });
-        Ok(())
-    })
+fn with_s<T>(f: impl FnOnce(&Sessions, &mut H<Uuid, Sess>, Uuid) -> DbResult<T>) -> DbResult<T> {
+    let e = |_| E::SemanticError("this operation requires X-DB-Session-ID".into());
+    let r = ACTIVE.try_with(|(r, id)| {
+        let mut s = r.0.lock();
+        s.contains_key(id).then_some(()).ok_or_else(invalid)?;
+        f(r, &mut s, *id)
+    });
+    r.map_err(e)?
 }
-fn with_session<T>(
-    f: impl FnOnce(&mut HashMap<Uuid, Session>, Uuid) -> DbResult<T>,
-) -> DbResult<T> {
-    ACTIVE
-        .try_with(|(reg, id)| {
-            let mut s = reg.entries.lock().unwrap();
-            if !s.contains_key(id) {
-                return Err(invalid());
-            }
-            f(&mut s, *id)
-        })
-        .map_err(|_| DbError::SemanticError("this operation requires X-DB-Session-ID".into()))?
+pub(crate) fn set_table_locks(db: &str, t: BTreeMap<String, LockMode>) -> DbResult<()> {
+    with_s(|r, s, id| {
+        if t.is_empty() {
+            Ok(r.1.release(id))
+        } else {
+            r.1.install(id, s[&id].1.0, db, t, s[&id].2 + IDLE)
+        }
+    })
 }
 pub(crate) fn sql_mode() -> String {
-    with_session(|s, id| Ok(s[&id].sql_mode.clone())).unwrap_or_else(|_| DEFAULT_MODE.into())
+    with_s(|_, s, id| Ok(s[&id].4.clone())).unwrap_or_else(|_| M[..42].into())
 }
 pub(crate) fn set_mode(value: &str) -> DbResult<()> {
-    let mode = value.to_ascii_uppercase();
-    if mode.split(',').any(|s| {
-        !matches!(
-            s.trim(),
-            "" | "STRICT_TRANS_TABLES" | "STRICT_ALL_TABLES" | "NO_ENGINE_SUBSTITUTION"
-        )
-    }) {
-        return Err(DbError::Unsupported(format!(
-            "unsupported SQL mode {value}"
-        )));
+    let m = value.to_ascii_uppercase();
+    if m.split(',').any(|s| M.split(',').all(|x| x != s.trim())) {
+        return Err(E::Unsupported(format!("unsupported SQL mode {value}")));
     }
-    with_session(|s, id| {
-        s.get_mut(&id).unwrap().sql_mode = mode;
-        Ok(())
-    })
+    with_s(|_, s, id| Ok(s.get_mut(&id).unwrap().4 = m))
 }
-pub(crate) fn named_lock(acquire: bool, args: &[Datum]) -> DbResult<Datum> {
-    if args.len() != if acquire { 2 } else { 1 } {
-        return Err(DbError::SemanticError(
-            "invalid named lock arguments".into(),
-        ));
-    }
-    if args.iter().any(Datum::is_null) {
-        return Ok(Datum::Null);
-    }
-    if acquire && args[1].as_i64() != Some(0) {
-        return Err(DbError::Unsupported(
-            "GET_LOCK supports a zero timeout".into(),
-        ));
-    }
-    let name = args[0]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.chars().count() <= 64)
-        .ok_or_else(|| DbError::SemanticError("lock name must contain 1 to 64 characters".into()))?
-        .to_lowercase();
-    with_session(|sessions, id| {
-        let tenant = sessions[&id].tenant;
-        if sessions.iter().any(|(&sid, s)| {
-            sid != id
-                && s.tenant == tenant
-                && s.last_seen.elapsed() < IDLE_TIMEOUT
-                && s.locks.contains_key(&name)
-        }) {
-            return Ok(Datum::Int64(0));
+pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
+    let (s, u) = (E::SemanticError, E::Unsupported);
+    let name = match (args, args.first().and_then(Datum::as_str)) {
+        _ if args.len() != 1 + acq as usize => Err(s("invalid named lock arguments".into())),
+        _ if args.iter().any(Datum::is_null) => return Ok(Datum::Null),
+        ([_, t], _) if t.as_i64() != Some(0) => Err(u("GET_LOCK supports a zero timeout".into())),
+        (_, Some(n)) if !n.is_empty() && n.chars().count() <= 64 => Ok(n.to_lowercase()),
+        _ => Err(s("lock name must contain 1 to 64 characters".into())),
+    }?;
+    with_s(|_, m, id| {
+        let busy = m.iter().any(|(&k, v)| {
+            k != id && v.1.0 == m[&id].1.0 && v.2.elapsed() < IDLE && v.3.contains_key(&name)
+        });
+        let l = &mut m.get_mut(&id).unwrap().3;
+        match (busy, acq, l.get(&name).copied().unwrap_or(0)) {
+            (true, _, _) => Ok(I(0)),
+            (_, true, u32::MAX) => Err(E::DataOutOfRange("lock count overflow".into())),
+            (_, false, 0) => Ok(Datum::Null),
+            (_, false, 1) => Ok((l.remove(&name), I(1)).1),
+            (_, a, c) => Ok((l.insert(name, if a { c + 1 } else { c - 1 }), I(1)).1),
         }
-        let locks = &mut sessions.get_mut(&id).unwrap().locks;
-        if acquire {
-            let c = locks.entry(name).or_default();
-            *c = c
-                .checked_add(1)
-                .ok_or_else(|| DbError::DataOutOfRange("lock count overflow".into()))?;
-        } else if let Some(c) = locks.get_mut(&name) {
-            *c -= 1;
-            if *c == 0 {
-                locks.remove(&name);
-            }
-        } else {
-            return Ok(Datum::Null);
-        }
-        Ok(Datum::Int64(1))
     })
 }

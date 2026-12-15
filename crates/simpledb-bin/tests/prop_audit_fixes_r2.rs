@@ -341,11 +341,19 @@ proptest! {
                 g.lock_and_get_latest(&eng, &scoped, tm2.lock_manager(), k2, LockMode::Exclusive)
                     .await
             });
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = txn_mgr.kill_tx(t2.tx_id).await;
+            // A fixed delay can kill t2 before lock_tx runs on a busy host.
+            // Exercise cancellation only after the lock manager queued it.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !lm.snapshot_diagnostics().entries.iter().any(|e|
+                    e.waiters.iter().any(|w| w.tx_id == t2_id)
+                ) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("t2 was never queued behind t1");
+            assert!(txn_mgr.kill_tx(t2.tx_id).await.unwrap());
             txn_mgr.rollback(tc.tenant_id, t1.tx_id).await.unwrap();
             let wres = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap();
-            assert!(wres.is_err(), "killed waiter must fail, got {wres:?}");
+            assert!(matches!(wres, Err(simpledb_common::DbError::TransactionNotFound(_))), "killed waiter must fail, got {wres:?}");
             let (t3, _) = txn_mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
             lm.lock(t3.tx_id, key.clone(), LockMode::Exclusive, Duration::from_secs(1))
                 .await

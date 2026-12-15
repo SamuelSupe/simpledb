@@ -1,178 +1,82 @@
 use crate::executor::{ExecCtx, classify_functional_or_mv_index};
-use crate::expr::{
-    RowScope, cmp_datum_collation, datum_to_jsonb, eval_expr, expr_collation, ident_name,
-    normalize_datum_for_collation, object_name_last,
-};
-use crate::parser::parse_sql;
+use crate::{expr::*, parser::parse_sql};
 use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use rust_decimal::prelude::ToPrimitive;
-use simpledb_catalog::{
-    ColumnDef, IndexDef, IndexKind, IndexState, InvertedIndexOptions, TableSchema,
-};
-use simpledb_common::codec::{
-    BlobRef, StoredCell, decode_row_datums, encode_blob_key, encode_datum_memcomparable,
-    encode_index_key, encode_inverted_index_key, encode_pk_suffix, encode_row_cells,
-    encode_row_key_from_pk_bytes, encode_table_row_prefix, prefix_end,
-};
-use simpledb_common::jsonb::{CanonicalJsonVal, Jsonb};
-use simpledb_common::types::CanonicalNum;
-use simpledb_common::{Collation, DataType, Datum, DbError, DbResult, Lsn, Row};
-use simpledb_txn::{LockMode, Transaction};
-use sqlparser::ast::{CreateIndex, Expr, visit_expressions};
-use std::cmp::Ordering;
+use simpledb_catalog::{ColumnDef as Col, IndexDef as Idx, IndexKind as IK, IndexState as IS};
+use simpledb_catalog::{InvertedIndexOptions as InvOpts, TableSchema as Schema};
+use simpledb_common::codec::{BlobRef, StoredCell as Cell, *};
+use simpledb_common::jsonb::{CanonicalJsonVal as JV, Jsonb, JsonbRef};
+use simpledb_common::{Collation as C, DataType as DT, Datum as D, types::CanonicalNum, *};
+use simpledb_txn::{LockMode, Transaction as Tx};
+use sqlparser::ast::{CreateIndex as CreateIdx, Expr as E, IndexOption, SelectItem, SetExpr};
+use sqlparser::ast::{Statement, visit_expressions};
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::ops::ControlFlow;
-use std::sync::{Arc, OnceLock};
-static EXPR_PARSE_CACHE: OnceLock<DashMap<String, Arc<Expr>>> = OnceLock::new();
-pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<Expr>> {
-    let cache = EXPR_PARSE_CACHE.get_or_init(DashMap::new);
-    if let Some(hit) = cache.get(expr_sql) {
-        return Ok(hit.value().clone());
-    }
-    if let Some(sqlparser::ast::Statement::Query(q)) =
-        parse_sql(&format!("SELECT {expr_sql}"))?.into_iter().next()
-        && let sqlparser::ast::SetExpr::Select(sel) = *q.body
-        && let Some(sqlparser::ast::SelectItem::UnnamedExpr(e)) = sel.projection.into_iter().next()
-    {
-        let arc = Arc::new(e);
-        if cache.len() < 8_192 {
-            cache.insert(expr_sql.to_string(), arc.clone());
-        }
-        return Ok(arc);
-    }
-    Err(DbError::SyntaxError(format!(
-        "invalid SQL expression: {expr_sql}"
-    )))
-}
-/// Shared column-aware cast (BUG-39d: handles CI ENUM matching & non-strict SQL mode across DML, triggers, and FK cascades).
-pub(crate) fn cast_column(value: &Datum, col: &ColumnDef) -> DbResult<Datum> {
-    if let DataType::Enum(labels) = &col.data_type
-        && !value.is_null()
-    {
-        if let Some(s) = value.as_str() {
-            if let Some((i, label)) = labels.iter().enumerate().find(|(_, l)| {
-                cmp_datum_collation(
-                    &Datum::String((*l).clone()),
-                    &Datum::String(s.into()),
-                    col.collation,
-                ) == Ordering::Equal
-            }) {
-                return Ok(Datum::Enum((i + 1) as u16, label.clone()));
-            }
-            if let Ok(n) = s.parse::<i64>()
-                && let Ok(v) = Datum::Int64(n).cast_to(&col.data_type)
-            {
-                return Ok(v);
-            }
-        }
-        let cast = value.cast_to(&col.data_type);
-        return if cast.is_err()
-            && !crate::session::sql_mode()
-                .split(',')
-                .any(|m| m.trim().starts_with("STRICT_"))
-        {
-            Ok(Datum::Enum(0, String::new()))
-        } else {
-            cast
-        };
-    }
-    value.cast_to(&col.data_type)
-}
-pub fn parse_inverted_index_options(
-    opts: &[sqlparser::ast::IndexOption],
-) -> DbResult<InvertedIndexOptions> {
-    for o in opts {
-        if let sqlparser::ast::IndexOption::Comment(c) = o
-            && let Some(raw) = c.strip_prefix("smdb_inv:")
-        {
-            return serde_json::from_str(raw).map_err(|e| {
-                DbError::SemanticError(format!("invalid inverted index options: {e}"))
-            });
-        }
-    }
-    Ok(InvertedIndexOptions::default())
-}
-pub fn build_index_def(
-    schema: &TableSchema,
-    ci: &CreateIndex,
-    inverted_hint: bool,
-    state: IndexState,
-) -> DbResult<IndexDef> {
-    let idx_name = ci
-        .name
-        .as_ref()
-        .map(object_name_last)
-        .unwrap_or_else(|| format!("idx_{}", schema.next_index_id));
-    let is_inv = inverted_hint
-        || ci.using.as_ref().is_some_and(|u| {
-            let s = u.to_string().to_ascii_uppercase();
-            s.contains("INVERTED") || s.contains("GIN")
-        });
-    let (kind, columns) = if is_inv || ci.columns.len() != 1 {
-        let cols: Vec<String> = ci
-            .columns
-            .iter()
-            .map(|c| c.column.expr.to_string().trim_matches('`').into())
-            .collect();
-        for (i, c) in cols.iter().enumerate() {
-            if schema.column_index(c).is_none() {
-                return Err(DbError::ColumnNotFound(c.clone()));
-            }
-            if cols[..i].iter().any(|p| p.eq_ignore_ascii_case(c)) {
-                return Err(DbError::SemanticError(format!(
-                    "duplicate column '{c}' in index '{idx_name}'"
-                )));
-            }
-        }
-        if is_inv {
-            if cols.len() != 1 {
-                return Err(DbError::Unsupported(
-                    "inverted index must reference a single JSON column".into(),
-                ));
-            }
-            let ci_col = schema.column_index(&cols[0]).unwrap();
-            if schema.columns[ci_col].data_type != DataType::Json {
-                return Err(DbError::SemanticError(format!(
-                    "inverted index requires a JSON column, got {} for '{}'",
-                    schema.columns[ci_col].data_type, cols[0]
-                )));
-            }
-        }
-        (
-            if is_inv {
-                IndexKind::Inverted(InvertedIndexOptions::default())
-            } else {
-                IndexKind::BTree
-            },
-            cols,
-        )
-    } else {
-        match &ci.columns[0].column.expr {
-            Expr::Identifier(id) => {
-                let cn = ident_name(id);
-                if schema.column_index(&cn).is_none() {
-                    return Err(DbError::ColumnNotFound(cn));
-                }
-                (IndexKind::BTree, vec![cn])
-            }
-            Expr::Nested(inner) => classify_functional_or_mv_index(inner)?,
-            other => classify_functional_or_mv_index(other)?,
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    cell::RefCell,
+    cmp::Ordering::Equal,
+    ops::ControlFlow::*,
+    sync::{Arc, OnceLock},
+};
+type DecRow = (Row, Vec<(usize, BlobRef)>);
+type RdCtx<'a> = (&'a ExecCtx<'a>, Option<&'a Tx>, &'a Schema, &'a [u8]);
+macro_rules! go {
+    (bail $c:expr => $e:expr) => {
+        if $c {
+            return Err($e);
         }
     };
-    if ci.unique && matches!(kind, IndexKind::Inverted(_) | IndexKind::MultiValued { .. }) {
-        return Err(DbError::Unsupported(
-            "UNIQUE is not supported on inverted or multi-valued indexes".into(),
-        ));
-    }
-    Ok(IndexDef {
-        index_id: schema.next_index_id,
-        name: idx_name,
-        columns,
-        is_unique: ci.unique,
-        kind,
-        state,
-    })
+    (ret let $p:pat = $e:expr => $v:expr) => {
+        if let $p = $e {
+            return $v;
+        }
+    };
+    (ret $c:expr => $v:expr) => {
+        if $c {
+            return $v;
+        }
+    };
+    (cont $c:expr) => {
+        if $c {
+            continue;
+        }
+    };
+    (do let $p:pat = $e:expr => $s:expr) => {
+        if let $p = $e {
+            $s;
+        }
+    };
+    (do $c:expr => $s:expr) => {
+        if $c {
+            $s;
+        }
+    };
+    (for $p:pat in $it:expr => $s:expr) => {
+        for $p in $it {
+            $s;
+        }
+    };
+    (some $e:expr => $d:expr) => {
+        match $e {
+            Some(v) => v,
+            None => $d,
+        }
+    };
+    (iff $c:expr => $t:expr, $f:expr) => {
+        if $c { $t } else { $f }
+    };
+}
+macro_rules! fns {
+    () => {};
+    ($v:vis fn $n:ident($($p:tt)*) -> $r:ty => $b:block; $($t:tt)*) => {
+        $v fn $n($($p)*) -> $r $b
+        fns!($($t)*);
+    };
+    ($v:vis async fn $n:ident($($p:tt)*) -> $r:ty => $b:block; $($t:tt)*) => {
+        $v async fn $n($($p)*) -> $r $b
+        fns!($($t)*);
+    };
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobReadMode {
@@ -180,892 +84,462 @@ pub enum BlobReadMode {
     Latest,
     At(Lsn),
 }
+use self::BlobReadMode as BRM;
 impl From<bool> for BlobReadMode {
-    #[inline]
     fn from(cur: bool) -> Self {
         if cur { Self::Latest } else { Self::Snapshot }
     }
 }
-pub fn generated_col_eval_order(columns: &[ColumnDef]) -> DbResult<Vec<usize>> {
-    let gen_indices: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.generated.is_some().then_some(i))
-        .collect();
-    if gen_indices.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (n, is_gen) = (
-        columns.len(),
-        columns
-            .iter()
-            .map(|c| c.generated.is_some())
-            .collect::<Vec<_>>(),
-    );
-    let (mut rev, mut indeg) = (vec![Vec::new(); n], vec![0usize; n]);
-    for &gi in &gen_indices {
-        let pe = parse_single_expr(&columns[gi].generated.as_ref().unwrap().expr_sql)?;
-        let mut seen = HashSet::new();
-        if let ControlFlow::Break(err) = visit_expressions(&*pe, |e| {
-            let cname = match e {
-                Expr::Identifier(id) => Some(id.value.as_str()),
-                Expr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
-                _ => None,
-            };
-            if let Some(cn) = cname
-                && let Some(di) = columns.iter().position(|c| c.name.eq_ignore_ascii_case(cn))
-            {
-                if di == gi {
-                    return ControlFlow::Break(DbError::SemanticError(format!(
-                        "generated column '{}' cannot reference itself",
-                        columns[gi].name
-                    )));
-                }
-                if is_gen[di] && seen.insert(di) {
-                    rev[di].push(gi);
-                    indeg[gi] += 1;
-                }
+static EXPR_PARSE_CACHE: OnceLock<DashMap<String, Arc<E>>> = OnceLock::new();
+struct CompiledEval(RowScope, Vec<(usize, bool, Arc<E>)>);
+fns! {
+fn sem(m: impl Into<String>) -> DbError => { DbError::SemanticError(m.into()) };
+async fn tx_p(c: &ExecCtx<'_>, t: &mut Tx, k: Bytes, v: Bytes) -> DbResult<()> =>
+    { t.put(c.engine, c.scoped, c.lock_mgr, k, v).await };
+async fn tx_d(c: &ExecCtx<'_>, t: &mut Tx, k: Bytes) -> DbResult<()> =>
+    { t.delete(c.engine, c.scoped, c.lock_mgr, k).await };
+async fn tx_l(c: &ExecCtx<'_>, t: &mut Tx, k: Bytes) -> DbResult<Option<Bytes>> =>
+    { t.lock_and_get_latest(c.engine, c.scoped, c.lock_mgr, k, LockMode::Exclusive).await };
+fn col_mask(s: &Schema, n: Option<&HashSet<u16>>) -> Option<Vec<bool>> =>
+    { n.map(|ids| s.columns.iter().map(|c| ids.contains(&c.col_id)).collect()) };
+pub fn table_scope(s: &Schema, a: Option<&str>) -> RowScope => {
+    let cs: Vec<_> = s.columns.iter().map(|c| (c.name.clone(), c.collation)).collect();
+    RowScope::from_names_with_collations(Some(a.unwrap_or(&s.name).into()), &cs)
+};
+pub fn encode_table_pk_suffix(s: &Schema, r: &[D]) -> Bytes => {
+    let f = |&i: &usize| normalize_datum_for_collation(&r[i], s.columns[i].collation);
+    encode_pk_suffix(&s.pk_col_indices().iter().map(f).collect::<Vec<_>>())
+};
+pub fn populate_generated_columns(s: &Schema, r: &mut Row) -> DbResult<()> =>
+    { eval_gen_cols(s, r, false, None) };
+pub fn parse_inverted_index_options(opts: &[IndexOption]) -> DbResult<InvOpts> => {
+    let Some(r) = opts.iter().find_map(|o| match o {
+        IndexOption::Comment(c) => c.strip_prefix("smdb_inv:"), _ => None,
+    }) else { return Ok(InvOpts::default()) };
+    serde_json::from_str(r).map_err(|e| sem(format!("invalid inverted index options: {e}")))
+};
+pub fn build_index_def(s: &Schema, ci: &CreateIdx, inv: bool, st: IS) -> DbResult<Idx> => {
+    let id = s.next_index_id;
+    let name = ci.name.as_ref().map_or_else(|| format!("idx_{id}"), object_name_last);
+    let u = ci.using.as_ref().map(|u| u.to_string().to_ascii_uppercase()).unwrap_or_default();
+    let is_inv = inv || u.contains("INVERTED") || u.contains("GIN");
+    let (kind, columns) = match (is_inv, ci.columns.as_slice()) {
+        (false, [c]) if !matches!(c.column.expr, E::Identifier(_)) =>
+            classify_functional_or_mv_index(match &c.column.expr { E::Nested(i) => i, o => o })?,
+        _ => {
+            let cols: Vec<String> = ci.columns.iter().map(|c| match &c.column.expr {
+                E::Identifier(id) => ident_name(id), o => o.to_string().trim_matches('`').into(),
+            }).collect();
+            for (i, c) in cols.iter().enumerate() {
+                go!(bail s.column_index(c).is_none() => DbError::ColumnNotFound(c.clone()));
+                go!(bail cols[..i].iter().any(|p| p.eq_ignore_ascii_case(c)) =>
+                    sem(format!("duplicate column '{c}' in index '{name}'")));
             }
-            ControlFlow::Continue(())
-        }) {
-            return Err(err);
+            if is_inv {
+                let m1 = "inverted index must reference a single JSON column";
+                go!(bail cols.len() != 1 => DbError::Unsupported(m1.into()));
+                let (c0, dt) = (&cols[0], &s.columns[s.column_index(&cols[0]).unwrap()].data_type);
+                let m2 = format!("inverted index requires a JSON column, got {dt} for '{c0}'");
+                go!(bail *dt != DT::Json => sem(m2));
+            }
+            (go!(iff is_inv => IK::Inverted(InvOpts::default()), IK::BTree), cols)
+        }
+    };
+    let no_u = ci.unique && matches!(kind, IK::Inverted(_) | IK::MultiValued { .. });
+    let um = "UNIQUE is not supported on inverted or multi-valued indexes";
+    go!(bail no_u => DbError::Unsupported(um.into()));
+    Ok(Idx { index_id: id, name, columns, is_unique: ci.unique, is_global: false, kind, state: st })
+};
+pub async fn decode_row_from_cells(c: &ExecCtx<'_>, tx: Option<&Tx>, s: &Schema, epk: &[u8],
+    cs: &[Cell], need: Option<&HashSet<u16>>, mode: impl Into<BlobReadMode>) -> DbResult<Row> => {
+    let (mut row, mut bs) = (vec![D::Null; s.columns.len()], Vec::new());
+    let ok = |id| need.is_none_or(|n| n.contains(&id));
+    for (i, x) in cs.iter().take(s.columns.len()).enumerate() {
+        go!(do let Cell::Inline(d) = x => row[i] = d.clone());
+        go!(do let Cell::BlobRef(r) = x => go!(do ok(r.col_id) => bs.push((i, r.clone()))));
+    }
+    finish_row((c, tx, s, epk), (row, bs), col_mask(s, need).as_deref(), mode.into()).await
+};
+pub async fn decode_row_with_mask(c: &ExecCtx<'_>, tx: Option<&Tx>, s: &Schema, epk: &[u8],
+    raw: &Bytes, m: &[bool], mode: impl Into<BlobReadMode>) -> DbResult<Row> => {
+    let dr = decode_row_datums(raw, s.columns.len(), Some(m))?;
+    finish_row((c, tx, s, epk), dr, Some(m), mode.into()).await
+};
+pub async fn decode_row_with_pruning(c: &ExecCtx<'_>, tx: Option<&Tx>, s: &Schema, epk: &[u8],
+    raw: &Bytes, need: Option<&HashSet<u16>>, mode: impl Into<BlobReadMode>) -> DbResult<Row> => {
+    let mask = col_mask(s, need);
+    let dr = decode_row_datums(raw, s.columns.len(), mask.as_deref())?;
+    finish_row((c, tx, s, epk), dr, mask.as_deref(), mode.into()).await
+};
+// BUG-36: ON DUPLICATE KEY UPDATE checks Ready | WriteOnly; REPLACE INTO checks Ready only.
+pub async fn find_unique_conflict_pk(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row)
+    -> DbResult<Option<Bytes>> => { Ok(conflicts(c, tx, s, r, true).await?.into_iter().next()) };
+pub async fn find_all_unique_conflict_pks(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row)
+    -> DbResult<Vec<Bytes>> => { conflicts(c, tx, s, r, false).await };
+async fn conflicts(c: &ExecCtx<'_>, t: &mut Tx, s: &Schema, r: &Row, w: bool)
+    -> DbResult<Vec<Bytes>> => {
+    let (tid, mut out) = (c.scoped.tenant_id(), Vec::new());
+    for idx in &s.indexes {
+        let ok = (idx.state == IS::Ready || (w && idx.state == IS::WriteOnly))
+            && idx.is_unique && matches!(idx.kind, IK::BTree | IK::Functional { .. });
+        go!(cont !ok);
+        let (vals, _) = eval_idx(s, idx, r)?;
+        go!(cont vals.iter().any(D::is_null));
+        let k = encode_index_key(tid, s.table_id, idx.index_id, &vals, None);
+        let ex = go!(some tx_l(c, t, k).await? => continue);
+        go!(do !out.contains(&ex) => out.push(ex));
+    }
+    Ok(out)
+};
+pub async fn apply_row_update(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, old_epk: &[u8],
+    old_r: &Row, old_c: &[Cell], new_r: &Row) -> DbResult<i64> => {
+    let new_epk = encode_table_pk_suffix(s, new_r);
+    if new_epk.as_ref() != old_epk {
+        let rk = encode_row_key_from_pk_bytes(c.tenant.tenant_id, s.table_id, &new_epk);
+        go!(bail tx_l(c, tx, rk).await?.is_some() => DbError::DuplicateKey("PRIMARY".into()));
+        delete_row_and_indexes(c, tx, s, old_r, old_c).await?;
+        return write_row_and_indexes_with_epk(c, tx, s, new_r, None, Some(&new_epk)).await;
+    }
+    write_row_and_indexes_with_epk(c, tx, s, new_r, Some((old_r, old_c)), Some(old_epk)).await
+};
+pub async fn write_row_and_indexes(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row,
+    old: Option<(&Row, &[Cell])>) -> DbResult<i64> =>
+    { write_row_and_indexes_with_epk(c, tx, s, r, old, None).await };
+pub async fn write_row_and_indexes_with_epk(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row,
+    old: Option<(&Row, &[Cell])>, pre: Option<&[u8]>) -> DbResult<i64> => {
+    let (tid, tbl) = (c.scoped.tenant_id(), s.table_id);
+    let owned = pre.is_none().then(|| encode_table_pk_suffix(s, r));
+    let epk: &[u8] = pre.unwrap_or_else(|| owned.as_deref().unwrap());
+    let bkey = |cid| encode_blob_key(tid, tbl, epk, cid);
+    let (mut delta, mut cells) = (0i64, Vec::with_capacity(s.columns.len()));
+    for (i, col) in s.columns.iter().enumerate() {
+        match (col.generated.as_ref().is_some_and(|g| !g.stored), &r[i]) {
+            (true, _) => cells.push(Cell::Inline(D::Null)),
+            (false, D::Jsonb(jb)) if jb.len() > s.blob_inline_threshold_bytes => {
+                let (col_id, byte_len) = (col.col_id, jb.len() as u32);
+                let nr = BlobRef { col_id, byte_len, fingerprint: jb.fingerprint() };
+                let same = old.is_some_and(|(or, oc)|
+                    matches!(oc.get(i), Some(Cell::BlobRef(x)) if x == &nr)
+                    && matches!(&or[i], D::Jsonb(oj) if oj.as_bytes() == jb.as_bytes()));
+                if !same {
+                    delta += jb.len() as i64;
+                    tx_p(c, tx, bkey(col_id), jb.as_bytes().clone()).await?;
+                }
+                cells.push(Cell::BlobRef(nr));
+            }
+            (false, val) => {
+                if let Some((_, oc)) = old && let Some(Cell::BlobRef(x)) = oc.get(i) {
+                    delta -= x.byte_len as i64;
+                    tx_d(c, tx, bkey(x.col_id)).await?;
+                }
+                cells.push(Cell::Inline(val.clone()));
+            }
         }
     }
-    let (mut q, mut order) = (
-        gen_indices
-            .iter()
-            .copied()
-            .filter(|&gi| indeg[gi] == 0)
-            .collect::<VecDeque<_>>(),
-        Vec::with_capacity(gen_indices.len()),
-    );
+    let or = old.map(|x| x.0);
+    go!(for idx in &s.indexes => maintain_index_entry(c, tx, s, idx, epk, Some(r), or).await?);
+    let pay = try_encode_row_cells(&cells)?;
+    delta += pay.len() as i64;
+    tx_p(c, tx, encode_row_key_from_pk_bytes(tid, tbl, epk), pay).await?;
+    Ok(delta)
+};
+pub async fn delete_row_and_indexes(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r: &Row,
+    old_c: &[Cell]) -> DbResult<()> => {
+    let (tid, tbl, epk) = (c.scoped.tenant_id(), s.table_id, encode_table_pk_suffix(s, r));
+    let bk = |id| encode_blob_key(tid, tbl, &epk, id);
+    go!(for l in old_c => go!(do let Cell::BlobRef(b) = l => tx_d(c, tx, bk(b.col_id)).await?));
+    go!(for i in &s.indexes => maintain_index_entry(c, tx, s, i, &epk, None, Some(r)).await?);
+    tx_d(c, tx, encode_row_key_from_pk_bytes(tid, tbl, &epk)).await
+};
+pub async fn maintain_index_entry(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, idx: &Idx, epk: &[u8],
+    new_r: Option<&Row>, old_r: Option<&Row>) -> DbResult<()> => {
+    let (tid, tbl, iid, u) = (c.scoped.tenant_id(), s.table_id, idx.index_id, idx.is_unique);
+    let inv_k = |pid, v: &JV| encode_inverted_index_key(tid, tbl, iid, pid, v, epk);
+    match &idx.kind {
+        IK::BTree | IK::Functional { .. } => {
+            let norm_ci = (!u && matches!(idx.kind, IK::BTree) && idx.columns.len() == 1)
+                .then(|| s.column_index(&idx.columns[0])).flatten().filter(|&i|
+                    matches!(s.columns[i].data_type, DT::Varchar(_) | DT::Text)
+                    && s.columns[i].collation.normalizes_keys());
+            let mk = |r: Option<&Row>| -> DbResult<Option<(Bytes, Bytes)>> {
+                let row = go!(some r => return Ok(None));
+                let (vals, origs) = eval_idx(s, idx, row)?;
+                go!(ret u && vals.iter().any(D::is_null) => Ok(None));
+                let k = encode_index_key(tid, tbl, iid, &vals, (!u).then_some(epk));
+                let v = if u { Bytes::copy_from_slice(epk) } else if let Some(ci) = norm_ci
+                    && let (D::String(o), Some(D::String(n))) = (&row[ci], vals.first())
+                {
+                    go!(iff o == n => Bytes::from_static(&[1]),
+                        Bytes::from([&[2u8][..], o.as_bytes()].concat()))
+                } else { origs };
+                Ok(Some((k, v)))
+            };
+            let (okv, nkv) = (mk(old_r)?, mk(new_r)?);
+            go!(ret okv == nkv => Ok(()));
+            if let Some((ok, _)) = okv && nkv.as_ref().is_none_or(|(nk, _)| nk != &ok) {
+                go!(do !u || tx_l(c, tx, ok.clone()).await?.is_some_and(|e| &*e == epk) =>
+                    tx_d(c, tx, ok).await?);
+            }
+            if let Some((nk, nv)) = nkv {
+                go!(bail u && tx_l(c, tx, nk.clone()).await?.is_some_and(|e| &*e != epk) =>
+                    DbError::DuplicateKey(idx.name.clone()));
+                tx_p(c, tx, nk, nv).await?;
+            }
+        }
+        IK::MultiValued { expr_sql: es, elem_type: et } => {
+            let mv = |r: Option<&Row>| r.map_or(Ok(BTreeSet::new()), |r| eval_mv(s, es, et, r));
+            let (oe, ne) = (mv(old_r)?, mv(new_r)?);
+            go!(for x in oe.difference(&ne) => tx_d(c, tx, inv_k(0, x)).await?);
+            go!(for x in ne.difference(&oe) => tx_p(c, tx, inv_k(0, x), Bytes::new()).await?);
+        }
+        IK::Inverted(o) => {
+            let ci = go!(some idx.columns.first().and_then(|n| s.column_index(n)) => return Ok(()));
+            let (md, ex) = (o.max_depth, &o.exclude_paths);
+            fn jr(r: Option<&Row>, ci: usize) -> Option<&Jsonb> {
+                match &r?[ci] { D::Jsonb(j) => Some(j), _ => None }
+            }
+            let ext = |j: &Jsonb| j.extract_leaves(md, ex).into_iter().collect::<Vec<_>>();
+            let (rem, add) = match (jr(old_r, ci), jr(new_r, ci)) {
+                (Some(a), Some(b)) if a.as_bytes() == b.as_bytes() => return Ok(()),
+                (Some(a), Some(b)) => Jsonb::diff_leaves(a, b, md, ex),
+                (Some(a), None) => (ext(a), Vec::new()),
+                (None, Some(b)) => (Vec::new(), ext(b)),
+                (None, None) => return Ok(()),
+            };
+            for (p, v) in rem {
+                let pid = c.catalog.lookup_path_id(tid, tbl, iid, &p, Some(tx)).await?;
+                go!(do let Some(id) = pid => tx_d(c, tx, inv_k(id, &v)).await?);
+            }
+            go!(ret add.is_empty() => Ok(()));
+            let ns: Vec<_> = add.iter().map(|(p, _)| p.as_str()).collect();
+            let pids = c.catalog.get_or_alloc_path_ids_batch(tid, tbl, iid, &ns).await?;
+            let it = add.into_iter().zip(pids);
+            go!(for ((_, v), p) in it => tx_p(c, tx, inv_k(p, &v), Bytes::new()).await?);
+        }
+    }
+    Ok(())
+};
+pub fn parse_single_expr(expr_sql: &str) -> DbResult<Arc<E>> => {
+    const MAX_KEY: usize = 8 << 10;
+    let cache = EXPR_PARSE_CACHE.get_or_init(DashMap::new);
+    if expr_sql.len() <= MAX_KEY {
+        go!(ret let Some(h) = cache.get(expr_sql) => Ok(h.value().clone()));
+    }
+    if let Some(Statement::Query(q)) = parse_sql(&format!("SELECT {expr_sql}"))?.into_iter().next()
+        && let SetExpr::Select(sel) = *q.body
+        && let Some(SelectItem::UnnamedExpr(e)) = sel.projection.into_iter().next()
+    {
+        let arc = Arc::new(e);
+        if expr_sql.len() <= MAX_KEY {
+            if cache.len() >= 4_096 {
+                cache.clear();
+            }
+            cache.insert(expr_sql.to_string(), arc.clone());
+        }
+        return Ok(arc);
+    }
+    Err(DbError::SyntaxError(format!("invalid SQL expression: {expr_sql}")))
+};
+// BUG-39d: column-aware cast supporting CI ENUM matching & non-strict SQL mode.
+pub fn cast_column(val: &D, col: &Col) -> DbResult<D> => {
+    let DT::Enum(ls) = &col.data_type else { return val.cast_to(&col.data_type) };
+    go!(ret val.is_null() => val.cast_to(&col.data_type));
+    if let Some(s) = val.as_str() {
+        let sd = D::String(s.into());
+        let hit = ls.iter().enumerate().find(|(_, l)| {
+            cmp_datum_collation(&D::String((*l).clone()), &sd, col.collation) == Equal
+        });
+        go!(ret let Some((i, l)) = hit => Ok(D::Enum((i + 1) as u16, l.clone())));
+        if let Ok(n) = s.parse::<i64>() && let Ok(v) = D::Int64(n).cast_to(&col.data_type) {
+            return Ok(v);
+        }
+    }
+    let st = crate::session::sql_mode().split(',').any(|m| m.trim().starts_with("STRICT_"));
+    val.cast_to(&col.data_type).or_else(|e| (!st).then(|| D::Enum(0, String::new())).ok_or(e))
+};
+pub fn generated_col_eval_order(cols: &[Col]) -> DbResult<Vec<usize>> => {
+    let gcols: Vec<_> = (0..cols.len()).filter(|&i| cols[i].generated.is_some()).collect();
+    let (mut rev, mut indeg) = (vec![Vec::new(); cols.len()], vec![0usize; cols.len()]);
+    for &gi in &gcols {
+        let pe = parse_single_expr(&cols[gi].generated.as_ref().unwrap().expr_sql)?;
+        let mut seen = HashSet::new();
+        let res = visit_expressions(&*pe, |e| {
+            let f = |n: &str| cols.iter().position(|c| c.name.eq_ignore_ascii_case(n));
+            let pos = match e { E::Identifier(i) => f(&i.value),
+                E::CompoundIdentifier(v) => v.last().and_then(|i| f(&i.value)), _ => None };
+            let di = go!(some pos => return Continue(()));
+            let m = || format!("generated column '{}' cannot reference itself", cols[gi].name);
+            go!(ret di == gi => Break(sem(m())));
+            if cols[di].generated.is_some() && seen.insert(di) {
+                rev[di].push(gi);
+                indeg[gi] += 1;
+            }
+            Continue(())
+        });
+        go!(ret let Break(err) = res => Err(err));
+    }
+    let mut q: VecDeque<_> = gcols.iter().copied().filter(|&i| indeg[i] == 0).collect();
+    let mut ord = Vec::with_capacity(gcols.len());
     while let Some(u) = q.pop_front() {
-        order.push(u);
+        ord.push(u);
         for &v in &rev[u] {
             indeg[v] -= 1;
-            if indeg[v] == 0 {
-                q.push_back(v);
-            }
+            go!(do indeg[v] == 0 => q.push_back(v));
         }
     }
-    if order.len() != gen_indices.len() {
-        return Err(DbError::SemanticError(
-            "circular dependency in generated columns".into(),
-        ));
-    }
-    Ok(order)
-}
-pub fn table_scope(schema: &TableSchema, alias: Option<&str>) -> RowScope {
-    RowScope::from_names_with_collations(
-        Some(alias.unwrap_or(&schema.name).into()),
-        &schema
-            .columns
-            .iter()
-            .map(|c| (c.name.clone(), c.collation))
-            .collect::<Vec<_>>(),
-    )
-}
-pub fn encode_table_pk_suffix(schema: &TableSchema, row: &Row) -> Bytes {
-    encode_pk_suffix(
-        &schema
-            .pk_col_indices()
-            .iter()
-            .map(|&i| normalize_datum_for_collation(&row[i], schema.columns[i].collation))
-            .collect::<Vec<_>>(),
-    )
-}
-// R2-08: Precompiled per-table generated-column topological order, RowScope, and parsed ASTs.
-struct CompiledTableEval {
-    scope: RowScope,
-    gen_steps: Vec<(usize, u16, bool, Arc<Expr>)>,
-}
-type TableEvalKey = (u32, u64, u64);
-fn table_eval_key(schema: &TableSchema) -> TableEvalKey {
-    let (mut h1, mut h2) = (
-        simpledb_common::fnv1a_64(&schema.table_id.to_le_bytes()),
-        0x9e37_79b9_7f4a_7c15u64 ^ (schema.columns.len() as u64),
-    );
-    let mut mix = |b: &[u8]| {
-        for &x in b {
-            h1 = (h1 ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3);
-            h2 = (h2.rotate_left(5) ^ u64::from(x)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        h2 = h2.wrapping_add(b.len() as u64);
-    };
-    for c in &schema.columns {
-        mix(&c.col_id.to_le_bytes());
-        mix(c.name.as_bytes());
-        mix(&[c.collation as u8]);
-        if let Some(g) = &c.generated {
-            mix(&[u8::from(g.stored)]);
-            mix(g.expr_sql.as_bytes());
-        }
-    }
-    (schema.table_id, h1, h2)
-}
-fn compiled_table_eval(schema: &TableSchema) -> DbResult<Arc<CompiledTableEval>> {
-    use std::cell::RefCell;
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<moka::sync::Cache<TableEvalKey, Arc<CompiledTableEval>>> =
-        OnceLock::new();
-    thread_local! {
-        static LAST: RefCell<Option<(TableEvalKey, Arc<CompiledTableEval>)>> = const { RefCell::new(None) };
-    }
-    let key = table_eval_key(schema);
-    if let Some(hit) = LAST.with(|c| {
-        c.borrow()
-            .as_ref()
-            .and_then(|(k, v)| (*k == key).then(|| v.clone()))
-    }) {
-        return Ok(hit);
-    }
+    go!(bail ord.len() != gcols.len() => sem("circular dependency in generated columns"));
+    Ok(ord)
+};
+// R2-08: precompiled per-table generated-column topo order, RowScope, and parsed ASTs.
+fn compiled_eval(s: &Schema) -> DbResult<Arc<CompiledEval>> => {
+    type K = (u32, usize, u64);
+    type CE = Arc<CompiledEval>;
+    static CACHE: OnceLock<moka::sync::Cache<K, CE>> = OnceLock::new();
+    thread_local! { static LAST: RefCell<Option<(K, CE)>> = const { RefCell::new(None) }; }
+    let mut h = DefaultHasher::new();
+    (s.db_id, s.name.to_ascii_lowercase()).hash(&mut h);
+    go!(for c in &s.columns => (c.col_id, &c.name, c.collation as u8,
+        c.generated.as_ref().map(|g| (g.stored, &g.expr_sql))).hash(&mut h));
+    let key = (s.table_id, s.columns.len(), h.finish());
+    let ok = |v: &CE| v.0.bindings.first().and_then(|b| b.table_alias.as_deref()).is_none_or(|a| a.eq_ignore_ascii_case(&s.name));
+    let hit = LAST.with(|c| c.borrow().as_ref().and_then(|(k, v)| (*k == key && ok(v)).then(|| v.clone())));
+    go!(ret let Some(v) = hit => Ok(v));
     let cache = CACHE.get_or_init(|| moka::sync::Cache::new(1024));
-    let compiled = if let Some(v) = cache.get(&key) {
-        v
-    } else {
-        let scope = table_scope(schema, None);
-        let gen_steps = if schema.has_generated_columns() {
-            let order = generated_col_eval_order(&schema.columns)?;
-            let mut steps = Vec::new();
-            for i in order {
-                let col = &schema.columns[i];
-                if let Some(g) = &col.generated {
-                    steps.push((i, col.col_id, g.stored, parse_single_expr(&g.expr_sql)?));
-                }
-            }
-            steps
-        } else {
-            Vec::new()
-        };
-        let v = Arc::new(CompiledTableEval { scope, gen_steps });
+    let v = if let Some(v) = cache.get(&key).filter(ok) { v } else {
+        let ord = go!(iff s.has_generated_columns() =>
+            generated_col_eval_order(&s.columns)?, vec![]);
+        let steps: DbResult<Vec<_>> = ord.into_iter().filter_map(|i| s.columns[i].generated.as_ref()
+            .map(|g| parse_single_expr(&g.expr_sql).map(|e| (i, g.stored, e)))).collect();
+        let v = Arc::new(CompiledEval(table_scope(s, None), steps?));
         cache.insert(key, v.clone());
         v
     };
-    LAST.with(|c| *c.borrow_mut() = Some((key, compiled.clone())));
-    Ok(compiled)
-}
-fn eval_generated_cols(
-    schema: &TableSchema,
-    row: &mut Row,
-    only_virtual: bool,
-    check_nn: bool,
-    include: impl Fn(usize, u16) -> bool,
-) -> DbResult<()> {
-    if only_virtual
-        && !schema
-            .columns
-            .iter()
-            .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
-    {
-        return Ok(());
-    }
-    if !only_virtual && !schema.has_generated_columns() {
-        return Ok(());
-    }
-    let compiled = compiled_table_eval(schema)?;
-    for &(i, cid, stored, ref expr) in &compiled.gen_steps {
-        if (!only_virtual || !stored) && include(i, cid) {
-            let col = &schema.columns[i];
-            let casted = cast_column(&eval_expr(expr, row, &compiled.scope)?, col)?;
-            if check_nn && !col.nullable && casted.is_null() {
-                return Err(DbError::NotNullViolation(col.name.clone()));
-            }
-            row[i] = casted;
-        }
+    LAST.with(|c| *c.borrow_mut() = Some((key, v.clone())));
+    Ok(v)
+};
+fn eval_gen_cols(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>) -> DbResult<()> => {
+    let has_v = |c: &Col| c.generated.as_ref().is_some_and(|g| !g.stored);
+    go!(ret go!(iff virt => !s.columns.iter().any(has_v), !s.has_generated_columns()) => Ok(()));
+    let ce = compiled_eval(s)?;
+    for &(i, stored, ref expr) in &ce.1 {
+        go!(cont (virt && stored) || !m.is_none_or(|k| k.get(i).copied().unwrap_or(true)));
+        let c = &s.columns[i];
+        let v = cast_column(&eval_expr(expr, row, &ce.0)?, c)?;
+        go!(bail !virt && !c.nullable && v.is_null() => DbError::NotNullViolation(c.name.clone()));
+        row[i] = v;
     }
     Ok(())
-}
-pub fn populate_generated_columns(schema: &TableSchema, row: &mut Row) -> DbResult<()> {
-    eval_generated_cols(schema, row, false, true, |_, _| true)
-}
-async fn resolve_blob(
-    ctx: &ExecCtx<'_>,
-    tx: Option<&Transaction>,
-    table_id: u32,
-    epk: &[u8],
-    col_id: u16,
-    mode: BlobReadMode,
-) -> DbResult<Datum> {
-    let bkey = encode_blob_key(ctx.scoped.tenant_id(), table_id, epk, col_id);
-    let bytes = match (mode, tx) {
-        (BlobReadMode::Latest, Some(t)) => match t.write_buffer.get(&bkey)? {
-            Some(b) => b,
-            None => {
-                let vis = ctx.engine.visible_lsn();
+};
+async fn finish_row(r: RdCtx<'_>, d: DecRow, k: Option<&[bool]>, m: BRM) -> DbResult<Row> => {
+    let ((c, tx, s, epk), (mut row, blobs)) = (r, d);
+    let (tid, vis) = (c.scoped.tenant_id(), c.engine.visible_lsn());
+    for (idx, br) in blobs {
+        let bk = encode_blob_key(tid, s.table_id, epk, br.col_id);
+        let bytes = match (m, tx) {
+            (BRM::Latest, Some(t)) => if let Some(b) = t.write_buffer.get(&bk)? { b } else {
                 t.observe_read_ts(vis);
-                ctx.scoped.get(&bkey, vis).await?
+                c.scoped.get(&bk, vis).await?
+            },
+            (BRM::At(ts), Some(t)) => {
+                t.observe_read_ts(ts);
+                t.get_at(c.scoped, &bk, ts).await?
             }
-        },
-        (BlobReadMode::Latest, None) => ctx.scoped.get(&bkey, ctx.engine.visible_lsn()).await?,
-        (BlobReadMode::At(ts), Some(t)) => {
-            t.observe_read_ts(ts);
-            t.get_at(ctx.scoped, &bkey, ts).await?
-        }
-        (BlobReadMode::At(ts), None) => ctx.scoped.get(&bkey, ts).await?,
-        (BlobReadMode::Snapshot, Some(t)) => t.get_snapshot(ctx.engine, ctx.scoped, &bkey).await?,
-        (BlobReadMode::Snapshot, None) => ctx.scoped.get(&bkey, ctx.snapshot_lsn).await?,
-    };
-    Ok(bytes.map_or(Datum::Null, |b| Datum::Jsonb(Jsonb::from_trusted_bytes(b))))
-}
-pub async fn decode_row_from_cells(
-    ctx: &ExecCtx<'_>,
-    tx: Option<&Transaction>,
-    schema: &TableSchema,
-    epk: &[u8],
-    cells: &[StoredCell],
-    needed: Option<&HashSet<u16>>,
-    mode: impl Into<BlobReadMode>,
-) -> DbResult<Row> {
-    let (mode, mut row) = (mode.into(), Vec::with_capacity(schema.columns.len()));
-    for idx in 0..schema.columns.len() {
-        row.push(match cells.get(idx) {
-            Some(StoredCell::Inline(d)) => d.clone(),
-            Some(StoredCell::BlobRef(r)) if needed.is_none_or(|s| s.contains(&r.col_id)) => {
-                resolve_blob(ctx, tx, schema.table_id, epk, r.col_id, mode).await?
-            }
-            _ => Datum::Null,
-        });
+            (BRM::Snapshot, Some(t)) => t.get_snapshot(c.engine, c.scoped, &bk).await?,
+            (BRM::Latest, None) => c.scoped.get(&bk, vis).await?,
+            (BRM::At(ts), None) => c.scoped.get(&bk, ts).await?,
+            (BRM::Snapshot, None) => c.scoped.get(&bk, c.snapshot_lsn).await?,
+        };
+        row[idx] = bytes.map_or(D::Null, |b| D::Jsonb(Jsonb::from_trusted_bytes(b)));
     }
-    eval_generated_cols(schema, &mut row, true, false, |_, cid| {
-        needed.is_none_or(|s| s.contains(&cid))
-    })?;
+    eval_gen_cols(s, &mut row, true, k)?;
     Ok(row)
-}
-async fn decode_row_raw(
-    ctx: &ExecCtx<'_>,
-    tx: Option<&Transaction>,
-    schema: &TableSchema,
-    epk: &[u8],
-    raw_val: &Bytes,
-    mask: Option<&[bool]>,
-    mode: BlobReadMode,
-) -> DbResult<Row> {
-    let (mut row, blobs) = decode_row_datums(raw_val, schema.columns.len(), mask)?;
-    for (idx, r) in blobs {
-        row[idx] = resolve_blob(ctx, tx, schema.table_id, epk, r.col_id, mode).await?;
-    }
-    eval_generated_cols(schema, &mut row, true, false, |i, _| {
-        mask.is_none_or(|m| m.get(i).copied().unwrap_or(true))
-    })?;
-    Ok(row)
-}
-pub async fn decode_row_with_mask(
-    ctx: &ExecCtx<'_>,
-    tx: Option<&Transaction>,
-    schema: &TableSchema,
-    epk: &[u8],
-    raw_val: &Bytes,
-    mask: &[bool],
-    mode: impl Into<BlobReadMode>,
-) -> DbResult<Row> {
-    decode_row_raw(ctx, tx, schema, epk, raw_val, Some(mask), mode.into()).await
-}
-pub async fn decode_row_with_pruning(
-    ctx: &ExecCtx<'_>,
-    tx: Option<&Transaction>,
-    schema: &TableSchema,
-    epk: &[u8],
-    raw_val: &Bytes,
-    needed: Option<&HashSet<u16>>,
-    mode: impl Into<BlobReadMode>,
-) -> DbResult<Row> {
-    let mask = needed.map(|ids| {
-        schema
-            .columns
-            .iter()
-            .map(|c| ids.contains(&c.col_id))
-            .collect::<Vec<_>>()
-    });
-    decode_row_raw(ctx, tx, schema, epk, raw_val, mask.as_deref(), mode.into()).await
-}
-// BUG-36: ON DUPLICATE KEY UPDATE checks Ready | WriteOnly unique indexes; REPLACE INTO checks Ready ONLY.
-pub async fn find_unique_conflict_pk(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-) -> DbResult<Option<Bytes>> {
-    Ok(find_unique_conflict_pks_scoped(ctx, tx, schema, row, true)
-        .await?
-        .into_iter()
-        .next())
-}
-pub async fn find_all_unique_conflict_pks(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-) -> DbResult<Vec<Bytes>> {
-    find_unique_conflict_pks_scoped(ctx, tx, schema, row, false).await
-}
-async fn find_unique_conflict_pks_scoped(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-    include_wo: bool,
-) -> DbResult<Vec<Bytes>> {
-    let (tid, mut out) = (ctx.scoped.tenant_id(), Vec::new());
-    for idx in &schema.indexes {
-        if !(if include_wo {
-            matches!(idx.state, IndexState::Ready | IndexState::WriteOnly)
-        } else {
-            idx.state == IndexState::Ready
-        }) || !idx.is_unique
-            || !matches!(idx.kind, IndexKind::BTree | IndexKind::Functional { .. })
-        {
-            continue;
+};
+pub async fn backfill_index(c: &ExecCtx<'_>, t: &mut Tx, s: &Schema, i: &Idx) -> DbResult<()> => {
+    let (tid, vis) = (c.scoped.tenant_id(), c.engine.visible_lsn());
+    let pfx = encode_table_row_prefix(tid, s.table_id);
+    let (end, mut cur) = (prefix_end(&pfx).unwrap(), pfx.clone());
+    loop {
+        c.check_timeout()?;
+        let pg = t.scan_at_budgeted(c.scoped, &cur, &end, vis, 512, 2 << 20).await?;
+        let Some((last, _)) = pg.entries.last() else { break };
+        let (last, more) = (last.clone(), pg.has_more);
+        for (k, v) in pg.entries {
+            let epk = &k[pfx.len()..];
+            let row = decode_row_with_pruning(c, Some(t), s, epk, &v, None, true).await?;
+            maintain_index_entry(c, t, s, i, epk, Some(&row), None).await?;
         }
-        let (vals, _) = eval_index_values(schema, idx, row)?;
-        if vals.iter().any(Datum::is_null) {
-            continue;
-        }
-        if let Some(ex) = tx
-            .lock_and_get_latest(
-                ctx.engine,
-                ctx.scoped,
-                ctx.lock_mgr,
-                encode_index_key(tid, schema.table_id, idx.index_id, &vals, None),
-                LockMode::Exclusive,
-            )
-            .await?
-            && !out.contains(&ex)
-        {
-            out.push(ex);
-        }
-    }
-    Ok(out)
-}
-pub async fn apply_row_update(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    old_epk: &[u8],
-    old_row: &Row,
-    old_cells: &[StoredCell],
-    new_row: &Row,
-) -> DbResult<i64> {
-    let new_epk = encode_table_pk_suffix(schema, new_row);
-    if new_epk.as_ref() != old_epk {
-        if tx
-            .lock_and_get_latest(
-                ctx.engine,
-                ctx.scoped,
-                ctx.lock_mgr,
-                encode_row_key_from_pk_bytes(ctx.tenant.tenant_id, schema.table_id, &new_epk),
-                LockMode::Exclusive,
-            )
-            .await?
-            .is_some()
-        {
-            return Err(DbError::DuplicateKey("PRIMARY".into()));
-        }
-        delete_row_and_indexes(ctx, tx, schema, old_row, old_cells).await?;
-        write_row_and_indexes_with_epk(ctx, tx, schema, new_row, None, Some(&new_epk)).await
-    } else {
-        write_row_and_indexes_with_epk(
-            ctx,
-            tx,
-            schema,
-            new_row,
-            Some((old_row, old_cells)),
-            Some(old_epk),
-        )
-        .await
-    }
-}
-pub async fn write_row_and_indexes(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-    old_row: Option<(&Row, &[StoredCell])>,
-) -> DbResult<i64> {
-    write_row_and_indexes_with_epk(ctx, tx, schema, row, old_row, None).await
-}
-pub async fn write_row_and_indexes_with_epk(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-    old_row: Option<(&Row, &[StoredCell])>,
-    pre_epk: Option<&[u8]>,
-) -> DbResult<i64> {
-    let (tid, owned_epk) = (
-        ctx.scoped.tenant_id(),
-        pre_epk
-            .is_none()
-            .then(|| encode_table_pk_suffix(schema, row)),
-    );
-    let epk: &[u8] = pre_epk.unwrap_or_else(|| owned_epk.as_deref().unwrap());
-    let (mut delta, mut cells) = (0i64, Vec::with_capacity(schema.columns.len()));
-    for (i, col) in schema.columns.iter().enumerate() {
-        if col.generated.as_ref().is_some_and(|g| !g.stored) {
-            cells.push(StoredCell::Inline(Datum::Null));
-            continue;
-        }
-        match &row[i] {
-            Datum::Jsonb(jb) if jb.len() > schema.blob_inline_threshold_bytes => {
-                let nr = BlobRef {
-                    col_id: col.col_id,
-                    byte_len: jb.len() as u32,
-                    fingerprint: jb.fingerprint(),
-                };
-                if !old_row.is_some_and(|(or, oc)| {
-                    matches!(oc.get(i), Some(StoredCell::BlobRef(r)) if r == &nr)
-                        && matches!(&or[i], Datum::Jsonb(oj) if oj.as_bytes() == jb.as_bytes())
-                }) {
-                    delta += jb.len() as i64;
-                    tx.put(
-                        ctx.engine,
-                        ctx.scoped,
-                        ctx.lock_mgr,
-                        encode_blob_key(tid, schema.table_id, epk, col.col_id),
-                        jb.as_bytes().clone(),
-                    )
-                    .await?;
-                }
-                cells.push(StoredCell::BlobRef(nr));
-            }
-            val => {
-                if let Some((_, oc)) = old_row
-                    && let Some(StoredCell::BlobRef(r)) = oc.get(i)
-                {
-                    delta -= r.byte_len as i64;
-                    tx.delete(
-                        ctx.engine,
-                        ctx.scoped,
-                        ctx.lock_mgr,
-                        encode_blob_key(tid, schema.table_id, epk, r.col_id),
-                    )
-                    .await?;
-                }
-                cells.push(StoredCell::Inline(val.clone()));
-            }
-        }
-    }
-    for idx in &schema.indexes {
-        maintain_index_entry(
-            ctx,
-            tx,
-            schema,
-            idx,
-            epk,
-            Some(row),
-            old_row.map(|(r, _)| r),
-        )
-        .await?;
-    }
-    let payload = encode_row_cells(&cells);
-    delta += payload.len() as i64;
-    tx.put(
-        ctx.engine,
-        ctx.scoped,
-        ctx.lock_mgr,
-        encode_row_key_from_pk_bytes(tid, schema.table_id, epk),
-        payload,
-    )
-    .await?;
-    Ok(delta)
-}
-pub async fn delete_row_and_indexes(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    row: &Row,
-    old_cells: &[StoredCell],
-) -> DbResult<()> {
-    let (tid, epk) = (ctx.scoped.tenant_id(), encode_table_pk_suffix(schema, row));
-    for cell in old_cells {
-        if let StoredCell::BlobRef(r) = cell {
-            tx.delete(
-                ctx.engine,
-                ctx.scoped,
-                ctx.lock_mgr,
-                encode_blob_key(tid, schema.table_id, &epk, r.col_id),
-            )
-            .await?;
-        }
-    }
-    for idx in &schema.indexes {
-        maintain_index_entry(ctx, tx, schema, idx, &epk, None, Some(row)).await?;
-    }
-    tx.delete(
-        ctx.engine,
-        ctx.scoped,
-        ctx.lock_mgr,
-        encode_row_key_from_pk_bytes(tid, schema.table_id, &epk),
-    )
-    .await
-}
-pub async fn maintain_index_entry(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    idx: &IndexDef,
-    epk: &[u8],
-    new_row: Option<&Row>,
-    old_row: Option<&Row>,
-) -> DbResult<()> {
-    let tid = ctx.scoped.tenant_id();
-    match &idx.kind {
-        IndexKind::BTree | IndexKind::Functional { .. } => {
-            // For single-column non-unique normalized string B-Tree indexes, store a compact
-            // original-value payload (`[1]` when exact match with normalized key, `[2]||orig` otherwise)
-            // so covering B-Tree queries (`SELECT id, city WHERE city = ?`) preserve the original text
-            // without any primary-table lookup (while legacy empty-value SSTs fall back cleanly).
-            let normalized_str_col =
-                if matches!(idx.kind, IndexKind::BTree) && !idx.is_unique && idx.columns.len() == 1
-                {
-                    schema.column_index(&idx.columns[0]).filter(|&ci| {
-                        let c = &schema.columns[ci];
-                        matches!(c.data_type, DataType::Varchar(_) | DataType::Text)
-                            && c.collation.normalizes_keys()
-                    })
-                } else {
-                    None
-                };
-            let mk = |r: Option<&Row>| -> DbResult<Option<(Bytes, Bytes)>> {
-                let Some(row) = r else {
-                    return Ok(None);
-                };
-                let (vals, originals) = eval_index_values(schema, idx, row)?;
-                if idx.is_unique && vals.iter().any(Datum::is_null) {
-                    return Ok(None);
-                }
-                let key = encode_index_key(
-                    tid,
-                    schema.table_id,
-                    idx.index_id,
-                    &vals,
-                    (!idx.is_unique).then_some(epk),
-                );
-                let val = if idx.is_unique {
-                    Bytes::copy_from_slice(epk)
-                } else if let Some(ci) = normalized_str_col {
-                    match (&row[ci], vals.first()) {
-                        (Datum::String(orig), Some(Datum::String(norm))) => {
-                            if orig == norm {
-                                Bytes::from_static(&[1])
-                            } else {
-                                let mut b = Vec::with_capacity(1 + orig.len());
-                                b.push(2);
-                                b.extend_from_slice(orig.as_bytes());
-                                Bytes::from(b)
-                            }
-                        }
-                        _ => Bytes::new(),
-                    }
-                } else {
-                    originals
-                };
-                Ok(Some((key, val)))
-            };
-            let (old_kv, new_kv) = (mk(old_row)?, mk(new_row)?);
-            if old_kv == new_kv {
-                return Ok(());
-            }
-            let same_key = old_kv
-                .as_ref()
-                .zip(new_kv.as_ref())
-                .is_some_and(|((ok, _), (nk, _))| ok == nk);
-            if !same_key
-                && let Some((ok, _)) = old_kv
-                && (!idx.is_unique
-                    || tx
-                        .lock_and_get_latest(
-                            ctx.engine,
-                            ctx.scoped,
-                            ctx.lock_mgr,
-                            ok.clone(),
-                            LockMode::Exclusive,
-                        )
-                        .await?
-                        .is_some_and(|ex| ex.as_ref() == epk))
-            {
-                tx.delete(ctx.engine, ctx.scoped, ctx.lock_mgr, ok).await?;
-            }
-            if let Some((nk, nv)) = new_kv {
-                if idx.is_unique
-                    && let Some(ex) = tx
-                        .lock_and_get_latest(
-                            ctx.engine,
-                            ctx.scoped,
-                            ctx.lock_mgr,
-                            nk.clone(),
-                            LockMode::Exclusive,
-                        )
-                        .await?
-                    && ex.as_ref() != epk
-                {
-                    return Err(DbError::DuplicateKey(idx.name.clone()));
-                }
-                tx.put(ctx.engine, ctx.scoped, ctx.lock_mgr, nk, nv).await?;
-            }
-        }
-        IndexKind::MultiValued {
-            expr_sql,
-            elem_type,
-        } => {
-            let (old_e, new_e) = (
-                old_row
-                    .map(|r| eval_multivalued_elems(schema, expr_sql, elem_type, r))
-                    .transpose()?
-                    .unwrap_or_default(),
-                new_row
-                    .map(|r| eval_multivalued_elems(schema, expr_sql, elem_type, r))
-                    .transpose()?
-                    .unwrap_or_default(),
-            );
-            for rem in old_e.difference(&new_e) {
-                tx.delete(
-                    ctx.engine,
-                    ctx.scoped,
-                    ctx.lock_mgr,
-                    encode_inverted_index_key(tid, schema.table_id, idx.index_id, 0, rem, epk),
-                )
-                .await?;
-            }
-            for add in new_e.difference(&old_e) {
-                tx.put(
-                    ctx.engine,
-                    ctx.scoped,
-                    ctx.lock_mgr,
-                    encode_inverted_index_key(tid, schema.table_id, idx.index_id, 0, add, epk),
-                    Bytes::new(),
-                )
-                .await?;
-            }
-        }
-        IndexKind::Inverted(opts) => {
-            let Some(ci) = idx.columns.first().and_then(|c| schema.column_index(c)) else {
-                return Ok(());
-            };
-            let (oj, nj) = (
-                old_row.and_then(|r| match &r[ci] {
-                    Datum::Jsonb(j) => Some(j),
-                    _ => None,
-                }),
-                new_row.and_then(|r| match &r[ci] {
-                    Datum::Jsonb(j) => Some(j),
-                    _ => None,
-                }),
-            );
-            let (removed, added) = match (oj, nj) {
-                (Some(o), Some(n)) => {
-                    if o.as_bytes() == n.as_bytes() {
-                        return Ok(());
-                    } else {
-                        Jsonb::diff_leaves(o, n, opts.max_depth, &opts.exclude_paths)
-                    }
-                }
-                (Some(o), None) => (
-                    o.extract_leaves(opts.max_depth, &opts.exclude_paths)
-                        .into_iter()
-                        .collect(),
-                    Vec::new(),
-                ),
-                (None, Some(n)) => (
-                    Vec::new(),
-                    n.extract_leaves(opts.max_depth, &opts.exclude_paths)
-                        .into_iter()
-                        .collect(),
-                ),
-                (None, None) => return Ok(()),
-            };
-            for (path, val) in removed {
-                if let Some(pid) = ctx
-                    .catalog
-                    .lookup_path_id(tid, schema.table_id, idx.index_id, &path, Some(tx))
-                    .await?
-                {
-                    tx.delete(
-                        ctx.engine,
-                        ctx.scoped,
-                        ctx.lock_mgr,
-                        encode_inverted_index_key(
-                            tid,
-                            schema.table_id,
-                            idx.index_id,
-                            pid,
-                            &val,
-                            epk,
-                        ),
-                    )
-                    .await?;
-                }
-            }
-            if !added.is_empty() {
-                let pids = ctx
-                    .catalog
-                    .get_or_alloc_path_ids_batch(
-                        tid,
-                        schema.table_id,
-                        idx.index_id,
-                        &added.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
-                    )
-                    .await?;
-                for ((_, val), pid) in added.into_iter().zip(pids) {
-                    tx.put(
-                        ctx.engine,
-                        ctx.scoped,
-                        ctx.lock_mgr,
-                        encode_inverted_index_key(
-                            tid,
-                            schema.table_id,
-                            idx.index_id,
-                            pid,
-                            &val,
-                            epk,
-                        ),
-                        Bytes::new(),
-                    )
-                    .await?;
-                }
-            }
-        }
+        go!(ret !more => Ok(()));
+        cur = Bytes::from([&last[..], &[0u8]].concat());
     }
     Ok(())
-}
-pub async fn backfill_index(
-    ctx: &ExecCtx<'_>,
-    tx: &mut Transaction,
-    schema: &TableSchema,
-    idx: &IndexDef,
-) -> DbResult<()> {
-    let pfx = encode_table_row_prefix(ctx.scoped.tenant_id(), schema.table_id);
-    for (k, v) in tx
-        .scan_at(
-            ctx.scoped,
-            &pfx,
-            &prefix_end(&pfx).unwrap(),
-            ctx.engine.visible_lsn(),
-        )
-        .await?
-    {
-        let epk = &k[pfx.len()..];
-        let row = decode_row_with_pruning(ctx, Some(tx), schema, epk, &v, None, true).await?;
-        maintain_index_entry(ctx, tx, schema, idx, epk, Some(&row), None).await?;
-    }
-    Ok(())
-}
-pub(crate) fn canonicalize_functional_datum(val: Datum) -> Datum {
+};
+pub(crate) fn canonicalize_functional_datum(val: D) -> D => {
     match val {
-        Datum::Float64(f) if f.is_finite() => {
-            if f == 0.0 {
-                Datum::Int64(0)
-            } else if f.fract() == 0.0 && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0
-            {
-                Datum::Int64(f as i64)
-            } else if let Ok(dec) = rust_decimal::Decimal::try_from(f)
-                && CanonicalNum::from_decimal(dec) == CanonicalNum::from_f64(f)
-            {
-                Datum::Decimal(dec.normalize())
-            } else {
-                Datum::Float64(f)
-            }
-        }
-        Datum::WideDecimal(d) => match Datum::exact_decimal(d.normalized()) {
-            Datum::Decimal(n) => canonicalize_functional_datum(Datum::Decimal(n)),
-            w => w,
+        D::Bool(b) => D::Int64(i64::from(b)),
+        D::Enum(_, l) => D::String(l),
+        D::Float64(f) if f.is_finite() => if f == 0.0 {
+            D::Int64(0)
+        } else if f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0 {
+            D::Int64(f as i64)
+        } else {
+            Decimal::try_from(f).ok()
+                .filter(|&d| CanonicalNum::from_decimal(d) == CanonicalNum::from_f64(f))
+                .map_or(D::Float64(f), |d| D::Decimal(d.normalize()))
         },
-        Datum::UInt64(u) => canonicalize_functional_datum(Datum::Decimal(u.into())),
-        Datum::Decimal(dec) => {
-            if dec.fract().is_zero()
-                && let Some(i) = dec.to_i64()
-            {
-                Datum::Int64(i)
-            } else {
-                Datum::Decimal(dec.normalize())
-            }
-        }
+        D::WideDecimal(d) => match D::exact_decimal(d.normalized()) {
+            D::Decimal(n) => canonicalize_functional_datum(D::Decimal(n)), w => w,
+        },
+        D::UInt64(u) => canonicalize_functional_datum(D::Decimal(u.into())),
+        D::Decimal(d) => d.to_i64().filter(|_| d.fract().is_zero())
+            .map_or_else(|| D::Decimal(d.normalize()), D::Int64),
         o => o,
     }
-}
-fn eval_index_values(
-    schema: &TableSchema,
-    idx: &IndexDef,
-    row: &Row,
-) -> DbResult<(Vec<Datum>, Bytes)> {
-    let mut originals = BytesMut::new();
-    let values = match &idx.kind {
-        IndexKind::BTree => {
-            let mut values = Vec::with_capacity(idx.columns.len());
-            for (slot, c) in idx.columns.iter().enumerate() {
-                let ci = schema
-                    .column_index(c)
-                    .ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
-                let collation = schema.columns[ci].collation;
-                // Composite non-unique keys have a spare value. Store (slot, original)
-                // only for padded strings so index-only scans can return exact text.
-                if !idx.is_unique
-                    && idx.columns.len() > 1
-                    && collation == Collation::MysqlBin
-                    && matches!(&row[ci], Datum::String(s) if s.ends_with(' '))
-                {
-                    originals.extend_from_slice(&(slot as u32).to_be_bytes());
-                    encode_datum_memcomparable(&row[ci], &mut originals);
-                }
-                values.push(normalize_datum_for_collation(&row[ci], collation));
+};
+fn eval_idx(s: &Schema, idx: &Idx, row: &Row) -> DbResult<(Vec<D>, Bytes)> => {
+    let mut origs = BytesMut::new();
+    let vals = match &idx.kind {
+        IK::BTree => idx.columns.iter().enumerate().map(|(slot, c)| {
+            let ci = s.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
+            let cc = s.columns[ci].collation;
+            let pad = !idx.is_unique && idx.columns.len() > 1 && cc == C::MysqlBin
+                && matches!(&row[ci], D::String(st) if st.ends_with(' '));
+            if pad {
+                origs.extend_from_slice(&(slot as u32).to_be_bytes());
+                encode_datum_memcomparable(&row[ci], &mut origs);
             }
-            values
-        }
-        IndexKind::Functional { expr_sql } => {
-            let (parsed, compiled) = (parse_single_expr(expr_sql)?, compiled_table_eval(schema)?);
-            let mut val = eval_expr(&parsed, row, &compiled.scope)?;
-            if let Datum::Jsonb(ref j) = val
-                && j.as_ref().object_len().is_none()
-                && j.as_ref().array_len().is_none()
-            {
-                val = j.as_ref().to_datum();
-            }
-            vec![normalize_datum_for_collation(
-                &canonicalize_functional_datum(val),
-                expr_collation(&parsed, &compiled.scope),
-            )]
+            Ok(normalize_datum_for_collation(&row[ci], cc))
+        }).collect::<DbResult<Vec<_>>>()?,
+        IK::Functional { expr_sql } => {
+            let (p, ce) = (parse_single_expr(expr_sql)?, compiled_eval(s)?);
+            let v = match eval_expr(&p, row, &ce.0)? {
+                D::Jsonb(ref j) if j.as_ref().object_len().is_none()
+                    && j.as_ref().array_len().is_none() => j.as_ref().to_datum(),
+                o => o,
+            };
+            let d = canonicalize_functional_datum(v);
+            vec![normalize_datum_for_collation(&d, expr_collation(&p, &ce.0))]
         }
         _ => Vec::new(),
     };
-    Ok((values, originals.freeze()))
-}
-fn eval_multivalued_elems(
-    schema: &TableSchema,
-    expr_sql: &str,
-    elem_type: &DataType,
-    row: &Row,
-) -> DbResult<BTreeSet<CanonicalJsonVal>> {
-    fn collect(
-        node: simpledb_common::jsonb::JsonbRef<'_>,
-        ty: &DataType,
-        depth: usize,
-        out: &mut BTreeSet<CanonicalJsonVal>,
-    ) -> DbResult<()> {
-        if depth > 32 {
-            return Ok(());
-        }
-        for e in node.array_iter() {
-            if e.array_len().is_some() {
-                collect(e, ty, depth + 1, out)?;
-            } else if e.object_len().is_none() {
-                let casted = if depth == 0 {
-                    e.to_datum().cast_to(ty)?
-                } else if let Ok(c) = e.to_datum().cast_to(ty) {
-                    c
-                } else {
-                    continue;
+    Ok((vals, origs.freeze()))
+};
+fn eval_mv(s: &Schema, sql: &str, ty: &DT, row: &Row) -> DbResult<BTreeSet<JV>> => {
+    fn walk(n: JsonbRef<'_>, ty: &DT, d: usize, out: &mut BTreeSet<JV>) -> DbResult<()> {
+        go!(ret d > 32 => Ok(()));
+        for e in n.array_iter() {
+            if e.array_len().is_some() { walk(e, ty, d + 1, out)?; }
+            else if e.object_len().is_none() {
+                let c = match (d, e.to_datum().cast_to(ty)) {
+                    (0, r) => r?, (_, Ok(c)) => c, _ => continue,
                 };
-                if let Some(cv) = CanonicalJsonVal::from_datum(&casted) {
-                    out.insert(cv);
-                }
+                out.extend(JV::from_datum(&c));
             }
         }
         Ok(())
     }
-    let compiled = compiled_table_eval(schema)?;
-    let val = eval_expr(&*parse_single_expr(expr_sql)?, row, &compiled.scope)?;
-    let mut out = BTreeSet::new();
-    if !val.is_null() {
-        collect(datum_to_jsonb(&val)?.as_ref(), elem_type, 0, &mut out)?;
-    }
+    let (ce, mut out) = (compiled_eval(s)?, BTreeSet::new());
+    let val = eval_expr(&*parse_single_expr(sql)?, row, &ce.0)?;
+    go!(do !val.is_null() => walk(datum_to_jsonb(&val)?.as_ref(), ty, 0, &mut out)?);
     Ok(out)
+};
 }

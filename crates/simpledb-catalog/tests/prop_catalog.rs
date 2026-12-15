@@ -43,6 +43,7 @@ proptest! {
                 primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
                 foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
                 next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 1024,
+                partition: None, schema_version: 0, partition_group: None,
             };
             catalog.create_table(tc.tenant_id, "default", schema, false, &mut tx_ddl, txn_mgr.lock_manager()).await.unwrap();
             txn_mgr.commit_ephemeral(tx_ddl, Durability::Sync, None).await.unwrap();
@@ -142,6 +143,7 @@ proptest! {
                 primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
                 foreign_keys: fks, check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
                 next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 1024,
+                partition: None, schema_version: 0, partition_group: None,
             };
             let base_lsn = storage.visible_lsn();
             let mut tx = txn_mgr.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false).unwrap();

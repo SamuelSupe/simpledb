@@ -1,0 +1,54 @@
+# SimpleDB 2.0 分布式预生产演练
+
+[演练脚本](../crates/simpledb-bin/tests/preproduction.py)使用 Python 标准库启动独立进程。每次使用临时目录、动态分配的本机端口和新的 etcd 命名空间。脚本只停止自己启动的子进程，不连接现有数据库。请在隔离的 OrbStack Ubuntu 中从仓库根目录执行，使用同一版 Router 和 Cell，准备 etcd 3.6 可执行文件。不要用 Python 的 `-O` 选项运行。
+
+```sh
+export CARGO_TARGET_DIR="$HOME/simpledb-v20-verify"
+export TMPDIR="$CARGO_TARGET_DIR"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+mkdir -p "$CARGO_TARGET_DIR"
+cargo build --locked --offline -p simpledb-bin --bin simpledb
+bin="$CARGO_TARGET_DIR/debug/simpledb"
+etcd="$CARGO_TARGET_DIR/etcd"
+test -x "$etcd" || exit 1
+drill=crates/simpledb-bin/tests/preproduction.py
+python3 "$drill" drill --bin "$bin" --etcd "$etcd"
+python3 "$drill" ddl --bin "$bin" --etcd "$etcd"
+python3 "$drill" ddl-etcd --bin "$bin" --etcd "$etcd"
+python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 100000 --workers 32
+# 独立重建集群并延长负载。默认遇到错误即失败。
+python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 240000 --workers 32
+# 另一组在 WAL 明确拒绝后使用原始幂等键重试，单独统计。
+python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 240000 --workers 32 --wal-retries 6
+```
+
+测试用服务使用默认日志级别。清除可能干扰本地端口、认证、持久化与日志的自定义环境变量。每个命令成功退出后再判定是否通过。机器资源、构建方式、后台负载、存储和网络均影响耗时。正式容量规划应按目标部署配置单独测量。
+
+## 故障注入及预期结果
+
+| 命令 | 注入方式 | 通过条件 |
+|---|---|---|
+| `drill` | 两个 Router、三个主 Cell、三个独立 etcd 进程。通过 etcd 状态接口定位并强杀实际 Leader，随后停止第二个成员。恢复多数派后强杀首个 Router，再逐个重启 etcd 成员。重建一个 Router，暂停全部 etcd 成员 2.5 秒，期间发起一次读取 | 故障成员持续离线时可以建全局索引并跨多个时钟续租周期执行读取。丢失多数派时写入返回 503，恢复后核对余额及幂等重放。读时间戳严格递增，重启后余额守恒。暂停期间读取不得提前成功，恢复后原 HTTP 请求须成功 |
+| `ddl` | 不启用 etcd。在全局唯一索引回填准备阶段强杀 Router，再强杀并重启默认主 Cell，丢弃进程内登记 | 不发送客户端请求，等待存活 Router 自动清理。重试建索引后校验总数、总和、索引定位、唯一冲突与重新加入的 Router |
+| `ddl-etcd` | 开启三节点 etcd。在分区拆分的目录提交完成后、客户端收到应答前强杀 Router | 等待后台接管，再验证拆分后的四个分区与目标 Cell、分界点两侧的记录、索引和唯一性 |
+| `stress` | 48 个 HASH 分区，两个 Router，三个主 Cell，三节点 etcd。每批装载 512 行。并发客户端轮换 Router，独立账户对跨 Cell 转账，随后强杀全部主 Cell，再逐一拉起 | 逐次比对读取结果和重放标志。对账时逐个检查余额、总行数和总和。锁和 WAL 队列排空，超过 30 秒的混合阶段须有 GC 进展。重启后再次对账 |
+
+预装阶段最多 4 个客户端同时写入，每批使用固定幂等键。仅在收到可重试的 HTTP 503 或明确确认这一笔事务已回滚的 409 时退避，最多重试 5 次。`seed.retries` 记录总重试次数，`seed.rolled_back` 单独记录已回滚的次数。其余 409 直接失败。预装结束后用第二个 Router 校验行数，再开始计时。
+
+压力测试以 HTTP 请求计数。先用 `SHOW PARTITIONS` 核实实际分布和每个账户对的所在 Cell。每个工作线程每 10 个请求包含 7 次主键读、2 次双语句转账和 1 次跨 Router 重放。脚本默认在计时段内不因错误重发业务请求。输出每类请求 P50、P95、P99 和混合请求速率。每 10 秒记录三个主 Cell 的未决锁数、WAL 排队事务数及字节数、最大排队年龄、拒绝计数、最小持久化 LSN 和最小 GC 下界。采样最大值可能低于真实峰值。脚本还会在装载后和对账后记录 etcd 的最大成员数据库字节数和修订号，若成员报告错误则失败。账户对彼此独立，测试不覆盖同一热点键高度争用。服务在同一台虚拟机运行，使用 LocalFs 和同步 WAL，数据库未配置副本。etcd 共识成员与数据库副本是不同层次的容错机制。
+
+当 etcd 返回暂时不可用或单次 RPC 超时时，只对可重复的控制面请求退避重试，包括只读目录查询、空租约申请、同键共享登记和释放。两次退避分别为 60 和 400 毫秒。独占登记、业务写入与 DDL 提交决议不能按这个规则重发。该演练使用默认 2 秒的 etcd RPC 超时，长期失去多数派时，单个请求可能需要约 6.5 秒才能报告失败。
+
+`--wal-retries N` 单独验证背压下的业务对账。仅在收到明确的 WAL 队列拒绝且响应标为可重试的 503 时重发原批次。再次收到同一幂等键仍在提交的 503 时继续等候，最多退避 N 次，每次从 100 毫秒开始翻倍。使用相同 Router、请求体和幂等键。连接错误、普通 503、事务回滚和任何读取错误仍会导致该轮失败。`committed.retries` 是额外 HTTP 次数，`attempts` 为实际总尝试次数，`recovered_replays` 表示首次逻辑转账在退避后的成功应答带有重放标志。吞吐按逻辑请求数计算，延迟包含退避与所有重试。不可把这种模式下的成功当成所有 HTTP 请求一次成功。
+
+如果最老 WAL 请求已用掉一半时间预算，分布式写 RPC 在取锁前等待队列推进，最多等待一个年龄预算且不超过一秒。准入阈值、WAL 同步方式和业务幂等键保持不变。读取遇到事务锁时也可能触发 WAL 写入。若清锁过程中收到忙碌响应，Router 在原读时间戳下最多额外重读两次。客户端不会替这类 SELECT 重试。压力阶段出现 503 时，检查 `failed` 行中的 `rejected` 与 `rejected_age` 相对 `initial` 的增量。前者记录 WAL 准入拒绝总数，后者只计因最老事务等待超过阈值而被拒绝的次数。队列恢复后 `oldest_us` 可能已下降到零。etcd 的告警摘要用于对照时间，不能单凭同时出现慢请求判定根因。计时段内任何最终未成功的逻辑请求都会导致本次压测失败，保留该次日志再单独复跑。
+
+持续的登记和释放会增长 etcd 修订历史。长时间运行时需监测各成员数据库大小、空间配额、写盘延迟和选举情况，按集群运维策略压缩历史和整理空间。脚本不对 etcd 做全局压缩，不调整 WAL 同步级别。
+
+## 恢复判断
+
+- 全局目录中的 DDL 记录包含原版本、任务时间戳、目标 Cell 及各表前后物理 ID。已登记任务的独占持有者每 3 秒续约，租期为 12 秒。后台每 2 秒查找未完成任务。失去持有权时不能再提交或清除任务。
+- 目录仍为原版本时丢弃暂存数据。目录已推进一个版本时将目标表定义同步到所有参与 Cell 并清理上一代前缀。只有所有目标确认后才清除记录。恢复过程中再次中断时可重复执行。若版本或表身份不符则中止并保留记录。检查原始集群及路由，禁止人工跳过校验。
+- 进程级演练通过日志识别精确中断阶段，并在存活 Router 的日志中匹配同一任务 ID。若错过窗口、请求已完成或恢复超时，脚本直接失败。持续集成中的[分布式回归测试](../crates/simpledb-bin/tests/distributed_v20_e2e/boundaries.rs)还会直接核查暂存前缀、延迟到达的回填请求、仅部分 Cell 已删表以及旧任务对同名新表的影响。
+- 按任务 ID 检查 Router 日志中的 `distributed DDL prepared`、`distributed DDL committed`、`recovering distributed DDL` 和 `distributed DDL reconciled`。旧版本遗留的无记录中断任务无法据此自动推导处理结果。
+

@@ -1,171 +1,153 @@
 mod client;
 mod journal;
-use bytes::Bytes;
+use crate::prelude::*;
 pub(crate) use client::Group;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, path::Path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, mpsc, oneshot},
+};
 use tokio_rustls::TlsAcceptor;
+
 const MAX_FRAME: usize = 24 << 20;
 pub(crate) const MAX_TAIL: usize = 256;
 type VolumeId = u128;
 const STREAM: &[u8] = b"simpledb-wal/2";
 const WINDOW: usize = 4;
-#[derive(Serialize, Deserialize, Debug)]
-enum Request {
-    Prepare {
-        scope: String,
-        epoch: u64,
-        previous: u64,
-        after: u64,
-        expected: Option<VolumeId>,
-    },
-    Append {
-        epoch: u64,
-        volume: VolumeId,
-        indexed: u64,
-        first: u64,
-        entries: Vec<Bytes>,
-    },
+def_enum! {
+    #[derive(Serialize, Deserialize, Debug)]
+    enum Request {
+        Prepare { scope: String, epoch: u64, previous: u64, after: u64, expected: Option<VolumeId> },
+        Append { epoch: u64, volume: VolumeId, indexed: u64, first: u64, entries: Vec<B> },
+    }
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    enum Reply { Promised { volume: VolumeId, tail: Vec<(u64, B)> }, Synced(u64), Gap, Rejected }
 }
-#[derive(Serialize, Deserialize, Debug, PartialEq)]
-enum Reply {
-    Promised {
-        volume: VolumeId,
-        tail: Vec<(u64, Bytes)>,
-    },
-    Synced(u64),
-    Gap,
-    Rejected,
-}
-fn invalid(e: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+def_fns! {
+    async fn read_len(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usize> {
+        let n = s.read_u32_le().await? as usize;
+        bail_if!(n == 0 || n > MAX_FRAME, inv("invalid WAL frame size"));
+        Ok(n)
+    }
 }
 fn encode<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
     let mut f = vec![0; 4];
-    bincode::serialize_into(&mut f, msg).map_err(invalid)?;
+    bincode::serialize_into(&mut f, msg).map_err(inv)?;
     let n = f.len() - 4;
-    if n > MAX_FRAME {
-        return Err(invalid("oversize WAL frame"));
-    }
+    bail_if!(n > MAX_FRAME, inv("oversize WAL frame"));
     f[..4].copy_from_slice(&(n as u32).to_le_bytes());
     Ok(f)
 }
-async fn receive<T: DeserializeOwned>(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
-    let n = frame_len(s).await?;
-    decode_frame(s, n).await
+fn decode_body<T: DeserializeOwned>(data: &[u8]) -> io::Result<T> {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(data.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(data)
+        .map_err(inv)
 }
-async fn frame_len(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usize> {
-    let n = s.read_u32_le().await? as usize;
-    if n == 0 || n > MAX_FRAME {
-        return Err(invalid("invalid WAL frame size"));
-    }
-    Ok(n)
-}
-async fn decode_frame<T: DeserializeOwned>(
+async fn read_body<T: DeserializeOwned>(
     s: &mut (impl AsyncReadExt + Unpin),
     n: usize,
 ) -> io::Result<T> {
-    use bincode::Options;
     let mut data = vec![0; n];
     s.read_exact(&mut data).await?;
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(n as u64)
-        .reject_trailing_bytes()
-        .deserialize(&data)
-        .map_err(invalid)
+    decode_body(&data)
 }
-struct Frame {
-    request: Request,
-    _bytes: tokio::sync::OwnedSemaphorePermit,
+async fn read_body_budgeted<T: DeserializeOwned>(
+    s: &mut (impl AsyncReadExt + Unpin),
+    n: usize,
+    budget: &Arc<Semaphore>,
+) -> io::Result<(T, tokio::sync::OwnedSemaphorePermit)> {
+    const CHUNK: usize = 8 << 10;
+    const CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
+    let (mut data, mut held, mut buf) = (
+        Vec::new(),
+        None::<tokio::sync::OwnedSemaphorePermit>,
+        [0u8; CHUNK],
+    );
+    while data.len() < n {
+        let want = (n - data.len()).min(CHUNK);
+        let k = tokio::time::timeout(CHUNK_TIMEOUT, s.read(&mut buf[..want])).await??;
+        bail_if!(
+            k == 0,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated WAL frame")
+        );
+        let p = tokio::time::timeout(CHUNK_TIMEOUT, budget.clone().acquire_many_owned(k as u32))
+            .await?
+            .map_err(inv)?;
+        match &mut held {
+            Some(h) => h.merge(p),
+            None => held = Some(p),
+        }
+        data.extend_from_slice(&buf[..k]);
+    }
+    Ok((
+        decode_body(&data)?,
+        held.ok_or_else(|| inv("empty WAL frame"))?,
+    ))
 }
+async fn receive<T: DeserializeOwned>(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
+    let n = read_len(s).await?;
+    read_body(s, n).await
+}
+def_struct! { struct Frame { request: Request, _bytes: tokio::sync::OwnedSemaphorePermit } }
 type Job = (Vec<Frame>, oneshot::Sender<Reply>);
 impl Request {
-    fn follows(&self, prev: &Self) -> bool {
-        match (prev, self) {
-            (
-                Self::Append {
-                    epoch,
-                    volume,
-                    first,
-                    entries,
-                    ..
-                },
-                Self::Append {
-                    epoch: e,
-                    volume: v,
-                    first: next,
-                    ..
-                },
-            ) => {
-                epoch == e && volume == v && first.checked_add(entries.len() as u64) == Some(*next)
-            }
-            _ => false,
+    def_fns! {
+        fn follows(&self, prev: &Self) -> bool {
+            let (Self::Append { epoch, volume, first, entries, .. }, Self::Append { epoch: e, volume: v, first: next, .. }) = (prev, self) else { return false };
+            epoch == e && volume == v && first.checked_add(entries.len() as u64) == Some(*next)
         }
     }
 }
 async fn session(
     stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
-    pipeline: bool,
+    pipe: bool,
     tx: mpsc::Sender<Job>,
     budget: Arc<Semaphore>,
 ) -> io::Result<()> {
-    let ((mut reader, mut writer), (send, mut received)) = (
-        tokio::io::split(stream),
-        mpsc::channel::<Frame>(if pipeline { WINDOW } else { 1 }),
-    );
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (send, mut recvd) = mpsc::channel::<Frame>(pick!(pipe => WINDOW ; 1));
     let read = async {
         while let Ok(slot) = send.reserve().await {
-            let next = async {
-                let n = frame_len(&mut reader).await?;
-                let bytes = budget
-                    .clone()
-                    .acquire_many_owned(n as u32)
-                    .await
-                    .map_err(invalid)?;
-                Ok::<_, io::Error>(Frame {
-                    request: decode_frame(&mut reader, n).await?,
-                    _bytes: bytes,
-                })
-            };
-            slot.send(tokio::time::timeout(Duration::from_secs(60), next).await??);
+            let n = tokio::time::timeout(Duration::from_secs(60), read_len(&mut rd)).await??;
+            let (request, _bytes) = tokio::time::timeout(
+                Duration::from_secs(60),
+                read_body_budgeted(&mut rd, n, &budget),
+            )
+            .await??;
+            slot.send(Frame { request, _bytes });
         }
         Ok(())
     };
     let respond = async {
-        let mut deferred = None;
+        let mut def = None;
         loop {
-            let first = match deferred.take() {
+            let first = match def.take() {
                 Some(f) => f,
-                None => received
-                    .recv()
-                    .await
-                    .ok_or_else(|| invalid("WAL reader closed"))?,
+                None => recvd.recv().await.ok_or_else(|| inv("WAL reader closed"))?,
             };
             let mut batch = vec![first];
-            while pipeline && batch.len() < WINDOW {
-                let Ok(next) = received.try_recv() else {
-                    break;
-                };
-                if !next.request.follows(&batch.last().unwrap().request) {
-                    deferred = Some(next);
-                    break;
-                }
+            while pipe && batch.len() < WINDOW {
+                let next = ok_or!(recvd.try_recv() => break);
+                when!(!next.request.follows(&batch.last().unwrap().request) => def = Some(next); break);
                 batch.push(next);
             }
             let (reply, rx) = oneshot::channel();
             tx.send((batch, reply))
                 .await
-                .map_err(|_| invalid("WAL writer closed"))?;
-            let reply = rx.await.map_err(|_| invalid("WAL sync failed"))?;
-            tokio::time::timeout(Duration::from_secs(5), writer.write_all(&encode(&reply)?))
-                .await??;
-            if matches!(reply, Reply::Gap | Reply::Rejected) {
-                return Err(invalid("WAL request refused"));
-            }
+                .map_err(|_| inv("WAL writer closed"))?;
+            let reply = rx.await.map_err(|_| inv("WAL sync failed"))?;
+            let enc = encode(&reply)?;
+            tokio::time::timeout(Duration::from_secs(5), wr.write_all(&enc)).await??;
+            bail_if!(
+                matches!(reply, Reply::Gap | Reply::Rejected),
+                inv("WAL request refused")
+            );
         }
     };
     tokio::select! { r = read => r, r = respond => r }
@@ -175,39 +157,42 @@ pub async fn serve(addr: SocketAddr, directory: &Path, tls: TlsAcceptor) -> io::
     let mut cfg = (**tls.config()).clone();
     cfg.alpn_protocols = vec![STREAM.to_vec()];
     let tls = TlsAcceptor::from(Arc::new(cfg));
-    let (budget, listener, (tx, mut rx)) = (
+    let (budget, conns) = (
         Arc::new(Semaphore::new(MAX_FRAME * 2)),
-        TcpListener::bind(addr).await?,
-        mpsc::channel::<Job>(32),
+        Arc::new(Semaphore::new(16)),
     );
+    let (listener, (tx, mut rx)) = (TcpListener::bind(addr).await?, mpsc::channel::<Job>(32));
     let mut writer = tokio::task::spawn_blocking(move || -> io::Result<()> {
         while let Some((batch, done)) = rx.blocking_recv() {
             let _ = done.send(journal.execute_batch(batch.iter().map(|f| &f.request))?);
         }
         Ok(())
     });
-    let conns = Arc::new(Semaphore::new(16));
     tracing::info!(%addr, "WAL voter listening");
     loop {
-        let (tcp, peer) =
-            tokio::select! { r = &mut writer => return r?, inc = listener.accept() => inc }?;
-        let Ok(permit) = conns.clone().try_acquire_owned() else {
-            continue;
+        let (tcp, peer) = tokio::select! {
+            r = &mut writer => return r?,
+            inc = listener.accept() => match inc {
+                Ok(conn) => conn,
+                Err(e) => {
+                    tracing::warn!("wal voter accept error: {e}");
+                    tokio::time::sleep(ms(50)).await;
+                    continue;
+                }
+            }
         };
+        let permit = ok_or!(conns.clone().try_acquire_owned() => continue);
         let (tx, tls, budget) = (tx.clone(), tls.clone(), budget.clone());
         tokio::spawn(async move {
             let _p = permit;
             let res: io::Result<()> = async {
                 tcp.set_nodelay(true)?;
-                let stream =
-                    tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
-                let pipe = stream.get_ref().1.alpn_protocol() == Some(STREAM);
-                session(stream, pipe, tx, budget).await
+                let s = tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
+                let pipe = s.get_ref().1.alpn_protocol() == Some(STREAM);
+                session(s, pipe, tx, budget).await
             }
             .await;
-            if let Err(error) = res {
-                tracing::debug!(%peer, %error, "WAL voter session ended");
-            }
+            when!(let Err(error) = res => tracing::debug!(%peer, %error, "WAL voter session ended"));
         });
     }
 }

@@ -1,0 +1,581 @@
+//! Two-Stage Distributed Partial/Final Aggregation Engine (P2).
+use self::{NumSum as Ns, PartialAggOp as Op, PartialAggState as St};
+use crate::dist_cell::{
+    CellBudget, MAX_DIST_CELL_ROWS, MAX_DIST_DISTINCT, decode_row_inline,
+    sort_and_slice_collated_nf,
+};
+use crate::qos::approx_row_bytes;
+use crate::row_io::{parse_single_expr, table_scope};
+use crate::{
+    executor::ExecutionOutput,
+    expr::{self as ex, EqKey, RowScope},
+};
+use bigdecimal::BigDecimal as Bd;
+use bytes::Bytes;
+use rust_decimal::{Decimal as Dec, prelude::ToPrimitive};
+use serde::{Deserialize, Serialize};
+use simpledb_catalog::TableSchema as Schema;
+use simpledb_common::codec::{self as cd, MVCC_SUBTAG_ROW};
+use simpledb_common::{Collation as C, ColumnMeta, DataType as Dt, Datum as D, *};
+use simpledb_storage::{PercolatorStorage, StorageEngine};
+use sqlparser::ast::{Expr, Ident, visit_expressions_mut};
+use std::cmp::Ordering::{Greater, Less};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::ControlFlow,
+    sync::Arc,
+};
+type AccMap = HashMap<Vec<EqKey>, (Vec<D>, Vec<AccState>)>;
+type FastAcc = (u64, i128, i64, i64, bool);
+type FastPlan = (Option<usize>, Vec<(usize, u8)>, Vec<usize>, usize);
+type PlanExprs = (Vec<Arc<Expr>>, Vec<C>, Vec<Option<Arc<Expr>>>, Vec<C>);
+const EMPTY_FAST: FastAcc = (0, 0, i64::MAX, i64::MIN, false);
+macro_rules! go {
+    (ret let $p:pat = $e:expr => $v:expr) => {
+        if let $p = $e {
+            return $v;
+        }
+    };
+    (ret $c:expr => $v:expr) => {
+        if $c {
+            return $v;
+        }
+    };
+    (cont $c:expr) => {
+        if $c {
+            continue;
+        }
+    };
+}
+macro_rules! fns {
+    ($($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
+        $($v fn $n($($p)*) $(-> $r)? { $b })*
+    };
+    (async $($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
+        $($v async fn $n($($p)*) $(-> $r)? { $b })*
+    };
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartialAggOp {
+    CountStar,
+    CountExpr { expr_sql: String, distinct: bool },
+    Sum { expr_sql: String, distinct: bool },
+    Avg { expr_sql: String, distinct: bool },
+    Min { expr_sql: String },
+    Max { expr_sql: String },
+}
+impl PartialAggOp {
+    fns! {
+        fn parts(&self) -> Option<(&'static str, &str, bool)> => match self {
+            Self::CountStar => None,
+            Self::CountExpr { expr_sql, distinct } => Some(("COUNT", expr_sql, *distinct)),
+            Self::Sum { expr_sql, distinct } => Some(("SUM", expr_sql, *distinct)),
+            Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)),
+            Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
+            Self::Max { expr_sql } => Some(("MAX", expr_sql, false)),
+        };
+        pub fn canonical_sql(&self) -> String => match self.parts() {
+            None => "COUNT(*)".into(),
+            Some((n, e, true)) => format!("{n}(DISTINCT {e})"),
+            Some((n, e, false)) => format!("{n}({e})"),
+        };
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartialAggItem {
+    pub out_name: String,
+    pub op: PartialAggOp,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartialAggPlan {
+    pub database: String,
+    pub table: String,
+    #[serde(default)]
+    pub table_alias: Option<String>,
+    pub where_sql: Option<String>,
+    pub group_by_sql: Vec<String>,
+    pub group_out_names: Vec<String>,
+    pub projection_order: Vec<(bool, usize, String)>,
+    pub agg_items: Vec<PartialAggItem>,
+    pub having_sql: Option<String>,
+    pub order_by: Vec<(usize, bool)>,
+    #[serde(default)]
+    pub nulls_first: Vec<Option<bool>>,
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+mod dec_wire {
+    use super::{Dec, Deserialize, Serialize};
+    pub fn serialize<S: serde::Serializer>(d: &Dec, s: S) -> Result<S::Ok, S::Error> {
+        d.serialize().serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Dec, D::Error> {
+        let r = <[u8; 16]>::deserialize(d)?;
+        go!(ret r[0] != 0 || r[1] != 0 || r[2] > 28 || (r[3] & 0x7f) != 0 =>
+            Err(serde::de::Error::custom("invalid Decimal wire bytes")));
+        Ok(Dec::deserialize(r))
+    }
+}
+/// BUG-V20-13a + SQL-P0-3: Total commutative monoid over `(Int, Dec, Wide, F64)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NumSum {
+    Int(i128),
+    Dec(#[serde(with = "dec_wire")] Dec),
+    Wide(String),
+    F64(f64),
+}
+impl NumSum {
+    fns! {
+        pub fn from_decimal_str(s: &str) -> Self =>
+            s.parse::<Dec>().map(Self::Dec).unwrap_or_else(|_| Self::Wide(s.to_owned()));
+        fn from_datum(v: &D) -> Self => match v {
+            D::Int64(n) => Self::Int(*n as i128),
+            D::UInt64(n) => Self::Int(*n as i128),
+            D::Bool(b) => Self::Int(i128::from(*b)),
+            D::Float64(f) => Self::F64(*f),
+            D::Decimal(d) => Self::Dec(*d),
+            D::WideDecimal(w) => Self::Wide(w.to_plain_string()),
+            _ => v.as_decimal().map(Self::Dec)
+                .or_else(|| v.as_big_decimal().map(|w| Self::Wide(w.to_plain_string())))
+                .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(Self::F64)).unwrap_or(Self::Dec(Dec::ZERO)),
+        };
+        fn as_big(&self) -> Bd => match self {
+            Self::Int(n) => Bd::from(*n),
+            Self::Dec(d) => d.to_string().parse().unwrap_or_default(),
+            Self::Wide(s) => s.parse().unwrap_or_default(),
+            Self::F64(f) => Bd::try_from(*f).unwrap_or_default(),
+        };
+        fn merge(self, o: Self) -> Self => {
+            let w = || Self::Wide((self.as_big() + o.as_big()).to_plain_string());
+            let f = |x: &Self| match x {
+                Self::Int(n) => *n as f64,
+                Self::F64(v) => *v,
+                Self::Dec(d) => d.to_f64().unwrap_or(0.0),
+                Self::Wide(_) => x.as_big().to_f64().unwrap_or(0.0),
+            };
+            match (&self, &o) {
+                (Self::Int(a), Self::Int(b)) => a.checked_add(*b).map_or_else(w, Self::Int),
+                (Self::F64(_), _) | (_, Self::F64(_)) => Self::F64(f(&self) + f(&o)),
+                (Self::Dec(a), Self::Dec(b)) => a.checked_add(*b).map_or_else(w, Self::Dec),
+                (Self::Int(a), Self::Dec(b)) | (Self::Dec(b), Self::Int(a)) =>
+                    Dec::try_from_i128_with_scale(*a, 0)
+                        .ok().and_then(|x| x.checked_add(*b)).map_or_else(w, Self::Dec),
+                _ => w(),
+            }
+        };
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PartialAggState {
+    Count(u64),
+    SumAvg { sum: Option<NumSum>, count: u64 },
+    Ext { val: Option<D>, is_max: bool },
+    Distinct(Vec<D>),
+}
+impl PartialAggState {
+    fns! {
+        pub fn empty_for(op: &Op) -> Self => match op.parts() {
+            None | Some(("COUNT", _, false)) => Self::Count(0),
+            Some((_, _, true)) => Self::Distinct(Vec::new()),
+            Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 },
+            Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
+        };
+        pub fn feed_datum(&mut self, v: &D) -> DbResult<()> => self.feed_collated(v, C::Utf8mb4Bin);
+        pub fn feed_collated(&mut self, v: &D, coll: C) -> DbResult<()> => {
+            let un = matches!(self, Self::SumAvg { .. }).then(|| unwrap_json_ref(v)).flatten();
+            let v = un.as_ref().unwrap_or(v);
+            go!(ret v.is_null() => Ok(()));
+            match self {
+                Self::Count(c) => *c += 1,
+                Self::Distinct(vs) => vs.push(v.clone()),
+                Self::SumAvg { sum, count } => add_sum(sum, Some(Ns::from_datum(v)), count, 1),
+                Self::Ext { val, is_max } => keep_ext(val, v.clone(), coll, *is_max),
+            }
+            Ok(())
+        };
+        pub fn merge_from(&mut self, other: Self) => self.merge_collated(other, C::Utf8mb4Bin);
+        fn merge_collated(&mut self, other: Self, coll: C) => match (self, other) {
+            (Self::Count(a), Self::Count(b)) => *a = a.saturating_add(b),
+            (Self::SumAvg { sum: sa, count: ca }, Self::SumAvg { sum: sb, count: cb }) =>
+                add_sum(sa, sb, ca, cb),
+            (Self::Ext { val: a, is_max: m }, Self::Ext { val: Some(b), is_max: n })
+                if *m == n => keep_ext(a, b, coll, *m),
+            (Self::Distinct(a), Self::Distinct(b)) => a.extend(b),
+            _ => {}
+        };
+        pub fn finalize(self, op: &Op) -> D => self.finalize_collated(op, C::Utf8mb4Bin);
+        pub fn finalize_collated(self, op: &Op, coll: C) -> D => match (self, op) {
+            (Self::Count(c), _) => D::Int64(c as i64),
+            (Self::Ext { val, .. }, _) => val.unwrap_or(D::Null),
+            (Self::SumAvg { sum: Some(s), .. }, Op::Sum { .. }) => match s {
+                Ns::Int(n) => i64::try_from(n).map(D::Int64)
+                    .or_else(|_| Dec::try_from_i128_with_scale(n, 0).map(D::Decimal))
+                    .unwrap_or_else(|_| D::exact_decimal(Bd::from(n))),
+                Ns::Dec(d) => D::Decimal(d),
+                Ns::Wide(w) => w.parse::<Bd>().map(D::exact_decimal).unwrap_or(D::Null),
+                Ns::F64(f) => D::Float64(f),
+            },
+            (Self::SumAvg { sum: Some(Ns::F64(s)), count: c }, Op::Avg { .. }) if c > 0 =>
+                D::Float64(s / c as f64),
+            (Self::SumAvg { sum: Some(ns), count: c }, Op::Avg { .. }) if c > 0 => match &ns {
+                Ns::Dec(d) => Some(*d),
+                Ns::Int(n) => Dec::try_from_i128_with_scale(*n, 0).ok(),
+                _ => None,
+            }.and_then(|d| d.checked_div(Dec::from(c))).map_or_else(
+                || D::exact_decimal((ns.as_big() / Bd::from(c)).round(38).normalized()),
+                D::Decimal,
+            ),
+            (Self::Distinct(mut vs), Op::CountExpr { .. } | Op::Sum { .. } | Op::Avg { .. }) => {
+                dedup_datums(&mut vs, coll);
+                go!(ret matches!(op, Op::CountExpr { .. }) => D::Int64(vs.len() as i64));
+                let mut acc = Self::SumAvg { sum: None, count: 0 };
+                vs.iter().for_each(|v| { let _ = acc.feed_datum(v); });
+                acc.finalize(op)
+            }
+            _ => D::Null,
+        };
+    }
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PartialAggBatch {
+    pub groups: Vec<(Vec<D>, Vec<PartialAggState>)>,
+    pub rows_scanned: u64,
+}
+enum AccState {
+    Wire(St),
+    Distinct(HashSet<EqKey>, Vec<D>, bool),
+}
+impl AccState {
+    fn empty_for(op: &Op) -> Self {
+        if matches!(op.parts(), Some((_, _, true))) {
+            Self::Distinct(
+                HashSet::new(),
+                Vec::new(),
+                matches!(op, Op::Sum { .. } | Op::Avg { .. }),
+            )
+        } else {
+            Self::Wire(St::empty_for(op))
+        }
+    }
+    fn feed(&mut self, v: &D, coll: C, b: &mut CellBudget) -> DbResult<()> {
+        match self {
+            Self::Distinct(seen, vs, unj) => {
+                let un = (*unj).then(|| unwrap_json_ref(v)).flatten();
+                let v = un.as_ref().unwrap_or(v);
+                go!(ret v.is_null() => Ok(()));
+                if seen.insert(EqKey::from_datum(v, coll)) {
+                    go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
+                        format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
+                    )));
+                    b.charge_mem(approx_row_bytes(std::slice::from_ref(v)) + 48)?;
+                    vs.push(v.clone());
+                }
+                Ok(())
+            }
+            Self::Wire(st) => st.feed_collated(v, coll),
+        }
+    }
+    fn merge_wire(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {
+        match (self, other) {
+            (Self::Distinct(seen, vs, unj), St::Distinct(ovs)) => {
+                for (i, mut v) in ovs.into_iter().enumerate() {
+                    b.tick(i)?;
+                    if *unj && let Some(u) = unwrap_json_ref(&v) {
+                        v = u;
+                    }
+                    go!(cont v.is_null());
+                    if seen.insert(EqKey::from_datum(&v, coll)) {
+                        go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
+                            format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
+                        )));
+                        b.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 48)?;
+                        vs.push(v);
+                    }
+                }
+                Ok(())
+            }
+            (Self::Wire(a), o) => {
+                a.merge_collated(o, coll);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    fn into_wire(self) -> St {
+        match self {
+            Self::Wire(s) => s,
+            Self::Distinct(_, vs, _) => St::Distinct(vs),
+        }
+    }
+    fn finalize(self, op: &Op, coll: C) -> D {
+        match (self, op) {
+            (Self::Distinct(_, vs, _), Op::CountExpr { .. }) => D::Int64(vs.len() as i64),
+            (Self::Distinct(_, vs, _), Op::Sum { .. } | Op::Avg { .. }) => {
+                let mut acc = St::SumAvg {
+                    sum: None,
+                    count: 0,
+                };
+                vs.iter().for_each(|v| {
+                    let _ = acc.feed_datum(v);
+                });
+                acc.finalize(op)
+            }
+            (Self::Wire(s), _) => s.finalize_collated(op, coll),
+            _ => D::Null,
+        }
+    }
+}
+fns! {
+    pub(crate) fn unwrap_json_ref(v: &D) -> Option<D> => match v {
+        D::Jsonb(j) if j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() => Some(j.as_ref().to_datum()), _ => None,
+    };
+    fn add_sum(d: &mut Option<Ns>, s: Option<Ns>, cnt: &mut u64, n: u64) => {
+        if let Some(b) = s { *d = Some(match d.take() { Some(a) => a.merge(b), None => b }); }
+        *cnt = cnt.saturating_add(n);
+    };
+    fn keep_ext(d: &mut Option<D>, v: D, c: C, mx: bool) => {
+        let w = if mx { Greater } else { Less };
+        if d.as_ref().is_none_or(|x| ex::cmp_datum_collation(&v, x, c) == w) { *d = Some(v); }
+    };
+    fn dedup_datums(vs: &mut Vec<D>, c: C) => {
+        let mut seen = HashSet::with_capacity(vs.len());
+        vs.retain(|v| !v.is_null() && seen.insert(EqKey::from_datum(v, c)));
+    };
+    fn gkey(gv: &[D], cs: &[C]) -> Vec<EqKey> =>
+        gv.iter().zip(cs).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+    fn empty_acc_states(p: &PartialAggPlan) -> Vec<AccState> =>
+        p.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect();
+    fn fast_to_states(ops: &[(usize, u8)], accs: &[FastAcc]) -> Vec<St> => ops.iter().zip(accs)
+        .map(|(&(_, c), &(n, s, mn, mx, h))| match c {
+            0 | 1 => St::Count(n),
+            2 => St::SumAvg { sum: h.then_some(Ns::Int(s)), count: n },
+            3 => St::Ext { val: h.then_some(D::Int64(mn)), is_max: false },
+            _ => St::Ext { val: h.then_some(D::Int64(mx)), is_max: true },
+        }).collect();
+    fn compile_exprs(p: &PartialAggPlan, sc: &RowScope) -> DbResult<PlanExprs> => {
+        let ec = |e: &Arc<Expr>| ex::expr_collation(e, sc);
+        let ge: Vec<_> =
+            p.group_by_sql.iter().map(|s| parse_single_expr(s)).collect::<DbResult<_>>()?;
+        let ae: Vec<_> = p.agg_items.iter()
+            .map(|i| i.op.parts().map(|(_, e, _)| parse_single_expr(e)).transpose())
+            .collect::<DbResult<_>>()?;
+        let gc = ge.iter().map(ec).collect();
+        let ac = ae.iter().map(|e| e.as_ref().map_or(C::Utf8mb4Bin, ec)).collect();
+        Ok((ge, gc, ae, ac))
+    };
+    fn plan_fast_int(s: &Schema, p: &PartialAggPlan) -> Option<FastPlan> => {
+        go!(ret p.where_sql.is_some() || p.group_by_sql.len() > 1 => None);
+        let mut cols = Vec::new();
+        let mut add = |name: &str| {
+            let ci = s.column_index(name.trim().trim_matches('`'))?;
+            let c = &s.columns[ci];
+            go!(ret !matches!(c.data_type, Dt::Int | Dt::BigInt)
+                || c.generated.is_some() || c.default_expr_sql.is_some() => None);
+            go!(ret let Some(pos) = cols.iter().position(|&x| x == ci) => Some(pos));
+            cols.push(ci);
+            Some(cols.len() - 1)
+        };
+        let gb = match p.group_by_sql.first() { Some(x) => Some(add(x)?), None => None };
+        let ops = p.agg_items.iter().map(|i| match i.op.parts() {
+            None => Some((0, 0)),
+            Some(("COUNT", e, false)) => Some((add(e)?, 1)),
+            Some(("SUM" | "AVG", e, false)) => Some((add(e)?, 2)),
+            Some(("MIN", e, _)) => Some((add(e)?, 3)),
+            Some(("MAX", e, _)) => Some((add(e)?, 4)),
+            _ => None,
+        }).collect::<Option<_>>()?;
+        let max_t = cols.iter().copied().max().unwrap_or(0);
+        Some((gb, ops, cols, max_t))
+    };
+    pub fn merge_partial_agg_batches(
+        plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, lsn: Lsn,
+    ) -> DbResult<ExecutionOutput> => merge_for_schema(plan, batches, lsn, None);
+    pub fn merge_for_schema(
+        plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, lsn: Lsn, schema: Option<&Schema>,
+    ) -> DbResult<ExecutionOutput> => {
+        let scope = schema.map(|s| table_scope(s, plan.table_alias.as_deref())).unwrap_or_default();
+        let (_, g_c, _, a_c) = compile_exprs(plan, &scope)?;
+        let (mut o_c, mut cols) = (Vec::with_capacity(plan.projection_order.len()), Vec::new());
+        for (g, i, n) in &plan.projection_order {
+            o_c.push(*(if *g { &g_c } else { &a_c }).get(*i).unwrap_or(&C::Utf8mb4Bin));
+            cols.push(ColumnMeta { name: n.clone(), data_type: "ANY".into() });
+        }
+        let (mut merged, mut budget) = (AccMap::new(), CellBudget::new());
+        for (gi, (gv, sts)) in batches.into_iter().flat_map(|b| b.groups).enumerate() {
+            budget.tick(gi)?;
+            let gk = gkey(&gv, &g_c);
+            if let Some((_, a)) = merged.get_mut(&gk) {
+                for ((d, s), &c) in a.iter_mut().zip(sts).zip(&a_c) {
+                    d.merge_wire(s, c, &mut budget)?;
+                }
+            } else {
+                go!(ret merged.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                )));
+                budget.charge_mem(approx_row_bytes(&gv) + 96 + (plan.agg_items.len() as u64) * 48)?;
+                let mut a = empty_acc_states(plan);
+                for ((d, s), &c) in a.iter_mut().zip(sts).zip(&a_c) {
+                    d.merge_wire(s, c, &mut budget)?;
+                }
+                merged.insert(gk, (gv, a));
+            }
+        }
+        if merged.is_empty() && plan.group_by_sql.is_empty() {
+            merged.insert(Vec::new(), (Vec::new(), empty_acc_states(plan)));
+        }
+        let having = plan.having_sql.as_deref().map(|hsql| -> DbResult<_> {
+            let norm = |s: String| s.to_ascii_lowercase().replace(' ', "");
+            let mut hn: Vec<_> = cols.iter().map(|c| c.name.clone())
+                .chain((0..plan.agg_items.len()).map(|i| format!("__agg_{i}"))).collect();
+            let reps: Vec<_> = plan.agg_items.iter().map(|i| norm(i.op.canonical_sql())).collect();
+            // SQL-P0-3: Bind unprojected GROUP BY columns into HAVING scope.
+            let mut ex_i = Vec::new();
+            for (gi, g) in plan.group_out_names.iter().enumerate() {
+                go!(cont hn.iter().any(|h| h.eq_ignore_ascii_case(g)));
+                hn.push(g.clone());
+                ex_i.push(gi);
+            }
+            let mut he = (*parse_single_expr(hsql)?).clone();
+            let _ = visit_expressions_mut(&mut he, |sub| {
+                let op = match &*sub { Expr::Function(f) => crate::dist_plan::parse_agg_op(f), _ => None };
+                if let Some(k) = op.map(|o| norm(o.canonical_sql()))
+                    && let Some(i) = reps.iter().position(|r| *r == k)
+                {
+                    *sub = Expr::Identifier(Ident::new(format!("__agg_{i}")));
+                }
+                ControlFlow::<()>::Continue(())
+            });
+            let mut hsc = RowScope::from_names(
+                Some(plan.table_alias.clone().unwrap_or_else(|| plan.table.clone())),
+                &hn,
+            );
+            let all_c = o_c.iter().chain(&a_c).copied()
+                .chain(ex_i.iter().map(|&gi| g_c.get(gi).copied().unwrap_or(C::Utf8mb4Bin)));
+            hsc.bindings.iter_mut().zip(all_c).for_each(|(b, c)| b.collation = c);
+            Ok((he, hsc, ex_i))
+        }).transpose()?;
+        let mut rows = Vec::with_capacity(merged.len());
+        for (ri, (_, (gv, sts))) in merged.into_iter().enumerate() {
+            budget.tick(ri)?;
+            let aggs: Vec<_> = sts.into_iter().zip(&plan.agg_items).zip(&a_c)
+                .map(|((s, it), &c)| s.finalize(&it.op, c)).collect();
+            let get = |g, i| (if g { &gv } else { &aggs }).get(i).cloned().unwrap_or(D::Null);
+            let out: Row = plan.projection_order.iter().map(|&(g, i, _)| get(g, i)).collect();
+            if let Some((ref he, ref hsc, ref ex_i)) = having {
+                let hr: Row = out.iter().chain(&aggs).cloned()
+                    .chain(ex_i.iter().map(|&gi| get(true, gi))).collect();
+                go!(cont !ex::eval_predicate(he, &hr, hsc)?);
+            }
+            budget.charge_row(&out)?;
+            rows.push(out);
+        }
+        let ord: Vec<_> = plan.order_by.iter().enumerate()
+            .map(|(i, &(c, d))| (c, d, plan.nulls_first.get(i).copied().flatten())).collect();
+        sort_and_slice_collated_nf(&mut rows, &ord, plan.offset, plan.limit, &o_c);
+        let mut out = ExecutionOutput::empty_ok(lsn);
+        (out.columns, out.rows) = (cols, rows);
+        Ok(out)
+    };
+}
+fns! {
+    async
+    pub fn execute_partial_agg_on_cell(
+        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId,
+        plan: &PartialAggPlan, read_ts: u64,
+    ) -> DbResult<PartialAggBatch> =>
+        execute_partial_agg_with_overlay(engine, schema, tid, plan, read_ts, &HashMap::new()).await;
+    pub fn execute_partial_agg_with_overlay(
+        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId,
+        plan: &PartialAggPlan, read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>,
+    ) -> DbResult<PartialAggBatch> => {
+        let (perc, mut budget) = (PercolatorStorage::new(engine.clone()), CellBudget::new());
+        let sk = cd::encode_mvcc_write_subtag_prefix(tid, schema.table_id, MVCC_SUBTAG_ROW);
+        let ek = cd::prefix_end(&sk).ok_or_else(|| DbError::Internal("prefix overflow".into()))?;
+        if ov.is_empty() && let Some((gb, ops, tgs, max_t)) = plan_fast_int(schema, plan) {
+            let (mut vals, mut scanned, mut fb) = (vec![None::<i64>; tgs.len()], 0u64, false);
+            let (mut one, mut map) = (vec![EMPTY_FAST; ops.len()], HashMap::new());
+            perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |_, raw| {
+                scanned += 1;
+                budget.tick(scanned as usize)?;
+                if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? {
+                    fb = true;
+                    return Ok(false);
+                }
+                let accs = match gb {
+                    None => &mut one,
+                    Some(gs) => {
+                        let gk = vals[gs];
+                        if !map.contains_key(&gk) {
+                            go!(ret map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                                format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                            )));
+                            budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                        }
+                        map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
+                    }
+                };
+                for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
+                    if code == 0 { a.0 = a.0.saturating_add(1); } else if let Some(v) = vals[s] {
+                        let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128));
+                        *a = (n, sum, a.2.min(v), a.3.max(v), true);
+                    }
+                }
+                Ok(true)
+            }).await?;
+            go!(ret !fb => Ok(PartialAggBatch {
+                groups: match gb {
+                    None if scanned == 0 => Vec::new(),
+                    None => vec![(Vec::new(), fast_to_states(&ops, &one))],
+                    Some(_) => map.into_iter().map(|(k, a)| {
+                        (vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a))
+                    }).collect(),
+                },
+                rows_scanned: scanned,
+            }));
+        }
+        let scope = table_scope(schema, plan.table_alias.as_deref());
+        let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
+        let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope));
+        let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
+        let (mut gmap, mut scanned) = (AccMap::new(), 0u64);
+        let mut feed = |raw: &Bytes| -> DbResult<bool> {
+            scanned += 1;
+            budget.tick(scanned as usize)?;
+            // SQL-P0-3: Populate VIRTUAL generated cols via decode_row_inline before WHERE/AGG.
+            let row = decode_row_inline(schema, raw)?;
+            let ok = cw.as_ref().map_or_else(
+                || we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row, &scope)),
+                |cp| cp.eval(&row),
+            )?;
+            go!(ret !ok => Ok(true));
+            let gv: Vec<_> =
+                gb_es.iter().map(|e| ex::eval_expr(e, &row, &scope)).collect::<DbResult<_>>()?;
+            let gk = gkey(&gv, &gb_c);
+            if !gmap.contains_key(&gk) {
+                go!(ret gmap.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                )));
+                budget.charge_mem(approx_row_bytes(&gv) + 96 + (plan.agg_items.len() as u64) * 48)?;
+            }
+            let (_, sts) = gmap.entry(gk).or_insert_with(|| (gv, empty_acc_states(plan)));
+            for (st, (ae, &c)) in sts.iter_mut().zip(agg_es.iter().zip(&agg_c)) {
+                match (ae, st) {
+                    (Some(ae), st) => st.feed(&ex::eval_expr(ae, &row, &scope)?, c, &mut budget)?,
+                    (None, AccState::Wire(St::Count(n))) => *n += 1,
+                    _ => {}
+                }
+            }
+            Ok(true)
+        };
+        perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |k, raw| {
+            if ov.contains_key(k) { Ok(true) } else { feed(raw) }
+        }).await?;
+        ov.iter()
+            .filter_map(|(k, v)| v.as_ref().filter(|_| k.first() == Some(&MVCC_SUBTAG_ROW)))
+            .try_for_each(|raw| feed(raw).map(|_| ()))?;
+        let groups = gmap.into_values()
+            .map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect()))
+            .collect();
+        Ok(PartialAggBatch { groups, rows_scanned: scanned })
+    };
+}

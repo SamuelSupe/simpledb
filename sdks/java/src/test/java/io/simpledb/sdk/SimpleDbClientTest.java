@@ -81,6 +81,18 @@ public final class SimpleDbClientTest {
     }
 
     public static void main(String[] args) {
+        String distUrl = System.getenv("SIMPLEDB_DISTRIBUTED_URL");
+        if (distUrl != null && !distUrl.isEmpty()) {
+            SimpleDbClient c = new SimpleDbClient(SimpleDbOptions.of(distUrl));
+            c.query("DROP TABLE IF EXISTS java_watermarks");
+            c.query("CREATE TABLE java_watermarks (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3");
+            long ts = c.query("INSERT INTO java_watermarks VALUES (17)").lsn;
+            c.query("SELECT 7");
+            check(c.query("SELECT id FROM java_watermarks").rows.size() == 1, "partitioned read");
+            c.query("SELECT 8");
+            check(c.lastGlobalTs() >= ts && c.lastLsn() < ts, "separate watermarks");
+            c.query("DROP TABLE java_watermarks");
+        }
         String httpUrl = System.getenv("SIMPLEDB_URL");
         if (httpUrl != null && !httpUrl.isEmpty()) {
             runSuite("HTTP", new SimpleDbClient(SimpleDbOptions.of(httpUrl)));

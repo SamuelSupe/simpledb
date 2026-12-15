@@ -1,5 +1,4 @@
-//! Primary-local SQL session locks. Transaction schema locks fence writers while
-//! a new set is installed. MVCC readers check the set before accessing a table.
+//! Primary-local SQL session locks.
 use parking_lot::RwLock;
 use simpledb_common::{DbError, DbResult, TenantId};
 use simpledb_txn::LockMode;
@@ -23,14 +22,19 @@ pub struct TableLocks {
     held: RwLock<HashMap<Uuid, Held>>,
 }
 
+macro_rules! tl_fns {
+    ($s:ident; $($n:ident($($a:ident: $t:ty),*) => $b:expr;)*) => {
+        $(pub fn $n(&$s $(, $a: $t)*) { $b })*
+    };
+}
+
 impl TableLocks {
     pub fn check(&self, tid: TenantId, db: &str, table: &str, write: bool) -> DbResult<()> {
         if !self.active.load(Ordering::Acquire) {
             return Ok(());
         }
         let owner = SESSION_ID.try_with(|id| *id).ok();
-        let now = Instant::now();
-        let name = table.to_ascii_lowercase();
+        let (now, name) = (Instant::now(), table.to_ascii_lowercase());
         for (id, set) in self.held.read().iter() {
             if set.tenant != tid || set.expires <= now || !set.database.eq_ignore_ascii_case(db) {
                 continue;
@@ -49,8 +53,6 @@ impl TableLocks {
         }
         Ok(())
     }
-
-    /// The caller holds exclusive transaction schema locks on every target.
     pub fn install(
         &self,
         owner: Uuid,
@@ -58,33 +60,44 @@ impl TableLocks {
         db: &str,
         tables: BTreeMap<String, LockMode>,
         expires: Instant,
-    ) {
-        let mut held = self.held.write();
-        held.insert(
-            owner,
-            Held {
-                tenant,
-                database: db.into(),
-                tables,
-                expires,
-            },
-        );
-        self.active.store(true, Ordering::Release);
-    }
-
-    pub fn refresh(&self, id: Uuid, expires: Instant) {
-        if self.active.load(Ordering::Acquire)
-            && let Some(set) = self.held.write().get_mut(&id)
-        {
-            set.expires = expires;
+    ) -> DbResult<()> {
+        let (mut held, now) = (self.held.write(), Instant::now());
+        held.retain(|_, s| s.expires > now);
+        let clash = held.iter().any(|(id, s)| {
+            *id != owner
+                && s.tenant == tenant
+                && s.database.eq_ignore_ascii_case(db)
+                && tables.iter().any(|(t, &m)| {
+                    s.tables.iter().any(|(ht, &hm)| {
+                        ht.eq_ignore_ascii_case(t)
+                            && (m == LockMode::Exclusive || hm == LockMode::Exclusive)
+                    })
+                })
+        });
+        if clash {
+            return Err(DbError::LockWaitTimeout);
         }
-    }
-
-    pub fn release(&self, id: Uuid) {
-        if self.active.load(Ordering::Acquire) {
-            let mut held = self.held.write();
-            held.remove(&id);
-            self.active.store(!held.is_empty(), Ordering::Release);
+        if tables.is_empty() {
+            held.remove(&owner);
+        } else {
+            let tables = tables
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                .collect();
+            held.insert(
+                owner,
+                Held {
+                    tenant,
+                    database: db.into(),
+                    tables,
+                    expires,
+                },
+            );
         }
+        Ok(self.active.store(!held.is_empty(), Ordering::Release))
+    }
+    tl_fns! { self;
+        refresh(id: Uuid, expires: Instant) => if self.active.load(Ordering::Acquire) && let Some(set) = self.held.write().get_mut(&id) { set.expires = expires; };
+        release(id: Uuid) => if self.active.load(Ordering::Acquire) { let mut held = self.held.write(); held.remove(&id); self.active.store(!held.is_empty(), Ordering::Release); };
     }
 }

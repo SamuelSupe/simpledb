@@ -1755,6 +1755,7 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
             name: "idx_orphan_amt".into(),
             columns: vec!["amt".into()],
             is_unique: false,
+            is_global: false,
             kind: IndexKind::BTree,
             state: IndexState::WriteOnly,
         });

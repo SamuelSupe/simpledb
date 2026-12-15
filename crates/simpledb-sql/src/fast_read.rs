@@ -1,94 +1,89 @@
-use crate::executor::ExecutionOutput;
 use crate::expr::{ident_name, normalize_datum_for_collation, object_name_last};
-use crate::parser::ParsedSql;
 use crate::planner::{explicit_collation_conflicts, extract_json_path_ref, path_covered};
 use crate::qos::{TenantMemRegistry, approx_row_bytes};
+use crate::{executor::ExecutionOutput, parser::ParsedSql};
 use bytes::{Bytes, BytesMut};
-use simpledb_catalog::{CatalogManager, ColumnDef, IndexKind, IndexState, TableSchema};
-use simpledb_common::codec::{
-    decode_datum_memcomparable, decode_projected_row, encode_datum_memcomparable,
-    encode_index_prefix, encode_inverted_val_prefix, encode_row_key, prefix_end,
-};
-use simpledb_common::jsonb::CanonicalJsonVal;
+use simpledb_catalog::{CatalogManager, ColumnDef, IndexDef, IndexKind, IndexState, TableSchema};
 use simpledb_common::{
     Collation, ColumnMeta, DataType, Datum, DbError, DbResult, Lsn, Privilege, TableId,
-    TenantContext, TenantId,
+    TenantContext, TenantId, codec as cd, jsonb::CanonicalJsonVal,
 };
 use simpledb_storage::{StorageEngine, TenantScopedStorage};
-use sqlparser::ast::{
-    BinaryOperator, Expr, GroupByExpr, InTarget, LimitClause, OrderByKind, OrderBySort, SelectItem,
-    SetExpr, Statement, TableFactor, UnaryOperator, Value,
-};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use sqlparser::ast::{self as ast, Expr, LimitClause as LC, SelectItem, Value};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::{Arc, RwLock, atomic::AtomicU64};
 use std::time::{Duration, Instant};
 
+macro_rules! g {
+    (if $c:expr => $v:expr) => {
+        if $c {
+            return $v;
+        }
+    };
+    (some $e:expr => $v:expr) => {
+        match $e {
+            Some(x) => x,
+            None => return $v,
+        }
+    };
+    ($p:pat = $e:expr) => {
+        let $p = $e else {
+            return None;
+        };
+    };
+}
+macro_rules! fns {
+    ($($(#[$m:meta])* $v:vis fn $n:ident $(<$($lt:lifetime),*>)? ($($a:ident:$t:ty),*) -> $r:ty
+       => $b:expr;)*) => {
+        $($(#[$m])* $v fn $n $(<$($lt),*>)? ($($a: $t),*) -> $r { $b })*
+    };
+}
+macro_rules! afns {
+    ($($(#[$m:meta])* $v:vis async fn $n:ident ($($a:ident:$t:ty),*) -> $r:ty => $b:expr;)*) => {
+        $($(#[$m])* $v async fn $n ($($a: $t),*) -> $r { $b })*
+    };
+}
 #[derive(Clone)]
 enum FastArg {
     Param(usize),
     LitInt(i64),
     LitStr(String),
 }
-
-#[derive(Clone)]
-enum RawProj {
-    Star,
-    Cols(Vec<(String, String)>), // (col_name, output_name)
-}
-
-#[derive(Clone)]
-enum RawInvProj {
-    Col(String, String), // (col_name, output_name)
-    JsonPath(String),    // output_name for the matching json->>'$.path'
-}
-
+// `None` = `*`, `Some(cols)` = `[(col_name, output_name)]`
+type RawProj = Option<Vec<(String, String)>>;
+type ScanOpt = (usize, Option<usize>, usize, Instant, Lsn);
 #[derive(Clone)]
 enum FastKind {
-    /// `SELECT <proj> FROM t WHERE <col> = <arg> [LIMIT N [OFFSET M]]`
-    /// Resolves to either `PkPointGet` (if `<col>` is single signed-int PK) or `CoveringBTreeEq`.
-    SingleColEq {
-        proj: RawProj,
-        where_col: String,
-        arg: FastArg,
-    },
-    /// `SELECT <proj> FROM t WHERE <pk> IN (<a1>, <a2>, ...) [LIMIT N [OFFSET M]]`
-    PkMultiGet {
-        proj: RawProj,
-        where_col: String,
-        args: Vec<FastArg>,
-    },
-    /// `SELECT <proj> FROM t WHERE <pk> BETWEEN <lo> AND <hi> [ORDER BY <pk> [ASC|DESC]] [LIMIT N [OFFSET M]]`
-    PkRangeLimit {
-        proj: RawProj,
-        where_col: String,
-        lo: FastArg,
-        hi: FastArg,
-        reverse: bool,
-    },
-    /// `SELECT <pk>, <json>->>'$.path' FROM t WHERE <json>->>'$.path' = <arg> [LIMIT N [OFFSET M]]`
-    CoveringInvEq {
-        projs: Vec<RawInvProj>,
-        json_col: String,
-        norm_path: String,
-        path_depth: usize,
-        arg: FastArg,
-    },
+    SingleColEq(RawProj, String, FastArg),
+    PkMultiGet(RawProj, String, Vec<FastArg>),
+    PkRangeLimit(RawProj, String, FastArg, FastArg, bool),
+    CoveringInvEq(
+        Vec<(Option<String>, String)>,
+        String,
+        String,
+        usize,
+        FastArg,
+    ),
 }
-
+struct TemplateSpec(
+    Option<String>,
+    String,
+    FastKind,
+    usize,
+    Option<usize>,
+    usize,
+);
 pub(crate) struct FastReadTemplate {
-    explicit_db: Option<String>,
-    table_name: String,
-    kind: FastKind,
-    limit: Option<usize>,
-    offset: usize,
-    min_params: usize,
-    cache: RwLock<Option<Arc<ResolvedCacheEntry>>>,
+    spec: TemplateSpec,
+    cache: RwLock<Vec<Arc<ResolvedCacheEntry>>>,
 }
-
 impl FastReadTemplate {
-    /// BUG-118 + BUG-134: Wrap `execute_fast_read` in `tokio::time::timeout` for short timeouts
-    /// or potentially large/unbounded scans (including `offset + limit > 1024`), while keeping
-    /// verified same-tenant/db/epoch O(1) `PkPointGet` lock-free on the default 30s timeout.
+    fn cached(&self, tid: TenantId, ep: u64, db: &str) -> Option<Arc<ResolvedCacheEntry>> {
+        let g = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let ok =
+            |e: &&Arc<ResolvedCacheEntry>| e.0 == tid && e.2 == ep && e.1.eq_ignore_ascii_case(db);
+        g.iter().find(ok).cloned()
+    }
     pub(crate) fn needs_async_timeout(
         &self,
         timeout: Duration,
@@ -96,1432 +91,593 @@ impl FastReadTemplate {
         database: &str,
         catalog_epoch: u64,
     ) -> bool {
-        if timeout < Duration::from_secs(10) {
-            return true;
-        }
-        let eff_db = self.explicit_db.as_deref().unwrap_or(database);
-        if let Some(ref e) = *self.cache.read().unwrap_or_else(|e| e.into_inner())
-            && e.tid == tid
-            && e.catalog_epoch == catalog_epoch
-            && e.db_lower.eq_ignore_ascii_case(eff_db)
-            && matches!(e.plan, ResolvedPlan::PkPointGet(_))
-        {
-            return false;
-        }
-        match &self.kind {
-            FastKind::PkMultiGet { args, .. } => args.len() > 256,
+        g!(if timeout < Duration::from_secs(10) => true);
+        let eff_db = self.spec.0.as_deref().unwrap_or(database);
+        let hit = self.cached(tid, catalog_epoch, eff_db);
+        let pk = matches!(self.spec.2, FastKind::SingleColEq(..))
+            && hit.is_some_and(|e| matches!(e.3, ResolvedPlan::TableScan(_)));
+        g!(if pk => false);
+        match &self.spec.2 {
+            FastKind::PkMultiGet(_, _, args) => args.len() > 256,
             _ => self
-                .limit
-                .is_none_or(|l| self.offset.saturating_add(l) > 1024),
+                .spec
+                .4
+                .is_none_or(|l| self.spec.3.saturating_add(l) > 1024),
         }
     }
 }
-
-/// BUG-118: Zero-contention RAII memory quota guard for `execute_fast_read`.
-/// Always enforces `max_query_memory_bytes` per row; batches `tenant_mem` atomics in 16 KiB
-/// chunks when `max_tenant_mem > 4 MiB` (0 atomics on hot O(1) OLTP reads) and flushes every
-/// byte immediately when `max_tenant_mem <= 4 MiB`.
-struct FastMemGuard<'a> {
-    max_query_mem: u64,
-    max_tenant_mem: u64,
-    local_used: u64,
-    charged_tenant: u64,
-    flush_threshold: u64,
-    tenant_mem_reg: &'a TenantMemRegistry,
-    tenant_mem: Option<Arc<AtomicU64>>,
-    tid: TenantId,
-    tenant_slug: &'a str,
-}
-
+type TMem = Option<Arc<AtomicU64>>;
+// [0:max_q, 1:max_t, 2:local, 3:charged, 4:flush]
+struct FastMemGuard<'a>([u64; 5], &'a TenantMemRegistry, TMem, &'a TenantContext);
 impl<'a> FastMemGuard<'a> {
     #[inline]
-    fn new(tenant: &'a TenantContext, tenant_mem_reg: &'a TenantMemRegistry) -> Self {
-        let max_query_mem = tenant.quota.max_query_memory_bytes.max(64 * 1024);
-        let max_tenant_mem = tenant.quota.max_tenant_memory_bytes.max(64 * 1024);
-        let flush_threshold = if max_tenant_mem <= 4 * 1024 * 1024 {
-            1
-        } else {
-            16 * 1024
-        };
-        Self {
-            max_query_mem,
-            max_tenant_mem,
-            local_used: 0,
-            charged_tenant: 0,
-            flush_threshold,
-            tenant_mem_reg,
-            tenant_mem: None,
-            tid: tenant.tenant_id,
-            tenant_slug: &tenant.tenant_slug,
-        }
+    fn new(t: &'a TenantContext, reg: &'a TenantMemRegistry) -> Self {
+        let mq = t.quota.max_query_memory_bytes.max(64 << 10);
+        let mt = t.quota.max_tenant_memory_bytes.max(64 << 10);
+        let fl = if mt <= 4 << 20 { 1 } else { 16 << 10 };
+        Self([mq, mt, 0, 0, fl], reg, None, t)
     }
-
     #[inline]
     fn charge(&mut self, bytes: u64) -> DbResult<()> {
-        if bytes == 0 {
-            return Ok(());
+        g!(if bytes == 0 => Ok(()));
+        let next = self.0[2].saturating_add(bytes);
+        if next > self.0[0] || next.saturating_sub(self.0[3]) >= self.0[4] {
+            return self.slow(next);
         }
-        let next_local = self.local_used.saturating_add(bytes);
-        if next_local > self.max_query_mem {
-            return Err(DbError::QueryLimitExceeded(format!(
-                "query memory quota exceeded ({next_local} > {} bytes)",
-                self.max_query_mem
-            )));
-        }
-        self.local_used = next_local;
-        let delta = self.local_used.saturating_sub(self.charged_tenant);
-        if delta >= self.flush_threshold {
-            self.flush_tenant(delta)?;
-        }
+        self.0[2] = next;
         Ok(())
     }
-
     #[cold]
-    fn flush_tenant(&mut self, delta: u64) -> DbResult<()> {
-        let counter = self
-            .tenant_mem
-            .get_or_insert_with(|| self.tenant_mem_reg.counter_for(self.tid));
-        let mut cur = counter.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_add(delta);
-            if next > self.max_tenant_mem {
-                return Err(DbError::QueryLimitExceeded(format!(
-                    "tenant '{}' working memory quota exceeded ({next} > {} bytes)",
-                    self.tenant_slug, self.max_tenant_mem
-                )));
-            }
-            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
-                Ok(_) => {
-                    self.charged_tenant = self.charged_tenant.saturating_add(delta);
-                    return Ok(());
-                }
-                Err(actual) => cur = actual,
-            }
+    fn slow(&mut self, next: u64) -> DbResult<()> {
+        let (mq, mt) = (self.0[0], self.0[1]);
+        if next > mq {
+            return Err(lim_err(format!(
+                "query memory quota exceeded ({next} > {mq} bytes)"
+            )));
         }
+        self.0[2] = next;
+        let d = next.saturating_sub(self.0[3]);
+        let ctr = self
+            .2
+            .get_or_insert_with(|| self.1.counter_for(self.3.tenant_id));
+        let upd = |c: u64| (c.saturating_add(d) <= mt).then(|| c + d);
+        if let Err(cur) = ctr.try_update(AcqRel, Relaxed, upd) {
+            let (s, o) = (&self.3.tenant_slug, cur.saturating_add(d));
+            let m = format!("tenant '{s}' working memory quota exceeded ({o} > {mt} bytes)");
+            return Err(lim_err(m));
+        }
+        self.0[3] = self.0[3].saturating_add(d);
+        Ok(())
     }
 }
-
 impl Drop for FastMemGuard<'_> {
     fn drop(&mut self) {
-        if self.charged_tenant > 0
-            && let Some(ref counter) = self.tenant_mem
+        if self.0[3] > 0
+            && let Some(c) = &self.2
         {
-            counter.fetch_sub(self.charged_tenant, Ordering::AcqRel);
+            c.fetch_sub(self.0[3], AcqRel);
         }
     }
 }
-
-struct ResolvedCacheEntry {
-    tid: TenantId,
-    db_lower: String,
-    catalog_epoch: u64,
-    plan: ResolvedPlan,
-}
-
+struct ResolvedCacheEntry(TenantId, String, u64, ResolvedPlan);
+struct TableScan(
+    String,
+    TableId,
+    DataType,
+    usize,
+    Vec<usize>,
+    Vec<bool>,
+    bool,
+    Vec<ColumnMeta>,
+);
+struct CovMeta(
+    String,
+    TableId,
+    u32,
+    usize,
+    Vec<Option<usize>>,
+    Vec<ColumnMeta>,
+);
 enum ResolvedPlan {
     Unsupported,
-    PkPointGet(ResolvedTableScan),
-    PkMultiGet(ResolvedTableScan),
-    PkRangeLimit(ResolvedTableScan),
-    CoveringInvEq(ResolvedInvEq),
-    CoveringBTreeEq(ResolvedBTreeEq),
+    TableScan(TableScan),
+    CoveringInvEq(CovMeta, String, AtomicU64),
+    CoveringBTreeEq(CovMeta, bool, DataType, Collation, bool),
 }
-
-struct ResolvedTableScan {
-    table_name: String,
-    table_id: TableId,
-    pk_type: DataType,
-    schema_col_count: usize,
-    proj_cols: Vec<usize>,
-    col_needed: Vec<bool>,
-    is_identity_prefix: bool,
-    columns: Vec<ColumnMeta>,
+enum CovMode<'a> {
+    Inv(Datum),
+    BTree(bool, bool, bool, &'a Datum, &'a Datum),
 }
-
-#[derive(Clone, Copy)]
-enum CovProj {
-    PkPos(usize),
-    EqVal,
-}
-
-struct ResolvedInvEq {
-    table_name: String,
-    table_id: TableId,
-    index_id: u32,
-    norm_path: String,
-    /// `0` = not yet resolved; `pid + 1` = immutable assigned path_id.
-    cached_path_id: AtomicU64,
-    pk_len: usize,
-    projs: Vec<CovProj>,
-    columns: Vec<ColumnMeta>,
-}
-
-struct ResolvedBTreeEq {
-    table_name: String,
-    table_id: TableId,
-    index_id: u32,
-    is_unique: bool,
-    col_type: DataType,
-    collation: Collation,
-    needs_idx_val: bool,
-    pk_len: usize,
-    projs: Vec<CovProj>,
-    columns: Vec<ColumnMeta>,
-}
-
-#[inline]
-fn unwrap_nested(mut e: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = e {
-        e = inner;
-    }
-    e
-}
-
-fn extract_col_name_for_rel(e: &Expr, eff_rel: &str) -> Option<String> {
-    match unwrap_nested(e) {
+fns! {
+    fn lim_err(m: impl Into<String>) -> DbError => DbError::QueryLimitExceeded(m.into());
+    fn cor(m: &str) -> DbError => DbError::Corruption(m.into());
+    fn to_err() -> DbError => lim_err("query execution timeout exceeded");
+    fn scan_err(n: usize) -> DbError => lim_err(format!("scan exceeded max_scan_rows ({n})"));
+    fn arg_mp(a: &FastArg) -> usize => match *a { FastArg::Param(i) => i + 1, _ => 0 };
+    fn is_plain_int(dt: &DataType) -> bool =>
+        matches!(dt, DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt);
+    fn cm(name: String, dt: &str) -> ColumnMeta => ColumnMeta { name, data_type: dt.into() };
+    fn mk_tpl(spec: TemplateSpec) -> Option<FastReadTemplate> =>
+        Some(FastReadTemplate { spec, cache: RwLock::new(Vec::new()) });
+    #[inline] fn unwrap_nested(e: &Expr) -> &Expr => {
+        let mut cur = e;
+        while let Expr::Nested(inner) = cur { cur = inner; }
+        cur
+    };
+    fn sel_expr(it: &SelectItem) -> Option<(&Expr, Option<String>)> => match it {
+        SelectItem::UnnamedExpr(e) => Some((e, None)),
+        SelectItem::ExprWithAlias { expr, alias } => Some((expr, Some(ident_name(alias)))),
+        _ => None,
+    };
+    fn col_for_rel(e: &Expr, rel: &str) -> Option<String> => match unwrap_nested(e) {
         Expr::Identifier(id) => Some(id.value.clone()),
-        Expr::CompoundIdentifier(ids)
-            if ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(eff_rel) =>
-        {
-            Some(ids[1].value.clone())
-        }
+        Expr::CompoundIdentifier(i) if i.len() == 2 && i[0].value.eq_ignore_ascii_case(rel) =>
+            Some(i[1].value.clone()),
         _ => None,
-    }
-}
-
-fn extract_arg(e: &Expr, next_qmark: &mut usize) -> Option<FastArg> {
-    match unwrap_nested(e) {
-        Expr::Value(vw) => match &vw.value {
-            Value::Placeholder(p) => {
-                if p == "?" {
-                    let idx = *next_qmark;
-                    *next_qmark += 1;
-                    Some(FastArg::Param(idx))
-                } else if let Some(n) = p.strip_prefix('$').and_then(|s| s.parse::<usize>().ok())
-                    && n >= 1
-                {
-                    Some(FastArg::Param(n - 1))
-                } else {
-                    None
-                }
-            }
-            Value::Number(s, false) => s.parse::<i64>().ok().map(FastArg::LitInt),
-            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                Some(FastArg::LitStr(s.clone()))
-            }
-            _ => None,
-        },
-        Expr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr,
-        } => {
-            if let Expr::Value(vw) = unwrap_nested(expr)
-                && let Value::Number(s, false) = &vw.value
-            {
-                format!("-{s}").parse::<i64>().ok().map(FastArg::LitInt)
-            } else {
-                None
-            }
-        }
+    };
+    fn static_usize(e: &Expr) -> Option<usize> => match unwrap_nested(e) {
+        Expr::Value(v) => match &v.value { Value::Number(s, false) => s.parse().ok(), _ => None },
         _ => None,
-    }
-}
-
-fn parse_static_nonneg_usize(e: &Expr) -> Option<usize> {
-    if let Expr::Value(vw) = unwrap_nested(e)
-        && let Value::Number(s, false) = &vw.value
-    {
-        return s.parse::<usize>().ok();
-    }
-    None
-}
-
-fn parse_raw_proj(items: &[SelectItem], eff_rel: &str) -> Option<RawProj> {
-    if items.len() == 1 && matches!(items[0], SelectItem::Wildcard(_)) {
-        return Some(RawProj::Star);
-    }
-    let mut cols = Vec::with_capacity(items.len());
-    for it in items {
-        let (e, alias) = match it {
-            SelectItem::UnnamedExpr(e) => (e, None),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident_name(alias))),
-            _ => return None,
-        };
-        let cn = extract_col_name_for_rel(e, eff_rel)?;
-        let out_name = alias.unwrap_or_else(|| cn.clone());
-        cols.push((cn, out_name));
-    }
-    (!cols.is_empty()).then_some(RawProj::Cols(cols))
-}
-
-fn extract_inv_eq_pred(
-    we: &Expr,
-    eff_rel: &str,
-    next_qmark: &mut usize,
-) -> Option<(String, String, usize, FastArg)> {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = unwrap_nested(we)
-    else {
-        return None;
     };
-    // BUG-112: Inverted indexes always use binary collation; reject conflicting explicit collations.
-    if explicit_collation_conflicts(left, Collation::Utf8mb4Bin)
-        || explicit_collation_conflicts(right, Collation::Utf8mb4Bin)
-    {
-        return None;
-    }
-    let try_side =
-        |je: &Expr, ve: &Expr, nq: &mut usize| -> Option<(String, String, usize, FastArg)> {
-            // Identify the column name inside JSON_UNQUOTE(JSON_EXTRACT(col, '$.path')) or col->>'$.path'.
-            let json_col = extract_json_col_name(je, eff_rel)?;
-            let (norm_path, path_depth, true, false) =
-                extract_json_path_ref(je, Some(eff_rel), &json_col)?
-            else {
-                return None;
-            };
-            // BUG-Q4: array paths (`$.tags[0]` -> `$.tags[*]`) are superset matches requiring primary-row recheck.
-            if norm_path.contains("[*]") {
-                return None;
-            }
-            let arg = extract_arg(ve, nq)?;
-            Some((json_col, norm_path, path_depth, arg))
-        };
-    let mut nq = *next_qmark;
-    if let Some(hit) = try_side(left, right, &mut nq) {
-        *next_qmark = nq;
-        return Some(hit);
-    }
-    let mut nq = *next_qmark;
-    if let Some(hit) = try_side(right, left, &mut nq) {
-        *next_qmark = nq;
-        return Some(hit);
-    }
-    None
-}
-
-fn extract_json_col_name(e: &Expr, eff_rel: &str) -> Option<String> {
-    match unwrap_nested(e) {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::LongArrow,
-            ..
-        } => extract_col_name_for_rel(left, eff_rel),
-        Expr::JsonAccess { value, .. } => extract_col_name_for_rel(value, eff_rel),
-        Expr::Function(f) => {
-            let fname = object_name_last(&f.name);
-            let sqlparser::ast::FunctionArguments::List(ref l) = f.args else {
-                return None;
-            };
-            if fname.eq_ignore_ascii_case("JSON_UNQUOTE") && l.args.len() == 1 {
-                let sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(
-                    ref inner,
-                )) = l.args[0]
-                else {
-                    return None;
-                };
-                return extract_json_col_name(inner, eff_rel);
-            }
-            if fname.eq_ignore_ascii_case("JSON_EXTRACT") && l.args.len() == 2 {
-                let sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(
-                    ref col_e,
-                )) = l.args[0]
-                else {
-                    return None;
-                };
-                return extract_col_name_for_rel(col_e, eff_rel);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn compile_fast_read(parsed: &ParsedSql) -> Option<FastReadTemplate> {
-    if parsed.extended.is_some() || parsed.statements.len() != 1 {
-        return None;
-    }
-    let Statement::Query(q) = &parsed.statements[0] else {
-        return None;
-    };
-    if q.with.is_some()
-        || !q.locks.is_empty()
-        || q.fetch.is_some()
-        || q.for_clause.is_some()
-        || q.settings.is_some()
-        || q.format_clause.is_some()
-        || !q.pipe_operators.is_empty()
-    {
-        return None;
-    }
-    let SetExpr::Select(sel) = q.body.as_ref() else {
-        return None;
-    };
-    // BUG-119: Reject all unsupported or non-trivial SELECT clauses so the full executor raises
-    // `DbError::Unsupported` (or executes them) instead of silently ignoring them.
-    if sel.from.len() != 1
-        || !sel.from[0].joins.is_empty()
-        || sel.distinct.is_some()
-        || sel.having.is_some()
-        || sel.selection.is_none()
-        || sel.qualify.is_some()
-        || sel.top.is_some()
-        || sel.prewhere.is_some()
-        || !sel.named_window.is_empty()
-        || sel.into.is_some()
-        || !sel.lateral_views.is_empty()
-        || !sel.cluster_by.is_empty()
-        || !sel.distribute_by.is_empty()
-        || !sel.sort_by.is_empty()
-    {
-        return None;
-    }
-    if let GroupByExpr::Expressions(ge, mods) = &sel.group_by
-        && (!ge.is_empty() || !mods.is_empty())
-    {
-        return None;
-    } else if matches!(sel.group_by, GroupByExpr::All(_)) {
-        return None;
-    }
-    let TableFactor::Table { name, alias, .. } = &sel.from[0].relation else {
-        return None;
-    };
-    if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
-        return None;
-    }
-    let (explicit_db, table_name) = match name.0.as_slice() {
-        [t] => (None, t.to_string().trim_matches('`').to_string()),
-        [d, t] => {
-            let db = d.to_string().trim_matches('`').to_string();
-            if db.eq_ignore_ascii_case("information_schema") {
-                return None;
-            }
-            (Some(db), t.to_string().trim_matches('`').to_string())
-        }
-        _ => return None,
-    };
-    let eff_rel = alias
-        .as_ref()
-        .map(|a| ident_name(&a.name))
-        .unwrap_or_else(|| table_name.clone());
-
-    let (offset, limit) = match &q.limit_clause {
-        None => (0, None),
-        Some(LimitClause::LimitOffset {
-            limit,
-            offset,
-            limit_by,
-            ..
-        }) => {
-            if !limit_by.is_empty() {
-                return None;
-            }
-            let lim = match limit {
-                Some(l) => Some(parse_static_nonneg_usize(l)?),
-                None => None,
-            };
-            let off = match offset {
-                Some(o) => parse_static_nonneg_usize(&o.value)?,
-                None => 0,
-            };
-            (off, lim)
-        }
-        Some(LimitClause::OffsetCommaLimit { offset, limit }) => (
-            parse_static_nonneg_usize(offset)?,
-            Some(parse_static_nonneg_usize(limit)?),
-        ),
-    };
-
-    let we = sel.selection.as_ref()?;
-    let mut next_qmark = 0usize;
-
-    // 1) Covering Inverted Index equality (`W7a` pattern): no ORDER BY.
-    if q.order_by.is_none()
-        && let Some((json_col, norm_path, path_depth, arg)) =
-            extract_inv_eq_pred(we, &eff_rel, &mut next_qmark)
-    {
-        let mut projs = Vec::with_capacity(sel.projection.len());
-        let mut ok = !sel.projection.is_empty();
-        for it in &sel.projection {
-            let (e, alias) = match it {
-                SelectItem::UnnamedExpr(e) => (e, None),
-                SelectItem::ExprWithAlias { expr, alias } => (expr, Some(ident_name(alias))),
-                _ => {
-                    ok = false;
-                    break;
-                }
-            };
-            if let Some(cn) = extract_col_name_for_rel(e, &eff_rel) {
-                let out_name = alias.unwrap_or_else(|| cn.clone());
-                projs.push(RawInvProj::Col(cn, out_name));
-            } else if !explicit_collation_conflicts(e, Collation::Utf8mb4Bin)
-                && let Some((np, _, true, false)) =
-                    extract_json_path_ref(e, Some(&eff_rel), &json_col)
-                && np == norm_path
-            {
-                let out_name = alias.unwrap_or_else(|| e.to_string());
-                projs.push(RawInvProj::JsonPath(out_name));
-            } else {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            let min_params = match arg {
-                FastArg::Param(i) => i + 1,
-                _ => 0,
-            };
-            return Some(FastReadTemplate {
-                explicit_db,
-                table_name,
-                kind: FastKind::CoveringInvEq {
-                    projs,
-                    json_col,
-                    norm_path,
-                    path_depth,
-                    arg,
-                },
-                limit,
-                offset,
-                min_params,
-                cache: RwLock::new(None),
-            });
-        }
-    }
-
-    // 2) Column-projection patterns: SingleColEq (`W1a`/`W1b`/`W7b`), PkMultiGet (`W8a`), PkRangeLimit (`W5`).
-    let proj = parse_raw_proj(&sel.projection, &eff_rel)?;
-    next_qmark = 0;
-
-    match unwrap_nested(we) {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } if q.order_by.is_none() => {
-            let (where_col, arg) = if let Some(c) = extract_col_name_for_rel(left, &eff_rel) {
-                (c, extract_arg(right, &mut next_qmark)?)
-            } else {
-                let c = extract_col_name_for_rel(right, &eff_rel)?;
-                (c, extract_arg(left, &mut next_qmark)?)
-            };
-            let min_params = match arg {
-                FastArg::Param(i) => i + 1,
-                _ => 0,
-            };
-            Some(FastReadTemplate {
-                explicit_db,
-                table_name,
-                kind: FastKind::SingleColEq {
-                    proj,
-                    where_col,
-                    arg,
-                },
-                limit,
-                offset,
-                min_params,
-                cache: RwLock::new(None),
-            })
-        }
-        Expr::In {
-            expr,
-            target: InTarget::List(list),
-            negated: false,
-            ..
-        } if q.order_by.is_none() && !list.is_empty() && list.len() <= 1024 => {
-            let where_col = extract_col_name_for_rel(expr, &eff_rel)?;
-            let mut args = Vec::with_capacity(list.len());
-            let mut min_params = 0usize;
-            for item in list {
-                let a = extract_arg(item, &mut next_qmark)?;
-                if let FastArg::Param(i) = a {
-                    min_params = min_params.max(i + 1);
-                }
-                args.push(a);
-            }
-            Some(FastReadTemplate {
-                explicit_db,
-                table_name,
-                kind: FastKind::PkMultiGet {
-                    proj,
-                    where_col,
-                    args,
-                },
-                limit,
-                offset,
-                min_params,
-                cache: RwLock::new(None),
-            })
-        }
-        Expr::Between {
-            expr,
-            negated: false,
-            low,
-            high,
-        } => {
-            let where_col = extract_col_name_for_rel(expr, &eff_rel)?;
-            let reverse = match &q.order_by {
-                None => false,
-                Some(ob) => {
-                    let OrderByKind::Expressions(ref oes) = ob.kind else {
-                        return None;
-                    };
-                    if oes.len() != 1 || oes[0].options.nulls_first.is_some() {
-                        return None;
-                    }
-                    // BUG-132: Unqualified `ORDER BY id` is shadowed by explicit `SELECT v AS id`;
-                    // fall back to full executor when any output alias shadows the ORDER BY ident.
-                    if let Expr::Identifier(ob_ident) = unwrap_nested(&oes[0].expr)
-                        && let RawProj::Cols(ref cols) = proj
-                        && cols.iter().any(|(cn, out_name)| {
-                            out_name.eq_ignore_ascii_case(&ob_ident.value)
-                                && !cn.eq_ignore_ascii_case(out_name)
-                        })
-                    {
-                        return None;
-                    }
-                    let ob_col = extract_col_name_for_rel(&oes[0].expr, &eff_rel)?;
-                    if !ob_col.eq_ignore_ascii_case(&where_col) {
-                        return None;
-                    }
-                    matches!(oes[0].options.sort, Some(OrderBySort::Desc))
-                }
-            };
-            let lo = extract_arg(low, &mut next_qmark)?;
-            let hi = extract_arg(high, &mut next_qmark)?;
-            let mut min_params = 0usize;
-            for a in [&lo, &hi] {
-                if let FastArg::Param(i) = *a {
-                    min_params = min_params.max(i + 1);
-                }
-            }
-            Some(FastReadTemplate {
-                explicit_db,
-                table_name,
-                kind: FastKind::PkRangeLimit {
-                    proj,
-                    where_col,
-                    lo,
-                    hi,
-                    reverse,
-                },
-                limit,
-                offset,
-                min_params,
-                cache: RwLock::new(None),
-            })
-        }
-        _ => None,
-    }
-}
-
-#[inline]
-fn is_plain_signed_int(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
-    )
-}
-
-#[inline]
-fn is_covering_lossless_col(col: &ColumnDef) -> bool {
-    !col.generated.as_ref().is_some_and(|g| !g.stored)
+    fn is_lossless(col: &ColumnDef) -> bool => !col.generated.as_ref().is_some_and(|g| !g.stored)
         && match &col.data_type {
-            DataType::TinyInt
-            | DataType::SmallInt
-            | DataType::Int
-            | DataType::BigInt
-            | DataType::UnsignedBigInt
-            | DataType::Boolean
-            | DataType::Date
-            | DataType::DateTime
-            | DataType::Timestamp
-            | DataType::TimestampFsp(_) => true,
+            DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
+            | DataType::UnsignedBigInt | DataType::Boolean | DataType::Date
+            | DataType::DateTime | DataType::Timestamp | DataType::TimestampFsp(_) => true,
             DataType::Varchar(_) | DataType::Text => !col.collation.normalizes_keys(),
             _ => false,
-        }
-}
-
-#[inline]
-fn int_fits_type(v: i64, dt: &DataType) -> bool {
-    match dt {
-        DataType::TinyInt => (i8::MIN as i64..=i8::MAX as i64).contains(&v),
-        DataType::SmallInt => (i16::MIN as i64..=i16::MAX as i64).contains(&v),
-        DataType::Int => (i32::MIN as i64..=i32::MAX as i64).contains(&v),
-        DataType::BigInt => true,
-        _ => false,
-    }
-}
-
-#[inline]
-fn eval_int_arg(arg: &FastArg, params: &[Datum], dt: &DataType) -> Option<i64> {
-    let v = match arg {
-        FastArg::LitInt(i) => *i,
-        FastArg::Param(idx) => match params.get(*idx)? {
-            Datum::Int64(i) => *i,
-            Datum::UInt64(u) => i64::try_from(*u).ok()?,
-            _ => return None,
-        },
-        FastArg::LitStr(_) => return None,
+        };
+    fn lossless_pks(s: &TableSchema) -> Option<Vec<usize>> => {
+        let p = s.pk_col_indices();
+        (!p.is_empty() && p.iter().all(|&i| is_lossless(&s.columns[i]))).then_some(p)
     };
-    int_fits_type(v, dt).then_some(v)
-}
-
-#[inline]
-fn eval_str_arg<'a>(arg: &'a FastArg, params: &'a [Datum]) -> Option<&'a str> {
-    match arg {
+    fn find_idx<'a>(s: &'a TableSchema, c: &str, f: impl Fn(&IndexKind) -> bool)
+        -> Option<&'a IndexDef> => s.indexes.iter().find(|ix| {
+            ix.state == IndexState::Ready && f(&ix.kind)
+                && ix.columns.len() == 1 && ix.columns[0].eq_ignore_ascii_case(c)
+        });
+    fn rows_out(columns: &[ColumnMeta], rows: Vec<Vec<Datum>>, lsn: Lsn) -> ExecutionOutput => {
+        let mut out = ExecutionOutput::empty_ok(lsn);
+        (out.columns, out.rows) = (columns.to_vec(), rows);
+        out
+    };
+    #[inline] fn eval_str<'a>(arg: &'a FastArg, p: &'a [Datum]) -> Option<&'a str> => match arg {
         FastArg::LitStr(s) => Some(s.as_str()),
-        FastArg::Param(idx) => match params.get(*idx)? {
-            Datum::String(s) => Some(s.as_str()),
+        FastArg::Param(i) => match p.get(*i)? { Datum::String(s) => Some(s), _ => None },
+        FastArg::LitInt(_) => None,
+    };
+    #[inline] fn eval_int(arg: &FastArg, p: &[Datum], dt: &DataType) -> Option<i64> => {
+        let v = match arg {
+            FastArg::LitInt(i) => *i,
+            FastArg::Param(i) => match p.get(*i)? {
+                Datum::Int64(v) => *v,
+                Datum::UInt64(u) => i64::try_from(*u).ok()?,
+                _ => return None,
+            },
+            FastArg::LitStr(_) => return None,
+        };
+        match dt {
+            DataType::TinyInt => i8::try_from(v).ok().map(|_| v),
+            DataType::SmallInt => i16::try_from(v).ok().map(|_| v),
+            DataType::Int => i32::try_from(v).ok().map(|_| v),
+            DataType::BigInt => Some(v),
+            _ => None,
+        }
+    };
+    #[inline] fn eval_typed(a: &FastArg, p: &[Datum], dt: &DataType) -> Option<Datum> => match dt {
+        DataType::Varchar(_) | DataType::Text => eval_str(a, p).map(|s| Datum::String(s.into())),
+        dt if is_plain_int(dt) => eval_int(a, p, dt).map(Datum::Int64),
+        _ => None,
+    };
+    fn decode_pks(rem: &[u8], pk_len: usize) -> DbResult<Vec<Datum>> => {
+        let (mut r, mut pks) = (rem, Vec::with_capacity(pk_len));
+        for _ in 0..pk_len {
+            let (d, next) = cd::decode_datum_memcomparable(r)?;
+            r = next;
+            pks.push(d);
+        }
+        Ok(pks)
+    };
+    fn extract_json_col(e: &Expr, rel: &str) -> Option<String> => match unwrap_nested(e) {
+        Expr::BinaryOp { left, op: ast::BinaryOperator::LongArrow, .. } => col_for_rel(left, rel),
+        Expr::JsonAccess { value, .. } => col_for_rel(value, rel),
+        Expr::Function(f) => {
+            g!(ast::FunctionArguments::List(l) = &f.args);
+            g!(Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(a0))) = l.args.first());
+            match (object_name_last(&f.name).to_ascii_uppercase().as_str(), l.args.len()) {
+                ("JSON_UNQUOTE", 1) => extract_json_col(a0, rel),
+                ("JSON_EXTRACT", 2) => col_for_rel(a0, rel),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    fn extract_arg(e: &Expr, nq: &mut usize) -> Option<FastArg> => match unwrap_nested(e) {
+        Expr::Value(vw) => match &vw.value {
+            Value::Placeholder(p) if p == "?" => {
+                *nq += 1;
+                Some(FastArg::Param(*nq - 1))
+            }
+            Value::Placeholder(p) =>
+                p.strip_prefix('$')?.parse::<usize>().ok()?.checked_sub(1).map(FastArg::Param),
+            Value::Number(s, false) => s.parse().ok().map(FastArg::LitInt),
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) =>
+                Some(FastArg::LitStr(s.clone())),
             _ => None,
         },
-        FastArg::LitInt(_) => None,
-    }
-}
-
-#[inline]
-fn eval_typed_eq_arg(arg: &FastArg, params: &[Datum], dt: &DataType) -> Option<Datum> {
-    match dt {
-        DataType::Varchar(_) | DataType::Text => {
-            eval_str_arg(arg, params).map(|s| Datum::String(s.to_owned()))
+        Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => {
+            g!(Expr::Value(vw) = unwrap_nested(expr));
+            g!(Value::Number(s, false) = &vw.value);
+            format!("-{s}").parse().ok().map(FastArg::LitInt)
         }
-        dt if is_plain_signed_int(dt) => eval_int_arg(arg, params, dt).map(Datum::Int64),
         _ => None,
-    }
-}
-
-fn build_table_scan(
-    schema: &TableSchema,
-    proj: &RawProj,
-    where_col: &str,
-) -> Option<ResolvedTableScan> {
-    if schema.primary_key.len() != 1
-        || schema
-            .columns
-            .iter()
-            .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
-    {
-        return None;
-    }
-    let pk_ci = schema.pk_col_indices()[0];
-    if !schema.columns[pk_ci].name.eq_ignore_ascii_case(where_col)
-        || !is_plain_signed_int(&schema.columns[pk_ci].data_type)
-    {
-        return None;
-    }
-    let mut proj_cols = Vec::new();
-    let mut columns = Vec::new();
-    let mut col_needed = vec![false; schema.columns.len()];
-    match proj {
-        RawProj::Star => {
-            for (ci, col) in schema.columns.iter().enumerate() {
-                if schema.has_implicit_rowid && col.name == "_rowid" {
-                    continue;
-                }
-                proj_cols.push(ci);
-                col_needed[ci] = true;
-                columns.push(ColumnMeta {
-                    name: col.name.clone(),
-                    data_type: col.data_type.to_string(),
-                });
-            }
-        }
-        RawProj::Cols(list) => {
-            for (cn, out_name) in list {
-                let ci = schema.column_index(cn)?;
-                proj_cols.push(ci);
-                col_needed[ci] = true;
-                columns.push(ColumnMeta {
-                    name: out_name.clone(),
-                    data_type: schema.columns[ci].data_type.to_string(),
-                });
-            }
-        }
-    }
-    let is_identity_prefix = proj_cols.windows(2).all(|w| w[0] < w[1]);
-    Some(ResolvedTableScan {
-        table_name: schema.name.clone(),
-        table_id: schema.table_id,
-        pk_type: schema.columns[pk_ci].data_type.clone(),
-        schema_col_count: schema.columns.len(),
-        proj_cols,
-        col_needed,
-        is_identity_prefix,
-        columns,
-    })
-}
-
-fn resolve_plan_for_schema(tpl: &FastReadTemplate, schema: &TableSchema) -> ResolvedPlan {
-    match &tpl.kind {
-        FastKind::SingleColEq {
-            proj, where_col, ..
-        } => {
-            if let Some(ts) = build_table_scan(schema, proj, where_col) {
-                return ResolvedPlan::PkPointGet(ts);
-            }
-            // Otherwise check single-column covering B-Tree equality (`W7b`).
-            let RawProj::Cols(proj_list) = proj else {
-                return ResolvedPlan::Unsupported;
-            };
-            let Some(idx_ci) = schema.column_index(where_col) else {
-                return ResolvedPlan::Unsupported;
-            };
-            let idx_col = &schema.columns[idx_ci];
-            if idx_col.generated.as_ref().is_some_and(|g| !g.stored) {
-                return ResolvedPlan::Unsupported;
-            }
-            let pk_indices = schema.pk_col_indices();
-            if pk_indices.is_empty()
-                || !pk_indices
-                    .iter()
-                    .all(|&ci| is_covering_lossless_col(&schema.columns[ci]))
+    };
+    fn try_inv_kind(items: &[SelectItem], we: &Expr, rel: &str) -> Option<(FastKind, usize)> => {
+        g!(Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } = unwrap_nested(we));
+        let bin = Collation::Utf8mb4Bin;
+        let ec = |e| explicit_collation_conflicts(e, bin);
+        g!(if ec(left) || ec(right) => None);
+        let side = |je: &Expr, ve: &Expr| {
+            let jcol = extract_json_col(je, rel)?;
+            let (np, depth, uq, wc) = extract_json_path_ref(je, Some(rel), &jcol)?;
+            g!(if !uq || wc || np.contains("[*]") => None);
+            Some((jcol, np, depth, extract_arg(ve, &mut 0)?))
+        };
+        let (jcol, np, depth, arg) = side(left, right).or_else(|| side(right, left))?;
+        let mut projs = Vec::with_capacity(items.len());
+        for it in items {
+            let (e, alias) = sel_expr(it)?;
+            if let Some(cn) = col_for_rel(e, rel) {
+                projs.push((Some(cn.clone()), alias.unwrap_or(cn)));
+            } else if !ec(e)
+                && let Some((p, _, true, false)) = extract_json_path_ref(e, Some(rel), &jcol)
+                && p == np
             {
-                return ResolvedPlan::Unsupported;
-            }
-            let Some(index) = schema.indexes.iter().find(|ix| {
-                ix.state == IndexState::Ready
-                    && matches!(ix.kind, IndexKind::BTree)
-                    && ix.columns.len() == 1
-                    && ix.columns[0].eq_ignore_ascii_case(where_col)
-            }) else {
-                return ResolvedPlan::Unsupported;
-            };
-            let (mut projs, mut columns, mut needs_idx_val) = (
-                Vec::with_capacity(proj_list.len()),
-                Vec::with_capacity(proj_list.len()),
-                false,
-            );
-            for (cn, out_name) in proj_list {
-                let Some(ci) = schema.column_index(cn) else {
-                    return ResolvedPlan::Unsupported;
-                };
-                if let Some(pk_pos) = pk_indices.iter().position(|&p| p == ci) {
-                    projs.push(CovProj::PkPos(pk_pos));
-                } else if ci == idx_ci {
-                    projs.push(CovProj::EqVal);
-                    needs_idx_val = true;
-                } else {
-                    return ResolvedPlan::Unsupported;
-                }
-                columns.push(ColumnMeta {
-                    name: out_name.clone(),
-                    data_type: schema.columns[ci].data_type.to_string(),
-                });
-            }
-            // Lossless covering check: exact-collation cols are always lossless; normalized
-            // non-unique VARCHAR/TEXT cols carry their original value in the index entry value
-            // (`[1]` = exact normalized, `[2]||orig` = original UTF-8).
-            let normalized_supported =
-                matches!(idx_col.data_type, DataType::Varchar(_) | DataType::Text)
-                    && idx_col.collation.normalizes_keys()
-                    && (!needs_idx_val || !index.is_unique);
-            if !is_covering_lossless_col(idx_col) && !normalized_supported {
-                return ResolvedPlan::Unsupported;
-            }
-            ResolvedPlan::CoveringBTreeEq(ResolvedBTreeEq {
-                table_name: schema.name.clone(),
-                table_id: schema.table_id,
-                index_id: index.index_id,
-                is_unique: index.is_unique,
-                col_type: idx_col.data_type.clone(),
-                collation: idx_col.collation,
-                needs_idx_val,
-                pk_len: pk_indices.len(),
-                projs,
-                columns,
-            })
+                projs.push((None, alias.unwrap_or_else(|| e.to_string())));
+            } else { return None; }
         }
-        FastKind::PkMultiGet {
-            proj, where_col, ..
-        } => build_table_scan(schema, proj, where_col)
-            .map(ResolvedPlan::PkMultiGet)
-            .unwrap_or(ResolvedPlan::Unsupported),
-        FastKind::PkRangeLimit {
-            proj, where_col, ..
-        } => build_table_scan(schema, proj, where_col)
-            .map(ResolvedPlan::PkRangeLimit)
-            .unwrap_or(ResolvedPlan::Unsupported),
-        FastKind::CoveringInvEq {
-            projs: raw_projs,
-            json_col,
-            norm_path,
-            path_depth,
-            ..
-        } => {
-            let pk_indices = schema.pk_col_indices();
-            if pk_indices.is_empty()
-                || !pk_indices
-                    .iter()
-                    .all(|&ci| is_covering_lossless_col(&schema.columns[ci]))
+        let mp = arg_mp(&arg);
+        (!projs.is_empty()).then_some((FastKind::CoveringInvEq(projs, jcol, np, depth, arg), mp))
+    };
+    pub(crate) fn compile_fast_read(parsed: &ParsedSql) -> Option<FastReadTemplate> => {
+        g!([ast::Statement::Query(q)] = parsed.statements.as_slice());
+        g!(ast::SetExpr::Select(sel) = q.body.as_ref());
+        g!([from] = sel.from.as_slice());
+        g!(ast::GroupByExpr::Expressions(gr, md) = &sel.group_by);
+        g!(ast::TableFactor::Table { name, alias, .. } = &from.relation);
+        let bad = parsed.extended.is_some() || q.with.is_some() || q.fetch.is_some()
+            || q.for_clause.is_some() || q.settings.is_some() || q.format_clause.is_some()
+            || sel.distinct.is_some() || sel.having.is_some() || sel.qualify.is_some()
+            || sel.top.is_some() || sel.prewhere.is_some() || sel.into.is_some()
+            || alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+        let mut n = q.locks.len() + q.pipe_operators.len() + gr.len() + md.len() + from.joins.len();
+        n += sel.named_window.len() + sel.lateral_views.len() + sel.cluster_by.len();
+        g!(if bad || n + sel.distribute_by.len() + sel.sort_by.len() > 0 => None);
+        let trim = |x: &ast::ObjectNamePart| x.to_string().trim_matches('`').to_string();
+        let (db, tbl) = match name.0.as_slice() {
+            [t] => (None, trim(t)),
+            [d, t] if !trim(d).eq_ignore_ascii_case("information_schema") =>
+                (Some(trim(d)), trim(t)),
+            _ => return None,
+        };
+        let rel = alias.as_ref().map_or_else(|| tbl.clone(), |a| ident_name(&a.name));
+        let (off, lim) = match &q.limit_clause {
+            None => (0, None),
+            Some(LC::LimitOffset { limit, offset, limit_by, .. }) if limit_by.is_empty() => (
+                match offset { Some(o) => static_usize(&o.value)?, None => 0 },
+                match limit { Some(l) => Some(static_usize(l)?), None => None },
+            ),
+            Some(LC::OffsetCommaLimit { offset, limit }) =>
+                (static_usize(offset)?, Some(static_usize(limit)?)),
+            _ => return None,
+        };
+        let we = sel.selection.as_ref()?;
+        if q.order_by.is_none() && let Some((k, mp)) = try_inv_kind(&sel.projection, we, &rel) {
+            return mk_tpl(TemplateSpec(db, tbl, k, off, lim, mp));
+        }
+        let proj = if matches!(sel.projection.as_slice(), [SelectItem::Wildcard(_)]) { None } else {
+            let mut cols = Vec::with_capacity(sel.projection.len());
+            for it in &sel.projection {
+                let (e, al) = sel_expr(it)?;
+                let cn = col_for_rel(e, &rel)?;
+                cols.push((cn.clone(), al.unwrap_or(cn)));
+            }
+            g!(if cols.is_empty() => None);
+            Some(cols)
+        };
+        let mut nq = 0;
+        let (kind, mp) = match unwrap_nested(we) {
+            Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if q.order_by.is_none() => {
+                let (wc, arg) = if let Some(c) = col_for_rel(left, &rel) {
+                    (c, extract_arg(right, &mut nq)?)
+                } else { (col_for_rel(right, &rel)?, extract_arg(left, &mut nq)?) };
+                let mp = arg_mp(&arg);
+                (FastKind::SingleColEq(proj, wc, arg), mp)
+            }
+            Expr::In { expr, target: ast::InTarget::List(l), negated: false, .. }
+                if q.order_by.is_none() && !l.is_empty() && l.len() <= 1024 =>
             {
-                return ResolvedPlan::Unsupported;
+                let wc = col_for_rel(expr, &rel)?;
+                let mut args = Vec::with_capacity(l.len());
+                for it in l { args.push(extract_arg(it, &mut nq)?); }
+                let mp = args.iter().map(arg_mp).max().unwrap_or(0);
+                (FastKind::PkMultiGet(proj, wc, args), mp)
             }
-            // BUG-111: Verify `path_covered(norm_path, path_depth, opts)` (`max_depth` and
-            // `exclude_paths`) before using an inverted index for covering reads.
-            let Some(index) = schema.indexes.iter().find(|ix| {
-                ix.state == IndexState::Ready
-                    && matches!(
-                        ix.kind,
-                        IndexKind::Inverted(ref opts) if path_covered(norm_path, *path_depth, opts)
-                    )
-                    && ix.columns.len() == 1
-                    && ix.columns[0].eq_ignore_ascii_case(json_col)
-            }) else {
-                return ResolvedPlan::Unsupported;
-            };
-            let (mut projs, mut columns) = (
-                Vec::with_capacity(raw_projs.len()),
-                Vec::with_capacity(raw_projs.len()),
-            );
-            for item in raw_projs {
-                match item {
-                    RawInvProj::Col(cn, out_name) => {
-                        let Some(ci) = schema.column_index(cn) else {
-                            return ResolvedPlan::Unsupported;
-                        };
-                        let Some(pk_pos) = pk_indices.iter().position(|&p| p == ci) else {
-                            return ResolvedPlan::Unsupported;
-                        };
-                        projs.push(CovProj::PkPos(pk_pos));
-                        columns.push(ColumnMeta {
-                            name: out_name.clone(),
-                            data_type: schema.columns[ci].data_type.to_string(),
+            Expr::Between { expr, negated: false, low, high } => {
+                let wc = col_for_rel(expr, &rel)?;
+                let rev = if let Some(ob) = &q.order_by {
+                    g!(ast::OrderByKind::Expressions(oes) = &ob.kind);
+                    g!([oe] = oes.as_slice());
+                    g!(if oe.options.nulls_first.is_some() => None);
+                    if let (Expr::Identifier(id), Some(cs)) = (unwrap_nested(&oe.expr), &proj) {
+                        let sh = cs.iter().any(|(c, o)| {
+                            o.eq_ignore_ascii_case(&id.value) && !c.eq_ignore_ascii_case(o)
                         });
+                        g!(if sh => None);
                     }
-                    RawInvProj::JsonPath(out_name) => {
-                        projs.push(CovProj::EqVal);
-                        columns.push(ColumnMeta {
-                            name: out_name.clone(),
-                            data_type: "TEXT".into(),
-                        });
-                    }
-                }
+                    g!(if !col_for_rel(&oe.expr, &rel)?.eq_ignore_ascii_case(&wc) => None);
+                    matches!(oe.options.sort, Some(ast::OrderBySort::Desc))
+                } else { false };
+                let (lo, hi) = (extract_arg(low, &mut nq)?, extract_arg(high, &mut nq)?);
+                let mp = arg_mp(&lo).max(arg_mp(&hi));
+                (FastKind::PkRangeLimit(proj, wc, lo, hi, rev), mp)
             }
-            ResolvedPlan::CoveringInvEq(ResolvedInvEq {
-                table_name: schema.name.clone(),
-                table_id: schema.table_id,
-                index_id: index.index_id,
-                norm_path: norm_path.clone(),
-                cached_path_id: AtomicU64::new(0),
-                pk_len: pk_indices.len(),
-                projs,
-                columns,
-            })
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_fast_read(
-    tpl: &FastReadTemplate,
-    engine: &Arc<dyn StorageEngine>,
-    catalog: &Arc<CatalogManager>,
-    tenant_mem_reg: &TenantMemRegistry,
-    tenant: &TenantContext,
-    database: &str,
-    snap_lsn: Lsn,
-    params: &[Datum],
-    deadline: Instant,
-) -> DbResult<Option<ExecutionOutput>> {
-    if params.len() != tpl.min_params {
-        return Ok(None);
-    }
-    let eff_db = tpl.explicit_db.as_deref().unwrap_or(database);
-    let tid = tenant.tenant_id;
-    catalog
-        .table_locks
-        .check(tid, eff_db, &tpl.table_name, false)?;
-    let max_scan = tenant.quota.max_scan_rows as usize;
-    if max_scan == 0 {
-        return Ok(None);
-    }
-    let (ep, clsn) = engine.tenant_catalog_meta(tid);
-    if snap_lsn < clsn {
-        return Ok(None);
-    }
-    let entry = {
-        let hit = tpl.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(e) = hit
-            && e.tid == tid
-            && e.catalog_epoch == ep
-            && e.db_lower.eq_ignore_ascii_case(eff_db)
-        {
-            e
+            _ => return None,
+        };
+        mk_tpl(TemplateSpec(db, tbl, kind, off, lim, mp))
+    };
+    fn build_table_scan(s: &TableSchema, proj: &RawProj, wcol: &str) -> Option<TableScan> => {
+        g!(if s.primary_key.len() != 1 => None);
+        g!(if s.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) => None);
+        let pk = &s.columns[s.pk_col_indices()[0]];
+        g!(if !pk.name.eq_ignore_ascii_case(wcol) || !is_plain_int(&pk.data_type) => None);
+        let (mut pc, mut cols, mut need) = (Vec::new(), Vec::new(), vec![false; s.columns.len()]);
+        let mut add = |ci: usize, out: String| {
+            pc.push(ci);
+            need[ci] = true;
+            cols.push(cm(out, &s.columns[ci].data_type.to_string()));
+        };
+        if let Some(list) = proj {
+            for (c, o) in list { add(s.column_index(c)?, o.clone()); }
         } else {
-            // Check views first so a view shadowing a table never takes the base-table fast path.
-            if catalog
-                .get_view_at(tid, eff_db, &tpl.table_name, None, Some(snap_lsn))
-                .await?
-                .is_some()
-            {
-                return Ok(None);
+            for (i, c) in s.columns.iter().enumerate() {
+                if !(s.has_implicit_rowid && c.name == "_rowid") { add(i, c.name.clone()); }
             }
-            let Some(schema) = catalog
-                .get_table_arc_at(tid, eff_db, &tpl.table_name, None, Some(snap_lsn))
-                .await?
-            else {
-                return Ok(None);
+        }
+        let id_pfx = pc.windows(2).all(|w| w[0] < w[1]);
+        let (nm, tid, pt, n) = (s.name.clone(), s.table_id, pk.data_type.clone(), s.columns.len());
+        Some(TableScan(nm, tid, pt, n, pc, need, id_pfx, cols))
+    };
+    fn build_cov<'a>(
+        s: &TableSchema, idx: (u32, Option<usize>), pks: &[usize],
+        items: impl Iterator<Item = (Option<&'a str>, &'a str)>
+    ) -> Option<(CovMeta, bool)> => {
+        let ((iid, eq_ci), mut projs, mut cols, mut nv) = (idx, Vec::new(), Vec::new(), false);
+        for (col_opt, out) in items {
+            let Some(cn) = col_opt else {
+                projs.push(None);
+                cols.push(cm(out.into(), "TEXT"));
+                continue;
             };
-            let plan = resolve_plan_for_schema(tpl, &schema);
-            let e = Arc::new(ResolvedCacheEntry {
-                tid,
-                db_lower: eff_db.to_ascii_lowercase(),
-                catalog_epoch: ep,
-                plan,
-            });
-            *tpl.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
-            e
+            let ci = s.column_index(cn)?;
+            match pks.iter().position(|&p| p == ci) {
+                Some(pos) => projs.push(Some(pos)),
+                None if eq_ci == Some(ci) => {
+                    projs.push(None);
+                    nv = true;
+                }
+                None => return None,
+            }
+            cols.push(cm(out.into(), &s.columns[ci].data_type.to_string()));
+        }
+        Some((CovMeta(s.name.clone(), s.table_id, iid, pks.len(), projs, cols), nv))
+    };
+    fn resolve_plan(tpl: &FastReadTemplate, s: &TableSchema) -> Option<ResolvedPlan> =>
+        match &tpl.spec.2 {
+            FastKind::SingleColEq(p, w, _) => {
+                if let Some(ts) = build_table_scan(s, p, w) {
+                    return Some(ResolvedPlan::TableScan(ts));
+                }
+                let (list, idx_ci) = (p.as_ref()?, s.column_index(w)?);
+                let ic = &s.columns[idx_ci];
+                g!(if ic.generated.as_ref().is_some_and(|g| !g.stored) => None);
+                let pks = lossless_pks(s)?;
+                let ix = find_idx(s, w, |k| matches!(k, IndexKind::BTree))?;
+                let it = list.iter().map(|(c, o)| (Some(c.as_str()), o.as_str()));
+                let (meta, nv) = build_cov(s, (ix.index_id, Some(idx_ci)), &pks, it)?;
+                let norm_ok = matches!(ic.data_type, DataType::Varchar(_) | DataType::Text)
+                    && ic.collation.normalizes_keys() && (!nv || !ix.is_unique);
+                g!(if !is_lossless(ic) && !norm_ok => None);
+                let dt = ic.data_type.clone();
+                Some(ResolvedPlan::CoveringBTreeEq(meta, ix.is_unique, dt, ic.collation, nv))
+            }
+            FastKind::PkMultiGet(p, w, _) | FastKind::PkRangeLimit(p, w, ..) =>
+                build_table_scan(s, p, w).map(ResolvedPlan::TableScan),
+            FastKind::CoveringInvEq(rp, jc, np, d, _) => {
+                let pks = lossless_pks(s)?;
+                let ix = find_idx(s, jc, |k| {
+                    matches!(k, IndexKind::Inverted(o) if path_covered(np, *d, o))
+                })?;
+                let it = rp.iter().map(|(c, o)| (c.as_deref(), o.as_str()));
+                let (meta, _) = build_cov(s, (ix.index_id, None), &pks, it)?;
+                Some(ResolvedPlan::CoveringInvEq(meta, np.clone(), AtomicU64::new(0)))
+            }
+        };
+    fn finish_table_rows<'a>(
+        ts: &TableScan, raws: impl Iterator<Item = Option<&'a Bytes>>,
+        meta: (usize, u64), opt: ScanOpt, mem: &mut FastMemGuard<'_>
+    ) -> DbResult<Option<ExecutionOutput>> => {
+        let ((count, raw_b), (off, lim, max_s, dl, lsn)) = (meta, opt);
+        g!(if count > max_s => Err(scan_err(max_s)));
+        mem.charge(raw_b)?;
+        let (mut rows, mut matched) = (Vec::with_capacity(lim.unwrap_or(16).min(1024)), 0usize);
+        for (i, raw) in raws.enumerate() {
+            g!(if i & 63 == 0 && Instant::now() >= dl => Err(to_err()));
+            let Some(raw) = raw else { continue; };
+            matched += 1;
+            if matched > off {
+                let r = cd::decode_projected_row(raw, ts.3, &ts.4, &ts.5, ts.6)?;
+                let row = g!(some r => Ok(None));
+                mem.charge(approx_row_bytes(&row))?;
+                rows.push(row);
+                if lim.is_some_and(|l| rows.len() >= l) { break; }
+            }
+        }
+        Ok(Some(rows_out(&ts.7, rows, lsn)))
+    };
+}
+afns! {
+    async fn visit_covering(
+        scoped: &TenantScopedStorage, meta: &CovMeta, pfx: &[u8],
+        opt: ScanOpt, mem: &mut FastMemGuard<'_>, mode: CovMode<'_>
+    ) -> DbResult<Option<ExecutionOutput>> => {
+        let (off, lim, max_s, dl, lsn) = opt;
+        let end = cd::prefix_end(pfx).unwrap();
+        let cap = lim.unwrap_or(16).min(1024);
+        let (mut rows, mut seen, mut fb) = (Vec::with_capacity(cap), 0usize, false);
+        scoped.visit_puts(pfx, &end, lsn, &mut |k, v| {
+            seen += 1;
+            g!(if seen & 63 == 0 && Instant::now() >= dl => Err(to_err()));
+            g!(if seen > max_s => Err(scan_err(max_s)));
+            g!(if seen <= off => Ok(true));
+            let sfx = |m| k.get(pfx.len()..).ok_or_else(|| cor(m));
+            let (rem, eq_val) = match &mode {
+                CovMode::Inv(eq) => (sfx("short inverted index key")?, eq.clone()),
+                CovMode::BTree(uniq, needs_v, norm_k, eq, norm) => {
+                    let val = match (*needs_v, *norm_k, v.as_ref()) {
+                        (false, _, _) => Datum::Null,
+                        (true, false, _) => (*eq).clone(),
+                        (true, true, [1]) => (*norm).clone(),
+                        (true, true, [2, r @ ..]) => {
+                            let e = |_| cor("invalid utf8 in CI index payload");
+                            Datum::String(std::str::from_utf8(r).map_err(e)?.into())
+                        }
+                        _ => {
+                            fb = true;
+                            return Ok(false);
+                        }
+                    };
+                    let r = if *uniq { v.as_ref() } else { sfx("short btree index key")? };
+                    (r, val)
+                }
+            };
+            let pks = decode_pks(rem, meta.3)?;
+            let proj = |p: &Option<usize>| p.map_or_else(|| eq_val.clone(), |i| pks[i].clone());
+            let row: Vec<_> = meta.4.iter().map(proj).collect();
+            mem.charge(approx_row_bytes(&row))?;
+            rows.push(row);
+            Ok(lim.is_none_or(|l| rows.len() < l))
+        }).await?;
+        Ok((!fb).then(|| rows_out(&meta.5, rows, lsn)))
+    };
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_fast_read(
+        tpl: &FastReadTemplate, engine: &Arc<dyn StorageEngine>, catalog: &Arc<CatalogManager>,
+        tenant_mem_reg: &TenantMemRegistry, tenant: &TenantContext, database: &str,
+        snap_lsn: Lsn, params: &[Datum], deadline: Instant
+    ) -> DbResult<Option<ExecutionOutput>> => {
+        let TemplateSpec(exp_db, t_nm, kind, off, lim, min_p) = &tpl.spec;
+        let (off, lim) = (*off, *lim);
+        g!(if params.len() != *min_p => Ok(None));
+        let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
+        catalog.table_locks.check(tid, eff_db, t_nm, false)?;
+        let max_scan = tenant.quota.max_scan_rows as usize;
+        let (ep, clsn) = engine.tenant_catalog_meta(tid);
+        g!(if max_scan == 0 || snap_lsn < clsn => Ok(None));
+        let entry = match tpl.cached(tid, ep, eff_db) {
+            Some(e) => e,
+            None => {
+                let vw = catalog.get_view_at(tid, eff_db, t_nm, None, Some(snap_lsn)).await?;
+                g!(if vw.is_some() => Ok(None));
+                let s = catalog.get_local_table_arc_at(tid, eff_db, t_nm, None, Some(snap_lsn));
+                let s = g!(some s.await? => Ok(None));
+                let plan = resolve_plan(tpl, &s).unwrap_or(ResolvedPlan::Unsupported);
+                let e = Arc::new(ResolvedCacheEntry(tid, eff_db.to_ascii_lowercase(), ep, plan));
+                let mut g = tpl.cache.write().unwrap_or_else(|e| e.into_inner());
+                g.retain(|x| !(x.0 == tid && x.1 == e.1));
+                if g.len() >= 16 { g.remove(0); }
+                g.push(e.clone());
+                e
+            }
+        };
+        let tname = match &entry.3 {
+            ResolvedPlan::Unsupported => return Ok(None),
+            ResolvedPlan::TableScan(t) => &t.0,
+            ResolvedPlan::CoveringInvEq(m, ..) | ResolvedPlan::CoveringBTreeEq(m, ..) => &m.0,
+        };
+        tenant.check_privilege(eff_db, Some(tname), Privilege::Select)?;
+        let scoped = TenantScopedStorage::new(engine.clone(), tid);
+        let mut mem = FastMemGuard::new(tenant, tenant_mem_reg);
+        let opt = (off, lim, max_scan, deadline, snap_lsn);
+        let empty = |c: &[ColumnMeta]| Ok(Some(rows_out(c, Vec::new(), snap_lsn)));
+        let rk = |t, v| cd::encode_row_key(tid, t, &[Datum::Int64(v)]);
+        match (&entry.3, kind) {
+            (ResolvedPlan::TableScan(ts), FastKind::SingleColEq(_, _, arg)) => {
+                let pk = g!(some eval_int(arg, params, &ts.2) => Ok(None));
+                g!(if lim == Some(0) || off > 0 => empty(&ts.7));
+                let raw = scoped.get(&rk(ts.1, pk), snap_lsn).await?;
+                let it = raw.as_ref().into_iter().map(Some);
+                let p_opt = (0, Some(1), max_scan, deadline, snap_lsn);
+                finish_table_rows(ts, it, (0, 0), p_opt, &mut mem)
+            }
+            (ResolvedPlan::TableScan(ts), FastKind::PkMultiGet(_, _, args)) => {
+                let mut ids = Vec::with_capacity(args.len());
+                for a in args { ids.push(g!(some eval_int(a, params, &ts.2) => Ok(None))); }
+                ids.sort_unstable();
+                ids.dedup();
+                g!(if ids.len() > max_scan => Err(scan_err(max_scan)));
+                g!(if lim == Some(0) => empty(&ts.7));
+                let keys: Vec<Bytes> = ids.iter().map(|&id| rk(ts.1, id)).collect();
+                let vals = scoped.multi_get(&keys, snap_lsn).await?;
+                let raw_b: u64 = vals.iter().flatten().map(|b| (b.len() + 24) as u64).sum();
+                finish_table_rows(ts, vals.iter().map(|v| v.as_ref()), (0, raw_b), opt, &mut mem)
+            }
+            (ResolvedPlan::TableScan(ts), FastKind::PkRangeLimit(_, _, lo, hi, rev)) => {
+                let lv = g!(some eval_int(lo, params, &ts.2) => Ok(None));
+                let hv = g!(some eval_int(hi, params, &ts.2) => Ok(None));
+                g!(if lv > hv || lim == Some(0) => empty(&ts.7));
+                let (sk, ek) = (rk(ts.1, lv), g!(some cd::prefix_end(&rk(ts.1, hv)) => Ok(None)));
+                let lcap = max_scan.saturating_add(1);
+                let cap = lim.map_or(lcap, |l| off.saturating_add(l).min(lcap));
+                let kvs = scoped.scan_ordered(&sk, &ek, snap_lsn, Some(cap), *rev).await?;
+                let raw_b: u64 = kvs.iter().map(|(k, v)| (k.len() + v.len() + 32) as u64).sum();
+                let it = kvs.iter().skip(off).map(|(_, v)| Some(v));
+                let ro = (0, lim, max_scan, deadline, snap_lsn);
+                finish_table_rows(ts, it, (kvs.len(), raw_b), ro, &mut mem)
+            }
+            (ResolvedPlan::CoveringInvEq(m, np, cpid), FastKind::CoveringInvEq(.., arg)) => {
+                let eq_s = g!(some eval_str(arg, params) => Ok(None));
+                let tr = eq_s.trim();
+                let non_s = matches!(tr, "true" | "false" | "null") || tr.starts_with(['{', '[']);
+                g!(if non_s || tr.parse::<f64>().is_ok() => Ok(None));
+                g!(if lim == Some(0) => empty(&m.5));
+                let pid = match cpid.load(Acquire) {
+                    c @ 1.. => (c - 1) as u32,
+                    0 => {
+                        let p = catalog.lookup_path_id_at(tid, m.1, m.2, np, None, Some(snap_lsn));
+                        let p = g!(some p.await? => empty(&m.5));
+                        cpid.store(u64::from(p) + 1, Release);
+                        p
+                    }
+                };
+                let cv = CanonicalJsonVal::String(eq_s.to_owned());
+                let pfx = cd::encode_inverted_val_prefix(tid, m.1, m.2, pid, &cv);
+                let md = CovMode::Inv(Datum::String(eq_s.into()));
+                visit_covering(&scoped, m, &pfx, opt, &mut mem, md).await
+            }
+            (ResolvedPlan::CoveringBTreeEq(m, uq, ct, cl, nv), FastKind::SingleColEq(.., arg)) => {
+                let eq = g!(some eval_typed(arg, params, ct) => Ok(None));
+                g!(if lim == Some(0) => empty(&m.5));
+                let nk = cl.normalizes_keys();
+                let norm_o = nk.then(|| normalize_datum_for_collation(&eq, *cl));
+                let norm = norm_o.as_ref().unwrap_or(&eq);
+                let mut sb = BytesMut::with_capacity(48);
+                sb.extend_from_slice(&cd::encode_index_prefix(tid, m.1, m.2));
+                cd::encode_datum_memcomparable(norm, &mut sb);
+                let mode = CovMode::BTree(*uq, *nv, nk, &eq, norm);
+                visit_covering(&scoped, m, &sb.freeze(), opt, &mut mem, mode).await
+            }
+            _ => Ok(None),
         }
     };
-
-    let scoped = TenantScopedStorage::new(engine.clone(), tid);
-    let mut mem_guard = FastMemGuard::new(tenant, tenant_mem_reg);
-
-    match (&entry.plan, &tpl.kind) {
-        (ResolvedPlan::Unsupported, _) => Ok(None),
-
-        // W1a / W1b: Single-PK point lookup (ZERO AST clone, ZERO timeout wheel, ZERO CBO).
-        (ResolvedPlan::PkPointGet(ts), FastKind::SingleColEq { arg, .. }) => {
-            tenant.check_privilege(eff_db, Some(&ts.table_name), Privilege::Select)?;
-            let Some(pk_val) = eval_int_arg(arg, params, &ts.pk_type) else {
-                return Ok(None);
-            };
-            let mut rows = Vec::with_capacity(1);
-            if tpl.limit != Some(0) && tpl.offset == 0 {
-                let rk = encode_row_key(tid, ts.table_id, &[Datum::Int64(pk_val)]);
-                if let Some(raw) = scoped.get(&rk, snap_lsn).await? {
-                    let Some(row) = decode_projected_row(
-                        &raw,
-                        ts.schema_col_count,
-                        &ts.proj_cols,
-                        &ts.col_needed,
-                        ts.is_identity_prefix,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    mem_guard.charge(approx_row_bytes(&row))?;
-                    rows.push(row);
-                }
-            }
-            Ok(Some(ExecutionOutput {
-                columns: ts.columns.clone(),
-                rows,
-                rows_affected: 0,
-                last_insert_id: None,
-                lsn: snap_lsn,
-                new_database: None,
-                executed_ddl: false,
-                results: Vec::new(),
-            }))
-        }
-
-        // W8a: Multi-PK `IN (?, ?, ...)` via single-snapshot `multi_get`.
-        (ResolvedPlan::PkMultiGet(ts), FastKind::PkMultiGet { args, .. }) => {
-            tenant.check_privilege(eff_db, Some(&ts.table_name), Privilege::Select)?;
-            let mut ids = Vec::with_capacity(args.len());
-            for a in args {
-                let Some(v) = eval_int_arg(a, params, &ts.pk_type) else {
-                    return Ok(None);
-                };
-                ids.push(v);
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            if ids.len() > max_scan {
-                return Err(DbError::QueryLimitExceeded(format!(
-                    "scan exceeded max_scan_rows ({max_scan})"
-                )));
-            }
-            if tpl.limit == Some(0) {
-                return Ok(Some(ExecutionOutput {
-                    columns: ts.columns.clone(),
-                    rows: Vec::new(),
-                    rows_affected: 0,
-                    last_insert_id: None,
-                    lsn: snap_lsn,
-                    new_database: None,
-                    executed_ddl: false,
-                    results: Vec::new(),
-                }));
-            }
-            let keys: Vec<Bytes> = ids
-                .iter()
-                .map(|&id| encode_row_key(tid, ts.table_id, &[Datum::Int64(id)]))
-                .collect();
-            let vals = scoped.multi_get(&keys, snap_lsn).await?;
-            let raw_bytes: u64 = vals
-                .iter()
-                .filter_map(|v| v.as_ref().map(|b| (b.len() + 24) as u64))
-                .sum();
-            mem_guard.charge(raw_bytes)?;
-            let mut rows = Vec::with_capacity(tpl.limit.unwrap_or(vals.len()).min(vals.len()));
-            let mut matched = 0usize;
-            for (i, raw_opt) in vals.into_iter().enumerate() {
-                if i & 63 == 0 && Instant::now() >= deadline {
-                    return Err(DbError::QueryLimitExceeded(
-                        "query execution timeout exceeded".into(),
-                    ));
-                }
-                let Some(raw) = raw_opt else {
-                    continue;
-                };
-                matched += 1;
-                if matched <= tpl.offset {
-                    continue;
-                }
-                let Some(row) = decode_projected_row(
-                    &raw,
-                    ts.schema_col_count,
-                    &ts.proj_cols,
-                    &ts.col_needed,
-                    ts.is_identity_prefix,
-                )?
-                else {
-                    return Ok(None);
-                };
-                mem_guard.charge(approx_row_bytes(&row))?;
-                rows.push(row);
-                if tpl.limit.is_some_and(|l| rows.len() >= l) {
-                    break;
-                }
-            }
-            Ok(Some(ExecutionOutput {
-                columns: ts.columns.clone(),
-                rows,
-                rows_affected: 0,
-                last_insert_id: None,
-                lsn: snap_lsn,
-                new_database: None,
-                executed_ddl: false,
-                results: Vec::new(),
-            }))
-        }
-
-        // W5: PK range scan with optional `ORDER BY pk [ASC|DESC] LIMIT N [OFFSET M]`.
-        (
-            ResolvedPlan::PkRangeLimit(ts),
-            FastKind::PkRangeLimit {
-                lo, hi, reverse, ..
-            },
-        ) => {
-            tenant.check_privilege(eff_db, Some(&ts.table_name), Privilege::Select)?;
-            let Some(lo_v) = eval_int_arg(lo, params, &ts.pk_type) else {
-                return Ok(None);
-            };
-            let Some(hi_v) = eval_int_arg(hi, params, &ts.pk_type) else {
-                return Ok(None);
-            };
-            if lo_v > hi_v || tpl.limit == Some(0) {
-                return Ok(Some(ExecutionOutput {
-                    columns: ts.columns.clone(),
-                    rows: Vec::new(),
-                    rows_affected: 0,
-                    last_insert_id: None,
-                    lsn: snap_lsn,
-                    new_database: None,
-                    executed_ddl: false,
-                    results: Vec::new(),
-                }));
-            }
-            let start_k = encode_row_key(tid, ts.table_id, &[Datum::Int64(lo_v)]);
-            let hi_k = encode_row_key(tid, ts.table_id, &[Datum::Int64(hi_v)]);
-            let Some(end_k) = prefix_end(&hi_k) else {
-                return Ok(None);
-            };
-            let need = tpl.limit.map(|l| tpl.offset.saturating_add(l));
-            let scan_cap = need
-                .map(|n| n.min(max_scan.saturating_add(1)))
-                .unwrap_or(max_scan.saturating_add(1));
-            let kvs = scoped
-                .scan_ordered(&start_k, &end_k, snap_lsn, Some(scan_cap), *reverse)
-                .await?;
-            if kvs.len() > max_scan {
-                return Err(DbError::QueryLimitExceeded(format!(
-                    "scan exceeded max_scan_rows ({max_scan})"
-                )));
-            }
-            let raw_bytes: u64 = kvs
-                .iter()
-                .map(|(k, v)| (k.len() + v.len() + 32) as u64)
-                .sum();
-            mem_guard.charge(raw_bytes)?;
-            let mut rows = Vec::with_capacity(
-                tpl.limit
-                    .unwrap_or(kvs.len())
-                    .min(kvs.len().saturating_sub(tpl.offset)),
-            );
-            for (i, (_, raw)) in kvs.iter().skip(tpl.offset).enumerate() {
-                if i & 63 == 0 && Instant::now() >= deadline {
-                    return Err(DbError::QueryLimitExceeded(
-                        "query execution timeout exceeded".into(),
-                    ));
-                }
-                let Some(row) = decode_projected_row(
-                    raw,
-                    ts.schema_col_count,
-                    &ts.proj_cols,
-                    &ts.col_needed,
-                    ts.is_identity_prefix,
-                )?
-                else {
-                    return Ok(None);
-                };
-                mem_guard.charge(approx_row_bytes(&row))?;
-                rows.push(row);
-                if tpl.limit.is_some_and(|l| rows.len() >= l) {
-                    break;
-                }
-            }
-            Ok(Some(ExecutionOutput {
-                columns: ts.columns.clone(),
-                rows,
-                rows_affected: 0,
-                last_insert_id: None,
-                lsn: snap_lsn,
-                new_database: None,
-                executed_ddl: false,
-                results: Vec::new(),
-            }))
-        }
-
-        // W7a: Covering Inverted Index equality with cached `path_id` + zero-clone `visit_puts`.
-        (ResolvedPlan::CoveringInvEq(inv), FastKind::CoveringInvEq { arg, .. }) => {
-            tenant.check_privilege(eff_db, Some(&inv.table_name), Privilege::Select)?;
-            let Some(eq_str) = eval_str_arg(arg, params) else {
-                return Ok(None);
-            };
-            // C-6.4: unquoted `->>` can stringify JSON numbers/booleans/null/objects/arrays, which are
-            // not stored under `CanonicalJsonVal::String`; fall back to general path for those values.
-            let trimmed = eq_str.trim();
-            if matches!(trimmed, "true" | "false" | "null")
-                || trimmed.starts_with('{')
-                || trimmed.starts_with('[')
-                || trimmed.parse::<f64>().is_ok()
-            {
-                return Ok(None);
-            }
-            if tpl.limit == Some(0) {
-                return Ok(Some(ExecutionOutput {
-                    columns: inv.columns.clone(),
-                    rows: Vec::new(),
-                    rows_affected: 0,
-                    last_insert_id: None,
-                    lsn: snap_lsn,
-                    new_database: None,
-                    executed_ddl: false,
-                    results: Vec::new(),
-                }));
-            }
-            let cached = inv.cached_path_id.load(Ordering::Acquire);
-            let pid = if cached != 0 {
-                (cached - 1) as u32
-            } else {
-                let Some(p) = catalog
-                    .lookup_path_id_at(
-                        tid,
-                        inv.table_id,
-                        inv.index_id,
-                        &inv.norm_path,
-                        None,
-                        Some(snap_lsn),
-                    )
-                    .await?
-                else {
-                    return Ok(Some(ExecutionOutput {
-                        columns: inv.columns.clone(),
-                        rows: Vec::new(),
-                        rows_affected: 0,
-                        last_insert_id: None,
-                        lsn: snap_lsn,
-                        new_database: None,
-                        executed_ddl: false,
-                        results: Vec::new(),
-                    }));
-                };
-                inv.cached_path_id
-                    .store(u64::from(p) + 1, Ordering::Release);
-                p
-            };
-            let cval = CanonicalJsonVal::String(eq_str.to_owned());
-            let pfx = encode_inverted_val_prefix(tid, inv.table_id, inv.index_id, pid, &cval);
-            let end = prefix_end(&pfx).unwrap();
-            let mut rows = Vec::with_capacity(tpl.limit.unwrap_or(16).min(1024));
-            let mut seen = 0usize;
-            let pk_len = inv.pk_len;
-            let limit_n = tpl.limit;
-            let offset_n = tpl.offset;
-            let projs = &inv.projs;
-            let eq_datum = Datum::String(eq_str.to_owned());
-            scoped
-                .visit_puts(&pfx, &end, snap_lsn, &mut |k, _| {
-                    seen += 1;
-                    if seen & 63 == 0 && Instant::now() >= deadline {
-                        return Err(DbError::QueryLimitExceeded(
-                            "query execution timeout exceeded".into(),
-                        ));
-                    }
-                    if seen > max_scan {
-                        return Err(DbError::QueryLimitExceeded(format!(
-                            "scan exceeded max_scan_rows ({max_scan})"
-                        )));
-                    }
-                    if seen <= offset_n {
-                        return Ok(true);
-                    }
-                    let mut rem = k
-                        .get(pfx.len()..)
-                        .ok_or_else(|| DbError::Corruption("short inverted index key".into()))?;
-                    let mut pk_vals = Vec::with_capacity(pk_len);
-                    for _ in 0..pk_len {
-                        let (d, next) = decode_datum_memcomparable(rem)?;
-                        rem = next;
-                        pk_vals.push(d);
-                    }
-                    let mut row = Vec::with_capacity(projs.len());
-                    for &p in projs {
-                        match p {
-                            CovProj::PkPos(pos) => row.push(pk_vals[pos].clone()),
-                            CovProj::EqVal => row.push(eq_datum.clone()),
-                        }
-                    }
-                    mem_guard.charge(approx_row_bytes(&row))?;
-                    rows.push(row);
-                    Ok(limit_n.is_none_or(|l| rows.len() < l))
-                })
-                .await?;
-            Ok(Some(ExecutionOutput {
-                columns: inv.columns.clone(),
-                rows,
-                rows_affected: 0,
-                last_insert_id: None,
-                lsn: snap_lsn,
-                new_database: None,
-                executed_ddl: false,
-                results: Vec::new(),
-            }))
-        }
-
-        // W7b: Covering B-Tree single-column equality (`SELECT id, city FROM bench_ev_idx WHERE city = ? LIMIT 10`).
-        (ResolvedPlan::CoveringBTreeEq(bt), FastKind::SingleColEq { arg, .. }) => {
-            tenant.check_privilege(eff_db, Some(&bt.table_name), Privilege::Select)?;
-            let Some(eq_val) = eval_typed_eq_arg(arg, params, &bt.col_type) else {
-                return Ok(None);
-            };
-            if tpl.limit == Some(0) {
-                return Ok(Some(ExecutionOutput {
-                    columns: bt.columns.clone(),
-                    rows: Vec::new(),
-                    rows_affected: 0,
-                    last_insert_id: None,
-                    lsn: snap_lsn,
-                    new_database: None,
-                    executed_ddl: false,
-                    results: Vec::new(),
-                }));
-            }
-            let normalized = bt.collation.normalizes_keys();
-            let norm_val = if normalized {
-                normalize_datum_for_collation(&eq_val, bt.collation)
-            } else {
-                eq_val.clone()
-            };
-            let pfx = encode_index_prefix(tid, bt.table_id, bt.index_id);
-            let mut s_buf = BytesMut::with_capacity(pfx.len() + 32);
-            s_buf.extend_from_slice(&pfx);
-            encode_datum_memcomparable(&norm_val, &mut s_buf);
-            let s = s_buf.freeze();
-            let e = prefix_end(&s).unwrap();
-            let mut rows = Vec::with_capacity(tpl.limit.unwrap_or(16).min(1024));
-            let mut seen = 0usize;
-            let mut fallback = false;
-            let pk_len = bt.pk_len;
-            let is_unique = bt.is_unique;
-            let needs_idx_val = bt.needs_idx_val;
-            let limit_n = tpl.limit;
-            let offset_n = tpl.offset;
-            let projs = &bt.projs;
-            scoped
-                .visit_puts(&s, &e, snap_lsn, &mut |k, v| {
-                    seen += 1;
-                    if seen & 63 == 0 && Instant::now() >= deadline {
-                        return Err(DbError::QueryLimitExceeded(
-                            "query execution timeout exceeded".into(),
-                        ));
-                    }
-                    if seen > max_scan {
-                        return Err(DbError::QueryLimitExceeded(format!(
-                            "scan exceeded max_scan_rows ({max_scan})"
-                        )));
-                    }
-                    if seen <= offset_n {
-                        return Ok(true);
-                    }
-                    let idx_datum = if !needs_idx_val {
-                        Datum::Null
-                    } else if !normalized {
-                        eq_val.clone()
-                    } else {
-                        match v.as_ref() {
-                            [1] => norm_val.clone(),
-                            [2, rest @ ..] => {
-                                let orig = std::str::from_utf8(rest).map_err(|_| {
-                                    DbError::Corruption("invalid utf8 in CI index payload".into())
-                                })?;
-                                Datum::String(orig.to_owned())
-                            }
-                            _ => {
-                                // Legacy empty-value SST entry -> fall back cleanly to primary lookup.
-                                fallback = true;
-                                return Ok(false);
-                            }
-                        }
-                    };
-                    let mut pk_rem = if is_unique {
-                        v.as_ref()
-                    } else {
-                        k.get(s.len()..)
-                            .ok_or_else(|| DbError::Corruption("short btree index key".into()))?
-                    };
-                    let mut pk_vals = Vec::with_capacity(pk_len);
-                    for _ in 0..pk_len {
-                        let (d, next) = decode_datum_memcomparable(pk_rem)?;
-                        rem_assign(&mut pk_rem, next);
-                        pk_vals.push(d);
-                    }
-                    let mut row = Vec::with_capacity(projs.len());
-                    for &p in projs {
-                        match p {
-                            CovProj::PkPos(pos) => row.push(pk_vals[pos].clone()),
-                            CovProj::EqVal => row.push(idx_datum.clone()),
-                        }
-                    }
-                    mem_guard.charge(approx_row_bytes(&row))?;
-                    rows.push(row);
-                    Ok(limit_n.is_none_or(|l| rows.len() < l))
-                })
-                .await?;
-            if fallback {
-                return Ok(None);
-            }
-            Ok(Some(ExecutionOutput {
-                columns: bt.columns.clone(),
-                rows,
-                rows_affected: 0,
-                last_insert_id: None,
-                lsn: snap_lsn,
-                new_database: None,
-                executed_ddl: false,
-                results: Vec::new(),
-            }))
-        }
-        _ => Ok(None),
-    }
-}
-
-#[inline]
-fn rem_assign<'a>(dst: &mut &'a [u8], src: &'a [u8]) {
-    *dst = src;
 }

@@ -3,12 +3,13 @@ use crate::jsonb::{Jsonb, SemanticJsonbRef};
 use bigdecimal::BigDecimal;
 use bytes::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::num::FpCategory as Fp;
 use uuid::Uuid;
 pub type TenantId = u64;
 pub type DatabaseId = u32;
@@ -23,160 +24,82 @@ pub type RowBatch = Vec<Row>;
 pub const DEFAULT_TENANT_ID: TenantId = 1;
 pub const DEFAULT_TENANT_SLUG: &str = "default";
 pub const DEFAULT_DATABASE: &str = "default";
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TxToken {
-    pub cell_id: String,
-    pub writer_epoch: Epoch,
-    pub tx_id: TxId,
+macro_rules! def_enum {
+    ($($(@extra $($ex:ident),+)? pub enum $n:ident { $( $(#[$vm:meta])* $v:ident ),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize $($(, $ex)+)?)]
+          #[serde(rename_all = "snake_case")]
+          pub enum $n { $( $(#[$vm])* $v ),* })*
+    };
 }
-impl TxToken {
-    pub fn new(cell_id: impl Into<String>, writer_epoch: Epoch, tx_id: TxId) -> Self {
-        Self {
-            cell_id: cell_id.into(),
-            writer_epoch,
-            tx_id,
-        }
-    }
-    pub fn encode(&self) -> String {
-        format!("{}.{}.{}", self.cell_id, self.writer_epoch, self.tx_id)
-    }
-    pub fn decode(raw: &str) -> DbResult<Self> {
-        let mut p = raw.rsplitn(3, '.');
-        match (p.next(), p.next(), p.next()) {
-            (Some(id), Some(e), Some(c)) if !c.is_empty() => Ok(Self {
-                cell_id: c.into(),
-                writer_epoch: e.parse().map_err(|_| {
-                    DbError::TransactionNotFound(format!("invalid tx token epoch: {raw}"))
-                })?,
-                tx_id: Uuid::parse_str(id).map_err(|_| {
-                    DbError::TransactionNotFound(format!("invalid tx token uuid: {raw}"))
-                })?,
-            }),
-            _ => Ok(Self {
-                cell_id: DEFAULT_DATABASE.into(),
-                writer_epoch: 0,
-                tx_id: Uuid::parse_str(raw).map_err(|_| {
-                    DbError::TransactionNotFound(format!("invalid tx token: {raw}"))
-                })?,
-            }),
-        }
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiKeyRole {
-    ReadWrite,
-    ReadOnly,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TenantStatus {
-    Active,
-    Suspended,
-    Deleting,
-    MigratingReadOnly,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IsolationLevel {
-    #[default]
-    RepeatableRead,
-    StrictSnapshot,
-    ReadCommitted,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Durability {
-    #[default]
-    Sync,
-    Async,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadPreference {
-    #[default]
-    Auto,
-    Primary,
-    Replica,
-    ReplicaPrefer,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeRole {
-    Primary,
-    Replica,
-    Router,
+def_enum! {
+    pub enum ApiKeyRole { ReadWrite, ReadOnly }
+    pub enum TenantStatus { Active, Suspended, Deleting, MigratingReadOnly }
+    @extra Default pub enum IsolationLevel { #[default] RepeatableRead, StrictSnapshot, ReadCommitted }
+    @extra Default pub enum Durability { #[default] Sync, Async }
+    @extra Default pub enum ReadPreference { #[default] Auto, Primary, Replica, ReplicaPrefer }
+    pub enum NodeRole { Primary, Replica, Router }
+    @extra Hash pub enum Privilege { Select, Insert, Update, Delete, Ddl, Admin }
+    @extra Hash, Default pub enum Collation { #[default] Utf8mb4Bin, Utf8mb4GeneralCi, Utf8mb4UnicodeCi, MysqlGeneralCi, GbkChineseCi, MysqlBin }
 }
 impl fmt::Display for NodeRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Primary => "primary",
-            Self::Replica => "replica",
-            Self::Router => "router",
-        })
+        f.write_str(["primary", "replica", "router"][*self as usize])
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Privilege {
-    Select,
-    Insert,
-    Update,
-    Delete,
-    Ddl,
-    Admin,
+macro_rules! def_struct {
+    ($($(#[$m:meta])* @d($($d:ident),*) pub struct $n:ident { $( $(#[$fm:meta])* pub $f:ident : $t:ty $(= $def:expr)? ),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, Serialize, Deserialize $(, $d)*)] $(#[$m])*
+          pub struct $n { $( $(#[$fm])* pub $f: $t ),* }
+          def_struct!(@def $n { $($f $(= $def)?),* });)*
+    };
+    (@def $n:ident { $($f:ident = $def:expr),* }) => { impl Default for $n { fn default() -> Self { Self { $($f: $def),* } } } };
+    (@def $n:ident { $($f:ident),* }) => {};
 }
-fn default_wc() -> String {
-    "*".into()
+def_struct! {
+    @d(PartialEq, Eq, Hash) pub struct TxToken { pub cell_id: String, pub writer_epoch: Epoch, pub tx_id: TxId }
+    @d(PartialEq, Eq) pub struct RbacGrant { #[serde(default = "default_wc")] pub database: String, #[serde(default = "default_wc")] pub table: String, pub privileges: Vec<Privilege> }
+    @d(PartialEq, Eq) pub struct RbacRole { pub name: String, pub grants: Vec<RbacGrant> }
+    #[serde(default)] @d(PartialEq, Eq) pub struct TenantQuota { pub max_qps: u32 = 10_000_000, pub max_write_qps: u32 = 5_000_000, pub max_concurrent_queries: u32 = 1024, pub max_active_txns: u32 = 1024, pub max_query_timeout_ms: u64 = 30_000, pub max_scan_rows: u64 = 1_000_000, pub max_storage_bytes: u64 = 100 << 30, pub max_query_memory_bytes: u64 = 64 << 20, pub max_tenant_memory_bytes: u64 = 256 << 20 }
+    @d() pub struct TenantContext { pub tenant_id: TenantId, pub tenant_slug: String, pub role: ApiKeyRole, pub quota: TenantQuota, pub migrating_read_only: bool, pub principal: String, pub rbac_roles: Vec<String>, pub grants: Vec<RbacGrant>, pub enforce_rbac: bool }
+    @d() pub struct ColumnMeta { pub name: String, #[serde(rename = "type")] pub data_type: String }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RbacGrant {
-    #[serde(default = "default_wc")]
-    pub database: String,
-    #[serde(default = "default_wc")]
-    pub table: String,
-    pub privileges: Vec<Privilege>,
+impl TxToken {
+    def_fns! {
+        pub fn new(cell_id: impl Into<String>, writer_epoch: Epoch, tx_id: TxId) -> Self { Self { cell_id: cell_id.into(), writer_epoch, tx_id } }
+        pub fn encode(&self) -> String { format!("{}.{}.{}", self.cell_id, self.writer_epoch, self.tx_id) }
+        pub fn decode(raw: &str) -> DbResult<Self> { let bad = |m: &str| DbError::TransactionNotFound(format!("invalid tx token{m}: {raw}")); let mut p = raw.rsplitn(3, '.'); match (p.next(), p.next(), p.next()) { (Some(id), Some(e), Some(c)) if !c.is_empty() => Ok(Self { cell_id: c.into(), writer_epoch: e.parse().map_err(|_| bad(" epoch"))?, tx_id: Uuid::parse_str(id).map_err(|_| bad(" uuid"))? }), _ => Ok(Self { cell_id: DEFAULT_DATABASE.into(), writer_epoch: 0, tx_id: Uuid::parse_str(raw).map_err(|_| bad(""))? }) } }
+    }
 }
+const ALL_PRIVS: [Privilege; 6] = [
+    Privilege::Select,
+    Privilege::Insert,
+    Privilege::Update,
+    Privilege::Delete,
+    Privilege::Ddl,
+    Privilege::Admin,
+];
 impl RbacGrant {
-    pub fn all() -> Self {
-        Self {
-            database: "*".into(),
-            table: "*".into(),
-            privileges: vec![
-                Privilege::Select,
-                Privilege::Insert,
-                Privilege::Update,
-                Privilege::Delete,
-                Privilege::Ddl,
-                Privilege::Admin,
-            ],
-        }
-    }
-    pub fn read_only() -> Self {
-        Self {
-            database: "*".into(),
-            table: "*".into(),
-            privileges: vec![Privilege::Select],
-        }
-    }
-    pub fn matches_db(&self, db: &str) -> bool {
-        rbac_pattern_matches(&self.database, db)
-    }
-    pub fn matches_table(&self, db: &str, tbl: &str) -> bool {
-        self.matches_db(db) && rbac_pattern_matches(&self.table, tbl)
-    }
-    pub fn allows(&self, p: Privilege) -> bool {
-        self.privileges.contains(&Privilege::Admin) || self.privileges.contains(&p)
+    def_fns! {
+        fn wildcard(n: usize) -> Self { Self { database: "*".into(), table: "*".into(), privileges: ALL_PRIVS[..n].to_vec() } }
+        pub fn all() -> Self { Self::wildcard(6) }
+        pub fn read_only() -> Self { Self::wildcard(1) }
+        pub fn matches_db(&self, db: &str) -> bool { rbac_pattern_matches(&self.database, db) }
+        pub fn matches_table(&self, db: &str, tbl: &str) -> bool { self.matches_db(db) && rbac_pattern_matches(&self.table, tbl) }
+        pub fn allows(&self, p: Privilege) -> bool { self.privileges.contains(&Privilege::Admin) || self.privileges.contains(&p) }
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RbacRole {
-    pub name: String,
-    pub grants: Vec<RbacGrant>,
-}
-pub fn is_rbac_wildcard(p: &str) -> bool {
-    let p = p.trim();
-    !p.is_empty() && p.bytes().all(|b| b == b'*')
+def_fns! {
+    fn default_wc() -> String { "*".into() }
+    pub fn is_rbac_wildcard(p: &str) -> bool { let p = p.trim(); !p.is_empty() && p.bytes().all(|b| b == b'*') }
+    pub fn is_builtin_rbac_role(name: &str) -> bool { expand_builtin_rbac_role(name).is_some() }
+    #[inline] fn bd_int_digits(d: &BigDecimal) -> i128 { d.digits() as i128 - i128::from(d.fractional_digit_count()) }
+    fn days_since_epoch(nd: NaiveDate) -> i32 { (nd - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32 }
+    #[inline] pub fn cmp_str_ci(a: &str, b: &str) -> Ordering { if a.is_ascii() && b.is_ascii() { a.bytes().map(|x| x.to_ascii_lowercase()).cmp(b.bytes().map(|x| x.to_ascii_lowercase())) } else { a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)) } }
+    pub fn expand_builtin_rbac_role(name: &str) -> Option<Vec<RbacGrant>> { Some(vec![RbacGrant::wildcard(match name.trim().to_ascii_lowercase().as_str() { "reader" | "read_only" | "readonly" | "viewer" => 1, "writer" | "dml" => 4, "ddl" | "ddl_admin" | "read_write" | "readwrite" => 5, "admin" | "owner" | "simpledb_admin" => 6, _ => return None })]) }
+    #[inline] pub(crate) fn decode_f64_dyadic(f: f64) -> (bool, u64, i32) { let b = f.to_bits(); let (s, eb, fr) = ((b >> 63) != 0, ((b >> 52) & 0x7ff) as i32, b & ((1u64 << 52) - 1)); let (m, e) = if eb > 0 { ((1u64 << 52) | fr, eb - 1075) } else { (fr, -1074) }; let tz = m.trailing_zeros(); (s, m >> tz, e + tz as i32) }
+    #[inline] fn u256_shl(v: u128, sh: u32) -> [u64; 4] { let (mut o, w, b, lo, hi) = ([0u64; 4], (sh / 64) as usize, sh % 64, v as u64, (v >> 64) as u64); if w < 4 { o[w] |= lo << b; } if w + 1 < 4 { o[w + 1] |= if b == 0 { hi } else { (lo >> (64 - b)) | (hi << b) }; } if b != 0 && w + 2 < 4 { o[w + 2] |= hi >> (64 - b); } o }
+    fn cmp_pos_f64_dec(f: f64, d: Decimal) -> Ordering { if f >= DEC_MAX_F64 { return Ordering::Greater; } if f < 1e-29 { return Ordering::Less; } let ((_, mf, e), (md, s)) = (decode_f64_dyadic(f), (d.mantissa().unsigned_abs(), d.scale())); let (lb, sh) = ((mf as u128) * 5u128.pow(s), e + s as i32); let (l, r) = if sh >= 0 { (u256_shl(lb, sh as u32), u256_shl(md, 0)) } else { (u256_shl(lb, 0), u256_shl(md, (-sh) as u32)) }; l.iter().rev().cmp(r.iter().rev()) }
+    fn cmp_f64_dec(f: f64, d: Decimal) -> Ordering { if d.is_zero() { return (f > 0.0).cmp(&(f < 0.0)); } match (f < 0.0, d.is_sign_negative()) { (true, false) => Ordering::Less, (false, true) => Ordering::Greater, (true, true) => cmp_pos_f64_dec(-f, -d).reverse(), (false, false) => cmp_pos_f64_dec(f, d) } }
 }
 // PERF-7: zero-allocation ASCII case-insensitive wildcard glob matcher.
 pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
@@ -184,127 +107,30 @@ pub fn rbac_pattern_matches(pattern: &str, value: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    let (mut pi, mut vi, mut star, mut match_v) = (0usize, 0usize, None, 0usize);
+    let (mut pi, mut vi, mut star, mut mv) = (0usize, 0usize, None, 0usize);
     while vi < v.len() {
         if pi < p.len() && p[pi] == b'*' {
-            star = Some(pi);
-            pi += 1;
-            match_v = vi;
+            (star, pi, mv) = (Some(pi), pi + 1, vi);
         } else if pi < p.len() && p[pi].eq_ignore_ascii_case(&v[vi]) {
-            pi += 1;
-            vi += 1;
+            (pi, vi) = (pi + 1, vi + 1);
         } else if let Some(sp) = star {
-            pi = sp + 1;
-            match_v += 1;
-            vi = match_v;
+            (pi, mv, vi) = (sp + 1, mv + 1, mv + 1);
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-pub fn is_builtin_rbac_role(name: &str) -> bool {
-    expand_builtin_rbac_role(name).is_some()
-}
-pub fn expand_builtin_rbac_role(name: &str) -> Option<Vec<RbacGrant>> {
-    let privs: &[Privilege] = match name.trim().to_ascii_lowercase().as_str() {
-        "reader" | "read_only" | "readonly" | "viewer" => &[Privilege::Select],
-        "writer" | "dml" => &[
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::Delete,
-        ],
-        "ddl" | "ddl_admin" | "read_write" | "readwrite" => &[
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::Delete,
-            Privilege::Ddl,
-        ],
-        "admin" | "owner" | "simpledb_admin" => &[
-            Privilege::Select,
-            Privilege::Insert,
-            Privilege::Update,
-            Privilege::Delete,
-            Privilege::Ddl,
-            Privilege::Admin,
-        ],
-        _ => return None,
-    };
-    Some(vec![RbacGrant {
-        database: "*".into(),
-        table: "*".into(),
-        privileges: privs.to_vec(),
-    }])
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TenantQuota {
-    pub max_qps: u32,
-    pub max_write_qps: u32,
-    pub max_concurrent_queries: u32,
-    pub max_active_txns: u32,
-    pub max_query_timeout_ms: u64,
-    pub max_scan_rows: u64,
-    pub max_storage_bytes: u64,
-    pub max_query_memory_bytes: u64,
-    pub max_tenant_memory_bytes: u64,
-}
-impl Default for TenantQuota {
-    fn default() -> Self {
-        Self {
-            max_qps: 10_000_000,
-            max_write_qps: 5_000_000,
-            max_concurrent_queries: 1024,
-            max_active_txns: 1024,
-            max_query_timeout_ms: 30_000,
-            max_scan_rows: 1_000_000,
-            max_storage_bytes: 100 << 30,
-            max_query_memory_bytes: 64 << 20,
-            max_tenant_memory_bytes: 256 << 20,
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct TenantContext {
-    pub tenant_id: TenantId,
-    pub tenant_slug: String,
-    pub role: ApiKeyRole,
-    pub quota: TenantQuota,
-    pub migrating_read_only: bool,
-    pub principal: String,
-    pub rbac_roles: Vec<String>,
-    pub grants: Vec<RbacGrant>,
-    pub enforce_rbac: bool,
+    p[pi..].iter().all(|&b| b == b'*')
 }
 impl TenantContext {
-    pub fn default_tenant() -> Self {
-        Self {
-            tenant_id: DEFAULT_TENANT_ID,
-            tenant_slug: DEFAULT_TENANT_SLUG.into(),
-            role: ApiKeyRole::ReadWrite,
-            quota: TenantQuota::default(),
-            migrating_read_only: false,
-            principal: "default".into(),
-            rbac_roles: Vec::new(),
-            grants: Vec::new(),
-            enforce_rbac: false,
-        }
-    }
-    pub fn is_read_only(&self) -> bool {
-        self.role == ApiKeyRole::ReadOnly || self.migrating_read_only
-    }
-    pub fn has_custom_grants(&self) -> bool {
-        self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty()
+    def_fns! {
+        pub fn default_tenant() -> Self { Self { tenant_id: DEFAULT_TENANT_ID, tenant_slug: DEFAULT_TENANT_SLUG.into(), role: ApiKeyRole::ReadWrite, quota: TenantQuota::default(), migrating_read_only: false, principal: "default".into(), rbac_roles: Vec::new(), grants: Vec::new(), enforce_rbac: false } }
+        pub fn is_read_only(&self) -> bool { self.role == ApiKeyRole::ReadOnly || self.migrating_read_only }
+        pub fn has_custom_grants(&self) -> bool { self.enforce_rbac || !self.grants.is_empty() || !self.rbac_roles.is_empty() }
+        pub fn can_see_database(&self, db: &str) -> bool { !self.has_custom_grants() || self.grants.iter().any(|g| g.matches_db(db) && !g.privileges.is_empty()) }
+        pub fn can_see_table(&self, db: &str, t: &str) -> bool { !self.has_custom_grants() || self.grants.iter().any(|g| g.matches_table(db, t) && !g.privileges.is_empty()) }
     }
     pub fn check_privilege(&self, db: &str, tbl: Option<&str>, p: Privilege) -> DbResult<()> {
-        if p != Privilege::Select && self.is_read_only() {
-            return Err(DbError::ReadOnly);
-        }
+        ensure!(p == Privilege::Select || !self.is_read_only() => DbError::ReadOnly);
         if (db.eq_ignore_ascii_case("information_schema") && p == Privilege::Select)
             || !self.has_custom_grants()
         {
@@ -312,139 +138,49 @@ impl TenantContext {
         }
         let ok = self.grants.iter().any(|g| {
             g.allows(p)
-                && match tbl {
-                    Some(t) => g.matches_table(db, t),
-                    None => {
-                        g.matches_db(db) && (p == Privilege::Select || is_rbac_wildcard(&g.table))
-                    }
-                }
+                && tbl.map_or_else(
+                    || g.matches_db(db) && (p == Privilege::Select || is_rbac_wildcard(&g.table)),
+                    |t| g.matches_table(db, t),
+                )
         });
-        if ok {
-            Ok(())
-        } else {
-            Err(DbError::Forbidden(format!(
-                "principal '{}' lacks {:?} privilege on '{}'",
-                self.principal,
-                p,
-                tbl.map_or_else(|| db.into(), |t| format!("{db}.{t}"))
-            )))
-        }
+        ok.then_some(()).ok_or_else(|| {
+            let obj = tbl.map_or_else(|| db.into(), |t| format!("{db}.{t}"));
+            let pr = &self.principal;
+            DbError::Forbidden(format!("principal '{pr}' lacks {p:?} privilege on '{obj}'"))
+        })
     }
-    pub fn can_see_database(&self, db: &str) -> bool {
-        !self.has_custom_grants()
-            || self
-                .grants
-                .iter()
-                .any(|g| g.matches_db(db) && !g.privileges.is_empty())
-    }
-    pub fn can_see_table(&self, db: &str, t: &str) -> bool {
-        !self.has_custom_grants()
-            || self
-                .grants
-                .iter()
-                .any(|g| g.matches_table(db, t) && !g.privileges.is_empty())
-    }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Collation {
-    #[default]
-    Utf8mb4Bin,
-    Utf8mb4GeneralCi,
-    Utf8mb4UnicodeCi,
-    MysqlGeneralCi,
-    GbkChineseCi,
-    // Older schemas store Utf8mb4Bin keys verbatim. Keep their on-disk keys readable
-    // until the column is explicitly rebuilt with the PAD SPACE collation.
-    MysqlBin,
 }
 impl Collation {
-    pub fn from_name(n: &str) -> Self {
-        let l = n.trim().trim_matches(['`', '\'']).to_ascii_lowercase();
-        if l == "utf8mb4_0900_bin" {
-            Self::Utf8mb4Bin
-        } else if l == "utf8mb4_bin" {
-            Self::MysqlBin
-        } else if l == "gbk_chinese_ci" {
-            Self::GbkChineseCi
-        } else if l.ends_with("general_ci") {
-            Self::MysqlGeneralCi
-        } else if l.contains("unicode_ci") {
-            Self::Utf8mb4UnicodeCi
-        } else if l.contains("_ci") {
-            Self::Utf8mb4GeneralCi
-        } else {
-            Self::Utf8mb4Bin
-        }
-    }
-    #[inline]
-    pub fn is_case_insensitive(self) -> bool {
-        !matches!(self, Self::Utf8mb4Bin | Self::MysqlBin)
-    }
-    #[inline]
-    pub fn pad_space(self) -> bool {
-        matches!(
-            self,
-            Self::MysqlBin | Self::MysqlGeneralCi | Self::GbkChineseCi
-        )
-    }
-    /// Whether an index key can lose the original case or trailing spaces.
-    #[inline]
-    pub fn normalizes_keys(self) -> bool {
-        self.is_case_insensitive() || self.pad_space()
-    }
-    pub fn sql_name(self) -> &'static str {
-        match self {
-            Self::GbkChineseCi => "gbk_chinese_ci",
-            Self::MysqlGeneralCi => "utf8mb4_general_ci",
-            // BUG-56b: preserve NO PAD semantics on SHOW CREATE TABLE round-trip.
-            Self::Utf8mb4GeneralCi => "utf8mb4_0900_ai_ci",
-            // Preserve the unpadded key format when replaying legacy table definitions.
-            Self::Utf8mb4Bin => "utf8mb4_0900_bin",
-            Self::MysqlBin => "utf8mb4_bin",
-            Self::Utf8mb4UnicodeCi => "utf8mb4_unicode_ci",
-        }
+    def_fns! {
+        pub fn from_name(n: &str) -> Self { match n.trim().trim_matches(['`', '\'']).to_ascii_lowercase().as_str() { "utf8mb4_0900_bin" => Self::Utf8mb4Bin, "utf8mb4_bin" => Self::MysqlBin, "gbk_chinese_ci" => Self::GbkChineseCi, s if s.ends_with("general_ci") => Self::MysqlGeneralCi, s if s.contains("unicode_ci") => Self::Utf8mb4UnicodeCi, s if s.contains("_ci") => Self::Utf8mb4GeneralCi, _ => Self::Utf8mb4Bin } }
+        #[inline] pub fn is_case_insensitive(self) -> bool { !matches!(self, Self::Utf8mb4Bin | Self::MysqlBin) }
+        #[inline] pub fn pad_space(self) -> bool { matches!(self, Self::MysqlBin | Self::MysqlGeneralCi | Self::GbkChineseCi) }
+        #[inline] pub fn normalizes_keys(self) -> bool { self.is_case_insensitive() || self.pad_space() }
+        // BUG-56b: preserve NO PAD semantics on SHOW CREATE TABLE round-trip.
+        pub fn sql_name(self) -> &'static str { ["utf8mb4_0900_bin", "utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_general_ci", "gbk_chinese_ci", "utf8mb4_bin"][self as usize] }
     }
 }
-#[inline]
-pub fn cmp_str_ci(a: &str, b: &str) -> Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        for (x, y) in a.bytes().zip(b.bytes()) {
-            let c = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-            if c != Ordering::Equal {
-                return c;
+macro_rules! def_data_types {
+    ($($v:ident $(($t:ty))? $({ $($f:ident: $ft:ty),* })? $(=> $s:literal)?),* $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum DataType { $($v $(($t))? $({ $($f: $ft),* })?,)* }
+        impl DataType {
+            fn unit_sql(&self) -> Option<&'static str> {
+                $(if matches!(self, Self::$v { .. }) { return def_data_types!(@opt $($s)?); })*
+                None
             }
         }
-        return a.len().cmp(&b.len());
-    }
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .cmp(b.chars().flat_map(char::to_lowercase))
+    };
+    (@opt $s:literal) => { Some($s) };
+    (@opt) => { None };
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DataType {
-    Boolean,
-    TinyInt,
-    SmallInt,
-    Int,
-    BigInt,
-    Float,
-    Double,
-    Decimal { precision: u8, scale: u8 },
-    Varchar(Option<u32>),
-    Text,
-    Blob,
-    Date,
-    DateTime,
-    Timestamp,
-    Json,
-    TimestampFsp(u8),
-    DateTimeFsp(u8),
-    UnsignedTinyInt,
-    UnsignedSmallInt,
-    UnsignedInt,
-    UnsignedBigInt,
-    Enum(Vec<String>),
+def_data_types! {
+    Boolean => "BOOLEAN", TinyInt => "TINYINT", SmallInt => "SMALLINT", Int => "INT",
+    BigInt => "BIGINT", Float => "FLOAT", Double => "DOUBLE", Decimal { precision: u8, scale: u8 },
+    Varchar(Option<u32>), Text => "TEXT", Blob => "BLOB", Date => "DATE", DateTime => "DATETIME",
+    Timestamp => "TIMESTAMP", Json => "JSON", TimestampFsp(u8), DateTimeFsp(u8),
+    UnsignedTinyInt => "TINYINT UNSIGNED", UnsignedSmallInt => "SMALLINT UNSIGNED",
+    UnsignedInt => "INT UNSIGNED", UnsignedBigInt => "BIGINT UNSIGNED", Enum(Vec<String>),
 }
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -453,143 +189,30 @@ impl fmt::Display for DataType {
             Self::DateTimeFsp(p) => write!(f, "DATETIME({p})"),
             Self::Decimal { precision, scale } => write!(f, "DECIMAL({precision},{scale})"),
             Self::Varchar(Some(n)) => write!(f, "VARCHAR({n})"),
-            Self::Enum(ms) => write!(
-                f,
-                "ENUM({})",
-                ms.iter()
-                    .map(|s| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            o => f.write_str(match o {
-                Self::UnsignedTinyInt => "TINYINT UNSIGNED",
-                Self::UnsignedSmallInt => "SMALLINT UNSIGNED",
-                Self::UnsignedInt => "INT UNSIGNED",
-                Self::UnsignedBigInt => "BIGINT UNSIGNED",
-                Self::Boolean => "BOOLEAN",
-                Self::TinyInt => "TINYINT",
-                Self::SmallInt => "SMALLINT",
-                Self::Int => "INT",
-                Self::BigInt => "BIGINT",
-                Self::Float => "FLOAT",
-                Self::Double => "DOUBLE",
-                Self::Varchar(None) => "VARCHAR",
-                Self::Text => "TEXT",
-                Self::Blob => "BLOB",
-                Self::Date => "DATE",
-                Self::DateTime => "DATETIME",
-                Self::Timestamp => "TIMESTAMP",
-                Self::Json => "JSON",
-                _ => "",
-            }),
+            Self::Varchar(None) => f.write_str("VARCHAR"),
+            Self::Enum(ms) => {
+                let s: Vec<_> = ms
+                    .iter()
+                    .map(|x| format!("'{}'", x.replace('\\', "\\\\").replace('\'', "''")))
+                    .collect();
+                write!(f, "ENUM({})", s.join(","))
+            }
+            o => f.write_str(o.unit_sql().unwrap_or("")),
         }
     }
 }
+const DEC_MAX_F64: f64 = 79_228_162_514_264_337_593_543_950_336.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FinNum {
     Dec(Decimal),
     Dyadic(u64),
 }
-#[inline]
-pub(crate) fn decode_f64_dyadic(f: f64) -> (bool, u64, i32) {
-    let bits = f.to_bits();
-    let (sign, eb, frac) = (
-        (bits >> 63) != 0,
-        ((bits >> 52) & 0x7ff) as i32,
-        bits & ((1u64 << 52) - 1),
-    );
-    let (m, e) = if eb > 0 {
-        ((1u64 << 52) | frac, eb - 1075)
-    } else {
-        (frac, -1074)
-    };
-    let tz = m.trailing_zeros();
-    (sign, m >> tz, e + tz as i32)
-}
-#[inline]
-fn u256_shl(v: u128, sh: u32) -> [u64; 4] {
-    let (mut out, w, b, lo, hi) = (
-        [0u64; 4],
-        (sh / 64) as usize,
-        sh % 64,
-        v as u64,
-        (v >> 64) as u64,
-    );
-    if w < 4 {
-        out[w] |= lo << b;
-    }
-    if b == 0 {
-        if w + 1 < 4 {
-            out[w + 1] |= hi;
-        }
-    } else {
-        if w + 1 < 4 {
-            out[w + 1] |= (lo >> (64 - b)) | (hi << b);
-        }
-        if w + 2 < 4 {
-            out[w + 2] |= hi >> (64 - b);
-        }
-    }
-    out
-}
-fn cmp_pos_f64_dec(f: f64, d: Decimal) -> Ordering {
-    if f >= 79_228_162_514_264_337_593_543_950_336.0 {
-        return Ordering::Greater;
-    }
-    if f < 1e-29 {
-        return Ordering::Less;
-    }
-    let ((_, mf, e), (md, s)) = (
-        decode_f64_dyadic(f),
-        (d.mantissa().unsigned_abs(), d.scale()),
-    );
-    let (lb, sh) = ((mf as u128) * 5u128.pow(s), e + s as i32);
-    let (lhs, rhs) = if sh >= 0 {
-        (u256_shl(lb, sh as u32), u256_shl(md, 0))
-    } else {
-        (u256_shl(lb, 0), u256_shl(md, (-sh) as u32))
-    };
-    (0..4)
-        .rev()
-        .find_map(|i| match lhs[i].cmp(&rhs[i]) {
-            Ordering::Equal => None,
-            o => Some(o),
-        })
-        .unwrap_or(Ordering::Equal)
-}
-fn cmp_f64_dec(f: f64, d: Decimal) -> Ordering {
-    if d.is_zero() {
-        return if f == 0.0 {
-            Ordering::Equal
-        } else if f < 0.0 {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-    }
-    match (f < 0.0, d.is_sign_negative()) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (true, true) => cmp_pos_f64_dec(-f, -d).reverse(),
-        (false, false) => cmp_pos_f64_dec(f, d),
-    }
-}
-impl Ord for FinNum {
-    fn cmp(&self, o: &Self) -> Ordering {
-        match (*self, *o) {
-            (Self::Dec(a), Self::Dec(b)) => a.cmp(&b),
-            (Self::Dyadic(a), Self::Dyadic(b)) => f64::from_bits(a).total_cmp(&f64::from_bits(b)),
-            (Self::Dyadic(fb), Self::Dec(d)) => cmp_f64_dec(f64::from_bits(fb), d),
-            (Self::Dec(d), Self::Dyadic(fb)) => cmp_f64_dec(f64::from_bits(fb), d).reverse(),
-        }
-    }
-}
-impl PartialOrd for FinNum {
-    #[inline]
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
+impl_ord_by!(@ord FinNum, |a, b| match (*a, *b) {
+    (Self::Dec(x), Self::Dec(y)) => x.cmp(&y),
+    (Self::Dyadic(x), Self::Dyadic(y)) => f64::from_bits(x).total_cmp(&f64::from_bits(y)),
+    (Self::Dyadic(fb), Self::Dec(d)) => cmp_f64_dec(f64::from_bits(fb), d),
+    (Self::Dec(d), Self::Dyadic(fb)) => cmp_f64_dec(f64::from_bits(fb), d).reverse(),
+});
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CanonicalNum {
     NegInf,
@@ -604,81 +227,56 @@ pub enum CanonicalNum {
     Nan,
 }
 impl CanonicalNum {
-    #[inline]
-    pub fn from_i64(i: i64) -> Self {
-        if i == 0 {
-            Self::Zero
-        } else if i < 0 {
-            Self::NegFin(FinNum::Dec(Decimal::from(i)))
-        } else {
-            Self::PosFin(FinNum::Dec(Decimal::from(i)))
-        }
-    }
-    #[inline]
-    pub fn from_decimal(d: Decimal) -> Self {
-        let n = d.normalize();
-        if n.is_zero() {
-            Self::Zero
-        } else if n.is_sign_negative() {
-            Self::NegFin(FinNum::Dec(n))
-        } else {
-            Self::PosFin(FinNum::Dec(n))
-        }
+    def_fns! {
+        #[inline] fn signed(neg: bool, f: FinNum) -> Self { if neg { Self::NegFin(f) } else { Self::PosFin(f) } }
+        #[inline] pub fn from_i64(i: i64) -> Self { if i == 0 { Self::Zero } else { Self::signed(i < 0, FinNum::Dec(Decimal::from(i))) } }
+        #[inline] pub fn from_decimal(d: Decimal) -> Self { let n = d.normalize(); if n.is_zero() { Self::Zero } else { Self::signed(n.is_sign_negative(), FinNum::Dec(n)) } }
     }
     pub fn from_f64(f: f64) -> Self {
-        if f.is_nan() {
-            return Self::Nan;
+        let (af, neg) = (f.abs(), f < 0.0);
+        let b = af.to_bits();
+        match f.classify() {
+            Fp::Nan => Self::Nan,
+            Fp::Zero => Self::Zero,
+            Fp::Infinite if neg => Self::NegInf,
+            Fp::Infinite => Self::PosInf,
+            _ if af >= DEC_MAX_F64 && neg => Self::NegHuge(Reverse(b)),
+            _ if af >= DEC_MAX_F64 => Self::PosHuge(b),
+            _ if af < 1e-29 && neg => Self::NegTiny(Reverse(b)),
+            _ if af < 1e-29 => Self::PosTiny(b),
+            _ => {
+                const MAX_M: u128 = (1u128 << 96) - 1;
+                let (sign, m, e) = decode_f64_dyadic(f);
+                let dec = match e {
+                    0..=95 => (m as u128).checked_shl(e as u32).map(|v| (v, 0u32)),
+                    -28..0 => (m as u128)
+                        .checked_mul(5u128.pow((-e) as u32))
+                        .map(|v| (v, (-e) as u32)),
+                    _ => None,
+                }
+                .filter(|&(v, _)| v <= MAX_M)
+                .map(|(v, s)| {
+                    Decimal::from_i128_with_scale(if sign { -(v as i128) } else { v as i128 }, s)
+                        .normalize()
+                });
+                Self::signed(
+                    sign,
+                    dec.map_or_else(|| FinNum::Dyadic(f.to_bits()), FinNum::Dec),
+                )
+            }
         }
-        if f == 0.0 {
-            return Self::Zero;
-        }
-        if f == f64::NEG_INFINITY {
-            return Self::NegInf;
-        }
-        if f == f64::INFINITY {
-            return Self::PosInf;
-        }
-        let af = f.abs();
-        if af >= 79_228_162_514_264_337_593_543_950_336.0 {
-            return if f < 0.0 {
-                Self::NegHuge(Reverse(af.to_bits()))
-            } else {
-                Self::PosHuge(af.to_bits())
-            };
-        }
-        if af < 1e-29 {
-            return if f < 0.0 {
-                Self::NegTiny(Reverse(af.to_bits()))
-            } else {
-                Self::PosTiny(af.to_bits())
-            };
-        }
-        const MAX_M: u128 = (1u128 << 96) - 1;
-        let (sign, m, e) = decode_f64_dyadic(f);
-        let mk = |v: u128, s: u32| {
-            Decimal::from_i128_with_scale(if sign { -(v as i128) } else { v as i128 }, s)
-                .normalize()
-        };
-        let dec = if (0..=95).contains(&e) {
-            (m as u128)
-                .checked_shl(e as u32)
-                .filter(|&v| v <= MAX_M)
-                .map(|v| mk(v, 0))
-        } else if (-28..0).contains(&e) {
-            let s = (-e) as u32;
-            (m as u128)
-                .checked_mul(5u128.pow(s))
-                .filter(|&v| v <= MAX_M)
-                .map(|v| mk(v, s))
-        } else {
-            None
-        };
-        let fin = dec.map_or_else(|| FinNum::Dyadic(f.to_bits()), FinNum::Dec);
-        if sign {
-            Self::NegFin(fin)
-        } else {
-            Self::PosFin(fin)
-        }
+    }
+}
+fn bd_round_int<T>(
+    d: &BigDecimal,
+    max_d: i128,
+    conv: impl FnOnce(&BigDecimal) -> Option<T>,
+    zero: T,
+) -> Option<T> {
+    match bd_int_digits(d) {
+        id if *d == 0 || id <= -1 => Some(zero),
+        id if id > max_d => None,
+        _ => conv(&d.with_scale_round(0, bigdecimal::RoundingMode::HalfUp)),
     }
 }
 #[derive(Debug, Clone)]
@@ -698,101 +296,23 @@ pub enum Datum {
     WideDecimal(BigDecimal),
 }
 impl Datum {
-    #[inline]
-    pub fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::WideDecimal(d) => Some(*d != 0),
-            Self::UInt64(u) => Some(*u != 0),
-            Self::Bool(b) => Some(*b),
-            Self::Int64(i) => Some(*i != 0),
-            Self::Float64(f) => Some(*f != 0.0),
-            Self::Decimal(d) => Some(!d.is_zero()),
-            _ => None,
-        }
-    }
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::WideDecimal(d) => d.to_i64(),
-            Self::UInt64(u) => i64::try_from(*u).ok(),
-            Self::Int64(i) => Some(*i),
-            Self::Bool(b) => Some(i64::from(*b)),
-            Self::Float64(f) if f.is_finite() => Some(*f as i64),
-            Self::Decimal(d) => d.to_i64(),
-            Self::String(s) => s.trim().parse().ok(),
-            _ => None,
-        }
-    }
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::WideDecimal(d) => d.to_f64(),
-            Self::UInt64(u) => Some(*u as f64),
-            Self::Float64(f) => Some(*f),
-            Self::Int64(i) => Some(*i as f64),
-            Self::Decimal(d) => d.to_f64(),
-            Self::Bool(b) => Some(f64::from(*b)),
-            Self::String(s) => s.trim().parse().ok(),
-            _ => None,
-        }
-    }
-    pub fn as_decimal(&self) -> Option<Decimal> {
-        match self {
-            Self::UInt64(u) => Some(Decimal::from(*u)),
-            Self::Decimal(d) => Some(*d),
-            Self::Int64(i) => Some(Decimal::from(*i)),
-            Self::Float64(f) => Decimal::try_from(*f).ok(),
-            Self::Bool(b) => Some(Decimal::from(i64::from(*b))),
-            Self::WideDecimal(d) => Decimal::from_str_exact(&d.normalized().to_plain_string()).ok(),
-            Self::String(s) => {
-                let t = s.trim();
-                t.parse().ok().or_else(|| Decimal::from_scientific(t).ok())
-            }
-            _ => None,
-        }
-    }
-    pub fn exact_decimal(d: BigDecimal) -> Self {
-        // BUG-97: only call to_plain_string() when magnitude/scale can possibly fit Decimal(29,28),
-        // avoiding multi-GB string allocations on extreme exponents.
-        let frac = d.fractional_digit_count();
-        let int_dig = d.digits() as i128 - i128::from(frac);
-        if d.digits() <= 29
-            && (0..=28).contains(&frac)
-            && int_dig <= 29
-            && let Ok(dec) = Decimal::from_str_exact(&d.to_plain_string())
-        {
-            return Self::Decimal(dec);
-        }
-        Self::WideDecimal(d)
-    }
-    fn parse_big_decimal_raw(&self) -> Option<BigDecimal> {
-        match self {
-            Self::WideDecimal(d) => Some(d.clone()),
-            Self::Float64(f) => BigDecimal::try_from(*f).ok(),
-            Self::Int64(i) => Some((*i).into()),
-            Self::UInt64(i) => Some((*i).into()),
-            Self::Bool(b) => Some(i64::from(*b).into()),
-            Self::String(s) => s.trim().parse().ok(),
-            Self::Decimal(d) => d.to_string().parse().ok(),
-            _ => None,
-        }
-    }
-    // BUG-97: bound string-parsed BigDecimal precision/scale to prevent 1e1000000000 OOM DoS in SQL ops.
-    pub fn as_big_decimal(&self) -> Option<BigDecimal> {
-        let d = self.parse_big_decimal_raw()?;
-        if matches!(self, Self::String(_))
-            && (d.digits() > 128 || d.fractional_digit_count().unsigned_abs() > 128)
-        {
-            return None;
-        }
-        Some(d)
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) | Self::Enum(_, s) => Some(s.as_str()),
-            _ => None,
-        }
+    def_fns! {
+        #[inline] pub fn is_null(&self) -> bool { matches!(self, Self::Null) }
+        pub fn as_bool(&self) -> Option<bool> { match self { Self::WideDecimal(d) => Some(*d != 0), Self::UInt64(u) => Some(*u != 0), Self::Bool(b) => Some(*b), Self::Int64(i) => Some(*i != 0), Self::Float64(f) => Some(*f != 0.0), Self::Decimal(d) => Some(!d.is_zero()), _ => None } }
+        pub fn as_i64(&self) -> Option<i64> { match self { Self::WideDecimal(d) => d.to_i64(), Self::UInt64(u) => i64::try_from(*u).ok(), Self::Int64(i) => Some(*i), Self::Bool(b) => Some(i64::from(*b)), Self::Float64(f) if f.is_finite() => Some(*f as i64), Self::Decimal(d) => d.to_i64(), Self::String(s) => s.trim().parse().ok(), _ => None } }
+        pub fn as_f64(&self) -> Option<f64> { match self { Self::WideDecimal(d) => d.to_f64(), Self::UInt64(u) => Some(*u as f64), Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64), Self::Decimal(d) => d.to_f64(), Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None } }
+        pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::UInt64(u) => Some(Decimal::from(*u)), Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::Bool(b) => Some(Decimal::from(i64::from(*b))), Self::WideDecimal(d) => Decimal::from_str_exact(&d.normalized().to_plain_string()).ok(), Self::String(s) => { let t = s.trim(); t.parse().ok().or_else(|| Decimal::from_scientific(t).ok()) } _ => None } }
+        fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => s.trim().parse().ok(), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
+        pub fn as_str(&self) -> Option<&str> { match self { Self::String(s) | Self::Enum(_, s) => Some(s.as_str()), _ => None } }
+        pub fn exact_decimal(d: BigDecimal) -> Self { let fr = d.fractional_digit_count(); if d.digits() <= 29 && (0..=28).contains(&fr) && bd_int_digits(&d) <= 29 && let Ok(dec) = Decimal::from_str_exact(&d.to_plain_string()) { Self::Decimal(dec) } else { Self::WideDecimal(d) } }
+        // BUG-97: bound string-parsed BigDecimal precision/scale to prevent OOM DoS in SQL ops.
+        pub fn as_big_decimal(&self) -> Option<BigDecimal> { let d = self.parse_big_decimal_raw()?; (!(matches!(self, Self::String(_)) && (d.digits() > 128 || d.fractional_digit_count().unsigned_abs() > 128))).then_some(d) }
+        // BUG-101: response-side JSON decoder that NEVER interprets request-param `$smdb_*` sentinels.
+        pub fn try_from_response_json(val: &serde_json::Value) -> DbResult<Self> { match val { serde_json::Value::Null => Ok(Self::Null), serde_json::Value::Bool(b) => Ok(Self::Bool(*b)), serde_json::Value::Number(n) => Ok(n.as_i64().map(Self::Int64).or_else(|| n.as_u64().map(Self::UInt64)).unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0)))), serde_json::Value::String(s) => Ok(Self::String(s.clone())), _ => Jsonb::try_from_serde_value(val).map(Self::Jsonb) } }
+        pub fn from_json_param(val: &serde_json::Value) -> Self { Self::try_from_json_param(val).unwrap_or_else(|_| Self::Jsonb(Jsonb::from_serde_value(val))) }
+        pub fn to_http_json(&self) -> serde_json::Value { serde_json::to_value(self).unwrap_or(serde_json::Value::Null) }
+        // BUG-105: preserve JSON scalar ordering for JSON-vs-JSON while keeping SQL BOOL comparable with numbers.
+        #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { if matches!((self, o), (Self::Jsonb(_), Self::Jsonb(_))) { return self.cmp_total(o); } match (self.canonical_parts(), o.canonical_parts()) { (CanonicalDatum::Bool(b), CanonicalDatum::Num(_) | CanonicalDatum::Wide(_)) => Self::Int64(i64::from(b)).cmp_total(o), (CanonicalDatum::Num(_) | CanonicalDatum::Wide(_), CanonicalDatum::Bool(b)) => self.cmp_total(&Self::Int64(i64::from(b))), _ => self.cmp_total(o) } }
     }
     pub fn to_string_lossy(&self) -> Option<String> {
         Some(match self {
@@ -820,20 +340,18 @@ impl Datum {
         if self.is_null() {
             return Ok(Datum::Null);
         }
+        let unwrap_json = !matches!(
+            ty,
+            DataType::Json | DataType::Blob | DataType::Varchar(_) | DataType::Text
+        );
         let inner = match self {
-            Self::Jsonb(j)
-                if !matches!(
-                    ty,
-                    DataType::Json | DataType::Blob | DataType::Varchar(_) | DataType::Text
-                ) =>
-            {
-                Some(j.as_ref().to_datum())
-            }
+            Self::Jsonb(j) if unwrap_json => Some(j.as_ref().to_datum()),
             _ => None,
         };
         let src = inner.as_ref().unwrap_or(self);
         let te = || DbError::TypeError(format!("cannot cast {self:?} to {ty}"));
-        let oor = |m: String| DbError::DataOutOfRange(m);
+        let oor = DbError::DataOutOfRange;
+        let oor_src = || oor(format!("{src:?} out of {ty} range"));
         match ty {
             DataType::Enum(ms) => {
                 let idx = match src {
@@ -842,11 +360,8 @@ impl Datum {
                     v => v.as_str().and_then(|s| ms.iter().position(|m| m == s)),
                 };
                 let i = idx.filter(|&i| i < ms.len()).ok_or_else(te)?;
-                Ok(Self::Enum(
-                    u16::try_from(i + 1)
-                        .map_err(|_| oor(format!("ENUM rank {} overflow", i + 1)))?,
-                    ms[i].clone(),
-                ))
+                let rk = u16::try_from(i + 1).map_err(|_| oor("ENUM rank overflow".into()))?;
+                Ok(Self::Enum(rk, ms[i].clone()))
             }
             DataType::UnsignedTinyInt
             | DataType::UnsignedSmallInt
@@ -858,56 +373,40 @@ impl Datum {
                     DataType::UnsignedInt => u32::MAX as u64,
                     _ => u64::MAX,
                 };
-                // BUG-51 / BUG-97: bound BigDecimal exponent BEFORE with_scale_round(0) for both + and - tiny values.
                 let d = src.parse_big_decimal_raw().ok_or_else(te)?;
-                let int_dig = d.digits() as i128 - i128::from(d.fractional_digit_count());
-                let n = if d == 0 || int_dig <= -1 {
-                    0u64
-                } else if int_dig > 21 {
-                    return Err(oor(format!("{src:?} outside {ty} range")));
-                } else {
-                    d.with_scale_round(0, bigdecimal::RoundingMode::HalfUp)
-                        .to_u64()
-                        .filter(|&n| n <= max)
-                        .ok_or_else(|| oor(format!("{src:?} outside {ty} range")))?
-                };
+                let n = bd_round_int(&d, 21, |x| x.to_u64(), 0)
+                    .filter(|&n| n <= max)
+                    .ok_or_else(oor_src)?;
                 Ok(if matches!(ty, DataType::UnsignedBigInt) {
                     Self::UInt64(n)
                 } else {
                     Self::Int64(n as i64)
                 })
             }
-            DataType::Decimal { precision, scale } => {
-                if *scale > *precision {
-                    return Err(DbError::SemanticError(format!(
-                        "DECIMAL scale {scale} exceeds precision {precision}"
-                    )));
-                }
-                // BUG-51: unified bounded exact-decimal cast (eliminates 1e-1000000000 OOM & precision 28/29 cliff).
-                let max_int = i128::from(*precision - *scale);
+            DataType::Decimal {
+                precision: p,
+                scale: s,
+            } => {
+                ensure!(*s <= *p => DbError::SemanticError(format!("scale {s} > precision {p}")));
+                let max_i = i128::from(*p - *s);
+                let dec_oor = || oor(format!("decimal outside {ty} range"));
                 let d = src.parse_big_decimal_raw().ok_or_else(te)?;
-                let int_dig = d.digits() as i128 - i128::from(d.fractional_digit_count());
-                let r = if d == 0 || int_dig < -i128::from(*scale) {
-                    BigDecimal::new(0.into(), i64::from(*scale))
-                } else if int_dig > max_int {
-                    return Err(oor(format!("decimal outside {ty} range")));
-                } else {
-                    d.with_scale_round(i64::from(*scale), bigdecimal::RoundingMode::HalfUp)
+                let r = match bd_int_digits(&d) {
+                    id if d == 0 || id < -i128::from(*s) => {
+                        BigDecimal::new(0.into(), i64::from(*s))
+                    }
+                    id if id > max_i => return Err(dec_oor()),
+                    _ => d.with_scale_round(i64::from(*s), bigdecimal::RoundingMode::HalfUp),
                 };
-                let r_int = r.digits() as i128 - i128::from(r.fractional_digit_count());
-                if r != 0 && (r_int > max_int || r.digits() > u64::from(*precision)) {
-                    return Err(oor(format!("decimal outside {ty} range")));
+                let ok = r == 0 || (bd_int_digits(&r) <= max_i && r.digits() <= u64::from(*p));
+                ensure!(ok => dec_oor());
+                match *p {
+                    30.. => Ok(Self::WideDecimal(r)),
+                    ..=28 => Decimal::from_str_exact(&r.to_plain_string())
+                        .map(Self::Decimal)
+                        .map_err(|_| dec_oor()),
+                    _ => Ok(Self::exact_decimal(r)),
                 }
-                Ok(if *precision > 29 {
-                    Self::WideDecimal(r)
-                } else if *precision <= 28 {
-                    let s_txt = r.to_plain_string();
-                    let dec = rust_decimal::Decimal::from_str_exact(&s_txt)
-                        .map_err(|_| oor(format!("decimal outside {ty} range")))?;
-                    Self::Decimal(dec)
-                } else {
-                    Self::exact_decimal(r)
-                })
             }
             DataType::Boolean => match src {
                 Self::String(s) => match s.trim().to_ascii_lowercase().as_str() {
@@ -919,68 +418,20 @@ impl Datum {
             },
             DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => {
                 let v = match src {
-                    Self::UInt64(u) => {
-                        i64::try_from(*u).map_err(|_| oor(format!("{u} out of {ty} range")))?
-                    }
-                    Self::WideDecimal(d) => {
-                        let int_dig = d.digits() as i128 - i128::from(d.fractional_digit_count());
-                        if *d == 0 || int_dig <= -1 {
-                            0
-                        } else if int_dig > 20 {
-                            return Err(oor(format!("{d} out of {ty} range")));
-                        } else {
-                            d.with_scale_round(0, bigdecimal::RoundingMode::HalfUp)
-                                .to_i64()
-                                .ok_or_else(|| oor(format!("{d} out of {ty} range")))?
-                        }
-                    }
                     Self::Int64(i) => *i,
                     Self::Bool(b) => i64::from(*b),
                     Self::Float64(f) => {
                         let r = f.round();
-                        if !f.is_finite()
-                            || r < (i64::MIN as f64)
-                            || r >= 9_223_372_036_854_775_808.0
-                        {
-                            return Err(oor(format!("{f} out of {ty} range")));
-                        }
+                        let ok = f.is_finite()
+                            && r >= (i64::MIN as f64)
+                            && r < 9_223_372_036_854_775_808.0;
+                        ensure!(ok => oor_src());
                         r as i64
                     }
-                    Self::Decimal(d) => d
-                        .round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-                        .to_i64()
-                        .ok_or_else(|| oor(format!("{d} out of {ty} range")))?,
-                    Self::String(s) => {
-                        let t = s.trim();
-                        if let Ok(i) = t.parse::<i64>() {
-                            i
-                        } else if let Ok(d) = t
-                            .parse::<Decimal>()
-                            .or_else(|_| Decimal::from_scientific(t))
-                        {
-                            d.round_dp_with_strategy(0, RoundingStrategy::MidpointAwayFromZero)
-                                .to_i64()
-                                .ok_or_else(|| oor(format!("{t} out of {ty} range")))?
-                        } else if let Ok(d) = t.parse::<BigDecimal>() {
-                            // BUG-106b: round in-range high-precision/tiny strings (`1e-30`, `1.000...0`) instead of falsely erroring.
-                            let int_dig =
-                                d.digits() as i128 - i128::from(d.fractional_digit_count());
-                            if d == 0 || int_dig <= -1 {
-                                0
-                            } else if int_dig > 20 {
-                                return Err(oor(format!("{t} out of {ty} range")));
-                            } else {
-                                d.with_scale_round(0, bigdecimal::RoundingMode::HalfUp)
-                                    .to_i64()
-                                    .ok_or_else(|| oor(format!("{t} out of {ty} range")))?
-                            }
-                        } else if matches!(t.parse::<f64>(), Ok(f) if f.is_finite()) {
-                            return Err(oor(format!("{t} out of {ty} range")));
-                        } else {
-                            return Err(te());
-                        }
+                    _ => {
+                        let d = src.parse_big_decimal_raw().ok_or_else(te)?;
+                        bd_round_int(&d, 20, |x| x.to_i64(), 0).ok_or_else(oor_src)?
                     }
-                    _ => return Err(te()),
                 };
                 let (lo, hi) = match ty {
                     DataType::TinyInt => (i8::MIN as i64, i8::MAX as i64),
@@ -988,204 +439,127 @@ impl Datum {
                     DataType::Int => (i32::MIN as i64, i32::MAX as i64),
                     _ => (i64::MIN, i64::MAX),
                 };
-                if v < lo || v > hi {
-                    return Err(oor(format!("{v} out of {ty} range")));
-                }
-                Ok(Self::Int64(v))
+                (lo..=hi)
+                    .contains(&v)
+                    .then_some(Self::Int64(v))
+                    .ok_or_else(|| oor(format!("{v} out of {ty} range")))
             }
             DataType::Float | DataType::Double => src.as_f64().map(Self::Float64).ok_or_else(te),
-            DataType::Varchar(max) => {
+            DataType::Varchar(_) | DataType::Text => {
                 let s = match self {
                     Self::Jsonb(j) => j.as_ref().unquote(),
                     o => o.to_string_lossy().unwrap_or_default(),
                 };
-                if let Some(lim) = max
-                    && s.chars().count() > *lim as usize
-                {
-                    return Err(oor(format!("string length exceeds VARCHAR({lim})")));
+                if let DataType::Varchar(Some(lim)) = ty {
+                    let ok = s.chars().count() <= *lim as usize;
+                    ensure!(ok => oor(format!("string exceeds VARCHAR({lim})")));
                 }
                 Ok(Self::String(s))
             }
-            DataType::Text => Ok(Self::String(match self {
-                Self::Jsonb(j) => j.as_ref().unquote(),
-                o => o.to_string_lossy().unwrap_or_default(),
-            })),
             DataType::Blob => Ok(Self::Bytes(match self {
                 Self::Bytes(b) => b.clone(),
                 Self::String(s) => Bytes::from(s.as_bytes().to_vec()),
                 Self::Jsonb(j) => j.as_bytes().clone(),
                 _ => Bytes::from(self.to_string_lossy().unwrap_or_default().into_bytes()),
             })),
-            DataType::Date => {
-                let ep = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                match src {
-                    Self::Date(d) => Ok(Self::Date(*d)),
-                    Self::Timestamp(us) => Ok(Self::Date(
-                        (DateTime::<Utc>::from_timestamp_micros(*us)
-                            .ok_or_else(|| oor("invalid timestamp".into()))?
-                            .date_naive()
-                            - ep)
-                            .num_days() as i32,
-                    )),
-                    Self::String(s) => Ok(Self::Date(
-                        (NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-                            .map_err(|_| DbError::TypeError(format!("invalid DATE '{s}'")))?
-                            - ep)
-                            .num_days() as i32,
-                    )),
-                    _ => Err(te()),
-                }
-            }
+            DataType::Date => match src {
+                Self::Date(d) => Ok(Self::Date(*d)),
+                Self::Timestamp(us) => DateTime::<Utc>::from_timestamp_micros(*us)
+                    .map(|dt| Self::Date(days_since_epoch(dt.date_naive())))
+                    .ok_or_else(|| oor("invalid timestamp".into())),
+                Self::String(s) => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                    .map(|nd| Self::Date(days_since_epoch(nd)))
+                    .map_err(|_| DbError::TypeError(format!("invalid DATE '{s}'"))),
+                _ => Err(te()),
+            },
             DataType::TimestampFsp(p) | DataType::DateTimeFsp(p) => {
-                if *p > 6 {
-                    return Err(DbError::SemanticError(format!(
-                        "fractional seconds precision {p} exceeds maximum 6"
-                    )));
-                }
+                ensure!(*p <= 6 => DbError::SemanticError(format!("fsp {p} exceeds max 6")));
                 let Self::Timestamp(us) = src.cast_to(&DataType::Timestamp)? else {
                     return Err(te());
                 };
                 let u = 10_i64.pow(6 - u32::from(*p));
                 // BUG-55: checked_mul prevents overflow on i64::MIN timestamps.
-                let rounded = us
-                    .div_euclid(u)
+                us.div_euclid(u)
                     .checked_mul(u)
-                    .ok_or_else(|| oor("TIMESTAMP out of range".into()))?;
-                Ok(Self::Timestamp(rounded))
+                    .map(Self::Timestamp)
+                    .ok_or_else(|| oor("TIMESTAMP out of range".into()))
             }
-            DataType::DateTime | DataType::Timestamp => match src {
-                Self::Timestamp(us) => Ok(Self::Timestamp(*us)),
-                Self::Int64(s) => {
-                    let us = s
-                        .checked_mul(1_000_000)
-                        .ok_or_else(|| oor(format!("TIMESTAMP {s} out of range")))?;
-                    DateTime::<Utc>::from_timestamp_micros(us)
-                        .ok_or_else(|| oor(format!("TIMESTAMP {s} out of range")))?;
-                    Ok(Self::Timestamp(us))
+            DataType::DateTime | DataType::Timestamp => {
+                let chk = |val: i64, mult: i64, lbl: &str| {
+                    val.checked_mul(mult)
+                        .filter(|&u| DateTime::<Utc>::from_timestamp_micros(u).is_some())
+                        .map(Self::Timestamp)
+                        .ok_or_else(|| oor(format!("{lbl} {val} out of TIMESTAMP range")))
+                };
+                match src {
+                    Self::Timestamp(us) => Ok(Self::Timestamp(*us)),
+                    Self::Int64(s) => chk(*s, 1_000_000, "TIMESTAMP"),
+                    Self::Date(d) => chk(*d as i64, 86_400_000_000, "DATE"),
+                    Self::String(s) => parse_timestamp_str(s).map(Self::Timestamp),
+                    _ => Err(te()),
                 }
-                Self::Date(d) => {
-                    let us = (*d as i64)
-                        .checked_mul(86_400_000_000)
-                        .ok_or_else(|| oor(format!("DATE {d} out of TIMESTAMP range")))?;
-                    // BUG-55: validate Date -> Timestamp fits chrono DateTime range.
-                    DateTime::<Utc>::from_timestamp_micros(us)
-                        .ok_or_else(|| oor(format!("DATE {d} out of TIMESTAMP range")))?;
-                    Ok(Self::Timestamp(us))
-                }
-                Self::String(s) => parse_timestamp_str(s).map(Self::Timestamp),
-                _ => Err(te()),
-            },
+            }
             DataType::Json => match self {
                 Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())),
-                Self::String(s) => Ok(Self::Jsonb(Jsonb::from_json_str(s)?)),
+                Self::String(s) => Jsonb::from_json_str(s).map(Self::Jsonb),
                 Self::Float64(f) if !f.is_finite() => {
                     Err(DbError::InvalidJson("NaN/Inf not valid JSON".into()))
                 }
-                Self::Decimal(d) => Ok(Self::Jsonb(Jsonb::from_json_str(&d.to_string())?)),
-                Self::WideDecimal(d) => {
-                    Ok(Self::Jsonb(Jsonb::from_json_str(&d.to_plain_string())?))
+                Self::Decimal(_) | Self::WideDecimal(_) => {
+                    Jsonb::from_json_str(&self.to_string_lossy().unwrap()).map(Self::Jsonb)
                 }
                 Self::Date(_) | Self::Timestamp(_) => self
                     .to_string_lossy()
                     .map(|s| Self::Jsonb(Jsonb::from_serde_value(&serde_json::Value::String(s))))
                     .ok_or_else(|| oor("invalid temporal value".into())),
-                Self::Bool(_)
-                | Self::Int64(_)
-                | Self::UInt64(_)
-                | Self::Float64(_)
-                | Self::Enum(_, _) => {
-                    Ok(Self::Jsonb(Jsonb::from_serde_value(&self.to_http_json())))
-                }
-                _ => Err(DbError::InvalidJson(format!(
+                Self::Bytes(_) => Err(DbError::InvalidJson(format!(
                     "cannot cast {self:?} to JSON"
                 ))),
+                _ => Ok(Self::Jsonb(Jsonb::from_serde_value(&self.to_http_json()))),
             },
-        }
-    }
-    // BUG-101: response-side JSON decoder that NEVER interprets request-param `$smdb_*` sentinels,
-    // preserving stored JSON objects like `{"$smdb_json": ...}` / `{"$smdb_hex": ...}` losslessly.
-    pub fn try_from_response_json(val: &serde_json::Value) -> DbResult<Self> {
-        match val {
-            serde_json::Value::Null => Ok(Self::Null),
-            serde_json::Value::Bool(b) => Ok(Self::Bool(*b)),
-            serde_json::Value::Number(n) => Ok(n
-                .as_i64()
-                .map(Self::Int64)
-                .or_else(|| n.as_u64().map(Self::UInt64))
-                .unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0)))),
-            serde_json::Value::String(s) => Ok(Self::String(s.clone())),
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                Ok(Self::Jsonb(Jsonb::try_from_serde_value(val)?))
-            }
         }
     }
     // BUG-55 + BUG-81: fallible param decoder enforcing MAX_JSONB_DEPTH & lossless $smdb_json wrapper.
     pub fn try_from_json_param(val: &serde_json::Value) -> DbResult<Self> {
-        match val {
-            serde_json::Value::Null => Ok(Self::Null),
-            serde_json::Value::Bool(b) => Ok(Self::Bool(*b)),
-            serde_json::Value::Number(n) => Ok(n
-                .as_i64()
-                .map(Self::Int64)
-                .or_else(|| n.as_u64().map(Self::UInt64))
-                .unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0)))),
-            serde_json::Value::String(s) => Ok(Self::String(s.clone())),
-            serde_json::Value::Object(m) if m.len() == 1 => {
-                if let Some((k, v)) = m.iter().next() {
-                    if k == "$smdb_json" {
-                        return Ok(Self::Jsonb(Jsonb::try_from_serde_value(v)?));
-                    }
-                    if let serde_json::Value::String(s) = v {
-                        let t = s.trim();
-                        match k.as_str() {
-                            "$smdb_hex" => {
-                                if let Ok(raw) = hex::decode(s) {
-                                    return Ok(Self::Bytes(Bytes::from(raw)));
-                                }
-                            }
-                            "$smdb_i64" => {
-                                if let Ok(i) = t.parse::<i64>() {
-                                    return Ok(Self::Int64(i));
-                                }
-                            }
-                            "$smdb_decimal" => {
-                                if let Ok(d) = t.parse::<BigDecimal>()
-                                    && d.fractional_digit_count().unsigned_abs() <= 65
-                                    && d.digits() <= 65
-                                {
-                                    return Ok(Self::exact_decimal(d));
-                                }
-                            }
-                            "$smdb_date" => {
-                                if let Ok(nd) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
-                                    return Ok(Self::Date(
-                                        (nd - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-                                            .num_days()
-                                            as i32,
-                                    ));
-                                }
-                            }
-                            "$smdb_timestamp" => {
-                                if let Ok(us) = parse_timestamp_str(s) {
-                                    return Ok(Self::Timestamp(us));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                Ok(Self::Jsonb(Jsonb::try_from_serde_value(val)?))
+        if let serde_json::Value::Object(m) = val
+            && m.len() == 1
+            && let Some((k, v)) = m.iter().next()
+        {
+            if k == "$smdb_json" {
+                return Jsonb::try_from_serde_value(v).map(Self::Jsonb);
             }
-            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                Ok(Self::Jsonb(Jsonb::try_from_serde_value(val)?))
+            if let serde_json::Value::String(s) = v {
+                if k == "$smdb_f64" {
+                    return match s.as_str() {
+                        "NaN" => Ok(Self::Float64(f64::NAN)),
+                        "Infinity" => Ok(Self::Float64(f64::INFINITY)),
+                        "-Infinity" => Ok(Self::Float64(f64::NEG_INFINITY)),
+                        _ => Err(DbError::TypeError(format!("invalid $smdb_f64 '{s}'"))),
+                    };
+                }
+                let t = s.trim();
+                let p = match k.as_str() {
+                    "$smdb_hex" => hex::decode(s).ok().map(|b| Self::Bytes(b.into())),
+                    "$smdb_i64" => t.parse().ok().map(Self::Int64),
+                    "$smdb_decimal" => t
+                        .parse::<BigDecimal>()
+                        .ok()
+                        .filter(|d| {
+                            d.fractional_digit_count().unsigned_abs() <= 65 && d.digits() <= 65
+                        })
+                        .map(Self::exact_decimal),
+                    "$smdb_date" => NaiveDate::parse_from_str(t, "%Y-%m-%d")
+                        .ok()
+                        .map(|d| Self::Date(days_since_epoch(d))),
+                    "$smdb_timestamp" => parse_timestamp_str(s).ok().map(Self::Timestamp),
+                    _ => None,
+                };
+                if let Some(d) = p {
+                    return Ok(d);
+                }
             }
         }
-    }
-    pub fn from_json_param(val: &serde_json::Value) -> Self {
-        Self::try_from_json_param(val).unwrap_or_else(|_| Self::Jsonb(Jsonb::from_serde_value(val)))
-    }
-    pub fn to_http_json(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        Self::try_from_response_json(val)
     }
     #[inline]
     fn canonical_parts(&self) -> CanonicalDatum<'_> {
@@ -1205,8 +579,7 @@ impl Datum {
                 let r = j.as_ref();
                 match r.tag() {
                     0 => CanonicalDatum::JsonNull,
-                    1 => CanonicalDatum::Bool(false),
-                    2 => CanonicalDatum::Bool(true),
+                    1 | 2 => CanonicalDatum::Bool(r.tag() == 2),
                     3..=5 => CanonicalDatum::Num(r.as_canonical_num().unwrap_or(CanonicalNum::Nan)),
                     6 => CanonicalDatum::Str(r.as_str().unwrap_or("")),
                     _ => CanonicalDatum::JsonRaw(SemanticJsonbRef(r)),
@@ -1220,12 +593,10 @@ impl Datum {
             (Self::WideDecimal(a), Self::WideDecimal(b)) => a.cmp(b),
             (Self::WideDecimal(a), b) if matches!(b.canonical_parts(), CanonicalDatum::Num(_)) => {
                 if let Some(rhs) = b.as_big_decimal() {
-                    return a.cmp(&rhs);
-                }
-                if let Self::Jsonb(j) = b {
-                    return self.cmp_total(&j.as_ref().to_datum());
-                }
-                if b.as_f64() == Some(f64::NEG_INFINITY) {
+                    a.cmp(&rhs)
+                } else if let Self::Jsonb(j) = b {
+                    self.cmp_total(&j.as_ref().to_datum())
+                } else if b.as_f64() == Some(f64::NEG_INFINITY) {
                     Ordering::Greater
                 } else {
                     Ordering::Less
@@ -1244,29 +615,7 @@ impl Datum {
                 }
             }
             (Self::Decimal(a), Self::Decimal(b)) => a.cmp(b),
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
-            (Self::Date(a), Self::Date(b)) => a.cmp(b),
-            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
-            (Self::Bytes(a), Self::Bytes(b)) => a.cmp(b),
-            (Self::Null, Self::Null) => Ordering::Equal,
             _ => self.canonical_parts().cmp(&o.canonical_parts()),
-        }
-    }
-    #[inline]
-    pub fn cmp_sql(&self, o: &Self) -> Ordering {
-        // BUG-105: preserve JSON scalar type ordering (`null < bool < number < string`) for
-        // JSON-vs-JSON comparisons while keeping SQL BOOL comparable with numeric values as 0/1.
-        if matches!((self, o), (Self::Jsonb(_), Self::Jsonb(_))) {
-            return self.cmp_total(o);
-        }
-        match (self.canonical_parts(), o.canonical_parts()) {
-            (CanonicalDatum::Bool(b), CanonicalDatum::Num(_) | CanonicalDatum::Wide(_)) => {
-                Self::Int64(i64::from(b)).cmp_total(o)
-            }
-            (CanonicalDatum::Num(_) | CanonicalDatum::Wide(_), CanonicalDatum::Bool(b)) => {
-                self.cmp_total(&Self::Int64(i64::from(b)))
-            }
-            _ => self.cmp_total(o),
         }
     }
 }
@@ -1283,25 +632,7 @@ enum CanonicalDatum<'a> {
     Timestamp(i64),
     JsonRaw(SemanticJsonbRef<'a>),
 }
-impl PartialEq for Datum {
-    #[inline]
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp_total(o) == Ordering::Equal
-    }
-}
-impl Eq for Datum {}
-impl PartialOrd for Datum {
-    #[inline]
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-impl Ord for Datum {
-    #[inline]
-    fn cmp(&self, o: &Self) -> Ordering {
-        self.cmp_total(o)
-    }
-}
+impl_ord_by!(Datum, |a, b| a.cmp_total(b));
 impl Hash for Datum {
     #[inline]
     fn hash<H: Hasher>(&self, s: &mut H) {
@@ -1324,93 +655,84 @@ impl Hash for Datum {
         self.canonical_parts().hash(s);
     }
 }
+macro_rules! def_datum_wire {
+    (<$s:ident, $b:ident> @copy $($c:ident),*; @all $($v:ident $(($($ft:ty),*))?),* $(,)?) => {
+        #[derive(Serialize, Deserialize)]
+        enum DatumBin<$s, $b> { $($v $(($($ft),*))?),* }
+        impl Datum {
+            fn to_wire(&self) -> DatumBin<&str, &[u8]> {
+                match self {
+                    Self::Null => DatumBin::Null,
+                    $(Self::$c(v) => DatumBin::$c(*v),)*
+                    Self::Decimal(d) => DatumBin::Decimal(d.serialize()),
+                    Self::String(v) => DatumBin::String(v.as_str()),
+                    Self::Bytes(b) => DatumBin::Bytes(b.as_ref()),
+                    Self::Jsonb(j) => DatumBin::Jsonb(j.as_bytes().as_ref()),
+                    Self::Enum(i, v) => DatumBin::Enum(*i, v.as_str()),
+                    Self::WideDecimal(d) => DatumBin::WideDecimal(d.to_plain_string()),
+                }
+            }
+            fn from_wire<E: serde::de::Error>(w: DatumBin<String, Vec<u8>>) -> Result<Self, E> {
+                match w {
+                    DatumBin::Null => Ok(Self::Null),
+                    $(DatumBin::$c(v) => Ok(Self::$c(v)),)*
+                    DatumBin::Decimal(raw) => {
+                        let ok = raw[0] == 0 && raw[1] == 0 && raw[2] <= 28 && (raw[3] & 0x7f) == 0;
+                        ensure!(ok => E::custom("invalid Decimal wire bytes"));
+                        Ok(Self::Decimal(Decimal::deserialize(raw)))
+                    }
+                    DatumBin::String(s) => Ok(Self::String(s)),
+                    DatumBin::Bytes(b) => Ok(Self::Bytes(Bytes::from(b))),
+                    DatumBin::Jsonb(b) => {
+                        Jsonb::from_bytes(Bytes::from(b)).map(Self::Jsonb).map_err(E::custom)
+                    }
+                    DatumBin::Enum(i, v) => Ok(Self::Enum(i, v)),
+                    DatumBin::WideDecimal(s) => {
+                        ensure!(s.len() <= 256 => E::custom("WideDecimal exceeds length bound"));
+                        if let Some((_, e)) = s.split_once(['e', 'E']) {
+                            let ok = !e.trim().parse::<i64>().is_ok_and(|v| v.unsigned_abs() > 10_000);
+                            ensure!(ok => E::custom("WideDecimal exponent out of range"));
+                        }
+                        s.parse().map(Self::WideDecimal).map_err(E::custom)
+                    }
+                }
+            }
+        }
+    };
+}
+def_datum_wire! {
+    <S, B> @copy Bool, Int64, Float64, Date, Timestamp, UInt64;
+    @all Null, Bool(bool), Int64(i64), Float64(f64), Decimal([u8; 16]), String(S),
+         Bytes(B), Date(i32), Timestamp(i64), Jsonb(B), Enum(u16, S),
+         UInt64(u64), WideDecimal(String),
+}
 impl Serialize for Datum {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !s.is_human_readable() {
+            return self.to_wire().serialize(s);
+        }
         match self {
-            Self::WideDecimal(d) => s.serialize_str(&d.to_plain_string()),
-            Self::UInt64(u) => s.serialize_u64(*u),
-            Self::Enum(_, v) | Self::String(v) => s.serialize_str(v),
             Self::Null => s.serialize_none(),
             Self::Bool(b) => s.serialize_bool(*b),
             Self::Int64(i) => s.serialize_i64(*i),
+            Self::UInt64(u) => s.serialize_u64(*u),
             Self::Float64(f) => s.serialize_f64(*f),
-            Self::Decimal(d) => s.serialize_str(&d.to_string()),
+            Self::Enum(_, v) | Self::String(v) => s.serialize_str(v),
             Self::Bytes(b) => s.serialize_str(&hex::encode(b)),
-            Self::Date(_) | Self::Timestamp(_) => {
+            Self::Jsonb(j) => j.serialize(s),
+            Self::WideDecimal(_) | Self::Decimal(_) | Self::Date(_) | Self::Timestamp(_) => {
                 s.serialize_str(&self.to_string_lossy().unwrap_or_default())
             }
-            Self::Jsonb(j) => j.serialize(s),
         }
     }
 }
 impl<'de> Deserialize<'de> for Datum {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct DatumVisitor;
-        impl<'de> serde::de::Visitor<'de> for DatumVisitor {
-            type Value = Datum;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a SQL JSON parameter value")
-            }
-            #[inline]
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Datum, E> {
-                Ok(Datum::Null)
-            }
-            #[inline]
-            fn visit_none<E: serde::de::Error>(self) -> Result<Datum, E> {
-                Ok(Datum::Null)
-            }
-            #[inline]
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Datum, E> {
-                Ok(Datum::Bool(v))
-            }
-            #[inline]
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Datum, E> {
-                Ok(Datum::Int64(v))
-            }
-            #[inline]
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Datum, E> {
-                Ok(i64::try_from(v)
-                    .map(Datum::Int64)
-                    .unwrap_or(Datum::UInt64(v)))
-            }
-            #[inline]
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Datum, E> {
-                Ok(Datum::Float64(v))
-            }
-            #[inline]
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Datum, E> {
-                Ok(Datum::String(v.to_owned()))
-            }
-            #[inline]
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Datum, E> {
-                Ok(Datum::String(v))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Datum, A::Error> {
-                let mut arr = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
-                while let Some(v) = seq.next_element::<serde_json::Value>()? {
-                    arr.push(v);
-                }
-                // BUG-55: enforce MAX_JSONB_DEPTH on wire param deserialization.
-                Datum::try_from_json_param(&serde_json::Value::Array(arr))
-                    .map_err(serde::de::Error::custom)
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Datum, A::Error> {
-                let mut obj = serde_json::Map::with_capacity(map.size_hint().unwrap_or(0).min(32));
-                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
-                    obj.insert(k, v);
-                }
-                // BUG-55: enforce MAX_JSONB_DEPTH & typed `$smdb_*` envelopes on wire params.
-                Datum::try_from_json_param(&serde_json::Value::Object(obj))
-                    .map_err(serde::de::Error::custom)
-            }
+        if !d.is_human_readable() {
+            return Self::from_wire(DatumBin::<String, Vec<u8>>::deserialize(d)?);
         }
-        d.deserialize_any(DatumVisitor)
+        Self::try_from_json_param(&serde_json::Value::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
     }
 }
 pub fn parse_timestamp_str(s: &str) -> DbResult<i64> {
@@ -1418,28 +740,23 @@ pub fn parse_timestamp_str(s: &str) -> DbResult<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Ok(dt.timestamp_micros());
     }
-    for fmt in [
+    const FMTS: [&str; 4] = [
         "%Y-%m-%d %H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M:%S",
-    ] {
+    ];
+    for fmt in FMTS {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
             return Ok(ndt.and_utc().timestamp_micros());
         }
     }
-    if let Ok(nd) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
-        return Ok(nd
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_micros());
-    }
-    Err(DbError::TypeError(format!("invalid TIMESTAMP '{s}'")))
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColumnMeta {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub data_type: String,
+    NaiveDate::parse_from_str(t, "%Y-%m-%d")
+        .map(|nd| {
+            nd.and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_micros()
+        })
+        .map_err(|_| DbError::TypeError(format!("invalid TIMESTAMP '{s}'")))
 }

@@ -1,66 +1,32 @@
-use crate::executor::{ExecCtx, execute_statement};
-use crate::expr::{
-    ColumnBinding, RowScope, datum_to_ast_expr, eval_expr, object_name_last, wrap_column_collation,
-};
-use crate::parser::parse_mysql_sql;
-use crate::row_io::cast_column;
-use dashmap::DashMap;
+use crate::expr::{self, RowScope, eval_expr as eval, wrap_column_collation as wcol};
+use crate::{executor::ExecCtx, executor::execute_statement, row_io::table_scope};
 use simpledb_catalog::{TableSchema, TriggerEvent, TriggerTiming};
-use simpledb_common::{Datum, DbError, DbResult, Row};
-use simpledb_txn::Transaction;
-use sqlparser::ast::{Expr, ObjectName, Set, Statement, visit_expressions_mut};
-use std::future::Future;
-use std::ops::ControlFlow;
-use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-pub const MAX_TRIGGER_DEPTH: usize = 16;
-static TRIGGER_BODY_CACHE: OnceLock<DashMap<String, Arc<Vec<Statement>>>> = OnceLock::new();
-fn parse_trigger_body_cached(body_sql: &str) -> DbResult<Arc<Vec<Statement>>> {
-    let cache = TRIGGER_BODY_CACHE.get_or_init(DashMap::new);
-    if let Some(hit) = cache.get(body_sql) {
-        return Ok(hit.value().clone());
-    }
-    let parsed = Arc::new(parse_mysql_sql(body_sql)?.statements);
-    if cache.len() < 4_096 {
-        cache.insert(body_sql.to_string(), parsed.clone());
-    }
-    Ok(parsed)
-}
+use simpledb_common::{Datum as D, DbError as E, DbResult, Row};
+use sqlparser::ast::{Expr::CompoundIdentifier as Ci, Set, Statement, Statement as S};
+use std::{ops::ControlFlow::*, pin::Pin, sync::Arc, sync::OnceLock};
+pub const MAX_TRIGGER_DEPTH: usize = if cfg!(debug_assertions) { 3 } else { 12 };
+const MAX_CACHE_KEY_BYTES: usize = 8 << 10;
+static CACHE: OnceLock<dashmap::DashMap<String, Arc<Vec<Statement>>>> = OnceLock::new();
+macro_rules! sem { ($($t:tt)*) => { Err(E::SemanticError(format!($($t)*))) }; }
 pub fn validate_trigger_statements(
     stmts: &[Statement],
     timing: TriggerTiming,
     event: TriggerEvent,
 ) -> DbResult<()> {
-    if stmts.is_empty() {
-        return Err(DbError::SyntaxError(
-            "CREATE TRIGGER missing body statement(s)".into(),
-        ));
-    }
-    for stmt in stmts {
-        match stmt {
-            Statement::Insert(_)
-            | Statement::Update(_)
-            | Statement::Delete(_)
-            | Statement::Query(_) => {}
-            Statement::Set(_)
-                if timing == TriggerTiming::Before && event != TriggerEvent::Delete => {}
-            Statement::Set(_) => {
-                return Err(DbError::SemanticError(
-                    "SET NEW.col is only allowed in BEFORE INSERT/UPDATE triggers".into(),
-                ));
-            }
-            o => {
-                return Err(DbError::Unsupported(format!(
-                    "statement not allowed inside trigger body: {o}"
-                )));
-            }
-        }
-    }
-    Ok(())
+    let ok = timing == TriggerTiming::Before && event != TriggerEvent::Delete;
+    let e = || E::SyntaxError("CREATE TRIGGER missing body statement(s)".into());
+    stmts.first().ok_or_else(e)?;
+    stmts.iter().try_for_each(|s| match s {
+        S::Set(_) if !ok => sem!("SET NEW.col is only allowed in BEFORE INSERT/UPDATE triggers"),
+        S::Insert(_) | S::Update(_) | S::Delete(_) | S::Query(_) | S::Set(_) => Ok(()),
+        o => Err(E::Unsupported(format!(
+            "statement not allowed inside trigger body: {o}"
+        ))),
+    })
 }
 pub fn fire_triggers<'a>(
     ctx: &'a ExecCtx<'a>,
-    tx: &'a mut Transaction,
+    tx: &'a mut simpledb_txn::Transaction,
     schema: &'a TableSchema,
     timing: TriggerTiming,
     event: TriggerEvent,
@@ -68,160 +34,101 @@ pub fn fire_triggers<'a>(
     mut new_row: Option<&'a mut Row>,
 ) -> Pin<Box<dyn Future<Output = DbResult<()>> + Send + 'a>> {
     Box::pin(async move {
-        if !schema.has_triggers {
-            return Ok(());
+        let (d, t, ok) = (MAX_TRIGGER_DEPTH, &schema.name, (timing, event));
+        match (schema.has_triggers, ctx.trigger_depth >= d) {
+            (false, _) => return Ok(()),
+            (_, true) => return sem!("trigger recursion depth limit ({d}) exceeded on '{t}'"),
+            _ => {}
         }
-        if ctx.trigger_depth >= MAX_TRIGGER_DEPTH {
-            return Err(DbError::SemanticError(format!(
-                "trigger recursion depth limit ({MAX_TRIGGER_DEPTH}) exceeded on '{}'",
-                schema.name
-            )));
-        }
-        for trig in ctx
-            .catalog
-            .list_triggers_for_dml(ctx.tenant.tenant_id, ctx.database, &schema.name, tx)
-            .await?
-            .iter()
-            .filter(|t| t.timing == timing && t.event == event)
-        {
-            let stmts = parse_trigger_body_cached(&trig.body_sql)?;
+        ctx.check_timeout()?;
+        let (mut ch, c) = (*ctx, CACHE.get_or_init(dashmap::DashMap::new));
+        let (tid, db, _) = (ctx.tenant.tenant_id, ctx.database, ch.trigger_depth += 1);
+        let ts = ctx.catalog.list_triggers_for_dml(tid, db, t, tx).await?;
+        for tr in ts.iter().filter(|x| (x.timing, x.event) == ok) {
+            ctx.check_timeout()?;
+            let stmts = if tr.body_sql.len() <= MAX_CACHE_KEY_BYTES
+                && let Some(h) = c.get(&tr.body_sql)
+            {
+                h.value().clone()
+            } else {
+                let p = Arc::new(crate::parser::parse_mysql_sql(&tr.body_sql)?.statements);
+                if tr.body_sql.len() <= MAX_CACHE_KEY_BYTES {
+                    if c.len() >= 4_096 {
+                        c.clear();
+                    }
+                    c.insert(tr.body_sql.clone(), p.clone());
+                }
+                p
+            };
             validate_trigger_statements(&stmts, timing, event)?;
             for mut stmt in stmts.iter().cloned() {
-                if timing == TriggerTiming::Before
-                    && let Statement::Set(ref s) = stmt
-                    && let Some(nr) = new_row.as_deref_mut()
-                {
-                    match s {
-                        Set::SingleAssignment {
-                            variable, values, ..
-                        } => apply_single_new_assignment(
-                            schema,
-                            variable,
-                            values
-                                .first()
-                                .ok_or_else(|| DbError::SyntaxError("SET missing value".into()))?,
-                            old_row,
-                            nr,
-                        )?,
-                        Set::MultipleAssignments { assignments } => {
-                            for a in assignments {
-                                apply_single_new_assignment(
-                                    schema, &a.name, &a.value, old_row, nr,
-                                )?;
-                            }
-                        }
-                        o => return Err(DbError::Unsupported(format!("trigger SET form: {o}"))),
-                    }
-                    continue;
+                ctx.check_timeout()?;
+                if let (S::Set(s), Some(nr)) = (&stmt, new_row.as_deref_mut()) {
+                    apply_set(schema, s, old_row, nr)?;
+                } else {
+                    sub_refs(&mut stmt, schema, [new_row.as_deref(), old_row])?;
+                    execute_statement(&ch, Some(tx), stmt, &[]).await?;
                 }
-                substitute_new_old_refs(&mut stmt, schema, old_row, new_row.as_deref())?;
-                let mut child_ctx = *ctx;
-                child_ctx.trigger_depth += 1;
-                execute_statement(&child_ctx, Some(tx), stmt, &[]).await?;
             }
         }
         Ok(())
     })
 }
-fn apply_single_new_assignment(
-    schema: &TableSchema,
-    var: &ObjectName,
-    val_expr: &Expr,
-    old_row: Option<&Row>,
-    new_row: &mut Row,
-) -> DbResult<()> {
-    let parts: Vec<String> = var
-        .0
-        .iter()
-        .map(|p| p.to_string().trim_matches('`').into())
-        .collect();
-    if parts.len() == 2 && parts[0].eq_ignore_ascii_case("OLD") {
-        return Err(DbError::SemanticError(
-            "cannot assign to OLD row in trigger".into(),
-        ));
-    }
-    let col_name = if parts.len() == 2 && parts[0].eq_ignore_ascii_case("NEW") {
-        parts[1].clone()
-    } else {
-        object_name_last(var)
-    };
-    let ci = schema
-        .column_index(&col_name)
-        .ok_or(DbError::ColumnNotFound(col_name))?;
-    // BUG-133: Triggers must not mutate hidden implicit `_rowid` or generated columns.
-    if schema.has_implicit_rowid && schema.columns[ci].name.eq_ignore_ascii_case("_rowid") {
-        return Err(DbError::SemanticError(format!(
-            "cannot modify implicit '_rowid' column in trigger on '{}'",
-            schema.name
-        )));
-    }
-    if schema.columns[ci].generated.is_some() {
-        return Err(DbError::SemanticError(format!(
-            "the value specified for generated column '{}' in table '{}' is not allowed",
-            schema.columns[ci].name, schema.name
-        )));
-    }
-    let (mut bindings, mut combined) = (Vec::new(), Vec::new());
-    for (alias, opt_r) in [("new", Some(&*new_row)), ("old", old_row)] {
-        if let Some(r) = opt_r {
-            for (i, c) in schema.columns.iter().enumerate() {
-                bindings.push(ColumnBinding {
-                    table_alias: Some(alias.into()),
-                    col_name: c.name.clone(),
-                    index: combined.len(),
-                    collation: c.collation,
-                });
-                combined.push(r.get(i).cloned().unwrap_or(Datum::Null));
-            }
+fn apply_set(s: &TableSchema, set: &Set, old: Option<&Row>, new: &mut Row) -> DbResult<()> {
+    use Set::*;
+    let e = || E::SyntaxError("SET missing value".into());
+    for (v, val) in match set {
+        SingleAssignment {
+            variable: v,
+            values: vs,
+            ..
+        } => vec![(v, vs.first().ok_or_else(e)?)],
+        MultipleAssignments { assignments: a } => a.iter().map(|x| (&x.name, &x.value)).collect(),
+        o => return Err(E::Unsupported(format!("trigger SET form: {o}"))),
+    } {
+        let p0 = v.0.first().map_or_else(String::new, ToString::to_string);
+        if v.0.len() == 2 && p0.trim_matches('`').eq_ignore_ascii_case("OLD") {
+            return sem!("cannot assign to OLD row in trigger");
         }
+        let col = expr::object_name_last(v);
+        let ci = s.column_index(&col).ok_or(E::ColumnNotFound(col))?;
+        let (c, g) = (&s.columns[ci], "the value specified for generated column");
+        if s.has_implicit_rowid && c.name.eq_ignore_ascii_case("_rowid") {
+            return sem!(
+                "cannot modify implicit '_rowid' column in trigger on '{}'",
+                s.name
+            );
+        } else if c.generated.is_some() {
+            return sem!("{g} '{}' in table '{}' is not allowed", c.name, s.name);
+        }
+        let (mut bs, mut vals) = (Vec::new(), Vec::new());
+        for (al, r) in [("new", Some(&*new)), ("old", old)] {
+            let Some(r) = r else { continue };
+            let (mut b, off) = (table_scope(s, Some(al)).bindings, vals.len());
+            vals.extend((0..b.len()).map(|i| r.get(i).cloned().unwrap_or(D::Null)));
+            (b.iter_mut().for_each(|x| x.index += off), bs.extend(b));
+        }
+        new[ci] = crate::row_io::cast_column(&eval(val, &vals, &RowScope { bindings: bs })?, c)?;
     }
-    new_row[ci] = cast_column(
-        &eval_expr(val_expr, &combined, &RowScope { bindings })?,
-        &schema.columns[ci],
-    )?;
     Ok(())
 }
-fn substitute_new_old_refs(
-    stmt: &mut Statement,
-    schema: &TableSchema,
-    old_row: Option<&Row>,
-    new_row: Option<&Row>,
-) -> DbResult<()> {
-    match visit_expressions_mut(stmt, |e| {
-        if let Expr::CompoundIdentifier(ids) = e
-            && ids.len() == 2
-        {
-            let (p, col) = (&ids[0].value, &ids[1].value);
-            if let Some((opt_r, tag, bad)) = p
-                .eq_ignore_ascii_case("NEW")
-                .then_some((new_row, "NEW", "DELETE"))
-                .or_else(|| {
-                    p.eq_ignore_ascii_case("OLD")
-                        .then_some((old_row, "OLD", "INSERT"))
-                })
-            {
-                let Some(r) = opt_r else {
-                    return ControlFlow::Break(DbError::SemanticError(format!(
-                        "{tag} row is not available in {bad} trigger"
-                    )));
-                };
-                let Some(ci) = schema.column_index(col) else {
-                    return ControlFlow::Break(DbError::ColumnNotFound(format!("{tag}.{col}")));
-                };
-                let (val, lit) = (
-                    r.get(ci).unwrap_or(&Datum::Null),
-                    datum_to_ast_expr(r.get(ci).unwrap_or(&Datum::Null)),
-                );
-                *e = if matches!(val, Datum::String(_)) {
-                    wrap_column_collation(lit, schema.columns[ci].collation)
-                } else {
-                    lit
-                };
+fn sub_refs(st: &mut Statement, s: &TableSchema, rows: [Option<&Row>; 2]) -> DbResult<()> {
+    let res = sqlparser::ast::visit_expressions_mut(st, |e| {
+        let Ci(v) = e else { return Continue(()) };
+        let (i, t, bad, col) = match v.as_slice() {
+            [p, c] if p.value.eq_ignore_ascii_case("NEW") => (0, "NEW", "DELETE", &c.value),
+            [p, c] if p.value.eq_ignore_ascii_case("OLD") => (1, "OLD", "INSERT", &c.value),
+            _ => return Continue(()),
+        };
+        match (rows[i], s.column_index(col)) {
+            (None, _) => Break(sem!("{t} row is not available in {bad} trigger")),
+            (Some(_), None) => Break(Err(E::ColumnNotFound(format!("{t}.{col}")))),
+            (Some(r), Some(ci)) => {
+                let (v, c) = (r.get(ci).unwrap_or(&D::Null), s.columns[ci].collation);
+                let (l, is) = (expr::datum_to_ast_expr(v), matches!(v, D::String(_)));
+                (*e = if is { wcol(l, c) } else { l }, Continue(())).1
             }
         }
-        ControlFlow::Continue(())
-    }) {
-        ControlFlow::Break(err) => Err(err),
-        ControlFlow::Continue(()) => Ok(()),
-    }
+    });
+    res.break_value().unwrap_or(Ok(()))
 }

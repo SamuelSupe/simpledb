@@ -5,6 +5,23 @@ import { SimpleDbClient, SimpleDbError } from "../src/index.ts";
 const URL = process.env.SIMPLEDB_URL;
 const ADMIN_TOKEN = process.env.SIMPLEDB_ADMIN_TOKEN ?? "adm-secret";
 
+const distributedUrl = process.env.SIMPLEDB_DISTRIBUTED_URL;
+it("preserves the full global timestamp separately from the local LSN", { skip: !distributedUrl }, async () => {
+  const client = new SimpleDbClient({ url: distributedUrl! });
+  await client.query("DROP TABLE IF EXISTS ts_watermarks");
+  await client.query("CREATE TABLE ts_watermarks (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3");
+  await client.query("INSERT INTO ts_watermarks VALUES (17)");
+  const ts = client.lastGlobalTs;
+  assert.ok(ts > BigInt(Number.MAX_SAFE_INTEGER));
+  await client.query("SELECT 7");
+  const result = await client.query("SELECT id FROM ts_watermarks");
+  assert.deepEqual(result.rows, [[17]]);
+  assert.equal(client.lastGlobalTs, BigInt(result.lsn));
+  await client.query("SELECT 8");
+  assert.ok(BigInt(client.lastLsn) < ts);
+  await client.query("DROP TABLE ts_watermarks");
+});
+
 describe("SimpleDB TypeScript SDK live integration", { skip: !URL }, () => {
   it("supports DDL, causal RYW across replicas, queryBatch, txBatch, queryStream, withTransaction, and idempotency", async () => {
     const db = new SimpleDbClient({ url: URL!, adminToken: ADMIN_TOKEN });

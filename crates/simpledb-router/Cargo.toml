@@ -6,16 +6,25 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+bincode.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
+futures.workspace = true
+hex.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+simpledb-catalog.workspace = true
 simpledb-common.workspace = true
 simpledb-server.workspace = true
 simpledb-sql.workspace = true
 simpledb-storage.workspace = true
+simpledb-tso.workspace = true
+sqlparser.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+uuid.workspace = true

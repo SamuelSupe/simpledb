@@ -1,0 +1,335 @@
+use crate::pool::RouterDirectory;
+use crate::{busy_err, cor_err, int_err};
+use parking_lot::RwLock;
+use simpledb_catalog::ddl::{DdlAction, DdlJob, OWNER_TTL_SECS};
+use simpledb_catalog::{GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta};
+use simpledb_common::config::{ClientTlsConfig, DistributedConfig, EtcdConfig, TsoMode};
+use simpledb_common::{DbError, DbResult, GlobalTs, now_unix_ms};
+use simpledb_server::dist_control::Control;
+use simpledb_server::internal_dist::bincode_decode_rpc;
+use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
+use simpledb_server::internal_dist::{
+    INTERNAL_DIST_RPC_PATH, INTERNAL_HDR_TOKEN, MAX_DIST_RPC_BYTES,
+};
+use simpledb_tso::{EtcdTsoBackend, TsoBatchClient, TsoServer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+afns! {
+    pub(crate) async fn send_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
+        let url = format!("{}{INTERNAL_DIST_RPC_PATH}", base.trim_end_matches('/'));
+        let raw_req = bincode::serialize(req).map_err(int_err)?;
+        bail_if!(
+            raw_req.len() as u64 > MAX_DIST_RPC_BYTES,
+            DbError::QueryLimitExceeded(format!("rpc {url} request exceeds {MAX_DIST_RPC_BYTES} bytes ({})", raw_req.len()))
+        );
+        let mut b = cli.post(&url).timeout(timeout).header("content-type", "application/octet-stream").body(raw_req);
+        if let Some(t) = tok { b = b.header(INTERNAL_HDR_TOKEN, t); }
+        let mut r = b.send().await.map_err(|e| busy_err(format!("rpc {url}: {e}")))?;
+        let st = r.status();
+        if !st.is_success() {
+            const MAX_ERR_BYTES: usize = 4096;
+            let mut err_buf = Vec::with_capacity(r.content_length().map_or(256, |n| (n as usize).min(MAX_ERR_BYTES)));
+            while err_buf.len() < MAX_ERR_BYTES {
+                match r.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let take = chunk.len().min(MAX_ERR_BYTES - err_buf.len());
+                        err_buf.extend_from_slice(&chunk[..take]);
+                        if chunk.len() > take { break; }
+                    }
+                    _ => break,
+                }
+            }
+            let msg = format!("rpc {url} {st}: {}", String::from_utf8_lossy(&err_buf));
+            return Err(match st.as_u16() {
+                413 => DbError::QueryLimitExceeded(msg),
+                401 => DbError::Unauthorized(msg),
+                403 => DbError::Forbidden(msg),
+                400 => DbError::SemanticError(msg),
+                500 => DbError::Internal(msg),
+                _ => DbError::ServerBusy(msg),
+            });
+        }
+        if let Some(cl) = r.content_length() && cl > MAX_DIST_RPC_BYTES {
+            return Err(DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes ({cl})")));
+        }
+        let mut raw = Vec::with_capacity(r.content_length().map_or(0, |n| (n as usize).min(64 * 1024)));
+        while let Some(chunk) = r.chunk().await.map_err(|e| busy_err(format!("rpc {url}: {e}")))? {
+            if raw.len().saturating_add(chunk.len()) as u64 > MAX_DIST_RPC_BYTES {
+                return Err(DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes")));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        bincode_decode_rpc::<DbResult<DistRpcResp>>(&raw).map_err(|e| cor_err(format!("rpc dec: {e}")))?
+    }
+    pub(crate) async fn send(cli: &reqwest::Client, tok: Option<&str>, base: &str, req: &DistRpcReq) -> DbResult<DistRpcResp> {
+        send_with_timeout(cli, tok, base, req, Duration::from_secs(30)).await
+    }
+}
+
+structs! {
+    pub struct Bootstrap { pub(crate) observed_ts: AtomicU64, pub etcd: Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>, pub directory: Arc<RouterDirectory>, pub client: reqwest::Client, pub(crate) tso_client: reqwest::Client, pub token: Option<String> }
+    pub struct Access { pub pending: bool, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String> }
+    struct EnterGuard { owner: Arc<Bootstrap>, key: Option<String> }
+    pub struct RouterClock { pub bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, current: RwLock<Option<Arc<TsoBatchClient>>>, elect: tokio::sync::Mutex<()>, stopped: AtomicBool }
+}
+fns! {
+    pub(crate) fn build_tso_client(ctls: Option<&ClientTlsConfig>) -> DbResult<reqwest::Client> {
+        simpledb_server::tls::ensure_crypto_provider();
+        let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).no_gzip().no_zstd().pool_max_idle_per_host(16).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5));
+        if let Some(ct) = ctls {
+            let (ca, id) = ct.load_pem_parts()?;
+            if let Some(pem) = ca {
+                let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| int_err(format!("parse client CA: {e}")))?;
+                bail_if!(certs.is_empty(), int_err("client CA PEM contained no certificates"));
+                for c in certs { b = b.add_root_certificate(c); }
+            }
+            if let Some((mut cert, key)) = id {
+                cert.push(b'\n'); cert.extend_from_slice(&key);
+                b = b.identity(reqwest::Identity::from_pem(&cert).map_err(|e| int_err(format!("parse mTLS identity: {e}")))?);
+            }
+        }
+        b.build().map_err(|e| int_err(format!("build TSO HTTP client: {e}")))
+    }
+    fn spawn_leave(owner: Arc<Bootstrap>, key: String) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            for n in 0..3u8 {
+                if owner.number(Control::Leave(key.clone())).await.is_ok() { return; }
+                when!(n < 2 => tokio::time::sleep(Duration::from_millis(200)).await);
+            }
+            tracing::warn!(key = %key, "failed to release distributed access lease after 3 attempts");
+        });
+    }
+    fn mk_access(pending: bool, version: u64, owner: Arc<Bootstrap>, key: String) -> Access {
+        Access { pending, heartbeat: Default::default(), version, owner, key: Some(key) }
+    }
+    fn mk_gc_sp(safe_ts: u64) -> GlobalGcSafePoint { GlobalGcSafePoint { safe_ts, updated_at_ms: now_unix_ms() } }
+    fn mk_clock(bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>) -> RouterClock {
+        RouterClock { bootstrap, cfg, election, current: RwLock::new(None), elect: Default::default(), stopped: AtomicBool::new(false) }
+    }
+}
+impl Drop for EnterGuard {
+    fns! { fn drop(&mut self) { if let Some(key) = self.key.take() { spawn_leave(self.owner.clone(), key); } } }
+}
+
+impl Bootstrap {
+    afns! {
+        pub(crate) async fn call(&self, cmd: Control) -> DbResult<DistRpcResp> {
+            if let Some(st) = &self.etcd {
+                return Box::pin(async move {
+                    let n = match &cmd {
+                        Control::Enter { key, snapshot, exclusive } => {
+                            let lo = snapshot.or_else(|| (!*exclusive).then(|| self.observed_ts.load(Ordering::Acquire)).filter(|&t| t > 0));
+                            let (fl, v, p) = match st.register(key, lo, Some(*exclusive)).await {
+                                Err(DbError::TransactionAborted(_)) if snapshot.is_none() && lo.is_some() => st.register(key, None, Some(*exclusive)).await?,
+                                other => other?,
+                            };
+                            if fl > 0 { self.observed_ts.fetch_max(fl.saturating_add(1), Ordering::Release); }
+                            return Ok(DistRpcResp::Registered(fl, v, p));
+                        }
+                        Control::Pin(key, ts) => st.register(key, Some(*ts), None).await?.0,
+                        Control::Leave(key) => { tokio::time::timeout(Duration::from_secs(3), st.leave(key)).await.map_err(|_| busy_err("etcd leave timeout"))??; 0 }
+                        Control::Gc(ts) => st.collect_until(*ts).await?,
+                        Control::HistoryFence(v, ts) => st.history_fence(*v, *ts).await?,
+                        Control::PendingDdl => return Ok(DistRpcResp::PendingDdl(st.pending_ddl().await?)),
+                        Control::Ddl(owner, job, act) => { st.ddl(owner, job, act.clone()).await?; 0 }
+                        _ => return self.cell(cmd).await,
+                    };
+                    Ok(DistRpcResp::Ok(n, 0))
+                }).await;
+            }
+            self.cell(cmd).await
+        }
+        async fn cell(&self, cmd: Control) -> DbResult<DistRpcResp> {
+            let t = match &cmd {
+                Control::Leave(_) | Control::Allocate(..) | Control::Advance(..) => Duration::from_secs(3),
+                _ => Duration::from_secs(30),
+            };
+            send_with_timeout(&self.client, self.token.as_deref(), &self.directory.default_cell.primary().url, &DistRpcReq::Control(cmd), t).await
+        }
+        pub async fn bind(&self, catalog: &str, mode: &TsoMode) -> DbResult<String> {
+            let clock = match mode { TsoMode::Embedded => "embedded", TsoMode::Remote { endpoints } => endpoints.first().ok_or_else(|| DbError::TsoUnavailable("missing remote TSO endpoint".into()))? };
+            let dom = serde_json::to_string(&(catalog, &self.directory.default_cell.cell_id, clock)).map_err(int_err)?;
+            match self.call(Control::Bind(dom)).await? { DistRpcResp::Bound(id) => Ok(id), _ => Err(cor_err("expected bootstrap identity")) }
+        }
+        pub async fn number(&self, cmd: Control) -> DbResult<u64> {
+            match self.call(cmd).await? { DistRpcResp::Ok(n, _) => Ok(n), _ => Err(cor_err("control response")) }
+        }
+        pub async fn enter(self: &Arc<Self>, snapshot: Option<u64>, exclusive: bool) -> DbResult<Access> {
+            let key = uuid::Uuid::new_v4().to_string();
+            let mut guard = EnterGuard { owner: self.clone(), key: Some(key.clone()) };
+            for n in 0..=24 {
+                match self.call(Control::Enter { key: key.clone(), snapshot, exclusive }).await {
+                    Err(DbError::WriteConflict(_)) if n < 24 => tokio::time::sleep(Duration::from_millis(2 << n.min(5))).await,
+                    Err(e @ DbError::WriteConflict(_)) => { when!(!exclusive => guard.key = None); return Err(e); }
+                    Err(e) => return Err(e),
+                    Ok(DistRpcResp::Registered(_, version, pending)) => {
+                        let k = guard.key.take().unwrap();
+                        return Ok(mk_access(pending, version, self.clone(), k));
+                    }
+                    Ok(_) => return Err(cor_err("expected access lease")),
+                }
+            }
+            when!(!exclusive => guard.key = None);
+            Err(DbError::LockWaitTimeout)
+        }
+    }
+}
+
+impl Access {
+    fns! {
+        pub(crate) fn renew_job(&self, job: &DdlJob) {
+            self.heartbeat.get_or_init(|| {
+                let (cmd, owner) = (Control::Ddl(self.key().into(), job.clone(), DdlAction::Renew), self.owner.clone());
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(OWNER_TTL_SECS / 4)).await;
+                        match owner.number(cmd.clone()).await {
+                            Err(DbError::WriteConflict(_)) => break,
+                            Err(e) => tracing::warn!("DDL lease renewal: {e}"),
+                            Ok(_) => {}
+                        }
+                    }
+                }).abort_handle()
+            });
+        }
+        pub fn key(&self) -> &str { self.key.as_deref().expect("live lease") }
+    }
+    afns! {
+        pub async fn release(mut self) {
+            if let Some(h) = self.heartbeat.take() { h.abort(); }
+            let Some(cmd) = self.key.as_deref().map(|k| Control::Leave(k.into())) else { return };
+            if self.owner.number(cmd).await.is_ok() { self.key = None; }
+        }
+    }
+}
+impl Drop for Access {
+    fns! {
+        fn drop(&mut self) {
+            if let Some(h) = self.heartbeat.take() { h.abort(); }
+            if let Some(key) = self.key.take() { spawn_leave(self.owner.clone(), key); }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GlobalCatalogStore for Bootstrap {
+    async fn schema_version(&self) -> DbResult<u64> {
+        self.number(Control::Version).await
+    }
+    async fn alloc_global_table_id(&self) -> DbResult<u32> {
+        Ok(self.number(Control::AllocateTable).await? as u32)
+    }
+    async fn get_table(&self, t: &str, d: &str, n: &str) -> DbResult<Option<GlobalTableMeta>> {
+        Ok(self.list_all_tables().await?.into_iter().find(|m| {
+            m.tenant_slug.eq_ignore_ascii_case(t)
+                && m.db_name.eq_ignore_ascii_case(d)
+                && m.schema.name.eq_ignore_ascii_case(n)
+        }))
+    }
+    async fn list_all_tables(&self) -> DbResult<Vec<GlobalTableMeta>> {
+        match self.call(Control::Tables).await? {
+            DistRpcResp::Tables(ts) => Ok(ts),
+            _ => Err(cor_err("catalog response")),
+        }
+    }
+    async fn upsert_table(&self, m: GlobalTableMeta) -> DbResult<GlobalTableMeta> {
+        if let DistRpcResp::Tables(mut ts) = self.call(Control::Publish(Box::new(m))).await?
+            && let Some(m) = ts.pop()
+        {
+            return Ok(m);
+        }
+        Err(cor_err("publish response"))
+    }
+    async fn delete_table(&self, t: &str, d: &str, n: &str) -> DbResult<bool> {
+        Ok(self
+            .number(Control::Drop(t.into(), d.into(), n.into()))
+            .await?
+            != 0)
+    }
+    async fn get_gc_safepoint(&self) -> DbResult<GlobalGcSafePoint> {
+        self.advance_gc_safepoint(0).await
+    }
+    async fn advance_gc_safepoint(&self, ts: u64) -> DbResult<GlobalGcSafePoint> {
+        Ok(mk_gc_sp(self.number(Control::Gc(ts)).await?))
+    }
+    async fn add_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
+        Ok(self
+            .number(Control::Reference(r.into(), c.into(), true))
+            .await? as usize)
+    }
+    async fn remove_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
+        Ok(self
+            .number(Control::Reference(r.into(), c.into(), false))
+            .await? as usize)
+    }
+}
+
+impl RouterClock {
+    fns! {
+        fn remote(&self, addr: String) -> Arc<TsoBatchClient> {
+            Arc::new(TsoBatchClient::from_remote(self.bootstrap.tso_client.clone(), addr, self.bootstrap.token.clone(), self.cfg.tso_batch_wait_us))
+        }
+        pub fn shutdown(&self) {
+            self.stopped.store(true, Ordering::Release);
+            if let Some(c) = self.current.write().take() { c.shutdown(); }
+        }
+        fn local_mode(&self) -> DbResult<Option<Arc<TsoServer>>> {
+            bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
+            self.current.read().as_ref().map(|c| c.local_server().cloned().ok_or_else(|| DbError::TsoUnavailable("router is not TSO leader".into()))).transpose()
+        }
+    }
+    afns! {
+        pub async fn allocate_batch_local(&self, n: u32) -> DbResult<(GlobalTs, u32)> { let n = n.clamp(1, 65_536); if let Some(s) = self.local_mode()? { s.allocate_batch(n).await } else { Ok((GlobalTs(self.bootstrap.number(Control::Allocate(n, self.cfg.tso_window_ms)).await?), n)) } }
+        pub async fn try_advance_local(&self, ts: u64) -> DbResult<()> { if let Some(s) = self.local_mode()? { s.try_advance_at_least(GlobalTs(ts)) } else { self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ()) } }
+        pub async fn start(bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, ec: Option<EtcdConfig>, url: String) -> DbResult<Self> {
+            let remote = match &cfg.tso_mode { TsoMode::Remote { endpoints } => endpoints.first().cloned(), _ => None };
+            let clock = mk_clock(bootstrap, cfg, ec.filter(|_| remote.is_none()).map(|e| (e, url)));
+            if let Some(addr) = remote { *clock.current.write() = Some(clock.remote(addr)); } else if clock.election.is_some() { clock.discover(None).await?; }
+            Ok(clock)
+        }
+        pub async fn allocate(&self) -> DbResult<GlobalTs> {
+            let ts = self.allocate_batch(1).await?.0;
+            self.bootstrap.observed_ts.fetch_max(ts.as_u64(), Ordering::Release);
+            Ok(ts)
+        }
+        pub async fn allocate_batch(&self, n: u32) -> DbResult<(GlobalTs, u32)> {
+            let n = n.clamp(1, 65_536);
+            for attempt in 0..2 {
+                let cli = self.current.read().clone();
+                bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
+                let Some(c) = cli else { return Ok((GlobalTs(self.bootstrap.number(Control::Allocate(n, self.cfg.tso_window_ms)).await?), n)); };
+                let res = if n == 1 { c.allocate().await.map(|t| (t, 1)) } else { c.allocate_batch(n).await };
+                ret_if!(res.is_ok() || self.election.is_none() || attempt > 0, res);
+                self.discover(Some(&c)).await?;
+            }
+            Err(DbError::TsoUnavailable("no TSO leader".into()))
+        }
+        pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> {
+            let Some(c) = self.current.read().clone() else { return self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ()); };
+            let res = c.try_advance_at_least(ts).await;
+            ret_if!(res.is_ok() || self.election.is_none() || matches!(res, Err(DbError::SemanticError(_))), res);
+            self.discover(Some(&c)).await?;
+            let cli = self.current.read().clone().ok_or_else(|| DbError::TsoUnavailable("router stopped".into()))?;
+            cli.try_advance_at_least(ts).await
+        }
+        async fn discover(&self, old: Option<&Arc<TsoBatchClient>>) -> DbResult<()> {
+            let _lock = self.elect.lock().await;
+            if let Some(c) = self.current.read().as_ref() && old.is_some_and(|o| !Arc::ptr_eq(o, c)) { return Ok(()); }
+            let Some((ec, url)) = &self.election else { return Err(DbError::TsoUnavailable("no TSO election".into())); };
+            let next = match EtcdTsoBackend::connect(ec, url, 6).await {
+                Ok(b) => Arc::new(TsoBatchClient::from_local(TsoServer::start(b, self.cfg.tso_window_ms).await?, self.cfg.tso_batch_wait_us)),
+                Err(e) => match EtcdTsoBackend::read_leader_url(ec).await? {
+                    Some(addr) if addr != *url => self.remote(addr),
+                    _ => return Err(e),
+                },
+            };
+            let mut cur = self.current.write();
+            if self.stopped.load(Ordering::Acquire) { next.shutdown(); return Err(DbError::TsoUnavailable("router stopped".into())); }
+            if let Some(prev) = cur.replace(next) { prev.shutdown(); }
+            Ok(())
+        }
+    }
+}

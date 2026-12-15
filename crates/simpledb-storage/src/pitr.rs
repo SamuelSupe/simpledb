@@ -1,623 +1,273 @@
 use crate::cache::TieredCache;
-use crate::compaction::write_sst;
-use crate::coord::{MetadataCommitBackend, build_metadata_backend};
+use crate::compaction::SstRoller;
+use crate::coord::{MetadataCommitBackend as Mcb, build_metadata_backend, read_wal};
 use crate::manifest::{
-    Manifest, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path, parse_manifest_id,
+    Manifest as Mf, manifest_path, parse_any_manifest_path, parse_epoch_manifest_path,
+    parse_manifest_id,
 };
-use crate::memtable::{EntryValue, MemTable};
-use crate::sstable::{
-    ConcatSstCursor, MergeSource, SstBuilder, is_level_disjoint, open_sst_readers,
-};
-use crate::store::ObjectStoreClient;
+use crate::memtable::{EntryValue as Ev, MemTable};
+use crate::prelude::*;
+use crate::sstable::{HeapMerger, MergeSource, is_level_disjoint, push_clipped_sst_sources};
+use crate::store::ObjectStoreClient as Osc;
 use crate::wal::{WalSegment, WriteOp, parse_any_wal_path, parse_wal_seq};
-use bytes::Bytes;
-use futures::stream::{self, StreamExt};
+use crate::{load_parallel, lock_table_id};
 use serde::Serialize;
-use simpledb_common::codec::{InternalKey, decode_mvcc_key, extract_tenant_id};
-use simpledb_common::config::{CoordinatorConfig, EtcdCoordMode, ObjectStoreConfig};
-use simpledb_common::{DbError, DbResult, Epoch, Lsn};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::sync::Arc;
-#[derive(Debug, Clone, Copy)]
-pub enum PitrTarget {
-    Lsn(Lsn),
-    TimestampMs(u64),
+use simpledb_common::codec::{decode_mvcc_key, extract_tenant_id, is_mvcc_lock_key};
+use simpledb_common::config::{
+    CoordinatorConfig as Ccfg, EtcdCoordMode, ObjectStoreConfig as Ocfg,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+def_enum! { #[derive(Debug, Clone, Copy)] pub enum PitrTarget { Lsn(Lsn), TimestampMs(u64) } }
+def_struct! {
+    #[derive(Debug, Clone, Serialize)]
+    pub struct PitrReport {
+        pub resolved_target_lsn: Lsn, pub keys_restored: u64, pub sst_bytes: u64, pub manifest_id: u64,
+    }
+    struct Loader<'a>(&'a Osc, Option<&'a dyn Mcb>, &'a [(u64, String)], &'a [(u64, String)], HashMap<usize, Mf>, HashMap<usize, WalSegment>);
 }
-#[derive(Debug, Clone, Serialize)]
-pub struct PitrReport {
-    pub resolved_target_lsn: Lsn,
-    pub keys_restored: u64,
-    pub sst_bytes: u64,
-    pub manifest_id: u64,
-}
-async fn load_wal_cached<'a>(
-    src: &ObjectStoreClient,
-    meta: Option<&dyn MetadataCommitBackend>,
-    paths: &[(u64, String)],
-    cache: &'a mut HashMap<usize, WalSegment>,
-    idx: usize,
-) -> DbResult<Option<&'a WalSegment>> {
-    if !cache.contains_key(&idx)
-        && let Some(raw) = crate::coord::read_wal(src, meta, paths[idx].0, &paths[idx].1).await?
-    {
-        let seg = WalSegment::decode(&raw)?;
-        if seg.wal_seq != paths[idx].0 {
-            return Err(DbError::Corruption("PITR WAL sequence mismatch".into()));
+impl<'a> Loader<'a> {
+    def_fns! {
+        async fn wal(&mut self, i: usize) -> R<&WalSegment> {
+            if !self.5.contains_key(&i) {
+                let (seq, path) = &self.3[i];
+                let raw = read_wal(self.0, self.1, *seq, path).await?.ok_or_else(|| sto(format!("PITR missing WAL: {path}")))?;
+                let seg = WalSegment::decode(&raw)?;
+                bail_if!(seg.wal_seq != *seq, cor("PITR WAL sequence mismatch"));
+                self.5.insert(i, seg);
+            }
+            Ok(&self.5[&i])
         }
-        cache.insert(idx, seg);
+        async fn mf(&mut self, i: usize) -> R<&Mf> {
+            if !self.4.contains_key(&i) {
+                let raw = self.0.get(&self.2[i].1).await?.ok_or_else(|| sto("missing manifest"))?;
+                self.4.insert(i, Mf::decode(&raw)?);
+            }
+            Ok(&self.4[&i])
+        }
     }
-    Ok(cache.get(&idx))
 }
-async fn load_manifest_cached<'a>(
-    src: &ObjectStoreClient,
-    paths: &[(u64, String)],
-    cache: &'a mut HashMap<usize, Manifest>,
-    idx: usize,
-) -> DbResult<&'a Manifest> {
-    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(idx) {
-        let raw = src
-            .get(&paths[idx].1)
-            .await?
-            .ok_or_else(|| DbError::Storage("missing manifest".into()))?;
-        e.insert(Manifest::decode(&raw)?);
+macro_rules! bsearch_async {
+    ($len:expr, |$mid:ident| $cond:expr) => {{
+        let (mut lo, mut hi) = (0usize, $len);
+        while lo < hi {
+            let $mid = lo + (hi - lo) / 2;
+            if $cond {
+                lo = $mid + 1;
+            } else {
+                hi = $mid;
+            }
+        }
+        lo
+    }};
+}
+def_fns! {
+    pub async fn restore_pitr(src: &Ocfg, dst: &Ocfg, target: PitrTarget) -> R<PitrReport> {
+        restore_pitr_with_coord(src, &Ccfg::ObjectStore, dst, target).await
     }
-    Ok(cache.get(&idx).unwrap())
-}
-pub(crate) async fn discover_offline_history(
-    src: &ObjectStoreClient,
-) -> DbResult<(Vec<(u64, String)>, Vec<(u64, String)>)> {
-    let raw_ms = src.list_prefix("manifest/").await?;
-    if raw_ms
-        .iter()
-        .any(|p| parse_epoch_manifest_path(p).is_some())
-    {
-        return discover_offline_epoch_history(src, &raw_ms).await;
+    pub async fn restore_pitr_with_coord(src_cfg: &Ocfg, coord: &Ccfg, dst_cfg: &Ocfg, target: PitrTarget) -> R<PitrReport> {
+        let (src, dst) = (Osc::offline_source(src_cfg)?, Osc::new(dst_cfg)?);
+        let meta = match coord { Ccfg::Etcd(ec) if ec.mode == EtcdCoordMode::Full => Some(build_metadata_backend(coord, src.clone()).await?), _ => None };
+        restore_pitr_with_backends(src, meta, dst, target).await
     }
-    let mut ms: Vec<_> = raw_ms
-        .into_iter()
-        .filter_map(|p| parse_manifest_id(&p).map(|id| (id, p)))
-        .collect();
-    let mut ws: Vec<_> = src
-        .list_prefix("wal/")
-        .await?
-        .into_iter()
-        .filter_map(|p| parse_wal_seq(&p).map(|s| (s, p)))
-        .collect();
-    ms.sort_by_key(|(id, _)| *id);
-    ws.sort_by_key(|(s, _)| *s);
-    Ok((ms, ws))
-}
-pub(crate) async fn discover_offline_epoch_history(
-    src: &ObjectStoreClient,
-    all_manifests: &[String],
-) -> DbResult<(Vec<(u64, String)>, Vec<(u64, String)>)> {
-    let mut wal_candidates = BTreeMap::<u64, Vec<(Option<Epoch>, String)>>::new();
-    let mut wal_epochs = HashSet::new();
+    pub(crate) async fn discover_offline_history(src: &Osc) -> R<(Vec<(u64, String)>, Vec<(u64, String)>)> {
+        let raw_ms = src.list_prefix("manifest/").await?;
+        when!(raw_ms.iter().any(|p| parse_epoch_manifest_path(p).is_some()) => return discover_offline_epoch_history(src, &raw_ms).await);
+        let mut ms: Vec<_> = raw_ms.into_iter().filter_map(|p| parse_manifest_id(&p).map(|i| (i, p))).collect();
+        let mut ws: Vec<_> = src.list_prefix("wal/").await?.into_iter().filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).collect();
+        (ms.sort_by_key(|x| x.0), ws.sort_by_key(|x| x.0));
+        Ok((ms, ws))
+    }
+    pub(crate) async fn discover_offline_epoch_history(src: &Osc, all_ms: &[String]) -> R<(Vec<(u64, String)>, Vec<(u64, String)>)> {
+    let (mut wals, mut weps) = (BTreeMap::<u64, Vec<(Option<Epoch>, String)>>::new(), HashSet::new());
     for p in src.list_prefix("wal/").await? {
-        if let Some((epoch, _)) = crate::wal_archive::pack_end(&p) {
-            // BUG-22: warn and skip corrupt/unreadable orphan `.wpack` files rather than bricking offline discovery.
-            match src.get(&p).await? {
-                Some(raw) => match crate::wal_archive::pack_entries(&p, &raw) {
-                    Ok(entries) => {
-                        wal_epochs.insert(epoch);
-                        for (seq, path) in entries {
-                            wal_candidates
-                                .entry(seq)
-                                .or_default()
-                                .push((Some(epoch), path));
-                        }
+        if let Some((ep, _)) = crate::wal_archive::pack_end(&p) {
+            if let Some(raw) = src.get(&p).await? {
+                match crate::wal_archive::pack_entries(&p, &raw) {
+                    Ok(es) => {
+                        weps.insert(ep);
+                        for (s, q) in es { wals.entry(s).or_default().push((Some(ep), q)); }
                     }
-                    Err(e) => {
-                        tracing::warn!(path = %p, error = %e, "skipping corrupt WAL archive during offline discovery")
-                    }
-                },
-                None => {
-                    tracing::warn!(path = %p, "skipping vanished WAL archive during offline discovery")
+                    Err(e) => tracing::warn!(path = %p, error = %e, "skipping corrupt WAL archive"),
                 }
             }
         } else if let Some((ep, seq)) = parse_any_wal_path(&p) {
-            if let Some(e) = ep {
-                wal_epochs.insert(e);
-            }
-            wal_candidates.entry(seq).or_default().push((ep, p));
+            when!(let Some(e) = ep => weps.insert(e));
+            wals.entry(seq).or_default().push((ep, p));
         }
     }
-    type EpochManifests = (HashSet<u64>, u64, Vec<(u64, String)>);
-    let mut by_epoch = BTreeMap::<Epoch, EpochManifests>::new();
-    for p in all_manifests {
+    let mut by_ep = BTreeMap::<Epoch, (HashSet<u64>, u64, Vec<(u64, String)>)>::new();
+    for p in all_ms {
         if let Some((ep, id)) = parse_any_manifest_path(p) {
-            let entry = by_epoch
-                .entry(ep.unwrap_or(0))
-                .or_insert_with(|| (HashSet::new(), 0, Vec::new()));
-            entry.0.insert(id);
-            entry.1 = entry.1.max(id);
-            entry.2.push((id, p.clone()));
+            let e = by_ep.entry(ep.unwrap_or(0)).or_default();
+            (e.0.insert(id), e.2.push((id, p.clone())));
+            e.1 = e.1.max(id);
         }
     }
-    if by_epoch.is_empty() {
-        return Err(DbError::Storage(
-            "source storage has no manifest to restore".into(),
-        ));
-    }
-    // BUG-22: pick highest proven-active epoch (evidence: WAL file OR epoch_wal_history entry OR >=2 manifest IDs in epoch),
-    // ignoring uncommitted single-manifest zombie uploads without reverting when a live epoch's WALs were GC'd.
-    let (mut chosen, mut fallback) = (None::<(String, Manifest)>, None::<(String, Manifest)>);
-    for (&ep, (mids, max_id, items)) in by_epoch.iter().rev() {
-        let cands: Vec<String> = items
-            .iter()
-            .filter(|(id, _)| *id == *max_id)
-            .map(|(_, p)| p.clone())
-            .collect();
-        let decoded: Vec<(String, Manifest)> = stream::iter(cands)
-            .map(|p| {
-                let s = src.clone();
-                async move {
-                    s.get(&p)
-                        .await?
-                        .map(|r| Manifest::decode(&r).map(|m| (p, m)))
-                        .transpose()
-                }
-            })
-            .buffered(16)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<DbResult<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        let best_ep = decoded.into_iter().max_by(|(pa, ma), (pb, mb)| {
-            (ma.writer_epoch, ma.manifest_id, pa.as_str()).cmp(&(
-                mb.writer_epoch,
-                mb.manifest_id,
-                pb.as_str(),
-            ))
+    bail_if!(by_ep.is_empty(), sto("source storage has no manifest to restore"));
+    let (mut chosen, mut fb) = (None, None);
+    for (&ep, (mids, max_id, items)) in by_ep.iter().rev() {
+        let cands: Vec<_> = items.iter().filter(|(i, _)| *i == *max_id).map(|(_, p)| p.clone()).collect();
+        let dec = load_parallel(cands, 16, |p| {
+            let s = src.clone();
+            async move { s.get(&p).await?.map(|r| Mf::decode(&r).map(|m| (p, m))).transpose() }
+        }).await?;
+        let best = dec.into_iter().max_by(|(pa, ma), (pb, mb)| {
+            (ma.writer_epoch, ma.manifest_id, pa.as_str()).cmp(&(mb.writer_epoch, mb.manifest_id, pb.as_str()))
         });
-        if let Some((path, m)) = best_ep {
-            let proven = wal_epochs.contains(&m.writer_epoch)
+        if let Some((p, m)) = best {
+            let ok = weps.contains(&m.writer_epoch)
                 || (ep > 0 && mids.len() >= 2)
-                || m.epoch_wal_history
-                    .iter()
-                    .any(|r| r.writer_epoch == m.writer_epoch);
-            if proven {
-                chosen = Some((path, m));
-                break;
-            }
-            if fallback.is_none() {
-                fallback = Some((path, m));
-            }
+                || m.epoch_wal_history.iter().any(|r| r.writer_epoch == m.writer_epoch);
+            when!(ok => chosen = Some((p, m)); break);
+            fb.get_or_insert((p, m));
         }
     }
-    let (tip_path, tip_m) = chosen
-        .or(fallback)
-        .ok_or_else(|| DbError::Storage("source storage has no manifest to restore".into()))?;
-    let (mut chain, mut visited, tip_epoch, wal_history, mut cur_opt) = (
-        vec![(tip_m.manifest_id, tip_path.clone())],
-        HashSet::from([tip_path]),
-        tip_m.writer_epoch,
-        tip_m.epoch_wal_history.clone(),
-        tip_m.prev_manifest_path,
-    );
-    while let Some(path) = cur_opt {
-        if !visited.insert(path.clone()) {
-            break;
-        }
-        let Some(raw) = src.get(&path).await? else {
-            break;
+    let (tp, tm) = chosen.or(fb).ok_or_else(|| sto("source storage has no manifest to restore"))?;
+    let (mut chain, mut vis) = (vec![(tm.manifest_id, tp.clone())], HashSet::from([tp]));
+    let (tip_ep, hist, mut cur) = (tm.writer_epoch, tm.epoch_wal_history, tm.prev_manifest_path);
+    while let Some(p) = cur {
+        brk_if!(!vis.insert(p.clone()));
+        let raw = some_or!(src.get(&p).await? => break);
+        let m = Mf::decode(&raw)?;
+        chain.push((m.manifest_id, p));
+        cur = m.prev_manifest_path;
+    }
+    chain.sort_by_key(|x| x.0);
+    let max_r = hist.iter().map(|r| r.last_wal_seq).max().unwrap_or(0);
+    let mut canon = Vec::with_capacity(wals.len());
+    for (seq, opts) in wals {
+        let exp = hist.iter().filter(|r| seq >= r.first_wal_seq && seq <= r.last_wal_seq)
+            .map(|r| r.writer_epoch).max().or_else(|| (seq > max_r).then_some(tip_ep));
+        let sel = if let Some(e) = exp {
+            opts.iter().rev().find(|(x, _)| *x == Some(e)).or_else(|| opts.iter().find(|(x, _)| x.is_none()))
+        } else {
+            opts.iter().find(|(x, _)| x.is_none()).or_else(|| (opts.len() == 1).then(|| &opts[0]))
         };
-        let m = Manifest::decode(&raw)?;
-        chain.push((m.manifest_id, path));
-        cur_opt = m.prev_manifest_path;
+        when!(let Some((_, p)) = sel => canon.push((seq, p.clone())));
     }
-    chain.sort_by_key(|(id, _)| *id);
-    let (max_rec, mut canonical_wals) = (
-        wal_history
-            .iter()
-            .map(|r| r.last_wal_seq)
-            .max()
-            .unwrap_or(0),
-        Vec::with_capacity(wal_candidates.len()),
-    );
-    for (seq, opts) in wal_candidates {
-        let exp_ep = wal_history
-            .iter()
-            .filter(|r| seq >= r.first_wal_seq && seq <= r.last_wal_seq)
-            .map(|r| r.writer_epoch)
-            .max()
-            .or_else(|| (seq > max_rec).then_some(tip_epoch));
-        let chosen = match exp_ep {
-            Some(ep) => opts
-                .iter()
-                .rev()
-                .find(|(e, _)| *e == Some(ep))
-                .or_else(|| opts.iter().find(|(e, _)| e.is_none()))
-                .map(|(_, p)| p.clone()),
-            None => opts
-                .iter()
-                .find(|(e, _)| e.is_none())
-                .or_else(|| (opts.len() == 1).then(|| &opts[0]))
-                .map(|(_, p)| p.clone()),
-        };
-        if let Some(p) = chosen {
-            canonical_wals.push((seq, p));
-        }
+    Ok((chain, canon))
     }
-    Ok((chain, canonical_wals))
-}
-pub async fn restore_pitr(
-    source_cfg: &ObjectStoreConfig,
-    target_cfg: &ObjectStoreConfig,
-    target: PitrTarget,
-) -> DbResult<PitrReport> {
-    restore_pitr_with_coord(
-        source_cfg,
-        &CoordinatorConfig::ObjectStore,
-        target_cfg,
-        target,
-    )
-    .await
-}
-pub async fn restore_pitr_with_coord(
-    source_cfg: &ObjectStoreConfig,
-    source_coord: &CoordinatorConfig,
-    target_cfg: &ObjectStoreConfig,
-    target: PitrTarget,
-) -> DbResult<PitrReport> {
-    let (src, dst) = (
-        ObjectStoreClient::offline_source(source_cfg)?,
-        ObjectStoreClient::new(target_cfg)?,
-    );
-    let meta = match source_coord {
-        CoordinatorConfig::Etcd(ec) if ec.mode == EtcdCoordMode::Full => {
-            Some(build_metadata_backend(source_coord, src.clone()).await?)
-        }
-        _ => None,
-    };
-    restore_pitr_with_backends(src, meta, dst, target).await
-}
-pub async fn restore_pitr_with_backends(
-    src: ObjectStoreClient,
-    meta: Option<Arc<dyn MetadataCommitBackend>>,
-    dst: ObjectStoreClient,
-    target: PitrTarget,
-) -> DbResult<PitrReport> {
-    if !dst.list_prefix("manifest/").await?.is_empty() || !dst.list_prefix("wal/").await?.is_empty()
-    {
-        return Err(DbError::Storage("PITR target storage must be empty".into()));
-    }
-    let cache = TieredCache::new(16 * 1024 * 1024, None);
-    let (manifest_paths, wal_paths) = if let Some(ref mb) = meta
-        && mb.uses_epoch_paths()
-    {
+    pub async fn restore_pitr_with_backends(src: Osc, meta: Option<Arc<dyn Mcb>>, dst: Osc, target: PitrTarget) -> R<PitrReport> {
+    let dirty = !dst.list_prefix("manifest/").await?.is_empty() || !dst.list_prefix("wal/").await?.is_empty();
+    bail_if!(dirty, sto("PITR target storage must be empty"));
+    let cache = TieredCache::new(16 << 20, None);
+    let (ms, ws) = if let Some(ref mb) = meta && mb.uses_epoch_paths() {
         mb.pitr_barrier().await?;
-        let mut ms: Vec<_> = mb
-            .list_manifest_refs()
-            .await?
-            .into_iter()
-            .map(|r| (r.manifest_id, r.object_path))
-            .collect();
-        let mut ws: Vec<_> = mb
-            .list_wal_refs_after(0)
-            .await?
-            .into_iter()
-            .map(|r| (r.wal_seq, r.object_path))
-            .collect();
-        ms.sort_by_key(|(id, _)| *id);
-        ws.sort_by_key(|(s, _)| *s);
+        let mut ms: Vec<_> = mb.list_manifest_refs().await?.into_iter().map(|r| (r.manifest_id, r.object_path)).collect();
+        let mut ws: Vec<_> = mb.list_wal_refs_after(0).await?.into_iter().map(|r| (r.wal_seq, r.object_path)).collect();
+        (ms.sort_by_key(|x| x.0), ws.sort_by_key(|x| x.0));
         (ms, ws)
     } else {
         discover_offline_history(&src).await?
     };
-    if manifest_paths.is_empty() {
-        return Err(DbError::Storage(
-            "source storage has no manifest to restore".into(),
-        ));
-    }
-    let mut m_cache: HashMap<usize, Manifest> = HashMap::new();
-    let latest_m = load_manifest_cached(
-        &src,
-        &manifest_paths,
-        &mut m_cache,
-        manifest_paths.len() - 1,
-    )
-    .await?
-    .clone();
-    let mut wal_cache: HashMap<usize, WalSegment> = HashMap::new();
-    let target_lsn = match target {
+    bail_if!(ms.is_empty(), sto("source storage has no manifest to restore"));
+    let mut ld = Loader(&src, meta.as_deref(), &ms, &ws, HashMap::new(), HashMap::new());
+    let latest = ld.mf(ms.len() - 1).await?.clone();
+    let t_lsn = match target {
         PitrTarget::Lsn(l) => l,
-        PitrTarget::TimestampMs(ts_ms) => {
-            let (mut lo, mut hi) = (0usize, wal_paths.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, mid)
-                    .await?
-                    .ok_or_else(|| {
-                        DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[mid].1))
-                    })?;
-                if seg.commit_unix_ms <= ts_ms {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let mut best: Option<Lsn> = None;
+        PitrTarget::TimestampMs(tms) => {
+            let lo = bsearch_async!(ws.len(), |i| ld.wal(i).await?.commit_unix_ms <= tms);
+            let mut best = None::<Lsn>;
             if lo > 0 {
-                let last_le = wal_paths[lo - 1].0;
-                if lo < wal_paths.len() && wal_paths[lo].0 > last_le + 1 {
-                    return Err(DbError::Storage(format!(
-                        "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} (next retained is {})",
-                        last_le + 1,
-                        wal_paths[lo].0
-                    )));
+                let le = ws[lo - 1].0;
+                if lo < ws.len() {
+                    let next_le = le.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?;
+                    bail_if!(ws[lo].0 > next_le, sto(format!("PITR WAL discontinuity at {tms}")));
                 }
-                if lo == wal_paths.len()
-                    && latest_m.last_flushed_wal_seq > last_le
-                    && (latest_m.last_flushed_unix_ms == 0 || latest_m.last_flushed_unix_ms > ts_ms)
-                {
-                    return Err(DbError::Storage(format!(
-                        "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} before latest manifest flush {}",
-                        last_le + 1,
-                        latest_m.last_flushed_wal_seq
-                    )));
-                }
+                let gap = lo == ws.len() && latest.last_flushed_wal_seq > le
+                    && (latest.last_flushed_unix_ms == 0 || latest.last_flushed_unix_ms > tms);
+                bail_if!(gap, sto(format!("PITR WAL discontinuity at {tms} before flush")));
             }
             for i in (0..lo).rev() {
-                let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, i)
-                    .await?
-                    .ok_or_else(|| {
-                        DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1))
-                    })?;
-                if !seg.is_fence_marker && seg.commit_unix_ms > 0 && seg.commit_unix_ms <= ts_ms {
-                    best = Some(seg.max_ts);
-                    break;
-                }
+                let s = ld.wal(i).await?;
+                when!(!s.is_fence_marker && s.commit_unix_ms > 0 && s.commit_unix_ms <= tms =>
+                    best = Some(s.max_ts); break);
             }
-            if latest_m.last_flushed_unix_ms > 0 {
-                if latest_m.last_flushed_unix_ms <= ts_ms {
-                    let post =
-                        wal_paths.partition_point(|(s, _)| *s <= latest_m.last_flushed_wal_seq);
-                    if post < wal_paths.len()
-                        && wal_paths[post].0 > latest_m.last_flushed_wal_seq + 1
-                    {
-                        return Err(DbError::Storage(format!(
-                            "PITR WAL discontinuity at timestamp {ts_ms}: missing wal_seq {} after latest manifest flush {}",
-                            latest_m.last_flushed_wal_seq + 1,
-                            latest_m.last_flushed_wal_seq
-                        )));
-                    }
-                    best = Some(best.map_or(latest_m.last_flushed_ts, |b| {
-                        b.max(latest_m.last_flushed_ts)
-                    }));
+            if latest.last_flushed_unix_ms > 0 {
+                if latest.last_flushed_unix_ms <= tms {
+                    let post = ws.partition_point(|(s, _)| *s <= latest.last_flushed_wal_seq);
+                    bail_if!(post < ws.len() && ws[post].0 > latest.last_flushed_wal_seq.saturating_add(1), sto(format!("PITR WAL discontinuity at {tms}")));
+                    let ft = latest.last_flushed_ts;
+                    best = Some(best.map_or(ft, |b| b.max(ft)));
                 } else {
-                    let (mut mlo, mut mhi) = (0usize, manifest_paths.len());
-                    while mlo < mhi {
-                        let mid = mlo + (mhi - mlo) / 2;
-                        let m =
-                            load_manifest_cached(&src, &manifest_paths, &mut m_cache, mid).await?;
-                        if m.last_flushed_unix_ms <= ts_ms {
-                            mlo = mid + 1;
-                        } else {
-                            mhi = mid;
-                        }
-                    }
+                    let mlo = bsearch_async!(ms.len(), |i| ld.mf(i).await?.last_flushed_unix_ms <= tms);
                     for i in (0..mlo).rev() {
-                        let m =
-                            load_manifest_cached(&src, &manifest_paths, &mut m_cache, i).await?;
-                        if m.last_flushed_unix_ms > 0 && m.last_flushed_unix_ms <= ts_ms {
-                            if wal_paths
-                                .binary_search_by_key(&(m.last_flushed_wal_seq + 1), |(s, _)| *s)
-                                .is_ok()
-                            {
-                                best = Some(
-                                    best.map_or(m.last_flushed_ts, |b| b.max(m.last_flushed_ts)),
-                                );
-                            }
+                        let m = ld.mf(i).await?;
+                        if m.last_flushed_unix_ms > 0 && m.last_flushed_unix_ms <= tms {
+                            let ok = m.last_flushed_wal_seq.checked_add(1).is_some_and(|n| ws.binary_search_by_key(&n, |x| x.0).is_ok());
+                            when!(ok => best = Some(best.map_or(m.last_flushed_ts, |b| b.max(m.last_flushed_ts))));
                             break;
                         }
                     }
                 }
             }
-            best.ok_or_else(|| DbError::Storage(format!("PITR timestamp {ts_ms} precedes all retained WAL history (cannot safely resolve exact point-in-time LSN)")))?
+            best.ok_or_else(|| sto(format!("PITR timestamp {tms} precedes retained history")))?
         }
     };
-    let chosen_m = if latest_m.min_retained_gc_ts <= target_lsn {
-        latest_m
+    let mut chosen = if latest.min_retained_gc_ts <= t_lsn {
+        latest
     } else {
-        let (mut lo, mut hi) = (0usize, manifest_paths.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let ok = load_manifest_cached(&src, &manifest_paths, &mut m_cache, mid)
-                .await?
-                .min_retained_gc_ts
-                <= target_lsn;
-            if ok {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 {
-            return Err(DbError::Storage(format!(
-                "PITR target_lsn {target_lsn} precedes compacted manifest GC watermark {} (historical MVCC versions were pruned)",
-                latest_m.min_retained_gc_ts
-            )));
-        }
-        load_manifest_cached(&src, &manifest_paths, &mut m_cache, lo - 1)
-            .await?
-            .clone()
+        let lo = bsearch_async!(ms.len(), |i| ld.mf(i).await?.min_retained_gc_ts <= t_lsn);
+        bail_if!(lo == 0, sto(format!("PITR target {t_lsn} < GC watermark {}", latest.min_retained_gc_ts)));
+        ld.mf(lo - 1).await?.clone()
     };
-    let (mut replay_wals, start_seq) = (Vec::new(), chosen_m.last_flushed_wal_seq + 1);
-    if target_lsn > chosen_m.last_flushed_ts {
-        let (mut exp_seq, mut cov_ts) = (start_seq, chosen_m.last_flushed_ts);
-        for i in wal_paths.partition_point(|(s, _)| *s < start_seq)..wal_paths.len() {
-            let seg = load_wal_cached(&src, meta.as_deref(), &wal_paths, &mut wal_cache, i)
-                .await?
-                .cloned()
-                .ok_or_else(|| {
-                    DbError::Storage(format!("PITR missing WAL object: {}", wal_paths[i].1))
-                })?;
-            if seg.wal_seq > exp_seq && cov_ts < target_lsn {
-                return Err(DbError::Storage(format!(
-                    "PITR WAL discontinuity: missing wal_seq {exp_seq} (found {}) before target_lsn {target_lsn}",
-                    seg.wal_seq
-                )));
-            }
-            if seg.required_manifest_id > chosen_m.manifest_id && seg.min_ts <= target_lsn {
-                return Err(DbError::Storage(format!(
-                    "PITR WAL seq {} requires manifest_id {} > chosen manifest_id {} (streaming commit SSTs unavailable at chosen manifest)",
-                    seg.wal_seq, seg.required_manifest_id, chosen_m.manifest_id
-                )));
-            }
-            exp_seq = seg.wal_seq + 1;
-            cov_ts = cov_ts.max(seg.max_ts);
-            let past = seg.min_ts > target_lsn && !seg.is_fence_marker;
-            if !past {
-                replay_wals.push(seg);
-            }
-            if cov_ts >= target_lsn && past {
-                break;
-            }
+    let (mut replay_wals, start_seq) = (Vec::new(), chosen.last_flushed_wal_seq.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?);
+    if t_lsn > chosen.last_flushed_ts {
+        let (mut exp, mut cov) = (start_seq, chosen.last_flushed_ts);
+        for i in ws.partition_point(|(s, _)| *s < start_seq)..ws.len() {
+            let s = ld.wal(i).await?.clone();
+            bail_if!(s.wal_seq > exp && cov < t_lsn, sto(format!("PITR missing wal_seq {exp}")));
+            let need_m = s.required_manifest_id > chosen.manifest_id && s.min_ts <= t_lsn;
+            bail_if!(need_m, sto(format!("PITR WAL {} needs newer manifest", s.wal_seq)));
+            (exp, cov) = (s.wal_seq.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?, cov.max(s.max_ts));
+            let past = s.min_ts > t_lsn && !s.is_fence_marker;
+            when!(!past => replay_wals.push(s));
+            brk_if!(cov >= t_lsn && past);
         }
-        if cov_ts < target_lsn {
-            return Err(DbError::Storage(format!(
-                "PITR target_lsn {target_lsn} exceeds available WAL coverage {cov_ts}"
-            )));
-        }
+        bail_if!(cov < t_lsn, sto(format!("PITR target {t_lsn} exceeds WAL coverage {cov}")));
     }
-    let mut chosen_m = chosen_m;
-    let replay_mem = Arc::new(MemTable::new());
+    let rmem = Arc::new(MemTable::new());
     for seg in &replay_wals {
-        chosen_m.merge_drops(
-            seg.dropped_tenants
-                .iter()
-                .copied()
-                .filter(|&(_, dlsn)| dlsn <= target_lsn),
-        );
-        for rec in &seg.records {
-            if rec.commit_ts <= target_lsn {
-                for op in &rec.ops {
-                    let (uk, val) = match op {
-                        WriteOp::Put { key, value } => {
-                            (key.as_ref(), EntryValue::Put(value.clone()))
-                        }
-                        WriteOp::Delete { key } => (key.as_ref(), EntryValue::Delete),
-                    };
-                    replay_mem.insert(uk, rec.commit_ts, val, seg.wal_seq);
-                }
+        chosen.merge_drops(seg.dropped_tenants.iter().copied().filter(|&(_, d)| d <= t_lsn));
+        for rec in seg.records.iter().filter(|r| r.commit_ts <= t_lsn) {
+            for op in &rec.ops {
+                let (uk, v) = pick!(let WriteOp::Put { key, value } = op =>
+                    (key.as_ref(), Ev::Put(value.clone())) ; (op.key().as_ref(), Ev::Delete));
+                rmem.insert(uk, rec.commit_ts, v, seg.wal_seq);
             }
         }
     }
-    let dropped = &chosen_m.dropped_tenants;
-    let mut sources: Vec<MergeSource> = Vec::new();
-    if !replay_mem.is_empty() {
-        sources.push(MergeSource::Mem(replay_mem.cursor_all()));
+    let mut srcs = Vec::new();
+    when!(!rmem.is_empty() => srcs.push((MergeSource::Mem(rmem.cursor_all()), None)));
+    let l0: Vec<_> = chosen.l0_ssts.iter().rev().filter(|s| s.min_ts <= t_lsn).cloned().collect();
+    push_clipped_sst_sources(&mut srcs, &src, &cache, 256 << 10, &l0, &chosen.sst_clips, false).await?;
+    for lvl in &chosen.levels {
+        let el: Vec<_> = lvl.iter().filter(|s| s.min_ts <= t_lsn).cloned().collect();
+        push_clipped_sst_sources(&mut srcs, &src, &cache, 256 << 10, &el, &chosen.sst_clips, is_level_disjoint(&el)).await?;
     }
-    let mut eager: Vec<_> = chosen_m
-        .l0_ssts
-        .iter()
-        .rev()
-        .filter(|s| s.min_ts <= target_lsn)
-        .cloned()
-        .collect();
-    for lvl in &chosen_m.levels {
-        let elig: Vec<_> = lvl
-            .iter()
-            .filter(|s| s.min_ts <= target_lsn)
-            .cloned()
-            .collect();
-        if elig.len() > 1 && is_level_disjoint(&elig) {
-            sources.push(MergeSource::Concat(Box::new(ConcatSstCursor::new_all(
-                src.clone(),
-                cache.clone(),
-                256 * 1024,
-                elig,
-            ))));
-        } else {
-            eager.extend(elig);
-        }
-    }
-    for r in open_sst_readers(&src, &cache, 256 * 1024, eager).await? {
-        sources.push(MergeSource::Sst(Box::new(r.into_cursor_all())));
-    }
-    let (mut heap, mut pvals) = (
-        BinaryHeap::with_capacity(sources.len()),
-        vec![None; sources.len()],
-    );
-    for (idx, s) in sources.iter_mut().enumerate() {
-        if let Some((ik, v)) = s.next_internal(None).await? {
-            pvals[idx] = Some(v);
-            heap.push(Reverse((InternalKey::from_raw(ik), idx)));
-        }
-    }
-    let (mut ssts, mut builder, mut approx, mut cur_uk, mut emitted, mut restored) = (
-        Vec::new(),
-        SstBuilder::new(64 * 1024, 10),
-        0usize,
-        None::<Bytes>,
-        None::<Bytes>,
-        0u64,
-    );
-    while let Some(Reverse((InternalKey(ikey), idx))) = heap.pop() {
-        let val = pvals[idx].take().expect("pending pitr val");
-        let (uk, ts) = decode_mvcc_key(&ikey)?;
-        if emitted.as_deref() == Some(uk) || ts > target_lsn {
-            if let Some((nk, nv)) = sources[idx]
-                .next_internal((emitted.as_deref() == Some(uk)).then_some(uk))
-                .await?
-            {
-                pvals[idx] = Some(nv);
-                heap.push(Reverse((InternalKey::from_raw(nk), idx)));
-            }
-            continue;
-        }
-        let res_uk = ikey.slice(..uk.len());
-        if let Some((nk, nv)) = sources[idx].next_internal(Some(&res_uk)).await? {
-            pvals[idx] = Some(nv);
-            heap.push(Reverse((InternalKey::from_raw(nk), idx)));
-        }
-        emitted = Some(res_uk.clone());
-        if extract_tenant_id(&res_uk)
-            .is_some_and(|t| dropped.get(&t).is_some_and(|&d| d <= target_lsn))
-            || !matches!(val, EntryValue::Put(_))
-        {
-            continue;
-        }
-        if approx >= 32 * 1024 * 1024
-            && cur_uk.as_deref() != Some(res_uk.as_ref())
-            && !builder.is_empty()
-        {
-            ssts.push(
-                write_sst(
-                    &dst,
-                    1,
-                    "compacted",
-                    std::mem::replace(&mut builder, SstBuilder::new(64 * 1024, 10)),
-                    None,
-                )
-                .await?,
-            );
-            approx = 0;
-        }
-        cur_uk = Some(res_uk);
-        approx += ikey.len() + val.approx_len() + 16;
-        builder.add(ikey, val)?;
+    let (mut mg, mut roller) = (HeapMerger::new(srcs).await?, SstRoller::new(&dst, None, 1, "compacted", (64 << 10, 10)));
+    let (mut emit, mut restored, mut lts) = (None::<B>, 0u64, BTreeSet::new());
+    while let Some((ik, val, idx)) = mg.pop() {
+        let (uk, ts) = decode_mvcc_key(&ik)?;
+        // STOR-P0-6: Enforce `sst_clips` during PITR!
+        when!(!mg.clip_allows(idx, uk) => mg.advance(idx, None).await?; continue);
+        let dup = emit.as_deref() == Some(uk);
+        when!(dup || ts > t_lsn => mg.advance(idx, dup.then_some(uk)).await?; continue);
+        let ukb = ik.slice(..uk.len());
+        mg.advance(idx, Some(&ukb)).await?;
+        emit = Some(ukb.clone());
+        let drop = extract_tenant_id(&ukb).is_some_and(|t| chosen.dropped_tenants.get(&t).is_some_and(|&d| d <= t_lsn));
+        cont_if!(drop || !matches!(val, Ev::Put(_)));
+        when!(is_mvcc_lock_key(&ukb) && ukb.len() >= 14 => lts.insert(lock_table_id(&ukb)));
+        roller.add(ukb, ik, val).await?;
         restored += 1;
     }
-    if !builder.is_empty() {
-        ssts.push(write_sst(&dst, 1, "compacted", builder, None).await?);
-    }
+    let (ssts, _) = roller.finish().await?;
     let sst_bytes = ssts.iter().map(|s| s.file_size).sum();
-    let mut dm = Manifest::initial();
-    dm.last_flushed_ts = target_lsn;
-    dm.min_retained_gc_ts = target_lsn;
-    dm.levels[0] = ssts;
-    dst.put(&manifest_path(dm.manifest_id), dm.encode()?)
-        .await?;
-    Ok(PitrReport {
-        resolved_target_lsn: target_lsn,
-        keys_restored: restored,
-        sst_bytes,
-        manifest_id: dm.manifest_id,
-    })
+    let mut dm = Mf::initial();
+    (dm.last_flushed_ts, dm.min_retained_gc_ts, dm.levels[0], dm.mvcc_lock_tables) = (t_lsn, t_lsn, ssts, lts);
+    dst.put(&manifest_path(dm.manifest_id), dm.encode()?).await?;
+    Ok(PitrReport { resolved_target_lsn: t_lsn, keys_restored: restored, sst_bytes, manifest_id: dm.manifest_id })
+    }
 }

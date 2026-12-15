@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["etcd"]
-etcd = ["dep:etcd-client", "dep:tokio-rustls", "dep:rustls-pki-types"]
+etcd = ["simpledb-common/etcd", "dep:etcd-client", "dep:tokio-rustls", "dep:rustls-pki-types"]
 
 [dependencies]
 async-trait.workspace = true
@@ -14,8 +14,10 @@ bincode.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 crossbeam-skiplist.workspace = true
+dashmap.workspace = true
 etcd-client = { workspace = true, optional = true }
 futures.workspace = true
+hex.workspace = true
 lz4_flex.workspace = true
 moka.workspace = true
 opendal.workspace = true

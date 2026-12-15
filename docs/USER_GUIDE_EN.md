@@ -554,6 +554,8 @@ An ordinary autocommit `SELECT` on the Primary can complete at the newest readab
 
 The Primary checks the WAL queue before assigning a commit LSN. The defaults permit 1,024 pending transactions, approximately 64 MiB globally and 32 MiB per tenant. New writes receive a retryable `503` when the oldest pending write exceeds one second. Set `storage.wal_max_pending_transactions`, `wal_max_pending_bytes`, `wal_max_pending_tenant_bytes`, and `wal_max_pending_age_ms` to change these limits. An age limit of `0` skips the age check. A large transaction may consume the entire applicable byte budget and remains atomic. An asynchronous acknowledgment retains its budget until persistence finishes. Adaptive batching measures the collection interval from the previous synchronous dispatch, so the first write after an idle period can leave immediately. Waiting for an outstanding WAL is bounded by `group_commit_interval_ms`, up to 5 ms. Set `storage.adaptive_group_commit=false` to restore the fixed synchronous batching wait.
 
+Before prewrite, commit, rollback, lock resolution or generation loading, a distributed Cell waits for WAL progress if the oldest entry has used half of its age budget. The wait is capped at the smaller of the configured age limit and one second. It runs before the RPC acquires schema or row locks, reserves no WAL capacity and does not replay SQL. Primary fencing and all admission checks still apply. Sustained overload can still return 503. Disabling the age limit also disables this wait. A distributed read can encounter a pending transaction lock. If resolving it returns a transient busy error, the Router retries the read at the same snapshot up to twice within the existing read retry budget. Persistent overload can still return 503.
+
 `simpledb_wal_admission_rejected_oldest_age_total` counts requests rejected for the age of the oldest pending write while the transaction, global byte and tenant byte budgets still have room. It is a subset of `simpledb_wal_admission_rejected_total`. Several consecutive slow syncs can push the oldest transaction past its age limit even with few pending writes. Compare `simpledb_wal_oldest_pending_us`, `simpledb_wal_pending_transactions` and `simpledb_durable_lsn` when investigating these stalls.
 
 ### Prototype append WAL on a private local volume
@@ -657,6 +659,51 @@ Multiple index entries can share one etcd revision. Archival replaces the head o
 
 To switch back, pause writes and stop the database processes. Keep the voters running and the `wal_voters` settings intact. Set `replicated_wal` to `false`. Start one compatible primary and verify a successful open, absence of `replicated/active` and an empty `replicated/pending/` prefix. Only then remove `wal_voters` and stop the log processes. Current binaries refuse promotion without the configured voters while an active record exists. Older binaries lack this check. Do not downgrade directly.
 
+#### Partitioned tables in 2.0
+
+All Routers running with `--distributed` must use the same default Cell, placements, catalog and clock configuration. Without etcd, the default Cell persists the catalog, distributed table IDs and clock window through its synchronous WAL. With etcd, Routers watch the catalog and use etcd for TSO election, access leases, snapshot pins and GC. Lease acquisition also checks the cached version. Watches resynchronize on disconnect. During a default Cell outage an existing Router can use a healthy partition when the request needs no data, authentication or replay record from the unavailable Cell. Startup binding checks, DDL and GC can still depend on it. Without etcd, the default Cell coordinates access and snapshot registration.
+
+| Operation | Client behavior |
+|---|---|
+| Partitioned reads | Use `POST /v1/query`. Preserve the exact decimal value of `X-DB-Global-Ts` and pass it as `X-DB-Min-Global-Ts` for subsequent reads. An unsatisfied minimum returns 503. An expired snapshot returns 409. |
+| Local tables and DDL | Local tables use Cell LSNs. Distributed DDL returns `X-DB-Catalog-Version`. Legacy numeric fields remain present. Keep global timestamps and catalog versions out of the local `X-DB-Min-LSN` watermark. |
+| Interactive transactions | A `gtx:` session stays on the originating Router. Mixing local and partitioned tables is unsupported. A split or global index change to a referenced table causes a 409. Restart the transaction. Uncommitted sessions do not survive Router exit. |
+| Write retries | Supply `Idempotency-Key` for autocommit DML, `/v1/tx/batch` and `/v1/tx/commit`. Retry as the same tenant and principal with identical path, database, transaction ID and request bytes. A replay returns the original commit timestamp and affected counts with `X-Idempotency-Replayed: true`. Reusing a key for another request returns 409. Keep the same key while the outcome is unknown. Distributed decision records currently have no automatic expiry. |
+| Unsupported paths | Partitioned tables return 400 on `/v1/query/batch`, `/v1/query/stream`, prepared execution, `UNION ALL` and single-Cell logical dump. Creating a dump session fails if the selected scope contains a visible partitioned table. |
+
+**Upgrade note**  Upgrade Routers and Cells together because the internal RPC format changed. Startup refuses to adopt legacy partitioned tables without a catalog binding. Verify table names, IDs and placements across all Cells, check for overlapping IDs and migrate any legacy data before enabling the new catalog. This upgrade cannot automatically separate data that was already written under a shared ID.
+
+**Transaction scope and SQL**  Set `X-DB-Distributed-Tx` to `true` or `false` on `POST /v1/tx/begin` to force distributed or local scope. If omitted and the tenant has partitioned tables, the first query or write binds the session. Distributed `repeatable_read` and `strict_snapshot` use the BEGIN timestamp. Each `read_committed` statement takes a fresh snapshot. All three see their own writes. Auto-bound local sessions start their local snapshot at first access. The distributed write set is limited to 200,000 logical keys and 64 MiB of keys and values. A replay record and data on the same Cell share one synchronous WAL commit. Other placements use 2PC.
+
+Use `EXPLAIN DISTRIBUTED` to inspect local and global B-tree equality lookups. Global lookups fetch base rows at the same timestamp and recheck predicates. Earlier snapshots, overlays and partial keys may require scans. Cells perform projections, filters, partial aggregates and local Top-K. Routers merge results and apply global offsets. Partitioned writes reject UPDATE or DELETE with ORDER BY or LIMIT, REPLACE and ON DUPLICATE KEY UPDATE. Drop partitioned tables before DROP DATABASE or SCHEMA. A mixed local and distributed JOIN uses independent current snapshots. Historical mixed JOINs are rejected. Before upgrading, check for duplicates under the new column comparison rules and rebuild affected nonbinary primary keys, placements and indexes.
+
+#### Partition operations and global point-in-time restore
+
+Use Router admin credentials for these POST endpoints. Keep archives outside the cluster. Prepare a separate empty destination with the same tenant name and Cell IDs.
+
+| Endpoint | Request and result |
+|---|---|
+| `/v1/router/distributed/rebalance` | `{"tenant":"default","dry_run":true}` previews candidates per table. Set `dry_run` to `false` to perform at most one move per pass. |
+| `/v1/router/distributed/backup` | `{"tenant":"default"}` exports partitioned tables across databases, global indexes and retained committed versions. The response is a binary archive with a SHA-256 checksum. The inclusive restore window is in `X-DB-PITR-From` and `X-DB-PITR-Through`. |
+| `/v1/router/distributed/restore` | Send the raw archive and optionally a decimal global timestamp in `X-DB-As-Of-LSN`. Defaults to the end of the window. Existing distributed tables or conflicting local names are rejected. Restore allocates new IDs, rebuilds local indexes and publishes the catalog in one transaction. |
+
+```sh
+curl -fsS -D snapshot.headers -o snapshot.sdb -H "Authorization: Bearer $ROUTER_ADMIN" -H 'Content-Type: application/json' -d '{"tenant":"default"}' "$ROUTER/v1/router/distributed/backup"
+curl -fsS -H "Authorization: Bearer $TARGET_ADMIN" -H 'Content-Type: application/octet-stream' -H "X-DB-As-Of-LSN: $GLOBAL_TS" --data-binary @snapshot.sdb "$TARGET_ROUTER/v1/router/distributed/restore"
+```
+
+- Set the same `--pitr-retention-secs` on every Router. Zero keeps the existing GC schedule with no guaranteed history window. A restore point must follow the GC floor and the last catalog change. Missing catalog history restricts restore to the end of the archive. Each archive supports up to 100 tables including hidden index tables and 64 MiB. Local tables, accounts, replay decisions, topology and open transactions are excluded. Use fresh timestamps after restore.
+- `--rebalance-interval-secs` defaults to zero. A positive value enables periodic balancing based on encoded row bytes per partition within each table. Each move must reduce load variance across Cells. Explicit partition groups are skipped. Split and balance rebuild the entire table and its local indexes under a new physical ID. Only the previous generation is reclaimed after publication. Reads before cutover return 409.
+- Balance, backup and restore take an exclusive catalog lease and time out after 90 seconds. Allow space for a full copy and schedule off peak. Import only trusted archives. The checksum detects corruption.
+
+#### Recovery of interrupted distributed DDL
+
+Partitioned CREATE and DROP, global index backfill, split, balance and archive restore share a durable job journal. A job covers at most 100 tables including hidden index tables. Staging uses separate physical IDs. The catalog version and PITR boundary commit together before Cells apply schema changes or remove old data.
+
+- A registered job has a 12-second owner lease renewed every 3 seconds. Surviving Routers check every 2 seconds and on admission. With exclusive access, a Router removes unpublished staging data or finishes applying a committed change to every participating Cell. Admission resumes after all Cells acknowledge. Requests before job registration retain their original leases. Unavailable Cells and slow cleanup may extend recovery.
+- After a timeout or disconnection, inspect the catalog, partitions and indexes before retrying. If recovery stalls, check etcd quorum and restore connectivity to the original Cell IDs, including the bootstrap Cell. Recovery retries automatically. Do not delete journal entries, leases or physical prefixes. Older interrupted operations without a journal require manual verification.
+- Routers select an etcd endpoint that completes a linearizable read. Loss of quorum may return HTTP 503. Reuse the original idempotency key for uncertain DML outcomes. Cell metrics at `/v1/metrics` include `simpledb_dist_pending_locks` and `simpledb_dist_gc_safepoint`. See the [preproduction drills](PREPRODUCTION.md).
+
 ### 6.2 Data-Plane Endpoints
 
 | Method & Path | Description |
@@ -677,6 +724,8 @@ To switch back, pause writes and stop the database processes. Keep the voters ru
 | `GET /v1/openapi.json` / `GET /v1/docs` | OpenAPI 3.1 specification and interactive API docs |
 
 #### Multiple statements in one request
+
+With distributed routing enabled in 2.0, scripts can use local tables only. The Router rejects scripts containing partitioned table operations before executing the first statement. Submit those statements individually or use `/v1/tx/batch` for supported distributed DML.
 
 Starting with v1.9.3, pass a semicolon-separated string in `sql`. Upgrade database nodes, routers and the client SDK before using this feature. Starting with an empty database, the three `POST /v1/query` calls below create and populate a table, replace an index, then fetch a page and its total count. Semicolons in strings, quoted identifiers and comments stay inside the statement.
 

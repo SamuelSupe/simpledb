@@ -564,6 +564,7 @@ async fn test_v20_tenant_slug_fk_triggers_unnest_window_cte_and_group_window() {
         name: "legacy_dup".into(),
         columns: vec!["a".into(), "a".into()],
         is_unique: false,
+        is_global: false,
         kind: IndexKind::BTree,
         state: IndexState::Ready,
     });

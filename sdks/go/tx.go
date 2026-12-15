@@ -31,7 +31,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *TxOptions) (*Tx, error) {
 		}
 		dur = opts.Durability
 	}
-	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/begin", body, nil, "", true)
+	raw, hdr, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/begin", body, nil, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) BeginTx(ctx context.Context, opts *TxOptions) (*Tx, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
-	c.observeLSN(res.ReadLSN)
+	c.observeBodyLSN(hdr, res.ReadLSN)
 	return &Tx{client: c, txID: res.TxID, readLSN: res.ReadLSN, durability: dur}, nil
 }
 
@@ -109,6 +109,7 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 	maxAttempts := t.client.cfg.MaxRetries + 1
 	var priorTransportErr error
 	var raw []byte
+	var headers http.Header
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			shift := attempt - 1
@@ -129,9 +130,10 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 			case <-time.After(backoff):
 			}
 		}
-		b, _, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, idem, t.txID, false)
+		b, hdr, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, idem, t.txID, false)
 		if err == nil {
 			t.closed = true
+			headers = hdr
 			raw = b
 			break
 		}
@@ -165,7 +167,7 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return 0, err
 	}
-	t.client.observeLSN(res.CommitLSN)
+	t.client.observeBodyLSN(headers, res.CommitLSN)
 	return res.CommitLSN, nil
 }
 
