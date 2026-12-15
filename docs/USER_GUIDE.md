@@ -554,6 +554,8 @@ Primary 上的普通自动提交 `SELECT` 可以在最新的可读快照上完�
 
 Primary 在为事务分配提交 LSN 前检查 WAL 队列。默认最多允许 1,024 笔待写事务、全局约 64 MiB 和每租户约 32 MiB 的待处理写入。最老待写入超过 1 秒时暂停接纳新事务并返回可重试的 `503`。可以通过 `storage.wal_max_pending_transactions`、`wal_max_pending_bytes`、`wal_max_pending_tenant_bytes` 和 `wal_max_pending_age_ms` 调整，年龄设为 `0` 时跳过年龄检查。单笔大型事务可以占用整个相关字节预算并维持原子性。异步确认后预算仍保留到持久化结束。自适应合批从上一次同步批次发出时开始计时，空闲后的首笔写入可以立即发出。有前一批仍在落盘时，等待其完成的时间由 `group_commit_interval_ms` 限制，最多 5 ms。`storage.adaptive_group_commit=false` 恢复固定的同步合批等待。
 
+分布式 Cell 在预写、提交、回滚、解锁或装载数据前，如果最老 WAL 请求已等候达到年龄上限的一半，会先在表结构锁和本次 RPC 的行锁之外等待队列推进。等待预算为年龄上限和 1 秒中的较小值。此时不占用新的 WAL 名额，不重新执行 SQL。等待结束后仍检查主节点身份和全部准入阈值。持续过载时仍可能返回 503。关闭年龄限制也会关闭这段等待。分布式读取可能需要确认事务状态并清理遗留锁。如果这一步暂时繁忙，Router 会在现有读重试预算内使用原快照再读，最多因此额外尝试两次。持续繁忙仍会返回 503。
+
 指标 `simpledb_wal_admission_rejected_oldest_age_total` 统计笔数、全局字节和租户字节均有余量，但因最老待写事务达到时限而被拒绝的请求。它是 `simpledb_wal_admission_rejected_total` 的子集。在待写事务数量很少时，连续多个慢同步批次也可能让最老事务的累计等待超过时限。可同时观察 `simpledb_wal_oldest_pending_us`、`simpledb_wal_pending_transactions` 和 `simpledb_durable_lsn` 来定位这种停顿。
 
 ### 私有本地卷上的追加 WAL 原型
@@ -656,6 +658,51 @@ simpledb wal-voter --listen 0.0.0.0:7273 --directory /data/wal-voter \
 多条索引可共享同一个 etcd 修订号。归档只有在当前头指针仍精确指向该页末尾的待归档记录时才会替换它。若旧版本曾把头指针退到归档分页边界，新主会检查同一创建修订号内的连续索引和写入代次，在取得多数派承诺后恢复正确位置。遇到缺口、跨创建修订号或身份不一致时停止接管。不要手动删除日志索引或改写头指针。
 
 切回默认模式时停写，停止原有数据库进程，保留三个日志进程和 `wal_voters` 配置，把 `replicated_wal` 改为 `false`。先启动一个支持本格式的新主，确认恢复成功、`replicated/active` 已消失且 `replicated/pending/` 为空，再移除 `wal_voters` 并停用日志进程。存在活动记录时，未配置该组副本的新版主库会拒绝接管。旧二进制无法执行此检查，禁止直接降级。
+
+#### 2.0 分区表的请求与恢复约定
+
+开启 Router 的 `--distributed` 后，所有 Router 必须指向同一默认 Cell，使用一致的 Cell 路由、目录和时钟配置。未配置 etcd 时，默认 Cell 通过同步 WAL 持久化目录、分布式表 ID 和时钟窗口。使用 etcd 时，目录订阅、内嵌 TSO 选主、请求租约、活跃快照与 GC 下界由 etcd 管理。租约返回的目录版本用于校验缓存，订阅中断后会重新同步。已运行的 Router 可以在默认 Cell 停机时继续访问其他正常分区，前提是请求不需要该 Cell 提供认证、幂等决议或数据。启动绑定校验、跨 Cell DDL 和 GC 仍可能等待默认 Cell。未配置 etcd 时，默认 Cell 还负责快照与 DDL 协调。
+
+| 场景 | 客户端行为 |
+|---|---|
+| 读取分区表 | 用 `POST /v1/query`。响应头 `X-DB-Global-Ts` 是全局时间戳，后续读取可用 `X-DB-Min-Global-Ts` 指定下限。用十进制整数或字符串保存完整精度。无法满足下限时返回 503，快照已回收时返回 409。 |
+| 普通表和 DDL | 普通表继续使用 Cell LSN。分布式 DDL 的版本见 `X-DB-Catalog-Version`。为兼容旧协议，分布式响应保留原数值字段。收到全局时间戳或目录版本时，请勿将该数值写入普通表的 `X-DB-Min-LSN`。 |
+| 交互事务 | `gtx:` 会话由发起 Router 托管。事务内不能混用普通表和分区表。相关表被拆分或新建全局索引后，旧事务返回 409，需从开始处重试。未提交会话随 Router 退出而丢失。 |
+| 写请求重试 | 对自动提交 DML、`/v1/tx/batch` 和 `/v1/tx/commit` 设置 `Idempotency-Key`。同一租户和主体重试时，保持路径、数据库、事务 ID 和请求体字节一致。重放返回原提交时间和影响行数，并带 `X-Idempotency-Replayed: true`。同键不同请求返回 409。决议未明时保留原键重试。分布式幂等记录目前没有自动过期机制。 |
+| 尚未支持的入口 | 分区表暂不支持 `/v1/query/batch`、`/v1/query/stream`、预编译执行、`UNION ALL` 和单 Cell 逻辑导出。相关请求返回 400。导出范围内包含可见分区表时，创建导出会话即失败。 |
+
+**升级注意事项**　Router 与 Cell 的内部 RPC 格式已变化，请配套升级。旧版本遗留的分区表如果没有目录绑定，启动会拒绝自动接管。请先核对所有 Cell 的表名、表 ID 和分区映射，排查同一 ID 对应多张表的情况，完成数据迁移后再启用新目录。新代码不会自动拆分历史上已混写的数据。
+
+**事务作用域与 SQL**　`POST /v1/tx/begin` 可用 `X-DB-Distributed-Tx: true` 固定分布式事务，用 `false` 固定本地事务。省略时，如果租户有分区表，首条查询或写入确定作用域。分布式 `repeatable_read` 和 `strict_snapshot` 使用 BEGIN 的全局时间，`read_committed` 逐语句刷新，均叠加事务自己的写集。自动绑定普通表时，本地快照从首次访问普通表开始。分布式写集最多 20 万个逻辑键，键和值总计不超过 64 MiB。幂等记录与数据同 Cell 时一次同步 WAL 提交，跨 Cell 继续用 2PC。
+
+`EXPLAIN DISTRIBUTED` 可查看本地和全局 B-tree 等值查找。全局索引按原快照回表并复核谓词。旧快照、事务覆盖和不完整索引条件可回退到扫描。投影、过滤、部分聚合和局部 Top-K 在 Cell 侧执行，Router 负责全局归并与 OFFSET。分区表拒绝带 ORDER BY 或 LIMIT 的 UPDATE、DELETE，拒绝 REPLACE、ON DUPLICATE KEY UPDATE 和含分区表的 DROP DATABASE / SCHEMA。普通表与分区表的 JOIN 仅支持当前读，两侧使用各自的读取时间，禁止指定全局历史时间。字符型主键和路由按列排序规则生成比较键。升级前先按新规则查重，重建旧的非二进制排序主键和相关分区、索引。
+
+#### 分区运维与全局时间点恢复
+
+下面三个 POST 接口使用 Router 管理凭证。使用独立的空目标集群演练恢复，并在集群之外保存归档。恢复会保留原租户名，需要目标已配置该租户和归档涉及的 Cell ID。
+
+| 路径 | 请求与结果 |
+|---|---|
+| `/v1/router/distributed/rebalance` | `{"tenant":"default","dry_run":true}` 预览每表候选。设为 `false` 时，每轮最多移动一个分区。 |
+| `/v1/router/distributed/backup` | `{"tenant":"default"}` 导出该租户所有数据库的分区表、全局索引和保留的已提交版本。响应为含 SHA-256 校验的二进制归档，响应头 `X-DB-PITR-From` 与 `X-DB-PITR-Through` 给出可恢复的闭区间。 |
+| `/v1/router/distributed/restore` | 上传归档原始字节。用 `X-DB-As-Of-LSN` 指定区间内的十进制全局时间戳，省略时恢复至区间末端。目标租户必须没有分区表，普通表同名也会拒绝。恢复会重新分配表 ID、重建本地索引，再一次发布目录。 |
+
+```sh
+curl -fsS -D snapshot.headers -o snapshot.sdb -H "Authorization: Bearer $ROUTER_ADMIN" -H 'Content-Type: application/json' -d '{"tenant":"default"}' "$ROUTER/v1/router/distributed/backup"
+curl -fsS -H "Authorization: Bearer $TARGET_ADMIN" -H 'Content-Type: application/octet-stream' -H "X-DB-As-Of-LSN: $GLOBAL_TS" --data-binary @snapshot.sdb "$TARGET_ROUTER/v1/router/distributed/restore"
+```
+
+- 在所有 Router 上统一配置 `--pitr-retention-secs`。默认 0 沿用原 GC 周期，不保证保留历史时长。时间窗口从最后一次目录变更和 GC 下界中较晚的位置开始，旧目录缺少时间记录时仅支持归档末端。单次归档最多 100 张表（含隐藏索引表）、64 MiB。普通表、账号、幂等决议、拓扑和未提交事务不随归档迁移。恢复后使用新集群返回的时间戳。
+- `--rebalance-interval-secs` 默认为 0，设为正数后周期执行均衡。按表统计各分区编码后行字节，只有能降低 Cell 间负载方差时才移动，跳过显式分区组。拆分与均衡采用新物理表 ID 重建整表和本地索引，切换目录后仅回收上一代键前缀。早于切换点的历史查询返回 409。
+- 均衡、备份和恢复持有独占目录租约，执行超时 90 秒。为全表复制预留空间并在低峰操作。归档校验只能发现损坏，请仅导入可信来源的备份。
+
+#### 分布式 DDL 中断恢复
+
+建表、删表、全局索引回填、拆分、均衡和归档恢复共享一份持久化任务记录。每个任务最多涉及 100 张表，含隐藏索引表。未发布的写入使用独立物理 ID。目录版本与 PITR 下界一起提交，随后各 Cell 按目录更新本地表定义并清理淘汰的数据。
+
+- 任务登记后，持有者每 3 秒续约，租约为 12 秒。存活 Router 每 2 秒检查未完成任务，请求进入时也会检查。接管需要独占租约。目录未提交时清理暂存数据并保留原表，已提交时补齐所有目标 Cell。全部确认后才放行访问。未登记任务的请求仍使用原访问租约，长操作和不可用节点会延长恢复时间。
+- 超时或断开连接后，先读取目录并核对实际表、分区与索引，再决定是否重试。若迟迟未恢复，请检查 etcd 多数派、默认 Cell、任务涉及的所有 Cell ID 与路由。恢复原有拓扑后 Router 会重试。不要手工清除任务、租约或数据前缀。升级前中断的旧任务缺少记录，需要人工核对。
+- 使用多个 etcd 成员时，Router 依据线性一致读选择可用成员。失去多数派时分布式请求可能返回 503。恢复后对结果未知的 DML 沿用原幂等键重试。Cell 的 `/v1/metrics` 提供未决分布式锁数 `simpledb_dist_pending_locks` 和 GC 下界 `simpledb_dist_gc_safepoint`。故障注入和压力验证见[预生产演练](PREPRODUCTION.md)。
 
 ### 6.2 数据面端点
 

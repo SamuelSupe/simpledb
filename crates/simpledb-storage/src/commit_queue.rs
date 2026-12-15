@@ -1,167 +1,119 @@
+use crate::prelude::*;
 use parking_lot::Mutex;
-use simpledb_common::{DbError, DbResult, TenantId, config::StorageConfig};
+use simpledb_common::config::StorageConfig;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
-#[derive(Debug, Clone, Default)]
-pub struct WalCommitMetrics {
-    pub pending_transactions: u64,
-    pub pending_bytes: u64,
-    pub oldest_pending_us: u64,
-    pub rejected_total: u64,
-    pub rejected_oldest_age_total: u64,
-    pub queue_us_total: u64,
-    pub encode_us_total: u64,
-    pub persist_us_total: u64,
-    pub persisted_batches_total: u64,
-    pub sync_confirmed_total: u64,
-    pub durability_waits_total: u64,
-    pub durability_wait_us_total: u64,
+use std::sync::atomic::AtomicU64;
+
+def_struct! {
+    #[derive(Debug, Clone, Default)]
+    pub struct WalCommitMetrics {
+        pub pending_transactions: u64, pub pending_bytes: u64, pub oldest_pending_us: u64,
+        pub rejected_total: u64, pub rejected_oldest_age_total: u64, pub queue_us_total: u64,
+        pub encode_us_total: u64, pub persist_us_total: u64, pub persisted_batches_total: u64,
+        pub sync_confirmed_total: u64, pub durability_waits_total: u64, pub durability_wait_us_total: u64,
+    }
+    #[derive(Default)]
+    struct Pending(usize, u64, usize, HashMap<TenantId, usize>, BTreeMap<Instant, usize>);
+    pub(crate) struct CommitQueue(usize, usize, usize, Option<Duration>, Mutex<Pending>, tokio::sync::Notify, [AtomicU64; 8]);
 }
-#[derive(Default)]
-struct Pending {
-    count: usize,
-    rejected_oldest_age: u64,
-    bytes: usize,
-    tenant_bytes: HashMap<TenantId, usize>,
-    starts: BTreeMap<Instant, usize>,
-}
-pub(crate) struct CommitQueue {
-    max_transactions: usize,
-    max_bytes: usize,
-    max_tenant_bytes: usize,
-    max_age: Option<Duration>,
-    pending: Mutex<Pending>,
-    counters: [AtomicU64; 8],
-} // 0:rejected 1:queue_us 2:encode_us 3:persist_us 4:persisted_batches 5:sync_confirmed 6:dur_waits 7:dur_wait_us
 impl CommitQueue {
-    pub(crate) fn new(cfg: &StorageConfig) -> Arc<Self> {
-        Arc::new(Self {
-            max_transactions: cfg.wal_max_pending_transactions.max(1),
-            max_bytes: cfg.wal_max_pending_bytes.max(1),
-            max_tenant_bytes: cfg.wal_max_pending_tenant_bytes.max(1),
-            max_age: (cfg.wal_max_pending_age_ms > 0)
-                .then(|| Duration::from_millis(cfg.wal_max_pending_age_ms)),
-            pending: Mutex::default(),
-            counters: std::array::from_fn(|_| AtomicU64::new(0)),
-        })
-    }
-    pub(crate) fn admit(
-        self: &Arc<Self>,
-        tenant: TenantId,
-        bytes: usize,
-    ) -> DbResult<CommitPermit> {
-        let (bytes, tenant_charge) = (
-            bytes.min(self.max_bytes),
-            bytes.min(self.max_bytes).min(self.max_tenant_bytes),
-        );
-        let mut p = self.pending.lock();
-        let tb = p.tenant_bytes.get(&tenant).copied().unwrap_or(0);
-        let full = p.count >= self.max_transactions
-            || bytes > self.max_bytes - p.bytes
-            || tenant_charge > self.max_tenant_bytes - tb;
-        let expired = !full
-            && self
-                .max_age
-                .zip(p.starts.first_key_value())
-                .is_some_and(|(lim, (s, _))| s.elapsed() >= lim);
-        if full || expired {
-            p.rejected_oldest_age += u64::from(expired);
-            self.counters[0].fetch_add(1, Ordering::Relaxed);
-            return Err(DbError::ServerBusy("WAL commit queue at capacity".into()));
+    def_fns! {
+        pub(crate) fn new(c: &StorageConfig) -> Arc<Self> {
+            Arc::new(Self(
+                c.wal_max_pending_transactions.max(1), c.wal_max_pending_bytes.max(1),
+                c.wal_max_pending_tenant_bytes.max(1), (c.wal_max_pending_age_ms > 0).then(|| ms(c.wal_max_pending_age_ms)),
+                Mutex::default(), tokio::sync::Notify::new(), [0; 8].map(AtomicU64::new),
+            ))
         }
-        let since = Instant::now();
-        p.count += 1;
-        p.bytes += bytes;
-        p.tenant_bytes.insert(tenant, tb + tenant_charge);
-        *p.starts.entry(since).or_default() += 1;
-        Ok(CommitPermit {
-            queue: self.clone(),
-            tenant,
-            bytes,
-            tenant_charge,
-            since,
-        })
-    }
-    pub(crate) fn record_encode(&self, s: Instant) {
-        self.counters[2].fetch_add(elapsed_us(s), Ordering::Relaxed);
-    }
-    pub(crate) fn record_persist(&self, s: Instant, ok: bool) {
-        self.counters[3].fetch_add(elapsed_us(s), Ordering::Relaxed);
-        self.counters[4].fetch_add(u64::from(ok), Ordering::Relaxed);
-    }
-    pub(crate) fn record_sync_confirmed(&self, n: usize) {
-        self.counters[5].fetch_add(n as u64, Ordering::Relaxed);
-    }
-    pub(crate) fn record_durability_wait(&self, s: Instant) {
-        self.counters[6].fetch_add(1, Ordering::Relaxed);
-        self.counters[7].fetch_add(elapsed_us(s), Ordering::Relaxed);
-    }
-    pub(crate) fn snapshot(&self) -> WalCommitMetrics {
-        let (p, c) = (self.pending.lock(), &self.counters);
-        WalCommitMetrics {
-            pending_transactions: p.count as u64,
-            pending_bytes: p.bytes as u64,
-            oldest_pending_us: p
-                .starts
-                .first_key_value()
-                .map_or(0, |(t, _)| elapsed_us(*t)),
-            rejected_total: c[0].load(Ordering::Relaxed),
-            rejected_oldest_age_total: p.rejected_oldest_age,
-            queue_us_total: c[1].load(Ordering::Relaxed),
-            encode_us_total: c[2].load(Ordering::Relaxed),
-            persist_us_total: c[3].load(Ordering::Relaxed),
-            persisted_batches_total: c[4].load(Ordering::Relaxed),
-            sync_confirmed_total: c[5].load(Ordering::Relaxed),
-            durability_waits_total: c[6].load(Ordering::Relaxed),
-            durability_wait_us_total: c[7].load(Ordering::Relaxed),
+        fn inc(&self, i: usize, v: u64) { self.6[i].fetch_add(v, RLX); }
+        pub(crate) fn record_encode(&self, s: Instant) { self.inc(2, s.elapsed().as_micros() as u64); }
+        pub(crate) fn record_persist(&self, s: Instant, ok: bool) { self.inc(3, s.elapsed().as_micros() as u64); self.inc(4, u64::from(ok)); }
+        pub(crate) fn record_sync_confirmed(&self, n: usize) { self.inc(5, n as u64); }
+        pub(crate) fn record_durability_wait(&self, s: Instant) { self.inc(6, 1); self.inc(7, s.elapsed().as_micros() as u64); }
+        pub(crate) fn snapshot(&self) -> WalCommitMetrics {
+            let (p, g) = (self.4.lock(), |i: usize| self.6[i].load(RLX));
+            WalCommitMetrics {
+                pending_transactions: p.0 as u64, pending_bytes: p.2 as u64,
+                oldest_pending_us: p.4.first_key_value().map_or(0, |(t, _)| t.elapsed().as_micros() as u64),
+                rejected_total: g(0), rejected_oldest_age_total: p.1, queue_us_total: g(1),
+                encode_us_total: g(2), persist_us_total: g(3), persisted_batches_total: g(4),
+                sync_confirmed_total: g(5), durability_waits_total: g(6), durability_wait_us_total: g(7),
+            }
+        }
+        pub(crate) async fn wait_for_progress(&self) {
+            let lim = some_or!(self.3 => return);
+            let dl = tokio::time::Instant::now() + lim.min(Duration::from_secs(1));
+            loop {
+                let notified = self.5.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let old = self.4.lock().4.first_key_value().map(|(s, _)| s.elapsed());
+                brk_if!(old.is_none_or(|e| e < lim / 2) || tokio::time::timeout_at(dl, notified).await.is_err());
+            }
+        }
+        pub(crate) fn admit(self: &Arc<Self>, tenant: TenantId, bytes: usize) -> R<CommitPermit> {
+            let (bytes, tc, mut p) = (bytes.min(self.1), bytes.min(self.1).min(self.2), self.4.lock());
+            let tb = p.3.get(&tenant).copied().unwrap_or(0);
+            let full = p.0 >= self.0 || bytes > self.1 - p.2 || tc > self.2 - tb;
+            let exp = !full && self.3.zip(p.4.first_key_value()).is_some_and(|(l, (s, _))| s.elapsed() >= l);
+            when!(full || exp => p.1 += u64::from(exp); self.inc(0, 1); return Err(E::ServerBusy("WAL commit queue at capacity".into())));
+            let since = Instant::now();
+            (p.0, p.2) = (p.0 + 1, p.2 + bytes);
+            p.3.insert(tenant, tb + tc);
+            *p.4.entry(since).or_default() += 1;
+            Ok(CommitPermit(self.clone(), tenant, bytes, tc, since))
         }
     }
 }
-pub(crate) struct CommitPermit {
-    queue: Arc<CommitQueue>,
-    tenant: TenantId,
-    bytes: usize,
-    tenant_charge: usize,
-    since: Instant,
-}
+pub(crate) struct CommitPermit(Arc<CommitQueue>, TenantId, usize, usize, Instant);
 impl CommitPermit {
-    pub(crate) fn record_dequeued(&self) -> u64 {
-        let e = elapsed_us(self.since);
-        self.queue.counters[1].fetch_add(e, Ordering::Relaxed);
-        e
-    }
+    def_fns! { pub(crate) fn record_dequeued(&self) -> u64 { let e = self.4.elapsed().as_micros() as u64; self.0.inc(1, e); e } }
 }
 impl Drop for CommitPermit {
-    fn drop(&mut self) {
-        let mut p = self.queue.pending.lock();
-        p.count -= 1;
-        p.bytes -= self.bytes;
-        let b = p
-            .tenant_bytes
-            .get_mut(&self.tenant)
-            .expect("admitted tenant charge");
-        *b -= self.tenant_charge;
-        if *b == 0 {
-            p.tenant_bytes.remove(&self.tenant);
-        }
-        let c = p
-            .starts
-            .get_mut(&self.since)
-            .expect("admitted commit timestamp");
-        *c -= 1;
-        if *c == 0 {
-            p.starts.remove(&self.since);
+    def_fns! {
+        fn drop(&mut self) {
+            let mut p = self.0.4.lock();
+            (p.0, p.2) = (p.0 - 1, p.2 - self.2);
+            let b = p.3.get_mut(&self.1).expect("admitted tenant charge");
+            *b -= self.3;
+            when!(*b == 0 => _ = p.3.remove(&self.1));
+            let c = p.4.get_mut(&self.4).expect("admitted commit timestamp");
+            *c -= 1;
+            if *c == 0 {
+                p.4.remove(&self.4);
+                drop(p);
+                when!(self.0.3.is_some_and(|l| self.4.elapsed() >= l / 2) => self.0.5.notify_waiters());
+            }
         }
     }
-}
-fn elapsed_us(s: Instant) -> u64 {
-    s.elapsed().as_micros() as u64
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn participant_waits_before_admission_but_cannot_extend_a_stall() {
+        let q = CommitQueue::new(&StorageConfig {
+            wal_max_pending_age_ms: 40,
+            ..StorageConfig::default()
+        });
+        let held = q.admit(1, 64).unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        let wait = q.wait_for_progress();
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        assert_eq!(q.snapshot().pending_transactions, 1);
+        drop(held);
+        assert!(futures::poll!(wait.as_mut()).is_ready());
+        let next = q.admit(2, 64).unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::time::timeout(Duration::from_secs(1), q.wait_for_progress())
+            .await
+            .unwrap();
+        assert!(matches!(q.admit(3, 64), Err(DbError::ServerBusy(_))));
+        drop(next);
+        assert_eq!(q.snapshot().pending_transactions, 0);
+    }
+
     #[test]
     fn stalled_commit_rejects_by_age_until_its_permit_is_released() {
         let q = CommitQueue::new(&StorageConfig {

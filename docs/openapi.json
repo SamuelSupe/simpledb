@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "1.9.3",
+    "version": "2.0.0",
     "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
@@ -177,6 +177,7 @@
         "tags": ["Transactions"],
         "summary": "Begin an interactive MVCC transaction (repeatable_read | read_committed | strict_snapshot)",
         "security": [{ "TenantApiKey": [] }],
+        "parameters": [{ "name": "X-DB-Distributed-Tx", "in": "header", "schema": { "type": "boolean" }, "description": "Force distributed or local scope. Omit for automatic binding." }],
         "responses": { "200": { "description": "Transaction token and snapshot LSN" } }
       }
     },
@@ -315,6 +316,31 @@
     "/v1/admin/pitr/clone": { "post": { "tags": ["PITR & Migration"], "summary": "Online point-in-time clone of a tenant at an exact historical LSN", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cloned tenant" } } } },
     "/v1/admin/migrations": { "post": { "tags": ["PITR & Migration"], "summary": "Start a tombstone-safe live multi-cell tenant migration", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job status" } } } },
     "/v1/admin/migrations/{job_id}": { "get": { "tags": ["PITR & Migration"], "summary": "Get migration job status", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Migration job detail" } } } },
+    "/v1/router/distributed/rebalance": {
+      "post": {
+        "tags": ["Router Control Plane"], "summary": "Preview placement changes or move one partition", "security": [{ "AdminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["tenant", "dry_run"], "properties": { "tenant": { "type": "string" }, "dry_run": { "type": "boolean" } } } } } },
+        "responses": { "200": { "description": "Candidate or completed moves" }, "409": { "description": "Conflicting catalog operation or pending commit" } }
+      }
+    },
+    "/v1/router/distributed/backup": {
+      "post": {
+        "tags": ["Router Control Plane"], "summary": "Archive a tenant's partitioned tables and retained MVCC history", "security": [{ "AdminToken": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["tenant"], "properties": { "tenant": { "type": "string" } } } } } },
+        "responses": {
+          "200": { "description": "Checksummed archive of at most 64 MiB", "headers": { "X-DB-PITR-From": { "schema": { "type": "string" } }, "X-DB-PITR-Through": { "schema": { "type": "string" } } }, "content": { "application/octet-stream": {} } },
+          "400": { "description": "Empty scope or archive limit exceeded" }, "409": { "description": "Snapshot unavailable" }
+        }
+      }
+    },
+    "/v1/router/distributed/restore": {
+      "post": {
+        "tags": ["Router Control Plane"], "summary": "Restore partitioned tables into an empty distributed tenant", "security": [{ "AdminToken": [] }],
+        "parameters": [{ "name": "X-DB-As-Of-LSN", "in": "header", "schema": { "type": "string", "pattern": "^[0-9]+$" }, "description": "Global timestamp within the archive window. Defaults to the last timestamp." }],
+        "requestBody": { "required": true, "content": { "application/octet-stream": {} } },
+        "responses": { "200": { "description": "Restored tenant, timestamp, row count and new read floor" }, "400": { "description": "Invalid archive or timestamp" }, "409": { "description": "Nonempty tenant or name conflict" }, "413": { "description": "Archive exceeds 64 MiB" } }
+      }
+    },
     "/v1/router/topology": { "get": { "tags": ["Router Control Plane"], "summary": "Inspect live cell topology and tenant bindings", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Router topology" } } } },
     "/v1/router/cells": { "post": { "tags": ["Router Control Plane"], "summary": "Register or update a cell (primary + replicas) without restart", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Cell registered" } } } },
     "/v1/router/cells/{cell}/primary": { "put": { "tags": ["Router Control Plane"], "summary": "Atomically switch a cell's primary endpoint", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Primary updated" } } } },

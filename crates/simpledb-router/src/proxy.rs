@@ -1,1758 +1,865 @@
 use crate::dist_txn::{DistributedRuntime, GLOBAL_TX_PREFIX};
-use crate::pool::{CellPool, NodeTarget, PersistedCellSpec, RouterDirectory};
-use axum::Router;
+use crate::pool::{CellPool, NodeTarget, PersistedCellSpec, RouterDirectory, norm_url};
+use crate::{busy_err, elapsed_ms, int_err, sem_err, spawn_poller, unsup_err};
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_LENGTH, HeaderName};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
+use axum::{Json, Router};
 use bytes::Bytes;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use simpledb_catalog::{
-    EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, MemoryGlobalCatalog,
-};
-use simpledb_common::config::{
-    ClientTlsConfig, CoordinatorConfig, DistributedConfig, ObjectStoreConfig, OtelConfig,
-    TlsConfig, TsoMode,
-};
-use simpledb_common::{DbError, DbResult, IsolationLevel, Lsn, NodeRole, ReadPreference};
+use futures::StreamExt;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use simpledb_catalog::{EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore};
+use simpledb_common::config::*;
+use simpledb_common::{DbError, DbResult, IsolationLevel, Lsn, NodeRole};
+use simpledb_common::{ReadPreference, TenantContext};
+use simpledb_server::dist_control::{ACCESS_TTL_SECS, Control};
 use simpledb_server::openapi::{handle_docs_html, handle_openapi_json};
 use simpledb_server::otel::{HDR_TRACE_ID, HDR_TRACEPARENT, OtelTracer, TraceContext};
-use simpledb_server::protocol::{
-    ApiError, BatchTxRequest, BeginTxRequest, CommitTxRequest, HDR_AS_OF_LSN, HDR_MIN_LSN,
-    HDR_READ_PREFERENCE, HDR_READONLY, HDR_TIMEOUT_MS, HDR_TX_ID, QueryRequest, RollbackTxRequest,
-    RollbackTxResponse, attach_db_headers, encode_query_response_json, extract_bearer_token,
-    extract_database, extract_tenant_slug, extract_u64_header, header_str,
-};
+use simpledb_server::protocol::*;
 use simpledb_server::server::const_time_eq;
 use simpledb_server::tls::{build_http_client, build_tls_acceptor, serve_axum_with_optional_tls};
 use simpledb_server::ui::{handle_ui_index, handle_ui_wildcard};
-use simpledb_sql::{StatementKind, classify_sql};
-use simpledb_tso::{
-    EtcdTsoBackend, MemoryTsoBackend, TsoAdvanceRequest, TsoAllocRequest, TsoAllocResponse,
-    TsoBatchClient, TsoServer,
-};
+use simpledb_sql::{StatementKind, classify_sql, dist_plan::references_partitioned};
+use simpledb_tso::{TsoAdvanceRequest, TsoAllocRequest, TsoAllocResponse};
+use sqlparser::ast::{Statement, Use};
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tower_http::compression::CompressionLayer;
-use tower_http::compression::predicate::SizeAbove;
+use tokio::task::JoinHandle;
+use tower_http::compression::{CompressionLayer, predicate::SizeAbove};
 use tower_http::cors::CorsLayer;
-#[derive(Deserialize)]
-struct BatchItemPeek<'a> {
-    #[serde(default, borrow)]
-    sql: Option<Cow<'a, str>>,
+use tower_http::decompression::RequestDecompressionLayer;
+
+structs! {
+    #[derive(Deserialize)] struct BatchItemPeek<'a> { #[serde(default, borrow)] sql: Option<Cow<'a, str>> }
+    #[derive(Deserialize)] struct RoutingPeek<'a> { #[serde(default, borrow)] sql: Option<Cow<'a, str>>, #[serde(default, borrow)] tx_id: Option<Cow<'a, str>>, #[serde(default)] min_lsn: Option<u64>, #[serde(default)] as_of_lsn: Option<u64>, #[serde(default, borrow)] queries: Option<Vec<BatchItemPeek<'a>>> }
+    #[derive(Deserialize)] struct UpsertCellReq { cell_id: String, primary_url: String, #[serde(default)] replica_urls: Vec<String>, #[serde(default)] ha_storage: Option<ObjectStoreConfig>, #[serde(default)] ha_coordinator: Option<CoordinatorConfig> }
+    #[derive(Deserialize)] struct SetPrimaryReq { primary_url: String, #[serde(default)] term: Option<u64> }
+    #[derive(Deserialize)] struct ReplicaUrlReq { url: String }
+    #[derive(Deserialize)] struct BindTenantCellReq { cell_id: String }
+    #[derive(Deserialize)] struct BackupReq { tenant: String }
+    #[derive(Deserialize)] struct RebalanceReq { tenant: String, dry_run: bool }
+    #[derive(Debug, Clone, Default)] pub struct RouterOptions { pub tls: Option<TlsConfig>, pub upstream_tls: Option<ClientTlsConfig>, pub admin_token: Option<String>, pub auth_enabled: bool, pub ha_storage: Option<ObjectStoreConfig>, pub ha_coordinator: Option<CoordinatorConfig>, pub topology_storage: Option<ObjectStoreConfig>, pub default_cell_id: Option<String>, pub otel: Option<OtelConfig>, pub distributed: Option<DistributedConfig>, pub advertise_url: Option<String> }
+    #[derive(Clone)] pub struct RouterState { pub directory: Arc<RouterDirectory>, pub admin_token: Option<String>, pub auth_enabled: bool, pub otel: OtelTracer, pub primary_routed: Arc<AtomicU64>, pub replica_routed: Arc<AtomicU64>, pub replica_fallbacks: Arc<AtomicU64>, pub dist: Option<Arc<DistributedRuntime>> }
+    pub struct RunningRouter { pub addr: SocketAddr, pub tls_enabled: bool, pub state: RouterState, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>> }
+    struct ForwardCtx<'a> { method: &'a Method, pq: &'a str, path: &'a str, headers: &'a HeaderMap, body: &'a Bytes, tenant: &'a str, tc: &'a TraceContext, child_tp: &'a str, is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn> }
+    struct SharedAccessGuard { access: Option<crate::control::Access>, dist: Arc<DistributedRuntime>, defer: bool }
 }
-#[derive(Deserialize)]
-struct RoutingPeek<'a> {
-    #[serde(default, borrow)]
-    sql: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    tx_id: Option<Cow<'a, str>>,
-    #[serde(default)]
-    min_lsn: Option<u64>,
-    #[serde(default)]
-    as_of_lsn: Option<u64>,
-    #[serde(default, borrow)]
-    queries: Option<Vec<BatchItemPeek<'a>>>,
+impl Drop for SharedAccessGuard {
+    fn drop(&mut self) {
+        if self.defer
+            && self.dist.has_detached_2pc()
+            && let Some(a) = self.access.take()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            let d = self.dist.clone();
+            h.spawn(async move {
+                d.wait_detached_2pc().await;
+                a.release().await;
+            });
+        }
+    }
 }
-#[derive(Debug, Clone, Default)]
-pub struct RouterOptions {
-    pub tls: Option<TlsConfig>,
-    pub upstream_tls: Option<ClientTlsConfig>,
-    pub admin_token: Option<String>,
-    pub auth_enabled: bool,
-    pub ha_storage: Option<ObjectStoreConfig>,
-    pub ha_coordinator: Option<CoordinatorConfig>,
-    pub topology_storage: Option<ObjectStoreConfig>,
-    pub default_cell_id: Option<String>,
-    pub otel: Option<OtelConfig>,
-    pub distributed: Option<DistributedConfig>,
-}
-#[derive(Clone)]
-pub struct RouterState {
-    pub directory: Arc<RouterDirectory>,
-    pub admin_token: Option<String>,
-    pub auth_enabled: bool,
-    pub otel: OtelTracer,
-    pub primary_routed: Arc<AtomicU64>,
-    pub replica_routed: Arc<AtomicU64>,
-    pub replica_fallbacks: Arc<AtomicU64>,
-    pub dist: Option<Arc<DistributedRuntime>>,
-}
-pub struct RunningRouter {
-    pub addr: SocketAddr,
-    pub tls_enabled: bool,
-    pub state: RouterState,
-    shutdown_tx: watch::Sender<bool>,
-    join_handle: tokio::task::JoinHandle<()>,
-    bg_handles: Vec<tokio::task::JoinHandle<()>>,
+const MAX_RAW_BODY_BYTES: usize = 16 << 20;
+const STD_HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+afns! {
+    async fn join_or_abort(mut h: JoinHandle<()>, timeout: Duration) { when!(tokio::time::timeout(timeout, &mut h).await.is_err() => h.abort()); }
+    pub async fn start_router_node(listen: SocketAddr, primary_url: String, replica_urls: Vec<String>) -> DbResult<RunningRouter> {
+        start_router_node_with_options(listen, primary_url, replica_urls, Default::default()).await
+    }
+    pub async fn start_router_node_with_tls(listen: SocketAddr, primary_url: String, replica_urls: Vec<String>, tls: Option<TlsConfig>, upstream_tls: Option<ClientTlsConfig>) -> DbResult<RunningRouter> {
+        start_router_node_with_options(listen, primary_url, replica_urls, RouterOptions { tls, upstream_tls, ..Default::default() }).await
+    }
+    async fn handle_tso_rpc(state: &RouterState, path: &str, hdrs: &HeaderMap, body: Body) -> Response {
+        let res: Result<Response, Response> = async {
+            let d = state.dist.as_ref().ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+            let given = header_str(hdrs, simpledb_server::internal_dist::INTERNAL_HDR_TOKEN).or_else(|| extract_bearer_token(hdrs));
+            verify_token(d.internal_token.as_deref(), state.auth_enabled, given, "internal TSO disabled: admin_token required when auth is enabled", "invalid internal TSO auth token").map_err(|m| ApiError(DbError::Unauthorized(m.into())).into_response())?;
+            let bytes = axum::body::to_bytes(body, 64 * 1024).await.map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+            if path == "/internal/tso/advance" {
+                d.tso.try_advance_local(parse_body::<TsoAdvanceRequest>(&bytes)?.min_ts).await.map_err(|e| ApiError(e).into_response())?;
+                return Ok(StatusCode::OK.into_response());
+            }
+            let (ts, count) = d.tso.allocate_batch_local(parse_body::<TsoAllocRequest>(&bytes)?.count).await.map_err(|e| ApiError(e).into_response())?;
+            Ok(mk_tso_resp(ts.as_u64(), count))
+        }.await;
+        res.unwrap_or_else(|r| r)
+    }
 }
 impl RunningRouter {
-    pub fn url(&self) -> String {
-        format!(
-            "{}://{}",
-            if self.tls_enabled { "https" } else { "http" },
-            self.addr
-        )
-    }
-    pub async fn shutdown(self) {
-        if let Some(ref d) = self.state.dist {
-            d.shutdown();
-        }
-        let _ = self.shutdown_tx.send(true);
-        let drain_ms = std::env::var("SIMPLEDB_SHUTDOWN_DRAIN_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(300);
-        let mut h = self.join_handle;
-        if tokio::time::timeout(Duration::from_millis(drain_ms), &mut h)
-            .await
-            .is_err()
-        {
-            h.abort();
-        }
-        for mut bh in self.bg_handles {
-            if tokio::time::timeout(Duration::from_secs(2), &mut bh)
-                .await
-                .is_err()
-            {
-                bh.abort();
-            }
+    fns! { pub fn url(&self) -> String { format!("{}://{}", if self.tls_enabled { "https" } else { "http" }, self.addr) } }
+    afns! {
+        pub async fn shutdown(self) {
+            if let Some(ref d) = self.state.dist { d.shutdown(); }
+            let _ = self.shutdown_tx.send(true);
+            let ms = std::env::var("SIMPLEDB_SHUTDOWN_DRAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+            join_or_abort(self.join_handle, Duration::from_millis(ms)).await;
+            for bh in self.bg_handles { join_or_abort(bh, Duration::from_secs(2)).await; }
         }
     }
 }
-pub async fn start_router_node(
-    listen: SocketAddr,
-    primary_url: String,
-    replica_urls: Vec<String>,
-) -> DbResult<RunningRouter> {
-    start_router_node_with_options(listen, primary_url, replica_urls, RouterOptions::default())
-        .await
-}
-pub async fn start_router_node_with_tls(
-    listen: SocketAddr,
-    primary_url: String,
-    replica_urls: Vec<String>,
-    tls: Option<TlsConfig>,
-    upstream_tls: Option<ClientTlsConfig>,
-) -> DbResult<RunningRouter> {
-    start_router_node_with_options(
-        listen,
-        primary_url,
-        replica_urls,
-        RouterOptions {
-            tls,
-            upstream_tls,
-            ..RouterOptions::default()
-        },
-    )
-    .await
-}
-pub async fn start_router_node_with_options(
-    listen: SocketAddr,
-    primary_url: String,
-    replica_urls: Vec<String>,
-    opts: RouterOptions,
-) -> DbResult<RunningRouter> {
-    let tls_acceptor = opts.tls.as_ref().map(build_tls_acceptor).transpose()?;
-    let (tls_enabled, (tx, rx), mut bg_handles) =
-        (tls_acceptor.is_some(), watch::channel(false), Vec::new());
-    let directory = RouterDirectory::new_with_tls_and_shutdown(
-        CellPool::new(
-            opts.default_cell_id.unwrap_or_else(|| "default".into()),
-            primary_url,
-            replica_urls,
-        ),
-        opts.upstream_tls.as_ref(),
-        rx.clone(),
-    )?;
-    let otel = match opts.otel {
-        Some(cfg) => {
-            let (t, h) =
-                OtelTracer::spawn_with_handle(cfg, build_http_client(None, 4, 5)?, rx.clone());
-            if let Some(h) = h {
-                bg_handles.push(h);
-            }
-            t
-        }
-        None => OtelTracer::disabled("simpledb-router"),
-    };
-    let listener = TcpListener::bind(listen)
-        .await
-        .map_err(|e| DbError::Internal(format!("router bind {listen}: {e}")))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| DbError::Internal(format!("router local_addr: {e}")))?;
-    let bound_url = format!("{}://{addr}", if tls_enabled { "https" } else { "http" });
-
-    let dist = if let Some(dcfg) = opts.distributed.clone().filter(|d| d.enabled) {
-        let rpc_client = build_http_client(opts.upstream_tls.as_ref(), 30, 3)?;
-        let cat_store: Arc<dyn GlobalCatalogStore> = match &opts.ha_coordinator {
-            // R2-SEC-5: Fail closed when etcd is explicitly configured (prevent silent split-brain!).
-            Some(CoordinatorConfig::Etcd(ecfg)) => EtcdGlobalCatalog::connect(ecfg).await?,
-            _ => MemoryGlobalCatalog::new(),
+afns! {
+    pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: String, replica_urls: Vec<String>, opts: RouterOptions) -> DbResult<RunningRouter> {
+        let tls_acc = opts.tls.as_ref().map(build_tls_acceptor).transpose()?;
+        let (tls_enabled, (tx, rx), mut bg) = (tls_acc.is_some(), watch::channel(false), Vec::new());
+        let cell = CellPool::new(opts.default_cell_id.unwrap_or_else(|| "default".into()), primary_url, replica_urls);
+        let dir = RouterDirectory::new_with_tls_and_shutdown(cell, opts.upstream_tls.as_ref(), rx.clone())?;
+        let otel = match opts.otel {
+            Some(c) => { let (t, h) = OtelTracer::spawn_with_handle(c, build_http_client(None, 4, 5)?, rx.clone()); bg.extend(h); t }
+            None => OtelTracer::disabled("simpledb-router"),
         };
-        let cat_cache = GlobalCatalogCache::new(cat_store);
-        let _ = cat_cache.refresh().await;
+        let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
+        let addr = listener.local_addr().map_err(|e| int_err(format!("local_addr: {e}")))?;
+        let bound_url = resolve_bound_url(opts.advertise_url.as_deref(), &opts.ha_coordinator, opts.distributed.as_ref(), addr, tls_enabled)?;
+        let dist = if let Some(dcfg) = opts.distributed.clone().filter(|d| d.enabled) {
+            let rpc = build_http_client(opts.upstream_tls.as_ref(), 30, 3)?;
+            let tok = dcfg.internal_auth_token.clone().or_else(|| opts.admin_token.clone());
+            let (ec, etcd) = match &opts.ha_coordinator {
+                Some(CoordinatorConfig::Etcd(e)) => (Some(e.clone()), Some(EtcdGlobalCatalog::connect(e).await?)),
+                _ => (None, None),
+            };
+            let tso_cli = crate::control::build_tso_client(opts.upstream_tls.as_ref())?;
+            let boot = mk_bootstrap(etcd.clone(), dir.clone(), rpc.clone(), tso_cli, tok.clone());
+            let on = (!opts.auth_enabled || tok.is_some()) && tok.as_deref() != Some("");
+            let cat_store: Arc<dyn GlobalCatalogStore> = match etcd.clone() {
+                Some(st) => {
+                    if on {
+                        let dom = st.bootstrap_identity(&uuid::Uuid::new_v4().to_string()).await?;
+                        st.verify_bootstrap(&boot.bind(&dom, &dcfg.tso_mode).await?).await?;
+                    }
+                    st
+                }
+                None => { if on { boot.bind("cell", &dcfg.tso_mode).await?; } boot.clone() }
+            };
+            let cat = GlobalCatalogCache::new(cat_store);
+            if on { cat.refresh().await?; if let Some(st) = etcd { bg.push(st.subscribe_with_shutdown(&cat, rx.clone())); } }
+            let tso = crate::control::RouterClock::start(boot, dcfg.clone(), ec, bound_url).await?;
+            Some(DistributedRuntime::new(dcfg, dir.clone(), cat, tso, rpc, tok))
+        } else { None };
+        let state = mk_router_state(dir, opts.admin_token, opts.auth_enabled, otel, dist);
+        let app = build_router_app(Arc::new(state.clone()));
+        if let Some(ref cfg) = opts.topology_storage {
+            match simpledb_storage::ObjectStoreClient::new(cfg) {
+                Ok(store) => {
+                    state.directory.set_topology_store(store);
+                    let _ = state.directory.sync_topology_from_store().await;
+                    let d = state.directory.clone();
+                    bg.push(spawn_poller(rx.clone(), Duration::from_secs(2), true, move || {
+                        let d = d.clone();
+                        async move { let _ = d.sync_topology_from_store().await; }
+                    }));
+                }
+                Err(e) => tracing::warn!("Router topology_storage init failed: {e}"),
+            }
+        }
+        if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
+            let cid = state.directory.default_cell.cell_id.clone();
+            bg.extend(state.directory.ensure_cell_ha_watcher(cid, opts.ha_storage, opts.ha_coordinator).await);
+        }
+        let join_handle = tokio::spawn(serve_axum_with_optional_tls(listener, app, tls_acc, rx));
+        Ok(mk_running_router(addr, tls_enabled, state, tx, join_handle, bg))
+    }
+}
 
-        let tso_client = match &dcfg.tso_mode {
-            TsoMode::Remote { endpoints } if !endpoints.is_empty() => TsoBatchClient::from_remote(
-                rpc_client.clone(),
-                endpoints[0].clone(),
-                dcfg.internal_auth_token
-                    .clone()
-                    .or_else(|| opts.admin_token.clone()),
-                dcfg.tso_batch_wait_us,
-            ),
-            _ => {
-                // Embedded TSO Leader: fail closed if etcd is explicitly configured and unavailable.
-                match &opts.ha_coordinator {
-                    Some(CoordinatorConfig::Etcd(ecfg)) => {
-                        match EtcdTsoBackend::connect(ecfg, &bound_url, 6).await {
-                            Ok(backend) => {
-                                let srv = TsoServer::start(backend, dcfg.tso_window_ms).await?;
-                                TsoBatchClient::from_local(srv, dcfg.tso_batch_wait_us)
-                            }
-                            Err(claim_err) => {
-                                if let Some(leader_url) =
-                                    EtcdTsoBackend::read_leader_url(ecfg).await?
-                                {
-                                    TsoBatchClient::from_remote(
-                                        rpc_client.clone(),
-                                        leader_url,
-                                        dcfg.internal_auth_token
-                                            .clone()
-                                            .or_else(|| opts.admin_token.clone()),
-                                        dcfg.tso_batch_wait_us,
-                                    )
-                                } else {
-                                    return Err(claim_err);
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        let srv =
-                            TsoServer::start(MemoryTsoBackend::new(0), dcfg.tso_window_ms).await?;
-                        TsoBatchClient::from_local(srv, dcfg.tso_batch_wait_us)
-                    }
+fns! {
+    fn resolve_bound_url(adv: Option<&str>, ha: &Option<CoordinatorConfig>, dist: Option<&DistributedConfig>, addr: SocketAddr, tls: bool) -> DbResult<String> {
+        if let Some(u) = adv.map(str::trim).filter(|u| !u.is_empty()) { return Ok(norm_url(u)); }
+        let etcd_dist = matches!(ha, Some(CoordinatorConfig::Etcd(_))) && dist.is_some_and(|d| d.enabled);
+        let msg = format!("router on unspecified address '{addr}' with etcd distributed mode requires --advertise-url");
+        bail_if!(etcd_dist && addr.ip().is_unspecified(), sem_err(msg));
+        Ok(format!("{}://{addr}", if tls { "https" } else { "http" }))
+    }
+    fn mk_bootstrap(etcd: Option<Arc<EtcdGlobalCatalog>>, directory: Arc<RouterDirectory>, client: reqwest::Client, tso_client: reqwest::Client, token: Option<String>) -> Arc<crate::control::Bootstrap> {
+        Arc::new(crate::control::Bootstrap { observed_ts: Default::default(), etcd, directory, client, tso_client, token })
+    }
+    fn mk_router_state(directory: Arc<RouterDirectory>, admin_token: Option<String>, auth_enabled: bool, otel: OtelTracer, dist: Option<Arc<DistributedRuntime>>) -> RouterState {
+        RouterState { directory, admin_token, auth_enabled, otel, primary_routed: Default::default(), replica_routed: Default::default(), replica_fallbacks: Default::default(), dist }
+    }
+    fn mk_running_router(addr: SocketAddr, tls_enabled: bool, state: RouterState, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>>) -> RunningRouter {
+        RunningRouter { addr, tls_enabled, state, shutdown_tx, join_handle, bg_handles }
+    }
+    fn raw_body_limit(path: &str) -> usize {
+        if path == "/v1/router/distributed/restore" || path.starts_with("/v1/admin/import") || path.starts_with("/v1/dump") || path.starts_with("/internal/tenant/import") {
+            crate::archive::LIMIT
+        } else { MAX_RAW_BODY_BYTES }
+    }
+    fn stream_upstream_body(up: reqwest::Response, evict: Option<Arc<NodeTarget>>) -> Body {
+        let st = Box::pin(up.bytes_stream());
+        Body::from_stream(futures::stream::try_unfold((st, evict), |(mut st, evict)| async move {
+            match tokio::time::timeout(Duration::from_secs(60), st.next()).await {
+                Ok(Some(Ok(chunk))) => Ok(Some((chunk, (st, evict)))),
+                Ok(Some(Err(e))) => {
+                    if let Some(ref t) = evict { t.healthy.store(false, Ordering::Release); }
+                    Err(std::io::Error::other(e))
+                }
+                Ok(None) => Ok(None),
+                Err(_) => {
+                    if let Some(ref t) = evict { t.healthy.store(false, Ordering::Release); }
+                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream response body chunk timed out"))
                 }
             }
-        };
-
-        let tok = dcfg
-            .internal_auth_token
-            .clone()
-            .or_else(|| opts.admin_token.clone());
-        Some(DistributedRuntime::new(
-            dcfg,
-            directory.clone(),
-            cat_cache,
-            tso_client,
-            rpc_client,
-            tok,
-        ))
-    } else {
-        None
-    };
-
-    let state = RouterState {
-        directory,
-        admin_token: opts.admin_token,
-        auth_enabled: opts.auth_enabled,
-        otel,
-        primary_routed: Arc::new(AtomicU64::new(0)),
-        replica_routed: Arc::new(AtomicU64::new(0)),
-        replica_fallbacks: Arc::new(AtomicU64::new(0)),
-        dist,
-    };
-    let ui_routes = Router::new()
-        .route("/ui", get(handle_ui_index))
-        .route("/ui/", get(handle_ui_index))
-        .route("/ui/{*path}", get(handle_ui_wildcard))
-        .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
-    let app = Router::new()
-        .merge(ui_routes)
-        .fallback(any(handle_proxy))
-        .layer(tower_http::decompression::RequestDecompressionLayer::new())
-        .layer(CorsLayer::permissive())
-        .with_state(state.clone());
-    if let Some(ref topo_cfg) = opts.topology_storage {
-        match simpledb_storage::ObjectStoreClient::new(topo_cfg) {
-            Ok(store) => {
-                state.directory.set_topology_store(store);
-                let _ = state.directory.sync_topology_from_store().await;
-                let (sync_dir, mut sync_rx) = (state.directory.clone(), rx.clone());
-                bg_handles.push(tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(2), Duration::from_secs(2));
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop { tokio::select! { r = sync_rx.changed() => if r.is_err() || *sync_rx.borrow() { break; }, _ = ticker.tick() => { let _ = sync_dir.sync_topology_from_store().await; } } } }));
+        }))
+    }
+    fn build_router_app(state: Arc<RouterState>) -> Router {
+        let ui = Router::new().route("/ui", get(handle_ui_index)).route("/ui/", get(handle_ui_index)).route("/ui/{*path}", get(handle_ui_wildcard))
+            .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
+        Router::new().merge(ui).fallback(any(handle_proxy)).layer(RequestDecompressionLayer::new()).layer(middleware::from_fn(limit_raw_body)).layer(CorsLayer::permissive()).with_state(state)
+    }
+    fn json_err(sc: StatusCode, code: u16, sql_state: &str, msg: &str, retryable: bool) -> Response {
+        (sc, Json(json!({ "error": { "code": code, "sql_state": sql_state, "message": msg, "retryable": retryable } }))).into_response()
+    }
+    fn busy_json(msg: &str) -> Response { json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", msg, true) }
+    /// BUG-45a: reject relative/protocol-relative/control-char URIs to prevent SSRF or token leaks.
+    pub fn is_safe_proxy_path(pq: &str) -> bool { pq.starts_with('/') && !pq.starts_with("//") && !pq.bytes().any(|b| b < 0x20 || b == 0x7f) }
+    fn verify_token(expected: Option<&str>, auth_enabled: bool, given: Option<&str>, missing: &'static str, bad: &'static str) -> Result<(), &'static str> {
+        match expected { Some("") => Err(bad), Some(exp) if !given.is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())) => Err(bad), None if auth_enabled => Err(missing), _ => Ok(()) }
+    }
+    fn api_json(res: DbResult<Value>) -> Response { match res { Ok(v) => Json(v).into_response(), Err(e) => ApiError(e).into_response() } }
+    fn parse_read_pref(headers: &HeaderMap, default: ReadPreference) -> ReadPreference {
+        match header_str(headers, HDR_READ_PREFERENCE) {
+            Some(s) if s.eq_ignore_ascii_case("primary") => ReadPreference::Primary,
+            Some(s) if s.eq_ignore_ascii_case("replica") => ReadPreference::Replica,
+            Some(s) if s.eq_ignore_ascii_case("replica_prefer") => ReadPreference::ReplicaPrefer,
+            _ => default,
+        }
+    }
+    pub fn is_hop_by_hop_header(name: &str, nominated: &HashSet<String>) -> bool { STD_HOP_BY_HOP.contains(&name) || nominated.contains(name) }
+    fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+        for name in connection_nominated_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes()))) {
+            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) { headers.remove(hn); }
+        }
+        for name in STD_HOP_BY_HOP { headers.remove(name); }
+    }
+    fn extract_global_tx_id(headers: &HeaderMap, body: &Bytes) -> Option<String> {
+        let val = serde_json::from_slice::<Value>(body).ok();
+        req_tx_id(headers, val.as_ref()).filter(|id| id.starts_with(GLOBAL_TX_PREFIX)).map(str::to_owned)
+    }
+    fn finish_dist_resp(mut resp: Response, lsn: Lsn, ms: f64, key: Option<&crate::replay::ReplayKey>, routed_via: bool) -> DbResult<Option<Response>> {
+        attach_db_headers(&mut resp, lsn, NodeRole::Router, ms);
+        if key.is_some_and(|k| k.replayed()) { resp.headers_mut().insert("x-idempotency-replayed", HeaderValue::from_static("true")); }
+        if routed_via { resp.headers_mut().insert("x-db-routed-via", HeaderValue::from_static("simpledb-router-dist")); }
+        Ok(Some(resp))
+    }
+    fn build_health_resp(state: &RouterState, path: &str) -> Response {
+        let topo = state.directory.default_cell.snapshot();
+        let ph = topo.primary.healthy.load(Ordering::Acquire);
+        let hr = topo.replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).count();
+        let ready = ph || hr > 0;
+        let sc = if path == "/v1/ready" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+        (sc, Json(json!({
+            "status": if ready { "ok" } else { "degraded" }, "role": NodeRole::Router, "primary_url": topo.primary.url,
+            "primary_healthy": ph, "primary_lsn": topo.primary.visible_lsn.load(Ordering::Acquire),
+            "healthy_replicas": hr, "total_replicas": topo.replicas.len(),
+            "primary_routed": state.primary_routed.load(Ordering::Relaxed),
+            "replica_routed": state.replica_routed.load(Ordering::Relaxed),
+            "replica_fallbacks": state.replica_fallbacks.load(Ordering::Relaxed),
+        }))).into_response()
+    }
+    fn build_metrics_resp(state: &RouterState) -> Response {
+        let mut text = String::new();
+        for (n, c) in [("router_primary_requests_total", &state.primary_routed), ("router_replica_requests_total", &state.replica_routed), ("router_replica_fallbacks_total", &state.replica_fallbacks)] {
+            let _ = writeln!(text, "simpledb_{n} {}", c.load(Ordering::Relaxed));
+        }
+        if let Some(ref d) = state.dist {
+            for (n, c) in [("tx_1pc_total", &d.tx_1pc_total), ("tx_2pc_async_total", &d.tx_2pc_async_total), ("tx_2pc_classic_total", &d.tx_2pc_classic_total), ("tx_retries_total", &d.tx_retries_total), ("locks_resolved_total", &d.locks_resolved_total), ("partial_agg_total", &d.partial_agg_total), ("splits_total", &d.splits_total)] {
+                let _ = writeln!(text, "simpledb_dist_{n} {}", c.load(Ordering::Relaxed));
             }
-            Err(e) => tracing::warn!("Router topology_storage init failed: {e}"),
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "text/plain; version=0.0.4; charset=utf-8").body(Body::from(text)).unwrap()
+    }
+    fn apply_upsert_cell(draft: &mut crate::pool::PersistedRouterTopology, cid: &str, purl: &str, rurls: &[String], ha_s: &Option<ObjectStoreConfig>, ha_c: &Option<CoordinatorConfig>) {
+        let reps: Vec<_> = rurls.iter().filter(|u| u.as_str() != purl).cloned().collect();
+        if let Some(ex) = draft.cells.iter_mut().find(|c| c.cell_id == cid) {
+            (ex.primary_url, ex.replica_urls) = (purl.into(), reps);
+            if ha_s.is_some() || ha_c.is_some() { (ex.ha_storage, ex.ha_coordinator) = (ha_s.clone(), ha_c.clone()); }
+        } else {
+            draft.cells.push(PersistedCellSpec { cell_id: cid.into(), primary_url: purl.into(), primary_term: 0, replica_urls: reps, ha_storage: ha_s.clone(), ha_coordinator: ha_c.clone() });
+            draft.cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
         }
     }
-    if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
-        let def_cid = state.directory.default_cell.cell_id.clone();
-        if let Some(jh) = state
-            .directory
-            .ensure_cell_ha_watcher(def_cid, opts.ha_storage, opts.ha_coordinator)
-            .await
-        {
-            bg_handles.push(jh);
-        }
+    fn apply_set_primary(sp: &mut PersistedCellSpec, purl: &str, term: Option<u64>) -> (bool, bool) {
+        if let Some(t) = term {
+            ret_if!(t < sp.primary_term || (t == sp.primary_term && sp.primary_term > 0 && sp.primary_url != purl), (false, false));
+            ret_if!(sp.primary_url == purl && sp.primary_term == t, (false, true));
+            sp.primary_term = t;
+        } else if sp.primary_url == purl { return (false, true); }
+        let was_rep = sp.replica_urls.iter().any(|u| u == purl);
+        let old_p = std::mem::replace(&mut sp.primary_url, purl.into());
+        sp.replica_urls.retain(|u| u != purl);
+        when!(was_rep && !old_p.is_empty() && !sp.replica_urls.iter().any(|u| u == &old_p) => sp.replica_urls.push(old_p));
+        (true, true)
     }
-    let join_handle = tokio::spawn(serve_axum_with_optional_tls(
-        listener,
-        app,
-        tls_acceptor,
-        rx,
-    ));
-    Ok(RunningRouter {
-        addr,
-        tls_enabled,
-        state,
-        shutdown_tx: tx,
-        join_handle,
-        bg_handles,
+    fn apply_replica_mut(sp: &mut PersistedCellSpec, rurl: &str, is_add: bool) -> (bool, bool) {
+        let ex = sp.replica_urls.iter().any(|u| u == rurl);
+        let ch = if is_add && sp.primary_url != rurl && !ex { sp.replica_urls.push(rurl.into()); true }
+        else if !is_add && ex { sp.replica_urls.retain(|u| u != rurl); true } else { false };
+        (ch, ex)
+    }
+    pub fn decide_routing(path: &str, query: Option<&str>, headers: &HeaderMap, body: &Bytes) -> (bool, ReadPreference, Option<Lsn>) {
+        let ineligible = !matches!(path, "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema")
+            || headers.contains_key("x-db-session-id") || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty());
+        ret_if!(ineligible, (false, ReadPreference::Primary, None));
+        let (read_pref, min_hdr, as_of_hdr) = (parse_read_pref(headers, ReadPreference::Auto), extract_u64_header(headers, HDR_MIN_LSN), extract_u64_header(headers, HDR_AS_OF_LSN));
+        ret_if!(read_pref == ReadPreference::Primary, (false, read_pref, min_hdr));
+        if path == "/v1/schema" {
+            let qp = |k| query?.split('&').find_map(|p| p.split_once('=').filter(|&(a, b)| a == k && !b.is_empty()).map(|(_, b)| b));
+            ret_if!(qp("tx_id").is_some(), (false, ReadPreference::Primary, None));
+            let lsn = [min_hdr, qp("min_lsn").and_then(|v| v.parse().ok()), as_of_hdr, qp("as_of_lsn").and_then(|v| v.parse().ok())].into_iter().flatten().max();
+            return (true, read_pref, lsn);
+        }
+        let ro_hdr = matches!(path, "/v1/query" | "/v1/query/stream") && header_str(headers, HDR_READONLY).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if let Ok(peek) = serde_json::from_slice::<RoutingPeek<'_>>(body) {
+            ret_if!(peek.tx_id.as_deref().is_some_and(|s| !s.is_empty()), (false, ReadPreference::Primary, None));
+            let min_lsn = [min_hdr, peek.min_lsn, as_of_hdr, peek.as_of_lsn].into_iter().flatten().max();
+            if path == "/v1/query/batch" {
+                let ro = peek.queries.as_ref().is_some_and(|qs| !qs.is_empty() && qs.iter().all(|q| q.sql.as_deref().is_some_and(|s| classify_sql(s) == StatementKind::ReadOnly)));
+                return (ro, read_pref, min_lsn);
+            }
+            if let Some(sql) = peek.sql.as_deref() { return (classify_sql(sql) == StatementKind::ReadOnly, read_pref, min_lsn); }
+            ret_if!(ro_hdr, (true, read_pref, min_lsn));
+        }
+        (false, ReadPreference::Primary, min_hdr)
+    }
+    fn mk_begin_req(isolation: IsolationLevel, read_only: bool) -> BeginTxRequest {
+        BeginTxRequest { isolation: Some(isolation), read_only: Some(read_only) }
+    }
+    fn mk_tso_resp(first_ts: u64, count: u32) -> Response {
+        Json(TsoAllocResponse { first_ts, count }).into_response()
+    }
+    fn mk_rb_resp() -> Response {
+        Json(RollbackTxResponse { rolled_back: true }).into_response()
+    }
+}
+async fn limit_raw_body(req: Request, next: Next) -> Response {
+    let limit = raw_body_limit(req.uri().path());
+    if let Some(cl) = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > limit
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {limit} bytes"),
+        )
+            .into_response();
+    }
+    let req = req.map(|b| {
+        Body::from_stream(futures::stream::try_unfold(
+            (b.into_data_stream(), 0usize),
+            move |(mut st, mut seen)| async move {
+                match st.next().await {
+                    Some(Ok(chunk)) => {
+                        seen = seen.saturating_add(chunk.len());
+                        if seen > limit {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("raw request body exceeds {limit} bytes"),
+                            ));
+                        }
+                        Ok(Some((chunk, (st, seen))))
+                    }
+                    Some(Err(e)) => Err(std::io::Error::other(e)),
+                    None => Ok(None),
+                }
+            },
+        ))
+    });
+    next.run(req).await
+}
+async fn drain_body(resp: Response) {
+    let mut st = resp.into_body().into_data_stream();
+    let mut n = 0usize;
+    let _ = tokio::time::timeout(Duration::from_millis(50), async {
+        while n <= 4096 {
+            match st.next().await {
+                Some(Ok(c)) => n = n.saturating_add(c.len()),
+                _ => break,
+            }
+        }
     })
-}
-fn json_err(
-    status: StatusCode,
-    code: u16,
-    sql_state: &str,
-    msg: &str,
-    retryable: bool,
-) -> Response {
-    (status, axum::Json(serde_json::json!({ "error": { "code": code, "sql_state": sql_state, "message": msg, "retryable": retryable } }))).into_response()
-}
-/// BUG-45a: reject relative/protocol-relative/control-char URIs so `format!("{}{}", target.url, pq)` can never SSRF or leak Bearer tokens.
-pub fn is_safe_proxy_path(pq: &str) -> bool {
-    pq.starts_with('/') && !pq.starts_with("//") && !pq.bytes().any(|b| b < 0x20 || b == 0x7f)
+    .await;
 }
 fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
     serde_json::from_slice(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid body: {e}")).into_response())
 }
-#[derive(Deserialize)]
-struct UpsertCellReq {
-    cell_id: String,
-    primary_url: String,
-    #[serde(default)]
-    replica_urls: Vec<String>,
-    #[serde(default)]
-    ha_storage: Option<ObjectStoreConfig>,
-    #[serde(default)]
-    ha_coordinator: Option<CoordinatorConfig>,
+fn req_tx_id<'a>(headers: &'a HeaderMap, body: Option<&'a Value>) -> Option<&'a str> {
+    body.and_then(|v| v.get("tx_id")?.as_str())
+        .or_else(|| header_str(headers, HDR_TX_ID))
 }
-#[derive(Deserialize)]
-struct SetPrimaryReq {
-    primary_url: String,
-    #[serde(default)]
-    term: Option<u64>,
-}
-#[derive(Deserialize)]
-struct ReplicaUrlReq {
-    url: String,
-}
-#[derive(Deserialize)]
-struct BindTenantCellReq {
-    cell_id: String,
-}
-fn check_router_control_auth(state: &RouterState, headers: &HeaderMap) -> Option<Response> {
-    if state.admin_token.is_none() && state.auth_enabled {
-        return Some(json_err(
-            StatusCode::UNAUTHORIZED,
-            1045,
-            "28000",
-            "router control endpoints disabled: admin_token required when auth is enabled",
-            false,
-        ));
-    }
-    if let Some(exp) = &state.admin_token
-        && (exp.is_empty()
-            || !extract_bearer_token(headers)
-                .is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())))
-    {
-        return Some(json_err(
-            StatusCode::UNAUTHORIZED,
-            1045,
-            "28000",
-            "invalid or missing router admin token",
-            false,
-        ));
-    }
-    None
-}
-async fn handle_router_control(
-    state: &RouterState,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> Option<Response> {
-    if !path.starts_with("/v1/router/") {
-        return None;
-    }
-    if let Some(unauth) = check_router_control_auth(state, headers) {
-        return Some(unauth);
-    }
-    let cas_err = |e: DbError| {
-        json_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            1205,
-            "HY000",
-            &e.to_string(),
-            true,
-        )
-    };
-    if path == "/v1/router/topology" && *method == Method::GET {
-        if state.directory.has_topology_store()
-            && let Err(e) = state.directory.sync_topology_from_store().await
-        {
-            return Some(json_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                1205,
-                "HY000",
-                &format!("failed to sync topology from store: {e}"),
-                true,
-            ));
-        }
-        return Some(axum::Json(state.directory.topology_view()).into_response());
-    }
-    if path == "/v1/router/cells" && *method == Method::POST {
-        let req: UpsertCellReq = match parse_body(body) {
-            Ok(r) => r,
-            Err(r) => return Some(r),
-        };
-        let (cid, purl, rurls, ha_s, ha_c) = (
-            req.cell_id,
-            req.primary_url.trim_end_matches('/').to_string(),
-            req.replica_urls
-                .into_iter()
-                .map(|u| u.trim_end_matches('/').to_string())
-                .collect::<Vec<_>>(),
-            req.ha_storage,
-            req.ha_coordinator,
-        );
-        if let Err(e) = state
-            .directory
-            .cas_mutate_draft(|draft| {
-                let reps: Vec<String> = rurls.iter().filter(|u| *u != &purl).cloned().collect();
-                if let Some(ex) = draft.cells.iter_mut().find(|c| c.cell_id == cid) {
-                    ex.primary_url = purl.clone();
-                    ex.replica_urls = reps;
-                    if ha_s.is_some() || ha_c.is_some() {
-                        ex.ha_storage = ha_s.clone();
-                        ex.ha_coordinator = ha_c.clone();
-                    }
-                } else {
-                    draft.cells.push(PersistedCellSpec {
-                        cell_id: cid.clone(),
-                        primary_url: purl.clone(),
-                        primary_term: 0,
-                        replica_urls: reps,
-                        ha_storage: ha_s.clone(),
-                        ha_coordinator: ha_c.clone(),
-                    });
-                    draft.cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
-                }
-            })
-            .await
-        {
-            return Some(cas_err(e));
-        }
-        let Some(pool) = state.directory.get_cell(&cid) else {
-            return Some(json_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                1105,
-                "HY000",
-                "upserted cell missing after commit",
-                true,
-            ));
-        };
-        if ha_s.is_some() || ha_c.is_some() {
-            let _ = state
-                .directory
-                .ensure_cell_ha_watcher(cid, ha_s, ha_c)
-                .await;
-        }
-        state.directory.probe_cell(&pool).await;
-        return Some((StatusCode::CREATED, axum::Json(pool.view())).into_response());
-    }
-    if let Some(rest) = path.strip_prefix("/v1/router/cells/") {
-        if let Some(cid) = rest.strip_suffix("/primary")
-            && *method == Method::PUT
-        {
-            let req: SetPrimaryReq = match parse_body(body) {
-                Ok(r) => r,
-                Err(r) => return Some(r),
-            };
-            let (purl, term) = (req.primary_url.trim_end_matches('/').to_string(), req.term);
-            let updated_opt = match state
-                .directory
-                .cas_mutate_draft_if_changed(|draft| {
-                    let Some(spec) = draft.cells.iter_mut().find(|c| c.cell_id == cid) else {
-                        return (false, None);
-                    };
-                    if let Some(t) = term {
-                        if t < spec.primary_term
-                            || (t == spec.primary_term
-                                && spec.primary_term > 0
-                                && spec.primary_url != purl)
-                        {
-                            return (false, Some(false));
-                        }
-                        if spec.primary_url == purl && spec.primary_term == t {
-                            return (false, Some(true));
-                        }
-                        spec.primary_term = t;
-                    } else if spec.primary_url == purl {
-                        return (false, Some(true));
-                    }
-                    let was_rep = spec.replica_urls.iter().any(|u| u == &purl);
-                    let old_p = std::mem::replace(&mut spec.primary_url, purl.clone());
-                    spec.replica_urls.retain(|u| u != &purl);
-                    if was_rep
-                        && !old_p.is_empty()
-                        && !spec.replica_urls.iter().any(|u| u == &old_p)
-                    {
-                        spec.replica_urls.push(old_p);
-                    }
-                    (true, Some(true))
-                })
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return Some(cas_err(e)),
-            };
-            let (Some(updated), Some(pool)) = (updated_opt, state.directory.get_cell(cid)) else {
-                return Some(
-                    (StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response(),
-                );
-            };
-            if updated {
-                state.directory.probe_cell(&pool).await;
-            }
-            return Some(axum::Json(pool.view()).into_response());
-        }
-        if let Some(cid) = rest.strip_suffix("/replicas")
-            && matches!(*method, Method::POST | Method::DELETE)
-        {
-            let req: ReplicaUrlReq = match parse_body(body) {
-                Ok(r) => r,
-                Err(r) => return Some(r),
-            };
-            let (rurl, is_add) = (
-                req.url.trim_end_matches('/').to_string(),
-                *method == Method::POST,
-            );
-            let existed_opt = match state
-                .directory
-                .cas_mutate_draft_if_changed(|draft| {
-                    let Some(spec) = draft.cells.iter_mut().find(|c| c.cell_id == cid) else {
-                        return (false, None);
-                    };
-                    let existed = spec.replica_urls.iter().any(|u| u == &rurl);
-                    let changed = if is_add {
-                        if spec.primary_url != rurl && !existed {
-                            spec.replica_urls.push(rurl.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    } else if existed {
-                        spec.replica_urls.retain(|u| u != &rurl);
-                        true
-                    } else {
-                        false
-                    };
-                    (changed, Some(existed))
-                })
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return Some(cas_err(e)),
-            };
-            let (Some(existed), Some(pool)) = (existed_opt, state.directory.get_cell(cid)) else {
-                return Some(
-                    (StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response(),
-                );
-            };
-            if is_add {
-                state.directory.probe_cell(&pool).await;
-            }
-            let resp = if is_add {
-                serde_json::json!({ "added": !existed, "cell": pool.view() })
-            } else {
-                serde_json::json!({ "removed": existed, "cell": pool.view() })
-            };
-            return Some(axum::Json(resp).into_response());
-        }
-    }
-    if let Some(slug) = path
-        .strip_prefix("/v1/router/tenants/")
-        .and_then(|r| r.strip_suffix("/cell"))
-        && *method == Method::PUT
-    {
-        let req: BindTenantCellReq = match parse_body(body) {
-            Ok(r) => r,
-            Err(r) => return Some(r),
-        };
-        let target_cid = req.cell_id;
-        let ok = match state
-            .directory
-            .cas_mutate_draft_if_changed(|draft| {
-                if !draft.cells.iter().any(|c| c.cell_id == target_cid) {
-                    return (false, false);
-                }
-                let ch = draft.tenant_bindings.get(slug).map(String::as_str)
-                    != Some(target_cid.as_str());
-                if ch {
-                    draft
-                        .tenant_bindings
-                        .insert(slug.to_string(), target_cid.clone());
-                }
-                (ch, true)
-            })
-            .await
-        {
-            Ok(b) => b,
-            Err(e) => return Some(cas_err(e)),
-        };
-        if !ok {
-            return Some(
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("cell '{target_cid}' not found"),
-                )
-                    .into_response(),
-            );
-        }
-        return Some(
-            axum::Json(serde_json::json!({ "tenant": slug, "cell_id": target_cid }))
-                .into_response(),
-        );
-    }
-    Some((StatusCode::NOT_FOUND, "unknown router control route").into_response())
-}
-async fn handle_proxy(State(state): State<RouterState>, req: Request) -> Response {
-    let (mut parts, body) = req.into_parts();
-    let (pq, path) = (
-        parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/"),
-        parts.uri.path(),
-    );
-    if !is_safe_proxy_path(pq) {
-        return (StatusCode::BAD_REQUEST, "invalid proxy request path").into_response();
-    }
-    if path == "/v1/health" || path == "/v1/ready" {
-        let topo = state.directory.default_cell.snapshot();
-        let (ph, hr) = (
-            topo.primary.healthy.load(Ordering::Acquire),
-            topo.replicas
-                .iter()
-                .filter(|r| {
-                    r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)
-                })
-                .count(),
-        );
-        let ready = ph || hr > 0;
-        let sc = if path == "/v1/ready" && !ready {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::OK
-        };
-        return (sc, axum::Json(serde_json::json!({ "status": if ready { "ok" } else { "degraded" }, "role": NodeRole::Router, "primary_url": topo.primary.url, "primary_healthy": ph, "primary_lsn": topo.primary.visible_lsn.load(Ordering::Acquire), "healthy_replicas": hr, "total_replicas": topo.replicas.len(), "primary_routed": state.primary_routed.load(Ordering::Relaxed), "replica_routed": state.replica_routed.load(Ordering::Relaxed), "replica_fallbacks": state.replica_fallbacks.load(Ordering::Relaxed) }))).into_response();
-    }
-    if path == "/v1/metrics" {
-        let mut text = format!(
-            "simpledb_router_primary_requests_total {}\nsimpledb_router_replica_requests_total {}\nsimpledb_router_replica_fallbacks_total {}\n",
-            state.primary_routed.load(Ordering::Relaxed),
-            state.replica_routed.load(Ordering::Relaxed),
-            state.replica_fallbacks.load(Ordering::Relaxed)
-        );
-        if let Some(ref d) = state.dist {
-            text.push_str(&format!(
-                "simpledb_dist_tx_1pc_total {}\nsimpledb_dist_tx_2pc_async_total {}\nsimpledb_dist_tx_2pc_classic_total {}\nsimpledb_dist_tx_retries_total {}\nsimpledb_dist_locks_resolved_total {}\nsimpledb_dist_partial_agg_total {}\nsimpledb_dist_splits_total {}\n",
-                d.tx_1pc_total.load(Ordering::Relaxed),
-                d.tx_2pc_async_total.load(Ordering::Relaxed),
-                d.tx_2pc_classic_total.load(Ordering::Relaxed),
-                d.tx_retries_total.load(Ordering::Relaxed),
-                d.locks_resolved_total.load(Ordering::Relaxed),
-                d.partial_agg_total.load(Ordering::Relaxed),
-                d.splits_total.load(Ordering::Relaxed),
-            ));
-        }
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
-            .body(Body::from(text))
-            .unwrap();
-    }
-    // SEC-V20-3: Never proxy internal distributed Cell RPCs through the public Router port.
-    if path.starts_with("/internal/dist") {
-        return ApiError(DbError::Forbidden(
-            "internal distributed RPC endpoint is not exposed via router proxy".into(),
-        ))
-        .into_response();
-    }
-    // Embedded TSO Leader allocation & watermark-advance endpoints (BUG-V20-14 + SEC-V20-3/5).
-    if matches!(path, "/internal/tso/alloc" | "/internal/tso/advance")
-        && parts.method == Method::POST
-    {
-        let Some(ref d) = state.dist else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        match d.internal_token.as_deref() {
-            Some("") => {
-                return ApiError(DbError::Unauthorized(
-                    "internal TSO disabled: empty internal token".into(),
-                ))
-                .into_response();
-            }
-            Some(exp) => {
-                let given = header_str(
-                    &parts.headers,
-                    simpledb_server::internal_dist::INTERNAL_HDR_TOKEN,
-                )
-                .or_else(|| extract_bearer_token(&parts.headers));
-                if !given.is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())) {
-                    return ApiError(DbError::Unauthorized(
-                        "invalid internal TSO auth token".into(),
-                    ))
-                    .into_response();
-                }
-            }
-            None if state.auth_enabled => {
-                return ApiError(DbError::Unauthorized(
-                    "internal TSO disabled: admin_token required when auth is enabled".into(),
-                ))
-                .into_response();
-            }
-            None => {}
-        }
-        let Ok(body_bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        if path == "/internal/tso/advance" {
-            let Ok(req) = serde_json::from_slice::<TsoAdvanceRequest>(&body_bytes) else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            return match d.tso.try_advance_at_least(req.min_ts).await {
-                Ok(()) => StatusCode::OK.into_response(),
-                Err(e) => ApiError(e).into_response(),
-            };
-        }
-        let Ok(req) = serde_json::from_slice::<TsoAllocRequest>(&body_bytes) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        return match d.tso.allocate_batch(req.count).await {
-            Ok((first_ts, count)) => axum::Json(TsoAllocResponse {
-                first_ts: first_ts.as_u64(),
-                count,
-            })
-            .into_response(),
-            Err(e) => ApiError(e).into_response(),
-        };
-    }
-    if path == "/v1/openapi.json" {
-        return handle_openapi_json().await;
-    }
-    if path == "/v1/docs" {
-        return handle_docs_html().await;
-    }
-    // BUG-83: authenticate router control endpoints and enforce a small 1 MiB cap BEFORE decompressing/buffering.
-    if path.starts_with("/v1/router/") {
-        if let Some(unauth) = check_router_control_auth(&state, &parts.headers) {
-            return unauth;
-        }
-        let body_bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("router control request body too large or invalid: {e}"),
-                )
-                    .into_response();
-            }
-        };
-        if let Some(ctrl_resp) =
-            handle_router_control(&state, &parts.method, path, &parts.headers, &body_bytes).await
-        {
-            return ctrl_resp;
-        }
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    // BUG-135: Strip RFC 9110 §7.6.1 hop-by-hop and client `Connection:`-nominated headers ONCE
-    // before reading tenant, routing, LSN, tx, or idempotency headers so Router and upstream
-    // always act on the exact same effective headers.
-    strip_hop_by_hop_headers(&mut parts.headers);
-    let tc = TraceContext::from_headers_with_start(
-        &parts.headers,
-        Instant::now(),
-        state.otel.is_enabled(),
-    );
-    let child_tp_buf = tc.child_traceparent_bytes();
-    let child_tp = std::str::from_utf8(&child_tp_buf).unwrap();
-    let body_bytes = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("invalid request body: {e}"),
-            )
-                .into_response();
-        }
-    };
-    let (tenant, is_stream) = (
-        extract_tenant_slug(&parts.headers),
-        matches!(path, "/v1/query/stream" | "/internal/events"),
-    );
-    // Distributed v2.0 SQL & 2PC interception (zero-overhead pass-through for non-partitioned tables!).
-    if let Some(ref dist) = state.dist
-        && parts.method == Method::POST
-        && matches!(
-            path,
-            "/v1/query" | "/v1/tx/batch" | "/v1/tx/begin" | "/v1/tx/commit" | "/v1/tx/rollback"
-        )
-        && let Some(dist_resp) = try_handle_distributed(
-            dist,
-            state.auth_enabled,
-            path,
-            &parts.headers,
-            &body_bytes,
-            tenant,
-        )
-        .await
-    {
-        return dist_resp;
-    }
-    let cell = state.directory.resolve_cell(tenant);
-    let prev_primary_url = cell.primary().url.clone();
-    let (route_to_replica, read_pref, min_lsn) =
-        decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
-    let (resp, ambiguous) = forward_to_cell(
-        &state,
-        &cell,
-        &parts.method,
-        pq,
-        path,
-        &parts.headers,
-        &body_bytes,
-        tenant,
-        &tc,
-        child_tp,
-        is_stream,
-        route_to_replica,
-        read_pref,
-        min_lsn,
-    )
-    .await;
-    let safe_503 = route_to_replica
-        || parts.method == Method::GET
-        || (!ambiguous
-            && matches!(
-                path,
-                "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit"
-            )
-            && header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty()));
-    let suspended = resp.status() == StatusCode::FORBIDDEN
-        && resp.headers().get("x-db-tenant-suspended").is_some();
-    if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
-        if state.directory.has_topology_store() {
-            let _ = state.directory.sync_topology_if_stale(Instant::now()).await;
-        }
-        let new_cell = state.directory.resolve_cell(tenant);
-        if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_primary_url {
-            return forward_to_cell(
-                &state,
-                &new_cell,
-                &parts.method,
-                pq,
-                path,
-                &parts.headers,
-                &body_bytes,
-                tenant,
-                &tc,
-                child_tp,
-                is_stream,
-                route_to_replica,
-                read_pref,
-                min_lsn,
-            )
-            .await
-            .0;
-        }
-    }
-    resp
-}
-#[allow(clippy::too_many_arguments)]
-async fn forward_to_cell(
-    state: &RouterState,
-    cell: &CellPool,
-    method: &Method,
-    pq: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body_bytes: &Bytes,
-    tenant: &str,
-    tc: &TraceContext,
-    child_tp: &str,
-    is_stream: bool,
-    route_to_replica: bool,
-    read_pref: ReadPreference,
-    min_lsn: Option<Lsn>,
-) -> (Response, bool) {
-    if route_to_replica {
-        if let Some(replica) = cell.pick_replica(min_lsn) {
-            match forward_request(
-                &state.directory.client,
-                &replica,
-                method,
-                pq,
-                headers,
-                body_bytes,
-                child_tp,
-                tc.trace_id_str(),
-                is_stream,
-            )
-            .await
-            {
-                Ok(resp)
-                    if resp.status() != StatusCode::SERVICE_UNAVAILABLE
-                        || read_pref == ReadPreference::Replica =>
-                {
-                    state.replica_routed.fetch_add(1, Ordering::Relaxed);
-                    state.otel.record_span_with(
-                        tc,
-                        "router.forward",
-                        3,
-                        resp.status().is_success(),
-                        || {
-                            vec![
-                                ("db.tenant".into(), tenant.into()),
-                                ("http.route".into(), path.into()),
-                                ("simpledb.target_role".into(), "replica".into()),
-                                ("simpledb.target_url".into(), replica.url.clone()),
-                            ]
-                        },
-                    );
-                    return (resp, false);
-                }
-                Err(_) if read_pref != ReadPreference::Replica => {
-                    replica.healthy.store(false, Ordering::Release);
-                    state.replica_fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(_) if read_pref != ReadPreference::Replica => {
-                    state.replica_fallbacks.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(resp) => return (resp, false),
-                Err(e) => {
-                    replica.healthy.store(false, Ordering::Release);
-                    return (
-                        json_err(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            1205,
-                            "HY000",
-                            &format!("replica error: {e}"),
-                            true,
-                        ),
-                        !e.is_connect(),
-                    );
-                }
-            }
-        } else if read_pref == ReadPreference::Replica {
-            return (
-                json_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    1205,
-                    "HY000",
-                    "no healthy replica available for read_preference=replica",
-                    true,
-                ),
-                false,
-            );
-        }
-    }
-    let primary = cell.primary();
-    state.primary_routed.fetch_add(1, Ordering::Relaxed);
-    match forward_request(
-        &state.directory.client,
-        &primary,
-        method,
-        pq,
-        headers,
-        body_bytes,
-        child_tp,
-        tc.trace_id_str(),
-        is_stream,
-    )
-    .await
-    {
-        Ok(resp) => {
-            state.otel.record_span_with(
-                tc,
-                "router.forward",
-                3,
-                resp.status().is_success(),
-                || {
-                    vec![
-                        ("db.tenant".into(), tenant.into()),
-                        ("http.route".into(), path.into()),
-                        ("simpledb.target_role".into(), "primary".into()),
-                        ("simpledb.target_url".into(), primary.url.clone()),
-                    ]
-                },
-            );
-            (resp, false)
-        }
-        Err(e) => {
-            primary.healthy.store(false, Ordering::Release);
-            state
-                .otel
-                .record_span_with(tc, "router.forward", 3, false, || {
-                    vec![
-                        ("db.tenant".into(), tenant.into()),
-                        ("simpledb.target_role".into(), "primary".into()),
-                        ("error".into(), e.to_string()),
-                    ]
-                });
-            (
-                json_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    1205,
-                    "HY000",
-                    &format!("primary error: {e}"),
-                    true,
-                ),
-                !e.is_connect(),
-            )
-        }
-    }
-}
-fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
-    query?.split('&').find_map(|p| {
-        let (k, v) = p.split_once('=')?;
-        (k == key && !v.is_empty()).then_some(v)
-    })
-}
-#[inline]
-fn skip_json_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
-        *i += 1;
-    }
-}
-/// Reads an unescaped JSON string token (`"..."`) assuming `b` contains no backslashes (`\`).
-#[inline]
-fn read_unescaped_json_str<'a>(s: &'a str, b: &[u8], i: &mut usize) -> Option<&'a str> {
-    if b.get(*i) != Some(&b'"') {
-        return None;
-    }
-    *i += 1;
-    let start = *i;
-    while *i < b.len() {
-        let c = b[*i];
-        if c == b'"' {
-            let out = &s[start..*i];
-            *i += 1;
-            return Some(out);
-        }
-        if c < 0x20 {
-            return None;
-        }
-        *i += 1;
-    }
-    None
-}
-/// Skips any valid JSON value at `b[*i..]` assuming `b` contains no backslashes (`\`).
-fn skip_unescaped_json_value(b: &[u8], i: &mut usize) -> Option<()> {
-    skip_json_ws(b, i);
-    let first = *b.get(*i)?;
-    match first {
-        b'"' => {
-            *i += 1;
-            while *i < b.len() {
-                let c = b[*i];
-                if c == b'"' {
-                    *i += 1;
-                    return Some(());
-                }
-                if c < 0x20 {
-                    return None;
-                }
-                *i += 1;
-            }
-            None
-        }
-        b'{' | b'[' => {
-            let mut depth = 0usize;
-            let mut in_str = false;
-            while *i < b.len() {
-                let c = b[*i];
-                *i += 1;
-                if in_str {
-                    if c == b'"' {
-                        in_str = false;
-                    } else if c < 0x20 {
-                        return None;
-                    }
-                } else {
-                    match c {
-                        b'"' => in_str = true,
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.checked_sub(1)?;
-                            if depth == 0 {
-                                return Some(());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            None
-        }
-        b't' => {
-            if b.get(*i..*i + 4) == Some(b"true") {
-                *i += 4;
-                Some(())
-            } else {
-                None
-            }
-        }
-        b'f' => {
-            if b.get(*i..*i + 5) == Some(b"false") {
-                *i += 5;
-                Some(())
-            } else {
-                None
-            }
-        }
-        b'n' => {
-            if b.get(*i..*i + 4) == Some(b"null") {
-                *i += 4;
-                Some(())
-            } else {
-                None
-            }
-        }
-        b'-' | b'0'..=b'9' => {
-            *i += 1;
-            while *i < b.len() && matches!(b[*i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
-                *i += 1;
-            }
-            Some(())
-        }
-        _ => None,
-    }
-}
-/// Item 3 + BUG-121: zero-allocation, strictly depth-1 JSON SQL peek for `/v1/query` &
-/// `/v1/query/stream` bodies without escapes (`\`), duplicate `"sql"`, or top-level
-/// `tx_id`/`min_lsn`/`as_of_lsn` fields. Falls back cleanly to `serde_json` on any complex input.
-fn fast_peek_query_sql(body: &[u8]) -> Option<&str> {
-    if body.len() > 4096 || body.contains(&b'\\') {
-        return None;
-    }
-    let s = std::str::from_utf8(body).ok()?;
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    skip_json_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    let mut sql: Option<&str> = None;
-    let mut first = true;
-    loop {
-        skip_json_ws(b, &mut i);
-        if b.get(i) == Some(&b'}') {
-            i += 1;
-            break;
-        }
-        if !first {
-            if b.get(i) != Some(&b',') {
-                return None;
-            }
-            i += 1;
-            skip_json_ws(b, &mut i);
-        }
-        first = false;
-        let key = read_unescaped_json_str(s, b, &mut i)?;
-        if matches!(key, "tx_id" | "min_lsn" | "as_of_lsn") {
-            return None;
-        }
-        skip_json_ws(b, &mut i);
-        if b.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        skip_json_ws(b, &mut i);
-        if key == "sql" {
-            if sql.is_some() {
-                return None;
-            }
-            sql = Some(read_unescaped_json_str(s, b, &mut i)?);
-        } else {
-            skip_unescaped_json_value(b, &mut i)?;
-        }
-    }
-    skip_json_ws(b, &mut i);
-    if i != b.len() {
-        return None;
-    }
-    sql
-}
-pub fn decide_routing(
-    path: &str,
-    query: Option<&str>,
-    headers: &HeaderMap,
-    body: &Bytes,
-) -> (bool, ReadPreference, Option<Lsn>) {
-    if !matches!(
-        path,
-        "/v1/query" | "/v1/query/stream" | "/v1/query/batch" | "/v1/schema"
-    ) || headers.contains_key("x-db-session-id")
-        || header_str(headers, HDR_TX_ID).is_some_and(|s| !s.is_empty())
-    {
-        return (false, ReadPreference::Primary, None);
-    }
-    let read_pref = header_str(headers, HDR_READ_PREFERENCE)
-        .map(|s| {
-            if s.eq_ignore_ascii_case("primary") {
-                ReadPreference::Primary
-            } else if s.eq_ignore_ascii_case("replica") {
-                ReadPreference::Replica
-            } else if s.eq_ignore_ascii_case("replica_prefer") {
-                ReadPreference::ReplicaPrefer
-            } else {
-                ReadPreference::Auto
-            }
-        })
-        .unwrap_or(ReadPreference::Auto);
-    let (min_lsn_hdr, as_of_hdr) = (
-        extract_u64_header(headers, HDR_MIN_LSN),
-        extract_u64_header(headers, HDR_AS_OF_LSN),
-    );
-    if read_pref == ReadPreference::Primary {
-        return (false, read_pref, min_lsn_hdr);
-    }
-    if path == "/v1/schema" {
-        if extract_query_param(query, "tx_id").is_some() {
-            return (false, ReadPreference::Primary, None);
-        }
-        return (
-            true,
-            read_pref,
-            [
-                min_lsn_hdr,
-                extract_query_param(query, "min_lsn").and_then(|v| v.parse().ok()),
-                as_of_hdr,
-                extract_query_param(query, "as_of_lsn").and_then(|v| v.parse().ok()),
-            ]
-            .into_iter()
-            .flatten()
-            .max(),
-        );
-    }
-    if matches!(path, "/v1/query" | "/v1/query/stream")
-        && let Some(sql) = fast_peek_query_sql(body)
-    {
-        let min_lsn = [min_lsn_hdr, as_of_hdr].into_iter().flatten().max();
-        return (
-            classify_sql(sql) == StatementKind::ReadOnly,
-            read_pref,
-            min_lsn,
-        );
-    }
-    let ro_hdr = matches!(path, "/v1/query" | "/v1/query/stream")
-        && header_str(headers, HDR_READONLY)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if let Ok(peek) = serde_json::from_slice::<RoutingPeek<'_>>(body) {
-        if peek.tx_id.as_deref().is_some_and(|s| !s.is_empty()) {
-            return (false, ReadPreference::Primary, None);
-        }
-        let min_lsn = [min_lsn_hdr, peek.min_lsn, as_of_hdr, peek.as_of_lsn]
-            .into_iter()
-            .flatten()
-            .max();
-        if path == "/v1/query/batch" {
-            return (
-                peek.queries.as_ref().is_some_and(|qs| {
-                    !qs.is_empty()
-                        && qs.iter().all(|q| {
-                            q.sql
-                                .as_deref()
-                                .is_some_and(|s| classify_sql(s) == StatementKind::ReadOnly)
-                        })
-                }),
-                read_pref,
-                min_lsn,
-            );
-        }
-        if let Some(sql) = peek.sql.as_deref() {
-            return (
-                classify_sql(sql) == StatementKind::ReadOnly,
-                read_pref,
-                min_lsn,
-            );
-        }
-        if ro_hdr {
-            return (true, read_pref, min_lsn);
-        }
-    }
-    (false, ReadPreference::Primary, min_lsn_hdr)
-}
-enum ForwardError {
-    Reqwest(reqwest::Error),
-    HeaderTimeout,
-}
-impl ForwardError {
-    fn is_connect(&self) -> bool {
-        matches!(self, Self::Reqwest(e) if e.is_connect())
-    }
-}
-impl std::fmt::Display for ForwardError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Reqwest(e) => write!(f, "{e}"),
-            Self::HeaderTimeout => write!(f, "upstream streaming response header timed out"),
-        }
-    }
-}
-#[allow(clippy::too_many_arguments)]
-/// BUG-83: RFC 9110 §7.6.1 hop-by-hop header filter (standard hop-by-hop + all headers listed in `Connection:`).
 pub fn connection_nominated_headers<'a>(
     headers: impl Iterator<Item = (&'a str, &'a [u8])>,
-) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
+) -> HashSet<String> {
+    let mut set = HashSet::new();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("connection")
             && let Ok(s) = std::str::from_utf8(v)
         {
-            for tok in s.split(',') {
-                let t = tok.trim();
-                if !t.is_empty() {
-                    set.insert(t.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    set
-}
-#[inline]
-fn is_std_hop_by_hop(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-pub fn is_hop_by_hop_header(name: &str, nominated: &std::collections::HashSet<String>) -> bool {
-    is_std_hop_by_hop(name) || nominated.contains(name)
-}
-/// BUG-135: Strip RFC 9110 §7.6.1 hop-by-hop headers + any header nominated in `Connection:`
-/// in-place on incoming proxied request headers (zero allocations on the common hot path).
-fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
-    if let Some(nominated) =
-        maybe_nominated_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())))
-    {
-        for name in nominated {
-            if let Ok(hn) = axum::http::header::HeaderName::from_bytes(name.as_bytes()) {
-                headers.remove(hn);
-            }
-        }
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-}
-fn maybe_nominated_headers<'a>(
-    headers: impl Iterator<Item = (&'a str, &'a [u8])>,
-) -> Option<std::collections::HashSet<String>> {
-    // Item 3: single-pass zero-allocation check on the 99.9% hot path where no custom Connection header exists.
-    let mut set: Option<std::collections::HashSet<String>> = None;
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("connection")
-            && let Ok(s) = std::str::from_utf8(v)
-        {
-            for tok in s.split(',') {
-                let t = tok.trim();
-                if !t.is_empty()
-                    && !t.eq_ignore_ascii_case("keep-alive")
-                    && !t.eq_ignore_ascii_case("close")
-                {
-                    set.get_or_insert_with(std::collections::HashSet::new)
-                        .insert(t.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-    set
-}
-#[allow(clippy::too_many_arguments)]
-async fn forward_request(
-    client: &reqwest::Client,
-    target: &NodeTarget,
-    method: &Method,
-    pq: &str,
-    headers: &HeaderMap,
-    body: &Bytes,
-    child_tp: &str,
-    trace_id: &str,
-    stream_body: bool,
-) -> Result<Response, ForwardError> {
-    let start = Instant::now();
-    let req_method = match *method {
-        Method::POST => reqwest::Method::POST,
-        Method::GET => reqwest::Method::GET,
-        Method::PUT => reqwest::Method::PUT,
-        Method::DELETE => reqwest::Method::DELETE,
-        _ => {
-            reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST)
-        }
-    };
-    let mut url = String::with_capacity(target.url.len() + pq.len());
-    url.push_str(&target.url);
-    url.push_str(pq);
-    let mut rb = client.request(req_method, url).body(body.clone());
-    if !stream_body {
-        rb = rb.timeout(Duration::from_secs(60));
-    }
-    let req_hop = maybe_nominated_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())));
-    for (k, v) in headers {
-        let name = k.as_str();
-        let is_hop = is_std_hop_by_hop(name) || req_hop.as_ref().is_some_and(|s| s.contains(name));
-        if !is_hop
-            && !matches!(
-                name,
-                "host" | "content-length" | "content-encoding" | "accept-encoding" | "traceparent"
-            )
-            && let Ok(val) = v.to_str()
-        {
-            rb = rb.header(name, val);
-        }
-    }
-    let send_fut = rb.header(HDR_TRACEPARENT, child_tp).send();
-    let upstream = if stream_body {
-        tokio::time::timeout(Duration::from_secs(60), send_fut)
-            .await
-            .map_err(|_| ForwardError::HeaderTimeout)?
-            .map_err(ForwardError::Reqwest)?
-    } else {
-        send_fut.await.map_err(ForwardError::Reqwest)?
-    };
-    target.observe_latency_us(start.elapsed().as_micros() as u64);
-    let (mut builder, mut has_trace) = (
-        Response::builder().status(
-            StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-        ),
-        false,
-    );
-    let resp_hop = maybe_nominated_headers(
-        upstream
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_bytes())),
-    );
-    for (k, v) in upstream.headers() {
-        let name = k.as_str();
-        let is_hop = is_std_hop_by_hop(name) || resp_hop.as_ref().is_some_and(|s| s.contains(name));
-        if is_hop || matches!(name, "content-length" | "content-encoding") {
-            continue;
-        }
-        if name == "x-db-lsn"
-            && let Ok(s) = v.to_str()
-            && let Ok(lsn) = s.parse()
-        {
-            target.observe_lsn(lsn);
-        }
-        if name == HDR_TRACE_ID {
-            has_trace = true;
-        }
-        if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) {
-            builder = builder.header(name, hv);
-        }
-    }
-    if !has_trace && let Ok(hv) = HeaderValue::from_str(trace_id) {
-        builder = builder.header(HDR_TRACE_ID, hv);
-    }
-    // Item 3 + BUG-126: stream SSE, NDJSON, unknown-length, and large (> 512 KiB) responses without
-    // buffering in Router RAM; keep exact Content-Length fast path for small non-streaming payloads.
-    let resp_is_stream = upstream
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let lower = ct.to_ascii_lowercase();
-            lower.starts_with("text/event-stream") || lower.starts_with("application/x-ndjson")
-        });
-    let small_buffered = !stream_body
-        && !resp_is_stream
-        && upstream.content_length().is_some_and(|n| n <= 512 * 1024);
-    if !small_buffered {
-        Ok(builder
-            .header("x-db-routed-via", "simpledb-router")
-            .body(Body::from_stream(upstream.bytes_stream()))
-            .unwrap())
-    } else {
-        let resp_bytes = upstream.bytes().await.map_err(ForwardError::Reqwest)?;
-        Ok(builder
-            .header("x-db-routed-via", "simpledb-router")
-            .header("content-length", resp_bytes.len())
-            .body(Body::from(resp_bytes))
-            .unwrap())
-    }
-}
-
-async fn try_handle_distributed(
-    dist: &Arc<DistributedRuntime>,
-    auth_enabled: bool,
-    path: &str,
-    headers: &HeaderMap,
-    body_bytes: &Bytes,
-    tenant: &str,
-) -> Option<Response> {
-    let started = Instant::now();
-    // SEC-V20-1 + R2-SEC-1: Authenticate client tenant + full RBAC TenantContext before ANY distributed execution.
-    let auth_ctx = if auth_enabled {
-        match dist
-            .authenticate_client(tenant, extract_bearer_token(headers))
-            .await
-        {
-            Ok(ctx) => Some(ctx),
-            Err(e) => return Some(ApiError(e).into_response()),
-        }
-    } else {
-        None
-    };
-    let principal_ro = auth_ctx.as_ref().is_some_and(|c| c.is_read_only());
-    match path {
-        "/v1/query" => {
-            let req: QueryRequest = serde_json::from_slice(body_bytes).ok()?;
-            let db = extract_database(headers, req.database.as_deref());
-            let tx_id = req
-                .tx_id
-                .as_deref()
-                .or_else(|| header_str(headers, HDR_TX_ID));
-            let as_of = req
-                .as_of_lsn
-                .or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN));
-            let req_timeout = req
-                .timeout_ms
-                .or_else(|| extract_u64_header(headers, HDR_TIMEOUT_MS))
-                .filter(|&ms| ms > 0);
-            let quota_timeout = auth_ctx
-                .as_ref()
-                .map(|c| c.quota.max_query_timeout_ms)
-                .filter(|&ms| ms > 0);
-            let timeout_ms = match (req_timeout, quota_timeout) {
-                (Some(r), Some(q)) => Some(r.min(q)),
-                (Some(r), None) => Some(r),
-                (None, Some(q)) => Some(q),
-                (None, None) => None,
-            };
-            let read_pref = header_str(headers, HDR_READ_PREFERENCE)
-                .map(|s| match s.to_ascii_lowercase().as_str() {
-                    "primary" => ReadPreference::Primary,
-                    "replica" => ReadPreference::Replica,
-                    _ => ReadPreference::ReplicaPrefer,
-                })
-                .unwrap_or(ReadPreference::ReplicaPrefer);
-            let exec_fut = dist.try_execute_query(
-                tenant,
-                &db,
-                &req.sql,
-                &req.params,
-                tx_id,
-                as_of,
-                read_pref,
-                auth_ctx.as_ref(),
+            set.extend(
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_ascii_lowercase),
             );
-            let res = if let Some(ms) = timeout_ms {
-                match tokio::time::timeout(Duration::from_millis(ms), exec_fut).await {
-                    Ok(r) => r,
-                    Err(_) => Err(DbError::QueryLimitExceeded(format!(
-                        "distributed query timeout exceeded ({ms} ms)"
-                    ))),
-                }
-            } else {
-                exec_fut.await
+        }
+    }
+    set
+}
+async fn mutate_cell_draft<R>(
+    dir: &Arc<RouterDirectory>,
+    cid: &str,
+    mut f: impl FnMut(&mut PersistedCellSpec) -> (bool, R),
+) -> Result<(R, Arc<CellPool>), Response> {
+    let out = dir
+        .cas_mutate_draft_if_changed(|draft| {
+            let Some(sp) = draft.cells.iter_mut().find(|c| c.cell_id == cid) else {
+                return (false, None);
             };
-            match res {
-                Ok(Some(out)) => {
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
-                    let lsn = out.lsn;
-                    let mut resp = encode_query_response_json(&out, NodeRole::Router, ms);
-                    attach_db_headers(&mut resp, lsn, NodeRole::Router, ms);
-                    resp.headers_mut().insert(
-                        "x-db-routed-via",
-                        HeaderValue::from_static("simpledb-router-dist"),
-                    );
-                    Some(resp)
+            let (ch, r) = f(sp);
+            (ch, Some(r))
+        })
+        .await
+        .map_err(|e| busy_json(&e.to_string()))?;
+    match (out, dir.get_cell(cid)) {
+        (Some(r), Some(p)) => Ok((r, p)),
+        _ => Err((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()),
+    }
+}
+afns! {
+    async fn handle_router_control(state: &RouterState, method: &Method, path: &str, headers: &HeaderMap, body: &Bytes) -> Result<Response, Response> {
+        let (dir, cas_err) = (&state.directory, |e: DbError| busy_json(&e.to_string()));
+        if *method == Method::POST && let Some(sub) = path.strip_prefix("/v1/router/distributed/") {
+            let dist = state.dist.as_ref().ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+            return Ok(match sub {
+                "backup" => match dist.backup(&parse_body::<BackupReq>(body)?.tenant).await {
+                    Ok((b, f, l)) => Response::builder().header("content-type", "application/octet-stream").header("x-db-pitr-from", f).header("x-db-pitr-through", l).body(Body::from(b)).unwrap(),
+                    Err(e) => ApiError(e).into_response(),
+                },
+                "restore" => {
+                    let at = extract_u64_header(headers, HDR_AS_OF_LSN);
+                    ret_if!(headers.contains_key(HDR_AS_OF_LSN) && at.is_none(), Ok(ApiError(sem_err("invalid restore timestamp")).into_response()));
+                    api_json(dist.restore(body, at).await)
                 }
-                Ok(None) => None,
-                Err(e) => Some(ApiError(e).into_response()),
+                "rebalance" => { let r: RebalanceReq = parse_body(body)?; api_json(dist.rebalance(Some(&r.tenant), r.dry_run).await) }
+                _ => (StatusCode::NOT_FOUND, "unknown router control route").into_response(),
+            });
+        }
+        if path == "/v1/router/topology" && *method == Method::GET {
+            if dir.has_topology_store() { dir.sync_topology_from_store().await.map_err(|e| busy_json(&format!("failed to sync topology from store: {e}")))?; }
+            return Ok(Json(dir.topology_view()).into_response());
+        }
+        if path == "/v1/router/cells" && *method == Method::POST {
+            let req: UpsertCellReq = parse_body(body)?;
+            let (cid, purl, ha_s, ha_c) = (req.cell_id, norm_url(&req.primary_url), req.ha_storage, req.ha_coordinator);
+            let rurls: Vec<String> = req.replica_urls.into_iter().map(|u| norm_url(&u)).collect();
+            dir.cas_mutate_draft(|d| apply_upsert_cell(d, &cid, &purl, &rurls, &ha_s, &ha_c)).await.map_err(cas_err)?;
+            let pool = dir.get_cell(&cid).ok_or_else(|| json_err(StatusCode::INTERNAL_SERVER_ERROR, 1105, "HY000", "cell missing after commit", true))?;
+            if ha_s.is_some() || ha_c.is_some() { let _ = dir.ensure_cell_ha_watcher(cid, ha_s, ha_c).await; }
+            dir.probe_cell(&pool).await;
+            return Ok((StatusCode::CREATED, Json(pool.view())).into_response());
+        }
+        if let Some(rest) = path.strip_prefix("/v1/router/cells/") {
+            if let Some(cid) = rest.strip_suffix("/primary") && *method == Method::PUT {
+                let req: SetPrimaryReq = parse_body(body)?;
+                let purl = norm_url(&req.primary_url);
+                let (upd, pool) = mutate_cell_draft(dir, cid, |sp| apply_set_primary(sp, &purl, req.term)).await?;
+                if upd { dir.probe_cell(&pool).await; }
+                return Ok(Json(pool.view()).into_response());
+            }
+            if let Some(cid) = rest.strip_suffix("/replicas") && matches!(*method, Method::POST | Method::DELETE) {
+                let (rurl, is_add) = (norm_url(&parse_body::<ReplicaUrlReq>(body)?.url), *method == Method::POST);
+                let (ex, pool) = mutate_cell_draft(dir, cid, |sp| apply_replica_mut(sp, &rurl, is_add)).await?;
+                if is_add { dir.probe_cell(&pool).await; }
+                let (k, v) = if is_add { ("added", !ex) } else { ("removed", ex) };
+                return Ok(Json(json!({ k: v, "cell": pool.view() })).into_response());
             }
         }
-        "/v1/tx/batch" => {
-            if principal_ro {
-                return Some(
-                    ApiError(DbError::Forbidden(
-                        "read-only principal cannot execute write batch".into(),
-                    ))
-                    .into_response(),
-                );
+        if let Some(slug) = path.strip_prefix("/v1/router/tenants/").and_then(|r| r.strip_suffix("/cell")) && *method == Method::PUT {
+            let cid = parse_body::<BindTenantCellReq>(body)?.cell_id;
+            let ok = dir.cas_mutate_draft_if_changed(|draft| {
+                ret_if!(!draft.cells.iter().any(|c| c.cell_id == cid), (false, false));
+                let ch = draft.tenant_bindings.get(slug).map(String::as_str) != Some(cid.as_str());
+                when!(ch => { draft.tenant_bindings.insert(slug.into(), cid.clone()); });
+                (ch, true)
+            }).await.map_err(cas_err)?;
+            ret_if!(!ok, Err((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()));
+            return Ok(Json(json!({ "tenant": slug, "cell_id": cid })).into_response());
+        }
+        Ok((StatusCode::NOT_FOUND, "unknown router control route").into_response())
+    }
+    async fn handle_proxy(State(state): State<Arc<RouterState>>, req: Request) -> Response {
+        let (mut parts, body) = req.into_parts();
+        let (pq, path) = (parts.uri.path_and_query().map_or("/", |pq| pq.as_str()), parts.uri.path());
+        ret_if!(!is_safe_proxy_path(pq), (StatusCode::BAD_REQUEST, "invalid proxy request path").into_response());
+        match path {
+            "/v1/health" | "/v1/ready" => return build_health_resp(&state, path),
+            "/v1/metrics" => return build_metrics_resp(&state),
+            "/v1/openapi.json" => return handle_openapi_json().await,
+            "/v1/docs" => return handle_docs_html().await,
+            "/internal/tso/alloc" | "/internal/tso/advance" if parts.method == Method::POST => return handle_tso_rpc(&state, path, &parts.headers, body).await,
+            p if p.starts_with("/internal/dist") => return ApiError(DbError::Forbidden("internal distributed RPC endpoint is not exposed via router proxy".into())).into_response(),
+            // BUG-83: authenticate router control endpoints and enforce cap BEFORE buffering.
+            p if p.starts_with("/v1/router/") => {
+                if let Err(msg) = verify_token(state.admin_token.as_deref(), state.auth_enabled, extract_bearer_token(&parts.headers), "router control endpoints disabled: admin_token required when auth is enabled", "invalid or missing router admin token") {
+                    return json_err(StatusCode::UNAUTHORIZED, 1045, "28000", msg, false);
+                }
+                let cap = if p == "/v1/router/distributed/restore" { crate::archive::LIMIT } else { 1024 * 1024 };
+                let bytes = match axum::body::to_bytes(body, cap).await {
+                    Ok(b) => b,
+                    Err(e) => return (StatusCode::PAYLOAD_TOO_LARGE, format!("router control body too large: {e}")).into_response(),
+                };
+                return handle_router_control(&state, &parts.method, p, &parts.headers, &bytes).await.unwrap_or_else(|r| r);
             }
-            let req: BatchTxRequest = serde_json::from_slice(body_bytes).ok()?;
-            let db = extract_database(headers, req.database.as_deref());
-            let req_timeout = extract_u64_header(headers, HDR_TIMEOUT_MS).filter(|&ms| ms > 0);
-            let quota_timeout = auth_ctx
-                .as_ref()
-                .map(|c| c.quota.max_query_timeout_ms)
-                .filter(|&ms| ms > 0);
-            let timeout_ms = match (req_timeout, quota_timeout) {
-                (Some(r), Some(q)) => Some(r.min(q)),
-                (Some(r), None) => Some(r),
-                (None, Some(q)) => Some(q),
-                (None, None) => None,
-            };
-            let batch_fut =
-                dist.try_execute_tx_batch(tenant, &db, &req.statements, auth_ctx.as_ref());
-            let res = if let Some(ms) = timeout_ms {
-                match tokio::time::timeout(Duration::from_millis(ms), batch_fut).await {
-                    Ok(r) => r,
-                    Err(_) => Err(DbError::QueryLimitExceeded(format!(
-                        "distributed batch timeout exceeded ({ms} ms)"
-                    ))),
+            _ => {}
+        }
+        // BUG-135: Strip hop-by-hop + Connection-nominated headers ONCE before reading any headers.
+        strip_hop_by_hop_headers(&mut parts.headers);
+        let tc = TraceContext::from_headers_with_start(&parts.headers, Instant::now(), state.otel.is_enabled());
+        let child_tp_buf = tc.child_traceparent_bytes();
+        let child_tp = std::str::from_utf8(&child_tp_buf).unwrap();
+        let body_bytes = match axum::body::to_bytes(body, raw_body_limit(path)).await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = e.to_string();
+                let sc = if msg.contains("exceeds") || msg.contains("length limit") { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+                return (sc, format!("invalid request body: {msg}")).into_response();
+            }
+        };
+        let (tenant, is_stream) = (extract_tenant_slug(&parts.headers), matches!(path, "/v1/query/stream" | "/internal/events"));
+        if let Some(ref dist) = state.dist
+            && parts.method == Method::POST
+            && matches!(path, "/v1/query" | "/v1/query/batch" | "/v1/query/stream" | "/v1/prepare" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/begin" | "/v1/tx/commit" | "/v1/tx/rollback")
+            && let Some(r) = try_handle_distributed(dist, state.auth_enabled, (path, &parts.headers, &body_bytes, tenant)).await
+        {
+            return r;
+        }
+        let dir = &state.directory;
+        let cell = dir.resolve_cell(tenant);
+        let prev_url = cell.primary().url.clone();
+        let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
+        let ctx = ForwardCtx { method: &parts.method, pq, path, headers: &parts.headers, body: &body_bytes, tenant, tc: &tc, child_tp, is_stream, route_to_replica, read_pref, min_lsn };
+        let (resp, ambiguous) = forward_to_cell(&state, &cell, &ctx).await;
+        let safe_503 = route_to_replica || parts.method == Method::GET || (!ambiguous && matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit") && header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty()));
+        let suspended = resp.status() == StatusCode::FORBIDDEN && resp.headers().get("x-db-tenant-suspended").is_some();
+        if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
+            if dir.has_topology_store() { let _ = dir.sync_topology_if_stale(Instant::now()).await; }
+            let new_cell = dir.resolve_cell(tenant);
+            if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_url { drain_body(resp).await; return forward_to_cell(&state, &new_cell, &ctx).await.0; }
+        }
+        resp
+    }
+}
+afns! {
+    async fn forward_to_cell(state: &RouterState, cell: &CellPool, c: &ForwardCtx<'_>) -> (Response, bool) {
+        let record = |role: &str, url: String, ok: bool| {
+            state.otel.record_span_with(c.tc, "router.forward", 3, ok, || vec![
+                ("db.tenant".into(), c.tenant.into()), ("http.route".into(), c.path.into()),
+                ("simpledb.target_role".into(), role.into()), ("simpledb.target_url".into(), url),
+            ]);
+        };
+        if c.route_to_replica {
+            if let Some(rep) = cell.pick_replica(c.min_lsn) {
+                match forward_request(&state.directory.client, &rep, true, c).await {
+                    Ok(r) if c.read_pref == ReadPreference::Replica
+                        || (r.status() != StatusCode::SERVICE_UNAVAILABLE
+                            && !(r.status() == StatusCode::FORBIDDEN && r.headers().get("x-db-tenant-suspended").is_some())) => {
+                        state.replica_routed.fetch_add(1, Ordering::Relaxed); record("replica", rep.url.clone(), r.status().is_success()); return (r, false);
+                    }
+                    Ok(r) => { drain_body(r).await; state.replica_fallbacks.fetch_add(1, Ordering::Relaxed); }
+                    Err(_) if c.read_pref != ReadPreference::Replica => { rep.healthy.store(false, Ordering::Release); state.replica_fallbacks.fetch_add(1, Ordering::Relaxed); }
+                    Err((msg, amb)) => { rep.healthy.store(false, Ordering::Release); return (busy_json(&format!("replica error: {msg}")), amb); }
                 }
-            } else {
-                batch_fut.await
-            };
-            match res {
-                Ok(Some(batch_resp)) => {
-                    let lsn = batch_resp.commit_lsn;
-                    let ms = batch_resp.duration_ms;
-                    let mut resp = axum::Json(batch_resp).into_response();
-                    attach_db_headers(&mut resp, lsn, NodeRole::Router, ms);
-                    resp.headers_mut().insert(
-                        "x-db-routed-via",
-                        HeaderValue::from_static("simpledb-router-dist"),
-                    );
-                    Some(resp)
-                }
-                Ok(None) => None,
-                Err(e) => Some(ApiError(e).into_response()),
+            } else if c.read_pref == ReadPreference::Replica { return (busy_json("no healthy replica available for read_preference=replica"), false); }
+        }
+        let primary = cell.primary();
+        state.primary_routed.fetch_add(1, Ordering::Relaxed);
+        match forward_request(&state.directory.client, &primary, false, c).await {
+            Ok(r) => { record("primary", primary.url.clone(), r.status().is_success()); (r, false) }
+            Err((msg, amb)) => {
+                primary.healthy.store(false, Ordering::Release);
+                state.otel.record_span_with(c.tc, "router.forward", 3, false, || vec![("db.tenant".into(), c.tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), msg.clone())]);
+                (busy_json(&format!("primary error: {msg}")), amb)
             }
         }
-        "/v1/tx/begin" => {
-            // Only allocate a global transaction when distributed tables exist OR caller explicitly
-            // sets header `x-db-distributed-tx: true`; otherwise keep single-Cell interactive tx fast-path!
-            let explicit = header_str(headers, "x-db-distributed-tx")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            if !explicit && dist.catalog.cached_version() == 0 {
-                return None;
-            }
-            let req: BeginTxRequest = if body_bytes.is_empty() {
-                BeginTxRequest::default()
-            } else {
-                serde_json::from_slice(body_bytes).unwrap_or_default()
-            };
-            let db = extract_database(headers, None);
-            let iso = req.isolation.unwrap_or(IsolationLevel::RepeatableRead);
-            if principal_ro && req.read_only == Some(false) {
-                return Some(
-                    ApiError(DbError::Forbidden(
-                        "read-only principal cannot start read-write transaction".into(),
-                    ))
-                    .into_response(),
-                );
-            }
-            let ro = req.read_only.unwrap_or(principal_ro) || principal_ro;
-            match dist.begin_interactive_tx(tenant, &db, iso, ro).await {
-                Ok(r) => {
-                    let lsn = r.read_lsn;
-                    let mut resp = axum::Json(r).into_response();
-                    attach_db_headers(
-                        &mut resp,
-                        lsn,
-                        NodeRole::Router,
-                        started.elapsed().as_secs_f64() * 1000.0,
-                    );
-                    Some(resp)
-                }
-                Err(e) => Some(ApiError(e).into_response()),
-            }
+    }
+    async fn forward_request(cli: &reqwest::Client, target: &Arc<NodeTarget>, is_replica: bool, c: &ForwardCtx<'_>) -> Result<Response, (String, bool)> {
+        let start = Instant::now();
+        let method = reqwest::Method::from_bytes(c.method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+        let mut rb = cli.request(method, format!("{}{}", target.url, c.pq)).body(c.body.clone());
+        when!(!c.is_stream => rb = rb.timeout(Duration::from_secs(60)));
+        for (k, v) in c.headers {
+            let n = k.as_str();
+            let skip = STD_HOP_BY_HOP.contains(&n) || matches!(n, "host" | "content-length" | "content-encoding" | "accept-encoding" | "traceparent");
+            if !skip && let Ok(val) = v.to_str() { rb = rb.header(n, val); }
         }
-        "/v1/tx/commit" => {
-            let req: CommitTxRequest = if body_bytes.is_empty() {
-                CommitTxRequest::default()
-            } else {
-                serde_json::from_slice(body_bytes).unwrap_or_default()
-            };
-            let raw_tx = req
-                .tx_id
-                .as_deref()
-                .or_else(|| header_str(headers, HDR_TX_ID))?;
-            if !raw_tx.starts_with(GLOBAL_TX_PREFIX) {
-                return None;
-            }
-            match dist.commit_interactive_tx(tenant, raw_tx).await {
-                Ok(r) => {
-                    let lsn = r.commit_lsn;
-                    let ms = r.duration_ms;
-                    let mut resp = axum::Json(r).into_response();
-                    attach_db_headers(&mut resp, lsn, NodeRole::Router, ms);
-                    Some(resp)
-                }
-                Err(e) => Some(ApiError(e).into_response()),
-            }
+        let (map_req, fut) = (|e: reqwest::Error| (e.to_string(), !e.is_connect()), rb.header(HDR_TRACEPARENT, c.child_tp).send());
+        let up = if c.is_stream {
+            tokio::time::timeout(Duration::from_secs(60), fut).await.map_err(|_| ("upstream streaming response header timed out".into(), true))?.map_err(map_req)?
+        } else { fut.await.map_err(map_req)? };
+        target.observe_latency_us(start.elapsed().as_micros() as u64);
+        let status = StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let (mut b, mut has_trace) = (Response::builder().status(status), false);
+        let r_hop = connection_nominated_headers(up.headers().iter().map(|(k, v)| (k.as_str(), v.as_bytes())));
+        for (k, v) in up.headers() {
+            let n = k.as_str();
+            when!(is_hop_by_hop_header(n, &r_hop) || matches!(n, "content-length" | "content-encoding") => continue);
+            if n == "x-db-lsn" && let Ok(s) = v.to_str() && let Ok(lsn) = s.parse() { target.observe_lsn(lsn); }
+            has_trace |= n == HDR_TRACE_ID;
+            if let Ok(hv) = HeaderValue::from_bytes(v.as_bytes()) { b = b.header(n, hv); }
         }
-        "/v1/tx/rollback" => {
-            let req: RollbackTxRequest = if body_bytes.is_empty() {
-                RollbackTxRequest::default()
-            } else {
-                serde_json::from_slice(body_bytes).unwrap_or_default()
-            };
-            let raw_tx = req
-                .tx_id
-                .as_deref()
-                .or_else(|| header_str(headers, HDR_TX_ID))?;
-            if !raw_tx.starts_with(GLOBAL_TX_PREFIX) {
-                return None;
-            }
-            match dist.rollback_interactive_tx(tenant, raw_tx).await {
-                Ok(()) => {
-                    Some(axum::Json(RollbackTxResponse { rolled_back: true }).into_response())
-                }
-                Err(e) => Some(ApiError(e).into_response()),
-            }
+        if !has_trace && let Ok(hv) = HeaderValue::from_str(c.tc.trace_id_str()) { b = b.header(HDR_TRACE_ID, hv); }
+        // BUG-126: stream SSE, NDJSON, unknown-length, and > 512 KiB responses without buffering.
+        let resp_stream = up.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|ct| { let lo = ct.to_ascii_lowercase(); lo.starts_with("text/event-stream") || lo.starts_with("application/x-ndjson") });
+        let b = b.header("x-db-routed-via", "simpledb-router");
+        if c.is_stream || resp_stream || !up.content_length().is_some_and(|n| n <= 512 * 1024) {
+            Ok(b.body(stream_upstream_body(up, is_replica.then(|| target.clone()))).unwrap())
+        } else {
+            let bytes = up.bytes().await.map_err(map_req)?;
+            Ok(b.header("content-length", bytes.len()).body(Body::from(bytes)).unwrap())
         }
-        _ => None,
+    }
+    async fn resp_from_upstream(r: reqwest::Response) -> DbResult<Response> {
+        let mut out = Response::new(Body::empty());
+        (*out.status_mut(), *out.headers_mut()) = (r.status(), r.headers().clone());
+        strip_hop_by_hop_headers(out.headers_mut());
+        out.headers_mut().remove("content-length");
+        if !r.content_length().is_some_and(|n| n <= 512 * 1024) {
+            *out.body_mut() = stream_upstream_body(r, None);
+        } else {
+            let bs = r.bytes().await.map_err(busy_err)?;
+            out.headers_mut().insert("content-length", HeaderValue::from(bs.len()));
+            *out.body_mut() = Body::from(bs);
+        }
+        Ok(out)
+    }
+    async fn route_session(dist: &DistributedRuntime, (path, headers, body, tenant): (&str, &HeaderMap, &Bytes, &str), query: Option<&QueryRequest>, principal: Option<&str>) -> DbResult<Option<Response>> {
+        ret_if!(!matches!(path, "/v1/query" | "/v1/tx/commit" | "/v1/tx/rollback"), Ok(None));
+        let mut payload = (path != "/v1/query").then(|| serde_json::from_slice::<Value>(body).ok()).flatten();
+        let Some(id) = query.and_then(|q| q.tx_id.as_deref()).or_else(|| req_tx_id(headers, payload.as_ref())).filter(|id| id.starts_with(GLOBAL_TX_PREFIX)).map(str::to_owned) else { return Ok(None) };
+        let idem_key = (path == "/v1/tx/commit").then(|| header_str(headers, "idempotency-key").filter(|k| !k.is_empty())).flatten();
+        let clean_hdrs = || { let mut h = headers.clone(); for n in [HDR_TX_ID, "x-db-min-global-ts", "x-db-distributed-tx", "host", "content-length", "content-encoding", "accept-encoding"] { h.remove(n); } strip_hop_by_hop_headers(&mut h); h };
+        let mut s_opt = match dist.sessions.get(&id).map(|e| e.value().clone()) { Some(a) => Some(a.lock_owned().await), None => None };
+        if let Some(ref s) = s_opt {
+            bail_if!(!tenant.eq_ignore_ascii_case(&s.tenant_slug), DbError::Forbidden("transaction belongs to another tenant".into()));
+            bail_if!(!s.owner_principal.is_empty() && principal.is_some_and(|p| !p.is_empty() && p != s.owner_principal), DbError::Forbidden("transaction belongs to another principal".into()));
+            if !dist.sessions.contains_key(&id) { bail_if!(idem_key.is_none(), DbError::TransactionNotFound(id)); s_opt = None; }
+        }
+        let (url, local, live) = if let Some(mut s) = s_opt {
+            ret_if!(!s.auto_scope && s.local.is_none(), Ok(None));
+            if path == "/v1/query" {
+                let q = query.ok_or_else(|| sem_err("malformed transaction query"))?;
+                if references_partitioned(tenant, &extract_database(headers, q.database.as_deref()), &q.sql, &dist.catalog)? {
+                    bail_if!(s.local.is_some(), unsup_err("distributed statement in local transaction"));
+                    s.auto_scope = false; return Ok(None);
+                }
+                if s.local.is_none() {
+                    let url = dist.directory.resolve_cell(tenant).primary().url.clone();
+                    let mut begin = clean_hdrs(); begin.remove("idempotency-key");
+                    let r = dist.rpc_client.post(format!("{url}/v1/tx/begin")).timeout(Duration::from_secs(60)).headers(begin).json(&mk_begin_req(s.isolation, s.read_only)).send().await.map_err(busy_err)?;
+                    if !r.status().is_success() { drop(s); return Ok(Some(resp_from_upstream(r).await?)); }
+                    let b: BeginTxResponse = r.json().await.map_err(busy_err)?;
+                    (s.local, s.auto_scope) = (Some((url, b.tx_id)), false);
+                    dist.active_tx_ts.remove(&s.start_ts);
+                    let _ = dist.tso.bootstrap.number(Control::Leave(id.clone())).await;
+                }
+            }
+            let Some((url, local)) = s.local.clone() else { return Ok(None) };
+            s.last_active_ms = simpledb_common::now_unix_ms();
+            (url, local, Some(s))
+        } else if let Some(ik) = idem_key && let Some((url, local)) = dist.lookup_local_replay(tenant, principal.unwrap_or(""), ik, &id) { (url, local, None) } else { return Ok(None) };
+        let mut data = payload.take().or_else(|| serde_json::from_slice(body).ok()).unwrap_or_else(|| json!({}));
+        bail_if!(!data.is_object(), sem_err("invalid transaction request"));
+        data["tx_id"] = json!(local);
+        let r = dist.rpc_client.post(format!("{url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await.map_err(busy_err)?;
+        if live.is_some() && path != "/v1/query" && r.status().is_success() {
+            if r.status() == StatusCode::OK && let Some(ik) = idem_key { dist.record_local_replay(tenant, principal.unwrap_or(""), ik, id.clone(), url, local); }
+            dist.sessions.remove(&id);
+        }
+        drop(live);
+        Ok(Some(resp_from_upstream(r).await?))
+    }
+    async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> Option<Response> {
+        let (path, headers, body_bytes, tenant) = req;
+        let res: DbResult<Option<Response>> = async {
+            // SEC-V20-1 + RTR-P1-4: Authenticate client; on TenantSuspended sync topology once & retry.
+            let auth_ctx = if auth_enabled {
+                let (bearer, prev) = (extract_bearer_token(headers), dist.directory.resolve_cell(tenant).cell_id.clone());
+                Some(match dist.authenticate_client(tenant, bearer).await {
+                    Ok(c) => c,
+                    Err(DbError::TenantSuspended(_)) if dist.directory.has_topology_store() => {
+                        let _ = dist.directory.sync_topology_if_stale(Instant::now()).await;
+                        bail_if!(dist.directory.resolve_cell(tenant).cell_id == prev, DbError::TenantSuspended(tenant.into()));
+                        dist.authenticate_client(tenant, bearer).await?
+                    }
+                    Err(e) => return Err(e),
+                })
+            } else { None };
+            if matches!(path, "/v1/execute" | "/v1/tx/batch" | "/v1/query/batch") {
+                let Ok(body) = serde_json::from_slice::<Value>(body_bytes) else { return Ok(None) };
+                let bad = req_tx_id(headers, Some(&body)).is_some_and(|id| path != "/v1/execute" || id.starts_with(GLOBAL_TX_PREFIX));
+                bail_if!(bad, unsup_err("this endpoint cannot participate in the supplied transaction"));
+                ret_if!(path == "/v1/execute", Ok(None));
+            }
+            let query = matches!(path, "/v1/query" | "/v1/prepare" | "/v1/query/stream").then(|| serde_json::from_slice::<QueryRequest>(body_bytes).ok()).flatten();
+            let has_gtx = [header_str(headers, HDR_TX_ID), query.as_ref().and_then(|q| q.tx_id.as_deref())].into_iter().flatten().any(|s| s.starts_with(GLOBAL_TX_PREFIX));
+            let exclusive = path == "/v1/query" && !has_gtx && query.as_ref().is_some_and(|r| classify_sql(&r.sql) == StatementKind::Ddl);
+            let snap = (path == "/v1/query" && !exclusive && !has_gtx).then(|| query.as_ref().and_then(|r| r.as_of_lsn).or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN))).flatten();
+            let ttl = Duration::from_secs(ACCESS_TTL_SECS - 5);
+            if exclusive || snap.is_some() {
+                let Some(q) = query.as_ref() else { return Ok(None) };
+                let is_dist = with_guard!(g = dist.acquire(None, false).await?; ttl => {
+                    if g.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
+                    let gidx = q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"));
+                    Ok::<_, DbError>(gidx || references_partitioned(tenant, &extract_database(headers, q.database.as_deref()), &q.sql, &dist.catalog)?)
+                }).map_err(|_| DbError::TransactionAborted("distributed request lease expired".into()))??;
+                ret_if!(!is_dist, Ok(None));
+            }
+            let mut hold = SharedAccessGuard { access: Some(dist.acquire(snap, exclusive).await?), dist: dist.clone(), defer: !exclusive };
+            let out = tokio::time::timeout(ttl, async {
+                let guard = hold.access.as_ref().unwrap();
+                if guard.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
+                if matches!(path, "/v1/query/batch" | "/v1/prepare" | "/v1/query/stream") {
+                    let uses = if path == "/v1/query/batch" {
+                        let Ok(b) = serde_json::from_slice::<QueryBatchRequest>(body_bytes) else { return Ok(None) };
+                        let (mut cur_db, mut found) = (extract_database(headers, b.database.as_deref()), false);
+                        for q in &b.queries {
+                            if references_partitioned(tenant, &cur_db, &q.sql, &dist.catalog)? { found = true; break; }
+                            // RTR-P0-1: Track `USE db` switches across `/v1/query/batch` queries.
+                            if let Ok(p) = simpledb_sql::parser::parse_mysql_sql(&q.sql) && let [Statement::Use(Use::Object(n) | Use::Database(n) | Use::Schema(n))] = p.statements.as_slice() {
+                                cur_db = simpledb_sql::expr::object_name_last(n);
+                            }
+                        }
+                        found
+                    } else {
+                        let Some(q) = query.as_ref() else { return Ok(None) };
+                        references_partitioned(tenant, &extract_database(headers, q.database.as_deref()), &q.sql, &dist.catalog)?
+                    };
+                    ret_if!(!uses && !has_gtx, Ok(None));
+                    return Err(unsup_err(format!("{path} does not support distributed tables or transactions")));
+                }
+                if let Some(r) = route_session(dist, req, query.as_ref(), auth_ctx.as_ref().map(|c| c.principal.as_str())).await? { return Ok(Some(r)); }
+                let is_show_p = query.as_ref().is_some_and(|q| q.sql.trim_start().to_ascii_uppercase().starts_with("SHOW PARTITIONS"));
+                let Some(mut r) = Box::pin(dispatch_distributed((dist, guard, auth_ctx), req, query)).await? else { return Ok(None) };
+                if r.status().is_success() && let Some(lsn) = r.headers().get("x-db-lsn").cloned() {
+                    let hdr = if exclusive || is_show_p { "x-db-catalog-version" } else { "x-db-global-ts" };
+                    r.headers_mut().insert(hdr, lsn);
+                }
+                Ok(Some(r))
+            }).await;
+            let err_out = !matches!(&out, Ok(Ok(None))) && !matches!(&out, Ok(Ok(Some(r))) if !r.status().is_server_error() && !matches!(r.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT));
+            if !(hold.defer && dist.has_detached_2pc() && err_out) && let Some(a) = hold.access.take() { a.release().await; }
+            out.unwrap_or_else(|_| Err(DbError::TransactionAborted("distributed request lease expired".into())))
+        }.await;
+        match res { Ok(opt) => opt, Err(e) => Some(ApiError(e).into_response()) }
+    }
+}
+async fn run_with_timeout<T>(
+    req_ms: Option<u64>,
+    hdrs: &HeaderMap,
+    auth: Option<&TenantContext>,
+    kind: &str,
+    fut: impl Future<Output = DbResult<T>>,
+) -> DbResult<T> {
+    let r = req_ms
+        .or_else(|| extract_u64_header(hdrs, HDR_TIMEOUT_MS))
+        .filter(|&ms| ms > 0);
+    let q = auth
+        .map(|c| c.quota.max_query_timeout_ms)
+        .filter(|&ms| ms > 0);
+    match match (r, q) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    } {
+        Some(m) => tokio::time::timeout(Duration::from_millis(m), fut)
+            .await
+            .map_err(|_| {
+                DbError::QueryLimitExceeded(format!("distributed {kind} timeout ({m} ms)"))
+            })?,
+        None => fut.await,
+    }
+}
+afns! {
+    async fn dispatch_distributed(rt: (&Arc<DistributedRuntime>, &crate::control::Access, Option<TenantContext>), req: (&str, &HeaderMap, &Bytes, &str), query: Option<QueryRequest>) -> DbResult<Option<Response>> {
+        let ((dist, guard, auth_ctx), (path, headers, body_bytes, tenant)) = (rt, req);
+        let (started, principal_ro) = (Instant::now(), auth_ctx.as_ref().is_some_and(|c| c.is_read_only()));
+        let replay = |db: &str, tx_id: &str| {
+            header_str(headers, "idempotency-key").filter(|k| !k.is_empty()).map(|k| crate::replay::ReplayKey::new(auth_ctx.as_ref().map_or("", |c| &c.principal), k, path, db, tx_id, body_bytes))
+        };
+        match path {
+            "/v1/query" => {
+                let Some(req) = query else { return Ok(None) };
+                let db = extract_database(headers, req.database.as_deref());
+                let clash = matches!((req.tx_id.as_deref(), header_str(headers, HDR_TX_ID)), (Some(b), Some(h)) if b != h);
+                bail_if!(clash, unsup_err("conflicting transaction IDs"));
+                let tx_id = req.tx_id.as_deref().or_else(|| header_str(headers, HDR_TX_ID));
+                let as_of = req.as_of_lsn.or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN));
+                let min_ts = req.min_lsn.or_else(|| extract_u64_header(headers, HDR_MIN_LSN)).unwrap_or(0).max(extract_u64_header(headers, "x-db-min-global-ts").unwrap_or(0));
+                let (key, pref) = (replay(&db, tx_id.unwrap_or_default()), parse_read_pref(headers, ReadPreference::ReplicaPrefer));
+                let fut = dist.try_execute_query(guard, tenant, &db, &req.sql, &req.params, tx_id, as_of, min_ts, pref, auth_ctx.as_ref(), key.as_ref());
+                let Some(out) = run_with_timeout(req.timeout_ms, headers, auth_ctx.as_ref(), "query", fut).await? else { return Ok(None) };
+                let (ms, lsn) = (elapsed_ms(started), out.lsn);
+                finish_dist_resp(encode_query_response_json(&out, NodeRole::Router, ms), lsn, ms, key.as_ref(), true)
+            }
+            "/v1/tx/batch" => {
+                bail_if!(principal_ro, DbError::Forbidden("read-only principal cannot execute write batch".into()));
+                let Ok(req) = serde_json::from_slice::<BatchTxRequest>(body_bytes) else { return Ok(None) };
+                let db = extract_database(headers, req.database.as_deref());
+                let key = replay(&db, "");
+                let fut = dist.try_execute_tx_batch(tenant, &db, &req.statements, auth_ctx.as_ref(), key.as_ref());
+                let Some(b) = run_with_timeout(None, headers, auth_ctx.as_ref(), "batch", fut).await? else { return Ok(None) };
+                let (lsn, ms) = (b.commit_lsn, b.duration_ms);
+                finish_dist_resp(Json(b).into_response(), lsn, ms, key.as_ref(), true)
+            }
+            "/v1/tx/begin" => {
+                let hdr = header_str(headers, "x-db-distributed-tx");
+                let explicit = hdr.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                ret_if!(!explicit && (matches!(hdr, Some("0" | "false" | "local")) || !dist.catalog.has_tables_for_tenant(tenant)), Ok(None));
+                let req: BeginTxRequest = if body_bytes.is_empty() { Default::default() } else { serde_json::from_slice(body_bytes).map_err(sem_err)? };
+                bail_if!(principal_ro && req.read_only == Some(false), DbError::Forbidden("read-only principal cannot start rw transaction".into()));
+                let db = extract_database(headers, None);
+                let r = dist.begin_interactive_tx(tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), req.read_only.unwrap_or(principal_ro) || principal_ro, auth_ctx.as_ref().map_or("", |c| c.principal.as_str())).await?;
+                if !explicit && let Some(s) = dist.sessions.get(&r.tx_id).map(|v| v.clone()) { s.lock().await.auto_scope = true; }
+                let lsn = r.read_lsn;
+                finish_dist_resp(Json(r).into_response(), lsn, elapsed_ms(started), None, false)
+            }
+            "/v1/tx/commit" => {
+                let Some(tx) = extract_global_tx_id(headers, body_bytes) else { return Ok(None) };
+                let key = replay("", &tx);
+                let r = dist.commit_interactive_tx(tenant, auth_ctx.as_ref().map(|c| c.principal.as_str()), principal_ro, &tx, key.as_ref()).await?;
+                let (lsn, ms) = (r.commit_lsn, r.duration_ms);
+                finish_dist_resp(Json(r).into_response(), lsn, ms, key.as_ref(), false)
+            }
+            "/v1/tx/rollback" => {
+                let Some(tx) = extract_global_tx_id(headers, body_bytes) else { return Ok(None) };
+                dist.rollback_interactive_tx(tenant, auth_ctx.as_ref().map(|c| c.principal.as_str()), &tx).await?;
+                Ok(Some(mk_rb_resp()))
+            }
+            _ => Ok(None),
+        }
     }
 }

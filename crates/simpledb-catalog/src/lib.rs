@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod ddl;
 pub mod global_catalog;
 pub mod partition;
 pub mod schema;

@@ -1,63 +1,61 @@
-use crate::jsonb::{
-    JsonbRef, TAG_ARRAY, TAG_FALSE, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_NULL, TAG_OBJECT,
-    TAG_STRING, TAG_TRUE,
-};
+use crate::error::{DbError, DbResult};
+use crate::jsonb::{JsonbRef, TAG_OBJECT};
 use crate::types::CanonicalNum;
 use bigdecimal::BigDecimal;
 use regex::{Regex, RegexBuilder};
 use rust_decimal::Decimal;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaValidationError {
     pub path: String,
     pub keyword: String,
     pub message: String,
 }
-
-const TY_NULL: u8 = 1;
-const TY_BOOL: u8 = 2;
-const TY_INT: u8 = 4;
-const TY_NUM: u8 = 8;
-const TY_STR: u8 = 16;
-const TY_ARR: u8 = 32;
-const TY_OBJ: u8 = 64;
-const TY_ANY: u8 = 0x7F;
+pub const MAX_JSON_SCHEMA_BYTES: usize = 256 << 10;
 const MAX_SCHEMA_DEPTH: usize = 64;
-
-fn type_bit(n: &str) -> u8 {
-    match n {
-        "null" => TY_NULL,
-        "boolean" => TY_BOOL,
-        "integer" => TY_INT,
-        "number" => TY_NUM,
-        "string" => TY_STR,
-        "array" => TY_ARR,
-        "object" => TY_OBJ,
-        _ => 0,
-    }
-}
-
+const MAX_SCHEMA_REGEXES: usize = 64;
+const NUM_META: [(&str, &str); 4] = [
+    ("minimum", "value < minimum"),
+    ("maximum", "value > maximum"),
+    ("exclusiveMinimum", "value <= exclusiveMinimum"),
+    ("exclusiveMaximum", "value >= exclusiveMaximum"),
+];
+const LEN_META: [(&str, &str); 6] = [
+    ("minLength", "string length"),
+    ("maxLength", "string length"),
+    ("minItems", "array length"),
+    ("maxItems", "array length"),
+    ("minProperties", "object properties"),
+    ("maxProperties", "object properties"),
+];
 enum PathSeg<'a> {
     Key(&'a str),
     Idx(usize),
 }
-
+enum JNum {
+    I(i64),
+    U(u64),
+    F(f64),
+}
+def_fns! {
+    fn type_bit(n: &str) -> u8 { ["null", "boolean", "integer", "number", "string", "array", "object"].iter().position(|&t| t == n).map_or(0, |i| 1u8 << i) }
+    // BUG-52: shortest decimal text for f64 so 0.3 % 0.1 == 0 and 1.15 % 0.01 == 0.
+    fn f64_to_bdec(f: f64) -> Option<BigDecimal> { f.is_finite().then(|| f.to_string().parse().ok()).flatten() }
+    fn is_int_f64(f: f64) -> bool { f.is_finite() && f.fract() == 0.0 }
+    fn opt_nonneg_int(v: &Value) -> Option<u64> { v.as_u64().or_else(|| v.as_f64().filter(|&f| is_int_f64(f) && f >= 0.0 && f < (u64::MAX as f64)).map(|f| f as u64)) }
+    pub fn regex_matches(pattern: &str, text: &str) -> bool { PatMatcher::compile(pattern).is_some_and(|m| m.is_match(text)) }
+    fn has_dup(doc: JNode<'_>, alen: usize) -> bool { if alen <= 8 { (0..alen).any(|i| (i + 1..alen).any(|j| doc.get_index(i) == doc.get_index(j))) } else { let mut seen = HashSet::with_capacity(alen); !(0..alen).all(|i| seen.insert(doc.get_index(i).unwrap())) } }
+}
 fn err(segs: &[PathSeg<'_>], keyword: &str, msg: impl Into<String>) -> SchemaValidationError {
-    use std::fmt::Write;
     let mut path = String::from("$");
     for s in segs {
-        match s {
-            PathSeg::Key(k) => {
-                path.push('.');
-                path.push_str(k);
-            }
-            PathSeg::Idx(i) => {
-                let _ = write!(path, "[{i}]");
-            }
-        }
+        let _ = match s {
+            PathSeg::Key(k) => write!(path, ".{k}"),
+            PathSeg::Idx(i) => write!(path, "[{i}]"),
+        };
     }
     SchemaValidationError {
         path,
@@ -65,294 +63,108 @@ fn err(segs: &[PathSeg<'_>], keyword: &str, msg: impl Into<String>) -> SchemaVal
         message: msg.into(),
     }
 }
-
-fn value_to_cnum(v: &Value) -> Option<CanonicalNum> {
-    let n = v.as_number()?;
-    n.as_i64()
-        .map(CanonicalNum::from_i64)
-        .or_else(|| {
-            n.as_u64()
-                .map(|u| CanonicalNum::from_decimal(Decimal::from(u)))
-        })
-        .or_else(|| n.as_f64().map(CanonicalNum::from_f64))
+macro_rules! chk {
+    ($segs:expr; $c:expr => $kw:expr, $($msg:tt)+) => {
+        if !$c { return Err(err($segs, $kw, format!($($msg)+))); }
+    };
 }
-
-// BUG-52: parse shortest decimal text for f64 so 0.3 % 0.1 == 0 and 1.15 % 0.01 == 0.
-fn f64_to_bdec(f: f64) -> Option<BigDecimal> {
-    f.is_finite()
-        .then(|| f.to_string().parse::<BigDecimal>().ok())
-        .flatten()
-}
-
-fn value_to_bdec(v: &Value) -> Option<BigDecimal> {
-    let n = v.as_number()?;
-    n.as_i64()
-        .map(BigDecimal::from)
-        .or_else(|| n.as_u64().map(BigDecimal::from))
-        .or_else(|| n.as_f64().and_then(f64_to_bdec))
-}
-
-fn opt_nonneg_int(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| {
-        v.as_f64()
-            .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0 && *f < (u64::MAX as f64))
-            .map(|f| f as u64)
-    })
-}
-
 #[derive(Debug, Clone)]
 enum PatMatcher {
     Literal(String),
     Exact(String),
     Re(Regex),
 }
-
 impl PatMatcher {
+    def_fns! {
+        fn is_match(&self, text: &str) -> bool { match self { Self::Literal(s) => text.contains(s.as_str()), Self::Exact(s) => text == s, Self::Re(r) => r.is_match(text) } }
+    }
     fn compile(pat: &str) -> Option<Self> {
-        let is_lit = |s: &str| {
-            !s.bytes().any(|b| {
-                matches!(
-                    b,
-                    b'^' | b'$'
-                        | b'.'
-                        | b'*'
-                        | b'+'
-                        | b'?'
-                        | b'('
-                        | b')'
-                        | b'['
-                        | b']'
-                        | b'{'
-                        | b'}'
-                        | b'|'
-                        | b'\\'
-                )
-            })
-        };
-        if is_lit(pat) {
+        let lit = |s: &str| !s.bytes().any(|b| b"^$.*+?()[]{}|\\".contains(&b));
+        if lit(pat) {
             return Some(Self::Literal(pat.into()));
         }
-        if let Some(mid) = pat.strip_prefix('^').and_then(|s| s.strip_suffix('$'))
-            && is_lit(mid)
+        if let Some(m) = pat.strip_prefix('^').and_then(|s| s.strip_suffix('$'))
+            && lit(m)
         {
-            return Some(Self::Exact(mid.into()));
+            return Some(Self::Exact(m.into()));
         }
         RegexBuilder::new(pat)
-            .size_limit(4 << 20)
-            .dfa_size_limit(2 << 20)
+            .size_limit(512 << 10)
+            .dfa_size_limit(256 << 10)
             .build()
             .ok()
             .map(Self::Re)
     }
-
-    #[inline]
-    fn is_match(&self, text: &str) -> bool {
-        match self {
-            Self::Literal(s) => text.contains(s.as_str()),
-            Self::Exact(s) => text == s,
-            Self::Re(r) => r.is_match(text),
-        }
-    }
 }
-
-pub fn regex_matches(pattern: &str, text: &str) -> bool {
-    PatMatcher::compile(pattern).is_some_and(|m| m.is_match(text))
-}
-
 #[derive(Clone, Copy)]
 enum JNode<'a> {
     B(JsonbRef<'a>),
     V(&'a Value),
 }
-
+macro_rules! jnode_fwd {
+    ($(fn $m:ident($self:ident $(, $a:ident: $at:ty)*) -> $r:ty { B($b:ident) => $be:expr, V($v:ident) => $ve:expr })*) => {
+        $(fn $m($self $(, $a: $at)*) -> $r { match $self { Self::B($b) => $be, Self::V($v) => $ve } })*
+    };
+}
 // BUG-53 + PERF-8: exact semantic equality & hash directly on JNode (preserves u64 > i64::MAX, zero Jsonb allocs).
-impl JNode<'_> {
-    fn kind(self) -> u8 {
-        match self {
-            Self::B(d) => match d.tag() {
-                TAG_NULL => 0,
-                TAG_FALSE | TAG_TRUE => 1,
-                TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => 2,
-                TAG_STRING => 3,
-                TAG_ARRAY => 4,
-                TAG_OBJECT => 5,
-                _ => 0,
-            },
-            Self::V(v) => match v {
-                Value::Null => 0,
-                Value::Bool(_) => 1,
-                Value::Number(_) => 2,
-                Value::String(_) => 3,
-                Value::Array(_) => 4,
-                Value::Object(_) => 5,
-            },
-        }
+impl<'a> JNode<'a> {
+    jnode_fwd! {
+        fn kind(self) -> u8 { B(d) => [0, 1, 1, 2, 2, 2, 3, 4, 5].get(d.tag() as usize).copied().unwrap_or(6), V(v) => match v { Value::Null => 0, Value::Bool(_) => 1, Value::Number(_) => 2, Value::String(_) => 3, Value::Array(_) => 4, Value::Object(_) => 5 } }
+        fn num(self) -> Option<JNum> { B(d) => d.as_i64().map(JNum::I).or_else(|| d.as_f64().map(JNum::F)), V(v) => v.as_number().and_then(|n| n.as_i64().map(JNum::I).or_else(|| n.as_u64().map(JNum::U)).or_else(|| n.as_f64().map(JNum::F))) }
+        fn as_bool(self) -> Option<bool> { B(d) => d.as_bool(), V(v) => v.as_bool() }
+        fn as_str(self) -> Option<&'a str> { B(d) => d.as_str(), V(v) => v.as_str() }
+        fn array_len(self) -> Option<usize> { B(d) => d.array_len(), V(v) => v.as_array().map(Vec::len) }
+        fn get_index(self, i: usize) -> Option<Self> { B(d) => d.get_index(i).map(Self::B), V(v) => v.as_array().and_then(|a| a.get(i)).map(Self::V) }
+        fn object_len(self) -> Option<usize> { B(d) => d.object_len(), V(v) => v.as_object().map(serde_json::Map::len) }
+        fn get_field(self, k: &str) -> Option<Self> { B(d) => d.get_field(k).map(Self::B), V(v) => v.as_object().and_then(|m| m.get(k)).map(Self::V) }
     }
-
-    fn type_bits(self) -> u8 {
-        match self {
-            Self::B(d) => match d.tag() {
-                TAG_NULL => TY_NULL,
-                TAG_FALSE | TAG_TRUE => TY_BOOL,
-                TAG_INT32 | TAG_INT64 => TY_INT | TY_NUM,
-                TAG_FLOAT64 => {
-                    if d.as_f64()
-                        .is_some_and(|f| f.fract() == 0.0 && f.is_finite())
-                    {
-                        TY_INT | TY_NUM
-                    } else {
-                        TY_NUM
-                    }
-                }
-                TAG_STRING => TY_STR,
-                TAG_ARRAY => TY_ARR,
-                TAG_OBJECT => TY_OBJ,
-                _ => 0,
-            },
-            Self::V(v) => match v {
-                Value::Null => TY_NULL,
-                Value::Bool(_) => TY_BOOL,
-                Value::String(_) => TY_STR,
-                Value::Array(_) => TY_ARR,
-                Value::Object(_) => TY_OBJ,
-                Value::Number(n) => {
-                    if n.is_i64()
-                        || n.is_u64()
-                        || n.as_f64()
-                            .is_some_and(|f| f.fract() == 0.0 && f.is_finite())
-                    {
-                        TY_INT | TY_NUM
-                    } else {
-                        TY_NUM
-                    }
-                }
-            },
-        }
+    def_fns! {
+        fn as_f64(self) -> Option<f64> { self.num().map(|n| match n { JNum::I(i) => i as f64, JNum::U(u) => u as f64, JNum::F(f) => f }) }
+        fn as_cnum(self) -> Option<CanonicalNum> { self.num().map(|n| match n { JNum::I(i) => CanonicalNum::from_i64(i), JNum::U(u) => CanonicalNum::from_decimal(Decimal::from(u)), JNum::F(f) => CanonicalNum::from_f64(f) }) }
+        fn as_bdec(self) -> Option<BigDecimal> { self.num().and_then(|n| match n { JNum::I(i) => Some(i.into()), JNum::U(u) => Some(u.into()), JNum::F(f) => f64_to_bdec(f) }) }
+        fn type_bits(self) -> u8 { match self.kind() { 2 => match self.num() { Some(JNum::I(_) | JNum::U(_)) => 12, Some(JNum::F(f)) if is_int_f64(f) => 12, _ => 8 }, k @ 0..=5 => 1u8 << (k + u8::from(k >= 3)), _ => 0 } }
+        fn type_name(self) -> &'static str { if matches!(self.num(), Some(JNum::I(_) | JNum::U(_))) { "INTEGER" } else { ["NULL", "BOOLEAN", "DOUBLE", "STRING", "ARRAY", "OBJECT"].get(self.kind() as usize).copied().unwrap_or("NULL") } }
     }
-
-    fn type_name(self) -> &'static str {
+    fn try_obj_each<E>(
+        self,
+        mut f: impl FnMut(&'a str, JNode<'a>) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
-            Self::B(d) => d.json_type(),
-            Self::V(v) => match v {
-                Value::Null => "NULL",
-                Value::Bool(_) => "BOOLEAN",
-                Value::Number(n) if n.is_i64() || n.is_u64() => "INTEGER",
-                Value::Number(_) => "DOUBLE",
-                Value::String(_) => "STRING",
-                Value::Array(_) => "ARRAY",
-                Value::Object(_) => "OBJECT",
-            },
-        }
-    }
-
-    fn as_bool(self) -> Option<bool> {
-        match self {
-            Self::B(d) => d.as_bool(),
-            Self::V(v) => v.as_bool(),
-        }
-    }
-
-    fn as_f64(self) -> Option<f64> {
-        match self {
-            Self::B(d) => d.as_f64(),
-            Self::V(v) => v.as_f64(),
-        }
-    }
-
-    fn as_cnum(self) -> Option<CanonicalNum> {
-        match self {
-            Self::B(d) => d.as_canonical_num(),
-            Self::V(v) => value_to_cnum(v),
-        }
-    }
-
-    fn as_bdec(self) -> Option<BigDecimal> {
-        match self {
-            Self::B(d) => d
-                .as_i64()
-                .map(BigDecimal::from)
-                .or_else(|| d.as_f64().and_then(f64_to_bdec)),
-            Self::V(v) => value_to_bdec(v),
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::B(d) => d.as_str(),
-            Self::V(v) => v.as_str(),
-        }
-    }
-
-    fn array_len(self) -> Option<usize> {
-        match self {
-            Self::B(d) => d.array_len(),
-            Self::V(Value::Array(a)) => Some(a.len()),
-            _ => None,
-        }
-    }
-
-    fn get_index(self, i: usize) -> Option<Self> {
-        match self {
-            Self::B(d) => d.get_index(i).map(Self::B),
-            Self::V(Value::Array(a)) => a.get(i).map(Self::V),
-            _ => None,
-        }
-    }
-
-    fn object_len(self) -> Option<usize> {
-        match self {
-            Self::B(d) => d.object_len(),
-            Self::V(Value::Object(m)) => Some(m.len()),
-            _ => None,
-        }
-    }
-
-    fn get_field(self, k: &str) -> Option<Self> {
-        match self {
-            Self::B(d) => d.get_field(k).map(Self::B),
-            Self::V(Value::Object(m)) => m.get(k).map(Self::V),
-            _ => None,
+            Self::B(b) if b.tag() == TAG_OBJECT => {
+                b.object_iter().try_for_each(|(k, v)| f(k, Self::B(v)))
+            }
+            Self::V(Value::Object(m)) => m.iter().try_for_each(|(k, v)| f(k.as_str(), Self::V(v))),
+            _ => Ok(()),
         }
     }
 }
-
 impl PartialEq for JNode<'_> {
     fn eq(&self, o: &Self) -> bool {
         let k = self.kind();
-        if k != o.kind() {
-            return false;
-        }
-        match k {
-            0 => true,
-            1 => self.as_bool() == o.as_bool(),
-            2 => self.as_cnum() == o.as_cnum(),
-            3 => self.as_str() == o.as_str(),
-            4 => {
-                let n = self.array_len().unwrap_or(0);
-                o.array_len() == Some(n) && (0..n).all(|i| self.get_index(i) == o.get_index(i))
-            }
-            5 => {
-                let n = self.object_len().unwrap_or(0);
-                if o.object_len() != Some(n) {
-                    return false;
+        k == o.kind()
+            && match k {
+                0 => true,
+                1 => self.as_bool() == o.as_bool(),
+                2 => self.as_cnum() == o.as_cnum(),
+                3 => self.as_str() == o.as_str(),
+                4 => {
+                    let n = self.array_len().unwrap_or(0);
+                    o.array_len() == Some(n) && (0..n).all(|i| self.get_index(i) == o.get_index(i))
                 }
-                match *self {
-                    Self::B(b) => b
-                        .object_iter()
-                        .all(|(k, v)| o.get_field(k).is_some_and(|ov| Self::B(v) == ov)),
-                    Self::V(Value::Object(m)) => m
-                        .iter()
-                        .all(|(k, v)| o.get_field(k).is_some_and(|ov| Self::V(v) == ov)),
-                    _ => false,
+                5 => {
+                    let eq_k = |ek, ev| {
+                        o.get_field(ek)
+                            .is_some_and(|ov| ev == ov)
+                            .then_some(())
+                            .ok_or(())
+                    };
+                    o.object_len() == self.object_len() && self.try_obj_each(eq_k).is_ok()
                 }
+                _ => false,
             }
-            _ => false,
-        }
     }
 }
-
 impl Eq for JNode<'_> {}
-
 impl Hash for JNode<'_> {
     fn hash<H: Hasher>(&self, s: &mut H) {
         let k = self.kind();
@@ -364,514 +176,344 @@ impl Hash for JNode<'_> {
             4 => {
                 let n = self.array_len().unwrap_or(0);
                 n.hash(s);
-                for i in 0..n {
-                    self.get_index(i).hash(s);
-                }
+                (0..n).for_each(|i| self.get_index(i).hash(s));
             }
             5 => {
-                // Commutative XOR+add hash across object entries so Value::Object (BTreeMap/Map) & JsonbRef hash identically.
-                let n = self.object_len().unwrap_or(0);
-                n.hash(s);
+                self.object_len().unwrap_or(0).hash(s);
                 let mut acc = 0u64;
-                let mix = |key: &str, val: JNode<'_>, acc: &mut u64| {
+                let _ = self.try_obj_each::<()>(|ek, ev| {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    key.hash(&mut h);
-                    val.hash(&mut h);
-                    *acc = acc.wrapping_add(h.finish());
-                };
-                match *self {
-                    Self::B(b) => {
-                        for (ek, ev) in b.object_iter() {
-                            mix(ek, Self::B(ev), &mut acc);
-                        }
-                    }
-                    Self::V(Value::Object(m)) => {
-                        for (ek, ev) in m {
-                            mix(ek, Self::V(ev), &mut acc);
-                        }
-                    }
-                    _ => {}
-                }
+                    (ek, ev).hash(&mut h);
+                    acc = acc.wrapping_add(h.finish());
+                    Ok(())
+                });
                 acc.hash(s);
             }
             _ => {}
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub enum CompiledSchema {
     Always(bool),
     TooDeep,
+    TooComplex,
     Obj(Box<ObjSchema>),
 }
-
 #[derive(Debug, Clone)]
 pub enum ItemsRule {
     Single(Box<CompiledSchema>),
     Tuple(Vec<CompiledSchema>),
 }
-
+type PatProp = (String, Option<PatMatcher>, CompiledSchema);
 #[derive(Debug, Clone)]
-pub struct ObjSchema {
-    type_mask: u8,
-    const_val: Option<Value>,
-    enum_vals: Option<Vec<Value>>,
-    min: Option<CanonicalNum>,
-    max: Option<CanonicalNum>,
-    excl_min: Option<CanonicalNum>,
-    excl_max: Option<CanonicalNum>,
-    multiple_of: Option<BigDecimal>,
-    min_len: Option<u64>,
-    max_len: Option<u64>,
-    pattern: Option<(String, Option<PatMatcher>)>,
-    min_items: Option<u64>,
-    max_items: Option<u64>,
-    unique_items: bool,
-    prefix_items: Option<Vec<CompiledSchema>>,
-    items: Option<ItemsRule>,
-    min_props: Option<u64>,
-    max_props: Option<u64>,
-    required: Vec<String>,
-    properties: HashMap<String, CompiledSchema>,
-    pattern_properties: Vec<(String, Option<PatMatcher>, CompiledSchema)>,
-    additional_properties: Option<Box<CompiledSchema>>,
-    all_of: Vec<CompiledSchema>,
-    any_of: Option<Vec<CompiledSchema>>,
-    one_of: Option<Vec<CompiledSchema>>,
-    not: Option<Box<CompiledSchema>>,
+pub struct ObjSchema(Vec<Rule>);
+#[derive(Debug, Clone)]
+enum Rule {
+    Type(u8),
+    Const(Value),
+    Enum(Vec<Value>),
+    NumBound(u8, CanonicalNum),
+    MultipleOf(BigDecimal),
+    LenBound(u8, u64),
+    Pattern(String, Option<PatMatcher>),
+    Arr(bool, Vec<CompiledSchema>, Option<ItemsRule>),
+    Obj(
+        Vec<String>,
+        HashMap<String, CompiledSchema>,
+        Vec<PatProp>,
+        Option<Box<CompiledSchema>>,
+    ),
+    AllOf(Vec<CompiledSchema>),
+    Comb(u8, Vec<CompiledSchema>),
 }
-
-fn chk_len(
-    segs: &[PathSeg<'_>],
-    val: u64,
-    min: Option<u64>,
-    max: Option<u64>,
-    min_kw: &str,
-    max_kw: &str,
-    what: &str,
-) -> Result<(), SchemaValidationError> {
-    if let Some(m) = min
-        && val < m
-    {
-        return Err(err(segs, min_kw, format!("{what} {val} < {min_kw} {m}")));
-    }
-    if let Some(m) = max
-        && val > m
-    {
-        return Err(err(segs, max_kw, format!("{what} {val} > {max_kw} {m}")));
-    }
-    Ok(())
-}
-
 impl CompiledSchema {
-    pub fn compile(schema: &Value) -> Self {
-        Self::compile_depth(schema, 0)
+    def_fns! {
+        pub fn compile(schema: &Value) -> Self { Self::try_compile(schema).unwrap_or(Self::TooComplex) }
+        pub fn try_compile(schema: &Value) -> DbResult<Self> { Self::compile_node(schema, 0, &mut 0) }
+        pub fn validate_jsonb(&self, doc: JsonbRef<'_>) -> Result<(), SchemaValidationError> { self.validate_node(JNode::B(doc), &mut Vec::new(), 0) }
+        pub fn validate_value(&self, doc: &Value) -> Result<(), SchemaValidationError> { self.validate_node(JNode::V(doc), &mut Vec::new(), 0) }
     }
-
-    fn compile_depth(schema: &Value, depth: usize) -> Self {
+    pub fn try_compile_str(raw: &str) -> DbResult<Self> {
+        ensure!(raw.len() <= MAX_JSON_SCHEMA_BYTES => DbError::QueryLimitExceeded(
+            format!("JSON schema size {} exceeds maximum ({MAX_JSON_SCHEMA_BYTES})", raw.len())));
+        let v = serde_json::from_str(raw)
+            .map_err(|e| DbError::InvalidJson(format!("invalid JSON schema: {e}")))?;
+        Self::try_compile(&v)
+    }
+    fn compile_pat(pat: &str, rc: &mut usize) -> DbResult<Option<PatMatcher>> {
+        *rc += 1;
+        ensure!(*rc <= MAX_SCHEMA_REGEXES => DbError::QueryLimitExceeded(
+            format!("JSON schema regex count exceeds limit ({MAX_SCHEMA_REGEXES})")));
+        Ok(PatMatcher::compile(pat))
+    }
+    fn compile_arr(
+        o: &serde_json::Map<String, Value>,
+        k: &str,
+        d: usize,
+        rc: &mut usize,
+    ) -> DbResult<Option<Vec<Self>>> {
+        o.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|v| Self::compile_node(v, d, rc)).collect())
+            .transpose()
+    }
+    fn compile_node(schema: &Value, depth: usize, rc: &mut usize) -> DbResult<Self> {
         if depth >= MAX_SCHEMA_DEPTH {
-            return Self::TooDeep;
+            return Ok(Self::TooDeep);
         }
         if let Some(b) = schema.as_bool() {
-            return Self::Always(b);
+            return Ok(Self::Always(b));
         }
         let Some(o) = schema.as_object() else {
-            return Self::Always(true);
+            return Ok(Self::Always(true));
         };
-        let type_mask = match o.get("type") {
+        let (d1, mut rules) = (depth + 1, Vec::new());
+        let om = |k| o.get(k).and_then(Value::as_object);
+        let mask = match o.get("type") {
             Some(Value::String(s)) => type_bit(s),
             Some(Value::Array(a)) => a
                 .iter()
                 .filter_map(Value::as_str)
-                .fold(0u8, |m, t| m | type_bit(t)),
-            _ => TY_ANY,
+                .fold(0, |m, t| m | type_bit(t)),
+            _ => 0x7F,
         };
-        let d1 = depth + 1;
-        let arr_c = |k: &str| {
-            o.get(k)
+        rules.extend((mask != 0x7F).then_some(Rule::Type(mask)));
+        rules.extend(o.get("const").cloned().map(Rule::Const));
+        rules.extend(
+            o.get("enum")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().map(|v| Self::compile_depth(v, d1)).collect())
+                .cloned()
+                .map(Rule::Enum),
+        );
+        rules.extend(NUM_META.iter().enumerate().filter_map(|(i, (k, _))| {
+            JNode::V(o.get(*k)?)
+                .as_cnum()
+                .map(|c| Rule::NumBound(i as u8, c))
+        }));
+        rules.extend(
+            o.get("multipleOf")
+                .and_then(|v| JNode::V(v).as_bdec())
+                .filter(|d| *d > 0)
+                .map(Rule::MultipleOf),
+        );
+        rules.extend(LEN_META.iter().enumerate().filter_map(|(i, (k, _))| {
+            opt_nonneg_int(o.get(*k)?).map(|v| Rule::LenBound(i as u8, v))
+        }));
+        if let Some(s) = o.get("pattern").and_then(Value::as_str) {
+            rules.push(Rule::Pattern(s.into(), Self::compile_pat(s, rc)?));
+        }
+        let uniq = o.get("uniqueItems").and_then(Value::as_bool) == Some(true);
+        let pfx = Self::compile_arr(o, "prefixItems", d1, rc)?.unwrap_or_default();
+        let items = match o.get("items") {
+            Some(Value::Array(a)) => Some(ItemsRule::Tuple(
+                a.iter()
+                    .map(|v| Self::compile_node(v, d1, rc))
+                    .collect::<DbResult<_>>()?,
+            )),
+            Some(s) => Some(ItemsRule::Single(Box::new(Self::compile_node(s, d1, rc)?))),
+            None => None,
         };
-        Self::Obj(Box::new(ObjSchema {
-            type_mask,
-            // BUG-53: store exact serde_json::Value so u64 > i64::MAX never loses precision in const/enum.
-            const_val: o.get("const").cloned(),
-            enum_vals: o.get("enum").and_then(Value::as_array).cloned(),
-            min: o.get("minimum").and_then(value_to_cnum),
-            max: o.get("maximum").and_then(value_to_cnum),
-            excl_min: o.get("exclusiveMinimum").and_then(value_to_cnum),
-            excl_max: o.get("exclusiveMaximum").and_then(value_to_cnum),
-            multiple_of: o
-                .get("multipleOf")
-                .and_then(value_to_bdec)
-                .filter(|d| *d > 0),
-            min_len: o.get("minLength").and_then(opt_nonneg_int),
-            max_len: o.get("maxLength").and_then(opt_nonneg_int),
-            pattern: o
-                .get("pattern")
-                .and_then(Value::as_str)
-                .map(|s| (s.into(), PatMatcher::compile(s))),
-            min_items: o.get("minItems").and_then(opt_nonneg_int),
-            max_items: o.get("maxItems").and_then(opt_nonneg_int),
-            unique_items: o.get("uniqueItems").and_then(Value::as_bool) == Some(true),
-            prefix_items: arr_c("prefixItems"),
-            items: o.get("items").map(|it| match it {
-                Value::Array(a) => {
-                    ItemsRule::Tuple(a.iter().map(|v| Self::compile_depth(v, d1)).collect())
-                }
-                s => ItemsRule::Single(Box::new(Self::compile_depth(s, d1))),
-            }),
-            min_props: o.get("minProperties").and_then(opt_nonneg_int),
-            max_props: o.get("maxProperties").and_then(opt_nonneg_int),
-            required: o
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(Into::into).collect())
-                .unwrap_or_default(),
-            properties: o
-                .get("properties")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| (k.clone(), Self::compile_depth(v, d1)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            pattern_properties: o
-                .get("patternProperties")
-                .and_then(Value::as_object)
-                .map(|m| {
-                    m.iter()
-                        .map(|(k, v)| {
-                            (
-                                k.clone(),
-                                PatMatcher::compile(k),
-                                Self::compile_depth(v, d1),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            additional_properties: o
-                .get("additionalProperties")
-                .map(|ap| Box::new(Self::compile_depth(ap, d1))),
-            all_of: arr_c("allOf").unwrap_or_default(),
-            any_of: arr_c("anyOf"),
-            one_of: arr_c("oneOf"),
-            not: o.get("not").map(|n| Box::new(Self::compile_depth(n, d1))),
-        }))
+        if uniq || !pfx.is_empty() || items.is_some() {
+            rules.push(Rule::Arr(uniq, pfx, items));
+        }
+        let req: Vec<String> = o
+            .get("required")
+            .and_then(Value::as_array)
+            .map_or_default(|a| a.iter().filter_map(Value::as_str).map(Into::into).collect());
+        let props: HashMap<_, _> = om("properties")
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), Self::compile_node(v, d1, rc)?)))
+                    .collect::<DbResult<HashMap<_, _>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let pprops: Vec<_> = om("patternProperties")
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| {
+                        Ok((
+                            k.clone(),
+                            Self::compile_pat(k, rc)?,
+                            Self::compile_node(v, d1, rc)?,
+                        ))
+                    })
+                    .collect::<DbResult<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let ap = o
+            .get("additionalProperties")
+            .map(|v| Self::compile_node(v, d1, rc).map(Box::new))
+            .transpose()?;
+        if !req.is_empty() || !props.is_empty() || !pprops.is_empty() || ap.is_some() {
+            rules.push(Rule::Obj(req, props, pprops, ap));
+        }
+        rules.extend(Self::compile_arr(o, "allOf", d1, rc)?.map(Rule::AllOf));
+        for (k, m) in [("anyOf", 0), ("oneOf", 1)] {
+            rules.extend(Self::compile_arr(o, k, d1, rc)?.map(|v| Rule::Comb(m, v)));
+        }
+        if let Some(n) = o.get("not") {
+            rules.push(Rule::Comb(2, vec![Self::compile_node(n, d1, rc)?]));
+        }
+        Ok(Self::Obj(Box::new(ObjSchema(rules))))
     }
-
-    pub fn validate_jsonb(&self, doc: JsonbRef<'_>) -> Result<(), SchemaValidationError> {
-        self.validate_node(JNode::B(doc), &mut Vec::new(), 0)
-    }
-
-    pub fn validate_value(&self, doc: &Value) -> Result<(), SchemaValidationError> {
-        self.validate_node(JNode::V(doc), &mut Vec::new(), 0)
-    }
-
     fn validate_node<'a>(
         &self,
         doc: JNode<'a>,
         segs: &mut Vec<PathSeg<'a>>,
         depth: usize,
     ) -> Result<(), SchemaValidationError> {
-        if depth >= MAX_SCHEMA_DEPTH {
-            return Err(err(
-                segs,
-                "maxDepth",
-                "schema or document nesting exceeds maximum depth",
-            ));
-        }
-        let s = match self {
+        chk!(segs; depth < MAX_SCHEMA_DEPTH => "maxDepth", "nesting exceeds maximum depth");
+        let rules = match self {
             Self::Always(true) => return Ok(()),
             Self::Always(false) => return Err(err(segs, "false", "schema is false")),
-            Self::TooDeep => {
+            Self::TooDeep => return Err(err(segs, "maxDepth", "schema exceeds maximum depth")),
+            Self::TooComplex => {
                 return Err(err(
                     segs,
-                    "maxDepth",
-                    "schema nesting exceeds maximum depth",
+                    "maxRegexes",
+                    "schema exceeds maximum regex count",
                 ));
             }
-            Self::Obj(o) => o,
+            Self::Obj(o) => &o.0,
         };
-        if s.type_mask != TY_ANY && (doc.type_bits() & s.type_mask) == 0 {
-            return Err(err(
-                segs,
-                "type",
-                format!(
-                    "value of type {} does not match expected schema type",
-                    doc.type_name()
-                ),
-            ));
-        }
-        if let Some(ref c) = s.const_val
-            && doc != JNode::V(c)
-        {
-            return Err(err(segs, "const", format!("value must equal {c}")));
-        }
-        if let Some(ref vs) = s.enum_vals
-            && !vs.iter().any(|v| doc == JNode::V(v))
-        {
-            return Err(err(segs, "enum", "value is not in allowed enum set"));
-        }
-        if let Some(cn) = doc.as_cnum() {
-            for (bad, kw, msg) in [
-                (s.min.is_some_and(|m| cn < m), "minimum", "value < minimum"),
-                (s.max.is_some_and(|m| cn > m), "maximum", "value > maximum"),
-                (
-                    s.excl_min.is_some_and(|m| cn <= m),
-                    "exclusiveMinimum",
-                    "value <= exclusiveMinimum",
-                ),
-                (
-                    s.excl_max.is_some_and(|m| cn >= m),
-                    "exclusiveMaximum",
-                    "value >= exclusiveMaximum",
-                ),
-            ] {
-                if bad {
-                    return Err(err(segs, kw, msg));
+        let d1 = depth + 1;
+        for rule in rules {
+            match rule {
+                Rule::Type(m) => {
+                    let tn = doc.type_name();
+                    chk!(segs; (doc.type_bits() & m) != 0 => "type", "type {tn} mismatch");
                 }
-            }
-            if let Some(ref m) = s.multiple_of {
-                let ok = doc.as_bdec().is_some_and(|d| {
-                    d == 0
-                        || d == *m
-                        || ((d.fractional_digit_count() - m.fractional_digit_count()).abs() <= 400
-                            && (d % m) == 0)
-                });
-                if !ok {
-                    return Err(err(
-                        segs,
-                        "multipleOf",
-                        format!("{} is not a multiple of {m}", doc.as_f64().unwrap_or(0.0)),
-                    ));
+                Rule::Const(c) => chk!(segs; doc == JNode::V(c) => "const", "value must equal {c}"),
+                Rule::Enum(vs) => {
+                    chk!(segs; vs.iter().any(|v| doc == JNode::V(v)) => "enum", "not in enum");
                 }
-            }
-        }
-        if let Some(st) = doc.as_str() {
-            if s.min_len.is_some() || s.max_len.is_some() {
-                chk_len(
-                    segs,
-                    st.chars().count() as u64,
-                    s.min_len,
-                    s.max_len,
-                    "minLength",
-                    "maxLength",
-                    "string length",
-                )?;
-            }
-            if let Some((ref pat, ref pm)) = s.pattern
-                && !pm.as_ref().is_some_and(|m| m.is_match(st))
-            {
-                return Err(err(
-                    segs,
-                    "pattern",
-                    format!("string does not match pattern '{pat}'"),
-                ));
-            }
-        }
-        if let Some(alen) = doc.array_len() {
-            self.validate_array(s, doc, alen, segs, depth)?;
-        } else if let Some(olen) = doc.object_len() {
-            self.validate_object(s, doc, olen, segs, depth)?;
-        }
-        for sub in &s.all_of {
-            sub.validate_node(doc, segs, depth + 1)?;
-        }
-        let eval_sub = |sub: &CompiledSchema, segs: &mut Vec<PathSeg<'a>>| match sub.validate_node(
-            doc,
-            segs,
-            depth + 1,
-        ) {
-            Ok(()) => Ok(true),
-            Err(e) if e.keyword == "maxDepth" => Err(e),
-            Err(_) => Ok(false),
-        };
-        if let Some(ref a) = s.any_of {
-            let mut ok = false;
-            for sub in a {
-                if eval_sub(sub, segs)? {
-                    ok = true;
-                    break;
+                Rule::NumBound(k, m) => {
+                    if let Some(cn) = doc.as_cnum() {
+                        let o = cn.cmp(m);
+                        let ok = [o.is_ge(), o.is_le(), o.is_gt(), o.is_lt()][*k as usize];
+                        let (kw, msg) = NUM_META[*k as usize];
+                        chk!(segs; ok => kw, "{msg}");
+                    }
                 }
-            }
-            if !ok {
-                return Err(err(
-                    segs,
-                    "anyOf",
-                    "value does not match any schema in anyOf",
-                ));
-            }
-        }
-        if let Some(ref o) = s.one_of {
-            let mut c = 0usize;
-            for sub in o {
-                if eval_sub(sub, segs)? {
-                    c += 1;
+                Rule::MultipleOf(m) if doc.as_cnum().is_some() => {
+                    let ok = doc.as_bdec().is_some_and(|d| {
+                        let sd = (d.fractional_digit_count() - m.fractional_digit_count()).abs();
+                        d == 0 || d == *m || (sd <= 400 && (d % m) == 0)
+                    });
+                    let fv = doc.as_f64().unwrap_or(0.0);
+                    chk!(segs; ok => "multipleOf", "{fv} is not a multiple of {m}");
                 }
-            }
-            if c != 1 {
-                return Err(err(
-                    segs,
-                    "oneOf",
-                    format!("value matched {c} schemas in oneOf (expected exactly 1)"),
-                ));
-            }
-        }
-        if let Some(ref n) = s.not
-            && eval_sub(n, segs)?
-        {
-            return Err(err(segs, "not", "value must not match schema in 'not'"));
-        }
-        Ok(())
-    }
-
-    fn validate_array<'a>(
-        &self,
-        s: &ObjSchema,
-        doc: JNode<'a>,
-        alen: usize,
-        segs: &mut Vec<PathSeg<'a>>,
-        depth: usize,
-    ) -> Result<(), SchemaValidationError> {
-        chk_len(
-            segs,
-            alen as u64,
-            s.min_items,
-            s.max_items,
-            "minItems",
-            "maxItems",
-            "array length",
-        )?;
-        if s.unique_items && alen > 1 {
-            let dup = || err(segs, "uniqueItems", "array contains duplicate items");
-            if alen <= 8 {
-                for i in 0..alen {
-                    let a = doc.get_index(i).unwrap();
-                    for j in (i + 1)..alen {
-                        if a == doc.get_index(j).unwrap() {
-                            return Err(dup());
+                Rule::LenBound(k, m) => {
+                    let actual = match k / 2 {
+                        0 => doc.as_str().map(|s| s.chars().count() as u64),
+                        1 => doc.array_len().map(|n| n as u64),
+                        _ => doc.object_len().map(|n| n as u64),
+                    };
+                    if let Some(v) = actual {
+                        let (is_max, (kw, what)) = (k % 2 == 1, LEN_META[*k as usize]);
+                        let (ok, op) = if is_max {
+                            (v <= *m, '>')
+                        } else {
+                            (v >= *m, '<')
+                        };
+                        chk!(segs; ok => kw, "{what} {v} {op} {kw} {m}");
+                    }
+                }
+                Rule::Pattern(pat, pm) => {
+                    if let Some(st) = doc.as_str() {
+                        let ok = pm.as_ref().is_some_and(|m| m.is_match(st));
+                        chk!(segs; ok => "pattern", "string does not match '{pat}'");
+                    }
+                }
+                Rule::Arr(uniq, pfx, items) => {
+                    if let Some(alen) = doc.array_len() {
+                        let dup = *uniq && alen > 1 && has_dup(doc, alen);
+                        chk!(segs; !dup => "uniqueItems", "array contains duplicate items");
+                        let mut chk_i = |i: usize, sub: &CompiledSchema| {
+                            segs.push(PathSeg::Idx(i));
+                            let r = sub.validate_node(doc.get_index(i).unwrap(), segs, d1);
+                            segs.pop();
+                            r
+                        };
+                        pfx.iter()
+                            .enumerate()
+                            .take(alen)
+                            .try_for_each(|(i, s)| chk_i(i, s))?;
+                        match items {
+                            Some(ItemsRule::Tuple(ts)) => ts
+                                .iter()
+                                .enumerate()
+                                .take(alen)
+                                .try_for_each(|(i, s)| chk_i(i, s))?,
+                            Some(ItemsRule::Single(sub)) => {
+                                (pfx.len().min(alen)..alen).try_for_each(|i| chk_i(i, sub))?
+                            }
+                            None => {}
                         }
                     }
                 }
-            } else {
-                let mut seen = HashSet::with_capacity(alen);
-                for i in 0..alen {
-                    if !seen.insert(doc.get_index(i).unwrap()) {
-                        return Err(dup());
+                Rule::Obj(req, props, pprops, ap) if doc.object_len().is_some() => {
+                    for rk in req {
+                        chk!(segs; doc.get_field(rk).is_some() => "required", "missing '{rk}'");
+                    }
+                    if !props.is_empty() || !pprops.is_empty() || ap.is_some() {
+                        doc.try_obj_each(|k, v| {
+                            segs.push(PathSeg::Key(k));
+                            let res = (|| -> Result<(), SchemaValidationError> {
+                                let mut matched = false;
+                                if let Some(ps) = props.get(k) {
+                                    matched = true;
+                                    ps.validate_node(v, segs, d1)?;
+                                }
+                                for (pat, pm, ps) in pprops {
+                                    let m = pm.as_ref().ok_or_else(|| {
+                                        err(segs, "patternProperties", format!("bad regex '{pat}'"))
+                                    })?;
+                                    if m.is_match(k) {
+                                        matched = true;
+                                        ps.validate_node(v, segs, d1)?;
+                                    }
+                                }
+                                if !matched && let Some(ap) = ap {
+                                    ap.validate_node(v, segs, d1)?;
+                                }
+                                Ok(())
+                            })();
+                            segs.pop();
+                            res
+                        })?;
                     }
                 }
-            }
-        }
-        let mut chk_elem = |i: usize, sub: &CompiledSchema| -> Result<(), SchemaValidationError> {
-            segs.push(PathSeg::Idx(i));
-            let r = sub.validate_node(doc.get_index(i).unwrap(), segs, depth + 1);
-            segs.pop();
-            r
-        };
-        let mut pfx_n = 0usize;
-        if let Some(ref pfx) = s.prefix_items {
-            for (i, sub) in pfx.iter().enumerate().take(alen) {
-                chk_elem(i, sub)?;
-                pfx_n = i + 1;
-            }
-        }
-        match s.items.as_ref() {
-            Some(ItemsRule::Tuple(ts)) => {
-                for (i, sub) in ts.iter().enumerate().take(alen) {
-                    chk_elem(i, sub)?;
+                Rule::AllOf(subs) => subs
+                    .iter()
+                    .try_for_each(|s| s.validate_node(doc, segs, d1))?,
+                Rule::Comb(mode, subs) => {
+                    let (mut c, stop) = (0usize, if *mode == 1 { usize::MAX } else { 1 });
+                    for sub in subs {
+                        match sub.validate_node(doc, segs, d1) {
+                            Ok(()) => {
+                                c += 1;
+                                if c >= stop {
+                                    break;
+                                }
+                            }
+                            Err(e) if matches!(e.keyword.as_str(), "maxDepth" | "maxRegexes") => {
+                                return Err(e);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    match mode {
+                        0 => chk!(segs; c > 0 => "anyOf", "matched 0 schemas in anyOf"),
+                        1 => chk!(segs; c == 1 => "oneOf", "matched {c} schemas in oneOf"),
+                        _ => chk!(segs; c == 0 => "not", "matched schema in 'not'"),
+                    }
                 }
+                _ => {}
             }
-            Some(ItemsRule::Single(sub)) => {
-                for i in pfx_n..alen {
-                    chk_elem(i, sub)?;
-                }
-            }
-            None => {}
-        }
-        Ok(())
-    }
-
-    fn validate_object<'a>(
-        &self,
-        s: &ObjSchema,
-        doc: JNode<'a>,
-        olen: usize,
-        segs: &mut Vec<PathSeg<'a>>,
-        depth: usize,
-    ) -> Result<(), SchemaValidationError> {
-        chk_len(
-            segs,
-            olen as u64,
-            s.min_props,
-            s.max_props,
-            "minProperties",
-            "maxProperties",
-            "object properties",
-        )?;
-        for rk in &s.required {
-            if doc.get_field(rk).is_none() {
-                return Err(err(
-                    segs,
-                    "required",
-                    format!("missing required property '{rk}'"),
-                ));
-            }
-        }
-        if s.properties.is_empty()
-            && s.pattern_properties.is_empty()
-            && s.additional_properties.is_none()
-        {
-            return Ok(());
-        }
-        let mut check_kv = |k: &'a str, v: JNode<'a>| -> Result<(), SchemaValidationError> {
-            segs.push(PathSeg::Key(k));
-            let mut matched = false;
-            let mut chk = |sub: &CompiledSchema| {
-                sub.validate_node(v, segs, depth + 1).inspect_err(|_| {
-                    segs.pop();
-                })
-            };
-            if let Some(ps) = s.properties.get(k) {
-                matched = true;
-                chk(ps)?;
-            }
-            for (pat, pm, ps) in &s.pattern_properties {
-                let Some(m) = pm else {
-                    let e = err(
-                        segs,
-                        "patternProperties",
-                        format!("invalid patternProperties regex '{pat}'"),
-                    );
-                    segs.pop();
-                    return Err(e);
-                };
-                if m.is_match(k) {
-                    matched = true;
-                    chk(ps)?;
-                }
-            }
-            if !matched && let Some(ref ap) = s.additional_properties {
-                chk(ap)?;
-            }
-            segs.pop();
-            Ok(())
-        };
-        match doc {
-            JNode::B(b) => {
-                for (k, v) in b.object_iter() {
-                    check_kv(k, JNode::B(v))?;
-                }
-            }
-            JNode::V(Value::Object(m)) => {
-                for (k, v) in m {
-                    check_kv(k.as_str(), JNode::V(v))?;
-                }
-            }
-            _ => {}
         }
         Ok(())
     }

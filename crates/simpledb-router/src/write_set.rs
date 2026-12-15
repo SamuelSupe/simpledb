@@ -1,0 +1,91 @@
+//! Order is resolved while executing the statement; placement forms commit batches.
+use crate::{busy_err, conflict_err, int_err};
+use bytes::Bytes;
+use simpledb_catalog::GlobalTableMeta;
+use simpledb_common::DbResult;
+use simpledb_storage::{MutationKind, PercolatorMutation};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+type LogicalKey = (u32, Bytes);
+type Target = (String, String, String);
+pub(crate) type Batches = BTreeMap<Target, Vec<(u32, PercolatorMutation)>>;
+
+fns! {
+    #[inline] fn fnv_mix(mut h: u64, s: &str, lower: bool) -> u64 {
+        for b in s.bytes() { h = (h ^ if lower { b.to_ascii_lowercase() } else { b } as u64).wrapping_mul(0x100000001b3); }
+        (h ^ 0x1fu64).wrapping_mul(0x100000001b3)
+    }
+    #[inline] fn target_hash(db: &str, tbl: &str, cid: &str) -> u64 { fnv_mix(fnv_mix(fnv_mix(0xcbf29ce484222325, db, true), tbl, true), cid, false) }
+    fn mutation_bytes(m: &PercolatorMutation) -> usize { m.logical_key.len() + match &m.kind { MutationKind::Put(v) => v.len(), _ => 0 } }
+}
+structs! {
+    #[derive(Debug, Clone)] struct Intent { target: Target, partition: u32, mutation: PercolatorMutation }
+    #[derive(Debug, Clone, Default)] pub struct WriteSet { entries: BTreeMap<LogicalKey, Intent>, by_target: HashMap<u64, BTreeSet<LogicalKey>>, undo: Vec<(LogicalKey, Option<Intent>)>, depth: usize, bytes: usize }
+    pub(crate) struct Statement<'a> { pub writes: &'a mut WriteSet, mark: usize, committed: bool }
+}
+impl Statement<'_> {
+    fns! { pub fn accept(mut self) { self.committed = true; } }
+}
+impl Drop for Statement<'_> {
+    fns! { fn drop(&mut self) { self.writes.depth = 1; self.writes.finish(self.mark, self.committed); } }
+}
+impl WriteSet {
+    fns! {
+        pub fn new() -> Self { Self::default() }
+        pub fn checkpoint(&mut self) -> usize { self.depth += 1; self.undo.len() }
+        pub fn decision(&mut self, cell: &str, m: PercolatorMutation) -> DbResult<()> { self.put(0, (String::new(), String::new(), cell.into()), 0, m) }
+        pub(crate) fn statement(&mut self) -> Statement<'_> { debug_assert_eq!(self.depth, 0); let mark = self.checkpoint(); Statement { writes: self, mark, committed: false } }
+        pub fn finish(&mut self, mark: usize, success: bool) {
+            if !success {
+                while self.undo.len() > mark {
+                    let (key, old) = self.undo.pop().unwrap();
+                    if let Some(cur) = self.entries.get(&key) {
+                        self.bytes -= mutation_bytes(&cur.mutation);
+                        let h = target_hash(&cur.target.0, &cur.target.1, &cur.target.2);
+                        if let Some(set) = self.by_target.get_mut(&h) { set.remove(&key); when!(set.is_empty() => { self.by_target.remove(&h); }); }
+                    }
+                    if let Some(old) = old {
+                        self.bytes += mutation_bytes(&old.mutation);
+                        self.by_target.entry(target_hash(&old.target.0, &old.target.1, &old.target.2)).or_default().insert(key.clone());
+                        self.entries.insert(key, old);
+                    } else { self.entries.remove(&key); }
+                }
+            }
+            self.depth -= 1;
+            when!(self.depth == 0 => self.undo.clear());
+        }
+        fn put(&mut self, id: u32, target: Target, partition: u32, m: PercolatorMutation) -> DbResult<()> {
+            let key = (id, m.logical_key.clone());
+            let prev = self.entries.get(&key);
+            if let Some(p) = prev { bail_if!(p.target != target, conflict_err("placement changed while staging")); }
+            else { bail_if!(self.entries.len() >= 200_000, busy_err("distributed transaction mutation limit exceeded")); }
+            let next = self.bytes - prev.map_or(0, |i| mutation_bytes(&i.mutation)) + mutation_bytes(&m);
+            bail_if!(next > simpledb_server::internal_dist::MAX_DIST_RPC_BYTES as usize, busy_err("distributed write set exceeds 64 MiB"));
+            self.bytes = next;
+            let th = target_hash(&target.0, &target.1, &target.2);
+            let old = self.entries.insert(key.clone(), Intent { target, partition, mutation: m });
+            when!(old.is_none() => { self.by_target.entry(th).or_default().insert(key.clone()); });
+            when!(self.depth != 0 => self.undo.push((key, old)));
+            Ok(())
+        }
+        pub fn stage(&mut self, meta: &GlobalTableMeta, cell: &str, mut pid: u32, muts: Vec<PercolatorMutation>) -> DbResult<()> {
+            let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+            let target = (meta.db_name.clone(), meta.schema.name.clone(), cell.to_owned());
+            for m in muts {
+                if m.logical_key.first() == Some(&simpledb_common::codec::MVCC_SUBTAG_ROW) { pid = simpledb_sql::dist_plan::partition_for_pk(&meta.schema, &m.logical_key[1..])?; }
+                bail_if!(!spec.placement_for(pid).is_some_and(|p| p.cell_id == cell), conflict_err("mutation outside owning partition"));
+                self.put(meta.schema.table_id, target.clone(), pid, m)?;
+            }
+            Ok(())
+        }
+        pub fn overlay(&self, db: &str, tbl: &str, cid: &str) -> Vec<PercolatorMutation> {
+            let Some(keys) = self.by_target.get(&target_hash(db, tbl, cid)) else { return Vec::new() };
+            keys.iter().filter_map(|k| self.entries.get(k)).filter(|i| i.target.0.eq_ignore_ascii_case(db) && i.target.1.eq_ignore_ascii_case(tbl) && i.target.2 == cid).map(|i| i.mutation.clone()).collect()
+        }
+        pub(crate) fn batches(self) -> Batches {
+            let mut out = Batches::new();
+            for i in self.entries.into_values() { out.entry(i.target).or_default().push((i.partition, i.mutation)); }
+            out
+        }
+    }
+}

@@ -1,263 +1,160 @@
-//! P3 Cloud-Native Zero-Copy S3 Online Partition Split primitives.
-
 use crate::engine::{PrimaryStorage, StorageEngine};
 use crate::manifest::{SstClipMeta, SstMeta};
-use crate::wal::WriteOp;
-use bytes::Bytes;
+use crate::prelude::*;
+use crate::{prefix_end_ok, wal::WriteOp};
 use serde::{Deserialize, Serialize};
 use simpledb_common::codec::{
-    encode_mvcc_data_table_prefix, encode_mvcc_lock_table_prefix, encode_mvcc_write_table_prefix,
-    encode_table_all_data_prefix, is_mvcc_lock_key, prefix_end, tenant_key_bounds_stack,
+    encode_mvcc_data_table_prefix as data_pfx, encode_mvcc_lock_table_prefix as lock_pfx,
+    encode_mvcc_write_key_prefix as write_key_pfx, encode_mvcc_write_table_prefix as write_pfx,
+    encode_table_all_data_prefix as all_pfx, parse_mvcc_lock_key, prefix_end,
+    tenant_key_bounds_stack,
 };
-use simpledb_common::config::ObjectStoreConfig;
-use simpledb_common::{DbError, DbResult, Durability, Lsn, TableId, TenantId};
+use simpledb_common::{Durability, config::ObjectStoreConfig as Ocfg};
+use std::collections::{BTreeMap, HashSet};
 
-/// SEC-V20-6: Strict validation for split SST relative paths (`sst/.../*.sst`, no traversal/NUL).
-pub fn is_valid_sst_path(path: &str) -> bool {
-    path.starts_with("sst/")
-        && path.ends_with(".sst")
-        && !path.contains("..")
-        && !path.contains('\\')
-        && !path.contains('\0')
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SplitSnapshotDescriptor {
-    pub split_id: String,
-    pub source_cell_id: String,
-    pub tenant_id: TenantId,
-    pub table_id: TableId,
-    pub cutover_lsn: Lsn,
-    pub clip_start: Option<Bytes>,
-    pub clip_end: Option<Bytes>,
-    pub shared_ssts: Vec<SstMeta>,
-    #[serde(default)]
-    pub source_object_store_json: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SplitDeltaBatch {
-    pub split_id: String,
-    pub tenant_id: TenantId,
-    pub from_lsn: Lsn,
-    pub up_to_lsn: Lsn,
-    pub ops: Vec<WriteOp>,
-}
-
-/// BUG-V20-4c: Overlaps `[eff_start, eff_end)` OR this table's `DATA_TAG_MVCC_DATA` (`0x07`) range.
-pub fn sst_overlaps_split_clip(
-    sst: &SstMeta,
-    tid: TenantId,
-    tbl: TableId,
-    cs: Option<&[u8]>,
-    ce: Option<&[u8]>,
-) -> bool {
-    let hit = |s: &[u8], e: &[u8]| {
-        s < e && sst.max_user_key.as_ref() >= s && sst.min_user_key.as_ref() < e
-    };
-    let ts = encode_table_all_data_prefix(tid, tbl);
-    if let Some(te) = prefix_end(&ts)
-        && hit(
-            cs.map_or(&ts, |c| ts.as_ref().max(c)),
-            ce.map_or(&te, |c| te.as_ref().min(c)),
-        )
-    {
-        return true;
+def_struct! {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SplitSnapshotDescriptor {
+        pub split_id: String, pub source_cell_id: String, pub tenant_id: TenantId,
+        pub table_id: TableId, pub cutover_lsn: Lsn, pub clip_start: Option<B>,
+        pub clip_end: Option<B>, pub shared_ssts: Vec<SstMeta>,
+        #[serde(default)] pub source_object_store_json: Option<String>,
+        #[serde(default)] pub per_sst_clips: BTreeMap<String, (Option<B>, Option<B>)>,
     }
-    let ds = encode_mvcc_data_table_prefix(tid, tbl);
-    prefix_end(&ds).is_some_and(|de| hit(&ds, &de))
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SplitDeltaBatch {
+        pub split_id: String, pub tenant_id: TenantId, pub from_lsn: Lsn,
+        pub up_to_lsn: Lsn, pub ops: Vec<WriteOp>,
+    }
 }
-
+fn bound_opt<T: Ord>(a: Option<T>, b: Option<T>, max: bool) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(pick!(max => x.max(y) ; x.min(y))),
+        (x, y) => x.or(y),
+    }
+}
+def_fns! {
+    // SEC-V20-6: Strict validation for split SST relative paths.
+    pub fn is_valid_sst_path(p: &str) -> bool {
+        p.starts_with("sst/") && p.ends_with(".sst") && !p.contains("..") && !p.contains('\\') && !p.contains('\0')
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+    }
+    pub fn sst_overlaps_split_clip(s: &SstMeta, tid: TenantId, tbl: TableId, cs: Option<&[u8]>, ce: Option<&[u8]>) -> bool {
+        let hit = |a: &[u8], b: &[u8]| a < b && s.max_user_key.as_ref() >= a && s.min_user_key.as_ref() < b;
+        let (ts, ds) = (all_pfx(tid, tbl), data_pfx(tid, tbl));
+        let cs = cs.map_or(ts.as_ref(), |c| ts.as_ref().max(c));
+        ret_if!(prefix_end(&ts).is_some_and(|te| hit(cs, ce.map_or(&te, |c| te.as_ref().min(c)))), true);
+        prefix_end(&ds).is_some_and(|de| hit(&ds, &de))
+    }
+    fn to_op(k: B, v: Option<B>) -> WriteOp { pick!(let Some(val) = v => WriteOp::put(k, val) ; WriteOp::del(k)) }
+    // R2-SEC-6: Clamp `SstClipMeta` to `(desc.tenant_id, desc.table_id)`'s exact MVCC_WRITE `[ws, we)`.
+    pub fn build_clip_meta(desc: &SplitSnapshotDescriptor, sst_id: &str) -> SstClipMeta {
+        let ws = write_pfx(desc.tenant_id, desc.table_id);
+        let (ps, pe) = desc.per_sst_clips.get(sst_id).map_or((None, None), |(s, e)| (s.clone(), e.clone()));
+        SstClipMeta {
+            clip_start: bound_opt(Some(ws.clone()), bound_opt(desc.clip_start.clone(), ps, true), true),
+            clip_end: bound_opt(prefix_end(&ws), bound_opt(desc.clip_end.clone(), pe, false), false),
+            shared_ref_id: Some(format!("{}:{}", desc.split_id, sst_id)),
+        }
+    }
+}
 impl PrimaryStorage {
+    def_fns! {
     pub async fn export_zero_copy_split_snapshot(
-        &self,
-        split_id: String,
-        source_cell_id: String,
-        tenant_id: TenantId,
-        table_id: TableId,
-        clip_start: Option<Bytes>,
-        clip_end: Option<Bytes>,
-    ) -> DbResult<SplitSnapshotDescriptor> {
+        &self, sid: String, src_cell: String, tid: TenantId, tbl: TableId, cs: Option<B>, ce: Option<B>,
+    ) -> R<SplitSnapshotDescriptor> {
         self.flush_memtable().await?;
-        let (cutover_lsn, m) = (self.visible_lsn(), self.current_manifest_snapshot());
-        let shared_ssts = m
-            .l0_ssts
-            .iter()
-            .chain(m.levels.iter().flatten())
-            .filter(|s| {
-                sst_overlaps_split_clip(
-                    s,
-                    tenant_id,
-                    table_id,
-                    clip_start.as_deref(),
-                    clip_end.as_deref(),
-                )
-            })
-            .cloned()
-            .collect();
+        let (mut cutover_lsn, mut shared_ssts, mut per_sst_clips) = (0, Vec::new(), BTreeMap::new());
+        self.try_update_split_manifest(|m| {
+            (cutover_lsn, shared_ssts, per_sst_clips) = (m.last_flushed_ts, Vec::new(), BTreeMap::new());
+            for s in m.l0_ssts.iter().chain(m.levels.iter().flatten()) {
+                // STOR-P1-2: Respect per-SST `sst_clips` on cascaded splits without narrowing sibling SSTs.
+                let ex = m.sst_clips.get(&s.id);
+                let s0 = bound_opt(cs.clone(), ex.and_then(|c| c.clip_start.clone()), true);
+                let e0 = bound_opt(ce.clone(), ex.and_then(|c| c.clip_end.clone()), false);
+                cont_if!(s0.as_ref().zip(e0.as_ref()).is_some_and(|(a, b)| a >= b)
+                    || !sst_overlaps_split_clip(s, tid, tbl, s0.as_deref(), e0.as_deref()));
+                when!(ex.is_some() => _ = per_sst_clips.insert(s.id.clone(), (s0, e0)));
+                shared_ssts.push(s.clone());
+            }
+            ret_if!(shared_ssts.is_empty(), false);
+            m.retired_objects.retain(|o| !shared_ssts.iter().any(|s| s.path == o.path));
+            for s in &shared_ssts {
+                let e = m.sst_clips.entry(s.id.clone()).or_default();
+                when!(e.shared_ref_id.is_none() => e.shared_ref_id = Some(format!("{sid}:src:{}", s.id)));
+            }
+            true
+        }).await?;
+        let cfg = self.object_store_config();
+        let src_json = matches!(cfg, Ocfg::LocalFs { .. }).then(|| serde_json::to_string(cfg).ok()).flatten();
         Ok(SplitSnapshotDescriptor {
-            split_id,
-            source_cell_id,
-            tenant_id,
-            table_id,
-            cutover_lsn,
-            clip_start,
-            clip_end,
-            shared_ssts,
-            // SEC-V20-6: Only serialize LocalFs root for same-host O(1) hardlink; never transmit cloud credentials over RPC.
-            source_object_store_json: match self.object_store_config() {
-                ObjectStoreConfig::LocalFs { .. } => {
-                    serde_json::to_string(self.object_store_config()).ok()
-                }
-                _ => None,
-            },
+            split_id: sid, source_cell_id: src_cell, tenant_id: tid, table_id: tbl, cutover_lsn,
+            clip_start: cs, clip_end: ce, shared_ssts, source_object_store_json: src_json, per_sst_clips,
         })
     }
-    pub async fn install_zero_copy_split_ssts(
-        &self,
-        desc: &SplitSnapshotDescriptor,
-    ) -> DbResult<usize> {
-        if desc.shared_ssts.is_empty() {
-            return Ok(0);
+    pub async fn install_zero_copy_split_ssts(&self, desc: &SplitSnapshotDescriptor) -> R<usize> {
+        ret_if!(desc.shared_ssts.is_empty(), Ok(0));
+        for s in &desc.shared_ssts {
+            bail_if!(!is_valid_sst_path(&s.path), E::Forbidden(format!("invalid SST '{}'", s.path)));
         }
-        for sst in &desc.shared_ssts {
-            if !is_valid_sst_path(&sst.path) {
-                return Err(DbError::Forbidden(format!(
-                    "invalid split SST path '{}'",
-                    sst.path
-                )));
-            }
-        }
-        let src_cfg: Option<ObjectStoreConfig> = desc
-            .source_object_store_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<ObjectStoreConfig>(s).ok())
-            .filter(|c| matches!(c, ObjectStoreConfig::LocalFs { .. }));
+        let src = desc.source_object_store_json.as_deref()
+            .and_then(|s| serde_json::from_str::<Ocfg>(s).ok())
+            .filter(|c| matches!(c, Ocfg::LocalFs { .. }));
         let mut max_ts = desc.cutover_lsn;
-        for sst in &desc.shared_ssts {
-            self.object_store()
-                .ensure_sst_from_source(&sst.path, src_cfg.as_ref())
-                .await?;
-            max_ts = max_ts.max(sst.max_ts);
+        for s in &desc.shared_ssts {
+            self.object_store().ensure_sst_from_source(&s.path, src.as_ref()).await?;
+            max_ts = max_ts.max(s.max_ts);
         }
+        when!(max_ts > 0 => _ = self.advance_lsn_at_least(max_ts).await?);
         self.install_shared_split_ssts(desc).await?;
-        if max_ts > 0 {
-            let _ = self.advance_lsn_at_least(max_ts).await?;
-        }
         Ok(desc.shared_ssts.len())
     }
     pub async fn export_split_delta(
-        &self,
-        split_id: String,
-        tenant_id: TenantId,
-        table_id: TableId,
-        after_lsn: Lsn,
-        cs: Option<&[u8]>,
-        ce: Option<&[u8]>,
-    ) -> DbResult<SplitDeltaBatch> {
+        &self, split_id: String, tid: TenantId, tbl: TableId, after_lsn: Lsn,
+        cs: Option<&[u8]>, ce: Option<&[u8]>,
+    ) -> R<SplitDeltaBatch> {
         let up_to_lsn = self.visible_lsn();
-        let (ws, ds, ls) = (
-            encode_mvcc_write_table_prefix(tenant_id, table_id),
-            encode_mvcc_data_table_prefix(tenant_id, table_id),
-            encode_mvcc_lock_table_prefix(tenant_id, table_id),
-        );
-        let pe =
-            |p: &Bytes| prefix_end(p).ok_or_else(|| DbError::Internal("prefix overflow".into()));
-        let (we, de, le) = (pe(&ws)?, pe(&ds)?, pe(&ls)?);
-        let (es, ee) = (
-            cs.map_or(ws.as_ref(), |c| ws.as_ref().max(c)),
-            ce.map_or(we.as_ref(), |c| we.as_ref().min(c)),
-        );
+        let (ws, ds, ls) = (write_pfx(tid, tbl), data_pfx(tid, tbl), lock_pfx(tid, tbl));
+        let (we, de, le) = (prefix_end_ok(&ws)?, prefix_end_ok(&ds)?, prefix_end_ok(&ls)?);
+        let (es, ee) = (cs.map_or(ws.as_ref(), |c| ws.as_ref().max(c)), ce.map_or(we.as_ref(), |c| we.as_ref().min(c)));
         let mut ops = Vec::new();
-        if es < ee && up_to_lsn > after_lsn {
-            for (s, e) in [(es, ee), (ds.as_ref(), de.as_ref())] {
-                for (key, v) in self.scan_changes_since(s, e, after_lsn, up_to_lsn).await? {
-                    ops.push(match v {
-                        Some(value) => WriteOp::Put { key, value },
-                        None => WriteOp::Delete { key },
-                    });
+        if es < ee {
+            if up_to_lsn > after_lsn {
+                for (s, e) in [(es, ee), (ds.as_ref(), de.as_ref())] {
+                    let ch = self.scan_changes_since(s, e, after_lsn, up_to_lsn).await?;
+                    ops.extend(ch.into_iter().map(|(k, v)| to_op(k, v)));
+                }
+            }
+            // STOR-P1-2: Emit all live locks in `[es, ee)` at `up_to_lsn` plus post-cutover deletes.
+            let in_clip = |k: &[u8]| {
+                parse_mvcc_lock_key(k).is_none_or(|(_, _, lk)| {
+                    let wp = write_key_pfx(tid, tbl, lk);
+                    prefix_end(&wp).as_deref().is_none_or(|p| p > es) && wp.as_ref() < ee
+                })
+            };
+            let mut live = HashSet::new();
+            for (k, v) in self.scan_raw(&ls, &le, up_to_lsn).await? {
+                cont_if!(!in_clip(&k));
+                live.insert(k.clone());
+                ops.push(WriteOp::put(k, v));
+            }
+            if up_to_lsn > after_lsn {
+                for (k, v) in self.scan_changes_since(&ls, &le, after_lsn, up_to_lsn).await? {
+                    cont_if!(v.is_some() || !in_clip(&k) || !live.insert(k.clone()));
+                    ops.push(WriteOp::del(k));
                 }
             }
         }
-        for (key, value) in self.scan_raw(&ls, &le, up_to_lsn).await? {
-            ops.push(WriteOp::Put { key, value });
-        }
-        Ok(SplitDeltaBatch {
-            split_id,
-            tenant_id,
-            from_lsn: after_lsn,
-            up_to_lsn,
-            ops,
-        })
+        Ok(SplitDeltaBatch { split_id, tenant_id: tid, from_lsn: after_lsn, up_to_lsn, ops })
     }
-    pub async fn apply_split_delta(&self, batch: SplitDeltaBatch) -> DbResult<Lsn> {
-        if batch.ops.is_empty() {
-            return Ok(self.visible_lsn());
-        }
-        // SEC-V20-6: Enforce strict tenant key-prefix boundary before committing split delta ops.
-        let (prefix, end, end_len) = tenant_key_bounds_stack(batch.tenant_id);
+    pub async fn apply_split_delta(&self, batch: SplitDeltaBatch) -> R<Lsn> {
+        ret_if!(batch.ops.is_empty(), Ok(self.visible_lsn()));
+        let (pfx, end, elen) = tenant_key_bounds_stack(batch.tenant_id);
         for op in &batch.ops {
             let k = op.key().as_ref();
-            if k < prefix.as_slice() || k >= &end[..end_len] {
-                return Err(DbError::Forbidden(format!(
-                    "cross-tenant split delta key denied for tenant {}",
-                    batch.tenant_id
-                )));
-            }
+            bail_if!(k < pfx.as_slice() || k >= &end[..elen], E::Forbidden(format!("cross-tenant split delta for {}", batch.tenant_id)));
         }
-        let locks: Vec<_> = batch
-            .ops
-            .iter()
-            .filter(|o| is_mvcc_lock_key(o.key()))
-            .map(|o| match o {
-                WriteOp::Put { key, value } => (key.clone(), Some(value.clone())),
-                WriteOp::Delete { key } => (key.clone(), None),
-            })
-            .collect();
-        let lsn = self
-            .commit_batch(batch.tenant_id, batch.ops, Durability::Sync)
-            .await?;
-        if let Some(lt) = self.lock_table() {
-            for (k, v) in locks {
-                lt.apply_wal_lock_op(&k, v.as_ref());
-            }
-        }
-        Ok(lsn)
+        self.commit_batch(batch.tenant_id, batch.ops, Durability::Sync).await
     }
-}
-
-/// R2-SEC-6: Always clamp `SstClipMeta` to `(desc.tenant_id, desc.table_id)`'s exact `MVCC_WRITE`
-/// range `[ws, we)` so a shared multi-table/multi-tenant SST can NEVER leak sibling tables or tenants
-/// even when `clip_end` is `None` (`MAXVALUE`) or `clip_start` is `None` (non-leading PK split).
-pub fn build_clip_meta(desc: &SplitSnapshotDescriptor, sst_id: &str) -> SstClipMeta {
-    let ws = encode_mvcc_write_table_prefix(desc.tenant_id, desc.table_id);
-    let we = prefix_end(&ws);
-    let eff_start = Some(desc.clip_start.as_ref().map_or_else(
-        || ws.clone(),
-        |c| {
-            if c.as_ref() > ws.as_ref() {
-                c.clone()
-            } else {
-                ws.clone()
-            }
-        },
-    ));
-    let eff_end = match (&desc.clip_end, we) {
-        (Some(c), Some(w)) => Some(if c.as_ref() < w.as_ref() {
-            c.clone()
-        } else {
-            w
-        }),
-        (Some(c), None) => Some(c.clone()),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
-    };
-    SstClipMeta {
-        clip_start: eff_start,
-        clip_end: eff_end,
-        shared_ref_id: Some(format!("{}:{}", desc.split_id, sst_id)),
     }
 }

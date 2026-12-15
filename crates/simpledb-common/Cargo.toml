@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+etcd = ["dep:etcd-client", "dep:tokio"]
+
 [dependencies]
+etcd-client = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true

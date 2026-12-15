@@ -1,36 +1,62 @@
 use crate::cbo::AutoAnalyzeTracker;
-use crate::executor::{
-    ExecCtx, ExecutionOutput, execute_extended_command, execute_statement, resolve_db_and_table,
-};
+use crate::executor::{self as ex, ExecCtx, ExecutionOutput};
 use crate::expr::{RowScope, bind_params_in_expr, eval_expr, ident_name, object_name_last};
 use crate::fast_read::{FastReadTemplate, compile_fast_read, execute_fast_read};
-use crate::online_index::{
-    IndexBuildJob, IndexJobRegistry, recover_orphan_write_only_indexes, start_online_create_index,
-};
-use crate::parser::{
-    ExtendedCommand, ParsedSql, StatementKind, classify_sql, classify_statement, parse_mysql_sql,
-};
+use crate::online_index::{IndexBuildJob, IndexJobRegistry, start_online_create_index};
+use crate::parser::classify_statement;
+use crate::parser::{ExtendedCommand as EC, ParsedSql, StatementKind, classify_sql};
 use crate::qos::{QueryQos, STATEMENT_MICROS, TenantMemRegistry};
 use dashmap::DashMap;
-use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
-use simpledb_catalog::{CatalogManager, TenantRegistry};
+use simpledb_catalog::{CatalogManager, IndexState, TableSchema, TenantRegistry};
 use simpledb_common::{
-    ColumnMeta, DEFAULT_DATABASE, Datum, DbError, DbResult, Durability, IsolationLevel, Lsn,
+    ColumnMeta, DEFAULT_DATABASE, Datum, DbError as E, DbResult, Durability, IsolationLevel, Lsn,
     Privilege, TenantContext, TenantId, TxId, now_unix_secs, short_id,
 };
 use simpledb_storage::StorageEngine;
-use simpledb_txn::{EphemeralTxGuard, TxnManager};
-use sqlparser::ast::{Expr, Statement, Value, visit_expressions};
+use simpledb_txn::{EphemeralTxGuard, LockManager, LockMode, Transaction, TxnManager};
+use sqlparser::ast::{Expr, LockTableType as LT, Statement as St, Value, visit_expressions};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use tokio::sync::OwnedMutexGuard;
 
+macro_rules! ret {
+    (err $c:expr => $e:expr) => {
+        if $c {
+            return Err($e);
+        }
+    };
+    ($c:expr => $v:expr) => {
+        if $c {
+            return $v;
+        }
+    };
+}
+macro_rules! m_fns {
+    ($s:ident;
+     $(@a $av:vis fn $an:ident($($aa:ident:$at:ty),*) -> $ar:ty => $ab:expr;)*
+     $(@s $(#[$sm:meta])* $sv:vis fn $sn:ident($($sa:ident:$st:ty),*) $(->$sr:ty)? => $sb:expr;)*
+     $(@f $(#[$fm:meta])* $fv:vis async fn $fn:ident $(<$($fg:ident),*>)? ($($fa:ident:$ft:ty),*)
+       $(->$fr:ty)? => $fb:expr;)*
+     $(@b $t:ident, $db:ident, $iso:ident, $dur:ident, $bs:ident;
+       $($(#[$bm:meta])* $bn:ident($($ba:ident:$bt:ty),*) => $bb:expr;)*)?) => {
+        $($av fn $an($($aa: $at),*) -> $ar { $ab })*
+        $($(#[$sm])* $sv fn $sn(&$s, $($sa: $st),*) $(-> $sr)? { $sb })*
+        $($(#[$fm])* $fv async fn $fn $(<$($fg),*>)? (&$s, $($fa: $ft),*) $(-> $fr)? { $fb })*
+        $($($(#[$bm])* pub async fn $bn(
+            &$s, $t: &TenantContext, $db: &str, $iso: IsolationLevel, $dur: Durability,
+            $bs: Vec<(String, Vec<Datum>)>, $($ba: $bt),*
+        ) -> DbResult<(Vec<ExecutionOutput>, Lsn)> { $bb })*)?
+    };
+}
+macro_rules! helpers {
+    ($($v:vis fn $n:ident $(<$($g:ident),*>)? ($($a:ident:$t:ty),*) -> $r:ty => $b:expr;)*) => {
+        $($v fn $n $(<$($g),*>)? ($($a: $t),*) -> $r { $b })*
+    };
+}
 mod script;
-
-/// Durable idempotency payload shared by whole-request and script-step replies.
-/// Older, whole-request entries do not have a script marker.
 #[derive(Serialize, Deserialize)]
 pub struct IdemEnvelope<T = serde_json::Value> {
     pub h: String,
@@ -38,17 +64,16 @@ pub struct IdemEnvelope<T = serde_json::Value> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub script_step: bool,
 }
-
-const MAX_PREPARED_PER_TENANT: usize = 256;
+const MAX_PREP: usize = 256;
+const SINGLE_ERR: &str = "this operation requires a single SQL statement";
+type Sk = StatementKind;
 type OutIdem = Option<(
     String,
     Box<dyn FnOnce(&ExecutionOutput) -> bytes::Bytes + Send>,
 )>;
-type BatchIdem = Option<(
-    String,
-    Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> bytes::Bytes + Send>,
-)>;
-
+type BatchFmt = Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> bytes::Bytes + Send>;
+type BatchIdem = Option<(String, BatchFmt)>;
+type PrepDisp = Option<Option<(Arc<PreparedStmtEntry>, Vec<Datum>)>>;
 #[derive(Debug, Clone)]
 pub struct QueryRequestOpts {
     pub database: String,
@@ -76,7 +101,6 @@ impl Default for QueryRequestOpts {
         }
     }
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedStmtInfo {
     pub stmt_id: String,
@@ -87,1286 +111,604 @@ pub struct PreparedStmtInfo {
     pub exec_count: u64,
 }
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
-
-struct CachedPlan {
-    parsed: ParsedSql,
-    kind: StatementKind,
-    fast_read: Option<FastReadTemplate>,
-}
-
-type PlanCacheEntry = (u64, Arc<str>, Arc<CachedPlan>);
-thread_local! {
-    static TLS_PLAN_CACHE: std::cell::RefCell<Vec<PlanCacheEntry>> =
-        std::cell::RefCell::new(Vec::with_capacity(8));
-}
-pub struct PreparedStmtEntry {
-    stmt_id: String,
-    database: String,
-    sql: String,
-    plan: Arc<CachedPlan>,
-    param_count: usize,
-    created_at_unix: u64,
-    exec_count: AtomicU64,
-}
+struct CachedPlan(ParsedSql, StatementKind, Option<FastReadTemplate>);
+type TlsCache = std::cell::RefCell<Vec<(u64, Arc<str>, Arc<CachedPlan>)>>;
+thread_local! { static TLS_PLAN_CACHE: TlsCache = Default::default(); }
+// (stmt_id, database, sql, plan, param_count, created_at_unix, exec_count)
+pub struct PreparedStmtEntry(
+    String,
+    String,
+    String,
+    Arc<CachedPlan>,
+    usize,
+    u64,
+    AtomicU64,
+);
 impl PreparedStmtEntry {
-    pub fn kind(&self) -> StatementKind {
-        self.plan.kind
-    }
-    pub fn database(&self) -> &str {
-        &self.database
-    }
-    pub fn stmt_id(&self) -> &str {
-        &self.stmt_id
-    }
-    pub fn sql(&self) -> &str {
-        &self.sql
-    }
-    fn info(&self) -> PreparedStmtInfo {
-        PreparedStmtInfo {
-            stmt_id: self.stmt_id.clone(),
-            database: self.database.clone(),
-            param_count: self.param_count,
-            statement_kind: kind_name(self.plan.kind).into(),
-            created_at_unix: self.created_at_unix,
-            exec_count: self.exec_count.load(Ordering::Relaxed),
-        }
+    m_fns! { self;
+    @s pub fn kind() -> StatementKind => self.3.1;
+    @s pub fn database() -> &str => &self.1;
+    @s pub fn stmt_id() -> &str => &self.0;
+    @s pub fn sql() -> &str => &self.2;
+    @s fn info() -> PreparedStmtInfo => PreparedStmtInfo {
+        stmt_id: self.0.clone(), database: self.1.clone(), param_count: self.4,
+        statement_kind: match self.3.1 {
+        Sk::ReadOnly => "read_only", Sk::Write => "write", Sk::Ddl => "ddl",
+        Sk::Prepared => "prepared", Sk::TxBegin { .. } => "tx_begin", Sk::TxCommit => "tx_commit",
+        Sk::TxRollback => "tx_rollback", Sk::UseDatabase => "use_database",
+        }.into(),
+        created_at_unix: self.5, exec_count: self.6.load(Relaxed),
+    };
     }
 }
-
-enum PrepDispatch {
-    Done,
-    Exec(Arc<PreparedStmtEntry>, Vec<Datum>),
-    Normal,
-}
-
-fn count_placeholders(stmt: &Statement) -> usize {
-    let (mut max_n, mut qm) = (0usize, 0usize);
-    let _ = visit_expressions(stmt, |e| {
-        if let Expr::Value(vw) = e
-            && let Value::Placeholder(p) = &vw.value
-        {
-            if p == "?" {
-                qm += 1;
-            } else if let Some(n) = p.strip_prefix('$').and_then(|s| s.parse().ok()) {
-                max_n = max_n.max(n);
-            }
-        }
-        std::ops::ControlFlow::<()>::Continue(())
-    });
-    qm.max(max_n)
-}
-
-fn kind_name(k: StatementKind) -> &'static str {
-    match k {
-        StatementKind::ReadOnly => "read_only",
-        StatementKind::Write => "write",
-        StatementKind::Ddl => "ddl",
-        StatementKind::TxBegin { .. } => "tx_begin",
-        StatementKind::TxCommit => "tx_commit",
-        StatementKind::TxRollback => "tx_rollback",
-        StatementKind::UseDatabase => "use_database",
-        StatementKind::Prepared => "prepared",
-    }
-}
-
-fn eval_execute_params<'a>(
-    exprs: impl Iterator<Item = &'a Expr>,
-    params: &[Datum],
-    micros: i64,
-) -> DbResult<Vec<Datum>> {
-    STATEMENT_MICROS.sync_scope(micros, || {
-        let (mut out, empty, mut cur) = (Vec::new(), RowScope::default(), 0);
-        for e in exprs {
-            let mut pe = e.clone();
-            bind_params_in_expr(&mut pe, params, &mut cur)?;
-            out.push(eval_expr(&pe, &[], &empty)?);
-        }
-        Ok(out)
-    })
-}
-
-fn pkey(tenant: &TenantContext, id: &str) -> (TenantId, String, String) {
-    (
-        tenant.tenant_id,
-        tenant.principal.clone(),
-        id.to_ascii_lowercase(),
-    )
-}
-
-pub struct SqlEngine {
-    engine_id: u64,
-    pub sessions: Arc<crate::session::Sessions>,
-    engine: Arc<dyn StorageEngine>,
-    txn_mgr: Arc<TxnManager>,
-    catalog: Arc<CatalogManager>,
-    tenants: Arc<TenantRegistry>,
-    plan_cache: Cache<String, Arc<CachedPlan>>,
-    prepared: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
-    tenant_mem: Arc<TenantMemRegistry>,
-    auto_analyze: Arc<AutoAnalyzeTracker>,
-    index_jobs: Arc<IndexJobRegistry>,
-    blob_inline_threshold: usize,
-    replica_lsn_wait_timeout: Duration,
-}
-
-impl SqlEngine {
-    pub fn new(
-        engine: Arc<dyn StorageEngine>,
-        txn_mgr: Arc<TxnManager>,
-        catalog: Arc<CatalogManager>,
-        tenants: Arc<TenantRegistry>,
-        blob_inline_threshold: usize,
-        replica_lsn_wait_timeout_ms: u64,
-    ) -> Arc<Self> {
-        let auto_analyze = AutoAnalyzeTracker::new_with_gates(&txn_mgr, &tenants);
-        Arc::new(Self {
-            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
-            sessions: Arc::new(crate::session::Sessions::new(catalog.table_locks.clone())),
-            engine,
-            txn_mgr,
-            catalog,
-            tenants,
-            plan_cache: Cache::builder().max_capacity(8_192).build(),
-            prepared: DashMap::new(),
-            tenant_mem: TenantMemRegistry::new(),
-            auto_analyze,
-            index_jobs: Arc::new(DashMap::new()),
-            blob_inline_threshold,
-            replica_lsn_wait_timeout: Duration::from_millis(replica_lsn_wait_timeout_ms),
-        })
-    }
-    pub fn storage(&self) -> &Arc<dyn StorageEngine> {
-        &self.engine
-    }
-    pub fn txn_manager(&self) -> &Arc<TxnManager> {
-        &self.txn_mgr
-    }
-    pub fn catalog(&self) -> &Arc<CatalogManager> {
-        &self.catalog
-    }
-    pub fn tenants(&self) -> &Arc<TenantRegistry> {
-        &self.tenants
-    }
-    pub fn auto_analyze(&self) -> &Arc<AutoAnalyzeTracker> {
-        &self.auto_analyze
-    }
-    pub fn tenant_memory_in_use(&self, tid: TenantId) -> u64 {
-        self.tenant_mem.in_use_bytes(tid)
-    }
-    pub fn tenant_mem_counter(&self, tid: TenantId) -> Arc<AtomicU64> {
-        self.tenant_mem.counter_for(tid)
-    }
-    pub fn remove_tenant_state(&self, tid: TenantId) {
-        self.tenant_mem.remove_tenant(tid);
-        self.prepared.retain(|(t, _, _), _| *t != tid);
-        self.sessions.remove_tenant(tid);
-        self.catalog.invalidate_tenant_caches(tid);
-        self.auto_analyze.remove_tenant(tid);
-        self.txn_mgr.remove_tenant(tid);
-    }
-    pub fn list_index_jobs(&self) -> Vec<IndexBuildJob> {
-        self.index_jobs.iter().map(|e| e.value().clone()).collect()
-    }
-    pub async fn recover_orphan_write_only_indexes(&self) -> DbResult<usize> {
-        recover_orphan_write_only_indexes(
-            self.engine.clone(),
-            self.txn_mgr.clone(),
-            self.catalog.clone(),
-            self.tenants.clone(),
-            self.index_jobs.clone(),
-            self.blob_inline_threshold,
-        )
-        .await
-    }
-
-    fn store_prepared(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        name: Option<String>,
-        sql: String,
-        plan: Arc<CachedPlan>,
-    ) -> DbResult<PreparedStmtInfo> {
-        let stmt_id = name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| short_id("ps_", 12));
-        let key = pkey(tenant, &stmt_id);
-        let cnt = self
-            .prepared
-            .iter()
-            .filter(|e| e.key().0 == tenant.tenant_id)
-            .count();
-        if cnt >= MAX_PREPARED_PER_TENANT && !self.prepared.contains_key(&key) {
-            return Err(DbError::QueryLimitExceeded(format!(
-                "tenant '{}' exceeded max prepared statements ({MAX_PREPARED_PER_TENANT})",
-                tenant.tenant_slug
-            )));
-        }
-        let entry = Arc::new(PreparedStmtEntry {
-            stmt_id,
-            database: database.into(),
-            sql,
-            param_count: plan.parsed.statements.first().map_or(0, count_placeholders),
-            plan,
-            created_at_unix: now_unix_secs(),
-            exec_count: AtomicU64::new(0),
-        });
-        let info = entry.info();
-        self.prepared.insert(key, entry);
-        Ok(info)
-    }
-
-    pub fn prepare_statement(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        name: Option<String>,
-        sql: &str,
-    ) -> DbResult<PreparedStmtInfo> {
-        let plan = self.parse_cached(sql)?;
-        if plan.parsed.extended.is_none() && plan.parsed.statements.len() != 1 {
-            return Err(DbError::SemanticError(
-                "PREPARE expects a single SQL statement".into(),
-            ));
-        }
-        self.store_prepared(tenant, database, name, sql.into(), plan)
-    }
-
-    fn dispatch_prepared(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        plan: &CachedPlan,
-        params: &[Datum],
-        forbid_as_of: bool,
-    ) -> DbResult<PrepDispatch> {
-        let [stmt] = plan.parsed.statements.as_slice() else {
-            return Ok(PrepDispatch::Normal);
-        };
-        match stmt {
-            Statement::Prepare {
-                name, statement, ..
-            } => {
-                if forbid_as_of {
-                    return Err(DbError::ReadOnly);
-                }
-                let inner_parsed = ParsedSql {
-                    statements: vec![(**statement).clone()],
-                    inverted_index_hint: plan.parsed.inverted_index_hint,
-                    max_execution_time_ms: plan.parsed.max_execution_time_ms,
-                    extended: None,
-                    partition_clause: None,
-                };
-                let fast_read = compile_fast_read(&inner_parsed);
-                let inner = Arc::new(CachedPlan {
-                    parsed: inner_parsed,
-                    kind: classify_statement(statement),
-                    fast_read,
-                });
-                self.store_prepared(
-                    tenant,
-                    database,
-                    Some(ident_name(name)),
-                    statement.to_string(),
-                    inner,
-                )?;
-                Ok(PrepDispatch::Done)
-            }
-            Statement::Deallocate { name, .. } => {
-                if forbid_as_of {
-                    return Err(DbError::ReadOnly);
-                }
-                let pname = ident_name(name);
-                if !self.deallocate_prepared(tenant, &pname)? {
-                    return Err(DbError::SemanticError(format!(
-                        "prepared statement '{pname}' does not exist"
-                    )));
-                }
-                Ok(PrepDispatch::Done)
-            }
-            Statement::Execute {
-                name,
-                parameters,
-                using,
-                ..
-            } => {
-                let pname = name
-                    .as_ref()
-                    .map(object_name_last)
-                    .ok_or_else(|| DbError::SyntaxError("EXECUTE missing statement name".into()))?;
-                let mut bound = eval_execute_params(
-                    parameters.iter().chain(using.iter().map(|u| &u.expr)),
-                    params,
-                    chrono::Utc::now().timestamp_micros(),
-                )?;
-                if parameters.is_empty() && using.is_empty() && !params.is_empty() {
-                    bound.extend_from_slice(params);
-                }
-                Ok(PrepDispatch::Exec(
-                    self.get_prepared_entry(tenant, &pname)?,
-                    bound,
-                ))
-            }
-            _ => Ok(PrepDispatch::Normal),
-        }
-    }
-
-    pub fn deallocate_prepared(&self, tenant: &TenantContext, stmt_id: &str) -> DbResult<bool> {
-        Ok(self.prepared.remove(&pkey(tenant, stmt_id)).is_some())
-    }
-    pub fn get_prepared_entry(
-        &self,
-        tenant: &TenantContext,
-        stmt_id: &str,
-    ) -> DbResult<Arc<PreparedStmtEntry>> {
-        self.prepared
-            .get(&pkey(tenant, stmt_id))
-            .map(|e| e.value().clone())
-            .ok_or_else(|| {
-                DbError::SemanticError(format!("prepared statement '{stmt_id}' does not exist"))
-            })
-    }
-    pub fn get_prepared_kind(
-        &self,
-        tenant: &TenantContext,
-        stmt_id: &str,
-    ) -> Option<StatementKind> {
-        self.prepared
-            .get(&pkey(tenant, stmt_id))
-            .map(|e| e.value().plan.kind)
-    }
-
-    fn scan_prepared_stmts(
-        &self,
-        tenant: &TenantContext,
-        sql: &str,
-        local: &mut HashMap<String, StatementKind>,
-    ) -> Option<StatementKind> {
-        let Ok(plan) = self.parse_cached(sql) else {
-            return Some(StatementKind::Write);
-        };
-        let mut worst = StatementKind::ReadOnly;
-        for stmt in &plan.parsed.statements {
-            let eff = match stmt {
-                Statement::Prepare {
-                    name, statement, ..
-                } => {
-                    local.insert(
-                        name.value.to_ascii_lowercase(),
-                        classify_statement(statement),
-                    );
-                    continue;
-                }
-                Statement::Deallocate { name, .. } => {
-                    local.remove(&name.value.to_ascii_lowercase());
-                    continue;
-                }
-                Statement::Execute { name: Some(n), .. } => {
-                    let k = object_name_last(n).to_ascii_lowercase();
-                    local
-                        .get(&k)
-                        .copied()
-                        .or_else(|| self.get_prepared_kind(tenant, &k))
-                        .unwrap_or(StatementKind::Write)
-                }
-                o => classify_statement(o),
-            };
-            if eff == StatementKind::Ddl {
-                return Some(StatementKind::Ddl);
-            }
-            if eff == StatementKind::Write {
-                worst = StatementKind::Write;
-            }
-        }
-        Some(worst)
-    }
-
-    pub fn resolve_sql_exec_kind(&self, tenant: &TenantContext, sql: &str) -> StatementKind {
-        let base = classify_sql(sql);
-        if base != StatementKind::Prepared {
-            return base;
-        }
-        match self
-            .scan_prepared_stmts(tenant, sql, &mut HashMap::new())
-            .unwrap_or(StatementKind::Write)
-        {
-            StatementKind::ReadOnly => base,
-            o => o,
-        }
-    }
-
-    pub fn resolve_batch_has_write(&self, tenant: &TenantContext, sqls: &[&str]) -> bool {
-        let mut local = HashMap::new();
-        sqls.iter().any(|&sql| match classify_sql(sql) {
-            StatementKind::Write | StatementKind::Ddl => true,
-            StatementKind::Prepared => matches!(
-                self.scan_prepared_stmts(tenant, sql, &mut local),
-                Some(StatementKind::Write | StatementKind::Ddl)
-            ),
-            _ => false,
-        })
-    }
-
-    pub fn list_prepared_statements(&self, tenant: &TenantContext) -> Vec<PreparedStmtInfo> {
-        self.prepared
-            .iter()
-            .filter(|e| e.key().0 == tenant.tenant_id && e.key().1 == tenant.principal)
-            .map(|e| e.value().info())
-            .collect()
-    }
-
-    pub async fn execute_prepared(
-        &self,
-        tenant: &TenantContext,
-        opts: QueryRequestOpts,
-        stmt_id: &str,
-        params: &[Datum],
-    ) -> DbResult<ExecutionOutput> {
-        let entry = self.get_prepared_entry(tenant, stmt_id)?;
-        self.execute_prepared_entry_with_idem(tenant, opts, entry, params, None)
-            .await
-    }
-
-    pub async fn execute_prepared_entry_with_idem(
-        &self,
-        tenant: &TenantContext,
-        mut opts: QueryRequestOpts,
-        entry: Arc<PreparedStmtEntry>,
-        params: &[Datum],
-        idempotency: OutIdem,
-    ) -> DbResult<ExecutionOutput> {
-        entry.exec_count.fetch_add(1, Ordering::Relaxed);
-        opts.database = entry.database.clone();
-        self.execute_plan_with_idem(tenant, opts, entry.plan.clone(), params, idempotency)
-            .await
-    }
-
-    pub async fn execute_create_index_online(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        sql: &str,
-        async_mode: bool,
-    ) -> DbResult<ExecutionOutput> {
-        self.execute_create_index_online_with_idem(tenant, database, sql, async_mode, None)
-            .await
-    }
-
-    pub async fn execute_create_index_online_with_idem(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        sql: &str,
-        async_mode: bool,
-        idempotency: OutIdem,
-    ) -> DbResult<ExecutionOutput> {
-        if self.engine.is_read_only() || tenant.is_read_only() {
-            return Err(DbError::ReadOnly);
-        }
-        let plan = self.parse_cached(sql)?;
-        if plan.parsed.statements.len() != 1 {
-            return Err(DbError::SemanticError(
-                "this operation requires a single SQL statement".into(),
-            ));
-        }
-        let Some(Statement::CreateIndex(ci)) = plan.parsed.statements.first().cloned() else {
-            return Err(DbError::SyntaxError(
-                "expected CREATE INDEX statement".into(),
-            ));
-        };
-        let (eff_db, tname) = resolve_db_and_table(database, &ci.table_name)?;
-        tenant.check_privilege(&eff_db, Some(&tname), Privilege::Ddl)?;
-        let mk_out = move |job: &IndexBuildJob, lsn: Lsn| {
-            let mut out = ExecutionOutput::empty_ok(lsn);
-            out.executed_ddl = true;
-            if async_mode {
-                out.columns = vec![
-                    ColumnMeta {
-                        name: "job_id".into(),
-                        data_type: "VARCHAR".into(),
-                    },
-                    ColumnMeta {
-                        name: "state".into(),
-                        data_type: "VARCHAR".into(),
-                    },
-                ];
-                out.rows = vec![vec![
-                    Datum::String(job.job_id.clone()),
-                    Datum::String(job.state.clone()),
-                ]];
-            }
-            out
-        };
-        let mapped = idempotency.map(|(k, fmt)| {
-            (
-                k,
-                Box::new(move |j: &IndexBuildJob, l: Lsn| fmt(&mk_out(j, l)))
-                    as Box<dyn FnOnce(&IndexBuildJob, Lsn) -> bytes::Bytes + Send>,
-            )
-        });
-        let job = start_online_create_index(
-            self.engine.clone(),
-            self.txn_mgr.clone(),
-            self.catalog.clone(),
-            self.tenants.clone(),
-            self.index_jobs.clone(),
-            tenant.clone(),
-            eff_db.into_owned(),
-            ci,
-            plan.parsed.inverted_index_hint,
-            self.blob_inline_threshold,
-            async_mode,
-            mapped,
-        )
-        .await?;
-        Ok(mk_out(&job, self.engine.visible_lsn()))
-    }
-
-    pub fn is_create_index_sql(&self, sql: &str) -> bool {
-        self.parse_cached(sql)
-            .ok()
-            .is_some_and(|p| matches!(p.parsed.statements.as_slice(), [Statement::CreateIndex(_)]))
-    }
-
-    fn parse_cached(&self, sql: &str) -> DbResult<Arc<CachedPlan>> {
-        let eid = self.engine_id;
-        if let Some(hit) = TLS_PLAN_CACHE.with(|c| {
-            let b = c.borrow();
-            b.iter()
-                .find(|(id, k, _)| *id == eid && k.as_ref() == sql)
-                .map(|(_, _, p)| p.clone())
-        }) {
-            return Ok(hit);
-        }
-        if let Some(hit) = self.plan_cache.get(sql) {
-            TLS_PLAN_CACHE.with(|c| {
-                let mut b = c.borrow_mut();
-                if b.len() >= 8 {
-                    b.remove(0);
-                }
-                b.push((eid, Arc::from(sql), hit.clone()));
-            });
-            return Ok(hit);
-        }
-        let parsed = parse_mysql_sql(sql)?;
-        let kind = if let Some(ext) = &parsed.extended {
-            if matches!(
-                ext,
-                ExtendedCommand::RenameIndex { .. }
-                    | ExtendedCommand::SplitPartition { .. }
-                    | ExtendedCommand::CreateGlobalIndex { .. }
-            ) {
-                StatementKind::Ddl
-            } else {
-                StatementKind::ReadOnly
-            }
+struct StmtGuard<'a>(
+    OwnedMutexGuard<Transaction>,
+    (usize, usize, usize),
+    &'a LockManager,
+    bool,
+);
+impl Drop for StmtGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_statement_snapshot();
+        if self.3 {
+            self.0.lock_log.clear();
         } else {
-            parsed
-                .statements
-                .first()
-                .map_or(StatementKind::ReadOnly, classify_statement)
+            let (a, b, c) = self.1;
+            self.0.rollback_statement_with_savepoints(a, b, c, self.2);
+        }
+        self.0.touch();
+    }
+}
+helpers! {
+    fn cached_plan(p: ParsedSql) -> Arc<CachedPlan> => {
+        let k = match &p.extended {
+            Some(EC::RenameIndex { .. } | EC::SplitPartition { .. })
+            | Some(EC::CreateGlobalIndex { .. }) => Sk::Ddl,
+            Some(_) => Sk::ReadOnly,
+            None => p.statements.first().map_or(Sk::ReadOnly, classify_statement),
         };
-        let fast_read = (kind == StatementKind::ReadOnly)
-            .then(|| compile_fast_read(&parsed))
-            .flatten();
-        let plan = Arc::new(CachedPlan {
-            parsed,
-            kind,
-            fast_read,
+        let fast = (k == Sk::ReadOnly).then(|| compile_fast_read(&p)).flatten();
+        Arc::new(CachedPlan(p, k, fast))
+    };
+    fn pkey(t: &TenantContext, id: &str) -> (TenantId, String, String) =>
+        (t.tenant_id, t.principal.clone(), id.to_ascii_lowercase());
+    fn no_prep(id: &str) -> E =>
+        E::SemanticError(format!("prepared statement '{id}' does not exist"));
+    fn to_err() -> E => E::QueryLimitExceeded("query execution timeout exceeded".into());
+    fn step_env<T>(h: String, b: T) -> IdemEnvelope<T> => IdemEnvelope { h, b, script_step: true };
+    fn check_single(p: &CachedPlan, msg: &str) -> DbResult<bool> =>
+        (p.0.statements.len() <= 1)
+            .then_some(p.0.extended.is_some() || !p.0.statements.is_empty())
+            .ok_or_else(|| E::SemanticError(msg.into()));
+    fn count_placeholders(stmt: &St) -> usize => {
+        let (mut mx, mut qm) = (0usize, 0usize);
+        let _ = visit_expressions(stmt, |e| {
+            if let Expr::Value(v) = e && let Value::Placeholder(p) = &v.value {
+                qm += usize::from(p == "?");
+                mx = mx.max(p.strip_prefix('$').and_then(|s| s.parse().ok()).unwrap_or(0));
+            }
+            std::ops::ControlFlow::<()>::Continue(())
         });
-        self.plan_cache.insert(sql.into(), plan.clone());
+        qm.max(mx)
+    };
+    fn clamp_to(t: &TenantContext, a: Option<u64>, b: Option<u64>) -> Duration =>
+        Duration::from_millis([a, b].into_iter().flatten().filter(|&m| m > 0)
+            .fold(t.quota.max_query_timeout_ms.max(1), u64::min));
+    fn remaining_time(dl: Instant) -> DbResult<Duration> =>
+        Some(dl.saturating_duration_since(Instant::now()))
+            .filter(|r| !r.is_zero()).ok_or_else(to_err);
+    fn is_table_lock(p: &CachedPlan) -> bool =>
+        matches!(p.0.statements.as_slice(), [St::LockTables { .. } | St::UnlockTables]);
+    fn out_mem_bytes(o: &ExecutionOutput, meta: bool) -> u64 => {
+        let rb: u64 = o.rows.iter().map(|r| crate::qos::approx_row_bytes(r)).sum();
+        ret!(!meta => rb.saturating_add(64));
+        let cs = std::mem::size_of::<ColumnMeta>();
+        let m: usize = o.columns.iter().map(|c| c.name.len() + c.data_type.len() + cs).sum();
+        rb.saturating_add((m + std::mem::size_of::<ExecutionOutput>()) as u64)
+    };
+}
+async fn with_timeout<T>(d: Duration, f: impl Future<Output = DbResult<T>>) -> DbResult<T> {
+    tokio::time::timeout(d, f).await.map_err(|_| to_err())?
+}
+pub struct SqlEngine {
+    pub sessions: Arc<crate::session::Sessions>,
+    cfg: (u64, usize, Duration),
+    eng: Arc<dyn StorageEngine>,
+    txn: Arc<TxnManager>,
+    cat: Arc<CatalogManager>,
+    ten: Arc<TenantRegistry>,
+    plans: moka::sync::Cache<String, Arc<CachedPlan>>,
+    prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
+    tmem: Arc<TenantMemRegistry>,
+    auto: Arc<AutoAnalyzeTracker>,
+    jobs: Arc<IndexJobRegistry>,
+}
+impl SqlEngine {
+    m_fns! { self;
+    @a pub fn new(
+        eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>,
+        ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64
+    ) -> Arc<Self> => {
+        let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone()));
+        let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
+        let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms));
+        let cfg = (id, blob_inline, wt);
+        let plans = moka::sync::Cache::builder().max_capacity(8_192).build();
+        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new(), Arc::default());
+        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
+    };
+    @s pub fn storage() -> &Arc<dyn StorageEngine> => &self.eng;
+    @s pub fn txn_manager() -> &Arc<TxnManager> => &self.txn;
+    @s pub fn catalog() -> &Arc<CatalogManager> => &self.cat;
+    @s pub fn tenants() -> &Arc<TenantRegistry> => &self.ten;
+    @s pub fn auto_analyze() -> &Arc<AutoAnalyzeTracker> => &self.auto;
+    @s pub fn tenant_memory_in_use(tid: TenantId) -> u64 => self.tmem.in_use_bytes(tid);
+    @s pub fn tenant_mem_counter(tid: TenantId) -> Arc<AtomicU64> => self.tmem.counter_for(tid);
+    @s pub fn cancel_tenant_index_jobs(tid: TenantId) => for e in self.jobs.iter() {
+        if e.tenant_id == tid { e.cancel.store(true, std::sync::atomic::Ordering::Release); }
+    };
+    @s pub fn remove_tenant_state(tid: TenantId) => {
+        self.cancel_tenant_index_jobs(tid);
+        self.jobs.retain(|_, j| j.tenant_id != tid);
+        self.tmem.remove_tenant(tid);
+        self.prep.retain(|(t, _, _), _| *t != tid);
+        self.sessions.remove_tenant(tid);
+        self.cat.invalidate_tenant_caches(tid);
+        self.auto.remove_tenant(tid);
+        self.txn.remove_tenant(tid);
+    };
+    @s pub fn list_index_jobs() -> Vec<IndexBuildJob> =>
+        self.jobs.iter().map(|e| e.value().clone()).collect();
+    @s pub fn deallocate_prepared(t: &TenantContext, id: &str) -> DbResult<bool> =>
+        Ok(self.prep.remove(&pkey(t, id)).is_some());
+    @s pub fn get_prepared_entry(t: &TenantContext, id: &str) -> DbResult<Arc<PreparedStmtEntry>> =>
+        self.prep.get(&pkey(t, id)).map(|e| e.value().clone()).ok_or_else(|| no_prep(id));
+    @s pub fn get_prepared_kind(t: &TenantContext, id: &str) -> Option<StatementKind> =>
+        self.prep.get(&pkey(t, id)).map(|e| e.value().3.1);
+    @s pub fn list_prepared_statements(t: &TenantContext) -> Vec<PreparedStmtInfo> =>
+        self.prep.iter().filter(|e| e.key().0 == t.tenant_id && e.key().1 == t.principal)
+            .map(|e| e.value().info()).collect();
+    @s pub fn is_create_index_sql(sql: &str) -> bool => self.parse_cached(sql).ok()
+        .is_some_and(|p| matches!(p.0.statements.as_slice(), [St::CreateIndex(_)]));
+    @s pub fn prepare_statement(t: &TenantContext, db: &str, name: Option<String>, sql: &str)
+        -> DbResult<PreparedStmtInfo> => {
+        let plan = self.parse_cached(sql)?;
+        let bad = plan.0.extended.is_none() && plan.0.statements.len() != 1;
+        ret!(err bad => E::SemanticError("PREPARE expects a single SQL statement".into()));
+        self.store_prep(t, db, name, sql.into(), plan)
+    };
+    @s fn store_prep(t: &TenantContext, db: &str, name: Option<String>, sql: String,
+        plan: Arc<CachedPlan>) -> DbResult<PreparedStmtInfo> => {
+        let id = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| short_id("ps_", 12));
+        let (key, tid) = (pkey(t, &id), t.tenant_id);
+        let over = !self.prep.contains_key(&key)
+            && self.prep.iter().filter(|e| e.key().0 == tid).count() >= MAX_PREP;
+        let (s, pc) = (&t.tenant_slug, plan.0.statements.first().map_or(0, count_placeholders));
+        let m = format!("tenant '{s}' exceeded max prepared statements ({MAX_PREP})");
+        ret!(err over => E::QueryLimitExceeded(m));
+        let e = PreparedStmtEntry(id, db.into(), sql, plan, pc, now_unix_secs(), 0u64.into());
+        let info = e.info();
+        self.prep.insert(key, Arc::new(e));
+        Ok(info)
+    };
+    @s pub fn resolve_sql_exec_kind(t: &TenantContext, sql: &str) -> StatementKind =>
+        self.eff_kind(t, sql, &mut HashMap::new());
+    @s pub fn resolve_batch_has_write(t: &TenantContext, sqls: &[&str]) -> bool => {
+        let mut loc = HashMap::new();
+        sqls.iter().any(|&s| matches!(self.eff_kind(t, s, &mut loc), Sk::Write | Sk::Ddl))
+    };
+    @s fn eff_kind(t: &TenantContext, sql: &str, loc: &mut HashMap<String, Sk>) -> Sk => {
+        let k = classify_sql(sql);
+        ret!(k != Sk::Prepared => k);
+        let Ok(plan) = self.parse_cached(sql) else { return Sk::Write; };
+        let (mut worst, lc) = (Sk::Prepared, |s: &str| s.to_ascii_lowercase());
+        for stmt in &plan.0.statements {
+            match stmt {
+                St::Prepare { name, statement, .. } => {
+                    loc.insert(lc(&name.value), classify_statement(statement));
+                }
+                St::Deallocate { name, .. } => { loc.remove(&lc(&name.value)); }
+                o => {
+                    let eff = match o {
+                        St::Execute { name: Some(n), .. } => {
+                            let k = lc(&object_name_last(n));
+                            loc.get(&k).copied().or_else(|| self.get_prepared_kind(t, &k))
+                                .unwrap_or(Sk::Write)
+                        }
+                        _ => classify_statement(o),
+                    };
+                    ret!(eff == Sk::Ddl => Sk::Ddl);
+                    if eff == Sk::Write { worst = Sk::Write; }
+                }
+            }
+        }
+        worst
+    };
+    @s fn dispatch_prep(t: &TenantContext, db: &str, as_of: bool, plan: &CachedPlan, p: &[Datum])
+        -> DbResult<PrepDisp> => {
+        let [stmt] = plan.0.statements.as_slice() else { return Ok(None); };
+        match stmt {
+            St::Prepare { .. } | St::Deallocate { .. } if as_of => Err(E::ReadOnly),
+            St::Prepare { name, statement, .. } => {
+                let mut ps = plan.0.clone();
+                (ps.statements, ps.extended, ps.partition_clause) =
+                    (vec![(**statement).clone()], None, None);
+                self.store_prep(t, db, Some(ident_name(name)), statement.to_string(),
+                    cached_plan(ps))?;
+                Ok(Some(None))
+            }
+            St::Deallocate { name, .. } => {
+                let pn = ident_name(name);
+                self.prep.remove(&pkey(t, &pn)).map(|_| Some(None)).ok_or_else(|| no_prep(&pn))
+            }
+            St::Execute { name, parameters, using, .. } => {
+                let pn = name.as_ref().map(object_name_last)
+                    .ok_or_else(|| E::SyntaxError("EXECUTE missing statement name".into()))?;
+                let ex = parameters.iter().chain(using.iter().map(|u| &u.expr));
+                let (empty, mut cur) = (RowScope::default(), 0);
+                let now = chrono::Utc::now().timestamp_micros();
+                let mut b = STATEMENT_MICROS.sync_scope(now, || ex.map(|e| {
+                    let mut pe = e.clone();
+                    bind_params_in_expr(&mut pe, p, &mut cur)?;
+                    eval_expr(&pe, &[], &empty)
+                }).collect::<DbResult<Vec<_>>>())?;
+                if b.is_empty() { b.extend_from_slice(p); }
+                Ok(Some(Some((self.get_prepared_entry(t, &pn)?, b))))
+            }
+            _ => Ok(None),
+        }
+    };
+    @s fn parse_cached(sql: &str) -> DbResult<Arc<CachedPlan>> => {
+        let id = self.cfg.0;
+        let hit = TLS_PLAN_CACHE.with(|c| {
+            c.borrow().iter().find(|x| x.0 == id && x.1.as_ref() == sql).map(|x| x.2.clone())
+        });
+        if let Some(p) = hit { return Ok(p); }
+        let plan = if let Some(p) = self.plans.get(sql) { p } else {
+            let p = cached_plan(crate::parser::parse_mysql_sql(sql)?);
+            self.plans.insert(sql.into(), p.clone());
+            p
+        };
         TLS_PLAN_CACHE.with(|c| {
             let mut b = c.borrow_mut();
-            if b.len() >= 8 {
-                b.remove(0);
-            }
-            b.push((eid, Arc::from(sql), plan.clone()));
+            if b.len() >= 8 { b.remove(0); }
+            b.push((id, Arc::from(sql), plan.clone()));
         });
         Ok(plan)
-    }
-
-    fn effective_timeout(
-        &self,
-        tenant: &TenantContext,
-        opts: &QueryRequestOpts,
-        plan: &CachedPlan,
-    ) -> Duration {
-        let mut ms = tenant.quota.max_query_timeout_ms.max(1);
-        for m in [opts.timeout_ms, plan.parsed.max_execution_time_ms]
-            .into_iter()
-            .flatten()
-            .filter(|&m| m > 0)
-        {
-            ms = ms.min(m);
-        }
-        Duration::from_millis(ms.max(1))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_in_ctx(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        snapshot_lsn: Lsn,
-        is_as_of: bool,
-        tx: Option<&mut simpledb_txn::Transaction>,
-        plan: &CachedPlan,
-        params: &[Datum],
-        timeout: Duration,
-    ) -> DbResult<ExecutionOutput> {
-        let scoped = self.txn_mgr.scoped_storage(tenant.tenant_id);
-        let qos = QueryQos::new(
-            tenant,
-            timeout,
-            self.tenant_mem.counter_for(tenant.tenant_id),
-        );
-        let ctx = ExecCtx {
-            engine: &self.engine,
-            scoped: &scoped,
-            lock_mgr: self.txn_mgr.lock_manager(),
-            catalog: &self.catalog,
-            tenants: &self.tenants,
-            tenant,
-            database,
-            snapshot_lsn,
-            is_as_of,
-            blob_inline_threshold: self.blob_inline_threshold,
-            inverted_index_hint: plan.parsed.inverted_index_hint,
-            view_depth: 0,
-            trigger_depth: 0,
-            qos: &qos,
-            auto_analyze: Some(&self.auto_analyze),
+    };
+    @s fn check_writable(t: &TenantContext) -> DbResult<()> =>
+        (!(self.eng.is_read_only() || t.is_read_only())).then_some(()).ok_or(E::ReadOnly);
+    @s fn empty_ok() -> ExecutionOutput => ExecutionOutput::empty_ok(self.eng.visible_lsn());
+    @s fn begin_eph(t: &TenantContext, iso: IsolationLevel) -> DbResult<EphemeralTxGuard<'_>> =>
+        Ok(EphemeralTxGuard::new(&self.txn, self.txn.begin_ephemeral(t, iso, false)?));
+    @f async fn with_session<T>(
+        t: &TenantContext, sid: Option<uuid::Uuid>, f: impl Future<Output = DbResult<T>>
+    ) -> DbResult<T> => self.with_session_to(t, sid, clamp_to(t, None, None), f).await;
+    @f async fn with_session_to<T>(
+        t: &TenantContext, sid: Option<uuid::Uuid>, to: Duration, f: impl Future<Output = DbResult<T>>
+    ) -> DbResult<T> => match sid {
+        None => f.await,
+        Some(_) if self.eng.is_read_only() => Err(E::ReadOnly),
+        Some(id) => self.sessions.run(t, id, to, f).await,
+    };
+    @f pub async fn recover_orphan_write_only_indexes() -> DbResult<usize> =>
+        crate::online_index::recover_orphan_write_only_indexes(self.eng.clone(), self.txn.clone(),
+            self.cat.clone(), self.ten.clone(), self.jobs.clone(), self.tmem.clone(), self.cfg.1).await;
+    @f pub async fn execute_prepared(t: &TenantContext, o: QueryRequestOpts, id: &str, p: &[Datum])
+        -> DbResult<ExecutionOutput> =>
+        self.execute_prepared_entry_with_idem(t, o, self.get_prepared_entry(t, id)?, p, None).await;
+    @f pub async fn execute_prepared_entry_with_idem(
+        t: &TenantContext, opts: QueryRequestOpts, e: Arc<PreparedStmtEntry>,
+        p: &[Datum], idem: OutIdem
+    ) -> DbResult<ExecutionOutput> => {
+        e.6.fetch_add(1, Relaxed);
+        let o = QueryRequestOpts { database: e.1.clone(), ..opts };
+        self.execute_plan_with_idem(t, o, e.3.clone(), p, idem).await
+    };
+    @f pub async fn execute_create_index_online(t: &TenantContext, db: &str, sql: &str, a: bool)
+        -> DbResult<ExecutionOutput> =>
+        self.execute_create_index_online_with_idem(t, db, sql, a, None, None).await;
+    @f pub async fn execute_create_index_online_with_idem(
+        t: &TenantContext, db: &str, sql: &str, async_mode: bool, timeout_ms: Option<u64>,
+        idem: OutIdem
+    ) -> DbResult<ExecutionOutput> => {
+        self.check_writable(t)?;
+        let plan = self.parse_cached(sql)?;
+        crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+        let ci = match plan.0.statements.as_slice() {
+            [St::CreateIndex(ci)] => ci.clone(),
+            [_] => return Err(E::SyntaxError("expected CREATE INDEX statement".into())),
+            _ => return Err(E::SemanticError(SINGLE_ERR.into())),
         };
-        let fut = STATEMENT_MICROS.scope(
-            qos.statement_micros,
-            Box::pin(async {
-                if let Some(ext) = &plan.parsed.extended {
-                    Box::pin(execute_extended_command(&ctx, tx, ext.clone())).await
-                } else {
-                    execute_statement(&ctx, tx, plan.parsed.statements[0].clone(), params).await
-                }
-            }),
-        );
-        tokio::time::timeout(timeout, Box::pin(fut))
-            .await
-            .map_err(|_| DbError::QueryLimitExceeded("query execution timeout exceeded".into()))?
-    }
-
-    async fn with_session<T>(
-        &self,
-        tenant: &TenantContext,
-        sid: Option<uuid::Uuid>,
-        f: impl std::future::Future<Output = DbResult<T>>,
-    ) -> DbResult<T> {
-        let Some(id) = sid else {
-            return f.await;
+        let (eff_db, tname) = ex::resolve_db_and_table(db, &ci.table_name)?;
+        t.check_privilege(&eff_db, Some(&tname), Privilege::Ddl)?;
+        let mk = move |j: &IndexBuildJob, lsn: Lsn| {
+            let mut o = ExecutionOutput::empty_ok(lsn);
+            o.executed_ddl = true;
+            if async_mode {
+                let cm = |n: &str| ColumnMeta { name: n.into(), data_type: "VARCHAR".into() };
+                o.columns = [cm("job_id"), cm("state")].into();
+                o.rows = vec![[&j.job_id, &j.state].map(|s| Datum::String(s.clone())).into()];
+            }
+            o
         };
-        if self.engine.is_read_only() {
-            return Err(DbError::ReadOnly);
-        }
-        self.sessions.run(tenant, id, f).await
-    }
-
-    pub async fn execute(
-        &self,
-        tenant: &TenantContext,
-        opts: QueryRequestOpts,
-        sql: &str,
-        params: &[Datum],
-    ) -> DbResult<ExecutionOutput> {
+        let mp = idem.map(|(k, f)| {
+            let b: Box<dyn FnOnce(&IndexBuildJob, Lsn) -> bytes::Bytes + Send> =
+                Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l)));
+            (k, b)
+        });
+        let fut = start_online_create_index(
+            self.eng.clone(), self.txn.clone(), self.cat.clone(), self.ten.clone(),
+            self.jobs.clone(), self.tmem.counter_for(t.tenant_id), t.clone(),
+            eff_db.into_owned(), ci, plan.0.inverted_index_hint, self.cfg.1, async_mode, mp,
+        );
+        let job = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?;
+        Ok(mk(&job, self.eng.visible_lsn()))
+    };
+    @f pub async fn execute(t: &TenantContext, opts: QueryRequestOpts, sql: &str, p: &[Datum])
+        -> DbResult<ExecutionOutput> => {
         if let Some(parts) = crate::parser::split_sql_statements(sql)? {
             let mut out = ExecutionOutput::empty_ok(0);
-            // Keep the script's state machine off the single-statement future.
-            Box::pin(self.execute_script(tenant, opts, &parts, params, None, &mut out)).await?;
+            Box::pin(self.execute_script(t, opts, &parts, p, None, &mut out)).await?;
             return Ok(out);
         }
-        self.execute_with_idem(tenant, opts, sql, params, None)
-            .await
-    }
-
-    pub async fn execute_with_idem(
-        &self,
-        tenant: &TenantContext,
-        mut opts: QueryRequestOpts,
-        sql: &str,
-        params: &[Datum],
-        idempotency: OutIdem,
-    ) -> DbResult<ExecutionOutput> {
-        let sid = opts.session_id.take();
-        self.with_session(tenant, sid, async move {
+        self.execute_with_idem(t, opts, sql, p, None).await
+    };
+    @f pub async fn execute_with_idem(
+        t: &TenantContext, opts: QueryRequestOpts, sql: &str, p: &[Datum], idem: OutIdem
+    ) -> DbResult<ExecutionOutput> => {
+        let mut opts = opts;
+        let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, None));
+        self.with_session_to(t, sid, sto, async move {
             let plan = self.parse_cached(sql)?;
-            match self.dispatch_prepared(
-                tenant,
-                &opts.database,
-                &plan,
-                params,
-                opts.as_of_lsn.is_some(),
-            )? {
-                PrepDispatch::Done => Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn())),
-                PrepDispatch::Exec(entry, bound) => {
-                    Box::pin(self.execute_prepared_entry_with_idem(
-                        tenant,
-                        opts,
-                        entry,
-                        &bound,
-                        idempotency,
-                    ))
-                    .await
-                }
-                PrepDispatch::Normal => {
-                    Box::pin(self.execute_plan_with_idem(tenant, opts, plan, params, idempotency))
-                        .await
-                }
+            match self.dispatch_prep(t, &opts.database, opts.as_of_lsn.is_some(), &plan, p)? {
+                Some(None) => Ok(self.empty_ok()),
+                Some(Some((e, b))) =>
+                    Box::pin(self.execute_prepared_entry_with_idem(t, opts, e, &b, idem)).await,
+                None => Box::pin(self.execute_plan_with_idem(t, opts, plan, p, idem)).await,
             }
-        })
-        .await
-    }
-
-    async fn execute_plan_with_idem(
-        &self,
-        tenant: &TenantContext,
-        mut opts: QueryRequestOpts,
-        plan: Arc<CachedPlan>,
-        params: &[Datum],
-        idempotency: OutIdem,
-    ) -> DbResult<ExecutionOutput> {
-        let sid = opts.session_id.take();
-        self.with_session(tenant, sid, async move {
-            if let Some(min_lsn) = opts.min_lsn {
-                self.engine.wait_for_lsn(min_lsn, self.replica_lsn_wait_timeout).await?;
+        }).await
+    };
+    @f pub async fn draft_partitioned_table(t: &TenantContext, db: &str, name: &str, sql: &str)
+        -> DbResult<TableSchema> => {
+        let p = self.parse_cached(sql)?;
+        let ok = p.0.extended.is_none() && matches!(&p.0.statements[..], [St::CreateTable(_)]);
+        ret!(err !ok => E::Unsupported("expected a single CREATE TABLE".into()));
+        let raw = self.txn.begin_ephemeral_internal(t, IsolationLevel::RepeatableRead, false)?;
+        let mut tx = EphemeralTxGuard::new(&self.txn, raw);
+        self.run_tx(t, db, &mut tx, &p, &[], clamp_to(t, None, p.0.max_execution_time_ms)).await?;
+        self.cat.get_table(t.tenant_id, db, name, Some(&*tx)).await?
+            .ok_or_else(|| E::Internal("missing table draft".into()))
+    };
+    @f async fn run_tx(
+        t: &TenantContext, db: &str, tx: &mut Transaction, p: &CachedPlan, ps: &[Datum], d: Duration
+    ) -> DbResult<ExecutionOutput> => {
+        let ts = tx.begin_statement_snapshot(&self.eng);
+        let res = self.exec(t, db, (ts, false, d), Some(tx), p, ps).await;
+        tx.clear_statement_snapshot();
+        res
+    };
+    @f async fn exec(
+        t: &TenantContext, db: &str, mode: (Lsn, bool, Duration), tx: Option<&mut Transaction>,
+        plan: &CachedPlan, p: &[Datum]
+    ) -> DbResult<ExecutionOutput> => {
+        let (lsn, as_of, to) = mode;
+        let scoped = self.txn.scoped_storage(t.tenant_id);
+        let qos = QueryQos::new(t, to, self.tmem.counter_for(t.tenant_id));
+        let ctx = ExecCtx {
+            engine: &self.eng, scoped: &scoped, lock_mgr: self.txn.lock_manager(),
+            catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: lsn,
+            is_as_of: as_of, blob_inline_threshold: self.cfg.1,
+            inverted_index_hint: plan.0.inverted_index_hint, view_depth: 0, trigger_depth: 0,
+            query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
+        };
+        let fut = STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
+            match &plan.0.extended {
+                Some(x) => Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await,
+                None => ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await,
             }
-            if plan.parsed.extended.is_none() && plan.parsed.statements.is_empty() {
-                return Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()));
+        }));
+        let mut out = with_timeout(to, Box::pin(fut)).await?;
+        out.executed_ddl = plan.1 == Sk::Ddl;
+        Ok(out)
+    };
+    @f async fn change_table_locks(t: &TenantContext, db: &str, stmt: &St)
+        -> DbResult<ExecutionOutput> => {
+        let ns = crate::session::ACTIVE.try_with(|_| ()).is_err();
+        ret!(err ns => E::SemanticError("LOCK/UNLOCK TABLES requires X-DB-Session-ID".into()));
+        let mut req = std::collections::BTreeMap::new();
+        let _fence = if let St::LockTables { tables } = stmt {
+            for tb in tables {
+                let name = tb.table.value.to_ascii_lowercase();
+                let mode = match tb.lock_type {
+                    LT::Read { local: false } => LockMode::Shared,
+                    LT::Write { low_priority: false } => LockMode::Exclusive,
+                    _ => return Err(E::Unsupported(format!("LOCK TABLES {tb}"))),
+                };
+                let d = tb.alias.is_some() || req.insert(name.clone(), mode).is_some();
+                ret!(err d => E::Unsupported("LOCK TABLES aliases or repeated tables".into()));
+                t.check_privilege(db, Some(&name), Privilege::Select)?;
+                let ex = mode == LockMode::Exclusive;
+                if ex { t.check_privilege(db, Some(&name), Privilege::Insert)?; }
             }
-            if plan.parsed.statements.len() > 1 {
-                return Err(DbError::SemanticError(
-                    "this operation requires a single SQL statement".into(),
-                ));
+            let mut fence = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
+            let lm = self.txn.lock_manager();
+            for (name, &mode) in &req {
+                let ex = mode == LockMode::Exclusive;
+                let s = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, ex)
+                    .await?.ok_or_else(|| E::TableNotFound(name.clone()))?;
+                let b = s.indexes.iter().any(|i| i.state == IndexState::WriteOnly);
+                ret!(err b => E::ServerBusy(format!("index build on '{name}' in progress")));
             }
-            let is_mut = matches!(plan.kind, StatementKind::Write | StatementKind::Ddl);
-            if opts.require_read_only && is_mut {
-                return Err(DbError::ServerBusy(
-                    "statement requires write admission (prepared statement changed concurrently) — retry request".into(),
-                ));
-            }
-            if is_mut && (self.engine.is_read_only() || tenant.is_read_only()) {
-                return Err(DbError::ReadOnly);
-            }
+            Some(fence)
+        } else { None };
+        crate::session::set_table_locks(db, req)?;
+        Ok(self.empty_ok())
+    };
+    @f async fn execute_plan_with_idem(
+        t: &TenantContext, opts: QueryRequestOpts, plan: Arc<CachedPlan>, p: &[Datum], idem: OutIdem
+    ) -> DbResult<ExecutionOutput> => {
+        let (mut opts, mut idem) = (opts, idem);
+        let (sid, sto) = (
+            opts.session_id.take(),
+            clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms),
+        );
+        self.with_session_to(t, sid, sto, async move {
+            let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
+            if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
+            ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok()));
+            crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+            let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
+            let busy = "statement requires write admission \
+                (prepared statement changed concurrently) — retry request";
+            ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into()));
+            if is_mut { self.check_writable(t)?; }
+            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
             if let Some(as_of) = opts.as_of_lsn {
-                return Box::pin(self.execute_as_of_plan(tenant, opts, plan, params, as_of)).await;
-            }
-            if let Some(stmt @ (Statement::LockTables { .. } | Statement::UnlockTables)) = plan.parsed.statements.first() {
-                if opts.tx_id.is_some() {
-                    return Err(DbError::Unsupported("issue LOCK/UNLOCK TABLES outside an interactive transaction".into()));
-                }
-                return tokio::time::timeout(
-                    self.effective_timeout(tenant, &opts, &plan),
-                    self.change_table_locks(tenant, &opts.database, stmt),
-                ).await.map_err(|_| DbError::LockWaitTimeout)?;
-            }
-            if let Some(tx_id) = opts.tx_id {
-                if let Some(Statement::Truncate(tr)) = plan.parsed.statements.first() {
-                    crate::executor::truncate_target(tr)?;
-                }
-                if plan.kind == StatementKind::Ddl {
-                    if self.txn_mgr.is_tx_read_only(tenant.tenant_id, tx_id).await? {
-                        return Err(DbError::ReadOnly);
-                    }
-                    self.txn_mgr.commit(tenant.tenant_id, tx_id, opts.durability, None).await?;
-                    let opts = QueryRequestOpts { tx_id: None, ..opts };
-                    return Box::pin(self.execute_ephemeral_tx_plan(tenant, opts, plan, params, idempotency)).await;
-                }
-                return Box::pin(self.execute_interactive_tx_plan(tenant, opts, plan, params, tx_id)).await;
-            }
-            if matches!(plan.kind, StatementKind::ReadOnly | StatementKind::UseDatabase) {
-                let timeout = self.effective_timeout(tenant, &opts, &plan);
-                let readable = matches!(plan.parsed.statements.first(), Some(Statement::Query(_)))
-                    .then(|| self.txn_mgr.pin_readable_snapshot(opts.min_lsn))
-                    .flatten();
-                let (already_readable, snap) = (
-                    readable.is_some(),
-                    readable.unwrap_or_else(|| self.txn_mgr.pin_read_snapshot()),
-                );
-                let snap_lsn = snap.read_ts();
-                if let Some(ref tpl) = plan.fast_read {
-                    let deadline = Instant::now() + timeout;
-                    let fast_fut = execute_fast_read(
-                        tpl,
-                        &self.engine,
-                        &self.catalog,
-                        &self.tenant_mem,
-                        tenant,
-                        &opts.database,
-                        snap_lsn,
-                        params,
-                        deadline,
-                    );
-                    let (cat_ep, _) = self.engine.tenant_catalog_meta(tenant.tenant_id);
-                    let fast_res = if tpl.needs_async_timeout(
-                        timeout,
-                        tenant.tenant_id,
-                        &opts.database,
-                        cat_ep,
-                    ) {
-                        tokio::time::timeout(timeout, fast_fut)
-                            .await
-                            .map_err(|_| {
-                                DbError::QueryLimitExceeded(
-                                    "query execution timeout exceeded".into(),
-                                )
-                            })??
-                    } else {
-                        fast_fut.await?
+                return Box::pin(async {
+                    ret!(err plan.1 != Sk::ReadOnly => E::ReadOnly);
+                    let gc = || match e.min_retained_gc_ts() {
+                        g if as_of < g => Err(E::Storage(format!(
+                            "as_of_lsn {as_of} precedes compacted GC watermark {g} \
+                             (historical MVCC versions were pruned)"
+                        ))),
+                        _ => Ok(()),
                     };
-                    if let Some(mut out) = fast_res {
-                        if already_readable {
-                            self.engine.check_readable_snapshot()?;
-                        } else {
-                            self.engine.ensure_external_read_durable(snap_lsn).await?;
-                        }
-                        out.lsn = snap_lsn;
-                        return Ok(out);
-                    }
-                }
-                let mut out = self
-                    .run_in_ctx(tenant, &opts.database, snap_lsn, false, None, &plan, params, timeout)
-                    .await?;
-                if already_readable {
-                    self.engine.check_readable_snapshot()?;
+                    gc()?;
+                    if as_of > e.visible_lsn() { e.wait_for_lsn(as_of, self.cfg.2).await?; }
+                    let mut o = self.exec(t, db, (as_of, true, to), None, &plan, p).await?;
+                    gc()?;
+                    e.ensure_external_read_durable(as_of).await?;
+                    o.lsn = as_of;
+                    Ok(o)
+                }).await;
+            }
+            if is_table_lock(&plan) {
+                let m = "issue LOCK/UNLOCK TABLES outside an interactive transaction";
+                ret!(err opts.tx_id.is_some() => E::Unsupported(m.into()));
+                let f = self.change_table_locks(t, db, &plan.0.statements[0]);
+                return tokio::time::timeout(to, f).await.map_err(|_| E::LockWaitTimeout)?;
+            }
+            let first = plan.0.statements.first();
+            if let Some(tx_id) = opts.tx_id {
+                if let Some(St::Truncate(tr)) = first { ex::truncate_target(tr)?; }
+                if plan.1 == Sk::Ddl {
+                    ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnly);
+                    txm.commit(tid, tx_id, opts.durability, None).await?;
                 } else {
-                    self.engine.ensure_external_read_durable(snap_lsn).await?;
+                    return Box::pin(async {
+                        let mut tx = tokio::time::timeout(to, txm.lock_tx(tid, tx_id))
+                            .await
+                            .map_err(|_| to_err())??;
+                        ret!(err tx.read_only && is_mut => E::ReadOnly);
+                        let sp = (tx.savepoint(), tx.lock_savepoint(), tx.named_savepoint_len());
+                        let ts = tx.begin_statement_snapshot(e);
+                        let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
+                        let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p).await;
+                        let dur = g.0.max_observed_read_ts().max(ts);
+                        g.3 = r.is_ok();
+                        drop(g);
+                        if r.is_ok() { e.ensure_external_read_durable(dur).await?; }
+                        r
+                    }).await;
                 }
-                out.lsn = snap_lsn;
+            } else if matches!(plan.1, Sk::ReadOnly | Sk::UseDatabase) {
+                let rd = matches!(first, Some(St::Query(_)))
+                    .then(|| txm.pin_readable_snapshot(opts.min_lsn)).flatten();
+                let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot()));
+                let lsn = snap.read_ts();
+                let fast = if let Some(tpl) = &plan.2 {
+                    let (c, m, dl) = (&self.cat, &self.tmem, Instant::now() + to);
+                    let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl);
+                    let ep = e.tenant_catalog_meta(tid).0;
+                    if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout(to, f).await? }
+                    else { f.await? }
+                } else { None };
+                let mut out = match fast {
+                    Some(o) => o,
+                    None => self.exec(t, db, (lsn, false, to), None, &plan, p).await?,
+                };
+                if is_rd { e.check_readable_snapshot()?; }
+                else { e.ensure_external_read_durable(lsn).await?; }
+                out.lsn = lsn;
                 return Ok(out);
             }
-            Box::pin(self.execute_ephemeral_tx_plan(tenant, opts, plan, params, idempotency)).await
-        })
-        .await
-    }
-
-    async fn change_table_locks(
-        &self,
-        tenant: &TenantContext,
-        db: &str,
-        stmt: &Statement,
-    ) -> DbResult<ExecutionOutput> {
-        use simpledb_txn::LockMode;
-        use sqlparser::ast::LockTableType;
-        if crate::session::ACTIVE.try_with(|_| ()).is_err() {
-            return Err(DbError::SemanticError(
-                "LOCK/UNLOCK TABLES requires X-DB-Session-ID".into(),
-            ));
-        }
-        if matches!(stmt, Statement::UnlockTables) {
-            crate::session::set_table_locks(db, Default::default())?;
-            return Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()));
-        }
-        let mut requested = std::collections::BTreeMap::new();
-        if let Statement::LockTables { tables } = stmt {
-            for table in tables {
-                let name = table.table.value.to_ascii_lowercase();
-                let mode = match table.lock_type {
-                    LockTableType::Read { local: false } => LockMode::Shared,
-                    LockTableType::Write {
-                        low_priority: false,
-                    } => LockMode::Exclusive,
-                    _ => return Err(DbError::Unsupported(format!("LOCK TABLES {table}"))),
-                };
-                if table.alias.is_some() || requested.insert(name.clone(), mode).is_some() {
-                    return Err(DbError::Unsupported(
-                        "LOCK TABLES aliases or repeated tables".into(),
-                    ));
+            Box::pin(async {
+                for att in 0..4u32 {
+                    let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
+                    match self.run_tx(t, db, &mut tx, &plan, p, to).await {
+                        Ok(mut out) => {
+                            let idm = idem.take().map(|(k, f)| (k, f(&out)));
+                            out.lsn = tx.commit(opts.durability, idm).await?;
+                            return Ok(out);
+                        }
+                        Err(E::WriteConflict(_)) if att < 3 => {
+                            tx.rollback();
+                            tokio::time::sleep(Duration::from_millis(5u64 << att)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
-                tenant.check_privilege(db, Some(&name), Privilege::Select)?;
-                if mode == LockMode::Exclusive {
-                    tenant.check_privilege(db, Some(&name), Privilege::Insert)?;
-                }
-            }
-        }
-        // Drain earlier writers in a fixed order. Keep all schema locks until the
-        // complete set is visible, without retaining a snapshot between requests.
-        let mut fence = EphemeralTxGuard::new(
-            &self.txn_mgr,
-            self.txn_mgr
-                .begin_ephemeral(tenant, IsolationLevel::RepeatableRead, false)?,
-        );
-        for (name, &mode) in &requested {
-            let schema = self
-                .catalog
-                .lock_table_schema(
-                    tenant.tenant_id,
-                    db,
-                    name,
-                    &mut fence,
-                    self.txn_mgr.lock_manager(),
-                    mode == LockMode::Exclusive,
-                )
-                .await?
-                .ok_or_else(|| DbError::TableNotFound(name.clone()))?;
-            if schema
-                .indexes
-                .iter()
-                .any(|i| i.state == simpledb_catalog::IndexState::WriteOnly)
-            {
-                return Err(DbError::ServerBusy(format!(
-                    "index build on '{name}' in progress"
-                )));
-            }
-        }
-        crate::session::set_table_locks(db, requested)?;
-        Ok(ExecutionOutput::empty_ok(self.engine.visible_lsn()))
-    }
-
-    async fn execute_as_of_plan(
-        &self,
-        tenant: &TenantContext,
-        opts: QueryRequestOpts,
-        plan: Arc<CachedPlan>,
-        params: &[Datum],
-        as_of: Lsn,
-    ) -> DbResult<ExecutionOutput> {
-        if plan.kind != StatementKind::ReadOnly {
-            return Err(DbError::ReadOnly);
-        }
-        let check_gc = || {
-            let g = self.engine.min_retained_gc_ts();
-            (as_of >= g).then_some(()).ok_or_else(|| {
-                DbError::Storage(format!(
-                    "as_of_lsn {as_of} precedes compacted GC watermark {g} (historical MVCC versions were pruned)"
-                ))
-            })
-        };
-        check_gc()?;
-        if as_of > self.engine.visible_lsn() {
-            self.engine
-                .wait_for_lsn(as_of, self.replica_lsn_wait_timeout)
-                .await?;
-        }
-        let timeout = self.effective_timeout(tenant, &opts, &plan);
-        let mut out = self
-            .run_in_ctx(
-                tenant,
-                &opts.database,
-                as_of,
-                true,
-                None,
-                &plan,
-                params,
-                timeout,
-            )
-            .await?;
-        check_gc()?;
-        self.engine.ensure_external_read_durable(as_of).await?;
-        out.lsn = as_of;
-        Ok(out)
-    }
-
-    async fn execute_interactive_tx_plan(
-        &self,
-        tenant: &TenantContext,
-        opts: QueryRequestOpts,
-        plan: Arc<CachedPlan>,
-        params: &[Datum],
-        tx_id: TxId,
-    ) -> DbResult<ExecutionOutput> {
-        struct Guard<'a> {
-            tx: tokio::sync::OwnedMutexGuard<simpledb_txn::Transaction>,
-            sp: usize,
-            lock_sp: usize,
-            nsp: usize,
-            lm: &'a simpledb_txn::LockManager,
-            ok: bool,
-        }
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                self.tx.clear_statement_snapshot();
-                if self.ok {
-                    self.tx.lock_log.clear();
-                } else {
-                    self.tx.rollback_statement_with_savepoints(
-                        self.sp,
-                        self.lock_sp,
-                        self.nsp,
-                        self.lm,
-                    );
-                }
-                self.tx.touch();
-            }
-        }
-        let mut tx = self.txn_mgr.lock_tx(tenant.tenant_id, tx_id).await?;
-        if tx.read_only && matches!(plan.kind, StatementKind::Write | StatementKind::Ddl) {
-            return Err(DbError::ReadOnly);
-        }
-        let (sp, lock_sp, nsp, eff_ts) = (
-            tx.savepoint(),
-            tx.lock_savepoint(),
-            tx.named_savepoint_len(),
-            tx.begin_statement_snapshot(&self.engine),
-        );
-        let mut guard = Guard {
-            tx,
-            sp,
-            lock_sp,
-            nsp,
-            lm: self.txn_mgr.lock_manager(),
-            ok: false,
-        };
-        let timeout = self.effective_timeout(tenant, &opts, &plan);
-        let res = self
-            .run_in_ctx(
-                tenant,
-                &opts.database,
-                eff_ts,
-                false,
-                Some(&mut guard.tx),
-                &plan,
-                params,
-                timeout,
-            )
-            .await
-            .map(|mut o| {
-                guard.ok = true;
-                o.executed_ddl = plan.kind == StatementKind::Ddl;
-                o
+                unreachable!()
+            }).await
+        }).await
+    };
+    @b t, db, iso, dur, stmts;
+    execute_batch_tx(key: Option<String>) => {
+        let id = key.map(|k| {
+            let b: BatchFmt = Box::new(|_: &[ExecutionOutput], _: Lsn| {
+                bytes::Bytes::from_static(b"{\"committed\":true}")
             });
-        let durable = guard.tx.max_observed_read_ts().max(eff_ts);
-        drop(guard);
-        if res.is_ok() {
-            self.engine.ensure_external_read_durable(durable).await?;
-        }
-        res
-    }
-
-    async fn execute_ephemeral_tx_plan(
-        &self,
-        tenant: &TenantContext,
-        opts: QueryRequestOpts,
-        plan: Arc<CachedPlan>,
-        params: &[Datum],
-        mut idem_opt: OutIdem,
-    ) -> DbResult<ExecutionOutput> {
-        for attempt in 0..4u32 {
-            let raw =
-                self.txn_mgr
-                    .begin_ephemeral(tenant, IsolationLevel::RepeatableRead, false)?;
-            let mut tx = EphemeralTxGuard::new(&self.txn_mgr, raw);
-            let stmt_ts = tx.begin_statement_snapshot(&self.engine);
-            let timeout = self.effective_timeout(tenant, &opts, &plan);
-            let run_res = self
-                .run_in_ctx(
-                    tenant,
-                    &opts.database,
-                    stmt_ts,
-                    false,
-                    Some(&mut tx),
-                    &plan,
-                    params,
-                    timeout,
-                )
-                .await;
-            tx.clear_statement_snapshot();
-            match run_res {
-                Ok(mut out) => {
-                    out.executed_ddl = plan.kind == StatementKind::Ddl;
-                    let idem = idem_opt.take().map(|(k, f)| (k, f(&out)));
-                    out.lsn = tx.commit(opts.durability, idem).await?;
-                    return Ok(out);
-                }
-                Err(DbError::WriteConflict(_)) if attempt < 3 => {
-                    tx.rollback();
-                    tokio::time::sleep(Duration::from_millis(5u64 << attempt)).await;
-                }
-                Err(e) => {
-                    tx.rollback();
-                    return Err(e);
-                }
-            }
-        }
-        unreachable!()
-    }
-
-    pub async fn execute_batch_tx(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        isolation: IsolationLevel,
-        durability: Durability,
-        statements: Vec<(String, Vec<Datum>)>,
-        idempotency_key: Option<String>,
-    ) -> DbResult<(Vec<ExecutionOutput>, Lsn)> {
-        let idem = idempotency_key.map(|k| {
-            (
-                k,
-                Box::new(|_: &[ExecutionOutput], _: Lsn| {
-                    bytes::Bytes::from_static(b"{\"committed\":true}")
-                }) as _,
-            )
+            (k, b)
         });
-        self.execute_batch_tx_with_idem_timeout(
-            tenant, database, isolation, durability, statements, None, idem,
-        )
-        .await
-    }
-
-    pub async fn execute_batch_tx_with_idem(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        isolation: IsolationLevel,
-        durability: Durability,
-        statements: Vec<(String, Vec<Datum>)>,
-        idempotency: BatchIdem,
-    ) -> DbResult<(Vec<ExecutionOutput>, Lsn)> {
-        self.execute_batch_tx_with_idem_timeout(
-            tenant,
-            database,
-            isolation,
-            durability,
-            statements,
-            None,
-            idempotency,
-        )
-        .await
-    }
-
+        self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, None, id).await
+    };
+    execute_batch_tx_with_idem(idem: BatchIdem) =>
+        self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, None, idem).await;
     #[allow(clippy::too_many_arguments)]
-    pub async fn execute_batch_tx_with_session(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        isolation: IsolationLevel,
-        durability: Durability,
-        statements: Vec<(String, Vec<Datum>)>,
-        timeout_ms: Option<u64>,
-        session_id: Option<uuid::Uuid>,
-        idempotency: BatchIdem,
-    ) -> DbResult<(Vec<ExecutionOutput>, Lsn)> {
-        self.with_session(
-            tenant,
-            session_id,
-            self.execute_batch_tx_with_idem_timeout(
-                tenant,
-                database,
-                isolation,
-                durability,
-                statements,
-                timeout_ms,
-                idempotency,
-            ),
-        )
-        .await
-    }
-
+    execute_batch_tx_with_session(to: Option<u64>, sid: Option<uuid::Uuid>, idem: BatchIdem) =>
+        self.with_session_to(
+            t, sid, clamp_to(t, to, None),
+            self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, to, idem)
+        ).await;
     #[allow(clippy::too_many_arguments)]
-    pub async fn execute_batch_tx_with_idem_timeout(
-        &self,
-        tenant: &TenantContext,
-        database: &str,
-        isolation: IsolationLevel,
-        durability: Durability,
-        statements: Vec<(String, Vec<Datum>)>,
-        timeout_ms: Option<u64>,
-        idempotency: BatchIdem,
-    ) -> DbResult<(Vec<ExecutionOutput>, Lsn)> {
-        if self.engine.is_read_only() || tenant.is_read_only() {
-            return Err(DbError::ReadOnly);
-        }
-        let max_ms = tenant.quota.max_query_timeout_ms.max(1);
-        let batch_timeout = Duration::from_millis(
-            timeout_ms
-                .filter(|&m| m > 0)
-                .map_or(max_ms, |m| m.min(max_ms)),
-        );
-        let batch_deadline = Instant::now() + batch_timeout;
-        let batch_qos = QueryQos::new(
-            tenant,
-            batch_timeout,
-            self.tenant_mem.counter_for(tenant.tenant_id),
-        );
-        let mut tx = EphemeralTxGuard::new(
-            &self.txn_mgr,
-            self.txn_mgr.begin_ephemeral(tenant, isolation, false)?,
-        );
-        let (snap_lsn, mut results, mut cur_db) = (
-            tx.read_ts,
-            Vec::with_capacity(statements.len()),
-            database.to_string(),
-        );
-        for (sql, mut eff_params) in statements {
-            batch_qos.check_deadline()?;
+    execute_batch_tx_with_idem_timeout(to_ms: Option<u64>, idem: BatchIdem) => {
+        self.check_writable(t)?;
+        let qos = QueryQos::new(t, clamp_to(t, to_ms, None), self.tmem.counter_for(t.tenant_id));
+        let mut tx = self.begin_eph(t, iso)?;
+        let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
+        let mut res = Vec::with_capacity(stmts.len());
+        let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
+        for (sql, mut p) in stmts {
+            qos.check_deadline()?;
             let mut plan = self.parse_cached(&sql)?;
-            if plan.parsed.extended.is_none() && plan.parsed.statements.is_empty() {
-                results.push(ExecutionOutput::empty_ok(snap_lsn));
-                continue;
-            }
-            if plan.parsed.statements.len() > 1 {
-                return Err(DbError::SemanticError(
-                    "each statement entry in /v1/tx/batch must contain a single SQL statement"
-                        .into(),
-                ));
-            }
-            let mut eff_db = cur_db.clone();
-            match self.dispatch_prepared(tenant, &cur_db, &plan, &eff_params, false)? {
-                PrepDispatch::Done => {
-                    results.push(ExecutionOutput::empty_ok(snap_lsn));
-                    continue;
+            let disp = if check_single(&plan, bm)? {
+                crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+                self.dispatch_prep(t, &cur_db, false, &plan, &p)?
+            } else { Some(None) };
+            let out = match disp {
+                Some(None) => ExecutionOutput::empty_ok(snap),
+                other => {
+                    let mut eff_db = cur_db.clone();
+                    if let Some(Some((e, b))) = other {
+                        e.6.fetch_add(1, Relaxed);
+                        (p, eff_db, plan) = (b, e.1.clone(), e.3.clone());
+                    }
+                    crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+                    let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
+                    let to = remaining_time(qos.deadline)?.min(sm);
+                    let out = self.run_tx(t, &eff_db, &mut tx, &plan, &p, to).await?;
+                    qos.try_alloc(out_mem_bytes(&out, false))?;
+                    if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
+                    out
                 }
-                PrepDispatch::Exec(entry, bound) => {
-                    entry.exec_count.fetch_add(1, Ordering::Relaxed);
-                    eff_params = bound;
-                    eff_db = entry.database.clone();
-                    plan = entry.plan.clone();
-                }
-                PrepDispatch::Normal => {}
-            }
-            let rem = batch_deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(DbError::QueryLimitExceeded(
-                    "query execution timeout exceeded".into(),
-                ));
-            }
-            let stmt_ms = plan
-                .parsed
-                .max_execution_time_ms
-                .filter(|&m| m > 0)
-                .map_or(max_ms, |m| m.min(max_ms));
-            let stmt_ts = tx.begin_statement_snapshot(&self.engine);
-            let run_res = self
-                .run_in_ctx(
-                    tenant,
-                    &eff_db,
-                    stmt_ts,
-                    false,
-                    Some(&mut tx),
-                    &plan,
-                    &eff_params,
-                    rem.min(Duration::from_millis(stmt_ms)),
-                )
-                .await;
-            tx.clear_statement_snapshot();
-            let mut out = run_res?;
-            let bytes: u64 = out
-                .rows
-                .iter()
-                .map(|r| crate::qos::approx_row_bytes(r))
-                .sum();
-            batch_qos.try_alloc(bytes.saturating_add(64))?;
-            out.executed_ddl = plan.kind == StatementKind::Ddl;
-            if let Some(ndb) = &out.new_database {
-                cur_db = ndb.clone();
-            }
-            results.push(out);
+            };
+            res.push(out);
         }
-        let idem = idempotency.map(|(k, fmt)| {
-            (
-                k,
-                fmt(&results, self.engine.visible_lsn().saturating_add(1)),
-            )
-        });
-        let commit_lsn = tx.commit(durability, idem).await?;
-        for r in &mut results {
-            r.lsn = commit_lsn;
-        }
-        Ok((results, commit_lsn))
+        let idem = idem.map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1))));
+        let lsn = tx.commit(dur, idem).await?;
+        res.iter_mut().for_each(|r| r.lsn = lsn);
+        Ok((res, lsn))
+    };
     }
 }

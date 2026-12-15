@@ -12,6 +12,7 @@ hex.workspace = true
 encoding_rs = "0.8"
 regex = "1"
 moka.workspace = true
+parking_lot.workspace = true
 bigdecimal.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

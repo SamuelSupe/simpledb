@@ -485,6 +485,7 @@ async fn bench_v20_100x_suite() {
         let plan = PartialAggPlan {
             database: "bench".into(),
             table: "hist_accounts".into(),
+            table_alias: None,
             where_sql: None,
             group_by_sql: vec![],
             group_out_names: vec![],
@@ -521,6 +522,7 @@ async fn bench_v20_100x_suite() {
             ],
             having_sql: None,
             order_by: vec![],
+            nulls_first: vec![],
             limit: None,
             offset: 0,
         };

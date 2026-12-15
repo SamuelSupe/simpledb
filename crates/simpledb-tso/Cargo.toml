@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["etcd"]
-etcd = ["dep:etcd-client"]
+etcd = ["simpledb-common/etcd", "dep:etcd-client"]
 
 [dependencies]
 async-trait.workspace = true

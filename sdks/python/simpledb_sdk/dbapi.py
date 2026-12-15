@@ -8,7 +8,17 @@ import socket
 import urllib.error
 from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from .client import QueryResult, SimpleDbClient, SimpleDbError, SimpleDbTransaction, Statement, _looks_like_write, _strip_leading_sql_noise
+from .client import (
+    QueryResult,
+    SimpleDbClient,
+    SimpleDbError,
+    SimpleDbTransaction,
+    Statement,
+    _FIRST_IDENT_RE,
+    _SQL_DELIMITERS,
+    _looks_like_write,
+    _strip_leading_sql_noise,
+)
 
 _TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, socket.timeout, http.client.HTTPException, OSError)
 
@@ -325,6 +335,28 @@ class Cursor:
         self.close()
 
 
+_NON_TX_KEYWORDS = frozenset({"CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME", "ANALYZE", "LOCK", "UNLOCK"})
+
+
+def _statement_requires_non_tx(sql: str) -> bool:
+    trimmed = _strip_leading_sql_noise(sql)
+    if not trimmed:
+        return False
+    m = _FIRST_IDENT_RE.match(trimmed)
+    return bool(m and m.group(0).upper() in _NON_TX_KEYWORDS)
+
+
+def _requires_non_tx(sql: str) -> bool:
+    start = 0
+    if ";" in sql:
+        for token in _SQL_DELIMITERS.finditer(sql):
+            if token.group() == ";":
+                if _statement_requires_non_tx(sql[start : token.start()]):
+                    return True
+                start = token.end()
+    return _statement_requires_non_tx(sql[start:])
+
+
 class Connection:
     def __init__(
         self,
@@ -376,21 +408,28 @@ class Connection:
     def _execute_raw(self, sql: str, params: List[Any]) -> Any:
         if self.read_only and _looks_like_write(sql):
             raise OperationalError("connection is read-only")
-        stripped = _strip_leading_sql_noise(sql)
-        first = stripped.split(None, 1)[0].upper() if stripped else ""
-        if self._autocommit or first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
-            if self._tx is not None and first in ("CREATE", "DROP", "ALTER", "TRUNCATE"):
+        non_tx = _requires_non_tx(sql)
+        if self._autocommit or non_tx:
+            if self._tx is not None and non_tx:
                 self.commit()
-            return self._client.query(sql, params)
-        if self._tx is None:
-            self._tx = self._client.begin_tx(read_only=self.read_only, isolation=self.isolation_level.lower().replace(" ", "_"))
-        try:
-            return self._tx.query(sql, params)
-        except SimpleDbError as err:
-            if err.http_status == 404 and (err.code == 1305 or err.sql_state == "25000") and self._tx is not None:
-                self._tx._finished = True
-                self._tx = None
-            raise
+            res = self._client.query(sql, params)
+        else:
+            if self._tx is None:
+                self._tx = self._client.begin_tx(read_only=self.read_only, isolation=self.isolation_level.lower().replace(" ", "_"))
+            try:
+                res = self._tx.query(sql, params)
+            except SimpleDbError as err:
+                if err.http_status == 404 and (err.code == 1305 or err.sql_state == "25000") and self._tx is not None:
+                    self._tx._finished = True
+                    self._tx = None
+                raise
+        new_db = getattr(res, "new_database", None) or next(
+            (r.new_database for r in reversed(getattr(res, "results", ()) or ()) if getattr(r, "new_database", None)),
+            None,
+        )
+        if new_db:
+            self._client.database = new_db
+        return res
 
     def cursor(self) -> Cursor:
         if self._closed:

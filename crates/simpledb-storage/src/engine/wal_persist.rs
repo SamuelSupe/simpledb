@@ -1,313 +1,167 @@
 use super::*;
 use crate::coord::WalUploadBackend;
+use futures::stream;
 use std::future::Future;
-type PersistResult<T> = Result<T, ConditionalPutError>;
-async fn retry<T, F: Future<Output = PersistResult<T>>>(
+
+type PRes<T> = Result<T, Cpe>;
+type PreparedWal = (PendingWal, PRes<(B, Option<Wref>)>, Instant);
+type CommitLoop = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(super) async fn retry<T, F: Future<Output = PRes<T>>>(
     inner: &PrimaryInner,
+    max: u32,
     mut attempt: impl FnMut() -> F,
-) -> PersistResult<T> {
-    for retries in 0..=4u32 {
-        if inner.check_unfenced().is_err() {
-            return Err(ConditionalPutError::AlreadyExists);
-        }
+) -> PRes<T> {
+    for r in 0..=max {
+        bail_if!(inner.check_unfenced().is_err(), Cpe::AlreadyExists);
         match attempt().await {
-            Err(ConditionalPutError::Other(_)) if retries < 4 => {
-                tokio::time::sleep(Duration::from_millis(10 << retries)).await
-            }
-            r => return r,
+            Err(Cpe::Other(_)) if r < max => tokio::time::sleep(ms(10 << r)).await,
+            res => return res,
         }
     }
     unreachable!()
 }
-struct PreparedWal {
-    pending: PendingWal,
-    data: PersistResult<(Bytes, Option<WalEntryRef>)>,
-    started: Instant,
-}
-async fn prepare(
-    mut pending: PendingWal,
-    inner: &PrimaryInner,
-    uploader: Option<&dyn WalUploadBackend>,
-) -> PreparedWal {
-    let bytes = match pending.encoded.take() {
-        Some(b) => Ok(b),
-        None => {
+def_fns! {
+    async fn prepare(mut p: PendingWal, inner: &PrimaryInner, up: Option<&dyn WalUploadBackend>) -> PreparedWal {
+        let bytes = p.2.take().map(Ok).unwrap_or_else(|| {
             let s = Instant::now();
-            let r = pending.seg.take().expect("unencoded WAL").encode();
+            let r = p.1.take().ok_or_else(|| int_err("missing unencoded WAL")).and_then(|seg| seg.encode());
             inner.commit_queue.record_encode(s);
-            r.map_err(ConditionalPutError::Other)
-        }
-    };
-    let started = Instant::now();
-    let data = match (bytes, uploader) {
-        (Ok(b), Some(u)) => retry(inner, || {
-            u.upload(&pending.wref, b.clone(), inner.writer_epoch)
-        })
-        .await
-        .map(|up| (b, Some(up))),
-        (b, _) => b.map(|b| (b, None)),
-    };
-    PreparedWal {
-        pending,
-        data,
-        started,
+            r.map_err(Cpe::Other)
+        });
+        let started = Instant::now();
+        let data = match (bytes, up) {
+            (Ok(b), Some(u)) => retry(inner, 4, || u.upload(&p.0, b.clone(), inner.writer_epoch)).await.map(|e| (b, Some(e))),
+            (b, _) => b.map(|b| (b, None)),
+        };
+        (p, data, started)
     }
-}
-async fn finish(
-    prepared: PreparedWal,
-    inner: &PrimaryInner,
-    uploader: Option<&dyn WalUploadBackend>,
-) {
-    let PreparedWal {
-        pending:
-            PendingWal {
-                wref,
-                manifest_id,
-                sync_waiters,
-                ack,
-                permits,
-                ..
-            },
-        data,
-        started,
-    } = prepared;
-    let result = match data {
-        Ok((bytes, uploaded)) => {
-            let res = if let Some(entry) = uploaded {
-                let u = uploader.expect("backend");
-                retry(inner, || u.publish(&entry, inner.writer_epoch)).await
-            } else if inner.core.cfg.replicated_wal
-                && (inner.core.cfg.wal_voters.is_none() || ack.is_none())
-            {
-                let b = inner
-                    .meta_backend
-                    .replicated_backend()
-                    .expect("replicated backend");
-                retry(inner, || {
-                    b.replicate(&wref, bytes.clone(), inner.writer_epoch)
-                })
-                .await
-            } else {
-                retry(inner, || {
-                    inner
-                        .meta_backend
-                        .commit_wal_segment(&wref, bytes.clone(), inner.writer_epoch)
-                })
-                .await
-            };
-            res.and_then(|()| {
-                if inner.check_unfenced().is_err() {
-                    Err(ConditionalPutError::AlreadyExists)
-                } else {
-                    Ok(bytes)
-                }
-            })
+    async fn finish(((wref, _, _, mid, sync_w, ack, permits), data, started): PreparedWal, inner: &PrimaryInner, up: Option<&dyn WalUploadBackend>) {
+        let res = match data {
+            Ok((bytes, uploaded)) => {
+                let (ep, cfg) = (inner.writer_epoch, &inner.core.cfg);
+                let r = if let Some(entry) = uploaded {
+                    match up {
+                        Some(u) => retry(inner, 4, || u.publish(&entry, ep)).await,
+                        None => Err(Cpe::Other(int_err("missing WAL upload backend"))),
+                    }
+                } else if cfg.replicated_wal && (cfg.wal_voters.is_none() || ack.is_none()) {
+                    match inner.meta_backend.replicated_backend() {
+                        Some(b) => retry(inner, 4, || b.replicate(&wref, bytes.clone(), ep)).await,
+                        None => Err(Cpe::Other(int_err("missing replicated WAL backend"))),
+                    }
+                } else { retry(inner, 4, || inner.meta_backend.commit_wal_segment(&wref, bytes.clone(), ep)).await };
+                r.and_then(|()| inner.check_unfenced().map(|()| bytes).map_err(|_| Cpe::AlreadyExists))
+            }
+            Err(e) => Err(e),
+        };
+        (inner.commit_queue.record_persist(started, res.is_ok()), drop(permits));
+        when!(matches!(res, Err(Cpe::AlreadyExists)) => inner.fenced.store(true, REL));
+        if let Some(tx) = ack {
+            when!(res.is_err() => inner.durable_notify.notify_waiters());
+            let _ = tx.send(res.map(|_| ()));
+            return;
         }
-        Err(e) => Err(e),
-    };
-    inner.commit_queue.record_persist(started, result.is_ok());
-    drop(permits);
-    if matches!(result, Err(ConditionalPutError::AlreadyExists)) {
-        inner.fenced.store(true, Ordering::Release);
-    }
-    if let Some(tx) = ack {
-        if result.is_err() {
-            inner.durable_notify.notify_waiters();
-        }
-        let _ = tx.send(result.map(|_| ()));
-        return;
-    }
-    match result {
-        Ok(bytes) => {
-            inner.publish_durable_wal(
-                wref.wal_seq,
-                wref.max_ts,
-                wref.commit_unix_ms,
-                manifest_id,
-                bytes,
-            );
-            let confirmed = sync_waiters
-                .into_iter()
-                .map(|(tx, ts)| usize::from(tx.send(Ok(ts)).is_ok()))
-                .sum();
-            inner.commit_queue.record_sync_confirmed(confirmed);
-        }
-        Err(err) => {
-            tracing::error!(
-                wal_seq = wref.wal_seq,
-                "pipelined WAL persist failed; fencing primary"
-            );
-            inner.fenced.store(true, Ordering::Release);
-            inner.durable_notify.notify_waiters();
-            let e = match err {
-                ConditionalPutError::AlreadyExists => DbError::WriterFenced,
-                ConditionalPutError::Other(e) => e,
-            };
-            for (tx, _) in sync_waiters {
-                let _ = tx.send(Err(e.clone()));
+        match res {
+            Ok(bytes) => {
+                inner.publish_durable_wal(wref.wal_seq, wref.max_ts, wref.commit_unix_ms, mid, bytes);
+                inner.commit_queue.record_sync_confirmed(sync_w.into_iter().map(|(tx, ts)| usize::from(tx.send(Ok(ts)).is_ok())).sum());
+            }
+            Err(err) => {
+                tracing::error!(wal_seq = wref.wal_seq, "pipelined WAL persist failed; fencing primary");
+                inner.fence_and_notify();
+                fail_waiters(sync_w, &pick!(let Cpe::Other(e) = err => e ; E::WriterFenced));
             }
         }
     }
-}
-type CommitLoop = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
-pub(super) async fn prepare_worker(
-    meta: Arc<dyn MetadataCommitBackend>,
-) -> DbResult<oneshot::Sender<CommitLoop>> {
-    let ((prepared, ready), (start, receive)) =
-        (oneshot::channel(), oneshot::channel::<CommitLoop>());
-    std::thread::Builder::new()
-        .name("simpledb-wal".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = prepared.send(Err(DbError::Storage(format!("WAL runtime: {e}"))));
-                    return;
-                }
+    pub(super) async fn prepare_worker(meta: Arc<dyn Mcb>) -> R<oneshot::Sender<CommitLoop>> {
+        let ((ptx, prx), (stx, srx)) = (oneshot::channel(), oneshot::channel::<CommitLoop>());
+        std::thread::Builder::new().name("simpledb-wal".into()).spawn(move || {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Err(e) => _ = ptx.send(Err(sto(format!("WAL runtime: {e}")))),
+                Ok(rt) => rt.block_on(async move {
+                    let res = match meta.replicated_backend() { Some(b) => b.check_members().await, None => Err(sto("replicated WAL requires etcd full")) };
+                    if ptx.send(res).is_ok() && let Ok(c) = srx.await { c.await; }
+                }),
+            }
+        }).map_err(|e| sto(format!("start WAL worker: {e}")))?;
+        prx.await.map_err(|_| int_err("WAL worker stopped before open"))??;
+        Ok(stx)
+    }
+    pub(super) async fn run_archiver(weak: Weak<PrimaryInner>) {
+        let (poll, coal, mut delay) = (ms(150), ms(750), ms(150));
+        loop {
+            tokio::time::sleep(delay).await;
+            let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => break);
+            let b = some_or!(inner.meta_backend.replicated_backend() => break);
+            let s = Instant::now();
+            delay = match b.archive(inner.writer_epoch).await {
+                Ok(p) if p.remaining > 0 || (p.archived > 0 && s.elapsed() >= coal) => Duration::ZERO,
+                Ok(p) if p.archived >= 12 => coal,
+                Ok(_) => poll,
+                Err(E::WriterFenced) => { inner.fenced.store(true, REL); break; }
+                Err(e) => { tracing::warn!("WAL archive deferred: {e}"); ms(500) }
             };
-            rt.block_on(async move {
-                let res = match meta.replicated_backend() {
-                    Some(b) => b.check_members().await,
-                    None => Err(DbError::Storage("replicated WAL requires etcd full".into())),
-                };
-                if prepared.send(res).is_ok()
-                    && let Ok(commits) = receive.await
-                {
-                    commits.await;
-                }
-            });
-        })
-        .map_err(|e| DbError::Storage(format!("start WAL worker: {e}")))?;
-    ready
-        .await
-        .map_err(|_| DbError::Internal("WAL worker stopped before open".into()))??;
-    Ok(start)
-}
-pub(super) async fn run(inner: Arc<PrimaryInner>, mut rx: mpsc::Receiver<PersistJob>) {
-    let limit = inner.core.cfg.wal_upload_concurrency;
+        }
+    }
+    pub(super) async fn run_indexer(weak: Weak<PrimaryInner>) {
+        let (mut next, mut pub_seq, batch) = (Instant::now(), 0u64, (2 * crate::wal_archive::PAGE) as u64);
+        loop {
+            tokio::time::sleep(ms(10)).await;
+            let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => break);
+            let b = some_or!(inner.meta_backend.replicated_backend() => break);
+            let dur = inner.p(P_DUR_WAL);
+            cont_if!(Instant::now() < next && dur.saturating_sub(pub_seq) < batch);
+            match b.publish_prefix(inner.writer_epoch, true).await {
+                Ok(()) => (pub_seq, next) = (dur, Instant::now() + ms(250)),
+                Err(E::WriterFenced) => { inner.fence_and_notify(); break; }
+                Err(e) => { tracing::warn!(error = %e, "WAL index publication deferred"); tokio::time::sleep(ms(70)).await; }
+            }
+        }
+    }
+    pub(super) async fn run(inner: Arc<PrimaryInner>, mut rx: mpsc::Receiver<PersistJob>) {
+    let mut fg = FenceGuard::new(inner.clone());
+    let lim = inner.core.cfg.wal_upload_concurrency;
     // BUG-96: never bypass replicated_wal / wal_voters via the parallel S3 uploader path.
-    let uploader = (!inner.core.cfg.replicated_wal && limit > 1)
-        .then(|| inner.meta_backend.wal_upload_backend())
-        .flatten();
+    let up = (!inner.core.cfg.replicated_wal && lim > 1)
+        .then(|| inner.meta_backend.wal_upload_backend()).flatten();
     let inner = &*inner;
-    if uploader.is_none() {
+    if up.is_none() {
         while let Some(job) = rx.recv().await {
             match job {
                 PersistJob::Wal(p) => finish(prepare(p, inner, None).await, inner, None).await,
                 PersistJob::Drain(done) => {
-                    if inner.core.cfg.wal_voters.is_some()
+                    let res = if inner.core.cfg.wal_voters.is_some()
                         && let Some(b) = inner.meta_backend.replicated_backend()
                         && let Err(e) = b.publish_prefix(inner.writer_epoch, false).await
                     {
                         tracing::error!(%e, "cannot drain direct WAL index");
-                        inner.fenced.store(true, Ordering::Release);
-                        inner.durable_notify.notify_waiters();
-                    }
-                    let _ = done.send(());
+                        inner.fence_and_notify();
+                        Err(E::WriterFenced)
+                    } else {
+                        Ok(())
+                    };
+                    let _ = done.send(res);
                 }
             }
         }
+        fg.disarm();
         return;
     }
-    let (ready, mut prepared) = mpsc::channel(limit);
+    let (ready, mut prepared) = mpsc::channel(lim);
     let upload = async move {
         let jobs = stream::unfold(rx, |mut rx| async { rx.recv().await.map(|j| (j, rx)) });
-        let ordered = jobs
-            .map(|job| async move {
-                match job {
-                    PersistJob::Wal(p) => Ok(prepare(p, inner, uploader).await),
-                    PersistJob::Drain(d) => Err(d),
-                }
-            })
-            .buffered(limit);
+        let ordered = jobs.map(|job| async move {
+            match job { PersistJob::Wal(p) => Ok(prepare(p, inner, up).await), PersistJob::Drain(d) => Err(d) }
+        }).buffered(lim);
         futures::pin_mut!(ordered);
-        while let Some(job) = ordered.next().await {
-            if ready.send(job).await.is_err() {
-                break;
-            }
-        }
+        while let Some(job) = ordered.next().await { brk_if!(ready.send(job).await.is_err()); }
     };
     let publish = async move {
         while let Some(job) = prepared.recv().await {
-            match job {
-                Ok(wal) => finish(wal, inner, uploader).await,
-                Err(d) => {
-                    let _ = d.send(());
-                }
-            }
+            match job { Ok(w) => finish(w, inner, up).await, Err(d) => _ = d.send(Ok(())) }
         }
     };
     tokio::join!(upload, publish);
-}
-pub(super) async fn run_archiver(weak: std::sync::Weak<PrimaryInner>) {
-    const POLL: Duration = Duration::from_millis(150);
-    const COALESCE: Duration = Duration::from_millis(750);
-    let mut delay = POLL;
-    loop {
-        tokio::time::sleep(delay).await;
-        let Some(inner) = weak.upgrade() else {
-            break;
-        };
-        if inner.shutdown.load(Ordering::Acquire) || inner.check_unfenced().is_err() {
-            break;
-        }
-        let Some(b) = inner.meta_backend.replicated_backend() else {
-            break;
-        };
-        let started = Instant::now();
-        delay = match b.archive(inner.writer_epoch).await {
-            Ok(p) if p.remaining > 0 || (p.archived > 0 && started.elapsed() >= COALESCE) => {
-                Duration::ZERO
-            }
-            Ok(p) if p.archived >= 12 => COALESCE,
-            Ok(_) => POLL,
-            Err(DbError::WriterFenced) => {
-                inner.fenced.store(true, Ordering::Release);
-                break;
-            }
-            Err(e) => {
-                tracing::warn!("WAL archive deferred: {e}");
-                Duration::from_millis(500)
-            }
-        };
-    }
-}
-pub(super) async fn run_indexer(weak: std::sync::Weak<PrimaryInner>) {
-    let (mut next_barrier, mut published) = (Instant::now(), 0u64);
-    loop {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let Some(inner) = weak.upgrade() else {
-            break;
-        };
-        if inner.shutdown.load(Ordering::Acquire) || inner.check_unfenced().is_err() {
-            break;
-        }
-        let Some(b) = inner.meta_backend.replicated_backend() else {
-            break;
-        };
-        let durable = inner.durable_wal_seq.load(Ordering::Acquire);
-        if Instant::now() < next_barrier
-            && durable.saturating_sub(published) < (2 * crate::wal_archive::PAGE) as u64
-        {
-            continue;
-        }
-        match b.publish_prefix(inner.writer_epoch, true).await {
-            Ok(()) => {
-                published = durable;
-                next_barrier = Instant::now() + Duration::from_millis(250);
-            }
-            Err(DbError::WriterFenced) => {
-                inner.fenced.store(true, Ordering::Release);
-                inner.durable_notify.notify_waiters();
-                break;
-            }
-            Err(e) => {
-                tracing::warn!(error=%e, "WAL index publication deferred");
-                tokio::time::sleep(Duration::from_millis(70)).await;
-            }
-        }
+    fg.disarm();
     }
 }

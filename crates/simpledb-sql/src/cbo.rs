@@ -1,34 +1,40 @@
+use self::{estimate_eq_selectivity as eq_sel, estimate_range_selectivity as rng_sel};
 use crate::expr::normalize_datum_for_collation;
-use crate::planner::{
-    AccessPath, RangeBound, collect_and_conjuncts, exact_eq_cast_for_collation,
-    extract_inverted_preds, find_col_eq_for, find_col_in_list_for, find_col_range_for,
-    find_expr_sql_eq, is_col_ref_for, match_col_sequence_bounds, match_col_sequence_in_list,
-    match_multivalued_bounds, unique_btree_null_complete,
-};
+use crate::planner::{AccessPath::*, RangeBound::*, *};
 use dashmap::{DashMap, DashSet};
-use simpledb_catalog::{
-    CatalogManager, ColumnStats, HistBucket, IndexDef, IndexKind, IndexState, TableSchema,
-    TableStats, TenantRegistry,
+use simpledb_catalog::*;
+use simpledb_common::codec::{
+    StoredCell::Inline, decode_row_cells_bytes, encode_table_row_prefix, prefix_end,
 };
-use simpledb_common::codec::{decode_row_cells_bytes, encode_table_row_prefix, prefix_end};
-use simpledb_common::{
-    Datum, DbResult, Lsn, Row, TableId, TenantId, TenantStatus, now_unix_secs, splitmix64,
-};
+use simpledb_common::{TenantStatus::Active, *};
 use simpledb_storage::{StorageEngine, TenantScopedStorage};
 use simpledb_txn::TxnManager;
 use sqlparser::ast::{BinaryOperator, Expr};
-use std::cmp::Ordering;
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 pub const MAX_STATS_SAMPLE_ROWS: usize = 4_096;
-const MAX_MCV_ITEMS: usize = 8;
-const MAX_HIST_BUCKETS: usize = 32;
-const COST_SEQ_ROW: f64 = 1.0;
-const COST_PK_RANGE_ROW: f64 = 0.55;
-const COST_INDEX_SEEK: f64 = 4.0;
-const COST_INDEX_ROW: f64 = 0.6;
-const COST_RANDOM_FETCH: f64 = 4.0;
+macro_rules! go {
+    (ret let $p:pat = $e:expr => $v:expr) => { if let $p = $e { return $v; } };
+    (ret $c:expr => $v:expr) => { if $c { return $v; } };
+    (some $e:expr => $v:expr) => { match $e { Some(x) => x, None => return $v } };
+    (iff $c:expr => $t:expr, $f:expr) => { if $c { $t } else { $f } };
+    (mk $($t:ident)::+ => $($f:ident $(: $v:expr)?),* $(,)?) => { $($t)::+ { $($f $(: $v)?),* } };
+}
+macro_rules! fns {
+    () => {};
+    ($(#[$m:meta])* $v:vis fn $n:ident $(<$($lt:lifetime),*>)? ($($p:tt)*) $(-> $r:ty)?
+        => $b:block; $($t:tt)*) => {
+        $(#[$m])* $v fn $n $(<$($lt),*>)? ($($p)*) $(-> $r)? $b
+        fns!($($t)*);
+    };
+    ($(#[$m:meta])* $v:vis async fn $n:ident ($($p:tt)*) $(-> $r:ty)?
+        => $b:block; $($t:tt)*) => {
+        $(#[$m])* $v async fn $n ($($p)*) $(-> $r)? $b
+        fns!($($t)*);
+    };
+}
 #[derive(Debug, Clone)]
 pub struct CboAccessChoice {
     pub path: AccessPath,
@@ -48,945 +54,428 @@ pub enum PhysicalJoinKind {
     },
     NestedLoop,
 }
+type Ak = (TenantId, String, TableId);
+type Gates = (Option<Weak<TxnManager>>, Option<Weak<TenantRegistry>>);
+type Stats<'a> = Option<&'a TableStats>;
+type Bounds<'a> = (&'a RangeBound<Datum>, &'a RangeBound<Datum>);
 #[derive(Default)]
-pub struct AutoAnalyzeTracker {
-    mutations: DashMap<(TenantId, String, TableId), (AtomicU64, AtomicU64)>,
-    in_flight: DashSet<(TenantId, String, TableId)>,
-    txn_mgr: Option<Weak<TxnManager>>,
-    tenants: Option<Weak<TenantRegistry>>,
-}
+pub struct AutoAnalyzeTracker(DashMap<Ak, (AtomicU64, AtomicU64)>, DashSet<Ak>, Gates);
 impl AutoAnalyzeTracker {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-    pub fn new_with_gates(txn_mgr: &Arc<TxnManager>, tenants: &Arc<TenantRegistry>) -> Arc<Self> {
-        Arc::new(Self {
-            mutations: DashMap::new(),
-            in_flight: DashSet::new(),
-            txn_mgr: Some(Arc::downgrade(txn_mgr)),
-            tenants: Some(Arc::downgrade(tenants)),
-        })
-    }
-    pub fn remove_tenant(&self, tid: TenantId) {
-        self.mutations.retain(|(t, _, _), _| *t != tid);
-        self.in_flight.retain(|(t, _, _)| *t != tid);
-    }
-    pub fn remove_table(&self, tid: TenantId, table_id: TableId) {
-        self.mutations
-            .retain(|(t, _, tb), _| !(*t == tid && *tb == table_id));
-        self.in_flight
-            .retain(|(t, _, tb)| !(*t == tid && *tb == table_id));
-    }
+    fns! {
+    pub fn new() -> Arc<Self> => { Arc::new(Self::default()) };
+    pub fn new_with_gates(tm: &Arc<TxnManager>, tn: &Arc<TenantRegistry>) -> Arc<Self> => {
+        let g = (Some(Arc::downgrade(tm)), Some(Arc::downgrade(tn)));
+        Arc::new(Self(DashMap::new(), DashSet::new(), g))
+    };
+    pub fn remove_tenant(&self, tid: TenantId) => {
+        self.0.retain(|k, _| k.0 != tid);
+        self.1.retain(|k| k.0 != tid);
+    };
+    pub fn remove_table(&self, tid: TenantId, table_id: TableId) => {
+        self.0.retain(|k, _| (k.0, k.2) != (tid, table_id));
+        self.1.retain(|k| (k.0, k.2) != (tid, table_id));
+    };
     pub fn record_write_and_maybe_spawn(
-        self: &Arc<Self>,
-        engine: Arc<dyn StorageEngine>,
-        catalog: Arc<CatalogManager>,
-        tid: TenantId,
-        database: &str,
-        schema: Arc<TableSchema>,
-        rows_delta: u64,
-    ) {
-        if engine.is_read_only() || rows_delta == 0 {
-            return;
-        }
-        let (db_lower, key) = (
-            database.to_ascii_lowercase(),
-            (tid, database.to_ascii_lowercase(), schema.table_id),
-        );
-        let entry = self
-            .mutations
-            .entry(key.clone())
-            .or_insert_with(|| (AtomicU64::new(0), AtomicU64::new(256)));
-        let total = entry
-            .0
-            .fetch_add(rows_delta, AtomicOrdering::Relaxed)
-            .saturating_add(rows_delta);
-        if total < entry.1.load(AtomicOrdering::Relaxed).max(256)
-            || !self.in_flight.insert(key.clone())
-        {
-            return;
-        }
-        entry.0.store(0, AtomicOrdering::Relaxed);
-        drop(entry);
-        let tracker = self.clone();
+        self: &Arc<Self>, eng: Arc<dyn StorageEngine>, cat: Arc<CatalogManager>,
+        tid: TenantId, database: &str, sc: Arc<TableSchema>, rows_delta: u64,
+    ) => {
+        go!(ret eng.is_read_only() || rows_delta == 0 => ());
+        let (key, tr) = ((tid, database.to_ascii_lowercase(), sc.table_id), self.clone());
+        let e = self.0.entry(key.clone()).or_insert_with(|| (0.into(), 256.into()));
+        let tot = e.0.fetch_add(rows_delta, Relaxed).saturating_add(rows_delta);
+        go!(ret tot < e.1.load(Relaxed).max(256) || !self.1.insert(key.clone()) => ());
+        e.0.store(0, Relaxed);
+        drop(e);
         tokio::spawn(async move {
-            let tm_opt = tracker.txn_mgr.as_ref().and_then(Weak::upgrade);
-            let _wgate = match &tm_opt {
-                Some(tm) => Some(tm.acquire_tenant_write_gate(tid).await),
-                None => None,
-            };
-            let active = match tracker.tenants.as_ref().and_then(Weak::upgrade) {
-                Some(tr) => tr.list_tenants().await.ok().is_none_or(|ms| {
-                    ms.iter()
-                        .find(|m| m.tenant_id == tid)
-                        .is_none_or(|m| m.status == TenantStatus::Active)
-                }),
-                None => true,
-            };
-            if active
-                && catalog
-                    .get_table_arc(tid, &db_lower, &schema.name, None)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.table_id == schema.table_id)
-                && let Ok(stats) =
-                    compute_table_stats_storage(&engine, tid, &schema, engine.visible_lsn(), None)
-                        .await
-            {
-                let cids: Vec<u16> = schema.columns.iter().map(|c| c.col_id).collect();
-                let saved = match &tm_opt {
-                    Some(tm) => catalog
-                        .save_table_stats_checked(
-                            tid,
-                            &schema.name,
-                            &cids,
-                            stats,
-                            tm.lock_manager(),
-                        )
-                        .await
-                        .ok()
-                        .flatten(),
-                    None => catalog.save_table_stats(tid, stats).await.ok(),
-                };
-                if let Some(st) = saved
-                    && let Some(e) = tracker.mutations.get(&key)
-                {
-                    e.1.store((st.row_count / 5).max(256), AtomicOrdering::Relaxed);
-                }
+            struct Guard(Arc<AutoAnalyzeTracker>, Ak);
+            impl Drop for Guard {
+                fn drop(&mut self) { self.0.1.remove(&self.1); }
             }
-            tracker.in_flight.remove(&key);
+            let _g = Guard(tr.clone(), key.clone());
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                try_auto_analyze(&tr, eng, cat, &key, sc),
+            ).await;
         });
+    };
     }
 }
+fns! {
+async fn tenant_active(tr: &AutoAnalyzeTracker, tid: TenantId) -> bool => {
+    if let Some(r) = tr.2.1.as_ref().and_then(Weak::upgrade)
+        && let Ok(ms) = r.list_tenants_arc().await
+    { !ms.iter().any(|m| m.tenant_id == tid && m.status != Active) } else { true }
+};
+async fn try_auto_analyze(
+    tr: &AutoAnalyzeTracker, eng: Arc<dyn StorageEngine>, cat: Arc<CatalogManager>,
+    key: &Ak, sc: Arc<TableSchema>,
+) => {
+    let (tid, tm) = (key.0, tr.2.0.as_ref().and_then(Weak::upgrade));
+    go!(ret !tenant_active(tr, tid).await => ());
+    let cur = cat.get_table_arc(tid, &key.1, &sc.name, None).await.ok().flatten();
+    go!(ret cur.is_none_or(|c| c.table_id != sc.table_id) => ());
+    let s = compute_table_stats_storage(&eng, tid, &sc, eng.visible_lsn(), None).await;
+    let st = go!(some s.ok() => ());
+    let sv = match &tm {
+        Some(t) => {
+            let _g = t.acquire_tenant_write_gate(tid).await;
+            go!(ret !tenant_active(tr, tid).await => ());
+            let cur = cat.get_table_arc(tid, &key.1, &sc.name, None).await.ok().flatten();
+            go!(ret cur.is_none_or(|c| c.table_id != sc.table_id) => ());
+            let cs: Vec<_> = sc.columns.iter().map(|c| c.col_id).collect();
+            cat.save_table_stats_checked(tid, &sc.name, &cs, st, t.lock_manager())
+                .await.ok().flatten()
+        }
+        None => cat.save_table_stats(tid, st).await.ok(),
+    };
+    if let Some((s, e)) = sv.zip(tr.0.get(key)) { e.1.store((s.row_count / 5).max(256), Relaxed); }
+};
 pub async fn compute_table_stats_storage(
-    engine: &Arc<dyn StorageEngine>,
-    tid: TenantId,
-    schema: &TableSchema,
-    snapshot_lsn: Lsn,
+    engine: &Arc<dyn StorageEngine>, tid: TenantId, schema: &TableSchema, lsn: Lsn,
     tx: Option<&simpledb_txn::Transaction>,
-) -> DbResult<TableStats> {
-    let (scoped, pfx) = (
-        TenantScopedStorage::new(engine.clone(), tid),
-        encode_table_row_prefix(tid, schema.table_id),
-    );
-    let end = prefix_end(&pfx).unwrap();
-    let decode_inline = |raw: &bytes::Bytes| -> DbResult<Row> {
-        let mut row = vec![Datum::Null; schema.columns.len()];
-        for (i, cell) in decode_row_cells_bytes(raw)?
-            .into_iter()
-            .enumerate()
-            .take(schema.columns.len())
-        {
-            if let simpledb_common::codec::StoredCell::Inline(d) = cell {
-                row[i] = d;
-            }
-        }
-        Ok(row)
-    };
-    let (mut sample, mut rng, mut total_rows, mut capped) = (
-        Vec::with_capacity(MAX_STATS_SAMPLE_ROWS.min(256)),
-        0x9e37_79b9_7f4a_7c15u64 ^ (schema.table_id as u64) ^ snapshot_lsn,
-        0u64,
-        false,
-    );
-    const MAX_SCAN_ROWS: u64 = 131_072;
+) -> DbResult<TableStats> => {
+    let sc = TenantScopedStorage::new(engine.clone(), tid);
+    let pfx = encode_table_row_prefix(tid, schema.table_id);
+    let (end, nc) = (prefix_end(&pfx).unwrap(), schema.columns.len());
+    let (mut sample, mut total) = (Vec::with_capacity(256), 0u64);
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ (schema.table_id as u64) ^ lsn;
     let mut feed = |v: &bytes::Bytes| -> DbResult<bool> {
-        let idx = total_rows as usize;
-        total_rows += 1;
-        if idx < MAX_STATS_SAMPLE_ROWS {
-            sample.push(decode_inline(v)?);
-        } else {
-            let r = (splitmix64(&mut rng) as usize) % (idx + 1);
-            if r < MAX_STATS_SAMPLE_ROWS {
-                sample[r] = decode_inline(v)?;
-            }
+        let (i, n) = (total as usize, MAX_STATS_SAMPLE_ROWS);
+        total += 1;
+        let d = go!(iff i < n => i, (splitmix64(&mut rng) as usize) % (i + 1));
+        if d < n {
+            let f = |c| if let Inline(x) = c { x } else { Datum::Null };
+            let mut r: Row = decode_row_cells_bytes(v)?.into_iter().take(nc).map(f).collect();
+            r.resize(nc, Datum::Null);
+            go!(iff d < sample.len() => sample[d] = r, sample.push(r));
         }
-        Ok(total_rows < MAX_SCAN_ROWS)
+        Ok(total < 131_072)
     };
-    let use_tx = tx.filter(|t| !t.write_buffer.is_empty());
-    if use_tx.is_none()
-        && let Some(res) =
-            scoped.try_visit_memtable_puts(&pfx, &end, snapshot_lsn, &mut |_, v| feed(v))
-    {
-        res?;
-    } else {
-        let mut cursor = pfx.clone();
-        loop {
-            let page = match use_tx {
-                Some(t) => {
-                    t.scan_at_limit(&scoped, &cursor, &end, snapshot_lsn, 1024)
-                        .await?
-                }
-                None => scoped.scan_limit(&cursor, &end, snapshot_lsn, 1024).await?,
+    let utx = tx.filter(|t| !t.write_buffer.is_empty());
+    if utx.is_none()
+        && let Some(r) = sc.try_visit_memtable_puts(&pfx, &end, lsn, &mut |_, v| feed(v))
+    { r?; } else {
+        let (mut cur, mut ok) = (Some(pfx.clone()), true);
+        let nxt = |lk: bytes::Bytes| bytes::Bytes::from([&lk[..], &[0u8][..]].concat());
+        while let Some(k) = cur.take() {
+            let pg = match utx {
+                Some(t) => t.scan_at_limit(&sc, &k, &end, lsn, 1024).await?,
+                None => sc.scan_limit(&k, &end, lsn, 1024).await?,
             };
-            if page.is_empty() {
-                break;
-            }
-            let (is_last, last_key) = (page.len() < 1024, page.last().unwrap().0.clone());
-            for (_, v) in page {
-                if !feed(&v)? {
-                    capped = true;
-                    break;
-                }
-            }
-            if is_last || capped {
-                break;
-            }
-            let mut next = bytes::BytesMut::with_capacity(last_key.len() + 1);
-            next.extend_from_slice(&last_key);
-            next.extend_from_slice(&[0]);
-            cursor = next.freeze();
+            let (done, last) = (pg.len() < 1024, pg.last().map(|(k, _)| k.clone()));
+            for (_, v) in pg { ok = ok && feed(&v)?; }
+            cur = last.filter(|_| !done && ok).map(nxt);
         }
     }
-    if total_rows >= MAX_SCAN_ROWS {
-        capped = true;
-    }
-    Ok(build_table_stats_from_sample(
-        schema,
-        if capped {
-            total_rows.max(scoped.approx_range_entries(&pfx, &end))
-        } else {
-            total_rows
-        },
-        snapshot_lsn,
-        &sample,
-    ))
-}
+    let n = go!(iff total < 131_072 => total, total.max(sc.approx_range_entries(&pfx, &end)));
+    Ok(build_table_stats_from_sample(schema, n, lsn, &sample))
+};
 pub async fn analyze_table_storage(
-    engine: &Arc<dyn StorageEngine>,
-    catalog: &Arc<CatalogManager>,
-    tid: TenantId,
-    schema: &TableSchema,
-    snapshot_lsn: Lsn,
-) -> DbResult<Arc<TableStats>> {
-    catalog
-        .save_table_stats(
-            tid,
-            compute_table_stats_storage(engine, tid, schema, snapshot_lsn, None).await?,
-        )
-        .await
-}
+    eng: &Arc<dyn StorageEngine>, cat: &Arc<CatalogManager>,
+    tid: TenantId, sc: &TableSchema, lsn: Lsn,
+) -> DbResult<Arc<TableStats>> => {
+    cat.save_table_stats(tid, compute_table_stats_storage(eng, tid, sc, lsn, None).await?).await
+};
 pub fn build_table_stats_from_sample(
-    schema: &TableSchema,
-    total_rows: u64,
-    analyzed_lsn: Lsn,
-    sample: &[Row],
-) -> TableStats {
-    let (sample_rows, mut columns) = (
-        sample.len() as u64,
-        HashMap::with_capacity(schema.columns.len()),
-    );
-    for (ci, col) in schema.visible_columns() {
-        let (mut null_count, mut non_nulls, mut freqs) = (
-            0u64,
-            Vec::with_capacity(sample.len()),
-            HashMap::<Datum, u64>::new(),
-        );
-        for row in sample {
-            let val = row.get(ci).cloned().unwrap_or(Datum::Null);
-            if val.is_null() {
-                null_count += 1;
-            } else {
-                let norm = normalize_datum_for_collation(&val, col.collation);
-                *freqs.entry(norm.clone()).or_insert(0) += 1;
-                non_nulls.push(norm);
-            }
+    s: &TableSchema, tr: u64, analyzed_lsn: Lsn, sample: &[Row],
+) -> TableStats => {
+    let (sr, mut columns) = (sample.len() as u64, HashMap::with_capacity(s.columns.len()));
+    let sc = if sr > 0 { tr as f64 / sr as f64 } else { 1.0 };
+    for (ci, col) in s.visible_columns() {
+        let (mut nn, mut fq) = (Vec::with_capacity(sample.len()), HashMap::new());
+        for v in sample.iter().filter_map(|r| r.get(ci).filter(|v| !v.is_null())) {
+            let norm = normalize_datum_for_collation(v, col.collation);
+            *fq.entry(norm.clone()).or_insert(0u64) += 1;
+            nn.push(norm);
         }
-        let sample_distinct = freqs.len() as u64;
-        let est_ndv = if total_rows <= sample_rows || sample_rows == 0 {
-            sample_distinct
-        } else {
-            let f1 = freqs.values().filter(|&&c| c == 1).count() as f64;
-            (((sample_distinct as f64) + f1 * (total_rows as f64 / sample_rows as f64 - 1.0) * 0.7)
-                .round() as u64)
-                .clamp(sample_distinct, total_rows)
+        let (null_count, sd) = ((sample.len() - nn.len()) as u64, fq.len() as u64);
+        let ndv = go!(iff tr <= sr || sr == 0 => sd, {
+            let f1 = fq.values().filter(|&&c| c == 1).count() as f64;
+            ((sd as f64 + f1 * (sc - 1.0) * 0.7).round() as u64).clamp(sd, tr)
+        });
+        let mut mcv: Vec<_> = fq.into_iter().collect();
+        mcv.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp_total(&b.0)));
+        mcv.retain(|(_, c)| *c >= 2 || sd <= 8);
+        mcv.truncate(8);
+        nn.sort_by(Datum::cmp_total);
+        let (n, nb) = (nn.len(), 32usize.min(nn.len()));
+        let bkt = |b: usize| {
+            let st = (b * n) / nb;
+            let sl = &nn[st..(((b + 1) * n) / nb).max(st + 1).min(n)];
+            let d = 1 + sl.windows(2).filter(|w| w[0].cmp_total(&w[1]) != Equal).count() as u64;
+            let count = (sl.len() as f64 * sc).round().max(1.0) as u64;
+            let (lower, upper) = (sl[0].clone(), sl[sl.len() - 1].clone());
+            go!(mk HistBucket => lower, upper, count, ndv: d)
         };
-        let mut fv: Vec<_> = freqs.into_iter().collect();
-        fv.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp_total(&b.0)));
-        let mcv = fv
-            .into_iter()
-            .filter(|(_, c)| *c >= 2 || sample_distinct <= MAX_MCV_ITEMS as u64)
-            .take(MAX_MCV_ITEMS)
-            .collect();
-        non_nulls.sort_by(Datum::cmp_total);
-        let (min_val, max_val, mut histogram) = (
-            non_nulls.first().cloned(),
-            non_nulls.last().cloned(),
-            Vec::new(),
-        );
-        if !non_nulls.is_empty() {
-            let (nb, scale) = (
-                MAX_HIST_BUCKETS.min(non_nulls.len()).max(1),
-                if sample_rows > 0 {
-                    total_rows as f64 / sample_rows as f64
-                } else {
-                    1.0
-                },
-            );
-            for b in 0..nb {
-                let (s, e) = (
-                    (b * non_nulls.len()) / nb,
-                    (((b + 1) * non_nulls.len()) / nb)
-                        .max((b * non_nulls.len()) / nb + 1)
-                        .min(non_nulls.len()),
-                );
-                if s >= e {
-                    continue;
-                }
-                let sl = &non_nulls[s..e];
-                histogram.push(HistBucket {
-                    lower: sl[0].clone(),
-                    upper: sl[sl.len() - 1].clone(),
-                    count: ((sl.len() as f64) * scale).round().max(1.0) as u64,
-                    ndv: 1 + sl
-                        .windows(2)
-                        .filter(|w| w[0].cmp_total(&w[1]) != Ordering::Equal)
-                        .count() as u64,
-                });
-            }
-        }
-        columns.insert(
-            col.name.to_ascii_lowercase(),
-            ColumnStats {
-                ndv: est_ndv,
-                null_count,
-                min_val,
-                max_val,
-                mcv,
-                histogram,
-            },
-        );
+        let (min_val, max_val) = (nn.first().cloned(), nn.last().cloned());
+        let histogram = (0..nb).map(bkt).collect();
+        let cs = go!(mk ColumnStats => ndv, null_count, min_val, max_val, mcv, histogram);
+        columns.insert(col.name.to_ascii_lowercase(), cs);
     }
-    TableStats {
-        db_id: schema.db_id,
-        table_id: schema.table_id,
-        row_count: total_rows,
-        sample_rows,
-        updated_at_unix: now_unix_secs(),
-        analyzed_lsn,
-        columns,
+    go!(mk TableStats => db_id: s.db_id, table_id: s.table_id, row_count: tr,
+        sample_rows: sr, updated_at_unix: now_unix_secs(), analyzed_lsn, columns)
+};
+fn interp_f64(d: &Datum) -> Option<f64> => { match d {
+    Datum::Int64(x) | Datum::Timestamp(x) => Some(*x as f64),
+    Datum::Float64(f) if f.is_finite() => Some(*f),
+    Datum::Decimal(_) => d.as_f64(), Datum::Date(x) => Some(*x as f64),
+    Datum::Bool(b) => Some(f64::from(*b)), _ => None,
+} };
+fn in_bound(d: &Datum, b: &RangeBound<Datum>, lo: bool) -> bool => { match b {
+    Unbounded => true,
+    Included(v) => d.cmp_total(v) != [Greater, Less][usize::from(lo)],
+    Excluded(v) => d.cmp_total(v) == [Less, Greater][usize::from(lo)],
+} };
+fn col_stats<'a>(st: Stats<'a>, c: &str) -> Option<(&'a ColumnStats, u64, u64)> => {
+    st.and_then(|s| Some((s.columns.get(&c.to_ascii_lowercase())?, s.row_count, s.sample_rows)))
+};
+fn min_sel(st: Stats<'_>) -> f64 => { st.map_or(1e-6, |s| 1.0 / s.row_count.max(1) as f64) };
+fn seq_rows(
+    st: Stats<'_>, bf: f64, cols: &[String], eq: &[Datum], rng: Option<Bounds<'_>>,
+) -> f64 => {
+    let mut sel = eq.iter().zip(cols).fold(1.0, |a, (v, c)| {
+        a * col_stats(st, c).map_or(0.08, |(x, t, s)| eq_sel(x, t, s, v))
+    });
+    if let Some((lo, hi)) = rng && let Some(c) = cols.get(eq.len()) {
+        let d = [0.20, 0.33][usize::from(matches!((lo, hi), (Unbounded, _) | (_, Unbounded)))];
+        sel *= col_stats(st, c).map_or(d, |(x, t, s)| rng_sel(x, t, s, lo, hi));
     }
-}
-fn datum_to_f64_for_interp(d: &Datum) -> Option<f64> {
-    match d {
-        Datum::Int64(i) => Some(*i as f64),
-        Datum::Float64(f) if f.is_finite() => Some(*f),
-        Datum::Decimal(_) => d.as_f64(),
-        Datum::Date(days) => Some(*days as f64),
-        Datum::Timestamp(us) => Some(*us as f64),
-        Datum::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
-    }
-}
-pub fn estimate_eq_selectivity(
-    cs: &ColumnStats,
-    total_rows: u64,
-    sample_rows: u64,
-    val: &Datum,
-) -> f64 {
-    if total_rows == 0 || sample_rows == 0 {
-        return 0.1;
-    }
-    let min_sel = 1.0 / (total_rows as f64);
-    if let Some((_, cnt)) = cs
-        .mcv
-        .iter()
-        .find(|(v, _)| v.cmp_total(val) == Ordering::Equal)
-    {
-        return (*cnt as f64 / sample_rows as f64).clamp(min_sel, 1.0);
-    }
-    if let (Some(lo), Some(hi)) = (&cs.min_val, &cs.max_val)
-        && (val.cmp_total(lo) == Ordering::Less || val.cmp_total(hi) == Ordering::Greater)
-    {
-        return (0.5 / total_rows as f64).clamp(1e-6, 0.002);
-    }
-    let null_frac = (cs.null_count as f64 / sample_rows as f64).clamp(0.0, 1.0);
-    let mcv_frac = (cs.mcv.iter().map(|(_, c)| *c).sum::<u64>() as f64 / sample_rows as f64)
-        .clamp(0.0, 1.0 - null_frac);
-    ((1.0 - null_frac - mcv_frac).max(0.01)
-        / cs.ndv.saturating_sub(cs.mcv.len() as u64).max(1) as f64)
-        .clamp(min_sel, 1.0)
-}
+    (bf * sel.clamp(min_sel(st), 1.0)).max(1.0)
+};
+pub fn estimate_eq_selectivity(cs: &ColumnStats, tr: u64, sr: u64, val: &Datum) -> f64 => {
+    go!(ret tr == 0 || sr == 0 => 0.1);
+    let (trf, srf, ms) = (tr as f64, sr as f64, 1.0 / tr as f64);
+    let hit = cs.mcv.iter().find(|(v, _)| v.cmp_total(val) == Equal);
+    go!(ret let Some((_, c)) = hit => (*c as f64 / srf).clamp(ms, 1.0));
+    let oob = |l, h| val.cmp_total(l) == Less || val.cmp_total(h) == Greater;
+    let mm = cs.min_val.as_ref().zip(cs.max_val.as_ref());
+    go!(ret mm.is_some_and(|(l, h)| oob(l, h)) => (0.5 / trf).clamp(1e-6, 0.002));
+    let nf = (cs.null_count as f64 / srf).clamp(0.0, 1.0);
+    let mf = (cs.mcv.iter().map(|(_, c)| *c).sum::<u64>() as f64 / srf).clamp(0.0, 1.0 - nf);
+    let rem = cs.ndv.saturating_sub(cs.mcv.len() as u64).max(1) as f64;
+    ((1.0 - nf - mf).max(0.01) / rem).clamp(ms, 1.0)
+};
 pub fn estimate_range_selectivity(
-    cs: &ColumnStats,
-    total_rows: u64,
-    sample_rows: u64,
-    low: &RangeBound<Datum>,
-    high: &RangeBound<Datum>,
-) -> f64 {
-    if matches!(low, RangeBound::Unbounded) && matches!(high, RangeBound::Unbounded) {
-        return 1.0;
-    }
-    let one_sided = matches!(
-        (low, high),
-        (RangeBound::Unbounded, _) | (_, RangeBound::Unbounded)
-    );
-    if total_rows == 0 || sample_rows == 0 || cs.histogram.is_empty() {
-        return if one_sided { 0.33 } else { 0.20 };
-    }
-    let (mut covered, total_hist) = (
-        0.0f64,
-        cs.histogram
-            .iter()
-            .map(|b| b.count as f64)
-            .sum::<f64>()
-            .max(1.0),
-    );
+    cs: &ColumnStats, tr: u64, sr: u64, low: &RangeBound<Datum>, high: &RangeBound<Datum>,
+) -> f64 => {
+    go!(ret matches!((low, high), (Unbounded, Unbounded)) => 1.0);
+    let one = matches!((low, high), (Unbounded, _) | (_, Unbounded));
+    go!(ret tr == 0 || sr == 0 || cs.histogram.is_empty() => if one { 0.33 } else { 0.20 });
+    let bv = |b: &RangeBound<_>| match b { Included(v) | Excluded(v) => interp_f64(v), _ => None };
+    let (lo_f, hi_f, mut th, mut cov) = (bv(low), bv(high), 0.0f64, 0.0f64);
+    let iv = |(l, h): (f64, f64)| {
+        ((hi_f.unwrap_or(h).clamp(l, h) - lo_f.unwrap_or(l).clamp(l, h)) / (h - l)).clamp(0.05, 1.0)
+    };
     for b in &cs.histogram {
-        let below = match low {
-            RangeBound::Unbounded => false,
-            RangeBound::Included(v) => b.upper.cmp_total(v) == Ordering::Less,
-            RangeBound::Excluded(v) => b.upper.cmp_total(v) != Ordering::Greater,
-        };
-        let above = match high {
-            RangeBound::Unbounded => false,
-            RangeBound::Included(v) => b.lower.cmp_total(v) == Ordering::Greater,
-            RangeBound::Excluded(v) => b.lower.cmp_total(v) != Ordering::Less,
-        };
-        if below || above {
-            continue;
+        th += b.count as f64;
+        if in_bound(&b.upper, low, true) && in_bound(&b.lower, high, false) {
+            let (li, hi) = (in_bound(&b.lower, low, true), in_bound(&b.upper, high, false));
+            let d = [0.5, 0.35][usize::from(!li && !hi)];
+            let p = interp_f64(&b.lower).zip(interp_f64(&b.upper)).filter(|(l, h)| h > l);
+            cov += b.count as f64 * if li && hi { 1.0 } else { p.map_or(d, iv) };
         }
-        let lo_in = match low {
-            RangeBound::Unbounded => true,
-            RangeBound::Included(v) => b.lower.cmp_total(v) != Ordering::Less,
-            RangeBound::Excluded(v) => b.lower.cmp_total(v) == Ordering::Greater,
-        };
-        let hi_in = match high {
-            RangeBound::Unbounded => true,
-            RangeBound::Included(v) => b.upper.cmp_total(v) != Ordering::Greater,
-            RangeBound::Excluded(v) => b.upper.cmp_total(v) == Ordering::Less,
-        };
-        covered += if lo_in && hi_in {
-            b.count as f64
-        } else if let (Some(bl), Some(bh)) = (
-            datum_to_f64_for_interp(&b.lower),
-            datum_to_f64_for_interp(&b.upper),
-        ) && bh > bl
-        {
-            let eff_lo = match low {
-                RangeBound::Included(v) | RangeBound::Excluded(v) => {
-                    datum_to_f64_for_interp(v).unwrap_or(bl).clamp(bl, bh)
-                }
-                RangeBound::Unbounded => bl,
-            };
-            let eff_hi = match high {
-                RangeBound::Included(v) | RangeBound::Excluded(v) => {
-                    datum_to_f64_for_interp(v).unwrap_or(bh).clamp(bl, bh)
-                }
-                RangeBound::Unbounded => bh,
-            };
-            (b.count as f64) * ((eff_hi - eff_lo) / (bh - bl)).clamp(0.05, 1.0)
-        } else {
-            (b.count as f64) * if !lo_in && !hi_in { 0.35 } else { 0.5 }
-        };
     }
-    let non_null_frac =
-        (1.0 - (cs.null_count as f64 / sample_rows as f64).clamp(0.0, 1.0)).max(0.01);
-    let res = if covered == 0.0 && one_sided {
-        sample_rows.min(total_rows)
-    } else {
-        total_rows
+    let nn = (1.0 - (cs.null_count as f64 / sr as f64).clamp(0.0, 1.0)).max(0.01);
+    let res = if cov == 0.0 && one { sr.min(tr) } else { tr };
+    ((cov / th.max(1.0)) * nn).max(1.0 / res as f64).min(nn)
+};
+fn add_conjunct_cols<'a>(mut e: &'a Expr, rel: Option<&str>, out: &mut Vec<&'a str>) => {
+    loop {
+        match e {
+            Expr::Nested(i) => e = i,
+            Expr::BinaryOp { left, op: BinaryOperator::Or, right } => {
+                e = go!(iff matches!(right.as_ref(), Expr::BinaryOp { op: BinaryOperator::Or, .. })
+                    => left, right);
+            }
+            _ => break,
+        }
+    }
+    let mut push = |mut x: &'a Expr| {
+        while let Expr::Nested(i) = x { x = i; }
+        let name = match x {
+            Expr::Identifier(i) => Some(i.value.as_str()),
+            Expr::CompoundIdentifier(v) => rel.map_or_else(
+                || v.last().map(|i| i.value.as_str()),
+                |r| (v.len() == 2 && v[0].value.eq_ignore_ascii_case(r)).then(|| v[1].value.as_str()),
+            ),
+            _ => None,
+        };
+        if let Some(n) = name && !out.iter().any(|p| p.eq_ignore_ascii_case(n)) { out.push(n); }
     };
-    ((covered / total_hist) * non_null_frac)
-        .max(1.0 / res as f64)
-        .min(non_null_frac)
-}
-fn estimate_seq_selectivity(
-    stats: Option<&TableStats>,
-    cols: &[String],
-    eq_prefix: &[Datum],
-    low: &RangeBound<Datum>,
-    high: &RangeBound<Datum>,
-    has_range: bool,
-) -> f64 {
-    let mut sel = 1.0f64;
-    for (i, val) in eq_prefix.iter().enumerate() {
-        if let Some(cn) = cols.get(i) {
-            sel *= stats
-                .and_then(|st| {
-                    st.columns
-                        .get(&cn.to_ascii_lowercase())
-                        .map(|cs| estimate_eq_selectivity(cs, st.row_count, st.sample_rows, val))
-                })
-                .unwrap_or(0.08);
+    match e {
+        Expr::BinaryOp { left, right, .. } => { push(left); push(right); }
+        Expr::Between { expr, .. } | Expr::In { expr, .. } | Expr::Like { expr, .. } => push(expr),
+        _ => if let Some((t, _, false)) = crate::expr::parse_in_set_call(e) { push(t); }
+    }
+};
+fn estimate_filter_sel_inner(
+    sc: &TableSchema, st: Option<&TableStats>, rel: Option<&str>, filter: &Expr, budget: &mut usize,
+) -> f64 => {
+    go!(ret *budget == 0 => 0.5);
+    *budget -= 1;
+    let (mut cs, mut sel, mut hit) = (Vec::new(), 1.0, false);
+    collect_and_conjuncts(filter, &mut cs);
+    let (mut non_or, mut cand) = (Vec::with_capacity(cs.len()), Vec::new());
+    for &c in &cs {
+        if !matches!(c, Expr::BinaryOp { op: BinaryOperator::Or, .. }) {
+            add_conjunct_cols(c, rel, &mut cand);
+            non_or.push(c);
         }
     }
-    if has_range && let Some(cn) = cols.get(eq_prefix.len()) {
-        sel *= stats
-            .and_then(|st| {
-                st.columns.get(&cn.to_ascii_lowercase()).map(|cs| {
-                    estimate_range_selectivity(cs, st.row_count, st.sample_rows, low, high)
-                })
-            })
-            .unwrap_or(
-                if matches!(
-                    (low, high),
-                    (RangeBound::Unbounded, _) | (_, RangeBound::Unbounded)
-                ) {
-                    0.33
-                } else {
-                    0.20
-                },
-            );
+    let in_sel = |cn: &str, vs: &[Datum]| -> f64 {
+        let def = (vs.len() as f64 * 0.08).min(0.85);
+        let sum = |(c, t, s)| vs.iter().map(|v| eq_sel(c, t, s, v)).sum::<f64>().min(1.0);
+        col_stats(st, cn).filter(|(_, t, s)| *t > 0 && *s > 0).map_or(def, sum)
+    };
+    let vis = |c: &ColumnDef| !sc.has_implicit_rowid || c.name != "_rowid";
+    for col in sc.columns.iter().filter(|c| vis(c) && cand.iter().any(|n| n.eq_ignore_ascii_case(&c.name))) {
+        let (cn, ty, cl) = (&col.name, &col.data_type, col.collation);
+        let eq = find_col_eq_for(&non_or, rel, cn, cl).and_then(|v| comparison_key(col, &v));
+        if let Some(v) = eq {
+            sel *= col_stats(st, cn).map_or(0.08, |(c, t, s)| eq_sel(c, t, s, &v));
+        } else if let Some(vs) = find_col_in_list_for(&non_or, rel, cn, ty, cl) {
+            sel *= in_sel(cn, &vs);
+        } else if let Some((lo, hi)) = find_col_range_for(&non_or, rel, cn, ty, cl) {
+            sel *= col_stats(st, cn).map_or(0.25, |(c, t, s)| rng_sel(c, t, s, &lo, &hi));
+        } else { continue; }
+        hit = true;
     }
-    sel.clamp(
-        stats.map_or(1e-6, |st| 1.0 / st.row_count.max(1) as f64),
-        1.0,
-    )
-}
+    for &c in &cs {
+        if let Expr::IsNull(i) | Expr::IsNotNull(i) = c
+            && let Some(col) = sc.columns.iter().find(|x| is_col_ref_for(i, rel, &x.name))
+        {
+            let nf = col_stats(st, &col.name)
+                .map_or(0.05, |(cs, _, s)| cs.null_count as f64 / s.max(1) as f64);
+            let (v, lo) = if matches!(c, Expr::IsNull(_)) { (nf, 0.001) } else { (1.0 - nf, 0.01) };
+            (sel, hit) = (sel * v.clamp(lo, 1.0), true);
+        } else if let Expr::BinaryOp { left, op: BinaryOperator::Or, right } = c {
+            let mut oc = Vec::new();
+            add_conjunct_cols(c, rel, &mut oc);
+            let col = oc.first().and_then(|n| sc.columns.iter().find(|x| vis(x) && x.name.eq_ignore_ascii_case(n)));
+            if let Some(col) = col
+                && let Some(vs) = find_col_in_list_for(&[c], rel, &col.name, &col.data_type, col.collation)
+            {
+                (sel, hit) = (sel * in_sel(&col.name, &vs), true);
+            } else {
+                let s1 = estimate_filter_sel_inner(sc, st, rel, left, budget);
+                let s2 = estimate_filter_sel_inner(sc, st, rel, right, budget);
+                (sel, hit) = (sel * (s1 + s2 - s1 * s2).clamp(0.01, 1.0), true);
+            }
+        }
+    }
+    (if hit { sel } else { 0.33 }).clamp(min_sel(st), 1.0)
+};
 pub fn estimate_filter_selectivity(
-    schema: &TableSchema,
-    stats: Option<&TableStats>,
-    eff_rel: Option<&str>,
-    filter: &Expr,
-) -> f64 {
-    let mut conjuncts = Vec::new();
-    collect_and_conjuncts(filter, &mut conjuncts);
-    let (mut total_sel, mut matched, (tr, sr)) = (
-        1.0f64,
-        false,
-        stats.map_or((0, 0), |st| (st.row_count, st.sample_rows)),
-    );
-    for col in &schema.columns {
-        if schema.has_implicit_rowid && col.name == "_rowid" {
-            continue;
-        }
-        let cs = stats.and_then(|st| st.columns.get(&col.name.to_ascii_lowercase()));
-        if let Some(v) = find_col_eq_for(&conjuncts, eff_rel, &col.name, col.collation)
-            .and_then(|v| exact_eq_cast_for_collation(&v, &col.data_type, col.collation))
-            .map(|c| normalize_datum_for_collation(&c, col.collation))
-        {
-            matched = true;
-            total_sel *= cs.map_or(0.08, |c| estimate_eq_selectivity(c, tr, sr, &v));
-            continue;
-        }
-        if let Some(vals) = find_col_in_list_for(
-            &conjuncts,
-            eff_rel,
-            &col.name,
-            &col.data_type,
-            col.collation,
-        ) {
-            matched = true;
-            total_sel *= match cs {
-                Some(c) if tr > 0 && sr > 0 => vals
-                    .iter()
-                    .map(|v| estimate_eq_selectivity(c, tr, sr, v))
-                    .sum::<f64>()
-                    .min(1.0),
-                _ => (vals.len() as f64 * 0.08).min(0.85),
-            };
-            continue;
-        }
-        if let Some((lo, hi)) = find_col_range_for(
-            &conjuncts,
-            eff_rel,
-            &col.name,
-            &col.data_type,
-            col.collation,
-        ) {
-            matched = true;
-            total_sel *= cs.map_or(0.25, |c| estimate_range_selectivity(c, tr, sr, &lo, &hi));
-        }
-    }
-    for c in &conjuncts {
-        match c {
-            Expr::IsNull(i) | Expr::IsNotNull(i) => {
-                if let Some(col) = schema
-                    .columns
-                    .iter()
-                    .find(|col| is_col_ref_for(i, eff_rel, &col.name))
-                {
-                    matched = true;
-                    let nf = stats
-                        .and_then(|st| {
-                            st.columns
-                                .get(&col.name.to_ascii_lowercase())
-                                .map(|cs| cs.null_count as f64 / st.sample_rows.max(1) as f64)
-                        })
-                        .unwrap_or(0.05);
-                    total_sel *= if matches!(c, Expr::IsNull(_)) {
-                        nf.clamp(0.001, 1.0)
-                    } else {
-                        (1.0 - nf).clamp(0.01, 1.0)
-                    };
-                }
-            }
-            Expr::BinaryOp {
-                left,
-                op: BinaryOperator::Or,
-                right,
-            } => {
-                matched = true;
-                let (s1, s2) = (
-                    estimate_filter_selectivity(schema, stats, eff_rel, left),
-                    estimate_filter_selectivity(schema, stats, eff_rel, right),
-                );
-                total_sel *= (s1 + s2 - s1 * s2).clamp(0.01, 1.0);
-            }
-            _ => {}
-        }
-    }
-    (if matched { total_sel } else { 0.33 }).clamp(
-        stats.map_or(1e-6, |st| 1.0 / st.row_count.max(1) as f64),
-        1.0,
-    )
-}
+    sc: &TableSchema, st: Option<&TableStats>, rel: Option<&str>, filter: &Expr,
+) -> f64 => { estimate_filter_sel_inner(sc, st, rel, filter, &mut 64) };
 pub fn choose_access_path_cbo(
-    schema: &TableSchema,
-    eff_rel: Option<&str>,
-    filter: Option<&Expr>,
-    stats: Option<&TableStats>,
-    approx_base_rows: u64,
-    is_covering: impl Fn(&IndexDef) -> bool,
-) -> CboAccessChoice {
-    choose_access_path_cbo_inner(
-        schema,
-        eff_rel,
-        filter,
-        stats,
-        approx_base_rows,
-        false,
-        &is_covering,
-    )
-}
+    sc: &TableSchema, rel: Option<&str>, filter: Option<&Expr>,
+    st: Option<&TableStats>, approx: u64, is_cov: impl Fn(&IndexDef) -> bool,
+) -> CboAccessChoice => {
+    choose_access_path_cbo_inner(&LogicalScan::bind(sc, rel, filter), st, approx, false, &is_cov)
+};
 pub(crate) fn choose_access_path_cbo_inner(
-    schema: &TableSchema,
-    eff_rel: Option<&str>,
-    filter: Option<&Expr>,
-    stats: Option<&TableStats>,
-    approx_base_rows: u64,
-    prefer_any_index: bool,
-    is_covering: &dyn Fn(&IndexDef) -> bool,
-) -> CboAccessChoice {
-    let (base_rows, used_stats) = (
-        stats.map_or(approx_base_rows.max(1), |s| s.row_count.max(1)),
-        stats.is_some(),
-    );
-    let Some(where_expr) = filter else {
-        return CboAccessChoice {
-            path: AccessPath::TableScan,
-            est_rows: base_rows,
-            est_cost: base_rows as f64 * COST_SEQ_ROW,
-            used_stats,
-        };
+    scan: &LogicalScan<'_>, st: Option<&TableStats>, approx: u64, prefer_idx: bool,
+    is_cov: &dyn Fn(&IndexDef) -> bool,
+) -> CboAccessChoice => {
+    let (sc, rel, cs) = (scan.schema, scan.relation, &scan.conjuncts);
+    let (base, u) = (st.map_or(approx.max(1), |s| s.row_count.max(1)), st.is_some());
+    let bf = base as f64;
+    let mk = |p, r, c| go!(mk CboAccessChoice => path: p, est_rows: r, est_cost: c, used_stats: u);
+    let we = go!(some scan.filter => mk(TableScan, base, bf));
+    go!(ret let Some(pk_vals) = scan.primary_key() => mk(PkPointGet { pk_vals }, 1, 4.0));
+    let out = (bf * estimate_filter_selectivity(sc, st, rel, we)).round().max(1.0) as u64;
+    let mut best = mk(TableScan, out, if prefer_idx { f64::INFINITY } else { bf });
+    let mut consider = |path: AccessPath, rows: f64, seeks: f64, rc: f64| {
+        let (c, r) = (seeks * 4.0 + rows * rc, rows.round().max(1.0) as u64);
+        let _ = (c + 1e-6 < best.est_cost).then(|| best = mk(path, r, c));
     };
-    let mut conjuncts = Vec::new();
-    collect_and_conjuncts(where_expr, &mut conjuncts);
-    if !schema.has_implicit_rowid && !schema.primary_key.is_empty() {
-        let mut pk_vals = Vec::with_capacity(schema.primary_key.len());
-        if schema.primary_key.iter().all(|pk| {
-            schema
-                .column_index(pk)
-                .and_then(|ci| {
-                    let col = &schema.columns[ci];
-                    find_col_eq_for(&conjuncts, eff_rel, pk, col.collation)
-                        .and_then(|v| {
-                            exact_eq_cast_for_collation(&v, &col.data_type, col.collation)
-                        })
-                        .map(|c| normalize_datum_for_collation(&c, col.collation))
-                })
-                .is_some_and(|c| {
-                    pk_vals.push(c);
-                    true
-                })
-        }) {
-            return CboAccessChoice {
-                path: AccessPath::PkPointGet { pk_vals },
-                est_rows: 1,
-                est_cost: COST_INDEX_SEEK,
-                used_stats,
-            };
+    if !sc.has_implicit_rowid && !sc.primary_key.is_empty() {
+        let pk = &sc.primary_key;
+        if let Some((p, pks)) = match_col_sequence_in_list(sc, rel, pk, cs) && p == pk.len() {
+            let k = pks.len().max(1) as f64;
+            consider(PkMultiPointGet { pk_vals_list: pks }, k, k, 0.0);
+        }
+        if let Some((eq_prefix, low, high, hr)) = match_col_sequence_bounds(sc, rel, pk, cs) {
+            let sr = seq_rows(st, bf, pk, &eq_prefix, hr.then_some((&low, &high)));
+            consider(go!(mk PkRangeScan => eq_prefix, low, high), sr, 1.0, 0.55);
         }
     }
-    let (table_out_est, table_scan_cost) = (
-        ((base_rows as f64) * estimate_filter_selectivity(schema, stats, eff_rel, where_expr))
-            .round()
-            .max(1.0) as u64,
-        base_rows as f64 * COST_SEQ_ROW,
-    );
-    let mut best = CboAccessChoice {
-        path: AccessPath::TableScan,
-        est_rows: table_out_est,
-        est_cost: if prefer_any_index {
-            f64::INFINITY
-        } else {
-            table_scan_cost
-        },
-        used_stats,
-    };
-    let mut consider = |path: AccessPath, est_rows: u64, est_cost: f64| {
-        if est_cost + 1e-6 < best.est_cost {
-            best = CboAccessChoice {
-                path,
-                est_rows: est_rows.max(1),
-                est_cost,
-                used_stats,
-            };
-        }
-    };
-    if !schema.has_implicit_rowid && !schema.primary_key.is_empty() {
-        if let Some((pinned, pk_vals_list)) =
-            match_col_sequence_in_list(schema, eff_rel, &schema.primary_key, &conjuncts)
-            && pinned == schema.primary_key.len()
-        {
-            let k = pk_vals_list.len().max(1) as f64;
-            consider(
-                AccessPath::PkMultiPointGet { pk_vals_list },
-                k as u64,
-                k * COST_INDEX_SEEK,
-            );
-        }
-        if let Some((eq_prefix, low, high, has_range)) =
-            match_col_sequence_bounds(schema, eff_rel, &schema.primary_key, &conjuncts)
-        {
-            let sr = ((base_rows as f64)
-                * estimate_seq_selectivity(
-                    stats,
-                    &schema.primary_key,
-                    &eq_prefix,
-                    &low,
-                    &high,
-                    has_range,
-                ))
-            .max(1.0);
-            consider(
-                AccessPath::PkRangeScan {
-                    eq_prefix,
-                    low,
-                    high,
-                },
-                sr.round() as u64,
-                COST_INDEX_SEEK + sr * COST_PK_RANGE_ROW,
-            );
-        }
-    }
-    for idx in schema
-        .indexes
-        .iter()
-        .filter(|i| i.state == IndexState::Ready)
-    {
-        let row_cost = if is_covering(idx) {
-            COST_INDEX_ROW
-        } else {
-            COST_INDEX_ROW + COST_RANDOM_FETCH
-        };
+    for idx in sc.indexes.iter().filter(|i| i.state == IndexState::Ready) {
+        let rc = 0.6 + f64::from(!is_cov(idx)) * 4.0;
         match &idx.kind {
             IndexKind::BTree => {
-                if let Some((eq_prefix, low, high, has_range)) =
-                    match_col_sequence_bounds(schema, eff_rel, &idx.columns, &conjuncts)
-                    && unique_btree_null_complete(
-                        schema,
-                        idx,
-                        eq_prefix.len() + usize::from(has_range),
-                    )
+                let cols = &idx.columns;
+                if let Some((eq, low, high, hr)) = match_col_sequence_bounds(sc, rel, cols, cs)
+                    && unique_btree_null_complete(sc, idx, eq.len() + usize::from(hr))
                 {
-                    let sr = if idx.is_unique
-                        && eq_prefix.len() == idx.columns.len()
-                        && !idx.columns.is_empty()
-                    {
-                        1.0
-                    } else {
-                        ((base_rows as f64)
-                            * estimate_seq_selectivity(
-                                stats,
-                                &idx.columns,
-                                &eq_prefix,
-                                &low,
-                                &high,
-                                has_range,
-                            ))
-                        .max(1.0)
-                    };
-                    consider(
-                        AccessPath::IndexScan {
-                            index: idx.clone(),
-                            eq_prefix,
-                            low,
-                            high,
-                        },
-                        sr.round() as u64,
-                        COST_INDEX_SEEK + sr * row_cost,
-                    );
+                    let uq = idx.is_unique && eq.len() == cols.len() && !cols.is_empty();
+                    let rb = hr.then_some((&low, &high));
+                    let sr = go!(iff uq => 1.0, seq_rows(st, bf, cols, &eq, rb));
+                    let p = go!(mk IndexScan => index: idx.clone(), eq_prefix: eq, low, high);
+                    consider(p, sr, 1.0, rc);
                 }
-                if let Some((pinned, tuples)) =
-                    match_col_sequence_in_list(schema, eff_rel, &idx.columns, &conjuncts)
-                    && unique_btree_null_complete(schema, idx, pinned)
+                if let Some((p, ts)) = match_col_sequence_in_list(sc, rel, cols, cs)
+                    && unique_btree_null_complete(sc, idx, p)
                 {
-                    let sr = if idx.is_unique && pinned == idx.columns.len() {
-                        tuples.len().max(1) as f64
-                    } else {
-                        tuples
-                            .iter()
-                            .map(|t| {
-                                ((base_rows as f64)
-                                    * estimate_seq_selectivity(
-                                        stats,
-                                        &idx.columns,
-                                        t,
-                                        &RangeBound::Unbounded,
-                                        &RangeBound::Unbounded,
-                                        false,
-                                    ))
-                                .max(1.0)
-                            })
-                            .sum::<f64>()
-                            .min(base_rows as f64)
-                            .max(1.0)
-                    };
-                    consider(
-                        AccessPath::IndexMultiPointScan {
-                            index: idx.clone(),
-                            prefix_list: tuples.clone(),
-                        },
-                        sr.round() as u64,
-                        (tuples.len().max(1) as f64) * COST_INDEX_SEEK + sr * row_cost,
-                    );
+                    let (k, uq) = (ts.len().max(1) as f64, idx.is_unique && p == cols.len());
+                    let sum = ts.iter().map(|t| seq_rows(st, bf, cols, t, None)).sum::<f64>();
+                    let sr = go!(iff uq => k, sum.clamp(1.0, bf));
+                    let p = go!(mk IndexMultiPointScan => index: idx.clone(), prefix_list: ts);
+                    consider(p, sr, k, rc);
                 }
             }
             IndexKind::Functional { expr_sql } => {
-                if let Some(v) = find_expr_sql_eq(&conjuncts, expr_sql, schema) {
-                    let sr = if idx.is_unique {
-                        1.0
-                    } else {
-                        (base_rows as f64 * 0.05).max(1.0)
-                    };
-                    consider(
-                        AccessPath::IndexScan {
-                            index: idx.clone(),
-                            eq_prefix: vec![v],
-                            low: RangeBound::Unbounded,
-                            high: RangeBound::Unbounded,
-                        },
-                        sr.round() as u64,
-                        COST_INDEX_SEEK + sr * row_cost,
+                if let Some(v) = find_expr_sql_eq(cs, expr_sql, sc) {
+                    let sr = [(bf * 0.05).max(1.0), 1.0][usize::from(idx.is_unique)];
+                    let p = go!(mk IndexScan =>
+                        index: idx.clone(), eq_prefix: vec![v], low: Unbounded, high: Unbounded
                     );
+                    consider(p, sr, 1.0, rc);
                 }
             }
-            IndexKind::MultiValued {
-                expr_sql,
-                elem_type,
-            } => {
-                if let Some((low, high)) = match_multivalued_bounds(&conjuncts, expr_sql, elem_type)
-                {
-                    let sr = (base_rows as f64 * 0.08).max(1.0);
-                    consider(
-                        AccessPath::MultiValuedIndexScan {
-                            index: idx.clone(),
-                            low,
-                            high,
-                        },
-                        sr.round() as u64,
-                        COST_INDEX_SEEK + sr * (COST_INDEX_ROW + COST_RANDOM_FETCH),
-                    );
+            IndexKind::MultiValued { expr_sql, elem_type } =>
+                if let Some((low, high)) = match_multivalued_bounds(cs, expr_sql, elem_type) {
+                    let p = go!(mk MultiValuedIndexScan => index: idx.clone(), low, high);
+                    consider(p, (bf * 0.08).max(1.0), 1.0, 4.6);
                 }
-            }
-            IndexKind::Inverted(opts) => {
-                if let Some(jcol) = idx.columns.first()
-                    && schema.column_index(jcol).is_some_and(|ci| {
-                        schema.columns[ci].data_type == simpledb_common::DataType::Json
-                    })
-                {
-                    let preds = extract_inverted_preds(&conjuncts, eff_rel, jcol, opts);
-                    if !preds.is_empty() {
-                        let sr =
-                            (base_rows as f64 * 0.08f64.powi(preds.len().min(3) as i32)).max(1.0);
-                        consider(
-                            AccessPath::InvertedIndexScan {
-                                index: idx.clone(),
-                                preds: preds.clone(),
-                            },
-                            sr.round() as u64,
-                            (preds.len() as f64) * COST_INDEX_SEEK
-                                + sr * (COST_INDEX_ROW + COST_RANDOM_FETCH),
-                        );
-                    }
+            IndexKind::Inverted(o) => {
+                let jc = idx.columns.first().filter(|c| sc.column_index(c.as_str())
+                    .is_some_and(|i| sc.columns[i].data_type == DataType::Json));
+                let ps = jc.map(|c| extract_inverted_preds(cs, rel, c, o)).unwrap_or_default();
+                if !ps.is_empty() {
+                    let (k, p3) = (ps.len() as f64, ps.len().min(3) as i32);
+                    let sr = (bf * 0.08f64.powi(p3)).max(1.0);
+                    let p = go!(mk InvertedIndexScan => index: idx.clone(), preds: ps);
+                    consider(p, sr, k, 4.6);
                 }
             }
         }
     }
-    if !prefer_any_index
-        && !used_stats
-        && matches!(best.path, AccessPath::TableScan)
-        && base_rows <= 64
-    {
-        let heur =
-            choose_access_path_cbo_inner(schema, eff_rel, filter, None, 10_000, true, is_covering)
-                .path;
-        if !matches!(heur, AccessPath::TableScan) {
-            return CboAccessChoice {
-                path: heur,
-                est_rows: table_out_est,
-                est_cost: table_scan_cost,
-                used_stats: false,
-            };
-        }
+    if matches!(best.path, TableScan) && !prefer_idx && !u && base <= 64 {
+        let h = choose_access_path_cbo_inner(scan, None, 10_000, true, is_cov).path;
+        go!(ret !matches!(h, TableScan) => mk(h, out, bf));
     }
-    if matches!(best.path, AccessPath::TableScan) {
-        best.est_cost = table_scan_cost;
-    }
+    let _ = matches!(best.path, TableScan).then(|| best.est_cost = bf);
     best
-}
+};
 #[allow(clippy::too_many_arguments)]
 pub fn choose_physical_join(
-    has_equi: bool,
-    can_inlj: bool,
-    inlj_unique: bool,
-    is_inner: bool,
-    left_rows: u64,
-    right_rows: u64,
-    left_sorted: bool,
-    right_sorted: bool,
-    order_matches_join_key: bool,
-    max_hash_mem_rows: u64,
-) -> PhysicalJoinKind {
-    if !has_equi {
-        return PhysicalJoinKind::NestedLoop;
-    }
-    let ((l, r), build_left) = (
-        (left_rows.max(1) as f64, right_rows.max(1) as f64),
-        is_inner && left_rows < right_rows,
-    );
-    let inlj_cost = if can_inlj && left_rows <= 4_096 {
-        l * (COST_INDEX_SEEK
-            + if inlj_unique {
-                1.0
-            } else {
-                (r * 0.05).clamp(1.0, 64.0)
-            } * COST_RANDOM_FETCH)
-    } else {
-        f64::INFINITY
-    };
-    let hash_cost = if (if build_left { left_rows } else { right_rows }) <= max_hash_mem_rows {
-        let (b, p) = if build_left { (l, r) } else { (r, l) };
-        b * 1.8 + p * 1.2
-    } else {
-        (l + r) * 20.0
-    };
-    let merge_cost = ((if left_sorted {
-        0.0
-    } else {
-        l * l.log2().max(1.0) * 0.35
-    }) + (if right_sorted {
-        0.0
-    } else {
-        r * r.log2().max(1.0) * 0.35
-    }) + (l + r)
-        - if order_matches_join_key {
-            (l + r) * 0.5
-        } else {
-            0.0
-        })
-    .max(1.0);
-    if inlj_cost <= hash_cost && inlj_cost <= merge_cost {
-        PhysicalJoinKind::Inlj
-    } else if merge_cost < hash_cost || (left_sorted && right_sorted) {
-        PhysicalJoinKind::MergeJoin {
-            left_sorted,
-            right_sorted,
-        }
-    } else {
-        PhysicalJoinKind::HashJoin { build_left }
-    }
+    has_equi: bool, can_inlj: bool, inlj_unique: bool, is_inner: bool, lr: u64, rr: u64,
+    left_sorted: bool, right_sorted: bool, order_matches_join_key: bool, max_mem: u64,
+) -> PhysicalJoinKind => {
+    use PhysicalJoinKind::*;
+    go!(ret !has_equi => NestedLoop);
+    let ((l, r), bl) = ((lr.max(1) as f64, rr.max(1) as f64), is_inner && lr < rr);
+    let fan = [(r * 0.05).clamp(1.0, 64.0), 1.0][usize::from(inlj_unique)];
+    let inlj = go!(iff can_inlj && lr <= 4_096 => l * (4.0 + fan * 4.0), f64::INFINITY);
+    let ((b, p, br), sum) = (if bl { (l, r, lr) } else { (r, l, rr) }, l + r);
+    let hash = [sum * 20.0, b * 1.8 + p * 1.2][usize::from(br <= max_mem)];
+    let sc = |n: f64, s: bool| f64::from(!s) * n * n.log2().max(1.0) * 0.35;
+    let merge = (sc(l, left_sorted) + sc(r, right_sorted) + sum
+        - f64::from(order_matches_join_key) * sum * 0.5).max(1.0);
+    go!(ret inlj <= hash && inlj <= merge => Inlj);
+    go!(iff merge < hash || (left_sorted && right_sorted) =>
+        go!(mk MergeJoin => left_sorted, right_sorted), HashJoin { build_left: bl })
+};
 }

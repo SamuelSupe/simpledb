@@ -668,6 +668,7 @@ proptest! {
                     tenant_bytes: BTreeMap::new(),
                 }],
                 source_object_store_json: None,
+                per_sst_clips: BTreeMap::new(),
             };
             let res_path = st.install_zero_copy_split_ssts(&bad_desc).await;
             assert!(matches!(res_path, Err(DbError::Forbidden(_))), "path traversal not blocked: {res_path:?}");
@@ -871,6 +872,9 @@ proptest! {
             },
             placements: Vec::new(),
             epoch: 1,
+            storage_id: 0,
+            previous_storage_id: 0,
+            readable_since: 0,
         };
         prop_assert!(corrupt_hash.route_values(&[Datum::Int64(x)]).is_err());
 
@@ -881,6 +885,9 @@ proptest! {
             },
             placements: Vec::new(),
             epoch: 1,
+            storage_id: 0,
+            previous_storage_id: 0,
+            readable_since: 0,
         };
         prop_assert!(corrupt_range.route_values(&[Datum::Null]).is_err());
         prop_assert!(corrupt_range.route_values(&[Datum::Int64(x)]).is_err());
@@ -889,16 +896,19 @@ proptest! {
         let sum_op = PartialAggOp::Sum { expr_sql: "x".into(), distinct: false };
         let dec_max = "79228162514264337593543950335".to_string();
         let mut s1 = PartialAggState::SumAvg {
-            sum: Some(NumSum::Dec(dec_max.clone())),
+            sum: Some(NumSum::from_decimal_str(&dec_max)),
             count: 1,
         };
         let s2 = PartialAggState::SumAvg {
-            sum: Some(NumSum::Dec(dec_max)),
+            sum: Some(NumSum::from_decimal_str(&dec_max)),
             count: 1,
         };
         s1.merge_from(s2);
         let d_out = s1.finalize(&sum_op);
-        prop_assert!(matches!(d_out, Datum::Float64(_) | Datum::Decimal(_)));
+        prop_assert!(matches!(
+            d_out,
+            Datum::Float64(_) | Datum::Decimal(_) | Datum::WideDecimal(_)
+        ));
 
         let mut i1 = PartialAggState::SumAvg {
             sum: Some(NumSum::Int(i128::MAX)),
@@ -910,7 +920,10 @@ proptest! {
         };
         i1.merge_from(i2);
         let i_out = i1.finalize(&sum_op);
-        prop_assert!(matches!(i_out, Datum::Float64(_) | Datum::Decimal(_)));
+        prop_assert!(matches!(
+            i_out,
+            Datum::Float64(_) | Datum::Decimal(_) | Datum::WideDecimal(_)
+        ));
     }
 }
 

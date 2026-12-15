@@ -2,7 +2,7 @@
 //!
 //! Spins up real 3-Cell clusters (3 Primary + optional Replica nodes + distributed Router with
 //! embedded TSO, Percolator 1-RTT Async Commit 2PC, Two-Stage Global Agg, Co-located & Shuffle
-//! Joins, Zero-Copy Online Partition Split, and Global Secondary Indexes).
+//! Joins, Generation-based Partition Split, and Global Secondary Indexes).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -892,20 +892,20 @@ async fn test_v20_transparent_global_sql_agg_pruning_topk_and_joins() {
 }
 
 // ---------------------------------------------------------------------------
-// T6: P3 Cloud-Native Zero-Copy Online Partition Split (including large >256B rows!)
+// T6: P3 Cloud-Native Generation-based Partition Split (including large >256B rows!)
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn test_v20_p3_zero_copy_online_partition_split() {
+async fn test_v20_p3_generation_partition_split() {
     let c = ThreeCellCluster::start(true, false).await;
 
     c.query(
-        "CREATE TABLE events (id BIGINT PRIMARY KEY, amt BIGINT NOT NULL, payload VARCHAR(1024)) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, amt BIGINT NOT NULL, payload VARCHAR(8192)) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE)",
     )
     .await;
 
-    // Insert 100 rows in [1, 499], 100 rows in [500, 999] (some > 400B so they spill to DATA_TAG_MVCC_DATA!),
+    // Insert 100 rows in [1, 499], 100 rows in [500, 999] with out-of-line values,
     // and 40 rows in [1000, 1039].
-    let big_pad = "X".repeat(420);
+    let big_pad = "X".repeat(5000);
     let mut expected_sum = 0i64;
     let mut expected_count = 0i64;
 
@@ -946,7 +946,7 @@ async fn test_v20_p3_zero_copy_online_partition_split() {
     assert_eq!(datum_i64(&pre["rows"][0][0]), expected_count);
     assert_eq!(datum_i64(&pre["rows"][0][1]), expected_sum);
 
-    // Execute Online Zero-Copy Partition Split moving [500, 1000) to cell-3!
+    // Execute partition split moving [500, 1000) to cell-3!
     c.query(
         "ALTER TABLE events SPLIT PARTITION p0 AT (500) INTO (PARTITION p0_a, PARTITION p0_b ON CELL 'cell-3')",
     )
@@ -964,12 +964,12 @@ async fn test_v20_p3_zero_copy_online_partition_split() {
     assert_eq!(
         datum_i64(&post["rows"][0][0]),
         expected_count,
-        "row count mismatch after zero-copy split!"
+        "row count mismatch after generation split!"
     );
     assert_eq!(
         datum_i64(&post["rows"][0][1]),
         expected_sum,
-        "SUM(amt) mismatch after zero-copy split!"
+        "SUM(amt) mismatch after generation split!"
     );
 
     // Point-read a large (>400B) row that moved to cell-3!
@@ -1238,3 +1238,8 @@ proptest! {
         });
     }
 }
+
+#[path = "distributed_v20_e2e/architecture.rs"]
+mod architecture;
+#[path = "distributed_v20_e2e/performance.rs"]
+mod performance;

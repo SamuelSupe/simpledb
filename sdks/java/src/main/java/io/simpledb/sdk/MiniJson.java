@@ -47,6 +47,12 @@ public final class MiniJson {
         return hx.toString();
     }
 
+    private static boolean isSingleSentinelMap(Map<?, ?> m) {
+        if (m.size() != 1) return false;
+        Object key = m.keySet().iterator().next();
+        return key != null && String.valueOf(key).startsWith("$smdb_");
+    }
+
     private static void writeParamVal(Object val, StringBuilder sb) {
         if (val instanceof BigDecimal bd) {
             sb.append("{\"$smdb_decimal\":");
@@ -75,6 +81,10 @@ public final class MiniJson {
         } else if (val instanceof byte[] raw) {
             sb.append("{\"$smdb_hex\":");
             writeStr(bytesToHex(raw), sb);
+            sb.append('}');
+        } else if (val instanceof Map<?, ?> m && isSingleSentinelMap(m)) {
+            sb.append("{\"$smdb_json\":");
+            writeVal(m, sb);
             sb.append('}');
         } else {
             writeVal(val, sb);

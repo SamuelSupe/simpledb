@@ -1,82 +1,47 @@
 use super::*;
 use crate::coord::{ClaimedLease, LeaseBackend, LeaseDeadline};
-pub(super) struct LeaseFence {
-    backend: Arc<dyn LeaseBackend>,
-    claim: ClaimedLease,
-    interval: Duration,
-    leader_until: LeaseDeadline,
-    keeper: Option<Arc<LeaseDeadline>>,
-}
+
+def_struct! { pub(super) struct LeaseFence(Arc<dyn LeaseBackend>, ClaimedLease, Duration, LeaseDeadline, Option<Arc<LeaseDeadline>>); }
 impl LeaseFence {
-    fn valid(&self, leader_until: Instant) -> bool {
-        let keeper = self
-            .keeper
-            .as_ref()
-            .map(|c| c.get())
-            .or_else(|| self.backend.fence_deadline(&self.claim));
-        Instant::now() < keeper.map_or(leader_until, |k| k.min(leader_until))
+    def_fns! {
+        fn valid(&self, until: Instant) -> bool {
+            let k = self.4.as_ref().map(|c| c.get()).or_else(|| self.0.fence_deadline(&self.1));
+            Instant::now() < k.map_or(until, |x| x.min(until))
+        }
     }
 }
 impl PrimaryInner {
+    def_fns! {
     pub(super) fn lease_expired(&self) -> bool {
-        let Some(fence) = self.lease_fence.get() else {
-            return false;
-        };
-        if fence.valid(fence.leader_until.get()) {
-            return false;
-        }
-        if !self.fenced.swap(true, Ordering::AcqRel) {
+        let f = some_or!(self.lease_fence.get() => return false);
+        ret_if!(f.valid(f.3.get()), false);
+        when!(!self.fenced.swap(true, AR) =>
             self.durable_notify.notify_waiters();
             self.flush_notify.notify_one();
-            tracing::error!(
-                writer_epoch = self.writer_epoch,
-                "HA lease deadline reached at storage — self-fencing primary"
-            );
-        }
+            tracing::error!(writer_epoch = self.writer_epoch, "HA lease expired — self-fencing"));
         true
+    }
     }
 }
 impl PrimaryStorage {
+    def_fns! {
     pub fn bind_lease_fence(
-        &self,
-        backend: Arc<dyn LeaseBackend>,
-        claim: &ClaimedLease,
-        interval: Duration,
-    ) -> DbResult<()> {
-        let state = LeaseFence {
-            keeper: backend.shared_fence_deadline(claim),
-            backend,
-            claim: claim.clone(),
-            interval,
-            leader_until: LeaseDeadline::new(claim.claimed_at + interval),
-        };
-        if claim.record.writer_epoch != self.inner.writer_epoch
-            || self.inner.lease_fence.set(state).is_err()
-        {
-            self.mark_fenced();
-            return Err(DbError::WriterFenced);
-        }
-        // BUG-21: also attach lease expiry check to ManifestCoordinator so compaction, GC, and snapshot pins respect lease fence.
-        let weak = Arc::downgrade(&self.inner);
-        self.inner
-            .manifest_coord
-            .bind_lease_check(Arc::new(move || {
-                weak.upgrade().is_none_or(|i| i.lease_expired())
-            }));
+        &self, bk: Arc<dyn LeaseBackend>, c: &ClaimedLease, iv: Duration,
+    ) -> R<()> {
+        let st = LeaseFence(bk.clone(), c.clone(), iv, LeaseDeadline::new(c.claimed_at + iv), bk.shared_fence_deadline(c));
+        let bad = c.record.writer_epoch != self.inner.writer_epoch || self.inner.lease_fence.set(st).is_err();
+        when!(bad => self.mark_fenced(); return Err(E::WriterFenced));
+        // BUG-21: attach lease expiry check to ManifestCoordinator.
+        let wk = Arc::downgrade(&self.inner);
+        self.inner.manifest_coord.bind_lease_check(Arc::new(move || wk.upgrade().is_none_or(|i| i.lease_expired())));
         self.inner.check_unfenced()
     }
-    pub fn confirm_lease_renewal(&self, sent: Instant) -> DbResult<()> {
-        let Some(fence) = self.inner.lease_fence.get() else {
-            return Ok(());
-        };
-        let next = sent + fence.interval;
-        if self.inner.fenced.load(Ordering::Acquire)
-            || !fence.valid(next)
-            || !fence.leader_until.refresh(next, true)
-        {
-            self.mark_fenced();
-            return Err(DbError::WriterFenced);
-        }
-        Ok(())
+    pub fn confirm_lease_renewal(&self, sent: Instant) -> R<()> {
+        let f = some_or!(self.inner.lease_fence.get() => return Ok(()));
+        let ok = !self.inner.fenced.load(ACQ) && f.valid(sent + f.2) && f.3.refresh(sent + f.2, true);
+        ret_if!(ok, Ok(()));
+        self.mark_fenced();
+        Err(E::WriterFenced)
+    }
     }
 }

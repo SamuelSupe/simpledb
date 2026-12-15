@@ -1,5 +1,4 @@
 //! SimpleDB v2.0 Global Hybrid Logical Timestamp Oracle (TSO).
-
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -9,32 +8,55 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant as TokioInstant, interval, timeout_at};
 
 /// Maximum forward physical jump accepted by `advance_at_least` (1 year) to prevent DoS / overflow.
 pub const MAX_TSO_ADVANCE_SKEW_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 const SAFE_MAX_PHYSICAL_MS: u64 = TSO_MAX_PHYSICAL_MS - 60_000;
 
-fn te(c: &str, e: impl std::fmt::Display) -> DbError {
-    DbError::TsoUnavailable(format!("{c}: {e}"))
+macro_rules! ensure {
+    ($c:expr, $e:expr) => {
+        if !$c {
+            return Err($e);
+        }
+    };
+}
+macro_rules! dto {
+    ($($vis:vis struct $n:ident { $($fv:vis $f:ident : $t:ty),* $(,)? })*) => {
+        $(#[derive(Debug, Clone, Serialize, Deserialize)] $vis struct $n { $($fv $f: $t),* })*
+    };
+}
+macro_rules! fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+        $(#[$m])* $vis fn $f($($a)*) $(-> $r)? { $b }
+        fns!($($t)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+        $(#[$m])* $vis async fn $f($($a)*) $(-> $r)? { $b }
+        fns!($($t)*);
+    };
+}
+fns! {
+    fn unavail(m: impl Into<String>) -> DbError => DbError::TsoUnavailable(m.into());
+    fn te(c: &str, e: impl std::fmt::Display) -> DbError => unavail(format!("{c}: {e}"));
 }
 
 #[async_trait]
 pub trait TsoWindowBackend: Send + Sync {
     async fn load_window_ms(&self) -> DbResult<u64>;
     async fn advance_window_ms(&self, exp: u64, next: u64) -> DbResult<bool>;
+    fn shutdown(&self) {}
     fn is_healthy(&self) -> bool {
         true
     }
 }
-
 #[derive(Debug, Default)]
 pub struct MemoryTsoBackend(AtomicU64);
 impl MemoryTsoBackend {
-    pub fn new(init: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(init)))
-    }
-    pub fn current_window_ms(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+    fns! {
+        pub fn new(init: u64) -> Arc<Self> => Arc::new(Self(AtomicU64::new(init)));
+        pub fn current_window_ms(&self) -> u64 => self.0.load(Ordering::Acquire);
     }
 }
 #[async_trait]
@@ -51,153 +73,130 @@ impl TsoWindowBackend for MemoryTsoBackend {
 }
 
 #[cfg(feature = "etcd")]
-pub struct EtcdTsoBackend {
-    client: etcd_client::Client,
-    window_key: String,
-    leader_key: String,
-    lease_id: AtomicU64,
-    lease_lost: Arc<AtomicBool>,
-    _stop: watch::Sender<bool>,
-}
+use etcd_client::{Compare, CompareOp, LeaseKeepAliveStream, LeaseKeeper, PutOptions, Txn, TxnOp};
+#[cfg(feature = "etcd")]
+use simpledb_common::{config::EtcdConfig, etcd::Members};
+#[cfg(feature = "etcd")]
+struct EtcdLease(
+    i64,
+    Arc<AtomicBool>,
+    std::time::Instant,
+    Arc<AtomicU64>,
+    watch::Sender<bool>,
+);
+#[cfg(feature = "etcd")]
+pub struct EtcdTsoBackend(Members, String, String, EtcdLease);
 #[cfg(feature = "etcd")]
 impl EtcdTsoBackend {
-    fn connect_options(cfg: &simpledb_common::config::EtcdConfig) -> etcd_client::ConnectOptions {
-        let mut opts = etcd_client::ConnectOptions::new()
-            .with_connect_timeout(Duration::from_millis(cfg.connect_timeout_ms.max(500)))
-            .with_timeout(Duration::from_millis(cfg.request_timeout_ms.max(500)));
-        if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
-            opts = opts.with_user(u.clone(), p.clone());
-        }
-        opts
+    fns! {
+        fn key(cfg: &EtcdConfig, leaf: &str) -> String => format!("{}/_global/tso/{leaf}", cfg.prefix.trim_end_matches('/'));
+        async fn run_txn(m: &Members, t: Txn, op: &str) -> DbResult<bool> => Ok(m.active().txn(t).await.map_err(|e| te(op, e))?.succeeded());
+        async fn get_bytes(m: &Members, k: impl Into<Vec<u8>>, op: &str) -> DbResult<Option<Vec<u8>>> => Ok(m.active().get(k, None).await.map_err(|e| te(op, e))?.kvs().first().map(|kv| kv.value().to_vec()));
+        pub async fn read_leader_url(cfg: &EtcdConfig) -> DbResult<Option<String>> => { let m = Members::connect(cfg, "tso/leader").await?; Ok(Self::get_bytes(&m, Self::key(cfg, "leader"), "leader").await?.and_then(|v| String::from_utf8(v).ok())) };
     }
-    pub async fn connect(
-        cfg: &simpledb_common::config::EtcdConfig,
-        url: &str,
-        ttl: i64,
-    ) -> DbResult<Arc<Self>> {
-        use etcd_client::{Compare, CompareOp, PutOptions, Txn, TxnOp};
-        let opts = Self::connect_options(cfg);
-        let mut cli = etcd_client::Client::connect(&cfg.endpoints, Some(opts))
-            .await
-            .map_err(|e| te("etcd", e))?;
-        let base = format!("{}/_global/tso", cfg.prefix.trim_end_matches('/'));
-        let (wk, lk) = (format!("{base}/window"), format!("{base}/leader"));
+    pub async fn connect(cfg: &EtcdConfig, url: &str, ttl: i64) -> DbResult<Arc<Self>> {
+        use tokio::time::{sleep, timeout};
+        let client = Members::connect(cfg, "tso/leader").await?;
+        let (wk, lk) = (Self::key(cfg, "window"), Self::key(cfg, "leader"));
+        let (started, mut cli) = (std::time::Instant::now(), client.active());
         let lid = cli
             .lease_grant(ttl.max(3), None)
             .await
             .map_err(|e| te("lease", e))?
             .id();
-        let claim = Txn::new()
-            .when([Compare::create_revision(lk.as_str(), CompareOp::Equal, 0)])
-            .and_then([TxnOp::put(
-                lk.as_str(),
-                url.as_bytes().to_vec(),
-                Some(PutOptions::new().with_lease(lid)),
-            )]);
-        if !cli
-            .txn(claim)
-            .await
-            .map_err(|e| te("claim", e))?
-            .succeeded()
-        {
+        let opt = Some(PutOptions::new().with_lease(lid));
+        let put = TxnOp::put(lk.as_str(), url.as_bytes().to_vec(), opt);
+        let cmp = Compare::create_revision(lk.as_str(), CompareOp::Equal, 0);
+        if !Self::run_txn(&client, Txn::new().when([cmp]).and_then([put]), "claim").await? {
             let _ = cli.lease_revoke(lid).await;
-            return Err(DbError::TsoUnavailable(
-                "another TSO leader holds lease".into(),
-            ));
+            return Err(unavail("another TSO leader holds lease"));
         }
         let (stx, mut srx) = watch::channel(false);
-        let lease_lost = Arc::new(AtomicBool::new(false));
-        let (mut kc, ki, lost_bg) = (
-            cli.clone(),
-            Duration::from_secs(((ttl.max(3) as u64) / 3).max(1)),
-            lease_lost.clone(),
+        let win = (ttl.max(3) as u64) * 1000 - 500;
+        let (lost, valid) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(win)),
         );
+        let (dl, m, lost_bg) = (valid.clone(), client.clone(), lost.clone());
+        let iv = Duration::from_millis(win / 4);
         tokio::spawn(async move {
-            let Ok((mut kp, mut st)) = kc.lease_keep_alive(lid).await else {
-                lost_bg.store(true, Ordering::Release);
-                return;
-            };
-            let mut tk = tokio::time::interval(ki);
+            let (mut wait, mut st): (_, Option<(LeaseKeeper, LeaseKeepAliveStream)>) =
+                (Duration::ZERO, None);
             loop {
                 tokio::select! {
-                    _ = srx.changed() => { let _ = kc.lease_revoke(lid).await; break; }
-                    _ = tk.tick() => if kp.keep_alive().await.is_err() || st.message().await.ok().flatten().is_none() {
-                        lost_bg.store(true, Ordering::Release);
-                        break;
-                    },
+                    _ = srx.changed() => break,
+                    _ = sleep(wait) => {}
+                }
+                let (sent, prev) = (
+                    started.elapsed().as_millis() as u64,
+                    dl.load(Ordering::Acquire),
+                );
+                if sent >= prev {
+                    break;
+                }
+                // Reuse gRPC keepalive stream across ticks; reopen on error/disconnect.
+                // `lease_keep_alive` already sends the first keepalive and validates `ttl > 0`.
+                let ok = if let Some((k, rs)) = &mut st {
+                    let f = async {
+                        k.keep_alive().await?;
+                        rs.message().await
+                    };
+                    matches!(timeout(iv, f).await, Ok(Ok(Some(ref r))) if r.ttl() > 0)
+                } else if let Ok(Ok(p)) = timeout(iv, m.active().lease_keep_alive(lid)).await {
+                    st = Some(p);
+                    true
+                } else {
+                    false
+                };
+                if started.elapsed().as_millis() >= prev as u128 {
+                    break;
+                }
+                if ok {
+                    dl.store(sent.saturating_add(win), Ordering::Release);
+                    wait = iv;
+                } else {
+                    (st, wait) = (None, Duration::from_millis(100));
                 }
             }
+            lost_bg.store(true, Ordering::Release);
+            let _ = m.active().lease_revoke(lid).await;
         });
-        Ok(Arc::new(Self {
-            client: cli,
-            window_key: wk,
-            leader_key: lk,
-            lease_id: AtomicU64::new(lid as u64),
-            lease_lost,
-            _stop: stx,
-        }))
-    }
-    pub async fn read_leader_url(
-        cfg: &simpledb_common::config::EtcdConfig,
-    ) -> DbResult<Option<String>> {
-        let mut c = etcd_client::Client::connect(&cfg.endpoints, Some(Self::connect_options(cfg)))
-            .await
-            .map_err(|e| te("etcd", e))?;
-        let r = c
-            .get(
-                format!("{}/_global/tso/leader", cfg.prefix.trim_end_matches('/')),
-                None,
-            )
-            .await
-            .map_err(|e| te("leader", e))?;
-        Ok(r.kvs()
-            .first()
-            .and_then(|kv| std::str::from_utf8(kv.value()).ok())
-            .map(str::to_string))
+        Ok(Arc::new(Self(
+            client,
+            wk,
+            lk,
+            EtcdLease(lid, lost, started, valid, stx),
+        )))
     }
 }
 #[cfg(feature = "etcd")]
 #[async_trait]
 impl TsoWindowBackend for EtcdTsoBackend {
+    fn shutdown(&self) {
+        self.3.1.store(true, Ordering::Release);
+        let _ = self.3.4.send(true);
+    }
     fn is_healthy(&self) -> bool {
-        !self.lease_lost.load(Ordering::Acquire)
+        let alive = !self.3.1.load(Ordering::Acquire);
+        alive && self.3.2.elapsed().as_millis() < self.3.3.load(Ordering::Acquire) as u128
     }
     async fn load_window_ms(&self) -> DbResult<u64> {
-        let r = self
-            .client
-            .clone()
-            .get(self.window_key.as_str(), None)
-            .await
-            .map_err(|e| te("win", e))?;
-        match r.kvs().first() {
-            Some(kv) => std::str::from_utf8(kv.value())
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| DbError::Corruption("bad TSO window".into())),
-            None => Ok(0),
-        }
+        let Some(v) = Self::get_bytes(&self.0, self.1.as_str(), "win").await? else {
+            return Ok(0);
+        };
+        let p = std::str::from_utf8(&v).ok().and_then(|s| s.parse().ok());
+        p.ok_or_else(|| DbError::Corruption("bad TSO window".into()))
     }
     async fn advance_window_ms(&self, exp: u64, next: u64) -> DbResult<bool> {
-        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-        let lid = self.lease_id.load(Ordering::Acquire) as i64;
+        let wk = self.1.as_str();
         let cmp = if exp == 0 {
-            Compare::create_revision(self.window_key.as_str(), CompareOp::Equal, 0)
+            Compare::create_revision(wk, CompareOp::Equal, 0)
         } else {
-            Compare::value(self.window_key.as_str(), CompareOp::Equal, exp.to_string())
+            Compare::value(wk, CompareOp::Equal, exp.to_string())
         };
-        let txn = Txn::new()
-            .when([
-                Compare::lease(self.leader_key.as_str(), CompareOp::Equal, lid),
-                cmp,
-            ])
-            .and_then([TxnOp::put(self.window_key.as_str(), next.to_string(), None)]);
-        Ok(self
-            .client
-            .clone()
-            .txn(txn)
-            .await
-            .map_err(|e| te("adv", e))?
-            .succeeded())
+        let lc = Compare::lease(self.2.as_str(), CompareOp::Equal, self.3.0);
+        let put = TxnOp::put(wk, next.to_string(), None);
+        Self::run_txn(&self.0, Txn::new().when([lc, cmp]).and_then([put]), "adv").await
     }
 }
 
@@ -207,259 +206,204 @@ pub trait ClockSource: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemClock;
 impl ClockSource for SystemClock {
-    fn now_ms(&self) -> u64 {
-        now_unix_ms()
-    }
+    fns! { fn now_ms(&self) -> u64 => now_unix_ms(); }
 }
 
-struct TsoState {
-    phys: u64,
-    log: u32,
-    win: u64,
-    floor: GlobalTs,
+// State: (phys, log, win, floor); Cfg: (backend, clock, window_ms); Server: (cfg, state, fenced, renew, stop)
+struct TsoState(u64, u32, u64, GlobalTs);
+struct TsoCfg(Arc<dyn TsoWindowBackend>, Arc<dyn ClockSource>, u64);
+type AsyncLock = tokio::sync::Mutex<()>;
+pub struct TsoServer(
+    TsoCfg,
+    Mutex<TsoState>,
+    AtomicBool,
+    AsyncLock,
+    watch::Sender<bool>,
+);
+
+dto! {
+    pub struct TsoAllocRequest { pub count: u32 }
+    pub struct TsoAllocResponse { pub first_ts: u64, pub count: u32 }
+    pub struct TsoAdvanceRequest { pub min_ts: u64 }
 }
 
-pub struct TsoServer {
-    backend: Arc<dyn TsoWindowBackend>,
-    clock: Arc<dyn ClockSource>,
-    window_ms: u64,
-    state: Mutex<TsoState>,
-    fenced: AtomicBool,
-    renew: tokio::sync::Mutex<()>,
-    stop: watch::Sender<bool>,
-}
 impl TsoServer {
-    pub async fn start(backend: Arc<dyn TsoWindowBackend>, window_ms: u64) -> DbResult<Arc<Self>> {
-        Self::start_with_clock(backend, Arc::new(SystemClock), window_ms).await
+    fns! {
+        pub async fn start(backend: Arc<dyn TsoWindowBackend>, window_ms: u64) -> DbResult<Arc<Self>> => Self::start_with_clock(backend, Arc::new(SystemClock), window_ms).await;
+        pub fn is_fenced(&self) -> bool => self.2.load(Ordering::Acquire) || !self.0.0.is_healthy();
+        pub fn shutdown(&self) => { self.2.store(true, Ordering::Release); self.0.0.shutdown(); let _ = self.4.send(true); };
+        pub fn peek_latest(&self) -> GlobalTs => { let g = self.1.lock(); GlobalTs::compose(g.0, g.1).max(g.3) };
+        pub fn advance_at_least(&self, ts: GlobalTs) => { let _ = self.try_advance_at_least(ts); };
+        /// SEC-V20-5 + BUG-V20-10: Bounded watermark advance rejecting absurd future jumps & physical overflow.
+        pub fn try_advance_at_least(&self, ts: GlobalTs) -> DbResult<()> => { ensure!(!self.is_fenced(), unavail("TSO fenced")); let (fp, now, mut g) = (ts.physical_ms(), self.0.1.now_ms(), self.1.lock()); let cap = now.max(g.0).saturating_add(MAX_TSO_ADVANCE_SKEW_MS).min(SAFE_MAX_PHYSICAL_MS); ensure!(fp <= cap, DbError::SemanticError(format!("TSO advance physical_ms {fp} exceeds safe bound {cap}"))); g.3 = g.3.max(ts); let _ = Self::apply_floor(&mut g); Ok(()) };
+        fn apply_floor(g: &mut TsoState) -> Option<u64> => { if g.3 <= GlobalTs::compose(g.0, g.1) { return None; } let (fp, fl) = (g.3.physical_ms(), g.3.logical().saturating_add(1) & !1); let (np, nl) = if fl < TSO_MAX_LOGICAL - 2 { (fp, fl) } else { (fp.saturating_add(1), 0) }; if np < g.2 { (g.0, g.1) = (np, nl); None } else { Some((if fp >= g.2 { fp } else { np }).saturating_add(1)) } };
+        pub async fn allocate_one(&self) -> DbResult<GlobalTs> => Ok(self.allocate_batch(1).await?.0);
     }
     pub async fn start_with_clock(
         backend: Arc<dyn TsoWindowBackend>,
         clock: Arc<dyn ClockSource>,
         window_ms: u64,
     ) -> DbResult<Arc<Self>> {
-        let (window_ms, prev) = (window_ms.max(500), backend.load_window_ms().await?);
+        let (win_ms, prev) = (window_ms.max(500), backend.load_window_ms().await?);
         let phys = clock.now_ms().max(1).max(prev.saturating_add(1));
-        let win = phys.saturating_add(window_ms);
-        if !backend.advance_window_ms(prev, win).await? {
-            return Err(DbError::TsoUnavailable("TSO CAS failed".into()));
-        }
-        let (stop, mut srx) = watch::channel(false);
-        let srv = Arc::new(Self {
-            backend,
-            clock,
-            window_ms,
-            state: Mutex::new(TsoState {
-                phys,
-                log: 0,
-                win,
-                floor: GlobalTs::ZERO,
-            }),
-            fenced: AtomicBool::new(false),
-            renew: tokio::sync::Mutex::new(()),
-            stop,
-        });
-        let (weak, every) = (
-            Arc::downgrade(&srv),
-            Duration::from_millis((window_ms / 3).clamp(100, 1_000)),
+        let win = phys.saturating_add(win_ms);
+        ensure!(
+            backend.advance_window_ms(prev, win).await?,
+            unavail("TSO CAS failed")
         );
+        let (stop, mut srx) = watch::channel(false);
+        let (st, lock) = (
+            Mutex::new(TsoState(phys, 0, win, GlobalTs::ZERO)),
+            AsyncLock::new(()),
+        );
+        let cfg = TsoCfg(backend, clock, win_ms);
+        let srv = Arc::new(Self(cfg, st, AtomicBool::new(false), lock, stop));
+        let weak = Arc::downgrade(&srv);
+        let mut tk = interval(Duration::from_millis((win_ms / 3).clamp(100, 1_000)));
         tokio::spawn(async move {
-            let mut tk = tokio::time::interval(every);
             loop {
                 tokio::select! {
                     _ = srx.changed() => break,
-                    _ = tk.tick() => match weak.upgrade() { Some(s) if !s.is_fenced() => { let _ = s.extend_window(0).await; } _ => break }
+                    _ = tk.tick() => match weak.upgrade() {
+                        Some(s) if !s.is_fenced() => { let _ = s.extend_window(0).await; }
+                        _ => break,
+                    }
                 }
             }
         });
         Ok(srv)
     }
-
-    pub fn is_fenced(&self) -> bool {
-        self.fenced.load(Ordering::Acquire) || !self.backend.is_healthy()
-    }
-    pub fn shutdown(&self) {
-        let _ = self.stop.send(true);
-    }
-    pub fn peek_latest(&self) -> GlobalTs {
-        let g = self.state.lock();
-        GlobalTs::compose(g.phys, g.log).max(g.floor)
-    }
-
-    /// SEC-V20-5 + BUG-V20-10: Bounded watermark advance rejecting absurd future jumps & physical overflow.
-    pub fn try_advance_at_least(&self, ts: GlobalTs) -> DbResult<()> {
-        let fp = ts.physical_ms();
-        let now = self.clock.now_ms();
-        let mut g = self.state.lock();
-        let max_ok = now
-            .max(g.phys)
-            .saturating_add(MAX_TSO_ADVANCE_SKEW_MS)
-            .min(SAFE_MAX_PHYSICAL_MS);
-        if fp > max_ok {
-            return Err(DbError::SemanticError(format!(
-                "TSO advance physical_ms {fp} exceeds safe bound {max_ok}"
-            )));
-        }
-        if ts > g.floor {
-            g.floor = ts;
-        }
-        let _ = Self::apply_floor(&mut g);
-        Ok(())
-    }
-    pub fn advance_at_least(&self, ts: GlobalTs) {
-        let _ = self.try_advance_at_least(ts);
-    }
-    fn apply_floor(g: &mut TsoState) -> Option<u64> {
-        if g.floor <= GlobalTs::compose(g.phys, g.log) {
-            return None;
-        }
-        let (fp, fl) = (
-            g.floor.physical_ms(),
-            (g.floor.logical().saturating_add(1)) & !1,
-        );
-        if fp >= g.win {
-            return Some(fp.saturating_add(1));
-        }
-        if fl >= TSO_MAX_LOGICAL - 2 {
-            if fp.saturating_add(1) < g.win {
-                g.phys = fp.saturating_add(1);
-                g.log = 0;
-                None
-            } else {
-                Some(fp.saturating_add(2))
-            }
-        } else {
-            g.phys = fp;
-            g.log = fl;
-            None
-        }
-    }
     async fn extend_window(&self, min_p: u64) -> DbResult<()> {
-        let _rl = self.renew.lock().await;
-        if self.is_fenced() {
-            return Err(DbError::TsoUnavailable("TSO fenced".into()));
-        }
+        let _rl = self.3.lock().await;
+        ensure!(!self.is_fenced(), unavail("TSO fenced"));
         let (cur_p, prev_w) = {
-            let g = self.state.lock();
-            (g.phys.max(g.floor.physical_ms()), g.win)
+            let g = self.1.lock();
+            (g.0.max(g.3.physical_ms()), g.2)
         };
-        let now = self.clock.now_ms().max(cur_p).max(min_p);
-        if now > SAFE_MAX_PHYSICAL_MS {
-            return Err(DbError::TsoUnavailable(
-                "TSO physical clock limit reached".into(),
-            ));
-        }
-        if prev_w > min_p && prev_w.saturating_sub(now) > self.window_ms / 2 {
+        let now = self.0.1.now_ms().max(cur_p).max(min_p);
+        ensure!(
+            now <= SAFE_MAX_PHYSICAL_MS,
+            unavail("TSO physical clock limit reached")
+        );
+        if prev_w > min_p && prev_w.saturating_sub(now) > self.0.2 / 2 {
             return Ok(());
         }
-        let target = now
-            .saturating_add(self.window_ms)
-            .max(prev_w.saturating_add(1))
-            .max(min_p.saturating_add(self.window_ms))
-            .min(TSO_MAX_PHYSICAL_MS);
-        if target <= prev_w {
-            return Err(DbError::TsoUnavailable(
-                "TSO physical window exhausted".into(),
-            ));
+        let target = now.saturating_add(self.0.2).max(prev_w.saturating_add(1));
+        let target = target.min(TSO_MAX_PHYSICAL_MS);
+        ensure!(target > prev_w, unavail("TSO physical window exhausted"));
+        match self.0.0.advance_window_ms(prev_w, target).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.shutdown();
+                return Err(unavail("TSO lost window"));
+            }
+            Err(e @ (DbError::WriterFenced | DbError::ReadOnly)) => {
+                self.shutdown();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
         }
-        if self.backend.advance_window_ms(prev_w, target).await? {
-            let mut g = self.state.lock();
-            g.win = g.win.max(target);
-            Ok(())
-        } else {
-            self.fenced.store(true, Ordering::Release);
-            Err(DbError::TsoUnavailable("TSO lost window".into()))
-        }
+        let mut g = self.1.lock();
+        g.2 = g.2.max(target);
+        Ok(())
     }
     /// Allocate `count` (`1..=65536`) strictly monotonic EVEN timestamps (`ts & 1 == 0`).
     pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
-        let count = count.clamp(1, 65_536);
-        let (span, max_e) = ((count as u64) * 2, (TSO_MAX_LOGICAL & !1) as u64);
+        let (count, max_e) = (count.clamp(1, 65_536), (TSO_MAX_LOGICAL & !1) as u64);
+        let span = (count as u64) * 2;
         for _ in 0..4 {
-            if self.is_fenced() {
-                return Err(DbError::TsoUnavailable("TSO fenced".into()));
-            }
-            let now = self.clock.now_ms();
-            let res = {
-                let mut g = self.state.lock();
+            ensure!(!self.is_fenced(), unavail("TSO fenced"));
+            let now = self.0.1.now_ms();
+            let mp = {
+                let mut g = self.1.lock();
                 if let Some(mp) = Self::apply_floor(&mut g) {
-                    Err(mp)
+                    mp
                 } else {
-                    if now > g.phys && now < g.win {
-                        g.phys = now;
-                        g.log = 0;
+                    if now > g.0 && now < g.2 {
+                        (g.0, g.1) = (now, 0);
                     }
-                    let base = (g.log as u64 + 1) & !1;
-                    if base + span <= max_e && g.phys < g.win {
-                        g.log = (base + span) as u32;
-                        Ok(GlobalTs::compose(g.phys, (base + 2) as u32))
-                    } else if g.phys.saturating_add(1) < g.win {
-                        g.phys = g.phys.saturating_add(1);
-                        g.log = span as u32;
-                        Ok(GlobalTs::compose(g.phys, 2))
-                    } else {
-                        Err(g.phys.saturating_add(2))
+                    let base = (g.1 as u64 + 1) & !1;
+                    if base + span <= max_e && g.0 < g.2 {
+                        g.1 = (base + span) as u32;
+                        return Ok((GlobalTs::compose(g.0, (base + 2) as u32), count));
+                    } else if g.0.saturating_add(1) < g.2 {
+                        (g.0, g.1) = (g.0.saturating_add(1), span as u32);
+                        return Ok((GlobalTs::compose(g.0, 2), count));
                     }
+                    g.0.saturating_add(2)
                 }
             };
-            match res {
-                Ok(ts) => return Ok((ts, count)),
-                Err(mp) => self.extend_window(mp).await?,
-            }
+            self.extend_window(mp).await?;
         }
-        Err(DbError::TsoUnavailable("TSO window extend failed".into()))
-    }
-    pub async fn allocate_one(&self) -> DbResult<GlobalTs> {
-        Ok(self.allocate_batch(1).await?.0)
+        Err(unavail("TSO window extend failed"))
     }
 }
 impl Drop for TsoServer {
+    fns! { fn drop(&mut self) => { let _ = self.4.send(true); }; }
+}
+
+struct AdvFlightGuard(Arc<(AtomicU64, AtomicBool)>, bool);
+impl AdvFlightGuard {
+    fn release(&mut self) {
+        if self.1 {
+            self.1 = false;
+            self.0.1.store(false, Ordering::SeqCst);
+        }
+    }
+    fn try_reacquire(&mut self) -> bool {
+        if !self.0.1.swap(true, Ordering::SeqCst) {
+            self.1 = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+impl Drop for AdvFlightGuard {
     fn drop(&mut self) {
-        let _ = self.stop.send(true);
+        self.release();
     }
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TsoAllocRequest {
-    pub count: u32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TsoAllocResponse {
-    pub first_ts: u64,
-    pub count: u32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TsoAdvanceRequest {
-    pub min_ts: u64,
-}
-
 #[derive(Clone)]
-struct RemoteTso {
-    client: reqwest::Client,
-    endpoint: String,
-    token: Option<String>,
-}
+struct RemoteTso(
+    reqwest::Client,
+    String,
+    Option<String>,
+    Arc<(AtomicU64, AtomicBool)>,
+);
 impl RemoteTso {
-    fn post<T: Serialize>(&self, path: &str, body: &T) -> reqwest::RequestBuilder {
-        let mut r = self
-            .client
-            .post(format!("{}{path}", self.endpoint))
-            .json(body);
-        if let Some(ref t) = self.token {
-            r = r.bearer_auth(t);
-        }
-        r
+    fns! {
+        async fn post(&self, path: &str, body: &impl Serialize, op: &str) -> DbResult<reqwest::Response> => { let r = self.0.post(format!("{}{path}", self.1)).json(body); self.2.as_deref().into_iter().fold(r, |r, t| r.bearer_auth(t)).send().await.map_err(|e| te(op, e)) };
+        async fn alloc(&self, count: u32) -> DbResult<(GlobalTs, u32)> => { let r = self.post("/internal/tso/alloc", &TsoAllocRequest { count }, "rpc").await?; ensure!(r.status().is_success(), unavail(format!("tso http {}", r.status()))); let b: TsoAllocResponse = r.json().await.map_err(|e| te("dec", e))?; ensure!(b.count >= count, unavail(format!("short {}/{count}", b.count))); Ok((GlobalTs(b.first_ts), b.count)) };
+        async fn advance(&self, min_ts: u64) -> DbResult<()> => { let st = self.post("/internal/tso/advance", &TsoAdvanceRequest { min_ts }, "adv").await?.status(); if st.is_success() { Ok(()) } else if st == reqwest::StatusCode::BAD_REQUEST { Err(DbError::SemanticError(format!("remote tso advance rejected ({st})"))) } else { Err(unavail(format!("remote tso advance unavailable ({st})"))) } };
     }
-    async fn alloc(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
-        let r = self
-            .post("/internal/tso/alloc", &TsoAllocRequest { count })
-            .send()
-            .await
-            .map_err(|e| te("rpc", e))?;
-        if !r.status().is_success() {
-            return Err(DbError::TsoUnavailable(format!("tso http {}", r.status())));
+    fn advance_bg(&self, ts: u64) {
+        if ts == 0 {
+            return;
         }
-        let b: TsoAllocResponse = r.json().await.map_err(|e| te("dec", e))?;
-        Ok((GlobalTs(b.first_ts), b.count))
+        self.3.0.fetch_max(ts, Ordering::SeqCst);
+        if self.3.1.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let r = self.clone();
+        tokio::spawn(async move {
+            let (mut fg, mut sent) = (AdvFlightGuard(r.3.clone(), true), 0u64);
+            loop {
+                let target = r.3.0.load(Ordering::SeqCst);
+                if target > sent {
+                    sent = target;
+                    if r.advance(target).await.is_err() {
+                        break;
+                    }
+                } else {
+                    fg.release();
+                    if r.3.0.load(Ordering::SeqCst) > sent && fg.try_reacquire() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -468,12 +412,18 @@ enum TsoMode {
     Local(Arc<TsoServer>),
     Remote(mpsc::Sender<oneshot::Sender<DbResult<GlobalTs>>>, RemoteTso),
 }
-
 #[derive(Clone)]
 pub struct TsoBatchClient(TsoMode);
 impl TsoBatchClient {
-    pub fn from_local(server: Arc<TsoServer>, _wait_us: u64) -> Self {
-        Self(TsoMode::Local(server))
+    fns! {
+        pub fn from_local(server: Arc<TsoServer>, _wait_us: u64) -> Self => Self(TsoMode::Local(server));
+        pub fn local_server(&self) -> Option<&Arc<TsoServer>> => if let TsoMode::Local(s) = &self.0 { Some(s) } else { None };
+        /// R2-STAB-2: Shut down embedded TsoServer immediately (revoking etcd TSO lease without TTL wait).
+        pub fn shutdown(&self) => if let TsoMode::Local(s) = &self.0 { s.shutdown(); };
+        pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> => match &self.0 { TsoMode::Local(s) => s.try_advance_at_least(GlobalTs(ts)), TsoMode::Remote(_, r) => r.advance(ts).await };
+        pub fn advance_at_least(&self, ts: u64) => match &self.0 { TsoMode::Local(s) => s.advance_at_least(GlobalTs(ts)), TsoMode::Remote(_, r) => r.advance_bg(ts) };
+        pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> => { let c = count.clamp(1, 65_536); match &self.0 { TsoMode::Local(s) => s.allocate_batch(c).await, TsoMode::Remote(_, r) => r.alloc(c).await } };
+        pub async fn allocate(&self) -> DbResult<GlobalTs> => match &self.0 { TsoMode::Local(s) => s.allocate_one().await, TsoMode::Remote(tx, _) => { let (otx, orx) = oneshot::channel(); tx.send(otx).await.map_err(|_| unavail("batcher closed"))?; orx.await.map_err(|_| unavail("waiter dropped"))? } };
     }
     pub fn from_remote(
         client: reqwest::Client,
@@ -481,125 +431,40 @@ impl TsoBatchClient {
         token: Option<String>,
         wait_us: u64,
     ) -> Self {
-        let r = RemoteTso {
+        let r = RemoteTso(
             client,
-            endpoint: endpoint.into().trim_end_matches('/').into(),
+            endpoint.into().trim_end_matches('/').into(),
             token,
-        };
+            Arc::default(),
+        );
         let (tx, mut rx) = mpsc::channel::<oneshot::Sender<DbResult<GlobalTs>>>(4096);
         let (linger, bg) = (Duration::from_micros(wait_us.min(1_000)), r.clone());
         tokio::spawn(async move {
             let mut ws = Vec::with_capacity(256);
             while let Some(first) = rx.recv().await {
-                ws.clear();
                 ws.push(first);
-                while ws.len() < 256 {
-                    if let Ok(w) = rx.try_recv() {
-                        ws.push(w);
-                    } else {
-                        break;
-                    }
+                while ws.len() < 256
+                    && let Ok(w) = rx.try_recv()
+                {
+                    ws.push(w);
                 }
                 if ws.len() < 64 && !linger.is_zero() {
-                    let dl = tokio::time::Instant::now() + linger;
-                    while ws.len() < 256 {
-                        let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        match tokio::time::timeout(rem, rx.recv()).await {
-                            Ok(Some(w)) => ws.push(w),
-                            _ => break,
-                        }
+                    let dl = TokioInstant::now() + linger;
+                    while ws.len() < 256
+                        && let Ok(Some(w)) = timeout_at(dl, rx.recv()).await
+                    {
+                        ws.push(w);
                     }
                 }
-                let n = ws.len() as u32;
-                let res = bg.alloc(n).await.and_then(|(ts, g)| {
-                    if g >= n {
-                        Ok(ts)
-                    } else {
-                        Err(DbError::TsoUnavailable(format!("short {g}/{n}")))
-                    }
-                });
+                let res = bg.alloc(ws.len() as u32).await.map(|(ts, _)| ts);
                 for (i, w) in ws.drain(..).enumerate() {
                     let _ = w.send(
                         res.clone()
-                            .map(|ts| ts.saturating_add_logical((i as u32) * 2)),
+                            .map(|t| t.saturating_add_logical((i as u32) * 2)),
                     );
                 }
             }
         });
         Self(TsoMode::Remote(tx, r))
-    }
-    pub fn local_server(&self) -> Option<&Arc<TsoServer>> {
-        match &self.0 {
-            TsoMode::Local(s) => Some(s),
-            _ => None,
-        }
-    }
-    /// R2-STAB-2: Shut down embedded TsoServer immediately (revoking etcd TSO lease without TTL wait).
-    pub fn shutdown(&self) {
-        if let TsoMode::Local(s) = &self.0 {
-            s.shutdown();
-        }
-    }
-    pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> {
-        match &self.0 {
-            TsoMode::Local(s) => s.try_advance_at_least(GlobalTs(ts)),
-            TsoMode::Remote(_, r) => {
-                let resp = r
-                    .post("/internal/tso/advance", &TsoAdvanceRequest { min_ts: ts })
-                    .send()
-                    .await
-                    .map_err(|e| te("adv", e))?;
-                if !resp.status().is_success() {
-                    return Err(DbError::SemanticError(format!(
-                        "remote tso advance rejected ({})",
-                        resp.status()
-                    )));
-                }
-                Ok(())
-            }
-        }
-    }
-    pub fn advance_at_least(&self, ts: u64) {
-        match &self.0 {
-            TsoMode::Local(s) => s.advance_at_least(GlobalTs(ts)),
-            TsoMode::Remote(_, r) => {
-                let r = r.clone();
-                tokio::spawn(async move {
-                    let _ = r
-                        .post("/internal/tso/advance", &TsoAdvanceRequest { min_ts: ts })
-                        .send()
-                        .await;
-                });
-            }
-        }
-    }
-    pub async fn allocate(&self) -> DbResult<GlobalTs> {
-        match &self.0 {
-            TsoMode::Local(s) => s.allocate_one().await,
-            TsoMode::Remote(tx, _) => {
-                let (otx, orx) = oneshot::channel();
-                tx.send(otx)
-                    .await
-                    .map_err(|_| DbError::TsoUnavailable("batcher closed".into()))?;
-                orx.await
-                    .map_err(|_| DbError::TsoUnavailable("waiter dropped".into()))?
-            }
-        }
-    }
-    pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
-        let count = count.clamp(1, 65_536);
-        match &self.0 {
-            TsoMode::Local(s) => s.allocate_batch(count).await,
-            TsoMode::Remote(_, r) => {
-                let (ts, g) = r.alloc(count).await?;
-                if g < count {
-                    return Err(DbError::TsoUnavailable(format!("short {g}/{count}")));
-                }
-                Ok((ts, g))
-            }
-        }
     }
 }

@@ -941,12 +941,12 @@ proptest! {
 
         // HAVING-only aggregate (`SELECT grp FROM t GROUP BY grp HAVING COUNT(*) >= threshold`)
         let plan = PartialAggPlan {
-            database: "default".into(), table: "t".into(), where_sql: None,
+            database: "default".into(), table: "t".into(), table_alias: None, where_sql: None,
             group_by_sql: vec!["grp".into()], group_out_names: vec!["grp".into()],
             projection_order: vec![(true, 0, "grp".into())],
             agg_items: vec![PartialAggItem { out_name: "__agg_0".into(), op: PartialAggOp::CountStar }],
             having_sql: Some(format!("COUNT(*) >= {threshold}")),
-            order_by: vec![(0, false)], limit: None, offset: 0,
+            order_by: vec![(0, false)], nulls_first: vec![], limit: None, offset: 0,
         };
         let b1 = PartialAggBatch {
             groups: vec![
@@ -1019,11 +1019,30 @@ proptest! {
                 { "sql": "UPDATE ac_t SET bal = bal - ? WHERE id = ?", "params": [delta, 1] },
             ])).await;
             assert_eq!(st, 200);
-            // Must have fallen back to Classic 2PC so id=0 is durably committed and NEVER rolled back!
+            // Must NEVER commit via Async Commit when a secondary matched 0 rows (RTR-P0-4):
+            // re-staging finds only 1 surviving cell (id=0) so it commits safely via 1PC or Classic 2PC.
             let dist = c.router.state.dist.as_ref().unwrap();
-            assert!(dist.tx_2pc_classic_total.load(Ordering::Relaxed) >= 1, "expected fallback to Classic 2PC");
+            assert_eq!(dist.tx_2pc_async_total.load(Ordering::Relaxed), 0, "must not use Async Commit on 0-row secondary");
+            assert!(
+                dist.tx_2pc_classic_total.load(Ordering::Relaxed)
+                    + dist.tx_1pc_total.load(Ordering::Relaxed)
+                    >= 1,
+                "expected safe fallback to 1PC or Classic 2PC"
+            );
             let r = c.query("SELECT bal FROM ac_t WHERE id = 0").await;
             assert_eq!(datum_i64(&r["rows"][0][0]), 1000 + delta);
+            // Also verify 2 surviving cells + 1 missing cell falls back cleanly without Async Commit.
+            c.query("INSERT INTO ac_t (id, bal) VALUES (2, 2000)").await;
+            let (st2, _) = c.tx_batch(json!([
+                { "sql": "UPDATE ac_t SET bal = bal + ? WHERE id = ?", "params": [delta, 0] },
+                { "sql": "UPDATE ac_t SET bal = bal + ? WHERE id = ?", "params": [delta, 2] },
+                { "sql": "UPDATE ac_t SET bal = bal - ? WHERE id = ?", "params": [delta, 1] },
+            ])).await;
+            assert_eq!(st2, 200);
+            let r0 = c.query("SELECT bal FROM ac_t WHERE id = 0").await;
+            let r2 = c.query("SELECT bal FROM ac_t WHERE id = 2").await;
+            assert_eq!(datum_i64(&r0["rows"][0][0]), 1000 + 2 * delta);
+            assert_eq!(datum_i64(&r2["rows"][0][0]), 2000 + delta);
             c.shutdown().await;
         });
     }

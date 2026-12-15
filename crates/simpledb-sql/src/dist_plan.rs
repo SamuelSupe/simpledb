@@ -1,42 +1,71 @@
 //! Network-free Distributed SQL & 2PC Planner + Shared Compiled Point-SQL Cache (P2 + P3).
-
 use crate::executor::resolve_db_and_table;
-use crate::expr::{
-    RowScope, bind_params, eval_expr, expr_contains_agg, ident_name, object_name_last,
+use crate::expr::{self as ex, RowScope, ident_name, object_name_last};
+use crate::parser::{
+    self as ps, ExtendedCommand as Ec, ParsedPartitionClause, format_mysql_node as fmt_sql,
 };
-use crate::parser::{ExtendedCommand, ParsedPartitionClause, parse_mysql_sql};
-use crate::partial_agg::{PartialAggItem, PartialAggOp, PartialAggPlan};
-use crate::planner::collect_and_conjuncts;
-use crate::row_io::{cast_column, parse_single_expr};
+use crate::partial_agg::{PartialAggItem, PartialAggOp as Ao, PartialAggPlan};
+use crate::planner::{self as pln, AccessPath, LogicalScan, comparison_key};
+use crate::row_io::{self as rio, cast_column, parse_single_expr};
 use bytes::Bytes;
 use dashmap::DashMap;
 use simpledb_catalog::{
-    GlobalCatalogCache, GlobalTableMeta, PartitionPlacement, PartitionSpec, TableSchema,
+    ColumnDef, GlobalCatalogCache, GlobalTableMeta, IndexDef, PartitionPlacement, PartitionSpec,
+    TableSchema,
 };
-use simpledb_common::codec::{encode_mvcc_row_logical_key, encode_pk_suffix};
-use simpledb_common::{Datum, DbError, DbResult, Row};
+use simpledb_common::{Collation, Datum, DbError, DbResult, Row, codec};
 use sqlparser::ast::{
-    AssignmentTarget, BinaryOperator, DuplicateTreatment, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, InTarget, JoinConstraint, JoinOperator, LimitClause,
-    OrderByKind, OrderBySort, Query, Select, SelectItem, SetExpr, Statement, TableFactor, Value,
+    self as a, BinaryOperator as Op, Expr as E, FunctionArg::Unnamed as Un, FunctionArgExpr as Fa,
+    JoinConstraint::On, JoinOperator as Jo, SelectItem as Si, SetExpr as Se, Statement as St,
+    TableFactor as Tf, Value as V, Visit, visit_expressions, visit_relations,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
+use std::collections::BTreeSet;
+use std::ops::Bound::{self, Excluded as Exc, Included as Inc, Unbounded as Unb};
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::{Arc, OnceLock};
 
+type Meta = Arc<GlobalTableMeta>;
+type CacheMap = DashMap<String, (Arc<St>, Option<Arc<CompiledPointSql>>)>;
+type Ctx<'a> = (&'a str, &'a str, &'a GlobalCatalogCache);
+const MAX_CACHED_SQL_BYTES: usize = 16_384;
+macro_rules! g {
+    (r $c:expr => $v:expr) => { if $c { return $v; } };
+    (e $c:expr => $v:expr) => { if $c { return Err($v); } };
+    (s $e:expr => $v:expr) => { match $e { Some(x) => x, None => return $v } };
+    (p $e:expr, $p:pat => $r:expr; $d:expr) => { match $e { $p => $r, _ => return $d } };
+    (b $c:expr => $t:expr; $f:expr) => { if $c { $t } else { $f } };
+    (m $($t:ident)::+ => $($f:ident $(: $v:expr)?),* $(,)?) => { $($t)::+ { $($f $(: $v)?),* } };
+    (md $($t:ident)::+ => $($f:ident $(: $v:expr)?),+ ; $r:expr) => { $($t)::+ { $($f $(: $v)?,)+ ..$r } };
+}
+macro_rules! fns {
+    ($($(#[$m:meta])* $v:vis fn $n:ident ($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
+        $($(#[$m])* $v fn $n($($p)*) $(-> $r)? { $b })*
+    };
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShuffleJoinType {
     Inner,
     Left,
 }
-
 #[derive(Debug, Clone, Default)]
 pub struct SortLimit {
+    pub access: Option<AccessPath>,
+    pub collations: Vec<Collation>,
+    pub distinct: bool,
+    pub hidden: usize,
     pub order_by: Vec<(String, bool)>,
+    pub nulls_first: Vec<Option<bool>>,
     pub limit: Option<usize>,
     pub offset: usize,
 }
-
+impl SortLimit {
+    pub fn index_read(&self) -> Option<(&IndexDef, &[Datum])> {
+        let (i, p) = g!(p self.access.as_ref()?,
+            AccessPath::IndexScan { index: i, eq_prefix: p, .. } => (i, p); None);
+        (!p.is_empty() && p.len() == i.columns.len() && !p.iter().any(Datum::is_null))
+            .then_some((i, p.as_slice()))
+    }
+}
 #[derive(Debug, Clone)]
 pub enum DistributedPlan {
     CreatePartitionedTable {
@@ -47,17 +76,17 @@ pub enum DistributedPlan {
         if_not_exists: bool,
     },
     DropPartitionedTable {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         if_exists: bool,
     },
     CreateGlobalIndex {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         unique: bool,
         index_name: String,
         columns: Vec<String>,
     },
     SplitPartition {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         target_partition: String,
         split_at: Datum,
         left_name: String,
@@ -65,27 +94,27 @@ pub enum DistributedPlan {
         target_cell: Option<String>,
     },
     ShowPartitions {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
     },
     ExplainDistributed {
         plan_summary: Vec<(String, String)>,
         referenced_tables: Vec<(String, String)>,
     },
     DistributedSelect {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         targets: Vec<PartitionPlacement>,
         sql: String,
         params: Vec<Datum>,
         sl: SortLimit,
     },
     TwoStageAgg {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         targets: Vec<PartitionPlacement>,
         partial_plan: PartialAggPlan,
     },
     DistributedJoin {
-        left_meta: Arc<GlobalTableMeta>,
-        right_meta: Option<Arc<GlobalTableMeta>>,
+        left_meta: Meta,
+        right_meta: Option<Meta>,
         right_unpart: Option<(String, String)>,
         targets: Vec<PartitionPlacement>,
         left_alias: String,
@@ -99,12 +128,12 @@ pub enum DistributedPlan {
         colocated: bool,
     },
     DistributedInsert {
-        meta: Arc<GlobalTableMeta>,
-        per_partition_rows: BTreeMap<u32, Vec<Row>>,
+        meta: Meta,
+        per_partition_rows: Vec<(u32, Row)>,
         ignore: bool,
     },
     DistributedDml {
-        meta: Arc<GlobalTableMeta>,
+        meta: Meta,
         targets: Vec<PartitionPlacement>,
         pk_logical_key: Option<Bytes>,
         sql: String,
@@ -112,202 +141,15 @@ pub enum DistributedPlan {
         is_delete: bool,
     },
 }
-
 impl DistributedPlan {
     pub fn describe(&self) -> Vec<(String, String)> {
-        let (pt, detail) = match self {
-            Self::CreatePartitionedTable {
-                table_name,
-                parsed_partition,
-                ..
-            } => (
-                "CreatePartitionedTable",
-                format!("{table_name} ({:?})", parsed_partition.kind),
-            ),
-            Self::DropPartitionedTable { meta, .. } => {
-                ("DropPartitionedTable", meta.schema.name.clone())
-            }
-            Self::CreateGlobalIndex {
-                meta,
-                index_name,
-                columns,
-                unique,
-            } => (
-                "CreateGlobalIndex",
-                format!(
-                    "{}.{index_name} unique={unique} ({})",
-                    meta.schema.name,
-                    columns.join(",")
-                ),
-            ),
-            Self::SplitPartition {
-                meta,
-                target_partition,
-                split_at,
-                left_name,
-                right_name,
-                ..
-            } => (
-                "ZeroCopyOnlineSplit",
-                format!(
-                    "{}.{target_partition} at {split_at:?} -> {left_name},{right_name}",
-                    meta.schema.name
-                ),
-            ),
-            Self::ShowPartitions { meta } => ("ShowPartitions", meta.schema.name.clone()),
-            Self::ExplainDistributed { plan_summary, .. } => return plan_summary.clone(),
-            Self::DistributedSelect { meta, targets, .. } if targets.len() == 1 => (
-                "SinglePartitionRead (Pruned)",
-                format!(
-                    "{} -> {} ({})",
-                    meta.schema.name, targets[0].name, targets[0].cell_id
-                ),
-            ),
-            Self::DistributedSelect {
-                meta, targets, sl, ..
-            } => (
-                "ScatterGatherSelect",
-                format!(
-                    "{} ({} shards, limit={:?})",
-                    meta.schema.name,
-                    targets.len(),
-                    sl.limit
-                ),
-            ),
-            Self::TwoStageAgg {
-                meta,
-                targets,
-                partial_plan,
-            } => (
-                "TwoStagePartialFinalAgg",
-                format!(
-                    "{} ({} shards, {} aggs)",
-                    meta.schema.name,
-                    targets.len(),
-                    partial_plan.agg_items.len()
-                ),
-            ),
-            Self::DistributedJoin {
-                left_meta,
-                right_meta,
-                targets,
-                colocated: true,
-                ..
-            } => (
-                "ColocatedPartitionWiseJoin",
-                format!(
-                    "{} JOIN {} ({} shards)",
-                    left_meta.schema.name,
-                    right_meta.as_ref().map_or("", |m| m.schema.name.as_str()),
-                    targets.len()
-                ),
-            ),
-            Self::DistributedJoin {
-                left_meta,
-                right_meta,
-                left_join_col,
-                right_join_col,
-                ..
-            } => (
-                "RouterHashShuffleJoin",
-                format!(
-                    "{} JOIN {} ON {left_join_col}={right_join_col}",
-                    left_meta.schema.name,
-                    right_meta
-                        .as_ref()
-                        .map_or("unpartitioned", |m| m.schema.name.as_str())
-                ),
-            ),
-            Self::DistributedInsert {
-                meta,
-                per_partition_rows,
-                ..
-            } => (
-                if per_partition_rows.len() <= 1 {
-                    "DistributedInsert (1PC Fast-Path)"
-                } else {
-                    "DistributedInsert (Percolator 2PC)"
-                },
-                format!("{} ({} shards)", meta.schema.name, per_partition_rows.len()),
-            ),
-            Self::DistributedDml {
-                meta,
-                targets,
-                pk_logical_key,
-                ..
-            } => (
-                if pk_logical_key.is_some() {
-                    "DistributedPointDml (1PC / Fused 2PC)"
-                } else {
-                    "DistributedScanDml (Percolator 2PC)"
-                },
-                format!("{} ({} shards)", meta.schema.name, targets.len()),
-            ),
-        };
-        vec![("plan_type".into(), pt.into()), ("detail".into(), detail)]
+        describe_plan(self)
     }
-
     /// R2-SEC-1: Tables referenced by this plan, used for `EXPLAIN DISTRIBUTED` RBAC checks.
     pub fn referenced_tables(&self) -> Vec<(String, String)> {
-        match self {
-            Self::CreatePartitionedTable { db, table_name, .. } => {
-                vec![(db.clone(), table_name.clone())]
-            }
-            Self::DropPartitionedTable { meta, .. }
-            | Self::CreateGlobalIndex { meta, .. }
-            | Self::SplitPartition { meta, .. }
-            | Self::ShowPartitions { meta }
-            | Self::DistributedSelect { meta, .. }
-            | Self::TwoStageAgg { meta, .. }
-            | Self::DistributedInsert { meta, .. }
-            | Self::DistributedDml { meta, .. } => {
-                vec![(meta.db_name.clone(), meta.schema.name.clone())]
-            }
-            Self::DistributedJoin {
-                left_meta,
-                right_meta,
-                right_unpart,
-                ..
-            } => {
-                let mut v = vec![(left_meta.db_name.clone(), left_meta.schema.name.clone())];
-                if let Some(rm) = right_meta {
-                    v.push((rm.db_name.clone(), rm.schema.name.clone()));
-                } else if let Some((rdb, rtbl)) = right_unpart {
-                    v.push((rdb.clone(), rtbl.clone()));
-                }
-                v
-            }
-            Self::ExplainDistributed {
-                referenced_tables, ..
-            } => referenced_tables.clone(),
-        }
+        ref_tables(self)
     }
 }
-
-pub(crate) fn eval_const(e: &Expr) -> DbResult<Datum> {
-    eval_expr(e, &[], &RowScope::default())
-}
-pub(crate) fn strip_nested(mut e: &Expr) -> &Expr {
-    while let Expr::Nested(i) = e {
-        e = i;
-    }
-    e
-}
-pub(crate) fn col_id_bare(e: &Expr) -> Option<String> {
-    match strip_nested(e) {
-        Expr::Identifier(i) => Some(ident_name(i)),
-        Expr::CompoundIdentifier(is) => is.last().map(ident_name),
-        _ => None,
-    }
-}
-fn expr_col_name(e: &Expr) -> String {
-    col_id_bare(e).unwrap_or_else(|| e.to_string())
-}
-fn is_ph(e: &Expr) -> bool {
-    matches!(e, Expr::Value(v) if matches!(v.value, Value::Placeholder(_)))
-}
-
-// ---- 100× Shared Router + Cell Compiled Point-SQL Cache ----
 pub(crate) enum FastSetVal {
     Param(usize),
     Const(Datum),
@@ -330,1210 +172,813 @@ pub(crate) struct CompiledPointSql {
     pub param_idx: usize,
     pub op: PointOp,
 }
-pub(crate) fn shared_sql_cache()
--> &'static DashMap<String, (Arc<Statement>, Option<Arc<CompiledPointSql>>)> {
-    static C: OnceLock<DashMap<String, (Arc<Statement>, Option<Arc<CompiledPointSql>>)>> =
-        OnceLock::new();
+fns! {
+fn ieq(a: &str, b: &str) -> bool => a.eq_ignore_ascii_case(b);
+fn unsup(m: impl Into<String>) -> DbError => DbError::Unsupported(m.into());
+fn expr_col_name(e: &E) -> String => col_id_bare(e).unwrap_or_else(|| e.to_string());
+fn all_pl(s: &PartitionSpec) -> Vec<PartitionPlacement> =>
+    s.all_active_placements().into_iter().cloned().collect();
+fn need_spec(s: &TableSchema) -> DbResult<&PartitionSpec> =>
+    s.partition.as_ref().ok_or_else(|| DbError::Internal("missing partition spec".into()));
+fn fwd_sql(raw: &str, ps: &[Datum], bound: &St) -> (String, Vec<Datum>) =>
+    g!(b ps.is_empty() => (fmt_sql(bound), Vec::new()); (raw.into(), ps.to_vec()));
+fn c_chk(c: Ctx<'_>, db: &str, tbl: &str) -> DbResult<Option<Meta>> =>
+    (check_not_internal_gidx(tbl)?, Ok(c.2.get_cached(c.0, db, tbl))).1;
+fn c_req(c: Ctx<'_>, db: Option<&str>, tbl: &str) -> DbResult<Meta> =>
+    c_chk(c, db.unwrap_or(c.1), tbl)?.ok_or_else(|| DbError::TableNotFound(tbl.into()));
+fn c_res(c: Ctx<'_>, name: &a::ObjectName) -> DbResult<(String, String, Option<Meta>)> => {
+    let (db, tbl) = resolve_db_and_table(c.1, name)?;
+    Ok((db.to_string(), tbl.clone(), c_chk(c, &db, &tbl)?))
+};
+fn proj_expr(it: &Si) -> Option<&E> => match it {
+    Si::UnnamedExpr(e) | Si::ExprWithAlias { expr: e, .. }
+    | Si::ExprWithAliases { expr: e, .. } => Some(e), _ => None,
+};
+fn delete_from(d: &a::Delete) -> &[a::TableWithJoins] =>
+    match &d.from { a::FromTable::WithFromKeyword(v) | a::FromTable::WithoutKeyword(v) => v };
+fn tbl_ref(tf: &Tf) -> Option<(&a::ObjectName, Option<&str>)> => match tf {
+    Tf::Table { name: n, alias: a, .. } => Some((n, a.as_ref().map(|x| x.name.value.as_str()))),
+    _ => None,
+};
+fn eq_bin(e: &E) -> Option<(&E, &E)> => g!(p strip_nested(e),
+    E::BinaryOp { left, op: Op::Eq, right } => Some((left.as_ref(), right.as_ref())); None);
+fn col_match_rel(e: &E, rel: &str) -> Option<String> => match strip_nested(e) {
+    E::Identifier(id) => Some(ident_name(id)),
+    E::CompoundIdentifier(v) if v.len() == 2 && (rel.is_empty() || ieq(&ident_name(&v[0]), rel)) =>
+        Some(ident_name(&v[1])),
+    _ => None,
+};
+pub(crate) fn eval_const(e: &E) -> DbResult<Datum> => ex::eval_expr(e, &[], &RowScope::default());
+pub(crate) fn strip_nested(e: &E) -> &E => match e { E::Nested(i) => strip_nested(i), _ => e };
+pub(crate) fn col_id_bare(e: &E) -> Option<String> => match strip_nested(e) {
+    E::Identifier(i) => Some(ident_name(i)), E::CompoundIdentifier(v) => v.last().map(ident_name),
+    _ => None,
+};
+pub(crate) fn shared_sql_cache() -> &'static CacheMap => {
+    static C: OnceLock<CacheMap> = OnceLock::new();
     C.get_or_init(|| DashMap::with_capacity(1024))
-}
-fn ph_count(e: &Expr) -> usize {
-    match e {
-        e if is_ph(e) => 1,
-        Expr::BinaryOp { left, right, .. } => ph_count(left) + ph_count(right),
-        Expr::UnaryOp { expr, .. } | Expr::Nested(expr) | Expr::Cast { expr, .. } => ph_count(expr),
-        _ => 0,
-    }
-}
-fn compile_point(stmt: &Arc<Statement>) -> Option<CompiledPointSql> {
-    let (name, alias, we, p0, op) = match stmt.as_ref() {
-        Statement::Update(u) => {
-            let TableFactor::Table { name, alias, .. } = &u.table.relation else {
-                return None;
-            };
-            let p0 = u.assignments.iter().map(|a| ph_count(&a.value)).sum();
-            let fast_set = (u.assignments.len() == 1)
-                .then(|| {
-                    let AssignmentTarget::ColumnName(obj) = &u.assignments[0].target else {
-                        return None;
-                    };
-                    let sc = obj.0.last()?.to_string().trim_matches('`').to_string();
-                    let val_of = |e: &Expr| -> Option<FastSetVal> {
-                        if is_ph(e) {
-                            Some(FastSetVal::Param(0))
-                        } else if ph_count(e) == 0 {
-                            eval_const(e).ok().map(FastSetVal::Const)
-                        } else {
-                            None
-                        }
-                    };
-                    let (fv, sign) = match &u.assignments[0].value {
-                        Expr::BinaryOp {
-                            left: l,
-                            op: BinaryOperator::Plus,
-                            right: r,
-                        } if col_id_bare(l).is_some_and(|c| c.eq_ignore_ascii_case(&sc)) => {
-                            (val_of(r)?, 1i8)
-                        }
-                        Expr::BinaryOp {
-                            left: l,
-                            op: BinaryOperator::Minus,
-                            right: r,
-                        } if col_id_bare(l).is_some_and(|c| c.eq_ignore_ascii_case(&sc)) => {
-                            (val_of(r)?, -1i8)
-                        }
-                        e => (val_of(e)?, 0i8),
-                    };
-                    Some((sc, fv, sign))
-                })
-                .flatten();
-            (
-                name,
-                alias,
-                u.selection.as_ref()?,
-                p0,
-                PointOp::Update { fast_set },
-            )
-        }
-        Statement::Delete(d) => {
-            let ts = match &d.from {
-                sqlparser::ast::FromTable::WithFromKeyword(v)
-                | sqlparser::ast::FromTable::WithoutKeyword(v) => v,
-            };
-            let TableFactor::Table { name, alias, .. } = &ts.first()?.relation else {
-                return None;
-            };
-            (name, alias, d.selection.as_ref()?, 0, PointOp::Delete)
-        }
-        Statement::Query(q) => {
-            let SetExpr::Select(sel) = q.body.as_ref() else {
-                return None;
-            };
-            let first = sel.from.first()?;
-            if !first.joins.is_empty() || sel.from.len() != 1 || query_has_agg(sel) {
-                return None;
-            }
-            let TableFactor::Table { name, alias, .. } = &first.relation else {
-                return None;
-            };
-            let p0 = sel
-                .projection
-                .iter()
-                .map(|it| match it {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        ph_count(e)
-                    }
-                    _ => 0,
-                })
-                .sum();
-            let (limit, offset) = extract_limit_offset(q).ok()?;
-            let proj = (q.order_by.is_none() && p0 == 0)
-                .then(|| {
-                    sel.projection
-                        .iter()
-                        .map(|it| match it {
-                            SelectItem::Wildcard(_) => Some(None),
-                            SelectItem::UnnamedExpr(e) => Some(Some(col_id_bare(e)?)),
-                            _ => None,
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .flatten();
-            (
-                name,
-                alias,
-                sel.selection.as_ref()?,
-                p0,
-                PointOp::Select {
-                    proj,
-                    limit,
-                    offset,
-                },
-            )
-        }
-        _ => return None,
-    };
-    let (db, table): (Option<String>, String) = match name.0.len() {
-        1 => (None, name.0[0].to_string().trim_matches('`').to_string()),
-        2 => (
-            Some(name.0[0].to_string().trim_matches('`').to_string()),
-            name.0[1].to_string().trim_matches('`').to_string(),
-        ),
-        _ => return None,
-    };
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = strip_nested(we)
-    else {
-        return None;
-    };
-    let col = col_match_rel(left, alias.as_ref().map_or(&table, |a| &a.name.value))?;
-    is_ph(right).then_some(CompiledPointSql {
-        db,
-        table,
-        col,
-        param_idx: p0,
-        op,
-    })
-}
-
-const MAX_CACHED_SQL_BYTES: usize = 16_384;
-
-pub(crate) fn get_or_cache_stmt(
-    sql: &str,
-    cacheable: bool,
-) -> DbResult<(Arc<Statement>, Option<Arc<CompiledPointSql>>)> {
-    let can_cache = cacheable && sql.len() <= MAX_CACHED_SQL_BYTES;
-    if can_cache && let Some(h) = shared_sql_cache().get(sql) {
-        return Ok(h.value().clone());
-    }
-    let st = parse_mysql_sql(sql)?
-        .statements
-        .into_iter()
-        .next()
-        .ok_or_else(|| DbError::SyntaxError("empty SQL".into()))?;
-    let arc = Arc::new(st);
-    let pair = (
-        arc.clone(),
-        can_cache
-            .then(|| compile_point(&arc).map(Arc::new))
-            .flatten(),
-    );
-    if can_cache {
-        let c = shared_sql_cache();
-        if c.len() >= 4096 {
-            c.clear();
-        }
-        c.insert(sql.into(), pair.clone());
-    }
-    Ok(pair)
-}
-
-/// R2-SEC-2: Reserve internal global index table prefix `__gidx_` against direct user SQL access.
-fn check_not_internal_gidx(table: &str) -> DbResult<()> {
-    if table.len() >= 7 && table.as_bytes()[..7].eq_ignore_ascii_case(b"__gidx_") {
-        return Err(DbError::Forbidden(format!(
-            "direct SQL access to internal global index table '{table}' is forbidden"
-        )));
-    }
+};
+fn has_unsup_sel_clause(q: &a::Query, sel: &a::Select) -> bool =>
+    q.fetch.is_some() || !q.locks.is_empty() || sel.qualify.is_some() || sel.top.is_some()
+    || crate::window::projection_has_window(&sel.projection);
+pub(crate) fn query_has_agg(sel: &a::Select) -> bool =>
+    sel.projection.iter().filter_map(proj_expr).any(ex::expr_contains_agg)
+    || sel.having.as_ref().is_some_and(ex::expr_contains_agg)
+    || !matches!(sel.group_by, a::GroupByExpr::Expressions(ref v, _) if v.is_empty());
+pub(crate) fn check_write_shape(stmt: &St) -> DbResult<()> => {
+    g!(e match stmt {
+        St::Update(u) => u.limit.is_some() || !u.order_by.is_empty() || !u.table.joins.is_empty()
+            || u.from.is_some() || u.returning.is_some(),
+        St::Delete(d) => d.limit.is_some() || !d.order_by.is_empty() || d.using.is_some()
+            || d.returning.is_some() || !d.tables.is_empty() || delete_from(d).len() != 1
+            || !delete_from(d)[0].joins.is_empty(),
+        St::Insert(i) =>
+            i.replace_into || i.on.is_some() || i.returning.is_some() || i.or.is_some(),
+        _ => false,
+    } => unsup(concat!("unsupported distributed write clause ",
+        "(ORDER BY, LIMIT, JOIN, RETURNING, REPLACE or upsert)")));
     Ok(())
-}
-
-fn eval_fast(
-    t: &CompiledPointSql,
-    slug: &str,
-    ddb: &str,
-    sql: &str,
-    params: &[Datum],
-    cat: &GlobalCatalogCache,
-) -> Option<DbResult<Option<DistributedPlan>>> {
-    if let Err(e) = check_not_internal_gidx(&t.table) {
-        return Some(Err(e));
-    }
-    let Some(meta) = cat.get_cached(slug, t.db.as_deref().unwrap_or(ddb), &t.table) else {
-        return Some(Ok(None));
-    };
-    let spec = meta.schema.partition.as_ref()?;
-    let (pcols, ci) = (spec.partition_columns(), meta.schema.column_index(&t.col)?);
-    if pcols.len() != 1 || !pcols[0].eq_ignore_ascii_case(&t.col) {
-        return None;
-    }
-    let raw = params.get(t.param_idx)?;
-    if raw.is_null() {
-        return None;
-    }
-    let cv = cast_column(raw, &meta.schema.columns[ci]).ok()?;
-    let pl = spec
-        .placement_for(spec.route_values(std::slice::from_ref(&cv)).ok()?)?
-        .clone();
-    match &t.op {
-        PointOp::Select { limit, offset, .. } => {
-            Some(Ok(Some(DistributedPlan::DistributedSelect {
-                meta,
-                targets: vec![pl],
-                sql: sql.into(),
-                params: params.to_vec(),
-                sl: SortLimit {
-                    order_by: Vec::new(),
-                    limit: *limit,
-                    offset: *offset,
-                },
-            })))
-        }
-        PointOp::Update { .. } | PointOp::Delete => {
-            if meta.schema.pk_col_indices().as_slice() != [ci] {
-                return None;
-            }
-            let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(std::slice::from_ref(&cv)));
-            Some(Ok(Some(DistributedPlan::DistributedDml {
-                meta,
-                targets: vec![pl],
-                pk_logical_key: Some(lk),
-                sql: sql.into(),
-                params: params.to_vec(),
-                is_delete: matches!(t.op, PointOp::Delete),
-            })))
-        }
-    }
-}
-
-pub fn plan_distributed_sql(
-    slug: &str,
-    ddb: &str,
-    sql: &str,
-    params: &[Datum],
-    cat: &GlobalCatalogCache,
-) -> DbResult<Option<DistributedPlan>> {
-    if let Some(parts) = crate::parser::split_sql_statements(sql)? {
-        // The Cell executes a local script under a single session. Check all
-        // statements before allowing even its first write to reach the Cell.
-        let mut db = ddb.to_owned();
-        for part in parts {
-            let Ok(parsed) = parse_mysql_sql(part) else {
-                // The Cell reports the failing statement and completed prefix.
-                continue;
-            };
-            if references_global_table(slug, &db, &parsed, cat) {
-                return Err(DbError::Unsupported(
-                    "send partitioned statements separately or use /v1/tx/batch for DML".into(),
-                ));
-            }
-            use sqlparser::ast::Use;
-            if let [Statement::Use(Use::Object(n) | Use::Database(n) | Use::Schema(n))] =
-                parsed.statements.as_slice()
-            {
-                db = object_name_last(n);
-            }
-        }
-        return Ok(None);
-    }
-    plan_distributed_sql_inner(slug, ddb, sql, params, cat, 0)
-}
-
-fn references_global_table(
-    slug: &str,
-    db: &str,
-    parsed: &crate::parser::ParsedSql,
-    cat: &GlobalCatalogCache,
-) -> bool {
-    use sqlparser::ast::ObjectType;
-    use std::ops::ControlFlow;
-    if parsed.partition_clause.is_some() {
-        return true;
-    }
-    match &parsed.extended {
-        Some(
-            ExtendedCommand::RenameIndex {
-                database, table, ..
-            }
-            | ExtendedCommand::ShowIndexes { database, table },
-        ) => {
-            return cat
-                .get_cached(slug, database.as_deref().unwrap_or(db), table)
-                .is_some();
-        }
-        Some(
-            ExtendedCommand::ShowPartitions { .. }
-            | ExtendedCommand::CreateGlobalIndex { .. }
-            | ExtendedCommand::SplitPartition { .. }
-            | ExtendedCommand::ExplainDistributed { .. },
-        ) => return true,
-        _ => {}
-    }
-    parsed.statements.iter().any(|stmt| {
-        if let Statement::Drop {
-            object_type: ObjectType::Database | ObjectType::Schema,
-            names,
-            ..
-        } = stmt
-        {
-            return names
-                .iter()
-                .any(|n| cat.has_tables_in_db(slug, &object_name_last(n)));
-        }
-        sqlparser::ast::visit_relations(stmt, |name| match resolve_db_and_table(db, name) {
-            Ok((d, t)) if cat.get_cached(slug, &d, &t).is_some() => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        })
-        .is_break()
-    })
-}
-
-fn plan_distributed_sql_inner(
-    slug: &str,
-    ddb: &str,
-    sql: &str,
-    params: &[Datum],
-    cat: &GlobalCatalogCache,
-    depth: u8,
-) -> DbResult<Option<DistributedPlan>> {
-    if !params.is_empty()
-        && let Some(h) = shared_sql_cache().get(sql)
-        && let Some(ref t) = h.value().1
-        && let Some(r) = eval_fast(t, slug, ddb, sql, params, cat)
-    {
-        return r;
-    }
-    let parsed = parse_mysql_sql(sql)?;
-    if let Some(ext) = parsed.extended {
-        return match ext {
-            ExtendedCommand::ShowPartitions { database, table } => {
-                check_not_internal_gidx(&table)?;
-                Ok(cat
-                    .get_cached(slug, database.as_deref().unwrap_or(ddb), &table)
-                    .map(|meta| DistributedPlan::ShowPartitions { meta }))
-            }
-            ExtendedCommand::ExplainDistributed { inner_sql } => {
-                // R2-SEC-3: Prevent recursive `EXPLAIN DISTRIBUTED EXPLAIN DISTRIBUTED ...` stack overflow!
-                if depth >= 1 {
-                    return Err(DbError::SyntaxError(
-                        "nested EXPLAIN DISTRIBUTED is not supported".into(),
-                    ));
-                }
-                let inner =
-                    plan_distributed_sql_inner(slug, ddb, &inner_sql, params, cat, depth + 1)?;
-                let (sum, referenced_tables) = match inner {
-                    Some(p) => (p.describe(), p.referenced_tables()),
-                    None => (
-                        vec![(
-                            "plan_type".into(),
-                            "SingleCellPassthrough (non-partitioned fast-path)".into(),
-                        )],
-                        Vec::new(),
-                    ),
-                };
-                Ok(Some(DistributedPlan::ExplainDistributed {
-                    plan_summary: sum,
-                    referenced_tables,
-                }))
-            }
-            ExtendedCommand::SplitPartition {
-                database,
-                table,
-                target_partition,
-                split_at_sql,
-                left_name,
-                right_name,
-                target_cell,
-            } => {
-                check_not_internal_gidx(&table)?;
-                let meta = cat
-                    .get_cached(slug, database.as_deref().unwrap_or(ddb), &table)
-                    .ok_or_else(|| DbError::TableNotFound(table.clone()))?;
-                let e = parse_single_expr(&split_at_sql)?;
-                Ok(Some(DistributedPlan::SplitPartition {
-                    meta,
-                    target_partition,
-                    split_at: eval_const(&e)?,
-                    left_name,
-                    right_name,
-                    target_cell,
-                }))
-            }
-            ExtendedCommand::CreateGlobalIndex {
-                unique,
-                index_name,
-                database,
-                table,
-                columns,
-            } => {
-                check_not_internal_gidx(&table)?;
-                let meta = cat
-                    .get_cached(slug, database.as_deref().unwrap_or(ddb), &table)
-                    .ok_or_else(|| DbError::TableNotFound(table.clone()))?;
-                Ok(Some(DistributedPlan::CreateGlobalIndex {
-                    meta,
-                    unique,
-                    index_name,
-                    columns,
-                }))
-            }
-            _ => Ok(None),
-        };
-    }
-    let Some(mut stmt) = parsed.statements.into_iter().next() else {
-        return Ok(None);
-    };
-    if let Statement::CreateTable(ref ct) = stmt
-        && let Some(parsed_partition) = parsed.partition_clause
-    {
-        let ((db, table_name), (base_create_sql, _)) = (
-            resolve_db_and_table(ddb, &ct.name)?,
-            crate::parser::extract_partition_clause(sql)?,
-        );
-        check_not_internal_gidx(&table_name)?;
-        return Ok(Some(DistributedPlan::CreatePartitionedTable {
-            db: db.into_owned(),
-            table_name,
-            base_create_sql,
-            parsed_partition,
-            if_not_exists: ct.if_not_exists,
-        }));
-    }
-    if cat.is_empty_fast() {
-        return Ok(None);
-    }
-    if !params.is_empty() {
-        if sql.len() <= MAX_CACHED_SQL_BYTES {
-            let c = shared_sql_cache();
-            if !c.contains_key(sql) {
-                if c.len() >= 4096 {
-                    c.clear();
-                }
-                let arc = Arc::new(stmt.clone());
-                let tpl = compile_point(&arc).map(Arc::new);
-                c.insert(sql.into(), (arc, tpl.clone()));
-                if let Some(ref t) = tpl
-                    && let Some(r) = eval_fast(t, slug, ddb, sql, params, cat)
-                {
-                    return r;
-                }
-            }
-        }
-        let mut cur = 0;
-        bind_params(&mut stmt, params, &mut cur)?;
-    }
-    match &stmt {
-        Statement::Drop {
-            object_type: sqlparser::ast::ObjectType::Table,
-            names,
-            if_exists,
-            ..
-        } if names.len() == 1 => {
-            let (db, tbl) = resolve_db_and_table(ddb, &names[0])?;
-            check_not_internal_gidx(&tbl)?;
-            Ok(cat
-                .get_cached(slug, &db, &tbl)
-                .map(|meta| DistributedPlan::DropPartitionedTable {
-                    meta,
-                    if_exists: *if_exists,
-                }))
-        }
-        Statement::Insert(ins) => {
-            let sqlparser::ast::TableObject::TableName(ref name) = ins.table else {
-                return Ok(None);
-            };
-            let (db, tbl) = resolve_db_and_table(ddb, name)?;
-            check_not_internal_gidx(&tbl)?;
-            let Some(meta) = cat.get_cached(slug, &db, &tbl) else {
-                return Ok(None);
-            };
-            let spec = meta
-                .schema
-                .partition
-                .as_ref()
-                .ok_or_else(|| DbError::Internal("missing spec".into()))?;
-            Ok(Some(DistributedPlan::DistributedInsert {
-                per_partition_rows: route_insert_values(&meta.schema, spec, ins)?,
-                meta,
-                ignore: ins.ignore,
-            }))
-        }
-        Statement::Update(u) => {
-            let TableFactor::Table { name, alias, .. } = &u.table.relation else {
-                return Ok(None);
-            };
-            plan_dml(
-                slug,
-                ddb,
-                name,
-                alias.as_ref(),
-                u.selection.as_ref(),
-                sql,
-                params,
-                &stmt,
-                false,
-                cat,
-            )
-        }
-        Statement::Delete(d) => {
-            let ts = match &d.from {
-                sqlparser::ast::FromTable::WithFromKeyword(v)
-                | sqlparser::ast::FromTable::WithoutKeyword(v) => v,
-            };
-            let Some(TableFactor::Table { name, alias, .. }) = ts.first().map(|t| &t.relation)
-            else {
-                return Ok(None);
-            };
-            plan_dml(
-                slug,
-                ddb,
-                name,
-                alias.as_ref(),
-                d.selection.as_ref(),
-                sql,
-                params,
-                &stmt,
-                true,
-                cat,
-            )
-        }
-        Statement::Query(q) => plan_query(slug, ddb, q, sql, params, &stmt, cat),
-        _ => Ok(None),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_dml(
-    slug: &str,
-    ddb: &str,
-    name: &sqlparser::ast::ObjectName,
-    alias: Option<&sqlparser::ast::TableAlias>,
-    sel: Option<&Expr>,
-    raw: &str,
-    params: &[Datum],
-    bound: &Statement,
-    is_delete: bool,
-    cat: &GlobalCatalogCache,
-) -> DbResult<Option<DistributedPlan>> {
-    let (db, tbl) = resolve_db_and_table(ddb, name)?;
-    check_not_internal_gidx(&tbl)?;
-    let Some(meta) = cat.get_cached(slug, &db, &tbl) else {
-        return Ok(None);
-    };
-    let (rel, spec) = (
-        alias.map_or(tbl.as_str(), |a| a.name.value.as_str()),
-        meta.schema
-            .partition
-            .as_ref()
-            .ok_or_else(|| DbError::Internal("missing partition spec".into()))?,
-    );
-    let (sql, fwd) = if params.is_empty() {
-        (bound.to_string(), Vec::new())
-    } else {
-        (raw.into(), params.to_vec())
-    };
-    let (targets, pk_logical_key) = match extract_exact_pk(&meta.schema, spec, rel, sel)? {
-        Some((pl, lk)) => (vec![pl], Some(lk)),
-        None => (prune_targets(&meta.schema, spec, rel, sel)?, None),
-    };
-    Ok(Some(DistributedPlan::DistributedDml {
-        meta,
-        targets,
-        pk_logical_key,
-        sql,
-        params: fwd,
-        is_delete,
-    }))
-}
-
-fn query_has_agg(sel: &Select) -> bool {
-    sel.projection.iter().any(|it| matches!(it, SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } | SelectItem::ExprWithAliases { expr: e, .. } if expr_contains_agg(e)))
-        || !matches!(sel.group_by, GroupByExpr::Expressions(ref v, _) if v.is_empty())
-}
-
-fn plan_query(
-    slug: &str,
-    ddb: &str,
-    q: &Query,
-    raw: &str,
-    params: &[Datum],
-    bound: &Statement,
-    cat: &GlobalCatalogCache,
-) -> DbResult<Option<DistributedPlan>> {
-    let SetExpr::Select(sel) = q.body.as_ref() else {
-        return Ok(None);
-    };
-    let Some(first) = sel.from.first() else {
-        return Ok(None);
-    };
-    let TableFactor::Table { name, alias, .. } = &first.relation else {
-        return Ok(None);
-    };
-    let (db, tbl) = resolve_db_and_table(ddb, name)?;
-    check_not_internal_gidx(&tbl)?;
-    let (l_meta, (limit, offset), has_agg) = (
-        cat.get_cached(slug, &db, &tbl),
-        extract_limit_offset(q)?,
-        query_has_agg(sel),
-    );
-    let sl = SortLimit {
-        order_by: extract_order_by_names(q),
-        limit,
-        offset,
-    };
-    if let Some(j) = first.joins.first()
-        && first.joins.len() == 1
-        && let TableFactor::Table {
-            name: rn,
-            alias: ra_o,
-            ..
-        } = &j.relation
-    {
-        let (rdb, rtbl) = resolve_db_and_table(ddb, rn)?;
-        check_not_internal_gidx(&rtbl)?;
-        let r_meta = cat.get_cached(slug, &rdb, &rtbl);
-        if l_meta.is_none() && r_meta.is_none() {
-            return Ok(None);
-        }
-        let (la, ra) = (
-            alias.as_ref().map_or(tbl.clone(), |a| ident_name(&a.name)),
-            ra_o.as_ref().map_or(rtbl.clone(), |a| ident_name(&a.name)),
-        );
-        let jtype = if matches!(
-            j.join_operator,
-            JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
-        ) {
-            ShuffleJoinType::Left
-        } else {
-            ShuffleJoinType::Inner
-        };
-        let on = match &j.join_operator {
-            JoinOperator::Inner(JoinConstraint::On(e))
-            | JoinOperator::Join(JoinConstraint::On(e))
-            | JoinOperator::Left(JoinConstraint::On(e))
-            | JoinOperator::LeftOuter(JoinConstraint::On(e)) => Some(e),
-            _ => None,
-        };
-        if let Some((lc, rc)) = on.and_then(|e| extract_equi_join_cols(e, &la, &ra))
-            && let Some(lm) = l_meta
-        {
-            let coloc = !has_agg
-                && r_meta
-                    .as_ref()
-                    .is_some_and(|rm| is_colocated_join(&lm, rm, &lc, &rc));
-            let targets = if coloc {
-                lm.schema
-                    .partition
-                    .as_ref()
-                    .ok_or_else(|| DbError::Internal("missing partition spec".into()))?
-                    .all_active_placements()
-                    .into_iter()
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            return Ok(Some(DistributedPlan::DistributedJoin {
-                left_meta: lm,
-                right_unpart: r_meta.is_none().then(|| (rdb.into_owned(), rtbl)),
-                right_meta: r_meta,
-                targets,
-                left_alias: la,
-                right_alias: ra,
-                left_join_col: lc,
-                right_join_col: rc,
-                join_type: jtype,
-                sql: bound.to_string(),
-                params: Vec::new(),
-                sl,
-                colocated: coloc,
-            }));
-        }
-    }
-    let Some(meta) = l_meta else {
-        return Ok(None);
-    };
-    let targets = prune_targets(
-        &meta.schema,
-        meta.schema
-            .partition
-            .as_ref()
-            .ok_or_else(|| DbError::Internal("missing partition spec".into()))?,
-        alias.as_ref().map_or(&tbl, |a| &a.name.value),
-        sel.selection.as_ref(),
-    )?;
-    if has_agg && let Some(partial_plan) = build_partial_agg_plan(&db, &tbl, q, sel)? {
-        return Ok(Some(DistributedPlan::TwoStageAgg {
-            meta,
-            targets,
-            partial_plan,
-        }));
-    }
-    let (sql, fwd) = if params.is_empty() {
-        (bound.to_string(), Vec::new())
-    } else {
-        (raw.into(), params.to_vec())
-    };
-    Ok(Some(DistributedPlan::DistributedSelect {
-        meta,
-        targets,
-        sql,
-        params: fwd,
-        sl,
-    }))
-}
-
-pub fn is_colocated_join(l: &GlobalTableMeta, r: &GlobalTableMeta, lc: &str, rc: &str) -> bool {
-    let (Some(lp), Some(rp)) = (&l.schema.partition, &r.schema.partition) else {
-        return false;
-    };
-    let (lps, rps) = (lp.partition_columns(), rp.partition_columns());
-    lps.len() == 1
-        && rps.len() == 1
-        && lps[0].eq_ignore_ascii_case(lc)
-        && rps[0].eq_ignore_ascii_case(rc)
-        && lp.is_colocated_with(rp)
-}
-
-pub(crate) fn extract_equi_join_cols(e: &Expr, la: &str, ra: &str) -> Option<(String, String)> {
-    let Expr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = strip_nested(e)
-    else {
-        return None;
-    };
-    let sc = |x: &Expr| match x {
-        Expr::CompoundIdentifier(is) if is.len() == 2 => {
-            Some((ident_name(&is[0]), ident_name(&is[1])))
-        }
-        _ => None,
-    };
-    let ((a1, c1), (a2, c2)) = (sc(left)?, sc(right)?);
-    if a1.eq_ignore_ascii_case(la) && a2.eq_ignore_ascii_case(ra) {
-        Some((c1, c2))
-    } else if a1.eq_ignore_ascii_case(ra) && a2.eq_ignore_ascii_case(la) {
-        Some((c2, c1))
-    } else {
-        None
-    }
-}
-
-pub(crate) fn extract_limit_offset(q: &Query) -> DbResult<(Option<usize>, usize)> {
-    let ev = |e: &Expr| Ok::<_, DbError>(eval_const(e)?.as_i64().map(|n| n.max(0) as usize));
-    match q.limit_clause.as_ref() {
-        Some(LimitClause::LimitOffset { limit, offset, .. }) => Ok((
-            limit.as_ref().map(ev).transpose()?.flatten(),
-            offset
-                .as_ref()
-                .map(|o| ev(&o.value))
-                .transpose()?
-                .flatten()
-                .unwrap_or(0),
-        )),
-        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
-            Ok((ev(limit)?, ev(offset)?.unwrap_or(0)))
-        }
-        None => Ok((None, 0)),
-    }
-}
-
-fn extract_order_by_names(q: &Query) -> Vec<(String, bool)> {
-    let Some(OrderByKind::Expressions(es)) = q.order_by.as_ref().map(|o| &o.kind) else {
-        return Vec::new();
-    };
-    es.iter()
-        .map(|o| {
-            (
-                expr_col_name(&o.expr),
-                matches!(o.options.sort, Some(OrderBySort::Desc)),
-            )
-        })
-        .collect()
-}
-
-fn parse_agg_op(f: &sqlparser::ast::Function) -> Option<PartialAggOp> {
-    if f.over.is_some() || f.filter.is_some() {
-        return None;
-    }
-    let FunctionArguments::List(ref l) = f.args else {
-        return None;
-    };
-    if l.args.len() != 1 {
-        return None;
-    }
-    let d = matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct));
-    match (
-        object_name_last(&f.name).to_ascii_uppercase().as_str(),
-        &l.args[0],
-    ) {
-        (
-            "COUNT",
-            FunctionArg::Unnamed(FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_)),
-        ) if !d => Some(PartialAggOp::CountStar),
-        ("COUNT", FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => {
-            Some(PartialAggOp::CountExpr {
-                expr_sql: e.to_string(),
-                distinct: d,
-            })
-        }
-        ("SUM", FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => Some(PartialAggOp::Sum {
-            expr_sql: e.to_string(),
-            distinct: d,
-        }),
-        ("AVG", FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => Some(PartialAggOp::Avg {
-            expr_sql: e.to_string(),
-            distinct: d,
-        }),
-        ("MIN", FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) if !d => Some(PartialAggOp::Min {
-            expr_sql: e.to_string(),
-        }),
-        ("MAX", FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) if !d => Some(PartialAggOp::Max {
-            expr_sql: e.to_string(),
-        }),
-        _ => None,
-    }
-}
-
-fn collect_having_aggs(e: &Expr, items: &mut Vec<PartialAggItem>) {
-    match e {
-        Expr::Function(f) => {
-            if let Some(op) = parse_agg_op(f)
-                && !items.iter().any(|i| i.op == op)
-            {
-                items.push(PartialAggItem {
-                    out_name: format!("__agg_{}", items.len()),
-                    op,
-                });
-            }
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_having_aggs(left, items);
-            collect_having_aggs(right, items);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Nested(expr)
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr) => collect_having_aggs(expr, items),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_having_aggs(expr, items);
-            collect_having_aggs(low, items);
-            collect_having_aggs(high, items);
-        }
-        _ => {}
-    }
-}
-
-fn build_partial_agg_plan(
-    db: &str,
-    table: &str,
-    q: &Query,
-    sel: &Select,
-) -> DbResult<Option<PartialAggPlan>> {
-    let GroupByExpr::Expressions(ref ges, _) = sel.group_by else {
-        return Ok(None);
-    };
-    let (gb_sql, gb_names): (Vec<_>, Vec<_>) = (
-        ges.iter().map(ToString::to_string).collect(),
-        ges.iter().map(expr_col_name).collect(),
-    );
-    let (mut items, mut proj) = (Vec::new(), Vec::new());
-    for it in &sel.projection {
-        let (e, out) = match it {
-            SelectItem::UnnamedExpr(e) => (e, e.to_string()),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, ident_name(alias)),
-            _ => return Ok(None),
-        };
-        if let Expr::Function(f) = e {
-            let Some(op) = parse_agg_op(f) else {
-                return Ok(None);
-            };
-            proj.push((false, items.len(), out.clone()));
-            items.push(PartialAggItem { out_name: out, op });
-        } else {
-            let (es, en) = (e.to_string(), expr_col_name(e));
-            let Some(gi) = gb_sql
-                .iter()
-                .zip(&gb_names)
-                .position(|(gs, gn)| gs.eq_ignore_ascii_case(&es) || gn.eq_ignore_ascii_case(&en))
-            else {
-                return Ok(None);
-            };
-            proj.push((true, gi, out));
-        }
-    }
-    if let Some(ref h) = sel.having {
-        collect_having_aggs(h, &mut items);
-    }
-    let (limit, offset) = extract_limit_offset(q)?;
-    let order_by = extract_order_by_names(q)
-        .into_iter()
-        .filter_map(|(n, d)| {
-            proj.iter()
-                .position(|(_, _, pn)| pn.eq_ignore_ascii_case(&n))
-                .map(|p| (p, d))
-        })
-        .collect();
-    Ok(Some(PartialAggPlan {
-        database: db.into(),
-        table: table.into(),
-        where_sql: sel.selection.as_ref().map(ToString::to_string),
-        group_by_sql: gb_sql,
-        group_out_names: gb_names,
-        projection_order: proj,
-        agg_items: items,
-        having_sql: sel.having.as_ref().map(ToString::to_string),
-        order_by,
-        limit,
-        offset,
-    }))
-}
-
-fn route_insert_values(
-    schema: &TableSchema,
-    spec: &PartitionSpec,
-    ins: &sqlparser::ast::Insert,
-) -> DbResult<BTreeMap<u32, Vec<Row>>> {
-    let Some(SetExpr::Values(vals)) = ins.source.as_ref().map(|s| s.body.as_ref()) else {
-        return Err(DbError::Unsupported("INSERT without VALUES".into()));
-    };
-    let cmap: Vec<usize> = if ins.columns.is_empty() {
-        schema
-            .visible_columns()
-            .into_iter()
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        ins.columns
-            .iter()
-            .map(|c| {
-                let n = object_name_last(c);
-                schema.column_index(&n).ok_or(DbError::ColumnNotFound(n))
-            })
-            .collect::<DbResult<_>>()?
-    };
-    let mut grouped: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
-    for vrow in &vals.rows {
-        if vrow.len() != cmap.len() {
-            return Err(DbError::SemanticError(
-                "INSERT column/value count mismatch".into(),
-            ));
-        }
-        let mut row = vec![Datum::Null; schema.columns.len()];
-        for (ci, col) in schema.columns.iter().enumerate() {
-            if let Some(ref d) = col.default_expr_sql
-                && let Ok(de) = parse_single_expr(d)
-                && let Ok(dv) = eval_const(&de)
-            {
-                row[ci] = cast_column(&dv, col)?;
-            }
-        }
-        for (e, &ci) in vrow.iter().zip(&cmap) {
-            if schema.columns[ci].generated.is_some() {
-                if !matches!(e, Expr::Identifier(id) if id.value.eq_ignore_ascii_case("default")) {
-                    return Err(DbError::SemanticError(format!(
-                        "The value specified for generated column '{}' in table '{}' is not allowed",
-                        schema.columns[ci].name, schema.name
-                    )));
-                }
-                continue;
-            }
-            row[ci] = cast_column(&eval_const(e)?, &schema.columns[ci])?;
-        }
-        crate::row_io::populate_generated_columns(schema, &mut row)?;
-        grouped
-            .entry(spec.route_row(schema, &row)?)
-            .or_default()
-            .push(row);
-    }
-    Ok(grouped)
-}
-
-fn col_match_rel(e: &Expr, rel: &str) -> Option<String> {
-    match strip_nested(e) {
-        Expr::Identifier(id) => Some(ident_name(id)),
-        Expr::CompoundIdentifier(is)
-            if is.len() == 2
-                && (rel.is_empty() || ident_name(&is[0]).eq_ignore_ascii_case(rel)) =>
-        {
-            Some(ident_name(&is[1]))
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn extract_eq_conjuncts(
-    schema: &TableSchema,
-    rel: &str,
-    we: &Expr,
-) -> HashMap<usize, Datum> {
-    let (mut conjs, mut eq) = (Vec::new(), HashMap::new());
-    collect_and_conjuncts(we, &mut conjs);
-    for cur in conjs {
-        if let Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } = strip_nested(cur)
-            && let Some((cn, ve)) = col_match_rel(left, rel)
-                .map(|c| (c, right.as_ref()))
-                .or_else(|| col_match_rel(right, rel).map(|c| (c, left.as_ref())))
-            && let Some(ci) = schema.column_index(&cn)
-            && let Ok(raw) = eval_const(ve)
-            && !raw.is_null()
-            && let Ok(cv) = cast_column(&raw, &schema.columns[ci])
-        {
-            eq.insert(ci, cv);
-        }
-    }
-    eq
-}
-
-fn extract_exact_pk(
-    schema: &TableSchema,
-    spec: &PartitionSpec,
-    rel: &str,
-    we: Option<&Expr>,
-) -> DbResult<Option<(PartitionPlacement, Bytes)>> {
-    let Some(we) = we else { return Ok(None) };
-    let (eq, pk) = (
-        extract_eq_conjuncts(schema, rel, we),
-        schema.pk_col_indices(),
-    );
-    if pk.is_empty() || !pk.iter().all(|c| eq.contains_key(c)) {
-        return Ok(None);
-    }
-    let Some(pvs) = spec
-        .partition_columns()
-        .into_iter()
-        .map(|pc| eq.get(&schema.column_index(pc)?).cloned())
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    let Some(pl) = spec.placement_for(spec.route_values(&pvs)?).cloned() else {
-        return Ok(None);
-    };
-    Ok(Some((
-        pl,
-        encode_mvcc_row_logical_key(&encode_pk_suffix(
-            &pk.iter().map(|c| eq[c].clone()).collect::<Vec<_>>(),
-        )),
-    )))
-}
-
-fn tighten(cur: &mut Bound<Datum>, cand: Bound<Datum>, lo: bool) {
-    let take = match (&*cur, &cand) {
-        (Bound::Unbounded, _) => true,
-        (_, Bound::Unbounded) => false,
-        (Bound::Included(a), Bound::Excluded(b)) => {
-            if lo {
-                b >= a
-            } else {
-                b <= a
-            }
-        }
-        (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
-            if lo { b > a } else { b < a }
-        }
-    };
-    if take {
-        *cur = cand;
-    }
-}
-
-fn prune_targets(
-    schema: &TableSchema,
-    spec: &PartitionSpec,
-    rel: &str,
-    we: Option<&Expr>,
-) -> DbResult<Vec<PartitionPlacement>> {
-    let all: Vec<_> = spec.all_active_placements().into_iter().cloned().collect();
-    let Some(we) = we else { return Ok(all) };
-    let pcols = spec.partition_columns();
-    if pcols.len() != 1 {
-        let eq = extract_eq_conjuncts(schema, rel, we);
-        if let Some(vs) = pcols
-            .into_iter()
-            .map(|pc| eq.get(&schema.column_index(pc)?).cloned())
-            .collect::<Option<Vec<_>>>()
-            && let Ok(pid) = spec.route_values(&vs)
-            && let Some(pl) = spec.placement_for(pid)
-        {
-            return Ok(vec![pl.clone()]);
-        }
-        return Ok(all);
-    }
-    let Some(pci) = schema.column_index(pcols[0]) else {
-        return Ok(all);
-    };
-    let is_p = |e: &Expr| col_match_rel(e, rel).is_some_and(|n| n.eq_ignore_ascii_case(pcols[0]));
-    let cast = |e: &Expr| {
-        eval_const(e)
-            .ok()
-            .filter(|v| !v.is_null())
-            .and_then(|v| cast_column(&v, &schema.columns[pci]).ok())
-    };
-    let (mut conjs, mut lo, mut hi, mut in_s) = (
-        Vec::new(),
-        Bound::Unbounded,
-        Bound::Unbounded,
-        None::<BTreeSet<u32>>,
-    );
-    collect_and_conjuncts(we, &mut conjs);
-    for cur in conjs {
-        match strip_nested(cur) {
-            Expr::BinaryOp { left, op, right } => {
-                let Some((is_l, ve)) = (if is_p(left) {
-                    Some((true, right.as_ref()))
-                } else if is_p(right) {
-                    Some((false, left.as_ref()))
-                } else {
-                    None
-                }) else {
-                    continue;
-                };
-                let Some(cv) = cast(ve) else { continue };
-                let eff = if is_l {
-                    op.clone()
-                } else {
-                    match op {
-                        BinaryOperator::Lt => BinaryOperator::Gt,
-                        BinaryOperator::LtEq => BinaryOperator::GtEq,
-                        BinaryOperator::Gt => BinaryOperator::Lt,
-                        BinaryOperator::GtEq => BinaryOperator::LtEq,
-                        o => o.clone(),
-                    }
-                };
-                match eff {
-                    BinaryOperator::Eq => {
-                        tighten(&mut lo, Bound::Included(cv.clone()), true);
-                        tighten(&mut hi, Bound::Included(cv), false);
-                    }
-                    BinaryOperator::Gt => tighten(&mut lo, Bound::Excluded(cv), true),
-                    BinaryOperator::GtEq => tighten(&mut lo, Bound::Included(cv), true),
-                    BinaryOperator::Lt => tighten(&mut hi, Bound::Excluded(cv), false),
-                    BinaryOperator::LtEq => tighten(&mut hi, Bound::Included(cv), false),
-                    _ => {}
-                }
-            }
-            Expr::Between {
-                expr,
-                negated: false,
-                low,
-                high,
-            } if is_p(expr) => {
-                if let (Some(l), Some(h)) = (cast(low), cast(high)) {
-                    tighten(&mut lo, Bound::Included(l), true);
-                    tighten(&mut hi, Bound::Included(h), false);
-                }
-            }
-            Expr::In {
-                expr,
-                negated: false,
-                target: InTarget::List(list),
-                ..
-            } if is_p(expr) => {
-                if let Some(ts) = list
-                    .iter()
-                    .map(|it| cast(it).map(|v| vec![v]))
-                    .collect::<Option<Vec<_>>>()
-                    && let Ok(ps) = spec.prune_in_set(&ts)
-                {
-                    let s: BTreeSet<u32> = ps.into_iter().collect();
-                    in_s = Some(match in_s {
-                        Some(p) => p.intersection(&s).copied().collect(),
-                        None => s,
-                    });
+};
+pub(crate) fn get_or_cache_stmt(
+    sql: &str, cacheable: bool,
+) -> DbResult<(Arc<St>, Option<Arc<CompiledPointSql>>)> => {
+    let can = cacheable && sql.len() <= MAX_CACHED_SQL_BYTES;
+    if can && let Some(h) = shared_sql_cache().get(sql) { return Ok(h.value().clone()); }
+    let arc = Arc::new(ps::parse_mysql_sql(sql)?.statements.into_iter().next()
+        .ok_or_else(|| DbError::SyntaxError("empty SQL".into()))?);
+    Ok((arc.clone(), can.then(|| cache_insert(sql, arc)).flatten()))
+};
+pub(crate) fn check_parsed_not_internal_gidx(parsed: &ps::ParsedSql) -> DbResult<()> => {
+    if let Some(Ec::ShowIndexes { table, .. } | Ec::RenameIndex { table, .. } | Ec::ShowPartitions { table, .. }
+        | Ec::SplitPartition { table, .. } | Ec::CreateGlobalIndex { table, .. }) = &parsed.extended
+    { check_not_internal_gidx(table)?; }
+    parsed.statements.iter().try_for_each(|stmt| {
+        let chk = |n: &a::ObjectName| check_not_internal_gidx(&object_name_last(n));
+        match stmt {
+            St::RenameTable(rs) => rs.iter().try_for_each(|r| { chk(&r.old_name)?; chk(&r.new_name) })?,
+            St::Drop { names, table, .. } => { names.iter().try_for_each(chk)?; table.as_ref().map_or(Ok(()), chk)?; }
+            St::CreateTrigger(ct) => chk(&ct.table_name)?,
+            St::ShowCreate { obj_name, .. } => chk(obj_name)?,
+            St::CreateIndex(ci) => chk(&ci.table_name)?,
+            St::Truncate(tr) => tr.table_names.iter().try_for_each(|t| chk(&t.name))?,
+            St::Analyze(an) => an.table_name.as_ref().map_or(Ok(()), chk)?,
+            St::AlterTable(at) => {
+                chk(&at.name)?;
+                for op in &at.operations {
+                    if let a::AlterTableOperation::RenameTable {
+                        table_name: a::RenameTableNameKind::As(n) | a::RenameTableNameKind::To(n),
+                    } = op { chk(n)?; }
                 }
             }
             _ => {}
         }
+        let f = |n: &a::ObjectName| match chk(n) { Err(e) => Break(e), Ok(()) => Continue(()) };
+        if let Break(e) = visit_relations(stmt, f) { Err(e) } else { Ok(()) }
+    })
+};
+pub(crate) fn extract_equi_join_cols(e: &E, la: &str, ra: &str) -> Option<(String, String)> => {
+    let (l, r) = eq_bin(e)?;
+    let sc = |x: &E| match x {
+        E::CompoundIdentifier(v) if v.len() == 2 => Some((ident_name(&v[0]), ident_name(&v[1]))),
+        _ => None,
+    };
+    let ((a1, c1), (a2, c2)) = (sc(l)?, sc(r)?);
+    g!(b ieq(&a1, la) && ieq(&a2, ra) => Some((c1, c2));
+        g!(b ieq(&a1, ra) && ieq(&a2, la) => Some((c2, c1)); None))
+};
+pub(crate) fn extract_limit_offset(q: &a::Query) -> DbResult<(Option<usize>, usize)> => {
+    let ev = |e: &E| Ok::<_, DbError>(eval_const(e)?.as_i64().map(|n| n.max(0) as usize));
+    match q.limit_clause.as_ref() {
+        Some(a::LimitClause::LimitOffset { limit, offset, .. }) => Ok((
+            limit.as_ref().map(ev).transpose()?.flatten(),
+            offset.as_ref().map(|o| ev(&o.value)).transpose()?.flatten().unwrap_or(0))),
+        Some(a::LimitClause::OffsetCommaLimit { offset, limit }) =>
+            Ok((ev(limit)?, ev(offset)?.unwrap_or(0))),
+        None => Ok((None, 0)),
     }
-    let rp = spec.prune_range(lo.as_ref(), hi.as_ref());
-    Ok(rp
-        .into_iter()
+};
+pub(crate) fn parse_agg_op(f: &a::Function) -> Option<Ao> => {
+    let l = g!(p &f.args, a::FunctionArguments::List(l) => l; None);
+    g!(r f.over.is_some() || f.filter.is_some() || l.args.len() != 1 => None);
+    let d = matches!(l.duplicate_treatment, Some(a::DuplicateTreatment::Distinct));
+    match (object_name_last(&f.name).to_ascii_uppercase().as_str(), &l.args[0]) {
+        ("COUNT", Un(Fa::Wildcard | Fa::QualifiedWildcard(_))) if !d => Some(Ao::CountStar),
+        (op, Un(Fa::Expr(e))) => match (op, fmt_sql(e)) {
+            ("COUNT", expr_sql) => Some(g!(m Ao::CountExpr => expr_sql, distinct: d)),
+            ("SUM", expr_sql) => Some(g!(m Ao::Sum => expr_sql, distinct: d)),
+            ("AVG", expr_sql) => Some(g!(m Ao::Avg => expr_sql, distinct: d)),
+            ("MIN", expr_sql) if !d => Some(Ao::Min { expr_sql }),
+            ("MAX", expr_sql) if !d => Some(Ao::Max { expr_sql }),
+            _ => None,
+        },
+        _ => None,
+    }
+};
+fn describe_plan(p: &DistributedPlan) -> Vec<(String, String)> => {
+    use DistributedPlan as P;
+    fn tn(m: &GlobalTableMeta) -> &str { m.schema.name.as_str() }
+    let sh = |m: &GlobalTableMeta, n: usize| format!("{} ({n} shards)", tn(m));
+    let (pt, detail) = match p {
+        P::CreatePartitionedTable { table_name: t, parsed_partition: p, .. } =>
+            ("CreatePartitionedTable", format!("{t} ({:?})", p.kind)),
+        P::DropPartitionedTable { meta, .. } => ("DropPartitionedTable", tn(meta).into()),
+        P::CreateGlobalIndex { meta, index_name: i, columns: c, unique: u } =>
+            ("CreateGlobalIndex", format!("{}.{i} unique={u} ({})", tn(meta), c.join(","))),
+        P::SplitPartition { meta, target_partition: p, split_at: s, left_name: l, right_name: r,
+            .. } => ("GenerationSplit", format!("{}.{p} at {s:?} -> {l},{r}", tn(meta))),
+        P::ShowPartitions { meta } => ("ShowPartitions", tn(meta).into()),
+        P::ExplainDistributed { plan_summary, .. } => return plan_summary.clone(),
+        P::DistributedSelect { meta, targets: t, sl, .. } => match sl.index_read() {
+            Some((i, k)) => (g!(b i.is_global => "GlobalIndexLookup"; "LocalIndexLookup"),
+                format!("{}.{} equality columns={}", tn(meta), i.name, k.len())),
+            None if t.len() == 1 => ("SinglePartitionRead (Pruned)",
+                format!("{} -> {} ({})", tn(meta), t[0].name, t[0].cell_id)),
+            None => ("ScatterGatherSelect",
+                format!("{} ({} shards, limit={:?})", tn(meta), t.len(), sl.limit)),
+        },
+        P::TwoStageAgg { meta, targets: t, partial_plan: p } => ("TwoStagePartialFinalAgg",
+            format!("{} ({} shards, {} aggs)", tn(meta), t.len(), p.agg_items.len())),
+        P::DistributedJoin { left_meta: l, right_meta: r, targets: t, left_join_col: lc,
+            right_join_col: rc, colocated, .. } => g!(b *colocated =>
+            ("ColocatedPartitionWiseJoin", format!("{} JOIN {} ({} shards)", tn(l),
+                r.as_deref().map_or("", tn), t.len()));
+            ("RouterHashShuffleJoin", format!("{} JOIN {} ON {lc}={rc}", tn(l),
+                r.as_deref().map_or("unpartitioned", tn)))),
+        P::DistributedInsert { meta, per_partition_rows: rs, .. } => {
+            let n = rs.iter().map(|x| x.0).collect::<BTreeSet<_>>().len();
+            (g!(b n <= 1 => "DistributedInsert (1PC Fast-Path)";
+                "DistributedInsert (Percolator 2PC)"), sh(meta, n))
+        }
+        P::DistributedDml { meta, targets: t, pk_logical_key: pk, .. } => (g!(b pk.is_some() =>
+            "DistributedPointDml (1PC / Fused 2PC)"; "DistributedScanDml (Percolator 2PC)"),
+            sh(meta, t.len())),
+    };
+    vec![("plan_type".into(), pt.into()), ("detail".into(), detail)]
+};
+fn ref_tables(p: &DistributedPlan) -> Vec<(String, String)> => {
+    use DistributedPlan as P;
+    let pair = |m: &GlobalTableMeta| (m.db_name.clone(), m.schema.name.clone());
+    match p {
+        P::CreatePartitionedTable { db, table_name, .. } => vec![(db.clone(), table_name.clone())],
+        P::DropPartitionedTable { meta, .. } | P::CreateGlobalIndex { meta, .. }
+        | P::SplitPartition { meta, .. } | P::ShowPartitions { meta }
+        | P::DistributedSelect { meta, .. } | P::TwoStageAgg { meta, .. }
+        | P::DistributedInsert { meta, .. } | P::DistributedDml { meta, .. } => vec![pair(meta)],
+        P::DistributedJoin { left_meta, right_meta, right_unpart, .. } =>
+            std::iter::once(pair(left_meta)).chain(right_meta.as_deref().map(pair)
+                .or_else(|| right_unpart.clone())).collect(),
+        P::ExplainDistributed { referenced_tables, .. } => referenced_tables.clone(),
+    }
+};
+fn parse_ph(raw: &str) -> Option<Option<usize>> => (raw == "?").then_some(None).or_else(|| {
+    raw.strip_prefix('$')?.parse::<usize>().ok().filter(|&n| n >= 1).map(|n| Some(n - 1))
+});
+fn ph_idx(e: &E, cur: &mut usize) -> Option<usize> => {
+    let raw = g!(p e, E::Value(v) => g!(p &v.value, V::Placeholder(r) => r; None); None);
+    Some(parse_ph(raw)?.unwrap_or_else(|| (*cur, *cur += 1).0))
+};
+fn count_valid_phs(node: &impl Visit) -> Option<(usize, usize)> => {
+    let (mut q, mut d) = (0usize, 0usize);
+    visit_expressions(node, |sub| {
+        if let E::Value(v) = sub && let V::Placeholder(raw) = &v.value {
+            match parse_ph(raw) { None => return Break(()), Some(None) => q += 1, Some(Some(_)) => d += 1 }
+        }
+        Continue(())
+    }).is_continue().then_some((q, d))
+};
+fn cache_insert(sql: &str, arc: Arc<St>) -> Option<Arc<CompiledPointSql>> => {
+    let (tpl, c) = (compile_point(&arc).map(Arc::new), shared_sql_cache());
+    let _ = (c.len() >= 4096).then(|| c.clear());
+    c.insert(sql.into(), (arc, tpl.clone()));
+    tpl
+};
+// R2-SEC-2: Reserve internal global index table prefix `__gidx_` against user SQL access.
+pub(crate) fn check_not_internal_gidx(table: &str) -> DbResult<()> => g!(b
+    table.len() >= 7 && table.as_bytes()[..7].eq_ignore_ascii_case(b"__gidx_") =>
+    Err(DbError::Forbidden(format!("direct SQL access to internal global index table '{table}' is forbidden"))); Ok(()));
+fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
+    check_write_shape(stmt).ok()?;
+    count_valid_phs(stmt.as_ref())?;
+    let mut cur = 0usize;
+    let (name, alias, we, op) = match stmt.as_ref() {
+        St::Update(u) => {
+            let (name, alias) = tbl_ref(&u.table.relation)?;
+            let fs = match u.assignments.as_slice() {
+                [asg] => {
+                    let obj = g!(p &asg.target, a::AssignmentTarget::ColumnName(o) => o; None);
+                    let sc = obj.0.last()?.to_string().trim_matches('`').to_string();
+                    // SQL-P0-2: exact `?`/`$N` indexing + `is_deterministic_expr` guard on Const.
+                    let mut val = |e: &E| ph_idx(e, &mut cur).map(FastSetVal::Param).or_else(|| {
+                        (count_valid_phs(e) == Some((0, 0)) && ex::is_deterministic_expr(e))
+                            .then(|| eval_const(e).ok().map(FastSetVal::Const))?
+                    });
+                    match &asg.value {
+                        E::BinaryOp { left, op: op @ (Op::Plus | Op::Minus), right }
+                            if col_id_bare(left).is_some_and(|c| ieq(&c, &sc)) =>
+                            val(right).map(|fv| (sc, fv, g!(b matches!(op, Op::Plus) => 1; -1))),
+                        e => val(e).map(|fv| (sc, fv, 0)),
+                    }
+                }
+                _ => None,
+            };
+            let _ = fs.is_none().then(|| cur = u.assignments.iter().filter_map(|a| count_valid_phs(&a.value).map(|x| x.0)).sum());
+            (name, alias, u.selection.as_ref(), PointOp::Update { fast_set: fs })
+        }
+        St::Delete(d) => tbl_ref(&delete_from(d).first()?.relation)
+            .map(|(n, a)| (n, a, d.selection.as_ref(), PointOp::Delete))?,
+        St::Query(q) => {
+            let sel = g!(p q.body.as_ref(), Se::Select(s) => s; None);
+            let first = sel.from.first()?;
+            g!(r q.with.is_some() || sel.distinct.is_some() || q.order_by.is_some()
+                || !first.joins.is_empty() || sel.from.len() != 1 || query_has_agg(sel)
+                || sel.having.is_some() || has_unsup_sel_clause(q, sel) => None);
+            let (name, alias) = tbl_ref(&first.relation)?;
+            cur = sel.projection.iter().filter_map(proj_expr).filter_map(count_valid_phs).map(|x| x.0).sum();
+            let (limit, offset) = extract_limit_offset(q).ok()?;
+            let proj = (cur == 0).then(|| sel.projection.iter().map(|it| match it {
+                Si::Wildcard(_) => Some(None), Si::UnnamedExpr(e) => Some(Some(col_id_bare(e)?)), _ => None,
+            }).collect::<Option<Vec<_>>>()).flatten();
+            (name, alias, sel.selection.as_ref(), g!(m PointOp::Select => proj, limit, offset))
+        }
+        _ => return None,
+    };
+    let p = |i: usize| name.0[i].to_string().trim_matches('`').to_string();
+    let (db, table) = match name.0.len() {
+        1 => (None, p(0)), 2 => (Some(p(0)), p(1)), _ => return None,
+    };
+    let (l, r) = eq_bin(we?)?;
+    Some(g!(m CompiledPointSql => db, col: col_match_rel(l, alias.unwrap_or(&table))?,
+        table, param_idx: ph_idx(r, &mut cur)?, op))
+};
+fn eval_fast(
+    c: Ctx<'_>, t: &CompiledPointSql, sql: &str, params: &[Datum],
+) -> DbResult<Option<Option<DistributedPlan>>> => {
+    let meta = g!(s c_chk(c, t.db.as_deref().unwrap_or(c.1), &t.table)? => Ok(Some(None)));
+    let (spec, ci) = (g!(s meta.schema.partition.as_ref() => Ok(None)),
+        g!(s meta.schema.column_index(&t.col) => Ok(None)));
+    g!(r !matches!(spec.partition_columns().as_slice(), [p] if ieq(*p, &t.col)) => Ok(None));
+    let val = g!(s params.get(t.param_idx).filter(|v| !v.is_null()) => Ok(None));
+    let cv = g!(s part_cmp_key(&meta.schema.columns[ci], val) => Ok(None));
+    let pl = g!(s spec.route_values(std::slice::from_ref(&cv)).ok()
+        .and_then(|pid| spec.placement_for(pid)) => Ok(None)).clone();
+    let (sql, params) = (sql.into(), params.to_vec());
+    Ok(Some(Some(match &t.op {
+        PointOp::Select { limit, offset, .. } => g!(m DistributedPlan::DistributedSelect =>
+            meta, targets: vec![pl], sql, params,
+            sl: g!(md SortLimit => limit: *limit, offset: *offset; Default::default())),
+        PointOp::Update { .. } | PointOp::Delete => {
+            g!(r meta.schema.pk_col_indices().as_slice() != [ci] => Ok(None));
+            let pk = g!(s comparison_key(&meta.schema.columns[ci], val) => Ok(None));
+            let lk = codec::encode_mvcc_row_logical_key(&codec::encode_pk_suffix(&[pk]));
+            g!(m DistributedPlan::DistributedDml => meta, targets: vec![pl],
+                pk_logical_key: Some(lk), sql, params, is_delete: matches!(t.op, PointOp::Delete))
+        }
+    })))
+};
+// SQL-P1-3 / RTR-P0-1: Multi-stmt USE tracking + optional __gidx_ check.
+fn scan_multi(c: Ctx<'_>, parts: Vec<&str>, check_gidx: bool) -> DbResult<bool> => {
+    let mut cur = c.1.to_owned();
+    for part in parts {
+        let Ok(parsed) = ps::parse_mysql_sql(part) else { continue };
+        if check_gidx { check_parsed_not_internal_gidx(&parsed)?; }
+        g!(r refs_global((c.0, &cur, c.2), &parsed) => Ok(true));
+        if let [St::Use(a::Use::Object(n) | a::Use::Database(n) | a::Use::Schema(n))] =
+            parsed.statements.as_slice() { cur = object_name_last(n); }
+    }
+    Ok(false)
+};
+fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
+    g!(r parsed.partition_clause.is_some() => true);
+    let hit = |n: &a::ObjectName| {
+        resolve_db_and_table(c.1, n).is_ok_and(|(d, t)| c.2.get_cached(c.0, &d, &t).is_some())
+    };
+    match &parsed.extended {
+        Some(Ec::RenameIndex { database, table, .. } | Ec::ShowIndexes { database, table }) =>
+            c.2.get_cached(c.0, database.as_deref().unwrap_or(c.1), table).is_some(),
+        Some(Ec::ShowPartitions { .. } | Ec::CreateGlobalIndex { .. }
+            | Ec::SplitPartition { .. } | Ec::ExplainDistributed { .. }) => true,
+        _ => parsed.statements.iter().any(|stmt| match stmt {
+            St::Drop { object_type: a::ObjectType::Database | a::ObjectType::Schema, names, .. } =>
+                names.iter().any(|n| c.2.has_tables_in_db(c.0, &object_name_last(n))),
+            St::Drop { object_type: a::ObjectType::Table, names, .. } => names.iter().any(hit),
+            St::Drop { object_type: a::ObjectType::Index, table, names, .. } =>
+                table.as_ref().is_some_and(hit) || names.iter().any(|n| {
+                    let iname = object_name_last(n);
+                    c.2.cached_tables().iter().any(|m| m.tenant_slug.eq_ignore_ascii_case(c.0)
+                        && m.schema.indexes.iter().any(|i| ieq(&i.name, &iname)))
+                }),
+            St::CreateIndex(ci) => hit(&ci.table_name),
+            St::AlterTable(at) => hit(&at.name),
+            St::Truncate(tr) => tr.table_names.iter().any(|t| hit(&t.name)),
+            St::RenameTable(rt) => rt.iter().any(|r| hit(&r.old_name) || hit(&r.new_name)),
+            St::Analyze(an) => an.table_name.as_ref().is_some_and(hit),
+            St::CreateTrigger(ct) => hit(&ct.table_name),
+            _ => visit_relations(stmt, |name| g!(b hit(name) => Break(()); Continue(()))).is_break(),
+        }),
+    }
+};
+fn plan_inner(
+    c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8,
+) -> DbResult<Option<DistributedPlan>> => {
+    use DistributedPlan as P;
+    if !params.is_empty() && let Some(h) = shared_sql_cache().get(sql)
+        && let Some(ref t) = h.value().1 && let Some(p) = eval_fast(c, t, sql, params)?
+    { return Ok(p); }
+    let parsed = ps::parse_mysql_sql(sql)?;
+    if let Some(ext) = parsed.extended {
+        return match ext {
+            Ec::ShowPartitions { database, table } => Ok(c_chk(c, database.as_deref()
+                .unwrap_or(c.1), &table)?.map(|meta| P::ShowPartitions { meta })),
+            Ec::ExplainDistributed { inner_sql } => {
+                // R2-SEC-3: Prevent recursive `EXPLAIN DISTRIBUTED` stack overflow.
+                g!(e depth >= 1 =>
+                    DbError::SyntaxError("nested EXPLAIN DISTRIBUTED is not supported".into()));
+                let (plan_summary, referenced_tables) = plan_inner(c, &inner_sql, params,
+                    depth + 1)?.map_or_else(|| (vec![("plan_type".into(),
+                    "SingleCellPassthrough (non-partitioned fast-path)".into())], vec![]),
+                    |p| (p.describe(), p.referenced_tables()));
+                Ok(Some(g!(m P::ExplainDistributed => plan_summary, referenced_tables)))
+            }
+            Ec::SplitPartition { database, table, target_partition, split_at_sql, left_name,
+                right_name, target_cell } => Ok(Some(g!(m P::SplitPartition =>
+                meta: c_req(c, database.as_deref(), &table)?, target_partition,
+                split_at: eval_const(&*parse_single_expr(&split_at_sql)?)?,
+                left_name, right_name, target_cell))),
+            Ec::CreateGlobalIndex { unique, index_name, database, table, columns } =>
+                Ok(Some(g!(m P::CreateGlobalIndex => meta: c_req(c, database.as_deref(), &table)?,
+                    unique, index_name, columns))),
+            _ => Ok(None),
+        };
+    }
+    g!(e parsed.statements.len() > 1 => unsup("use one SQL statement per request"));
+    check_parsed_not_internal_gidx(&parsed)?;
+    let mut stmt = g!(s parsed.statements.into_iter().next() => Ok(None));
+    if let St::CreateTable(ref ct) = stmt && let Some(pp) = parsed.partition_clause {
+        let ((db, table_name), (base_create_sql, _)) =
+            (resolve_db_and_table(c.1, &ct.name)?, ps::extract_partition_clause(sql)?);
+        check_not_internal_gidx(&table_name)?;
+        return Ok(Some(g!(m P::CreatePartitionedTable => db: db.into_owned(), table_name,
+            base_create_sql, parsed_partition: pp, if_not_exists: ct.if_not_exists)));
+    }
+    g!(r c.2.is_empty_fast() => Ok(None));
+    if !params.is_empty() {
+        if sql.len() <= MAX_CACHED_SQL_BYTES && !shared_sql_cache().contains_key(sql)
+            && let Some(ref t) = cache_insert(sql, Arc::new(stmt.clone()))
+            && let Some(p) = eval_fast(c, t, sql, params)? { return Ok(p); }
+        ex::bind_params(&mut stmt, params, &mut 0)?;
+    }
+    match &stmt {
+        St::Drop { object_type: a::ObjectType::Table, names, if_exists, .. } if names.len() == 1 =>
+            Ok(c_res(c, &names[0])?.2
+                .map(|meta| g!(m P::DropPartitionedTable => meta, if_exists: *if_exists))),
+        St::Insert(ins) => {
+            let name = g!(p &ins.table, a::TableObject::TableName(n) => n; Ok(None));
+            let meta = g!(s c_res(c, name)?.2 => Ok(None));
+            let spec = need_spec(&meta.schema)?;
+            check_write_shape(&stmt)?;
+            let per_partition_rows = route_insert_values(&meta.schema, spec, ins)?;
+            Ok(Some(g!(m P::DistributedInsert => meta, per_partition_rows, ignore: ins.ignore)))
+        }
+        St::Update(_) | St::Delete(_) => {
+            let (is_delete, tf, sel) = match &stmt {
+                St::Update(u) => (false, Some(&u.table.relation), u.selection.as_ref()),
+                St::Delete(d) =>
+                    (true, delete_from(d).first().map(|t| &t.relation), d.selection.as_ref()),
+                _ => unreachable!(),
+            };
+            let (name, alias) = g!(s tf.and_then(tbl_ref) => Ok(None));
+            let (_, tbl, meta) = c_res(c, name)?;
+            let meta = g!(s meta => Ok(None));
+            check_write_shape(&stmt)?;
+            let (spec, scan) = (need_spec(&meta.schema)?,
+                LogicalScan::bind(&meta.schema, Some(alias.unwrap_or(&tbl)), sel));
+            let pk = scan.primary_key().map(|pk| -> DbResult<_> {
+                let sfx = codec::encode_pk_suffix(&pk);
+                Ok(spec.placement_for(partition_for_pk(&meta.schema, &sfx)?)
+                    .map(|p| (vec![p.clone()], Some(codec::encode_mvcc_row_logical_key(&sfx)))))
+            }).transpose()?.flatten();
+            let (targets, pk_logical_key) = pk.map_or_else(|| Ok((prune_targets(&scan, spec)?,
+                None)), Ok::<_, DbError>)?;
+            let (sql, params) = fwd_sql(sql, params, &stmt);
+            Ok(Some(g!(m P::DistributedDml =>
+                meta, targets, pk_logical_key, sql, params, is_delete)))
+        }
+        St::Query(q) => plan_query(c, q, sql, params, &stmt),
+        _ => Ok(None),
+    }
+};
+fn plan_query(
+    c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St,
+) -> DbResult<Option<DistributedPlan>> => {
+    use DistributedPlan as P;
+    let sel = g!(p q.body.as_ref(), Se::Select(s) => s; Ok(None));
+    let first = g!(s sel.from.first() => Ok(None));
+    let (name, alias) = g!(s tbl_ref(&first.relation) => Ok(None));
+    let ((db, tbl, l_meta), (limit, offset), has_agg) =
+        (c_res(c, name)?, extract_limit_offset(q)?, query_has_agg(sel));
+    let rel = alias.unwrap_or(&tbl);
+    let (order_by, nulls_first) = extract_order_by_names(q);
+    let mut sl = g!(md SortLimit => distinct: sel.distinct.is_some(), order_by, nulls_first, limit, offset; Default::default());
+    g!(e l_meta.is_some() && (sel.from.len() != 1 || q.with.is_some() || first.joins.len() > 1
+        || (has_agg && sl.distinct) || (!has_agg && sel.having.is_some())
+        || has_unsup_sel_clause(q, sel)) => unsup("unsupported distributed SELECT shape"));
+    let join_info = (first.joins.len() == 1).then(|| tbl_ref(&first.joins[0].relation)).flatten()
+        .map(|(rn, ra)| c_res(c, rn).map(|(d, t, m)| (&first.joins[0], d, t, ra, m))).transpose()?;
+    let (mut scope, mut expanded, mut exp_ok) = (RowScope::default(), Vec::<(E, Collation)>::new(), true);
+    if let Some(l) = &l_meta {
+        scope = rio::table_scope(&l.schema, alias);
+        if let Some((_, _, _, ra, Some(r))) = &join_info {
+            let base = scope.bindings.len();
+            scope.bindings.extend(rio::table_scope(&r.schema, *ra).bindings.into_iter()
+                .enumerate().map(|(k, mut b)| (b.index = base + k, b).1));
+        }
+        for it in &sel.projection {
+            if let Some(e) = proj_expr(it) {
+                let col = ex::expr_collation(e, &scope);
+                sl.collations.push(col);
+                if exp_ok { expanded.push((e.clone(), col)); }
+            } else {
+                let qs = match it {
+                    Si::QualifiedWildcard(a::SelectItemQualifiedWildcardKind::ObjectName(o), _) => Some(object_name_last(o)),
+                    Si::QualifiedWildcard(q, _) => Some(q.to_string().trim_end_matches(".*").trim_matches(['`', '"']).into()),
+                    _ => None,
+                };
+                let before = expanded.len();
+                for b in scope.bindings.iter().filter(|b| b.col_name != "_rowid"
+                    && qs.as_ref().is_none_or(|s| b.table_alias.as_deref().is_some_and(|a| ieq(a, s))))
+                {
+                    sl.collations.push(b.collation);
+                    if exp_ok {
+                        let e = match &b.table_alias {
+                            Some(ta) => E::CompoundIdentifier(vec![a::Ident::with_quote('`', ta), a::Ident::with_quote('`', &b.col_name)]),
+                            None => E::Identifier(a::Ident::with_quote('`', &b.col_name)),
+                        };
+                        expanded.push((e, b.collation));
+                    }
+                }
+                if (qs.is_none() && join_info.as_ref().is_some_and(|j| j.4.is_none())) || expanded.len() == before {
+                    exp_ok = false;
+                }
+            }
+        }
+    }
+    let projected = if l_meta.is_some() && !has_agg && !sl.order_by.is_empty() {
+        let mut rw = q.clone();
+        let Se::Select(out) = rw.body.as_mut() else { unreachable!() };
+        if let Some(a::OrderByKind::Expressions(keys)) = rw.order_by.as_mut().map(|o| &mut o.kind) {
+            for k in keys {
+                if let E::Identifier(id) = &k.expr && let Some(e) = sel.projection.iter().find_map(|p| match p {
+                    Si::ExprWithAlias { expr, alias: a } if ieq(&a.value, &id.value) => Some(expr), _ => None,
+                }) { k.expr = e.clone(); }
+                let mut col = None;
+                if let E::Value(v) = &k.expr && let V::Number(n, _) = &v.value && let Ok(pos) = n.parse::<usize>() {
+                    let (e, c) = expanded.get(pos.wrapping_sub(1)).ok_or_else(|| unsup("unresolved ORDER BY ordinal"))?;
+                    (k.expr, col) = (e.clone(), Some(*c));
+                }
+                out.projection.push(Si::UnnamedExpr(k.expr.clone()));
+                sl.collations.push(col.unwrap_or_else(|| ex::expr_collation(&k.expr, &scope)));
+                sl.hidden += 1;
+            }
+        }
+        Some(fmt_sql(&rw))
+    } else { None };
+    if let Some((j, rdb, rtbl, ra_o, r_meta)) = join_info {
+        g!(r l_meta.is_none() && r_meta.is_none() => Ok(None));
+        let (la, ra) = (rel.to_owned(), ra_o.unwrap_or(&rtbl).to_owned());
+        let (join_type, on) = match &j.join_operator {
+            Jo::Inner(On(e)) | Jo::Join(On(e)) => (ShuffleJoinType::Inner, Some(e)),
+            Jo::Left(On(e)) | Jo::LeftOuter(On(e)) => (ShuffleJoinType::Left, Some(e)),
+            _ => (ShuffleJoinType::Inner, None),
+        };
+        if let Some((lc, rc)) = on.and_then(|e| extract_equi_join_cols(e, &la, &ra))
+            && let Some(left_meta) = l_meta
+        {
+            if has_agg && let Some(a::OrderByKind::Expressions(ks)) = q.order_by.as_ref().map(|o| &o.kind) {
+                for (o, k) in sl.order_by.iter_mut().zip(ks) {
+                    if let E::Value(v) = &k.expr && let V::Number(n, _) = &v.value && let Ok(p) = n.parse::<usize>() {
+                        o.0 = sel.projection.get(p.wrapping_sub(1)).and_then(|it| match it {
+                            Si::ExprWithAlias { alias, .. } => Some(ident_name(alias)),
+                            Si::UnnamedExpr(e) => Some(e.to_string()), _ => None,
+                        }).ok_or_else(|| DbError::SemanticError(format!("ORDER BY ordinal {p} out of range")))?;
+                    }
+                }
+            }
+            let colocated = !has_agg
+                && r_meta.as_ref().is_some_and(|rm| is_colocated_join(&left_meta, rm, &lc, &rc));
+            let targets = g!(b colocated => all_pl(need_spec(&left_meta.schema)?); Vec::new());
+            return Ok(Some(g!(m P::DistributedJoin =>
+                right_unpart: r_meta.is_none().then(|| (rdb, rtbl)), left_meta, right_meta: r_meta,
+                targets, left_alias: la, right_alias: ra, left_join_col: lc, right_join_col: rc,
+                join_type, sql: projected.unwrap_or_else(|| fmt_sql(bound)), params: Vec::new(),
+                sl, colocated)));
+        }
+    }
+    let meta = g!(s l_meta => Ok(None));
+    g!(e !first.joins.is_empty() => unsup("unsupported distributed JOIN"));
+    let scan = LogicalScan::bind(&meta.schema, Some(rel), sel.selection.as_ref());
+    let targets = prune_targets(&scan, need_spec(&meta.schema)?)?;
+    if has_agg {
+        let partial_plan = build_partial_agg_plan(&db, &tbl, alias.map(str::to_owned), q, sel)?
+            .ok_or_else(|| unsup("unsupported distributed aggregate"))?;
+        return Ok(Some(g!(m P::TwoStageAgg => meta, targets, partial_plan)));
+    }
+    sl.access = Some(scan.access_path());
+    let (sql, params) = projected.map_or_else(|| fwd_sql(raw, params, bound), |s| (s, vec![]));
+    Ok(Some(g!(m P::DistributedSelect => meta, targets, sql, params, sl)))
+};
+fn extract_order_by_names(q: &a::Query) -> (Vec<(String, bool)>, Vec<Option<bool>>) =>
+    match q.order_by.as_ref().map(|o| &o.kind) {
+        Some(a::OrderByKind::Expressions(es)) => es.iter().map(|o| ((expr_col_name(&o.expr),
+            matches!(o.options.sort, Some(a::OrderBySort::Desc))), o.options.nulls_first)).unzip(),
+        _ => Default::default(),
+    };
+fn build_partial_agg_plan(
+    db: &str, table: &str, table_alias: Option<String>, q: &a::Query, sel: &a::Select,
+) -> DbResult<Option<PartialAggPlan>> => {
+    let ges = g!(p &sel.group_by, a::GroupByExpr::Expressions(v, _) => v; Ok(None));
+    let (gb_sql, gb_names): (Vec<_>, Vec<_>) =
+        (ges.iter().map(fmt_sql).collect(), ges.iter().map(expr_col_name).collect());
+    let (mut items, mut proj) = (Vec::new(), Vec::new());
+    for it in &sel.projection {
+        let (e, out) = match it {
+            Si::UnnamedExpr(e) => (e, fmt_sql(e)),
+            Si::ExprWithAlias { expr, alias } => (expr, ident_name(alias)),
+            _ => return Ok(None),
+        };
+        if let E::Function(f) = e {
+            let op = g!(s parse_agg_op(f) => Ok(None));
+            proj.push((false, items.len(), out.clone()));
+            items.push(PartialAggItem { out_name: out, op });
+        } else {
+            let (es, en) = (fmt_sql(e), expr_col_name(e));
+            let p = gb_sql.iter().zip(&gb_names).position(|(s, n)| ieq(s, &es) || ieq(n, &en));
+            proj.push((true, g!(s p => Ok(None)), out));
+        }
+    }
+    // SQL-P0-3: Walk full HAVING AST via `visit_expressions` to collect nested aggregates.
+    if let Some(ref h) = sel.having {
+        let _ = visit_expressions(h, |sub| {
+            if let E::Function(f) = sub && let Some(op) = parse_agg_op(f)
+                && !items.iter().any(|i| i.op == op)
+            { items.push(PartialAggItem { out_name: format!("__agg_{}", items.len()), op }); }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    let (limit, offset) = extract_limit_offset(q)?;
+    let (mut order_by, mut nulls_first) = (Vec::new(), Vec::new());
+    if let Some(ob) = q.order_by.as_ref() {
+        let a::OrderByKind::Expressions(es) = &ob.kind else {
+            return Err(unsup("unsupported distributed aggregate ORDER BY"));
+        };
+        for o in es {
+            let d = matches!(o.options.sort, Some(a::OrderBySort::Desc));
+            let pos = if let E::Value(v) = &o.expr
+                && let V::Number(s, _) = &v.value
+                && let Ok(k) = s.parse::<usize>()
+            {
+                g!(e k == 0 || k > proj.len() =>
+                    DbError::SemanticError(format!("ORDER BY ordinal {k} out of range")));
+                k - 1
+            } else {
+                let agg_hit = if let E::Function(f) = strip_nested(&o.expr)
+                    && let Some(op) = parse_agg_op(f)
+                {
+                    proj.iter().position(|(is_g, idx, _)| !*is_g && items[*idx].op == op)
+                } else {
+                    None
+                };
+                agg_hit.or_else(|| {
+                    let (n, fs) = (expr_col_name(&o.expr), fmt_sql(&o.expr));
+                    proj.iter().position(|(is_g, idx, pn)| {
+                        ieq(pn, &n) || ieq(pn, &fs)
+                            || (*is_g && (gb_names.get(*idx).is_some_and(|g| ieq(g, &n))
+                                || gb_sql.get(*idx).is_some_and(|g| ieq(g, &fs))))
+                    })
+                }).ok_or_else(|| unsup(format!(
+                    "unresolved distributed aggregate ORDER BY {}", fmt_sql(&o.expr)
+                )))?
+            };
+            order_by.push((pos, d)); nulls_first.push(o.options.nulls_first);
+        }
+    }
+    Ok(Some(g!(m PartialAggPlan => database: db.into(), table: table.into(), table_alias,
+        where_sql: sel.selection.as_ref().map(fmt_sql), group_by_sql: gb_sql,
+        group_out_names: gb_names, projection_order: proj, agg_items: items,
+        having_sql: sel.having.as_ref().map(fmt_sql), order_by, nulls_first, limit, offset)))
+};
+fn route_insert_values(
+    schema: &TableSchema, spec: &PartitionSpec, ins: &a::Insert,
+) -> DbResult<Vec<(u32, Row)>> => {
+    const MAX_ROUTED_INSERT_BYTES: u64 = 64 << 20;
+    const MAX_ROUTED_INSERT_ROWS: usize = 1_000_000;
+    let vals = g!(p ins.source.as_ref().map(|s| s.body.as_ref()),
+        Some(Se::Values(v)) => v; Err(unsup("INSERT without VALUES")));
+    g!(e vals.rows.len() > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
+        "INSERT VALUES row count ({}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})",
+        vals.rows.len()
+    )));
+    let cmap: Vec<usize> = if ins.columns.is_empty() {
+        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
+    } else { ins.columns.iter().map(|c| {
+        let n = object_name_last(c);
+        schema.column_index(&n).ok_or(DbError::ColumnNotFound(n))
+    }).collect::<DbResult<_>>()? };
+    let mut out = Vec::with_capacity(vals.rows.len().min(4096));
+    let mut total_bytes = 0u64;
+    for vrow in &vals.rows {
+        g!(e vrow.len() != cmap.len() =>
+            DbError::SemanticError("INSERT column/value count mismatch".into()));
+        let mut row = vec![Datum::Null; schema.columns.len()];
+        for (ci, col) in schema.columns.iter().enumerate() {
+            if let Some(ref d) = col.default_expr_sql && let Ok(de) = parse_single_expr(d)
+                && let Ok(dv) = eval_const(&de) { row[ci] = cast_column(&dv, col)?; }
+        }
+        for (e, &ci) in vrow.iter().zip(&cmap) {
+            let col = &schema.columns[ci];
+            if col.generated.is_some() {
+                g!(e !matches!(e, E::Identifier(i) if ieq(&i.value, "default")) =>
+                    DbError::SemanticError(format!(
+                        "The value specified for generated column '{}' in table '{}' \
+                         is not allowed", col.name, schema.name)));
+                continue;
+            }
+            row[ci] = cast_column(&eval_const(e)?, col)?;
+        }
+        rio::populate_generated_columns(schema, &mut row)?;
+        total_bytes = total_bytes.saturating_add(crate::qos::approx_row_bytes(&row));
+        g!(e total_bytes > MAX_ROUTED_INSERT_BYTES => DbError::QueryLimitExceeded(format!(
+            "INSERT VALUES materialized size exceeds limit ({MAX_ROUTED_INSERT_BYTES} bytes)"
+        )));
+        out.push((route_row(schema, spec, &row)?, row));
+    }
+    Ok(out)
+};
+fn tighten(cur: &mut Bound<Datum>, cand: Bound<Datum>, lo: bool) => {
+    let c = simpledb_catalog::partition::cmp_partition_datum;
+    let take = match (&*cur, &cand) {
+        (Unb, _) => true, (_, Unb) => false,
+        (Inc(a), Exc(b)) => g!(b lo => c(b, a).is_ge(); c(b, a).is_le()),
+        (Inc(a) | Exc(a), Inc(b) | Exc(b)) => g!(b lo => c(b, a).is_gt(); c(b, a).is_lt()),
+    };
+    let _ = take.then(|| *cur = cand);
+};
+fn prune_targets(
+    scan: &LogicalScan<'_>, spec: &PartitionSpec,
+) -> DbResult<Vec<PartitionPlacement>> => {
+    g!(r scan.filter.is_none() => Ok(all_pl(spec)));
+    let pcols = spec.partition_columns();
+    if pcols.len() != 1 {
+        return Ok(pcols.into_iter().map(|c| scan.equality(c)).collect::<Option<Vec<_>>>()
+            .and_then(|vs| spec.route_values(&vs).ok())
+            .and_then(|pid| spec.placement_for(pid).cloned())
+            .map_or_else(|| all_pl(spec), |pl| vec![pl]));
+    }
+    let col = &scan.schema.columns[g!(s scan.schema.column_index(pcols[0]) => Ok(all_pl(spec)))];
+    let rel = scan.relation.unwrap_or_default();
+    let is_p = |e: &E| col_match_rel(e, rel).is_some_and(|n| ieq(&n, pcols[0]));
+    let cast = |e: &E| (!pln::explicit_collation_conflicts(e, col.collation))
+        .then(|| part_cmp_key(col, &pln::eval_const(e)?))?;
+    let (mut lo, mut hi, mut in_s) = (Unb, Unb, None::<BTreeSet<u32>>);
+    let is_enum = matches!(col.data_type, simpledb_common::DataType::Enum(_));
+    for cur in &scan.conjuncts {
+        match strip_nested(cur) {
+            E::BinaryOp { left, op, right } => {
+                let (ve, is_l) = if is_p(left) { (right.as_ref(), true) }
+                    else if is_p(right) { (left.as_ref(), false) } else { continue };
+                let Some(cv) = cast(ve) else { continue };
+                match (op, is_l) {
+                    (Op::Eq, _) => (tighten(&mut lo, Inc(cv.clone()), true),
+                        tighten(&mut hi, Inc(cv), false)).1,
+                    _ if is_enum => {}
+                    (Op::Gt, true) | (Op::Lt, false) => tighten(&mut lo, Exc(cv), true),
+                    (Op::GtEq, true) | (Op::LtEq, false) => tighten(&mut lo, Inc(cv), true),
+                    (Op::Lt, true) | (Op::Gt, false) => tighten(&mut hi, Exc(cv), false),
+                    (Op::LtEq, true) | (Op::GtEq, false) => tighten(&mut hi, Inc(cv), false),
+                    _ => {}
+                }
+            }
+            E::Between { expr, negated: false, low, high } if is_p(expr) && !is_enum =>
+                if let (Some(l), Some(h)) = (cast(low), cast(high)) {
+                    (tighten(&mut lo, Inc(l), true), tighten(&mut hi, Inc(h), false)).1
+                },
+            E::In { expr, negated: false, target: a::InTarget::List(ls), .. } if is_p(expr) =>
+                if let Some(ps) = ls.iter().map(|i| cast(i).map(|v| vec![v]))
+                    .collect::<Option<Vec<_>>>().and_then(|ts| spec.prune_in_set(&ts).ok())
+                {
+                    let s: BTreeSet<u32> = ps.into_iter().collect();
+                    in_s = Some(match in_s {
+                        Some(p) => p.intersection(&s).copied().collect(), None => s,
+                    });
+                },
+            _ => {}
+        }
+    }
+    Ok(spec.prune_range(lo.as_ref(), hi.as_ref()).into_iter()
         .filter(|p| in_s.as_ref().is_none_or(|s| s.contains(p)))
-        .filter_map(|p| spec.placement_for(p).cloned())
-        .collect())
-}
-
-pub fn eval_range_bound_sql(expr_sql: &str, col: &simpledb_catalog::ColumnDef) -> DbResult<Datum> {
-    let e = parse_single_expr(expr_sql)?;
-    cast_column(&eval_const(&e)?, col)
+        .filter_map(|p| spec.placement_for(p).cloned()).collect())
+};
+pub fn references_partitioned(
+    slug: &str, db: &str, sql: &str, cat: &GlobalCatalogCache,
+) -> DbResult<bool> => match ps::split_sql_statements(sql)? {
+    Some(parts) => scan_multi((slug, db, cat), parts, false),
+    None => Ok(refs_global((slug, db, cat), &ps::parse_mysql_sql(sql)?)),
+};
+pub fn plan_distributed_sql(
+    slug: &str, ddb: &str, sql: &str, params: &[Datum], cat: &GlobalCatalogCache,
+) -> DbResult<Option<DistributedPlan>> => {
+    let c = (slug, ddb, cat);
+    if let Some(parts) = ps::split_sql_statements(sql)? {
+        g!(e scan_multi(c, parts, true)? =>
+            unsup("send partitioned statements separately or use /v1/tx/batch for DML"));
+        return Ok(None);
+    }
+    let plan = plan_inner(c, sql, params, 0)?;
+    g!(e plan.is_none() && !cat.is_empty_fast() && references_partitioned(slug, ddb, sql, cat)?
+        => unsup("unsupported distributed SQL plan"));
+    Ok(plan)
+};
+pub fn is_colocated_join(l: &GlobalTableMeta, r: &GlobalTableMeta, lc: &str, rc: &str) -> bool => {
+    let (lp, rp) = (g!(s &l.schema.partition => false), g!(s &r.schema.partition => false));
+    matches!(lp.partition_columns().as_slice(), [p] if ieq(*p, lc))
+        && matches!(rp.partition_columns().as_slice(), [p] if ieq(*p, rc))
+        && lp.is_colocated_with(rp)
+        && l.schema.column_index(lc).zip(r.schema.column_index(rc)).is_some_and(|(i, j)| {
+            let (a, b) = (&l.schema.columns[i], &r.schema.columns[j]);
+            a.data_type == b.data_type && a.collation == b.collation
+        })
+};
+fn part_cmp_key(col: &simpledb_catalog::ColumnDef, v: &Datum) -> Option<Datum> =>
+    if matches!(col.data_type, simpledb_common::DataType::Enum(_)) {
+        pln::exact_eq_cast_for_collation(v, &col.data_type, col.collation)
+    } else { comparison_key(col, v) };
+pub fn route_row(schema: &TableSchema, spec: &PartitionSpec, row: &Row) -> DbResult<u32> => {
+    let vals = spec.partition_columns().into_iter().map(|n| {
+        let i = schema.column_index(n).ok_or_else(|| DbError::ColumnNotFound(n.into()))?;
+        let c = &schema.columns[i];
+        Ok(if matches!(c.data_type, simpledb_common::DataType::Enum(_)) {
+            row[i].clone()
+        } else { ex::normalize_datum_for_collation(&row[i], c.collation) })
+    }).collect::<DbResult<Vec<_>>>()?;
+    spec.route_values(&vals)
+};
+pub fn partition_for_pk(schema: &TableSchema, mut key: &[u8]) -> DbResult<u32> => {
+    let (spec, mut row) = (need_spec(schema)?, vec![Datum::Null; schema.columns.len()]);
+    for i in schema.pk_col_indices() {
+        let (d, r) = codec::decode_datum_memcomparable(key)?;
+        let c = &schema.columns[i];
+        let v = if let simpledb_common::DataType::Enum(ls) = &c.data_type {
+            match ls.iter().enumerate().find(|(_, l)| ex::normalize_datum_for_collation(&Datum::String((*l).clone()), c.collation) == d) {
+                Some((idx, l)) => Datum::Enum((idx + 1) as u16, l.clone()),
+                None => cast_column(&d, c)?,
+            }
+        } else { d };
+        (row[i], key) = (v, r);
+    }
+    g!(e !key.is_empty() => DbError::Corruption("invalid primary key suffix".into()));
+    spec.route_row(schema, &row)
+};
+pub fn eval_range_bound_sql(expr_sql: &str, col: &ColumnDef) -> DbResult<Datum> => {
+    let casted = cast_column(&eval_const(&*parse_single_expr(expr_sql)?)?, col)?;
+    Ok(if matches!(col.data_type, simpledb_common::DataType::Enum(_)) { casted } else { ex::normalize_datum_for_collation(&casted, col.collation) })
+};
 }

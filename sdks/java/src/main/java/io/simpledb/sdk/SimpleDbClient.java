@@ -47,6 +47,8 @@ public final class SimpleDbClient implements AutoCloseable {
     private final HttpClient http;
     private final boolean ownsHttpClient;
     private final AtomicLong lastLsn = new AtomicLong(0);
+    private final AtomicLong lastGlobalTs = new AtomicLong(0);
+    public long lastGlobalTs() { return lastGlobalTs.get(); }
 
     public SimpleDbClient(SimpleDbOptions opts) {
         if (opts == null || opts.url == null || opts.url.isEmpty()) {
@@ -103,7 +105,6 @@ public final class SimpleDbClient implements AutoCloseable {
         boolean isWrite = txId == null && (sql.contains(";") || looksLikeWrite(sql));
         ResponseEnvelope env = sendJson("POST", "/v1/query", body, isWrite, txId == null, traceparent, txId);
         QueryResult res = QueryResult.fromMap(env.body, env.traceId);
-        observeLsn(res.lsn);
         return res;
     }
 
@@ -116,7 +117,6 @@ public final class SimpleDbClient implements AutoCloseable {
             qs.add(Map.of("sql", st.sql(), "params", MiniJson.sqlParams(st.params())));
         }
         ResponseEnvelope env = sendJson("POST", "/v1/query/batch", Map.of("queries", qs), false, !hasWrite, null, null);
-        observeLsn(QueryResult.asLong(env.body.get("lsn"), 0L));
         List<QueryResult> out = new ArrayList<>();
         if (env.body.get("results") instanceof List<?> list) {
             for (Object item : list) {
@@ -137,7 +137,6 @@ public final class SimpleDbClient implements AutoCloseable {
         if (isolation != null) body.put("isolation", isolation);
         ResponseEnvelope env = sendJson("POST", "/v1/tx/batch", body, true, true, null, null);
         long commitLsn = QueryResult.asLong(env.body.get("commit_lsn"), 0L);
-        observeLsn(commitLsn);
         return commitLsn;
     }
 
@@ -180,7 +179,6 @@ public final class SimpleDbClient implements AutoCloseable {
         if (readOnly) body.put("read_only", true);
         Map<String, Object> res = postJson("/v1/tx/begin", body, false, true);
         long readLsn = QueryResult.asLong(res.get("read_lsn"), 0L);
-        observeLsn(readLsn);
         return new SimpleDbTransaction(this, String.valueOf(res.get("tx_id")), readLsn);
     }
 
@@ -245,12 +243,23 @@ public final class SimpleDbClient implements AutoCloseable {
             HttpRequest req = buildRequest(method, path, jsonBody, idemKey, traceparent, txId);
             try {
                 HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-                resp.headers().firstValue("x-db-lsn").ifPresent(v -> {
-                    try { observeLsn(Long.parseLong(v)); } catch (NumberFormatException ignored) {}
-                });
                 String traceId = resp.headers().firstValue("x-db-trace-id").orElse(null);
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
                     Object parsed = MiniJson.parse(resp.body());
+                    var global = resp.headers().firstValue("x-db-global-ts");
+                    if (global.isPresent()) {
+                        try { lastGlobalTs.accumulateAndGet(Long.parseLong(global.get()), Math::max); }
+                        catch (NumberFormatException ignored) {}
+                    } else if (resp.headers().firstValue("x-db-catalog-version").isEmpty()) {
+                        resp.headers().firstValue("x-db-lsn").ifPresent(v -> {
+                            try { observeLsn(Long.parseLong(v)); } catch (NumberFormatException ignored) {}
+                        });
+                        if (parsed instanceof Map<?, ?> data) {
+                            for (String key : List.of("lsn", "read_lsn", "commit_lsn")) {
+                                observeLsn(QueryResult.asLong(data.get(key), 0L));
+                            }
+                        }
+                    }
                     return new ResponseEnvelope((Map<String, Object>) parsed, traceId);
                 }
                 SimpleDbError err = parseError(resp.statusCode(), resp.body());
@@ -279,6 +288,7 @@ public final class SimpleDbClient implements AutoCloseable {
                 .header("X-DB-Read-Preference", rp);
         if (txId != null) b.header("X-Tx-Id", txId);
         if (opts.apiKey != null && !opts.apiKey.isEmpty()) b.header("Authorization", "Bearer " + opts.apiKey);
+        if (lastGlobalTs.get() > 0) b.header("X-DB-Min-Global-Ts", Long.toString(lastGlobalTs.get()));
         long cur = lastLsn.get();
         if (cur > 0) b.header("X-DB-Min-LSN", Long.toString(cur));
         if (idemKey != null) b.header("Idempotency-Key", idemKey);

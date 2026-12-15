@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -161,6 +162,7 @@ type Client struct {
 	httpClient   *http.Client
 	streamClient *http.Client
 	lastLSN      atomic.Uint64
+	lastGlobalTS atomic.Uint64
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -244,15 +246,23 @@ func NewClient(cfg Config) (*Client, error) {
 
 func (c *Client) LastLSN() uint64 { return c.lastLSN.Load() }
 
-func (c *Client) observeLSN(lsn uint64) {
+func (c *Client) LastGlobalTS() uint64  { return c.lastGlobalTS.Load() }
+func (c *Client) observeLSN(lsn uint64) { observeMax(&c.lastLSN, lsn) }
+func observeMax(counter *atomic.Uint64, lsn uint64) {
 	for {
-		cur := c.lastLSN.Load()
+		cur := counter.Load()
 		if lsn <= cur {
 			return
 		}
-		if c.lastLSN.CompareAndSwap(cur, lsn) {
+		if counter.CompareAndSwap(cur, lsn) {
 			return
 		}
+	}
+}
+
+func (c *Client) observeBodyLSN(h http.Header, value uint64) {
+	if h.Get("X-DB-Global-Ts") == "" && h.Get("X-DB-Catalog-Version") == "" {
+		c.observeLSN(value)
 	}
 }
 
@@ -327,7 +337,7 @@ func newUUIDv4() string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-func (c *Client) applyHeaders(req *http.Request, db string, dur Durability, rp ReadPreference, minLSN *uint64, idem string, asyncDDL bool, traceparent string, txID string) {
+func (c *Client) applyHeaders(req *http.Request, db string, dur Durability, rp ReadPreference, minLSN *uint64, asOfLSN *uint64, idem string, asyncDDL bool, traceparent string, txID string) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-DB-Tenant", c.cfg.Tenant)
 	if db == "" {
@@ -351,8 +361,15 @@ func (c *Client) applyHeaders(req *http.Request, db string, dur Durability, rp R
 	req.Header.Set("X-DB-Read-Preference", string(rp))
 	if minLSN != nil && *minLSN > 0 {
 		req.Header.Set("X-DB-Min-LSN", strconv.FormatUint(*minLSN, 10))
-	} else if cur := c.lastLSN.Load(); cur > 0 {
-		req.Header.Set("X-DB-Min-LSN", strconv.FormatUint(cur, 10))
+	} else if asOfLSN == nil {
+		if cur := c.lastLSN.Load(); cur > 0 {
+			req.Header.Set("X-DB-Min-LSN", strconv.FormatUint(cur, 10))
+		}
+	}
+	if asOfLSN != nil {
+		req.Header.Set("X-DB-As-Of-LSN", strconv.FormatUint(*asOfLSN, 10))
+	} else if ts := c.LastGlobalTS(); ts > 0 {
+		req.Header.Set("X-DB-Min-Global-Ts", strconv.FormatUint(ts, 10))
 	}
 	if idem != "" {
 		req.Header.Set("Idempotency-Key", idem)
@@ -406,8 +423,29 @@ func normalizeNestedJSON(v any) any {
 	}
 }
 
+func isSingleSentinelKey(k string) bool {
+	return strings.HasPrefix(k, "$smdb_")
+}
+
+func hasSingleSentinelJSONKey(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return false
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &m); err != nil || len(m) != 1 {
+		return false
+	}
+	for k := range m {
+		return isSingleSentinelKey(k)
+	}
+	return false
+}
+
 func normalizeParam(v any) any {
 	switch x := v.(type) {
+	case nil:
+		return nil
 	case []byte:
 		if x == nil {
 			return nil
@@ -420,11 +458,68 @@ func normalizeParam(v any) any {
 			return nil
 		}
 		return map[string]string{"$smdb_timestamp": x.UTC().Format("2006-01-02 15:04:05.999999")}
+	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+		return v
 	case []any:
 		return normalizeNestedJSON(x)
 	case map[string]any:
-		return normalizeNestedJSON(x)
+		if x == nil {
+			return nil
+		}
+		norm := normalizeNestedJSON(x)
+		if len(x) == 1 {
+			for k := range x {
+				if isSingleSentinelKey(k) {
+					return map[string]any{"$smdb_json": norm}
+				}
+			}
+		}
+		return norm
+	case map[string]string:
+		if x == nil {
+			return nil
+		}
+		if len(x) == 1 {
+			for k := range x {
+				if isSingleSentinelKey(k) {
+					return map[string]any{"$smdb_json": x}
+				}
+			}
+		}
+		return x
+	case json.RawMessage:
+		if hasSingleSentinelJSONKey(x) {
+			return map[string]any{"$smdb_json": x}
+		}
+		return x
+	case *json.RawMessage:
+		if x != nil && hasSingleSentinelJSONKey(*x) {
+			return map[string]any{"$smdb_json": *x}
+		}
+		return x
 	default:
+		rv := reflect.ValueOf(v)
+		for rv.Kind() == reflect.Ptr {
+			if rv.IsNil() {
+				return v
+			}
+			rv = rv.Elem()
+		}
+		switch rv.Kind() {
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			if rv.Len() == 1 && rv.Type().Key().Kind() == reflect.String {
+				if isSingleSentinelKey(rv.MapKeys()[0].String()) {
+					return map[string]any{"$smdb_json": v}
+				}
+			}
+		case reflect.Struct:
+			if b, err := json.Marshal(v); err == nil && hasSingleSentinelJSONKey(b) {
+				return map[string]any{"$smdb_json": json.RawMessage(b)}
+			}
+		}
 		return v
 	}
 }
@@ -457,7 +552,7 @@ func normalizePayload(v any) any {
 					continue
 				}
 			}
-			if (k == "queries" || k == "statements") {
+			if k == "queries" || k == "statements" {
 				if sts, ok := val.([]Statement); ok {
 					out[k] = normalizePayload(sts)
 					continue
@@ -513,13 +608,13 @@ func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload 
 		var db string
 		var dur Durability
 		var rp ReadPreference
-		var minLSN *uint64
+		var minLSN, asOfLSN *uint64
 		var asyncDDL bool
 		var tp string
 		if opts != nil {
-			db, dur, rp, minLSN, asyncDDL, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.AsyncDDL, opts.Traceparent
+			db, dur, rp, minLSN, asOfLSN, asyncDDL, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.AsOfLSN, opts.AsyncDDL, opts.Traceparent
 		}
-		c.applyHeaders(req, db, dur, rp, minLSN, idem, asyncDDL, tp, txID)
+		c.applyHeaders(req, db, dur, rp, minLSN, asOfLSN, idem, asyncDDL, tp, txID)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -535,7 +630,11 @@ func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload 
 			lastErr = readErr
 			continue
 		}
-		if lsnStr := resp.Header.Get("X-DB-LSN"); lsnStr != "" {
+		if global := resp.Header.Get("X-DB-Global-Ts"); global != "" {
+			if ts, e := strconv.ParseUint(global, 10, 64); e == nil {
+				observeMax(&c.lastGlobalTS, ts)
+			}
+		} else if lsnStr := resp.Header.Get("X-DB-LSN"); lsnStr != "" && resp.Header.Get("X-DB-Catalog-Version") == "" {
 			if v, perr := strconv.ParseUint(lsnStr, 10, 64); perr == nil {
 				c.observeLSN(v)
 			}
@@ -666,7 +765,7 @@ func (c *Client) queryInternal(ctx context.Context, sql string, params []any, tx
 		normalizeRows(out.Results[i].Rows)
 		out.Results[i].TraceID = out.TraceID
 	}
-	c.observeLSN(out.LSN)
+	c.observeBodyLSN(hdr, out.LSN)
 	return &out, nil
 }
 
@@ -682,7 +781,7 @@ func (c *Client) QueryBatch(ctx context.Context, queries []Statement, opts *Quer
 			break
 		}
 	}
-	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/query/batch", body, opts, "", !hasWrite)
+	raw, hdr, err := c.doJSON(ctx, http.MethodPost, "/v1/query/batch", body, opts, "", !hasWrite)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +792,7 @@ func (c *Client) QueryBatch(ctx context.Context, queries []Statement, opts *Quer
 	for i := range out.Results {
 		normalizeRows(out.Results[i].Rows)
 	}
-	c.observeLSN(out.LSN)
+	c.observeBodyLSN(hdr, out.LSN)
 	return &out, nil
 }
 
@@ -722,7 +821,7 @@ func (c *Client) TxBatch(ctx context.Context, statements []Statement, txOpts *Tx
 	if effOpts != nil && effOpts.IdempotencyKey != "" {
 		idem = effOpts.IdempotencyKey
 	}
-	raw, _, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/batch", body, effOpts, idem, true)
+	raw, hdr, err := c.doJSON(ctx, http.MethodPost, "/v1/tx/batch", body, effOpts, idem, true)
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +832,7 @@ func (c *Client) TxBatch(ctx context.Context, statements []Statement, txOpts *Tx
 	for i := range out.Results {
 		normalizeRows(out.Results[i].Rows)
 	}
-	c.observeLSN(out.CommitLSN)
+	c.observeBodyLSN(hdr, out.CommitLSN)
 	return &out, nil
 }
 
@@ -757,12 +856,12 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 	var db string
 	var dur Durability
 	var rp ReadPreference
-	var minLSN *uint64
+	var minLSN, asOfLSN *uint64
 	var tp string
 	if opts != nil {
-		db, dur, rp, minLSN, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.Traceparent
+		db, dur, rp, minLSN, asOfLSN, tp = opts.Database, opts.Durability, opts.ReadPreference, opts.MinLSN, opts.AsOfLSN, opts.Traceparent
 	}
-	c.applyHeaders(req, db, dur, rp, minLSN, "", false, tp, "")
+	c.applyHeaders(req, db, dur, rp, minLSN, asOfLSN, "", false, tp, "")
 
 	resp, err := c.streamClient.Do(req)
 	if err != nil {

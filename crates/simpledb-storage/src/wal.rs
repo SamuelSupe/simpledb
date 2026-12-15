@@ -1,238 +1,147 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use crate::prelude::*;
+use crate::{de_exact, frame_crc, parse_epoch_seq, u32_le};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use simpledb_common::{DbError, DbResult, Epoch, Lsn, TenantId, now_unix_ms};
+use simpledb_common::now_unix_ms;
 use std::collections::VecDeque;
-const WAL_MAGIC_V1: &[u8; 8] = b"SMDBWAL1";
-const WAL_MAGIC_V2: &[u8; 8] = b"SMDBWAL2";
-const WAL_MAGIC_V3: &[u8; 8] = b"SMDBWAL3";
-const WAL_MAGIC_V4: &[u8; 8] = b"SMDBWAL4";
-pub fn wal_path(seq: u64) -> String {
-    format!("wal/{seq:020}.wal")
-}
-pub fn epoch_wal_path(epoch: Epoch, seq: u64) -> String {
-    format!("wal/e{epoch:010}_s{seq:020}.wal")
-}
-pub fn epoch_wal_path_unique(epoch: Epoch, seq: u64) -> String {
-    format!("wal/e{epoch:010}_s{seq:020}_{}.wal", ulid::Ulid::new())
-}
-pub fn parse_wal_seq(path: &str) -> Option<u64> {
-    path.rsplit('/').next()?.strip_suffix(".wal")?.parse().ok()
-}
-pub fn parse_epoch_wal_path(path: &str) -> Option<(Epoch, u64)> {
-    let (e, s) = path
-        .rsplit('/')
-        .next()?
-        .strip_prefix('e')?
-        .strip_suffix(".wal")?
-        .split_once("_s")?;
-    Some((e.parse().ok()?, s.split('_').next()?.parse().ok()?))
-}
-pub fn parse_any_wal_path(path: &str) -> Option<(Option<Epoch>, u64)> {
-    parse_epoch_wal_path(path)
-        .map(|(e, s)| (Some(e), s))
-        .or_else(|| parse_wal_seq(path).map(|s| (None, s)))
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum WriteOp {
-    Put { key: Bytes, value: Bytes },
-    Delete { key: Bytes },
-}
-pub type WriteOpStream = Box<dyn Iterator<Item = DbResult<WriteOp>> + Send>;
-impl WriteOp {
-    pub fn approx_bytes(&self) -> usize {
-        match self {
-            Self::Put { key, value } => key.len() + value.len() + 16,
-            Self::Delete { key } => key.len() + 8,
-        }
-    }
-    pub fn key(&self) -> &Bytes {
-        match self {
-            Self::Put { key, .. } | Self::Delete { key } => key,
-        }
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TxnWalRecord {
-    pub commit_ts: Lsn,
-    pub tenant_id: TenantId,
-    pub ops: Vec<WriteOp>,
-}
-#[derive(Deserialize)]
-struct WalV1 {
-    writer_epoch: Epoch,
-    wal_seq: u64,
-    min_ts: Lsn,
-    max_ts: Lsn,
-    is_fence_marker: bool,
-    records: Vec<TxnWalRecord>,
-}
-#[derive(Serialize, Deserialize)]
-struct WalV3<R = Vec<TxnWalRecord>, D = Vec<(TenantId, Lsn)>> {
-    writer_epoch: Epoch,
-    wal_seq: u64,
-    min_ts: Lsn,
-    max_ts: Lsn,
-    commit_unix_ms: u64,
-    is_fence_marker: bool,
-    records: R,
-    dropped_tenants: D,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WalSegment {
-    pub writer_epoch: Epoch,
-    pub wal_seq: u64,
-    pub min_ts: Lsn,
-    pub max_ts: Lsn,
-    pub commit_unix_ms: u64,
-    pub is_fence_marker: bool,
-    pub records: Vec<TxnWalRecord>,
-    pub dropped_tenants: Vec<(TenantId, Lsn)>,
-    #[serde(default)]
-    pub required_manifest_id: u64,
-}
-fn de_wal<T: serde::de::DeserializeOwned>(raw: &[u8], v: u8) -> DbResult<T> {
-    // BUG-48: reject trailing bytes so flipping magic byte 7 cannot silently drop fields.
-    let mut c = std::io::Cursor::new(raw);
-    let out = bincode::deserialize_from(&mut c)
-        .map_err(|e| DbError::Corruption(format!("deserialize wal v{v} segment: {e}")))?;
-    if c.position() != raw.len() as u64 {
-        return Err(DbError::Corruption(format!(
-            "trailing bytes in wal v{v} segment"
-        )));
-    }
+
+const MAGICS: [&[u8; 8]; 4] = [b"SMDBWAL1", b"SMDBWAL2", b"SMDBWAL3", b"SMDBWAL4"];
+pub(crate) const MAX_LZ4_DECOMPRESS_BYTES: usize = 64 << 20;
+pub(crate) fn decompress_bounded(src: &[u8], max_bytes: usize, ctx: &str) -> R<Vec<u8>> {
+    bail_if!(src.len() < 4, cor(format!("{ctx}: truncated lz4 length")));
+    let expected = u32_le(src, 0) as usize;
+    bail_if!(
+        expected > max_bytes,
+        cor(format!(
+            "{ctx}: uncompressed size {expected} exceeds limit {max_bytes}"
+        ))
+    );
+    let out = lz4_flex::decompress(&src[4..], expected).map_err(|e| cor(format!("{ctx}: {e}")))?;
+    bail_if!(
+        out.len() != expected,
+        cor(format!(
+            "{ctx}: uncompressed size mismatch ({} != {expected})",
+            out.len()
+        ))
+    );
     Ok(out)
 }
+def_fns! {
+    pub fn wal_path(seq: u64) -> String { format!("wal/{seq:020}.wal") }
+    pub fn epoch_wal_path(ep: Epoch, seq: u64) -> String { format!("wal/e{ep:010}_s{seq:020}.wal") }
+    pub fn epoch_wal_path_unique(ep: Epoch, seq: u64) -> String { format!("wal/e{ep:010}_s{seq:020}_{}.wal", ulid::Ulid::new()) }
+    pub fn parse_wal_seq(p: &str) -> Option<u64> { p.rsplit('/').next()?.strip_suffix(".wal")?.parse().ok() }
+    pub fn parse_epoch_wal_path(p: &str) -> Option<(Epoch, u64)> { parse_epoch_seq(p, "_s", ".wal") }
+    pub fn parse_any_wal_path(p: &str) -> Option<(Option<Epoch>, u64)> { parse_epoch_wal_path(p).map(|(e, s)| (Some(e), s)).or_else(|| parse_wal_seq(p).map(|s| (None, s))) }
+}
+def_enum! {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub enum WriteOp { Put { key: B, value: B }, Delete { key: B } }
+}
+pub type WriteOpStream = Box<dyn Iterator<Item = R<WriteOp>> + Send>;
+impl WriteOp {
+    def_fns! {
+        pub(crate) fn put(key: B, value: B) -> Self { Self::Put { key, value } }
+        pub(crate) fn del(key: B) -> Self { Self::Delete { key } }
+        pub fn approx_bytes(&self) -> usize { pick!(let Self::Put { key, value } = self => key.len() + value.len() + 16 ; self.key().len() + 8) }
+        pub fn key(&self) -> &B { match self { Self::Put { key, .. } | Self::Delete { key } => key } }
+    }
+}
+def_struct! {
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct TxnWalRecord { pub commit_ts: Lsn, pub tenant_id: TenantId, pub ops: Vec<WriteOp> }
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct WalSegment {
+        pub writer_epoch: Epoch, pub wal_seq: u64, pub min_ts: Lsn, pub max_ts: Lsn,
+        pub commit_unix_ms: u64, pub is_fence_marker: bool, pub records: Vec<TxnWalRecord>,
+        pub dropped_tenants: Vec<(TenantId, Lsn)>, #[serde(default)] pub required_manifest_id: u64,
+    }
+    #[derive(Debug, Clone)]
+    pub struct ReplicationEvent {
+        pub wal_seq: u64, pub commit_lsn: Lsn, pub manifest_id: u64,
+        pub writer_epoch: Epoch, pub inline_wal_bytes: Option<B>,
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct WalWire<M = u64, Rec = Vec<TxnWalRecord>, D = Vec<(TenantId, Lsn)>>(
+    Epoch,
+    u64,
+    Lsn,
+    Lsn,
+    M,
+    bool,
+    Rec,
+    D,
+);
+// BUG-48: reject trailing bytes so magic byte tampering cannot drop fields.
+fn de_wal<T: serde::de::DeserializeOwned>(raw: &[u8], v: u8) -> R<T> {
+    de_exact(raw).ok_or_else(|| cor(format!("invalid or trailing bytes in wal v{v} segment")))
+}
+type Wire = (
+    Epoch,
+    u64,
+    Lsn,
+    Lsn,
+    u64,
+    bool,
+    Vec<TxnWalRecord>,
+    Vec<(TenantId, Lsn)>,
+);
 impl WalSegment {
-    pub fn fence_marker(writer_epoch: Epoch, wal_seq: u64, current_ts: Lsn) -> Self {
-        Self::fence_marker_at(writer_epoch, wal_seq, current_ts, now_unix_ms())
-    }
-    pub fn fence_marker_at(
-        writer_epoch: Epoch,
-        wal_seq: u64,
-        current_ts: Lsn,
-        commit_unix_ms: u64,
-    ) -> Self {
-        Self {
-            writer_epoch,
-            wal_seq,
-            min_ts: current_ts,
-            max_ts: current_ts,
-            commit_unix_ms,
-            is_fence_marker: true,
-            records: Vec::new(),
-            dropped_tenants: Vec::new(),
-            required_manifest_id: 0,
+    def_fns! {
+        pub fn fence_marker(ep: Epoch, seq: u64, ts: Lsn) -> Self { Self::fence_marker_at(ep, seq, ts, now_unix_ms()) }
+        pub fn fence_marker_at(ep: Epoch, seq: u64, ts: Lsn, ms: u64) -> Self {
+            let mut s = Self::default();
+            (s.writer_epoch, s.wal_seq, s.min_ts, s.max_ts, s.commit_unix_ms, s.is_fence_marker) = (ep, seq, ts, ts, ms, true);
+            s
         }
-    }
-    pub fn encode(&self) -> DbResult<Bytes> {
-        let (magic, raw) = if self.required_manifest_id > 0 {
-            (
-                WAL_MAGIC_V4,
-                bincode::serialize(self)
-                    .map_err(|e| DbError::Internal(format!("serialize wal v4 segment: {e}")))?,
-            )
-        } else {
-            (
-                WAL_MAGIC_V3,
-                bincode::serialize(&WalV3 {
-                    writer_epoch: self.writer_epoch,
-                    wal_seq: self.wal_seq,
-                    min_ts: self.min_ts,
-                    max_ts: self.max_ts,
-                    commit_unix_ms: self.commit_unix_ms,
-                    is_fence_marker: self.is_fence_marker,
-                    records: &self.records,
-                    dropped_tenants: &self.dropped_tenants,
-                })
-                .map_err(|e| DbError::Internal(format!("serialize wal v3 segment: {e}")))?,
-            )
-        };
-        let comp = lz4_flex::compress_prepend_size(&raw);
-        let mut out = BytesMut::with_capacity(12 + comp.len());
-        out.put_slice(magic);
-        out.put_u32_le(crc32fast::hash(&comp));
-        out.put_slice(&comp);
-        Ok(out.freeze())
-    }
-    pub fn decode(data: &[u8]) -> DbResult<Self> {
-        if data.len() < 12 {
-            return Err(DbError::Corruption("truncated wal header".into()));
+        pub(crate) fn marker(h: (Epoch, u64, Lsn, u64), tid: TenantId, drops: Vec<(TenantId, Lsn)>, req: u64) -> Self {
+            let mut s = Self::default();
+            (s.writer_epoch, s.wal_seq, s.min_ts, s.max_ts, s.commit_unix_ms) = (h.0, h.1, h.2, h.2, h.3);
+            s.records.push(TxnWalRecord { commit_ts: h.2, tenant_id: tid, ops: vec![] });
+            (s.dropped_tenants, s.required_manifest_id) = (drops, req);
+            s
         }
-        let magic: &[u8; 8] = data[0..8].try_into().unwrap();
-        if ![WAL_MAGIC_V4, WAL_MAGIC_V3, WAL_MAGIC_V2, WAL_MAGIC_V1].contains(&magic) {
-            return Err(DbError::Corruption("invalid wal header".into()));
-        }
-        if u32::from_le_bytes(data[8..12].try_into().unwrap()) != crc32fast::hash(&data[12..]) {
-            return Err(DbError::Corruption("wal segment crc32 mismatch".into()));
-        }
-        let raw = lz4_flex::decompress_size_prepended(&data[12..])
-            .map_err(|e| DbError::Corruption(format!("wal lz4 decompress: {e}")))?;
-        macro_rules! from_v {
-            ($v:expr, $ms:expr, $drops:expr) => {
-                Ok(Self {
-                    writer_epoch: $v.writer_epoch,
-                    wal_seq: $v.wal_seq,
-                    min_ts: $v.min_ts,
-                    max_ts: $v.max_ts,
-                    commit_unix_ms: $ms,
-                    is_fence_marker: $v.is_fence_marker,
-                    records: $v.records,
-                    dropped_tenants: $drops,
-                    required_manifest_id: 0,
-                })
+        pub fn encode(&self) -> R<B> {
+            let (magic, raw) = if self.required_manifest_id > 0 {
+                (MAGICS[3], bincode::serialize(self).map_err(|e| int_err(format!("wal v4: {e}")))?)
+            } else {
+                let v3 = WalWire(self.writer_epoch, self.wal_seq, self.min_ts, self.max_ts, self.commit_unix_ms, self.is_fence_marker, &self.records, &self.dropped_tenants);
+                (MAGICS[2], bincode::serialize(&v3).map_err(|e| int_err(format!("wal v3: {e}")))?)
             };
+            Ok(frame_crc(magic, &lz4_flex::compress_prepend_size(&raw)))
         }
-        match magic {
-            m if m == WAL_MAGIC_V4 => de_wal(&raw, 4),
-            m if m == WAL_MAGIC_V3 => {
-                let v: WalV3 = de_wal(&raw, 3)?;
-                from_v!(v, v.commit_unix_ms, v.dropped_tenants)
-            }
-            m if m == WAL_MAGIC_V2 => {
-                let v: WalV3<Vec<TxnWalRecord>, ()> = de_wal(&raw, 2)?;
-                from_v!(v, v.commit_unix_ms, Vec::new())
-            }
-            _ => {
-                let v: WalV1 = de_wal(&raw, 1)?;
-                from_v!(v, 0, Vec::new())
-            }
+        pub fn decode(data: &[u8]) -> R<Self> {
+        bail_if!(data.len() < 12, cor("truncated wal header"));
+        let m: &[u8; 8] = data[0..8].try_into().unwrap();
+        let ver = MAGICS.iter().position(|x| *x == m).ok_or_else(|| cor("invalid wal header"))?;
+        bail_if!(u32_le(data, 8) != crc32fast::hash(&data[12..]), cor("wal crc32 mismatch"));
+        let raw = decompress_bounded(&data[12..], MAX_LZ4_DECOMPRESS_BYTES, "wal lz4")?;
+        let mk = |w: Wire| {
+            let mut s = Self::default();
+            (s.writer_epoch, s.wal_seq, s.min_ts, s.max_ts) = (w.0, w.1, w.2, w.3);
+            (s.commit_unix_ms, s.is_fence_marker, s.records, s.dropped_tenants) = (w.4, w.5, w.6, w.7);
+            Ok(s)
+        };
+        match ver {
+            3 => de_wal(&raw, 4),
+            2 => { let w: WalWire = de_wal(&raw, 3)?; mk((w.0, w.1, w.2, w.3, w.4, w.5, w.6, w.7)) }
+            1 => { let w: WalWire<u64, _, ()> = de_wal(&raw, 2)?; mk((w.0, w.1, w.2, w.3, w.4, w.5, w.6, vec![])) }
+            _ => { let w: WalWire<(), _, ()> = de_wal(&raw, 1)?; mk((w.0, w.1, w.2, w.3, 0, w.5, w.6, vec![])) }
+        }
         }
     }
 }
-#[derive(Debug, Clone)]
-pub struct ReplicationEvent {
-    pub wal_seq: u64,
-    pub commit_lsn: Lsn,
-    pub manifest_id: u64,
-    pub writer_epoch: Epoch,
-    pub inline_wal_bytes: Option<Bytes>,
-}
-pub struct WalRingBuffer {
-    max_bytes: usize,
-    inner: RwLock<(usize, VecDeque<(u64, Bytes)>)>,
-}
+pub struct WalRingBuffer(usize, RwLock<(usize, VecDeque<(u64, B)>)>);
 impl WalRingBuffer {
-    pub fn new(max_bytes: usize) -> Self {
-        Self {
-            max_bytes: max_bytes.max(1 << 20),
-            inner: RwLock::new((0, VecDeque::new())),
+    def_fns! {
+        pub fn new(max_bytes: usize) -> Self { Self(max_bytes.max(1 << 20), RwLock::new((0, VecDeque::new()))) }
+        pub fn push(&self, seq: u64, wal: B) {
+            let mut g = self.1.write();
+            g.0 += wal.len();
+            g.1.push_back((seq, wal));
+            while g.0 > self.0 && g.1.len() > 1 { when!(let Some((_, ev)) = g.1.pop_front() => g.0 = g.0.saturating_sub(ev.len())); }
         }
-    }
-    pub fn push(&self, wal_seq: u64, encoded_wal: Bytes) {
-        let mut g = self.inner.write();
-        g.0 += encoded_wal.len();
-        g.1.push_back((wal_seq, encoded_wal));
-        while g.0 > self.max_bytes && g.1.len() > 1 {
-            if let Some((_, ev)) = g.1.pop_front() {
-                g.0 = g.0.saturating_sub(ev.len());
-            }
-        }
-    }
-    pub fn get(&self, wal_seq: u64) -> Option<Bytes> {
-        let g = self.inner.read();
-        g.1.binary_search_by_key(&wal_seq, |(s, _)| *s)
-            .ok()
-            .map(|i| g.1[i].1.clone())
+        pub fn get(&self, seq: u64) -> Option<B> { let g = self.1.read(); Some(g.1[g.1.binary_search_by_key(&seq, |(s, _)| *s).ok()?].1.clone()) }
     }
 }

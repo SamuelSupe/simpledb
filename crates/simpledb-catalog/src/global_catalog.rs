@@ -1,7 +1,7 @@
 //! Global Distributed Catalog Store & Atomic Snapshot Cache (v2.0).
-
 use crate::TableSchema;
 use async_trait::async_trait;
+use etcd_client::{Compare, CompareOp, GetOptions, Txn, TxnOp};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use simpledb_common::{DatabaseId, DbError, DbResult, TableId, TenantId, now_unix_ms};
@@ -9,26 +9,49 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GlobalTableMeta {
-    pub tenant_slug: String,
-    pub tenant_id: TenantId,
-    pub db_name: String,
-    pub db_id: DatabaseId,
-    pub schema: TableSchema,
-    pub schema_version: u64,
-    pub partition_epoch: u64,
-    pub updated_at_ms: u64,
+macro_rules! gc_dto {
+    ($($(#[$a:meta])* $n:ident { $($f:ident: $t:ty),* };)*) => {
+        $(
+            #[derive(Debug, Clone, Serialize, Deserialize)]
+            $(#[$a])*
+            pub struct $n { $(pub $f: $t,)* }
+        )*
+    };
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct GlobalGcSafePoint {
-    pub safe_ts: u64,
-    pub updated_at_ms: u64,
+macro_rules! m_fns {
+    ($s:ident;) => {};
+    ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
+        m_fns!($s; $($rest)*);
+    };
+    ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+        $v async fn $n(&$s $(, $a: $t)*) -> $r { $b }
+        m_fns!($s; $($rest)*);
+    };
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct S3SstRefEntry {
-    pub sst_path: String,
-    pub holders: BTreeSet<String>,
+macro_rules! impl_gc_store {
+    ($ty:ty; $s:ident; $($n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => {
+        #[async_trait]
+        impl GlobalCatalogStore for $ty {
+            $(async fn $n(&$s $(, $a: $t)*) -> DbResult<$r> { $b })*
+        }
+    };
+}
+
+gc_dto! {
+    GlobalTableMeta { tenant_slug: String, tenant_id: TenantId, db_name: String, db_id: DatabaseId, schema: TableSchema, schema_version: u64, partition_epoch: u64, updated_at_ms: u64 };
+    #[derive(Default)] GlobalGcSafePoint { safe_ts: u64, updated_at_ms: u64 };
+    #[derive(Default)] S3SstRefEntry { sst_path: String, holders: BTreeSet<String> };
+}
+impl GlobalTableMeta {
+    pub fn physical_id(&self) -> TableId {
+        self.schema
+            .partition
+            .as_ref()
+            .map_or(self.schema.table_id, |p| {
+                p.physical_id(self.schema.table_id)
+            })
+    }
 }
 
 #[async_trait]
@@ -45,23 +68,21 @@ pub trait GlobalCatalogStore: Send + Sync {
     async fn remove_s3_sst_ref(&self, ref_id: &str, cell_id: &str) -> DbResult<usize>;
 }
 
-/// SEC-V20-7: Percent-escape delimiter/path characters (`%`, `/`, `\x1f`, `\0`) to prevent
-/// cross-db/cross-tenant key collisions in both in-memory cache and etcd paths.
+/// SEC-V20-7: Percent-escape delimiter/path characters (`%`, `/`, `\x1f`, `\0`).
 fn enc_seg(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        let lb = b.to_ascii_lowercase();
-        match lb {
+    for b in s.bytes().map(|b| b.to_ascii_lowercase()) {
+        match b {
             b'%' => out.push_str("%25"),
             b'/' => out.push_str("%2f"),
             0x1f => out.push_str("%1f"),
             0x00 => out.push_str("%00"),
-            _ => out.push(lb as char),
+            _ => out.push(b as char),
         }
     }
     out
 }
-fn is_clean_ascii_seg(s: &str) -> bool {
+fn is_clean_ascii(s: &str) -> bool {
     s.is_ascii() && !s.bytes().any(|b| matches!(b, b'%' | b'/' | 0x1f | 0x00))
 }
 fn fmt_key(t: &str, d: &str, tbl: &str) -> String {
@@ -79,13 +100,47 @@ fn parse_u64(b: &[u8]) -> u64 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
 }
+fn rev_cmp(k: &str, rev: i64) -> Compare {
+    if rev == 0 {
+        Compare::create_revision(k, CompareOp::Equal, 0)
+    } else {
+        Compare::mod_revision(k, CompareOp::Equal, rev)
+    }
+}
+fn bump_gc(sp: &mut GlobalGcSafePoint, ts: u64) {
+    if ts > sp.safe_ts {
+        (sp.safe_ts, sp.updated_at_ms) = (ts, now_unix_ms());
+    }
+}
+fn mod_sst_ref(
+    cur: Option<S3SstRefEntry>,
+    r: &str,
+    c: &str,
+    add: bool,
+) -> (Option<S3SstRefEntry>, usize) {
+    let mut e = match cur {
+        Some(e) => e,
+        None if add => S3SstRefEntry {
+            sst_path: r.into(),
+            holders: BTreeSet::new(),
+        },
+        None => return (None, 0),
+    };
+    if add {
+        e.holders.insert(c.into());
+    } else {
+        e.holders.remove(c);
+    }
+    let n = e.holders.len();
+    ((n > 0).then_some(e), n)
+}
 
-/// Zero-alloc stack-lowercased lookup (100× hot-path, injection-safe!).
+/// Zero-alloc stack-lowercased lookup (hot path, injection-safe).
 fn lookup_key<'a, V>(map: &'a HashMap<String, V>, t: &str, d: &str, tbl: &str) -> Option<&'a V> {
     if t.len() + d.len() + tbl.len() + 2 <= 192
-        && is_clean_ascii_seg(t)
-        && is_clean_ascii_seg(d)
-        && is_clean_ascii_seg(tbl)
+        && is_clean_ascii(t)
+        && is_clean_ascii(d)
+        && is_clean_ascii(tbl)
     {
         let (mut buf, mut p) = ([0u8; 192], 0);
         for (i, s) in [t, d, tbl].into_iter().enumerate() {
@@ -125,145 +180,65 @@ impl MemoryGlobalCatalog {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-}
-
-#[async_trait]
-impl GlobalCatalogStore for MemoryGlobalCatalog {
-    async fn schema_version(&self) -> DbResult<u64> {
-        Ok(self.version.load(Ordering::Acquire))
-    }
-    async fn alloc_global_table_id(&self) -> DbResult<TableId> {
-        Ok(self.next_id.fetch_add(1, Ordering::AcqRel))
-    }
-    async fn get_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<Option<GlobalTableMeta>> {
-        Ok(lookup_key(&self.tables.read(), t, d, tbl).cloned())
-    }
-    async fn list_all_tables(&self) -> DbResult<Vec<GlobalTableMeta>> {
-        Ok(self.tables.read().values().cloned().collect())
-    }
-    async fn upsert_table(&self, mut m: GlobalTableMeta) -> DbResult<GlobalTableMeta> {
-        let mut g = self.tables.write();
-        m.schema_version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
-        m.updated_at_ms = now_unix_ms();
-        g.insert(
-            fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name),
-            m.clone(),
-        );
-        Ok(m)
-    }
-    async fn delete_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<bool> {
-        let ok = self.tables.write().remove(&fmt_key(t, d, tbl)).is_some();
-        if ok {
-            self.version.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(ok)
-    }
-    async fn get_gc_safepoint(&self) -> DbResult<GlobalGcSafePoint> {
-        Ok(self.gc.read().clone())
-    }
-    async fn advance_gc_safepoint(&self, ts: u64) -> DbResult<GlobalGcSafePoint> {
-        let mut g = self.gc.write();
-        if ts > g.safe_ts {
-            g.safe_ts = ts;
-            g.updated_at_ms = now_unix_ms();
-        }
-        Ok(g.clone())
-    }
-    async fn add_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
-        let mut g = self.refs.write();
-        let e = g.entry(r.into()).or_insert_with(|| S3SstRefEntry {
-            sst_path: r.into(),
-            holders: BTreeSet::new(),
-        });
-        e.holders.insert(c.into());
-        Ok(e.holders.len())
-    }
-    async fn remove_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
-        let mut g = self.refs.write();
-        let Some(e) = g.get_mut(r) else {
-            return Ok(0);
-        };
-        e.holders.remove(c);
-        let n = e.holders.len();
-        if n == 0 {
-            g.remove(r);
-        }
-        Ok(n)
+    m_fns! { self;
+        fn edit_ref(r: &str, c: &str, add: bool) -> usize => { let mut g = self.refs.write(); let (next, n) = mod_sst_ref(g.remove(r), r, c, add); if let Some(e) = next { g.insert(r.into(), e); } n };
     }
 }
+impl_gc_store! { MemoryGlobalCatalog; self;
+    schema_version() -> u64 => Ok(self.version.load(Ordering::Acquire));
+    alloc_global_table_id() -> TableId => Ok(self.next_id.fetch_add(1, Ordering::AcqRel));
+    get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => Ok(lookup_key(&self.tables.read(), t, d, tbl).cloned());
+    list_all_tables() -> Vec<GlobalTableMeta> => Ok(self.tables.read().values().cloned().collect());
+    upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let mut g = self.tables.write(); m.schema_version = self.version.fetch_add(1, Ordering::AcqRel) + 1; m.updated_at_ms = now_unix_ms(); g.insert(fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), m.clone()); Ok(m) };
+    delete_table(t: &str, d: &str, tbl: &str) -> bool => { let ok = self.tables.write().remove(&fmt_key(t, d, tbl)).is_some(); if ok { self.version.fetch_add(1, Ordering::AcqRel); } Ok(ok) };
+    get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.gc.read().clone());
+    advance_gc_safepoint(ts: u64) -> GlobalGcSafePoint => { let mut g = self.gc.write(); bump_gc(&mut g, ts); Ok(g.clone()) };
+    add_s3_sst_ref(r: &str, c: &str) -> usize => Ok(self.edit_ref(r, c, true));
+    remove_s3_sst_ref(r: &str, c: &str) -> usize => Ok(self.edit_ref(r, c, false));
+}
 
+#[path = "etcd_access.rs"]
+mod etcd_access;
 pub struct EtcdGlobalCatalog {
-    client: etcd_client::Client,
+    lease: tokio::sync::Mutex<Option<(i64, std::time::Instant)>>,
+    client: simpledb_common::etcd::Members,
     base: String,
 }
 impl EtcdGlobalCatalog {
     pub async fn connect(cfg: &simpledb_common::config::EtcdConfig) -> DbResult<Arc<Self>> {
-        let mut opts = etcd_client::ConnectOptions::new()
-            .with_connect_timeout(std::time::Duration::from_millis(
-                cfg.connect_timeout_ms.max(500),
-            ))
-            .with_timeout(std::time::Duration::from_millis(
-                cfg.request_timeout_ms.max(500),
-            ));
-        if let (Some(u), Some(p)) = (&cfg.username, &cfg.password) {
-            opts = opts.with_user(u.clone(), p.clone());
-        }
-        let client = etcd_client::Client::connect(&cfg.endpoints, Some(opts))
-            .await
-            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let client = simpledb_common::etcd::Members::connect(cfg, "schema_version").await?;
         Ok(Arc::new(Self {
             client,
+            lease: Default::default(),
             base: format!("{}/_global", cfg.prefix.trim_end_matches('/')),
         }))
     }
-    fn k(&self, s: &str) -> String {
-        format!("{}/{s}", self.base)
-    }
-    fn tk(&self, t: &str, d: &str, tbl: &str) -> String {
-        format!(
-            "{}/tables/{}/{}/{}",
-            self.base,
-            enc_seg(t),
-            enc_seg(d),
-            enc_seg(tbl)
-        )
-    }
-    async fn get_raw(&self, key: &str, pfx: bool) -> DbResult<Vec<Vec<u8>>> {
-        let opts = pfx.then(|| etcd_client::GetOptions::new().with_prefix());
-        let r = self
-            .client
-            .clone()
-            .get(key, opts)
-            .await
-            .map_err(|e| DbError::Storage(e.to_string()))?;
-        Ok(r.kvs().iter().map(|kv| kv.value().to_vec()).collect())
+    m_fns! { self;
+        fn k(s: &str) -> String => format!("{}/{s}", self.base);
+        fn tk(t: &str, d: &str, tbl: &str) -> String => format!("{}/tables/{}/{}/{}", self.base, enc_seg(t), enc_seg(d), enc_seg(tbl));
+        pub async fn bootstrap_identity(proposed: &str) -> DbResult<String> => { let k = self.k("identity"); self.cas_txn(&k, |cur| match cur { Some(b) => Ok((vec![], std::str::from_utf8(b).map_err(|e| DbError::Corruption(e.to_string()))?.into())), None => Ok((vec![TxnOp::put(k.as_str(), proposed, None)], proposed.into())) }).await };
+        pub async fn verify_bootstrap(identity: &str) -> DbResult<()> => { let k = self.k("bootstrap"); self.cas_txn(&k, |cur| match cur { Some(v) if v == identity.as_bytes() => Ok((vec![], ())), Some(_) => Err(DbError::Storage("etcd is bound to a different bootstrap Cell".into())), None => Ok((vec![TxnOp::put(k.as_str(), identity, None)], ())) }).await };
+        async fn get_raw(key: &str, pfx: bool) -> DbResult<Vec<Vec<u8>>> => { let opts = pfx.then(|| GetOptions::new().with_prefix()); let r = etcd_access::retry_access(|| async { self.client.active().get(key, opts.clone()).await }).await?; Ok(r.kvs().iter().map(|kv| kv.value().to_vec()).collect()) };
+        async fn edit_sst_ref(r: &str, c: &str, add: bool) -> DbResult<usize> => self.cas(&self.k(&format!("s3_refs/{r}")), |cur| { let (next, n) = mod_sst_ref(cur.and_then(|b| dec_json(b).ok()), r, c, add); Ok((next.map(|e| enc_json(&e)).transpose()?, n)) }).await;
     }
     async fn cas_txn<R>(
         &self,
         key: &str,
-        mut f: impl FnMut(Option<&[u8]>) -> DbResult<(Vec<etcd_client::TxnOp>, R)>,
+        mut f: impl FnMut(Option<&[u8]>) -> DbResult<(Vec<TxnOp>, R)>,
     ) -> DbResult<R> {
-        use etcd_client::{Compare, CompareOp, Txn};
         for _ in 0..16 {
-            let mut cli = self.client.clone();
-            let r = cli
-                .get(key, None)
-                .await
-                .map_err(|e| DbError::Storage(e.to_string()))?;
+            let mut cli = self.client.active();
+            let r = cli.get(key, None).await.map_err(etcd_access::storage)?;
             let (cur, rev) = r
                 .kvs()
                 .first()
                 .map_or((None, 0), |kv| (Some(kv.value()), kv.mod_revision()));
             let (ops, ret) = f(cur)?;
-            let cmp = if rev == 0 {
-                Compare::create_revision(key, CompareOp::Equal, 0)
-            } else {
-                Compare::mod_revision(key, CompareOp::Equal, rev)
-            };
+            let txn = Txn::new().when([rev_cmp(key, rev)]).and_then(ops);
             if cli
-                .txn(Txn::new().when([cmp]).and_then(ops))
+                .txn(txn)
                 .await
-                .map_err(|e| DbError::Storage(e.to_string()))?
+                .map_err(etcd_access::storage)?
                 .succeeded()
             {
                 return Ok(ret);
@@ -279,151 +254,80 @@ impl EtcdGlobalCatalog {
         self.cas_txn(key, |c| {
             let (nv, ret) = f(c)?;
             let op = match nv {
-                Some(v) => etcd_client::TxnOp::put(key, v, None),
-                None => etcd_client::TxnOp::delete(key, None),
+                Some(v) => TxnOp::put(key, v, None),
+                None => TxnOp::delete(key, None),
             };
             Ok((vec![op], ret))
         })
         .await
     }
-}
-
-#[async_trait]
-impl GlobalCatalogStore for EtcdGlobalCatalog {
-    async fn schema_version(&self) -> DbResult<u64> {
-        Ok(self
-            .get_raw(&self.k("schema_version"), false)
-            .await?
-            .first()
-            .map_or(0, |b| parse_u64(b)))
-    }
-    async fn alloc_global_table_id(&self) -> DbResult<TableId> {
-        self.cas(&self.k("next_table_id"), |c| {
-            let n = c.map(parse_u64).filter(|&v| v > 0).unwrap_or(100_000) + 1;
-            Ok((Some(n.to_string().into_bytes()), n as TableId))
-        })
-        .await
-    }
-    async fn get_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<Option<GlobalTableMeta>> {
-        self.get_raw(&self.tk(t, d, tbl), false)
-            .await?
-            .first()
-            .map(|b| dec_json(b))
-            .transpose()
-    }
-    async fn list_all_tables(&self) -> DbResult<Vec<GlobalTableMeta>> {
-        self.get_raw(&format!("{}/tables/", self.base), true)
-            .await?
-            .iter()
-            .map(|b| dec_json(b))
-            .collect()
-    }
-    async fn upsert_table(&self, mut m: GlobalTableMeta) -> DbResult<GlobalTableMeta> {
-        let (vk, tk) = (
-            self.k("schema_version"),
-            self.tk(&m.tenant_slug, &m.db_name, &m.schema.name),
-        );
-        self.cas_txn(&vk, |c| {
-            m.schema_version = c.map_or(0, parse_u64) + 1;
-            m.updated_at_ms = now_unix_ms();
-            Ok((
-                vec![
-                    etcd_client::TxnOp::put(vk.as_str(), m.schema_version.to_string(), None),
-                    etcd_client::TxnOp::put(tk.as_str(), enc_json(&m)?, None),
-                ],
-                m.clone(),
-            ))
-        })
-        .await
-    }
-    async fn delete_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<bool> {
-        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
-        let (vk, tk) = (self.k("schema_version"), self.tk(t, d, tbl));
+    async fn mutate_table_cas<R>(
+        &self,
+        tk: &str,
+        require_exists: bool,
+        conflict: impl Fn() -> DbError,
+        mut op: impl FnMut(u64) -> DbResult<(TxnOp, R)>,
+    ) -> DbResult<Option<R>> {
+        let (vk, dk) = (self.k("schema_version"), self.k("ddl"));
         for _ in 0..16 {
-            let mut cli = self.client.clone();
-            let (vr, tr) = (
-                cli.get(vk.as_str(), None)
-                    .await
-                    .map_err(|e| DbError::Storage(e.to_string()))?,
-                cli.get(tk.as_str(), None)
-                    .await
-                    .map_err(|e| DbError::Storage(e.to_string()))?,
-            );
-            let Some(tkv) = tr.kvs().first() else {
-                return Ok(false);
-            };
-            let (cur_v, vrev) = vr.kvs().first().map_or((0u64, 0i64), |kv| {
-                (parse_u64(kv.value()), kv.mod_revision())
-            });
-            let vcmp = if vrev == 0 {
-                Compare::create_revision(vk.as_str(), CompareOp::Equal, 0)
-            } else {
-                Compare::mod_revision(vk.as_str(), CompareOp::Equal, vrev)
-            };
-            let tcmp = Compare::mod_revision(tk.as_str(), CompareOp::Equal, tkv.mod_revision());
-            let next_v = cur_v.saturating_add(1);
-            if cli
-                .txn(Txn::new().when([vcmp, tcmp]).and_then([
-                    TxnOp::put(vk.as_str(), next_v.to_string(), None),
-                    TxnOp::delete(tk.as_str(), None),
-                ]))
+            let mut cli = self.client.active();
+            let vr = cli
+                .get(vk.as_str(), None)
                 .await
-                .map_err(|e| DbError::Storage(e.to_string()))?
+                .map_err(etcd_access::storage)?;
+            let (cur_v, vrev) = vr
+                .kvs()
+                .first()
+                .map_or((0, 0), |kv| (parse_u64(kv.value()), kv.mod_revision()));
+            // STOR-P1-5: never mutate schema_version while a DdlJob is pending.
+            let mut cmps = vec![
+                rev_cmp(&vk, vrev),
+                Compare::version(dk.as_str(), CompareOp::Equal, 0),
+            ];
+            if require_exists {
+                let tr = cli.get(tk, None).await.map_err(etcd_access::storage)?;
+                let Some(tkv) = tr.kvs().first() else {
+                    return Ok(None);
+                };
+                cmps.push(Compare::mod_revision(
+                    tk,
+                    CompareOp::Equal,
+                    tkv.mod_revision(),
+                ));
+            }
+            let next_v = cur_v.saturating_add(1);
+            let (table_op, ret) = op(next_v)?;
+            let txn = Txn::new()
+                .when(cmps)
+                .and_then([TxnOp::put(vk.as_str(), next_v.to_string(), None), table_op]);
+            if cli
+                .txn(txn)
+                .await
+                .map_err(etcd_access::storage)?
                 .succeeded()
             {
-                return Ok(true);
+                return Ok(Some(ret));
             }
         }
-        Err(DbError::ServerBusy(format!("etcd CAS contention on {tk}")))
-    }
-    async fn get_gc_safepoint(&self) -> DbResult<GlobalGcSafePoint> {
-        Ok(self
-            .get_raw(&self.k("gc/safepoint"), false)
-            .await?
-            .first()
-            .and_then(|b| dec_json(b).ok())
-            .unwrap_or_default())
-    }
-    async fn advance_gc_safepoint(&self, ts: u64) -> DbResult<GlobalGcSafePoint> {
-        self.cas(&self.k("gc/safepoint"), |c| {
-            let mut sp: GlobalGcSafePoint = c.and_then(|b| dec_json(b).ok()).unwrap_or_default();
-            if ts > sp.safe_ts {
-                sp.safe_ts = ts;
-                sp.updated_at_ms = now_unix_ms();
-            }
-            Ok((Some(enc_json(&sp)?), sp))
-        })
-        .await
-    }
-    async fn add_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
-        self.cas(&self.k(&format!("s3_refs/{r}")), |cur| {
-            let mut e: S3SstRefEntry =
-                cur.and_then(|b| dec_json(b).ok())
-                    .unwrap_or_else(|| S3SstRefEntry {
-                        sst_path: r.into(),
-                        holders: BTreeSet::new(),
-                    });
-            e.holders.insert(c.into());
-            let n = e.holders.len();
-            Ok((Some(enc_json(&e)?), n))
-        })
-        .await
-    }
-    async fn remove_s3_sst_ref(&self, r: &str, c: &str) -> DbResult<usize> {
-        self.cas(&self.k(&format!("s3_refs/{r}")), |cur| {
-            let Some(mut e) = cur.and_then(|b| dec_json::<S3SstRefEntry>(b).ok()) else {
-                return Ok((None, 0));
-            };
-            e.holders.remove(c);
-            let n = e.holders.len();
-            Ok((if n == 0 { None } else { Some(enc_json(&e)?) }, n))
-        })
-        .await
+        Err(conflict())
     }
 }
+impl_gc_store! { EtcdGlobalCatalog; self;
+    schema_version() -> u64 => Ok(self.get_raw(&self.k("schema_version"), false).await?.first().map_or(0, |b| parse_u64(b)));
+    alloc_global_table_id() -> TableId => self.cas(&self.k("next_table_id"), |c| { let n = c.map_or(0, parse_u64).max(1 << 31).checked_add(1).filter(|&v| v <= u32::MAX as u64).ok_or_else(|| DbError::DataOutOfRange("distributed table ID overflow".into()))?; Ok((Some(n.to_string().into_bytes()), n as TableId)) }).await;
+    get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => self.get_raw(&self.tk(t, d, tbl), false).await?.first().map(|b| dec_json(b)).transpose();
+    list_all_tables() -> Vec<GlobalTableMeta> => self.get_raw(&format!("{}/tables/", self.base), true).await?.iter().map(|b| dec_json(b)).collect();
+    upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name); let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into()); Ok(self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap()) };
+    delete_table(t: &str, d: &str, tbl: &str) -> bool => { let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}")); Ok(self.mutate_table_cas(&tk, true, err, |_| Ok((TxnOp::delete(tk.as_str(), None), ()))).await?.is_some()) };
+    get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.get_raw(&self.k("gc/safepoint"), false).await?.first().and_then(|b| dec_json(b).ok()).unwrap_or_default());
+    advance_gc_safepoint(ts: u64) -> GlobalGcSafePoint => self.cas(&self.k("gc/safepoint"), |c| { let mut sp = c.and_then(|b| dec_json(b).ok()).unwrap_or_default(); bump_gc(&mut sp, ts); Ok((Some(enc_json(&sp)?), sp)) }).await;
+    add_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, true).await;
+    remove_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, false).await;
+}
 
-/// BUG-V20-1 + 100× Hot-Path: Atomic `Arc<HashMap>` snapshot cache (zero blackout, zero alloc, O(1) refresh skip).
+/// Atomic `Arc<HashMap>` snapshot cache (zero blackout, zero alloc, O(1) refresh skip).
 pub struct GlobalCatalogCache {
+    update: tokio::sync::Mutex<()>,
     store: Arc<dyn GlobalCatalogStore>,
     snap: RwLock<Arc<HashMap<String, Arc<GlobalTableMeta>>>>,
     version: AtomicU64,
@@ -432,75 +336,39 @@ impl GlobalCatalogCache {
     pub fn new(store: Arc<dyn GlobalCatalogStore>) -> Arc<Self> {
         Arc::new(Self {
             store,
+            update: Default::default(),
             snap: RwLock::new(Arc::default()),
             version: AtomicU64::new(0),
         })
     }
-    pub fn store(&self) -> &Arc<dyn GlobalCatalogStore> {
-        &self.store
-    }
-    pub fn cached_version(&self) -> u64 {
-        self.version.load(Ordering::Acquire)
-    }
-    pub fn is_empty_fast(&self) -> bool {
-        self.version.load(Ordering::Acquire) == 0 && self.snap.read().is_empty()
-    }
-    pub fn has_tables_in_db(&self, tenant: &str, db: &str) -> bool {
-        self.snap.read().values().any(|m| {
-            m.tenant_slug.eq_ignore_ascii_case(tenant) && m.db_name.eq_ignore_ascii_case(db)
-        })
-    }
-    pub fn get_cached(&self, t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> {
-        lookup_key(&self.snap.read(), t, d, tbl).cloned()
-    }
-
-    pub async fn refresh(&self) -> DbResult<u64> {
-        let ver = self.store.schema_version().await?;
-        if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().is_empty()) {
-            return Ok(ver);
-        }
-        let all = self.store.list_all_tables().await?;
-        let map = all
-            .into_iter()
-            .map(|m| {
-                (
-                    fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name),
-                    Arc::new(m),
-                )
-            })
-            .collect();
-        *self.snap.write() = Arc::new(map);
-        self.version.store(ver, Ordering::Release);
-        Ok(ver)
-    }
-    pub async fn upsert_and_cache(&self, meta: GlobalTableMeta) -> DbResult<Arc<GlobalTableMeta>> {
-        let saved = self.store.upsert_table(meta).await?;
-        let (ver, k, arc) = (
-            saved.schema_version,
-            fmt_key(&saved.tenant_slug, &saved.db_name, &saved.schema.name),
-            Arc::new(saved),
-        );
+    fn patch_snap(
+        &self,
+        ver: Option<u64>,
+        f: impl FnOnce(&mut HashMap<String, Arc<GlobalTableMeta>>),
+    ) {
         let mut g = self.snap.write();
         let mut next = (**g).clone();
-        next.insert(k, arc.clone());
+        f(&mut next);
         *g = Arc::new(next);
-        self.version.fetch_max(ver, Ordering::AcqRel);
-        Ok(arc)
-    }
-    pub async fn delete_and_evict(&self, t: &str, d: &str, tbl: &str) -> DbResult<bool> {
-        let ok = self.store.delete_table(t, d, tbl).await?;
-        let store_ver = if ok {
-            self.store.schema_version().await.ok()
-        } else {
-            None
-        };
-        let mut g = self.snap.write();
-        let mut next = (**g).clone();
-        next.remove(&fmt_key(t, d, tbl));
-        *g = Arc::new(next);
-        if let Some(sv) = store_ver {
-            self.version.fetch_max(sv, Ordering::AcqRel);
+        if let Some(v) = ver {
+            let _ = self.version.compare_exchange(
+                v.saturating_sub(1),
+                v,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
-        Ok(ok)
+    }
+    m_fns! { self;
+        pub fn store() -> &Arc<dyn GlobalCatalogStore> => &self.store;
+        pub fn cached_version() -> u64 => self.version.load(Ordering::Acquire);
+        pub fn is_empty_fast() -> bool => self.version.load(Ordering::Acquire) == 0 && self.snap.read().is_empty();
+        pub fn has_tables_in_db(tenant: &str, db: &str) -> bool => self.snap.read().values().any(|m| m.tenant_slug.eq_ignore_ascii_case(tenant) && m.db_name.eq_ignore_ascii_case(db));
+        pub fn has_tables_for_tenant(tenant: &str) -> bool => self.snap.read().values().any(|m| m.tenant_slug.eq_ignore_ascii_case(tenant));
+        pub fn cached_tables() -> Vec<Arc<GlobalTableMeta>> => self.snap.read().values().cloned().collect();
+        pub fn get_cached(t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> => lookup_key(&self.snap.read(), t, d, tbl).cloned();
+        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().is_empty()) { return Ok(ver); } let map = self.store.list_all_tables().await?.into_iter().map(|m| (fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), Arc::new(m))).collect(); *self.snap.write() = Arc::new(map); self.version.store(ver, Ordering::Release); Ok(ver) };
+        pub async fn upsert_and_cache(meta: GlobalTableMeta) -> DbResult<Arc<GlobalTableMeta>> => { let _u = self.update.lock().await; let s = self.store.upsert_table(meta).await?; let (ver, k, arc) = (s.schema_version, fmt_key(&s.tenant_slug, &s.db_name, &s.schema.name), Arc::new(s)); self.patch_snap(Some(ver), |m| { m.insert(k, arc.clone()); }); Ok(arc) };
+        pub async fn delete_and_evict(t: &str, d: &str, tbl: &str) -> DbResult<bool> => { let _u = self.update.lock().await; let ok = self.store.delete_table(t, d, tbl).await?; let sv = if ok { self.store.schema_version().await.ok() } else { None }; self.patch_snap(sv, |m| { m.remove(&fmt_key(t, d, tbl)); }); Ok(ok) };
     }
 }

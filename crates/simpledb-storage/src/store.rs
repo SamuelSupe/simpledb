@@ -1,630 +1,304 @@
-use crate::local_wal::LocalWal;
-use bytes::Bytes;
-use opendal::layers::RetryLayer;
-use opendal::services::{Azblob, Fs, Gcs, Memory, Oss, S3};
-use opendal::{ErrorKind, Operator};
+use crate::{local_wal::LocalWal, prelude::*};
+use opendal::{
+    ErrorKind, Operator,
+    layers::{RetryLayer, TimeoutLayer},
+    services::{Azblob, Fs, Gcs, Memory, Oss, S3},
+};
 use parking_lot::Mutex;
-use simpledb_common::config::ObjectStoreConfig;
-use simpledb_common::{DbError, DbResult};
+use simpledb_common::config::ObjectStoreConfig as Ocfg;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[derive(Debug)]
-pub enum ConditionalPutError {
-    AlreadyExists,
-    Other(DbError),
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+def_enum! { #[derive(Debug)] pub enum ConditionalPutError { AlreadyExists, Other(E) } }
+use ConditionalPutError as Cpe;
+macro_rules! store_metrics {
+    ($($f:ident),* $(,)?) => {
+        #[derive(Debug, Default)]
+        pub struct ObjectStoreMetrics { $(pub $f: AtomicU64,)* }
+        #[derive(Debug, Clone, Default)]
+        pub struct ObjectStoreMetricsSnapshot { $(pub $f: u64,)* }
+        impl ObjectStoreMetrics {
+            pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot {
+                ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* }
+            }
+        }
+    };
 }
-#[derive(Debug, Default)]
-pub struct ObjectStoreMetrics {
-    pub gets: AtomicU64,
-    pub range_gets: AtomicU64,
-    pub puts: AtomicU64,
-    pub conditional_puts: AtomicU64,
-    pub deletes: AtomicU64,
-    pub bytes_read: AtomicU64,
-    pub bytes_written: AtomicU64,
-}
-#[derive(Debug, Clone, Default)]
-pub struct ObjectStoreMetricsSnapshot {
-    pub gets: u64,
-    pub range_gets: u64,
-    pub puts: u64,
-    pub conditional_puts: u64,
-    pub deletes: u64,
-    pub bytes_read: u64,
-    pub bytes_written: u64,
-}
-impl ObjectStoreMetrics {
-    pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot {
-        ObjectStoreMetricsSnapshot {
-            gets: self.gets.load(Ordering::Relaxed),
-            range_gets: self.range_gets.load(Ordering::Relaxed),
-            puts: self.puts.load(Ordering::Relaxed),
-            conditional_puts: self.conditional_puts.load(Ordering::Relaxed),
-            deletes: self.deletes.load(Ordering::Relaxed),
-            bytes_read: self.bytes_read.load(Ordering::Relaxed),
-            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+store_metrics!(
+    gets,
+    range_gets,
+    puts,
+    conditional_puts,
+    deletes,
+    bytes_read,
+    bytes_written
+);
+def_fns! {
+    fn local_wal_seq(p: &str) -> Option<u64> {
+        let n = p.strip_prefix("wal/")?.strip_suffix(".wal")?;
+        (n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
+    }
+    fn op_err(op: &str, p: &str, e: impl std::fmt::Display) -> E { sto(format!("opendal {op} '{p}': {e}")) }
+    fn resolve_local(root: &Path, rel: &str) -> R<PathBuf> {
+        let mut out = root.to_path_buf();
+        for c in Path::new(rel.trim_start_matches('/')).components() {
+            match c { Component::Normal(x) => out.push(x), Component::CurDir => {} _ => return Err(sto(format!("invalid object path '{rel}'"))) }
+        }
+        Ok(out)
+    }
+    fn write_local(root: &Path, rel: &str, data: &[u8], nx: bool) -> Result<(), Cpe> {
+        let err = |m: String| Cpe::Other(sto(m));
+        let dst = resolve_local(root, rel).map_err(Cpe::Other)?;
+        let par = dst.parent().ok_or_else(|| err(format!("invalid target path '{rel}'")))?;
+        std::fs::create_dir_all(par).map_err(|e| err(format!("create dir '{rel}': {e}")))?;
+        let tmp = par.join(format!(".smdb_tmp_{}", ulid::Ulid::new()));
+        let wr = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+            f.write_all(data)?;
+            f.sync_all()
+        })();
+        when!(let Err(e) = wr => _ = std::fs::remove_file(&tmp); return Err(err(format!("local atomic write '{rel}': {e}"))));
+        let commit = if nx {
+            let r = std::fs::hard_link(&tmp, &dst);
+            let _ = std::fs::remove_file(&tmp);
+            r
+        } else {
+            std::fs::rename(&tmp, &dst).inspect_err(|_| _ = std::fs::remove_file(&tmp))
+        };
+        match commit {
+            Ok(()) => { when!(let Ok(d) = std::fs::File::open(par) => d.sync_all().ok()); Ok(()) }
+            Err(e) if nx && e.kind() == std::io::ErrorKind::AlreadyExists => Err(Cpe::AlreadyExists),
+            Err(e) => Err(err(format!("local atomic {} '{rel}': {e}", pick!(nx => "link" ; "rename")))),
         }
     }
-}
-fn local_wal_seq(path: &str) -> Option<u64> {
-    let n = path.strip_prefix("wal/")?.strip_suffix(".wal")?;
-    (n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| n.parse().ok())
-        .flatten()
-}
-fn wal_io(e: std::io::Error) -> DbError {
-    DbError::Storage(format!("local append WAL: {e}"))
 }
 async fn wal_task<T: Send + 'static>(
-    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> DbResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| DbError::Internal(format!("append WAL worker: {e}")))?
-        .map_err(wal_io)
+    w: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> R<T> {
+    blocking("append WAL worker", w)
+        .await?
+        .map_err(|e| sto(format!("local append WAL: {e}")))
 }
-#[derive(Clone)]
-pub struct ObjectStoreClient {
-    op: Operator,
-    append_wal: Option<Arc<Mutex<LocalWal>>>,
-    local_root: Option<Arc<PathBuf>>,
-    metrics: Arc<ObjectStoreMetrics>,
-    conditional_put_disabled: Arc<AtomicBool>,
-}
-fn resolve_local_path(root: &Path, rel: &str) -> DbResult<PathBuf> {
-    let mut out = root.to_path_buf();
-    for c in Path::new(rel.trim_start_matches('/')).components() {
-        match c {
-            Component::Normal(x) => out.push(x),
-            Component::CurDir => {}
-            _ => return Err(DbError::Storage(format!("invalid object path '{rel}'"))),
-        }
-    }
-    Ok(out)
-}
-fn sync_parent_dir(target: &Path) {
-    if let Some(p) = target.parent()
-        && let Ok(d) = std::fs::File::open(p)
-    {
-        let _ = d.sync_all();
-    }
-}
-fn write_local_atomic(
-    root: &Path,
-    rel: &str,
-    data: &[u8],
-    if_not_exists: bool,
-) -> Result<(), ConditionalPutError> {
-    let target = resolve_local_path(root, rel).map_err(ConditionalPutError::Other)?;
-    let parent = target.parent().ok_or_else(|| {
-        ConditionalPutError::Other(DbError::Storage(format!("invalid target path '{rel}'")))
-    })?;
-    std::fs::create_dir_all(parent).map_err(|e| {
-        ConditionalPutError::Other(DbError::Storage(format!("create dir for '{rel}': {e}")))
-    })?;
-    let tmp = parent.join(format!(".smdb_tmp_{}", ulid::Ulid::new()));
-    if let Err(e) = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()
-    })() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ConditionalPutError::Other(DbError::Storage(format!(
-            "local atomic write '{rel}': {e}"
-        ))));
-    }
-    if if_not_exists {
-        let res = std::fs::hard_link(&tmp, &target);
-        let _ = std::fs::remove_file(&tmp);
-        match res {
-            Ok(()) => {
-                sync_parent_dir(&target);
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(ConditionalPutError::AlreadyExists)
-            }
-            Err(e) => Err(ConditionalPutError::Other(DbError::Storage(format!(
-                "local atomic link '{rel}': {e}"
-            )))),
-        }
-    } else {
-        if let Err(e) = std::fs::rename(&tmp, &target) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(ConditionalPutError::Other(DbError::Storage(format!(
-                "local atomic rename '{rel}': {e}"
-            ))));
-        }
-        sync_parent_dir(&target);
-        Ok(())
-    }
+def_struct! {
+    #[derive(Clone)]
+    pub struct ObjectStoreClient(Operator, Option<Arc<Mutex<LocalWal>>>, Option<Arc<PathBuf>>, Arc<ObjectStoreMetrics>, Arc<AtomicBool>);
 }
 impl ObjectStoreClient {
-    pub fn new(config: &ObjectStoreConfig) -> DbResult<Self> {
-        Self::open(config, false)
-    }
-    pub(crate) fn offline_source(config: &ObjectStoreConfig) -> DbResult<Self> {
-        let append = matches!(config, ObjectStoreConfig::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(wal_io)?);
-        Self::open(config, append)
-    }
-    pub(crate) fn uses_append_wal(&self) -> bool {
-        self.append_wal.is_some()
-    }
-    pub(crate) fn open(config: &ObjectStoreConfig, append: bool) -> DbResult<Self> {
-        let append_wal = match config {
-            ObjectStoreConfig::LocalFs { root } if append => Some(Arc::new(Mutex::new(
-                LocalWal::open(Path::new(root)).map_err(wal_io)?,
-            ))),
-            ObjectStoreConfig::LocalFs { root }
-                if LocalWal::marked(Path::new(root)).map_err(wal_io)? =>
-            {
-                return Err(DbError::Storage(
-                    "this volume requires local append WAL or offline wal-export".into(),
-                ));
+    def_fns! {
+        pub fn new(cfg: &Ocfg) -> R<Self> { Self::open(cfg, false) }
+        pub(crate) fn uses_append_wal(&self) -> bool { self.1.is_some() }
+        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true))) }
+        pub fn export_local_wal(root: &Path) -> R<()> { LocalWal::finish(root).map_err(|e| sto(format!("local append WAL: {e}"))) }
+        pub fn local_root(&self) -> Option<&Path> { self.2.as_deref().map(PathBuf::as_path) }
+        pub fn metrics(&self) -> ObjectStoreMetricsSnapshot { self.3.snapshot() }
+        pub(crate) fn offline_source(cfg: &Ocfg) -> R<Self> {
+            let ap = matches!(cfg, Ocfg::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(|e| sto(format!("local WAL: {e}")))?);
+            Self::open(cfg, ap)
+        }
+        pub(crate) async fn prune_local_wal(&self, through: u64) -> R<()> {
+            when!(let Some(j) = self.1.clone() => wal_task(move || j.lock().prune(through)).await?);
+            Ok(())
+        }
+        pub async fn exists(&self, path: &str) -> R<bool> {
+            if let Some(root) = self.2.clone() {
+                let rel = path.to_string();
+                return blocking("exists", move || resolve_local(&root, &rel).map(|p| p.exists())).await?;
             }
-            _ if append => {
-                return Err(DbError::Storage(
-                    "append WAL requires a private file:// volume".into(),
-                ));
+            self.0.exists(path).await.map_err(|e| op_err("exists", path, e))
+        }
+        pub async fn put_if_not_exists(&self, path: &str, data: B) -> Result<(), Cpe> {
+            bail_if!(self.4.load(ACQ), Cpe::Other(sto(format!("conditional put disabled '{path}'"))));
+            self.write_obj(path, data, true).await
+        }
+        pub async fn put(&self, path: &str, data: B) -> R<()> {
+            self.write_obj(path, data, false).await.map_err(|e| pick!(let Cpe::Other(db) = e => db ; sto("unexpected AlreadyExists on put")))
+        }
+        pub async fn list_prefix(&self, prefix: &str) -> R<Vec<String>> { Ok(self.list_prefix_with_meta(prefix).await?.into_iter().map(|(p, _)| p).collect()) }
+        pub async fn delete(&self, path: &str) -> R<()> {
+            self.3.deletes.fetch_add(1, RLX);
+            if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { return wal_task(move || j.lock().delete(q)).await; }
+            match self.0.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
+        }
+        pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> {
+        let werr = |e: std::io::Error| sto(format!("local append WAL: {e}"));
+        let append_wal = match cfg {
+            Ocfg::LocalFs { root } if append => Some(Arc::new(Mutex::new(LocalWal::open(Path::new(root)).map_err(werr)?))),
+            Ocfg::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(werr)? => {
+                return Err(sto("this volume requires local append WAL or offline wal-export"));
             }
+            _ if append => return Err(sto("append WAL requires a private file:// volume")),
             _ => None,
         };
-        let wrap = |res: opendal::Result<Operator>, k: &str| -> DbResult<Operator> {
-            Ok(res
-                .map_err(|e| DbError::Storage(format!("opendal {k} init: {e}")))?
+        let wrap = |r: opendal::Result<Operator>, k: &str| {
+            Ok(r.map_err(|e| sto(format!("opendal {k} init: {e}")))?
+                .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15)))
                 .layer(RetryLayer::new()))
         };
         fn ne(o: &Option<String>) -> Option<&str> {
             o.as_deref().filter(|s| !s.is_empty())
         }
-        macro_rules! set_opt {
-            ($b:ident, $pfx:expr, $(($m:ident, $v:expr)),* $(,)?) => {{
-                if !$pfx.is_empty() { $b = $b.root(&$pfx); }
-                $(if let Some(v) = ne(&$v) { $b = $b.$m(v); })*
+        macro_rules! build_op {
+            ($b:expr, $k:expr, $pfx:expr, $(($m:ident, $v:expr)),* $(,)?) => {{
+                let mut b = $b;
+                when!(!$pfx.is_empty() => b = b.root(&$pfx));
+                $(when!(let Some(v) = ne(&$v) => b = b.$m(v));)*
+                wrap(Operator::new(b), $k)?
             }};
         }
         let mut local_root = None;
-        let op = match config {
-            ObjectStoreConfig::Memory => wrap(Operator::new(Memory::default()), "memory")?,
-            ObjectStoreConfig::LocalFs { root } => {
-                std::fs::create_dir_all(root).map_err(|e| {
-                    DbError::Storage(format!("create local fs storage dir '{root}': {e}"))
-                })?;
+        let op = match cfg {
+            Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?,
+            Ocfg::LocalFs { root } => {
+                std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?;
                 local_root = Some(Arc::new(PathBuf::from(root)));
                 wrap(Operator::new(Fs::default().root(root)), "fs")?
             }
-            ObjectStoreConfig::S3(s) => {
+            Ocfg::S3(s) => {
                 let mut b = S3::default().bucket(&s.bucket).region(&s.region);
-                set_opt!(
-                    b,
-                    s.prefix,
-                    (endpoint, s.endpoint),
-                    (access_key_id, s.access_key_id),
-                    (secret_access_key, s.secret_access_key)
-                );
-                if s.enable_virtual_host_style {
-                    b = b.enable_virtual_host_style();
-                }
-                wrap(Operator::new(b), "s3")?
+                when!(s.enable_virtual_host_style => b = b.enable_virtual_host_style());
+                build_op!(b, "s3", s.prefix, (endpoint, s.endpoint),
+                    (access_key_id, s.access_key_id), (secret_access_key, s.secret_access_key))
             }
-            ObjectStoreConfig::Gcs(g) => {
-                let mut b = Gcs::default().bucket(&g.bucket);
-                set_opt!(
-                    b,
-                    g.prefix,
-                    (endpoint, g.endpoint),
-                    (credential, g.credential),
-                    (credential_path, g.credential_path),
-                    (service_account, g.service_account),
-                    (scope, g.scope)
-                );
-                wrap(Operator::new(b), "gcs")?
-            }
-            ObjectStoreConfig::Azblob(a) => {
+            Ocfg::Gcs(g) => build_op!(
+                Gcs::default().bucket(&g.bucket), "gcs", g.prefix, (endpoint, g.endpoint),
+                (credential, g.credential), (credential_path, g.credential_path),
+                (service_account, g.service_account), (scope, g.scope)
+            ),
+            Ocfg::Azblob(a) => {
                 let mut b = Azblob::default().container(&a.container);
-                if let Some(ep) = ne(&a.endpoint).map(String::from).or_else(|| {
-                    ne(&a.account_name).map(|n| format!("https://{n}.blob.core.windows.net"))
-                }) {
-                    b = b.endpoint(&ep);
-                }
-                set_opt!(
-                    b,
-                    a.prefix,
-                    (account_name, a.account_name),
-                    (account_key, a.account_key),
-                    (sas_token, a.sas_token)
-                );
-                wrap(Operator::new(b), "azblob")?
+                let ep = ne(&a.endpoint).map(String::from)
+                    .or_else(|| ne(&a.account_name).map(|n| format!("https://{n}.blob.core.windows.net")));
+                when!(let Some(ep) = ep => b = b.endpoint(&ep));
+                build_op!(b, "azblob", a.prefix, (account_name, a.account_name),
+                    (account_key, a.account_key), (sas_token, a.sas_token))
             }
-            ObjectStoreConfig::Oss(o) => {
-                let mut b = Oss::default().bucket(&o.bucket);
-                set_opt!(
-                    b,
-                    o.prefix,
-                    (endpoint, o.endpoint),
-                    (access_key_id, o.access_key_id),
-                    (access_key_secret, o.access_key_secret),
-                    (security_token, o.security_token)
-                );
-                wrap(Operator::new(b), "oss")?
-            }
-            ObjectStoreConfig::R2(r) => {
-                let ep = ne(&r.endpoint)
-                    .map(String::from)
-                    .or_else(|| {
-                        ne(&r.account_id)
-                            .map(|aid| format!("https://{aid}.r2.cloudflarestorage.com"))
-                    })
-                    .ok_or_else(|| {
-                        DbError::Storage(
-                            "opendal r2 init: endpoint or account_id is required".into(),
-                        )
-                    })?;
-                let mut b = S3::default().bucket(&r.bucket).region("auto").endpoint(&ep);
-                set_opt!(
-                    b,
-                    r.prefix,
-                    (access_key_id, r.access_key_id),
-                    (secret_access_key, r.secret_access_key)
-                );
-                wrap(Operator::new(b), "r2")?
+            Ocfg::Oss(o) => build_op!(
+                Oss::default().bucket(&o.bucket), "oss", o.prefix, (endpoint, o.endpoint),
+                (access_key_id, o.access_key_id), (access_key_secret, o.access_key_secret),
+                (security_token, o.security_token)
+            ),
+            Ocfg::R2(r) => {
+                let ep = ne(&r.endpoint).map(String::from)
+                    .or_else(|| ne(&r.account_id).map(|a| format!("https://{a}.r2.cloudflarestorage.com")))
+                    .ok_or_else(|| sto("opendal r2 init: endpoint or account_id required"))?;
+                build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
+                    r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
             }
         };
-        Ok(Self {
-            op,
-            append_wal,
-            local_root,
-            metrics: Arc::new(ObjectStoreMetrics::default()),
-            conditional_put_disabled: Arc::new(AtomicBool::new(false)),
-        })
+        Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false))))
     }
-    pub fn with_conditional_put_disabled(&self) -> Self {
-        Self {
-            conditional_put_disabled: Arc::new(AtomicBool::new(true)),
-            ..self.clone()
-        }
-    }
-    pub fn export_local_wal(root: &Path) -> DbResult<()> {
-        LocalWal::finish(root).map_err(wal_io)
-    }
-    pub(crate) async fn prune_local_wal(&self, through: u64) -> DbResult<()> {
-        if let Some(j) = self.append_wal.clone() {
-            wal_task(move || j.lock().prune(through)).await?;
-        }
+    pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: B) -> Result<(), Cpe> {
+        let j = some_or!(self.1.clone() => return self.put_if_not_exists(&wal.object_path, data).await);
+        bail_if!(self.4.load(ACQ), Cpe::Other(sto("conditional WAL disabled")));
+        let (seq, ep, len) = (wal.wal_seq, wal.writer_epoch, data.len() as u64);
+        self.3.conditional_puts.fetch_add(1, RLX);
+        let ok = wal_task(move || j.lock().append(seq, ep, data)).await.map_err(Cpe::Other)?;
+        bail_if!(!ok, Cpe::AlreadyExists);
+        self.3.bytes_written.fetch_add(len, RLX);
         Ok(())
     }
-    pub(crate) async fn put_wal(
-        &self,
-        wal: &crate::coord::WalEntryRef,
-        data: Bytes,
-    ) -> Result<(), ConditionalPutError> {
-        let Some(j) = self.append_wal.clone() else {
-            return self.put_if_not_exists(&wal.object_path, data).await;
-        };
-        if self.conditional_put_disabled.load(Ordering::Acquire) {
-            return Err(ConditionalPutError::Other(DbError::Storage(
-                "conditional WAL publication is disabled".into(),
-            )));
+    pub async fn ensure_sst_from_source(&self, path: &str, src_cfg: Option<&Ocfg>) -> R<bool> {
+        bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'")));
+        ret_if!(self.exists(path).await?, Ok(true));
+        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?;
+        if let (Ocfg::LocalFs { root: sr }, Some(dr)) = (src, self.2.clone()) {
+            let (sr, rel) = (PathBuf::from(sr), path.to_string());
+            let linked = blocking("hardlink", move || -> R<bool> {
+                let (sp, dp) = (resolve_local(&sr, &rel)?, resolve_local(&dr, &rel)?);
+                ret_if!(dp.exists(), Ok(true));
+                when!(let Some(p) = dp.parent() =>
+                    std::fs::create_dir_all(p).map_err(|e| sto(format!("split dir: {e}")))?);
+                Ok(std::fs::hard_link(&sp, &dp)
+                    .map_or_else(|e| e.kind() == std::io::ErrorKind::AlreadyExists, |()| true))
+            }).await??;
+            ret_if!(linked, Ok(true));
         }
-        let (seq, ep, len) = (wal.wal_seq, wal.writer_epoch, data.len());
-        self.metrics
-            .conditional_puts
-            .fetch_add(1, Ordering::Relaxed);
-        if !wal_task(move || j.lock().append(seq, ep, data))
-            .await
-            .map_err(ConditionalPutError::Other)?
-        {
-            return Err(ConditionalPutError::AlreadyExists);
-        }
-        self.metrics
-            .bytes_written
-            .fetch_add(len as u64, Ordering::Relaxed);
-        Ok(())
-    }
-    pub fn local_root(&self) -> Option<&Path> {
-        self.local_root.as_deref().map(PathBuf::as_path)
-    }
-    pub async fn exists(&self, path: &str) -> DbResult<bool> {
-        if let Some(root) = self.local_root.clone() {
-            let rel = path.to_string();
-            return tokio::task::spawn_blocking(move || {
-                resolve_local_path(&root, &rel).map(|p| p.exists())
-            })
-            .await
-            .map_err(|e| DbError::Internal(format!("exists task: {e}")))?;
-        }
-        self.op
-            .exists(path)
-            .await
-            .map_err(|e| DbError::Storage(format!("opendal exists '{path}': {e}")))
-    }
-    /// Ensure an immutable SST object at `path` is readable from this Cell's store during P3 Online Split.
-    /// Returns `Ok(true)` when satisfied with zero data bytes copied (shared store or O(1) POSIX hardlink),
-    /// or `Ok(false)` if remote cross-store copy was required.
-    pub async fn ensure_sst_from_source(
-        &self,
-        path: &str,
-        src_cfg: Option<&ObjectStoreConfig>,
-    ) -> DbResult<bool> {
-        if !crate::split::is_valid_sst_path(path) {
-            return Err(DbError::Forbidden(format!(
-                "invalid split SST path '{path}'"
-            )));
-        }
-        if self.exists(path).await? {
-            return Ok(true);
-        }
-        let Some(src_cfg) = src_cfg else {
-            return Err(DbError::Storage(format!(
-                "split SST '{path}' missing and no source store config provided"
-            )));
-        };
-        // Fast path: POSIX O(1) hardlink between LocalFs roots on the same host (0 bytes copied!).
-        if let (ObjectStoreConfig::LocalFs { root: src_root }, Some(dst_root)) =
-            (src_cfg, self.local_root.clone())
-        {
-            let src_root = PathBuf::from(src_root);
-            let rel = path.to_string();
-            let linked = tokio::task::spawn_blocking(move || -> DbResult<bool> {
-                let src_p = resolve_local_path(&src_root, &rel)?;
-                let dst_p = resolve_local_path(&dst_root, &rel)?;
-                if dst_p.exists() {
-                    return Ok(true);
-                }
-                if let Some(parent) = dst_p.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| DbError::Storage(format!("create split sst dir: {e}")))?;
-                }
-                match std::fs::hard_link(&src_p, &dst_p) {
-                    Ok(()) => Ok(true),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
-                    Err(_) => Ok(false),
-                }
-            })
-            .await
-            .map_err(|e| DbError::Internal(format!("hardlink task: {e}")))??;
-            if linked {
-                return Ok(true);
-            }
-        }
-        // Fallback: read from source object store and write into destination object store.
-        let src_store = ObjectStoreClient::new(src_cfg)?;
-        let data = src_store
-            .get(path)
-            .await?
-            .ok_or_else(|| DbError::Storage(format!("source split SST '{path}' not found")))?;
+        let data = Self::new(src)?.get(path).await?
+            .ok_or_else(|| sto(format!("source SST '{path}' missing")))?;
         self.put(path, data).await?;
         Ok(false)
     }
-    pub fn metrics(&self) -> ObjectStoreMetricsSnapshot {
-        self.metrics.snapshot()
-    }
-    pub async fn put_if_not_exists(
-        &self,
-        path: &str,
-        data: Bytes,
-    ) -> Result<(), ConditionalPutError> {
-        if self.conditional_put_disabled.load(Ordering::Acquire) {
-            return Err(ConditionalPutError::Other(DbError::Storage(format!(
-                "conditional put (If-None-Match: *) disabled/unsupported on object store for '{path}'"
-            ))));
-        }
+    async fn write_obj(&self, path: &str, data: B, nx: bool) -> Result<(), Cpe> {
         let len = data.len() as u64;
-        self.metrics
-            .conditional_puts
-            .fetch_add(1, Ordering::Relaxed);
-        if let Some(root) = self.local_root.clone() {
+        pick!(nx => &self.3.conditional_puts ; &self.3.puts).fetch_add(1, RLX);
+        let res = if let Some(root) = self.2.clone() {
             let rel = path.to_string();
-            let res =
-                tokio::task::spawn_blocking(move || write_local_atomic(&root, &rel, &data, true))
-                    .await
-                    .map_err(|e| {
-                        ConditionalPutError::Other(DbError::Internal(format!(
-                            "local atomic task join: {e}"
-                        )))
-                    })?;
-            if res.is_ok() {
-                self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed);
+            blocking("local atomic", move || write_local(&root, &rel, &data, nx)).await.map_err(Cpe::Other)?
+        } else if nx {
+            match self.0.write_with(path, data).if_not_exists(true).await {
+                Ok(_) => Ok(()),
+                Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(Cpe::AlreadyExists),
+                Err(e) => Err(Cpe::Other(op_err("conditional put", path, e))),
             }
-            return res;
-        }
-        match self.op.write_with(path, data).if_not_exists(true).await {
-            Ok(_) => {
-                self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists
-                ) =>
-            {
-                Err(ConditionalPutError::AlreadyExists)
-            }
-            Err(e) => Err(ConditionalPutError::Other(DbError::Storage(format!(
-                "opendal conditional put '{path}': {e}"
-            )))),
-        }
-    }
-    pub async fn put(&self, path: &str, data: Bytes) -> DbResult<()> {
-        let len = data.len() as u64;
-        self.metrics.puts.fetch_add(1, Ordering::Relaxed);
-        if let Some(root) = self.local_root.clone() {
-            let rel = path.to_string();
-            tokio::task::spawn_blocking(move || write_local_atomic(&root, &rel, &data, false))
-                .await
-                .map_err(|e| DbError::Internal(format!("local atomic task join: {e}")))?
-                .map_err(|e| match e {
-                    ConditionalPutError::Other(db) => db,
-                    ConditionalPutError::AlreadyExists => {
-                        DbError::Storage("unexpected AlreadyExists on put".into())
-                    }
-                })?;
         } else {
-            self.op
-                .write(path, data)
-                .await
-                .map_err(|e| DbError::Storage(format!("opendal put '{path}': {e}")))?;
-        }
-        self.metrics.bytes_written.fetch_add(len, Ordering::Relaxed);
-        Ok(())
+            self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e)))
+        };
+        when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX));
+        res
     }
-    pub async fn get(&self, path: &str) -> DbResult<Option<Bytes>> {
-        self.metrics.gets.fetch_add(1, Ordering::Relaxed);
-        if let Some(j) = self.append_wal.clone()
-            && let Some(seq) = local_wal_seq(path)
-        {
-            let data = wal_task(move || j.lock().get(seq)).await?;
-            if let Some(b) = &data {
-                self.metrics
-                    .bytes_read
-                    .fetch_add(b.len() as u64, Ordering::Relaxed);
+    pub async fn get(&self, path: &str) -> R<Option<B>> {
+        self.3.gets.fetch_add(1, RLX);
+        let data = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) {
+            wal_task(move || j.lock().get(q)).await?
+        } else {
+            match self.0.read(path).await {
+                Ok(buf) => Some(buf.to_bytes()),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(op_err("get", path, e)),
             }
-            return Ok(data);
-        }
-        match self.op.read(path).await {
-            Ok(buf) => {
-                let b = buf.to_bytes();
-                self.metrics
-                    .bytes_read
-                    .fetch_add(b.len() as u64, Ordering::Relaxed);
-                Ok(Some(b))
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(DbError::Storage(format!("opendal get '{path}': {e}"))),
-        }
+        };
+        when!(let Some(b) = &data => self.3.bytes_read.fetch_add(b.len() as u64, RLX));
+        Ok(data)
     }
-    pub async fn get_range(&self, path: &str, start: u64, end: u64) -> DbResult<Bytes> {
-        self.metrics.range_gets.fetch_add(1, Ordering::Relaxed);
-        if self.append_wal.is_some() && local_wal_seq(path).is_some() {
-            let data = self
-                .get(path)
-                .await?
-                .ok_or_else(|| DbError::Storage(format!("missing WAL object {path}")))?;
-            if start > end || end > data.len() as u64 {
-                return Err(DbError::Storage("invalid WAL byte range".into()));
-            }
+    pub async fn get_range(&self, path: &str, start: u64, end: u64) -> R<B> {
+        self.3.range_gets.fetch_add(1, RLX);
+        if self.1.is_some() && local_wal_seq(path).is_some() {
+            let data = self.get(path).await?.ok_or_else(|| sto(format!("missing WAL {path}")))?;
+            bail_if!(start > end || end > data.len() as u64, sto("invalid WAL byte range"));
             return Ok(data.slice(start as usize..end as usize));
         }
-        let b = self
-            .op
-            .read_with(path)
-            .range(start..end)
-            .await
-            .map_err(|e| {
-                DbError::Storage(format!("opendal range get '{path}' ({start}..{end}): {e}"))
-            })?
-            .to_bytes();
-        self.metrics
-            .bytes_read
-            .fetch_add(b.len() as u64, Ordering::Relaxed);
+        let b = self.0.read_with(path).range(start..end).await
+            .map_err(|e| op_err("range get", path, e))?.to_bytes();
+        self.3.bytes_read.fetch_add(b.len() as u64, RLX);
         Ok(b)
     }
     pub(crate) async fn delete_pruned_wals(&self, paths: &[&str], paced: bool) -> usize {
-        if let Some(j) = self.append_wal.clone() {
+        if let Some(j) = self.1.clone() {
             let seqs: Vec<u64> = paths.iter().filter_map(|p| local_wal_seq(p)).collect();
-            let deleted = wal_task(move || j.lock().delete_pruned(&seqs))
-                .await
-                .unwrap_or(0);
-            self.metrics
-                .deletes
-                .fetch_add(deleted as u64, Ordering::Relaxed);
-            return deleted;
+            let del = wal_task(move || j.lock().delete_pruned(&seqs)).await.unwrap_or(0);
+            self.3.deletes.fetch_add(del as u64, RLX);
+            return del;
         }
-        let (can_batch, mut deleted, mut next) = (
-            self.op
-                .info()
-                .capability()
-                .delete_max_size
-                .is_some_and(|n| n > 1),
-            0,
-            tokio::time::Instant::now(),
-        );
-        for chunk in paths.chunks(if paced { 8 } else { 64 }) {
-            if paced && next > tokio::time::Instant::now() {
-                tokio::time::sleep_until(next).await;
-            }
-            next = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            if can_batch
-                && chunk.len() > 1
-                && self
-                    .op
-                    .delete_iter(chunk.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>())
-                    .await
-                    .is_ok()
-            {
-                self.metrics
-                    .deletes
-                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                deleted += chunk.len();
+        let batch = self.0.info().capability().delete_max_size.is_some_and(|n| n > 1);
+        let (mut del, mut next) = (0, tokio::time::Instant::now());
+        for c in paths.chunks(pick!(paced => 8 ; 64)) {
+            when!(paced && next > tokio::time::Instant::now() => tokio::time::sleep_until(next).await);
+            next = tokio::time::Instant::now() + ms(500);
+            let ks: Vec<_> = c.iter().map(|&p| p.to_owned()).collect();
+            if batch && c.len() > 1 && self.0.delete_iter(ks).await.is_ok() {
+                self.3.deletes.fetch_add(c.len() as u64, RLX);
+                del += c.len();
             } else {
-                for p in chunk {
-                    if self.delete(p).await.is_ok() {
-                        deleted += 1;
-                    }
-                }
+                for p in c { del += usize::from(self.delete(p).await.is_ok()); }
             }
         }
-        deleted
+        del
     }
-    pub async fn list_prefix(&self, prefix: &str) -> DbResult<Vec<String>> {
-        Ok(self
-            .list_prefix_with_meta(prefix)
-            .await?
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect())
-    }
-    pub async fn list_prefix_with_meta(
-        &self,
-        prefix: &str,
-    ) -> DbResult<Vec<(String, Option<u64>)>> {
-        let dir = if prefix.is_empty() || prefix.ends_with('/') {
-            prefix.to_string()
-        } else {
-            format!("{prefix}/")
-        };
-        if dir == "wal/"
-            && let Some(j) = self.append_wal.clone()
-        {
-            return wal_task(move || j.lock().list()).await;
-        }
-        let entries = match self.op.list(&dir).await {
+    pub async fn list_prefix_with_meta(&self, pfx: &str) -> R<Vec<(String, Option<u64>)>> {
+        let dir = pick!(pfx.is_empty() || pfx.ends_with('/') => pfx.to_string() ; format!("{pfx}/"));
+        when!(let Some(j) = self.1.clone(), dir == "wal/" => return wal_task(move || j.lock().list()).await);
+        let entries = match self.0.list(&dir).await {
             Ok(l) => l,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(DbError::Storage(format!("opendal list '{dir}': {e}"))),
+            Err(e) => return Err(op_err("list", &dir, e)),
         };
-        let mut out: Vec<_> = entries
-            .into_iter()
+        let mut out: Vec<_> = entries.into_iter()
             .filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_"))
-            .map(|e| {
-                (
-                    e.path().to_string(),
-                    e.metadata()
-                        .last_modified()
-                        .map(|ts| ts.into_inner().as_second().max(0) as u64),
-                )
-            })
+            .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|t| t.into_inner().as_second().max(0) as u64)))
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
-    pub async fn delete(&self, path: &str) -> DbResult<()> {
-        self.metrics.deletes.fetch_add(1, Ordering::Relaxed);
-        if let Some(j) = self.append_wal.clone()
-            && let Some(seq) = local_wal_seq(path)
-        {
-            return wal_task(move || j.lock().delete(seq)).await;
-        }
-        match self.op.delete(path).await {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(DbError::Storage(format!("opendal delete '{path}': {e}"))),
-        }
     }
 }

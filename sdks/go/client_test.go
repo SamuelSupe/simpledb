@@ -123,6 +123,34 @@ func runFullSuite(t *testing.T, c *Client) {
 	}
 }
 
+func TestMixedWatermarks(t *testing.T) {
+	url := os.Getenv("SIMPLEDB_DISTRIBUTED_URL")
+	if url == "" {
+		t.Skip("distributed Router not set")
+	}
+	c, err := NewClient(Config{URL: url, Tenant: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := func(sql string) *QueryResult {
+		r, err := c.Query(context.Background(), sql, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		return r
+	}
+	query("DROP TABLE IF EXISTS go_watermarks")
+	query("CREATE TABLE go_watermarks (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
+	w := query("INSERT INTO go_watermarks VALUES (17)")
+	query("SELECT 7")
+	r := query("SELECT id FROM go_watermarks")
+	query("SELECT 8")
+	if len(r.Rows) != 1 || c.LastGlobalTS() < w.LSN || c.LastLSN() >= w.LSN {
+		t.Fatalf("mixed watermarks: local %d, global %d, write %d", c.LastLSN(), c.LastGlobalTS(), w.LSN)
+	}
+	query("DROP TABLE go_watermarks")
+}
+
 func TestLiveHTTP(t *testing.T) {
 	url := os.Getenv("SIMPLEDB_URL")
 	if url == "" {
@@ -420,6 +448,84 @@ func TestV20QueryStreamOver16MiBLine(t *testing.T) {
 	}
 	if s1, ok := rows[1][1].(string); !ok || s1 != "tail-no-newline" {
 		t.Fatalf("expected trailing row without newline, got %#v", rows[1])
+	}
+}
+
+func TestSentinelJSONParamWrapping(t *testing.T) {
+	ts := time.Date(2026, 5, 1, 10, 20, 30, 0, time.UTC)
+	cases := []struct {
+		name string
+		in   any
+		want string
+	}{
+		{
+			name: "smdb_hex_map_any",
+			in:   map[string]any{"$smdb_hex": "deadbeef"},
+			want: `{"$smdb_json":{"$smdb_hex":"deadbeef"}}`,
+		},
+		{
+			name: "smdb_decimal_map_any",
+			in:   map[string]any{"$smdb_decimal": "123"},
+			want: `{"$smdb_json":{"$smdb_decimal":"123"}}`,
+		},
+		{
+			name: "smdb_json_nested_map_any",
+			in:   map[string]any{"$smdb_json": map[string]any{"k": "v"}},
+			want: `{"$smdb_json":{"$smdb_json":{"k":"v"}}}`,
+		},
+		{
+			name: "smdb_hex_map_string",
+			in:   map[string]string{"$smdb_hex": "deadbeef"},
+			want: `{"$smdb_json":{"$smdb_hex":"deadbeef"}}`,
+		},
+		{
+			name: "smdb_date_raw_message",
+			in:   json.RawMessage(`{"$smdb_date":"2026-05-01"}`),
+			want: `{"$smdb_json":{"$smdb_date":"2026-05-01"}}`,
+		},
+		{
+			name: "normal_single_key_map_unchanged",
+			in:   map[string]any{"a": 1},
+			want: `{"a":1}`,
+		},
+		{
+			name: "explicit_bytes_not_double_wrapped",
+			in:   []byte{0xde, 0xad, 0xbe, 0xef},
+			want: `{"$smdb_hex":"deadbeef"}`,
+		},
+		{
+			name: "explicit_time_not_double_wrapped",
+			in:   ts,
+			want: `{"$smdb_timestamp":"2026-05-01 10:20:30"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		raw, err := json.Marshal(normalizeParam(tc.in))
+		if err != nil {
+			t.Fatalf("%s: json.Marshal failed: %v", tc.name, err)
+		}
+		if got := string(raw); got != tc.want {
+			t.Fatalf("%s: got %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify end-to-end payload normalization used by Query/QueryBatch/TxBatch/QueryStream.
+	payload := map[string]any{
+		"sql": "INSERT INTO docs VALUES (?, ?, ?)",
+		"params": []any{
+			map[string]any{"$smdb_hex": "deadbeef"},
+			map[string]any{"$smdb_decimal": "123"},
+			map[string]any{"$smdb_json": map[string]any{"k": "v"}},
+		},
+	}
+	wire, err := json.Marshal(normalizePayload(payload))
+	if err != nil {
+		t.Fatalf("json.Marshal(normalizePayload): %v", err)
+	}
+	wantParams := `[{"$smdb_json":{"$smdb_hex":"deadbeef"}},{"$smdb_json":{"$smdb_decimal":"123"}},{"$smdb_json":{"$smdb_json":{"k":"v"}}}]`
+	if !containsStr(string(wire), wantParams) {
+		t.Fatalf("expected wire payload to contain %s, got %s", wantParams, string(wire))
 	}
 }
 

@@ -50,7 +50,6 @@ public final class SimpleDbTransaction implements AutoCloseable {
                 Map<String, Object> res = client.postJsonWithTxIdem("/v1/tx/commit", Map.of("tx_id", txId), txId, idemKey, false);
                 closed = true;
                 long commitLsn = QueryResult.asLong(res.get("commit_lsn"), 0L);
-                client.observeLsn(commitLsn);
                 return commitLsn;
             } catch (SimpleDbError err) {
                 int st = err.httpStatus();

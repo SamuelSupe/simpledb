@@ -14,6 +14,21 @@ from simpledb_sdk import RetryPolicy, SimpleDbClient, SimpleDbError, Statement
 
 
 class TestSimpleDbPythonSdk(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("SIMPLEDB_DISTRIBUTED_URL"), "distributed Router not set")
+    def test_mixed_watermarks(self) -> None:
+        db = SimpleDbClient(os.environ["SIMPLEDB_DISTRIBUTED_URL"])
+        db.query("DROP TABLE IF EXISTS py_watermarks")
+        db.query("CREATE TABLE py_watermarks (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
+        db.query("INSERT INTO py_watermarks VALUES (17)")
+        ts = db.last_global_ts
+        self.assertGreater(ts, 0)
+        self.assertEqual(db.query("SELECT 7").rows, [[7]])
+        self.assertEqual(db.query("SELECT id FROM py_watermarks").rows, [[17]])
+        self.assertGreaterEqual(db.last_global_ts, ts)
+        self.assertEqual(db.query("SELECT 8").rows, [[8]])
+        self.assertLess(db.last_lsn, ts)
+        db.query("DROP TABLE py_watermarks")
+
     @unittest.skipUnless(os.environ.get("SIMPLEDB_URL"), "SIMPLEDB_URL not set")
     def test_full_oltp_causal_ryw_batch_stream_and_tx_context_manager(self) -> None:
         db = SimpleDbClient(
