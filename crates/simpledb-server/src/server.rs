@@ -1,8 +1,11 @@
 use crate::auth_quota::{ConcurrencyGuard, QuotaEnforcer};
-use crate::dump::spawn_dump_session_reaper;
-use crate::dump::{CreateDumpSessionRequest, DumpScanRequest, DumpSessionManager};
-use crate::ha::spawn_standby_failover_loop;
-use crate::ha::{ORPHAN_PINS, abort_primary, claim_startup_primary, spawn_primary_lease_loop};
+use crate::dump::{
+    CreateDumpSessionRequest, DumpScanRequest, DumpSessionManager, spawn_dump_session_reaper,
+};
+use crate::ha::{
+    ORPHAN_PINS, abort_primary, claim_startup_primary, spawn_primary_lease_loop,
+    spawn_standby_failover_loop,
+};
 use crate::metrics::ServerMetrics;
 use crate::migration::*;
 use crate::oidc::{OidcPublicConfig, OidcVerifier};
@@ -10,11 +13,14 @@ use crate::openapi::{handle_docs_html, handle_openapi_json};
 use crate::otel::{OtelTracer, TraceContext};
 use crate::protocol::*;
 use crate::sse::{replication_sse_stream, spawn_ha_hybrid_follower, spawn_hybrid_follower};
-use crate::tls::wait_shutdown;
-use crate::tls::{build_http_client, build_tls_acceptor, serve_axum_with_optional_tls};
+use crate::tls::{
+    build_http_client, build_tls_acceptor, serve_axum_with_optional_tls, wait_shutdown,
+};
 use crate::ui::{handle_ui_index, handle_ui_wildcard};
-use crate::{MapLockGuard, audit_sink::spawn_audit_sink, busy_err, diagnostics::DiagnosticsStore};
-use crate::{int_err, lock_map_key, match_secret, sem_err, unauth_err};
+use crate::{
+    MapLockGuard, audit_sink::spawn_audit_sink, busy_err, diagnostics::DiagnosticsStore, int_err,
+    lock_map_key, match_secret, sem_err, unauth_err,
+};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, request::Parts};
 use axum::routing::{delete, get, patch, post};
@@ -31,13 +37,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 pub use simpledb_common::const_time_eq;
-use simpledb_common::{ApiKeyRole, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability};
-use simpledb_common::{IsolationLevel, Lsn, NodeRole, RbacRole, TenantContext, TenantId};
-use simpledb_common::{TenantStatus, TxId, TxToken, config::*};
-use simpledb_sql::classify_sql;
+use simpledb_common::{
+    ApiKeyRole, DEFAULT_TENANT_SLUG, DbError, DbResult, Durability, IsolationLevel, Lsn, NodeRole,
+    RbacRole, TenantContext, TenantId, TenantStatus, TxId, TxToken, config::*,
+};
 use simpledb_sql::engine::IdemEnvelope;
 use simpledb_sql::parser::{MAX_BATCH_STATEMENTS, split_sql_statements};
-use simpledb_sql::{ExecutionOutput, QueryQos, QueryRequestOpts, SqlEngine, StatementKind};
+use simpledb_sql::{
+    ExecutionOutput, QueryQos, QueryRequestOpts, SqlEngine, StatementKind, classify_sql,
+};
 use simpledb_storage::{ClaimedLease, LeaseBackend, PrimaryStorage, ReplicaStorage, StorageEngine};
 use simpledb_txn::TxnManager;
 use std::net::SocketAddr;
@@ -160,6 +168,7 @@ impl RunningNode {
             self.state.ha_demoted.store(true, Ordering::Release);
             let rt = self.state.current_runtime();
             self.state.dump_sessions.close_all_sessions(&rt).await;
+            if rt.role == NodeRole::Primary && rt.primary_storage.as_ref().is_none_or(|p| !p.is_fenced()) { rt.control.clear_idle_barrier(&rt).await; }
             rt.control.shutdown();
             if let Some(p) = &rt.primary_storage { let _ = p.graceful_shutdown().await; }
             let _ = self.lease_shutdown_tx.send(true);
@@ -653,7 +662,7 @@ fns! {
     fn mk_begin_tx_resp(tx_id: String, read_lsn: Lsn, expires_in_secs: u64, node_role: NodeRole) -> Response { Json(BeginTxResponse { tx_id, read_lsn, expires_in_secs, node_role }).into_response() }
     fn mk_commit_tx_resp(commit_lsn: Lsn, duration_ms: f64) -> CommitTxResponse { CommitTxResponse { commit_lsn, duration_ms } }
     fn mk_batch_tx_resp(results: Vec<QueryResponse>, commit_lsn: Lsn, duration_ms: f64) -> BatchTxResponse { BatchTxResponse { results, commit_lsn, duration_ms } }
-    fn mk_schema_resp(ten: &TenantContext, db: String, dbs: Vec<simpledb_catalog::DatabaseSchema>, tbls: Vec<simpledb_catalog::TableSchema>, views: Vec<simpledb_catalog::ViewSchema>, trigs: Vec<simpledb_catalog::TriggerSchema>, lsn: Lsn, as_of_lsn: Option<Lsn>, node_role: NodeRole) -> SchemaResponse {
+    #[allow(clippy::too_many_arguments)] fn mk_schema_resp(ten: &TenantContext, db: String, dbs: Vec<simpledb_catalog::DatabaseSchema>, tbls: Vec<simpledb_catalog::TableSchema>, views: Vec<simpledb_catalog::ViewSchema>, trigs: Vec<simpledb_catalog::TriggerSchema>, lsn: Lsn, as_of_lsn: Option<Lsn>, node_role: NodeRole) -> SchemaResponse {
         SchemaResponse {
             tenant: ten.tenant_slug.clone(),
             databases: dbs.into_iter().filter(|d| ten.can_see_database(&d.name)).map(|d| d.name).collect(),

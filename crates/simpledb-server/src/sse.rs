@@ -191,7 +191,7 @@ afns! {
         let joined = blk.lines().filter_map(|l| l.strip_prefix("data:").map(str::trim)).collect::<Vec<_>>().join("\n");
         let Ok(p) = serde_json::from_str::<SseReplPayload>(&joined) else { return };
         if let Some(b64) = p.wal_b64 && let Ok(raw) = B64.decode(b64) {
-            ret_if!(replica.apply_pushed_wal(Bytes::from(raw)).await.is_ok(), ());
+            if replica.apply_pushed_wal(Bytes::from(raw)).await.is_ok() { return; }
         } else if p.wal_seq > 0 {
             let req = cli.get(format!("{purl}/internal/wal/{}", p.wal_seq)).timeout(Duration::from_secs(5));
             if let Ok(r) = with_bearer(req, tok).send().await && r.status().is_success() && let Ok(b) = r.bytes().await && replica.apply_pushed_wal(b).await.is_ok() {

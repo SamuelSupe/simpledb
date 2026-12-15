@@ -210,7 +210,8 @@ impl Job {
                 }
                 Ok(cnt)
             });
-            (scanned += n, self.upd_job(|j| j.rows_scanned = scanned));
+            scanned += n;
+            self.upd_job(|j| j.rows_scanned = scanned);
             if raw.len() < 256 {
                 break;
             }
@@ -265,7 +266,10 @@ impl Job {
     }
     async fn run(self, lsn_a: Lsn, idem: Option<(String, Bytes)>) -> DbResult<()> {
         let err = match self.build(lsn_a, idem).await {
-            Ok(n) => return Ok(self.upd_job(|j| (j.state = "ready".into(), j.rows_scanned = n).0)),
+            Ok(n) => {
+                self.upd_job(|j| (j.state, j.rows_scanned) = ("ready".into(), n));
+                return Ok(());
+            }
             Err(e) => e,
         };
         if let Ok((to, d)) = self.detach().await {
@@ -327,7 +331,8 @@ pub async fn start_online_create_index(
             return j.ok_or(E::IndexExists(name));
         }
         let idx = build_index_def(&sc, &ci, inverted_index_hint, WriteOnly)?;
-        (sc.next_index_id += 1, sc.indexes.push(idx.clone()));
+        sc.next_index_id += 1;
+        sc.indexes.push(idx.clone());
         env.save(tid, &sc, &mut tx).await?;
         let ini = mk_job(&jid, tid, &db, &sc.name, &name, "backfilling");
         let (rts, ia) = (tx.read_ts, async_mode.then(|| idem.take()).flatten());

@@ -82,7 +82,7 @@ def_fns! {
         let n = frame.len() - 12;
         bail_if!(n == 0 || n > MAX_FRAME, inv("WAL voter record too large"));
         let len = (n as u32).to_le_bytes();
-        (frame[..4].copy_from_slice(&len), frame[4..8].copy_from_slice(&crc32fast::hash(&len).to_le_bytes()));
+        frame[..4].copy_from_slice(&len); frame[4..8].copy_from_slice(&crc32fast::hash(&len).to_le_bytes());
         let crc = crc32fast::hash(&frame[12..]).to_le_bytes();
         frame[8..12].copy_from_slice(&crc);
         buf.extend_from_slice(END_MARKER);
@@ -167,7 +167,7 @@ impl Journal {
     fn checkpoint(dir: &Path, state: &State) -> io::Result<File> {
         let p = dir.join("journal.next");
         let mut f = OpenOptions::new().create(true).write(true).read(true).truncate(true).open(&p)?;
-        (f.write_all(MAGIC)?, f.write_all(&record(state)?)?, f.sync_all()?);
+        f.write_all(MAGIC)?; f.write_all(&record(state)?)?; f.sync_all()?;
         preallocate_keep_size(&f, ROTATE_BYTES + ROTATE_JITTER_BYTES);
         std::fs::rename(p, dir.join("journal"))?;
         File::open(dir)?.sync_all()?;
@@ -199,7 +199,7 @@ impl Journal {
             self.data = Self::checkpoint(&self.dir, &self.state)?;
             self.length = self.data.metadata()?.len();
         } else {
-            (self.data.write_all(&data)?, self.data.sync_data()?);
+            self.data.write_all(&data)?; self.data.sync_data()?;
             self.length += data.len() as u64;
         }
         #[cfg(test)]

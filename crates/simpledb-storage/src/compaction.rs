@@ -116,7 +116,7 @@ def_fns! {
     async fn install_l0(st: &Osc, co: &Mc, mem: &MemTable, (built, lt): (BuiltSst, Vec<(Tid, Tbl)>), ca: Option<&Tc>) -> OptM {
         let (seq, ts, ms, ep) = (mem.max_wal_seq(), mem.max_ts(), mem.max_commit_ms(), co.backend().uses_epoch_paths());
         let sst = write_built_sst(st, 0, "l0", built, ca).await?;
-        Ok(Some(co.update(|m| { (m.l0_ssts.push(sst), m.mvcc_lock_tables.extend(lt)); m.record_flushed_wal(seq, ts, ms, ep); }).await?))
+        Ok(Some(co.update(|m| { m.l0_ssts.push(sst); m.mvcc_lock_tables.extend(lt); m.record_flushed_wal(seq, ts, ms, ep); }).await?))
     }
     pub async fn flush_memtable_to_l0(st: &Osc, co: &Mc, mem: &MemTable, cfg: &Sc) -> OptM {
         ret_if!(mem.is_empty(), Ok(None));
@@ -143,7 +143,7 @@ def_fns! {
     }
     fn same_ids(cur: &[Sm], orig: &[String]) -> bool { cur.len() == orig.len() && cur.iter().zip(orig).all(|(s, id)| s.id == *id) }
     fn sst_ids(ssts: &[Sm]) -> Vec<String> { ssts.iter().map(|s| s.id.clone()).collect() }
-    fn splice(mut a: Vec<Sm>, b: Vec<Sm>, c: Vec<Sm>) -> Vec<Sm> { (a.extend(b), a.extend(c)); a }
+    fn splice(mut a: Vec<Sm>, b: Vec<Sm>, c: Vec<Sm>) -> Vec<Sm> { a.extend(b); a.extend(c); a }
     fn partition_disjoint(lvl: &[Sm], mn: &B, mx: &B) -> (Vec<Sm>, Vec<Sm>, Vec<Sm>) {
         ret_if!(lvl.is_empty() || !is_level_disjoint(lvl), (vec![], lvl.to_vec(), vec![]));
         let (nmin, nmax) = (mvcc_bound(mn, 0), mvcc_bound(mx, 0xFF));
@@ -164,7 +164,7 @@ def_fns! {
 }
 impl CompactionCtx<'_> {
     def_fns! {
-        async fn stream_merge(&self, lvl: u8, dir: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>) -> R<Vec<Sm>> {
+        #[allow(clippy::too_many_arguments)] async fn stream_merge(&self, lvl: u8, dir: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>) -> R<Vec<Sm>> {
             let (now_ms, sp, sz) = (now_unix_ms(), self.global_gc_safepoint, (self.cfg.sst_block_size_bytes, self.cfg.bloom_bits_per_key));
             let (mut mg, mut roller) = (HeapMerger::new(srcs).await?, SstRoller::new(self.store, Some(self.cache), lvl, dir, sz));
             let (mut lik, mut luk, mut seen_b, mut lpfx, mut seen_m, mut obs, mut pdel) = (None::<B>, None::<B>, false, Vec::new(), false, HashSet::<B>::new(), None::<(B, Ev)>);

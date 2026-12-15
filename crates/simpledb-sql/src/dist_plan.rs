@@ -456,7 +456,7 @@ fn eval_fast(
     let meta = g!(s c_chk(c, t.db.as_deref().unwrap_or(c.1), &t.table)? => Ok(Some(None)));
     let (spec, ci) = (g!(s meta.schema.partition.as_ref() => Ok(None)),
         g!(s meta.schema.column_index(&t.col) => Ok(None)));
-    g!(r !matches!(spec.partition_columns().as_slice(), [p] if ieq(*p, &t.col)) => Ok(None));
+    g!(r !matches!(spec.partition_columns().as_slice(), [p] if ieq(p, &t.col)) => Ok(None));
     let val = g!(s params.get(t.param_idx).filter(|v| !v.is_null()) => Ok(None));
     let cv = g!(s part_cmp_key(&meta.schema.columns[ci], val) => Ok(None));
     let pl = g!(s spec.route_values(std::slice::from_ref(&cv)).ok()
@@ -707,7 +707,7 @@ fn plan_query(
                 && r_meta.as_ref().is_some_and(|rm| is_colocated_join(&left_meta, rm, &lc, &rc));
             let targets = g!(b colocated => all_pl(need_spec(&left_meta.schema)?); Vec::new());
             return Ok(Some(g!(m P::DistributedJoin =>
-                right_unpart: r_meta.is_none().then(|| (rdb, rtbl)), left_meta, right_meta: r_meta,
+                right_unpart: r_meta.is_none().then_some((rdb, rtbl)), left_meta, right_meta: r_meta,
                 targets, left_alias: la, right_alias: ra, left_join_col: lc, right_join_col: rc,
                 join_type, sql: projected.unwrap_or_else(|| fmt_sql(bound)), params: Vec::new(),
                 sl, colocated)));
@@ -939,8 +939,8 @@ pub fn plan_distributed_sql(
 };
 pub fn is_colocated_join(l: &GlobalTableMeta, r: &GlobalTableMeta, lc: &str, rc: &str) -> bool => {
     let (lp, rp) = (g!(s &l.schema.partition => false), g!(s &r.schema.partition => false));
-    matches!(lp.partition_columns().as_slice(), [p] if ieq(*p, lc))
-        && matches!(rp.partition_columns().as_slice(), [p] if ieq(*p, rc))
+    matches!(lp.partition_columns().as_slice(), [p] if ieq(p, lc))
+        && matches!(rp.partition_columns().as_slice(), [p] if ieq(p, rc))
         && lp.is_colocated_with(rp)
         && l.schema.column_index(lc).zip(r.schema.column_index(rc)).is_some_and(|(i, j)| {
             let (a, b) = (&l.schema.columns[i], &r.schema.columns[j]);

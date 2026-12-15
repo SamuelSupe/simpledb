@@ -8,6 +8,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## Unreleased
 
+## [2.0.0] - 2026-12-15
+
+### Distributed Partitioning, Cross-Shard 2PC & Global SQL
+
+- **Horizontal Table Partitioning & Online Resharding (`simpledb-catalog`, `simpledb-sql`, `simpledb-router`, `simpledb-storage`, `simpledb-server`)**:
+  - Added native partitioned tables with `PARTITION BY HASH(col) PARTITIONS N`, `PARTITION BY KEY(col) PARTITIONS N`, and `PARTITION BY RANGE(col) (...)`, plus `PARTITION GROUP` colocation for single-cell colocated joins.
+  - Added `ALTER TABLE ... SPLIT PARTITION ... AT (...) INTO (...)` with generation-based online data migration, zero-copy clipped SST split snapshots (`sst_clips`), `SHOW PARTITIONS`, and `EXPLAIN DISTRIBUTED`.
+  - Added automatic and on-demand partition rebalancing (`POST /v1/router/distributed/rebalance` and `--rebalance-interval-secs`), plus global distributed PITR backup & point-in-time restore (`POST /v1/router/distributed/backup`, `POST /v1/router/distributed/restore`, and `--pitr-retention-secs`).
+- **Native Cross-Shard Percolator 2PC, Async Commit, 1PC Fast Path & Global TSO (`simpledb-tso`, `simpledb-storage`, `simpledb-router`, `simpledb-server`)**:
+  - Introduced the `simpledb-tso` crate providing monotonically increasing Hybrid Logical Clock Global Timestamps (`GlobalTs`, 46-bit ms + 18-bit logical counter) with embedded, bootstrap-cell, standalone (`simpledb tso`), and etcd-backed high-availability modes.
+  - Implemented Percolator MVCC storage (`CellLockTable`, `DATA_TAG_MVCC_LOCK/WRITE/DATA`) with 1PC single-cell fast commits, 1-RTT Async Commit (`--async-commit`), classic 2-RTT 2PC, interactive global transactions (`gtx:`), cross-router `Idempotency-Key` replay, background expired-lock recovery, and distributed `SafeTs` / global GC safepoint coordination.
+  - Supported `REPEATABLE READ`, `STRICT SNAPSHOT`, and multi-statement `READ COMMITTED` distributed interactive transactions with per-key earliest `conflict_ts` tracking (`RawMutationsAt` / `LocalBatchAt`) to prevent spurious write conflicts while preserving lost-update detection.
+- **Transparent Global SQL Execution & Global Secondary Indexes (`simpledb-sql`, `simpledb-router`)**:
+  - Added `CREATE GLOBAL [UNIQUE] INDEX` backed by shadow partitioned tables with transactional backfill, atomic 2PC maintenance on base-table DML, index-owner point lookups, and strict `SHOW` / `INFORMATION_SCHEMA` hiding of internal `__gidx_*` tables.
+  - Added partition pruning, two-stage distributed aggregation (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING` with exact `Decimal` / `BigDecimal` promotion), distributed `DISTINCT`, `ORDER BY`, `LIMIT`, `OFFSET`, colocated joins, and broadcast/shuffle hash joins (including partitioned-to-unpartitioned joins).
+  - Enabled causal distributed replica reads (`X-DB-Read-Preference: replica|replica_prefer`, `X-DB-Min-LSN`, `X-DB-As-Of-LSN`, `X-DB-Global-Ts`) with SafeTs advancement and automatic fallback.
+
+### Codebase Streamlining & 100× Hot-Path Acceleration
+
+- **50% Core Codebase Reduction**: Consolidated and simplified the Rust engine across all 11 crates from `92,940` LOC down to `46,456` LOC (49.98% of baseline) with zero feature loss and full backward compatibility for non-partitioned deployments.
+- **Hot-Path Performance (`bench_v20_100x` & `bench_v20_p2_100x`, Release)**:
+  - `mvcc_get` (2,000 versions): `80.99 µs → 0.531 µs` (**152.5×** speedup) via latest-version early stop and direct prefix probes.
+  - `GlobalCatalogCache::refresh()`: `185.35 µs → 0.027 µs` (**6,838×** speedup) via version-gated fast path.
+  - `CellLockTable` range snapshot (5K locks): `14.39 µs → 0.015 µs` (**986.9×** speedup) via per-table lock shards and lock-free empty-table checks.
+  - Compiled Router+Cell SQL parse/plan (`0.263 µs`, **40.4×**), `QosMemTracker` (`2.21 ns/op`), `TxnManager` 8-thread ephemeral RW begin (`82.0 ns/tx`), `LsmState::point_get` across 64 SSTs (`0.33 µs/get`), and `WriteSet::overlay` (`2.65 µs/call`).
+
+### Correctness, Security & Stability Hardening (9 Audit & Chaos Rounds)
+
+- **Durability & Crash Recovery**: Enforced `ensure_external_read_durable` on distributed Primary reads (`PartialRead`, `Replay`, `History`); added durable amortized lease barriers (`\0dist/lease_barrier`) for non-etcd bootstrap cells so crashes cannot advance GC past active pins or bypass DDL fencing; hardened `CellLockTable` cancellation safety and WAL-apply ordering; added bounded retry + primary-first rollback on Async-Commit TSO advancement failures to prevent ghost commits.
+- **Fused Batch, Split & Compaction Integrity**: Fixed `resolve_tbl` validation order (`table_id` → `partition.epoch` → `schema_version`) and `replan_fused` invariant checks so concurrent `SPLIT PARTITION` or `CREATE GLOBAL INDEX` never silently drops writes, corrupts global indexes, or panics; clipped `tenant_bytes` strictly to the split tenant during zero-copy split SST install to prevent cross-tenant quota DoS and metric leakage; hardened PITR `sst_clips` enforcement and MVCC tombstone/ref GC.
+- **Security, Quotas & SQL Correctness**: Enforced `max_storage_bytes` across local `UPDATE`, multi-table `UPDATE`, row-rewriting `ALTER TABLE`, and all distributed partitioned write paths (while never blocking `DELETE`); bounded per-session `GET_LOCK` keys (64 max) and normalized `SET sql_mode` (256B max) with periodic background session reaping; enforced `Privilege::Ddl` before implicit interactive-transaction commit; fixed same-session `LOCK TABLES ... READ` → `WRITE` self-upgrade; preserved cross-row `BEFORE UPDATE` trigger edits during staged multi-row `UPDATE` and `ON UPDATE CASCADE`; added continuous `notify_router_primary` retry in the HA lease loop.
+- **Verification**: Verified with **512 Rust workspace tests** across 68 targets (including `proptest` suites and 9 rounds of stability/chaos tests), Clippy (`-D warnings`), Studio UI tests, multi-language SDK E2E suites, and live multi-process chaos drills (`docs/PREPRODUCTION.md`).
+
+### Upgrade & Compatibility
+
+- Upgrade all Cell nodes, Routers, and client SDKs/CLI to `v2.0.0` before enabling `--distributed` (`SIMPLEDB_DISTRIBUTED=true`).
+- Existing single-cell, non-partitioned databases upgrade in place with zero schema migration and retain existing HTTP/JSON API, SQL, and backup/restore compatibility.
+- See the [English Distributed Guide](docs/USER_GUIDE_EN.md#10-distributed-partitioning-cross-shard-2pc--global-sql-v20), [中文分布式指南](docs/USER_GUIDE.md#10-分布式分区表跨分片-2pc-事务与全局-sqlv20), and [Preproduction Chaos Drill Guide](docs/PREPRODUCTION.md).
+
 ## [1.9.3] - 2026-12-14
 
 ### MySQL compatibility

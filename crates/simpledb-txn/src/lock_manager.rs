@@ -40,7 +40,7 @@ lm_dto! {
 macro_rules! lm_fns {
     ($s:ident;) => {};
     ($s:ident; mut $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
-        $v fn $n(&mut $s $(, $a: $t)*) $(-> $r)? { $b }
+        #[allow(clippy::possible_missing_else)] $v fn $n(&mut $s $(, $a: $t)*) $(-> $r)? { $b }
         lm_fns!($s; $($rest)*);
     };
     ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {

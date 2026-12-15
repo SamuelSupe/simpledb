@@ -318,7 +318,7 @@ impl DumpSessionManager {
 
 afns! {
     async fn release_pin(rt: &NodeRuntime, pending: &Arc<DashSet<String>>, sess: Arc<DumpSession>, wait: bool) {
-        ret_if!(sess.closed.swap(true, Ordering::AcqRel), ());
+        if sess.closed.swap(true, Ordering::AcqRel) { return; }
         let (is_primary, st, pending) = (rt.role == NodeRole::Primary, rt.sql.storage().clone(), pending.clone());
         let h = tokio::spawn(async move {
             if wait {
@@ -365,6 +365,7 @@ fns! {
                                 prev_live = live;
                             }
                             crate::migration::prune_fenced_import_jobs(&state, None);
+                            rt.sql.sessions.reap_expired();
                         }
                     }
                 }

@@ -348,7 +348,7 @@ impl Batch {
         fn push(&mut self, req: CommitReq, deferred: &mut VecDeque<CommitReq>) -> bool {
             let tb = self.2.get(&req.0.0).copied().unwrap_or(0);
             when!(tb > 0 && tb + req.2 > self.4 => deferred.push_back(req); return false);
-            (self.1 += req.2, *self.2.entry(req.0.0).or_insert(0) += req.2, self.0.push(req));
+            self.1 += req.2; *self.2.entry(req.0.0).or_insert(0) += req.2; self.0.push(req);
             true
         }
         // BUG-65: while control ops are pending, do not refill `deferred` from `rx`.
@@ -673,6 +673,7 @@ impl LsmCore {
             Ok(out)
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn open_range_sources<T>(
         &self,
         mems: Vec<Arc<MemTable>>,
@@ -871,7 +872,7 @@ impl PrimaryInner {
             self.core.bump_meta_epochs(tc, tcat, false, ts);
             self.core.atoms[A_VIS].store(ts, REL);
             when!(!has_sync && self.p(P_DUR_LSN) >= self.p(P_SYNC_ELR) => _ = self.atoms[P_READ_LSN].fetch_max(ts, REL));
-            (self.atoms[P_BATCHES].fetch_add(1, RLX), self.atoms[P_TXNS].fetch_add(txns, RLX));
+            self.atoms[P_BATCHES].fetch_add(1, RLX); self.atoms[P_TXNS].fetch_add(txns, RLX);
         }
         fn emit_repl(&self, wal_seq: u64, commit_lsn: Lsn, manifest_id: u64, inline: Option<B>) {
             when!(self.repl_tx.receiver_count() > 0 =>
@@ -922,7 +923,7 @@ impl PrimaryInner {
             {
                 let _fg = self.locks[L_FLUSH].lock().await;
                 while let Some(imm) = { self.core.state.read().1.front().cloned() } {
-                    (self.wait_atomic_ge(P_DUR_WAL, imm.max_wal_seq(), true).await?, self.check_unfenced()?);
+                    self.wait_atomic_ge(P_DUR_WAL, imm.max_wal_seq(), true).await?; self.check_unfenced()?;
                     let opt_m = flush_memtable_cached(&self.core.store, &self.manifest_coord, &imm, &self.core.cfg, Some(&self.core.cache))
                         .await.inspect_err(|e| when!(matches!(e, E::WriterFenced) => self.fence_and_notify()))?;
                     let (mid, l0) = {
@@ -980,6 +981,7 @@ impl PrimaryStorage {
                     // STOR-P1-2: fresh local SST ID avoids collisions across splits sharing a parent SST.
                     (c.level, c.id) = (0, ulid::Ulid::new().to_string());
                     m.sst_clips.insert(c.id.clone(), build_clip_meta(d, &sst.id));
+                    c.tenant_bytes.retain(|&tid, _| tid == d.tenant_id); c.tenant_bytes.entry(d.tenant_id).or_insert(0);
                     m.l0_ssts.push(c);
                 }
                 true
@@ -1206,7 +1208,7 @@ impl SeqCtx<'_> {
                         Ok(m) => {
                             inner.check_unfenced()?;
                             let mid = inner.install_manifest(m);
-                            (inner.emit_manifest_event(mid), inner.publish_durable_wal(self.2, dlsn, self.3, mid, enc));
+                            inner.emit_manifest_event(mid); inner.publish_durable_wal(self.2, dlsn, self.3, mid, enc);
                             Ok(())
                         }
                         Err(e) => { inner.publish_durable_wal(self.2, dlsn, self.3, inner.core.state.read().2.manifest_id, enc); inner.fence_and_notify(); Err(e) }
@@ -1628,7 +1630,7 @@ impl ReplicaStorage {
                 self.core.apply_wal_drops(&seg.dropped_tenants);
             }
             self.core.bump_meta_epochs(tc || !seg.dropped_tenants.is_empty(), &tcat, false, seg.max_ts);
-            (self.last_wal_seq.store(seg.wal_seq, REL), self.writer_epoch.fetch_max(seg.writer_epoch, AR));
+            self.last_wal_seq.store(seg.wal_seq, REL); self.writer_epoch.fetch_max(seg.writer_epoch, AR);
             self.core.atoms[A_VIS].fetch_max(seg.max_ts, AR).max(seg.max_ts)
         }
         pub async fn apply_pushed_wal(&self, raw: B) -> R<Lsn> {
@@ -1639,7 +1641,7 @@ impl ReplicaStorage {
             when!(seg.required_manifest_id > self.core.state.read().2.manifest_id || seg.wal_seq > next_seq => drop(g); return self.sync_once().await);
             ret_if!(seg.wal_seq <= cur, Ok(self.visible_lsn()));
             let lsn = self.apply_replica_seg(&seg);
-            (self.pushed_wal_applied.fetch_add(1, RLX), self.lsn_notify.notify_waiters());
+            self.pushed_wal_applied.fetch_add(1, RLX); self.lsn_notify.notify_waiters();
             Ok(lsn)
         }
         pub async fn open_with_backends(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>) -> R<Arc<Self>> {

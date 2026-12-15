@@ -81,7 +81,6 @@ impl SecCluster {
         let auth = AuthConfig {
             auth_enabled,
             admin_token: admin_token.clone(),
-            ..AuthConfig::default()
         };
         for i in 1..=3 {
             let cid = format!("cell-{i}");

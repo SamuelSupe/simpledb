@@ -677,10 +677,10 @@ async fn automatic_balance_relocates_without_client_trigger() {
     )
     .await
     .unwrap();
-    for i in 1..3 {
+    for (i, primary) in c.primaries.iter().enumerate().take(3).skip(1) {
         r.state
             .directory
-            .upsert_cell(format!("cell-{}", i + 1), c.primaries[i].url(), vec![]);
+            .upsert_cell(format!("cell-{}", i + 1), primary.url(), vec![]);
     }
     let cache = &r.state.dist.as_ref().unwrap().catalog;
     tokio::time::timeout(Duration::from_secs(6), async {

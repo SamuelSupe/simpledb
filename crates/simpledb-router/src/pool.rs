@@ -86,7 +86,7 @@ impl CellPool {
             self.swap_primary(g, norm_url(&url), false);
         }
         fn swap_primary(&self, mut g: parking_lot::RwLockWriteGuard<'_, Arc<CellTopology>>, norm: String, demote: bool) {
-            ret_if!(g.primary.url == norm, ());
+            if g.primary.url == norm { return; }
             let was_rep = demote && g.replicas.iter().any(|r| r.url == norm);
             let mut reps: Vec<_> = g.replicas.iter().filter(|r| r.url != norm).cloned().collect();
             if was_rep && !g.primary.url.is_empty() && !reps.iter().any(|r| r.url == g.primary.url) {

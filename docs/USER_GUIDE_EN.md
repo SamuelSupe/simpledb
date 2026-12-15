@@ -2,7 +2,7 @@
 
 [中文版](USER_GUIDE.md) | **English**
 
-> **SimpleDB** is a cloud-native, multi-tenant OLTP SQL database written in Rust (Edition 2024). It uses object storage (S3, local filesystem, or in-memory via Apache OpenDAL) as its durable storage layer, and supports read-write splitting, millisecond etcd v3 or object-store lease auto-failover, MVCC transactions, JSONB inverted & wildcard array indexes, point-in-time recovery (PITR), live multi-cell tenant migration, and zero-dependency multi-language SDKs.
+> **SimpleDB v2.0** is a cloud-native, multi-tenant distributed OLTP SQL database written in Rust (Edition 2024). It uses object storage (S3, GCS, Azure Blob, OSS, R2, local filesystem, or in-memory via Apache OpenDAL) as its durable storage layer, and natively supports **horizontal table partitioning (`HASH` / `KEY` / `RANGE`), cross-cell Percolator 2PC & 1-RTT Async Commit ACID transactions, global secondary/unique indexes, and transparent distributed SQL**, alongside read-write splitting, millisecond etcd v3 / object-store lease auto-failover, JSONB inverted indexes, PITR, live cross-cell tenant migration, and zero-dependency multi-language SDKs.
 
 ---
 
@@ -17,6 +17,7 @@
 7. [CLI Tools, Backup/Restore, PITR & Live Migration](#7-cli-tools-backuprestore-pitr--live-migration)
 8. [Multi-Language SDKs & ORM Adapters](#8-multi-language-sdks--orm-adapters)
 9. [Observability, Security, Benchmarking & Troubleshooting](#9-observability-security-benchmarking--troubleshooting)
+10. [Distributed Partitioning, Cross-Shard 2PC & Global SQL (v2.0)](#10-distributed-partitioning-cross-shard-2pc--global-sql-v20)
 
 ---
 
@@ -1109,3 +1110,90 @@ In addition to `memory://`, `file:///path`, and `s3://bucket/prefix`, v1.3.0 nat
 | Writes return `503 WriterFenced` / `/v1/health` returns `503` | The node lost its HA lease or was fenced by a newer `term`/`writer_epoch`. Check `GET /v1/router/topology` and route writes to the newly promoted Primary. |
 | `401 Unauthorized` with `--auth-enabled` | Create a tenant via `POST /v1/admin/tenants` to obtain a tenant API key (`Authorization: Bearer <key>`), and use `--admin-token` for `/v1/admin/*` and `/v1/router/*`. |
 | `503` with `X-DB-Read-Preference: replica` | No healthy replica has caught up to `X-DB-Min-LSN`. Use the default `auto` preference to fall back to Primary safely, or inspect replica health/lag. |
+
+---
+
+## 10. Distributed Partitioning, Cross-Shard 2PC & Global SQL (v2.0)
+
+SimpleDB v2.0 preserves full zero-migration compatibility for single-cell unpartitioned tables while adding native multi-cell horizontal table partitioning, cross-shard Percolator 2PC / 1-RTT Async Commit transactions, and transparent global SQL via **`simpledb router --distributed`** and **`simpledb-tso`**.
+
+### 10.1 Launching a Multi-Cell Distributed Cluster
+
+1. Start three independent Cell primaries (in production, pair with etcd v3 coordination and auto-promoting replicas):
+
+```bash
+for i in 1 2 3; do
+  ./target/release/simpledb primary \
+    --listen 127.0.0.1:$((8080 + i)) \
+    --cell-id cell-$i \
+    --storage file:///tmp/smdb-dist/cell-$i \
+    --admin-token dist-secret &
+done
+```
+
+2. Start a stateless distributed Router (optionally enabling `--async-commit`, `--rebalance-interval-secs`, `--pitr-retention-secs`, or an external `--tso-endpoint`):
+
+```bash
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8081 \
+  --admin-token dist-secret \
+  --distributed \
+  --async-commit \
+  --pitr-retention-secs 300
+```
+
+3. Register the remaining Cells dynamically without restart:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
+  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
+  -d '{"cell_id":"cell-2","primary_url":"http://127.0.0.1:8082","replica_urls":[]}'
+
+curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
+  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
+  -d '{"cell_id":"cell-3","primary_url":"http://127.0.0.1:8083","replica_urls":[]}'
+```
+
+> For production HA, pair with a 3-node etcd v3 cluster (`--coord-backend etcd --etcd-endpoints ...`) and 2+ stateless Routers, or run a dedicated `simpledb tso` oracle. See [`docs/PREPRODUCTION.md`](PREPRODUCTION.md) for the multi-process chaos and fault-injection drill guide.
+
+### 10.2 Partitioned Table DDL, Online Splits & Global Unique Indexes
+
+```sql
+-- 1. Create HASH or RANGE partitioned tables (supports PARTITION GROUP colocation)
+CREATE TABLE accounts (
+  id BIGINT PRIMARY KEY,
+  email VARCHAR(128) NOT NULL,
+  balance BIGINT NOT NULL
+) PARTITION BY HASH(id) PARTITIONS 12;
+
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  region VARCHAR(32) NOT NULL,
+  amount DECIMAL(18, 2) NOT NULL
+) PARTITION BY RANGE(id) (
+  PARTITION p0 VALUES LESS THAN (1000000),
+  PARTITION p1 VALUES LESS THAN MAXVALUE
+);
+
+-- 2. Create a global unique secondary index (online backfill + atomic 2PC maintenance)
+CREATE GLOBAL UNIQUE INDEX uq_accounts_email ON accounts (email);
+
+-- 3. Inspect partition placement & distributed execution plans
+SHOW PARTITIONS FROM accounts;
+EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region ORDER BY SUM(amount) DESC LIMIT 10;
+
+-- 4. Online partition split across Cells (generation-based migration with zero-copy clipped SSTs)
+ALTER TABLE orders SPLIT PARTITION p0 AT (500000)
+  INTO (PARTITION p0_left, PARTITION p0_right ON CELL 'cell-3');
+```
+
+### 10.3 Cross-Shard 2PC / Async Commit & Transparent Global SQL
+
+- **Atomic Batch Transactions (`/v1/tx/batch`)**: Single-cell batches take the **1PC fast path**; multi-cell batches execute **1-RTT Async Commit** or **classic 2PC** with cross-router `Idempotency-Key` replay and automatic orphan lock TTL recovery.
+- **Interactive Global Transactions (`POST /v1/tx/begin` → `gtx:`)**: Supports `repeatable_read`, `strict_snapshot`, and `read_committed` (multi-statement `READ COMMITTED` tracks the earliest per-key `conflict_ts` to eliminate spurious cross-key conflicts while still detecting same-key lost updates).
+- **Causal Distributed Replica Reads**: Write responses return `X-DB-Global-Ts`; subsequent reads with `X-DB-Min-LSN` and `X-DB-Read-Preference: replica|replica_prefer` serve directly from replicas once `SafeTs` advances.
+- **Rebalancing & Global Distributed PITR**:
+  - Preview or run partition moves: `POST /v1/router/distributed/rebalance` (`{"tenant":"default","dry_run":true|false}`);
+  - Archive and point-in-time restore across all participating Cells: `POST /v1/router/distributed/backup` and `POST /v1/router/distributed/restore` (with `X-DB-As-Of-LSN`).

@@ -75,7 +75,7 @@ def_fns! {
         when!(raw_ms.iter().any(|p| parse_epoch_manifest_path(p).is_some()) => return discover_offline_epoch_history(src, &raw_ms).await);
         let mut ms: Vec<_> = raw_ms.into_iter().filter_map(|p| parse_manifest_id(&p).map(|i| (i, p))).collect();
         let mut ws: Vec<_> = src.list_prefix("wal/").await?.into_iter().filter_map(|p| parse_wal_seq(&p).map(|s| (s, p))).collect();
-        (ms.sort_by_key(|x| x.0), ws.sort_by_key(|x| x.0));
+        ms.sort_by_key(|x| x.0); ws.sort_by_key(|x| x.0);
         Ok((ms, ws))
     }
     pub(crate) async fn discover_offline_epoch_history(src: &Osc, all_ms: &[String]) -> R<(Vec<(u64, String)>, Vec<(u64, String)>)> {
@@ -100,7 +100,7 @@ def_fns! {
     for p in all_ms {
         if let Some((ep, id)) = parse_any_manifest_path(p) {
             let e = by_ep.entry(ep.unwrap_or(0)).or_default();
-            (e.0.insert(id), e.2.push((id, p.clone())));
+            e.0.insert(id); e.2.push((id, p.clone()));
             e.1 = e.1.max(id);
         }
     }
@@ -156,7 +156,7 @@ def_fns! {
         mb.pitr_barrier().await?;
         let mut ms: Vec<_> = mb.list_manifest_refs().await?.into_iter().map(|r| (r.manifest_id, r.object_path)).collect();
         let mut ws: Vec<_> = mb.list_wal_refs_after(0).await?.into_iter().map(|r| (r.wal_seq, r.object_path)).collect();
-        (ms.sort_by_key(|x| x.0), ws.sort_by_key(|x| x.0));
+        ms.sort_by_key(|x| x.0); ws.sort_by_key(|x| x.0);
         (ms, ws)
     } else {
         discover_offline_history(&src).await?

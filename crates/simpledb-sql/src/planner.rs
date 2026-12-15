@@ -410,7 +410,7 @@ fn next_utf8_prefix(pfx: &str) -> Option<String> {
     None
 }
 fn tighten(dst: &mut Rb<D>, cand: Rb<D>, lo: bool, ok: &mut bool) {
-    go!(ret matches!(cand, Unbounded) => ());
+    if matches!(cand, Unbounded) { return; }
     *ok = true;
     let take = go!(iff lo => Less, Greater);
     let rep = match (&*dst, &cand) {

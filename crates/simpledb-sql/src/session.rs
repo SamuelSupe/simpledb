@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap as H};
 use std::{sync::Arc, time::Duration, time::Instant};
 use uuid::Uuid;
 const IDLE: Duration = Duration::from_secs(3600);
-const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,";
+const MAX_LOCKS: usize = 64;
+const MAX_MODE_BYTES: usize = 256;
+const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES";
 struct Sess(
     Arc<tokio::sync::Mutex<()>>,
     (TenantId, String),
@@ -29,9 +31,14 @@ impl Sessions {
     pub(crate) fn new(locks: Arc<TableLocks>) -> Self {
         Self(Mutex::default(), locks)
     }
+    pub fn reap_expired(&self) {
+        self.0
+            .lock()
+            .retain(|id, s| s.2.elapsed() < IDLE || (self.1.release(*id), false).1);
+    }
     pub fn open(&self, t: &TenantContext) -> DbResult<Uuid> {
+        self.reap_expired();
         let mut m = self.0.lock();
-        m.retain(|id, s| s.2.elapsed() < IDLE || (self.1.release(*id), false).1);
         if m.values().filter(|s| s.1.0 == t.tenant_id).count() >= t.quota.max_active_txns as usize {
             return Err(E::QueryLimitExceeded(
                 "tenant SQL session limit reached".into(),
@@ -69,7 +76,8 @@ impl Sessions {
         let (mut m, o) = (self.0.lock(), (t.tenant_id, &t.principal));
         let ok = m.get(&id).is_none_or(|s| (s.1.0, &s.1.1) == o);
         let _ = (ok.then_some(()).ok_or_else(invalid)?, m.remove(&id));
-        Ok(self.1.release(id))
+        self.1.release(id);
+        Ok(())
     }
     pub fn remove_tenant(&self, tid: TenantId) {
         let mut m = self.0.lock();
@@ -89,7 +97,8 @@ fn with_s<T>(f: impl FnOnce(&Sessions, &mut H<Uuid, Sess>, Uuid) -> DbResult<T>)
 pub(crate) fn set_table_locks(db: &str, t: BTreeMap<String, LockMode>) -> DbResult<()> {
     with_s(|r, s, id| {
         if t.is_empty() {
-            Ok(r.1.release(id))
+            r.1.release(id);
+            Ok(())
         } else {
             r.1.install(id, s[&id].1.0, db, t, s[&id].2 + IDLE)
         }
@@ -99,11 +108,22 @@ pub(crate) fn sql_mode() -> String {
     with_s(|_, s, id| Ok(s[&id].4.clone())).unwrap_or_else(|_| M[..42].into())
 }
 pub(crate) fn set_mode(value: &str) -> DbResult<()> {
-    let m = value.to_ascii_uppercase();
-    if m.split(',').any(|s| M.split(',').all(|x| x != s.trim())) {
-        return Err(E::Unsupported(format!("unsupported SQL mode {value}")));
+    if value.len() > MAX_MODE_BYTES {
+        return Err(E::SemanticError("sql_mode exceeds maximum length".into()));
     }
-    with_s(|_, s, id| Ok(s.get_mut(&id).unwrap().4 = m))
+    let mut norm = Vec::new();
+    for t in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(c) = M.split(',').find(|x| x.eq_ignore_ascii_case(t)) else {
+            return Err(E::Unsupported(format!("unsupported SQL mode {value}")));
+        };
+        if !norm.contains(&c) {
+            norm.push(c);
+        }
+    }
+    with_s(|_, s, id| {
+        s.get_mut(&id).unwrap().4 = norm.join(",");
+        Ok(())
+    })
 }
 pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
     let (s, u) = (E::SemanticError, E::Unsupported);
@@ -121,6 +141,9 @@ pub(crate) fn named_lock(acq: bool, args: &[Datum]) -> DbResult<Datum> {
         let l = &mut m.get_mut(&id).unwrap().3;
         match (busy, acq, l.get(&name).copied().unwrap_or(0)) {
             (true, _, _) => Ok(I(0)),
+            (_, true, 0) if l.len() >= MAX_LOCKS => Err(E::QueryLimitExceeded(
+                "session named lock limit exceeded".into(),
+            )),
             (_, true, u32::MAX) => Err(E::DataOutOfRange("lock count overflow".into())),
             (_, false, 0) => Ok(Datum::Null),
             (_, false, 1) => Ok((l.remove(&name), I(1)).1),

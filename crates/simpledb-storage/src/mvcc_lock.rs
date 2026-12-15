@@ -74,7 +74,7 @@ impl CellLockTable {
         pub fn new() -> Self { Self(DashMap::new(), AtomicU64::new(0), (0..KEY_LATCH_SHARDS).map(|_| Arc::new(AsyncMutex::new(()))).collect()) }
         fn latch_idx(k: &[u8]) -> usize { (fnv1a_64(k) as usize) & (KEY_LATCH_SHARDS - 1) }
         fn key_tbl(k: &[u8]) -> (Tid, Tbl) { parse_lk(k).map_or((0, 0), |(t, b, _)| (t, b)) }
-        fn shard(&self, k: (Tid, Tbl)) -> Arc<TableLockShard> { self.0.get(&k).map(|s| s.value().clone()).unwrap_or_else(|| self.0.entry(k).or_insert_with(Arc::default).value().clone()) }
+        fn shard(&self, k: (Tid, Tbl)) -> Arc<TableLockShard> { self.0.get(&k).map(|s| s.value().clone()).unwrap_or_else(|| self.0.entry(k).or_default().value().clone()) }
         fn nonempty_shard(&self, k: (Tid, Tbl)) -> Option<Arc<TableLockShard>> { self.0.get(&k).filter(|s| s.nonempty()).map(|s| s.value().clone()) }
         fn read_barrier(&self, ts: u64) { self.1.fetch_max(ts.min(u64::MAX - 3), SC); std::sync::atomic::fence(SC); }
         pub fn max_read_ts(&self) -> u64 { self.1.load(SC) }
@@ -96,7 +96,7 @@ impl CellLockTable {
         pub async fn lock_keys(&self, keys: &[B]) -> Vec<Omg<()>> {
             ret_if!(keys.is_empty(), Vec::new());
             let mut idxs: Vec<_> = keys.iter().map(|k| Self::latch_idx(k)).collect();
-            (idxs.sort_unstable(), idxs.dedup());
+            idxs.sort_unstable(); idxs.dedup();
             let mut gs = Vec::with_capacity(idxs.len());
             for i in idxs { gs.push(self.2[i].clone().lock_owned().await); }
             gs

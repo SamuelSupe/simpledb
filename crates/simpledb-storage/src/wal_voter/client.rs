@@ -107,7 +107,7 @@ impl Group {
             let off = (seq - t.indexed - 1) as usize;
             when!(let Some(b) = t.entries.get(off) => return pick!(b == &bytes => Ok(true) ; Err(E::WriterFenced)));
             ret_if!(off != t.entries.len() || off >= MAX_TAIL, Ok(false));
-            (t.entries.push_back(bytes), drop(t), self.changes.send_replace(seq));
+            t.entries.push_back(bytes); drop(t); self.changes.send_replace(seq);
             Ok(true)
         }
         pub(crate) async fn confirm(&self, seq: u64) -> R<()> {

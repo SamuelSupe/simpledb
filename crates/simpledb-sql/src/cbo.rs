@@ -17,7 +17,9 @@ use std::sync::{Arc, Weak};
 pub const MAX_STATS_SAMPLE_ROWS: usize = 4_096;
 macro_rules! go {
     (ret let $p:pat = $e:expr => $v:expr) => { if let $p = $e { return $v; } };
+    (ret $c:expr => ()) => { if $c { return; } };
     (ret $c:expr => $v:expr) => { if $c { return $v; } };
+    (some $e:expr => ()) => { match $e { Some(x) => x, None => return } };
     (some $e:expr => $v:expr) => { match $e { Some(x) => x, None => return $v } };
     (iff $c:expr => $t:expr, $f:expr) => { if $c { $t } else { $f } };
     (mk $($t:ident)::+ => $($f:ident $(: $v:expr)?),* $(,)?) => { $($t)::+ { $($f $(: $v)?),* } };

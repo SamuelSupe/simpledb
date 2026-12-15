@@ -255,7 +255,7 @@ fn feed_agg((c, acc): &mut (i64, Option<D>), k: Agg, mut v: D, cl: C) => {
             if let D::Jsonb(ref j) = v
                 && j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none()
             { v = j.as_ref().to_datum(); }
-            go!(ret v.is_null() => ());
+            if v.is_null() { return; }
             *c += 1;
             let a = acc.get_or_insert(D::Int64(0));
             let bd = |x: &D| x.as_big_decimal().unwrap_or_default();
@@ -374,10 +374,10 @@ pub fn build_scalar_proj_map(
     let vc = ic.get(eqs.len()).copied().unwrap_or(C::Utf8mb4Bin);
     match kind {
         ScalarProjKind::Lookup => {
-            group_inner(ir, (eqs, ic, qos), 64, |s, v, n| Ok(*s = n.then_some(v)))
+            group_inner(ir, (eqs, ic, qos), 64, |s, v, n| { *s = n.then_some(v); Ok(()) })
         }
         ScalarProjKind::Agg(ak) => {
-            let g = group_inner(ir, (eqs, ic, qos), 96, |a, v, _| Ok(feed_agg(a, ak, v, vc)))?;
+            let g = group_inner(ir, (eqs, ic, qos), 96, |a, v, _| { feed_agg(a, ak, v, vc); Ok(()) })?;
             Ok(g.into_iter().map(|(k, a)| (k, Some(fin_agg(a, ak)))).collect())
         }
     }

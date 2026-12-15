@@ -392,7 +392,7 @@ impl SstReader {
             while cur.seek_next_visible(ts, has.then_some(last.as_slice()), has).await? {
                 let (ik, v) = cur.peek().unwrap();
                 let (uk, kts) = decode_mvcc_key(ik)?;
-                (last.clear(), last.extend_from_slice(uk));
+                last.clear(); last.extend_from_slice(uk);
                 has = true;
                 brk_if!(!skip(&last, kts) && !on_row(B::copy_from_slice(&last), kts, v));
             }

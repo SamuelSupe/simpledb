@@ -6,6 +6,11 @@ macro_rules! bail_if {
     };
 }
 macro_rules! ret_if {
+    ($c:expr, ()) => {
+        if $c {
+            return;
+        }
+    };
     ($c:expr, $v:expr) => {
         if $c {
             return $v;
@@ -163,7 +168,7 @@ def_fns! {
     pub(crate) fn frame_crc(magic: &[u8; 8], body: &[u8]) -> Bytes {
         use bytes::BufMut;
         let mut out = bytes::BytesMut::with_capacity(12 + body.len());
-        (out.put_slice(magic), out.put_u32_le(crc32fast::hash(body)), out.put_slice(body));
+        out.put_slice(magic); out.put_u32_le(crc32fast::hash(body)); out.put_slice(body);
         out.freeze()
     }
 }

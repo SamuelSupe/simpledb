@@ -51,9 +51,9 @@ pub mod wire {
             pub fn new(t: impl Into<String>, d: impl Into<String>, tbl: impl Into<String>) -> Self { Self { tenant: t.into(), db: d.into(), table: tbl.into(), stamp: None } }
         }
     }
-    macro_rules! wire_enums { ($($vis:vis enum $n:ident { $($body:tt)* })*) => { $(#[derive(Debug, Clone, Serialize, Deserialize)] $vis enum $n { $($body)* })* }; }
+    macro_rules! wire_enums { ($($vis:vis enum $n:ident { $($body:tt)* })*) => { $(#[derive(Debug, Clone, Serialize, Deserialize)] #[allow(clippy::type_complexity)] $vis enum $n { $($body)* })* }; }
     wire_enums! {
-        pub enum DistWriteOp { SqlStatements(Vec<(String, Vec<Datum>)>), InsertRows { rows: Vec<Row>, ignore: bool }, RawMutations(Vec<PercolatorMutation>) }
+        pub enum DistWriteOp { SqlStatements(Vec<(String, Vec<Datum>)>), InsertRows { rows: Vec<Row>, ignore: bool }, RawMutations(Vec<PercolatorMutation>), RawMutationsAt(Vec<(PercolatorMutation, u64)>) }
         pub enum DistReadOp {
             PartialAgg(TableTarget, PartialAggPlan, Vec<PercolatorMutation>), Select(TableTarget, String, Vec<Datum>, #[serde(default)] Vec<PercolatorMutation>),
             ColocatedJoin(TableTarget, TableTarget, String, Vec<Datum>), ScanAllRows(TableTarget), ScanUnpartTable(String),
@@ -69,6 +69,7 @@ pub mod wire {
             Control(crate::dist_control::Control), Replay(String, Bytes, u64), InspectLocks,
             LocalBatch(u64, u64, Vec<(TableTarget, u32, Vec<PercolatorMutation>)>), InspectTables(Vec<(String, TableId)>),
             LoadGeneration(u64, String, TableSchema, String, u64, Vec<Row>), History(TableTarget, u64, u64, u64), RestoreCheck(String, Vec<(String, String)>),
+            LocalBatchAt(u64, u64, Vec<(TableTarget, u32, Vec<(PercolatorMutation, u64)>)>),
         }
         pub enum DistRpcResp {
             Ok(Lsn, Lsn), Authenticated(TenantContext), Created(TenantId, u32, TableSchema),
@@ -98,6 +99,10 @@ fns! {
         PrewriteRequest { tenant_id, table_id, start_ts: r.start_ts, primary_key: r.primary_key, primary_partition: r.primary_partition, ttl_ms: r.ttl_ms, use_async_commit: r.use_async_commit, secondaries: r.secondaries, min_commit_ts: r.min_commit_ts, mutations }
     }
     fn chk_gc_sp(st: &dyn StorageEngine, ts: u64) -> DbResult<()> { bail_if!(ts > 0 && ts <= st.global_gc_safepoint(), DbError::TransactionAborted("snapshot expired on Cell".into())); Ok(()) }
+    fn check_dist_quota(rt: &NodeRuntime, ten: &TenantContext, muts: &[PercolatorMutation]) -> DbResult<()> {
+        let max_b = ten.quota.max_storage_bytes;
+        bail_if!(muts.iter().any(|m| matches!(m.kind, MutationKind::Put(_))) && rt.sql.tenants().approx_storage_bytes(ten.tenant_id) >= max_b, DbError::StorageQuotaExceeded(format!("tenant '{}' exceeded storage quota {max_b}", ten.tenant_slug))); Ok(())
+    }
     pub fn build_internal_dist_routes(state: Arc<AppState>) -> Router {
         Router::new().route(INTERNAL_DIST_RPC_PATH, post(handle_dist_rpc)).with_state(state)
     }
@@ -112,9 +117,10 @@ afns! {
         let ten = resolve_tenant(rt, &t.tenant).await?;
         let mut sch = rt.sql.catalog().get_table_arc_at(ten.tenant_id, &t.db, &t.table, None, None).await?.ok_or_else(|| DbError::TableNotFound(t.table.clone()))?;
         if let Some((id, ver, ep)) = t.stamp {
-            bail_if!(id != sch.table_id || ver != sch.schema_version, conflict_err("distributed schema changed"));
+            bail_if!(id != sch.table_id, conflict_err("distributed schema changed"));
             let actual = sch.partition.as_ref().map_or(0, |p| p.epoch);
             bail_if!(ep != actual, stale_ep_err(id, ep, actual));
+            bail_if!(ver != sch.schema_version, conflict_err("distributed schema changed"));
         }
         if let Some(p) = &sch.partition && p.storage_id != 0 { Arc::make_mut(&mut sch).table_id = p.storage_id; }
         Ok((ten, sch))
@@ -161,10 +167,10 @@ afns! {
                     let bad = s.table_id != e.table_id || s.name != e.name || s.partition.as_ref().is_none_or(|p| p.physical_id(s.table_id) != keep);
                     bail_if!(bad, cor_err("invalid DDL schema"));
                     if cat.get_database(ten.tenant_id, &e.db, Some(&*tx)).await?.is_none() {
-                        let _ = cat.create_database(ten.tenant_id, &e.db, true, &mut *tx, lm).await?;
+                        let _ = cat.create_database(ten.tenant_id, &e.db, true, &mut tx, lm).await?;
                     }
-                    cat.upsert_distributed_table_schema(ten.tenant_id, &e.db, s, &mut *tx, lm).await?;
-                } else if cat.drop_table(ten.tenant_id, &e.db, &e.name, true, &mut *tx, lm).await?.is_some_and(|s| s.table_id != e.table_id || s.partition.is_none()) {
+                    cat.upsert_distributed_table_schema(ten.tenant_id, &e.db, s, &mut tx, lm).await?;
+                } else if cat.drop_table(ten.tenant_id, &e.db, &e.name, true, &mut tx, lm).await?.is_some_and(|s| s.table_id != e.table_id || s.partition.is_none()) {
                     return Err(conflict_err("table changed during DDL"));
                 }
                 tx.commit(Durability::Sync, None).await?;
@@ -222,7 +228,27 @@ afns! {
                 Ok((vec![a], m, ds))
             }
             DistWriteOp::RawMutations(m) => Ok((vec![m.len() as u64], m, vec![])),
+            DistWriteOp::RawMutationsAt(ms) => { let m: Vec<_> = ms.into_iter().map(|(m, _)| m).collect(); Ok((vec![m.len() as u64], m, vec![])) }
         }
+    }
+    #[allow(clippy::type_complexity)] async fn exec_local_batch(rt: &NodeRuntime, sts: u64, min_c: u64, groups: Vec<(TableTarget, u32, Vec<(PercolatorMutation, u64)>)>) -> DbResult<DistRpcResp> {
+        let store = rt.sql.storage();
+        chk_gc_sp(store.as_ref(), sts)?;
+        let (mut ten, mut batches, mut c_ts) = (None::<TenantContext>, Vec::with_capacity(groups.len()), HashMap::new());
+        for (target, pid, tagged) in groups {
+            let (t, id) = resolve_id(rt, &target).await?;
+            let mut muts = Vec::with_capacity(tagged.len());
+            for (m, ts) in tagged { when!(ts > 0 => { c_ts.entry((id, m.logical_key.clone())).and_modify(|v: &mut u64| *v = (*v).min(ts)).or_insert(ts); }); muts.push(m); }
+            bail_if!(ten.as_ref().is_some_and(|v| v.tenant_id != t.tenant_id) || (id == 0 && !valid_decision_muts(&muts)), unsup_err("invalid atomic batch"));
+            if let Some(ref mut cur) = ten { cur.migrating_read_only |= t.migrating_read_only; when!(cur.tenant_slug.is_empty() => cur.tenant_slug = t.tenant_slug); } else { ten = Some(t); }
+            batches.push((id, pid, muts));
+        }
+        let ten = ten.ok_or_else(|| unsup_err("empty batch"))?;
+        let _wg = write_gate(rt, &ten, true).await?;
+        for (id, _, muts) in &batches { when!(*id != 0 => check_dist_quota(rt, &ten, muts)?); }
+        store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(min_c.saturating_sub(1));
+        let cts = PercolatorStorage::new(store.clone()).commit_local_at(ten.tenant_id, sts, batches, &c_ts).await?;
+        Ok(DistRpcResp::Ok(cts, cts))
     }
     async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<DistRpcResp> {
         let eng = rt.sql.storage();
@@ -275,7 +301,7 @@ afns! {
         }
         let _sr = match &req {
             DistRpcReq::Stage(..) | DistRpcReq::ExecPrewrite(..) | DistRpcReq::PartialRead(..)
-            | DistRpcReq::LoadGeneration(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::Commit2pc(..)
+            | DistRpcReq::LoadGeneration(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::Commit2pc(..)
             | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..) | DistRpcReq::CheckTxnStatus(..)
             | DistRpcReq::CheckSecondaries(..) => Some(rt.control.schema_gate.read().await),
             _ => None,
@@ -332,14 +358,15 @@ afns! {
                 chk_gc_sp(store.as_ref(), sts)?;
                 let (t, s) = resolve_tbl(&rt, &target).await?;
                 let _wg = write_gate(&rt, &t, true).await?;
-                let (a, m, d) = stage_op(&rt, &s, t.tenant_id, sts, op, &ov).await?;
+                let (a, m, d) = stage_op(&rt, &s, t.tenant_id, sts, op, &ov).await?; check_dist_quota(&rt, &t, &m)?;
                 Ok(DistRpcResp::Staged(a, m, d))
             }
             DistRpcReq::History(tbl, low, high, limit) => {
                 let (t, s) = resolve_tbl(&rt, &tbl).await?;
                 let bad = low <= store.global_gc_safepoint() || low > high || s.partition.as_ref().is_none_or(|p| p.readable_since > low);
                 bail_if!(bad, DbError::TransactionAborted("requested history unavailable".into()));
-                Ok(DistRpcResp::History(perc().row_history(t.tenant_id, s.table_id, low, high, limit.min(MAX_DIST_RPC_BYTES) as usize).await?))
+                let rows = perc().row_history(t.tenant_id, s.table_id, low, high, limit.min(MAX_DIST_RPC_BYTES) as usize).await?;
+                store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(DistRpcResp::History(rows))
             }
             DistRpcReq::RestoreCheck(slug, names) => {
                 let (ten, cat) = (resolve_tenant(&rt, &slug).await?, rt.sql.catalog());
@@ -358,27 +385,12 @@ afns! {
                 }
                 sch.table_id = p.physical_id(sch.table_id);
                 let (n, muts) = dist_cell::cell_stage_insert_rows_with_overlay(store, &sch, ten.tenant_id, &rows, false, sts, &mut HashMap::new()).await?;
+                check_dist_quota(&rt, &ten, &muts)?;
                 let cts = perc().commit_1pc(ten.tenant_id, sch.table_id, sts, muts).await?;
                 Ok(DistRpcResp::Ok(cts, n))
             }
-            DistRpcReq::LocalBatch(sts, min_c, groups) => {
-                chk_gc_sp(store.as_ref(), sts)?;
-                let (mut ten, mut batches) = (None::<TenantContext>, Vec::with_capacity(groups.len()));
-                for (target, pid, muts) in groups {
-                    let (t, id) = resolve_id(&rt, &target).await?;
-                    bail_if!(ten.as_ref().is_some_and(|v| v.tenant_id != t.tenant_id) || (id == 0 && !valid_decision_muts(&muts)), unsup_err("invalid atomic batch"));
-                    if let Some(ref mut cur) = ten {
-                        cur.migrating_read_only |= t.migrating_read_only;
-                        if cur.tenant_slug.is_empty() { cur.tenant_slug = t.tenant_slug; }
-                    } else { ten = Some(t); }
-                    batches.push((id, pid, muts));
-                }
-                let ten = ten.ok_or_else(|| unsup_err("empty batch"))?;
-                let _wg = write_gate(&rt, &ten, true).await?;
-                store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(min_c.saturating_sub(1));
-                let cts = perc().commit_local(ten.tenant_id, sts, batches).await?;
-                Ok(DistRpcResp::Ok(cts, cts))
-            }
+            DistRpcReq::LocalBatch(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs.into_iter().map(|(t, p, ms)| (t, p, ms.into_iter().map(|m| (m, 0)).collect())).collect()).await,
+            DistRpcReq::LocalBatchAt(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs).await,
             DistRpcReq::InspectTables(tables) => {
                 let (lt, mut cache, mut local) = (store.lock_table().ok_or(DbError::ReadOnly)?, HashMap::new(), Vec::with_capacity(tables.len()));
                 for (slug, tbl) in &tables {
@@ -411,10 +423,14 @@ afns! {
                 }
                 Ok(DistRpcResp::Locks(min, out))
             }
-            DistRpcReq::Replay(slug, key, ts) => { let t = resolve_tenant(&rt, &slug).await?; Ok(DistRpcResp::Replay(perc().mvcc_get_versioned(t.tenant_id, 0, &key, ts).await?)) }
+            DistRpcReq::Replay(slug, key, ts) => { let t = resolve_tenant(&rt, &slug).await?; let v = perc().mvcc_get_versioned(t.tenant_id, 0, &key, ts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(DistRpcResp::Replay(v)) }
             DistRpcReq::ExecPrewrite(mut r) => {
                 chk_gc_sp(store.as_ref(), r.start_ts)?;
-                let op = std::mem::replace(&mut r.op, DistWriteOp::RawMutations(Vec::new()));
+                let mut c_ts = HashMap::new();
+                let op = match std::mem::replace(&mut r.op, DistWriteOp::RawMutations(Vec::new())) {
+                    DistWriteOp::RawMutationsAt(ms) => DistWriteOp::RawMutations(ms.into_iter().map(|(m, ts)| { when!(ts > 0 => { c_ts.entry(m.logical_key.clone()).and_modify(|v: &mut u64| *v = (*v).min(ts)).or_insert(ts); }); m }).collect()),
+                    other => other,
+                };
                 let (t, table_id, aff, muts, _wg) = if r.target.is_decision() {
                     let t = resolve_tenant(&rt, &r.target.tenant).await?;
                     let wg = write_gate(&rt, &t, true).await?;
@@ -428,27 +444,20 @@ afns! {
                         return Err(stale_ep_err(s.table_id, r.expected_epoch, p.epoch));
                     }
                     let (aff, m, _) = stage_op(&rt, &s, t.tenant_id, r.start_ts, op, &[]).await?;
+                    check_dist_quota(&rt, &t, &m)?;
                     (t, s.table_id, aff, m, wg)
                 };
                 if r.is_1pc {
                     store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(r.min_commit_ts.saturating_sub(1));
                     let wk = muts.iter().map(|m| m.logical_key.clone()).collect();
-                    let cts = perc().commit_1pc_for_partition(t.tenant_id, table_id, r.start_ts, r.primary_partition, muts).await?;
+                    let cts = perc().commit_1pc_for_partition_at(t.tenant_id, table_id, r.start_ts, r.primary_partition, muts, &c_ts).await?;
                     return Ok(DistRpcResp::Prewritten(cts, Some(cts), aff, wk));
                 }
-                let pw = perc().prewrite(mk_pw_req(t.tenant_id, table_id, r, muts)).await?;
+                let pw = perc().prewrite_at(mk_pw_req(t.tenant_id, table_id, r, muts), &c_ts).await?;
                 Ok(DistRpcResp::Prewritten(pw.min_commit_ts, None, aff, pw.written_keys))
             }
-            DistRpcReq::Commit2pc(t, sts, cts, ks, sync) => {
-                let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?;
-                perc().commit_2pc(ten.tenant_id, tid, sts, cts, &ks, if sync { Durability::Sync } else { Durability::Async }).await?;
-                Ok(DistRpcResp::Ok(cts, store.visible_lsn()))
-            }
-            DistRpcReq::Rollback2pc(t, sts, ks) => {
-                let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?;
-                perc().rollback_2pc(ten.tenant_id, tid, sts, &ks).await?;
-                let v = store.visible_lsn(); Ok(DistRpcResp::Ok(v, v))
-            }
+            DistRpcReq::Commit2pc(t, sts, cts, ks, sync) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; perc().commit_2pc(ten.tenant_id, tid, sts, cts, &ks, if sync { Durability::Sync } else { Durability::Async }).await?; Ok(DistRpcResp::Ok(cts, store.visible_lsn())) }
+            DistRpcReq::Rollback2pc(t, sts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; perc().rollback_2pc(ten.tenant_id, tid, sts, &ks).await?; let v = store.visible_lsn(); Ok(DistRpcResp::Ok(v, v)) }
             DistRpcReq::CheckTxnStatus(t, pk, sts, caller, rb) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::TxnStatus(perc().check_txn_status(ten.tenant_id, tid, &pk, sts, caller, now_unix_ms(), rb).await?)) }
             DistRpcReq::CheckSecondaries(t, sts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::SecondaryCheck(perc().check_secondary_locks(ten.tenant_id, tid, sts, &ks).await?)) }
             DistRpcReq::ResolveLock(t, sts, cts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::Resolved(perc().resolve_lock(ten.tenant_id, tid, sts, cts, &ks).await?)) }
@@ -462,7 +471,8 @@ afns! {
                     bail_if!(cur < rts, DbError::ReplicaStale { local_lsn: cur, required_lsn: rts });
                 }
                 chk_gc_sp(store.as_ref(), rts)?;
-                dispatch_read_op(&rt, tenant, db, rts, op).await
+                let resp = dispatch_read_op(&rt, tenant, db, rts, op).await?;
+                when!(rt.role == NodeRole::Primary => store.ensure_external_read_durable(store.visible_lsn()).await?); Ok(resp)
             }
         }
     }
@@ -480,7 +490,7 @@ afns! {
                 let b = match crate::server::read_body_limited(body, MAX_DIST_RPC_BYTES as usize).await { Ok(b) => b, Err(code) => return code.into_response() };
                 async {
                     let req = bincode_decode_rpc(&b)?;
-                    if matches!(&req, DistRpcReq::ExecPrewrite(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LoadGeneration(..)
+                    if matches!(&req, DistRpcReq::ExecPrewrite(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::LoadGeneration(..)
                         | DistRpcReq::Commit2pc(..) | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..)
                         | DistRpcReq::CheckTxnStatus(..) | DistRpcReq::CheckSecondaries(..))
                         && let Some(p) = &st.current_runtime().primary_storage

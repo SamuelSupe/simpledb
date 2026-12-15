@@ -58,7 +58,7 @@ impl MemTable {
             let ik = Ik::new(uk, ts);
             let d = ik.as_bytes().len() + val.approx_len() + 32;
             self.insert_entry(ik, val);
-            (self.1.fetch_add(d, RLX), self.4[0].fetch_max(seq, RLX), self.4[1].fetch_max(ts, RLX));
+            self.1.fetch_add(d, RLX); self.4[0].fetch_max(seq, RLX); self.4[1].fetch_max(ts, RLX);
         }
         pub(crate) fn add_tenant_bytes_batch(&self, deltas: impl IntoIterator<Item = (Tid, u64)>) {
             let mut g = self.3.lock();
@@ -200,7 +200,7 @@ impl MemTable {
             max_ts = max_ts.max(ts);
             next.insert_entry(ik, val);
         }
-        (next.1.store(bytes, RLX), next.4[1].store(max_ts, RLX));
+        next.1.store(bytes, RLX); next.4[1].store(max_ts, RLX);
         when!(max_ts > 0 =>
             next.4[0].store(self.max_wal_seq(), RLX); next.4[2].store(self.max_commit_ms(), RLX));
         when!(!td.is_empty() => next.add_tenant_bytes_batch(td));

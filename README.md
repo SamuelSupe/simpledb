@@ -4,9 +4,9 @@
 
 ### Cloud-Native, Multi-Tenant OLTP SQL & JSON Database on Object Storage
 
-*Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
+*Written in Rust (Edition 2024) · Multi-Cloud Object-Storage LSM · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v1.9.3-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.3)
+[![Release](https://img.shields.io/badge/release-v2.0.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.0.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -20,7 +20,7 @@
 
 ---
 
-**SimpleDB** is a stateless-compute, object-storage-native OLTP SQL database built from the ground up in Rust. Compute nodes (**Primary**, **Replica**, and **Multi-Cell Router**) share an immutable S3 / filesystem persistence layer via [Apache OpenDAL](https://opendal.apache.org/), delivering strong MVCC ACID transactions, causal Read-Your-Writes (`X-DB-Min-LSN`), millisecond lease failover, streaming point-in-time recovery (PITR), live cross-cell tenant migration, and an embedded SQL Workbench (**SimpleDB Studio**) — all in a single binary with zero external database dependencies.
+**SimpleDB** is a stateless-compute, object-storage-native OLTP SQL database built from the ground up in Rust. Compute nodes (**Primary**, **Replica**, **Multi-Cell Distributed Router**, and optional **TSO**) share an immutable S3 / filesystem persistence layer via [Apache OpenDAL](https://opendal.apache.org/), delivering single-cell and cross-shard MVCC ACID transactions (**Percolator 2PC + 1-RTT Async Commit + 1PC fast path**), horizontal table partitioning (`HASH` / `KEY` / `RANGE`) with online `SPLIT PARTITION`, global secondary/unique indexes, transparent distributed SQL, causal Read-Your-Writes (`X-DB-Min-LSN`), millisecond lease failover, streaming PITR, live cross-cell tenant migration, and an embedded SQL Workbench (**SimpleDB Studio**) — all in a single binary with zero external database dependencies.
 
 ## ✨ Highlights
 
@@ -36,23 +36,23 @@
       </ul>
     </td>
     <td width="50%" valign="top">
-      <h3>🔒 Orthogonal 3-Tier MVCC &amp; Locking</h3>
+      <h3>🔒 Orthogonal 3-Tier MVCC &amp; Cross-Shard 2PC</h3>
       <ul>
-        <li><b>3 Isolation Levels</b>: <code>ReadCommitted</code>, <code>RepeatableRead</code> (current-read DML &amp; locking <code>SELECT</code>), and <code>StrictSnapshot</code> (exact write-write SI conflict detection).</li>
-        <li><b>Two-Phase Unlocked Pre-Filtering</b> with provisional lock release on predicate miss.</li>
-        <li><b>64-Shard Tenant-Partitioned Deadlock Detection</b>, undo-log spill-to-disk, and nested SQL <code>SAVEPOINT</code>.</li>
-        <li><b>Non-Blocking Online <code>CREATE INDEX</code></b> with cursor-paginated backfill &amp; automatic crash recovery.</li>
+        <li><b>3 Isolation Levels</b>: <code>ReadCommitted</code> (including per-key <code>conflict_ts</code> in multi-statement distributed txns), <code>RepeatableRead</code> (current-read DML &amp; locking <code>SELECT</code>), and <code>StrictSnapshot</code> (exact write-write SI conflict detection).</li>
+        <li><b>Native Cross-Shard Percolator 2PC &amp; Async Commit</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), 1PC single-cell fast commits, 1-RTT Async Commit, interactive global txns (<code>gtx:</code>), cross-router idempotent replay &amp; automatic orphan lock recovery.</li>
+        <li><b>Horizontal Partitioning &amp; Global Indexes</b>: <code>PARTITION BY HASH/KEY/RANGE</code>, <code>PARTITION GROUP</code> colocation, online <code>SPLIT PARTITION</code>, zero-copy clipped SST splits, auto-rebalance &amp; <code>CREATE GLOBAL [UNIQUE] INDEX</code>.</li>
+        <li><b>64-Shard Deadlock Detection &amp; Online DDL</b>: Undo-log spill-to-disk, nested SQL <code>SAVEPOINT</code>, and non-blocking online <code>CREATE INDEX</code> with crash recovery.</li>
       </ul>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>⚡ True CBO SQL &amp; JSONB Engine</h3>
+      <h3>⚡ True CBO, Distributed SQL &amp; JSONB Engine</h3>
       <ul>
+        <li><b>Transparent Global SQL</b>: Partition pruning, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>GROUP BY</code>/<code>HAVING</code>), distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; broadcast/shuffle <code>JOIN</code>s, and <code>EXPLAIN DISTRIBUTED</code>.</li>
         <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
-        <li><b>Correlated Subquery Unnesting</b>: Automatic decorrelation for <code>EXISTS</code>/<code>NOT EXISTS</code>, <code>IN</code>/<code>NOT IN</code> (3-valued <code>NULL</code> safe), and correlated scalar aggregates.</li>
-        <li><b>High-Frequency MySQL Parity</b>: Multi-table <code>UPDATE/DELETE ... JOIN</code>, online <code>ALTER TABLE</code> (<code>MODIFY</code>/<code>CHANGE</code>/<code>DROP</code>/<code>RENAME COLUMN</code>/<code>RENAME INDEX</code>), <code>RETURNING</code>, full <code>INFORMATION_SCHEMA</code> &amp; <code>SHOW</code> views, and server-side Prepared Statements (SQL &amp; HTTP).</li>
-        <li><b>Semi-Structured JSONB &amp; FastPlan</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
+        <li><b>Correlated Subquery Unnesting &amp; MySQL Parity</b>: Automatic decorrelation, multi-table <code>UPDATE/DELETE ... JOIN</code>, multi-statement SQL scripts, online <code>ALTER TABLE</code>, <code>RETURNING</code>, full <code>INFORMATION_SCHEMA</code>, and Prepared Statements.</li>
+        <li><b>Semi-Structured JSONB &amp; 100× Fast Paths</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -78,28 +78,30 @@ flowchart TB
         Studio["SimpleDB Studio (/ui)\n& simpledb-cli"]
     end
 
-    subgraph Routing["Multi-Cell Routing Layer"]
-        Router["simpledb router\nRYW (X-DB-Min-LSN) · X-DB-Readonly · Streaming Proxy\nPersistent Topology · Per-Cell HA Lease Watchers"]
+    subgraph Routing["Multi-Cell Distributed Routing & Coordination"]
+        Router["simpledb router (--distributed)\nGlobal SQL Planner · Percolator 2PC / Async Commit · Global Catalog\nRYW (X-DB-Min-LSN / X-DB-Global-Ts) · Multi-Cell Topology & HA Watch"]
+        TSO["simpledb tso (Embedded / Standalone / etcd)\nMonotonic Global HLC Timestamps"]
     end
 
-    subgraph Cell["Compute Cell (Stateless Compute)"]
-        Primary["simpledb primary\nCBO · Hash/Merge/INLJ · Unnesting · Prepared Cache\nMVCC 3-Tier Isolation · QoS · RBAC/OIDC · Group-Commit WAL"]
-        Replica1["simpledb replica 1\nHybrid SSE Push + Pull · L1/L2 Cache"]
+    subgraph Cell["Compute Cell 1..N (Stateless Compute)"]
+        Primary["simpledb primary\nPercolator MVCC · CBO · Hash/Merge/INLJ · Prepared Cache\n3-Tier Isolation · QoS · RBAC/OIDC · Group-Commit WAL"]
+        Replica1["simpledb replica 1\nHybrid SSE Push + Pull · SafeTs Replica Reads · L1/L2 Cache"]
         Replica2["simpledb replica 2\nAuto-Promote Standby · Time-Travel Reads"]
     end
 
     subgraph Storage["Shared Persistence & Coordination"]
-        ObjStore[("Object Storage (Apache OpenDAL 0.59)\nS3 · GCS · Azure Blob · OSS · R2 · LocalFS · Memory\nMulti-Level SSTables (L0-L4) · WAL · Manifest · router/topology")]
+        ObjStore[("Object Storage (Apache OpenDAL 0.59)\nS3 · GCS · Azure Blob · OSS · R2 · LocalFS · Memory\nMulti-Level SSTables (L0-L4) · Zero-Copy Split Clips · WAL · Manifest")]
         Coord["Coordinator (Pluggable)\nObjectStore CAS or etcd v3 (Full / LeaseOnly)"]
     end
 
     SDK & Studio -->|"HTTP/1.1 & HTTP/2 · TLS 1.3 / mTLS"| Router
-    Router -->|"Writes · Txns · Primary Reads"| Primary
+    Router <-->|"GlobalTs Alloc / Advance"| TSO
+    Router -->|"2PC / 1PC · Writes · Txns · Primary Reads"| Primary
     Router -->|"Read-Only · X-DB-Min-LSN · X-DB-As-Of-LSN"| Replica1 & Replica2
     Primary -.->|"SSE WAL Push"| Replica1 & Replica2
     Primary -->|"WAL · Flush · Leveled Compaction"| ObjStore
     Replica1 & Replica2 -->|"Lazy Block Range-Gets"| ObjStore
-    Router <-->|"Topology Sync & Lease Watch"| ObjStore & Coord
+    Router <-->|"Topology, Global Catalog & Lease Watch"| ObjStore & Coord
     Primary & Replica2 <-->|"HA Lease & Manifest CAS"| Coord
 ```
 
@@ -107,7 +109,7 @@ flowchart TB
 
 ## 🚀 Quick Start
 
-For Linux, download the [v1.9.3 release](https://github.com/SamuelSupe/simpledb/releases/tag/v1.9.3) for AMD64 or ARM64 and its `SHA256SUMS` file. Run `sha256sum --ignore-missing -c SHA256SUMS` in the download directory. Once your archive reports `OK`, extract it and run the commands in step 2 from the extracted directory with `./simpledb` in place of `./target/release/simpledb`.
+For Linux, download the [v2.0.0 release](https://github.com/SamuelSupe/simpledb/releases/tag/v2.0.0) for AMD64 or ARM64 and its `SHA256SUMS` file. Run `sha256sum --ignore-missing -c SHA256SUMS` in the download directory. Once your archive reports `OK`, extract it and run the commands in step 2 from the extracted directory with `./simpledb` in place of `./target/release/simpledb`.
 
 ### Prerequisites
 
@@ -242,7 +244,7 @@ SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize o
 
 ```bash
 # Build container image
-docker build -t simpledb:v1.9.3 .
+docker build -t simpledb:v2.0.0 .
 
 # Option A: Pure S3 (ObjectStore Lease HA, zero external coordinator)
 kubectl apply -k deploy/k8s/overlays/s3-only
@@ -257,18 +259,19 @@ See [`deploy/k8s/README.md`](deploy/k8s/README.md) for configuration, EKS IRSA /
 
 ## 📦 Workspace Architecture
 
-SimpleDB is cleanly factored into **10 focused Rust crates** plus embedded Studio UI and 5 zero-dependency SDKs:
+SimpleDB is cleanly factored into **11 focused Rust crates** (~46.4K core LOC — 50% leaner than v1.9) plus embedded Studio UI and 5 zero-dependency SDKs:
 
 | Crate | Responsibilities |
 |---|---|
-| [`simpledb-common`](crates/simpledb-common) | Mem-comparable key/datum codecs, binary JSONB engine, compiled JSON Schema validator (`O(\|P\|·\|T\|)` regex), `NodeFileConfig`, TLS & error types |
-| [`simpledb-storage`](crates/simpledb-storage) | S3/FS/Memory LSM engine (MemTable, LZ4/CRC32 SSTables, Bloom filters, L1+L2 sharded cache), streaming K-Way merge, multi-level Leveled Compaction (`L0–L4`), WAL (`SMDBWAL2`), streaming PITR, ObjectStore & etcd v3 coordinators |
+| [`simpledb-common`](crates/simpledb-common) | Mem-comparable key/datum codecs, binary JSONB engine, compiled JSON Schema validator (`O(\|P\|·\|T\|)` regex), `GlobalTs`, `NodeFileConfig`, TLS & error types |
+| [`simpledb-tso`](crates/simpledb-tso) | Monotonic Hybrid Logical Clock Global Timestamp Oracle (`TsoServer`, `TsoWindowBackend`) for distributed snapshots, Percolator 2PC, and Async Commit |
+| [`simpledb-storage`](crates/simpledb-storage) | S3/FS/Memory LSM engine (MemTable, LZ4/CRC32 SSTables, Bloom filters, L1+L2 sharded cache), Percolator MVCC (`CellLockTable`), zero-copy clipped split SSTs, streaming K-Way merge, Leveled Compaction (`L0–L4`), WAL (`SMDBWAL4`), streaming PITR, ObjectStore & etcd v3 coordinators |
 | [`simpledb-txn`](crates/simpledb-txn) | 3-tier MVCC transaction manager, 64-shard tenant-partitioned lock & deadlock manager, two-phase provisional locking, undo-log spill-to-disk, nested `SAVEPOINT`, TTL idempotency store |
-| [`simpledb-catalog`](crates/simpledb-catalog) | Per-tenant epoch-isolated `moka` schema catalog, zero-I/O cached `TenantRegistry`, historical `as_of_lsn` snapshots, views, triggers, sequences, JSON path dictionary |
-| [`simpledb-sql`](crates/simpledb-sql) | MySQL-dialect SQL engine: multi-tenant compiled `FastPlan`, INLJ & empty-driving short-circuit, composite index prefix scans, covering JSON inverted indexes, FK cascades, online `CREATE INDEX` w/ orphan recovery, CTEs, window functions, `EXPLAIN` |
-| [`simpledb-server`](crates/simpledb-server) | HTTP/1.1 & HTTP/2 Axum server, TLS 1.3 / mTLS, Lease HA auto-failover, cursor-paginated live migration, SSE WAL push, `TxToken` fencing, audit sinks, OTel tracing, Prometheus metrics, `/v1/schema`, `/v1/docs`, `/ui` |
-| [`simpledb-router`](crates/simpledb-router) | Persistent multi-cell topology router (`router/topology.json`), per-cell HA Lease Watchers, streaming proxy, RYW (`X-DB-Min-LSN`), `X-DB-Readonly` fast path, monotonic primary term fencing |
-| [`simpledb-bin`](crates/simpledb-bin) | Unified server CLI binary (`standalone`, `primary`, `replica`, `router`, `pitr`, `coord-bootstrap`, `bench-inproc`) |
+| [`simpledb-catalog`](crates/simpledb-catalog) | Per-tenant epoch-isolated `moka` schema catalog, distributed `GlobalCatalogCache` & partition specs (`HASH`/`KEY`/`RANGE`), etcd/bootstrap access control, zero-I/O `TenantRegistry`, views, triggers, sequences |
+| [`simpledb-sql`](crates/simpledb-sql) | MySQL-dialect SQL engine: distributed query planner & partial aggregator, multi-tenant compiled `FastPlan`, INLJ & Hash/Merge joins, covering JSON inverted indexes, FK cascades, online `CREATE INDEX`, CTEs, window functions, `EXPLAIN` / `EXPLAIN DISTRIBUTED` |
+| [`simpledb-server`](crates/simpledb-server) | HTTP/1.1 & HTTP/2 Axum server, unified binary distributed RPC (`/internal/dist/rpc`), bootstrap `CellControl`, TLS 1.3 / mTLS, Lease HA auto-failover, live migration, SSE WAL push, `TxToken` fencing, audit sinks, OTel, Prometheus, `/v1/schema`, `/v1/docs`, `/ui` |
+| [`simpledb-router`](crates/simpledb-router) | Persistent multi-cell topology router, distributed 2PC / Async Commit / 1PC coordinator, global SQL executor, online `SPLIT PARTITION`, auto-rebalance, distributed PITR archive/restore, HA Lease Watchers, RYW (`X-DB-Min-LSN` / `X-DB-Global-Ts`) |
+| [`simpledb-bin`](crates/simpledb-bin) | Unified server CLI binary (`standalone`, `primary`, `replica`, `router`, `tso`, `pitr`, `wal-export`, `coord-bootstrap`, `bench-inproc`) |
 | [`simpledb-cli`](crates/simpledb-cli) | Interactive SQL shell, pinned-snapshot paginated SQL/JSONL `dump` (atomic publish) & idempotent `load`, HTTP OLTP benchmark runner |
 | [`simpledb-sdk`](crates/simpledb-sdk) | Official Rust client SDK with automatic RYW tracking, idempotent retries, RAII transactions & mTLS |
 
@@ -294,7 +297,8 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 |---|---|
 | `X-DB-Tenant` / `X-DB-Database` | Multi-tenant namespace and database routing |
 | `X-DB-Min-LSN` / `X-DB-As-Of-LSN` | Causal Read-Your-Writes barrier & MVCC time-travel snapshot reads |
-| `X-DB-LSN` / `X-DB-Durable-LSN` | Visible commit LSN & confirmed object-storage durable LSN returned on responses |
+| `X-DB-LSN` / `X-DB-Durable-LSN` / `X-DB-Global-Ts` | Visible commit LSN, confirmed durable LSN, and distributed GlobalTs watermark returned on responses |
+| `POST /v1/router/distributed/rebalance` · `.../backup` · `.../restore` | Distributed partition rebalancing (dry-run & execute) and cross-cell MVCC PITR archive/restore |
 | `X-DB-Tenant-Suspended` | Set to `1` on `403 TenantSuspended` responses so multi-cell Routers selectively trigger cross-cell topology sync without reacting to RBAC/ReadOnly `403`s |
 | `X-DB-Readonly: 1` | Fast-path read-only routing hint allowing Router to dispatch to replicas without SQL body parsing |
 | `X-Tx-Id` / `Idempotency-Key` | Cell- and epoch-validated transaction token & exactly-once write replay key |
@@ -311,7 +315,7 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 
 ## 🧪 Development, Testing & Benchmarks
 
-SimpleDB ships with **360+ unit, property-based (`proptest`), and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
+SimpleDB ships with **510+ unit, property-based (`proptest`), distributed 2PC chaos, and end-to-end cluster tests** plus GitHub Actions CI (`.github/workflows/ci.yml`) running live **etcd v3**, **MinIO S3**, **Studio UI**, and **Go/Python/TypeScript/Java SDK** E2E suites:
 
 ```bash
 # Strict lint check (zero warnings enforced)
@@ -341,7 +345,19 @@ simpledb wal-export --storage file:///path/to/private-volume
 
 ---
 
-## 📋 What's New in v1.9.3
+## 📋 What's New in v2.0.0
+
+- **Horizontal Table Partitioning & Online Resharding**: Partition large single tables across multiple Cells with `PARTITION BY HASH / KEY / RANGE`, `PARTITION GROUP` colocation, online `ALTER TABLE ... SPLIT PARTITION`, zero-copy clipped SST snapshots, `SHOW PARTITIONS`, and automatic/manual rebalancing (`POST /v1/router/distributed/rebalance`).
+- **Native Cross-Shard Percolator 2PC + 1-RTT Async Commit + Global TSO**: New `simpledb-tso` monotonic HLC oracle, single-cell 1PC fast commits, 1-RTT Async Commit, interactive distributed transactions (`gtx:`) across `REPEATABLE READ` / `READ COMMITTED` / `STRICT SNAPSHOT`, cross-router `Idempotency-Key` replay, and automatic orphan lock recovery.
+- **Transparent Global SQL & Global Secondary Indexes**: `CREATE GLOBAL [UNIQUE] INDEX` with online backfill & atomic 2PC maintenance, partition pruning, two-stage distributed `COUNT/SUM/AVG/MIN/MAX/GROUP BY/HAVING`, distributed `DISTINCT`/`ORDER BY`/`LIMIT`/`OFFSET`, colocated & shuffle `JOIN`s, `EXPLAIN DISTRIBUTED`, and distributed PITR backup/restore.
+- **50% Leaner Codebase & 100× Hot-Path Acceleration**: Streamlined core Rust engine from `92,940` LOC down to `46,456` LOC while achieving up to **152×** faster `mvcc_get`, **6,800×** faster `GlobalCatalogCache::refresh`, **986×** faster lock-table range snapshots, and **40×** faster Router+Cell SQL planning.
+- **9 Rounds of P0/P1 Stability, Security & Chaos Hardening**: End-to-end durability fences on distributed primary reads, durable lease barriers for non-etcd bootstrap cells, Async-Commit TSO-failure rollback safety, strict `max_storage_bytes` enforcement across local & distributed updates, per-session OOM bounds, and **512 workspace tests** + live multi-process chaos drills ([`docs/PREPRODUCTION.md`](docs/PREPRODUCTION.md)).
+
+See the [Distributed Partitioning & 2PC Guide](docs/USER_GUIDE_EN.md#10-distributed-partitioning-cross-shard-2pc--global-sql-v20) ([中文指南](docs/USER_GUIDE.md#10-分布式分区表跨分片-2pc-事务与全局-sqlv20)) and [CHANGELOG.md](CHANGELOG.md) for full details and upgrade steps.
+
+---
+
+## 📋 Highlights from v1.9.3
 
 - Send up to 4096 semicolon-separated statements in one `POST /v1/query` request. The server executes them in order and preserves semicolons inside strings, quoted identifiers and comments.
 - Fetch a page and its total count in one request. Read the ordered `results` array or use Python DB-API `cursor.nextset()`. Single statements keep their existing response format.

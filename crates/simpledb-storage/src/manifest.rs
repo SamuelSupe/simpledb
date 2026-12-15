@@ -43,7 +43,7 @@ impl SstClipMeta {
         pub fn data_bounds(&self) -> Option<([u8; 15], [u8; 15])> {
             let cs = self.clip_start.as_deref().filter(|c| c.len() >= 14)?;
             let (mut ds, mut de) = ([0u8; 15], [0u8; 15]);
-            (ds[..14].copy_from_slice(&cs[..14]), de[..14].copy_from_slice(&cs[..14]));
+            ds[..14].copy_from_slice(&cs[..14]); de[..14].copy_from_slice(&cs[..14]);
             (ds[14], de[14]) = (DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_DATA + 1);
             Some((ds, de))
         }

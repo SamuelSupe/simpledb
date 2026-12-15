@@ -119,7 +119,7 @@ macro_rules! wb_fns {
         wb_fns!($s; $($rest)*);
     };
     ($s:ident; mut $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
-        $v fn $n(&mut $s $(, $a: $t)*) $(-> $r)? { $b }
+        #[allow(clippy::possible_missing_else)] $v fn $n(&mut $s $(, $a: $t)*) $(-> $r)? { $b }
         wb_fns!($s; $($rest)*);
     };
     ($s:ident; own $v:vis fn $n:ident() -> $r:ty => $b:expr; $($rest:tt)*) => {

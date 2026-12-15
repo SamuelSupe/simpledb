@@ -51,7 +51,7 @@ fn with_cnt<R>(
     if let Some(c) = m.get(&tid) {
         f(&c)
     } else {
-        f(&*m.entry(tid).or_insert_with(|| AtomicU32::new(0)))
+        f(&m.entry(tid).or_insert_with(|| AtomicU32::new(0)))
     }
 }
 
@@ -149,7 +149,7 @@ pub(crate) struct TxnManagerInner {
 macro_rules! mgr_fns {
     ($s:ident;) => {};
     ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
-        $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
+        #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
         mgr_fns!($s; $($rest)*);
     };
     ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
@@ -158,10 +158,12 @@ macro_rules! mgr_fns {
     };
 }
 
+type CommitOpt = Option<(Durability, DbResult<TxCommitPayload>)>;
+
 impl TxnManagerInner {
     mgr_fns! { self;
         fn scoped_storage(tid: TenantId) -> TenantScopedStorage => TenantScopedStorage::new(self.engine.clone(), tid);
-        fn encode_idem_op(tid: TenantId, ik: &str, body: &Bytes) -> (Bytes, Bytes) => { let exp = (self.cfg.idempotency_ttl_secs > 0).then(|| now_unix_ms().saturating_add(self.cfg.idempotency_ttl_secs.saturating_mul(1_000))).unwrap_or(0); (encode_idem_key(tid, ik), encode_idem_value(exp, body)) };
+        fn encode_idem_op(tid: TenantId, ik: &str, body: &Bytes) -> (Bytes, Bytes) => { let exp = if self.cfg.idempotency_ttl_secs > 0 { now_unix_ms().saturating_add(self.cfg.idempotency_ttl_secs.saturating_mul(1_000)) } else { 0 }; (encode_idem_key(tid, ik), encode_idem_value(exp, body)) };
         pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() { self.lock_mgr.release_all(t.1, held); } self.release_tracking(t); };
         fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
         fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
@@ -233,13 +235,7 @@ impl TxnManagerInner {
         tx: &mut Transaction,
         interactive: bool,
         commit: Option<(Durability, Option<(String, Bytes)>)>,
-    ) -> (
-        TxTrack,
-        Lsn,
-        LockGuard,
-        TrackGuard,
-        Option<(Durability, DbResult<TxCommitPayload>)>,
-    ) {
+    ) -> (TxTrack, Lsn, LockGuard, TrackGuard, CommitOpt) {
         let (t, max_rts) = (
             tx.track(interactive),
             tx.max_observed_read_ts().max(tx.read_ts),

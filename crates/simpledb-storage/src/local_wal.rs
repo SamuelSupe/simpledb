@@ -110,7 +110,7 @@ impl LocalWal {
         let (objs, path, trans) = (root.join(OBJECTS), root.join("wal"), root.join(TRANS));
         if root.join(PREVIEW).try_exists()? {
             bail_if!(objs.try_exists()?, inv("conflicting append WAL volume formats"));
-            (fs::rename(root.join(PREVIEW), &objs)?, lock.sync_all()?);
+            fs::rename(root.join(PREVIEW), &objs)?; lock.sync_all()?;
         }
         if !objs.try_exists()? {
             bail_if!(path.try_exists()? && !path.is_dir(), inv("unexpected wal file"));
@@ -124,13 +124,13 @@ impl LocalWal {
             }
             let p = OpenOptions::new().write(true).create(true).truncate(false).open(&trans)?;
             bail_if!(p.metadata()?.len() != 0, inv("nonempty WAL transition file"));
-            (p.sync_all()?, lock.sync_all()?);
+            p.sync_all()?; lock.sync_all()?;
             pick!(path.is_dir() => fs::rename(&path, &objs)? ; fs::create_dir(&objs)?);
             lock.sync_all()?;
         }
         when!(!path.try_exists()? => fs::rename(&trans, &path)?; lock.sync_all()?);
         let log = active_opts().open(path)?;
-        (log.sync_all()?, lock.sync_all()?);
+        log.sync_all()?; lock.sync_all()?;
         let mut s = Self {
             root: root.to_owned(), volume_lock: lock, log, entries: BTreeMap::new(),
             packs: BTreeMap::new(), length: 0, failed: false,
@@ -172,7 +172,7 @@ impl LocalWal {
             }
             when!(let Some(seq) = tail, self.obj(seq).try_exists()? || self.pack_overlaps(seq, seq).is_some() =>
                 return Err(inv("torn WAL frame already published")));
-            (self.log.set_len(good)?, self.log.sync_all()?);
+            self.log.set_len(good)?; self.log.sync_all()?;
         }
         self.length = good;
         ret_if!(self.entries.is_empty(), self.log.rewind());
@@ -200,7 +200,7 @@ impl LocalWal {
     fn replace_active(&mut self) -> io::Result<()> {
         let tmp = self.root.join(".smdb_tmp_next_wal");
         let next = active_opts().create(true).truncate(true).open(&tmp)?;
-        (next.sync_all()?, fs::rename(tmp, self.root.join("wal"))?, self.volume_lock.sync_all()?);
+        next.sync_all()?; fs::rename(tmp, self.root.join("wal"))?; self.volume_lock.sync_all()?;
         (self.log, self.length) = (next, 0);
         self.entries.clear();
         Ok(())
@@ -209,7 +209,7 @@ impl LocalWal {
         let &first = some_or!(self.entries.first_key_value() => return Ok(())).0;
         let (last, dir) = (*self.entries.last_key_value().unwrap().0, self.root.join(OBJECTS));
         let path = dir.join(format!("{PACK_PFX}{first:020}_{last:020}"));
-        (fs::hard_link(self.root.join("wal"), &path)?, File::open(&dir)?.sync_all()?);
+        fs::hard_link(self.root.join("wal"), &path)?; File::open(&dir)?.sync_all()?;
         let mut off = 0u64;
         let frames = self.entries.values().map(|v| {
             let r = FrameRef(off + HEADER as u64, v.len(), crc32fast::hash(v));
@@ -287,13 +287,13 @@ impl LocalWal {
                 let tmp = dir.join(format!(".smdb_tmp_append_{seq}"));
                 let _ = rm_opt(&tmp)?;
                 let mut f = File::create_new(&tmp)?;
-                (f.write_all(&bytes)?, f.sync_data()?);
+                f.write_all(&bytes)?; f.sync_data()?;
                 staged.push((tmp, path));
             }
         }
         let d = File::open(dir)?;
         for (tmp, path) in staged { fs::rename(tmp, path)?; }
-        (d.sync_all()?, fs::remove_file(&pack.path)?, d.sync_all()?);
+        d.sync_all()?; fs::remove_file(&pack.path)?; d.sync_all()?;
         self.packs.remove(&first);
         Ok(())
     }
@@ -309,7 +309,7 @@ impl LocalWal {
         let mut s = Self::open_locked(root, lock)?;
         while let Some((&f, _)) = s.packs.first_key_value() { s.unpack(f)?; }
         for (a, b) in [(root.join("wal"), root.join(TRANS)), (root.join(OBJECTS), root.join("wal"))] {
-            (fs::rename(a, b)?, s.volume_lock.sync_all()?);
+            fs::rename(a, b)?; s.volume_lock.sync_all()?;
         }
         fs::remove_file(root.join(TRANS))?;
         s.volume_lock.sync_all()

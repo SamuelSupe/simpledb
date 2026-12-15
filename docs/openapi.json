@@ -3,7 +3,7 @@
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
     "version": "2.0.0",
-    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
+    "description": "Cloud-native multi-tenant MySQL-compatible OLTP & semi-structured JSON database over HTTP/2 JSON with multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2), horizontal table partitioning (HASH/KEY/RANGE), native cross-shard Percolator 2PC & Async Commit, global secondary/unique indexes, transparent distributed SQL, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, Lease HA auto-failover, online DDL, PITR, and live multi-cell tenant migration."
   },
   "servers": [
     { "url": "/", "description": "Current SimpleDB Server or Router" }

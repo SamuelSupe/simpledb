@@ -1,18 +1,16 @@
-use crate::{
-    busy_err,
-    server::{AppState, NodeRuntime, build_node_runtime},
-    skip_interval,
-};
-use crate::{
-    tls::{build_http_client, wait_shutdown},
-    with_bearer,
-};
+use crate::server::{AppState, NodeRuntime, build_node_runtime};
+use crate::tls::{build_http_client, wait_shutdown};
+use crate::{busy_err, skip_interval, with_bearer};
 use serde_json::json;
 use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, StorageConfig};
 use simpledb_common::{DbResult, NodeRole};
-use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage};
-use simpledb_storage::{StorageEngine, build_lease_backend};
-use std::sync::{Arc, atomic::Ordering};
+use simpledb_storage::{
+    ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage, StorageEngine, build_lease_backend,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::{
     sync::{mpsc, watch},
@@ -140,29 +138,36 @@ afns! {
         *state.ha_lease_handle.lock().await = Some(h);
         true
     }
-    async fn notify_router_primary(state: &AppState, ha: &HaConfig, adv: &str, term: u64) {
-        let Some(ref rurl) = ha.router_url else { return };
-        let Ok(cli) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return };
+    async fn notify_router_primary(state: &AppState, ha: &HaConfig, adv: &str, term: u64) -> bool {
+        let Some(ref rurl) = ha.router_url else { return true };
+        let Ok(cli) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return false };
         let url = format!("{}/v1/router/cells/{}/primary", rurl.trim_end_matches('/'), state.cell_id);
         for a in 0..5u32 {
+            ret_if!(state.ha_demoted.load(Ordering::Acquire), false);
             let req = cli.put(&url).timeout(Duration::from_secs(3)).json(&json!({"primary_url": adv, "term": term}));
             match with_bearer(req, ha.router_admin_token.as_deref()).send().await {
-                Ok(r) if r.status().is_success() => return,
+                Ok(r) if r.status().is_success() => return true,
                 Ok(r) => tracing::warn!(attempt = a, status = %r.status(), "HA router notify failed"),
                 Err(e) => tracing::warn!(attempt = a, "HA router notify failed: {e}"),
             }
             if a + 1 < 5 { tokio::time::sleep(Duration::from_millis(100u64 << a)).await; }
         }
+        false
     }
 }
 fns! {
+    fn try_notify_router(st: &AppState, ha: &HaConfig, adv: &str, term: u64, ok: &Arc<AtomicBool>, busy: &Arc<AtomicBool>) -> bool {
+        ret_if!(ok.load(Ordering::Acquire) || busy.swap(true, Ordering::AcqRel), false);
+        let (st, ha, adv, ok, busy) = (st.clone(), ha.clone(), adv.to_owned(), ok.clone(), busy.clone());
+        tokio::spawn(async move { if notify_router_primary(&st, &ha, &adv, term).await { ok.store(true, Ordering::Release); } busy.store(false, Ordering::Release); }); true
+    }
     pub(crate) fn spawn_primary_lease_loop(state: AppState, ha: HaConfig, adv: String, mut lease: ClaimedLease, coord: Arc<dyn LeaseBackend>, mut sd: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(async move {
             let ttl_ms = ha.lease_ttl_ms.max(600);
             let (fence_ttl, term) = (Duration::from_millis(ttl_ms).mul_f64(0.8), lease.record.term);
             state.ha_term.store(term, Ordering::Release);
-            let (st, hc, a2) = (state.clone(), ha.clone(), adv.clone());
-            tokio::spawn(async move { notify_router_primary(&st, &hc, &a2, term).await });
+            let (router_ok, notify_busy, mut last_notify) = (Arc::new(AtomicBool::new(ha.router_url.is_none())), Arc::new(AtomicBool::new(false)), Instant::now());
+            try_notify_router(&state, &ha, &adv, term, &router_ok, &notify_busy);
             let div = if lease.backend_lease_id.is_some() { 12 } else { 4 };
             let (mut tk, mut last_ok) = (skip_interval(Duration::from_millis((ttl_ms / div).max(100))), lease.claimed_at);
             while !*sd.borrow() {
@@ -198,7 +203,7 @@ fns! {
                             }
                         }.filter(|r| !matches!(r, Ok(true)) || rt.primary_storage.as_ref().is_none_or(|p| p.confirm_lease_renewal(started).is_ok()));
                         match ren {
-                            Some(Ok(true)) => last_ok = started,
+                            Some(Ok(true)) => { last_ok = started; when!(!router_ok.load(Ordering::Acquire) && last_notify.elapsed() >= Duration::from_secs(5) && try_notify_router(&state, &ha, &adv, term, &router_ok, &notify_busy) => last_notify = Instant::now()); }
                             Some(Err(e)) if Instant::now() < eff_dl(&coord, &lease, local) => tracing::warn!("HA lease renewal error: {e}"),
                             _ => { fence_primary(&state, &rt, &coord, &lease).await; return; }
                         }

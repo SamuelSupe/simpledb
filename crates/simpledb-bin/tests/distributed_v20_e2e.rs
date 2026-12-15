@@ -1194,7 +1194,7 @@ proptest! {
             });
 
             // Concurrent cross-shard transfers across 4 workers
-            let chunk_size = (transfers.len() + 3) / 4;
+            let chunk_size = transfers.len().div_ceil(4);
             let mut writers = Vec::new();
             for chunk in transfers.chunks(chunk_size.max(1)) {
                 let ops = chunk.to_vec();

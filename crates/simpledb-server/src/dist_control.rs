@@ -24,6 +24,7 @@ const CATALOG: &[u8] = b"\0dist/catalog";
 const WINDOW: &[u8] = b"\0dist/window";
 const SEALED_DDL: &[u8] = b"\0dist/sealed_ddl";
 const FLOOR: &[u8] = b"\0dist/gc";
+const LEASE_BARRIER: &[u8] = b"\0dist/lease_barrier";
 pub const ACCESS_TTL_SECS: u64 = 120;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ structs! {
     #[derive(Default, Serialize, Deserialize)]
     struct Directory { binding: Option<(String, String)>, version: u64, next: u32, tables: BTreeMap<String, GlobalTableMeta>, refs: BTreeMap<String, BTreeSet<String>>, #[serde(default)] history: (u64, u64), #[serde(default)] ddl: Option<DdlJob> }
     #[derive(Default)]
-    struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)> }
+    struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)>, persisted_until_ms: u64, persisted_min_ts: u64, restored_until_ms: u64, restored_min_ts: u64 }
     #[derive(Default)]
     pub(crate) struct CellControl { directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
 }
@@ -71,6 +72,12 @@ afns! {
     }
     async fn load_dir(eng: &dyn StorageEngine) -> DbResult<Directory> {
         match eng.get_raw(CATALOG, eng.visible_lsn()).await? { Some(b) => serde_json::from_slice(&b).map_err(cor_err), None => Ok(Directory::default()) }
+    }
+    async fn load_barrier(eng: &dyn StorageEngine) -> DbResult<(u64, u64)> { match eng.get_raw(LEASE_BARRIER, eng.visible_lsn()).await? { Some(b) => { let v = u128::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid lease barrier"))?); Ok(((v >> 64) as u64, v as u64)) } None => Ok((0, 0)) } }
+    async fn sync_barrier(eng: &dyn StorageEngine, reg: &mut Leases, now_ms: u64, ts: u64) -> DbResult<()> {
+        let need = now_ms.saturating_add(ACCESS_TTL_SECS * 1000) > reg.persisted_until_ms || (ts > 0 && (reg.persisted_min_ts == 0 || ts < reg.persisted_min_ts)); ret_if!(!need, Ok(()));
+        let (u, m) = (reg.persisted_until_ms.max(now_ms.saturating_add((ACCESS_TTL_SECS + 5) * 1000)), reg.pins.values().map(|v| v.0).chain(reg.requests.values().map(|r| r.0)).chain([reg.restored_min_ts, ts]).filter(|&v| v > 0).min().unwrap_or(0));
+        put(eng, LEASE_BARRIER, ((u128::from(u) << 64) | u128::from(m)).to_be_bytes().to_vec().into()).await?; (reg.persisted_until_ms, reg.persisted_min_ts) = (u, m); Ok(())
     }
     pub(crate) async fn seal_ddl(eng: &dyn StorageEngine, id: u64, loading: bool) -> DbResult<()> {
         let sealed = load_u64(eng, SEALED_DDL).await?;
@@ -103,15 +110,19 @@ impl CellControl {
         }
     }
     afns! {
+        pub(crate) async fn clear_idle_barrier(&self, rt: &NodeRuntime) {
+            let (mut reg, now) = (self.leases.lock().await, Instant::now()); reg.pins.retain(|_, (_, e)| *e > now); reg.requests.retain(|_, (_, e, _)| *e > now);
+            if reg.pins.is_empty() && reg.requests.is_empty() && reg.restored_until_ms <= now_unix_ms() && reg.persisted_until_ms > 0 { let _ = put(rt.sql.storage().as_ref(), LEASE_BARRIER, Bytes::from_static(&[0u8; 16])).await; (reg.persisted_until_ms, reg.persisted_min_ts) = (0, 0); }
+        }
         async fn exec_lease(&self, eng: &dyn StorageEngine, cmd: Control) -> DbResult<DistRpcResp> {
             let (mut reg, now) = (self.leases.lock().await, Instant::now());
-            reg.pins.retain(|_, (_, end)| *end > now);
-            reg.requests.retain(|_, (_, end, _)| *end > now);
+            reg.pins.retain(|_, (_, end)| *end > now); reg.requests.retain(|_, (_, end, _)| *end > now);
             when!(reg.pending_exclusive.as_ref().is_some_and(|(_, t)| *t <= now) => reg.pending_exclusive = None);
             let floor = match reg.floor {
                 Some(f) => f,
-                None => { let f = load_u64(eng, FLOOR).await?; reg.floor = Some(f); f }
+                None => { let (f, (u, m)) = (load_u64(eng, FLOOR).await?, load_barrier(eng).await?); (reg.floor, reg.persisted_until_ms, reg.persisted_min_ts, reg.restored_until_ms, reg.restored_min_ts) = (Some(f), u, m, u, m); f }
             };
+            let now_ms = now_unix_ms(); when!(reg.restored_until_ms <= now_ms => (reg.restored_until_ms, reg.restored_min_ts) = (0, 0));
             let end = now + Duration::from_secs(ACCESS_TTL_SECS);
             let valid = |ts: u64| (ts > floor).then_some(()).ok_or_else(|| DbError::TransactionAborted("snapshot already collected".into()));
             match cmd {
@@ -120,7 +131,7 @@ impl CellControl {
                     if let Some(ts) = snapshot { valid(ts)?; }
                     let (has_excl, other_waiter) = (reg.requests.values().any(|v| v.2), reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k != &key));
                     if exclusive {
-                        bail_if!(has_excl || other_waiter, conflict_err("distributed DDL in progress"));
+                        bail_if!(has_excl || other_waiter || reg.restored_until_ms > now_ms, conflict_err("distributed DDL in progress"));
                         if !reg.requests.is_empty() {
                             reg.pending_exclusive = Some((key, now + Duration::from_secs(5)));
                             return Err(conflict_err("distributed DDL in progress"));
@@ -133,20 +144,19 @@ impl CellControl {
                         Some(d) => (d.version, d.ddl.is_some()),
                         None => { let d = load_dir(eng).await?; (d.version, d.ddl.is_some()) }
                     };
-                    when!(exclusive && reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k == &key) => reg.pending_exclusive = None);
+                    sync_barrier(eng, &mut reg, now_ms, lb).await?; when!(exclusive && reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k == &key) => reg.pending_exclusive = None);
                     reg.requests.insert(key, (lb, end, exclusive));
                     Ok(DistRpcResp::Registered(floor, ver, pend))
                 }
-                Control::Pin(key, ts) => { valid(ts)?; reg.pins.insert(key, (ts, end)); Ok(DistRpcResp::Ok(floor, 0)) }
+                Control::Pin(key, ts) => { valid(ts)?; sync_barrier(eng, &mut reg, now_ms, ts).await?; reg.pins.insert(key, (ts, end)); Ok(DistRpcResp::Ok(floor, 0)) }
                 Control::Leave(key) => {
-                    reg.pins.remove(&key);
-                    reg.requests.remove(&key);
+                    reg.pins.remove(&key); reg.requests.remove(&key);
                     when!(reg.pending_exclusive.as_ref().is_some_and(|(k, _)| k == &key) => reg.pending_exclusive = None);
                     Ok(DistRpcResp::Ok(floor, 0))
                 }
                 Control::Gc(cand) => {
                     reg.last_proposal = reg.last_proposal.max(cand);
-                    let min = reg.pins.values().map(|v| v.0).chain(reg.requests.values().map(|r| r.0)).min().unwrap_or(u64::MAX);
+                    let min = reg.pins.values().map(|v| v.0).chain(reg.requests.values().map(|r| r.0)).chain((reg.restored_until_ms > now_ms && reg.restored_min_ts > 0).then_some(reg.restored_min_ts)).min().unwrap_or(u64::MAX);
                     let next = cand.min(min.saturating_sub(1)).max(floor);
                     if next > floor { put_u64(eng, FLOOR, next).await?; reg.floor = Some(next); }
                     Ok(DistRpcResp::Ok(next, 0))
@@ -161,10 +171,7 @@ impl CellControl {
                 Control::Allocate(_, w) | Control::Advance(_, w) => {
                     let srv = self.clock.get_or_try_init(|| TsoServer::start(Arc::new(Window(eng.clone())), w)).await?;
                     fence(Ordering::SeqCst);
-                    if self.stopped.load(Ordering::SeqCst) {
-                        srv.shutdown();
-                        return Err(DbError::WriterFenced);
-                    }
+                    when!(self.stopped.load(Ordering::SeqCst) => { srv.shutdown(); return Err(DbError::WriterFenced); });
                     return match cmd {
                         Control::Allocate(n, _) => { let (ts, c) = srv.allocate_batch(n).await?; Ok(DistRpcResp::Ok(ts.as_u64(), c as u64)) }
                         Control::Advance(ts, _) => { srv.try_advance_at_least(GlobalTs(ts))?; Ok(DistRpcResp::Ok(0, 0)) }
@@ -180,7 +187,7 @@ impl CellControl {
                 Some(reg)
             } else { None };
             let mut state = self.directory.lock().await;
-            if state.is_none() { *state = Some(load_dir(eng.as_ref()).await?); }
+            when!(state.is_none() => *state = Some(load_dir(eng.as_ref()).await?));
             let dir = state.as_ref().unwrap();
             match &cmd {
                 Control::Bind(dom) if dir.binding.is_some() => {
@@ -190,7 +197,7 @@ impl CellControl {
                 }
                 Control::Version => return Ok(DistRpcResp::Ok(dir.version, 0)),
                 Control::PendingDdl => return Ok(DistRpcResp::PendingDdl(dir.ddl.clone())),
-                Control::HistoryFence(v, 0) => return Ok(DistRpcResp::Ok((*v == dir.history.0).then_some(dir.history.1).unwrap_or(0), 0)),
+                Control::HistoryFence(v, 0) => return Ok(DistRpcResp::Ok(if *v == dir.history.0 { dir.history.1 } else { 0 }, 0)),
                 Control::Tables => return Ok(DistRpcResp::Tables(dir.tables.values().cloned().collect())),
                 _ => {}
             }
@@ -199,38 +206,22 @@ impl CellControl {
                 Control::Bind(dom) => {
                     let mut tids: BTreeSet<_> = rt.sql.tenants().list_tenants().await?.into_iter().map(|t| t.tenant_id).collect();
                     tids.insert(DEFAULT_TENANT_ID);
-                    for tid in tids {
-                        for db in rt.sql.catalog().list_databases(tid, None).await? {
-                            let any_p = rt.sql.catalog().list_tables(tid, &db.name, None).await?.iter().any(|t| t.partition.is_some());
-                            bail_if!(any_p, sto_err("unbound legacy partitioned data: migrate distributed catalog first"));
-                        }
-                    }
-                    let id = uuid::Uuid::new_v4().to_string();
-                    d.binding = Some((dom, id.clone()));
-                    DistRpcResp::Bound(id)
+                    for tid in tids { for db in rt.sql.catalog().list_databases(tid, None).await? { bail_if!(rt.sql.catalog().list_tables(tid, &db.name, None).await?.iter().any(|t| t.partition.is_some()), sto_err("unbound legacy partitioned data: migrate distributed catalog first")); } }
+                    let id = uuid::Uuid::new_v4().to_string(); d.binding = Some((dom, id.clone())); DistRpcResp::Bound(id)
                 }
-                Control::AllocateTable => {
-                    d.next = d.next.max(1 << 31).checked_add(1).ok_or_else(|| sto_err("table IDs exhausted"))?;
-                    DistRpcResp::Ok(d.next as u64, 0)
-                }
+                Control::AllocateTable => { d.next = d.next.max(1 << 31).checked_add(1).ok_or_else(|| sto_err("table IDs exhausted"))?; DistRpcResp::Ok(d.next as u64, 0) }
                 Control::HistoryFence(v, ts) => { bail_if!(v != d.version, conflict_err("catalog changed")); d.history = (v, ts); DistRpcResp::Ok(ts, 0) }
                 Control::Ddl(owner, job, action) => {
                     let bad_ver = !matches!(action, DdlAction::Finish | DdlAction::Renew) && job.version != d.version;
                     let bad_ddl = match action { DdlAction::Prepare => d.ddl.is_some(), _ => d.ddl.as_ref() != Some(&job) };
                     bail_if!(bad_ver || bad_ddl, conflict_err("stale DDL job"));
-                    if matches!(action, DdlAction::Prepare | DdlAction::Renew) {
-                        owner_lease.as_mut().unwrap().requests.get_mut(&owner).unwrap().1 = Instant::now() + Duration::from_secs(OWNER_TTL_SECS);
-                    }
+                    when!(matches!(action, DdlAction::Prepare | DdlAction::Renew) => owner_lease.as_mut().unwrap().requests.get_mut(&owner).unwrap().1 = Instant::now() + Duration::from_secs(OWNER_TTL_SECS));
                     match action {
                         DdlAction::Renew => { *state = Some(d); return Ok(DistRpcResp::Ok(0, 0)); }
                         DdlAction::Prepare => d.ddl = Some(job),
                         DdlAction::Publish(tables, ts) => {
-                            job.validate(&tables)?;
-                            (d.version, d.history) = (d.version + 1, (d.version + 1, ts));
-                            for mut m in tables {
-                                (m.schema_version, m.updated_at_ms) = (d.version, now_unix_ms());
-                                d.tables.insert(tkey(&m.tenant_slug, &m.db_name, &m.schema.name), m);
-                            }
+                            job.validate(&tables)?; (d.version, d.history) = (d.version + 1, (d.version + 1, ts));
+                            for mut m in tables { (m.schema_version, m.updated_at_ms) = (d.version, now_unix_ms()); d.tables.insert(tkey(&m.tenant_slug, &m.db_name, &m.schema.name), m); }
                             for e in job.entries.iter().filter(|e| e.after == 0) { d.tables.remove(&tkey(&e.tenant, &e.db, &e.name)); }
                         }
                         DdlAction::Finish => d.ddl = None,
@@ -241,10 +232,7 @@ impl CellControl {
                     bail_if!(d.ddl.is_some(), conflict_err("pending distributed DDL"));
                     let k = tkey(&m.tenant_slug, &m.db_name, &m.schema.name);
                     bail_if!(d.tables.get(&k).map_or(0, |v| v.schema_version) != m.schema_version, conflict_err("catalog version changed"));
-                    d.version += 1;
-                    (m.schema_version, m.updated_at_ms) = (d.version, now_unix_ms());
-                    d.tables.insert(k, (*m).clone());
-                    DistRpcResp::Tables(vec![*m])
+                    d.version += 1; (m.schema_version, m.updated_at_ms) = (d.version, now_unix_ms()); d.tables.insert(k, (*m).clone()); DistRpcResp::Tables(vec![*m])
                 }
                 Control::Drop(t, db, tbl) => { bail_if!(d.ddl.is_some(), conflict_err("pending distributed DDL")); let rem = u64::from(d.tables.remove(&tkey(&t, &db, &tbl)).is_some()); d.version += rem; DistRpcResp::Ok(rem, 0) }
                 Control::Reference(id, cell, add) => {

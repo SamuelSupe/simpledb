@@ -12,7 +12,7 @@ use simpledb_common::codec::{
     mvcc_write_key_prefix_and_ts as wk_parts, prefix_end,
 };
 use simpledb_common::{Durability as Dur, TableId as Tbl, TenantId as Tid, now_unix_ms};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tokio::sync::OwnedMutexGuard as Omg;
 
 pub const MVCC_INLINE_VALUE_THRESHOLD: usize = 4_096;
@@ -82,9 +82,9 @@ impl PercolatorStorage {
             let gs = self.1.lock_keys(&ks).await;
             (ks, gs)
         }
-        async fn conflict(&self, sc: &Tss, tb: (Tid, Tbl), k: &[u8], s: u64) -> R<Option<(u64, Mw)>> {
+        async fn conflict(&self, sc: &Tss, tb: (Tid, Tbl), k: &[u8], s: u64, chk: u64) -> R<Option<(u64, Mw)>> {
             let p = wk_pfx(tb.0, tb.1, k);
-            self.first_write(sc, &p, &prefix_end_ok(&p)?, |c, w| pick!(c < s => Some(false) ; pick!(w.kind == Wk::Rollback && w.start_ts != s => None ; Some(true)))).await
+            self.first_write(sc, &p, &prefix_end_ok(&p)?, |c, w| pick!(c < chk => Some(false) ; pick!(w.kind == Wk::Rollback && w.start_ts != s => None ; Some(true)))).await
         }
         async fn ws(&self, sc: &Tss, tb: (Tid, Tbl), k: &[u8], s: u64) -> R<Option<Option<u64>>> {
             let (lo, hi) = (wk_pfx(tb.0, tb.1, k), prefix_end_ok(&wk_key(tb.0, tb.1, k, s))?);
@@ -106,6 +106,7 @@ impl PercolatorStorage {
         }
         pub async fn commit_1pc(&self, t: Tid, b: Tbl, s: u64, muts: Vec<Pm>) -> R<u64> { self.commit_1pc_for_partition(t, b, s, 0, muts).await }
         pub async fn commit_1pc_for_partition(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>) -> R<u64> { self.commit_local(t, s, vec![(b, pp, muts)]).await }
+        pub async fn commit_1pc_for_partition_at(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>, c_ts: &HashMap<B, u64>) -> R<u64> { self.commit_local_at(t, s, vec![(b, pp, muts)], &c_ts.iter().map(|(k, &v)| ((b, k.clone()), v)).collect::<HashMap<_, _>>()).await }
         pub async fn rollback_2pc(&self, t: Tid, b: Tbl, s: u64, ks: &[B]) -> R<()> {
             self.rw()?;
             let (_, _latches) = self.lock_lks(t, b, ks).await;
@@ -215,8 +216,7 @@ impl PercolatorStorage {
         const MAX_BUF_ROWS: usize = 64;
         const MAX_BUF_BYTES: usize = 4 << 20;
         let (sc, mut scr) = (self.sc(t), Vec::with_capacity(64));
-        let (mut next_swk, mut buf): (Option<B>, Vec<(Vec<u8>, Result<B, u64>)>) =
-            (None, Vec::new());
+        let (mut next_swk, mut buf) = (None::<B>, Vec::new());
         loop {
             let snap = self.0.visible_lsn();
             let (mut buf_bytes, mut resume) = (0usize, None::<B>);
@@ -289,10 +289,12 @@ impl PercolatorStorage {
             }
             self.commit_unlock(&sc, ops, unl, s, Dur::Sync).await
         }
-        pub async fn prewrite(&self, mut req: Preq) -> R<Presp> {
+        pub async fn prewrite(&self, req: Preq) -> R<Presp> { self.prewrite_at(req, &HashMap::new()).await }
+        pub async fn prewrite_at(&self, mut req: Preq, c_ts: &HashMap<B, u64>) -> R<Presp> {
             self.rw()?; chk_sts(req.start_ts)?; self.chk_gc(req.start_ts)?;
-            let base = req.min_commit_ts.max(req.start_ts.saturating_add(1));
-            bail_if!(base >= u64::MAX, E::SemanticError("start_ts overflow".into()));
+            let max_chk = req.mutations.iter().filter_map(|m| c_ts.get(&m.logical_key).copied()).fold(req.start_ts, u64::max);
+            let base = req.min_commit_ts.max(max_chk.saturating_add(1));
+            bail_if!(base == u64::MAX, E::SemanticError("start_ts overflow".into()));
             ret_if!(req.mutations.is_empty(), Ok(Presp { min_commit_ts: base, written_keys: vec![] }));
             req.mutations = collapse(req.mutations);
             let (t, b, s, now) = (req.tenant_id, req.table_id, req.start_ts, now_unix_ms());
@@ -309,11 +311,12 @@ impl PercolatorStorage {
                 l
             })?;
             let (mut fmin, mut rmin) = (base.max(self.1.max_read_ts().saturating_add(1)) | 1, 0u64);
-            bail_if!(fmin >= u64::MAX, E::SemanticError("start_ts overflow".into()));
+            bail_if!(fmin == u64::MAX, E::SemanticError("start_ts overflow".into()));
             let (mut ops, mut written_keys) = (Vec::with_capacity(staged.len() * 2), vec![]);
             for (m, (lk, st)) in req.mutations.into_iter().zip(staged) {
-                if let Some((cts, w)) = self.conflict(&sc, (t, b), &m.logical_key, s).await? {
-                    bail_if!(w.start_ts != s, E::WriteConflict(format!("conflict {cts} >= {s}")));
+                let chk = c_ts.get(&m.logical_key).copied().unwrap_or(s).max(s);
+                if let Some((cts, w)) = self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? {
+                    bail_if!(w.start_ts != s, E::WriteConflict(format!("conflict {cts} >= {chk}")));
                     bail_if!(w.kind == Wk::Rollback, E::TransactionAborted(format!("rb {s}")));
                     when!(st == 1 => _ = self.1.remove_if_owned(&lk, s));
                     rmin = rmin.max(cts); written_keys.push(m.logical_key); continue;
@@ -326,7 +329,7 @@ impl PercolatorStorage {
                 }
                 let eff = self.1.push_min_commit_ts(&lk, s, fmin).ok_or_else(|| E::TransactionAborted(format!("lock {s} evicted")))?;
                 fmin = fmin.max(eff.min_commit_ts | 1);
-                bail_if!(fmin >= u64::MAX, E::SemanticError("start_ts overflow".into()));
+                bail_if!(fmin == u64::MAX, E::SemanticError("start_ts overflow".into()));
                 rmin = rmin.max(fmin); ops.push(Wo::put(lk, eff.encode()?));
                 when!(let Mk::Put(big) = m.kind, big.len() > INLINE_MAX => ops.push(Wo::put(dk_key(t, b, &m.logical_key, s), big)));
                 written_keys.push(m.logical_key);
@@ -335,28 +338,30 @@ impl PercolatorStorage {
             guard.disarm();
             Ok(Presp { min_commit_ts: pick!(rmin > 0 => rmin ; fmin), written_keys })
         }
-        pub async fn commit_local(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>) -> R<u64> {
+        pub async fn commit_local(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>) -> R<u64> { self.commit_local_at(t, s, gs, &HashMap::new()).await }
+        pub async fn commit_local_at(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>, c_ts: &HashMap<(Tbl, B), u64>) -> R<u64> {
             self.rw()?; chk_sts(s)?; self.chk_gc(s)?;
-            let (mut col, mut lks) = (Vec::with_capacity(gs.len()), Vec::new());
+            let (mut col, mut lks, mut max_chk) = (Vec::with_capacity(gs.len()), Vec::new(), s);
             for (b, pp, muts) in gs {
                 let muts = collapse(muts);
-                lks.extend(muts.iter().map(|m| lk_key(t, b, &m.logical_key)));
+                for m in &muts { when!(let Some(&c) = c_ts.get(&(b, m.logical_key.clone())) => max_chk = max_chk.max(c)); lks.push(lk_key(t, b, &m.logical_key)); }
                 col.push((b, pp, muts));
             }
             // STOR-P0-2: Hold per-key latches across tentative 1PC staging, conflict check, WAL commit.
             let _latches = self.1.lock_keys(&lks).await;
             let (mut _gs, mut batches, sc, now) = (Vec::with_capacity(col.len()), vec![], self.sc(t), now_unix_ms());
             for (b, pp, muts) in col {
-                let (g, _) = self.stage_locks((t, b), s, &muts, |m| Ml::new(Lk::Put, s, m.logical_key.clone(), pp, 1_000, now, s.saturating_add(1)))?;
+                let (g, _) = self.stage_locks((t, b), s, &muts, |m| Ml::new(Lk::Put, s, m.logical_key.clone(), pp, 1_000, now, max_chk.saturating_add(1)))?;
                 _gs.push(g); batches.push((b, muts));
             }
             std::sync::atomic::fence(SC);
-            let cts = s.saturating_add(1).max(self.1.max_read_ts().saturating_add(1)) | 1;
-            bail_if!(cts >= u64::MAX, E::SemanticError("start_ts overflow".into()));
+            let cts = max_chk.saturating_add(1).max(self.1.max_read_ts().saturating_add(1)) | 1;
+            bail_if!(cts == u64::MAX, E::SemanticError("start_ts overflow".into()));
             let mut ops = vec![];
             for (b, muts) in batches {
                 for m in &muts {
-                    when!(let Some((c, _)) = self.conflict(&sc, (t, b), &m.logical_key, s).await? => return Err(E::WriteConflict(format!("1PC conflict {c} >= {s}"))));
+                    let chk = c_ts.get(&(b, m.logical_key.clone())).copied().unwrap_or(s).max(s);
+                    when!(let Some((c, _)) = self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? => return Err(E::WriteConflict(format!("1PC conflict {c} >= {chk}"))));
                     bail_if!(self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await?, E::TransactionAborted(format!("1PC rb {s}")));
                     let wk = wk_key(t, b, &m.logical_key, cts);
                     let kind = match &m.kind {

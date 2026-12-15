@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type LogicalKey = (u32, Bytes);
 type Target = (String, String, String);
-pub(crate) type Batches = BTreeMap<Target, Vec<(u32, PercolatorMutation)>>;
+pub(crate) type Batches = BTreeMap<Target, Vec<(u32, PercolatorMutation, u64)>>;
 
 fns! {
     #[inline] fn fnv_mix(mut h: u64, s: &str, lower: bool) -> u64 {
@@ -19,22 +19,22 @@ fns! {
     fn mutation_bytes(m: &PercolatorMutation) -> usize { m.logical_key.len() + match &m.kind { MutationKind::Put(v) => v.len(), _ => 0 } }
 }
 structs! {
-    #[derive(Debug, Clone)] struct Intent { target: Target, partition: u32, mutation: PercolatorMutation }
-    #[derive(Debug, Clone, Default)] pub struct WriteSet { entries: BTreeMap<LogicalKey, Intent>, by_target: HashMap<u64, BTreeSet<LogicalKey>>, undo: Vec<(LogicalKey, Option<Intent>)>, depth: usize, bytes: usize }
+    #[derive(Debug, Clone)] struct Intent { target: Target, partition: u32, mutation: PercolatorMutation, conflict_ts: u64 }
+    #[derive(Debug, Clone, Default)] pub struct WriteSet { entries: BTreeMap<LogicalKey, Intent>, by_target: HashMap<u64, BTreeSet<LogicalKey>>, undo: Vec<(LogicalKey, Option<Intent>)>, depth: usize, bytes: usize, stmt_ts: u64 }
     pub(crate) struct Statement<'a> { pub writes: &'a mut WriteSet, mark: usize, committed: bool }
 }
 impl Statement<'_> {
     fns! { pub fn accept(mut self) { self.committed = true; } }
 }
 impl Drop for Statement<'_> {
-    fns! { fn drop(&mut self) { self.writes.depth = 1; self.writes.finish(self.mark, self.committed); } }
+    fns! { fn drop(&mut self) { self.writes.stmt_ts = 0; self.writes.depth = 1; self.writes.finish(self.mark, self.committed); } }
 }
 impl WriteSet {
     fns! {
         pub fn new() -> Self { Self::default() }
         pub fn checkpoint(&mut self) -> usize { self.depth += 1; self.undo.len() }
-        pub fn decision(&mut self, cell: &str, m: PercolatorMutation) -> DbResult<()> { self.put(0, (String::new(), String::new(), cell.into()), 0, m) }
-        pub(crate) fn statement(&mut self) -> Statement<'_> { debug_assert_eq!(self.depth, 0); let mark = self.checkpoint(); Statement { writes: self, mark, committed: false } }
+        pub fn decision(&mut self, cell: &str, m: PercolatorMutation) -> DbResult<()> { self.put(0, (String::new(), String::new(), cell.into()), 0, m, 0) }
+        pub(crate) fn statement(&mut self, conflict_ts: u64) -> Statement<'_> { debug_assert_eq!(self.depth, 0); self.stmt_ts = conflict_ts; let mark = self.checkpoint(); Statement { writes: self, mark, committed: false } }
         pub fn finish(&mut self, mark: usize, success: bool) {
             if !success {
                 while self.undo.len() > mark {
@@ -54,16 +54,17 @@ impl WriteSet {
             self.depth -= 1;
             when!(self.depth == 0 => self.undo.clear());
         }
-        fn put(&mut self, id: u32, target: Target, partition: u32, m: PercolatorMutation) -> DbResult<()> {
+        fn put(&mut self, id: u32, target: Target, partition: u32, m: PercolatorMutation, c_ts: u64) -> DbResult<()> {
             let key = (id, m.logical_key.clone());
             let prev = self.entries.get(&key);
             if let Some(p) = prev { bail_if!(p.target != target, conflict_err("placement changed while staging")); }
             else { bail_if!(self.entries.len() >= 200_000, busy_err("distributed transaction mutation limit exceeded")); }
+            let conflict_ts = prev.map_or(c_ts, |p| if p.conflict_ts > 0 { p.conflict_ts } else { c_ts });
             let next = self.bytes - prev.map_or(0, |i| mutation_bytes(&i.mutation)) + mutation_bytes(&m);
             bail_if!(next > simpledb_server::internal_dist::MAX_DIST_RPC_BYTES as usize, busy_err("distributed write set exceeds 64 MiB"));
             self.bytes = next;
             let th = target_hash(&target.0, &target.1, &target.2);
-            let old = self.entries.insert(key.clone(), Intent { target, partition, mutation: m });
+            let old = self.entries.insert(key.clone(), Intent { target, partition, mutation: m, conflict_ts });
             when!(old.is_none() => { self.by_target.entry(th).or_default().insert(key.clone()); });
             when!(self.depth != 0 => self.undo.push((key, old)));
             Ok(())
@@ -74,7 +75,7 @@ impl WriteSet {
             for m in muts {
                 if m.logical_key.first() == Some(&simpledb_common::codec::MVCC_SUBTAG_ROW) { pid = simpledb_sql::dist_plan::partition_for_pk(&meta.schema, &m.logical_key[1..])?; }
                 bail_if!(!spec.placement_for(pid).is_some_and(|p| p.cell_id == cell), conflict_err("mutation outside owning partition"));
-                self.put(meta.schema.table_id, target.clone(), pid, m)?;
+                self.put(meta.schema.table_id, target.clone(), pid, m, self.stmt_ts)?;
             }
             Ok(())
         }
@@ -84,7 +85,7 @@ impl WriteSet {
         }
         pub(crate) fn batches(self) -> Batches {
             let mut out = Batches::new();
-            for i in self.entries.into_values() { out.entry(i.target).or_default().push((i.partition, i.mutation)); }
+            for i in self.entries.into_values() { out.entry(i.target).or_default().push((i.partition, i.mutation, i.conflict_ts)); }
             out
         }
     }

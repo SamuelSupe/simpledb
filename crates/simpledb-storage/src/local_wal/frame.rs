@@ -10,15 +10,15 @@ pub(super) const FOOTER: usize = 20;
 def_fns! {
     pub(super) fn header(seq: u64, epoch: u64, bytes: &[u8]) -> [u8; HEADER] {
         let mut h = [0; HEADER];
-        (h[..8].copy_from_slice(MAGIC), h[8..16].copy_from_slice(&seq.to_le_bytes()), h[16..24].copy_from_slice(&epoch.to_le_bytes()));
-        (h[24..32].copy_from_slice(&(bytes.len() as u64).to_le_bytes()), h[32..36].copy_from_slice(&crc32fast::hash(bytes).to_le_bytes()));
+        h[..8].copy_from_slice(MAGIC); h[8..16].copy_from_slice(&seq.to_le_bytes()); h[16..24].copy_from_slice(&epoch.to_le_bytes());
+        h[24..32].copy_from_slice(&(bytes.len() as u64).to_le_bytes()); h[32..36].copy_from_slice(&crc32fast::hash(bytes).to_le_bytes());
         let hc = crc32fast::hash(&h[..36]).to_le_bytes();
         h[36..].copy_from_slice(&hc);
         h
     }
     pub(super) fn footer(h: &[u8; HEADER]) -> [u8; FOOTER] {
         let mut f = [0; FOOTER];
-        (f[..8].copy_from_slice(DONE), f[8..16].copy_from_slice(&h[8..16]), f[16..].copy_from_slice(&h[36..]));
+        f[..8].copy_from_slice(DONE); f[8..16].copy_from_slice(&h[8..16]); f[16..].copy_from_slice(&h[36..]);
         f
     }
 }

@@ -445,7 +445,7 @@ fn check_sql_token_complexity(tokens: &[TokenWithSpan]) -> DbResult<()> => {
     };
     let push = |st: &mut Vec<(bool, usize)>, set: &mut Vec<usize>, p: bool| -> DbResult<()> {
         bump(&mut (st.len() - 1), MAX_SQL_PAREN_DEPTH, "nesting depth")?;
-        Ok((st.push((p, 0)), if p { set.push(0) }).1)
+        st.push((p, 0)); if p { set.push(0); } Ok(())
     };
     for tw in tokens {
         (pop, pval) = match &tw.token {

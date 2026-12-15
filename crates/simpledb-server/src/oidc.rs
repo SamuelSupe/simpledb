@@ -128,7 +128,7 @@ impl OidcVerifier {
             let disc = if en && (self.cfg.authorization_endpoint.is_none() || self.cfg.token_endpoint.is_none()) { self.fetch_discovery().await } else { None };
             let pick = |c: &Option<String>, d: Option<&String>| en.then(|| c.clone().or_else(|| d.cloned())).flatten();
             OidcPublicConfig {
-                enabled: en, issuer: en.then(|| self.cfg.issuer.clone()).unwrap_or_default(),
+                enabled: en, issuer: if en { self.cfg.issuer.clone() } else { Default::default() },
                 client_id: en.then(|| self.cfg.client_id.clone()).flatten(),
                 authorization_endpoint: pick(&self.cfg.authorization_endpoint, disc.as_ref().and_then(|d| d.authorization_endpoint.as_ref())),
                 token_endpoint: pick(&self.cfg.token_endpoint, disc.as_ref().and_then(|d| d.token_endpoint.as_ref())),

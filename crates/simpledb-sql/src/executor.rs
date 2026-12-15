@@ -327,6 +327,11 @@ impl<'a> ExecCtx<'a> {
             self.tick(n)?;
             check_scan_limit(n, max_scan)
         }
+        fn check_storage_quota(&self, extra: u64) -> Res<()> {
+            let m = self.tenant.quota.max_storage_bytes;
+            ensure!(self.tenants.approx_storage_bytes(self.tid()).saturating_add(extra) < m, DbError::StorageQuotaExceeded(format!("tenant '{}' exceeded storage quota {m}", self.tenant.tenant_slug))); Ok(())
+        }
+        fn add_quota(&self, wb: &mut u64, n: u64) -> Res<()> { *wb = wb.saturating_add(n); self.check_storage_quota(*wb) }
     }
     afns! {
         async fn table_at(&self, db: &str, tn: &str, tx: OptTx<'_>) -> Res<Option<Schema>> {
@@ -889,7 +894,7 @@ afns! {
                     let v = ctx.view_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?;
                     let esc = |s: &str| s.replace('`', "``");
                     let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
-                    let cols = (!cl.is_empty()).then(|| format!(" ({})", cl.join(", "))).unwrap_or_default();
+                    let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
                     let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql);
                     ("View", "Create View", v.name, sql)
                 } else {
@@ -1658,7 +1663,7 @@ afns! {
         validate_enum_definition(&s.columns[pos])?;
         let (mut max_ai, mut scanned_ai) = (0u64, false);
         if tc_changed || (old_null && !nullable) {
-            scanned_ai = true;
+            ctx.check_storage_quota(0)?; scanned_ai = true;
             let (has_gen, has_fk) = (
                 s.has_generated_columns(),
                 !s.foreign_keys.is_empty() || s.has_inbound_fks,
@@ -1667,7 +1672,7 @@ afns! {
                 .filter_map(|(i, c)| c.generated.as_ref().is_some_and(|g| g.stored).then_some(i));
             let ridxs: Vec<usize> = std::iter::once(pos).chain(gen_s).collect();
             let mut fk_rows = Vec::new();
-            let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
+            let (mut cur, end, vis, mut wb) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn(), 0u64);
             while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
                 for (rk, rv) in pg {
                     let epk = &rk[pfx.len()..];
@@ -1690,10 +1695,10 @@ afns! {
                     check_table_constraints(s, &row)?;
                     let mut cells = decoded_cells(&rv, s.columns.len())?;
                     for &ci in &ridxs {
-                        let c = (epk, s.columns[ci].col_id, Some(&cells[ci]), &row[ci]);
-                        cells[ci] = write_blob(ctx, tx, s, c).await?;
+                        let cell = write_blob(ctx, tx, s, (epk, s.columns[ci].col_id, Some(&cells[ci]), &row[ci])).await?;
+                        if let StoredCell::BlobRef(r) = &cell { wb = wb.saturating_add(r.byte_len as u64); } cells[ci] = cell;
                     }
-                    ctx.put(tx, rk, try_encode_row_cells(&cells)?).await?;
+                    let enc = try_encode_row_cells(&cells)?; ctx.add_quota(&mut wb, enc.len() as u64)?; ctx.put(tx, rk, enc).await?;
                     if let Some(o) = old_row {
                         ctx.charge_row(&row)?;
                         fk_rows.push((o, row));
@@ -1785,6 +1790,7 @@ afns! {
             }
         };
         ret_if!(to == from => Ok(()));
+        ctx.check_storage_quota(0)?;
         let pfx = ctx.row_pfx(s.table_id);
         let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
         while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
@@ -1834,13 +1840,14 @@ afns! {
                         let any = !tx.scan_at_limit(ctx.scoped, &pfx, &end, vis, 1).await?.is_empty();
                         ensure!(!any, DbError::NotNullViolation(cname));
                     } else if !def_val.is_null() {
-                        let (pre_len, mut cur) = (schema.columns.len(), pfx.clone());
+                        ctx.check_storage_quota(0)?;
+                        let (pre_len, mut cur, mut wb) = (schema.columns.len(), pfx.clone(), 0u64);
                         while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
                             for (rk, rv) in pg {
                                 let mut cells = decoded_cells(&rv, pre_len)?;
-                                let c = (&rk[pfx.len()..], col.col_id, None, &def_val);
-                                cells.push(write_blob(ctx, tx, &schema, c).await?);
-                                ctx.put(tx, rk, try_encode_row_cells(&cells)?).await?;
+                                let cell = write_blob(ctx, tx, &schema, (&rk[pfx.len()..], col.col_id, None, &def_val)).await?;
+                                if let StoredCell::BlobRef(r) = &cell { wb = wb.saturating_add(r.byte_len as u64); } cells.push(cell);
+                                let enc = try_encode_row_cells(&cells)?; ctx.add_quota(&mut wb, enc.len() as u64)?; ctx.put(tx, rk, enc).await?;
                             }
                         }
                     }
@@ -2103,7 +2110,9 @@ impl RowMut<'_> {
         fire_triggers(self.0, t, self.1, k.0, k.1, o, n).await
     }
     fn refresh_ts(self, old: &[D], new: &mut [D], assigned: impl Fn(usize) -> bool) {
-        ret_if!(old == new => ());
+        if old == new {
+            return;
+        }
         for (i, col) in self.1.columns.iter().enumerate() {
             if let Some(p) = col.on_update_precision
                 && !assigned(i)
@@ -2137,12 +2146,12 @@ impl RowMut<'_> {
             validate_child_foreign_keys(self.0, tx, self.1, new_r).await?;
             self.trig(tx, (TriggerTiming::After, TriggerEvent::Update), Some(old_r), Some(new_r)).await
         }
-        async fn commit_upd(self, tx: &mut Tx, epk: &[u8], old: RowCells, nr: &mut Row) -> Res<bool> {
-            let Some((uc, ur)) = self.prep_upd(tx, epk, old, nr).await? else { return Ok(false); };
-            let _ = apply_row_update(self.0, tx, self.1, epk, &ur, &uc, nr).await?;
+        async fn commit_upd(self, tx: &mut Tx, epk: &[u8], old: RowCells, nr: &mut Row) -> Res<Option<u64>> {
+            let Some((uc, ur)) = self.prep_upd(tx, epk, old, nr).await? else { return Ok(None); };
+            let d = apply_row_update(self.0, tx, self.1, epk, &ur, &uc, nr).await?.max(0) as u64;
             enforce_parent_foreign_keys(self.0, tx, self.1, &ur, Some(nr), 0).await?;
             self.post_upd(tx, &ur, nr).await?;
-            Ok(true)
+            Ok(Some(d))
         }
         async fn delete(self, tx: &mut Tx, epk: &[u8], old: RowCells) -> Res<bool> {
             let Some((ec, er)) = self.before(tx, epk, old, None).await? else { return Ok(false); };
@@ -2202,9 +2211,7 @@ afns! {
             if on { ctx.priv_check(ctx.database, Some(&tname), p)?; }
         }
         let schema = ctx.need_tbl_dml(ctx.database, &tname, tx).await?;
-        let max_b = ctx.tenant.quota.max_storage_bytes;
-        let qm = format!("tenant '{}' exceeded storage quota {max_b}", ctx.tenant.tenant_slug);
-        ensure!(ctx.tenants.approx_storage_bytes(ctx.tid()) < max_b, DbError::StorageQuotaExceeded(qm));
+        ctx.check_storage_quota(0)?;
         let targets: Vec<usize> = if ins.columns.is_empty() {
             schema.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none())
                 .map(|(i, _)| i).collect()
@@ -2249,13 +2256,13 @@ afns! {
         };
         let (rm, want_ret, sp) = (RowMut(ctx, &schema), returning.is_some(), tx.savepoint());
         let res: Res<(u64, Option<u64>, Vec<Row>)> = async {
-            let (mut aff, mut first_gen, mut last_exp, mut ret_rows) = (0u64, None, None, Vec::new());
+            let (mut aff, mut first_gen, mut last_exp, mut ret_rows, mut wb) = (0u64, None, None, Vec::new(), 0u64);
             for in_row in raw_rows {
-                ctx.check_timeout()?;
+                ctx.check_timeout()?; if wb > 0 { ctx.check_storage_quota(wb)?; }
                 let (tl, rl) = (targets.len(), in_row.len());
                 ensure!(rl == tl, sem_err!("column count ({tl}) != value count ({rl})"));
                 let row_sp = ignore_errs.then(|| tx.savepoint());
-                let row_res: Res<(u64, (Option<u64>, Option<u64>), Option<Row>)> = async {
+                let row_res: Res<_> = async {
                     let n = schema.columns.len();
                     let (mut row, mut prov, mut ids) = (vec![D::Null; n], vec![false; n], (None, None));
                     for (&ci, val) in targets.iter().zip(in_row) {
@@ -2340,17 +2347,17 @@ afns! {
                             upd[ci] = cast_column(&val, &schema.columns[ci])?;
                         }
                         rm.refresh_ts(&or, &mut upd, |i| exp[i]);
-                        let ok = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
-                        return Ok((u64::from(ok) * 2, (None, None), (ok && want_ret).then_some(upd)));
+                        let d = rm.commit_upd(tx, &cpk, (oc, or), &mut upd).await?;
+                        return Ok((u64::from(d.is_some()) * 2, d.unwrap_or(0), (None, None), (d.is_some() && want_ret).then_some(upd)));
                     } else { validate_row(&schema, &row)?; }
-                    let _ = write_row_and_indexes(ctx, tx, &schema, &row, None).await?;
+                    let d = write_row_and_indexes(ctx, tx, &schema, &row, None).await?.max(0) as u64;
                     validate_child_foreign_keys(ctx, tx, &schema, &row).await?;
                     rm.trig(tx, (TriggerTiming::After, TriggerEvent::Insert), None, Some(&mut row)).await?;
-                    Ok((row_aff + 1, ids, want_ret.then_some(row)))
+                    Ok((row_aff + 1, d, ids, want_ret.then_some(row)))
                 }.await;
                 match row_res {
-                    Ok((a, (fg, le), rr)) => {
-                        (aff, first_gen, last_exp) = (aff + a, first_gen.or(fg), le.or(last_exp));
+                    Ok((a, d, (fg, le), rr)) => {
+                        (wb, aff, first_gen, last_exp) = (wb.saturating_add(d), aff + a, first_gen.or(fg), le.or(last_exp));
                         ret_rows.extend(rr);
                     }
                     Err(
@@ -2491,6 +2498,7 @@ afns! {
         ctx.priv_check(ctx.database, Some(&tname), if is_upd { P::Update } else { P::Delete })?;
         if returning.is_some() { ctx.priv_check(ctx.database, Some(&tname), P::Select)?; }
         let schema = ctx.need_tbl_dml(ctx.database, &tname, tx).await?;
+        if is_upd { ctx.check_storage_quota(0)?; }
         let (eff_rel, ctes, scope) = (
             alias.as_deref().unwrap_or(&schema.name),
             CteMap::new(),
@@ -2563,10 +2571,15 @@ afns! {
                         ctx.charge_mem(approx_row_bytes(&nr) + approx_row_bytes(&er) + epk.len() as u64 + 64)?;
                         staged.push((epk.clone(), er, ec, nr));
                     }
-                    let mut live = Vec::with_capacity(staged.len());
-                    for (epk, mut or, mut oc, nr) in staged {
+                    let (mut live, mut wb) = (Vec::with_capacity(staged.len()), 0u64);
+                    for (epk, mut or, mut oc, mut nr) in staged {
                         if schema.has_triggers {
                             let Some((lc, lr)) = rm.reload(tx, &epk).await? else { continue; };
+                            if lr != or {
+                                for i in 0..nr.len() { if lr[i] != or[i] && nr[i] == or[i] { nr[i] = lr[i].clone(); } }
+                                populate_generated_columns(&schema, &mut nr)?; validate_row(&schema, &nr)?;
+                                if !schema.foreign_keys.is_empty() && !schema.foreign_keys.iter().any(|f| eq_ci(&f.ref_table, &schema.name)) { validate_child_foreign_keys(ctx, tx, &schema, &nr).await?; }
+                            }
                             (oc, or) = (lc, lr);
                         }
                         delete_row_and_indexes(ctx, tx, &schema, &or, &oc).await?;
@@ -2575,11 +2588,9 @@ afns! {
                     for (_, nr) in &live {
                         let nepk = encode_table_pk_suffix(&schema, nr);
                         let rk = ctx.row_key(schema.table_id, &nepk);
-                        ensure!(
-                            ctx.lock_get(tx, rk, Lm::Exclusive).await?.is_none(),
-                            DbError::DuplicateKey("PRIMARY".into())
-                        );
-                        let _ = write_row_and_indexes_with_epk(ctx, tx, &schema, nr, None, Some(&nepk)).await?;
+                        ensure!(ctx.lock_get(tx, rk, Lm::Exclusive).await?.is_none(), DbError::DuplicateKey("PRIMARY".into()));
+                        let d = write_row_and_indexes_with_epk(ctx, tx, &schema, nr, None, Some(&nepk)).await?;
+                        if d > 0 { ctx.add_quota(&mut wb, d as u64)?; }
                     }
                     if schema.has_inbound_fks {
                         let trans: Vec<_> = live.iter().map(|(o, n)| (o, n)).collect();
@@ -2593,10 +2604,10 @@ afns! {
                     return Ok((cnt, ret_rows, skipped_any));
                 }
                 let batch_del = !is_upd && multi_ok && schema.has_inbound_fks && !schema.has_triggers;
-                let mut batch_deleted = Vec::new();
+                let (mut batch_deleted, mut wb) = (Vec::new(), 0u64);
                 for epk in &pks {
                     ctx.check_timeout()?;
-                    let done = batch_del.then(|| batch_deleted.len()).unwrap_or(cnt as usize);
+                    let done = if batch_del { batch_deleted.len() } else { cnt as usize };
                     brk_if!(limit_n.is_some_and(|l| done >= l));
                     let Some((oc, or)) = dml.lock_row(tx, epk).await? else { skipped_any = true; continue; };
                     if batch_del {
@@ -2605,9 +2616,8 @@ afns! {
                         batch_deleted.push(or);
                     } else if let DmlOp::Update(ref assigns) = op {
                         let mut nr = dml.eval_set(assigns, compiled.as_ref().unwrap(), &or).await?;
-                        if Box::pin(rm.commit_upd(tx, epk, (oc, or), &mut nr)).await? {
-                            cnt += 1;
-                            ret_rows.extend(want_ret.then_some(nr));
+                        if let Some(d) = Box::pin(rm.commit_upd(tx, epk, (oc, or), &mut nr)).await? {
+                            if d > 0 { ctx.add_quota(&mut wb, d)?; } cnt += 1; ret_rows.extend(want_ret.then_some(nr));
                         }
                     } else {
                         let rc = want_ret.then(|| or.clone());
@@ -2619,7 +2629,7 @@ afns! {
                         enforce_parent_foreign_keys_delete_batch(ctx, tx, &schema, &batch_deleted, 0).await?;
                     }
                     let c = batch_deleted.len() as u64;
-                    return Ok((c, want_ret.then_some(batch_deleted).unwrap_or_default(), skipped_any));
+                    return Ok((c, if want_ret { batch_deleted } else { Default::default() }, skipped_any));
                 }
                 Ok((cnt, ret_rows, skipped_any))
             }.await;
@@ -2869,7 +2879,7 @@ afns! {
         let ((parts, joined_rows, scope, join_ons), targets, sel, op) = r;
         let is_upd = matches!(op, MultiDmlOp::Update(_));
         let priv_ = if is_upd { P::Update } else { P::Delete };
-        for &pi in &targets { ctx.priv_check(&parts[pi].0, Some(&parts[pi].1.name), priv_)?; }
+        for &pi in &targets { ctx.priv_check(&parts[pi].0, Some(&parts[pi].1.name), priv_)?; } if is_upd { ctx.check_storage_quota(0)?; }
         let op_sq = matches!(&op, MultiDmlOp::Update(g) if g.iter().any(|(_, _, e)| expr_has_subquery(e)));
         let pre_tx = (op_sq || sel.is_some_and(expr_has_subquery)).then(|| snapshot_tx_for_dml(tx));
         let (ctes, sp) = (CteMap::new(), tx.savepoint());
@@ -2878,8 +2888,7 @@ afns! {
             let (valid_tuples, mut live_data) = Box::pin(lock_reval(ctx, tx, pre_tx.as_ref(), rv)).await?;
             match op {
                 MultiDmlOp::Update(grouped) => {
-                    let (mut live_pk, mut touched) =
-                        (HashMap::<(TableId, Bytes), Bytes>::new(), HashSet::new());
+                    let (mut live_pk, mut touched, mut wb) = (HashMap::<(TableId, Bytes), Bytes>::new(), HashSet::new(), 0u64);
                     let any_se = parts.iter().any(|p| p.1.has_triggers || p.1.has_inbound_fks);
                     for (mut jrow, pks) in valid_tuples {
                         ctx.check_timeout()?;
@@ -2928,7 +2937,8 @@ afns! {
                             rm.refresh_ts(&or, &mut nr, |i| {
                                 eval_vals.iter().any(|(pi, ci, _)| pis.contains(pi) && *ci == i)
                             });
-                            if rm.commit_upd(tx, &cepk, (oc, or), &mut nr).await? {
+                            if let Some(d) = rm.commit_upd(tx, &cepk, (oc, or), &mut nr).await? {
+                                if d > 0 { ctx.add_quota(&mut wb, d)?; }
                                 let nepk = encode_table_pk_suffix(schema, &nr);
                                 if let Some(cr) = ctx.get_full(tx, schema, &nepk).await? {
                                     live_data.insert(k.clone(), cr);
@@ -3189,7 +3199,7 @@ impl ExplainState {
             } else {
                 let single = sel.from.len() == 1 && first.joins.is_empty();
                 let (star, refs) = collect_select_ref_exprs(sel, q.order_by.as_ref());
-                let ual = (!single).then(|| collect_unique_table_aliases_from(&sel.from)).unwrap_or_default();
+                let ual = if !single { collect_unique_table_aliases_from(&sel.from) } else { Default::default() };
                 let cte_set: StrSet = ctes.iter().map(|c| lc(c)).collect();
                 let mut pend = Vec::new();
                 let cbo_opt = if !single && push_joins(&mut pend, &first.joins).is_ok() {
@@ -3402,7 +3412,7 @@ afns! {
             let row = vec![vec![D::Jsonb(Jsonb::from_serde_value(&j))]];
             return Ok(simple_rows_out(vec![("EXPLAIN", "JSON")], row, ctx.snapshot_lsn));
         }
-        let pk_val = (!st.pkeys.is_empty()).then(|| dstr(st.pkeys.join(","))).unwrap_or(D::Null);
+        let pk_val = if !st.pkeys.is_empty() { dstr(st.pkeys.join(",")) } else { D::Null };
         let row = vec![
             dstr(plan_str),
             dstr(st.sel_type),
@@ -3764,7 +3774,7 @@ impl<'a> QEnv<'a> {
                     None => D::Null,
                 });
             }
-            let rows = (lim != Some(0)).then(|| vec![row]).unwrap_or_default();
+            let rows = if lim != Some(0) { vec![row] } else { Default::default() };
             Ok(Some(QueryOut::new(cols, rows, ocols, vec![Coerc::Column; ops.len()], self.0.snapshot_lsn)))
         }
         async fn plan_where_unnest(self, conjunct: &E, outer_scope: &Scope) -> Option<UnnestSpec> {
@@ -4309,7 +4319,7 @@ fns! {
             ret_if!(p.len() == rs.primary_key.len() => Some(JoinIndexPlan::PkPoint(p)));
             p
         } else { Vec::new() };
-        let mut best_sec: Option<(Idx, Vec<(usize, usize)>, (usize, usize))> = None;
+        #[allow(clippy::type_complexity)] let mut best_sec: Option<(Idx, Vec<(usize, usize)>, (usize, usize))> = None;
         for idx in rs.indexes.iter().filter(|i| i.state == Is::Ready && matches!(i.kind, Ik::BTree))
         {
             let pairs = match_pfx(&idx.columns);
@@ -4415,7 +4425,7 @@ afns! {
         let (mut cur_sc, mut cur_ty) = (nodes[driving_idx].scope.clone(), nodes[driving_idx].types.clone());
         let mut steps = Vec::with_capacity(nodes.len() - 1);
         for _ in 1..nodes.len() {
-            let mut best: Option<(usize, Option<E>, Vec<usize>, (u8, u64, usize))> = None;
+            #[allow(clippy::type_complexity)] let mut best: Option<(usize, Option<E>, Vec<usize>, (u8, u64, usize))> = None;
             for (cand, cn) in nodes.iter().enumerate() {
                 cont_if!((joined & (1u8 << cand)) != 0);
                 let (nm, mut step_on, mut newly, mut conn) = (joined | (1u8 << cand), None, Vec::new(), false);
@@ -4527,7 +4537,7 @@ impl FromCtx<'_> {
         async fn join_step(self, mut t: OptMutTx<'_>, sp: JoinStep<'_>, lim: OptU, l: Rel) -> Res<Rel> {
             let r = match Box::pin(self.load_r_fast(t.as_deref_mut(), sp, &l)).await? {
                 Some(fast) => fast,
-                None => { Box::pin(self.load_factor(t.as_deref_mut(), (sp.0, sp.3, None, None))).await?.0 }
+                None => { Box::pin(self.load_factor(t, (sp.0, sp.3, None, None))).await?.0 }
             };
             exec_join(self.0, sp.1, l, r, sp.2, lim)
         }
@@ -4592,7 +4602,7 @@ impl FromCtx<'_> {
         async fn eval_from(self, mut tx: OptMutTx<'_>, sel: &Select, h: FromHints<'_>) -> Res<FromOut> {
             let (early_lim, join_lim, order_hint) = h;
             let (first, single) = (&sel.from[0], sel.from.len() == 1 && sel.from[0].joins.is_empty());
-            let ual = (!single).then(|| collect_unique_table_aliases_from(&sel.from)).unwrap_or_default();
+            let ual = if !single { collect_unique_table_aliases_from(&sel.from) } else { Default::default() };
             let oh = if single && let Some((oe, lim)) = order_hint {
                 let mut ab = Vec::new();
                 if let Tf::Table { name, alias, .. } = &first.relation
@@ -4980,7 +4990,7 @@ fns! {
         let out = match out_opt {
             Some(o) => o,
             None => {
-                let on_s = on.as_ref().map_or(&[][..], std::slice::from_ref);
+                let on_s = on.as_slice();
                 let (jc, mut out, mut rm) = (
                     JoinCtx(ctx, kind, (&lrows, &rrows), w, on_s, &cs, lim),
                     Vec::new(),
@@ -5723,7 +5733,7 @@ items! {
             }
             false
         }
-        async fn from_cols(self, from: &[Twj], ectes: &CteColMap, depth: usize) -> StrSet {
+        #[allow(clippy::wrong_self_convention)] async fn from_cols(self, from: &[Twj], ectes: &CteColMap, depth: usize) -> StrSet {
             let mut cols = HashSet::new();
             ret_if!(depth > 8 => cols);
             for f in from_factors(from) {
@@ -5882,13 +5892,13 @@ items! {
                             let rows = q.out.rows.iter()
                                 .map(|r| E::Tuple((0..w).map(|j| cell(r, j)).collect()));
                             *target = InTarget::List(rows.collect());
-                            *ex = Box::new(E::Tuple(lhs));
+                            **ex = E::Tuple(lhs);
                             return Ok(orig);
                         }
                         ensure!(q.out.columns.len() == 1, sem_err!("Operand should contain 1 column(s)"));
                         let info = qcol(&q, 0);
                         let items = q.out.rows.into_iter().map(|mut r| {
-                            r.first().is_some().then(|| r.swap_remove(0)).unwrap_or(D::Null)
+                            if !r.is_empty() { r.swap_remove(0) } else { D::Null }
                         });
                         let sid = is.register_with_collation_info(items.collect(), info);
                         Ok(make_in_set_expr(inner, sid, neg))

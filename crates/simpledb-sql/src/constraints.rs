@@ -231,6 +231,10 @@ fns! {
         }
         Ok(())
     };
+    fn fin_upd(ch: &Schema, u: &mut Row) -> DbResult<()> => {
+        rio::populate_generated_columns(ch, u)?;
+        if let Some(c) = ch.columns.iter().enumerate().find_map(|(i, c)| (!c.nullable && u[i].is_null()).then_some(c)) { return Err(DbError::NotNullViolation(c.name.clone())); } check_table_constraints(ch, u)
+    };
     pub async fn validate_child_foreign_keys(
         ctx: &ExecCtx<'_>, tx: &mut Tx, schema: &Schema, row: &Row,
     ) -> DbResult<()> => {
@@ -496,11 +500,11 @@ fns! {
                 }
             }
             go!(cont all_epks.is_empty());
-            let self_upd: HashMap<_, _> = (ch.table_id == parent.table_id).then(|| {
+            let self_upd: HashMap<_, _> = if ch.table_id == parent.table_id {
                 transitions.iter().filter_map(|&(o, n)| {
                     n.map(|nr| (rio::encode_table_pk_suffix(parent, nr), (o, nr)))
                 }).collect()
-            }).unwrap_or_default();
+            } else { Default::default() };
             let (mut staged, mut dels) = (Vec::new(), Vec::new());
             for epk in all_epks {
                 let rk = row_key(ctx, &ch, &epk);
@@ -547,11 +551,7 @@ fns! {
                         fire_triggers(ctx, tx, &ch, After, Delete, Some(&er), None).await?;
                     } else { dels.push(er); }
                 } else {
-                    rio::populate_generated_columns(&ch, &mut upd)?;
-                    if let Some(c) = ch.columns.iter().enumerate()
-                        .find_map(|(i, c)| (!c.nullable && upd[i].is_null()).then_some(c))
-                    { return Err(DbError::NotNullViolation(c.name.clone())); }
-                    check_table_constraints(&ch, &upd)?;
+                    fin_upd(&ch, &mut upd)?;
                     staged.push((epk, rk, ec, er, upd));
                 }
             }
@@ -565,11 +565,11 @@ fns! {
                 vec![(er, upd)]
             } else {
                 let mut live = Vec::with_capacity(staged.len());
-                for (epk, rk, mut ec, mut er, upd) in staged {
+                for (epk, rk, mut ec, mut er, mut upd) in staged {
                     if ch.has_triggers {
-                        let Some(p) = reload_locked(ctx, tx, &ch, rk, &epk).await?
-                        else { continue };
-                        (ec, er) = p;
+                        let Some((lc, lr)) = reload_locked(ctx, tx, &ch, rk, &epk).await? else { continue };
+                        if lr != er { for i in 0..upd.len() { if lr[i] != er[i] && upd[i] == er[i] { upd[i] = lr[i].clone(); } } fin_upd(&ch, &mut upd)?; }
+                        (ec, er) = (lc, lr);
                     }
                     rio::delete_row_and_indexes(ctx, tx, &ch, &er, &ec).await?;
                     live.push((er, upd));

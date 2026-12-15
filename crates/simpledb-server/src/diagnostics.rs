@@ -39,7 +39,7 @@ impl DiagnosticsStore {
         pub fn recent_audit_events(&self, n: usize) -> Vec<AuditEvent> { self.audit_events.recent(n) }
         #[allow(clippy::too_many_arguments)]
         pub fn maybe_record_slow_query(&self, tenant: &str, database: &str, endpoint: &str, sql: &str, duration_ms: f64, rows: u64, is_write: bool, lsn: Lsn, node_role: NodeRole) {
-            ret_if!(duration_ms < self.slow_query_threshold_ms.load(Ordering::Relaxed) as f64, ());
+            if duration_ms < self.slow_query_threshold_ms.load(Ordering::Relaxed) as f64 { return; }
             self.slow_queries_total.fetch_add(1, Ordering::Relaxed);
             let snippet = truncate_chars(sql, 512);
             tracing::warn!(target: "simpledb::slow_query", tenant, database, endpoint, duration_ms, rows, is_write, lsn, sql = %snippet, "slow query detected");

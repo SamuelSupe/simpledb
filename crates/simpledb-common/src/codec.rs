@@ -84,7 +84,7 @@ def_fns! {
     pub fn encode_index_key(tid: TenantId, t: TableId, idx: IndexId, vals: &[Datum], pk: Option<&[u8]>) -> Bytes { datums_key(Some((tid, t, DATA_TAG_INDEX, Some(idx))), vals, pk) }
     pub fn encode_inverted_index_key(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal, pk: &[u8]) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_INVERTED), 32 + pk.len()); b.put_u32(idx); b.put_u32(pid); encode_canonical_json_val(val, &mut b); b.put_slice(pk); b.freeze() }
     pub fn encode_inverted_val_prefix(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal) -> Bytes { encode_inverted_index_key(tid, t, idx, pid, val, &[]) }
-    pub fn extract_pk_from_inverted_key(k: &[u8]) -> DbResult<&[u8]> { (k.len() >= 24).then(|| skip_canonical_json_val(&k[23..])).unwrap_or_else(|| Err(cor("inverted index key too short"))) }
+    pub fn extract_pk_from_inverted_key(k: &[u8]) -> DbResult<&[u8]> { if k.len() >= 24 { skip_canonical_json_val(&k[23..]) } else { Err(cor("inverted index key too short")) } }
     pub fn encode_blob_key(tid: TenantId, t: TableId, pk: &[u8], col: u16) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_BLOB), pk.len() + 2); b.put_slice(pk); b.put_u16(col); b.freeze() }
     #[inline] pub fn encode_mvcc_row_logical_key(pk_bytes: &[u8]) -> Bytes { let mut b = BytesMut::with_capacity(1 + pk_bytes.len()); put_tag(&mut b, MVCC_SUBTAG_ROW).put_slice(pk_bytes); b.freeze() }
     #[inline] pub fn encode_mvcc_index_logical_key(idx: IndexId, idx_key_suffix: &[u8]) -> Bytes { let mut b = BytesMut::with_capacity(5 + idx_key_suffix.len()); put_tag(&mut b, MVCC_SUBTAG_INDEX).put_u32(idx); b.put_slice(idx_key_suffix); b.freeze() }

@@ -65,7 +65,7 @@ fns! {
     }
     pub(crate) fn prune_fenced_import_jobs(s: &AppState, keep: Option<&str>) {
         // SRV-P1-4 + V8: Prune `__fenced_*` tombstones when oversized, plus stale entries idle > 1h.
-        ret_if!(s.import_jobs.is_empty(), ());
+        if s.import_jobs.is_empty() { return; }
         let now = Instant::now();
         let stale = |k: &str, (_, ts): &(String, Instant)| keep.is_none_or(|kp| k != kp) && now.saturating_duration_since(*ts) >= IMPORT_JOB_IDLE_TTL;
         if s.import_jobs.len() > 1024 {
@@ -76,7 +76,7 @@ fns! {
     }
     fn prune_migration_registry(reg: &MigrationRegistry) {
         let excess = reg.len().saturating_sub(256);
-        ret_if!(excess == 0, ());
+        if excess == 0 { return; }
         prune_map(reg, excess, |_, v| matches!(v.phase.as_str(), "completed" | "failed"));
     }
     pub fn remap_tenant_key(key: &[u8], dst_tid: TenantId) -> DbResult<Bytes> {

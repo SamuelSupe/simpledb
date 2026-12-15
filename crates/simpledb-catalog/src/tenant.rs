@@ -114,11 +114,11 @@ fn build_ctx(
 macro_rules! tr_fns {
     ($s:ident;) => {};
     ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
-        $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
+        #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
         tr_fns!($s; $($rest)*);
     };
     ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
-        #[allow(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments, clippy::possible_missing_else)]
         $v async fn $n(&$s $(, $a: $t)*) -> $r { $b }
         tr_fns!($s; $($rest)*);
     };

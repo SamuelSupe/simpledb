@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use uuid::Uuid;
 
-tokio::task_local! { pub static SESSION_ID: Uuid; }
+tokio::task_local! { pub static SESSION_ID: Uuid; pub static REPLACING: bool; }
 
 struct Held {
     tenant: TenantId,
@@ -41,7 +41,10 @@ impl TableLocks {
             }
             if let Some(&mode) = set.tables.get(&name) {
                 if owner == Some(*id) {
-                    if write && mode == LockMode::Shared {
+                    if write
+                        && mode == LockMode::Shared
+                        && !REPLACING.try_with(|v| *v).unwrap_or(false)
+                    {
                         return Err(DbError::SemanticError(format!(
                             "table '{table}' locked for READ"
                         )));
@@ -94,7 +97,8 @@ impl TableLocks {
                 },
             );
         }
-        Ok(self.active.store(!held.is_empty(), Ordering::Release))
+        self.active.store(!held.is_empty(), Ordering::Release);
+        Ok(())
     }
     tl_fns! { self;
         refresh(id: Uuid, expires: Instant) => if self.active.load(Ordering::Acquire) && let Some(set) = self.held.write().get_mut(&id) { set.expires = expires; };

@@ -432,11 +432,7 @@ impl SqlEngine {
             }
             o
         };
-        let mp = idem.map(|(k, f)| {
-            let b: Box<dyn FnOnce(&IndexBuildJob, Lsn) -> bytes::Bytes + Send> =
-                Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l)));
-            (k, b)
-        });
+        let mp = idem.map(|(k, f)| (k, Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l))) as _));
         let fut = start_online_create_index(
             self.eng.clone(), self.txn.clone(), self.cat.clone(), self.ten.clone(),
             self.jobs.clone(), self.tmem.counter_for(t.tenant_id), t.clone(),
@@ -533,17 +529,37 @@ impl SqlEngine {
             }
             let mut fence = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
             let lm = self.txn.lock_manager();
-            for (name, &mode) in &req {
-                let ex = mode == LockMode::Exclusive;
-                let s = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, ex)
-                    .await?.ok_or_else(|| E::TableNotFound(name.clone()))?;
-                let b = s.indexes.iter().any(|i| i.state == IndexState::WriteOnly);
-                ret!(err b => E::ServerBusy(format!("index build on '{name}' in progress")));
-            }
+            simpledb_catalog::table_locks::REPLACING.scope(true, async {
+                for (name, &mode) in &req {
+                    let s = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, mode == LockMode::Exclusive).await?.ok_or_else(|| E::TableNotFound(name.clone()))?;
+                    ret!(err s.indexes.iter().any(|i| i.state == IndexState::WriteOnly) => E::ServerBusy(format!("index build on '{name}' in progress")));
+                } Ok::<_, E>(())
+            }).await?;
             Some(fence)
         } else { None };
         crate::session::set_table_locks(db, req)?;
         Ok(self.empty_ok())
+    };
+    @f async fn check_ddl_privs(t: &TenantContext, db: &str, p: &ParsedSql) -> DbResult<()> => {
+        use sqlparser::ast::{AlterTableOperation as Ao, ObjectName as On, ObjectType as Ot, RenameTableNameKind as Rk};
+        let (chk, obj) = (|d: &str, tb: Option<&str>| t.check_privilege(d, tb, Privilege::Ddl), |o: &On| { let (d, n) = ex::resolve_db_and_table(db, o)?; t.check_privilege(&d, Some(&n), Privilege::Ddl) });
+        if let Some(EC::RenameIndex { database, table, .. } | EC::SplitPartition { database, table, .. } | EC::CreateGlobalIndex { database, table, .. }) = &p.extended { return chk(database.as_deref().unwrap_or(db), Some(table.as_str())); }
+        match p.statements.first() {
+            Some(St::CreateTable(x)) => obj(&x.name), Some(St::CreateIndex(x)) => obj(&x.table_name), Some(St::CreateView(x)) => obj(&x.name), Some(St::CreateTrigger(x)) => obj(&x.table_name), Some(St::Truncate(x)) => obj(ex::truncate_target(x)?),
+            Some(St::CreateDatabase { db_name, .. }) => chk(&object_name_last(db_name), None), Some(St::DropTrigger(x)) => chk(&ex::resolve_db_and_table(db, &x.trigger_name)?.0, None), Some(St::Analyze(x)) => x.table_name.as_ref().map_or_else(|| chk(db, None), obj),
+            Some(St::RenameTable(rs)) => rs.iter().try_for_each(|r| { let ((d, o), (_, n)) = (ex::resolve_db_and_table(db, &r.old_name)?, ex::resolve_db_and_table(db, &r.new_name)?); chk(&d, Some(&o))?; chk(&d, Some(&n)) }),
+            Some(St::AlterTable(at)) => { let (d, tn) = ex::resolve_db_and_table(db, &at.name)?; chk(&d, Some(&tn))?; at.operations.iter().try_for_each(|op| match op { Ao::RenameTable { table_name: Rk::As(n) | Rk::To(n) } => { let (_, nt) = ex::resolve_db_and_table(&d, n)?; chk(&d, Some(&nt)) } _ => Ok(()) }) }
+            Some(St::Drop { object_type: Ot::Database | Ot::Schema, names, .. }) => names.iter().try_for_each(|n| chk(&object_name_last(n), None)),
+            Some(St::Drop { object_type: Ot::Table | Ot::View, names, .. }) => names.iter().try_for_each(obj), Some(St::Drop { object_type: Ot::Index, table: Some(tb), .. }) => obj(tb),
+            Some(s @ (St::Drop { object_type: Ot::Index, table: None, .. } | St::AlterIndex { .. })) if t.has_custom_grants() => {
+                for n in match s { St::Drop { names, .. } => names.as_slice(), St::AlterIndex { name, .. } => std::slice::from_ref(name), _ => &[] } {
+                    let (d, i) = ex::resolve_db_and_table(db, n)?;
+                    if !t.grants.iter().any(|g| g.allows(Privilege::Ddl) && g.matches_db(&d)) { chk(&d, None)?; }
+                    if let Ok(ts) = self.cat.list_tables(t.tenant_id, &d, None).await && let Some(tb) = ts.into_iter().find(|tb| tb.indexes.iter().any(|x| x.name.eq_ignore_ascii_case(&i))) { chk(&d, Some(&tb.name))?; }
+                } Ok(())
+            }
+            _ => Ok(()),
+        }
     };
     @f async fn execute_plan_with_idem(
         t: &TenantContext, opts: QueryRequestOpts, plan: Arc<CachedPlan>, p: &[Datum], idem: OutIdem
@@ -594,6 +610,7 @@ impl SqlEngine {
                 if let Some(St::Truncate(tr)) = first { ex::truncate_target(tr)?; }
                 if plan.1 == Sk::Ddl {
                     ret!(err txm.is_tx_read_only(tid, tx_id).await? => E::ReadOnly);
+                    self.check_ddl_privs(t, db, &plan.0).await?;
                     txm.commit(tid, tx_id, opts.durability, None).await?;
                 } else {
                     return Box::pin(async {

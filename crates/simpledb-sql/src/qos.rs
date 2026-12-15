@@ -18,7 +18,7 @@ impl TenantMemRegistry {
     qos_fns! { self;
         @a pub fn new() -> Arc<Self> => Arc::new(Self::default());
         pub fn counter_for(tid: TenantId) -> Arc<AtomicU64> => self.0.get(&tid).map_or_else(
-            || self.0.entry(tid).or_insert_with(Arc::default).value().clone(),
+            || self.0.entry(tid).or_default().value().clone(),
             |e| e.value().clone(),
         );
         pub fn in_use_bytes(t: TenantId) -> u64 =>

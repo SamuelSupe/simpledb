@@ -2,7 +2,7 @@
 
 **中文版** | [English](USER_GUIDE_EN.md)
 
-> **SimpleDB** 是一款基于 Rust（Edition 2024）构建的云原生多租户 OLTP SQL 数据库，底层以对象存储（S3 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久层，支持读写分离、毫秒级 etcd v3 / 对象存储 Lease 自动选主、MVCC 事务、JSONB 半结构化倒排索引、时间点恢复（PITR）、多 Cell 租户在线迁移与多语言零依赖 SDK。
+> **SimpleDB v2.0** 是一款基于 Rust（Edition 2024）构建的云原生多租户分布式 OLTP SQL 数据库，底层以对象存储（S3 / GCS / Azure / OSS / R2 / 本地文件系统 / 内存，经由 Apache OpenDAL）作为统一持久层，原生支持**水平分区表（HASH / KEY / RANGE）、跨 Cell Percolator 2PC 与 1-RTT Async Commit 强一致事务、全局二级/唯一索引、透明分布式 SQL 聚合与 Join**，以及读写分离、毫秒级 etcd v3 / 对象存储 Lease 自动选主、JSONB 倒排索引、时间点恢复（PITR）、在线租户迁移与多语言零依赖 SDK。
 
 ---
 
@@ -17,6 +17,7 @@
 7. [命令行工具与备份恢复（CLI / PITR / 迁移）](#7-命令行工具与备份恢复cli--pitr--迁移)
 8. [多语言 SDK 与 ORM Adapter](#8-多语言-sdk-与-orm-adapter)
 9. [可观测性、安全运维与性能基准](#9-可观测性安全运维与性能基准)
+10. [分布式分区表、跨分片 2PC 事务与全局 SQL（v2.0）](#10-分布式分区表跨分片-2pc-事务与全局-sqlv20)
 
 ---
 
@@ -1107,3 +1108,90 @@ SIMPLEDB_URL=http://127.0.0.1:8000 java -cp build io.simpledb.sdk.SimpleDbClient
 | 写请求返回 `503 WriterFenced` / 健康检查 `503` | 当前节点因租约过期或更高 `term`/`writer_epoch` 节点升主已被安全围栏，检查 Router 拓扑（`GET /v1/router/topology`）并将写流量指向新 Primary。 |
 | 开启 `--auth-enabled` 后请求报 `401` | 数据面需通过 `POST /v1/admin/tenants` 创建租户获取 API Key（`Authorization: Bearer <key>`），管理接口需传入与 `--admin-token` 一致的 Bearer Token。 |
 | `X-DB-Read-Preference: replica` 报 `503` | 当前 Cell 没有健康且追平至 `X-DB-Min-LSN` 的 Replica，可改用默认 `auto`（自动安全回退 Primary）或检查副本复制状态。 |
+
+---
+
+## 10. 分布式分区表、跨分片 2PC 事务与全局 SQL（v2.0）
+
+SimpleDB v2.0 在完全兼容原有单 Cell 非分区表的基础上，通过 **`simpledb router --distributed`** 与 **`simpledb-tso`** 全局时钟服务，原生支持跨多 Cell 的单表水平扩展、强原子跨分片 2PC 事务与透明全局 SQL。
+
+### 10.1 启动分布式多 Cell 集群
+
+1. 依次启动 3 个独立 Cell 的 Primary（生产建议搭配 etcd v3 协调器与自动升主 Replica）：
+
+```bash
+for i in 1 2 3; do
+  ./target/release/simpledb primary \
+    --listen 127.0.0.1:$((8080 + i)) \
+    --cell-id cell-$i \
+    --storage file:///tmp/smdb-dist/cell-$i \
+    --admin-token dist-secret &
+done
+```
+
+2. 启动开启分布式模式的无状态 Router（可选启用 `--async-commit`、`--rebalance-interval-secs`、`--pitr-retention-secs` 或独立 `--tso-endpoint`）：
+
+```bash
+./target/release/simpledb router \
+  --listen 127.0.0.1:8000 \
+  --cell-id cell-1 \
+  --primary http://127.0.0.1:8081 \
+  --admin-token dist-secret \
+  --distributed \
+  --async-commit \
+  --pitr-retention-secs 300
+```
+
+3. 动态注册其余 Cell 到 Router 拓扑（无需重启）：
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
+  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
+  -d '{"cell_id":"cell-2","primary_url":"http://127.0.0.1:8082","replica_urls":[]}'
+
+curl -s -X POST http://127.0.0.1:8000/v1/router/cells \
+  -H 'Authorization: Bearer dist-secret' -H 'Content-Type: application/json' \
+  -d '{"cell_id":"cell-3","primary_url":"http://127.0.0.1:8083","replica_urls":[]}'
+```
+
+> 生产高可用推荐搭配 3 节点 etcd v3（`--coord-backend etcd --etcd-endpoints ...`）并部署至少 2 个无状态 Router；也可通过 `simpledb tso --listen ...` 独立部署高可用 TSO 服务。完整多进程故障演练流程见 [预生产演练文档](PREPRODUCTION.md)。
+
+### 10.2 分区表 DDL、在线分裂与全局唯一索引
+
+```sql
+-- 1. HASH / RANGE 分区建表（支持 PARTITION GROUP 共置以加速同构 Join）
+CREATE TABLE accounts (
+  id BIGINT PRIMARY KEY,
+  email VARCHAR(128) NOT NULL,
+  balance BIGINT NOT NULL
+) PARTITION BY HASH(id) PARTITIONS 12;
+
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  region VARCHAR(32) NOT NULL,
+  amount DECIMAL(18, 2) NOT NULL
+) PARTITION BY RANGE(id) (
+  PARTITION p0 VALUES LESS THAN (1000000),
+  PARTITION p1 VALUES LESS THAN MAXVALUE
+);
+
+-- 2. 创建全局唯一二级索引（自动在线回填，并通过 2PC 与基表原子维护）
+CREATE GLOBAL UNIQUE INDEX uq_accounts_email ON accounts (email);
+
+-- 3. 查看分区分布与分布式执行计划
+SHOW PARTITIONS FROM accounts;
+EXPLAIN DISTRIBUTED SELECT region, COUNT(*), SUM(amount) FROM orders GROUP BY region ORDER BY SUM(amount) DESC LIMIT 10;
+
+-- 4. 在线分区分裂（自动迁移新代数据，支持零拷贝 SST 裁剪）
+ALTER TABLE orders SPLIT PARTITION p0 AT (500000)
+  INTO (PARTITION p0_left, PARTITION p0_right ON CELL 'cell-3');
+```
+
+### 10.3 跨分片强原子 2PC / Async Commit 与透明全局 SQL
+
+- **原子批量事务（`/v1/tx/batch`）**：单 Cell 自动走 **1PC 快速路径**；跨 Cell 自动走 **1-RTT Async Commit** 或 **经典 2PC**，并支持跨 Router `Idempotency-Key` 幂等重放与异常崩溃后的锁自动恢复。
+- **交互式分布式事务（`POST /v1/tx/begin` → `gtx:`）**：支持 `repeatable_read`、`strict_snapshot` 与 `read_committed`（多语句 `READ COMMITTED` 按键记录首个 `conflict_ts`，既避免跨 key 误冲突又保留同 key 丢失更新检测）。
+- **因果分布式副本读**：写响应返回 `X-DB-Global-Ts`，后续读请求携带 `X-DB-Min-LSN` 与 `X-DB-Read-Preference: replica|replica_prefer` 即可在副本 SafeTs 追平后无锁服务。
+- **自动/手动均衡与全局 PITR**：
+  - 分区均衡预览与执行：`POST /v1/router/distributed/rebalance`（`{"tenant":"default","dry_run":true|false}`）；
+  - 全局多 Cell 快照归档与按全局时间戳恢复：`POST /v1/router/distributed/backup` 与 `POST /v1/router/distributed/restore`（配合 `X-DB-As-Of-LSN`）。

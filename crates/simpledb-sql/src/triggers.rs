@@ -106,7 +106,8 @@ fn apply_set(s: &TableSchema, set: &Set, old: Option<&Row>, new: &mut Row) -> Db
             let Some(r) = r else { continue };
             let (mut b, off) = (table_scope(s, Some(al)).bindings, vals.len());
             vals.extend((0..b.len()).map(|i| r.get(i).cloned().unwrap_or(D::Null)));
-            (b.iter_mut().for_each(|x| x.index += off), bs.extend(b));
+            b.iter_mut().for_each(|x| x.index += off);
+            bs.extend(b);
         }
         new[ci] = crate::row_io::cast_column(&eval(val, &vals, &RowScope { bindings: bs })?, c)?;
     }

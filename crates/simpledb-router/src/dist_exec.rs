@@ -160,7 +160,7 @@ fns! {
     }
     fn pruned_select_cols(s: &simpledb_catalog::TableSchema, sql: &str, hidden: usize) -> Vec<ColumnMeta> {
         use sqlparser::ast::{Expr as E, SelectItem as Si, SetExpr, Statement};
-        fn bare<'a>(mut e: &'a E) -> Option<&'a str> { while let E::Nested(i) = e { e = i; } match e { E::Identifier(i) => Some(i.value.as_str()), E::CompoundIdentifier(v) => v.last().map(|i| i.value.as_str()), _ => None } }
+        fn bare(mut e: &E) -> Option<&str> { while let E::Nested(i) = e { e = i; } match e { E::Identifier(i) => Some(i.value.as_str()), E::CompoundIdentifier(v) => v.last().map(|i| i.value.as_str()), _ => None } }
         let vis = || s.visible_columns().into_iter().map(|(_, c)| col_m(&c.name, &c.data_type.to_string())).collect::<Vec<_>>();
         if let Ok(p) = simpledb_sql::parser::parse_mysql_sql(sql) && let Some(Statement::Query(q)) = p.statements.first() && let SetExpr::Select(sel) = q.body.as_ref() {
             let mut out = Vec::new();
@@ -227,11 +227,12 @@ impl DistributedRuntime {
                 }
                 self.tso.bootstrap.number(Control::Pin(tid.into(), s.start_ts)).await?;
                 s.last_active_ms = now_unix_ms();
-                let sts = if s.isolation == IsolationLevel::ReadCommitted { self.tso.allocate().await?.as_u64() } else { s.start_ts };
+                let rc = s.isolation == IsolationLevel::ReadCommitted;
+                let sts = if rc { self.tso.allocate().await?.as_u64() } else { s.start_ts };
                 return match plan {
                     DistributedPlan::DistributedInsert { .. } | DistributedPlan::DistributedDml { .. } => {
                         bail_if!(s.read_only, DbError::ReadOnly);
-                        let stmt = s.staged.statement();
+                        let stmt = s.staged.statement(if rc { sts } else { 0 });
                         let out = self.stage_plan_into_map(slug, db, sts, plan, stmt.writes).await?;
                         stmt.accept();
                         s.write_ts = Some(s.write_ts.unwrap_or(sts));

@@ -10,7 +10,7 @@ impl BloomFilter {
         #[inline] pub(crate) fn may_contain_hashes(&self, (h1, h2): (u64, u64)) -> bool {
             self.1 == 0 || (0..self.2 as u64).all(|i| { let p = h1.wrapping_add(i.wrapping_mul(h2)) as usize % self.1; (self.0[p / 8] & (1u8 << (p % 8))) != 0 })
         }
-        pub fn encode(&self) -> B { let mut o = BytesMut::with_capacity(1 + self.0.len()); (o.put_u8(self.2), o.put_slice(&self.0)); o.freeze() }
+        pub fn encode(&self) -> B { let mut o = BytesMut::with_capacity(1 + self.0.len()); o.put_u8(self.2); o.put_slice(&self.0); o.freeze() }
         pub fn decode(raw: B) -> R<Self> { bail_if!(raw.len() < 2, cor("bloom filter too short")); let b = raw.slice(1..); Ok(Self(b.clone(), b.len() * 8, raw[0])) }
         pub(crate) fn from_hashes(hashes: impl ExactSizeIterator<Item = (u64, u64)>, bpk: usize) -> Self {
             let bpk = bpk.max(4);

@@ -1030,10 +1030,12 @@ async fn chaos_6_adversarial_oom_stack_dos_bombs_rejected_safely() {
         root: dir_pitr_dst.path().to_string_lossy().into(),
     };
     let src_osc = ObjectStoreClient::new(&src_cfg).unwrap();
-    let mut bad_m = Manifest::default();
-    bad_m.manifest_id = 1;
-    bad_m.last_flushed_wal_seq = u64::MAX;
-    bad_m.last_flushed_ts = 1;
+    let bad_m = Manifest {
+        manifest_id: 1,
+        last_flushed_wal_seq: u64::MAX,
+        last_flushed_ts: 1,
+        ..Manifest::default()
+    };
     src_osc
         .put(
             "manifest/00000000000000000001.manifest",
@@ -1311,8 +1313,10 @@ async fn chaos_7_http_compressed_wire_limit_preauth_and_2pc_orphan_lock_recovery
 
     // --- D1: Outer raw wire limit rejects >16MiB zstd skippable frames + pre-auth params & RPC ---
     let dir = tempfile::tempdir().unwrap();
-    let mut auth = AuthConfig::default();
-    auth.admin_token = Some("secret-admin-tok".into());
+    let auth = AuthConfig {
+        admin_token: Some("secret-admin-tok".into()),
+        ..AuthConfig::default()
+    };
     let node = start_primary_node(
         "127.0.0.1:0".parse().unwrap(),
         "chaos-c7",
@@ -1671,7 +1675,7 @@ async fn r5_1_compaction_rollback_survival_and_zero_copy_split_lsn_ordering() {
     })
     .await
     .unwrap();
-    perc.rollback_2pc(tid, tbl, 110, &[lk_a.clone()])
+    perc.rollback_2pc(tid, tbl, 110, std::slice::from_ref(&lk_a))
         .await
         .unwrap();
     p_s1.flush_memtable().await.unwrap();
@@ -1758,7 +1762,6 @@ async fn r5_2_sql_correctness_indexes_unnest_and_show_partitions_rbac() {
         AuthConfig {
             auth_enabled: true,
             admin_token: Some("adm-r5".into()),
-            ..AuthConfig::default()
         },
     )
     .await
@@ -2348,7 +2351,6 @@ async fn r5_4_distributed_control_plane_divergent_tid_unhealthy_rebalance_replay
     let auth = AuthConfig {
         auth_enabled: true,
         admin_token: Some("adm-r5-4".into()),
-        ..AuthConfig::default()
     };
     for i in 1..=2 {
         let cid = format!("cell-{i}");
@@ -3007,7 +3009,6 @@ async fn r6_3_distributed_point_ph_wildcard_ord_enum_split_and_replay_isolation(
     let auth = AuthConfig {
         auth_enabled: true,
         admin_token: Some("adm-r6-3".into()),
-        ..AuthConfig::default()
     };
     for i in 1..=2 {
         let cid = format!("cell-{i}");
@@ -4386,6 +4387,897 @@ async fn r8_3_distributed_replica_read_show_table_status_and_rename_guard() {
     for r in replicas {
         r.shutdown().await;
     }
+    for p in primaries {
+        p.shutdown().await;
+    }
+}
+
+// ===========================================================================
+// ROUND 9 REGRESSION TESTS — ALL 11 VERIFIED P0/P1 STABILITY & SECURITY FIXES
+// ===========================================================================
+
+#[tokio::test]
+async fn test_r9_1_sql_lock_upgrade_session_oom_ddl_priv_trigger_and_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "r9-cell",
+        open_cfg(&dir),
+        TxnConfig::default(),
+        AuthConfig {
+            auth_enabled: true,
+            admin_token: Some("r9-admin".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let base = node.url();
+    let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+
+    // Create tenant with full admin key + restricted DML-only RBAC key (no Privilege::Ddl)
+    let cr: Value = cli
+        .post(format!("{base}/v1/admin/tenants"))
+        .header("Authorization", "Bearer r9-admin")
+        .json(&json!({ "slug": "r9_ten" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rw_key = cr["initial_api_key"].as_str().unwrap().to_string();
+    let dml_key_resp: Value = cli
+        .post(format!("{base}/v1/admin/tenants/r9_ten/keys"))
+        .header("Authorization", "Bearer r9-admin")
+        .json(&json!({
+            "role": "read_write",
+            "grants": [{
+                "database": "default",
+                "table": "*",
+                "privileges": ["select", "insert", "update", "delete"]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dml_key = dml_key_resp["api_key"].as_str().unwrap().to_string();
+
+    let q_hdr = |key: &str, sid: Option<&str>, tx: Option<&str>, sql: &str| {
+        let mut r = cli
+            .post(format!("{base}/v1/query"))
+            .header("x-db-tenant", "r9_ten")
+            .header("Authorization", format!("Bearer {key}"));
+        if let Some(s) = sid {
+            r = r.header("x-db-session-id", s);
+        }
+        let body = match tx {
+            Some(t) => json!({ "sql": sql, "params": [], "tx_id": t }),
+            None => json!({ "sql": sql, "params": [] }),
+        };
+        async move {
+            let resp = r.json(&body).send().await.unwrap();
+            let st = resp.status().as_u16();
+            let v: Value = resp.json().await.unwrap();
+            (st, v)
+        }
+    };
+
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "CREATE TABLE t_r9 (id INT PRIMARY KEY, v INT, note VARCHAR(32))"
+        )
+        .await
+        .0,
+        200
+    );
+
+    // 1. R9-8: LOCK TABLES t READ -> direct self-upgrade LOCK TABLES t WRITE in same session!
+    let open_sess = || async {
+        let v: Value = cli
+            .post(format!("{base}/v1/sessions"))
+            .header("x-db-tenant", "r9_ten")
+            .header("Authorization", format!("Bearer {rw_key}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["session_id"].as_str().unwrap().to_string()
+    };
+    let s1 = open_sess().await;
+    let s2 = open_sess().await;
+    assert_eq!(
+        q_hdr(&rw_key, Some(&s1), None, "LOCK TABLES t_r9 READ")
+            .await
+            .0,
+        200
+    );
+    let (up_st, up_v) = q_hdr(&rw_key, Some(&s1), None, "LOCK TABLES t_r9 WRITE").await;
+    assert_eq!(
+        up_st, 200,
+        "R9-8: LOCK TABLES READ -> WRITE self-upgrade must succeed: {up_v}"
+    );
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            Some(&s1),
+            None,
+            "INSERT INTO t_r9 VALUES (1, 10, 'orig')"
+        )
+        .await
+        .0,
+        200
+    );
+    // Competing session s2 must still be blocked while s1 holds WRITE lock.
+    let (b_st, _) = q_hdr(&rw_key, Some(&s2), None, "LOCK TABLES t_r9 READ").await;
+    assert_ne!(
+        b_st, 200,
+        "R9-8: other session must remain blocked while WRITE lock held"
+    );
+    assert_eq!(
+        q_hdr(&rw_key, Some(&s1), None, "UNLOCK TABLES").await.0,
+        200
+    );
+
+    // 2. R9-9: Session OOM DoS bounds (SET sql_mode length + normalization, GET_LOCK 64-key cap)
+    let huge_commas = ",".repeat(300);
+    let (m_bad, _) = q_hdr(
+        &rw_key,
+        Some(&s1),
+        None,
+        &format!("SET sql_mode = '{huge_commas}'"),
+    )
+    .await;
+    assert_eq!(
+        m_bad, 400,
+        "R9-9: oversized SET sql_mode (>256B) must be rejected"
+    );
+    assert_eq!(
+        q_hdr(&rw_key, Some(&s1), None, "SET sql_mode = '  strict_trans_tables , , STRICT_TRANS_TABLES , no_engine_substitution '").await.0,
+        200
+    );
+    let (gm_st, gm_v) = q_hdr(&rw_key, Some(&s1), None, "SHOW VARIABLES LIKE 'sql_mode'").await;
+    assert_eq!(gm_st, 200);
+    assert_eq!(
+        gm_v["rows"],
+        json!([["sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"]])
+    );
+
+    for i in 0..64 {
+        let (st, v) = q_hdr(
+            &rw_key,
+            Some(&s1),
+            None,
+            &format!("SELECT GET_LOCK('k{i}', 0)"),
+        )
+        .await;
+        assert_eq!(st, 200, "lock {i} failed: {v}");
+        assert_eq!(v["rows"], json!([[1]]));
+    }
+    // Re-entrant acquisition of an existing lock succeeds; 65th distinct lock is rejected!
+    assert_eq!(
+        q_hdr(&rw_key, Some(&s1), None, "SELECT GET_LOCK('k0', 0)")
+            .await
+            .1["rows"],
+        json!([[1]])
+    );
+    let (cap_st, cap_v) = q_hdr(&rw_key, Some(&s1), None, "SELECT GET_LOCK('k64', 0)").await;
+    assert!(
+        cap_st >= 400,
+        "R9-9: 65th distinct GET_LOCK must fail with limit error, got {cap_st}: {cap_v}"
+    );
+    node.state.current_runtime().sql.sessions.reap_expired();
+
+    // 3. R9-10: Unauthorized DDL inside interactive tx returns 403 WITHOUT prematurely committing!
+    let beg: Value = cli
+        .post(format!("{base}/v1/tx/begin"))
+        .header("x-db-tenant", "r9_ten")
+        .header("Authorization", format!("Bearer {dml_key}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tx_id = beg["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        q_hdr(
+            &dml_key,
+            None,
+            Some(&tx_id),
+            "INSERT INTO t_r9 VALUES (99, 99, 'pending')"
+        )
+        .await
+        .0,
+        200
+    );
+    let (ddl_st, ddl_v) = q_hdr(
+        &dml_key,
+        None,
+        Some(&tx_id),
+        "CREATE TABLE forbidden_r9 (id INT PRIMARY KEY)",
+    )
+    .await;
+    assert_eq!(
+        ddl_st, 403,
+        "R9-10: unauthorized DDL must fail with 403: {ddl_v}"
+    );
+    // Row 99 must NOT be committed and tx_id must still be open for explicit rollback!
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "SELECT COUNT(*) FROM t_r9 WHERE id = 99"
+        )
+        .await
+        .1["rows"],
+        json!([[0]]),
+        "R9-10: unauthorized DDL must NOT prematurely commit interactive transaction!"
+    );
+    let rb = cli
+        .post(format!("{base}/v1/tx/rollback"))
+        .header("x-db-tenant", "r9_ten")
+        .header("Authorization", format!("Bearer {dml_key}"))
+        .json(&json!({ "tx_id": tx_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rb.status().as_u16(),
+        200,
+        "R9-10: interactive tx must remain open after 403 DDL"
+    );
+
+    // 4. R9-11a: Multi-row UPDATE & cascading FK ON UPDATE preserve cross-row BEFORE UPDATE trigger edits
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "CREATE TABLE t_trig (id INT PRIMARY KEY, v INT UNIQUE, note VARCHAR(32))"
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "CREATE TRIGGER tr_cross BEFORE UPDATE ON t_trig FOR EACH ROW UPDATE t_trig SET note = 'from_trigger' WHERE id = 1 AND NEW.id = 2").await.0,
+        200
+    );
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "INSERT INTO t_trig VALUES (1, 10, 'orig'), (2, 11, 'orig')"
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "UPDATE t_trig SET v = v + 1")
+            .await
+            .0,
+        200
+    );
+    let (_, tr_v) = q_hdr(
+        &rw_key,
+        None,
+        None,
+        "SELECT id, v, note FROM t_trig ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        tr_v["rows"],
+        json!([[1, 11, "from_trigger"], [2, 12, "orig"]]),
+        "R9-11a: multi-row staged UPDATE clobbered BEFORE UPDATE trigger cross-row edit!"
+    );
+
+    // Same for FK ON UPDATE CASCADE multi-row child update with BEFORE UPDATE trigger
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "CREATE TABLE p_fk (id INT PRIMARY KEY)"
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "CREATE TABLE c_fk (id INT PRIMARY KEY, pid INT, note VARCHAR(32), FOREIGN KEY (pid) REFERENCES p_fk(id) ON UPDATE CASCADE)").await.0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "CREATE TRIGGER tr_cfk BEFORE UPDATE ON c_fk FOR EACH ROW UPDATE c_fk SET note = 'from_child_trig', pid = NEW.pid WHERE id = 1 AND NEW.id = 2").await.0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "INSERT INTO p_fk VALUES (1)")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        q_hdr(
+            &rw_key,
+            None,
+            None,
+            "INSERT INTO c_fk VALUES (1, 1, 'c1'), (2, 1, 'c2')"
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        q_hdr(&rw_key, None, None, "UPDATE p_fk SET id = 2 WHERE id = 1")
+            .await
+            .0,
+        200
+    );
+    let (_, cf_v) = q_hdr(
+        &rw_key,
+        None,
+        None,
+        "SELECT id, pid, note FROM c_fk ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        cf_v["rows"],
+        json!([[1, 2, "from_child_trig"], [2, 2, "c2"]]),
+        "R9-11a: FK ON UPDATE CASCADE clobbered BEFORE UPDATE trigger cross-row edit!"
+    );
+
+    // 5. R9-11b: Local UPDATE & ALTER TABLE row-rewrite enforce max_storage_bytes while DELETE still succeeds
+    let cr_q: Value = cli
+        .post(format!("{base}/v1/admin/tenants"))
+        .header("Authorization", "Bearer r9-admin")
+        .json(&json!({
+            "slug": "r9_quota",
+            "quota": {
+                "max_qps": 1000, "max_write_qps": 1000, "max_concurrent_queries": 16,
+                "max_active_txns": 16, "max_storage_bytes": 512, "max_scan_rows": 10000,
+                "max_query_timeout_ms": 5000
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_key = cr_q["initial_api_key"].as_str().unwrap().to_string();
+    let qq = |sql: &str| {
+        let r = cli
+            .post(format!("{base}/v1/query"))
+            .header("x-db-tenant", "r9_quota")
+            .header("Authorization", format!("Bearer {q_key}"))
+            .json(&json!({ "sql": sql, "params": [] }));
+        async move {
+            let resp = r.send().await.unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    assert_eq!(
+        qq("CREATE TABLE tq (id INT PRIMARY KEY, pad TEXT)").await.0,
+        200
+    );
+    assert_eq!(qq("INSERT INTO tq VALUES (1, 'a')").await.0, 200);
+    let (u_st, u_v) = qq(&format!(
+        "UPDATE tq SET pad = '{}' WHERE id = 1",
+        "X".repeat(1024)
+    ))
+    .await;
+    assert_eq!(
+        u_st, 507,
+        "R9-11b: oversized local UPDATE must hit 507 StorageQuotaExceeded: {u_v}"
+    );
+    let (a_st, a_v) = qq(&format!(
+        "ALTER TABLE tq ADD COLUMN big TEXT DEFAULT '{}'",
+        "Y".repeat(1024)
+    ))
+    .await;
+    assert_eq!(
+        a_st, 507,
+        "R9-11b: oversized ALTER TABLE ADD COLUMN DEFAULT must hit 507: {a_v}"
+    );
+    assert_eq!(
+        qq("DELETE FROM tq WHERE id = 1").await.0,
+        200,
+        "R9-11b: DELETE must never be blocked by quota"
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_r9_2_split_sst_tenant_bytes_clipping_and_dist_control_lease_barrier() {
+    use simpledb_server::dist_control::Control;
+    use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage};
+
+    // 1. R9-3: Unclipped tenant_bytes on zero-copy split SST install
+    let d1 = tempfile::tempdir().unwrap();
+    let d2 = tempfile::tempdir().unwrap();
+    let c1 = PrimaryStorage::open(open_cfg(&d1)).await.unwrap();
+    let c2 = PrimaryStorage::open(open_cfg(&d2)).await.unwrap();
+    let p1 = PercolatorStorage::new(c1.clone());
+    // Tenant 2 (split target): small payload; Tenant 3 (unrelated): huge 64 KiB payload in same L0 SST
+    p1.commit_1pc(
+        2,
+        100,
+        10,
+        vec![PercolatorMutation {
+            logical_key: Bytes::from_static(b"\x01k_a"),
+            kind: MutationKind::Put(Bytes::from(vec![b'A'; 512])),
+        }],
+    )
+    .await
+    .unwrap();
+    p1.commit_1pc(
+        3,
+        200,
+        20,
+        vec![PercolatorMutation {
+            logical_key: Bytes::from_static(b"\x01k_b"),
+            kind: MutationKind::Put(Bytes::from(vec![b'B'; 65536])),
+        }],
+    )
+    .await
+    .unwrap();
+    c1.flush_memtable().await.unwrap();
+    assert!(c1.tenant_storage_bytes(3) >= 65536);
+
+    let desc = c1
+        .export_zero_copy_split_snapshot("r9-split".into(), "cell-1".into(), 2, 100, None, None)
+        .await
+        .unwrap();
+    assert!(!desc.shared_ssts.is_empty());
+    c2.install_zero_copy_split_ssts(&desc).await.unwrap();
+    assert_eq!(
+        c2.tenant_storage_bytes(3),
+        0,
+        "R9-3: unrelated Tenant 3 bytes must be strictly clipped out on destination Cell 2"
+    );
+    assert_eq!(
+        c2.all_tenant_storage_bytes().get(&3).copied().unwrap_or(0),
+        0,
+        "R9-3: all_tenant_storage_bytes must NOT leak unrelated Tenant 3 on Cell 2"
+    );
+    c1.graceful_shutdown().await.unwrap();
+    c2.graceful_shutdown().await.unwrap();
+
+    // 2. R9-2: Bootstrap CellControl.leases durable lease barrier across crash/restart
+    let d3 = tempfile::tempdir().unwrap();
+    let n1 = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "r9-boot",
+        open_cfg(&d3),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+    let rpc = |url: &str, req: DistRpcReq| {
+        let body = bincode::serialize(&req).unwrap();
+        let fut = cli
+            .post(format!("{url}{INTERNAL_DIST_RPC_PATH}"))
+            .body(body)
+            .send();
+        async move {
+            let bytes = fut.await.unwrap().bytes().await.unwrap();
+            bincode::deserialize::<simpledb_common::DbResult<DistRpcResp>>(&bytes).unwrap()
+        }
+    };
+    // Pin an active interactive tx at ts=500 and DO NOT call Leave before shutting down n1
+    // (clear_idle_barrier sees active pin -> preserves LEASE_BARRIER on disk just like a crash!)
+    assert!(
+        rpc(
+            &n1.url(),
+            DistRpcReq::Control(Control::Pin("tx_live".into(), 500))
+        )
+        .await
+        .is_ok()
+    );
+    n1.shutdown().await;
+
+    let n2 = start_primary_node(
+        "127.0.0.1:0".parse().unwrap(),
+        "r9-boot",
+        open_cfg(&d3),
+        TxnConfig::default(),
+        AuthConfig::default(),
+    )
+    .await
+    .unwrap();
+    // GC(1000) MUST NOT advance FLOOR past pre-restart pinned ts 500!
+    let gc_resp = rpc(&n2.url(), DistRpcReq::Control(Control::Gc(1000)))
+        .await
+        .unwrap();
+    let DistRpcResp::Ok(new_floor, _) = gc_resp else {
+        panic!("expected Ok from Control::Gc, got {gc_resp:?}");
+    };
+    assert!(
+        new_floor < 500,
+        "R9-2: GC floor {new_floor} advanced past pre-restart pinned tx ts=500!"
+    );
+    // Exclusive DDL Enter MUST be rejected while restored pre-restart lease barrier is active!
+    let excl = rpc(
+        &n2.url(),
+        DistRpcReq::Control(Control::Enter {
+            key: "ddl_after_crash".into(),
+            snapshot: None,
+            exclusive: true,
+        }),
+    )
+    .await;
+    assert!(
+        excl.is_err(),
+        "R9-2: exclusive DDL Enter must be fenced during restored lease barrier, got {excl:?}"
+    );
+    // Non-exclusive normal read/write Enter MUST still succeed immediately!
+    assert!(
+        rpc(
+            &n2.url(),
+            DistRpcReq::Control(Control::Enter {
+                key: "rw_after_crash".into(),
+                snapshot: None,
+                exclusive: false,
+            })
+        )
+        .await
+        .is_ok(),
+        "R9-2: non-exclusive requests must remain unblocked after restart"
+    );
+    n2.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_r9_3_distributed_rc_multistmt_fused_batch_gidx_split_and_dist_quota() {
+    use simpledb_server::internal_dist::wire::TableTarget;
+
+    let mut dirs = Vec::new();
+    let mut primaries = Vec::new();
+    for i in 1..=3 {
+        let d = tempfile::tempdir().unwrap();
+        let p = start_primary_node(
+            "127.0.0.1:0".parse().unwrap(),
+            format!("cell-{i}"),
+            open_cfg(&d),
+            TxnConfig::default(),
+            AuthConfig::default(),
+        )
+        .await
+        .unwrap();
+        dirs.push(d);
+        primaries.push(p);
+    }
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        primaries[0].url(),
+        vec![],
+        RouterOptions {
+            default_cell_id: Some("cell-1".into()),
+            distributed: Some(DistributedConfig {
+                enabled: true,
+                tso_mode: TsoMode::Embedded,
+                async_commit: true,
+                ..DistributedConfig::default()
+            }),
+            ..RouterOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    for i in 2..=3 {
+        router
+            .state
+            .directory
+            .upsert_cell(format!("cell-{i}"), primaries[i - 1].url(), vec![]);
+    }
+    let rbase = router.url();
+    let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+
+    // 1. R9-7: Multi-statement READ COMMITTED interactive distributed txn (no spurious WriteConflict + same-key lost-update protection)
+    post_sql_ok(
+        &cli,
+        &rbase,
+        "CREATE TABLE t_rc (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3",
+    )
+    .await;
+    post_sql_ok(&cli, &rbase, "INSERT INTO t_rc VALUES (1, 10), (2, 20)").await;
+
+    let beg1: Value = cli
+        .post(format!("{rbase}/v1/tx/begin"))
+        .json(&json!({ "isolation": "read_committed" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tx1 = beg1["tx_id"].as_str().unwrap().to_string();
+    // Stmt 1 updates id=1
+    let r1 = cli
+        .post(format!("{rbase}/v1/query"))
+        .json(&json!({ "sql": "UPDATE t_rc SET v = 11 WHERE id = 1", "tx_id": tx1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 200);
+    // Concurrent txn updates id=2 to 200!
+    post_sql_ok(&cli, &rbase, "UPDATE t_rc SET v = 200 WHERE id = 2").await;
+    // Stmt 2 in tx1 reads id=2 (200) and updates it to 205
+    let r2 = cli
+        .post(format!("{rbase}/v1/query"))
+        .json(&json!({ "sql": "UPDATE t_rc SET v = v + 5 WHERE id = 2", "tx_id": tx1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 200);
+    let cm1 = cli
+        .post(format!("{rbase}/v1/tx/commit"))
+        .json(&json!({ "tx_id": tx1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cm1.status().as_u16(),
+        200,
+        "R9-7: multi-statement READ COMMITTED distributed txn must commit without spurious WriteConflict: {}",
+        cm1.text().await.unwrap_or_default()
+    );
+    assert_eq!(
+        post_sql_ok(&cli, &rbase, "SELECT id, v FROM t_rc ORDER BY id").await["rows"],
+        json!([[1, 11], [2, 205]])
+    );
+
+    // Same-key lost-update protection under READ COMMITTED: Stmt 1 & Stmt 2 both touch id=1
+    let beg2: Value = cli
+        .post(format!("{rbase}/v1/tx/begin"))
+        .json(&json!({ "isolation": "read_committed" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tx2 = beg2["tx_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        cli.post(format!("{rbase}/v1/query"))
+            .json(&json!({ "sql": "UPDATE t_rc SET v = v + 1 WHERE id = 1", "tx_id": tx2 }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    post_sql_ok(&cli, &rbase, "UPDATE t_rc SET v = 999 WHERE id = 1").await;
+    assert_eq!(
+        cli.post(format!("{rbase}/v1/query"))
+            .json(&json!({ "sql": "UPDATE t_rc SET v = v + 2 WHERE id = 1", "tx_id": tx2 }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let cm2 = cli
+        .post(format!("{rbase}/v1/tx/commit"))
+        .json(&json!({ "tx_id": tx2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cm2.status().as_u16(),
+        409,
+        "R9-7: same-key concurrent update must still trigger 409 WriteConflict"
+    );
+    assert_eq!(
+        post_sql_ok(&cli, &rbase, "SELECT v FROM t_rc WHERE id = 1").await["rows"],
+        json!([[999]])
+    );
+
+    // 2. R9-5: resolve_tbl returns StalePartitionEpoch (not masked by WriteConflict) after SPLIT PARTITION,
+    //    and fused batch works cleanly across concurrent SPLIT + CREATE GLOBAL UNIQUE INDEX!
+    post_sql_ok(
+        &cli,
+        &rbase,
+        "CREATE TABLE t_fb (id BIGINT PRIMARY KEY, email VARCHAR(32) NOT NULL, bal BIGINT NOT NULL) PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+    )
+    .await;
+    post_sql_ok(
+        &cli,
+        &rbase,
+        "INSERT INTO t_fb VALUES (100, 'a@x', 0), (700, 'b@x', 0)",
+    )
+    .await;
+    let dist = router.state.dist.as_ref().unwrap().clone();
+    let old_meta = dist
+        .catalog
+        .get_cached("default", "default", "t_fb")
+        .unwrap();
+    let old_stamp = (
+        old_meta.schema.table_id,
+        old_meta.schema.schema_version,
+        old_meta.partition_epoch,
+    );
+
+    post_sql_ok(
+        &cli,
+        &rbase,
+        "ALTER TABLE t_fb SPLIT PARTITION p0 AT (500) INTO (PARTITION p0_a, PARTITION p0_b ON CELL 'cell-3')",
+    )
+    .await;
+    // Direct stale-stamp RPC to cell-1 MUST return StalePartitionEpoch (NOT WriteConflict)!
+    let stale_tgt = TableTarget {
+        tenant: "default".into(),
+        db: "default".into(),
+        table: "t_fb".into(),
+        stamp: Some(old_stamp),
+    };
+    let stale_res = dist
+        .rpc_cell(
+            "cell-1",
+            &DistRpcReq::PartialRead(
+                "default".into(),
+                "default".into(),
+                dist.tso.allocate().await.unwrap().as_u64(),
+                0,
+                simpledb_server::internal_dist::wire::DistReadOp::ScanAllRows(stale_tgt),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(
+            stale_res,
+            Err(simpledb_common::DbError::StalePartitionEpoch { .. })
+        ),
+        "R9-5: resolve_tbl must return StalePartitionEpoch before schema_version check, got {stale_res:?}"
+    );
+
+    // Concurrent fused /v1/tx/batch during CREATE GLOBAL UNIQUE INDEX must keep base & index 100% consistent
+    let (cli_bg, rbase_bg) = (cli.clone(), rbase.clone());
+    let writer = tokio::spawn(async move {
+        let mut ok_n = 0i64;
+        for _ in 0..20 {
+            let r = cli_bg
+                .post(format!("{rbase_bg}/v1/tx/batch"))
+                .json(&json!({
+                    "statements": [
+                        { "sql": "UPDATE t_fb SET bal = bal + 1 WHERE id = 100" },
+                        { "sql": "UPDATE t_fb SET bal = bal + 1 WHERE id = 700" }
+                    ]
+                }))
+                .send()
+                .await
+                .unwrap();
+            if r.status().as_u16() == 200 {
+                let v: Value = r.json().await.unwrap();
+                assert_eq!(
+                    v["results"][0]["rows_affected"], 1,
+                    "R9-5: silent lost update on id=100: {v}"
+                );
+                assert_eq!(
+                    v["results"][1]["rows_affected"], 1,
+                    "R9-5: silent lost update on id=700: {v}"
+                );
+                ok_n += 1;
+            }
+        }
+        ok_n
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    post_sql_ok(
+        &cli,
+        &rbase,
+        "CREATE GLOBAL UNIQUE INDEX uq_fb_em ON t_fb(email)",
+    )
+    .await;
+    let ok_n = writer.await.unwrap();
+    assert_eq!(
+        post_sql_ok(&cli, &rbase, "SELECT id, bal FROM t_fb ORDER BY id").await["rows"],
+        json!([[100, ok_n], [700, ok_n]])
+    );
+    // Update email via fused-eligible-looking batch now hits global index path cleanly!
+    let r_em = cli
+        .post(format!("{rbase}/v1/tx/batch"))
+        .json(&json!({
+            "statements": [
+                { "sql": "UPDATE t_fb SET email = 'a2@x' WHERE id = 100" },
+                { "sql": "UPDATE t_fb SET email = 'b2@x' WHERE id = 700" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_em.status().as_u16(), 200);
+    assert_eq!(
+        post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'a2@x'").await["rows"],
+        json!([[100]])
+    );
+    assert_eq!(
+        post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'b2@x'").await["rows"],
+        json!([[700]])
+    );
+
+    // 3. R9-11b: Distributed tenant storage quota enforced on partitioned INSERT/UPDATE (DELETE allowed)
+    let mut t_key = String::new();
+    for p in &primaries {
+        let v: Value = cli
+            .post(format!("{}/v1/admin/tenants", p.url()))
+            .json(&json!({
+                "slug": "r9_dist_q",
+                "quota": {
+                    "max_qps": 1000, "max_write_qps": 1000, "max_concurrent_queries": 16,
+                    "max_active_txns": 16, "max_storage_bytes": 512, "max_scan_rows": 10000,
+                    "max_query_timeout_ms": 5000
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if t_key.is_empty() {
+            t_key = v["initial_api_key"].as_str().unwrap().to_string();
+        }
+    }
+    let dq = |sql: &str| {
+        let r = cli
+            .post(format!("{rbase}/v1/query"))
+            .header("x-db-tenant", "r9_dist_q")
+            .json(&json!({ "sql": sql, "params": [] }));
+        async move {
+            let resp = r.send().await.unwrap();
+            (resp.status().as_u16(), resp.json::<Value>().await.unwrap())
+        }
+    };
+    assert_eq!(
+        dq("CREATE TABLE tdq (id BIGINT PRIMARY KEY, pad TEXT) PARTITION BY HASH(id) PARTITIONS 3")
+            .await
+            .0,
+        200
+    );
+    let big = "Z".repeat(700);
+    let mut hit_507 = false;
+    for i in 1..=10 {
+        let (st, _) = dq(&format!("INSERT INTO tdq VALUES ({i}, '{big}')")).await;
+        if st == 507 {
+            hit_507 = true;
+            break;
+        }
+    }
+    assert!(
+        hit_507,
+        "R9-11b: distributed partitioned INSERT must hit 507 StorageQuotaExceeded"
+    );
+    let (upd_st, upd_v) = dq("UPDATE tdq SET pad = 'still_blocked' WHERE id = 1").await;
+    assert_eq!(
+        upd_st, 507,
+        "R9-11b: distributed UPDATE over quota must return 507: {upd_v}"
+    );
+    let (del_st, del_v) = dq("DELETE FROM tdq WHERE id = 1").await;
+    assert_eq!(
+        del_st, 200,
+        "R9-11b: distributed DELETE must still succeed when over quota: {del_v}"
+    );
+
+    router.shutdown().await;
     for p in primaries {
         p.shutdown().await;
     }

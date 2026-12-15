@@ -116,7 +116,7 @@ macro_rules! part_fns {
         part_fns!($s; $($rest)*);
     };
     ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
-        $v fn $n(&$s $(, $a: $t)*) -> $r { $b }
+        #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) -> $r { $b }
         part_fns!($s; $($rest)*);
     };
 }
@@ -135,7 +135,7 @@ impl PartitionSpec {
         pub fn prune_in_set(tuples: &[Vec<Datum>]) -> DbResult<Vec<u32>> => Ok(tuples.iter().map(|t| self.route_values(t)).collect::<DbResult<BTreeSet<_>>>()?.into_iter().collect());
         pub fn validate_against_schema(schema: &TableSchema) -> DbResult<()> => { if !schema.foreign_keys.is_empty() { return Err(DbError::Unsupported("FOREIGN KEY not supported on partitioned tables".into())); } if schema.has_implicit_rowid { return Err(sem("partitioned table requires explicit PRIMARY KEY")); } let (pcols, pk) = (self.partition_columns(), schema.pk_col_indices()); for pc in &pcols { let ci = schema.column_index(pc).ok_or_else(|| DbError::ColumnNotFound((*pc).into()))?; if !pk.contains(&ci) { return Err(sem(format!("PRIMARY KEY must include '{pc}'"))); } } for idx in schema.indexes.iter().filter(|i| i.is_unique && !i.is_global) { if let Some(m) = pcols.iter().find(|pc| !idx.columns.iter().any(|c| c.eq_ignore_ascii_case(pc))) { return Err(sem(format!("local UNIQUE '{}' must include '{m}'", idx.name))); } } if let PartitionStrategy::Range { ref ranges, .. } = self.strategy { validate_range_order(ranges)?; } Ok(()) };
         pub fn is_colocated_with(o: &Self) -> bool => self.placements.len() == o.placements.len() && self.placements.iter().zip(&o.placements).all(|(a, b)| a.partition_id == b.partition_id && a.cell_id == b.cell_id) && match (&self.strategy, &o.strategy) { (PartitionStrategy::Hash { algo: a1, num_partitions: n1, .. }, PartitionStrategy::Hash { algo: a2, num_partitions: n2, .. }) => a1 == a2 && n1 == n2, (PartitionStrategy::Key { num_partitions: n1, .. }, PartitionStrategy::Key { num_partitions: n2, .. }) => n1 == n2, (PartitionStrategy::Range { ranges: r1, .. }, PartitionStrategy::Range { ranges: r2, .. }) => r1.len() == r2.len() && r1.iter().zip(r2).all(|(x, y)| x.partition_id == y.partition_id && x.upper_bound == y.upper_bound), _ => false };
-        pub fn route_row(schema: &TableSchema, row: &[Datum]) -> DbResult<u32> => { let cols = self.partition_columns(); let val = |pc: &str| -> DbResult<&Datum> { let ci = schema.column_index(pc).ok_or_else(|| DbError::ColumnNotFound(pc.into()))?; Ok(row.get(ci).unwrap_or(&Datum::Null)) }; if cols.len() == 1 { return self.route_values(std::slice::from_ref(val(cols[0])?)); } let vs: Vec<_> = cols.into_iter().map(|pc| val(pc).map(Clone::clone)).collect::<DbResult<_>>()?; self.route_values(&vs) };
+        pub fn route_row(schema: &TableSchema, row: &[Datum]) -> DbResult<u32> => { let cols = self.partition_columns(); let val = |pc: &str| -> DbResult<&Datum> { let ci = schema.column_index(pc).ok_or_else(|| DbError::ColumnNotFound(pc.into()))?; Ok(row.get(ci).unwrap_or(&Datum::Null)) }; if cols.len() == 1 { return self.route_values(std::slice::from_ref(val(cols[0])?)); } let vs: Vec<_> = cols.into_iter().map(|pc| val(pc).cloned()).collect::<DbResult<_>>()?; self.route_values(&vs) };
         pub fn show_partition_clause() -> String => { let esc = |s: &str| s.replace('`', "``"); let cols = |cs: &[String]| cs.iter().map(|c| format!("`{}`", esc(c))).collect::<Vec<_>>().join(", "); match &self.strategy { PartitionStrategy::Hash { columns, num_partitions: n, .. } => format!("PARTITION BY HASH ({}) PARTITIONS {n}", cols(columns)), PartitionStrategy::Key { columns, num_partitions: n } => format!("PARTITION BY KEY ({}) PARTITIONS {n}", cols(columns)), PartitionStrategy::Range { column, ranges } => { let ds = ranges.iter().map(|r| { let v = match &r.upper_bound { Some(Datum::Int64(n)) => format!("({n})"), Some(Datum::UInt64(n)) => format!("({n})"), Some(Datum::String(s)) => format!("('{}')", s.replace('\'', "''")), Some(d) => format!("({d:?})"), None => "MAXVALUE".into() }; format!("PARTITION `{}` VALUES LESS THAN {v}", esc(&r.name)) }).collect::<Vec<_>>().join(", "); format!("PARTITION BY RANGE (`{}`) ({ds})", esc(column)) } } };
     }
     pub fn new_range_raw(
@@ -251,7 +251,7 @@ impl PartitionSpec {
             PartitionStrategy::Hash { .. } | PartitionStrategy::Key { .. } => {
                 if let (Bound::Included(lo), Bound::Included(hi)) = (lower, upper)
                     && cmp_partition_datum(lo, hi).is_eq()
-                    && let Ok(pid) = self.route_values(&[lo.clone()])
+                    && let Ok(pid) = self.route_values(std::slice::from_ref(lo))
                 {
                     return vec![pid];
                 }

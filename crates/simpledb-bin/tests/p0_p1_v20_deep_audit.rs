@@ -1816,7 +1816,6 @@ async fn test_stab_q1_q4_nested_views_and_json_arrayagg_window_qos() {
         AuthConfig {
             auth_enabled: true,
             admin_token: Some("adm-stab".into()),
-            ..AuthConfig::default()
         },
     )
     .await

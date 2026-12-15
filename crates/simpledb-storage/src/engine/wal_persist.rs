@@ -54,7 +54,7 @@ def_fns! {
             }
             Err(e) => Err(e),
         };
-        (inner.commit_queue.record_persist(started, res.is_ok()), drop(permits));
+        inner.commit_queue.record_persist(started, res.is_ok()); drop(permits);
         when!(matches!(res, Err(Cpe::AlreadyExists)) => inner.fenced.store(true, REL));
         if let Some(tx) = ack {
             when!(res.is_err() => inner.durable_notify.notify_waiters());
