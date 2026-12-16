@@ -134,8 +134,12 @@ impl RunningNode {
 }
 afns! {
     pub(crate) async fn build_node_runtime(cell_id: String, role: NodeRole, eng: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, replica_storage: Option<Arc<ReplicaStorage>>, cfg: &StorageConfig, txn_cfg: TxnConfig) -> DbResult<Arc<NodeRuntime>> {
+        build_node_runtime_with_budget(cell_id, role, eng, primary_storage, replica_storage, cfg, txn_cfg, None).await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn build_node_runtime_with_budget(cell_id: String, role: NodeRole, eng: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, replica_storage: Option<Arc<ReplicaStorage>>, cfg: &StorageConfig, txn_cfg: TxnConfig, global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>) -> DbResult<Arc<NodeRuntime>> {
         let tenants = TenantRegistry::new(eng.clone()); if role == NodeRole::Primary { tenants.bootstrap().await?; }
-        let sql = SqlEngine::new(eng.clone(), TxnManager::new(cell_id, txn_cfg, eng.clone()), CatalogManager::new(eng), tenants, cfg.blob_inline_threshold_bytes, cfg.replica_lsn_wait_timeout_ms);
+        let sql = SqlEngine::new_with_global_budget(eng.clone(), TxnManager::new(cell_id, txn_cfg, eng.clone()), CatalogManager::new(eng), tenants, cfg.blob_inline_threshold_bytes, cfg.replica_lsn_wait_timeout_ms, global_budget);
         if role == NodeRole::Primary { let _ = sql.recover_orphan_write_only_indexes().await; }
         Ok(Arc::new(NodeRuntime { control: Default::default(), phys_schema_cache: DashMap::new(), role, sql, primary_storage, replica_storage }))
     }
@@ -630,7 +634,7 @@ afns! {
         let max_ms = tr.tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
         let tmo = extract_u64_header(&h, HDR_TIMEOUT_MS).filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms)); let now = Instant::now();
         let timeout = Duration::from_millis(tmo); let dl = now.checked_add(timeout).unwrap_or(now);
-        let qos = QueryQos::new(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id)); let run: DbResult<()> = async {
+        let qos = QueryQos::new_with_global(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget()); let run: DbResult<()> = async {
             for q in req.queries {
                 let rem = dl.saturating_duration_since(Instant::now()).as_millis() as u64;
                 bail_if!(rem == 0, DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
@@ -696,7 +700,7 @@ afns! {
             Ok(o) => o, Err(e) => return Ok(tr.err_resp(&s, "simpledb.query_stream", e)),
         }; when!(out.executed_ddl || kind == StatementKind::Ddl => tr.audit_ddl(&s, &db, &req.sql));
         let (hdr, rc, lsn, rows) = (encode_stream_hdr_parts(&out.columns, out.lsn, role, out.rows_affected), out.rows.len() as u64, out.lsn, out.rows);
-        let sqos = QueryQos::new(&tr.tenant, Duration::ZERO, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id));
+        let sqos = QueryQos::new_with_global(&tr.tenant, Duration::ZERO, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id), tr.rt.sql.global_mem_budget());
         if let Err(e) = sqos.try_alloc(rows_mem_bytes(&rows, hdr.len() as u64)) { return Ok(tr.err_resp(&s, "simpledb.query_stream", e)); }
         let stream = futures::StreamExt::fuse(futures::stream::unfold(
             (Some(hdr), rows, 0usize, bytes::BytesMut::with_capacity(8192), tr._quota.take(), sqos),

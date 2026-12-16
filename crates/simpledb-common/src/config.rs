@@ -49,7 +49,14 @@ def_serde_enums! {
     #[serde(tag = "mode", rename_all = "snake_case")] @d(PartialEq, Eq, Default) pub enum TsoMode { #[default] Embedded, Remote { endpoints: Vec<String> } }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WalVoters { pub endpoints: [String; 3], pub tls: ClientTlsConfig }
+pub struct WalVoters {
+    pub endpoints: [String; 3],
+    pub tls: ClientTlsConfig,
+    /// When set, route requests through the single-port Multi-LS Shared Log Service (`MultiLsRequest`)
+    /// under this `ls_id` instead of legacy per-port `Request` frames.
+    #[serde(default)]
+    pub ls_id: Option<String>,
+}
 fn percent_decode(s: &str) -> String {
     let (b, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0); while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
@@ -116,6 +123,40 @@ impl ObjectStoreConfig {
             )),
         }
     }
+    /// Scope this storage configuration under a child sub-prefix/subdirectory (e.g., per-LS isolation on a Multi-LS DataNode).
+    pub fn with_sub_prefix(&self, segment: &str) -> Self {
+        let seg = segment.trim_matches('/');
+        if seg.is_empty() { return self.clone(); }
+        let join = |base: &str| {
+            let b = base.trim_matches('/');
+            if b.is_empty() { seg.to_string() } else { format!("{b}/{seg}") }
+        };
+        match self {
+            Self::Memory => Self::Memory,
+            Self::LocalFs { root } => Self::LocalFs { root: std::path::Path::new(root).join(seg).to_string_lossy().into_owned() },
+            Self::S3(c) => { let mut n = c.clone(); n.prefix = join(&n.prefix); Self::S3(n) }
+            Self::Gcs(c) => { let mut n = c.clone(); n.prefix = join(&n.prefix); Self::Gcs(n) }
+            Self::Azblob(c) => { let mut n = c.clone(); n.prefix = join(&n.prefix); Self::Azblob(n) }
+            Self::Oss(c) => { let mut n = c.clone(); n.prefix = join(&n.prefix); Self::Oss(n) }
+            Self::R2(c) => { let mut n = c.clone(); n.prefix = join(&n.prefix); Self::R2(n) }
+        }
+    }
+    /// Canonical normalized storage root identifier used to detect duplicate Primary mounts on the same backing prefix.
+    /// Returns `None` for `Memory` stores (each in-memory store instance is isolated).
+    pub fn canonical_root_key(&self) -> Option<String> {
+        match self {
+            Self::Memory => None,
+            Self::LocalFs { root } => {
+                let p = std::fs::canonicalize(root).unwrap_or_else(|_| std::path::PathBuf::from(root));
+                Some(format!("file://{}", p.to_string_lossy().trim_end_matches('/')))
+            }
+            Self::S3(c) => Some(format!("s3://{}/{}/{}", c.endpoint.as_deref().unwrap_or("").trim_end_matches('/'), c.bucket, c.prefix.trim_matches('/'))),
+            Self::Gcs(c) => Some(format!("gcs://{}/{}/{}", c.endpoint.as_deref().unwrap_or("").trim_end_matches('/'), c.bucket, c.prefix.trim_matches('/'))),
+            Self::Azblob(c) => Some(format!("azblob://{}/{}/{}", c.endpoint.as_deref().unwrap_or("").trim_end_matches('/'), c.container, c.prefix.trim_matches('/'))),
+            Self::Oss(c) => Some(format!("oss://{}/{}/{}", c.endpoint.as_deref().unwrap_or("").trim_end_matches('/'), c.bucket, c.prefix.trim_matches('/'))),
+            Self::R2(c) => Some(format!("r2://{}/{}/{}", c.endpoint.as_deref().unwrap_or("").trim_end_matches('/'), c.bucket, c.prefix.trim_matches('/'))),
+        }
+    }
 }
 def_cfg! { pub struct EtcdConfig { pub endpoints: Vec<String> = vec!["http://127.0.0.1:2379".into()], pub prefix: String = "/simpledb".into(), pub cell_id: String = "default".into(), pub mode: EtcdCoordMode, pub username: Option<String>, @secret secret pub password: Option<String>, pub tls: Option<ClientTlsConfig>, pub connect_timeout_ms: u64 = 3_000, pub request_timeout_ms: u64 = 2_000, pub keep_alive_interval_ms: u64 = 1_000 } }
 def_cfg! { pub struct StorageConfig { pub object_store: ObjectStoreConfig = ObjectStoreConfig::Memory, pub local_append_wal: bool, pub group_commit_interval_ms: u64 = 5, pub group_commit_max_bytes: usize = 2 << 20, pub group_commit_tenant_max_bytes: usize = 1 << 20, pub memtable_size_bytes: usize = 16 << 20, pub max_imm_memtables: usize = 4, pub wal_upload_concurrency: usize = 1, pub replicated_wal: bool, pub wal_voters: Option<WalVoters>, pub adaptive_group_commit: bool = true, pub readable_snapshots: bool = true, pub wal_max_pending_transactions: usize = 1024, pub wal_max_pending_bytes: usize = 64 << 20, pub wal_max_pending_tenant_bytes: usize = 32 << 20, pub wal_max_pending_age_ms: u64 = 1_000, pub l0_compaction_trigger: usize = 4, pub l0_slowdown_trigger: usize = 12, pub l0_stop_trigger: usize = 20, pub sst_block_size_bytes: usize = 64 << 10, pub sst_small_whole_read_bytes: usize = 256 << 10, pub bloom_bits_per_key: usize = 10, pub block_cache_bytes: u64 = 256 << 20, pub local_disk_cache_dir: Option<String>, #[serde(default)] pub local_disk_cache_bytes: u64, pub wal_ring_buffer_bytes: usize = 64 << 20, pub gc_grace_period_secs: u64 = 300, pub replica_poll_interval_ms: u64 = 50, pub replica_lsn_wait_timeout_ms: u64 = 250, pub blob_inline_threshold_bytes: usize = 4096, pub compaction_io_limit_bytes_per_sec: u64 = 64 << 20, #[serde(default)] pub compaction_warm_l1_cache: bool, #[serde(default)] pub coordinator: CoordinatorConfig } }
@@ -141,7 +182,7 @@ impl AuditSinkConfig {
 }
 def_cfg! { pub struct OtelConfig { pub otlp_traces_endpoint: Option<String>, pub service_name: String = "simpledb".into(), pub flush_interval_ms: u64 = 1_000 } }
 def_cfg! { pub struct OidcConfig { pub enabled: bool, pub issuer: String, pub audience: Option<String>, pub client_id: Option<String>, pub authorization_endpoint: Option<String>, pub token_endpoint: Option<String>, pub jwks_uri: Option<String>, @secret secret pub hs256_secret: Option<String>, pub static_jwks: Option<serde_json::Value>, pub tenant_claim: String = "tenant".into(), pub roles_claim: String = "roles".into(), pub grants_claim: String = "grants".into(), pub admin_role: Option<String> = Some("simpledb_admin".into()), pub default_role: String = "reader".into(), pub jwks_cache_ttl_secs: u64 = 300, pub clock_skew_secs: u64 = 60, pub scopes: String = "openid profile email".into() } }
-def_cfg! { pub struct DistributedConfig { pub enabled: bool, pub tso_mode: TsoMode, pub tso_window_ms: u64 = 3_000, pub tso_batch_wait_us: u64 = 50, pub async_commit: bool = true, pub async_commit_max_keys: usize = 256, pub async_commit_max_secondary_bytes: usize = 8_192, pub lock_ttl_ms: u32 = 3_000, pub rebalance_interval_secs: u64, pub pitr_retention_secs: u64, pub safe_ts_broadcast_interval_ms: u64 = 50, pub gc_safepoint_interval_secs: u64 = 10, pub default_hash_partitions: u32 = 16, pub broadcast_join_max_bytes: usize = 4 << 20, @secret secret pub internal_auth_token: Option<String> } }
+def_cfg! { pub struct DistributedConfig { pub enabled: bool, pub tso_mode: TsoMode, pub tso_window_ms: u64 = 3_000, pub tso_batch_wait_us: u64 = 50, pub async_commit: bool = true, pub async_commit_max_keys: usize = 256, pub async_commit_max_secondary_bytes: usize = 8_192, pub lock_ttl_ms: u32 = 3_000, pub rebalance_interval_secs: u64, pub auto_split_threshold_bytes: u64, pub auto_split_interval_secs: u64 = 30, pub pitr_retention_secs: u64, pub safe_ts_broadcast_interval_ms: u64 = 50, pub gc_safepoint_interval_secs: u64 = 10, pub default_hash_partitions: u32 = 16, pub broadcast_join_max_bytes: usize = 4 << 20, @secret secret pub internal_auth_token: Option<String> } }
 def_cfg! { pub struct NodeFileConfig { pub cell_id: Option<String>, pub storage: Option<StorageConfig>, pub txn: Option<TxnConfig>, pub auth: Option<AuthConfig>, pub oidc: Option<OidcConfig>, pub diagnostics: Option<DiagnosticsConfig>, pub ha: Option<HaConfig>, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub distributed: Option<DistributedConfig> } }
 impl NodeFileConfig {
     pub fn load_from_json_file(path: &str) -> DbResult<Self> {

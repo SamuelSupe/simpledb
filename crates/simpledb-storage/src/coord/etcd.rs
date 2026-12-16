@@ -6,7 +6,7 @@ use crate::coord::{
     ManifestEntryRef as Mref, MetadataCommitBackend, WalEntryRef as Wref, WalUploadBackend, blob_digest,
 };
 use crate::lease::{LeaseCoordinator, LeaseRecord as Lr};
-use crate::manifest::{EpochWalRange as Ewr, Manifest as Mf, epoch_manifest_path_unique};
+use crate::manifest::{EpochWalRange as Ewr, Manifest as Mf, epoch_manifest_path_unique, load_manifest_history_from_store};
 use crate::pitr::discover_offline_history;
 use crate::prelude::*;
 use crate::store::{ConditionalPutError as Cpe, ObjectStoreClient as Osc};
@@ -419,10 +419,10 @@ pub async fn bootstrap_etcd_from_object_store_impl(scfg: &Ocfg, ecfg: &Ec, force
     let (store, mut cli, keys) = (Osc::offline_source(scfg)?, connect_etcd(ecfg).await?, EtcdKeys::new(ecfg));
     let init = !force && !etcd_get(&cli, keys.ep(), None, "check epoch").await?.kvs().is_empty();
     bail_if!(init, sto(format!("etcd '{}' already initialized (--force)", keys.0)));
-    // BUG-71: validate and load source store BEFORE wiping etcd on --force.
-    let (mp, wp) = discover_offline_history(&store).await?; let ms = load_parallel(mp, 32, |(id, p)| {
-        let s = store.clone(); async move { s.get(&p).await?.map(|r| Mf::decode(&r).map(|m| (id, p, m))).transpose() }
-    }).await?; let (lmid, lmp, lm) = ms.last().cloned().ok_or_else(|| sto("source has no manifest"))?; let ws = load_parallel(wp, 32, |(seq, p)| {
+    // BUG-71 & Phase A4: validate and load full + incremental SMDBMNF4 manifest history BEFORE wiping etcd on --force.
+    let (mp, wp) = discover_offline_history(&store).await?;
+    let ms = load_manifest_history_from_store(&store, &mp).await?;
+    let (lmid, lmp, lm) = ms.last().cloned().ok_or_else(|| sto("source has no manifest"))?; let ws = load_parallel(wp, 32, |(seq, p)| {
         let s = store.clone(); async move {
             s.get_wal(&p).await?.map(|r| {
                 let d = blob_digest(&r);

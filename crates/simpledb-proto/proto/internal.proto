@@ -64,11 +64,15 @@ message LoadChunkFrame {
   bytes schema_bincode = 5;
   // Bincode-encoded Vec<Row> batch.
   bytes rows_bincode = 6;
+  // Logical Router cell_id owning the rows in this chunk (empty falls back to node's cell_id).
+  string cell_id = 7;
 }
 
 message LoadSummary {
   uint64 rows_loaded = 1;
   uint64 visible_lsn = 2;
+  // Highest GlobalTs commit timestamp produced across loaded chunks.
+  uint64 high_commit_ts = 3;
 }
 
 message TsoBatchReq {

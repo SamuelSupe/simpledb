@@ -1,0 +1,749 @@
+use crate::cbo::{
+    AutoAnalyzeTracker, CboAccessChoice, PhysicalJoinKind, choose_access_path_cbo,
+    choose_physical_join, compute_table_stats_storage, estimate_filter_selectivity,
+};
+use crate::constraints::{
+    check_table_constraints, enforce_parent_foreign_keys, enforce_parent_foreign_keys_batch,
+    enforce_parent_foreign_keys_delete_batch, validate_child_foreign_keys, validate_fk_for_existing_rows_batched,
+};
+use crate::dist_plan::check_not_internal_gidx;
+use crate::expr::{
+    Coercibility as Coerc, ColumnBinding, CompiledExpr, CompiledPred, EqKey, InSetScope,
+    MAX_BOUND_AST_BYTES, RowScope as Scope, bind_params, cmp_datum_collation, cmp_datum_sort,
+    combine_collation_info, datum_ast_bytes, datum_to_ast_expr, datum_to_jsonb_value,
+    eval_binary_datum, eval_expr, eval_predicate, expr_collation, expr_collation_info,
+    expr_contains_agg, expr_has_subquery, expr_visit_no_subquery_mut, fn_arg_exprs, ident_name,
+    is_agg_fn_name, is_deterministic_expr, make_in_set_expr, normalize_datum_for_collation,
+    object_name_last, sql_type_to_data_type, try_resolve_col, update_exact_col_flags, wrap_column_collation, wrap_explicit_collation,
+};
+use crate::info_schema::{
+    col_key_and_extra, execute_show_indexes, execute_show_status, execute_show_table_status,
+    execute_show_triggers, execute_show_variables, extract_show_like_pattern,
+    load_information_schema_table, match_show_like, simple_out as simple_rows_out,
+};
+use crate::parser::{ExtendedCommand, format_mysql_node, parse_mysql_sql};
+use crate::planner::{
+    AccessPath as Ap, InvertedPred, RangeBound as Rb, choose_access_path, choose_access_path_for,
+    collect_and_conjuncts as collect_top_and_conjuncts, collect_referenced_col_ids,
+    exact_eq_cast_for_collation, explicit_collation_conflicts, unique_btree_null_complete,
+};
+use crate::qos::{QueryQos, approx_row_bytes};
+use crate::row_io::{
+    BlobReadMode, apply_row_update, backfill_index, build_index_def, cast_column,
+    decode_row_from_cells, decode_row_with_mask, decode_row_with_pruning, delete_row_and_indexes,
+    encode_table_pk_suffix, find_all_unique_conflict_pks, find_unique_conflict_pk,
+    generated_col_eval_order, parse_inverted_index_options, parse_single_expr,
+    populate_generated_columns, populate_generated_columns_best_effort, table_scope, write_row_and_indexes, write_row_and_indexes_with_epk,
+};
+use crate::triggers::{fire_triggers, validate_trigger_statements};
+use crate::unnest::{
+    CorrEq, ScalarAggKind, ScalarProjKind, UnnestSpec, apply_exists_unnest, apply_in_unnest,
+    apply_scalar_agg_cmp_unnest, build_scalar_proj_map, has_json_corr_values, lookup_scalar_proj, try_plan_scalar_proj_unnest, try_plan_where_unnest,
+};
+use crate::window::{evaluate_windows, expr_has_window, projection_has_window};
+use bytes::{Bytes, BytesMut};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use simpledb_catalog::{
+    CatalogManager, CheckConstraintDef, ColumnDef as Col, ForeignKeyDef, GeneratedColumnDef,
+    IndexDef as Idx, IndexKind as Ik, IndexKind, IndexState as Is, ReferentialAction,
+    TableSchema as Schema, TableSchema, TableStats, TenantRegistry, TriggerEvent, TriggerSchema, TriggerTiming, ViewSchema,
+};
+use simpledb_common::codec::{
+    BlobRef, StoredCell, decode_datum_memcomparable, decode_row_cells_bytes, encode_blob_key,
+    encode_canonical_json_val, encode_datum_memcomparable, encode_index_prefix,
+    encode_inverted_index_prefix, encode_inverted_path_prefix, encode_inverted_val_prefix,
+    encode_jpath_prefix, encode_pk_suffix, encode_row_key_from_pk_bytes, encode_table_all_data_prefix, encode_table_db_prefix, encode_table_key,
+    encode_table_row_prefix, extract_pk_from_inverted_key, prefix_end, try_encode_row_cells,
+};
+use simpledb_common::jsonb::{CanonicalJsonVal as Jv, Jsonb};
+use simpledb_common::{
+    Collation as Coll, ColumnMeta, DataType as Dt, Datum as D, Datum, DbError, DbResult,
+    IsolationLevel, Lsn, Privilege as P, Row, TableId, TenantContext, TenantId, dec_json, enc_json,
+};
+use simpledb_storage::{StorageEngine, TenantScopedStorage};
+use simpledb_txn::{LockManager, LockMode as Lm, Transaction as Tx, Transaction};
+use sqlparser::ast::{
+    AlterColumnOperation as Aco, AlterIndexOperation, AlterTableOperation as Ato, Analyze,
+    Assignment, AssignmentTarget, BinaryOperator as Bo, ColumnOption as Co, CreateIndex,
+    CreateTable, DataType as AstDt, Delete, Distinct, DuplicateTreatment, Expr as E, Expr,
+    FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident,
+    InTarget, Insert, Join, JoinConstraint as Jc, JoinOperator as Jo, LimitClause, LockType,
+    MySQLColumnPosition, ObjectName, ObjectType, OnInsert, OrderBy, OrderByExpr as Obe,
+    OrderByKind, OrderBySort, Query, RenameTableNameKind, Select, SelectItem as Si,
+    SelectItemQualifiedWildcardKind, SetExpr as Se, SetOperator, SetQuantifier, ShowCreateObject,
+    Statement as Stmt, Statement, TableAlias, TableConstraint as Tc, TableFactor as Tf,
+    TableObject, TableWithJoins as Twj, TriggerEvent as AstTriggerEvent, TriggerPeriod, Update, Use, Value, visit_expressions, visit_expressions_mut,
+};
+use std::borrow::Cow;
+use std::cmp::Ordering as Ord;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::ops::ControlFlow as Cf;
+use std::pin::Pin;
+use std::sync::Arc;
+macro_rules! items { ($($i:item)*) => { $($i)* }; }
+macro_rules! fns {
+    ($($(#[$m:meta])* $v:vis fn $n:ident $(<$($lt:lifetime),*>)? ($($a:tt)*) $(-> $r:ty)? $b:block)*) => {
+        $($(#[$m])* $v fn $n $(<$($lt),*>)? ($($a)*) $(-> $r)? $b)*
+    };
+}
+macro_rules! afns {
+    ($($(#[$m:meta])* $v:vis async fn $n:ident $(<$($lt:lifetime),*>)? ($($a:tt)*) $(-> $r:ty)? $b:block)*) => {
+        $($(#[$m])* $v async fn $n $(<$($lt),*>)? ($($a)*) $(-> $r)? $b)*
+    };
+}
+type Ctx<'a> = ExecCtx<'a>;
+type Out = ExecutionOutput;
+type Res<T> = DbResult<T>;
+type CteMap = HashMap<String, Arc<(Vec<ColumnMeta>, Vec<Coll>, Vec<Row>)>>;
+type Rel = (Vec<Row>, Scope, Vec<Dt>);
+type Side<'a> = (&'a [Dt], &'a Scope);
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type OptTx<'a> = Option<&'a Tx>;
+type OptMutTx<'a> = Option<&'a mut Tx>;
+type ArcSchema = Arc<Schema>;
+type RowCells = (Vec<StoredCell>, Row);
+type StrSet = HashSet<String>;
+type ColSet<'a> = Option<&'a HashSet<u16>>;
+type Kv = (Bytes, Bytes);
+type OptU = Option<usize>;
+type Page = (bool, usize, OptU);
+type BaseTbl = (ArcSchema, Option<String>);
+type RowDec<'a> = (&'a Schema, &'a [u8], &'a Bytes, Option<&'a [bool]>);
+type Kr<'a> = (&'a Bytes, &'a Bytes);
+type OptCells = Option<RowCells>;
+type MutExec<'a> = (&'a Ctx<'a>, OptMutTx<'a>, &'a CteMap);
+type QFut<'a> = BoxFut<'a, Res<QueryOut>>;
+#[derive(Clone, Copy)]
+struct QEnv<'a>(&'a Ctx<'a>, OptTx<'a>, &'a CteMap);
+const MAX_RECURSIVE_CTE_ITERS: usize = 1000;
+const MAX_VIEW_DEPTH: usize = if cfg!(debug_assertions) { 6 } else { 16 };
+const MAX_QUERY_DEPTH: usize = if cfg!(debug_assertions) { 6 } else { 24 };
+const INLJ_MAX_DRIVING_ROWS: usize = 256;
+macro_rules! ensure { ($c:expr, $e:expr) => { if !($c) { return Err($e); } }; }
+macro_rules! ret_if { ($c:expr => $v:expr) => { if $c { return $v; } }; ($c:expr) => { if $c { return Ok(None); } }; }
+macro_rules! cont_if { ($c:expr) => { if $c { continue; } }; }
+macro_rules! brk_if { ($c:expr) => { if $c { break; } }; }
+macro_rules! sem_err { ($($t:tt)*) => { DbError::SemanticError(format!($($t)*)) }; }
+macro_rules! unsup { ($($t:tt)*) => { DbError::Unsupported(format!($($t)*)) }; }
+
+mod agg_subquery;
+mod ddl;
+mod dml;
+mod explain;
+mod join;
+mod query;
+mod scan;
+use {agg_subquery::*, ddl::*, dml::*, explain::*, join::*, query::*, scan::*};
+pub(crate) use agg_subquery::eval_strict_limit;
+pub(crate) use ddl::{classify_functional_or_mv_index, truncate_target};
+fns! {
+    fn eq_ci(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) }
+    fn lc(s: &str) -> String { s.to_ascii_lowercase() }
+    fn uc(s: &str) -> String { s.to_ascii_uppercase() }
+    fn obj_uc(o: &ObjectName) -> String { uc(&object_name_last(o)) }
+    fn null_expr() -> E { E::Value(Value::Null.into()) }
+    fn col_meta(name: impl Into<String>, ty: impl Into<String>) -> ColumnMeta { ColumnMeta { name: name.into(), data_type: ty.into() } }
+    fn col_bind(ta: Option<String>, cn: String, idx: usize, col: Coll) -> ColumnBinding {
+        ColumnBinding { table_alias: ta, col_name: cn, index: idx, collation: col }
+    }
+    fn scope_colls(s: &Scope) -> Vec<Coll> { s.bindings.iter().map(|b| b.collation).collect() }
+    fn dstr(s: impl Into<String>) -> D { D::String(s.into()) }
+    fn pend(p: &[u8]) -> Bytes { prefix_end(p).unwrap() }
+}
+items! { fn finish_sp<T>(tx: &mut Tx, sp: usize, r: Res<T>) -> Res<T> { if r.is_err() { tx.rollback_to(sp); } r } }
+fns! {
+    fn need_tx<'a>(tx: OptMutTx<'a>) -> Res<&'a mut Tx> { tx.ok_or(DbError::ReadOnly) }
+    fn subst_tags(expr: &mut E, mut done: HashMap<String, E>) {
+        let _ = expr_visit_no_subquery_mut(expr, &mut |e| {
+            if let E::Identifier(id) = e && let Some(rep) = done.remove(&id.value)
+            { *e = rep; return Ok(false); }
+            Ok(true)
+        });
+    }
+}
+type TagList = Vec<(String, E)>;
+fns! {
+    fn extract_tagged(e: &mut E, pfx: &str, out: &mut TagList, mut f: impl FnMut(&mut E) -> bool) {
+        let _ = expr_visit_no_subquery_mut(e, &mut |sub| {
+            if f(sub) {
+                let tag = format!("{pfx}{}", out.len()); out.push((tag.clone(), std::mem::replace(sub, E::Identifier(Ident::new(&tag)))));
+                return Ok(false);
+            }
+            Ok(true)
+        });
+    }
+}
+#[derive(Debug, Clone)]
+pub struct ExecutionOutput {
+    pub columns: Vec<ColumnMeta>, pub rows: Vec<Row>, pub rows_affected: u64, pub last_insert_id: Option<u64>,
+    pub lsn: Lsn, pub new_database: Option<String>, pub executed_ddl: bool, pub results: Vec<ExecutionOutput>,
+}
+
+impl ExecutionOutput {
+    fns! {
+        pub fn empty_ok(lsn: Lsn) -> Self { Self::affected(0, None, lsn) }
+        pub fn affected(rows_affected: u64, last_insert_id: Option<u64>, lsn: Lsn) -> Self {
+            Self {
+                columns: Vec::new(), rows: Vec::new(), rows_affected, last_insert_id,
+                lsn, new_database: None, executed_ddl: false, results: Vec::new(),
+            }
+        }
+        fn rows(columns: Vec<ColumnMeta>, rows: Vec<Row>, lsn: Lsn) -> Self { Self { columns, rows,..Self::empty_ok(lsn) } }
+    }
+}
+items! { struct QueryOut { out: Out, collations: Vec<Coll>, coercibilities: Vec<Coerc> } }
+impl QueryOut {
+    fns! {
+        fn new(c: Vec<ColumnMeta>, r: Vec<Row>, cl: Vec<Coll>, co: Vec<Coerc>, lsn: Lsn) -> Self {
+            Self { out: Out::rows(c, r, lsn), collations: cl, coercibilities: co }
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct ExecCtx<'a> {
+    pub engine: &'a Arc<dyn StorageEngine>, pub scoped: &'a TenantScopedStorage, pub lock_mgr: &'a LockManager, pub catalog: &'a Arc<CatalogManager>,
+    pub tenants: &'a TenantRegistry, pub tenant: &'a TenantContext, pub database: &'a str, pub snapshot_lsn: Lsn,
+    pub is_as_of: bool, pub blob_inline_threshold: usize, pub inverted_index_hint: bool, pub view_depth: usize,
+    pub trigger_depth: usize, pub query_depth: usize, pub qos: &'a QueryQos, pub auto_analyze: Option<&'a Arc<AutoAnalyzeTracker>>,
+}
+
+impl<'a> ExecCtx<'a> {
+    fns! {
+        pub(crate) fn catalog_as_of(&self) -> Option<Lsn> { self.is_as_of.then_some(self.snapshot_lsn) }
+        pub(crate) fn catalog_lsn(&self, tx: Option<&Transaction>) -> Option<Lsn> { (self.is_as_of || tx.is_none()).then_some(self.snapshot_lsn) }
+        pub(crate) fn check_timeout(&self) -> DbResult<()> { self.qos.check_deadline() }
+        pub(crate) fn charge_mem(&self, bytes: u64) -> DbResult<()> { self.qos.try_alloc(bytes) }
+        pub(crate) fn notify_table_write(&self, schema: &Arc<TableSchema>, rows_delta: u64) {
+            if let Some(aa) = self.auto_analyze {
+                aa.record_write_and_maybe_spawn(self.engine.clone(), self.catalog.clone(), self.tid(), self.database, schema.clone(), rows_delta);
+            }
+        }
+        fn tid(&self) -> TenantId { self.tenant.tenant_id }
+        fn max_scan(&self) -> usize { self.tenant.quota.max_scan_rows as usize }
+        fn with_db<'b>(&'b self, db: &'b str) -> Ctx<'b> { Ctx { database: db, ..*self } }
+        fn deeper(&self) -> Ctx<'a> { Ctx { query_depth: self.query_depth + 1, ..*self } }
+        fn priv_check(&self, db: &str, tbl: Option<&str>, p: P) -> Res<()> { self.tenant.check_privilege(db, tbl, p) }
+        fn res_priv(&self, obj: &ObjectName, p: P) -> Res<(Cow<'a, str>, String)> {
+            let (db, tn) = resolve_db_and_table(self.database, obj)?; self.priv_check(&db, Some(&tn), p)?; Ok((db, tn))
+        }
+        fn lsn(&self, tx: OptTx<'_>) -> Lsn { tx.map_or(self.snapshot_lsn, |t| t.read_ts) }
+        fn can_see_db(&self, db: &str) -> Res<()> {
+            let ok = self.tenant.can_see_database(db); ensure!(ok, DbError::Forbidden(format!("access denied to database '{db}'"))); Ok(())
+        }
+        fn row_pfx(&self, id: TableId) -> Bytes { encode_table_row_prefix(self.tid(), id) }
+        fn row_key(&self, id: TableId, epk: &[u8]) -> Bytes { encode_row_key_from_pk_bytes(self.tid(), id, epk) }
+        pub(crate) fn charge_row(&self, r: &[D]) -> Res<()> { self.charge_mem(approx_row_bytes(r)) }
+        fn tick(&self, i: usize) -> Res<()> { if i & 63 == 0 { self.check_timeout()?; } Ok(()) }
+        fn check_scan(&self, n: usize, max_scan: usize) -> Res<()> { self.tick(n)?; check_scan_limit(n, max_scan) }
+        fn check_storage_quota(&self, extra: u64) -> Res<()> {
+            let m = self.tenant.quota.max_storage_bytes;
+            ensure!(self.tenants.approx_storage_bytes(self.tid()).saturating_add(extra) < m, DbError::StorageQuotaExceeded(format!("tenant '{}' exceeded storage quota {m}", self.tenant.tenant_slug))); Ok(())
+        }
+        fn add_quota(&self, wb: &mut u64, n: u64) -> Res<()> { *wb = wb.saturating_add(n); self.check_storage_quota(*wb) }
+    }
+    afns! {
+        async fn table_at(&self, db: &str, tn: &str, tx: OptTx<'_>) -> Res<Option<Schema>> {
+            self.catalog.get_table_at(self.tid(), db, tn, tx, self.catalog_lsn(tx)).await
+        }
+        async fn table_arc_at(&self, db: &str, tn: &str, tx: OptTx<'_>) -> Res<Option<ArcSchema>> {
+            self.catalog.get_local_table_arc_at(self.tid(), db, tn, tx, self.catalog_lsn(tx)).await
+        }
+        async fn table_for_upd(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<Option<Schema>> {
+            let out = self.catalog.get_table_for_update(self.tid(), db, tn, tx, self.lock_mgr).await?;
+            if let Some(ref s) = out && s.partition.is_some() {
+                return Err(unsup!("partitioned table '{}' must be modified through a distributed Router", s.name));
+            }
+            Ok(out)
+        }
+        async fn need_tbl_upd(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<Schema> {
+            self.table_for_upd(db, tn, tx).await?.ok_or_else(|| DbError::TableNotFound(tn.into()))
+        }
+        async fn table_for_dml(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<Option<ArcSchema>> {
+            let out = self.catalog.get_table_for_dml(self.tid(), db, tn, tx, self.lock_mgr).await?;
+            if let Some(ref s) = out && s.partition.is_some() {
+                return Err(unsup!("partitioned table '{}' must be accessed through a distributed Router", s.name));
+            }
+            Ok(out)
+        }
+        async fn need_tbl_dml(&self, db: &str, tn: &str, tx: &mut Tx) -> Res<ArcSchema> {
+            self.table_for_dml(db, tn, tx).await?.ok_or_else(|| DbError::TableNotFound(tn.into()))
+        }
+        async fn view_at(&self, db: &str, vn: &str, tx: OptTx<'_>) -> Res<Option<ViewSchema>> {
+            self.catalog.get_view_at(self.tid(), db, vn, tx, self.catalog_lsn(tx)).await
+        }
+        async fn save_schema(&self, s: &Schema, tx: &mut Tx) -> Res<()> { self.catalog.save_table_schema(self.tid(), s, tx, self.lock_mgr).await }
+        async fn put(&self, tx: &mut Tx, k: Bytes, v: Bytes) -> Res<()> { tx.put(self.engine, self.scoped, self.lock_mgr, k, v).await }
+        async fn del(&self, tx: &mut Tx, k: Bytes) -> Res<()> { tx.delete(self.engine, self.scoped, self.lock_mgr, k).await }
+        async fn lock_get(&self, tx: &mut Tx, k: Bytes, m: Lm) -> Res<Option<Bytes>> {
+            tx.lock_and_get_latest(self.engine, self.scoped, self.lock_mgr, k, m).await
+        }
+        async fn lock_get_prov(&self, tx: &mut Tx, k: Bytes, m: Lm) -> Res<(Option<Bytes>, bool)> {
+            tx.lock_and_get_latest_provisional(self.engine, self.scoped, self.lock_mgr, k, m).await
+        }
+        async fn scan_latest(&self, tx: &Tx, pfx: &[u8]) -> Res<Vec<(Bytes, Bytes)>> {
+            tx.scan_at(self.scoped, pfx, &pend(pfx), self.engine.visible_lsn()).await
+        }
+        async fn scan_latest_page(&self, tx: &Tx, cur: &mut Bytes, end: &Bytes, ts: Lsn) -> Res<Option<Vec<Kv>>> {
+            ret_if!(*cur >= *end => Ok(None)); self.check_timeout()?; let p = tx.scan_at_budgeted(self.scoped, cur, end, ts, 512, 2 << 20).await?;
+            *cur = match p.entries.last() { Some((k, _)) if p.has_more => Bytes::from([&k[..], &[0u8]].concat()), _ => end.clone() };
+            Ok((!p.entries.is_empty()).then_some(p.entries))
+        }
+        async fn dec_row(&self, tx: OptTx<'_>, s: &Schema, epk: &[u8], rv: &Bytes) -> Res<Row> {
+            decode_row_with_pruning(self, tx, s, epk, rv, None, true).await
+        }
+        async fn dec_mask(&self, tx: OptTx<'_>, d: RowDec<'_>, m: impl Into<BlobReadMode>) -> Res<Row> {
+            match d.3 {
+                Some(ms) => decode_row_with_mask(self, tx, d.0, d.1, d.2, ms, m).await,
+                None => decode_row_with_pruning(self, tx, d.0, d.1, d.2, None, m).await,
+            }
+        }
+        async fn scan_ord(&self, t: OptTx<'_>, r: Kr<'_>, ts: Lsn, o: (OptU, bool)) -> Res<Vec<Kv>> {
+            match t {
+                Some(t) => t.scan_at_ordered(self.scoped, r.0, r.1, ts, o.0, o.1).await,
+                None => self.scoped.scan_ordered(r.0, r.1, ts, o.0, o.1).await,
+            }
+        }
+        async fn scan_ap_raw(&self, tx: &Tx, s: &Schema, ap: &Ap, ts: Lsn, rev: bool) -> Res<Vec<Kv>> {
+            let max_s = self.max_scan(); if let Some((pfx, ranges, None)) = ap_key_ranges(self, s, ap) {
+                let (lo, hi) = &ranges[0]; let kvs = self.scan_ord(Some(tx), (lo, hi), ts, (Some(max_s.saturating_add(1)), rev)).await?;
+                check_scan_limit(kvs.len(), max_s)?; return Ok(kvs.into_iter().map(|(k, v)| (k.slice(pfx.len()..), v)).collect());
+            }
+            let mut pairs = Vec::new(); for (i, epk) in self.scan_pks(Some(tx), s, ap, (ts, None), rev).await?.into_iter().enumerate() {
+                self.tick(i)?; if let Some(raw) = tx.get_at(self.scoped, &self.row_key(s.table_id, &epk), ts).await? { pairs.push((epk, raw)); }
+            }
+            Ok(pairs)
+        }
+        async fn dec_cells(&self, tx: OptTx<'_>, s: &Schema, epk: &[u8], rv: &Bytes) -> Res<RowCells> {
+            let cells = decode_row_cells_bytes(rv)?; let row = decode_row_from_cells(self, tx, s, epk, &cells, None, true).await?; Ok((cells, row))
+        }
+        async fn get_full(&self, tx: &Tx, s: &Schema, epk: &[u8]) -> Res<OptCells> {
+            let k = self.row_key(s.table_id, epk); match tx.get_at(self.scoped, &k, self.engine.visible_lsn()).await? {
+                Some(raw) => Ok(Some(self.dec_cells(Some(tx), s, epk, &raw).await?)), None => Ok(None),
+            }
+        }
+        async fn get_snap(&self, tx: OptTx<'_>, k: &[u8]) -> Res<Option<Bytes>> {
+            match tx { Some(t) => t.get_snapshot(self.engine, self.scoped, k).await, None => self.scoped.get(k, self.snapshot_lsn).await }
+        }
+        async fn eval_mat(&self, tx: OptTx<'_>, e: &E, r: &[D], s: &Scope, c: &CteMap) -> Res<D> {
+            ret_if!(!expr_has_subquery(e) => eval_expr(e, r, s)); let mut rs = InSetScope::new();
+            let m = QEnv(self, tx, c).mat_sq(e.clone(), Some((r, s)), &mut rs).await?; eval_expr(&m, r, s)
+        }
+        async fn eval_pred(&self, tx: OptTx<'_>, e: &E, r: &[D], s: &Scope, c: &CteMap) -> Res<bool> {
+            Ok(self.eval_mat(tx, e, r, s, c).await?.as_bool() == Some(true))
+        }
+        async fn list_tables_ddl(&self, db: &str, tx: &Tx) -> Res<Vec<Schema>> {
+            let Some(d) = self.catalog.get_database(self.tid(), db, Some(tx)).await? else { return Ok(Vec::new()); };
+            self.scan_latest(tx, &encode_table_db_prefix(self.tid(), d.db_id)).await?.into_iter().map(|(_, v)| dec_json(&v)).collect()
+        }
+        async fn del_prefix(&self, tx: &mut Tx, pfx: &[u8]) -> Res<()> {
+            let (mut cur, end, vis) = (Bytes::copy_from_slice(pfx), pend(pfx), self.engine.visible_lsn());
+            while let Some(pg) = self.scan_latest_page(tx, &mut cur, &end, vis).await? { for (k, _) in pg { self.del(tx, k).await?; } }
+            Ok(())
+        }
+        async fn drop_idx_data(&self, tx: &mut Tx, tid: u32, iid: u32, kind: &Ik) -> Res<()> {
+            let ipfx = match kind {
+                Ik::Inverted(_) | Ik::MultiValued { .. } => { encode_inverted_index_prefix(self.tid(), tid, iid) }
+                _ => encode_index_prefix(self.tid(), tid, iid),
+            }; self.del_prefix(tx, &ipfx).await?; if matches!(kind, Ik::Inverted(_)) {
+                self.del_prefix(tx, &encode_jpath_prefix(self.tid(), tid, iid)).await?; self.catalog.invalidate_index_path_dict(self.tid(), tid, iid);
+            }
+            Ok(())
+        }
+        async fn drop_tbl_storage(&self, tx: &mut Tx, phys: TableId, log: TableId) -> Res<()> {
+            self.del_prefix(tx, &encode_table_all_data_prefix(self.tid(), phys)).await?; self.catalog.invalidate_table_caches(self.tid(), log);
+            if let Some(aa) = self.auto_analyze { aa.remove_table(self.tid(), log); }
+            Ok(())
+        }
+        async fn no_concurrent_writes(&self, tx: &Tx, tid: u32, name: &str) -> Res<()> {
+            let vis = self.engine.visible_lsn(); ret_if!(tx.isolation == IsolationLevel::ReadCommitted || vis <= tx.read_ts => Ok(()));
+            let rp = self.row_pfx(tid); let end = pend(&rp); let chg = self.engine.scan_changes_since(&rp, &end, tx.read_ts, vis).await?;
+            let msg = format!("table '{name}' modified concurrently; retry transaction"); ensure!(chg.is_empty(), DbError::WriteConflict(msg)); Ok(())
+        }
+        async fn check_refs(&self, db: &str, t: &str, c: Option<&str>, tx: &Tx, act: &str) -> Res<()> {
+            for child in self.list_tables_ddl(db, tx).await? {
+                if (c.is_some() || !eq_ci(&child.name, t)) && let Some(fk) = child.foreign_keys.iter().find(|f| fk_refs_table_col(f, t, c))
+                {
+                    let w = c.map_or_else(|| format!("table '{t}'"), |x| format!("column '{x}'")); let (fnm, cn) = (&fk.name, &child.name);
+                    return Err(DbError::ForeignKeyReferenced(format!("cannot {act} {w}: referenced by foreign key '{fnm}' on '{cn}'")));
+                }
+            }
+            Ok(())
+        }
+        async fn find_idx_table(&self, db: &str, idx: &str, tx: &Tx) -> Res<Option<String>> {
+            let ts = self.catalog.list_tables(self.tid(), db, Some(tx)).await?;
+            Ok(ts.into_iter().find(|s| s.indexes.iter().any(|i| eq_ci(&i.name, idx))).map(|s| s.name))
+        }
+        async fn base_table(&self, tx: OptTx<'_>, f: &Tf, c: &CteMap) -> Res<Option<BaseTbl>> {
+            let Tf::Table { name, alias, .. } = f else { return Ok(None); }; ret_if!(is_info_schema_name(self, name).is_some());
+            let (eff_db, tn) = resolve_db_and_table(self.database, name)?; ret_if!(name.0.len() == 1 && c.contains_key(&lc(&tn)));
+            self.priv_check(&eff_db, Some(&tn), P::Select)?; let al = alias.as_ref().map(|a| ident_name(&a.name));
+            let out = self.table_arc_at(&eff_db, &tn, tx).await?; if let Some(ref s) = out && s.partition.is_some() {
+                return Err(unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
+            }
+            Ok(out.map(|s| (s, al)))
+        }
+        async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>) -> Res<Out> {
+            let (db, tn) = self.res_priv(o, P::Select)?; let s = self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?;
+            let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
+                    let (key, extra) = col_key_and_extra(&s, c); let nl = if c.nullable { "YES" } else { "NO" };
+                    let def = c.default_expr_sql.clone().map_or(D::Null, dstr);
+                    vec![dstr(&c.name), dstr(c.sql_type()), dstr(nl), dstr(key), def, dstr(extra)]
+                }).collect();
+            Ok(show_out("Field Type Null Key Default Extra", rows, self.lsn(tx)))
+        }
+    }
+}
+pub(crate) fn resolve_db_and_table<'a>(default_db: &'a str, obj: &ObjectName) -> DbResult<(Cow<'a, str>, String)> {
+    let strip = |p: &sqlparser::ast::ObjectNamePart| { p.to_string().trim_matches('`').trim_matches('"').into() }; match obj.0.len() {
+        0 => Err(DbError::SyntaxError("empty object name".into())), 1 => Ok((Cow::Borrowed(default_db), object_name_last(obj))),
+        2 => Ok((Cow::Owned(strip(&obj.0[0])), strip(&obj.0[1]))), _ => Err(unsup!("unsupported multi-part object name '{obj}'")),
+    }
+}
+fn db_table_alias<'a>(db: &'a str, f: &Tf) -> Res<(Cow<'a, str>, String, Option<String>)> {
+    match f {
+        Tf::Table { name, alias, .. } => { let (db, tn) = resolve_db_and_table(db, name)?; Ok((db, tn, alias.as_ref().map(|a| ident_name(&a.name)))) }
+        o => Err(unsup!("expected table reference, got {o}")),
+    }
+}
+static VIEW_AST_CACHE: std::sync::LazyLock<moka::sync::Cache<String, Arc<Query>>> = std::sync::LazyLock::new(|| moka::sync::Cache::new(512));
+fns! {
+    fn parse_view_query_cached(view_name: &str, sql: &str) -> Res<Arc<Query>> {
+        const MAX_CACHED_VIEW_SQL_BYTES: usize = 16_384;
+        if sql.len() <= MAX_CACHED_VIEW_SQL_BYTES && let Some(q) = VIEW_AST_CACHE.get(sql) { return Ok(q); }
+        let Some(Stmt::Query(vq)) = parse_mysql_sql(sql)?.statements.into_iter().next() else {
+            return Err(DbError::Corruption(format!("view '{view_name}' has invalid SQL")));
+        }; let arc = Arc::new(*vq); if sql.len() <= MAX_CACHED_VIEW_SQL_BYTES { VIEW_AST_CACHE.insert(sql.to_owned(), arc.clone()); }
+        Ok(arc)
+    }
+    fn reject_generated_write(s: &Schema, ci: usize) -> Res<()> {
+        // BUG-133: Reject writes to generated columns AND hidden implicit `_rowid` columns.
+        let c = &s.columns[ci]; let bad_id = s.has_implicit_rowid && eq_ci(&c.name, "_rowid");
+        ensure!(!bad_id, sem_err!("cannot modify implicit '_rowid' column in table '{}'", s.name));
+        ensure!(c.generated.is_none(), sem_err!("the value specified for generated column '{}' in table '{}' is not allowed", c.name, s.name)); Ok(())
+    }
+}
+afns! {
+    async fn alloc_auto_inc(ctx: &Ctx<'_>, tx: &mut Tx, tid: TableId, exp: Option<u64>) -> Res<u64> {
+        if let Some(v) = ctx.catalog.advance_reset_sequence(tx, ctx.lock_mgr, tid, exp).await? { return Ok(v); }
+        ctx.catalog.next_auto_increment(ctx.tid(), tid, exp).await
+    }
+}
+fns! {
+    fn check_scan_limit(n: usize, max: usize) -> Res<()> {
+        ensure!(n <= max, DbError::QueryLimitExceeded(format!("scan exceeded max_scan_rows ({max})"))); Ok(())
+    }
+    fn table_col_types(s: &Schema) -> Vec<Dt> { s.columns.iter().map(|c| c.data_type.clone()).collect() }
+    fn def_col_collation(dt: &Dt, tbl_coll: Coll) -> Coll { match dt { Dt::Varchar(_) | Dt::Text | Dt::Enum(_) => tbl_coll, _ => Coll::Utf8mb4Bin } }
+    fn col_mask(schema: &Schema, needed: ColSet<'_>) -> Option<Vec<bool>> {
+        needed.map(|ids| { schema.columns.iter().map(|c| ids.contains(&c.col_id)).collect() })
+    }
+    fn order_by_exprs(ob: Option<&OrderBy>) -> Option<&[Obe]> {
+        ob.and_then(|o| match &o.kind { OrderByKind::Expressions(e) => Some(e.as_slice()), _ => None })
+    }
+    fn order_dirs(oe: &[Obe]) -> Vec<(bool, Option<bool>)> {
+        let asc = |o: &Obe| !matches!(o.options.sort, Some(OrderBySort::Desc)); oe.iter().map(|o| (asc(o), o.options.nulls_first)).collect()
+    }
+    fn scope_from_cols(alias: Option<String>, cols: &[ColumnMeta], colls: &[Coll]) -> Scope {
+        let pairs: Vec<_> = cols.iter().enumerate().map(|(i, c)| { (c.name.clone(), colls.get(i).copied().unwrap_or(Coll::Utf8mb4Bin)) }).collect();
+        Scope::from_names_with_collations(alias, &pairs)
+    }
+    fn apply_offset_limit(rows: &mut Vec<Row>, offset_n: usize, limit_n: OptU) {
+        if offset_n > 0 { rows.drain(..offset_n.min(rows.len())); }
+        if let Some(lim) = limit_n { rows.truncate(lim); }
+    }
+    fn eval_opt_pred(fp: Option<&CompiledPred>, we: Option<&E>, r: &Row, sc: &Scope) -> Res<bool> {
+        match (fp, we) { (Some(p), _) => p.eval(r), (None, Some(w)) => eval_predicate(w, r, sc), _ => Ok(true) }
+    }
+    fn decoded_cells(raw: &Bytes, min_len: usize) -> Res<Vec<StoredCell>> {
+        let mut cells = decode_row_cells_bytes(raw)?; if cells.len() < min_len { cells.resize(min_len, StoredCell::Inline(D::Null)); }
+        Ok(cells)
+    }
+    fn wrap_body_query(body: Box<Se>) -> Query {
+        Query {
+            with: None, body, order_by: None, limit_clause: None, fetch: None, locks: Vec::new(), for_clause: None, settings: None,
+            format_clause: None, pipe_operators: Vec::new(),
+        }
+    }
+    fn select_item_expr(item: &Si) -> Option<&E> {
+        match item { Si::UnnamedExpr(e) | Si::ExprWithAlias { expr: e,.. } | Si::ExprWithAliases { expr: e,.. } => Some(e), _ => None }
+    }
+    fn select_item_expr_mut(item: &mut Si) -> Option<&mut E> {
+        match item { Si::UnnamedExpr(e) | Si::ExprWithAlias { expr: e,.. } | Si::ExprWithAliases { expr: e,.. } => Some(e), _ => None }
+    }
+    fn item_alias(it: &Si) -> Option<(&E, String)> {
+        match it {
+            Si::ExprWithAlias { expr, alias } => Some((expr, ident_name(alias))),
+            Si::ExprWithAliases { expr, aliases } => Some((expr, ident_name(aliases.first()?))), _ => None,
+        }
+    }
+    fn select_item_name(item: &Si) -> Option<String> {
+        item_alias(item).map(|(_, a)| a).or_else(|| {
+            select_item_expr(item).map(|e| match e {
+                E::Identifier(id) => id.value.clone(), E::CompoundIdentifier(ids) => ids.last().map_or_else(|| e.to_string(), |i| i.value.clone()),
+                o => o.to_string(),
+            })
+        })
+    }
+    fn validate_row(schema: &Schema, row: &Row) -> Res<()> {
+        for (i, c) in schema.columns.iter().enumerate() { ensure!(c.nullable || !row[i].is_null(), DbError::NotNullViolation(c.name.clone())); }
+        check_table_constraints(schema, row)
+    }
+    fn show_out(spec: &str, rows: Vec<Row>, lsn: Lsn) -> Out {
+        let cols = spec.split_whitespace().map(|s| s.split_once(':').unwrap_or((s, "VARCHAR"))); simple_rows_out(cols.collect(), rows, lsn)
+    }
+    fn ddl_out(h1: &str, h2: &str, nm: String, ddl: String, lsn: Lsn) -> Out {
+        simple_rows_out(vec![(h1, "VARCHAR"), (h2, "TEXT")], vec![vec![dstr(nm), dstr(ddl)]], lsn)
+    }
+    fn can_see_like(ctx: &Ctx<'_>, db: &str, n: &str, lk: Option<&str>) -> bool { ctx.tenant.can_see_table(db, n) && match_show_like(n, lk) }
+    fn exec_savepoint(tx: OptMutTx<'_>, name: &Ident, op: u8) -> Res<Out> {
+        let n = ident_name(name); let tx = tx.ok_or_else(|| DbError::SavepointNotFound(n.clone()))?;
+        match op { 0 => tx.set_named_savepoint(n), 1 => tx.release_named_savepoint(&n)?, _ => tx.rollback_to_named_savepoint(&n)? }
+        Ok(Out::empty_ok(tx.read_ts))
+    }
+    fn show_like(opts: &sqlparser::ast::ShowStatementOptions) -> Option<String> {
+        use sqlparser::ast::ShowStatementFilterPosition::{Infix, Suffix};
+        let Some(Infix(f) | Suffix(f)) = &opts.filter_position else { return None; }; extract_show_like_pattern(&Some(f.clone()))
+    }
+    fn show_target_db(ctx: &Ctx<'_>, opts: &sqlparser::ast::ShowStatementOptions) -> Res<String> {
+        let db = opts.show_in.as_ref().and_then(|s| s.parent_name.as_ref()).map(object_name_last); let db = db.unwrap_or_else(|| ctx.database.into());
+        ctx.can_see_db(&db)?; Ok(db)
+    }
+}
+afns! {
+    pub async fn execute_extended_command(ctx: &ExecCtx<'_>, tx: Option<&mut Transaction>, cmd: ExtendedCommand) -> DbResult<ExecutionOutput> {
+        let lsn = ctx.lsn(tx.as_deref()); match cmd {
+            ExtendedCommand::RenameIndex { database, table, old_name, new_name } => {
+                let (tx, db) = (need_tx(tx)?, database.as_deref().unwrap_or(ctx.database)); ctx.priv_check(db, Some(&table), P::Ddl)?;
+                let mut s = ctx.need_tbl_upd(db, &table, tx).await?;
+                ensure!(!s.indexes.iter().any(|i| eq_ci(&i.name, &new_name)), DbError::IndexExists(new_name));
+                let ix = s.indexes.iter_mut().find(|i| eq_ci(&i.name, &old_name)); ix.ok_or(DbError::IndexNotFound(old_name))?.name = new_name;
+                ctx.save_schema(&s, tx).await?; Ok(Out::empty_ok(tx.read_ts))
+            }
+            ExtendedCommand::ShowIndexes { table, database } => { execute_show_indexes(ctx, tx.as_deref(), &table, database.as_deref(), lsn).await }
+            ExtendedCommand::ShowTableStatus { database, like } => {
+                let (d, l) = (database.as_deref(), like.as_deref()); execute_show_table_status(ctx, tx.as_deref(), d, l, lsn).await
+            }
+            ExtendedCommand::ShowTriggers { database, like } => {
+                execute_show_triggers(ctx, tx.as_deref(), database.as_deref(), like.as_deref(), lsn).await
+            }
+            ExtendedCommand::ShowEngines => {
+                let rows = load_information_schema_table(ctx, tx.as_deref(), "engines", None).await?.0;
+                Ok(show_out("Engine Support Comment Transactions XA Savepoints", rows, lsn))
+            }
+            ExtendedCommand::ShowCreateDatabase { database } => {
+                ctx.can_see_db(&database)?; let (t, cl) = (tx.as_deref(), ctx.catalog_lsn(tx.as_deref()));
+                let d = ctx.catalog.get_database_at(ctx.tid(), &database, t, cl).await?; let d = d.ok_or(DbError::DatabaseNotFound(database))?;
+                let ddl = format!("CREATE DATABASE `{}` DEFAULT CHARACTER SET utf8mb4", d.name);
+                Ok(ddl_out("Database", "Create Database", d.name, ddl, lsn))
+            }
+            ExtendedCommand::ShowPartitions { database, table } => {
+                let db = database.as_deref().unwrap_or(ctx.database); ctx.priv_check(db, Some(&table), P::Select)?;
+                let tbl = ctx.table_arc_at(db, &table, tx.as_deref()).await?.ok_or(DbError::TableNotFound(table))?;
+                let rows = tbl.partition.iter().flat_map(|sp| {
+                        sp.placements.iter().map(move |p| {
+                            let (pid, ep) = (D::Int64(p.partition_id as i64), D::Int64(sp.epoch as i64));
+                            vec![pid, dstr(&p.name), dstr(&p.cell_id), dstr(format!("{:?}", p.state)), ep]
+                        })
+                    }).collect();
+                Ok(show_out("partition_id:BIGINT partition_name cell_id state epoch:BIGINT", rows, lsn))
+            }
+            ExtendedCommand::ExplainDistributed { .. } | ExtendedCommand::SplitPartition { .. }
+            | ExtendedCommand::CreateGlobalIndex { .. } => Err(unsup!(
+                "distributed command must be executed through a distributed-enabled SimpleDB Router"
+            )),
+        }
+    }
+    async fn execute_analyze(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, an: Analyze) -> Res<Out> {
+        let ro = ctx.engine.is_read_only() || ctx.tenant.is_read_only() || tx.as_deref().is_some_and(|t| t.read_only);
+        ensure!(!ro, DbError::ReadOnly); let lsn = ctx.lsn(tx.as_deref());
+        let explicit_tbl = an.table_name.is_some(); let (eff_db, tables) = if let Some(obj) = an.table_name {
+            let (edb, tn) = ctx.res_priv(&obj, P::Ddl)?; let t = ctx.catalog.get_table_at(ctx.tid(), &edb, &tn, tx.as_deref(), None).await?;
+            (edb, vec![t.ok_or(DbError::TableNotFound(tn))?])
+        } else {
+            ctx.priv_check(ctx.database, None, P::Ddl)?; let ts = ctx.catalog.list_tables_at(ctx.tid(), ctx.database, tx.as_deref(), None).await?;
+            (Cow::Borrowed(ctx.database), ts)
+        }; let (mut rows, vis) = (Vec::with_capacity(tables.len()), ctx.engine.visible_lsn()); for s in tables {
+            if s.partition.is_some() {
+                ensure!(!explicit_tbl, unsup!("partitioned table '{}' must be analyzed through a distributed Router", s.name)); continue;
+            }
+            let st = if let Some(t) = tx.as_deref_mut() {
+                let Some(lk) = ctx.table_for_dml(&eff_db, &s.name, t).await? else { continue; };
+                let st = compute_table_stats_storage(ctx.engine, ctx.tid(), &lk, vis, Some(t)).await?;
+                ctx.catalog.save_table_stats_in_tx(ctx.tid(), st, t, ctx.lock_mgr).await?
+            } else {
+                let st = compute_table_stats_storage(ctx.engine, ctx.tid(), &s, vis, None).await?;
+                let cids: Vec<_> = s.columns.iter().map(|c| c.col_id).collect(); let sv = ctx.catalog
+                    .save_table_stats_checked(ctx.tid(), &s.name, &cids, st, ctx.lock_mgr).await?;
+                let Some(arc) = sv else { continue }; arc
+            }; let msg = format!("OK (rows={}, sampled={})", st.row_count, st.sample_rows);
+            rows.push(vec![dstr(format!("{eff_db}.{}", s.name)), dstr("analyze"), dstr("status"), dstr(msg)]);
+        }
+        Ok(show_out("Table Op Msg_type Msg_text", rows, lsn))
+    }
+}
+pub fn execute_statement<'a>(
+    ctx: &'a ExecCtx<'a>, tx: Option<&'a mut Transaction>, stmt: Statement, params: &'a [Datum],
+) -> Pin<Box<dyn Future<Output = DbResult<ExecutionOutput>> + Send + 'a>> { Box::pin(exec_stmt(ctx, tx, stmt, params)) }
+afns! {
+    async fn exec_stmt(ctx: &Ctx<'_>, tx: OptMutTx<'_>, mut stmt: Stmt, params: &[D]) -> Res<Out> {
+        bind_params(&mut stmt, params, &mut 0)?; let (ro_lsn, cat_lsn) = (ctx.lsn(tx.as_deref()), ctx.catalog_lsn(tx.as_deref())); match stmt {
+            Stmt::Use(u) => {
+                let db = match u {
+                    Use::Object(n) | Use::Database(n) | Use::Schema(n) => object_name_last(&n), _ => return Err(unsup!("USE syntax")),
+                }; if !eq_ci(&db, "information_schema") {
+                    ctx.can_see_db(&db)?; let d = ctx.catalog.get_database_at(ctx.tid(), &db, tx.as_deref(), cat_lsn).await?;
+                    ensure!(d.is_some(), DbError::DatabaseNotFound(db));
+                }
+                let lsn = ctx.engine.visible_lsn(); Ok(Out { new_database: Some(lc(&db)), ..Out::empty_ok(lsn) })
+            }
+            Stmt::ShowDatabases { show_options, .. } | Stmt::ShowSchemas { show_options, .. } => {
+                let like = show_like(&show_options); let dbs = ctx.catalog.list_databases_at(ctx.tid(), tx.as_deref(), cat_lsn).await?;
+                let ok = |n: &str| ctx.tenant.can_see_database(n) && match_show_like(n, like.as_deref());
+                let rows = dbs.into_iter().filter(|d| ok(&d.name)).map(|d| vec![dstr(d.name)]).collect(); Ok(show_out("Database", rows, ro_lsn))
+            }
+            Stmt::ShowTables { full, show_options,.. } => {
+                let (like, db) = (show_like(&show_options), show_target_db(ctx, &show_options)?);
+                let ts = ctx.catalog.list_tables_at(ctx.tid(), &db, tx.as_deref(), cat_lsn).await?;
+                let vs = ctx.catalog.list_views_at(ctx.tid(), &db, tx.as_deref(), cat_lsn).await?;
+                let mut cols = vec![col_meta(format!("Tables_in_{db}"), "VARCHAR")]; cols.extend(full.then(|| col_meta("Table_type", "VARCHAR")));
+                let all = ts.into_iter().filter(|t| check_not_internal_gidx(&t.name).is_ok())
+                    .map(|t| (t.name, "BASE TABLE")).chain(vs.into_iter().map(|v| (v.name, "VIEW")));
+                let rows = all.filter(|(n, _)| can_see_like(ctx, &db, n, like.as_deref()))
+                    .map(|(n, ty)| { [Some(dstr(n)), full.then(|| dstr(ty))].into_iter().flatten().collect() }).collect();
+                Ok(Out::rows(cols, rows, ro_lsn))
+            }
+            Stmt::ShowViews { show_options, .. } => {
+                let (like, db) = (show_like(&show_options), show_target_db(ctx, &show_options)?);
+                let vs = ctx.catalog.list_views_at(ctx.tid(), &db, tx.as_deref(), cat_lsn).await?; let rows = vs.into_iter()
+                    .filter(|v| can_see_like(ctx, &db, &v.name, like.as_deref())).map(|v| vec![dstr(v.name)]).collect();
+                Ok(show_out("View", rows, ro_lsn))
+            }
+            Stmt::ShowColumns { show_options, .. } => {
+                let like = show_like(&show_options); let obj = show_options.show_in.and_then(|s| s.parent_name);
+                let obj = obj.ok_or_else(|| DbError::SyntaxError("SHOW COLUMNS missing table".into()))?;
+                ctx.desc_tbl(tx.as_deref(), &obj, like.as_deref()).await
+            }
+            Stmt::ExplainTable { table_name, .. } => { ctx.desc_tbl(tx.as_deref(), &table_name, None).await }
+            Stmt::ShowVariables { filter, .. } => Ok(execute_show_variables(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
+            Stmt::ShowStatus { filter, .. } => Ok(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
+            Stmt::ShowCollation { filter } => {
+                let like = extract_show_like_pattern(&filter);
+                let cs = [("utf8mb4_bin", ""), ("utf8mb4_0900_bin", ""), ("utf8mb4_general_ci", "Yes"), ("utf8mb4_unicode_ci", "")];
+                let rows = cs.into_iter().filter(|(n, _)| match_show_like(n, like.as_deref()))
+                    .map(|(n, d)| vec![dstr(n), dstr("utf8mb4"), dstr(d)]).collect();
+                Ok(show_out("Collation Charset Default", rows, ro_lsn))
+            }
+            Stmt::ShowCreate { obj_type, obj_name } => {
+                let (eff_db, tn) = ctx.res_priv(&obj_name, P::Select)?; check_not_internal_gidx(&tn)?;
+                let (h1, h2, nm, ddl) = if matches!(obj_type, ShowCreateObject::View) {
+                    let v = ctx.view_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?;
+                    let esc = |s: &str| s.replace('`', "``"); let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
+                    let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
+                    let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql); ("View", "Create View", v.name, sql)
+                } else {
+                    let s = ctx.table_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?; let mut ddl = s.show_create_table();
+                    if s.has_visible_auto_increment() {
+                        let (t, a) = (tx.as_deref(), ctx.catalog_as_of());
+                        let next = ctx.catalog.show_next_auto_increment(ctx.tid(), s.table_id, t, a).await?;
+                        ddl.push_str(&format!(" AUTO_INCREMENT={next}"));
+                    }
+                    ("Table", "Create Table", s.name, ddl)
+                }; Ok(ddl_out(h1, h2, nm, ddl, ro_lsn))
+            }
+            Stmt::Analyze(an) => execute_analyze(ctx, tx, an).await, Stmt::Explain { format, statement, .. } => {
+                let json = format.as_ref().is_some_and(|f| uc(&format!("{f:?}")).contains("JSON"));
+                Box::pin(execute_explain(ctx, tx.as_deref(), json, *statement)).await
+            }
+            Stmt::Set(sqlparser::ast::Set::SetNames { charset_name, collation_name }) => {
+                let ok = eq_ci(&charset_name.value, crate::info_schema::CONNECTION_CHARSET) && collation_name
+                    .as_deref().is_none_or(|c| eq_ci(c, Coll::MysqlGeneralCi.sql_name()));
+                ensure!(ok, unsup!("SET NAMES supports only utf8mb4 with utf8mb4_general_ci")); Ok(Out::empty_ok(ro_lsn))
+            }
+            Stmt::Set(sqlparser::ast::Set::SingleAssignment { variable, values, .. })
+                if eq_ci(&object_name_last(&variable), "sql_mode") && values.len() == 1 => {
+                let v = eval_expr(&values[0], &[], &Scope::default())?;
+                let s = v.as_str().ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?; crate::session::set_mode(s)?;
+                Ok(Out::empty_ok(ro_lsn))
+            }
+            Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0), Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1),
+            Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2),
+            Stmt::Query(q) => Ok(Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?.out), Stmt::Truncate(tr) => {
+                let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
+                let s = ctx.need_tbl_upd(&db, &name, tx).await?; let busy = s.indexes.iter().any(|i| i.state == Is::WriteOnly);
+                ensure!(!busy, DbError::ServerBusy(format!("index build on '{name}' in progress")));
+                ctx.check_refs(&db, &name, None, tx, "truncate").await?; crate::table_data::clear(ctx, tx, s.table_id).await?;
+                if let Some(aa) = ctx.auto_analyze { aa.remove_table(ctx.tid(), s.table_id); }
+                ctx.catalog.reset_table_storage(ctx.tid(), s, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::CreateDatabase { db_name, if_not_exists, .. } => {
+                let (tx, dbn) = (need_tx(tx)?, object_name_last(&db_name)); ctx.priv_check(&dbn, None, P::Ddl)?;
+                ctx.catalog.create_database(ctx.tid(), &dbn, if_not_exists, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::CreateTable(ct) => Box::pin(execute_create_table(ctx, need_tx(tx)?, ct)).await, Stmt::CreateView(cv) => {
+                let tx = need_tx(tx)?; let (eff_db, name) = ctx.res_priv(&cv.name, P::Ddl)?;
+                let vcols: Vec<String> = cv.columns.into_iter().map(|c| ident_name(&c.name)).collect(); let mut seen_vc = StrSet::new();
+                for c in &vcols { ensure!(seen_vc.insert(lc(c)), sem_err!("duplicate column name '{c}' in view '{name}'")); }
+                if !vcols.is_empty() && let Se::Select(s) = cv.query.body.as_ref()
+                    && !s.projection.iter().any(|p| matches!(p, Si::Wildcard(_) | Si::QualifiedWildcard(_, _)))
+                {
+                    let (al, cl) = (vcols.len(), s.projection.len());
+                    ensure!(al == cl, sem_err!("view '{name}' column list count ({al}) != query column count ({cl})"));
+                }
+                let vs = ViewSchema { db_id: 0, name, query_sql: format_mysql_node(&*cv.query), columns: vcols };
+                let rep = cv.or_replace || cv.or_alter;
+                ctx.catalog.create_view(ctx.tid(), &eff_db, vs, rep, cv.if_not_exists, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::CreateTrigger(ct) => {
+                let tx = need_tx(tx)?; let (eff_db, table_name) = resolve_db_and_table(ctx.database, &ct.table_name)?;
+                check_not_internal_gidx(&table_name)?; let (tr_db, name) = resolve_db_and_table(&eff_db, &ct.name)?;
+                ensure!(eq_ci(&tr_db, &eff_db), unsup!("cross-database CREATE TRIGGER is not supported"));
+                ctx.priv_check(&eff_db, Some(&table_name), P::Ddl)?; let timing = match ct.period {
+                    Some(TriggerPeriod::Before) => TriggerTiming::Before, Some(TriggerPeriod::After) => TriggerTiming::After,
+                    o => return Err(unsup!("trigger timing: {o:?}")),
+                }; let event = match ct.events.first() {
+                    Some(AstTriggerEvent::Insert) => TriggerEvent::Insert, Some(AstTriggerEvent::Update(_)) => TriggerEvent::Update,
+                    Some(AstTriggerEvent::Delete) => TriggerEvent::Delete, o => return Err(unsup!("trigger event: {o:?}")),
+                }; let body = ct.statements.ok_or_else(|| DbError::SyntaxError("CREATE TRIGGER missing body".into()))?;
+                validate_trigger_statements(body.statements(), timing, event)?;
+                let body_sql = body.statements().iter().map(format_mysql_node).collect::<Vec<_>>().join("; ");
+                let tr = TriggerSchema { db_id: 0, name, table_name, timing, event, body_sql }; let rep = ct.or_replace || ct.or_alter;
+                ctx.catalog.create_trigger(ctx.tid(), &eff_db, tr, rep, tx, ctx.lock_mgr).await?; Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::DropTrigger(dt) => {
+                let tx = need_tx(tx)?; let (eff_db, tr_name) = resolve_db_and_table(ctx.database, &dt.trigger_name)?;
+                ctx.priv_check(&eff_db, None, P::Ddl)?; ctx.catalog.drop_trigger(ctx.tid(), &eff_db, &tr_name, dt.if_exists, tx, ctx.lock_mgr).await?;
+                Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::CreateIndex(ci) => execute_create_index(ctx, need_tx(tx)?, ci).await,
+            Stmt::AlterIndex { name, operation: AlterIndexOperation::RenameIndex { index_name } } => {
+                let tx = need_tx(tx)?; let (eff_db, old_name) = resolve_db_and_table(ctx.database, &name)?;
+                let table = ctx.find_idx_table(&eff_db, &old_name, tx).await?.ok_or_else(|| DbError::IndexNotFound(old_name.clone()))?;
+                let cmd = ExtendedCommand::RenameIndex {
+                    database: Some(eff_db.into_owned()), table, old_name, new_name: object_name_last(&index_name),
+                }; execute_extended_command(ctx, Some(tx), cmd).await
+            }
+            Stmt::RenameTable(renames) => {
+                let tx = need_tx(tx)?; for r in renames {
+                    let (old_db, old_t) = resolve_db_and_table(ctx.database, &r.old_name)?;
+                    let (new_db, new_t) = resolve_db_and_table(ctx.database, &r.new_name)?;
+                    ensure!(eq_ci(&old_db, &new_db), unsup!("cross-database RENAME TABLE is not supported")); check_not_internal_gidx(&old_t)?;
+                    check_not_internal_gidx(&new_t)?; ctx.priv_check(&old_db, Some(&old_t), P::Ddl)?; ctx.priv_check(&old_db, Some(&new_t), P::Ddl)?;
+                    ctx.catalog.rename_table(ctx.tid(), &old_db, &old_t, &new_t, tx, ctx.lock_mgr).await?;
+                }
+                Ok(Out::empty_ok(tx.read_ts))
+            }
+            Stmt::Drop { object_type, if_exists, names, table, .. } => {
+                Box::pin(execute_drop(ctx, need_tx(tx)?, (object_type, if_exists, names, table))).await
+            }
+            Stmt::AlterTable(at) => {
+                let tx = need_tx(tx)?; let (eff_db, tname) = resolve_db_and_table(ctx.database, &at.name)?;
+                check_not_internal_gidx(&tname)?; Box::pin(execute_alter_table(&ctx.with_db(&eff_db), tx, &tname, at.operations)).await
+            }
+            Stmt::Insert(ins) => Box::pin(execute_insert(ctx, need_tx(tx)?, ins)).await,
+            Stmt::Update(u) => Box::pin(execute_update(ctx, need_tx(tx)?, u)).await,
+            Stmt::Delete(del) => Box::pin(execute_delete(ctx, need_tx(tx)?, del)).await, other => Err(unsup!("unsupported SQL statement: {other}")),
+        }
+    }
+}

@@ -24,7 +24,7 @@ impl SqlEngine {
         let mut opts = opts; let (sid, sto) = (opts.session_id.take(), clamp_to(tenant, opts.timeout_ms, None));
         self.with_session_to(tenant, sid, sto, async move {
             let lim_e = E::QueryLimitExceeded("too many SQL statements".into()); ret!(err parts.len() > MAX_BATCH_STATEMENTS => lim_e);
-            let to = clamp_to(tenant, opts.timeout_ms, None); let qos = QueryQos::new(tenant, to, self.tenant_mem_counter(tenant.tenant_id));
+            let to = clamp_to(tenant, opts.timeout_ms, None); let qos = QueryQos::new_with_global(tenant, to, self.tenant_mem_counter(tenant.tenant_id), self.global_mem_budget());
             let (key, mut writes, mut cursor) = (opts.idempotency_key.take(), 0usize, 0usize); for sql in parts {
                 qos.check_deadline()?; let mut plan = self.parse_cached(sql)?;
                 let ok_k = matches!(plan.1, Sk::ReadOnly | Sk::Write | Sk::Ddl | Sk::UseDatabase);

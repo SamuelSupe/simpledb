@@ -62,3 +62,100 @@ pub fn enc_json<T: serde::Serialize>(v: &T) -> DbResult<bytes::Bytes> {
 pub fn dec_json<T: serde::de::DeserializeOwned>(raw: &[u8]) -> DbResult<T> {
     serde_json::from_slice(raw).map_err(|e| DbError::Corruption(format!("json decode: {e}")))
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MemoryArbiterSnapshot {
+    pub total_budget_bytes: u64,
+    pub cgroup_detected: bool,
+    pub block_cache_budget_bytes: u64,
+    pub memtable_budget_bytes: u64,
+    pub sql_qos_budget_bytes: u64,
+    pub memtable_in_use_bytes: u64,
+    pub sql_qos_in_use_bytes: u64,
+}
+
+fn try_reserve_atomic(counter: &std::sync::atomic::AtomicU64, limit: u64, bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    counter.try_update(AcqRel, Relaxed, |cur| {
+        let next = cur.saturating_add(bytes);
+        (next <= limit).then_some(next)
+    }).is_ok()
+}
+
+fn release_atomic(counter: &std::sync::atomic::AtomicU64, bytes: u64) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    let _ = counter.try_update(AcqRel, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
+}
+
+/// Process-wide cgroup-aware memory budget shared across Block Cache, MemTables, and SQL QoS
+/// for all mounted LogStreams on a Multi-LS DataNode.
+pub struct GlobalMemoryBudget {
+    total_budget_bytes: u64,
+    cgroup_detected: bool,
+    block_cache_budget_bytes: u64,
+    memtable_budget_bytes: u64,
+    sql_qos_budget_bytes: u64,
+    memtable_in_use: std::sync::atomic::AtomicU64,
+    sql_qos_in_use: std::sync::atomic::AtomicU64,
+}
+
+impl GlobalMemoryBudget {
+    pub fn detect_cgroup_memory_limit() -> Option<u64> {
+        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(v) = raw.trim().parse::<u64>()
+                && ((64 << 20)..(1u64 << 50)).contains(&v)
+            {
+                return Some(v);
+            }
+        }
+        None
+    }
+    pub fn new(explicit_limit_bytes: Option<u64>) -> std::sync::Arc<Self> {
+        let (total_budget_bytes, cgroup_detected) = match explicit_limit_bytes.filter(|&v| v > 0) {
+            Some(v) => (v.max(64 << 20), false),
+            None => match Self::detect_cgroup_memory_limit() {
+                Some(v) => (v, true),
+                None => (4u64 << 30, false),
+            },
+        };
+        let usable = (total_budget_bytes / 5) * 4;
+        let block_cache_budget_bytes = ((usable as u128 * 45) / 100) as u64;
+        let memtable_budget_bytes = ((usable as u128 * 30) / 100) as u64;
+        let sql_qos_budget_bytes = usable.saturating_sub(block_cache_budget_bytes).saturating_sub(memtable_budget_bytes);
+        std::sync::Arc::new(Self {
+            total_budget_bytes,
+            cgroup_detected,
+            block_cache_budget_bytes: block_cache_budget_bytes.max(16 << 20),
+            memtable_budget_bytes: memtable_budget_bytes.max(16 << 20),
+            sql_qos_budget_bytes: sql_qos_budget_bytes.max(16 << 20),
+            memtable_in_use: std::sync::atomic::AtomicU64::new(0),
+            sql_qos_in_use: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+    pub fn block_cache_budget_bytes(&self) -> u64 { self.block_cache_budget_bytes }
+    pub fn memtable_budget_bytes(&self) -> u64 { self.memtable_budget_bytes }
+    pub fn sql_qos_budget_bytes(&self) -> u64 { self.sql_qos_budget_bytes }
+    pub fn try_reserve_memtable(&self, bytes: u64) -> bool { try_reserve_atomic(&self.memtable_in_use, self.memtable_budget_bytes, bytes) }
+    pub fn add_memtable_bytes(&self, bytes: u64) -> u64 {
+        self.memtable_in_use.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel).saturating_add(bytes)
+    }
+    pub fn release_memtable(&self, bytes: u64) { release_atomic(&self.memtable_in_use, bytes) }
+    pub fn memtable_in_use_bytes(&self) -> u64 { self.memtable_in_use.load(std::sync::atomic::Ordering::Acquire) }
+    pub fn memtable_pressure(&self) -> bool { (self.memtable_in_use_bytes() as u128) * 5 >= (self.memtable_budget_bytes as u128) * 4 }
+    pub fn memtable_over_budget(&self) -> bool { self.memtable_in_use_bytes() >= self.memtable_budget_bytes }
+    pub fn try_reserve_sql(&self, bytes: u64) -> bool { try_reserve_atomic(&self.sql_qos_in_use, self.sql_qos_budget_bytes, bytes) }
+    pub fn release_sql(&self, bytes: u64) { release_atomic(&self.sql_qos_in_use, bytes) }
+    pub fn sql_qos_in_use_bytes(&self) -> u64 { self.sql_qos_in_use.load(std::sync::atomic::Ordering::Acquire) }
+    pub fn snapshot(&self) -> MemoryArbiterSnapshot {
+        MemoryArbiterSnapshot {
+            total_budget_bytes: self.total_budget_bytes,
+            cgroup_detected: self.cgroup_detected,
+            block_cache_budget_bytes: self.block_cache_budget_bytes,
+            memtable_budget_bytes: self.memtable_budget_bytes,
+            sql_qos_budget_bytes: self.sql_qos_budget_bytes,
+            memtable_in_use_bytes: self.memtable_in_use.load(std::sync::atomic::Ordering::Relaxed),
+            sql_qos_in_use_bytes: self.sql_qos_in_use.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}

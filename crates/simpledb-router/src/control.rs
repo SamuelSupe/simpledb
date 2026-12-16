@@ -53,7 +53,7 @@ afns! {
 }
 structs! {
     pub struct Bootstrap { pub(crate) sharded_replay: AtomicBool, pub(crate) observed_ts: AtomicU64, pub etcd: Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>, pub directory: Arc<RouterDirectory>, pub client: reqwest::Client, pub(crate) tso_client: reqwest::Client, pub token: Option<String> }
-    pub struct Access { pub pending: bool, pub(crate) copying: Option<Arc<DdlJob>>, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String> }
+    pub struct Access { pub pending: bool, pub(crate) copying: Option<Arc<DdlJob>>, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String>, lease_guard: Option<simpledb_catalog::f1_ddl::LeaseFastGuard> }
     pub(crate) struct EnterGuard { owner: Arc<Bootstrap>, key: Option<String> }
     pub struct RouterClock { pub bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, client_tls: Option<ClientTlsConfig>, current: RwLock<Option<Arc<TsoBatchClient>>>, elect: tokio::sync::Mutex<Option<std::time::Instant>>, stopped: AtomicBool }
 }
@@ -71,7 +71,7 @@ fns! {
         });
     }
     fn mk_access(pending: bool, version: u64, owner: Arc<Bootstrap>, key: String) -> Access {
-        Access { pending, copying: None, heartbeat: Default::default(), version, owner, key: Some(key) }
+        Access { pending, copying: None, heartbeat: Default::default(), version, owner, key: Some(key), lease_guard: None }
     }
     fn mk_gc_sp(safe_ts: u64) -> GlobalGcSafePoint { GlobalGcSafePoint { safe_ts, updated_at_ms: now_unix_ms() } }
     fn mk_clock(bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, client_tls: Option<ClientTlsConfig>) -> RouterClock {
@@ -164,9 +164,9 @@ impl Bootstrap {
 
 impl Access {
     fns! {
-        /// Zero-etcd-RTT local handle backed by an active F1 `SchemaLeaseTracker`.
-        pub(crate) fn lease_backed(version: u64, owner: Arc<Bootstrap>) -> Self {
-            Self { pending: false, copying: None, heartbeat: Default::default(), version, owner, key: None }
+        /// Zero-etcd-RTT local handle backed by an active F1 `SchemaLeaseTracker` guard.
+        pub(crate) fn lease_backed(version: u64, owner: Arc<Bootstrap>, guard: simpledb_catalog::f1_ddl::LeaseFastGuard) -> Self {
+            Self { pending: false, copying: None, heartbeat: Default::default(), version, owner, key: None, lease_guard: Some(guard) }
         }
         pub(crate) fn renew_job(&self, job: &DdlJob) {
             self.heartbeat.get_or_init(|| {
@@ -184,6 +184,7 @@ impl Access {
     afns! {
         pub async fn release(mut self) {
             if let Some(h) = self.heartbeat.take() { h.abort(); }
+            drop(self.lease_guard.take());
             let Some(cmd) = self.key.as_deref().map(|k| Control::Leave(k.into())) else { return };
             if self.owner.number(cmd).await.is_ok() { self.key = None; }
         }

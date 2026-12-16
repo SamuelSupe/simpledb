@@ -68,12 +68,13 @@ jobs:
           done
           docker exec simpledb-minio mc stat local/simpledb-ci-test
           curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:19000/minio/health/live
-      - name: Run live etcd v3 HA + PITR E2E
+      - name: Run live etcd v3 HA + PITR + Distributed E2E
         env:
           SIMPLEDB_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
         run: |
           cargo test -p simpledb-storage -- --ignored --nocapture
           cargo test -p simpledb-bin --test etcd_live_e2e -- --ignored --nocapture
+          cargo test -p simpledb-bin --test distributed_v20_e2e -- --ignored --nocapture
       - name: Run live MinIO S3 storage + compaction + recovery E2E
         env:
           SIMPLEDB_TEST_S3_ENDPOINT: http://127.0.0.1:19000

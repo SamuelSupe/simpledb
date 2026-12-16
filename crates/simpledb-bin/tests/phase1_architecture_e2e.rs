@@ -108,13 +108,16 @@ async fn phase1_multiplexed_grpc_services_streaming_join_wal_and_true_query_stre
     exec_sql("CREATE TABLE p1_right (id BIGINT PRIMARY KEY, k BIGINT, v VARCHAR(32)) PARTITION BY HASH(id) PARTITIONS 4").await;
     exec_sql("INSERT INTO p1_left VALUES (1,10),(2,20),(3,30),(4,40),(5,10)").await;
     exec_sql("INSERT INTO p1_right VALUES (101,10,'a'),(102,20,'b'),(103,30,'c')").await;
+    // Create a global index to exercise streaming `DistDataService::LoadStream` generation backfill!
+    exec_sql("CREATE GLOBAL INDEX idx_p1_k ON p1_left (k)").await;
     let join_res = exec_sql("SELECT l.id, r.v FROM p1_left l JOIN p1_right r ON l.k = r.k ORDER BY l.id").await;
     assert_eq!(join_res["rows"], json!([[1, "a"], [2, "b"], [3, "c"], [5, "a"]]));
-    // Verify gRPC Unary + ScanStream + AuthDecisionCache hit metrics on Router!
+    // Verify gRPC Unary + ScanStream + LoadStream + AuthDecisionCache hit metrics on Router!
     let metrics = http.get(format!("{}/v1/metrics", router.url())).send().await.unwrap().text().await.unwrap();
     let metric_val = |name: &str| -> u64 { metrics.lines().find_map(|l| l.strip_prefix(name)?.trim().parse().ok()).unwrap_or(0) };
     assert!(metric_val("simpledb_dist_grpc_unary_total") > 0, "expected gRPC Unary RPCs > 0 in metrics:\n{metrics}");
     assert!(metric_val("simpledb_dist_grpc_scan_stream_total") > 0, "expected gRPC ScanStream RPCs > 0 in metrics:\n{metrics}");
+    assert!(metric_val("simpledb_dist_grpc_load_stream_total") > 0, "expected gRPC LoadStream RPCs > 0 in metrics:\n{metrics}");
     assert!(metric_val("simpledb_dist_auth_cache_hits_total") > 0, "expected AuthDecisionCache hits > 0 in metrics:\n{metrics}");
     // 4. Verify `ReplicationService::SubscribeWal` received live binary WAL payload frames (zero Base64)!
     let mut saw_binary_wal = false; let deadline = tokio::time::Instant::now() + Duration::from_secs(5); while tokio::time::Instant::now() < deadline {

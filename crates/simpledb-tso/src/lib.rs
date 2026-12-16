@@ -6,7 +6,7 @@ use simpledb_common::config::ClientTlsConfig;
 use simpledb_common::timestamp::{GlobalTs, TSO_MAX_LOGICAL, TSO_MAX_PHYSICAL_MS};
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use simpledb_proto::tso_service_client::TsoServiceClient;
-use simpledb_proto::{TsoBatchReq, TsoBatchResp, attach_internal_token, connect_channel, tso_batch_req};
+use simpledb_proto::{LsEndpoint, TsoBatchReq, TsoBatchResp, attach_internal_token, attach_ls_id, connect_channel, tso_batch_req};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -218,9 +218,10 @@ struct GrpcTsoConn { endpoint: String, req_tx: mpsc::Sender<TsoBatchReq>, pendin
 
 impl GrpcTsoConn {
     async fn connect(endpoint: String, token: Option<&str>, ctls: Option<&ClientTlsConfig>) -> DbResult<Arc<Self>> {
-        let ch = tokio::time::timeout(Duration::from_secs(3), connect_channel(&endpoint, ctls)).await.map_err(|_| unavail(format!("tso gRPC connect timeout {endpoint}")))??;
+        let ep = LsEndpoint::parse(&endpoint);
+        let ch = tokio::time::timeout(Duration::from_secs(3), connect_channel(&ep.origin, ctls)).await.map_err(|_| unavail(format!("tso gRPC connect timeout {endpoint}")))??;
         let (req_tx, req_rx) = mpsc::channel::<TsoBatchReq>(256); let mut req = tonic::Request::new(ReceiverStream::new(req_rx));
-        attach_internal_token(&mut req, token);
+        attach_internal_token(&mut req, token); attach_ls_id(&mut req, ep.ls_id.as_deref());
         let mut inbound = tokio::time::timeout(Duration::from_secs(3), TsoServiceClient::new(ch).stream_tso(req))
             .await.map_err(|_| unavail(format!("tso gRPC stream timeout {endpoint}")))?
             .map_err(|st| unavail(format!("tso gRPC stream error: {st}")))?.into_inner();

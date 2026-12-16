@@ -699,19 +699,13 @@ Router 重启后，跨 Cell 批次在所需路由登记齐全前返回可重试�
 
 **幂等记录放置**　新建目录用主体与幂等键的哈希选择 4,096 个桶之一。桶首次分配时优先选择首个写入目标 Cell，归属持久保存。换 Router、拆分或同键换请求体都不会改变归属。桶与数据分处不同 Cell 时仍需 2PC。归属 Cell 下线时需先恢复该 Cell，不能直接改派。旧目录保留默认 Cell 的既有决议位置，避免升级后重复执行。
 
-**访问登记**　普通表独立语句核对目录版本后直接转发。使用 etcd 时，同一 Router 上符合条件的当前读写可以等待同一次进行中的登记，也可以复用已完成的登记。窗口从该轮开始计时，最多 10 毫秒，不随命中延长。窗口结束后新请求重新登记，已接纳的请求继续持有保护。最后一个持有者退出后，连续流量下可在后台释放，后台繁忙时同步释放。即使一次请求耗时较长，其收尾后 10 毫秒内到达的下一笔也可使用后台清理。这个判断不会延长原登记的准入窗口。后台登记和释放共用 64 个名额；等待名额的请求可取消。历史快照、交互事务、独占操作、需持有保护转发的请求和迁移复制租约仍独立准入。提交确认和 WAL 持久化规则不变。
+**访问登记与去 etcd 热路径（Schema Lease + Dekker 独占屏障）**　普通表独立语句核对本地 Schema Lease（或目录版本）后直接转发。启用 etcd 分布式模式时，每个 Router 通过统一前缀 Watch 实时增量同步目录与路由表，并维护本地 `SchemaLeaseTracker`（默认租约 15 秒，心跳周期 3 秒，同时通过 `nodes/{node_id}` 上报 `loaded_schema_version`、`min_active_tx_ts` 与 `acked_barrier_rev`）。常规读写在租约有效、已注册节点租约且无全局独占/目标表 F1 DDL 冲突时直接命中零 etcd RTT 的 `lease_fast` 路径；任意独占操作（如跨表 DDL、Rebalance、PITR 备份/恢复）在 etcd 写入 `access/request/w/` 后，通过 Dekker 内存序屏障等待全部存活 Router 排空在途 `lease_fast` 请求并确认 `acked_barrier_rev` 后再放行，确保并发独占操作与无锁热路径之间严格线性互斥。对于单表建表（`CREATE TABLE ... PARTITION BY`）与无全局索引的单表删表（`DROP TABLE`），启用 etcd 时优先走 Google F1 表级在线 DDL 路径（仅锁定目标表与目标落点 Cell，不阻塞无关表的 `lease_fast` 读写与不健康无关 Cell）。
 
-为避免同一批放行的写请求集中冲突，使用 etcd 时，同一 Router 上针对同租户、同表、同主键的单行自动提交快速路径在分配事务时间戳前排队。该调度仅限无幂等键、无全局索引的单目标点写。跨 Router 的并发控制仍由 MVCC 负责。
+为避免同一 Router 上高并发单行自动提交点写（无幂等键、无全局索引、单目标分片）集中产生 Percolator 锁风暴，Router 在分配事务时间戳前按 `(tenant_id, table_id, pk)` 维度本地排队（`HotKeyGuard`），同时 1PC 自动提交重试具备有界抖动退避与超时预算（最多 64 次 / 5 秒）；跨 Router 并发仍由 MVCC 与 Percolator 锁协议保证。
 
-分布式 Router 的内部 RPC 客户端对每个目标最多保留 128 条空闲 HTTP 连接，供成批提交后的下一轮请求复用。该上限不限制正在执行的请求数。连续写入出现内部 RPC 发送失败时，可同时核对目标端的连接复用情况、Router 所在网络命名空间的临时端口范围和指向该目标的 TIME_WAIT 数量。
+**内部 HTTP/2 gRPC 复用与 Multi-LS DataNode**　Router 与 Cell / DataNode 之间复用单端口 HTTP/2 gRPC（`DistDataService::{Unary, ScanStream, LoadStream}`、`TsoService::StreamTso`、`ReplicationService::SubscribeWal`），通过 `x-db-ls-id` 元数据头路由 Multi-LS DataNode 内的目标 LogStream（多 LS 节点缺失该头时 fail-closed 拒绝，防止静默路由到默认 LS），并通过 `x-db-wire-ver` 校验内部协议大版本；不可用时自动降级回 HTTP `/internal/dist/rpc`。`simpledb datanode` 支持单进程承载多 LogStream（`--shards`），对 `file://` 与 `s3://`/`gs://`/`azblob://`/`oss://`/`r2://` 统一按 `<ls_id>` 自动隔离存储子前缀并禁止同存储根重复挂载多个 Primary；支持共享全局内存预算（`--memory-limit-bytes`，联动 MemTable 写背压/早冻结与 SQL QoS）、共享 NVMe Slab L2 缓存（`--cache-dir` / `--l2-cache-bytes`）、独立前台/后台 Tokio 运行时（`--worker-threads` / `--bg-threads`）及单端口 Multi-LS WAL Voter 客户端协议（`--wal-voters` / `--replicated-wal`）。Router 支持通过 `--auto-split-bytes` 开启后台零拷贝自动分裂巡检，持久化存储默认使用对象存储持久 SST 引用钉（`sst_refs/{sst}/{holder}.pin`），支持跨进程与重启安全的共享 SST 引用计数 GC。
 
-Router 的 `/v1/metrics` 提供 `simpledb_dist_access_` 前缀的指标。`register_total` 记录发起的共享登记轮次，`join_total` 和 `reuse_total` 分别记录加入时观察到的进行中和已发布结果，`fallback_total` 记录迁移独立登记或超龄重试，`release_total` 记录共享路径主动发起的释放。`sync_release_total` 是其中在前台执行的次数，`expired_total` 是过龄次数，`enter_us_total` 和 `leave_us_total` 分别累计登记和主动释放调用的耗时（微秒），`occupied` 是登记与清理共用的已占名额数。计数包括可能失败的尝试，不含全部取消清理和独立租约，不能用登记与释放之差判断租约泄漏。
-
-**Cell 本地准入（可选）**　在 Cell 与 Router 进程同时设置 `SIMPLEDB_CELL_LOCAL_ADMISSION=1`，并使用同一 etcd 目录。默认关闭。适用于 `/v1/query` 的单分片主键 UPDATE、DELETE 和明确指定 `X-DB-Read-Preference: primary` 的单分片当前 SELECT。带幂等键、全局索引、历史快照、交互事务、批处理、备库读和其他分布式计划继续使用原有准入。
-
-Router 向目标主库申请短期授权。Cell 在同一 etcd 事务中核对目录身份、独占操作和等待者，登记有时间下界的读者，再核对目录版本与待恢复 DDL。Router 在授权后分配语句时间戳，同一目标最多复用 200 毫秒，有持续请求时可在 140 毫秒后申请下一份。Cell 只在原运行实例上接纳有效授权，并核对时间下界、表版本、分区代次、归属和主库状态。新独占操作需要等待既有授权排空，活跃请求不会延长准入窗口。正常释放等待 Router 完成授时推进和 Cell 在途请求退出。授权未使用时约 1 秒后清理，已使用但关闭消息丢失时约 115 秒后移出准入表，在途请求继续持有保护。Cell 崩溃时依赖 etcd 租约到期。操作仍要通过原有权限、配额、MVCC、读水位和同步持久化检查。回退与首次尝试共用查询超时预算。
-
-握手失败或未接纳时可回到原流程。提交结果不明时不会自动重放递增写入。Router 的 `simpledb_dist_cell_admitted_total` 统计成功点写，`simpledb_dist_cell_reads_total` 统计成功读取，`simpledb_dist_cell_grants_total` 统计授权次数，`simpledb_dist_cell_fallback_total` 统计候选点写回退。原 `simpledb_dist_access_` 指标只统计原路径，不能据此推算所有 etcd 操作。
+Router 的 `/v1/metrics` 暴露分布式可观测指标：`simpledb_dist_schema_lease_valid`、`simpledb_dist_schema_lease_version`、`simpledb_dist_schema_lease_fast_path_total`、`simpledb_dist_schema_watch_events_total`、`simpledb_dist_grpc_unary_total`、`simpledb_dist_grpc_scan_stream_total`、`simpledb_dist_grpc_load_stream_total`、`simpledb_dist_grpc_http_fallback_total`、`simpledb_dist_auth_cache_{hits,misses,invalidations}_total`，以及事务与调度指标 `simpledb_dist_tx_{1pc,2pc_async,2pc_classic,retries}_total`、`simpledb_dist_locks_resolved_total`、`simpledb_dist_partial_agg_total`、`simpledb_dist_splits_total`。
 
 **升级注意事项**　Router 与 Cell 的内部 RPC 格式已变化，请配套升级。先升级所有 Cell，再统一切换 Router。使用大目录恢复前确认所有 Router 均已更新。旧版本遗留的分区表如果没有目录绑定，启动会拒绝自动接管。请先核对所有 Cell 的表名、表 ID 和分区映射，排查同一 ID 对应多张表的情况，完成数据迁移后再启用新目录。新代码不会自动拆分历史上已混写的数据。
 

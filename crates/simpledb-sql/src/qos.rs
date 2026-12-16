@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use simpledb_common::{Datum, DbError, DbResult, TenantContext, TenantId};
+use simpledb_common::{Datum, DbError, DbResult, GlobalMemoryBudget, TenantContext, TenantId};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
@@ -12,10 +12,12 @@ macro_rules! qos_fns {
     };
 }
 #[derive(Default)]
-pub struct TenantMemRegistry(DashMap<TenantId, Arc<AtomicU64>>);
+pub struct TenantMemRegistry(DashMap<TenantId, Arc<AtomicU64>>, Option<Arc<GlobalMemoryBudget>>);
 impl TenantMemRegistry {
     qos_fns! { self;
         @a pub fn new() -> Arc<Self> => Arc::new(Self::default());
+        @a pub fn new_with_global_budget(global: Option<Arc<GlobalMemoryBudget>>) -> Arc<Self> => Arc::new(Self(DashMap::new(), global));
+        pub fn global_budget() -> Option<Arc<GlobalMemoryBudget>> => self.1.clone();
         pub fn counter_for(tid: TenantId) -> Arc<AtomicU64> => self.0.get(&tid).map_or_else( || self.0.entry(tid).or_default().value().clone(),
             |e| e.value().clone(),
         );
@@ -23,7 +25,7 @@ impl TenantMemRegistry {
         pub fn remove_tenant(tid: TenantId) => drop(self.0.remove(&tid));
     }
 }
-pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String);
+pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String, Option<Arc<GlobalMemoryBudget>>);
 impl QosMemTracker {
     qos_fns! { self;
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => {
@@ -32,29 +34,50 @@ impl QosMemTracker {
         };
         pub fn used_bytes() -> u64 => self.2.load(Relaxed);
         #[cold] fn slow_alloc(bytes: u64, next: u64) -> DbResult<()> => {
-            let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |is_t: bool, g, l| {
-                self.2.fetch_sub(bytes, Relaxed); let p = if is_t { format!("tenant '{s}' working") } else { "query".into() };
-                let msg = format!("{p} memory quota exceeded ({g} > {l} bytes)"); Err(DbError::QueryLimitExceeded(msg))
-            }; if next > q { return fail(false, next, q); }
+            let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |msg: String| {
+                self.2.fetch_sub(bytes, Relaxed); Err(DbError::QueryLimitExceeded(msg))
+            }; if next > q { return fail(format!("query memory quota exceeded ({next} > {q} bytes)")); }
             while next > res {
                 let (nd, cap) = (next - res, (64u64 << 10).min(q.saturating_sub(res))); let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });
                 let add = |c: u64| [nd, want][usize::from(c.saturating_add(want) <= t)];
                 let upd = |c: u64| (c.saturating_add(add(c)) <= t).then(|| c + add(c)); match self.4.try_update(AcqRel, Relaxed, upd) {
-                    Ok(c) => res = self.3.fetch_add(add(c), AcqRel).saturating_add(add(c)), Err(c) => return fail(true, c.saturating_add(nd), t),
+                    Ok(c) => {
+                        let chunk = add(c);
+                        if let Some(ref gb) = self.6 && !gb.try_reserve_sql(chunk) {
+                            self.4.fetch_sub(chunk, AcqRel);
+                            return fail(format!(
+                                "node global SQL memory budget exceeded ({} + {chunk} > {} bytes)",
+                                gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
+                            ));
+                        }
+                        res = self.3.fetch_add(chunk, AcqRel).saturating_add(chunk);
+                    }
+                    Err(c) => return fail(format!("tenant '{s}' working memory quota exceeded ({} > {t} bytes)", c.saturating_add(nd))),
                 }
             }
             Ok(())
         };
     }
 }
-impl Drop for QosMemTracker { fn drop(&mut self) { let r = *self.3.get_mut(); let _ = (r > 0).then(|| self.4.fetch_sub(r, AcqRel)); } }
+impl Drop for QosMemTracker {
+    fn drop(&mut self) {
+        let r = *self.3.get_mut();
+        if r > 0 {
+            self.4.fetch_sub(r, AcqRel);
+            if let Some(ref gb) = self.6 { gb.release_sql(r); }
+        }
+    }
+}
 pub struct QueryQos { pub deadline: Instant, pub statement_micros: i64, mem: Arc<QosMemTracker> }
 impl QueryQos {
     qos_fns! { self;
         @a pub fn new(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>) -> Self => {
+            Self::new_with_global(tenant, timeout, tmem, None)
+        };
+        @a pub fn new_with_global(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>, global: Option<Arc<GlobalMemoryBudget>>) -> Self => {
             let (q, f, s) = (&tenant.quota, 64u64 << 10, tenant.tenant_slug.clone());
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
-            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s)); let now = Instant::now();
+            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global)); let now = Instant::now();
             let capped = timeout.min(Duration::from_secs(86_400)); let deadline = now.checked_add(capped).unwrap_or(now);
             let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem }
         };

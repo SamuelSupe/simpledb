@@ -1,4 +1,4 @@
-use super::{MAX_TAIL, Reply, Request, VolumeId, encode, receive};
+use super::{MAX_TAIL, MultiLsOp, MultiLsReply, MultiLsRequest, Reply, Request, VolumeId, encode, receive};
 use crate::{prelude::*, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use futures::{StreamExt, stream};
 use parking_lot::Mutex;
@@ -21,25 +21,41 @@ def_fns! {
         cfg.alpn_protocols = vec![super::STREAM.to_vec(), b"http/1.1".to_vec()]; Ok(TlsConnector::from(Arc::new(cfg)))
     }
 }
-struct Peer(String, ServerName<'static>, TlsConnector, Option<TlsStream<TcpStream>>);
+fn encode_voter_req(ls_id: Option<&str>, req: &Request) -> io::Result<Vec<u8>> {
+    match ls_id {
+        Some(id) => encode(&MultiLsRequest { ls_id: id.to_owned(), op: MultiLsOp::Voter(req.clone()) }),
+        None => encode(req),
+    }
+}
+async fn receive_voter_reply(ls_id: Option<&str>, s: &mut (impl tokio::io::AsyncReadExt + Unpin)) -> io::Result<Reply> {
+    match ls_id {
+        Some(_) => match receive::<MultiLsReply>(s).await? {
+            MultiLsReply::Voter(rep) => Ok(rep),
+            MultiLsReply::Error(e) => Err(inv(format!("multi-ls voter error: {e}"))),
+            other => Err(inv(format!("unexpected multi-ls voter reply: {other:?}"))),
+        },
+        None => receive::<Reply>(s).await,
+    }
+}
+struct Peer(String, ServerName<'static>, TlsConnector, Option<TlsStream<TcpStream>>, Option<String>);
 impl Peer {
     def_fns! {
-        fn new(ep: &str, tls: TlsConnector) -> R<Self> {
+        fn new(ep: &str, tls: TlsConnector, ls_id: Option<String>) -> R<Self> {
             let (h, p) = ep.rsplit_once(':').ok_or_else(|| sto_v("expected voter host:port"))?;
             bail_if!(p.parse::<u16>().ok().is_none_or(|p| p == 0), sto_v("invalid voter port"));
-            Ok(Self(ep.to_owned(), ServerName::try_from(h.trim_matches(['[', ']']).to_owned()).map_err(sto_v)?, tls, None))
+            Ok(Self(ep.to_owned(), ServerName::try_from(h.trim_matches(['[', ']']).to_owned()).map_err(sto_v)?, tls, None, ls_id))
         }
         async fn rpc(&mut self, req: Request) -> io::Result<Reply> {
             let mut s = match self.3.take() {
                 Some(s) => s, None => { let t = TcpStream::connect(&self.0).await?; t.set_nodelay(true)?; self.2.connect(self.1.clone(), t).await? }
-            }; s.write_all(&encode(&req)?).await?; let res = receive(&mut s).await?; self.3 = Some(s); Ok(res)
+            }; s.write_all(&encode_voter_req(self.4.as_deref(), &req)?).await?; let res = receive_voter_reply(self.4.as_deref(), &mut s).await?; self.3 = Some(s); Ok(res)
         }
     }
 }
 def_struct! {
     #[derive(Default)]
     struct Tail { indexed: u64, committed: u64, entries: VecDeque<B>, synced: [u64; 3], rejected: [bool; 3], fenced: bool }
-    struct Log { scope: String, epoch: u64, tail: Mutex<Tail>, ready: Notify }
+    struct Log { scope: String, epoch: u64, ls_id: Option<String>, tail: Mutex<Tail>, ready: Notify }
     pub(crate) struct Group { log: Arc<Log>, changes: watch::Sender<u64>, pub(crate) publish: tokio::sync::Mutex<()>, pub(crate) members: [VolumeId; 3] }
 }
 impl Log {
@@ -88,7 +104,7 @@ impl Group {
         pub(crate) async fn prepare(
         cfg: &WalVoters, scope: String, epoch: u64, prev: u64, idx: u64, pinned: Option<[VolumeId; 3]>,
     ) -> R<(Self, Vec<B>)> {
-        let tls = tls(cfg)?; let peers: Vec<_> = cfg.endpoints.iter().map(|a| Peer::new(a, tls.clone())).collect::<Result<_, _>>()?;
+        let tls = tls(cfg)?; let ls_id = cfg.ls_id.clone(); let peers: Vec<_> = cfg.endpoints.iter().map(|a| Peer::new(a, tls.clone(), ls_id.clone())).collect::<Result<_, _>>()?;
         let mut probes = stream::iter(peers.into_iter().enumerate().map(|(i, mut peer)| {
             let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
             async move { let res = timeout(RPC_TIMEOUT, peer.rpc(req)).await; (i, peer, res) }
@@ -109,10 +125,10 @@ impl Group {
             bail_if!(bad, cor(format!("invalid voter suffix at WAL {seq}"))); rec.push(data);
         }
         let tail = Tail { indexed: idx, committed: idx, synced: [idx; 3], ..Default::default() };
-        let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ready: Notify::new(), tail: Mutex::new(tail) }), watch::channel(idx));
+        let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ls_id: ls_id.clone(), ready: Notify::new(), tail: Mutex::new(tail) }), watch::channel(idx));
         for (i, vol) in members.into_iter().enumerate() {
             let peer = match prepped.iter().position(|(k, _)| *k == i) {
-                Some(p) => prepped.swap_remove(p).1, None => Peer::new(&cfg.endpoints[i], tls.clone())?,
+                Some(p) => prepped.swap_remove(p).1, None => Peer::new(&cfg.endpoints[i], tls.clone(), ls_id.clone())?,
             }; tokio::spawn(follow(log.clone(), i, vol, peer, changes.subscribe()));
         }
         Ok((Self { log, changes, publish: tokio::sync::Mutex::new(()), members }, rec))
@@ -160,7 +176,7 @@ def_fns! {
     use tokio::time::{Instant as TInst, timeout_at};
     let ((mut rd, mut wr), mut sent) = (tokio::io::split(socket), log.tail.lock().synced[i]);
     let mut pend = VecDeque::<(u64, usize, TInst)>::with_capacity(win); loop {
-        let resp = receive::<Reply>(&mut rd); tokio::pin!(resp); loop {
+        let resp = receive_voter_reply(log.ls_id.as_deref(), &mut rd); tokio::pin!(resp); loop {
             let avail = MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>(); let oldest = pend.front().map(|p| p.2); tokio::select! { biased;
                 reply = &mut resp, if oldest.is_some() => match reply? {
                     Reply::Synced(high) => {
@@ -172,7 +188,7 @@ def_fns! {
                     _ => return Err(inv("unconfirmed WAL append")),
                 }, _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => return Err(io::ErrorKind::TimedOut.into()),
                 next = next_append(log, vol, ch, sent, avail), if pend.len() < win && avail > 0 => {
-                    let (req, high, n) = some_or!(next => return Ok(())); let (dl, frame) = (TInst::now() + RPC_TIMEOUT, encode(&req)?);
+                    let (req, high, n) = some_or!(next => return Ok(())); let (dl, frame) = (TInst::now() + RPC_TIMEOUT, encode_voter_req(log.ls_id.as_deref(), &req)?);
                     timeout_at(oldest.unwrap_or(dl), wr.write_all(&frame)).await??; pend.push_back((high, n, dl)); sent = high;
                 }
             }
@@ -188,7 +204,7 @@ mod tests {
         pub(crate) fn test_group(epoch: u64, synced: [u64; 3]) -> Self {
             let (changes, _) = watch::channel(0); Self {
                 log: Arc::new(Log {
-                    scope: "cell".into(), epoch, ready: Notify::new(),
+                    scope: "cell".into(), epoch, ls_id: None, ready: Notify::new(),
                     tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), synced, rejected: [false; 3], fenced: false }),
                 }), changes, members: [1, 2, 3], publish: tokio::sync::Mutex::new(()),
             }
@@ -234,5 +250,61 @@ mod tests {
         assert!(group.stage(3, 1, Bytes::from_static(b"wal1")).unwrap()); assert_eq!(*group.changes.borrow(), 2);
         // Higher seq advances the watch watermark normally.
         assert!(group.stage(3, 3, Bytes::from_static(b"wal3")).unwrap()); assert_eq!(*group.changes.borrow(), 3);
+    }
+    #[tokio::test]
+    async fn phase_b2_multi_ls_voter_client_protocol_end_to_end() {
+        use crate::wal::{TxnWalRecord, WalSegment, WriteOp};
+        let dir = tempfile::tempdir().unwrap();
+        let svc = super::super::MultiLsLogService::open(dir.path(), 4).unwrap();
+        let mk_seg = |seq: u64, key: &'static [u8]| {
+            WalSegment {
+                writer_epoch: 1, wal_seq: seq, min_ts: seq, max_ts: seq,
+                records: vec![TxnWalRecord { commit_ts: seq, tenant_id: 1, ops: vec![WriteOp::put(B::from_static(key), B::from_static(b"v"))] }],
+                ..Default::default()
+            }.encode().unwrap()
+        };
+        for ls_id in ["ls-alpha", "ls-beta"] {
+            // Prepare on MultiLsLogService via client wire codec.
+            let (mut cli_s, mut srv_s) = duplex(16 * 1024);
+            let svc_bg = svc.clone();
+            let srv = tokio::spawn(async move {
+                while let Ok(req) = super::super::receive::<MultiLsRequest>(&mut srv_s).await {
+                    let rep = svc_bg.execute(req).await;
+                    let enc = encode(&rep).unwrap();
+                    if srv_s.write_all(&enc).await.is_err() { break; }
+                }
+            });
+            let prep = Request::Prepare { scope: format!("scope-{ls_id}"), epoch: 1, previous: 0, after: 0, expected: None };
+            cli_s.write_all(&encode_voter_req(Some(ls_id), &prep).unwrap()).await.unwrap();
+            let volume = match receive_voter_reply(Some(ls_id), &mut cli_s).await.unwrap() {
+                Reply::Promised { volume, tail } => { assert!(tail.is_empty()); volume }
+                other => panic!("unexpected prepare reply for {ls_id}: {other:?}"),
+            };
+            // Replicate 2 WAL segments over the same Multi-LS connection via `replicate()`.
+            let (changes, _) = watch::channel(0u64);
+            let group = Group {
+                log: Arc::new(Log {
+                    scope: format!("scope-{ls_id}"), epoch: 1, ls_id: Some(ls_id.to_owned()), ready: Notify::new(),
+                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), synced: [0; 3], rejected: [false; 3], fenced: false }),
+                }), changes, members: [volume, volume + 1, volume + 2], publish: tokio::sync::Mutex::new(()),
+            };
+            let mut updates = group.changes.subscribe();
+            let log = group.log.clone();
+            let repl = tokio::spawn(async move { replicate(&log, 0, volume, &mut updates, cli_s, 2).await });
+            assert!(group.stage(1, 1, mk_seg(1, b"k1")).unwrap());
+            assert!(group.stage(1, 2, mk_seg(2, b"k2")).unwrap());
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while group.log.tail.lock().synced[0] < 2 {
+                assert!(tokio::time::Instant::now() < dl, "timed out waiting for multi-ls voter sync for {ls_id}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(group);
+            let _ = repl.await;
+            srv.abort();
+        }
+        match svc.execute(MultiLsRequest { ls_id: String::new(), op: MultiLsOp::ListLs }).await {
+            MultiLsReply::LsList(v) => assert_eq!(v, vec!["ls-alpha".to_string(), "ls-beta".to_string()]),
+            other => panic!("expected LsList with both LSs, got {other:?}"),
+        }
     }
 }

@@ -263,3 +263,72 @@ async fn phase2_dist_cell_inverted_json_index_pk_range_pruning_and_tenant_qos() 
     // Verify BTreeMap import used cleanly for multi-partition inspection (no unused warnings).
     let _check: BTreeMap<u32, u64> = BTreeMap::new(); router.shutdown().await; c1.shutdown().await; c2.shutdown().await;
 }
+
+/// Phase C4: End-to-end unplanned primary disconnect/crash failover test (distinct from warm
+/// in-place promotion timing above): primary dies abruptly -> client writes transiently fail ->
+/// warm standby promotes on a separate DataNode -> Router updates cell primary -> client recovers
+/// with zero data loss.
+#[tokio::test]
+async fn phase2_unplanned_primary_disconnect_failover_and_router_recovery() {
+    let shared_dir = tempfile::tempdir().unwrap();
+    let dn_a = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![LsMountConfig {
+            ls_id: "ls-fail".into(), role: NodeRole::Primary, storage: local_storage(shared_dir.path()),
+            txn: TxnConfig::default(), primary_url: None, opts: ServerOptions::default(),
+        }],
+        DataNodeOptions { node_id: "dn-fail-a".into(), ..DataNodeOptions::default() },
+    ).await.unwrap();
+    let dn_b = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![LsMountConfig {
+            ls_id: "ls-fail".into(), role: NodeRole::Replica, storage: local_storage(shared_dir.path()),
+            txn: TxnConfig::default(), primary_url: Some(dn_a.ls_url("ls-fail")), opts: ServerOptions::default(),
+        }],
+        DataNodeOptions { node_id: "dn-fail-b".into(), ..DataNodeOptions::default() },
+    ).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        dn_a.ls_url("ls-fail"),
+        vec![dn_b.ls_url("ls-fail")],
+        RouterOptions { default_cell_id: Some("cell-1".into()), ..RouterOptions::default() },
+    ).await.unwrap();
+    let cli = reqwest::Client::new();
+    sql_json(&cli, &router.url(), "CREATE TABLE ha_ledger (id BIGINT PRIMARY KEY, note VARCHAR(64))").await;
+    sql_json(&cli, &router.url(), "INSERT INTO ha_ledger VALUES (1, 'before-crash'), (2, 'durable')").await;
+    // Wait until standby on dn_b has replicated both rows before killing dn_a.
+    let dl = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = cli.post(format!("{}/v1/query", dn_b.ls_url("ls-fail")))
+            .json(&json!({ "sql": "SELECT COUNT(*) FROM ha_ledger" }))
+            .send().await.unwrap();
+        if r.status() == 200 {
+            let v: Value = r.json().await.unwrap();
+            if v["rows"] == json!([[2]]) { break; }
+        }
+        assert!(Instant::now() < dl, "standby on dn_b failed to catch up before primary crash");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Abruptly shut down primary DataNode A (no demote) to simulate primary loss.
+    dn_a.shutdown().await;
+    let during_outage = cli.post(format!("{}/v1/query", router.url()))
+        .json(&json!({ "sql": "INSERT INTO ha_ledger VALUES (3, 'during-outage')" }))
+        .send().await.unwrap();
+    assert_eq!(during_outage.status(), 503, "writes must fail cleanly while primary is disconnected");
+    // Promote warm standby on dn_b in-place with higher term and update Router topology.
+    let standby = dn_b.state.resolve_ls(Some("ls-fail")).unwrap();
+    let _promote_rto = standby.promote_in_place(2, None).await.unwrap();
+    assert_eq!(standby.role(), NodeRole::Primary);
+    let sw = cli.put(format!("{}/v1/router/cells/cell-1/primary", router.url()))
+        .json(&json!({ "primary_url": dn_b.ls_url("ls-fail"), "term": 2 }))
+        .send().await.unwrap();
+    assert_eq!(sw.status(), 200, "router set-primary must accept promoted standby");
+    // Client immediately resumes reads & writes through Router with zero data loss!
+    sql_json(&cli, &router.url(), "INSERT INTO ha_ledger VALUES (3, 'after-failover')").await;
+    assert_eq!(
+        sql_json(&cli, &router.url(), "SELECT id, note FROM ha_ledger ORDER BY id").await["rows"],
+        json!([[1, "before-crash"], [2, "durable"], [3, "after-failover"]])
+    );
+    router.shutdown().await;
+    dn_b.shutdown().await;
+}

@@ -160,7 +160,7 @@ pub(crate) async fn try_start_stream_select(
     let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect(); let driver = tokio::spawn(async move {
         let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
         let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
-        let qos = QueryQos::new(&tenant_c, timeout, tmem_counter.clone()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
+        let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), tmem_c.global_budget()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
             Ok(StreamBatch { rows, _mem: reserve_batch_mem(&tmem_counter, &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
         }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {

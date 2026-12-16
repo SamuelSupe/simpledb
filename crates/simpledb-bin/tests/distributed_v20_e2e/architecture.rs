@@ -420,6 +420,55 @@ async fn two_routers_share_first_ddl_gc_pins_and_tso_failover() {
 }
 
 #[tokio::test]
+#[ignore = "requires live etcd v3 (SIMPLEDB_TEST_ETCD_ENDPOINTS)"]
+async fn live_etcd_dual_router_exclusive_barrier_blocks_peer_lease_fast_and_f1_ddl() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = standalone_node(&dir).await;
+    let cfg = live_coordinator();
+    let a = router(&p, Some(cfg.clone())).await;
+    let b = router(&p, Some(cfg)).await;
+    // Wait until both Routers register their node leases in etcd so `lease_fast` is active.
+    let dist_a = a.state.dist.as_ref().unwrap().clone();
+    let dist_b = b.state.dist.as_ref().unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !dist_a.schema_lease.is_node_lease_registered() || !dist_b.schema_lease.is_node_lease_registered() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both routers must register node leases in etcd");
+    // F1 table-level DDL across two live Routers!
+    run(&a, "CREATE TABLE f1_alpha (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    run(&a, "CREATE TABLE f1_beta (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    run(&a, "INSERT INTO f1_alpha VALUES (1, 10)").await;
+    run(&b, "INSERT INTO f1_beta VALUES (2, 20)").await;
+    assert!(dist_b.schema_lease.fast_path_hits() > 0, "Router B must use lease_fast before exclusive barrier");
+    // Router A acquires exclusive Access -> Dekker barrier MUST fence Router B's lease_fast!
+    let excl = dist_a.tso.bootstrap.enter(None, true).await.unwrap();
+    assert!(
+        dist_b.schema_lease.try_enter_lease_fast().is_none(),
+        "Router B must NOT enter lease_fast while Router A holds exclusive Access"
+    );
+    let blocked_write = post(&b.url(), "/v1/query", json!({"sql": "UPDATE f1_beta SET v = 21 WHERE id = 2"})).await;
+    assert_eq!(blocked_write.0, 409, "Router B write must be blocked by Router A's exclusive Access: {blocked_write:?}");
+    excl.release().await;
+    // Once exclusive Access is released, Router B resumes cleanly and F1 DROP TABLE removes f1_alpha.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while dist_b.schema_lease.is_exclusive_active() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Router B watch must clear exclusive state after release");
+    run(&b, "UPDATE f1_beta SET v = 25 WHERE id = 2").await;
+    run(&a, "DROP TABLE f1_alpha").await;
+    assert_eq!(run(&b, "SELECT v FROM f1_beta WHERE id = 2").await["rows"], json!([[25]]));
+    b.shutdown().await;
+    a.shutdown().await;
+    p.shutdown().await;
+}
+
+#[tokio::test]
 async fn missing_first_row_does_not_become_the_batch_primary() {
     let mut c = ThreeCellCluster::start(true, false).await; c.query("CREATE TABLE sparse (id BIGINT PRIMARY KEY,n BIGINT) PARTITION BY HASH(id) PARTITIONS 3")
     .await; c.query("INSERT INTO sparse VALUES (1,10),(2,20)").await; let (status, b) = c.tx_batch(json!([

@@ -218,3 +218,314 @@ async fn bug_a14_distributed_for_update_preserves_repeatable_read_and_conflict_o
         .post(format!("{base}/v1/query")).json(&json!({ "sql": "SELECT v FROM orders WHERE id = 2" })).send().await.unwrap().json().await.unwrap();
     assert_eq!(check["rows"][0][0], json!(50)); router.shutdown().await; c1.shutdown().await; c2.shutdown().await;
 }
+
+#[tokio::test]
+async fn review_p0_1_multi_ls_grpc_routing_isolation_and_fail_closed() {
+    use simpledb_common::NodeRole;
+    use simpledb_router::grpc_client::GrpcPool;
+    use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    let root = tempfile::tempdir().unwrap();
+    let d1 = root.path().join("first"); let d2 = root.path().join("second");
+    std::fs::create_dir_all(&d1).unwrap(); std::fs::create_dir_all(&d2).unwrap();
+    let mounts = vec![
+        LsMountConfig { ls_id: "first".into(), role: NodeRole::Primary, storage: local_cfg(&d1), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() },
+        LsMountConfig { ls_id: "second".into(), role: NodeRole::Primary, storage: local_cfg(&d2), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() },
+    ];
+    let dn = start_datanode("127.0.0.1:0".parse().unwrap(), mounts, DataNodeOptions::default()).await.unwrap();
+    let http = reqwest::Client::new();
+    // Write ONLY to `second` so `first` and `second` have distinct visible LSNs.
+    let r = http.post(format!("{}/v1/query", dn.ls_url("second"))).json(&json!({ "sql": "CREATE TABLE only_second (id BIGINT PRIMARY KEY, v BIGINT)" })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = http.post(format!("{}/v1/query", dn.ls_url("second"))).json(&json!({ "sql": "INSERT INTO only_second VALUES (1, 999)" })).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let lsn_first = dn.state.resolve_ls(Some("first")).unwrap().visible_lsn();
+    let lsn_second = dn.state.resolve_ls(Some("second")).unwrap().visible_lsn();
+    assert!(lsn_second > lsn_first, "expected second LSN ({lsn_second}) > first LSN ({lsn_first})");
+    // Real Router GrpcPool must route `/ls/first` and `/ls/second` to their distinct LS instances!
+    let pool = GrpcPool::new(None);
+    let resp_first = pool.try_unary(&dn.ls_url("first"), None, &DistRpcReq::SafeTs(0, 0, 0), Duration::from_secs(3)).await.unwrap().unwrap();
+    let resp_second = pool.try_unary(&dn.ls_url("second"), None, &DistRpcReq::SafeTs(0, 0, 0), Duration::from_secs(3)).await.unwrap().unwrap();
+    let DistRpcResp::Ok(_, got_first) = resp_first else { panic!("unexpected resp_first: {resp_first:?}"); };
+    let DistRpcResp::Ok(_, got_second) = resp_second else { panic!("unexpected resp_second: {resp_second:?}"); };
+    assert_eq!(got_first, lsn_first, "gRPC /ls/first returned wrong visible_lsn");
+    assert_eq!(got_second, lsn_second, "gRPC /ls/second routed to wrong LS (expected {lsn_second}, got {got_second})");
+    // Omitting `/ls/{id}` against a multi-LS DataNode MUST fail closed instead of silently routing to default_ls!
+    let missing_ls_err = pool.try_unary(&dn.url(), None, &DistRpcReq::SafeTs(0, 0, 0), Duration::from_secs(3)).await.unwrap_err();
+    assert!(matches!(missing_ls_err, DbError::SemanticError(_)), "expected InvalidArgument/SemanticError when x-db-ls-id omitted on multi-LS DataNode, got: {missing_ls_err:?}");
+    // Non-existent LS must fail closed.
+    let bogus_err = pool.try_unary(&dn.ls_url("no-such-ls"), None, &DistRpcReq::SafeTs(0, 0, 0), Duration::from_secs(3)).await.unwrap_err();
+    assert!(matches!(bogus_err, DbError::ServerBusy(_)), "expected error for unmounted LS, got: {bogus_err:?}");
+    dn.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_p0_2_multi_ls_cloud_prefix_isolation_and_duplicate_root_guard() {
+    use simpledb_common::NodeRole;
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    // Verify with_sub_prefix isolates every cloud backend cleanly.
+    for uri in [
+        "s3://my-bucket/cluster-a?endpoint=http://127.0.0.1:9000",
+        "gs://my-bucket/cluster-a",
+        "azblob://my-container/cluster-a?account_name=dev",
+        "oss://my-bucket/cluster-a?endpoint=https://oss.example.com",
+        "r2://my-bucket/cluster-a?account_id=acct1",
+    ] {
+        let base = ObjectStoreConfig::from_uri(uri).unwrap();
+        let a = base.with_sub_prefix("ls-a");
+        let b = base.with_sub_prefix("ls-b");
+        assert_ne!(a.canonical_root_key(), b.canonical_root_key(), "with_sub_prefix failed to isolate {uri}");
+        assert!(a.canonical_root_key().unwrap().ends_with("/cluster-a/ls-a"));
+        assert!(b.canonical_root_key().unwrap().ends_with("/cluster-a/ls-b"));
+    }
+    // Verify DataNode rejects mounting two Primary LSs on the exact same storage root,
+    // while allowing a Replica standby on the same root.
+    let dir = tempfile::tempdir().unwrap();
+    let dn = start_datanode("127.0.0.1:0".parse().unwrap(), vec![], DataNodeOptions::default()).await.unwrap();
+    dn.mount_ls(LsMountConfig { ls_id: "p1".into(), role: NodeRole::Primary, storage: local_cfg(dir.path()), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() }).await.unwrap();
+    let dup = dn.mount_ls(LsMountConfig { ls_id: "p2".into(), role: NodeRole::Primary, storage: local_cfg(dir.path()), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() }).await;
+    assert!(matches!(dup, Err(DbError::SemanticError(_))), "duplicate Primary mount on same root must be rejected");
+    dn.mount_ls(LsMountConfig { ls_id: "r1".into(), role: NodeRole::Replica, storage: local_cfg(dir.path()), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() }).await.unwrap();
+    dn.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_p0_3_schema_lease_dekker_barrier_drains_inflight_before_ack() {
+    use simpledb_catalog::SchemaLeaseTracker;
+    let tracker = SchemaLeaseTracker::new("router-b", Duration::from_secs(15));
+    // Must fail closed before node lease is registered in etcd.
+    tracker.record_sync(1);
+    assert!(tracker.try_enter_lease_fast().is_none(), "lease_fast must fail closed before node lease registration");
+    tracker.set_node_lease_registered(true);
+    let g1 = tracker.try_enter_lease_fast().expect("registered & synced lease must allow lease_fast");
+    assert_eq!(tracker.inflight_lease_fast(), 1);
+    // Exclusive barrier arrives at rev=42 while g1 is in flight!
+    let notified = tracker.notified_barrier();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tracker.set_exclusive_state(true, 42);
+    // New lease_fast requests must be rejected immediately, AND barrier cannot be acked while g1 is alive!
+    assert!(tracker.try_enter_lease_fast().is_none(), "exclusive state must block new lease_fast");
+    assert_eq!(tracker.ackable_barrier_rev(), None, "barrier must not be ackable while inflight_lease_fast > 0");
+    // Drop g1 -> inflight drops to 0 -> barrier_notify fires -> ackable_barrier_rev becomes Some(42)!
+    drop(g1);
+    tokio::time::timeout(Duration::from_millis(200), notified).await.expect("barrier_notify must wake on drain");
+    assert_eq!(tracker.ackable_barrier_rev(), Some(42));
+    // Once exclusive clears, lease_fast works again.
+    tracker.set_exclusive_state(false, 43);
+    assert!(tracker.try_enter_lease_fast().is_some());
+}
+
+#[tokio::test]
+async fn review_p1_1_incremental_mnf4_history_decode_for_coord_bootstrap() {
+    use simpledb_storage::manifest::{load_manifest_history_from_store, parse_manifest_id};
+    use simpledb_storage::{ObjectStoreClient, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = local_cfg(dir.path());
+    {
+        let st = PrimaryStorage::open(cfg.clone()).await.unwrap();
+        for i in 1u64..=4 {
+            let k = encode_mvcc_write_key(1, 10, &encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(i as i64)])), i * 10);
+            st.commit_batch(1, vec![WriteOp::Put { key: k, value: Bytes::from(format!("v{i}")) }], Durability::Sync).await.unwrap();
+            st.flush_memtable().await.unwrap();
+        }
+        st.graceful_shutdown().await.unwrap();
+    }
+    let osc = ObjectStoreClient::new(&cfg.object_store).unwrap();
+    let mut mp: Vec<(u64, String)> = osc.list_prefix("manifest/").await.unwrap().into_iter()
+        .filter_map(|p| parse_manifest_id(&p).map(|id| (id, p))).collect();
+    mp.sort_by_key(|(id, _)| *id);
+    assert!(mp.len() >= 4, "expected checkpoint + incremental SMDBMNF4 manifests, got {}", mp.len());
+    // Confirm at least one manifest file is actually an incremental SMDBMNF4 frame!
+    let mut saw_mnf4 = false;
+    for (_, p) in &mp {
+        if let Some(raw) = osc.get(p).await.unwrap() && raw.starts_with(b"SMDBMNF4") { saw_mnf4 = true; }
+    }
+    assert!(saw_mnf4, "expected SMDBMNF4 incremental manifest frames on disk");
+    let history = load_manifest_history_from_store(&osc, &mp).await.unwrap();
+    assert_eq!(history.len(), mp.len());
+    assert!(history.last().unwrap().2.l0_ssts.len() >= 4, "decoded final manifest must accumulate all L0 SSTs");
+    // Corrupting the last delta frame's CRC must still fail closed!
+    let (_, last_path) = mp.last().unwrap();
+    let mut corrupted = osc.get(last_path).await.unwrap().unwrap().to_vec();
+    *corrupted.last_mut().unwrap() ^= 0xFF;
+    osc.put(last_path, Bytes::from(corrupted)).await.unwrap();
+    assert!(load_manifest_history_from_store(&osc, &mp).await.is_err(), "corrupted SMDBMNF4 CRC must fail decode");
+}
+
+#[tokio::test]
+async fn review_p1_2_hot_single_row_32_way_concurrent_update_and_snapshot_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "cell-1", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1.url(), vec![], RouterOptions {
+            default_cell_id: Some("cell-1".into()), distributed: Some(DistributedConfig { enabled: true,..DistributedConfig::default() }),..RouterOptions::default()
+        },
+    ).await.unwrap();
+    let cli = reqwest::Client::new(); let base = router.url();
+    for sql in [
+        "CREATE TABLE turns (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3",
+        "INSERT INTO turns VALUES (1, 0)",
+    ] {
+        let r = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": sql })).send().await.unwrap();
+        assert_eq!(r.status(), 200, "setup failed ({sql})");
+    }
+    let tx: Value = cli.post(format!("{base}/v1/tx/begin")).json(&json!({ "read_only": true })).send().await.unwrap().json().await.unwrap();
+    let tx_id = tx["tx_id"].as_str().unwrap().to_string();
+    let snap: Value = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": "SELECT v FROM turns WHERE id = 1", "tx_id": tx_id })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(snap["rows"], json!([[0]]));
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let cli = cli.clone(); let base = base.clone();
+        set.spawn(async move {
+            let r = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": "UPDATE turns SET v = v + 1 WHERE id = 1" })).send().await.unwrap();
+            let st = r.status(); let body: Value = r.json().await.unwrap(); (st, body)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        let (st, body) = res.unwrap();
+        assert_eq!(st, 200, "hot 32-way concurrent update failed: {body}");
+        assert_eq!(body["rows_affected"], 1);
+    }
+    let after: Value = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": "SELECT v FROM turns WHERE id = 1" })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after["rows"], json!([[32]]));
+    let snap2: Value = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": "SELECT v FROM turns WHERE id = 1", "tx_id": tx_id })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(snap2["rows"], json!([[0]]));
+    let _ = cli.post(format!("{base}/v1/tx/rollback")).json(&json!({ "tx_id": tx_id })).send().await.unwrap();
+    router.shutdown().await; c1.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_b1_datanode_global_memory_budget_enforces_memtable_and_sql_limits_with_bg_runtime() {
+    use simpledb_common::{NodeRole, TenantQuota};
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    use simpledb_sql::qos::QueryQos;
+    let bg_rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("test-dn-bg").enable_all().build().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let d1 = root.path().join("ls-m1"); let d2 = root.path().join("ls-m2");
+    std::fs::create_dir_all(&d1).unwrap(); std::fs::create_dir_all(&d2).unwrap();
+    let mounts = vec![
+        LsMountConfig { ls_id: "ls-m1".into(), role: NodeRole::Primary, storage: local_cfg(&d1), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() },
+        LsMountConfig { ls_id: "ls-m2".into(), role: NodeRole::Primary, storage: local_cfg(&d2), primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default() },
+    ];
+    let dn = start_datanode("127.0.0.1:0".parse().unwrap(), mounts, DataNodeOptions {
+        node_id: "dn-b1-mem".into(), memory_limit_bytes: Some(64 << 20), bg_runtime: Some(bg_rt.handle().clone()), ..DataNodeOptions::default()
+    }).await.unwrap();
+    let http = reqwest::Client::new();
+    for (ls, tbl) in [("ls-m1", "t1"), ("ls-m2", "t2")] {
+        let r = http.post(format!("{}/v1/query", dn.ls_url(ls))).json(&json!({ "sql": format!("CREATE TABLE {tbl} (id BIGINT PRIMARY KEY, pad VARCHAR(512))") })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let pad = "X".repeat(256);
+        let r = http.post(format!("{}/v1/query", dn.ls_url(ls))).json(&json!({ "sql": format!("INSERT INTO {tbl} VALUES (1, '{pad}'), (2, '{pad}')") })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let snap_before_flush = dn.state.mem_arbiter.snapshot();
+    assert!(snap_before_flush.memtable_in_use_bytes > 0, "GlobalMemoryArbiter must track live MemTable bytes across all LSs: {snap_before_flush:?}");
+    // Flush both LSs -> tracked MemTable memory must drop cleanly.
+    for ls in ["ls-m1", "ls-m2"] {
+        let h = dn.state.resolve_ls(Some(ls)).unwrap();
+        h.state.current_runtime().primary_storage.as_ref().unwrap().flush_memtable().await.unwrap();
+    }
+    assert_eq!(dn.state.mem_arbiter.snapshot().memtable_in_use_bytes, 0, "flushing all LS MemTables must release tracked global MemTable budget");
+    // Enforce global SQL memory budget across queries even when per-tenant quota is higher!
+    let mut big_tenant = TenantContext::default_tenant();
+    big_tenant.quota = TenantQuota { max_query_memory_bytes: 128 << 20, max_tenant_memory_bytes: 128 << 20, ..Default::default() };
+    let sql_limit = dn.state.mem_arbiter.sql_qos_budget_bytes();
+    let tcounter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let qos = QueryQos::new_with_global(&big_tenant, Duration::from_secs(5), tcounter.clone(), Some(dn.state.mem_arbiter.clone()));
+        qos.try_alloc(sql_limit / 2).unwrap();
+        assert!(dn.state.mem_arbiter.sql_qos_in_use_bytes() >= sql_limit / 2);
+        let err = qos.try_alloc(sql_limit).unwrap_err();
+        assert!(matches!(err, DbError::QueryLimitExceeded(ref m) if m.contains("global SQL memory budget")), "expected global SQL budget error, got {err:?}");
+    }
+    assert_eq!(dn.state.mem_arbiter.sql_qos_in_use_bytes(), 0, "global SQL budget must release cleanly on QueryQos drop");
+    dn.shutdown().await;
+    bg_rt.shutdown_background();
+}
+
+#[test]
+fn review_b2_wal_voters_ls_id_serde_compat() {
+    use simpledb_common::config::WalVoters;
+    let legacy = r#"{"endpoints":["127.0.0.1:7001","127.0.0.1:7002","127.0.0.1:7003"],"tls":{}}"#;
+    let parsed: WalVoters = serde_json::from_str(legacy).unwrap();
+    assert_eq!(parsed.ls_id, None);
+    let mls = r#"{"endpoints":["127.0.0.1:7001","127.0.0.1:7002","127.0.0.1:7003"],"tls":{},"ls_id":"ls-0"}"#;
+    let parsed_mls: WalVoters = serde_json::from_str(mls).unwrap();
+    assert_eq!(parsed_mls.ls_id.as_deref(), Some("ls-0"));
+}
+
+#[tokio::test]
+async fn review_b3_durable_object_store_sst_ref_pins_survive_process_restart() {
+    use simpledb_storage::{ObjectStoreClient, ObjectStoreSstRefTracker, SstRefTracker, WriteOp};
+    let shared_dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_cfg(shared_dir.path());
+    cfg.gc_grace_period_secs = 0;
+    let osc = ObjectStoreClient::new(&cfg.object_store).unwrap();
+    let src = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let mut dst_cfg = local_cfg(dst_dir.path());
+    dst_cfg.gc_grace_period_secs = 0;
+    let dst = PrimaryStorage::open(dst_cfg).await.unwrap();
+    // Two independent ObjectStoreSstRefTracker instances pointing at the shared object store
+    // (simulating two separate DataNode processes with zero shared RAM!).
+    src.set_sst_ref_tracker("ls-src", ObjectStoreSstRefTracker::new(osc.clone()));
+    dst.set_sst_ref_tracker("ls-dst", ObjectStoreSstRefTracker::new(osc.clone()));
+    let k1 = encode_mvcc_write_key(1, 700, &encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)])), 10);
+    src.commit_batch(1, vec![WriteOp::Put { key: k1, value: Bytes::from_static(b"durable-pin-val") }], Durability::Sync).await.unwrap();
+    let desc = src.export_zero_copy_split_snapshot("sp-durable-1".into(), "ls-src".into(), 1, 700, None, None).await.unwrap();
+    let shared_path = desc.shared_ssts[0].path.clone();
+    dst.install_zero_copy_split_ssts(&desc).await.unwrap();
+    // Simulate full process restart: replace trackers with brand-new instances reading only disk/object store!
+    let fresh_src_tracker = ObjectStoreSstRefTracker::new(ObjectStoreClient::new(&cfg.object_store).unwrap());
+    let fresh_dst_tracker = ObjectStoreSstRefTracker::new(ObjectStoreClient::new(&cfg.object_store).unwrap());
+    assert!(fresh_src_tracker.has_active_ref(&shared_path).await.unwrap(), "durable .pin must survive restart");
+    src.set_sst_ref_tracker("ls-src", fresh_src_tracker.clone());
+    dst.set_sst_ref_tracker("ls-dst", fresh_dst_tracker.clone());
+    // Source compacts & runs GC -> dst's durable .pin MUST protect the physical SST!
+    src.compact_now(0).await.unwrap();
+    src.gc_now_with_sst_grace(0, 0).await.unwrap();
+    assert!(fresh_src_tracker.has_active_ref(&shared_path).await.unwrap(), "dst durable .pin must keep ref active after src compaction");
+    assert!(shared_dir.path().join(&shared_path).exists(), "shared SST must remain intact while dst holds durable .pin");
+    // Target compacts -> removes dst's durable .pin -> refcount reaches 0 -> safe to reclaim!
+    dst.compact_now(0).await.unwrap();
+    assert!(!fresh_src_tracker.has_active_ref(&shared_path).await.unwrap(), "durable .pin must be cleared once dst compacts away shared SST");
+    src.graceful_shutdown().await.unwrap();
+    dst.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn review_c2_f1_table_scoped_lease_fast_isolates_unrelated_tables() {
+    use simpledb_catalog::{SchemaLeaseTracker, SchemaState, TableDdlJob, TableDdlKind};
+    let tracker = SchemaLeaseTracker::new("router-f1", Duration::from_secs(15));
+    tracker.set_node_lease_registered(true);
+    tracker.record_sync(10);
+    // Active F1 table DDL job on `default.default.orders` must block `orders` & empty-table
+    // `try_enter_lease_fast()`, while letting unrelated `default.default.users` stay on `lease_fast`.
+    tracker.set_table_job(TableDdlJob {
+        job_id: 77, tenant_slug: "default".into(), db_name: "default".into(), table_name: "orders".into(),
+        table_id: 100, action: TableDdlKind::CreateTable, state: SchemaState::WriteOnly, schema_version: 11,
+        target_cells: vec!["cell-1".into()], owner_node: "router-f1".into(), updated_at_ms: 0,
+    });
+    assert!(tracker.try_enter_lease_fast().is_none(), "unscoped lease_fast must fail closed during active F1 DDL");
+    assert!(
+        tracker.try_enter_lease_fast_for_tables(&[("default".into(), "default".into(), "orders".into())]).is_none(),
+        "target table of active F1 DDL must not bypass etcd"
+    );
+    let g_unrelated = tracker
+        .try_enter_lease_fast_for_tables(&[("default".into(), "default".into(), "users".into())])
+        .expect("unrelated table must stay on zero-etcd lease_fast during F1 table DDL");
+    assert_eq!(tracker.inflight_lease_fast(), 1);
+    drop(g_unrelated);
+    assert_eq!(tracker.inflight_lease_fast(), 0);
+    // Advancing schema_version via `record_sync` must wake waiting heartbeat/barrier listeners immediately.
+    let notified = tracker.notified_barrier();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    tracker.record_sync(12);
+    tokio::time::timeout(Duration::from_millis(50), notified)
+        .await
+        .expect("record_sync version bump must wake heartbeat immediately for F1 wait_schema_synced");
+    tracker.remove_table_job("default", "default", "orders");
+    assert!(tracker.try_enter_lease_fast().is_some());
+}

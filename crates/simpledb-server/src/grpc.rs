@@ -11,7 +11,7 @@ use simpledb_common::{DbError, DbResult, NodeRole, Row};
 use simpledb_proto::dist_data_service_server::{DistDataService, DistDataServiceServer};
 use simpledb_proto::replication_service_server::{ReplicationService, ReplicationServiceServer};
 use simpledb_proto::tso_service_server::{TsoService, TsoServiceServer};
-use simpledb_proto::{DistRpcFrame, LoadChunkFrame, LoadSummary, MAX_GRPC_MSG_BYTES, ReplSubscribeReq, RowChunkFrame, ScanStreamReq, TsoBatchReq, TsoBatchResp, WalPushFrame, extract_internal_token, tso_batch_req};
+use simpledb_proto::{DistRpcFrame, LoadChunkFrame, LoadSummary, MAX_GRPC_MSG_BYTES, ReplSubscribeReq, RowChunkFrame, ScanStreamReq, TsoBatchReq, TsoBatchResp, WIRE_PROTOCOL_VERSION, WalPushFrame, extract_internal_token, extract_wire_version, tso_batch_req};
 use simpledb_sql::dist_cell::join::JoinScan;
 use simpledb_storage::StorageEngine;
 use simpledb_tso::TsoServer;
@@ -32,22 +32,41 @@ fn bincode_encode<T: serde::Serialize>(v: &T) -> Result<Bytes, Status> {
 }
 
 fn db_err_to_status(e: DbError) -> Status {
-    match e {
-        DbError::Unauthorized(m) => Status::unauthenticated(m), DbError::Forbidden(m) => Status::permission_denied(m),
-        DbError::SemanticError(m) | DbError::SyntaxError(m) => Status::invalid_argument(m),
-        DbError::ServerBusy(m) | DbError::TsoUnavailable(m) => Status::unavailable(m), other => Status::internal(other.to_string()),
-    }
+    let details = bincode_encode(&e).unwrap_or_default();
+    let msg = e.to_string();
+    let code = match &e {
+        DbError::Unauthorized(_) => tonic::Code::Unauthenticated,
+        DbError::Forbidden(_) => tonic::Code::PermissionDenied,
+        DbError::SemanticError(_) | DbError::SyntaxError(_) => tonic::Code::InvalidArgument,
+        DbError::DuplicateKey(_) | DbError::TableExists(_) | DbError::IndexExists(_) => tonic::Code::AlreadyExists,
+        DbError::WriteConflict(_) | DbError::TransactionAborted(_) | DbError::StalePartitionEpoch { .. } | DbError::KeyLocked { .. } => tonic::Code::Aborted,
+        DbError::QueryLimitExceeded(_) | DbError::StorageQuotaExceeded(_) => tonic::Code::ResourceExhausted,
+        DbError::TableNotFound(_) | DbError::TenantNotFound(_) | DbError::TransactionNotFound(_) => tonic::Code::NotFound,
+        DbError::ServerBusy(_) | DbError::TsoUnavailable(_) | DbError::ReplicaStale { .. } => tonic::Code::Unavailable,
+        _ => tonic::Code::Internal,
+    };
+    Status::with_details(code, msg, details)
 }
 #[allow(clippy::too_many_arguments)]
 fn wal_frame(wal_seq: u64, commit_lsn: u64, manifest_id: u64, writer_epoch: u64, wal_bytes: Bytes, chunk_index: u32, total_chunks: u32, lagged: bool, (primary_safe_ts, safe_ts_req_lsn, gc_safepoint): (u64, u64, u64)) -> WalPushFrame {
     WalPushFrame { wal_seq, commit_lsn, manifest_id, writer_epoch, wal_bytes, chunk_index, total_chunks, lagged, primary_safe_ts, safe_ts_req_lsn, gc_safepoint }
 }
+fn verify_wire_version(md: &tonic::metadata::MetadataMap) -> Result<(), Status> {
+    if let Some(ver) = extract_wire_version(md) && ver != WIRE_PROTOCOL_VERSION {
+        return Err(Status::failed_precondition(format!(
+            "internal wire protocol mismatch: peer sent v{ver}, node expects v{WIRE_PROTOCOL_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct DistDataSvc { state: Arc<AppState> }
 #[tonic::async_trait]
 impl DistDataService for DistDataSvc {
     type ScanStreamStream = BoxStream<RowChunkFrame>;
     async fn unary(&self, request: Request<DistRpcFrame>) -> Result<Response<DistRpcFrame>, Status> {
+        verify_wire_version(request.metadata())?;
         let tok = extract_internal_token(request.metadata()); let res: DbResult<DistRpcResp> = match verify_internal_token(&self.state, tok) {
             Err(e) => Err(e), Ok(()) => match bincode_decode_rpc::<DistRpcReq>(&request.into_inner().payload) {
                 Ok(req) => execute_dist_rpc(self.state.clone(), req).await, Err(e) => Err(e),
@@ -55,6 +74,7 @@ impl DistDataService for DistDataSvc {
         }; Ok(Response::new(DistRpcFrame { payload: bincode_encode(&res)? }))
     }
     async fn scan_stream(&self, request: Request<ScanStreamReq>) -> Result<Response<Self::ScanStreamStream>, Status> {
+        verify_wire_version(request.metadata())?;
         verify_internal_token(&self.state, extract_internal_token(request.metadata())).map_err(db_err_to_status)?; let req = request.into_inner();
         let target: TableTarget = bincode_decode_rpc(&req.target_bincode).map_err(db_err_to_status)?;
         let join_scan: Option<JoinScan> = (!req.join_scan_bincode.is_empty()).then(|| bincode_decode_rpc(&req.join_scan_bincode).map_err(db_err_to_status)).transpose()?;
@@ -101,25 +121,38 @@ impl DistDataService for DistDataSvc {
         }); Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
     async fn load_stream(&self, request: Request<Streaming<LoadChunkFrame>>) -> Result<Response<LoadSummary>, Status> {
+        verify_wire_version(request.metadata())?;
         verify_internal_token(&self.state, extract_internal_token(request.metadata())).map_err(db_err_to_status)?;
         let rt = self.state.current_runtime();
         if rt.role != NodeRole::Primary { return Err(Status::failed_precondition("LoadStream requires Primary node")); }
         if self.state.is_primary_fenced(&rt) { return Err(Status::unavailable("primary fenced — retry")); }
         if let Some(p) = &rt.primary_storage { p.wait_for_wal_progress().await; }
-        let (mut stream, mut cached_schema, mut rows_loaded, mut sealed) = (request.into_inner(), None::<TableSchema>, 0u64, false);
+        let (mut stream, mut cached_schema, mut rows_loaded, mut high_ts, mut sealed) = (request.into_inner(), None::<TableSchema>, 0u64, 0u64, false);
         let (_snap_pin, _sr) = (rt.sql.txn_manager().pin_read_snapshot(), rt.control.schema_gate.read().await);
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?; if !sealed && chunk.ddl_job_id > 0 {
-                crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), chunk.ddl_job_id, true).await.map_err(db_err_to_status)?; sealed = true;
+            let chunk = chunk?;
+            if !sealed && chunk.ddl_job_id > 0 {
+                crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), chunk.ddl_job_id, true).await.map_err(db_err_to_status)?;
+                sealed = true;
             }
-            if !chunk.schema_bincode.is_empty() { cached_schema = Some(bincode_decode_rpc(&chunk.schema_bincode).map_err(db_err_to_status)?); }
-            let Some(ref schema) = cached_schema else { return Err(Status::invalid_argument("first LoadChunkFrame must include TableSchema")); };
-            let rows: Vec<Row> = bincode_decode_rpc(&chunk.rows_bincode).map_err(db_err_to_status)?; if rows.is_empty() { continue; }
+            if !chunk.schema_bincode.is_empty() {
+                cached_schema = Some(bincode_decode_rpc(&chunk.schema_bincode).map_err(db_err_to_status)?);
+            }
+            let Some(ref schema) = cached_schema else {
+                return Err(Status::invalid_argument("first LoadChunkFrame must include TableSchema"));
+            };
+            let rows: Vec<Row> = bincode_decode_rpc(&chunk.rows_bincode).map_err(db_err_to_status)?;
+            if rows.is_empty() { continue; }
             let ten = resolve_tenant(&rt, &chunk.tenant_slug).await.map_err(db_err_to_status)?;
-            let (_, n, _) = load_generation_rows(&rt, &ten, schema.clone(), &self.state.cell_id, chunk.start_ts, rows, false).await.map_err(db_err_to_status)?;
+            let target_cell = if chunk.cell_id.is_empty() { self.state.cell_id.as_str() } else { chunk.cell_id.as_str() };
+            let eff_start = chunk.start_ts.max(high_ts);
+            let (cts, n, _) = load_generation_rows(&rt, &ten, schema.clone(), target_cell, eff_start, rows, false)
+                .await
+                .map_err(db_err_to_status)?;
+            high_ts = high_ts.max(cts);
             rows_loaded = rows_loaded.saturating_add(n);
         }
-        Ok(Response::new(LoadSummary { rows_loaded, visible_lsn: rt.sql.storage().visible_lsn() }))
+        Ok(Response::new(LoadSummary { rows_loaded, visible_lsn: rt.sql.storage().visible_lsn(), high_commit_ts: high_ts }))
     }
 }
 #[derive(Clone)]

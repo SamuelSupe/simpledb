@@ -38,7 +38,10 @@ impl CellBudget {
     pub fn new() -> Self { Self { qos: None, mem: 0, max_mem: MAX_DIST_CELL_MEM, rows: 0, deadline: Instant::now() + DIST_CELL_TIMEOUT } }
     /// Phase 2.6: Tenant-aware budget backed by `TenantMemRegistry` (`QueryQos`) & `TenantQuota`.
     pub fn for_tenant(tenant: &TenantContext, tmem: Arc<AtomicU64>) -> Self {
-        let timeout = Duration::from_millis(tenant.quota.max_query_timeout_ms.max(1_000)); let qos = QueryQos::new(tenant, timeout, tmem);
+        Self::for_tenant_with_global(tenant, tmem, None)
+    }
+    pub fn for_tenant_with_global(tenant: &TenantContext, tmem: Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>) -> Self {
+        let timeout = Duration::from_millis(tenant.quota.max_query_timeout_ms.max(1_000)); let qos = QueryQos::new_with_global(tenant, timeout, tmem, global);
         let deadline = qos.deadline; let max_mem = tenant.quota.max_query_memory_bytes.max(64 << 10);
         Self { qos: Some(qos), mem: 0, max_mem, rows: 0, deadline }
     }

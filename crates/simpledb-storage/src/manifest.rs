@@ -154,6 +154,36 @@ def_fns! {
         }; for frame in frames.iter().rev() { base.apply_delta(frame)?; }
         Ok(base)
     }
+    /// Decode an ordered sequence of manifest `(id, path)` entries supporting both full frames
+    /// (`SMDBMNF1/2/3`) and incremental delta frames (`SMDBMNF4`), reusing already-decoded parents
+    /// in memory before falling back to `decode_manifest_with_store` for cross-window ancestors.
+    pub async fn load_manifest_history_from_store(store: &Osc, entries: &[(u64, String)]) -> R<Vec<(u64, String, Manifest)>> {
+        let mut sorted: Vec<(u64, String)> = entries.to_vec();
+        sorted.sort_by_key(|(id, _)| *id);
+        let raw_list = crate::load_parallel(sorted, 32, |(id, p)| {
+            let s = store.clone();
+            async move { Ok::<_, E>(s.get(&p).await?.map(|r| (id, p, r))) }
+        }).await?;
+        let mut out: Vec<(u64, String, Manifest)> = Vec::with_capacity(raw_list.len());
+        let mut by_path: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(raw_list.len());
+        for (id, path, raw) in raw_list {
+            let m = if raw.starts_with(MNF4) {
+                let frame = ManifestDeltaFrame::decode(&raw)?;
+                if let Some(&prev_idx) = by_path.get(&frame.prev_manifest_path) {
+                    let mut next = out[prev_idx].2.clone();
+                    next.apply_delta(&frame)?;
+                    next
+                } else {
+                    decode_manifest_with_store(store, &raw).await?
+                }
+            } else {
+                Manifest::decode(&raw)?
+            };
+            by_path.insert(path.clone(), out.len());
+            out.push((id, path, m));
+        }
+        Ok(out)
+    }
 }
 def_struct! {
     #[derive(Deserialize)]

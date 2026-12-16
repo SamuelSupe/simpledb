@@ -141,18 +141,23 @@ pub struct SqlEngine {
 impl SqlEngine {
     m_fns! { self; @a pub fn new(
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64
+    ) -> Arc<Self> => Self::new_with_global_budget(eng, txn, cat, ten, blob_inline, lsn_wait_ms, None);
+    @a pub fn new_with_global_budget(
+        eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
+        global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>
     ) -> Arc<Self> => {
         let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = moka::sync::Cache::builder().weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
             .max_capacity(64 << 20).build();
-        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new(), Arc::default());
+        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new_with_global_budget(global_budget), Arc::default());
         Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
     }; @s pub fn storage() -> &Arc<dyn StorageEngine> => &self.eng;
     @s pub fn txn_manager() -> &Arc<TxnManager> => &self.txn; @s pub fn catalog() -> &Arc<CatalogManager> => &self.cat;
     @s pub fn tenants() -> &Arc<TenantRegistry> => &self.ten; @s pub fn auto_analyze() -> &Arc<AutoAnalyzeTracker> => &self.auto;
     @s pub fn tenant_memory_in_use(tid: TenantId) -> u64 => self.tmem.in_use_bytes(tid);
     @s pub fn tenant_mem_counter(tid: TenantId) -> Arc<AtomicU64> => self.tmem.counter_for(tid);
+    @s pub fn global_mem_budget() -> Option<Arc<simpledb_common::GlobalMemoryBudget>> => self.tmem.global_budget();
     @s pub fn cancel_tenant_index_jobs(tid: TenantId) => for e in self.jobs.iter() {
         if e.tenant_id == tid { e.cancel.store(true, std::sync::atomic::Ordering::Release); }
     }; @s pub fn remove_tenant_sessions(tid: TenantId) => { self.prep.retain(|(t, _, _), _| *t != tid); self.sessions.remove_tenant(tid); };
@@ -308,7 +313,7 @@ impl SqlEngine {
         t: &TenantContext, db: &str, mode: (Lsn, bool, Duration), tx: Option<&mut Transaction>, plan: &CachedPlan, p: &[Datum]
     ) -> DbResult<ExecutionOutput> => {
         let (lsn, as_of, to) = mode; let scoped = self.txn.scoped_storage(t.tenant_id);
-        let qos = QueryQos::new(t, to, self.tmem.counter_for(t.tenant_id)); let ctx = ExecCtx {
+        let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget()); let ctx = ExecCtx {
             engine: &self.eng, scoped: &scoped, lock_mgr: self.txn.lock_manager(),
             catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: lsn, is_as_of: as_of, blob_inline_threshold: self.cfg.1,
             inverted_index_hint: plan.0.inverted_index_hint, view_depth: 0, trigger_depth: 0,
@@ -439,7 +444,7 @@ impl SqlEngine {
         self.with_session_to(t, sid, clamp_to(t, to, None), self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, to, idem)).await;
     #[allow(clippy::too_many_arguments)]
     execute_batch_tx_with_idem_timeout(to_ms: Option<u64>, idem: BatchIdem) => {
-        self.check_writable(t)?; let qos = QueryQos::new(t, clamp_to(t, to_ms, None), self.tmem.counter_for(t.tenant_id));
+        self.check_writable(t)?; let qos = QueryQos::new_with_global(t, clamp_to(t, to_ms, None), self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
         let mut tx = self.begin_eph(t, iso)?; let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
         let mut res = Vec::with_capacity(stmts.len()); let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
         for (sql, mut p) in stmts {

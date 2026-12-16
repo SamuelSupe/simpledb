@@ -367,6 +367,10 @@ impl DistributedRuntime {
         }
         async fn exec_autocommit_dml(self: &Arc<Self>, slug: &str, db: &str, plan: DistributedPlan, key: Option<&crate::replay::ReplayKey>) -> DbResult<ExecutionOutput> {
             if key.is_none() && let DistributedPlan::DistributedDml { meta, targets, pk_logical_key: Some(lk), sql, params, .. } = &plan && targets.len() == 1 && !meta.schema.indexes.iter().any(|i| i.is_global) {
+                // Phase A5: Serialize hot single-row autocommit writes per (tenant, table, pk)
+                // on the same Router BEFORE TSO timestamp allocation, eliminating intra-Router
+                // Percolator lock storms while retaining full cross-Router MVCC checks.
+                let _turn = self.acquire_hot_key_turn(meta.tenant_id, meta.schema.table_id, lk.clone()).await;
                 let (op, pl) = (DistWriteOp::SqlStatements(vec![(sql.clone(), params.clone())]), &targets[0]);
                 let (aff, cts) = self.run_1pc_with_retry(meta, &pl.cell_id, None, lk.clone(), pl.partition_id, meta.partition_epoch, op).await?;
                 return Ok(ExecutionOutput::affected(aff.into_iter().sum(), None, cts));
@@ -417,12 +421,82 @@ impl DistributedRuntime {
                 }
             }
         }
-        async fn draft_table(&self, (slug, db, tbl): (&str, &str, &str), base_sql: &str, part: ParsedPartitionClause) -> DbResult<GlobalTableMeta> {
-            let (cells, gid) = (self.cell_ids(), self.catalog.store().alloc_global_table_id().await?);
-            bail_if!(cells.is_empty(), sto_err("no cells registered"));
-            let req = DistRpcReq::DraftTable(TableTarget::new(slug, db, tbl), base_sql.into(), gid, build_part_spec(part.kind, &cells)?, part.partition_group);
+        async fn draft_table(&self, key: (&str, &str, &str), base_sql: &str, part: ParsedPartitionClause) -> DbResult<GlobalTableMeta> {
+            let cells = self.cell_ids();
+            self.draft_table_on_cells(key, base_sql, part, &cells).await
+        }
+        async fn draft_table_on_cells(&self, (slug, db, tbl): (&str, &str, &str), base_sql: &str, part: ParsedPartitionClause, cells: &[String]) -> DbResult<GlobalTableMeta> {
+            bail_if!(cells.is_empty(), sto_err("no healthy cells registered"));
+            let gid = self.catalog.store().alloc_global_table_id().await?;
+            let req = DistRpcReq::DraftTable(TableTarget::new(slug, db, tbl), base_sql.into(), gid, build_part_spec(part.kind, cells)?, part.partition_group);
             let DistRpcResp::Created(tid, db_id, schema) = self.rpc_cell(&cells[0], &req).await? else { return Err(int_err("expected Created")); };
             Ok(mk_global_meta(slug, db, tid, db_id, schema))
+        }
+        /// Phase C2: Try executing single-table `CREATE TABLE ... PARTITION BY` or single-table
+        /// `DROP TABLE` (without global indexes) through the Google F1 table-level DDL path when
+        /// etcd is configured, avoiding cluster-wide `access/request/w/` pauses.
+        /// Returns `Ok(None)` when the statement is not eligible or blocked by a legacy cluster DDL
+        /// so the caller seamlessly falls back to the exclusive legacy DDL path.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn try_execute_f1_table_ddl(
+            self: &Arc<Self>,
+            slug: &str,
+            db: &str,
+            sql: &str,
+            params: &[Datum],
+            auth_ctx: Option<&TenantContext>,
+            key: Option<&crate::replay::ReplayKey>,
+        ) -> DbResult<Option<ExecutionOutput>> {
+            let Some(etcd) = self.tso.bootstrap.etcd.clone() else { return Ok(None); };
+            if self.schema_lease.is_legacy_ddl_active() || self.schema_lease.is_exclusive_active() {
+                return Ok(None);
+            }
+            let _ = self.catalog.refresh().await?;
+            let Some(plan) = plan_distributed_sql(slug, db, sql, params, &self.catalog)? else { return Ok(None); };
+            let eligible = match &plan {
+                DistributedPlan::CreatePartitionedTable { .. } => true,
+                DistributedPlan::DropPartitionedTable { meta, .. } => self.global_indexes(meta)?.is_empty(),
+                _ => false,
+            };
+            if !eligible { return Ok(None); }
+            if let Some(ctx) = auth_ctx { check_plan_rbac(ctx, &plan)?; }
+            if let Some(k) = key {
+                let ts = self.alloc_u64().await?;
+                if let Some((_, aff)) = k.lookup(self, slug, ts, None).await? {
+                    return Ok(Some(ddl_ok(aff.first().copied().unwrap_or(0))));
+                }
+            }
+            let f1_res = match plan {
+                DistributedPlan::CreatePartitionedTable { db: edb, table_name, base_create_sql, parsed_partition, if_not_exists } => {
+                    if let Some(ex) = self.catalog.get_cached(slug, &edb, &table_name) {
+                        ret_if!(if_not_exists, Ok(Some(ddl_ok(ex.schema_version))));
+                        return Err(DbError::TableExists(table_name));
+                    }
+                    let healthy: Vec<String> = self.cell_ids().into_iter().filter(|c| self.is_cell_healthy(c)).collect();
+                    let cells = if healthy.is_empty() { self.cell_ids() } else { healthy };
+                    let meta = Box::pin(self.draft_table_on_cells((slug, &edb, &table_name), &base_create_sql, parsed_partition, &cells)).await?;
+                    match self.exec_f1_create_table(&etcd, meta).await {
+                        Ok(v) => Ok(Some(ddl_ok(v))),
+                        Err(DbError::WriteConflict(ref m)) if m.contains("blocked by exclusive DDL") => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                DistributedPlan::DropPartitionedTable { meta, .. } => {
+                    match self.exec_f1_drop_table(&etcd, (*meta).clone()).await {
+                        Ok(v) => Ok(Some(ddl_ok(v))),
+                        Err(DbError::WriteConflict(ref m)) if m.contains("blocked by exclusive DDL") => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => unreachable!(),
+            }?;
+            if let Some(k) = key && let Some(ref o) = f1_res {
+                let mut st = StagedMap::new();
+                if k.stage(&mut st, &[o.lsn]).is_ok() && let Ok(sts) = self.alloc_u64().await {
+                    let _ = Box::pin(self.commit_staged_mutations(slug, sts, st)).await;
+                }
+            }
+            Ok(f1_res)
         }
         async fn exec_generation_split(&self, guard: &crate::control::Access, meta: &GlobalTableMeta, (target_part, left, right, target_cell): (&str, String, String, Option<String>), split_at: Datum) -> DbResult<ExecutionOutput> {
             let mut upd = meta.schema.clone(); upd.schema_version += 1; let spec = upd.partition.as_mut().ok_or_else(|| sem_err("not partitioned"))?;

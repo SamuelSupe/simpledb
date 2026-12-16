@@ -51,3 +51,50 @@ async fn test_live_minio_s3_primary_replica_compaction_and_recovery() {
     .unwrap(); let (st, rec_res) = sql_exec(&cli, &recovered.url(), "SELECT COUNT(*), SUM(qty) FROM s3_items")
     .await; assert_eq!(st, 200, "recovered query failed: {rec_res}"); assert_eq!(rec_res["rows"], json!([[40, "8200"]])); recovered.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires live MinIO / S3 server (set SIMPLEDB_TEST_S3_ENDPOINT & SIMPLEDB_TEST_S3_BUCKET)"]
+async fn test_live_minio_multi_ls_prefix_isolation_and_durable_sst_pins() {
+    use simpledb_common::NodeRole;
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    use simpledb_storage::{ObjectStoreClient, ObjectStoreSstRefTracker, SstRefTracker};
+    let cli = reqwest::Client::new();
+    let base_prefix = format!("ci-s3-mls-{}", Uuid::new_v4().simple());
+    let base_obj = build_minio_s3_config(&base_prefix);
+    let mk_ls = |ls_id: &str| LsMountConfig {
+        ls_id: ls_id.into(),
+        role: NodeRole::Primary,
+        storage: StorageConfig {
+            object_store: base_obj.with_sub_prefix(ls_id),
+            group_commit_interval_ms: 5,
+            gc_grace_period_secs: 0,
+            ..StorageConfig::default()
+        },
+        txn: TxnConfig::default(),
+        primary_url: None,
+        opts: ServerOptions::default(),
+    };
+    let dn = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![mk_ls("ls-0"), mk_ls("ls-1")],
+        DataNodeOptions { node_id: "dn-s3-ci".into(), ..DataNodeOptions::default() },
+    )
+    .await
+    .unwrap();
+    // Both LSs write independently to their isolated S3 prefixes without fencing each other.
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-0"), "CREATE TABLE t0 (id BIGINT PRIMARY KEY, v VARCHAR(32))").await.0, 200);
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-0"), "INSERT INTO t0 VALUES (1, 's3-ls-0')").await.0, 200);
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-1"), "CREATE TABLE t1 (id BIGINT PRIMARY KEY, v VARCHAR(32))").await.0, 200);
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-1"), "INSERT INTO t1 VALUES (9, 's3-ls-1')").await.0, 200);
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-0"), "SELECT v FROM t0 WHERE id = 1").await.1["rows"], json!([["s3-ls-0"]]));
+    assert_eq!(sql_exec(&cli, &dn.ls_url("ls-1"), "SELECT v FROM t1 WHERE id = 9").await.1["rows"], json!([["s3-ls-1"]]));
+    // Verify durable ObjectStoreSstRefTracker .pin lifecycle directly on live MinIO S3.
+    let osc = ObjectStoreClient::new(&base_obj.with_sub_prefix("refs-test")).unwrap();
+    let tracker_a = ObjectStoreSstRefTracker::new(osc.clone());
+    let tracker_b = ObjectStoreSstRefTracker::new(osc);
+    tracker_a.add_ref("sst/shared_001.sst", "ls-0").await.unwrap();
+    assert!(tracker_b.has_active_ref("sst/shared_001.sst").await.unwrap());
+    tracker_b.remove_ref("sst/shared_001.sst", "ls-0").await.unwrap();
+    assert!(!tracker_a.has_active_ref("sst/shared_001.sst").await.unwrap());
+    dn.shutdown().await;
+}

@@ -50,6 +50,12 @@ type CommitReq = (CommitHdr, Vec<WriteOp>, usize);
 type LsnWaiter = (oneshot::Sender<R<Lsn>>, Lsn);
 type PendingWal = (Wref, Option<Box<WalSegment>>, Option<B>, u64, Vec<LsnWaiter>, Option<oneshot::Sender<Result<(), Cpe>>>, Vec<CommitPermit>);
 type ReplayOut = (u64, Lsn, u64, u64, bool, Vec<(Tid, Lsn)>);
+#[derive(Clone, Default)]
+pub struct StorageRuntimeHooks {
+    pub shared_cache: Option<Tc>,
+    pub mem_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
+    pub bg_runtime: Option<tokio::runtime::Handle>,
+}
 def_struct! {
     #[derive(Debug, Clone, Default)]
     pub struct ScanPage { pub entries: Vec<(B, B)>, pub has_more: bool }
@@ -75,6 +81,9 @@ def_struct! {
         repl_tx: broadcast::Sender<ReplicationEvent>, safe_ts_hint_tx: watch::Sender<(u64, Lsn, u64)>, shutdown: AtomicBool,
         watermark_fn: RwLock<Option<WatermarkFn>>, io_limiter: CompactionIoLimiter,
         sst_refs: RwLock<Option<(String, Arc<dyn crate::split::SstRefTracker>)>>,
+        mem_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
+        tracked_mem_bytes: AtomicU64,
+        bg_runtime: Option<tokio::runtime::Handle>,
     }
     pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
     pub struct ReplicaStorage {
@@ -747,9 +756,38 @@ impl PrimaryInner {
         async fn wait_wal_timeout(&self, seq: u64, dur: Duration) -> bool {
             tokio::time::timeout(dur, self.wait_atomic_ge(P_DUR_WAL, seq, false)).await.is_ok_and(|r| r.is_ok())
         }
+        fn track_mem_delta(&self, delta: u64) {
+            if delta == 0 { return; }
+            if let Some(ref b) = self.mem_budget {
+                self.tracked_mem_bytes.fetch_add(delta, AR);
+                b.add_memtable_bytes(delta);
+            }
+        }
+        fn release_tracked_mem(&self, bytes: u64) {
+            if bytes == 0 { return; }
+            if let Some(ref b) = self.mem_budget {
+                let mut rel = 0u64;
+                let _ = self.tracked_mem_bytes.try_update(AR, RLX, |cur| {
+                    rel = cur.min(bytes);
+                    Some(cur - rel)
+                });
+                if rel > 0 { b.release_memtable(rel); }
+            }
+        }
         async fn admit_write(&self, tid: Tid, approx: usize) -> R<CommitPermit> {
             self.check_writable()?; let (l0, imm) = { let g = self.core.state.read(); (g.2.l0_ssts.len(), g.1.len()) };
             bail_if!(l0 >= self.core.cfg.l0_stop_trigger || imm >= self.core.cfg.max_imm_memtables * 2, E::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})")));
+            if let Some(ref b) = self.mem_budget && b.memtable_over_budget() {
+                self.flush_notify.notify_one();
+                for _ in 0..20 {
+                    tokio::time::sleep(ms(10)).await;
+                    if !b.memtable_over_budget() { break; }
+                }
+                bail_if!(b.memtable_over_budget(), E::ServerBusy(format!(
+                    "DataNode global MemTable memory budget exceeded ({} >= {} bytes)",
+                    b.memtable_in_use_bytes(), b.memtable_budget_bytes()
+                )));
+            }
             when!(l0 >= self.core.cfg.l0_slowdown_trigger => tokio::time::sleep(ms(5)).await); self.commit_queue.admit(tid, approx)
         }
         async fn run_compaction(&self, hint: Lsn, lvl: Option<(usize, u64)>, force: bool) -> R<bool> {
@@ -777,7 +815,9 @@ impl PrimaryInner {
                             let r = (Some(nm.manifest_id), lock_l0 >= 2 || data_l0 >= self.core.cfg.l0_compaction_trigger);
                             install_manifest_locked(&mut g, nm); r
                         })
-                    }; when!(let Some(id) = mid => self.emit_manifest_event(id); need_c |= trigger && need_now); drop_large_mem(imm).await?;
+                    };
+                    let imm_bytes = imm.approx_size() as u64;
+                    when!(let Some(id) = mid => self.emit_manifest_event(id); need_c |= trigger && need_now); self.release_tracked_mem(imm_bytes); drop_large_mem(imm).await?;
                 }
             }
             need_c |= trigger && {
@@ -789,7 +829,13 @@ impl PrimaryInner {
     }
 }
 impl Drop for PrimaryStorage {
-    def_fns! { fn drop(&mut self) { self.inner.shutdown.store(true, REL); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one(); self.inner.durable_notify.notify_waiters(); } }
+    def_fns! {
+        fn drop(&mut self) {
+            self.inner.shutdown.store(true, REL); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one(); self.inner.durable_notify.notify_waiters();
+            let rem = self.inner.tracked_mem_bytes.swap(0, AR);
+            if rem > 0 && let Some(ref b) = self.inner.mem_budget { b.release_memtable(rem); }
+        }
+    }
 }
 impl PrimaryStorage {
     def_fns! {
@@ -804,6 +850,7 @@ impl PrimaryStorage {
         }
         pub fn get_wal_from_ring(&self, seq: u64) -> Option<B> { self.inner.wal_ring.get(seq) }
         pub(crate) fn object_store(&self) -> &Osc { &self.inner.core.store }
+        pub fn object_store_client(&self) -> Osc { self.inner.core.store.clone() }
         pub(crate) fn object_store_config(&self) -> &simpledb_common::config::ObjectStoreConfig { &self.inner.core.cfg.object_store }
         /// Attach a shared-SST reference-count tracker (Phase 2.5) for safe Zero-Copy Split S3 GC.
         pub fn set_sst_ref_tracker(&self, holder_id: impl Into<String>, tracker: Arc<dyn crate::split::SstRefTracker>) {
@@ -856,22 +903,28 @@ impl PrimaryStorage {
             Self::open_with_shared_cache(cfg, term, lid, None).await
         }
         pub async fn open_with_shared_cache(cfg: StorageConfig, term: u64, lid: Option<i64>, shared_cache: Option<Tc>) -> R<Arc<Self>> {
+            Self::open_with_hooks(cfg, term, lid, StorageRuntimeHooks { shared_cache, ..Default::default() }).await
+        }
+        pub async fn open_with_hooks(cfg: StorageConfig, term: u64, lid: Option<i64>, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
             let obj = matches!(cfg.coordinator, simpledb_common::config::CoordinatorConfig::ObjectStore);
             bail_if!(cfg.local_append_wal && (term != 0 || lid.is_some() || !obj), sto("local append WAL requires a private primary without HA or etcd"));
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            Self::open_with_backends_and_cache(cfg, store, meta, term, lid, shared_cache, None).await
+            Self::open_with_backends_and_hooks(cfg, store, meta, term, lid, hooks, None).await
         }
         /// Expose the underlying `TieredCache` so sibling shards or warm demotion can share L1/L2 cache.
         pub fn tiered_cache(&self) -> Tc { self.inner.core.cache.clone() }
         /// Gracefully fence this Primary and demote in-place to a live warm `ReplicaStorage`
         /// preserving 100% of the warm L1/NVMe-Slab L2 `TieredCache` (no zombie 503 Primary).
         pub async fn demote_to_replica(&self) -> R<Arc<ReplicaStorage>> {
+            self.demote_to_replica_with_hooks(StorageRuntimeHooks { shared_cache: Some(self.inner.core.cache.clone()), mem_budget: self.inner.mem_budget.clone(), bg_runtime: self.inner.bg_runtime.clone() }).await
+        }
+        pub async fn demote_to_replica_with_hooks(&self, hooks: StorageRuntimeHooks) -> R<Arc<ReplicaStorage>> {
             self.mark_fenced(); self.inner.shutdown.store(true, REL);
             self.inner.durable_notify.notify_waiters(); self.inner.flush_notify.notify_one();
             self.inner.compact_notify.notify_one(); let _ = tokio::time::timeout(Duration::from_secs(2), self.drain_commit_queue()).await;
-            let mut cfg = self.inner.core.cfg.clone(); cfg.local_append_wal = false; let cache = self.inner.core.cache.clone();
-            ReplicaStorage::open_with_backends_and_cache(cfg, self.inner.core.store.clone(), self.inner.meta_backend.clone(), Some(cache)).await
+            let mut cfg = self.inner.core.cfg.clone(); cfg.local_append_wal = false;
+            ReplicaStorage::open_with_backends_and_hooks(cfg, self.inner.core.store.clone(), self.inner.meta_backend.clone(), hooks).await
         }
     }
     async fn send_commit<T>(&self, mk: impl FnOnce(oneshot::Sender<R<T>>) -> CommitItem) -> R<T> {
@@ -880,15 +933,14 @@ impl PrimaryStorage {
     }
     def_fns! {
         pub async fn open_with_backends(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64, lid: Option<i64>) -> R<Arc<Self>> {
-            Self::open_with_backends_and_cache(cfg, store, meta, term, lid, None, None).await
+            Self::open_with_backends_and_hooks(cfg, store, meta, term, lid, StorageRuntimeHooks::default(), None).await
         }
-        /// Opens a `PrimaryStorage` optionally reusing a shared `TieredCache` and/or a Warm Standby's
-        /// live `(active_memtable, synced_wal_seq, synced_flushed_wal_seq, synced_max_ts)` so failover
-        /// skips full WAL replay and retains 100% warm L1/L2 cache (<500ms RTO).
+        /// Opens a `PrimaryStorage` optionally reusing a shared `TieredCache`, `GlobalMemoryBudget`,
+        /// dedicated background runtime, and/or Warm Standby MemTable (<500ms RTO).
         #[allow(clippy::type_complexity)]
-        pub(crate) async fn open_with_backends_and_cache(
+        pub(crate) async fn open_with_backends_and_hooks(
             cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64,
-            lid: Option<i64>, shared_cache: Option<Tc>, warm_standby: Option<(Arc<MemTable>, u64, u64, Lsn, Vec<(Tid, Lsn)>)>,
+            lid: Option<i64>, hooks: StorageRuntimeHooks, warm_standby: Option<(Arc<MemTable>, u64, u64, Lsn, Vec<(Tid, Lsn)>)>,
         ) -> R<Arc<Self>> {
             if let Some(voters) = &cfg.wal_voters {
                 bail_if!(lid.is_none() || cfg.local_append_wal || cfg.wal_upload_concurrency != 1, sto("dedicated WAL voters require HA lease, ordered WAL and etcd full"));
@@ -940,25 +992,28 @@ impl PrimaryStorage {
                 mf = mc.update(|m| { m.merge_drops(drops.iter().copied()); when!(let Some(bs) = backfilled, need_bf => m.record_epoch_wal_range(ep, bs, bs)); }).await?;
             }
             let ((commit_tx, commit_rx), (repl_tx, _), cq, fnf, cnf) = (mpsc::unbounded_channel(), broadcast::channel(1024), CommitQueue::new(&cfg), Arc::new(Notify::new()), Arc::new(Notify::new()));
-            let (ring_b, io_bps, core) = (
-                cfg.wal_ring_buffer_bytes, cfg.compaction_io_limit_bytes_per_sec,
-                LsmCore::open_with_cache(cfg, store, active, mf, max_ts, shared_cache).await?,
-            ); let inner = Arc::new(PrimaryInner {
+            let (ring_b, io_bps, init_mem_bytes, core) = (
+                cfg.wal_ring_buffer_bytes, cfg.compaction_io_limit_bytes_per_sec, active.approx_size() as u64,
+                LsmCore::open_with_cache(cfg, store, active, mf, max_ts, hooks.shared_cache).await?,
+            );
+            let bg_rt = hooks.bg_runtime.clone().unwrap_or_else(tokio::runtime::Handle::current);
+            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_memtable_bytes(init_mem_bytes); }
+            let inner = Arc::new(PrimaryInner {
                 lease_fence: std::sync::OnceLock::new(), core, manifest_coord: mc, meta_backend: meta, writer_epoch: ep, fenced,
                 apply_lock: SyncMutex::new(()), locks: [(); 3].map(|_| AsyncMutex::new(())), flush_notify: fnf.clone(), compact_notify: cnf.clone(), durable_notify: Notify::new(),
                 atoms: [mseq, max_ts, max_ms, max_ts, max_ts, 0, 0].map(AtomicU64::new), commit_queue: cq, wal_ring: WalRingBuffer::new(ring_b),
                 repl_tx, safe_ts_hint_tx: watch::channel((0, 0, 0)).0, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
-                sst_refs: RwLock::new(None),
+                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), bg_runtime: hooks.bg_runtime,
             }); let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
             if let Some(w) = wal_worker {
                 w.send(Box::pin(commits)).map_err(|_| int_err("WAL worker stopped during open"))?;
-                when!(inner.core.cfg.wal_voters.is_some() => _ = tokio::spawn(wal_persist::run_indexer(wk.clone())));
-                tokio::spawn(wal_persist::run_archiver(wk.clone()));
+                when!(inner.core.cfg.wal_voters.is_some() => _ = bg_rt.spawn(wal_persist::run_indexer(wk.clone())));
+                bg_rt.spawn(wal_persist::run_archiver(wk.clone()));
             } else { tokio::spawn(commits); }
-            // BUG-29a: Weak<PrimaryInner> + Arc<Notify> so Drop never leaks PrimaryInner or hangs.
-            // Phase 0.2: Decouple background MemTable flush from L0->Ln compaction so slow compaction never starves flushes.
-            tokio::spawn(run_background_gc(wk.clone())); tokio::spawn(run_background_flush(wk.clone(), fnf));
-            tokio::spawn(run_background_compaction(wk, cnf)); Ok(Arc::new(Self { inner, commit_tx }))
+            // BUG-29a + Phase B1: Spawn background GC, Flush, and Compaction on `bg_rt` so
+            // heavy LZ4/IO compaction never starves foreground OLTP workers.
+            bg_rt.spawn(run_background_gc(wk.clone())); bg_rt.spawn(run_background_flush(wk.clone(), fnf));
+            bg_rt.spawn(run_background_compaction(wk, cnf)); Ok(Arc::new(Self { inner, commit_tx }))
         }
     }
 }
@@ -966,8 +1021,15 @@ def_fns! {
     fn apply_memtable(inner: &PrimaryInner, seg: &WalSegment, ts: Lsn, sync: bool) -> (bool, u64) {
         let (freeze, mid, tc, tcat) = {
             let _al = inner.apply_lock.lock(); let (a, mid) = { let g = inner.core.state.read(); (g.0.clone(), g.2.manifest_id) };
-            let (tc, tcat) = apply_wal_ops(&a, seg); let lim = inner.core.cfg.memtable_size_bytes; let freeze = a.approx_size() >= lim && {
-                let mut g = inner.core.state.write(); let ok = Arc::ptr_eq(&g.0, &a) && g.0.approx_size() >= lim;
+            let before_sz = a.approx_size() as u64;
+            let (tc, tcat) = apply_wal_ops(&a, seg);
+            let after_sz = a.approx_size() as u64;
+            inner.track_mem_delta(after_sz.saturating_sub(before_sz));
+            let lim = inner.core.cfg.memtable_size_bytes;
+            let global_press = inner.mem_budget.as_ref().is_some_and(|b| b.memtable_pressure()) && after_sz >= (64 << 10);
+            let should_freeze = a.approx_size() >= lim || global_press;
+            let freeze = should_freeze && {
+                let mut g = inner.core.state.write(); let ok = Arc::ptr_eq(&g.0, &a) && (g.0.approx_size() >= lim || global_press);
                 when!(ok => g.freeze_active(&inner.core.cfg)); ok
             }; (freeze, mid, tc, tcat)
         };
@@ -1422,31 +1484,43 @@ impl ReplicaStorage {
     def_fns! {
         pub async fn open(cfg: StorageConfig) -> R<Arc<Self>> { Self::open_with_shared_cache(cfg, None).await }
         pub async fn open_with_shared_cache(cfg: StorageConfig, shared_cache: Option<Tc>) -> R<Arc<Self>> {
+            Self::open_with_hooks(cfg, StorageRuntimeHooks { shared_cache, ..Default::default() }).await
+        }
+        pub async fn open_with_hooks(cfg: StorageConfig, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
             bail_if!(cfg.local_append_wal, sto("local append WAL requires a private primary")); let store = Osc::new(&cfg.object_store)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            Self::open_with_backends_and_cache(cfg, store, meta, shared_cache).await
+            Self::open_with_backends_and_hooks(cfg, store, meta, hooks).await
         }
         pub fn tiered_cache(&self) -> Tc { self.core.cache.clone() }
         /// Phase 2.2 Warm Standby in-place promotion: pauses replica sync, reuses the hot
         /// MemTable and 100% of the warm L1/NVMe-Slab L2 `TieredCache`, replays only the
         /// incremental WAL tail, and returns an active `PrimaryStorage` (<500ms RTO).
         pub async fn promote_in_place(&self, cfg: StorageConfig, term: u64, lid: Option<i64>) -> R<Arc<PrimaryStorage>> {
+            self.promote_in_place_with_hooks(cfg, term, lid, StorageRuntimeHooks { shared_cache: Some(self.core.cache.clone()), ..Default::default() }).await
+        }
+        pub async fn promote_in_place_with_hooks(&self, cfg: StorageConfig, term: u64, lid: Option<i64>, hooks: StorageRuntimeHooks) -> R<Arc<PrimaryStorage>> {
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
-            self.promote_in_place_with_backends(cfg, store, meta, term, lid).await
+            self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, hooks).await
         }
         pub fn stop_background_sync(&self) { let _ = self.shutdown_tx.send(true); }
         pub async fn promote_in_place_with_backends(
             &self, cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64, lid: Option<i64>,
+        ) -> R<Arc<PrimaryStorage>> {
+            self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, StorageRuntimeHooks { shared_cache: Some(self.core.cache.clone()), ..Default::default() }).await
+        }
+        pub async fn promote_in_place_with_backends_and_hooks(
+            &self, cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, term: u64, lid: Option<i64>, mut hooks: StorageRuntimeHooks,
         ) -> R<Arc<PrimaryStorage>> {
             let _sync_guard = self.sync_lock.lock().await; let (warm_mem, warm_fl_seq, warm_drops) = {
                 let g = self.core.state.read(); let wdrops: Vec<(Tid, Lsn)> = g.2.dropped_tenants.iter().map(|(&t, &l)| (t, l)).collect();
                 // Clone MemTable snapshot instead of sharing the live Replica MemTable so a preempted
                 // promotion never mutates live Replica state, and keep Replica sync alive until swap.
                 (g.0.snapshot_clone(), g.2.last_flushed_wal_seq, wdrops)
-            }; let warm_seq = self.last_wal_seq.load(ACQ); let warm_ts = self.visible_lsn(); let shared_cache = self.core.cache.clone();
-            let primary = PrimaryStorage::open_with_backends_and_cache(
-                cfg, store, meta, term, lid, Some(shared_cache), Some((warm_mem, warm_seq, warm_fl_seq, warm_ts, warm_drops)),
+            }; let warm_seq = self.last_wal_seq.load(ACQ); let warm_ts = self.visible_lsn();
+            if hooks.shared_cache.is_none() { hooks.shared_cache = Some(self.core.cache.clone()); }
+            let primary = PrimaryStorage::open_with_backends_and_hooks(
+                cfg, store, meta, term, lid, hooks, Some((warm_mem, warm_seq, warm_fl_seq, warm_ts, warm_drops)),
             ).await?; Ok(primary)
         }
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
@@ -1483,9 +1557,9 @@ impl ReplicaStorage {
             self.pushed_wal_applied.fetch_add(1, RLX); self.lsn_notify.notify_waiters(); Ok(lsn)
         }
         pub async fn open_with_backends(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>) -> R<Arc<Self>> {
-            Self::open_with_backends_and_cache(cfg, store, meta, None).await
+            Self::open_with_backends_and_hooks(cfg, store, meta, StorageRuntimeHooks::default()).await
         }
-        pub(crate) async fn open_with_backends_and_cache(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, shared_cache: Option<Tc>) -> R<Arc<Self>> {
+        pub(crate) async fn open_with_backends_and_hooks(cfg: StorageConfig, store: Osc, meta: Arc<dyn Mcb>, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
             bail_if!(cfg.replicated_wal && (meta.replicated_backend().is_none() || cfg.wal_upload_concurrency != 1), sto("replicated WAL requires etcd full with wal_upload_concurrency=1"));
             let (mut m, mut active, mut lseq, mut rts) = (Mf::empty_replica(), Arc::new(MemTable::for_storage(&cfg)), 0u64, 0u64);
             for attempt in 0..3 {
@@ -1494,14 +1568,15 @@ impl ReplicaStorage {
                 m.merge_drops(drops); (lseq, rts) = (seq, ts); brk_if!(!gap);
             }
             let (vis, ep, poll_ms, (shutdown_tx, mut srx)) = (m.last_flushed_ts.max(rts).max(manifest_max_sst_ts(&m)), m.writer_epoch, cfg.replica_poll_interval_ms.max(10), watch::channel(false));
-            let (mut wrx, core) = (meta.watch_metadata_notify(srx.clone()).await.ok().flatten(), LsmCore::open_with_cache(cfg, store, active, m, vis, shared_cache).await?);
+            let (mut wrx, core) = (meta.watch_metadata_notify(srx.clone()).await.ok().flatten(), LsmCore::open_with_cache(cfg, store, active, m, vis, hooks.shared_cache).await?);
+            let bg_rt = hooks.bg_runtime.unwrap_or_else(tokio::runtime::Handle::current);
             let replica = Arc::new(Self {
                 core, meta_backend: meta, last_wal_seq: AtomicU64::new(lseq), writer_epoch: AtomicU64::new(ep),
                 lsn_notify: Notify::new(), sync_lock: AsyncMutex::new(()), pushed_wal_applied: AtomicU64::new(0),
                 pending_safe_ts: SyncMutex::new((0, 0)), shutdown_tx,
             });
             let (push_pref, bg) = ((replica.core.cfg.replicated_wal || replica.core.cfg.wal_upload_concurrency > 1) && replica.meta_backend.uses_epoch_paths(), Arc::downgrade(&replica));
-            tokio::spawn(async move {
+            bg_rt.spawn(async move {
                 let (mut t, mut obs) = (tokio::time::interval_at(tokio::time::Instant::now() + ms(poll_ms), ms(poll_ms)), 0); t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     let wait_w = async { match wrx.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }; tokio::select! {

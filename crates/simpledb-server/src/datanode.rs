@@ -4,7 +4,7 @@ use crate::grpc::build_cell_grpc_router;
 use crate::ha::{ORPHAN_PINS, spawn_standby_failover_loop};
 use crate::oidc::OidcVerifier;
 use crate::otel::OtelTracer;
-use crate::server::{AppState, ServerOptions, build_node_runtime, build_router, make_app_state};
+use crate::server::{AppState, ServerOptions, build_node_runtime_with_budget, build_router, make_app_state};
 use crate::sse::{spawn_ha_hybrid_follower_with_tls, spawn_hybrid_follower_with_tls};
 use crate::tls::{build_http_client, build_tls_acceptor, serve_axum_and_grpc_with_optional_tls, wait_shutdown};
 use crate::{int_err, match_secret, sem_err};
@@ -21,10 +21,10 @@ use serde_json::json;
 use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{DbResult, NodeRole};
 use simpledb_storage::cache::{CacheMetricsSnapshot, TieredCache};
-use simpledb_storage::{InMemorySstRefTracker, PrimaryStorage, ReplicaStorage, StorageEngine};
+use simpledb_storage::{InMemorySstRefTracker, ObjectStoreSstRefTracker, PrimaryStorage, ReplicaStorage, SstRefTracker, StorageEngine, StorageRuntimeHooks};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, watch};
@@ -32,60 +32,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 pub const HDR_LS_ID: &str = "x-db-ls-id";
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MemoryArbiterSnapshot {
-    pub total_budget_bytes: u64, pub cgroup_detected: bool,
-    pub block_cache_budget_bytes: u64, pub memtable_budget_bytes: u64, pub sql_qos_budget_bytes: u64,
-    pub memtable_in_use_bytes: u64, pub sql_qos_in_use_bytes: u64,
-}
-
-pub struct GlobalMemoryArbiter {
-    total_budget_bytes: u64, cgroup_detected: bool, block_cache_budget_bytes: u64, memtable_budget_bytes: u64, sql_qos_budget_bytes: u64,
-    memtable_in_use: AtomicU64, sql_qos_in_use: AtomicU64,
-}
-
-fn try_reserve_atomic(counter: &AtomicU64, limit: u64, bytes: u64) -> bool {
-    counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| { let next = cur.saturating_add(bytes); (next <= limit).then_some(next) }).is_ok()
-}
-fn release_atomic(counter: &AtomicU64, bytes: u64) {
-    let _ = counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| Some(cur.saturating_sub(bytes)));
-}
-
-impl GlobalMemoryArbiter {
-    pub fn detect_cgroup_memory_limit() -> Option<u64> {
-        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
-            if let Ok(raw) = std::fs::read_to_string(path) && let Ok(v) = raw.trim().parse::<u64>() && ((64 << 20)..(1u64 << 50)).contains(&v)
-            { return Some(v); }
-        }
-        None
-    }
-    pub fn new(explicit_limit_bytes: Option<u64>) -> Arc<Self> {
-        let (total_budget_bytes, cgroup_detected) = match explicit_limit_bytes.filter(|&v| v > 0) {
-            Some(v) => (v.max(64 << 20), false),
-            None => match Self::detect_cgroup_memory_limit() { Some(v) => (v, true), None => (4u64 << 30, false) },
-        }; let usable = (total_budget_bytes / 5) * 4;
-        let block_cache_budget_bytes = ((usable as u128 * 45) / 100) as u64; let memtable_budget_bytes = ((usable as u128 * 30) / 100) as u64;
-        let sql_qos_budget_bytes = usable.saturating_sub(block_cache_budget_bytes).saturating_sub(memtable_budget_bytes); Arc::new(Self {
-            total_budget_bytes, cgroup_detected, block_cache_budget_bytes: block_cache_budget_bytes.max(16 << 20),
-            memtable_budget_bytes: memtable_budget_bytes.max(16 << 20), sql_qos_budget_bytes: sql_qos_budget_bytes.max(16 << 20),
-            memtable_in_use: AtomicU64::new(0), sql_qos_in_use: AtomicU64::new(0),
-        })
-    }
-    pub fn block_cache_budget_bytes(&self) -> u64 { self.block_cache_budget_bytes }
-    pub fn memtable_budget_bytes(&self) -> u64 { self.memtable_budget_bytes }
-    pub fn sql_qos_budget_bytes(&self) -> u64 { self.sql_qos_budget_bytes }
-    pub fn try_reserve_memtable(&self, bytes: u64) -> bool { try_reserve_atomic(&self.memtable_in_use, self.memtable_budget_bytes, bytes) }
-    pub fn release_memtable(&self, bytes: u64) { release_atomic(&self.memtable_in_use, bytes) }
-    pub fn try_reserve_sql(&self, bytes: u64) -> bool { try_reserve_atomic(&self.sql_qos_in_use, self.sql_qos_budget_bytes, bytes) }
-    pub fn release_sql(&self, bytes: u64) { release_atomic(&self.sql_qos_in_use, bytes) }
-    pub fn snapshot(&self) -> MemoryArbiterSnapshot {
-        MemoryArbiterSnapshot {
-            total_budget_bytes: self.total_budget_bytes, cgroup_detected: self.cgroup_detected,
-            block_cache_budget_bytes: self.block_cache_budget_bytes, memtable_budget_bytes: self.memtable_budget_bytes, sql_qos_budget_bytes: self.sql_qos_budget_bytes,
-            memtable_in_use_bytes: self.memtable_in_use.load(Ordering::Relaxed), sql_qos_in_use_bytes: self.sql_qos_in_use.load(Ordering::Relaxed),
-        }
-    }
-}
+pub use simpledb_common::{GlobalMemoryBudget as GlobalMemoryArbiter, MemoryArbiterSnapshot};
 #[derive(Debug, Clone)]
 pub struct LsMountConfig {
     pub ls_id: String, pub role: NodeRole, pub storage: StorageConfig, pub primary_url: Option<String>, pub txn: TxnConfig, pub opts: ServerOptions,
@@ -93,6 +40,7 @@ pub struct LsMountConfig {
 
 pub struct LogStreamHost {
     pub ls_id: String, pub state: AppState, pub http_router: Router, pub grpc_router: Router, sst_refs: Arc<InMemorySstRefTracker>,
+    mem_arbiter: Arc<GlobalMemoryArbiter>, bg_runtime: tokio::runtime::Handle, storage_root_key: Option<String>,
     shutdown_tx: watch::Sender<bool>, lease_shutdown_tx: watch::Sender<bool>, bg_handles: AsyncMutex<Vec<JoinHandle<()>>>,
 }
 
@@ -104,17 +52,24 @@ impl LogStreamHost {
         let t0 = Instant::now(); let _hg = self.state.ha_lifecycle_lock.lock().await;
         let cur = self.state.current_runtime(); if cur.role == NodeRole::Primary && !self.state.is_primary_fenced(&cur) { return Ok(t0.elapsed()); }
         let Some(rep) = cur.replica_storage.clone() else { return Err(sem_err(format!("LS '{}' has no warm replica runtime", self.ls_id))); };
-        let primary = rep.promote_in_place(self.state.storage_cfg.clone(), term, lease_id).await?;
-        primary.set_sst_ref_tracker(self.ls_id.clone(), self.sst_refs.clone()); let _ = primary.clear_orphan_pins(ORPHAN_PINS).await;
-        let new_rt = build_node_runtime(self.ls_id.clone(), NodeRole::Primary, primary.clone(), Some(primary), None, &self.state.storage_cfg, self.state.txn_cfg.clone()).await?;
+        let hooks = StorageRuntimeHooks { shared_cache: Some(rep.tiered_cache()), mem_budget: Some(self.mem_arbiter.clone()), bg_runtime: Some(self.bg_runtime.clone()) };
+        let primary = rep.promote_in_place_with_hooks(self.state.storage_cfg.clone(), term, lease_id, hooks).await?;
+        let tracker: Arc<dyn SstRefTracker> = if matches!(self.state.storage_cfg.object_store, ObjectStoreConfig::Memory) {
+            self.sst_refs.clone()
+        } else {
+            ObjectStoreSstRefTracker::new(primary.object_store_client())
+        };
+        primary.set_sst_ref_tracker(self.ls_id.clone(), tracker); let _ = primary.clear_orphan_pins(ORPHAN_PINS).await;
+        let new_rt = build_node_runtime_with_budget(self.ls_id.clone(), NodeRole::Primary, primary.clone(), Some(primary), None, &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone())).await?;
         self.state.swap_runtime(new_rt); rep.stop_background_sync(); for h in self.bg_handles.lock().await.drain(..) { h.abort(); }
         self.state.ha_term.store(term, Ordering::Release); self.state.ha_demoted.store(false, Ordering::Release); Ok(t0.elapsed())
     }
     pub async fn demote_to_replica(&self, follow_primary_url: Option<String>) -> DbResult<()> {
         let _hg = self.state.ha_lifecycle_lock.lock().await; let cur = self.state.current_runtime();
         let Some(primary) = cur.primary_storage.clone() else { return Ok(()); }; cur.control.shutdown();
-        let replica = primary.demote_to_replica().await?;
-        let new_rt = build_node_runtime(self.ls_id.clone(), NodeRole::Replica, replica.clone(), None, Some(replica.clone()), &self.state.storage_cfg, self.state.txn_cfg.clone()).await?;
+        let hooks = StorageRuntimeHooks { shared_cache: Some(primary.tiered_cache()), mem_budget: Some(self.mem_arbiter.clone()), bg_runtime: Some(self.bg_runtime.clone()) };
+        let replica = primary.demote_to_replica_with_hooks(hooks).await?;
+        let new_rt = build_node_runtime_with_budget(self.ls_id.clone(), NodeRole::Replica, replica.clone(), None, Some(replica.clone()), &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone())).await?;
         self.state.swap_runtime(new_rt); self.state.ha_demoted.store(false, Ordering::Release);
         if let Some(purl) = follow_primary_url && let Ok(cli) = build_http_client(self.state.client_tls.as_ref(), 4, 3) {
             self.bg_handles.lock().await.push(spawn_hybrid_follower_with_tls(purl, replica, cli, self.state.client_tls.clone(), self.state.auth_cfg.admin_token.clone(), self.state.shutdown_rx.clone()));
@@ -147,17 +102,38 @@ impl DataNodeState {
     pub async fn mount_ls(self: &Arc<Self>, cfg: LsMountConfig, advertise_url: &str) -> DbResult<Arc<LogStreamHost>> {
         let _mg = self.mount_lock.lock().await;
         if self.shards.contains_key(&cfg.ls_id) { return Err(sem_err(format!("LS '{}' is already mounted on DataNode '{}'", cfg.ls_id, self.node_id))); }
+        let root_key = cfg.storage.object_store.canonical_root_key();
+        if cfg.role == NodeRole::Primary && let Some(ref rk) = root_key {
+            for e in self.shards.iter() {
+                if e.value().role() == NodeRole::Primary && e.value().storage_root_key.as_deref() == Some(rk.as_str()) {
+                    return Err(sem_err(format!(
+                        "LS '{}' cannot mount as Primary on storage root '{}' already owned by Primary LS '{}'",
+                        cfg.ls_id, rk, e.key()
+                    )));
+                }
+            }
+        }
         let ((shutdown_tx, shutdown_rx), (lease_shutdown_tx, lease_shutdown_rx)) = (watch::channel(false), watch::channel(false));
         let (mut bg, mut follower_stop_tx) = (Vec::new(), None);
         type OpenedLs = (Arc<dyn StorageEngine>, Option<Arc<PrimaryStorage>>, Option<Arc<ReplicaStorage>>);
+        let hooks = StorageRuntimeHooks {
+            shared_cache: Some(self.shared_cache.clone()),
+            mem_budget: Some(self.mem_arbiter.clone()),
+            bg_runtime: Some(self.bg_runtime.clone()),
+        };
         let (engine, primary, replica): OpenedLs = match cfg.role {
             NodeRole::Primary => {
-                let p = PrimaryStorage::open_with_shared_cache(cfg.storage.clone(), 0, None, Some(self.shared_cache.clone())).await?;
-                p.set_sst_ref_tracker(cfg.ls_id.clone(), self.sst_refs.clone()); let _ = p.clear_orphan_pins(ORPHAN_PINS).await;
+                let p = PrimaryStorage::open_with_hooks(cfg.storage.clone(), 0, None, hooks).await?;
+                let tracker: Arc<dyn SstRefTracker> = if matches!(cfg.storage.object_store, ObjectStoreConfig::Memory) {
+                    self.sst_refs.clone()
+                } else {
+                    ObjectStoreSstRefTracker::new(p.object_store_client())
+                };
+                p.set_sst_ref_tracker(cfg.ls_id.clone(), tracker); let _ = p.clear_orphan_pins(ORPHAN_PINS).await;
                 (p.clone(), Some(p), None)
             }
             NodeRole::Replica | NodeRole::Router => {
-                let rep = ReplicaStorage::open_with_shared_cache(cfg.storage.clone(), Some(self.shared_cache.clone())).await?;
+                let rep = ReplicaStorage::open_with_hooks(cfg.storage.clone(), hooks).await?;
                 let (f_tx, f_rx) = watch::channel(false); follower_stop_tx = Some(f_tx.clone()); let mut s_rx = shutdown_rx.clone();
                 bg.push(self.bg_runtime.spawn(async move { wait_shutdown(&mut s_rx).await; let _ = f_tx.send(true); }));
                 if let Some(ref ha) = cfg.opts.ha && ha.enabled {
@@ -170,7 +146,7 @@ impl DataNodeState {
                 }
                 (rep.clone(), None, Some(rep))
             }
-        }; let rt = build_node_runtime(cfg.ls_id.clone(), cfg.role, engine, primary, replica, &cfg.storage, cfg.txn.clone()).await?;
+        }; let rt = build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary, replica, &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await?;
         let obs = build_http_client(cfg.opts.client_tls.as_ref(), 4, 5)?;
         let oidc = cfg.opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone())); let state = make_app_state(
             cfg.ls_id.clone(), rt, cfg.storage.clone(), cfg.opts.client_tls.clone(), self.auth_cfg.clone(), oidc, cfg.txn.clone(), cfg.role,
@@ -182,7 +158,8 @@ impl DataNodeState {
         }
         let host = Arc::new(LogStreamHost {
             ls_id: cfg.ls_id.clone(), http_router: build_router(state.clone()), grpc_router: build_cell_grpc_router(Arc::new(state.clone())),
-            state, sst_refs: self.sst_refs.clone(), shutdown_tx, lease_shutdown_tx, bg_handles: AsyncMutex::new(bg),
+            state, sst_refs: self.sst_refs.clone(), mem_arbiter: self.mem_arbiter.clone(), bg_runtime: self.bg_runtime.clone(),
+            storage_root_key: root_key, shutdown_tx, lease_shutdown_tx, bg_handles: AsyncMutex::new(bg),
         }); self.shards.insert(cfg.ls_id.clone(), host.clone()); let mut def = self.default_ls.write(); if def.is_none() { *def = Some(cfg.ls_id); }
         Ok(host)
     }
@@ -292,7 +269,16 @@ async fn dispatch_ls_http(State(dn): State<Arc<DataNodeState>>, mut req: Request
 }
 
 async fn dispatch_ls_grpc(State(dn): State<Arc<DataNodeState>>, req: Request<Body>) -> Response {
-    let explicit = req.headers().get(HDR_LS_ID).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+    let explicit = req.headers().get(HDR_LS_ID).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
+    if explicit.is_none() && dn.shards.len() > 1 {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "3")
+            .header("grpc-message", "x-db-ls-id metadata required on multi-LS DataNode")
+            .body(Body::empty())
+            .unwrap();
+    }
     let Some(host) = dn.resolve_ls(explicit.as_deref()) else {
         return Response::builder().status(StatusCode::OK).header("content-type", "application/grpc").header("grpc-status", "5").header("grpc-message", "LS not mounted on DataNode").body(Body::empty()).unwrap();
     }; match host.grpc_router.clone().oneshot(req).await { Ok(resp) => resp, Err(never) => match never {} }

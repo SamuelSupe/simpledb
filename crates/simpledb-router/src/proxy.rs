@@ -754,14 +754,45 @@ afns! {
                     g.release().await; return Ok(DistHandle::Forward(None, signed_tenant));
                 }
                 g.release().await;
+                // Phase C2: Try Google F1 table-level online DDL (no cluster-wide exclusive lock)
+                // when etcd is enabled and the statement is a single-table CREATE/DROP.
+                if exclusive && dist.tso.bootstrap.etcd.is_some() && let Some(q) = query.as_ref() {
+                    let db = extract_database(headers, q.database.as_deref());
+                    let ik = header_str(headers, "idempotency-key")
+                        .filter(|k| !k.is_empty())
+                        .map(|k| crate::replay::ReplayKey::new(auth_ctx.as_ref().map_or("", |c| &c.principal), k, path, &db, "", body_bytes));
+                    let started = Instant::now();
+                    let fut = Box::pin(dist.try_execute_f1_table_ddl(tenant, &db, &q.sql, &q.params, auth_ctx.as_ref(), ik.as_ref()));
+                    if let Some(out) = run_with_timeout(q.timeout_ms, headers, auth_ctx.as_ref(), "ddl", fut).await? {
+                        let (ms, ver) = (elapsed_ms(started), out.lsn);
+                        let mut r = finish_dist_resp(encode_query_response_json(&out, NodeRole::Router, ms), ver, ms, ik.as_ref(), true)?.unwrap();
+                        if let Some(lsn) = r.headers().get("x-db-lsn").cloned() {
+                            r.headers_mut().insert("x-db-catalog-version", lsn);
+                        }
+                        return Ok(DistHandle::Responded(r));
+                    }
+                }
             }
-            // Phase 1.1: De-etcd hot path — when etcd F1 Schema Lease is valid and no exclusive DDL
-            // or explicit historical snapshot is requested, execute with 0 etcd lock writes.
-            let lease_fast = !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some()
-                && dist.schema_lease.is_lease_valid() && !dist.schema_lease.is_legacy_ddl_active() && dist.schema_lease.active_job_count() == 0;
-            let access = if lease_fast {
-                dist.schema_lease.record_fast_path_hit();
-                Arc::new(crate::control::Access::lease_backed(dist.catalog.cached_version(), dist.tso.bootstrap.clone()))
+            // Phase 1.1 + A3 + C2: De-etcd hot path guarded by Dekker-ordered `LeaseFastGuard`.
+            // Any exclusive Access sets `access/request/w/` and waits until all live Routers drain
+            // `inflight_lease_fast` to 0 and acknowledge the barrier revision in etcd. When only
+            // table-level F1 DDL jobs are active, unrelated tables stay on `lease_fast`.
+            let lease_guard = if !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some() {
+                if dist.schema_lease.active_job_count() > 0 && path == "/v1/query" && let Some(q) = query.as_ref() {
+                    let db = extract_database(headers, q.database.as_deref());
+                    let refs: Vec<(String, String, String)> = simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.referenced_tables().into_iter().map(|(d, t)| (tenant.to_owned(), d, t)).collect())
+                        .unwrap_or_default();
+                    dist.schema_lease.try_enter_lease_fast_for_tables(&refs)
+                } else {
+                    dist.schema_lease.try_enter_lease_fast()
+                }
+            } else { None };
+            let lease_fast = lease_guard.is_some();
+            let access = if let Some(lg) = lease_guard {
+                Arc::new(crate::control::Access::lease_backed(dist.catalog.cached_version(), dist.tso.bootstrap.clone(), lg))
             } else { Arc::new(dist.acquire(snap, exclusive).await?) };
             let mut hold = AccessHold { access: Some(access), dist: dist.clone(), defer: !exclusive && !lease_fast };
             let out = tokio::time::timeout(ttl, async {

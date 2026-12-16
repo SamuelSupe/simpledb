@@ -33,6 +33,38 @@ impl SstRefTracker for InMemorySstRefTracker {
     }
     async fn has_active_ref(&self, sst_path: &str) -> R<bool> { Ok(self.refs.lock().get(sst_path).is_some_and(|s| !s.is_empty())) }
 }
+
+/// Phase B3: Cross-process, restart-safe shared-SST reference tracker backed by durable `.pin`
+/// marker objects in the underlying object store (`sst_refs/{sst_key}/{holder_key}.pin`).
+pub struct ObjectStoreSstRefTracker {
+    store: crate::store::ObjectStoreClient,
+}
+impl ObjectStoreSstRefTracker {
+    pub fn new(store: crate::store::ObjectStoreClient) -> Arc<Self> { Arc::new(Self { store }) }
+    fn sst_prefix(sst_path: &str) -> String {
+        let norm = sst_path.trim_start_matches("sst/").replace('/', "__");
+        format!("sst_refs/{norm}/")
+    }
+    fn pin_key(sst_path: &str, holder_id: &str) -> String {
+        let h: String = holder_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+        format!("{}{h}.pin", Self::sst_prefix(sst_path))
+    }
+}
+#[async_trait]
+impl SstRefTracker for ObjectStoreSstRefTracker {
+    async fn add_ref(&self, sst_path: &str, holder_id: &str) -> R<usize> {
+        self.store.put(&Self::pin_key(sst_path, holder_id), B::from_static(b"1")).await?;
+        let n = self.store.list_prefix(&Self::sst_prefix(sst_path)).await?.len();
+        Ok(n.max(1))
+    }
+    async fn remove_ref(&self, sst_path: &str, holder_id: &str) -> R<usize> {
+        let _ = self.store.delete(&Self::pin_key(sst_path, holder_id)).await;
+        Ok(self.store.list_prefix(&Self::sst_prefix(sst_path)).await?.len())
+    }
+    async fn has_active_ref(&self, sst_path: &str) -> R<bool> {
+        Ok(!self.store.list_prefix(&Self::sst_prefix(sst_path)).await?.is_empty())
+    }
+}
 def_struct! {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct SplitSnapshotDescriptor {

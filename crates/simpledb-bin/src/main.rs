@@ -106,7 +106,7 @@ def_args! {
         #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr, #[arg(long)] primary: String, #[arg(long, value_delimiter = ',')] replicas: Vec<String>, #[arg(long, env = "SIMPLEDB_CELL_ID", default_value = "default")] cell_id: String,
         #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, env = "SIMPLEDB_HA_STORAGE")] ha_storage: Option<String>, #[arg(long, env = "SIMPLEDB_TOPOLOGY_STORAGE")] topology_storage: Option<String>,
         #[arg(long)] otlp_traces_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_DISTRIBUTED", default_value_t = false)] distributed: bool, #[arg(long, env = "SIMPLEDB_ASYNC_COMMIT", default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)] async_commit: bool,
-        #[arg(long, env = "SIMPLEDB_REBALANCE_INTERVAL_SECS", default_value_t = 0)] rebalance_interval_secs: u64, #[arg(long, env = "SIMPLEDB_PITR_RETENTION_SECS", default_value_t = 0)] pitr_retention_secs: u64,
+        #[arg(long, env = "SIMPLEDB_REBALANCE_INTERVAL_SECS", default_value_t = 0)] rebalance_interval_secs: u64, #[arg(long, env = "SIMPLEDB_AUTO_SPLIT_BYTES", default_value_t = 0)] auto_split_bytes: u64, #[arg(long, env = "SIMPLEDB_PITR_RETENTION_SECS", default_value_t = 0)] pitr_retention_secs: u64,
         #[arg(long, env = "SIMPLEDB_TSO_ENDPOINT")] tso_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_ADVERTISE_URL")] advertise_url: Option<String>,
         #[command(flatten)] coord: CoordArgs, #[command(flatten)] tls: ServerTlsArgs, #[command(flatten)] upstream_tls: ClientTlsArgs,
     }
@@ -125,7 +125,11 @@ def_args! {
         #[arg(long)] bg_threads: Option<usize>,
         #[arg(long, default_value_t = false)] auth_enabled: bool,
         #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>,
+        #[arg(long, value_delimiter = ',')] wal_voters: Vec<String>,
+        #[arg(long, default_value_t = false)] replicated_wal: bool,
+        #[command(flatten)] coord: CoordArgs,
         #[command(flatten)] tls: ServerTlsArgs,
+        #[command(flatten)] voter_tls: ClientTlsArgs,
     }
 }
 
@@ -231,17 +235,23 @@ async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Res
             }
         }
         Command::DataNode(a) => {
-            let base_obj = parse_uri(&a.storage)?; let mut mounts = Vec::with_capacity(a.shards.len()); for ls_id in &a.shards {
-                let obj = match &base_obj {
-                    Osc::LocalFs { root } => {
-                        let p = std::path::Path::new(root).join(ls_id); std::fs::create_dir_all(&p)?;
-                        Osc::LocalFs { root: p.to_string_lossy().into() }
-                    }
-                    other => other.clone(),
-                }; mounts.push(LsMountConfig {
+            let base_obj = parse_uri(&a.storage)?;
+            let voter_eps: Option<[String; 3]> = if a.wal_voters.is_empty() { None } else {
+                ensure!(a.wal_voters.len() == 3, "--wal-voters requires exactly 3 comma-separated voter endpoints");
+                Some([a.wal_voters[0].clone(), a.wal_voters[1].clone(), a.wal_voters[2].clone()])
+            };
+            let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key).unwrap_or_default();
+            let mut mounts = Vec::with_capacity(a.shards.len()); for ls_id in &a.shards {
+                let obj = base_obj.with_sub_prefix(ls_id);
+                if let Osc::LocalFs { ref root } = obj { std::fs::create_dir_all(root)?; }
+                let wal_voters = voter_eps.as_ref().map(|eps| simpledb_common::config::WalVoters {
+                    endpoints: eps.clone(), tls: voter_tls.clone(), ls_id: Some(ls_id.clone()),
+                });
+                let coordinator = a.coord.to_coordinator(ls_id);
+                mounts.push(LsMountConfig {
                     ls_id: ls_id.clone(), role: simpledb_common::NodeRole::Primary,
-                    storage: StorageConfig { object_store: obj,..StorageConfig::default() }, primary_url: None,
-                    txn: TxnConfig::default(), opts: ServerOptions::default(),
+                    storage: StorageConfig { object_store: obj, replicated_wal: a.replicated_wal, wal_voters, coordinator, ..StorageConfig::default() },
+                    primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
                 });
             }
             let opts = DataNodeOptions {
@@ -277,7 +287,7 @@ async fn run_router(a: RouterArgs) -> Result<()> {
     let ha_coordinator = if a.coord.is_etcd() { Some(CoordCfg::Etcd(a.coord.to_etcd_config(&a.cell_id))) } else { ha_storage.as_ref().map(|_| CoordCfg::ObjectStore) };
     let tso_mode = match a.tso_endpoint { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
     let distributed = a.distributed.then(|| DistributedConfig {
-        enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, pitr_retention_secs: a.pitr_retention_secs,
+        enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, auto_split_threshold_bytes: a.auto_split_bytes, pitr_retention_secs: a.pitr_retention_secs,
         tso_mode, internal_auth_token: a.admin_token.clone(),..Default::default()
     }); let opts = RouterOptions {
         tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,

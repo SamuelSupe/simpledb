@@ -29,6 +29,16 @@ pub fn bincode_decode_rpc<T: serde::de::DeserializeOwned>(raw: &[u8]) -> DbResul
         .deserialize(raw).map_err(|e| DbError::SyntaxError(format!("bincode: {e}")))
 }
 
+/// Internal Router <-> Cell RPC wire types (`WIRE_PROTOCOL_VERSION = "2"`).
+///
+/// # Wire Evolution Contract
+/// These types are serialized with fixed-int `bincode` inside gRPC `DistRpcFrame.payload`
+/// (with HTTP `/internal/dist/rpc` fallback). To keep rolling upgrades safe:
+/// 1. NEVER reorder, rename-by-position, or remove existing enum variants.
+/// 2. Always append new enum variants at the END of `DistRpcReq`, `DistRpcResp`,
+///    `DistReadOp`, and `DistWriteOp`.
+/// 3. Any breaking layout change MUST bump `simpledb_proto::WIRE_PROTOCOL_VERSION` and
+///    update `wire_compat_tests` below.
 pub mod wire {
     use super::*;
     dto! {
@@ -251,7 +261,7 @@ afns! {
     }
     async fn stage_op(rt: &NodeRuntime, sch: &TableSchema, ten: &TenantContext, sts: u64, op: DistWriteOp, init: &[PercolatorMutation]) -> DbResult<(Vec<u64>, Vec<PercolatorMutation>, Vec<(Option<Row>, Option<Row>)>)> {
         let (eng, mut ov, tid) = (rt.sql.storage(), overlay_map(init), ten.tenant_id);
-        let mk_budget = || dist_cell::CellBudget::for_tenant(ten, rt.sql.tenant_mem_counter(tid)); match op {
+        let mk_budget = || dist_cell::CellBudget::for_tenant_with_global(ten, rt.sql.tenant_mem_counter(tid), rt.sql.global_mem_budget()); match op {
             DistWriteOp::SqlStatements(stmts) => {
                 let (mut aff, mut muts, mut ds) = (Vec::with_capacity(stmts.len()), vec![], vec![]); for (sql, ps) in stmts {
                     let (o, m, d) = dist_cell::cell_stage_dml_budgeted(eng, sch, tid, &sql, &ps, sts, &mut ov, mk_budget()).await?;
@@ -300,16 +310,16 @@ afns! {
                 Ok(DistRpcResp::Rows(vec![], dist_cell::scan_index_owners(eng, &s, t.tenant_id, &pfx, n, uniq, rts).await?))
             }
             DistReadOp::SelectKeys(tbl, sql, ps, ks) => {
-                let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant(&t, rt.sql.tenant_mem_counter(t.tenant_id));
+                let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 Ok(rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &HashMap::new(), Some(ks), b).await?))
             }
             DistReadOp::Select(tbl, sql, ps, ov) => {
-                let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant(&t, rt.sql.tenant_mem_counter(t.tenant_id));
+                let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 Ok(rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &overlay_map(&ov), None, b).await?))
             }
             DistReadOp::ColocatedJoin(lt, rt_n, sql, ps) => {
                 let ((t, ls), (_, rs)) = (resolve_tbl(rt, &lt).await?, resolve_tbl(rt, &rt_n).await?);
-                let b = dist_cell::CellBudget::for_tenant(&t, rt.sql.tenant_mem_counter(t.tenant_id));
+                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)
             }
             DistReadOp::ScanAllRows(tbl) => {
@@ -632,4 +642,77 @@ async fn local_batch_finishes_after_router_cancels_its_wait() {
         }).await.unwrap();
     }
     node.shutdown().await;
+}
+
+#[cfg(test)]
+mod wire_compat_tests {
+    use super::wire::*;
+    use super::{MAX_DIST_RPC_BYTES, bincode_decode_rpc};
+    use bincode::Options as _;
+    use bytes::Bytes;
+    use simpledb_common::Datum;
+
+    fn encode_fixint<T: serde::Serialize>(v: &T) -> Vec<u8> {
+        bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_DIST_RPC_BYTES).serialize(v).unwrap()
+    }
+
+    fn variant_tag(raw: &[u8]) -> u32 {
+        u32::from_le_bytes(raw[..4].try_into().unwrap())
+    }
+
+    #[test]
+    fn golden_dist_rpc_wire_discriminants_and_roundtrip() {
+        let sample_schema = simpledb_catalog::TableSchema {
+            default_collation: Default::default(), table_id: 1, db_id: 1, name: "t".into(),
+            columns: vec![], primary_key: vec![], has_implicit_rowid: false, indexes: vec![],
+            foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
+            next_col_id: 1, next_index_id: 1, blob_inline_threshold_bytes: 4096,
+            partition: None, schema_version: 1, partition_group: None,
+        };
+        // Pin critical enum variant ordinals so accidental reordering breaks CI immediately.
+        let req_cases: Vec<(u32, DistRpcReq)> = vec![
+            (0, DistRpcReq::AuthenticateTenant("default".into(), Some("tok".into()))),
+            (3, DistRpcReq::SafeTs(100, 50, 10)),
+            (6, DistRpcReq::Commit2pc(TableTarget::new("default", "default", "t"), 10, 20, vec![Bytes::from_static(b"k")], true)),
+            (14, DistRpcReq::InspectLocks),
+            (17, DistRpcReq::LoadGeneration(7, "default".into(), sample_schema, "cell-1".into(), 99, vec![vec![Datum::Int64(1)]])),
+            (22, DistRpcReq::AcquirePessimisticLock {
+                target: TableTarget::new("default", "default", "t"), start_ts: 1, for_update_ts: 2,
+                primary_key: Bytes::from_static(b"pk"), primary_partition: 0, ttl_ms: 3000, wait_timeout_ms: 1000, keys: vec![Bytes::from_static(b"pk")],
+            }),
+            (23, DistRpcReq::ReleasePessimisticLock(TableTarget::new("default", "default", "t"), 1, vec![Bytes::from_static(b"pk")])),
+            (29, DistRpcReq::TableStats(TableTarget::new("default", "default", "t"), 42)),
+        ];
+        for (expected_tag, req) in req_cases {
+            let bytes = encode_fixint(&req);
+            assert_eq!(variant_tag(&bytes), expected_tag, "DistRpcReq variant tag drifted for {req:?}");
+            let decoded: DistRpcReq = bincode_decode_rpc(&bytes).unwrap();
+            assert_eq!(encode_fixint(&decoded), bytes, "DistRpcReq roundtrip mismatch for tag {expected_tag}");
+        }
+
+        let resp_cases: Vec<(u32, DistRpcResp)> = vec![
+            (0, DistRpcResp::Ok(11, 22)),
+            (4, DistRpcResp::Prewritten(100, Some(101), vec![1], vec![Bytes::from_static(b"k")])),
+            (14, DistRpcResp::Registered(5, 9, false)),
+            (22, DistRpcResp::PessimisticLocked(vec![Bytes::from_static(b"pk")])),
+            (25, DistRpcResp::TableStats { approx_bytes: 4096, approx_entries: 12, sample_midpoint: Some(Datum::Int64(6)) }),
+            (26, DistRpcResp::InputLocked(1, simpledb_common::DbError::WriteConflict("c".into()))),
+        ];
+        for (expected_tag, resp) in resp_cases {
+            let bytes = encode_fixint(&resp);
+            assert_eq!(variant_tag(&bytes), expected_tag, "DistRpcResp variant tag drifted for {resp:?}");
+            let decoded: DistRpcResp = bincode_decode_rpc(&bytes).unwrap();
+            assert_eq!(encode_fixint(&decoded), bytes, "DistRpcResp roundtrip mismatch for tag {expected_tag}");
+        }
+
+        let read_op = DistReadOp::ScanPage(TableTarget::new("default", "default", "t"), Some(Bytes::from_static(b"c")), Some(vec![true, false]));
+        let read_bytes = encode_fixint(&read_op);
+        assert_eq!(variant_tag(&read_bytes), 7, "DistReadOp::ScanPage tag drifted");
+        let _: DistReadOp = bincode_decode_rpc(&read_bytes).unwrap();
+
+        let write_op = DistWriteOp::SqlStatements(vec![("UPDATE t SET v = 1 WHERE id = 1".into(), vec![])]);
+        let write_bytes = encode_fixint(&write_op);
+        assert_eq!(variant_tag(&write_bytes), 0, "DistWriteOp::SqlStatements tag drifted");
+        let _: DistWriteOp = bincode_decode_rpc(&write_bytes).unwrap();
+    }
 }

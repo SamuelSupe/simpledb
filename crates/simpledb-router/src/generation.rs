@@ -70,24 +70,69 @@ impl DistributedRuntime {
         self.seal_generation(dest, high).await?; self.close_copy(guard, job).await?; Ok(weights)
     }
     async fn write_generation_page(&self, job_id: u64, slug: &str, schema: &TableSchema, start: u64, rows: Vec<Row>) -> DbResult<u64> {
-        let spec = schema.partition.as_ref().ok_or_else(|| sem_err("missing partition spec"))?; spec.validate_against_schema(schema)?;
-        let mut by_cell: BTreeMap<String, Vec<Row>> = BTreeMap::new(); for row in rows {
+        let spec = schema.partition.as_ref().ok_or_else(|| sem_err("missing partition spec"))?;
+        spec.validate_against_schema(schema)?;
+        let mut by_cell: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+        for row in rows {
             bail_if!(row.len() != schema.columns.len(), cor_err("wrong column count"));
             let owner = spec.placement_for(route_row(schema, spec, &row)?).ok_or_else(|| cor_err("unplaced partition"))?;
             by_cell.entry(owner.cell_id.clone()).or_default().push(row);
         }
-        let commits = futures::future::try_join_all(by_cell.into_iter().map(|(cid, rows)| async move {
-            let (mut high, mut batch, mut size, mut rows) = (start, Vec::new(), 0u64, rows.into_iter().peekable());
-            while let Some(row) = rows.next() {
-                size += approx_row_bytes(&row); batch.push(row);
-                if batch.len() < 512 && rows.peek().is_some_and(|r| size.saturating_add(approx_row_bytes(r)) <= 2 << 20) { continue; }
-                let count = batch.len() as u64;
-                let DistRpcResp::Ok(cts, n) = self.rpc_cell(&cid, &DistRpcReq::LoadGeneration(job_id, slug.into(), schema.clone(), cid.clone(), high, std::mem::take(&mut batch))).await?
-                    else { return Err(int_err("expected load count")); };
-                bail_if!(n != count || cts <= high, cor_err("invalid generation load result")); (high, size) = (cts, 0);
+        let schema_bin = Bytes::from(bincode::serialize(schema).map_err(int_err)?);
+        let commits = futures::future::try_join_all(by_cell.into_iter().map(|(cid, rows)| {
+            let schema_bin = schema_bin.clone();
+            async move {
+                let total_rows = rows.len() as u64;
+                let mut batches: Vec<Vec<Row>> = Vec::new();
+                let (mut cur, mut size, mut iter) = (Vec::new(), 0u64, rows.into_iter().peekable());
+                while let Some(row) = iter.next() {
+                    size += approx_row_bytes(&row);
+                    cur.push(row);
+                    if cur.len() < 512 && iter.peek().is_some_and(|r| size.saturating_add(approx_row_bytes(r)) <= 2 << 20) {
+                        continue;
+                    }
+                    batches.push(std::mem::take(&mut cur));
+                    size = 0;
+                }
+                if !batches.is_empty() {
+                    let base = self.cell_pool(&cid)?.primary().url.clone();
+                    let mut frames = Vec::with_capacity(batches.len());
+                    for (idx, b) in batches.iter().enumerate() {
+                        frames.push(simpledb_proto::LoadChunkFrame {
+                            ddl_job_id: job_id,
+                            tenant_slug: slug.to_owned(),
+                            db_name: String::new(),
+                            start_ts: start,
+                            schema_bincode: if idx == 0 { schema_bin.clone() } else { Bytes::new() },
+                            rows_bincode: Bytes::from(bincode::serialize(b).map_err(int_err)?),
+                            cell_id: cid.clone(),
+                        });
+                    }
+                    if let Some(summary) = self
+                        .grpc
+                        .load_stream(&base, self.internal_token.as_deref(), frames, Duration::from_secs(60))
+                        .await?
+                    {
+                        bail_if!(
+                            summary.rows_loaded != total_rows || summary.high_commit_ts <= start,
+                            cor_err("invalid gRPC LoadStream generation result")
+                        );
+                        return Ok(summary.high_commit_ts);
+                    }
+                }
+                let mut high = start;
+                for batch in batches {
+                    let count = batch.len() as u64;
+                    let req = DistRpcReq::LoadGeneration(job_id, slug.into(), schema.clone(), cid.clone(), high, batch);
+                    let DistRpcResp::Ok(cts, n) = self.rpc_cell(&cid, &req).await?
+                        else { return Err(int_err("expected load count")); };
+                    bail_if!(n != count || cts <= high, cor_err("invalid generation load result"));
+                    high = cts;
+                }
+                Ok(high)
             }
-            Ok(high)
-        })).await?; Ok(commits.into_iter().max().unwrap_or(start))
+        })).await?;
+        Ok(commits.into_iter().max().unwrap_or(start))
     }
     async fn seal_generation(&self, schema: &mut TableSchema, high: u64) -> DbResult<u64> {
         self.tso.try_advance_at_least(high).await?; let cut = self.tso.allocate().await?.as_u64();

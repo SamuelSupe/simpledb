@@ -158,7 +158,7 @@ impl DumpSessionManager {
             let q = &tenant.quota; let eff_mem = q.max_query_memory_bytes.min(q.max_tenant_memory_bytes).max(64 * 1024) as usize;
             let max_rows = req.max_rows.unwrap_or(500).clamp(1, 4096);
             let budget = req.max_bytes.map_or_else(|| (4 * 1024 * 1024).min(eff_mem / 2).max(MIN_BATCH_BYTES), |b| b.clamp(MIN_BATCH_BYTES, (8 * 1024 * 1024).min(eff_mem)));
-            let qos = QueryQos::new(tenant, Duration::from_millis(q.max_query_timeout_ms.clamp(1, 86_400_000)), rt.sql.tenant_mem_counter(tenant.tenant_id));
+            let qos = QueryQos::new_with_global(tenant, Duration::from_millis(q.max_query_timeout_ms.clamp(1, 86_400_000)), rt.sql.tenant_mem_counter(tenant.tenant_id), rt.sql.global_mem_budget());
             let scoped = rt.sql.txn_manager().scoped_storage(tenant.tenant_id); let pfx = encode_table_row_prefix(tenant.tenant_id, schema.table_id);
             let end = prefix_end(&pfx).ok_or_else(|| int_err("table prefix overflow"))?;
             let start = after_epk.as_deref().map_or_else(|| pfx.clone(), |e| next_key_after(&pfx, e));
