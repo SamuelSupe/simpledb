@@ -302,39 +302,53 @@ impl ObjectStoreClient {
         when!(let Some(b) = &data => self.3.bytes_read.fetch_add(b.len() as u64, RLX));
         Ok(data)
     }
-    pub async fn get_range(&self, path: &str, start: u64, end: u64) -> R<B> {
+    pub async fn get_range_opt(&self, path: &str, start: u64, end: u64) -> R<Option<B>> {
         self.3.range_gets.fetch_add(1, RLX);
         if self.1.is_some() && local_wal_seq(path).is_some() {
-            let data = self.get(path).await?.ok_or_else(|| sto(format!("missing WAL {path}")))?;
+            let Some(data) = self.get(path).await? else { return Ok(None); };
             bail_if!(start > end || end > data.len() as u64, sto("invalid WAL byte range"));
-            return Ok(data.slice(start as usize..end as usize));
+            return Ok(Some(data.slice(start as usize..end as usize)));
         }
-        let b = self.0.read_with(path).range(start..end).await
-            .map_err(|e| op_err("range get", path, e))?.to_bytes();
+        let b = match self.0.read_with(path).range(start..end).await {
+            Ok(buf) => buf.to_bytes(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(op_err("range get", path, e)),
+        };
         self.3.bytes_read.fetch_add(b.len() as u64, RLX);
-        Ok(b)
+        Ok(Some(b))
     }
-    pub(crate) async fn delete_pruned_wals(&self, paths: &[&str], paced: bool) -> usize {
+    pub async fn get_range(&self, path: &str, start: u64, end: u64) -> R<B> {
+        self.get_range_opt(path, start, end)
+            .await?
+            .ok_or_else(|| sto(format!("object not found during range get '{path}'")))
+    }
+    pub(crate) async fn delete_pruned_wals(&self, paths: &[&str], paced: bool, is_fenced: impl Fn() -> bool) -> R<usize> {
         if let Some(j) = self.1.clone() {
+            bail_if!(is_fenced(), E::WriterFenced);
             let seqs: Vec<u64> = paths.iter().filter_map(|p| local_wal_seq(p)).collect();
             let del = wal_task(move || j.lock().delete_pruned(&seqs)).await.unwrap_or(0);
             self.3.deletes.fetch_add(del as u64, RLX);
-            return del;
+            return Ok(del);
         }
         let batch = self.0.info().capability().delete_max_size.is_some_and(|n| n > 1);
         let (mut del, mut next) = (0, tokio::time::Instant::now());
         for c in paths.chunks(pick!(paced => 8 ; 64)) {
+            bail_if!(is_fenced(), E::WriterFenced);
             when!(paced && next > tokio::time::Instant::now() => tokio::time::sleep_until(next).await);
+            bail_if!(is_fenced(), E::WriterFenced);
             next = tokio::time::Instant::now() + ms(500);
             let ks: Vec<_> = c.iter().map(|&p| p.to_owned()).collect();
             if batch && c.len() > 1 && self.0.delete_iter(ks).await.is_ok() {
                 self.3.deletes.fetch_add(c.len() as u64, RLX);
                 del += c.len();
             } else {
-                for p in c { del += usize::from(self.delete(p).await.is_ok()); }
+                for p in c {
+                    bail_if!(is_fenced(), E::WriterFenced);
+                    del += usize::from(self.delete(p).await.is_ok());
+                }
             }
         }
-        del
+        Ok(del)
     }
     pub async fn list_prefix_with_meta(&self, pfx: &str) -> R<Vec<(String, Option<u64>)>> {
         let dir = pick!(pfx.is_empty() || pfx.ends_with('/') => pfx.to_string() ; format!("{pfx}/"));
@@ -344,9 +358,21 @@ impl ObjectStoreClient {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(op_err("list", &dir, e)),
         };
+        let local_root = self.2.as_deref();
         let mut out: Vec<_> = entries.into_iter()
             .filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_"))
-            .map(|e| (e.path().to_string(), e.metadata().last_modified().map(|t| t.into_inner().as_second().max(0) as u64)))
+            .map(|e| {
+                let p = e.path().to_string();
+                let mt = e.metadata().last_modified()
+                    .map(|t| t.into_inner().as_second().max(0) as u64)
+                    .or_else(|| {
+                        let root = local_root?;
+                        let full = resolve_local(root, &p).ok()?;
+                        std::fs::metadata(full).ok()?.modified().ok()?
+                            .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+                    });
+                (p, mt)
+            })
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)

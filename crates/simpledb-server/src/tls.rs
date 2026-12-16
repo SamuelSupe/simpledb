@@ -90,6 +90,78 @@ afns! {
         let _ = sem.acquire_many(MAX_CONNS).await;
     }
 }
+struct WriteTimeoutIo<S> {
+    inner: S,
+    write_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+impl<S> WriteTimeoutIo<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            write_deadline: None,
+        }
+    }
+    fn poll_stall(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+        let dl = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)));
+        if dl.as_mut().poll(cx).is_ready() {
+            self.write_deadline = None;
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "response write stalled",
+            )));
+        }
+        std::task::Poll::Pending
+    }
+}
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteTimeoutIo<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteTimeoutIo<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(r) => {
+                self.write_deadline = None;
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => match self.poll_stall(cx) {
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                _ => std::task::Poll::Pending,
+            },
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
+            std::task::Poll::Ready(r) => {
+                self.write_deadline = None;
+                std::task::Poll::Ready(r)
+            }
+            std::task::Poll::Pending => self.poll_stall(cx),
+        }
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 async fn serve_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     io: S,
     app: Router,
@@ -106,8 +178,10 @@ async fn serve_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(10))
         .max_concurrent_streams(256);
-    let mut conn =
-        std::pin::pin!(b.serve_connection(TokioIo::new(io), TowerToHyperService::new(app)));
+    let mut conn = std::pin::pin!(b.serve_connection(
+        TokioIo::new(WriteTimeoutIo::new(io)),
+        TowerToHyperService::new(app),
+    ));
     tokio::select! {
         r = conn.as_mut() => { if let Err(e) = r { tracing::debug!("{lbl} conn error {peer}: {e}"); } }
         _ = wait_shutdown(&mut sd) => {

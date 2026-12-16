@@ -283,3 +283,18 @@ fn test_bug129_local_wal_sector_straddling_header_and_footer_torn_writes() {
         assert!(LocalWal::open(dir.path()).is_err());
     }
 }
+
+#[test]
+fn r2_failed_local_wal_list_has_no_duplicates_and_get_stays_consistent() {
+    let dir = tempdir().unwrap();
+    let mut wal = LocalWal::open(dir.path()).unwrap();
+    wal.append(1, 1, frame(1)).unwrap();
+    wal.seal().unwrap();
+    // Simulate interrupted replace_active where pack 1..=1 and entries[1] both exist.
+    wal.entries.insert(1, frame(1));
+    wal.failed = true;
+    let listed = wal.list().unwrap();
+    assert_eq!(listed.len(), 1, "list() must deduplicate pack/entries overlap: {listed:?}");
+    assert_eq!(wal.get(1).unwrap(), Some(frame(1)));
+    assert!(wal.append(2, 1, frame(2)).is_err(), "failed WAL must still reject mutations");
+}

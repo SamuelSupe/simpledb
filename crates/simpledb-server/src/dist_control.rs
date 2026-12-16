@@ -62,7 +62,7 @@ structs! {
     #[derive(Default)]
     struct Leases { pins: BTreeMap<String, (u64, Instant)>, requests: BTreeMap<String, (u64, Instant, bool)>, floor: Option<u64>, last_proposal: u64, pending_exclusive: Option<(String, Instant)>, persisted_until_ms: u64, persisted_min_ts: u64, restored_until_ms: u64, restored_min_ts: u64, restored_exclusive: bool, copy_owner: Option<String> }
     #[derive(Default)]
-    pub(crate) struct CellControl { pub(crate) write_turns: crate::write_turn::WriteTurns, directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
+    pub(crate) struct CellControl { pub(crate) write_turns: crate::write_turn::WriteTurns, directory: Mutex<Option<Directory>>, leases: Mutex<Leases>, read_ts_floor_mu: Mutex<()>, clock: OnceCell<Arc<TsoServer>>, stopped: AtomicBool, pub(crate) schema_gate: tokio::sync::RwLock<()> }
 }
 fns! {
     fn tkey(t: &str, d: &str, n: &str) -> String { format!("{}:{}{}:{}{}", t.len(), t.to_ascii_lowercase(), d.len(), d.to_ascii_lowercase(), n.to_ascii_lowercase()) }
@@ -73,7 +73,8 @@ afns! {
     }
     async fn put_u64(eng: &dyn StorageEngine, k: &'static [u8], v: u64) -> DbResult<()> { put(eng, k, v.to_be_bytes().to_vec().into()).await }
     async fn load_u64(eng: &dyn StorageEngine, k: &[u8]) -> DbResult<u64> {
-        let Some(b) = eng.get_raw(k, eng.visible_lsn()).await? else { return Ok(0); };
+        let Some((lsn, b)) = eng.get_raw_with_ts(k, eng.visible_lsn()).await? else { return Ok(0); };
+        eng.ensure_external_read_durable(lsn).await?;
         Ok(u64::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid distributed watermark"))?))
     }
     async fn load_dir(eng: &dyn StorageEngine) -> DbResult<Directory> {
@@ -83,7 +84,16 @@ afns! {
         eng.ensure_external_read_durable(lsn).await?;
         serde_json::from_slice(&b).map_err(cor_err)
     }
-    async fn load_barrier(eng: &dyn StorageEngine) -> DbResult<(u64, u64)> { match eng.get_raw(LEASE_BARRIER, eng.visible_lsn()).await? { Some(b) => { let v = u128::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid lease barrier"))?); Ok(((v >> 64) as u64, v as u64)) } None => Ok((0, 0)) } }
+    async fn load_barrier(eng: &dyn StorageEngine) -> DbResult<(u64, u64)> {
+        match eng.get_raw_with_ts(LEASE_BARRIER, eng.visible_lsn()).await? {
+            Some((lsn, b)) => {
+                eng.ensure_external_read_durable(lsn).await?;
+                let v = u128::from_be_bytes(b.as_ref().try_into().map_err(|_| cor_err("invalid lease barrier"))?);
+                Ok(((v >> 64) as u64, v as u64))
+            }
+            None => Ok((0, 0)),
+        }
+    }
     async fn sync_barrier(eng: &dyn StorageEngine, reg: &mut Leases, now_ms: u64, ts: u64) -> DbResult<()> {
         let need = now_ms.saturating_add(ACCESS_TTL_SECS * 1000) > reg.persisted_until_ms || (ts > 0 && (reg.persisted_min_ts == 0 || ts < reg.persisted_min_ts)); ret_if!(!need, Ok(()));
         let (u, m) = (reg.persisted_until_ms.max(now_ms.saturating_add((ACCESS_TTL_SECS + 5) * 1000)), reg.pins.values().map(|v| v.0).chain(reg.requests.values().map(|r| r.0)).chain([reg.restored_min_ts, ts]).filter(|&v| v > 0).min().unwrap_or(0));
@@ -93,6 +103,36 @@ afns! {
         let sealed = load_u64(eng, SEALED_DDL).await?;
         bail_if!(id < sealed || (loading && id == sealed), conflict_err("obsolete DDL operation"));
         if !loading && id > sealed { put_u64(eng, SEALED_DDL, id).await?; }
+        Ok(())
+    }
+}
+impl CellControl {
+    pub(crate) async fn persist_read_ts_floor(
+        &self,
+        eng: &dyn StorageEngine,
+        ts: u64,
+    ) -> DbResult<()> {
+        let Some(lt) = eng.lock_table() else {
+            return Ok(());
+        };
+        let ts = ts.min(u64::MAX - 3);
+        lt.observe_ts(ts);
+        if ts == 0 || ts <= lt.persisted_read_ts_floor() {
+            return Ok(());
+        }
+        let _g = self.read_ts_floor_mu.lock().await;
+        if ts <= lt.persisted_read_ts_floor() {
+            return Ok(());
+        }
+        // Leap forward by 500ms for wall-clock GlobalTs so at most ~2 WAL writes/sec per Cell;
+        // persist exact `ts` for synthetic test timestamps (< 1<<28).
+        let target = if ts >= (1u64 << 28) {
+            ts.saturating_add(500u64 << 18).min(u64::MAX - 3)
+        } else {
+            ts
+        };
+        put_u64(eng, simpledb_storage::DIST_MAX_READ_TS_FLOOR_KEY, target).await?;
+        lt.set_persisted_read_ts_floor(target);
         Ok(())
     }
 }
@@ -217,7 +257,7 @@ impl CellControl {
                     when!(self.stopped.load(Ordering::SeqCst) => { srv.shutdown(); return Err(DbError::WriterFenced); });
                     return match cmd {
                         Control::Allocate(n, _) => { let (ts, c) = srv.allocate_batch(n).await?; Ok(DistRpcResp::Ok(ts.as_u64(), c as u64)) }
-                        Control::Advance(ts, _) => { srv.try_advance_at_least(GlobalTs(ts))?; Ok(DistRpcResp::Ok(0, 0)) }
+                        Control::Advance(ts, _) => { srv.advance_durable(GlobalTs(ts)).await?; Ok(DistRpcResp::Ok(0, 0)) }
                         _ => unreachable!(),
                     };
                 }

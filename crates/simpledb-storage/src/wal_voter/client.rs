@@ -105,9 +105,15 @@ impl Group {
             let mut t = self.log.tail.lock();
             bail_if!(t.fenced || seq <= t.indexed, E::WriterFenced);
             let off = (seq - t.indexed - 1) as usize;
-            when!(let Some(b) = t.entries.get(off) => return pick!(b == &bytes => Ok(true) ; Err(E::WriterFenced)));
+            when!(let Some(b) = t.entries.get(off) => {
+                bail_if!(b != &bytes, E::WriterFenced);
+                drop(t);
+                self.changes.send_if_modified(|cur| if seq > *cur { *cur = seq; true } else { false });
+                return Ok(true);
+            });
             ret_if!(off != t.entries.len() || off >= MAX_TAIL, Ok(false));
-            t.entries.push_back(bytes); drop(t); self.changes.send_replace(seq);
+            t.entries.push_back(bytes); drop(t);
+            self.changes.send_if_modified(|cur| if seq > *cur { *cur = seq; true } else { false });
             Ok(true)
         }
         pub(crate) async fn confirm(&self, seq: u64) -> R<()> {
@@ -368,5 +374,20 @@ mod tests {
             timeout(Duration::from_millis(100), confirm).await.unwrap(),
             Err(DbError::WriterFenced)
         ));
+    }
+
+    #[test]
+    fn inv_voter_watch_monotonic_out_of_order_stage() {
+        let group = Group::test_group(3, [0; 3]);
+        assert!(group.stage(3, 1, Bytes::from_static(b"wal1")).unwrap());
+        assert_eq!(*group.changes.borrow(), 1);
+        assert!(group.stage(3, 2, Bytes::from_static(b"wal2")).unwrap());
+        assert_eq!(*group.changes.borrow(), 2);
+        // Idempotent retry of earlier seq=1 must NEVER regress watch watermark from 2 back to 1.
+        assert!(group.stage(3, 1, Bytes::from_static(b"wal1")).unwrap());
+        assert_eq!(*group.changes.borrow(), 2);
+        // Higher seq advances the watch watermark normally.
+        assert!(group.stage(3, 3, Bytes::from_static(b"wal3")).unwrap());
+        assert_eq!(*group.changes.borrow(), 3);
     }
 }

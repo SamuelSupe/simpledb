@@ -361,7 +361,7 @@ pub fn exact_eq_cast_for_collation(d: &D, ty: &DT, col: C) -> Option<D> {
             return ok.then(|| D::String(eff.to_owned()));
         }
     }
-    if let DT::Enum(ms) = ty && let Some((i, m)) = ms.iter().enumerate()
+    if let DT::Enum(ms) = ty && !matches!(d, D::Bytes(_)) && let Some((i, m)) = ms.iter().enumerate()
         .find(|(_, m)| cmp_datum_collation(&D::String((*m).clone()), d, col) == Equal)
     { return Some(D::Enum((i + 1) as u16, m.clone())); }
     let c = d.cast_to(ty).ok()?;

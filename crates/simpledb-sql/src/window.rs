@@ -399,19 +399,70 @@ fns! {
         } else {
             let pcols: Vec<_> =
                 spec.partition_by.iter().map(|e| ex::expr_collation(e, scope)).collect();
-            let mut map = HashMap::<Vec<EqKey>, Vec<usize>>::new();
+            let mut pgroups: Vec<Vec<usize>> = Vec::new();
+            let mut pkeys: Vec<Vec<D>> = Vec::new();
+            let mut map = HashMap::<Vec<EqKey>, usize>::new();
+            let mut col_flags = vec![0u8; pcols.len()];
+            let mut exact = false;
             for (idx, row) in rows.iter().enumerate() {
                 (idx & 255 == 0).then(|| qos.check_deadline()).transpose()?;
-                let (mut pk, mut pkb) = (Vec::with_capacity(spec.partition_by.len()), 64u64);
-                for (e, &c) in spec.partition_by.iter().zip(&pcols) {
+                let (mut raw_k, mut pkb) = (Vec::with_capacity(spec.partition_by.len()), 64u64);
+                let mut hit_exact = false;
+                for (ci, e) in spec.partition_by.iter().enumerate() {
                     let d = ex::eval_expr(e, row, scope)?;
                     pkb = pkb.saturating_add(dbytes(&d));
-                    pk.push(EqKey::from_datum(&d, c));
+                    if pcols[ci].normalizes_keys() && matches!(d, D::Bytes(_) | D::Jsonb(_)) {
+                        hit_exact = true;
+                    }
+                    match d {
+                        D::Bytes(_) => col_flags[ci] |= 1,
+                        D::Enum(..) | D::Jsonb(_) => col_flags[ci] |= 2,
+                        _ => {}
+                    }
+                    if col_flags[ci] == 3 {
+                        hit_exact = true;
+                    }
+                    raw_k.push(d);
                 }
-                (!map.contains_key(&pk)).then(|| qos.try_alloc(pkb)).transpose()?;
-                map.entry(pk).or_default().push(idx);
+                if !exact && hit_exact {
+                    exact = true;
+                    map.clear();
+                    if pkeys.is_empty() && !pgroups.is_empty() {
+                        pkeys.reserve(pgroups.len());
+                        for g in &pgroups {
+                            let rep = &rows[g[0]];
+                            let mut k = Vec::with_capacity(spec.partition_by.len());
+                            for e in &spec.partition_by {
+                                k.push(ex::eval_expr(e, rep, scope)?);
+                            }
+                            pkeys.push(k);
+                        }
+                    }
+                }
+                let gidx = if exact {
+                    pkeys.iter().position(|ek| {
+                        ek.iter().zip(&raw_k).zip(&pcols)
+                            .all(|((a, b), &c)| ex::cmp_datum_collation(a, b, c) == Equal)
+                    })
+                } else {
+                    let pk: Vec<EqKey> = raw_k.iter().zip(&pcols).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+                    if let Some(&gi) = map.get(&pk) {
+                        Some(gi)
+                    } else {
+                        map.insert(pk, pgroups.len());
+                        None
+                    }
+                };
+                match gidx {
+                    Some(gi) => pgroups[gi].push(idx),
+                    None => {
+                        qos.try_alloc(pkb)?;
+                        if exact { pkeys.push(raw_k); }
+                        pgroups.push(vec![idx]);
+                    }
+                }
             }
-            map.into_values().collect()
+            pgroups
         };
         let os: Vec<OrderSpec> = spec.order_by.iter().map(|o| (
             !matches!(o.options.sort, Some(OrderBySort::Desc)),
@@ -536,14 +587,45 @@ fns! {
                     } else { Sem(format!("{fname} requires argument")) })?;
                     go!(cont !cnt_op && !is_dist && cx.fast_int(avg, vs, &fmask, &mut out)?);
                     let (mut wide, mut items) = (false, Vec::with_capacity(vs.len()));
+                    let exact_dist = is_dist
+                        && ((a0_col.normalizes_keys()
+                            && vs.iter().any(|v| matches!(v, D::Bytes(_) | D::Jsonb(_))))
+                            || (vs.iter().any(|v| matches!(v, D::Bytes(_)))
+                                && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_)))));
+                    let mut eq_classes: Vec<D> = Vec::new();
+                    let mut class_key = |v: &D| -> EqKey {
+                        if let Some(id) = eq_classes
+                            .iter()
+                            .position(|c| ex::cmp_datum_collation(c, v, a0_col) == Equal)
+                        {
+                            EqKey::Val(D::Int64(id as i64))
+                        } else {
+                            let id = eq_classes.len() as i64;
+                            eq_classes.push(v.clone());
+                            EqKey::Val(D::Int64(id))
+                        }
+                    };
                     for (p, v) in vs.iter().enumerate() {
                         (p & 255 == 0).then(|| qos.check_deadline()).transpose()?;
                         let it = if !inc(p) {
                             None
                         } else if cnt_op {
-                            (!v.is_null()).then(|| (EqKey::from_datum(v, a0_col), WinNum::CountOnly))
+                            (!v.is_null()).then(|| {
+                                let k = if exact_dist { class_key(v) } else { EqKey::from_datum(v, a0_col) };
+                                (k, WinNum::CountOnly)
+                            })
                         } else {
-                            parse_win_num(v, is_dist, a0_col, &mut wide)
+                            parse_win_num(v, is_dist && !exact_dist, a0_col, &mut wide).map(|(k, wn)| {
+                                if exact_dist {
+                                    let eff = match v {
+                                        D::Jsonb(j) if j.as_ref().object_len().is_none() && j.as_ref().array_len().is_none() => Some(j.as_ref().to_datum()),
+                                        _ => None,
+                                    };
+                                    (class_key(eff.as_ref().unwrap_or(v)), wn)
+                                } else {
+                                    (k, wn)
+                                }
+                            })
                         };
                         if it.is_some() { qos.try_alloc(dbytes(v))?; }
                         items.push(it);
@@ -593,8 +675,8 @@ fns! {
             (true, true) => return Equal,
             (true, false) => (Less, nf.unwrap_or(asc)),
             (false, true) => (Greater, nf.unwrap_or(asc)),
-            // BUG-99 / BUG-105: delegate to `cmp_datum_collation` for BOOL/INT/ENUM/CI/PAD SPACE.
-            (false, false) => (ex::cmp_datum_collation(va, vb, col), asc),
+            // BUG-99 / BUG-105 / R6-Q6: strict total order for sort_by and peer grouping.
+            (false, false) => (ex::cmp_datum_sort(va, vb, col), asc),
         };
         if fwd { o } else { o.reverse() }
     };

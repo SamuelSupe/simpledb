@@ -375,6 +375,72 @@ async fn cross_table_commit_survives_missing_second_phase() {
     c.shutdown().await;
 }
 
+
+// A and B have identical primary-key bytes. Only A owns the primary lock.
+// An expired secondary on B must follow A, even while another operation
+// encounters A's lock in a request spanning both tables.
+async fn same_key_in_two_tables(join: bool) {
+    let c = ThreeCellCluster::start(false, false).await;
+    let d = c.router.state.dist.as_ref().unwrap();
+    for table in ["aa", "bb"] {
+        c.query(&format!("CREATE TABLE {table}(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3 PARTITION GROUP 'ledger'")).await;
+        c.query(&format!("INSERT INTO {table} VALUES (1,100),(2,100)")).await;
+    }
+    let other = begin(&c).await;
+    if !join {
+        for table in ["aa", "bb"] {
+            assert_eq!(tx(&c, &other, &format!("UPDATE {table} SET v=0 WHERE id=1")).await.0,200);
+        }
+    }
+    let locate = |name: &str, id:i64| {
+        let m = d.catalog.get_cached("default","default",name).unwrap();
+        let spec = m.schema.partition.as_ref().unwrap();
+        let pid = spec.route_values(&[Datum::Int64(id)]).unwrap();
+        (simpledb_router::dist_txn::meta_target(&m), pid, spec.placement_for(pid).unwrap().cell_id.clone(),
+        encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)])))
+    };
+    let (ta,pid,cell,pk) = locate("aa",1);
+    assert_eq!(cell,locate("bb",1).2);
+    assert_ne!(cell,locate("bb",2).2);
+    let sts = d.tso.allocate().await.unwrap().as_u64();
+    let ptr = simpledb_router::dist_txn::primary_reference(&ta,&cell,&pk).unwrap();
+    for (table,id,v) in [("aa",1,70),("bb",1,110),("bb",2,120)] {
+        let (target,_,cid,key)=locate(table,id);
+        let req=DistRpcReq::ExecPrewrite(ExecPrewriteReq{
+            target,expected_epoch:1,start_ts:sts,primary_partition:pid,
+            primary_key:if table=="aa"{pk.clone()}else{ptr.clone()},
+            ttl_ms:if table=="aa"{60_000}else{10},use_async_commit:false,secondaries:vec![],
+            min_commit_ts:sts+1,is_1pc:false,
+            op:DistWriteOp::SqlStatements(vec![(format!("UPDATE {table} SET v={v} WHERE id={id}"),vec![])]),
+        });
+        assert!(matches!(d.rpc_cell(&cid,&req).await.unwrap(),DistRpcResp::Prewritten(_,_,_,ks) if ks==[key]));
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    if join {
+        let (code,result)=c.query_raw("SELECT a.v,b.v FROM aa a JOIN bb b ON a.id=b.id ORDER BY a.id").await;
+        assert!(matches!(code,200|408|409),"{result}");
+        assert_eq!(finish(&c,&other,"rollback").await,200);
+    } else {
+        assert!(matches!(finish(&c,&other,"commit").await,408|409));
+    }
+    let cts=d.tso.allocate().await.unwrap().as_u64();
+    d.rpc_cell(&cell,&DistRpcReq::Commit2pc(ta,sts,cts,vec![pk],true)).await.unwrap();
+    // Leave both B locks to ordinary read recovery.
+    assert_eq!(c.query("SELECT v FROM aa ORDER BY id").await["rows"],json!([[70],[100]]));
+    assert_eq!(c.query("SELECT v FROM bb ORDER BY id").await["rows"],json!([[110],[120]]));
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_batch_resolves_only_the_blocking_table() {
+    same_key_in_two_tables(false).await;
+}
+
+#[tokio::test]
+async fn colocated_join_resolves_only_the_blocking_table() {
+    same_key_in_two_tables(true).await;
+}
+
 #[tokio::test]
 async fn split_fences_pending_insert() {
     let c = ThreeCellCluster::start(true, false).await;

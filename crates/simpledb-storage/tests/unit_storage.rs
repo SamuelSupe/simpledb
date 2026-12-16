@@ -147,6 +147,100 @@ async fn flush_compaction_mvcc_gc_and_tenant_drop() {
 }
 
 #[tokio::test]
+async fn missing_mvcc_data_fails_point_scan_and_history_reads() -> DbResult<()> {
+    use simpledb_common::codec::{
+        encode_mvcc_data_key, encode_mvcc_row_logical_key, encode_mvcc_write_table_prefix, prefix_end,
+    };
+    use simpledb_storage::percolator::MVCC_INLINE_VALUE_THRESHOLD;
+    use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = PrimaryStorage::open(test_cfg(tmp.path())).await?;
+    let mvcc = PercolatorStorage::new(store.clone());
+    let (tid, table, start) = (1, 2, 10);
+    let first = encode_mvcc_row_logical_key(b"a");
+    let broken = encode_mvcc_row_logical_key(b"b");
+    let value = Bytes::from(vec![7; MVCC_INLINE_VALUE_THRESHOLD + 1]);
+    let puts = [&first, &broken]
+        .into_iter()
+        .map(|key| PercolatorMutation {
+            logical_key: key.clone(),
+            kind: MutationKind::Put(value.clone()),
+        })
+        .collect();
+    let commit = mvcc.commit_1pc(tid, table, start, puts).await?;
+    let read = commit + 1;
+    assert_eq!(
+        mvcc.mvcc_get_versioned(tid, table, &broken, read).await?,
+        Some((commit, value.clone()))
+    );
+
+    // Leave the committed write intact and remove only its external payload.
+    let key = encode_mvcc_data_key(tid, table, &broken, start);
+    store
+        .commit_batch(tid, vec![WriteOp::Delete { key }], Durability::Sync)
+        .await?;
+    store.set_global_gc_safepoint(commit);
+    assert!(matches!(
+        mvcc.mvcc_get_versioned(tid, table, &broken, read).await,
+        Err(DbError::Corruption(_))
+    ));
+    assert!(matches!(
+        mvcc.row_history_page(tid, table, read, read + 1, None).await,
+        Err(DbError::Corruption(_))
+    ));
+    let lo = encode_mvcc_write_table_prefix(tid, table);
+    let hi = prefix_end(&lo).unwrap();
+    let mut seen = Vec::new();
+    let scan = mvcc
+        .mvcc_visit_puts(tid, table, &lo, &hi, read, |k, v| {
+            seen.push((Bytes::copy_from_slice(k), v.clone()));
+            Ok(true)
+        })
+        .await;
+    assert!(matches!(scan, Err(DbError::Corruption(_))));
+    assert_eq!(seen, [(first.clone(), value.clone())]);
+    // A LIMIT that stops on the first row never consumes the broken reference.
+    mvcc.mvcc_visit_puts(tid, table, &lo, &hi, read, |_, _| Ok(false))
+        .await?;
+
+    // Advance GC during delivery, before the missing reference is consumed.
+    let scan = mvcc
+        .mvcc_visit_puts(tid, table, &lo, &hi, read, |_, _| {
+            store.set_global_gc_safepoint(read);
+            Ok(true)
+        })
+        .await;
+    assert!(matches!(scan, Err(DbError::TransactionAborted(_))));
+    assert!(matches!(
+        mvcc.mvcc_get(tid, table, &broken, read).await,
+        Err(DbError::TransactionAborted(_))
+    ));
+    assert!(matches!(
+        mvcc.row_history(tid, table, read, read + 1, usize::MAX).await,
+        Err(DbError::TransactionAborted(_))
+    ));
+
+    let delete = PercolatorMutation {
+        logical_key: broken.clone(),
+        kind: MutationKind::Delete,
+    };
+    let deleted = mvcc.commit_1pc(tid, table, read + 2, vec![delete]).await?;
+    assert_eq!(mvcc.mvcc_get(tid, table, &broken, deleted).await?, None);
+    let rows = mvcc.row_history(tid, table, deleted, deleted, usize::MAX).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!((&rows[1].key, &rows[1].value), (&broken, &None));
+    let mut visible = Vec::new();
+    mvcc.mvcc_visit_puts(tid, table, &lo, &hi, deleted, |k, _| {
+        visible.push(Bytes::copy_from_slice(k));
+        Ok(true)
+    })
+    .await?;
+    assert_eq!(visible, [first]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn point_snapshots_across_overlapping_files_and_split_versions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(tmp.path());

@@ -252,15 +252,36 @@ fn extract_max_execution_time_hint(sql: &str) -> Option<u64> => {
         r[..r.find(')')?].trim().parse().ok()
     })
 };
+fn next_is_lparen(mut peek: SqlLexer<'_>) -> bool => {
+    while let Some((k, _, _)) = peek.next_raw() {
+        g!(c k == b'h');
+        return k == b'(';
+    }
+    false
+};
 fn query_requires_writer(mut w: SqlLexer<'_>, with: bool) -> bool => {
-    let (mut p, eq) = ([""; 3], str::eq_ignore_ascii_case);
-    while let Some((_, _, t, punct, qual)) = w.next_word() {
-        let _ = punct.then(|| p = [""; 3]);
-        g!(c qual);
+    let (mut p, mut qual, eq) = ([""; 3], false, str::eq_ignore_ascii_case);
+    while let Some((k, s, e)) = w.next_raw() {
+        g!(c k == b'h');
+        if k == b'q' {
+            let raw = &w.0[s..e];
+            g!(r raw.starts_with('`') && is_writer_fn(&unquote_ident(raw)) && next_is_lparen(SqlLexer(w.0, w.1, w.2)) => true);
+            (p, qual) = ([""; 3], false);
+            continue;
+        }
+        if k != b'w' {
+            (p, qual) = ([""; 3], k == b'.');
+            continue;
+        }
+        let t = &w.0[s..e];
+        g!(r is_writer_fn(t) && next_is_lparen(SqlLexer(w.0, w.1, w.2)) => true);
+        let was_qual = qual;
+        qual = false;
+        g!(c was_qual);
         let dml = with && ["INSERT", "UPDATE", "DELETE", "REPLACE"].iter().any(|k| eq(t, k));
         let fl = eq(p[2], "FOR") && (eq(t, "UPDATE") || eq(t, "SHARE"));
         let sm = eq(p[0], "LOCK") && eq(p[1], "IN") && eq(p[2], "SHARE") && eq(t, "MODE");
-        g!(r is_writer_fn(t) || dml || fl || sm => true);
+        g!(r dml || fl || sm => true);
         p = [p[1], p[2], t];
     }
     false
@@ -723,8 +744,15 @@ pub fn classify_sql(sql: &str) -> StatementKind => {
     if sql.contains(';') {
         let mut ps = statement_slices(sql);
         if let (Some(a), Some(b)) = (ps.next(), ps.next()) {
-            let ok = |s| matches!(classify_single(s), K::ReadOnly | K::UseDatabase);
-            return [K::Write, K::ReadOnly][usize::from(ok(a) && ok(b) && ps.all(ok))];
+            let (mut any_ddl, mut all_ro) = (false, true);
+            for s in [a, b].into_iter().chain(ps) {
+                match classify_single(s) {
+                    K::ReadOnly | K::UseDatabase => {}
+                    K::Ddl => { any_ddl = true; all_ro = false; }
+                    _ => all_ro = false,
+                }
+            }
+            return if any_ddl { K::Ddl } else if all_ro { K::ReadOnly } else { K::Write };
         }
     }
     classify_single(sql)

@@ -60,6 +60,20 @@ pub trait GlobalCatalogStore: Send + Sync {
     async fn alloc_global_table_id(&self) -> DbResult<TableId>;
     async fn get_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<Option<GlobalTableMeta>>;
     async fn list_all_tables(&self) -> DbResult<Vec<GlobalTableMeta>>;
+    /// Atomically read `(schema_version, published_tables)` at a single consistent point.
+    async fn snapshot(&self) -> DbResult<(u64, Vec<GlobalTableMeta>)> {
+        for _ in 0..16 {
+            let v1 = self.schema_version().await?;
+            let ts = self.list_all_tables().await?;
+            let v2 = self.schema_version().await?;
+            if v1 == v2 {
+                return Ok((v1, ts));
+            }
+        }
+        Err(DbError::ServerBusy(
+            "concurrent catalog updates during snapshot".into(),
+        ))
+    }
     async fn upsert_table(&self, meta: GlobalTableMeta) -> DbResult<GlobalTableMeta>;
     async fn delete_table(&self, t: &str, d: &str, tbl: &str) -> DbResult<bool>;
     async fn get_gc_safepoint(&self) -> DbResult<GlobalGcSafePoint>;
@@ -169,7 +183,7 @@ impl Default for MemoryGlobalCatalog {
     fn default() -> Self {
         Self {
             version: AtomicU64::new(0),
-            next_id: AtomicU32::new(100_000),
+            next_id: AtomicU32::new((1u32 << 31) + 1),
             tables: RwLock::default(),
             gc: RwLock::default(),
             refs: RwLock::default(),
@@ -186,11 +200,12 @@ impl MemoryGlobalCatalog {
 }
 impl_gc_store! { MemoryGlobalCatalog; self;
     schema_version() -> u64 => Ok(self.version.load(Ordering::Acquire));
-    alloc_global_table_id() -> TableId => Ok(self.next_id.fetch_add(1, Ordering::AcqRel));
+    alloc_global_table_id() -> TableId => self.next_id.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(1)).map_err(|_| DbError::DataOutOfRange("distributed table ID overflow".into()));
     get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => Ok(lookup_key(&self.tables.read(), t, d, tbl).cloned());
     list_all_tables() -> Vec<GlobalTableMeta> => Ok(self.tables.read().values().cloned().collect());
+    snapshot() -> (u64, Vec<GlobalTableMeta>) => { let g = self.tables.read(); Ok((self.version.load(Ordering::Acquire), g.values().cloned().collect())) };
     upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let mut g = self.tables.write(); m.schema_version = self.version.fetch_add(1, Ordering::AcqRel) + 1; m.updated_at_ms = now_unix_ms(); g.insert(fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), m.clone()); Ok(m) };
-    delete_table(t: &str, d: &str, tbl: &str) -> bool => { let ok = self.tables.write().remove(&fmt_key(t, d, tbl)).is_some(); if ok { self.version.fetch_add(1, Ordering::AcqRel); } Ok(ok) };
+    delete_table(t: &str, d: &str, tbl: &str) -> bool => { let mut g = self.tables.write(); let ok = g.remove(&fmt_key(t, d, tbl)).is_some(); if ok { self.version.fetch_add(1, Ordering::AcqRel); } Ok(ok) };
     get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.gc.read().clone());
     advance_gc_safepoint(ts: u64) -> GlobalGcSafePoint => { let mut g = self.gc.write(); bump_gc(&mut g, ts); Ok(g.clone()) };
     add_s3_sst_ref(r: &str, c: &str) -> usize => Ok(self.edit_ref(r, c, true));
@@ -317,6 +332,7 @@ impl_gc_store! { EtcdGlobalCatalog; self;
     alloc_global_table_id() -> TableId => self.cas(&self.k("next_table_id"), |c| { let n = c.map_or(0, parse_u64).max(1 << 31).checked_add(1).filter(|&v| v <= u32::MAX as u64).ok_or_else(|| DbError::DataOutOfRange("distributed table ID overflow".into()))?; Ok((Some(n.to_string().into_bytes()), n as TableId)) }).await;
     get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => Ok(self.published_tables(self.tk(t, d, tbl), false).await?.pop());
     list_all_tables() -> Vec<GlobalTableMeta> => self.published_tables(self.k("tables/"), true).await;
+    snapshot() -> (u64, Vec<GlobalTableMeta>) => self.published_tables_with_version(self.k("tables/"), true).await;
     upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name); let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into()); Ok(self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap()) };
     delete_table(t: &str, d: &str, tbl: &str) -> bool => { let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}")); Ok(self.mutate_table_cas(&tk, true, err, |_| Ok((TxnOp::delete(tk.as_str(), None), ()))).await?.is_some()) };
     get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.get_raw(&self.k("gc/safepoint"), false).await?.first().and_then(|b| dec_json(b).ok()).unwrap_or_default());
@@ -367,7 +383,7 @@ impl GlobalCatalogCache {
         pub fn has_tables_for_tenant(tenant: &str) -> bool => self.snap.read().values().any(|m| m.tenant_slug.eq_ignore_ascii_case(tenant));
         pub fn cached_tables() -> Vec<Arc<GlobalTableMeta>> => self.snap.read().values().cloned().collect();
         pub fn get_cached(t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> => lookup_key(&self.snap.read(), t, d, tbl).cloned();
-        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().is_empty()) { return Ok(ver); } let map = self.store.list_all_tables().await?.into_iter().map(|m| (fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), Arc::new(m))).collect(); *self.snap.write() = Arc::new(map); self.version.store(ver, Ordering::Release); Ok(ver) };
+        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().is_empty()) { return Ok(ver); } let (snap_ver, tables) = self.store.snapshot().await?; let map = tables.into_iter().map(|m| (fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), Arc::new(m))).collect(); *self.snap.write() = Arc::new(map); self.version.store(snap_ver, Ordering::Release); Ok(snap_ver) };
         pub async fn upsert_and_cache(meta: GlobalTableMeta) -> DbResult<Arc<GlobalTableMeta>> => { let _u = self.update.lock().await; let s = self.store.upsert_table(meta).await?; let (ver, k, arc) = (s.schema_version, fmt_key(&s.tenant_slug, &s.db_name, &s.schema.name), Arc::new(s)); self.patch_snap(Some(ver), |m| { m.insert(k, arc.clone()); }); Ok(arc) };
         pub async fn delete_and_evict(t: &str, d: &str, tbl: &str) -> DbResult<bool> => { let _u = self.update.lock().await; let ok = self.store.delete_table(t, d, tbl).await?; let sv = if ok { self.store.schema_version().await.ok() } else { None }; self.patch_snap(sv, |m| { m.remove(&fmt_key(t, d, tbl)); }); Ok(ok) };
     }

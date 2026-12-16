@@ -113,7 +113,10 @@ def_fns! {
             async move { s.get(&p).await?.map(|r| Mf::decode(&r).map(|m| (p, m))).transpose() }
         }).await?;
         let best = dec.into_iter().max_by(|(pa, ma), (pb, mb)| {
-            (ma.writer_epoch, ma.manifest_id, pa.as_str()).cmp(&(mb.writer_epoch, mb.manifest_id, pb.as_str()))
+            // For the same `(writer_epoch, manifest_id)`, prefer the earliest ULID
+            // (the first uploader is the CAS winner; later ULIDs are failed retries).
+            (ma.writer_epoch, ma.manifest_id, std::cmp::Reverse(pa.as_str()))
+                .cmp(&(mb.writer_epoch, mb.manifest_id, std::cmp::Reverse(pb.as_str())))
         });
         if let Some((p, m)) = best {
             let ok = weps.contains(&m.writer_epoch)

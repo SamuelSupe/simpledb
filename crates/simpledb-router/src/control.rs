@@ -71,8 +71,8 @@ afns! {
 structs! {
     pub struct Bootstrap { pub(crate) sharded_replay: AtomicBool, pub(crate) observed_ts: AtomicU64, pub etcd: Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>, pub directory: Arc<RouterDirectory>, pub client: reqwest::Client, pub(crate) tso_client: reqwest::Client, pub token: Option<String> }
     pub struct Access { pub pending: bool, pub(crate) copying: Option<Arc<DdlJob>>, heartbeat: std::sync::OnceLock<tokio::task::AbortHandle>, pub version: u64, owner: Arc<Bootstrap>, key: Option<String> }
-    struct EnterGuard { owner: Arc<Bootstrap>, key: Option<String> }
-    pub struct RouterClock { pub bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, current: RwLock<Option<Arc<TsoBatchClient>>>, elect: tokio::sync::Mutex<()>, stopped: AtomicBool }
+    pub(crate) struct EnterGuard { owner: Arc<Bootstrap>, key: Option<String> }
+    pub struct RouterClock { pub bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, election: Option<(EtcdConfig, String)>, current: RwLock<Option<Arc<TsoBatchClient>>>, elect: tokio::sync::Mutex<Option<std::time::Instant>>, stopped: AtomicBool }
 }
 fns! {
     pub(crate) fn build_tso_client(ctls: Option<&ClientTlsConfig>) -> DbResult<reqwest::Client> {
@@ -110,11 +110,19 @@ fns! {
         RouterClock { bootstrap, cfg, election, current: RwLock::new(None), elect: Default::default(), stopped: AtomicBool::new(false) }
     }
 }
+impl EnterGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.key = None;
+    }
+}
 impl Drop for EnterGuard {
     fns! { fn drop(&mut self) { if let Some(key) = self.key.take() { spawn_leave(self.owner.clone(), key); } } }
 }
 
 impl Bootstrap {
+    pub(crate) fn leave_on_drop(self: &Arc<Self>, key: String) -> EnterGuard {
+        EnterGuard { owner: self.clone(), key: Some(key) }
+    }
     afns! {
         pub(crate) async fn call(&self, cmd: Control) -> DbResult<DistRpcResp> {
             if let Some(st) = &self.etcd {
@@ -308,14 +316,21 @@ impl RouterClock {
             self.stopped.store(true, Ordering::Release);
             if let Some(c) = self.current.write().take() { c.shutdown(); }
         }
+        fn uses_external_tso(&self) -> bool {
+            self.election.is_some() || matches!(self.cfg.tso_mode, TsoMode::Remote { .. })
+        }
         fn local_mode(&self) -> DbResult<Option<Arc<TsoServer>>> {
             bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
-            self.current.read().as_ref().map(|c| c.local_server().cloned().ok_or_else(|| DbError::TsoUnavailable("router is not TSO leader".into()))).transpose()
+            match self.current.read().as_ref() {
+                Some(c) => c.local_server().cloned().ok_or_else(|| DbError::TsoUnavailable("router is not TSO leader".into())).map(Some),
+                None if self.uses_external_tso() => Err(DbError::TsoUnavailable("router is not TSO leader".into())),
+                None => Ok(None),
+            }
         }
     }
     afns! {
         pub async fn allocate_batch_local(&self, n: u32) -> DbResult<(GlobalTs, u32)> { let n = n.clamp(1, 65_536); if let Some(s) = self.local_mode()? { s.allocate_batch(n).await } else { Ok((GlobalTs(self.bootstrap.number(Control::Allocate(n, self.cfg.tso_window_ms)).await?), n)) } }
-        pub async fn try_advance_local(&self, ts: u64) -> DbResult<()> { if let Some(s) = self.local_mode()? { s.try_advance_at_least(GlobalTs(ts)) } else { self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ()) } }
+        pub async fn try_advance_local(&self, ts: u64) -> DbResult<()> { if let Some(s) = self.local_mode()? { s.advance_durable(GlobalTs(ts)).await } else { self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ()) } }
         pub async fn start(bootstrap: Arc<Bootstrap>, cfg: DistributedConfig, ec: Option<EtcdConfig>, url: String) -> DbResult<Self> {
             let remote = match &cfg.tso_mode { TsoMode::Remote { endpoints } => endpoints.first().cloned(), _ => None };
             let clock = mk_clock(bootstrap, cfg, ec.filter(|_| remote.is_none()).map(|e| (e, url)));
@@ -332,7 +347,10 @@ impl RouterClock {
             for attempt in 0..2 {
                 let cli = self.current.read().clone();
                 bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
-                let Some(c) = cli else { return Ok((GlobalTs(self.bootstrap.number(Control::Allocate(n, self.cfg.tso_window_ms)).await?), n)); };
+                let Some(c) = cli else {
+                    bail_if!(self.uses_external_tso(), DbError::TsoUnavailable("no TSO leader".into()));
+                    return Ok((GlobalTs(self.bootstrap.number(Control::Allocate(n, self.cfg.tso_window_ms)).await?), n));
+                };
                 let res = if n == 1 { c.allocate().await.map(|t| (t, 1)) } else { c.allocate_batch(n).await };
                 ret_if!(res.is_ok() || self.election.is_none() || attempt > 0, res);
                 self.discover(Some(&c)).await?;
@@ -340,21 +358,47 @@ impl RouterClock {
             Err(DbError::TsoUnavailable("no TSO leader".into()))
         }
         pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> {
-            let Some(c) = self.current.read().clone() else { return self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ()); };
+            let cli = self.current.read().clone();
+            bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
+            let Some(c) = cli else {
+                bail_if!(self.uses_external_tso(), DbError::TsoUnavailable("no TSO leader".into()));
+                return self.bootstrap.number(Control::Advance(ts, self.cfg.tso_window_ms)).await.map(|_| ());
+            };
             let res = c.try_advance_at_least(ts).await;
             ret_if!(res.is_ok() || self.election.is_none() || matches!(res, Err(DbError::SemanticError(_))), res);
             self.discover(Some(&c)).await?;
+            bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into()));
             let cli = self.current.read().clone().ok_or_else(|| DbError::TsoUnavailable("router stopped".into()))?;
             cli.try_advance_at_least(ts).await
         }
         async fn discover(&self, old: Option<&Arc<TsoBatchClient>>) -> DbResult<()> {
-            let _lock = self.elect.lock().await;
-            if let Some(c) = self.current.read().as_ref() && old.is_some_and(|o| !Arc::ptr_eq(o, c)) { return Ok(()); }
+            let mut last = self.elect.lock().await;
+            if let Some(c) = self.current.read().as_ref() {
+                if old.is_some_and(|o| !Arc::ptr_eq(o, c)) {
+                    return Ok(());
+                }
+                // R6-D4: Never attempt to re-elect over our own healthy, unfenced local TSO leader.
+                if old.is_some() && c.local_server().is_some_and(|s| !s.is_fenced()) {
+                    return Err(DbError::TsoUnavailable("local TSO leader transient failure".into()));
+                }
+            }
+            if old.is_some() && last.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+                return Err(DbError::TsoUnavailable("TSO leader rediscovery throttled".into()));
+            }
             let Some((ec, url)) = &self.election else { return Err(DbError::TsoUnavailable("no TSO election".into())); };
+            *last = Some(std::time::Instant::now());
             let next = match EtcdTsoBackend::connect(ec, url, 6).await {
                 Ok(b) => Arc::new(TsoBatchClient::from_local(TsoServer::start(b, self.cfg.tso_window_ms).await?, self.cfg.tso_batch_wait_us)),
                 Err(e) => match EtcdTsoBackend::read_leader_url(ec).await? {
-                    Some(addr) if addr != *url => self.remote(addr),
+                    Some(addr) if addr != *url => {
+                        let norm = addr.trim_end_matches('/');
+                        // R6-D4: Reuse existing TsoBatchClient when leader URL has not changed
+                        // instead of churning batcher tasks and waking waiters against the same dead URL.
+                        if self.current.read().as_ref().and_then(|c| c.remote_endpoint()) == Some(norm) {
+                            return Err(DbError::TsoUnavailable(format!("TSO leader {addr} unreachable")));
+                        }
+                        self.remote(addr)
+                    }
                     _ => return Err(e),
                 },
             };

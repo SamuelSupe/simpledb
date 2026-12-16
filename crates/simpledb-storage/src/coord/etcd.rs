@@ -208,8 +208,15 @@ impl EtcdLeaseBackend {
         }
         fn stop_keeper(&self, lid: i64) { self.keepers.lock().remove(&lid); }
         async fn claim_term_impl(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> R<Option<Cl>> {
-            let (ttl_ms, mut cli, claimed_at) = (ttl_ms.max(2_000), self.client.clone(), Instant::now());
-            let lid = cli.lease_grant(ttl_ms.div_ceil(1000).max(2) as i64, None).await.map_err(|e| map_err("lease_grant", e))?.id();
+            let (req_ttl_ms, mut cli, claimed_at) = (ttl_ms.max(2_000), self.client.clone(), Instant::now());
+            let grant = cli.lease_grant(req_ttl_ms.div_ceil(1000).max(2) as i64, None).await.map_err(|e| map_err("lease_grant", e))?;
+            let lid = grant.id();
+            let granted_ttl_ms = (grant.ttl().max(0) as u64).saturating_mul(1000);
+            if granted_ttl_ms < 1_000 {
+                let _ = cli.lease_revoke(lid).await;
+                return Err(sto(format!("etcd granted invalid lease ttl {}s", grant.ttl())));
+            }
+            let ttl_ms = req_ttl_ms.min(granted_ttl_ms);
             let res: R<Option<Cl>> = async {
                 let (tk, ck, lk) = (self.keys.term(), self.keys.claim(), self.keys.leader());
                 let (ct, trev) = kv_u64(&etcd_get(&cli, tk.as_str(), None, "get ha/term").await?);
@@ -258,6 +265,9 @@ impl LeaseBackend for EtcdLeaseBackend {
         ttl: u64,
     ) -> R<Option<Cl>> {
         self.claim_term_impl(lid, url, ep, ttl).await
+    }
+    fn stop_keeper_sync(&self, c: &Cl) {
+        when!(let Some(lid) = c.backend_lease_id => self.stop_keeper(lid));
     }
     async fn publish_lease(&self, c: &mut Cl) -> R<bool> {
         self.publish_lease_impl(c).await

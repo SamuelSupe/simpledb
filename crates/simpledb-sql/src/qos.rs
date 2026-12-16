@@ -75,8 +75,10 @@ impl QueryQos {
             let (q, f, s) = (&tenant.quota, 64u64 << 10, tenant.tenant_slug.clone());
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
             let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s));
-            let (deadline, statement_micros) =
-                (Instant::now() + timeout, chrono::Utc::now().timestamp_micros());
+            let now = Instant::now();
+            let capped = timeout.min(Duration::from_secs(86_400));
+            let deadline = now.checked_add(capped).unwrap_or(now);
+            let statement_micros = chrono::Utc::now().timestamp_micros();
             Self { deadline, statement_micros, mem }
         };
         pub fn mem_tracker() -> Arc<QosMemTracker> => self.mem.clone();

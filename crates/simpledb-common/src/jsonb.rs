@@ -434,6 +434,7 @@ fn validate_node(s: &[u8], depth: usize) -> DbResult<usize> {
                     (prev, cursor) = (Some(k), ke);
                 }
             }
+            ensure!(cnt == 0 || depth < MAX_JSONB_DEPTH => cor("jsonb exceeds max depth"));
             for i in 0..cnt {
                 let ep = vdir + i * 5;
                 if !matches!(body[ep], TAG_NULL | TAG_FALSE | TAG_TRUE | TAG_INT32) {

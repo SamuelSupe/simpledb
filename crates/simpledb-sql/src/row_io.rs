@@ -417,18 +417,33 @@ fn compiled_eval(s: &Schema) -> DbResult<Arc<CompiledEval>> => {
     LAST.with(|c| *c.borrow_mut() = Some((key, v.clone())));
     Ok(v)
 };
-fn eval_gen_cols(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>) -> DbResult<()> => {
+fn eval_gen_cols_inner(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>, best_effort: bool) -> DbResult<()> => {
     let has_v = |c: &Col| c.generated.as_ref().is_some_and(|g| !g.stored);
     go!(ret go!(iff virt => !s.columns.iter().any(has_v), !s.has_generated_columns()) => Ok(()));
     let ce = compiled_eval(s)?;
     for &(i, stored, ref expr) in &ce.1 {
         go!(cont (virt && stored) || !m.is_none_or(|k| k.get(i).copied().unwrap_or(true)));
         let c = &s.columns[i];
-        let v = cast_column(&eval_expr(expr, row, &ce.0)?, c)?;
-        go!(bail !virt && !c.nullable && v.is_null() => DbError::NotNullViolation(c.name.clone()));
+        let v = match eval_expr(expr, row, &ce.0).and_then(|raw| cast_column(&raw, c)) {
+            Ok(v) => v,
+            Err(_) if best_effort => continue,
+            Err(e) => return Err(e),
+        };
+        if !virt && !c.nullable && v.is_null() {
+            if best_effort {
+                continue;
+            }
+            return Err(DbError::NotNullViolation(c.name.clone()));
+        }
         row[i] = v;
     }
     Ok(())
+};
+fn eval_gen_cols(s: &Schema, row: &mut Row, virt: bool, m: Option<&[bool]>) -> DbResult<()> => {
+    eval_gen_cols_inner(s, row, virt, m, false)
+};
+pub(crate) fn populate_generated_columns_best_effort(s: &Schema, row: &mut Row) -> () => {
+    let _ = eval_gen_cols_inner(s, row, false, None, true);
 };
 async fn finish_row(r: RdCtx<'_>, d: DecRow, k: Option<&[bool]>, m: BRM) -> DbResult<Row> => {
     let ((c, tx, s, epk), (mut row, blobs)) = (r, d);
@@ -484,7 +499,9 @@ pub(crate) fn canonicalize_functional_datum(val: D) -> D => {
         } else {
             Decimal::try_from(f).ok()
                 .filter(|&d| CanonicalNum::from_decimal(d) == CanonicalNum::from_f64(f))
-                .map_or(D::Float64(f), |d| D::Decimal(d.normalize()))
+                .map(|d| D::Decimal(d.normalize()))
+                .or_else(|| bigdecimal::BigDecimal::try_from(f).ok().map(|bd| D::WideDecimal(bd.normalized())))
+                .unwrap_or(D::Float64(f))
         },
         D::WideDecimal(d) => match D::exact_decimal(d.normalized()) {
             D::Decimal(n) => canonicalize_functional_datum(D::Decimal(n)), w => w,

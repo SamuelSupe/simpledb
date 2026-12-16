@@ -26,7 +26,7 @@ impl JoinScan {
         sql: &str,
         params: &[D],
     ) -> DbResult<Self> {
-        let (sel, _, _) = parse_select(sql, params)?;
+        let (sel, order, _) = parse_select(sql, params)?;
         let mut required = HashSet::from([key.to_ascii_lowercase()]);
         let mut wildcard = sel.projection.iter().any(|item| match item {
             SelectItem::Wildcard(_) => true,
@@ -38,8 +38,8 @@ impl JoinScan {
             _ => false,
         });
         // Keep both copies of any ambiguous name, so the original expression
-        // resolver still reports ambiguities. ORDER BY keys are projected by the planner.
-        let _ = visit_expressions(sel.as_ref(), |e| {
+        // resolver still reports ambiguities. Visit ORDER BY too when deferred (unpart right join).
+        let mut collect_refs = |e: &E| {
             match e {
                 E::Identifier(id) => {
                     required.insert(id.value.to_ascii_lowercase());
@@ -55,7 +55,11 @@ impl JoinScan {
                 _ => {}
             }
             ControlFlow::<()>::Continue(())
-        });
+        };
+        let _ = visit_expressions(sel.as_ref(), &mut collect_refs);
+        if let Some(ob) = &order {
+            let _ = visit_expressions(ob, &mut collect_refs);
+        }
         let columns = schema
             .columns
             .iter()
@@ -176,6 +180,7 @@ pub struct Join {
     out: Vec<Row>,
     cap: Option<usize>,
     lsn: Lsn,
+    hidden_order: usize,
     pub(super) budget: CellBudget,
 }
 
@@ -183,6 +188,8 @@ pub struct JoinIndex<'a> {
     rows: &'a [Row],
     index: HashMap<EqKey, Vec<usize>>,
     slow: bool,
+    has_enum: bool,
+    has_bytes: bool,
     index_bytes: u64,
 }
 
@@ -201,10 +208,12 @@ impl Join {
         sql: &str,
         params: &[D],
         lsn: Lsn,
+        project_order: bool,
     ) -> DbResult<Self> {
         let mut scope = RowScope::default();
         let mut slow = false;
         let mut bytes = false;
+        let mut has_enum = false;
         let mut collation = C::Utf8mb4Bin;
         for (side, (s, alias, cols, idx)) in [(Some(left), la, lc, l_ki), (right, ra, rc, r_ki)]
             .into_iter()
@@ -226,6 +235,7 @@ impl Join {
                     };
                     slow |= matches!(col.data_type, DT::Json);
                     bytes |= matches!(col.data_type, DT::Blob);
+                    has_enum |= matches!(col.data_type, DT::Enum(_));
                 }
                 scope.bindings.push(ColumnBinding {
                     table_alias: Some(alias.into()),
@@ -242,7 +252,7 @@ impl Join {
         let mut aggs = Vec::new();
         if dp::query_has_agg(&sel) {
             if sel.having.is_some()
-                || !matches!(sel.group_by, ast::GroupByExpr::Expressions(ref v, _) if v.is_empty())
+                || !matches!(sel.group_by, ast::GroupByExpr::Expressions(ref v, ref m) if v.is_empty() && m.is_empty())
             {
                 return Err(unsup("grouped distributed JOIN"));
             }
@@ -273,6 +283,68 @@ impl Join {
                 });
             }
         }
+        // R5-Q6: When ORDER BY projection was deferred (unpartitioned right table), resolve
+        // ordinals against the fully expanded projection and aliases against the full JOIN scope.
+        let mut hidden_order = 0usize;
+        if project_order
+            && aggs.is_empty()
+            && let Some(ast::OrderByKind::Expressions(keys)) = order.as_ref().map(|o| &o.kind)
+        {
+            let orig_vis = projection.steps.len();
+            for (ki, k) in keys.iter().enumerate() {
+                let (step, coll) = if let E::Value(v) = &k.expr
+                    && let ast::Value::Number(n, _) = &v.value
+                    && let Ok(pos) = n.parse::<usize>()
+                {
+                    let Some(pi) = pos.checked_sub(1).filter(|&i| i < orig_vis) else {
+                        return Err(sem(format!("ORDER BY ordinal {pos} out of range")));
+                    };
+                    let st = match &projection.steps[pi] {
+                        ProjectionStep::Column(c) => ProjectionStep::Column(*c),
+                        ProjectionStep::Expr(e) => ProjectionStep::Expr(e.clone()),
+                    };
+                    (st, projection.colls[pi])
+                } else {
+                    let mut ke = k.expr.clone();
+                    let is_bare = matches!(&ke, E::Identifier(_));
+                    expr_visit_no_subquery_mut(&mut ke, &mut |sub| {
+                        if let E::Identifier(id) = sub {
+                            let not_in = matches!(
+                                scope.resolve(None, &id.value),
+                                Err(DbError::ColumnNotFound(_))
+                            );
+                            if is_bare || not_in {
+                                let mut matched = None;
+                                for p in &sel.projection {
+                                    if let SelectItem::ExprWithAlias { expr, alias: a } = p
+                                        && a.value.eq_ignore_ascii_case(&id.value)
+                                    {
+                                        if matched.is_some() {
+                                            return Err(sem(format!(
+                                                "column '{}' in ORDER BY is ambiguous",
+                                                id.value
+                                            )));
+                                        }
+                                        matched = Some(expr);
+                                    }
+                                }
+                                if let Some(expr) = matched {
+                                    *sub = expr.clone();
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })?;
+                    let c = expr_collation(&ke, &scope);
+                    (ProjectionStep::Expr(Box::new(ke)), c)
+                };
+                projection.cols.push(meta(format!("__ord_{ki}"), "ANY"));
+                projection.colls.push(coll);
+                projection.steps.push(step);
+            }
+            hidden_order = keys.len();
+        }
         let cap = if order.is_none() && sel.distinct.is_none() && aggs.is_empty() {
             limit.map(|k| k.saturating_add(offset))
         } else {
@@ -282,7 +354,9 @@ impl Join {
             keys: [l_ki, r_ki],
             collation,
             outer: is_left,
-            slow: slow || (bytes && collation.normalizes_keys()),
+            slow: slow
+                || (bytes && (collation.normalizes_keys() || has_enum || right.is_none()))
+                || (has_enum && right.is_none()),
             scope,
             filter: sel.selection,
             null_right: vec![D::Null; rc.len()],
@@ -291,8 +365,13 @@ impl Join {
             out: Vec::new(),
             cap,
             lsn,
+            hidden_order,
             budget: CellBudget::new(),
         })
+    }
+
+    pub fn hidden_order_cols(&self) -> usize {
+        self.hidden_order
     }
 
     pub fn check_deadline(&self) -> DbResult<()> {
@@ -320,13 +399,21 @@ impl Join {
     pub fn build<'a>(&self, rows: &'a [Row]) -> DbResult<JoinIndex<'a>> {
         let mut index: HashMap<EqKey, Vec<usize>> = HashMap::new();
         let mut temp = CellBudget::new();
+        let (mut has_enum, mut has_bytes, mut has_json) = (false, false, false);
+        for r in rows {
+            if let Some(k) = r.get(self.keys[1]) {
+                match k {
+                    D::Enum(..) => has_enum = true,
+                    D::Bytes(_) => has_bytes = true,
+                    D::Jsonb(_) => has_json = true,
+                    _ => {}
+                }
+            }
+        }
         let slow = self.slow
-            || rows.iter().any(|r| {
-                r.get(self.keys[1]).is_some_and(|k| {
-                    matches!(k, D::Jsonb(_))
-                        || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_)))
-                })
-            });
+            || has_json
+            || (self.collation.normalizes_keys() && has_bytes)
+            || (has_bytes && has_enum);
         if !slow {
             for (i, row) in rows.iter().enumerate() {
                 self.budget.tick(i)?;
@@ -345,6 +432,8 @@ impl Join {
             rows,
             index,
             slow,
+            has_enum,
+            has_bytes,
             index_bytes: temp.mem,
         })
     }
@@ -363,6 +452,8 @@ impl Join {
                 if build.slow
                     || matches!(k, D::Jsonb(_))
                     || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_)))
+                    || (build.has_enum && matches!(k, D::Bytes(_)))
+                    || (build.has_bytes && matches!(k, D::Enum(..)))
                 {
                     for (j, right) in build.rows.iter().enumerate() {
                         self.budget.tick(j)?;

@@ -100,7 +100,7 @@ impl HttpClient {
         async fn bench_post(&self, path: &str, dur: &str, body: &Value) -> Result<String> => { let r = self.req(Method::POST, path).timeout(Duration::from_secs(60)).header("x-db-durability", dur).json(body).send().await?; ensure!(r.status().is_success(), "HTTP {}", r.status()); let role = r.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()).unwrap_or("primary").into(); let _ = r.bytes().await?; Ok(role) };
         async fn query(&self, sql: &str, tx: Option<&str>, lsn: Option<u64>, idem: Option<&str>) -> Result<(Value, bool)> => { let retry = tx.is_none() && (idem.is_some() || is_safe_ro_retry_sql(sql)); let h: Vec<_> = [tx.map(|v| ("x-tx-id", v.into())), lsn.map(|v| ("x-db-min-lsn", v.to_string())), idem.map(|v| ("idempotency-key", v.into()))].into_iter().flatten().collect(); self.post_json("/v1/query", &h, &json!({ "sql": sql, "params": [] }), if retry { 4 } else { 1 }).await };
         fn new(conn: &ConnOpts, pool: usize) -> Result<Self> => { let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(10)).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64)); if let Some(ca) = &conn.tls_ca { b = Certificate::from_pem_bundle(&std::fs::read(ca)?)?.into_iter().fold(b, |b, c| b.add_root_certificate(c)); } match (&conn.tls_client_cert, &conn.tls_client_key) { (Some(cp), Some(kp)) => { b = b.identity(Identity::from_pem(&[std::fs::read(cp)?, b"\n".to_vec(), std::fs::read(kp)?].concat())?); } (None, None) => {} _ => bail!("both --tls-client-cert and --tls-client-key must be provided together"), } Ok(Self { client: b.build()?, sql_session: None, url: conn.url.trim_end_matches('/').into(), tenant: conn.tenant.clone(), api_key: conn.api_key.clone(), database: conn.database.clone() }) };
-        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, bool)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; for attempt in 0..attempts { let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match r.json(body).send().await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let (st, dist) = (resp.status(), Self::is_dist(resp.headers())); let txt = resp.text().await.unwrap_or_default(); ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, dist)); } Err(_) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
+        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, bool)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; for attempt in 0..attempts { let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match r.json(body).send().await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let (st, dist) = (resp.status(), Self::is_dist(resp.headers())); let txt = match resp.text().await { Ok(t) => t, Err(_) if retry && st.is_success() => { sleep(Duration::from_millis(100u64 << attempt)).await; continue; } Err(e) if st.is_success() => return Err(e.into()), Err(_) => String::new() }; ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, dist)); } Err(_) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
     }
     async fn post_json<T: DeserializeOwned>(
         &self,
@@ -130,15 +130,25 @@ async fn main() -> Result<()> {
 
 fns! {
     async fn run_repl(conn: ConnOpts) -> Result<()> => {
+        use tokio::io::AsyncBufReadExt;
         let mut hc = HttpClient::new(&conn, 4)?;
         let (mut active_tx, mut last_lsn) = (None::<String>, None::<u64>);
         println!("Connected to {} (tenant={}, db={})\nCommands: \\begin, \\commit, \\rollback, \\tenant <slug>, \\health, \\quit", hc.url, hc.tenant, hc.database);
-        let (stdin, mut stdout) = (io::stdin(), io::stdout());
-        for line in stdin.lock().lines() {
+        let (mut reader, mut stdout, mut buf) = (tokio::io::BufReader::new(tokio::io::stdin()), io::stdout(), Vec::new());
+        loop {
             let tag = if active_tx.is_some() { "[TX] " } else { "" };
             print!("simpledb({}/{}) {tag}> ", hc.tenant, hc.database);
             let _ = stdout.flush();
-            let raw = line?;
+            buf.clear();
+            let n = match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => { eprintln!("ERROR reading stdin: {e}"); break; }
+            };
+            let Ok(raw) = std::str::from_utf8(&buf[..n]) else {
+                eprintln!("ERROR: invalid UTF-8 input line");
+                continue;
+            };
             let cmd = raw.trim().trim_end_matches(';').trim();
             if cmd.is_empty() { continue; }
             let is_quit = matches!(cmd, "\\quit" | "\\q") || cmd.eq_ignore_ascii_case("exit");
@@ -154,6 +164,10 @@ fns! {
                     Err(e) => eprintln!("ERROR: {e}"),
                 }
             } else if cmd == "\\begin" || cmd.eq_ignore_ascii_case("BEGIN") {
+                if active_tx.is_some() {
+                    eprintln!("ERROR: a transaction is already active; commit or rollback first");
+                    continue;
+                }
                 match hc.tx_raw("/v1/tx/begin", None, &json!({})).await {
                     Ok((r, _)) => if let Some(id) = r["tx_id"].as_str() { active_tx = Some(id.into()); println!("Transaction started: {id}"); } else { println!("Error: {r}"); },
                     Err(e) => eprintln!("ERROR: {e}"),
@@ -175,6 +189,9 @@ fns! {
                     Err(e) => eprintln!("ERROR: {e}"),
                 }
             }
+        }
+        if let Some(tid) = active_tx.take() {
+            let _ = hc.tx_raw("/v1/tx/rollback", Some(&tid), &json!({ "tx_id": tid })).await;
         }
         Ok(())
     };
@@ -281,7 +298,55 @@ fns! {
     fn f64_sentinel(v: &Value) -> Option<&str> => v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("$smdb_f64")).and_then(Value::as_str).filter(|s| matches!(*s, "NaN" | "Infinity" | "-Infinity"));
     fn is_valid_hex_str(s: &str) -> bool => s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit());
     fn is_line_cmt(b: &[u8], i: usize) -> usize => if b[i] == b'#' { 1 } else if b[i] == b'-' && b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_none_or(|&c| c.is_ascii_whitespace() || c.is_ascii_control()) { 2 } else { 0 };
-    fn is_safe_ro_retry_sql(sql: &str) -> bool => { let up = sql.to_ascii_uppercase(); !sql.trim_end().trim_end_matches(';').contains(';') && matches!(up.split_whitespace().next().unwrap_or(""), "SELECT" | "SHOW" | "DESCRIBE" | "DESC") && !["GET_LOCK", "RELEASE_LOCK", "FOR UPDATE", "FOR SHARE", "LOCK IN SHARE MODE"].iter().any(|k| up.contains(k)) };
+    fn is_safe_ro_retry_sql(sql: &str) -> bool => {
+        let (bytes, mut i, mut toks, mut saw_semi) = (sql.as_bytes(), 0usize, Vec::<String>::new(), false);
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() { i += 1; continue; }
+            if is_line_cmt(bytes, i) > 0 {
+                i += bytes[i..].iter().position(|&c| c == b'\n').map_or(bytes.len() - i, |p| p + 1);
+                continue;
+            }
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if bytes.get(i + 2) == Some(&b'!') { return false; }
+                i += bytes[i + 2..].windows(2).position(|w| w == b"*/").map_or(bytes.len() - i, |p| p + 4);
+                continue;
+            }
+            if b == b';' { saw_semi = true; i += 1; continue; }
+            if saw_semi { return false; }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                let q = b;
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && q != b'`' { i = (i + 2).min(bytes.len()); continue; }
+                    if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) { i += 2; continue; }
+                        if q == b'`' {
+                            toks.push(sql[start..i].replace("``", "`").to_ascii_uppercase());
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                toks.push(sql[start..i].to_ascii_uppercase());
+                continue;
+            }
+            i += 1;
+        }
+        let Some(first) = toks.first().map(String::as_str) else { return false };
+        if !matches!(first, "SELECT" | "SHOW" | "DESCRIBE" | "DESC") { return false; }
+        if toks.iter().any(|t| matches!(t.as_str(), "GET_LOCK" | "RELEASE_LOCK" | "LAST_INSERT_ID")) { return false; }
+        if toks.windows(2).any(|w| w[0] == "FOR" && matches!(w[1].as_str(), "UPDATE" | "SHARE")) { return false; }
+        if toks.windows(4).any(|w| w[0] == "LOCK" && w[1] == "IN" && w[2] == "SHARE" && w[3] == "MODE") { return false; }
+        true
+    };
     fn sql_literal_for_col(v: &Value, ct: &str) -> String => { if !is_json_type(ct) && let Some(f) = f64_sentinel(v) { return format!("CAST('{f}' AS DOUBLE)"); } match v { v if is_json_type(ct) && is_json_null_marker(v) => "'null'".into(), Value::Null => "NULL".into(), _ if is_json_type(ct) => escape_sql_string(&unwrap_dump_json(v).to_string()), Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(), Value::Number(n) => n.to_string(), Value::String(s) if is_blob_type(ct) && is_valid_hex_str(s) => format!("X'{s}'"), Value::String(s) => escape_sql_string(s), _ => escape_sql_string(&v.to_string()) } };
     fn jsonl_row_stmt(rec: &Value) -> Value => { let arr = |k: &str| rec[k].as_array().map_or(&[][..], Vec::as_slice); let cols: Vec<_> = arr("columns").iter().filter_map(|v| v.as_str().map(quote_ident)).collect(); let ctypes: Vec<_> = arr("column_types").iter().map(|v| v.as_str().unwrap_or("")).collect(); let params: Vec<Value> = arr("values").iter().enumerate().map(|(i, val)| { let ct = ctypes.get(i).copied().unwrap_or(""); match val { Value::String(hx) if is_blob_type(ct) && is_valid_hex_str(hx) => json!({"$smdb_hex": hx}), _ if is_json_type(ct) && is_json_null_marker(val) => Value::String("null".into()), _ if is_json_type(ct) && !val.is_null() => Value::String(unwrap_dump_json(val).to_string()), _ => val.clone() } }).collect(); let tbl = quote_ident(rec["table"].as_str().unwrap_or("")); let ph = vec!["?"; params.len()].join(", "); json!({"sql": format!("INSERT INTO {tbl} ({}) VALUES ({ph})", cols.join(", ")), "params": params}) };
     fn write_ddl(w: &mut impl Write, fmt: DumpFormat, k: &str, n: &str, sql: &str) -> Result<()> => { match fmt { DumpFormat::Sql => writeln!(w, "{sql};")?, DumpFormat::Jsonl => writeln!(w, "{}", json!({"type": "ddl", k: n, "sql": sql}))? }; Ok(()) };
@@ -343,13 +408,9 @@ impl SqlSplitter {
             if self.blk_cmt {
                 let end = bytes[i..].windows(2).position(|w| w == b"*/");
                 let take = end.map_or(bytes.len() - i, |p| p + 2);
-                if self.cond_cmt {
-                    self.cur.push_str(&input[i..i + take]);
-                } else if end.is_some() {
-                    self.cur.push(' ');
-                }
                 if end.is_some() {
-                    (self.blk_cmt, self.cond_cmt) = (false, false);
+                    self.cur.push(' ');
+                    self.blk_cmt = false;
                 }
                 i += take;
                 continue;
@@ -375,17 +436,24 @@ impl SqlSplitter {
                     }
                     self.push_ch(input, &mut i);
                 }
-            } else if is_line_cmt(bytes, i) > 0 {
+            } else if self.cond_cmt && b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                self.flush_word();
+                self.cur.push_str("*/");
+                (self.cond_cmt, self.after_dot, i) = (false, false, i + 2);
+            } else if !self.cond_cmt && is_line_cmt(bytes, i) > 0 {
                 self.flush_word();
                 self.line_cmt = true;
                 i += is_line_cmt(bytes, i);
-            } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            } else if !self.cond_cmt && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                 self.flush_word();
-                (self.blk_cmt, self.cond_cmt) = (true, bytes.get(i + 2) == Some(&b'!'));
-                if self.cond_cmt {
+                if bytes.get(i + 2) == Some(&b'!') {
+                    self.cond_cmt = true;
                     self.cur.push_str("/*!");
+                    i += 3;
+                } else {
+                    self.blk_cmt = true;
+                    i += 2;
                 }
-                i += if self.cond_cmt { 3 } else { 2 };
             } else if matches!(b, b'\'' | b'"' | b'`') {
                 self.flush_word();
                 (self.after_dot, self.quote) = (false, Some(b));
@@ -399,8 +467,11 @@ impl SqlSplitter {
                     if b == b'.' || !b.is_ascii_whitespace() {
                         self.after_dot = b == b'.';
                     }
+                    if !b.is_ascii_whitespace() {
+                        self.prev_word.clear();
+                    }
                 }
-                if b == b';' && self.begin_depth == 0 {
+                if b == b';' && self.begin_depth == 0 && !self.cond_cmt {
                     self.emit(out);
                     (self.in_trigger, self.in_create, self.after_dot, i) =
                         (false, false, false, i + 1);
@@ -446,6 +517,9 @@ fns! {
                     for r in page.rows { write_dump_row(&mut f, a.format, &tbl.name, &qtbl, &col_list, &cnames, &ctypes, &r)?; total_rows += 1; }
                     if !page.has_more { break; }
                     let Some(k) = page.next_key_b64 else { bail!("dump scan reported has_more=true without next_key_b64 for table '{}'", tbl.name); };
+                    if k.is_empty() || cursor.as_deref() == Some(k.as_str()) {
+                        bail!("dump scan returned non-advancing cursor for table '{}'", tbl.name);
+                    }
                     cursor = Some(k);
                 }
             }
@@ -523,4 +597,122 @@ fns! {
         b.flush().await?;
         Ok((b.ddl_cnt, b.row_cnt, b.batch_idx))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_sql_splitter_conditional_comment_quotes_and_ro_retry() {
+        let mut sp = SqlSplitter::default();
+        let mut out = Vec::new();
+        sp.feed_line("/*!50000 SELECT '*/; DROP TABLE evil' */; SELECT 2;", &mut out);
+        sp.finish(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                "/*!50000 SELECT '*/; DROP TABLE evil' */".to_string(),
+                "SELECT 2".to_string(),
+            ]
+        );
+
+        assert!(is_safe_ro_retry_sql("SELECT id FROM t WHERE x = 1"));
+        assert!(is_safe_ro_retry_sql("/* lead */ SELECT 1;"));
+        for unsafe_sql in [
+            "SELECT * FROM t FOR\nUPDATE",
+            "SELECT * FROM t FOR   SHARE",
+            "SELECT * FROM t LOCK\nIN  SHARE\tMODE",
+            "SELECT `GET_LOCK`('a', 0)",
+            "SELECT db.RELEASE_LOCK('a')",
+            "SELECT LAST_INSERT_ID()",
+            "SELECT 1; DELETE FROM t",
+            "/*!50000 DELETE FROM t */",
+        ] {
+            assert!(
+                !is_safe_ro_retry_sql(unsafe_sql),
+                "must NOT classify `{unsafe_sql}` as safe read-only retry SQL"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_sql_splitter_end_plus_case_clears_prev_word() {
+        let mut sp = SqlSplitter::default();
+        let mut out = Vec::new();
+        sp.feed_line(
+            "SELECT CASE WHEN 1 THEN 1 END + CASE WHEN 2 THEN 2 END; SELECT 99;",
+            &mut out,
+        );
+        sp.finish(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                "SELECT CASE WHEN 1 THEN 1 END + CASE WHEN 2 THEN 2 END".to_string(),
+                "SELECT 99".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn r4_d5_cli_post_raw_retries_truncated_200_body_and_errors_without_retries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Attempt 1: send HTTP 200 claiming Content-Length: 100 then close abruptly after 5 bytes.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await;
+            let _ = s1
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\"")
+                .await;
+            drop(s1);
+
+            // Attempt 2: return complete valid JSON.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let body = br#"{"rows":[[42]]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s2.write_all(resp.as_bytes()).await;
+            let _ = s2.write_all(body).await;
+            drop(s2);
+
+            // Attempt 3 (for max_attempts=1): truncated 200 body again.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            let _ = s3
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"bad")
+                .await;
+        });
+
+        let conn = ConnOpts {
+            url: format!("http://{addr}"),
+            tenant: "default".into(),
+            database: "default".into(),
+            api_key: None,
+            tls_ca: None,
+            tls_client_cert: None,
+            tls_client_key: None,
+        };
+        let hc = HttpClient::new(&conn, 2).unwrap();
+        // With max_attempts=2: attempt 1 truncated body triggers retry and attempt 2 succeeds.
+        let (v, _): (Value, _) = hc
+            .post_json("/v1/query", &[], &json!({"sql": "SELECT 42", "params": []}), 2)
+            .await
+            .unwrap();
+        assert_eq!(v["rows"], json!([[42]]));
+
+        // With max_attempts=1: truncated 200 body MUST return Err (never Ok(("", dist))).
+        let err = hc
+            .post_raw("/v1/query", &[], &json!({"sql": "SELECT 42", "params": []}), 1)
+            .await;
+        assert!(err.is_err(), "truncated HTTP 200 body must return Err, got {err:?}");
+        srv.await.unwrap();
+    }
 }

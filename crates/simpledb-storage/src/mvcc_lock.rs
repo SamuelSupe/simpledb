@@ -28,7 +28,7 @@ def_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub enum LockKind { Put, Delete, Pessimistic }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub enum MvccWriteKind { PutInline(B), PutDataRef, Delete, Rollback }
+    pub enum MvccWriteKind { PutInline(B), PutDataRef, Delete, Rollback, Lock }
 }
 def_struct! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,17 +61,20 @@ impl TableLockShard {
         fn min_start_ts(&self) -> Option<u64> { self.nonempty().then(|| self.0.read().values().map(|(l, _)| l.start_ts).min()).flatten() }
     }
 }
+pub const DIST_MAX_READ_TS_FLOOR_KEY: &[u8] = b"\0dist/max_read_ts_floor";
+
 pub struct CellLockTable(
     DashMap<(Tid, Tbl), Arc<TableLockShard>>,
     AtomicU64,
     Box<[Arc<AsyncMutex<()>>]>,
+    AtomicU64,
 );
 impl Default for CellLockTable {
     def_fns! { fn default() -> Self { Self::new() } }
 }
 impl CellLockTable {
     def_fns! {
-        pub fn new() -> Self { Self(DashMap::new(), AtomicU64::new(0), (0..KEY_LATCH_SHARDS).map(|_| Arc::new(AsyncMutex::new(()))).collect()) }
+        pub fn new() -> Self { Self(DashMap::new(), AtomicU64::new(0), (0..KEY_LATCH_SHARDS).map(|_| Arc::new(AsyncMutex::new(()))).collect(), AtomicU64::new(0)) }
         fn latch_idx(k: &[u8]) -> usize { (fnv1a_64(k) as usize) & (KEY_LATCH_SHARDS - 1) }
         fn key_tbl(k: &[u8]) -> (Tid, Tbl) { parse_lk(k).map_or((0, 0), |(t, b, _)| (t, b)) }
         fn shard(&self, k: (Tid, Tbl)) -> Arc<TableLockShard> { self.0.get(&k).map(|s| s.value().clone()).unwrap_or_else(|| self.0.entry(k).or_default().value().clone()) }
@@ -79,6 +82,8 @@ impl CellLockTable {
         fn read_barrier(&self, ts: u64) { self.1.fetch_max(ts.min(u64::MAX - 3), SC); std::sync::atomic::fence(SC); }
         pub fn max_read_ts(&self) -> u64 { self.1.load(SC) }
         pub fn observe_ts(&self, ts: u64) { self.1.fetch_max(ts.min(u64::MAX - 3), SC); }
+        pub fn persisted_read_ts_floor(&self) -> u64 { self.3.load(SC) }
+        pub fn set_persisted_read_ts_floor(&self, ts: u64) { self.3.fetch_max(ts.min(u64::MAX - 3), SC); }
         pub fn len(&self) -> usize { self.0.iter().map(|e| e.1.load(SC)).sum() }
         pub fn is_empty(&self) -> bool { self.len() == 0 }
         pub fn clear(&self) { self.0.clear(); }
@@ -149,6 +154,54 @@ impl CellLockTable {
         }
         for kt in existing { when!(!grouped.contains_key(&kt) => _ = self.0.remove(&kt)); }
     }
+    fn merge_staged_lock(existing: &Ml, incoming: &Arc<Ml>) -> Arc<Ml> {
+        if existing.lock_type == LockKind::Pessimistic {
+            return incoming.clone();
+        }
+        if incoming.lock_type == LockKind::Pessimistic {
+            return Arc::new(existing.clone());
+        }
+        let mut merged = existing.clone();
+        merged.start_ts = existing.start_ts.min(incoming.start_ts);
+        merged.min_commit_ts = existing.min_commit_ts.min(incoming.min_commit_ts);
+        Arc::new(merged)
+    }
+    /// Phase-1 two-phase lock sync (strictly BEFORE advancing `visible_lsn`):
+    /// inserts any incoming lock and conservatively preserves/tightens any
+    /// existing blocking lock until Phase-2 applies the exact final state.
+    pub fn upsert_all_conservative(&self, entries: &[(B, Arc<Ml>)]) {
+        for (k, v) in entries {
+            let s = self.shard(Self::key_tbl(k));
+            let mut g = s.0.write();
+            match g.entry(k.clone()) {
+                Entry::Vacant(e) => {
+                    s.1.fetch_add(1, SC);
+                    e.insert((v.clone(), true));
+                }
+                Entry::Occupied(mut e) => {
+                    let merged = Self::merge_staged_lock(&e.get().0, v);
+                    e.get_mut().0 = merged;
+                }
+            }
+        }
+    }
+    pub fn stage_wal_lock_put(&self, k: &[u8], raw: &B) {
+        if let Ok(l) = Ml::decode(raw) {
+            let incoming = Arc::new(l);
+            let s = self.shard(Self::key_tbl(k));
+            let mut g = s.0.write();
+            match g.entry(B::copy_from_slice(k)) {
+                Entry::Vacant(e) => {
+                    s.1.fetch_add(1, SC);
+                    e.insert((incoming, true));
+                }
+                Entry::Occupied(mut e) => {
+                    let merged = Self::merge_staged_lock(&e.get().0, &incoming);
+                    e.get_mut().0 = merged;
+                }
+            }
+        }
+    }
     pub fn record_range_read_and_check_overlap(
         &self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64,
     ) -> Option<Arc<Ml>> {
@@ -159,7 +212,9 @@ impl CellLockTable {
             if let Ok((raw, _)) = decode_bytes_ascending(&swk[15..]) {
                 lo.extend_from_slice(&raw);
             } else if swk.len() <= 23 {
-                lo.extend_from_slice(&swk[15..]);
+                let tail = &swk[15..];
+                let end = tail.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                lo.extend_from_slice(&tail[..end]);
             }
         }
         let hi = (ewk.len() > 15 && ewk[14] == DATA_TAG_MVCC_WRITE)
@@ -196,7 +251,14 @@ impl CellLockTable {
             Entry::Occupied(mut o) => {
                 s.1.fetch_sub(1, SC);
                 bail_if!(o.get().0.start_ts != lock.start_ts, o.get().0.clone());
-                ret_if!(o.get().0.lock_type != LockKind::Pessimistic || lock.lock_type == LockKind::Pessimistic, Ok(None));
+                let upgrading_async = o.get().0.lock_type == LockKind::Pessimistic
+                    && !o.get().0.use_async_commit
+                    && lock.use_async_commit;
+                ret_if!(
+                    o.get().0.lock_type != LockKind::Pessimistic
+                        || (lock.lock_type == LockKind::Pessimistic && !upgrading_async),
+                    Ok(None)
+                );
                 lock.min_commit_ts = lock.min_commit_ts.max(o.get().0.min_commit_ts);
                 Ok(Some(Some(o.insert((Arc::new(lock), false)))))
             }

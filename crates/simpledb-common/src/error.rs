@@ -1,6 +1,26 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub type DbResult<T> = Result<T, DbError>;
+
+/// A multi-table operation must retain the input that raised a lock conflict.
+/// A primary key alone cannot identify the table in which it was encountered.
+#[derive(Debug)]
+pub struct InputError {
+    pub input: Option<usize>,
+    pub error: DbError,
+}
+
+impl InputError {
+    pub fn at(input: usize) -> impl FnOnce(DbError) -> Self {
+        move |error| Self { input: Some(input), error }
+    }
+}
+
+impl From<DbError> for InputError {
+    fn from(error: DbError) -> Self {
+        Self { input: None, error }
+    }
+}
 macro_rules! define_db_errors {
     ($( $v:ident $( ( $ty:ty ) )? $( { $( $fn:ident : $ft:ty ),* } )? => ($msg:literal, $e:literal, $st:literal, $h:literal, $r:literal) ),* $(,)?) => {
         #[derive(Debug, Error, Clone, Serialize, Deserialize)] pub enum DbError { $( #[error($msg)] $v $( ( $ty ) )? $( { $( $fn : $ft ),* } )?, )* }

@@ -15,9 +15,9 @@ use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
 use crate::wal_archive::{PENDING_SUFFIX, pack_bounds, pack_end};
 use crate::{lock_table_id, same_logical_mvcc};
 use simpledb_common::codec::{
-    DATA_TAG_MVCC_DATA, decode_mvcc_key, extract_tenant_id, is_idem_key, is_idem_value_expired,
-    is_mvcc_data_prefix, is_mvcc_lock_key, mvcc_write_key_prefix_and_ts as wk_parts,
-    tenant_key_bounds_stack,
+    DATA_TAG_MVCC_DATA, decode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id,
+    is_idem_key, is_idem_value_expired, is_mvcc_data_prefix, is_mvcc_lock_key,
+    mvcc_write_key_prefix_and_ts as wk_parts, prefix_end, tenant_key_bounds_stack,
 };
 use simpledb_common::{
     TableId as Tbl, TenantId as Tid, config::StorageConfig as Sc, now_unix_ms, now_unix_secs,
@@ -56,6 +56,7 @@ def_struct! {
         pub store: &'a Osc, pub cache: &'a Tc, pub coord: &'a Mc, pub cfg: &'a Sc,
         pub limiter: &'a CompactionIoLimiter, pub cancel: &'a (dyn Fn() -> bool + Send + Sync),
         pub on_manifest: &'a (dyn Fn(Mf) + Send + Sync), pub global_gc_safepoint: u64,
+        pub active_watermark: &'a (dyn Fn() -> Lsn + Send + Sync),
     }
     pub(crate) struct SstRoller<'a>(&'a Osc, Option<&'a Tc>, u8, &'a str, (usize, usize), SstBuilder, usize, Option<B>, Vec<Sm>);
 }
@@ -64,21 +65,43 @@ impl<'a> SstRoller<'a> {
         pub(crate) fn new(st: &'a Osc, ca: Option<&'a Tc>, lvl: u8, dir: &'a str, sz: (usize, usize)) -> Self {
             Self(st, ca, lvl, dir, sz, SstBuilder::new(sz.0, sz.1), 0, None, vec![])
         }
+        pub(crate) async fn cleanup_uploaded(&mut self) {
+            for m in self.8.drain(..) {
+                let _ = self.0.delete(&m.path).await;
+            }
+        }
         pub(crate) async fn add(&mut self, uk: B, ik: B, val: Ev) -> R<Option<u64>> {
             let mut flushed = None;
             if self.6 >= 32 << 20 && !same_logical_mvcc(self.7.as_deref(), &uk) && !self.5.is_empty() {
                 let old = std::mem::replace(&mut self.5, SstBuilder::new(self.4.0, self.4.1));
-                let m = write_sst(self.0, self.2, self.3, old, self.1).await?;
+                let m = match write_sst(self.0, self.2, self.3, old, self.1).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.cleanup_uploaded().await;
+                        return Err(e);
+                    }
+                };
                 (flushed, self.6) = (Some(m.file_size), 0);
                 self.8.push(m);
             }
             (self.7, self.6) = (Some(uk), self.6 + ik.len() + val.approx_len() + 16);
-            self.5.add(ik, val)?;
+            if let Err(e) = self.5.add(ik, val) {
+                self.cleanup_uploaded().await;
+                return Err(e);
+            }
             Ok(flushed)
         }
         pub(crate) async fn finish(mut self) -> R<(Vec<Sm>, Option<u64>)> {
             let tail = if !self.5.is_empty() {
-                let m = write_sst(self.0, self.2, self.3, self.5, self.1).await?;
+                let m = match write_sst(self.0, self.2, self.3, self.5, self.1).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        for u in self.8.drain(..) {
+                            let _ = self.0.delete(&u.path).await;
+                        }
+                        return Err(e);
+                    }
+                };
                 let sz = m.file_size;
                 self.8.push(m);
                 Some(sz)
@@ -116,7 +139,14 @@ def_fns! {
     async fn install_l0(st: &Osc, co: &Mc, mem: &MemTable, (built, lt): (BuiltSst, Vec<(Tid, Tbl)>), ca: Option<&Tc>) -> OptM {
         let (seq, ts, ms, ep) = (mem.max_wal_seq(), mem.max_ts(), mem.max_commit_ms(), co.backend().uses_epoch_paths());
         let sst = write_built_sst(st, 0, "l0", built, ca).await?;
-        Ok(Some(co.update(|m| { m.l0_ssts.push(sst); m.mvcc_lock_tables.extend(lt); m.record_flushed_wal(seq, ts, ms, ep); }).await?))
+        let path = sst.path.clone();
+        match co.update_checked(|m| { m.l0_ssts.push(sst); m.mvcc_lock_tables.extend(lt); m.record_flushed_wal(seq, ts, ms, ep); }).await {
+            Ok(u) => Ok(Some(u)),
+            Err((e, not_committed)) => {
+                if not_committed { let _ = st.delete(&path).await; }
+                Err(e)
+            }
+        }
     }
     pub async fn flush_memtable_to_l0(st: &Osc, co: &Mc, mem: &MemTable, cfg: &Sc) -> OptM {
         ret_if!(mem.is_empty(), Ok(None));
@@ -127,6 +157,23 @@ def_fns! {
         let b = SstBuilder::new(cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
         let res = if mem.approx_size() >= 256 << 10 { let f = mem.clone(); blocking("L0", move || build_l0(&f, b)).await?? } else { build_l0(mem, b)? };
         install_l0(st, co, mem, res, ca).await
+    }
+    pub(crate) fn sst_may_contain_tenant(s: &Sm, t: Tid) -> bool {
+        s.tenant_bytes.contains_key(&t)
+            || (s.tenant_bytes.is_empty() && {
+                let (tp, te, tl) = tenant_key_bounds_stack(t);
+                s.max_user_key.as_ref() >= tp.as_slice() && s.min_user_key.as_ref() < &te[..tl]
+            })
+    }
+    pub(crate) fn can_prune_dropped_tenant(m: &Mf, t: Tid, d: Lsn) -> bool {
+        d <= m.min_retained_gc_ts
+            && d <= m.last_flushed_ts
+            && m.min_pinned_lsn().is_none_or(|p| d <= p)
+            && !m.l0_ssts.iter().chain(m.levels.iter().flatten()).any(|s| sst_may_contain_tenant(s, t))
+    }
+    fn sst_overlaps_prefix(s: &Sm, pfx: &[u8]) -> bool {
+        let Some(end) = prefix_end(pfx) else { return true; };
+        s.max_user_key.as_ref() >= pfx && s.min_user_key.as_ref() < end.as_ref()
     }
     // BUG-67: legacy SSTs with empty `tenant_bytes` fall back to key-range check.
     pub fn sst_max_drop_ts(s: &Sm, dropped: &BTreeMap<Tid, Lsn>, d_gc: Lsn, r_fb: bool) -> Option<Lsn> {
@@ -164,14 +211,28 @@ def_fns! {
 }
 impl CompactionCtx<'_> {
     def_fns! {
-        #[allow(clippy::too_many_arguments)] async fn stream_merge(&self, lvl: u8, dir: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>) -> R<Vec<Sm>> {
+        #[allow(clippy::too_many_arguments)] async fn stream_merge(&self, lvl: u8, dir: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>, unselected: &[(&[u8], &[u8])]) -> R<Vec<Sm>> {
+            bail_if!((self.cancel)(), E::WriterFenced);
             let (now_ms, sp, sz) = (now_unix_ms(), self.global_gc_safepoint, (self.cfg.sst_block_size_bytes, self.cfg.bloom_bits_per_key));
             let (mut mg, mut roller) = (HeapMerger::new(srcs).await?, SstRoller::new(self.store, Some(self.cache), lvl, dir, sz));
-            let (mut lik, mut luk, mut seen_b, mut lpfx, mut seen_m, mut obs, mut pdel) = (None::<B>, None::<B>, false, Vec::new(), false, HashSet::<B>::new(), None::<(B, Ev)>);
+            let (mut lik, mut luk, mut seen_b, mut lpfx, mut seen_m, mut obs, mut kept_sts, mut pdel, mut steps) = (None::<B>, None::<B>, false, Vec::new(), false, HashSet::<B>::new(), HashSet::<u64>::new(), None::<(B, Ev)>, 0usize);
             while let Some((ik, val, idx)) = mg.pop() {
-                mg.advance(idx, None).await?;
-                when!(mg.3 >= 65_536 => self.limiter.throttle(mg.3, self.cancel).await; mg.3 = 0; tokio::task::yield_now().await);
-                let (uk, ts) = decode_mvcc_key(&ik)?;
+                if let Err(e) = mg.advance(idx, None).await {
+                    roller.cleanup_uploaded().await;
+                    return Err(e);
+                }
+                steps = steps.wrapping_add(1);
+                if mg.3 >= 65_536 || (steps & 0xfff) == 0 {
+                    if (self.cancel)() {
+                        roller.cleanup_uploaded().await;
+                        return Err(E::WriterFenced);
+                    }
+                    when!(mg.3 >= 65_536 => self.limiter.throttle(mg.3, self.cancel).await; mg.3 = 0; tokio::task::yield_now().await);
+                }
+                let (uk, ts) = match decode_mvcc_key(&ik) {
+                    Ok(v) => v,
+                    Err(e) => { roller.cleanup_uploaded().await; return Err(e); }
+                };
                 let ulen = uk.len();
                 cont_if!(!mg.clip_allows(idx, uk) || lik.as_ref() == Some(&ik) || extract_tenant_id(uk).is_some_and(|t| dropped.get(&t).is_some_and(|&d| d <= d_gc)));
                 when!(luk.as_deref() != Some(uk) => (luk, seen_b) = (Some(ik.slice(..ulen)), false));
@@ -182,33 +243,56 @@ impl CompactionCtx<'_> {
                 }
                 // STOR-P1-6: Drop orphaned MVCC_DATA (0x07) keys whose PutDataRef write was pruned.
                 cont_if!(is_bot && sp > 0 && ts <= gc_wm && !obs.is_empty() && is_mvcc_data_prefix(uk) && obs.remove(uk));
-                if sp > 0 && ts <= gc_wm && let Some((pfx, cts)) = wk_parts(uk) {
-                    when!(lpfx.as_slice() != pfx => lpfx.clear(); lpfx.extend_from_slice(pfx); seen_m = false; pdel = None);
-                    if cts <= sp {
+                if sp > 0 && let Some((pfx, cts)) = wk_parts(uk) {
+                    when!(lpfx.as_slice() != pfx => lpfx.clear(); lpfx.extend_from_slice(pfx); seen_m = false; pdel = None; kept_sts.clear());
+                    if ts <= gc_wm && cts <= sp {
                         let mw = match &val { Ev::Put(raw) => Mw::decode(raw).ok(), _ => None };
                         if seen_m {
                             if let Some(mw) = mw && mw.kind == Wk::PutDataRef && pfx.len() > 15 {
-                                let mut dk = Vec::with_capacity(pfx.len() + 8);
-                                dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
-                                dk.extend_from_slice(&(!mw.start_ts).to_be_bytes());
-                                cont_if!(is_bot && obs.len() < 100_000 && max_in_key.is_some_and(|mk| dk.as_slice() <= mk) && { obs.insert(B::from(dk)); true });
+                                if is_bot && obs.len() < 100_000 && !kept_sts.contains(&mw.start_ts) {
+                                    let mut dk = Vec::with_capacity(pfx.len() + 8);
+                                    dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
+                                    dk.extend_from_slice(&(!mw.start_ts).to_be_bytes());
+                                    let pfx_end = prefix_end(pfx);
+                                    let covered = max_in_key.is_some_and(|mk| dk.as_slice() <= mk)
+                                        && !unselected.iter().any(|&(mn, mx)| {
+                                            (dk.as_slice() >= mn && dk.as_slice() <= mx)
+                                                || (pfx <= mx && pfx_end.as_deref().is_none_or(|pe| pe > mn))
+                                        });
+                                    cont_if!(covered && { obs.insert(B::from(dk)); true });
+                                }
                             } else { continue; }
                         } else if let Some(mw) = mw {
                             match mw.kind {
-                                Wk::Rollback => cont_if!(is_bot),
+                                Wk::Rollback | Wk::Lock => cont_if!(is_bot),
                                 Wk::Delete => { seen_m = true; when!(is_bot => pdel = Some((ik, val)); continue); }
                                 _ => seen_m = true,
                             }
                         }
                     }
+                    if is_bot && pfx.len() > 15 && let Ev::Put(raw) = &val
+                        && let Ok(mw) = Mw::decode(raw) && mw.kind == Wk::PutDataRef
+                    {
+                        kept_sts.insert(mw.start_ts);
+                        if !obs.is_empty() {
+                            let mut dk = Vec::with_capacity(pfx.len() + 8);
+                            dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
+                            dk.extend_from_slice(&(!mw.start_ts).to_be_bytes());
+                            obs.remove(dk.as_slice());
+                        }
+                    }
                 }
                 if let Some((dik, dv)) = pdel.take() && ulen == lpfx.len() + 8 && ik.starts_with(&lpfx) {
+                    if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
                     when!(let Some(n) = roller.add(dik.slice(..dik.len() - 8), dik, dv).await? => self.limiter.throttle(n, self.cancel).await);
                 }
                 lik = Some(ik.clone());
+                if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
                 when!(let Some(n) = roller.add(ik.slice(..ulen), ik, val).await? => self.limiter.throttle(n, self.cancel).await);
             }
+            if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
             when!(mg.3 > 0 => self.limiter.throttle(mg.3, self.cancel).await);
+            if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
             let (out, tail) = roller.finish().await?;
             when!(let Some(n) = tail => self.limiter.throttle(n, self.cancel).await);
             Ok(out)
@@ -216,9 +300,17 @@ impl CompactionCtx<'_> {
         async fn merge_groups(&self, m: &Mf, li: usize, gs: SstGroups<'_>, wms: (Lsn, Lsn), bot: bool) -> R<(Vec<Sm>, Vec<String>)> {
             let (mut srcs, sm) = (Vec::new(), self.cfg.sst_small_whole_read_bytes);
             let max_in_key = gs.iter().flat_map(|&(s, _)| s).map(|s| &s.max_user_key[..]).max();
+            let selected_ids: HashSet<&str> = gs.iter().flat_map(|&(s, _)| s).map(|s| s.id.as_str()).collect();
+            let unselected: Vec<(&[u8], &[u8])> = m
+                .l0_ssts
+                .iter()
+                .chain(m.levels.iter().flatten())
+                .filter(|s| !selected_ids.contains(s.id.as_str()))
+                .map(|s| (s.min_user_key.as_ref(), s.max_user_key.as_ref()))
+                .collect();
             for &(ssts, cat) in gs { push_clipped_sst_sources(&mut srcs, self.store, self.cache, sm, ssts, &m.sst_clips, cat).await?; }
             let dir = pick!(li == 0 => "compacted".into() ; format!("l{}", li + 1));
-            let c = self.stream_merge((li + 1) as u8, &dir, srcs, &m.dropped_tenants, wms, bot, max_in_key).await?;
+            let c = self.stream_merge((li + 1) as u8, &dir, srcs, &m.dropped_tenants, wms, bot, max_in_key, &unselected).await?;
             let ps = c.iter().map(|s| s.path.clone()).collect();
             Ok((c, ps))
         }
@@ -235,11 +327,13 @@ impl CompactionCtx<'_> {
             now_unix_secs(),
             ins.iter().map(|s| s.id.clone()).collect::<BTreeSet<_>>(),
         );
-        let upd = self
+        let upd = match self
             .coord
-            .try_update(|cm| {
+            .try_update_checked(|cm| {
                 ret_if!(
-                    cm.min_pinned_lsn().is_some_and(|p| p < er) || !apply(cm, &rids),
+                    cm.min_pinned_lsn().is_some_and(|p| p < er)
+                        || (self.active_watermark)() < er
+                        || !apply(cm, &rids),
                     false
                 );
                 cm.retired_objects.extend(
@@ -258,7 +352,16 @@ impl CompactionCtx<'_> {
                 cm.min_retained_gc_ts = cm.min_retained_gc_ts.max(er);
                 true
             })
-            .await?;
+            .await
+        {
+            Ok(u) => u,
+            Err((e, not_committed)) => {
+                if not_committed {
+                    for p in new_ps { let _ = self.store.delete(&p).await; }
+                }
+                return Err(e);
+            }
+        };
         let u = some_or!(upd => {
             for p in new_ps { let _ = self.store.delete(&p).await; }
             return Ok(None);
@@ -326,10 +429,16 @@ impl CompactionCtx<'_> {
                     let lvl = cm.levels[li].clone();
                     let dirty: BTreeSet<usize> = lvl.iter().enumerate().filter(|(_, s)| sst_max_drop_ts(s, &cm.dropped_tenants, d_gc, false).is_some()).map(|(i, _)| i).collect();
                     cont_if!(dirty.is_empty());
-                    let (ds, orig, mut nl, mut np): (Vec<_>, _, _, _) = (dirty.iter().map(|&i| &lvl[i]).collect(), sst_ids(&lvl), Vec::with_capacity(lvl.len()), vec![]);
+                    let (ds, orig, mut nl, mut np): (Vec<_>, _, _, Vec<String>) = (dirty.iter().map(|&i| &lvl[i]).collect(), sst_ids(&lvl), Vec::with_capacity(lvl.len()), vec![]);
                     for (idx, sst) in lvl.iter().enumerate() {
                         when!(!dirty.contains(&idx) => nl.push(sst.clone()); continue);
-                        let (rw, p) = self.merge_groups(&cm, li, &[(std::slice::from_ref(sst), false)], (d_gc, g_wm), is_bot_for(&cm, li + 1, std::iter::once(sst))).await?;
+                        let (rw, p) = match self.merge_groups(&cm, li, &[(std::slice::from_ref(sst), false)], (d_gc, g_wm), is_bot_for(&cm, li + 1, std::iter::once(sst))).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                for path in np { let _ = self.store.delete(&path).await; }
+                                return Err(e);
+                            }
+                        };
                         np.extend(p); nl.extend(rw);
                     }
                     let er = ds.iter().filter_map(|s| sst_max_drop_ts(s, &cm.dropped_tenants, d_gc, false)).max().unwrap_or(0).max(g_wm);
@@ -360,12 +469,12 @@ def_enum! { #[derive(Clone, Copy, PartialEq, Eq)] pub(crate) enum WalGc { Skip, 
 def_fns! {
     pub async fn compact_l0_to_l1_opts(st: &Osc, ca: &Tc, co: &Mc, gc_ts: Lsn, cfg: &Sc, force: bool) -> OptM {
         let (lim, cancel) = (CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec), || co.is_fenced());
-        CompactionCtx { store: st, cache: ca, coord: co, cfg, limiter: &lim, cancel: &cancel, on_manifest: &|_| {}, global_gc_safepoint: 0 }
+        CompactionCtx { store: st, cache: ca, coord: co, cfg, limiter: &lim, cancel: &cancel, on_manifest: &|_| {}, global_gc_safepoint: 0, active_watermark: &|| u64::MAX }
             .compact_l0_to_l1(gc_ts, force).await
     }
     pub async fn compact_level_if_over_budget(st: &Osc, ca: &Tc, co: &Mc, gc_ts: Lsn, cfg: &Sc, src: usize, bud: u64) -> OptM {
         let (lim, cancel) = (CompactionIoLimiter::new(cfg.compaction_io_limit_bytes_per_sec), || co.is_fenced());
-        CompactionCtx { store: st, cache: ca, coord: co, cfg, limiter: &lim, cancel: &cancel, on_manifest: &|_| {}, global_gc_safepoint: 0 }
+        CompactionCtx { store: st, cache: ca, coord: co, cfg, limiter: &lim, cancel: &cancel, on_manifest: &|_| {}, global_gc_safepoint: 0, active_watermark: &|| u64::MAX }
             .compact_level(gc_ts, src, bud).await
     }
     pub async fn run_gc(st: &Osc, co: &Mc, grace: u64) -> R<usize> {
@@ -426,7 +535,7 @@ def_fns! {
                     bail_if!(coord.is_fenced(), E::WriterFenced);
                     let ps: Vec<_> =
                         by_s.range(..=contig).flat_map(|(_, o)| o.iter().map(|(p, _)| *p)).collect();
-                    del += store.delete_pruned_wals(&ps, wal_gc == WalGc::Paced).await;
+                    del += store.delete_pruned_wals(&ps, wal_gc == WalGc::Paced, || coord.is_fenced()).await?;
                 }
                 Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
                 Err(_) => {}
@@ -438,6 +547,47 @@ def_fns! {
     if min_mid > 0 && let Err(E::WriterFenced) = bk.prune_manifest_index_le(min_mid, m.writer_epoch).await {
         coord.mark_fenced();
         return Err(E::WriterFenced);
+    }
+    // R6-S5: Prune stale manifest metadata (`dropped_tenants`, `mvcc_lock_tables`, `epoch_wal_history`)
+    // once all SSTs/WALs referencing them have been fully compacted/pruned.
+    let has_prunable_meta = m.dropped_tenants.iter().any(|(&t, &d)| can_prune_dropped_tenant(&m, t, d))
+        || m.mvcc_lock_tables.iter().any(|&(tid, tbl)| {
+            let pfx = encode_mvcc_lock_table_prefix(tid, tbl);
+            !m.l0_ssts.iter().chain(m.levels.iter().flatten()).any(|s| sst_overlaps_prefix(s, &pfx))
+        })
+        || (pruned > 0 && m.pinned_snapshots.is_empty() && m.epoch_wal_history.iter().any(|r| r.last_wal_seq <= pruned));
+    if has_prunable_meta && !coord.is_fenced() {
+        match coord.try_update(|cm| {
+            let mut changed = false;
+            let prune_t: Vec<Tid> = cm.dropped_tenants.iter()
+                .filter_map(|(&t, &d)| can_prune_dropped_tenant(cm, t, d).then_some(t))
+                .collect();
+            if !prune_t.is_empty() {
+                for t in prune_t { cm.dropped_tenants.remove(&t); }
+                changed = true;
+            }
+            let prune_lt: Vec<(Tid, Tbl)> = cm.mvcc_lock_tables.iter().copied()
+                .filter(|&(tid, tbl)| {
+                    let pfx = encode_mvcc_lock_table_prefix(tid, tbl);
+                    !cm.l0_ssts.iter().chain(cm.levels.iter().flatten()).any(|s| sst_overlaps_prefix(s, &pfx))
+                })
+                .collect();
+            if !prune_lt.is_empty() {
+                for k in prune_lt { cm.mvcc_lock_tables.remove(&k); }
+                changed = true;
+            }
+            if pruned > 0 && cm.pinned_snapshots.is_empty() {
+                let before = cm.epoch_wal_history.len();
+                cm.epoch_wal_history.retain(|r| r.last_wal_seq > pruned);
+                if cm.epoch_wal_history.len() < before { changed = true; }
+            }
+            changed
+        }).await {
+            Ok(Some(u)) => { on_manifest(u.clone()); m = u; }
+            Ok(None) => {}
+            Err(E::WriterFenced) => return Err(E::WriterFenced),
+            Err(_) => {}
+        }
     }
     let stop = !bk.uses_epoch_paths() || coord.is_fenced() || has_newer_ep(coord, &m).await.unwrap_or(false);
     ret_if!(stop, Ok(del));

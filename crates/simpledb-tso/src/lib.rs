@@ -99,11 +99,18 @@ impl EtcdTsoBackend {
         let client = Members::connect(cfg, "tso/leader").await?;
         let (wk, lk) = (Self::key(cfg, "window"), Self::key(cfg, "leader"));
         let (started, mut cli) = (std::time::Instant::now(), client.active());
-        let lid = cli
+        let grant = cli
             .lease_grant(ttl.max(3), None)
             .await
-            .map_err(|e| te("lease", e))?
-            .id();
+            .map_err(|e| te("lease", e))?;
+        let (lid, granted_ttl_ms) = (
+            grant.id(),
+            (grant.ttl().max(0) as u64).saturating_mul(1000),
+        );
+        if granted_ttl_ms < 1000 {
+            let _ = cli.lease_revoke(lid).await;
+            return Err(unavail("etcd granted invalid TSO lease TTL"));
+        }
         let opt = Some(PutOptions::new().with_lease(lid));
         let put = TxnOp::put(lk.as_str(), url.as_bytes().to_vec(), opt);
         let cmp = Compare::create_revision(lk.as_str(), CompareOp::Equal, 0);
@@ -112,13 +119,20 @@ impl EtcdTsoBackend {
             return Err(unavail("another TSO leader holds lease"));
         }
         let (stx, mut srx) = watch::channel(false);
-        let win = (ttl.max(3) as u64) * 1000 - 500;
+        let max_ttl_ms = ((ttl.max(3) as u64).saturating_mul(1000)).min(granted_ttl_ms);
+        let safe_window = move |secs: i64| -> Option<u64> {
+            (secs > 0).then(|| {
+                let server_ms = (secs as u64).saturating_mul(1000).min(max_ttl_ms);
+                server_ms.saturating_mul(8) / 10
+            })
+        };
+        let win = max_ttl_ms.saturating_mul(8) / 10;
         let (lost, valid) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(win)),
         );
         let (dl, m, lost_bg) = (valid.clone(), client.clone(), lost.clone());
-        let iv = Duration::from_millis(win / 4);
+        let iv = Duration::from_millis((win / 4).max(100));
         tokio::spawn(async move {
             let (mut wait, mut st): (_, Option<(LeaseKeeper, LeaseKeepAliveStream)>) =
                 (Duration::ZERO, None);
@@ -135,27 +149,56 @@ impl EtcdTsoBackend {
                     break;
                 }
                 // Reuse gRPC keepalive stream across ticks; reopen on error/disconnect.
-                // `lease_keep_alive` already sends the first keepalive and validates `ttl > 0`.
-                let ok = if let Some((k, rs)) = &mut st {
+                // `lease_keep_alive` proves `ttl >= 1s` but discards the exact server TTL,
+                // so cap reconnect extension conservatively at 1s and probe again promptly.
+                enum KaRes {
+                    Ok(u64, bool),
+                    Transient,
+                    Dead,
+                }
+                let res = if let Some((k, rs)) = &mut st {
                     let f = async {
                         k.keep_alive().await?;
                         rs.message().await
                     };
-                    matches!(timeout(iv, f).await, Ok(Ok(Some(ref r))) if r.ttl() > 0)
-                } else if let Ok(Ok(p)) = timeout(iv, m.active().lease_keep_alive(lid)).await {
-                    st = Some(p);
-                    true
+                    match timeout(iv, f).await {
+                        Ok(Ok(Some(r))) => match safe_window(r.ttl()) {
+                            Some(w) if r.id() == lid => KaRes::Ok(w, false),
+                            _ => KaRes::Dead,
+                        },
+                        Ok(Err(etcd_client::Error::LeaseKeepAliveError(_))) => KaRes::Dead,
+                        _ => KaRes::Transient,
+                    }
                 } else {
-                    false
+                    match timeout(iv, m.active().lease_keep_alive(lid)).await {
+                        Ok(Ok(p)) => {
+                            if p.0.id() != lid {
+                                KaRes::Dead
+                            } else {
+                                st = Some(p);
+                                match safe_window(1) {
+                                    Some(w) => KaRes::Ok(w, true),
+                                    None => KaRes::Dead,
+                                }
+                            }
+                        }
+                        Ok(Err(etcd_client::Error::LeaseKeepAliveError(_))) => KaRes::Dead,
+                        _ => KaRes::Transient,
+                    }
                 };
                 if started.elapsed().as_millis() >= prev as u128 {
                     break;
                 }
-                if ok {
-                    dl.store(sent.saturating_add(win), Ordering::Release);
-                    wait = iv;
-                } else {
-                    (st, wait) = (None, Duration::from_millis(100));
+                match res {
+                    KaRes::Ok(grant_win, fresh) => {
+                        let next = sent.saturating_add(grant_win);
+                        if !fresh || next > prev {
+                            dl.store(next, Ordering::Release);
+                        }
+                        wait = if fresh { Duration::from_millis(50) } else { iv };
+                    }
+                    KaRes::Dead => break,
+                    KaRes::Transient => (st, wait) = (None, Duration::from_millis(100)),
                 }
             }
             lost_bg.store(true, Ordering::Release);
@@ -233,12 +276,78 @@ impl TsoServer {
         pub fn is_fenced(&self) -> bool => self.2.load(Ordering::Acquire) || !self.0.0.is_healthy();
         pub fn shutdown(&self) => { self.2.store(true, Ordering::Release); self.0.0.shutdown(); let _ = self.4.send(true); };
         pub fn peek_latest(&self) -> GlobalTs => { let g = self.1.lock(); GlobalTs::compose(g.0, g.1).max(g.3) };
-        pub fn advance_at_least(&self, ts: GlobalTs) => { let _ = self.try_advance_at_least(ts); };
-        /// SEC-V20-5 + BUG-V20-10: Bounded watermark advance rejecting absurd future jumps & physical overflow.
-        pub fn try_advance_at_least(&self, ts: GlobalTs) -> DbResult<()> => { ensure!(!self.is_fenced(), unavail("TSO fenced")); let (fp, now, mut g) = (ts.physical_ms(), self.0.1.now_ms(), self.1.lock()); let cap = now.max(g.0).saturating_add(MAX_TSO_ADVANCE_SKEW_MS).min(SAFE_MAX_PHYSICAL_MS); ensure!(fp <= cap, DbError::SemanticError(format!("TSO advance physical_ms {fp} exceeds safe bound {cap}"))); g.3 = g.3.max(ts); let _ = Self::apply_floor(&mut g); Ok(()) };
-        fn apply_floor(g: &mut TsoState) -> Option<u64> => { if g.3 <= GlobalTs::compose(g.0, g.1) { return None; } let (fp, fl) = (g.3.physical_ms(), g.3.logical().saturating_add(1) & !1); let (np, nl) = if fl < TSO_MAX_LOGICAL - 2 { (fp, fl) } else { (fp.saturating_add(1), 0) }; if np < g.2 { (g.0, g.1) = (np, nl); None } else { Some((if fp >= g.2 { fp } else { np }).saturating_add(1)) } };
         pub async fn allocate_one(&self) -> DbResult<GlobalTs> => Ok(self.allocate_batch(1).await?.0);
     }
+    /// Best-effort hint. A later allocation will extend the window if necessary.
+    /// Transaction acknowledgements must use `advance_durable`.
+    pub fn advance_at_least(&self, ts: GlobalTs) {
+        let _ = self.record_floor(ts, true);
+    }
+
+    /// Confirm a floor synchronously only if the reserved window covers it.
+    pub fn try_advance_at_least(&self, ts: GlobalTs) -> DbResult<()> {
+        ensure!(
+            self.record_floor(ts, false)?.is_none(),
+            unavail("TSO floor requires window extension")
+        );
+        Ok(())
+    }
+
+    /// A restart on the same backend must issue timestamps above every
+    /// acknowledged floor, even if no allocation follows this call.
+    pub async fn advance_durable(&self, ts: GlobalTs) -> DbResult<()> {
+        if let Some(physical) = self.record_floor(ts, false)? {
+            self.extend_window(physical).await?;
+            // Recheck leadership and merge with concurrent advances after I/O.
+            self.try_advance_at_least(ts)?;
+        }
+        Ok(())
+    }
+
+    fn record_floor(&self, ts: GlobalTs, defer: bool) -> DbResult<Option<u64>> {
+        let (fp, now, mut g) = (ts.physical_ms(), self.0.1.now_ms(), self.1.lock());
+        ensure!(!self.is_fenced(), unavail("TSO fenced"));
+        let cap = now
+            .max(g.0)
+            .saturating_add(MAX_TSO_ADVANCE_SKEW_MS)
+            .min(SAFE_MAX_PHYSICAL_MS);
+        let next_phys = if ((ts.logical() + 1) & !1) < TSO_MAX_LOGICAL - 2 {
+            fp
+        } else {
+            fp.saturating_add(1)
+        };
+        ensure!(
+            next_phys <= cap,
+            DbError::SemanticError(format!(
+                "TSO advance physical_ms {next_phys} exceeds safe bound {cap}"
+            ))
+        );
+        let need = Self::apply_floor(&mut g, ts);
+        if need.is_none() || defer {
+            g.3 = g.3.max(ts);
+        }
+        Ok(need)
+    }
+
+    // Return the physical millisecond needing coverage without publishing
+    // any unreserved cursor. A logical rollover can itself cross the window.
+    fn apply_floor(g: &mut TsoState, ts: GlobalTs) -> Option<u64> {
+        if ts <= GlobalTs::compose(g.0, g.1) {
+            return None;
+        }
+        let (fp, fl) = (ts.physical_ms(), (ts.logical() + 1) & !1);
+        let (np, nl) = if fl < TSO_MAX_LOGICAL - 2 {
+            (fp, fl)
+        } else {
+            (fp + 1, 0)
+        };
+        if np >= g.2 {
+            return Some(np);
+        }
+        (g.0, g.1) = (np, nl);
+        None
+    }
+
     pub async fn start_with_clock(
         backend: Arc<dyn TsoWindowBackend>,
         clock: Arc<dyn ClockSource>,
@@ -246,7 +355,8 @@ impl TsoServer {
     ) -> DbResult<Arc<Self>> {
         let (win_ms, prev) = (window_ms.max(500), backend.load_window_ms().await?);
         let phys = clock.now_ms().max(1).max(prev.saturating_add(1));
-        let win = phys.saturating_add(win_ms);
+        let win = phys.saturating_add(win_ms).min(TSO_MAX_PHYSICAL_MS);
+        ensure!(phys < win, unavail("TSO physical window exhausted"));
         ensure!(
             backend.advance_window_ms(prev, win).await?,
             unavail("TSO CAS failed")
@@ -316,7 +426,8 @@ impl TsoServer {
             let now = self.0.1.now_ms();
             let mp = {
                 let mut g = self.1.lock();
-                if let Some(mp) = Self::apply_floor(&mut g) {
+                let floor = g.3;
+                if let Some(mp) = Self::apply_floor(&mut g, floor) {
                     mp
                 } else {
                     if now > g.0 && now < g.2 {
@@ -418,9 +529,10 @@ impl TsoBatchClient {
     fns! {
         pub fn from_local(server: Arc<TsoServer>, _wait_us: u64) -> Self => Self(TsoMode::Local(server));
         pub fn local_server(&self) -> Option<&Arc<TsoServer>> => if let TsoMode::Local(s) = &self.0 { Some(s) } else { None };
+        pub fn remote_endpoint(&self) -> Option<&str> => if let TsoMode::Remote(_, r) = &self.0 { Some(r.1.as_str()) } else { None };
         /// R2-STAB-2: Shut down embedded TsoServer immediately (revoking etcd TSO lease without TTL wait).
         pub fn shutdown(&self) => if let TsoMode::Local(s) = &self.0 { s.shutdown(); };
-        pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> => match &self.0 { TsoMode::Local(s) => s.try_advance_at_least(GlobalTs(ts)), TsoMode::Remote(_, r) => r.advance(ts).await };
+        pub async fn try_advance_at_least(&self, ts: u64) -> DbResult<()> => match &self.0 { TsoMode::Local(s) => s.advance_durable(GlobalTs(ts)).await, TsoMode::Remote(_, r) => r.advance(ts).await };
         pub fn advance_at_least(&self, ts: u64) => match &self.0 { TsoMode::Local(s) => s.advance_at_least(GlobalTs(ts)), TsoMode::Remote(_, r) => r.advance_bg(ts) };
         pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> => { let c = count.clamp(1, 65_536); match &self.0 { TsoMode::Local(s) => s.allocate_batch(c).await, TsoMode::Remote(_, r) => r.alloc(c).await } };
         pub async fn allocate(&self) -> DbResult<GlobalTs> => match &self.0 { TsoMode::Local(s) => s.allocate_one().await, TsoMode::Remote(tx, _) => { let (otx, orx) = oneshot::channel(); tx.send(otx).await.map_err(|_| unavail("batcher closed"))?; orx.await.map_err(|_| unavail("waiter dropped"))? } };
@@ -466,5 +578,36 @@ impl TsoBatchClient {
             }
         });
         Self(TsoMode::Remote(tx, r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedClock(u64);
+    impl ClockSource for FixedClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_tso_advance_logical_rollover_boundary_does_not_poison_floor() {
+        let backend = MemoryTsoBackend::new(SAFE_MAX_PHYSICAL_MS - 1_000);
+        let clock = Arc::new(FixedClock(SAFE_MAX_PHYSICAL_MS - 10));
+        let tso = TsoServer::start_with_clock(backend, clock, 500)
+            .await
+            .unwrap();
+        // Rollover at SAFE_MAX_PHYSICAL_MS with max logical pushes next_phys = SAFE_MAX_PHYSICAL_MS + 1.
+        let boundary = GlobalTs::compose(SAFE_MAX_PHYSICAL_MS, TSO_MAX_LOGICAL - 2);
+        assert!(
+            matches!(tso.try_advance_at_least(boundary), Err(DbError::SemanticError(_))),
+            "rollover past SAFE_MAX_PHYSICAL_MS must be rejected"
+        );
+        // Floor `g.3` must NOT have been poisoned by the rejected advance.
+        assert!(tso.1.lock().3 < boundary);
+        let ok = tso.allocate_one().await.unwrap();
+        assert!(ok.physical_ms() <= SAFE_MAX_PHYSICAL_MS);
     }
 }

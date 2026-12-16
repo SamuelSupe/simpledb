@@ -157,7 +157,8 @@ pub async fn load_information_schema_table(
     for d in if idx < 6 { &dbs[..] } else { &[] } {
         ctx.check_timeout()?;
         for t in cat.list_tables_at(tid, &d.name, tx, lsn).await? {
-            let _ = vis(&d.name, &t.name).then(|| tables.push((d.name.as_str(), t)));
+            let _ = (crate::dist_plan::check_not_internal_gidx(&t.name).is_ok() && vis(&d.name, &t.name))
+                .then(|| tables.push((d.name.as_str(), t)));
         }
     }
     for (d, t) in tables {

@@ -90,6 +90,11 @@ fn apply_set(s: &TableSchema, set: &Set, old: Option<&Row>, new: &mut Row) -> Db
         if v.0.len() == 2 && p0.trim_matches('`').eq_ignore_ascii_case("OLD") {
             return sem!("cannot assign to OLD row in trigger");
         }
+        if v.0.len() > 2
+            || (v.0.len() == 2 && !p0.trim_matches('`').eq_ignore_ascii_case("NEW"))
+        {
+            return sem!("invalid trigger SET target '{v}'; only NEW.<column> can be assigned");
+        }
         let col = expr::object_name_last(v);
         let ci = s.column_index(&col).ok_or(E::ColumnNotFound(col))?;
         let (c, g) = (&s.columns[ci], "the value specified for generated column");
@@ -111,14 +116,56 @@ fn apply_set(s: &TableSchema, set: &Set, old: Option<&Row>, new: &mut Row) -> Db
         }
         new[ci] = crate::row_io::cast_column(&eval(val, &vals, &RowScope { bindings: bs })?, c)?;
     }
+    crate::row_io::populate_generated_columns(s, new)?;
     Ok(())
 }
+fn shadowed_trigger_refs(st: &Statement) -> (bool, bool) {
+    use sqlparser::ast::{TableFactor, Visit, Visitor};
+    struct ShadowVisitor {
+        new: bool,
+        old: bool,
+    }
+    impl Visitor for ShadowVisitor {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, tf: &TableFactor) -> std::ops::ControlFlow<()> {
+            let mut check = |name: &str| {
+                if name.eq_ignore_ascii_case("new") {
+                    self.new = true;
+                } else if name.eq_ignore_ascii_case("old") {
+                    self.old = true;
+                }
+            };
+            match tf {
+                TableFactor::Table { name, alias, .. } => {
+                    if let Some(a) = alias {
+                        check(&a.name.value);
+                    } else if let Some(last) = name.0.last() {
+                        check(last.to_string().trim_matches('`'));
+                    }
+                }
+                TableFactor::Derived { alias: Some(a), .. }
+                | TableFactor::NestedJoin { alias: Some(a), .. } => {
+                    check(&a.name.value);
+                }
+                _ => {}
+            }
+            Continue(())
+        }
+    }
+    let mut vis = ShadowVisitor {
+        new: false,
+        old: false,
+    };
+    let _ = st.visit(&mut vis);
+    (vis.new, vis.old)
+}
 fn sub_refs(st: &mut Statement, s: &TableSchema, rows: [Option<&Row>; 2]) -> DbResult<()> {
+    let (shadow_new, shadow_old) = shadowed_trigger_refs(st);
     let res = sqlparser::ast::visit_expressions_mut(st, |e| {
         let Ci(v) = e else { return Continue(()) };
         let (i, t, bad, col) = match v.as_slice() {
-            [p, c] if p.value.eq_ignore_ascii_case("NEW") => (0, "NEW", "DELETE", &c.value),
-            [p, c] if p.value.eq_ignore_ascii_case("OLD") => (1, "OLD", "INSERT", &c.value),
+            [p, c] if p.value.eq_ignore_ascii_case("NEW") && !shadow_new => (0, "NEW", "DELETE", &c.value),
+            [p, c] if p.value.eq_ignore_ascii_case("OLD") && !shadow_old => (1, "OLD", "INSERT", &c.value),
             _ => return Continue(()),
         };
         match (rows[i], s.column_index(col)) {
@@ -126,7 +173,10 @@ fn sub_refs(st: &mut Statement, s: &TableSchema, rows: [Option<&Row>; 2]) -> DbR
             (Some(_), None) => Break(Err(E::ColumnNotFound(format!("{t}.{col}")))),
             (Some(r), Some(ci)) => {
                 let (v, c) = (r.get(ci).unwrap_or(&D::Null), s.columns[ci].collation);
-                let (l, is) = (expr::datum_to_ast_expr(v), matches!(v, D::String(_)));
+                let (l, is) = (
+                    expr::datum_to_ast_expr(v),
+                    matches!(v, D::String(_) | D::Enum(_, _)),
+                );
                 (*e = if is { wcol(l, c) } else { l }, Continue(())).1
             }
         }

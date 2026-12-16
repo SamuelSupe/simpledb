@@ -11,6 +11,7 @@ use simpledb_common::codec::{
     encode_mvcc_write_key_prefix as wk_pfx, encode_mvcc_write_subtag_prefix as sub_pfx,
     mvcc_write_key_prefix_and_ts as wk_parts, prefix_end,
 };
+use simpledb_common::error::InputError;
 use simpledb_common::{Durability as Dur, TableId as Tbl, TenantId as Tid, now_unix_ms};
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::OwnedMutexGuard as Omg;
@@ -93,29 +94,32 @@ impl PercolatorStorage {
         async fn has_rb(&self, sc: &Tss, wk: &B) -> R<bool> {
             Ok(sc.get(wk, self.0.visible_lsn()).await?.and_then(|b| Mw::decode(&b).ok()).is_some_and(|w| w.kind == Wk::Rollback || w.has_overlapped_rollback))
         }
-        async fn commit_unlock(&self, sc: &Tss, ops: Vec<Wo>, unl: Vec<B>, s: u64, d: Dur) -> R<()> {
+        async fn commit_unlock(&self, sc: &Tss, ops: Vec<Wo>, unl: Vec<B>, s: u64, d: Dur, latches: Vec<Omg<()>>) -> R<()> {
             if ops.is_empty() {
                 // An idempotent retry can observe a previous decision without
                 // submitting a new WAL batch. It still owes the same durability.
                 if matches!(d, Dur::Sync) { self.0.ensure_external_read_durable(self.0.visible_lsn()).await?; }
+                drop(latches);
                 return Ok(());
             }
-            sc.commit_ops(ops, d).await?;
+            sc.commit_ops_elr(ops, d, Some(Box::new(move || drop(latches)))).await?;
             unl.iter().for_each(|lk| _ = self.1.remove_if_owned(lk, s));
             Ok(())
         }
-        async fn fetch_refs(&self, sc: &Tss, rks: &[B], snap: u64) -> R<Vec<Option<B>>> {
-            let mut out = Vec::with_capacity(rks.len());
-            for ck in rks.chunks(256) { out.extend(sc.multi_get(ck, snap.max(self.0.visible_lsn())).await?); }
-            Ok(out)
+        fn required_data(&self, value: Option<B>, read_ts: u64, start_ts: u64) -> R<B> {
+            if let Some(v) = value { return Ok(v); }
+            // GC can overtake the snapshot between reading the write and its
+            // data. A retained base version can be older than the safepoint.
+            self.chk_gc(read_ts)?;
+            Err(cor(format!("missing MVCC data for start_ts {start_ts}")))
         }
         pub async fn commit_1pc(&self, t: Tid, b: Tbl, s: u64, muts: Vec<Pm>) -> R<u64> { self.commit_1pc_for_partition(t, b, s, 0, muts).await }
         pub async fn commit_1pc_for_partition(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>) -> R<u64> { self.commit_local(t, s, vec![(b, pp, muts)]).await }
         pub async fn commit_1pc_for_partition_at(&self, t: Tid, b: Tbl, s: u64, pp: u32, muts: Vec<Pm>, c_ts: &HashMap<B, u64>) -> R<u64> { self.commit_local_at(t, s, vec![(b, pp, muts)], &c_ts.iter().map(|(k, &v)| ((b, k.clone()), v)).collect::<HashMap<_, _>>()).await }
         pub async fn rollback_2pc(&self, t: Tid, b: Tbl, s: u64, ks: &[B]) -> R<()> {
             self.rw()?;
-            let (_, _latches) = self.lock_lks(t, b, ks).await;
-            self.rollback_locked(t, b, s, ks).await
+            let (_, latches) = self.lock_lks(t, b, ks).await;
+            self.rollback_locked(t, b, s, ks, latches).await
         }
         pub async fn resolve_lock(&self, t: Tid, b: Tbl, s: u64, c: u64, ks: &[B]) -> R<usize> {
             let owned;
@@ -128,11 +132,14 @@ impl PercolatorStorage {
         pub async fn mvcc_get_versioned(&self, t: Tid, b: Tbl, k: &[u8], ts: u64) -> R<Option<(u64, B)>> {
             when!(let Some(l) = self.1.record_read_and_check_lock(&lk_key(t, b, k), ts) => return Err(locked_err(&l)));
             let (sc, sk, ek) = (self.sc(t), wk_key(t, b, k, ts), prefix_end_ok(&wk_pfx(t, b, k))?);
-            let (cts, w) = some_or!(self.first_write(&sc, &sk, &ek, |c, w| (c <= ts && w.kind != Wk::Rollback).then_some(true)).await? => return Ok(None));
+            let (cts, w) = some_or!(self.first_write(&sc, &sk, &ek, |c, w| (c <= ts && !matches!(w.kind, Wk::Rollback | Wk::Lock)).then_some(true)).await? => return Ok(None));
             match w.kind {
                 Wk::PutInline(v) => Ok(Some((cts, v))),
-                Wk::PutDataRef => Ok(sc.get(&dk_key(t, b, k, w.start_ts), self.0.visible_lsn()).await?.map(|v| (cts, v))),
-                Wk::Delete | Wk::Rollback => Ok(None),
+                Wk::PutDataRef => {
+                    let value = sc.get(&dk_key(t, b, k, w.start_ts), self.0.visible_lsn()).await?;
+                    Ok(Some((cts, self.required_data(value, ts, w.start_ts)?)))
+                }
+                Wk::Delete | Wk::Rollback | Wk::Lock => Ok(None),
             }
         }
         fn stage_locks(&self, (t, b): (Tid, Tbl), s: u64, ms: &[Pm], mut mk: impl FnMut(&Pm) -> Ml) -> R<(LockInsertGuard, Vec<(B, u8)>)> {
@@ -151,11 +158,11 @@ impl PercolatorStorage {
         pub async fn check_secondary_locks(&self, t: Tid, b: Tbl, s: u64, ks: &[B]) -> R<Slc> {
             self.rw()?; // STOR-P0-3: Fail closed on read-only engines.
             chk_sts(s)?;
-            let ((lks, _latches), sc, mut max_min) = (self.lock_lks(t, b, ks).await, self.sc(t), s.saturating_add(1));
+            let ((lks, latches), sc, mut max_min) = (self.lock_lks(t, b, ks).await, self.sc(t), s.saturating_add(1));
             for (k, lk) in ks.iter().zip(&lks) {
-                when!(let Some(l) = self.1.get_lock(lk).filter(|l| l.start_ts == s) => max_min = max_min.max(l.min_commit_ts); continue);
+                when!(let Some(l) = self.1.get_lock(lk).filter(|l| l.start_ts == s && l.use_async_commit) => max_min = max_min.max(l.min_commit_ts); continue);
                 when!(let Some(st) = self.ws(&sc, (t, b), k, s).await? => return Ok(st.map_or(Slc::Aborted, |commit_ts| Slc::AlreadyCommitted { commit_ts })));
-                match self.rollback_locked(t, b, s, std::slice::from_ref(k)).await {
+                match self.rollback_locked(t, b, s, std::slice::from_ref(k), latches).await {
                     Ok(()) => return Ok(Slc::Aborted),
                     Err(E::WriteConflict(_)) => {
                         when!(let Some(Some(commit_ts)) = self.ws(&sc, (t, b), k, s).await? => return Ok(Slc::AlreadyCommitted { commit_ts }));
@@ -204,7 +211,7 @@ impl PercolatorStorage {
             when!(last.as_slice() != pfx => last.clear(); last.extend_from_slice(pfx); done = false);
             ret_if!(done || ts > hi, Ok(true));
             let w = Mw::decode(v)?;
-            ret_if!(w.kind == Wk::Rollback, Ok(true));
+            ret_if!(matches!(w.kind, Wk::Rollback | Wk::Lock), Ok(true));
             on(k, ts, w, &mut done)
         }).await
     }
@@ -229,7 +236,7 @@ impl PercolatorStorage {
             self.visit_writes(&sc, cur, ewk, (snap, ts), |k, _, w, done| {
                 *done = true;
                 let item = match w.kind {
-                    Wk::Delete | Wk::Rollback => return Ok(true),
+                    Wk::Delete | Wk::Rollback | Wk::Lock => return Ok(true),
                     Wk::PutInline(val) if buf.is_empty() => {
                         dec_log(k, &mut scr)?;
                         return f(&scr, &val);
@@ -258,10 +265,19 @@ impl PercolatorStorage {
                     .iter()
                     .filter_map(|(lk, it)| it.as_ref().err().map(|&s| dk_key(t, b, lk, s)))
                     .collect();
-                let mut vals = self.fetch_refs(&sc, &rks, snap).await?.into_iter();
+                let values = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
+                if values.len() != rks.len() {
+                    return Err(cor("MVCC data batch length mismatch"));
+                }
+                let mut vals = values.into_iter();
                 for (lk, it) in buf.drain(..) {
-                    let v = pick!(let Ok(v) = it => Some(v) ; vals.next().flatten());
-                    when!(let Some(v) = v, !f(&lk, &v)? => return Ok(()));
+                    let v = match it {
+                        Ok(v) => v,
+                        Err(start_ts) => self.required_data(vals.next().flatten(), ts, start_ts)?,
+                    };
+                    if !f(&lk, &v)? {
+                        return Ok(());
+                    }
                 }
             }
             match resume {
@@ -272,9 +288,9 @@ impl PercolatorStorage {
         Ok(())
     }
     def_fns! {
-        async fn rollback_locked(&self, t: Tid, b: Tbl, s: u64, lks: &[B]) -> R<()> {
+        async fn rollback_locked(&self, t: Tid, b: Tbl, s: u64, lks: &[B], latches: Vec<Omg<()>>) -> R<()> {
             self.rw()?;
-            let (sc, mut ops, mut unl) = (self.sc(t), Vec::with_capacity(lks.len() * 3), vec![]);
+            let (sc, sp, mut ops, mut unl) = (self.sc(t), self.0.global_gc_safepoint(), Vec::with_capacity(lks.len() * 3), vec![]);
             for lk in lks {
                 let lock_k = lk_key(t, b, lk);
                 let owned = self.1.get_lock(&lock_k).filter(|l| l.start_ts == s);
@@ -286,13 +302,35 @@ impl PercolatorStorage {
                 if let Some(l) = owned {
                     ops.push(Wo::del(lock_k.clone())); unl.push(lock_k);
                     when!(l.lock_type == Lk::Put && l.short_value.is_none() => ops.push(Wo::del(dk_key(t, b, lk, s))));
+                } else if sp > 0 && s <= sp {
+                    continue;
                 }
                 let rbk = wk_key(t, b, lk, s);
                 if let Some(raw) = sc.get(&rbk, self.0.visible_lsn()).await? && let Ok(mut ex) = Mw::decode(&raw) && ex.start_ts != s && ex.kind != Wk::Rollback {
-                    when!(!ex.has_overlapped_rollback => ex.has_overlapped_rollback = true; ops.push(Wo::put(rbk, ex.encode()?)));
+                    if !ex.has_overlapped_rollback {
+                        ex.has_overlapped_rollback = true;
+                        ops.push(Wo::put(rbk.clone(), ex.encode()?));
+                        // Co-write every intermediate Wk::Delete (`c > s`) in the same WAL batch so
+                        // lower-level bottommost GC compaction cannot drop a Delete shadowing `rbk@L_new`.
+                        let pfx = wk_pfx(t, b, lk);
+                        let mut dels = Vec::new();
+                        sc.visit_puts(&pfx, &rbk, self.0.visible_lsn(), &mut |k, v| {
+                            if let Some((_, c)) = wk_parts(k)
+                                && c > s
+                                && Mw::decode(v).is_ok_and(|w| w.kind == Wk::Delete)
+                            {
+                                dels.push((B::copy_from_slice(k), v.clone()));
+                            }
+                            Ok(true)
+                        })
+                        .await?;
+                        for (dk, dv) in dels {
+                            ops.push(Wo::put(dk, dv));
+                        }
+                    }
                 } else { ops.push(wr_op(rbk, s, Wk::Rollback, false)?); }
             }
-            self.commit_unlock(&sc, ops, unl, s, Dur::Sync).await
+            self.commit_unlock(&sc, ops, unl, s, Dur::Sync, latches).await
         }
         pub async fn prewrite(&self, req: Preq) -> R<Presp> { self.prewrite_at(req, &HashMap::new()).await }
         pub async fn prewrite_at(&self, mut req: Preq, c_ts: &HashMap<B, u64>) -> R<Presp> {
@@ -304,7 +342,7 @@ impl PercolatorStorage {
             req.mutations = collapse(req.mutations);
             let (t, b, s, now) = (req.tenant_id, req.table_id, req.start_ts, now_unix_ms());
             let (sc, lks): (_, Vec<_>) = (self.sc(t), req.mutations.iter().map(|m| lk_key(t, b, &m.logical_key)).collect());
-            let _latches = self.1.lock_keys(&lks).await;
+            let latches = self.1.lock_keys(&lks).await;
             let (guard, staged) = self.stage_locks((t, b), s, &req.mutations, |m| {
                 let (kind, sv) = match &m.kind {
                     Mk::Put(v) if v.len() <= INLINE_MAX => (Lk::Put, Some(v.clone())),
@@ -328,7 +366,7 @@ impl PercolatorStorage {
                 }
                 bail_if!(self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await?, E::TransactionAborted(format!("rb {s}")));
                 let l = self.1.get_lock(&lk).filter(|l| l.start_ts == s).ok_or_else(|| E::TransactionAborted(format!("lock {s} evicted")))?;
-                if st == 2 && l.use_async_commit {
+                if st == 2 {
                     let lm = l.min_commit_ts | 1;
                     bail_if!(lm == u64::MAX, E::SemanticError("start_ts overflow".into()));
                     fmin = fmin.max(lm); rmin = rmin.max(lm); written_keys.push(m.logical_key); continue;
@@ -336,19 +374,33 @@ impl PercolatorStorage {
                 // Only WAL application may expose a higher bound to readers.
                 // A rejected retry must leave the original lock blocking.
                 let mut eff = (*l).clone();
-                eff.min_commit_ts = eff.min_commit_ts.max(fmin);
-                fmin = fmin.max(eff.min_commit_ts | 1);
+                eff.min_commit_ts = eff.min_commit_ts.max(fmin) | 1;
+                fmin = fmin.max(eff.min_commit_ts);
                 bail_if!(fmin == u64::MAX, E::SemanticError("start_ts overflow".into()));
                 rmin = rmin.max(fmin); ops.push(Wo::put(lk, eff.encode()?));
                 when!(let Mk::Put(big) = m.kind, big.len() > INLINE_MAX => ops.push(Wo::put(dk_key(t, b, &m.logical_key, s), big)));
                 written_keys.push(m.logical_key);
             }
-            when!(!ops.is_empty() => _ = sc.commit_ops(ops, Dur::Sync).await?);
-            guard.disarm();
+            if ops.is_empty() {
+                self.0.ensure_external_read_durable(self.0.visible_lsn()).await?;
+                guard.disarm();
+                drop(latches);
+            } else if self.0.lock_table().is_some() {
+                // R6-S1: Transfer guard and latches into ELR so future cancellation cannot
+                // revert tentative locks or drop latches before apply_memtable completes.
+                let _ = sc.commit_ops_elr(ops, Dur::Sync, Some(Box::new(move || { drop(guard); drop(latches); }))).await?;
+            } else {
+                let _ = sc.commit_ops_elr(ops, Dur::Sync, Some(Box::new(move || drop(latches)))).await?;
+                guard.disarm();
+            }
             Ok(Presp { min_commit_ts: pick!(rmin > 0 => rmin ; fmin), written_keys })
         }
         pub async fn commit_local(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>) -> R<u64> { self.commit_local_at(t, s, gs, &HashMap::new()).await }
         pub async fn commit_local_at(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>, c_ts: &HashMap<(Tbl, B), u64>) -> R<u64> {
+            self.commit_local_inputs(t, s, gs, c_ts).await.map_err(|e| e.error)
+        }
+        /// Like commit_local_at, preserving the index of a blocked input group.
+        pub async fn commit_local_inputs(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>, c_ts: &HashMap<(Tbl, B), u64>) -> Result<u64, InputError> {
             self.rw()?; chk_sts(s)?; self.chk_gc(s)?;
             let (mut col, mut lks, mut max_chk) = (Vec::with_capacity(gs.len()), Vec::new(), s);
             for (b, pp, muts) in gs {
@@ -357,42 +409,76 @@ impl PercolatorStorage {
                 col.push((b, pp, muts));
             }
             // STOR-P0-2: Hold per-key latches across tentative 1PC staging, conflict check, WAL commit.
-            let _latches = self.1.lock_keys(&lks).await;
-            let (mut _gs, mut batches, sc, now) = (Vec::with_capacity(col.len()), vec![], self.sc(t), now_unix_ms());
-            for (b, pp, muts) in col {
-                let (g, _) = self.stage_locks((t, b), s, &muts, |m| Ml::new(Lk::Put, s, m.logical_key.clone(), pp, 1_000, now, max_chk.saturating_add(1)))?;
-                _gs.push(g); batches.push((b, muts));
+            let latches = self.1.lock_keys(&lks).await;
+            let mut existing_locks = Vec::new();
+            let mut max_min = 0u64;
+            for (b, _, muts) in &col {
+                for m in muts {
+                    let lk = lk_key(t, *b, &m.logical_key);
+                    if let Some(l) = self.1.get_lock(&lk).filter(|l| l.start_ts == s) {
+                        max_min = max_min.max(l.min_commit_ts);
+                        existing_locks.push((
+                            *b,
+                            m.logical_key.clone(),
+                            lk,
+                            l,
+                            matches!(&m.kind, Mk::Put(v) if v.len() > INLINE_MAX),
+                        ));
+                    }
+                }
+            }
+            let (mut gs, mut batches, sc, now) = (Vec::with_capacity(col.len()), vec![], self.sc(t), now_unix_ms());
+            for (input, (b, pp, muts)) in col.into_iter().enumerate() {
+                let (g, _) = self.stage_locks((t, b), s, &muts, |m| Ml::new(Lk::Put, s, m.logical_key.clone(), pp, 1_000, now, max_chk.saturating_add(1).max(max_min))).map_err(InputError::at(input))?;
+                gs.push(g); batches.push((b, muts));
             }
             std::sync::atomic::fence(SC);
-            let cts = max_chk.saturating_add(1).max(self.1.max_read_ts().saturating_add(1)) | 1;
-            bail_if!(cts == u64::MAX, E::SemanticError("start_ts overflow".into()));
+            let cts = max_chk.saturating_add(1).max(max_min).max(self.1.max_read_ts().saturating_add(1)) | 1;
+            bail_if!(cts == u64::MAX, E::SemanticError("start_ts overflow".into()).into());
             let mut ops = vec![];
+            for (b, k, lk, old_l, new_big_put) in &existing_locks {
+                ops.push(Wo::del(lk.clone()));
+                if old_l.lock_type == Lk::Put && old_l.short_value.is_none() && !*new_big_put {
+                    ops.push(Wo::del(dk_key(t, *b, k, s)));
+                }
+            }
             for (b, muts) in batches {
                 for m in &muts {
                     let chk = c_ts.get(&(b, m.logical_key.clone())).copied().unwrap_or(s).max(s);
-                    when!(let Some((c, _)) = self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? => return Err(E::WriteConflict(format!("1PC conflict {c} >= {chk}"))));
-                    bail_if!(self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await?, E::TransactionAborted(format!("1PC rb {s}")));
+                    when!(let Some((c, _)) = self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? => return Err(E::WriteConflict(format!("1PC conflict {c} >= {chk}")).into()));
+                    bail_if!(self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await?, E::TransactionAborted(format!("1PC rb {s}")).into());
                     let wk = wk_key(t, b, &m.logical_key, cts);
                     let kind = match &m.kind {
                         Mk::Put(v) if v.len() <= INLINE_MAX => Wk::PutInline(v.clone()),
                         Mk::Put(v) => { ops.push(Wo::put(dk_key(t, b, &m.logical_key, s), v.clone())); Wk::PutDataRef }
-                        Mk::Delete => Wk::Delete, Mk::LockOnly => continue,
+                        Mk::Delete => Wk::Delete, Mk::LockOnly => Wk::Lock,
                     };
                     ops.push(wr_op(wk.clone(), s, kind, self.has_rb(&sc, &wk).await?)?);
                 }
             }
-            when!(!ops.is_empty() => _ = sc.commit_ops(ops, Dur::Sync).await?);
+            if ops.is_empty() {
+                self.0.ensure_external_read_durable(self.0.visible_lsn()).await?;
+                drop(gs);
+                drop(latches);
+            } else {
+                // R6-S1: Transfer tentative 1PC guards and latches into ELR so future cancellation
+                // cannot drop tentative locks before apply_memtable advances visible_lsn.
+                let _ = sc.commit_ops_elr(ops, Dur::Sync, Some(Box::new(move || { drop(gs); drop(latches); }))).await?;
+                for (_, _, lk, _, _) in &existing_locks {
+                    let _ = self.1.remove_if_owned(lk, s);
+                }
+            }
             Ok(cts)
         }
         pub async fn commit_2pc(&self, t: Tid, b: Tbl, s: u64, c: u64, ks: &[B], d: Dur) -> R<()> {
             self.rw()?;
             bail_if!(c <= s, E::SemanticError(format!("invalid commit_ts {c} <= {s}")));
-            let ((lock_ks, _latches), sc, mut ops, mut unl) = (self.lock_lks(t, b, ks).await, self.sc(t), Vec::with_capacity(ks.len() * 2), vec![]);
+            let ((lock_ks, latches), sc, mut ops, mut unl) = (self.lock_lks(t, b, ks).await, self.sc(t), Vec::with_capacity(ks.len() * 2), vec![]);
             for (lk, lock_k) in ks.iter().zip(lock_ks) {
                 if let Some(l) = self.1.get_lock(&lock_k).filter(|l| l.start_ts == s) {
                     bail_if!(l.min_commit_ts > 0 && c < l.min_commit_ts, E::WriteConflict(format!("cts {c} < min {}", l.min_commit_ts)));
                     ops.push(Wo::del(lock_k.clone())); unl.push(lock_k);
-                    let kind = match l.lock_type { Lk::Put => l.short_value.clone().map_or(Wk::PutDataRef, Wk::PutInline), Lk::Delete => Wk::Delete, Lk::Pessimistic => continue };
+                    let kind = match l.lock_type { Lk::Put => l.short_value.clone().map_or(Wk::PutDataRef, Wk::PutInline), Lk::Delete => Wk::Delete, Lk::Pessimistic => Wk::Lock };
                     let wk = wk_key(t, b, lk, c);
                     ops.push(wr_op(wk.clone(), s, kind, self.has_rb(&sc, &wk).await?)?);
                 } else {
@@ -404,17 +490,20 @@ impl PercolatorStorage {
                     }
                 }
             }
-            self.commit_unlock(&sc, ops, unl, s, d).await
+            self.commit_unlock(&sc, ops, unl, s, d, latches).await
         }
         #[allow(clippy::too_many_arguments)]
         pub async fn check_txn_status(&self, t: Tid, b: Tbl, pk: &[u8], s: u64, caller: u64, now: u64, rb_miss: bool) -> R<Tsr> {
             let (sc, lk, wr) = (self.sc(t), lk_key(t, b, pk), !self.0.is_read_only());
-            let _latch = self.1.lock_one(&lk).await;
+            let latch = self.1.lock_one(&lk).await;
             if let Some(l) = self.1.get_lock(&lk).filter(|l| l.start_ts == s) {
+                // The status RPC is authoritative only on the actual primary.
+                // A secondary with the same row key can have a different TTL.
+                bail_if!(l.primary_key.as_ref() != pk, E::WriteConflict("status requested on a secondary lock".into()));
                 let mut min_commit_ts = l.min_commit_ts;
                 let secondaries = if l.use_async_commit { l.secondaries.clone() } else {
                     if l.is_expired(now) && wr {
-                        return match self.rollback_locked(t, b, s, &[B::copy_from_slice(pk)]).await {
+                        return match self.rollback_locked(t, b, s, &[B::copy_from_slice(pk)], vec![latch]).await {
                             Ok(()) => Ok(Tsr::RolledBack),
                             Err(E::WriteConflict(m)) => {
                                 when!(let Some(Some(commit_ts)) = self.ws(&sc, (t, b), pk, s).await? => self.1.remove_if_owned(&lk, s); return Ok(Tsr::Committed { commit_ts }));
@@ -425,9 +514,11 @@ impl PercolatorStorage {
                     }
                     if caller > 0 && min_commit_ts <= caller && wr {
                         // Keep the old bound visible until the WAL batch is applied.
+                        self.1.observe_ts(caller);
                         let mut u = (*l).clone();
-                        u.min_commit_ts = caller.saturating_add(1);
-                        sc.commit_ops(vec![Wo::put(lk, u.encode()?)], Dur::Sync).await?;
+                        u.min_commit_ts = caller.saturating_add(1) | 1;
+                        bail_if!(u.min_commit_ts == u64::MAX, E::SemanticError("start_ts overflow".into()));
+                        sc.commit_ops_elr(vec![Wo::put(lk, u.encode()?)], Dur::Sync, Some(Box::new(move || drop(latch)))).await?;
                         min_commit_ts = u.min_commit_ts;
                     }
                     vec![]
@@ -436,7 +527,7 @@ impl PercolatorStorage {
             }
             when!(let Some(st) = self.ws(&sc, (t, b), pk, s).await? => return Ok(st.map_or(Tsr::RolledBack, |commit_ts| Tsr::Committed { commit_ts })));
             ret_if!(self.has_rb(&sc, &wk_key(t, b, pk, s)).await?, Ok(Tsr::RolledBack));
-            when!(rb_miss && wr => self.rollback_locked(t, b, s, &[B::copy_from_slice(pk)]).await?; return Ok(Tsr::RolledBack));
+            when!(rb_miss && wr => self.rollback_locked(t, b, s, &[B::copy_from_slice(pk)], vec![latch]).await?; return Ok(Tsr::RolledBack));
             Ok(Tsr::LockNotFound)
         }
     }
@@ -475,7 +566,7 @@ impl PercolatorStorage {
             let mut logical = Vec::new();
             dec_log(k, &mut logical)?;
             let (value, data_ts) = match w.kind {
-                Wk::Delete | Wk::Rollback => (None, None),
+                Wk::Delete | Wk::Rollback | Wk::Lock => (None, None),
                 Wk::PutInline(v) => (Some(v), None),
                 Wk::PutDataRef => {
                     refs += 1;
@@ -503,10 +594,8 @@ impl PercolatorStorage {
                 break;
             }
             if let Some(ts) = data_ts {
-                let data = sc
-                    .get(&dk_key(t, b, &row.key, ts), snap)
-                    .await?
-                    .ok_or_else(|| cor("missing archived data value"))?;
+                let value = sc.get(&dk_key(t, b, &row.key, ts), snap.max(self.0.visible_lsn())).await?;
+                let data = self.required_data(value, lo, ts)?;
                 if !rows.is_empty() && bytes + data.len() > PAGE {
                     next = Some(wk_key(t, b, &row.key, row.commit_ts));
                     break;

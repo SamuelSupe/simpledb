@@ -89,24 +89,37 @@ impl DistributedRuntime {
                 bail_if!(bad, cor_err("DDL journal and catalog disagree"));
                 entries.push((e.clone(), cur.map(|m| m.schema.clone())));
             }
-            let targets: Vec<_> = if published { job.cells.clone() } else { job.cells.iter().filter(|c| self.cell_pool(c).is_ok()).cloned().collect() };
-            self.broadcast_rpc(&targets, &DistRpcReq::ApplyDdl(job.id, entries, published)).await?;
+            if job.cells.iter().any(|c| self.cell_pool(c).is_err())
+                && self.directory.has_topology_store()
+            {
+                let _ = self.directory.sync_topology_from_store().await;
+            }
+            for c in &job.cells {
+                self.cell_pool(c).map_err(|_| busy_err(format!("DDL cell '{c}' missing from router topology")))?;
+            }
+            self.broadcast_rpc(&job.cells, &DistRpcReq::ApplyDdl(job.id, entries, published)).await?;
             self.transition(g, job, DdlAction::Finish).await?;
             tracing::info!(ddl_id = job.id, published, "distributed DDL reconciled");
             Ok(())
         }
         async fn prepare_ddl_inner(&self, guard: &Access, changes: Vec<(&GlobalTableMeta, bool)>) -> DbResult<DdlJob> {
-            let (cells, mut entries, mut creates) = (self.cell_ids(), Vec::new(), Vec::new());
+            let (cells, mut entries) = (self.cell_ids(), Vec::new());
+            let mut by_tenant: std::collections::BTreeMap<String, (String, Vec<(String, String)>)> = std::collections::BTreeMap::new();
             for (m, drop_t) in changes {
                 let old = self.catalog.get_cached(&m.tenant_slug, &m.db_name, &m.schema.name);
                 bail_if!(old.as_ref().is_some_and(|o| o.schema.table_id != m.schema.table_id) || (drop_t && old.is_none()), conflict_err("DDL target changed"));
-                when!(old.is_none() => creates.push((m.db_name.clone(), m.schema.name.clone())));
+                let (_, tcreates) = by_tenant
+                    .entry(m.tenant_slug.to_ascii_lowercase())
+                    .or_insert_with(|| (m.tenant_slug.clone(), Vec::new()));
+                when!(old.is_none() => tcreates.push((m.db_name.clone(), m.schema.name.clone())));
                 entries.push(mk_entry(m, old.map_or(0, |v| v.physical_id()), drop_t));
             }
             bail_if!(entries.is_empty() || cells.is_empty(), unsup_err("expected DDL targets and a non-empty placement"));
             for cid in &cells { bail_if!(!self.is_cell_healthy(cid), busy_err(format!("cell '{cid}' is unhealthy"))); }
-            let probe = if !creates.is_empty() { DistRpcReq::RestoreCheck(entries[0].tenant.clone(), creates) } else { DistRpcReq::InspectTables(vec![]) };
-            futures::future::try_join_all(cells.iter().map(|c| self.rpc_cell_timeout(c, &probe, Duration::from_secs(3)))).await?;
+            for (_, (tenant_slug, tcreates)) in by_tenant {
+                let probe = DistRpcReq::RestoreCheck(tenant_slug, tcreates);
+                futures::future::try_join_all(cells.iter().map(|c| self.rpc_cell_timeout(c, &probe, Duration::from_secs(3)))).await?;
+            }
             let job = mk_job(self.tso.allocate().await?.as_u64(), guard.version, cells, entries);
             self.transition(guard, &job, DdlAction::Prepare).await?;
             guard.renew_job(&job);

@@ -72,9 +72,9 @@ impl Serialize for DumpDatum<'_> {
                 let r = j.as_ref();
                 ret_if!(r.tag() == 0, ser_one(s, "$smdb_json_null", &true));
                 let wrap = r.object_len() == Some(1)
-                    && ["$smdb_json_null", "$smdb_json", "$smdb_f64"]
-                        .iter()
-                        .any(|k| r.get_field(k).is_some());
+                    && r.object_iter()
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with("$smdb_"));
                 ret_if!(wrap, ser_one(s, "$smdb_json", &r.to_serde_value()));
                 self.0.serialize(s)
             }
@@ -220,7 +220,7 @@ impl DumpSessionManager {
             let eff_mem = q.max_query_memory_bytes.min(q.max_tenant_memory_bytes).max(64 * 1024) as usize;
             let max_rows = req.max_rows.unwrap_or(500).clamp(1, 4096);
             let budget = req.max_bytes.map_or_else(|| (4 * 1024 * 1024).min(eff_mem / 2).max(MIN_BATCH_BYTES), |b| b.clamp(MIN_BATCH_BYTES, (8 * 1024 * 1024).min(eff_mem)));
-            let qos = QueryQos::new(tenant, Duration::from_millis(q.max_query_timeout_ms.max(1)), rt.sql.tenant_mem_counter(tenant.tenant_id));
+            let qos = QueryQos::new(tenant, Duration::from_millis(q.max_query_timeout_ms.clamp(1, 86_400_000)), rt.sql.tenant_mem_counter(tenant.tenant_id));
             let scoped = rt.sql.txn_manager().scoped_storage(tenant.tenant_id);
             let pfx = encode_table_row_prefix(tenant.tenant_id, schema.table_id);
             let end = prefix_end(&pfx).ok_or_else(|| int_err("table prefix overflow"))?;
@@ -446,5 +446,35 @@ fns! {
         }
         out.extend(map.into_values());
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_common::jsonb::Jsonb;
+
+    #[test]
+    fn inv_v6_dump_datum_escapes_all_smdb_sentinels() {
+        for sentinel in [
+            "$smdb_json_null",
+            "$smdb_json",
+            "$smdb_f64",
+            "$smdb_hex",
+            "$smdb_i64",
+            "$smdb_decimal",
+            "$smdb_date",
+            "$smdb_timestamp",
+        ] {
+            let raw = serde_json::json!({ sentinel: "42" });
+            let d = Datum::Jsonb(Jsonb::from_serde_value(&raw));
+            let dumped = serde_json::to_value(DumpDatum(&d)).unwrap();
+            assert!(
+                dumped.get("$smdb_json").is_some(),
+                "DumpDatum must escape sentinel key {sentinel}: got {dumped}"
+            );
+            let restored = Datum::from_json_param(&dumped);
+            assert_eq!(restored, d, "round-trip failed for sentinel {sentinel}");
+        }
     }
 }

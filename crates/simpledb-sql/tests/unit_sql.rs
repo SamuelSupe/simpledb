@@ -2419,7 +2419,8 @@ async fn deep_audit_sql_correctness_regressions() {
         Err(DbError::QueryLimitExceeded(_))
     ));
 
-    // 6. ORDER BY json_col uses semantic Jsonb ordering, NOT memcomparable index bytes!
+    // 6. ORDER BY json_col uses total-preorder cmp_sql (consistent with WHERE/EqKey:
+    // JsonNull < -5 < true(=1) < 10 < "abc"), NOT memcomparable index bytes (which puts true last)!
     sql.execute(
         &tenant,
         default_opts(),
@@ -2449,7 +2450,7 @@ async fn deep_audit_sql_correctness_regressions() {
         .into_iter()
         .map(|r| r[0].to_string_lossy().unwrap())
         .collect();
-    assert_eq!(ordered, vec!["null", "true", "-5", "10", "\"abc\""]);
+    assert_eq!(ordered, vec!["null", "-5", "true", "10", "\"abc\""]);
 
     // 7. LIKE escape_char (default `\` and custom `ESCAPE '!'`) + LIKE/SUBSTRING in aggregates & subqueries!
     assert_eq!(

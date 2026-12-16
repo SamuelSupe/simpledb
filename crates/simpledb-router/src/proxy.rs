@@ -57,6 +57,10 @@ structs! {
     struct ForwardCtx<'a> { method: &'a Method, pq: &'a str, path: &'a str, headers: &'a HeaderMap, body: &'a Bytes, tenant: &'a str, tc: &'a TraceContext, child_tp: &'a str, is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn> }
     struct SharedAccessGuard { access: Option<Arc<crate::control::Access>>, dist: Arc<DistributedRuntime>, defer: bool }
 }
+enum DistHandle {
+    Responded(Response),
+    Forward(Option<Arc<crate::control::Access>>),
+}
 impl Drop for SharedAccessGuard {
     fn drop(&mut self) {
         if self.defer
@@ -162,10 +166,13 @@ impl RunningRouter {
     fns! { pub fn url(&self) -> String { format!("{}://{}", if self.tls_enabled { "https" } else { "http" }, self.addr) } }
     afns! {
         pub async fn shutdown(self) {
-            if let Some(ref d) = self.state.dist { d.shutdown(); }
             let _ = self.shutdown_tx.send(true);
             let ms = std::env::var("SIMPLEDB_SHUTDOWN_DRAIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
             join_or_abort(self.join_handle, Duration::from_millis(ms)).await;
+            if let Some(ref d) = self.state.dist {
+                let _ = tokio::time::timeout(Duration::from_secs(5), d.wait_detached_2pc()).await;
+                d.shutdown();
+            }
             for bh in self.bg_handles { join_or_abort(bh, Duration::from_secs(2)).await; }
         }
     }
@@ -183,6 +190,23 @@ afns! {
         let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
         let addr = listener.local_addr().map_err(|e| int_err(format!("local_addr: {e}")))?;
         let bound_url = resolve_bound_url(opts.advertise_url.as_deref(), &opts.ha_coordinator, opts.distributed.as_ref(), addr, tls_enabled)?;
+        if let Some(ref cfg) = opts.topology_storage {
+            // R6-D6: Fail fast if explicitly configured topology_storage cannot initialize
+            // instead of silently degrading into volatile single-node split-brain routing.
+            let store = simpledb_storage::ObjectStoreClient::new(cfg)?;
+            dir.set_topology_store(store);
+            let _ = dir.sync_topology_from_store().await;
+            let d = dir.clone();
+            bg.push(spawn_poller(rx.clone(), Duration::from_secs(2), true, move || {
+                let d = d.clone();
+                async move { let _ = d.sync_topology_from_store().await; }
+            }));
+        }
+        if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
+            let cid = dir.default_cell.cell_id.clone();
+            dir.sync_cell_ha_primary_once(&cid, opts.ha_storage.as_ref(), opts.ha_coordinator.as_ref()).await;
+            bg.extend(dir.ensure_cell_ha_watcher(cid, opts.ha_storage.clone(), opts.ha_coordinator.clone()).await);
+        }
         let dist = if let Some(dcfg) = opts.distributed.clone().filter(|d| d.enabled) {
             let rpc = build_http_client(opts.upstream_tls.as_ref(), 30, 3)?;
             let tok = dcfg.internal_auth_token.clone().or_else(|| opts.admin_token.clone());
@@ -210,24 +234,6 @@ afns! {
         } else { None };
         let state = mk_router_state(dir, opts.admin_token, opts.auth_enabled, otel, dist);
         let app = build_router_app(Arc::new(state.clone()));
-        if let Some(ref cfg) = opts.topology_storage {
-            match simpledb_storage::ObjectStoreClient::new(cfg) {
-                Ok(store) => {
-                    state.directory.set_topology_store(store);
-                    let _ = state.directory.sync_topology_from_store().await;
-                    let d = state.directory.clone();
-                    bg.push(spawn_poller(rx.clone(), Duration::from_secs(2), true, move || {
-                        let d = d.clone();
-                        async move { let _ = d.sync_topology_from_store().await; }
-                    }));
-                }
-                Err(e) => tracing::warn!("Router topology_storage init failed: {e}"),
-            }
-        }
-        if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
-            let cid = state.directory.default_cell.cell_id.clone();
-            bg.extend(state.directory.ensure_cell_ha_watcher(cid, opts.ha_storage, opts.ha_coordinator).await);
-        }
         let join_handle = tokio::spawn(serve_axum_with_optional_tls(listener, app, tls_acc, rx));
         Ok(mk_running_router(addr, tls_enabled, state, tx, join_handle, bg))
     }
@@ -278,14 +284,45 @@ fns! {
     fn build_router_app(state: Arc<RouterState>) -> Router {
         let ui = Router::new().route("/ui", get(handle_ui_index)).route("/ui/", get(handle_ui_index)).route("/ui/{*path}", get(handle_ui_wildcard))
             .layer(CompressionLayer::new().compress_when(SizeAbove::new(1024)));
-        Router::new().merge(ui).fallback(any(handle_proxy)).layer(RequestDecompressionLayer::new()).layer(middleware::from_fn(limit_raw_body)).layer(CorsLayer::permissive()).with_state(state)
+        Router::new().merge(ui).fallback(any(handle_proxy)).layer(RequestDecompressionLayer::new()).layer(middleware::from_fn(limit_raw_body)).layer(middleware::from_fn(catch_panic_router_mw)).layer(CorsLayer::permissive()).with_state(state)
     }
     fn json_err(sc: StatusCode, code: u16, sql_state: &str, msg: &str, retryable: bool) -> Response {
         (sc, Json(json!({ "error": { "code": code, "sql_state": sql_state, "message": msg, "retryable": retryable } }))).into_response()
     }
     fn busy_json(msg: &str) -> Response { json_err(StatusCode::SERVICE_UNAVAILABLE, 1205, "HY000", msg, true) }
-    /// BUG-45a: reject relative/protocol-relative/control-char URIs to prevent SSRF or token leaks.
-    pub fn is_safe_proxy_path(pq: &str) -> bool { pq.starts_with('/') && !pq.starts_with("//") && !pq.bytes().any(|b| b < 0x20 || b == 0x7f) }
+    /// BUG-45a: reject relative/protocol-relative/dot-segment/encoded-slash/control-char URIs
+    /// so reqwest WHATWG URL normalization cannot bypass Router firewall or distributed routing.
+    pub fn is_safe_proxy_path(pq: &str) -> bool {
+        if !pq.starts_with('/') || pq.starts_with("//") || pq.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        let raw_path = pq.split_once('?').map_or(pq, |(p, _)| p);
+        if raw_path.contains('\\') || raw_path.contains('#') || raw_path.contains("//") {
+            return false;
+        }
+        let bytes = raw_path.as_bytes();
+        let mut decoded = String::with_capacity(raw_path.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let Some(hex) = raw_path.get(i + 1..i + 3) else { return false };
+                let Ok(val) = u8::from_str_radix(hex, 16) else { return false };
+                if matches!(val, b'/' | b'\\' | b'#' | b'?' | 0x00..=0x1f | 0x7f) {
+                    return false;
+                }
+                decoded.push(val as char);
+                i += 3;
+            } else {
+                decoded.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        if decoded.split('/').any(|seg| seg == "." || seg == "..") {
+            return false;
+        }
+        reqwest::Url::parse(&format!("http://simpledb.invalid{pq}"))
+            .is_ok_and(|u| u.host_str() == Some("simpledb.invalid") && u.path() == raw_path)
+    }
     fn verify_token(expected: Option<&str>, auth_enabled: bool, given: Option<&str>, missing: &'static str, bad: &'static str) -> Result<(), &'static str> {
         match expected { Some("") => Err(bad), Some(exp) if !given.is_some_and(|g| const_time_eq(g.as_bytes(), exp.as_bytes())) => Err(bad), None if auth_enabled => Err(missing), _ => Ok(()) }
     }
@@ -502,6 +539,30 @@ async fn mutate_cell_draft<R>(
         _ => Err((StatusCode::NOT_FOUND, format!("cell '{cid}' not found")).into_response()),
     }
 }
+async fn catch_panic_router_mw(req: Request, next: middleware::Next) -> Response {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            tracing::error!("Router HTTP handler panicked: {msg}");
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                1105,
+                "HY000",
+                "internal router error",
+                false,
+            )
+        }
+    }
+}
 afns! {
     async fn handle_router_control(state: &RouterState, method: &Method, path: &str, body: &Bytes) -> Result<Response, Response> {
         let (dir, cas_err) = (&state.directory, |e: DbError| busy_json(&e.to_string()));
@@ -603,26 +664,102 @@ afns! {
             }
         };
         let (tenant, is_stream) = (extract_tenant_slug(&parts.headers), matches!(path, "/v1/query/stream" | "/internal/events"));
+        // R5-D4: Resolve `/v1/admin/tenants/{slug}...` (and `POST /v1/admin/tenants` with body slug)
+        // using the target tenant slug instead of `X-Db-Tenant` (which defaults to `"default"`).
+        let admin_path_slug: Option<(String, bool)> = path
+            .strip_prefix("/v1/admin/tenants/")
+            .and_then(|rest| {
+                let mut segs = rest.splitn(2, '/');
+                let raw = segs.next().filter(|s| !s.is_empty())?;
+                let exact_tenant_path = segs.next().is_none();
+                let mut out = Vec::with_capacity(raw.len());
+                let b = raw.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if b[i] == b'%' && i + 2 < b.len() {
+                        let hi = (b[i + 1] as char).to_digit(16)?;
+                        let lo = (b[i + 2] as char).to_digit(16)?;
+                        out.push(((hi << 4) | lo) as u8);
+                        i += 3;
+                    } else {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+                String::from_utf8(out).ok().map(|s| (s, exact_tenant_path))
+            });
+        let admin_create_slug: Option<String> = (parts.method == Method::POST && path == "/v1/admin/tenants")
+            .then(|| serde_json::from_slice::<Value>(&body_bytes).ok())
+            .flatten()
+            .and_then(|v| v.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+        let route_tenant: &str = admin_path_slug
+            .as_ref()
+            .map(|(s, _)| s.as_str())
+            .or(admin_create_slug.as_deref())
+            .unwrap_or(tenant);
+        let mut local_ddl_guard = None;
+        // R5-D3: Block `DELETE /v1/admin/tenants/{slug}` while the tenant still owns distributed
+        // partitioned tables, holding a shared Access guard across the delete forward so no
+        // concurrent distributed DDL can race with tenant deletion.
         if let Some(ref dist) = state.dist
+            && parts.method == Method::DELETE
+            && let Some((ref del_slug, true)) = admin_path_slug
+        {
+            if state.auth_enabled
+                && state.admin_token.is_some()
+                && let Err(msg) = verify_token(
+                    state.admin_token.as_deref(),
+                    true,
+                    extract_bearer_token(&parts.headers),
+                    "admin_token required when auth is enabled",
+                    "invalid or missing admin token",
+                )
+            {
+                return json_err(StatusCode::UNAUTHORIZED, 1045, "28000", msg, false);
+            }
+            let g = match dist.acquire(None, false).await {
+                Ok(g) => g,
+                Err(e) => return ApiError(e).into_response(),
+            };
+            if g.version != dist.catalog.cached_version()
+                && let Err(e) = dist.catalog.refresh().await
+            {
+                g.release().await;
+                return ApiError(e).into_response();
+            }
+            if dist.catalog.has_tables_for_tenant(del_slug) {
+                g.release().await;
+                return ApiError(crate::conflict_err(format!(
+                    "cannot delete tenant '{del_slug}' while it still owns distributed partitioned tables; drop them first"
+                )))
+                .into_response();
+            }
+            local_ddl_guard = Some(Arc::new(g));
+        } else if let Some(ref dist) = state.dist
             && parts.method == Method::POST
             && matches!(path, "/v1/query" | "/v1/query/batch" | "/v1/query/stream" | "/v1/prepare" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/begin" | "/v1/tx/commit" | "/v1/tx/rollback")
-            && let Some(r) = try_handle_distributed(dist, state.auth_enabled, (path, &parts.headers, &body_bytes, tenant)).await
         {
-            return r;
+            match try_handle_distributed(dist, state.auth_enabled, (path, &parts.headers, &body_bytes, tenant)).await {
+                DistHandle::Responded(r) => return r,
+                DistHandle::Forward(g) => local_ddl_guard = g,
+            }
         }
         let dir = &state.directory;
-        let cell = dir.resolve_cell(tenant);
+        let cell = dir.resolve_cell(route_tenant);
         let prev_url = cell.primary().url.clone();
         let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
-        let ctx = ForwardCtx { method: &parts.method, pq, path, headers: &parts.headers, body: &body_bytes, tenant, tc: &tc, child_tp, is_stream, route_to_replica, read_pref, min_lsn };
+        let ctx = ForwardCtx { method: &parts.method, pq, path, headers: &parts.headers, body: &body_bytes, tenant: route_tenant, tc: &tc, child_tp, is_stream, route_to_replica, read_pref, min_lsn };
         let (resp, ambiguous) = forward_to_cell(&state, &cell, &ctx).await;
         let safe_503 = route_to_replica || parts.method == Method::GET || (!ambiguous && matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit") && header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty()));
         let suspended = resp.status() == StatusCode::FORBIDDEN && resp.headers().get("x-db-tenant-suspended").is_some();
-        if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
+        let resp = if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
             if dir.has_topology_store() { let _ = dir.sync_topology_if_stale(Instant::now()).await; }
-            let new_cell = dir.resolve_cell(tenant);
-            if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_url { drain_body(resp).await; return forward_to_cell(&state, &new_cell, &ctx).await.0; }
-        }
+            let new_cell = dir.resolve_cell(route_tenant);
+            if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_url { drain_body(resp).await; forward_to_cell(&state, &new_cell, &ctx).await.0 } else { resp }
+        } else {
+            resp
+        };
+        if let Some(g) = local_ddl_guard { release_shared(g).await; }
         resp
     }
 }
@@ -712,7 +849,10 @@ afns! {
     async fn route_session(dist: &DistributedRuntime, (path, headers, body, tenant): (&str, &HeaderMap, &Bytes, &str), query: Option<&QueryRequest>, principal: Option<&str>) -> DbResult<Option<Response>> {
         ret_if!(!matches!(path, "/v1/query" | "/v1/tx/commit" | "/v1/tx/rollback"), Ok(None));
         let mut payload = (path != "/v1/query").then(|| serde_json::from_slice::<Value>(body).ok()).flatten();
-        let Some(id) = query.and_then(|q| q.tx_id.as_deref()).or_else(|| req_tx_id(headers, payload.as_ref())).filter(|id| id.starts_with(GLOBAL_TX_PREFIX)).map(str::to_owned) else { return Ok(None) };
+        let body_tx = query.and_then(|q| q.tx_id.as_deref()).or_else(|| payload.as_ref().and_then(|v| v.get("tx_id")?.as_str()));
+        let hdr_tx = header_str(headers, HDR_TX_ID);
+        bail_if!(matches!((body_tx, hdr_tx), (Some(b), Some(h)) if !b.is_empty() && !h.is_empty() && b != h), unsup_err("conflicting transaction IDs"));
+        let Some(id) = body_tx.or(hdr_tx).filter(|id| id.starts_with(GLOBAL_TX_PREFIX)).map(str::to_owned) else { return Ok(None) };
         let idem_key = (path == "/v1/tx/commit").then(|| header_str(headers, "idempotency-key").filter(|k| !k.is_empty())).flatten();
         let clean_hdrs = || { let mut h = headers.clone(); for n in [HDR_TX_ID, "x-db-min-global-ts", "x-db-distributed-tx", "host", "content-length", "content-encoding", "accept-encoding"] { h.remove(n); } strip_hop_by_hop_headers(&mut h); h };
         let mut s_opt = match dist.sessions.get(&id).map(|e| e.value().clone()) { Some(a) => Some(a.lock_owned().await), None => None };
@@ -721,7 +861,7 @@ afns! {
             bail_if!(!s.owner_principal.is_empty() && principal.is_some_and(|p| !p.is_empty() && p != s.owner_principal), DbError::Forbidden("transaction belongs to another principal".into()));
             if !dist.sessions.contains_key(&id) { bail_if!(idem_key.is_none(), DbError::TransactionNotFound(id)); s_opt = None; }
         }
-        let (url, local, live) = if let Some(mut s) = s_opt {
+        let (cid, local, live) = if let Some(mut s) = s_opt {
             ret_if!(!s.auto_scope && s.local.is_none(), Ok(None));
             if path == "/v1/query" {
                 let q = query.ok_or_else(|| sem_err("malformed transaction query"))?;
@@ -730,34 +870,59 @@ afns! {
                     s.auto_scope = false; return Ok(None);
                 }
                 if s.local.is_none() {
-                    let url = dist.directory.resolve_cell(tenant).primary().url.clone();
+                    let cell = dist.directory.resolve_cell(tenant);
+                    let (cid, url) = (cell.cell_id.clone(), cell.primary().url.clone());
                     let mut begin = clean_hdrs(); begin.remove("idempotency-key");
+                    if let Some(m) = [s.min_lsn, extract_u64_header(headers, HDR_MIN_LSN)].into_iter().flatten().max()
+                        && let Ok(hv) = HeaderValue::from_str(&m.to_string())
+                    {
+                        begin.insert(HDR_MIN_LSN, hv);
+                    }
                     let r = dist.rpc_client.post(format!("{url}/v1/tx/begin")).timeout(Duration::from_secs(60)).headers(begin).json(&mk_begin_req(s.isolation, s.read_only)).send().await.map_err(busy_err)?;
                     if !r.status().is_success() { drop(s); return Ok(Some(resp_from_upstream(r).await?)); }
                     let b: BeginTxResponse = r.json().await.map_err(busy_err)?;
-                    (s.local, s.auto_scope) = (Some((url, b.tx_id)), false);
+                    (s.local, s.auto_scope) = (Some((cid, b.tx_id)), false);
                     dist.active_tx_ts.remove(&s.start_ts);
                     let _ = dist.tso.bootstrap.number(Control::Leave(id.clone())).await;
                 }
             }
-            let Some((url, local)) = s.local.clone() else { return Ok(None) };
+            let Some((cid, local)) = s.local.clone() else { return Ok(None) };
+            if let Some(ik) = idem_key {
+                let _ = dist.lookup_local_replay(tenant, principal.unwrap_or(""), ik, &id)?;
+            }
             s.last_active_ms = simpledb_common::now_unix_ms();
-            (url, local, Some(s))
-        } else if let Some(ik) = idem_key && let Some((url, local)) = dist.lookup_local_replay(tenant, principal.unwrap_or(""), ik, &id) { (url, local, None) } else { return Ok(None) };
+            (cid, local, Some(s))
+        } else if let Some(ik) = idem_key && let Some((cid, local)) = dist.lookup_local_replay(tenant, principal.unwrap_or(""), ik, &id)? { (cid, local, None) } else { return Ok(None) };
         let mut data = payload.take().or_else(|| serde_json::from_slice(body).ok()).unwrap_or_else(|| json!({}));
         bail_if!(!data.is_object(), sem_err("invalid transaction request"));
         data["tx_id"] = json!(local);
-        let r = dist.rpc_client.post(format!("{url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await.map_err(busy_err)?;
+        let url = dist.cell_pool(&cid)?.primary().url.clone();
+        let can_failover_retry = (path == "/v1/tx/commit" && idem_key.is_some()) || path == "/v1/tx/rollback";
+        let first = dist.rpc_client.post(format!("{url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await;
+        let r = match first {
+            Ok(resp) if !(can_failover_retry && resp.status() == StatusCode::SERVICE_UNAVAILABLE) => resp,
+            other => {
+                if can_failover_retry && dist.directory.has_topology_store() {
+                    let _ = dist.directory.sync_topology_if_stale(Instant::now()).await;
+                }
+                let next_url = dist.cell_pool(&cid)?.primary().url.clone();
+                if can_failover_retry && next_url != url {
+                    dist.rpc_client.post(format!("{next_url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await.map_err(busy_err)?
+                } else {
+                    other.map_err(busy_err)?
+                }
+            }
+        };
         if live.is_some() && path != "/v1/query" && r.status().is_success() {
-            if r.status() == StatusCode::OK && let Some(ik) = idem_key { dist.record_local_replay(tenant, principal.unwrap_or(""), ik, id.clone(), url, local); }
+            if r.status() == StatusCode::OK && let Some(ik) = idem_key { dist.record_local_replay(tenant, principal.unwrap_or(""), ik, id.clone(), cid, local); }
             dist.sessions.remove(&id);
         }
         drop(live);
         Ok(Some(resp_from_upstream(r).await?))
     }
-    async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> Option<Response> {
+    async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> DistHandle {
         let (path, headers, body_bytes, tenant) = req;
-        let res: DbResult<Option<Response>> = async {
+        let res: DbResult<DistHandle> = async {
             // SEC-V20-1 + RTR-P1-4: Authenticate client; on TenantSuspended sync topology once & retry.
             let auth_ctx = if auth_enabled {
                 let (bearer, prev) = (extract_bearer_token(headers), dist.directory.resolve_cell(tenant).cell_id.clone());
@@ -772,16 +937,27 @@ afns! {
                 })
             } else { None };
             if matches!(path, "/v1/execute" | "/v1/tx/batch" | "/v1/query/batch") {
-                let Ok(body) = serde_json::from_slice::<Value>(body_bytes) else { return Ok(None) };
+                let Ok(body) = serde_json::from_slice::<Value>(body_bytes) else { return Ok(DistHandle::Forward(None)) };
                 let bad = req_tx_id(headers, Some(&body)).is_some_and(|id| path != "/v1/execute" || id.starts_with(GLOBAL_TX_PREFIX));
                 bail_if!(bad, unsup_err("this endpoint cannot participate in the supplied transaction"));
-                ret_if!(path == "/v1/execute", Ok(None));
+                if path == "/v1/execute" {
+                    // INV-DDL-3: Hold shared Access lease across /v1/execute forwarding because a
+                    // prepared statement may execute local DDL concurrently with distributed DDL.
+                    let g = dist.acquire(None, false).await?;
+                    return Ok(DistHandle::Forward(Some(Arc::new(g))));
+                }
             }
             let query = matches!(path, "/v1/query" | "/v1/prepare" | "/v1/query/stream").then(|| serde_json::from_slice::<QueryRequest>(body_bytes).ok()).flatten();
             let has_gtx = [header_str(headers, HDR_TX_ID), query.as_ref().and_then(|q| q.tx_id.as_deref())].into_iter().flatten().any(|s| s.starts_with(GLOBAL_TX_PREFIX));
             let exclusive = path == "/v1/query" && !has_gtx && query.as_ref().is_some_and(|r| classify_sql(&r.sql) == StatementKind::Ddl);
             let snap = (path == "/v1/query" && !exclusive && !has_gtx).then(|| query.as_ref().and_then(|r| r.as_of_lsn).or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN))).flatten();
-            let ttl = Duration::from_secs(ACCESS_TTL_SECS - 5);
+            // Reserve >= 40s headroom below ACCESS_TTL_SECS (120s) on shared requests so a
+            // detached 2PC/1PC drain (35s max) finishes before coordinator lease expiry.
+            let ttl = Duration::from_secs(if exclusive {
+                ACCESS_TTL_SECS - 5
+            } else {
+                ACCESS_TTL_SECS - 40
+            });
             // A current local statement has no distributed snapshot to pin. Prove
             // that the catalog used to classify it is still current before forwarding.
             let standalone = path == "/v1/query" && !has_gtx && !exclusive && snap.is_none()
@@ -795,19 +971,79 @@ afns! {
                     && matches!(simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog), Ok(None))
                     && v == dist.catalog.store().schema_version().await?
                 {
-                    return Ok(None);
+                    return Ok(DistHandle::Forward(None));
                 }
             }
+            let hold_on_forward = match path {
+                "/v1/query/batch" => serde_json::from_slice::<QueryBatchRequest>(body_bytes)
+                    .ok()
+                    .is_some_and(|b| b.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Ddl | StatementKind::Prepared))),
+                "/v1/tx/batch" => serde_json::from_slice::<BatchTxRequest>(body_bytes)
+                    .ok()
+                    .is_some_and(|b| b.statements.iter().any(|s| matches!(classify_sql(&s.sql), StatementKind::Ddl | StatementKind::Prepared))),
+                "/v1/query" | "/v1/query/stream" => query
+                    .as_ref()
+                    .is_some_and(|q| matches!(classify_sql(&q.sql), StatementKind::Ddl | StatementKind::Prepared)),
+                _ => false,
+            };
             if exclusive || snap.is_some() {
-                let Some(q) = query.as_ref() else { return Ok(None) };
-                let is_dist = with_guard!(g = dist.acquire(None, false).await?; ttl => {
+                let Some(q) = query.as_ref() else { return Ok(DistHandle::Forward(None)) };
+                let g = dist.acquire(None, false).await?;
+                let check = tokio::time::timeout(ttl, async {
                     if g.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
                     let gidx = q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"));
                     Ok::<_, DbError>(gidx || references_partitioned(tenant, &extract_database(headers, q.database.as_deref()), &q.sql, &dist.catalog)?)
-                }).map_err(|_| DbError::TransactionAborted("distributed request lease expired".into()))??;
-                ret_if!(!is_dist, Ok(None));
+                }).await;
+                let is_dist = match check {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => { g.release().await; return Err(e); }
+                    Err(_) => { g.release().await; return Err(DbError::ServerBusy("distributed request lease expired".into())); }
+                };
+                if !is_dist {
+                    let may_be_dropped_dist = exclusive
+                        && dist.catalog.cached_version() > 0
+                        && q.tx_id.is_none()
+                        && header_str(headers, HDR_TX_ID).is_none()
+                        && simpledb_sql::parser::parse_mysql_sql(&q.sql).ok().is_some_and(|p| {
+                            matches!(
+                                p.statements.as_slice(),
+                                [Statement::Drop {
+                                    object_type: sqlparser::ast::ObjectType::Table,
+                                    ..
+                                }]
+                            )
+                        });
+                    if may_be_dropped_dist
+                        && let Some(ik) = header_str(headers, "idempotency-key").filter(|k| !k.is_empty())
+                    {
+                        let db = extract_database(headers, q.database.as_deref());
+                        let k = crate::replay::ReplayKey::new(auth_ctx.as_ref().map_or("", |c| &c.principal), ik, path, &db, "", body_bytes);
+                        let rep = async {
+                            let ts = dist.alloc_u64().await?;
+                            k.lookup(dist, tenant, ts, None).await
+                        }.await;
+                        match rep {
+                            Ok(Some((_, aff))) => {
+                                g.release().await;
+                                let ver = aff.first().copied().unwrap_or(0);
+                                let out = simpledb_sql::ExecutionOutput { executed_ddl: true, ..simpledb_sql::ExecutionOutput::empty_ok(ver) };
+                                let mut r = finish_dist_resp(encode_query_response_json(&out, NodeRole::Router, 0.0), ver, 0.0, Some(&k), true)?.unwrap();
+                                if let Some(lsn) = r.headers().get("x-db-lsn").cloned() { r.headers_mut().insert("x-db-catalog-version", lsn); }
+                                return Ok(DistHandle::Responded(r));
+                            }
+                            Ok(None) | Err(DbError::TenantNotFound(_) | DbError::TenantSuspended(_)) => {}
+                            Err(e) => { g.release().await; return Err(e); }
+                        }
+                    }
+                    // INV-DDL-3: Keep shared Access lease across local DDL forwarding so concurrent
+                    // distributed CREATE/restore cannot pass RestoreCheck before local DDL commits.
+                    if exclusive { return Ok(DistHandle::Forward(Some(Arc::new(g)))); }
+                    g.release().await;
+                    return Ok(DistHandle::Forward(None));
+                }
+                g.release().await;
             }
-            let mut hold = SharedAccessGuard { access: Some(request_access(dist, snap, exclusive, standalone || path == "/v1/tx/batch").await?), dist: dist.clone(), defer: !exclusive };
+            let mut hold = SharedAccessGuard { access: Some(request_access(dist, snap, exclusive, (standalone || path == "/v1/tx/batch") && !hold_on_forward).await?), dist: dist.clone(), defer: !exclusive };
             let out = tokio::time::timeout(ttl, async {
                 let guard = hold.access.as_deref().unwrap();
                 if guard.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
@@ -840,10 +1076,24 @@ afns! {
                 Ok(Some(r))
             }).await;
             let err_out = !matches!(&out, Ok(Ok(None))) && !matches!(&out, Ok(Ok(Some(r))) if !r.status().is_server_error() && !matches!(r.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT));
-            if !(hold.defer && dist.has_detached_2pc() && err_out) && let Some(a) = hold.access.take() { release_shared(a).await; }
-            out.unwrap_or_else(|_| Err(DbError::TransactionAborted("distributed request lease expired".into())))
+            let has_detached = dist.has_detached_2pc();
+            let fwd_guard = if matches!(&out, Ok(Ok(None))) && hold_on_forward {
+                hold.access.take()
+            } else {
+                if !(hold.defer && has_detached && err_out) && let Some(a) = hold.access.take() { release_shared(a).await; }
+                None
+            };
+            out.unwrap_or_else(|_| {
+                let mutating = matches!(path, "/v1/tx/commit" | "/v1/tx/batch" | "/v1/query");
+                if has_detached || mutating {
+                    Err(DbError::ServerBusy("distributed request lease expired; outcome ambiguous".into()))
+                } else {
+                    Err(DbError::TransactionAborted("distributed request lease expired".into()))
+                }
+            })
+                .map(|opt| match opt { Some(r) => DistHandle::Responded(r), None => DistHandle::Forward(fwd_guard) })
         }.await;
-        match res { Ok(opt) => opt, Err(e) => Some(ApiError(e).into_response()) }
+        match res { Ok(h) => h, Err(e) => DistHandle::Responded(ApiError(e).into_response()) }
     }
 }
 async fn run_with_timeout<T>(
@@ -911,7 +1161,11 @@ afns! {
                 bail_if!(principal_ro && req.read_only == Some(false), DbError::Forbidden("read-only principal cannot start rw transaction".into()));
                 let db = extract_database(headers, None);
                 let r = dist.begin_interactive_tx(tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), req.read_only.unwrap_or(principal_ro) || principal_ro, auth_ctx.as_ref().map_or("", |c| c.principal.as_str())).await?;
-                if !explicit && let Some(s) = dist.sessions.get(&r.tx_id).map(|v| v.clone()) { s.lock().await.auto_scope = true; }
+                if !explicit && let Some(s) = dist.sessions.get(&r.tx_id).map(|v| v.clone()) {
+                    let mut sg = s.lock().await;
+                    sg.auto_scope = true;
+                    sg.min_lsn = extract_u64_header(headers, HDR_MIN_LSN);
+                }
                 let lsn = r.read_lsn;
                 finish_dist_resp(Json(r).into_response(), lsn, elapsed_ms(started), None, false)
             }

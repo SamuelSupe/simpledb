@@ -64,7 +64,6 @@ type IdemLockMap = DashMap<(TenantId, String), Arc<AsyncMutex<()>>>;
 type IdemLockGuard = MapLockGuard<(TenantId, String)>;
 type SState = State<Arc<AppState>>;
 type ApiRes = Result<Response, ApiError>;
-type J<T> = Json<T>;
 type QueryIdemFmt = (String, Box<dyn FnOnce(&ExecutionOutput) -> Bytes + Send>);
 type IdemOut = (Option<(String, String)>, Option<IdemLockGuard>);
 type OptsIdemOut = (
@@ -511,28 +510,43 @@ async fn enforce_raw_wire_limit(
         resp
     }
 }
-pub(crate) async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, StatusCode> {
+async fn next_body_chunk(
+    stream: &mut axum::body::BodyDataStream,
+    dl: Instant,
+) -> Result<Option<Bytes>, StatusCode> {
     use futures::StreamExt;
+    const BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+    let rem = dl.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(StatusCode::REQUEST_TIMEOUT);
+    }
+    match tokio::time::timeout(rem.min(BODY_CHUNK_TIMEOUT), stream.next()).await {
+        Ok(Some(Ok(c))) => Ok(Some(c)),
+        Ok(Some(Err(_))) => Err(StatusCode::BAD_REQUEST),
+        Ok(None) => Ok(None),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+pub(crate) async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, StatusCode> {
+    const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+    let dl = Instant::now() + BODY_TOTAL_TIMEOUT;
     let mut stream = body.into_data_stream();
-    let Some(first) = stream.next().await else {
+    let Some(first) = next_body_chunk(&mut stream, dl).await? else {
         return Ok(Bytes::new());
     };
-    let first = first.map_err(|_| StatusCode::BAD_REQUEST)?;
     if first.len() > limit {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let Some(second) = stream.next().await else {
+    let Some(second) = next_body_chunk(&mut stream, dl).await? else {
         return Ok(first);
     };
-    let second = second.map_err(|_| StatusCode::BAD_REQUEST)?;
     if first.len().saturating_add(second.len()) > limit {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let mut buf = bytes::BytesMut::with_capacity(first.len() + second.len());
     buf.extend_from_slice(&first);
     buf.extend_from_slice(&second);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+    while let Some(chunk) = next_body_chunk(&mut stream, dl).await? {
         if buf.len().saturating_add(chunk.len()) > limit {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
@@ -550,6 +564,42 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
     Json::<T>::from_bytes(&bytes)
         .map(|j| j.0)
         .map_err(IntoResponse::into_response)
+}
+async fn read_opt_json_body<T: serde::de::DeserializeOwned + Default>(
+    body: Body,
+    limit: usize,
+) -> Result<T, Response> {
+    let bytes = read_body_limited(body, limit)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    Json::<T>::from_bytes(&bytes)
+        .map(|j| j.0)
+        .map_err(IntoResponse::into_response)
+}
+async fn catch_panic_mw(req: axum::http::Request<Body>, next: axum::middleware::Next) -> Response {
+    use futures::FutureExt;
+    match std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            tracing::error!("HTTP handler panicked: {msg}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "INTERNAL_ERROR", "message": "internal server error" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 macro_rules! add_routes { ($r:expr, $($p:literal => $h:expr),* $(,)?) => { $r $(.route($p, $h))* }; }
@@ -607,6 +657,7 @@ fns! {
         .merge(stream).layer(RequestDecompressionLayer::new()).layer(CorsLayer::permissive())
         .with_state(state.clone()).merge(crate::internal_dist::build_internal_dist_routes(state))
         .layer(axum::middleware::from_fn(enforce_raw_wire_limit))
+        .layer(axum::middleware::from_fn(catch_panic_mw))
     }
     fn validate_tx_token(s: &AppState, rt: &NodeRuntime, ten: &TenantContext, raw: &str) -> Result<TxId, ApiError> {
         let tok = TxToken::decode(raw)?;
@@ -666,7 +717,11 @@ fns! {
         SchemaResponse {
             tenant: ten.tenant_slug.clone(),
             databases: dbs.into_iter().filter(|d| ten.can_see_database(&d.name)).map(|d| d.name).collect(),
-            tables: tbls.iter().filter(|t| ten.can_see_table(&db, &t.name)).map(TableSchemaSummary::from_schema).collect(),
+            tables: tbls
+                .iter()
+                .filter(|t| !simpledb_sql::is_internal_gidx_table(&t.name) && ten.can_see_table(&db, &t.name))
+                .map(TableSchemaSummary::from_schema)
+                .collect(),
             views: views.iter().filter(|v| ten.can_see_table(&db, &v.name)).map(ViewSchemaSummary::from_schema).collect(),
             triggers: trigs.iter().filter(|t| ten.can_see_table(&db, &t.table_name)).map(TriggerSchemaSummary::from_schema).collect(),
             current_database: db, lsn, as_of_lsn, node_role,
@@ -766,9 +821,11 @@ afns! {
         let tr = TenantReq::finalize(&s, pre, (is_w, qcost, false)).await?;
         let (mut db, dur, sess_id) = (extract_database(&h, req.database.as_deref()), extract_durability(&h, req.durability), sql_session_hdr(&h)?);
         let (mut results, mut lsn, mut rows) = (Vec::with_capacity(req.queries.len()), as_of.unwrap_or(0), 0u64);
-        let max_ms = tr.tenant.quota.max_query_timeout_ms.max(1);
+        let max_ms = tr.tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000);
         let tmo = extract_u64_header(&h, HDR_TIMEOUT_MS).filter(|&m| m > 0).map_or(max_ms, |m| m.min(max_ms));
-        let (timeout, dl) = (Duration::from_millis(tmo), Instant::now() + Duration::from_millis(tmo));
+        let now = Instant::now();
+        let timeout = Duration::from_millis(tmo);
+        let dl = now.checked_add(timeout).unwrap_or(now);
         let qos = QueryQos::new(&tr.tenant, timeout, tr.rt.sql.tenant_mem_counter(tr.tenant.tenant_id));
         let run: DbResult<()> = async {
             for q in req.queries {
@@ -831,18 +888,19 @@ afns! {
         let resp = Response::builder().status(StatusCode::OK).header("content-type", "application/x-ndjson").body(Body::from_stream(stream)).unwrap();
         Ok(tr.finish_ok(&s, ("simpledb.query_stream", "/v1/query/stream"), (&db, &req.sql), (rc, lsn), resp))
     }
-    async fn handle_tx_begin(State(s): SState, h: HeaderMap, body: Option<J<BeginTxRequest>>) -> ApiRes {
-        let req = body.map(|b| b.0).unwrap_or_default();
-        let p = TenantReq::prepare(&s, &h, req.read_only.map(|ro| !ro), extract_u64_header(&h, HDR_MIN_LSN)).await?;
+    async fn handle_tx_begin(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
+        let p = TenantReq::prepare(&s, &h, None, extract_u64_header(&h, HDR_MIN_LSN)).await?;
+        let req: BeginTxRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
         let eff_ro = req.read_only.unwrap_or_else(|| p.3.is_read_only());
         let tr = TenantReq::finalize(&s, p, (!eff_ro, Some(1), false)).await?;
         let (tok, read_lsn) = tr.rt.sql.txn_manager().begin(&tr.tenant, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), eff_ro || tr.tenant.is_read_only())?;
         Ok(tr.ok_resp(mk_begin_tx_resp(tok.encode(), read_lsn, s.txn_cfg.interactive_tx_idle_ttl_secs, tr.rt.role), read_lsn))
     }
-    async fn handle_tx_commit(State(s): SState, h: HeaderMap, body: Option<J<CommitTxRequest>>) -> ApiRes {
-        let req = body.map(|b| b.0).unwrap_or_default();
+    async fn handle_tx_commit(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
+        let p = TenantReq::prepare(&s, &h, None, None).await?;
+        let req: CommitTxRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
         let raw = require_tx_raw(&h, req.tx_id.as_deref())?;
-        let (tok, p) = (TxToken::decode(raw)?, TenantReq::prepare(&s, &h, None, None).await?);
+        let tok = TxToken::decode(raw)?;
         let stale_ep = tok.cell_id != s.cell_id || (p.2.role == NodeRole::Primary && tok.writer_epoch != p.2.sql.storage().writer_epoch());
         let (tx_ro, missing) = if stale_ep { (false, true) } else {
             p.2.sql.txn_manager().verify_tx_owner(p.3.tenant_id, tok.tx_id, &p.3.principal)?;
@@ -949,24 +1007,27 @@ tenant_ep! {
     close_sql_session(None, Path(id): Path<Uuid>) -> |_s, _h, tr| { tr.rt.sql.sessions.close(&tr.tenant, id)?; StatusCode::NO_CONTENT.into_response() }
     handle_list_prepared(Some(1)) -> |_s, _h, tr| { Json(json!({"statements": tr.rt.sql.list_prepared_statements(&tr.tenant)})).into_response() }
     handle_deallocate_prepared(Some(1), Path(id): Path<String>) -> |_s, _h, tr| { Json(json!({"deallocated": tr.rt.sql.deallocate_prepared(&tr.tenant, &id)?, "stmt_id": id})).into_response() }
-    handle_prepare(Some(1), Json(req): Json<PrepareRequest>) -> |s, h, tr| {
+    handle_prepare(Some(1), body: Body) -> |s, h, tr| {
+        let req: PrepareRequest = match read_json_body(body, QUERY_BODY_LIMIT).await { Ok(r) => r, Err(r) => return Ok(r) };
         let db = extract_database(&h, req.database.as_deref());
         let info = match tr.rt.sql.prepare_statement(&tr.tenant, &db, req.name, &req.sql) { Ok(i) => i, Err(e) => return Ok(tr.err_resp(&s, "simpledb.prepare", e)) };
         tr.finish_ok(&s, ("simpledb.prepare", "/v1/prepare"), (&db, &req.sql), (0, tr.rt.sql.storage().visible_lsn()), (StatusCode::CREATED, Json(info)).into_response())
     }
-    handle_tx_rollback(None, body: Option<Json<RollbackTxRequest>>) -> |s, h, tr| {
-        let raw = require_tx_raw(&h, body.as_ref().and_then(|b| b.0.tx_id.as_deref()))?;
+    handle_tx_rollback(None, body: Body) -> |s, h, tr| {
+        let req: RollbackTxRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
+        let raw = require_tx_raw(&h, req.tx_id.as_deref())?;
         tr.rt.sql.txn_manager().rollback(tr.tenant.tenant_id, validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?).await?;
         tr.ok_resp(Json(RollbackTxResponse { rolled_back: true }).into_response(), tr.rt.sql.storage().visible_lsn())
     }
-    handle_dump_session_create(Some(1), body: Option<Json<CreateDumpSessionRequest>>) -> |s, h, tr| {
-        let req = body.map(|b| b.0).unwrap_or_default();
+    handle_dump_session_create(Some(1), body: Body) -> |s, h, tr| {
+        let req: CreateDumpSessionRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
         let (db, as_of) = (extract_database(&h, req.database.as_deref()), req.as_of_lsn.or_else(|| extract_u64_header(&h, HDR_AS_OF_LSN)));
         let c = match s.dump_sessions.create_session(&tr.rt, &tr.tenant, db.clone(), as_of, req.ttl_secs).await { Ok(c) => c, Err(e) => return Ok(tr.err_resp(&s, "simpledb.dump_create", e)) };
         let (objs, lsn) = ((c.tables.len() + c.views.len()) as u64, c.as_of_lsn);
         tr.finish_ok(&s, ("simpledb.dump_create", "/v1/dump/sessions"), (&db, "POST /v1/dump/sessions"), (objs, lsn), (StatusCode::CREATED, Json(c)).into_response())
     }
-    handle_dump_session_scan(Some(1), Path(sid): Path<String>, Json(req): Json<DumpScanRequest>) -> |s, _h, tr| {
+    handle_dump_session_scan(Some(1), Path(sid): Path<String>, body: Body) -> |s, _h, tr| {
+        let req: DumpScanRequest = match read_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };
         let out = match s.dump_sessions.scan_batch(&tr.rt, &tr.tenant, &sid, &req).await { Ok(o) => o, Err(e) => return Ok(tr.err_resp(&s, "simpledb.dump_scan", e)) };
         let resp = Response::builder().status(StatusCode::OK).header("content-type", "application/json").body(Body::from(out.body)).unwrap();
         tr.finish_ok(&s, ("simpledb.dump_scan", "/v1/dump/sessions/:id/scan"), (&out.database, &format!("DUMP SCAN {}", req.table)), (out.row_count, out.as_of_lsn), resp)
@@ -1013,7 +1074,16 @@ admin_ep! {
         let (sk, _imp) = lock_not_migrating(&s, &slug, r.status.is_some(), &format!("tenant '{slug}' is currently migrating — cannot modify status")).await?;
         let detail = format!("status={:?} quota_updated={}", r.status, r.quota.is_some());
         let m = rt.sql.tenants().update_tenant(&slug, r.status, r.quota).await?;
-        if r.status == Some(TenantStatus::Suspended) { s.import_jobs.insert(sk, (format!("__fenced_suspended_{}", Uuid::new_v4()), Instant::now())); prune_fenced_import_jobs(&s, None); }
+        if r.status == Some(TenantStatus::Suspended) {
+            rt.sql.cancel_tenant_index_jobs(m.tenant_id);
+            rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
+            let _freeze = rt.sql.txn_manager().freeze_tenant_writes(m.tenant_id).await;
+            rt.sql.txn_manager().abort_tenant_txns(m.tenant_id).await;
+            s.dump_sessions.close_tenant_sessions(&rt, m.tenant_id).await;
+            rt.sql.remove_tenant_sessions(m.tenant_id);
+            s.import_jobs.insert(sk, (format!("__fenced_suspended_{}", Uuid::new_v4()), Instant::now()));
+            prune_fenced_import_jobs(&s, None);
+        }
         s.audit_admin("tenant.update", Some(slug.clone()), &slug, detail);
         Json(tenant_summary(&rt, &m)).into_response()
     }
@@ -1097,6 +1167,7 @@ macro_rules! pub_ep {
 pub_ep! {
     handle_auth_me(h: HeaderMap) -> Result<Json<AuthMeResponse>, ApiError> { |s| {
         let (rt, tok) = (s.current_runtime(), extract_bearer_token(&h));
+        s.check_not_fenced(&rt)?;
         if match_secret(s.auth_cfg.admin_token.as_deref(), tok) {
             return Ok(Json(AuthMeResponse { authenticated: true, principal: "admin".into(), tenant: extract_tenant_slug(&h).into(), role: ApiKeyRole::ReadWrite, rbac_roles: vec!["admin".into()], grants: simpledb_common::expand_builtin_rbac_role("admin").unwrap_or_default(), is_admin: true }));
         }

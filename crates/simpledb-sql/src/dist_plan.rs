@@ -220,6 +220,7 @@ pub(crate) fn shared_sql_cache() -> &'static CacheMap => {
 };
 fn has_unsup_sel_clause(q: &a::Query, sel: &a::Select) -> bool =>
     q.fetch.is_some() || !q.locks.is_empty() || sel.qualify.is_some() || sel.top.is_some()
+    || !matches!(&sel.group_by, a::GroupByExpr::Expressions(_, m) if m.is_empty())
     || crate::window::projection_has_window(&sel.projection);
 pub(crate) fn query_has_agg(sel: &a::Select) -> bool =>
     sel.projection.iter().filter_map(proj_expr).any(ex::expr_contains_agg)
@@ -287,15 +288,23 @@ pub(crate) fn extract_equi_join_cols(e: &E, la: &str, ra: &str) -> Option<(Strin
         g!(b ieq(&a1, ra) && ieq(&a2, la) => Some((c2, c1)); None))
 };
 pub(crate) fn extract_limit_offset(q: &a::Query) -> DbResult<(Option<usize>, usize)> => {
-    let ev = |e: &E| Ok::<_, DbError>(eval_const(e)?.as_i64().map(|n| n.max(0) as usize));
-    match q.limit_clause.as_ref() {
-        Some(a::LimitClause::LimitOffset { limit, offset, .. }) => Ok((
-            limit.as_ref().map(ev).transpose()?.flatten(),
-            offset.as_ref().map(|o| ev(&o.value)).transpose()?.flatten().unwrap_or(0))),
-        Some(a::LimitClause::OffsetCommaLimit { offset, limit }) =>
-            Ok((ev(limit)?, ev(offset)?.unwrap_or(0))),
-        None => Ok((None, 0)),
+    let ev = crate::executor::eval_strict_limit;
+    let (mut lim, off) = match q.limit_clause.as_ref() {
+        Some(a::LimitClause::LimitOffset { limit, offset, .. }) => (
+            limit.as_ref().map(|l| ev(l, "LIMIT")).transpose()?,
+            offset.as_ref().map(|o| ev(&o.value, "OFFSET")).transpose()?.unwrap_or(0),
+        ),
+        Some(a::LimitClause::OffsetCommaLimit { offset, limit }) => {
+            (Some(ev(limit, "LIMIT")?), ev(offset, "OFFSET")?)
+        }
+        None => (None, 0),
+    };
+    if let Some(fetch) = &q.fetch {
+        g!(e fetch.with_ties || fetch.percent => unsup("FETCH ... WITH TIES / PERCENT is not supported"));
+        let n = fetch.quantity.as_ref().map_or(Ok(1), |e| ev(e, "FETCH"))?;
+        lim = Some(lim.map_or(n, |l| l.min(n)));
     }
+    Ok((lim, off))
 };
 pub(crate) fn parse_agg_op(f: &a::Function) -> Option<Ao> => {
     let l = g!(p &f.args, a::FunctionArguments::List(l) => l; None);
@@ -393,8 +402,10 @@ fn cache_insert(sql: &str, arc: Arc<St>) -> Option<Arc<CompiledPointSql>> => {
     tpl
 };
 // R2-SEC-2: Reserve internal global index table prefix `__gidx_` against user SQL access.
+pub fn is_internal_gidx_table(table: &str) -> bool =>
+    table.len() >= 7 && table.as_bytes()[..7].eq_ignore_ascii_case(b"__gidx_");
 pub(crate) fn check_not_internal_gidx(table: &str) -> DbResult<()> => g!(b
-    table.len() >= 7 && table.as_bytes()[..7].eq_ignore_ascii_case(b"__gidx_") =>
+    is_internal_gidx_table(table) =>
     Err(DbError::Forbidden(format!("direct SQL access to internal global index table '{table}' is forbidden"))); Ok(()));
 fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
     check_write_shape(stmt).ok()?;
@@ -403,10 +414,17 @@ fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
     let (name, alias, we, op) = match stmt.as_ref() {
         St::Update(u) => {
             let (name, alias) = tbl_ref(&u.table.relation)?;
+            let tname = name.0.last()?.to_string().trim_matches('`').to_string();
+            let rel = alias.unwrap_or(&tname);
             let fs = match u.assignments.as_slice() {
                 [asg] => {
                     let obj = g!(p &asg.target, a::AssignmentTarget::ColumnName(o) => o; None);
-                    let sc = obj.0.last()?.to_string().trim_matches('`').to_string();
+                    let sc = match obj.0.as_slice() {
+                        [c] => c.to_string().trim_matches('`').to_string(),
+                        [q, c] if ieq(q.to_string().trim_matches('`'), rel) =>
+                            c.to_string().trim_matches('`').to_string(),
+                        _ => return None,
+                    };
                     // SQL-P0-2: exact `?`/`$N` indexing + `is_deterministic_expr` guard on Const.
                     let mut val = |e: &E| ph_idx(e, &mut cur).map(FastSetVal::Param).or_else(|| {
                         (count_valid_phs(e) == Some((0, 0)) && ex::is_deterministic_expr(e))
@@ -414,7 +432,7 @@ fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
                     });
                     match &asg.value {
                         E::BinaryOp { left, op: op @ (Op::Plus | Op::Minus), right }
-                            if col_id_bare(left).is_some_and(|c| ieq(&c, &sc)) =>
+                            if col_match_rel(left, rel).is_some_and(|c| ieq(&c, &sc)) =>
                             val(right).map(|fv| (sc, fv, g!(b matches!(op, Op::Plus) => 1; -1))),
                         e => val(e).map(|fv| (sc, fv, 0)),
                     }
@@ -433,10 +451,12 @@ fn compile_point(stmt: &Arc<St>) -> Option<CompiledPointSql> => {
                 || !first.joins.is_empty() || sel.from.len() != 1 || query_has_agg(sel)
                 || sel.having.is_some() || has_unsup_sel_clause(q, sel) => None);
             let (name, alias) = tbl_ref(&first.relation)?;
+            let tname = name.0.last()?.to_string().trim_matches('`').to_string();
+            let rel = alias.unwrap_or(&tname);
             cur = sel.projection.iter().filter_map(proj_expr).filter_map(count_valid_phs).map(|x| x.0).sum();
             let (limit, offset) = extract_limit_offset(q).ok()?;
             let proj = (cur == 0).then(|| sel.projection.iter().map(|it| match it {
-                Si::Wildcard(_) => Some(None), Si::UnnamedExpr(e) => Some(Some(col_id_bare(e)?)), _ => None,
+                Si::Wildcard(_) => Some(None), Si::UnnamedExpr(e) => Some(Some(col_match_rel(e, rel)?)), _ => None,
             }).collect::<Option<Vec<_>>>()).flatten();
             (name, alias, sel.selection.as_ref(), g!(m PointOp::Select => proj, limit, offset))
         }
@@ -487,34 +507,38 @@ fn scan_multi(c: Ctx<'_>, parts: Vec<&str>, check_gidx: bool) -> DbResult<bool> 
     }
     Ok(false)
 };
-fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
-    g!(r parsed.partition_clause.is_some() => true);
+fn stmt_refs_global(c: Ctx<'_>, stmt: &St) -> bool => {
     let hit = |n: &a::ObjectName| {
         resolve_db_and_table(c.1, n).is_ok_and(|(d, t)| c.2.get_cached(c.0, &d, &t).is_some())
     };
+    match stmt {
+        St::Prepare { statement, .. } => stmt_refs_global(c, statement),
+        St::Drop { object_type: a::ObjectType::Database | a::ObjectType::Schema, names, .. } =>
+            names.iter().any(|n| c.2.has_tables_in_db(c.0, &object_name_last(n))),
+        St::Drop { object_type: a::ObjectType::Table, names, .. } => names.iter().any(hit),
+        St::Drop { object_type: a::ObjectType::Index, table, names, .. } =>
+            table.as_ref().is_some_and(hit) || names.iter().any(|n| {
+                let iname = object_name_last(n);
+                c.2.cached_tables().iter().any(|m| m.tenant_slug.eq_ignore_ascii_case(c.0)
+                    && m.schema.indexes.iter().any(|i| ieq(&i.name, &iname)))
+            }),
+        St::CreateIndex(ci) => hit(&ci.table_name),
+        St::AlterTable(at) => hit(&at.name),
+        St::Truncate(tr) => tr.table_names.iter().any(|t| hit(&t.name)),
+        St::RenameTable(rt) => rt.iter().any(|r| hit(&r.old_name) || hit(&r.new_name)),
+        St::Analyze(an) => an.table_name.as_ref().is_some_and(hit),
+        St::CreateTrigger(ct) => hit(&ct.table_name),
+        _ => visit_relations(stmt, |name| g!(b hit(name) => Break(()); Continue(()))).is_break(),
+    }
+};
+fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
+    g!(r parsed.partition_clause.is_some() => true);
     match &parsed.extended {
         Some(Ec::RenameIndex { database, table, .. } | Ec::ShowIndexes { database, table }) =>
             c.2.get_cached(c.0, database.as_deref().unwrap_or(c.1), table).is_some(),
         Some(Ec::ShowPartitions { .. } | Ec::CreateGlobalIndex { .. }
             | Ec::SplitPartition { .. } | Ec::ExplainDistributed { .. }) => true,
-        _ => parsed.statements.iter().any(|stmt| match stmt {
-            St::Drop { object_type: a::ObjectType::Database | a::ObjectType::Schema, names, .. } =>
-                names.iter().any(|n| c.2.has_tables_in_db(c.0, &object_name_last(n))),
-            St::Drop { object_type: a::ObjectType::Table, names, .. } => names.iter().any(hit),
-            St::Drop { object_type: a::ObjectType::Index, table, names, .. } =>
-                table.as_ref().is_some_and(hit) || names.iter().any(|n| {
-                    let iname = object_name_last(n);
-                    c.2.cached_tables().iter().any(|m| m.tenant_slug.eq_ignore_ascii_case(c.0)
-                        && m.schema.indexes.iter().any(|i| ieq(&i.name, &iname)))
-                }),
-            St::CreateIndex(ci) => hit(&ci.table_name),
-            St::AlterTable(at) => hit(&at.name),
-            St::Truncate(tr) => tr.table_names.iter().any(|t| hit(&t.name)),
-            St::RenameTable(rt) => rt.iter().any(|r| hit(&r.old_name) || hit(&r.new_name)),
-            St::Analyze(an) => an.table_name.as_ref().is_some_and(hit),
-            St::CreateTrigger(ct) => hit(&ct.table_name),
-            _ => visit_relations(stmt, |name| g!(b hit(name) => Break(()); Continue(()))).is_break(),
-        }),
+        _ => parsed.statements.iter().any(|stmt| stmt_refs_global(c, stmt)),
     }
 };
 fn plan_inner(
@@ -619,8 +643,11 @@ fn plan_query(
     let rel = alias.unwrap_or(&tbl);
     let (order_by, nulls_first) = extract_order_by_names(q);
     let mut sl = g!(md SortLimit => distinct: sel.distinct.is_some(), order_by, nulls_first, limit, offset; Default::default());
+    let ob_has_agg = q.order_by.as_ref().is_some_and(|ob| {
+        matches!(&ob.kind, a::OrderByKind::Expressions(es) if es.iter().any(|o| ex::expr_contains_agg(&o.expr)))
+    });
     g!(e l_meta.is_some() && (sel.from.len() != 1 || q.with.is_some() || first.joins.len() > 1
-        || (has_agg && sl.distinct) || (!has_agg && sel.having.is_some())
+        || (has_agg && sl.distinct) || (!has_agg && (sel.having.is_some() || ob_has_agg))
         || has_unsup_sel_clause(q, sel)) => unsup("unsupported distributed SELECT shape"));
     let join_info = (first.joins.len() == 1).then(|| tbl_ref(&first.joins[0].relation)).flatten()
         .map(|(rn, ra)| c_res(c, rn).map(|(d, t, m)| (&first.joins[0], d, t, ra, m))).transpose()?;
@@ -662,18 +689,41 @@ fn plan_query(
             }
         }
     }
-    let projected = if l_meta.is_some() && !has_agg && !sl.order_by.is_empty() {
+    let has_unpart_right = join_info.as_ref().is_some_and(|j| j.4.is_none());
+    let projected = if l_meta.is_some() && !has_agg && !sl.order_by.is_empty() && !has_unpart_right {
         let mut rw = q.clone();
         let Se::Select(out) = rw.body.as_mut() else { unreachable!() };
         if let Some(a::OrderByKind::Expressions(keys)) = rw.order_by.as_mut().map(|o| &mut o.kind) {
             for k in keys {
-                if let E::Identifier(id) = &k.expr && let Some(e) = sel.projection.iter().find_map(|p| match p {
-                    Si::ExprWithAlias { expr, alias: a } if ieq(&a.value, &id.value) => Some(expr), _ => None,
-                }) { k.expr = e.clone(); }
                 let mut col = None;
                 if let E::Value(v) = &k.expr && let V::Number(n, _) = &v.value && let Ok(pos) = n.parse::<usize>() {
                     let (e, c) = expanded.get(pos.wrapping_sub(1)).ok_or_else(|| unsup("unresolved ORDER BY ordinal"))?;
                     (k.expr, col) = (e.clone(), Some(*c));
+                } else {
+                    let is_bare = matches!(&k.expr, E::Identifier(_));
+                    ex::expr_visit_no_subquery_mut(&mut k.expr, &mut |sub| {
+                        if let E::Identifier(id) = sub {
+                            let not_in = matches!(scope.resolve(None, &id.value), Err(DbError::ColumnNotFound(_)));
+                            if is_bare || not_in {
+                                let mut matched = None;
+                                for p in &sel.projection {
+                                    if let Si::ExprWithAlias { expr, alias: a } = p && ieq(&a.value, &id.value) {
+                                        if matched.is_some() {
+                                            return Err(DbError::SemanticError(format!(
+                                                "column '{}' in ORDER BY is ambiguous", id.value
+                                            )));
+                                        }
+                                        matched = Some(expr);
+                                    }
+                                }
+                                if let Some(expr) = matched {
+                                    *sub = expr.clone();
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        Ok(true)
+                    })?;
                 }
                 out.projection.push(Si::UnnamedExpr(k.expr.clone()));
                 sl.collations.push(col.unwrap_or_else(|| ex::expr_collation(&k.expr, &scope)));
@@ -735,7 +785,8 @@ fn extract_order_by_names(q: &a::Query) -> (Vec<(String, bool)>, Vec<Option<bool
 fn build_partial_agg_plan(
     db: &str, table: &str, table_alias: Option<String>, q: &a::Query, sel: &a::Select,
 ) -> DbResult<Option<PartialAggPlan>> => {
-    let ges = g!(p &sel.group_by, a::GroupByExpr::Expressions(v, _) => v; Ok(None));
+    let a::GroupByExpr::Expressions(ges, mods) = &sel.group_by else { return Ok(None); };
+    if !mods.is_empty() { return Ok(None); }
     let (gb_sql, gb_names): (Vec<_>, Vec<_>) =
         (ges.iter().map(fmt_sql).collect(), ges.iter().map(expr_col_name).collect());
     let (mut items, mut proj) = (Vec::new(), Vec::new());
@@ -757,12 +808,41 @@ fn build_partial_agg_plan(
     }
     // SQL-P0-3: Walk full HAVING AST via `visit_expressions` to collect nested aggregates.
     if let Some(ref h) = sel.having {
+        let mut unsupported_agg = false;
         let _ = visit_expressions(h, |sub| {
-            if let E::Function(f) = sub && let Some(op) = parse_agg_op(f)
-                && !items.iter().any(|i| i.op == op)
-            { items.push(PartialAggItem { out_name: format!("__agg_{}", items.len()), op }); }
+            if let E::Function(f) = sub {
+                let u = object_name_last(&f.name).to_ascii_uppercase();
+                let is_agg = ex::is_agg_fn_name(&u)
+                    || matches!(
+                        u.as_str(),
+                        "GROUP_CONCAT"
+                            | "JSON_OBJECTAGG"
+                            | "STD"
+                            | "STDDEV"
+                            | "STDDEV_POP"
+                            | "STDDEV_SAMP"
+                            | "VARIANCE"
+                            | "VAR_POP"
+                            | "VAR_SAMP"
+                            | "BIT_AND"
+                            | "BIT_OR"
+                            | "BIT_XOR"
+                            | "ANY_VALUE"
+                    );
+                if let Some(op) = parse_agg_op(f) {
+                    if !items.iter().any(|i| i.op == op) {
+                        items.push(PartialAggItem { out_name: format!("__agg_{}", items.len()), op });
+                    }
+                } else if is_agg || f.over.is_some() || f.filter.is_some() {
+                    unsupported_agg = true;
+                    return ControlFlow::Break(());
+                }
+            }
             ControlFlow::<()>::Continue(())
         });
+        if unsupported_agg {
+            return Ok(None);
+        }
     }
     let (limit, offset) = extract_limit_offset(q)?;
     let (mut order_by, mut nulls_first) = (Vec::new(), Vec::new());
@@ -819,10 +899,15 @@ fn route_insert_values(
     )));
     let cmap: Vec<usize> = if ins.columns.is_empty() {
         schema.visible_columns().into_iter().map(|(i, _)| i).collect()
-    } else { ins.columns.iter().map(|c| {
-        let n = object_name_last(c);
-        schema.column_index(&n).ok_or(DbError::ColumnNotFound(n))
-    }).collect::<DbResult<_>>()? };
+    } else {
+        let mut seen_cols = std::collections::HashSet::with_capacity(ins.columns.len());
+        ins.columns.iter().map(|c| {
+            let n = object_name_last(c);
+            let ci = schema.column_index(&n).ok_or_else(|| DbError::ColumnNotFound(n.clone()))?;
+            g!(e !seen_cols.insert(ci) => DbError::SemanticError(format!("column '{n}' specified twice")));
+            Ok(ci)
+        }).collect::<DbResult<_>>()?
+    };
     let mut out = Vec::with_capacity(vals.rows.len().min(4096));
     let mut total_bytes = 0u64;
     for vrow in &vals.rows {
@@ -836,10 +921,13 @@ fn route_insert_values(
         for (e, &ci) in vrow.iter().zip(&cmap) {
             let col = &schema.columns[ci];
             if col.generated.is_some() {
-                g!(e !matches!(e, E::Identifier(i) if ieq(&i.value, "default")) =>
+                g!(e !matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) =>
                     DbError::SemanticError(format!(
                         "The value specified for generated column '{}' in table '{}' \
                          is not allowed", col.name, schema.name)));
+                continue;
+            }
+            if matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) {
                 continue;
             }
             row[ci] = cast_column(&eval_const(e)?, col)?;
@@ -868,16 +956,47 @@ fn prune_targets(
     g!(r scan.filter.is_none() => Ok(all_pl(spec)));
     let pcols = spec.partition_columns();
     if pcols.len() != 1 {
-        return Ok(pcols.into_iter().map(|c| scan.equality(c)).collect::<Option<Vec<_>>>()
-            .and_then(|vs| spec.route_values(&vs).ok())
+        let rel = scan.relation.unwrap_or_default();
+        let mut vals = Vec::with_capacity(pcols.len());
+        for pc in pcols {
+            let Some(ci) = scan.schema.column_index(pc) else { return Ok(all_pl(spec)); };
+            let col = &scan.schema.columns[ci];
+            let mut found = None;
+            for cur in &scan.conjuncts {
+                if let E::BinaryOp { left, op: Op::Eq, right } = strip_nested(cur) {
+                    let ve = if col_match_rel(left, rel).is_some_and(|n| ieq(&n, pc)) {
+                        right.as_ref()
+                    } else if col_match_rel(right, rel).is_some_and(|n| ieq(&n, pc)) {
+                        left.as_ref()
+                    } else {
+                        continue;
+                    };
+                    if !pln::explicit_collation_conflicts(ve, col.collation)
+                        && let Some(cv) = pln::eval_const(ve).and_then(|v| part_cmp_key(col, &v))
+                    {
+                        found = Some(cv);
+                        break;
+                    }
+                }
+            }
+            let Some(v) = found else { return Ok(all_pl(spec)); };
+            vals.push(v);
+        }
+        return Ok(spec.route_values(&vals).ok()
             .and_then(|pid| spec.placement_for(pid).cloned())
             .map_or_else(|| all_pl(spec), |pl| vec![pl]));
     }
     let col = &scan.schema.columns[g!(s scan.schema.column_index(pcols[0]) => Ok(all_pl(spec)))];
     let rel = scan.relation.unwrap_or_default();
     let is_p = |e: &E| col_match_rel(e, rel).is_some_and(|n| ieq(&n, pcols[0]));
-    let cast = |e: &E| (!pln::explicit_collation_conflicts(e, col.collation))
+    let cast_eq = |e: &E| (!pln::explicit_collation_conflicts(e, col.collation))
         .then(|| part_cmp_key(col, &pln::eval_const(e)?))?;
+    let cast_range = |e: &E| (!pln::explicit_collation_conflicts(e, col.collation))
+        .then(|| {
+            let v = pln::eval_const(e)?;
+            (!(matches!(v, Datum::Bytes(_)) && col.collation.normalizes_keys()))
+                .then(|| part_cmp_key(col, &v))?
+        })?;
     let (mut lo, mut hi, mut in_s) = (Unb, Unb, None::<BTreeSet<u32>>);
     let is_enum = matches!(col.data_type, simpledb_common::DataType::Enum(_));
     for cur in &scan.conjuncts {
@@ -885,24 +1004,25 @@ fn prune_targets(
             E::BinaryOp { left, op, right } => {
                 let (ve, is_l) = if is_p(left) { (right.as_ref(), true) }
                     else if is_p(right) { (left.as_ref(), false) } else { continue };
-                let Some(cv) = cast(ve) else { continue };
                 match (op, is_l) {
-                    (Op::Eq, _) => (tighten(&mut lo, Inc(cv.clone()), true),
-                        tighten(&mut hi, Inc(cv), false)).1,
+                    (Op::Eq, _) => if let Some(cv) = cast_eq(ve) {
+                        tighten(&mut lo, Inc(cv.clone()), true);
+                        tighten(&mut hi, Inc(cv), false);
+                    },
                     _ if is_enum => {}
-                    (Op::Gt, true) | (Op::Lt, false) => tighten(&mut lo, Exc(cv), true),
-                    (Op::GtEq, true) | (Op::LtEq, false) => tighten(&mut lo, Inc(cv), true),
-                    (Op::Lt, true) | (Op::Gt, false) => tighten(&mut hi, Exc(cv), false),
-                    (Op::LtEq, true) | (Op::GtEq, false) => tighten(&mut hi, Inc(cv), false),
+                    (Op::Gt, true) | (Op::Lt, false) => if let Some(cv) = cast_range(ve) { tighten(&mut lo, Exc(cv), true); },
+                    (Op::GtEq, true) | (Op::LtEq, false) => if let Some(cv) = cast_range(ve) { tighten(&mut lo, Inc(cv), true); },
+                    (Op::Lt, true) | (Op::Gt, false) => if let Some(cv) = cast_range(ve) { tighten(&mut hi, Exc(cv), false); },
+                    (Op::LtEq, true) | (Op::GtEq, false) => if let Some(cv) = cast_range(ve) { tighten(&mut hi, Inc(cv), false); },
                     _ => {}
                 }
             }
             E::Between { expr, negated: false, low, high } if is_p(expr) && !is_enum =>
-                if let (Some(l), Some(h)) = (cast(low), cast(high)) {
+                if let (Some(l), Some(h)) = (cast_range(low), cast_range(high)) {
                     (tighten(&mut lo, Inc(l), true), tighten(&mut hi, Inc(h), false)).1
                 },
             E::In { expr, negated: false, target: a::InTarget::List(ls), .. } if is_p(expr) =>
-                if let Some(ps) = ls.iter().map(|i| cast(i).map(|v| vec![v]))
+                if let Some(ps) = ls.iter().map(|i| cast_eq(i).map(|v| vec![v]))
                     .collect::<Option<Vec<_>>>().and_then(|ts| spec.prune_in_set(&ts).ok())
                 {
                     let s: BTreeSet<u32> = ps.into_iter().collect();
@@ -975,7 +1095,7 @@ pub fn partition_for_pk(schema: &TableSchema, mut key: &[u8]) -> DbResult<u32> =
         (row[i], key) = (v, r);
     }
     g!(e !key.is_empty() => DbError::Corruption("invalid primary key suffix".into()));
-    spec.route_row(schema, &row)
+    route_row(schema, spec, &row)
 };
 pub fn eval_range_bound_sql(expr_sql: &str, col: &ColumnDef) -> DbResult<Datum> => {
     let casted = cast_column(&eval_const(&*parse_single_expr(expr_sql)?)?, col)?;

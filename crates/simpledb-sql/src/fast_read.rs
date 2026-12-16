@@ -580,6 +580,7 @@ afns! {
         let (off, lim) = (*off, *lim);
         g!(if params.len() != *min_p => Ok(None));
         let (eff_db, tid) = (exp_db.as_deref().unwrap_or(database), tenant.tenant_id);
+        g!(if eff_db.eq_ignore_ascii_case("information_schema") => Ok(None));
         catalog.table_locks.check(tid, eff_db, t_nm, false)?;
         let max_scan = tenant.quota.max_scan_rows as usize;
         let (ep, clsn) = engine.tenant_catalog_meta(tid);

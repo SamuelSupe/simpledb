@@ -101,19 +101,66 @@ fns! {
         Ok((gspec.route_values(&kvs)?, encode_mvcc_row_logical_key(&encode_pk_suffix(&gpk)), ir))
     }
     fn sort_and_slice_named(cols: &mut Vec<ColumnMeta>, rows: &mut Vec<Row>, sl: &SortLimit) -> DbResult<()> {
+        const MAX_EXACT_DEDUP_CMPS: usize = 5_000_000;
         let vis = cols.len().checked_sub(sl.hidden).ok_or_else(|| int_err("missing distributed sort keys"))?;
-        if sl.distinct {
-            let mut seen = HashSet::new();
-            rows.retain(|row| {
-                let key: Vec<_> = row[..vis].iter().enumerate().map(|(i, v)| expr::EqKey::from_datum(v, sl.collations.get(i).copied().unwrap_or(Collation::Utf8mb4Bin))).collect();
-                seen.insert(key)
-            });
+        for row in rows.iter() {
+            if row.len() < vis {
+                return Err(cor_err("distributed row width shorter than projection"));
+            }
         }
         let ord = sl.order_by.iter().enumerate().map(|(i, (name, desc))| {
             let col = if sl.hidden > 0 { vis + i } else { cols.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| DbError::ColumnNotFound(name.clone()))? };
             Ok((col, *desc, sl.nulls_first.get(i).copied().flatten()))
         }).collect::<DbResult<Vec<_>>>()?;
-        sort_and_slice_collated_nf(rows, &ord, sl.offset, sl.limit, &sl.collations);
+        if sl.distinct {
+            // Sort BEFORE deduplicating so DISTINCT deterministically preserves the first
+            // occurrence in ORDER BY order, then apply OFFSET / LIMIT.
+            sort_and_slice_collated_nf(rows, &ord, 0, None, &sl.collations);
+            let mut col_flags = vec![0u8; vis];
+            let mut exact = false;
+            for row in rows.iter() {
+                if expr::update_exact_col_flags(&row[..vis], &sl.collations, &mut col_flags) {
+                    exact = true;
+                    break;
+                }
+            }
+            if exact {
+                let mut kept: Vec<Row> = Vec::with_capacity(rows.len());
+                let mut cmps = 0usize;
+                for row in std::mem::take(rows) {
+                    let mut dup = false;
+                    for k in &kept {
+                        cmps = cmps.saturating_add(1);
+                        if cmps > MAX_EXACT_DEDUP_CMPS {
+                            return Err(DbError::QueryLimitExceeded(
+                                "distributed DISTINCT exact comparison limit exceeded".into(),
+                            ));
+                        }
+                        if k[..vis].iter().zip(&row[..vis]).enumerate().all(|(i, (a, b))| {
+                            let c = sl.collations.get(i).copied().unwrap_or(Collation::Utf8mb4Bin);
+                            expr::cmp_datum_collation(a, b, c) == std::cmp::Ordering::Equal
+                        }) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if !dup { kept.push(row); }
+                }
+                *rows = kept;
+            } else {
+                let mut seen = HashSet::new();
+                rows.retain(|row| {
+                    let key: Vec<_> = row[..vis].iter().enumerate().map(|(i, v)| expr::EqKey::from_datum(v, sl.collations.get(i).copied().unwrap_or(Collation::Utf8mb4Bin))).collect();
+                    seen.insert(key)
+                });
+            }
+            if sl.offset > 0 {
+                if sl.offset >= rows.len() { rows.clear(); } else { rows.drain(..sl.offset); }
+            }
+            if let Some(lim) = sl.limit { rows.truncate(lim); }
+        } else {
+            sort_and_slice_collated_nf(rows, &ord, sl.offset, sl.limit, &sl.collations);
+        }
         cols.truncate(vis);
         for row in rows { row.truncate(vis); }
         Ok(())
@@ -255,31 +302,66 @@ impl DistributedRuntime {
                         s.write_ts = Some(s.write_ts.unwrap_or(sts));
                         Ok(Some(out))
                     }
+                    DistributedPlan::ShowPartitions { meta } => Ok(Some(show_partitions_out(&meta))),
+                    DistributedPlan::ExplainDistributed { plan_summary, .. } => {
+                        let cols = vec![col_m("property", "VARCHAR"), col_m("value", "VARCHAR")];
+                        let rows = plan_summary.into_iter().map(|(k, v)| vec![Datum::String(k), Datum::String(v)]).collect();
+                        Ok(Some(rows_out(cols, rows, 0)))
+                    }
+                    DistributedPlan::CreatePartitionedTable { .. }
+                    | DistributedPlan::DropPartitionedTable { .. }
+                    | DistributedPlan::CreateGlobalIndex { .. }
+                    | DistributedPlan::SplitPartition { .. } => Err(unsup_err("distributed DDL is not supported inside an interactive transaction")),
                     rp => self.execute_read_plan(slug, rp, sts, read_pref, Some(&s.staged)).await.map(Some),
                 };
+            }
+            let is_ddl = matches!(
+                &plan,
+                DistributedPlan::CreatePartitionedTable { .. }
+                    | DistributedPlan::DropPartitionedTable { .. }
+                    | DistributedPlan::CreateGlobalIndex { .. }
+                    | DistributedPlan::SplitPartition { .. }
+            );
+            if is_ddl && let Some(k) = key {
+                let ts = self.alloc_u64().await?;
+                if let Some((_, aff)) = k.lookup(self, slug, ts, None).await? {
+                    return Ok(Some(ddl_ok(aff.first().copied().unwrap_or(0))));
+                }
             }
             if matches!(&plan, DistributedPlan::DropPartitionedTable { .. } | DistributedPlan::CreateGlobalIndex { .. } | DistributedPlan::SplitPartition { .. }) {
                 let tables: Vec<_> = plan.referenced_tables().into_iter().filter_map(|(d, n)| self.catalog.get_cached(slug, &d, &n)).flat_map(|m| self.global_indexes(&m).unwrap_or_default().into_iter().chain([m])).collect();
                 self.drain_prewrites(&tables).await?;
             }
-            match plan {
-                DistributedPlan::CreatePartitionedTable { db: edb, table_name, base_create_sql, parsed_partition, if_not_exists } => {
-                    if let Some(ex) = self.catalog.get_cached(slug, &edb, &table_name) {
-                        ret_if!(if_not_exists, Ok(Some(ddl_ok(ex.schema_version))));
-                        return Err(DbError::TableExists(table_name));
+            if is_ddl {
+                let out = match plan {
+                    DistributedPlan::CreatePartitionedTable { db: edb, table_name, base_create_sql, parsed_partition, if_not_exists } => {
+                        if let Some(ex) = self.catalog.get_cached(slug, &edb, &table_name) {
+                            ret_if!(if_not_exists, Ok(Some(ddl_ok(ex.schema_version))));
+                            return Err(DbError::TableExists(table_name));
+                        }
+                        let meta = self.draft_table((slug, &edb, &table_name), &base_create_sql, parsed_partition).await?;
+                        let job = self.prepare_ddl(guard, [(&meta, false)]).await?;
+                        self.publish_ddl(guard, &job, vec![meta]).await.map(|v| Some(ddl_ok(v)))
                     }
-                    let meta = self.draft_table((slug, &edb, &table_name), &base_create_sql, parsed_partition).await?;
-                    let job = self.prepare_ddl(guard, [(&meta, false)]).await?;
-                    self.publish_ddl(guard, &job, vec![meta]).await.map(|v| Some(ddl_ok(v)))
+                    DistributedPlan::DropPartitionedTable { meta, .. } => {
+                        let mut tables = vec![(*meta).clone()];
+                        tables.extend(self.global_indexes(&meta)?.into_iter().map(|m| (*m).clone()));
+                        let job = self.prepare_ddl(guard, tables.iter().map(|m| (m, true))).await?;
+                        self.publish_ddl(guard, &job, vec![]).await.map(|v| Some(ddl_ok(v)))
+                    }
+                    DistributedPlan::CreateGlobalIndex { meta, unique, index_name, columns } => self.exec_create_global_index(guard, &meta, unique, &index_name, &columns).await.map(Some),
+                    DistributedPlan::SplitPartition { meta, target_partition, split_at, left_name, right_name, target_cell } => self.exec_generation_split(guard, &meta, (&target_partition, left_name, right_name, target_cell), split_at).await.map(Some),
+                    _ => unreachable!(),
+                }?;
+                if let Some(k) = key && let Some(ref o) = out {
+                    let mut st = StagedMap::new();
+                    if k.stage(&mut st, &[o.lsn]).is_ok() && let Ok(sts) = self.alloc_u64().await {
+                        let _ = self.commit_staged_mutations(slug, sts, st).await;
+                    }
                 }
-                DistributedPlan::DropPartitionedTable { meta, .. } => {
-                    let mut tables = vec![(*meta).clone()];
-                    tables.extend(self.global_indexes(&meta)?.into_iter().map(|m| (*m).clone()));
-                    let job = self.prepare_ddl(guard, tables.iter().map(|m| (m, true))).await?;
-                    self.publish_ddl(guard, &job, vec![]).await.map(|v| Some(ddl_ok(v)))
-                }
-                DistributedPlan::CreateGlobalIndex { meta, unique, index_name, columns } => self.exec_create_global_index(guard, &meta, unique, &index_name, &columns).await.map(Some),
-                DistributedPlan::SplitPartition { meta, target_partition, split_at, left_name, right_name, target_cell } => self.exec_generation_split(guard, &meta, (&target_partition, left_name, right_name, target_cell), split_at).await.map(Some),
+                return Ok(out);
+            }
+            match plan {
                 DistributedPlan::ShowPartitions { meta } => Ok(Some(show_partitions_out(&meta))),
                 DistributedPlan::ExplainDistributed { plan_summary, .. } => {
                     let cols = vec![col_m("property", "VARCHAR"), col_m("value", "VARCHAR")];
@@ -301,8 +383,16 @@ impl DistributedRuntime {
                     }
                     let ts = as_of_lsn.or(rts.map(|t| t.min(latest))).unwrap_or(latest);
                     bail_if!(ts > latest || ts < minimum, DbError::ReplicaStale { local_lsn: ts.min(latest), required_lsn: minimum.max(ts) });
+                    // INV-GC-2: Pin lagging replica snapshot before checking GC safepoint so GC cannot overtake `ts` mid-read.
+                    let replica_pin = if rts.is_some() {
+                        Some(self.tso.bootstrap.pin_snapshot(ts).await?)
+                    } else {
+                        None
+                    };
                     if as_of_lsn.is_some() || rts.is_some() { bail_if!(ts <= self.tso.bootstrap.number(Control::Gc(0)).await?, DbError::TransactionAborted("expired snapshot".into())); }
-                    self.execute_read_plan(slug, rp, ts, read_pref, None).await.map(Some)
+                    let out = self.execute_read_plan(slug, rp, ts, read_pref, None).await.map(Some);
+                    if let Some(pin) = replica_pin { pin.release().await; }
+                    out
                 }
             }
         }
@@ -313,7 +403,10 @@ impl DistributedRuntime {
                 return Ok(ExecutionOutput::affected(aff.into_iter().sum(), None, cts));
             }
             let (sts, mut staged) = (self.tso.allocate().await?.as_u64(), StagedMap::new());
-            if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts, crate::replay::preferred_cell(&plan)).await? { return Ok(ExecutionOutput::affected(rows[0], None, ts)); }
+            if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts, crate::replay::preferred_cell(&plan)).await? {
+                let aff = *rows.first().ok_or_else(|| cor_err("empty replay payload"))?;
+                return Ok(ExecutionOutput::affected(aff, None, ts));
+            }
             let mut out = self.stage_plan_into_map(slug, db, sts, plan, &mut staged).await?;
             if let Some(k) = key { k.stage(&mut staged, &[out.rows_affected])?; }
             out.lsn = self.commit_staged_mutations(slug, sts, staged).await?;
@@ -330,7 +423,21 @@ impl DistributedRuntime {
             loop {
                 let (target, rep) = self.pick_read_target(cid, read_ts, read_pref, force_p)?;
                 let req = DistRpcReq::PartialRead(meta.tenant_slug.clone(), meta.db_name.clone(), read_ts, if rep { 10 } else { 0 }, op.clone());
-                match self.rpc_url(&target.url, &req).await {
+                let (blocked, result) = match self.rpc_url(&target.url, &req).await {
+                    Ok(DistRpcResp::InputLocked(i, e)) => {
+                        let table = match (i, extra_meta) {
+                            (0, Some(_)) => meta,
+                            (1, Some(right)) => right,
+                            _ => return Err(cor_err("unknown blocked join input")),
+                        };
+                        (table, Err(e))
+                    }
+                    // A legacy response without the input identity is retryable,
+                    // but cannot authorize recovery in either table.
+                    Err(e @ DbError::KeyLocked { .. }) if extra_meta.is_some() => return Err(e),
+                    other => (meta, other),
+                };
+                match result {
                     Ok(r) => return Ok(r),
                     Err(e @ (DbError::ServerBusy(_) | DbError::TransactionAborted(_) | DbError::ReplicaStale { .. } | DbError::WriteConflict(_) | DbError::StalePartitionEpoch { .. } | DbError::TableNotFound(_))) if rep && read_pref != ReadPreference::Replica => {
                         when!(matches!(e, DbError::ServerBusy(_)) => target.healthy.store(false, Ordering::Release));
@@ -343,16 +450,7 @@ impl DistributedRuntime {
                             || since.elapsed() >= READ_LOCK_BUDGET, DbError::LockWaitTimeout);
                         *n += 1;
                         resolutions += 1;
-                        let r = match extra_meta {
-                            Some(em) => match (
-                                self.resolve_encountered_lock_ttl(meta, &primary_key_hex, primary_partition, start_ts, read_ts, ttl_ms, Some(cid)).await,
-                                self.resolve_encountered_lock_ttl(em, &primary_key_hex, primary_partition, start_ts, read_ts, ttl_ms, Some(cid)).await,
-                            ) {
-                                (Ok(()), Err(e @ DbError::ServerBusy(_))) => Err(e),
-                                (a, b) => a.or(b),
-                            },
-                            None => self.resolve_encountered_lock_ttl(meta, &primary_key_hex, primary_partition, start_ts, read_ts, ttl_ms, Some(cid)).await,
-                        };
+                        let r = self.resolve_encountered_lock_ttl(blocked, &primary_key_hex, primary_partition, start_ts, read_ts, ttl_ms, Some(cid)).await;
                         match r {
                             Ok(()) | Err(DbError::TransactionAborted(_) | DbError::WriteConflict(_)) => {}
                             Err(DbError::ServerBusy(_)) if busy < 2 => { busy += 1; tokio::time::sleep(std::time::Duration::from_millis(50 * busy)).await; }
@@ -421,13 +519,26 @@ impl DistributedRuntime {
             }
             Ok(())
         }
+        async fn sort_and_slice_offload(mut cols: Vec<ColumnMeta>, mut rows: Vec<Row>, sl: SortLimit) -> DbResult<(Vec<ColumnMeta>, Vec<Row>)> {
+            if rows.len() > 4_096 {
+                tokio::task::spawn_blocking(move || {
+                    sort_and_slice_named(&mut cols, &mut rows, &sl)?;
+                    Ok((cols, rows))
+                })
+                .await
+                .map_err(|e| int_err(format!("distributed sort worker: {e}")))?
+            } else {
+                sort_and_slice_named(&mut cols, &mut rows, &sl)?;
+                Ok((cols, rows))
+            }
+        }
         async fn fanout_rows(&self, (meta, extra): (&Arc<GlobalTableMeta>, Option<&Arc<GlobalTableMeta>>), targets: &[PartitionPlacement], read: (u64, ReadPreference), sl: &SortLimit, mk: impl Fn(&str) -> DistReadOp) -> DbResult<ExecutionOutput> {
             let futs: Vec<_> = dedup_cells(targets).into_iter().map(|cid| {
                 let (m, em, op) = (meta.clone(), extra.cloned(), mk(&cid));
                 async move { self.partial_read_retry(&m, em.as_deref(), &cid, read.0, read.1, op).await }
             }).collect();
-            let (mut cols, mut rows) = collect_bounded_rows(futs).await?;
-            sort_and_slice_named(&mut cols, &mut rows, sl)?;
+            let (cols, rows) = collect_bounded_rows(futs).await?;
+            let (cols, rows) = Self::sort_and_slice_offload(cols, rows, sl.clone()).await?;
             Ok(rows_out(cols, rows, read.0))
         }
         async fn execute_read_plan(self: &Arc<Self>, slug: &str, plan: DistributedPlan, read_ts: u64, read_pref: ReadPreference, tx_staged: Option<&StagedMap>) -> DbResult<ExecutionOutput> {
@@ -451,8 +562,12 @@ impl DistributedRuntime {
                             }
                         }
                     }).collect();
-                    let batches: Vec<_> = stream::iter(futs).buffer_unordered(MAX_FANOUT_CONCURRENCY).try_collect().await?;
-                    partial_agg::merge_for_schema(&partial_plan, batches, read_ts, Some(&meta.schema))
+                    let mut merger = partial_agg::PartialAggMerger::new(&partial_plan, Some(&meta.schema))?;
+                    let mut st = stream::iter(futs).buffer_unordered(MAX_FANOUT_CONCURRENCY);
+                    while let Some(batch) = st.try_next().await? {
+                        merger.push_batch(batch)?;
+                    }
+                    merger.finish(read_ts)
                 }
                 DistributedPlan::DistributedSelect { meta, targets, sql, params, sl } => {
                     if targets.is_empty() { return Ok(rows_out(pruned_select_cols(&meta.schema, &sql, sl.hidden), vec![], read_ts)); }
@@ -485,17 +600,73 @@ impl DistributedRuntime {
                     if tx_staged.is_none() && colocated && let Some(ref rm) = right_meta {
                         return self.fanout_rows((&left_meta, Some(rm)), &targets, read, &sl, |_| DistReadOp::ColocatedJoin(meta_target(&left_meta), meta_target(rm), sql.clone(), params.clone())).await;
                     }
-                    let (mut out, out_colls) = self.paged_join(
+                    let need_order = sl.hidden == 0 && !sl.order_by.is_empty();
+                    let (mut out, out_colls, extra_hidden) = self.paged_join(
                         slug, &left_meta, right_meta.as_deref(), right_unpart,
                         &left_alias, &left_join_col, &right_alias, &right_join_col,
-                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged,
+                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged, need_order,
                     ).await?;
                     sl.collations = out_colls;
-                    sort_and_slice_named(&mut out.columns, &mut out.rows, &sl)?;
+                    if sl.hidden == 0 { sl.hidden = extra_hidden; }
+                    let (cols, rows) = Self::sort_and_slice_offload(out.columns, out.rows, sl).await?;
+                    out.columns = cols;
+                    out.rows = rows;
                     Ok(out)
                 }
                 _ => Err(int_err("expected read plan")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod r6_stability_tests {
+    use super::*;
+
+    /// R6-D1: `sort_and_slice_named` rejects malformed short rows without panicking, uses O(N)
+    /// EqKey hashing for homogeneous `Bytes` under CI collations, and caps exact comparisons.
+    #[test]
+    fn r6_d1_sort_and_slice_named_bounds_and_short_row_guard() {
+        let sl = SortLimit {
+            order_by: vec![],
+            nulls_first: vec![],
+            collations: vec![Collation::Utf8mb4GeneralCi],
+            distinct: true,
+            offset: 0,
+            limit: None,
+            hidden: 0,
+            access: Default::default(),
+        };
+        // 1. Short row width must return Corruption instead of slice panic.
+        let mut cols = vec![col_m("a", "BLOB"), col_m("b", "INT")];
+        let mut short_rows = vec![vec![Datum::Bytes(Bytes::from_static(b"x"))]];
+        assert!(matches!(
+            sort_and_slice_named(&mut cols, &mut short_rows, &sl),
+            Err(DbError::Corruption(_))
+        ));
+
+        // 2. 10,000 distinct homogeneous Bytes rows under CI collation take O(N) hash path (<1s).
+        let mut cols = vec![col_m("b", "BLOB")];
+        let mut rows: Vec<Row> = (0..10_000u32)
+            .map(|i| vec![Datum::Bytes(Bytes::from(i.to_be_bytes().to_vec()))])
+            .collect();
+        let t0 = std::time::Instant::now();
+        sort_and_slice_named(&mut cols, &mut rows, &sl).unwrap();
+        assert_eq!(rows.len(), 10_000);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "homogeneous Bytes DISTINCT must be O(N)");
+
+        // 3. Adversarial mixed Bytes + String rows exceeding MAX_EXACT_DEDUP_CMPS abort cleanly.
+        let mut cols = vec![col_m("v", "ANY")];
+        let mut mixed: Vec<Row> = (0..4_000u32)
+            .map(|i| {
+                if i % 2 == 0 {
+                    vec![Datum::Bytes(Bytes::from(format!("b{i}")))]
+                } else {
+                    vec![Datum::String(format!("s{i}"))]
+                }
+            })
+            .collect();
+        let err = sort_and_slice_named(&mut cols, &mut mixed, &sl).unwrap_err();
+        assert!(matches!(err, DbError::QueryLimitExceeded(_)), "{err}");
     }
 }

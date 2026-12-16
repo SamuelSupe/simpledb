@@ -171,7 +171,7 @@ fn cmp_keys(a: &[D], b: &[D], ord: &[(usize, bool, Option<bool>)], cs: &[C]) -> 
         let (x, y) = (a.get(ci).unwrap_or(&D::Null), b.get(ci).unwrap_or(&D::Null));
         let (xn, yn) = (x.is_null(), y.is_null());
         let o = if xn || yn { go!(iff nf.unwrap_or(!desc) => yn.cmp(&xn), xn.cmp(&yn)) }
-            else { let c = cmp_datum_collation(x, y, cs.get(ci).copied().unwrap_or(C::Utf8mb4Bin)); go!(iff desc => c.reverse(), c) };
+            else { let c = cmp_datum_sort(x, y, cs.get(ci).copied().unwrap_or(C::Utf8mb4Bin)); go!(iff desc => c.reverse(), c) };
         go!(ret o != Ordering::Equal => o);
     }
     Ordering::Equal
@@ -239,7 +239,16 @@ impl<'a> CellCtx<'a> {
         else { return None };
         let pci = self.1.column_index(&f.col)?;
         let pv = (self.1.pk_col_indices().as_slice() == [pci]).then(|| ps.get(f.param_idx))??;
-        let k = comparison_key(&self.1.columns[pci], pv)?;
+        let col = &self.1.columns[pci];
+        // Bytes vs String/Enum compares by raw bytes (ignoring normalizing collations, and
+        // never equal to Enum); fall back to full predicate evaluation to avoid false hits/corruption.
+        if matches!(pv, D::Bytes(_))
+            && (col.collation.normalizes_keys()
+                || matches!(col.data_type, simpledb_common::DataType::Enum(_)))
+        {
+            return None;
+        }
+        let k = comparison_key(col, pv)?;
         Some((f, pci, encode_mvcc_row_logical_key(&encode_pk_suffix(&[k]))))
     }
     async fn idx_muts(&self, ov: &mut LayeredOv<'_>, pair: [Option<&Row>; 2], out: &mut Muts) -> DbResult<()> {
@@ -282,7 +291,7 @@ impl<'a> CellCtx<'a> {
                 AccessPath::PkPointGet { pk_vals: v } =>
                     Some(vec![encode_mvcc_row_logical_key(&encode_pk_suffix(&v))]),
                 AccessPath::IndexScan { index: i, eq_prefix: eq, .. }
-                    if !i.is_global && o.is_empty() && !eq.is_empty()
+                    if !i.is_global && i.kind == IndexKind::BTree && o.is_empty() && !eq.is_empty()
                         && eq.len() == i.columns.len() && !eq.iter().any(D::is_null) =>
                 {
                     let px = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(&eq));
@@ -613,7 +622,7 @@ pub fn execute_hash_join_collated(left: &Schema, right: Option<&Schema>, la: &st
 fn execute_hash_join_inner(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
     l_rows: &[Row], l_ki: usize, ra: &str, rc: &[CM], r_rows: &[Row], r_ki: usize, is_left: bool,
     sql: &str, params: &[D], lsn: Lsn, budget: CellBudget) -> DbResult<(ExecOut, Vec<C>)> {
-    let mut op = join::Join::new(left, right, la, lc, l_ki, ra, rc, r_ki, is_left, sql, params, lsn)?;
+    let mut op = join::Join::new(left, right, la, lc, l_ki, ra, rc, r_ki, is_left, sql, params, lsn, false)?;
     op.budget = budget;
     let build = op.build(r_rows)?;
     op.probe(&build, l_rows)?;
@@ -621,6 +630,12 @@ fn execute_hash_join_inner(left: &Schema, right: Option<&Schema>, la: &str, lc: 
 }
 pub async fn cell_execute_colocated_join(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
     tid: TenantId, sql: &str, ps: &[D], ts: u64) -> DbResult<ExecOut> {
+    cell_execute_colocated_join_inputs(e, ls, rs, tid, sql, ps, ts).await.map_err(|e| e.error)
+}
+/// Preserve which scan blocked so recovery never guesses between joined tables.
+pub async fn cell_execute_colocated_join_inputs(e: &Arc<dyn Engine>, ls: &Schema, rs: &Schema,
+    tid: TenantId, sql: &str, ps: &[D], ts: u64) -> Result<ExecOut, simpledb_common::error::InputError> {
+    use simpledb_common::error::InputError;
     use ast::{JoinConstraint::On, JoinOperator::*};
     let mut b = CellBudget::new();
     let (sel, _, _) = parse_select(sql, ps)?;
@@ -631,17 +646,17 @@ pub async fn cell_execute_colocated_join(e: &Arc<dyn Engine>, ls: &Schema, rs: &
     let (la, ra) = (al(&sel.from[0].relation, &ls.name), al(&join.relation, &rs.name));
     let (left, on) = match &join.join_operator {
         Inner(On(x)) | Join(On(x)) => (false, x), Left(On(x)) | LeftOuter(On(x)) => (true, x),
-        _ => return Err(unsup("JOIN requires ON")),
+        _ => return Err(unsup("JOIN requires ON").into()),
     };
     let (ln, rn) = dp::extract_equi_join_cols(on, &la, &ra)
         .ok_or_else(|| unsup("JOIN requires table-qualified equi-join"))?;
     let lk = ls.column_index(&ln).ok_or(DbError::ColumnNotFound(ln))?;
     let rk = rs.column_index(&rn).ok_or(DbError::ColumnNotFound(rn))?;
-    let lr = scan_rows_budgeted(e, ls, tid, ts, &mut b).await?;
-    let rr = scan_rows_budgeted(e, rs, tid, ts, &mut b).await?;
+    let lr = scan_rows_budgeted(e, ls, tid, ts, &mut b).await.map_err(InputError::at(0))?;
+    let rr = scan_rows_budgeted(e, rs, tid, ts, &mut b).await.map_err(InputError::at(1))?;
     let (lc, rc) = (col_metas(ls, false).0, col_metas(rs, false).0);
     execute_hash_join_inner(ls, Some(rs), &la, &lc, &lr, lk, &ra, &rc, &rr, rk, left, sql, ps, ts, b)
-        .map(|(o, _)| o)
+        .map(|(o, _)| o).map_err(Into::into)
 }
 async fn scan_rows_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
     read_ts: u64, b: &mut CellBudget) -> DbResult<Vec<Row>> {

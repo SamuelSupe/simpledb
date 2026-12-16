@@ -35,7 +35,7 @@ static DETACHED_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 enum FusedOutcome {
     Committed(Lsn, Vec<Vec<u64>>),
     Empty(Vec<Vec<u64>>),
-    Restage,
+    Restage(Option<Turn>),
     RetryableErr(String, DbError),
     FatalErr(DbError),
 }
@@ -106,7 +106,7 @@ fns! {
     fn raw_op(sts: u64, t: &[(u32, PercolatorMutation, u64)]) -> DistWriteOp { if t.iter().any(|(_, _, c)| *c > sts) { DistWriteOp::RawMutationsAt(t.iter().map(|(_, m, c)| (m.clone(), *c)).collect()) } else { DistWriteOp::RawMutations(t.iter().map(|(_, m, _)| m.clone()).collect()) } }
     #[allow(clippy::too_many_arguments)] fn mk_session(tx_id: String, slug: &str, db: &str, start_ts: u64, catalog_version: u64, read_only: bool, isolation: IsolationLevel, owner_principal: &str) -> DistTxSession {
         DistTxSession {
-            tx_id, tenant_slug: slug.into(), owner_principal: owner_principal.into(), database: db.into(), start_ts, write_ts: None, auto_scope: false, local: None,
+            tx_id, tenant_slug: slug.into(), owner_principal: owner_principal.into(), database: db.into(), start_ts, write_ts: None, auto_scope: false, local: None, min_lsn: None,
             catalog_version, tables: HashMap::new(), read_only, isolation, last_active_ms: now_unix_ms(), staged: StagedMap::new(),
         }
     }
@@ -114,7 +114,7 @@ fns! {
 structs! {
     #[derive(Debug)] pub struct DistTxSession {
         pub tx_id: String, pub tenant_slug: String, pub owner_principal: String, pub database: String, pub start_ts: u64,
-        pub write_ts: Option<u64>, pub auto_scope: bool, pub local: Option<(String, String)>,
+        pub write_ts: Option<u64>, pub auto_scope: bool, pub local: Option<(String, String)>, pub min_lsn: Option<u64>,
         pub catalog_version: u64, pub tables: HashMap<(String, String), u64>, pub read_only: bool,
         pub isolation: IsolationLevel, pub last_active_ms: u64, pub staged: StagedMap,
     }
@@ -163,14 +163,19 @@ impl DistributedRuntime {
         }
         fn enter_detached_2pc(&self) -> Detached2pcGuard { self.detached_2pc.0.fetch_add(1, Ordering::AcqRel); Detached2pcGuard(self.detached_2pc.clone()) }
         pub(crate) fn has_detached_2pc(&self) -> bool { self.detached_2pc.0.load(Ordering::Acquire) > 0 }
-        pub(crate) fn record_local_replay(&self, slug: &str, principal: &str, key: &str, gtx_id: String, url: String, local_tx: String) {
+        pub(crate) fn record_local_replay(&self, slug: &str, principal: &str, key: &str, gtx_id: String, cell_id: String, local_tx: String) {
             if self.local_commit_replays.len() >= 4096 { self.local_commit_replays.retain(|_, (_, _, _, t)| t.elapsed() < Duration::from_secs(300)); when!(self.local_commit_replays.len() >= 4096 => self.local_commit_replays.clear()); }
-            self.local_commit_replays.insert((slug.to_ascii_lowercase(), principal.into(), key.into()), (gtx_id, url, local_tx, Instant::now()));
+            self.local_commit_replays.insert((slug.to_ascii_lowercase(), principal.into(), key.into()), (gtx_id, cell_id, local_tx, Instant::now()));
         }
-        pub(crate) fn lookup_local_replay(&self, slug: &str, principal: &str, key: &str, gtx_id: &str) -> Option<(String, String)> {
+        pub(crate) fn lookup_local_replay(&self, slug: &str, principal: &str, key: &str, gtx_id: &str) -> DbResult<Option<(String, String)>> {
             let k = (slug.to_ascii_lowercase(), principal.to_owned(), key.to_owned());
-            let (g, u, l, t) = self.local_commit_replays.get(&k).map(|e| e.value().clone())?;
-            if t.elapsed() < Duration::from_secs(300) { (g == gtx_id).then_some((u, l)) } else { self.local_commit_replays.remove(&k); None }
+            let Some((g, u, l, t)) = self.local_commit_replays.get(&k).map(|e| e.value().clone()) else { return Ok(None); };
+            if t.elapsed() < Duration::from_secs(300) {
+                if g == gtx_id { Ok(Some((u, l))) } else { Err(conflict_err("Idempotency-Key reused for a different transaction")) }
+            } else {
+                self.local_commit_replays.remove(&k);
+                Ok(None)
+            }
         }
         pub fn collect_overlay(staged: &StagedMap, db: &str, tbl: &str, cid: &str) -> Vec<PercolatorMutation> { staged.overlay(db, tbl, cid) }
         pub fn all_cells(&self) -> Vec<Arc<CellPool>> {
@@ -224,16 +229,20 @@ impl DistributedRuntime {
                 let w = w_gc.clone();
                 async move { if let Some(rt) = w.upgrade() { rt.gc_tick().await; } }
             }));
-            let now = Instant::now();
-            let (mut next_reap, mut next_cat) = (now + Duration::from_secs(5), now + Duration::from_millis(250));
+            // R6-D3: Isolate idle session reaping + Control::Leave RPCs onto a dedicated poller
+            // so slow/abandoned session cleanup never stalls the 15ms SafeTs & catalog loop.
+            let w_reap = weak.clone();
+            handles.push(spawn_poller(stop_rx.clone(), Duration::from_secs(5), true, move || {
+                let w = w_reap.clone();
+                async move { if let Some(rt) = w.upgrade() { rt.reap_sessions_tick().await; } }
+            }));
+            let mut next_cat = Instant::now() + Duration::from_millis(250);
             handles.push(spawn_poller(stop_rx, Duration::from_millis(15), false, move || {
                 let now = Instant::now();
-                let do_reap = now >= next_reap;
-                when!(do_reap => next_reap = now + Duration::from_secs(5));
                 let do_cat = now >= next_cat;
                 when!(do_cat => next_cat = now + Duration::from_millis(250));
                 let w = weak.clone();
-                async move { if let Some(rt) = w.upgrade() { rt.bg_tick(do_reap, do_cat).await; } }
+                async move { if let Some(rt) = w.upgrade() { rt.bg_tick(do_cat).await; } }
             }));
             handles
         }
@@ -299,22 +308,28 @@ impl DistributedRuntime {
             }
             Err(conflict_err("pending distributed commits; retry DDL"))
         }
-        async fn resolve_commit_lock(&self, loc: (&str, &str, &str, &str), lk: (&str, u32, u64, u32), ctx: (u64, usize, bool)) -> bool {
-            let ((slug, db, tbl, cid), (pk_hex, lpp, lts, ttl_rem_ms), (sts, attempt, req_dec)) = (loc, lk, ctx);
+        async fn resolve_commit_lock(&self, loc: (&str, &str, &str, &str), lk: (&str, u32, u64, u32), ctx: (u64, usize)) -> bool {
+            let ((slug, db, tbl, cid), (pk_hex, lpp, lts, ttl_rem_ms), (sts, attempt)) = (loc, lk, ctx);
             if let Some(meta) = self.catalog.get_cached(slug, db, tbl) { let _ = self.resolve_encountered_lock_ttl(&meta, pk_hex, lpp, lts, sts, ttl_rem_ms, Some(cid)).await; return true; }
-            if (!req_dec || (db.is_empty() && tbl.is_empty())) && let Ok(pk) = hex::decode(pk_hex) {
+            if db.is_empty() && tbl.is_empty() && let Ok(pk) = hex::decode(pk_hex) {
                 let _ = self.rpc_cell(cid, &DistRpcReq::CheckTxnStatus(TableTarget::new(slug, "", ""), pk.into(), lts, 0, ttl_rem_ms == 0)).await;
                 sleep_ms(2 << attempt.min(5)).await;
                 return true;
             }
             false
         }
-        async fn exec_1pc(&self, cid: &str, mut req: ExecPrewriteReq) -> DbResult<(Vec<u64>, u64)> {
+        async fn exec_1pc(self: &Arc<Self>, cid: &str, mut req: ExecPrewriteReq) -> DbResult<(Vec<u64>, u64)> {
             req.is_1pc = true;
-            let DistRpcResp::Prewritten(mcts, cts_o, aff, _) = self.rpc_cell(cid, &DistRpcReq::ExecPrewrite(req)).await? else { return Err(int_err("expected Prewritten")); };
-            let cts = cts_o.unwrap_or(mcts);
-            self.tso.try_advance_at_least(cts).await?;
-            Ok((aff, cts))
+            let (rt, cid, dg) = (self.clone(), cid.to_owned(), self.enter_detached_2pc());
+            tokio::spawn(async move {
+                let _dg = dg;
+                let DistRpcResp::Prewritten(mcts, cts_o, aff, _) = rt.rpc_cell(&cid, &DistRpcReq::ExecPrewrite(req)).await? else { return Err(int_err("expected Prewritten")); };
+                let cts = cts_o.unwrap_or(mcts);
+                rt.tso.try_advance_at_least(cts).await?;
+                Ok((aff, cts))
+            })
+            .await
+            .map_err(|e| int_err(format!("1PC task panicked: {e}")))?
         }
         async fn stage_and_commit(self: &Arc<Self>, loc: (&str, &str, u64), plans: Vec<DistributedPlan>, key: Option<&crate::replay::ReplayKey>, turn: Option<Turn>) -> DbResult<(Vec<QueryResponse>, Lsn)> {
             let ((slug, db, sts), mut staged, mut results) = (loc, StagedMap::new(), Vec::with_capacity(plans.len()));
@@ -451,10 +466,12 @@ impl DistributedRuntime {
         pub async fn begin_interactive_tx(&self, slug: &str, db: &str, isolation: IsolationLevel, read_only: bool, principal: &str) -> DbResult<BeginTxResponse> {
             bail_if!(self.sessions.len() >= MAX_ACTIVE_SESSIONS, busy_err(format!("too many active distributed transactions (max {MAX_ACTIVE_SESSIONS})")));
             let (start_ts, tx_id) = (self.alloc_u64().await?, format!("{GLOBAL_TX_PREFIX}{}", uuid::Uuid::new_v4()));
+            let mut pin_guard = self.tso.bootstrap.leave_on_drop(tx_id.clone());
             self.tso.bootstrap.number(Control::Pin(tx_id.clone(), start_ts)).await?;
             self.active_tx_ts.insert(start_ts, start_ts);
             let sess = mk_session(tx_id.clone(), slug, db, start_ts, self.catalog.cached_version(), read_only, isolation, principal);
             self.sessions.insert(tx_id.clone(), Arc::new(AsyncMutex::new(sess)));
+            pin_guard.disarm();
             Ok(begin_resp(tx_id, start_ts))
         }
         pub async fn commit_interactive_tx(self: &Arc<Self>, guard: &crate::control::Access, caller_slug: &str, principal: Option<&str>, principal_ro: bool, tx_id: &str, key: Option<&crate::replay::ReplayKey>) -> DbResult<CommitTxResponse> {
@@ -467,6 +484,7 @@ impl DistributedRuntime {
             }
             let mut s = self.lock_owned_session(caller_slug, principal, tx_id, "commit", true).await?;
             let _pin = self.pin_active_ts(s.start_ts);
+            let mut leave_guard = self.tso.bootstrap.leave_on_drop(tx_id.to_owned());
             let result = async {
                 bail_if!(principal_ro && (!s.read_only || s.write_ts.is_some()), DbError::ReadOnly);
                 self.validate_session(&s)?;
@@ -479,7 +497,9 @@ impl DistributedRuntime {
                 if let Some(k) = key { k.stage(&mut staged, &[])?; }
                 self.commit_staged_mutations(&s.tenant_slug, s.write_ts.unwrap_or(s.start_ts), staged).await
             }.await;
-            let _ = self.tso.bootstrap.number(Control::Leave(tx_id.into())).await;
+            if self.tso.bootstrap.number(Control::Leave(tx_id.into())).await.is_ok() {
+                leave_guard.disarm();
+            }
             Ok(commit_resp(result?, started))
         }
         pub async fn rollback_interactive_tx(&self, caller_slug: &str, principal: Option<&str>, tx_id: &str) -> DbResult<()> {
@@ -507,22 +527,37 @@ impl DistributedRuntime {
                 .await.unwrap_or_else(|e| { tracing::warn!("global GC paused: {e}"); 0 });
             when!(sp > 0 => { self.gc_sp.fetch_max(sp, Ordering::Release); });
         }
-        async fn bg_tick(self: &Arc<Self>, do_reap: bool, do_cat: bool) {
-            if do_reap {
-                self.local_commit_replays.retain(|_, (_, _, _, t)| t.elapsed() < Duration::from_secs(300));
-                let now = now_unix_ms();
-                let cands: Vec<String> = self.sessions.iter().filter_map(|e| { let s = e.value().try_lock().ok()?; (now.saturating_sub(s.last_active_ms) > 30_000).then(|| e.key().clone()) }).collect();
-                for id in cands {
-                    let Some(sess) = self.sessions.get(&id).map(|e| e.value().clone()) else { continue; };
-                    let Ok(s) = sess.try_lock() else { continue; };
-                    if now_unix_ms().saturating_sub(s.last_active_ms) <= 30_000 { continue; }
-                    let st = s.start_ts;
-                    let removed = self.sessions.remove(&id).is_some();
-                    if removed { self.active_tx_ts.remove(&st); }
-                    drop(s);
-                    if removed { let _ = self.tso.bootstrap.number(Control::Leave(id)).await; }
-                }
+        async fn reap_sessions_tick(self: &Arc<Self>) {
+            self.local_commit_replays.retain(|_, (_, _, _, t)| t.elapsed() < Duration::from_secs(300));
+            let now = now_unix_ms();
+            let cands: Vec<String> = self.sessions.iter().filter_map(|e| { let s = e.value().try_lock().ok()?; (now.saturating_sub(s.last_active_ms) > 30_000).then(|| e.key().clone()) }).collect();
+            let mut leave_ids = Vec::new();
+            for id in cands {
+                let Some(sess) = self.sessions.get(&id).map(|e| e.value().clone()) else { continue; };
+                let Ok(s) = sess.try_lock() else { continue; };
+                if now_unix_ms().saturating_sub(s.last_active_ms) <= 30_000 { continue; }
+                let (st, had_local) = (s.start_ts, s.local.is_some());
+                let removed = self.sessions.remove(&id).is_some();
+                if removed { self.active_tx_ts.remove(&st); }
+                drop(s);
+                if removed && !had_local { leave_ids.push(id); }
             }
+            if !leave_ids.is_empty() {
+                use futures::StreamExt;
+                let boot = self.tso.bootstrap.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    futures::stream::iter(leave_ids)
+                        .map(|id| {
+                            let b = boot.clone();
+                            async move { let _ = b.number(Control::Leave(id)).await; }
+                        })
+                        .buffer_unordered(16)
+                        .collect::<Vec<()>>(),
+                ).await;
+            }
+        }
+        async fn bg_tick(self: &Arc<Self>, do_cat: bool) {
             if self.tso.bootstrap.etcd.is_none() && do_cat { let _ = self.catalog.refresh().await; }
             if self.catalog.cached_version() == 0 { return; }
             let Ok(latest) = self.alloc_u64().await else { return };
@@ -556,7 +591,7 @@ impl DistributedRuntime {
                 };
                 (cid, r)
             })).await;
-            let (all_ok, mut oldest, mut first_err) = (reports.iter().all(|(_, r)| r.is_ok()), None, None);
+            let (all_ok, mut oldest, mut first_err, mut refresh_err) = (reports.iter().all(|(_, r)| r.is_ok()), None, None, None::<DbError>);
             let mut dead_cells: HashSet<String> = reports.iter().filter(|(_, r)| r.is_err()).map(|(c, _)| c.clone()).collect();
             let deadline = Instant::now() + Duration::from_secs(6);
             for (cid, res) in reports {
@@ -567,7 +602,14 @@ impl DistributedRuntime {
                     if Instant::now() >= deadline || dead_cells.contains(&cid) { break; }
                     let find_m = |ts: &[Arc<GlobalTableMeta>]| ts.iter().find(|m| m.physical_id() == l.table_id && if !l.tenant_slug.is_empty() { m.tenant_slug.eq_ignore_ascii_case(&l.tenant_slug) } else { m.tenant_id == l.tenant_id }).cloned();
                     let mut matched = (l.table_id != 0).then(|| find_m(&tables)).flatten();
-                    if l.table_id != 0 && matched.is_none() && !refreshed { refreshed = true; let _ = self.catalog.refresh().await; tables = self.catalog.cached_tables(); matched = find_m(&tables); }
+                    if l.table_id != 0 && matched.is_none() && !refreshed {
+                        refreshed = true;
+                        match self.catalog.refresh().await {
+                            Ok(_) => { tables = self.catalog.cached_tables(); matched = find_m(&tables); }
+                            Err(e) => { first_err.get_or_insert(e.clone()); refresh_err = Some(e); }
+                        }
+                    }
+                    if l.table_id != 0 && matched.is_none() && refresh_err.is_some() { continue; }
                     let slug = (!l.tenant_slug.is_empty()).then_some(l.tenant_slug.as_str()).or_else(|| tables.iter().find(|m| m.tenant_id == l.tenant_id).map(|m| m.tenant_slug.as_str()));
                     if let Some(m) = matched {
                         let p_cid = l.primary_key.strip_prefix(PRIMARY_V1)
@@ -637,12 +679,24 @@ impl DistributedRuntime {
                             }
                         }
                         if decision.is_none() && !active && !check_err && all_nf && all_ok && !all_cids.is_empty() && Instant::now() < deadline {
-                            match self.rpc_cell_timeout(&cid, &DistRpcReq::CheckTxnStatus(rtgt.clone(), l.primary_key.clone(), l.start_ts, 0, true), tmo).await {
-                                Ok(DistRpcResp::TxnStatus(TxnStatusResult::Committed { commit_ts })) => decision = Some(commit_ts),
-                                Ok(DistRpcResp::TxnStatus(TxnStatusResult::RolledBack)) => decision = Some(0),
-                                Ok(_) => {}
-                                Err(e) => { when!(matches!(e, DbError::ServerBusy(_)) => { dead_cells.insert(cid.clone()); }); tracing::warn!(cell = %cid, table_id = l.table_id, start_ts = l.start_ts, "inspect_locks rb orphan failed: {e}"); }
+                            // Fence EVERY cell for an orphan lock before declaring RolledBack, since
+                            // the dropped table's primary cell may not be `cid`.
+                            let mut all_fenced_rb = true;
+                            for fc in &all_cids {
+                                if Instant::now() >= deadline || dead_cells.contains(fc) { all_fenced_rb = false; break; }
+                                match self.rpc_cell_timeout(fc, &DistRpcReq::CheckTxnStatus(rtgt.clone(), l.primary_key.clone(), l.start_ts, 0, true), tmo).await {
+                                    Ok(DistRpcResp::TxnStatus(TxnStatusResult::Committed { commit_ts })) => { decision = Some(commit_ts); all_fenced_rb = false; break; }
+                                    Ok(DistRpcResp::TxnStatus(TxnStatusResult::RolledBack)) => {}
+                                    Ok(_) => { all_fenced_rb = false; break; }
+                                    Err(e) => {
+                                        when!(matches!(e, DbError::ServerBusy(_)) => { dead_cells.insert(fc.clone()); });
+                                        tracing::warn!(cell = %fc, table_id = l.table_id, start_ts = l.start_ts, "inspect_locks rb orphan failed: {e}");
+                                        all_fenced_rb = false;
+                                        break;
+                                    }
+                                }
                             }
+                            if decision.is_none() && all_fenced_rb { decision = Some(0); }
                         }
                         if let Some(cts) = decision {
                             // An empty sweep can succeed after another resolver removed
@@ -671,7 +725,7 @@ impl DistributedRuntime {
             Ok(oldest)
         }
         #[allow(clippy::too_many_arguments)]
-        pub async fn run_1pc_with_retry(&self, meta: &GlobalTableMeta, cid: &str, sts_opt: Option<u64>, pk: Bytes, p_part: u32, epoch: u64, op: DistWriteOp) -> DbResult<(Vec<u64>, u64)> {
+        pub async fn run_1pc_with_retry(self: &Arc<Self>, meta: &GlobalTableMeta, cid: &str, sts_opt: Option<u64>, pk: Bytes, p_part: u32, epoch: u64, op: DistWriteOp) -> DbResult<(Vec<u64>, u64)> {
             for attempt in 0..=MAX_2PC_RETRIES {
                 let sts = match sts_opt { Some(s) => s, None => self.alloc_u64().await? };
                 let tgt = if epoch == 0 { TableTarget::new(&meta.tenant_slug, &meta.db_name, &meta.schema.name) } else { meta_target(meta) };
@@ -774,7 +828,24 @@ impl DistributedRuntime {
             let msg = format!("distributed tx batch exceeds max statements ({MAX_BATCH_STATEMENTS})");
             bail_if!(stmts.len() > MAX_BATCH_STATEMENTS, DbError::QueryLimitExceeded(msg));
             let started = Instant::now();
-            let plans: Vec<_> = stmts.iter().map(|s| plan_distributed_sql(slug, db, &s.sql, &s.params, &self.catalog)).collect::<DbResult<_>>()?;
+            let plan_batch = |cur_cat: &GlobalCatalogCache| -> DbResult<Vec<Option<DistributedPlan>>> {
+                use sqlparser::ast::{Statement, Use};
+                let (mut cur_db, mut out) = (db.to_string(), Vec::with_capacity(stmts.len()));
+                for s in stmts {
+                    let p = plan_distributed_sql(slug, &cur_db, &s.sql, &s.params, cur_cat)?;
+                    if p.is_none() && simpledb_sql::dist_plan::references_partitioned(slug, &cur_db, &s.sql, cur_cat)? {
+                        return Err(unsup_err("unsupported distributed statement in /v1/tx/batch"));
+                    }
+                    if let Ok(parsed) = simpledb_sql::parser::parse_mysql_sql(&s.sql)
+                        && let [Statement::Use(Use::Object(n) | Use::Database(n) | Use::Schema(n))] = parsed.statements.as_slice()
+                    {
+                        cur_db = simpledb_sql::expr::object_name_last(n);
+                    }
+                    out.push(p);
+                }
+                Ok(out)
+            };
+            let plans = plan_batch(&self.catalog)?;
             ret_if!(plans.iter().all(Option::is_none), Ok(None));
             bail_if!(plans.iter().any(Option::is_none), unsup_err("mixing partitioned and non-partitioned tables in /v1/tx/batch"));
             let mut plans: Vec<_> = plans.into_iter().map(Option::unwrap).collect();
@@ -784,7 +855,7 @@ impl DistributedRuntime {
             if let Some(m0) = fused {
                 if let Some(resp) = self.exec_fused_batch((slug, db, stmts, started), m0, plans).await? { return Ok(Some(resp)); }
                 let _ = self.catalog.refresh().await;
-                let next: Vec<_> = stmts.iter().map(|s| plan_distributed_sql(slug, db, &s.sql, &s.params, &self.catalog)).collect::<DbResult<_>>()?;
+                let next = plan_batch(&self.catalog)?;
                 bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
                 plans = next.into_iter().map(Option::unwrap).collect();
                 if let Some(ctx) = auth_ctx { for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; } }
@@ -851,11 +922,13 @@ impl DistributedRuntime {
                 // A restarting Router may already know the schema while its Cell
                 // routes are still loading. Don't prewrite a subset of the batch.
                 for cid in groups.keys() { self.cell_pool(cid)?; }
+                let min_commit = self.alloc_u64().await? + 1;
                 let gvec: Vec<_> = groups.into_iter().collect();
                 let reqs: Vec<_> = gvec.iter().map(|(cid, (_, st, ks))| {
                     let (is_p, uniq) = (ks.iter().any(|(pid, k)| *pid == p_part && *k == p_key), ks.iter().map(|(_, k)| k).collect::<HashSet<_>>().len());
                     let s = if is_p && use_async { secs.clone() } else { Default::default() };
-                    let pw = self.mk_pw(meta_target(&meta), meta.partition_epoch, sts, p_key.clone(), p_part, use_async, s, DistWriteOp::SqlStatements(st.clone()));
+                    let mut pw = self.mk_pw(meta_target(&meta), meta.partition_epoch, sts, p_key.clone(), p_part, use_async, s, DistWriteOp::SqlStatements(st.clone()));
+                    pw.min_commit_ts = min_commit;
                     (meta.db_name.clone(), meta.schema.name.clone(), cid.clone(), uniq, pw)
                 }).collect();
                 let p_cid = meta.schema.partition.as_ref().and_then(|s| s.placement_for(p_part)).map(|p| p.cell_id.clone()).ok_or_else(|| int_err("missing primary"))?;
@@ -875,7 +948,7 @@ impl DistributedRuntime {
                     let miss_p = !ok_parts.iter().any(|(_, _, cell, ks)| cell == &p_cid && ks.contains(&p_key));
                     if miss_p || (use_async && !all_locked) {
                         if let Err(e) = rt.cancel_prewrites(&tslug, sts, ok_parts, anchor).await { return FusedOutcome::FatalErr(e); }
-                        return FusedOutcome::Restage;
+                        return FusedOutcome::Restage(turn);
                     }
                     let eff_async = use_async && all_locked;
                     if !alive.load(Ordering::Acquire) && !eff_async { rt.rollback_parts(&tslug, sts, ok_parts).await; return FusedOutcome::FatalErr(DbError::TransactionAborted("client disconnected before commit".into())); }
@@ -887,7 +960,7 @@ impl DistributedRuntime {
                 match outcome {
                     FusedOutcome::Committed(cts, affs) => return Ok(Some(build_batch_resp(plans.len(), gvec.into_iter().zip(affs).map(|((_, (idxs, _, _)), a)| (idxs, a)).collect(), cts, started))),
                     FusedOutcome::Empty(affs) => return Ok(Some(build_batch_resp(plans.len(), gvec.into_iter().zip(affs).map(|((_, (idxs, _, _)), a)| (idxs, a)).collect(), sts, started))),
-                    FusedOutcome::Restage => { let next = self.alloc_u64().await?; let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, None, None).await?; return Ok(Some(batch_resp(results, commit_lsn, started))); }
+                    FusedOutcome::Restage(turn) => { let next = self.alloc_u64().await?; let _pin = self.pin_active_ts(next); let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, None, turn).await?; return Ok(Some(batch_resp(results, commit_lsn, started))); }
                     FusedOutcome::RetryableErr(ecid, err) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &err, sts, attempt, Some(&ecid)).await? => {
                         if matches!(err, DbError::KeyLocked { .. } | DbError::WriteConflict(_)) { self.track_contention(&plans); }
                         ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans), Ok(None)); continue; }
@@ -988,17 +1061,31 @@ impl DistributedRuntime {
                 let (cell, has_rc) = (p_cid.clone(), entries.iter().any(|(_, t)| t.iter().any(|(_, _, c)| *c > sts)));
                 let req = if has_rc { DistRpcReq::LocalBatchAt(sts, min_commit, targets.iter().cloned().zip(entries).map(|(t, (_, m))| (t, m[0].0, m.into_iter().map(|(_, v, c)| (v, c)).collect())).collect()) }
                     else { DistRpcReq::LocalBatch(sts, min_commit, targets.iter().cloned().zip(entries).map(|(t, (_, m))| (t, m[0].0, m.into_iter().map(|(_, v, _)| v).collect())).collect()) };
-                // RTR-P1-2: Retry LocalBatch on transient `KeyLocked` conflicts.
+                // RTR-P1-2 + INV-GEN-1: Retry LocalBatch on transient `KeyLocked` conflicts while holding detached guard.
                 for attempt in 0..=MAX_2PC_RETRIES {
-                    match self.rpc_cell(&cell, &req).await {
-                        Ok(DistRpcResp::Ok(cts, _)) => { self.tx_1pc_total.fetch_add(1, Ordering::Relaxed); self.tso.try_advance_at_least(cts).await?; return Ok(cts); }
-                        Ok(_) => return Err(int_err("expected local commit")),
-                        Err(DbError::KeyLocked { primary_key_hex, primary_partition: lpp, start_ts: lts, ttl_ms }) if attempt < MAX_2PC_RETRIES => {
-                            let mut seen = HashSet::new();
-                            for t in &targets { when!(seen.insert((t.db.as_str(), t.table.as_str())) => self.resolve_commit_lock((slug, &t.db, &t.table, &cell), (&primary_key_hex, lpp, lts, ttl_ms), (sts, attempt, false)).await); }
+                    let (rt, c, rq, dg) = (self.clone(), cell.clone(), req.clone(), self.enter_detached_2pc());
+                    let rpc_res = tokio::spawn(async move {
+                        let _dg = dg;
+                        let resp = rt.rpc_cell(&c, &rq).await;
+                        if let Ok(DistRpcResp::Ok(cts, _)) = &resp {
+                            rt.tx_1pc_total.fetch_add(1, Ordering::Relaxed);
+                            rt.tso.try_advance_at_least(*cts).await?;
+                        }
+                        resp
+                    })
+                    .await
+                    .map_err(|e| int_err(format!("local batch task panicked: {e}")))?;
+                    match rpc_res {
+                        Ok(DistRpcResp::Ok(cts, _)) => return Ok(cts),
+                        Ok(DistRpcResp::InputLocked(index, DbError::KeyLocked { primary_key_hex, primary_partition: lpp, start_ts: lts, ttl_ms })) if attempt < MAX_2PC_RETRIES => {
+                            // Checking the wrong table can durably roll back a different
+                            // participant with the same key and start timestamp.
+                            let t = targets.get(index).ok_or_else(|| cor_err("unknown blocked batch input"))?;
+                            self.resolve_commit_lock((slug, &t.db, &t.table, &cell), (&primary_key_hex, lpp, lts, ttl_ms), (sts, attempt)).await;
                             sleep_ms(2 << attempt.min(5)).await;
                         }
-                        Err(e) => return Err(e),
+                        Ok(DistRpcResp::InputLocked(_, e)) | Err(e) => return Err(e),
+                        Ok(_) => return Err(int_err("expected local commit")),
                     }
                 }
                 return Err(DbError::LockWaitTimeout);
@@ -1035,7 +1122,7 @@ impl DistributedRuntime {
                         if alive.load(Ordering::Acquire)
                             && attempt < MAX_2PC_RETRIES
                             && let DbError::KeyLocked { primary_key_hex, primary_partition: lpp, start_ts: lts, ttl_ms } = &err
-                            && rt.resolve_commit_lock((&slug_s, &edb, &etbl, &ecid), (primary_key_hex, *lpp, *lts, *ttl_ms), (sts, attempt, true)).await
+                            && rt.resolve_commit_lock((&slug_s, &edb, &etbl, &ecid), (primary_key_hex, *lpp, *lts, *ttl_ms), (sts, attempt)).await
                         {
                             continue;
                         }

@@ -68,24 +68,34 @@ impl EtcdGlobalCatalog {
             return Ok(None);
         };
         let owner = String::from_utf8(owner).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let txn = Txn::new()
-            .when([
-                Compare::value(key, CompareOp::Equal, owner.clone()),
-                Compare::version(
-                    self.k(&format!("access/request/w/{owner}")),
-                    CompareOp::Greater,
-                    0,
-                ),
-            ])
-            .and_then([
-                TxnOp::get(self.k("ddl"), None),
-                TxnOp::put(
-                    self.k(&format!("access/request/r/{id}")),
-                    reader_value(0),
-                    Some(PutOptions::new().with_lease(self.lease().await?)),
-                ),
-            ]);
-        let res = self.client.active().txn(txn).await.map_err(storage)?;
+        let mut attempt = 0u8;
+        let res = loop {
+            let txn = Txn::new()
+                .when([
+                    Compare::value(key.clone(), CompareOp::Equal, owner.clone()),
+                    Compare::version(
+                        self.k(&format!("access/request/w/{owner}")),
+                        CompareOp::Greater,
+                        0,
+                    ),
+                ])
+                .and_then([
+                    TxnOp::get(self.k("ddl"), None),
+                    TxnOp::put(
+                        self.k(&format!("access/request/r/{id}")),
+                        reader_value(0),
+                        Some(PutOptions::new().with_lease(self.lease().await?)),
+                    ),
+                ]);
+            match self.access_txn(txn).await {
+                Ok(r) => break r,
+                Err(e) if attempt == 0 && e.to_string().contains("lease not found") => {
+                    *self.lease.lock().await = None;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !res.succeeded() {
             return Ok(None);
         }
@@ -313,6 +323,13 @@ impl EtcdGlobalCatalog {
         key: String,
         all: bool,
     ) -> DbResult<Vec<GlobalTableMeta>> {
+        Ok(self.published_tables_with_version(key, all).await?.1)
+    }
+    pub(super) async fn published_tables_with_version(
+        &self,
+        key: String,
+        all: bool,
+    ) -> DbResult<(u64, Vec<GlobalTableMeta>)> {
         let opts = all.then(|| GetOptions::new().with_prefix());
         let txn = Txn::new().and_then([
             TxnOp::get(self.k("schema_version"), None),
@@ -330,7 +347,7 @@ impl EtcdGlobalCatalog {
                 found.push(meta);
             }
         }
-        Ok(found)
+        Ok((version, found))
     }
 
     async fn apply_ddl(&self, checks: Vec<Compare>, ops: Vec<TxnOp>) -> DbResult<()> {

@@ -168,6 +168,36 @@ fns! {
     fn encode_path_segment(s: &str) -> String => s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     fn parse_server_error(http_status: u16, raw: &[u8]) -> SdkError => { let d = serde_json::from_slice::<ErrorEnv>(raw).map(|e| e.error).unwrap_or_else(|_| ErrorDetail { code: 1105, sql_state: "HY000".into(), message: String::from_utf8_lossy(raw).into_owned(), retryable: matches!(http_status, 429 | 502..=504), statement_index: None }); SdkError::Server { http_status, code: d.code, sql_state: d.sql_state, message: d.message, retryable: d.retryable, statement_index: d.statement_index } };
 }
+async fn read_resp_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    truncate: bool,
+) -> SdkResult<Bytes> {
+    if !truncate && let Some(cl) = resp.content_length() && cl > max_bytes as u64 {
+        return Err(SdkError::Protocol(format!(
+            "HTTP response body exceeds max size ({max_bytes} bytes)"
+        )));
+    }
+    let init = resp
+        .content_length()
+        .map_or(0, |n| (n as usize).min(max_bytes).min(64 << 10));
+    let mut buf = Vec::with_capacity(init);
+    while let Some(chunk) = resp.chunk().await? {
+        let next = buf.len().saturating_add(chunk.len());
+        if next > max_bytes {
+            if truncate {
+                let take = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                break;
+            }
+            return Err(SdkError::Protocol(format!(
+                "HTTP response body exceeds max size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buf))
+}
 fn wire_stmt<'a>(sql: &'a str, params: &'a [Datum], tx_id: Option<&'a str>) -> WireStmt<'a> {
     WireStmt {
         sql,
@@ -398,17 +428,38 @@ pub fn looks_like_write(sql: &str) -> bool {
             }
             b'*' if bytes.get(i + 1) == Some(&b'/') => i += 2,
             _ if seen_semi => return true,
-            b @ (b'\'' | b'"' | b'`') => {
+            b @ (b'\'' | b'"') => {
                 i += 1;
                 while i < len {
                     let c = bytes[i];
                     i += 1;
-                    if (c == b'\\' && b != b'`' && i < len) || (c == b && bytes.get(i) == Some(&b))
-                    {
+                    if (c == b'\\' && i < len) || (c == b && bytes.get(i) == Some(&b)) {
                         i += 1;
                     } else if c == b {
                         break;
                     }
+                }
+                (prev_kw, lock_st) = (b"", 0);
+            }
+            b'`' => {
+                i += 1;
+                let mut ident = Vec::new();
+                while i < len {
+                    let c = bytes[i];
+                    i += 1;
+                    if c == b'`' {
+                        if bytes.get(i) == Some(&b'`') {
+                            ident.push(b'`');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        ident.push(c);
+                    }
+                }
+                if any_kw(&ident, &[b"GET_LOCK", b"RELEASE_LOCK", b"LAST_INSERT_ID"]) {
+                    return true;
                 }
                 (prev_kw, lock_st) = (b"", 0);
             }
@@ -532,24 +583,27 @@ impl SimpleDbClient {
                     return Ok(v);
                 }
                 Err(e) => {
-                    let is_503 = matches!(
+                    let is_transient = matches!(
                         e,
                         SdkError::Transport(_)
                             | SdkError::Server {
-                                http_status: 503,
+                                http_status: 429 | 502..=504,
                                 ..
                             }
                     );
-                    let fail = is_503 || (proto_failover && matches!(e, SdkError::Protocol(_)));
+                    let fail = is_transient || (proto_failover && matches!(e, SdkError::Protocol(_)));
                     let Some(idx) = rep_idx.filter(|_| fail) else {
                         return Err(e);
                     };
-                    let stale = matches!(
+                    let keep_healthy = matches!(
+                        &e,
+                        SdkError::Server { http_status: 429, .. }
+                    ) || matches!(
                         &e,
                         SdkError::Server { http_status: 503, message, .. }
                             if message.to_ascii_lowercase().contains("replica stale")
                     );
-                    if !stale {
+                    if !keep_healthy {
                         self.0.3.mark_unhealthy(idx);
                     }
                     if is_last {
@@ -586,8 +640,10 @@ impl SimpleDbClient {
                         hdr_u64(resp.headers(), "retry-after"),
                     );
                     let (has_wm, is_dist) = self.observe_headers(resp.headers());
-                    match resp.bytes().await {
-                        Ok(raw) if (200..300).contains(&st) => {
+                    let is_ok = (200..300).contains(&st);
+                    let cap = if is_ok { MAX_NDJSON_BUF_BYTES } else { 64 << 10 };
+                    match read_resp_bounded(resp, cap, !is_ok).await {
+                        Ok(raw) if is_ok => {
                             let dec = serde_json::from_slice(&raw)
                                 .map_err(|e| proto_err(&format!("decode {path}"), e))?;
                             if !has_wm
@@ -600,7 +656,7 @@ impl SimpleDbClient {
                             return Ok(dec);
                         }
                         Ok(raw) => (parse_server_error(st, &raw), ra),
-                        Err(e) => (SdkError::Transport(e), ra),
+                        Err(e) => (e, ra),
                     }
                 }
                 Err(e) => (SdkError::Transport(e), None),
@@ -665,7 +721,7 @@ impl SimpleDbClient {
                         if (200..300).contains(&st) {
                             return Ok(resp);
                         }
-                        let body = timeout(to, resp.bytes())
+                        let body = timeout(to, read_resp_bounded(resp, 64 << 10, true))
                             .await
                             .map_err(to_err("query_stream error body timed out"))??;
                         Err(parse_server_error(st, &body))
@@ -857,4 +913,77 @@ impl TransactionHandle {
 }
 impl Drop for TransactionHandle {
     fns! { fn drop(&mut self) => if !self.6 && !self.5.swap(true, Ordering::SeqCst) && let Ok(h) = self.tx_headers() { spawn_rollback(self.0.clone(), self.1.clone(), h); }; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_http_stub(status: &'static str, body: &'static str) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn r2_sdk_failover_handles_429_502_504_on_replicas() {
+        let rep_429 = spawn_http_stub(
+            "429 Too Many Requests",
+            r#"{"error":{"code":1205,"sql_state":"HY000","message":"rate limited","retryable":true}}"#,
+        )
+        .await;
+        let rep_502 = spawn_http_stub(
+            "502 Bad Gateway",
+            r#"{"error":{"code":1105,"sql_state":"HY000","message":"bad gateway","retryable":true}}"#,
+        )
+        .await;
+        let primary = spawn_http_stub(
+            "200 OK",
+            r#"{"columns":[{"name":"x","type":"INT"}],"rows":[[42]],"rows_affected":0,"lsn":7,"node_role":"primary","execution_ms":0.1}"#,
+        )
+        .await;
+
+        let cli = SimpleDbClient::builder(&primary)
+            .replicas([rep_429, rep_502])
+            .read_preference(ReadPreference::ReplicaPrefer)
+            .build()
+            .unwrap();
+        let res = cli.query("SELECT 42", vec![]).await.unwrap();
+        assert_eq!(res.rows, vec![vec![Datum::Int64(42)]]);
+        // Replica 0 (HTTP 429) stays healthy; replica 1 (HTTP 502) is marked unhealthy.
+        assert_eq!(cli.0.3.3[0].load(Ordering::Acquire), 0);
+        assert!(cli.0.3.3[1].load(Ordering::Acquire) > 0);
+    }
+
+    #[test]
+    fn r3_sdk_looks_like_write_backtick_quoted_writer_functions() {
+        for sql in [
+            "SELECT `GET_LOCK`('a', 0)",
+            "SELECT `release_lock`('a')",
+            "SELECT `LAST_INSERT_ID`()",
+            "SELECT `get_lock`('k', 1) FROM dual",
+        ] {
+            assert!(
+                looks_like_write(sql),
+                "SDK must route `{sql}` to primary (looks_like_write == true)"
+            );
+        }
+        assert!(!looks_like_write("SELECT `id`, `name` FROM `users` WHERE `id` = 1"));
+    }
 }

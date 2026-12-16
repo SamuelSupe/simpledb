@@ -336,7 +336,7 @@ pub fn try_plan_where_unnest(
             Some(go!(mk Us::Exists => negated: *negated, corr_eqs, inner_query))
         }
         E::In { expr: lhs, target: ast::InTarget::Subquery(sq), negated, .. }
-            if !expr_has_subquery(lhs) =>
+            if !expr_has_subquery(lhs) && !matches!(lhs.as_ref(), E::Tuple(_)) =>
         {
             let (corr_eqs, inner_query) = plan_w(sq, &|sl, ctx| {
                 let pe = single_proj(sl)?;

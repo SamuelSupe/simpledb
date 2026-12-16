@@ -37,8 +37,8 @@ impl SqlEngine {
         fingerprint: Option<&str>, output: &mut ExecutionOutput
     ) -> DbResult<()> => {
         let mut opts = opts;
-        let sid = opts.session_id.take();
-        self.with_session(tenant, sid, async move {
+        let (sid, sto) = (opts.session_id.take(), clamp_to(tenant, opts.timeout_ms, None));
+        self.with_session_to(tenant, sid, sto, async move {
             let lim_e = E::QueryLimitExceeded("too many SQL statements".into());
             ret!(err parts.len() > MAX_BATCH_STATEMENTS => lim_e);
             let to = clamp_to(tenant, opts.timeout_ms, None);

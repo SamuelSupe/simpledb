@@ -218,10 +218,20 @@ impl RouterDirectory {
                 if let Some(ex) = self.cells.get(&sp.cell_id) {
                     let (p, cur_t) = (ex.value().clone(), ex.value().primary_term());
                     let prev = p.primary().url.clone();
-                    let changed = prev != sp.primary_url.trim_end_matches('/');
+                    let sp_primary = norm_url(&sp.primary_url);
+                    let changed = prev != sp_primary;
                     let apply_p = allow_downgrade || cur_t == 0 || sp.primary_term >= cur_t;
                     when!(apply_p => p.set_primary_authoritative(sp.primary_url.clone(), sp.primary_term));
-                    p.sync_replicas_marking_demoted(&sp.replica_urls, (apply_p && changed).then_some(prev.as_str()));
+                    // R5-D5: When preserving a higher local term (`!apply_p`), the stale snapshot's
+                    // `sp.primary_url` is a demoted former primary; include it in desired replicas
+                    // so stale-term syncs never drop healthy demoted replicas or erase them on CAS.
+                    if !apply_p && !sp_primary.is_empty() && sp_primary != prev {
+                        let mut desired = sp.replica_urls.clone();
+                        desired.push(sp_primary.clone());
+                        p.sync_replicas_marking_demoted(&desired, Some(sp_primary.as_str()));
+                    } else {
+                        p.sync_replicas_marking_demoted(&sp.replica_urls, (apply_p && changed).then_some(prev.as_str()));
+                    }
                 } else {
                     let p = CellPool::new(sp.cell_id.clone(), sp.primary_url.clone(), sp.replica_urls.clone());
                     when!(sp.primary_term > 0 => p.primary_term.store(sp.primary_term, Ordering::Release));
@@ -259,7 +269,11 @@ impl RouterDirectory {
         async fn load_latest_topology(&self, store: &ObjectStoreClient, after: u64) -> DbResult<Option<PersistedRouterTopology>> {
             let mut revs: Vec<(u64, String)> = store.list_prefix(ROUTER_TOPOLOGY_VERSION_PREFIX).await?.into_iter().filter_map(|p| parse_rev(&p).filter(|&r| r > after).map(|r| (r, p))).collect();
             revs.sort_by_key(|(r, _)| *r);
-            if let Some((_, p)) = revs.last() && let Some(raw) = store.get(p).await? { return Ok(Some(dec_json(&raw)?)); }
+            for (_, p) in revs.iter().rev() {
+                if let Some(raw) = store.get(p).await? {
+                    return Ok(Some(dec_json(&raw)?));
+                }
+            }
             ret_if!(after > 0, Ok(None));
             store.get(ROUTER_TOPOLOGY_OBJECT_PATH).await?.map(|r| dec_json(&r)).transpose()
         }
@@ -340,15 +354,25 @@ impl RouterDirectory {
                     let max_live = live.last().copied().unwrap_or(next_rev);
                     if max_live > next_rev {
                         // BUG-82: verify canonical chain membership before declaring committed.
-                        let tip = load_topo_rev(&store, max_live).await?;
-                        let committed = if live.binary_search(&(next_rev + 1)).is_ok() {
-                            load_topo_rev(&store, next_rev + 1)
-                                .await?
-                                .is_some_and(|s| s.prev_nonce.as_deref() == Some(nonce.as_str()))
+                        let mut tip = load_topo_rev(&store, max_live).await?;
+                        if tip.is_none() {
+                            tip = self.load_latest_topology(&store, next_rev).await?;
+                        }
+                        let tip_rev = tip.as_ref().map_or(max_live, |t| t.revision);
+                        let next_succ = if live.binary_search(&(next_rev + 1)).is_ok() {
+                            load_topo_rev(&store, next_rev + 1).await?
+                        } else {
+                            None
+                        };
+                        let committed = if let Some(s) = next_succ {
+                            s.prev_nonce.as_deref() == Some(nonce.as_str())
                         } else if let Some(ref t) = tip {
                             if t.recent_nonces.iter().any(|n| n == &nonce) {
                                 true
-                            } else if max_live.saturating_sub(next_rev) >= NONCE_HISTORY as u64 {
+                            } else if tip_rev.saturating_sub(next_rev) >= NONCE_HISTORY as u64 {
+                                if live.binary_search(&next_rev).is_ok() {
+                                    let _ = store.delete(&path).await;
+                                }
                                 self.apply_and_spawn_probe(t.clone()).await;
                                 return Err(busy_err(
                                     "router topology CAS outcome ambiguous after heavy pruning",
@@ -357,7 +381,9 @@ impl RouterDirectory {
                                 false
                             }
                         } else {
-                            false
+                            return Err(busy_err(
+                                "router topology CAS outcome ambiguous after heavy pruning",
+                            ));
                         };
                         if !committed {
                             if live.binary_search(&next_rev).is_ok() {
@@ -367,6 +393,10 @@ impl RouterDirectory {
                         }
                         if let Some(t) = tip {
                             self.apply_and_spawn_probe(t).await;
+                        } else if let Some(t) = self.load_latest_topology(&store, 0).await? {
+                            self.apply_and_spawn_probe(t).await;
+                        } else {
+                            self.apply_and_spawn_probe(next).await;
                         }
                         return Ok(out);
                     }
@@ -536,5 +566,88 @@ impl RouterDirectory {
                 dir.watched_cells.remove_if(&cell_id, |_, w| w.id == my_id);
             }
         }))
+    }
+    pub async fn sync_cell_ha_primary_once(
+        &self,
+        cell_id: &str,
+        ha_storage: Option<&ObjectStoreConfig>,
+        ha_coordinator: Option<&CoordinatorConfig>,
+    ) {
+        let coord = ha_coordinator
+            .cloned()
+            .unwrap_or(CoordinatorConfig::ObjectStore);
+        let res = tokio::time::timeout(Duration::from_secs(2), async {
+            simpledb_storage::build_lease_backend(&coord, ha_storage)
+                .await?
+                .read_published_lease()
+                .await
+        })
+        .await;
+        if let Ok(Ok(Some(l))) = res
+            && let Some(p) = self.get_cell(cell_id)
+        {
+            p.set_primary_with_term(l.advertise_url, Some(l.term));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R5-D5: When a router holds a higher HA primary term than a synced persisted topology
+    /// snapshot (`!apply_p`), the stale snapshot's `primary_url` is a demoted former primary and
+    /// must remain in `replicas` (never drained/dropped or erased on subsequent CAS exports).
+    #[tokio::test]
+    async fn r5_d5_stale_term_topology_sync_preserves_demoted_primary_replica() {
+        let cell = CellPool::new(
+            "cell-1",
+            "http://node-a:8080".into(),
+            vec!["http://node-b:8080".into()],
+        );
+        cell.primary_term.store(1, Ordering::Release);
+        let dir = RouterDirectory::new(cell.clone());
+
+        // HA failover promotes node-b at term 2 -> node-a becomes a replica and is probed healthy.
+        assert!(cell.set_primary_with_term("http://node-b:8080".into(), Some(2)));
+        assert_eq!(cell.primary().url, "http://node-b:8080");
+        assert_eq!(cell.primary_term(), 2);
+        {
+            let snap = cell.snapshot();
+            assert_eq!(snap.replicas.len(), 1);
+            assert_eq!(snap.replicas[0].url, "http://node-a:8080");
+            snap.replicas[0].healthy.store(true, Ordering::Release);
+        }
+
+        // Another router at stale term 1 writes rev 2 carrying {primary: node-a, term: 1, replicas: [node-b]}.
+        let stale = PersistedRouterTopology {
+            revision: 2,
+            cells: vec![PersistedCellSpec {
+                cell_id: "cell-1".into(),
+                primary_url: "http://node-a:8080".into(),
+                primary_term: 1,
+                replica_urls: vec!["http://node-b:8080".into()],
+                ha_storage: None,
+                ha_coordinator: None,
+            }],
+            tenant_bindings: BTreeMap::new(),
+            write_nonce: None,
+            prev_nonce: None,
+            recent_nonces: vec![],
+        };
+        dir.apply_topology_preserve_higher_terms(&stale, false);
+
+        // node-b must stay primary at term 2 AND node-a must remain a healthy, non-draining replica!
+        let after = cell.snapshot();
+        assert_eq!(after.primary.url, "http://node-b:8080");
+        assert_eq!(cell.primary_term(), 2);
+        assert_eq!(after.replicas.len(), 1, "demoted replica node-a must not be dropped");
+        assert_eq!(after.replicas[0].url, "http://node-a:8080");
+        assert!(after.replicas[0].healthy.load(Ordering::Acquire));
+        assert!(!after.replicas[0].draining.load(Ordering::Acquire));
+
+        let exported = dir.export_persisted_topology(3);
+        assert_eq!(exported.cells[0].primary_url, "http://node-b:8080");
+        assert_eq!(exported.cells[0].replica_urls, vec!["http://node-a:8080".to_string()]);
     }
 }

@@ -55,7 +55,19 @@ impl SstBuilder {
             (self.9, self.10, self.11) = (self.9.min(ts), self.10.max(ts), self.11 + 1);
             if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *self.12.entry(tid).or_insert(0) += tb; }
             else if let Some(tid) = extract_tenant_id(uk) { self.12.entry(tid).or_insert(0); }
-            self.4 += 9 + ik.len() + val.approx_len(); self.3.push((ik, val));
+            let entry_sz = 9usize
+                .saturating_add(ik.len())
+                .saturating_add(val.approx_len());
+            bail_if!(
+                4usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
+                E::QueryLimitExceeded(format!(
+                    "sst entry uncompressed size {} exceeds block limit {}",
+                    4usize.saturating_add(entry_sz),
+                    crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+                ))
+            );
+            when!(!self.3.is_empty() && 4usize.saturating_add(self.4).saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES => self.flush_block());
+            self.4 += entry_sz; self.3.push((ik, val));
             when!(self.4 >= self.0 => self.flush_block());
             Ok(())
         }

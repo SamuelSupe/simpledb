@@ -235,7 +235,12 @@ impl LocalWal {
             out.extend((p.first..=p.last()).map(|s| (wal_path(s), p.modified)));
         }
         let newest = mtime(&self.log.metadata()?)?;
-        out.extend(self.entries.keys().map(|&s| (wal_path(s), newest)));
+        out.extend(
+            self.entries
+                .keys()
+                .filter(|&&s| self.pack_overlaps(s, s).is_none())
+                .map(|&s| (wal_path(s), newest)),
+        );
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }

@@ -92,10 +92,24 @@ pub mod wire {
             ReplayBinding(String, bool),
             CopiedPage { high: u64, moved: Vec<Row>, next: Option<Bytes>, weights: Vec<(u32, u64)> },
             WriteTurn { granted: bool, waited: bool },
+            InputLocked(usize, DbError),
         }
     }
 }
 use wire::*;
+
+fn input_result<T>(
+    result: Result<T, simpledb_common::error::InputError>,
+    success: impl FnOnce(T) -> DistRpcResp,
+) -> DbResult<DistRpcResp> {
+    match result {
+        Ok(value) => Ok(success(value)),
+        Err(simpledb_common::error::InputError {
+            input: Some(index), error: e @ DbError::KeyLocked { .. },
+        }) => Ok(DistRpcResp::InputLocked(index, e)),
+        Err(e) => Err(e.error),
+    }
+}
 
 async fn scan_row_page(
     eng: &Arc<dyn StorageEngine>,
@@ -234,9 +248,15 @@ fns! {
 }
 afns! {
     async fn resolve_tenant(rt: &NodeRuntime, slug: &str) -> DbResult<TenantContext> {
-        if let Ok(ctx) = rt.sql.tenants().authenticate(slug, None, false).await { return Ok(ctx); }
-        ret_if!(slug.eq_ignore_ascii_case(simpledb_common::DEFAULT_TENANT_SLUG), Ok(TenantContext::default_tenant()));
-        Err(DbError::TenantNotFound(slug.into()))
+        match rt.sql.tenants().authenticate(slug, None, false).await {
+            Ok(ctx) => Ok(ctx),
+            Err(DbError::TenantNotFound(_))
+                if slug.eq_ignore_ascii_case(simpledb_common::DEFAULT_TENANT_SLUG) =>
+            {
+                Ok(TenantContext::default_tenant())
+            }
+            Err(e) => Err(e),
+        }
     }
     async fn resolve_tbl(rt: &NodeRuntime, t: &TableTarget) -> DbResult<(TenantContext, Arc<TableSchema>)> {
         let ten = resolve_tenant(rt, &t.tenant).await?;
@@ -266,9 +286,12 @@ afns! {
     async fn write_gate(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<tokio::sync::OwnedRwLockReadGuard<()>> {
         bail_if!(block_migrating && ten.migrating_read_only, DbError::ReadOnly);
         let g = rt.sql.txn_manager().acquire_tenant_write_gate(ten.tenant_id).await;
-        if block_migrating && let Some(m) = rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
-            bail_if!(m.status == TenantStatus::MigratingReadOnly, DbError::ReadOnly);
-            bail_if!(m.status != TenantStatus::Active, DbError::TenantSuspended(ten.tenant_slug.clone()));
+        if let Some(m) = rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
+            if m.status == TenantStatus::MigratingReadOnly {
+                bail_if!(block_migrating, DbError::ReadOnly);
+            } else if m.status != TenantStatus::Active {
+                return Err(DbError::TenantSuspended(ten.tenant_slug.clone()));
+            }
         }
         Ok(g)
     }
@@ -372,8 +395,7 @@ afns! {
         let _wg = write_gate(rt, &ten, true).await?;
         for (id, _, muts) in &batches { when!(*id != 0 => check_dist_quota(rt, &ten, muts)?); }
         store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(min_c.saturating_sub(1));
-        let cts = PercolatorStorage::new(store.clone()).commit_local_at(ten.tenant_id, sts, batches, &c_ts).await?;
-        Ok(DistRpcResp::Ok(cts, cts))
+        input_result(PercolatorStorage::new(store.clone()).commit_local_inputs(ten.tenant_id, sts, batches, &c_ts).await, |cts| DistRpcResp::Ok(cts, cts))
     }
     async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<DistRpcResp> {
         let eng = rt.sql.storage();
@@ -396,7 +418,7 @@ afns! {
             }
             DistReadOp::ColocatedJoin(lt, rt_n, sql, ps) => {
                 let ((t, ls), (_, rs)) = (resolve_tbl(rt, &lt).await?, resolve_tbl(rt, &rt_n).await?);
-                Ok(rows_resp(dist_cell::cell_execute_colocated_join(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts).await?))
+                input_result(dist_cell::cell_execute_colocated_join_inputs(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts).await, rows_resp)
             }
             DistReadOp::ScanAllRows(tbl) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
@@ -430,8 +452,20 @@ afns! {
             }
             DistReadOp::ScanUnpartTable(tbl) => {
                 let ten = resolve_tenant(rt, &tenant).await?;
-                let sch = rt.sql.catalog().get_table_arc(ten.tenant_id, &db, &tbl, None).await?.ok_or_else(|| DbError::TableNotFound(tbl.clone()))?;
-                let o = rt.sql.execute(&ten, unpart_opts(db), &format!("SELECT * FROM {}", quote_ident(&tbl)), &[]).await?;
+                let snap = rt.sql.txn_manager().pin_read_snapshot();
+                let snap_lsn = snap.read_ts();
+                let sch = rt
+                    .sql
+                    .catalog()
+                    .get_table_arc_at(ten.tenant_id, &db, &tbl, None, Some(snap_lsn))
+                    .await?
+                    .ok_or_else(|| DbError::TableNotFound(tbl.clone()))?;
+                let mut opts = unpart_opts(db);
+                opts.as_of_lsn = Some(snap_lsn);
+                let o = rt
+                    .sql
+                    .execute(&ten, opts, &format!("SELECT * FROM {}", quote_ident(&tbl)), &[])
+                    .await?;
                 Ok(DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows))
             }
         }
@@ -505,6 +539,7 @@ afns! {
                 if safe_ts > 0 {
                     if rt.role == NodeRole::Replica { store.advance_replica_safe_ts(safe_ts, req_lsn); }
                     else {
+                        rt.control.persist_read_ts_floor(store.as_ref(), safe_ts).await?;
                         let b = store.lock_table().map_or(safe_ts, |lt| {
                             lt.observe_ts(safe_ts); std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst); lt.compute_safe_ts(safe_ts)
                         });
@@ -519,6 +554,8 @@ afns! {
                 let (t, s) = resolve_tbl(&rt, &target).await?;
                 let _wg = write_gate(&rt, &t, true).await?;
                 let (a, m, d) = stage_op(&rt, &s, t.tenant_id, sts, op, &ov).await?; check_dist_quota(&rt, &t, &m)?;
+                rt.control.persist_read_ts_floor(store.as_ref(), sts).await?;
+                store.ensure_external_read_durable(store.visible_lsn()).await?;
                 Ok(DistRpcResp::Staged(a, m, d))
             }
             DistRpcReq::History(ref tbl, low, high, _) | DistRpcReq::HistoryPage(ref tbl, low, high, _) => {
@@ -533,6 +570,7 @@ afns! {
                     DistRpcReq::History(_, _, _, limit) => DistRpcResp::History(perc().row_history(t.tenant_id, s.table_id, low, high, limit.min(MAX_DIST_RPC_BYTES) as usize).await?),
                     _ => unreachable!(),
                 };
+                rt.control.persist_read_ts_floor(store.as_ref(), high).await?;
                 store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(out)
             }
             DistRpcReq::RestoreCheck(slug, names) => {
@@ -556,6 +594,7 @@ afns! {
                 let mut weights = HashMap::new();
                 let (rows, next) = scan_row_page(store, &old, ten.tenant_id, snapshot, after, Some(&mut weights)).await?;
                 let (high, _, moved) = load_generation_rows(&rt, &ten, dest, &cell, start_ts, rows, true).await?;
+                rt.control.persist_read_ts_floor(store.as_ref(), snapshot).await?;
                 store.ensure_external_read_durable(store.visible_lsn()).await?;
                 Ok(DistRpcResp::CopiedPage { high, moved, next, weights: weights.into_iter().collect() })
             }
@@ -593,7 +632,13 @@ afns! {
                 }
                 Ok(DistRpcResp::Locks(min, out))
             }
-            DistRpcReq::Replay(slug, key, ts) => { let t = resolve_tenant(&rt, &slug).await?; let v = perc().mvcc_get_versioned(t.tenant_id, 0, &key, ts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?; Ok(DistRpcResp::Replay(v)) }
+            DistRpcReq::Replay(slug, key, ts) => {
+                let t = resolve_tenant(&rt, &slug).await?;
+                let v = perc().mvcc_get_versioned(t.tenant_id, 0, &key, ts).await?;
+                rt.control.persist_read_ts_floor(store.as_ref(), ts).await?;
+                store.ensure_external_read_durable(store.visible_lsn()).await?;
+                Ok(DistRpcResp::Replay(v))
+            }
             DistRpcReq::ExecPrewrite(mut r) => {
                 chk_gc_sp(store.as_ref(), r.start_ts)?;
                 let mut c_ts = HashMap::new();
@@ -631,12 +676,15 @@ afns! {
             DistRpcReq::CheckTxnStatus(t, pk, sts, caller, rb) => {
                 let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?;
                 let status = perc().check_txn_status(ten.tenant_id, tid, &pk, sts, caller, now_unix_ms(), rb).await?;
-                if matches!(status, TxnStatusResult::Committed { .. } | TxnStatusResult::RolledBack) {
-                    store.ensure_external_read_durable(store.visible_lsn()).await?;
-                }
+                store.ensure_external_read_durable(store.visible_lsn()).await?;
                 Ok(DistRpcResp::TxnStatus(status))
             }
-            DistRpcReq::CheckSecondaries(t, sts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::SecondaryCheck(perc().check_secondary_locks(ten.tenant_id, tid, sts, &ks).await?)) }
+            DistRpcReq::CheckSecondaries(t, sts, ks) => {
+                let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?;
+                let out = perc().check_secondary_locks(ten.tenant_id, tid, sts, &ks).await?;
+                store.ensure_external_read_durable(store.visible_lsn()).await?;
+                Ok(DistRpcResp::SecondaryCheck(out))
+            }
             DistRpcReq::ResolveLock(t, sts, cts, ks) => { let (ten, tid, _wg) = resolve_id_gated(&rt, &t).await?; Ok(DistRpcResp::Resolved(perc().resolve_lock(ten.tenant_id, tid, sts, cts, &ks).await?)) }
             DistRpcReq::PartialRead(tenant, db, rts, wait_ms, op) => {
                 bail_if!(rt.role == NodeRole::Primary && st.is_primary_fenced(&rt), busy_err("primary fenced"));
@@ -649,7 +697,11 @@ afns! {
                 }
                 chk_gc_sp(store.as_ref(), rts)?;
                 let resp = dispatch_read_op(&rt, tenant, db, rts, op).await?;
-                when!(rt.role == NodeRole::Primary => store.ensure_external_read_durable(store.visible_lsn()).await?); Ok(resp)
+                if rt.role == NodeRole::Primary {
+                    rt.control.persist_read_ts_floor(store.as_ref(), rts).await?;
+                    store.ensure_external_read_durable(store.visible_lsn()).await?;
+                }
+                Ok(resp)
             }
         }
     }

@@ -64,11 +64,13 @@ async fn read_body_budgeted<T: DeserializeOwned>(
 ) -> io::Result<(T, tokio::sync::OwnedSemaphorePermit)> {
     const CHUNK: usize = 8 << 10;
     const CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
-    let (mut data, mut held, mut buf) = (
-        Vec::new(),
-        None::<tokio::sync::OwnedSemaphorePermit>,
-        [0u8; CHUNK],
-    );
+    // R6-S4: Acquire the full frame permit atomically upfront (FIFO-fair) to eliminate
+    // hold-and-wait deadlocks across concurrent large frames, while keeping incremental
+    // Vec growth inside the read loop so stalling peers do not pre-allocate memory.
+    let held = tokio::time::timeout(CHUNK_TIMEOUT, budget.clone().acquire_many_owned(n as u32))
+        .await?
+        .map_err(inv)?;
+    let (mut data, mut buf) = (Vec::new(), [0u8; CHUNK]);
     while data.len() < n {
         let want = (n - data.len()).min(CHUNK);
         let k = tokio::time::timeout(CHUNK_TIMEOUT, s.read(&mut buf[..want])).await??;
@@ -76,19 +78,9 @@ async fn read_body_budgeted<T: DeserializeOwned>(
             k == 0,
             io::Error::new(io::ErrorKind::UnexpectedEof, "truncated WAL frame")
         );
-        let p = tokio::time::timeout(CHUNK_TIMEOUT, budget.clone().acquire_many_owned(k as u32))
-            .await?
-            .map_err(inv)?;
-        match &mut held {
-            Some(h) => h.merge(p),
-            None => held = Some(p),
-        }
         data.extend_from_slice(&buf[..k]);
     }
-    Ok((
-        decode_body(&data)?,
-        held.ok_or_else(|| inv("empty WAL frame"))?,
-    ))
+    Ok((decode_body(&data)?, held))
 }
 async fn receive<T: DeserializeOwned>(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<T> {
     let n = read_len(s).await?;
@@ -263,5 +255,50 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(receive::<Reply>(&mut client).await.is_err());
         assert!(jobs.recv().await.is_none());
+    }
+
+    /// R6-S4: Concurrent large frames exceeding shared semaphore capacity in aggregate must
+    /// serialize cleanly via upfront FIFO permit acquisition rather than hold-and-wait deadlocking.
+    #[tokio::test]
+    async fn r6_s4_concurrent_large_frames_do_not_hold_and_wait_deadlock() {
+        let budget = Arc::new(Semaphore::new(48 << 10)); // 48 KiB total budget
+        let payload = B::from(vec![0xABu8; 17 << 10]); // 3 * 17 KiB = 51 KiB > 48 KiB
+        let frame = encode(&Request::Append {
+            epoch: 1,
+            volume: 1,
+            indexed: 0,
+            first: 1,
+            entries: vec![payload],
+        })
+        .unwrap();
+        let n = frame.len() - 4;
+        let body = frame[4..].to_vec();
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let b = budget.clone();
+            let bytes = body.clone();
+            handles.push(tokio::spawn(async move {
+                let (mut w, mut r) = tokio::io::duplex(64 << 10);
+                let writer = tokio::spawn(async move {
+                    // Drip chunks in 4 KiB pieces to force interleaving across concurrent tasks.
+                    for ch in bytes.chunks(4 << 10) {
+                        w.write_all(ch).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                });
+                let (_req, permit) = read_body_budgeted::<Request>(&mut r, n, &b).await.unwrap();
+                writer.await.unwrap();
+                drop(permit);
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await
+        .expect("concurrent large frames must not hold-and-wait deadlock");
+        assert_eq!(budget.available_permits(), 48 << 10);
     }
 }

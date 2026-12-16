@@ -267,6 +267,13 @@ impl CanonicalNum {
         }
     }
 }
+const MAX_DECIMAL_STR_LEN: usize = 512;
+fn parse_bounded_big_decimal(s: &str) -> Option<BigDecimal> {
+    let t = s.trim();
+    (!t.is_empty() && t.len() <= MAX_DECIMAL_STR_LEN)
+        .then(|| t.parse().ok())
+        .flatten()
+}
 fn bd_round_int<T>(
     d: &BigDecimal,
     max_d: i128,
@@ -302,7 +309,7 @@ impl Datum {
         pub fn as_i64(&self) -> Option<i64> { match self { Self::WideDecimal(d) => d.to_i64(), Self::UInt64(u) => i64::try_from(*u).ok(), Self::Int64(i) => Some(*i), Self::Bool(b) => Some(i64::from(*b)), Self::Float64(f) if f.is_finite() => Some(*f as i64), Self::Decimal(d) => d.to_i64(), Self::String(s) => s.trim().parse().ok(), _ => None } }
         pub fn as_f64(&self) -> Option<f64> { match self { Self::WideDecimal(d) => d.to_f64(), Self::UInt64(u) => Some(*u as f64), Self::Float64(f) => Some(*f), Self::Int64(i) => Some(*i as f64), Self::Decimal(d) => d.to_f64(), Self::Bool(b) => Some(f64::from(*b)), Self::String(s) => s.trim().parse().ok(), _ => None } }
         pub fn as_decimal(&self) -> Option<Decimal> { match self { Self::UInt64(u) => Some(Decimal::from(*u)), Self::Decimal(d) => Some(*d), Self::Int64(i) => Some(Decimal::from(*i)), Self::Float64(f) => Decimal::try_from(*f).ok(), Self::Bool(b) => Some(Decimal::from(i64::from(*b))), Self::WideDecimal(d) => Decimal::from_str_exact(&d.normalized().to_plain_string()).ok(), Self::String(s) => { let t = s.trim(); t.parse().ok().or_else(|| Decimal::from_scientific(t).ok()) } _ => None } }
-        fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => s.trim().parse().ok(), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
+        fn parse_big_decimal_raw(&self) -> Option<BigDecimal> { match self { Self::WideDecimal(d) => Some(d.clone()), Self::Float64(f) => BigDecimal::try_from(*f).ok(), Self::Int64(i) => Some((*i).into()), Self::UInt64(i) => Some((*i).into()), Self::Bool(b) => Some(i64::from(*b).into()), Self::String(s) => parse_bounded_big_decimal(s), Self::Decimal(d) => d.to_string().parse().ok(), _ => None } }
         pub fn as_str(&self) -> Option<&str> { match self { Self::String(s) | Self::Enum(_, s) => Some(s.as_str()), _ => None } }
         pub fn exact_decimal(d: BigDecimal) -> Self { let fr = d.fractional_digit_count(); if d.digits() <= 29 && (0..=28).contains(&fr) && bd_int_digits(&d) <= 29 && let Ok(dec) = Decimal::from_str_exact(&d.to_plain_string()) { Self::Decimal(dec) } else { Self::WideDecimal(d) } }
         // BUG-97: bound string-parsed BigDecimal precision/scale to prevent OOM DoS in SQL ops.
@@ -311,8 +318,8 @@ impl Datum {
         pub fn try_from_response_json(val: &serde_json::Value) -> DbResult<Self> { match val { serde_json::Value::Null => Ok(Self::Null), serde_json::Value::Bool(b) => Ok(Self::Bool(*b)), serde_json::Value::Number(n) => Ok(n.as_i64().map(Self::Int64).or_else(|| n.as_u64().map(Self::UInt64)).unwrap_or_else(|| Self::Float64(n.as_f64().unwrap_or(0.0)))), serde_json::Value::String(s) => Ok(Self::String(s.clone())), _ => Jsonb::try_from_serde_value(val).map(Self::Jsonb) } }
         pub fn from_json_param(val: &serde_json::Value) -> Self { Self::try_from_json_param(val).unwrap_or_else(|_| Self::Jsonb(Jsonb::from_serde_value(val))) }
         pub fn to_http_json(&self) -> serde_json::Value { serde_json::to_value(self).unwrap_or(serde_json::Value::Null) }
-        // BUG-105: preserve JSON scalar ordering for JSON-vs-JSON while keeping SQL BOOL comparable with numbers.
-        #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { if matches!((self, o), (Self::Jsonb(_), Self::Jsonb(_))) { return self.cmp_total(o); } match (self.canonical_parts(), o.canonical_parts()) { (CanonicalDatum::Bool(b), CanonicalDatum::Num(_) | CanonicalDatum::Wide(_)) => Self::Int64(i64::from(b)).cmp_total(o), (CanonicalDatum::Num(_) | CanonicalDatum::Wide(_), CanonicalDatum::Bool(b)) => self.cmp_total(&Self::Int64(i64::from(b))), _ => self.cmp_total(o) } }
+        // BUG-105: unify SQL BOOL with numeric domain in SQL comparisons/sorting.
+        #[inline] pub fn cmp_sql(&self, o: &Self) -> Ordering { match (self.canonical_parts(), o.canonical_parts()) { (CanonicalDatum::Bool(b), CanonicalDatum::Num(_) | CanonicalDatum::Wide(_)) => Self::Int64(i64::from(b)).cmp_total(o), (CanonicalDatum::Num(_) | CanonicalDatum::Wide(_), CanonicalDatum::Bool(b)) => self.cmp_total(&Self::Int64(i64::from(b))), _ => self.cmp_total(o) } }
     }
     pub fn to_string_lossy(&self) -> Option<String> {
         Some(match self {
@@ -541,9 +548,7 @@ impl Datum {
                 let p = match k.as_str() {
                     "$smdb_hex" => hex::decode(s).ok().map(|b| Self::Bytes(b.into())),
                     "$smdb_i64" => t.parse().ok().map(Self::Int64),
-                    "$smdb_decimal" => t
-                        .parse::<BigDecimal>()
-                        .ok()
+                    "$smdb_decimal" => parse_bounded_big_decimal(t)
                         .filter(|d| {
                             d.fractional_digit_count().unsigned_abs() <= 65 && d.digits() <= 65
                         })

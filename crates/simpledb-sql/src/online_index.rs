@@ -169,7 +169,10 @@ impl Job {
         let eq = |s: &Ts| (s.table_id, &s.columns) == (*exp, &sc.columns);
         loop {
             self.chk_cancel()?;
-            let raw = ss.scan_limit(&cur, &end, eng.visible_lsn(), 256).await?;
+            let raw = {
+                let snap = tm.pin_read_snapshot();
+                ss.scan_limit(&cur, &end, snap.read_ts(), 256).await?
+            };
             let Some((last, _)) = raw.last() else { break };
             let (n, _) = retry_tx!(self, 4, 20, None, |tx| {
                 self.chk_cancel()?;
@@ -245,11 +248,16 @@ impl Job {
                     s.filter(|s| s.table_id == *exp).ok_or_else(e)?
                 }
             };
-            if cs.indexes.iter().any(|i| i.index_id == iid) {
-                cs.indexes.retain(|i| i.index_id != iid);
+            if let Some(pos) = cs.indexes.iter().position(|i| i.index_id == iid) {
+                if cs.indexes[pos].state != WriteOnly {
+                    return Ok(None);
+                }
+                cs.indexes.remove(pos);
                 self.0.save(tid, &cs, &mut tx).await?;
+                Ok(Some(cs.table_id))
+            } else {
+                Ok(None)
             }
-            Ok(Some(cs.table_id))
         }))
     }
     async fn del(&self, s: &TenantScopedStorage, a: &[u8], b: &[u8]) -> DbResult<Option<Bytes>> {
@@ -272,26 +280,25 @@ impl Job {
             }
             Err(e) => e,
         };
-        if let Ok((to, d)) = self.detach().await {
-            let (tid, ti, id) = (self.1.tenant_id, to.unwrap_or(self.2.2), self.3.index_id);
-            let (sc, _) = (
-                self.0.0.1.scoped_storage(tid),
-                self.wait_rw_snaps(d, false).await,
-            );
-            let inv = matches!(self.3.kind, K::Inverted(_));
-            let f = match self.3.kind {
-                K::Inverted(_) | K::MultiValued { .. } => c::encode_inverted_index_prefix,
-                _ => c::encode_index_prefix,
-            };
-            let mut pfxs = vec![f(tid, ti, id)];
-            let _ = inv.then(|| pfxs.push(c::encode_jpath_prefix(tid, ti, id)));
-            for pfx in pfxs {
-                let (end, mut cur) = (c::prefix_end(&pfx).unwrap(), pfx);
-                while let Ok(Some(last)) = self.del(&sc, &cur, &end).await {
-                    cur = [&last[..], &[0u8]].concat().into();
+        if let Ok((Some(ti), d)) = self.detach().await {
+            let (tid, id) = (self.1.tenant_id, self.3.index_id);
+            if self.wait_rw_snaps(d, false).await.is_ok() {
+                let sc = self.0.0.1.scoped_storage(tid);
+                let inv = matches!(self.3.kind, K::Inverted(_));
+                let f = match self.3.kind {
+                    K::Inverted(_) | K::MultiValued { .. } => c::encode_inverted_index_prefix,
+                    _ => c::encode_index_prefix,
+                };
+                let mut pfxs = vec![f(tid, ti, id)];
+                let _ = inv.then(|| pfxs.push(c::encode_jpath_prefix(tid, ti, id)));
+                for pfx in pfxs {
+                    let (end, mut cur) = (c::prefix_end(&pfx).unwrap(), pfx);
+                    while let Ok(Some(last)) = self.del(&sc, &cur, &end).await {
+                        cur = [&last[..], &[0u8]].concat().into();
+                    }
                 }
+                let _ = inv.then(|| self.0.0.2.invalidate_index_path_dict(tid, ti, id));
             }
-            let _ = inv.then(|| self.0.0.2.invalidate_index_path_dict(tid, ti, id));
         }
         let msg = err.to_string();
         self.upd_job(|j| (j.state = "failed".into(), j.error = Some(msg)).0);
@@ -321,6 +328,12 @@ pub async fn start_online_create_index(
         let (_g, mut tx) = env.begin_tx(&tenant, false).await?;
         let nf = || E::TableNotFound(tn.clone());
         let mut sc = env.upd(tid, &db, &tn, &mut tx).await?.ok_or_else(nf)?;
+        if sc.partition.is_some() {
+            return Err(E::Unsupported(format!(
+                "partitioned table '{}' must be modified through a distributed Router",
+                sc.name
+            )));
+        }
         let def = || format!("idx_{}", sc.next_index_id);
         let name = ci.name.as_ref().map_or_else(def, object_name_last);
         let dup = |i: &IndexDef| i.name.eq_ignore_ascii_case(&name);
@@ -397,6 +410,11 @@ pub async fn recover_orphan_write_only_indexes(
     if eng.is_read_only() {
         return Ok(0);
     }
+    static RECOVER_MU: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _recover_guard = RECOVER_MU
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let (metas, mut tcs) = (ten.list_tenants().await?, Vec::new());
     let _ = metas
         .is_empty()

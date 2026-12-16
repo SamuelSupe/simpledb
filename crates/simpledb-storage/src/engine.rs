@@ -421,7 +421,10 @@ def_fns! {
     }
     fn install_manifest_locked(g: &mut LsmState, mut u: Mf) -> u64 {
         ret_if!(u.manifest_id <= g.2.manifest_id, g.2.manifest_id);
-        u.merge_drops(g.2.dropped_tenants.iter().map(|(&t, &d)| (t, d)));
+        let retain_drops: Vec<(Tid, Lsn)> = g.2.dropped_tenants.iter()
+            .filter_map(|(&t, &d)| (!crate::compaction::can_prune_dropped_tenant(&u, t, d)).then_some((t, d)))
+            .collect();
+        u.merge_drops(retain_drops);
         let mid = u.manifest_id;
         u.refresh_level_disjoint();
         g.2 = Arc::new(u);
@@ -429,14 +432,25 @@ def_fns! {
     }
     fn fail_hdr(mut h: CommitHdr, err: Option<E>) { h.2.fire(); when!(let Some(e) = err => _ = h.3.send(Err(e))); }
     fn fail_waiters(ws: impl IntoIterator<Item = LsnWaiter>, err: &E) { ws.into_iter().for_each(|(tx, _)| _ = tx.send(Err(err.clone()))); }
-    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment, locks: Option<&CellLockTable>) -> (bool, Vec<Tid>) {
+    fn stage_wal_lock_puts(locks: &CellLockTable, seg: &WalSegment) {
+        for op in seg.records.iter().flat_map(|r| &r.ops) {
+            if let WriteOp::Put { key, value } = op && is_mvcc_lock_key(key) {
+                locks.stage_wal_lock_put(key, value);
+            }
+        }
+    }
+    fn replay_wal_lock_ops(locks: &CellLockTable, seg: &WalSegment) {
+        for op in seg.records.iter().flat_map(|r| &r.ops).filter(|o| is_mvcc_lock_key(o.key())) {
+            locks.apply_wal_lock_op(op.key(), pick!(let WriteOp::Put { value, .. } = op => Some(value) ; None));
+        }
+    }
+    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>) {
         let (mut tc, mut tcat, mut tb) = (false, Vec::new(), Vec::<(Tid, u64)>::new());
         for rec in &seg.records {
             for op in &rec.ops {
                 let k = op.key();
                 let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value.clone())) ; (false, Ev::Delete));
                 record_meta_touch(k, put, &mut tc, &mut tcat);
-                when!(let Some(lt) = locks, is_mvcc_lock_key(k) => lt.apply_wal_lock_op(k, pick!(let Ev::Put(b) = &val => Some(b) ; None)));
                 if let Some((tid, b)) = crate::memtable::tenant_data_entry_bytes(k, &val) {
                     pick!(let Some((_, a)) = tb.iter_mut().find(|(t, _)| *t == tid) => *a += b ; tb.push((tid, b)));
                 }
@@ -468,6 +482,18 @@ impl LsmCore {
             m.refresh_level_disjoint();
             g.2 = Arc::new(m);
         }
+        fn evict_dropped_tenant_cat_shard(&self, tid: Tid, dlsn: Lsn) {
+            let prev_ed = self.cat_shards[(tid as usize) & (TENANT_CAT_SHARDS - 1)]
+                .write()
+                .remove(&tid)
+                .map_or(0, |(ed, _)| ed);
+            self.atoms[A_CM_LSN].fetch_max(dlsn, AR);
+            self.atoms[A_CM_EP].fetch_add(1, REL);
+            self.atoms[A_BASE_LSN].fetch_max(dlsn, AR);
+            self.atoms[A_BASE_EP].fetch_add(prev_ed.saturating_add(1), REL);
+            self.atoms[A_CAT_LSN].fetch_max(dlsn, AR);
+            self.atoms[A_CAT_EP].fetch_add(1, REL);
+        }
         fn bump_meta_epochs(&self, tc: bool, tcat: &[Tid], all_cat: bool, max_ts: Lsn) {
             let bump = |l: usize, e: usize| { self.atoms[l].fetch_max(max_ts, AR); self.atoms[e].fetch_add(1, REL); };
             when!(tc => bump(A_CM_LSN, A_CM_EP));
@@ -486,22 +512,25 @@ impl LsmCore {
             when!(let Some((t, v)) = f.lookup(&self.store, &self.cache, pt).await?, best.as_ref().is_none_or(|(b, _)| t > *b) => *best = Some((t, v)));
             Ok(())
         }
-        async fn probe_ssts(&self, m: &Mf, ssts: &[Sm], uk: &[u8], ts: Lsn, pt: &Pt<'_>) -> OptHit {
-            let mut best = None;
+        async fn probe_ssts_into(&self, m: &Mf, ssts: &[Sm], uk: &[u8], ts: Lsn, pt: &Pt<'_>, best: &mut Option<Hit>) -> R<()> {
             for sst in ssts.iter().rev() {
                 cont_if!(best.as_ref().is_some_and(|(t, _)| *t >= sst.max_ts) || !sst_overlaps(sst, uk, uk, true, ts) || !clip_allows(m, &sst.id, uk));
                 let f = self.footer(sst).await?;
-                self.probe_one(&f, pt, &mut best).await?;
+                self.probe_one(&f, pt, best).await?;
             }
-            Ok(best)
+            Ok(())
         }
         // BUG-68: verify cached level disjointness before binary search via `level_slice`.
-        async fn probe_levels(&self, m: &Mf, uk: &[u8], ts: Lsn, pt: &Pt<'_>) -> OptHit {
+        // When clipped shared split SSTs are present, L0/Ln level ts-monotonicity may not hold,
+        // so probe deeper levels whenever an overlapping SST has `max_ts > best.ts`.
+        async fn probe_levels_into(&self, m: &Mf, uk: &[u8], ts: Lsn, pt: &Pt<'_>, best: &mut Option<Hit>) -> R<()> {
+            let allow_early = m.sst_clips.is_empty() && m.applied_split_refs.is_empty();
             for (li, lvl) in m.levels.iter().enumerate() {
                 let sl = level_slice(lvl, m.level_is_disjoint(li), uk, uk, true);
-                when!(let Some(hit) = self.probe_ssts(m, sl, uk, ts, pt).await? => return Ok(Some(hit)));
+                self.probe_ssts_into(m, sl, uk, ts, pt, best).await?;
+                when!(allow_early && best.is_some() => return Ok(()));
             }
-            Ok(None)
+            Ok(())
         }
         fn mem_only(&self, s: &[u8], e: &[u8], inc: bool, ts: Lsn) -> Option<(Arc<MemTable>, Arc<Mf>)> {
             let g = self.state.read();
@@ -569,17 +598,23 @@ impl LsmCore {
             tot
         }
         async fn read_entry(&self, uk: &[u8], ts: Lsn) -> OptHit {
-            let m = {
+            let (mut best, m) = {
                 let g = self.state.read();
                 check_gc_wm(&g.2, ts, None)?;
                 ret_if!(is_dropped(&g.2.dropped_tenants, uk, ts), Ok(None));
-                when!(let Some(hit) = g.get_mem(uk, ts) => return Ok(Some(hit)));
-                ret_if!(!g.has_ssts(), Ok(None));
-                g.2.clone()
+                let hit = g.get_mem(uk, ts);
+                let mono = g.2.sst_clips.is_empty() && g.2.applied_split_refs.is_empty();
+                when!(hit.is_some() && mono => return Ok(hit));
+                ret_if!(!g.has_ssts(), Ok(hit));
+                (hit, g.2.clone())
             };
             let pt = Pt::new(uk, ts);
-            when!(let Some(hit) = self.probe_ssts(&m, &m.l0_ssts, uk, ts, &pt).await? => return Ok(Some(hit)));
-            self.probe_levels(&m, uk, ts, &pt).await
+            self.probe_ssts_into(&m, &m.l0_ssts, uk, ts, &pt, &mut best).await?;
+            if best.is_some() && m.sst_clips.is_empty() && m.applied_split_refs.is_empty() {
+                return Ok(best);
+            }
+            self.probe_levels_into(&m, uk, ts, &pt, &mut best).await?;
+            Ok(best)
         }
         async fn scan_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>) -> KvVec {
             ret_if!(s >= e || lim == Some(0), Ok(vec![]));
@@ -599,6 +634,15 @@ impl LsmCore {
                 cat_shards: std::array::from_fn(|_| RwLock::new(HashMap::new())), lock_table: Arc::new(CellLockTable::new()),
             };
             core.hydrate_locks_from_lsm(vis).await?;
+            if let Some((_, Ev::Put(b))) = core
+                .read_entry(crate::mvcc_lock::DIST_MAX_READ_TS_FLOOR_KEY, vis)
+                .await?
+                && b.len() == 8
+            {
+                let floor = u64::from_be_bytes(b[..8].try_into().unwrap());
+                core.lock_table.observe_ts(floor);
+                core.lock_table.set_persisted_read_ts_floor(floor);
+            }
             Ok(core)
         }
         // BUG-V20-5 + STOR-P0-5: hydrate all Percolator locks from MemTable + SSTs and swap atomically.
@@ -648,26 +692,36 @@ impl LsmCore {
             let m = {
                 let g = self.state.read();
                 check_gc_wm(&g.2, ts, None)?;
-                let has_ssts = g.has_ssts();
+                let (has_ssts, has_clips) = (
+                    g.has_ssts(),
+                    !g.2.sst_clips.is_empty() || !g.2.applied_split_refs.is_empty(),
+                );
                 for (i, uk) in keys.iter().enumerate() {
                     cont_if!(is_dropped(&g.2.dropped_tenants, uk, ts));
-                    match g.get_mem(uk, ts) { Some((_, Ev::Put(b))) => out[i] = Some(b), None if has_ssts => miss.push(i), _ => {} }
+                    match g.get_mem(uk, ts) {
+                        hit if has_clips && has_ssts => miss.push((i, hit)),
+                        Some((_, Ev::Put(b))) => out[i] = Some(b),
+                        None if has_ssts => miss.push((i, None)),
+                        _ => {}
+                    }
                 }
                 ret_if!(miss.is_empty(), Ok(out));
                 g.2.clone()
             };
-            let (lo, hi) = min_max_keys(miss.iter().map(|&i| keys[i].as_ref())).unwrap();
+            let (lo, hi) = min_max_keys(miss.iter().map(|&(i, _)| keys[i].as_ref())).unwrap();
             let mut l0s = Vec::with_capacity(m.l0_ssts.len());
             for sst in m.l0_ssts.iter().rev().filter(|s| sst_overlaps(s, lo, hi, true, ts)) {
                 l0s.push((sst.max_ts, self.footer(sst).await?, m.sst_clips.get(&sst.id)));
             }
-            for i in miss {
-                let (uk, pt, mut best) = (&keys[i], Pt::new(&keys[i], ts), None);
+            for (i, mut best) in miss {
+                let (uk, pt) = (&keys[i], Pt::new(&keys[i], ts));
                 for (mts, f, clip) in &l0s {
                     cont_if!(best.as_ref().is_some_and(|(t, _)| *t >= *mts) || clip.is_some_and(|c| !c.allows_key(uk)));
                     self.probe_one(f, &pt, &mut best).await?;
                 }
-                when!(best.is_none() => best = self.probe_levels(&m, uk, ts, &pt).await?);
+                if best.is_none() || !m.sst_clips.is_empty() || !m.applied_split_refs.is_empty() {
+                    self.probe_levels_into(&m, uk, ts, &pt, &mut best).await?;
+                }
                 when!(let Some((_, Ev::Put(b))) = best => out[i] = Some(b));
             }
             Ok(out)
@@ -831,7 +885,7 @@ def_fns! {
         let seg = decode_checked_wal(&raw, w.wal_seq, w.content_digest)?;
         bail_if!(max_ep.is_some_and(|ep| seg.writer_epoch > ep), E::WriterFenced);
         when!(max_mid.is_some_and(|mid| seg.required_manifest_id > mid) => gap = true; break);
-        apply_wal_ops(active, &seg, None);
+        apply_wal_ops(active, &seg);
         drops.extend_from_slice(&seg.dropped_tenants);
         (mseq, mts, max_ms) = (mseq.max(w.wal_seq), mts.max(seg.max_ts), max_ms.max(seg.commit_unix_ms));
         when!(seg.commit_unix_ms > 0 => min_ms = min_ms.min(seg.commit_unix_ms));
@@ -914,8 +968,12 @@ impl PrimaryInner {
             let (vis, flushed) = (self.core.get_a(A_VIS), self.core.state.read().2.last_flushed_ts);
             let rd = pick!(self.core.cfg.readable_snapshots => self.p(P_READ_LSN) ; vis);
             let safe = hint.min(vis).min(flushed).min(rd).min(self.watermark_fn.read().as_ref().map_or(vis, |f| f()));
-            let (cancel, on_m) = (|| self.compaction_cancelled(), |cm: Mf| self.emit_manifest_event(self.install_manifest(cm)));
-            let ctx = CompactionCtx { store: &self.core.store, cache: &self.core.cache, coord: &self.manifest_coord, cfg: &self.core.cfg, limiter: &self.io_limiter, cancel: &cancel, on_manifest: &on_m, global_gc_safepoint: self.core.effective_gc_sp() };
+            let (cancel, on_m, wm_fn) = (
+                || self.compaction_cancelled(),
+                |cm: Mf| self.emit_manifest_event(self.install_manifest(cm)),
+                || self.watermark_fn.read().as_ref().map_or(u64::MAX, |f| f()),
+            );
+            let ctx = CompactionCtx { store: &self.core.store, cache: &self.core.cache, coord: &self.manifest_coord, cfg: &self.core.cfg, limiter: &self.io_limiter, cancel: &cancel, on_manifest: &on_m, global_gc_safepoint: self.core.effective_gc_sp(), active_watermark: &wm_fn };
             Ok(match lvl { None => ctx.compact_l0_to_l1(safe, force).await?.is_some(), Some((src, bud)) => ctx.compact_level(safe, src, bud).await?.is_some() })
         }
         async fn drain_immutables_fifo(&self, trigger: bool) -> R<()> {
@@ -976,15 +1034,27 @@ impl PrimaryStorage {
         }
         pub(crate) async fn install_shared_split_ssts(&self, d: &SplitSnapshotDescriptor) -> R<()> {
             self.try_update_split_manifest(|m| {
+                let mut added = false;
                 for sst in &d.shared_ssts {
+                    let clip = build_clip_meta(d, &sst.id);
+                    if let Some(ref rid) = clip.shared_ref_id
+                        && (m.applied_split_refs.contains(rid)
+                            || m.sst_clips.values().any(|ex| ex.shared_ref_id.as_deref() == Some(rid.as_str())))
+                    {
+                        continue;
+                    }
+                    if let Some(ref rid) = clip.shared_ref_id {
+                        m.applied_split_refs.insert(rid.clone());
+                    }
                     let mut c = sst.clone();
                     // STOR-P1-2: fresh local SST ID avoids collisions across splits sharing a parent SST.
                     (c.level, c.id) = (0, ulid::Ulid::new().to_string());
-                    m.sst_clips.insert(c.id.clone(), build_clip_meta(d, &sst.id));
+                    m.sst_clips.insert(c.id.clone(), clip);
                     c.tenant_bytes.retain(|&tid, _| tid == d.tenant_id); c.tenant_bytes.entry(d.tenant_id).or_insert(0);
                     m.l0_ssts.push(c);
+                    added = true;
                 }
-                true
+                added
             }).await
         }
         pub async fn open_with_lease_context(cfg: StorageConfig, term: u64, lid: Option<i64>) -> R<Arc<Self>> {
@@ -1039,7 +1109,7 @@ impl PrimaryStorage {
                 let fseq = mseq.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?;
                 max_ms = max_ms.max(now_unix_ms());
                 let seg = some_or!(commit_or_read_wal(&store, &*meta, &fenced, ep, &WalSegment::fence_marker_at(ep, fseq, max_ts, max_ms)).await? => { mseq = fseq; break });
-                apply_wal_ops(&active, &seg, None);
+                apply_wal_ops(&active, &seg);
                 drops.extend_from_slice(&seg.dropped_tenants);
                 (max_ts, max_ms, mseq) = (max_ts.max(seg.max_ts), max_ms.max(seg.commit_unix_ms), fseq);
             }
@@ -1072,7 +1142,7 @@ def_fns! {
         let (freeze, mid, tc, tcat) = {
             let _al = inner.apply_lock.lock();
             let (a, mid) = { let g = inner.core.state.read(); (g.0.clone(), g.2.manifest_id) };
-            let (tc, tcat) = apply_wal_ops(&a, seg, None);
+            let (tc, tcat) = apply_wal_ops(&a, seg);
             let lim = inner.core.cfg.memtable_size_bytes;
             let freeze = a.approx_size() >= lim && {
                 let mut g = inner.core.state.write();
@@ -1082,10 +1152,11 @@ def_fns! {
             };
             (freeze, mid, tc, tcat)
         };
+        // Two-phase lock sync around A_VIS: stage incoming Put locks BEFORE advancing A_VIS,
+        // and apply exact WAL lock ops (including Deletes / min_commit_ts bumps) strictly AFTER.
+        stage_wal_lock_puts(&inner.core.lock_table, seg);
         inner.record_commit_stats(tc, &tcat, ts, sync, seg.records.len() as u64);
-        for op in seg.records.iter().flat_map(|r| &r.ops).filter(|o| is_mvcc_lock_key(o.key())) {
-            inner.core.lock_table.apply_wal_lock_op(op.key(), pick!(let WriteOp::Put { value, .. } = op => Some(value) ; None));
-        }
+        replay_wal_lock_ops(&inner.core.lock_table, seg);
         (freeze, mid)
     }
 }
@@ -1118,15 +1189,25 @@ impl SeqCtx<'_> {
             let res: R<Lsn> = async {
                 self.drain_persister().await?; inner.check_unfenced()?; inner.freeze_active();
                 inner.drain_immutables_fifo(false).await?; inner.check_unfenced()?;
-                let (ts, nseq, cms) = (inner.core.get_a(A_VIS).saturating_add(1), self.2.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?, self.3.max(now_unix_ms()));
+                let (ts, nseq, cms) = (
+                    inner.core.get_a(A_VIS).checked_add(1).ok_or_else(|| cor("u64 LSN overflow"))?,
+                    self.2.checked_add(1).ok_or_else(|| cor("u64 sequence overflow"))?,
+                    self.3.max(now_unix_ms()),
+                );
                 let (cap, blk, bloom) = (cfg.memtable_size_bytes.clamp(256 << 10, 8 << 20), cfg.sst_block_size_bytes, cfg.bloom_bits_per_key);
                 let (ctx, mut crx) = mpsc::channel::<R<crate::sstable::BuiltSst>>(8);
-                let build = tokio::task::spawn_blocking(move || -> R<(bool, Vec<Tid>)> {
+                type StreamBuildMeta = (bool, Vec<Tid>, Vec<(Tid, TableId)>, Vec<(B, Option<B>)>);
+                let build = tokio::task::spawn_blocking(move || -> R<StreamBuildMeta> {
                     let (mut ops, mut b, mut ap, mut tc, mut tcat, mut prev) = (ops, SstBuilder::new(blk, bloom), 0usize, false, vec![], None::<B>);
+                    let (mut lock_tbls, mut lock_ops) = (Vec::new(), Vec::new());
                     for item in ops.by_ref() {
                         let op = item?;
                         let k = op.key().clone();
                         bail_if!(prev.as_ref().is_some_and(|p| k <= *p), int_err("keys must ascend"));
+                        if simpledb_common::codec::is_mvcc_lock_key(&k) {
+                            lock_tbls.push(crate::lock_table_id(&k));
+                            lock_ops.push((k.clone(), pick!(let WriteOp::Put { ref value, .. } = op => Some(value.clone()) ; None)));
+                        }
                         let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value)) ; (false, Ev::Delete));
                         record_meta_touch(&k, put, &mut tc, &mut tcat);
                         let ik = encode_mvcc_key(&k, ts);
@@ -1134,12 +1215,12 @@ impl SeqCtx<'_> {
                         if ap >= cap && !b.is_empty() {
                             let built = std::mem::replace(&mut b, SstBuilder::new(blk, bloom)).finish()?;
                             ap = 0;
-                            ret_if!(ctx.blocking_send(Ok(built)).is_err(), Ok((tc, tcat)));
+                            ret_if!(ctx.blocking_send(Ok(built)).is_err(), Ok((tc, tcat, lock_tbls, lock_ops)));
                         }
                     }
                     drop(ops);
                     when!(!b.is_empty() => _ = ctx.blocking_send(Ok(b.finish()?)));
-                    Ok((tc, tcat))
+                    Ok((tc, tcat, lock_tbls, lock_ops))
                 });
                 let (mut ssts, mut uerr, mut open, mut infl) = (vec![], None, true, futures::stream::FuturesOrdered::new());
                 while open || !infl.is_empty() {
@@ -1159,12 +1240,12 @@ impl SeqCtx<'_> {
                 let pre = uerr.or_else(|| bres.as_ref().err().cloned()).or_else(|| inner.check_unfenced().err())
                     .or_else(|| (!ssts.is_empty() && rtx.is_closed()).then(|| sto("stream cancelled")));
                 if let Some(e) = pre { for s in &ssts { let _ = inner.core.store.delete(&s.path).await; } return Err(e); }
-                let (tc, tcat) = bres?;
+                let (tc, tcat, lock_tbls, lock_ops) = bres?;
                 ret_if!(ssts.is_empty(), Ok(inner.core.get_a(A_VIS)));
                 // BUG-65: commit WAL marker BEFORE publishing manifest SSTs under manifest coordinator lock.
                 let (uses_ep, ep, pre_started) = (inner.manifest_coord.backend().uses_epoch_paths(), inner.writer_epoch, Arc::new(AtomicBool::new(false)));
                 let (wref, pf) = (Wref::new(nseq, ep, ts, cms, wal_path_for(&*inner.meta_backend, ep, nseq), false, None), pre_started.clone());
-                let updated = inner.manifest_coord.update_after(|nmid| {
+                let updated = match inner.manifest_coord.update_after_checked(|nmid| {
                     let (wref, pf) = (wref.clone(), pf.clone());
                     async move {
                         let enc = WalSegment::marker((ep, nseq, ts, cms), tid, vec![], nmid).encode()?;
@@ -1174,11 +1255,26 @@ impl SeqCtx<'_> {
                             Err(e) => { inner.fence_and_notify(); Err(pick!(let Cpe::Other(e) = e => e ; E::WriterFenced)) }
                         }
                     }
-                }, |m| { m.l0_ssts.extend(ssts.clone()); m.record_flushed_wal(nseq, ts, cms, uses_ep); })
-                .await.inspect_err(|_| when!(pre_started.load(ACQ) => inner.fence_and_notify()))?;
+                }, |m| { m.l0_ssts.extend(ssts.clone()); m.mvcc_lock_tables.extend(lock_tbls.iter().copied()); m.record_flushed_wal(nseq, ts, cms, uses_ep); })
+                .await {
+                    Ok(u) => u,
+                    Err((e, not_committed)) => {
+                        when!(pre_started.load(ACQ) => inner.fence_and_notify());
+                        if not_committed {
+                            for s in &ssts { let _ = inner.core.store.delete(&s.path).await; }
+                        }
+                        return Err(e);
+                    }
+                };
                 (self.2, self.3) = (nseq, cms);
                 let (l0_len, mid) = (updated.l0_ssts.len(), inner.install_manifest(updated));
+                for (lk, val) in &lock_ops {
+                    if let Some(raw) = val { inner.core.lock_table.stage_wal_lock_put(lk, raw); }
+                }
                 inner.record_commit_stats(tc, &tcat, ts, dur == Durability::Sync, 1);
+                for (lk, val) in &lock_ops {
+                    inner.core.lock_table.apply_wal_lock_op(lk, val.as_ref());
+                }
                 inner.advance_durable(nseq, ts, cms); inner.emit_manifest_event(mid);
                 when!(l0_len >= cfg.l0_compaction_trigger => inner.flush_notify.notify_one());
                 Ok(ts)
@@ -1198,11 +1294,11 @@ impl SeqCtx<'_> {
             for (tid, rtx) in ctrl.1.drain(..) {
                 let res: R<()> = async {
                     self.drain_persister().await?; inner.check_unfenced()?;
-                    let dlsn = inner.core.get_a(A_VIS).saturating_add(1);
+                    let dlsn = inner.core.get_a(A_VIS).checked_add(1).ok_or_else(|| cor("u64 LSN overflow"))?;
                     let enc = self.commit_ctrl_wal(|s, cms| WalSegment::marker((ep, s, dlsn, cms), 0, vec![(tid, dlsn)], 0)).await?;
                     inner.core.apply_wal_drops(&[(tid, dlsn)]);
                     inner.core.lock_table.clear_tenant(tid);
-                    inner.core.bump_meta_epochs(true, &[tid], false, dlsn);
+                    inner.core.evict_dropped_tenant_cat_shard(tid, dlsn);
                     inner.core.atoms[A_VIS].store(dlsn, REL);
                     match inner.manifest_coord.update(|m| m.merge_drops([(tid, dlsn)])).await {
                         Ok(m) => {
@@ -1218,6 +1314,7 @@ impl SeqCtx<'_> {
             }
             for (target, rtx) in ctrl.3.drain(..) {
                 let res: R<Lsn> = async {
+                    bail_if!(target == u64::MAX, cor("u64 LSN overflow"));
                     self.drain_persister().await?; inner.check_unfenced()?;
                     let cur = inner.core.get_a(A_VIS);
                     ret_if!(cur >= target, Ok(cur));
@@ -1309,13 +1406,18 @@ def_fns! {
             let mut live = Vec::with_capacity(b.0.len());
             b.0.into_iter().for_each(|r| pick!(r.0.3.is_closed() => fail_hdr(r.0, None) ; live.push(r)));
             cont_if!(live.is_empty());
+            let (base_ts, n) = (inner.core.get_a(A_VIS), live.len());
+            if base_ts.checked_add(n as u64).is_none() {
+                inner.fence_and_notify();
+                live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 LSN overflow"))));
+                continue;
+            }
             let Some(next_seq) = sc.2.checked_add(1) else {
                 inner.fence_and_notify();
                 live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 sequence overflow"))));
                 continue;
             };
             (sc.2, sc.3) = (next_seq, sc.3.max(now_unix_ms()));
-            let (base_ts, n) = (inner.core.get_a(A_VIS), live.len());
             let (mut cur_ts, mut recs, mut sync_w, mut async_w, mut cbs, mut permits) = (base_ts, Vec::with_capacity(n), vec![], vec![], Vec::with_capacity(n), Vec::with_capacity(n));
             for ((tid, dur, on_ord, tx, permit), ops, _) in live {
                 cur_ts += 1;
@@ -1326,7 +1428,10 @@ def_fns! {
             let mut seg = WalSegment::default();
             (seg.writer_epoch, seg.wal_seq, seg.min_ts, seg.max_ts, seg.commit_unix_ms, seg.records) = (inner.writer_epoch, sc.2, base_ts + 1, cur_ts, sc.3, recs);
             let (wref, has_sync) = (wal_ref_for(&*inner.meta_backend, &seg), !sync_w.is_empty());
-            let enc = if has_sync {
+            let encode_now = has_sync
+                || b.1.saturating_mul(2).saturating_add(n.saturating_mul(32)).saturating_add(256)
+                    >= crate::wal::MAX_LZ4_DECOMPRESS_BYTES;
+            let enc = if encode_now {
                 let (s, res) = (Instant::now(), seg.encode());
                 inner.commit_queue.record_encode(s);
                 Some(ok_or!(res => |e| { sc.2 -= 1; drop(cbs); fail_waiters(sync_w.into_iter().chain(async_w), &e); continue }))
@@ -1339,7 +1444,7 @@ def_fns! {
                     log.stage(&wref, enc.as_ref().unwrap().clone(), inner.writer_epoch);
                 }
             }
-            let job = (wref, (!has_sync).then(|| Box::new(seg)), enc, mid, sync_w, None, permits);
+            let job = (wref, (!encode_now).then(|| Box::new(seg)), enc, mid, sync_w, None, permits);
             when!(let Err(mpsc::error::SendError(PersistJob::Wal(p))) = ptx.send(PersistJob::Wal(job)).await =>
                 inner.fence_and_notify(); fail_waiters(p.4.into_iter().chain(async_w), &int_err("wal persister closed")); continue);
             when!(freeze => inner.flush_notify.notify_one());
@@ -1383,7 +1488,9 @@ def_fns! {
 macro_rules! run_read {
     (primary, $s:expr, $_ts:expr, $op:expr) => {{
         $s.inner.check_unfenced()?;
-        $op.await
+        let out = $op.await?;
+        $s.inner.check_unfenced()?;
+        Ok(out)
     }};
     (replica, $s:expr, $ts:expr, $op:expr) => {
         match $op.await {
@@ -1446,10 +1553,15 @@ macro_rules! impl_storage_engine {
                 true
             }
             fn try_count_memtable_sorted(&self, sk: &[&[u8]], ts: Lsn) -> Option<u64> {
-                mode_bool!($mode, mem, self).then(|| self.lsm_core().try_count_memtable_sorted(sk, ts)).flatten()
+                if !mode_bool!($mode, mem, self) { return None; }
+                let res = self.lsm_core().try_count_memtable_sorted(sk, ts)?;
+                mode_bool!($mode, mem, self).then_some(res)
             }
             fn try_visit_memtable_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: &mut dyn FnMut(&[u8], &B) -> R<bool>) -> Option<R<()>> {
-                mode_bool!($mode, mem, self).then(|| self.lsm_core().try_visit_memtable_puts(s, e, ts, f)).flatten()
+                if !mode_bool!($mode, mem, self) { return None; }
+                let res = self.lsm_core().try_visit_memtable_puts(s, e, ts, f)?;
+                if res.is_ok() && !mode_bool!($mode, mem, self) { return Some(Err(E::WriterFenced)); }
+                Some(res)
             }
             async fn get_raw_with_ts(&self, k: &[u8], ts: Lsn) -> R<Option<(Lsn, B)>> {
                 Ok(match run_read!($mode, self, ts, self.lsm_core().read_entry(k, ts))? { Some((t, Ev::Put(b))) => Some((t, b)), _ => None })
@@ -1514,7 +1626,11 @@ impl_storage_engine! {
         fn check_readable_snapshot(&self) -> R<()> { self.inner.check_unfenced() }
         fn writer_epoch(&self) -> Epoch { self.inner.writer_epoch }
         fn set_snapshot_watermark(&self, p: WatermarkFn) { *self.inner.watermark_fn.write() = Some(p); }
-        async fn visit_raw_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisFn<'_>) -> R<()> { self.inner.check_unfenced()?; self.inner.core.visit_puts(s, e, ts, f).await }
+        async fn visit_raw_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisFn<'_>) -> R<()> {
+            self.inner.check_unfenced()?;
+            self.inner.core.visit_puts(s, e, ts, f).await?;
+            self.inner.check_unfenced()
+        }
         async fn wait_for_lsn(&self, min_lsn: Lsn, _t: Duration) -> R<Lsn> {
             self.inner.check_unfenced()?;
             let cur = self.visible_lsn();
@@ -1620,18 +1736,25 @@ impl ReplicaStorage {
             Self::open_with_backends(cfg, store, meta).await
         }
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
+            // Phase 1 (BEFORE A_VIS advances): stage any incoming lock Put ops so readers/safe_ts never skip them.
+            stage_wal_lock_puts(&self.core.lock_table, seg);
             let active = self.core.state.read().0.clone();
-            let (tc, mut tcat) = apply_wal_ops(&active, seg, Some(&self.core.lock_table));
+            let (tc, mut tcat) = apply_wal_ops(&active, seg);
             if !seg.dropped_tenants.is_empty() {
                 for &(tid, _) in &seg.dropped_tenants {
                     when!(!tcat.contains(&tid) => tcat.push(tid));
-                    self.core.lock_table.clear_tenant(tid);
                 }
                 self.core.apply_wal_drops(&seg.dropped_tenants);
             }
             self.core.bump_meta_epochs(tc || !seg.dropped_tenants.is_empty(), &tcat, false, seg.max_ts);
             self.last_wal_seq.store(seg.wal_seq, REL); self.writer_epoch.fetch_max(seg.writer_epoch, AR);
-            self.core.atoms[A_VIS].fetch_max(seg.max_ts, AR).max(seg.max_ts)
+            let vis = self.core.atoms[A_VIS].fetch_max(seg.max_ts, AR).max(seg.max_ts);
+            // Phase 2 (STRICTLY AFTER A_VIS advances): apply lock Deletes/updates & clear dropped tenants.
+            replay_wal_lock_ops(&self.core.lock_table, seg);
+            for &(tid, _) in &seg.dropped_tenants {
+                self.core.lock_table.clear_tenant(tid);
+            }
+            vis
         }
         pub async fn apply_pushed_wal(&self, raw: B) -> R<Lsn> {
             let (seg, g) = (WalSegment::decode(&raw)?, self.sync_lock.lock().await);
@@ -1703,9 +1826,12 @@ impl ReplicaStorage {
             let (prev_vis, da, vis_ts, new_m) = {
                 let g = self.core.state.read();
                 let da = m.dropped_tenants.iter().any(|(t, d)| g.2.dropped_tenants.get(t).is_none_or(|o| d < o));
-                m.merge_drops(g.2.dropped_tenants.iter().map(|(&t, &d)| (t, d)));
+                let retain_drops: Vec<(Tid, Lsn)> = g.2.dropped_tenants.iter()
+                    .filter_map(|(&t, &d)| (!crate::compaction::can_prune_dropped_tenant(&m, t, d)).then_some((t, d)))
+                    .collect();
+                m.merge_drops(retain_drops);
                 m.refresh_level_disjoint();
-                (self.core.get_a(A_VIS), da, fts.max(manifest_max_sst_ts(&m)), Arc::new(m))
+                (self.core.get_a(A_VIS), da, fts, Arc::new(m))
             };
             // STOR-P0-5 & BUG-69/127: hydrate locks BEFORE mutating replica state so transient S3 errors stay atomic.
             let locks = if !same_cp && fseq >= cur_seq {
@@ -1716,8 +1842,19 @@ impl ReplicaStorage {
                 };
                 Some(self.core.load_locks_from_snap(&mems, &new_m, vis_ts.max(prev_vis)).await?)
             } else { None };
-            let dropped: Vec<Tid> = if da && locks.is_none() { new_m.dropped_tenants.keys().copied().collect() } else { Vec::new() };
+            let final_vis = prev_vis.max(vis_ts);
+            let dropped: Vec<Tid> = if da && locks.is_none() {
+                new_m
+                    .dropped_tenants
+                    .iter()
+                    .filter_map(|(&tid, &dlsn)| (dlsn <= final_vis).then_some(tid))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let replaced = rebuilt.is_some();
+            // Phase 1 (BEFORE swapping state & advancing A_VIS): conservatively upsert incoming locks.
+            if let Some(ref entries) = locks { self.core.lock_table.upsert_all_conservative(entries); }
             {
                 let mut g = self.core.state.write();
                 g.2 = new_m;
@@ -1725,10 +1862,11 @@ impl ReplicaStorage {
                 when!(fseq >= cur_seq => self.last_wal_seq.store(fseq, REL));
                 self.writer_epoch.fetch_max(ep, AR);
             }
-            if let Some(entries) = locks { self.core.lock_table.replace_all(entries); }
-            else { for tid in dropped { self.core.lock_table.clear_tenant(tid); } }
             when!(fseq > cur_seq || vis_ts > prev_vis || da => self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis)));
             self.core.atoms[A_VIS].fetch_max(vis_ts, AR);
+            // Phase 2 (STRICTLY AFTER A_VIS advances): finalize lock deletions / exact snapshot.
+            if let Some(entries) = locks { self.core.lock_table.replace_all(entries); }
+            else { for tid in dropped { self.core.lock_table.clear_tenant(tid); } }
             when!(replaced => drop_large_mem(old).await?);
             Ok(true)
         }

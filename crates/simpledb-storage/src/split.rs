@@ -4,6 +4,7 @@ use crate::prelude::*;
 use crate::{prefix_end_ok, wal::WriteOp};
 use serde::{Deserialize, Serialize};
 use simpledb_common::codec::{
+    DATA_TAG_MVCC_WRITE, TENANT_NS_DATA,
     encode_mvcc_data_table_prefix as data_pfx, encode_mvcc_lock_table_prefix as lock_pfx,
     encode_mvcc_write_key_prefix as write_key_pfx, encode_mvcc_write_table_prefix as write_pfx,
     encode_table_all_data_prefix as all_pfx, parse_mvcc_lock_key, prefix_end,
@@ -105,7 +106,10 @@ impl PrimaryStorage {
             self.object_store().ensure_sst_from_source(&s.path, src.as_ref()).await?;
             max_ts = max_ts.max(s.max_ts);
         }
+        // Advance LSN past shared split SSTs FIRST, then flush pre-existing lower-LSN MemTable
+        // entries so no concurrent write can land in active MemTable with LSN <= max_ts.
         when!(max_ts > 0 => _ = self.advance_lsn_at_least(max_ts).await?);
+        self.flush_memtable().await?;
         self.install_shared_split_ssts(desc).await?;
         Ok(desc.shared_ssts.len())
     }
@@ -114,15 +118,32 @@ impl PrimaryStorage {
         cs: Option<&[u8]>, ce: Option<&[u8]>,
     ) -> R<SplitDeltaBatch> {
         let up_to_lsn = self.visible_lsn();
+        self.ensure_external_read_durable(up_to_lsn).await?;
         let (ws, ds, ls) = (write_pfx(tid, tbl), data_pfx(tid, tbl), lock_pfx(tid, tbl));
         let (we, de, le) = (prefix_end_ok(&ws)?, prefix_end_ok(&ds)?, prefix_end_ok(&ls)?);
         let (es, ee) = (cs.map_or(ws.as_ref(), |c| ws.as_ref().max(c)), ce.map_or(we.as_ref(), |c| we.as_ref().min(c)));
+        let (ds_c, de_c) = {
+            let mut d_lo = ds.to_vec();
+            if es.len() > 15 && es[14] == DATA_TAG_MVCC_WRITE {
+                d_lo.extend_from_slice(&es[15..]);
+            }
+            let d_hi = if ee.len() >= 15 && ee[14] == DATA_TAG_MVCC_WRITE {
+                let mut v = ds.to_vec();
+                v.extend_from_slice(&ee[15..]);
+                v
+            } else {
+                de.to_vec()
+            };
+            (d_lo, d_hi)
+        };
         let mut ops = Vec::new();
         if es < ee {
             if up_to_lsn > after_lsn {
-                for (s, e) in [(es, ee), (ds.as_ref(), de.as_ref())] {
-                    let ch = self.scan_changes_since(s, e, after_lsn, up_to_lsn).await?;
-                    ops.extend(ch.into_iter().map(|(k, v)| to_op(k, v)));
+                for (s, e) in [(es, ee), (ds_c.as_slice(), de_c.as_slice())] {
+                    if s < e {
+                        let ch = self.scan_changes_since(s, e, after_lsn, up_to_lsn).await?;
+                        ops.extend(ch.into_iter().map(|(k, v)| to_op(k, v)));
+                    }
                 }
             }
             // STOR-P1-2: Emit all live locks in `[es, ee)` at `up_to_lsn` plus post-cutover deletes.
@@ -152,7 +173,10 @@ impl PrimaryStorage {
         let (pfx, end, elen) = tenant_key_bounds_stack(batch.tenant_id);
         for op in &batch.ops {
             let k = op.key().as_ref();
-            bail_if!(k < pfx.as_slice() || k >= &end[..elen], E::Forbidden(format!("cross-tenant split delta for {}", batch.tenant_id)));
+            bail_if!(
+                k < pfx.as_slice() || k >= &end[..elen] || k.len() <= 9 || k[9] != TENANT_NS_DATA,
+                E::Forbidden(format!("cross-tenant or non-data split delta for {}", batch.tenant_id))
+            );
         }
         self.commit_batch(batch.tenant_id, batch.ops, Durability::Sync).await
     }

@@ -433,7 +433,7 @@ impl DistributedRuntime {
             .iter()
             .filter_map(|p| {
                 let w = *weights.get(&p.partition_id)?;
-                let gain = loads[&p.cell_id].saturating_sub(*min + w) as u128 * w as u128;
+                let gain = loads[&p.cell_id].saturating_sub(min.saturating_add(w)) as u128 * w as u128;
                 (gain > 0).then_some((gain, p, w))
             })
             .max_by_key(|(g, _, _)| *g);

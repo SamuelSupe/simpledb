@@ -217,7 +217,21 @@ afns! {
         let meta = rt.sql.tenants().ensure_imported_tenant(req.meta.clone()).await?;
         let dst_tid = meta.tenant_id;
         let ops = decode_import_ops(req.changes, dst_tid)?;
-        if req.reset { delete_all_tenant_keys(rt, dst_tid).await?; if let Some(lt) = rt.sql.storage().lock_table() { lt.clear_tenant(dst_tid); } }
+        let _reset_freeze = if req.reset {
+            rt.sql.cancel_tenant_index_jobs(dst_tid);
+            rt.sql.txn_manager().abort_tenant_txns(dst_tid).await;
+            let freeze = rt.sql.txn_manager().freeze_tenant_writes(dst_tid).await;
+            rt.sql.txn_manager().abort_tenant_txns(dst_tid).await;
+            state.dump_sessions.close_tenant_sessions(rt, dst_tid).await;
+            rt.sql.remove_tenant_sessions(dst_tid);
+            delete_all_tenant_keys(rt, dst_tid).await?;
+            if let Some(lt) = rt.sql.storage().lock_table() {
+                lt.clear_tenant(dst_tid);
+            }
+            Some(freeze)
+        } else {
+            None
+        };
         let count = ops.len();
         commit_chunks(rt.sql.storage(), dst_tid, &ops).await?;
         if let Some(lt) = rt.sql.storage().lock_table() {
@@ -227,6 +241,7 @@ afns! {
         }
         when!(req.reset || count > 0 => rt.sql.catalog().invalidate_tenant_caches(dst_tid));
         if let Some(lsn) = req.min_lsn { rt.sql.storage().advance_lsn_at_least(lsn).await?; }
+        drop(_reset_freeze);
         if req.activate {
             rt.sql.tenants().sync_imported_tenant(&meta.slug, req.meta.api_keys, req.meta.quota, req.meta.rbac_roles, TenantStatus::Active).await?;
             state.import_jobs.remove(&sk);

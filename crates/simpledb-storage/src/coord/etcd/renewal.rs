@@ -52,7 +52,7 @@ impl EtcdLeaseBackend {
         let mut cli = self.client.clone();
         let st = cli.lease_keep_alive(lid).await.map_err(|e| map_err("lease_keep_alive", e))?;
         bail_if!(st.0.id() != lid, sto("unexpected keepalive lease ID"));
-        let (mut stream, ttl) = (Some(st), ms(ttl_ms.max(2_000)));
+        let (mut stream, ttl) = (Some(st), ms(ttl_ms.max(1_000)));
         let iv = self.cfg.keep_alive_interval_ms.min((ttl_ms / 10).max(200)).max(100);
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let deadline = Arc::new(LeaseDeadline::new(granted + ttl.mul_f64(0.8)));

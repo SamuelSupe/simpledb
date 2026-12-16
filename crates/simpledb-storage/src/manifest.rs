@@ -3,7 +3,7 @@ use crate::prelude::*;
 use crate::store::{ConditionalPutError as Cpe, ObjectStoreClient as Osc};
 use crate::{de_exact, frame_crc, parse_epoch_seq, u32_le};
 use serde::{Deserialize, Serialize};
-use simpledb_common::codec::{DATA_TAG_MVCC_DATA, is_mvcc_data_prefix};
+use simpledb_common::codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_WRITE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{OnceLock, atomic::AtomicBool};
 use tokio::sync::Mutex;
@@ -35,28 +35,59 @@ def_struct! {
         #[serde(default)] pub last_flushed_unix_ms: u64,
         #[serde(skip)] pub sst_clips: BTreeMap<String, SstClipMeta>,
         #[serde(skip)] pub mvcc_lock_tables: BTreeSet<(TenantId, TableId)>,
+        #[serde(skip)] pub applied_split_refs: BTreeSet<String>,
         #[serde(skip)] pub level_disjoint: Vec<bool>,
     }
 }
 impl SstClipMeta {
     def_fns! {
-        pub fn data_bounds(&self) -> Option<([u8; 15], [u8; 15])> {
+        pub fn data_bounds(&self) -> Option<(B, B)> {
             let cs = self.clip_start.as_deref().filter(|c| c.len() >= 14)?;
-            let (mut ds, mut de) = ([0u8; 15], [0u8; 15]);
-            ds[..14].copy_from_slice(&cs[..14]); de[..14].copy_from_slice(&cs[..14]);
-            (ds[14], de[14]) = (DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_DATA + 1);
-            Some((ds, de))
+            let mut pfx = [0u8; 15];
+            pfx[..14].copy_from_slice(&cs[..14]);
+            pfx[14] = DATA_TAG_MVCC_DATA;
+            let ds = if cs.len() >= 15 {
+                if cs[14] > DATA_TAG_MVCC_WRITE {
+                    return None;
+                }
+                if cs[14] == DATA_TAG_MVCC_WRITE {
+                    let mut v = Vec::with_capacity(cs.len());
+                    v.extend_from_slice(&pfx);
+                    v.extend_from_slice(&cs[15..]);
+                    B::from(v)
+                } else {
+                    B::copy_from_slice(&pfx)
+                }
+            } else {
+                B::copy_from_slice(&pfx)
+            };
+            let mut de_full = pfx;
+            de_full[14] = DATA_TAG_MVCC_DATA + 1;
+            let de = match self.clip_end.as_deref() {
+                Some(ce) if ce.len() >= 15 && ce[..14] == cs[..14] && ce[14] == DATA_TAG_MVCC_WRITE => {
+                    let mut v = Vec::with_capacity(ce.len());
+                    v.extend_from_slice(&pfx);
+                    v.extend_from_slice(&ce[15..]);
+                    B::from(v)
+                }
+                Some(ce) if ce.len() >= 15 && ce[..14] == cs[..14] && ce[14] < DATA_TAG_MVCC_WRITE => {
+                    return None;
+                }
+                Some(ce) if ce < &cs[..14] => return None,
+                _ => B::copy_from_slice(&de_full),
+            };
+            (ds < de).then_some((ds, de))
         }
         pub fn allows_key(&self, uk: &[u8]) -> bool {
             let cs = self.clip_start.as_deref();
-            let data = is_mvcc_data_prefix(uk) && cs.is_some_and(|s| s.len() >= 14 && uk.len() >= 14 && uk[..14] == s[..14]);
+            let data = self.data_bounds().is_some_and(|(ds, de)| uk >= ds.as_ref() && uk < de.as_ref());
             data || (cs.is_none_or(|s| uk >= s) && self.clip_end.as_deref().is_none_or(|e| uk < e))
         }
         pub fn overlaps_range(&self, s: &[u8], e: &[u8]) -> bool {
-            self.data_bounds().is_some_and(|(ds, de)| s < de.as_slice() && e > ds.as_slice())
+            self.data_bounds().is_some_and(|(ds, de)| s < de.as_ref() && e > ds.as_ref())
                 || (self.clip_end.as_deref().is_none_or(|ce| s < ce) && self.clip_start.as_deref().is_none_or(|cs| e > cs))
         }
-        // STOR-P1-1: Clipped MVCC_WRITE (0x06) + clamped MVCC_DATA (0x07) subranges.
+        // STOR-P1-1: Clipped MVCC_WRITE (0x06) + identically clipped MVCC_DATA (0x07) subranges.
         pub fn clip_subranges(&self, s: &[u8], e: &[u8]) -> [Option<(B, B)>; 2] {
             let (mut out, mut n) = ([None, None], 0);
             let mk = |a: &[u8], b: &[u8]| (a < b).then(|| (B::copy_from_slice(a), B::copy_from_slice(b)));
@@ -115,10 +146,12 @@ impl Manifest {
         }
         // BUG-66: frame manifests with magic + CRC32, enforce exact consumption.
         pub fn encode(&self) -> R<B> {
-            let (magic, body) = if self.sst_clips.is_empty() && self.mvcc_lock_tables.is_empty() {
+            let (magic, body) = if self.sst_clips.is_empty() && self.mvcc_lock_tables.is_empty() && self.applied_split_refs.is_empty() {
                 (MNF2, bincode::serialize(self).map_err(|e| int_err(format!("manifest: {e}")))?)
-            } else {
+            } else if self.applied_split_refs.is_empty() {
                 (MNF3, bincode::serialize(&(self, &self.sst_clips, &self.mvcc_lock_tables)).map_err(|e| int_err(format!("manifest v3: {e}")))?)
+            } else {
+                (MNF3, bincode::serialize(&(self, &self.sst_clips, &self.mvcc_lock_tables, &self.applied_split_refs)).map_err(|e| int_err(format!("manifest v3: {e}")))?)
             };
             Ok(frame_crc(magic, &body))
         }
@@ -126,6 +159,7 @@ impl Manifest {
     pub fn decode(raw: &[u8]) -> R<Self> {
         if let Some(rest) = raw.strip_prefix(MNF3) {
             let body = verify_framed(rest, "manifest v3")?;
+            when!(let Some((mut m, c, lt, sr)) = de_exact::<(Self, BTreeMap<String, SstClipMeta>, BTreeSet<(TenantId, TableId)>, BTreeSet<String>)>(body) => (m.sst_clips, m.mvcc_lock_tables, m.applied_split_refs) = (c, lt, sr); return Ok(m));
             when!(let Some((mut m, c, lt)) = de_exact::<(Self, BTreeMap<String, SstClipMeta>, BTreeSet<(TenantId, TableId)>)>(body) => (m.sst_clips, m.mvcc_lock_tables) = (c, lt); return Ok(m));
             let (mut m, clips): (Self, BTreeMap<String, SstClipMeta>) =
                 de_exact(body).ok_or_else(|| cor("invalid framed manifest v3"))?;
@@ -204,31 +238,55 @@ impl ManifestCoordinator {
         pub async fn current(&self) -> Manifest { self.1.lock().await.0.clone() }
     }
     pub async fn update<F: FnOnce(&mut Manifest)>(&self, mutate: F) -> R<Manifest> {
-        self.try_update(|m| {
+        self.update_checked(mutate).await.map_err(|(e, _)| e)
+    }
+    pub(crate) async fn update_checked<F: FnOnce(&mut Manifest)>(
+        &self,
+        mutate: F,
+    ) -> Result<Manifest, (E, bool)> {
+        self.try_update_checked(|m| {
             mutate(m);
             true
         })
         .await?
-        .ok_or_else(|| int_err("update aborted"))
+        .ok_or_else(|| (int_err("update aborted"), true))
     }
-    async fn run_update<P, Fut, F>(&self, pre: P, mutate: F) -> R<Option<Manifest>>
+    /// Returns `Err((err, definitely_not_committed))`.
+    /// When `definitely_not_committed` is `true`, callers may safely delete newly
+    /// uploaded SST objects that were only referenced by the rejected manifest.
+    /// When `false` (ambiguous transport error during `commit_manifest`), callers
+    /// must preserve the SSTs (BUG-92).
+    async fn run_update_checked<P, Fut, F>(
+        &self,
+        pre: P,
+        mutate: F,
+    ) -> Result<Option<Manifest>, (E, bool)>
     where
         P: FnOnce(u64) -> Fut,
         Fut: std::future::Future<Output = R<()>>,
         F: FnOnce(&mut Manifest) -> bool,
     {
-        bail_if!(self.is_fenced(), E::WriterFenced);
+        if self.is_fenced() {
+            return Err((E::WriterFenced, true));
+        }
         let mut g = self.1.lock().await;
-        bail_if!(self.is_fenced(), E::WriterFenced);
-        let next_mid =
-            g.0.manifest_id
-                .checked_add(1)
-                .ok_or_else(|| cor("u64 sequence overflow"))?;
-        pre(next_mid).await?;
-        bail_if!(self.is_fenced(), E::WriterFenced);
+        if self.is_fenced() {
+            return Err((E::WriterFenced, true));
+        }
+        let next_mid = g
+            .0
+            .manifest_id
+            .checked_add(1)
+            .ok_or_else(|| (cor("u64 sequence overflow"), true))?;
+        pre(next_mid).await.map_err(|e| (e, true))?;
+        if self.is_fenced() {
+            return Err((E::WriterFenced, true));
+        }
         let mut next = g.0.clone();
         (next.manifest_id, next.prev_manifest_path) = (next_mid, Some(g.2.clone()));
-        ret_if!(!mutate(&mut next), Ok(None));
+        if !mutate(&mut next) {
+            return Ok(None);
+        }
         match self.0.commit_manifest(&next, g.0.writer_epoch, g.1).await {
             Ok(nr) => {
                 (g.0, g.1, g.2) = (next.clone(), nr, Self::path_for(&*self.0, &next));
@@ -236,33 +294,46 @@ impl ManifestCoordinator {
             }
             Err(Cpe::AlreadyExists) => {
                 self.mark_fenced();
-                Err(E::WriterFenced)
+                Err((E::WriterFenced, true))
             }
             Err(Cpe::Other(e)) => {
                 // BUG-128: fence immediately on WriterFenced or newer manifest.
                 let latest = self.0.load_latest_manifest_after(g.0.manifest_id).await;
                 let newer = !matches!(latest, Ok(None));
-                when!(matches!(e, E::WriterFenced) || newer => self.mark_fenced(); return Err(E::WriterFenced));
-                Err(e)
+                if matches!(e, E::WriterFenced) || newer {
+                    self.mark_fenced();
+                    return Err((E::WriterFenced, false));
+                }
+                Err((e, false))
             }
         }
     }
     // BUG-65: serialize precommit WAL marker with manifest_id assignment.
-    pub(crate) async fn update_after<P, Fut, F>(&self, pre: P, mutate: F) -> R<Manifest>
+    pub(crate) async fn update_after_checked<P, Fut, F>(
+        &self,
+        pre: P,
+        mutate: F,
+    ) -> Result<Manifest, (E, bool)>
     where
         P: FnOnce(u64) -> Fut,
         Fut: std::future::Future<Output = R<()>>,
         F: FnOnce(&mut Manifest),
     {
-        self.run_update(pre, |m| {
+        self.run_update_checked(pre, |m| {
             mutate(m);
             true
         })
         .await?
-        .ok_or_else(|| int_err("aborted"))
+        .ok_or_else(|| (int_err("aborted"), true))
+    }
+    pub(crate) async fn try_update_checked<F: FnOnce(&mut Manifest) -> bool>(
+        &self,
+        f: F,
+    ) -> Result<Option<Manifest>, (E, bool)> {
+        self.run_update_checked(|_| async { Ok(()) }, f).await
     }
     pub async fn try_update<F: FnOnce(&mut Manifest) -> bool>(&self, f: F) -> R<Option<Manifest>> {
-        self.run_update(|_| async { Ok(()) }, f).await
+        self.try_update_checked(f).await.map_err(|(e, _)| e)
     }
 }
 #[cfg(test)]

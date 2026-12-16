@@ -108,7 +108,7 @@ def_args! {
     struct RouterArgs {
         #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr, #[arg(long)] primary: String, #[arg(long, value_delimiter = ',')] replicas: Vec<String>, #[arg(long, env = "SIMPLEDB_CELL_ID", default_value = "default")] cell_id: String,
         #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, env = "SIMPLEDB_HA_STORAGE")] ha_storage: Option<String>, #[arg(long, env = "SIMPLEDB_TOPOLOGY_STORAGE")] topology_storage: Option<String>,
-        #[arg(long)] otlp_traces_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_DISTRIBUTED", default_value_t = false)] distributed: bool, #[arg(long, env = "SIMPLEDB_ASYNC_COMMIT", default_value_t = true)] async_commit: bool,
+        #[arg(long)] otlp_traces_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_DISTRIBUTED", default_value_t = false)] distributed: bool, #[arg(long, env = "SIMPLEDB_ASYNC_COMMIT", default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)] async_commit: bool,
         #[arg(long, env = "SIMPLEDB_REBALANCE_INTERVAL_SECS", default_value_t = 0)] rebalance_interval_secs: u64, #[arg(long, env = "SIMPLEDB_PITR_RETENTION_SECS", default_value_t = 0)] pitr_retention_secs: u64,
         #[arg(long, env = "SIMPLEDB_TSO_ENDPOINT")] tso_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_ADVERTISE_URL")] advertise_url: Option<String>,
         #[command(flatten)] coord: CoordArgs, #[command(flatten)] tls: ServerTlsArgs, #[command(flatten)] upstream_tls: ClientTlsArgs,
@@ -124,9 +124,9 @@ impl CoordArgs {
         fn is_etcd(&self) -> bool => self.coord_backend == Some(CoordBackendArg::Etcd) || self.has_etcd_overrides();
         fn to_etcd_config(&self, cell_id: &str) -> EtcdConfig => self.merge_etcd(cell_id, None);
         fn to_coordinator(&self, cell_id: &str) -> CoordCfg => self.merge_into(cell_id, CoordCfg::ObjectStore);
-        #[allow(clippy::possible_missing_else)] fn merge_etcd(&self, cell_id: &str, base: Option<EtcdConfig>) -> EtcdConfig => { let mut c = base.unwrap_or_else(|| EtcdConfig { cell_id: cell_id.into(), ..Default::default() }); if !self.etcd_endpoints.is_empty() { c.endpoints = self.etcd_endpoints.clone(); } if let Some(m) = self.etcd_mode { c.mode = match m { EtcdModeArg::Full => EtcdCoordMode::Full, EtcdModeArg::LeaseOnly => EtcdCoordMode::LeaseOnly }; } set_opt! { c.prefix => self.etcd_prefix }; set_opt! { some c.username => self.etcd_username, c.password => self.etcd_password }; c.tls = merge_ctls(c.tls, &self.etcd_ca_cert, &self.etcd_client_cert, &self.etcd_client_key); c };
+        #[allow(clippy::possible_missing_else)] fn merge_etcd(&self, cell_id: &str, base: Option<EtcdConfig>) -> EtcdConfig => { let mut c = base.unwrap_or_else(|| EtcdConfig { cell_id: cell_id.into(), ..Default::default() }); c.cell_id = cell_id.into(); if !self.etcd_endpoints.is_empty() { c.endpoints = self.etcd_endpoints.clone(); } if let Some(m) = self.etcd_mode { c.mode = match m { EtcdModeArg::Full => EtcdCoordMode::Full, EtcdModeArg::LeaseOnly => EtcdCoordMode::LeaseOnly }; } set_opt! { c.prefix => self.etcd_prefix }; set_opt! { some c.username => self.etcd_username, c.password => self.etcd_password }; c.tls = merge_ctls(c.tls, &self.etcd_ca_cert, &self.etcd_client_cert, &self.etcd_client_key); c };
         // BUG-88 + SRV-P1-7: honor CLI/env etcd overrides without clobbering file config.
-        fn merge_into(&self, cell_id: &str, base: CoordCfg) -> CoordCfg => if self.coord_backend == Some(CoordBackendArg::ObjectStore) { CoordCfg::ObjectStore } else { match (base, self.is_etcd()) { (CoordCfg::Etcd(ec), true) => CoordCfg::Etcd(self.merge_etcd(cell_id, Some(ec))), (_, true) => CoordCfg::Etcd(self.merge_etcd(cell_id, None)), (other, false) => other } };
+        fn merge_into(&self, cell_id: &str, base: CoordCfg) -> CoordCfg => if self.coord_backend == Some(CoordBackendArg::ObjectStore) { CoordCfg::ObjectStore } else { match (base, self.is_etcd()) { (CoordCfg::Etcd(ec), true) => CoordCfg::Etcd(self.merge_etcd(cell_id, Some(ec))), (CoordCfg::Etcd(mut ec), false) => { ec.cell_id = cell_id.into(); CoordCfg::Etcd(ec) } (_, true) => CoordCfg::Etcd(self.merge_etcd(cell_id, None)), (other, false) => other } };
     }
 }
 impl ServerTlsArgs {
@@ -161,10 +161,20 @@ impl NodeCommon {
             .as_deref()
             .map(NodeFileConfig::load_from_json_file);
         let file = f_opt.transpose()?.unwrap_or_default();
+        let file_etcd_cid = match &file.storage {
+            Some(s) => match &s.coordinator {
+                CoordCfg::Etcd(ec) if !ec.cell_id.is_empty() && ec.cell_id != "default" => {
+                    Some(ec.cell_id.clone())
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let cid = self
             .cell_id
             .clone()
             .or(file.cell_id)
+            .or(file_etcd_cid)
             .unwrap_or_else(|| "default".into());
         let mut scfg = file.storage.unwrap_or_else(|| StorageConfig {
             object_store: Osc::LocalFs {
@@ -363,7 +373,7 @@ async fn run_router(a: RouterArgs) -> Result<()> {
 async fn run_tso(a: TsoArgs) -> Result<()> {
     use axum::extract::{DefaultBodyLimit, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, routing::{get, post}};
     use simpledb_common::{DbError, const_time_eq, timestamp::GlobalTs};
     use simpledb_server::internal_dist::INTERNAL_HDR_TOKEN;
     use simpledb_server::protocol::{ApiError, extract_bearer_token, header_str};
@@ -375,8 +385,9 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
     type TsoSt = (Arc<TsoServer>, Option<String>);
     fns! {
         fn auth(tok: &Option<String>, h: &HeaderMap) -> Result<(), ApiError> => { let Some(exp) = tok.as_deref() else { return Ok(()) }; if exp.is_empty() { return Err(ApiError(DbError::Unauthorized("TSO disabled: empty admin_token".into()))); } let g = header_str(h, INTERNAL_HDR_TOKEN).or_else(|| extract_bearer_token(h)); if g.is_some_and(|v| const_time_eq(v.as_bytes(), exp.as_bytes())) { Ok(()) } else { Err(ApiError(DbError::Unauthorized("invalid internal TSO auth token".into()))) } };
+        async fn h_health(State((s, _)): State<TsoSt>) -> (StatusCode, Json<serde_json::Value>) => if s.is_fenced() { (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "status": "fenced" }))) } else { (StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))) };
         async fn h_alloc(State((s, t)): State<TsoSt>, h: HeaderMap, Json(r): Json<TsoAllocRequest>) -> Result<Json<TsoAllocResponse>, ApiError> => { auth(&t, &h)?; let (first, count) = s.allocate_batch(r.count).await.map_err(ApiError)?; Ok(Json(TsoAllocResponse { first_ts: first.as_u64(), count })) };
-        async fn h_adv(State((s, t)): State<TsoSt>, h: HeaderMap, Json(r): Json<TsoAdvanceRequest>) -> Result<StatusCode, ApiError> => { auth(&t, &h)?; s.try_advance_at_least(GlobalTs(r.min_ts)).map_err(ApiError)?; Ok(StatusCode::OK) };
+        async fn h_adv(State((s, t)): State<TsoSt>, h: HeaderMap, Json(r): Json<TsoAdvanceRequest>) -> Result<StatusCode, ApiError> => { auth(&t, &h)?; s.advance_durable(GlobalTs(r.min_ts)).await.map_err(ApiError)?; Ok(StatusCode::OK) };
     }
     let listener = tokio::net::TcpListener::bind(a.listen).await?;
     let (local, use_etcd) = (listener.local_addr()?, a.coord.is_etcd());
@@ -396,6 +407,8 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
     };
     let srv = TsoServer::start(backend, a.window_ms).await?;
     let app = Router::new()
+        .route("/v1/health", get(h_health))
+        .route("/v1/ready", get(h_health))
         .route("/internal/tso/alloc", post(h_alloc))
         .route("/internal/tso/advance", post(h_adv))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -408,8 +421,30 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
     let mut serve_h = tokio::spawn(simpledb_server::tls::serve_axum_with_optional_tls(
         listener, app, None, sd_rx,
     ));
+    // R6-D5: Exit non-zero if etcd leadership is fenced so supervisors can restart/re-elect.
+    let wait_fenced = async {
+        if !use_etcd {
+            std::future::pending::<()>().await;
+        }
+        let mut iv = tokio::time::interval(std::time::Duration::from_millis(250));
+        loop {
+            iv.tick().await;
+            if srv.is_fenced() {
+                break;
+            }
+        }
+    };
+    let mut fenced_exit = false;
     tokio::select! {
         _ = &mut serve_h => {}
+        _ = wait_fenced => {
+            fenced_exit = true;
+            tracing::error!("SimpleDB TSO Leader fenced; shutting down for supervisor restart");
+            let _ = sd_tx.send(true);
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() {
+                serve_h.abort();
+            }
+        }
         _ = shutdown_signal() => {
             let _ = sd_tx.send(true);
             if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() {
@@ -418,6 +453,9 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
         }
     }
     srv.shutdown();
+    if fenced_exit {
+        anyhow::bail!("TSO leader fenced");
+    }
     Ok(())
 }
 
@@ -644,5 +682,47 @@ mod tests {
         assert!(
             matches!(a.coord.to_coordinator(&a.cell_id), CoordCfg::Etcd(ec) if ec.endpoints == vec!["http://127.0.0.1:2379".to_string()])
         );
+    }
+    #[test]
+    fn r2_coord_args_cell_id_override_in_merge_etcd() {
+        let base = CoordCfg::Etcd(EtcdConfig {
+            cell_id: "old-cell".into(),
+            endpoints: vec!["http://127.0.0.1:2379".into()],
+            ..Default::default()
+        });
+        let cli = Cli::try_parse_from([
+            "simpledb",
+            "primary",
+            "--cell-id",
+            "new-cell",
+            "--etcd-prefix",
+            "/smdb",
+        ])
+        .unwrap();
+        let Command::Primary { common, .. } = cli.command else {
+            panic!("expected Primary");
+        };
+        let merged = common.coord.merge_into("new-cell", base.clone());
+        assert!(matches!(merged, CoordCfg::Etcd(ec) if ec.cell_id == "new-cell" && ec.prefix == "/smdb"));
+
+        // Even without extra etcd flags, `--cell-id` must still override config-file EtcdConfig.cell_id.
+        let cli2 = Cli::try_parse_from(["simpledb", "primary", "--cell-id", "cell-override"]).unwrap();
+        let Command::Primary { common: c2, .. } = cli2.command else {
+            panic!("expected Primary");
+        };
+        let merged2 = c2.coord.merge_into("cell-override", base);
+        assert!(matches!(merged2, CoordCfg::Etcd(ec) if ec.cell_id == "cell-override"));
+    }
+    #[test]
+    fn r5_d7_router_async_commit_cli_flag_accepts_false_and_true() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("failed for {args:?}: {e}"));
+            let Command::Router(r) = cli.command else { panic!("expected Router") };
+            r.async_commit
+        };
+        assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed"]));
+        assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit"]));
+        assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit=false"]));
+        assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit", "false"]));
     }
 }

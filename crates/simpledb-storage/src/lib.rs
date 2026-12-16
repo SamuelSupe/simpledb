@@ -237,7 +237,9 @@ pub use engine::{
 };
 pub use lease::{LeaseCoordinator, LeaseRecord};
 pub use manifest::{EpochWalRange, Manifest, SstClipMeta, SstMeta};
-pub use mvcc_lock::{CellLockTable, LockKind, MvccLock, MvccWrite, MvccWriteKind};
+pub use mvcc_lock::{
+    CellLockTable, DIST_MAX_READ_TS_FLOOR_KEY, LockKind, MvccLock, MvccWrite, MvccWriteKind,
+};
 pub use percolator::{
     MutationKind, PercolatorMutation, PercolatorStorage, PrewriteRequest, PrewriteResponse,
     RowVersion, SecondaryLockCheck, TxnStatusResult,

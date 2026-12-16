@@ -83,6 +83,7 @@ pub trait LeaseBackend: Send + Sync {
     ) -> R<Option<ClaimedLease>> {
         self.try_claim_term_only(lid, url, ep, ttl).await
     }
+    fn stop_keeper_sync(&self, _c: &ClaimedLease) {}
     async fn publish_lease(&self, c: &mut ClaimedLease) -> R<bool>;
     async fn try_claim_next_term(
         &self,
@@ -91,9 +92,31 @@ pub trait LeaseBackend: Send + Sync {
         ep: Epoch,
         ttl: u64,
     ) -> R<Option<ClaimedLease>> {
-        let mut c = some_or!(self.try_claim_term_only(lid, url, ep, ttl).await? => return Ok(None));
-        when!(!self.publish_lease(&mut c).await? => _ = self.revoke_lease(&c).await; return Ok(None));
-        Ok(Some(c))
+        struct ClaimCancelGuard<'a, T: LeaseBackend + ?Sized>(&'a T, Option<ClaimedLease>);
+        impl<T: LeaseBackend + ?Sized> Drop for ClaimCancelGuard<'_, T> {
+            fn drop(&mut self) {
+                if let Some(c) = self.1.take() {
+                    self.0.stop_keeper_sync(&c);
+                }
+            }
+        }
+        let c = some_or!(self.try_claim_term_only(lid, url, ep, ttl).await? => return Ok(None));
+        let mut guard = ClaimCancelGuard(self, Some(c));
+        match self.publish_lease(guard.1.as_mut().unwrap()).await {
+            Ok(true) => Ok(guard.1.take()),
+            Ok(false) => {
+                let c = guard.1.take().unwrap();
+                self.stop_keeper_sync(&c);
+                let _ = self.revoke_lease(&c).await;
+                Ok(None)
+            }
+            Err(e) => {
+                let c = guard.1.take().unwrap();
+                self.stop_keeper_sync(&c);
+                let _ = self.revoke_lease(&c).await;
+                Err(e)
+            }
+        }
     }
     async fn renew_lease(&self, c: &mut ClaimedLease, ep: Epoch) -> R<bool>;
     fn fence_deadline(&self, _c: &ClaimedLease) -> Option<Instant> {

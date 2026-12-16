@@ -64,7 +64,7 @@ impl Osc {
         pub(crate) async fn get_wal(&self, path: &str) -> R<Option<B>> {
             let (obj, range) = some_or!(path.split_once('#') => return self.get(path).await);
             let (s, e) = frame_bounds(obj, range)?;
-            let raw = self.get_range(obj, s, e).await?;
+            let Some(raw) = self.get_range_opt(obj, s, e).await? else { return Ok(None); };
             bail_if!(raw.len() as u64 != e - s, cor(format!("short WAL archive range {path}")));
             Ok(Some(raw))
         }
@@ -82,7 +82,9 @@ async fn read_run<'a>(st: &Osc, m: &dyn Mcb, refs: &'a [Wref]) -> R<Vec<(&'a Wre
         ranges.push((s - base) as usize..(sp - base) as usize);
         end = sp;
     }
-    let raw = st.get_range(obj, base, end).await?;
+    let Some(raw) = st.get_range_opt(obj, base, end).await? else {
+        return Ok(refs.iter().map(|w| (w, None)).collect());
+    };
     bail_if!(raw.len() as u64 != end - base, cor(format!("short WAL archive read {obj}")));
     refs.iter().zip(ranges).map(|(w, r)| {
         bail_if!(raw[r.start - 4..r.start] != (r.len() as u32).to_be_bytes(), cor(format!("WAL archive length mismatch at {}", w.wal_seq)));

@@ -79,6 +79,10 @@ macro_rules! m {
 items! {
     const MAX_DEPTH: usize = 512;
     const MAX_EVAL_STRING_BYTES: usize = 16 << 20;
+    pub(crate) const MAX_EVAL_JSON_BYTES: usize = MAX_EVAL_STRING_BYTES;
+    const MAX_FN_ARGS_BYTES: usize = 32 << 20;
+    pub const MAX_BOUND_AST_BYTES: usize = 32 << 20;
+    const MAX_LIKE_WORK: usize = 16_000_000;
     const MAX_WIDE_DECIMAL_DIGITS: u64 = 256;
     const MAX_CACHE_KEY_BYTES: usize = 8 << 10;
     const DEF_COL: (Col, Co) = (Col::Utf8mb4Bin, Co::Default);
@@ -111,6 +115,23 @@ fns! {
     fn chk_str_len(len: usize, op: &str) -> DbResult<()> => iff!(len > MAX_EVAL_STRING_BYTES =>
         Err(DbError::QueryLimitExceeded(format!("{op} exceeds max string size ({MAX_EVAL_STRING_BYTES})")))
         => Ok(()));
+    pub(crate) fn chk_json_len(len: usize, op: &str) -> DbResult<()> => iff!(len > MAX_EVAL_JSON_BYTES =>
+        Err(DbError::QueryLimitExceeded(format!("{op} exceeds max JSON size ({MAX_EVAL_JSON_BYTES})")))
+        => Ok(()));
+    pub(crate) fn datum_ast_bytes(d: &Datum) -> usize => m! { d =>
+        D::String(s) | D::Enum(_, s) => s.len().saturating_add(32),
+        D::Bytes(b) => b.len().saturating_mul(2).saturating_add(32),
+        D::Jsonb(j) => j.as_bytes().len().saturating_mul(2).saturating_add(64),
+        D::WideDecimal(w) => (w.digits() as usize).saturating_add(32),
+        _ => 32,
+    };
+    fn datum_eval_bytes(d: &Datum) -> usize => m! { d =>
+        D::String(s) | D::Enum(_, s) => s.len().saturating_add(32),
+        D::Bytes(b) => b.len().saturating_add(32),
+        D::Jsonb(j) => j.as_bytes().len().saturating_add(32),
+        D::WideDecimal(w) => (w.digits() as usize).saturating_add(32),
+        _ => 32,
+    };
     fn chk_wdec(d: &BigDecimal, op: &str) -> DbResult<()> => iff!(d.digits() > MAX_WIDE_DECIMAL_DIGITS
         || d.fractional_digit_count().unsigned_abs() > MAX_WIDE_DECIMAL_DIGITS
         => Err(oor(format!("{op} numeric precision/scale exceeds limit ({MAX_WIDE_DECIMAL_DIGITS})")))
@@ -355,17 +376,145 @@ fn compile_like<T: Copy + PartialEq>(
     }
     out
 }
-fn like_loop<T: Copy + PartialEq>(t: &[T], p: &[LP<T>], eq: impl Fn(T, T) -> bool) -> bool {
-    let (mut ti, mut pi, mut sp, mut st) = (0, 0, None, 0);
-    while ti < t.len() {
-        m! { p.get(pi).copied() =>
-            Some(LP::One) => (ti, pi) = (ti + 1, pi + 1),
-            Some(LP::Lit(pc)) if eq(pc, t[ti]) => (ti, pi) = (ti + 1, pi + 1),
-            Some(LP::Any) => (sp, pi, st) = (Some(pi), pi + 1, ti),
-            _ => iff!(let Some(s) = sp => (pi, st, ti) = (s + 1, st + 1, st + 1) => return false),
+fn kmp_lps<T: Copy>(ndl: &[T], eq: &impl Fn(T, T) -> bool) -> Vec<usize> {
+    let m = ndl.len();
+    let mut lps = vec![0usize; m];
+    let (mut len, mut i) = (0usize, 1usize);
+    while i < m {
+        if eq(ndl[i], ndl[len]) {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            i += 1;
         }
     }
-    p[pi..].iter().all(|x| matches!(x, LP::Any))
+    lps
+}
+fn kmp_find_first<T: Copy>(hay: &[T], ndl: &[T], eq: &impl Fn(T, T) -> bool) -> Option<usize> {
+    let m = ndl.len();
+    if m == 0 { return Some(0); }
+    if m > hay.len() { return None; }
+    let lps = kmp_lps(ndl, eq);
+    let (mut hi, mut ni) = (0usize, 0usize);
+    while hi < hay.len() {
+        if eq(hay[hi], ndl[ni]) {
+            hi += 1;
+            ni += 1;
+            if ni == m { return Some(hi - m); }
+        } else if ni > 0 {
+            ni = lps[ni - 1];
+        } else {
+            hi += 1;
+        }
+    }
+    None
+}
+fn match_like_seg<T: Copy>(seg: &[LP<T>], slice: &[T], eq: &impl Fn(T, T) -> bool) -> bool {
+    seg.len() <= slice.len()
+        && seg.iter().zip(slice).all(|(pe, &te)| match pe {
+            LP::One => true,
+            LP::Lit(c) => eq(*c, te),
+            LP::Any => false,
+        })
+}
+fn like_loop_checked<T: Copy + PartialEq>(
+    t: &[T],
+    p: &[LP<T>],
+    eq: impl Fn(T, T) -> bool,
+) -> DbResult<bool> {
+    if !p.iter().any(|x| matches!(x, LP::Any)) {
+        return Ok(t.len() == p.len() && match_like_seg(p, t, &eq));
+    }
+    let segs: Vec<&[LP<T>]> = p.split(|x| matches!(x, LP::Any)).collect();
+    let (mut lo, mut hi) = (0usize, t.len());
+    if let Some(&s0) = segs.first() && !s0.is_empty() {
+        if s0.len() > hi || !match_like_seg(s0, &t[..s0.len()], &eq) {
+            return Ok(false);
+        }
+        lo = s0.len();
+    }
+    if segs.len() > 1 && let Some(&sl) = segs.last() && !sl.is_empty() {
+        if lo + sl.len() > hi || !match_like_seg(sl, &t[hi - sl.len()..hi], &eq) {
+            return Ok(false);
+        }
+        hi -= sl.len();
+    }
+    let mut work = 0usize;
+    for &seg in &segs[1..segs.len().saturating_sub(1)] {
+        if seg.is_empty() { continue; }
+        if lo + seg.len() > hi { return Ok(false); }
+        let mut best_off = 0usize;
+        let mut best_len = 0usize;
+        let mut cur_off = 0usize;
+        let mut cur_len = 0usize;
+        let mut has_one = false;
+        for (idx, item) in seg.iter().enumerate() {
+            match item {
+                LP::Lit(_) => {
+                    if cur_len == 0 { cur_off = idx; }
+                    cur_len += 1;
+                    if cur_len > best_len { (best_off, best_len) = (cur_off, cur_len); }
+                }
+                LP::One => { has_one = true; cur_len = 0; }
+                LP::Any => { cur_len = 0; }
+            }
+        }
+        if !has_one {
+            let lits: Vec<T> = seg.iter().filter_map(|x| match x { LP::Lit(c) => Some(*c), _ => None }).collect();
+            let Some(pos) = kmp_find_first(&t[lo..hi], &lits, &eq) else { return Ok(false); };
+            lo += pos + seg.len();
+            continue;
+        }
+        if best_len == 0 {
+            lo += seg.len();
+            continue;
+        }
+        let lits: Vec<T> = seg[best_off..best_off + best_len]
+            .iter()
+            .filter_map(|x| match x { LP::Lit(c) => Some(*c), _ => None })
+            .collect();
+        let m = lits.len();
+        let lps = kmp_lps(&lits, &eq);
+        let search_lo = lo + best_off;
+        let search_hi = hi - (seg.len() - best_off - best_len);
+        let hay = &t[search_lo..search_hi];
+        let (mut i, mut j, mut found) = (0usize, 0usize, None);
+        while i < hay.len() {
+            if eq(hay[i], lits[j]) {
+                i += 1;
+                j += 1;
+                if j == m {
+                    let cand = search_lo + (i - m) - best_off;
+                    let mut ok = true;
+                    for (k, pe) in seg.iter().enumerate() {
+                        if k >= best_off && k < best_off + best_len { continue; }
+                        work += 1;
+                        if work > MAX_LIKE_WORK {
+                            return Err(DbError::QueryLimitExceeded(
+                                "LIKE pattern evaluation exceeded CPU budget".into(),
+                            ));
+                        }
+                        if let LP::Lit(c) = pe && !eq(*c, t[cand + k]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok { found = Some(cand); break; }
+                    j = lps[j - 1];
+                }
+            } else if j > 0 {
+                j = lps[j - 1];
+            } else {
+                i += 1;
+            }
+        }
+        let Some(pos) = found else { return Ok(false); };
+        lo = pos + seg.len();
+    }
+    Ok(true)
 }
 impl CompiledLikePat {
     fns! {
@@ -377,20 +526,22 @@ impl CompiledLikePat {
                 pat: compile_like(pattern.chars(), ('_', '%', esc), |o, c|
                     iff!(ci => o.extend(c.to_lowercase().map(LP::Lit)) => o.push(LP::Lit(c)))), ci
             });
-        #[inline] pub fn matches(&self, text: &str) -> bool => {
+        #[inline] pub fn matches(&self, text: &str) -> bool =>
+            self.try_matches(text).unwrap_or(false);
+        #[inline] pub fn try_matches(&self, text: &str) -> DbResult<bool> => {
             let ch = |ci| -> Vec<char> { iff!(ci => text.chars().flat_map(char::to_lowercase)
                 .collect() => text.chars().collect()) };
             m! { self =>
-                Self::Ascii { pat, ci } if text.is_ascii() => like_loop(text.as_bytes(), pat,
+                Self::Ascii { pat, ci } if text.is_ascii() => like_loop_checked(text.as_bytes(), pat,
                     |a, b| iff!(*ci => a.eq_ignore_ascii_case(&b) => a == b)),
                 Self::Ascii { pat, ci } => {
                     let lo = |b: u8| iff!(*ci => (b as char).to_ascii_lowercase() => b as char);
                     let cvt = |&t: &LP<u8>| m! { t =>
                         LP::Lit(b) => LP::Lit(lo(b)), LP::Any => LP::Any, LP::One => LP::One,
                     };
-                    like_loop(&ch(*ci), &pat.iter().map(cvt).collect::<Vec<_>>(), |a, b| a == b)
+                    like_loop_checked(&ch(*ci), &pat.iter().map(cvt).collect::<Vec<_>>(), |a, b| a == b)
                 },
-                Self::Unicode { pat, ci } => like_loop(&ch(*ci), pat, |a, b| a == b),
+                Self::Unicode { pat, ci } => like_loop_checked(&ch(*ci), pat, |a, b| a == b),
             }
         };
     }
@@ -398,12 +549,17 @@ impl CompiledLikePat {
 fns! {
     pub fn sql_like_match(text: &str, pattern: &str, ci: bool) -> bool =>
         sql_like_match_escape(text, pattern, ci, Some('\\'));
-    pub fn sql_like_match_escape(text: &str, pat: &str, ci: bool, esc: Option<char>) -> bool => {
+    pub fn sql_like_match_escape(text: &str, pat: &str, ci: bool, esc: Option<char>) -> bool =>
+        sql_like_match_escape_checked(text, pat, ci, esc).unwrap_or(false);
+    pub(crate) fn sql_like_match_escape_checked(text: &str, pat: &str, ci: bool, esc: Option<char>) -> DbResult<bool> => {
+        if pat.len() > MAX_CACHE_KEY_BYTES {
+            return CompiledLikePat::compile(pat, ci, esc).try_matches(text);
+        }
         type Cache = moka::sync::Cache<(String, bool, Option<char>), Arc<CompiledLikePat>>;
         static CACHE: OnceLock<Cache> = OnceLock::new();
         let mk = || Arc::new(CompiledLikePat::compile(pat, ci, esc));
         CACHE.get_or_init(|| moka::sync::Cache::new(512)).get_with((pat.into(), ci, esc), mk)
-            .matches(text)
+            .try_matches(text)
     };
     fn resolve_plain_col(e: &Expr, s: &RowScope) -> Option<(usize, Col)> => {
         ret_if!(let Expr::Nested(i) = e => resolve_plain_col(i, s));
@@ -488,8 +644,10 @@ impl CompiledPred {
             Self::ColCmpCol { left, op, right, collation: c } => cmp(g(*left), g(*right), op, *c)?,
             Self::ColBetween { col, low, high, negated: n, collation: c } => nn(*col).is_some_and(
                 |v| (cmp_d(v, low, *c) != O::Less && cmp_d(v, high, *c) != O::Greater) ^ *n),
-            Self::ColLike { col, pat, negated: n } => nn(*col).is_some_and(|v|
-                v.as_str().map_or_else(|| pat.matches(&d_str(v)), |s| pat.matches(s)) ^ *n),
+            Self::ColLike { col, pat, negated: n } => match nn(*col) {
+                Some(v) => v.as_str().map_or_else(|| pat.try_matches(&d_str(v)), |s| pat.try_matches(s))? ^ *n,
+                None => false,
+            },
             Self::ColInSet { col, set, negated: n, collation: c } =>
                 set.eval(g(*col).unwrap_or(&D::Null), *n, *c).as_bool() == Some(true),
         })
@@ -704,6 +862,63 @@ fns! {
                 (Some(a), Some(b)) => cmp_str_with_collation(a, b, col), _ => a.cmp_sql(b),
             },
         };
+    /// R6-Q6: Strict total order for `slice::sort_by` / `select_nth_unstable_by` and window ordering.
+    /// Partitions heterogeneous `Datum` variants into disjoint canonical ranks so cross-variant
+    /// comparisons (`String` vs `Bytes` vs `Enum` vs `Jsonb`) can never form 3-cycles.
+    #[inline] pub fn cmp_datum_sort(a: &Datum, b: &Datum, col: Collation) -> Ordering => {
+        #[inline]
+        fn rank(d: &Datum) -> u8 {
+            match d {
+                D::Null => 0,
+                D::Jsonb(j) if j.as_ref().tag() == 0 => 1,
+                D::Bool(_) | D::Int64(_) | D::UInt64(_) | D::Float64(_) | D::Decimal(_)
+                | D::WideDecimal(_) => 2,
+                D::Jsonb(j) if matches!(j.as_ref().tag(), 1..=5) => 2,
+                D::String(_) => 3,
+                D::Enum(..) => 4,
+                D::Jsonb(j) if j.as_ref().tag() == 6 => 5,
+                D::Bytes(_) => 6,
+                D::Date(_) => 7,
+                D::Timestamp(_) => 8,
+                D::Jsonb(_) => 9,
+            }
+        }
+        let (ra, rb) = (rank(a), rank(b));
+        if ra != rb { return ra.cmp(&rb); }
+        m! { (a, b) =>
+            (D::String(x), D::String(y)) => cmp_str_with_collation(x, y, col),
+            (D::Enum(oa, la), D::Enum(ob, lb)) => oa.cmp(ob).then_with(|| cmp_str_with_collation(la, lb, col)),
+            (D::Bytes(x), D::Bytes(y)) => x.cmp(y),
+            _ => a.cmp_sql(b),
+        }
+    };
+    /// R6-Q4 / R6-D1: Track per-column variant bitmask and return `true` only when a column
+    /// genuinely contains cross-variant combinations whose SQL equality differs from `EqKey`.
+    /// Homogeneous `Bytes` or `Jsonb` columns stay on the O(N) `EqKey` hash path.
+    #[inline] pub fn update_exact_col_flags(
+        row: &[Datum], cols: &[Collation], flags: &mut Vec<u8>,
+    ) -> bool => {
+        if flags.len() < row.len() { flags.resize(row.len(), 0); }
+        let mut hit = false;
+        for (i, d) in row.iter().enumerate() {
+            match d {
+                D::Bytes(_) => flags[i] |= 1,
+                D::Enum(..) => flags[i] |= 2,
+                D::Jsonb(_) => flags[i] |= 4,
+                D::String(_) => flags[i] |= 8,
+                _ => {}
+            }
+            let m = flags[i];
+            let c = cols.get(i).copied().unwrap_or(Col::Utf8mb4Bin);
+            if ((m & 1) != 0 && (m & (2 | 4)) != 0)
+                || (c.normalizes_keys()
+                    && (((m & 1) != 0 && (m & 8) != 0) || ((m & 4) != 0 && (m & (2 | 8)) != 0)))
+            {
+                hit = true;
+            }
+        }
+        hit
+    };
     #[inline] pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation =>
         expr_ci(expr, scope).0;
     pub fn bind_params_in_expr(e: &mut Expr, p: &[Datum], cur: &mut usize) -> DbResult<()> =>
@@ -788,6 +1003,7 @@ pub fn expr_collation_info(expr: &Expr, scope: &RowScope) -> (Collation, Coercib
     }
 }
 pub fn bind_params<T: VisitMut>(t: &mut T, params: &[Datum], cur: &mut usize) -> DbResult<()> {
+    let mut bound_bytes = 0usize;
     let res = visit_expressions_mut(t, |e| {
         if let Expr::Value(vw) = e
             && let Value::Placeholder(p) = &vw.value
@@ -808,6 +1024,12 @@ pub fn bind_params<T: VisitMut>(t: &mut T, params: &[Datum], cur: &mut usize) ->
                 ))
             };
             ret_if!(idx >= params.len() => ControlFlow::Break(m()));
+            bound_bytes = bound_bytes.saturating_add(datum_ast_bytes(&params[idx]));
+            if bound_bytes > MAX_BOUND_AST_BYTES {
+                return ControlFlow::Break(DbError::QueryLimitExceeded(format!(
+                    "bound parameter AST size exceeds limit ({MAX_BOUND_AST_BYTES} bytes)"
+                )));
+            }
             *e = datum_to_ast_expr(&params[idx]);
         }
         ControlFlow::Continue(())
@@ -996,9 +1218,9 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             let hit = iff!(col == Col::MysqlGeneralCi && !(ts.is_ascii() && ps.is_ascii()) => {
                 let gw = crate::collations::general_weight;
                 let txt: Vec<char> = ts.chars().map(gw).collect();
-                let pat = compile_like(ps.chars(), ('_', '%', esc), |o, c| o.push(LP::Lit(c)));
-                like_loop(&txt, &pat, |a, b| gw(a) == b)
-            } => sql_like_match_escape(&ts, &ps, ci, esc));
+                let pat = compile_like(ps.chars(), ('_', '%', esc), |o, c| o.push(LP::Lit(gw(c))));
+                like_loop_checked(&txt, &pat, |a, b| a == b)?
+            } => sql_like_match_escape_checked(&ts, &ps, ci, esc)?);
             Ok(D::Bool(hit ^ *negated))
         },
         Expr::Convert { expr, charset: Some(cs), .. }
@@ -1125,7 +1347,16 @@ pub fn eval_binary_datum(
             let est = id(&a) - id(&b);
             ret_if!(est > 22 => Err(oor("DIV result out of range")));
             ret_if!(est < -1 => Ok(D::Int64(0)));
-            let q = (a / b).with_scale_round(0, RM::Down);
+            let (mut ai, sa) = a.into_bigint_and_exponent();
+            let (mut bi, sb) = b.into_bigint_and_exponent();
+            let diff = i128::from(sa) - i128::from(sb);
+            let pow10 = |n: u32| bigdecimal::num_bigint::BigInt::from(10u8).pow(n);
+            if diff > 0 {
+                bi *= pow10(u32::try_from(diff).map_err(|_| oor("DIV result out of range"))?);
+            } else if diff < 0 {
+                ai *= pow10(u32::try_from(-diff).map_err(|_| oor("DIV result out of range"))?);
+            }
+            let q = ai / bi;
             q.to_i64().map(D::Int64).or_else(|| q.to_u64().map(D::UInt64))
                 .ok_or_else(|| oor("DIV result out of range"))
         },
@@ -1273,7 +1504,19 @@ fns! {
         };
         if let D::WideDecimal(d) = a {
             chk_wdec(d, "ROUND")?;
-            return Ok(D::WideDecimal(d.with_scale_round(dp.clamp(-65, 65), RM::HalfUp)));
+            let id = d.digits() as i128 - i128::from(d.fractional_digit_count());
+            if dp < 0 && -i128::from(dp) > id {
+                return Ok(D::Decimal(Decimal::ZERO));
+            }
+            let max_d = MAX_WIDE_DECIMAL_DIGITS as i64;
+            let clamped = if dp >= 0 {
+                dp.min(d.fractional_digit_count().max(0)).min(max_d)
+            } else {
+                dp.max(-max_d)
+            };
+            let rounded = d.with_scale_round(clamped, RM::HalfUp);
+            let out = if clamped < 0 { rounded.with_scale(0) } else { rounded };
+            return Ok(D::exact_decimal(out));
         }
         if let Some(d) = a.as_decimal() {
             return Ok(iff!(dp >= 0 =>
@@ -1315,7 +1558,11 @@ fns! {
     };
 }
 fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
-    let mk_jb = |v: Jv| Jsonb::try_from_serde_value(&v).map(D::Jsonb);
+    let mk_jb = |v: Jv| -> DbResult<D> {
+        let j = Jsonb::try_from_serde_value(&v)?;
+        chk_json_len(j.as_bytes().len(), n)?;
+        Ok(D::Jsonb(j))
+    };
     m! { n =>
         "JSON_SEARCH" => mysql::json_search(args),
         "JSON_QUOTE" => m! { args => [D::Null] => Ok(D::Null),
@@ -1345,9 +1592,11 @@ fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
             req_args(args, 2, n)?;
             ret_if!(args.len() == 2 => eval_json_arrow(&args[0], &args[1], false));
             ret_if!(args.iter().any(D::is_null));
-            let mut out = Vec::new();
+            let (mut out, mut total_bytes) = (Vec::new(), 0usize);
             for p in &args[1..] {
                 if let D::Jsonb(j) = eval_json_arrow(&args[0], p, false)? {
+                    total_bytes = total_bytes.saturating_add(j.as_bytes().len());
+                    chk_json_len(total_bytes, n)?;
                     let wc = datum_json_path(p).is_ok_and(|jp| jp.has_wildcard);
                     m! { j.as_ref().to_serde_value() =>
                         Jv::Array(a) if wc => out.extend(a), v => out.push(v),
@@ -1380,8 +1629,10 @@ fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
             ret_if!(args[0].is_null() || pairs.iter().any(|p| p[0].is_null()));
             pairs.iter().try_fold(datum_to_jsonb(&args[0])?, |d, [p, v]| {
                 let (p, v) = (datum_json_path(p)?, datum_to_jsonb_value(v));
-                m! { n => "JSON_SET" => d.json_set(&p, &v), "JSON_INSERT" => d.json_insert(&p, &v),
-                    "JSON_REPLACE" => d.json_replace(&p, &v), _ => d.json_array_append(&p, &v) }
+                let next = m! { n => "JSON_SET" => d.json_set(&p, &v), "JSON_INSERT" => d.json_insert(&p, &v),
+                    "JSON_REPLACE" => d.json_replace(&p, &v), _ => d.json_array_append(&p, &v) }?;
+                chk_json_len(next.as_bytes().len(), n)?;
+                Ok(next)
             }).map(D::Jsonb)
         },
         "JSON_REMOVE" => {
@@ -1396,8 +1647,10 @@ fn eval_json_fn(n: &str, args: &[D]) -> DbResult<D> {
             args[1..].iter().try_fold(init, |acc, p| -> DbResult<Option<Jsonb>> {
                 ret_if!(p.is_null() => Ok(None));
                 let q = as_jsonb(p)?.into_owned();
-                Ok(iff!(q.as_ref().object_len().is_some()
-                    => acc.map(|c| c.try_json_merge_patch(&q)).transpose()? => Some(q)))
+                let merged = iff!(q.as_ref().object_len().is_some()
+                    => acc.map(|c| c.try_json_merge_patch(&q)).transpose()? => Some(q));
+                if let Some(ref j) = merged { chk_json_len(j.as_bytes().len(), n)?; }
+                Ok(merged)
             }).map(|o| o.map_or(D::Null, D::Jsonb))
         },
         "JSON_CONTAINS" => bin_nn(args, n, |t, c| {
@@ -1461,7 +1714,18 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
             return ae.iter().try_fold(D::Null, |a, &e| iff!(a.is_null() => ev(e) => Ok(a))),
         _ => {},
     }
-    let args: Vec<D> = ae.iter().copied().map(ev).collect::<DbResult<_>>()?;
+    let mut args = Vec::with_capacity(ae.len());
+    let mut arg_bytes = 0usize;
+    for &e in &ae {
+        let v = ev(e)?;
+        arg_bytes = arg_bytes.saturating_add(datum_eval_bytes(&v));
+        if arg_bytes > MAX_FN_ARGS_BYTES {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "{name} arguments exceed max memory ({MAX_FN_ARGS_BYTES} bytes)"
+            )));
+        }
+        args.push(v);
+    }
     let micros = || {
         crate::qos::STATEMENT_MICROS
             .try_with(|&u| u)

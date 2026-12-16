@@ -109,6 +109,13 @@ impl WalSegment {
                 let v3 = WalWire(self.writer_epoch, self.wal_seq, self.min_ts, self.max_ts, self.commit_unix_ms, self.is_fence_marker, &self.records, &self.dropped_tenants);
                 (MAGICS[2], bincode::serialize(&v3).map_err(|e| int_err(format!("wal v3: {e}")))?)
             };
+            bail_if!(
+                raw.len() > MAX_LZ4_DECOMPRESS_BYTES,
+                E::QueryLimitExceeded(format!(
+                    "wal segment uncompressed size {} exceeds limit {MAX_LZ4_DECOMPRESS_BYTES}",
+                    raw.len()
+                ))
+            );
             Ok(frame_crc(magic, &lz4_flex::compress_prepend_size(&raw)))
         }
         pub fn decode(data: &[u8]) -> R<Self> {

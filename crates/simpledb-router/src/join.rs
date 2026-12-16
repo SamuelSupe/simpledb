@@ -277,7 +277,8 @@ impl DistributedRuntime {
         ts: u64,
         pref: ReadPreference,
         staged: Option<&StagedMap>,
-    ) -> DbResult<(ExecutionOutput, Vec<Collation>)> {
+        project_order: bool,
+    ) -> DbResult<(ExecutionOutput, Vec<Collation>, usize)> {
         let scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?;
         let lc = scan.metadata(&left.schema);
         let mut probe = Input::new(left, scan, ts, pref, staged)?;
@@ -317,9 +318,12 @@ impl DistributedRuntime {
             sql,
             params,
             ts,
+            project_order,
         )?;
+        let hidden_order = op.hidden_order_cols();
         if op.done() {
-            return op.finish();
+            let (out, colls) = op.finish()?;
+            return Ok((out, colls, hidden_order));
         }
         let mut spill = None;
         if let Some(mut build) = build {
@@ -355,6 +359,7 @@ impl DistributedRuntime {
                 op.probe(&index, &page)?;
             }
         }
-        op.finish()
+        let (out, colls) = op.finish()?;
+        Ok((out, colls, hidden_order))
     }
 }

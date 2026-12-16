@@ -193,7 +193,7 @@ helpers! {
     };
     fn clamp_to(t: &TenantContext, a: Option<u64>, b: Option<u64>) -> Duration =>
         Duration::from_millis([a, b].into_iter().flatten().filter(|&m| m > 0)
-            .fold(t.quota.max_query_timeout_ms.max(1), u64::min));
+            .fold(t.quota.max_query_timeout_ms.clamp(1, 86_400_000), u64::min));
     fn remaining_time(dl: Instant) -> DbResult<Duration> =>
         Some(dl.saturating_duration_since(Instant::now()))
             .filter(|r| !r.is_zero()).ok_or_else(to_err);
@@ -233,7 +233,10 @@ impl SqlEngine {
         let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms));
         let cfg = (id, blob_inline, wt);
-        let plans = moka::sync::Cache::builder().max_capacity(8_192).build();
+        let plans = moka::sync::Cache::builder()
+            .weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
+            .max_capacity(64 << 20)
+            .build();
         let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new(), Arc::default());
         Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
     };
@@ -246,6 +249,10 @@ impl SqlEngine {
     @s pub fn tenant_mem_counter(tid: TenantId) -> Arc<AtomicU64> => self.tmem.counter_for(tid);
     @s pub fn cancel_tenant_index_jobs(tid: TenantId) => for e in self.jobs.iter() {
         if e.tenant_id == tid { e.cancel.store(true, std::sync::atomic::Ordering::Release); }
+    };
+    @s pub fn remove_tenant_sessions(tid: TenantId) => {
+        self.prep.retain(|(t, _, _), _| *t != tid);
+        self.sessions.remove_tenant(tid);
     };
     @s pub fn remove_tenant_state(tid: TenantId) => {
         self.cancel_tenant_index_jobs(tid);
@@ -279,13 +286,26 @@ impl SqlEngine {
     };
     @s fn store_prep(t: &TenantContext, db: &str, name: Option<String>, sql: String,
         plan: Arc<CachedPlan>) -> DbResult<PreparedStmtInfo> => {
+        const MAX_PREP_BYTES_PER_TENANT: usize = 16 << 20;
         let id = name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| short_id("ps_", 12));
         let (key, tid) = (pkey(t, &id), t.tenant_id);
-        let over = !self.prep.contains_key(&key)
-            && self.prep.iter().filter(|e| e.key().0 == tid).count() >= MAX_PREP;
+        let (mut cnt, mut bytes) = (0usize, 0usize);
+        let replacing = self.prep.contains_key(&key);
+        for e in self.prep.iter() {
+            if e.key().0 == tid {
+                cnt += 1;
+                if e.key() != &key {
+                    bytes = bytes.saturating_add(e.value().2.len().saturating_add(256));
+                }
+            }
+        }
+        let over = !replacing && cnt >= MAX_PREP;
         let (s, pc) = (&t.tenant_slug, plan.0.statements.first().map_or(0, count_placeholders));
         let m = format!("tenant '{s}' exceeded max prepared statements ({MAX_PREP})");
         ret!(err over => E::QueryLimitExceeded(m));
+        let new_bytes = bytes.saturating_add(sql.len().saturating_add(256));
+        let bm = format!("tenant '{s}' exceeded max prepared statement memory ({MAX_PREP_BYTES_PER_TENANT} bytes)");
+        ret!(err new_bytes > MAX_PREP_BYTES_PER_TENANT => E::QueryLimitExceeded(bm));
         let e = PreparedStmtEntry(id, db.into(), sql, plan, pc, now_unix_secs(), 0u64.into());
         let info = e.info();
         self.prep.insert(key, Arc::new(e));
@@ -359,6 +379,10 @@ impl SqlEngine {
         }
     };
     @s fn parse_cached(sql: &str) -> DbResult<Arc<CachedPlan>> => {
+        const MAX_CACHED_PLAN_SQL_BYTES: usize = 16_384;
+        if sql.len() > MAX_CACHED_PLAN_SQL_BYTES {
+            return Ok(cached_plan(crate::parser::parse_mysql_sql(sql)?));
+        }
         let id = self.cfg.0;
         let hit = TLS_PLAN_CACHE.with(|c| {
             c.borrow().iter().find(|x| x.0 == id && x.1.as_ref() == sql).map(|x| x.2.clone())
@@ -381,9 +405,6 @@ impl SqlEngine {
     @s fn empty_ok() -> ExecutionOutput => ExecutionOutput::empty_ok(self.eng.visible_lsn());
     @s fn begin_eph(t: &TenantContext, iso: IsolationLevel) -> DbResult<EphemeralTxGuard<'_>> =>
         Ok(EphemeralTxGuard::new(&self.txn, self.txn.begin_ephemeral(t, iso, false)?));
-    @f async fn with_session<T>(
-        t: &TenantContext, sid: Option<uuid::Uuid>, f: impl Future<Output = DbResult<T>>
-    ) -> DbResult<T> => self.with_session_to(t, sid, clamp_to(t, None, None), f).await;
     @f async fn with_session_to<T>(
         t: &TenantContext, sid: Option<uuid::Uuid>, to: Duration, f: impl Future<Output = DbResult<T>>
     ) -> DbResult<T> => match sid {
@@ -635,7 +656,8 @@ impl SqlEngine {
                 let (is_rd, snap) = (rd.is_some(), rd.unwrap_or_else(|| txm.pin_read_snapshot()));
                 let lsn = snap.read_ts();
                 let fast = if let Some(tpl) = &plan.2 {
-                    let (c, m, dl) = (&self.cat, &self.tmem, Instant::now() + to);
+                    let now = Instant::now();
+                    let (c, m, dl) = (&self.cat, &self.tmem, now.checked_add(to).unwrap_or(now));
                     let f = execute_fast_read(tpl, e, c, m, t, db, lsn, p, dl);
                     let ep = e.tenant_catalog_meta(tid).0;
                     if tpl.needs_async_timeout(to, tid, db, ep) { with_timeout(to, f).await? }

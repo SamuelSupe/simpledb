@@ -20,7 +20,8 @@ pub mod triggers;
 pub mod unnest;
 pub mod window;
 pub use dist_plan::{
-    DistributedPlan, ShuffleJoinType, SortLimit, eval_range_bound_sql, plan_distributed_sql,
+    DistributedPlan, ShuffleJoinType, SortLimit, eval_range_bound_sql, is_internal_gidx_table,
+    plan_distributed_sql,
 };
 pub use engine::{PreparedStmtInfo, QueryRequestOpts, SqlEngine};
 pub use executor::ExecutionOutput;
