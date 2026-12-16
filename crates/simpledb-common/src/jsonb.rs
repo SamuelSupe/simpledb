@@ -13,34 +13,15 @@ const STATIC_TAGS: [u8; 3] = [TAG_NULL, TAG_FALSE, TAG_TRUE];
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Jsonb(Bytes);
 #[derive(Debug, Clone, Copy)]
-pub enum JsonbRef<'a> {
-    InlineNull,
-    InlineFalse,
-    InlineTrue,
-    InlineInt32(i32),
-    Slice(&'a [u8]),
-}
+pub enum JsonbRef<'a> { InlineNull, InlineFalse, InlineTrue, InlineInt32(i32), Slice(&'a [u8]) }
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticJsonbRef<'a>(pub JsonbRef<'a>);
 impl_ord_by!(SemanticJsonbRef<'_>, |a, b| a.0.cmp_json(&b.0));
-impl Hash for SemanticJsonbRef<'_> {
-    fn hash<H: Hasher>(&self, s: &mut H) {
-        self.0.hash_semantic(s);
-    }
-}
+impl Hash for SemanticJsonbRef<'_> { fn hash<H: Hasher>(&self, s: &mut H) { self.0.hash_semantic(s); } }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PathSegment {
-    Field(String),
-    Index(usize),
-    WildcardArray,
-    WildcardObject,
-}
+pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct JsonPath {
-    pub raw: String,
-    pub segments: Vec<PathSegment>,
-    pub has_wildcard: bool,
-}
+pub struct JsonPath { pub raw: String, pub segments: Vec<PathSegment>, pub has_wildcard: bool }
 def_fns! {
     fn depth_err() -> DbError { DbError::InvalidJson("jsonb exceeds max depth".into()) }
     // BUG-50: parse 4 ASCII hex digits safely without slicing mid-UTF-8 char boundary.
@@ -61,47 +42,24 @@ def_fns! {
     fn merge_patch_ref(target: JsonbRef<'_>, patch: JsonbRef<'_>, depth: usize) -> DbResult<Jsonb> { let cap = match (target, patch) { (JsonbRef::Slice(a), JsonbRef::Slice(b)) => node_len(a).saturating_add(node_len(b)), (JsonbRef::Slice(a), _) | (_, JsonbRef::Slice(a)) => node_len(a), _ => 16 }; let mut out = BytesMut::with_capacity(cap.min(1 << 20)); merge_patch_into(target, patch, depth, &mut out)?; Ok(Jsonb(out.freeze())) }
 }
 fn parse_quoted_key(s: &str, i: &mut usize) -> Result<String, &'static str> {
-    let (b, mut k) = (s.as_bytes(), String::new());
-    *i += 1;
-    while let Some(&c) = b.get(*i) {
-        if c == b'"' {
-            *i += 1;
-            return Ok(k);
-        }
-        if c != b'\\' {
-            let ch = s[*i..].chars().next().unwrap();
-            k.push(ch);
-            *i += ch.len_utf8();
-            continue;
-        }
+    let (b, mut k) = (s.as_bytes(), String::new()); *i += 1; while let Some(&c) = b.get(*i) {
+        if c == b'"' { *i += 1; return Ok(k); }
+        if c != b'\\' { let ch = s[*i..].chars().next().unwrap(); k.push(ch); *i += ch.len_utf8(); continue; }
         *i += 1;
         // BUG-50: strict JSON escapes + safe hex4 + UTF-16 surrogate pairs.
         let ch = match *b.get(*i).ok_or("unterminated escape in JSON path")? {
             b'u' => {
-                let u1 = parse_hex4(b, *i + 1).ok_or("invalid \\uXXXX escape")?;
-                *i += 5;
-                let cp = if (0xD800..=0xDBFF).contains(&u1) {
-                    ensure!(b.get(*i..*i + 2) == Some(b"\\u") => "unpaired high surrogate");
-                    let u2 = parse_hex4(b, *i + 2)
-                        .filter(|u| (0xDC00..=0xDFFF).contains(u))
-                        .ok_or("invalid low surrogate")?;
-                    *i += 6;
-                    0x10000 + ((u32::from(u1) - 0xD800) << 10) + (u32::from(u2) - 0xDC00)
-                } else {
-                    u32::from(u1)
-                };
-                char::from_u32(cp).ok_or("invalid \\uXXXX escape")?
+                let u1 = parse_hex4(b, *i + 1).ok_or("invalid \\uXXXX escape")?; *i += 5; let cp = if (0xD800..=0xDBFF).contains(&u1) {
+                    ensure!(b.get(*i..*i + 2) == Some(b"\\u") => "unpaired high surrogate"); let u2 = parse_hex4(b, *i + 2)
+                        .filter(|u| (0xDC00..=0xDFFF).contains(u)).ok_or("invalid low surrogate")?;
+                    *i += 6; 0x10000 + ((u32::from(u1) - 0xD800) << 10) + (u32::from(u2) - 0xDC00)
+                } else { u32::from(u1) }; char::from_u32(cp).ok_or("invalid \\uXXXX escape")?
             }
             e => {
-                *i += 1;
-                let p = b"nrtbf\"\\/"
-                    .iter()
-                    .position(|&x| x == e)
-                    .ok_or("invalid escape sequence in JSON path")?;
+                *i += 1; let p = b"nrtbf\"\\/".iter().position(|&x| x == e).ok_or("invalid escape sequence in JSON path")?;
                 b"\n\r\t\x08\x0c\"\\/"[p] as char
             }
-        };
-        k.push(ch);
+        }; k.push(ch);
     }
     Err("unclosed quoted key in JSON path")
 }
@@ -110,74 +68,34 @@ impl JsonPath {
         pub fn normalized_inverted_path(&self) -> String { let mut out = String::from("$"); for seg in &self.segments { match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*") } } out }
     }
     pub fn parse(raw: &str) -> DbResult<Self> {
-        let (s, bad) = (raw.trim(), |m: &str| {
-            DbError::InvalidJson(format!("{m}: {raw}"))
-        });
+        let (s, bad) = (raw.trim(), |m: &str| { DbError::InvalidJson(format!("{m}: {raw}")) });
         ensure!(s.starts_with('$') => bad("JSON path must start with '$'"));
-        let (bytes, mut i, mut segments, mut has_wildcard) = (s.as_bytes(), 1, Vec::new(), false);
-        while i < bytes.len() {
+        let (bytes, mut i, mut segments, mut has_wildcard) = (s.as_bytes(), 1, Vec::new(), false); while i < bytes.len() {
             let seg = match bytes[i] {
                 b'.' => {
-                    i += 1;
-                    match bytes
-                        .get(i)
-                        .copied()
-                        .ok_or_else(|| bad("trailing '.' in JSON path"))?
+                    i += 1; match bytes.get(i).copied().ok_or_else(|| bad("trailing '.' in JSON path"))?
                     {
-                        b'*' => {
-                            (has_wildcard, i) = (true, i + 1);
-                            PathSegment::WildcardObject
-                        }
-                        b'"' => PathSegment::Field(parse_quoted_key(s, &mut i).map_err(bad)?),
-                        _ => {
-                            let end = i + s[i..].find(['.', '[']).unwrap_or(s.len() - i);
-                            ensure!(end > i => bad("empty field segment in JSON path"));
-                            let f = s[i..end].into();
-                            i = end;
-                            PathSegment::Field(f)
+                        b'*' => { (has_wildcard, i) = (true, i + 1); PathSegment::WildcardObject }
+                        b'"' => PathSegment::Field(parse_quoted_key(s, &mut i).map_err(bad)?), _ => {
+                            let end = i + s[i..].find(['.', '[']).unwrap_or(s.len() - i); ensure!(end > i => bad("empty field segment in JSON path"));
+                            let f = s[i..end].into(); i = end; PathSegment::Field(f)
                         }
                     }
                 }
                 b'[' => {
-                    let st = i + 1;
-                    let rel = s[st..]
-                        .find(']')
-                        .ok_or_else(|| bad("unclosed '[' in JSON path"))?;
-                    let inn = s[st..st + rel].trim();
-                    i = st + rel + 1;
-                    if inn == "*" {
-                        has_wildcard = true;
-                        PathSegment::WildcardArray
-                    } else {
-                        let e = |_| bad(&format!("invalid array index '{inn}'"));
-                        PathSegment::Index(inn.parse().map_err(e)?)
-                    }
+                    let st = i + 1; let rel = s[st..].find(']').ok_or_else(|| bad("unclosed '[' in JSON path"))?;
+                    let inn = s[st..st + rel].trim(); i = st + rel + 1;
+                    if inn == "*" { has_wildcard = true; PathSegment::WildcardArray } else { let e = |_| bad(&format!("invalid array index '{inn}'")); PathSegment::Index(inn.parse().map_err(e)?) }
                 }
-                o => {
-                    return Err(bad(&format!(
-                        "unexpected char '{}' in JSON path",
-                        o as char
-                    )));
-                }
-            };
-            segments.push(seg);
+                o => { return Err(bad(&format!("unexpected char '{}' in JSON path", o as char))); }
+            }; segments.push(seg);
         }
-        Ok(Self {
-            raw: s.into(),
-            segments,
-            has_wildcard,
-        })
+        Ok(Self { raw: s.into(), segments, has_wildcard })
     }
 }
 pub type JsonLeaf = (String, CanonicalJsonVal);
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CanonicalJsonVal {
-    Null,
-    Bool(bool),
-    Number(CanonicalNum),
-    String(String),
-    Container,
-}
+pub enum CanonicalJsonVal { Null, Bool(bool), Number(CanonicalNum), String(String), Container }
 impl CanonicalJsonVal {
     def_fns! {
         pub fn number(v: f64) -> Self { Self::Number(CanonicalNum::from_f64(v)) }
@@ -189,38 +107,23 @@ impl CanonicalJsonVal {
 macro_rules! def_jsonb_iter {
     ($name:ident, $item:ty, |$s:ident, $c:ident, $i:ident| $body:expr) => {
         #[derive(Clone, Copy)]
-        pub struct $name<'a> {
-            slice: &'a [u8],
-            count: usize,
-            idx: usize,
-        }
+        pub struct $name<'a> { slice: &'a [u8], count: usize, idx: usize }
         impl<'a> Iterator for $name<'a> {
             type Item = $item;
             #[inline]
             fn next(&mut self) -> Option<Self::Item> {
-                (self.idx < self.count).then(|| {
-                    let ($s, $c, $i) = (self.slice, self.count, self.idx);
-                    self.idx += 1;
-                    $body
-                })
+                (self.idx < self.count).then(|| { let ($s, $c, $i) = (self.slice, self.count, self.idx); self.idx += 1; $body })
             }
             #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                let r = self.count - self.idx;
-                (r, Some(r))
-            }
+            fn size_hint(&self) -> (usize, Option<usize>) { let r = self.count - self.idx; (r, Some(r)) }
         }
         impl ExactSizeIterator for $name<'_> {}
     };
 }
 def_jsonb_iter!(JsonbObjectIter, (&'a str, JsonbRef<'a>), |s, c, i| (
-    std::str::from_utf8(object_key_at(s, i)).unwrap_or(""),
-    decode_val_entry(s, 9 + c * 8 + i * 5)
+    std::str::from_utf8(object_key_at(s, i)).unwrap_or(""), decode_val_entry(s, 9 + c * 8 + i * 5)
 ));
-def_jsonb_iter!(JsonbArrayIter, JsonbRef<'a>, |s, _c, i| decode_val_entry(
-    s,
-    9 + i * 5
-));
+def_jsonb_iter!(JsonbArrayIter, JsonbRef<'a>, |s, _c, i| decode_val_entry(s, 9 + i * 5));
 impl Jsonb {
     def_fns! {
         pub fn null() -> Self { Self(Bytes::from_static(&STATIC_TAGS[..1])) }
@@ -248,15 +151,10 @@ impl Jsonb {
         pub fn try_json_merge_patch(&self, patch: &Jsonb) -> DbResult<Jsonb> { merge_patch_ref(self.as_ref(), patch.as_ref(), 0) }
     }
 }
-impl Serialize for Jsonb {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.as_ref().serialize(s)
-    }
-}
+impl Serialize for Jsonb { fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.as_ref().serialize(s) } }
 impl<'de> Deserialize<'de> for Jsonb {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Jsonb::try_from_serde_value(&serde_json::Value::deserialize(d)?)
-            .map_err(serde::de::Error::custom)
+        Jsonb::try_from_serde_value(&serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 impl<'a> JsonbRef<'a> {
@@ -293,68 +191,35 @@ impl<'a> JsonbRef<'a> {
     }
     pub fn contains(&self, cand: &JsonbRef<'_>) -> bool {
         match (self.tag(), cand.tag()) {
-            (TAG_OBJECT, TAG_OBJECT) => cand
-                .object_iter()
-                .all(|(k, cv)| self.get_field(k).is_some_and(|tv| tv.contains(&cv))),
-            (TAG_ARRAY, TAG_ARRAY)
-                if self.array_iter().len() > 8 && cand.array_iter().len() > 8 =>
-            {
-                let set: HashSet<_> = self.array_iter().map(SemanticJsonbRef).collect();
-                let cont: Vec<_> = self
-                    .array_iter()
-                    .filter(|t| matches!(t.tag(), TAG_OBJECT | TAG_ARRAY))
-                    .collect();
+            (TAG_OBJECT, TAG_OBJECT) => cand.object_iter().all(|(k, cv)| self.get_field(k).is_some_and(|tv| tv.contains(&cv))), (TAG_ARRAY, TAG_ARRAY)
+                if self.array_iter().len() > 8 && cand.array_iter().len() > 8 => {
+                let set: HashSet<_> = self.array_iter().map(SemanticJsonbRef).collect(); let cont: Vec<_> = self
+                    .array_iter().filter(|t| matches!(t.tag(), TAG_OBJECT | TAG_ARRAY)).collect();
                 cand.array_iter().all(|ce| {
                     set.contains(&SemanticJsonbRef(ce))
-                        || cont.iter().any(|t| {
-                            (t.tag() == TAG_ARRAY || ce.tag() == TAG_OBJECT) && t.contains(&ce)
-                        })
+                        || cont.iter().any(|t| { (t.tag() == TAG_ARRAY || ce.tag() == TAG_OBJECT) && t.contains(&ce) })
                 })
             }
-            (TAG_ARRAY, TAG_ARRAY) => cand
-                .array_iter()
-                .all(|ce| self.array_iter().any(|t| t.contains(&ce))),
-            (TAG_ARRAY, _) => self.array_iter().any(|t| t.contains(cand)),
-            _ => self.cmp_json(cand) == Ordering::Equal,
+            (TAG_ARRAY, TAG_ARRAY) => cand.array_iter().all(|ce| self.array_iter().any(|t| t.contains(&ce))),
+            (TAG_ARRAY, _) => self.array_iter().any(|t| t.contains(cand)), _ => self.cmp_json(cand) == Ordering::Equal,
         }
     }
     pub fn overlaps(&self, o: &JsonbRef<'_>) -> bool {
-        let eq = |a: JsonbRef<'_>, b: JsonbRef<'_>| a.cmp_json(&b) == Ordering::Equal;
-        match (self.tag(), o.tag()) {
+        let eq = |a: JsonbRef<'_>, b: JsonbRef<'_>| a.cmp_json(&b) == Ordering::Equal; match (self.tag(), o.tag()) {
             (TAG_ARRAY, TAG_ARRAY) if self.array_iter().len() > 8 && o.array_iter().len() > 8 => {
-                let set: HashSet<_> = o.array_iter().map(SemanticJsonbRef).collect();
-                self.array_iter()
-                    .any(|ae| set.contains(&SemanticJsonbRef(ae)))
+                let set: HashSet<_> = o.array_iter().map(SemanticJsonbRef).collect(); self.array_iter().any(|ae| set.contains(&SemanticJsonbRef(ae)))
             }
-            (TAG_ARRAY, TAG_ARRAY) => self
-                .array_iter()
-                .any(|ae| o.array_iter().any(|be| eq(ae, be))),
-            (TAG_OBJECT, TAG_OBJECT) => self
-                .object_iter()
-                .any(|(k, v)| o.get_field(k).is_some_and(|ov| eq(v, ov))),
-            (TAG_ARRAY, _) => self.array_iter().any(|ae| eq(ae, *o)),
-            (_, TAG_ARRAY) => o.array_iter().any(|be| eq(*self, be)),
-            _ => eq(*self, *o),
+            (TAG_ARRAY, TAG_ARRAY) => self.array_iter().any(|ae| o.array_iter().any(|be| eq(ae, be))),
+            (TAG_OBJECT, TAG_OBJECT) => self.object_iter().any(|(k, v)| o.get_field(k).is_some_and(|ov| eq(v, ov))),
+            (TAG_ARRAY, _) => self.array_iter().any(|ae| eq(ae, *o)), (_, TAG_ARRAY) => o.array_iter().any(|be| eq(*self, be)), _ => eq(*self, *o),
         }
     }
     pub fn hash_semantic<H: Hasher>(&self, s: &mut H) {
         match self.tag() {
             TAG_FALSE | TAG_TRUE => (1u8, self.tag() == TAG_TRUE).hash(s),
-            TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => (2u8, self.as_canonical_num()).hash(s),
-            TAG_STRING => (3u8, self.as_str()).hash(s),
-            TAG_ARRAY => {
-                let es = self.array_iter();
-                (4u8, es.len()).hash(s);
-                es.for_each(|e| e.hash_semantic(s));
-            }
-            TAG_OBJECT => {
-                let es = self.object_iter();
-                (5u8, es.len()).hash(s);
-                es.for_each(|(k, v)| {
-                    k.hash(s);
-                    v.hash_semantic(s);
-                });
-            }
+            TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => (2u8, self.as_canonical_num()).hash(s), TAG_STRING => (3u8, self.as_str()).hash(s),
+            TAG_ARRAY => { let es = self.array_iter(); (4u8, es.len()).hash(s); es.for_each(|e| e.hash_semantic(s)); }
+            TAG_OBJECT => { let es = self.object_iter(); (5u8, es.len()).hash(s); es.for_each(|(k, v)| { k.hash(s); v.hash_semantic(s); }); }
             _ => 0u8.hash(s),
         }
     }
@@ -362,88 +227,50 @@ impl<'a> JsonbRef<'a> {
 impl Serialize for JsonbRef<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self.tag() {
-            TAG_FALSE | TAG_TRUE => s.serialize_bool(self.tag() == TAG_TRUE),
-            TAG_INT32 | TAG_INT64 => s.serialize_i64(self.as_i64().unwrap_or(0)),
-            TAG_FLOAT64 => s.serialize_f64(self.as_f64().unwrap_or(0.0)),
-            TAG_STRING => s.serialize_str(self.as_str().unwrap_or("")),
-            TAG_ARRAY => {
-                let mut es = self.array_iter();
-                let mut sq = s.serialize_seq(Some(es.len()))?;
-                es.try_for_each(|e| sq.serialize_element(&e))?;
-                sq.end()
+            TAG_FALSE | TAG_TRUE => s.serialize_bool(self.tag() == TAG_TRUE), TAG_INT32 | TAG_INT64 => s.serialize_i64(self.as_i64().unwrap_or(0)),
+            TAG_FLOAT64 => s.serialize_f64(self.as_f64().unwrap_or(0.0)), TAG_STRING => s.serialize_str(self.as_str().unwrap_or("")), TAG_ARRAY => {
+                let mut es = self.array_iter(); let mut sq = s.serialize_seq(Some(es.len()))?;
+                es.try_for_each(|e| sq.serialize_element(&e))?; sq.end()
             }
             TAG_OBJECT => {
-                let mut es = self.object_iter();
-                let mut m = s.serialize_map(Some(es.len()))?;
-                es.try_for_each(|(k, v)| m.serialize_entry(k, &v))?;
-                m.end()
+                let mut es = self.object_iter(); let mut m = s.serialize_map(Some(es.len()))?;
+                es.try_for_each(|(k, v)| m.serialize_entry(k, &v))?; m.end()
             }
             _ => s.serialize_unit(),
         }
     }
 }
 fn validate_node(s: &[u8], depth: usize) -> DbResult<usize> {
-    let cor = |m: &str| DbError::Corruption(m.into());
-    ensure!(depth <= MAX_JSONB_DEPTH => cor("jsonb exceeds max depth"));
+    let cor = |m: &str| DbError::Corruption(m.into()); ensure!(depth <= MAX_JSONB_DEPTH => cor("jsonb exceeds max depth"));
     match *s.first().ok_or_else(|| cor("empty jsonb node"))? {
-        TAG_NULL | TAG_FALSE | TAG_TRUE => Ok(1),
-        TAG_INT32 => (s.len() >= 5)
-            .then_some(5)
-            .ok_or_else(|| cor("truncated jsonb int32")),
-        TAG_INT64 => (s.len() >= 9)
-            .then_some(9)
-            .ok_or_else(|| cor("truncated jsonb int64")),
-        TAG_FLOAT64 => (s.len() >= 9
-            && f64::from_le_bytes(s[1..9].try_into().unwrap()).is_finite())
-        .then_some(9)
-        .ok_or_else(|| cor("invalid jsonb float64")),
-        TAG_STRING => {
-            let raw = (s.len() >= 5)
-                .then(|| 5usize.checked_add(rd_u32(s, 1)))
-                .flatten()
-                .and_then(|end| s.get(5..end))
+        TAG_NULL | TAG_FALSE | TAG_TRUE => Ok(1), TAG_INT32 => (s.len() >= 5).then_some(5).ok_or_else(|| cor("truncated jsonb int32")),
+        TAG_INT64 => (s.len() >= 9).then_some(9).ok_or_else(|| cor("truncated jsonb int64")),
+        TAG_FLOAT64 => (s.len() >= 9 && f64::from_le_bytes(s[1..9].try_into().unwrap()).is_finite()).then_some(9)
+        .ok_or_else(|| cor("invalid jsonb float64")), TAG_STRING => {
+            let raw = (s.len() >= 5).then(|| 5usize.checked_add(rd_u32(s, 1))).flatten().and_then(|end| s.get(5..end))
                 .ok_or_else(|| cor("jsonb string out of bounds"))?;
-            std::str::from_utf8(raw).map_err(|_| cor("jsonb string invalid utf8"))?;
-            Ok(5 + raw.len())
+            std::str::from_utf8(raw).map_err(|_| cor("jsonb string invalid utf8"))?; Ok(5 + raw.len())
         }
         tag @ (TAG_ARRAY | TAG_OBJECT) => {
-            ensure!(s.len() >= 9 => cor("truncated jsonb container"));
-            let (cnt, tot) = (rd_u32(s, 1), rd_u32(s, 5));
+            ensure!(s.len() >= 9 => cor("truncated jsonb container")); let (cnt, tot) = (rd_u32(s, 1), rd_u32(s, 5));
             ensure!(tot >= 9 && tot <= s.len() => cor("invalid jsonb container size"));
-            let (body, ks) = (&s[..tot], if tag == TAG_OBJECT { 8 } else { 0 });
-            let vdir = cnt
-                .checked_mul(ks)
-                .and_then(|kb| 9usize.checked_add(kb))
+            let (body, ks) = (&s[..tot], if tag == TAG_OBJECT { 8 } else { 0 }); let vdir = cnt.checked_mul(ks).and_then(|kb| 9usize.checked_add(kb))
                 .ok_or_else(|| cor("keydir overflow"))?;
-            let mut cursor = cnt
-                .checked_mul(5)
-                .and_then(|v| vdir.checked_add(v))
-                .filter(|&e| e <= tot)
+            let mut cursor = cnt.checked_mul(5).and_then(|v| vdir.checked_add(v)).filter(|&e| e <= tot)
                 .ok_or_else(|| cor("jsonb dir out of bounds"))?;
             if tag == TAG_OBJECT {
-                let mut prev: Option<&[u8]> = None;
-                for i in 0..cnt {
-                    let (ko, kl) = (rd_u32(body, 9 + i * 8), rd_u32(body, 13 + i * 8));
-                    let ke = ko
-                        .checked_add(kl)
-                        .filter(|&e| ko >= cursor && e <= tot)
-                        .ok_or_else(|| cor("jsonb key out of bounds or overlapping"))?;
-                    let k = &body[ko..ke];
-                    std::str::from_utf8(k).map_err(|_| cor("jsonb key invalid utf8"))?;
-                    ensure!(!prev.is_some_and(|pk| k <= pk) => cor("jsonb keys unsorted or dup"));
-                    (prev, cursor) = (Some(k), ke);
+                let mut prev: Option<&[u8]> = None; for i in 0..cnt {
+                    let (ko, kl) = (rd_u32(body, 9 + i * 8), rd_u32(body, 13 + i * 8)); let ke = ko
+                        .checked_add(kl).filter(|&e| ko >= cursor && e <= tot).ok_or_else(|| cor("jsonb key out of bounds or overlapping"))?;
+                    let k = &body[ko..ke]; std::str::from_utf8(k).map_err(|_| cor("jsonb key invalid utf8"))?;
+                    ensure!(!prev.is_some_and(|pk| k <= pk) => cor("jsonb keys unsorted or dup")); (prev, cursor) = (Some(k), ke);
                 }
             }
-            ensure!(cnt == 0 || depth < MAX_JSONB_DEPTH => cor("jsonb exceeds max depth"));
-            for i in 0..cnt {
-                let ep = vdir + i * 5;
-                if !matches!(body[ep], TAG_NULL | TAG_FALSE | TAG_TRUE | TAG_INT32) {
-                    let vo = rd_u32(body, ep + 1);
-                    let ok = vo >= cursor && vo < tot && body[vo] == body[ep];
-                    ensure!(ok => cor("jsonb value ref invalid or overlapping"));
-                    cursor = vo
-                        .checked_add(validate_node(&body[vo..], depth + 1)?)
-                        .filter(|&e| e <= tot)
+            ensure!(cnt == 0 || depth < MAX_JSONB_DEPTH => cor("jsonb exceeds max depth")); for i in 0..cnt {
+                let ep = vdir + i * 5; if !matches!(body[ep], TAG_NULL | TAG_FALSE | TAG_TRUE | TAG_INT32) {
+                    let vo = rd_u32(body, ep + 1); let ok = vo >= cursor && vo < tot && body[vo] == body[ep];
+                    ensure!(ok => cor("jsonb value ref invalid or overlapping")); cursor = vo
+                        .checked_add(validate_node(&body[vo..], depth + 1)?).filter(|&e| e <= tot)
                         .ok_or_else(|| cor("jsonb value exceeds container bounds"))?;
                 }
             }
@@ -453,156 +280,69 @@ fn validate_node(s: &[u8], depth: usize) -> DbResult<usize> {
     }
 }
 fn write_container<'a, V, I: ExactSizeIterator<Item = (&'a str, V)> + Clone>(
-    tag: u8,
-    items: I,
-    out: &mut BytesMut,
-    mut wf: impl FnMut(V, &mut BytesMut) -> DbResult<Option<(u8, Option<i32>)>>,
+    tag: u8, items: I, out: &mut BytesMut, mut wf: impl FnMut(V, &mut BytesMut) -> DbResult<Option<(u8, Option<i32>)>>,
 ) -> DbResult<()> {
-    let (st, cnt) = (out.len(), items.len());
-    out.put_u8(tag);
-    out.put_u32_le(cnt as u32);
-    out.put_u32_le(0);
-    let kdir = out.len();
-    if tag == TAG_OBJECT {
-        out.resize(kdir + cnt * 8, 0);
-    }
-    let vdir = out.len();
-    out.resize(vdir + cnt * 5, 0);
-    if tag == TAG_OBJECT {
+    let (st, cnt) = (out.len(), items.len()); out.put_u8(tag); out.put_u32_le(cnt as u32); out.put_u32_le(0);
+    let kdir = out.len(); if tag == TAG_OBJECT { out.resize(kdir + cnt * 8, 0); }
+    let vdir = out.len(); out.resize(vdir + cnt * 5, 0); if tag == TAG_OBJECT {
         for (i, (k, _)) in items.clone().enumerate() {
-            let ko = (out.len() - st) as u32;
-            out.put_slice(k.as_bytes());
-            put_u32_at(out, kdir + i * 8, ko);
-            put_u32_at(out, kdir + i * 8 + 4, k.len() as u32);
+            let ko = (out.len() - st) as u32; out.put_slice(k.as_bytes());
+            put_u32_at(out, kdir + i * 8, ko); put_u32_at(out, kdir + i * 8 + 4, k.len() as u32);
         }
     }
     for (i, (_, v)) in items.enumerate() {
-        let (ep, vo) = (vdir + i * 5, out.len() - st);
-        if let Some((t, iv)) = wf(v, out)? {
-            out[ep] = t;
-            if let Some(n) = iv {
-                put_u32_at(out, ep + 1, n as u32);
-            }
-        } else {
-            out[ep] = out[st + vo];
-            put_u32_at(out, ep + 1, vo as u32);
-        }
+        let (ep, vo) = (vdir + i * 5, out.len() - st); if let Some((t, iv)) = wf(v, out)? {
+            out[ep] = t; if let Some(n) = iv { put_u32_at(out, ep + 1, n as u32); }
+        } else { out[ep] = out[st + vo]; put_u32_at(out, ep + 1, vo as u32); }
     }
-    let tot = (out.len() - st) as u32;
-    put_u32_at(out, st + 5, tot);
-    Ok(())
+    let tot = (out.len() - st) as u32; put_u32_at(out, st + 5, tot); Ok(())
 }
 fn encode_serde_value(
-    val: &serde_json::Value,
-    out: &mut BytesMut,
-    depth: usize,
-    max_d: Option<usize>,
-    inl: bool,
+    val: &serde_json::Value, out: &mut BytesMut, depth: usize, max_d: Option<usize>, inl: bool,
 ) -> DbResult<Option<(u8, Option<i32>)>> {
-    ensure!(!max_d.is_some_and(|m| depth > m) => depth_err());
-    Ok(match val {
+    ensure!(!max_d.is_some_and(|m| depth > m) => depth_err()); Ok(match val {
         serde_json::Value::Null => put_tag_or_inl(TAG_NULL, out, inl),
-        serde_json::Value::Bool(b) => {
-            put_tag_or_inl(if *b { TAG_TRUE } else { TAG_FALSE }, out, inl)
-        }
-        serde_json::Value::Number(n) => put_num_or_inl(
-            n.as_i64(),
-            n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
-            out,
-            inl,
-        ),
-        serde_json::Value::String(s) => {
-            put_str(s, out);
-            None
-        }
+        serde_json::Value::Bool(b) => { put_tag_or_inl(if *b { TAG_TRUE } else { TAG_FALSE }, out, inl) }
+        serde_json::Value::Number(n) => put_num_or_inl(n.as_i64(), n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0), out, inl),
+        serde_json::Value::String(s) => { put_str(s, out); None }
         serde_json::Value::Array(a) => {
-            write_container(TAG_ARRAY, a.iter().map(|v| ("", v)), out, |v, o| {
-                encode_serde_value(v, o, depth + 1, max_d, true)
-            })?;
-            None
+            write_container(TAG_ARRAY, a.iter().map(|v| ("", v)), out, |v, o| { encode_serde_value(v, o, depth + 1, max_d, true) })?; None
         }
         serde_json::Value::Object(m) => {
-            let mut es: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            es.sort_unstable_by_key(|(k, _)| *k);
-            write_container(TAG_OBJECT, es.iter().copied(), out, |v, o| {
-                encode_serde_value(v, o, depth + 1, max_d, true)
-            })?;
-            None
+            let mut es: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v)).collect(); es.sort_unstable_by_key(|(k, _)| *k);
+            write_container(TAG_OBJECT, es.iter().copied(), out, |v, o| { encode_serde_value(v, o, depth + 1, max_d, true) })?; None
         }
     })
 }
-fn encode_canonical_key_ref(
-    r: JsonbRef<'_>,
-    out: &mut BytesMut,
-    inl: bool,
-) -> Option<(u8, Option<i32>)> {
+fn encode_canonical_key_ref(r: JsonbRef<'_>, out: &mut BytesMut, inl: bool) -> Option<(u8, Option<i32>)> {
     match r.tag() {
-        t @ (TAG_NULL | TAG_FALSE | TAG_TRUE) => put_tag_or_inl(t, out, inl),
-        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => {
-            let f = r.as_f64().unwrap_or(0.0);
-            let norm = if f == 0.0 {
-                0.0
-            } else if f.is_nan() {
-                f64::NAN
-            } else {
-                f
-            };
+        t @ (TAG_NULL | TAG_FALSE | TAG_TRUE) => put_tag_or_inl(t, out, inl), TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => {
+            let f = r.as_f64().unwrap_or(0.0); let norm = if f == 0.0 { 0.0 } else if f.is_nan() { f64::NAN } else { f };
             put_num_or_inl(canonical_json_int(r), norm, out, inl)
         }
-        TAG_STRING => {
-            put_str(r.as_str().unwrap_or(""), out);
-            None
-        }
+        TAG_STRING => { put_str(r.as_str().unwrap_or(""), out); None }
         TAG_ARRAY => {
-            let _ = write_container(TAG_ARRAY, r.array_iter().map(|v| ("", v)), out, |c, o| {
-                Ok(encode_canonical_key_ref(c, o, true))
-            });
-            None
+            let _ = write_container(TAG_ARRAY, r.array_iter().map(|v| ("", v)), out, |c, o| { Ok(encode_canonical_key_ref(c, o, true)) }); None
         }
-        TAG_OBJECT => {
-            let _ = write_container(TAG_OBJECT, r.object_iter(), out, |c, o| {
-                Ok(encode_canonical_key_ref(c, o, true))
-            });
-            None
-        }
+        TAG_OBJECT => { let _ = write_container(TAG_OBJECT, r.object_iter(), out, |c, o| { Ok(encode_canonical_key_ref(c, o, true)) }); None }
         _ => put_tag_or_inl(TAG_NULL, out, inl),
     }
 }
 fn collect_matches<'a>(cur: JsonbRef<'a>, segs: &[PathSegment], out: &mut Vec<JsonbRef<'a>>) {
-    let Some((first, rest)) = segs.split_first() else {
-        return out.push(cur);
-    };
-    let mut go = |n| collect_matches(n, rest, out);
-    match first {
-        PathSegment::Field(k) => cur.get_field(k).into_iter().for_each(go),
-        PathSegment::Index(i) => cur.get_index(*i).into_iter().for_each(go),
-        PathSegment::WildcardArray => cur.array_iter().for_each(go),
-        PathSegment::WildcardObject => cur.object_iter().for_each(|(_, v)| go(v)),
+    let Some((first, rest)) = segs.split_first() else { return out.push(cur); }; let mut go = |n| collect_matches(n, rest, out); match first {
+        PathSegment::Field(k) => cur.get_field(k).into_iter().for_each(go), PathSegment::Index(i) => cur.get_index(*i).into_iter().for_each(go),
+        PathSegment::WildcardArray => cur.array_iter().for_each(go), PathSegment::WildcardObject => cur.object_iter().for_each(|(_, v)| go(v)),
     }
 }
 fn merge_sorted_objects<'a, E>(
-    a: Option<JsonbObjectIter<'a>>,
-    b: JsonbObjectIter<'a>,
-    mut on: impl FnMut(&'a str, Option<JsonbRef<'a>>, Option<JsonbRef<'a>>) -> Result<(), E>,
+    a: Option<JsonbObjectIter<'a>>, b: JsonbObjectIter<'a>, mut on: impl FnMut(&'a str, Option<JsonbRef<'a>>, Option<JsonbRef<'a>>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let (mut ai, mut bi) = (a.map(Iterator::peekable), b.peekable());
-    loop {
-        match (
-            ai.as_mut().and_then(|it| it.peek().copied()),
-            bi.peek().copied(),
-        ) {
+    let (mut ai, mut bi) = (a.map(Iterator::peekable), b.peekable()); loop {
+        match (ai.as_mut().and_then(|it| it.peek().copied()), bi.peek().copied()) {
             (None, None) => return Ok(()),
-            (Some((k1, v1)), bp) if bp.is_none_or(|(k2, _)| k1 < k2) => {
-                ai.as_mut().unwrap().next();
-                on(k1, Some(v1), None)?;
-            }
+            (Some((k1, v1)), bp) if bp.is_none_or(|(k2, _)| k1 < k2) => { ai.as_mut().unwrap().next(); on(k1, Some(v1), None)?; }
             (ap, Some((k2, v2))) => {
-                let av = ap.filter(|(k1, _)| *k1 == k2).map(|(_, v1)| {
-                    ai.as_mut().unwrap().next();
-                    v1
-                });
-                bi.next();
-                on(k2, av, Some(v2))?;
+                let av = ap.filter(|(k1, _)| *k1 == k2).map(|(_, v1)| { ai.as_mut().unwrap().next(); v1 }); bi.next(); on(k2, av, Some(v2))?;
             }
             _ => unreachable!(),
         }
@@ -611,290 +351,128 @@ fn merge_sorted_objects<'a, E>(
 // PERF-5: group leaves by path String once so array elements never clone path Strings per item.
 type LeafMap = HashMap<String, HashSet<CanonicalJsonVal>>;
 type LeafCtx<'a> = (usize, &'a [String]);
-fn extract_leaves_map(
-    n: JsonbRef<'_>,
-    p: &mut String,
-    d: usize,
-    ctx: LeafCtx<'_>,
-    out: &mut LeafMap,
-) {
-    if d > ctx.0 || ctx.1.iter().any(|x| x == p.as_str()) {
-        return;
-    }
-    let prev = p.len();
-    match n.tag() {
+fn extract_leaves_map(n: JsonbRef<'_>, p: &mut String, d: usize, ctx: LeafCtx<'_>, out: &mut LeafMap) {
+    if d > ctx.0 || ctx.1.iter().any(|x| x == p.as_str()) { return; }
+    let prev = p.len(); match n.tag() {
         TAG_OBJECT | TAG_ARRAY => {
-            if d > 0 {
-                add_leaf(out, p, CanonicalJsonVal::Container);
-            }
+            if d > 0 { add_leaf(out, p, CanonicalJsonVal::Container); }
             if n.tag() == TAG_OBJECT {
-                for (k, v) in n.object_iter() {
-                    push_escaped_path_key(p, k);
-                    extract_leaves_map(v, p, d + 1, ctx, out);
-                    p.truncate(prev);
-                }
-            } else {
-                p.push_str("[*]");
-                n.array_iter()
-                    .for_each(|e| extract_leaves_map(e, p, d + 1, ctx, out));
-                p.truncate(prev);
-            }
+                for (k, v) in n.object_iter() { push_escaped_path_key(p, k); extract_leaves_map(v, p, d + 1, ctx, out); p.truncate(prev); }
+            } else { p.push_str("[*]"); n.array_iter().for_each(|e| extract_leaves_map(e, p, d + 1, ctx, out)); p.truncate(prev); }
         }
-        _ => {
-            if let Some(v) = CanonicalJsonVal::from_jsonb_ref(&n) {
-                add_leaf(out, p, v);
-            }
-        }
+        _ => { if let Some(v) = CanonicalJsonVal::from_jsonb_ref(&n) { add_leaf(out, p, v); } }
     }
 }
-fn emit_leaves(
-    n: JsonbRef<'_>,
-    p: &mut String,
-    d: usize,
-    ctx: LeafCtx<'_>,
-    out: &mut impl Extend<JsonLeaf>,
-) {
-    let mut m = HashMap::new();
-    extract_leaves_map(n, p, d, ctx, &mut m);
-    for (lp, vs) in m {
-        out.extend(vs.into_iter().map(|lv| (lp.clone(), lv)));
-    }
+fn emit_leaves(n: JsonbRef<'_>, p: &mut String, d: usize, ctx: LeafCtx<'_>, out: &mut impl Extend<JsonLeaf>) {
+    let mut m = HashMap::new(); extract_leaves_map(n, p, d, ctx, &mut m); for (lp, vs) in m { out.extend(vs.into_iter().map(|lv| (lp.clone(), lv))); }
 }
 // PERF-5 (R2-10): O(N) zero-alloc fast path for scalar array diffs + single-alloc path grouping.
-fn try_fast_scalar_array_diff(
-    old: JsonbRef<'_>,
-    new: JsonbRef<'_>,
-    p: &str,
-    del: &mut Vec<JsonLeaf>,
-    ins: &mut Vec<JsonLeaf>,
-) -> bool {
-    let (oi, ni) = (old.array_iter(), new.array_iter());
-    let (mut od, mut nd, mut oa, mut na) = (Vec::new(), Vec::new(), oi, ni);
+fn try_fast_scalar_array_diff(old: JsonbRef<'_>, new: JsonbRef<'_>, p: &str, del: &mut Vec<JsonLeaf>, ins: &mut Vec<JsonLeaf>) -> bool {
+    let (oi, ni) = (old.array_iter(), new.array_iter()); let (mut od, mut nd, mut oa, mut na) = (Vec::new(), Vec::new(), oi, ni);
     let push = |r: JsonbRef<'_>, dst: &mut Vec<CanonicalJsonVal>| {
-        !matches!(r.tag(), TAG_ARRAY | TAG_OBJECT) && {
-            dst.extend(CanonicalJsonVal::from_jsonb_ref(&r));
-            true
-        }
-    };
-    loop {
+        !matches!(r.tag(), TAG_ARRAY | TAG_OBJECT) && { dst.extend(CanonicalJsonVal::from_jsonb_ref(&r)); true }
+    }; loop {
         let ok = match (oa.next(), na.next()) {
             (Some(a), Some(b)) if a.raw_eq(&b) => !matches!(a.tag(), TAG_ARRAY | TAG_OBJECT),
-            (Some(a), Some(b)) => push(a, &mut od) && push(b, &mut nd),
-            (Some(a), None) => push(a, &mut od),
-            (None, Some(b)) => push(b, &mut nd),
-            (None, None) => break,
-        };
-        if !ok || od.len() + nd.len() > 32 {
-            return false;
-        }
+            (Some(a), Some(b)) => push(a, &mut od) && push(b, &mut nd), (Some(a), None) => push(a, &mut od),
+            (None, Some(b)) => push(b, &mut nd), (None, None) => break,
+        }; if !ok || od.len() + nd.len() > 32 { return false; }
     }
-    let mut ps = None;
-    for (mut d, other, out) in [(od, ni, del), (nd, oi, ins)] {
-        d.sort();
-        d.dedup();
-        for v in d {
-            if !other
-                .into_iter()
-                .any(|e| CanonicalJsonVal::from_jsonb_ref(&e).as_ref() == Some(&v))
-            {
-                out.push((ps.get_or_insert_with(|| format!("{p}[*]")).clone(), v));
-            }
+    let mut ps = None; for (mut d, other, out) in [(od, ni, del), (nd, oi, ins)] {
+        d.sort(); d.dedup(); for v in d {
+            if !other.into_iter().any(|e| CanonicalJsonVal::from_jsonb_ref(&e).as_ref() == Some(&v))
+            { out.push((ps.get_or_insert_with(|| format!("{p}[*]")).clone(), v)); }
         }
     }
     true
 }
 fn diff_leaves_rec(
-    old: JsonbRef<'_>,
-    new: JsonbRef<'_>,
-    p: &mut String,
-    d: usize,
-    ctx: LeafCtx<'_>,
-    del: &mut Vec<JsonLeaf>,
-    ins: &mut Vec<JsonLeaf>,
+    old: JsonbRef<'_>, new: JsonbRef<'_>, p: &mut String, d: usize, ctx: LeafCtx<'_>, del: &mut Vec<JsonLeaf>, ins: &mut Vec<JsonLeaf>,
 ) {
-    if d > ctx.0 || ctx.1.iter().any(|x| x == p.as_str()) || old.raw_eq(&new) {
-        return;
-    }
+    if d > ctx.0 || ctx.1.iter().any(|x| x == p.as_str()) || old.raw_eq(&new) { return; }
     if old.tag() == TAG_OBJECT && new.tag() == TAG_OBJECT {
-        let prev = p.len();
-        let _ =
-            merge_sorted_objects::<()>(Some(old.object_iter()), new.object_iter(), |k, ov, nv| {
-                push_escaped_path_key(p, k);
-                match (ov, nv) {
-                    (Some(a), Some(b)) if !a.raw_eq(&b) => {
-                        diff_leaves_rec(a, b, p, d + 1, ctx, del, ins)
-                    }
-                    (Some(a), None) => emit_leaves(a, p, d + 1, ctx, del),
-                    (None, Some(b)) => emit_leaves(b, p, d + 1, ctx, ins),
-                    _ => {}
+        let prev = p.len(); let _ = merge_sorted_objects::<()>(Some(old.object_iter()), new.object_iter(), |k, ov, nv| {
+                push_escaped_path_key(p, k); match (ov, nv) {
+                    (Some(a), Some(b)) if !a.raw_eq(&b) => { diff_leaves_rec(a, b, p, d + 1, ctx, del, ins) }
+                    (Some(a), None) => emit_leaves(a, p, d + 1, ctx, del), (None, Some(b)) => emit_leaves(b, p, d + 1, ctx, ins), _ => {}
                 }
-                p.truncate(prev);
-                Ok(())
+                p.truncate(prev); Ok(())
             });
         return;
     }
-    if old.tag() == TAG_ARRAY
-        && new.tag() == TAG_ARRAY
-        && d < ctx.0
-        && !ctx
-            .1
-            .iter()
-            .any(|x| x.strip_suffix("[*]") == Some(p.as_str()))
-        && try_fast_scalar_array_diff(old, new, p, del, ins)
-    {
-        return;
-    }
-    let (mut om, mut nm) = (HashMap::new(), HashMap::new());
-    extract_leaves_map(old, p, d, ctx, &mut om);
-    extract_leaves_map(new, p, d, ctx, &mut nm);
-    for (a, b, out) in [(&om, &nm, del), (&nm, &om, ins)] {
+    if old.tag() == TAG_ARRAY && new.tag() == TAG_ARRAY && d < ctx.0 && !ctx
+            .1.iter().any(|x| x.strip_suffix("[*]") == Some(p.as_str())) && try_fast_scalar_array_diff(old, new, p, del, ins)
+    { return; }
+    let (mut om, mut nm) = (HashMap::new(), HashMap::new()); extract_leaves_map(old, p, d, ctx, &mut om);
+    extract_leaves_map(new, p, d, ctx, &mut nm); for (a, b, out) in [(&om, &nm, del), (&nm, &om, ins)] {
         for (lp, avs) in a {
-            let bvs = b.get(lp);
-            out.extend(
-                avs.iter()
-                    .filter(|v| !bvs.is_some_and(|s| s.contains(v)))
-                    .map(|v| (lp.clone(), v.clone())),
-            );
+            let bvs = b.get(lp); out.extend(avs.iter().filter(|v| !bvs.is_some_and(|s| s.contains(v))).map(|v| (lp.clone(), v.clone())));
         }
     }
 }
 #[derive(Clone, Copy)]
-enum Mode {
-    Set,
-    Insert,
-    Replace,
-    Remove,
-    ArrayAppend,
+enum Mode { Set, Insert, Replace, Remove, ArrayAppend }
+enum RawNode<'a> { B(JsonbRef<'a>), O(Jsonb) }
+impl RawNode<'_> { def_fns! { fn as_ref(&self) -> JsonbRef<'_> { match self { Self::B(r) => *r, Self::O(j) => j.as_ref() } } } }
+fn build_jsonb<'a, 'b, I: ExactSizeIterator<Item = (&'a str, JsonbRef<'b>)> + Clone>(tag: u8, items: I) -> Jsonb {
+    let cap = 9 + items.len() * if tag == TAG_OBJECT { 24 } else { 16 }; let mut out = BytesMut::with_capacity(cap);
+    let _ = write_container(tag, items, &mut out, |r, o| Ok(put_ref_or_inline(r, o))); Jsonb(out.freeze())
 }
-enum RawNode<'a> {
-    B(JsonbRef<'a>),
-    O(Jsonb),
-}
-impl RawNode<'_> {
-    def_fns! { fn as_ref(&self) -> JsonbRef<'_> { match self { Self::B(r) => *r, Self::O(j) => j.as_ref() } } }
-}
-fn build_jsonb<'a, 'b, I: ExactSizeIterator<Item = (&'a str, JsonbRef<'b>)> + Clone>(
-    tag: u8,
-    items: I,
-) -> Jsonb {
-    let cap = 9 + items.len() * if tag == TAG_OBJECT { 24 } else { 16 };
-    let mut out = BytesMut::with_capacity(cap);
-    let _ = write_container(tag, items, &mut out, |r, o| Ok(put_ref_or_inline(r, o)));
-    Jsonb(out.freeze())
-}
-fn modify_jsonb(
-    cur: JsonbRef<'_>,
-    segs: &[PathSegment],
-    nv: Option<JsonbRef<'_>>,
-    mode: Mode,
-) -> Option<Jsonb> {
+fn modify_jsonb(cur: JsonbRef<'_>, segs: &[PathSegment], nv: Option<JsonbRef<'_>>, mode: Mode) -> Option<Jsonb> {
     let Some((first, rest)) = segs.split_first() else {
         return match mode {
-            Mode::Set | Mode::Replace => nv.map(|v| v.to_owned_jsonb()),
-            Mode::ArrayAppend => {
-                let mut es: Vec<_> = if cur.tag() == TAG_ARRAY {
-                    cur.array_iter().collect()
-                } else {
-                    vec![cur]
-                };
-                es.push(nv?);
+            Mode::Set | Mode::Replace => nv.map(|v| v.to_owned_jsonb()), Mode::ArrayAppend => {
+                let mut es: Vec<_> = if cur.tag() == TAG_ARRAY { cur.array_iter().collect() } else { vec![cur] }; es.push(nv?);
                 Some(build_jsonb(TAG_ARRAY, es.iter().map(|&r| ("", r))))
             }
             _ => None,
         };
-    };
-    let leaf = rest.is_empty() && !matches!(mode, Mode::ArrayAppend);
-    match (cur.tag(), first) {
+    }; let leaf = rest.is_empty() && !matches!(mode, Mode::ArrayAppend); match (cur.tag(), first) {
         (TAG_OBJECT, PathSegment::Field(tk)) => {
             let mut es: Vec<_> = cur.object_iter().map(|(k, v)| (k, RawNode::B(v))).collect();
-            let pos = es.binary_search_by(|(k, _)| k.cmp(&tk.as_str()));
-            if leaf {
+            let pos = es.binary_search_by(|(k, _)| k.cmp(&tk.as_str())); if leaf {
                 match (pos, mode) {
                     (Ok(i), Mode::Set | Mode::Replace) => es[i].1 = RawNode::B(nv?),
-                    (Err(i), Mode::Set | Mode::Insert) => {
-                        es.insert(i, (tk.as_str(), RawNode::B(nv?)))
-                    }
-                    (Ok(i), Mode::Remove) => {
-                        es.remove(i);
-                    }
+                    (Err(i), Mode::Set | Mode::Insert) => { es.insert(i, (tk.as_str(), RawNode::B(nv?))) }
+                    (Ok(i), Mode::Remove) => { es.remove(i); }
                     _ => return None,
                 }
-            } else {
-                let i = pos.ok()?;
-                es[i].1 = RawNode::O(modify_jsonb(es[i].1.as_ref(), rest, nv, mode)?);
-            }
-            Some(build_jsonb(
-                TAG_OBJECT,
-                es.iter().map(|(k, v)| (*k, v.as_ref())),
-            ))
+            } else { let i = pos.ok()?; es[i].1 = RawNode::O(modify_jsonb(es[i].1.as_ref(), rest, nv, mode)?); }
+            Some(build_jsonb(TAG_OBJECT, es.iter().map(|(k, v)| (*k, v.as_ref()))))
         }
         (TAG_ARRAY, PathSegment::Index(idx)) => {
-            let mut es: Vec<_> = cur.array_iter().map(RawNode::B).collect();
-            if leaf {
+            let mut es: Vec<_> = cur.array_iter().map(RawNode::B).collect(); if leaf {
                 match (mode, *idx < es.len()) {
-                    (Mode::Set | Mode::Replace, true) => es[*idx] = RawNode::B(nv?),
-                    (Mode::Set | Mode::Insert, false) => es.push(RawNode::B(nv?)),
-                    (Mode::Remove, true) => {
-                        es.remove(*idx);
-                    }
+                    (Mode::Set | Mode::Replace, true) => es[*idx] = RawNode::B(nv?), (Mode::Set | Mode::Insert, false) => es.push(RawNode::B(nv?)),
+                    (Mode::Remove, true) => { es.remove(*idx); }
                     _ => return None,
                 }
-            } else {
-                es[*idx] = RawNode::O(modify_jsonb(es.get(*idx)?.as_ref(), rest, nv, mode)?);
-            }
+            } else { es[*idx] = RawNode::O(modify_jsonb(es.get(*idx)?.as_ref(), rest, nv, mode)?); }
             Some(build_jsonb(TAG_ARRAY, es.iter().map(|v| ("", v.as_ref()))))
         }
         _ => None,
     }
 }
 // PERF-4 (R2-09 + P2-5): Single-buffer RFC 7396 binary merge-join directly into one BytesMut.
-enum MergeVal<'a> {
-    Copy(JsonbRef<'a>),
-    Merge(JsonbRef<'a>, JsonbRef<'a>),
-}
-fn merge_patch_into<'a>(
-    target: JsonbRef<'a>,
-    patch: JsonbRef<'a>,
-    depth: usize,
-    out: &mut BytesMut,
-) -> DbResult<()> {
-    ensure!(depth <= MAX_JSONB_DEPTH => depth_err());
-    if patch.tag() != TAG_OBJECT {
-        let ok = patch.tag() != TAG_ARRAY || depth + patch.json_depth() <= MAX_JSONB_DEPTH + 1;
-        ensure!(ok => depth_err());
-        put_raw_ref(patch, out);
-        return Ok(());
+enum MergeVal<'a> { Copy(JsonbRef<'a>), Merge(JsonbRef<'a>, JsonbRef<'a>) }
+fn merge_patch_into<'a>(target: JsonbRef<'a>, patch: JsonbRef<'a>, depth: usize, out: &mut BytesMut) -> DbResult<()> {
+    ensure!(depth <= MAX_JSONB_DEPTH => depth_err()); if patch.tag() != TAG_OBJECT {
+        let ok = patch.tag() != TAG_ARRAY || depth + patch.json_depth() <= MAX_JSONB_DEPTH + 1; ensure!(ok => depth_err());
+        put_raw_ref(patch, out); return Ok(());
     }
-    let est = target.object_len().unwrap_or(0) + patch.object_len().unwrap_or(0);
-    let mut es = Vec::with_capacity(est);
-    let ti = (target.tag() == TAG_OBJECT).then(|| target.object_iter());
-    merge_sorted_objects(ti, patch.object_iter(), |k, tv, pv| {
+    let est = target.object_len().unwrap_or(0) + patch.object_len().unwrap_or(0); let mut es = Vec::with_capacity(est);
+    let ti = (target.tag() == TAG_OBJECT).then(|| target.object_iter()); merge_sorted_objects(ti, patch.object_iter(), |k, tv, pv| {
         let val = match pv {
-            None => MergeVal::Copy(tv.unwrap()),
-            Some(p) if p.tag() == TAG_NULL => return Ok(()),
-            Some(p) if p.tag() == TAG_OBJECT => {
-                MergeVal::Merge(tv.unwrap_or(JsonbRef::InlineNull), p)
-            }
+            None => MergeVal::Copy(tv.unwrap()), Some(p) if p.tag() == TAG_NULL => return Ok(()),
+            Some(p) if p.tag() == TAG_OBJECT => { MergeVal::Merge(tv.unwrap_or(JsonbRef::InlineNull), p) }
             Some(p) => {
-                let pd = if p.tag() == TAG_ARRAY {
-                    p.json_depth()
-                } else {
-                    1
-                };
-                ensure!(depth + pd <= MAX_JSONB_DEPTH => depth_err());
+                let pd = if p.tag() == TAG_ARRAY { p.json_depth() } else { 1 }; ensure!(depth + pd <= MAX_JSONB_DEPTH => depth_err());
                 MergeVal::Copy(p)
             }
-        };
-        es.push((k, val));
-        Ok(())
-    })?;
-    write_container(
-        TAG_OBJECT,
-        es.iter().map(|(k, v)| (*k, v)),
-        out,
-        |v, o| match v {
-            MergeVal::Copy(r) => Ok(put_ref_or_inline(*r, o)),
-            MergeVal::Merge(tv, pv) => merge_patch_into(*tv, *pv, depth + 1, o).map(|()| None),
+        }; es.push((k, val)); Ok(())
+    })?; write_container(
+        TAG_OBJECT, es.iter().map(|(k, v)| (*k, v)), out, |v, o| match v {
+            MergeVal::Copy(r) => Ok(put_ref_or_inline(*r, o)), MergeVal::Merge(tv, pv) => merge_patch_into(*tv, *pv, depth + 1, o).map(|()| None),
         },
     )
 }

@@ -8,15 +8,8 @@ use crate::{de_exact, push_budget, u32_le, u64_le};
 use bytes::{BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 use simpledb_common::TenantId as Tid;
-use simpledb_common::codec::{
-    InternalKey, cmp_internal_key_parts as cmp_ik, decode_mvcc_key, extract_tenant_id,
-};
-use std::{
-    borrow::Cow,
-    cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
-};
-
+use simpledb_common::codec::{InternalKey, cmp_internal_key_parts as cmp_ik, decode_mvcc_key, extract_tenant_id};
+use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
 const SST_MAGIC_V1: &[u8; 8] = b"SMDBSST1";
 const SST_MAGIC_V2: &[u8; 8] = b"SMDBSST2";
 const FOOTER_LEN: usize = 64;
@@ -42,57 +35,40 @@ def_struct! {
 impl SstBuilder {
     def_fns! {
         pub fn new(blk_sz: usize, bpk: usize) -> Self {
-            let mut s = Self::default();
-            (s.0, s.1, s.2, s.9) = (blk_sz.max(4096), bpk, BytesMut::with_capacity(64 << 10), u64::MAX);
-            s
+            let mut s = Self::default(); (s.0, s.1, s.2, s.9) = (blk_sz.max(4096), bpk, BytesMut::with_capacity(64 << 10), u64::MAX); s
         }
         pub(crate) fn approx_bytes(&self) -> usize { self.2.len() + self.4 }
         pub fn is_empty(&self) -> bool { self.11 == 0 }
         pub fn add(&mut self, ik: B, val: Ev) -> R<()> {
-            let (uk, ts) = decode_mvcc_key(&ik)?;
-            self.7.get_or_insert_with(|| B::copy_from_slice(uk));
+            let (uk, ts) = decode_mvcc_key(&ik)?; self.7.get_or_insert_with(|| B::copy_from_slice(uk));
             when!(self.11 == 0 || self.8 != uk => self.6.push(crate::bloom::double_hash(uk)); self.8.clear(); self.8.extend_from_slice(uk));
             (self.9, self.10, self.11) = (self.9.min(ts), self.10.max(ts), self.11 + 1);
             if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *self.12.entry(tid).or_insert(0) += tb; }
             else if let Some(tid) = extract_tenant_id(uk) { self.12.entry(tid).or_insert(0); }
-            let entry_sz = 9usize
-                .saturating_add(ik.len())
-                .saturating_add(val.approx_len());
-            bail_if!(
-                4usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES,
-                E::QueryLimitExceeded(format!(
-                    "sst entry uncompressed size {} exceeds block limit {}",
-                    4usize.saturating_add(entry_sz),
-                    crate::wal::MAX_LZ4_DECOMPRESS_BYTES
+            let entry_sz = 9usize.saturating_add(ik.len()).saturating_add(val.approx_len()); bail_if!(
+                4usize.saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES, E::QueryLimitExceeded(format!(
+                    "sst entry uncompressed size {} exceeds block limit {}", 4usize.saturating_add(entry_sz), crate::wal::MAX_LZ4_DECOMPRESS_BYTES
                 ))
             );
             when!(!self.3.is_empty() && 4usize.saturating_add(self.4).saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES => self.flush_block());
-            self.4 += entry_sz; self.3.push((ik, val));
-            when!(self.4 >= self.0 => self.flush_block());
-            Ok(())
+            self.4 += entry_sz; self.3.push((ik, val)); when!(self.4 >= self.0 => self.flush_block()); Ok(())
         }
         fn flush_block(&mut self) {
-            ret_if!(self.3.is_empty(), ());
-            let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
-            raw.put_u32_le(self.3.len() as u32);
-            for (k, v) in self.3.drain(..) {
+            ret_if!(self.3.is_empty(), ()); let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
+            raw.put_u32_le(self.3.len() as u32); for (k, v) in self.3.drain(..) {
                 let (tag, vb) = pick!(let Ev::Put(b) = v => (1u8, b) ; (0, B::new()));
                 raw.put_u32_le(k.len() as u32); raw.put_u8(tag); raw.put_u32_le(vb.len() as u32); raw.put_slice(&k); raw.put_slice(&vb);
             }
-            self.4 = 0;
-            let (comp, offset) = (lz4_flex::compress_prepend_size(&raw), self.2.len() as u64);
+            self.4 = 0; let (comp, offset) = (lz4_flex::compress_prepend_size(&raw), self.2.len() as u64);
             self.2.put_slice(&comp); self.2.put_u32_le(crc32fast::hash(&comp));
             self.5.push(Bie { first_internal_key, offset, len: (self.2.len() as u64 - offset) as u32 });
         }
         pub fn finish(mut self) -> R<Bs> {
-            bail_if!(self.11 == 0, int_err("cannot finish empty SSTable"));
-            self.flush_block();
-            let meta_tail_offset = self.2.len() as u64;
-            let flt = BloomFilter::from_hashes(self.6.into_iter(), self.1).encode();
+            bail_if!(self.11 == 0, int_err("cannot finish empty SSTable")); self.flush_block();
+            let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes(self.6.into_iter(), self.1).encode();
             let idx = bincode::serialize(&self.5).map_err(|e| int_err(format!("sst index: {e}")))?;
             let bounds = SstBounds { min_user_key: self.7.unwrap_or_default(), max_user_key: B::from(self.8), min_ts: self.9, max_ts: self.10, entry_count: self.11 };
-            let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?;
-            let mut f = BytesMut::with_capacity(FOOTER_LEN);
+            let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?; let mut f = BytesMut::with_capacity(FOOTER_LEN);
             for s in [flt.as_ref(), idx.as_ref(), meta.as_ref()] { f.put_u64_le(self.2.len() as u64); self.2.put_slice(s); f.put_u64_le(s.len() as u64); }
             let tail_crc = crc32fast::hash(&self.2[meta_tail_offset as usize..]);
             f.put_u32_le(crc32fast::hash(&f)); f.put_u32_le(tail_crc); f.put_slice(SST_MAGIC_V2); self.2.put_slice(&f);
@@ -102,52 +78,36 @@ impl SstBuilder {
 }
 def_fns! {
     pub fn decode_data_block(raw: &[u8]) -> R<Db> {
-    bail_if!(raw.len() < 4, cor("sst block < 4 bytes"));
-    let plen = raw.len() - 4;
+    bail_if!(raw.len() < 4, cor("sst block < 4 bytes")); let plen = raw.len() - 4;
     bail_if!(u32_le(raw, plen) != crc32fast::hash(&raw[..plen]), cor("sst block crc32 mismatch"));
     let dec = crate::wal::decompress_bounded(&raw[..plen], crate::wal::MAX_LZ4_DECOMPRESS_BYTES, "sst lz4")?;
-    bail_if!(dec.len() < 4, cor("decompressed sst block < 4 bytes"));
-    let (count, buf) = (u32_le(&dec, 0) as usize, B::from(dec));
-    bail_if!(count > (buf.len() - 4) / 9, cor("sst block entry count overflow"));
-    let (mut pos, mut entries) = (4usize, Vec::with_capacity(count));
+    bail_if!(dec.len() < 4, cor("decompressed sst block < 4 bytes")); let (count, buf) = (u32_le(&dec, 0) as usize, B::from(dec));
+    bail_if!(count > (buf.len() - 4) / 9, cor("sst block entry count overflow")); let (mut pos, mut entries) = (4usize, Vec::with_capacity(count));
     for _ in 0..count {
         bail_if!(pos + 9 > buf.len(), cor("truncated sst block entry header"));
-        let (kl, tag, vl) = (u32_le(&buf, pos) as usize, buf[pos + 4], u32_le(&buf, pos + 5) as usize);
-        pos += 9;
+        let (kl, tag, vl) = (u32_le(&buf, pos) as usize, buf[pos + 4], u32_le(&buf, pos + 5) as usize); pos += 9;
         let end = pos.checked_add(kl).and_then(|p| p.checked_add(vl)).ok_or_else(|| cor("sst overflow"))?;
-        bail_if!(end > buf.len(), cor("truncated sst entry payload"));
-        let key = buf.slice(pos..pos + kl);
-        pos += kl;
-        let val = match (tag, vl) {
+        bail_if!(end > buf.len(), cor("truncated sst entry payload")); let key = buf.slice(pos..pos + kl); pos += kl; let val = match (tag, vl) {
             (1, _) => { pos += vl; Ev::Put(buf.slice(pos - vl..pos)) }
-            (0, 0) => Ev::Delete,
-            _ => return Err(cor(format!("invalid sst tag {tag} (vlen={vl})"))),
-        };
-        entries.push((key, val));
+            (0, 0) => Ev::Delete, _ => return Err(cor(format!("invalid sst tag {tag} (vlen={vl})"))),
+        }; entries.push((key, val));
     }
-    bail_if!(pos != buf.len(), cor("trailing bytes in sst block"));
-    Ok(Db { approx_bytes: buf.len() + entries.len() * 48, entries })
+    bail_if!(pos != buf.len(), cor("trailing bytes in sst block")); Ok(Db { approx_bytes: buf.len() + entries.len() * 48, entries })
     }
     fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
-        bail_if!(tail.len() < FOOTER_LEN, cor("sst tail too small"));
-        let f = &tail[tail.len() - FOOTER_LEN..];
+        bail_if!(tail.len() < FOOTER_LEN, cor("sst tail too small")); let f = &tail[tail.len() - FOOTER_LEN..];
         let is_v2 = if &f[56..64] == SST_MAGIC_V2 { true } else if &f[56..64] == SST_MAGIC_V1 { false } else { return Err(cor("invalid sst magic")); };
-        bail_if!(u32_le(f, 48) != crc32fast::hash(&f[0..48]), cor("sst footer crc mismatch"));
-        let body_end = tail.len() - FOOTER_LEN;
-        if is_v2 {
+        bail_if!(u32_le(f, 48) != crc32fast::hash(&f[0..48]), cor("sst footer crc mismatch")); let body_end = tail.len() - FOOTER_LEN; if is_v2 {
             let s = usize::try_from(u64_le(f, 0).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
             bail_if!(s > body_end || u32_le(f, 52) != crc32fast::hash(&tail[s..body_end]), cor("sst tail crc mismatch"));
         }
         let part = |i: usize| -> R<B> {
             let s = usize::try_from(u64_le(f, i).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
             let len = usize::try_from(u64_le(f, i + 8)).map_err(|_| cor("sst tail overflow"))?;
-            let e = s.checked_add(len).ok_or_else(|| cor("sst tail overflow"))?;
-            bail_if!(e > body_end, cor("sst tail out of bounds"));
+            let e = s.checked_add(len).ok_or_else(|| cor("sst tail overflow"))?; bail_if!(e > body_end, cor("sst tail out of bounds"));
             Ok(tail.slice(s..e))
-        };
-        Ok(Sfm {
-            sst_id_num: id, sst_id: Arc::from(sst.id.as_str()), sst_path: Arc::from(sst.path.as_str()),
-            bloom: BloomFilter::decode(part(0)?)?,
+        }; Ok(Sfm {
+            sst_id_num: id, sst_id: Arc::from(sst.id.as_str()), sst_path: Arc::from(sst.path.as_str()), bloom: BloomFilter::decode(part(0)?)?,
             index: de_exact(&part(16)?).ok_or_else(|| cor("sst index: corrupt or trailing bytes"))?,
             bounds: de_exact(&part(32)?).ok_or_else(|| cor("sst meta: corrupt or trailing bytes"))?,
         })
@@ -160,10 +120,8 @@ impl SstSeq {
     def_fns! {
         async fn next_open(&mut self, mut skip: impl FnMut(&Sm) -> bool) -> R<Option<SstReader>> {
             while self.4 < self.3.len() && skip(&self.3[self.4]) { self.4 += 1; }
-            ret_if!(self.4 >= self.3.len(), Ok(None));
-            let meta = self.3[self.4].clone();
-            self.4 += 1;
-            Ok(Some(SstReader::open(self.0.clone(), self.1.clone(), &meta, self.2).await?))
+            ret_if!(self.4 >= self.3.len(), Ok(None)); let meta = self.3[self.4].clone();
+            self.4 += 1; Ok(Some(SstReader::open(self.0.clone(), self.1.clone(), &meta, self.2).await?))
         }
     }
 }
@@ -176,22 +134,17 @@ impl SstCursor {
         }
         pub fn peek(&self) -> Option<(&[u8], &Ev)> { self.4.as_ref()?.entries.get(self.5).map(|(k, v)| (k.as_ref(), v)) }
         pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
-            ret_if!(!self.seek_next_visible(u64::MAX, skip, false).await?, Ok(None));
-            let it = self.4.as_ref().unwrap().entries[self.5].clone();
-            self.5 += 1;
-            Ok(Some(it))
+            ret_if!(!self.seek_next_visible(u64::MAX, skip, false).await?, Ok(None)); let it = self.4.as_ref().unwrap().entries[self.5].clone();
+            self.5 += 1; Ok(Some(it))
         }
         pub async fn seek_next_visible(&mut self, ts: Lsn, skip: Option<&[u8]>, mut st: bool) -> R<bool> {
             loop {
-                when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r);
-                st = false;
-                ret_if!(!self.load_next(skip).await?, Ok(false));
+                when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r); st = false; ret_if!(!self.load_next(skip).await?, Ok(false));
             }
         }
         fn init_reader(&mut self, r: SstReader, range: Option<(&[u8], &[u8])>) {
             if let Some((s, e)) = range {
-                ret_if!(r.range_empty(s, e), ());
-                let bi = r.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, s, u64::MAX).is_gt());
+                ret_if!(r.range_empty(s, e), ()); let bi = r.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, s, u64::MAX).is_gt());
                 (self.1, self.2, self.3) = (bi.saturating_sub(1), Some(B::copy_from_slice(s)), Some(B::copy_from_slice(e)));
             } else { (self.1, self.2, self.3) = (0, None, None); }
             self.0 = Some(r);
@@ -200,35 +153,27 @@ impl SstCursor {
             loop {
                 if let Some(bm) = self.0.as_ref().and_then(|r| r.0.index.get(self.1).cloned()) {
                     when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => (self.0, self.6) = (None, None); return Ok(false));
-                    self.1 += 1;
-                    let r = self.0.as_ref().unwrap();
-                    let dec = r.0.read_block(&r.1, &r.2, &bm, None).await?.0;
-                    self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt()));
-                    self.4 = Some(dec);
+                    self.1 += 1; let r = self.0.as_ref().unwrap(); let dec = r.0.read_block(&r.1, &r.2, &bm, None).await?.0;
+                    self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt())); self.4 = Some(dec);
                     return Ok(true);
                 }
-                self.0 = None;
-                let t = some_or!(self.6.as_deref_mut() => return Ok(false));
-                let rng = t.5.clone();
-                let nxt = t.next_open(|m| skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)).await?;
+                self.0 = None; let t = some_or!(self.6.as_deref_mut() => return Ok(false));
+                let rng = t.5.clone(); let nxt = t.next_open(|m| skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)).await?;
                 let r = some_or!(nxt => { self.6 = None; return Ok(false) });
                 self.init_reader(r, rng.as_ref().map(|(s, e)| (skip.filter(|sk| *sk > s.as_ref()).unwrap_or(s), e.as_ref())));
             }
         }
         pub fn try_advance_in_mem(&mut self, ts: Lsn, skip: Option<&[u8]>, step: bool) -> Option<R<bool>> {
-            let blk = self.4.as_ref()?;
-            self.5 += usize::from(step);
+            let blk = self.4.as_ref()?; self.5 += usize::from(step);
             if let Some(s) = skip && self.5 < blk.entries.len() && decode_mvcc_key(&blk.entries[self.5].0).is_ok_and(|(k, _)| k == s) {
                 self.5 += blk.entries[self.5..].partition_point(|(k, _)| !cmp_ik(k, s, 0).is_gt());
             }
             while self.5 < blk.entries.len() {
                 let (uk, kts) = ok_or!(decode_mvcc_key(&blk.entries[self.5].0) => |e| return Some(Err(e)));
                 when!(self.3.as_deref().is_some_and(|e| uk >= e) => (self.4, self.0, self.6) = (None, None, None); return Some(Ok(false)));
-                ret_if!(kts <= ts && skip != Some(uk), Some(Ok(true)));
-                self.5 += 1;
+                ret_if!(kts <= ts && skip != Some(uk), Some(Ok(true))); self.5 += 1;
             }
-            self.4 = None;
-            None
+            self.4 = None; None
         }
     }
 }
@@ -240,66 +185,38 @@ impl SstRevCursor {
             Self(None, B::copy_from_slice(s), B::copy_from_slice(e), ts, None, None, 0, done, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, None))))
         }
         async fn next_sst(&mut self) -> R<bool> {
-        (self.0, self.4, self.5, self.6) = (None, None, None, 0);
-        let hi = self.2.clone();
-        let t = some_or!(self.8.as_deref_mut() => { self.7 = true; return Ok(false) });
-        when!(self.2 <= self.1 => self.7 = true; return Ok(false));
-        let next = t.next_open(|m| m.min_user_key.as_ref() >= hi.as_ref()).await?;
-        let r = some_or!(next => { self.7 = true; return Ok(false) });
-        when!(!r.0.index.is_empty() && !r.range_empty(&self.1, &self.2) => self.0 = Some(r));
-        Ok(true)
+        (self.0, self.4, self.5, self.6) = (None, None, None, 0); let hi = self.2.clone();
+        let t = some_or!(self.8.as_deref_mut() => { self.7 = true; return Ok(false) }); when!(self.2 <= self.1 => self.7 = true; return Ok(false));
+        let next = t.next_open(|m| m.min_user_key.as_ref() >= hi.as_ref()).await?; let r = some_or!(next => { self.7 = true; return Ok(false) });
+        when!(!r.0.index.is_empty() && !r.range_empty(&self.1, &self.2) => self.0 = Some(r)); Ok(true)
     }
     pub async fn prev_visible(&mut self, below: Option<&[u8]>) -> R<Option<(B, Lsn, Ev)>> {
-        ret_if!(self.7, Ok(None));
-        let mut jumped = false;
-        when!(let Some(b) = below, b < self.2.as_ref() => (self.2, jumped) = (B::copy_from_slice(b), true));
-        loop {
+        ret_if!(self.7, Ok(None)); let mut jumped = false;
+        when!(let Some(b) = below, b < self.2.as_ref() => (self.2, jumped) = (B::copy_from_slice(b), true)); loop {
             when!(self.2 <= self.1 => self.7 = true; return Ok(None));
             if self.0.as_ref().is_none_or(|r| self.2.as_ref() <= r.0.bounds.min_user_key.as_ref()) {
-                ret_if!(!self.next_sst().await?, Ok(None));
-                continue;
+                ret_if!(!self.next_sst().await?, Ok(None)); continue;
             }
-            let (bi, ep) = if !jumped && let (Some(bi), Some(_)) = (self.4, &self.5) && self.6 > 0 {
-                (bi, self.6)
-            } else {
-                jumped = false;
-                let r = self.0.as_ref().unwrap();
+            let (bi, ep) = if !jumped && let (Some(bi), Some(_)) = (self.4, &self.5) && self.6 > 0 { (bi, self.6) } else {
+                jumped = false; let r = self.0.as_ref().unwrap();
                 let c = r.0.index.partition_point(|b| cmp_ik(&b.first_internal_key, &self.2, u64::MAX).is_lt());
-                let bi = some_or!(c.checked_sub(1) => { ret_if!(!self.next_sst().await?, Ok(None)); continue });
-                if self.4 != Some(bi) {
-                    let bm = r.0.index[bi].clone();
-                    (self.5, self.4) = (Some(r.0.read_block(&r.1, &r.2, &bm, None).await?.0), Some(bi));
+                let bi = some_or!(c.checked_sub(1) => { ret_if!(!self.next_sst().await?, Ok(None)); continue }); if self.4 != Some(bi) {
+                    let bm = r.0.index[bi].clone(); (self.5, self.4) = (Some(r.0.read_block(&r.1, &r.2, &bm, None).await?.0), Some(bi));
                 }
-                let ep = self.5.as_ref().unwrap().entries
-                    .partition_point(|(k, _)| cmp_ik(k, &self.2, u64::MAX).is_lt());
-                if ep == 0 {
-                    ret_if!(!self.next_sst().await?, Ok(None));
-                    continue;
-                }
+                let ep = self.5.as_ref().unwrap().entries.partition_point(|(k, _)| cmp_ik(k, &self.2, u64::MAX).is_lt());
+                if ep == 0 { ret_if!(!self.next_sst().await?, Ok(None)); continue; }
                 (bi, ep)
-            };
-            let blk = self.5.as_ref().unwrap();
-            let (lk, lv) = &blk.entries[ep - 1];
-            let (uk, lts) = decode_mvcc_key(lk)?;
-            when!(uk < self.1.as_ref() => self.7 = true; return Ok(None));
-            let ukb = lk.slice(..uk.len());
-            self.2 = ukb.clone();
-            if ep >= 2 && decode_mvcc_key(&blk.entries[ep - 2].0).is_ok_and(|(p, _)| p != uk) {
-                self.6 = ep - 1;
-                ret_if!(lts <= self.3, Ok(Some((ukb, lts, lv.clone()))));
-                continue;
+            }; let blk = self.5.as_ref().unwrap(); let (lk, lv) = &blk.entries[ep - 1]; let (uk, lts) = decode_mvcc_key(lk)?;
+            when!(uk < self.1.as_ref() => self.7 = true; return Ok(None)); let ukb = lk.slice(..uk.len());
+            self.2 = ukb.clone(); if ep >= 2 && decode_mvcc_key(&blk.entries[ep - 2].0).is_ok_and(|(p, _)| p != uk) {
+                self.6 = ep - 1; ret_if!(lts <= self.3, Ok(Some((ukb, lts, lv.clone())))); continue;
             }
-            let ks = blk.entries[..ep].partition_point(|(k, _)| cmp_ik(k, &ukb, u64::MAX).is_lt());
-            self.6 = ks;
-            if bi > 0 && ks == 0 {
+            let ks = blk.entries[..ep].partition_point(|(k, _)| cmp_ik(k, &ukb, u64::MAX).is_lt()); self.6 = ks; if bi > 0 && ks == 0 {
                 let hit = self.0.as_ref().unwrap().get_latest_visible(&ukb, self.3).await?;
                 when!(let Some((t, v)) = hit => return Ok(Some((ukb, t, v))));
             } else {
-                let sl = &blk.entries[ks..ep];
-                let i = sl.partition_point(|(k, _)| cmp_ik(k, &ukb, self.3).is_lt());
-                if let Some((k, v)) = sl.get(i) {
-                    let (ek, t) = decode_mvcc_key(k)?;
-                    ret_if!(ek == ukb.as_ref() && t <= self.3, Ok(Some((ukb, t, v.clone()))));
+                let sl = &blk.entries[ks..ep]; let i = sl.partition_point(|(k, _)| cmp_ik(k, &ukb, self.3).is_lt()); if let Some((k, v)) = sl.get(i) {
+                    let (ek, t) = decode_mvcc_key(k)?; ret_if!(ek == ukb.as_ref() && t <= self.3, Ok(Some((ukb, t, v.clone()))));
                 }
             }
         }
@@ -307,38 +224,24 @@ impl SstRevCursor {
     }
 }
 pub(crate) struct PointLookup<'a>(&'a [u8], Lsn, (u64, u64));
-impl<'a> PointLookup<'a> {
-    def_fns! { pub(crate) fn new(uk: &'a [u8], ts: Lsn) -> Self { Self(uk, ts, crate::bloom::double_hash(uk)) } }
-}
+impl<'a> PointLookup<'a> { def_fns! { pub(crate) fn new(uk: &'a [u8], ts: Lsn) -> Self { Self(uk, ts, crate::bloom::double_hash(uk)) } } }
 impl Sfm {
     def_fns! {
         async fn read_block(&self, st: &Osc, ca: &Tc, e: &Bie, h: Option<u64>) -> R<(Arc<Db>, Option<usize>)> {
-            let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
-            when!(let Some(hit) = ca.get_block(key, h) => return Ok(hit));
-            if let Some(raw) = ca.get_raw_l2(&self.sst_id, e.offset).await {
-                if let Ok(dec) = decode_data_block(&raw) { let d = Arc::new(dec); ca.put_decoded(key, &self.sst_id, d.clone(), None); return Ok((d, None)); }
-                ca.evict_l2(&self.sst_id, e.offset).await;
-            }
-            let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
-            let raw = st.get_range(&self.sst_path, e.offset, end).await?;
-            let d = Arc::new(decode_data_block(&raw)?);
-            ca.put_decoded(key, &self.sst_id, d.clone(), Some(raw));
-            Ok((d, None))
+            let key = Bck { sst_id: self.sst_id_num, offset: e.offset }; ca.get_or_load_block(key, &self.sst_id, h, || async {
+                let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
+                let raw = st.get_range(&self.sst_path, e.offset, end).await?; let d = Arc::new(decode_data_block(&raw)?); Ok((d, Some(raw)))
+            }).await
         }
         pub(crate) async fn lookup(&self, st: &Osc, ca: &Tc, &PointLookup(uk, ts, h): &PointLookup<'_>) -> R<Option<(Lsn, Ev)>> {
             ret_if!(uk < self.bounds.min_user_key.as_ref() || uk > self.bounds.max_user_key.as_ref() || !self.bloom.may_contain_hashes(h) || self.index.is_empty(), Ok(None));
             let idx = self.index.partition_point(|b| !cmp_ik(&b.first_internal_key, uk, ts).is_gt()).saturating_sub(1);
             for blk in self.index[idx..].iter().take(2) {
-                let (dec, hint) = self.read_block(st, ca, blk, Some(h.0)).await?;
-                if let Some(pos) = hint {
-                    let (k, kts) = decode_mvcc_key(&dec.entries[pos].0)?;
-                    ret_if!(k == uk && kts <= ts, Ok(Some((kts, dec.entries[pos].1.clone()))));
+                let (dec, hint) = self.read_block(st, ca, blk, Some(h.0)).await?; if let Some(pos) = hint {
+                    let (k, kts) = decode_mvcc_key(&dec.entries[pos].0)?; ret_if!(k == uk && kts <= ts, Ok(Some((kts, dec.entries[pos].1.clone()))));
                 }
-                let pos = dec.entries.partition_point(|(k, _)| cmp_ik(k, uk, ts).is_lt());
-                if let Some((k, v)) = dec.entries.get(pos) {
-                    let (ek, kts) = decode_mvcc_key(k)?;
-                    ret_if!(ek == uk && kts <= ts, Ok(Some((kts, v.clone()))));
-                    ret_if!(ek > uk, Ok(None));
+                let pos = dec.entries.partition_point(|(k, _)| cmp_ik(k, uk, ts).is_lt()); if let Some((k, v)) = dec.entries.get(pos) {
+                    let (ek, kts) = decode_mvcc_key(k)?; ret_if!(ek == uk && kts <= ts, Ok(Some((kts, v.clone())))); ret_if!(ek > uk, Ok(None));
                 }
             }
             Ok(None)
@@ -353,9 +256,7 @@ impl SstReader {
         pub(crate) async fn cache_uploaded(ca: &Tc, sst: &Sm, b: &B) -> R<()> {
             Self::cache_full_sst(ca, sst, sst_id_key(&sst.id), b).await.map(|_| ())
         }
-        pub async fn open(st: Osc, ca: Tc, sst: &Sm, sm: usize) -> R<Self> {
-            Ok(Self(Self::load_footer(&st, &ca, sst, sm).await?, st, ca))
-        }
+        pub async fn open(st: Osc, ca: Tc, sst: &Sm, sm: usize) -> R<Self> { Ok(Self(Self::load_footer(&st, &ca, sst, sm).await?, st, ca)) }
         pub async fn get_latest_visible(&self, uk: &[u8], ts: Lsn) -> R<Option<(Lsn, Ev)>> {
             self.0.lookup(&self.1, &self.2, &PointLookup::new(uk, ts)).await
         }
@@ -364,9 +265,7 @@ impl SstReader {
         }
         pub fn into_cursor_all(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None) }
         pub fn into_cursor_range(self, s: &[u8], e: &[u8]) -> SstCursor {
-            let mut c = SstCursor(None, 0, None, None, None, 0, None);
-            c.init_reader(self, Some((s, e)));
-            c
+            let mut c = SstCursor(None, 0, None, None, None, 0, None); c.init_reader(self, Some((s, e))); c
         }
         pub fn into_cursor_range_rev(self, s: &[u8], e: &[u8], ts: Lsn) -> SstRevCursor {
             let done = self.0.index.is_empty() || self.range_empty(s, e);
@@ -376,56 +275,43 @@ impl SstReader {
         async fn cache_full_sst(ca: &Tc, sst: &Sm, id: u128, full: &B) -> R<Arc<Sfm>> {
             let toff = usize::try_from(sst.meta_tail_offset).map_err(|_| cor("sst tail overflow"))?;
             let tail = full.get(toff..).ok_or_else(|| cor("truncated SST tail"))?;
-            let f = Arc::new(parse_tail(sst, id, &B::copy_from_slice(tail), sst.meta_tail_offset)?);
-            for (i, b) in f.index.iter().enumerate() {
+            let f = Arc::new(parse_tail(sst, id, &B::copy_from_slice(tail), sst.meta_tail_offset)?); for (i, b) in f.index.iter().enumerate() {
                 when!(i > 0 && i % 64 == 0 => tokio::task::yield_now().await);
                 let s = usize::try_from(b.offset).map_err(|_| cor("sst block offset overflow"))?;
                 let e = s.checked_add(b.len as usize).ok_or_else(|| cor("sst block end overflow"))?;
                 let blk = full.get(s..e).ok_or_else(|| cor("sst block out of bounds"))?;
                 ca.put_encoded(Bck { sst_id: id, offset: b.offset }, B::copy_from_slice(blk));
             }
-            ca.put_meta(id, f.clone());
-            Ok(f)
+            ca.put_meta(id, f.clone()); Ok(f)
         }
         pub(crate) async fn load_footer(st: &Osc, ca: &Tc, sst: &Sm, sm: usize) -> R<Arc<Sfm>> {
-            let id = sst_id_key(&sst.id);
-            when!(let Some(f) = ca.get_meta(id) => return Ok(f));
-            if sst.file_size <= sm as u64 {
-                let full = st.get(&sst.path).await?.ok_or_else(|| sto(format!("missing SST '{}'", sst.path)))?;
-                return Self::cache_full_sst(ca, sst, id, &full).await;
-            }
-            let tail = st.get_range(&sst.path, sst.meta_tail_offset, sst.file_size).await?;
-            let f = Arc::new(parse_tail(sst, id, &tail, sst.meta_tail_offset)?);
-            ca.put_meta(id, f.clone());
-            Ok(f)
+            let id = sst_id_key(&sst.id); ca.get_or_load_meta(id, || async {
+                if sst.file_size <= sm as u64 {
+                    let full = st.get(&sst.path).await?.ok_or_else(|| sto(format!("missing SST '{}'", sst.path)))?;
+                    return Self::cache_full_sst(ca, sst, id, &full).await;
+                }
+                let tail = st.get_range(&sst.path, sst.meta_tail_offset, sst.file_size).await?;
+                Ok(Arc::new(parse_tail(sst, id, &tail, sst.meta_tail_offset)?))
+            }).await
         }
         async fn visit_visible(&self, s: &[u8], e: &[u8], ts: Lsn, mut skip: impl FnMut(&[u8], Lsn) -> bool, mut on_row: impl FnMut(B, Lsn, &Ev) -> bool) -> R<()> {
             let (mut cur, mut last, mut has) = (self.clone().into_cursor_range(s, e), Vec::new(), false);
             while cur.seek_next_visible(ts, has.then_some(last.as_slice()), has).await? {
-                let (ik, v) = cur.peek().unwrap();
-                let (uk, kts) = decode_mvcc_key(ik)?;
-                last.clear(); last.extend_from_slice(uk);
-                has = true;
+                let (ik, v) = cur.peek().unwrap(); let (uk, kts) = decode_mvcc_key(ik)?; last.clear(); last.extend_from_slice(uk); has = true;
                 brk_if!(!skip(&last, kts) && !on_row(B::copy_from_slice(&last), kts, v));
             }
             Ok(())
         }
         pub async fn scan_range_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>, puts: bool, skip: impl FnMut(&[u8], Lsn) -> bool) -> R<Vec<(B, Lsn, Ev)>> {
-            ret_if!(lim == Some(0), Ok(Vec::new()));
-            let mut out = Vec::new();
+            ret_if!(lim == Some(0), Ok(Vec::new())); let mut out = Vec::new();
             self.visit_visible(s, e, ts, skip, |k, t, v| { when!(!(puts && matches!(v, Ev::Delete)) => out.push((k, t, v.clone()))); !lim.is_some_and(|l| out.len() >= l) }).await?;
             Ok(out)
         }
         pub async fn scan_puts_budgeted(&self, s: &[u8], e: &[u8], ts: Lsn, mr: usize, mb: usize, skip: impl FnMut(&[u8], Lsn) -> bool) -> R<(Vec<(B, B)>, bool)> {
-            ret_if!(mr == 0, Ok((Vec::new(), false)));
-            let (mut out, mut used, mut more) = (Vec::with_capacity(mr.min(1024)), 0, false);
+            ret_if!(mr == 0, Ok((Vec::new(), false))); let (mut out, mut used, mut more) = (Vec::with_capacity(mr.min(1024)), 0, false);
             self.visit_visible(s, e, ts, skip, |k, _, v| {
-                let Ev::Put(val) = v else { return true };
-                let ok = push_budget(&mut out, &mut used, mr, mb, k, val.clone());
-                more |= !ok;
-                ok
-            }).await?;
-            Ok((out, more))
+                let Ev::Put(val) = v else { return true }; let ok = push_budget(&mut out, &mut used, mr, mb, k, val.clone()); more |= !ok; ok
+            }).await?; Ok((out, more))
         }
     }
 }
@@ -435,9 +321,7 @@ impl MergeSource {
         pub(crate) async fn next_internal(&mut self, sk: Option<&[u8]>) -> R<Option<(B, Ev)>> {
             match self { Self::Mem(m) => Ok(m.next_internal(sk)), Self::Sst(s) => s.next_internal(sk).await }
         }
-        pub(crate) fn peek(&self) -> Option<(&[u8], &Ev)> {
-            match self { Self::Mem(m) => m.peek(), Self::Sst(s) => s.peek() }
-        }
+        pub(crate) fn peek(&self) -> Option<(&[u8], &Ev)> { match self { Self::Mem(m) => m.peek(), Self::Sst(s) => s.peek() } }
         pub(crate) fn try_advance_in_mem(&mut self, ts: Lsn, sk: Option<&[u8]>) -> Option<R<bool>> {
             match self { Self::Mem(m) => Some(Ok(m.seek_next_visible(ts, sk, true))), Self::Sst(s) => s.try_advance_in_mem(ts, sk, true) }
         }
@@ -451,20 +335,17 @@ def_struct! { pub(crate) struct HeapMerger(Vec<ClippedSource>, BinaryHeap<Revers
 impl HeapMerger {
     def_fns! {
         pub(crate) async fn new(sources: Vec<ClippedSource>) -> R<Self> {
-            let n = sources.len();
-            let mut s = Self(sources, BinaryHeap::with_capacity(n), vec![None; n], 0);
+            let n = sources.len(); let mut s = Self(sources, BinaryHeap::with_capacity(n), vec![None; n], 0);
             for i in 0..n { s.advance(i, None).await?; }
             Ok(s)
         }
         pub(crate) fn pop(&mut self) -> Option<(B, Ev, usize)> {
-            let Reverse((InternalKey(ik), i)) = self.1.pop()?;
-            Some((ik, self.2[i].take().expect("pending merge val"), i))
+            let Reverse((InternalKey(ik), i)) = self.1.pop()?; Some((ik, self.2[i].take().expect("pending merge val"), i))
         }
         pub(crate) fn clip_allows(&self, i: usize, uk: &[u8]) -> bool { self.0[i].1.as_ref().is_none_or(|c| c.allows_key(uk)) }
         pub(crate) async fn advance(&mut self, i: usize, skip: Option<&[u8]>) -> R<()> {
             if let Some((nk, nv)) = self.0[i].0.next_internal(skip).await? {
-                (self.3, self.2[i]) = (self.3 + (nk.len() + nv.approx_len()) as u64, Some(nv));
-                self.1.push(Reverse((InternalKey::from_raw(nk), i)));
+                (self.3, self.2[i]) = (self.3 + (nk.len() + nv.approx_len()) as u64, Some(nv)); self.1.push(Reverse((InternalKey::from_raw(nk), i)));
             }
             Ok(())
         }
@@ -472,8 +353,7 @@ impl HeapMerger {
 }
 def_fns! {
     pub(crate) async fn push_clipped_sst_sources(out: &mut Vec<ClippedSource>, st: &Osc, ca: &Tc, sm: usize, ssts: &[Sm], clips: &BTreeMap<String, Scm>, concat: bool) -> R<()> {
-        ret_if!(ssts.is_empty(), Ok(()));
-        let any_c = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
+        ret_if!(ssts.is_empty(), Ok(())); let any_c = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
         if concat && !any_c && ssts.len() > 1 {
             out.push((MergeSource::Sst(Box::new(SstCursor::concat(st.clone(), ca.clone(), sm, ssts.to_vec(), None))), None));
         } else {
@@ -485,22 +365,18 @@ def_fns! {
         Ok(())
     }
     pub(crate) async fn open_sst_readers(st: &Osc, ca: &Tc, sm: usize, ssts: impl IntoIterator<Item = Sm>) -> R<Vec<SstReader>> {
-        let (mut hit, mut miss) = (Vec::new(), Vec::new());
-        for (i, sst) in ssts.into_iter().enumerate() {
-            match ca.get_meta(sst_id_key(&sst.id)) { Some(f) => hit.push((i, SstReader(f, st.clone(), ca.clone()))), None => miss.push((i, sst)) }
+        let (mut hit, mut miss) = (Vec::new(), Vec::new()); for (i, sst) in ssts.into_iter().enumerate() {
+            match ca.peek_meta(sst_id_key(&sst.id)) { Some(f) => { let _ = ca.get_meta(sst_id_key(&sst.id)); hit.push((i, SstReader(f, st.clone(), ca.clone()))); } None => miss.push((i, sst)) }
         }
         ret_if!(miss.is_empty(), Ok(hit.into_iter().map(|(_, r)| r).collect()));
         let loaded = crate::load_parallel(miss, 16, |(i, sst)| { let (st, ca) = (st.clone(), ca.clone()); async move { Ok(Some((i, SstReader::open(st, ca, &sst, sm).await?))) } }).await?;
         let mut slots: Vec<Option<SstReader>> = (0..hit.len() + loaded.len()).map(|_| None).collect();
-        hit.into_iter().chain(loaded).for_each(|(i, r)| slots[i] = Some(r));
-        Ok(slots.into_iter().flatten().collect())
+        hit.into_iter().chain(loaded).for_each(|(i, r)| slots[i] = Some(r)); Ok(slots.into_iter().flatten().collect())
     }
     // STOR-P0-4: Normalize MVCC_WRITE (0x06) bounds by stripping `!commit_ts`.
     pub(crate) fn mvcc_bound<'a>(uk: &'a [u8], fill: u8) -> Cow<'a, [u8]> {
-        ret_if!(!simpledb_common::codec::is_mvcc_write_key(uk), Cow::Borrowed(uk));
-        let (mut v, n) = (uk.to_vec(), uk.len());
-        v[n - 8..].fill(fill);
-        Cow::Owned(v)
+        ret_if!(!simpledb_common::codec::is_mvcc_write_key(uk), Cow::Borrowed(uk)); let (mut v, n) = (uk.to_vec(), uk.len());
+        v[n - 8..].fill(fill); Cow::Owned(v)
     }
     pub(crate) fn is_level_disjoint(ssts: &[Sm]) -> bool {
         ssts.windows(2).all(|w| mvcc_bound(&w[0].max_user_key, 0xFF).as_ref() < mvcc_bound(&w[1].min_user_key, 0).as_ref())

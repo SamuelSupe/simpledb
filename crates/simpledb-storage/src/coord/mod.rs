@@ -9,11 +9,8 @@ use crate::prelude::*;
 use crate::store::{ConditionalPutError as Cpe, ObjectStoreClient as Osc};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use simpledb_common::config::{
-    CoordinatorConfig as Ccfg, EtcdConfig as Ec, EtcdCoordMode, ObjectStoreConfig as Ocfg,
-};
+use simpledb_common::config::{CoordinatorConfig as Ccfg, EtcdConfig as Ec, EtcdCoordMode, ObjectStoreConfig as Ocfg};
 use tokio::sync::{mpsc, watch};
-
 def_struct! {
     #[derive(Debug, Clone)]
     pub struct ClaimedLease { pub record: Lr, pub backend_lease_id: Option<i64>, pub claimed_at: Instant }
@@ -31,8 +28,7 @@ def_struct! {
     }
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct CoordBootstrapReport {
-        pub writer_epoch: Epoch, pub manifest_id: u64, pub manifests_registered: usize,
-        pub wals_registered: usize, pub latest_wal_seq: u64,
+        pub writer_epoch: Epoch, pub manifest_id: u64, pub manifests_registered: usize, pub wals_registered: usize, pub latest_wal_seq: u64,
     }
     #[derive(Default)]
     pub struct ArchiveProgress { pub archived: usize, pub remaining: usize }
@@ -66,76 +62,30 @@ impl ManifestEntryRef {
 }
 #[async_trait]
 pub trait LeaseBackend: Send + Sync {
-    async fn try_claim_term_only(
-        &self,
-        lid: String,
-        url: String,
-        ep: Epoch,
-        ttl: u64,
-    ) -> R<Option<ClaimedLease>>;
-    async fn try_claim_term_after(
-        &self,
-        _exp: u64,
-        lid: String,
-        url: String,
-        ep: Epoch,
-        ttl: u64,
-    ) -> R<Option<ClaimedLease>> {
-        self.try_claim_term_only(lid, url, ep, ttl).await
-    }
+    async fn try_claim_term_only(&self, lid: String, url: String, ep: Epoch, ttl: u64) -> R<Option<ClaimedLease>>;
+    async fn try_claim_term_after(&self, _exp: u64, lid: String, url: String, ep: Epoch, ttl: u64) -> R<Option<ClaimedLease>> { self.try_claim_term_only(lid, url, ep, ttl).await }
     fn stop_keeper_sync(&self, _c: &ClaimedLease) {}
     async fn publish_lease(&self, c: &mut ClaimedLease) -> R<bool>;
-    async fn try_claim_next_term(
-        &self,
-        lid: String,
-        url: String,
-        ep: Epoch,
-        ttl: u64,
-    ) -> R<Option<ClaimedLease>> {
+    async fn try_claim_next_term(&self, lid: String, url: String, ep: Epoch, ttl: u64) -> R<Option<ClaimedLease>> {
         struct ClaimCancelGuard<'a, T: LeaseBackend + ?Sized>(&'a T, Option<ClaimedLease>);
         impl<T: LeaseBackend + ?Sized> Drop for ClaimCancelGuard<'_, T> {
-            fn drop(&mut self) {
-                if let Some(c) = self.1.take() {
-                    self.0.stop_keeper_sync(&c);
-                }
-            }
+            fn drop(&mut self) { if let Some(c) = self.1.take() { self.0.stop_keeper_sync(&c); } }
         }
-        let c = some_or!(self.try_claim_term_only(lid, url, ep, ttl).await? => return Ok(None));
-        let mut guard = ClaimCancelGuard(self, Some(c));
+        let c = some_or!(self.try_claim_term_only(lid, url, ep, ttl).await? => return Ok(None)); let mut guard = ClaimCancelGuard(self, Some(c));
         match self.publish_lease(guard.1.as_mut().unwrap()).await {
             Ok(true) => Ok(guard.1.take()),
-            Ok(false) => {
-                let c = guard.1.take().unwrap();
-                self.stop_keeper_sync(&c);
-                let _ = self.revoke_lease(&c).await;
-                Ok(None)
-            }
-            Err(e) => {
-                let c = guard.1.take().unwrap();
-                self.stop_keeper_sync(&c);
-                let _ = self.revoke_lease(&c).await;
-                Err(e)
-            }
+            Ok(false) => { let c = guard.1.take().unwrap(); self.stop_keeper_sync(&c); let _ = self.revoke_lease(&c).await; Ok(None) }
+            Err(e) => { let c = guard.1.take().unwrap(); self.stop_keeper_sync(&c); let _ = self.revoke_lease(&c).await; Err(e) }
         }
     }
     async fn renew_lease(&self, c: &mut ClaimedLease, ep: Epoch) -> R<bool>;
-    fn fence_deadline(&self, _c: &ClaimedLease) -> Option<Instant> {
-        None
-    }
-    fn shared_fence_deadline(&self, _c: &ClaimedLease) -> Option<Arc<LeaseDeadline>> {
-        None
-    }
+    fn fence_deadline(&self, _c: &ClaimedLease) -> Option<Instant> { None }
+    fn shared_fence_deadline(&self, _c: &ClaimedLease) -> Option<Arc<LeaseDeadline>> { None }
     async fn revoke_lease(&self, c: &ClaimedLease) -> R<()>;
     async fn read_published_lease(&self) -> R<Option<Lr>>;
     async fn read_lease(&self) -> R<Option<Lr>>;
-    async fn watch_published_lease(
-        &self,
-        srx: watch::Receiver<bool>,
-    ) -> R<watch::Receiver<Option<Lr>>>;
-    async fn subscribe_failover_trigger(
-        &self,
-        srx: watch::Receiver<bool>,
-    ) -> R<Option<mpsc::Receiver<LeaseWatchEvent>>>;
+    async fn watch_published_lease(&self, srx: watch::Receiver<bool>) -> R<watch::Receiver<Option<Lr>>>;
+    async fn subscribe_failover_trigger(&self, srx: watch::Receiver<bool>) -> R<Option<mpsc::Receiver<LeaseWatchEvent>>>;
 }
 #[async_trait]
 pub trait WalUploadBackend: Send + Sync {
@@ -145,31 +95,19 @@ pub trait WalUploadBackend: Send + Sync {
 #[async_trait]
 pub trait ReplicatedWal: Send + Sync {
     async fn check_members(&self) -> R<()>;
-    fn configure_voters(&self, _cfg: &simpledb_common::config::WalVoters, _en: bool) -> R<()> {
-        Err(sto("dedicated WAL voters require etcd full"))
-    }
+    fn configure_voters(&self, _cfg: &simpledb_common::config::WalVoters, _en: bool) -> R<()> { Err(sto("dedicated WAL voters require etcd full")) }
     fn stage(&self, _e: &WalEntryRef, _b: B, _ep: Epoch) {}
-    async fn publish_prefix(&self, _ep: Epoch, _bar: bool) -> R<()> {
-        Ok(())
-    }
+    async fn publish_prefix(&self, _ep: Epoch, _bar: bool) -> R<()> { Ok(()) }
     async fn replicate(&self, e: &WalEntryRef, b: B, ep: Epoch) -> Result<(), Cpe>;
     async fn read_pending(&self, seq: u64, path: &str) -> R<Option<B>>;
     async fn archive(&self, ep: Epoch) -> R<ArchiveProgress>;
 }
 #[async_trait]
 pub trait MetadataCommitBackend: Send + Sync {
-    fn uses_epoch_paths(&self) -> bool {
-        false
-    }
-    fn replicated_backend(&self) -> Option<&dyn ReplicatedWal> {
-        None
-    }
-    async fn pitr_barrier(&self) -> R<()> {
-        Ok(())
-    }
-    fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> {
-        None
-    }
+    fn uses_epoch_paths(&self) -> bool { false }
+    fn replicated_backend(&self) -> Option<&dyn ReplicatedWal> { None }
+    async fn pitr_barrier(&self) -> R<()> { Ok(()) }
+    fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { None }
     async fn load_latest_manifest(&self) -> R<Option<Mf>>;
     async fn open_and_fence_manifest(&self, term: u64, lid: Option<i64>) -> R<(Mf, u64)>;
     async fn commit_manifest(&self, next: &Mf, ep: Epoch, rev: u64) -> Result<u64, Cpe>;
@@ -179,18 +117,9 @@ pub trait MetadataCommitBackend: Send + Sync {
     async fn list_wal_refs_after(&self, after: u64) -> R<Vec<WalEntryRef>>;
     async fn get_wal_ref(&self, seq: u64) -> R<Option<WalEntryRef>>;
     async fn prune_wal_index_le(&self, max_seq: u64, ep: Epoch) -> R<()>;
-    async fn prune_manifest_index_le(&self, _max_id: u64, _ep: Epoch) -> R<()> {
-        Ok(())
-    }
-    async fn metadata_heads(&self) -> R<Option<(u64, u64)>> {
-        Ok(None)
-    }
-    async fn watch_metadata_notify(
-        &self,
-        _srx: watch::Receiver<bool>,
-    ) -> R<Option<mpsc::Receiver<()>>> {
-        Ok(None)
-    }
+    async fn prune_manifest_index_le(&self, _max_id: u64, _ep: Epoch) -> R<()> { Ok(()) }
+    async fn metadata_heads(&self) -> R<Option<(u64, u64)>> { Ok(None) }
+    async fn watch_metadata_notify(&self, _srx: watch::Receiver<bool>) -> R<Option<mpsc::Receiver<()>>> { Ok(None) }
 }
 def_fns! {
     pub async fn build_lease_backend(coord: &Ccfg, cfg: Option<&Ocfg>) -> R<Arc<dyn LeaseBackend>> {

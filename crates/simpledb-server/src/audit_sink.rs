@@ -5,17 +5,10 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use simpledb_common::config::AuditSinkConfig;
 use simpledb_storage::ObjectStoreClient;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
-use tokio::{
-    sync::{Semaphore, mpsc, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::{Semaphore, mpsc, watch}, task::JoinHandle};
 use ulid::Ulid;
-
 structs! {
     #[derive(Clone)] pub struct AuditSinkHandle { tx: mpsc::Sender<AuditEvent>, exported_total: Arc<AtomicU64>, dropped_total: Arc<AtomicU64> }
     struct SinkCtx { cell_id: String, cfg: AuditSinkConfig, obj_store: Option<ObjectStoreClient>, http: reqwest::Client, exported: Arc<AtomicU64>, dropped: Arc<AtomicU64>, http_sem: Arc<Semaphore> }
@@ -24,8 +17,7 @@ fns! {
     pub fn compute_hmac_sha256_hex(secret: &[u8], payload: &[u8]) -> String { hex::encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), payload).as_ref()) }
     fn kv(k: &str, v: &str) -> Value { json!({"key": k, "value": {"stringValue": v}}) }
     pub fn spawn_audit_sink(cell_id: String, cfg: AuditSinkConfig, http: reqwest::Client, sd: watch::Receiver<bool>) -> Option<(AuditSinkHandle, JoinHandle<()>)> {
-        ret_if!(!cfg.is_enabled(), None);
-        let (exp, drp) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        ret_if!(!cfg.is_enabled(), None); let (exp, drp) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let obj_store = cfg.object_store.as_ref().and_then(|c| ObjectStoreClient::new(c).inspect_err(|e| tracing::error!("audit object store init failed: {e}")).ok());
         let (bs, fm) = (cfg.batch_size, cfg.flush_interval_ms);
         let ctx = Arc::new(SinkCtx { cell_id, cfg, obj_store, http, exported: exp.clone(), dropped: drp.clone(), http_sem: Arc::new(Semaphore::new(8)) });
@@ -42,8 +34,7 @@ impl AuditSinkHandle {
 }
 afns! {
     async fn deliver_http(ctx: Arc<SinkCtx>, batch: Vec<AuditEvent>, record_ok: bool) {
-        let count = batch.len() as u64;
-        let webhook = async {
+        let count = batch.len() as u64; let webhook = async {
             let url = ctx.cfg.webhook_url.as_ref()?;
             let body = serde_json::to_vec(&json!({"cell_id": &ctx.cell_id, "events": &batch})).unwrap_or_default();
             let sig = ctx.cfg.webhook_secret.as_deref().map(|s| format!("sha256={}", compute_hmac_sha256_hex(s.as_bytes(), &body)));
@@ -53,13 +44,11 @@ afns! {
                 match req.send().await {
                     Ok(r) if r.status().is_success() => return Some(true),
                     Ok(r) if r.status().is_client_error() && !matches!(r.status().as_u16(), 408 | 429) => return Some(false),
-                    _ if a < 2 => tokio::time::sleep(Duration::from_millis(50 << a)).await,
-                    _ => {}
+                    _ if a < 2 => tokio::time::sleep(Duration::from_millis(50 << a)).await, _ => {}
                 }
             }
             Some(false)
-        };
-        let otlp = async {
+        }; let otlp = async {
             let ep = ctx.cfg.otlp_logs_endpoint.as_ref()?;
             let url = if ep.ends_with("/v1/logs") { ep.clone() } else { format!("{}/v1/logs", ep.trim_end_matches('/')) };
             let recs: Vec<_> = batch.iter().map(|ev| {
@@ -70,16 +59,12 @@ afns! {
                     "severityText": if ev.outcome == "denied" { "WARN" } else { "INFO" }, "attributes": a,
                     "body": {"stringValue": format!("{} {} ({})", ev.action, ev.target, ev.detail)}
                 })
-            }).collect();
-            let body = json!({
+            }).collect(); let body = json!({
                 "resourceLogs": [{"resource": {"attributes": [kv("service.name", "simpledb"), kv("simpledb.cell_id", &ctx.cell_id)]},
                 "scopeLogs": [{"scope": {"name": "simpledb.audit"}, "logRecords": recs}]}]
-            });
-            Some(ctx.http.post(&url).timeout(Duration::from_secs(5)).json(&body).send().await.is_ok_and(|r| r.status().is_success()))
-        };
-        let (r_wh, r_otlp) = tokio::join!(webhook, otlp);
-        let (mut ok, mut fail) = (0u64, 0u64);
-        for r in [r_wh, r_otlp].into_iter().flatten() { if r { ok += 1; } else { fail += 1; } }
+            }); Some(ctx.http.post(&url).timeout(Duration::from_secs(5)).json(&body).send().await.is_ok_and(|r| r.status().is_success()))
+        }; let (r_wh, r_otlp) = tokio::join!(webhook, otlp);
+        let (mut ok, mut fail) = (0u64, 0u64); for r in [r_wh, r_otlp].into_iter().flatten() { if r { ok += 1; } else { fail += 1; } }
         when!(record_ok && ok > 0 => { ctx.exported.fetch_add(count, Ordering::Relaxed); });
         when!(fail > 0 => { ctx.dropped.fetch_add(count * fail, Ordering::Relaxed); });
     }
@@ -99,7 +84,6 @@ afns! {
             }
             let ok = store.put(&key, Bytes::from(jsonl)).await.inspect_err(|e| tracing::warn!("audit object store export failed ({key}): {e}")).is_ok();
             (if ok { &ctx.exported } else { &ctx.dropped }).fetch_add(count, Ordering::Relaxed);
-        } else if has_http { deliver_http(ctx, batch, true).await; }
-        else { ctx.dropped.fetch_add(count, Ordering::Relaxed); }
+        } else if has_http { deliver_http(ctx, batch, true).await; } else { ctx.dropped.fetch_add(count, Ordering::Relaxed); }
     }
 }

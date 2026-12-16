@@ -1,9 +1,5 @@
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::{
-    Json,
-    body::Body,
-    response::{IntoResponse, Response},
-};
+use axum::{Json, body::Body, response::{IntoResponse, Response}};
 use bytes::Bytes;
 use simpledb_catalog::{CheckConstraintDef, ForeignKeyDef, IndexDef, IndexKind, IndexState};
 use simpledb_catalog::{TableSchema, TenantMeta, TriggerEvent, TriggerSchema};
@@ -12,7 +8,6 @@ use simpledb_common::{ApiKeyRole, ColumnMeta, DEFAULT_DATABASE, DEFAULT_TENANT_S
 use simpledb_common::{DbError, Durability, Epoch, IsolationLevel, Lsn, NodeRole, RbacGrant};
 use simpledb_common::{RbacRole, TenantId, TenantQuota, TenantStatus};
 use simpledb_sql::ExecutionOutput;
-
 macro_rules! hdrs { ($($n:ident = $v:literal),* $(,)?) => { $(pub const $n: &str = $v;)* }; }
 hdrs! {
     HDR_TENANT = "x-db-tenant", HDR_DATABASE = "x-db-database", HDR_TX_ID = "x-tx-id",
@@ -25,25 +20,15 @@ hdrs! {
 pub const MAX_QUERY_PARAMS: usize = 65_536;
 
 fn de_bounded_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Datum>, D::Error> {
-    struct ParamsVisitor;
-    impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
+    struct ParamsVisitor; impl<'de> serde::de::Visitor<'de> for ParamsVisitor {
         type Value = Vec<Datum>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "a parameter array of at most {MAX_QUERY_PARAMS} elements"
-            )
+            write!(f, "a parameter array of at most {MAX_QUERY_PARAMS} elements")
         }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
-            while let Some(v) = seq.next_element()? {
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024)); while let Some(v) = seq.next_element()? {
                 if out.len() >= MAX_QUERY_PARAMS {
-                    return Err(serde::de::Error::custom(format!(
-                        "parameter count exceeds limit ({MAX_QUERY_PARAMS})"
-                    )));
+                    return Err(serde::de::Error::custom(format!("parameter count exceeds limit ({MAX_QUERY_PARAMS})")));
                 }
                 out.push(v);
             }
@@ -52,7 +37,6 @@ fn de_bounded_params<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Datum
     }
     d.deserialize_seq(ParamsVisitor)
 }
-
 dto! {
     pub struct QueryRequest { pub sql: String, #[serde(default, deserialize_with = "de_bounded_params")] pub params: Vec<Datum>, pub database: Option<String>, pub tx_id: Option<String>, pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub durability: Option<Durability>, pub timeout_ms: Option<u64> }
     pub struct PrepareRequest { pub sql: String, pub name: Option<String>, pub database: Option<String> }
@@ -91,9 +75,7 @@ dto! {
     pub struct ErrorResponse { pub error: ErrorBody }
 }
 macro_rules! summary_impls {
-    ($($t:ty => fn $fn:ident($($arg:ident : $aty:ty),*) $body:block)*) => {
-        $(impl $t { pub fn $fn($($arg: $aty),*) -> Self $body })*
-    };
+    ($($t:ty => fn $fn:ident($($arg:ident : $aty:ty),*) $body:block)*) => { $(impl $t { pub fn $fn($($arg: $aty),*) -> Self $body })* };
 }
 summary_impls! {
     QueryResponse => fn from_output(o: ExecutionOutput, node_role: NodeRole, execution_ms: f64) {
@@ -120,21 +102,12 @@ summary_impls! {
 }
 
 pub struct ApiError(pub DbError);
-impl From<DbError> for ApiError {
-    fn from(e: DbError) -> Self {
-        Self(e)
-    }
-}
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        self.at_statement(None)
-    }
-}
+impl From<DbError> for ApiError { fn from(e: DbError) -> Self { Self(e) } }
+impl IntoResponse for ApiError { fn into_response(self) -> Response { self.at_statement(None) } }
 impl ApiError {
     fns! {
         pub(crate) fn at_statement(self, statement_index: Option<usize>) -> Response {
-            let e = self.0;
-            let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let e = self.0; let st = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let body = ErrorResponse { error: ErrorBody { code: e.mysql_errno(), sql_state: e.sql_state().into(), message: e.to_string(), retryable: e.is_retryable(), statement_index } };
             let mut resp = (st, Json(body)).into_response();
             if st == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); }
@@ -144,9 +117,7 @@ impl ApiError {
     }
 }
 
-pub fn header_str<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> {
-    h.get(n)?.to_str().ok().map(str::trim)
-}
+pub fn header_str<'a>(h: &'a HeaderMap, n: &str) -> Option<&'a str> { h.get(n)?.to_str().ok().map(str::trim) }
 const HEX: &[u8; 16] = b"0123456789abcdef";
 fns! {
     pub(crate) fn quote_ident(s: &str) -> String { format!("`{}`", s.replace('`', "``")) }
@@ -165,9 +136,7 @@ fns! {
     #[inline] fn fmt_u64_stack(mut v: u64, buf: &mut [u8; 20]) -> &[u8] { let mut p = 20; loop { p -= 1; buf[p] = b'0' + (v % 10) as u8; v /= 10; ret_if!(v == 0, &buf[p..]); } }
     #[inline] fn push_u64_json(out: &mut Vec<u8>, v: u64) { let mut t = [0u8; 20]; out.extend_from_slice(fmt_u64_stack(v, &mut t)); }
     #[inline] fn push_json_str(out: &mut Vec<u8>, s: &str) {
-        out.push(b'"');
-        let (bs, mut st) = (s.as_bytes(), 0);
-        for (i, &b) in bs.iter().enumerate() {
+        out.push(b'"'); let (bs, mut st) = (s.as_bytes(), 0); for (i, &b) in bs.iter().enumerate() {
             if b < 0x20 || b == b'"' || b == b'\\' {
                 if i > st { out.extend_from_slice(&bs[st..i]); }
                 match b {
@@ -194,11 +163,9 @@ fns! {
     }
     #[inline] fn push_decimal_json(out: &mut Vec<u8>, d: simpledb_common::Decimal) {
         out.push(b'"'); if d.is_sign_negative() { out.push(b'-'); }
-        let (scale, mut mag, mut digs) = (d.scale() as usize, d.mantissa().unsigned_abs(), [0u8; 32]);
-        let mut pos = digs.len();
+        let (scale, mut mag, mut digs) = (d.scale() as usize, d.mantissa().unsigned_abs(), [0u8; 32]); let mut pos = digs.len();
         loop { pos -= 1; digs[pos] = b'0' + (mag % 10) as u8; mag /= 10; if mag == 0 { break; } }
-        let ds = &digs[pos..];
-        if scale == 0 { out.extend_from_slice(ds); }
+        let ds = &digs[pos..]; if scale == 0 { out.extend_from_slice(ds); }
         else if ds.len() <= scale { out.extend_from_slice(b"0."); out.resize(out.len() + scale - ds.len(), b'0'); out.extend_from_slice(ds); }
         else { let sp = ds.len() - scale; out.extend_from_slice(&ds[..sp]); out.push(b'.'); out.extend_from_slice(&ds[sp..]); }
         out.push(b'"');
@@ -208,8 +175,7 @@ fns! {
             Datum::Null => buf.extend_from_slice(b"null"),
             Datum::Bool(true) => buf.extend_from_slice(b"true"), Datum::Bool(false) => buf.extend_from_slice(b"false"),
             Datum::Int64(v) => { if *v < 0 { buf.push(b'-'); } push_u64_json(buf, v.unsigned_abs()); }
-            Datum::UInt64(v) => push_u64_json(buf, *v),
-            Datum::String(s) | Datum::Enum(_, s) => push_json_str(buf, s),
+            Datum::UInt64(v) => push_u64_json(buf, *v), Datum::String(s) | Datum::Enum(_, s) => push_json_str(buf, s),
             Datum::Decimal(dec) => push_decimal_json(buf, *dec),
             Datum::Bytes(b) => { buf.reserve(b.len() * 2 + 2); buf.push(b'"'); for &x in b.as_ref() { buf.extend_from_slice(&[HEX[(x >> 4) as usize], HEX[(x & 0x0f) as usize]]); } buf.push(b'"'); }
             Datum::Date(days) => {
@@ -219,8 +185,7 @@ fns! {
             }
             Datum::Timestamp(us) => {
                 let (secs, sub) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32);
-                let ((y, m, day), tod) = (civil_from_days(secs.div_euclid(86_400)), secs.rem_euclid(86_400) as u32);
-                if (0..=9999).contains(&y) {
+                let ((y, m, day), tod) = (civil_from_days(secs.div_euclid(86_400)), secs.rem_euclid(86_400) as u32); if (0..=9999).contains(&y) {
                     let (h, mi, s) = ((tod / 3600) as u8, ((tod / 60) % 60) as u8, (tod % 60) as u8);
                     let (a, b, c) = ((sub / 10_000) as u8, ((sub / 100) % 100) as u8, (sub % 100) as u8);
                     buf.reserve(28); buf.push(b'"'); push_date_ymd(buf, y as u32, m, day);
@@ -231,53 +196,39 @@ fns! {
         }
     }
     #[inline] fn insert_u64_hdr(h: &mut HeaderMap, name: header::HeaderName, v: u64) {
-        let mut b = [0u8; 20];
-        if let Ok(hv) = HeaderValue::from_bytes(fmt_u64_stack(v, &mut b)) { h.insert(name, hv); }
+        let mut b = [0u8; 20]; if let Ok(hv) = HeaderValue::from_bytes(fmt_u64_stack(v, &mut b)) { h.insert(name, hv); }
     }
     pub fn encode_query_response_json(out: &ExecutionOutput, role: NodeRole, exec_ms: f64) -> Response {
-        let est = 144 + out.columns.len() * 32 + out.rows.len() * (out.columns.len().max(1) * 16 + 4);
-        let mut buf = Vec::with_capacity(est);
-        buf.extend_from_slice(b"{\"columns\":[");
-        for (i, c) in out.columns.iter().enumerate() {
+        let est = 144 + out.columns.len() * 32 + out.rows.len() * (out.columns.len().max(1) * 16 + 4); let mut buf = Vec::with_capacity(est);
+        buf.extend_from_slice(b"{\"columns\":["); for (i, c) in out.columns.iter().enumerate() {
             if i > 0 { buf.push(b','); }
             buf.extend_from_slice(b"{\"name\":"); push_json_str(&mut buf, &c.name);
             buf.extend_from_slice(b",\"type\":"); push_json_str(&mut buf, &c.data_type); buf.push(b'}');
         }
-        buf.extend_from_slice(b"],\"rows\":[");
-        for (ri, row) in out.rows.iter().enumerate() {
+        buf.extend_from_slice(b"],\"rows\":["); for (ri, row) in out.rows.iter().enumerate() {
             if ri > 0 { buf.push(b','); }
-            buf.push(b'[');
-            for (ci, d) in row.iter().enumerate() { if ci > 0 { buf.push(b','); } push_datum_json(&mut buf, d); }
+            buf.push(b'['); for (ci, d) in row.iter().enumerate() { if ci > 0 { buf.push(b','); } push_datum_json(&mut buf, d); }
             buf.push(b']');
         }
-        buf.extend_from_slice(b"],\"rows_affected\":"); push_u64_json(&mut buf, out.rows_affected);
-        buf.extend_from_slice(b",\"last_insert_id\":");
+        buf.extend_from_slice(b"],\"rows_affected\":"); push_u64_json(&mut buf, out.rows_affected); buf.extend_from_slice(b",\"last_insert_id\":");
         match out.last_insert_id { Some(id) => push_u64_json(&mut buf, id), None => buf.extend_from_slice(b"null") }
         buf.extend_from_slice(b",\"lsn\":"); push_u64_json(&mut buf, out.lsn);
-        buf.extend_from_slice(b",\"node_role\":\""); buf.extend_from_slice(role_str(role).as_bytes());
-        buf.extend_from_slice(b"\",\"execution_ms\":");
+        buf.extend_from_slice(b",\"node_role\":\""); buf.extend_from_slice(role_str(role).as_bytes()); buf.extend_from_slice(b"\",\"execution_ms\":");
         if exec_ms.is_finite() && (0.0..1e12).contains(&exec_ms) {
-            let us = (exec_ms * 1000.0).round() as u64;
-            push_u64_json(&mut buf, us / 1000); let f = us % 1000;
+            let us = (exec_ms * 1000.0).round() as u64; push_u64_json(&mut buf, us / 1000); let f = us % 1000;
             buf.extend_from_slice(&[b'.', b'0' + (f / 100) as u8, b'0' + ((f / 10) % 10) as u8, b'0' + (f % 10) as u8]);
         } else { buf.extend_from_slice(b"null"); }
         if let Some(ref db) = out.new_database { buf.extend_from_slice(b",\"new_database\":"); push_json_str(&mut buf, db); }
-        buf.push(b'}');
-        let body = Bytes::from(buf); let len = body.len() as u64;
-        let mut resp = Response::new(Body::from(body));
-        *resp.status_mut() = StatusCode::OK;
+        buf.push(b'}'); let body = Bytes::from(buf); let len = body.len() as u64;
+        let mut resp = Response::new(Body::from(body)); *resp.status_mut() = StatusCode::OK;
         resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        insert_u64_hdr(resp.headers_mut(), header::CONTENT_LENGTH, len);
-        resp
+        insert_u64_hdr(resp.headers_mut(), header::CONTENT_LENGTH, len); resp
     }
     pub fn attach_db_headers(resp: &mut Response, lsn: Lsn, role: NodeRole, exec_ms: f64) {
-        let h = resp.headers_mut();
-        insert_u64_hdr(h, header::HeaderName::from_static(HDR_LSN), lsn);
-        h.insert(HDR_NODE_ROLE, HeaderValue::from_static(role_str(role)));
-        if exec_ms.is_finite() && (0.0..1e12).contains(&exec_ms) {
+        let h = resp.headers_mut(); insert_u64_hdr(h, header::HeaderName::from_static(HDR_LSN), lsn);
+        h.insert(HDR_NODE_ROLE, HeaderValue::from_static(role_str(role))); if exec_ms.is_finite() && (0.0..1e12).contains(&exec_ms) {
             let (centi, mut ub) = ((exec_ms * 100.0).round() as u64, [0u8; 20]);
-            let w = fmt_u64_stack(centi / 100, &mut ub); let (mut mb, wl) = ([0u8; 24], w.len());
-            mb[..wl].copy_from_slice(w);
+            let w = fmt_u64_stack(centi / 100, &mut ub); let (mut mb, wl) = ([0u8; 24], w.len()); mb[..wl].copy_from_slice(w);
             mb[wl..wl + 3].copy_from_slice(&[b'.', b'0' + ((centi / 10) % 10) as u8, b'0' + (centi % 10) as u8]);
             if let Ok(v) = HeaderValue::from_bytes(&mb[..wl + 3]) { h.insert(HDR_EXECUTION_MS, v); }
         } else if let Ok(v) = HeaderValue::from_str(&format!("{exec_ms:.2}")) { h.insert(HDR_EXECUTION_MS, v); }

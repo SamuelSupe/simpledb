@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/simpledb-common",
+    "crates/simpledb-proto",
     "crates/simpledb-tso",
     "crates/simpledb-storage",
     "crates/simpledb-txn",
@@ -22,6 +23,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 simpledb-common = { path = "crates/simpledb-common" }
+simpledb-proto = { path = "crates/simpledb-proto" }
 simpledb-tso = { path = "crates/simpledb-tso" }
 simpledb-storage = { path = "crates/simpledb-storage" }
 simpledb-txn = { path = "crates/simpledb-txn" }
@@ -36,7 +38,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures = "0.3"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "http2"] }
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "service", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
@@ -45,7 +47,11 @@ rustls-pki-types = { version = "1", features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd", "decompression-gzip", "decompression-zstd", "trace", "cors"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "zstd", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "zstd", "rustls-tls", "http2"] }
+tonic = { version = "0.14", features = ["router", "transport", "codegen", "tls-aws-lc"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+prost = "0.14"
 
 # Object storage & caching
 opendal = { version = "0.59", features = ["services-s3", "services-gcs", "services-azblob", "services-oss", "services-fs", "services-memory"] }

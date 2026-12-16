@@ -1,259 +1,174 @@
-//! Page both partitioned inputs at one read timestamp. Keep small builds in
-//! memory and switch to a partitioned hash join before a large build accumulates.
+//! Page both partitioned inputs at one read timestamp. Keep small builds in memory and spill when large.
 use crate::dist_txn::{DistributedRuntime, StagedMap, meta_target};
 use crate::{cor_err, int_err, sto_err};
 use bytes::Bytes;
+use futures::stream::{self, StreamExt};
 use simpledb_catalog::GlobalTableMeta;
-use simpledb_common::{
-    Collation, ColumnMeta, Datum, DbError, DbResult, ReadPreference, Row, codec,
-};
+use simpledb_common::{Collation, ColumnMeta, Datum, DbError, DbResult, ReadPreference, Row, codec};
+use simpledb_proto::ScanStreamReq;
+use simpledb_server::internal_dist::bincode_decode_rpc;
 use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcReq, DistRpcResp};
-use simpledb_sql::dist_cell::{
-    decode_row_inline,
-    join::{Join, JoinScan},
-};
+use simpledb_sql::dist_cell::{decode_row_inline, join::{Join, JoinScan}};
 use simpledb_sql::{ExecutionOutput, qos::approx_row_bytes, row_io};
 use simpledb_storage::MutationKind;
-use std::collections::{HashSet, VecDeque};
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-};
-
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::{fs::File, io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, sync::mpsc};
 const IN_MEMORY_BUILD: u64 = 8 << 20;
 const MAX_BUCKET: u64 = 64 << 20;
 const MAX_SPILL: u64 = 1 << 30;
 const BUCKETS: usize = 16;
+const MAX_JOIN_SCAN_CONCURRENCY: usize = 8;
+const SCAN_STREAM_CHUNK_BYTES: u32 = 128 * 1024;
 
-struct Cell {
-    id: String,
-    after: Option<Bytes>,
-    exhausted: bool,
-    changed: HashSet<Bytes>,
-    puts: Vec<Bytes>,
-}
+struct Cell { id: String, changed: HashSet<Bytes>, puts: Vec<Bytes> }
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
+struct Input { rx: mpsc::Receiver<DbResult<Vec<Row>>>, _driver: AbortOnDrop }
 
-struct Input<'a> {
-    meta: &'a GlobalTableMeta,
-    scan: JoinScan,
-    cells: VecDeque<Cell>,
-    ts: u64,
-    pref: ReadPreference,
-}
-
-impl<'a> Input<'a> {
-    fn new(
-        meta: &'a GlobalTableMeta,
-        scan: JoinScan,
-        ts: u64,
-        pref: ReadPreference,
-        staged: Option<&StagedMap>,
-    ) -> DbResult<Self> {
-        let spec = meta
-            .schema
-            .partition
-            .as_ref()
-            .ok_or_else(|| int_err("missing partition spec"))?;
-        let mut cells = VecDeque::new();
+impl Input {
+    fn new(rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: JoinScan, ts: u64, pref: ReadPreference, staged: Option<&StagedMap>) -> DbResult<Self> {
+        let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?; let mut cells = Vec::new();
         for id in spec.distinct_cell_ids() {
-            let mut changed = HashSet::new();
-            let mut puts = Vec::new();
-            if let Some(staged) = staged {
-                for m in DistributedRuntime::collect_overlay(
-                    staged,
-                    &meta.db_name,
-                    &meta.schema.name,
-                    &id,
-                ) {
-                    if m.logical_key.first() != Some(&codec::MVCC_SUBTAG_ROW) {
-                        continue;
-                    }
-                    match m.kind {
-                        MutationKind::Put(v) => puts.push(v),
-                        MutationKind::Delete => {}
-                        MutationKind::LockOnly => continue,
-                    }
+            let (mut changed, mut puts) = (HashSet::new(), Vec::new()); if let Some(staged) = staged {
+                for m in DistributedRuntime::collect_overlay(staged, &meta.db_name, &meta.schema.name, &id) {
+                    if m.logical_key.first() != Some(&codec::MVCC_SUBTAG_ROW) { continue; }
+                    match m.kind { MutationKind::Put(v) => puts.push(v), MutationKind::Delete => {} MutationKind::LockOnly => continue }
                     changed.insert(m.logical_key);
                 }
             }
-            cells.push_back(Cell {
-                id,
-                after: None,
-                exhausted: false,
-                changed,
-                puts,
-            });
+            cells.push(Cell { id, changed, puts });
         }
-        Ok(Self {
-            meta,
-            scan,
-            cells,
-            ts,
-            pref,
-        })
+        let (tx, rx) = mpsc::channel::<DbResult<Vec<Row>>>(16); let (rt, meta, scan) = (rt.clone(), Arc::new(meta.clone()), Arc::new(scan));
+        let driver = tokio::spawn(async move {
+            let conc = cells.len().clamp(1, MAX_JOIN_SCAN_CONCURRENCY); let mut futs = stream::iter(cells.into_iter().map(|cell| {
+                let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
+                async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.send(Err(e)).await; } }
+            })).buffer_unordered(conc); while futs.next().await.is_some() { if tx.is_closed() { break; } }
+        }); Ok(Self { rx, _driver: AbortOnDrop(driver) })
     }
+    async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
+        match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r)), Some(Err(e)) => Err(e), None => Ok(None) }
+    }
+}
 
-    async fn next(&mut self, rt: &DistributedRuntime) -> DbResult<Option<Vec<Row>>> {
-        let schema = &self.meta.schema;
-        while let Some(cell) = self.cells.front_mut() {
-            if cell.exhausted {
-                if cell.puts.is_empty() {
-                    self.cells.pop_front();
-                    continue;
-                }
-                let mut rows = Vec::new();
-                let mut size = 0;
-                while let Some(raw) = cell.puts.pop() {
-                    size += raw.len();
-                    rows.push(decode_row_inline(schema, &raw)?);
-                    if rows.len() == 512 || size >= 2 << 20 {
-                        break;
+async fn stream_cell_input(
+    rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: &JoinScan, ts: u64, pref: ReadPreference,
+    mut cell: Cell, tx: &mpsc::Sender<DbResult<Vec<Row>>>,
+) -> DbResult<()> {
+    const MAX_RETRIES_PER_LOCK: usize = 16;
+    const MAX_LOCK_RESOLUTIONS: usize = 1024;
+    const READ_LOCK_BUDGET: Duration = Duration::from_secs(15);
+    let schema = &meta.schema; let apply_overlay = |mut rows: Vec<Row>, changed: &HashSet<Bytes>| -> DbResult<Vec<Row>> {
+        rows.retain(|r| !changed.contains(&codec::encode_mvcc_row_logical_key(&row_io::encode_table_pk_suffix(schema, r)))); scan.apply(schema, rows)
+    }; let target_bincode = Bytes::from(bincode::serialize(&meta_target(meta)).map_err(int_err)?);
+    let join_scan_bincode = if cell.changed.is_empty() { Bytes::from(bincode::serialize(scan).map_err(int_err)?) } else { Bytes::new() };
+    let (mut after, mut force_p, mut busy, mut attempts, mut res_start, mut resolutions, mut use_grpc) =
+        (None::<Bytes>, pref == ReadPreference::Primary, 0u64, BTreeMap::<u64, usize>::new(), None::<Instant>, 0usize, true);
+    loop {
+        if tx.is_closed() { return Ok(()); }
+        if use_grpc {
+            let (target, rep) = rt.pick_read_target(&cell.id, ts, pref, force_p)?; let req = ScanStreamReq {
+                tenant_slug: meta.tenant_slug.clone(), db_name: meta.db_name.clone(), read_ts: ts,
+                wait_ms: if rep { 10 } else { 0 }, target_bincode: target_bincode.clone(),
+                join_scan_bincode: join_scan_bincode.clone(), after_key: after.clone().unwrap_or_default(), chunk_bytes: SCAN_STREAM_CHUNK_BYTES,
+            }; match rt.grpc.open_scan_stream(&target.url, rt.internal_token.as_deref(), req, Duration::from_secs(30)).await {
+                Ok(Some(mut stream)) => {
+                    let (mut stream_err, mut finished) = (None::<DbError>, false); while let Some(item) = stream.next().await {
+                        let frame = match item { Ok(f) => f, Err(st) => { stream_err = Some(crate::busy_err(format!("scan_stream: {st}"))); break; } };
+                        if !frame.error_bincode.is_empty() {
+                            stream_err = Some(bincode_decode_rpc(&frame.error_bincode).map_err(|e| cor_err(format!("scan_stream err dec: {e}")))?);
+                            break;
+                        }
+                        if !frame.rows_bincode.is_empty() {
+                            let mut rows: Vec<Row> = bincode_decode_rpc(&frame.rows_bincode).map_err(|e| cor_err(format!("scan_stream rows dec: {e}")))?;
+                            if !cell.changed.is_empty() { rows = apply_overlay(rows, &cell.changed)?; }
+                            if !rows.is_empty() && tx.send(Ok(rows)).await.is_err() { return Ok(()); }
+                        }
+                        if !frame.done && !frame.last_key.is_empty() {
+                            if after.as_ref().is_some_and(|prev| frame.last_key <= *prev) { return Err(cor_err("non-advancing ScanStream cursor")); }
+                            after = Some(frame.last_key);
+                        }
+                        if frame.done { finished = true; break; }
+                    }
+                    if finished { break; }
+                    let err = stream_err.unwrap_or_else(|| crate::busy_err("ScanStream closed unexpectedly")); match err {
+                        e @ (DbError::ServerBusy(_) | DbError::TransactionAborted(_) | DbError::ReplicaStale { .. } | DbError::WriteConflict(_) | DbError::StalePartitionEpoch { .. } | DbError::TableNotFound(_))
+                            if rep && pref != ReadPreference::Replica =>
+                        { if matches!(e, DbError::ServerBusy(_)) { target.healthy.store(false, Ordering::Release); } force_p = true; continue; }
+                        DbError::KeyLocked { primary_key_hex, primary_partition, start_ts, ttl_ms } => {
+                            let since = res_start.get_or_insert_with(Instant::now); let n = attempts.entry(start_ts).or_default();
+                            if *n >= MAX_RETRIES_PER_LOCK || resolutions >= MAX_LOCK_RESOLUTIONS || since.elapsed() >= READ_LOCK_BUDGET { return Err(DbError::LockWaitTimeout); }
+                            (*n, resolutions) = (*n + 1, resolutions + 1);
+                            match rt.resolve_encountered_lock_ttl(meta, &primary_key_hex, primary_partition, start_ts, ts, ttl_ms, Some(&cell.id)).await {
+                                Ok(()) | Err(DbError::TransactionAborted(_) | DbError::WriteConflict(_)) => {}
+                                Err(DbError::ServerBusy(_)) if busy < 2 => { busy += 1; tokio::time::sleep(Duration::from_millis(50 * busy)).await; }
+                                Err(e) => return Err(e),
+                            }
+                            continue;
+                        }
+                        e => { if rep && matches!(e, DbError::ServerBusy(_)) { target.healthy.store(false, Ordering::Release); } return Err(e); }
                     }
                 }
-                return self.scan.apply(schema, rows).map(Some);
+                Ok(None) => use_grpc = false,
+                Err(_) if rep && pref != ReadPreference::Replica => { target.healthy.store(false, Ordering::Release); force_p = true; continue; }
+                Err(e) => return Err(e),
             }
-            let after = cell.after.take();
-            let (rows, next) = if cell.changed.is_empty() {
-                let op =
-                    DistReadOp::JoinPage(meta_target(self.meta), after.clone(), self.scan.clone());
-                let DistRpcResp::RowPage(rows, next) = rt
-                    .partial_read_retry(self.meta, None, &cell.id, self.ts, self.pref, op)
-                    .await?
-                else {
-                    return Err(int_err("expected JOIN page"));
-                };
-                // An entire page can be filtered out. Only the cursor signals exhaustion.
-                if next.is_some() && next <= after {
-                    return Err(cor_err("non-advancing JOIN cursor"));
-                }
-                (rows, next)
-            } else {
-                // Staged updates/deletes shadow the snapshot *before* WHERE. Append
-                // the final staged puts once, including inserted keys absent on disk.
-                let (mut rows, next) = rt
-                    .scan_page(self.meta, &cell.id, self.ts, self.pref, after)
-                    .await?;
-                rows.retain(|r| {
-                    !cell.changed.contains(&codec::encode_mvcc_row_logical_key(
-                        &row_io::encode_table_pk_suffix(schema, r),
-                    ))
-                });
-                (self.scan.apply(schema, rows)?, next)
-            };
-            cell.exhausted = next.is_none();
-            cell.after = next;
-            return Ok(Some(rows));
         }
-        Ok(None)
+        let cur = after.take(); let (rows, next) = if cell.changed.is_empty() {
+            let DistRpcResp::RowPage(rows, next) = rt.partial_read_retry(meta, None, &cell.id, ts, pref, DistReadOp::JoinPage(meta_target(meta), cur.clone(), scan.clone())).await?
+                else { return Err(int_err("expected JOIN page")); };
+            if next.is_some() && next <= cur { return Err(cor_err("non-advancing JOIN cursor")); }
+            (rows, next)
+        } else { let (rows, next) = rt.scan_page(meta, &cell.id, ts, pref, cur).await?; (apply_overlay(rows, &cell.changed)?, next) };
+        if !rows.is_empty() && tx.send(Ok(rows)).await.is_err() { return Ok(()); }
+        if next.is_none() { break; }
+        after = next;
     }
+    while !cell.puts.is_empty() {
+        let (mut rows, mut size) = (Vec::new(), 0usize); while let Some(raw) = cell.puts.pop() {
+            size += raw.len(); rows.push(decode_row_inline(schema, &raw)?); if rows.len() == 512 || size >= 2 << 20 { break; }
+        }
+        let filtered = scan.apply(schema, rows)?; if !filtered.is_empty() && tx.send(Ok(filtered)).await.is_err() { return Ok(()); }
+    }
+    Ok(())
 }
-
 #[derive(Default)]
-struct Bucket {
-    file: Option<File>,
-    pages: VecDeque<usize>,
-    bytes: u64,
-}
-
+struct Bucket { file: Option<File>, pages: VecDeque<usize>, bytes: u64 }
 impl Bucket {
     async fn append(&mut self, rows: &[Row], total: &mut u64, build: bool) -> DbResult<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+        if rows.is_empty() { return Ok(()); }
         self.bytes += rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>();
-        if build && self.bytes > MAX_BUCKET {
-            return Err(DbError::QueryLimitExceeded(
-                "JOIN build partition exceeded memory limit".into(),
-            ));
-        }
-        let buf = bincode::serialize(rows).map_err(cor_err)?;
-        *total += buf.len() as u64;
-        if *total > MAX_SPILL {
-            return Err(DbError::QueryLimitExceeded(
-                "JOIN temporary file limit exceeded".into(),
-            ));
-        }
-        if self.file.is_none() {
-            self.file = Some(File::from_std(tempfile::tempfile().map_err(sto_err)?));
-        }
-        self.file
-            .as_mut()
-            .unwrap()
-            .write_all(&buf)
-            .await
-            .map_err(sto_err)?;
-        self.pages.push_back(buf.len());
-        Ok(())
+        if build && self.bytes > MAX_BUCKET { return Err(DbError::QueryLimitExceeded("JOIN build partition exceeded memory limit".into())); }
+        let buf = bincode::serialize(rows).map_err(cor_err)?; *total += buf.len() as u64;
+        if *total > MAX_SPILL { return Err(DbError::QueryLimitExceeded("JOIN temporary file limit exceeded".into())); }
+        if self.file.is_none() { self.file = Some(File::from_std(tempfile::tempfile().map_err(sto_err)?)); }
+        self.file.as_mut().unwrap().write_all(&buf).await.map_err(sto_err)?; self.pages.push_back(buf.len()); Ok(())
     }
-
-    async fn rewind(&mut self) -> DbResult<()> {
-        if let Some(f) = &mut self.file {
-            f.rewind().await.map_err(sto_err)?;
-        }
-        Ok(())
-    }
-
+    async fn rewind(&mut self) -> DbResult<()> { if let Some(f) = &mut self.file { f.rewind().await.map_err(sto_err)?; } Ok(()) }
     async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
-        let Some(len) = self.pages.pop_front() else {
-            return Ok(None);
-        };
-        let mut buf = vec![0; len];
-        self.file
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut buf)
-            .await
-            .map_err(sto_err)?;
-        bincode::deserialize(&buf).map(Some).map_err(cor_err)
+        let Some(len) = self.pages.pop_front() else { return Ok(None); }; let mut buf = vec![0; len];
+        self.file.as_mut().unwrap().read_exact(&mut buf).await.map_err(sto_err)?; bincode::deserialize(&buf).map(Some).map_err(cor_err)
     }
 }
-
 #[derive(Default)]
-struct Spill {
-    left: [Bucket; BUCKETS],
-    right: [Bucket; BUCKETS],
-    total: u64,
-}
-
+struct Spill { left: [Bucket; BUCKETS], right: [Bucket; BUCKETS], total: u64 }
 impl Spill {
     async fn partition(&mut self, op: &Join, rows: Vec<Row>, build: bool) -> DbResult<()> {
-        op.check_deadline()?;
-        let mut groups: [Vec<Row>; BUCKETS] = Default::default();
-        for row in rows {
-            groups[op.partition_hash(&row, build)? as usize % BUCKETS].push(row);
-        }
-        let buckets = if build {
-            &mut self.right
-        } else {
-            &mut self.left
-        };
-        for (bucket, group) in buckets.iter_mut().zip(groups) {
-            bucket.append(&group, &mut self.total, build).await?;
-        }
+        op.check_deadline()?; let mut groups: [Vec<Row>; BUCKETS] = Default::default();
+        for row in rows { groups[op.partition_hash(&row, build)? as usize % BUCKETS].push(row); }
+        let buckets = if build { &mut self.right } else { &mut self.left };
+        for (bucket, group) in buckets.iter_mut().zip(groups) { bucket.append(&group, &mut self.total, build).await?; }
         Ok(())
     }
-
     async fn run(self, op: &mut Join) -> DbResult<()> {
         for (mut left, mut right) in self.left.into_iter().zip(self.right) {
-            if op.done() {
-                break;
-            }
-            if left.pages.is_empty() {
-                continue;
-            }
-            op.check_deadline()?;
-            right.rewind().await?;
-            let mut rows = Vec::new();
-            while let Some(page) = right.next().await? {
-                rows.extend(page);
-            }
-            let build = op.build(&rows)?;
-            left.rewind().await?;
-            while !op.done()
-                && let Some(page) = left.next().await?
-            {
-                op.probe(&build, &page)?;
-            }
+            if op.done() { break; }
+            if left.pages.is_empty() { continue; }
+            op.check_deadline()?; right.rewind().await?; let mut rows = Vec::new(); while let Some(page) = right.next().await? { rows.extend(page); }
+            let build = op.build(&rows)?; left.rewind().await?; while !op.done() && let Some(page) = left.next().await? { op.probe(&build, &page)?; }
         }
         Ok(())
     }
@@ -262,104 +177,38 @@ impl Spill {
 impl DistributedRuntime {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn paged_join(
-        &self,
-        slug: &str,
-        left: &GlobalTableMeta,
-        right: Option<&GlobalTableMeta>,
-        unpart: Option<(String, String)>,
-        la: &str,
-        lk: &str,
-        ra: &str,
-        rk: &str,
-        outer: bool,
-        sql: &str,
-        params: &[Datum],
-        ts: u64,
-        pref: ReadPreference,
-        staged: Option<&StagedMap>,
-        project_order: bool,
+        self: &Arc<Self>, slug: &str, left: &GlobalTableMeta, right: Option<&GlobalTableMeta>,
+        unpart: Option<(String, String)>, la: &str, lk: &str, ra: &str, rk: &str, outer: bool,
+        sql: &str, params: &[Datum], ts: u64, pref: ReadPreference, staged: Option<&StagedMap>, project_order: bool,
     ) -> DbResult<(ExecutionOutput, Vec<Collation>, usize)> {
-        let scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?;
-        let lc = scan.metadata(&left.schema);
-        let mut probe = Input::new(left, scan, ts, pref, staged)?;
-        let mut build = None;
-        let (ordinary, rc, mut rows) = if let Some(m) = right {
-            let scan = JoinScan::plan(&m.schema, ra, rk, !outer, sql, params)?;
-            let cols = scan.metadata(&m.schema);
-            build = Some(Input::new(m, scan, ts, pref, staged)?);
-            (None, cols, Vec::new())
+        let scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?; let lc = scan.metadata(&left.schema);
+        let mut probe = Input::new(self, left, scan, ts, pref, staged)?; let mut build = None; let (ordinary, rc, mut rows) = if let Some(m) = right {
+            let scan = JoinScan::plan(&m.schema, ra, rk, !outer, sql, params)?; let cols = scan.metadata(&m.schema);
+            build = Some(Input::new(self, m, scan, ts, pref, staged)?); (None, cols, Vec::new())
         } else if let Some((db, tbl)) = unpart {
             let base = self.directory.resolve_cell(slug).primary().url.clone();
-            let req =
-                DistRpcReq::PartialRead(slug.into(), db, 0, 0, DistReadOp::ScanUnpartTable(tbl));
-            match self.rpc_url(&base, &req).await? {
-                DistRpcResp::UnpartTable(sch, c, r) => (Some(sch), c, r),
-                DistRpcResp::Rows(c, r) => (None, c, r),
+            match self.rpc_url(&base, &DistRpcReq::PartialRead(slug.into(), db, 0, 0, DistReadOp::ScanUnpartTable(tbl))).await? {
+                DistRpcResp::UnpartTable(sch, c, r) => (Some(sch), c, r), DistRpcResp::Rows(c, r) => (None, c, r),
                 _ => return Err(int_err("expected UnpartTable from ScanUnpartTable")),
             }
-        } else {
-            return Err(int_err("missing JOIN build side"));
-        };
-        let col_idx = |cs: &[ColumnMeta], name: &str| {
-            cs.iter()
-                .position(|c| c.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| DbError::ColumnNotFound(name.into()))
-        };
-        let mut op = Join::new(
-            &left.schema,
-            right.map(|r| &r.schema).or(ordinary.as_ref()),
-            la,
-            &lc,
-            col_idx(&lc, lk)?,
-            ra,
-            &rc,
-            col_idx(&rc, rk)?,
-            outer,
-            sql,
-            params,
-            ts,
-            project_order,
-        )?;
-        let hidden_order = op.hidden_order_cols();
-        if op.done() {
-            let (out, colls) = op.finish()?;
-            return Ok((out, colls, hidden_order));
-        }
-        let mut spill = None;
-        if let Some(mut build) = build {
-            let mut size = 0;
-            while let Some(page) = build.next(self).await? {
-                op.check_deadline()?;
-                size += page.iter().map(|r| approx_row_bytes(r)).sum::<u64>();
-                if size > IN_MEMORY_BUILD && spill.is_none() {
-                    let mut files = Box::<Spill>::default();
-                    files
-                        .partition(&op, std::mem::take(&mut rows), true)
-                        .await?;
-                    spill = Some(files);
+        } else { return Err(int_err("missing JOIN build side")); };
+        let col_idx = |cs: &[ColumnMeta], name: &str| cs.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| DbError::ColumnNotFound(name.into()));
+        let mut op = Join::new(&left.schema, right.map(|r| &r.schema).or(ordinary.as_ref()), la, &lc, col_idx(&lc, lk)?, ra, &rc, col_idx(&rc, rk)?, outer, sql, params, ts, project_order)?;
+        let hidden_order = op.hidden_order_cols(); if op.done() { let (out, colls) = op.finish()?; return Ok((out, colls, hidden_order)); }
+        let mut spill = None; if let Some(mut build) = build {
+            let mut size = 0; while let Some(page) = build.next().await? {
+                op.check_deadline()?; size += page.iter().map(|r| approx_row_bytes(r)).sum::<u64>(); if size > IN_MEMORY_BUILD && spill.is_none() {
+                    let mut files = Box::<Spill>::default(); files.partition(&op, std::mem::take(&mut rows), true).await?; spill = Some(files);
                 }
-                if let Some(files) = &mut spill {
-                    files.partition(&op, page, true).await?;
-                } else {
-                    rows.extend(page);
-                }
+                if let Some(files) = &mut spill { files.partition(&op, page, true).await?; } else { rows.extend(page); }
             }
         }
         if let Some(mut files) = spill {
-            while let Some(page) = probe.next(self).await? {
-                files.partition(&op, page, false).await?;
-            }
+            while let Some(page) = probe.next().await? { files.partition(&op, page, false).await?; }
             files.run(&mut op).await?;
         } else if !rows.is_empty() || outer {
-            let index = op.build(&rows)?;
-            while !op.done()
-                && let Some(page) = probe.next(self).await?
-            {
-                op.check_deadline()?;
-                op.probe(&index, &page)?;
-            }
+            let index = op.build(&rows)?; while !op.done() && let Some(page) = probe.next().await? { op.check_deadline()?; op.probe(&index, &page)?; }
         }
-        let (out, colls) = op.finish()?;
-        Ok((out, colls, hidden_order))
+        let (out, colls) = op.finish()?; Ok((out, colls, hidden_order))
     }
 }

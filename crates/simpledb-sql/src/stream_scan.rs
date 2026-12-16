@@ -1,0 +1,222 @@
+//! True backpressured streaming execution for single-table `SELECT` queries (`/v1/query/stream`).
+use crate::engine::{QueryRequestOpts, SqlEngine};
+use crate::executor::{ExecCtx, resolve_db_and_table};
+use crate::expr::{CompiledExpr, CompiledPred, RowScope, bind_params, eval_expr, eval_predicate, expr_contains_agg, expr_has_subquery, ident_name};
+use crate::parser::StatementKind;
+use crate::qos::{QueryQos, STATEMENT_MICROS, approx_row_bytes};
+use crate::row_io::{decode_row_with_mask, decode_row_with_pruning};
+use bytes::Bytes;
+use simpledb_catalog::{CatalogManager, TableSchema, TenantRegistry};
+use simpledb_common::{ColumnMeta, Datum, DbError, DbResult, Lsn, Privilege, Row, TenantContext, codec};
+use simpledb_storage::StorageEngine;
+use simpledb_txn::TxnManager;
+use sqlparser::ast::{Expr, GroupByExpr, LimitClause, SelectItem, SetExpr, Statement, TableFactor, visit_expressions};
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+const STREAM_BATCH_ROWS: usize = 64;
+const STREAM_SCAN_PAGE: usize = 1024;
+const STREAM_CHANNEL_CAP: usize = 4;
+
+struct StreamBatchMemGuard { counter: Arc<AtomicU64>, bytes: u64 }
+impl Drop for StreamBatchMemGuard { fn drop(&mut self) { if self.bytes > 0 { self.counter.fetch_sub(self.bytes, Ordering::AcqRel); } } }
+
+fn reserve_batch_mem(counter: &Arc<AtomicU64>, tenant_slug: &str, max_query_bytes: u64, max_tenant_bytes: u64, bytes: u64) -> DbResult<StreamBatchMemGuard> {
+    if bytes > max_query_bytes { return Err(DbError::QueryLimitExceeded(format!("query memory quota exceeded ({bytes} > {max_query_bytes} bytes)"))); }
+    match counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |c| { let n = c.saturating_add(bytes); (n <= max_tenant_bytes).then_some(n) }) {
+        Ok(_) => Ok(StreamBatchMemGuard { counter: counter.clone(), bytes }),
+        Err(cur) => Err(DbError::QueryLimitExceeded(format!("tenant '{tenant_slug}' working memory quota exceeded ({} > {max_tenant_bytes} bytes)", cur.saturating_add(bytes)))),
+    }
+}
+
+pub struct StreamBatch { pub rows: Vec<Row>, _mem: StreamBatchMemGuard }
+pub struct StreamSelectHandle {
+    pub columns: Vec<ColumnMeta>, pub lsn: Lsn, pub first_batch: Option<StreamBatch>,
+    pub rx: mpsc::Receiver<DbResult<StreamBatch>>, driver: tokio::task::JoinHandle<()>,
+}
+impl Drop for StreamSelectHandle { fn drop(&mut self) { self.driver.abort(); } }
+#[derive(Clone)]
+enum StreamProj { AllVisible, Col(usize), Compiled(CompiledExpr), Expr(Box<Expr>) }
+
+fn is_window_or_unsafe_expr(expr: &Expr) -> bool {
+    let mut bad = false;
+    let _ = visit_expressions(expr, |e| if matches!(e, Expr::Function(f) if f.over.is_some()) { bad = true; ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+    bad || expr_has_subquery(expr) || expr_contains_agg(expr)
+}
+
+fn all_cols_in_scope(expr: &Expr, scope: &RowScope) -> bool {
+    let mut ok = true; let _ = visit_expressions(expr, |e| {
+        match e {
+            Expr::Identifier(id) if !scope.bindings.iter().any(|b| b.col_name.eq_ignore_ascii_case(&id.value)) => { ok = false; return ControlFlow::Break(()); }
+            Expr::CompoundIdentifier(p) if p.len() != 2 || !scope.bindings.iter().any(|b| b.table_alias.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&p[0].value)) && b.col_name.eq_ignore_ascii_case(&p[1].value)) => { ok = false; return ControlFlow::Break(()); }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }); ok
+}
+
+fn parse_const_usize(expr: &Expr) -> Option<usize> {
+    eval_expr(expr, &[], &RowScope::default()).ok()?.as_i64().and_then(|n| (n >= 0).then_some(n as usize))
+}
+
+fn next_key_after(k: &[u8]) -> Vec<u8> { let mut out = Vec::with_capacity(k.len() + 1); out.extend_from_slice(k); out.push(0); out }
+
+fn compile_proj_expr(e: &Expr, scope: &RowScope) -> Option<StreamProj> {
+    if is_window_or_unsafe_expr(e) || !all_cols_in_scope(e, scope) { return None; }
+    Some(if let Some(ci) = crate::expr::try_resolve_col(e, scope) { StreamProj::Col(ci) }
+        else if let Some(ce) = CompiledExpr::try_compile(e, scope) { StreamProj::Compiled(ce) } else { StreamProj::Expr(Box::new(e.clone())) })
+}
+
+fn build_scope_and_cols(schema: &TableSchema, table_alias: Option<&str>, projection: &[SelectItem]) -> Option<(RowScope, Vec<StreamProj>, Vec<ColumnMeta>)> {
+    let scope = crate::row_io::table_scope(schema, table_alias); let eff_name = table_alias.unwrap_or(&schema.name);
+    let (mut projs, mut cols) = (Vec::new(), Vec::new()); let push_all = |projs: &mut Vec<StreamProj>, cols: &mut Vec<ColumnMeta>| {
+        projs.push(StreamProj::AllVisible);
+        cols.extend(schema.visible_columns().into_iter().map(|(_, c)| ColumnMeta { name: c.name.clone(), data_type: c.data_type.to_string() }));
+    }; for item in projection {
+        match item {
+            SelectItem::Wildcard(_) => push_all(&mut projs, &mut cols),
+            SelectItem::QualifiedWildcard(sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(n), _)
+                if crate::expr::object_name_last(n).eq_ignore_ascii_case(eff_name) => push_all(&mut projs, &mut cols),
+            SelectItem::UnnamedExpr(e) => {
+                projs.push(compile_proj_expr(e, &scope)?); let (name, data_type) = infer_expr_col(e, schema);
+                cols.push(ColumnMeta { name, data_type });
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                projs.push(compile_proj_expr(expr, &scope)?);
+                cols.push(ColumnMeta { name: alias.value.clone(), data_type: infer_expr_col(expr, schema).1 });
+            }
+            _ => return None,
+        }
+    }
+    Some((scope, projs, cols))
+}
+
+fn infer_expr_col(mut expr: &Expr, schema: &TableSchema) -> (String, String) {
+    while let Expr::Nested(inner) = expr { expr = inner; }
+    let col_str = match expr { Expr::Identifier(id) => Some(id.value.as_str()), Expr::CompoundIdentifier(p) => p.last().map(|x| x.value.as_str()), _ => None };
+    if let Some(name) = col_str {
+        if let Some(i) = schema.column_index(name) { let c = &schema.columns[i]; return (c.name.clone(), c.data_type.to_string()); }
+        return (name.to_owned(), "ANY".into());
+    }
+    (expr.to_string(), "ANY".into())
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_start_stream_select(
+    eng: &Arc<dyn StorageEngine>, txn: &Arc<TxnManager>, cat: &Arc<CatalogManager>, ten: &Arc<TenantRegistry>,
+    tmem: &Arc<crate::qos::TenantMemRegistry>, blob_inline: usize, lsn_wait: Duration, engine: &SqlEngine,
+    tenant: &TenantContext, opts: &QueryRequestOpts, sql: &str, params: &[Datum],
+) -> DbResult<Option<StreamSelectHandle>> {
+    if opts.session_id.is_some() || opts.tx_id.is_some() { return Ok(None); }
+    let plan = engine.parse_cached_for_stream(sql)?;
+    if plan.0.extended.is_some() || plan.1 != StatementKind::ReadOnly || plan.0.statements.len() != 1 { return Ok(None); }
+    crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?; let mut stmt = plan.0.statements[0].clone();
+    if !params.is_empty() { let mut c = 0; bind_params(&mut stmt, params, &mut c)?; }
+    let Statement::Query(q) = stmt else { return Ok(None); };
+    if q.with.is_some() || q.order_by.is_some() || !q.locks.is_empty() || q.fetch.is_some() || q.for_clause.is_some() || q.settings.is_some() || q.format_clause.is_some() || !q.pipe_operators.is_empty() { return Ok(None); }
+    let (limit, offset) = match &q.limit_clause {
+        None => (None, 0usize), Some(LimitClause::LimitOffset { limit, offset, limit_by }) => {
+            if !limit_by.is_empty() { return Ok(None); }
+            let lim = match limit { Some(e) => Some(match parse_const_usize(e) { Some(v) => v, None => return Ok(None) }), None => None };
+            let off = match offset { Some(o) => match parse_const_usize(&o.value) { Some(v) => v, None => return Ok(None) }, None => 0 }; (lim, off)
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => {
+            let (Some(off), Some(lim)) = (parse_const_usize(offset), parse_const_usize(limit)) else { return Ok(None); }; (Some(lim), off)
+        }
+    }; let SetExpr::Select(sel) = q.body.as_ref() else { return Ok(None); };
+    if sel.distinct.is_some() || sel.having.is_some() || sel.qualify.is_some() || sel.top.is_some() || sel.prewhere.is_some() || sel.into.is_some()
+        || !sel.named_window.is_empty() || !sel.lateral_views.is_empty() || !sel.cluster_by.is_empty() || !sel.distribute_by.is_empty() || !sel.sort_by.is_empty()
+        || !matches!(&sel.group_by, GroupByExpr::Expressions(v, m) if v.is_empty() && m.is_empty())
+        || sel.from.len() != 1 || !sel.from[0].joins.is_empty()
+    { return Ok(None); }
+    let TableFactor::Table { name, alias, args, .. } = &sel.from[0].relation else { return Ok(None); };
+    if args.is_some() || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) { return Ok(None); }
+    let (eff_db, tbl_name) = resolve_db_and_table(&opts.database, name)?;
+    if eff_db.eq_ignore_ascii_case("information_schema") || eff_db.eq_ignore_ascii_case("performance_schema") { return Ok(None); }
+    if sel.selection.as_ref().is_some_and(is_window_or_unsafe_expr) { return Ok(None); }
+    if let Some(m) = opts.min_lsn { eng.wait_for_lsn(m, lsn_wait).await?; }
+    let snap_pin = txn.pin_read_snapshot_owned(); let (snap_lsn, is_as_of) = if let Some(as_of) = opts.as_of_lsn {
+        let g = eng.min_retained_gc_ts();
+        if as_of < g { return Err(DbError::Storage(format!("as_of_lsn {as_of} precedes compacted GC watermark {g}"))); }
+        if as_of > eng.visible_lsn() { eng.wait_for_lsn(as_of, lsn_wait).await?; }
+        (as_of, true)
+    } else { (snap_pin.read_ts(), false) }; eng.ensure_external_read_durable(snap_lsn).await?;
+    let Some(schema) = cat.get_local_table_arc_at(tenant.tenant_id, &eff_db, &tbl_name, None, is_as_of.then_some(snap_lsn)).await? else { return Ok(None); };
+    tenant.check_privilege(&eff_db, Some(&schema.name), Privilege::Select)?; let table_alias = alias.as_ref().map(|a| ident_name(&a.name));
+    let Some((scope, projs, columns)) = build_scope_and_cols(&schema, table_alias.as_deref(), &sel.projection) else { return Ok(None); };
+    if sel.selection.as_ref().is_some_and(|p| !all_cols_in_scope(p, &scope)) { return Ok(None); }
+    let selection = sel.selection.clone(); let compiled_pred = selection.as_ref().and_then(|p| CompiledPred::try_compile(p, &scope));
+    let needed_mask: Option<Vec<bool>> = if projs.iter().any(|p| matches!(p, StreamProj::AllVisible)) || schema.has_generated_columns() { None } else {
+        let mut m = vec![false; schema.columns.len()]; let mark = |e: &Expr, m: &mut [bool]| {
+            let _ = visit_expressions(e, |sub| { if let Some(ci) = crate::expr::try_resolve_col(sub, &scope) && ci < m.len() { m[ci] = true; } ControlFlow::Continue::<()>(()) });
+        }; for item in &sel.projection { if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item { mark(e, &mut m); } }
+        if let Some(ref pred) = selection { mark(pred, &mut m); }
+        m.iter().any(|&v| !v).then_some(m)
+    }; let simple_inline = !schema.has_generated_columns() && schema.columns.iter().all(|c| c.default_expr_sql.is_none());
+    let timeout = Duration::from_millis([opts.timeout_ms, plan.0.max_execution_time_ms].into_iter().flatten().filter(|&m| m > 0).fold(tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000), u64::min));
+    let (tx, mut rx) = mpsc::channel::<DbResult<StreamBatch>>(STREAM_CHANNEL_CAP);
+    let (eng_c, txn_c, cat_c, ten_c, tmem_c, tenant_c, eff_db_c) = (eng.clone(), txn.clone(), cat.clone(), ten.clone(), tmem.clone(), tenant.clone(), eff_db.into_owned());
+    let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect(); let driver = tokio::spawn(async move {
+        let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
+        let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
+        let qos = QueryQos::new(&tenant_c, timeout, tmem_counter.clone()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
+            let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
+            Ok(StreamBatch { rows, _mem: reserve_batch_mem(&tmem_counter, &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
+        }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {
+            if limit == Some(0) { return Ok(()); }
+            let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
+            let ctx = ExecCtx { engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c, tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline, inverted_index_hint: false, view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None };
+            let prefix = codec::encode_table_row_prefix(tenant_c.tenant_id, schema.table_id);
+            let end = codec::prefix_end(&prefix).ok_or_else(|| DbError::Corruption("invalid table row prefix".into()))?;
+            let (mut cursor, mut scanned, mut skipped, mut emitted) = (prefix.to_vec(), 0u64, 0usize, 0usize);
+            let (mut batch, mut row_buf, mut blob_buf, ncols) = (Vec::with_capacity(STREAM_BATCH_ROWS), Vec::with_capacity(schema.columns.len()), Vec::new(), schema.columns.len());
+            loop {
+                qos.check_deadline()?; if tx.is_closed() { break; }
+                let (mut raw_page, mut has_more) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE), false);
+                scoped.visit_puts(&cursor, &end, snap_lsn, &mut |k, v| {
+                    raw_page.push((k.to_vec(), v.clone())); if raw_page.len() >= STREAM_SCAN_PAGE { has_more = true; return Ok(false); }
+                    Ok(true)
+                }).await?; if raw_page.is_empty() { break; }
+                let last_key = raw_page.last().unwrap().0.clone(); for (rk, rv) in raw_page {
+                    scanned += 1; if tenant_c.quota.max_scan_rows > 0 && scanned > tenant_c.quota.max_scan_rows {
+                        return Err(DbError::QueryLimitExceeded(format!("scan row limit exceeded ({scanned} > {})", tenant_c.quota.max_scan_rows)));
+                    }
+                    let mut fast_ok = false; if simple_inline {
+                        codec::decode_row_into(&rv, ncols, needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?; fast_ok = blob_buf.is_empty();
+                    }
+                    if !fast_ok {
+                        row_buf = match needed_mask.as_deref() {
+                            Some(m) => decode_row_with_mask(&ctx, None, &schema, &rk[prefix.len()..], &rv, m, true).await?,
+                            None => decode_row_with_pruning(&ctx, None, &schema, &rk[prefix.len()..], &rv, None, true).await?,
+                        };
+                    }
+                    let row_ref = &row_buf[..]; if let Some(ref cp) = compiled_pred { if !cp.eval(row_ref)? { continue; } }
+                    else if let Some(ref pred) = selection && !eval_predicate(pred, row_ref, &scope)? { continue; }
+                    if skipped < offset { skipped += 1; continue; }
+                    let mut out_row = Vec::with_capacity(projs.len()); for p in &projs {
+                        match p {
+                            StreamProj::AllVisible => out_row.extend(visible_indices.iter().map(|&vi| row_ref[vi].clone())),
+                            StreamProj::Col(ci) => out_row.push(row_ref.get(*ci).cloned().unwrap_or(Datum::Null)),
+                            StreamProj::Compiled(ce) => out_row.push(ce.eval(row_ref)?),
+                            StreamProj::Expr(e) => out_row.push(eval_expr(e, row_ref, &scope)?),
+                        }
+                    }
+                    batch.push(out_row); emitted += 1; if batch.len() >= STREAM_BATCH_ROWS {
+                        let send_b = std::mem::replace(&mut batch, Vec::with_capacity(STREAM_BATCH_ROWS));
+                        if tx.send(Ok(pack_batch(send_b)?)).await.is_err() { return Ok(()); }
+                    }
+                    if limit.is_some_and(|l| emitted >= l) {
+                        if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(std::mem::take(&mut batch))?)).await; }
+                        return Ok(());
+                    }
+                }
+                if !has_more { break; }
+                cursor = next_key_after(&last_key);
+            }
+            if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(batch)?)).await; }
+            Ok(())
+        }).await; if let Err(e) = run { let _ = tx.send(Err(e)).await; }
+    }); let first_batch = match rx.recv().await { Some(Ok(b)) => Some(b), Some(Err(e)) => { driver.abort(); return Err(e); } None => None };
+    Ok(Some(StreamSelectHandle { columns, lsn: snap_lsn, first_batch, rx, driver }))
+}

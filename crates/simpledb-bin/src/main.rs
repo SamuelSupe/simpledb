@@ -8,15 +8,14 @@ use simpledb_common::config::{
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::{
-    RunningNode, ServerOptions, start_primary_node, start_primary_node_with_options,
-    start_replica_node_with_options,
+    DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, start_datanode, start_primary_node,
+    start_primary_node_with_options, start_replica_node_with_options,
 };
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
 use simpledb_storage::{PitrTarget, bootstrap_etcd_from_object_store, restore_pitr_with_coord};
 use std::net::SocketAddr;
 use std::time::Instant;
 use tracing_subscriber::EnvFilter;
-
 macro_rules! set_opt {
     ($($d:expr => $s:expr),* $(,)?) => { $(if let Some(v) = ($s).as_ref() { $d = v.clone(); })* };
     (some $($d:expr => $s:expr),* $(,)?) => { $(if let Some(v) = ($s).as_ref() { $d = Some(v.clone()); })* };
@@ -34,17 +33,14 @@ macro_rules! def_enums {
     };
 }
 macro_rules! fns {
-    () => {};
-    ($(#[$m:meta])* fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+    () => {}; ($(#[$m:meta])* fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
         $(#[$m])* fn $f($($a)*) $(-> $r)? { $b }
         fns!($($t)*);
-    };
-    ($(#[$m:meta])* async fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+    }; ($(#[$m:meta])* async fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
         $(#[$m])* async fn $f($($a)*) $(-> $r)? { $b }
         fns!($($t)*);
     };
 }
-
 fns! {
     fn parse_uri(u: &str) -> Result<Osc> => Osc::from_uri(u).map_err(|e| anyhow::anyhow!(e));
     fn storage_cfg(uri: &str, gc_ms: u64) -> Result<StorageConfig> => Ok(StorageConfig { object_store: parse_uri(uri)?, group_commit_interval_ms: gc_ms, ..Default::default() });
@@ -58,17 +54,12 @@ fns! {
     async fn run_data_node(listen: SocketAddr, common: NodeCommon, gc_ms: Option<u64>, tok: Option<String>, rep: Option<Option<String>>, ctls: Option<ClientTlsConfig>) -> Result<()> => { let is_rep = rep.is_some(); let (cid, scfg, txn, auth, opts) = common.resolve(gc_ms, tok, ctls, if is_rep { "simpledb-replica" } else { "simpledb-primary" })?; let desc = format!("{:?}", scfg.object_store); let (node, extra) = match rep { None => (start_primary_node_with_options(listen, cid, scfg, txn, auth, opts).await?, String::new()), Some(p) => { let ex = format!(", primary={p:?}"); (start_replica_node_with_options(listen, cid, scfg, txn, auth, p, opts).await?, ex) } }; let (u, k) = (node.url(), if is_rep { "Replica" } else { "Primary" }); run_served(format!("SimpleDB {k} listening on {u} (storage={desc}{extra}, ui={u}/ui)"), node.shutdown()).await; Ok(()) };
     async fn run_pitr(a: PitrArgs) -> Result<()> => { let (src, dst) = (parse_uri(&a.source)?, parse_uri(&a.target)?); let pt = match (a.to_lsn, a.to_time) { (Some(_), Some(_)) => bail!("cannot specify both --to-lsn and --to-time"), (None, None) => bail!("must provide either --to-lsn or --to-time"), (Some(l), None) => PitrTarget::Lsn(l), (None, Some(ts)) => PitrTarget::TimestampMs(if let Ok(v) = ts.parse() { v } else { u64::try_from(chrono::DateTime::parse_from_rfc3339(&ts).map_err(|e| anyhow::anyhow!("invalid --to-time '{ts}': {e}"))?.timestamp_millis()).map_err(|_| anyhow::anyhow!("--to-time '{ts}' precedes Unix epoch"))? }) }; println!("{}", serde_json::to_string_pretty(&restore_pitr_with_coord(&src, &a.coord.to_coordinator(&a.cell_id), &dst, pt).await?)?); Ok(()) };
 }
-
 #[derive(Parser, Debug)]
-#[command(
-    name = "simpledb",
-    about = "Cloud-native Rust OLTP database over HTTP + Apache OpenDAL Object Storage"
-)]
+#[command(name = "simpledb", about = "Cloud-native Rust OLTP database over HTTP + Apache OpenDAL Object Storage")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-
 def_enums! {
     #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
     enum CoordBackendArg { ObjectStore, Etcd }
@@ -76,16 +67,22 @@ def_enums! {
     enum EtcdModeArg { Full, LeaseOnly }
     #[derive(Subcommand, Debug)]
     enum Command {
-        WalVoter { #[arg(long)] listen: SocketAddr, #[arg(long)] directory: std::path::PathBuf, #[arg(long)] tls_cert: String, #[arg(long)] tls_key: String, #[arg(long)] tls_client_ca: String },
+        WalVoter {
+            #[arg(long, required = true, value_delimiter = ',')] listen: Vec<SocketAddr>,
+            /// Share one journal between distinct Cell ports. Use a new directory and keep the same port set on restart.
+            #[arg(long)] shared_wal: bool,
+            /// Phase 2.2: Single-port Multi-LS Shared Log Service (unlimited dynamic LsIds, sharded disk writers).
+            #[arg(long, default_value_t = false)] multi_ls: bool,
+            #[arg(long, default_value_t = simpledb_storage::wal_voter::DEFAULT_MULTI_LS_SHARDS)] log_shards: usize,
+            #[arg(long)] directory: std::path::PathBuf, #[arg(long)] tls_cert: String, #[arg(long)] tls_key: String, #[arg(long)] tls_client_ca: String
+        }, DataNode(DataNodeArgs),
         Primary { #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] group_commit_ms: Option<u64>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String> },
         Replica { #[arg(long, default_value = "127.0.0.1:8081")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] primary_url: Option<String>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] upstream_tls: ClientTlsArgs },
-        Router(RouterArgs), Tso(TsoArgs), Standalone(StandaloneArgs), Pitr(PitrArgs),
-        WalExport { #[arg(long)] storage: String },
+        Router(RouterArgs), Tso(TsoArgs), Standalone(StandaloneArgs), Pitr(PitrArgs), WalExport { #[arg(long)] storage: String },
         CoordBootstrap { #[arg(long)] storage: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long, default_value_t = false)] force: bool, #[command(flatten)] coord: CoordArgs },
         BenchInproc { #[arg(long, default_value = "memory://")] storage: String, #[arg(long, default_value_t = 500)] rows: usize, #[arg(long, default_value_t = 20_000)] iters: usize },
     }
 }
-
 def_args! {
     struct CoordArgs {
         #[arg(long, env = "SIMPLEDB_COORD_BACKEND", value_enum)] coord_backend: Option<CoordBackendArg>, #[arg(long, env = "SIMPLEDB_ETCD_ENDPOINTS", value_delimiter = ',')] etcd_endpoints: Vec<String>,
@@ -116,6 +113,20 @@ def_args! {
     struct TsoArgs { #[arg(long, default_value = "127.0.0.1:8010")] listen: SocketAddr, #[arg(long, env = "SIMPLEDB_ADVERTISE_URL")] advertise_url: Option<String>, #[arg(long, default_value_t = 3_000)] window_ms: u64, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] coord: CoordArgs }
     struct StandaloneArgs { #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr, #[arg(long, default_value = "file:///tmp/simpledb")] storage: String, #[arg(long, default_value_t = 2)] replicas: usize, #[arg(long, default_value_t = 5)] group_commit_ms: u64, #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, default_value_t = 100)] slow_query_ms: u64, #[command(flatten)] tls: ServerTlsArgs }
     struct PitrArgs { #[arg(long)] source: String, #[arg(long)] target: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long)] to_lsn: Option<u64>, #[arg(long)] to_time: Option<String>, #[command(flatten)] coord: CoordArgs }
+    struct DataNodeArgs {
+        #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr,
+        #[arg(long, env = "SIMPLEDB_NODE_ID")] node_id: Option<String>,
+        #[arg(long, env = "SIMPLEDB_STORAGE", default_value = "memory://")] storage: String,
+        #[arg(long, value_delimiter = ',', default_value = "ls-0")] shards: Vec<String>,
+        #[arg(long)] cache_dir: Option<String>,
+        #[arg(long, default_value_t = 0)] l2_cache_bytes: u64,
+        #[arg(long)] memory_limit_bytes: Option<u64>,
+        #[arg(long)] worker_threads: Option<usize>,
+        #[arg(long)] bg_threads: Option<usize>,
+        #[arg(long, default_value_t = false)] auth_enabled: bool,
+        #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>,
+        #[command(flatten)] tls: ServerTlsArgs,
+    }
 }
 
 impl CoordArgs {
@@ -150,175 +161,112 @@ impl ObsArgs {
 }
 impl NodeCommon {
     fn resolve(
-        &self,
-        cli_gc_ms: Option<u64>,
-        cli_tok: Option<String>,
-        cli_ctls: Option<ClientTlsConfig>,
-        svc: &str,
+        &self, cli_gc_ms: Option<u64>, cli_tok: Option<String>, cli_ctls: Option<ClientTlsConfig>, svc: &str,
     ) -> Result<(String, StorageConfig, TxnConfig, AuthConfig, ServerOptions)> {
-        let f_opt = self
-            .config
-            .as_deref()
-            .map(NodeFileConfig::load_from_json_file);
-        let file = f_opt.transpose()?.unwrap_or_default();
-        let file_etcd_cid = match &file.storage {
+        let f_opt = self.config.as_deref().map(NodeFileConfig::load_from_json_file);
+        let file = f_opt.transpose()?.unwrap_or_default(); let file_etcd_cid = match &file.storage {
             Some(s) => match &s.coordinator {
-                CoordCfg::Etcd(ec) if !ec.cell_id.is_empty() && ec.cell_id != "default" => {
-                    Some(ec.cell_id.clone())
-                }
+                CoordCfg::Etcd(ec) if !ec.cell_id.is_empty() && ec.cell_id != "default" => { Some(ec.cell_id.clone()) }
                 _ => None,
-            },
-            None => None,
-        };
-        let cid = self
-            .cell_id
-            .clone()
-            .or(file.cell_id)
-            .or(file_etcd_cid)
-            .unwrap_or_else(|| "default".into());
+            }, None => None,
+        }; let cid = self.cell_id.clone().or(file.cell_id).or(file_etcd_cid).unwrap_or_else(|| "default".into());
         let mut scfg = file.storage.unwrap_or_else(|| StorageConfig {
-            object_store: Osc::LocalFs {
-                root: "/tmp/simpledb".into(),
-            },
-            ..Default::default()
-        });
-        if let Some(ref uri) = self.storage {
-            scfg.object_store = parse_uri(uri)?;
-        }
+            object_store: Osc::LocalFs { root: "/tmp/simpledb".into() },..Default::default()
+        }); if let Some(ref uri) = self.storage { scfg.object_store = parse_uri(uri)?; }
         set_opt! { scfg.group_commit_interval_ms => cli_gc_ms, scfg.compaction_io_limit_bytes_per_sec => self.compaction_io_limit_bps };
-        set_opt! { some scfg.local_disk_cache_dir => self.cache_dir };
-        scfg.coordinator = self.coord.merge_into(&cid, scfg.coordinator);
-        let mut auth = file.auth.unwrap_or_default();
-        auth.auth_enabled |= self.auth_enabled;
-        set_opt! { some auth.admin_token => cli_tok.filter(|s| !s.trim().is_empty()) };
-        let mut diagnostics = file.diagnostics.unwrap_or_default();
-        set_opt! { diagnostics.slow_query_threshold_ms => self.slow_query_ms };
-        let ha = self.ha.merge_into(file.ha);
+        set_opt! { some scfg.local_disk_cache_dir => self.cache_dir }; scfg.coordinator = self.coord.merge_into(&cid, scfg.coordinator);
+        let mut auth = file.auth.unwrap_or_default(); auth.auth_enabled |= self.auth_enabled;
+        set_opt! { some auth.admin_token => cli_tok.filter(|s| !s.trim().is_empty()) }; let mut diagnostics = file.diagnostics.unwrap_or_default();
+        set_opt! { diagnostics.slow_query_threshold_ms => self.slow_query_ms }; let ha = self.ha.merge_into(file.ha);
         let bad_wal = ha.as_ref().is_some_and(|h| h.enabled) || svc != "simpledb-primary";
-        ensure!(
-            !(scfg.local_append_wal && bad_wal),
-            "local append WAL requires a private primary without HA"
-        );
-        let client_tls = match cli_ctls {
-            Some(c) => merge_ctls(
-                file.client_tls,
-                &c.ca_cert_path,
-                &c.client_cert_path,
-                &c.client_key_path,
-            ),
-            None => file.client_tls,
-        };
-        let opts = ServerOptions {
-            tls: self.tls.merge_into(file.tls)?,
-            client_tls,
-            diagnostics,
-            ha,
-            audit_sink: self.obs.merge_audit_sink(file.audit_sink)?,
-            otel: merge_otel(self.obs.otlp_traces_endpoint.as_ref(), svc, file.otel),
+        ensure!(!(scfg.local_append_wal && bad_wal), "local append WAL requires a private primary without HA"); let client_tls = match cli_ctls {
+            Some(c) => merge_ctls(file.client_tls, &c.ca_cert_path, &c.client_cert_path, &c.client_key_path), None => file.client_tls,
+        }; let opts = ServerOptions {
+            tls: self.tls.merge_into(file.tls)?, client_tls, diagnostics, ha,
+            audit_sink: self.obs.merge_audit_sink(file.audit_sink)?, otel: merge_otel(self.obs.otlp_traces_endpoint.as_ref(), svc, file.otel),
             oidc: file.oidc,
-        };
-        Ok((cid, scfg, file.txn.unwrap_or_default(), auth, opts))
+        }; Ok((cid, scfg, file.txn.unwrap_or_default(), auth, opts))
     }
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            fail_sig("Ctrl+C", e).await;
-        }
-    };
+    let ctrl_c = async { if let Err(e) = tokio::signal::ctrl_c().await { fail_sig("Ctrl+C", e).await; } };
     #[cfg(unix)]
     let term = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
-                let _ = sig.recv().await;
-            }
+            Ok(mut sig) => { let _ = sig.recv().await; }
             Err(e) => fail_sig("SIGTERM", e).await,
         }
     };
     #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
+    let term = std::future::pending::<()>(); tokio::select! {
         () = ctrl_c => tracing::info!("received SIGINT — initiating graceful shutdown"),
         () = term => tracing::info!("received SIGTERM — initiating graceful shutdown"),
     }
 }
 
 fn main() -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()?
-        .block_on(async_main())
+    let cli = Cli::parse();
+    let (fg_workers, bg_workers) = match &cli.command { Command::DataNode(a) => (a.worker_threads, a.bg_threads), _ => (None, None) };
+    let mut fg_builder = tokio::runtime::Builder::new_multi_thread(); fg_builder.thread_stack_size(8 * 1024 * 1024).enable_all();
+    if let Some(w) = fg_workers.filter(|&n| n > 0) { fg_builder.worker_threads(w); }
+    let bg_rt = bg_workers.filter(|&n| n > 0).map(|w| {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(w).thread_name("simpledb-bg").thread_stack_size(8 * 1024 * 1024)
+            .enable_all().build()
+    }).transpose()?; let bg_handle = bg_rt.as_ref().map(|r| r.handle().clone());
+    let res = fg_builder.build()?.block_on(async_main(cli, bg_handle)); drop(bg_rt); res
 }
 
-async fn async_main() -> Result<()> {
-    let f = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(f).init();
-    match Cli::parse().command {
-        Command::WalVoter {
-            listen,
-            directory,
-            tls_cert,
-            tls_key,
-            tls_client_ca,
-        } => {
-            let cfg = TlsConfig {
-                cert_path: tls_cert,
-                key_path: tls_key,
-                client_ca_path: Some(tls_client_ca),
-            };
+async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
+    let f = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")); tracing_subscriber::fmt().with_env_filter(f).init();
+    match cli.command {
+        Command::WalVoter { listen, shared_wal, multi_ls, log_shards, directory, tls_cert, tls_key, tls_client_ca } => {
+            let cfg = TlsConfig { cert_path: tls_cert, key_path: tls_key, client_ca_path: Some(tls_client_ca) };
             let tls = simpledb_server::tls::build_tls_acceptor(&cfg)?;
-            tokio::select! {
-                res = simpledb_storage::wal_voter::serve(listen, &directory, tls) => { res?; }
+            ensure!(shared_wal || listen.len() == 1, "multiple WAL voter ports require --shared-wal"); tokio::select! {
+                res = async {
+                    if multi_ls { simpledb_storage::wal_voter::serve_multi_ls(listen[0], &directory, log_shards, tls).await } else if shared_wal { simpledb_storage::wal_voter::serve_shared(&listen, &directory, tls).await } else { simpledb_storage::wal_voter::serve(listen[0], &directory, tls).await }
+                } => { res?; }
                 _ = shutdown_signal() => {}
             }
         }
+        Command::DataNode(a) => {
+            let base_obj = parse_uri(&a.storage)?; let mut mounts = Vec::with_capacity(a.shards.len()); for ls_id in &a.shards {
+                let obj = match &base_obj {
+                    Osc::LocalFs { root } => {
+                        let p = std::path::Path::new(root).join(ls_id); std::fs::create_dir_all(&p)?;
+                        Osc::LocalFs { root: p.to_string_lossy().into() }
+                    }
+                    other => other.clone(),
+                }; mounts.push(LsMountConfig {
+                    ls_id: ls_id.clone(), role: simpledb_common::NodeRole::Primary,
+                    storage: StorageConfig { object_store: obj,..StorageConfig::default() }, primary_url: None,
+                    txn: TxnConfig::default(), opts: ServerOptions::default(),
+                });
+            }
+            let opts = DataNodeOptions {
+                node_id: a.node_id.unwrap_or_else(|| simpledb_common::short_id("dn-", 8)), memory_limit_bytes: a.memory_limit_bytes,
+                cache_dir: a.cache_dir, l2_cache_bytes: a.l2_cache_bytes,
+                auth_cfg: AuthConfig { auth_enabled: a.auth_enabled, admin_token: a.admin_token }, base_txn_cfg: TxnConfig::default(),
+                tls: a.tls.to_config()?, bg_runtime,
+            }; let dn = start_datanode(a.listen, mounts, opts).await?; let u = dn.url(); run_served(
+                format!("SimpleDB Multi-LS DataNode '{}' listening on {u} ({} shards mounted)", dn.state.node_id, dn.state.shards.len()),
+                dn.shutdown(),
+            ).await;
+        }
         Command::WalExport { storage } => {
-            let Osc::LocalFs { root } = parse_uri(&storage)? else {
-                bail!("wal-export requires a local file:// volume");
-            };
+            let Osc::LocalFs { root } = parse_uri(&storage)? else { bail!("wal-export requires a local file:// volume"); };
             simpledb_storage::ObjectStoreClient::export_local_wal(std::path::Path::new(&root))?;
         }
-        Command::Primary {
-            listen,
-            common,
-            group_commit_ms,
-            admin_token,
-        } => {
-            run_data_node(listen, common, group_commit_ms, admin_token, None, None).await?;
-        }
-        Command::Replica {
-            listen,
-            common,
-            primary_url,
-            admin_token,
-            upstream_tls,
-        } => {
-            let ctls = upstream_tls.to_config();
-            run_data_node(listen, common, None, admin_token, Some(primary_url), ctls).await?;
-        }
-        Command::Router(a) => run_router(a).await?,
-        Command::Tso(a) => run_tso(a).await?,
-        Command::Standalone(a) => run_standalone(a).await?,
-        Command::Pitr(a) => run_pitr(a).await?,
-        Command::CoordBootstrap {
-            storage,
-            cell_id,
-            force,
-            coord,
-        } => {
-            let (s, e) = (parse_uri(&storage)?, coord.to_etcd_config(&cell_id));
-            let r = bootstrap_etcd_from_object_store(&s, &e, force).await?;
+        Command::Primary { listen, common, group_commit_ms, admin_token } => { run_data_node(listen, common, group_commit_ms, admin_token, None, None).await?; }
+        Command::Replica { listen, common, primary_url, admin_token, upstream_tls } => { let ctls = upstream_tls.to_config(); run_data_node(listen, common, None, admin_token, Some(primary_url), ctls).await?; }
+        Command::Router(a) => run_router(a).await?, Command::Tso(a) => run_tso(a).await?,
+        Command::Standalone(a) => run_standalone(a).await?, Command::Pitr(a) => run_pitr(a).await?,
+        Command::CoordBootstrap { storage, cell_id, force, coord } => {
+            let (s, e) = (parse_uri(&storage)?, coord.to_etcd_config(&cell_id)); let r = bootstrap_etcd_from_object_store(&s, &e, force).await?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
-        Command::BenchInproc {
-            storage,
-            rows,
-            iters,
-        } => {
-            run_inproc_bench(&storage, rows, iters).await?;
-        }
+        Command::BenchInproc { storage, rows, iters } => { run_inproc_bench(&storage, rows, iters).await?; }
     }
     Ok(())
 }
@@ -326,48 +274,19 @@ async fn async_main() -> Result<()> {
 async fn run_router(a: RouterArgs) -> Result<()> {
     let ha_storage = a.ha_storage.as_deref().map(parse_uri).transpose()?;
     let topology_storage = a.topology_storage.as_deref().map(parse_uri).transpose()?;
-    let ha_coordinator = if a.coord.is_etcd() {
-        Some(CoordCfg::Etcd(a.coord.to_etcd_config(&a.cell_id)))
-    } else {
-        ha_storage.as_ref().map(|_| CoordCfg::ObjectStore)
-    };
-    let tso_mode = match a.tso_endpoint {
-        Some(ep) => TsoMode::Remote {
-            endpoints: vec![ep],
-        },
-        None => TsoMode::Embedded,
-    };
+    let ha_coordinator = if a.coord.is_etcd() { Some(CoordCfg::Etcd(a.coord.to_etcd_config(&a.cell_id))) } else { ha_storage.as_ref().map(|_| CoordCfg::ObjectStore) };
+    let tso_mode = match a.tso_endpoint { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
     let distributed = a.distributed.then(|| DistributedConfig {
-        enabled: true,
-        async_commit: a.async_commit,
-        rebalance_interval_secs: a.rebalance_interval_secs,
-        pitr_retention_secs: a.pitr_retention_secs,
-        tso_mode,
-        internal_auth_token: a.admin_token.clone(),
-        ..Default::default()
-    });
-    let opts = RouterOptions {
-        tls: a.tls.to_config()?,
-        upstream_tls: a.upstream_tls.to_config(),
-        admin_token: a.admin_token,
-        auth_enabled: a.auth_enabled,
-        ha_storage,
-        ha_coordinator,
-        topology_storage,
-        default_cell_id: Some(a.cell_id),
-        otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None),
-        distributed,
-        advertise_url: a.advertise_url,
-    };
-    let (p, reps) = (a.primary.clone(), a.replicas.clone());
-    let rt = start_router_node_with_options(a.listen, p, reps, opts).await?;
-    let u = rt.url();
-    let msg = format!(
-        "SimpleDB Router listening on {u} (primary={}, replicas={:?}, ui={u}/ui)",
-        a.primary, a.replicas
-    );
-    run_served(msg, rt.shutdown()).await;
-    Ok(())
+        enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, pitr_retention_secs: a.pitr_retention_secs,
+        tso_mode, internal_auth_token: a.admin_token.clone(),..Default::default()
+    }); let opts = RouterOptions {
+        tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,
+        ha_storage, ha_coordinator, topology_storage, default_cell_id: Some(a.cell_id),
+        otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None), distributed, advertise_url: a.advertise_url,
+    }; let (p, reps) = (a.primary.clone(), a.replicas.clone());
+    let rt = start_router_node_with_options(a.listen, p, reps, opts).await?; let u = rt.url();
+    let msg = format!("SimpleDB Router listening on {u} (primary={}, replicas={:?}, ui={u}/ui)", a.primary, a.replicas);
+    run_served(msg, rt.shutdown()).await; Ok(())
 }
 
 async fn run_tso(a: TsoArgs) -> Result<()> {
@@ -377,10 +296,7 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
     use simpledb_common::{DbError, const_time_eq, timestamp::GlobalTs};
     use simpledb_server::internal_dist::INTERNAL_HDR_TOKEN;
     use simpledb_server::protocol::{ApiError, extract_bearer_token, header_str};
-    use simpledb_tso::{
-        EtcdTsoBackend, MemoryTsoBackend, TsoAdvanceRequest, TsoAllocRequest, TsoAllocResponse,
-        TsoServer, TsoWindowBackend,
-    };
+    use simpledb_tso::{EtcdTsoBackend, MemoryTsoBackend, TsoAdvanceRequest, TsoAllocRequest, TsoAllocResponse, TsoServer, TsoWindowBackend};
     use std::sync::Arc;
     type TsoSt = (Arc<TsoServer>, Option<String>);
     fns! {
@@ -389,230 +305,83 @@ async fn run_tso(a: TsoArgs) -> Result<()> {
         async fn h_alloc(State((s, t)): State<TsoSt>, h: HeaderMap, Json(r): Json<TsoAllocRequest>) -> Result<Json<TsoAllocResponse>, ApiError> => { auth(&t, &h)?; let (first, count) = s.allocate_batch(r.count).await.map_err(ApiError)?; Ok(Json(TsoAllocResponse { first_ts: first.as_u64(), count })) };
         async fn h_adv(State((s, t)): State<TsoSt>, h: HeaderMap, Json(r): Json<TsoAdvanceRequest>) -> Result<StatusCode, ApiError> => { auth(&t, &h)?; s.advance_durable(GlobalTs(r.min_ts)).await.map_err(ApiError)?; Ok(StatusCode::OK) };
     }
-    let listener = tokio::net::TcpListener::bind(a.listen).await?;
-    let (local, use_etcd) = (listener.local_addr()?, a.coord.is_etcd());
-    let bound = if let Some(u) = a.advertise_url.filter(|u| !u.trim().is_empty()) {
-        u.trim_end_matches('/').into()
-    } else {
-        ensure!(
-            !(use_etcd && local.ip().is_unspecified()),
-            "TSO listening on unspecified address '{local}' with etcd requires --advertise-url"
-        );
+    let listener = tokio::net::TcpListener::bind(a.listen).await?; let (local, use_etcd) = (listener.local_addr()?, a.coord.is_etcd());
+    let bound = if let Some(u) = a.advertise_url.filter(|u| !u.trim().is_empty()) { u.trim_end_matches('/').into() } else {
+        ensure!(!(use_etcd && local.ip().is_unspecified()), "TSO listening on unspecified address '{local}' with etcd requires --advertise-url");
         format!("http://{local}")
     };
-    let backend: Arc<dyn TsoWindowBackend> = if use_etcd {
-        EtcdTsoBackend::connect(&a.coord.to_etcd_config("_global"), &bound, 6).await?
-    } else {
-        MemoryTsoBackend::new(0)
-    };
-    let srv = TsoServer::start(backend, a.window_ms).await?;
-    let app = Router::new()
-        .route("/v1/health", get(h_health))
-        .route("/v1/ready", get(h_health))
-        .route("/internal/tso/alloc", post(h_alloc))
-        .route("/internal/tso/advance", post(h_adv))
-        .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state((srv.clone(), a.admin_token));
-    tracing::info!(
-        "SimpleDB TSO Leader listening on {bound} (window_ms={})",
-        a.window_ms
-    );
-    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
-    let mut serve_h = tokio::spawn(simpledb_server::tls::serve_axum_with_optional_tls(
-        listener, app, None, sd_rx,
-    ));
+    let backend: Arc<dyn TsoWindowBackend> = if use_etcd { EtcdTsoBackend::connect(&a.coord.to_etcd_config("_global"), &bound, 6).await? } else { MemoryTsoBackend::new(0) };
+    let srv = TsoServer::start(backend, a.window_ms).await?; let auth_en = a.admin_token.is_some();
+    let grpc_tso = simpledb_server::grpc::build_standalone_tso_grpc_router(srv.clone(), a.admin_token.clone(), auth_en); let app = Router::new()
+        .route("/v1/health", get(h_health)).route("/v1/ready", get(h_health))
+        .route("/internal/tso/alloc", post(h_alloc)).route("/internal/tso/advance", post(h_adv))
+        .layer(DefaultBodyLimit::max(64 * 1024)).with_state((srv.clone(), a.admin_token));
+    tracing::info!("SimpleDB TSO Leader listening on {bound} (window_ms={})", a.window_ms); let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    let mut serve_h = tokio::spawn(simpledb_server::tls::serve_axum_and_grpc_with_optional_tls(listener, app, Some(grpc_tso), None, sd_rx));
     // R6-D5: Exit non-zero if etcd leadership is fenced so supervisors can restart/re-elect.
     let wait_fenced = async {
-        if !use_etcd {
-            std::future::pending::<()>().await;
-        }
-        let mut iv = tokio::time::interval(std::time::Duration::from_millis(250));
-        loop {
-            iv.tick().await;
-            if srv.is_fenced() {
-                break;
-            }
-        }
-    };
-    let mut fenced_exit = false;
-    tokio::select! {
+        if !use_etcd { std::future::pending::<()>().await; }
+        let mut iv = tokio::time::interval(std::time::Duration::from_millis(250)); loop { iv.tick().await; if srv.is_fenced() { break; } }
+    }; let mut fenced_exit = false; tokio::select! {
         _ = &mut serve_h => {}
         _ = wait_fenced => {
-            fenced_exit = true;
-            tracing::error!("SimpleDB TSO Leader fenced; shutting down for supervisor restart");
-            let _ = sd_tx.send(true);
-            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() {
-                serve_h.abort();
-            }
+            fenced_exit = true; tracing::error!("SimpleDB TSO Leader fenced; shutting down for supervisor restart");
+            let _ = sd_tx.send(true); if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() { serve_h.abort(); }
         }
         _ = shutdown_signal() => {
-            let _ = sd_tx.send(true);
-            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() {
-                serve_h.abort();
-            }
+            let _ = sd_tx.send(true); if tokio::time::timeout(std::time::Duration::from_secs(2), &mut serve_h).await.is_err() { serve_h.abort(); }
         }
     }
-    srv.shutdown();
-    if fenced_exit {
-        anyhow::bail!("TSO leader fenced");
-    }
+    srv.shutdown(); if fenced_exit { anyhow::bail!("TSO leader fenced"); }
     Ok(())
 }
 
 async fn run_standalone(a: StandaloneArgs) -> Result<()> {
-    let scfg = storage_cfg(&a.storage, a.group_commit_ms)?;
-    validate_standalone_storage(&scfg, a.replicas)?;
-    let nopts = ServerOptions {
-        diagnostics: DiagnosticsConfig {
-            slow_query_threshold_ms: a.slow_query_ms,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let acfg = AuthConfig {
-        auth_enabled: a.auth_enabled,
-        admin_token: a.admin_token.clone(),
-    };
-    let addr: SocketAddr = "127.0.0.1:0".parse()?;
-    let primary = start_primary_node_with_options(
-        addr,
-        "default",
-        scfg.clone(),
-        TxnConfig::default(),
-        acfg.clone(),
-        nopts.clone(),
-    )
-    .await?;
-    let mut reps = Vec::with_capacity(a.replicas);
-    let started: Result<_> = async {
-        let mut rurls = Vec::with_capacity(a.replicas);
-        for _ in 0..a.replicas {
+    let scfg = storage_cfg(&a.storage, a.group_commit_ms)?; validate_standalone_storage(&scfg, a.replicas)?; let nopts = ServerOptions {
+        diagnostics: DiagnosticsConfig { slow_query_threshold_ms: a.slow_query_ms,..Default::default() },..Default::default()
+    }; let acfg = AuthConfig { auth_enabled: a.auth_enabled, admin_token: a.admin_token.clone() }; let addr: SocketAddr = "127.0.0.1:0".parse()?;
+    let primary = start_primary_node_with_options(addr, "default", scfg.clone(), TxnConfig::default(), acfg.clone(), nopts.clone()).await?;
+    let mut reps = Vec::with_capacity(a.replicas); let started: Result<_> = async {
+        let mut rurls = Vec::with_capacity(a.replicas); for _ in 0..a.replicas {
             let r = start_replica_node_with_options(
-                addr,
-                "default",
-                scfg.clone(),
-                TxnConfig::default(),
-                acfg.clone(),
-                Some(primary.url()),
-                nopts.clone(),
-            )
-            .await?;
-            rurls.push(r.url());
-            reps.push(r);
+                addr, "default", scfg.clone(), TxnConfig::default(), acfg.clone(), Some(primary.url()), nopts.clone(),
+            ).await?; rurls.push(r.url()); reps.push(r);
         }
-        let ropts = RouterOptions {
-            tls: a.tls.to_config()?,
-            admin_token: a.admin_token,
-            auth_enabled: a.auth_enabled,
-            ..Default::default()
-        };
+        let ropts = RouterOptions { tls: a.tls.to_config()?, admin_token: a.admin_token, auth_enabled: a.auth_enabled,..Default::default() };
         Ok(start_router_node_with_options(a.listen, primary.url(), rurls, ropts).await?)
-    }
-    .await;
-    let router = match started {
-        Ok(rt) => rt,
-        Err(e) => {
-            shutdown_nodes(reps, primary).await;
-            return Err(e);
-        }
-    };
-    let (u, uri) = (
-        router.url(),
-        simpledb_common::config::redact_storage_uri(&a.storage),
-    );
-    let msg = format!(
-        "SimpleDB Standalone ready at {u} (1 Primary + {} Replicas, storage={uri}, ui={u}/ui)",
-        a.replicas
-    );
-    run_served(msg, async {
-        router.shutdown().await;
-        shutdown_nodes(reps, primary).await;
-    })
-    .await;
-    Ok(())
+    }.await; let router = match started { Ok(rt) => rt, Err(e) => { shutdown_nodes(reps, primary).await; return Err(e); } };
+    let (u, uri) = (router.url(), simpledb_common::config::redact_storage_uri(&a.storage));
+    let msg = format!("SimpleDB Standalone ready at {u} (1 Primary + {} Replicas, storage={uri}, ui={u}/ui)", a.replicas);
+    run_served(msg, async { router.shutdown().await; shutdown_nodes(reps, primary).await; }).await; Ok(())
 }
 
 async fn run_inproc_bench(storage: &str, rows: usize, iters: usize) -> Result<()> {
-    let (rows, iters) = (rows.max(1), iters.max(1));
-    let scfg = storage_cfg(storage, 2)?;
-    let node = start_primary_node(
-        "127.0.0.1:0".parse()?,
-        "bench",
-        scfg,
-        TxnConfig::default(),
-        AuthConfig::default(),
-    )
-    .await?;
-    let (sql, t) = (node.state.sql(), TenantContext::default_tenant());
-    let opt = |dur| QueryRequestOpts {
-        durability: dur,
-        ..Default::default()
-    };
+    let (rows, iters) = (rows.max(1), iters.max(1)); let scfg = storage_cfg(storage, 2)?;
+    let node = start_primary_node("127.0.0.1:0".parse()?, "bench", scfg, TxnConfig::default(), AuthConfig::default()).await?;
+    let (sql, t) = (node.state.sql(), TenantContext::default_tenant()); let opt = |dur| QueryRequestOpts { durability: dur,..Default::default() };
     for ddl in [
-        "CREATE TABLE kv (id BIGINT PRIMARY KEY, val VARCHAR(64), cnt BIGINT)",
-        "CREATE TABLE ev (id BIGINT PRIMARY KEY, payload JSON NOT NULL)",
+        "CREATE TABLE kv (id BIGINT PRIMARY KEY, val VARCHAR(64), cnt BIGINT)", "CREATE TABLE ev (id BIGINT PRIMARY KEY, payload JSON NOT NULL)",
         "CREATE INDEX idx_ev ON ev (payload) USING INVERTED",
-    ] {
-        sql.execute(&t, opt(Dur::Sync), ddl, &[]).await?;
-    }
-    let cities = ["Shanghai", "Beijing", "Tokyo", "London", "NYC"];
-    for i in 1..=rows {
+    ] { sql.execute(&t, opt(Dur::Sync), ddl, &[]).await?; }
+    let cities = ["Shanghai", "Beijing", "Tokyo", "London", "NYC"]; for i in 1..=rows {
         let id = Datum::Int64(i as i64);
-        let j = format!(
-            r#"{{"user":{{"city":"{}","tier":"vip"}},"score":{},"tags":["rust","oltp"]}}"#,
-            cities[i % 5],
-            (i % 100) + 1
-        );
-        let q1 = "INSERT INTO kv (id, val, cnt) VALUES (?, ?, 0)";
-        let q2 = "INSERT INTO ev (id, payload) VALUES (?, ?)";
-        sql.execute(
-            &t,
-            opt(Dur::Async),
-            q1,
-            &[id.clone(), Datum::String(format!("v{i}"))],
-        )
-        .await?;
-        sql.execute(&t, opt(Dur::Async), q2, &[id, Datum::String(j)])
-            .await?;
+        let j = format!(r#"{{"user":{{"city":"{}","tier":"vip"}},"score":{},"tags":["rust","oltp"]}}"#, cities[i % 5], (i % 100) + 1);
+        let q1 = "INSERT INTO kv (id, val, cnt) VALUES (?, ?, 0)"; let q2 = "INSERT INTO ev (id, payload) VALUES (?, ?)";
+        sql.execute(&t, opt(Dur::Async), q1, &[id.clone(), Datum::String(format!("v{i}"))]).await?;
+        sql.execute(&t, opt(Dur::Async), q2, &[id, Datum::String(j)]).await?;
     }
-    let sel = "SELECT id, val, cnt FROM kv WHERE id = ?";
-    let _ = sql
-        .execute(&t, opt(Dur::Sync), sel, &[Datum::Int64(1)])
-        .await?;
-    let id_fn = |i| Datum::Int64(((i % rows) + 1) as i64);
-    let dt_sel = bench_loop(&sql, &t, iters, Dur::Sync, sel, id_fn).await?;
-    sql.storage().compact_now(0).await?;
-    bench_loop(&sql, &t, rows, Dur::Sync, sel, |i| {
-        Datum::Int64((i + 1) as i64)
-    })
-    .await?;
-    let dt_sst = bench_loop(&sql, &t, iters, Dur::Sync, sel, id_fn).await?;
-    let sub = (iters / 4).max(1);
-    let jq = concat!(
-        "SELECT id, payload->>'$.user.city' FROM ev ",
-        "WHERE payload->>'$.user.city' = ? LIMIT 10"
-    );
-    let dt_json = bench_loop(&sql, &t, sub, Dur::Sync, jq, |i| {
-        Datum::String(cities[i % 5].into())
-    })
-    .await?;
-    let uq = "UPDATE kv SET cnt = cnt + 1 WHERE id = ?";
-    let dt_upd = bench_loop(&sql, &t, sub, Dur::Async, uq, id_fn).await?;
-    println!("=== SimpleDB In-Process Micro-Bench (storage={storage}, rows={rows}) ===");
-    for (lbl, n, s) in [
-        ("Point SELECT (MemTable):", iters, dt_sel),
-        ("Point SELECT (SST):", iters, dt_sst),
-        ("JSON Inverted LIMIT 10:", sub, dt_json),
-        ("Point UPDATE (Async):", sub, dt_upd),
-    ] {
-        println!(
-            "{lbl:<25}{:.0} ops/s ({:.2} us/op)",
-            n as f64 / s,
-            s * 1e6 / n as f64
-        );
-    }
-    node.shutdown().await;
-    Ok(())
+    let sel = "SELECT id, val, cnt FROM kv WHERE id = ?"; let _ = sql.execute(&t, opt(Dur::Sync), sel, &[Datum::Int64(1)]).await?;
+    let id_fn = |i| Datum::Int64(((i % rows) + 1) as i64); let dt_sel = bench_loop(&sql, &t, iters, Dur::Sync, sel, id_fn).await?;
+    sql.storage().compact_now(0).await?; bench_loop(&sql, &t, rows, Dur::Sync, sel, |i| { Datum::Int64((i + 1) as i64) })
+    .await?; let dt_sst = bench_loop(&sql, &t, iters, Dur::Sync, sel, id_fn).await?;
+    let sub = (iters / 4).max(1); let jq = concat!("SELECT id, payload->>'$.user.city' FROM ev ", "WHERE payload->>'$.user.city' = ? LIMIT 10");
+    let dt_json = bench_loop(&sql, &t, sub, Dur::Sync, jq, |i| { Datum::String(cities[i % 5].into()) }).await?;
+    let uq = "UPDATE kv SET cnt = cnt + 1 WHERE id = ?"; let dt_upd = bench_loop(&sql, &t, sub, Dur::Async, uq, id_fn).await?;
+    println!("=== SimpleDB In-Process Micro-Bench (storage={storage}, rows={rows}) ==="); for (lbl, n, s) in [
+        ("Point SELECT (MemTable):", iters, dt_sel), ("Point SELECT (SST):", iters, dt_sst),
+        ("JSON Inverted LIMIT 10:", sub, dt_json), ("Point UPDATE (Async):", sub, dt_upd),
+    ] { println!("{lbl:<25}{:.0} ops/s ({:.2} us/op)", n as f64 / s, s * 1e6 / n as f64); }
+    node.shutdown().await; Ok(())
 }
 
 #[cfg(test)]
@@ -620,107 +389,48 @@ mod tests {
     use super::*;
     #[test]
     fn test_v20_standalone_memory_replicas_validation() {
-        let mem = storage_cfg("memory://", 5).unwrap();
-        assert!(validate_standalone_storage(&mem, 2).is_err());
+        let mem = storage_cfg("memory://", 5).unwrap(); assert!(validate_standalone_storage(&mem, 2).is_err());
         assert!(validate_standalone_storage(&mem, 0).is_ok());
-        assert!(
-            validate_standalone_storage(
-                &storage_cfg("file:///tmp/simpledb_v20_test", 5).unwrap(),
-                2
-            )
-            .is_ok()
-        );
+        assert!(validate_standalone_storage(&storage_cfg("file:///tmp/simpledb_v20_test", 5).unwrap(), 2).is_ok());
     }
     #[test]
     fn test_v20_ha_cli_flags_preserve_file_ha_config() {
-        let dir = std::env::temp_dir().join(format!("smdb_v20_cfg_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("smdb_v20_cfg_{}", uuid::Uuid::new_v4())); std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("node.json");
         std::fs::write(&cfg_path, serde_json::json!({ "cell_id": "cell-x", "ha": { "enabled": false, "node_id": "file-node-1", "advertise_url": "http://10.0.0.1:8080", "lease_ttl_ms": 9500, "auto_promote": false, "router_url": "http://10.0.0.9:8000", "router_admin_token": "file-router-tok" } }).to_string()).unwrap();
-        let cli = Cli::try_parse_from([
-            "simpledb",
-            "primary",
-            "--config",
-            cfg_path.to_str().unwrap(),
-            "--ha-enabled",
-            "--auto-promote",
-        ])
-        .unwrap();
-        let Command::Primary { common, .. } = cli.command else {
-            panic!("expected Primary")
-        };
-        let (_, _, _, _, opts) = common
-            .resolve(None, None, None, "simpledb-primary")
-            .unwrap();
+        let cli = Cli::try_parse_from(["simpledb", "primary", "--config", cfg_path.to_str().unwrap(), "--ha-enabled", "--auto-promote"]).unwrap();
+        let Command::Primary { common, .. } = cli.command else { panic!("expected Primary") }; let (_, _, _, _, opts) = common
+            .resolve(None, None, None, "simpledb-primary").unwrap();
         let ha = opts.ha.expect("merged HaConfig must be present");
-        assert!(
-            ha.enabled && ha.auto_promote && ha.node_id == "file-node-1" && ha.lease_ttl_ms == 9500
-        );
-        assert_eq!(ha.advertise_url.as_deref(), Some("http://10.0.0.1:8080"));
-        assert_eq!(ha.router_url.as_deref(), Some("http://10.0.0.9:8000"));
-        assert_eq!(ha.router_admin_token.as_deref(), Some("file-router-tok"));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ha.enabled && ha.auto_promote && ha.node_id == "file-node-1" && ha.lease_ttl_ms == 9500);
+        assert_eq!(ha.advertise_url.as_deref(), Some("http://10.0.0.1:8080")); assert_eq!(ha.router_url.as_deref(), Some("http://10.0.0.9:8000"));
+        assert_eq!(ha.router_admin_token.as_deref(), Some("file-router-tok")); let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn test_v20_pitr_etcd_endpoints_enables_etcd_coordinator() {
         let cli = Cli::try_parse_from([
-            "simpledb",
-            "pitr",
-            "--source",
-            "/tmp/s",
-            "--target",
-            "/tmp/t",
-            "--to-lsn",
-            "10",
-            "--etcd-endpoints",
-            "http://127.0.0.1:2379",
-        ])
-        .unwrap();
-        let Command::Pitr(a) = cli.command else {
-            panic!("expected Pitr")
-        };
-        assert!(
-            matches!(a.coord.to_coordinator(&a.cell_id), CoordCfg::Etcd(ec) if ec.endpoints == vec!["http://127.0.0.1:2379".to_string()])
-        );
+            "simpledb", "pitr", "--source", "/tmp/s", "--target", "/tmp/t", "--to-lsn", "10", "--etcd-endpoints", "http://127.0.0.1:2379",
+        ]).unwrap(); let Command::Pitr(a) = cli.command else { panic!("expected Pitr") };
+        assert!(matches!(a.coord.to_coordinator(&a.cell_id), CoordCfg::Etcd(ec) if ec.endpoints == vec!["http://127.0.0.1:2379".to_string()]));
     }
     #[test]
     fn r2_coord_args_cell_id_override_in_merge_etcd() {
-        let base = CoordCfg::Etcd(EtcdConfig {
-            cell_id: "old-cell".into(),
-            endpoints: vec!["http://127.0.0.1:2379".into()],
-            ..Default::default()
-        });
-        let cli = Cli::try_parse_from([
-            "simpledb",
-            "primary",
-            "--cell-id",
-            "new-cell",
-            "--etcd-prefix",
-            "/smdb",
-        ])
-        .unwrap();
-        let Command::Primary { common, .. } = cli.command else {
-            panic!("expected Primary");
-        };
+        let base = CoordCfg::Etcd(EtcdConfig { cell_id: "old-cell".into(), endpoints: vec!["http://127.0.0.1:2379".into()],..Default::default() });
+        let cli = Cli::try_parse_from(["simpledb", "primary", "--cell-id", "new-cell", "--etcd-prefix", "/smdb"]).unwrap();
+        let Command::Primary { common, .. } = cli.command else { panic!("expected Primary"); };
         let merged = common.coord.merge_into("new-cell", base.clone());
         assert!(matches!(merged, CoordCfg::Etcd(ec) if ec.cell_id == "new-cell" && ec.prefix == "/smdb"));
-
         // Even without extra etcd flags, `--cell-id` must still override config-file EtcdConfig.cell_id.
         let cli2 = Cli::try_parse_from(["simpledb", "primary", "--cell-id", "cell-override"]).unwrap();
-        let Command::Primary { common: c2, .. } = cli2.command else {
-            panic!("expected Primary");
-        };
-        let merged2 = c2.coord.merge_into("cell-override", base);
-        assert!(matches!(merged2, CoordCfg::Etcd(ec) if ec.cell_id == "cell-override"));
+        let Command::Primary { common: c2, .. } = cli2.command else { panic!("expected Primary"); };
+        let merged2 = c2.coord.merge_into("cell-override", base); assert!(matches!(merged2, CoordCfg::Etcd(ec) if ec.cell_id == "cell-override"));
     }
     #[test]
     fn r5_d7_router_async_commit_cli_flag_accepts_false_and_true() {
         let parse = |args: &[&str]| {
             let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("failed for {args:?}: {e}"));
-            let Command::Router(r) = cli.command else { panic!("expected Router") };
-            r.async_commit
-        };
-        assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed"]));
+            let Command::Router(r) = cli.command else { panic!("expected Router") }; r.async_commit
+        }; assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed"]));
         assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit"]));
         assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit=false"]));
         assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit", "false"]));

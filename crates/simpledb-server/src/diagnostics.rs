@@ -2,10 +2,7 @@ use crate::{audit_sink::AuditSinkHandle, truncate_chars};
 use parking_lot::Mutex;
 use simpledb_common::{Lsn, NodeRole, config::DiagnosticsConfig, now_unix_ms};
 use std::collections::VecDeque;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 struct RingLog<T>(usize, Mutex<VecDeque<T>>);
 impl<T: Clone> RingLog<T> {
@@ -40,8 +37,7 @@ impl DiagnosticsStore {
         #[allow(clippy::too_many_arguments)]
         pub fn maybe_record_slow_query(&self, tenant: &str, database: &str, endpoint: &str, sql: &str, duration_ms: f64, rows: u64, is_write: bool, lsn: Lsn, node_role: NodeRole) {
             if duration_ms < self.slow_query_threshold_ms.load(Ordering::Relaxed) as f64 { return; }
-            self.slow_queries_total.fetch_add(1, Ordering::Relaxed);
-            let snippet = truncate_chars(sql, 512);
+            self.slow_queries_total.fetch_add(1, Ordering::Relaxed); let snippet = truncate_chars(sql, 512);
             tracing::warn!(target: "simpledb::slow_query", tenant, database, endpoint, duration_ms, rows, is_write, lsn, sql = %snippet, "slow query detected");
             self.slow_queries.push(SlowQueryRecord { timestamp_unix_ms: now_unix_ms(), tenant: tenant.into(), database: database.into(), endpoint: endpoint.into(), sql: snippet, duration_ms, rows, is_write, lsn, node_role });
         }

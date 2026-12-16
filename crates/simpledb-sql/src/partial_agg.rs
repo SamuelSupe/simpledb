@@ -1,15 +1,9 @@
 //! Two-Stage Distributed Partial/Final Aggregation Engine (P2).
 use self::{NumSum as Ns, PartialAggOp as Op, PartialAggState as St};
-use crate::dist_cell::{
-    CellBudget, MAX_DIST_CELL_ROWS, MAX_DIST_DISTINCT, decode_row_inline,
-    sort_and_slice_collated_nf,
-};
+use crate::dist_cell::{CellBudget, MAX_DIST_CELL_ROWS, MAX_DIST_DISTINCT, decode_row_inline, sort_and_slice_collated_nf};
 use crate::qos::approx_row_bytes;
 use crate::row_io::{parse_single_expr, table_scope};
-use crate::{
-    executor::ExecutionOutput,
-    expr::{self as ex, EqKey, RowScope},
-};
+use crate::{executor::ExecutionOutput, expr::{self as ex, EqKey, RowScope}};
 use bigdecimal::BigDecimal as Bd;
 use bytes::Bytes;
 use rust_decimal::{Decimal as Dec, prelude::ToPrimitive};
@@ -20,77 +14,32 @@ use simpledb_common::{Collation as C, ColumnMeta, DataType as Dt, Datum as D, *}
 use simpledb_storage::{PercolatorStorage, StorageEngine};
 use sqlparser::ast::{Expr, Ident, visit_expressions_mut};
 use std::cmp::Ordering::{Equal, Greater, Less};
-use std::{
-    collections::{HashMap, HashSet},
-    ops::ControlFlow,
-    sync::Arc,
-};
-struct GroupTable {
-    entries: Vec<(Vec<D>, Vec<AccState>)>,
-    fast: HashMap<Vec<EqKey>, usize>,
-    exact: bool,
-    col_flags: Vec<u8>,
-}
+use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::Arc};
+struct GroupTable { entries: Vec<(Vec<D>, Vec<AccState>)>, fast: HashMap<Vec<EqKey>, usize>, exact: bool, col_flags: Vec<u8> }
 impl GroupTable {
-    fn new() -> Self {
-        Self { entries: Vec::new(), fast: HashMap::new(), exact: false, col_flags: Vec::new() }
-    }
-    fn get_or_insert_mut(
-        &mut self,
-        gv: Vec<D>,
-        gcols: &[C],
-        plan: &PartialAggPlan,
-        budget: &mut CellBudget,
-    ) -> DbResult<&mut Vec<AccState>> {
-        if self.col_flags.len() < gv.len() {
-            self.col_flags.resize(gv.len(), 0);
-        }
-        let mut needs_exact = false;
-        for (i, d) in gv.iter().enumerate() {
+    fn new() -> Self { Self { entries: Vec::new(), fast: HashMap::new(), exact: false, col_flags: Vec::new() } }
+    fn get_or_insert_mut(&mut self, gv: Vec<D>, gcols: &[C], plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<&mut Vec<AccState>> {
+        if self.col_flags.len() < gv.len() { self.col_flags.resize(gv.len(), 0); }
+        let mut needs_exact = false; for (i, d) in gv.iter().enumerate() {
             let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
-            if matches!(d, D::Bytes(_) | D::Jsonb(_)) && c.normalizes_keys() {
-                needs_exact = true;
-            }
-            match d {
-                D::Bytes(_) => self.col_flags[i] |= 1,
-                D::Enum(..) | D::Jsonb(_) => self.col_flags[i] |= 2,
-                _ => {}
-            }
-            if self.col_flags[i] == 3 {
-                needs_exact = true;
-            }
+            if matches!(d, D::Bytes(_) | D::Jsonb(_)) && c.normalizes_keys() { needs_exact = true; }
+            match d { D::Bytes(_) => self.col_flags[i] |= 1, D::Enum(..) | D::Jsonb(_) => self.col_flags[i] |= 2, _ => {} }
+            if self.col_flags[i] == 3 { needs_exact = true; }
         }
-        if !self.exact && needs_exact {
-            self.exact = true;
-            self.fast.clear();
-        }
+        if !self.exact && needs_exact { self.exact = true; self.fast.clear(); }
         let idx = if self.exact {
             self.entries.iter().position(|(eg, _)| {
-                eg.len() == gv.len()
-                    && eg.iter().zip(&gv).enumerate().all(|(i, (a, b))| {
-                        let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
-                        ex::cmp_datum_collation(a, b, c) == Equal
+                eg.len() == gv.len() && eg.iter().zip(&gv).enumerate().all(|(i, (a, b))| {
+                        let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin); ex::cmp_datum_collation(a, b, c) == Equal
                     })
             })
-        } else {
-            let gk = gkey(&gv, gcols);
-            self.fast.get(&gk).copied()
-        };
-        if let Some(i) = idx {
-            return Ok(&mut self.entries[i].1);
-        }
+        } else { let gk = gkey(&gv, gcols); self.fast.get(&gk).copied() }; if let Some(i) = idx { return Ok(&mut self.entries[i].1); }
         if self.entries.len() >= MAX_DIST_CELL_ROWS {
-            return Err(DbError::QueryLimitExceeded(format!(
-                "distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})"
-            )));
+            return Err(DbError::QueryLimitExceeded(format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")));
         }
-        budget.charge_mem(approx_row_bytes(&gv) + 96 + (plan.agg_items.len() as u64) * 48)?;
-        let pos = self.entries.len();
-        if !self.exact {
-            self.fast.insert(gkey(&gv, gcols), pos);
-        }
-        self.entries.push((gv, empty_acc_states(plan)));
-        Ok(&mut self.entries[pos].1)
+        budget.charge_mem(approx_row_bytes(&gv) + 96 + (plan.agg_items.len() as u64) * 48)?; let pos = self.entries.len();
+        if !self.exact { self.fast.insert(gkey(&gv, gcols), pos); }
+        self.entries.push((gv, empty_acc_states(plan))); Ok(&mut self.entries[pos].1)
     }
 }
 type FastAcc = (u64, i128, i64, i64, bool);
@@ -98,146 +47,85 @@ type FastPlan = (Option<usize>, Vec<(usize, u8)>, Vec<usize>, usize);
 type PlanExprs = (Vec<Arc<Expr>>, Vec<C>, Vec<Option<Arc<Expr>>>, Vec<C>);
 const EMPTY_FAST: FastAcc = (0, 0, i64::MAX, i64::MIN, false);
 macro_rules! go {
-    (ret let $p:pat = $e:expr => $v:expr) => {
-        if let $p = $e {
-            return $v;
-        }
-    };
-    (ret $c:expr => $v:expr) => {
-        if $c {
-            return $v;
-        }
-    };
-    (cont $c:expr) => {
-        if $c {
-            continue;
-        }
-    };
+    (ret let $p:pat = $e:expr => $v:expr) => { if let $p = $e { return $v; } }; (ret $c:expr => $v:expr) => { if $c { return $v; } };
+    (cont $c:expr) => { if $c { continue; } };
 }
 macro_rules! fns {
-    ($($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
-        $($v fn $n($($p)*) $(-> $r)? { $b })*
-    };
-    (async $($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => {
-        $($v async fn $n($($p)*) $(-> $r)? { $b })*
-    };
+    ($($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => { $($v fn $n($($p)*) $(-> $r)? { $b })* };
+    (async $($v:vis fn $n:ident($($p:tt)*) $(-> $r:ty)? => $b:expr;)*) => { $($v async fn $n($($p)*) $(-> $r)? { $b })* };
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartialAggOp {
-    CountStar,
-    CountExpr { expr_sql: String, distinct: bool },
-    Sum { expr_sql: String, distinct: bool },
-    Avg { expr_sql: String, distinct: bool },
-    Min { expr_sql: String },
-    Max { expr_sql: String },
+    CountStar, CountExpr { expr_sql: String, distinct: bool }, Sum { expr_sql: String, distinct: bool }, Avg { expr_sql: String, distinct: bool },
+    Min { expr_sql: String }, Max { expr_sql: String },
 }
 impl PartialAggOp {
     fns! {
         pub(crate) fn parts(&self) -> Option<(&'static str, &str, bool)> => match self {
-            Self::CountStar => None,
-            Self::CountExpr { expr_sql, distinct } => Some(("COUNT", expr_sql, *distinct)),
+            Self::CountStar => None, Self::CountExpr { expr_sql, distinct } => Some(("COUNT", expr_sql, *distinct)),
             Self::Sum { expr_sql, distinct } => Some(("SUM", expr_sql, *distinct)),
-            Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)),
-            Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
+            Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)), Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
             Self::Max { expr_sql } => Some(("MAX", expr_sql, false)),
         };
         pub fn canonical_sql(&self) -> String => match self.parts() {
-            None => "COUNT(*)".into(),
-            Some((n, e, true)) => format!("{n}(DISTINCT {e})"),
-            Some((n, e, false)) => format!("{n}({e})"),
+            None => "COUNT(*)".into(), Some((n, e, true)) => format!("{n}(DISTINCT {e})"), Some((n, e, false)) => format!("{n}({e})"),
         };
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PartialAggItem {
-    pub out_name: String,
-    pub op: PartialAggOp,
-}
+pub struct PartialAggItem { pub out_name: String, pub op: PartialAggOp }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartialAggPlan {
-    pub database: String,
-    pub table: String,
+    pub database: String, pub table: String,
     #[serde(default)]
-    pub table_alias: Option<String>,
-    pub where_sql: Option<String>,
-    pub group_by_sql: Vec<String>,
-    pub group_out_names: Vec<String>,
-    pub projection_order: Vec<(bool, usize, String)>,
-    pub agg_items: Vec<PartialAggItem>,
-    pub having_sql: Option<String>,
-    pub order_by: Vec<(usize, bool)>,
+    pub table_alias: Option<String>, pub where_sql: Option<String>, pub group_by_sql: Vec<String>, pub group_out_names: Vec<String>,
+    pub projection_order: Vec<(bool, usize, String)>, pub agg_items: Vec<PartialAggItem>,
+    pub having_sql: Option<String>, pub order_by: Vec<(usize, bool)>,
     #[serde(default)]
-    pub nulls_first: Vec<Option<bool>>,
-    pub limit: Option<usize>,
-    pub offset: usize,
+    pub nulls_first: Vec<Option<bool>>, pub limit: Option<usize>, pub offset: usize,
 }
 mod dec_wire {
     use super::{Dec, Deserialize, Serialize};
-    pub fn serialize<S: serde::Serializer>(d: &Dec, s: S) -> Result<S::Ok, S::Error> {
-        d.serialize().serialize(s)
-    }
+    pub fn serialize<S: serde::Serializer>(d: &Dec, s: S) -> Result<S::Ok, S::Error> { d.serialize().serialize(s) }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Dec, D::Error> {
         let r = <[u8; 16]>::deserialize(d)?;
-        go!(ret r[0] != 0 || r[1] != 0 || r[2] > 28 || (r[3] & 0x7f) != 0 =>
-            Err(serde::de::Error::custom("invalid Decimal wire bytes")));
+        go!(ret r[0] != 0 || r[1] != 0 || r[2] > 28 || (r[3] & 0x7f) != 0 => Err(serde::de::Error::custom("invalid Decimal wire bytes")));
         Ok(Dec::deserialize(r))
     }
 }
 /// BUG-V20-13a + SQL-P0-3: Total commutative monoid over `(Int, Dec, Wide, F64)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NumSum {
-    Int(i128),
-    Dec(#[serde(with = "dec_wire")] Dec),
-    Wide(String),
-    F64(f64),
+    Int(i128), Dec(#[serde(with = "dec_wire")] Dec), Wide(String), F64(f64),
 }
 impl NumSum {
     fns! {
-        pub fn from_decimal_str(s: &str) -> Self =>
-            s.parse::<Dec>().map(Self::Dec).unwrap_or_else(|_| Self::Wide(s.to_owned()));
+        pub fn from_decimal_str(s: &str) -> Self => s.parse::<Dec>().map(Self::Dec).unwrap_or_else(|_| Self::Wide(s.to_owned()));
         fn from_datum(v: &D) -> Self => match v {
-            D::Int64(n) => Self::Int(*n as i128),
-            D::UInt64(n) => Self::Int(*n as i128),
-            D::Bool(b) => Self::Int(i128::from(*b)),
-            D::Float64(f) => Self::F64(*f),
-            D::Decimal(d) => Self::Dec(*d),
-            D::WideDecimal(w) => Self::Wide(w.to_plain_string()),
-            _ => v.as_decimal().map(Self::Dec)
-                .or_else(|| v.as_big_decimal().map(|w| Self::Wide(w.to_plain_string())))
+            D::Int64(n) => Self::Int(*n as i128), D::UInt64(n) => Self::Int(*n as i128),
+            D::Bool(b) => Self::Int(i128::from(*b)), D::Float64(f) => Self::F64(*f),
+            D::Decimal(d) => Self::Dec(*d), D::WideDecimal(w) => Self::Wide(w.to_plain_string()),
+            _ => v.as_decimal().map(Self::Dec).or_else(|| v.as_big_decimal().map(|w| Self::Wide(w.to_plain_string())))
                 .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(Self::F64)).unwrap_or(Self::Dec(Dec::ZERO)),
         };
         fn as_big(&self) -> Bd => match self {
-            Self::Int(n) => Bd::from(*n),
-            Self::Dec(d) => d.to_string().parse().unwrap_or_default(),
-            Self::Wide(s) => s.parse().unwrap_or_default(),
-            Self::F64(f) => Bd::try_from(*f).unwrap_or_default(),
+            Self::Int(n) => Bd::from(*n), Self::Dec(d) => d.to_string().parse().unwrap_or_default(),
+            Self::Wide(s) => s.parse().unwrap_or_default(), Self::F64(f) => Bd::try_from(*f).unwrap_or_default(),
         };
         fn merge(self, o: Self) -> Self => {
             let w = || Self::Wide((self.as_big() + o.as_big()).to_plain_string());
-            let bd_to_f64 = |b: &Bd| b.to_f64().unwrap_or_else(|| {
-                if *b < 0 { f64::NEG_INFINITY } else { f64::INFINITY }
-            });
+            let bd_to_f64 = |b: &Bd| b.to_f64().unwrap_or_else(|| { if *b < 0 { f64::NEG_INFINITY } else { f64::INFINITY } });
             let f = |x: &Self| match x {
-                Self::Int(n) => *n as f64,
-                Self::F64(v) => *v,
-                Self::Dec(d) => d.to_f64().unwrap_or_else(|| {
-                    if d.is_sign_negative() { f64::NEG_INFINITY } else { f64::INFINITY }
-                }),
+                Self::Int(n) => *n as f64, Self::F64(v) => *v,
+                Self::Dec(d) => d.to_f64().unwrap_or_else(|| { if d.is_sign_negative() { f64::NEG_INFINITY } else { f64::INFINITY } }),
                 Self::Wide(_) => bd_to_f64(&x.as_big()),
-            };
-            match (&self, &o) {
-                (Self::Int(a), Self::Int(b)) => a.checked_add(*b).map_or_else(w, Self::Int),
-                (Self::F64(a), Self::F64(b)) => Self::F64(*a + *b),
+            }; match (&self, &o) {
+                (Self::Int(a), Self::Int(b)) => a.checked_add(*b).map_or_else(w, Self::Int), (Self::F64(a), Self::F64(b)) => Self::F64(*a + *b),
                 (Self::F64(v), _) | (_, Self::F64(v)) => {
-                    if v.is_finite() {
-                        Self::F64(bd_to_f64(&(self.as_big() + o.as_big())))
-                    } else {
-                        Self::F64(f(&self) + f(&o))
-                    }
+                    if v.is_finite() { Self::F64(bd_to_f64(&(self.as_big() + o.as_big()))) } else { Self::F64(f(&self) + f(&o)) }
                 }
                 (Self::Dec(a), Self::Dec(b)) => a.checked_add(*b).map_or_else(w, Self::Dec),
-                (Self::Int(a), Self::Dec(b)) | (Self::Dec(b), Self::Int(a)) =>
-                    Dec::try_from_i128_with_scale(*a, 0)
+                (Self::Int(a), Self::Dec(b)) | (Self::Dec(b), Self::Int(a)) => Dec::try_from_i128_with_scale(*a, 0)
                         .ok().and_then(|x| x.checked_add(*b)).map_or_else(w, Self::Dec),
                 _ => w(),
             }
@@ -245,28 +133,18 @@ impl NumSum {
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum PartialAggState {
-    Count(u64),
-    SumAvg { sum: Option<NumSum>, count: u64 },
-    Ext { val: Option<D>, is_max: bool },
-    Distinct(Vec<D>),
-}
+pub enum PartialAggState { Count(u64), SumAvg { sum: Option<NumSum>, count: u64 }, Ext { val: Option<D>, is_max: bool }, Distinct(Vec<D>) }
 impl PartialAggState {
     fns! {
         pub fn empty_for(op: &Op) -> Self => match op.parts() {
-            None | Some(("COUNT", _, false)) => Self::Count(0),
-            Some((_, _, true)) => Self::Distinct(Vec::new()),
-            Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 },
-            Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
+            None | Some(("COUNT", _, false)) => Self::Count(0), Some((_, _, true)) => Self::Distinct(Vec::new()),
+            Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 }, Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
         };
         pub fn feed_datum(&mut self, v: &D) -> DbResult<()> => self.feed_collated(v, C::Utf8mb4Bin);
         pub fn feed_collated(&mut self, v: &D, coll: C) -> DbResult<()> => {
-            let un = matches!(self, Self::SumAvg { .. }).then(|| unwrap_json_ref(v)).flatten();
-            let v = un.as_ref().unwrap_or(v);
-            go!(ret v.is_null() => Ok(()));
-            match self {
-                Self::Count(c) => *c += 1,
-                Self::Distinct(vs) => vs.push(v.clone()),
+            let un = matches!(self, Self::SumAvg { .. }).then(|| unwrap_json_ref(v)).flatten(); let v = un.as_ref().unwrap_or(v);
+            go!(ret v.is_null() => Ok(())); match self {
+                Self::Count(c) => *c += 1, Self::Distinct(vs) => vs.push(v.clone()),
                 Self::SumAvg { sum, count } => add_sum(sum, Some(Ns::from_datum(v)), count, 1),
                 Self::Ext { val, is_max } => keep_ext(val, v.clone(), coll, *is_max),
             }
@@ -275,51 +153,33 @@ impl PartialAggState {
         pub fn merge_from(&mut self, other: Self) => self.merge_collated(other, C::Utf8mb4Bin);
         fn merge_collated(&mut self, other: Self, coll: C) => match (self, other) {
             (Self::Count(a), Self::Count(b)) => *a = a.saturating_add(b),
-            (Self::SumAvg { sum: sa, count: ca }, Self::SumAvg { sum: sb, count: cb }) =>
-                add_sum(sa, sb, ca, cb),
+            (Self::SumAvg { sum: sa, count: ca }, Self::SumAvg { sum: sb, count: cb }) => add_sum(sa, sb, ca, cb),
             (Self::Ext { val: a, is_max: m }, Self::Ext { val: Some(b), is_max: n })
                 if *m == n => keep_ext(a, b, coll, *m),
-            (Self::Distinct(a), Self::Distinct(b)) => a.extend(b),
-            _ => {}
+            (Self::Distinct(a), Self::Distinct(b)) => a.extend(b), _ => {}
         };
         pub fn finalize(self, op: &Op) -> D => self.finalize_collated(op, C::Utf8mb4Bin);
         pub fn finalize_collated(self, op: &Op, coll: C) -> D => match (self, op) {
-            (Self::Count(c), _) => D::Int64(c as i64),
-            (Self::Ext { val, .. }, _) => val.unwrap_or(D::Null),
+            (Self::Count(c), _) => D::Int64(c as i64), (Self::Ext { val, .. }, _) => val.unwrap_or(D::Null),
             (Self::SumAvg { sum: Some(s), .. }, Op::Sum { .. }) => match s {
-                Ns::Int(n) => i64::try_from(n).map(D::Int64)
-                    .or_else(|_| Dec::try_from_i128_with_scale(n, 0).map(D::Decimal))
+                Ns::Int(n) => i64::try_from(n).map(D::Int64).or_else(|_| Dec::try_from_i128_with_scale(n, 0).map(D::Decimal))
                     .unwrap_or_else(|_| D::exact_decimal(Bd::from(n))),
-                Ns::Dec(d) => D::Decimal(d),
-                Ns::Wide(w) => w.parse::<Bd>().map(D::exact_decimal).unwrap_or(D::Null),
-                Ns::F64(f) => D::Float64(f),
-            },
-            (Self::SumAvg { sum: Some(Ns::F64(s)), count: c }, Op::Avg { .. }) if c > 0 =>
-                D::Float64(s / c as f64),
+                Ns::Dec(d) => D::Decimal(d), Ns::Wide(w) => w.parse::<Bd>().map(D::exact_decimal).unwrap_or(D::Null), Ns::F64(f) => D::Float64(f),
+            }, (Self::SumAvg { sum: Some(Ns::F64(s)), count: c }, Op::Avg { .. }) if c > 0 => D::Float64(s / c as f64),
             (Self::SumAvg { sum: Some(ns), count: c }, Op::Avg { .. }) if c > 0 => match &ns {
-                Ns::Dec(d) => Some(*d),
-                Ns::Int(n) => Dec::try_from_i128_with_scale(*n, 0).ok(),
-                _ => None,
-            }.and_then(|d| d.checked_div(Dec::from(c))).map_or_else(
-                || D::exact_decimal((ns.as_big() / Bd::from(c)).round(38).normalized()),
+                Ns::Dec(d) => Some(*d), Ns::Int(n) => Dec::try_from_i128_with_scale(*n, 0).ok(), _ => None,
+            }.and_then(|d| d.checked_div(Dec::from(c))).map_or_else( || D::exact_decimal((ns.as_big() / Bd::from(c)).round(38).normalized()),
                 D::Decimal,
-            ),
-            (Self::Distinct(mut vs), Op::CountExpr { .. } | Op::Sum { .. } | Op::Avg { .. }) => {
-                dedup_datums(&mut vs, coll);
-                go!(ret matches!(op, Op::CountExpr { .. }) => D::Int64(vs.len() as i64));
-                let mut acc = Self::SumAvg { sum: None, count: 0 };
-                vs.iter().for_each(|v| { let _ = acc.feed_datum(v); });
-                acc.finalize(op)
+            ), (Self::Distinct(mut vs), Op::CountExpr { .. } | Op::Sum { .. } | Op::Avg { .. }) => {
+                dedup_datums(&mut vs, coll); go!(ret matches!(op, Op::CountExpr { .. }) => D::Int64(vs.len() as i64));
+                let mut acc = Self::SumAvg { sum: None, count: 0 }; vs.iter().for_each(|v| { let _ = acc.feed_datum(v); }); acc.finalize(op)
             }
             _ => D::Null,
         };
     }
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialAggBatch {
-    pub groups: Vec<(Vec<D>, Vec<PartialAggState>)>,
-    pub rows_scanned: u64,
-}
+pub struct PartialAggBatch { pub groups: Vec<(Vec<D>, Vec<PartialAggState>)>, pub rows_scanned: u64 }
 pub(crate) enum AccState {
     Wire(St),
     /// `(fast_seen, values, unwrap_json_for_sum_avg, flags: bit0=bytes, bit1=enum/json, bit2=exact)`
@@ -328,45 +188,21 @@ pub(crate) enum AccState {
 impl AccState {
     pub(crate) fn empty_for(op: &Op) -> Self {
         if matches!(op.parts(), Some((_, _, true))) {
-            Self::Distinct(
-                HashSet::new(),
-                Vec::new(),
-                matches!(op, Op::Sum { .. } | Op::Avg { .. }),
-                0,
-            )
-        } else {
-            Self::Wire(St::empty_for(op))
-        }
+            Self::Distinct(HashSet::new(), Vec::new(), matches!(op, Op::Sum {.. } | Op::Avg {.. }), 0)
+        } else { Self::Wire(St::empty_for(op)) }
     }
     pub(crate) fn feed(&mut self, v: &D, coll: C, b: &mut CellBudget) -> DbResult<()> {
         match self {
             Self::Distinct(seen, vs, unj, flags) => {
-                let un = (*unj).then(|| unwrap_json_ref(v)).flatten();
-                let v = un.as_ref().unwrap_or(v);
-                go!(ret v.is_null() => Ok(()));
-                match v {
-                    D::Bytes(_) => *flags |= 1,
-                    D::Enum(..) | D::Jsonb(_) => *flags |= 2,
-                    _ => {}
-                }
-                if (*flags & 4) == 0
-                    && ((*flags & 3) == 3
-                        || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                {
-                    *flags |= 4;
-                    seen.clear();
-                }
-                let is_new = if (*flags & 4) != 0 {
-                    !vs.iter().any(|o| ex::cmp_datum_collation(o, v, coll) == Equal)
-                } else {
-                    seen.insert(EqKey::from_datum(v, coll))
-                };
+                let un = (*unj).then(|| unwrap_json_ref(v)).flatten(); let v = un.as_ref().unwrap_or(v);
+                go!(ret v.is_null() => Ok(())); match v { D::Bytes(_) => *flags |= 1, D::Enum(..) | D::Jsonb(_) => *flags |= 2, _ => {} }
+                if (*flags & 4) == 0 && ((*flags & 3) == 3 || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
+                { *flags |= 4; seen.clear(); }
+                let is_new = if (*flags & 4) != 0 { !vs.iter().any(|o| ex::cmp_datum_collation(o, v, coll) == Equal) } else { seen.insert(EqKey::from_datum(v, coll)) };
                 if is_new {
                     go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
                         format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
-                    )));
-                    b.charge_mem(approx_row_bytes(std::slice::from_ref(v)) + 48)?;
-                    vs.push(v.clone());
+                    ))); b.charge_mem(approx_row_bytes(std::slice::from_ref(v)) + 48)?; vs.push(v.clone());
                 }
                 Ok(())
             }
@@ -377,66 +213,31 @@ impl AccState {
         match (self, other) {
             (Self::Distinct(seen, vs, unj, flags), St::Distinct(ovs)) => {
                 for (i, mut v) in ovs.into_iter().enumerate() {
-                    b.tick(i)?;
-                    if *unj && let Some(u) = unwrap_json_ref(&v) {
-                        v = u;
-                    }
-                    go!(cont v.is_null());
-                    match v {
-                        D::Bytes(_) => *flags |= 1,
-                        D::Enum(..) | D::Jsonb(_) => *flags |= 2,
-                        _ => {}
-                    }
-                    if (*flags & 4) == 0
-                        && ((*flags & 3) == 3
-                            || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                    {
-                        *flags |= 4;
-                        seen.clear();
-                    }
-                    let is_new = if (*flags & 4) != 0 {
-                        !vs.iter().any(|o| ex::cmp_datum_collation(o, &v, coll) == Equal)
-                    } else {
-                        seen.insert(EqKey::from_datum(&v, coll))
-                    };
+                    b.tick(i)?; if *unj && let Some(u) = unwrap_json_ref(&v) { v = u; }
+                    go!(cont v.is_null()); match v { D::Bytes(_) => *flags |= 1, D::Enum(..) | D::Jsonb(_) => *flags |= 2, _ => {} }
+                    if (*flags & 4) == 0 && ((*flags & 3) == 3 || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
+                    { *flags |= 4; seen.clear(); }
+                    let is_new = if (*flags & 4) != 0 { !vs.iter().any(|o| ex::cmp_datum_collation(o, &v, coll) == Equal) } else { seen.insert(EqKey::from_datum(&v, coll)) };
                     if is_new {
                         go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
                             format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
-                        )));
-                        b.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 48)?;
-                        vs.push(v);
+                        ))); b.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 48)?; vs.push(v);
                     }
                 }
                 Ok(())
             }
-            (Self::Wire(a), o) => {
-                a.merge_collated(o, coll);
-                Ok(())
-            }
+            (Self::Wire(a), o) => { a.merge_collated(o, coll); Ok(()) }
             _ => Ok(()),
         }
     }
-    fn into_wire(self) -> St {
-        match self {
-            Self::Wire(s) => s,
-            Self::Distinct(_, vs, _, _) => St::Distinct(vs),
-        }
-    }
+    fn into_wire(self) -> St { match self { Self::Wire(s) => s, Self::Distinct(_, vs, _, _) => St::Distinct(vs) } }
     pub(crate) fn finalize(self, op: &Op, coll: C) -> D {
         match (self, op) {
             (Self::Distinct(_, vs, _, _), Op::CountExpr { .. }) => D::Int64(vs.len() as i64),
             (Self::Distinct(_, vs, _, _), Op::Sum { .. } | Op::Avg { .. }) => {
-                let mut acc = St::SumAvg {
-                    sum: None,
-                    count: 0,
-                };
-                vs.iter().for_each(|v| {
-                    let _ = acc.feed_datum(v);
-                });
-                acc.finalize(op)
+                let mut acc = St::SumAvg { sum: None, count: 0 }; vs.iter().for_each(|v| { let _ = acc.feed_datum(v); }); acc.finalize(op)
             }
-            (Self::Wire(s), _) => s.finalize_collated(op, coll),
-            _ => D::Null,
+            (Self::Wire(s), _) => s.finalize_collated(op, coll), _ => D::Null,
         }
     }
 }
@@ -449,258 +250,153 @@ fns! {
         *cnt = cnt.saturating_add(n);
     };
     fn keep_ext(d: &mut Option<D>, v: D, c: C, mx: bool) => {
-        let w = if mx { Greater } else { Less };
-        if d.as_ref().is_none_or(|x| ex::cmp_datum_collation(&v, x, c) == w) { *d = Some(v); }
+        let w = if mx { Greater } else { Less }; if d.as_ref().is_none_or(|x| ex::cmp_datum_collation(&v, x, c) == w) { *d = Some(v); }
     };
     fn dedup_datums(vs: &mut Vec<D>, c: C) => {
         let exact = (c.normalizes_keys() && vs.iter().any(|v| matches!(v, D::Bytes(_) | D::Jsonb(_))))
-            || (vs.iter().any(|v| matches!(v, D::Bytes(_)))
-                && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_))));
+            || (vs.iter().any(|v| matches!(v, D::Bytes(_))) && vs.iter().any(|v| matches!(v, D::Enum(..) | D::Jsonb(_))));
         if exact {
             let mut out: Vec<D> = Vec::with_capacity(vs.len());
-            for v in std::mem::take(vs) {
-                if !v.is_null() && !out.iter().any(|o| ex::cmp_datum_collation(o, &v, c) == Equal) {
-                    out.push(v);
-                }
-            }
+            for v in std::mem::take(vs) { if !v.is_null() && !out.iter().any(|o| ex::cmp_datum_collation(o, &v, c) == Equal) { out.push(v); } }
             *vs = out;
-        } else {
-            let mut seen = HashSet::with_capacity(vs.len());
-            vs.retain(|v| !v.is_null() && seen.insert(EqKey::from_datum(v, c)));
-        }
+        } else { let mut seen = HashSet::with_capacity(vs.len()); vs.retain(|v| !v.is_null() && seen.insert(EqKey::from_datum(v, c))); }
     };
-    fn gkey(gv: &[D], cs: &[C]) -> Vec<EqKey> =>
-        gv.iter().zip(cs).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
-    fn empty_acc_states(p: &PartialAggPlan) -> Vec<AccState> =>
-        p.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect();
-    fn fast_to_states(ops: &[(usize, u8)], accs: &[FastAcc]) -> Vec<St> => ops.iter().zip(accs)
-        .map(|(&(_, c), &(n, s, mn, mx, h))| match c {
-            0 | 1 => St::Count(n),
-            2 => St::SumAvg { sum: h.then_some(Ns::Int(s)), count: n },
-            3 => St::Ext { val: h.then_some(D::Int64(mn)), is_max: false },
-            _ => St::Ext { val: h.then_some(D::Int64(mx)), is_max: true },
+    fn gkey(gv: &[D], cs: &[C]) -> Vec<EqKey> => gv.iter().zip(cs).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+    fn empty_acc_states(p: &PartialAggPlan) -> Vec<AccState> => p.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect();
+    fn fast_to_states(ops: &[(usize, u8)], accs: &[FastAcc]) -> Vec<St> => ops.iter().zip(accs).map(|(&(_, c), &(n, s, mn, mx, h))| match c {
+            0 | 1 => St::Count(n), 2 => St::SumAvg { sum: h.then_some(Ns::Int(s)), count: n },
+            3 => St::Ext { val: h.then_some(D::Int64(mn)), is_max: false }, _ => St::Ext { val: h.then_some(D::Int64(mx)), is_max: true },
         }).collect();
     fn compile_exprs(p: &PartialAggPlan, sc: &RowScope) -> DbResult<PlanExprs> => {
-        let ec = |e: &Arc<Expr>| ex::expr_collation(e, sc);
-        let ge: Vec<_> =
+        let ec = |e: &Arc<Expr>| ex::expr_collation(e, sc); let ge: Vec<_> =
             p.group_by_sql.iter().map(|s| parse_single_expr(s)).collect::<DbResult<_>>()?;
-        let ae: Vec<_> = p.agg_items.iter()
-            .map(|i| i.op.parts().map(|(_, e, _)| parse_single_expr(e)).transpose())
-            .collect::<DbResult<_>>()?;
-        let gc = ge.iter().map(ec).collect();
-        let ac = ae.iter().map(|e| e.as_ref().map_or(C::Utf8mb4Bin, ec)).collect();
-        Ok((ge, gc, ae, ac))
+        let ae: Vec<_> = p.agg_items.iter().map(|i| i.op.parts().map(|(_, e, _)| parse_single_expr(e)).transpose()).collect::<DbResult<_>>()?;
+        let gc = ge.iter().map(ec).collect(); let ac = ae.iter().map(|e| e.as_ref().map_or(C::Utf8mb4Bin, ec)).collect(); Ok((ge, gc, ae, ac))
     };
     fn plan_fast_int(s: &Schema, p: &PartialAggPlan) -> Option<FastPlan> => {
-        go!(ret p.where_sql.is_some() || p.group_by_sql.len() > 1 => None);
-        let mut cols = Vec::new();
-        let mut add = |name: &str| {
-            let ci = s.column_index(name.trim().trim_matches('`'))?;
-            let c = &s.columns[ci];
-            go!(ret !matches!(c.data_type, Dt::Int | Dt::BigInt)
-                || c.generated.is_some() || c.default_expr_sql.is_some() => None);
-            go!(ret let Some(pos) = cols.iter().position(|&x| x == ci) => Some(pos));
-            cols.push(ci);
-            Some(cols.len() - 1)
-        };
-        let gb = match p.group_by_sql.first() { Some(x) => Some(add(x)?), None => None };
-        let ops = p.agg_items.iter().map(|i| match i.op.parts() {
-            None => Some((0, 0)),
-            Some(("COUNT", e, false)) => Some((add(e)?, 1)),
-            Some(("SUM" | "AVG", e, false)) => Some((add(e)?, 2)),
-            Some(("MIN", e, _)) => Some((add(e)?, 3)),
-            Some(("MAX", e, _)) => Some((add(e)?, 4)),
-            _ => None,
-        }).collect::<Option<_>>()?;
-        let max_t = cols.iter().copied().max().unwrap_or(0);
-        Some((gb, ops, cols, max_t))
+        go!(ret p.where_sql.is_some() || p.group_by_sql.len() > 1 => None); let mut cols = Vec::new(); let mut add = |name: &str| {
+            let ci = s.column_index(name.trim().trim_matches('`'))?; let c = &s.columns[ci];
+            go!(ret !matches!(c.data_type, Dt::Int | Dt::BigInt) || c.generated.is_some() || c.default_expr_sql.is_some() => None);
+            go!(ret let Some(pos) = cols.iter().position(|&x| x == ci) => Some(pos)); cols.push(ci); Some(cols.len() - 1)
+        }; let gb = match p.group_by_sql.first() { Some(x) => Some(add(x)?), None => None }; let ops = p.agg_items.iter().map(|i| match i.op.parts() {
+            None => Some((0, 0)), Some(("COUNT", e, false)) => Some((add(e)?, 1)),
+            Some(("SUM" | "AVG", e, false)) => Some((add(e)?, 2)), Some(("MIN", e, _)) => Some((add(e)?, 3)),
+            Some(("MAX", e, _)) => Some((add(e)?, 4)), _ => None,
+        }).collect::<Option<_>>()?; let max_t = cols.iter().copied().max().unwrap_or(0); Some((gb, ops, cols, max_t))
     };
     pub fn merge_partial_agg_batches(
         plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, lsn: Lsn,
     ) -> DbResult<ExecutionOutput> => merge_for_schema(plan, batches, lsn, None);
-    pub fn merge_for_schema(
-        plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, lsn: Lsn, schema: Option<&Schema>,
-    ) -> DbResult<ExecutionOutput> => {
-        let mut merger = PartialAggMerger::new(plan, schema)?;
-        for batch in batches {
-            merger.push_batch(batch)?;
-        }
+    pub fn merge_for_schema(plan: &PartialAggPlan, batches: Vec<PartialAggBatch>, lsn: Lsn, schema: Option<&Schema>) -> DbResult<ExecutionOutput> => {
+        let mut merger = PartialAggMerger::new(plan, schema)?; for batch in batches { merger.push_batch(batch)?; }
         merger.finish(lsn)
     };
 }
 /// R6-D7: Streaming merger that folds each cell's `PartialAggBatch` incrementally under
 /// `CellBudget` so oversized fan-outs abort early without buffering all cells' batches in RAM.
 pub struct PartialAggMerger<'a> {
-    plan: &'a PartialAggPlan,
-    g_c: Vec<C>,
-    a_c: Vec<C>,
-    o_c: Vec<C>,
-    cols: Vec<ColumnMeta>,
-    merged: GroupTable,
-    budget: CellBudget,
-    seen_groups: usize,
+    plan: &'a PartialAggPlan, g_c: Vec<C>, a_c: Vec<C>, o_c: Vec<C>,
+    cols: Vec<ColumnMeta>, merged: GroupTable, budget: CellBudget, seen_groups: usize,
 }
 impl<'a> PartialAggMerger<'a> {
     pub fn new(plan: &'a PartialAggPlan, schema: Option<&Schema>) -> DbResult<Self> {
         let scope = schema.map(|s| table_scope(s, plan.table_alias.as_deref())).unwrap_or_default();
-        let (_, g_c, _, a_c) = compile_exprs(plan, &scope)?;
-        let (mut o_c, mut cols) = (Vec::with_capacity(plan.projection_order.len()), Vec::new());
+        let (_, g_c, _, a_c) = compile_exprs(plan, &scope)?; let (mut o_c, mut cols) = (Vec::with_capacity(plan.projection_order.len()), Vec::new());
         for (g, i, n) in &plan.projection_order {
             o_c.push(*(if *g { &g_c } else { &a_c }).get(*i).unwrap_or(&C::Utf8mb4Bin));
             cols.push(ColumnMeta { name: n.clone(), data_type: "ANY".into() });
         }
-        Ok(Self {
-            plan,
-            g_c,
-            a_c,
-            o_c,
-            cols,
-            merged: GroupTable::new(),
-            budget: CellBudget::new(),
-            seen_groups: 0,
-        })
+        Ok(Self { plan, g_c, a_c, o_c, cols, merged: GroupTable::new(), budget: CellBudget::new(), seen_groups: 0 })
     }
     pub fn push_batch(&mut self, batch: PartialAggBatch) -> DbResult<()> {
         for (gv, sts) in batch.groups {
-            self.seen_groups = self.seen_groups.wrapping_add(1);
-            self.budget.tick(self.seen_groups)?;
+            self.seen_groups = self.seen_groups.wrapping_add(1); self.budget.tick(self.seen_groups)?;
             let a = self.merged.get_or_insert_mut(gv, &self.g_c, self.plan, &mut self.budget)?;
-            for ((d, s), &c) in a.iter_mut().zip(sts).zip(&self.a_c) {
-                d.merge_wire(s, c, &mut self.budget)?;
-            }
+            for ((d, s), &c) in a.iter_mut().zip(sts).zip(&self.a_c) { d.merge_wire(s, c, &mut self.budget)?; }
         }
         Ok(())
     }
     pub fn finish(self, lsn: Lsn) -> DbResult<ExecutionOutput> {
         let (plan, g_c, a_c, o_c, cols) = (self.plan, self.g_c, self.a_c, self.o_c, self.cols);
         let (mut merged, mut budget) = (self.merged, self.budget);
-        if merged.entries.is_empty() && plan.group_by_sql.is_empty() {
-            merged.entries.push((Vec::new(), empty_acc_states(plan)));
-        }
+        if merged.entries.is_empty() && plan.group_by_sql.is_empty() { merged.entries.push((Vec::new(), empty_acc_states(plan))); }
         let having = plan.having_sql.as_deref().map(|hsql| -> DbResult<_> {
             // Use the planner's aggregate identity. Folding SQL text would also fold
             // spaces and case inside string literals and bind HAVING to the wrong slot.
-            let mut prefix = "__agg_".to_owned();
-            while cols.iter().map(|c| &c.name).chain(&plan.group_out_names)
-                .any(|n| n.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))) {
-                prefix.push('_');
-            }
+            let mut prefix = "__agg_".to_owned(); while cols.iter().map(|c| &c.name).chain(&plan.group_out_names)
+                .any(|n| n.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix))) { prefix.push('_'); }
             // Deduplicate identical projected slots (e.g. `SELECT k, k, COUNT(*) ... HAVING k > 5`)
             // while preserving SQL ambiguity if two distinct expressions share an alias.
             let mut hn: Vec<String> = Vec::with_capacity(cols.len() + plan.agg_items.len() + plan.group_by_sql.len());
-            let mut seen_same: Vec<(String, bool, usize)> = Vec::new();
-            for (ci, c) in cols.iter().enumerate() {
-                let src = plan.projection_order.get(ci).map(|&(g, i, _)| (g, i));
-                if let Some((sg, si)) = src
+            let mut seen_same: Vec<(String, bool, usize)> = Vec::new(); for (ci, c) in cols.iter().enumerate() {
+                let src = plan.projection_order.get(ci).map(|&(g, i, _)| (g, i)); if let Some((sg, si)) = src
                     && seen_same.iter().any(|(n, g, i)| n.eq_ignore_ascii_case(&c.name) && *g == sg && *i == si)
-                {
-                    hn.push(format!("{prefix}dup_{ci}"));
-                } else {
-                    if let Some((sg, si)) = src {
-                        seen_same.push((c.name.clone(), sg, si));
-                    }
+                { hn.push(format!("{prefix}dup_{ci}")); } else {
+                    if let Some((sg, si)) = src { seen_same.push((c.name.clone(), sg, si)); }
                     hn.push(c.name.clone());
                 }
             }
             hn.extend((0..plan.agg_items.len()).map(|i| format!("{prefix}{i}")));
             // SQL-P0-3: Bind unprojected GROUP BY columns and expression slots into HAVING scope.
             // Only reuse a projected column slot when it actually projects group key `gi` (never an aggregate alias).
-            let tbl = plan.table_alias.clone().unwrap_or_else(|| plan.table.clone());
-            let mut ex_i = Vec::new();
+            let tbl = plan.table_alias.clone().unwrap_or_else(|| plan.table.clone()); let mut ex_i = Vec::new();
             let mut grp_slot_names: Vec<String> = Vec::with_capacity(plan.group_by_sql.len());
             for (gi, g) in plan.group_out_names.iter().enumerate() {
-                if let Some(pi) = plan
-                    .projection_order
-                    .iter()
-                    .position(|&(is_g, idx, _)| is_g && idx == gi)
-                {
-                    grp_slot_names.push(hn[pi].clone());
-                } else {
+                if let Some(pi) = plan.projection_order.iter().position(|&(is_g, idx, _)| is_g && idx == gi)
+                { grp_slot_names.push(hn[pi].clone()); } else {
                     let is_bare_ident = g.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') && !g.is_empty();
                     let shadowed = hn.iter().any(|h| h.eq_ignore_ascii_case(g));
-                    let name = if is_bare_ident && !shadowed { g.clone() } else { format!("{prefix}grp_{gi}") };
-                    hn.push(name.clone());
-                    ex_i.push(gi);
-                    grp_slot_names.push(name);
+                    let name = if is_bare_ident && !shadowed { g.clone() } else { format!("{prefix}grp_{gi}") }; hn.push(name.clone());
+                    ex_i.push(gi); grp_slot_names.push(name);
                 }
             }
-            let mut he = (*parse_single_expr(hsql)?).clone();
-            let _ = visit_expressions_mut(&mut he, |sub| {
-                let op = match &*sub { Expr::Function(f) => crate::dist_plan::parse_agg_op(f), _ => None };
-                if let Some(k) = op
+            let mut he = (*parse_single_expr(hsql)?).clone(); let _ = visit_expressions_mut(&mut he, |sub| {
+                let op = match &*sub { Expr::Function(f) => crate::dist_plan::parse_agg_op(f), _ => None }; if let Some(k) = op
                     && let Some(i) = plan.agg_items.iter().position(|item| item.op == k)
-                {
-                    *sub = Expr::Identifier(Ident::new(hn[cols.len() + i].clone()));
-                } else if let Expr::CompoundIdentifier(ids) = sub
-                    && ids.len() == 2
+                { *sub = Expr::Identifier(Ident::new(hn[cols.len() + i].clone())); } else if let Expr::CompoundIdentifier(ids) = sub && ids.len() == 2
                     && ids[0].value.eq_ignore_ascii_case(&tbl)
                     && let Some(gi) = plan.group_out_names.iter().position(|g| g.eq_ignore_ascii_case(&ids[1].value))
                     && let Some(slot_name) = grp_slot_names.get(gi)
-                {
-                    *sub = Expr::Identifier(Ident::new(slot_name.clone()));
-                } else if let Expr::Identifier(id) = sub
+                { *sub = Expr::Identifier(Ident::new(slot_name.clone())); } else if let Expr::Identifier(id) = sub
                     && !hn.iter().any(|h| h.eq_ignore_ascii_case(&id.value))
                     && let Some(gi) = plan.group_out_names.iter().position(|g| g.eq_ignore_ascii_case(&id.value))
                     && let Some(slot_name) = grp_slot_names.get(gi)
                 {
                     *sub = Expr::Identifier(Ident::new(slot_name.clone()));
                 } else if !matches!(sub, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                    let fs = sub.to_string();
-                    if let Some(gi) = plan.group_by_sql.iter().position(|gs| gs.eq_ignore_ascii_case(&fs))
+                    let fs = sub.to_string(); if let Some(gi) = plan.group_by_sql.iter().position(|gs| gs.eq_ignore_ascii_case(&fs))
                         && let Some(slot_name) = grp_slot_names.get(gi)
-                    {
-                        *sub = Expr::Identifier(Ident::new(slot_name.clone()));
-                    }
+                    { *sub = Expr::Identifier(Ident::new(slot_name.clone())); }
                 }
                 ControlFlow::<()>::Continue(())
-            });
-            let mut hsc = RowScope::from_names(None, &hn);
-            for (ci, b) in hsc.bindings.iter_mut().enumerate() {
-                let is_grp_slot = (ci < cols.len()
-                    && plan.projection_order.get(ci).is_some_and(|&(is_g, _, _)| is_g))
+            }); let mut hsc = RowScope::from_names(None, &hn); for (ci, b) in hsc.bindings.iter_mut().enumerate() {
+                let is_grp_slot = (ci < cols.len() && plan.projection_order.get(ci).is_some_and(|&(is_g, _, _)| is_g))
                     || ci >= cols.len() + plan.agg_items.len();
-                if is_grp_slot {
-                    b.table_alias = Some(tbl.clone());
-                }
+                if is_grp_slot { b.table_alias = Some(tbl.clone()); }
             }
-            let all_c = o_c.iter().chain(&a_c).copied()
-                .chain(ex_i.iter().map(|&gi| g_c.get(gi).copied().unwrap_or(C::Utf8mb4Bin)));
-            hsc.bindings.iter_mut().zip(all_c).for_each(|(b, c)| b.collation = c);
-            Ok((he, hsc, ex_i))
-        }).transpose()?;
-        let mut rows = Vec::with_capacity(merged.entries.len());
-        for (ri, (gv, sts)) in merged.entries.into_iter().enumerate() {
-            budget.tick(ri)?;
-            let aggs: Vec<_> = sts.into_iter().zip(&plan.agg_items).zip(&a_c)
-                .map(|((s, it), &c)| s.finalize(&it.op, c)).collect();
+            let all_c = o_c.iter().chain(&a_c).copied().chain(ex_i.iter().map(|&gi| g_c.get(gi).copied().unwrap_or(C::Utf8mb4Bin)));
+            hsc.bindings.iter_mut().zip(all_c).for_each(|(b, c)| b.collation = c); Ok((he, hsc, ex_i))
+        }).transpose()?; let mut rows = Vec::with_capacity(merged.entries.len()); for (ri, (gv, sts)) in merged.entries.into_iter().enumerate() {
+            budget.tick(ri)?; let aggs: Vec<_> = sts.into_iter().zip(&plan.agg_items).zip(&a_c).map(|((s, it), &c)| s.finalize(&it.op, c)).collect();
             let get = |g, i| (if g { &gv } else { &aggs }).get(i).cloned().unwrap_or(D::Null);
-            let out: Row = plan.projection_order.iter().map(|&(g, i, _)| get(g, i)).collect();
-            if let Some((ref he, ref hsc, ref ex_i)) = having {
-                let hr: Row = out.iter().chain(&aggs).cloned()
-                    .chain(ex_i.iter().map(|&gi| get(true, gi))).collect();
+            let out: Row = plan.projection_order.iter().map(|&(g, i, _)| get(g, i)).collect(); if let Some((ref he, ref hsc, ref ex_i)) = having {
+                let hr: Row = out.iter().chain(&aggs).cloned().chain(ex_i.iter().map(|&gi| get(true, gi))).collect();
                 go!(cont !ex::eval_predicate(he, &hr, hsc)?);
             }
-            budget.charge_row(&out)?;
-            rows.push(out);
+            budget.charge_row(&out)?; rows.push(out);
         }
-        let ord: Vec<_> = plan.order_by.iter().enumerate()
-            .map(|(i, &(c, d))| (c, d, plan.nulls_first.get(i).copied().flatten())).collect();
-        sort_and_slice_collated_nf(&mut rows, &ord, plan.offset, plan.limit, &o_c);
-        let mut out = ExecutionOutput::empty_ok(lsn);
-        (out.columns, out.rows) = (cols, rows);
-        Ok(out)
+        let ord: Vec<_> = plan.order_by.iter().enumerate().map(|(i, &(c, d))| (c, d, plan.nulls_first.get(i).copied().flatten())).collect();
+        sort_and_slice_collated_nf(&mut rows, &ord, plan.offset, plan.limit, &o_c); let mut out = ExecutionOutput::empty_ok(lsn);
+        (out.columns, out.rows) = (cols, rows); Ok(out)
     }
 }
 fns! {
     async
     pub fn execute_partial_agg_on_cell(
-        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId,
-        plan: &PartialAggPlan, read_ts: u64,
-    ) -> DbResult<PartialAggBatch> =>
-        execute_partial_agg_with_overlay(engine, schema, tid, plan, read_ts, &HashMap::new()).await;
+        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId, plan: &PartialAggPlan, read_ts: u64,
+    ) -> DbResult<PartialAggBatch> => execute_partial_agg_with_overlay(engine, schema, tid, plan, read_ts, &HashMap::new()).await;
     pub fn execute_partial_agg_with_overlay(
-        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId,
-        plan: &PartialAggPlan, read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>,
+        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId, plan: &PartialAggPlan, read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>,
     ) -> DbResult<PartialAggBatch> => {
         let (perc, mut budget) = (PercolatorStorage::new(engine.clone()), CellBudget::new());
         let sk = cd::encode_mvcc_write_subtag_prefix(tid, schema.table_id, MVCC_SUBTAG_ROW);
@@ -709,80 +405,48 @@ fns! {
             let (mut vals, mut scanned, mut fb) = (vec![None::<i64>; tgs.len()], 0u64, false);
             let (mut one, mut map) = (vec![EMPTY_FAST; ops.len()], HashMap::new());
             perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |_, raw| {
-                scanned += 1;
-                budget.tick(scanned as usize)?;
-                if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? {
-                    fb = true;
-                    return Ok(false);
-                }
+                scanned += 1; budget.tick(scanned as usize)?;
+                if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? { fb = true; return Ok(false); }
                 let accs = match gb {
-                    None => &mut one,
-                    Some(gs) => {
-                        let gk = vals[gs];
-                        if !map.contains_key(&gk) {
+                    None => &mut one, Some(gs) => {
+                        let gk = vals[gs]; if !map.contains_key(&gk) {
                             go!(ret map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
                                 format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
-                            )));
-                            budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                            ))); budget.charge_mem(64 + ops.len() as u64 * 48)?;
                         }
                         map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
                     }
-                };
-                for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
+                }; for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
                     if code == 0 { a.0 = a.0.saturating_add(1); } else if let Some(v) = vals[s] {
-                        let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128));
-                        *a = (n, sum, a.2.min(v), a.3.max(v), true);
+                        let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128)); *a = (n, sum, a.2.min(v), a.3.max(v), true);
                     }
                 }
                 Ok(true)
-            }).await?;
-            go!(ret !fb => Ok(PartialAggBatch {
+            }).await?; go!(ret !fb => Ok(PartialAggBatch {
                 groups: match gb {
-                    None if scanned == 0 => Vec::new(),
-                    None => vec![(Vec::new(), fast_to_states(&ops, &one))],
-                    Some(_) => map.into_iter().map(|(k, a)| {
-                        (vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a))
-                    }).collect(),
-                },
-                rows_scanned: scanned,
+                    None if scanned == 0 => Vec::new(), None => vec![(Vec::new(), fast_to_states(&ops, &one))],
+                    Some(_) => map.into_iter().map(|(k, a)| { (vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a)) }).collect(),
+                }, rows_scanned: scanned,
             }));
         }
-        let scope = table_scope(schema, plan.table_alias.as_deref());
-        let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
-        let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope));
-        let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
-        let (mut gmap, mut scanned) = (GroupTable::new(), 0u64);
-        let mut feed = |raw: &Bytes| -> DbResult<bool> {
-            scanned += 1;
-            budget.tick(scanned as usize)?;
+        let scope = table_scope(schema, plan.table_alias.as_deref()); let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
+        let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope)); let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
+        let (mut gmap, mut scanned) = (GroupTable::new(), 0u64); let mut feed = |raw: &Bytes| -> DbResult<bool> {
+            scanned += 1; budget.tick(scanned as usize)?;
             // SQL-P0-3: Populate VIRTUAL generated cols via decode_row_inline before WHERE/AGG.
             let row = decode_row_inline(schema, raw)?;
-            let ok = cw.as_ref().map_or_else(
-                || we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row, &scope)),
-                |cp| cp.eval(&row),
-            )?;
-            go!(ret !ok => Ok(true));
-            let gv: Vec<_> =
-                gb_es.iter().map(|e| ex::eval_expr(e, &row, &scope)).collect::<DbResult<_>>()?;
-            let sts = gmap.get_or_insert_mut(gv, &gb_c, plan, &mut budget)?;
-            for (st, (ae, &c)) in sts.iter_mut().zip(agg_es.iter().zip(&agg_c)) {
+            let ok = cw.as_ref().map_or_else(|| we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row, &scope)), |cp| cp.eval(&row))?;
+            go!(ret !ok => Ok(true)); let gv: Vec<_> = gb_es.iter().map(|e| ex::eval_expr(e, &row, &scope)).collect::<DbResult<_>>()?;
+            let sts = gmap.get_or_insert_mut(gv, &gb_c, plan, &mut budget)?; for (st, (ae, &c)) in sts.iter_mut().zip(agg_es.iter().zip(&agg_c)) {
                 match (ae, st) {
-                    (Some(ae), st) => st.feed(&ex::eval_expr(ae, &row, &scope)?, c, &mut budget)?,
-                    (None, AccState::Wire(St::Count(n))) => *n += 1,
+                    (Some(ae), st) => st.feed(&ex::eval_expr(ae, &row, &scope)?, c, &mut budget)?, (None, AccState::Wire(St::Count(n))) => *n += 1,
                     _ => {}
                 }
             }
             Ok(true)
-        };
-        perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |k, raw| {
-            if ov.contains_key(k) { Ok(true) } else { feed(raw) }
-        }).await?;
-        ov.iter()
-            .filter_map(|(k, v)| v.as_ref().filter(|_| k.first() == Some(&MVCC_SUBTAG_ROW)))
-            .try_for_each(|raw| feed(raw).map(|_| ()))?;
-        let groups = gmap.entries.into_iter()
-            .map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect()))
-            .collect();
+        }; perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |k, raw| { if ov.contains_key(k) { Ok(true) } else { feed(raw) } }).await?;
+        ov.iter().filter_map(|(k, v)| v.as_ref().filter(|_| k.first() == Some(&MVCC_SUBTAG_ROW))).try_for_each(|raw| feed(raw).map(|_| ()))?;
+        let groups = gmap.entries.into_iter().map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect())).collect();
         Ok(PartialAggBatch { groups, rows_scanned: scanned })
     };
 }
@@ -790,14 +454,10 @@ fns! {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn inv_v10a_numsum_wide_overflow_maps_to_signed_infinity() {
-        let huge = format!("1{}", "0".repeat(400));
-        let neg_huge = format!("-1{}", "0".repeat(400));
-        let pos = NumSum::Wide(huge).merge(NumSum::F64(1.0));
-        assert_eq!(pos, NumSum::F64(f64::INFINITY));
-        let neg = NumSum::Wide(neg_huge).merge(NumSum::F64(1.0));
-        assert_eq!(neg, NumSum::F64(f64::NEG_INFINITY));
+        let huge = format!("1{}", "0".repeat(400)); let neg_huge = format!("-1{}", "0".repeat(400));
+        let pos = NumSum::Wide(huge).merge(NumSum::F64(1.0)); assert_eq!(pos, NumSum::F64(f64::INFINITY));
+        let neg = NumSum::Wide(neg_huge).merge(NumSum::F64(1.0)); assert_eq!(neg, NumSum::F64(f64::NEG_INFINITY));
     }
 }

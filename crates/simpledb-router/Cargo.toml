@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 simpledb-catalog.workspace = true
 simpledb-common.workspace = true
+simpledb-proto.workspace = true
 simpledb-server.workspace = true
 simpledb-sql.workspace = true
 simpledb-storage.workspace = true
@@ -26,6 +27,11 @@ simpledb-tso.workspace = true
 sqlparser.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

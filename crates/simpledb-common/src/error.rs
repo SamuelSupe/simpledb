@@ -1,26 +1,14 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub type DbResult<T> = Result<T, DbError>;
-
 /// A multi-table operation must retain the input that raised a lock conflict.
 /// A primary key alone cannot identify the table in which it was encountered.
 #[derive(Debug)]
-pub struct InputError {
-    pub input: Option<usize>,
-    pub error: DbError,
-}
+pub struct InputError { pub input: Option<usize>, pub error: DbError }
 
-impl InputError {
-    pub fn at(input: usize) -> impl FnOnce(DbError) -> Self {
-        move |error| Self { input: Some(input), error }
-    }
-}
+impl InputError { pub fn at(input: usize) -> impl FnOnce(DbError) -> Self { move |error| Self { input: Some(input), error } } }
 
-impl From<DbError> for InputError {
-    fn from(error: DbError) -> Self {
-        Self { input: None, error }
-    }
-}
+impl From<DbError> for InputError { fn from(error: DbError) -> Self { Self { input: None, error } } }
 macro_rules! define_db_errors {
     ($( $v:ident $( ( $ty:ty ) )? $( { $( $fn:ident : $ft:ty ),* } )? => ($msg:literal, $e:literal, $st:literal, $h:literal, $r:literal) ),* $(,)?) => {
         #[derive(Debug, Error, Clone, Serialize, Deserialize)] pub enum DbError { $( #[error($msg)] $v $( ( $ty ) )? $( { $( $fn : $ft ),* } )?, )* }
@@ -29,8 +17,7 @@ macro_rules! define_db_errors {
                 match self { $( define_db_errors!(@p $v $( ( $ty ) )? $( { $( $fn ),* } )?) => ($e, $st, $h, $r), )* } }
             pub fn mysql_errno(&self) -> u16 { self.meta().0 } pub fn sql_state(&self) -> &'static str { self.meta().1 }
             pub fn http_status(&self) -> u16 { self.meta().2 } pub fn is_retryable(&self) -> bool { self.meta().3 } } };
-    (@p $v:ident ( $ty:ty )) => { Self::$v(_) }; (@p $v:ident { $( $f:ident ),* }) => { Self::$v { .. } };
-    (@p $v:ident) => { Self::$v }; }
+    (@p $v:ident ( $ty:ty )) => { Self::$v(_) }; (@p $v:ident { $( $f:ident ),* }) => { Self::$v { .. } }; (@p $v:ident) => { Self::$v }; }
 define_db_errors! { SyntaxError(String) => ("SQL syntax error: {0}", 1064, "42000", 400, false),
 SemanticError(String) => ("semantic error: {0}", 1054, "42S22", 400, false),
 TypeError(String) => ("type error: {0}", 1366, "22003", 400, false),

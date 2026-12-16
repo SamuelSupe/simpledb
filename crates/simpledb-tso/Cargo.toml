@@ -16,7 +16,10 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simpledb-common.workspace = true
+simpledb-proto.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

@@ -8,27 +8,9 @@ macro_rules! structs {
         $( $(#[$m])* $vis struct $n $(<$($lt),*>)? { $( $(#[$fm])* $fvis $f: $t ),* } )*
     };
 }
-macro_rules! bail_if {
-    ($c:expr, $e:expr) => {
-        if $c {
-            return Err($e);
-        }
-    };
-}
-macro_rules! ret_if {
-    ($c:expr, $v:expr) => {
-        if $c {
-            return $v;
-        }
-    };
-}
-macro_rules! when {
-    ($c:expr => $e:expr) => {
-        if $c {
-            $e;
-        }
-    };
-}
+macro_rules! bail_if { ($c:expr, $e:expr) => { if $c { return Err($e); } }; }
+macro_rules! ret_if { ($c:expr, $v:expr) => { if $c { return $v; } }; }
+macro_rules! when { ($c:expr => $e:expr) => { if $c { $e; } }; }
 macro_rules! fns {
     ($($(#[$m:meta])* $vis:vis fn $n:ident ( $($args:tt)* ) $(-> $r:ty)? $b:block)*) => {
         $( $(#[$m])* $vis fn $n ( $($args)* ) $(-> $r)? $b )*
@@ -41,9 +23,7 @@ macro_rules! afns {
 }
 macro_rules! err_fns {
     ($($fn:ident => $v:ident),* $(,)?) => {
-        $(pub(crate) fn $fn(m: impl std::fmt::Display) -> simpledb_common::DbError {
-            simpledb_common::DbError::$v(m.to_string())
-        })*
+        $(pub(crate) fn $fn(m: impl std::fmt::Display) -> simpledb_common::DbError { simpledb_common::DbError::$v(m.to_string()) })*
     };
 }
 err_fns! {
@@ -65,47 +45,30 @@ fns! {
         b.extend_from_slice(pfx); b.extend_from_slice(key); b.extend_from_slice(&[0]); b.freeze()
     }
     pub(crate) fn skip_interval(d: std::time::Duration) -> tokio::time::Interval {
-        let mut tk = tokio::time::interval(d);
-        tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tk
+        let mut tk = tokio::time::interval(d); tk.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip); tk
     }
 }
 pub(crate) struct MapLockGuard<K: Eq + std::hash::Hash> {
-    map: std::sync::Arc<dashmap::DashMap<K, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-    key: K,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    map: std::sync::Arc<dashmap::DashMap<K, std::sync::Arc<tokio::sync::Mutex<()>>>>, key: K, guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 impl<K: Eq + std::hash::Hash> Drop for MapLockGuard<K> {
-    fns! {
-        fn drop(&mut self) {
-            self.guard.take();
-            self.map.remove_if(&self.key, |_, a| std::sync::Arc::strong_count(a) <= 1);
-        }
-    }
+    fns! { fn drop(&mut self) { self.guard.take(); self.map.remove_if(&self.key, |_, a| std::sync::Arc::strong_count(a) <= 1); } }
 }
 pub(crate) async fn lock_map_key<K: Eq + std::hash::Hash + Clone>(
-    map: &std::sync::Arc<dashmap::DashMap<K, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-    key: K,
+    map: &std::sync::Arc<dashmap::DashMap<K, std::sync::Arc<tokio::sync::Mutex<()>>>>, key: K,
 ) -> MapLockGuard<K> {
-    let mut g = MapLockGuard {
-        map: map.clone(),
-        key: key.clone(),
-        guard: None,
-    };
-    let mu = map
-        .entry(key)
-        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-        .value()
-        .clone();
-    g.guard = Some(mu.lock_owned().await);
-    g
+    let mut g = MapLockGuard { map: map.clone(), key: key.clone(), guard: None }; let mu = map
+        .entry(key).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))).value().clone();
+    g.guard = Some(mu.lock_owned().await); g
 }
 
 pub mod audit_sink;
 pub mod auth_quota;
+pub mod datanode;
 pub mod diagnostics;
 pub mod dist_control;
 pub mod dump;
+pub mod grpc;
 pub mod ha;
 pub mod internal_dist;
 pub mod metrics;
@@ -115,12 +78,16 @@ pub mod openapi;
 pub mod otel;
 pub mod protocol;
 pub mod server;
+pub mod signed_auth;
 pub mod sse;
 pub mod tls;
 pub mod ui;
-mod write_turn;
 
 pub use audit_sink::{AuditSinkHandle, compute_hmac_sha256_hex};
+pub use datanode::{
+    DataNodeOptions, DataNodeState, DataNodeStatus, GlobalMemoryArbiter, HDR_LS_ID, LogStreamHost,
+    LsMountConfig, MemoryArbiterSnapshot, RunningDataNode, start_datanode,
+};
 pub use diagnostics::{AuditEvent, DiagnosticsStore, SlowQueryRecord};
 pub use otel::{HDR_TRACE_ID, HDR_TRACEPARENT, OtelTracer, TraceContext};
 pub use server::{AppState, NodeRuntime, RunningNode, ServerOptions, build_router};

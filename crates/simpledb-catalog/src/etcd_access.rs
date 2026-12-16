@@ -1,55 +1,41 @@
 //! Access and GC decisions share one etcd revision domain with the catalog.
-use super::{
-    EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta,
-    dec_json, enc_json, parse_u64,
-};
+use super::{EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta, dec_json, enc_json, parse_u64};
 use crate::ddl::{DdlAction, DdlJob};
-use etcd_client::{
-    Compare, CompareOp, GetOptions, GetResponse, PutOptions, SortOrder, SortTarget, Txn, TxnOp,
-    TxnOpResponse, WatchOptions,
-};
+use crate::f1_ddl::{DEFAULT_NODE_HEARTBEAT_INTERVAL, NodeLeaseState, SchemaLeaseTracker, SchemaState, TableDdlJob, TableRouteMeta, all_nodes_synced, compute_nodes_gc_bound};
+use etcd_client::{Compare, CompareOp, EventType, GetOptions, GetResponse, PutOptions, SortOrder, SortTarget, Txn, TxnOp, TxnOpResponse, WatchOptions};
+use serde::de::DeserializeOwned;
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
 pub(super) fn storage(e: etcd_client::Error) -> DbError {
     match &e {
-        etcd_client::Error::GRpcStatus(s) if matches!(s.code() as i32, 1 | 4 | 14) => {
-            DbError::ServerBusy("etcd temporarily unavailable".into())
-        }
-        etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => {
-            DbError::ServerBusy("etcd transport unavailable".into())
-        }
+        etcd_client::Error::GRpcStatus(s) if matches!(s.code() as i32, 1 | 4 | 14) => DbError::ServerBusy("etcd temporarily unavailable".into()),
+        etcd_client::Error::TransportError(_) | etcd_client::Error::IoError(_) => DbError::ServerBusy("etcd transport unavailable".into()),
         _ => DbError::Storage(e.to_string()),
     }
 }
-pub(super) async fn retry_access<T, F: Future<Output = Result<T, etcd_client::Error>>>(
-    mut req: impl FnMut() -> F,
-) -> DbResult<T> {
+pub(super) async fn retry_access<T, F: Future<Output = Result<T, etcd_client::Error>>>(mut req: impl FnMut() -> F) -> DbResult<T> {
     for ms in [60, 400] {
         match req().await.map_err(storage) {
-            Err(DbError::ServerBusy(_)) => tokio::time::sleep(Duration::from_millis(ms)).await,
-            other => return other,
+            Err(DbError::ServerBusy(_)) => tokio::time::sleep(Duration::from_millis(ms)).await, other => return other,
         }
     }
     req().await.map_err(storage)
 }
-fn reader_value(ts: u64) -> String {
-    format!("~{ts:020}")
-}
+fn reader_value(ts: u64) -> String { format!("~{ts:020}") }
 fn gc_floor(resp: &GetResponse) -> DbResult<u64> {
-    let sp = resp
-        .kvs()
-        .first()
-        .map(|kv| dec_json::<GlobalGcSafePoint>(kv.value()))
-        .transpose()?;
-    Ok(sp.unwrap_or_default().safe_ts)
+    Ok(resp.kvs().first().map(|kv| dec_json::<GlobalGcSafePoint>(kv.value())).transpose()?.unwrap_or_default().safe_ts)
 }
-
+fn route_from_meta(m: &GlobalTableMeta, schema_version: u64) -> TableRouteMeta {
+    TableRouteMeta {
+        table_id: m.schema.table_id, tenant_slug: m.tenant_slug.clone(), db_name: m.db_name.clone(),
+        table_name: m.schema.name.clone(), partition_epoch: m.partition_epoch, schema_version,
+        partition: m.schema.partition.clone(), updated_at_ms: m.updated_at_ms,
+    }
+}
+fn dec_seg(s: &str) -> String { s.replace("%2f", "/").replace("%1f", "\x1f").replace("%00", "\0").replace("%25", "%") }
 macro_rules! ea_fns {
-    ($s:ident; $($v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => {
-        $($v async fn $n(&$s $(, $a: $t)*) -> $r { $b })*
-    };
+    ($s:ident; $($v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => { $($v async fn $n(&$s $(, $a: $t)*) -> $r { $b })* };
 }
 
 impl EtcdGlobalCatalog {
@@ -59,529 +45,373 @@ impl EtcdGlobalCatalog {
         pub async fn leave(id: &str) -> DbResult<()> => { let ops = ["pin", "request/w", "request/r", "wait"].map(|k| TxnOp::delete(self.k(&format!("access/{k}/{id}")), None)); self.access_txn(Txn::new().and_then(ops)).await?; Ok(()) };
         pub async fn history_fence(version: u64, ts: u64) -> DbResult<u64> => { let key = self.k("history"); if ts == 0 { let (v, t) = self.get_raw(&key, false).await?.first().map(|b| dec_json::<(u64, u64)>(b)).transpose()?.unwrap_or_default(); return Ok(if v == version { t } else { 0 }); } self.cas_txn(&self.k("schema_version"), |old| { if old.map_or(0, parse_u64) != version { return Err(DbError::WriteConflict("catalog changed".into())); } Ok((vec![TxnOp::put(key.clone(), enc_json(&(version, ts))?, None)], ts)) }).await };
         pub async fn pending_ddl() -> DbResult<Option<DdlJob>> => self.get_raw(&self.k("ddl"), false).await?.first().map(|v| dec_json(v)).transpose();
+        pub async fn copy_drained() -> DbResult<bool> => Ok(self.client.active().get(self.k("access/request/r/"), Some(GetOptions::new().with_prefix().with_count_only())).await.map_err(storage)?.count() == 0);
+        pub async fn grant_node_lease(ttl_secs: i64) -> DbResult<i64> => retry_access(|| async { Ok(self.client.active().lease_grant(ttl_secs.max(5), None).await?.id()) }).await;
+        pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(()) };
+        pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => retry_access(|| async { let (mut k, mut s) = self.client.active().lease_keep_alive(lease_id).await?; k.keep_alive().await?; let _ = s.message().await?; Ok(()) }).await;
+        pub async fn revoke_node_lease(lease_id: i64, node_id: &str) -> DbResult<()> => { let _ = self.client.active().delete(self.nk(node_id), None).await; let _ = self.client.active().lease_revoke(lease_id).await; Ok(()) };
+        pub async fn list_node_leases() -> DbResult<Vec<NodeLeaseState>> => self.list_json("nodes/").await;
+        pub async fn list_table_ddl_jobs() -> DbResult<Vec<TableDdlJob>> => self.list_json("ddl/jobs/").await;
+        pub async fn list_all_routes() -> DbResult<Vec<TableRouteMeta>> => self.list_json("routes/").await;
+        pub async fn complete_table_ddl_job(job: &TableDdlJob) -> DbResult<()> => { let jk = self.jk(&job.tenant_slug, &job.db_name, &job.table_name); retry_access(|| async { self.client.active().delete(jk.as_str(), None).await }).await?; Ok(()) };
+        pub async fn upsert_table_route(route: &TableRouteMeta) -> DbResult<()> => { let (rk, payload) = (self.rk(route.table_id), enc_json(route)?); retry_access(|| async { self.client.active().put(rk.as_str(), payload.clone(), None).await }).await?; Ok(()) };
+        pub async fn get_topology() -> DbResult<Option<Vec<u8>>> => Ok(self.get_raw(&self.k("topology/current"), false).await?.pop());
+        pub async fn get_topology_with_rev() -> DbResult<Option<(Vec<u8>, i64)>> => { let key = self.k("topology/current"); let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?; Ok(r.kvs().first().map(|kv| (kv.value().to_vec(), kv.mod_revision()))) };
+        pub async fn put_topology(raw: Vec<u8>) -> DbResult<()> => { let key = self.k("topology/current"); retry_access(|| async { self.client.active().put(key.as_str(), raw.clone(), None).await }).await?; Ok(()) };
+        pub async fn cas_put_topology(raw: Vec<u8>, expected_mod_rev: i64) -> DbResult<bool> => { let key = self.k("topology/current"); let cmp = if expected_mod_rev == 0 { Compare::create_revision(key.as_str(), CompareOp::Equal, 0) } else { Compare::mod_revision(key.as_str(), CompareOp::Equal, expected_mod_rev) }; Ok(self.access_txn(Txn::new().when([cmp]).and_then([TxnOp::put(key.as_str(), raw, None)])).await?.succeeded()) };
+        pub async fn gc_limit(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, false).await;
+        pub async fn collect_until(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, true).await;
+        pub async fn register(id: &str, ts: Option<u64>, exclusive: Option<bool>) -> DbResult<(u64, u64, bool)> => self.register_inner(id, ts, exclusive, None).await;
+        pub(super) async fn published_tables(key: String, all: bool) -> DbResult<Vec<GlobalTableMeta>> => Ok(self.published_tables_with_version(key, all).await?.1);
     }
-    /// Admit a scoped request under the original DDL owner. Its normal reader
-    /// lease also blocks a replacement owner if the migration is interrupted.
+    async fn list_json<T: DeserializeOwned>(&self, prefix: &str) -> DbResult<Vec<T>> {
+        Ok(self.get_raw(&self.k(prefix), true).await?.into_iter().filter_map(|b| dec_json(&b).ok()).collect())
+    }
     pub async fn enter_copy(&self, id: &str) -> DbResult<Option<DdlJob>> {
-        let key = self.k("copy_owner");
-        let Some(owner) = self.get_raw(&key, false).await?.into_iter().next() else {
-            return Ok(None);
-        };
-        let owner = String::from_utf8(owner).map_err(|e| DbError::Corruption(e.to_string()))?;
-        let mut attempt = 0u8;
-        let res = loop {
+        let key = self.k("copy_owner"); let Some(owner) = self.get_raw(&key, false).await?.into_iter().next() else { return Ok(None); };
+        let owner = String::from_utf8(owner).map_err(|e| DbError::Corruption(e.to_string()))?; let mut attempt = 0u8; let res = loop {
             let txn = Txn::new()
-                .when([
-                    Compare::value(key.clone(), CompareOp::Equal, owner.clone()),
-                    Compare::version(
-                        self.k(&format!("access/request/w/{owner}")),
-                        CompareOp::Greater,
-                        0,
-                    ),
-                ])
-                .and_then([
-                    TxnOp::get(self.k("ddl"), None),
-                    TxnOp::put(
-                        self.k(&format!("access/request/r/{id}")),
-                        reader_value(0),
-                        Some(PutOptions::new().with_lease(self.lease().await?)),
-                    ),
-                ]);
+                .when([Compare::value(key.clone(), CompareOp::Equal, owner.clone()), Compare::version(self.k(&format!("access/request/w/{owner}")), CompareOp::Greater, 0)])
+                .and_then([TxnOp::get(self.k("ddl"), None), TxnOp::put(self.k(&format!("access/request/r/{id}")), reader_value(0), Some(PutOptions::new().with_lease(self.lease().await?)))]);
             match self.access_txn(txn).await {
                 Ok(r) => break r,
-                Err(e) if attempt == 0 && e.to_string().contains("lease not found") => {
-                    *self.lease.lock().await = None;
-                    attempt += 1;
-                }
+                Err(e) if attempt == 0 && e.to_string().contains("lease not found") => { *self.lease.lock().await = None; attempt += 1; }
                 Err(e) => return Err(e),
             }
-        };
-        if !res.succeeded() {
-            return Ok(None);
-        }
+        }; if !res.succeeded() { return Ok(None); }
         let ops = res.op_responses();
-        let Some(TxnOpResponse::Get(job)) = ops.first() else {
-            return Err(DbError::Corruption("missing copy lease result".into()));
-        };
-        let kv = job
-            .kvs()
-            .first()
-            .ok_or_else(|| DbError::Corruption("missing copy job".into()))?;
-        dec_json(kv.value()).map(Some)
+        let Some(TxnOpResponse::Get(job)) = ops.first() else { return Err(DbError::Corruption("missing copy lease result".into())); };
+        dec_json(job.kvs().first().ok_or_else(|| DbError::Corruption("missing copy job".into()))?.value()).map(Some)
     }
-    pub async fn copy_drained(&self) -> DbResult<bool> {
-        let opts = GetOptions::new().with_prefix().with_count_only();
-        let r = self
-            .client
-            .active()
-            .get(self.k("access/request/r/"), Some(opts))
-            .await
-            .map_err(storage)?;
-        Ok(r.count() == 0)
-    }
-    /// Pick the first writer's Cell once. A lost response or concurrent first writer
-    /// must always converge on that same decision record.
     pub async fn replay_owner(&self, bucket: u16, preferred: &str) -> DbResult<String> {
         let key = self.k(&format!("replay_owner/{bucket}"));
-        let txn = Txn::new()
-            .when([Compare::version(key.clone(), CompareOp::Equal, 0)])
-            .and_then([TxnOp::put(key.clone(), preferred, None)])
-            .or_else([TxnOp::get(key, None)]);
-        let r = self.access_txn(txn).await?;
-        if r.succeeded() {
-            return Ok(preferred.to_owned());
+        let r = self.access_txn(Txn::new().when([Compare::version(key.clone(), CompareOp::Equal, 0)]).and_then([TxnOp::put(key.clone(), preferred, None)]).or_else([TxnOp::get(key, None)])).await?;
+        if r.succeeded() { return Ok(preferred.to_owned()); }
+        if let Some(TxnOpResponse::Get(get)) = r.op_responses().first() && let Some(kv) = get.kvs().first() {
+            return std::str::from_utf8(kv.value()).map(str::to_owned).map_err(|e| DbError::Corruption(e.to_string()));
         }
-        if let Some(TxnOpResponse::Get(get)) = r.op_responses().first()
-            && let Some(kv) = get.kvs().first()
-        {
-            return std::str::from_utf8(kv.value())
-                .map(str::to_owned)
-                .map_err(|e| DbError::Corruption(e.to_string()));
-        }
-        Err(DbError::Corruption(
-            "missing replay bucket assignment".into(),
-        ))
+        Err(DbError::Corruption("missing replay bucket assignment".into()))
     }
-
-    pub async fn register(
-        &self,
-        id: &str,
-        ts: Option<u64>,
-        exclusive: Option<bool>,
-    ) -> DbResult<(u64, u64, bool)> {
-        let root = self.k("access/");
-        let kind = match exclusive {
-            None => "pin",
-            Some(true) => "request/w",
-            Some(false) => "request/r",
-        };
-        let checks = match exclusive {
-            None => vec![],
-            Some(true) => {
-                vec![Compare::version(format!("{root}request/"), CompareOp::Equal, 0).with_prefix()]
-            }
-            Some(false) => vec![
-                Compare::version(format!("{root}request/w/"), CompareOp::Equal, 0).with_prefix(),
-                Compare::version(format!("{root}wait/"), CompareOp::Equal, 0).with_prefix(),
-            ],
-        };
-        // STOR-P1-5: Invalidate cached lease and retry once on NotFound / lease not found.
-        let mut attempt = 0u8;
-        let result = loop {
-            let opts = PutOptions::new().with_lease(self.lease().await?);
-            let mut ops = vec![
-                TxnOp::get(self.k("schema_version"), None),
-                TxnOp::get(self.k("gc/safepoint"), None),
-                TxnOp::get(self.k("ddl"), Some(GetOptions::new().with_count_only())),
-                TxnOp::put(
-                    format!("{root}{kind}/{id}"),
-                    reader_value(ts.unwrap_or(0)),
-                    Some(opts),
-                ),
-            ];
-            if exclusive == Some(true) {
-                ops.push(TxnOp::delete(format!("{root}wait/{id}"), None));
-            }
-            let txn = Txn::new().when(checks.clone()).and_then(ops);
-            let res: Result<_, (bool, DbError)> = if exclusive == Some(true) {
-                self.client.active().txn(txn).await.map_err(|e| {
-                    let nf =
-                        matches!(&e, etcd_client::Error::GRpcStatus(s) if s.code() as i32 == 5);
-                    (nf, storage(e))
-                })
-            } else {
-                self.access_txn(txn)
-                    .await
-                    .map_err(|e| (e.to_string().contains("lease not found"), e))
-            };
-            match res {
-                Ok(r) => break r,
-                Err((true, _)) if attempt == 0 => {
-                    *self.lease.lock().await = None;
-                    attempt += 1;
+    pub async fn wait_schema_synced(&self, target_version: u64, lease_ttl: Duration) -> DbResult<()> {
+        let deadline = Instant::now() + lease_ttl; loop {
+            if all_nodes_synced(&self.list_node_leases().await?, target_version) { return Ok(()); }
+            let rem = deadline.saturating_duration_since(Instant::now()); if rem.is_zero() { return Ok(()); }
+            tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+        }
+    }
+    pub async fn acquire_table_ddl_job(&self, job: &TableDdlJob) -> DbResult<()> {
+        let (key, payload, lid) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), enc_json(job)?, self.grant_node_lease(60).await?);
+        let txn = Txn::new().when([Compare::create_revision(key.as_str(), CompareOp::Equal, 0)]).and_then([TxnOp::put(key.as_str(), payload, Some(PutOptions::new().with_lease(lid)))]);
+        if !self.access_txn(txn).await?.succeeded() {
+            let _ = self.client.active().lease_revoke(lid).await;
+            return Err(DbError::WriteConflict(format!("table DDL already in progress for {}.{}.{}", job.tenant_slug, job.db_name, job.table_name)));
+        }
+        Ok(())
+    }
+    pub async fn advance_table_ddl_state(&self, job: &mut TableDdlJob, next_state: SchemaState, updated_meta: Option<GlobalTableMeta>) -> DbResult<u64> {
+        let (jk, vk) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), self.k("schema_version")); for _ in 0..16 {
+            let mut cli = self.client.active();
+            let res = cli.txn(Txn::new().and_then([TxnOp::get(vk.as_str(), None), TxnOp::get(jk.as_str(), None)])).await.map_err(storage)?;
+            let ops = res.op_responses();
+            let [TxnOpResponse::Get(vr), TxnOpResponse::Get(jr)] = ops.as_slice() else { return Err(DbError::Corruption("missing F1 DDL read response".into())); };
+            let (cur_v, vrev) = vr.kvs().first().map_or((0, 0), |kv| (parse_u64(kv.value()), kv.mod_revision()));
+            let Some(jkv) = jr.kvs().first() else { return Err(DbError::WriteConflict("F1 table DDL job missing".into())); };
+            let mut candidate: TableDdlJob = dec_json(jkv.value())?;
+            if candidate.job_id != job.job_id || candidate.owner_node != job.owner_node { return Err(DbError::WriteConflict("F1 table DDL job preempted".into())); }
+            let next_v = cur_v.saturating_add(1).max(job.schema_version + 1); candidate.advance_state(next_state, next_v)?;
+            let mut ops = vec![TxnOp::put(vk.as_str(), next_v.to_string(), None), TxnOp::put(jk.as_str(), enc_json(&candidate)?, None)];
+            if let Some(mut meta) = updated_meta.clone() {
+                (meta.schema_version, meta.state, meta.updated_at_ms) = (next_v, next_state, now_unix_ms());
+                let tk = self.tk(&meta.tenant_slug, &meta.db_name, &meta.schema.name); if next_state == SchemaState::Absent {
+                    ops.extend([TxnOp::delete(tk, None), TxnOp::delete(self.rk(meta.schema.table_id), None)]);
+                } else {
+                    let route = route_from_meta(&meta, next_v);
+                    ops.extend([TxnOp::put(tk, enc_json(&meta)?, None), TxnOp::put(self.rk(route.table_id), enc_json(&route)?, None)]);
                 }
-                Err((_, e)) => {
-                    if exclusive == Some(true) {
-                        let _ = self.leave(id).await;
+            }
+            let vcmp = if vrev == 0 { Compare::create_revision(vk.as_str(), CompareOp::Equal, 0) } else { Compare::mod_revision(vk.as_str(), CompareOp::Equal, vrev) };
+            if cli.txn(Txn::new().when([Compare::mod_revision(jk.as_str(), CompareOp::Equal, jkv.mod_revision()), vcmp]).and_then(ops)).await.map_err(storage)?.succeeded() {
+                *job = candidate; return Ok(next_v);
+            }
+        }
+        Err(DbError::ServerBusy("etcd CAS contention on F1 table DDL".into()))
+    }
+    pub fn spawn_watch_topology(self: &Arc<Self>, mut stop_rx: tokio::sync::watch::Receiver<bool>, on_update: Arc<dyn Fn(Vec<u8>) + Send + Sync>) -> tokio::task::JoinHandle<()> {
+        let store = self.clone(); tokio::spawn(async move {
+            let key = store.k("topology/current"); while !*stop_rx.borrow() {
+                let run = async {
+                    let mut cli = store.client.active(); let r = cli.get(key.as_str(), None).await.map_err(storage)?;
+                    if let Some(kv) = r.kvs().first() { on_update(kv.value().to_vec()); }
+                    let start = r.header().ok_or_else(|| DbError::Storage("missing topology revision".into()))?.revision() + 1;
+                    let mut stream = cli.watch(key.as_str(), Some(WatchOptions::new().with_start_revision(start))).await.map_err(storage)?;
+                    while let Some(resp) = stream.message().await.map_err(storage)? {
+                        if resp.canceled() || resp.compact_revision() > 0 { return Ok::<_, DbError>(()); }
+                        for ev in resp.events() { if ev.event_type() == EventType::Put && let Some(kv) = ev.kv() { on_update(kv.value().to_vec()); } }
                     }
-                    return Err(e);
-                }
+                    Ok::<_, DbError>(())
+                }; tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, _ = run => {} }
+                if *stop_rx.borrow() { break; }
+                tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, _ = tokio::time::sleep(Duration::from_millis(250)) => {} }
             }
-        };
-        if !result.succeeded() {
-            if exclusive == Some(true)
-                && let Ok(l) = self.client.active().lease_grant(5, None).await
-            {
-                let wtxn = Txn::new()
-                    .when([
-                        Compare::version(format!("{root}request/w/"), CompareOp::Equal, 0)
-                            .with_prefix(),
-                        Compare::version(format!("{root}wait/"), CompareOp::Equal, 0).with_prefix(),
-                    ])
-                    .and_then([TxnOp::put(
-                        format!("{root}wait/{id}"),
-                        reader_value(u64::MAX),
-                        Some(PutOptions::new().with_lease(l.id())),
-                    )]);
+        })
+    }
+    #[allow(clippy::type_complexity)]
+    async fn snapshot_full_with_revision(&self) -> DbResult<(u64, Vec<GlobalTableMeta>, Vec<TableRouteMeta>, Vec<TableDdlJob>, bool, bool, i64)> {
+        let pfx = GetOptions::new().with_prefix(); let res = self.access_txn(Txn::new().and_then([
+            TxnOp::get(self.k("schema_version"), None), TxnOp::get(self.k("tables/"), Some(pfx.clone())),
+            TxnOp::get(self.k("routes/"), Some(pfx.clone())), TxnOp::get(self.k("ddl/jobs/"), Some(pfx)),
+            TxnOp::get(self.k("ddl"), None), TxnOp::get(self.k("copy_owner"), None),
+        ])).await?; let rev = res.header().ok_or_else(|| DbError::Storage("missing etcd snapshot revision".into()))?.revision();
+        let ops = res.op_responses();
+        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(tables), TxnOpResponse::Get(routes), TxnOpResponse::Get(jobs_r), TxnOpResponse::Get(ddl_r), TxnOpResponse::Get(copy_r)] = ops.as_slice() else {
+            return Err(DbError::Corruption("missing snapshot response".into()));
+        }; let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value())); let mut found = Vec::with_capacity(tables.kvs().len());
+        for kv in tables.kvs() { let m: GlobalTableMeta = dec_json(kv.value())?; if m.schema_version <= version { found.push(m); } }
+        let route_list = routes.kvs().iter().filter_map(|kv| dec_json::<TableRouteMeta>(kv.value()).ok()).filter(|r| r.schema_version <= version).collect();
+        let jobs = jobs_r.kvs().iter().filter_map(|kv| dec_json::<TableDdlJob>(kv.value()).ok()).collect();
+        Ok((version, found, route_list, jobs, !ddl_r.kvs().is_empty(), !copy_r.kvs().is_empty(), rev))
+    }
+    pub async fn snapshot_with_revision(&self) -> DbResult<(u64, Vec<GlobalTableMeta>, Vec<TableRouteMeta>, i64)> {
+        let (v, t, r, _, _, _, rev) = self.snapshot_full_with_revision().await?; Ok((v, t, r, rev))
+    }
+    pub fn spawn_node_lease_heartbeat(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Arc<SchemaLeaseTracker>, mut stop_rx: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        let (store, cache, ttl_secs) = (self.clone(), Arc::downgrade(cache), (tracker.lease_ttl().as_secs() as i64).max(5)); tokio::spawn(async move {
+            let (mut lease_id, mut last_sent) = (None::<i64>, None::<(u64, u64)>); while cache.strong_count() > 0 && !*stop_rx.borrow() {
+                let tick = async {
+                    let lid = match lease_id {
+                        Some(id) if store.keep_alive_node_lease(id).await.is_ok() => id,
+                        _ => { lease_id = None; last_sent = None; store.grant_node_lease(ttl_secs).await? }
+                    }; lease_id = Some(lid); let cur_ver = cache.upgrade().map_or_else(|| tracker.loaded_version(), |c| c.cached_version());
+                    let cur_min_tx = tracker.min_active_tx_ts(); if last_sent != Some((cur_ver, cur_min_tx)) {
+                        store.put_node_lease(&NodeLeaseState { node_id: tracker.node_id().to_owned(), loaded_schema_version: cur_ver, min_active_tx_ts: cur_min_tx, updated_at_ms: now_unix_ms() }, lid).await?;
+                        last_sent = Some((cur_ver, cur_min_tx));
+                    }
+                    let live_ver = store.get_raw(&store.k("schema_version"), false).await?.pop().map_or(0, |b| parse_u64(&b));
+                    if live_ver <= cur_ver { tracker.record_sync(cur_ver); }
+                    else if let Some(c) = cache.upgrade() { tracker.record_sync(c.refresh().await?); }
+                    Ok::<_, DbError>(())
+                }; let ok = tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, r = tick => r.is_ok() };
+                if !ok { lease_id = None; last_sent = None; }
+                let wait = if ok { DEFAULT_NODE_HEARTBEAT_INTERVAL } else { Duration::from_millis(500) };
+                tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, _ = tokio::time::sleep(wait) => {} }
+            }
+            if let Some(lid) = lease_id { let _ = store.revoke_node_lease(lid, tracker.node_id()).await; }
+        })
+    }
+    async fn register_inner(&self, id: &str, ts: Option<u64>, exclusive: Option<bool>, domain: Option<&str>) -> DbResult<(u64, u64, bool)> {
+        let root = self.k("access/"); let kind = match exclusive { None => "pin", Some(true) => "request/w", Some(false) => "request/r" };
+        let mut checks = match exclusive {
+            None => vec![], Some(true) => vec![Compare::version(format!("{root}request/"), CompareOp::Equal, 0).with_prefix()],
+            Some(false) => vec![Compare::version(format!("{root}request/w/"), CompareOp::Equal, 0).with_prefix(), Compare::version(format!("{root}wait/"), CompareOp::Equal, 0).with_prefix()],
+        }; if let Some(domain) = domain { checks.push(Compare::value(self.k("identity"), CompareOp::Equal, domain.as_bytes())); }
+        let mut attempt = 0u8; let result = loop {
+            let mut ops = vec![
+                TxnOp::get(self.k("schema_version"), None), TxnOp::get(self.k("gc/safepoint"), None),
+                TxnOp::get(self.k("ddl"), Some(GetOptions::new().with_count_only())),
+                TxnOp::put(format!("{root}{kind}/{id}"), reader_value(ts.unwrap_or(0)), Some(PutOptions::new().with_lease(self.lease().await?))),
+            ]; if exclusive == Some(true) { ops.push(TxnOp::delete(format!("{root}wait/{id}"), None)); }
+            let txn = Txn::new().when(checks.clone()).and_then(ops); let res: Result<_, (bool, DbError)> = if exclusive == Some(true) {
+                self.client.active().txn(txn).await.map_err(|e| (matches!(&e, etcd_client::Error::GRpcStatus(s) if s.code() as i32 == 5), storage(e)))
+            } else { self.access_txn(txn).await.map_err(|e| (e.to_string().contains("lease not found"), e)) }; match res {
+                Ok(r) => break r, Err((true, _)) if attempt == 0 => { *self.lease.lock().await = None; attempt += 1; }
+                Err((_, e)) => { if exclusive == Some(true) { let _ = self.leave(id).await; } return Err(e); }
+            }
+        }; if !result.succeeded() {
+            if exclusive == Some(true) && let Ok(l) = self.client.active().lease_grant(5, None).await {
+                let wtxn = Txn::new().when([Compare::version(format!("{root}request/w/"), CompareOp::Equal, 0).with_prefix(), Compare::version(format!("{root}wait/"), CompareOp::Equal, 0).with_prefix()])
+                    .and_then([TxnOp::put(format!("{root}wait/{id}"), reader_value(u64::MAX), Some(PutOptions::new().with_lease(l.id())))]);
                 let _ = self.client.active().txn(wtxn).await;
             }
             return Err(DbError::WriteConflict("distributed DDL in progress".into()));
         }
-        let ops = result.op_responses();
-        let [
-            TxnOpResponse::Get(ver),
-            TxnOpResponse::Get(gc),
-            TxnOpResponse::Get(job),
-            _,
-            ..,
-        ] = ops.as_slice()
-        else {
+        let ops = result.op_responses(); let [TxnOpResponse::Get(ver), TxnOpResponse::Get(gc), TxnOpResponse::Get(job), _, ..] = ops.as_slice() else {
             return Err(DbError::Corruption("missing lease result".into()));
-        };
-        let floor = gc_floor(gc)?;
-        // RTR-P0-5: Reject stale explicit snapshots (`ts <= floor`) on BOTH Pin and Enter.
-        if (exclusive.is_none() && ts.is_none()) || ts.is_some_and(|t| t <= floor) {
-            self.leave(id).await?;
-            return Err(DbError::TransactionAborted(
-                "snapshot already collected".into(),
-            ));
+        }; let floor = gc_floor(gc)?; if (exclusive.is_none() && ts.is_none()) || ts.is_some_and(|t| t <= floor) {
+            self.leave(id).await?; return Err(DbError::TransactionAborted("snapshot already collected".into()));
         }
-        let v = ver.kvs().first().map_or(0, |v| parse_u64(v.value()));
-        Ok((floor, v, job.count() > 0))
+        Ok((floor, ver.kvs().first().map_or(0, |v| parse_u64(v.value())), job.count() > 0))
     }
-    /// Read the current cap before inspecting locks. Publishing repeats the
-    /// lease check so snapshots registered during the inventory are protected.
-    pub async fn gc_limit(&self, candidate: u64) -> DbResult<u64> {
-        self.gc_bound(candidate, false).await
-    }
-
-    pub async fn collect_until(&self, candidate: u64) -> DbResult<u64> {
-        self.gc_bound(candidate, true).await
-    }
-
     async fn gc_bound(&self, candidate: u64, publish: bool) -> DbResult<u64> {
-        if candidate == 0 {
-            return self.get_gc_safepoint().await.map(|v| v.safe_ts);
-        }
-        let (root, gc) = (self.k("access/"), self.k("gc/safepoint"));
-        let mut cli = self.client.active();
-        for _ in 0..8 {
-            // O(1) min-timestamp lookup via SortTarget::Value + Ascend + limit(1).
-            let opts = GetOptions::new()
-                .with_prefix()
-                .with_sort(SortTarget::Value, SortOrder::Ascend)
-                .with_limit(1);
-            let txn = Txn::new().and_then([
-                TxnOp::get(root.clone(), Some(opts)),
-                TxnOp::get(gc.clone(), None),
-            ]);
-            let view = cli.txn(txn).await.map_err(storage)?;
-            let rev = view
-                .header()
-                .ok_or_else(|| DbError::Storage("missing etcd revision".into()))?
-                .revision();
-            let replies = view.op_responses();
-            let [TxnOpResponse::Get(active), TxnOpResponse::Get(old)] = replies.as_slice() else {
+        if candidate == 0 { return self.get_gc_safepoint().await.map(|v| v.safe_ts); }
+        let (root, nodes_pfx, gc) = (self.k("access/"), self.k("nodes/"), self.k("gc/safepoint")); let mut cli = self.client.active(); for _ in 0..8 {
+            let opts = GetOptions::new().with_prefix().with_sort(SortTarget::Value, SortOrder::Ascend).with_limit(1);
+            let view = cli.txn(Txn::new().and_then([TxnOp::get(root.clone(), Some(opts)), TxnOp::get(nodes_pfx.clone(), Some(GetOptions::new().with_prefix())), TxnOp::get(gc.clone(), None)])).await.map_err(storage)?;
+            let rev = view.header().ok_or_else(|| DbError::Storage("missing etcd revision".into()))?.revision(); let ops = view.op_responses();
+            let [TxnOpResponse::Get(active), TxnOpResponse::Get(nodes_resp), TxnOpResponse::Get(old)] = ops.as_slice() else {
                 return Err(DbError::Corruption("missing GC response".into()));
-            };
-            let prev = gc_floor(old)?;
-            let next = active.kvs().iter().fold(candidate, |v, k| {
-                let raw = k.value().strip_prefix(b"~").unwrap_or(k.value());
-                v.min(parse_u64(raw).saturating_sub(1))
-            });
-            if !publish || next <= prev {
-                return Ok(next.max(prev));
-            }
-            let sp = GlobalGcSafePoint {
-                safe_ts: next,
-                updated_at_ms: now_unix_ms(),
-            };
-            let legacy = active.kvs().is_empty()
-                || active.kvs().iter().any(|kv| !kv.value().starts_with(b"~"));
-            let readers = if legacy {
-                Compare::mod_revision(root.clone(), CompareOp::Less, rev + 1)
-            } else {
-                Compare::value(root.clone(), CompareOp::Greater, reader_value(next))
-            };
-            let cas = Txn::new()
-                .when([
-                    readers.with_prefix(),
-                    Compare::mod_revision(gc.clone(), CompareOp::Less, rev + 1),
-                ])
+            }; let prev = gc_floor(old)?;
+            let mut next = active.kvs().iter().fold(candidate, |v, k| v.min(parse_u64(k.value().strip_prefix(b"~").unwrap_or(k.value())).saturating_sub(1)));
+            let node_states: Vec<NodeLeaseState> = nodes_resp.kvs().iter().filter_map(|kv| dec_json::<NodeLeaseState>(kv.value()).ok()).collect();
+            next = compute_nodes_gc_bound(next, &node_states); if !publish || next <= prev { return Ok(next.max(prev)); }
+            let sp = GlobalGcSafePoint { safe_ts: next, updated_at_ms: now_unix_ms() };
+            let legacy = active.kvs().is_empty() || active.kvs().iter().any(|kv| !kv.value().starts_with(b"~"));
+            let readers = if legacy { Compare::mod_revision(root.clone(), CompareOp::Less, rev + 1) } else { Compare::value(root.clone(), CompareOp::Greater, reader_value(next)) };
+            let cas = Txn::new().when([readers.with_prefix(), Compare::mod_revision(nodes_pfx.clone(), CompareOp::Less, rev + 1).with_prefix(), Compare::mod_revision(gc.clone(), CompareOp::Less, rev + 1)])
                 .and_then([TxnOp::put(gc.clone(), enc_json(&sp)?, None)]);
-            if cli.txn(cas).await.map_err(storage)?.succeeded() {
-                return Ok(next);
-            }
+            if cli.txn(cas).await.map_err(storage)?.succeeded() { return Ok(next); }
         }
         Err(DbError::ServerBusy("concurrent GC registration".into()))
     }
-    // Restore creates only absent tables. Their metadata can be written in
-    // small transactions at the *next* version and exposed by one version CAS.
-    // Read the version and rows at the same revision, including on cold start.
-    pub(super) async fn published_tables(
-        &self,
-        key: String,
-        all: bool,
-    ) -> DbResult<Vec<GlobalTableMeta>> {
-        Ok(self.published_tables_with_version(key, all).await?.1)
-    }
-    pub(super) async fn published_tables_with_version(
-        &self,
-        key: String,
-        all: bool,
-    ) -> DbResult<(u64, Vec<GlobalTableMeta>)> {
-        let opts = all.then(|| GetOptions::new().with_prefix());
-        let txn = Txn::new().and_then([
-            TxnOp::get(self.k("schema_version"), None),
-            TxnOp::get(key, opts),
-        ]);
-        let ops = self.access_txn(txn).await?.op_responses();
-        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(tables)] = ops.as_slice() else {
-            return Err(DbError::Corruption("missing catalog response".into()));
-        };
-        let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value()));
-        let mut found = Vec::new();
-        for kv in tables.kvs() {
-            let meta: GlobalTableMeta = dec_json(kv.value())?;
-            if meta.schema_version <= version {
-                found.push(meta);
-            }
-        }
+    pub(super) async fn published_tables_with_version(&self, key: String, all: bool) -> DbResult<(u64, Vec<GlobalTableMeta>)> {
+        let ops = self.access_txn(Txn::new().and_then([TxnOp::get(self.k("schema_version"), None), TxnOp::get(key, all.then(|| GetOptions::new().with_prefix()))])).await?.op_responses();
+        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(tables)] = ops.as_slice() else { return Err(DbError::Corruption("missing catalog response".into())); };
+        let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value())); let mut found = Vec::new();
+        for kv in tables.kvs() { let m: GlobalTableMeta = dec_json(kv.value())?; if m.schema_version <= version { found.push(m); } }
         Ok((version, found))
     }
-
     async fn apply_ddl(&self, checks: Vec<Compare>, ops: Vec<TxnOp>) -> DbResult<()> {
-        let txn = Txn::new().when(checks).and_then(ops);
-        if !self
-            .client
-            .active()
-            .txn(txn)
-            .await
-            .map_err(storage)?
-            .succeeded()
-        {
-            return Err(DbError::WriteConflict(
-                "stale DDL owner or catalog version".into(),
-            ));
+        if !self.client.active().txn(Txn::new().when(checks).and_then(ops)).await.map_err(storage)?.succeeded() {
+            return Err(DbError::WriteConflict("stale DDL owner or catalog version".into()));
         }
         Ok(())
     }
-
     async fn discard_unpublished(&self, job: &DdlJob, checks: &[Compare]) -> DbResult<()> {
-        let version = self.schema_version().await?;
-        if job.published(version)? {
-            return Ok(());
-        }
+        let version = self.schema_version().await?; if job.published(version)? { return Ok(()); }
         for group in job.entries.chunks(32) {
-            let keys = group.iter().map(|e| self.tk(&e.tenant, &e.db, &e.name));
-            let read = Txn::new().and_then(keys.map(|k| TxnOp::get(k, None)).collect::<Vec<_>>());
-            let responses = self.access_txn(read).await?.op_responses();
-            let mut conditions = checks.to_vec();
-            conditions.push(self.version_check(version));
-            let mut deletes = Vec::new();
+            let responses = self.access_txn(Txn::new().and_then(group.iter().map(|e| TxnOp::get(self.tk(&e.tenant, &e.db, &e.name), None)).collect::<Vec<_>>())).await?.op_responses();
+            let (mut conditions, mut deletes) = (checks.to_vec(), Vec::new()); conditions.push(self.version_check(version));
             for (entry, response) in group.iter().zip(responses) {
-                let TxnOpResponse::Get(get) = response else {
-                    return Err(DbError::Corruption("missing staged table".into()));
-                };
+                let TxnOpResponse::Get(get) = response else { return Err(DbError::Corruption("missing staged table".into())); };
                 if let Some(kv) = get.kvs().first() {
-                    let m: GlobalTableMeta = dec_json(kv.value())?;
-                    // A create conflict may have prevented this batch from
-                    // staging. Never discard an already published table.
-                    if m.schema_version <= version {
-                        continue;
-                    }
-                    if m.schema_version != version + 1 || m.schema.table_id != entry.table_id {
-                        return Err(DbError::Corruption("staged table identity changed".into()));
-                    }
-                    conditions.push(Compare::mod_revision(
-                        kv.key(),
-                        CompareOp::Equal,
-                        kv.mod_revision(),
-                    ));
+                    let m: GlobalTableMeta = dec_json(kv.value())?; if m.schema_version <= version { continue; }
+                    if m.schema_version != version + 1 || m.schema.table_id != entry.table_id { return Err(DbError::Corruption("staged table identity changed".into())); }
+                    conditions.push(Compare::mod_revision(kv.key(), CompareOp::Equal, kv.mod_revision()));
                     deletes.push(TxnOp::delete(kv.key(), None));
                 }
             }
-            if !deletes.is_empty() {
-                self.apply_ddl(conditions, deletes).await?;
-            }
+            if !deletes.is_empty() { self.apply_ddl(conditions, deletes).await?; }
         }
         Ok(())
     }
-
     fn version_check(&self, version: u64) -> Compare {
         let key = self.k("schema_version");
-        if version == 0 {
-            Compare::version(key, CompareOp::Equal, 0)
-        } else {
-            Compare::value(key, CompareOp::Equal, version.to_string())
-        }
+        if version == 0 { Compare::version(key, CompareOp::Equal, 0) } else { Compare::value(key, CompareOp::Equal, version.to_string()) }
     }
-
     pub async fn ddl(&self, owner: &str, job: &DdlJob, action: DdlAction) -> DbResult<()> {
-        let (key, vk) = (self.k("ddl"), self.k("schema_version"));
-        let ok = self.k(&format!("access/request/w/{owner}"));
+        let (key, vk, ok) = (self.k("ddl"), self.k("schema_version"), self.k(&format!("access/request/w/{owner}")));
         let mut checks = vec![Compare::version(ok.clone(), CompareOp::Greater, 0)];
-        if !matches!(action, DdlAction::Finish | DdlAction::Renew) {
-            checks.push(self.version_check(job.version));
+        if !matches!(action, DdlAction::Finish | DdlAction::Renew) { checks.push(self.version_check(job.version)); }
+        checks.push(if matches!(action, DdlAction::Prepare) { Compare::version(key.clone(), CompareOp::Equal, 0) } else { Compare::value(key.clone(), CompareOp::Equal, enc_json(job)?) });
+        let mut ops = Vec::new(); if matches!(action, DdlAction::Prepare | DdlAction::Renew) {
+            let lease = self.client.active().lease_grant(crate::ddl::OWNER_TTL_SECS as i64, None).await.map_err(storage)?.id();
+            ops.push(TxnOp::put(ok, reader_value(0), Some(PutOptions::new().with_lease(lease))));
         }
-        checks.push(if matches!(action, DdlAction::Prepare) {
-            Compare::version(key.clone(), CompareOp::Equal, 0)
-        } else {
-            Compare::value(key.clone(), CompareOp::Equal, enc_json(job)?)
-        });
-        let mut ops = Vec::new();
-        if matches!(action, DdlAction::Prepare | DdlAction::Renew) {
-            let ttl = crate::ddl::OWNER_TTL_SECS as i64;
-            let lease = self
-                .client
-                .active()
-                .lease_grant(ttl, None)
-                .await
-                .map_err(storage)?
-                .id();
-            ops.push(TxnOp::put(
-                ok,
-                reader_value(0),
-                Some(PutOptions::new().with_lease(lease)),
-            ));
-        }
-        let staged =
-            job.entries.len() > 32 && job.entries.iter().all(|e| e.before == 0 && e.after != 0);
-        match action {
+        let staged = job.entries.len() > 32 && job.entries.iter().all(|e| e.before == 0 && e.after != 0); match action {
             DdlAction::Renew => {}
             DdlAction::Prepare => ops.push(TxnOp::put(key, enc_json(job)?, None)),
             DdlAction::OpenCopy => ops.push(TxnOp::put(self.k("copy_owner"), owner, None)),
-            DdlAction::CloseCopy => ops.push(TxnOp::delete(self.k("copy_owner"), None)),
-            DdlAction::Finish => {
-                checks.push(
-                    Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0)
-                        .with_prefix(),
-                );
-                ops.push(TxnOp::delete(self.k("copy_owner"), None));
-                if staged {
-                    self.discard_unpublished(job, &checks).await?;
-                }
+            DdlAction::CloseCopy => ops.push(TxnOp::delete(self.k("copy_owner"), None)), DdlAction::Finish => {
+                checks.push(Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0).with_prefix());
+                ops.push(TxnOp::delete(self.k("copy_owner"), None)); if staged { self.discard_unpublished(job, &checks).await?; }
                 ops.push(TxnOp::delete(key, None));
             }
             DdlAction::Publish(tables, ts) => {
-                checks.push(Compare::version(self.k("copy_owner"), CompareOp::Equal, 0));
-                checks.push(
-                    Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0)
-                        .with_prefix(),
-                );
-                job.validate(&tables)?;
-                let ver = job.version + 1;
-                let mut stage_checks = checks.clone();
-                let mut bytes = 0;
-                for mut m in tables {
+                checks.extend([Compare::version(self.k("copy_owner"), CompareOp::Equal, 0), Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0).with_prefix()]);
+                job.validate(&tables)?; let ver = job.version + 1; let (mut stage_checks, mut bytes) = (checks.clone(), 0); for mut m in tables {
                     (m.schema_version, m.updated_at_ms) = (ver, now_unix_ms());
-                    let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name);
-                    let payload = enc_json(&m)?;
-                    if staged {
-                        if !ops.is_empty() && (ops.len() >= 32 || bytes + payload.len() > 512 << 10)
-                        {
-                            self.apply_ddl(stage_checks, std::mem::take(&mut ops))
-                                .await?;
-                            stage_checks = checks.clone();
-                            bytes = 0;
+                    let (tk, payload) = (self.tk(&m.tenant_slug, &m.db_name, &m.schema.name), enc_json(&m)?); if staged {
+                        if !ops.is_empty() && (ops.len() >= 32 || bytes + payload.len() > 512 << 10) {
+                            self.apply_ddl(stage_checks, std::mem::take(&mut ops)).await?; (stage_checks, bytes) = (checks.clone(), 0);
                         }
-                        stage_checks.push(Compare::version(tk.clone(), CompareOp::Equal, 0));
-                        bytes += payload.len();
+                        stage_checks.push(Compare::version(tk.clone(), CompareOp::Equal, 0)); bytes += payload.len();
                     }
                     ops.push(TxnOp::put(tk, payload, None));
+                    if let Ok(rp) = enc_json(&route_from_meta(&m, ver)) { ops.push(TxnOp::put(self.rk(m.schema.table_id), rp, None)); }
                 }
-                if staged {
-                    self.apply_ddl(stage_checks, std::mem::take(&mut ops))
-                        .await?;
-                }
-                ops.push(TxnOp::put(vk, ver.to_string(), None));
-                ops.push(TxnOp::put(self.k("history"), enc_json(&(ver, ts))?, None));
+                if staged { self.apply_ddl(stage_checks, std::mem::take(&mut ops)).await?; }
+                ops.extend([TxnOp::put(vk, ver.to_string(), None), TxnOp::put(self.k("history"), enc_json(&(ver, ts))?, None)]);
                 for e in job.entries.iter().filter(|e| e.after == 0) {
-                    ops.push(TxnOp::delete(self.tk(&e.tenant, &e.db, &e.name), None));
+                    ops.extend([TxnOp::delete(self.tk(&e.tenant, &e.db, &e.name), None), TxnOp::delete(self.rk(e.table_id), None)]);
                 }
             }
         }
         self.apply_ddl(checks, ops).await
     }
-    pub fn subscribe(
-        self: &Arc<Self>,
-        cache: &Arc<GlobalCatalogCache>,
-    ) -> tokio::task::JoinHandle<()> {
-        self.spawn_subscribe(cache, None)
+    pub fn subscribe(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>) -> tokio::task::JoinHandle<()> { self.spawn_subscribe(cache, None, None) }
+    pub fn subscribe_with_tracker(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Arc<SchemaLeaseTracker>, stop_rx: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+        self.spawn_subscribe(cache, Some(tracker), Some(stop_rx))
     }
-    pub fn subscribe_with_shutdown(
-        self: &Arc<Self>,
-        cache: &Arc<GlobalCatalogCache>,
-        stop_rx: tokio::sync::watch::Receiver<bool>,
-    ) -> tokio::task::JoinHandle<()> {
-        self.spawn_subscribe(cache, Some(stop_rx))
-    }
-    fn spawn_subscribe(
-        self: &Arc<Self>,
-        cache: &Arc<GlobalCatalogCache>,
-        mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>,
-    ) -> tokio::task::JoinHandle<()> {
-        let (store, cache) = (self.clone(), Arc::downgrade(cache));
-        tokio::spawn(async move {
-            while cache.strong_count() > 0 && !is_stopped(&stop_rx) {
+    fn spawn_subscribe(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Option<Arc<SchemaLeaseTracker>>, mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>) -> tokio::task::JoinHandle<()> {
+        let (store, cache) = (self.clone(), Arc::downgrade(cache)); tokio::spawn(async move {
+            let (base_pfx, tables_pfx, routes_pfx, jobs_pfx) = (format!("{}/", store.base), store.k("tables/"), store.k("routes/"), store.k("ddl/jobs/"));
+            let (ver_key, ddl_key, copy_key) = (store.k("schema_version"), store.k("ddl"), store.k("copy_owner"));
+            let apply_snap = |c: &GlobalCatalogCache, v: u64, ts: Vec<GlobalTableMeta>, rs: Vec<TableRouteMeta>, js: Vec<TableDdlJob>, legacy_on: bool| {
+                c.replace_snapshot(v, ts); for r in rs { c.apply_route_update(r); }
+                if let Some(t) = &tracker { t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.record_sync(v); }
+            }; while cache.strong_count() > 0 && !is_stopped(&stop_rx) {
                 let run = async {
-                    let (mut cli, key) = (store.client.active(), store.k("schema_version"));
-                    let r = cli.get(key.clone(), None).await.map_err(storage)?;
-                    let start = r
-                        .header()
-                        .ok_or_else(|| DbError::Storage("watch revision".into()))?
-                        .revision()
-                        + 1;
-                    let wopt = WatchOptions::new().with_start_revision(start);
-                    let mut stream = cli.watch(key, Some(wopt)).await.map_err(storage)?;
-                    while let Some(c) = cache.upgrade() {
-                        c.refresh().await?;
-                        drop(c);
-                        let mut idle = 0u8;
-                        loop {
-                            match tokio::time::timeout(Duration::from_secs(2), stream.message())
-                                .await
-                            {
-                                Ok(Ok(Some(ev))) if !ev.canceled() => break,
-                                Ok(_) => return Ok::<_, DbError>(()),
-                                Err(_) => {
-                                    if cache.strong_count() == 0 {
-                                        return Ok(());
-                                    }
-                                    idle += 1;
-                                    if idle >= 15 {
-                                        break;
+                    let (snap_ver, tables, routes, jobs, mut ddl_on, mut copy_on, rev) = store.snapshot_full_with_revision().await?;
+                    let Some(c) = cache.upgrade() else { return Ok::<_, DbError>(()); };
+                    apply_snap(&c, snap_ver, tables, routes, jobs, ddl_on || copy_on); drop(c); let mut cli = store.client.active();
+                    let mut w_all = cli.watch(base_pfx.clone(), Some(WatchOptions::new().with_prefix().with_start_revision(rev + 1))).await.map_err(storage)?;
+                    let (mut pending_tables, mut pending_routes, mut idle_ticks) = (Vec::<(String, GlobalTableMeta)>::new(), Vec::<TableRouteMeta>::new(), 0u8);
+                    while cache.strong_count() > 0 {
+                        let msg = tokio::select! {
+                            biased; _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                                idle_ticks = idle_ticks.saturating_add(1); if idle_ticks >= 15 {
+                                    idle_ticks = 0; if let Some(c) = cache.upgrade() {
+                                        let (sv, ts, rs, js, d_on, cp_on, _) = store.snapshot_full_with_revision().await?;
+                                        (ddl_on, copy_on) = (d_on, cp_on); apply_snap(&c, sv, ts, rs, js, ddl_on || copy_on);
                                     }
                                 }
+                                continue;
                             }
+                            m = w_all.message() => m,
+                        }; idle_ticks = 0; let Some(resp) = msg.map_err(storage)? else { return Ok(()); };
+                        if resp.canceled() || resp.compact_revision() > 0 { return Ok(()); }
+                        let Some(c) = cache.upgrade() else { return Ok(()); }; let (cur_ver, mut bumped_ver) = (c.cached_version(), None::<u64>);
+                        for ev in resp.events() {
+                            let Some(kv) = ev.kv() else { continue }; let Ok(kstr) = std::str::from_utf8(kv.key()) else { continue };
+                            if kstr == ver_key {
+                                if ev.event_type() == EventType::Put { let nv = parse_u64(kv.value()); bumped_ver = Some(bumped_ver.map_or(nv, |p| p.max(nv))); }
+                            } else if kstr == ddl_key || kstr == copy_key {
+                                if kstr == ddl_key { ddl_on = ev.event_type() == EventType::Put; } else { copy_on = ev.event_type() == EventType::Put; }
+                                if let Some(t) = &tracker { t.set_legacy_ddl_active(ddl_on || copy_on); t.record_watch_event(); }
+                            } else if let Some(suffix) = kstr.strip_prefix(tables_pfx.as_str()) {
+                                match ev.event_type() {
+                                    EventType::Put => if let Ok(meta) = dec_json::<GlobalTableMeta>(kv.value()) {
+                                        let eff_v = bumped_ver.unwrap_or(cur_ver).max(cur_ver); pending_tables.retain(|(s, _)| s != suffix);
+                                        if meta.schema_version <= eff_v { c.apply_incremental_put(meta); } else { pending_tables.push((suffix.to_owned(), meta)); }
+                                        if let Some(t) = &tracker { t.record_watch_event(); }
+                                    }, EventType::Delete => {
+                                        pending_tables.retain(|(s, _)| s != suffix); c.apply_incremental_delete_suffix(suffix);
+                                        if let Some(t) = &tracker { t.record_watch_event(); }
+                                    }
+                                }
+                            } else if kstr.starts_with(routes_pfx.as_str()) {
+                                if ev.event_type() == EventType::Put && let Ok(route) = dec_json::<TableRouteMeta>(kv.value()) {
+                                    let eff_v = bumped_ver.unwrap_or(cur_ver).max(cur_ver);
+                                    if route.schema_version <= eff_v { c.apply_route_update(route); } else { pending_routes.push(route); }
+                                    if let Some(t) = &tracker { t.record_watch_event(); }
+                                }
+                            } else if let Some(suffix) = kstr.strip_prefix(jobs_pfx.as_str()) && let Some(t) = &tracker {
+                                match ev.event_type() {
+                                    EventType::Put => if let Ok(job) = dec_json::<TableDdlJob>(kv.value()) { t.set_table_job(job); },
+                                    EventType::Delete => {
+                                        let mut p = suffix.splitn(3, '/');
+                                        if let (Some(tn), Some(db), Some(tb)) = (p.next(), p.next(), p.next()) { t.remove_table_job(&dec_seg(tn), &dec_seg(db), &dec_seg(tb)); }
+                                    }
+                                }
+                                t.record_watch_event();
+                            }
+                        }
+                        if let Some(next_v) = bumped_ver {
+                            pending_tables.retain(|(_, m)| if m.schema_version <= next_v { c.apply_incremental_put(m.clone()); false } else { true });
+                            pending_routes.retain(|r| if r.schema_version <= next_v { c.apply_route_update(r.clone()); false } else { true });
+                            c.apply_version(next_v); if let Some(t) = &tracker { t.record_sync(next_v); t.record_watch_event(); }
                         }
                     }
                     Ok::<_, DbError>(())
-                };
-                tokio::select! {
-                    biased;
-                    _ = wait_stop(&mut stop_rx) => break,
-                    _ = run => {}
-                }
-                if cache.strong_count() == 0 || is_stopped(&stop_rx) {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = wait_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                }
+                }; tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = run => {} }
+                if cache.strong_count() == 0 || is_stopped(&stop_rx) { break; }
+                tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = tokio::time::sleep(Duration::from_millis(200)) => {} }
             }
         })
     }
 }
 
+async fn wait_stop_rx(r: &mut tokio::sync::watch::Receiver<bool>) { while !*r.borrow() && r.changed().await.is_ok() {} }
 async fn wait_stop(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
-    match rx {
-        Some(r) => while !*r.borrow() && r.changed().await.is_ok() {},
-        None => std::future::pending().await,
-    }
+    match rx { Some(r) => wait_stop_rx(r).await, None => std::future::pending().await }
 }
-fn is_stopped(rx: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
-    rx.as_ref().is_some_and(|r| *r.borrow())
-}
+fn is_stopped(rx: &Option<tokio::sync::watch::Receiver<bool>>) -> bool { rx.as_ref().is_some_and(|r| *r.borrow()) }

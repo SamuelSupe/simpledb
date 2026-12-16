@@ -15,22 +15,18 @@ pub mod planner;
 pub mod qos;
 pub mod row_io;
 pub mod session;
+pub mod stream_scan;
 mod table_data;
 pub mod triggers;
 pub mod unnest;
 pub mod window;
-pub use dist_plan::{
-    DistributedPlan, ShuffleJoinType, SortLimit, eval_range_bound_sql, is_internal_gidx_table,
-    plan_distributed_sql,
-};
+pub use dist_plan::{DistributedPlan, ShuffleJoinType, SortLimit, eval_range_bound_sql, is_internal_gidx_table, plan_distributed_sql};
 pub use engine::{PreparedStmtInfo, QueryRequestOpts, SqlEngine};
 pub use executor::ExecutionOutput;
 pub use online_index::IndexBuildJob;
-pub use parser::{
-    ExtendedCommand, ParsedPartitionClause, ParsedPartitionKind, StatementKind, classify_sql,
-};
+pub use parser::{ExtendedCommand, ParsedPartitionClause, ParsedPartitionKind, StatementKind, classify_sql};
 pub use partial_agg::{
-    PartialAggBatch, PartialAggItem, PartialAggOp, PartialAggPlan, PartialAggState,
-    execute_partial_agg_on_cell, merge_partial_agg_batches,
+    PartialAggBatch, PartialAggItem, PartialAggOp, PartialAggPlan, PartialAggState, execute_partial_agg_on_cell, merge_partial_agg_batches,
 };
 pub use qos::{QueryQos, TenantMemRegistry};
+pub use stream_scan::StreamSelectHandle;

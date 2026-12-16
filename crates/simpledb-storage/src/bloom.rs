@@ -13,15 +13,10 @@ impl BloomFilter {
         pub fn encode(&self) -> B { let mut o = BytesMut::with_capacity(1 + self.0.len()); o.put_u8(self.2); o.put_slice(&self.0); o.freeze() }
         pub fn decode(raw: B) -> R<Self> { bail_if!(raw.len() < 2, cor("bloom filter too short")); let b = raw.slice(1..); Ok(Self(b.clone(), b.len() * 8, raw[0])) }
         pub(crate) fn from_hashes(hashes: impl ExactSizeIterator<Item = (u64, u64)>, bpk: usize) -> Self {
-            let bpk = bpk.max(4);
-            let nb = (hashes.len().max(1) * bpk).max(64).div_ceil(8);
-            let (bits, nh) = (nb * 8, ((bpk as f64 * std::f64::consts::LN_2).round() as u8).clamp(1, 16));
-            let mut vec = vec![0u8; nb];
+            let bpk = bpk.max(4); let nb = (hashes.len().max(1) * bpk).max(64).div_ceil(8);
+            let (bits, nh) = (nb * 8, ((bpk as f64 * std::f64::consts::LN_2).round() as u8).clamp(1, 16)); let mut vec = vec![0u8; nb];
             for (h1, h2) in hashes {
-                for i in 0..nh as u64 {
-                    let p = h1.wrapping_add(i.wrapping_mul(h2)) as usize % bits;
-                    vec[p / 8] |= 1u8 << (p % 8);
-                }
+                for i in 0..nh as u64 { let p = h1.wrapping_add(i.wrapping_mul(h2)) as usize % bits; vec[p / 8] |= 1u8 << (p % 8); }
             }
             Self(B::from(vec), bits, nh)
         }
@@ -29,7 +24,6 @@ impl BloomFilter {
 }
 def_fns! {
     #[inline] pub(crate) fn double_hash(data: &[u8]) -> (u64, u64) {
-        let h1 = splitmix64(&mut fnv1a_64(data));
-        (h1, splitmix64(&mut (h1 ^ 0x9e3779b97f4a7c15)) | 1)
+        let h1 = splitmix64(&mut fnv1a_64(data)); (h1, splitmix64(&mut (h1 ^ 0x9e3779b97f4a7c15)) | 1)
     }
 }

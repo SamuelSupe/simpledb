@@ -6,26 +6,18 @@ use simpledb_sql::SqlEngine;
 use simpledb_storage::StorageMetricsSnapshot;
 use simpledb_txn::LockManager;
 use std::fmt::Write;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-};
-
+use std::sync::{Arc, atomic::{AtomicU64, AtomicUsize, Ordering}};
 const MAX_PROMETHEUS_TENANTS: usize = 500;
 const METRIC_SHARDS: usize = 16;
 static NEXT_METRIC_SHARD: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    static TLS_METRIC_SHARD: usize = NEXT_METRIC_SHARD.fetch_add(1, Ordering::Relaxed) & 15;
-}
+thread_local! { static TLS_METRIC_SHARD: usize = NEXT_METRIC_SHARD.fetch_add(1, Ordering::Relaxed) & 15; }
 structs! {
     #[repr(align(64))] #[derive(Default)]
     struct TenantMetricShard { queries_total: AtomicU64, writes_total: AtomicU64, rate_limited_total: AtomicU64, rows_returned_total: AtomicU64, latency_us_sum: AtomicU64 }
     pub struct ServerMetrics { default_tenant: Arc<TenantMetrics>, per_tenant: DashMap<String, Arc<TenantMetrics>> }
 }
 struct TenantMetrics([TenantMetricShard; METRIC_SHARDS]);
-impl Default for TenantMetrics {
-    fns! { fn default() -> Self { Self(std::array::from_fn(|_| TenantMetricShard::default())) } }
-}
+impl Default for TenantMetrics { fns! { fn default() -> Self { Self(std::array::from_fn(|_| TenantMetricShard::default())) } } }
 impl TenantMetrics {
     fns! {
         #[inline] fn shard(&self) -> &TenantMetricShard { &self.0[TLS_METRIC_SHARD.with(|&s| s)] }
@@ -43,8 +35,7 @@ impl ServerMetrics {
         }
         pub fn record_query(&self, slug: &str, is_write: bool, rows: u64, latency_us: u64) {
             self.with_shard(slug, |s| {
-                s.queries_total.fetch_add(1, Ordering::Relaxed);
-                if is_write { s.writes_total.fetch_add(1, Ordering::Relaxed); }
+                s.queries_total.fetch_add(1, Ordering::Relaxed); if is_write { s.writes_total.fetch_add(1, Ordering::Relaxed); }
                 if rows > 0 { s.rows_returned_total.fetch_add(rows, Ordering::Relaxed); }
                 s.latency_us_sum.fetch_add(latency_us, Ordering::Relaxed);
             });
@@ -52,20 +43,12 @@ impl ServerMetrics {
         pub fn record_rate_limited(&self, slug: &str) { self.with_shard(slug, |s| { s.rate_limited_total.fetch_add(1, Ordering::Relaxed); }); }
         pub fn remove_tenant(&self, slug: &str) { if slug != DEFAULT_TENANT_SLUG { self.per_tenant.remove(slug); } }
     }
-    pub fn prune_tenants<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
-        &self,
-        live: &std::collections::HashSet<S>,
-    ) {
-        self.per_tenant
-            .retain(|slug, _| slug == DEFAULT_TENANT_SLUG || live.contains(slug.as_str()));
-    }
+    pub fn prune_tenants<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(&self, live: &std::collections::HashSet<S>) { self.per_tenant.retain(|slug, _| slug == DEFAULT_TENANT_SLUG || live.contains(slug.as_str())); }
     afns! {
         #[allow(clippy::too_many_arguments)]
         pub async fn render_prometheus(&self, r: NodeRole, s: &StorageMetricsSnapshot, active_txns: usize, tenants: &TenantRegistry, locks: &LockManager, diag: &DiagnosticsStore, sql: &SqlEngine) -> String {
-            let mut out = String::with_capacity(2048);
-            let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
-            let (wc, pend) = (&s.wal_commit, sql.storage().lock_table().map_or(0, |l| l.len() as u64));
-            emit_g! { out, r,
+            let mut out = String::with_capacity(2048); let _ = writeln!(out, "# TYPE simpledb_visible_lsn gauge");
+            let (wc, pend) = (&s.wal_commit, sql.storage().lock_table().map_or(0, |l| l.len() as u64)); emit_g! { out, r,
                 "simpledb_visible_lsn" => s.visible_lsn, "simpledb_dist_pending_locks" => pend,
                 "simpledb_dist_gc_safepoint" => sql.storage().global_gc_safepoint(), "simpledb_durable_lsn" => s.durable_lsn,
                 "simpledb_writer_epoch" => s.writer_epoch, "simpledb_manifest_id" => s.manifest_id, "simpledb_readable_lsn" => s.readable_lsn,
@@ -74,6 +57,7 @@ impl ServerMetrics {
                 "simpledb_wal_admission_rejected_oldest_age_total" => wc.rejected_oldest_age_total,
                 "simpledb_wal_queue_us_total" => wc.queue_us_total, "simpledb_wal_encode_us_total" => wc.encode_us_total,
                 "simpledb_wal_persist_us_total" => wc.persist_us_total, "simpledb_wal_persisted_batches_total" => wc.persisted_batches_total,
+                "simpledb_wal_voter_collect_total" => wc.voter_collect_total, "simpledb_wal_voter_collect_us_total" => wc.voter_collect_us_total,
                 "simpledb_wal_sync_confirmed_total" => wc.sync_confirmed_total, "simpledb_wal_durability_waits_total" => wc.durability_waits_total,
                 "simpledb_wal_durability_wait_us_total" => wc.durability_wait_us_total, "simpledb_active_txns" => active_txns,
                 "simpledb_held_locks" => locks.held_entry_count(), "simpledb_deadlocks_total" => locks.deadlocks_total(),
@@ -88,10 +72,8 @@ impl ServerMetrics {
                 "simpledb_block_cache_hits_l1_total" => s.cache.block_hits_l1, "simpledb_block_cache_hits_l2_total" => s.cache.block_hits_l2,
                 "simpledb_block_cache_misses_total" => s.cache.block_misses,
             }
-            let all_tenants = tenants.list_tenants_arc().await.ok();
-            if let Some(ref all) = all_tenants && !all.is_empty() {
-                let live: std::collections::HashSet<&str> = all.iter().map(|t| t.slug.as_str()).collect();
-                self.prune_tenants(&live);
+            let all_tenants = tenants.list_tenants_arc().await.ok(); if let Some(ref all) = all_tenants && !all.is_empty() {
+                let live: std::collections::HashSet<&str> = all.iter().map(|t| t.slug.as_str()).collect(); self.prune_tenants(&live);
             }
             let emit_t = |out: &mut String, slug: &str, m: &TenantMetrics| {
                 for (n, v) in [
@@ -99,18 +81,13 @@ impl ServerMetrics {
                     ("simpledb_tenant_rate_limited_total", m.sum(|s| &s.rate_limited_total)), ("simpledb_tenant_rows_returned_total", m.sum(|s| &s.rows_returned_total)),
                     ("simpledb_tenant_latency_us_sum", m.sum(|s| &s.latency_us_sum)),
                 ] { let _ = writeln!(out, "{n}{{role=\"{r}\",tenant=\"{slug}\"}} {v}"); }
-            };
-            let (mut em_q, mut om_q, mut om_s) = (1usize, 0usize, 0usize);
-            emit_t(&mut out, DEFAULT_TENANT_SLUG, &self.default_tenant);
-            for e in self.per_tenant.iter() {
-                when!(e.key() == DEFAULT_TENANT_SLUG => continue);
-                if em_q >= MAX_PROMETHEUS_TENANTS { om_q += 1; continue; }
-                em_q += 1;
-                emit_t(&mut out, e.key(), e.value());
+            }; let (mut em_q, mut om_q, mut om_s) = (1usize, 0usize, 0usize);
+            emit_t(&mut out, DEFAULT_TENANT_SLUG, &self.default_tenant); for e in self.per_tenant.iter() {
+                when!(e.key() == DEFAULT_TENANT_SLUG => continue); if em_q >= MAX_PROMETHEUS_TENANTS { om_q += 1; continue; }
+                em_q += 1; emit_t(&mut out, e.key(), e.value());
             }
             if let Some(all) = all_tenants {
-                let sb = sql.storage().all_tenant_storage_bytes();
-                for t in all.iter().take(MAX_PROMETHEUS_TENANTS) {
+                let sb = sql.storage().all_tenant_storage_bytes(); for t in all.iter().take(MAX_PROMETHEUS_TENANTS) {
                     let (b, mem, sl) = (sb.get(&t.tenant_id).copied().unwrap_or(0), sql.tenant_memory_in_use(t.tenant_id), &t.slug);
                     let _ = writeln!(out, "simpledb_tenant_approx_storage_bytes{{role=\"{r}\",tenant=\"{sl}\"}} {b}");
                     let _ = writeln!(out, "simpledb_tenant_memory_bytes_in_use{{role=\"{r}\",tenant=\"{sl}\"}} {mem}");
@@ -118,8 +95,7 @@ impl ServerMetrics {
                 om_s = all.len().saturating_sub(MAX_PROMETHEUS_TENANTS);
             }
             let omitted = om_q.max(om_s);
-            when!(omitted > 0 => { let _ = writeln!(out, "simpledb_tenants_omitted_from_metrics{{role=\"{r}\"}} {omitted}"); });
-            out
+            when!(omitted > 0 => { let _ = writeln!(out, "simpledb_tenants_omitted_from_metrics{{role=\"{r}\"}} {omitted}"); }); out
         }
     }
 }

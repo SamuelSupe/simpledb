@@ -1,15 +1,10 @@
 use crate::{local_wal::LocalWal, prelude::*};
-use opendal::{
-    ErrorKind, Operator,
-    layers::{RetryLayer, TimeoutLayer},
-    services::{Azblob, Fs, Gcs, Memory, Oss, S3},
-};
+use opendal::{ErrorKind, Operator, layers::{RetryLayer, TimeoutLayer}, services::{Azblob, Fs, Gcs, Memory, Oss, S3}};
 use parking_lot::Mutex;
 use simpledb_common::config::ObjectStoreConfig as Ocfg;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
-
 def_enum! { #[derive(Debug)] pub enum ConditionalPutError { AlreadyExists, Other(E) } }
 use ConditionalPutError as Cpe;
 macro_rules! store_metrics {
@@ -18,22 +13,10 @@ macro_rules! store_metrics {
         pub struct ObjectStoreMetrics { $(pub $f: AtomicU64,)* }
         #[derive(Debug, Clone, Default)]
         pub struct ObjectStoreMetricsSnapshot { $(pub $f: u64,)* }
-        impl ObjectStoreMetrics {
-            pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot {
-                ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* }
-            }
-        }
+        impl ObjectStoreMetrics { pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot { ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* } } }
     };
 }
-store_metrics!(
-    gets,
-    range_gets,
-    puts,
-    conditional_puts,
-    deletes,
-    bytes_read,
-    bytes_written
-);
+store_metrics!(gets, range_gets, puts, conditional_puts, deletes, bytes_read, bytes_written);
 def_fns! {
     fn local_wal_seq(p: &str) -> Option<u64> {
         let n = p.strip_prefix("wal/")?.strip_suffix(".wal")?;
@@ -41,97 +24,56 @@ def_fns! {
     }
     fn op_err(op: &str, p: &str, e: impl std::fmt::Display) -> E { sto(format!("opendal {op} '{p}': {e}")) }
     fn resolve_local(root: &Path, rel: &str) -> R<PathBuf> {
-        let mut out = root.to_path_buf();
-        for c in Path::new(rel.trim_start_matches('/')).components() {
+        let mut out = root.to_path_buf(); for c in Path::new(rel.trim_start_matches('/')).components() {
             match c { Component::Normal(x) => out.push(x), Component::CurDir => {} _ => return Err(sto(format!("invalid object path '{rel}'"))) }
         }
         Ok(out)
     }
     fn sync_local_dir(dir: &Path) -> R<()> {
-        std::fs::File::open(dir).and_then(|d| d.sync_all())
-            .map_err(|e| sto(format!("sync directory '{}': {e}", dir.display())))
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| sto(format!("sync directory '{}': {e}", dir.display())))
     }
     fn write_local(root: &Path, rel: &str, data: &[u8], nx: bool, sync_dir: impl FnOnce(&Path) -> R<()>) -> Result<(), Cpe> {
-        let err = |m: String| Cpe::Other(sto(m));
-        let dst = resolve_local(root, rel).map_err(Cpe::Other)?;
+        let err = |m: String| Cpe::Other(sto(m)); let dst = resolve_local(root, rel).map_err(Cpe::Other)?;
         let par = dst.parent().ok_or_else(|| err(format!("invalid target path '{rel}'")))?;
         std::fs::create_dir_all(par).map_err(|e| err(format!("create dir '{rel}': {e}")))?;
-        let tmp = par.join(format!(".smdb_tmp_{}", ulid::Ulid::new()));
-        let wr = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-            f.write_all(data)?;
-            f.sync_all()
-        })();
-        when!(let Err(e) = wr => _ = std::fs::remove_file(&tmp); return Err(err(format!("local atomic write '{rel}': {e}"))));
-        let commit = if nx {
-            let r = std::fs::hard_link(&tmp, &dst);
-            let _ = std::fs::remove_file(&tmp);
-            r
-        } else {
-            std::fs::rename(&tmp, &dst).inspect_err(|_| _ = std::fs::remove_file(&tmp))
-        };
+        let tmp = par.join(format!(".smdb_tmp_{}", ulid::Ulid::new())); let wr = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?; f.write_all(data)?; f.sync_all()
+        })(); when!(let Err(e) = wr => _ = std::fs::remove_file(&tmp); return Err(err(format!("local atomic write '{rel}': {e}"))));
+        let commit = if nx { let r = std::fs::hard_link(&tmp, &dst); let _ = std::fs::remove_file(&tmp); r } else { std::fs::rename(&tmp, &dst).inspect_err(|_| _ = std::fs::remove_file(&tmp)) };
         let published = match commit {
-            Ok(()) => Ok(()),
-            Err(e) if nx && e.kind() == std::io::ErrorKind::AlreadyExists => Err(Cpe::AlreadyExists),
+            Ok(()) => Ok(()), Err(e) if nx && e.kind() == std::io::ErrorKind::AlreadyExists => Err(Cpe::AlreadyExists),
             Err(e) => return Err(err(format!("local atomic {} '{rel}': {e}", pick!(nx => "link" ; "rename")))),
         };
         // An earlier link may have succeeded but failed to sync. A retry can
         // accept identical bytes as durable only after this barrier succeeds.
-        sync_dir(par).map_err(Cpe::Other)?;
-        published
+        sync_dir(par).map_err(Cpe::Other)?; published
     }
     fn link_local_sst(root: &Path, source: Option<&Path>, rel: &str) -> R<bool> {
-        let dst = resolve_local(root, rel)?;
-        let par = dst.parent().ok_or_else(|| sto(format!("invalid SST path '{rel}'")))?;
+        let dst = resolve_local(root, rel)?; let par = dst.parent().ok_or_else(|| sto(format!("invalid SST path '{rel}'")))?;
         if !dst.try_exists().map_err(|e| sto(format!("stat '{rel}': {e}")))? {
-            let Some(source) = source else { return Ok(false) };
-            std::fs::create_dir_all(par).map_err(|e| sto(format!("split dir: {e}")))?;
+            let Some(source) = source else { return Ok(false) }; std::fs::create_dir_all(par).map_err(|e| sto(format!("split dir: {e}")))?;
             if let Err(e) = std::fs::hard_link(resolve_local(source, rel)?, &dst)
-                && e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Ok(false);
-            }
+                && e.kind() != std::io::ErrorKind::AlreadyExists { return Ok(false); }
         }
-        sync_local_dir(par)?;
-        Ok(true)
+        sync_local_dir(par)?; Ok(true)
     }
 }
-async fn wal_task<T: Send + 'static>(
-    w: impl FnOnce() -> std::io::Result<T> + Send + 'static,
-) -> R<T> {
-    blocking("append WAL worker", w)
-        .await?
-        .map_err(|e| sto(format!("local append WAL: {e}")))
-}
+async fn wal_task<T: Send + 'static>(w: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> R<T> { blocking("append WAL worker", w).await?.map_err(|e| sto(format!("local append WAL: {e}"))) }
 
 #[cfg(test)]
 #[test]
 fn local_publication_requires_parent_sync_even_on_retry() {
-    let root = tempfile::tempdir().unwrap();
-    let path = "wal/entry";
-    let dst = root.path().join(path);
-    let fail = |dir: &Path| {
-        assert_eq!(dir, dst.parent().unwrap());
-        Err(sto("injected directory sync failure"))
-    };
+    let root = tempfile::tempdir().unwrap(); let path = "wal/entry";
+    let dst = root.path().join(path); let fail = |dir: &Path| { assert_eq!(dir, dst.parent().unwrap()); Err(sto("injected directory sync failure")) };
     // The first hard link is visible despite the sync failure. Repeating the
     // same conditional put must not turn that failed write into a durable one.
     for _ in 0..2 {
-        assert!(matches!(
-            write_local(root.path(), path, b"first", true, fail),
-            Err(Cpe::Other(E::Storage(_)))
-        ));
+        assert!(matches!(write_local(root.path(), path, b"first", true, fail), Err(Cpe::Other(E::Storage(_)))));
         assert_eq!(std::fs::read(&dst).unwrap(), b"first");
     }
-    assert!(matches!(
-        write_local(root.path(), path, b"first", true, sync_local_dir),
-        Err(Cpe::AlreadyExists)
-    ));
-    assert!(matches!(
-        write_local(root.path(), path, b"second", false, fail),
-        Err(Cpe::Other(E::Storage(_)))
-    ));
-    assert_eq!(std::fs::read(&dst).unwrap(), b"second");
-    write_local(root.path(), path, b"second", false, sync_local_dir).unwrap();
+    assert!(matches!(write_local(root.path(), path, b"first", true, sync_local_dir), Err(Cpe::AlreadyExists)));
+    assert!(matches!(write_local(root.path(), path, b"second", false, fail), Err(Cpe::Other(E::Storage(_)))));
+    assert_eq!(std::fs::read(&dst).unwrap(), b"second"); write_local(root.path(), path, b"second", false, sync_local_dir).unwrap();
 }
 def_struct! {
     #[derive(Clone)]
@@ -150,19 +92,16 @@ impl ObjectStoreClient {
             Self::open(cfg, ap)
         }
         pub(crate) async fn prune_local_wal(&self, through: u64) -> R<()> {
-            when!(let Some(j) = self.1.clone() => wal_task(move || j.lock().prune(through)).await?);
-            Ok(())
+            when!(let Some(j) = self.1.clone() => wal_task(move || j.lock().prune(through)).await?); Ok(())
         }
         pub async fn exists(&self, path: &str) -> R<bool> {
             if let Some(root) = self.2.clone() {
-                let rel = path.to_string();
-                return blocking("exists", move || resolve_local(&root, &rel).map(|p| p.exists())).await?;
+                let rel = path.to_string(); return blocking("exists", move || resolve_local(&root, &rel).map(|p| p.exists())).await?;
             }
             self.0.exists(path).await.map_err(|e| op_err("exists", path, e))
         }
         pub async fn put_if_not_exists(&self, path: &str, data: B) -> Result<(), Cpe> {
-            bail_if!(self.4.load(ACQ), Cpe::Other(sto(format!("conditional put disabled '{path}'"))));
-            self.write_obj(path, data, true).await
+            bail_if!(self.4.load(ACQ), Cpe::Other(sto(format!("conditional put disabled '{path}'")))); self.write_obj(path, data, true).await
         }
         pub async fn put(&self, path: &str, data: B) -> R<()> {
             self.write_obj(path, data, false).await.map_err(|e| pick!(let Cpe::Other(db) = e => db ; sto("unexpected AlreadyExists on put")))
@@ -174,178 +113,116 @@ impl ObjectStoreClient {
             match self.0.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
         }
         pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> {
-        let werr = |e: std::io::Error| sto(format!("local append WAL: {e}"));
-        let append_wal = match cfg {
+        let werr = |e: std::io::Error| sto(format!("local append WAL: {e}")); let append_wal = match cfg {
             Ocfg::LocalFs { root } if append => Some(Arc::new(Mutex::new(LocalWal::open(Path::new(root)).map_err(werr)?))),
             Ocfg::LocalFs { root } if LocalWal::marked(Path::new(root)).map_err(werr)? => {
                 return Err(sto("this volume requires local append WAL or offline wal-export"));
             }
-            _ if append => return Err(sto("append WAL requires a private file:// volume")),
-            _ => None,
-        };
-        let wrap = |r: opendal::Result<Operator>, k: &str| {
+            _ if append => return Err(sto("append WAL requires a private file:// volume")), _ => None,
+        }; let wrap = |r: opendal::Result<Operator>, k: &str| {
             Ok(r.map_err(|e| sto(format!("opendal {k} init: {e}")))?
-                .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15)))
-                .layer(RetryLayer::new()))
+                .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15))).layer(RetryLayer::new()))
         };
-        fn ne(o: &Option<String>) -> Option<&str> {
-            o.as_deref().filter(|s| !s.is_empty())
-        }
+        fn ne(o: &Option<String>) -> Option<&str> { o.as_deref().filter(|s| !s.is_empty()) }
         macro_rules! build_op {
             ($b:expr, $k:expr, $pfx:expr, $(($m:ident, $v:expr)),* $(,)?) => {{
-                let mut b = $b;
-                when!(!$pfx.is_empty() => b = b.root(&$pfx));
-                $(when!(let Some(v) = ne(&$v) => b = b.$m(v));)*
+                let mut b = $b; when!(!$pfx.is_empty() => b = b.root(&$pfx)); $(when!(let Some(v) = ne(&$v) => b = b.$m(v));)*
                 wrap(Operator::new(b), $k)?
             }};
         }
-        let mut local_root = None;
-        let op = match cfg {
-            Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?,
-            Ocfg::LocalFs { root } => {
-                std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?;
-                local_root = Some(Arc::new(PathBuf::from(root)));
+        let mut local_root = None; let op = match cfg {
+            Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?, Ocfg::LocalFs { root } => {
+                std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?; local_root = Some(Arc::new(PathBuf::from(root)));
                 wrap(Operator::new(Fs::default().root(root)), "fs")?
             }
             Ocfg::S3(s) => {
                 let mut b = S3::default().bucket(&s.bucket).region(&s.region);
                 when!(s.enable_virtual_host_style => b = b.enable_virtual_host_style());
-                build_op!(b, "s3", s.prefix, (endpoint, s.endpoint),
-                    (access_key_id, s.access_key_id), (secret_access_key, s.secret_access_key))
+                build_op!(b, "s3", s.prefix, (endpoint, s.endpoint), (access_key_id, s.access_key_id), (secret_access_key, s.secret_access_key))
             }
             Ocfg::Gcs(g) => build_op!(
                 Gcs::default().bucket(&g.bucket), "gcs", g.prefix, (endpoint, g.endpoint),
-                (credential, g.credential), (credential_path, g.credential_path),
-                (service_account, g.service_account), (scope, g.scope)
-            ),
-            Ocfg::Azblob(a) => {
-                let mut b = Azblob::default().container(&a.container);
-                let ep = ne(&a.endpoint).map(String::from)
+                (credential, g.credential), (credential_path, g.credential_path), (service_account, g.service_account), (scope, g.scope)
+            ), Ocfg::Azblob(a) => {
+                let mut b = Azblob::default().container(&a.container); let ep = ne(&a.endpoint).map(String::from)
                     .or_else(|| ne(&a.account_name).map(|n| format!("https://{n}.blob.core.windows.net")));
                 when!(let Some(ep) = ep => b = b.endpoint(&ep));
-                build_op!(b, "azblob", a.prefix, (account_name, a.account_name),
-                    (account_key, a.account_key), (sas_token, a.sas_token))
+                build_op!(b, "azblob", a.prefix, (account_name, a.account_name), (account_key, a.account_key), (sas_token, a.sas_token))
             }
             Ocfg::Oss(o) => build_op!(
                 Oss::default().bucket(&o.bucket), "oss", o.prefix, (endpoint, o.endpoint),
-                (access_key_id, o.access_key_id), (access_key_secret, o.access_key_secret),
-                (security_token, o.security_token)
-            ),
-            Ocfg::R2(r) => {
-                let ep = ne(&r.endpoint).map(String::from)
-                    .or_else(|| ne(&r.account_id).map(|a| format!("https://{a}.r2.cloudflarestorage.com")))
+                (access_key_id, o.access_key_id), (access_key_secret, o.access_key_secret), (security_token, o.security_token)
+            ), Ocfg::R2(r) => {
+                let ep = ne(&r.endpoint).map(String::from).or_else(|| ne(&r.account_id).map(|a| format!("https://{a}.r2.cloudflarestorage.com")))
                     .ok_or_else(|| sto("opendal r2 init: endpoint or account_id required"))?;
                 build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
                     r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
             }
-        };
-        Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false))))
+        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false))))
     }
     pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: B) -> Result<(), Cpe> {
         let j = some_or!(self.1.clone() => return self.put_if_not_exists(&wal.object_path, data).await);
         bail_if!(self.4.load(ACQ), Cpe::Other(sto("conditional WAL disabled")));
-        let (seq, ep, len) = (wal.wal_seq, wal.writer_epoch, data.len() as u64);
-        self.3.conditional_puts.fetch_add(1, RLX);
-        let ok = wal_task(move || j.lock().append(seq, ep, data)).await.map_err(Cpe::Other)?;
-        bail_if!(!ok, Cpe::AlreadyExists);
-        self.3.bytes_written.fetch_add(len, RLX);
-        Ok(())
+        let (seq, ep, len) = (wal.wal_seq, wal.writer_epoch, data.len() as u64); self.3.conditional_puts.fetch_add(1, RLX);
+        let ok = wal_task(move || j.lock().append(seq, ep, data)).await.map_err(Cpe::Other)?; bail_if!(!ok, Cpe::AlreadyExists);
+        self.3.bytes_written.fetch_add(len, RLX); Ok(())
     }
     pub async fn ensure_sst_from_source(&self, path: &str, src_cfg: Option<&Ocfg>) -> R<bool> {
-        bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'")));
-        if let Some(dr) = self.2.clone() {
-            let rel = path.to_string();
-            let sr = match src_cfg {
-                Some(Ocfg::LocalFs { root }) => Some(PathBuf::from(root)),
-                _ => None,
-            };
-            let linked = blocking("hardlink", move || link_local_sst(&dr, sr.as_deref(), &rel)).await??;
-            ret_if!(linked, Ok(true));
-        } else if self.exists(path).await? {
-            return Ok(true);
-        }
-        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?;
-        let data = Self::new(src)?.get(path).await?
+        bail_if!(!crate::split::is_valid_sst_path(path), E::Forbidden(format!("invalid split SST '{path}'"))); if let Some(dr) = self.2.clone() {
+            let rel = path.to_string(); let sr = match src_cfg { Some(Ocfg::LocalFs { root }) => Some(PathBuf::from(root)), _ => None };
+            let linked = blocking("hardlink", move || link_local_sst(&dr, sr.as_deref(), &rel)).await??; ret_if!(linked, Ok(true));
+        } else if self.exists(path).await? { return Ok(true); }
+        let src = src_cfg.ok_or_else(|| sto(format!("split SST '{path}' missing source config")))?; let data = Self::new(src)?.get(path).await?
             .ok_or_else(|| sto(format!("source SST '{path}' missing")))?;
-        self.put(path, data).await?;
-        Ok(false)
+        self.put(path, data).await?; Ok(false)
     }
     async fn write_obj(&self, path: &str, data: B, nx: bool) -> Result<(), Cpe> {
-        let len = data.len() as u64;
-        pick!(nx => &self.3.conditional_puts ; &self.3.puts).fetch_add(1, RLX);
+        let len = data.len() as u64; pick!(nx => &self.3.conditional_puts ; &self.3.puts).fetch_add(1, RLX);
         let res = if let Some(root) = self.2.clone() {
             let rel = path.to_string();
             blocking("local atomic", move || write_local(&root, &rel, &data, nx, sync_local_dir)).await.map_err(Cpe::Other)?
         } else if nx {
             match self.0.write_with(path, data).if_not_exists(true).await {
-                Ok(_) => Ok(()),
-                Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(Cpe::AlreadyExists),
+                Ok(_) => Ok(()), Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch | ErrorKind::AlreadyExists) => Err(Cpe::AlreadyExists),
                 Err(e) => Err(Cpe::Other(op_err("conditional put", path, e))),
             }
-        } else {
-            self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e)))
-        };
-        when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX));
-        res
+        } else { self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e))) };
+        when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX)); res
     }
     pub async fn get(&self, path: &str) -> R<Option<B>> {
         self.3.gets.fetch_add(1, RLX);
-        let data = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) {
-            wal_task(move || j.lock().get(q)).await?
-        } else {
+        let data = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { wal_task(move || j.lock().get(q)).await? } else {
             match self.0.read(path).await {
-                Ok(buf) => Some(buf.to_bytes()),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(op_err("get", path, e)),
+                Ok(buf) => Some(buf.to_bytes()), Err(e) if e.kind() == ErrorKind::NotFound => None, Err(e) => return Err(op_err("get", path, e)),
             }
-        };
-        when!(let Some(b) = &data => self.3.bytes_read.fetch_add(b.len() as u64, RLX));
-        Ok(data)
+        }; when!(let Some(b) = &data => self.3.bytes_read.fetch_add(b.len() as u64, RLX)); Ok(data)
     }
     pub async fn get_range_opt(&self, path: &str, start: u64, end: u64) -> R<Option<B>> {
-        self.3.range_gets.fetch_add(1, RLX);
-        if self.1.is_some() && local_wal_seq(path).is_some() {
+        self.3.range_gets.fetch_add(1, RLX); if self.1.is_some() && local_wal_seq(path).is_some() {
             let Some(data) = self.get(path).await? else { return Ok(None); };
             bail_if!(start > end || end > data.len() as u64, sto("invalid WAL byte range"));
             return Ok(Some(data.slice(start as usize..end as usize)));
         }
         let b = match self.0.read_with(path).range(start..end).await {
-            Ok(buf) => buf.to_bytes(),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Ok(buf) => buf.to_bytes(), Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(op_err("range get", path, e)),
-        };
-        self.3.bytes_read.fetch_add(b.len() as u64, RLX);
-        Ok(Some(b))
+        }; self.3.bytes_read.fetch_add(b.len() as u64, RLX); Ok(Some(b))
     }
     pub async fn get_range(&self, path: &str, start: u64, end: u64) -> R<B> {
-        self.get_range_opt(path, start, end)
-            .await?
-            .ok_or_else(|| sto(format!("object not found during range get '{path}'")))
+        self.get_range_opt(path, start, end).await?.ok_or_else(|| sto(format!("object not found during range get '{path}'")))
     }
     pub(crate) async fn delete_pruned_wals(&self, paths: &[&str], paced: bool, is_fenced: impl Fn() -> bool) -> R<usize> {
         if let Some(j) = self.1.clone() {
-            bail_if!(is_fenced(), E::WriterFenced);
-            let seqs: Vec<u64> = paths.iter().filter_map(|p| local_wal_seq(p)).collect();
-            let del = wal_task(move || j.lock().delete_pruned(&seqs)).await.unwrap_or(0);
-            self.3.deletes.fetch_add(del as u64, RLX);
-            return Ok(del);
+            bail_if!(is_fenced(), E::WriterFenced); let seqs: Vec<u64> = paths.iter().filter_map(|p| local_wal_seq(p)).collect();
+            let del = wal_task(move || j.lock().delete_pruned(&seqs)).await.unwrap_or(0); self.3.deletes.fetch_add(del as u64, RLX); return Ok(del);
         }
-        let batch = self.0.info().capability().delete_max_size.is_some_and(|n| n > 1);
-        let (mut del, mut next) = (0, tokio::time::Instant::now());
+        let batch = self.0.info().capability().delete_max_size.is_some_and(|n| n > 1); let (mut del, mut next) = (0, tokio::time::Instant::now());
         for c in paths.chunks(pick!(paced => 8 ; 64)) {
-            bail_if!(is_fenced(), E::WriterFenced);
-            when!(paced && next > tokio::time::Instant::now() => tokio::time::sleep_until(next).await);
-            bail_if!(is_fenced(), E::WriterFenced);
-            next = tokio::time::Instant::now() + ms(500);
+            bail_if!(is_fenced(), E::WriterFenced); when!(paced && next > tokio::time::Instant::now() => tokio::time::sleep_until(next).await);
+            bail_if!(is_fenced(), E::WriterFenced); next = tokio::time::Instant::now() + ms(500);
             let ks: Vec<_> = c.iter().map(|&p| p.to_owned()).collect();
-            if batch && c.len() > 1 && self.0.delete_iter(ks).await.is_ok() {
-                self.3.deletes.fetch_add(c.len() as u64, RLX);
-                del += c.len();
-            } else {
-                for p in c {
-                    bail_if!(is_fenced(), E::WriterFenced);
-                    del += usize::from(self.delete(p).await.is_ok());
-                }
+            if batch && c.len() > 1 && self.0.delete_iter(ks).await.is_ok() { self.3.deletes.fetch_add(c.len() as u64, RLX); del += c.len(); } else {
+                for p in c { bail_if!(is_fenced(), E::WriterFenced); del += usize::from(self.delete(p).await.is_ok()); }
             }
         }
         Ok(del)
@@ -354,28 +231,16 @@ impl ObjectStoreClient {
         let dir = pick!(pfx.is_empty() || pfx.ends_with('/') => pfx.to_string() ; format!("{pfx}/"));
         when!(let Some(j) = self.1.clone(), dir == "wal/" => return wal_task(move || j.lock().list()).await);
         let entries = match self.0.list(&dir).await {
-            Ok(l) => l,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(op_err("list", &dir, e)),
-        };
-        let local_root = self.2.as_deref();
-        let mut out: Vec<_> = entries.into_iter()
-            .filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_"))
-            .map(|e| {
-                let p = e.path().to_string();
-                let mt = e.metadata().last_modified()
-                    .map(|t| t.into_inner().as_second().max(0) as u64)
-                    .or_else(|| {
-                        let root = local_root?;
-                        let full = resolve_local(root, &p).ok()?;
-                        std::fs::metadata(full).ok()?.modified().ok()?
-                            .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+            Ok(l) => l, Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(op_err("list", &dir, e)),
+        }; let local_root = self.2.as_deref();
+        let mut out: Vec<_> = entries.into_iter().filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_")).map(|e| {
+                let p = e.path().to_string(); let mt = e.metadata().last_modified().map(|t| t.into_inner().as_second().max(0) as u64).or_else(|| {
+                        let root = local_root?; let full = resolve_local(root, &p).ok()?;
+                        std::fs::metadata(full).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
                     });
                 (p, mt)
-            })
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
+            }).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0)); Ok(out)
     }
     }
 }

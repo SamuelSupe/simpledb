@@ -10,320 +10,141 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AO};
 use std::time::{Duration, Instant};
-
 #[derive(Debug)]
 pub(crate) struct ActiveTxnMeta {
-    pub tx_id: TxId,
-    pub tenant_id: TenantId,
-    pub owner_principal: String,
-    pub read_ts: Lsn,
-    pub isolation: IsolationLevel,
-    pub read_only: bool,
-    pub created_at: Instant,
-    pub last_active_ms: AtomicU64,
-    pub held_locks_hint: AtomicUsize,
-    pub staged_writes_hint: AtomicUsize,
-    pub terminated: AtomicBool,
-    pub kill_requested: AtomicBool,
+    pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
+    pub isolation: IsolationLevel, pub read_only: bool, pub created_at: Instant, pub last_active_ms: AtomicU64,
+    pub held_locks_hint: AtomicUsize, pub staged_writes_hint: AtomicUsize, pub terminated: AtomicBool, pub kill_requested: AtomicBool,
 }
-
-pub(crate) struct EphemeralCleanup {
-    pub(crate) inner: Arc<TxnManagerInner>,
-}
-impl std::fmt::Debug for EphemeralCleanup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("EphemeralCleanup")
-    }
-}
-
+pub(crate) struct EphemeralCleanup { pub(crate) inner: Arc<TxnManagerInner> }
+impl std::fmt::Debug for EphemeralCleanup { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("EphemeralCleanup") } }
 macro_rules! tx_fns {
-    ($s:ident;) => {};
-    ($s:ident; static $v:vis fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+    ($s:ident;) => {}; ($s:ident; static $v:vis fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
         #[allow(clippy::too_many_arguments)]
         $v fn $n($($a: $t),*) -> $r { $b }
         tx_fns!($s; $($rest)*);
-    };
-    ($s:ident; mut $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; mut $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
         $v fn $n(&mut $s $(, $a: $t)*) $(-> $r)? { $b }
         tx_fns!($s; $($rest)*);
-    };
-    ($s:ident; mut $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; mut $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
         $v async fn $n(&mut $s $(, $a: $t)*) -> $r { $b }
         tx_fns!($s; $($rest)*);
-    };
-    ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
         $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
         tx_fns!($s; $($rest)*);
-    };
-    ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
         $v async fn $n(&$s $(, $a: $t)*) -> $r { $b }
         tx_fns!($s; $($rest)*);
     };
 }
-
 #[derive(Debug)]
 pub struct Transaction {
-    pub tx_id: TxId,
-    pub tenant_id: TenantId,
-    pub owner_principal: String,
-    pub read_ts: Lsn,
-    pub isolation: IsolationLevel,
-    pub read_only: bool,
-    pub write_buffer: TxnWriteBuffer,
-    pub named_savepoints: Vec<(String, usize)>,
-    pub held_locks: HashMap<Bytes, LockMode>,
-    pub lock_log: Vec<(Bytes, Option<LockMode>)>,
-    pub stmt_read_ts: Option<Lsn>,
-    max_read_lsn: AtomicU64,
-    pub created_at: Instant,
-    pub last_active: Instant,
-    pub terminated: bool,
-    lock_wait_timeout: Duration,
-    pub(crate) snap_shard: usize,
-    pub(crate) meta: Option<Arc<ActiveTxnMeta>>,
-    pub(crate) auto_cleanup: Option<EphemeralCleanup>,
+    pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
+    pub isolation: IsolationLevel, pub read_only: bool, pub write_buffer: TxnWriteBuffer, pub named_savepoints: Vec<(String, usize)>,
+    pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>, pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
+    pub created_at: Instant, pub last_active: Instant, pub terminated: bool, lock_wait_timeout: Duration,
+    pub(crate) snap_shard: usize, pub(crate) meta: Option<Arc<ActiveTxnMeta>>, pub(crate) auto_cleanup: Option<EphemeralCleanup>,
 }
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if let Some(c) = self.auto_cleanup.take() {
-            let held = self.drain_held_locks();
-            c.inner.release_res(self.track(false), &held);
-        }
+        if let Some(c) = self.auto_cleanup.take() { let held = self.drain_held_locks(); c.inner.release_res(self.track(false), &held); }
     }
 }
 
 impl Transaction {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_internal(
-        tx_id: TxId,
-        tenant_id: TenantId,
-        owner_principal: String,
-        read_ts: Lsn,
-        isolation: IsolationLevel,
-        read_only: bool,
-        lock_wait_timeout: Duration,
-        spill_bytes: usize,
-        spill_dir: Option<PathBuf>,
-        with_meta: bool,
-        snap_shard: usize,
+        tx_id: TxId, tenant_id: TenantId, owner_principal: String, read_ts: Lsn,
+        isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration, spill_bytes: usize,
+        spill_dir: Option<PathBuf>, with_meta: bool, snap_shard: usize,
     ) -> Self {
-        let now = Instant::now();
-        let meta = with_meta.then(|| {
+        let now = Instant::now(); let meta = with_meta.then(|| {
             Arc::new(ActiveTxnMeta {
-                tx_id,
-                tenant_id,
-                owner_principal: owner_principal.clone(),
-                read_ts,
-                isolation,
-                read_only,
-                created_at: now,
-                last_active_ms: AtomicU64::new(now_unix_ms()),
-                held_locks_hint: AtomicUsize::new(0),
-                staged_writes_hint: AtomicUsize::new(0),
-                terminated: AtomicBool::new(false),
-                kill_requested: AtomicBool::new(false),
+                tx_id, tenant_id, owner_principal: owner_principal.clone(), read_ts,
+                isolation, read_only, created_at: now, last_active_ms: AtomicU64::new(now_unix_ms()),
+                held_locks_hint: AtomicUsize::new(0), staged_writes_hint: AtomicUsize::new(0),
+                terminated: AtomicBool::new(false), kill_requested: AtomicBool::new(false),
             })
-        });
-        Self {
-            tx_id,
-            tenant_id,
-            owner_principal,
-            read_ts,
-            isolation,
-            read_only,
-            write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir),
-            named_savepoints: Vec::new(),
-            held_locks: HashMap::new(),
-            lock_log: Vec::new(),
-            stmt_read_ts: None,
-            max_read_lsn: AtomicU64::new(read_ts),
-            created_at: now,
-            last_active: now,
-            terminated: false,
-            lock_wait_timeout,
-            snap_shard,
-            meta,
-            auto_cleanup: None,
+        }); Self {
+            tx_id, tenant_id, owner_principal, read_ts,
+            isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
+            held_locks: HashMap::new(), lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
+            created_at: now, last_active: now, terminated: false, lock_wait_timeout, snap_shard, meta, auto_cleanup: None,
         }
     }
-    fn revert_lock_entry(
-        &mut self,
-        lm: &LockManager,
-        k: Bytes,
-        prev: Option<LockMode>,
-        rel: &mut Vec<Bytes>,
-    ) {
-        if k.is_empty() || self.write_buffer.contains_key(&k) {
-            return;
-        }
+    fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
+        if k.is_empty() || self.write_buffer.contains_key(&k) { return; }
         match prev {
             None if self.held_locks.remove(&k).is_some() => rel.push(k),
-            Some(pm) if self.held_locks.get(&k).copied() != Some(pm) => {
-                self.held_locks.insert(k.clone(), pm);
-                lm.downgrade(self.tx_id, &k, pm);
-            }
+            Some(pm) if self.held_locks.get(&k).copied() != Some(pm) => { self.held_locks.insert(k.clone(), pm); lm.downgrade(self.tx_id, &k, pm); }
             _ => {}
         }
     }
     #[allow(clippy::too_many_arguments)]
     async fn scan_merged(
-        &self,
-        sc: &TenantScopedStorage,
-        s: &[u8],
-        e: &[u8],
-        ts: Lsn,
-        max_rows: usize,
-        max_bytes: usize,
-        rev: bool,
+        &self, sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize, rev: bool,
     ) -> DbResult<ScanPage> {
-        self.observe_read_ts(ts);
-        if s >= e || max_rows == 0 {
-            return Ok(ScanPage::default());
-        }
+        self.observe_read_ts(ts); if s >= e || max_rows == 0 { return Ok(ScanPage::default()); }
         if self.write_buffer.is_empty() || self.write_buffer.range_raw(s, e).next().is_none() {
             return if rev {
-                let lim = (max_rows != usize::MAX).then_some(max_rows);
-                let entries = sc.scan_ordered(s, e, ts, lim, true).await?;
-                Ok(ScanPage {
-                    entries,
-                    has_more: false,
-                })
-            } else {
-                sc.scan_budgeted(s, e, ts, max_rows, max_bytes).await
-            };
+                let lim = (max_rows != usize::MAX).then_some(max_rows); let entries = sc.scan_ordered(s, e, ts, lim, true).await?;
+                Ok(ScanPage { entries, has_more: false })
+            } else { sc.scan_budgeted(s, e, ts, max_rows, max_bytes).await };
         }
         let mut base = if rev {
             let lim = (max_rows != usize::MAX).then(|| {
-                let dels = self
-                    .write_buffer
-                    .range_raw(s, e)
-                    .filter(|(_, v)| matches!(v, WriteSlot::Inline(None)))
-                    .count();
+                let dels = self.write_buffer.range_raw(s, e).filter(|(_, v)| matches!(v, WriteSlot::Inline(None))).count();
                 max_rows.saturating_add(dels)
-            });
-            sc.scan_ordered(s, e, ts, lim, true).await?
-        } else {
-            Vec::new()
-        };
-        let raw_it: Box<dyn Iterator<Item = (&Bytes, &WriteSlot)> + Send + '_> = if rev {
-            Box::new(self.write_buffer.range_raw(s, e).rev())
-        } else {
-            Box::new(self.write_buffer.range_raw(s, e))
-        };
+            }); sc.scan_ordered(s, e, ts, lim, true).await?
+        } else { Vec::new() };
+        let raw_it: Box<dyn Iterator<Item = (&Bytes, &WriteSlot)> + Send + '_> = if rev { Box::new(self.write_buffer.range_raw(s, e).rev()) } else { Box::new(self.write_buffer.range_raw(s, e)) };
         let mut di = raw_it.peekable();
-        let (mut out, mut used, mut has_more, mut done, mut bi) = (
-            Vec::with_capacity(max_rows.min(1024)),
-            0usize,
-            false,
-            rev,
-            0usize,
-        );
-        let mut cur = if rev {
-            Bytes::new()
-        } else {
-            Bytes::copy_from_slice(s)
-        };
-        loop {
+        let (mut out, mut used, mut has_more, mut done, mut bi) = (Vec::with_capacity(max_rows.min(1024)), 0usize, false, rev, 0usize);
+        let mut cur = if rev { Bytes::new() } else { Bytes::copy_from_slice(s) }; loop {
             if bi >= base.len() && !done {
-                let p = sc.scan_budgeted(&cur, e, ts, max_rows, max_bytes).await?;
-                if let Some((lk, _)) = p.entries.last() {
-                    let mut n = Vec::with_capacity(lk.len() + 1);
-                    n.extend_from_slice(lk);
-                    n.push(0);
-                    cur = Bytes::from(n);
+                let p = sc.scan_budgeted(&cur, e, ts, max_rows, max_bytes).await?; if let Some((lk, _)) = p.entries.last() {
+                    let mut n = Vec::with_capacity(lk.len() + 1); n.extend_from_slice(lk); n.push(0); cur = Bytes::from(n);
                 }
                 (done, base, bi) = (!p.has_more, p.entries, 0);
             }
             let ord = match (base.get(bi), di.peek().copied()) {
-                (None, None) => break,
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some((bk, _)), Some((dk, _))) => {
-                    if rev {
-                        dk.cmp(bk)
-                    } else {
-                        bk.cmp(dk)
-                    }
-                }
-            };
-            let next = if ord == Ordering::Less {
-                let (bk, bv) = &base[bi];
-                bi += 1;
-                Some((bk.clone(), bv.clone()))
-            } else {
-                if ord == Ordering::Equal {
-                    bi += 1;
-                }
-                let (dk, sl) = di.next().unwrap();
-                self.write_buffer.read_slot(sl)?.map(|v| (dk.clone(), v))
-            };
-            if let Some((k, v)) = next {
+                (None, None) => break, (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater, (Some((bk, _)), Some((dk, _))) => { if rev { dk.cmp(bk) } else { bk.cmp(dk) } }
+            }; let next = if ord == Ordering::Less { let (bk, bv) = &base[bi]; bi += 1; Some((bk.clone(), bv.clone())) } else {
+                if ord == Ordering::Equal { bi += 1; }
+                let (dk, sl) = di.next().unwrap(); self.write_buffer.read_slot(sl)?.map(|v| (dk.clone(), v))
+            }; if let Some((k, v)) = next {
                 let eb = k.len().saturating_add(v.len()).saturating_add(64);
                 if !out.is_empty() && (out.len() >= max_rows || used.saturating_add(eb) > max_bytes)
-                {
-                    has_more = true;
-                    break;
-                }
-                used = used.saturating_add(eb);
-                out.push((k, v));
+                { has_more = true; break; }
+                used = used.saturating_add(eb); out.push((k, v));
             }
         }
-        Ok(ScanPage {
-            entries: out,
-            has_more,
-        })
+        Ok(ScanPage { entries: out, has_more })
     }
     // BUG-58 + PERF-1: O(1) tail-pop & non-shifting tombstone eliminate O(N^2) retain.
     fn erase_lock_log(&mut self, k: &Bytes, prev: Option<Option<LockMode>>) {
         let m = |(lk, pr): &(Bytes, Option<LockMode>)| lk == k && prev.is_none_or(|p| *pr == p);
-        if self.lock_log.last().is_some_and(m) {
-            self.lock_log.pop();
-        } else {
-            for e in self.lock_log.iter_mut().rev() {
-                if m(&*e) {
-                    e.0 = Bytes::new();
-                    if prev.is_some() {
-                        break;
-                    }
-                }
-            }
+        if self.lock_log.last().is_some_and(m) { self.lock_log.pop(); } else {
+            for e in self.lock_log.iter_mut().rev() { if m(&*e) { e.0 = Bytes::new(); if prev.is_some() { break; } } }
         }
     }
     async fn acquire_and_check(
-        &mut self,
-        eng: &Arc<dyn StorageEngine>,
-        sc: &TenantScopedStorage,
-        lm: &LockManager,
-        k: Bytes,
-        mode: LockMode,
+        &mut self, eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode,
     ) -> DbResult<()> {
-        let prev = self.held_locks.get(&k).copied();
-        self.acquire_lock(lm, k.clone(), mode).await?;
-        let res = if self.isolation == IsolationLevel::StrictSnapshot
-            && !self.write_buffer.contains_key(&k)
+        let prev = self.held_locks.get(&k).copied(); self.acquire_lock(lm, k.clone(), mode).await?;
+        let res = if self.isolation == IsolationLevel::StrictSnapshot && !self.write_buffer.contains_key(&k)
         {
-            let vis = eng.visible_lsn();
-            self.observe_read_ts(vis);
-            match sc.get_latest_commit_ts(&k, vis).await {
+            let vis = eng.visible_lsn(); self.observe_read_ts(vis); match sc.get_latest_commit_ts(&k, vis).await {
                 Ok(Some(cts)) if cts > self.read_ts => Err(DbError::WriteConflict(format!(
-                    "concurrent write committed at lsn {cts} > snapshot {}",
-                    self.read_ts
-                ))),
-                Ok(_) => Ok(()),
-                Err(e) => Err(e),
+                    "concurrent write committed at lsn {cts} > snapshot {}", self.read_ts
+                ))), Ok(_) => Ok(()), Err(e) => Err(e),
             }
-        } else {
-            Ok(())
-        };
-        if let Err(e) = res {
+        } else { Ok(()) }; if let Err(e) = res {
             if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {
-                self.erase_lock_log(&k, Some(prev));
-                let mut rel = Vec::new();
-                self.revert_lock_entry(lm, k, prev, &mut rel);
-                if !rel.is_empty() {
-                    lm.release_all(self.tx_id, &rel);
-                }
+                self.erase_lock_log(&k, Some(prev)); let mut rel = Vec::new();
+                self.revert_lock_entry(lm, k, prev, &mut rel); if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
                 self.sync_hints();
             }
             return Err(e);

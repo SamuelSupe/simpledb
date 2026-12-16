@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
 use simpledb_common::{
-    ApiKeyRole, Collation, DataType, DatabaseId, Datum, IndexId, Lsn, RbacGrant, RbacRole, TableId,
-    TenantId, TenantQuota, TenantStatus,
+    ApiKeyRole, Collation, DataType, DatabaseId, Datum, IndexId, Lsn, RbacGrant, RbacRole, TableId, TenantId, TenantQuota, TenantStatus,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
-
 macro_rules! dto {
     ($($(#[$a:meta])* $name:ident { $($(#[$fa:meta])* $f:ident: $t:ty),* $(,)? };)*) => {
         $(
@@ -15,12 +13,7 @@ macro_rules! dto {
         )*
     };
 }
-macro_rules! ts_fns {
-    ($s:ident; $($n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => {
-        $(pub fn $n(&$s $(, $a: $t)*) -> $r { $b })*
-    };
-}
-
+macro_rules! ts_fns { ($s:ident; $($n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr;)*) => { $(pub fn $n(&$s $(, $a: $t)*) -> $r { $b })* }; }
 pub(crate) mod typed_datum {
     use bytes::BytesMut;
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -31,35 +24,21 @@ pub(crate) mod typed_datum {
         #[serde(rename = "$smdb_datum")]
         hex: String,
     }
-    fn tag(d: &Datum) -> Tagged {
-        let mut b = BytesMut::with_capacity(24);
-        encode_datum_memcomparable(d, &mut b);
-        Tagged {
-            hex: hex::encode(&b),
-        }
-    }
+    fn tag(d: &Datum) -> Tagged { let mut b = BytesMut::with_capacity(24); encode_datum_memcomparable(d, &mut b); Tagged { hex: hex::encode(&b) } }
     pub fn from_val(v: serde_json::Value) -> Result<Datum, String> {
         if let Some(h) = v.get("$smdb_datum").and_then(|x| x.as_str()) {
-            let b = hex::decode(h).map_err(|e| format!("bad datum hex: {e}"))?;
-            return decode_datum_memcomparable(&b)
-                .map(|(d, _)| d)
-                .map_err(|e| e.to_string());
+            let b = hex::decode(h).map_err(|e| format!("bad datum hex: {e}"))?; return decode_datum_memcomparable(&b)
+                .map(|(d, _)| d).map_err(|e| e.to_string());
         }
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
     macro_rules! datum_serde {
         ($st:ty, $dt:ty, $sv:ident => $se:expr, $dv:ident => $de:expr) => {
             pub fn serialize<S: Serializer>($sv: $st, s: S) -> Result<S::Ok, S::Error> {
-                if s.is_human_readable() {
-                    $se.serialize(s)
-                } else {
-                    $sv.serialize(s)
-                }
+                if s.is_human_readable() { $se.serialize(s) } else { $sv.serialize(s) }
             }
             pub fn deserialize<'de, D: Deserializer<'de>>($dv: D) -> Result<$dt, D::Error> {
-                if !$dv.is_human_readable() {
-                    return Deserialize::deserialize($dv);
-                }
+                if !$dv.is_human_readable() { return Deserialize::deserialize($dv); }
                 $de
             }
         };
@@ -74,7 +53,6 @@ pub(crate) mod typed_datum {
         datum_serde! { &[(Datum, u64)], Vec<(Datum, u64)>, v => v.iter().map(|(d, c)| (tag(d), *c)).collect::<Vec<_>>(), de => Vec::<(serde_json::Value, u64)>::deserialize(de)?.into_iter().map(|(v, c)| from_val(v).map(|dt| (dt, c)).map_err(Error::custom)).collect() }
     }
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexState {
@@ -83,50 +61,24 @@ pub enum IndexState {
     Ready,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum IndexKind {
-    BTree,
-    Functional {
-        expr_sql: String,
-    },
-    MultiValued {
-        expr_sql: String,
-        elem_type: DataType,
-    },
-    Inverted(InvertedIndexOptions),
-}
+pub enum IndexKind { BTree, Functional { expr_sql: String }, MultiValued { expr_sql: String, elem_type: DataType }, Inverted(InvertedIndexOptions) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferentialAction {
     #[default]
-    Restrict,
-    NoAction,
-    Cascade,
-    SetNull,
+    Restrict, NoAction, Cascade, SetNull,
 }
 impl ReferentialAction {
     pub fn sql_name(self) -> &'static str {
-        match self {
-            Self::Restrict => "RESTRICT",
-            Self::NoAction => "NO ACTION",
-            Self::Cascade => "CASCADE",
-            Self::SetNull => "SET NULL",
-        }
+        match self { Self::Restrict => "RESTRICT", Self::NoAction => "NO ACTION", Self::Cascade => "CASCADE", Self::SetNull => "SET NULL" }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TriggerTiming {
-    Before,
-    After,
-}
+pub enum TriggerTiming { Before, After }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TriggerEvent {
-    Insert,
-    Update,
-    Delete,
-}
-
+pub enum TriggerEvent { Insert, Update, Delete }
 // Keep field order intact for positional bincode RPCs.
 dto! {
     ApiKeyRecord { key_id: String, key_hash: String, role: ApiKeyRole, created_at_unix: u64, #[serde(default)] rbac_roles: Vec<String>, #[serde(default)] grants: Vec<RbacGrant> };
@@ -146,14 +98,7 @@ dto! {
     TableSchema { #[serde(default)] default_collation: Collation, table_id: TableId, db_id: DatabaseId, name: String, columns: Vec<ColumnDef>, primary_key: Vec<String>, has_implicit_rowid: bool, indexes: Vec<IndexDef>, #[serde(default)] foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] check_constraints: Vec<CheckConstraintDef>, #[serde(default)] has_inbound_fks: bool, #[serde(default)] has_triggers: bool, next_col_id: u16, next_index_id: IndexId, blob_inline_threshold_bytes: usize, #[serde(default)] partition: Option<crate::partition::PartitionSpec>, #[serde(default)] schema_version: u64, #[serde(default)] partition_group: Option<String> };
 }
 
-impl Default for InvertedIndexOptions {
-    fn default() -> Self {
-        Self {
-            max_depth: 12,
-            exclude_paths: Vec::new(),
-        }
-    }
-}
+impl Default for InvertedIndexOptions { fn default() -> Self { Self { max_depth: 12, exclude_paths: Vec::new() } } }
 impl ColumnDef {
     ts_fns! { self;
         collation_name() -> &'static str => if self.collation == Collation::Utf8mb4Bin && !matches!(self.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) { "utf8mb4_bin" } else { self.collation.sql_name() };
@@ -161,21 +106,12 @@ impl ColumnDef {
     }
 }
 
-fn q_ident(s: &str) -> String {
-    format!("`{}`", s.replace('`', "``"))
-}
-fn fmt_cols(v: &[String]) -> String {
-    v.iter().map(|c| q_ident(c)).collect::<Vec<_>>().join(", ")
-}
+fn q_ident(s: &str) -> String { format!("`{}`", s.replace('`', "``")) }
+fn fmt_cols(v: &[String]) -> String { v.iter().map(|c| q_ident(c)).collect::<Vec<_>>().join(", ") }
 fn fmt_fk(fk: &ForeignKeyDef) -> String {
     format!(
-        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}",
-        q_ident(&fk.name),
-        fmt_cols(&fk.columns),
-        q_ident(&fk.ref_table),
-        fmt_cols(&fk.ref_columns),
-        fk.on_delete.sql_name(),
-        fk.on_update.sql_name()
+        "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}", q_ident(&fk.name),
+        fmt_cols(&fk.columns), q_ident(&fk.ref_table), fmt_cols(&fk.ref_columns), fk.on_delete.sql_name(), fk.on_update.sql_name()
     )
 }
 
@@ -194,91 +130,40 @@ impl TableSchema {
         show_add_foreign_key_ddls() -> Vec<String> => self.foreign_keys.iter().map(|fk| format!("ALTER TABLE {} ADD {}", q_ident(&self.name), fmt_fk(fk))).collect();
     }
     fn show_create_table_opts(&self, include_fks: bool) -> String {
-        let mut parts: Vec<String> = self
-            .visible_columns()
-            .into_iter()
-            .map(|(_, c)| {
+        let mut parts: Vec<String> = self.visible_columns().into_iter().map(|(_, c)| {
                 let mut s = format!("{} {}", q_ident(&c.name), c.sql_type());
-                if matches!(
-                    c.data_type,
-                    DataType::Varchar(_) | DataType::Text | DataType::Enum(_)
-                ) && c.collation != self.default_collation
-                {
-                    let _ = write!(s, " COLLATE {}", c.collation.sql_name());
-                }
+                if matches!(c.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) && c.collation != self.default_collation
+                { let _ = write!(s, " COLLATE {}", c.collation.sql_name()); }
                 if let Some(g) = &c.generated {
-                    let kind = if g.stored { "STORED" } else { "VIRTUAL" };
-                    let _ = write!(s, " GENERATED ALWAYS AS ({}) {kind}", g.expr_sql);
+                    let kind = if g.stored { "STORED" } else { "VIRTUAL" }; let _ = write!(s, " GENERATED ALWAYS AS ({}) {kind}", g.expr_sql);
                 }
-                if !c.nullable {
-                    s.push_str(" NOT NULL");
-                }
-                if c.auto_increment {
-                    s.push_str(" AUTO_INCREMENT");
-                }
-                if let Some(d) = &c.default_expr_sql {
-                    let _ = write!(s, " DEFAULT {d}");
-                }
-                if let Some(p) = c.on_update_precision {
-                    let _ = write!(s, " ON UPDATE CURRENT_TIMESTAMP({p})");
-                }
+                if !c.nullable { s.push_str(" NOT NULL"); }
+                if c.auto_increment { s.push_str(" AUTO_INCREMENT"); }
+                if let Some(d) = &c.default_expr_sql { let _ = write!(s, " DEFAULT {d}"); }
+                if let Some(p) = c.on_update_precision { let _ = write!(s, " ON UPDATE CURRENT_TIMESTAMP({p})"); }
                 s
-            })
-            .collect();
-        if !self.has_implicit_rowid && !self.primary_key.is_empty() {
-            parts.push(format!("PRIMARY KEY ({})", fmt_cols(&self.primary_key)));
-        }
+            }).collect();
+        if !self.has_implicit_rowid && !self.primary_key.is_empty() { parts.push(format!("PRIMARY KEY ({})", fmt_cols(&self.primary_key))); }
         for idx in self.indexes.iter().filter(|i| i.state == IndexState::Ready) {
-            let (u, nm) = (
-                if idx.is_unique { "UNIQUE " } else { "" },
-                q_ident(&idx.name),
-            );
-            parts.push(match &idx.kind {
+            let (u, nm) = (if idx.is_unique { "UNIQUE " } else { "" }, q_ident(&idx.name)); parts.push(match &idx.kind {
                 IndexKind::BTree => format!("{u}KEY {nm} ({})", fmt_cols(&idx.columns)),
                 IndexKind::Functional { expr_sql } => format!("{u}KEY {nm} (({expr_sql}))"),
-                IndexKind::MultiValued {
-                    expr_sql,
-                    elem_type,
-                } => {
-                    format!("{u}KEY {nm} ((CAST({expr_sql} AS {elem_type} ARRAY)))")
-                }
+                IndexKind::MultiValued { expr_sql, elem_type } => { format!("{u}KEY {nm} ((CAST({expr_sql} AS {elem_type} ARRAY)))") }
                 // BUG-63 + BUG-106a: preserve non-default InvertedIndexOptions with \\ & '' esc.
                 IndexKind::Inverted(opts) => {
                     let base = format!("KEY {nm} ({}) USING INVERTED", fmt_cols(&idx.columns));
-                    if *opts == InvertedIndexOptions::default() {
-                        base
-                    } else {
-                        let js = serde_json::to_string(opts)
-                            .unwrap_or_default()
-                            .replace('\\', "\\\\")
-                            .replace('\'', "''");
+                    if *opts == InvertedIndexOptions::default() { base } else {
+                        let js = serde_json::to_string(opts).unwrap_or_default().replace('\\', "\\\\").replace('\'', "''");
                         format!("{base} COMMENT 'smdb_inv:{js}'")
                     }
                 }
             });
         }
-        if include_fks {
-            parts.extend(self.foreign_keys.iter().map(fmt_fk));
-        }
-        for ck in &self.check_constraints {
-            parts.push(format!(
-                "CONSTRAINT {} CHECK ({})",
-                q_ident(&ck.name),
-                ck.expr_sql
-            ));
-        }
-        let mut ddl = format!(
-            "CREATE TABLE {} (\n  {}\n) COLLATE={}",
-            q_ident(&self.name),
-            parts.join(",\n  "),
-            self.default_collation.sql_name()
-        );
-        if let Some(ref pg) = self.partition_group {
-            let _ = write!(ddl, " PARTITION GROUP {}", q_ident(pg));
-        }
-        if let Some(ref p) = self.partition {
-            let _ = write!(ddl, " {}", p.show_partition_clause());
-        }
+        if include_fks { parts.extend(self.foreign_keys.iter().map(fmt_fk)); }
+        for ck in &self.check_constraints { parts.push(format!("CONSTRAINT {} CHECK ({})", q_ident(&ck.name), ck.expr_sql)); }
+        let mut ddl = format!("CREATE TABLE {} (\n  {}\n) COLLATE={}", q_ident(&self.name), parts.join(",\n  "), self.default_collation.sql_name());
+        if let Some(ref pg) = self.partition_group { let _ = write!(ddl, " PARTITION GROUP {}", q_ident(pg)); }
+        if let Some(ref p) = self.partition { let _ = write!(ddl, " {}", p.show_partition_clause()); }
         ddl
     }
 }

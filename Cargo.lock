@@ -2821,6 +2821,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3334,6 +3335,7 @@ dependencies = [
  "serde_json",
  "simpledb-catalog",
  "simpledb-common",
+ "simpledb-proto",
  "simpledb-router",
  "simpledb-sdk",
  "simpledb-server",
@@ -3343,6 +3345,8 @@ dependencies = [
  "simpledb-txn",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3408,6 +3412,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "simpledb-proto"
+version = "2.0.0"
+dependencies = [
+ "bytes",
+ "prost",
+ "simpledb-common",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "simpledb-router"
 version = "2.0.0"
 dependencies = [
@@ -3425,6 +3441,7 @@ dependencies = [
  "sha2 0.10.9",
  "simpledb-catalog",
  "simpledb-common",
+ "simpledb-proto",
  "simpledb-server",
  "simpledb-sql",
  "simpledb-storage",
@@ -3432,6 +3449,8 @@ dependencies = [
  "sqlparser",
  "tempfile",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tower-http",
  "tracing",
  "uuid",
@@ -3483,6 +3502,7 @@ dependencies = [
  "sha2 0.10.9",
  "simpledb-catalog",
  "simpledb-common",
+ "simpledb-proto",
  "simpledb-sql",
  "simpledb-storage",
  "simpledb-tso",
@@ -3490,6 +3510,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tonic",
  "tower",
  "tower-http",
  "tracing",
@@ -3567,7 +3588,10 @@ dependencies = [
  "serde",
  "serde_json",
  "simpledb-common",
+ "simpledb-proto",
  "tokio",
+ "tokio-stream",
+ "tonic",
  "tracing",
 ]
 

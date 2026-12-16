@@ -5,9 +5,7 @@ use reqwest::{Certificate, Identity, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simpledb_common::config::ClientTlsConfig;
-use simpledb_common::{
-    ColumnMeta, Datum, Durability, IsolationLevel, Lsn, NodeRole, ReadPreference,
-};
+use simpledb_common::{ColumnMeta, Datum, Durability, IsolationLevel, Lsn, NodeRole, ReadPreference};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,37 +14,21 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-
 const DEFAULT_REPLICA_COOLDOWN: Duration = Duration::from_secs(5);
-const WM_PATHS: &[&str] = &[
-    "/v1/query",
-    "/v1/query/batch",
-    "/v1/tx/begin",
-    "/v1/tx/batch",
-    "/v1/tx/commit",
-];
+const WM_PATHS: &[&str] = &["/v1/query", "/v1/query/batch", "/v1/tx/begin", "/v1/tx/batch", "/v1/tx/commit"];
 pub const MAX_NDJSON_BUF_BYTES: usize = 64 * 1024 * 1024;
 pub type SdkResult<T> = Result<T, SdkError>;
-
-macro_rules! ensure {
-    ($c:expr, $e:expr) => {
-        if !$c {
-            return Err($e);
-        }
-    };
-}
+macro_rules! ensure { ($c:expr, $e:expr) => { if !$c { return Err($e); } }; }
 macro_rules! def_structs {
     ($($(#[$m:meta])* $vis:vis struct $n:ident $(<$($lt:lifetime),*>)? { $($(#[$fm:meta])* $fv:vis $f:ident : $t:ty),* $(,)? })*) => {
         $($(#[$m])* $vis struct $n $(<$($lt),*>)? { $($(#[$fm])* $fv $f: $t),* })*
     };
 }
 macro_rules! fns {
-    () => {};
-    ($(#[$m:meta])* $vis:vis fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+    () => {}; ($(#[$m:meta])* $vis:vis fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
         $(#[$m])* $vis fn $f($($a)*) $(-> $r)? { $b }
         fns!($($t)*);
-    };
-    ($(#[$m:meta])* $vis:vis async fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
+    }; ($(#[$m:meta])* $vis:vis async fn $f:ident($($a:tt)*) $(-> $r:ty)? => $b:expr; $($t:tt)*) => {
         $(#[$m])* $vis async fn $f($($a)*) $(-> $r)? { $b }
         fns!($($t)*);
     };
@@ -56,7 +38,6 @@ macro_rules! builder_setters {
         $(pub fn $m(mut $self, $a: $t) -> Self { $self.$($f).+ = $e; $self })*
     };
 }
-
 #[derive(Debug, Error)]
 pub enum SdkError {
     #[error("HTTP transport error: {0}")]
@@ -65,17 +46,8 @@ pub enum SdkError {
     Config(String),
     #[error("protocol decode error: {0}")]
     Protocol(String),
-    #[error(
-        "SimpleDB error (HTTP {http_status}, code={code}, sql_state={sql_state}, retryable={retryable}): {message}"
-    )]
-    Server {
-        http_status: u16,
-        code: u16,
-        sql_state: String,
-        message: String,
-        retryable: bool,
-        statement_index: Option<usize>,
-    },
+    #[error("SimpleDB error (HTTP {http_status}, code={code}, sql_state={sql_state}, retryable={retryable}): {message}")]
+    Server { http_status: u16, code: u16, sql_state: String, message: String, retryable: bool, statement_index: Option<usize> },
 }
 impl SdkError {
     fns! {
@@ -84,7 +56,6 @@ impl SdkError {
         pub fn is_safe_to_retry_after_commit(&self) -> bool => matches!(self, Self::Server { http_status: 409 | 429, retryable: true, .. });
     }
 }
-
 def_structs! {
     #[derive(Debug, Clone)]
     pub struct RetryPolicy { pub max_retries: u32, pub base_backoff: Duration, pub max_backoff: Duration }
@@ -124,32 +95,17 @@ def_structs! {
     #[derive(Deserialize)]
     struct ErrorDetail { code: u16, sql_state: String, message: String, retryable: bool, statement_index: Option<usize> }
 }
-
 /// BUG-138: Shared across `for_tenant()` handles via `Arc`. (epoch, cooldown_ms, urls, unhealthy, rr)
 struct ReplicaPoolState(Instant, u64, Vec<String>, Vec<AtomicU64>, AtomicUsize);
 #[derive(Clone)]
-struct ClientInner(
-    reqwest::Client,
-    reqwest::Client,
-    ClientCfg,
-    Arc<ReplicaPoolState>,
-);
+struct ClientInner(reqwest::Client, reqwest::Client, ClientCfg, Arc<ReplicaPoolState>);
 #[derive(Clone)]
 pub struct SimpleDbClient(Arc<ClientInner>, Arc<AtomicU64>, Arc<AtomicU64>);
 /// R2-02 & BUG-87: O(N) cursor NDJSON line framer with 64 MiB memory bound. (data, pos, scan_pos)
 #[derive(Default)]
 pub struct NdjsonBuf(Vec<u8>, usize, usize);
 // (client, tx_id, read_lsn, expires_in_secs, durability, finished, managed_by_helper)
-pub struct TransactionHandle(
-    SimpleDbClient,
-    String,
-    Lsn,
-    u64,
-    Option<Durability>,
-    Arc<AtomicBool>,
-    bool,
-);
-
+pub struct TransactionHandle(SimpleDbClient, String, Lsn, u64, Option<Durability>, Arc<AtomicBool>, bool);
 fns! {
     fn cfg_err(m: &str, e: impl std::fmt::Display) -> SdkError => SdkError::Config(format!("{m}: {e}"));
     fn proto_err(m: &str, e: impl std::fmt::Display) -> SdkError => SdkError::Protocol(format!("{m}: {e}"));
@@ -168,49 +124,26 @@ fns! {
     fn encode_path_segment(s: &str) -> String => s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     fn parse_server_error(http_status: u16, raw: &[u8]) -> SdkError => { let d = serde_json::from_slice::<ErrorEnv>(raw).map(|e| e.error).unwrap_or_else(|_| ErrorDetail { code: 1105, sql_state: "HY000".into(), message: String::from_utf8_lossy(raw).into_owned(), retryable: matches!(http_status, 429 | 502..=504), statement_index: None }); SdkError::Server { http_status, code: d.code, sql_state: d.sql_state, message: d.message, retryable: d.retryable, statement_index: d.statement_index } };
 }
-async fn read_resp_bounded(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    truncate: bool,
-) -> SdkResult<Bytes> {
+async fn read_resp_bounded(mut resp: reqwest::Response, max_bytes: usize, truncate: bool) -> SdkResult<Bytes> {
     if !truncate && let Some(cl) = resp.content_length() && cl > max_bytes as u64 {
-        return Err(SdkError::Protocol(format!(
-            "HTTP response body exceeds max size ({max_bytes} bytes)"
-        )));
+        return Err(SdkError::Protocol(format!("HTTP response body exceeds max size ({max_bytes} bytes)")));
     }
-    let init = resp
-        .content_length()
-        .map_or(0, |n| (n as usize).min(max_bytes).min(64 << 10));
-    let mut buf = Vec::with_capacity(init);
-    while let Some(chunk) = resp.chunk().await? {
-        let next = buf.len().saturating_add(chunk.len());
-        if next > max_bytes {
-            if truncate {
-                let take = max_bytes.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..take]);
-                break;
-            }
-            return Err(SdkError::Protocol(format!(
-                "HTTP response body exceeds max size ({max_bytes} bytes)"
-            )));
+    let init = resp.content_length().map_or(0, |n| (n as usize).min(max_bytes).min(64 << 10));
+    let mut buf = Vec::with_capacity(init); while let Some(chunk) = resp.chunk().await? {
+        let next = buf.len().saturating_add(chunk.len()); if next > max_bytes {
+            if truncate { let take = max_bytes.saturating_sub(buf.len()); buf.extend_from_slice(&chunk[..take]); break; }
+            return Err(SdkError::Protocol(format!("HTTP response body exceeds max size ({max_bytes} bytes)")));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buf))
 }
 fn wire_stmt<'a>(sql: &'a str, params: &'a [Datum], tx_id: Option<&'a str>) -> WireStmt<'a> {
-    WireStmt {
-        sql,
-        params: params.iter().map(WireDatum).collect(),
-        tx_id,
-    }
+    WireStmt { sql, params: params.iter().map(WireDatum).collect(), tx_id }
 }
 // BUG-101: decode query responses with `Datum::try_from_response_json`.
 fn de_response_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<Datum>>, D::Error> {
-    Vec::<Vec<Value>>::deserialize(d)?
-        .into_iter()
-        .map(|r| decode_row_vals(r).map_err(serde::de::Error::custom))
-        .collect()
+    Vec::<Vec<Value>>::deserialize(d)?.into_iter().map(|r| decode_row_vals(r).map_err(serde::de::Error::custom)).collect()
 }
 
 impl Default for RetryPolicy {
@@ -219,9 +152,7 @@ impl Default for RetryPolicy {
 impl RetryPolicy {
     fns! { fn delay_for(&self, attempt: u32, ra: Option<u64>) -> Duration => ra.map(Duration::from_secs).unwrap_or_else(|| self.base_backoff.saturating_mul(1u32.checked_shl(attempt.min(10)).unwrap_or(1024))).min(self.max_backoff); }
 }
-impl Statement {
-    fns! { pub fn new(sql: impl Into<String>, params: Vec<Datum>) -> Self => Self { sql: sql.into(), params }; }
-}
+impl Statement { fns! { pub fn new(sql: impl Into<String>, params: Vec<Datum>) -> Self => Self { sql: sql.into(), params }; } }
 impl QueryStream {
     fns! {
         pub async fn next_row(&mut self) -> Option<SdkResult<Vec<Datum>>> => self.rows.next().await;
@@ -234,33 +165,19 @@ impl Serialize for WireDatum<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error, SerializeMap};
         fn tag<S: serde::Serializer>(s: S, k: &str, v: &impl Serialize) -> Result<S::Ok, S::Error> {
-            let mut m = s.serialize_map(Some(1))?;
-            m.serialize_entry(k, v)?;
-            m.end()
+            let mut m = s.serialize_map(Some(1))?; m.serialize_entry(k, v)?; m.end()
         }
         match self.0 {
-            Datum::Bytes(b) => tag(s, "$smdb_hex", &hex::encode(b)),
-            Datum::Decimal(d) => tag(s, "$smdb_decimal", &d.to_string()),
+            Datum::Bytes(b) => tag(s, "$smdb_hex", &hex::encode(b)), Datum::Decimal(d) => tag(s, "$smdb_decimal", &d.to_string()),
             Datum::WideDecimal(d) => tag(s, "$smdb_decimal", &d.to_plain_string()),
-            Datum::Float64(f) if !f.is_finite() => Err(Error::custom(
-                "non-finite float (NaN/Infinity) is not a valid SQL/JSON parameter",
-            )),
-            Datum::Float64(f) => s.serialize_f64(*f),
-            Datum::Date(_) | Datum::Timestamp(_) => {
-                let (k, l) = if matches!(self.0, Datum::Date(_)) {
-                    ("$smdb_date", "DATE")
-                } else {
-                    ("$smdb_timestamp", "TIMESTAMP")
-                };
-                let t = self
-                    .0
-                    .to_string_lossy()
-                    .ok_or_else(|| Error::custom(format!("{l} parameter out of range")))?;
+            Datum::Float64(f) if !f.is_finite() => Err(Error::custom("non-finite float (NaN/Infinity) is not a valid SQL/JSON parameter")),
+            Datum::Float64(f) => s.serialize_f64(*f), Datum::Date(_) | Datum::Timestamp(_) => {
+                let (k, l) = if matches!(self.0, Datum::Date(_)) { ("$smdb_date", "DATE") } else { ("$smdb_timestamp", "TIMESTAMP") }; let t = self
+                    .0.to_string_lossy().ok_or_else(|| Error::custom(format!("{l} parameter out of range")))?;
                 tag(s, k, &t)
             }
             // BUG-81: wrap Datum::Jsonb so JSON null, scalars, and {"$smdb_*": ...} round-trip losslessly.
-            Datum::Jsonb(j) => tag(s, "$smdb_json", &j.as_ref().to_serde_value()),
-            other => other.serialize(s),
+            Datum::Jsonb(j) => tag(s, "$smdb_json", &j.as_ref().to_serde_value()), other => other.serialize(s),
         }
     }
 }
@@ -270,87 +187,42 @@ impl SimpleDbClientBuilder {
         pub fn new(base_url: impl Into<String>) -> Self => Self { cfg: ClientCfg { base_url: base_url.into().trim_end_matches('/').into(), tenant: "default".into(), database: "default".into(), api_key: None, admin_token: None, durability: Durability::Sync, read_preference: ReadPreference::Auto, retry: RetryPolicy::default(), request_timeout: Duration::from_secs(30) }, replica_urls: Vec::new(), connect_timeout: Duration::from_secs(5), replica_cooldown: DEFAULT_REPLICA_COOLDOWN, pool_max_idle: 64, tls: None };
     }
     pub fn replicas<I: IntoIterator<Item = S>, S: Into<String>>(mut self, urls: I) -> Self {
-        let f = |u: S| u.into().trim_end_matches('/').to_string();
-        self.replica_urls = urls.into_iter().map(f).filter(|u| !u.is_empty()).collect();
+        let f = |u: S| u.into().trim_end_matches('/').to_string(); self.replica_urls = urls.into_iter().map(f).filter(|u| !u.is_empty()).collect();
         self
     }
-    pub fn direct_topology<I: IntoIterator<Item = S>, S: Into<String>>(
-        primary_url: impl Into<String>,
-        replica_urls: I,
-    ) -> Self {
-        Self::new(primary_url).replicas(replica_urls)
-    }
+    pub fn direct_topology<I: IntoIterator<Item = S>, S: Into<String>>(primary_url: impl Into<String>, replica_urls: I) -> Self { Self::new(primary_url).replicas(replica_urls) }
     builder_setters! {
-        pool_max_idle(v: usize) => self.pool_max_idle = v.max(1),
-        replica_cooldown(d: Duration) => self.replica_cooldown = d,
-        tls(c: ClientTlsConfig) => self.tls = Some(c),
-        tenant(s: impl Into<String>) => self.cfg.tenant = s.into(),
-        database(db: impl Into<String>) => self.cfg.database = db.into(),
-        api_key(k: impl Into<String>) => self.cfg.api_key = Some(k.into()),
-        admin_token(t: impl Into<String>) => self.cfg.admin_token = Some(t.into()),
-        durability(d: Durability) => self.cfg.durability = d,
-        read_preference(rp: ReadPreference) => self.cfg.read_preference = rp,
-        retry_policy(p: RetryPolicy) => self.cfg.retry = p,
+        pool_max_idle(v: usize) => self.pool_max_idle = v.max(1), replica_cooldown(d: Duration) => self.replica_cooldown = d,
+        tls(c: ClientTlsConfig) => self.tls = Some(c), tenant(s: impl Into<String>) => self.cfg.tenant = s.into(),
+        database(db: impl Into<String>) => self.cfg.database = db.into(), api_key(k: impl Into<String>) => self.cfg.api_key = Some(k.into()),
+        admin_token(t: impl Into<String>) => self.cfg.admin_token = Some(t.into()), durability(d: Durability) => self.cfg.durability = d,
+        read_preference(rp: ReadPreference) => self.cfg.read_preference = rp, retry_policy(p: RetryPolicy) => self.cfg.retry = p,
         request_timeout(d: Duration) => self.cfg.request_timeout = d,
     }
     pub fn build(self) -> SdkResult<SimpleDbClient> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let tls = self
-            .tls
-            .as_ref()
-            .map(|ct| {
-                ct.load_pem_parts()
-                    .map_err(|e| SdkError::Config(e.to_string()))
-            })
-            .transpose()?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); let tls = self.tls.as_ref()
+            .map(|ct| { ct.load_pem_parts().map_err(|e| SdkError::Config(e.to_string())) }).transpose()?;
         let build_cli = |with_to: bool| -> SdkResult<reqwest::Client> {
-            let mut b = reqwest::Client::builder()
-                .tcp_nodelay(true)
-                .tcp_keepalive(Duration::from_secs(15))
-                .no_gzip()
-                .no_zstd()
-                .pool_max_idle_per_host(self.pool_max_idle)
-                .connect_timeout(self.connect_timeout);
-            if with_to {
-                b = b.timeout(self.cfg.request_timeout);
-            } else {
-                b = b.read_timeout(self.cfg.request_timeout);
-            }
+            let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).no_gzip()
+                .no_zstd().pool_max_idle_per_host(self.pool_max_idle).connect_timeout(self.connect_timeout);
+            if with_to { b = b.timeout(self.cfg.request_timeout); } else { b = b.read_timeout(self.cfg.request_timeout); }
             if let Some((ca, id)) = &tls {
                 if let Some(pem) = ca {
-                    let cs =
-                        Certificate::from_pem_bundle(pem).map_err(|e| cfg_err("parse CA", e))?;
-                    ensure!(
-                        !cs.is_empty(),
-                        SdkError::Config("CA PEM contained no certificates".into())
-                    );
+                    let cs = Certificate::from_pem_bundle(pem).map_err(|e| cfg_err("parse CA", e))?;
+                    ensure!(!cs.is_empty(), SdkError::Config("CA PEM contained no certificates".into()));
                     b = cs.into_iter().fold(b, |b, c| b.add_root_certificate(c));
                 }
                 if let Some((cert, key)) = id {
-                    let pem = [cert.as_slice(), b"\n", key.as_slice()].concat();
-                    let ident =
+                    let pem = [cert.as_slice(), b"\n", key.as_slice()].concat(); let ident =
                         Identity::from_pem(&pem).map_err(|e| cfg_err("parse mTLS identity", e))?;
                     b = b.identity(ident);
                 }
             }
             b.build().map_err(|e| cfg_err("build HTTP client", e))
-        };
-        let (http, stream_http) = (build_cli(true)?, build_cli(false)?);
-        let un = self
-            .replica_urls
-            .iter()
-            .map(|_| AtomicU64::new(0))
-            .collect();
+        }; let (http, stream_http) = (build_cli(true)?, build_cli(false)?); let un = self.replica_urls.iter().map(|_| AtomicU64::new(0)).collect();
         let cd = self.replica_cooldown.as_millis().min(u64::MAX as u128) as u64;
-        let pool = ReplicaPoolState(
-            Instant::now(),
-            cd,
-            self.replica_urls,
-            un,
-            AtomicUsize::new(0),
-        );
-        let inner = ClientInner(http, stream_http, self.cfg, Arc::new(pool));
-        Ok(SimpleDbClient::from_inner(Arc::new(inner)))
+        let pool = ReplicaPoolState(Instant::now(), cd, self.replica_urls, un, AtomicUsize::new(0));
+        let inner = ClientInner(http, stream_http, self.cfg, Arc::new(pool)); Ok(SimpleDbClient::from_inner(Arc::new(inner)))
     }
 }
 
@@ -359,180 +231,74 @@ impl ReplicaPoolState {
         #[inline] fn now_ms(&self) -> u64 => self.0.elapsed().as_millis().min(u64::MAX as u128) as u64;
         #[inline] fn mark_unhealthy(&self, idx: usize) => self.3[idx].store(self.now_ms().saturating_add(self.1.max(1)), Ordering::Release);
     }
-    fn candidates<'a>(
-        &'a self,
-        primary: &'a str,
-        pref: ReadPreference,
-    ) -> Vec<(Option<usize>, &'a str)> {
-        let n = self.2.len();
-        if n == 0 || pref == ReadPreference::Primary {
-            return vec![(None, primary)];
-        }
+    fn candidates<'a>(&'a self, primary: &'a str, pref: ReadPreference) -> Vec<(Option<usize>, &'a str)> {
+        let n = self.2.len(); if n == 0 || pref == ReadPreference::Primary { return vec![(None, primary)]; }
         let cursor = self.4.fetch_add(1, Ordering::Relaxed);
-        if pref == ReadPreference::Auto && cursor.is_multiple_of(n + 1) {
-            return vec![(None, primary)];
-        }
-        let now = self.now_ms();
-        let item = |s: usize| {
-            let i = (cursor + s) % n;
-            (Some(i), self.2[i].as_str())
-        };
-        let mut out: Vec<_> = (0..n)
-            .map(item)
-            .filter(|&(i, _)| self.3[i.unwrap()].load(Ordering::Acquire) <= now)
-            .collect();
-        if pref != ReadPreference::Replica {
-            out.push((None, primary));
-        } else if out.is_empty() {
-            out.extend((0..n).map(item));
-        }
+        if pref == ReadPreference::Auto && cursor.is_multiple_of(n + 1) { return vec![(None, primary)]; }
+        let now = self.now_ms(); let item = |s: usize| { let i = (cursor + s) % n; (Some(i), self.2[i].as_str()) };
+        let mut out: Vec<_> = (0..n).map(item).filter(|&(i, _)| self.3[i.unwrap()].load(Ordering::Acquire) <= now).collect();
+        if pref != ReadPreference::Replica { out.push((None, primary)); } else if out.is_empty() { out.extend((0..n).map(item)); }
         out
     }
 }
 
 pub fn looks_like_write(sql: &str) -> bool {
-    const RO: [&[u8]; 6] = [
-        b"SELECT",
-        b"SHOW",
-        b"DESCRIBE",
-        b"DESC",
-        b"EXPLAIN",
-        b"WITH",
-    ];
+    const RO: [&[u8]; 6] = [b"SELECT", b"SHOW", b"DESCRIBE", b"DESC", b"EXPLAIN", b"WITH"];
     const LK: [&[u8]; 4] = [b"LOCK", b"IN", b"SHARE", b"MODE"];
-    let (bytes, len) = (sql.as_bytes(), sql.len());
-    let (mut i, mut first_kw, mut prev_kw, mut lock_st) = (0usize, None::<&[u8]>, &b""[..], 0u8);
+    let (bytes, len) = (sql.as_bytes(), sql.len()); let (mut i, mut first_kw, mut prev_kw, mut lock_st) = (0usize, None::<&[u8]>, &b""[..], 0u8);
     let (mut seen_semi, mut has_lock, mut has_dml, mut has_analyze) = (false, false, false, false);
-    let any_kw = |t: &[u8], ks: &[&[u8]]| ks.iter().any(|k| t.eq_ignore_ascii_case(k));
-    while i < len {
+    let any_kw = |t: &[u8], ks: &[&[u8]]| ks.iter().any(|k| t.eq_ignore_ascii_case(k)); while i < len {
         match bytes[i] {
-            b if b.is_ascii_whitespace() => i += 1,
-            b';' => (seen_semi, prev_kw, lock_st, i) = (true, b"", 0, i + 1),
-            b if b == b'#' || is_dash_cmt(bytes, i) => {
-                i = bytes[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .map_or(len, |p| i + p);
-            }
+            b if b.is_ascii_whitespace() => i += 1, b';' => (seen_semi, prev_kw, lock_st, i) = (true, b"", 0, i + 1),
+            b if b == b'#' || is_dash_cmt(bytes, i) => { i = bytes[i..].iter().position(|&c| c == b'\n').map_or(len, |p| i + p); }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 if bytes.get(i + 2) == Some(&b'!') {
-                    i += 3;
-                    let end = (i + 6).min(len);
-                    while i < end && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                } else {
-                    let end = bytes[i + 2..].windows(2).position(|w| w == b"*/");
-                    i = end.map_or(len, |p| i + p + 4);
-                }
+                    i += 3; let end = (i + 6).min(len); while i < end && bytes[i].is_ascii_digit() { i += 1; }
+                } else { let end = bytes[i + 2..].windows(2).position(|w| w == b"*/"); i = end.map_or(len, |p| i + p + 4); }
             }
-            b'*' if bytes.get(i + 1) == Some(&b'/') => i += 2,
-            _ if seen_semi => return true,
-            b @ (b'\'' | b'"') => {
-                i += 1;
-                while i < len {
-                    let c = bytes[i];
-                    i += 1;
-                    if (c == b'\\' && i < len) || (c == b && bytes.get(i) == Some(&b)) {
-                        i += 1;
-                    } else if c == b {
-                        break;
-                    }
+            b'*' if bytes.get(i + 1) == Some(&b'/') => i += 2, _ if seen_semi => return true, b @ (b'\'' | b'"') => {
+                i += 1; while i < len {
+                    let c = bytes[i]; i += 1; if (c == b'\\' && i < len) || (c == b && bytes.get(i) == Some(&b)) { i += 1; } else if c == b { break; }
                 }
                 (prev_kw, lock_st) = (b"", 0);
             }
             b'`' => {
-                i += 1;
-                let mut ident = Vec::new();
-                while i < len {
-                    let c = bytes[i];
-                    i += 1;
-                    if c == b'`' {
-                        if bytes.get(i) == Some(&b'`') {
-                            ident.push(b'`');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    } else {
-                        ident.push(c);
-                    }
+                i += 1; let mut ident = Vec::new(); while i < len {
+                    let c = bytes[i]; i += 1;
+                    if c == b'`' { if bytes.get(i) == Some(&b'`') { ident.push(b'`'); i += 1; } else { break; } } else { ident.push(c); }
                 }
-                if any_kw(&ident, &[b"GET_LOCK", b"RELEASE_LOCK", b"LAST_INSERT_ID"]) {
-                    return true;
-                }
+                if any_kw(&ident, &[b"GET_LOCK", b"RELEASE_LOCK", b"LAST_INSERT_ID"]) { return true; }
                 (prev_kw, lock_st) = (b"", 0);
             }
             b if b.is_ascii_alphanumeric() || b == b'_' => {
-                let start = i;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let tok = &bytes[start..i];
-                if first_kw.is_none() {
-                    first_kw = Some(tok);
-                    if !any_kw(tok, &RO) {
-                        return true;
-                    }
-                }
-                if any_kw(tok, &[b"GET_LOCK", b"RELEASE_LOCK", b"LAST_INSERT_ID"]) {
-                    return true;
-                }
+                let start = i; while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+                let tok = &bytes[start..i]; if first_kw.is_none() { first_kw = Some(tok); if !any_kw(tok, &RO) { return true; } }
+                if any_kw(tok, &[b"GET_LOCK", b"RELEASE_LOCK", b"LAST_INSERT_ID"]) { return true; }
                 has_lock |=
                     prev_kw.eq_ignore_ascii_case(b"FOR") && any_kw(tok, &[b"UPDATE", b"SHARE"]);
-                let nxt = (lock_st > 0 && tok.eq_ignore_ascii_case(LK[lock_st as usize]))
-                    .then_some(lock_st + 1);
-                lock_st = if tok.eq_ignore_ascii_case(b"LOCK") {
-                    1
-                } else {
-                    nxt.unwrap_or(0)
-                };
-                if lock_st == 4 {
-                    (has_lock, lock_st) = (true, 0);
-                }
-                has_analyze |= tok.eq_ignore_ascii_case(b"ANALYZE");
-                has_dml |= any_kw(tok, &[b"INSERT", b"UPDATE", b"DELETE", b"REPLACE"]);
+                let nxt = (lock_st > 0 && tok.eq_ignore_ascii_case(LK[lock_st as usize])).then_some(lock_st + 1);
+                lock_st = if tok.eq_ignore_ascii_case(b"LOCK") { 1 } else { nxt.unwrap_or(0) }; if lock_st == 4 { (has_lock, lock_st) = (true, 0); }
+                has_analyze |= tok.eq_ignore_ascii_case(b"ANALYZE"); has_dml |= any_kw(tok, &[b"INSERT", b"UPDATE", b"DELETE", b"REPLACE"]);
                 prev_kw = tok;
             }
             _ => (prev_kw, lock_st, i) = (b"", 0, i + 1),
         }
     }
     first_kw.is_some_and(|f| {
-        has_lock
-            || (f.eq_ignore_ascii_case(b"WITH") && has_dml)
-            || (f.eq_ignore_ascii_case(b"EXPLAIN") && has_analyze && has_dml)
+        has_lock || (f.eq_ignore_ascii_case(b"WITH") && has_dml) || (f.eq_ignore_ascii_case(b"EXPLAIN") && has_analyze && has_dml)
     })
 }
 
 async fn next_ndjson<T, S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin>(
-    bs: &mut S,
-    buf: &mut NdjsonBuf,
-    eof: &mut bool,
-    chunk_to: Duration,
-    parse: impl FnOnce(&[u8]) -> SdkResult<T>,
+    bs: &mut S, buf: &mut NdjsonBuf, eof: &mut bool, chunk_to: Duration, parse: impl FnOnce(&[u8]) -> SdkResult<T>,
 ) -> Option<SdkResult<T>> {
     loop {
-        if let Some(line) = buf.next_line(*eof) {
-            return Some(parse(line));
-        }
-        if *eof {
-            return None;
-        }
+        if let Some(line) = buf.next_line(*eof) { return Some(parse(line)); }
+        if *eof { return None; }
         let step = match timeout(chunk_to, bs.next()).await {
-            Ok(Some(Ok(c))) => buf.try_push(&c),
-            Ok(Some(Err(e))) => Err(SdkError::Transport(e)),
-            Ok(None) => {
-                *eof = true;
-                continue;
-            }
-            Err(_) => Err(SdkError::Protocol(
-                "query_stream body chunk timed out".into(),
-            )),
-        };
-        if let Err(e) = step {
-            *eof = true;
-            return Some(Err(e));
-        }
+            Ok(Some(Ok(c))) => buf.try_push(&c), Ok(Some(Err(e))) => Err(SdkError::Transport(e)), Ok(None) => { *eof = true; continue; }
+            Err(_) => Err(SdkError::Protocol("query_stream body chunk timed out".into())),
+        }; if let Err(e) = step { *eof = true; return Some(Err(e)); }
     }
 }
 
@@ -560,258 +326,116 @@ impl SimpleDbClient {
         pub async fn admin_kill_txn(&self, tx_id: &str) -> SdkResult<Value> => self.admin_req(Method::POST, &format!("/v1/admin/diagnostics/txns/{}/kill", encode_path_segment(tx_id)), None, false).await;
     }
     async fn failover<'a, T, F: FnMut(&'a str, bool) -> Fut, Fut: Future<Output = SdkResult<T>>>(
-        &'a self,
-        ro: bool,
-        pref: ReadPreference,
-        proto_failover: bool,
-        mut f: F,
+        &'a self, ro: bool, pref: ReadPreference, proto_failover: bool, mut f: F,
     ) -> SdkResult<T> {
         let base = self.0.2.base_url.as_str();
-        let cands = if ro && !self.0.3.2.is_empty() {
-            self.0.3.candidates(base, pref)
-        } else {
-            vec![(None, base)]
-        };
+        let cands = if ro && !self.0.3.2.is_empty() { self.0.3.candidates(base, pref) } else { vec![(None, base)] };
         for (pos, &(rep_idx, url)) in cands.iter().enumerate() {
             let is_last = pos + 1 == cands.len();
             // BUG-123: try failing/stale replica once before immediate sibling/primary failover.
             match f(url, !(rep_idx.is_some() && !is_last)).await {
-                Ok(v) => {
-                    if let Some(idx) = rep_idx {
-                        self.0.3.3[idx].store(0, Ordering::Release);
-                    }
-                    return Ok(v);
-                }
+                Ok(v) => { if let Some(idx) = rep_idx { self.0.3.3[idx].store(0, Ordering::Release); } return Ok(v); }
                 Err(e) => {
-                    let is_transient = matches!(
-                        e,
-                        SdkError::Transport(_)
-                            | SdkError::Server {
-                                http_status: 429 | 502..=504,
-                                ..
-                            }
-                    );
+                    let is_transient = matches!(e, SdkError::Transport(_) | SdkError::Server { http_status: 429 | 502..=504,.. });
                     let fail = is_transient || (proto_failover && matches!(e, SdkError::Protocol(_)));
-                    let Some(idx) = rep_idx.filter(|_| fail) else {
-                        return Err(e);
-                    };
-                    let keep_healthy = matches!(
-                        &e,
-                        SdkError::Server { http_status: 429, .. }
-                    ) || matches!(
-                        &e,
-                        SdkError::Server { http_status: 503, message, .. }
+                    let Some(idx) = rep_idx.filter(|_| fail) else { return Err(e); };
+                    let keep_healthy = matches!(&e, SdkError::Server { http_status: 429,.. }) || matches!(
+                        &e, SdkError::Server { http_status: 503, message, .. }
                             if message.to_ascii_lowercase().contains("replica stale")
-                    );
-                    if !keep_healthy {
-                        self.0.3.mark_unhealthy(idx);
-                    }
-                    if is_last {
-                        return Err(e);
-                    }
+                    ); if !keep_healthy { self.0.3.mark_unhealthy(idx); }
+                    if is_last { return Err(e); }
                 }
             }
         }
         Err(SdkError::Protocol("exhausted read endpoints".into()))
     }
     async fn send_req<T: for<'de> Deserialize<'de>>(
-        &self,
-        base: &str,
-        method: Method,
-        path: &str,
-        headers: HeaderMap,
-        body: Option<Bytes>,
-        allow_retry: bool,
+        &self, base: &str, method: Method, path: &str, headers: HeaderMap, body: Option<Bytes>, allow_retry: bool,
     ) -> SdkResult<T> {
-        let (url, mut attempt) = (format!("{base}{path}"), 0u32);
-        loop {
-            let mut rb = self
-                .0
-                .0
-                .request(method.clone(), &url)
-                .headers(headers.clone());
-            if let Some(ref b) = body {
-                rb = rb.header(CONTENT_TYPE, "application/json").body(b.clone());
-            }
+        let (url, mut attempt) = (format!("{base}{path}"), 0u32); loop {
+            let mut rb = self.0.0.request(method.clone(), &url).headers(headers.clone());
+            if let Some(ref b) = body { rb = rb.header(CONTENT_TYPE, "application/json").body(b.clone()); }
             let (err, ra) = match rb.send().await {
                 Ok(resp) => {
-                    let (st, ra) = (
-                        resp.status().as_u16(),
-                        hdr_u64(resp.headers(), "retry-after"),
-                    );
-                    let (has_wm, is_dist) = self.observe_headers(resp.headers());
-                    let is_ok = (200..300).contains(&st);
-                    let cap = if is_ok { MAX_NDJSON_BUF_BYTES } else { 64 << 10 };
-                    match read_resp_bounded(resp, cap, !is_ok).await {
+                    let (st, ra) = (resp.status().as_u16(), hdr_u64(resp.headers(), "retry-after"));
+                    let (has_wm, is_dist) = self.observe_headers(resp.headers()); let is_ok = (200..300).contains(&st);
+                    let cap = if is_ok { MAX_NDJSON_BUF_BYTES } else { 64 << 10 }; match read_resp_bounded(resp, cap, !is_ok).await {
                         Ok(raw) if is_ok => {
-                            let dec = serde_json::from_slice(&raw)
-                                .map_err(|e| proto_err(&format!("decode {path}"), e))?;
-                            if !has_wm
-                                && !is_dist
-                                && WM_PATHS.contains(&path)
-                                && let Ok(w) = serde_json::from_slice::<Wm>(&raw)
-                            {
-                                self.observe_lsn(w.lsn);
-                            }
+                            let dec = serde_json::from_slice(&raw).map_err(|e| proto_err(&format!("decode {path}"), e))?; if !has_wm && !is_dist
+                                && WM_PATHS.contains(&path) && let Ok(w) = serde_json::from_slice::<Wm>(&raw)
+                            { self.observe_lsn(w.lsn); }
                             return Ok(dec);
                         }
-                        Ok(raw) => (parse_server_error(st, &raw), ra),
-                        Err(e) => (e, ra),
+                        Ok(raw) => (parse_server_error(st, &raw), ra), Err(e) => (e, ra),
                     }
                 }
                 Err(e) => (SdkError::Transport(e), None),
-            };
-            if !allow_retry || attempt >= self.0.2.retry.max_retries || !err.is_retryable() {
-                return Err(err);
-            }
-            sleep(self.0.2.retry.delay_for(attempt, ra)).await;
-            attempt += 1;
+            }; if !allow_retry || attempt >= self.0.2.retry.max_retries || !err.is_retryable() { return Err(err); }
+            sleep(self.0.2.retry.delay_for(attempt, ra)).await; attempt += 1;
         }
     }
     async fn post<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        h: HeaderMap,
-        body: &impl Serialize,
-        ro: Option<ReadPreference>,
-        retry: bool,
+        &self, path: &str, h: HeaderMap, body: &impl Serialize, ro: Option<ReadPreference>, retry: bool,
     ) -> SdkResult<T> {
         let raw = encode_json(path, body)?;
-        let Some(pref) = ro else {
-            return self
-                .send_req(&self.0.2.base_url, Method::POST, path, h, Some(raw), retry)
-                .await;
-        };
+        let Some(pref) = ro else { return self.send_req(&self.0.2.base_url, Method::POST, path, h, Some(raw), retry).await; };
         self.failover(true, pref, false, |base, tr| {
-            let (h, raw) = (h.clone(), raw.clone());
-            async move {
-                self.send_req(base, Method::POST, path, h, Some(raw), retry && tr)
-                    .await
-            }
-        })
-        .await
+            let (h, raw) = (h.clone(), raw.clone()); async move { self.send_req(base, Method::POST, path, h, Some(raw), retry && tr).await }
+        }).await
     }
     pub async fn query_stream(&self, sql: &str, params: Vec<Datum>) -> SdkResult<QueryStream> {
-        let h = self.base_headers(None, None, None, true)?;
-        let raw = encode_json("/v1/query/stream", &wire_stmt(sql, &params, None))?;
+        let h = self.base_headers(None, None, None, true)?; let raw = encode_json("/v1/query/stream", &wire_stmt(sql, &params, None))?;
         let to = self.0.2.request_timeout;
-        fn to_err(m: &'static str) -> impl FnOnce(tokio::time::error::Elapsed) -> SdkError {
-            move |_| SdkError::Protocol(m.into())
-        }
+        fn to_err(m: &'static str) -> impl FnOnce(tokio::time::error::Elapsed) -> SdkError { move |_| SdkError::Protocol(m.into()) }
         // BUG-87 + BUG-123 + BUG-137: bounded header/error-body timeout + replica failover.
-        let resp = self
-            .failover(
-                !looks_like_write(sql),
-                self.0.2.read_preference,
-                true,
-                |base, _| {
-                    let (h, raw) = (h.clone(), raw.clone());
-                    async move {
-                        let u = format!("{base}/v1/query/stream");
-                        let req = self
-                            .0
-                            .1
-                            .post(u)
-                            .headers(h)
-                            .header(CONTENT_TYPE, "application/json");
-                        let resp = timeout(to, req.body(raw).send())
-                            .await
-                            .map_err(to_err("query_stream response header timed out"))??;
-                        let st = resp.status().as_u16();
-                        if (200..300).contains(&st) {
-                            return Ok(resp);
-                        }
-                        let body = timeout(to, read_resp_bounded(resp, 64 << 10, true))
-                            .await
-                            .map_err(to_err("query_stream error body timed out"))??;
+        let resp = self.failover(
+                !looks_like_write(sql), self.0.2.read_preference, true, |base, _| {
+                    let (h, raw) = (h.clone(), raw.clone()); async move {
+                        let u = format!("{base}/v1/query/stream"); let req = self.0.1.post(u).headers(h).header(CONTENT_TYPE, "application/json");
+                        let resp = timeout(to, req.body(raw).send()).await.map_err(to_err("query_stream response header timed out"))??;
+                        let st = resp.status().as_u16(); if (200..300).contains(&st) { return Ok(resp); }
+                        let body = timeout(to, read_resp_bounded(resp, 64 << 10, true)).await.map_err(to_err("query_stream error body timed out"))??;
                         Err(parse_server_error(st, &body))
                     }
                 },
-            )
-            .await?;
+            ).await?;
         // SRV-P1-2: Observe distributed headers and avoid poisoning last_lsn.
-        let (_, is_dist) = self.observe_headers(resp.headers());
-        let (mut bs, mut buf, mut eof) = (resp.bytes_stream(), NdjsonBuf::default(), false);
+        let (_, is_dist) = self.observe_headers(resp.headers()); let (mut bs, mut buf, mut eof) = (resp.bytes_stream(), NdjsonBuf::default(), false);
         let hdr_fut = next_ndjson(&mut bs, &mut buf, &mut eof, to, |l| {
-            serde_json::from_slice::<StreamHeader>(l)
-                .map_err(|e| proto_err("decode NDJSON header", e))
-        });
-        let header = timeout(to, hdr_fut)
-            .await
-            .map_err(to_err("query_stream NDJSON header timed out"))?
+            serde_json::from_slice::<StreamHeader>(l).map_err(|e| proto_err("decode NDJSON header", e))
+        }); let header = timeout(to, hdr_fut).await.map_err(to_err("query_stream NDJSON header timed out"))?
             .ok_or_else(|| SdkError::Protocol("empty NDJSON stream".into()))??;
-        if !is_dist {
-            self.observe_lsn(header.lsn);
-        }
+        if !is_dist { self.observe_lsn(header.lsn); }
         let rows = futures::stream::unfold(
-            (bs, buf, eof),
-            move |(mut bs, mut buf, mut eof)| async move {
-                let item =
-                    next_ndjson(&mut bs, &mut buf, &mut eof, to, decode_response_row_bytes).await?;
-                Some((item, (bs, buf, eof)))
+            (bs, buf, eof), move |(mut bs, mut buf, mut eof)| async move {
+                let item = next_ndjson(&mut bs, &mut buf, &mut eof, to, decode_response_row_bytes).await?; Some((item, (bs, buf, eof)))
             },
-        )
-        .fuse();
-        Ok(QueryStream {
-            header,
-            rows: Box::pin(rows),
-        })
+        ).fuse(); Ok(QueryStream { header, rows: Box::pin(rows) })
     }
     pub async fn transaction<
-        T,
-        F: FnMut(TransactionHandle) -> Fut,
-        Fut: Future<Output = SdkResult<(TransactionHandle, T)>>,
-    >(
-        &self,
-        opts: TxOptions,
-        mut f: F,
-    ) -> SdkResult<T> {
+        T, F: FnMut(TransactionHandle) -> Fut, Fut: Future<Output = SdkResult<(TransactionHandle, T)>>,
+    >(&self, opts: TxOptions, mut f: F) -> SdkResult<T> {
         struct Guard(SimpleDbClient, String, HeaderMap, Arc<AtomicBool>);
         impl Drop for Guard {
             fns! { fn drop(&mut self) => if !self.3.swap(true, Ordering::SeqCst) { spawn_rollback(self.0.clone(), self.1.clone(), self.2.clone()); }; }
         }
-        let mut attempt = 0u32;
-        loop {
-            let more = attempt < self.0.2.retry.max_retries;
-            let mut tx = self.begin_tx(opts.clone()).await?;
-            tx.6 = true;
-            let (tx_id, tx_h) = (tx.1.clone(), tx.tx_headers()?);
-            let guard = Guard(self.clone(), tx_id.clone(), tx_h.clone(), tx.5.clone());
-            let (err, can_retry) = match f(tx).await {
+        let mut attempt = 0u32; loop {
+            let more = attempt < self.0.2.retry.max_retries; let mut tx = self.begin_tx(opts.clone()).await?;
+            tx.6 = true; let (tx_id, tx_h) = (tx.1.clone(), tx.tx_headers()?);
+            let guard = Guard(self.clone(), tx_id.clone(), tx_h.clone(), tx.5.clone()); let (err, can_retry) = match f(tx).await {
                 Ok((tx, val)) => match tx.commit().await {
-                    Ok(_) => return Ok(val),
-                    Err(e) => {
+                    Ok(_) => return Ok(val), Err(e) => {
                         let retry = more && e.is_safe_to_retry_after_commit();
-                        let ambig = matches!(
-                            e,
-                            SdkError::Transport(_)
-                                | SdkError::Server {
-                                    http_status: 404 | 502..=504,
-                                    ..
-                                }
-                        );
-                        if !retry && ambig {
-                            guard.3.store(true, Ordering::SeqCst);
-                        }
+                        let ambig = matches!(e, SdkError::Transport(_) | SdkError::Server { http_status: 404 | 502..=504,.. });
+                        if !retry && ambig { guard.3.store(true, Ordering::SeqCst); }
                         (e, retry)
                     }
-                },
-                Err(e) => {
-                    let r = more && e.is_retryable();
-                    (e, r)
-                }
-            };
-            if !guard.3.swap(true, Ordering::SeqCst) {
-                let b = json!({ "tx_id": tx_id });
-                let _ = self
-                    .post::<Value>("/v1/tx/rollback", tx_h, &b, None, false)
-                    .await;
+                }, Err(e) => { let r = more && e.is_retryable(); (e, r) }
+            }; if !guard.3.swap(true, Ordering::SeqCst) {
+                let b = json!({ "tx_id": tx_id }); let _ = self.post::<Value>("/v1/tx/rollback", tx_h, &b, None, false).await;
             }
-            if !can_retry {
-                return Err(err);
-            }
-            sleep(self.0.2.retry.delay_for(attempt, None)).await;
-            attempt += 1;
+            if !can_retry { return Err(err); }
+            sleep(self.0.2.retry.delay_for(attempt, None)).await; attempt += 1;
         }
     }
 }
@@ -824,22 +448,11 @@ impl NdjsonBuf {
     }
     pub fn next_line(&mut self, eof: bool) -> Option<&[u8]> {
         loop {
-            let (s, scan) = (self.1, self.2.max(self.1));
-            let (mut end, next) = match self.0[scan..].iter().position(|&b| b == b'\n') {
-                Some(rel) => (scan + rel, scan + rel + 1),
-                None if eof && s < self.0.len() => (self.0.len(), self.0.len()),
-                None => {
-                    self.2 = self.0.len();
-                    return None;
-                }
-            };
-            (self.1, self.2) = (next, next);
-            while end > s && matches!(self.0[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
-                end -= 1;
-            }
-            if end > s {
-                return Some(&self.0[s..end]);
-            }
+            let (s, scan) = (self.1, self.2.max(self.1)); let (mut end, next) = match self.0[scan..].iter().position(|&b| b == b'\n') {
+                Some(rel) => (scan + rel, scan + rel + 1), None if eof && s < self.0.len() => (self.0.len(), self.0.len()),
+                None => { self.2 = self.0.len(); return None; }
+            }; (self.1, self.2) = (next, next); while end > s && matches!(self.0[end - 1], b'\n' | b'\r' | b' ' | b'\t') { end -= 1; }
+            if end > s { return Some(&self.0[s..end]); }
         }
     }
 }
@@ -854,58 +467,22 @@ impl TransactionHandle {
         pub async fn rollback(self) -> SdkResult<()> => { self.5.store(true, Ordering::SeqCst); let _: Value = self.0.post("/v1/tx/rollback", self.tx_headers()?, &json!({ "tx_id": self.1 }), None, false).await?; Ok(()) };
     }
     pub async fn commit(self) -> SdkResult<Lsn> {
-        let mut h = self.tx_headers()?;
-        try_set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string())?;
-        let body = json!({ "tx_id": self.1, "durability": self.4 });
-        let (mut attempt, mut prior_ambig) = (0u32, None);
-        loop {
-            let more = attempt < self.0.0.2.retry.max_retries;
-            let res: SdkResult<CommitTxResp> = self
-                .0
-                .post("/v1/tx/commit", h.clone(), &body, None, false)
-                .await;
+        let mut h = self.tx_headers()?; try_set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string())?;
+        let body = json!({ "tx_id": self.1, "durability": self.4 }); let (mut attempt, mut prior_ambig) = (0u32, None); loop {
+            let more = attempt < self.0.0.2.retry.max_retries; let res: SdkResult<CommitTxResp> = self
+                .0.post("/v1/tx/commit", h.clone(), &body, None, false).await;
             match res {
-                Ok(r) => {
-                    self.5.store(true, Ordering::SeqCst);
-                    return Ok(r.commit_lsn);
-                }
+                Ok(r) => { self.5.store(true, Ordering::SeqCst); return Ok(r.commit_lsn); }
                 Err(e) => {
-                    let ambig = matches!(
-                        e,
-                        SdkError::Transport(_)
-                            | SdkError::Server {
-                                http_status: 502..=504,
-                                ..
-                            }
-                    );
-                    let is_429 = matches!(
-                        e,
-                        SdkError::Server {
-                            http_status: 429,
-                            ..
-                        }
-                    );
-                    let is_404 = matches!(
-                        e,
-                        SdkError::Server {
-                            http_status: 404,
-                            ..
-                        }
-                    );
-                    if ambig {
-                        prior_ambig = Some(e);
-                        if !more {
-                            self.5.store(true, Ordering::SeqCst);
-                            return Err(prior_ambig.unwrap());
-                        }
+                    let ambig = matches!(e, SdkError::Transport(_) | SdkError::Server { http_status: 502..=504,.. });
+                    let is_429 = matches!(e, SdkError::Server { http_status: 429,.. });
+                    let is_404 = matches!(e, SdkError::Server { http_status: 404,.. }); if ambig {
+                        prior_ambig = Some(e); if !more { self.5.store(true, Ordering::SeqCst); return Err(prior_ambig.unwrap()); }
                     } else if !is_429 || !more {
-                        if prior_ambig.is_some() || is_404 {
-                            self.5.store(true, Ordering::SeqCst);
-                        }
+                        if prior_ambig.is_some() || is_404 { self.5.store(true, Ordering::SeqCst); }
                         return Err(prior_ambig.unwrap_or(e));
                     }
-                    sleep(self.0.0.2.retry.delay_for(attempt, None)).await;
-                    attempt += 1;
+                    sleep(self.0.0.2.retry.delay_for(attempt, None)).await; attempt += 1;
                 }
             }
         }
@@ -920,69 +497,35 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
     async fn spawn_http_stub(status: &'static str, body: &'static str) -> String {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = l.local_addr().unwrap(); tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { break };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf).await;
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = s.write_all(resp.as_bytes()).await;
+                let Ok((mut s, _)) = l.accept().await else { break }; tokio::spawn(async move {
+                    let mut buf = [0u8; 4096]; let _ = s.read(&mut buf).await; let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()
+                    ); let _ = s.write_all(resp.as_bytes()).await;
                 });
             }
-        });
-        format!("http://{addr}")
+        }); format!("http://{addr}")
     }
-
     #[tokio::test]
     async fn r2_sdk_failover_handles_429_502_504_on_replicas() {
         let rep_429 = spawn_http_stub(
-            "429 Too Many Requests",
-            r#"{"error":{"code":1205,"sql_state":"HY000","message":"rate limited","retryable":true}}"#,
-        )
-        .await;
-        let rep_502 = spawn_http_stub(
-            "502 Bad Gateway",
-            r#"{"error":{"code":1105,"sql_state":"HY000","message":"bad gateway","retryable":true}}"#,
-        )
-        .await;
-        let primary = spawn_http_stub(
-            "200 OK",
-            r#"{"columns":[{"name":"x","type":"INT"}],"rows":[[42]],"rows_affected":0,"lsn":7,"node_role":"primary","execution_ms":0.1}"#,
-        )
-        .await;
-
-        let cli = SimpleDbClient::builder(&primary)
-            .replicas([rep_429, rep_502])
-            .read_preference(ReadPreference::ReplicaPrefer)
-            .build()
-            .unwrap();
-        let res = cli.query("SELECT 42", vec![]).await.unwrap();
-        assert_eq!(res.rows, vec![vec![Datum::Int64(42)]]);
+            "429 Too Many Requests", r#"{"error":{"code":1205,"sql_state":"HY000","message":"rate limited","retryable":true}}"#,
+        ).await;
+        let rep_502 = spawn_http_stub("502 Bad Gateway", r#"{"error":{"code":1105,"sql_state":"HY000","message":"bad gateway","retryable":true}}"#)
+        .await; let primary = spawn_http_stub(
+            "200 OK", r#"{"columns":[{"name":"x","type":"INT"}],"rows":[[42]],"rows_affected":0,"lsn":7,"node_role":"primary","execution_ms":0.1}"#,
+        ).await; let cli = SimpleDbClient::builder(&primary).replicas([rep_429, rep_502])
+            .read_preference(ReadPreference::ReplicaPrefer).build().unwrap();
+        let res = cli.query("SELECT 42", vec![]).await.unwrap(); assert_eq!(res.rows, vec![vec![Datum::Int64(42)]]);
         // Replica 0 (HTTP 429) stays healthy; replica 1 (HTTP 502) is marked unhealthy.
-        assert_eq!(cli.0.3.3[0].load(Ordering::Acquire), 0);
-        assert!(cli.0.3.3[1].load(Ordering::Acquire) > 0);
+        assert_eq!(cli.0.3.3[0].load(Ordering::Acquire), 0); assert!(cli.0.3.3[1].load(Ordering::Acquire) > 0);
     }
-
     #[test]
     fn r3_sdk_looks_like_write_backtick_quoted_writer_functions() {
-        for sql in [
-            "SELECT `GET_LOCK`('a', 0)",
-            "SELECT `release_lock`('a')",
-            "SELECT `LAST_INSERT_ID`()",
-            "SELECT `get_lock`('k', 1) FROM dual",
-        ] {
-            assert!(
-                looks_like_write(sql),
-                "SDK must route `{sql}` to primary (looks_like_write == true)"
-            );
+        for sql in ["SELECT `GET_LOCK`('a', 0)", "SELECT `release_lock`('a')", "SELECT `LAST_INSERT_ID`()", "SELECT `get_lock`('k', 1) FROM dual"] {
+            assert!(looks_like_write(sql), "SDK must route `{sql}` to primary (looks_like_write == true)");
         }
         assert!(!looks_like_write("SELECT `id`, `name` FROM `users` WHERE `id` = 1"));
     }

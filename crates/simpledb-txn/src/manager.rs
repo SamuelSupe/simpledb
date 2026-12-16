@@ -4,14 +4,9 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::Serialize;
-use simpledb_common::codec::{
-    decode_idem_value, encode_idem_key, encode_idem_value, is_idem_value_expired,
-};
+use simpledb_common::codec::{decode_idem_value, encode_idem_key, encode_idem_value, is_idem_value_expired};
 use simpledb_common::config::TxnConfig;
-use simpledb_common::{
-    DEFAULT_TENANT_ID, DbError, DbResult, Durability, IsolationLevel, Lsn, TenantContext, TenantId,
-    TxId, TxToken, now_unix_ms,
-};
+use simpledb_common::{DEFAULT_TENANT_ID, DbError, DbResult, Durability, IsolationLevel, Lsn, TenantContext, TenantId, TxId, TxToken, now_unix_ms};
 use simpledb_storage::{ElrReleaseFn, StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -19,145 +14,62 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use uuid::Uuid;
-
 const SNAP_SHARDS: usize = 64;
 const SLOW_QUOTA_BIT: usize = SNAP_SHARDS;
 type ActiveTxEntry = (TenantId, Arc<ActiveTxnMeta>, Arc<Mutex<Transaction>>);
 static NEXT_SNAP_SHARD: AtomicUsize = AtomicUsize::new(0);
-thread_local! {
-    static TLS_SNAP_SHARD: usize =
-        NEXT_SNAP_SHARD.fetch_add(1, Ordering::Relaxed) & (SNAP_SHARDS - 1);
-}
+thread_local! { static TLS_SNAP_SHARD: usize = NEXT_SNAP_SHARD.fetch_add(1, Ordering::Relaxed) & (SNAP_SHARDS - 1); }
 #[inline]
-fn tls_snap_shard() -> usize {
-    TLS_SNAP_SHARD.with(|&s| s)
-}
+fn tls_snap_shard() -> usize { TLS_SNAP_SHARD.with(|&s| s) }
 #[inline]
-fn dec_atomic(c: &AtomicU32) {
-    let _ = c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1));
-}
+fn dec_atomic(c: &AtomicU32) { let _ = c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)); }
 #[inline]
-fn min_opt(a: Option<Lsn>, b: Option<Lsn>) -> Option<Lsn> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-    }
+fn min_opt(a: Option<Lsn>, b: Option<Lsn>) -> Option<Lsn> { match (a, b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) } }
+fn with_cnt<R>(m: &DashMap<TenantId, AtomicU32>, tid: TenantId, f: impl FnOnce(&AtomicU32) -> R) -> R {
+    if let Some(c) = m.get(&tid) { f(&c) } else { f(&m.entry(tid).or_insert_with(|| AtomicU32::new(0))) }
 }
-fn with_cnt<R>(
-    m: &DashMap<TenantId, AtomicU32>,
-    tid: TenantId,
-    f: impl FnOnce(&AtomicU32) -> R,
-) -> R {
-    if let Some(c) = m.get(&tid) {
-        f(&c)
-    } else {
-        f(&m.entry(tid).or_insert_with(|| AtomicU32::new(0)))
-    }
-}
-
 #[derive(Default)]
-struct SnapBucket {
-    fast_ts: Lsn,
-    fast_cnt: usize,
-    overflow: BTreeMap<Lsn, usize>,
-}
+struct SnapBucket { fast_ts: Lsn, fast_cnt: usize, overflow: BTreeMap<Lsn, usize> }
 impl SnapBucket {
     #[inline]
     fn upd(&mut self, ts: Lsn, add: bool) {
         if add {
-            if self.fast_cnt == 0 {
-                (self.fast_ts, self.fast_cnt) = (ts, 1);
-            } else if self.fast_ts == ts {
-                self.fast_cnt += 1;
-            } else {
-                *self.overflow.entry(ts).or_insert(0) += 1;
-            }
-        } else if self.fast_cnt > 0 && self.fast_ts == ts {
-            self.fast_cnt -= 1;
-        } else if let Some(c) = self.overflow.get_mut(&ts) {
-            if *c <= 1 {
-                self.overflow.remove(&ts);
-            } else {
-                *c -= 1;
-            }
+            if self.fast_cnt == 0 { (self.fast_ts, self.fast_cnt) = (ts, 1); } else if self.fast_ts == ts { self.fast_cnt += 1; } else { *self.overflow.entry(ts).or_insert(0) += 1; }
+        } else if self.fast_cnt > 0 && self.fast_ts == ts { self.fast_cnt -= 1; } else if let Some(c) = self.overflow.get_mut(&ts) {
+            if *c <= 1 { self.overflow.remove(&ts); } else { *c -= 1; }
         }
     }
     #[inline]
-    fn min_ts(&self) -> Option<Lsn> {
-        let fast = (self.fast_cnt > 0).then_some(self.fast_ts);
-        min_opt(fast, self.overflow.keys().next().copied())
-    }
+    fn min_ts(&self) -> Option<Lsn> { let fast = (self.fast_cnt > 0).then_some(self.fast_ts); min_opt(fast, self.overflow.keys().next().copied()) }
 }
-
 #[derive(Default)]
-struct ShardSnaps {
-    ro: SnapBucket,
-    rw: SnapBucket,
-    default_rw: SnapBucket,
-    tenant_rw: HashMap<TenantId, SnapBucket>,
-}
-
+struct ShardSnaps { ro: SnapBucket, rw: SnapBucket, default_rw: SnapBucket, tenant_rw: HashMap<TenantId, SnapBucket> }
 #[repr(align(64))]
 #[derive(Default)]
-struct SnapShard {
-    gate: SyncRwLock<()>,
-    snaps: SyncMutex<ShardSnaps>,
-    default_tx_cnt: AtomicU32,
-    default_rw_tx_cnt: AtomicU32,
-}
-
+struct SnapShard { gate: SyncRwLock<()>, snaps: SyncMutex<ShardSnaps>, default_tx_cnt: AtomicU32, default_rw_tx_cnt: AtomicU32 }
 #[derive(Clone, Copy)]
-pub(crate) struct TxTrack(
-    pub TenantId,
-    pub TxId,
-    pub Lsn,
-    pub bool,
-    pub bool,
-    pub usize,
-);
-
+pub(crate) struct TxTrack(pub TenantId, pub TxId, pub Lsn, pub bool, pub bool, pub usize);
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveTxnInfo {
-    pub tx_id: TxId,
-    pub tenant_id: TenantId,
-    pub read_ts: Lsn,
-    pub isolation: IsolationLevel,
-    pub read_only: bool,
-    pub held_locks: usize,
-    pub staged_writes: usize,
-    pub age_ms: u64,
-    pub idle_ms: u64,
+    pub tx_id: TxId, pub tenant_id: TenantId, pub read_ts: Lsn, pub isolation: IsolationLevel,
+    pub read_only: bool, pub held_locks: usize, pub staged_writes: usize, pub age_ms: u64, pub idle_ms: u64,
 }
-
 pub(crate) struct TxnManagerInner {
-    cell_id: String,
-    cfg: TxnConfig,
-    engine: Arc<dyn StorageEngine>,
-    lock_mgr: Arc<LockManager>,
-    active_txns: DashMap<TxId, ActiveTxEntry>,
-    tenant_tx_counts: DashMap<TenantId, AtomicU32>,
-    tenant_rw_tx_counts: DashMap<TenantId, AtomicU32>,
-    tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
-    default_quota_mu: SyncMutex<()>,
-    default_slow_active: AtomicU32,
-    snap_gate: SyncRwLock<()>,
-    snap_shards: [SnapShard; SNAP_SHARDS],
-    ephemeral_prefix: u64,
-    ephemeral_seq: AtomicU64,
+    cell_id: String, cfg: TxnConfig, engine: Arc<dyn StorageEngine>, lock_mgr: Arc<LockManager>,
+    active_txns: DashMap<TxId, ActiveTxEntry>, tenant_tx_counts: DashMap<TenantId, AtomicU32>,
+    tenant_rw_tx_counts: DashMap<TenantId, AtomicU32>, tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
+    default_quota_mu: SyncMutex<()>, default_slow_active: AtomicU32, snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
+    ephemeral_prefix: u64, ephemeral_seq: AtomicU64,
 }
-
 macro_rules! mgr_fns {
-    ($s:ident;) => {};
-    ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+    ($s:ident;) => {}; ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
         #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
         mgr_fns!($s; $($rest)*);
-    };
-    ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
         $v async fn $n(&$s $(, $a: $t)*) -> $r { $b }
         mgr_fns!($s; $($rest)*);
     };
 }
-
 type CommitOpt = Option<(Durability, DbResult<TxCommitPayload>)>;
 
 impl TxnManagerInner {
@@ -171,193 +83,81 @@ impl TxnManagerInner {
     }
     fn inc_quota(&self, t: &TenantContext, ro: bool, bypass: bool, shard: usize) -> DbResult<bool> {
         let (tid, quota) = (t.tenant_id, t.quota.max_active_txns);
-        let over = || {
-            DbError::RateLimited(format!(
-                "tenant '{}' active transaction limit ({quota}) exceeded",
-                t.tenant_slug
-            ))
-        };
+        let over = || { DbError::RateLimited(format!("tenant '{}' active transaction limit ({quota}) exceeded", t.tenant_slug)) };
         let inc_cap = |c: &AtomicU32, cap: u32| {
-            if bypass {
-                c.fetch_add(1, Ordering::AcqRel);
-                true
-            } else {
-                c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                    (v < cap).then_some(v + 1)
-                })
-                .is_ok()
+            if bypass { c.fetch_add(1, Ordering::AcqRel); true } else {
+                c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| { (v < cap).then_some(v + 1) }).is_ok()
             }
-        };
-        let mut slow = false;
-        if tid == DEFAULT_TENANT_ID {
-            let sh = &self.snap_shards[shard];
-            if bypass {
-                sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
-            } else {
-                let fast = quota / (SNAP_SHARDS as u32);
-                let fast_ok = fast > 0 && {
-                    let _g = sh.gate.read();
-                    self.default_slow_active.load(Ordering::Acquire) == 0
-                        && inc_cap(&sh.default_tx_cnt, fast)
-                };
-                if !fast_ok {
+        }; let mut slow = false; if tid == DEFAULT_TENANT_ID {
+            let sh = &self.snap_shards[shard]; if bypass { sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel); } else {
+                let fast = quota / (SNAP_SHARDS as u32); let fast_ok = fast > 0 && {
+                    let _g = sh.gate.read(); self.default_slow_active.load(Ordering::Acquire) == 0 && inc_cap(&sh.default_tx_cnt, fast)
+                }; if !fast_ok {
                     let _qg = self.default_quota_mu.lock();
-                    if self.default_slow_active.fetch_add(1, Ordering::AcqRel) == 0 {
-                        for s in &self.snap_shards {
-                            drop(s.gate.write());
-                        }
-                    }
-                    if self.tenant_count(tid, false) >= quota {
-                        self.default_slow_active.fetch_sub(1, Ordering::Release);
-                        return Err(over());
-                    }
-                    sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
-                    slow = true;
+                    if self.default_slow_active.fetch_add(1, Ordering::AcqRel) == 0 { for s in &self.snap_shards { drop(s.gate.write()); } }
+                    if self.tenant_count(tid, false) >= quota { self.default_slow_active.fetch_sub(1, Ordering::Release); return Err(over()); }
+                    sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel); slow = true;
                 }
             }
-            if !ro {
-                sh.default_rw_tx_cnt.fetch_add(1, Ordering::AcqRel);
-            }
+            if !ro { sh.default_rw_tx_cnt.fetch_add(1, Ordering::AcqRel); }
         } else {
-            if !with_cnt(&self.tenant_tx_counts, tid, |c| inc_cap(c, quota)) {
-                return Err(over());
-            }
-            if !ro {
-                with_cnt(&self.tenant_rw_tx_counts, tid, |c| {
-                    c.fetch_add(1, Ordering::AcqRel)
-                });
-            }
+            if !with_cnt(&self.tenant_tx_counts, tid, |c| inc_cap(c, quota)) { return Err(over()); }
+            if !ro { with_cnt(&self.tenant_rw_tx_counts, tid, |c| { c.fetch_add(1, Ordering::AcqRel) }); }
         }
         Ok(slow)
     }
     fn prepare_commit(
-        self: &Arc<Self>,
-        tx: &mut Transaction,
-        interactive: bool,
-        commit: Option<(Durability, Option<(String, Bytes)>)>,
+        self: &Arc<Self>, tx: &mut Transaction, interactive: bool, commit: Option<(Durability, Option<(String, Bytes)>)>,
     ) -> (TxTrack, Lsn, LockGuard, TrackGuard, CommitOpt) {
-        let (t, max_rts) = (
-            tx.track(interactive),
-            tx.max_observed_read_ts().max(tx.read_ts),
-        );
-        let lg = LockGuard(self.lock_mgr.clone(), t.1, tx.drain_held_locks());
-        let tg = TrackGuard(self.clone(), t);
+        let (t, max_rts) = (tx.track(interactive), tx.max_observed_read_ts().max(tx.read_ts));
+        let lg = LockGuard(self.lock_mgr.clone(), t.1, tx.drain_held_locks()); let tg = TrackGuard(self.clone(), t);
         let pres = commit.map(|(dur, idem)| {
-            let has_w = !tx.write_buffer.is_empty();
-            let eff = (!t.4 && (has_w || !self.engine.is_read_only()))
-                .then_some(idem)
-                .flatten();
+            let has_w = !tx.write_buffer.is_empty(); let eff = (!t.4 && (has_w || !self.engine.is_read_only())).then_some(idem).flatten();
             let p = if has_w && tx.write_buffer.is_spilled() {
-                let stg = eff.map(|(ik, body)| {
-                    let (k, v) = self.encode_idem_op(t.0, &ik, &body);
-                    tx.write_buffer.insert(k, Some(v))
-                });
-                stg.transpose()
-                    .map(|_| TxCommitPayload::Stream(tx.take_write_op_stream()))
-            } else {
-                tx.into_write_ops()
-                    .map(|ops| TxCommitPayload::Batch(ops, eff))
-            };
-            (dur, p)
-        });
-        (t, max_rts, lg, tg, pres)
+                let stg = eff.map(|(ik, body)| { let (k, v) = self.encode_idem_op(t.0, &ik, &body); tx.write_buffer.insert(k, Some(v)) });
+                stg.transpose().map(|_| TxCommitPayload::Stream(tx.take_write_op_stream()))
+            } else { tx.into_write_ops().map(|ops| TxCommitPayload::Batch(ops, eff)) }; (dur, p)
+        }); (t, max_rts, lg, tg, pres)
     }
     // BUG-59c: ELR releases locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
     async fn execute_payload(
-        &self,
-        tid: TenantId,
-        max_rts: Lsn,
-        dur: Durability,
-        payload: TxCommitPayload,
-        mut lg: LockGuard,
-        _tg: TrackGuard,
+        &self, tid: TenantId, max_rts: Lsn, dur: Durability, payload: TxCommitPayload, mut lg: LockGuard, _tg: TrackGuard,
     ) -> DbResult<Lsn> {
-        let on_ord: ElrReleaseFn = Box::new(move || lg.release_now());
-        match payload {
-            TxCommitPayload::Stream(s) => {
-                self.scoped_storage(tid)
-                    .commit_stream_elr(s, dur, Some(on_ord))
-                    .await
-            }
+        let on_ord: ElrReleaseFn = Box::new(move || lg.release_now()); match payload {
+            TxCommitPayload::Stream(s) => { self.scoped_storage(tid).commit_stream_elr(s, dur, Some(on_ord)).await }
             TxCommitPayload::Batch(mut ops, idem) => {
-                if ops.is_empty() && idem.is_none() {
-                    on_ord();
-                    self.engine.ensure_external_read_durable(max_rts).await?;
-                    return Ok(max_rts);
-                }
+                if ops.is_empty() && idem.is_none() { on_ord(); self.engine.ensure_external_read_durable(max_rts).await?; return Ok(max_rts); }
                 if let Some((ik, payload)) = idem {
-                    let (key, value) = self.encode_idem_op(tid, &ik, &payload);
-                    ops.push(WriteOp::Put { key, value });
+                    let (key, value) = self.encode_idem_op(tid, &ik, &payload); ops.push(WriteOp::Put { key, value });
                 }
-                self.scoped_storage(tid)
-                    .commit_ops_elr(ops, dur, Some(on_ord))
-                    .await
+                self.scoped_storage(tid).commit_ops_elr(ops, dur, Some(on_ord)).await
             }
         }
     }
 }
 
-pub struct TxnManager {
-    inner: Arc<TxnManagerInner>,
-}
+pub struct TxnManager { inner: Arc<TxnManagerInner> }
 impl TxnManager {
-    pub fn new(
-        cell_id: impl Into<String>,
-        cfg: TxnConfig,
-        engine: Arc<dyn StorageEngine>,
-    ) -> Arc<Self> {
-        let dir = cfg.spill_dir.as_deref().map(std::path::Path::new);
-        let cleaned = crate::write_buf::cleanup_orphan_spill_files(dir);
-        if cleaned > 0 {
-            tracing::info!(
-                cleaned,
-                "removed orphaned transaction spill files on startup"
-            );
-        }
+    pub fn new(cell_id: impl Into<String>, cfg: TxnConfig, engine: Arc<dyn StorageEngine>) -> Arc<Self> {
+        let dir = cfg.spill_dir.as_deref().map(std::path::Path::new); let cleaned = crate::write_buf::cleanup_orphan_spill_files(dir);
+        if cleaned > 0 { tracing::info!(cleaned, "removed orphaned transaction spill files on startup"); }
         let inner = Arc::new(TxnManagerInner {
-            cell_id: cell_id.into(),
-            cfg: cfg.clone(),
-            engine: engine.clone(),
-            lock_mgr: Arc::new(LockManager::new()),
-            active_txns: DashMap::new(),
-            tenant_tx_counts: DashMap::new(),
-            tenant_rw_tx_counts: DashMap::new(),
-            tenant_write_gates: DashMap::new(),
-            default_quota_mu: SyncMutex::new(()),
-            default_slow_active: AtomicU32::new(0),
-            snap_gate: SyncRwLock::new(()),
-            snap_shards: std::array::from_fn(|_| SnapShard::default()),
-            ephemeral_prefix: Uuid::new_v4().as_u64_pair().0,
-            ephemeral_seq: AtomicU64::new(1),
-        });
-        let mgr = Arc::new(Self { inner });
-        let (weak, bg, ttl) = (
-            Arc::downgrade(&mgr),
-            Arc::downgrade(&mgr),
-            Duration::from_secs(cfg.interactive_tx_idle_ttl_secs.max(5)),
-        );
-        engine.set_snapshot_watermark(Arc::new(move || {
-            weak.upgrade()
-                .map_or(u64::MAX, |m| m.min_active_snapshot_lsn())
-        }));
+            cell_id: cell_id.into(), cfg: cfg.clone(), engine: engine.clone(), lock_mgr: Arc::new(LockManager::new()),
+            active_txns: DashMap::new(), tenant_tx_counts: DashMap::new(), tenant_rw_tx_counts: DashMap::new(), tenant_write_gates: DashMap::new(),
+            default_quota_mu: SyncMutex::new(()), default_slow_active: AtomicU32::new(0),
+            snap_gate: SyncRwLock::new(()), snap_shards: std::array::from_fn(|_| SnapShard::default()),
+            ephemeral_prefix: Uuid::new_v4().as_u64_pair().0, ephemeral_seq: AtomicU64::new(1),
+        }); let mgr = Arc::new(Self { inner });
+        let (weak, bg, ttl) = (Arc::downgrade(&mgr), Arc::downgrade(&mgr), Duration::from_secs(cfg.interactive_tx_idle_ttl_secs.max(5)));
+        engine.set_snapshot_watermark(Arc::new(move || { weak.upgrade().map_or(u64::MAX, |m| m.min_active_snapshot_lsn()) }));
         tokio::spawn(async move {
             let mut tk = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                tk.tick().await;
-                let Some(m) = bg.upgrade() else {
-                    break;
-                };
-                m.reap_expired(ttl).await;
-            }
-        });
-        mgr
+            loop { tk.tick().await; let Some(m) = bg.upgrade() else { break; }; m.reap_expired(ttl).await; }
+        }); mgr
     }
     fn check_live(tx: &mut Transaction, tx_id: TxId) -> DbResult<()> {
-        if tx.terminated || tx.is_killed() {
-            return Err(DbError::TransactionNotFound(tx_id.to_string()));
-        }
-        tx.touch();
-        Ok(())
+        if tx.terminated || tx.is_killed() { return Err(DbError::TransactionNotFound(tx_id.to_string())); }
+        tx.touch(); Ok(())
     }
     mgr_fns! { self;
         fn wgate(tid: TenantId) -> Arc<RwLock<()>> => self.inner.tenant_write_gates.entry(tid).or_insert_with(|| Arc::new(RwLock::new(()))).clone();
@@ -380,6 +180,7 @@ impl TxnManager {
         pub fn min_active_rw_snapshot_lsn() -> Lsn => self.min_over_shards(|s| s.rw.min_ts());
         pub fn min_active_rw_snapshot_lsn_for_tenant(tid: TenantId) -> Lsn => self.min_over_shards(|s| if tid == DEFAULT_TENANT_ID { s.default_rw.min_ts() } else { s.tenant_rw.get(&tid).and_then(SnapBucket::min_ts) });
         pub fn pin_read_snapshot() -> ReadSnapshotGuard<'_> => self.pin_ro_with(|e| Some(e.visible_lsn())).unwrap();
+        pub fn pin_read_snapshot_owned() -> OwnedReadSnapshotGuard => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = self.inner.engine.visible_lsn(); s.snaps.lock().ro.upd(read_ts, true); OwnedReadSnapshotGuard { inner: self.inner.clone(), read_ts, shard } };
         pub fn pin_readable_snapshot(min_lsn: Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => self.pin_ro_with(|e| e.readable_lsn().filter(|&ts| min_lsn.is_none_or(|m| ts >= m)));
         // BUG-59b: only evict idle/unpinned tenant entries so freeze_tenant_writes & RW snapshots stay intact.
         pub fn remove_tenant(tid: TenantId) => { for m in [&self.inner.tenant_tx_counts, &self.inner.tenant_rw_tx_counts] { m.remove_if(&tid, |_, c| c.load(Ordering::Acquire) == 0); } if tid != DEFAULT_TENANT_ID { for sh in &self.inner.snap_shards { let mut g = sh.snaps.lock(); if g.tenant_rw.get(&tid).is_some_and(|b| b.min_ts().is_none()) { g.tenant_rw.remove(&tid); } } } self.inner.tenant_write_gates.remove_if(&tid, |_, g| Arc::strong_count(g) == 1 && g.try_write().is_ok()); };
@@ -402,195 +203,85 @@ impl TxnManager {
         pub async fn kill_tx(tx_id: TxId) -> DbResult<bool> => { let Some((_, meta, arc)) = self.inner.active_txns.get(&tx_id).map(|e| e.value().clone()) else { return Ok(false); }; self.signal_kill(tx_id, &meta); Ok(Self::terminate_tx_inner(&self.inner, arc, None, None).await?.is_some()) };
     }
     pub async fn list_active_txns(&self) -> Vec<ActiveTxnInfo> {
-        let (now, now_ms) = (Instant::now(), now_unix_ms());
-        let entries: Vec<_> = self
-            .inner
-            .active_txns
-            .iter()
-            .map(|e| (e.value().1.clone(), e.value().2.clone()))
-            .collect();
-        let mut out = Vec::with_capacity(entries.len());
-        for (m, arc) in entries {
-            if m.terminated.load(Ordering::Acquire) {
-                continue;
-            }
+        let (now, now_ms) = (Instant::now(), now_unix_ms()); let entries: Vec<_> = self.inner.active_txns
+            .iter().map(|e| (e.value().1.clone(), e.value().2.clone())).collect();
+        let mut out = Vec::with_capacity(entries.len()); for (m, arc) in entries {
+            if m.terminated.load(Ordering::Acquire) { continue; }
             let (held_locks, staged_writes, idle_ms) = match arc.try_lock() {
                 Ok(t) if t.terminated => continue,
-                Ok(t) => (
-                    t.held_locks.len(),
-                    t.write_buffer.len(),
-                    now.duration_since(t.last_active).as_millis() as u64,
-                ),
-                Err(_) => (
-                    m.held_locks_hint.load(Ordering::Relaxed),
-                    m.staged_writes_hint.load(Ordering::Relaxed),
+                Ok(t) => (t.held_locks.len(), t.write_buffer.len(), now.duration_since(t.last_active).as_millis() as u64), Err(_) => (
+                    m.held_locks_hint.load(Ordering::Relaxed), m.staged_writes_hint.load(Ordering::Relaxed),
                     now_ms.saturating_sub(m.last_active_ms.load(Ordering::Acquire)),
                 ),
-            };
-            out.push(ActiveTxnInfo {
-                tx_id: m.tx_id,
-                tenant_id: m.tenant_id,
-                read_ts: m.read_ts,
-                isolation: m.isolation,
-                read_only: m.read_only,
-                held_locks,
-                staged_writes,
-                age_ms: now.duration_since(m.created_at).as_millis() as u64,
-                idle_ms,
+            }; out.push(ActiveTxnInfo {
+                tx_id: m.tx_id, tenant_id: m.tenant_id, read_ts: m.read_ts, isolation: m.isolation,
+                read_only: m.read_only, held_locks, staged_writes, age_ms: now.duration_since(m.created_at).as_millis() as u64, idle_ms,
             });
         }
-        out.sort_by_key(|t| std::cmp::Reverse(t.age_ms));
-        out
+        out.sort_by_key(|t| std::cmp::Reverse(t.age_ms)); out
     }
     async fn terminate_tx_inner(
-        inner: &Arc<TxnManagerInner>,
-        arc: Arc<Mutex<Transaction>>,
-        exp_tid: Option<TenantId>,
-        commit: Option<(Durability, Option<(String, Bytes)>)>,
+        inner: &Arc<TxnManagerInner>, arc: Arc<Mutex<Transaction>>, exp_tid: Option<TenantId>, commit: Option<(Durability, Option<(String, Bytes)>)>,
     ) -> DbResult<Option<Lsn>> {
-        let mut tx = arc.lock().await;
-        if tx.terminated || (commit.is_some() && tx.is_killed()) {
-            return Ok(None);
-        }
-        if exp_tid.is_some_and(|et| tx.tenant_id != et) {
-            return Err(DbError::Forbidden("tenant mismatch".into()));
-        }
-        tx.mark_terminated();
-        let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit);
-        tx.write_buffer.clear();
-        drop(tx);
+        let mut tx = arc.lock().await; if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
+        if exp_tid.is_some_and(|et| tx.tenant_id != et) { return Err(DbError::Forbidden("tenant mismatch".into())); }
+        tx.mark_terminated(); let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit); tx.write_buffer.clear(); drop(tx);
         match pres {
-            Some((dur, Ok(p))) => inner
-                .execute_payload(t.0, max_rts, dur, p, lg, tg)
-                .await
-                .map(Some),
-            Some((_, Err(e))) => Err(e),
-            None => Ok(Some(t.2)),
+            Some((dur, Ok(p))) => inner.execute_payload(t.0, max_rts, dur, p, lg, tg).await.map(Some),
+            Some((_, Err(e))) => Err(e), None => Ok(Some(t.2)),
         }
     }
     pub async fn abort_tenant_txns(&self, tid: TenantId) {
         let targets: Vec<_> = {
             // BUG-59a: acquire snap_gate write lock so no concurrent begin() is mid-registration.
-            let _sg = self.inner.snap_gate.write();
-            self.inner
-                .active_txns
-                .iter()
-                .filter(|e| e.value().0 == tid)
-                .map(|e| (*e.key(), e.value().1.clone(), e.value().2.clone()))
-                .collect()
-        };
-        targets
-            .iter()
-            .for_each(|(id, meta, _)| self.signal_kill(*id, meta));
-        let mut js = tokio::task::JoinSet::new();
-        for (_, _, arc) in targets {
-            let inner = self.inner.clone();
-            js.spawn(async move {
-                let _ = Self::terminate_tx_inner(&inner, arc, None, None).await;
-            });
+            let _sg = self.inner.snap_gate.write(); self.inner.active_txns.iter()
+                .filter(|e| e.value().0 == tid).map(|e| (*e.key(), e.value().1.clone(), e.value().2.clone())).collect()
+        }; targets.iter().for_each(|(id, meta, _)| self.signal_kill(*id, meta));
+        let mut js = tokio::task::JoinSet::new(); for (_, _, arc) in targets {
+            let inner = self.inner.clone(); js.spawn(async move { let _ = Self::terminate_tx_inner(&inner, arc, None, None).await; });
         }
         while js.join_next().await.is_some() {}
     }
     async fn reap_expired(&self, ttl: Duration) {
-        let now = Instant::now();
-        let cands: Vec<_> = self
-            .inner
-            .active_txns
-            .iter()
-            .map(|e| e.value().2.clone())
-            .collect();
-        for arc in cands {
+        let now = Instant::now(); let cands: Vec<_> = self.inner.active_txns.iter().map(|e| e.value().2.clone()).collect(); for arc in cands {
             let exp = arc.try_lock().ok().and_then(|mut tx| {
                 // BUG-57: also reap killed txns whose kill_tx future was cancelled.
                 let due = now.duration_since(tx.last_active) >= ttl || tx.is_killed();
-                (!tx.terminated && due).then(|| {
-                    tx.mark_terminated();
-                    tx.write_buffer.clear();
-                    (tx.track(true), tx.drain_held_locks())
-                })
-            });
-            if let Some((t, held)) = exp {
-                self.inner.release_res(t, &held);
-            }
+                (!tx.terminated && due).then(|| { tx.mark_terminated(); tx.write_buffer.clear(); (tx.track(true), tx.drain_held_locks()) })
+            }); if let Some((t, held)) = exp { self.inner.release_res(t, &held); }
         }
     }
 }
 
-pub struct ReadSnapshotGuard<'a> {
-    mgr: &'a TxnManager,
-    read_ts: Lsn,
-    shard: usize,
-}
+pub struct ReadSnapshotGuard<'a> { mgr: &'a TxnManager, read_ts: Lsn, shard: usize }
 impl ReadSnapshotGuard<'_> {
     #[inline]
-    pub fn read_ts(&self) -> Lsn {
-        self.read_ts
-    }
+    pub fn read_ts(&self) -> Lsn { self.read_ts }
 }
-impl Drop for ReadSnapshotGuard<'_> {
-    fn drop(&mut self) {
-        self.mgr.inner.snap_shards[self.shard]
-            .snaps
-            .lock()
-            .ro
-            .upd(self.read_ts, false);
-    }
-}
+impl Drop for ReadSnapshotGuard<'_> { fn drop(&mut self) { self.mgr.inner.snap_shards[self.shard].snaps.lock().ro.upd(self.read_ts, false); } }
 
-enum TxCommitPayload {
-    Stream(WriteOpStream),
-    Batch(Vec<WriteOp>, Option<(String, Bytes)>),
+pub struct OwnedReadSnapshotGuard { inner: Arc<TxnManagerInner>, read_ts: Lsn, shard: usize }
+impl OwnedReadSnapshotGuard {
+    #[inline]
+    pub fn read_ts(&self) -> Lsn { self.read_ts }
 }
+impl Drop for OwnedReadSnapshotGuard { fn drop(&mut self) { self.inner.snap_shards[self.shard].snaps.lock().ro.upd(self.read_ts, false); } }
+
+enum TxCommitPayload { Stream(WriteOpStream), Batch(Vec<WriteOp>, Option<(String, Bytes)>) }
 struct LockGuard(Arc<LockManager>, TxId, Vec<Bytes>);
-impl LockGuard {
-    fn release_now(&mut self) {
-        if !self.2.is_empty() {
-            self.0.release_all(self.1, &std::mem::take(&mut self.2));
-        }
-    }
-}
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        self.release_now();
-    }
-}
+impl LockGuard { fn release_now(&mut self) { if !self.2.is_empty() { self.0.release_all(self.1, &std::mem::take(&mut self.2)); } } }
+impl Drop for LockGuard { fn drop(&mut self) { self.release_now(); } }
 struct TrackGuard(Arc<TxnManagerInner>, TxTrack);
-impl Drop for TrackGuard {
-    fn drop(&mut self) {
-        self.0.release_tracking(self.1);
-    }
-}
+impl Drop for TrackGuard { fn drop(&mut self) { self.0.release_tracking(self.1); } }
 
-pub struct EphemeralTxGuard<'a> {
-    mgr: &'a TxnManager,
-    tx: Option<Transaction>,
-}
+pub struct EphemeralTxGuard<'a> { mgr: &'a TxnManager, tx: Option<Transaction> }
 impl<'a> EphemeralTxGuard<'a> {
-    pub fn new(mgr: &'a TxnManager, tx: Transaction) -> Self {
-        Self { mgr, tx: Some(tx) }
-    }
+    pub fn new(mgr: &'a TxnManager, tx: Transaction) -> Self { Self { mgr, tx: Some(tx) } }
     pub async fn commit(mut self, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> {
-        self.mgr
-            .commit_ephemeral(self.tx.take().unwrap(), dur, idem)
-            .await
+        self.mgr.commit_ephemeral(self.tx.take().unwrap(), dur, idem).await
     }
     pub fn rollback(self) {}
 }
-impl std::ops::Deref for EphemeralTxGuard<'_> {
-    type Target = Transaction;
-    fn deref(&self) -> &Transaction {
-        self.tx.as_ref().unwrap()
-    }
-}
-impl std::ops::DerefMut for EphemeralTxGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Transaction {
-        self.tx.as_mut().unwrap()
-    }
-}
-impl Drop for EphemeralTxGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.mgr.rollback_ephemeral(tx);
-        }
-    }
-}
+impl std::ops::Deref for EphemeralTxGuard<'_> { type Target = Transaction; fn deref(&self) -> &Transaction { self.tx.as_ref().unwrap() } }
+impl std::ops::DerefMut for EphemeralTxGuard<'_> { fn deref_mut(&mut self) -> &mut Transaction { self.tx.as_mut().unwrap() } }
+impl Drop for EphemeralTxGuard<'_> { fn drop(&mut self) { if let Some(tx) = self.tx.take() { self.mgr.rollback_ephemeral(tx); } } }

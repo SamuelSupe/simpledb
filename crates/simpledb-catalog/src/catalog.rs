@@ -1,6 +1,4 @@
-use crate::schema::{
-    DatabaseSchema, ForeignKeyDef, IndexKind, TableSchema, TableStats, TriggerSchema, ViewSchema,
-};
+use crate::schema::{DatabaseSchema, ForeignKeyDef, IndexKind, TableSchema, TableStats, TriggerSchema, ViewSchema};
 use bytes::Bytes;
 use dashmap::DashMap;
 use moka::sync::Cache;
@@ -13,8 +11,7 @@ use simpledb_common::codec::{
     encode_trigger_table_prefix, encode_view_db_prefix, encode_view_key, prefix_end,
 };
 use simpledb_common::{
-    DEFAULT_DATABASE, DatabaseId, DbError, DbResult, Durability, IndexId, IsolationLevel, Lsn,
-    PathId, TableId, TenantId, TxId, dec_json, enc_json,
+    DEFAULT_DATABASE, DatabaseId, DbError, DbResult, Durability, IndexId, IsolationLevel, Lsn, PathId, TableId, TenantId, TxId, dec_json, enc_json,
 };
 use simpledb_storage::{StorageEngine, TenantScopedStorage, WriteOp};
 use simpledb_txn::{LockManager, LockMode, Transaction};
@@ -24,129 +21,56 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
-
 const AUTO_INC_BLOCK: u64 = 1000;
 const MAX_JSON_PATHS_PER_INDEX: usize = 65_536;
 type InboundFkList = Arc<Vec<(Arc<TableSchema>, ForeignKeyDef)>>;
 
-fn default_db() -> DatabaseSchema {
-    DatabaseSchema {
-        db_id: 1,
-        name: DEFAULT_DATABASE.into(),
-    }
-}
-fn dec_u64(b: Option<Bytes>, def: u64) -> u64 {
-    b.filter(|v| v.len() == 8)
-        .map_or(def, |v| u64::from_le_bytes(v.as_ref().try_into().unwrap()))
-}
-fn dec_u32(b: Option<Bytes>, def: u32) -> u32 {
-    b.filter(|v| v.len() == 4)
-        .map_or(def, |v| u32::from_le_bytes(v.as_ref().try_into().unwrap()))
-}
-fn le_u64(v: u64) -> Bytes {
-    Bytes::copy_from_slice(&v.to_le_bytes())
-}
-fn le_u32(v: u32) -> Bytes {
-    Bytes::copy_from_slice(&v.to_le_bytes())
-}
+fn default_db() -> DatabaseSchema { DatabaseSchema { db_id: 1, name: DEFAULT_DATABASE.into() } }
+fn dec_u64(b: Option<Bytes>, def: u64) -> u64 { b.filter(|v| v.len() == 8).map_or(def, |v| u64::from_le_bytes(v.as_ref().try_into().unwrap())) }
+fn dec_u32(b: Option<Bytes>, def: u32) -> u32 { b.filter(|v| v.len() == 4).map_or(def, |v| u32::from_le_bytes(v.as_ref().try_into().unwrap())) }
+fn le_u64(v: u64) -> Bytes { Bytes::copy_from_slice(&v.to_le_bytes()) }
+fn le_u32(v: u32) -> Bytes { Bytes::copy_from_slice(&v.to_le_bytes()) }
 fn check_local<T: Borrow<TableSchema>>(schema: Option<T>) -> DbResult<Option<T>> {
-    if schema
-        .as_ref()
-        .is_some_and(|s| <T as Borrow<TableSchema>>::borrow(s).partition.is_some())
-    {
-        return Err(DbError::Unsupported(
-            "partitioned table requires a distributed Router plan".into(),
-        ));
-    }
+    if schema.as_ref().is_some_and(|s| <T as Borrow<TableSchema>>::borrow(s).partition.is_some())
+    { return Err(DbError::Unsupported("partitioned table requires a distributed Router plan".into())); }
     Ok(schema)
 }
 fn rewrite_fk_refs(fks: &mut [ForeignKeyDef], lo: &str, ln: &str) -> bool {
-    let mut ch = false;
-    for fk in fks {
-        if fk.ref_table.eq_ignore_ascii_case(lo) {
-            fk.ref_table = ln.into();
-            ch = true;
-        }
-    }
+    let mut ch = false; for fk in fks { if fk.ref_table.eq_ignore_ascii_case(lo) { fk.ref_table = ln.into(); ch = true; } }
     ch
 }
 
-struct AutoIncState {
-    next_val: Option<u64>,
-    persisted_hi: u64,
-    loaded: bool,
-}
-struct PathAllocState {
-    next_id: PathId,
-    loaded: bool,
-    epoch: u64,
-    inv_gen: u64,
-    map: HashMap<String, PathId>,
-}
+struct AutoIncState { next_val: Option<u64>, persisted_hi: u64, loaded: bool }
+struct PathAllocState { next_id: PathId, loaded: bool, epoch: u64, inv_gen: u64, map: HashMap<String, PathId> }
 struct PathDictEntry {
     // PERF-2: in-place RwLock HashMap eliminates O(P^2) full-map cloning on every new path.
-    fast_read: SyncRwLock<(u64, u64, HashMap<String, PathId>)>,
-    inv_gen: AtomicU64,
-    alloc_mu: AsyncMutex<PathAllocState>,
+    fast_read: SyncRwLock<(u64, u64, HashMap<String, PathId>)>, inv_gen: AtomicU64, alloc_mu: AsyncMutex<PathAllocState>,
 }
 struct LockRel<'a>(&'a LockManager, TxId, Vec<Bytes>);
-impl Drop for LockRel<'_> {
-    fn drop(&mut self) {
-        if !self.2.is_empty() {
-            self.0.release_all(self.1, &self.2);
-        }
-    }
-}
-
+impl Drop for LockRel<'_> { fn drop(&mut self) { if !self.2.is_empty() { self.0.release_all(self.1, &self.2); } } }
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CatKey {
-    Ver(TenantId),
-    Db(TenantId, String),
-    Tbl(TenantId, String, String),
-    View(TenantId, String, String),
-    Trig(TenantId, String, String),
-    InFk(TenantId, String, String),
-    Stats(TenantId, DatabaseId, TableId),
+    Ver(TenantId), Db(TenantId, String), Tbl(TenantId, String, String), View(TenantId, String, String),
+    Trig(TenantId, String, String), InFk(TenantId, String, String), Stats(TenantId, DatabaseId, TableId),
 }
 #[derive(Clone)]
 enum CatVal {
-    Ver(u64),
-    Db(DatabaseSchema),
-    Tbl(Arc<TableSchema>),
-    View(ViewSchema),
-    Trig(Arc<Vec<TriggerSchema>>),
-    InFk(InboundFkList),
-    Stats(Option<Arc<TableStats>>),
+    Ver(u64), Db(DatabaseSchema), Tbl(Arc<TableSchema>), View(ViewSchema),
+    Trig(Arc<Vec<TriggerSchema>>), InFk(InboundFkList), Stats(Option<Arc<TableStats>>),
 }
-
 macro_rules! cached_val {
     ($s:expr, $tid:expr, $tx:expr, $ao:expr, $k:expr, $v:ident, $ld:expr) => {
-        $s.cached_opt(
-            $tid,
-            $k,
-            $tx,
-            $ao,
-            |x| match x {
-                CatVal::$v(y) => Some(y),
-                _ => None,
-            },
-            CatVal::$v,
-            $ld,
-        )
-        .await
+        $s.cached_opt($tid, $k, $tx, $ao, |x| match x { CatVal::$v(y) => Some(y), _ => None }, CatVal::$v, $ld).await
     };
 }
 macro_rules! cat_fns {
-    ($s:ident;) => {};
-    ($s:ident; static $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+    ($s:ident;) => {}; ($s:ident; static $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
         $v fn $n($($a: $t),*) $(-> $r)? { $b }
         cat_fns!($s; $($rest)*);
-    };
-    ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; $v:vis fn $n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
         #[allow(clippy::possible_missing_else)] $v fn $n(&$s $(, $a: $t)*) $(-> $r)? { $b }
         cat_fns!($s; $($rest)*);
-    };
-    ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
+    }; ($s:ident; $v:vis async fn $n:ident($($a:ident: $t:ty),*) -> $r:ty => $b:expr; $($rest:tt)*) => {
         #[allow(clippy::too_many_arguments, clippy::possible_missing_else)]
         $v async fn $n(&$s $(, $a: $t)*) -> $r { $b }
         cat_fns!($s; $($rest)*);
@@ -154,150 +78,62 @@ macro_rules! cat_fns {
 }
 
 pub struct CatalogManager {
-    pub table_locks: Arc<crate::table_locks::TableLocks>,
-    engine: Arc<dyn StorageEngine>,
-    auto_inc: DashMap<(TenantId, TableId), Arc<AsyncMutex<AutoIncState>>>,
-    path_dicts: DashMap<(TenantId, TableId, IndexId), Arc<PathDictEntry>>,
-    tenant_gen: DashMap<TenantId, u64>,
-    table_stats_gen: DashMap<(TenantId, TableId), u64>,
-    cache: Cache<CatKey, (u64, CatVal)>,
+    pub table_locks: Arc<crate::table_locks::TableLocks>, engine: Arc<dyn StorageEngine>,
+    auto_inc: DashMap<(TenantId, TableId), Arc<AsyncMutex<AutoIncState>>>, path_dicts: DashMap<(TenantId, TableId, IndexId), Arc<PathDictEntry>>,
+    tenant_gen: DashMap<TenantId, u64>, table_stats_gen: DashMap<(TenantId, TableId), u64>, cache: Cache<CatKey, (u64, CatVal)>,
 }
 
 impl CatalogManager {
     pub fn new(engine: Arc<dyn StorageEngine>) -> Arc<Self> {
         Arc::new(Self {
-            table_locks: Default::default(),
-            engine,
-            auto_inc: DashMap::new(),
-            path_dicts: DashMap::new(),
-            tenant_gen: DashMap::new(),
-            table_stats_gen: DashMap::new(),
-            cache: Cache::builder().max_capacity(65_536).build(),
+            table_locks: Default::default(), engine, auto_inc: DashMap::new(), path_dicts: DashMap::new(),
+            tenant_gen: DashMap::new(), table_stats_gen: DashMap::new(), cache: Cache::builder().max_capacity(65_536).build(),
         })
     }
     #[allow(clippy::too_many_arguments)]
     async fn cached_opt<V: Clone, Fut: Future<Output = DbResult<Option<V>>>>(
-        &self,
-        tid: TenantId,
-        key: CatKey,
-        tx: Option<&Transaction>,
-        as_of: Option<Lsn>,
-        extract: fn(CatVal) -> Option<V>,
-        wrap: fn(V) -> CatVal,
-        load: impl FnOnce() -> Fut,
+        &self, tid: TenantId, key: CatKey, tx: Option<&Transaction>,
+        as_of: Option<Lsn>, extract: fn(CatVal) -> Option<V>, wrap: fn(V) -> CatVal, load: impl FnOnce() -> Fut,
     ) -> DbResult<Option<V>> {
-        let (base_ep, ok) = self.cache_st(tid, tx, as_of);
-        let ep = self.cache_epoch(tid, &key, base_ep);
-        if ok
-            && let Some((cep, val)) = self.cache.get(&key)
-            && cep == ep
-            && let Some(v) = extract(val)
-        {
-            return Ok(Some(v));
-        }
-        let val = load().await?;
-        if let Some(ref f) = val {
+        let (base_ep, ok) = self.cache_st(tid, tx, as_of); let ep = self.cache_epoch(tid, &key, base_ep);
+        if ok && let Some((cep, val)) = self.cache.get(&key) && cep == ep && let Some(v) = extract(val)
+        { return Ok(Some(v)); }
+        let val = load().await?; if let Some(ref f) = val {
             let (base_ep2, ok2) = self.cache_st(tid, tx, as_of);
-            if ok && ok2 && self.cache_epoch(tid, &key, base_ep2) == ep {
-                self.cache.insert(key, (ep, wrap(f.clone())));
-            }
+            if ok && ok2 && self.cache_epoch(tid, &key, base_ep2) == ep { self.cache.insert(key, (ep, wrap(f.clone()))); }
         }
         Ok(val)
     }
     async fn list_sorted<T: for<'de> Deserialize<'de>>(
-        &self,
-        tid: TenantId,
-        pfx: &[u8],
-        tx: Option<&Transaction>,
-        as_of: Option<Lsn>,
-        kf: fn(&T) -> &str,
+        &self, tid: TenantId, pfx: &[u8], tx: Option<&Transaction>, as_of: Option<Lsn>, kf: fn(&T) -> &str,
     ) -> DbResult<Vec<T>> {
-        let (end, sc) = (prefix_end(pfx).unwrap(), self.scoped(tid));
-        let raw = match (as_of, tx) {
-            (Some(l), _) => sc.scan(pfx, &end, l).await?,
-            (None, Some(t)) => t.scan_snapshot(&self.engine, &sc, pfx, &end).await?,
+        let (end, sc) = (prefix_end(pfx).unwrap(), self.scoped(tid)); let raw = match (as_of, tx) {
+            (Some(l), _) => sc.scan(pfx, &end, l).await?, (None, Some(t)) => t.scan_snapshot(&self.engine, &sc, pfx, &end).await?,
             (None, None) => sc.scan(pfx, &end, self.engine.visible_lsn()).await?,
-        };
-        let mut out: Vec<T> = raw
-            .into_iter()
-            .map(|(_, v)| dec_json(&v))
-            .collect::<DbResult<_>>()?;
-        out.sort_by(|a, b| kf(a).cmp(kf(b)));
-        Ok(out)
+        }; let mut out: Vec<T> = raw.into_iter().map(|(_, v)| dec_json(&v)).collect::<DbResult<_>>()?; out.sort_by(|a, b| kf(a).cmp(kf(b))); Ok(out)
     }
     async fn list_in_db_at<T: for<'de> Deserialize<'de>>(
-        &self,
-        tid: TenantId,
-        db: &str,
-        tx: Option<&Transaction>,
-        as_of: Option<Lsn>,
-        pfx: fn(TenantId, DatabaseId) -> Bytes,
-        kf: fn(&T) -> &str,
+        &self, tid: TenantId, db: &str, tx: Option<&Transaction>, as_of: Option<Lsn>, pfx: fn(TenantId, DatabaseId) -> Bytes, kf: fn(&T) -> &str,
     ) -> DbResult<Vec<T>> {
-        let d = self
-            .get_database_at(tid, db, tx, as_of)
-            .await?
-            .ok_or_else(|| DbError::DatabaseNotFound(db.into()))?;
-        self.list_sorted(tid, &pfx(tid, d.db_id), tx, as_of, kf)
-            .await
+        let d = self.get_database_at(tid, db, tx, as_of).await?.ok_or_else(|| DbError::DatabaseNotFound(db.into()))?;
+        self.list_sorted(tid, &pfx(tid, d.db_id), tx, as_of, kf).await
     }
-    async fn put_and_bump(
-        &self,
-        tid: TenantId,
-        k: Bytes,
-        v: &impl Serialize,
-        tx: &mut Transaction,
-        lm: &LockManager,
-    ) -> DbResult<()> {
-        tx.put(&self.engine, &self.scoped(tid), lm, k, enc_json(v)?)
-            .await?;
-        self.bump_ver(tid, tx, lm).await?;
-        Ok(())
-    }
+    async fn put_and_bump(&self, tid: TenantId, k: Bytes, v: &impl Serialize, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> { tx.put(&self.engine, &self.scoped(tid), lm, k, enc_json(v)?).await?; self.bump_ver(tid, tx, lm).await?; Ok(()) }
     async fn update_auto_inc(
-        &self,
-        tid: TenantId,
-        tbl_id: TableId,
-        f: impl FnOnce(&AutoIncState) -> DbResult<(u64, Option<u64>, Option<u64>)>,
+        &self, tid: TenantId, tbl_id: TableId, f: impl FnOnce(&AutoIncState) -> DbResult<(u64, Option<u64>, Option<u64>)>,
     ) -> DbResult<u64> {
-        let cell = self
-            .auto_inc
-            .entry((tid, tbl_id))
-            .or_insert_with(|| {
-                let init = AutoIncState {
-                    next_val: Some(1),
-                    persisted_hi: 0,
-                    loaded: false,
-                };
-                Arc::new(AsyncMutex::new(init))
-            })
-            .value()
-            .clone();
-        let (mut st, sc, sk) = (
-            cell.lock().await,
-            self.scoped(tid),
-            encode_seq_key(tid, tbl_id),
-        );
-        if !st.loaded {
-            st.persisted_hi = dec_u64(sc.get(&sk, self.engine.visible_lsn()).await?, 0);
-            st.next_val = st.persisted_hi.checked_add(1);
+        let cell = self.auto_inc.entry((tid, tbl_id))
+            .or_insert_with(|| { let init = AutoIncState { next_val: Some(1), persisted_hi: 0, loaded: false }; Arc::new(AsyncMutex::new(init)) })
+            .value().clone();
+        let (mut st, sc, sk) = (cell.lock().await, self.scoped(tid), encode_seq_key(tid, tbl_id)); if !st.loaded {
+            st.persisted_hi = dec_u64(sc.get(&sk, self.engine.visible_lsn()).await?, 0); st.next_val = st.persisted_hi.checked_add(1);
             st.loaded = true;
         }
-        let (ret, new_hi, next_val) = f(&st)?;
-        if let Some(hi) = new_hi {
-            st.loaded = false;
-            sc.commit_ops(
-                vec![WriteOp::Put {
-                    key: sk,
-                    value: le_u64(hi),
-                }],
-                Durability::Sync,
-            )
-            .await?;
-            (st.persisted_hi, st.loaded) = (hi, true);
+        let (ret, new_hi, next_val) = f(&st)?; if let Some(hi) = new_hi {
+            st.loaded = false; sc.commit_ops(vec![WriteOp::Put { key: sk, value: le_u64(hi) }], Durability::Sync)
+            .await?; (st.persisted_hi, st.loaded) = (hi, true);
         }
-        st.next_val = next_val;
-        Ok(ret)
+        st.next_val = next_val; Ok(ret)
     }
     cat_fns! { self;
         fn scoped(tid: TenantId) -> TenantScopedStorage => TenantScopedStorage::new(self.engine.clone(), tid);
@@ -364,448 +200,154 @@ impl CatalogManager {
         pub fn invalidate_tenant_caches(tid: TenantId) => { self.tenant_gen.entry(tid).and_modify(|g| *g = g.wrapping_add(1)).or_insert(1); if !self.auto_inc.is_empty() { self.auto_inc.retain(|&(t, _), _| t != tid); } if !self.path_dicts.is_empty() { self.path_dicts.retain(|&(t, _, _), v| { if t == tid { v.inv_gen.fetch_add(1, Ordering::AcqRel); let mut w = v.fast_read.write(); w.0 = 0; w.2.clear(); Arc::strong_count(v) > 1 } else { true } }); } if !self.table_stats_gen.is_empty() { self.table_stats_gen.retain(|&(t, _), _| t != tid); } };
     }
     pub async fn drop_database_returning_table_ids(
-        &self,
-        tid: TenantId,
-        db: &str,
-        if_ex: bool,
-        tx: &mut Transaction,
-        lm: &LockManager,
+        &self, tid: TenantId, db: &str, if_ex: bool, tx: &mut Transaction, lm: &LockManager,
     ) -> DbResult<Vec<TableId>> {
         let l = db.to_ascii_lowercase();
-        if l == DEFAULT_DATABASE || l == "information_schema" {
-            return Err(DbError::Forbidden(format!(
-                "cannot drop built-in database '{l}'"
-            )));
-        }
-        let k = encode_db_key(tid, &l);
-        let Some(ex) = self.lock_ex(tid, k.clone(), tx, lm).await? else {
-            return if if_ex {
-                Ok(Vec::new())
-            } else {
-                Err(DbError::DatabaseNotFound(l))
-            };
-        };
-        let (d, vis, mut dropped) = (
-            dec_json::<DatabaseSchema>(&ex)?,
-            self.engine.visible_lsn(),
-            Vec::new(),
-        );
-        for (ck, cv) in self
-            .scan_pfx(tid, tx, &encode_table_db_prefix(tid, d.db_id), vis)
-            .await?
+        if l == DEFAULT_DATABASE || l == "information_schema" { return Err(DbError::Forbidden(format!("cannot drop built-in database '{l}'"))); }
+        let k = encode_db_key(tid, &l); let Some(ex) = self.lock_ex(tid, k.clone(), tx, lm).await? else {
+            return if if_ex { Ok(Vec::new()) } else { Err(DbError::DatabaseNotFound(l)) };
+        }; let (d, vis, mut dropped) = (dec_json::<DatabaseSchema>(&ex)?, self.engine.visible_lsn(), Vec::new());
+        for (ck, cv) in self.scan_pfx(tid, tx, &encode_table_db_prefix(tid, d.db_id), vis).await?
         {
-            let ts = dec_json::<TableSchema>(&cv)?;
-            if ts.partition.is_some() {
-                return Err(DbError::Unsupported(
-                    "drop partitioned tables through the Router before dropping this database"
-                        .into(),
-                ));
+            let ts = dec_json::<TableSchema>(&cv)?; if ts.partition.is_some() {
+                return Err(DbError::Unsupported("drop partitioned tables through the Router before dropping this database".into()));
             }
-            self.table_locks.check(tid, db, &ts.name, true)?;
-            tx.delete_metadata_unchecked(lm, ck).await?;
-            dropped.push(ts.table_id);
-            self.cleanup_table_meta(tid, d.db_id, &ts, tx, lm, vis)
-                .await?;
+            self.table_locks.check(tid, db, &ts.name, true)?; tx.delete_metadata_unchecked(lm, ck).await?;
+            dropped.push(ts.table_id); self.cleanup_table_meta(tid, d.db_id, &ts, tx, lm, vis).await?;
         }
-        for p in [
-            encode_view_db_prefix(tid, d.db_id),
-            encode_trigger_db_prefix(tid, d.db_id),
-        ] {
-            for (ck, _) in self.scan_pfx(tid, tx, &p, vis).await? {
-                tx.delete_metadata_unchecked(lm, ck).await?;
-            }
+        for p in [encode_view_db_prefix(tid, d.db_id), encode_trigger_db_prefix(tid, d.db_id)] {
+            for (ck, _) in self.scan_pfx(tid, tx, &p, vis).await? { tx.delete_metadata_unchecked(lm, ck).await?; }
         }
-        tx.delete(&self.engine, &self.scoped(tid), lm, k).await?;
-        self.bump_ver(tid, tx, lm).await?;
-        Ok(dropped)
+        tx.delete(&self.engine, &self.scoped(tid), lm, k).await?; self.bump_ver(tid, tx, lm).await?; Ok(dropped)
     }
     pub async fn get_table_for_dml(
-        &self,
-        tid: TenantId,
-        db: &str,
-        tbl: &str,
-        tx: &mut Transaction,
-        lm: &LockManager,
+        &self, tid: TenantId, db: &str, tbl: &str, tx: &mut Transaction, lm: &LockManager,
     ) -> DbResult<Option<Arc<TableSchema>>> {
-        let db_k = (!db.eq_ignore_ascii_case(DEFAULT_DATABASE))
-            .then(|| encode_db_key(tid, &db.to_ascii_lowercase()));
-        let had_db = db_k.as_ref().is_some_and(|k| tx.held_locks.contains_key(k));
-        let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
+        let db_k = (!db.eq_ignore_ascii_case(DEFAULT_DATABASE)).then(|| encode_db_key(tid, &db.to_ascii_lowercase()));
+        let had_db = db_k.as_ref().is_some_and(|k| tx.held_locks.contains_key(k)); let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
             // BUG-62: release provisional Shared DB lock when database does not exist.
-            if !had_db && let Some(ref dk) = db_k {
-                tx.unlock_provisional(lm, dk);
-            }
+            if !had_db && let Some(ref dk) = db_k { tx.unlock_provisional(lm, dk); }
             return Ok(None);
-        };
-        let (ldb, ltbl, sc) = (d.name, tbl.to_ascii_lowercase(), self.scoped(tid));
-        let k = encode_table_key(tid, d.db_id, &ltbl);
-        let had_tbl = tx.held_locks.contains_key(&k);
-        let rel_prov = |tx: &mut Transaction| {
-            if !had_tbl {
-                tx.unlock_provisional(lm, &k);
-            }
-            if !had_db && let Some(ref dk) = db_k {
-                tx.unlock_provisional(lm, dk);
-            }
-        };
-        let Some(raw) = tx
-            .lock_and_get_latest(&self.engine, &sc, lm, k.clone(), LockMode::Shared)
-            .await?
-        else {
-            rel_prov(tx);
-            return Ok(None);
-        };
-        if let Err(e) = self.table_locks.check(tid, db, tbl, true) {
-            rel_prov(tx);
-            return Err(e);
-        }
-        let (base_ep, clsn) = self.engine.tenant_catalog_meta(tid);
-        let staged = tx.write_buffer.get(&k)?.is_some();
-        if tx.isolation != IsolationLevel::ReadCommitted
-            && clsn > tx.read_ts
-            && !staged
-            && sc
-                .get_latest_commit_ts(&k, self.engine.visible_lsn())
-                .await?
-                .is_some_and(|c| c > tx.read_ts)
-        {
-            rel_prov(tx);
-            return Err(DbError::WriteConflict(format!(
-                "table '{tbl}' schema changed concurrently; retry transaction"
-            )));
-        }
+        }; let (ldb, ltbl, sc) = (d.name, tbl.to_ascii_lowercase(), self.scoped(tid));
+        let k = encode_table_key(tid, d.db_id, &ltbl); let had_tbl = tx.held_locks.contains_key(&k); let rel_prov = |tx: &mut Transaction| {
+            if !had_tbl { tx.unlock_provisional(lm, &k); }
+            if !had_db && let Some(ref dk) = db_k { tx.unlock_provisional(lm, dk); }
+        }; let Some(raw) = tx.lock_and_get_latest(&self.engine, &sc, lm, k.clone(), LockMode::Shared).await?
+        else { rel_prov(tx); return Ok(None); }; if let Err(e) = self.table_locks.check(tid, db, tbl, true) { rel_prov(tx); return Err(e); }
+        let (base_ep, clsn) = self.engine.tenant_catalog_meta(tid); let staged = tx.write_buffer.get(&k)?.is_some();
+        if tx.isolation != IsolationLevel::ReadCommitted && clsn > tx.read_ts && !staged && sc
+                .get_latest_commit_ts(&k, self.engine.visible_lsn()).await?.is_some_and(|c| c > tx.read_ts)
+        { rel_prov(tx); return Err(DbError::WriteConflict(format!("table '{tbl}' schema changed concurrently; retry transaction"))); }
         let res = if !staged {
-            let ck = CatKey::Tbl(tid, ldb, ltbl);
-            let ep = self.cache_epoch(tid, &ck, base_ep);
-            if let Some((ce, CatVal::Tbl(arc))) = self.cache.get(&ck)
-                && ce == ep
-            {
-                check_local(Some(arc))
-            } else {
-                let arc: Arc<TableSchema> = Arc::new(dec_json(&raw)?);
-                let (ep2, clsn2) = self.engine.tenant_catalog_meta(tid);
+            let ck = CatKey::Tbl(tid, ldb, ltbl); let ep = self.cache_epoch(tid, &ck, base_ep);
+            if let Some((ce, CatVal::Tbl(arc))) = self.cache.get(&ck) && ce == ep
+            { check_local(Some(arc)) } else {
+                let arc: Arc<TableSchema> = Arc::new(dec_json(&raw)?); let (ep2, clsn2) = self.engine.tenant_catalog_meta(tid);
                 if self.cache_epoch(tid, &ck, ep2) == ep && self.engine.visible_lsn() >= clsn2 {
                     self.cache.insert(ck, (ep, CatVal::Tbl(arc.clone())));
                 }
                 check_local(Some(arc))
             }
-        } else {
-            check_local(Some(Arc::new(dec_json(&raw)?)))
-        };
-        if res.is_err() {
-            rel_prov(tx);
-        }
+        } else { check_local(Some(Arc::new(dec_json(&raw)?))) }; if res.is_err() { rel_prov(tx); }
         res
     }
     pub async fn rename_table(
-        &self,
-        tid: TenantId,
-        db: &str,
-        old_tbl: &str,
-        new_tbl: &str,
-        tx: &mut Transaction,
-        lm: &LockManager,
+        &self, tid: TenantId, db: &str, old_tbl: &str, new_tbl: &str, tx: &mut Transaction, lm: &LockManager,
     ) -> DbResult<TableSchema> {
         let d = self.require_db_shared(tid, db, tx, lm).await?;
-        let (lo, ln, sc) = (
-            old_tbl.to_ascii_lowercase(),
-            new_tbl.to_ascii_lowercase(),
-            self.scoped(tid),
-        );
-        if lo == ln {
-            return self
-                .get_table_for_update(tid, db, old_tbl, tx, lm)
-                .await?
-                .ok_or(DbError::TableNotFound(lo));
-        }
-        let (ok, nk) = (
-            encode_table_key(tid, d.db_id, &lo),
-            encode_table_key(tid, d.db_id, &ln),
-        );
-        let (raw_old, raw_new) = if ok < nk {
-            (
-                self.lock_ex(tid, ok.clone(), tx, lm).await?,
-                self.lock_ex(tid, nk.clone(), tx, lm).await?,
-            )
-        } else {
-            let b = self.lock_ex(tid, nk.clone(), tx, lm).await?;
-            (self.lock_ex(tid, ok.clone(), tx, lm).await?, b)
-        };
-        self.table_locks.check(tid, db, &lo, true)?;
-        self.table_locks.check(tid, db, &ln, true)?;
-        let Some(raw) = raw_old else {
-            return Err(DbError::TableNotFound(lo));
-        };
-        if raw_new.is_some() {
-            return Err(DbError::TableExists(ln));
-        }
-        let mut s: TableSchema = dec_json(&raw)?;
-        check_local(Some(&s))?;
-        let mut pks: Vec<Bytes> = s
-            .foreign_keys
-            .iter()
-            .map(|fk| fk.ref_table.to_ascii_lowercase())
-            .filter(|rt| rt != &lo && rt != &ln)
-            .map(|rt| encode_table_key(tid, d.db_id, &rt))
+        let (lo, ln, sc) = (old_tbl.to_ascii_lowercase(), new_tbl.to_ascii_lowercase(), self.scoped(tid));
+        if lo == ln { return self.get_table_for_update(tid, db, old_tbl, tx, lm).await?.ok_or(DbError::TableNotFound(lo)); }
+        let (ok, nk) = (encode_table_key(tid, d.db_id, &lo), encode_table_key(tid, d.db_id, &ln)); let (raw_old, raw_new) = if ok < nk {
+            (self.lock_ex(tid, ok.clone(), tx, lm).await?, self.lock_ex(tid, nk.clone(), tx, lm).await?)
+        } else { let b = self.lock_ex(tid, nk.clone(), tx, lm).await?; (self.lock_ex(tid, ok.clone(), tx, lm).await?, b) };
+        self.table_locks.check(tid, db, &lo, true)?; self.table_locks.check(tid, db, &ln, true)?;
+        let Some(raw) = raw_old else { return Err(DbError::TableNotFound(lo)); }; if raw_new.is_some() { return Err(DbError::TableExists(ln)); }
+        let mut s: TableSchema = dec_json(&raw)?; check_local(Some(&s))?; let mut pks: Vec<Bytes> = s.foreign_keys
+            .iter().map(|fk| fk.ref_table.to_ascii_lowercase()).filter(|rt| rt != &lo && rt != &ln).map(|rt| encode_table_key(tid, d.db_id, &rt))
             .collect();
-        pks.sort();
-        pks.dedup();
-        for pk in pks {
-            tx.acquire_lock(lm, pk, LockMode::Shared).await?;
-        }
-        s.name = ln.clone();
-        rewrite_fk_refs(&mut s.foreign_keys, &lo, &ln);
-        tx.delete(&self.engine, &sc, lm, ok).await?;
-        tx.put(&self.engine, &sc, lm, nk.clone(), enc_json(&s)?)
-            .await?;
-        let (tbp, mut updated, mut has_in) = (
-            encode_table_db_prefix(tid, d.db_id),
-            HashSet::new(),
-            s.has_inbound_fks,
-        );
-        for pass in 0..=3usize {
-            let mut cks = Vec::new();
-            for (ck, cv) in self
-                .scan_pfx(tid, tx, &tbp, self.engine.visible_lsn())
-                .await?
+        pks.sort(); pks.dedup(); for pk in pks { tx.acquire_lock(lm, pk, LockMode::Shared).await?; }
+        s.name = ln.clone(); rewrite_fk_refs(&mut s.foreign_keys, &lo, &ln);
+        tx.delete(&self.engine, &sc, lm, ok).await?; tx.put(&self.engine, &sc, lm, nk.clone(), enc_json(&s)?).await?;
+        let (tbp, mut updated, mut has_in) = (encode_table_db_prefix(tid, d.db_id), HashSet::new(), s.has_inbound_fks); for pass in 0..=3usize {
+            let mut cks = Vec::new(); for (ck, cv) in self.scan_pfx(tid, tx, &tbp, self.engine.visible_lsn()).await?
             {
-                let Ok(cs) = dec_json::<TableSchema>(&cv) else {
-                    continue;
-                };
-                if cs.table_id == s.table_id {
-                    continue;
-                }
-                if cs
-                    .foreign_keys
-                    .iter()
-                    .any(|fk| fk.ref_table.eq_ignore_ascii_case(&lo))
-                    && !updated.contains(&ck)
-                {
-                    cks.push(ck);
-                }
-                if cs
-                    .foreign_keys
-                    .iter()
-                    .any(|fk| fk.ref_table.eq_ignore_ascii_case(&ln))
-                {
-                    has_in = true;
-                }
+                let Ok(cs) = dec_json::<TableSchema>(&cv) else { continue; }; if cs.table_id == s.table_id { continue; }
+                if cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&lo)) && !updated.contains(&ck)
+                { cks.push(ck); }
+                if cs.foreign_keys.iter().any(|fk| fk.ref_table.eq_ignore_ascii_case(&ln))
+                { has_in = true; }
             }
-            if cks.is_empty() {
-                break;
-            }
-            if pass == 3 {
-                return Err(DbError::WriteConflict(
-                    "concurrent schema change during RENAME TABLE".into(),
-                ));
-            }
-            cks.sort();
-            let mut rescan = false;
-            for ck in cks {
-                let Some(cv) = self.lock_ex(tid, ck.clone(), tx, lm).await? else {
-                    rescan = true;
-                    continue;
-                };
-                let mut cs: TableSchema = dec_json(&cv)?;
-                self.table_locks.check(tid, db, &cs.name, true)?;
+            if cks.is_empty() { break; }
+            if pass == 3 { return Err(DbError::WriteConflict("concurrent schema change during RENAME TABLE".into())); }
+            cks.sort(); let mut rescan = false; for ck in cks {
+                let Some(cv) = self.lock_ex(tid, ck.clone(), tx, lm).await? else { rescan = true; continue; };
+                let mut cs: TableSchema = dec_json(&cv)?; self.table_locks.check(tid, db, &cs.name, true)?;
                 if rewrite_fk_refs(&mut cs.foreign_keys, &lo, &ln) {
-                    has_in = true;
-                    tx.put(&self.engine, &sc, lm, ck.clone(), enc_json(&cs)?)
-                        .await?;
+                    has_in = true; tx.put(&self.engine, &sc, lm, ck.clone(), enc_json(&cs)?).await?;
                 }
                 updated.insert(ck);
             }
-            if !rescan {
-                break;
-            }
+            if !rescan { break; }
         }
-        if has_in && !s.has_inbound_fks {
-            s.has_inbound_fks = true;
-            tx.put(&self.engine, &sc, lm, nk, enc_json(&s)?).await?;
-        }
-        let tp = encode_trigger_table_prefix(tid, d.db_id, &lo);
-        for (gk, gv) in self
-            .scan_pfx(tid, tx, &tp, self.engine.visible_lsn())
-            .await?
+        if has_in && !s.has_inbound_fks { s.has_inbound_fks = true; tx.put(&self.engine, &sc, lm, nk, enc_json(&s)?).await?; }
+        let tp = encode_trigger_table_prefix(tid, d.db_id, &lo); for (gk, gv) in self.scan_pfx(tid, tx, &tp, self.engine.visible_lsn()).await?
         {
-            let mut tr: TriggerSchema = dec_json(&gv)?;
-            tr.table_name = ln.clone();
-            tx.delete(&self.engine, &sc, lm, gk).await?;
-            let tk = encode_trigger_key(tid, d.db_id, &ln, &tr.name);
+            let mut tr: TriggerSchema = dec_json(&gv)?; tr.table_name = ln.clone();
+            tx.delete(&self.engine, &sc, lm, gk).await?; let tk = encode_trigger_key(tid, d.db_id, &ln, &tr.name);
             tx.put(&self.engine, &sc, lm, tk, enc_json(&tr)?).await?;
         }
-        self.bump_ver(tid, tx, lm).await?;
-        Ok(s)
+        self.bump_ver(tid, tx, lm).await?; Ok(s)
     }
     pub async fn create_trigger(
-        &self,
-        tid: TenantId,
-        db: &str,
-        mut tr: TriggerSchema,
-        or_rep: bool,
-        tx: &mut Transaction,
-        lm: &LockManager,
+        &self, tid: TenantId, db: &str, mut tr: TriggerSchema, or_rep: bool, tx: &mut Transaction, lm: &LockManager,
     ) -> DbResult<TriggerSchema> {
-        let d = self.require_db_shared(tid, db, tx, lm).await?;
-        tr.db_id = d.db_id;
-        (tr.name, tr.table_name) = (
-            tr.name.to_ascii_lowercase(),
-            tr.table_name.to_ascii_lowercase(),
-        );
+        let d = self.require_db_shared(tid, db, tx, lm).await?; tr.db_id = d.db_id;
+        (tr.name, tr.table_name) = (tr.name.to_ascii_lowercase(), tr.table_name.to_ascii_lowercase());
         // BUG-62: lock DB-scoped trigger name key before uniqueness scan.
-        tx.acquire_lock(
-            lm,
-            encode_trigger_key(tid, d.db_id, "", &tr.name),
-            LockMode::Exclusive,
-        )
-        .await?;
-        let mut tbl = self
-            .get_table_for_update(tid, db, &tr.table_name, tx, lm)
-            .await?
-            .ok_or_else(|| DbError::TableNotFound(tr.table_name.clone()))?;
-        let (sc, k, dp) = (
-            self.scoped(tid),
-            encode_trigger_key(tid, d.db_id, &tr.table_name, &tr.name),
-            encode_trigger_db_prefix(tid, d.db_id),
-        );
-        let dup = || {
-            Err(DbError::SemanticError(format!(
-                "trigger '{}' already exists",
-                tr.name
-            )))
-        };
-        for (_, v) in self
-            .scan_pfx(tid, tx, &dp, self.engine.visible_lsn())
-            .await?
+        tx.acquire_lock(lm, encode_trigger_key(tid, d.db_id, "", &tr.name), LockMode::Exclusive).await?;
+        let mut tbl = self.get_table_for_update(tid, db, &tr.table_name, tx, lm).await?.ok_or_else(|| DbError::TableNotFound(tr.table_name.clone()))?;
+        let (sc, k, dp) = (self.scoped(tid), encode_trigger_key(tid, d.db_id, &tr.table_name, &tr.name), encode_trigger_db_prefix(tid, d.db_id));
+        let dup = || { Err(DbError::SemanticError(format!("trigger '{}' already exists", tr.name))) }; for (_, v) in self
+            .scan_pfx(tid, tx, &dp, self.engine.visible_lsn()).await?
         {
-            if let Ok(ex) = dec_json::<TriggerSchema>(&v)
-                && ex.name.eq_ignore_ascii_case(&tr.name)
+            if let Ok(ex) = dec_json::<TriggerSchema>(&v) && ex.name.eq_ignore_ascii_case(&tr.name)
                 && (!or_rep || !ex.table_name.eq_ignore_ascii_case(&tr.table_name))
-            {
-                return dup();
-            }
+            { return dup(); }
         }
-        if self.lock_ex(tid, k.clone(), tx, lm).await?.is_some() && !or_rep {
-            return dup();
-        }
-        tx.put(&self.engine, &sc, lm, k, enc_json(&tr)?).await?;
-        tbl.has_triggers = true;
-        self.save_table_schema(tid, &tbl, tx, lm).await?;
-        Ok(tr)
+        if self.lock_ex(tid, k.clone(), tx, lm).await?.is_some() && !or_rep { return dup(); }
+        tx.put(&self.engine, &sc, lm, k, enc_json(&tr)?).await?; tbl.has_triggers = true; self.save_table_schema(tid, &tbl, tx, lm).await?; Ok(tr)
     }
-    pub async fn drop_trigger(
-        &self,
-        tid: TenantId,
-        db: &str,
-        trig: &str,
-        if_ex: bool,
-        tx: &mut Transaction,
-        lm: &LockManager,
-    ) -> DbResult<bool> {
+    pub async fn drop_trigger(&self, tid: TenantId, db: &str, trig: &str, if_ex: bool, tx: &mut Transaction, lm: &LockManager) -> DbResult<bool> {
         let Some(d) = self.lock_db_shared(tid, db, tx, lm).await? else {
-            return if if_ex {
-                Ok(false)
-            } else {
-                Err(DbError::DatabaseNotFound(db.into()))
-            };
-        };
-        let (l, sc, dp) = (
-            trig.to_ascii_lowercase(),
-            self.scoped(tid),
-            encode_trigger_db_prefix(tid, d.db_id),
-        );
-        tx.acquire_lock(
-            lm,
-            encode_trigger_key(tid, d.db_id, "", &l),
-            LockMode::Exclusive,
-        )
-        .await?;
-        for _ in 0..3 {
-            let mut found = None;
-            for (k, v) in self
-                .scan_pfx(tid, tx, &dp, self.engine.visible_lsn())
-                .await?
-            {
-                let t: TriggerSchema = dec_json(&v)?;
-                if t.name.eq_ignore_ascii_case(&l) {
-                    found = Some((k, t));
-                    break;
-                }
-            }
-            let Some((k, t)) = found else {
-                break;
-            };
-            let mut tbl_opt = self
-                .get_table_for_update(tid, db, &t.table_name, tx, lm)
-                .await?;
-            if self.lock_ex(tid, k.clone(), tx, lm).await?.is_none() {
-                continue;
-            }
-            tx.delete(&self.engine, &sc, lm, k).await?;
-            let tp = encode_trigger_table_prefix(tid, d.db_id, &t.table_name);
-            let rem = self
-                .scan_pfx(tid, tx, &tp, self.engine.visible_lsn())
-                .await?;
-            if let Some(ref mut tbl) = tbl_opt {
-                tbl.has_triggers = !rem.is_empty();
-                self.save_table_schema(tid, tbl, tx, lm).await?;
-            } else {
-                self.bump_ver(tid, tx, lm).await?;
-            }
+            return if if_ex { Ok(false) } else { Err(DbError::DatabaseNotFound(db.into())) };
+        }; let (l, sc, dp) = (trig.to_ascii_lowercase(), self.scoped(tid), encode_trigger_db_prefix(tid, d.db_id));
+        tx.acquire_lock(lm, encode_trigger_key(tid, d.db_id, "", &l), LockMode::Exclusive).await?; for _ in 0..3 {
+            let mut found = None; for (k, v) in self.scan_pfx(tid, tx, &dp, self.engine.visible_lsn()).await?
+            { let t: TriggerSchema = dec_json(&v)?; if t.name.eq_ignore_ascii_case(&l) { found = Some((k, t)); break; } }
+            let Some((k, t)) = found else { break; }; let mut tbl_opt = self.get_table_for_update(tid, db, &t.table_name, tx, lm).await?;
+            if self.lock_ex(tid, k.clone(), tx, lm).await?.is_none() { continue; }
+            tx.delete(&self.engine, &sc, lm, k).await?; let tp = encode_trigger_table_prefix(tid, d.db_id, &t.table_name);
+            let rem = self.scan_pfx(tid, tx, &tp, self.engine.visible_lsn()).await?;
+            if let Some(ref mut tbl) = tbl_opt { tbl.has_triggers = !rem.is_empty(); self.save_table_schema(tid, tbl, tx, lm).await?; } else { self.bump_ver(tid, tx, lm).await?; }
             return Ok(true);
         }
-        if if_ex {
-            Ok(false)
-        } else {
-            Err(DbError::SemanticError(format!(
-                "trigger '{l}' does not exist"
-            )))
-        }
+        if if_ex { Ok(false) } else { Err(DbError::SemanticError(format!("trigger '{l}' does not exist"))) }
     }
-    pub async fn get_or_alloc_path_ids_batch(
-        &self,
-        tid: TenantId,
-        tbl: TableId,
-        idx: IndexId,
-        paths: &[&str],
-    ) -> DbResult<Vec<PathId>> {
-        let cell = self.path_cell(tid, tbl, idx);
-        let cur_ep = self.engine.tenant_catalog_meta(tid).0;
-        let cur_ig = cell.inv_gen.load(Ordering::Acquire);
-        {
-            let (r, mut out) = (cell.fast_read.read(), Vec::with_capacity(paths.len()));
-            let hit = r.0 == cur_ep
-                && r.1 == cur_ig
-                && paths.iter().all(|p| {
-                    r.2.get(*p).is_some_and(|&id| {
-                        out.push(id);
-                        true
-                    })
-                });
-            if hit {
-                return Ok(out);
-            }
+    pub async fn get_or_alloc_path_ids_batch(&self, tid: TenantId, tbl: TableId, idx: IndexId, paths: &[&str]) -> DbResult<Vec<PathId>> {
+        let cell = self.path_cell(tid, tbl, idx); let cur_ep = self.engine.tenant_catalog_meta(tid).0;
+        let cur_ig = cell.inv_gen.load(Ordering::Acquire); {
+            let (r, mut out) = (cell.fast_read.read(), Vec::with_capacity(paths.len())); let hit = r.0 == cur_ep
+                && r.1 == cur_ig && paths.iter().all(|p| { r.2.get(*p).is_some_and(|&id| { out.push(id); true }) });
+            if hit { return Ok(out); }
         }
-        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid));
-        for attempt in 0..16 {
-            let ep_before = self.engine.tenant_catalog_meta(tid).0;
-            let ig_before = cell.inv_gen.load(Ordering::Acquire);
-            if g.loaded && g.epoch == ep_before && g.inv_gen == ig_before {
-                break;
-            }
-            let (pfx, vis) = (
-                encode_jpath_prefix(tid, tbl, idx),
-                self.engine.visible_lsn(),
-            );
-            let scanned = sc.scan(&pfx, &prefix_end(&pfx).unwrap(), vis).await?;
-            let (ep_after, clsn_after) = self.engine.tenant_catalog_meta(tid);
-            let ig_after = cell.inv_gen.load(Ordering::Acquire);
-            g.map.clear();
-            g.next_id = 1;
-            for (k, v) in scanned {
+        let (mut g, sc) = (cell.alloc_mu.lock().await, self.scoped(tid)); for attempt in 0..16 {
+            let ep_before = self.engine.tenant_catalog_meta(tid).0; let ig_before = cell.inv_gen.load(Ordering::Acquire);
+            if g.loaded && g.epoch == ep_before && g.inv_gen == ig_before { break; }
+            let (pfx, vis) = (encode_jpath_prefix(tid, tbl, idx), self.engine.visible_lsn());
+            let scanned = sc.scan(&pfx, &prefix_end(&pfx).unwrap(), vis).await?; let (ep_after, clsn_after) = self.engine.tenant_catalog_meta(tid);
+            let ig_after = cell.inv_gen.load(Ordering::Acquire); g.map.clear(); g.next_id = 1; for (k, v) in scanned {
                 if k.len() >= pfx.len() && v.len() == 4 {
-                    let pid = u32::from_le_bytes(v.as_ref().try_into().unwrap());
-                    g.map
+                    let pid = u32::from_le_bytes(v.as_ref().try_into().unwrap()); g.map
                         .insert(String::from_utf8_lossy(&k[pfx.len()..]).into_owned(), pid);
                     g.next_id = g.next_id.max(pid.saturating_add(1));
                 }
@@ -813,83 +355,33 @@ impl CatalogManager {
             // BUG-61 / INV-CAT-2: never stamp stale scan into fast_read or allocate from it
             // if catalog epoch or invalidation generation advanced concurrently.
             let loaded_ok = {
-                let mut w = cell.fast_read.write();
-                if ep_after == ep_before && ig_after == ig_before && vis >= clsn_after {
-                    (g.loaded, g.epoch, g.inv_gen, w.0, w.1) =
-                        (true, ep_after, ig_after, ep_after, ig_after);
-                    w.2.clone_from(&g.map);
-                    true
-                } else {
-                    (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (false, 0, 0, 0, 0);
-                    w.2.clear();
-                    false
-                }
-            };
-            if loaded_ok {
-                break;
-            }
-            if attempt + 1 < 16 {
-                tokio::task::yield_now().await;
-            }
+                let mut w = cell.fast_read.write(); if ep_after == ep_before && ig_after == ig_before && vis >= clsn_after {
+                    (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (true, ep_after, ig_after, ep_after, ig_after); w.2.clone_from(&g.map); true
+                } else { (g.loaded, g.epoch, g.inv_gen, w.0, w.1) = (false, 0, 0, 0, 0); w.2.clear(); false }
+            }; if loaded_ok { break; }
+            if attempt + 1 < 16 { tokio::task::yield_now().await; }
         }
-        if !g.loaded {
-            return Err(DbError::WriteConflict(
-                "concurrent catalog change during JSON path allocation; retry".into(),
-            ));
-        }
-        let (mut ops, mut pend, mut out, mut loc, mut next_id) = (
-            Vec::new(),
-            Vec::new(),
-            Vec::with_capacity(paths.len()),
-            HashMap::new(),
-            g.next_id,
-        );
+        if !g.loaded { return Err(DbError::WriteConflict("concurrent catalog change during JSON path allocation; retry".into())); }
+        let (mut ops, mut pend, mut out, mut loc, mut next_id) = (Vec::new(), Vec::new(), Vec::with_capacity(paths.len()), HashMap::new(), g.next_id);
         for &p in paths {
-            if let Some(&id) = g.map.get(p).or_else(|| loc.get(p)) {
-                out.push(id);
-            } else {
-                let id = next_id.max(1);
-                if g.map.len() + pend.len() >= MAX_JSON_PATHS_PER_INDEX
-                    || (id as usize) > MAX_JSON_PATHS_PER_INDEX
-                {
-                    return Err(DbError::QueryLimitExceeded(
-                        "inverted index exceeded maximum distinct JSON paths (65536)".into(),
-                    ));
-                }
-                next_id = id.checked_add(1).ok_or_else(|| {
-                    DbError::DataOutOfRange("inverted index path_id overflow".into())
-                })?;
-                ops.push(WriteOp::Put {
-                    key: encode_jpath_key(tid, tbl, idx, p),
-                    value: le_u32(id),
-                });
-                pend.push((p.to_string(), id));
-                loc.insert(p, id);
-                out.push(id);
+            if let Some(&id) = g.map.get(p).or_else(|| loc.get(p)) { out.push(id); } else {
+                let id = next_id.max(1); if g.map.len() + pend.len() >= MAX_JSON_PATHS_PER_INDEX || (id as usize) > MAX_JSON_PATHS_PER_INDEX
+                { return Err(DbError::QueryLimitExceeded("inverted index exceeded maximum distinct JSON paths (65536)".into())); }
+                next_id = id.checked_add(1).ok_or_else(|| { DbError::DataOutOfRange("inverted index path_id overflow".into()) })?;
+                ops.push(WriteOp::Put { key: encode_jpath_key(tid, tbl, idx, p), value: le_u32(id) }); pend.push((p.to_string(), id));
+                loc.insert(p, id); out.push(id);
             }
         }
         if !ops.is_empty() {
             g.loaded = false;
             // PERF-2: FIFO WAL commits persist jpath/ before subsequent Sync data commits.
-            sc.commit_ops(ops, Durability::Async).await?;
-            g.next_id = next_id;
-            let ep_now = self.engine.tenant_catalog_meta(tid).0;
-            let ig_now = cell.inv_gen.load(Ordering::Acquire);
-            let mut w = cell.fast_read.write();
-            if ep_now == g.epoch && ig_now == g.inv_gen && g.epoch != 0 {
-                if w.0 != ep_now || w.1 != ig_now {
-                    (w.0, w.1) = (ep_now, ig_now);
-                    w.2.clone_from(&g.map);
-                }
-                for (p, id) in pend {
-                    w.2.insert(p.clone(), id);
-                    g.map.insert(p, id);
-                }
+            sc.commit_ops(ops, Durability::Async).await?; g.next_id = next_id;
+            let ep_now = self.engine.tenant_catalog_meta(tid).0; let ig_now = cell.inv_gen.load(Ordering::Acquire);
+            let mut w = cell.fast_read.write(); if ep_now == g.epoch && ig_now == g.inv_gen && g.epoch != 0 {
+                if w.0 != ep_now || w.1 != ig_now { (w.0, w.1) = (ep_now, ig_now); w.2.clone_from(&g.map); }
+                for (p, id) in pend { w.2.insert(p.clone(), id); g.map.insert(p, id); }
                 g.loaded = true;
-            } else {
-                w.0 = 0;
-                w.2.clear();
-            }
+            } else { w.0 = 0; w.2.clear(); }
         }
         Ok(out)
     }

@@ -17,7 +17,6 @@ pub const ROUTER_TOPOLOGY_OBJECT_PATH: &str = "router/topology.json";
 pub const ROUTER_TOPOLOGY_VERSION_PREFIX: &str = "router/topology/";
 const KEEP_VERSIONS: u64 = 64;
 const NONCE_HISTORY: usize = 256;
-
 fns! {
     pub fn router_topology_version_path(rev: u64) -> String { format!("{ROUTER_TOPOLOGY_VERSION_PREFIX}{rev:020}.json") }
     fn parse_rev(p: &str) -> Option<u64> { p.rsplit('/').next()?.strip_suffix(".json")?.parse().ok() }
@@ -47,7 +46,7 @@ structs! {
         pub tenant_cell_ids: DashMap<String, String>, pub client: reqwest::Client,
         cell_ha_configs: DashMap<String, (Option<ObjectStoreConfig>, Option<CoordinatorConfig>)>,
         watched_cells: DashMap<String, WatchedCell>, next_watcher_id: AtomicU64, topology_store: RwLock<Option<ObjectStoreClient>>,
-        topology_revision: AtomicU64, topology_nonce: RwLock<Option<String>>,
+        etcd_topology: RwLock<Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>>, topology_revision: AtomicU64, topology_nonce: RwLock<Option<String>>,
         topology_recent_nonces: RwLock<Vec<String>>, topology_cas_lock: tokio::sync::Mutex<()>,
         last_sync_started: RwLock<Option<Instant>>, last_unchanged_reactive_sync: RwLock<Option<Instant>>,
         shutdown_rx: tokio::sync::watch::Receiver<bool>, _owned_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -81,52 +80,39 @@ impl CellPool {
         pub fn primary_term(&self) -> u64 { self.primary_term.load(Ordering::Acquire) }
         pub fn set_primary(&self, url: String) { let _ = self.set_primary_with_term(url, None); }
         pub fn set_primary_authoritative(&self, url: String, term: u64) {
-            let g = self.topology.write();
-            self.primary_term.store(term, Ordering::Release);
-            self.swap_primary(g, norm_url(&url), false);
+            let g = self.topology.write(); self.primary_term.store(term, Ordering::Release); self.swap_primary(g, norm_url(&url), false);
         }
         fn swap_primary(&self, mut g: parking_lot::RwLockWriteGuard<'_, Arc<CellTopology>>, norm: String, demote: bool) {
             if g.primary.url == norm { return; }
             let was_rep = demote && g.replicas.iter().any(|r| r.url == norm);
             let mut reps: Vec<_> = g.replicas.iter().filter(|r| r.url != norm).cloned().collect();
             if was_rep && !g.primary.url.is_empty() && !reps.iter().any(|r| r.url == g.primary.url) {
-                let d = NodeTarget::new(g.primary.url.clone());
-                d.healthy.store(false, Ordering::Release);
-                reps.push(d);
+                let d = NodeTarget::new(g.primary.url.clone()); d.healthy.store(false, Ordering::Release); reps.push(d);
             }
             *g = Arc::new(CellTopology { primary: NodeTarget::new(norm), replicas: reps });
         }
         pub fn set_primary_with_term(&self, url: String, term: Option<u64>) -> bool {
-            let (norm, g) = (norm_url(&url), self.topology.write());
-            if let Some(t) = term {
-                let cur = self.primary_term.load(Ordering::Acquire);
-                ret_if!(t < cur || (t == cur && cur > 0 && g.primary.url != norm), false);
+            let (norm, g) = (norm_url(&url), self.topology.write()); if let Some(t) = term {
+                let cur = self.primary_term.load(Ordering::Acquire); ret_if!(t < cur || (t == cur && cur > 0 && g.primary.url != norm), false);
                 self.primary_term.store(t, Ordering::Release);
             }
-            self.swap_primary(g, norm, true);
-            true
+            self.swap_primary(g, norm, true); true
         }
         pub fn add_replica(&self, url: String) -> bool {
             let (norm, mut g) = (norm_url(&url), self.topology.write());
-            ret_if!(g.primary.url == norm || g.replicas.iter().any(|r| r.url == norm), false);
-            let mut replicas = g.replicas.clone();
-            replicas.push(NodeTarget::new(norm));
-            *g = Arc::new(CellTopology { primary: g.primary.clone(), replicas });
-            true
+            ret_if!(g.primary.url == norm || g.replicas.iter().any(|r| r.url == norm), false); let mut replicas = g.replicas.clone();
+            replicas.push(NodeTarget::new(norm)); *g = Arc::new(CellTopology { primary: g.primary.clone(), replicas }); true
         }
         pub fn sync_replicas_marking_demoted(&self, desired_urls: &[String], demoted: Option<&str>) {
             let desired: Vec<String> = desired_urls.iter().map(|u| norm_url(u)).collect();
-            let (mut g, mut ch, mut next) = (self.topology.write(), false, Vec::with_capacity(desired.len()));
-            for r in &g.replicas {
+            let (mut g, mut ch, mut next) = (self.topology.write(), false, Vec::with_capacity(desired.len())); for r in &g.replicas {
                 if r.url != g.primary.url && desired.contains(&r.url) { next.push(r.clone()); }
                 else { r.draining.store(true, Ordering::Release); ch = true; }
             }
             for url in desired {
                 if url != g.primary.url && !next.iter().any(|r| r.url == url) {
-                    let n = NodeTarget::new(url.clone());
-                    when!(demoted == Some(url.as_str()) => n.healthy.store(false, Ordering::Release));
-                    next.push(n);
-                    ch = true;
+                    let n = NodeTarget::new(url.clone()); when!(demoted == Some(url.as_str()) => n.healthy.store(false, Ordering::Release));
+                    next.push(n); ch = true;
                 }
             }
             when!(ch => *g = Arc::new(CellTopology { primary: g.primary.clone(), replicas: next }));
@@ -136,18 +122,13 @@ impl CellPool {
             CellTopologyView { cell_id: self.cell_id.clone(), primary: NodeStatusView::from_target(&t.primary), replicas: t.replicas.iter().map(|r| NodeStatusView::from_target(r)).collect() }
         }
         pub fn pick_replica(&self, min_lsn: Option<Lsn>) -> Option<Arc<NodeTarget>> {
-            let topo = self.snapshot();
-            let n = topo.replicas.len();
-            ret_if!(n == 0, None);
-            let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
-            let mut best: Option<(&Arc<NodeTarget>, Lsn)> = None;
-            for step in 0..n {
+            let topo = self.snapshot(); let n = topo.replicas.len();
+            ret_if!(n == 0, None); let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n;
+            let mut best: Option<(&Arc<NodeTarget>, Lsn)> = None; for step in 0..n {
                 let r = &topo.replicas[(start + step) % n];
                 when!(!r.healthy.load(Ordering::Acquire) || r.draining.load(Ordering::Acquire) => continue);
-                let Some(req) = min_lsn else { return Some(r.clone()) };
-                let lsn = r.visible_lsn.load(Ordering::Acquire);
-                ret_if!(lsn >= req, Some(r.clone()));
-                when!(best.is_none_or(|(_, bl)| lsn > bl) => best = Some((r, lsn)));
+                let Some(req) = min_lsn else { return Some(r.clone()) }; let lsn = r.visible_lsn.load(Ordering::Acquire);
+                ret_if!(lsn >= req, Some(r.clone())); when!(best.is_none_or(|(_, bl)| lsn > bl) => best = Some((r, lsn)));
             }
             best.map(|(r, _)| r.clone())
         }
@@ -167,75 +148,60 @@ impl RouterDirectory {
         fn commit_topo_meta(&self, rev: u64, nonce: Option<String>, recent: Vec<String>) { self.topology_revision.store(rev, Ordering::Release); *self.topology_nonce.write() = nonce; *self.topology_recent_nonces.write() = recent; }
         #[allow(clippy::too_many_arguments)]
         fn build_dir(dc: Arc<CellPool>, client: reqwest::Client, rev: u64, nonce: Option<String>, recent: Vec<String>, shutdown_rx: tokio::sync::watch::Receiver<bool>, owned_tx: Option<tokio::sync::watch::Sender<bool>>) -> Arc<Self> {
-            let cells = DashMap::new();
-            cells.insert(dc.cell_id.clone(), dc.clone());
-            Arc::new(Self {
+            let cells = DashMap::new(); cells.insert(dc.cell_id.clone(), dc.clone()); Arc::new(Self {
                 default_cell: dc, cells, tenant_cell_ids: DashMap::new(), client, cell_ha_configs: DashMap::new(),
-                watched_cells: DashMap::new(), next_watcher_id: AtomicU64::new(1), topology_store: RwLock::new(None), topology_revision: AtomicU64::new(rev),
+                watched_cells: DashMap::new(), next_watcher_id: AtomicU64::new(1), topology_store: RwLock::new(None), etcd_topology: RwLock::new(None), topology_revision: AtomicU64::new(rev),
                 topology_nonce: RwLock::new(nonce), topology_recent_nonces: RwLock::new(recent),
                 topology_cas_lock: tokio::sync::Mutex::new(()), last_sync_started: RwLock::new(None),
                 last_unchanged_reactive_sync: RwLock::new(None), shutdown_rx, _owned_shutdown_tx: owned_tx,
             })
         }
         fn new_inner(dc: Arc<CellPool>, ctls: Option<&ClientTlsConfig>, sd: tokio::sync::watch::Receiver<bool>, owned_tx: Option<tokio::sync::watch::Sender<bool>>) -> DbResult<Arc<Self>> {
-            let dir = Self::build_dir(dc, build_http_client(ctls, 256, 3)?, 0, None, vec![], sd.clone(), owned_tx);
-            let weak = Arc::downgrade(&dir);
+            let dir = Self::build_dir(dc, build_http_client(ctls, 256, 3)?, 0, None, vec![], sd.clone(), owned_tx); let weak = Arc::downgrade(&dir);
             spawn_poller(sd, Duration::from_millis(200), false, move || {
-                let weak = weak.clone();
-                async move {
+                let weak = weak.clone(); async move {
                     let Some(p) = weak.upgrade() else { return };
                     p.probe_cells_concurrently(p.cells.iter().map(|e| e.value().clone()).collect()).await;
                 }
-            });
-            Ok(dir)
+            }); Ok(dir)
         }
         fn new_scratch_from(&self, snap: &PersistedRouterTopology) -> Arc<Self> {
             let ds = self.default_cell.snapshot();
             let dc = CellPool::new(self.default_cell.cell_id.clone(), ds.primary.url.clone(), ds.replicas.iter().map(|r| r.url.clone()).collect());
             dc.primary_term.store(self.default_cell.primary_term(), Ordering::Release);
             let s = Self::build_dir(dc, self.client.clone(), snap.revision, snap.write_nonce.clone(), snap.recent_nonces.clone(), tokio::sync::watch::channel(true).1, None);
-            s.apply_topology_preserve_higher_terms(snap, true);
-            s
+            s.apply_topology_preserve_higher_terms(snap, true); s
         }
         pub fn export_persisted_topology(&self, revision: u64) -> PersistedRouterTopology {
             let mut cells: Vec<_> = self.cells.iter().map(|e| {
                 let (p, s) = (e.value(), e.value().snapshot());
                 let (ha_storage, ha_coordinator) = self.cell_ha_configs.get(&p.cell_id).map_or((None, None), |h| h.value().clone());
                 PersistedCellSpec { cell_id: p.cell_id.clone(), primary_url: s.primary.url.clone(), primary_term: p.primary_term(), replica_urls: s.replicas.iter().map(|r| r.url.clone()).collect(), ha_storage, ha_coordinator }
-            }).collect();
-            cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+            }).collect(); cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
             let tenant_bindings = self.tenant_cell_ids.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
             PersistedRouterTopology { revision, cells, tenant_bindings, write_nonce: self.topology_nonce.read().clone(), prev_nonce: None, recent_nonces: self.topology_recent_nonces.read().clone() }
         }
         fn apply_topology_preserve_higher_terms(&self, snap: &PersistedRouterTopology, allow_downgrade: bool) {
             let (keep, def_id): (HashSet<&str>, &str) = (snap.cells.iter().map(|c| c.cell_id.as_str()).collect(), &self.default_cell.cell_id);
             self.cells.retain(|cid, _| {
-                let live = cid == def_id || keep.contains(cid.as_str());
-                if !live { self.cell_ha_configs.remove(cid); self.stop_cell_watcher(cid); }
+                let live = cid == def_id || keep.contains(cid.as_str()); if !live { self.cell_ha_configs.remove(cid); self.stop_cell_watcher(cid); }
                 live
-            });
-            for sp in &snap.cells {
+            }); for sp in &snap.cells {
                 if let Some(ex) = self.cells.get(&sp.cell_id) {
-                    let (p, cur_t) = (ex.value().clone(), ex.value().primary_term());
-                    let prev = p.primary().url.clone();
-                    let sp_primary = norm_url(&sp.primary_url);
-                    let changed = prev != sp_primary;
+                    let (p, cur_t) = (ex.value().clone(), ex.value().primary_term()); let prev = p.primary().url.clone();
+                    let sp_primary = norm_url(&sp.primary_url); let changed = prev != sp_primary;
                     let apply_p = allow_downgrade || cur_t == 0 || sp.primary_term >= cur_t;
                     when!(apply_p => p.set_primary_authoritative(sp.primary_url.clone(), sp.primary_term));
                     // R5-D5: When preserving a higher local term (`!apply_p`), the stale snapshot's
                     // `sp.primary_url` is a demoted former primary; include it in desired replicas
                     // so stale-term syncs never drop healthy demoted replicas or erase them on CAS.
                     if !apply_p && !sp_primary.is_empty() && sp_primary != prev {
-                        let mut desired = sp.replica_urls.clone();
-                        desired.push(sp_primary.clone());
+                        let mut desired = sp.replica_urls.clone(); desired.push(sp_primary.clone());
                         p.sync_replicas_marking_demoted(&desired, Some(sp_primary.as_str()));
-                    } else {
-                        p.sync_replicas_marking_demoted(&sp.replica_urls, (apply_p && changed).then_some(prev.as_str()));
-                    }
+                    } else { p.sync_replicas_marking_demoted(&sp.replica_urls, (apply_p && changed).then_some(prev.as_str())); }
                 } else {
                     let p = CellPool::new(sp.cell_id.clone(), sp.primary_url.clone(), sp.replica_urls.clone());
-                    when!(sp.primary_term > 0 => p.primary_term.store(sp.primary_term, Ordering::Release));
-                    self.cells.insert(sp.cell_id.clone(), p);
+                    when!(sp.primary_term > 0 => p.primary_term.store(sp.primary_term, Ordering::Release)); self.cells.insert(sp.cell_id.clone(), p);
                 }
                 if sp.ha_storage.is_some() || sp.ha_coordinator.is_some() {
                     self.cell_ha_configs.insert(sp.cell_id.clone(), (sp.ha_storage.clone(), sp.ha_coordinator.clone()));
@@ -246,21 +212,16 @@ impl RouterDirectory {
         }
         pub fn upsert_cell(&self, cid: String, primary_url: String, replica_urls: Vec<String>) -> Arc<CellPool> {
             if let Some(ex) = self.cells.get(&cid) {
-                let p = ex.value().clone();
-                p.set_primary(primary_url);
-                for r in replica_urls { p.add_replica(r); }
+                let p = ex.value().clone(); p.set_primary(primary_url); for r in replica_urls { p.add_replica(r); }
                 return p;
             }
-            let p = CellPool::new(cid.clone(), primary_url, replica_urls);
-            self.cells.insert(cid, p.clone());
-            p
+            let p = CellPool::new(cid.clone(), primary_url, replica_urls); self.cells.insert(cid, p.clone()); p
         }
         pub fn resolve_cell(&self, slug: &str) -> Arc<CellPool> {
             self.tenant_cell_ids.get(slug).and_then(|cid| self.cells.get(cid.value()).map(|p| p.value().clone())).unwrap_or_else(|| self.default_cell.clone())
         }
         pub fn topology_view(&self) -> serde_json::Value {
-            let mut cells: Vec<_> = self.cells.iter().map(|e| e.value().view()).collect();
-            cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
+            let mut cells: Vec<_> = self.cells.iter().map(|e| e.value().view()).collect(); cells.sort_by(|a, b| a.cell_id.cmp(&b.cell_id));
             let bindings: BTreeMap<_, _> = self.tenant_cell_ids.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
             serde_json::json!({ "default_cell": self.default_cell.cell_id, "cells": cells, "tenant_bindings": bindings })
         }
@@ -269,19 +230,12 @@ impl RouterDirectory {
         async fn load_latest_topology(&self, store: &ObjectStoreClient, after: u64) -> DbResult<Option<PersistedRouterTopology>> {
             let mut revs: Vec<(u64, String)> = store.list_prefix(ROUTER_TOPOLOGY_VERSION_PREFIX).await?.into_iter().filter_map(|p| parse_rev(&p).filter(|&r| r > after).map(|r| (r, p))).collect();
             revs.sort_by_key(|(r, _)| *r);
-            for (_, p) in revs.iter().rev() {
-                if let Some(raw) = store.get(p).await? {
-                    return Ok(Some(dec_json(&raw)?));
-                }
-            }
-            ret_if!(after > 0, Ok(None));
-            store.get(ROUTER_TOPOLOGY_OBJECT_PATH).await?.map(|r| dec_json(&r)).transpose()
+            for (_, p) in revs.iter().rev() { if let Some(raw) = store.get(p).await? { return Ok(Some(dec_json(&raw)?)); } }
+            ret_if!(after > 0, Ok(None)); store.get(ROUTER_TOPOLOGY_OBJECT_PATH).await?.map(|r| dec_json(&r)).transpose()
         }
         async fn apply_loaded_topology(self: &Arc<Self>, topo: PersistedRouterTopology) -> Vec<Arc<CellPool>> {
-            self.apply_topology_preserve_higher_terms(&topo, false);
-            self.commit_topo_meta(topo.revision, topo.write_nonce, topo.recent_nonces);
-            let mut to_probe = Vec::with_capacity(topo.cells.len());
-            for sp in topo.cells {
+            self.apply_topology_preserve_higher_terms(&topo, false); self.commit_topo_meta(topo.revision, topo.write_nonce, topo.recent_nonces);
+            let mut to_probe = Vec::with_capacity(topo.cells.len()); for sp in topo.cells {
                 to_probe.extend(self.get_cell(&sp.cell_id));
                 if sp.ha_storage.is_some() || sp.ha_coordinator.is_some() { self.ensure_cell_ha_watcher(sp.cell_id, sp.ha_storage, sp.ha_coordinator).await; }
             }
@@ -301,353 +255,219 @@ impl RouterDirectory {
                 let res = tokio::time::timeout(Duration::from_millis(500), async {
                     let r = self.client.get(format!("{}/v1/health", node.url)).timeout(Duration::from_millis(500)).send().await.ok()?;
                     r.status().is_success().then_some(())?; r.json::<HealthProbe>().await.ok()
-                }).await;
-                let expect = if is_p { "primary" } else { "replica" };
-                match res {
+                }).await; let expect = if is_p { "primary" } else { "replica" }; match res {
                     Ok(Some(p)) if p.role.as_deref() == Some(expect) => { node.healthy.store(true, Ordering::Release); node.observe_lsn(p.visible_lsn); node.observe_safe_ts(p.safe_ts); }
                     _ => node.healthy.store(false, Ordering::Release),
                 }
             })).await;
         }
     }
+    /// Attach an etcd catalog as a live topology Watch channel (`{base}/topology/current`),
+    /// eliminating periodic S3 `list_prefix` polling when etcd is available.
+    pub fn attach_etcd_topology(
+        self: &Arc<Self>, etcd: Arc<simpledb_catalog::EtcdGlobalCatalog>, stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        *self.etcd_topology.write() = Some(etcd.clone()); let weak = Arc::downgrade(self); etcd.spawn_watch_topology(
+            stop_rx, Arc::new(move |raw| {
+                let Some(dir) = weak.upgrade() else { return }; let Ok(topo) = dec_json::<PersistedRouterTopology>(&raw) else { return };
+                if topo.revision <= dir.topology_revision() { return; }
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _g = dir.topology_cas_lock.lock().await;
+                        if topo.revision > dir.topology_revision() { dir.apply_and_spawn_probe(topo).await; }
+                    });
+                }
+            }),
+        )
+    }
     pub async fn cas_mutate_draft_if_changed<R>(
-        self: &Arc<Self>,
-        mut mutate_draft: impl FnMut(&mut PersistedRouterTopology) -> (bool, R),
+        self: &Arc<Self>, mut mutate_draft: impl FnMut(&mut PersistedRouterTopology) -> (bool, R),
     ) -> DbResult<R> {
-        let _guard = self.topology_cas_lock.lock().await;
-        let Some(store) = self.topology_store.read().clone() else {
-            let mut d = self.export_persisted_topology(self.topology_revision());
-            let (ch, out) = mutate_draft(&mut d);
-            when!(ch => self.apply_topology_preserve_higher_terms(&d, false));
-            return Ok(out);
-        };
-        for _ in 0..32 {
-            let cur_rev = self.topology_revision();
-            if let Some(newer) = self.load_latest_topology(&store, cur_rev).await?
-                && newer.revision > cur_rev
-            {
-                self.apply_and_spawn_probe(newer).await;
-            }
-            let next_rev = self.topology_revision() + 1;
-            let mut next = self.export_persisted_topology(next_rev);
-            let parent_nonce = next.write_nonce.clone();
-            let (changed, out) = mutate_draft(&mut next);
-            ret_if!(!changed, Ok(out));
-            let nonce = simpledb_common::short_id("tn", 12);
-            (next.revision, next.write_nonce, next.prev_nonce) =
-                (next_rev, Some(nonce.clone()), parent_nonce);
-            next.recent_nonces.push(nonce.clone());
-            if next.recent_nonces.len() > NONCE_HISTORY {
-                let n = next.recent_nonces.len() - NONCE_HISTORY;
-                next.recent_nonces.drain(0..n);
-            }
-            let path = router_topology_version_path(next_rev);
-            match store.put_if_not_exists(&path, enc_json(&next)?).await {
-                Ok(()) => {
-                    let mut live: Vec<u64> = store
-                        .list_prefix(ROUTER_TOPOLOGY_VERSION_PREFIX)
-                        .await?
-                        .into_iter()
-                        .filter_map(|p| parse_rev(&p))
-                        .collect();
-                    live.sort_unstable();
-                    let max_live = live.last().copied().unwrap_or(next_rev);
-                    if max_live > next_rev {
-                        // BUG-82: verify canonical chain membership before declaring committed.
-                        let mut tip = load_topo_rev(&store, max_live).await?;
-                        if tip.is_none() {
-                            tip = self.load_latest_topology(&store, next_rev).await?;
-                        }
-                        let tip_rev = tip.as_ref().map_or(max_live, |t| t.revision);
-                        let next_succ = if live.binary_search(&(next_rev + 1)).is_ok() {
-                            load_topo_rev(&store, next_rev + 1).await?
-                        } else {
-                            None
-                        };
-                        let committed = if let Some(s) = next_succ {
-                            s.prev_nonce.as_deref() == Some(nonce.as_str())
-                        } else if let Some(ref t) = tip {
-                            if t.recent_nonces.iter().any(|n| n == &nonce) {
-                                true
-                            } else if tip_rev.saturating_sub(next_rev) >= NONCE_HISTORY as u64 {
-                                if live.binary_search(&next_rev).is_ok() {
-                                    let _ = store.delete(&path).await;
-                                }
-                                self.apply_and_spawn_probe(t.clone()).await;
-                                return Err(busy_err(
-                                    "router topology CAS outcome ambiguous after heavy pruning",
-                                ));
-                            } else {
-                                false
-                            }
-                        } else {
-                            return Err(busy_err(
-                                "router topology CAS outcome ambiguous after heavy pruning",
-                            ));
-                        };
-                        if !committed {
-                            if live.binary_search(&next_rev).is_ok() {
-                                let _ = store.delete(&path).await;
-                            }
-                            continue;
-                        }
-                        if let Some(t) = tip {
-                            self.apply_and_spawn_probe(t).await;
-                        } else if let Some(t) = self.load_latest_topology(&store, 0).await? {
-                            self.apply_and_spawn_probe(t).await;
-                        } else {
-                            self.apply_and_spawn_probe(next).await;
-                        }
+        let _guard = self.topology_cas_lock.lock().await; let Some(store) = self.topology_store.read().clone() else {
+            let etcd_opt = self.etcd_topology.read().clone(); if let Some(etcd) = etcd_opt {
+                for _ in 0..16 {
+                    let existing = etcd.get_topology_with_rev().await?; let expected_mod_rev = if let Some((raw, mrev)) = existing {
+                        if let Ok(remote) = dec_json::<PersistedRouterTopology>(&raw) && remote.revision > self.topology_revision()
+                        { self.apply_and_spawn_probe(remote).await; }
+                        mrev
+                    } else { 0 }; let mut d = self.export_persisted_topology(self.topology_revision());
+                    let (ch, out) = mutate_draft(&mut d); ret_if!(!ch, Ok(out));
+                    d.revision = self.topology_revision().saturating_add(1); let raw = enc_json(&d)?;
+                    if etcd.cas_put_topology(raw.to_vec(), expected_mod_rev).await? {
+                        self.apply_topology_preserve_higher_terms(&d, false); self.topology_revision.store(d.revision, Ordering::Release);
                         return Ok(out);
                     }
-                    self.apply_topology_preserve_higher_terms(&next, false);
-                    self.commit_topo_meta(next_rev, Some(nonce), next.recent_nonces);
-                    *self.last_unchanged_reactive_sync.write() = None;
-                    for r in live
-                        .into_iter()
-                        .filter(|&r| next_rev > KEEP_VERSIONS && r + KEEP_VERSIONS <= next_rev)
-                    {
-                        let _ = store.delete(&router_topology_version_path(r)).await;
+                }
+                return Err(busy_err("etcd router topology CAS contention exceeded retry budget"));
+            }
+            let mut d = self.export_persisted_topology(self.topology_revision()); let (ch, out) = mutate_draft(&mut d); if ch {
+                d.revision = self.topology_revision().saturating_add(1); self.apply_topology_preserve_higher_terms(&d, false);
+                self.topology_revision.store(d.revision, Ordering::Release);
+            }
+            return Ok(out);
+        }; for _ in 0..32 {
+            let cur_rev = self.topology_revision(); if let Some(newer) = self.load_latest_topology(&store, cur_rev).await? && newer.revision > cur_rev
+            { self.apply_and_spawn_probe(newer).await; }
+            let next_rev = self.topology_revision() + 1; let mut next = self.export_persisted_topology(next_rev);
+            let parent_nonce = next.write_nonce.clone(); let (changed, out) = mutate_draft(&mut next);
+            ret_if!(!changed, Ok(out)); let nonce = simpledb_common::short_id("tn", 12);
+            (next.revision, next.write_nonce, next.prev_nonce) = (next_rev, Some(nonce.clone()), parent_nonce);
+            next.recent_nonces.push(nonce.clone());
+            if next.recent_nonces.len() > NONCE_HISTORY { let n = next.recent_nonces.len() - NONCE_HISTORY; next.recent_nonces.drain(0..n); }
+            let path = router_topology_version_path(next_rev); match store.put_if_not_exists(&path, enc_json(&next)?).await {
+                Ok(()) => {
+                    let mut live: Vec<u64> = store.list_prefix(ROUTER_TOPOLOGY_VERSION_PREFIX).await?.into_iter()
+                        .filter_map(|p| parse_rev(&p)).collect();
+                    live.sort_unstable(); let max_live = live.last().copied().unwrap_or(next_rev); if max_live > next_rev {
+                        // BUG-82: verify canonical chain membership before declaring committed.
+                        let mut tip = load_topo_rev(&store, max_live).await?;
+                        if tip.is_none() { tip = self.load_latest_topology(&store, next_rev).await?; }
+                        let tip_rev = tip.as_ref().map_or(max_live, |t| t.revision);
+                        let next_succ = if live.binary_search(&(next_rev + 1)).is_ok() { load_topo_rev(&store, next_rev + 1).await? } else { None };
+                        let committed = if let Some(s) = next_succ { s.prev_nonce.as_deref() == Some(nonce.as_str()) } else if let Some(ref t) = tip {
+                            if t.recent_nonces.iter().any(|n| n == &nonce) { true } else if tip_rev.saturating_sub(next_rev) >= NONCE_HISTORY as u64 {
+                                if live.binary_search(&next_rev).is_ok() { let _ = store.delete(&path).await; }
+                                self.apply_and_spawn_probe(t.clone()).await;
+                                return Err(busy_err("router topology CAS outcome ambiguous after heavy pruning"));
+                            } else { false }
+                        } else { return Err(busy_err("router topology CAS outcome ambiguous after heavy pruning")); };
+                        if !committed { if live.binary_search(&next_rev).is_ok() { let _ = store.delete(&path).await; } continue; }
+                        if let Some(t) = tip {
+                            self.apply_and_spawn_probe(t).await;
+                        } else if let Some(t) = self.load_latest_topology(&store, 0).await? { self.apply_and_spawn_probe(t).await; } else { self.apply_and_spawn_probe(next).await; }
+                        return Ok(out);
                     }
+                    self.apply_topology_preserve_higher_terms(&next, false); let etcd_opt = self.etcd_topology.read().clone();
+                    if let Some(etcd) = etcd_opt && let Ok(raw) = enc_json(&next)
+                    {
+                        // Guard etcd mirror write with CAS so a delayed older revision never overwrites a newer one.
+                        for _ in 0..4 {
+                            let Ok(existing) = etcd.get_topology_with_rev().await else { break }; let mrev = match existing {
+                                Some((eb, mr)) => {
+                                    if dec_json::<PersistedRouterTopology>(&eb).is_ok_and(|r| r.revision >= next.revision)
+                                    { break; }
+                                    mr
+                                }
+                                None => 0,
+                            }; if matches!(etcd.cas_put_topology(raw.to_vec(), mrev).await, Ok(true)) { break; }
+                        }
+                    }
+                    self.commit_topo_meta(next_rev, Some(nonce), next.recent_nonces); *self.last_unchanged_reactive_sync.write() = None;
+                    for r in live.into_iter().filter(|&r| next_rev > KEEP_VERSIONS && r + KEEP_VERSIONS <= next_rev)
+                    { let _ = store.delete(&router_topology_version_path(r)).await; }
                     return Ok(out);
                 }
-                Err(ConditionalPutError::AlreadyExists) => continue,
-                Err(ConditionalPutError::Other(e)) => return Err(e),
+                Err(ConditionalPutError::AlreadyExists) => continue, Err(ConditionalPutError::Other(e)) => return Err(e),
             }
         }
-        Err(busy_err(
-            "router topology CAS contention exceeded retry budget",
-        ))
+        Err(busy_err("router topology CAS contention exceeded retry budget"))
     }
-    pub async fn cas_mutate_draft<R>(
-        self: &Arc<Self>,
-        mut f: impl FnMut(&mut PersistedRouterTopology) -> R,
-    ) -> DbResult<R> {
-        self.cas_mutate_draft_if_changed(|d| (true, f(d))).await
-    }
-    pub async fn cas_mutate_topology<R>(
-        self: &Arc<Self>,
-        mut f: impl FnMut(&Arc<Self>) -> R,
-    ) -> DbResult<R> {
-        ret_if!(self.topology_store.read().is_none(), Ok(f(self)));
-        self.cas_mutate_draft_if_changed(|draft| {
-            let s = self.new_scratch_from(draft);
-            let out = f(&s);
-            *draft = s.export_persisted_topology(draft.revision);
-            (true, out)
-        })
-        .await
+    pub async fn cas_mutate_draft<R>(self: &Arc<Self>, mut f: impl FnMut(&mut PersistedRouterTopology) -> R) -> DbResult<R> { self.cas_mutate_draft_if_changed(|d| (true, f(d))).await }
+    pub async fn cas_mutate_topology<R>(self: &Arc<Self>, mut f: impl FnMut(&Arc<Self>) -> R) -> DbResult<R> {
+        ret_if!(self.topology_store.read().is_none(), Ok(f(self))); self.cas_mutate_draft_if_changed(|draft| {
+            let s = self.new_scratch_from(draft); let out = f(&s); *draft = s.export_persisted_topology(draft.revision); (true, out)
+        }).await
     }
     afns! {
         async fn sync_topology_inner(self: &Arc<Self>, min_started: Option<Instant>, blocking_probe: bool) -> DbResult<bool> {
             const CD: Duration = Duration::from_millis(250);
             let Some(store) = self.topology_store.read().clone() else { return Ok(false); };
             let recent = || self.last_unchanged_reactive_sync.read().is_some_and(|t| t.elapsed() < CD);
-            ret_if!(min_started.is_some() && recent(), Ok(false));
-            let pools = {
+            ret_if!(min_started.is_some() && recent(), Ok(false)); let pools = {
                 let _g = self.topology_cas_lock.lock().await;
                 if let Some(ms) = min_started { ret_if!(self.last_sync_started.read().is_some_and(|t| t >= ms) || recent(), Ok(false)); }
-                let (started, cur_rev) = (Instant::now(), self.topology_revision());
-                let loaded = self.load_latest_topology(&store, cur_rev).await?;
-                *self.last_sync_started.write() = Some(started);
-                let Some(topo) = loaded.filter(|t| t.revision > cur_rev) else {
-                    *self.last_unchanged_reactive_sync.write() = min_started.map(|_| Instant::now());
-                    return Ok(false);
-                };
-                *self.last_unchanged_reactive_sync.write() = None;
-                self.apply_loaded_topology(topo).await
+                let (started, cur_rev) = (Instant::now(), self.topology_revision()); let loaded = self.load_latest_topology(&store, cur_rev).await?;
+                *self.last_sync_started.write() = Some(started); let Some(topo) = loaded.filter(|t| t.revision > cur_rev) else {
+                    *self.last_unchanged_reactive_sync.write() = min_started.map(|_| Instant::now()); return Ok(false);
+                }; *self.last_unchanged_reactive_sync.write() = None; self.apply_loaded_topology(topo).await
             };
             if blocking_probe { self.probe_cells_concurrently(pools).await; } else { let d = self.clone(); tokio::spawn(async move { d.probe_cells_concurrently(pools).await }); }
             Ok(true)
         }
     }
     pub async fn ensure_cell_ha_watcher(
-        self: &Arc<Self>,
-        cell_id: String,
-        ha_storage: Option<ObjectStoreConfig>,
-        ha_coordinator: Option<CoordinatorConfig>,
+        self: &Arc<Self>, cell_id: String, ha_storage: Option<ObjectStoreConfig>, ha_coordinator: Option<CoordinatorConfig>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if ha_storage.is_none() && ha_coordinator.is_none() {
-            self.stop_cell_watcher(&cell_id);
-            return None;
-        }
-        self.cell_ha_configs.insert(
-            cell_id.clone(),
-            (ha_storage.clone(), ha_coordinator.clone()),
-        );
-        let key = ha_cfg_key(&ha_storage, &ha_coordinator);
-        ret_if!(
-            self.watched_cells
-                .get(&cell_id)
-                .is_some_and(|ex| ex.cfg_key == key),
-            None
-        );
-        let my_id = self.next_watcher_id.fetch_add(1, Ordering::Relaxed);
-        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-        if let Some(old) = self
-            .watched_cells
-            .insert(cell_id.clone(), mk_watched(my_id, key, stop_tx))
-        {
-            let _ = old.stop_tx.send(true);
-        }
-        let (weak, mut s_rx) = (Arc::downgrade(self), self.shutdown_rx.clone());
-        let coord = ha_coordinator.unwrap_or(CoordinatorConfig::ObjectStore);
+        if ha_storage.is_none() && ha_coordinator.is_none() { self.stop_cell_watcher(&cell_id); return None; }
+        self.cell_ha_configs.insert(cell_id.clone(), (ha_storage.clone(), ha_coordinator.clone()));
+        let key = ha_cfg_key(&ha_storage, &ha_coordinator); ret_if!(self.watched_cells.get(&cell_id).is_some_and(|ex| ex.cfg_key == key), None);
+        let my_id = self.next_watcher_id.fetch_add(1, Ordering::Relaxed); let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        if let Some(old) = self.watched_cells.insert(cell_id.clone(), mk_watched(my_id, key, stop_tx))
+        { let _ = old.stop_tx.send(true); }
+        let (weak, mut s_rx) = (Arc::downgrade(self), self.shutdown_rx.clone()); let coord = ha_coordinator.unwrap_or(CoordinatorConfig::ObjectStore);
         Some(tokio::spawn(async move {
-            let (mut last_term, mut backoff) = (0u64, 200u64);
-            'outer: while !*s_rx.borrow() && !*stop_rx.borrow() {
-                if weak.upgrade().is_none() {
-                    break;
-                }
-                let (wtx, wrx) = tokio::sync::watch::channel(false);
-                let res = tokio::select! {
-                    biased;
-                    _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
+            let (mut last_term, mut backoff) = (0u64, 200u64); 'outer: while !*s_rx.borrow() && !*stop_rx.borrow() {
+                if weak.upgrade().is_none() { break; }
+                let (wtx, wrx) = tokio::sync::watch::channel(false); let res = tokio::select! {
+                    biased; _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
                     _ = crate::wait_shutdown(&mut stop_rx) => { let _ = wtx.send(true); break 'outer; }
-                    r = async {
-                        simpledb_storage::build_lease_backend(&coord, ha_storage.as_ref())
-                            .await?
-                            .watch_published_lease(wrx)
-                            .await
-                    } => r,
-                };
-                let mut lrx = match res {
-                    Ok(rx) => {
-                        backoff = 200;
-                        rx
-                    }
+                    r = async { simpledb_storage::build_lease_backend(&coord, ha_storage.as_ref()).await?.watch_published_lease(wrx).await } => r,
+                }; let mut lrx = match res {
+                    Ok(rx) => { backoff = 200; rx }
                     Err(e) => {
-                        let _ = wtx.send(true);
-                        tracing::warn!(cell = %cell_id, "Router HA watch/init failed: {e}");
-                        tokio::select! {
-                            biased;
-                            _ = crate::wait_shutdown(&mut s_rx) => break 'outer,
-                            _ = crate::wait_shutdown(&mut stop_rx) => break 'outer,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
+                        let _ = wtx.send(true); tracing::warn!(cell = %cell_id, "Router HA watch/init failed: {e}"); tokio::select! {
+                            biased; _ = crate::wait_shutdown(&mut s_rx) => break 'outer,
+                            _ = crate::wait_shutdown(&mut stop_rx) => break 'outer, _ = tokio::time::sleep(Duration::from_millis(backoff)) => {}
                         }
-                        backoff = (backoff * 2).min(5_000);
-                        continue;
+                        backoff = (backoff * 2).min(5_000); continue;
                     }
-                };
-                loop {
-                    let Some(dir) = weak.upgrade() else {
-                        let _ = wtx.send(true);
-                        break 'outer;
-                    };
-                    let cur_l = lrx.borrow().clone();
-                    if let Some(l) = cur_l
-                        && l.term > last_term
-                        && let Some(p) = dir.get_cell(&cell_id)
-                    {
-                        last_term = l.term;
-                        if p.set_primary_with_term(l.advertise_url, Some(l.term)) {
-                            dir.probe_cell(&p).await;
-                        }
-                    }
-                    drop(dir);
-                    let closed = tokio::select! {
-                        biased;
-                        _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
+                }; loop {
+                    let Some(dir) = weak.upgrade() else { let _ = wtx.send(true); break 'outer; }; let cur_l = lrx.borrow().clone();
+                    if let Some(l) = cur_l && l.term > last_term && let Some(p) = dir.get_cell(&cell_id)
+                    { last_term = l.term; if p.set_primary_with_term(l.advertise_url, Some(l.term)) { dir.probe_cell(&p).await; } }
+                    drop(dir); let closed = tokio::select! {
+                        biased; _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
                         _ = crate::wait_shutdown(&mut stop_rx) => { let _ = wtx.send(true); break 'outer; }
                         r = lrx.changed() => r.is_err(),
-                    };
-                    if closed {
-                        let _ = wtx.send(true);
-                        tokio::select! {
-                            biased;
-                            _ = crate::wait_shutdown(&mut s_rx) => break 'outer,
-                            _ = crate::wait_shutdown(&mut stop_rx) => break 'outer,
-                            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }; if closed {
+                        let _ = wtx.send(true); tokio::select! {
+                            biased; _ = crate::wait_shutdown(&mut s_rx) => break 'outer,
+                            _ = crate::wait_shutdown(&mut stop_rx) => break 'outer, _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                         }
                         break;
                     }
                 }
             }
-            if let Some(dir) = weak.upgrade() {
-                dir.watched_cells.remove_if(&cell_id, |_, w| w.id == my_id);
-            }
+            if let Some(dir) = weak.upgrade() { dir.watched_cells.remove_if(&cell_id, |_, w| w.id == my_id); }
         }))
     }
-    pub async fn sync_cell_ha_primary_once(
-        &self,
-        cell_id: &str,
-        ha_storage: Option<&ObjectStoreConfig>,
-        ha_coordinator: Option<&CoordinatorConfig>,
-    ) {
-        let coord = ha_coordinator
-            .cloned()
-            .unwrap_or(CoordinatorConfig::ObjectStore);
-        let res = tokio::time::timeout(Duration::from_secs(2), async {
-            simpledb_storage::build_lease_backend(&coord, ha_storage)
-                .await?
-                .read_published_lease()
-                .await
-        })
-        .await;
-        if let Ok(Ok(Some(l))) = res
-            && let Some(p) = self.get_cell(cell_id)
-        {
-            p.set_primary_with_term(l.advertise_url, Some(l.term));
-        }
+    pub async fn sync_cell_ha_primary_once(&self, cell_id: &str, ha_storage: Option<&ObjectStoreConfig>, ha_coordinator: Option<&CoordinatorConfig>) {
+        let coord = ha_coordinator.cloned().unwrap_or(CoordinatorConfig::ObjectStore); let res = tokio::time::timeout(Duration::from_secs(2), async {
+            simpledb_storage::build_lease_backend(&coord, ha_storage).await?.read_published_lease().await
+        }).await; if let Ok(Ok(Some(l))) = res && let Some(p) = self.get_cell(cell_id)
+        { p.set_primary_with_term(l.advertise_url, Some(l.term)); }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// R5-D5: When a router holds a higher HA primary term than a synced persisted topology
     /// snapshot (`!apply_p`), the stale snapshot's `primary_url` is a demoted former primary and
     /// must remain in `replicas` (never drained/dropped or erased on subsequent CAS exports).
     #[tokio::test]
     async fn r5_d5_stale_term_topology_sync_preserves_demoted_primary_replica() {
-        let cell = CellPool::new(
-            "cell-1",
-            "http://node-a:8080".into(),
-            vec!["http://node-b:8080".into()],
-        );
-        cell.primary_term.store(1, Ordering::Release);
-        let dir = RouterDirectory::new(cell.clone());
-
+        let cell = CellPool::new("cell-1", "http://node-a:8080".into(), vec!["http://node-b:8080".into()]);
+        cell.primary_term.store(1, Ordering::Release); let dir = RouterDirectory::new(cell.clone());
         // HA failover promotes node-b at term 2 -> node-a becomes a replica and is probed healthy.
-        assert!(cell.set_primary_with_term("http://node-b:8080".into(), Some(2)));
-        assert_eq!(cell.primary().url, "http://node-b:8080");
-        assert_eq!(cell.primary_term(), 2);
-        {
-            let snap = cell.snapshot();
-            assert_eq!(snap.replicas.len(), 1);
-            assert_eq!(snap.replicas[0].url, "http://node-a:8080");
-            snap.replicas[0].healthy.store(true, Ordering::Release);
+        assert!(cell.set_primary_with_term("http://node-b:8080".into(), Some(2))); assert_eq!(cell.primary().url, "http://node-b:8080");
+        assert_eq!(cell.primary_term(), 2); {
+            let snap = cell.snapshot(); assert_eq!(snap.replicas.len(), 1);
+            assert_eq!(snap.replicas[0].url, "http://node-a:8080"); snap.replicas[0].healthy.store(true, Ordering::Release);
         }
-
         // Another router at stale term 1 writes rev 2 carrying {primary: node-a, term: 1, replicas: [node-b]}.
         let stale = PersistedRouterTopology {
-            revision: 2,
-            cells: vec![PersistedCellSpec {
-                cell_id: "cell-1".into(),
-                primary_url: "http://node-a:8080".into(),
-                primary_term: 1,
-                replica_urls: vec!["http://node-b:8080".into()],
-                ha_storage: None,
-                ha_coordinator: None,
-            }],
-            tenant_bindings: BTreeMap::new(),
-            write_nonce: None,
-            prev_nonce: None,
-            recent_nonces: vec![],
-        };
-        dir.apply_topology_preserve_higher_terms(&stale, false);
-
+            revision: 2, cells: vec![PersistedCellSpec {
+                cell_id: "cell-1".into(), primary_url: "http://node-a:8080".into(), primary_term: 1, replica_urls: vec!["http://node-b:8080".into()],
+                ha_storage: None, ha_coordinator: None,
+            }], tenant_bindings: BTreeMap::new(), write_nonce: None, prev_nonce: None, recent_nonces: vec![],
+        }; dir.apply_topology_preserve_higher_terms(&stale, false);
         // node-b must stay primary at term 2 AND node-a must remain a healthy, non-draining replica!
-        let after = cell.snapshot();
-        assert_eq!(after.primary.url, "http://node-b:8080");
-        assert_eq!(cell.primary_term(), 2);
-        assert_eq!(after.replicas.len(), 1, "demoted replica node-a must not be dropped");
-        assert_eq!(after.replicas[0].url, "http://node-a:8080");
-        assert!(after.replicas[0].healthy.load(Ordering::Acquire));
+        let after = cell.snapshot(); assert_eq!(after.primary.url, "http://node-b:8080");
+        assert_eq!(cell.primary_term(), 2); assert_eq!(after.replicas.len(), 1, "demoted replica node-a must not be dropped");
+        assert_eq!(after.replicas[0].url, "http://node-a:8080"); assert!(after.replicas[0].healthy.load(Ordering::Acquire));
         assert!(!after.replicas[0].draining.load(Ordering::Acquire));
-
-        let exported = dir.export_persisted_topology(3);
-        assert_eq!(exported.cells[0].primary_url, "http://node-b:8080");
+        let exported = dir.export_persisted_topology(3); assert_eq!(exported.cells[0].primary_url, "http://node-b:8080");
         assert_eq!(exported.cells[0].replica_urls, vec!["http://node-a:8080".to_string()]);
     }
 }

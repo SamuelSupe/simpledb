@@ -4,49 +4,55 @@ use crate::{busy_err, skip_interval, with_bearer};
 use serde_json::json;
 use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, StorageConfig};
 use simpledb_common::{DbResult, NodeRole};
-use simpledb_storage::{
-    ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage, StorageEngine, build_lease_backend,
-};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage, StorageEngine, build_lease_backend};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-};
-
-pub(crate) const ORPHAN_PINS: &[&str] =
-    &["migration_", "pitr_clone_", crate::dump::DUMP_PIN_PREFIX];
-
+use tokio::{sync::{mpsc, watch}, task::JoinHandle};
+pub(crate) const ORPHAN_PINS: &[&str] = &["migration_", "pitr_clone_", crate::dump::DUMP_PIN_PREFIX];
 fns! {
     fn demote_primary(s: &AppState) { s.ha_demoted.store(true, Ordering::Release); if let Some(p) = s.primary_storage() { p.mark_fenced(); } }
     fn eff_dl(c: &Arc<dyn LeaseBackend>, l: &ClaimedLease, local: Instant) -> Instant { c.fence_deadline(l).map_or(local, |dl| dl.min(local)) }
 }
 afns! {
     async fn revoke_2s(c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) { let _ = tokio::time::timeout(Duration::from_secs(2), c.revoke_lease(l)).await; }
-    async fn fence_primary(s: &AppState, rt: &NodeRuntime, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
+    async fn fence_primary(s: &AppState, ha: &HaConfig, adv: &str, rt: &NodeRuntime, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
         demote_primary(s); rt.control.shutdown(); revoke_2s(c, l).await;
+        // Phase 2.2: Symmetric auto-promoting leaders cleanly demote in-place to a live warm Replica
+        // preserving hot L1/L2 cache and subscribing to the new leader (no zombie 503 primary).
+        if ha.auto_promote && !*s.shutdown_rx.borrow() && !*s.lease_shutdown_rx.borrow() && let Some(p) = &rt.primary_storage
+            && let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica()).await
+            && let Ok(new_rt) = build_node_runtime(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone()).await
+        {
+            // Serialize with RunningNode::shutdown and re-check shutdown flags under ha_lifecycle_lock
+            // so a concurrent shutdown cannot be overwritten with a live Replica + spawned tasks.
+            let _hg = s.ha_lifecycle_lock.lock().await;
+            if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() { rep.stop_background_sync(); return; }
+            s.swap_runtime(new_rt); s.ha_demoted.store(false, Ordering::Release);
+            let (f_tx, f_rx) = watch::channel(false); let (mut sd, stop_c) = (s.shutdown_rx.clone(), f_tx.clone());
+            tokio::spawn(async move { wait_shutdown(&mut sd).await; let _ = stop_c.send(true); });
+            if let Ok(cli) = build_http_client(s.client_tls.as_ref(), 4, 3) {
+                drop(crate::sse::spawn_ha_hybrid_follower_with_tls(
+                    None, adv.to_owned(), s.storage_cfg.clone(), rep, cli, s.client_tls.clone(), s.auth_cfg.admin_token.clone(), f_rx,
+                ));
+            }
+            drop(spawn_standby_failover_loop(s.clone(), ha.clone(), adv.to_owned(), f_tx, s.shutdown_rx.clone()));
+            s.diagnostics.record_audit("ha.demote_to_replica", &ha.node_id, None, &s.cell_id, "ok", format!("term={} url={adv}", l.record.term));
+            return;
+        }
         if let Some(p) = &rt.primary_storage { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
     }
     pub(crate) async fn abort_primary(p: &PrimaryStorage, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
-        p.mark_fenced(); revoke_2s(c, l).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await;
+        p.mark_fenced(); revoke_2s(c, l).await; let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await;
     }
     async fn open_primary_for_lease(cfg: &StorageConfig, coord: &Arc<dyn LeaseBackend>, lease: &mut ClaimedLease) -> DbResult<Arc<PrimaryStorage>> {
         let p = match PrimaryStorage::open_with_lease_context(cfg.clone(), lease.record.term, lease.backend_lease_id).await {
             Ok(p) => p, Err(e) => { revoke_2s(coord, lease).await; return Err(e); }
-        };
-        lease.record.writer_epoch = p.writer_epoch();
-        let _ = p.clear_orphan_pins(ORPHAN_PINS).await;
-        Ok(p)
+        }; lease.record.writer_epoch = p.writer_epoch(); let _ = p.clear_orphan_pins(ORPHAN_PINS).await; Ok(p)
     }
     async fn probe_primary_alive(cli: &reqwest::Client, url: &str) -> bool {
         tokio::time::timeout(Duration::from_millis(400), async {
             let r = cli.get(format!("{}/v1/health", url.trim_end_matches('/'))).timeout(Duration::from_millis(400)).send().await.ok()?;
-            r.status().is_success().then_some(())?;
-            let b: serde_json::Value = r.json().await.ok()?;
+            r.status().is_success().then_some(())?; let b: serde_json::Value = r.json().await.ok()?;
             (b.get("role").and_then(|v| v.as_str()) == Some("primary")).then_some(())
         }).await.ok().flatten().is_some()
     }
@@ -55,10 +61,8 @@ afns! {
     }
     pub(crate) async fn connect_lease_until_shutdown(cfg: &StorageConfig, sd: &mut watch::Receiver<bool>) -> Option<Arc<dyn LeaseBackend>> {
         loop {
-            ret_if!(*sd.borrow(), None);
-            match build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await {
-                Ok(c) => return Some(c),
-                Err(e) => {
+            ret_if!(*sd.borrow(), None); match build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await {
+                Ok(c) => return Some(c), Err(e) => {
                     tracing::warn!("HA coord init failed: {e}");
                     tokio::select! { _ = wait_shutdown(sd) => return None, _ = tokio::time::sleep(Duration::from_millis(500)) => {} }
                 }
@@ -70,17 +74,13 @@ afns! {
         if matches!(cfg.coordinator, CoordinatorConfig::ObjectStore) && let Some(cur) = coord.read_lease().await?
             && cur.advertise_url.trim_end_matches('/') != adv.trim_end_matches('/')
             && let Ok(cli) = build_http_client(ctls, 2, 1) && probe_primary_alive(&cli, &cur.advertise_url).await
-        {
-            return Err(busy_err(format!("HA primary term {} is already active at {}", cur.term, cur.advertise_url)));
-        }
-        let (ttl_ms, mut claimed) = (ha.lease_ttl_ms.max(600), None);
-        for _ in 0..8 {
+        { return Err(busy_err(format!("HA primary term {} is already active at {}", cur.term, cur.advertise_url))); }
+        let (ttl_ms, mut claimed) = (ha.lease_ttl_ms.max(600), None); for _ in 0..8 {
             if let Some(l) = coord.try_claim_term_only(ha.node_id.clone(), adv.into(), 0, ttl_ms).await? { claimed = Some(l); break; }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let mut lease = claimed.ok_or_else(|| busy_err("HA primary failed to acquire initial lease term — another leader is active"))?;
-        let primary = open_primary_for_lease(cfg, &coord, &mut lease).await?;
-        if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
+        let primary = open_primary_for_lease(cfg, &coord, &mut lease).await?; if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
             abort_primary(&primary, &coord, &lease).await;
             return Err(busy_err(format!("HA primary term {} preempted before publish", lease.record.term)));
         }
@@ -91,34 +91,32 @@ afns! {
     async fn try_promote_standby(state: &AppState, ha: &HaConfig, adv: &str, mut coord: Arc<dyn LeaseBackend>, (exp, ttl_ms): (Option<u64>, u64), f_stop: &watch::Sender<bool>, sd: &watch::Receiver<bool>) -> bool {
         let mut cfg = state.storage_cfg.clone();
         if let CoordinatorConfig::Etcd(ec) = &cfg.coordinator && let Some(live) = simpledb_storage::coord::etcd::promotion_endpoints(ec).await {
-            cfg.coordinator = CoordinatorConfig::Etcd(live);
-            match build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await {
-                Ok(b) => coord = b,
-                Err(e) => { tracing::warn!("HA takeover coord unavailable: {e}"); return false; }
+            cfg.coordinator = CoordinatorConfig::Etcd(live); match build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await {
+                Ok(b) => coord = b, Err(e) => { tracing::warn!("HA takeover coord unavailable: {e}"); return false; }
             }
         }
         let claim = match exp {
             Some(e) => coord.try_claim_term_after(e, ha.node_id.clone(), adv.into(), 0, ttl_ms).await,
             None => coord.try_claim_term_only(ha.node_id.clone(), adv.into(), 0, ttl_ms).await,
-        };
-        let mut lease = match claim {
-            Ok(Some(l)) => l, Ok(None) => return false,
-            Err(e) => { tracing::warn!("HA term claim error: {e}"); return false; }
-        };
-        if *sd.borrow() { revoke_2s(&coord, &lease).await; return true; }
-        let primary = match open_primary_for_lease(&cfg, &coord, &mut lease).await {
-            Ok(p) => p, Err(e) => { tracing::error!("HA promotion PrimaryStorage::open failed: {e}"); return false; }
-        };
-        if *sd.borrow() { abort_primary(&primary, &coord, &lease).await; return true; }
+        }; let mut lease = match claim {
+            Ok(Some(l)) => l, Ok(None) => return false, Err(e) => { tracing::warn!("HA term claim error: {e}"); return false; }
+        }; if *sd.borrow() { revoke_2s(&coord, &lease).await; return true; }
+        let prev_replica = state.current_runtime().replica_storage.clone(); let primary = if let Some(ref warm_rep) = prev_replica {
+            match warm_rep.promote_in_place(cfg.clone(), lease.record.term, lease.backend_lease_id).await {
+                Ok(p) => { lease.record.writer_epoch = p.writer_epoch(); let _ = p.clear_orphan_pins(ORPHAN_PINS).await; p }
+                Err(e) => { revoke_2s(&coord, &lease).await; tracing::error!("HA warm in-place promotion failed: {e}"); return false; }
+            }
+        } else {
+            match open_primary_for_lease(&cfg, &coord, &mut lease).await {
+                Ok(p) => p, Err(e) => { tracing::error!("HA promotion PrimaryStorage::open failed: {e}"); return false; }
+            }
+        }; if *sd.borrow() { abort_primary(&primary, &coord, &lease).await; return true; }
         let new_ep = lease.record.writer_epoch;
-        let new_rt = match build_node_runtime(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), &cfg, state.txn_cfg.clone()).await {
+        let new_rt = match build_node_runtime(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone()).await {
             Ok(rt) => rt,
             Err(e) => { abort_primary(&primary, &coord, &lease).await; tracing::error!("HA promotion runtime build failed: {e}"); return false; }
-        };
-        let _hg = state.ha_lifecycle_lock.lock().await;
-        let (now, fence_ttl) = (Instant::now(), Duration::from_millis(ttl_ms).mul_f64(0.8));
-        lease.claimed_at = now;
-        let stop = *sd.borrow();
+        }; let _hg = state.ha_lifecycle_lock.lock().await;
+        let (now, fence_ttl) = (Instant::now(), Duration::from_millis(ttl_ms).mul_f64(0.8)); lease.claimed_at = now; let stop = *sd.borrow();
         if stop || coord.fence_deadline(&lease).is_some_and(|dl| now >= dl) || primary.bind_lease_fence(coord.clone(), &lease, fence_ttl).is_err() {
             drop(_hg); abort_primary(&primary, &coord, &lease).await; return stop;
         }
@@ -126,23 +124,17 @@ afns! {
             tracing::warn!("HA promotion term {} preempted before publish", lease.record.term);
             drop(_hg); abort_primary(&primary, &coord, &lease).await; return false;
         }
-        if *sd.borrow() || *state.lease_shutdown_rx.borrow() {
-            drop(_hg); abort_primary(&primary, &coord, &lease).await; return true;
-        }
-        state.swap_runtime(new_rt);
-        let _ = f_stop.send(true);
-        state.ha_term.store(lease.record.term, Ordering::Release);
-        state.ha_demoted.store(false, Ordering::Release);
+        if *sd.borrow() || *state.lease_shutdown_rx.borrow() { drop(_hg); abort_primary(&primary, &coord, &lease).await; return true; }
+        state.swap_runtime(new_rt); if let Some(ref warm_rep) = prev_replica { warm_rep.stop_background_sync(); }
+        let _ = f_stop.send(true); state.ha_term.store(lease.record.term, Ordering::Release); state.ha_demoted.store(false, Ordering::Release);
         state.diagnostics.record_audit("ha.promote", &ha.node_id, None, &state.cell_id, "ok", format!("term={} writer_epoch={new_ep} url={adv}", lease.record.term));
         let h = spawn_primary_lease_loop(state.clone(), ha.clone(), adv.into(), lease, coord, state.lease_shutdown_rx.clone());
-        *state.ha_lease_handle.lock().await = Some(h);
-        true
+        *state.ha_lease_handle.lock().await = Some(h); true
     }
     async fn notify_router_primary(state: &AppState, ha: &HaConfig, adv: &str, term: u64) -> bool {
         let Some(ref rurl) = ha.router_url else { return true };
         let Ok(cli) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return false };
-        let url = format!("{}/v1/router/cells/{}/primary", rurl.trim_end_matches('/'), state.cell_id);
-        for a in 0..5u32 {
+        let url = format!("{}/v1/router/cells/{}/primary", rurl.trim_end_matches('/'), state.cell_id); for a in 0..5u32 {
             ret_if!(state.ha_demoted.load(Ordering::Acquire), false);
             let req = cli.put(&url).timeout(Duration::from_secs(3)).json(&json!({"primary_url": adv, "term": term}));
             match with_bearer(req, ha.router_admin_token.as_deref()).send().await {
@@ -163,49 +155,35 @@ fns! {
     }
     pub(crate) fn spawn_primary_lease_loop(state: AppState, ha: HaConfig, adv: String, mut lease: ClaimedLease, coord: Arc<dyn LeaseBackend>, mut sd: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(async move {
-            let ttl_ms = ha.lease_ttl_ms.max(600);
-            let (fence_ttl, term) = (Duration::from_millis(ttl_ms).mul_f64(0.8), lease.record.term);
+            let ttl_ms = ha.lease_ttl_ms.max(600); let (fence_ttl, term) = (Duration::from_millis(ttl_ms).mul_f64(0.8), lease.record.term);
             state.ha_term.store(term, Ordering::Release);
             let (router_ok, notify_busy, mut last_notify) = (Arc::new(AtomicBool::new(ha.router_url.is_none())), Arc::new(AtomicBool::new(false)), Instant::now());
-            try_notify_router(&state, &ha, &adv, term, &router_ok, &notify_busy);
-            let div = if lease.backend_lease_id.is_some() { 12 } else { 4 };
-            let (mut tk, mut last_ok) = (skip_interval(Duration::from_millis((ttl_ms / div).max(100))), lease.claimed_at);
-            while !*sd.borrow() {
-                let local = last_ok + fence_ttl;
-                let eff = eff_dl(&coord, &lease, local);
-                if Instant::now() >= eff {
+            try_notify_router(&state, &ha, &adv, term, &router_ok, &notify_busy); let div = if lease.backend_lease_id.is_some() { 12 } else { 4 };
+            let (mut tk, mut last_ok) = (skip_interval(Duration::from_millis((ttl_ms / div).max(100))), lease.claimed_at); while !*sd.borrow() {
+                let local = last_ok + fence_ttl; let eff = eff_dl(&coord, &lease, local); if Instant::now() >= eff {
                     tracing::error!("HA lease fence deadline reached — self-fencing primary");
-                    fence_primary(&state, &state.current_runtime(), &coord, &lease).await;
-                    return;
+                    fence_primary(&state, &ha, &adv, &state.current_runtime(), &coord, &lease).await; return;
                 }
                 tokio::select! {
-                    _ = wait_shutdown(&mut sd) => break,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(eff)) => continue,
+                    _ = wait_shutdown(&mut sd) => break, _ = tokio::time::sleep_until(tokio::time::Instant::from_std(eff)) => continue,
                     _ = tk.tick() => {
-                        let rt = state.current_runtime();
-                        when!(rt.role != NodeRole::Primary => break);
-                        if rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) { fence_primary(&state, &rt, &coord, &lease).await; return; }
+                        let rt = state.current_runtime(); when!(rt.role != NodeRole::Primary => break);
+                        if rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) { fence_primary(&state, &ha, &adv, &rt, &coord, &lease).await; return; }
                         let eff = eff_dl(&coord, &lease, local);
-                        if Instant::now() >= eff { fence_primary(&state, &rt, &coord, &lease).await; return; }
-                        let (started, claim) = (Instant::now(), lease.clone());
-                        let ren = {
-                            let pending = coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch());
-                            tokio::pin!(pending);
-                            let mut until = eff;
-                            loop {
+                        if Instant::now() >= eff { fence_primary(&state, &ha, &adv, &rt, &coord, &lease).await; return; }
+                        let (started, claim) = (Instant::now(), lease.clone()); let ren = {
+                            let pending = coord.renew_lease(&mut lease, rt.sql.storage().writer_epoch()); tokio::pin!(pending);
+                            let mut until = eff; loop {
                                 let rep = tokio::time::timeout_at(tokio::time::Instant::from_std(until), &mut pending).await;
-                                when!(matches!(rep, Ok(Ok(false))) => break Some(Ok(false)));
-                                let cur = eff_dl(&coord, &claim, local);
-                                when!(Instant::now() >= cur => break None);
-                                if let Ok(r) = rep { break Some(r); }
-                                when!(cur <= until => break None);
-                                until = cur;
+                                when!(matches!(rep, Ok(Ok(false))) => break Some(Ok(false))); let cur = eff_dl(&coord, &claim, local);
+                                when!(Instant::now() >= cur => break None); if let Ok(r) = rep { break Some(r); }
+                                when!(cur <= until => break None); until = cur;
                             }
                         }.filter(|r| !matches!(r, Ok(true)) || rt.primary_storage.as_ref().is_none_or(|p| p.confirm_lease_renewal(started).is_ok()));
                         match ren {
                             Some(Ok(true)) => { last_ok = started; when!(!router_ok.load(Ordering::Acquire) && last_notify.elapsed() >= Duration::from_secs(5) && try_notify_router(&state, &ha, &adv, term, &router_ok, &notify_busy) => last_notify = Instant::now()); }
                             Some(Err(e)) if Instant::now() < eff_dl(&coord, &lease, local) => tracing::warn!("HA lease renewal error: {e}"),
-                            _ => { fence_primary(&state, &rt, &coord, &lease).await; return; }
+                            _ => { fence_primary(&state, &ha, &adv, &rt, &coord, &lease).await; return; }
                         }
                     }
                 }
@@ -216,33 +194,25 @@ fns! {
     pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, adv: String, f_stop: watch::Sender<bool>, mut sd: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(async move {
             let Ok(cli) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return };
-            let Some(coord) = connect_lease_until_shutdown(&state.storage_cfg, &mut sd).await else { return };
-            let ttl_ms = ha.lease_ttl_ms.max(600);
+            let Some(coord) = connect_lease_until_shutdown(&state.storage_cfg, &mut sd).await else { return }; let ttl_ms = ha.lease_ttl_ms.max(600);
             let (ttl, mut tk) = (Duration::from_millis(ttl_ms), skip_interval(Duration::from_millis((ttl_ms / 4).clamp(100, 500))));
             let mut rx = coord.subscribe_failover_trigger(sd.clone()).await.ok().flatten();
-            let (mut last_key, mut last_prog) = (None::<(u64, u64)>, Instant::now());
-            while !*sd.borrow() && state.role() != NodeRole::Primary {
+            let (mut last_key, mut last_prog) = (None::<(u64, u64)>, Instant::now()); while !*sd.borrow() && state.role() != NodeRole::Primary {
                 let imm = tokio::select! {
-                    _ = wait_shutdown(&mut sd) => break,
-                    ev = recv_failover(&mut rx) => match ev {
+                    _ = wait_shutdown(&mut sd) => break, ev = recv_failover(&mut rx) => match ev {
                         Some(LeaseWatchEvent::ExpiredOrDeleted) => true,
                         Some(LeaseWatchEvent::Updated(r)) => { (last_key, last_prog) = (Some((r.term, r.lease_seq)), Instant::now()); continue; }
                         None => { rx = None; continue; }
-                    },
-                    _ = tk.tick() => { if rx.is_none() { rx = coord.subscribe_failover_trigger(sd.clone()).await.ok().flatten(); } false }
-                };
-                when!(*sd.borrow() || state.role() == NodeRole::Primary => break);
-                let exp = if !imm {
-                    let Ok(lo) = coord.read_lease().await else { continue };
-                    let ck = lo.as_ref().map(|l| (l.term, l.lease_seq));
+                    }, _ = tk.tick() => { if rx.is_none() { rx = coord.subscribe_failover_trigger(sd.clone()).await.ok().flatten(); } false }
+                }; when!(*sd.borrow() || state.role() == NodeRole::Primary => break); let exp = if !imm {
+                    let Ok(lo) = coord.read_lease().await else { continue }; let ck = lo.as_ref().map(|l| (l.term, l.lease_seq));
                     if ck != last_key { (last_key, last_prog) = (ck, Instant::now()); continue; }
                     when!(last_prog.elapsed() < ttl => continue);
                     if last_prog.elapsed() < ttl * 2 && let Some(l) = &lo && l.advertise_url.trim_end_matches('/') != adv.trim_end_matches('/') && probe_primary_alive(&cli, &l.advertise_url).await {
                         continue;
                     }
                     Some(lo.as_ref().map_or(0, |l| l.term))
-                } else { None };
-                when!(try_promote_standby(&state, &ha, &adv, coord.clone(), (exp, ttl_ms), &f_stop, &sd).await => break);
+                } else { None }; when!(try_promote_standby(&state, &ha, &adv, coord.clone(), (exp, ttl_ms), &f_stop, &sd).await => break);
                 last_prog = Instant::now();
             }
         })
