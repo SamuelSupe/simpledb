@@ -71,6 +71,8 @@ pub struct MemoryArbiterSnapshot {
     pub memtable_budget_bytes: u64,
     pub sql_qos_budget_bytes: u64,
     pub memtable_in_use_bytes: u64,
+    #[serde(default)]
+    pub replica_memtable_in_use_bytes: u64,
     pub sql_qos_in_use_bytes: u64,
 }
 
@@ -96,6 +98,7 @@ pub struct GlobalMemoryBudget {
     memtable_budget_bytes: u64,
     sql_qos_budget_bytes: u64,
     memtable_in_use: std::sync::atomic::AtomicU64,
+    replica_memtable_in_use: std::sync::atomic::AtomicU64,
     sql_qos_in_use: std::sync::atomic::AtomicU64,
     flush_wakers: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
 }
@@ -131,6 +134,7 @@ impl GlobalMemoryBudget {
             memtable_budget_bytes: memtable_budget_bytes.max(16 << 20),
             sql_qos_budget_bytes: sql_qos_budget_bytes.max(16 << 20),
             memtable_in_use: std::sync::atomic::AtomicU64::new(0),
+            replica_memtable_in_use: std::sync::atomic::AtomicU64::new(0),
             sql_qos_in_use: std::sync::atomic::AtomicU64::new(0),
             flush_wakers: std::sync::Mutex::new(Vec::new()),
         })
@@ -161,6 +165,13 @@ impl GlobalMemoryBudget {
     }
     pub fn release_memtable(&self, bytes: u64) { release_atomic(&self.memtable_in_use, bytes) }
     pub fn memtable_in_use_bytes(&self) -> u64 { self.memtable_in_use.load(std::sync::atomic::Ordering::Acquire) }
+    /// Track unflushable Replica MemTables separately so replica WAL tails on a mixed DataNode
+    /// cannot permanently saturate flushable Primary `memtable_in_use` and deadlock Primary writes.
+    pub fn add_replica_memtable_bytes(&self, bytes: u64) -> u64 {
+        self.replica_memtable_in_use.fetch_add(bytes, std::sync::atomic::Ordering::AcqRel).saturating_add(bytes)
+    }
+    pub fn release_replica_memtable(&self, bytes: u64) { release_atomic(&self.replica_memtable_in_use, bytes) }
+    pub fn replica_memtable_in_use_bytes(&self) -> u64 { self.replica_memtable_in_use.load(std::sync::atomic::Ordering::Acquire) }
     pub fn memtable_pressure(&self) -> bool { (self.memtable_in_use_bytes() as u128) * 5 >= (self.memtable_budget_bytes as u128) * 4 }
     pub fn memtable_over_budget(&self) -> bool { self.memtable_in_use_bytes() >= self.memtable_budget_bytes }
     pub fn try_reserve_sql(&self, bytes: u64) -> bool { try_reserve_atomic(&self.sql_qos_in_use, self.sql_qos_budget_bytes, bytes) }
@@ -174,6 +185,7 @@ impl GlobalMemoryBudget {
             memtable_budget_bytes: self.memtable_budget_bytes,
             sql_qos_budget_bytes: self.sql_qos_budget_bytes,
             memtable_in_use_bytes: self.memtable_in_use.load(std::sync::atomic::Ordering::Relaxed),
+            replica_memtable_in_use_bytes: self.replica_memtable_in_use.load(std::sync::atomic::Ordering::Relaxed),
             sql_qos_in_use_bytes: self.sql_qos_in_use.load(std::sync::atomic::Ordering::Relaxed),
         }
     }

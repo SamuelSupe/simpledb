@@ -504,7 +504,7 @@ async fn review_c2_f1_table_scoped_lease_fast_isolates_unrelated_tables() {
     // `try_enter_lease_fast()`, while letting unrelated `default.default.users` stay on `lease_fast`.
     tracker.set_table_job(TableDdlJob {
         job_id: 77, tenant_slug: "default".into(), db_name: "default".into(), table_name: "orders".into(),
-        table_id: 100, action: TableDdlKind::CreateTable, state: SchemaState::WriteOnly, schema_version: 11,
+        table_id: 100, physical_id: 0, action: TableDdlKind::CreateTable, state: SchemaState::WriteOnly, schema_version: 11,
         target_cells: vec!["cell-1".into()], owner_node: "router-f1".into(), updated_at_ms: 0,
     });
     assert!(tracker.try_enter_lease_fast().is_none(), "unscoped lease_fast must fail closed during active F1 DDL");
@@ -605,21 +605,25 @@ async fn phase_d3_global_mem_budget_saturation_recovers_via_cross_ls_freeze() {
     let hooks = StorageRuntimeHooks { mem_budget: Some(budget.clone()), ..Default::default() };
     let ls_a = PrimaryStorage::open_with_hooks(local_cfg(&dir.path().join("ls-a")), 1, None, hooks.clone()).await.unwrap();
     let ls_b = PrimaryStorage::open_with_hooks(local_cfg(&dir.path().join("ls-b")), 1, None, hooks).await.unwrap();
-    // Pre-reserve almost the entire global memtable budget, leaving 128 KiB headroom.
-    let pre_reserved = budget.memtable_budget_bytes().saturating_sub(128 << 10);
-    assert!(budget.try_reserve_memtable(pre_reserved));
-    // Write 96 KiB into LS-A (stays active in LS-A's memtable, below LS-A's own 4 MiB flush threshold).
+    // 1. Write 96 KiB into LS-A while well under budget so it deterministically stays in LS-A's active memtable.
     let val_a = Bytes::from(vec![b'A'; 96 << 10]);
     ls_a.commit_batch(1, vec![WriteOp::Put { key: Bytes::from_static(b"k-a"), value: val_a }], Durability::Sync).await.unwrap();
-    assert!(budget.memtable_in_use_bytes() >= pre_reserved + (96 << 10));
-    // Write 64 KiB into LS-B: exceeds remaining 32 KiB headroom -> triggers cross-LS flush waker
-    // -> LS-A freezes & flushes active memtable -> LS-B write succeeds without permanent deadlock!
+    let ls_a_used = budget.memtable_in_use_bytes();
+    assert!(ls_a_used >= (96 << 10), "LS-A active memtable must charge GlobalMemoryBudget (got {ls_a_used})");
+    assert!(ls_a.current_manifest_snapshot().l0_ssts.is_empty(), "LS-A must remain unfrozen before global pressure");
+    // 2. Fill the rest of the global memtable budget so `memtable_over_budget()` triggers on LS-B.
+    let pre_reserved = budget.memtable_budget_bytes().saturating_sub(ls_a_used);
+    assert!(budget.try_reserve_memtable(pre_reserved));
+    assert!(budget.memtable_over_budget(), "global memtable budget must now be saturated");
+    // 3. Write 64 KiB into LS-B: sees saturation -> fires cross-LS pressure waker
+    //    -> LS-A freezes & flushes its active memtable -> LS-B write succeeds without permanent deadlock!
     let val_b = Bytes::from(vec![b'B'; 64 << 10]);
     let write_res = tokio::time::timeout(
         Duration::from_secs(5),
         ls_b.commit_batch(1, vec![WriteOp::Put { key: Bytes::from_static(b"k-b"), value: val_b }], Durability::Sync),
     ).await.expect("LS-B write must not deadlock on GlobalMemoryBudget saturation");
     assert!(write_res.is_ok(), "LS-B write should succeed after LS-A flushes under memory pressure: {write_res:?}");
+    assert!(!ls_a.current_manifest_snapshot().l0_ssts.is_empty(), "cross-LS pressure must have flushed LS-A to L0 SST");
     budget.release_memtable(pre_reserved);
     ls_a.graceful_shutdown().await.unwrap();
     ls_b.graceful_shutdown().await.unwrap();
@@ -803,4 +807,303 @@ async fn phase_e3_o1_catalog_sharded_active_ts_compiled_join_and_projection() {
     assert_eq!(dist.schema_lease.min_active_tx_ts(), 0);
     router.shutdown().await;
     c1.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase_f1_interactive_tx_commit_unregisters_active_ts_and_releases_pess_locks() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", local_cfg(dir1.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let c2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c2", local_cfg(dir2.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1.url(), vec![], RouterOptions {
+            default_cell_id: Some("c1".into()),
+            distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    router.state.directory.upsert_cell("c2".into(), c2.url(), vec![]);
+    let dist = router.state.dist.as_ref().unwrap().clone();
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    let r = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "CREATE TABLE f1_acct (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 2"
+    })).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    // 1. Begin interactive tx, write across both cells, commit -> active_ts MUST return to None / 0!
+    let tx1: Value = cli.post(format!("{base}/v1/tx/begin")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx1_id = tx1["tx_id"].as_str().unwrap().to_string();
+    let q1 = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "INSERT INTO f1_acct VALUES (1, 100), (2, 200)", "tx_id": tx1_id
+    })).send().await.unwrap();
+    assert_eq!(q1.status(), 200, "{}", q1.text().await.unwrap());
+    assert!(dist.min_active_tx_ts().is_some(), "active interactive tx must pin active_ts while open");
+    let c_res = cli.post(format!("{base}/v1/tx/commit")).json(&json!({ "tx_id": tx1_id })).send().await.unwrap();
+    assert_eq!(c_res.status(), 200, "{}", c_res.text().await.unwrap());
+    assert_eq!(dist.min_active_tx_ts(), None, "commit_interactive_tx must unregister start_ts to avoid permanent GC/SafeTs freeze");
+    assert_eq!(dist.schema_lease.min_active_tx_ts(), 0);
+    // 2. Interactive tx acquiring pessimistic lock (`FOR UPDATE`) then committing releases locks & active_ts.
+    let tx2: Value = cli.post(format!("{base}/v1/tx/begin")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let tx2_id = tx2["tx_id"].as_str().unwrap().to_string();
+    let q2 = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id, bal FROM f1_acct WHERE id = 1 FOR UPDATE", "tx_id": tx2_id
+    })).send().await.unwrap();
+    assert_eq!(q2.status(), 200, "{}", q2.text().await.unwrap());
+    let u2 = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "UPDATE f1_acct SET bal = bal + 50 WHERE id = 1", "tx_id": tx2_id
+    })).send().await.unwrap();
+    assert_eq!(u2.status(), 200, "{}", u2.text().await.unwrap());
+    let c2_res = cli.post(format!("{base}/v1/tx/commit")).json(&json!({ "tx_id": tx2_id })).send().await.unwrap();
+    assert_eq!(c2_res.status(), 200, "{}", c2_res.text().await.unwrap());
+    assert_eq!(dist.min_active_tx_ts(), None);
+    let chk: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT bal FROM f1_acct WHERE id = 1"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(chk["rows"], json!([[150]]));
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase_f2_f1_seal_table_ddl_isolated_and_blocks_rollback_replay() {
+    use simpledb_catalog::ddl::DdlEntry;
+    use simpledb_server::internal_dist::INTERNAL_DIST_RPC_PATH;
+    use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
+    const F1_TAG: u64 = 1u64 << 63;
+    let dir = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c-f2", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let cli = reqwest::Client::new();
+    let call_rpc = |req: DistRpcReq| {
+        let cli = cli.clone();
+        let url = format!("{}{}", c1.url(), INTERNAL_DIST_RPC_PATH);
+        async move {
+            let resp = cli.post(url).body(bincode::serialize(&req).unwrap()).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            bincode::deserialize::<Result<DistRpcResp, DbError>>(&resp.bytes().await.unwrap()).unwrap()
+        }
+    };
+    let mk_schema = |tid: u32, name: &str| TableSchema {
+        default_collation: Collation::Utf8mb4Bin, table_id: tid, db_id: 1, name: name.into(),
+        columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin }],
+        primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
+        check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1,
+        blob_inline_threshold_bytes: 256,
+        partition: Some(PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 2, &["c-f2".into()]).unwrap()),
+        schema_version: 1, partition_group: None,
+    };
+    // 1. Advance global `SEALED_DDL` to 105 on global table (1<<31)|101.
+    const G_BIT: u32 = 1u32 << 31;
+    let (t101, t102, t103) = (G_BIT | 101, G_BIT | 102, G_BIT | 103);
+    let e101 = DdlEntry { tenant: "default".into(), db: "default".into(), name: "t101".into(), table_id: t101, before: 0, after: t101 };
+    call_rpc(DistRpcReq::ApplyDdl(105, vec![(e101, Some(mk_schema(t101, "t101")))], true)).await.unwrap();
+    // 2. Concurrent F1 table DDL with smaller job_id (100 | F1_TAG) on unrelated table t102 MUST SUCCEED.
+    let e102 = DdlEntry { tenant: "default".into(), db: "default".into(), name: "t102".into(), table_id: t102, before: 0, after: t102 };
+    call_rpc(DistRpcReq::ApplyDdl(100 | F1_TAG, vec![(e102, Some(mk_schema(t102, "t102")))], true)).await
+        .expect("F1 per-table seal must not be blocked by unrelated global SEALED_DDL");
+    // 3. Roll back F1 CREATE TABLE (job_id = 200 | F1_TAG, published = false) on table t103.
+    let e103 = DdlEntry { tenant: "default".into(), db: "default".into(), name: "t103".into(), table_id: t103, before: 0, after: t103 };
+    call_rpc(DistRpcReq::ApplyDdl(200 | F1_TAG, vec![(e103.clone(), None)], false)).await.unwrap();
+    // 4. Delayed retry of `published = true` with the same job_id (200 | F1_TAG) MUST BE REJECTED!
+    let replay = call_rpc(DistRpcReq::ApplyDdl(200 | F1_TAG, vec![(e103, Some(mk_schema(t103, "t103")))], true)).await;
+    assert!(matches!(replay, Err(DbError::WriteConflict(_))), "delayed published=true retry must not resurrect rolled-back F1 table DDL: {replay:?}");
+    c1.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase_f2_catalog_cache_rejects_stale_snapshot_and_incremental_put() {
+    use simpledb_catalog::{GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog};
+    let cache = GlobalCatalogCache::new(MemoryGlobalCatalog::new());
+    let mk_meta = |ver: u64| GlobalTableMeta {
+        tenant_slug: "acme".into(), tenant_id: 1, db_name: "db1".into(), db_id: 1,
+        schema: TableSchema {
+            default_collation: Collation::Utf8mb4Bin, table_id: 201, db_id: 1, name: "orders".into(),
+            columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin }],
+            primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
+            check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1,
+            blob_inline_threshold_bytes: 256, partition: None, schema_version: ver, partition_group: None,
+        },
+        schema_version: ver, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
+    };
+    cache.replace_snapshot_with_routes(5, vec![mk_meta(5)], vec![]);
+    assert_eq!(cache.cached_version(), 5);
+    assert_eq!(cache.get_cached("acme", "db1", "orders").unwrap().schema_version, 5);
+    // Older snapshot (ver=3) must NOT rewind cached_version or drop newer entries.
+    cache.replace_snapshot_with_routes(3, vec![], vec![]);
+    assert_eq!(cache.cached_version(), 5);
+    assert_eq!(cache.get_cached("acme", "db1", "orders").unwrap().schema_version, 5);
+    // Stale incremental put (ver=4 < 5) must NOT overwrite v5.
+    cache.apply_incremental_put(mk_meta(4));
+    assert_eq!(cache.get_cached("acme", "db1", "orders").unwrap().schema_version, 5);
+    // Newer incremental put (ver=6) advances cleanly.
+    cache.apply_incremental_put(mk_meta(6));
+    assert_eq!(cache.cached_version(), 6);
+    assert_eq!(cache.get_cached("acme", "db1", "orders").unwrap().schema_version, 6);
+}
+
+#[tokio::test]
+async fn phase_f3a_replica_memtable_does_not_deadlock_primary_writes() {
+    use simpledb_common::GlobalMemoryBudget;
+    use simpledb_storage::{StorageRuntimeHooks, WriteOp};
+    let budget = GlobalMemoryBudget::new(Some(8 << 20));
+    let mt_cap = budget.memtable_budget_bytes();
+    // Simulate unflushable Replica MemTables exceeding 200% of total memtable budget.
+    budget.add_replica_memtable_bytes(mt_cap.saturating_mul(2));
+    assert_eq!(budget.memtable_in_use_bytes(), 0);
+    assert!(budget.replica_memtable_in_use_bytes() >= mt_cap * 2);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PrimaryStorage::open_with_hooks(
+        local_cfg(dir.path()), 0, None,
+        StorageRuntimeHooks { shared_cache: None, mem_budget: Some(budget.clone()), bg_runtime: None },
+    ).await.unwrap();
+    storage.commit_batch(1, vec![WriteOp::Put { key: Bytes::from_static(b"k1"), value: Bytes::from_static(b"v1") }], Durability::Sync).await
+        .expect("Primary writes must not deadlock when Replica MemTables exceed memtable budget");
+    assert_eq!(storage.get_raw(b"k1", storage.visible_lsn()).await.unwrap(), Some(Bytes::from_static(b"v1")));
+    storage.graceful_shutdown().await.unwrap();
+    budget.release_replica_memtable(mt_cap.saturating_mul(2));
+    assert_eq!(budget.replica_memtable_in_use_bytes(), 0);
+}
+
+#[tokio::test]
+async fn phase_f3b_datanode_ls_id_validation_http_fail_closed_and_shutdown_flushes() {
+    use simpledb_common::NodeRole;
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    let root = tempfile::tempdir().unwrap();
+    let d_a = root.path().join("ls-a");
+    let d_b = root.path().join("ls-b");
+    std::fs::create_dir_all(&d_a).unwrap();
+    std::fs::create_dir_all(&d_b).unwrap();
+    let auth = AuthConfig { auth_enabled: true, admin_token: Some("dn-secret".into()) };
+    let dn = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![
+            LsMountConfig { ls_id: "ls-a".into(), role: NodeRole::Primary, storage: local_cfg(&d_a), txn: TxnConfig::default(), primary_url: None, opts: ServerOptions::default() },
+            LsMountConfig { ls_id: "ls-b".into(), role: NodeRole::Primary, storage: local_cfg(&d_b), txn: TxnConfig::default(), primary_url: None, opts: ServerOptions::default() },
+        ],
+        DataNodeOptions { node_id: "dn-f3b".into(), auth_cfg: auth, ..DataNodeOptions::default() },
+    ).await.unwrap();
+    let cli = reqwest::Client::new();
+    // 1. `/v1/datanode/status` must require admin auth when auth_enabled=true.
+    let unauth = cli.get(format!("{}/v1/datanode/status", dn.url())).send().await.unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+    let authed = cli.get(format!("{}/v1/datanode/status", dn.url())).header("authorization", "Bearer dn-secret").send().await.unwrap();
+    assert_eq!(authed.status().as_u16(), 200);
+    // 2. Path-traversal / illegal `ls_id` must be rejected by `mount_ls`.
+    let bad = dn.mount_ls(LsMountConfig {
+        ls_id: "../escape".into(), role: NodeRole::Primary, storage: local_cfg(&d_a), txn: TxnConfig::default(), primary_url: None, opts: ServerOptions::default(),
+    }).await;
+    assert!(bad.is_err(), "illegal ls_id must be rejected");
+    // 3. Multi-LS DataNode HTTP without `/ls/{id}` prefix must fail closed with 400 Bad Request.
+    let ambig = cli.post(format!("{}/v1/query", dn.url()))
+        .header("authorization", "Bearer dn-secret")
+        .json(&json!({ "sql": "SELECT 1" })).send().await.unwrap();
+    assert_eq!(ambig.status().as_u16(), 400, "multi-LS HTTP without /ls/{{id}} must fail closed");
+    // 4. Issue tenant API key on `ls-a`, write without explicit flush, shut down cleanly, reopen PrimaryStorage -> SST must be flushed!
+    let key_resp: Value = cli.post(format!("{}/v1/admin/tenants/default/keys", dn.ls_url("ls-a")))
+        .header("authorization", "Bearer dn-secret")
+        .json(&json!({ "role": "read_write" })).send().await.unwrap().json().await.unwrap();
+    let api_key = key_resp["api_key"].as_str().unwrap().to_string();
+    let mk = cli.post(format!("{}/v1/query", dn.ls_url("ls-a")))
+        .header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({ "sql": "CREATE TABLE f3b_t (id BIGINT PRIMARY KEY, v INT)" })).send().await.unwrap();
+    assert_eq!(mk.status().as_u16(), 200);
+    let ins = cli.post(format!("{}/v1/query", dn.ls_url("ls-a")))
+        .header("authorization", format!("Bearer {api_key}"))
+        .json(&json!({ "sql": "INSERT INTO f3b_t VALUES (1, 42)" })).send().await.unwrap();
+    assert_eq!(ins.status().as_u16(), 200);
+    dn.shutdown().await;
+    let reopened = PrimaryStorage::open(local_cfg(&d_a)).await.unwrap();
+    let mf = reopened.current_manifest_snapshot();
+    assert!(!mf.l0_ssts.is_empty() || !mf.levels.is_empty(), "LogStreamHost::shutdown must flush memtable before fencing");
+    reopened.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase_f3c_local_unique_index_null_compiled_expr_parity_and_qos_release() {
+    use simpledb_common::GlobalMemoryBudget;
+    use simpledb_sql::qos::{QueryQos, TenantMemRegistry};
+    // Part A: Distributed local UNIQUE index with NULL rows + partitioned AUTO_INCREMENT rejection.
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", local_cfg(dir1.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let c2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c2", local_cfg(dir2.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1.url(), vec![], RouterOptions {
+            default_cell_id: Some("c1".into()),
+            distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    router.state.directory.upsert_cell("c2".into(), c2.url(), vec![]);
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    // Partitioned table with AUTO_INCREMENT must fail cleanly.
+    let ai_resp = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "CREATE TABLE bad_ai (id BIGINT PRIMARY KEY AUTO_INCREMENT, v INT) PARTITION BY HASH(id) PARTITIONS 2"
+    })).send().await.unwrap();
+    assert_ne!(ai_resp.status().as_u16(), 200, "AUTO_INCREMENT on partitioned table must be rejected");
+    // Local composite UNIQUE(p, u, v) with nullable `u`: range `u < 5` scans from `base` including NULL entry.
+    let r = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "CREATE TABLE f3c_u (p INT NOT NULL, id INT NOT NULL, u INT NULL, v INT NOT NULL, PRIMARY KEY (p, id), UNIQUE KEY uk (p, u, v)) PARTITION BY HASH(p) PARTITIONS 2"
+    })).send().await.unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let ins = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "INSERT INTO f3c_u VALUES (10, 1, NULL, 1), (10, 2, 3, 2), (10, 3, 7, 3)"
+    })).send().await.unwrap();
+    assert_eq!(ins.status(), 200, "{}", ins.text().await.unwrap());
+    let q_lt: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id, u FROM f3c_u WHERE p = 10 AND u < 5 ORDER BY id"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(q_lt["rows"], json!([[2, 3]]));
+    let q_all: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id, u FROM f3c_u WHERE p = 10 ORDER BY id"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(q_all["rows"], json!([[1, null], [2, 3], [3, 7]]));
+    // Part B: CompiledExpr / CompiledPred parity for NOT, unary minus, and 3VL AND error propagation.
+    let mk_e = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "CREATE TABLE f3c_e (id INT PRIMARY KEY, s VARCHAR(16), n INT)"
+    })).send().await.unwrap();
+    assert_eq!(mk_e.status(), 200);
+    let ins_e = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "INSERT INTO f3c_e VALUES (1, 'abc', NULL), (2, '0', 1)"
+    })).send().await.unwrap();
+    assert_eq!(ins_e.status(), 200);
+    let not_proj: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id, NOT s FROM f3c_e ORDER BY id"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(not_proj["rows"], json!([[1, true], [2, true]]));
+    let not_where: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM f3c_e WHERE NOT s ORDER BY id"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(not_where["rows"], json!([[1], [2]]));
+    let neg_str = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT -s FROM f3c_e"
+    })).send().await.unwrap();
+    assert_ne!(neg_str.status().as_u16(), 200, "negating VARCHAR via CompiledExpr must fail with TypeError");
+    let null_and_div0 = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM f3c_e WHERE n = 1 AND (1 / 0 = 1)"
+    })).send().await.unwrap();
+    assert_ne!(null_and_div0.status().as_u16(), 200, "NULL AND (1/0 = 1) must propagate DivisionByZero instead of short-circuiting");
+    let false_and_div0: Value = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM f3c_e WHERE id = 999 AND (1 / 0 = 1)"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(false_and_div0["rows"], json!([]));
+    // Part C: QosMemTracker::release reclaims excess 64 KiB chunks back to tenant + global budget while live.
+    let gb = GlobalMemoryBudget::new(Some(64 << 20));
+    let reg = TenantMemRegistry::new_with_global_budget(Some(gb.clone()));
+    let tc = TenantContext::default_tenant();
+    let qos = QueryQos::new_with_global(&tc, Duration::from_secs(10), reg.counter_for(tc.tenant_id), Some(gb.clone()));
+    qos.try_alloc(512 << 10).unwrap();
+    let peak_t = reg.in_use_bytes(tc.tenant_id);
+    let peak_g = gb.sql_qos_in_use_bytes();
+    assert!(peak_t >= 512 << 10 && peak_g >= 512 << 10);
+    qos.release_mem(448 << 10);
+    assert!(reg.in_use_bytes(tc.tenant_id) < peak_t, "release() must return excess reserved chunks to tenant budget");
+    assert!(gb.sql_qos_in_use_bytes() < peak_g, "release() must return excess reserved chunks to GlobalMemoryBudget");
+    drop(qos);
+    assert_eq!(reg.in_use_bytes(tc.tenant_id), 0);
+    assert_eq!(gb.sql_qos_in_use_bytes(), 0);
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
 }

@@ -403,7 +403,12 @@ def_fns! {
     let is_old = |mt: Option<u64>| mt.map_or(grace == 0, |t| now.saturating_sub(t) >= grace); let (mut del, mut exp) = (0usize, BTreeSet::new());
     for obj in &m.retired_objects {
         bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
-        when!(old && store.delete(&obj.path).await.is_ok() => exp.insert(obj.path.clone()); del += 1);
+        if !old { continue; }
+        // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
+        if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
+            continue;
+        }
+        when!(store.delete(&obj.path).await.is_ok() => exp.insert(obj.path.clone()); del += 1);
     }
     if !exp.is_empty() {
         match coord.update(|cm| cm.retired_objects.retain(|o| !exp.contains(&o.path))).await {

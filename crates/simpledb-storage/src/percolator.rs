@@ -250,9 +250,10 @@ impl PercolatorStorage {
                 let lk = lk_key(t, b, k); let already_owned = self.1.get_lock(&lk).is_some_and(|l| l.start_ts == start_ts); let lock = Ml::new(
                     Lk::Pessimistic, start_ts, primary_key.clone(), primary_partition, ttl_ms.max(100), now, for_update_ts.saturating_add(1),
                 ); let rem = dl.saturating_duration_since(Instant::now());
-                self.1.acquire_in_memory_pessimistic_lock(lk.clone(), lock, rem).await?; if !already_owned { guard.lks.push(lk.clone()); }
-                // Check latest write conflict against `for_update_ts` (catching failover lock loss or concurrent commits
-                // with commit_ts > for_update_ts).
+                let _latch = self.1.acquire_in_memory_pessimistic_lock(lk.clone(), lock, rem).await?;
+                if !already_owned { guard.lks.push(lk.clone()); }
+                // Check latest write conflict against `for_update_ts` under the key latch (catching
+                // failover lock loss or concurrent commits with commit_ts > for_update_ts).
                 let chk = for_update_ts.max(start_ts).saturating_add(1); if let Some((cts, w)) = self.conflict(&sc, (t, b), k, start_ts, chk).await? {
                     if w.start_ts != start_ts { return Err(E::WriteConflict(format!("pessimistic conflict {cts} >= {chk}"))); }
                     if w.kind == Wk::Rollback { return Err(E::TransactionAborted(format!("rb {start_ts}"))); }

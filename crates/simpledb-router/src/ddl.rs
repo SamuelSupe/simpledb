@@ -3,7 +3,7 @@ use crate::control::Access;
 use crate::{DistributedRuntime, busy_err, conflict_err, cor_err, spawn_poller, unsup_err};
 use simpledb_catalog::ddl::{DdlAction, DdlEntry, DdlJob};
 use simpledb_catalog::f1_ddl::{SchemaState, TableDdlJob, TableDdlKind};
-use simpledb_catalog::{EtcdGlobalCatalog, GlobalTableMeta};
+use simpledb_catalog::{EtcdGlobalCatalog, GlobalCatalogStore, GlobalTableMeta};
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use simpledb_server::dist_control::{Control, F1_TABLE_DDL_TAG};
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
@@ -107,9 +107,11 @@ impl DistributedRuntime {
             let now = now_unix_ms();
             for job in jobs {
                 if now.saturating_sub(job.updated_at_ms) < 65_000 { continue; }
-                let _ = self.catalog.refresh().await;
-                let cur = self.catalog.get_cached(&job.tenant_slug, &job.db_name, &job.table_name);
+                // Phase F2: Read live etcd table metadata directly (never rely on potentially stale
+                // local cache) so recovery never rolls back a table that already reached `Public`.
+                let Ok(cur) = etcd.get_table(&job.tenant_slug, &job.db_name, &job.table_name).await else { continue; };
                 let sealed_id = job.job_id | F1_TABLE_DDL_TAG;
+                let phys_id = job.eff_physical_id();
                 let ok = match job.action {
                     TableDdlKind::CreateTable => {
                         if cur.as_ref().is_some_and(|m| m.schema.table_id == job.table_id && m.state == SchemaState::Public) {
@@ -121,7 +123,7 @@ impl DistributedRuntime {
                                 name: job.table_name.clone(),
                                 table_id: job.table_id,
                                 before: 0,
-                                after: job.table_id | (1u32 << 31),
+                                after: phys_id,
                             };
                             let req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
                             self.broadcast_rpc(&job.target_cells, &req).await.is_ok()
@@ -136,7 +138,7 @@ impl DistributedRuntime {
                                 db: job.db_name.clone(),
                                 name: job.table_name.clone(),
                                 table_id: job.table_id,
-                                before: job.table_id | (1u32 << 31),
+                                before: phys_id,
                                 after: 0,
                             };
                             let req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], true);
@@ -189,6 +191,7 @@ impl DistributedRuntime {
                 db_name: meta.db_name.clone(),
                 table_name: meta.schema.name.clone(),
                 table_id: meta.schema.table_id,
+                physical_id: meta.physical_id(),
                 action: TableDdlKind::CreateTable,
                 state: SchemaState::Absent,
                 schema_version: cur_ver,
@@ -199,6 +202,7 @@ impl DistributedRuntime {
             etcd.acquire_table_ddl_job(&job).await?;
             let lease_ttl = self.schema_lease.lease_ttl();
             let sealed_id = job.job_id | F1_TABLE_DDL_TAG;
+            let mut converged = true;
             let res: DbResult<u64> = async {
                 for step in [SchemaState::DeleteOnly, SchemaState::WriteOnly, SchemaState::WriteReorganization] {
                     let v = etcd.advance_table_ddl_state(&mut job, step, None).await?;
@@ -210,19 +214,32 @@ impl DistributedRuntime {
                 let apply_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry.clone(), Some(meta.schema.clone()))], true);
                 if let Err(e) = self.broadcast_rpc(&target_cells, &apply_req).await {
                     let rollback_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
-                    let _ = self.broadcast_rpc(&target_cells, &rollback_req).await;
+                    converged = self.broadcast_rpc(&target_cells, &rollback_req).await.is_ok();
                     return Err(e);
                 }
                 let history_ts = self.tso.allocate().await?.as_u64();
                 let final_v = match etcd
-                    .advance_table_ddl_state_with_history(&mut job, SchemaState::Public, Some(meta), Some(history_ts))
+                    .advance_table_ddl_state_with_history(&mut job, SchemaState::Public, Some(meta.clone()), Some(history_ts))
                     .await
                 {
                     Ok(v) => v,
                     Err(e) => {
-                        let rollback_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
-                        let _ = self.broadcast_rpc(&target_cells, &rollback_req).await;
-                        return Err(e);
+                        // Phase F2: Re-check live etcd state on ambiguous error BEFORE rolling back
+                        // so we never drop a live `Public` table on all Cells.
+                        match etcd.get_table(&meta.tenant_slug, &meta.db_name, &meta.schema.name).await {
+                            Ok(Some(live)) if live.schema.table_id == meta.schema.table_id && live.state == SchemaState::Public => {
+                                live.schema_version
+                            }
+                            Ok(_) => {
+                                let rollback_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
+                                converged = self.broadcast_rpc(&target_cells, &rollback_req).await.is_ok();
+                                return Err(e);
+                            }
+                            Err(_) => {
+                                converged = false;
+                                return Err(e);
+                            }
+                        }
                     }
                 };
                 let _ = self.catalog.refresh().await;
@@ -231,7 +248,9 @@ impl DistributedRuntime {
                 Ok(final_v)
             }
             .await;
-            let _ = etcd.complete_table_ddl_job(&job).await;
+            if res.is_ok() || converged {
+                let _ = etcd.complete_table_ddl_job(&job).await;
+            }
             let _ = self.catalog.refresh().await;
             res
         }
@@ -266,6 +285,7 @@ impl DistributedRuntime {
                 db_name: meta.db_name.clone(),
                 table_name: meta.schema.name.clone(),
                 table_id: meta.schema.table_id,
+                physical_id: meta.physical_id(),
                 action: TableDdlKind::DropTable,
                 state: SchemaState::Public,
                 schema_version: cur_ver,
@@ -296,10 +316,18 @@ impl DistributedRuntime {
                 Ok(final_v)
             }
             .await;
-            if res.is_err() && job.state != SchemaState::Absent {
-                let _ = etcd.restore_table_state_public(&job, &cur).await;
+            // Phase F2: Only delete the recovery job if DROP converged on all Cells OR cleanly
+            // restored `Public` state before `Absent`. Otherwise keep the job for `recover_stale_f1_jobs`.
+            let can_complete = if res.is_ok() {
+                true
+            } else if job.state != SchemaState::Absent {
+                etcd.restore_table_state_public(&job, &cur).await.is_ok()
+            } else {
+                false
+            };
+            if can_complete {
+                let _ = etcd.complete_table_ddl_job(&job).await;
             }
-            let _ = etcd.complete_table_ddl_job(&job).await;
             let _ = self.catalog.refresh().await;
             res
         }

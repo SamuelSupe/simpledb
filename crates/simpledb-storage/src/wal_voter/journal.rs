@@ -167,14 +167,24 @@ impl Journal {
     def_fns! {
     pub(super) fn open(dir: &Path) -> io::Result<Self> { Self::load(dir, State::fresh()) }
     pub(super) fn execute_batch_verified<'a>(&mut self, requests: impl IntoIterator<Item = (&'a Request, bool)>) -> io::Result<Reply> {
-        let (mut data, mut reply) = (Vec::new(), Reply::Rejected);
+        let replies = self.execute_batch_verified_per_req(requests)?;
+        Ok(replies.into_iter().last().unwrap_or(Reply::Rejected))
+    }
+    /// Phase F3: Return per-request replies for a contiguous batch so any valid leading prefix
+    /// persisted to disk receives its own `Reply::Synced(...)` while only the failing frame
+    /// receives `Reply::Gap | Reply::Rejected`.
+    pub(super) fn execute_batch_verified_per_req<'a>(&mut self, requests: impl IntoIterator<Item = (&'a Request, bool)>) -> io::Result<Vec<Reply>> {
+        let (mut data, mut replies) = (Vec::new(), Vec::new());
         #[cfg(test)] let mut append = false; for (req, verified) in requests {
-            let changed; (reply, changed) = self.state.apply_record_verified(req, verified);
-            brk_if!(matches!(reply, Reply::Gap | Reply::Rejected)); when!(changed => append_record(&mut data, req)?);
+            let (reply, changed) = self.state.apply_record_verified(req, verified);
+            let stop = matches!(reply, Reply::Gap | Reply::Rejected);
+            replies.push(reply);
+            brk_if!(stop);
+            when!(changed => append_record(&mut data, req)?);
             #[cfg(test)] when!(matches!(req, Request::Append { .. }) => append = true);
         }
         if !data.is_empty() { self.persist(data)?; #[cfg(test)] when!(append => self.syncs += 1); }
-        Ok(reply)
+        Ok(replies)
     }
     #[cfg(test)] pub(super) fn execute_batch<'a>(&mut self, requests: impl IntoIterator<Item = &'a Request>) -> io::Result<Reply> { self.execute_batch_verified(requests.into_iter().map(|r| (r, false))) }
     #[cfg(test)] fn execute(&mut self, req: Request) -> io::Result<Reply> { self.execute_batch([&req]) }

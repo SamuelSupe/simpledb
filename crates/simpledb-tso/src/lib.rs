@@ -82,22 +82,35 @@ impl EtcdTsoBackend {
             let (mut wait, mut st): (_, Option<(LeaseKeeper, LeaseKeepAliveStream)>) = (Duration::ZERO, None); loop {
                 tokio::select! { _ = srx.changed() => break, _ = sleep(wait) => {} }
                 let (sent, prev) = (started.elapsed().as_millis() as u64, dl.load(Ordering::Acquire)); if sent >= prev { break; }
-                enum KaRes { Ok(u64, bool), Transient, Dead }
+                enum KaRes { Ok(u64), Transient, Dead }
+                // Phase F1: Never extend `dl` on opening a fresh keepalive stream without receiving
+                // an actual server response with `r.id() == lid` and `r.ttl() > 0`.
                 let res = if let Some((k, rs)) = &mut st {
                     match timeout(iv, async { k.keep_alive().await?; rs.message().await }).await {
-                        Ok(Ok(Some(r))) => match safe_window(r.ttl()) { Some(w) if r.id() == lid => KaRes::Ok(w, false), _ => KaRes::Dead },
+                        Ok(Ok(Some(r))) => match safe_window(r.ttl()) { Some(w) if r.id() == lid => KaRes::Ok(w), _ => KaRes::Dead },
                         Ok(Err(etcd_client::Error::LeaseKeepAliveError(_))) => KaRes::Dead, _ => KaRes::Transient,
                     }
                 } else {
-                    match timeout(iv, m.active().lease_keep_alive(lid)).await {
-                        Ok(Ok(p)) if p.0.id() == lid => { st = Some(p); safe_window(1).map_or(KaRes::Dead, |w| KaRes::Ok(w, true)) }
-                        Ok(Ok(_)) | Ok(Err(etcd_client::Error::LeaseKeepAliveError(_))) => KaRes::Dead, _ => KaRes::Transient,
+                    match timeout(iv, async {
+                        let (mut k, mut rs) = m.active().lease_keep_alive(lid).await?;
+                        if k.id() != lid { return Ok::<_, etcd_client::Error>(None); }
+                        k.keep_alive().await?;
+                        let msg = rs.message().await?;
+                        Ok(Some((k, rs, msg)))
+                    }).await {
+                        Ok(Ok(Some((k, rs, Some(r))))) => match safe_window(r.ttl()) {
+                            Some(w) if r.id() == lid => { st = Some((k, rs)); KaRes::Ok(w) }
+                            _ => KaRes::Dead,
+                        },
+                        Ok(Ok(None)) | Ok(Err(etcd_client::Error::LeaseKeepAliveError(_))) => KaRes::Dead,
+                        _ => KaRes::Transient,
                     }
                 }; if started.elapsed().as_millis() >= prev as u128 { break; }
                 match res {
-                    KaRes::Ok(grant_win, fresh) => {
-                        let next = sent.saturating_add(grant_win); if !fresh || next > prev { dl.store(next, Ordering::Release); }
-                        wait = if fresh { Duration::from_millis(50) } else { iv };
+                    KaRes::Ok(grant_win) => {
+                        let next = sent.saturating_add(grant_win);
+                        dl.store(next, Ordering::Release);
+                        wait = iv;
                     }
                     KaRes::Dead => break, KaRes::Transient => (st, wait) = (None, Duration::from_millis(100)),
                 }

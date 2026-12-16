@@ -143,7 +143,7 @@ items! {
         ColBetween { col: usize, low: Datum, high: Datum, negated: bool, collation: Collation },
         ColLike { col: usize, pat: CompiledLikePat, negated: bool },
         ColInSet { col: usize, set: Arc<CompiledInSet>, negated: bool, collation: Collation }, ColIsNull { col: usize, negated: bool },
-        ConstBool(bool), And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), Expr(CompiledExpr),
+        ConstBool(Option<bool>), And(Box<Self>, Box<Self>), Or(Box<Self>, Box<Self>), Expr(CompiledExpr),
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     pub enum Coercibility { Explicit = 0, Column = 1, Default = 2 }
@@ -410,10 +410,12 @@ impl CompiledExpr {
             Self::Sub(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Minus, &r.eval(row)?, Col::Utf8mb4Bin),
             Self::Mul(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Multiply, &r.eval(row)?, Col::Utf8mb4Bin),
             Self::Div(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Divide, &r.eval(row)?, Col::Utf8mb4Bin),
-            Self::Mod(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Modulo, &r.eval(row)?, Col::Utf8mb4Bin), Self::Neg(i) => {
-                let v = i.eval(row)?; if v.is_null() { Ok(D::Null) } else { eval_binary_datum(&D::Int64(0), &BO::Minus, &v, Col::Utf8mb4Bin) }
+            Self::Mod(l, r) => eval_binary_datum(&l.eval(row)?, &BO::Modulo, &r.eval(row)?, Col::Utf8mb4Bin),
+            Self::Neg(i) => eval_neg(i.eval(row)?),
+            Self::Not(i) => {
+                let v = i.eval(row)?;
+                if v.is_null() { Ok(D::Null) } else { Ok(D::Bool(!v.as_bool().unwrap_or(false))) }
             }
-            Self::Not(i) => match i.eval(row)?.as_bool() { Some(b) => Ok(D::Bool(!b)), None => Ok(D::Null) },
             Self::IsNull(i, neg) => Ok(D::Bool(i.eval(row)?.is_null() ^ *neg)), Self::Cmp { left, op, right, collation } => {
                 if let (Some(la), Some(ra)) = (left.try_eval_i64(row), right.try_eval_i64(row)) {
                     return Ok(match (la, ra) { (Some(a), Some(b)) => D::Bool(cmp_ord(a.cmp(&b), op)), _ => D::Null });
@@ -431,29 +433,41 @@ impl CompiledExpr {
         }
     }
     #[inline]
-    pub fn eval_bool(&self, row: &[Datum]) -> DbResult<bool> {
+    pub fn eval_3vl(&self, row: &[Datum]) -> DbResult<Option<bool>> {
         match self {
             Self::Cmp { left, op, right, collation } => {
                 if let (Some(la), Some(ra)) = (left.try_eval_i64(row), right.try_eval_i64(row)) {
-                    return Ok(matches!((la, ra), (Some(a), Some(b)) if cmp_ord(a.cmp(&b), op)));
+                    return Ok(match (la, ra) { (Some(a), Some(b)) => Some(cmp_ord(a.cmp(&b), op)), _ => None });
                 }
-                let (lv, rv) = (left.eval(row)?, right.eval(row)?); if lv.is_null() || rv.is_null() { return Ok(false); }
+                let (lv, rv) = (left.eval(row)?, right.eval(row)?); if lv.is_null() || rv.is_null() { return Ok(None); }
                 if matches!(lv, D::Jsonb(_)) || matches!(rv, D::Jsonb(_)) {
-                    return Ok(eval_binary_datum(&lv, op, &rv, *collation)?.as_bool() == Some(true));
+                    return Ok(eval_binary_datum(&lv, op, &rv, *collation)?.as_bool());
                 }
-                Ok(cmp_ord(cmp_d(&lv, &rv, *collation), op))
+                Ok(Some(cmp_ord(cmp_d(&lv, &rv, *collation), op)))
             }
-            Self::And(l, r) => Ok(l.eval_bool(row)? && r.eval_bool(row)?), Self::Or(l, r) => Ok(l.eval_bool(row)? || r.eval_bool(row)?),
-            Self::IsNull(i, neg) => Ok(i.eval(row)?.is_null() ^ *neg), _ => Ok(self.eval(row)?.as_bool() == Some(true)),
+            Self::And(l, r) => match l.eval_3vl(row)? {
+                Some(false) => Ok(Some(false)),
+                Some(true) => r.eval_3vl(row),
+                None => match r.eval_3vl(row)? { Some(false) => Ok(Some(false)), _ => Ok(None) },
+            },
+            Self::Or(l, r) => match l.eval_3vl(row)? {
+                Some(true) => Ok(Some(true)),
+                Some(false) => r.eval_3vl(row),
+                None => match r.eval_3vl(row)? { Some(true) => Ok(Some(true)), _ => Ok(None) },
+            },
+            Self::IsNull(i, neg) => Ok(Some(i.eval(row)?.is_null() ^ *neg)),
+            _ => Ok(self.eval(row)?.as_bool()),
         }
     }
+    #[inline]
+    pub fn eval_bool(&self, row: &[Datum]) -> DbResult<bool> { Ok(self.eval_3vl(row)? == Some(true)) }
 }
 impl CompiledPred {
     pub fn try_compile(expr: &Expr, scope: &RowScope) -> Option<Self> {
         let (col, lit) = (|e: &Expr| resolve_plain_col(e, scope), eval_const_lit);
         let mk_in = |col, set, negated, c| mk!(Self::ColInSet => col, set, negated, collation: c); m! { expr =>
             Expr::Nested(i) => Self::try_compile(i, scope), Expr::Value(v) =>
-                eval_value(&v.value).ok().map(|d| Self::ConstBool(d.as_bool() == Some(true))),
+                eval_value(&v.value).ok().map(|d| Self::ConstBool(d.as_bool())),
             Expr::IsNull(i) | Expr::IsNotNull(i) => col(i).map(|(col, _)| mk!(Self::ColIsNull => col, negated: matches!(expr, Expr::IsNotNull(_))))
                 .or_else(|| CompiledExpr::try_compile(expr, scope).map(Self::Expr)),
             Expr::BinaryOp { left, op: op @ (BO::And | BO::Or), right } => {
@@ -484,26 +498,38 @@ impl CompiledPred {
         }
     }
     #[inline]
-    pub fn eval(&self, row: &[Datum]) -> DbResult<bool> {
-        let cmp = |l: Option<&D>, r: Option<&D>, op: &BO, c: Col| -> DbResult<bool> {
-            m! { (l, r) => (Some(a), Some(b)) if a.is_null() || b.is_null() => Ok(false),
+    pub fn eval_3vl(&self, row: &[Datum]) -> DbResult<Option<bool>> {
+        let cmp = |l: Option<&D>, r: Option<&D>, op: &BO, c: Col| -> DbResult<Option<bool>> {
+            m! { (l, r) => (Some(a), Some(b)) if a.is_null() || b.is_null() => Ok(None),
                 (Some(a), Some(b)) if matches!(a, D::Jsonb(_)) || matches!(b, D::Jsonb(_)) =>
-                    Ok(eval_binary_datum(a, op, b, c)?.as_bool() == Some(true)),
-                (Some(a), Some(b)) => Ok(cmp_ord(cmp_d(a, b, c), op)), _ => Ok(false),
+                    Ok(eval_binary_datum(a, op, b, c)?.as_bool()),
+                (Some(a), Some(b)) => Ok(Some(cmp_ord(cmp_d(a, b, c), op))), _ => Ok(None),
             }
         }; let (g, nn) = (|i: usize| row.get(i), |i: usize| row.get(i).filter(|v| !v.is_null()));
-        Ok(m! { self => Self::ConstBool(b) => *b, Self::And(a, b) => a.eval(row)? && b.eval(row)?,
-            Self::Or(a, b) => a.eval(row)? || b.eval(row)?, Self::Expr(e) => e.eval_bool(row)?,
-            Self::ColIsNull { col, negated } => nn(*col).is_none() ^ *negated,
+        Ok(m! { self => Self::ConstBool(b) => *b,
+            Self::And(a, b) => match a.eval_3vl(row)? {
+                Some(false) => Some(false),
+                Some(true) => b.eval_3vl(row)?,
+                None => match b.eval_3vl(row)? { Some(false) => Some(false), _ => None },
+            },
+            Self::Or(a, b) => match a.eval_3vl(row)? {
+                Some(true) => Some(true),
+                Some(false) => b.eval_3vl(row)?,
+                None => match b.eval_3vl(row)? { Some(true) => Some(true), _ => None },
+            },
+            Self::Expr(e) => e.eval_3vl(row)?,
+            Self::ColIsNull { col, negated } => Some(nn(*col).is_none() ^ *negated),
             Self::ColCmpConst { col, op, val, collation: c } => cmp(g(*col), Some(val), op, *c)?,
             Self::ColCmpCol { left, op, right, collation: c } => cmp(g(*left), g(*right), op, *c)?,
-            Self::ColBetween { col, low, high, negated: n, collation: c } => nn(*col).is_some_and(
+            Self::ColBetween { col, low, high, negated: n, collation: c } => nn(*col).map(
                 |v| (cmp_d(v, low, *c) != O::Less && cmp_d(v, high, *c) != O::Greater) ^ *n),
             Self::ColLike { col, pat, negated: n } => match nn(*col) {
-                Some(v) => v.as_str().map_or_else(|| pat.try_matches(&d_str(v)), |s| pat.try_matches(s))? ^ *n, None => false,
-            }, Self::ColInSet { col, set, negated: n, collation: c } => set.eval(g(*col).unwrap_or(&D::Null), *n, *c).as_bool() == Some(true),
+                Some(v) => Some(v.as_str().map_or_else(|| pat.try_matches(&d_str(v)), |s| pat.try_matches(s))? ^ *n), None => None,
+            }, Self::ColInSet { col, set, negated: n, collation: c } => set.eval(g(*col).unwrap_or(&D::Null), *n, *c).as_bool(),
         })
     }
+    #[inline]
+    pub fn eval(&self, row: &[Datum]) -> DbResult<bool> { Ok(self.eval_3vl(row)? == Some(true)) }
 }
 fns! {
     #[inline] pub fn is_agg_fn_name(s: &str) -> bool => matches!(s, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG");
@@ -794,6 +820,15 @@ pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> {
         },
     })
 }
+fn eval_neg(v: Datum) -> DbResult<Datum> {
+    ret_if!(v.is_null()); let ov = |s| oor(format!("{s} negation overflow")); m! { v =>
+        D::Int64(x) => x.checked_neg().map(D::Int64).ok_or_else(|| ov("integer")),
+        D::WideDecimal(d) => Ok(D::WideDecimal(-d)), D::Float64(f) => Ok(D::Float64(-f)),
+        D::UInt64(u) => Ok(D::Decimal(-Decimal::from(u))),
+        D::Decimal(d) => d.checked_mul(Decimal::NEGATIVE_ONE).map(D::Decimal).ok_or_else(|| ov("decimal")),
+        v => Err(typ(format!("cannot negate {v:?}"))),
+    }
+}
 pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let _g = EvalDepthGuard::enter()?; let ev = |e: &Expr| eval_expr(e, row, scope); m! { expr => Expr::Value(vw) => eval_value(&vw.value),
         Expr::Prefixed { prefix, value } => {
@@ -815,13 +850,9 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             let (t, c) = col_ref(expr, true).ok_or_else(|| sem("empty compound identifier"))?;
             Ok(row.get(scope.resolve(t, c)?).cloned().unwrap_or(D::Null))
         }, Expr::Nested(i) | Expr::Collate { expr: i, .. } => ev(i), Expr::UnaryOp { op, expr: i } => {
-            let v = ev(i)?; ret_if!(v.is_null()); let ov = |s| oor(format!("{s} negation overflow")); m! { (op, v) =>
-                (UO::Not, v) => Ok(D::Bool(!v.as_bool().unwrap_or(false))), (UO::Plus, v) => Ok(v), (UO::Minus, D::Int64(x)) =>
-                    x.checked_neg().map(D::Int64).ok_or_else(|| ov("integer")),
-                (UO::Minus, D::WideDecimal(d)) => Ok(D::WideDecimal(-d)), (UO::Minus, D::Float64(f)) => Ok(D::Float64(-f)),
-                (UO::Minus, D::UInt64(u)) => Ok(D::Decimal(-Decimal::from(u))), (UO::Minus, D::Decimal(d)) => d.checked_mul(Decimal::NEGATIVE_ONE)
-                    .map(D::Decimal).ok_or_else(|| ov("decimal")),
-                (UO::Minus, v) => Err(typ(format!("cannot negate {v:?}"))),
+            let v = ev(i)?; ret_if!(v.is_null()); m! { (op, v) =>
+                (UO::Not, v) => Ok(D::Bool(!v.as_bool().unwrap_or(false))), (UO::Plus, v) => Ok(v),
+                (UO::Minus, v) => eval_neg(v),
                 (UO::BitwiseNot, v) => Ok(D::UInt64(!as_bit_u64(&v, "bitwise ~ expects integer")?)), _ => Err(unsup(format!("unary operator {op}"))),
             }
         }, Expr::BinaryOp { left, op, right } => eval_binary_op(left, op, right, row, scope),

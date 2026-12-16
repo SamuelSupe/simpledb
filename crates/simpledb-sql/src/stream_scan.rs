@@ -190,6 +190,10 @@ pub(crate) async fn try_start_stream_select(
             let (mut batch, mut row_buf, mut blob_buf, ncols) = (Vec::with_capacity(STREAM_BATCH_ROWS), Vec::with_capacity(schema.columns.len()), Vec::new(), schema.columns.len());
             loop {
                 qos.check_deadline()?; if tx.is_closed() { break; }
+                if is_as_of {
+                    let g = eng_c.min_retained_gc_ts();
+                    if snap_lsn < g { return Err(DbError::Storage(format!("as_of_lsn {snap_lsn} precedes compacted GC watermark {g}"))); }
+                }
                 let (mut raw_page, mut has_more) = (Vec::<(Vec<u8>, Bytes)>::with_capacity(STREAM_SCAN_PAGE), false);
                 scoped.visit_puts(&cursor, &end, snap_lsn, &mut |k, v| {
                     raw_page.push((k.to_vec(), v.clone())); if raw_page.len() >= STREAM_SCAN_PAGE { has_more = true; return Ok(false); }

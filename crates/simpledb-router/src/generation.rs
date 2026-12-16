@@ -255,7 +255,8 @@ impl DistributedRuntime {
                 if ops_n <= cfg.cutover_delta_ops_target { break; }
             }
         }
-        let cutover_started = Instant::now(); with_guard!(g = self.acquire(None, true).await?; Duration::from_secs(30) => {
+        let cutover_started = Instant::now();
+        let cutover_res = with_guard!(g = self.acquire(None, true).await?; Duration::from_secs(30) => {
             self.catalog.refresh().await?; let cur = self.catalog.get_cached(&meta.tenant_slug, &meta.db_name, &meta.schema.name)
                 .filter(|m| m.schema.table_id == meta.schema.table_id && m.schema_version == meta.schema_version)
                 .ok_or_else(|| conflict_err("table schema changed during zero-copy transfer"))?;
@@ -272,10 +273,29 @@ impl DistributedRuntime {
             let src_keeps_parts = next.schema.partition.as_ref().is_some_and(|p| p.distinct_cell_ids().iter().any(|c| c == source_cell));
             let job = self.prepare_ddl(&g, [(&next, false)]).await?; self.publish_ddl(&g, &job, vec![next]).await?;
             if source_cell != target_cell && (!src_keeps_parts || clip_start.is_some() || clip_end.is_some()) {
-                let _ = self.rpc_cell(source_cell, &DistRpcReq::TrimSplitSource { target: trim_target, clip_start: clip_start.clone(), clip_end: clip_end.clone() }).await?;
+                let mut last_err = None;
+                for attempt in 0..3 {
+                    if attempt > 0 { tokio::time::sleep(Duration::from_millis(50 * attempt)).await; }
+                    match self.rpc_cell(source_cell, &DistRpcReq::TrimSplitSource { target: trim_target.clone(), clip_start: clip_start.clone(), clip_end: clip_end.clone() }).await {
+                        Ok(_) => { last_err = None; break; }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(e) = last_err { return Err(e); }
             }
             Ok::<_, DbError>(())
-        }).map_err(|_| DbError::LockWaitTimeout)??; let cutover_ms = cutover_started.elapsed().as_millis() as u64;
+        });
+        match cutover_res {
+            Ok(Ok(())) => {}
+            other => {
+                // Phase F2: Clean up staged split rows on `target_cell` if cutover aborted before publish.
+                if source_cell != target_cell && (used_zero_copy_sst || delta_ops_applied > 0) {
+                    let _ = self.rpc_cell(target_cell, &DistRpcReq::TrimSplitSource { target: src_target, clip_start, clip_end }).await;
+                }
+                other.map_err(|_| DbError::LockWaitTimeout)??;
+            }
+        }
+        let cutover_ms = cutover_started.elapsed().as_millis() as u64;
         self.splits_total.fetch_add(1, Ordering::Relaxed); Ok(ZeroCopyTransferReport {
             split_id, tenant: meta.tenant_slug.clone(), database: meta.db_name.clone(), table: meta.schema.name.clone(),
             source_cell: source_cell.to_owned(), target_cell: target_cell.to_owned(),
@@ -314,7 +334,16 @@ impl DistributedRuntime {
                 } else { (None, None) }; let target_shares_storage = dst != cid && spec.distinct_cell_ids().iter().any(|c| c == &dst);
                 if (clip_start.is_none() && clip_end.is_none()) || target_shares_storage {
                     let t_start = Instant::now();
-                    with_guard!(g = self.acquire(None, true).await?; Duration::from_secs(60) => self.publish_generation(&g, &meta, upd).await).map_err(|_| DbError::LockWaitTimeout)??;
+                    // Phase F2: Refresh catalog, verify schema_version, and drain prewrites under
+                    // the exclusive guard so auto-split never overwrites a concurrent DDL.
+                    with_guard!(g = self.acquire(None, true).await?; Duration::from_secs(60) => {
+                        self.catalog.refresh().await?;
+                        let cur = self.catalog.get_cached(&meta.tenant_slug, &meta.db_name, &meta.schema.name)
+                            .filter(|m| m.schema.table_id == meta.schema.table_id && m.schema_version == meta.schema_version)
+                            .ok_or_else(|| conflict_err("table schema changed during auto-split"))?;
+                        self.drain_prewrites(std::slice::from_ref(&cur)).await?;
+                        self.publish_generation(&g, &cur, upd).await
+                    }).map_err(|_| DbError::LockWaitTimeout)??;
                     self.splits_total.fetch_add(1, Ordering::Relaxed); let ms = t_start.elapsed().as_millis() as u64;
                     reports.push(ZeroCopyTransferReport {
                         split_id: simpledb_common::short_id("autosplit-", 12), tenant: meta.tenant_slug.clone(), database: meta.db_name.clone(), table: meta.schema.name.clone(),

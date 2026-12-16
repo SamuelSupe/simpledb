@@ -35,12 +35,29 @@ impl QosMemTracker {
         pub fn used_bytes() -> u64 => self.2.load(Relaxed);
         pub fn release(bytes: u64) => {
             if bytes > 0 {
-                let _ = self.2.try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(bytes)));
+                let _ = self.2.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(bytes)));
+                const CHUNK: u64 = 64 << 10;
+                let mut cur_res = self.3.load(Acquire);
+                loop {
+                    let keep = self.2.load(Acquire).saturating_add(CHUNK);
+                    let excess = cur_res.saturating_sub(keep);
+                    if excess < CHUNK { break; }
+                    let drop_bytes = excess - (excess % CHUNK);
+                    match self.3.compare_exchange_weak(cur_res, cur_res - drop_bytes, AcqRel, Acquire) {
+                        Ok(_) => {
+                            let _ = self.4.try_update(AcqRel, Relaxed, |c| Some(c.saturating_sub(drop_bytes)));
+                            if let Some(ref gb) = self.6 { gb.release_sql(drop_bytes); }
+                            break;
+                        }
+                        Err(next) => cur_res = next,
+                    }
+                }
             }
         };
         #[cold] fn slow_alloc(bytes: u64, next: u64) -> DbResult<()> => {
             let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |msg: String| {
-                self.2.fetch_sub(bytes, Relaxed); Err(DbError::QueryLimitExceeded(msg))
+                let _ = self.2.try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(bytes)));
+                Err(DbError::QueryLimitExceeded(msg))
             }; if next > q { return fail(format!("query memory quota exceeded ({next} > {q} bytes)")); }
             while next > res {
                 let (nd, cap) = (next - res, (64u64 << 10).min(q.saturating_sub(res))); let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });

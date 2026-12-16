@@ -581,7 +581,7 @@ impl DistributedRuntime {
                 }
             }
             let pk_cols = meta.schema.pk_col_indices(); let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
-            for attempt in 0..=16usize {
+            'attempt: for attempt in 0..=16usize {
                 let mut for_update_ts = self.alloc_u64().await?;
                 if let Some(s) = sess.as_deref() { for_update_ts = for_update_ts.max(s.for_update_ts); }
                 let futs: Vec<_> = dedup_cells(&targets).into_iter().map(|cid| {
@@ -605,7 +605,7 @@ impl DistributedRuntime {
                 let first_loc = new_locks.iter()
                     .next().and_then(|(cid, ks)| ks.first().map(|(pid, k)| (target_base.clone(), cid.clone(), *pid, k.clone()))).unwrap();
                 let (p_tgt, p_cid, p_part, p_key) = sess.as_deref().and_then(|s| s.pessimistic_primary.clone()).unwrap_or_else(|| first_loc.clone());
-                let mut attempt_acquired: Vec<(TableTarget, String, Vec<Bytes>)> = Vec::new(); let mut retry_needed = false;
+                let mut attempt_acquired = crate::dist_txn::PessLockDropGuard::new(self.clone(), lock_ts);
                 for (cid, mut pid_ks) in new_locks {
                     pid_ks.sort_by(|a, b| a.1.cmp(&b.1)); pid_ks.dedup_by(|a, b| a.1 == b.1);
                     let keys: Vec<Bytes> = pid_ks.into_iter().map(|(_, k)| k).collect(); let same_tbl = p_tgt.db.eq_ignore_ascii_case(&meta.db_name)
@@ -617,33 +617,35 @@ impl DistributedRuntime {
                     }; match self.rpc_cell(&cid, &req).await {
                         Ok(DistRpcResp::PessimisticLocked(locked)) => { attempt_acquired.push((target_base.clone(), cid, locked)); }
                         Ok(_) => {
-                            self.release_pessimistic_locks(lock_ts, std::mem::take(&mut attempt_acquired)).await;
+                            attempt_acquired.release().await;
                             return Err(int_err("expected PessimisticLocked"));
                         }
                         Err(DbError::WriteConflict(_)) if attempt < 16 => {
-                            self.release_pessimistic_locks(lock_ts, std::mem::take(&mut attempt_acquired)).await;
-                            tokio::time::sleep(std::time::Duration::from_millis(((attempt as u64 + 1) * 2).min(16))).await; retry_needed = true;
-                            break;
+                            attempt_acquired.release().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(((attempt as u64 + 1) * 2).min(16))).await;
+                            self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
+                            continue 'attempt;
                         }
                         Err(DbError::KeyLocked { primary_key_hex, primary_partition, start_ts: lts, ttl_ms }) if attempt < 16 => {
-                            self.release_pessimistic_locks(lock_ts, std::mem::take(&mut attempt_acquired)).await;
+                            attempt_acquired.release().await;
                             let _ = self.resolve_encountered_lock_ttl(&meta, &primary_key_hex, primary_partition, lts, for_update_ts, ttl_ms, Some(&cid)).await;
-                            retry_needed = true; break;
+                            self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
+                            continue 'attempt;
                         }
-                        Err(e) => { self.release_pessimistic_locks(lock_ts, std::mem::take(&mut attempt_acquired)).await; return Err(e); }
+                        Err(e) => { attempt_acquired.release().await; return Err(e); }
                     }
                 }
-                if retry_needed { self.tx_retries_total.fetch_add(1, Ordering::Relaxed); continue; }
+                let acquired_vec = attempt_acquired.take_locks();
                 if let Some(s) = sess.as_deref_mut() {
                     if s.pessimistic_primary.is_none() { s.pessimistic_primary = Some(first_loc); }
-                    for (_, _, ks) in &attempt_acquired {
+                    for (_, _, ks) in &acquired_vec {
                         for k in ks {
                             s.locked_key_ts.entry((meta.schema.table_id, k.clone()))
                                 .and_modify(|ts| *ts = (*ts).max(for_update_ts)).or_insert(for_update_ts);
                         }
                     }
-                    s.pessimistic_locks.extend(attempt_acquired); s.for_update_ts = s.for_update_ts.max(for_update_ts);
-                } else { self.release_pessimistic_locks(lock_ts, attempt_acquired).await; }
+                    s.pessimistic_locks.extend(acquired_vec); s.for_update_ts = s.for_update_ts.max(for_update_ts);
+                } else { self.release_pessimistic_locks(lock_ts, acquired_vec).await; }
                 return Ok(rows_out(cols, rows, for_update_ts));
             }
             Err(conflict_err("pessimistic SELECT FOR UPDATE exceeded retry budget"))

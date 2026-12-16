@@ -36,6 +36,13 @@ structs! {
 }
 fns! {
     fn tkey(t: &str, d: &str, n: &str) -> String { format!("{}:{}{}:{}{}", t.len(), t.to_ascii_lowercase(), d.len(), d.to_ascii_lowercase(), n.to_ascii_lowercase()) }
+    fn table_seal_key(table_id: u32) -> Vec<u8> {
+        let mut tkey = Vec::with_capacity(SEALED_DDL.len() + 7);
+        tkey.extend_from_slice(SEALED_DDL);
+        tkey.extend_from_slice(b":t:");
+        tkey.extend_from_slice(&table_id.to_be_bytes());
+        tkey
+    }
 }
 afns! {
     async fn put(eng: &dyn StorageEngine, k: &'static [u8], value: Bytes) -> DbResult<()> {
@@ -72,21 +79,31 @@ afns! {
         if !loading && id > sealed { put_u64(eng, SEALED_DDL, id).await?; }
         Ok(())
     }
-    /// Per-table DDL seal for concurrent Google F1 table-level DDL (`id` carries `F1_TABLE_DDL_TAG`):
-    /// validates monotonic ordering against both global `SEALED_DDL` and per-table `SEALED_DDL:t:{table_id}`,
-    /// updating only the per-table watermark so unrelated tables never block each other.
-    pub(crate) async fn seal_table_ddl(eng: &dyn StorageEngine, table_id: u32, raw_id: u64) -> DbResult<()> {
+    /// Advance per-table seal watermark for tables touched by a global (non-F1) DDL so subsequent
+    /// F1 DDL on those same tables stays strictly monotonic without blocking unrelated tables.
+    pub(crate) async fn advance_table_seal(eng: &dyn StorageEngine, table_id: u32, raw_id: u64) -> DbResult<()> {
         let id = raw_id & !F1_TABLE_DDL_TAG;
-        let global_sealed = load_u64(eng, SEALED_DDL).await?;
-        let mut tkey = Vec::with_capacity(SEALED_DDL.len() + 7);
-        tkey.extend_from_slice(SEALED_DDL);
-        tkey.extend_from_slice(b":t:");
-        tkey.extend_from_slice(&table_id.to_be_bytes());
-        let tbl_sealed = load_u64(eng, &tkey).await?;
-        let floor = global_sealed.max(tbl_sealed);
-        bail_if!(id < floor, conflict_err("obsolete table DDL operation"));
-        if id > tbl_sealed {
+        let tkey = table_seal_key(table_id);
+        let cur_id = load_u64(eng, &tkey).await? & !F1_TABLE_DDL_TAG;
+        if id > cur_id {
             eng.commit_batch(0, vec![WriteOp::Put { key: Bytes::from(tkey), value: id.to_be_bytes().to_vec().into() }], Durability::Sync).await?;
+        }
+        Ok(())
+    }
+    /// Phase F2: Per-table DDL seal for concurrent Google F1 table-level DDL (`id` carries
+    /// `F1_TABLE_DDL_TAG`). Uses per-table `SEALED_DDL:t:{table_id}` (decoupled from unrelated
+    /// global `SEALED_DDL`) and packs rollback finality into bit 63 so a delayed `published=true`
+    /// retry cannot resurrect a rolled-back CREATE TABLE with the same `job_id`.
+    pub(crate) async fn seal_table_ddl(eng: &dyn StorageEngine, table_id: u32, raw_id: u64, published: bool) -> DbResult<()> {
+        let id = raw_id & !F1_TABLE_DDL_TAG;
+        let tkey = table_seal_key(table_id);
+        let tbl_raw = load_u64(eng, &tkey).await?;
+        let (tbl_id, tbl_rolled_back) = (tbl_raw & !F1_TABLE_DDL_TAG, (tbl_raw & F1_TABLE_DDL_TAG) != 0);
+        bail_if!(id < tbl_id, conflict_err("obsolete table DDL operation"));
+        bail_if!(id == tbl_id && tbl_rolled_back && published, conflict_err("table DDL operation already rolled back"));
+        let next_raw = if !published { id | F1_TABLE_DDL_TAG } else { id };
+        if id > tbl_id || (id == tbl_id && !published && !tbl_rolled_back) {
+            eng.commit_batch(0, vec![WriteOp::Put { key: Bytes::from(tkey), value: next_raw.to_be_bytes().to_vec().into() }], Durability::Sync).await?;
         }
         Ok(())
     }

@@ -51,7 +51,7 @@ async fn phase1_incremental_catalog_cache_and_f1_ddl_state_machine() {
     // Table-level F1 DDL job tracking on tracker does not interfere with unrelated tables.
     let mut job = TableDdlJob {
         job_id: 77, tenant_slug: "acme".into(), db_name: "default".into(), table_name: "orders".into(),
-        table_id: schema.table_id, action: TableDdlKind::AddGlobalIndex { index_name: "idx_ts".into() }, state: SchemaState::Absent, schema_version: 6,
+        table_id: schema.table_id, physical_id: 0, action: TableDdlKind::AddGlobalIndex { index_name: "idx_ts".into() }, state: SchemaState::Absent, schema_version: 6,
         target_cells: vec!["c1".into(), "c2".into()], owner_node: "router-phase1".into(), updated_at_ms: 200,
     }; job.advance_state(SchemaState::DeleteOnly, 7).unwrap(); tracker.set_table_job(job.clone()); assert_eq!(tracker.active_job_count(), 1);
     assert!(tracker.active_table_job("acme", "default", "orders").is_some()); assert!(tracker.active_table_job("acme", "default", "other").is_none());

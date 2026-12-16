@@ -85,6 +85,7 @@ def_struct! {
         tracked_mem_bytes: AtomicU64,
         _mem_waker: Option<Arc<dyn Fn() + Send + Sync>>,
         bg_runtime: Option<tokio::runtime::Handle>,
+        split_barrier_mid: AtomicU64,
     }
     pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
     pub struct ReplicaStorage {
@@ -788,7 +789,12 @@ impl PrimaryInner {
             let over = b.memtable_over_budget();
             let _al = self.apply_lock.lock();
             let mut g = self.core.state.write();
-            if !g.0.is_empty() && (over || g.0.approx_size() >= (64 << 10)) {
+            // Phase F3: Enforce a minimum active-memtable floor when immutables are already
+            // draining so memory pressure never shatters tiny active memtables into 1-row L0 SSTs.
+            let sz = g.0.approx_size();
+            let should_freeze = !g.0.is_empty()
+                && ((over && (sz >= (16 << 10) || g.1.is_empty())) || sz >= (64 << 10));
+            if should_freeze {
                 g.freeze_active(&self.core.cfg);
                 true
             } else {
@@ -958,13 +964,38 @@ impl PrimaryStorage {
             self.inner.shutdown.store(true, REL); self.inner.durable_notify.notify_waiters(); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one();
             let _ = self.drain_commit_queue().await; when!(!self.is_fenced() => _ = self.flush_memtable().await); self.mark_fenced(); Ok(())
         }
-        pub(crate) async fn try_update_split_manifest(&self, f: impl FnOnce(&mut Mf) -> bool + Send) -> R<()> {
+        pub(crate) async fn try_update_split_manifest(&self, f: impl FnOnce(&mut Mf) -> bool + Send) -> R<Option<u64>> {
             self.inner.check_unfenced()?; let _cg = self.inner.locks[L_COMPACT].lock().await; self.inner.check_unfenced()?;
-            when!(let Some(u) = self.inner.manifest_coord.try_update(f).await? => self.inner.emit_manifest_event(self.inner.install_manifest(u)));
-            Ok(())
+            if let Some(u) = self.inner.manifest_coord.try_update(f).await? {
+                let mid = u.manifest_id;
+                self.inner.emit_manifest_event(self.inner.install_manifest(u));
+                return Ok(Some(mid));
+            }
+            Ok(None)
         }
+    }
+    /// Phase F2: Acquire `L_COMPACT` across selecting split SSTs, pinning them in `SstRefTracker`,
+    /// and committing the updated manifest so compaction cannot retire a split SST mid-export.
+    pub(crate) async fn export_split_under_compact_lock<Fut, ROut>(
+        &self,
+        run: impl FnOnce(Arc<Mf>, Arc<crate::manifest::ManifestCoordinator>) -> Fut,
+    ) -> R<ROut>
+    where
+        Fut: Future<Output = R<(Option<Mf>, ROut)>>,
+    {
+        self.inner.check_unfenced()?;
+        let _cg = self.inner.locks[L_COMPACT].lock().await;
+        self.inner.check_unfenced()?;
+        let cur = self.inner.core.state.read().2.clone();
+        let (updated, out) = run(cur, self.inner.manifest_coord.clone()).await?;
+        if let Some(u) = updated {
+            self.inner.emit_manifest_event(self.inner.install_manifest(u));
+        }
+        Ok(out)
+    }
+    def_fns! {
         pub(crate) async fn install_shared_split_ssts(&self, d: &SplitSnapshotDescriptor) -> R<()> {
-            self.try_update_split_manifest(|m| {
+            let new_mid = self.try_update_split_manifest(|m| {
                 let mut added = false; for sst in &d.shared_ssts {
                     let clip = build_clip_meta(d, &sst.id); if let Some(ref rid) = clip.shared_ref_id
                         && (m.applied_split_refs.contains(rid) || m.sst_clips.values().any(|ex| ex.shared_ref_id.as_deref() == Some(rid.as_str())))
@@ -977,7 +1008,15 @@ impl PrimaryStorage {
                     added = true;
                 }
                 added
-            }).await
+            }).await?;
+            // Phase F2: Emit a durable WAL barrier tagged with `required_manifest_id = new_mid`
+            // so `ReplicaStorage` pulls the split manifest before advancing visible LSN past any
+            // subsequent `apply_split_delta` writes.
+            if let Some(mid) = new_mid {
+                self.inner.split_barrier_mid.fetch_max(mid, AR);
+                let _ = self.commit_batch(d.tenant_id, vec![], Durability::Sync).await?;
+            }
+            Ok(())
         }
         pub async fn open_with_lease_context(cfg: StorageConfig, term: u64, lid: Option<i64>) -> R<Arc<Self>> {
             Self::open_with_shared_cache(cfg, term, lid, None).await
@@ -1077,7 +1116,7 @@ impl PrimaryStorage {
                 LsmCore::open_with_cache(cfg, store, active, mf, max_ts, hooks.shared_cache).await?,
             );
             let bg_rt = hooks.bg_runtime.clone().unwrap_or_else(tokio::runtime::Handle::current);
-            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_memtable_bytes(init_mem_bytes); }
+            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_replica_memtable_bytes(init_mem_bytes); }
             let mem_waker: Option<Arc<dyn Fn() + Send + Sync>> = hooks.mem_budget.as_ref().map(|b| {
                 let f = fnf.clone();
                 let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || f.notify_one());
@@ -1089,7 +1128,7 @@ impl PrimaryStorage {
                 apply_lock: SyncMutex::new(()), locks: [(); 3].map(|_| AsyncMutex::new(())), flush_notify: fnf.clone(), compact_notify: cnf.clone(), durable_notify: Notify::new(),
                 atoms: [mseq, max_ts, max_ms, max_ts, max_ts, 0, 0].map(AtomicU64::new), commit_queue: cq, wal_ring: WalRingBuffer::new(ring_b),
                 repl_tx, safe_ts_hint_tx: watch::channel((0, 0, 0)).0, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
-                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, bg_runtime: hooks.bg_runtime,
+                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, bg_runtime: hooks.bg_runtime, split_barrier_mid: AtomicU64::new(0),
             }); let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
             if let Some(w) = wal_worker {
                 w.send(Box::pin(commits)).map_err(|_| int_err("WAL worker stopped during open"))?;
@@ -1329,6 +1368,8 @@ def_fns! {
             }
             let mut seg = WalSegment::default();
             (seg.writer_epoch, seg.wal_seq, seg.min_ts, seg.max_ts, seg.commit_unix_ms, seg.records) = (inner.writer_epoch, sc.2, base_ts + 1, cur_ts, sc.3, recs);
+            let sb = inner.split_barrier_mid.swap(0, AR);
+            if sb > 0 { seg.required_manifest_id = sb; }
             let (wref, has_sync) = (wal_ref_for(&*inner.meta_backend, &seg), !sync_w.is_empty()); let encode_now = has_sync
                 || b.1.saturating_mul(2).saturating_add(n.saturating_mul(32)).saturating_add(256)
                     >= crate::wal::MAX_LZ4_DECOMPRESS_BYTES;
@@ -1522,7 +1563,8 @@ impl_storage_engine! {
             self.send_commit(|tx| CommitItem::StreamReq((tid, dur, on_ord, tx, permit), ops)).await
         }
         async fn ensure_external_read_durable(&self, ts: Lsn) -> R<()> {
-            self.inner.check_unfenced()?; let target = ts.min(self.inner.p(P_SYNC_ELR)); ret_if!(self.inner.p(P_DUR_LSN) >= target, Ok(()));
+            self.verify_lease_read().await?;
+            let target = ts.min(self.inner.p(P_SYNC_ELR)); ret_if!(self.inner.p(P_DUR_LSN) >= target, Ok(()));
             let (s, r) = (Instant::now(), self.inner.wait_atomic_ge(P_DUR_LSN, target, false).await);
             self.inner.commit_queue.record_durability_wait(s); r
         }
@@ -1574,7 +1616,7 @@ impl Drop for ReplicaStorage {
         fn drop(&mut self) {
             let _ = self.shutdown_tx.send(true);
             let rem = self.tracked_mem_bytes.swap(0, AR);
-            if rem > 0 && let Some(ref b) = self.mem_budget { b.release_memtable(rem); }
+            if rem > 0 && let Some(ref b) = self.mem_budget { b.release_replica_memtable(rem); }
         }
     }
 }
@@ -1625,9 +1667,9 @@ impl ReplicaStorage {
             let Some(ref b) = self.mem_budget else { return; };
             let prev = self.tracked_mem_bytes.swap(active_bytes, AR);
             if active_bytes > prev {
-                b.add_memtable_bytes(active_bytes - prev);
+                b.add_replica_memtable_bytes(active_bytes - prev);
             } else if prev > active_bytes {
-                b.release_memtable(prev - active_bytes);
+                b.release_replica_memtable(prev - active_bytes);
             }
         }
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
@@ -1680,7 +1722,7 @@ impl ReplicaStorage {
             let init_mem_bytes = active.approx_size() as u64;
             let (mut wrx, core) = (meta.watch_metadata_notify(srx.clone()).await.ok().flatten(), LsmCore::open_with_cache(cfg, store, active, m, vis, hooks.shared_cache).await?);
             let bg_rt = hooks.bg_runtime.unwrap_or_else(tokio::runtime::Handle::current);
-            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_memtable_bytes(init_mem_bytes); }
+            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_replica_memtable_bytes(init_mem_bytes); }
             let replica = Arc::new(Self {
                 core, meta_backend: meta, last_wal_seq: AtomicU64::new(lseq), writer_epoch: AtomicU64::new(ep),
                 lsn_notify: Notify::new(), sync_lock: AsyncMutex::new(()), pushed_wal_applied: AtomicU64::new(0),
@@ -1715,7 +1757,12 @@ impl ReplicaStorage {
             let cur_mid = self.core.state.read().2.manifest_id;
             let mut m = some_or!(self.meta_backend.load_latest_manifest_after(cur_mid).await? => return Ok(false));
             let (ep, fseq, fts, cur_seq) = (m.writer_epoch, m.last_flushed_wal_seq, m.last_flushed_ts, self.last_wal_seq.load(ACQ));
-            let (same_cp, old) = { let g = self.core.state.read(); (g.2.last_flushed_wal_seq == fseq && g.2.last_flushed_ts == fts, g.0.clone()) };
+            let (same_cp, sst_changed, old) = {
+                let g = self.core.state.read();
+                let sc = g.2.last_flushed_wal_seq == fseq && g.2.last_flushed_ts == fts;
+                let sstc = g.2.l0_ssts != m.l0_ssts || g.2.sst_clips != m.sst_clips;
+                (sc, sstc, g.0.clone())
+            };
             let rebuilt = if same_cp || fts == 0 && fseq < cur_seq { None }
             else if fseq >= cur_seq { Some(Arc::new(MemTable::for_storage(&self.core.cfg))) }
             else if old.approx_size() >= 1 << 20 { let t = old.clone(); Some(Arc::new(blocking("prune replica mem", move || t.retain_gt_copy(fts)).await?)) }
@@ -1725,8 +1772,8 @@ impl ReplicaStorage {
                     .filter_map(|(&t, &d)| (!crate::compaction::can_prune_dropped_tenant(&m, t, d)).then_some((t, d))).collect();
                 m.merge_drops(retain_drops); m.refresh_level_disjoint(); (self.core.get_a(A_VIS), da, fts, Arc::new(m))
             };
-            // STOR-P0-5 & BUG-69/127: hydrate locks BEFORE mutating replica state so transient S3 errors stay atomic.
-            let locks = if !same_cp && fseq >= cur_seq {
+            // STOR-P0-5 & BUG-69/127 + Phase F2: hydrate locks BEFORE mutating replica state (also when split SSTs changed).
+            let locks = if (!same_cp && fseq >= cur_seq) || (same_cp && sst_changed) {
                 let mems = {
                     let g = self.core.state.read(); let na = rebuilt.as_ref().unwrap_or(&g.0).clone();
                     std::iter::once(na).chain(g.1.iter().rev().cloned()).collect::<Vec<_>>()
@@ -1742,7 +1789,7 @@ impl ReplicaStorage {
                 self.writer_epoch.fetch_max(ep, AR);
                 if replaced { self.sync_replica_mem_budget(g.0.approx_size() as u64); }
             }
-            when!(fseq > cur_seq || vis_ts > prev_vis || da => self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis)));
+            when!(fseq > cur_seq || vis_ts > prev_vis || da || sst_changed => self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis)));
             self.core.atoms[A_VIS].fetch_max(vis_ts, AR);
             // Phase 2 (STRICTLY AFTER A_VIS advances): finalize lock deletions / exact snapshot.
             if let Some(entries) = locks { self.core.lock_table.replace_all(entries); }

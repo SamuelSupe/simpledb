@@ -21,20 +21,26 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 /// RAII cleanup guard ensuring acquired in-memory pessimistic locks are always released even if
 /// the caller future is cancelled (timeout or client disconnect).
-struct PessLockDropGuard {
+pub(crate) struct PessLockDropGuard {
     rt: Arc<DistributedRuntime>,
     start_ts: u64,
     locks: Vec<(TableTarget, String, Vec<Bytes>)>,
 }
 impl PessLockDropGuard {
-    fn new(rt: Arc<DistributedRuntime>, start_ts: u64) -> Self {
+    pub(crate) fn new(rt: Arc<DistributedRuntime>, start_ts: u64) -> Self {
         Self { rt, start_ts, locks: Vec::new() }
     }
-    fn push(&mut self, item: (TableTarget, String, Vec<Bytes>)) {
+    pub(crate) fn from_locks(rt: Arc<DistributedRuntime>, start_ts: u64, locks: Vec<(TableTarget, String, Vec<Bytes>)>) -> Self {
+        Self { rt, start_ts, locks }
+    }
+    pub(crate) fn push(&mut self, item: (TableTarget, String, Vec<Bytes>)) {
         self.locks.push(item);
     }
-    fn is_empty(&self) -> bool { self.locks.is_empty() }
-    async fn release(mut self) {
+    pub(crate) fn is_empty(&self) -> bool { self.locks.is_empty() }
+    pub(crate) fn take_locks(&mut self) -> Vec<(TableTarget, String, Vec<Bytes>)> {
+        std::mem::take(&mut self.locks)
+    }
+    pub(crate) async fn release(mut self) {
         let locks = std::mem::take(&mut self.locks);
         if !locks.is_empty() {
             self.rt.release_pessimistic_locks(self.start_ts, locks).await;
@@ -213,10 +219,13 @@ impl DistributedRuntime {
             }
         }
         let mut s = self.lock_owned_session(caller_slug, principal, tx_id, "commit", true).await?;
+        // Phase F1: Hand off `s.start_ts` from session registration to scoped `_pin` so committing
+        // an interactive transaction never leaks `s.start_ts` in `active_ts_shards` and freezes GC/SafeTs.
         let _pin = self.pin_active_ts(s.start_ts);
+        self.unregister_active_ts(s.start_ts);
         let mut leave_guard = self.tso.bootstrap.leave_on_drop(tx_id.to_owned());
         let lock_ts = s.write_ts.unwrap_or(s.start_ts);
-        let pess_locks = std::mem::take(&mut s.pessimistic_locks);
+        let pess_guard = PessLockDropGuard::from_locks(self.clone(), lock_ts, std::mem::take(&mut s.pessimistic_locks));
         let result = async {
             bail_if!(principal_ro && (!s.read_only || s.write_ts.is_some()), DbError::ReadOnly);
             self.validate_session(&s)?;
@@ -237,9 +246,7 @@ impl DistributedRuntime {
             self.commit_staged_mutations(&s.tenant_slug, lock_ts, staged).await
         }
         .await;
-        if !pess_locks.is_empty() {
-            self.release_pessimistic_locks(lock_ts, pess_locks).await;
-        }
+        pess_guard.release().await;
         if self.tso.bootstrap.number(Control::Leave(tx_id.into())).await.is_ok() {
             leave_guard.disarm();
         }
@@ -345,10 +352,22 @@ impl DistributedRuntime {
         ret_if!(plans.iter().all(Option::is_none), Ok(None));
         bail_if!(plans.iter().any(Option::is_none), unsup_err("mixing partitioned and non-partitioned tables in /v1/tx/batch"));
         let mut plans: Vec<_> = plans.into_iter().map(Option::unwrap).collect();
-        if let Some(ctx) = auth_ctx {
-            for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
-        }
-        for plan in &plans { self.check_copy_plan(guard, plan)?; }
+        let check_batch_plans = |ps: &[DistributedPlan]| -> DbResult<()> {
+            if let Some(ctx) = auth_ctx {
+                for p in ps { crate::dist_exec::check_plan_rbac(ctx, p)?; }
+            }
+            for plan in ps {
+                match plan {
+                    DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                        bail_if!(!meta.state.accepts_writes(), conflict_err("table schema is changing; retry"));
+                    }
+                    _ => {}
+                }
+                self.check_copy_plan(guard, plan)?;
+            }
+            Ok(())
+        };
+        check_batch_plans(&plans)?;
         let fused = if key.is_none()
             && let Some(DistributedPlan::DistributedDml { meta: m0, .. }) = plans.first()
             && is_fused_eligible(m0, &plans)
@@ -365,10 +384,7 @@ impl DistributedRuntime {
             let next = plan_batch(&self.catalog)?;
             bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
             plans = next.into_iter().map(Option::unwrap).collect();
-            if let Some(ctx) = auth_ctx {
-                for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
-            }
-            for plan in &plans { self.check_copy_plan(guard, plan)?; }
+            check_batch_plans(&plans)?;
         }
         let plans_len = plans.len();
         let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
@@ -460,10 +476,7 @@ impl DistributedRuntime {
                     let next = plan_batch(&self.catalog)?;
                     bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
                     plans = next.into_iter().map(Option::unwrap).collect();
-                    if let Some(ctx) = auth_ctx {
-                        for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
-                    }
-                    for plan in &plans { self.check_copy_plan(guard, plan)?; }
+                    check_batch_plans(&plans)?;
                     point_pks = extract_point_pks(&plans);
                 }
                 self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
@@ -497,10 +510,7 @@ impl DistributedRuntime {
                     let next = plan_batch(&self.catalog)?;
                     bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
                     plans = next.into_iter().map(Option::unwrap).collect();
-                    if let Some(ctx) = auth_ctx {
-                        for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
-                    }
-                    for plan in &plans { self.check_copy_plan(guard, plan)?; }
+                    check_batch_plans(&plans)?;
                     point_pks = extract_point_pks(&plans);
                     self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                     continue;

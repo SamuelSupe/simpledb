@@ -33,11 +33,17 @@ impl TableDdlKind { pub const fn is_drop(&self) -> bool { matches!(self, Self::D
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableDdlJob {
     pub job_id: u64, pub tenant_slug: String, pub db_name: String, pub table_name: String, pub table_id: TableId,
+    #[serde(default)]
+    pub physical_id: TableId,
     pub action: TableDdlKind, pub state: SchemaState, pub schema_version: u64,
     pub target_cells: Vec<String>, pub owner_node: String, pub updated_at_ms: u64,
 }
 
 impl TableDdlJob {
+    #[inline]
+    pub fn eff_physical_id(&self) -> TableId {
+        if self.physical_id != 0 { self.physical_id } else { self.table_id | (1u32 << 31) }
+    }
     pub fn advance_state(&mut self, next_state: SchemaState, next_version: u64) -> DbResult<()> {
         if !self.state.can_transition_to(next_state, self.action.is_drop()) {
             return Err(DbError::WriteConflict(format!("invalid F1 DDL transition {:?} -> {:?} for {:?}", self.state, next_state, self.action)));
@@ -220,7 +226,7 @@ mod tests {
     use super::*;
     #[test]
     fn f1_schema_state_machine_enforces_adjacent_transitions() {
-        let mut job = TableDdlJob { job_id: 1, tenant_slug: "t1".into(), db_name: "db1".into(), table_name: "orders".into(), table_id: 100, action: TableDdlKind::AddGlobalIndex { index_name: "idx_uid".into() }, state: SchemaState::Absent, schema_version: 1, target_cells: vec!["cell-1".into()], owner_node: "router-1".into(), updated_at_ms: 0 };
+        let mut job = TableDdlJob { job_id: 1, tenant_slug: "t1".into(), db_name: "db1".into(), table_name: "orders".into(), table_id: 100, physical_id: 0, action: TableDdlKind::AddGlobalIndex { index_name: "idx_uid".into() }, state: SchemaState::Absent, schema_version: 1, target_cells: vec!["cell-1".into()], owner_node: "router-1".into(), updated_at_ms: 0 };
         assert!(job.advance_state(SchemaState::WriteOnly, 2).is_err()); assert!(!job.state.is_readable() && !job.state.accepts_writes());
         job.advance_state(SchemaState::DeleteOnly, 2).unwrap(); assert!(job.state.accepts_deletes() && !job.state.accepts_writes());
         job.advance_state(SchemaState::WriteOnly, 3).unwrap(); assert!(job.state.accepts_writes() && !job.state.is_readable());

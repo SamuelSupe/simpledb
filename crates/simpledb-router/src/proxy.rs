@@ -150,7 +150,8 @@ afns! {
             let tso = crate::control::RouterClock::start_with_tls(boot, dcfg.clone(), ec, bound_url, opts.upstream_tls.clone()).await?;
             let dist = DistributedRuntime::new_with_tls(dcfg, dir.clone(), cat.clone(), tso, rpc, opts.upstream_tls.clone(), tok);
             if on && let Some(st) = etcd {
-                dist.schema_lease.record_sync(cat.cached_version()); bg.push(st.subscribe_with_tracker(&cat, dist.schema_lease.clone(), rx.clone()));
+                // Phase F2: Do not call `record_sync` before node lease registration & Watch catch-up.
+                bg.push(st.subscribe_with_tracker(&cat, dist.schema_lease.clone(), rx.clone()));
                 bg.push(st.spawn_node_lease_heartbeat(&cat, dist.schema_lease.clone(), rx.clone()));
                 bg.push(dir.attach_etcd_topology(st, rx.clone()));
             }
@@ -505,9 +506,17 @@ afns! {
             let g = match dist.acquire(None, false).await { Ok(g) => g, Err(e) => return ApiError(e).into_response() };
             if g.version != dist.catalog.cached_version() && let Err(e) = dist.catalog.refresh().await
             { g.release().await; return ApiError(e).into_response(); }
-            if dist.catalog.has_tables_for_tenant(del_slug) {
+            if dist.catalog.has_tables_for_tenant(del_slug) || dist.schema_lease.active_job_count() > 0 {
                 g.release().await; return ApiError(crate::conflict_err(format!(
-                    "cannot delete tenant '{del_slug}' while it still owns distributed partitioned tables; drop them first"
+                    "cannot delete tenant '{del_slug}' while it still owns distributed partitioned tables or F1 DDL is active; retry after DDL completes"
+                ))).into_response();
+            }
+            if let Some(ref etcd) = dist.tso.bootstrap.etcd
+                && let Ok(jobs) = etcd.list_table_ddl_jobs().await
+                && jobs.iter().any(|j| j.tenant_slug.eq_ignore_ascii_case(del_slug))
+            {
+                g.release().await; return ApiError(crate::conflict_err(format!(
+                    "cannot delete tenant '{del_slug}' while F1 distributed DDL is in progress"
                 ))).into_response();
             }
             local_ddl_guard = Some(Arc::new(g));
@@ -723,19 +732,18 @@ afns! {
                             Err(_) => false,
                         }
                     };
-                if is_local_candidate
-                    && ((dist.schema_lease.is_lease_valid()
-                        && !dist.schema_lease.is_legacy_ddl_active()
-                        && dist.schema_lease.active_job_count() == 0)
-                        || v == dist.catalog.store().schema_version().await?)
-                {
-                    if dist.schema_lease.is_lease_valid()
-                        && !dist.schema_lease.is_legacy_ddl_active()
-                        && dist.schema_lease.active_job_count() == 0
-                    {
-                        dist.schema_lease.record_fast_path_hit();
+                // Phase F2: When etcd is enabled, standalone local forwarding MUST enter a real
+                // Dekker-fenced `try_enter_lease_fast()` guard instead of bypassing exclusive/F1
+                // barriers via `v == schema_version()`.
+                if is_local_candidate {
+                    if dist.tso.bootstrap.etcd.is_some() {
+                        if let Some(_lg) = dist.schema_lease.try_enter_lease_fast() {
+                            dist.schema_lease.record_fast_path_hit();
+                            return Ok(DistHandle::Forward(None, signed_tenant));
+                        }
+                    } else if v == dist.catalog.store().schema_version().await? {
+                        return Ok(DistHandle::Forward(None, signed_tenant));
                     }
-                    return Ok(DistHandle::Forward(None, signed_tenant));
                 }
             }
             let hold_on_forward = match path {
@@ -777,9 +785,23 @@ afns! {
                             Err(e) => { g.release().await; return Err(e); }
                         }
                     }
-                    // INV-DDL-3: Keep shared Access lease across local DDL forwarding so concurrent
-                    // distributed CREATE/restore cannot pass RestoreCheck before local DDL commits.
-                    if exclusive { return Ok(DistHandle::Forward(Some(Arc::new(g)), signed_tenant)); }
+                    // INV-DDL-3 + Phase F2: Keep shared Access lease across local DDL forwarding
+                    // and reject local DDL while an F1 table DDL job is active in etcd so local
+                    // CREATE TABLE cannot race with an in-flight F1 CREATE before `Public`.
+                    if exclusive {
+                        if dist.schema_lease.active_job_count() > 0 {
+                            g.release().await;
+                            return Err(crate::conflict_err("distributed F1 DDL in progress; retry local DDL"));
+                        }
+                        if let Some(ref etcd) = dist.tso.bootstrap.etcd
+                            && let Ok(jobs) = etcd.list_table_ddl_jobs().await
+                            && !jobs.is_empty()
+                        {
+                            g.release().await;
+                            return Err(crate::conflict_err("distributed F1 DDL in progress; retry local DDL"));
+                        }
+                        return Ok(DistHandle::Forward(Some(Arc::new(g)), signed_tenant));
+                    }
                     g.release().await; return Ok(DistHandle::Forward(None, signed_tenant));
                 }
                 g.release().await;

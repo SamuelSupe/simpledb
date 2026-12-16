@@ -240,11 +240,12 @@ impl DistributedRuntime {
     async fn finish_2pc(
         self: &Arc<Self>,
         slug: &str,
-        (sts, max_min, use_async): (u64, u64, bool),
+        (sts, max_min, use_async, eff_async): (u64, u64, bool, bool),
         pid: (&str, &str, &str),
+        p_key: &Bytes,
         ok_parts: Vec<CommitPart>,
     ) -> DbResult<Lsn> {
-        if use_async {
+        if eff_async {
             let mut last_err = None;
             for d in [0u64, 20, 40, 80, 160, 320] {
                 if d > 0 { sleep_ms(d).await; }
@@ -271,6 +272,59 @@ impl DistributedRuntime {
                 }
                 _ => Err(busy_err(format!("commit outcome ambiguous after TSO error: {last_err}"))),
             };
+        }
+        // Phase F1: When locks were prewritten with `use_async_commit = true` but fell back to
+        // synchronous confirmation (`eff_async = false`), NEVER allocate a new `cts > max_min`
+        // or blindly roll back secondaries on `WriteConflict`: an async lock resolver may have
+        // already committed Primary at `max_min` (or higher bumped `eff_cts`).
+        if use_async {
+            let (primary, secs) = split_primary(ok_parts, pid);
+            let Some((db, tbl, cid, ks)) = primary else {
+                return Err(busy_err("missing async primary mutation"));
+            };
+            let p_tgt = TableTarget::new(slug, db.as_str(), tbl.as_str());
+            if let Err(e) = self.tso.try_advance_at_least(max_min).await {
+                let abort_req = DistRpcReq::Rollback2pc(p_tgt, sts, ks);
+                return match self.rpc_cell(&cid, &abort_req).await {
+                    Ok(DistRpcResp::Ok(..)) => {
+                        self.rollback_parts(slug, sts, secs).await;
+                        Err(e)
+                    }
+                    _ => Err(busy_err(format!("async fallback commit outcome ambiguous after TSO error: {e}"))),
+                };
+            }
+            let commit_req = DistRpcReq::Commit2pc(p_tgt.clone(), sts, max_min, ks.clone(), true);
+            if let Err(e) = self.rpc_cell(&cid, &commit_req).await {
+                let chk = DistRpcReq::CheckTxnStatus(p_tgt.clone(), p_key.clone(), sts, 0, false);
+                return match self.rpc_cell(&cid, &chk).await {
+                    Ok(DistRpcResp::TxnStatus(simpledb_storage::TxnStatusResult::Committed { commit_ts })) => {
+                        self.tx_2pc_async_total.fetch_add(1, Ordering::Relaxed);
+                        if !secs.is_empty() {
+                            self.spawn_commit_async(slug.into(), sts, commit_ts, None, secs).await;
+                        }
+                        Ok(commit_ts)
+                    }
+                    Ok(DistRpcResp::TxnStatus(simpledb_storage::TxnStatusResult::RolledBack)) => {
+                        self.rollback_parts(slug, sts, secs).await;
+                        Err(e)
+                    }
+                    Ok(DistRpcResp::TxnStatus(simpledb_storage::TxnStatusResult::Locked { .. })) => {
+                        let abort_req = DistRpcReq::Rollback2pc(p_tgt, sts, ks);
+                        if matches!(self.rpc_cell(&cid, &abort_req).await, Ok(DistRpcResp::Ok(..))) {
+                            self.rollback_parts(slug, sts, secs).await;
+                            Err(e)
+                        } else {
+                            Err(busy_err(format!("async fallback primary decision ambiguous: {e}")))
+                        }
+                    }
+                    _ => Err(busy_err(format!("async fallback primary status unknown: {e}"))),
+                };
+            }
+            self.tx_2pc_async_total.fetch_add(1, Ordering::Relaxed);
+            if !secs.is_empty() {
+                self.spawn_commit_async(slug.into(), sts, max_min, None, secs).await;
+            }
+            return Ok(max_min);
         }
         let cts = match self.alloc_u64().await {
             Ok(t) => t.max(max_min),
@@ -462,7 +516,7 @@ impl DistributedRuntime {
                 .ok_or_else(|| int_err("missing primary"))?;
             let ((alive_guard, alive), (pin, dg)) = (AliveGuard::new(), (self.pin_detached_ts(sts), self.enter_detached_2pc()));
             let (rt, tslug, p_db, p_tbl) = (self.clone(), meta.tenant_slug.clone(), meta.db_name.clone(), meta.schema.name.clone());
-            let target = meta_target(&meta);
+            let target = TableTarget::new(&tslug, &p_db, &p_tbl);
             let async_ttl_budget = Duration::from_millis((self.cfg.lock_ttl_ms / 2).max(250) as u64);
             let outcome = tokio::spawn(async move {
                 let (_pin, _dg) = (pin, dg);
@@ -484,14 +538,17 @@ impl DistributedRuntime {
                     }
                     return FusedOutcome::Restage;
                 }
-                // Phase D1: Fall back to synchronous classic 2PC if prewrite approached lock_ttl_ms/2
-                // so we never return a speculative async commit on an expiring Primary lock.
+                // Phase D1 + F1: Fall back to synchronous confirmation at `max_min` if prewrite
+                // approached lock_ttl_ms/2; on client disconnect always fence Primary first via
+                // `cancel_prewrites` when `use_async == true`.
                 let eff_async = use_async && all_locked && pw_started.elapsed() < async_ttl_budget;
                 if !alive.load(Ordering::Acquire) && !eff_async {
-                    rt.rollback_parts(&tslug, sts, ok_parts).await;
+                    if let Err(e) = rt.cancel_prewrites(&tslug, sts, ok_parts, anchor).await {
+                        return FusedOutcome::FatalErr(e);
+                    }
                     return FusedOutcome::FatalErr(DbError::TransactionAborted("client disconnected before commit".into()));
                 }
-                match rt.finish_2pc(&tslug, (sts, max_min, eff_async), (p_db.as_str(), p_tbl.as_str(), p_cid.as_str()), ok_parts).await {
+                match rt.finish_2pc(&tslug, (sts, max_min, use_async, eff_async), (p_db.as_str(), p_tbl.as_str(), p_cid.as_str()), &p_key, ok_parts).await {
                     Ok(cts) => FusedOutcome::Committed(cts, affs),
                     Err(e) => FusedOutcome::FatalErr(e),
                 }
@@ -697,7 +754,8 @@ impl DistributedRuntime {
             let pw_started = Instant::now();
             let mut all_ok_parts: Vec<CommitPart> = Vec::new();
             let mut done_cells: HashMap<(String, String, String), u64> = HashMap::new();
-            let anchor = use_async.then_some((&targets[0], p_cid_s.as_str(), &p_key));
+            let anchor_tgt = TableTarget::new(&slug_s, &p_db_s, &p_tbl_s);
+            let anchor = use_async.then_some((&anchor_tgt, p_cid_s.as_str(), &p_key));
             for attempt in 0..=MAX_2PC_RETRIES {
                 if !alive.load(Ordering::Acquire) {
                     rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
@@ -746,15 +804,16 @@ impl DistributedRuntime {
                     rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
                     return Err(err);
                 }
-                // Phase D1: Only use speculative Async Commit when all prewrites succeeded on the
-                // first attempt well within lock_ttl_ms/2; otherwise confirm Primary synchronously.
+                // Phase D1 + F1: Only use speculative Async Commit when all prewrites succeeded on
+                // the first attempt well within lock_ttl_ms/2; otherwise confirm Primary synchronously
+                // at `max_min`. On client disconnect, fence Primary first when `use_async == true`.
                 let eff_async = use_async && attempt == 0 && pw_started.elapsed() < async_ttl_budget;
                 if !alive.load(Ordering::Acquire) && !eff_async {
-                    rt.rollback_parts(&slug_s, sts, all_ok_parts).await;
+                    rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
                     return Err(DbError::TransactionAborted("client disconnected before commit".into()));
                 }
                 let pid = (p_db_s.as_str(), p_tbl_s.as_str(), p_cid_s.as_str());
-                return rt.finish_2pc(&slug_s, (sts, max_min, eff_async), pid, all_ok_parts).await;
+                return rt.finish_2pc(&slug_s, (sts, max_min, use_async, eff_async), pid, &p_key, all_ok_parts).await;
             }
             rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
             Err(DbError::LockWaitTimeout)

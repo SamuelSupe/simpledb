@@ -15,20 +15,23 @@ fns! {
 }
 afns! {
     async fn revoke_2s(c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) { let _ = tokio::time::timeout(Duration::from_secs(2), c.revoke_lease(l)).await; }
-    async fn fence_primary(s: &AppState, ha: &HaConfig, adv: &str, rt: &NodeRuntime, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
+    async fn fence_primary(s: &AppState, ha: &HaConfig, adv: &str, rt: &Arc<NodeRuntime>, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
+        if !Arc::ptr_eq(&s.current_runtime(), rt) { revoke_2s(c, l).await; return; }
         demote_primary(s); rt.control.shutdown(); revoke_2s(c, l).await;
-        // Phase 2.2: Symmetric auto-promoting leaders cleanly demote in-place to a live warm Replica
-        // preserving hot L1/L2 cache and subscribing to the new leader (no zombie 503 primary).
+        // Phase 2.2 + F3b: Symmetric auto-promoting leaders cleanly demote in-place to a live warm Replica
+        // preserving hot L1/L2 cache and subscribing to the new leader, verifying `Arc::ptr_eq`
+        // under `ha_lifecycle_lock` so an obsolete lease loop can never overwrite a newer runtime.
         if ha.auto_promote && !*s.shutdown_rx.borrow() && !*s.lease_shutdown_rx.borrow() && let Some(p) = &rt.primary_storage {
             let mut hooks = s.runtime_hooks.clone();
             if hooks.shared_cache.is_none() { hooks.shared_cache = Some(p.tiered_cache()); }
             if let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica_with_hooks(hooks)).await
                 && let Ok(new_rt) = build_node_runtime_with_budget(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone()).await
             {
-                // Serialize with RunningNode::shutdown and re-check shutdown flags under ha_lifecycle_lock
-                // so a concurrent shutdown cannot be overwritten with a live Replica + spawned tasks.
                 let _hg = s.ha_lifecycle_lock.lock().await;
-                if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() { rep.stop_background_sync(); return; }
+                if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() || !Arc::ptr_eq(&s.current_runtime(), rt) {
+                    rep.stop_background_sync();
+                    return;
+                }
                 s.swap_runtime(new_rt); s.ha_demoted.store(false, Ordering::Release);
                 let (f_tx, f_rx) = watch::channel(false); let (mut sd, stop_c) = (s.shutdown_rx.clone(), f_tx.clone());
                 tokio::spawn(async move { wait_shutdown(&mut sd).await; let _ = stop_c.send(true); });

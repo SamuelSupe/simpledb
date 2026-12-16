@@ -298,20 +298,68 @@ impl GlobalCatalogCache {
         pub fn has_tables_for_tenant(tenant: &str) -> bool => contains_tenant_key(&self.snap.read().tenant_counts, tenant);
         pub fn cached_tables() -> Vec<Arc<GlobalTableMeta>> => self.snap.read().tables.values().cloned().collect();
         pub fn get_cached(t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> => lookup_key(&self.snap.read().tables, t, d, tbl).cloned();
-        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().tables.is_empty()) { return Ok(ver); } let (snap_ver, tables) = self.store.snapshot().await?; *self.snap.write() = Arc::new(CatalogSnapshot::from_tables(tables)); self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.store(snap_ver, Ordering::Release); Ok(snap_ver) };
+        pub async fn refresh() -> DbResult<u64> => {
+            let _u = self.update.lock().await;
+            let ver = self.store.schema_version().await?;
+            if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().tables.is_empty()) { return Ok(ver); }
+            let (snap_ver, tables) = self.store.snapshot().await?;
+            let mut g = self.snap.write();
+            let cur = self.version.load(Ordering::Acquire);
+            if snap_ver < cur {
+                return Ok(cur);
+            }
+            *g = Arc::new(CatalogSnapshot::from_tables(tables));
+            self.snap_gen.fetch_add(1, Ordering::AcqRel);
+            self.version.store(snap_ver, Ordering::Release);
+            Ok(snap_ver)
+        };
         pub async fn upsert_and_cache(meta: GlobalTableMeta) -> DbResult<Arc<GlobalTableMeta>> => { let _u = self.update.lock().await; let s = self.store.upsert_table(meta).await?; let (ver, k, arc) = (s.schema_version, fmt_key(&s.tenant_slug, &s.db_name, &s.schema.name), Arc::new(s)); self.patch_snap(Some(ver), |m| { m.insert(k, arc.clone()); }); Ok(arc) };
         pub async fn delete_and_evict(t: &str, d: &str, tbl: &str) -> DbResult<bool> => { let _u = self.update.lock().await; let ok = self.store.delete_table(t, d, tbl).await?; let sv = if ok { self.store.schema_version().await.ok() } else { None }; self.patch_snap(sv, |m| { m.remove(&fmt_key(t, d, tbl)); }); Ok(ok) };
     }
-    /// Atomically replace the full catalog snapshot (cold start or compaction recovery).
+    /// Atomically replace the full catalog snapshot (cold start or compaction recovery), rejecting
+    /// stale snapshots older than the already-applied monotonic schema version.
     pub fn replace_snapshot(&self, snap_ver: u64, tables: Vec<GlobalTableMeta>) {
-        *self.snap.write() = Arc::new(CatalogSnapshot::from_tables(tables));
-        self.snap_gen.fetch_add(1, Ordering::AcqRel);
-        self.version.store(snap_ver, Ordering::Release);
+        self.replace_snapshot_with_routes(snap_ver, tables, Vec::new());
     }
-    /// O(1) incremental table PUT from etcd Watch stream.
+    /// Phase F2: Fold `routes` into the new `CatalogSnapshot` in O(N) before publishing once,
+    /// eliminating O(N^2) per-route CoW clones and rejecting stale snapshots (`snap_ver < cur_ver`).
+    pub fn replace_snapshot_with_routes(&self, snap_ver: u64, tables: Vec<GlobalTableMeta>, routes: Vec<TableRouteMeta>) {
+        let mut next = CatalogSnapshot::from_tables(tables);
+        let mut max_ver = snap_ver;
+        for route in routes {
+            let key = fmt_key(&route.tenant_slug, &route.db_name, &route.table_name);
+            if let Some(existing) = next.tables.get(&key)
+                && existing.schema.table_id == route.table_id
+                && route.partition_epoch > existing.partition_epoch
+            {
+                let mut updated = (**existing).clone();
+                updated.partition_epoch = route.partition_epoch;
+                updated.schema.partition = route.partition;
+                updated.schema_version = updated.schema_version.max(route.schema_version);
+                updated.updated_at_ms = route.updated_at_ms;
+                max_ver = max_ver.max(route.schema_version);
+                next.insert(key, Arc::new(updated));
+            }
+        }
+        let mut g = self.snap.write();
+        if max_ver < self.version.load(Ordering::Acquire) {
+            return;
+        }
+        *g = Arc::new(next);
+        self.snap_gen.fetch_add(1, Ordering::AcqRel);
+        self.version.store(max_ver, Ordering::Release);
+    }
+    /// O(1) incremental table PUT from etcd Watch stream (rejects stale versions for same table_id).
     pub fn apply_incremental_put(&self, meta: GlobalTableMeta) {
         let key = fmt_key(&meta.tenant_slug, &meta.db_name, &meta.schema.name); let ver = meta.schema_version;
-        let arc = Arc::new(meta); let mut g = self.snap.write(); let mut next = (**g).clone(); next.insert(key, arc);
+        let mut g = self.snap.write();
+        if let Some(ex) = g.tables.get(&key)
+            && ex.schema.table_id == meta.schema.table_id
+            && meta.schema_version < ex.schema_version
+        {
+            return;
+        }
+        let arc = Arc::new(meta); let mut next = (**g).clone(); next.insert(key, arc);
         *g = Arc::new(next); self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.fetch_max(ver, Ordering::AcqRel);
     }
     /// O(1) incremental table DELETE using the `{enc_t}/{enc_d}/{enc_tbl}` etcd suffix.

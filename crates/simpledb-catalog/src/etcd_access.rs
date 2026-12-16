@@ -50,7 +50,14 @@ impl EtcdGlobalCatalog {
         pub async fn grant_node_lease(ttl_secs: i64) -> DbResult<i64> => retry_access(|| async { Ok(self.client.active().lease_grant(ttl_secs.max(5), None).await?.id()) }).await;
         pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let _ = self.put_node_lease_with_rev(state, lease_id).await?; Ok(()) };
         pub async fn put_node_lease_with_rev(state: &NodeLeaseState, lease_id: i64) -> DbResult<i64> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); let r = retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(r.header().map_or(0, |h| h.revision())) };
-        pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => retry_access(|| async { let (mut k, mut s) = self.client.active().lease_keep_alive(lease_id).await?; k.keep_alive().await?; let _ = s.message().await?; Ok(()) }).await;
+        pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => retry_access(|| async {
+            let (mut k, mut s) = self.client.active().lease_keep_alive(lease_id).await?;
+            k.keep_alive().await?;
+            match s.message().await? {
+                Some(r) if r.id() == lease_id && r.ttl() > 0 => Ok(()),
+                _ => Err(etcd_client::Error::LeaseKeepAliveError(format!("node lease {lease_id} expired or revoked"))),
+            }
+        }).await;
         pub async fn revoke_node_lease(lease_id: i64, node_id: &str) -> DbResult<()> => { let _ = self.client.active().delete(self.nk(node_id), None).await; let _ = self.client.active().lease_revoke(lease_id).await; Ok(()) };
         pub async fn list_node_leases() -> DbResult<Vec<NodeLeaseState>> => self.list_json("nodes/").await;
         pub async fn list_table_ddl_jobs() -> DbResult<Vec<TableDdlJob>> => self.list_json("ddl/jobs/").await;
@@ -115,7 +122,9 @@ impl EtcdGlobalCatalog {
         }
     }
     pub async fn acquire_table_ddl_job(&self, job: &TableDdlJob) -> DbResult<()> {
-        let (key, payload, lid) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), enc_json(job)?, self.grant_node_lease(120).await?);
+        // Phase F2: Persist F1 table DDL jobs without a TTL lease so a prolonged outage (>120s)
+        // never auto-deletes the crash-recovery record before `recover_stale_f1_jobs` reconciles it.
+        let (key, payload) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), enc_json(job)?);
         let txn = Txn::new()
             .when([
                 Compare::create_revision(key.as_str(), CompareOp::Equal, 0),
@@ -123,11 +132,10 @@ impl EtcdGlobalCatalog {
                 Compare::version(self.k("access/request/"), CompareOp::Equal, 0).with_prefix(),
                 Compare::version(self.k("access/wait/"), CompareOp::Equal, 0).with_prefix(),
             ])
-            .and_then([TxnOp::put(key.as_str(), payload, Some(PutOptions::new().with_lease(lid)))])
+            .and_then([TxnOp::put(key.as_str(), payload, None)])
             .or_else([TxnOp::get(key.as_str(), None)]);
         let res = self.access_txn(txn).await?;
         if !res.succeeded() {
-            let _ = self.client.active().lease_revoke(lid).await;
             let table_busy = matches!(res.op_responses().first(), Some(TxnOpResponse::Get(g)) if !g.kvs().is_empty());
             if table_busy {
                 return Err(DbError::WriteConflict(format!(
@@ -260,7 +268,7 @@ impl EtcdGlobalCatalog {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(DbError::ServerBusy("etcd CAS contention restoring table state to Public".into()))
     }
     pub fn spawn_watch_topology(self: &Arc<Self>, mut stop_rx: tokio::sync::watch::Receiver<bool>, on_update: Arc<dyn Fn(Vec<u8>) + Send + Sync>) -> tokio::task::JoinHandle<()> {
         let store = self.clone(); tokio::spawn(async move {
@@ -510,14 +518,15 @@ impl EtcdGlobalCatalog {
             let (ver_key, ddl_key, copy_key) = (store.k("schema_version"), store.k("ddl"), store.k("copy_owner"));
             let (excl_w_pfx, excl_wait_pfx) = (store.k("access/request/w/"), store.k("access/wait/"));
             let apply_snap = |c: &GlobalCatalogCache, v: u64, ts: Vec<GlobalTableMeta>, rs: Vec<TableRouteMeta>, js: Vec<TableDdlJob>, legacy_on: bool, excl_on: bool, rev: i64| {
-                c.replace_snapshot(v, ts); for r in rs { c.apply_route_update(r); }
+                c.replace_snapshot_with_routes(v, ts, rs);
                 if let Some(t) = &tracker { t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.set_exclusive_state(excl_on, rev); t.record_watch_rev(rev); t.record_sync(v); }
             }; while cache.strong_count() > 0 && !is_stopped(&stop_rx) {
                 let run = async {
                     let (snap_ver, tables, routes, jobs, mut ddl_on, mut copy_on, mut excl_keys, rev) = store.snapshot_full_with_revision().await?;
                     let Some(c) = cache.upgrade() else { return Ok::<_, DbError>(()); };
                     apply_snap(&c, snap_ver, tables, routes, jobs, ddl_on || copy_on, !excl_keys.is_empty(), rev); drop(c); let mut cli = store.client.active();
-                    let mut w_all = cli.watch(base_pfx.clone(), Some(WatchOptions::new().with_prefix().with_start_revision(rev + 1))).await.map_err(storage)?;
+                    let mut applied_rev = rev;
+                    let mut w_all = cli.watch(base_pfx.clone(), Some(WatchOptions::new().with_prefix().with_start_revision(applied_rev + 1))).await.map_err(storage)?;
                     let (mut pending_tables, mut pending_routes, mut next_resync) = (Vec::<(String, GlobalTableMeta)>::new(), Vec::<TableRouteMeta>::new(), Instant::now() + Duration::from_secs(30));
                     while cache.strong_count() > 0 {
                         let resync_sleep = next_resync.saturating_duration_since(Instant::now());
@@ -527,8 +536,14 @@ impl EtcdGlobalCatalog {
                                     next_resync = Instant::now() + Duration::from_secs(30);
                                     if let Some(c) = cache.upgrade() {
                                         let (sv, ts, rs, js, d_on, cp_on, ek, srev) = store.snapshot_full_with_revision().await?;
-                                        (ddl_on, copy_on, excl_keys) = (d_on, cp_on, ek);
-                                        apply_snap(&c, sv, ts, rs, js, ddl_on || copy_on, !excl_keys.is_empty(), srev);
+                                        if srev >= applied_rev {
+                                            (ddl_on, copy_on, excl_keys) = (d_on, cp_on, ek);
+                                            apply_snap(&c, sv, ts, rs, js, ddl_on || copy_on, !excl_keys.is_empty(), srev);
+                                            applied_rev = srev;
+                                            pending_tables.clear();
+                                            pending_routes.clear();
+                                            w_all = cli.watch(base_pfx.clone(), Some(WatchOptions::new().with_prefix().with_start_revision(applied_rev + 1))).await.map_err(storage)?;
+                                        }
                                     }
                                 }
                                 continue;
@@ -540,7 +555,9 @@ impl EtcdGlobalCatalog {
                         if let Some(t) = &tracker { t.record_watch_rev(resp_rev); }
                         let Some(c) = cache.upgrade() else { return Ok(()); }; let (cur_ver, mut bumped_ver) = (c.cached_version(), None::<u64>);
                         for ev in resp.events() {
-                            let Some(kv) = ev.kv() else { continue }; let Ok(kstr) = std::str::from_utf8(kv.key()) else { continue };
+                            let Some(kv) = ev.kv() else { continue };
+                            if kv.mod_revision() <= applied_rev { continue; }
+                            let Ok(kstr) = std::str::from_utf8(kv.key()) else { continue };
                             if kstr == ver_key {
                                 if ev.event_type() == EventType::Put { let nv = parse_u64(kv.value()); bumped_ver = Some(bumped_ver.map_or(nv, |p| p.max(nv))); }
                             } else if kstr == ddl_key || kstr == copy_key {

@@ -590,10 +590,8 @@ fn route_insert_values(schema: &TableSchema, spec: &PartitionSpec, ins: &a::Inse
         }).collect::<DbResult<_>>()?
     }; let mut out = Vec::with_capacity(vals.rows.len().min(4096)); let mut total_bytes = 0u64; for vrow in &vals.rows {
         g!(e vrow.len() != cmap.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
-        let mut row = vec![Datum::Null; schema.columns.len()]; for (ci, col) in schema.columns.iter().enumerate() {
-            if let Some(ref d) = col.default_expr_sql && let Ok(de) = parse_single_expr(d)
-                && let Ok(dv) = eval_const(&de) { row[ci] = cast_column(&dv, col)?; }
-        }
+        let mut row = vec![Datum::Null; schema.columns.len()];
+        let mut provided = vec![false; schema.columns.len()];
         for (e, &ci) in vrow.iter().zip(&cmap) {
             let col = &schema.columns[ci]; if col.generated.is_some() {
                 g!(e !matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) => DbError::SemanticError(format!(
@@ -603,6 +601,14 @@ fn route_insert_values(schema: &TableSchema, spec: &PartitionSpec, ins: &a::Inse
             }
             if matches!(e, E::Identifier(i) if i.quote_style.is_none() && ieq(&i.value, "default")) { continue; }
             row[ci] = cast_column(&eval_const(e)?, col)?;
+            provided[ci] = true;
+        }
+        for (ci, col) in schema.columns.iter().enumerate() {
+            if !provided[ci] && col.generated.is_none() && let Some(ref d) = col.default_expr_sql {
+                let de = parse_single_expr(d)?;
+                let dv = eval_const(&de)?;
+                row[ci] = cast_column(&dv, col)?;
+            }
         }
         rio::populate_generated_columns(schema, &mut row)?; total_bytes = total_bytes.saturating_add(crate::qos::approx_row_bytes(&row));
         g!(e total_bytes > MAX_ROUTED_INSERT_BYTES => DbError::QueryLimitExceeded(format!(

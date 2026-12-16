@@ -186,19 +186,27 @@ impl CellLockTable {
         }
         pub fn get_lock(&self, k: &[u8]) -> Option<Arc<Ml>> { self.nonempty_shard(Self::key_tbl(k))?.0.read().locks.get(k).map(|(l, _)| l.clone()) }
         pub fn is_lock_persisted(&self, k: &[u8], sts: u64) -> bool { self.nonempty_shard(Self::key_tbl(k)).and_then(|s| s.0.read().locks.get(k).map(|(l, p)| l.start_ts == sts && *p)).unwrap_or(false) }
-        pub async fn acquire_in_memory_pessimistic_lock(&self, k: B, mut lock: Ml, wait_timeout: Duration) -> R<()> {
+        /// Phase F3: Acquire an in-memory pessimistic lock while serializing against concurrent
+        /// `prewrite_at`/`commit_local`/`commit_2pc` via `TabletKeyLatches::lock_one` (dropping the
+        /// latch before waiting to avoid latch deadlocks) and never mutating a persisted lock's
+        /// `min_commit_ts` in memory without WAL persistence.
+        pub async fn acquire_in_memory_pessimistic_lock(&self, k: B, mut lock: Ml, wait_timeout: Duration) -> R<Omg<()>> {
             lock.lock_type = LockKind::Pessimistic; let (dl, shard) = (Instant::now() + wait_timeout, self.shard(Self::key_tbl(&k))); loop {
-                let (wid, notify, rem) = {
+                let latch = self.lock_one(&k).await;
+                let wait_info = {
                     let mut g = shard.0.write(); match g.locks.get(&k) {
-                        None => { shard.1.fetch_add(1, SC); g.insert(k, (Arc::new(lock), false)); return Ok(()); }
+                        None => { shard.1.fetch_add(1, SC); g.insert(k, (Arc::new(lock), false)); return Ok(latch); }
                         Some((cur, persisted)) if cur.start_ts == lock.start_ts => {
-                            let mut upd = (**cur).clone();
-                            (upd.min_commit_ts, upd.ttl_ms, upd.created_unix_ms) = (upd.min_commit_ts.max(lock.min_commit_ts), upd.ttl_ms.max(lock.ttl_ms), upd.created_unix_ms.max(lock.created_unix_ms));
-                            let p = *persisted; g.replace_existing(&k, (Arc::new(upd), p)); return Ok(());
+                            if !*persisted {
+                                let mut upd = (**cur).clone();
+                                (upd.min_commit_ts, upd.ttl_ms, upd.created_unix_ms) = (upd.min_commit_ts.max(lock.min_commit_ts), upd.ttl_ms.max(lock.ttl_ms), upd.created_unix_ms.max(lock.created_unix_ms));
+                                g.replace_existing(&k, (Arc::new(upd), false));
+                            }
+                            return Ok(latch);
                         }
                         Some((cur, persisted)) => {
                             let now = now_unix_ms(); if cur.is_expired(now) {
-                                if !*persisted && cur.lock_type == LockKind::Pessimistic { g.remove(&k); g.insert(k, (Arc::new(lock), false)); return Ok(()); }
+                                if !*persisted && cur.lock_type == LockKind::Pessimistic { g.remove(&k); g.insert(k, (Arc::new(lock), false)); return Ok(latch); }
                                 return Err(cur.key_locked_err(now));
                             }
                             let rem = dl.saturating_duration_since(Instant::now());
@@ -208,7 +216,11 @@ impl CellLockTable {
                             (wid, notify, rem)
                         }
                     }
-                }; let _wait_guard = PessimisticWaitGuard { state: &self.4, waiters: &self.5, key: &k, waiter_ts: lock.start_ts, wid };
+                };
+                // Release key latch BEFORE sleeping so the lock owner can commit/rollback cleanly.
+                drop(latch);
+                let (wid, notify, rem) = wait_info;
+                let _wait_guard = PessimisticWaitGuard { state: &self.4, waiters: &self.5, key: &k, waiter_ts: lock.start_ts, wid };
                 let fut = notify.notified(); tokio::pin!(fut);
                 fut.as_mut().enable(); if shard.0.read().locks.get(&k).is_some_and(|(cur, _)| cur.start_ts != lock.start_ts) {
                     let _ = tokio::time::timeout(rem.min(ms(50)), fut).await;

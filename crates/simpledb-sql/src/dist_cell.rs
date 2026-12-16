@@ -333,7 +333,7 @@ impl<'a> CellCtx<'a> {
                                 b.tick(ks.len())?; go!(bail ks.len() >= MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(
                                     format!("distributed cell row limit exceeded ({MAX_DIST_CELL_ROWS})")
                                 )); b.charge_mem(k.len() as u64 + 32)?;
-                                if i.is_unique { ks.push(v.clone()); } else { ks.push(extract_btree_non_unique_pk(&i, k)?); }
+                                if i.is_unique && !v.is_empty() { ks.push(v.clone()); } else { ks.push(extract_btree_non_unique_pk(&i, k)?); }
                                 Ok(true)
                             }).await?; Some(ks)
                         }
@@ -351,7 +351,7 @@ impl<'a> CellCtx<'a> {
                                 b.tick(seen_ks.len())?; go!(bail seen_ks.len() >= MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(
                                     format!("distributed cell row limit exceeded ({MAX_DIST_CELL_ROWS})")
                                 )); b.charge_mem(k.len() as u64 + 32)?;
-                                let rk = if i.is_unique { v.clone() } else { extract_btree_non_unique_pk(&i, k)? }; seen_ks.insert(rk); Ok(true)
+                                let rk = if i.is_unique && !v.is_empty() { v.clone() } else { extract_btree_non_unique_pk(&i, k)? }; seen_ks.insert(rk); Ok(true)
                             }).await?;
                         }
                     }

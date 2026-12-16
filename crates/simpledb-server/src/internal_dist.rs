@@ -426,7 +426,7 @@ afns! {
                 let lsn = primary.apply_split_delta(batch).await?; Ok(DistRpcResp::Ok(lsn, ops))
             }
             DistRpcReq::TrimSplitSource { target, clip_start, clip_end } => {
-                let _sr = rt.control.schema_gate.read().await; let (ten, table_id, _wg) = resolve_id_gated(&rt, &target).await?;
+                let _sw = rt.control.schema_gate.write().await; let (ten, table_id, _wg) = resolve_id_gated(&rt, &target).await?;
                 let primary = rt.primary_storage.as_ref().ok_or(DbError::ReadOnly)?; let trimmed = primary
                     .trim_split_source_range(ten.tenant_id, table_id, clip_start.as_deref(), clip_end.as_deref()).await? as u64;
                 Ok(DistRpcResp::Ok(store.visible_lsn(), trimmed))
@@ -472,8 +472,11 @@ afns! {
                 Ok(DistRpcResp::TableStats { approx_bytes, approx_entries: approx_entries.max(sampled), sample_midpoint })
             }
             DistRpcReq::Control(cmd) => rt.control.execute(&rt, cmd).await, DistRpcReq::AuthenticateTenant(slug, bearer) => {
-                let mut h = HeaderMap::new(); if let Ok(v) = HeaderValue::from_str(&slug) { h.insert(HDR_TENANT, v); }
-                if let Some(tok) = bearer && let Ok(v) = HeaderValue::from_str(&format!("Bearer {tok}")) { h.insert(header::AUTHORIZATION, v); }
+                let mut h = HeaderMap::new();
+                h.insert(HDR_TENANT, HeaderValue::from_str(&slug).map_err(|_| DbError::Unauthorized("invalid tenant header".into()))?);
+                if let Some(tok) = bearer {
+                    h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|_| DbError::Unauthorized("invalid authorization header".into()))?);
+                }
                 Ok(DistRpcResp::Authenticated(crate::server::authenticate_tenant(st, &rt, &h).await.map_err(|e| e.0)?))
             }
             DistRpcReq::DraftTable(tgt, base_sql, gid, mut spec, group) => {
@@ -494,9 +497,12 @@ afns! {
             }
             DistRpcReq::ApplyDdl(id, entries, published) => {
                 if (id & crate::dist_control::F1_TABLE_DDL_TAG) != 0 && entries.len() == 1 {
-                    crate::dist_control::seal_table_ddl(store.as_ref(), entries[0].0.table_id, id).await?;
+                    crate::dist_control::seal_table_ddl(store.as_ref(), entries[0].0.table_id, id, published).await?;
                 } else {
                     crate::dist_control::seal_ddl(store.as_ref(), id, false).await?;
+                    for (e, _) in &entries {
+                        crate::dist_control::advance_table_seal(store.as_ref(), e.table_id, id).await?;
+                    }
                 }
                 let mut retired = Vec::new();
                 for (e, s) in entries { if let Some(r) = reconcile_table(&rt, e, s, published).await? { retired.push(r); } }
@@ -551,16 +557,38 @@ afns! {
                 Ok(DistRpcResp::CopiedPage { high, moved, next, weights: weights.into_iter().collect() })
             }
             DistRpcReq::LocalBatch(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs.into_iter().map(|(t, p, ms)| (t, p, ms.into_iter().map(|m| (m, 0)).collect())).collect()).await,
-            DistRpcReq::LocalBatchAt(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs).await, DistRpcReq::InspectTables(tables) => {
+            DistRpcReq::LocalBatchAt(sts, min_c, gs) => exec_local_batch(&rt, sts, min_c, gs).await,
+            DistRpcReq::InspectTables(tables) => {
                 let (lt, mut cache, mut local) = (store.lock_table().ok_or(DbError::ReadOnly)?, HashMap::new(), Vec::with_capacity(tables.len()));
+                let mut tid_slug: HashMap<u64, String> = HashMap::new();
                 for (slug, tbl) in &tables {
                     let tid = if let Some(&v) = cache.get(slug.as_str()) { v } else {
                         let v = rt.sql.tenants().get_tenant_arc(slug).await?.map(|m| m.tenant_id)
                             .or_else(|| slug.eq_ignore_ascii_case(simpledb_common::DEFAULT_TENANT_SLUG).then_some(simpledb_common::DEFAULT_TENANT_ID));
                         cache.insert(slug.as_str(), v); v
-                    }; if let Some(tid) = tid { local.push((tid, *tbl)); }
+                    };
+                    if let Some(tid) = tid {
+                        tid_slug.entry(tid).or_insert_with(|| slug.clone());
+                        local.push((tid, *tbl));
+                    }
                 }
-                Ok(DistRpcResp::Locks(lt.min_for_tables(&local), vec![]))
+                let min = lt.min_for_tables(&local);
+                let mut out = Vec::new();
+                if min.is_some() {
+                    let wanted: HashSet<(u64, u32)> = local.iter().copied().collect();
+                    let mut seen = HashSet::new();
+                    for (key, lock) in lt.expired_locks(now_unix_ms()) {
+                        if let Some((tenant_id, table_id, _)) = codec::parse_mvcc_lock_key(&key)
+                            && wanted.contains(&(tenant_id, table_id))
+                            && seen.insert((tenant_id, table_id, lock.start_ts))
+                        {
+                            let slug = tid_slug.get(&tenant_id).cloned().unwrap_or_default();
+                            out.push(mk_pending_lock(tenant_id, slug, table_id, lock.start_ts, lock.primary_key.clone(), lock.primary_partition));
+                            when!(out.len() == 128 => break);
+                        }
+                    }
+                }
+                Ok(DistRpcResp::Locks(min, out))
             }
             DistRpcReq::InspectLocks => {
                 let locks = store.lock_table().ok_or_else(|| int_err("no lock table"))?;

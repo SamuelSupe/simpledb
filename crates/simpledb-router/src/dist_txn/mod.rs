@@ -5,6 +5,7 @@ mod session;
 
 pub use crate::write_set::WriteSet as StagedMap;
 pub use session::DistTxSession;
+pub(crate) use session::PessLockDropGuard;
 
 use crate::control::RouterClock;
 use crate::pool::{CellPool, NodeTarget, RouterDirectory};

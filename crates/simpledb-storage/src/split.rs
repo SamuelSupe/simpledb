@@ -119,32 +119,71 @@ impl PrimaryStorage {
     def_fns! {
     pub async fn export_zero_copy_split_snapshot(&self, sid: String, src_cell: String, tid: TenantId, tbl: TableId, cs: Option<B>, ce: Option<B>) -> R<SplitSnapshotDescriptor> {
         self.flush_memtable().await?;
-        let (tracker_opt, pending_holder, mut prereg) = (self.sst_ref_tracker(), format!("split-pending:{sid}"), Vec::new());
-        if let Some((ref holder, ref tracker)) = tracker_opt {
-            for s in matching_split_ssts(&self.current_manifest_snapshot(), tid, tbl, &cs, &ce).0 {
-                tracker.add_ref(&s.path, holder).await?; tracker.add_ref(&s.path, &pending_holder).await?; prereg.push(s.path);
+        let (tracker_opt, pending_holder) = (self.sst_ref_tracker(), format!("split-pending:{sid}"));
+        // Phase F2: Hold `L_COMPACT` across selecting split SSTs, adding `holder` + `pending_holder`
+        // pins, and committing the manifest update so compaction can never retire a selected SST
+        // before its pins exist; on error only remove `pending_holder` (never wipe a live `holder` pin).
+        let (cutover_lsn, shared_ssts, per_sst_clips) = self.export_split_under_compact_lock(|cur_m, mc| {
+            let (sid_c, pending_c, tracker_c, cs_c, ce_c) = (sid.clone(), pending_holder.clone(), tracker_opt.clone(), cs.clone(), ce.clone());
+            async move {
+                let (mut shared_ssts, mut per_sst_clips) = matching_split_ssts(&cur_m, tid, tbl, &cs_c, &ce_c);
+                let mut cutover_lsn = cur_m.last_flushed_ts;
+                if shared_ssts.is_empty() {
+                    return Ok((None, (cutover_lsn, shared_ssts, per_sst_clips)));
+                }
+                let mut pinned: Vec<String> = Vec::with_capacity(shared_ssts.len());
+                if let Some((ref holder, ref tracker)) = tracker_c {
+                    for s in &shared_ssts {
+                        if let Err(e) = tracker.add_ref(&s.path, holder).await {
+                            for p in &pinned { let _ = tracker.remove_ref(p, &pending_c).await; }
+                            return Err(e);
+                        }
+                        if let Err(e) = tracker.add_ref(&s.path, &pending_c).await {
+                            for p in &pinned { let _ = tracker.remove_ref(p, &pending_c).await; }
+                            return Err(e);
+                        }
+                        pinned.push(s.path.clone());
+                    }
+                }
+                let upd_res = mc.try_update(|m| {
+                    cutover_lsn = m.last_flushed_ts;
+                    let (mut cur_shared, cur_clips) = matching_split_ssts(m, tid, tbl, &cs_c, &ce_c);
+                    // Only include SSTs that were already pinned above while holding L_COMPACT.
+                    if tracker_c.is_some() {
+                        let pin_set: HashSet<&str> = pinned.iter().map(String::as_str).collect();
+                        cur_shared.retain(|s| pin_set.contains(s.path.as_str()));
+                    }
+                    shared_ssts = cur_shared;
+                    per_sst_clips = cur_clips;
+                    ret_if!(shared_ssts.is_empty(), false);
+                    m.retired_objects.retain(|o| !shared_ssts.iter().any(|s| s.path == o.path));
+                    for s in &shared_ssts {
+                        let e = m.sst_clips.entry(s.id.clone()).or_default();
+                        when!(e.shared_ref_id.is_none() => e.shared_ref_id = Some(format!("{sid_c}:src:{}", s.id)));
+                    }
+                    true
+                }).await;
+                match upd_res {
+                    Ok(updated) => {
+                        if let Some((_, ref tracker)) = tracker_c {
+                            let final_paths: HashSet<&str> = shared_ssts.iter().map(|s| s.path.as_str()).collect();
+                            for p in &pinned {
+                                if !final_paths.contains(p.as_str()) {
+                                    let _ = tracker.remove_ref(p, &pending_c).await;
+                                }
+                            }
+                        }
+                        Ok((updated, (cutover_lsn, shared_ssts, per_sst_clips)))
+                    }
+                    Err(e) => {
+                        if let Some((_, ref tracker)) = tracker_c {
+                            for p in &pinned { let _ = tracker.remove_ref(p, &pending_c).await; }
+                        }
+                        Err(e)
+                    }
+                }
             }
-        }
-        let (mut cutover_lsn, mut shared_ssts, mut per_sst_clips) = (0, Vec::new(), BTreeMap::new());
-        let upd_res = self.try_update_split_manifest(|m| {
-            cutover_lsn = m.last_flushed_ts; (shared_ssts, per_sst_clips) = matching_split_ssts(m, tid, tbl, &cs, &ce);
-            ret_if!(shared_ssts.is_empty(), false); m.retired_objects.retain(|o| !shared_ssts.iter().any(|s| s.path == o.path));
-            for s in &shared_ssts {
-                let e = m.sst_clips.entry(s.id.clone()).or_default();
-                when!(e.shared_ref_id.is_none() => e.shared_ref_id = Some(format!("{sid}:src:{}", s.id)));
-            }
-            true
-        }).await; if let Err(e) = upd_res {
-            if let Some((ref holder, ref tracker)) = tracker_opt {
-                for p in &prereg { let _ = tracker.remove_ref(p, &pending_holder).await; let _ = tracker.remove_ref(p, holder).await; }
-            }
-            return Err(e);
-        }
-        if let Some((ref holder, ref tracker)) = tracker_opt {
-            let final_paths: HashSet<&str> = shared_ssts.iter().map(|s| s.path.as_str()).collect();
-            for s in &shared_ssts { if !prereg.iter().any(|p| p == &s.path) { tracker.add_ref(&s.path, holder).await?; tracker.add_ref(&s.path, &pending_holder).await?; } }
-            for p in &prereg { if !final_paths.contains(p.as_str()) { let _ = tracker.remove_ref(p, &pending_holder).await; let _ = tracker.remove_ref(p, holder).await; } }
-        }
+        }).await?;
         let cfg = self.object_store_config(); let src_json = matches!(cfg, Ocfg::LocalFs { .. }).then(|| serde_json::to_string(cfg).ok()).flatten();
         Ok(SplitSnapshotDescriptor { split_id: sid, source_cell_id: src_cell, tenant_id: tid, table_id: tbl, cutover_lsn, clip_start: cs, clip_end: ce, shared_ssts, source_object_store_json: src_json, per_sst_clips })
     }
@@ -202,12 +241,25 @@ impl PrimaryStorage {
     pub async fn trim_split_source_range(&self, tid: TenantId, tbl: TableId, cs: Option<&[u8]>, ce: Option<&[u8]>) -> R<usize> {
         let (ws, ds) = (write_pfx(tid, tbl), data_pfx(tid, tbl)); let (we, de) = (prefix_end_ok(&ws)?, prefix_end_ok(&ds)?);
         let (es, ee) = (cs.map_or(ws.as_ref(), |c| ws.as_ref().max(c)), ce.map_or(we.as_ref(), |c| we.as_ref().min(c))); ret_if!(es >= ee, Ok(0));
-        let (ds_c, de_c) = write_to_data_bounds(&ds, &de, es, ee); let (vis, mut del_ops) = (self.visible_lsn(), Vec::new());
+        let (ds_c, de_c) = write_to_data_bounds(&ds, &de, es, ee);
+        // Phase F2: Paginate deletion in 1,024-key batches instead of materializing all partition
+        // keys into one unbounded Vec<WriteOp>.
+        let (vis, mut total) = (self.visible_lsn(), 0usize);
         for (s, e) in [(es, ee), (ds_c.as_slice(), de_c.as_slice())] {
-            if s < e { del_ops.extend(self.scan_raw(s, e, vis).await?.into_iter().map(|(k, _)| WriteOp::del(k))); }
+            if s >= e { continue; }
+            let mut cur = s.to_vec();
+            while cur.as_slice() < e {
+                let page = self.scan_raw_limit(&cur, e, vis, 1024).await?;
+                if page.is_empty() { break; }
+                let mut next_cur = page.last().unwrap().0.to_vec();
+                next_cur.push(0);
+                let ops: Vec<WriteOp> = page.into_iter().map(|(k, _)| WriteOp::del(k)).collect();
+                total += ops.len();
+                self.commit_batch(tid, ops, Durability::Sync).await?;
+                cur = next_cur;
+            }
         }
-        for chunk in del_ops.chunks(1024) { self.commit_batch(tid, chunk.to_vec(), Durability::Sync).await?; }
-        Ok(del_ops.len())
+        Ok(total)
     }
     }
 }

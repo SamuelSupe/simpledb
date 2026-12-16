@@ -95,7 +95,7 @@ impl DistDataService for DistDataSvc {
                 }
                 chk_gc_sp(store.as_ref(), rts)?;
                 if rt.role == NodeRole::Primary {
-                    store.ensure_external_read_durable(rts.min(store.visible_lsn())).await?;
+                    store.ensure_external_read_durable(store.visible_lsn()).await?;
                 }
                 let (ten, schema) = {
                     let _sr = rt.control.schema_gate.read().await;
@@ -108,8 +108,19 @@ impl DistDataService for DistDataSvc {
                     if std::time::Instant::now() >= stream_deadline {
                         return Err(DbError::QueryLimitExceeded("gRPC scan_stream deadline exceeded".into()));
                     }
+                    // Phase F3b: Re-validate fence, GC safepoint, and table stamp/version inside
+                    // each per-page `schema_gate.read()` critical section so concurrent DROP /
+                    // TrimSplitSource / fencing never silently truncates streamed rows.
                     let (page, next) = {
                         let _sr = rt.control.schema_gate.read().await;
+                        if rt.role == NodeRole::Primary && state.is_primary_fenced(&rt) {
+                            return Err(crate::busy_err("primary fenced"));
+                        }
+                        chk_gc_sp(store.as_ref(), rts)?;
+                        let (_, live_schema) = resolve_tbl(&rt, &target).await?;
+                        if live_schema.table_id != schema.table_id || live_schema.schema_version != schema.schema_version {
+                            return Err(DbError::WriteConflict("schema changed during scan_stream".into()));
+                        }
                         scan_row_page(store, &schema, ten.tenant_id, rts, cursor.clone(), None, None).await?
                     };
                     let filtered = match compiled_join { Some(ref cj) => cj.apply(page)?, None => page };
@@ -117,7 +128,7 @@ impl DistDataService for DistDataSvc {
                     for r in filtered { out_bytes = out_bytes.saturating_add(simpledb_sql::qos::approx_row_bytes(&r) as usize); out_rows.push(r); }
                     let done = next.is_none(); if done && rt.role == NodeRole::Primary {
                         if state.is_primary_fenced(&rt) { return Err(crate::busy_err("primary fenced")); }
-                        rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(rts.min(store.visible_lsn())).await?;
+                        rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?;
                     }
                     if done || out_bytes >= chunk_target {
                         let rows_bincode = bincode_encode(&out_rows).map_err(|s| DbError::Internal(s.to_string()))?; out_rows.clear(); out_bytes = 0;
@@ -144,8 +155,11 @@ impl DistDataService for DistDataSvc {
         if self.state.is_primary_fenced(&rt) { return Err(Status::unavailable("primary fenced — retry")); }
         if let Some(p) = &rt.primary_storage { p.wait_for_wal_progress().await; }
         let (mut stream, mut cached_schema, mut rows_loaded, mut high_ts, mut sealed_job_id) = (request.into_inner(), None::<TableSchema>, 0u64, 0u64, 0u64);
-        let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
+        let stream_deadline = std::time::Instant::now() + Duration::from_secs(300);
         loop {
+            if std::time::Instant::now() >= stream_deadline {
+                return Err(Status::deadline_exceeded("LoadStream overall deadline exceeded"));
+            }
             let chunk = match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
                 Ok(Some(res)) => res?,
                 Ok(None) => break,
@@ -158,16 +172,22 @@ impl DistDataService for DistDataSvc {
             let Some(ref schema) = cached_schema else {
                 return Err(Status::invalid_argument("first LoadChunkFrame must include TableSchema"));
             };
-            if chunk.ddl_job_id > 0 && sealed_job_id != 0 && chunk.ddl_job_id != sealed_job_id {
+            // Phase F3b: Require a non-zero `ddl_job_id` on every chunk, enforce strict equality,
+            // and re-check `seal_ddl` under `schema_gate.read()` on EVERY chunk (preventing zombie
+            // writes after a mid-stream DDL abort/rollback) while pinning snapshots only per chunk.
+            if chunk.ddl_job_id == 0 {
+                return Err(Status::invalid_argument("LoadStream chunk missing required ddl_job_id"));
+            }
+            if sealed_job_id == 0 {
+                sealed_job_id = chunk.ddl_job_id;
+            } else if chunk.ddl_job_id != sealed_job_id {
                 return Err(Status::invalid_argument("inconsistent ddl_job_id across LoadStream chunks"));
             }
             let rows: Vec<Row> = bincode_decode_rpc(&chunk.rows_bincode).map_err(db_err_to_status)?;
             if rows.is_empty() { continue; }
+            let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
             let _sr = rt.control.schema_gate.read().await;
-            if sealed_job_id == 0 && chunk.ddl_job_id > 0 {
-                crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), chunk.ddl_job_id, true).await.map_err(db_err_to_status)?;
-                sealed_job_id = chunk.ddl_job_id;
-            }
+            crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), sealed_job_id, true).await.map_err(db_err_to_status)?;
             let ten = resolve_tenant(&rt, &chunk.tenant_slug).await.map_err(db_err_to_status)?;
             let target_cell = if chunk.cell_id.is_empty() { self.state.cell_id.as_str() } else { chunk.cell_id.as_str() };
             let eff_start = chunk.start_ts.max(high_ts);
@@ -221,7 +241,16 @@ impl ReplicationService for ReplicationSvc {
                         Some(if h.0 == 0 && h.2 == 0 { Vec::new() } else { vec![wal_frame(0, primary.visible_lsn(), 0, primary.writer_epoch(), Bytes::new(), 0, 0, false, h)] })
                     },
                     _ = tick.tick() => Some(vec![wal_frame(0, primary.visible_lsn(), 0, primary.writer_epoch(), Bytes::new(), 0, 0, false, *hint_rx.borrow())]),
-                }; let Some(frames) = maybe_frames else { break }; for frame in frames { if tx.send(Ok(frame)).await.is_err() { return; } }
+                }; let Some(frames) = maybe_frames else { break };
+                for frame in frames {
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut sd) => return,
+                        r = tokio::time::timeout(Duration::from_secs(5), tx.send(Ok(frame))) => {
+                            if !matches!(r, Ok(Ok(()))) { return; }
+                        }
+                    }
+                }
             }
         }); Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }

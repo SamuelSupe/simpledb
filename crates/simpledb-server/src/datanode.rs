@@ -39,10 +39,23 @@ pub struct LsMountConfig {
     pub ls_id: String, pub role: NodeRole, pub storage: StorageConfig, pub primary_url: Option<String>, pub txn: TxnConfig, pub opts: ServerOptions,
 }
 
+fn validate_ls_id(ls_id: &str) -> DbResult<()> {
+    if ls_id.is_empty()
+        || ls_id.len() > 64
+        || !ls_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(sem_err(format!("invalid ls_id '{ls_id}': must be 1..=64 ASCII [A-Za-z0-9_-]")));
+    }
+    Ok(())
+}
+
 pub struct LogStreamHost {
     pub ls_id: String, pub state: AppState, pub http_router: Router, pub grpc_router: Router, sst_refs: Arc<InMemorySstRefTracker>,
     mem_arbiter: Arc<GlobalMemoryArbiter>, bg_runtime: tokio::runtime::Handle, storage_root_key: Option<String>,
-    shutdown_tx: watch::Sender<bool>, lease_shutdown_tx: watch::Sender<bool>, bg_handles: AsyncMutex<Vec<JoinHandle<()>>>,
+    ha_enabled: bool,
+    shutdown_tx: watch::Sender<bool>, lease_shutdown_tx: watch::Sender<bool>,
+    reaper_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    bg_handles: AsyncMutex<Vec<JoinHandle<()>>>,
 }
 
 impl LogStreamHost {
@@ -67,7 +80,17 @@ impl LogStreamHost {
     }
     pub async fn demote_to_replica(&self, follow_primary_url: Option<String>) -> DbResult<()> {
         let _hg = self.state.ha_lifecycle_lock.lock().await; let cur = self.state.current_runtime();
-        let Some(primary) = cur.primary_storage.clone() else { return Ok(()); }; cur.control.shutdown();
+        let Some(primary) = cur.primary_storage.clone() else { return Ok(()); };
+        // Phase F3b: Stop any previous primary lease loop and close dump sessions before demoting
+        // so an old lease loop cannot later fence a freshly re-promoted Primary.
+        let _ = self.lease_shutdown_tx.send(true);
+        if let Some(mut lh) = self.state.ha_lease_handle.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut lh).await.is_err()
+        {
+            lh.abort();
+        }
+        self.state.dump_sessions.close_all_sessions(&cur).await;
+        cur.control.shutdown();
         let hooks = StorageRuntimeHooks { shared_cache: Some(primary.tiered_cache()), mem_budget: Some(self.mem_arbiter.clone()), bg_runtime: Some(self.bg_runtime.clone()) };
         let replica = primary.demote_to_replica_with_hooks(hooks).await?;
         let new_rt = build_node_runtime_with_budget(self.ls_id.clone(), NodeRole::Replica, replica.clone(), None, Some(replica.clone()), &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone())).await?;
@@ -84,8 +107,12 @@ impl LogStreamHost {
         self.state.ha_demoted.store(true, Ordering::Release);
         let rt = self.state.current_runtime();
         self.state.dump_sessions.close_all_sessions(&rt).await;
+        self.state.drain_detached_ops(Duration::from_secs(2)).await;
+        rt.control.clear_idle_barrier(&rt).await;
         rt.control.shutdown();
-        if let Some(p) = &rt.primary_storage { p.mark_fenced(); let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
+        // Phase F3b: Do NOT call `p.mark_fenced()` BEFORE `graceful_shutdown()`, which drains the
+        // commit queue, flushes the active MemTable, and marks fenced as its final step.
+        if let Some(p) = &rt.primary_storage { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
         if let Some(r) = &rt.replica_storage { r.stop_background_sync(); }
         let _ = self.lease_shutdown_tx.send(true);
         if let Some(mut lh) = self.state.ha_lease_handle.lock().await.take()
@@ -93,6 +120,7 @@ impl LogStreamHost {
         {
             lh.abort();
         }
+        if let Some(rh) = self.reaper_handle.lock().await.take() { rh.abort(); }
         for h in self.bg_handles.lock().await.drain(..) { h.abort(); }
     }
 }
@@ -113,6 +141,7 @@ pub struct DataNodeStatus {
 
 impl DataNodeState {
     pub async fn mount_ls(self: &Arc<Self>, cfg: LsMountConfig, advertise_url: &str) -> DbResult<Arc<LogStreamHost>> {
+        validate_ls_id(&cfg.ls_id)?;
         let _mg = self.mount_lock.lock().await;
         if self.shards.contains_key(&cfg.ls_id) { return Err(sem_err(format!("LS '{}' is already mounted on DataNode '{}'", cfg.ls_id, self.node_id))); }
         let root_key = cfg.storage.object_store.canonical_root_key();
@@ -168,14 +197,25 @@ impl DataNodeState {
                 (rep.clone(), None, Some(rep))
             }
         };
-        let rt = match build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary.clone(), replica, &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await {
+        let ha_enabled = cfg.opts.ha.as_ref().is_some_and(|h| h.enabled);
+        let rt = match build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary.clone(), replica.clone(), &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await {
             Ok(rt) => rt,
             Err(e) => {
-                if let (Some(p), Some((l, c, _, _))) = (primary, pre_ha) { abort_primary(&p, &c, &l).await; }
+                if let (Some(p), Some((l, c, _, _))) = (&primary, &pre_ha) { abort_primary(p, c, l).await; }
+                else if let Some(p) = &primary { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
+                if let Some(r) = &replica { r.stop_background_sync(); }
                 return Err(e);
             }
         };
-        let obs = build_http_client(cfg.opts.client_tls.as_ref(), 4, 5)?;
+        let obs = match build_http_client(cfg.opts.client_tls.as_ref(), 4, 5) {
+            Ok(cli) => cli,
+            Err(e) => {
+                if let (Some(p), Some((l, c, _, _))) = (&primary, &pre_ha) { abort_primary(p, c, l).await; }
+                else if let Some(p) = &primary { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
+                if let Some(r) = &replica { r.stop_background_sync(); }
+                return Err(e);
+            }
+        };
         let oidc = cfg.opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone()));
         let init_term = pre_ha.as_ref().map_or(0, |(l, _, _, _)| l.record.term);
         let mut state = make_app_state(
@@ -184,7 +224,7 @@ impl DataNodeState {
         );
         state.runtime_hooks = hooks;
         state.sst_refs = Some(self.sst_refs.clone());
-        bg.push(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone()));
+        let reaper_handle = AsyncMutex::new(Some(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone())));
         if let Some((l, c, ha, adv)) = pre_ha {
             *state.ha_lease_handle.lock().await = Some(spawn_primary_lease_loop(state.clone(), ha, adv, l, c, lease_shutdown_rx));
         } else if let Some(ha) = cfg.opts.ha && ha.enabled && cfg.role != NodeRole::Primary && ha.auto_promote {
@@ -195,12 +235,16 @@ impl DataNodeState {
         let host = Arc::new(LogStreamHost {
             ls_id: cfg.ls_id.clone(), http_router: build_router(state.clone()), grpc_router: build_cell_grpc_router(Arc::new(state.clone())),
             state, sst_refs: self.sst_refs.clone(), mem_arbiter: self.mem_arbiter.clone(), bg_runtime: self.bg_runtime.clone(),
-            storage_root_key: root_key, shutdown_tx, lease_shutdown_tx, bg_handles: AsyncMutex::new(bg),
+            storage_root_key: root_key, ha_enabled, shutdown_tx, lease_shutdown_tx, reaper_handle, bg_handles: AsyncMutex::new(bg),
         }); self.shards.insert(cfg.ls_id.clone(), host.clone()); let mut def = self.default_ls.write(); if def.is_none() { *def = Some(cfg.ls_id); }
         Ok(host)
     }
     pub async fn unmount_ls(&self, ls_id: &str) -> bool {
-        let Some((_, host)) = self.shards.remove(ls_id) else { return false; }; host.shutdown().await;
+        // Phase F3b: Serialize with `mount_lock` across `host.shutdown().await` so a concurrent
+        // `mount_ls` / `handle_dn_promote` cannot open a second Primary on the same storage root.
+        let _mg = self.mount_lock.lock().await;
+        let Some((_, host)) = self.shards.remove(ls_id) else { return false; };
+        host.shutdown().await;
         let mut def = self.default_ls.write(); if def.as_deref() == Some(ls_id) { *def = self.shards.iter().next().map(|e| e.key().clone()); }
         true
     }
@@ -238,9 +282,18 @@ impl RunningDataNode {
     pub async fn mount_ls(&self, cfg: LsMountConfig) -> DbResult<Arc<LogStreamHost>> { self.state.mount_ls(cfg, &self.url()).await }
     pub async fn unmount_ls(&self, ls_id: &str) -> bool { self.state.unmount_ls(ls_id).await }
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true); let ids: Vec<String> = self.state.shards.iter().map(|e| e.key().clone()).collect();
-        for id in ids { let _ = self.state.unmount_ls(&id).await; }
+        use futures::StreamExt;
+        // Phase F3b: Drain incoming HTTP/gRPC listener FIRST, then shut down mounted LSs
+        // concurrently (bounded to 32) instead of tearing down storage under live requests.
+        let _ = self.shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(3), self.join_handle).await;
+        let _mg = self.state.mount_lock.lock().await;
+        let hosts: Vec<Arc<LogStreamHost>> = self.state.shards.iter().map(|e| e.value().clone()).collect();
+        self.state.shards.clear();
+        *self.state.default_ls.write() = None;
+        futures::stream::iter(hosts)
+            .for_each_concurrent(32, |h| async move { h.shutdown().await })
+            .await;
     }
 }
 #[derive(Debug, Deserialize)]
@@ -254,12 +307,22 @@ fn check_datanode_admin(state: &DataNodeState, headers: &HeaderMap) -> Result<()
     Err((StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "UNAUTHORIZED", "message": "invalid datanode admin token" }))).into_response())
 }
 
-async fn handle_dn_status(State(dn): State<Arc<DataNodeState>>) -> impl IntoResponse { axum::Json(dn.status()) }
+async fn handle_dn_status(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
+    axum::Json(dn.status()).into_response()
+}
 
 async fn handle_dn_mount(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap, axum::Json(body): axum::Json<MountLsBody>) -> Response {
     if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
+    if let Err(e) = validate_ls_id(&body.ls_id) { return json_err(StatusCode::BAD_REQUEST, e.to_string()); }
     let obj = match ObjectStoreConfig::from_uri(&body.storage_uri) { Ok(o) => o, Err(e) => return json_err(StatusCode::BAD_REQUEST, e) };
-    let role = if body.role.eq_ignore_ascii_case("replica") { NodeRole::Replica } else { NodeRole::Primary };
+    let role = if body.role.eq_ignore_ascii_case("primary") {
+        NodeRole::Primary
+    } else if body.role.eq_ignore_ascii_case("replica") {
+        NodeRole::Replica
+    } else {
+        return json_err(StatusCode::BAD_REQUEST, format!("invalid role '{}': expected 'primary' or 'replica'", body.role));
+    };
     let cfg = LsMountConfig { ls_id: body.ls_id, role, storage: StorageConfig { object_store: obj, ..StorageConfig::default() }, primary_url: body.primary_url, txn: dn.base_txn_cfg.clone(), opts: ServerOptions::default() };
     match dn.mount_ls(cfg, "").await {
         Ok(h) => (StatusCode::CREATED, axum::Json(json!({ "ls_id": h.ls_id, "role": h.role().to_string(), "visible_lsn": h.visible_lsn() }))).into_response(),
@@ -276,6 +339,12 @@ async fn handle_dn_promote(State(dn): State<Arc<DataNodeState>>, headers: Header
     if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
     let _mg = dn.mount_lock.lock().await;
     let Some(host) = dn.resolve_ls(Some(&ls_id)) else { return json_err(StatusCode::NOT_FOUND, "LS not found"); };
+    if host.ha_enabled {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("cannot manually promote HA-enabled LS '{ls_id}' without coordinator lease acquisition"),
+        );
+    }
     if let Some(ref rk) = host.storage_root_key {
         for e in dn.shards.iter() {
             if e.key() != &ls_id && e.value().role() == NodeRole::Primary && e.value().storage_root_key.as_deref() == Some(rk.as_str()) {
@@ -309,7 +378,10 @@ fn strip_ls_prefix(uri: &Uri) -> Option<(String, Uri)> {
 
 async fn dispatch_ls_http(State(dn): State<Arc<DataNodeState>>, mut req: Request<Body>) -> Response {
     let explicit = if let Some((ls_id, stripped)) = strip_ls_prefix(req.uri()) { *req.uri_mut() = stripped; Some(ls_id) }
-        else { req.headers().get(HDR_LS_ID).and_then(|v| v.to_str().ok()).map(ToOwned::to_owned) };
+        else { req.headers().get(HDR_LS_ID).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) };
+    if explicit.is_none() && dn.shards.len() > 1 {
+        return json_err(StatusCode::BAD_REQUEST, "explicit /ls/{id} path prefix or x-db-ls-id header required on multi-LS DataNode");
+    }
     let Some(host) = dn.resolve_ls(explicit.as_deref()) else {
         return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "LS_NOT_FOUND", "ls_id": explicit }))).into_response();
     }; match host.http_router.clone().oneshot(req).await { Ok(resp) => resp, Err(never) => match never {} }

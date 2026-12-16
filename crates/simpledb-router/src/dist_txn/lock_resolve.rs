@@ -466,7 +466,8 @@ impl DistributedRuntime {
                 }
                 _ => return Err(busy_err("unknown primary decision")),
             };
-            let req = DistRpcReq::ResolveLock(meta_target(meta), lock_ts, cts, vec![]);
+            let clean_tgt = TableTarget::new(&meta.tenant_slug, &meta.db_name, &meta.schema.name);
+            let req = DistRpcReq::ResolveLock(clean_tgt, lock_ts, cts, vec![]);
             for cid in enc_cid.map_or_else(|| spec.distinct_cell_ids(), |c| vec![c.into()]) {
                 self.rpc_tmo(&cid, &req, tmo).await?;
             }
@@ -475,7 +476,12 @@ impl DistributedRuntime {
         }
         let p_cid = spec.placement_for(p_part).ok_or_else(|| int_err("unknown primary"))?.cell_id.clone();
         sleep_ms(2).await;
-        let chk = DistRpcReq::CheckTxnStatus(meta_target(meta), pk.clone(), lock_ts, caller_ts, rb_miss);
+        // Phase F1: Strip mutable `stamp` so stale partition_epoch never stalls lock recovery,
+        // and pass `caller = 0` when reading a remote Secondary Cell so readers never push
+        // Primary's `min_commit_ts` above an in-flight classic 2PC commit_ts.
+        let clean_tgt = TableTarget::new(&meta.tenant_slug, &meta.db_name, &meta.schema.name);
+        let eff_caller = if enc_cid.is_some_and(|c| c != p_cid) { 0 } else { caller_ts };
+        let chk = DistRpcReq::CheckTxnStatus(clean_tgt.clone(), pk.clone(), lock_ts, eff_caller, rb_miss);
         let DistRpcResp::TxnStatus(status) = self.rpc_tmo(&p_cid, &chk, tmo).await? else {
             return Err(int_err("expected TxnStatus"));
         };
@@ -491,7 +497,7 @@ impl DistributedRuntime {
                     sleep_ms(ttl_remaining_ms.min(8)).await;
                     return Ok(());
                 }
-                return self.resolve_async_secondaries(&meta_target(meta), &p_cid, &pk, lock_ts, min_commit_ts, secondaries, Some(meta), tmo).await;
+                return self.resolve_async_secondaries(&clean_tgt, &p_cid, &pk, lock_ts, min_commit_ts, secondaries, Some(meta), tmo).await;
             }
             TxnStatusResult::Locked { ttl_remaining_ms, .. } => {
                 sleep_ms(ttl_remaining_ms.min(10)).await;
@@ -509,19 +515,22 @@ impl DistributedRuntime {
         // Never fan out a stale proposal if the primary rejects it or is offline.
         let keys = by_c.remove(&p_cid).ok_or_else(|| cor_err("unplaced primary lock"))?;
         let expected = keys.len();
-        let decide = DistRpcReq::ResolveLock(meta_target(meta), lock_ts, cts, keys);
+        let decide = DistRpcReq::ResolveLock(clean_tgt.clone(), lock_ts, cts, keys);
         let DistRpcResp::Resolved(n) = self.rpc_tmo(&p_cid, &decide, tmo).await? else {
             return Err(cor_err("missing primary lock result"));
         };
         bail_if!(n != expected, busy_err("incomplete primary lock resolution"));
-        let resps = try_join_all(by_c.into_iter().map(|(c, ks)| async move {
-            self.rpc_tmo(&c, &DistRpcReq::ResolveLock(meta_target(meta), lock_ts, cts, ks), tmo).await
+        let resps = try_join_all(by_c.into_iter().map(|(c, ks)| {
+            let tgt = clean_tgt.clone();
+            async move {
+                self.rpc_tmo(&c, &DistRpcReq::ResolveLock(tgt, lock_ts, cts, ks), tmo).await
+            }
         }))
         .await?;
         let n = n + resps.into_iter().map(|r| match r { DistRpcResp::Resolved(x) => x, _ => 0 }).sum::<usize>();
         self.locks_resolved_total.fetch_add(n as u64, Ordering::Relaxed);
         if sweep_enc {
-            let req = DistRpcReq::ResolveLock(meta_target(meta), lock_ts, cts, vec![]);
+            let req = DistRpcReq::ResolveLock(clean_tgt, lock_ts, cts, vec![]);
             for cid in enc_cid.map_or_else(|| spec.distinct_cell_ids(), |c| vec![c.into()]) {
                 let _ = self.rpc_tmo(&cid, &req, tmo).await;
             }

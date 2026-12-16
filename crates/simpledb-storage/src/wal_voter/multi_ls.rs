@@ -94,10 +94,11 @@ impl MultiLsLogService {
                             }
                         }
                     }
-                    // Check consecutive append continuity so a single execute_batch_verified returns
-                    // the final Synced(high) or falls back individually if discontinuous.
+                    // Phase F3: Check ascending append continuity (`next.follows(prev)` -> `b.follows(a)`)
+                    // and return per-request replies so any persisted leading prefix is acknowledged
+                    // accurately even when a later frame in the batch hits Gap/Rejected.
                     let contiguous = group.windows(2).all(|w| match (&w[0].op, &w[1].op) {
-                        (MultiLsOp::Voter(a), MultiLsOp::Voter(b)) => a.follows(b),
+                        (MultiLsOp::Voter(a), MultiLsOp::Voter(b)) => b.follows(a),
                         _ => false,
                     });
                     if contiguous {
@@ -105,22 +106,13 @@ impl MultiLsLogService {
                             MultiLsOp::Voter(r) => (r, g.verified),
                             _ => unreachable!(),
                         }).collect();
-                        match journals.get_mut(&ls_id).unwrap().execute_batch_verified(reqs) {
-                            Ok(Reply::Synced(final_high)) => {
-                                // Each individual append in a contiguous run succeeded up to its own end seq.
-                                for g in group {
-                                    let ack = match &g.op {
-                                        MultiLsOp::Voter(Request::Append { first, entries, .. }) => {
-                                            Reply::Synced(first.saturating_add(entries.len() as u64 - 1).min(final_high))
-                                        }
-                                        _ => Reply::Synced(final_high),
-                                    };
-                                    let _ = g.done.send(MultiLsReply::Voter(ack));
+                        match journals.get_mut(&ls_id).unwrap().execute_batch_verified_per_req(reqs) {
+                            Ok(replies) => {
+                                let tail_err = replies.last().cloned().unwrap_or(Reply::Rejected);
+                                for (i, g) in group.into_iter().enumerate() {
+                                    let rep = replies.get(i).cloned().unwrap_or_else(|| tail_err.clone());
+                                    let _ = g.done.send(MultiLsReply::Voter(rep));
                                 }
-                                continue;
-                            }
-                            Ok(other) => {
-                                for g in group { let _ = g.done.send(MultiLsReply::Voter(other.clone())); }
                                 continue;
                             }
                             Err(e) => {
@@ -171,30 +163,44 @@ impl MultiLsLogService {
             }
         }
     }
-    pub async fn execute(&self, req: MultiLsRequest) -> MultiLsReply {
-        if matches!(req.op, MultiLsOp::ListLs) {
-            let mut all = Vec::new(); for tx in self.shards.iter() {
-                let (done, rx) = oneshot::channel();
-                if tx.send(ShardJob { ls_id: String::new(), op: MultiLsOp::ListLs, verified: true, done }).await.is_ok()
-                    && let Ok(MultiLsReply::LsList(list)) = rx.await
-                { all.extend(list); }
-            }
-            all.sort(); all.dedup(); return MultiLsReply::LsList(all);
-        }
-        let ls_id = match sanitize_ls_id(&req.ls_id) { Ok(id) => id, Err(e) => return MultiLsReply::Error(e.to_string()) };
-        let verified = match &req.op { MultiLsOp::Voter(r @ Request::Append { .. }) => r.preverify_entries(), _ => true };
+    pub async fn submit(&self, req: MultiLsRequest) -> oneshot::Receiver<MultiLsReply> {
         let (done, rx) = oneshot::channel();
-        if self.shards[self.shard_idx(&ls_id)].send(ShardJob { ls_id, op: req.op, verified, done }).await.is_err() {
-            return MultiLsReply::Error("shard writer closed".into());
+        if matches!(req.op, MultiLsOp::ListLs) {
+            let svc = self.clone();
+            tokio::spawn(async move {
+                let mut all = Vec::new();
+                for tx in svc.shards.iter() {
+                    let (d, r) = oneshot::channel();
+                    if tx.send(ShardJob { ls_id: String::new(), op: MultiLsOp::ListLs, verified: true, done: d }).await.is_ok()
+                        && let Ok(MultiLsReply::LsList(list)) = r.await
+                    { all.extend(list); }
+                }
+                all.sort(); all.dedup();
+                let _ = done.send(MultiLsReply::LsList(all));
+            });
+            return rx;
         }
-        rx.await.unwrap_or_else(|_| MultiLsReply::Error("shard sync failed".into()))
+        let ls_id = match sanitize_ls_id(&req.ls_id) {
+            Ok(id) => id,
+            Err(e) => { let _ = done.send(MultiLsReply::Error(e.to_string())); return rx; }
+        };
+        let verified = match &req.op { MultiLsOp::Voter(r @ Request::Append { .. }) => r.preverify_entries(), _ => true };
+        if self.shards[self.shard_idx(&ls_id)].send(ShardJob { ls_id, op: req.op, verified, done }).await.is_err() {
+            let (d2, r2) = oneshot::channel();
+            let _ = d2.send(MultiLsReply::Error("shard writer closed".into()));
+            return r2;
+        }
+        rx
+    }
+    pub async fn execute(&self, req: MultiLsRequest) -> MultiLsReply {
+        self.submit(req).await.await.unwrap_or_else(|_| MultiLsReply::Error("shard sync failed".into()))
     }
 }
 
 pub async fn serve_multi_ls(addr: SocketAddr, directory: &Path, shard_count: usize, tls: TlsAcceptor) -> io::Result<()> {
     let svc = MultiLsLogService::open(directory, shard_count)?; let listener = TcpListener::bind(addr).await?;
     let mut cfg = (**tls.config()).clone(); cfg.alpn_protocols = vec![STREAM.to_vec()];
-    let tls = TlsAcceptor::from(Arc::new(cfg)); let (budget, conns) = (Arc::new(Semaphore::new(MAX_FRAME * 2)), Arc::new(Semaphore::new(256)));
+    let tls = TlsAcceptor::from(Arc::new(cfg)); let (budget, conns) = (Arc::new(Semaphore::new(MAX_FRAME * 2)), Arc::new(Semaphore::new(4096)));
     tracing::info!(%addr, shards = svc.shard_count(), "Multi-LS Shared Log Service listening"); loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(conn) => conn, Err(e) => { tracing::warn!("multi-ls log accept error: {e}"); tokio::time::sleep(ms(50)).await; continue; }
@@ -203,19 +209,25 @@ pub async fn serve_multi_ls(addr: SocketAddr, directory: &Path, shard_count: usi
             let _p = permit; let res: io::Result<()> = async {
                 tcp.set_nodelay(true)?; let s = tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
                 let (mut rd, mut wr) = tokio::io::split(s);
-                let (req_tx, mut req_rx) = mpsc::channel::<(MultiLsRequest, tokio::sync::OwnedSemaphorePermit)>(super::WINDOW * 2);
+                // Phase F3: Submit pipelined requests directly to shard writers as they arrive so
+                // contiguous `WINDOW=4` appends coalesce into 1 fdatasync, while preserving FIFO reply order.
+                let (pend_tx, mut pend_rx) = mpsc::channel::<(oneshot::Receiver<MultiLsReply>, tokio::sync::OwnedSemaphorePermit)>(super::WINDOW * 2);
                 let reader = async {
-                    while let Ok(slot) = req_tx.reserve().await {
+                    while let Ok(slot) = pend_tx.reserve().await {
                         let n = tokio::time::timeout(Duration::from_secs(60), read_len(&mut rd)).await??;
-                        let item = tokio::time::timeout(Duration::from_secs(60), read_body_budgeted(&mut rd, n, &budget)).await??;
-                        slot.send(item);
+                        let (req, mem) = tokio::time::timeout(Duration::from_secs(60), read_body_budgeted(&mut rd, n, &budget)).await??;
+                        let reply_rx = svc.submit(req).await;
+                        slot.send((reply_rx, mem));
                     }
                     Ok::<_, io::Error>(())
                 };
                 let responder = async {
-                    while let Some((req, _mem)) = req_rx.recv().await {
-                        let enc = encode(&svc.execute(req).await)?;
+                    while let Some((reply_rx, _mem)) = pend_rx.recv().await {
+                        let rep = reply_rx.await.unwrap_or_else(|_| MultiLsReply::Error("shard sync failed".into()));
+                        let close = matches!(rep, MultiLsReply::Voter(Reply::Gap | Reply::Rejected));
+                        let enc = encode(&rep)?;
                         tokio::time::timeout(Duration::from_secs(5), wr.write_all(&enc)).await??;
+                        if close { break; }
                     }
                     Ok::<_, io::Error>(())
                 };
@@ -249,5 +261,39 @@ mod tests {
             MultiLsReply::LsList(v) => { assert_eq!(v.len(), 47); assert!(!v.contains(&"ls-007".to_string())); }
             other => panic!("expected LsList after delete, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn phase_f3a_multi_ls_voter_contiguous_batch_and_partial_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = MultiLsLogService::open(dir.path(), 1).unwrap();
+        let ls_id = "ls-batch".to_string();
+        let volume = match svc.execute(MultiLsRequest {
+            ls_id: ls_id.clone(),
+            op: MultiLsOp::Voter(Request::Prepare { scope: "scope-batch".into(), epoch: 1, previous: 0, after: 0, expected: None }),
+        }).await {
+            MultiLsReply::Voter(Reply::Promised { volume, tail }) => { assert!(tail.is_empty()); volume }
+            other => panic!("unexpected prepare reply: {other:?}"),
+        };
+        let mk_seg = |epoch: u64, seq: u64| WalSegment {
+            writer_epoch: epoch, wal_seq: seq, min_ts: seq, max_ts: seq,
+            records: vec![TxnWalRecord { commit_ts: seq, tenant_id: 1, ops: vec![WriteOp::put(B::from(format!("k-{seq}")), B::from_static(b"v"))] }],
+            ..Default::default()
+        }.encode().unwrap();
+        // Submit 3 contiguous ascending appends pipelined into the same shard writer.
+        let r1 = svc.submit(MultiLsRequest { ls_id: ls_id.clone(), op: MultiLsOp::Voter(Request::Append { epoch: 1, volume, indexed: 0, first: 1, entries: vec![mk_seg(1, 1)] }) }).await;
+        let r2 = svc.submit(MultiLsRequest { ls_id: ls_id.clone(), op: MultiLsOp::Voter(Request::Append { epoch: 1, volume, indexed: 0, first: 2, entries: vec![mk_seg(1, 2)] }) }).await;
+        let r3 = svc.submit(MultiLsRequest { ls_id: ls_id.clone(), op: MultiLsOp::Voter(Request::Append { epoch: 1, volume, indexed: 0, first: 3, entries: vec![mk_seg(1, 3)] }) }).await;
+        assert_eq!(r1.await.unwrap(), MultiLsReply::Voter(Reply::Synced(1)));
+        assert_eq!(r2.await.unwrap(), MultiLsReply::Voter(Reply::Synced(2)));
+        assert_eq!(r3.await.unwrap(), MultiLsReply::Voter(Reply::Synced(3)));
+        // Submit a valid append (seq=4) followed immediately by a stale-epoch append (epoch=0) and a gap append (first=99):
+        // seq=4 MUST still receive `Synced(4)` (persisted prefix never misreported as failed), while invalid ones get Rejected/Gap.
+        let r4 = svc.submit(MultiLsRequest { ls_id: ls_id.clone(), op: MultiLsOp::Voter(Request::Append { epoch: 1, volume, indexed: 0, first: 4, entries: vec![mk_seg(1, 4)] }) }).await;
+        let r_bad = svc.submit(MultiLsRequest { ls_id: ls_id.clone(), op: MultiLsOp::Voter(Request::Append { epoch: 0, volume, indexed: 0, first: 5, entries: vec![mk_seg(1, 5)] }) }).await;
+        let r_gap = svc.submit(MultiLsRequest { ls_id, op: MultiLsOp::Voter(Request::Append { epoch: 1, volume, indexed: 0, first: 99, entries: vec![mk_seg(1, 99)] }) }).await;
+        assert_eq!(r4.await.unwrap(), MultiLsReply::Voter(Reply::Synced(4)));
+        assert_eq!(r_bad.await.unwrap(), MultiLsReply::Voter(Reply::Rejected));
+        assert_eq!(r_gap.await.unwrap(), MultiLsReply::Voter(Reply::Gap));
     }
 }
