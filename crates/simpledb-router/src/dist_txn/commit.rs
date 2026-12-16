@@ -84,6 +84,36 @@ impl DistributedRuntime {
         Err(conflict_err("pending distributed commits; retry DDL"))
     }
 
+    /// Scoped prewrite drain for Google F1 table-level DROP TABLE: inspects and resolves
+    /// locks only on `target_cells` for `tables`, avoiding stalls from unrelated dead Cells.
+    pub(crate) async fn drain_prewrites_scoped(&self, tables: &[Arc<GlobalTableMeta>], target_cells: &[String]) -> DbResult<()> {
+        self.wait_detached_2pc().await;
+        let ids: Vec<(String, u32)> = tables.iter().map(|m| (m.tenant_slug.clone(), m.physical_id())).collect();
+        let cells: HashSet<String> = target_cells.iter().cloned().collect();
+        for retry in 0..7 {
+            let req = DistRpcReq::InspectTables(ids.clone());
+            let samples = try_join_all(cells.iter().map(|c| self.rpc_cell(c, &req))).await?;
+            if samples.iter().all(|v| matches!(v, DistRpcResp::Locks(None, _))) {
+                return Ok(());
+            }
+            if retry == 0 || retry == 4 {
+                for (cid, resp) in cells.iter().zip(samples.iter()) {
+                    if let DistRpcResp::Locks(_, locks) = resp {
+                        for l in locks {
+                            if let Some(m) = tables.iter().find(|m| m.physical_id() == l.table_id) {
+                                let _ = self
+                                    .resolve_encountered_lock_ttl(m, &hex::encode(&l.primary_key), l.primary_partition, l.start_ts, 0, 0, Some(cid))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+            sleep_ms(2 << retry).await;
+        }
+        Err(conflict_err("pending distributed commits; retry DDL"))
+    }
+
     async fn exec_1pc(self: &Arc<Self>, cid: &str, mut req: ExecPrewriteReq) -> DbResult<(Vec<u64>, u64)> {
         req.is_1pc = true;
         let (rt, cid, dg) = (self.clone(), cid.to_owned(), self.enter_detached_2pc());
@@ -433,8 +463,10 @@ impl DistributedRuntime {
             let ((alive_guard, alive), (pin, dg)) = (AliveGuard::new(), (self.pin_detached_ts(sts), self.enter_detached_2pc()));
             let (rt, tslug, p_db, p_tbl) = (self.clone(), meta.tenant_slug.clone(), meta.db_name.clone(), meta.schema.name.clone());
             let target = meta_target(&meta);
+            let async_ttl_budget = Duration::from_millis((self.cfg.lock_ttl_ms / 2).max(250) as u64);
             let outcome = tokio::spawn(async move {
                 let (_pin, _dg) = (pin, dg);
+                let pw_started = Instant::now();
                 let (first_err, ok_parts, affs, max_min, all_locked) = rt.fanout_prewrites(reqs, sts).await;
                 let anchor = use_async.then_some((&target, p_cid.as_str(), &p_key));
                 if let Some((_, _, ecid, err)) = first_err {
@@ -452,7 +484,9 @@ impl DistributedRuntime {
                     }
                     return FusedOutcome::Restage;
                 }
-                let eff_async = use_async && all_locked;
+                // Phase D1: Fall back to synchronous classic 2PC if prewrite approached lock_ttl_ms/2
+                // so we never return a speculative async commit on an expiring Primary lock.
+                let eff_async = use_async && all_locked && pw_started.elapsed() < async_ttl_budget;
                 if !alive.load(Ordering::Acquire) && !eff_async {
                     rt.rollback_parts(&tslug, sts, ok_parts).await;
                     return FusedOutcome::FatalErr(DbError::TransactionAborted("client disconnected before commit".into()));
@@ -657,8 +691,10 @@ impl DistributedRuntime {
         let (alive_guard, alive) = AliveGuard::new();
         let (pin, dg) = (self.pin_detached_ts(sts), self.enter_detached_2pc());
         let rt = self.clone();
+        let async_ttl_budget = Duration::from_millis((self.cfg.lock_ttl_ms / 2).max(250) as u64);
         let res = tokio::spawn(async move {
             let (_pin, _dg) = (pin, dg);
+            let pw_started = Instant::now();
             let mut all_ok_parts: Vec<CommitPart> = Vec::new();
             let mut done_cells: HashMap<(String, String, String), u64> = HashMap::new();
             let anchor = use_async.then_some((&targets[0], p_cid_s.as_str(), &p_key));
@@ -710,12 +746,15 @@ impl DistributedRuntime {
                     rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
                     return Err(err);
                 }
-                if !alive.load(Ordering::Acquire) && !use_async {
+                // Phase D1: Only use speculative Async Commit when all prewrites succeeded on the
+                // first attempt well within lock_ttl_ms/2; otherwise confirm Primary synchronously.
+                let eff_async = use_async && attempt == 0 && pw_started.elapsed() < async_ttl_budget;
+                if !alive.load(Ordering::Acquire) && !eff_async {
                     rt.rollback_parts(&slug_s, sts, all_ok_parts).await;
                     return Err(DbError::TransactionAborted("client disconnected before commit".into()));
                 }
                 let pid = (p_db_s.as_str(), p_tbl_s.as_str(), p_cid_s.as_str());
-                return rt.finish_2pc(&slug_s, (sts, max_min, use_async), pid, all_ok_parts).await;
+                return rt.finish_2pc(&slug_s, (sts, max_min, eff_async), pid, all_ok_parts).await;
             }
             rt.cancel_prewrites(&slug_s, sts, all_ok_parts, anchor).await?;
             Err(DbError::LockWaitTimeout)

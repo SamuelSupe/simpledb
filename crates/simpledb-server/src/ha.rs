@@ -1,10 +1,10 @@
-use crate::server::{AppState, NodeRuntime, build_node_runtime};
+use crate::server::{AppState, NodeRuntime, build_node_runtime_with_budget};
 use crate::tls::{build_http_client, wait_shutdown};
 use crate::{busy_err, skip_interval, with_bearer};
 use serde_json::json;
-use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, StorageConfig};
+use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, ObjectStoreConfig, StorageConfig};
 use simpledb_common::{DbResult, NodeRole};
-use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage, StorageEngine, build_lease_backend};
+use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, ObjectStoreSstRefTracker, PrimaryStorage, SstRefTracker, StorageEngine, StorageRuntimeHooks, build_lease_backend};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
@@ -19,33 +19,36 @@ afns! {
         demote_primary(s); rt.control.shutdown(); revoke_2s(c, l).await;
         // Phase 2.2: Symmetric auto-promoting leaders cleanly demote in-place to a live warm Replica
         // preserving hot L1/L2 cache and subscribing to the new leader (no zombie 503 primary).
-        if ha.auto_promote && !*s.shutdown_rx.borrow() && !*s.lease_shutdown_rx.borrow() && let Some(p) = &rt.primary_storage
-            && let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica()).await
-            && let Ok(new_rt) = build_node_runtime(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone()).await
-        {
-            // Serialize with RunningNode::shutdown and re-check shutdown flags under ha_lifecycle_lock
-            // so a concurrent shutdown cannot be overwritten with a live Replica + spawned tasks.
-            let _hg = s.ha_lifecycle_lock.lock().await;
-            if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() { rep.stop_background_sync(); return; }
-            s.swap_runtime(new_rt); s.ha_demoted.store(false, Ordering::Release);
-            let (f_tx, f_rx) = watch::channel(false); let (mut sd, stop_c) = (s.shutdown_rx.clone(), f_tx.clone());
-            tokio::spawn(async move { wait_shutdown(&mut sd).await; let _ = stop_c.send(true); });
-            if let Ok(cli) = build_http_client(s.client_tls.as_ref(), 4, 3) {
-                drop(crate::sse::spawn_ha_hybrid_follower_with_tls(
-                    None, adv.to_owned(), s.storage_cfg.clone(), rep, cli, s.client_tls.clone(), s.auth_cfg.admin_token.clone(), f_rx,
-                ));
+        if ha.auto_promote && !*s.shutdown_rx.borrow() && !*s.lease_shutdown_rx.borrow() && let Some(p) = &rt.primary_storage {
+            let mut hooks = s.runtime_hooks.clone();
+            if hooks.shared_cache.is_none() { hooks.shared_cache = Some(p.tiered_cache()); }
+            if let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica_with_hooks(hooks)).await
+                && let Ok(new_rt) = build_node_runtime_with_budget(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone()).await
+            {
+                // Serialize with RunningNode::shutdown and re-check shutdown flags under ha_lifecycle_lock
+                // so a concurrent shutdown cannot be overwritten with a live Replica + spawned tasks.
+                let _hg = s.ha_lifecycle_lock.lock().await;
+                if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() { rep.stop_background_sync(); return; }
+                s.swap_runtime(new_rt); s.ha_demoted.store(false, Ordering::Release);
+                let (f_tx, f_rx) = watch::channel(false); let (mut sd, stop_c) = (s.shutdown_rx.clone(), f_tx.clone());
+                tokio::spawn(async move { wait_shutdown(&mut sd).await; let _ = stop_c.send(true); });
+                if let Ok(cli) = build_http_client(s.client_tls.as_ref(), 4, 3) {
+                    drop(crate::sse::spawn_ha_hybrid_follower_with_tls(
+                        None, adv.to_owned(), s.storage_cfg.clone(), rep, cli, s.client_tls.clone(), s.auth_cfg.admin_token.clone(), f_rx,
+                    ));
+                }
+                drop(spawn_standby_failover_loop(s.clone(), ha.clone(), adv.to_owned(), f_tx, s.shutdown_rx.clone()));
+                s.diagnostics.record_audit("ha.demote_to_replica", &ha.node_id, None, &s.cell_id, "ok", format!("term={} url={adv}", l.record.term));
+                return;
             }
-            drop(spawn_standby_failover_loop(s.clone(), ha.clone(), adv.to_owned(), f_tx, s.shutdown_rx.clone()));
-            s.diagnostics.record_audit("ha.demote_to_replica", &ha.node_id, None, &s.cell_id, "ok", format!("term={} url={adv}", l.record.term));
-            return;
         }
         if let Some(p) = &rt.primary_storage { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
     }
     pub(crate) async fn abort_primary(p: &PrimaryStorage, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
         p.mark_fenced(); revoke_2s(c, l).await; let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await;
     }
-    async fn open_primary_for_lease(cfg: &StorageConfig, coord: &Arc<dyn LeaseBackend>, lease: &mut ClaimedLease) -> DbResult<Arc<PrimaryStorage>> {
-        let p = match PrimaryStorage::open_with_lease_context(cfg.clone(), lease.record.term, lease.backend_lease_id).await {
+    async fn open_primary_for_lease_with_hooks(cfg: &StorageConfig, coord: &Arc<dyn LeaseBackend>, lease: &mut ClaimedLease, hooks: StorageRuntimeHooks) -> DbResult<Arc<PrimaryStorage>> {
+        let p = match PrimaryStorage::open_with_hooks(cfg.clone(), lease.record.term, lease.backend_lease_id, hooks).await {
             Ok(p) => p, Err(e) => { revoke_2s(coord, lease).await; return Err(e); }
         }; lease.record.writer_epoch = p.writer_epoch(); let _ = p.clear_orphan_pins(ORPHAN_PINS).await; Ok(p)
     }
@@ -70,6 +73,9 @@ afns! {
         }
     }
     pub(crate) async fn claim_startup_primary(cfg: &StorageConfig, ha: &HaConfig, adv: &str, ctls: Option<&ClientTlsConfig>) -> DbResult<(Arc<PrimaryStorage>, ClaimedLease, Arc<dyn LeaseBackend>)> {
+        claim_startup_primary_with_hooks(cfg, ha, adv, ctls, StorageRuntimeHooks::default()).await
+    }
+    pub(crate) async fn claim_startup_primary_with_hooks(cfg: &StorageConfig, ha: &HaConfig, adv: &str, ctls: Option<&ClientTlsConfig>, hooks: StorageRuntimeHooks) -> DbResult<(Arc<PrimaryStorage>, ClaimedLease, Arc<dyn LeaseBackend>)> {
         let coord = build_lease_backend(&cfg.coordinator, Some(&cfg.object_store)).await?;
         if matches!(cfg.coordinator, CoordinatorConfig::ObjectStore) && let Some(cur) = coord.read_lease().await?
             && cur.advertise_url.trim_end_matches('/') != adv.trim_end_matches('/')
@@ -80,7 +86,7 @@ afns! {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let mut lease = claimed.ok_or_else(|| busy_err("HA primary failed to acquire initial lease term — another leader is active"))?;
-        let primary = open_primary_for_lease(cfg, &coord, &mut lease).await?; if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
+        let primary = open_primary_for_lease_with_hooks(cfg, &coord, &mut lease, hooks).await?; if !matches!(coord.publish_lease(&mut lease).await, Ok(true)) {
             abort_primary(&primary, &coord, &lease).await;
             return Err(busy_err(format!("HA primary term {} preempted before publish", lease.record.term)));
         }
@@ -101,18 +107,27 @@ afns! {
         }; let mut lease = match claim {
             Ok(Some(l)) => l, Ok(None) => return false, Err(e) => { tracing::warn!("HA term claim error: {e}"); return false; }
         }; if *sd.borrow() { revoke_2s(&coord, &lease).await; return true; }
-        let prev_replica = state.current_runtime().replica_storage.clone(); let primary = if let Some(ref warm_rep) = prev_replica {
-            match warm_rep.promote_in_place(cfg.clone(), lease.record.term, lease.backend_lease_id).await {
+        let prev_replica = state.current_runtime().replica_storage.clone();
+        let mut hooks = state.runtime_hooks.clone();
+        let primary = if let Some(ref warm_rep) = prev_replica {
+            if hooks.shared_cache.is_none() { hooks.shared_cache = Some(warm_rep.tiered_cache()); }
+            match warm_rep.promote_in_place_with_hooks(cfg.clone(), lease.record.term, lease.backend_lease_id, hooks).await {
                 Ok(p) => { lease.record.writer_epoch = p.writer_epoch(); let _ = p.clear_orphan_pins(ORPHAN_PINS).await; p }
                 Err(e) => { revoke_2s(&coord, &lease).await; tracing::error!("HA warm in-place promotion failed: {e}"); return false; }
             }
         } else {
-            match open_primary_for_lease(&cfg, &coord, &mut lease).await {
+            match open_primary_for_lease_with_hooks(&cfg, &coord, &mut lease, hooks).await {
                 Ok(p) => p, Err(e) => { tracing::error!("HA promotion PrimaryStorage::open failed: {e}"); return false; }
             }
         }; if *sd.borrow() { abort_primary(&primary, &coord, &lease).await; return true; }
+        let tracker: Option<Arc<dyn SstRefTracker>> = if matches!(cfg.object_store, ObjectStoreConfig::Memory) {
+            state.sst_refs.clone().map(|t| t as Arc<dyn SstRefTracker>)
+        } else {
+            Some(ObjectStoreSstRefTracker::new(primary.object_store_client()))
+        };
+        if let Some(t) = tracker { primary.set_sst_ref_tracker(state.cell_id.clone(), t); }
         let new_ep = lease.record.writer_epoch;
-        let new_rt = match build_node_runtime(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone()).await {
+        let new_rt = match build_node_runtime_with_budget(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone(), state.runtime_hooks.mem_budget.clone()).await {
             Ok(rt) => rt,
             Err(e) => { abort_primary(&primary, &coord, &lease).await; tracing::error!("HA promotion runtime build failed: {e}"); return false; }
         }; let _hg = state.ha_lifecycle_lock.lock().await;

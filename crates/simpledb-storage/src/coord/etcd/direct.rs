@@ -112,7 +112,7 @@ impl EtcdMetadataBackend {
             has_large |= raw.len() > MAX_ENTRY_BYTES; arch.push_header(&h, raw);
         }
         let (path, body, refs) = arch.finish()?; let put = self.store.put(&path, body);
-        let put_tmo = ms(if has_large { 500 } else { 60 }); let ok = tokio::time::timeout(put_tmo, put).await.is_ok_and(|r| r.is_ok());
+        let put_tmo = ms(if has_large { 3_000 } else { 1_500 }); let ok = tokio::time::timeout(put_tmo, put).await.is_ok_and(|r| r.is_ok());
         if !ok && let Ok(permit) = self.del_sem.clone().try_acquire_owned() {
             let st = self.store.clone(); tokio::spawn(async move { let _p = permit; let _ = st.delete(&path).await; });
         }

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::{fs::File, io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}, sync::mpsc};
+use tokio::{fs::File, io::AsyncWriteExt, sync::mpsc};
 const IN_MEMORY_BUILD: u64 = 8 << 20;
 const MAX_BUCKET: u64 = 64 << 20;
 const MAX_SPILL: u64 = 1 << 30;
@@ -61,8 +61,11 @@ async fn stream_cell_input(
     const MAX_RETRIES_PER_LOCK: usize = 16;
     const MAX_LOCK_RESOLUTIONS: usize = 1024;
     const READ_LOCK_BUDGET: Duration = Duration::from_secs(15);
-    let schema = &meta.schema; let apply_overlay = |mut rows: Vec<Row>, changed: &HashSet<Bytes>| -> DbResult<Vec<Row>> {
-        rows.retain(|r| !changed.contains(&codec::encode_mvcc_row_logical_key(&row_io::encode_table_pk_suffix(schema, r)))); scan.apply(schema, rows)
+    let schema = &meta.schema;
+    let compiled_scan = scan.compile(schema)?;
+    let apply_overlay = |mut rows: Vec<Row>, changed: &HashSet<Bytes>| -> DbResult<Vec<Row>> {
+        rows.retain(|r| !changed.contains(&codec::encode_mvcc_row_logical_key(&row_io::encode_table_pk_suffix(schema, r))));
+        compiled_scan.apply(rows)
     }; let target_bincode = Bytes::from(bincode::serialize(&meta_target(meta)).map_err(int_err)?);
     let join_scan_bincode = if cell.changed.is_empty() { Bytes::from(bincode::serialize(scan).map_err(int_err)?) } else { Bytes::new() };
     let (mut after, mut force_p, mut busy, mut attempts, mut res_start, mut resolutions, mut use_grpc) =
@@ -131,7 +134,7 @@ async fn stream_cell_input(
         let (mut rows, mut size) = (Vec::new(), 0usize); while let Some(raw) = cell.puts.pop() {
             size += raw.len(); rows.push(decode_row_inline(schema, &raw)?); if rows.len() == 512 || size >= 2 << 20 { break; }
         }
-        let filtered = scan.apply(schema, rows)?; if !filtered.is_empty() && tx.send(Ok(filtered)).await.is_err() { return Ok(()); }
+        let filtered = compiled_scan.apply(rows)?; if !filtered.is_empty() && tx.send(Ok(filtered)).await.is_err() { return Ok(()); }
     }
     Ok(())
 }
@@ -147,11 +150,17 @@ impl Bucket {
         if self.file.is_none() { self.file = Some(File::from_std(tempfile::tempfile().map_err(sto_err)?)); }
         self.file.as_mut().unwrap().write_all(&buf).await.map_err(sto_err)?; self.pages.push_back(buf.len()); Ok(())
     }
-    async fn rewind(&mut self) -> DbResult<()> { if let Some(f) = &mut self.file { f.rewind().await.map_err(sto_err)?; } Ok(()) }
-    async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
-        let Some(len) = self.pages.pop_front() else { return Ok(None); }; let mut buf = vec![0; len];
-        self.file.as_mut().unwrap().read_exact(&mut buf).await.map_err(sto_err)?; bincode::deserialize(&buf).map(Some).map_err(cor_err)
+    async fn into_std(self) -> Option<(std::fs::File, VecDeque<usize>)> {
+        let f = self.file?;
+        Some((f.into_std().await, self.pages))
     }
+}
+fn read_std_page(file: &mut std::fs::File, pages: &mut VecDeque<usize>) -> DbResult<Option<Vec<Row>>> {
+    use std::io::Read;
+    let Some(len) = pages.pop_front() else { return Ok(None); };
+    let mut buf = vec![0; len];
+    file.read_exact(&mut buf).map_err(sto_err)?;
+    bincode::deserialize(&buf).map(Some).map_err(cor_err)
 }
 #[derive(Default)]
 struct Spill { left: [Bucket; BUCKETS], right: [Bucket; BUCKETS], total: u64 }
@@ -163,14 +172,38 @@ impl Spill {
         for (bucket, group) in buckets.iter_mut().zip(groups) { bucket.append(&group, &mut self.total, build).await?; }
         Ok(())
     }
-    async fn run(self, op: &mut Join) -> DbResult<()> {
-        for (mut left, mut right) in self.left.into_iter().zip(self.right) {
-            if op.done() { break; }
+    /// Phase E3: Offload spilled bucket deserialization, hash build, and hash probe onto Tokio's
+    /// blocking thread pool so async worker threads are never starved by CPU-heavy hash joins.
+    async fn run(self, op: Join) -> DbResult<Join> {
+        use std::io::Seek;
+        let mut std_pairs = Vec::with_capacity(BUCKETS);
+        for (left, right) in self.left.into_iter().zip(self.right) {
             if left.pages.is_empty() { continue; }
-            op.check_deadline()?; right.rewind().await?; let mut rows = Vec::new(); while let Some(page) = right.next().await? { rows.extend(page); }
-            let build = op.build(&rows)?; left.rewind().await?; while !op.done() && let Some(page) = left.next().await? { op.probe(&build, &page)?; }
+            std_pairs.push((left.into_std().await, right.into_std().await));
         }
-        Ok(())
+        tokio::task::spawn_blocking(move || -> DbResult<Join> {
+            let mut op = op;
+            for (left_opt, right_opt) in std_pairs {
+                if op.done() { break; }
+                let Some((mut lf, mut lpages)) = left_opt else { continue; };
+                op.check_deadline()?;
+                let mut rows = Vec::new();
+                if let Some((mut rf, mut rpages)) = right_opt {
+                    rf.rewind().map_err(sto_err)?;
+                    while let Some(page) = read_std_page(&mut rf, &mut rpages)? {
+                        rows.extend(page);
+                    }
+                }
+                let build = op.build(&rows)?;
+                lf.rewind().map_err(sto_err)?;
+                while !op.done() && let Some(page) = read_std_page(&mut lf, &mut lpages)? {
+                    op.probe(&build, &page)?;
+                }
+            }
+            Ok(op)
+        })
+        .await
+        .map_err(|e| int_err(format!("JOIN spill worker panicked: {e}")))?
     }
 }
 
@@ -205,9 +238,34 @@ impl DistributedRuntime {
         }
         if let Some(mut files) = spill {
             while let Some(page) = probe.next().await? { files.partition(&op, page, false).await?; }
-            files.run(&mut op).await?;
+            op = files.run(op).await?;
         } else if !rows.is_empty() || outer {
-            let index = op.build(&rows)?; while !op.done() && let Some(page) = probe.next().await? { op.check_deadline()?; op.probe(&index, &page)?; }
+            if rows.len() > 2048 {
+                // Phase E3: Offload large in-memory hash build & probe to the blocking thread pool.
+                let Input { mut rx, _driver } = probe;
+                let res = tokio::task::spawn_blocking(move || -> DbResult<Join> {
+                    let index = op.build(&rows)?;
+                    while !op.done() {
+                        op.check_deadline()?;
+                        match rx.blocking_recv() {
+                            Some(Ok(page)) => op.probe(&index, &page)?,
+                            Some(Err(e)) => return Err(e),
+                            None => break,
+                        }
+                    }
+                    Ok(op)
+                })
+                .await
+                .map_err(|e| int_err(format!("JOIN worker panicked: {e}")))?;
+                drop(_driver);
+                op = res?;
+            } else {
+                let index = op.build(&rows)?;
+                while !op.done() && let Some(page) = probe.next().await? {
+                    op.check_deadline()?;
+                    op.probe(&index, &page)?;
+                }
+            }
         }
         let (out, colls) = op.finish()?; Ok((out, colls, hidden_order))
     }

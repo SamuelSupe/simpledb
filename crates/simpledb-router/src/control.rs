@@ -15,7 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 afns! {
     pub(crate) async fn send_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
-        let url = format!("{}{INTERNAL_DIST_RPC_PATH}", base.trim_end_matches('/')); let raw_req = bincode::serialize(req).map_err(int_err)?;
+        let raw_req = bincode::serialize(req).map_err(int_err)?;
+        send_bytes_with_timeout(cli, tok, base, bytes::Bytes::from(raw_req), timeout).await
+    }
+    pub(crate) async fn send_bytes_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, raw_req: bytes::Bytes, timeout: Duration) -> DbResult<DistRpcResp> {
+        let url = format!("{}{INTERNAL_DIST_RPC_PATH}", base.trim_end_matches('/'));
         bail_if!(
             raw_req.len() as u64 > MAX_DIST_RPC_BYTES,
             DbError::QueryLimitExceeded(format!("rpc {url} request exceeds {MAX_DIST_RPC_BYTES} bytes ({})", raw_req.len()))
@@ -243,6 +247,14 @@ impl RouterClock {
             bail_if!(self.stopped.load(Ordering::Acquire), DbError::TsoUnavailable("router stopped".into())); match self.current.read().as_ref() {
                 Some(c) => c.local_server().cloned().ok_or_else(|| DbError::TsoUnavailable("router is not TSO leader".into())).map(Some),
                 None if self.uses_external_tso() => Err(DbError::TsoUnavailable("router is not TSO leader".into())), None => Ok(None),
+            }
+        }
+        pub fn try_allocate_batch_local_fast(&self, n: u32) -> Option<DbResult<(GlobalTs, u32)>> {
+            let n = n.clamp(1, 65_536);
+            match self.local_mode() {
+                Ok(Some(s)) => s.try_allocate_batch_fast(n),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
             }
         }
     }

@@ -89,6 +89,7 @@ impl Drop for LeaseFastGuard {
 pub struct SchemaLeaseTracker {
     node_id: String, lease_ttl_ms: u64, origin: Instant, last_sync_ms: AtomicU64, loaded_version: AtomicU64, min_active_tx_ts: AtomicU64,
     fenced: AtomicBool, legacy_ddl_active: AtomicBool, node_lease_registered: AtomicBool, exclusive_active: AtomicBool,
+    node_lease_reg_rev: AtomicI64, watch_observed_rev: AtomicI64,
     exclusive_barrier_rev: AtomicI64, inflight_lease_fast: AtomicU64, barrier_notify: Notify,
     fast_path_hits: AtomicU64, watch_events_applied: AtomicU64,
     table_jobs: DashMap<String, TableDdlJob>,
@@ -101,6 +102,7 @@ impl SchemaLeaseTracker {
             last_sync_ms: AtomicU64::new(0), loaded_version: AtomicU64::new(0), min_active_tx_ts: AtomicU64::new(0),
             fenced: AtomicBool::new(false), legacy_ddl_active: AtomicBool::new(false),
             node_lease_registered: AtomicBool::new(false), exclusive_active: AtomicBool::new(false),
+            node_lease_reg_rev: AtomicI64::new(0), watch_observed_rev: AtomicI64::new(0),
             exclusive_barrier_rev: AtomicI64::new(0), inflight_lease_fast: AtomicU64::new(0), barrier_notify: Notify::new(),
             fast_path_hits: AtomicU64::new(0), watch_events_applied: AtomicU64::new(0), table_jobs: DashMap::new(),
         })
@@ -121,7 +123,14 @@ impl SchemaLeaseTracker {
         }
     }
     #[inline] pub fn mark_fenced(&self) { self.fenced.store(true, Ordering::SeqCst); self.barrier_notify.notify_waiters(); }
-    #[inline] pub fn set_node_lease_registered(&self, reg: bool) { self.node_lease_registered.store(reg, Ordering::SeqCst); }
+    #[inline] pub fn set_node_lease_registered(&self, reg: bool) { self.set_node_lease_registered_at(reg, 0); }
+    #[inline] pub fn set_node_lease_registered_at(&self, reg: bool, reg_rev: i64) {
+        if reg && reg_rev > 0 { self.node_lease_reg_rev.fetch_max(reg_rev, Ordering::SeqCst); }
+        self.node_lease_registered.store(reg, Ordering::SeqCst);
+    }
+    #[inline] pub fn record_watch_rev(&self, rev: i64) {
+        if rev > 0 { self.watch_observed_rev.fetch_max(rev, Ordering::SeqCst); }
+    }
     #[inline] pub fn is_node_lease_registered(&self) -> bool { self.node_lease_registered.load(Ordering::SeqCst) }
     #[inline] pub fn set_legacy_ddl_active(&self, active: bool) {
         self.legacy_ddl_active.store(active, Ordering::SeqCst);
@@ -161,7 +170,10 @@ impl SchemaLeaseTracker {
             } else {
                 !tables.iter().any(|(t, d, n)| self.table_jobs.contains_key(&Self::job_key(t, d, n)))
             };
+            let reg_rev = self.node_lease_reg_rev.load(Ordering::SeqCst);
+            let watch_ok = reg_rev == 0 || self.watch_observed_rev.load(Ordering::SeqCst) >= reg_rev;
             self.node_lease_registered.load(Ordering::SeqCst)
+                && watch_ok
                 && self.is_lease_valid()
                 && !self.legacy_ddl_active.load(Ordering::SeqCst)
                 && !self.exclusive_active.load(Ordering::SeqCst)

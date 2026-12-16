@@ -48,13 +48,25 @@ impl EtcdGlobalCatalog {
         pub async fn pending_ddl() -> DbResult<Option<DdlJob>> => self.get_raw(&self.k("ddl"), false).await?.first().map(|v| dec_json(v)).transpose();
         pub async fn copy_drained() -> DbResult<bool> => Ok(self.client.active().get(self.k("access/request/r/"), Some(GetOptions::new().with_prefix().with_count_only())).await.map_err(storage)?.count() == 0);
         pub async fn grant_node_lease(ttl_secs: i64) -> DbResult<i64> => retry_access(|| async { Ok(self.client.active().lease_grant(ttl_secs.max(5), None).await?.id()) }).await;
-        pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(()) };
+        pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let _ = self.put_node_lease_with_rev(state, lease_id).await?; Ok(()) };
+        pub async fn put_node_lease_with_rev(state: &NodeLeaseState, lease_id: i64) -> DbResult<i64> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); let r = retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(r.header().map_or(0, |h| h.revision())) };
         pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => retry_access(|| async { let (mut k, mut s) = self.client.active().lease_keep_alive(lease_id).await?; k.keep_alive().await?; let _ = s.message().await?; Ok(()) }).await;
         pub async fn revoke_node_lease(lease_id: i64, node_id: &str) -> DbResult<()> => { let _ = self.client.active().delete(self.nk(node_id), None).await; let _ = self.client.active().lease_revoke(lease_id).await; Ok(()) };
         pub async fn list_node_leases() -> DbResult<Vec<NodeLeaseState>> => self.list_json("nodes/").await;
         pub async fn list_table_ddl_jobs() -> DbResult<Vec<TableDdlJob>> => self.list_json("ddl/jobs/").await;
         pub async fn list_all_routes() -> DbResult<Vec<TableRouteMeta>> => self.list_json("routes/").await;
-        pub async fn complete_table_ddl_job(job: &TableDdlJob) -> DbResult<()> => { let jk = self.jk(&job.tenant_slug, &job.db_name, &job.table_name); retry_access(|| async { self.client.active().delete(jk.as_str(), None).await }).await?; Ok(()) };
+        pub async fn complete_table_ddl_job(job: &TableDdlJob) -> DbResult<()> => {
+            let jk = self.jk(&job.tenant_slug, &job.db_name, &job.table_name);
+            let resp = retry_access(|| async { self.client.active().get(jk.as_str(), None).await }).await?;
+            let Some(kv) = resp.kvs().first() else { return Ok(()); };
+            let cur: TableDdlJob = dec_json(kv.value())?;
+            if cur.job_id != job.job_id || cur.owner_node != job.owner_node { return Ok(()); }
+            let txn = Txn::new()
+                .when([Compare::mod_revision(jk.as_str(), CompareOp::Equal, kv.mod_revision())])
+                .and_then([TxnOp::delete(jk.as_str(), None)]);
+            let _ = self.access_txn(txn).await?;
+            Ok(())
+        };
         pub async fn upsert_table_route(route: &TableRouteMeta) -> DbResult<()> => { let (rk, payload) = (self.rk(route.table_id), enc_json(route)?); retry_access(|| async { self.client.active().put(rk.as_str(), payload.clone(), None).await }).await?; Ok(()) };
         pub async fn get_topology() -> DbResult<Option<Vec<u8>>> => Ok(self.get_raw(&self.k("topology/current"), false).await?.pop());
         pub async fn get_topology_with_rev() -> DbResult<Option<(Vec<u8>, i64)>> => { let key = self.k("topology/current"); let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?; Ok(r.kvs().first().map(|kv| (kv.value().to_vec(), kv.mod_revision()))) };
@@ -94,25 +106,39 @@ impl EtcdGlobalCatalog {
         Err(DbError::Corruption("missing replay bucket assignment".into()))
     }
     pub async fn wait_schema_synced(&self, target_version: u64, lease_ttl: Duration) -> DbResult<()> {
-        let deadline = Instant::now() + lease_ttl; loop {
+        let deadline = Instant::now() + lease_ttl + Duration::from_secs(1);
+        loop {
             if all_nodes_synced(&self.list_node_leases().await?, target_version) { return Ok(()); }
-            let rem = deadline.saturating_duration_since(Instant::now()); if rem.is_zero() { return Ok(()); }
-            tokio::time::sleep(rem.min(Duration::from_millis(25))).await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() { return Err(DbError::LockWaitTimeout); }
+            tokio::time::sleep(rem.min(Duration::from_millis(20))).await;
         }
     }
     pub async fn acquire_table_ddl_job(&self, job: &TableDdlJob) -> DbResult<()> {
-        let (key, payload, lid) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), enc_json(job)?, self.grant_node_lease(60).await?);
+        let (key, payload, lid) = (self.jk(&job.tenant_slug, &job.db_name, &job.table_name), enc_json(job)?, self.grant_node_lease(120).await?);
         let txn = Txn::new()
             .when([
                 Compare::create_revision(key.as_str(), CompareOp::Equal, 0),
                 Compare::version(self.k("ddl"), CompareOp::Equal, 0),
-                Compare::version(self.k("access/request/w/"), CompareOp::Equal, 0).with_prefix(),
+                Compare::version(self.k("access/request/"), CompareOp::Equal, 0).with_prefix(),
                 Compare::version(self.k("access/wait/"), CompareOp::Equal, 0).with_prefix(),
             ])
-            .and_then([TxnOp::put(key.as_str(), payload, Some(PutOptions::new().with_lease(lid)))]);
-        if !self.access_txn(txn).await?.succeeded() {
+            .and_then([TxnOp::put(key.as_str(), payload, Some(PutOptions::new().with_lease(lid)))])
+            .or_else([TxnOp::get(key.as_str(), None)]);
+        let res = self.access_txn(txn).await?;
+        if !res.succeeded() {
             let _ = self.client.active().lease_revoke(lid).await;
-            return Err(DbError::WriteConflict(format!("table DDL already in progress or blocked by exclusive DDL for {}.{}.{}", job.tenant_slug, job.db_name, job.table_name)));
+            let table_busy = matches!(res.op_responses().first(), Some(TxnOpResponse::Get(g)) if !g.kvs().is_empty());
+            if table_busy {
+                return Err(DbError::WriteConflict(format!(
+                    "table DDL already in progress for {}.{}.{}",
+                    job.tenant_slug, job.db_name, job.table_name
+                )));
+            }
+            return Err(DbError::WriteConflict(format!(
+                "blocked by exclusive DDL for {}.{}.{}",
+                job.tenant_slug, job.db_name, job.table_name
+            )));
         }
         Ok(())
     }
@@ -144,9 +170,11 @@ impl EtcdGlobalCatalog {
             }
             let next_v = cur_v.saturating_add(1).max(job.schema_version + 1);
             candidate.advance_state(next_state, next_v)?;
+            // Preserve the job's etcd lease (never detach it into a permanent key!).
+            let keep_lease = if jkv.lease() != 0 { Some(PutOptions::new().with_lease(jkv.lease())) } else { None };
             let mut ops = vec![
                 TxnOp::put(vk.as_str(), next_v.to_string(), None),
-                TxnOp::put(jk.as_str(), enc_json(&candidate)?, None),
+                TxnOp::put(jk.as_str(), enc_json(&candidate)?, keep_lease),
             ];
             if let Some(mut meta) = updated_meta.clone() {
                 (meta.schema_version, meta.state, meta.updated_at_ms) = (next_v, next_state, now_unix_ms());
@@ -170,6 +198,8 @@ impl EtcdGlobalCatalog {
                 Compare::mod_revision(jk.as_str(), CompareOp::Equal, jkv.mod_revision()),
                 vcmp,
                 Compare::version(self.k("ddl"), CompareOp::Equal, 0),
+                Compare::version(self.k("access/request/w/"), CompareOp::Equal, 0).with_prefix(),
+                Compare::version(self.k("access/wait/"), CompareOp::Equal, 0).with_prefix(),
             ];
             if cli.txn(Txn::new().when(checks).and_then(ops)).await.map_err(storage)?.succeeded() {
                 *job = candidate;
@@ -177,6 +207,60 @@ impl EtcdGlobalCatalog {
             }
         }
         Err(DbError::ServerBusy("etcd CAS contention on F1 table DDL".into()))
+    }
+    pub async fn restore_table_state_public(&self, job: &TableDdlJob, meta: &GlobalTableMeta) -> DbResult<()> {
+        let (jk, vk, tk) = (
+            self.jk(&job.tenant_slug, &job.db_name, &job.table_name),
+            self.k("schema_version"),
+            self.tk(&meta.tenant_slug, &meta.db_name, &meta.schema.name),
+        );
+        for _ in 0..8 {
+            let mut cli = self.client.active();
+            let res = cli
+                .txn(Txn::new().and_then([
+                    TxnOp::get(vk.as_str(), None),
+                    TxnOp::get(jk.as_str(), None),
+                    TxnOp::get(tk.as_str(), None),
+                ]))
+                .await
+                .map_err(storage)?;
+            let resps = res.op_responses();
+            let [TxnOpResponse::Get(vr), TxnOpResponse::Get(jr), TxnOpResponse::Get(tr)] = resps.as_slice() else {
+                return Ok(());
+            };
+            let Some(jkv) = jr.kvs().first() else { return Ok(()); };
+            let cur_job: TableDdlJob = dec_json(jkv.value())?;
+            if cur_job.job_id != job.job_id || cur_job.owner_node != job.owner_node { return Ok(()); }
+            let Some(tkv) = tr.kvs().first() else { return Ok(()); };
+            let mut cur_meta: GlobalTableMeta = dec_json(tkv.value())?;
+            if cur_meta.schema.table_id != meta.schema.table_id || cur_meta.state == SchemaState::Public {
+                return Ok(());
+            }
+            let (cur_v, vrev) = vr.kvs().first().map_or((0, 0), |kv| (parse_u64(kv.value()), kv.mod_revision()));
+            let next_v = cur_v.saturating_add(1).max(cur_meta.schema_version + 1);
+            (cur_meta.schema_version, cur_meta.state, cur_meta.updated_at_ms) = (next_v, SchemaState::Public, now_unix_ms());
+            let route = route_from_meta(&cur_meta, next_v);
+            let vcmp = if vrev == 0 {
+                Compare::create_revision(vk.as_str(), CompareOp::Equal, 0)
+            } else {
+                Compare::mod_revision(vk.as_str(), CompareOp::Equal, vrev)
+            };
+            let txn = Txn::new()
+                .when([
+                    Compare::mod_revision(jk.as_str(), CompareOp::Equal, jkv.mod_revision()),
+                    Compare::mod_revision(tk.as_str(), CompareOp::Equal, tkv.mod_revision()),
+                    vcmp,
+                ])
+                .and_then([
+                    TxnOp::put(vk.as_str(), next_v.to_string(), None),
+                    TxnOp::put(tk.as_str(), enc_json(&cur_meta)?, None),
+                    TxnOp::put(self.rk(route.table_id), enc_json(&route)?, None),
+                ]);
+            if cli.txn(txn).await.map_err(storage)?.succeeded() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
     pub fn spawn_watch_topology(self: &Arc<Self>, mut stop_rx: tokio::sync::watch::Receiver<bool>, on_update: Arc<dyn Fn(Vec<u8>) + Send + Sync>) -> tokio::task::JoinHandle<()> {
         let store = self.clone(); tokio::spawn(async move {
@@ -236,14 +320,15 @@ impl EtcdGlobalCatalog {
                     }; lease_id = Some(lid); let cur_ver = cache.upgrade().map_or_else(|| tracker.loaded_version(), |c| c.cached_version());
                     let cur_min_tx = tracker.min_active_tx_ts();
                     if let Some(ack_rev) = tracker.ackable_barrier_rev() { last_acked_rev = last_acked_rev.max(ack_rev); }
+                    let mut reg_rev = 0i64;
                     if last_sent != Some((cur_ver, cur_min_tx, last_acked_rev)) {
-                        store.put_node_lease(&NodeLeaseState {
+                        reg_rev = store.put_node_lease_with_rev(&NodeLeaseState {
                             node_id: tracker.node_id().to_owned(), loaded_schema_version: cur_ver,
                             min_active_tx_ts: cur_min_tx, updated_at_ms: now_unix_ms(), acked_barrier_rev: last_acked_rev,
                         }, lid).await?;
                         last_sent = Some((cur_ver, cur_min_tx, last_acked_rev));
                     }
-                    tracker.set_node_lease_registered(true);
+                    tracker.set_node_lease_registered_at(true, reg_rev);
                     let live_ver = store.get_raw(&store.k("schema_version"), false).await?.pop().map_or(0, |b| parse_u64(&b));
                     if live_ver <= cur_ver { tracker.record_sync(cur_ver); }
                     else if let Some(c) = cache.upgrade() { tracker.record_sync(c.refresh().await?); }
@@ -275,7 +360,11 @@ impl EtcdGlobalCatalog {
     async fn register_inner(&self, id: &str, ts: Option<u64>, exclusive: Option<bool>, domain: Option<&str>) -> DbResult<(u64, u64, bool)> {
         let root = self.k("access/"); let kind = match exclusive { None => "pin", Some(true) => "request/w", Some(false) => "request/r" };
         let mut checks = match exclusive {
-            None => vec![], Some(true) => vec![Compare::version(format!("{root}request/"), CompareOp::Equal, 0).with_prefix()],
+            None => vec![],
+            Some(true) => vec![
+                Compare::version(format!("{root}request/"), CompareOp::Equal, 0).with_prefix(),
+                Compare::version(self.k("ddl/jobs/"), CompareOp::Equal, 0).with_prefix(),
+            ],
             Some(false) => vec![Compare::version(format!("{root}request/w/"), CompareOp::Equal, 0).with_prefix(), Compare::version(format!("{root}wait/"), CompareOp::Equal, 0).with_prefix()],
         }; if let Some(domain) = domain { checks.push(Compare::value(self.k("identity"), CompareOp::Equal, domain.as_bytes())); }
         let mut attempt = 0u8; let result = loop {
@@ -327,7 +416,10 @@ impl EtcdGlobalCatalog {
             let sp = GlobalGcSafePoint { safe_ts: next, updated_at_ms: now_unix_ms() };
             let legacy = active.kvs().is_empty() || active.kvs().iter().any(|kv| !kv.value().starts_with(b"~"));
             let readers = if legacy { Compare::mod_revision(root.clone(), CompareOp::Less, rev + 1) } else { Compare::value(root.clone(), CompareOp::Greater, reader_value(next)) };
-            let cas = Txn::new().when([readers.with_prefix(), Compare::mod_revision(nodes_pfx.clone(), CompareOp::Less, rev + 1).with_prefix(), Compare::mod_revision(gc.clone(), CompareOp::Less, rev + 1)])
+            // Note: Do NOT CAS on `nodes/` prefix mod_revision — heartbeats from N Routers mutate
+            // `nodes/` continuously and would livelock GC. Active lease_fast operations are already
+            // protected by the >=10s GC grace floor (>3x heartbeat) and the `nodes/` snapshot above.
+            let cas = Txn::new().when([readers.with_prefix(), Compare::mod_revision(gc.clone(), CompareOp::Less, rev + 1)])
                 .and_then([TxnOp::put(gc.clone(), enc_json(&sp)?, None)]);
             if cli.txn(cas).await.map_err(storage)?.succeeded() { return Ok(next); }
         }
@@ -419,19 +511,21 @@ impl EtcdGlobalCatalog {
             let (excl_w_pfx, excl_wait_pfx) = (store.k("access/request/w/"), store.k("access/wait/"));
             let apply_snap = |c: &GlobalCatalogCache, v: u64, ts: Vec<GlobalTableMeta>, rs: Vec<TableRouteMeta>, js: Vec<TableDdlJob>, legacy_on: bool, excl_on: bool, rev: i64| {
                 c.replace_snapshot(v, ts); for r in rs { c.apply_route_update(r); }
-                if let Some(t) = &tracker { t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.set_exclusive_state(excl_on, rev); t.record_sync(v); }
+                if let Some(t) = &tracker { t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.set_exclusive_state(excl_on, rev); t.record_watch_rev(rev); t.record_sync(v); }
             }; while cache.strong_count() > 0 && !is_stopped(&stop_rx) {
                 let run = async {
                     let (snap_ver, tables, routes, jobs, mut ddl_on, mut copy_on, mut excl_keys, rev) = store.snapshot_full_with_revision().await?;
                     let Some(c) = cache.upgrade() else { return Ok::<_, DbError>(()); };
                     apply_snap(&c, snap_ver, tables, routes, jobs, ddl_on || copy_on, !excl_keys.is_empty(), rev); drop(c); let mut cli = store.client.active();
                     let mut w_all = cli.watch(base_pfx.clone(), Some(WatchOptions::new().with_prefix().with_start_revision(rev + 1))).await.map_err(storage)?;
-                    let (mut pending_tables, mut pending_routes, mut idle_ticks) = (Vec::<(String, GlobalTableMeta)>::new(), Vec::<TableRouteMeta>::new(), 0u8);
+                    let (mut pending_tables, mut pending_routes, mut next_resync) = (Vec::<(String, GlobalTableMeta)>::new(), Vec::<TableRouteMeta>::new(), Instant::now() + Duration::from_secs(30));
                     while cache.strong_count() > 0 {
+                        let resync_sleep = next_resync.saturating_duration_since(Instant::now());
                         let msg = tokio::select! {
-                            biased; _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                                idle_ticks = idle_ticks.saturating_add(1); if idle_ticks >= 15 {
-                                    idle_ticks = 0; if let Some(c) = cache.upgrade() {
+                            biased; _ = tokio::time::sleep(resync_sleep.min(Duration::from_secs(2))) => {
+                                if Instant::now() >= next_resync {
+                                    next_resync = Instant::now() + Duration::from_secs(30);
+                                    if let Some(c) = cache.upgrade() {
                                         let (sv, ts, rs, js, d_on, cp_on, ek, srev) = store.snapshot_full_with_revision().await?;
                                         (ddl_on, copy_on, excl_keys) = (d_on, cp_on, ek);
                                         apply_snap(&c, sv, ts, rs, js, ddl_on || copy_on, !excl_keys.is_empty(), srev);
@@ -440,9 +534,10 @@ impl EtcdGlobalCatalog {
                                 continue;
                             }
                             m = w_all.message() => m,
-                        }; idle_ticks = 0; let Some(resp) = msg.map_err(storage)? else { return Ok(()); };
+                        }; let Some(resp) = msg.map_err(storage)? else { return Ok(()); };
                         if resp.canceled() || resp.compact_revision() > 0 { return Ok(()); }
                         let resp_rev = resp.header().map_or(0, |h| h.revision());
+                        if let Some(t) = &tracker { t.record_watch_rev(resp_rev); }
                         let Some(c) = cache.upgrade() else { return Ok(()); }; let (cur_ver, mut bumped_ver) = (c.cached_version(), None::<u64>);
                         for ev in resp.events() {
                             let Some(kv) = ev.kv() else { continue }; let Ok(kstr) = std::str::from_utf8(kv.key()) else { continue };
@@ -497,6 +592,7 @@ impl EtcdGlobalCatalog {
                     }
                     Ok::<_, DbError>(())
                 }; tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = run => {} }
+                if let Some(t) = &tracker { t.mark_fenced(); }
                 if cache.strong_count() == 0 || is_stopped(&stop_rx) { break; }
                 tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = tokio::time::sleep(Duration::from_millis(200)) => {} }
             }

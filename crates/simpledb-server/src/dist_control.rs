@@ -17,6 +17,7 @@ const SEALED_DDL: &[u8] = b"\0dist/sealed_ddl";
 const FLOOR: &[u8] = b"\0dist/gc";
 const LEASE_BARRIER: &[u8] = b"\0dist/lease_barrier";
 pub const ACCESS_TTL_SECS: u64 = 120;
+pub const F1_TABLE_DDL_TAG: u64 = 1u64 << 63;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Control {
     Version, Tables, AllocateTable, Publish(Box<GlobalTableMeta>), Drop(String, String, String),
@@ -66,8 +67,27 @@ afns! {
         put(eng, LEASE_BARRIER, ((u128::from(u) << 64) | u128::from(m)).to_be_bytes().to_vec().into()).await?; (reg.persisted_until_ms, reg.persisted_min_ts) = (u, m); Ok(())
     }
     pub(crate) async fn seal_ddl(eng: &dyn StorageEngine, id: u64, loading: bool) -> DbResult<()> {
-        let sealed = load_u64(eng, SEALED_DDL).await?; bail_if!(id < sealed || (loading && id == sealed), conflict_err("obsolete DDL operation"));
+        let sealed = load_u64(eng, SEALED_DDL).await?;
+        bail_if!(id < sealed || (loading && id == sealed), conflict_err("obsolete DDL operation"));
         if !loading && id > sealed { put_u64(eng, SEALED_DDL, id).await?; }
+        Ok(())
+    }
+    /// Per-table DDL seal for concurrent Google F1 table-level DDL (`id` carries `F1_TABLE_DDL_TAG`):
+    /// validates monotonic ordering against both global `SEALED_DDL` and per-table `SEALED_DDL:t:{table_id}`,
+    /// updating only the per-table watermark so unrelated tables never block each other.
+    pub(crate) async fn seal_table_ddl(eng: &dyn StorageEngine, table_id: u32, raw_id: u64) -> DbResult<()> {
+        let id = raw_id & !F1_TABLE_DDL_TAG;
+        let global_sealed = load_u64(eng, SEALED_DDL).await?;
+        let mut tkey = Vec::with_capacity(SEALED_DDL.len() + 7);
+        tkey.extend_from_slice(SEALED_DDL);
+        tkey.extend_from_slice(b":t:");
+        tkey.extend_from_slice(&table_id.to_be_bytes());
+        let tbl_sealed = load_u64(eng, &tkey).await?;
+        let floor = global_sealed.max(tbl_sealed);
+        bail_if!(id < floor, conflict_err("obsolete table DDL operation"));
+        if id > tbl_sealed {
+            eng.commit_batch(0, vec![WriteOp::Put { key: Bytes::from(tkey), value: id.to_be_bytes().to_vec().into() }], Durability::Sync).await?;
+        }
         Ok(())
     }
 }

@@ -86,6 +86,25 @@ fn enc_seg(s: &str) -> String {
 }
 fn is_clean_ascii(s: &str) -> bool { s.is_ascii() && !s.bytes().any(|b| matches!(b, b'%' | b'/' | 0x1f | 0x00)) }
 fn fmt_key(t: &str, d: &str, tbl: &str) -> String { format!("{}\x1f{}\x1f{}", enc_seg(t), enc_seg(d), enc_seg(tbl)) }
+fn fmt_db_key(t: &str, d: &str) -> String { format!("{}\x1f{}", enc_seg(t), enc_seg(d)) }
+fn contains_tenant_key(map: &HashMap<String, usize>, t: &str) -> bool {
+    if t.len() <= 128 && is_clean_ascii(t) {
+        let mut buf = [0u8; 128];
+        for (i, b) in t.bytes().enumerate() { buf[i] = b.to_ascii_lowercase(); }
+        return map.contains_key(unsafe { std::str::from_utf8_unchecked(&buf[..t.len()]) });
+    }
+    map.contains_key(&enc_seg(t))
+}
+fn contains_db_key(map: &HashMap<String, usize>, t: &str, d: &str) -> bool {
+    if t.len() + d.len() < 160 && is_clean_ascii(t) && is_clean_ascii(d) {
+        let (mut buf, mut p) = ([0u8; 160], 0);
+        for b in t.bytes() { buf[p] = b.to_ascii_lowercase(); p += 1; }
+        buf[p] = 0x1f; p += 1;
+        for b in d.bytes() { buf[p] = b.to_ascii_lowercase(); p += 1; }
+        return map.contains_key(unsafe { std::str::from_utf8_unchecked(&buf[..p]) });
+    }
+    map.contains_key(&fmt_db_key(t, d))
+}
 fn enc_json<T: Serialize>(v: &T) -> DbResult<Vec<u8>> { serde_json::to_vec(v).map_err(|e| DbError::Internal(e.to_string())) }
 fn dec_json<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> { serde_json::from_slice(b).map_err(|e| DbError::Corruption(e.to_string())) }
 fn parse_u64(b: &[u8]) -> u64 { std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0) }
@@ -208,61 +227,118 @@ impl_gc_store! { EtcdGlobalCatalog; self;
     add_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, true).await;
     remove_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, false).await;
 }
-/// Atomic `Arc<HashMap>` snapshot cache (zero blackout, zero alloc, O(1) refresh skip).
+#[derive(Default, Clone)]
+struct CatalogSnapshot {
+    tables: HashMap<String, Arc<GlobalTableMeta>>,
+    tenant_counts: HashMap<String, usize>,
+    tenant_db_counts: HashMap<String, usize>,
+}
+impl CatalogSnapshot {
+    fn from_tables(tables: Vec<GlobalTableMeta>) -> Self {
+        let mut s = Self {
+            tables: HashMap::with_capacity(tables.len()),
+            tenant_counts: HashMap::new(),
+            tenant_db_counts: HashMap::new(),
+        };
+        for m in tables {
+            let k = fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name);
+            s.insert(k, Arc::new(m));
+        }
+        s
+    }
+    fn dec_counts(&mut self, old: &GlobalTableMeta) {
+        let tk = enc_seg(&old.tenant_slug);
+        if let Some(c) = self.tenant_counts.get_mut(&tk) {
+            if *c <= 1 { self.tenant_counts.remove(&tk); } else { *c -= 1; }
+        }
+        let dk = fmt_db_key(&old.tenant_slug, &old.db_name);
+        if let Some(c) = self.tenant_db_counts.get_mut(&dk) {
+            if *c <= 1 { self.tenant_db_counts.remove(&dk); } else { *c -= 1; }
+        }
+    }
+    fn inc_counts(&mut self, meta: &GlobalTableMeta) {
+        *self.tenant_counts.entry(enc_seg(&meta.tenant_slug)).or_insert(0) += 1;
+        *self.tenant_db_counts.entry(fmt_db_key(&meta.tenant_slug, &meta.db_name)).or_insert(0) += 1;
+    }
+    fn insert(&mut self, key: String, meta: Arc<GlobalTableMeta>) {
+        if let Some(old) = self.tables.insert(key, meta.clone()) {
+            self.dec_counts(&old);
+        }
+        self.inc_counts(&meta);
+    }
+    fn remove(&mut self, key: &str) -> bool {
+        if let Some(old) = self.tables.remove(key) {
+            self.dec_counts(&old);
+            true
+        } else {
+            false
+        }
+    }
+}
+/// Atomic `Arc<CatalogSnapshot>` snapshot cache (zero blackout, zero alloc, O(1) tenant/db checks & refresh skip).
 pub struct GlobalCatalogCache {
-    update: tokio::sync::Mutex<()>, store: Arc<dyn GlobalCatalogStore>, snap: RwLock<Arc<HashMap<String, Arc<GlobalTableMeta>>>>, version: AtomicU64,
+    update: tokio::sync::Mutex<()>, store: Arc<dyn GlobalCatalogStore>, snap: RwLock<Arc<CatalogSnapshot>>, version: AtomicU64,
+    snap_gen: AtomicU64,
 }
 impl GlobalCatalogCache {
     pub fn new(store: Arc<dyn GlobalCatalogStore>) -> Arc<Self> {
-        Arc::new(Self { store, update: Default::default(), snap: RwLock::new(Arc::default()), version: AtomicU64::new(0) })
+        Arc::new(Self { store, update: Default::default(), snap: RwLock::new(Arc::default()), version: AtomicU64::new(0), snap_gen: AtomicU64::new(0) })
     }
-    fn patch_snap(&self, ver: Option<u64>, f: impl FnOnce(&mut HashMap<String, Arc<GlobalTableMeta>>)) {
+    fn patch_snap(&self, ver: Option<u64>, f: impl FnOnce(&mut CatalogSnapshot)) {
         let mut g = self.snap.write(); let mut next = (**g).clone(); f(&mut next); *g = Arc::new(next);
+        self.snap_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(v) = ver { let _ = self.version.compare_exchange(v.saturating_sub(1), v, Ordering::AcqRel, Ordering::Acquire); }
     }
     m_fns! { self;
         pub fn store() -> &Arc<dyn GlobalCatalogStore> => &self.store;
         pub fn cached_version() -> u64 => self.version.load(Ordering::Acquire);
-        pub fn is_empty_fast() -> bool => self.version.load(Ordering::Acquire) == 0 && self.snap.read().is_empty();
-        pub fn has_tables_in_db(tenant: &str, db: &str) -> bool => self.snap.read().values().any(|m| m.tenant_slug.eq_ignore_ascii_case(tenant) && m.db_name.eq_ignore_ascii_case(db));
-        pub fn has_tables_for_tenant(tenant: &str) -> bool => self.snap.read().values().any(|m| m.tenant_slug.eq_ignore_ascii_case(tenant));
-        pub fn cached_tables() -> Vec<Arc<GlobalTableMeta>> => self.snap.read().values().cloned().collect();
-        pub fn get_cached(t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> => lookup_key(&self.snap.read(), t, d, tbl).cloned();
-        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().is_empty()) { return Ok(ver); } let (snap_ver, tables) = self.store.snapshot().await?; let map = tables.into_iter().map(|m| (fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), Arc::new(m))).collect(); *self.snap.write() = Arc::new(map); self.version.store(snap_ver, Ordering::Release); Ok(snap_ver) };
+        pub fn snapshot_gen() -> u64 => self.snap_gen.load(Ordering::Acquire);
+        pub fn is_empty_fast() -> bool => self.version.load(Ordering::Acquire) == 0 && self.snap.read().tables.is_empty();
+        pub fn has_tables_in_db(tenant: &str, db: &str) -> bool => contains_db_key(&self.snap.read().tenant_db_counts, tenant, db);
+        pub fn has_tables_for_tenant(tenant: &str) -> bool => contains_tenant_key(&self.snap.read().tenant_counts, tenant);
+        pub fn cached_tables() -> Vec<Arc<GlobalTableMeta>> => self.snap.read().tables.values().cloned().collect();
+        pub fn get_cached(t: &str, d: &str, tbl: &str) -> Option<Arc<GlobalTableMeta>> => lookup_key(&self.snap.read().tables, t, d, tbl).cloned();
+        pub async fn refresh() -> DbResult<u64> => { let _u = self.update.lock().await; let ver = self.store.schema_version().await?; if ver == self.version.load(Ordering::Acquire) && (ver > 0 || self.snap.read().tables.is_empty()) { return Ok(ver); } let (snap_ver, tables) = self.store.snapshot().await?; *self.snap.write() = Arc::new(CatalogSnapshot::from_tables(tables)); self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.store(snap_ver, Ordering::Release); Ok(snap_ver) };
         pub async fn upsert_and_cache(meta: GlobalTableMeta) -> DbResult<Arc<GlobalTableMeta>> => { let _u = self.update.lock().await; let s = self.store.upsert_table(meta).await?; let (ver, k, arc) = (s.schema_version, fmt_key(&s.tenant_slug, &s.db_name, &s.schema.name), Arc::new(s)); self.patch_snap(Some(ver), |m| { m.insert(k, arc.clone()); }); Ok(arc) };
         pub async fn delete_and_evict(t: &str, d: &str, tbl: &str) -> DbResult<bool> => { let _u = self.update.lock().await; let ok = self.store.delete_table(t, d, tbl).await?; let sv = if ok { self.store.schema_version().await.ok() } else { None }; self.patch_snap(sv, |m| { m.remove(&fmt_key(t, d, tbl)); }); Ok(ok) };
     }
     /// Atomically replace the full catalog snapshot (cold start or compaction recovery).
     pub fn replace_snapshot(&self, snap_ver: u64, tables: Vec<GlobalTableMeta>) {
-        let map = tables.into_iter().map(|m| (fmt_key(&m.tenant_slug, &m.db_name, &m.schema.name), Arc::new(m))).collect();
-        *self.snap.write() = Arc::new(map); self.version.store(snap_ver, Ordering::Release);
+        *self.snap.write() = Arc::new(CatalogSnapshot::from_tables(tables));
+        self.snap_gen.fetch_add(1, Ordering::AcqRel);
+        self.version.store(snap_ver, Ordering::Release);
     }
     /// O(1) incremental table PUT from etcd Watch stream.
     pub fn apply_incremental_put(&self, meta: GlobalTableMeta) {
         let key = fmt_key(&meta.tenant_slug, &meta.db_name, &meta.schema.name); let ver = meta.schema_version;
         let arc = Arc::new(meta); let mut g = self.snap.write(); let mut next = (**g).clone(); next.insert(key, arc);
-        *g = Arc::new(next); self.version.fetch_max(ver, Ordering::AcqRel);
+        *g = Arc::new(next); self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.fetch_max(ver, Ordering::AcqRel);
     }
     /// O(1) incremental table DELETE using the `{enc_t}/{enc_d}/{enc_tbl}` etcd suffix.
     pub fn apply_incremental_delete_suffix(&self, suffix: &str) -> bool {
         let mut parts = suffix.splitn(3, '/'); let (Some(t), Some(d), Some(tbl)) = (parts.next(), parts.next(), parts.next()) else { return false; };
-        let key = format!("{t}\x1f{d}\x1f{tbl}"); let mut g = self.snap.write(); if !g.contains_key(&key) { return false; }
-        let mut next = (**g).clone(); let removed = next.remove(&key).is_some(); *g = Arc::new(next); removed
+        let key = format!("{t}\x1f{d}\x1f{tbl}"); let mut g = self.snap.write(); if !g.tables.contains_key(&key) { return false; }
+        let mut next = (**g).clone(); let removed = next.remove(&key); *g = Arc::new(next);
+        if removed { self.snap_gen.fetch_add(1, Ordering::AcqRel); }
+        removed
     }
     /// O(1) incremental table DELETE by logical identifiers.
     pub fn apply_incremental_delete(&self, t: &str, d: &str, tbl: &str) -> bool {
-        let key = fmt_key(t, d, tbl); let mut g = self.snap.write(); if !g.contains_key(&key) { return false; }
-        let mut next = (**g).clone(); let removed = next.remove(&key).is_some(); *g = Arc::new(next); removed
+        let key = fmt_key(t, d, tbl); let mut g = self.snap.write(); if !g.tables.contains_key(&key) { return false; }
+        let mut next = (**g).clone(); let removed = next.remove(&key); *g = Arc::new(next);
+        if removed { self.snap_gen.fetch_add(1, Ordering::AcqRel); }
+        removed
     }
     /// O(1) dynamic partition route update from `{base}/routes/{table_id}` Watch event.
     pub fn apply_route_update(&self, route: TableRouteMeta) -> bool {
         let key = fmt_key(&route.tenant_slug, &route.db_name, &route.table_name); let mut g = self.snap.write();
-        let Some(existing) = g.get(&key) else { return false; }; if existing.schema.table_id != route.table_id
+        let Some(existing) = g.tables.get(&key) else { return false; }; if existing.schema.table_id != route.table_id
             || route.partition_epoch < existing.partition_epoch
         { return false; }
         let mut updated = (**existing).clone(); updated.partition_epoch = route.partition_epoch;
         updated.schema.partition = route.partition; updated.schema_version = updated.schema_version.max(route.schema_version);
         updated.updated_at_ms = route.updated_at_ms; let mut next = (**g).clone(); next.insert(key, Arc::new(updated)); *g = Arc::new(next);
+        self.snap_gen.fetch_add(1, Ordering::AcqRel);
         self.version.fetch_max(route.schema_version, Ordering::AcqRel); true
     }
     /// Advance cached schema version from a `{base}/schema_version` Watch event.

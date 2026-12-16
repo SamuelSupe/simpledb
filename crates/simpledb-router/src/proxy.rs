@@ -660,9 +660,20 @@ afns! {
     }
     async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> DistHandle {
         let (path, headers, body_bytes, tenant) = req; let res: DbResult<DistHandle> = async {
+            // Phase E3: Parse QueryRequest once for query endpoints instead of double-parsing
+            // JSON into `serde_json::Value` + `QueryRequest`.
+            let query = matches!(path, "/v1/query" | "/v1/prepare" | "/v1/query/stream")
+                .then(|| serde_json::from_slice::<QueryRequest>(body_bytes).ok())
+                .flatten();
             // SEC-V20-1 + RTR-P1-4 + Phase 1.2b: Authenticate client (with TTL-bounded AuthDecisionCache,
             // bypassed on causal X-DB-Min-LSN > 0); on TenantSuspended sync topology once & retry.
-            let body_min_lsn = serde_json::from_slice::<Value>(body_bytes).ok().and_then(|v| v.get("min_lsn").and_then(Value::as_u64)).unwrap_or(0);
+            let body_min_lsn = if let Some(q) = query.as_ref() {
+                q.min_lsn.unwrap_or(0)
+            } else if body_bytes.windows(7).any(|w| w == b"min_lsn") {
+                serde_json::from_slice::<Value>(body_bytes).ok().and_then(|v| v.get("min_lsn").and_then(Value::as_u64)).unwrap_or(0)
+            } else {
+                0
+            };
             let bypass_auth_cache = extract_u64_header(headers, HDR_MIN_LSN).is_some_and(|m| m > 0) || body_min_lsn > 0;
             let auth_ctx = if auth_enabled {
                 let (bearer, prev) = (extract_bearer_token(headers), dist.directory.resolve_cell(tenant).cell_id.clone());
@@ -685,27 +696,45 @@ afns! {
                     let g = dist.acquire(None, false).await?; return Ok(DistHandle::Forward(Some(Arc::new(g)), signed_tenant));
                 }
             }
-            let query = matches!(path, "/v1/query" | "/v1/prepare" | "/v1/query/stream").then(|| serde_json::from_slice::<QueryRequest>(body_bytes).ok()).flatten();
             let has_gtx = [header_str(headers, HDR_TX_ID), query.as_ref().and_then(|q| q.tx_id.as_deref())].into_iter().flatten().any(|s| s.starts_with(GLOBAL_TX_PREFIX));
             let exclusive = path == "/v1/query" && !has_gtx && query.as_ref().is_some_and(|r| classify_sql(&r.sql) == StatementKind::Ddl);
             let snap = (path == "/v1/query" && !exclusive && !has_gtx).then(|| query.as_ref().and_then(|r| r.as_of_lsn).or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN))).flatten();
             // Reserve >= 40s headroom below ACCESS_TTL_SECS (120s) on shared requests so a
             // detached 2PC/1PC drain (35s max) finishes before coordinator lease expiry.
             let ttl = Duration::from_secs(if exclusive { ACCESS_TTL_SECS - 5 } else { ACCESS_TTL_SECS - 40 });
-            // Phase 1.1: Standalone local statement fast path — when F1 Schema Lease is valid,
-            // verify catalog currency in O(1) memory with 0 etcd RTTs before forwarding.
+            // Phase 1.1 + E3: Standalone local statement fast path — when F1 Schema Lease is valid,
+            // verify catalog currency in O(1) memory with 0 etcd RTTs before forwarding. If the
+            // statement turns out to be distributed, preserve the planned `DistributedPlan` tagged
+            // by `catalog.snapshot_gen()` so downstream execution avoids re-parsing & re-planning.
+            let mut preplanned: Option<(u64, simpledb_sql::DistributedPlan)> = None;
             let standalone = path == "/v1/query" && !has_gtx && !exclusive && snap.is_none()
                 && header_str(headers, HDR_TX_ID).is_none() && query.as_ref().is_some_and(|q| q.tx_id.is_none());
             if standalone && let Some(q) = query.as_ref() {
                 let db = extract_database(headers, q.database.as_deref()); let v = dist.catalog.cached_version();
-                if matches!(classify_sql(&q.sql), StatementKind::ReadOnly | StatementKind::Write)
-                    && !q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_")) && (dist.catalog.is_empty_fast()
-                        || matches!(simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog), Ok(None))
-                            && matches!(references_partitioned(tenant, &db, &q.sql, &dist.catalog), Ok(false)))
-                    && ((dist.schema_lease.is_lease_valid() && !dist.schema_lease.is_legacy_ddl_active())
+                let is_local_candidate = matches!(classify_sql(&q.sql), StatementKind::ReadOnly | StatementKind::Write)
+                    && !q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"))
+                    && if dist.catalog.is_empty_fast() {
+                        true
+                    } else {
+                        let snap_gen = dist.catalog.snapshot_gen();
+                        match simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog) {
+                            Ok(Some(plan)) => { preplanned = Some((snap_gen, plan)); false }
+                            Ok(None) => matches!(references_partitioned(tenant, &db, &q.sql, &dist.catalog), Ok(false)),
+                            Err(_) => false,
+                        }
+                    };
+                if is_local_candidate
+                    && ((dist.schema_lease.is_lease_valid()
+                        && !dist.schema_lease.is_legacy_ddl_active()
+                        && dist.schema_lease.active_job_count() == 0)
                         || v == dist.catalog.store().schema_version().await?)
                 {
-                    if dist.schema_lease.is_lease_valid() && !dist.schema_lease.is_legacy_ddl_active() { dist.schema_lease.record_fast_path_hit(); }
+                    if dist.schema_lease.is_lease_valid()
+                        && !dist.schema_lease.is_legacy_ddl_active()
+                        && dist.schema_lease.active_job_count() == 0
+                    {
+                        dist.schema_lease.record_fast_path_hit();
+                    }
                     return Ok(DistHandle::Forward(None, signed_tenant));
                 }
             }
@@ -779,11 +808,17 @@ afns! {
             // table-level F1 DDL jobs are active, unrelated tables stay on `lease_fast`.
             let lease_guard = if !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some() {
                 if dist.schema_lease.active_job_count() > 0 && path == "/v1/query" && let Some(q) = query.as_ref() {
-                    let db = extract_database(headers, q.database.as_deref());
-                    let refs: Vec<(String, String, String)> = simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog)
-                        .ok()
-                        .flatten()
-                        .map(|p| p.referenced_tables().into_iter().map(|(d, t)| (tenant.to_owned(), d, t)).collect())
+                    let cur_gen = dist.catalog.snapshot_gen();
+                    if !preplanned.as_ref().is_some_and(|(g, _)| *g == cur_gen) {
+                        let db = extract_database(headers, q.database.as_deref());
+                        preplanned = simpledb_sql::plan_distributed_sql(tenant, &db, &q.sql, &q.params, &dist.catalog)
+                            .ok()
+                            .flatten()
+                            .map(|p| (cur_gen, p));
+                    }
+                    let refs: Vec<(String, String, String)> = preplanned
+                        .as_ref()
+                        .map(|(_, p)| p.referenced_tables().into_iter().map(|(d, t)| (tenant.to_owned(), d, t)).collect())
                         .unwrap_or_default();
                     dist.schema_lease.try_enter_lease_fast_for_tables(&refs)
                 } else {
@@ -791,11 +826,16 @@ afns! {
                 }
             } else { None };
             let lease_fast = lease_guard.is_some();
+            let req_ttl = if lease_fast {
+                ttl.min(dist.schema_lease.lease_ttl().saturating_sub(Duration::from_secs(5)).max(Duration::from_secs(5)))
+            } else {
+                ttl
+            };
             let access = if let Some(lg) = lease_guard {
                 Arc::new(crate::control::Access::lease_backed(dist.catalog.cached_version(), dist.tso.bootstrap.clone(), lg))
             } else { Arc::new(dist.acquire(snap, exclusive).await?) };
-            let mut hold = AccessHold { access: Some(access), dist: dist.clone(), defer: !exclusive && !lease_fast };
-            let out = tokio::time::timeout(ttl, async {
+            let mut hold = AccessHold { access: Some(access), dist: dist.clone(), defer: !exclusive };
+            let out = tokio::time::timeout(req_ttl, async {
                 let guard = hold.access.as_deref().unwrap(); if guard.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
                 if matches!(path, "/v1/query/batch" | "/v1/prepare" | "/v1/query/stream") {
                     let uses = if path == "/v1/query/batch" {
@@ -816,7 +856,10 @@ afns! {
                 }
                 if let Some(r) = Box::pin(route_session(dist, req, query.as_ref(), auth_ctx.as_ref().map(|c| c.principal.as_str()))).await? { return Ok(Some(r)); }
                 let is_show_p = query.as_ref().is_some_and(|q| q.sql.trim_start().to_ascii_uppercase().starts_with("SHOW PARTITIONS"));
-                let Some(mut r) = Box::pin(dispatch_distributed((dist, guard, auth_ctx), req, query)).await? else { return Ok(None) };
+                let reuse_plan = preplanned
+                    .filter(|(g, _)| *g == dist.catalog.snapshot_gen())
+                    .map(|(_, p)| p);
+                let Some(mut r) = Box::pin(dispatch_distributed((dist, guard, auth_ctx), req, query, reuse_plan)).await? else { return Ok(None) };
                 if r.status().is_success() && let Some(lsn) = r.headers().get("x-db-lsn").cloned() {
                     let hdr = if exclusive || is_show_p { "x-db-catalog-version" } else { "x-db-global-ts" }; r.headers_mut().insert(hdr, lsn);
                 }
@@ -848,7 +891,12 @@ async fn run_with_timeout<T>(
     }
 }
 afns! {
-    async fn dispatch_distributed(rt: (&Arc<DistributedRuntime>, &crate::control::Access, Option<TenantContext>), req: (&str, &HeaderMap, &Bytes, &str), query: Option<QueryRequest>) -> DbResult<Option<Response>> {
+    async fn dispatch_distributed(
+        rt: (&Arc<DistributedRuntime>, &crate::control::Access, Option<TenantContext>),
+        req: (&str, &HeaderMap, &Bytes, &str),
+        query: Option<QueryRequest>,
+        preplanned: Option<simpledb_sql::DistributedPlan>,
+    ) -> DbResult<Option<Response>> {
         let ((dist, guard, auth_ctx), (path, headers, body_bytes, tenant)) = (rt, req);
         let (started, principal_ro) = (Instant::now(), auth_ctx.as_ref().is_some_and(|c| c.is_read_only())); let replay = |db: &str, tx_id: &str| {
             header_str(headers, "idempotency-key").filter(|k| !k.is_empty()).map(|k| crate::replay::ReplayKey::new(auth_ctx.as_ref().map_or("", |c| &c.principal), k, path, db, tx_id, body_bytes))
@@ -861,7 +909,7 @@ afns! {
                 let as_of = req.as_of_lsn.or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN));
                 let min_ts = req.min_lsn.or_else(|| extract_u64_header(headers, HDR_MIN_LSN)).unwrap_or(0).max(extract_u64_header(headers, "x-db-min-global-ts").unwrap_or(0));
                 let (key, pref) = (replay(&db, tx_id.unwrap_or_default()), parse_read_pref(headers, ReadPreference::ReplicaPrefer));
-                let fut = Box::pin(dist.try_execute_query(guard, tenant, &db, &req.sql, &req.params, tx_id, as_of, min_ts, pref, auth_ctx.as_ref(), key.as_ref()));
+                let fut = Box::pin(dist.try_execute_query_with_plan(guard, tenant, &db, &req.sql, &req.params, tx_id, as_of, min_ts, pref, auth_ctx.as_ref(), key.as_ref(), preplanned));
                 let Some(out) = run_with_timeout(req.timeout_ms, headers, auth_ctx.as_ref(), "query", fut).await? else { return Ok(None) };
                 let (ms, lsn) = (elapsed_ms(started), out.lsn);
                 finish_dist_resp(encode_query_response_json(&out, NodeRole::Router, ms), lsn, ms, key.as_ref(), true)

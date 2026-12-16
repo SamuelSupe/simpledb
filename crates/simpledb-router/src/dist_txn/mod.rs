@@ -23,7 +23,7 @@ use simpledb_server::internal_dist::wire::{ExecPrewriteReq, TableTarget};
 use simpledb_server::protocol::{BatchTxResponse, BeginTxResponse, CommitTxResponse, QueryResponse};
 use simpledb_sql::{DistributedPlan, ExecutionOutput};
 use simpledb_storage::PercolatorMutation;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -38,22 +38,36 @@ pub(super) const MAX_BATCH_STATEMENTS: usize = 4_096;
 pub(super) const PRIMARY_V1: &[u8] = b"\xffPR1";
 pub(super) const SECONDARY_V2: &[u8] = b"\0s2:";
 static DETACHED_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type HotKeyMap = DashMap<(u64, u32, Bytes), Arc<AsyncMutex<()>>>;
+const HOT_KEY_STRIPES: usize = 4096;
+const ACTIVE_TS_SHARDS: usize = 64;
+type HotKeyPool = Vec<Arc<AsyncMutex<()>>>;
 type LocalReplayMap = DashMap<(String, String, String), (String, String, String, Instant)>;
 
-/// RAII per-key write turn guard serializing same-Router hot single-row autocommit writes
-/// BEFORE TSO timestamp allocation. Drops its DashMap slot automatically once no waiters remain.
-pub(crate) struct HotKeyGuard {
-    map: Arc<HotKeyMap>,
-    key: (u64, u32, Bytes),
-    _guard: OwnedMutexGuard<()>,
+#[repr(align(64))]
+struct ActiveTsShard {
+    inner: parking_lot::Mutex<(HashMap<u64, u64>, BTreeMap<u64, usize>)>,
+    /// Cached minimum active TS in this shard (`u64::MAX` when empty).
+    min_ts: AtomicU64,
 }
-impl Drop for HotKeyGuard {
-    fn drop(&mut self) {
-        self.map.remove_if(&self.key, |_, v| Arc::strong_count(v) == 2);
+impl ActiveTsShard {
+    fn new() -> Self {
+        Self {
+            inner: parking_lot::Mutex::new((HashMap::new(), BTreeMap::new())),
+            min_ts: AtomicU64::new(u64::MAX),
+        }
     }
 }
+#[inline]
+fn active_ts_shard_idx(key: u64) -> usize {
+    ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize) & (ACTIVE_TS_SHARDS - 1)
+}
+
+/// Leak-proof striped per-key write turn guard serializing same-Router hot single-row autocommit
+/// writes BEFORE TSO timestamp allocation. Uses fixed-size mutex stripes so cancelled or timed-out
+/// waiters can never leak entries.
+pub(crate) type HotKeyGuard = OwnedMutexGuard<()>;
 
 pub(super) struct AliveGuard(Arc<AtomicBool>);
 pub(super) struct Detached2pcGuard(Arc<(AtomicUsize, Notify)>);
@@ -203,9 +217,9 @@ pub struct DistributedRuntime {
     pub auth_cache: crate::auth_cache::AuthDecisionCache,
     pub(crate) replay_owners: DashMap<u16, String>,
     pub(crate) local_commit_replays: LocalReplayMap,
-    pub active_tx_ts: DashMap<u64, u64>,
-    active_ts_counts: parking_lot::Mutex<BTreeMap<u64, usize>>,
-    hot_key_locks: Arc<HotKeyMap>,
+    active_ts_shards: Box<[ActiveTsShard]>,
+    min_ts_publish_mu: parking_lot::Mutex<()>,
+    hot_key_locks: HotKeyPool,
     detached_2pc: Arc<(AtomicUsize, Notify)>,
     pub(super) async_commit_sem: Arc<Semaphore>,
     gc_sp: AtomicU64,
@@ -262,9 +276,9 @@ impl DistributedRuntime {
             sessions: DashMap::new(),
             replay_owners: DashMap::new(),
             local_commit_replays: DashMap::new(),
-            active_tx_ts: DashMap::new(),
-            active_ts_counts: parking_lot::Mutex::new(BTreeMap::new()),
-            hot_key_locks: Arc::new(DashMap::new()),
+            active_ts_shards: (0..ACTIVE_TS_SHARDS).map(|_| ActiveTsShard::new()).collect::<Vec<_>>().into_boxed_slice(),
+            min_ts_publish_mu: parking_lot::Mutex::new(()),
+            hot_key_locks: (0..HOT_KEY_STRIPES).map(|_| Arc::new(AsyncMutex::new(()))).collect(),
             detached_2pc: Arc::new((AtomicUsize::new(0), Notify::new())),
             async_commit_sem: Arc::new(Semaphore::new(4_096)),
             gc_sp: Default::default(),
@@ -302,39 +316,70 @@ impl DistributedRuntime {
         now_unix_ms().saturating_sub(self.last_activity_ms.load(Ordering::Relaxed)) <= 2_000
     }
 
-    /// D4: O(1) min active tx lookup backed by BTreeMap multiset (eliminates O(N) DashMap full scan).
+    /// Phase E3: Lock-free min active tx lookup across 64 cache-line-aligned shards.
     #[inline]
     pub fn min_active_tx_ts(&self) -> Option<u64> {
-        self.active_ts_counts.lock().keys().next().copied()
+        let mut min_val = u64::MAX;
+        for shard in &self.active_ts_shards {
+            let v = shard.min_ts.load(Ordering::Acquire);
+            if v < min_val {
+                min_val = v;
+            }
+        }
+        (min_val != u64::MAX).then_some(min_val)
     }
 
     #[inline]
     pub fn register_active_ts(&self, key: u64, ts: u64) {
-        let mut counts = self.active_ts_counts.lock();
-        if let Some(prev) = self.active_tx_ts.insert(key, ts) && let Some(c) = counts.get_mut(&prev) {
-            if *c <= 1 { counts.remove(&prev); } else { *c -= 1; }
+        let shard = &self.active_ts_shards[active_ts_shard_idx(key)];
+        let changed = {
+            let mut g = shard.inner.lock();
+            let (entries, counts) = &mut *g;
+            if let Some(prev) = entries.insert(key, ts)
+                && let Some(c) = counts.get_mut(&prev)
+            {
+                if *c <= 1 { counts.remove(&prev); } else { *c -= 1; }
+            }
+            *counts.entry(ts).or_insert(0) += 1;
+            let new_min = counts.keys().next().copied().unwrap_or(u64::MAX);
+            let old_min = shard.min_ts.swap(new_min, Ordering::AcqRel);
+            old_min != new_min
+        };
+        if changed {
+            self.sync_min_active_tx_ts();
         }
-        *counts.entry(ts).or_insert(0) += 1;
-        self.schema_lease.set_min_active_tx_ts(counts.keys().next().copied().unwrap_or(0));
     }
 
     #[inline]
     pub fn unregister_active_ts(&self, key: u64) {
-        let mut counts = self.active_ts_counts.lock();
-        if let Some((_, ts)) = self.active_tx_ts.remove(&key) && let Some(c) = counts.get_mut(&ts) {
-            if *c <= 1 { counts.remove(&ts); } else { *c -= 1; }
+        let shard = &self.active_ts_shards[active_ts_shard_idx(key)];
+        let changed = {
+            let mut g = shard.inner.lock();
+            let (entries, counts) = &mut *g;
+            if let Some(ts) = entries.remove(&key)
+                && let Some(c) = counts.get_mut(&ts)
+            {
+                if *c <= 1 { counts.remove(&ts); } else { *c -= 1; }
+            }
+            let new_min = counts.keys().next().copied().unwrap_or(u64::MAX);
+            let old_min = shard.min_ts.swap(new_min, Ordering::AcqRel);
+            old_min != new_min
+        };
+        if changed {
+            self.sync_min_active_tx_ts();
         }
-        self.schema_lease.set_min_active_tx_ts(counts.keys().next().copied().unwrap_or(0));
     }
 
     pub(crate) fn sync_min_active_tx_ts(&self) {
+        let _pub = self.min_ts_publish_mu.lock();
         let min_ts = self.min_active_tx_ts().unwrap_or(0);
         self.schema_lease.set_min_active_tx_ts(min_ts);
     }
 
     pub(super) fn pin_active_ts(&self, ts: u64) -> ActiveTsPin<'_> {
-        self.register_active_ts(ts, ts);
-        ActiveTsPin(self, ts)
+        let key = (1u64 << 62) | (ACTIVE_PIN_SEQ.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1));
+        self.register_active_ts(key, ts);
+        ActiveTsPin(self, key)
     }
 
     pub(super) fn pin_detached_ts(self: &Arc<Self>, ts: u64) -> OwnedTsPin {
@@ -476,7 +521,7 @@ impl DistributedRuntime {
             handles.push(spawn_poller(stop_rx.clone(), Duration::from_secs(secs), true, move || {
                 let w = w.clone();
                 async move {
-                    if let Some(rt) = w.upgrade() && let Err(e) = rt.rebalance(None, false).await {
+                    if let Some(rt) = w.upgrade() && rt.tso.should_broadcast_safe_ts() && let Err(e) = rt.rebalance(None, false).await {
                         tracing::warn!("automatic rebalance: {e}");
                     }
                 }
@@ -491,7 +536,7 @@ impl DistributedRuntime {
             handles.push(spawn_poller(stop_rx.clone(), Duration::from_secs(split_iv), true, move || {
                 let (w, cfg) = (w.clone(), split_cfg.clone());
                 async move {
-                    if let Some(rt) = w.upgrade() && let Err(e) = rt.check_and_run_auto_split(None, &cfg).await {
+                    if let Some(rt) = w.upgrade() && rt.tso.should_broadcast_safe_ts() && let Err(e) = rt.check_and_run_auto_split(None, &cfg).await {
                         tracing::warn!("automatic zero-copy split: {e}");
                     }
                 }
@@ -559,10 +604,20 @@ impl DistributedRuntime {
     }
 
     pub(crate) async fn rpc_url_timeout(&self, base: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
-        if let Some(resp) = self.grpc.try_unary(base, self.internal_token.as_deref(), req, timeout).await? {
+        let raw_req = Bytes::from(bincode::serialize(req).map_err(int_err)?);
+        if raw_req.len() as u64 > simpledb_server::internal_dist::MAX_DIST_RPC_BYTES {
+            return Err(DbError::QueryLimitExceeded(format!(
+                "rpc {base} request exceeds {} bytes ({})",
+                simpledb_server::internal_dist::MAX_DIST_RPC_BYTES,
+                raw_req.len()
+            )));
+        }
+        if !self.grpc.should_skip_origin(base)
+            && let Some(resp) = self.grpc.try_unary_bytes(base, self.internal_token.as_deref(), raw_req.clone(), timeout).await?
+        {
             return Ok(resp);
         }
-        crate::control::send_with_timeout(&self.rpc_client, self.internal_token.as_deref(), base, req, timeout).await
+        crate::control::send_bytes_with_timeout(&self.rpc_client, self.internal_token.as_deref(), base, raw_req, timeout).await
     }
 
     pub async fn authenticate_client(&self, slug: &str, bearer: Option<&str>) -> DbResult<TenantContext> {
@@ -606,23 +661,21 @@ impl DistributedRuntime {
     }
 
     pub(crate) async fn acquire_hot_key_turn(&self, tenant_id: u64, table_id: u32, pk: Bytes) -> HotKeyGuard {
-        let key = (tenant_id, table_id, pk);
-        let mu = self
-            .hot_key_locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .value()
-            .clone();
-        let guard = mu.lock_owned().await;
-        HotKeyGuard { map: self.hot_key_locks.clone(), key, _guard: guard }
+        let mut h = simpledb_common::fnv1a_64(&tenant_id.to_le_bytes());
+        h ^= simpledb_common::fnv1a_64(&table_id.to_le_bytes()).wrapping_mul(0x9e3779b97f4a7c15);
+        h ^= simpledb_common::fnv1a_64(&pk).wrapping_mul(0xbf58476d1ce4e5b9);
+        let stripe = (h as usize) & (HOT_KEY_STRIPES - 1);
+        self.hot_key_locks[stripe].clone().lock_owned().await
     }
 
     async fn gc_tick(&self) {
-        if self.catalog.cached_version() == 0 { return; }
+        if self.catalog.cached_version() == 0 || !self.tso.should_broadcast_safe_ts() { return; }
         let Ok(latest) = self.alloc_u64().await else { return };
         let min_act = self.min_active_tx_ts().unwrap_or(latest);
         let safe_ts = latest.min(min_act.saturating_sub(1));
-        let cand = safe_ts.saturating_sub(self.cfg.pitr_retention_secs.saturating_mul(1000).max(1).saturating_mul(1 << 18));
+        let min_grace_ms = if self.tso.bootstrap.etcd.is_some() { 10_000 } else { 1 };
+        let grace_ms = self.cfg.pitr_retention_secs.saturating_mul(1000).max(min_grace_ms);
+        let cand = safe_ts.saturating_sub(grace_ms.saturating_mul(1 << 18));
         let sp = async {
             // Cover the handoff from a live request to durable locks. A writer
             // may finish prewriting and release its lease during the scan.

@@ -85,25 +85,41 @@ impl DistDataService for DistDataSvc {
             let run: DbResult<()> = async {
                 let rt = state.current_runtime();
                 if rt.role == NodeRole::Primary && state.is_primary_fenced(&rt) { return Err(crate::busy_err("primary fenced")); }
-                let store = rt.sql.storage(); let (_snap_pin, _sr) = (rt.sql.txn_manager().pin_read_snapshot(), rt.control.schema_gate.read().await);
+                let store = rt.sql.storage();
+                let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
                 if rt.role == NodeRole::Replica && rts > 0 && store.safe_ts() < rts {
                     if wait_ms > 0 && let Some(mut safe_rx) = store.subscribe_safe_ts() {
                         let _ = tokio::time::timeout(Duration::from_millis(wait_ms.min(500)), safe_rx.wait_for(|&cur| cur >= rts)).await;
                     }
                     if store.safe_ts() < rts { return Err(DbError::ReplicaStale { local_lsn: store.safe_ts(), required_lsn: rts }); }
                 }
-                chk_gc_sp(store.as_ref(), rts)?; let (ten, schema) = resolve_tbl(&rt, &target).await?;
+                chk_gc_sp(store.as_ref(), rts)?;
+                if rt.role == NodeRole::Primary {
+                    store.ensure_external_read_durable(rts.min(store.visible_lsn())).await?;
+                }
+                let (ten, schema) = {
+                    let _sr = rt.control.schema_gate.read().await;
+                    resolve_tbl(&rt, &target).await?
+                };
+                let compiled_join = join_scan.as_ref().map(|js| js.compile(&schema)).transpose()?;
+                let stream_deadline = std::time::Instant::now() + Duration::from_secs(300);
                 let (mut out_rows, mut out_bytes, mut last_key) = (Vec::<Row>::new(), 0usize, Bytes::new()); loop {
-                    let (page, next) = scan_row_page(store, &schema, ten.tenant_id, rts, cursor.clone(), None, None).await?;
-                    let filtered = match join_scan { Some(ref js) => js.apply(&schema, page)?, None => page };
+                    if tx.is_closed() { return Ok(()); }
+                    if std::time::Instant::now() >= stream_deadline {
+                        return Err(DbError::QueryLimitExceeded("gRPC scan_stream deadline exceeded".into()));
+                    }
+                    let (page, next) = {
+                        let _sr = rt.control.schema_gate.read().await;
+                        scan_row_page(store, &schema, ten.tenant_id, rts, cursor.clone(), None, None).await?
+                    };
+                    let filtered = match compiled_join { Some(ref cj) => cj.apply(page)?, None => page };
                     if let Some(ref nk) = next { last_key = nk.clone(); }
                     for r in filtered { out_bytes = out_bytes.saturating_add(simpledb_sql::qos::approx_row_bytes(&r) as usize); out_rows.push(r); }
                     let done = next.is_none(); if done && rt.role == NodeRole::Primary {
                         if state.is_primary_fenced(&rt) { return Err(crate::busy_err("primary fenced")); }
-                        rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?;
+                        rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(rts.min(store.visible_lsn())).await?;
                     }
                     if done || out_bytes >= chunk_target {
-                        if !done && rt.role == NodeRole::Primary { store.ensure_external_read_durable(store.visible_lsn()).await?; }
                         let rows_bincode = bincode_encode(&out_rows).map_err(|s| DbError::Internal(s.to_string()))?; out_rows.clear(); out_bytes = 0;
                         let frame = RowChunkFrame { rows_bincode, last_key: if done { Bytes::new() } else { last_key.clone() }, done, error_bincode: Bytes::new() };
                         if tx.send(Ok(frame)).await.is_err() { return Ok(()); }
@@ -127,22 +143,31 @@ impl DistDataService for DistDataSvc {
         if rt.role != NodeRole::Primary { return Err(Status::failed_precondition("LoadStream requires Primary node")); }
         if self.state.is_primary_fenced(&rt) { return Err(Status::unavailable("primary fenced — retry")); }
         if let Some(p) = &rt.primary_storage { p.wait_for_wal_progress().await; }
-        let (mut stream, mut cached_schema, mut rows_loaded, mut high_ts, mut sealed) = (request.into_inner(), None::<TableSchema>, 0u64, 0u64, false);
-        let (_snap_pin, _sr) = (rt.sql.txn_manager().pin_read_snapshot(), rt.control.schema_gate.read().await);
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if !sealed && chunk.ddl_job_id > 0 {
-                crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), chunk.ddl_job_id, true).await.map_err(db_err_to_status)?;
-                sealed = true;
-            }
+        let (mut stream, mut cached_schema, mut rows_loaded, mut high_ts, mut sealed_job_id) = (request.into_inner(), None::<TableSchema>, 0u64, 0u64, 0u64);
+        let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+                Ok(Some(res)) => res?,
+                Ok(None) => break,
+                Err(_) => return Err(Status::deadline_exceeded("LoadStream chunk read timed out")),
+            };
+            if self.state.is_primary_fenced(&rt) { return Err(Status::unavailable("primary fenced — retry")); }
             if !chunk.schema_bincode.is_empty() {
                 cached_schema = Some(bincode_decode_rpc(&chunk.schema_bincode).map_err(db_err_to_status)?);
             }
             let Some(ref schema) = cached_schema else {
                 return Err(Status::invalid_argument("first LoadChunkFrame must include TableSchema"));
             };
+            if chunk.ddl_job_id > 0 && sealed_job_id != 0 && chunk.ddl_job_id != sealed_job_id {
+                return Err(Status::invalid_argument("inconsistent ddl_job_id across LoadStream chunks"));
+            }
             let rows: Vec<Row> = bincode_decode_rpc(&chunk.rows_bincode).map_err(db_err_to_status)?;
             if rows.is_empty() { continue; }
+            let _sr = rt.control.schema_gate.read().await;
+            if sealed_job_id == 0 && chunk.ddl_job_id > 0 {
+                crate::dist_control::seal_ddl(rt.sql.storage().as_ref(), chunk.ddl_job_id, true).await.map_err(db_err_to_status)?;
+                sealed_job_id = chunk.ddl_job_id;
+            }
             let ten = resolve_tenant(&rt, &chunk.tenant_slug).await.map_err(db_err_to_status)?;
             let target_cell = if chunk.cell_id.is_empty() { self.state.cell_id.as_str() } else { chunk.cell_id.as_str() };
             let eff_start = chunk.start_ts.max(high_ts);
@@ -161,6 +186,7 @@ struct ReplicationSvc { state: Arc<AppState> }
 impl ReplicationService for ReplicationSvc {
     type SubscribeWalStream = BoxStream<WalPushFrame>;
     async fn subscribe_wal(&self, request: Request<ReplSubscribeReq>) -> Result<Response<Self::SubscribeWalStream>, Status> {
+        verify_wire_version(request.metadata())?;
         verify_internal_token(&self.state, extract_internal_token(request.metadata())).map_err(db_err_to_status)?;
         let rt = self.state.current_runtime();
         let Some(primary) = rt.primary_storage.clone() else { return Err(Status::failed_precondition("node is not Primary")); };
@@ -173,7 +199,12 @@ impl ReplicationService for ReplicationSvc {
                 let maybe_frames: Option<Vec<WalPushFrame>> = tokio::select! {
                     biased; _ = wait_shutdown(&mut sd) => None, item = wal_rx.next() => match item {
                         None => None, Some(Ok(ev)) => {
-                            let h = *hint_rx.borrow(); Some(match ev.inline_wal_bytes {
+                            let h = *hint_rx.borrow();
+                            // Phase E2: When WAL payload exceeds inline SSE threshold (256 KiB), pull
+                            // it directly from Primary's in-memory WAL ring buffer and stream it in
+                            // 256 KiB gRPC chunks instead of forcing Replicas back to S3.
+                            let raw_opt = ev.inline_wal_bytes.or_else(|| (ev.wal_seq > 0).then(|| primary.get_wal_from_ring(ev.wal_seq)).flatten());
+                            Some(match raw_opt {
                                 Some(raw) if raw.len() > WAL_CHUNK_BYTES => {
                                     let total = raw.len().div_ceil(WAL_CHUNK_BYTES) as u32; (0..total).map(|idx| {
                                         let lo = (idx as usize) * WAL_CHUNK_BYTES;
@@ -207,6 +238,7 @@ pub fn build_cell_grpc_router(state: Arc<AppState>) -> axum::Router {
 #[tonic::async_trait]
 pub trait TsoBackend: Send + Sync + 'static {
     fn check_auth(&self, given: Option<&str>) -> Result<(), Status>;
+    fn try_alloc_batch_fast(&self, _count: u32) -> Option<DbResult<(simpledb_common::GlobalTs, u32)>> { None }
     async fn alloc_batch(&self, count: u32) -> DbResult<(simpledb_common::GlobalTs, u32)>;
     async fn advance_min_ts(&self, min_ts: u64) -> DbResult<()>;
 }
@@ -229,18 +261,51 @@ struct GenericTsoSvc<B>(Arc<B>);
 impl<B: TsoBackend> TsoService for GenericTsoSvc<B> {
     type StreamTsoStream = BoxStream<TsoBatchResp>;
     async fn stream_tso(&self, request: Request<Streaming<TsoBatchReq>>) -> Result<Response<Self::StreamTsoStream>, Status> {
+        verify_wire_version(request.metadata())?;
         self.0.check_auth(extract_internal_token(request.metadata()))?; let (mut inbound, backend) = (request.into_inner(), self.0.clone());
-        let (tx, rx) = mpsc::channel::<Result<TsoBatchResp, Status>>(64); tokio::spawn(async move {
+        let (tx, rx) = mpsc::channel::<Result<TsoBatchResp, Status>>(64);
+        let slow_sem = Arc::new(tokio::sync::Semaphore::new(16));
+        tokio::spawn(async move {
             while let Some(Ok(req)) = inbound.next().await {
-                let resp = match req.op {
-                    Some(tso_batch_req::Op::AllocCount(c)) => match backend.alloc_batch(c.clamp(1, 65_536)).await {
-                        Ok((ts, count)) => TsoBatchResp { req_id: req.req_id, ts: ts.as_u64(), count, error: String::new(), error_code: 0 },
-                        Err(e) => tso_err(req.req_id, e),
-                    }, Some(tso_batch_req::Op::AdvanceMinTs(min_ts)) => match backend.advance_min_ts(min_ts).await {
-                        Ok(()) => TsoBatchResp { req_id: req.req_id, ts: min_ts, count: 0, error: String::new(), error_code: 0 },
-                        Err(e) => tso_err(req.req_id, e),
-                    }, None => TsoBatchResp { req_id: req.req_id, ts: 0, count: 0, error: "empty TsoBatchReq op".into(), error_code: 400 },
-                }; if tx.send(Ok(resp)).await.is_err() { break; }
+                match req.op {
+                    Some(tso_batch_req::Op::AllocCount(c)) => {
+                        let clamped = c.clamp(1, 65_536);
+                        if let Some(fast) = backend.try_alloc_batch_fast(clamped) {
+                            let resp = match fast {
+                                Ok((ts, count)) => TsoBatchResp { req_id: req.req_id, ts: ts.as_u64(), count, error: String::new(), error_code: 0 },
+                                Err(e) => tso_err(req.req_id, e),
+                            };
+                            if tx.send(Ok(resp)).await.is_err() { break; }
+                        } else {
+                            let Ok(permit) = slow_sem.clone().acquire_owned().await else { break; };
+                            let (b, tx_c, req_id) = (backend.clone(), tx.clone(), req.req_id);
+                            tokio::spawn(async move {
+                                let _p = permit;
+                                let resp = match b.alloc_batch(clamped).await {
+                                    Ok((ts, count)) => TsoBatchResp { req_id, ts: ts.as_u64(), count, error: String::new(), error_code: 0 },
+                                    Err(e) => tso_err(req_id, e),
+                                };
+                                let _ = tx_c.send(Ok(resp)).await;
+                            });
+                        }
+                    }
+                    Some(tso_batch_req::Op::AdvanceMinTs(min_ts)) => {
+                        let Ok(permit) = slow_sem.clone().acquire_owned().await else { break; };
+                        let (b, tx_c, req_id) = (backend.clone(), tx.clone(), req.req_id);
+                        tokio::spawn(async move {
+                            let _p = permit;
+                            let resp = match b.advance_min_ts(min_ts).await {
+                                Ok(()) => TsoBatchResp { req_id, ts: min_ts, count: 0, error: String::new(), error_code: 0 },
+                                Err(e) => tso_err(req_id, e),
+                            };
+                            let _ = tx_c.send(Ok(resp)).await;
+                        });
+                    }
+                    None => {
+                        let resp = TsoBatchResp { req_id: req.req_id, ts: 0, count: 0, error: "empty TsoBatchReq op".into(), error_code: 400 };
+                        if tx.send(Ok(resp)).await.is_err() { break; }
+                    }
+                }
             }
         }); Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -254,6 +319,7 @@ struct StandaloneTsoBackend { server: Arc<TsoServer>, admin_token: Option<String
 #[tonic::async_trait]
 impl TsoBackend for StandaloneTsoBackend {
     fn check_auth(&self, given: Option<&str>) -> Result<(), Status> { verify_tso_token(self.admin_token.as_deref(), self.auth_enabled, given) }
+    fn try_alloc_batch_fast(&self, count: u32) -> Option<DbResult<(simpledb_common::GlobalTs, u32)>> { self.server.try_allocate_batch_fast(count) }
     async fn alloc_batch(&self, count: u32) -> DbResult<(simpledb_common::GlobalTs, u32)> { self.server.allocate_batch(count).await }
     async fn advance_min_ts(&self, min_ts: u64) -> DbResult<()> { self.server.advance_durable(simpledb_common::GlobalTs(min_ts)).await }
 }

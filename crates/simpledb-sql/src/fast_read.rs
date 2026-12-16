@@ -76,10 +76,24 @@ impl<'a> FastMemGuard<'a> {
             let (s, o) = (&self.3.tenant_slug, cur.saturating_add(d));
             let m = format!("tenant '{s}' working memory quota exceeded ({o} > {mt} bytes)"); return Err(lim_err(m));
         }
+        if let Some(gb) = self.1.global_budget() && !gb.try_reserve_sql(d) {
+            ctr.fetch_sub(d, AcqRel);
+            return Err(lim_err(format!(
+                "node global SQL memory budget exceeded ({} + {d} > {} bytes)",
+                gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
+            )));
+        }
         self.0[3] = self.0[3].saturating_add(d); Ok(())
     }
 }
-impl Drop for FastMemGuard<'_> { fn drop(&mut self) { if self.0[3] > 0 && let Some(c) = &self.2 { c.fetch_sub(self.0[3], AcqRel); } } }
+impl Drop for FastMemGuard<'_> {
+    fn drop(&mut self) {
+        if self.0[3] > 0 {
+            if let Some(c) = &self.2 { c.fetch_sub(self.0[3], AcqRel); }
+            if let Some(gb) = self.1.global_budget() { gb.release_sql(self.0[3]); }
+        }
+    }
+}
 struct ResolvedCacheEntry(TenantId, String, u64, ResolvedPlan);
 struct TableScan(String, TableId, DataType, usize, Vec<usize>, Vec<bool>, bool, Vec<ColumnMeta>);
 struct CovMeta(String, TableId, u32, usize, Vec<Option<usize>>, Vec<ColumnMeta>);

@@ -35,7 +35,7 @@ impl<K: Eq + Hash + Clone> Inflight<K> {
 }
 #[derive(Debug, Clone, Copy)]
 struct SlabLoc { seg_idx: u32, seg_gen: u64, offset: u64, payload_len: u32 }
-struct SlabSegment { file: Arc<File>, generation: AtomicU64, io_lock: SyncRwLock<()> }
+struct SlabSegment { file: Arc<File>, generation: AtomicU64, io_lock: SyncRwLock<()>, keys: SyncMutex<Vec<BlockCacheKey>> }
 struct SlabWriterState { active_seg: usize, write_pos: u64, next_seq: u64 }
 pub(crate) struct SlabL2Cache {
     dir: PathBuf, seg_size: u64, segments: Vec<SlabSegment>,
@@ -53,7 +53,7 @@ impl SlabL2Cache {
         let seg_size = (cap / 4).clamp(256 << 10, SLAB_DEFAULT_SEG_BYTES); let seg_count = (cap / seg_size).clamp(2, 8192) as usize;
         let mut segments = Vec::with_capacity(seg_count); for idx in 0..seg_count {
             let file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(dir.join(format!("seg_{idx:04}.cache"))).ok()?;
-            segments.push(SlabSegment { file: Arc::new(file), generation: AtomicU64::new(1), io_lock: SyncRwLock::new(()) });
+            segments.push(SlabSegment { file: Arc::new(file), generation: AtomicU64::new(1), io_lock: SyncRwLock::new(()), keys: SyncMutex::new(Vec::new()) });
         }
         let slab = Arc::new(Self {
             dir, seg_size, segments, writer: SyncMutex::new(SlabWriterState { active_seg: 0, write_pos: 0, next_seq: 1 }),
@@ -90,7 +90,9 @@ impl SlabL2Cache {
                 if seg.file.read_exact_at(&mut payload, pos + SLAB_REC_HDR_LEN as u64).is_err() { break; }
                 let mut h = crc32fast::Hasher::new(); h.update(&hdr[8..36]); h.update(&payload); if h.finalize() != expected_crc { break; }
                 let loc = SlabLoc { seg_idx: idx as u32, seg_gen: seg.generation.load(ACQ), offset: pos, payload_len };
-                if let Some(prev) = self.index.insert(BlockCacheKey { sst_id, offset: blk_off }, loc) { self.resident_bytes.fetch_sub(prev.payload_len as u64, RLX); }
+                let bkey = BlockCacheKey { sst_id, offset: blk_off };
+                if let Some(prev) = self.index.insert(bkey, loc) { self.resident_bytes.fetch_sub(prev.payload_len as u64, RLX); }
+                seg.keys.lock().push(bkey);
                 self.resident_bytes.fetch_add(payload_len as u64, RLX); pos += rec_len;
             }
             if pos < file_len { let _ = seg.file.set_len(pos); }
@@ -127,19 +129,27 @@ impl SlabL2Cache {
             if w.write_pos + rec_len > self.seg_size {
                 let next_seg = (w.active_seg + 1) % self.segments.len(); let seg = &self.segments[next_seg];
                 let _wg = seg.io_lock.write(); let old_gen = seg.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let old_keys = std::mem::take(&mut *seg.keys.lock());
                 let seq = w.next_seq; w.next_seq = w.next_seq.saturating_add(1); if !Self::write_seg_hdr(&seg.file, seq) { return; }
-                (w.active_seg, w.write_pos, recycled) = (next_seg, SLAB_SEG_HDR_LEN, Some((next_seg as u32, old_gen)));
+                (w.active_seg, w.write_pos, recycled) = (next_seg, SLAB_SEG_HDR_LEN, Some((next_seg as u32, old_gen, old_keys)));
             }
             let (seg, off) = (&self.segments[w.active_seg], w.write_pos); w.write_pos += rec_len;
             (w.active_seg as u32, seg.generation.load(ACQ), off, recycled)
-        }; if let Some((ev_seg, old_gen)) = evicted_seg {
+        }; if let Some((ev_seg, old_gen, old_keys)) = evicted_seg {
+            // Phase E2: Evict ONLY the recycled segment's keys in O(segment_keys) instead of
+            // global `DashMap::retain` STW across the entire 64 GiB L2 index.
             let mut freed = 0u64;
-            self.index.retain(|_, loc| { let d = loc.seg_idx == ev_seg && loc.seg_gen <= old_gen; if d { freed += loc.payload_len as u64; } !d });
+            for k in old_keys {
+                if let Some((_, loc)) = self.index.remove_if(&k, |_, loc| loc.seg_idx == ev_seg && loc.seg_gen <= old_gen) {
+                    freed += loc.payload_len as u64;
+                }
+            }
             if freed > 0 { self.resident_bytes.fetch_sub(freed, RLX); }
         }
         let seg = &self.segments[seg_idx as usize]; let _rg = seg.io_lock.read();
         if seg.generation.load(ACQ) == seg_gen && seg.file.write_all_at(&frame, offset).is_ok() {
             if let Some(prev) = self.index.insert(key, SlabLoc { seg_idx, seg_gen, offset, payload_len: payload.len() as u32 }) { self.resident_bytes.fetch_sub(prev.payload_len as u64, RLX); }
+            seg.keys.lock().push(key);
             self.resident_bytes.fetch_add(payload.len() as u64, RLX);
         }
     }

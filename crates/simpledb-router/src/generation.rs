@@ -96,28 +96,46 @@ impl DistributedRuntime {
                 }
                 if !batches.is_empty() {
                     let base = self.cell_pool(&cid)?.primary().url.clone();
-                    let mut frames = Vec::with_capacity(batches.len());
-                    for (idx, b) in batches.iter().enumerate() {
-                        frames.push(simpledb_proto::LoadChunkFrame {
-                            ddl_job_id: job_id,
-                            tenant_slug: slug.to_owned(),
-                            db_name: String::new(),
-                            start_ts: start,
-                            schema_bincode: if idx == 0 { schema_bin.clone() } else { Bytes::new() },
-                            rows_bincode: Bytes::from(bincode::serialize(b).map_err(int_err)?),
-                            cell_id: cid.clone(),
+                    if let Some((ep, ch)) = self.grpc.try_connect_origin(&base).await {
+                        // Stream batches lazily one frame at a time without double-buffering `batches` + `frames`.
+                        let (tx, rx) = tokio::sync::mpsc::channel(4);
+                        let sent_any = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let (sa, slug_s, cid_s, sbin) = (sent_any.clone(), slug.to_owned(), cid.clone(), schema_bin.clone());
+                        let enc_batches = std::mem::take(&mut batches);
+                        let enc_task = tokio::spawn(async move {
+                            for (idx, b) in enc_batches.into_iter().enumerate() {
+                                let rows_bincode = Bytes::from(bincode::serialize(&b).map_err(int_err)?);
+                                let frame = simpledb_proto::LoadChunkFrame {
+                                    ddl_job_id: job_id,
+                                    tenant_slug: slug_s.clone(),
+                                    db_name: String::new(),
+                                    start_ts: start,
+                                    schema_bincode: if idx == 0 { sbin.clone() } else { Bytes::new() },
+                                    rows_bincode,
+                                    cell_id: cid_s.clone(),
+                                };
+                                if tx.send(frame).await.is_err() { break; }
+                                sa.store(true, Ordering::Release);
+                            }
+                            Ok::<_, DbError>(())
                         });
-                    }
-                    if let Some(summary) = self
-                        .grpc
-                        .load_stream(&base, self.internal_token.as_deref(), frames, Duration::from_secs(60))
-                        .await?
-                    {
-                        bail_if!(
-                            summary.rows_loaded != total_rows || summary.high_commit_ts <= start,
-                            cor_err("invalid gRPC LoadStream generation result")
-                        );
-                        return Ok(summary.high_commit_ts);
+                        let res = self
+                            .grpc
+                            .load_stream_with_channel(&base, &ep, ch, self.internal_token.as_deref(), rx, sent_any, Duration::from_secs(60))
+                            .await;
+                        let enc_res = enc_task.await.map_err(|e| int_err(format!("LoadStream encoder panicked: {e}")))?;
+                        match res {
+                            Ok(Some(summary)) => {
+                                enc_res?;
+                                bail_if!(
+                                    summary.rows_loaded != total_rows || summary.high_commit_ts <= start,
+                                    cor_err("invalid gRPC LoadStream generation result")
+                                );
+                                return Ok(summary.high_commit_ts);
+                            }
+                            Ok(None) => return Err(crate::busy_err("gRPC LoadStream unsupported; retry generation load")),
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 let mut high = start;

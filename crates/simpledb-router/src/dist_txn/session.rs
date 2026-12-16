@@ -19,6 +19,38 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
+/// RAII cleanup guard ensuring acquired in-memory pessimistic locks are always released even if
+/// the caller future is cancelled (timeout or client disconnect).
+struct PessLockDropGuard {
+    rt: Arc<DistributedRuntime>,
+    start_ts: u64,
+    locks: Vec<(TableTarget, String, Vec<Bytes>)>,
+}
+impl PessLockDropGuard {
+    fn new(rt: Arc<DistributedRuntime>, start_ts: u64) -> Self {
+        Self { rt, start_ts, locks: Vec::new() }
+    }
+    fn push(&mut self, item: (TableTarget, String, Vec<Bytes>)) {
+        self.locks.push(item);
+    }
+    fn is_empty(&self) -> bool { self.locks.is_empty() }
+    async fn release(mut self) {
+        let locks = std::mem::take(&mut self.locks);
+        if !locks.is_empty() {
+            self.rt.release_pessimistic_locks(self.start_ts, locks).await;
+        }
+    }
+}
+impl Drop for PessLockDropGuard {
+    fn drop(&mut self) {
+        let locks = std::mem::take(&mut self.locks);
+        if !locks.is_empty() && let Ok(h) = tokio::runtime::Handle::try_current() {
+            let (rt, start_ts) = (self.rt.clone(), self.start_ts);
+            h.spawn(async move { rt.release_pessimistic_locks(start_ts, locks).await; });
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DistTxSession {
     pub tx_id: String,
@@ -338,26 +370,31 @@ impl DistributedRuntime {
             }
             for plan in &plans { self.check_copy_plan(guard, plan)?; }
         }
-        let preferred = plans.iter().find_map(crate::replay::preferred_cell);
-        let replay = |ts, aff| Some(build_batch_resp(plans.len(), vec![((0..plans.len()).collect(), aff)], ts, started));
-        // Phase 2.4: Acquire canonical-order in-memory pessimistic locks for hot point-PK batches
-        // (0 WAL RTT, FIFO wait queue, zero global write_turn bottleneck).
+        let plans_len = plans.len();
+        let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
+        // Phase 2.4 + D1: Acquire canonical-order in-memory pessimistic locks for hot point-PK
+        // batches with RAII cancel-safe release and automatic StalePartitionEpoch replanning.
         type PointPkMap = BTreeMap<(String, String, String), (TableTarget, u32, Vec<Bytes>)>;
-        let mut point_pks: PointPkMap = BTreeMap::new();
-        for p in &plans {
-            if let DistributedPlan::DistributedDml { meta, targets, pk_logical_key: Some(lk), .. } = p && targets.len() == 1 {
-                let pl = &targets[0];
-                let e = point_pks
-                    .entry((pl.cell_id.clone(), meta.db_name.clone(), meta.schema.name.clone()))
-                    .or_insert_with(|| (meta_target(meta), pl.partition_id, Vec::new()));
-                e.2.push(lk.clone());
+        let extract_point_pks = |ps: &[DistributedPlan]| -> PointPkMap {
+            let mut m: PointPkMap = BTreeMap::new();
+            for p in ps {
+                if let DistributedPlan::DistributedDml { meta, targets, pk_logical_key: Some(lk), .. } = p && targets.len() == 1 {
+                    let pl = &targets[0];
+                    let e = m
+                        .entry((pl.cell_id.clone(), meta.db_name.clone(), meta.schema.name.clone()))
+                        .or_insert_with(|| (meta_target(meta), pl.partition_id, Vec::new()));
+                    e.2.push(lk.clone());
+                }
             }
-        }
+            m
+        };
+        let mut point_pks = extract_point_pks(&plans);
         for attempt in 0..=MAX_2PC_RETRIES {
             let sts = self.alloc_u64().await?;
             let _pin = self.pin_active_ts(sts);
+            let preferred: Option<String> = plans.iter().find_map(crate::replay::preferred_cell).map(str::to_owned);
             if let Some(k) = key {
-                match k.lookup(self, slug, sts, preferred).await {
+                match k.lookup(self, slug, sts, preferred.as_deref()).await {
                     Ok(Some((ts, aff))) => return Ok(replay(ts, aff)),
                     Ok(None) => {}
                     Err(DbError::ServerBusy(_)) if attempt < MAX_2PC_RETRIES => {
@@ -367,7 +404,7 @@ impl DistributedRuntime {
                     Err(e) => return Err(e),
                 }
             }
-            let (mut acquired_pess, mut retry) = (Vec::new(), false);
+            let (mut acquired_pess, mut retry, mut need_replan) = (PessLockDropGuard::new(self.clone(), sts), false, false);
             if let Some(((p_cid, _, _), (p_tgt, p_part, p_ks))) = point_pks.iter().next() {
                 let p_key = p_ks[0].clone();
                 for ((cid, db_n, tbl_n), (tgt, _, ks)) in &point_pks {
@@ -393,54 +430,81 @@ impl DistributedRuntime {
                         Ok(DistRpcResp::PessimisticLocked(locked)) => {
                             acquired_pess.push((tgt.clone(), cid.clone(), locked));
                         }
+                        Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => {
+                            retry = true;
+                            need_replan = true;
+                            break;
+                        }
                         Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::Deadlock | DbError::LockWaitTimeout)
                             if attempt < MAX_2PC_RETRIES =>
                         {
-                            self.release_pessimistic_locks(sts, std::mem::take(&mut acquired_pess)).await;
                             sleep_ms(((attempt as u64 + 1) * 2).min(16)).await;
                             retry = true;
                             break;
                         }
                         Err(e) => {
-                            self.release_pessimistic_locks(sts, std::mem::take(&mut acquired_pess)).await;
+                            acquired_pess.release().await;
                             return Err(e);
                         }
                         Ok(_) => {
-                            self.release_pessimistic_locks(sts, std::mem::take(&mut acquired_pess)).await;
+                            acquired_pess.release().await;
                             return Err(int_err("expected PessimisticLocked"));
                         }
                     }
                 }
             }
             if retry {
+                acquired_pess.release().await;
+                if need_replan {
+                    let _ = self.catalog.refresh().await;
+                    let next = plan_batch(&self.catalog)?;
+                    bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
+                    plans = next.into_iter().map(Option::unwrap).collect();
+                    if let Some(ctx) = auth_ctx {
+                        for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
+                    }
+                    for plan in &plans { self.check_copy_plan(guard, plan)?; }
+                    point_pks = extract_point_pks(&plans);
+                }
                 self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if !acquired_pess.is_empty() && let Some(k) = key {
                 let re_ts = self.alloc_u64().await?;
-                match k.lookup(self, slug, re_ts, preferred).await {
+                match k.lookup(self, slug, re_ts, preferred.as_deref()).await {
                     Ok(Some((ts, aff))) => {
-                        self.release_pessimistic_locks(sts, acquired_pess).await;
+                        acquired_pess.release().await;
                         return Ok(replay(ts, aff));
                     }
                     Ok(None) => {}
                     Err(DbError::ServerBusy(_)) if attempt < MAX_2PC_RETRIES => {
-                        self.release_pessimistic_locks(sts, acquired_pess).await;
+                        acquired_pess.release().await;
                         sleep_ms(((attempt as u64 + 1) * 4).min(20)).await;
                         continue;
                     }
                     Err(e) => {
-                        self.release_pessimistic_locks(sts, acquired_pess).await;
+                        acquired_pess.release().await;
                         return Err(e);
                     }
                 }
             }
             let stage_res = self.stage_and_commit((slug, db, sts), plans.clone(), key).await;
-            if !acquired_pess.is_empty() {
-                self.release_pessimistic_locks(sts, acquired_pess).await;
-            }
+            acquired_pess.release().await;
             match stage_res {
                 Ok((results, commit_lsn)) => return Ok(Some(batch_resp(results, commit_lsn, started))),
+                Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => {
+                    let _ = self.catalog.refresh().await;
+                    let next = plan_batch(&self.catalog)?;
+                    bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
+                    plans = next.into_iter().map(Option::unwrap).collect();
+                    if let Some(ctx) = auth_ctx {
+                        for p in &plans { crate::dist_exec::check_plan_rbac(ctx, p)?; }
+                    }
+                    for plan in &plans { self.check_copy_plan(guard, plan)?; }
+                    point_pks = extract_point_pks(&plans);
+                    self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::LockWaitTimeout)
                     if attempt < MAX_2PC_RETRIES =>
                 {

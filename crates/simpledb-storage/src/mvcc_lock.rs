@@ -151,14 +151,21 @@ impl PessimisticWaitState {
     fn wake_all(&mut self) { for q in self.queues.values() { for (_, _, n) in q { n.notify_one(); } } }
 }
 
-struct PessimisticWaitGuard<'a> { state: &'a parking_lot::Mutex<PessimisticWaitState>, key: &'a [u8], waiter_ts: u64, wid: u64 }
-impl Drop for PessimisticWaitGuard<'_> { fn drop(&mut self) { self.state.lock().unregister(self.key, self.waiter_ts, self.wid); } }
+struct PessimisticWaitGuard<'a> { state: &'a parking_lot::Mutex<PessimisticWaitState>, waiters: &'a AtomicUsize, key: &'a [u8], waiter_ts: u64, wid: u64 }
+impl Drop for PessimisticWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unregister(self.key, self.waiter_ts, self.wid);
+        self.waiters.fetch_sub(1, SC);
+    }
+}
 
-pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>);
+pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>, AtomicUsize);
 impl Default for CellLockTable { fn default() -> Self { Self::new() } }
 impl CellLockTable {
     def_fns! {
-        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default())) }
+        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default()), AtomicUsize::new(0)) }
+        #[inline] fn wake_key_if_waiting(&self, k: &[u8]) { if self.5.load(ACQ) > 0 { self.4.lock().wake_key(k); } }
+        #[inline] fn wake_all_if_waiting(&self) { if self.5.load(ACQ) > 0 { self.4.lock().wake_all(); } }
         fn latch_idx(k: &[u8]) -> usize { (fnv1a_64(k) as usize) & (TABLET_KEY_LATCH_SLOTS - 1) }
         fn key_tbl(k: &[u8]) -> (Tid, Tbl) { parse_lk(k).map_or((0, 0), |(t, b, _)| (t, b)) }
         fn tablet_latches(&self, kt: (Tid, Tbl)) -> Arc<TabletKeyLatches> { self.2.get(&kt).map(|s| s.value().clone()).unwrap_or_else(|| self.2.entry(kt).or_default().value().clone()) }
@@ -171,11 +178,11 @@ impl CellLockTable {
         pub fn set_persisted_read_ts_floor(&self, ts: u64) { self.3.fetch_max(ts.min(u64::MAX - 3), SC); }
         pub fn len(&self) -> usize { self.0.iter().map(|e| e.1.load(SC)).sum() }
         pub fn is_empty(&self) -> bool { self.len() == 0 }
-        pub fn clear(&self) { self.0.clear(); self.4.lock().wake_all(); }
-        pub fn clear_table(&self, tid: Tid, tbl: Tbl) { self.0.remove(&(tid, tbl)); self.2.remove_if(&(tid, tbl), |_, v| Arc::strong_count(v) == 1); self.4.lock().wake_all(); }
+        pub fn clear(&self) { self.0.clear(); self.wake_all_if_waiting(); }
+        pub fn clear_table(&self, tid: Tid, tbl: Tbl) { self.0.remove(&(tid, tbl)); self.2.remove_if(&(tid, tbl), |_, v| Arc::strong_count(v) == 1); self.wake_all_if_waiting(); }
         pub fn clear_tenant(&self, tid: Tid) {
             self.0.retain(|&(t, _), s| if t == tid { s.0.write().clear(); s.1.store(0, SC); false } else { true });
-            self.2.retain(|&(t, _), v| t != tid || Arc::strong_count(v) > 1); self.4.lock().wake_all();
+            self.2.retain(|&(t, _), v| t != tid || Arc::strong_count(v) > 1); self.wake_all_if_waiting();
         }
         pub fn get_lock(&self, k: &[u8]) -> Option<Arc<Ml>> { self.nonempty_shard(Self::key_tbl(k))?.0.read().locks.get(k).map(|(l, _)| l.clone()) }
         pub fn is_lock_persisted(&self, k: &[u8], sts: u64) -> bool { self.nonempty_shard(Self::key_tbl(k)).and_then(|s| s.0.read().locks.get(k).map(|(l, p)| l.start_ts == sts && *p)).unwrap_or(false) }
@@ -196,10 +203,12 @@ impl CellLockTable {
                             }
                             let rem = dl.saturating_duration_since(Instant::now());
                             if rem.is_zero() { return Err(if cur.lock_type == LockKind::Pessimistic { E::LockWaitTimeout } else { cur.key_locked_err(now) }); }
-                            let (wid, notify) = self.4.lock().register(&k, lock.start_ts, cur.start_ts)?; (wid, notify, rem)
+                            let (wid, notify) = self.4.lock().register(&k, lock.start_ts, cur.start_ts)?;
+                            self.5.fetch_add(1, SC);
+                            (wid, notify, rem)
                         }
                     }
-                }; let _wait_guard = PessimisticWaitGuard { state: &self.4, key: &k, waiter_ts: lock.start_ts, wid };
+                }; let _wait_guard = PessimisticWaitGuard { state: &self.4, waiters: &self.5, key: &k, waiter_ts: lock.start_ts, wid };
                 let fut = notify.notified(); tokio::pin!(fut);
                 fut.as_mut().enable(); if shard.0.read().locks.get(&k).is_some_and(|(cur, _)| cur.start_ts != lock.start_ts) {
                     let _ = tokio::time::timeout(rem.min(ms(50)), fut).await;
@@ -210,7 +219,7 @@ impl CellLockTable {
             let mut n = 0usize; for k in ks {
                 let Some(s) = self.0.get(&Self::key_tbl(k)) else { continue };
                 let removed = { let mut g = s.0.write(); g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && l.lock_type == LockKind::Pessimistic && !*p) && g.remove(k).is_some() };
-                if removed { s.1.fetch_sub(1, SC); self.4.lock().wake_key(k); n += 1; }
+                if removed { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); n += 1; }
             }
             n
         }
@@ -255,7 +264,7 @@ impl CellLockTable {
         pub fn remove_if_owned(&self, k: &[u8], sts: u64) -> Option<Arc<Ml>> {
             let s = self.0.get(&Self::key_tbl(k))?; let mut g = s.0.write();
             ret_if!(!g.locks.get(k).is_some_and(|(l, _)| l.start_ts == sts), None); let rm = g.remove(k).map(|(l, _)| l);
-            drop(g); when!(rm.is_some() => s.1.fetch_sub(1, SC); self.4.lock().wake_key(k)); rm
+            drop(g); when!(rm.is_some() => s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k)); rm
         }
         pub fn prune_expired_in_memory_pessimistic(&self, now: u64) -> usize {
             let mut pruned = Vec::new(); for s in self.0.iter() {
@@ -264,7 +273,7 @@ impl CellLockTable {
                 let expired: Vec<B> = g.locks.iter().filter(|(_, (l, p))| !*p && l.lock_type == LockKind::Pessimistic && l.is_expired(now)).map(|(k, _)| k.clone()).collect();
                 for k in expired { if g.remove(&k).is_some() { s.1.fetch_sub(1, SC); pruned.push(k); } }
             }
-            if !pruned.is_empty() { let mut w = self.4.lock(); for k in &pruned { w.wake_key(k); } }
+            if !pruned.is_empty() && self.5.load(ACQ) > 0 { let mut w = self.4.lock(); for k in &pruned { w.wake_key(k); } }
             pruned.len()
         }
         pub fn expired_locks(&self, now: u64) -> Vec<(B, Arc<Ml>)> {
@@ -311,7 +320,7 @@ impl CellLockTable {
         pub fn remove_unpersisted_if_owned(&self, kt: (Tid, Tbl), k: &[u8], sts: u64) -> bool {
             let Some(s) = self.nonempty_shard(kt) else { return false };
             let removed = { let mut g = s.0.write(); g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && !*p) && g.remove(k).is_some() };
-            if removed { s.1.fetch_sub(1, SC); self.4.lock().wake_key(k); }
+            if removed { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); }
             removed
         }
         pub fn try_insert_tentative(&self, k: B, mut lock: Ml) -> Result<Option<Option<LockSlot>>, Arc<Ml>> {
@@ -327,12 +336,12 @@ impl CellLockTable {
             let s = some_or!(self.0.get(&Self::key_tbl(k)) => return); let removed = {
                 let mut g = s.0.write(); if !g.locks.get(k).is_some_and(|(l, p)| l.start_ts == sts && !*p) { return; }
                 match prev { Some(old) => { g.replace_existing(k, old); false } None => { when!(g.remove(k).is_some() => _ = s.1.fetch_sub(1, SC)); true } }
-            }; when!(removed => self.4.lock().wake_key(k));
+            }; when!(removed => self.wake_key_if_waiting(k));
         }
         pub fn apply_wal_lock_op(&self, k: &[u8], val: Option<&B>) {
             let kt = Self::key_tbl(k); match val {
                 Some(raw) => if let Ok(l) = Ml::decode(raw) { let s = self.shard(kt); s.1.fetch_add(1, SC); when!(s.0.write().insert(B::copy_from_slice(k), (Arc::new(l), true)).is_some() => s.1.fetch_sub(1, SC)); },
-                None => if let Some(s) = self.0.get(&kt) && s.0.write().remove(k).is_some() { s.1.fetch_sub(1, SC); self.4.lock().wake_key(k); },
+                None => if let Some(s) = self.0.get(&kt) && s.0.write().remove(k).is_some() { s.1.fetch_sub(1, SC); self.wake_key_if_waiting(k); },
             }
         }
     }

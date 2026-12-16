@@ -30,7 +30,7 @@ def_struct! {
 use {BlockIndexEntry as Bie, BuiltSst as Bs, DecodedBlock as Db, SstFooterMeta as Sfm};
 def_struct! {
     #[derive(Default)]
-    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>);
+    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool);
 }
 impl SstBuilder {
     def_fns! {
@@ -41,7 +41,18 @@ impl SstBuilder {
         pub fn is_empty(&self) -> bool { self.11 == 0 }
         pub fn add(&mut self, ik: B, val: Ev) -> R<()> {
             let (uk, ts) = decode_mvcc_key(&ik)?; self.7.get_or_insert_with(|| B::copy_from_slice(uk));
-            when!(self.11 == 0 || self.8 != uk => self.6.push(crate::bloom::double_hash(uk)); self.8.clear(); self.8.extend_from_slice(uk));
+            when!(self.11 == 0 || self.8 != uk => {
+                self.6.push(crate::bloom::double_hash(uk));
+                if simpledb_common::codec::is_mvcc_write_key(uk) {
+                    let pfx = &uk[..uk.len() - 8];
+                    let prev_same = simpledb_common::codec::is_mvcc_write_key(&self.8) && &self.8[..self.8.len() - 8] == pfx;
+                    if !prev_same {
+                        self.6.push(crate::bloom::double_hash(pfx));
+                    }
+                    self.13 = true;
+                }
+                self.8.clear(); self.8.extend_from_slice(uk);
+            });
             (self.9, self.10, self.11) = (self.9.min(ts), self.10.max(ts), self.11 + 1);
             if let Some((tid, tb)) = tenant_data_entry_bytes(uk, &val) { *self.12.entry(tid).or_insert(0) += tb; }
             else if let Some(tid) = extract_tenant_id(uk) { self.12.entry(tid).or_insert(0); }
@@ -65,7 +76,7 @@ impl SstBuilder {
         }
         pub fn finish(mut self) -> R<Bs> {
             bail_if!(self.11 == 0, int_err("cannot finish empty SSTable")); self.flush_block();
-            let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes(self.6.into_iter(), self.1).encode();
+            let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes_with_prefix(self.6.into_iter(), self.1, self.13).encode();
             let idx = bincode::serialize(&self.5).map_err(|e| int_err(format!("sst index: {e}")))?;
             let bounds = SstBounds { min_user_key: self.7.unwrap_or_default(), max_user_key: B::from(self.8), min_ts: self.9, max_ts: self.10, entry_count: self.11 };
             let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?; let mut f = BytesMut::with_capacity(FOOTER_LEN);
@@ -125,12 +136,30 @@ impl SstSeq {
         }
     }
 }
-def_struct! { pub struct SstCursor(Option<SstReader>, usize, Option<B>, Option<B>, Option<Arc<Db>>, usize, Option<Box<SstSeq>>); }
+const COMPACT_PREFETCH_BLOCKS: usize = 4;
+struct CursorPrefetch {
+    bypass_cache: bool,
+    queue: std::collections::VecDeque<(usize, tokio::task::JoinHandle<R<Arc<Db>>>)>,
+}
+impl CursorPrefetch {
+    fn normal() -> Self { Self { bypass_cache: false, queue: std::collections::VecDeque::new() } }
+    fn bypass() -> Self { Self { bypass_cache: true, queue: std::collections::VecDeque::new() } }
+    fn clear(&mut self) {
+        for (_, h) in self.queue.drain(..) { h.abort(); }
+    }
+}
+impl Drop for CursorPrefetch {
+    fn drop(&mut self) { self.clear(); }
+}
+def_struct! { pub struct SstCursor(Option<SstReader>, usize, Option<B>, Option<B>, Option<Arc<Db>>, usize, Option<Box<SstSeq>>, CursorPrefetch); }
 impl SstCursor {
     def_fns! {
         pub(crate) fn concat(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>) -> Self {
+            Self::concat_with_bypass(st, ca, sm, ssts, r, false)
+        }
+        pub(crate) fn concat_with_bypass(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>, bypass: bool) -> Self {
             let rng = r.map(|(s, e)| (B::copy_from_slice(s), B::copy_from_slice(e)));
-            Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))))
+            Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))), if bypass { CursorPrefetch::bypass() } else { CursorPrefetch::normal() })
         }
         pub fn peek(&self) -> Option<(&[u8], &Ev)> { self.4.as_ref()?.entries.get(self.5).map(|(k, v)| (k.as_ref(), v)) }
         pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
@@ -143,20 +172,56 @@ impl SstCursor {
             }
         }
         fn init_reader(&mut self, r: SstReader, range: Option<(&[u8], &[u8])>) {
+            self.7.clear();
             if let Some((s, e)) = range {
                 ret_if!(r.range_empty(s, e), ()); let bi = r.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, s, u64::MAX).is_gt());
                 (self.1, self.2, self.3) = (bi.saturating_sub(1), Some(B::copy_from_slice(s)), Some(B::copy_from_slice(e)));
             } else { (self.1, self.2, self.3) = (0, None, None); }
             self.0 = Some(r);
         }
+        fn schedule_prefetch(&mut self) {
+            if !self.7.bypass_cache { return; }
+            let Some(ref r) = self.0 else { return; };
+            let next_to_spawn = self.7.queue.back().map_or(self.1, |(idx, _)| idx + 1);
+            let mut bi = next_to_spawn;
+            while self.7.queue.len() < COMPACT_PREFETCH_BLOCKS {
+                let Some(bm) = r.0.index.get(bi).cloned() else { break; };
+                if let Some(ref e) = self.3 && !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() { break; }
+                let (sfm, st, ca) = (r.0.clone(), r.1.clone(), r.2.clone());
+                let h = tokio::spawn(async move { sfm.read_block_bypass(&st, &ca, &bm).await });
+                self.7.queue.push_back((bi, h));
+                bi += 1;
+            }
+        }
         async fn load_next(&mut self, skip: Option<&[u8]>) -> R<bool> {
             loop {
                 if let Some(bm) = self.0.as_ref().and_then(|r| r.0.index.get(self.1).cloned()) {
-                    when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => (self.0, self.6) = (None, None); return Ok(false));
-                    self.1 += 1; let r = self.0.as_ref().unwrap(); let dec = r.0.read_block(&r.1, &r.2, &bm, None).await?.0;
+                    when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => self.7.clear(); (self.0, self.6) = (None, None); return Ok(false));
+                    let cur_bi = self.1;
+                    self.1 += 1;
+                    let dec = if self.7.bypass_cache {
+                        let prefetched = if self.7.queue.front().is_some_and(|(idx, _)| *idx == cur_bi) {
+                            self.7.queue.pop_front().map(|(_, h)| h)
+                        } else {
+                            self.7.clear();
+                            None
+                        };
+                        self.schedule_prefetch();
+                        match prefetched {
+                            Some(h) => h.await.map_err(|e| int_err(format!("sst prefetch task: {e}")))??,
+                            None => {
+                                let r = self.0.as_ref().unwrap();
+                                r.0.read_block_bypass(&r.1, &r.2, &bm).await?
+                            }
+                        }
+                    } else {
+                        let r = self.0.as_ref().unwrap();
+                        r.0.read_block(&r.1, &r.2, &bm, None).await?.0
+                    };
                     self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt())); self.4 = Some(dec);
                     return Ok(true);
                 }
+                self.7.clear();
                 self.0 = None; let t = some_or!(self.6.as_deref_mut() => return Ok(false));
                 let rng = t.5.clone(); let nxt = t.next_open(|m| skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)).await?;
                 let r = some_or!(nxt => { self.6 = None; return Ok(false) });
@@ -233,6 +298,15 @@ impl Sfm {
                 let raw = st.get_range(&self.sst_path, e.offset, end).await?; let d = Arc::new(decode_data_block(&raw)?); Ok((d, Some(raw)))
             }).await
         }
+        /// Cache-bypassing block read for Compaction / PITR bulk scans: reuses L1 if already
+        /// resident, otherwise fetches from object storage WITHOUT polluting L1 or NVMe L2.
+        async fn read_block_bypass(&self, st: &Osc, ca: &Tc, e: &Bie) -> R<Arc<Db>> {
+            let key = Bck { sst_id: self.sst_id_num, offset: e.offset };
+            if let Some((dec, _)) = ca.get_block(key, None) { return Ok(dec); }
+            let end = e.offset.checked_add(e.len as u64).ok_or_else(|| cor("sst range overflow"))?;
+            let raw = st.get_range(&self.sst_path, e.offset, end).await?;
+            Ok(Arc::new(decode_data_block(&raw)?))
+        }
         pub(crate) async fn lookup(&self, st: &Osc, ca: &Tc, &PointLookup(uk, ts, h): &PointLookup<'_>) -> R<Option<(Lsn, Ev)>> {
             ret_if!(uk < self.bounds.min_user_key.as_ref() || uk > self.bounds.max_user_key.as_ref() || !self.bloom.may_contain_hashes(h) || self.index.is_empty(), Ok(None));
             let idx = self.index.partition_point(|b| !cmp_ik(&b.first_internal_key, uk, ts).is_gt()).saturating_sub(1);
@@ -263,9 +337,13 @@ impl SstReader {
         pub async fn scan_range(&self, s: &[u8], e: &[u8], ts: Lsn) -> R<Vec<(B, Lsn, Ev)>> {
             self.scan_range_limit(s, e, ts, None, false, |_, _| false).await
         }
-        pub fn into_cursor_all(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None) }
+        pub(crate) fn may_contain_write_prefix(&self, pfx_hash: (u64, u64)) -> bool {
+            !self.0.bloom.has_write_prefix_bloom() || self.0.bloom.may_contain_hashes(pfx_hash)
+        }
+        pub fn into_cursor_all(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::normal()) }
+        pub(crate) fn into_cursor_all_bypass(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::bypass()) }
         pub fn into_cursor_range(self, s: &[u8], e: &[u8]) -> SstCursor {
-            let mut c = SstCursor(None, 0, None, None, None, 0, None); c.init_reader(self, Some((s, e))); c
+            let mut c = SstCursor(None, 0, None, None, None, 0, None, CursorPrefetch::normal()); c.init_reader(self, Some((s, e))); c
         }
         pub fn into_cursor_range_rev(self, s: &[u8], e: &[u8], ts: Lsn) -> SstRevCursor {
             let done = self.0.index.is_empty() || self.range_empty(s, e);
@@ -355,11 +433,11 @@ def_fns! {
     pub(crate) async fn push_clipped_sst_sources(out: &mut Vec<ClippedSource>, st: &Osc, ca: &Tc, sm: usize, ssts: &[Sm], clips: &BTreeMap<String, Scm>, concat: bool) -> R<()> {
         ret_if!(ssts.is_empty(), Ok(())); let any_c = !clips.is_empty() && ssts.iter().any(|s| clips.contains_key(&s.id));
         if concat && !any_c && ssts.len() > 1 {
-            out.push((MergeSource::Sst(Box::new(SstCursor::concat(st.clone(), ca.clone(), sm, ssts.to_vec(), None))), None));
+            out.push((MergeSource::Sst(Box::new(SstCursor::concat_with_bypass(st.clone(), ca.clone(), sm, ssts.to_vec(), None, true))), None));
         } else {
             let cm: Vec<_> = ssts.iter().map(|s| clips.get(&s.id).cloned()).collect();
             for (r, clip) in open_sst_readers(st, ca, sm, ssts.iter().cloned()).await?.into_iter().zip(cm) {
-                out.push((MergeSource::Sst(Box::new(r.into_cursor_all())), clip));
+                out.push((MergeSource::Sst(Box::new(r.into_cursor_all_bypass())), clip));
             }
         }
         Ok(())
@@ -380,5 +458,58 @@ def_fns! {
     }
     pub(crate) fn is_level_disjoint(ssts: &[Sm]) -> bool {
         ssts.windows(2).all(|w| mvcc_bound(&w[0].max_user_key, 0xFF).as_ref() < mvcc_bound(&w[1].min_user_key, 0).as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ObjectStoreClient, bloom::double_hash, cache::TieredCache};
+    use simpledb_common::Datum;
+    use simpledb_common::codec::{encode_mvcc_key, encode_mvcc_row_logical_key, encode_mvcc_write_key, encode_mvcc_write_key_prefix, encode_pk_suffix};
+
+    #[tokio::test]
+    async fn phase_e2_cf_write_prefix_bloom_preserves_smdbsst2_and_filters_misses() {
+        let mut b = SstBuilder::new(4096, 10);
+        let (tid, tbl) = (7u64, 42u32);
+        let mut present = Vec::new();
+        for id in 0i64..64 {
+            let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+            let wk = encode_mvcc_write_key(tid, tbl, &lk, 1000 + id as u64);
+            let pfx = encode_mvcc_write_key_prefix(tid, tbl, &lk);
+            present.push(pfx);
+            b.add(encode_mvcc_key(&wk, 100), Ev::Put(B::from_static(b"v"))).unwrap();
+        }
+        let built = b.finish().unwrap();
+        assert_eq!(&built.bytes[built.bytes.len() - 8..], b"SMDBSST2", "SST magic must remain SMDBSST2");
+        let meta = Sm {
+            id: "sst-pfx".into(),
+            path: "sst/l0/write_test.sst".into(),
+            level: 0,
+            file_size: built.bytes.len() as u64,
+            meta_tail_offset: built.meta_tail_offset,
+            min_user_key: built.bounds.min_user_key,
+            max_user_key: built.bounds.max_user_key,
+            min_ts: built.bounds.min_ts,
+            max_ts: built.bounds.max_ts,
+            entry_count: built.bounds.entry_count,
+            tenant_bytes: built.tenant_bytes,
+        };
+        let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(1 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+        for pfx in &present {
+            assert!(reader.may_contain_write_prefix(double_hash(pfx)), "present CF_WRITE prefix must never false-negative");
+        }
+        let mut rejected = 0usize;
+        for id in 10_000i64..10_200 {
+            let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+            let pfx = encode_mvcc_write_key_prefix(tid, tbl, &lk);
+            if !reader.may_contain_write_prefix(double_hash(&pfx)) {
+                rejected += 1;
+            }
+        }
+        assert!(rejected >= 180, "expected >=90% prefix Bloom rejection for absent keys, got {rejected}/200");
     }
 }

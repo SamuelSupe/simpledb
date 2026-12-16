@@ -158,8 +158,16 @@ impl RouterDirectory {
         }
         fn new_inner(dc: Arc<CellPool>, ctls: Option<&ClientTlsConfig>, sd: tokio::sync::watch::Receiver<bool>, owned_tx: Option<tokio::sync::watch::Sender<bool>>) -> DbResult<Arc<Self>> {
             let dir = Self::build_dir(dc, build_http_client(ctls, 256, 3)?, 0, None, vec![], sd.clone(), owned_tx); let weak = Arc::downgrade(&dir);
+            let mut last_probe = Instant::now() - Duration::from_secs(10);
             spawn_poller(sd, Duration::from_millis(200), false, move || {
-                let weak = weak.clone(); async move {
+                let weak = weak.clone();
+                let should_run = weak.upgrade().is_some_and(|p| {
+                    let mult = (p.cells.len() / 8).clamp(1, 5) as u64;
+                    last_probe.elapsed() >= Duration::from_millis(200 * mult)
+                });
+                if should_run { last_probe = Instant::now(); }
+                async move {
+                    if !should_run { return; }
                     let Some(p) = weak.upgrade() else { return };
                     p.probe_cells_concurrently(p.cells.iter().map(|e| e.value().clone()).collect()).await;
                 }
@@ -245,7 +253,13 @@ impl RouterDirectory {
             let (d, pools) = (self.clone(), self.apply_loaded_topology(topo).await);
             tokio::spawn(async move { d.probe_cells_concurrently(pools).await });
         }
-        pub async fn probe_cells_concurrently(self: &Arc<Self>, pools: Vec<Arc<CellPool>>) { join_all(pools.iter().map(|p| self.probe_cell(p))).await; }
+        pub async fn probe_cells_concurrently(self: &Arc<Self>, pools: Vec<Arc<CellPool>>) {
+            use futures::stream::{self, StreamExt};
+            stream::iter(pools.into_iter().map(|p| async move { self.probe_cell(&p).await }))
+                .buffer_unordered(32)
+                .collect::<Vec<_>>()
+                .await;
+        }
         pub async fn sync_topology_from_store(self: &Arc<Self>) -> DbResult<bool> { self.sync_topology_inner(None, true).await }
         pub async fn sync_topology_if_stale(self: &Arc<Self>, min_started: Instant) -> DbResult<bool> { self.sync_topology_inner(Some(min_started), false).await }
         pub async fn probe_cell(&self, cell: &CellPool) {

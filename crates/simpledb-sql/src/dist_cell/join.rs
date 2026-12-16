@@ -7,6 +7,36 @@ use std::{hash::{DefaultHasher, Hash, Hasher}, ops::ControlFlow};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinScan { alias: String, columns: Vec<usize>, filters: Vec<String> }
 
+/// Pre-compiled `JoinScan` avoiding per-page SQL filter reparsing and `RowScope` rebuilds.
+pub struct CompiledJoinScan {
+    columns: Vec<usize>,
+    scope: RowScope,
+    filters: Vec<(Option<CompiledPred>, Arc<E>)>,
+}
+impl CompiledJoinScan {
+    pub fn apply(&self, mut rows: Vec<Row>) -> DbResult<Vec<Row>> {
+        let mut n = 0;
+        'row: for i in 0..rows.len() {
+            let row = &mut rows[i];
+            for (cp, pred) in &self.filters {
+                let ok = match cp {
+                    Some(c) => c.eval(row)?,
+                    None => eval_predicate(pred, row, &self.scope)?,
+                };
+                if !ok { continue 'row; }
+            }
+            for (out, &src) in self.columns.iter().enumerate() {
+                if src >= row.len() { return Err(DbError::Corruption("short JOIN row".into())); }
+                row.swap(out, src);
+            }
+            row.truncate(self.columns.len());
+            rows.swap(i, n);
+            n += 1;
+        }
+        rows.truncate(n);
+        Ok(rows)
+    }
+}
 impl JoinScan {
     pub fn plan(schema: &Schema, alias: &str, key: &str, push_where: bool, sql: &str, params: &[D]) -> DbResult<Self> {
         let (sel, order, _) = parse_select(sql, params)?; let mut required = HashSet::from([key.to_ascii_lowercase()]);
@@ -29,18 +59,18 @@ impl JoinScan {
     pub fn metadata(&self, schema: &Schema) -> Vec<CM> {
         self.columns.iter().map(|&i| { let c = &schema.columns[i]; meta(c.name.clone(), c.data_type.to_string()) }).collect()
     }
-    pub fn apply(&self, schema: &Schema, mut rows: Vec<Row>) -> DbResult<Vec<Row>> {
+    pub fn compile(&self, schema: &Schema) -> DbResult<CompiledJoinScan> {
         if self.columns.windows(2).any(|w| w[0] >= w[1]) || self.columns.last().is_some_and(|i| *i >= schema.columns.len()) { return Err(sem("invalid JOIN projection")); }
         let scope = table_scope(schema, Some(&self.alias));
-        let filters = self.filters.iter().map(|s| parse_single_expr(s)).collect::<DbResult<Vec<_>>>()?; let mut n = 0; 'row: for i in 0..rows.len() {
-            let row = &mut rows[i]; for pred in &filters { if !eval_predicate(pred, row, &scope)? { continue 'row; } }
-            for (out, &src) in self.columns.iter().enumerate() {
-                if src >= row.len() { return Err(DbError::Corruption("short JOIN row".into())); }
-                row.swap(out, src);
-            }
-            row.truncate(self.columns.len()); rows.swap(i, n); n += 1;
-        }
-        rows.truncate(n); Ok(rows)
+        let filters = self.filters.iter().map(|s| {
+            let e = parse_single_expr(s)?;
+            let cp = CompiledPred::try_compile(&e, &scope);
+            Ok((cp, e))
+        }).collect::<DbResult<Vec<_>>>()?;
+        Ok(CompiledJoinScan { columns: self.columns.clone(), scope, filters })
+    }
+    pub fn apply(&self, schema: &Schema, rows: Vec<Row>) -> DbResult<Vec<Row>> {
+        self.compile(schema)?.apply(rows)
     }
 }
 
@@ -102,7 +132,11 @@ impl Join {
             let orig_vis = projection.steps.len(); for (ki, k) in keys.iter().enumerate() {
                 let (step, coll) = if let E::Value(v) = &k.expr && let ast::Value::Number(n, _) = &v.value && let Ok(pos) = n.parse::<usize>() {
                     let Some(pi) = pos.checked_sub(1).filter(|&i| i < orig_vis) else { return Err(sem(format!("ORDER BY ordinal {pos} out of range"))); };
-                    let st = match &projection.steps[pi] { ProjectionStep::Column(c) => ProjectionStep::Column(*c), ProjectionStep::Expr(e) => ProjectionStep::Expr(e.clone()) };
+                    let st = match &projection.steps[pi] {
+                        ProjectionStep::Column(c) => ProjectionStep::Column(*c),
+                        ProjectionStep::Compiled(ce) => ProjectionStep::Compiled(ce.clone()),
+                        ProjectionStep::Expr(e) => ProjectionStep::Expr(e.clone()),
+                    };
                     (st, projection.colls[pi])
                 } else {
                     let mut ke = k.expr.clone(); let is_bare = matches!(&ke, E::Identifier(_)); expr_visit_no_subquery_mut(&mut ke, &mut |sub| {
@@ -116,7 +150,15 @@ impl Join {
                             if let Some(expr) = matched { *sub = expr.clone(); return Ok(false); }
                         }
                         Ok(true)
-                    })?; let c = expr_collation(&ke, &scope); (ProjectionStep::Expr(Box::new(ke)), c)
+                    })?; let c = expr_collation(&ke, &scope);
+                    let st = if let Some(ci) = try_resolve_col(&ke, &scope) {
+                        ProjectionStep::Column(ci)
+                    } else if let Some(ce) = CompiledExpr::try_compile(&ke, &scope) {
+                        ProjectionStep::Compiled(ce)
+                    } else {
+                        ProjectionStep::Expr(Box::new(ke))
+                    };
+                    (st, c)
                 }; projection.cols.push(meta(format!("__ord_{ki}"), "ANY")); projection.colls.push(coll); projection.steps.push(step);
             }
             hidden_order = keys.len();
@@ -151,25 +193,30 @@ impl Join {
         Ok(JoinIndex { rows, index, slow, has_enum, has_bytes, index_bytes: temp.mem })
     }
     pub fn probe(&mut self, build: &JoinIndex<'_>, rows: &[Row]) -> DbResult<()> {
-        self.budget.charge_mem(build.index_bytes)?; for (i, left) in rows.iter().enumerate() {
-            if self.done() { break; }
-            self.budget.tick(i)?; let mut any = false; if let Some(k) = left.get(self.keys[0]).filter(|v| !v.is_null()) {
-                if build.slow || matches!(k, D::Jsonb(_)) || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_))) || (build.has_enum && matches!(k, D::Bytes(_))) || (build.has_bytes && matches!(k, D::Enum(..))) {
-                    for (j, right) in build.rows.iter().enumerate() {
-                        self.budget.tick(j)?;
-                        if right.get(self.keys[1]).is_some_and(|r| !r.is_null() && cmp_datum_collation(k, r, self.collation) == Ordering::Equal) {
-                            any = true; self.emit(left, Some(right))?; if self.done() { break; }
+        self.budget.charge_mem(build.index_bytes)?;
+        let res = (|| -> DbResult<()> {
+            for (i, left) in rows.iter().enumerate() {
+                if self.done() { break; }
+                self.budget.tick(i)?; let mut any = false; if let Some(k) = left.get(self.keys[0]).filter(|v| !v.is_null()) {
+                    if build.slow || matches!(k, D::Jsonb(_)) || (self.collation.normalizes_keys() && matches!(k, D::Bytes(_))) || (build.has_enum && matches!(k, D::Bytes(_))) || (build.has_bytes && matches!(k, D::Enum(..))) {
+                        for (j, right) in build.rows.iter().enumerate() {
+                            self.budget.tick(j)?;
+                            if right.get(self.keys[1]).is_some_and(|r| !r.is_null() && cmp_datum_collation(k, r, self.collation) == Ordering::Equal) {
+                                any = true; self.emit(left, Some(right))?; if self.done() { break; }
+                            }
+                        }
+                    } else if let Some(ids) = build.index.get(&EqKey::from_datum(k, self.collation)) {
+                        any = true; for (j, &id) in ids.iter().enumerate() {
+                            self.budget.tick(j)?; self.emit(left, Some(&build.rows[id]))?; if self.done() { break; }
                         }
                     }
-                } else if let Some(ids) = build.index.get(&EqKey::from_datum(k, self.collation)) {
-                    any = true; for (j, &id) in ids.iter().enumerate() {
-                        self.budget.tick(j)?; self.emit(left, Some(&build.rows[id]))?; if self.done() { break; }
-                    }
                 }
+                if !any && self.outer { self.emit(left, None)?; }
             }
-            if !any && self.outer { self.emit(left, None)?; }
-        }
-        self.budget.mem -= build.index_bytes; Ok(())
+            Ok(())
+        })();
+        self.budget.release_mem(build.index_bytes);
+        res
     }
     fn emit(&mut self, left: &Row, right: Option<&Row>) -> DbResult<()> {
         let row = [left.as_slice(), right.unwrap_or(&self.null_right).as_slice()].concat();

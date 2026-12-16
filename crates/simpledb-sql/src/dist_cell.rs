@@ -59,6 +59,15 @@ impl CellBudget {
         ))); Ok(())
     }
     #[inline]
+    pub(crate) fn release_mem(&mut self, bytes: u64) {
+        if let Some(ref qos) = self.qos {
+            qos.release_mem(bytes);
+            self.mem = qos.used_bytes();
+        } else {
+            self.mem = self.mem.saturating_sub(bytes);
+        }
+    }
+    #[inline]
     pub(crate) fn charge_row(&mut self, row: &[D]) -> DbResult<()> {
         self.rows += 1; if self.rows & 255 == 0 { self.check_deadline()?; }
         go!(bail self.rows > MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(format!(
@@ -551,20 +560,58 @@ pub async fn select_with_keys_budgeted(engine: &Arc<dyn Engine>, schema: &Schema
     let ctx = CellCtx::new(engine, schema, tid, read_ts); if hints.is_none() && let Some((fast, _, lk)) = ctx.fast_pk(sql, params)
         && let PointOp::Select { proj: Some(proj), limit, offset } = &fast.op
     {
-        struct FastPtProj { idxs: Vec<usize>, cols: Vec<ColumnMeta>, mask: Vec<bool>, ascending: bool, simple_inline: bool }
-        static PT_PROJ_CACHE: std::sync::OnceLock<dashmap::DashMap<(u32, u64, String), Arc<FastPtProj>>> = std::sync::OnceLock::new();
-        let cache = PT_PROJ_CACHE.get_or_init(dashmap::DashMap::new); let key = (schema.table_id, schema.schema_version, sql.to_owned());
-        let plan = if let Some(h) = cache.get(&key) { Some(h.value().clone()) } else if let Some(idxs) = proj.iter().try_fold(Vec::new(), |mut a, p| {
-            match p { None => a.extend(schema.visible_columns().into_iter().map(|(i, _)| i)), Some(cn) => a.push(schema.column_index(cn)?) }
+        struct FastPtProj {
+            schema_fp: u64,
+            sql: Box<str>,
+            idxs: Vec<usize>,
+            cols: Vec<ColumnMeta>,
+            mask: Vec<bool>,
+            ascending: bool,
+            simple_inline: bool,
+        }
+        fn schema_fp(tid: TenantId, s: &Schema) -> u64 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            tid.hash(&mut h);
+            s.db_id.hash(&mut h);
+            s.table_id.hash(&mut h);
+            s.schema_version.hash(&mut h);
+            s.name.hash(&mut h);
+            s.columns.len().hash(&mut h);
+            for c in &s.columns {
+                c.col_id.hash(&mut h);
+                c.name.hash(&mut h);
+                c.data_type.to_string().hash(&mut h);
+                c.nullable.hash(&mut h);
+                c.default_expr_sql.is_some().hash(&mut h);
+                c.generated.is_some().hash(&mut h);
+            }
+            h.finish()
+        }
+        static PT_PROJ_CACHE: std::sync::OnceLock<moka::sync::Cache<(u64, u64), Arc<FastPtProj>>> = std::sync::OnceLock::new();
+        let cache = PT_PROJ_CACHE.get_or_init(|| moka::sync::Cache::new(4096));
+        let fp = schema_fp(tid, schema);
+        let key = (fp, simpledb_common::fnv1a_64(sql.as_bytes()));
+        let plan = if let Some(h) = cache.get(&key).filter(|h| h.schema_fp == fp && h.sql.as_ref() == sql) {
+            Some(h)
+        } else if let Some(idxs) = proj.iter().try_fold(Vec::new(), |mut a, p| {
+            match p {
+                None => a.extend(schema.visible_columns().into_iter().map(|(i, _)| i)),
+                Some(cn) => a.push(schema.column_index(cn)?),
+            }
             Some(a)
         }) {
             let cols: Vec<_> = idxs.iter().map(|&i| &schema.columns[i]).map(|c| meta(c.name.clone(), c.data_type.to_string())).collect();
-            let mut mask = vec![false; schema.columns.len()]; for &i in &idxs { mask[i] = true; }
-            let ascending = idxs.windows(2).all(|w| w[0] < w[1]); let simple_inline = !schema.has_generated_columns()
-                && schema.columns.iter().all(|c| c.default_expr_sql.is_none());
-            let arc = Arc::new(FastPtProj { idxs, cols, mask, ascending, simple_inline }); if cache.len() < 4096 { cache.insert(key, arc.clone()); }
+            let mut mask = vec![false; schema.columns.len()];
+            for &i in &idxs { mask[i] = true; }
+            let ascending = idxs.windows(2).all(|w| w[0] < w[1]);
+            let simple_inline = !schema.has_generated_columns() && schema.columns.iter().all(|c| c.default_expr_sql.is_none());
+            let arc = Arc::new(FastPtProj { schema_fp: fp, sql: sql.into(), idxs, cols, mask, ascending, simple_inline });
+            cache.insert(key, arc.clone());
             Some(arc)
-        } else { None }; if let Some(p) = plan {
+        } else {
+            None
+        }; if let Some(p) = plan {
             let mut rows = Vec::new(); if *offset == 0 && limit.is_none_or(|l| l > 0) && let Some(raw) = ctx.get(ov, &lk).await? {
                 let out_row = if p.simple_inline
                     && let Some(pr) = simpledb_common::codec::decode_projected_row(&raw, schema.columns.len(), &p.idxs, &p.mask, p.ascending)?
@@ -678,12 +725,14 @@ fn project(t: &[ProjTbl<'_>], s: &Select, sc: &RowScope, rs: Vec<Row>, lsn: Lsn,
     for (i, r) in rs.into_iter().enumerate() { b.tick(i)?; let pr = plan.eval(&r, sc)?; b.charge_mem(approx_row_bytes(&pr))?; out.push(pr); }
     Ok((rows_out(plan.cols, out, lsn), plan.colls))
 }
-enum ProjectionStep { Column(usize), Expr(Box<E>) }
+enum ProjectionStep { Column(usize), Compiled(CompiledExpr), Expr(Box<E>) }
 struct Projection { cols: Vec<CM>, colls: Vec<C>, steps: Vec<ProjectionStep> }
 impl Projection {
     fn eval(&self, r: &Row, sc: &RowScope) -> DbResult<Row> {
         self.steps.iter().map(|x| match x {
-            ProjectionStep::Column(idx) => Ok(r.get(*idx).cloned().unwrap_or(D::Null)), ProjectionStep::Expr(e) => eval_expr(e, r, sc),
+            ProjectionStep::Column(idx) => Ok(r.get(*idx).cloned().unwrap_or(D::Null)),
+            ProjectionStep::Compiled(ce) => ce.eval(r),
+            ProjectionStep::Expr(e) => eval_expr(e, r, sc),
         }).collect()
     }
     fn compile(t: &[ProjTbl<'_>], s: &Select, sc: &RowScope) -> DbResult<Self> {
@@ -702,7 +751,17 @@ impl Projection {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                     let nm = match it {
                         SelectItem::ExprWithAlias { alias, .. } => ident_name(alias), _ => dp::col_id_bare(e).unwrap_or_else(|| e.to_string()),
-                    }; cols.push(meta(nm, "ANY")); colls.push(expr_collation(e, sc)); steps.push(ProjectionStep::Expr(Box::new(e.clone())));
+                    };
+                    cols.push(meta(nm, "ANY"));
+                    colls.push(expr_collation(e, sc));
+                    let step = if let Some(ci) = try_resolve_col(e, sc) {
+                        ProjectionStep::Column(ci)
+                    } else if let Some(ce) = CompiledExpr::try_compile(e, sc) {
+                        ProjectionStep::Compiled(ce)
+                    } else {
+                        ProjectionStep::Expr(Box::new(e.clone()))
+                    };
+                    steps.push(step);
                 }
                 _ => return Err(unsup("unsupported projection item")),
             }

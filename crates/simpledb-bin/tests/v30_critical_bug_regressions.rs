@@ -529,3 +529,278 @@ async fn review_c2_f1_table_scoped_lease_fast_isolates_unrelated_tables() {
     tracker.remove_table_job("default", "default", "orders");
     assert!(tracker.try_enter_lease_fast().is_some());
 }
+
+#[tokio::test]
+async fn phase_d1_pt_proj_cache_schema_fp_isolation() {
+    use simpledb_sql::dist_cell::{cell_execute_select_with_overlay, encode_row_inline};
+    use std::collections::HashMap;
+    let storage = PrimaryStorage::open(StorageConfig { object_store: ObjectStoreConfig::Memory, ..StorageConfig::default() }).await.unwrap();
+    let perc = PercolatorStorage::new(storage.clone());
+    let mk_col = |id: u16, name: &str, dt: DataType| ColumnDef {
+        col_id: id, name: name.into(), data_type: dt, declared_type: None, nullable: false,
+        default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+    };
+    // Two independent LS schemas with IDENTICAL (table_id=500, schema_version=1) but swapped column order!
+    let schema_a = TableSchema {
+        default_collation: Collation::Utf8mb4Bin, table_id: 500, db_id: 1, name: "users".into(),
+        columns: vec![mk_col(1, "id", DataType::BigInt), mk_col(2, "name", DataType::Varchar(Some(64))), mk_col(3, "age", DataType::BigInt)],
+        primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
+        check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 4, next_index_id: 1,
+        blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None,
+    };
+    let schema_b = TableSchema {
+        columns: vec![mk_col(1, "id", DataType::BigInt), mk_col(2, "age", DataType::BigInt), mk_col(3, "name", DataType::Varchar(Some(64)))],
+        ..schema_a.clone()
+    };
+    let lk1 = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)]));
+    let lk2 = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(2)]));
+    perc.commit_local(1, 10, vec![(500, 0, vec![
+        PercolatorMutation { logical_key: lk1, kind: MutationKind::Put(encode_row_inline(&[Datum::Int64(1), Datum::String("alice".into()), Datum::Int64(31)])) },
+        PercolatorMutation { logical_key: lk2, kind: MutationKind::Put(encode_row_inline(&[Datum::Int64(2), Datum::Int64(42), Datum::String("bob".into())])) },
+    ])]).await.unwrap();
+    let eng: std::sync::Arc<dyn StorageEngine> = storage.clone();
+    let sql = "SELECT id, age FROM users WHERE id = ?";
+    let out_a = cell_execute_select_with_overlay(&eng, &schema_a, 1, sql, &[Datum::Int64(1)], 20, &HashMap::new()).await.unwrap();
+    assert_eq!(out_a.rows, vec![vec![Datum::Int64(1), Datum::Int64(31)]]);
+    // Second query hits same SQL + identical (table_id, schema_version) with different column layout -> must NOT reuse schema_a's projection!
+    let out_b = cell_execute_select_with_overlay(&eng, &schema_b, 1, sql, &[Datum::Int64(2)], 20, &HashMap::new()).await.unwrap();
+    assert_eq!(out_b.rows, vec![vec![Datum::Int64(2), Datum::Int64(42)]]);
+}
+
+#[tokio::test]
+async fn phase_d2_watch_rev_fencing_and_f1_seal_ddl_isolation() {
+    use simpledb_catalog::{SchemaLeaseTracker, ddl::DdlEntry};
+    use simpledb_router::grpc_client::GrpcPool;
+    use simpledb_server::dist_control::F1_TABLE_DDL_TAG;
+    use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
+    let tracker = SchemaLeaseTracker::new("router-rev-gate", Duration::from_secs(15));
+    tracker.record_sync(1);
+    tracker.set_node_lease_registered_at(true, 100);
+    // Watch hasn't observed registration rev 100 yet -> must fail closed!
+    tracker.record_watch_rev(99);
+    assert!(tracker.try_enter_lease_fast().is_none(), "lease_fast must fail closed until watch_observed_rev >= reg_rev");
+    tracker.record_watch_rev(100);
+    assert!(tracker.try_enter_lease_fast().is_some(), "lease_fast must open once watch catches up to reg_rev");
+    // F1_TABLE_DDL_TAG ApplyDdl seals per-table idempotency without colliding across different table_ids.
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node("127.0.0.1:0".parse().unwrap(), "c-f1", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let pool = GrpcPool::new(None);
+    let e1 = DdlEntry { tenant: "default".into(), db: "default".into(), name: "f1_a".into(), table_id: 1001, before: 0, after: 0 };
+    let e2 = DdlEntry { tenant: "default".into(), db: "default".into(), name: "f1_b".into(), table_id: 1002, before: 0, after: 0 };
+    // Reconciling two different tables with F1_TABLE_DDL_TAG and before=0, after=0 (rollback drop)
+    // must succeed independently without clobbering each other's per-table seal.
+    let r1 = pool.try_unary(&node.url(), None, &DistRpcReq::ApplyDdl(F1_TABLE_DDL_TAG | 55, vec![(e1, None)], false), Duration::from_secs(3)).await.unwrap().unwrap();
+    let r2 = pool.try_unary(&node.url(), None, &DistRpcReq::ApplyDdl(F1_TABLE_DDL_TAG | 56, vec![(e2, None)], false), Duration::from_secs(3)).await.unwrap().unwrap();
+    assert!(matches!(r1, DistRpcResp::Ok(_, _)));
+    assert!(matches!(r2, DistRpcResp::Ok(_, _)));
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn phase_d3_global_mem_budget_saturation_recovers_via_cross_ls_freeze() {
+    use simpledb_common::GlobalMemoryBudget;
+    use simpledb_storage::{StorageRuntimeHooks, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    let budget = GlobalMemoryBudget::new(Some(64 << 20));
+    let hooks = StorageRuntimeHooks { mem_budget: Some(budget.clone()), ..Default::default() };
+    let ls_a = PrimaryStorage::open_with_hooks(local_cfg(&dir.path().join("ls-a")), 1, None, hooks.clone()).await.unwrap();
+    let ls_b = PrimaryStorage::open_with_hooks(local_cfg(&dir.path().join("ls-b")), 1, None, hooks).await.unwrap();
+    // Pre-reserve almost the entire global memtable budget, leaving 128 KiB headroom.
+    let pre_reserved = budget.memtable_budget_bytes().saturating_sub(128 << 10);
+    assert!(budget.try_reserve_memtable(pre_reserved));
+    // Write 96 KiB into LS-A (stays active in LS-A's memtable, below LS-A's own 4 MiB flush threshold).
+    let val_a = Bytes::from(vec![b'A'; 96 << 10]);
+    ls_a.commit_batch(1, vec![WriteOp::Put { key: Bytes::from_static(b"k-a"), value: val_a }], Durability::Sync).await.unwrap();
+    assert!(budget.memtable_in_use_bytes() >= pre_reserved + (96 << 10));
+    // Write 64 KiB into LS-B: exceeds remaining 32 KiB headroom -> triggers cross-LS flush waker
+    // -> LS-A freezes & flushes active memtable -> LS-B write succeeds without permanent deadlock!
+    let val_b = Bytes::from(vec![b'B'; 64 << 10]);
+    let write_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        ls_b.commit_batch(1, vec![WriteOp::Put { key: Bytes::from_static(b"k-b"), value: val_b }], Durability::Sync),
+    ).await.expect("LS-B write must not deadlock on GlobalMemoryBudget saturation");
+    assert!(write_res.is_ok(), "LS-B write should succeed after LS-A flushes under memory pressure: {write_res:?}");
+    budget.release_memtable(pre_reserved);
+    ls_a.graceful_shutdown().await.unwrap();
+    ls_b.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase_d4_recursive_orphan_sst_gc_and_full_keyspace_table_stats_sampling() {
+    use simpledb_storage::{ObjectStoreClient, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_cfg(dir.path());
+    cfg.gc_grace_period_secs = 0;
+    cfg.sst_block_size_bytes = 512; // Small blocks so 1,200 rows span many SST index blocks
+    let storage = PrimaryStorage::open(cfg.clone()).await.unwrap();
+    let osc = ObjectStoreClient::new(&cfg.object_store).unwrap();
+    // Part A: Create nested orphan SST files under `sst/l0/` and `sst/compacted/`.
+    osc.put("sst/l0/orphan_nested_l0.sst", Bytes::from_static(b"orphan-l0")).await.unwrap();
+    osc.put("sst/compacted/orphan_nested_c.sst", Bytes::from_static(b"orphan-c")).await.unwrap();
+    assert!(dir.path().join("sst/l0/orphan_nested_l0.sst").exists());
+    assert!(dir.path().join("sst/compacted/orphan_nested_c.sst").exists());
+    storage.gc_now_with_sst_grace(0, 0).await.unwrap();
+    assert!(!dir.path().join("sst/l0/orphan_nested_l0.sst").exists(), "recursive GC must delete orphan in sst/l0/");
+    assert!(!dir.path().join("sst/compacted/orphan_nested_c.sst").exists(), "recursive GC must delete orphan in sst/compacted/");
+    // Part B: Insert 1,200 rows (1..=600 flushed to SST, 601..=1200 in MemTable) and verify
+    // `sample_range_boundaries` covers the full keyspace (median well past row 128!).
+    let (tid, tbl) = (1u64, 300u32);
+    let mut batch1 = Vec::with_capacity(600);
+    for id in 1i64..=600 {
+        let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+        let wk = encode_mvcc_write_key(tid, tbl, &lk, 100);
+        batch1.push(WriteOp::Put { key: wk, value: Bytes::from(vec![b'x'; 64]) });
+    }
+    storage.commit_batch(tid, batch1, Durability::Sync).await.unwrap();
+    storage.flush_memtable().await.unwrap();
+    let mut batch2 = Vec::with_capacity(600);
+    for id in 601i64..=1200 {
+        let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(id)]));
+        let wk = encode_mvcc_write_key(tid, tbl, &lk, 100);
+        batch2.push(WriteOp::Put { key: wk, value: Bytes::from(vec![b'y'; 64]) });
+    }
+    storage.commit_batch(tid, batch2, Durability::Sync).await.unwrap();
+    let start = encode_mvcc_write_table_prefix(tid, tbl);
+    let end = prefix_end(&start).unwrap();
+    let samples = storage.sample_range_boundaries(&start, &end, 64).await;
+    assert!(samples.len() >= 16, "expected >=16 boundary samples across SST + MemTable, got {}", samples.len());
+    let mid_key = &samples[samples.len() / 2];
+    let row_150_wk = encode_mvcc_write_key(tid, tbl, &encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(150)])), 100);
+    let row_1050_wk = encode_mvcc_write_key(tid, tbl, &encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1050)])), 100);
+    assert!(
+        mid_key.as_ref() > row_150_wk.as_ref() && mid_key.as_ref() < row_1050_wk.as_ref(),
+        "sampled midpoint must fall near keyspace middle (150..1050), not biased to the first 256 rows"
+    );
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase_e2_compaction_cache_bypass_and_manifest_cache() {
+    use simpledb_storage::cache::TieredCache;
+    use simpledb_storage::manifest::{load_manifest_history_from_store, parse_manifest_id};
+    use simpledb_storage::{ObjectStoreClient, StorageRuntimeHooks, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = local_cfg(dir.path());
+    cfg.sst_small_whole_read_bytes = 0; // Force block-by-block reads so cache behavior is observable
+    cfg.sst_block_size_bytes = 512;
+    let cache = TieredCache::new(4 << 20, None);
+    let hooks = StorageRuntimeHooks { shared_cache: Some(cache.clone()), ..Default::default() };
+    let storage = PrimaryStorage::open_with_hooks(cfg.clone(), 1, None, hooks).await.unwrap();
+    for round in 0u64..2 {
+        let mut ops = Vec::new();
+        for i in 0..64 {
+            let k = Bytes::from(format!("k-{round:02}-{i:04}"));
+            ops.push(WriteOp::Put { key: k, value: Bytes::from(vec![b'V'; 128]) });
+        }
+        storage.commit_batch(1, ops, Durability::Sync).await.unwrap();
+        storage.flush_memtable().await.unwrap();
+    }
+    let m_before = cache.metrics();
+    storage.compact_now(0).await.unwrap();
+    let m_after = cache.metrics();
+    assert_eq!(
+        m_after.block_misses, m_before.block_misses,
+        "compaction must use CacheFill::Bypass and avoid polluting the block cache (before={m_before:?}, after={m_after:?})"
+    );
+    // Point read after compaction must still populate cache cleanly and hit L1 on repeat read.
+    let v = storage.get_raw(b"k-01-0010", storage.visible_lsn()).await.unwrap();
+    assert_eq!(v, Some(Bytes::from(vec![b'V'; 128])));
+    let v2 = storage.get_raw(b"k-01-0010", storage.visible_lsn()).await.unwrap();
+    assert_eq!(v2, Some(Bytes::from(vec![b'V'; 128])));
+    assert!(cache.metrics().block_hits_l1 > m_after.block_hits_l1, "point read after compaction must populate & hit L1 block cache");
+    // Verify ObjectStoreClient manifest cache cleanly decodes manifest history twice.
+    let osc = ObjectStoreClient::new(&cfg.object_store).unwrap();
+    let mut mp: Vec<(u64, String)> = osc.list_prefix("manifest/").await.unwrap().into_iter()
+        .filter_map(|p| parse_manifest_id(&p).map(|id| (id, p))).collect();
+    mp.sort_by_key(|(id, _)| *id);
+    let h1 = load_manifest_history_from_store(&osc, &mp).await.unwrap();
+    let h2 = load_manifest_history_from_store(&osc, &mp).await.unwrap();
+    assert_eq!(h1.len(), h2.len());
+    assert_eq!(h1.last().unwrap().0, h2.last().unwrap().0);
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase_e3_o1_catalog_sharded_active_ts_compiled_join_and_projection() {
+    use simpledb_catalog::{GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog};
+    use simpledb_sql::dist_cell::join::{Join, JoinScan};
+    // Part A: O(1) GlobalCatalogCache tenant/db counters + monotonic snapshot_gen.
+    let cache = GlobalCatalogCache::new(MemoryGlobalCatalog::new());
+    let g0 = cache.snapshot_gen();
+    let mk_meta = |t: &str, d: &str, name: &str, tid: u32| GlobalTableMeta {
+        tenant_slug: t.into(), tenant_id: 1, db_name: d.into(), db_id: 1,
+        schema: TableSchema {
+            default_collation: Collation::Utf8mb4Bin, table_id: tid, db_id: 1, name: name.into(),
+            columns: vec![
+                ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin },
+                ColumnDef { col_id: 2, name: "v".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin },
+            ],
+            primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
+            check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 3, next_index_id: 1,
+            blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None,
+        },
+        schema_version: 1, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
+    };
+    let m1 = mk_meta("Acme", "Sales", "orders", 101);
+    let m2 = mk_meta("Acme", "Sales", "items", 102);
+    cache.upsert_and_cache(m1.clone()).await.unwrap();
+    let g1 = cache.snapshot_gen();
+    assert!(g1 > g0);
+    assert!(cache.has_tables_for_tenant("acme"));
+    assert!(cache.has_tables_in_db("acme", "sales"));
+    assert!(!cache.has_tables_in_db("acme", "other"));
+    cache.apply_incremental_put(m2);
+    assert!(cache.snapshot_gen() > g1);
+    assert!(cache.apply_incremental_delete("acme", "sales", "orders"));
+    assert!(cache.has_tables_in_db("acme", "sales"), "second table still in sales");
+    assert!(cache.apply_incremental_delete_suffix("acme/sales/items"));
+    assert!(!cache.has_tables_in_db("acme", "sales"));
+    assert!(!cache.has_tables_for_tenant("acme"));
+    // Part B: CompiledJoinScan + ProjectionStep::Compiled + Join::probe QoS release.
+    let schema = &m1.schema;
+    let sql = "SELECT a.id, a.v + b.v AS total FROM orders a JOIN orders b ON a.id = b.id WHERE a.v >= 10";
+    let js = JoinScan::plan(schema, "a", "id", true, sql, &[]).unwrap();
+    let compiled = js.compile(schema).unwrap();
+    let p1 = vec![vec![Datum::Int64(1), Datum::Int64(5)], vec![Datum::Int64(2), Datum::Int64(20)]];
+    assert_eq!(compiled.apply(p1.clone()).unwrap(), js.apply(schema, p1).unwrap());
+    let lc = js.metadata(schema);
+    let rjs = JoinScan::plan(schema, "b", "id", true, sql, &[]).unwrap();
+    let rc = rjs.metadata(schema);
+    let mut join = Join::new(schema, Some(schema), "a", &lc, 0, "b", &rc, 0, false, sql, &[], 1, false).unwrap();
+    let right_rows = vec![vec![Datum::Int64(2), Datum::Int64(30)]];
+    let idx = join.build(&right_rows).unwrap();
+    join.probe(&idx, &[vec![Datum::Int64(2), Datum::Int64(20)]]).unwrap();
+    let (out, _) = join.finish().unwrap();
+    assert_eq!(out.rows, vec![vec![Datum::Int64(2), Datum::Int64(50)]]);
+    // Part C: Sharded lock-free active_ts tracking under concurrent load.
+    let dir = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c-sh", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1.url(), vec![], RouterOptions {
+            default_cell_id: Some("c-sh".into()), distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }), ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    let dist = router.state.dist.as_ref().unwrap().clone();
+    dist.register_active_ts(10_001, 500);
+    let mut tasks = tokio::task::JoinSet::new();
+    for t in 0u64..16 {
+        let d = dist.clone();
+        tasks.spawn(async move {
+            for i in 0u64..128 {
+                let k = 20_000 + t * 1000 + i;
+                let ts = 600 + t * 100 + i;
+                d.register_active_ts(k, ts);
+                assert!(d.min_active_tx_ts().unwrap() <= 500);
+                d.unregister_active_ts(k);
+            }
+        });
+    }
+    while let Some(res) = tasks.join_next().await { res.unwrap(); }
+    assert_eq!(dist.min_active_tx_ts(), Some(500));
+    assert_eq!(dist.schema_lease.min_active_tx_ts(), 500);
+    dist.unregister_active_ts(10_001);
+    assert_eq!(dist.min_active_tx_ts(), None);
+    assert_eq!(dist.schema_lease.min_active_tx_ts(), 0);
+    router.shutdown().await;
+    c1.shutdown().await;
+}

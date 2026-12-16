@@ -155,7 +155,12 @@ impl PrimaryStorage {
         let mut max_ts = desc.cutover_lsn;
         for s in &desc.shared_ssts { self.object_store().ensure_sst_from_source(&s.path, src.as_ref()).await?; max_ts = max_ts.max(s.max_ts); }
         let (tracker_opt, mut added) = (self.sst_ref_tracker(), Vec::new()); if let Some((ref holder, ref tracker)) = tracker_opt {
-            for s in &desc.shared_ssts { tracker.add_ref(&s.path, holder).await?; added.push(s.path.clone()); }
+            let cur_m = self.current_manifest_snapshot();
+            for s in &desc.shared_ssts {
+                let already_live = cur_m.l0_ssts.iter().chain(cur_m.levels.iter().flatten()).any(|live| live.path == s.path);
+                tracker.add_ref(&s.path, holder).await?;
+                if !already_live { added.push(s.path.clone()); }
+            }
         }
         let res: R<()> = async { when!(max_ts > 0 => _ = self.advance_lsn_at_least(max_ts).await?); self.flush_memtable().await?; self.install_shared_split_ssts(desc).await }.await;
         if let Err(e) = res {

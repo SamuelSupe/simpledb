@@ -256,6 +256,10 @@ impl CompactionCtx<'_> {
         let mut shared_retired: Vec<String> = Vec::new(); let upd = match self.coord.try_update_checked(|cm| {
                 shared_retired.clear();
                 ret_if!(cm.min_pinned_lsn().is_some_and(|p| p < er) || (self.active_watermark)() < er || !apply(cm, &rids), false); for s in &ins {
+                    // Never retire or release a shared SST pin if another live clipped entry in `cm`
+                    // still references the same physical S3 SST path on this LogStream.
+                    let still_live = cm.l0_ssts.iter().chain(cm.levels.iter().flatten()).any(|live| live.path == s.path);
+                    if still_live { continue; }
                     let is_shared = cm.sst_clips.get(&s.id).is_some_and(|c| c.shared_ref_id.is_some());
                     if is_shared { shared_retired.push(s.path.clone()); } else {
                         cm.retired_objects.push(RetiredObject { path: s.path.clone(), retired_at_unix_secs: now });
@@ -268,6 +272,8 @@ impl CompactionCtx<'_> {
         let mut u = some_or!(upd => { for p in new_ps { let _ = self.store.delete(&p).await; } return Ok(None); });
         if let Some((ref holder, ref tracker)) = self.sst_refs && !shared_retired.is_empty()
         {
+            shared_retired.sort();
+            shared_retired.dedup();
             let mut zero_refs = Vec::new();
             for path in shared_retired { if let Ok(0) = tracker.remove_ref(&path, holder).await { zero_refs.push(path); } }
             if !zero_refs.is_empty() && let Ok(Some(u2)) = self.coord.try_update(|cm| {

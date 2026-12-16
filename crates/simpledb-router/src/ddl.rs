@@ -5,7 +5,7 @@ use simpledb_catalog::ddl::{DdlAction, DdlEntry, DdlJob};
 use simpledb_catalog::f1_ddl::{SchemaState, TableDdlJob, TableDdlKind};
 use simpledb_catalog::{EtcdGlobalCatalog, GlobalTableMeta};
 use simpledb_common::{DbError, DbResult, now_unix_ms};
-use simpledb_server::dist_control::Control;
+use simpledb_server::dist_control::{Control, F1_TABLE_DDL_TAG};
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,6 +25,7 @@ impl DistributedRuntime {
                     if let Ok(Some(_)) = rt.pending_ddl().await && let Err(e) = rt.recover_ddl().await && !matches!(e, DbError::WriteConflict(_)) {
                         tracing::warn!("retrying distributed DDL recovery: {e}");
                     }
+                    rt.recover_stale_f1_jobs().await;
                 }
             })
         }
@@ -100,6 +101,56 @@ impl DistributedRuntime {
             self.transition(guard, &job, DdlAction::Prepare).await?; guard.renew_job(&job);
             tracing::info!(ddl_id = job.id, "distributed DDL prepared"); Ok(job)
         }
+        async fn recover_stale_f1_jobs(&self) {
+            let Some(etcd) = self.tso.bootstrap.etcd.clone() else { return; };
+            let Ok(jobs) = etcd.list_table_ddl_jobs().await else { return; };
+            let now = now_unix_ms();
+            for job in jobs {
+                if now.saturating_sub(job.updated_at_ms) < 65_000 { continue; }
+                let _ = self.catalog.refresh().await;
+                let cur = self.catalog.get_cached(&job.tenant_slug, &job.db_name, &job.table_name);
+                let sealed_id = job.job_id | F1_TABLE_DDL_TAG;
+                let ok = match job.action {
+                    TableDdlKind::CreateTable => {
+                        if cur.as_ref().is_some_and(|m| m.schema.table_id == job.table_id && m.state == SchemaState::Public) {
+                            true
+                        } else {
+                            let entry = DdlEntry {
+                                tenant: job.tenant_slug.clone(),
+                                db: job.db_name.clone(),
+                                name: job.table_name.clone(),
+                                table_id: job.table_id,
+                                before: 0,
+                                after: job.table_id | (1u32 << 31),
+                            };
+                            let req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
+                            self.broadcast_rpc(&job.target_cells, &req).await.is_ok()
+                        }
+                    }
+                    TableDdlKind::DropTable => {
+                        if let Some(m) = cur.filter(|m| m.schema.table_id == job.table_id) {
+                            etcd.restore_table_state_public(&job, &m).await.is_ok()
+                        } else {
+                            let entry = DdlEntry {
+                                tenant: job.tenant_slug.clone(),
+                                db: job.db_name.clone(),
+                                name: job.table_name.clone(),
+                                table_id: job.table_id,
+                                before: job.table_id | (1u32 << 31),
+                                after: 0,
+                            };
+                            let req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], true);
+                            self.broadcast_rpc(&job.target_cells, &req).await.is_ok()
+                        }
+                    }
+                    _ => true,
+                };
+                if ok {
+                    let _ = etcd.complete_table_ddl_job(&job).await;
+                    let _ = self.catalog.refresh().await;
+                }
+            }
+        }
         /// Phase C2: Google F1 table-level online `CREATE TABLE` when etcd is enabled.
         /// Locks only `(tenant, db, table)` under `ddl/jobs/` and touches only the table's target
         /// placement Cells (+ tenant default Cell for `RestoreCheck`), allowing unrelated tables
@@ -147,24 +198,33 @@ impl DistributedRuntime {
             };
             etcd.acquire_table_ddl_job(&job).await?;
             let lease_ttl = self.schema_lease.lease_ttl();
+            let sealed_id = job.job_id | F1_TABLE_DDL_TAG;
             let res: DbResult<u64> = async {
                 for step in [SchemaState::DeleteOnly, SchemaState::WriteOnly, SchemaState::WriteReorganization] {
                     let v = etcd.advance_table_ddl_state(&mut job, step, None).await?;
-                    self.catalog.apply_version(v);
+                    let _ = self.catalog.refresh().await;
                     self.schema_lease.record_sync(v);
                     etcd.wait_schema_synced(v, lease_ttl).await?;
                 }
                 let entry = mk_entry(&meta, 0, false);
-                let apply_req = DistRpcReq::ApplyDdl(job.job_id, vec![(entry.clone(), Some(meta.schema.clone()))], true);
+                let apply_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry.clone(), Some(meta.schema.clone()))], true);
                 if let Err(e) = self.broadcast_rpc(&target_cells, &apply_req).await {
-                    let rollback_req = DistRpcReq::ApplyDdl(job.job_id, vec![(entry, None)], false);
+                    let rollback_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
                     let _ = self.broadcast_rpc(&target_cells, &rollback_req).await;
                     return Err(e);
                 }
                 let history_ts = self.tso.allocate().await?.as_u64();
-                let final_v = etcd
+                let final_v = match etcd
                     .advance_table_ddl_state_with_history(&mut job, SchemaState::Public, Some(meta), Some(history_ts))
-                    .await?;
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let rollback_req = DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], false);
+                        let _ = self.broadcast_rpc(&target_cells, &rollback_req).await;
+                        return Err(e);
+                    }
+                };
                 let _ = self.catalog.refresh().await;
                 self.schema_lease.record_sync(final_v);
                 etcd.wait_schema_synced(final_v, lease_ttl).await?;
@@ -176,7 +236,7 @@ impl DistributedRuntime {
             res
         }
         /// Phase C2: Google F1 table-level online `DROP TABLE` (single partitioned table without
-        /// global indexes) when etcd is enabled. Touches only the table's placement Cells.
+        /// global indexes) when etcd is enabled. Touches only the table's placement Cells (+ home).
         pub(crate) async fn exec_f1_drop_table(&self, etcd: &Arc<EtcdGlobalCatalog>, meta: GlobalTableMeta) -> DbResult<u64> {
             let mut target_cells = meta
                 .schema
@@ -184,6 +244,10 @@ impl DistributedRuntime {
                 .as_ref()
                 .map(|p| p.distinct_cell_ids())
                 .unwrap_or_default();
+            let tenant_home = self.directory.resolve_cell(&meta.tenant_slug).cell_id.clone();
+            if !target_cells.contains(&tenant_home) {
+                target_cells.push(tenant_home);
+            }
             target_cells.sort();
             target_cells.dedup();
             bail_if!(target_cells.is_empty(), unsup_err("expected non-empty F1 DROP placement"));
@@ -211,14 +275,15 @@ impl DistributedRuntime {
             };
             etcd.acquire_table_ddl_job(&job).await?;
             let lease_ttl = self.schema_lease.lease_ttl();
+            let sealed_id = job.job_id | F1_TABLE_DDL_TAG;
             let res: DbResult<u64> = async {
                 for step in [SchemaState::WriteOnly, SchemaState::DeleteOnly] {
-                    let v = etcd.advance_table_ddl_state(&mut job, step, None).await?;
-                    self.catalog.apply_version(v);
+                    let v = etcd.advance_table_ddl_state(&mut job, step, Some((*cur).clone())).await?;
+                    let _ = self.catalog.refresh().await;
                     self.schema_lease.record_sync(v);
                     etcd.wait_schema_synced(v, lease_ttl).await?;
                 }
-                self.drain_prewrites(std::slice::from_ref(&cur)).await?;
+                self.drain_prewrites_scoped(std::slice::from_ref(&cur), &target_cells).await?;
                 let history_ts = self.tso.allocate().await?.as_u64();
                 let final_v = etcd
                     .advance_table_ddl_state_with_history(&mut job, SchemaState::Absent, Some(meta.clone()), Some(history_ts))
@@ -227,10 +292,13 @@ impl DistributedRuntime {
                 self.schema_lease.record_sync(final_v);
                 etcd.wait_schema_synced(final_v, lease_ttl).await?;
                 let entry = mk_entry(&meta, meta.physical_id(), true);
-                self.broadcast_rpc(&target_cells, &DistRpcReq::ApplyDdl(job.job_id, vec![(entry, None)], true)).await?;
+                self.broadcast_rpc(&target_cells, &DistRpcReq::ApplyDdl(sealed_id, vec![(entry, None)], true)).await?;
                 Ok(final_v)
             }
             .await;
+            if res.is_err() && job.state != SchemaState::Absent {
+                let _ = etcd.restore_table_state_public(&job, &cur).await;
+            }
             let _ = etcd.complete_table_ddl_job(&job).await;
             let _ = self.catalog.refresh().await;
             res

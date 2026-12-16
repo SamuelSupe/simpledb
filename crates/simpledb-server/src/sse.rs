@@ -152,7 +152,7 @@ afns! {
         }; let mut client = ReplicationServiceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MSG_BYTES).max_encoding_message_size(MAX_GRPC_MSG_BYTES);
         let mut req = tonic::Request::new(ReplSubscribeReq { from_wal_seq: 0, from_lsn: replica.visible_lsn() });
-        attach_internal_token(&mut req, tok); attach_ls_id(&mut req, ep.ls_id.as_deref()); let mut stream = tokio::select! {
+        attach_internal_token(&mut req, tok); attach_ls_id(&mut req, ep.ls_id.as_deref()); simpledb_proto::attach_wire_version(&mut req); let mut stream = tokio::select! {
             _ = wait_shutdown(sd) => return Some((false, true)), closed = wait_target_change(target_rx, url) => return Some((false, closed)),
             r = tokio::time::timeout(Duration::from_secs(5), client.subscribe_wal(req)) => match r {
                 Ok(Ok(resp)) => resp.into_inner(), Ok(Err(st)) if st.code() == tonic::Code::Unimplemented => return None, _ => return None,

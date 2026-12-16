@@ -20,13 +20,29 @@ const STREAM_BATCH_ROWS: usize = 64;
 const STREAM_SCAN_PAGE: usize = 1024;
 const STREAM_CHANNEL_CAP: usize = 4;
 
-struct StreamBatchMemGuard { counter: Arc<AtomicU64>, bytes: u64 }
-impl Drop for StreamBatchMemGuard { fn drop(&mut self) { if self.bytes > 0 { self.counter.fetch_sub(self.bytes, Ordering::AcqRel); } } }
+struct StreamBatchMemGuard { counter: Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>, bytes: u64 }
+impl Drop for StreamBatchMemGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+            if let Some(ref gb) = self.global { gb.release_sql(self.bytes); }
+        }
+    }
+}
 
-fn reserve_batch_mem(counter: &Arc<AtomicU64>, tenant_slug: &str, max_query_bytes: u64, max_tenant_bytes: u64, bytes: u64) -> DbResult<StreamBatchMemGuard> {
+fn reserve_batch_mem(counter: &Arc<AtomicU64>, global: Option<Arc<simpledb_common::GlobalMemoryBudget>>, tenant_slug: &str, max_query_bytes: u64, max_tenant_bytes: u64, bytes: u64) -> DbResult<StreamBatchMemGuard> {
     if bytes > max_query_bytes { return Err(DbError::QueryLimitExceeded(format!("query memory quota exceeded ({bytes} > {max_query_bytes} bytes)"))); }
     match counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |c| { let n = c.saturating_add(bytes); (n <= max_tenant_bytes).then_some(n) }) {
-        Ok(_) => Ok(StreamBatchMemGuard { counter: counter.clone(), bytes }),
+        Ok(_) => {
+            if let Some(ref gb) = global && !gb.try_reserve_sql(bytes) {
+                counter.fetch_sub(bytes, Ordering::AcqRel);
+                return Err(DbError::QueryLimitExceeded(format!(
+                    "node global SQL memory budget exceeded ({} + {bytes} > {} bytes)",
+                    gb.sql_qos_in_use_bytes(), gb.sql_qos_budget_bytes()
+                )));
+            }
+            Ok(StreamBatchMemGuard { counter: counter.clone(), global, bytes })
+        }
         Err(cur) => Err(DbError::QueryLimitExceeded(format!("tenant '{tenant_slug}' working memory quota exceeded ({} > {max_tenant_bytes} bytes)", cur.saturating_add(bytes)))),
     }
 }
@@ -160,9 +176,10 @@ pub(crate) async fn try_start_stream_select(
     let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect(); let driver = tokio::spawn(async move {
         let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
         let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
-        let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), tmem_c.global_budget()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
+        let global_budget = tmem_c.global_budget();
+        let qos = QueryQos::new_with_global(&tenant_c, timeout, tmem_counter.clone(), global_budget.clone()); let pack_batch = |rows: Vec<Row>| -> DbResult<StreamBatch> {
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum::<u64>().max(64);
-            Ok(StreamBatch { rows, _mem: reserve_batch_mem(&tmem_counter, &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
+            Ok(StreamBatch { rows, _mem: reserve_batch_mem(&tmem_counter, global_budget.clone(), &tenant_c.tenant_slug, max_q_mem, max_t_mem, bytes)? })
         }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {
             if limit == Some(0) { return Ok(()); }
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);

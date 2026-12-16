@@ -397,8 +397,11 @@ fns! {
     ) -> DbResult<PartialAggBatch> => execute_partial_agg_with_overlay(engine, schema, tid, plan, read_ts, &HashMap::new()).await;
     pub fn execute_partial_agg_with_overlay(
         engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId, plan: &PartialAggPlan, read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>,
+    ) -> DbResult<PartialAggBatch> => execute_partial_agg_with_overlay_budgeted(engine, schema, tid, plan, read_ts, ov, CellBudget::new()).await;
+    pub fn execute_partial_agg_with_overlay_budgeted(
+        engine: &Arc<dyn StorageEngine>, schema: &Schema, tid: TenantId, plan: &PartialAggPlan, read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>, mut budget: CellBudget,
     ) -> DbResult<PartialAggBatch> => {
-        let (perc, mut budget) = (PercolatorStorage::new(engine.clone()), CellBudget::new());
+        let perc = PercolatorStorage::new(engine.clone());
         let sk = cd::encode_mvcc_write_subtag_prefix(tid, schema.table_id, MVCC_SUBTAG_ROW);
         let ek = cd::prefix_end(&sk).ok_or_else(|| DbError::Internal("prefix overflow".into()))?;
         if ov.is_empty() && let Some((gb, ops, tgs, max_t)) = plan_fast_int(schema, plan) {

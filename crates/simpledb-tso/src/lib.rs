@@ -190,6 +190,26 @@ impl TsoServer {
         }
         let mut g = self.1.lock(); g.2 = g.2.max(target); Ok(())
     }
+    pub fn try_allocate_batch_fast(&self, count: u32) -> Option<DbResult<(GlobalTs, u32)>> {
+        if self.is_fenced() { return Some(Err(unavail("TSO fenced"))); }
+        let (count, max_e) = (count.clamp(1, 65_536), (TSO_MAX_LOGICAL & !1) as u64);
+        let span = (count as u64) * 2;
+        let now = self.0.1.now_ms();
+        let mut g = self.1.lock();
+        let floor = g.3;
+        if Self::apply_floor(&mut g, floor).is_some() { return None; }
+        if now > g.0 && now < g.2 { (g.0, g.1) = (now, 0); }
+        let base = (g.1 as u64 + 1) & !1;
+        if base + span <= max_e && g.0 < g.2 {
+            g.1 = (base + span) as u32;
+            return Some(Ok((GlobalTs::compose(g.0, (base + 2) as u32), count)));
+        }
+        if g.0.saturating_add(1) < g.2 {
+            (g.0, g.1) = (g.0.saturating_add(1), span as u32);
+            return Some(Ok((GlobalTs::compose(g.0, 2), count)));
+        }
+        None
+    }
     pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
         let (count, max_e) = (count.clamp(1, 65_536), (TSO_MAX_LOGICAL & !1) as u64); let span = (count as u64) * 2; for _ in 0..4 {
             ensure!(!self.is_fenced(), unavail("TSO fenced")); let now = self.0.1.now_ms(); let mp = {
@@ -221,7 +241,7 @@ impl GrpcTsoConn {
         let ep = LsEndpoint::parse(&endpoint);
         let ch = tokio::time::timeout(Duration::from_secs(3), connect_channel(&ep.origin, ctls)).await.map_err(|_| unavail(format!("tso gRPC connect timeout {endpoint}")))??;
         let (req_tx, req_rx) = mpsc::channel::<TsoBatchReq>(256); let mut req = tonic::Request::new(ReceiverStream::new(req_rx));
-        attach_internal_token(&mut req, token); attach_ls_id(&mut req, ep.ls_id.as_deref());
+        attach_internal_token(&mut req, token); attach_ls_id(&mut req, ep.ls_id.as_deref()); simpledb_proto::attach_wire_version(&mut req);
         let mut inbound = tokio::time::timeout(Duration::from_secs(3), TsoServiceClient::new(ch).stream_tso(req))
             .await.map_err(|_| unavail(format!("tso gRPC stream timeout {endpoint}")))?
             .map_err(|st| unavail(format!("tso gRPC stream error: {st}")))?.into_inner();
@@ -247,30 +267,40 @@ impl GrpcTsoConn {
 struct RemoteTso {
     client: reqwest::Client, endpoints: Arc<Vec<String>>, active_idx: Arc<AtomicUsize>,
     token: Option<String>, client_tls: Option<ClientTlsConfig>, bg_adv: Arc<(AtomicU64, AtomicBool)>,
-    grpc_conn: Arc<tokio::sync::Mutex<Option<Arc<GrpcTsoConn>>>>, grpc_skip_until: Arc<Mutex<HashMap<String, Instant>>>,
+    grpc_conn: Arc<parking_lot::RwLock<Option<Arc<GrpcTsoConn>>>>,
+    grpc_connect_mu: Arc<tokio::sync::Mutex<()>>,
+    grpc_skip_until: Arc<Mutex<HashMap<String, Instant>>>,
 }
 impl RemoteTso {
     fn new(client: reqwest::Client, endpoints: Vec<String>, token: Option<String>, client_tls: Option<ClientTlsConfig>) -> Self {
         let mut norm: Vec<String> = endpoints.into_iter().map(|e| e.trim_end_matches('/').to_owned()).filter(|e| !e.is_empty()).collect();
         if norm.is_empty() { norm.push(String::new()); }
-        Self { client, endpoints: Arc::new(norm), active_idx: Arc::new(AtomicUsize::new(0)), token, client_tls, bg_adv: Arc::default(), grpc_conn: Arc::new(tokio::sync::Mutex::new(None)), grpc_skip_until: Arc::new(Mutex::new(HashMap::new())) }
+        Self {
+            client, endpoints: Arc::new(norm), active_idx: Arc::new(AtomicUsize::new(0)), token, client_tls,
+            bg_adv: Arc::default(), grpc_conn: Arc::new(parking_lot::RwLock::new(None)),
+            grpc_connect_mu: Arc::new(tokio::sync::Mutex::new(())), grpc_skip_until: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
     fn primary_endpoint(&self) -> &str { self.endpoints[self.active_idx.load(Ordering::Relaxed) % self.endpoints.len()].as_str() }
     async fn try_grpc_call(&self, op: tso_batch_req::Op) -> Option<DbResult<TsoBatchResp>> {
         let ep = self.primary_endpoint().to_owned();
         if ep.is_empty() || self.grpc_skip_until.lock().get(&ep).is_some_and(|u| Instant::now() < *u) { return None; }
-        let conn = {
-            let mut g = self.grpc_conn.lock().await;
-            if let Some(c) = g.as_ref() && c.endpoint == ep && c.alive.load(Ordering::Acquire) { c.clone() } else {
+        let conn = if let Some(c) = self.grpc_conn.read().as_ref().filter(|c| c.endpoint == ep && c.alive.load(Ordering::Acquire)) {
+            c.clone()
+        } else {
+            let _cg = self.grpc_connect_mu.lock().await;
+            if let Some(c) = self.grpc_conn.read().as_ref().filter(|c| c.endpoint == ep && c.alive.load(Ordering::Acquire)) {
+                c.clone()
+            } else {
                 match GrpcTsoConn::connect(ep.clone(), self.token.as_deref(), self.client_tls.as_ref()).await {
-                    Ok(c) => { *g = Some(c.clone()); c }
-                    Err(_) => { *g = None; self.grpc_skip_until.lock().insert(ep, Instant::now() + Duration::from_secs(10)); return None; }
+                    Ok(c) => { *self.grpc_conn.write() = Some(c.clone()); c }
+                    Err(_) => { *self.grpc_conn.write() = None; self.grpc_skip_until.lock().insert(ep, Instant::now() + Duration::from_secs(10)); return None; }
                 }
             }
         }; match conn.call(op).await {
             Ok(resp) if resp.error.is_empty() => Some(Ok(resp)), Ok(resp) if resp.error_code == 400 => Some(Err(DbError::SemanticError(resp.error))),
             Ok(resp) => Some(Err(unavail(resp.error))),
-            Err(_) => { *self.grpc_conn.lock().await = None; self.grpc_skip_until.lock().insert(ep, Instant::now() + Duration::from_secs(5)); None }
+            Err(_) => { *self.grpc_conn.write() = None; self.grpc_skip_until.lock().insert(ep, Instant::now() + Duration::from_secs(5)); None }
         }
     }
     async fn post_failover(&self, path: &str, body: &impl Serialize, op: &str) -> DbResult<reqwest::Response> {
@@ -366,21 +396,32 @@ impl TsoBatchClient {
                     for (i, w) in ws.into_iter().enumerate() { let _ = w.send(res.clone().map(|t| t.saturating_add_logical((i as u32) * 2))); }
                 });
             }
-        }); let (bg_adv, floor_bg, adv_linger) = (r.clone(), confirmed_floor.clone(), Duration::from_micros(wait_us.min(500)));
+        }); let (bg_adv, adv_sem, floor_bg, adv_linger) = (r.clone(), Arc::new(Semaphore::new(4)), confirmed_floor.clone(), Duration::from_micros(wait_us.min(500)));
         tokio::spawn(async move {
-            let mut ws = Vec::with_capacity(256); while let Some(first) = adv_rx.recv().await {
-                ws.push(first); drain_batch(&mut adv_rx, &mut ws, 32, adv_linger).await; let max_ts = ws.iter().map(|(ts, _)| *ts).max().unwrap_or(0);
-                if floor_bg.load(Ordering::Acquire) >= max_ts { for (_, tx) in ws.drain(..) { let _ = tx.send(Ok(())); } continue; }
-                match bg_adv.advance(max_ts).await {
-                    Ok(()) => { floor_bg.fetch_max(max_ts, Ordering::Release); for (_, tx) in ws.drain(..) { let _ = tx.send(Ok(())); } }
-                    Err(DbError::SemanticError(_)) if ws.len() > 1 => {
-                        for (ts, tx) in ws.drain(..) {
-                            let res = if floor_bg.load(Ordering::Acquire) >= ts { Ok(()) } else { bg_adv.advance(ts).await.inspect(|()| { floor_bg.fetch_max(ts, Ordering::Release); }) };
-                            let _ = tx.send(res);
-                        }
-                    }
-                    Err(e) => { for (_, tx) in ws.drain(..) { let _ = tx.send(Err(e.clone())); } }
+            while let Some(first) = adv_rx.recv().await {
+                let Ok(permit) = adv_sem.clone().acquire_owned().await else { break; };
+                let mut ws = Vec::with_capacity(256);
+                ws.push(first); drain_batch(&mut adv_rx, &mut ws, 32, adv_linger).await;
+                let max_ts = ws.iter().map(|(ts, _)| *ts).max().unwrap_or(0);
+                if floor_bg.load(Ordering::Acquire) >= max_ts {
+                    drop(permit);
+                    for (_, tx) in ws { let _ = tx.send(Ok(())); }
+                    continue;
                 }
+                let (bg, fl) = (bg_adv.clone(), floor_bg.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match bg.advance(max_ts).await {
+                        Ok(()) => { fl.fetch_max(max_ts, Ordering::Release); for (_, tx) in ws { let _ = tx.send(Ok(())); } }
+                        Err(DbError::SemanticError(_)) if ws.len() > 1 => {
+                            for (ts, tx) in ws {
+                                let res = if fl.load(Ordering::Acquire) >= ts { Ok(()) } else { bg.advance(ts).await.inspect(|()| { fl.fetch_max(ts, Ordering::Release); }) };
+                                let _ = tx.send(res);
+                            }
+                        }
+                        Err(e) => { for (_, tx) in ws { let _ = tx.send(Err(e.clone())); } }
+                    }
+                });
             }
         }); Self(TsoMode::Remote { alloc_tx, adv_tx, confirmed_floor, remote: r })
     }

@@ -138,20 +138,40 @@ def_fns! {
     pub async fn load_latest_manifest(store: &Osc) -> R<Option<Manifest>> {
         let paths = store.list_prefix("manifest/").await?;
         let (_, p) = some_or!(paths.iter().filter_map(|p| parse_manifest_id(p).map(|id| (id, p))).max_by_key(|x| x.0) => return Ok(None));
+        if let Some(cached) = store.get_cached_manifest(p) { return Ok(Some((*cached).clone())); }
         let raw = store.get(p).await?.ok_or_else(|| sto(format!("manifest disappeared: {p}")))?;
-        Ok(Some(decode_manifest_with_store(store, &raw).await?))
+        let decoded = decode_manifest_with_store(store, &raw).await?;
+        store.put_cached_manifest(p.clone(), Arc::new(decoded.clone()));
+        Ok(Some(decoded))
     }
     pub async fn decode_manifest_with_store(store: &Osc, raw: &[u8]) -> R<Manifest> {
         if !raw.starts_with(MNF4) { return Manifest::decode(raw); }
         let first = ManifestDeltaFrame::decode(raw)?;
-        let (mut prev_path, mut frames, mut hops) = (first.prev_manifest_path.clone(), vec![first], 0usize);
-        let max_hops = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8; let mut base = loop {
+        let (mut prev_path, mut frames, mut hops) = (first.prev_manifest_path.clone(), vec![(None::<String>, first)], 0usize);
+        let max_hops = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8;
+        let mut base = loop {
+            if let Some(cached) = store.get_cached_manifest(&prev_path) {
+                break (*cached).clone();
+            }
             hops += 1; bail_if!(hops > max_hops, cor("manifest delta chain exceeded checkpoint bound"));
             let prev_raw = store.get(&prev_path).await?.ok_or_else(|| sto(format!("manifest delta ancestor missing: {prev_path}")))?;
             if prev_raw.starts_with(MNF4) {
-                let df = ManifestDeltaFrame::decode(&prev_raw)?; prev_path = df.prev_manifest_path.clone(); frames.push(df);
-            } else { break Manifest::decode(&prev_raw)?; }
-        }; for frame in frames.iter().rev() { base.apply_delta(frame)?; }
+                let df = ManifestDeltaFrame::decode(&prev_raw)?;
+                let cur_path = prev_path;
+                prev_path = df.prev_manifest_path.clone();
+                frames.push((Some(cur_path), df));
+            } else {
+                let decoded = Manifest::decode(&prev_raw)?;
+                store.put_cached_manifest(prev_path, Arc::new(decoded.clone()));
+                break decoded;
+            }
+        };
+        for (path_opt, frame) in frames.iter().rev() {
+            base.apply_delta(frame)?;
+            if let Some(p) = path_opt {
+                store.put_cached_manifest(p.clone(), Arc::new(base.clone()));
+            }
+        }
         Ok(base)
     }
     /// Decode an ordered sequence of manifest `(id, path)` entries supporting both full frames
@@ -179,6 +199,7 @@ def_fns! {
             } else {
                 Manifest::decode(&raw)?
             };
+            store.put_cached_manifest(path.clone(), Arc::new(m.clone()));
             by_path.insert(path.clone(), out.len());
             out.push((id, path, m));
         }

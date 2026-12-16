@@ -97,6 +97,7 @@ pub struct GlobalMemoryBudget {
     sql_qos_budget_bytes: u64,
     memtable_in_use: std::sync::atomic::AtomicU64,
     sql_qos_in_use: std::sync::atomic::AtomicU64,
+    flush_wakers: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
 }
 
 impl GlobalMemoryBudget {
@@ -131,7 +132,25 @@ impl GlobalMemoryBudget {
             sql_qos_budget_bytes: sql_qos_budget_bytes.max(16 << 20),
             memtable_in_use: std::sync::atomic::AtomicU64::new(0),
             sql_qos_in_use: std::sync::atomic::AtomicU64::new(0),
+            flush_wakers: std::sync::Mutex::new(Vec::new()),
         })
+    }
+    pub fn register_flush_waker(&self, waker: std::sync::Weak<dyn Fn() + Send + Sync>) {
+        if let Ok(mut g) = self.flush_wakers.lock() {
+            g.retain(|w| w.strong_count() > 0);
+            g.push(waker);
+        }
+    }
+    pub fn notify_memtable_pressure(&self) {
+        let live: Vec<std::sync::Arc<dyn Fn() + Send + Sync>> = match self.flush_wakers.lock() {
+            Ok(mut g) => {
+                let mut out = Vec::with_capacity(g.len());
+                g.retain(|w| if let Some(cb) = w.upgrade() { out.push(cb); true } else { false });
+                out
+            }
+            Err(_) => return,
+        };
+        for cb in live { cb(); }
     }
     pub fn block_cache_budget_bytes(&self) -> u64 { self.block_cache_budget_bytes }
     pub fn memtable_budget_bytes(&self) -> u64 { self.memtable_budget_bytes }

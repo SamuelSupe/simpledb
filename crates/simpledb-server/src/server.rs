@@ -67,6 +67,7 @@ structs! {
         pub dump_sessions: Arc<DumpSessionManager>, pub shutdown_rx: watch::Receiver<bool>,
         pub lease_shutdown_rx: watch::Receiver<bool>, pub ha_lease_handle: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
         pub ha_lifecycle_lock: Arc<AsyncMutex<()>>, pub last_replica_auth_sync_ms: Arc<AtomicU64>, pub detached_ops: Arc<(AtomicUsize, Notify)>,
+        pub runtime_hooks: simpledb_storage::StorageRuntimeHooks, pub sst_refs: Option<Arc<simpledb_storage::InMemorySstRefTracker>>,
     }
     pub struct RunningNode { pub addr: SocketAddr, pub tls_enabled: bool, pub state: AppState, shutdown_tx: watch::Sender<bool>, lease_shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>> }
     struct TenantReq { start: Instant, tc: TraceContext, rt: Arc<NodeRuntime>, tenant: TenantContext, is_write: bool, _wgate: Option<OwnedRwLockReadGuard<()>>, _quota: Option<ConcurrencyGuard> }
@@ -437,7 +438,7 @@ macro_rules! add_routes { ($r:expr, $($p:literal => $h:expr),* $(,)?) => { $r $(
 fns! {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_app_state(cell_id: String, rt: Arc<NodeRuntime>, storage_cfg: StorageConfig, client_tls: Option<ClientTlsConfig>, auth_cfg: AuthConfig, oidc: Option<Arc<OidcVerifier>>, txn_cfg: TxnConfig, role: NodeRole, diag: DiagnosticsConfig, audit: Option<crate::AuditSinkHandle>, otel: OtelTracer, term: u64, shutdown_rx: watch::Receiver<bool>, lease_shutdown_rx: watch::Receiver<bool>) -> AppState {
-        AppState { cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, ha_term: Arc::new(AtomicU64::new(term)), ha_demoted: Default::default(), migrations: Default::default(), active_migrations: Default::default(), idem_locks: Default::default(), import_locks: Default::default(), import_jobs: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, lease_shutdown_rx, ha_lease_handle: Default::default(), ha_lifecycle_lock: Default::default(), last_replica_auth_sync_ms: Default::default(), detached_ops: Default::default() }
+        AppState { cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, ha_term: Arc::new(AtomicU64::new(term)), ha_demoted: Default::default(), migrations: Default::default(), active_migrations: Default::default(), idem_locks: Default::default(), import_locks: Default::default(), import_jobs: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, lease_shutdown_rx, ha_lease_handle: Default::default(), ha_lifecycle_lock: Default::default(), last_replica_auth_sync_ms: Default::default(), detached_ops: Default::default(), runtime_hooks: Default::default(), sst_refs: None }
     }
     fn wrap_idem(h: &str, b: &Value) -> Bytes { Bytes::from(serde_json::to_vec(&IdemEnvelope { h: h.into(), b: b.clone(), script_step: false }).unwrap_or_default()) }
     fn decode_idem_replay(cached: Bytes, scope: &str, eh: &str, lsn: Lsn) -> Result<(Bytes, &'static str), ApiError> {

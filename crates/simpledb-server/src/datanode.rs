@@ -1,7 +1,8 @@
 //! Phase 2.1: Single-process Multi-LS `DataNode` with cgroup-aware `GlobalMemoryArbiter`,
 //! shared `TieredCache` (L1 + NVMe Segmented Slab L2), and multi-LS HTTP/gRPC port multiplexing.
+use crate::dump::spawn_dump_session_reaper;
 use crate::grpc::build_cell_grpc_router;
-use crate::ha::{ORPHAN_PINS, spawn_standby_failover_loop};
+use crate::ha::{ORPHAN_PINS, abort_primary, claim_startup_primary_with_hooks, spawn_primary_lease_loop, spawn_standby_failover_loop};
 use crate::oidc::OidcVerifier;
 use crate::otel::OtelTracer;
 use crate::server::{AppState, ServerOptions, build_node_runtime_with_budget, build_router, make_app_state};
@@ -77,9 +78,21 @@ impl LogStreamHost {
         Ok(())
     }
     pub async fn shutdown(&self) {
-        let _ = self.lease_shutdown_tx.send(true); let _ = self.shutdown_tx.send(true);
-        self.state.ha_demoted.store(true, Ordering::Release); let rt = self.state.current_runtime(); rt.control.shutdown();
+        self.state.ha_demoted.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        let _hg = tokio::time::timeout(Duration::from_secs(5), self.state.ha_lifecycle_lock.lock()).await;
+        self.state.ha_demoted.store(true, Ordering::Release);
+        let rt = self.state.current_runtime();
+        self.state.dump_sessions.close_all_sessions(&rt).await;
+        rt.control.shutdown();
         if let Some(p) = &rt.primary_storage { p.mark_fenced(); let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
+        if let Some(r) = &rt.replica_storage { r.stop_background_sync(); }
+        let _ = self.lease_shutdown_tx.send(true);
+        if let Some(mut lh) = self.state.ha_lease_handle.lock().await.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut lh).await.is_err()
+        {
+            lh.abort();
+        }
         for h in self.bg_handles.lock().await.drain(..) { h.abort(); }
     }
 }
@@ -121,9 +134,17 @@ impl DataNodeState {
             mem_budget: Some(self.mem_arbiter.clone()),
             bg_runtime: Some(self.bg_runtime.clone()),
         };
+        let mut pre_ha = None;
         let (engine, primary, replica): OpenedLs = match cfg.role {
             NodeRole::Primary => {
-                let p = PrimaryStorage::open_with_hooks(cfg.storage.clone(), 0, None, hooks).await?;
+                let p = if let Some(ref ha) = cfg.opts.ha && ha.enabled {
+                    let adv = ha.advertise_url.clone().unwrap_or_else(|| format!("{advertise_url}/ls/{}", cfg.ls_id));
+                    let (p, l, c) = claim_startup_primary_with_hooks(&cfg.storage, ha, &adv, cfg.opts.client_tls.as_ref(), hooks.clone()).await?;
+                    pre_ha = Some((l, c, ha.clone(), adv));
+                    p
+                } else {
+                    PrimaryStorage::open_with_hooks(cfg.storage.clone(), 0, None, hooks.clone()).await?
+                };
                 let tracker: Arc<dyn SstRefTracker> = if matches!(cfg.storage.object_store, ObjectStoreConfig::Memory) {
                     self.sst_refs.clone()
                 } else {
@@ -133,7 +154,7 @@ impl DataNodeState {
                 (p.clone(), Some(p), None)
             }
             NodeRole::Replica | NodeRole::Router => {
-                let rep = ReplicaStorage::open_with_hooks(cfg.storage.clone(), hooks).await?;
+                let rep = ReplicaStorage::open_with_hooks(cfg.storage.clone(), hooks.clone()).await?;
                 let (f_tx, f_rx) = watch::channel(false); follower_stop_tx = Some(f_tx.clone()); let mut s_rx = shutdown_rx.clone();
                 bg.push(self.bg_runtime.spawn(async move { wait_shutdown(&mut s_rx).await; let _ = f_tx.send(true); }));
                 if let Some(ref ha) = cfg.opts.ha && ha.enabled {
@@ -146,12 +167,27 @@ impl DataNodeState {
                 }
                 (rep.clone(), None, Some(rep))
             }
-        }; let rt = build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary, replica, &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await?;
+        };
+        let rt = match build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary.clone(), replica, &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await {
+            Ok(rt) => rt,
+            Err(e) => {
+                if let (Some(p), Some((l, c, _, _))) = (primary, pre_ha) { abort_primary(&p, &c, &l).await; }
+                return Err(e);
+            }
+        };
         let obs = build_http_client(cfg.opts.client_tls.as_ref(), 4, 5)?;
-        let oidc = cfg.opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone())); let state = make_app_state(
+        let oidc = cfg.opts.oidc.filter(|c| c.enabled).map(|c| OidcVerifier::new(c, obs.clone()));
+        let init_term = pre_ha.as_ref().map_or(0, |(l, _, _, _)| l.record.term);
+        let mut state = make_app_state(
             cfg.ls_id.clone(), rt, cfg.storage.clone(), cfg.opts.client_tls.clone(), self.auth_cfg.clone(), oidc, cfg.txn.clone(), cfg.role,
-            cfg.opts.diagnostics.clone(), None, OtelTracer::disabled(format!("simpledb-datanode-{}", cfg.ls_id)), 0, shutdown_rx.clone(), lease_shutdown_rx,
-        ); if let Some(ha) = cfg.opts.ha && ha.enabled && cfg.role != NodeRole::Primary && ha.auto_promote {
+            cfg.opts.diagnostics.clone(), None, OtelTracer::disabled(format!("simpledb-datanode-{}", cfg.ls_id)), init_term, shutdown_rx.clone(), lease_shutdown_rx.clone(),
+        );
+        state.runtime_hooks = hooks;
+        state.sst_refs = Some(self.sst_refs.clone());
+        bg.push(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone()));
+        if let Some((l, c, ha, adv)) = pre_ha {
+            *state.ha_lease_handle.lock().await = Some(spawn_primary_lease_loop(state.clone(), ha, adv, l, c, lease_shutdown_rx));
+        } else if let Some(ha) = cfg.opts.ha && ha.enabled && cfg.role != NodeRole::Primary && ha.auto_promote {
             let adv = ha.advertise_url.clone().unwrap_or_else(|| format!("{advertise_url}/ls/{}", cfg.ls_id));
             let ftx = follower_stop_tx.unwrap_or_else(|| watch::channel(false).0);
             bg.push(spawn_standby_failover_loop(state.clone(), ha, adv, ftx, shutdown_rx));
@@ -238,7 +274,18 @@ async fn handle_dn_unmount(State(dn): State<Arc<DataNodeState>>, headers: Header
 
 async fn handle_dn_promote(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap, Path(ls_id): Path<String>) -> Response {
     if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
+    let _mg = dn.mount_lock.lock().await;
     let Some(host) = dn.resolve_ls(Some(&ls_id)) else { return json_err(StatusCode::NOT_FOUND, "LS not found"); };
+    if let Some(ref rk) = host.storage_root_key {
+        for e in dn.shards.iter() {
+            if e.key() != &ls_id && e.value().role() == NodeRole::Primary && e.value().storage_root_key.as_deref() == Some(rk.as_str()) {
+                return json_err(
+                    StatusCode::CONFLICT,
+                    format!("cannot promote LS '{ls_id}': storage root '{rk}' is already owned by Primary LS '{}'", e.key()),
+                );
+            }
+        }
+    }
     let next_term = host.state.ha_term.load(Ordering::Acquire).saturating_add(1); match host.promote_in_place(next_term, None).await {
         Ok(elapsed) => axum::Json(json!({ "ls_id": ls_id, "role": host.role().to_string(), "term": next_term, "rto_ms": elapsed.as_millis() as u64, "visible_lsn": host.visible_lsn() })).into_response(),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

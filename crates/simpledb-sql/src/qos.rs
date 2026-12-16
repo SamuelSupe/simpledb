@@ -33,6 +33,11 @@ impl QosMemTracker {
             next.filter(|&n| n > self.0 || n > self.3.load(Acquire)).map_or(Ok(()), |n| self.slow_alloc(bytes, n))
         };
         pub fn used_bytes() -> u64 => self.2.load(Relaxed);
+        pub fn release(bytes: u64) => {
+            if bytes > 0 {
+                let _ = self.2.try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(bytes)));
+            }
+        };
         #[cold] fn slow_alloc(bytes: u64, next: u64) -> DbResult<()> => {
             let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |msg: String| {
                 self.2.fetch_sub(bytes, Relaxed); Err(DbError::QueryLimitExceeded(msg))
@@ -85,14 +90,19 @@ impl QueryQos {
         #[inline] pub fn check_deadline() -> DbResult<()> => (Instant::now() < self.deadline).then_some(())
             .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.mem.try_alloc(bytes);
+        #[inline] pub fn release_mem(bytes: u64) => self.mem.release(bytes);
         pub fn used_bytes() -> u64 => self.mem.used_bytes();
     }
 }
 #[inline]
 pub fn approx_row_bytes(row: &[Datum]) -> u64 {
-    row.iter().fold(32 + row.len() as u64 * 24, |n, d| match d {
-        Datum::String(s) => n.saturating_add(s.len() as u64), Datum::Bytes(b) => n.saturating_add(b.len() as u64),
-        Datum::Jsonb(j) => n.saturating_add(j.as_bytes().len() as u64), _ => n,
+    let slot = std::mem::size_of::<Datum>() as u64;
+    row.iter().fold(32 + row.len() as u64 * slot, |n, d| match d {
+        Datum::String(s) | Datum::Enum(_, s) => n.saturating_add(s.len() as u64),
+        Datum::Bytes(b) => n.saturating_add(b.len() as u64),
+        Datum::Jsonb(j) => n.saturating_add(j.as_bytes().len() as u64),
+        Datum::WideDecimal(w) => n.saturating_add((w.digits() / 2).saturating_add(16)),
+        _ => n,
     })
 }
 tokio::task_local! { pub(crate) static STATEMENT_MICROS: i64; }

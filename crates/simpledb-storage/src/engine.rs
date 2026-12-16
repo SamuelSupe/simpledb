@@ -83,12 +83,14 @@ def_struct! {
         sst_refs: RwLock<Option<(String, Arc<dyn crate::split::SstRefTracker>)>>,
         mem_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>,
         tracked_mem_bytes: AtomicU64,
+        _mem_waker: Option<Arc<dyn Fn() + Send + Sync>>,
         bg_runtime: Option<tokio::runtime::Handle>,
     }
     pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
     pub struct ReplicaStorage {
         core: LsmCore, meta_backend: Arc<dyn Mcb>, last_wal_seq: AtomicU64, writer_epoch: AtomicU64, lsn_notify: Notify, sync_lock: AsyncMutex<()>,
         pushed_wal_applied: AtomicU64, pending_safe_ts: SyncMutex<(u64, Lsn)>, shutdown_tx: watch::Sender<bool>,
+        mem_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>, tracked_mem_bytes: AtomicU64,
     }
 }
 def_enum! {
@@ -148,6 +150,7 @@ define_storage_engine! {
             let mut c = 0u64; for k in keys { c += u64::from(self.get_raw(k, ts).await?.is_some()); }
             Ok(c)
         }
+        async fn sample_range_boundaries(&self, _s: &[u8], _e: &[u8], _max_samples: usize) -> Vec<B> { Vec::new() }
         fn try_visit_memtable_puts(&self, _s: &[u8], _e: &[u8], _ts: Lsn, _f: &mut dyn FnMut(&[u8], &B) -> R<bool>) -> Option<R<()>> { None }
         async fn visit_raw_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisFn<'_>) -> R<()> {
             for (k, v) in self.scan_raw(s, e, ts).await? { ret_if!(!f(&k, &v)?, Ok(())); }
@@ -550,6 +553,53 @@ impl LsmCore {
             let (mems, m) = { let st = self.state.read(); (std::iter::once(st.0.clone()).chain(st.1.iter().rev().cloned()).collect::<Vec<_>>(), st.2.clone()) };
             self.lock_table.replace_all(self.load_locks_from_snap(&mems, &m, vis).await?); Ok(())
         }
+        async fn sample_range_boundaries(&self, s: &[u8], e: &[u8], max_samples: usize) -> Vec<B> {
+            ret_if!(s >= e || max_samples == 0, Vec::new());
+            let (mems, ssts) = {
+                let g = self.state.read();
+                let mems: Vec<_> = g.all_mems().filter(|m| !m.is_empty()).cloned().collect();
+                let mut ssts = Vec::new();
+                for sst in g.2.l0_ssts.iter().chain(g.2.levels.iter().flatten()) {
+                    if sst.matches_range_cf(s, e) && sst.max_user_key.as_ref() >= s && sst.min_user_key.as_ref() < e {
+                        ssts.push(sst.clone());
+                    }
+                }
+                (mems, ssts)
+            };
+            let mut keys: Vec<B> = Vec::new();
+            for sst in ssts.iter().take(64) {
+                if sst.min_user_key.as_ref() >= s && sst.min_user_key.as_ref() < e {
+                    keys.push(sst.min_user_key.clone());
+                }
+                if sst.max_user_key.as_ref() >= s && sst.max_user_key.as_ref() < e {
+                    keys.push(sst.max_user_key.clone());
+                }
+                if let Ok(footer) = self.footer(sst).await {
+                    let stride = (footer.index.len() / 16).max(1);
+                    for ent in footer.index.iter().step_by(stride) {
+                        if let Ok((uk, _)) = decode_mvcc_key(&ent.first_internal_key) && uk >= s && uk < e {
+                            keys.push(B::copy_from_slice(uk));
+                        }
+                    }
+                }
+            }
+            for mem in &mems {
+                mem.sample_range_keys_into(s, e, max_samples, &mut keys);
+            }
+            keys.sort();
+            keys.dedup();
+            if keys.len() <= max_samples {
+                return keys;
+            }
+            let n = keys.len();
+            let mut out = Vec::with_capacity(max_samples);
+            for i in 0..max_samples {
+                let idx = (i * (n - 1)) / (max_samples - 1).max(1);
+                out.push(keys[idx].clone());
+            }
+            out.dedup();
+            out
+        }
         fn collect_ssts(m: &Mf, s: &[u8], e: &[u8], after: Option<Lsn>, ts: Lsn) -> OverlapSsts {
             let has_c = !m.sst_clips.is_empty();
             let keep = |x: &&Sm| x.matches_range_cf(s, e) && sst_overlaps(x, s, e, false, ts) && after.is_none_or(|a| x.max_ts > a)
@@ -596,14 +646,25 @@ impl LsmCore {
         mut mk_cat: impl FnMut(Vec<Sm>, usize) -> T, mut mk_sst: impl FnMut(SstReader, &[u8], &[u8]) -> T,
     ) -> R<Vec<T>> {
         let sm = self.cfg.sst_small_whole_read_bytes; let mut srcs: Vec<_> = mems.into_iter().filter(|mt| !mt.is_empty()).map(&mut mk_mem).collect();
+        let write_pfx_hash = (!rev).then(|| {
+            if s.len() < 24 || s[0] != NS_TENANT || s[9] != simpledb_common::codec::TENANT_NS_DATA || s[14] != simpledb_common::DATA_TAG_MVCC_WRITE {
+                return None;
+            }
+            let rem = simpledb_common::codec::skip_bytes_ascending(&s[15..]).ok()?;
+            let pfx = match rem.len() { 0 => s, 8 => &s[..s.len() - 8], _ => return None };
+            let end = simpledb_common::codec::prefix_end(pfx)?;
+            (e <= end.as_ref()).then(|| crate::bloom::double_hash(pfx))
+        }).flatten();
         for (mut mat, dis) in groups {
             when!(rev => mat.reverse());
             // BUG-29b + BUG-V20-4d: reverse Concat requires strict raw disjointness & no clips.
             let rdis = mat.len() > 1 && mat.windows(2).all(|w| w[0].min_user_key > w[1].max_user_key);
-            pick!(m.sst_clips.is_empty() && pick!(rev => rdis; dis) => srcs.push(mk_cat(mat, sm)); eager.extend(mat));
+            // For single-key CF_WRITE prefix lookups, open eagerly so prefix Bloom filters reject non-matching SSTs with 0 block reads.
+            pick!(write_pfx_hash.is_none() && m.sst_clips.is_empty() && pick!(rev => rdis; dis) => srcs.push(mk_cat(mat, sm)); eager.extend(mat));
         }
         let ids: Vec<_> = pick!(m.sst_clips.is_empty() => vec![]; eager.iter().map(|x| x.id.clone()).collect());
         let readers = open_sst_readers(&self.store, &self.cache, sm, eager).await?; for (i, r) in readers.into_iter().enumerate() {
+            if let Some(h) = write_pfx_hash && !r.may_contain_write_prefix(h) { continue; }
             if let Some(clip) = ids.get(i).and_then(|id| m.sst_clips.get(id)) {
                 let mut it = clip.clip_subranges(s, e).into_iter().flatten().peekable(); let mut ropt = Some(r);
                 while let Some((es, ee)) = it.next() {
@@ -721,6 +782,19 @@ impl PrimaryInner {
             let _al = self.apply_lock.lock(); let mut g = self.core.state.write();
             when!(!g.0.is_empty() => g.freeze_active(&self.core.cfg)); (self.p(P_DUR_WAL), self.p(P_DUR_LSN), self.p(P_DUR_MS))
         }
+        fn freeze_active_for_memory_pressure(&self) -> bool {
+            let Some(ref b) = self.mem_budget else { return false; };
+            if !b.memtable_pressure() { return false; }
+            let over = b.memtable_over_budget();
+            let _al = self.apply_lock.lock();
+            let mut g = self.core.state.write();
+            if !g.0.is_empty() && (over || g.0.approx_size() >= (64 << 10)) {
+                g.freeze_active(&self.core.cfg);
+                true
+            } else {
+                false
+            }
+        }
         fn advance_durable(&self, wal_seq: u64, lsn: Lsn, cms: u64) {
             self.atoms[P_DUR_WAL].fetch_max(wal_seq, AR); self.atoms[P_DUR_LSN].fetch_max(lsn, AR);
             self.atoms[P_READ_LSN].fetch_max(lsn, REL); self.atoms[P_DUR_MS].fetch_max(cms, AR); self.durable_notify.notify_waiters();
@@ -778,8 +852,10 @@ impl PrimaryInner {
             self.check_writable()?; let (l0, imm) = { let g = self.core.state.read(); (g.2.l0_ssts.len(), g.1.len()) };
             bail_if!(l0 >= self.core.cfg.l0_stop_trigger || imm >= self.core.cfg.max_imm_memtables * 2, E::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})")));
             if let Some(ref b) = self.mem_budget && b.memtable_over_budget() {
+                let _ = self.freeze_active_for_memory_pressure();
+                b.notify_memtable_pressure();
                 self.flush_notify.notify_one();
-                for _ in 0..20 {
+                for _ in 0..40 {
                     tokio::time::sleep(ms(10)).await;
                     if !b.memtable_over_budget() { break; }
                 }
@@ -828,12 +904,16 @@ impl PrimaryInner {
         }
     }
 }
+impl Drop for PrimaryInner {
+    fn drop(&mut self) {
+        let rem = self.tracked_mem_bytes.swap(0, AR);
+        if rem > 0 && let Some(ref b) = self.mem_budget { b.release_memtable(rem); }
+    }
+}
 impl Drop for PrimaryStorage {
     def_fns! {
         fn drop(&mut self) {
             self.inner.shutdown.store(true, REL); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one(); self.inner.durable_notify.notify_waiters();
-            let rem = self.inner.tracked_mem_bytes.swap(0, AR);
-            if rem > 0 && let Some(ref b) = self.inner.mem_budget { b.release_memtable(rem); }
         }
     }
 }
@@ -998,12 +1078,18 @@ impl PrimaryStorage {
             );
             let bg_rt = hooks.bg_runtime.clone().unwrap_or_else(tokio::runtime::Handle::current);
             if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_memtable_bytes(init_mem_bytes); }
+            let mem_waker: Option<Arc<dyn Fn() + Send + Sync>> = hooks.mem_budget.as_ref().map(|b| {
+                let f = fnf.clone();
+                let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || f.notify_one());
+                b.register_flush_waker(Arc::downgrade(&cb));
+                cb
+            });
             let inner = Arc::new(PrimaryInner {
                 lease_fence: std::sync::OnceLock::new(), core, manifest_coord: mc, meta_backend: meta, writer_epoch: ep, fenced,
                 apply_lock: SyncMutex::new(()), locks: [(); 3].map(|_| AsyncMutex::new(())), flush_notify: fnf.clone(), compact_notify: cnf.clone(), durable_notify: Notify::new(),
                 atoms: [mseq, max_ts, max_ms, max_ts, max_ts, 0, 0].map(AtomicU64::new), commit_queue: cq, wal_ring: WalRingBuffer::new(ring_b),
                 repl_tx, safe_ts_hint_tx: watch::channel((0, 0, 0)).0, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
-                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), bg_runtime: hooks.bg_runtime,
+                sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, bg_runtime: hooks.bg_runtime,
             }); let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
             if let Some(w) = wal_worker {
                 w.send(Box::pin(commits)).map_err(|_| int_err("WAL worker stopped during open"))?;
@@ -1283,6 +1369,7 @@ def_fns! {
         loop {
             let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
             let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => return);
+            let _ = inner.freeze_active_for_memory_pressure();
             when!(let Err(e) = inner.drain_immutables_fifo(true).await, !matches!(e, E::WriterFenced) => tracing::error!("memtable flush failed: {e}"));
         }
     }
@@ -1327,6 +1414,9 @@ macro_rules! impl_storage_engine {
             fn tenant_catalog_meta(&self, tid: Tid) -> (u64, Lsn) { self.lsm_core().tenant_catalog_meta(tid) }
             fn min_retained_gc_ts(&self) -> Lsn { self.lsm_core().state.read().2.min_retained_gc_ts }
             fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.lsm_core().approx_range_entries(s, e) }
+            async fn sample_range_boundaries(&self, s: &[u8], e: &[u8], max_samples: usize) -> Vec<B> {
+                self.lsm_core().sample_range_boundaries(s, e, max_samples).await
+            }
             fn pinned_snapshots(&self) -> Vec<(String, Lsn)> {
                 self.lsm_core().state.read().2.pinned_snapshots.iter().map(|(k, &v)| (k.clone(), v)).collect()
             }
@@ -1479,7 +1569,15 @@ impl_storage_engine! {
         }
     }
 }
-impl Drop for ReplicaStorage { def_fns! { fn drop(&mut self) { let _ = self.shutdown_tx.send(true); } } }
+impl Drop for ReplicaStorage {
+    def_fns! {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+            let rem = self.tracked_mem_bytes.swap(0, AR);
+            if rem > 0 && let Some(ref b) = self.mem_budget { b.release_memtable(rem); }
+        }
+    }
+}
 impl ReplicaStorage {
     def_fns! {
         pub async fn open(cfg: StorageConfig) -> R<Arc<Self>> { Self::open_with_shared_cache(cfg, None).await }
@@ -1523,10 +1621,21 @@ impl ReplicaStorage {
                 cfg, store, meta, term, lid, hooks, Some((warm_mem, warm_seq, warm_fl_seq, warm_ts, warm_drops)),
             ).await?; Ok(primary)
         }
+        fn sync_replica_mem_budget(&self, active_bytes: u64) {
+            let Some(ref b) = self.mem_budget else { return; };
+            let prev = self.tracked_mem_bytes.swap(active_bytes, AR);
+            if active_bytes > prev {
+                b.add_memtable_bytes(active_bytes - prev);
+            } else if prev > active_bytes {
+                b.release_memtable(prev - active_bytes);
+            }
+        }
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
             // Phase 1 (BEFORE A_VIS advances): stage any incoming lock Put ops so readers/safe_ts never skip them.
             stage_wal_lock_puts(&self.core.lock_table, seg); let active = self.core.state.read().0.clone();
-            let (tc, mut tcat) = apply_wal_ops(&active, seg); if !seg.dropped_tenants.is_empty() {
+            let (tc, mut tcat) = apply_wal_ops(&active, seg);
+            self.sync_replica_mem_budget(active.approx_size() as u64);
+            if !seg.dropped_tenants.is_empty() {
                 for &(tid, _) in &seg.dropped_tenants { when!(!tcat.contains(&tid) => tcat.push(tid)); }
                 self.core.apply_wal_drops(&seg.dropped_tenants);
             }
@@ -1568,12 +1677,15 @@ impl ReplicaStorage {
                 m.merge_drops(drops); (lseq, rts) = (seq, ts); brk_if!(!gap);
             }
             let (vis, ep, poll_ms, (shutdown_tx, mut srx)) = (m.last_flushed_ts.max(rts).max(manifest_max_sst_ts(&m)), m.writer_epoch, cfg.replica_poll_interval_ms.max(10), watch::channel(false));
+            let init_mem_bytes = active.approx_size() as u64;
             let (mut wrx, core) = (meta.watch_metadata_notify(srx.clone()).await.ok().flatten(), LsmCore::open_with_cache(cfg, store, active, m, vis, hooks.shared_cache).await?);
             let bg_rt = hooks.bg_runtime.unwrap_or_else(tokio::runtime::Handle::current);
+            if init_mem_bytes > 0 && let Some(ref b) = hooks.mem_budget { b.add_memtable_bytes(init_mem_bytes); }
             let replica = Arc::new(Self {
                 core, meta_backend: meta, last_wal_seq: AtomicU64::new(lseq), writer_epoch: AtomicU64::new(ep),
                 lsn_notify: Notify::new(), sync_lock: AsyncMutex::new(()), pushed_wal_applied: AtomicU64::new(0),
                 pending_safe_ts: SyncMutex::new((0, 0)), shutdown_tx,
+                mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes),
             });
             let (push_pref, bg) = ((replica.core.cfg.replicated_wal || replica.core.cfg.wal_upload_concurrency > 1) && replica.meta_backend.uses_epoch_paths(), Arc::downgrade(&replica));
             bg_rt.spawn(async move {
@@ -1628,6 +1740,7 @@ impl ReplicaStorage {
                 let mut g = self.core.state.write(); g.2 = new_m;
                 when!(let Some(na) = rebuilt => g.0 = na); when!(fseq >= cur_seq => self.last_wal_seq.store(fseq, REL));
                 self.writer_epoch.fetch_max(ep, AR);
+                if replaced { self.sync_replica_mem_budget(g.0.approx_size() as u64); }
             }
             when!(fseq > cur_seq || vis_ts > prev_vis || da => self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis)));
             self.core.atoms[A_VIS].fetch_max(vis_ts, AR);

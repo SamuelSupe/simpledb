@@ -175,6 +175,7 @@ impl TxnManager {
         pub fn active_tenant_txn_count(tid: TenantId) -> u32 => self.inner.tenant_count(tid, false);
         pub fn active_tenant_rw_txn_count(tid: TenantId) -> u32 => self.inner.tenant_count(tid, true);
         pub async fn acquire_tenant_write_gate(tid: TenantId) -> OwnedRwLockReadGuard<()> => self.wgate(tid).read_owned().await;
+        pub fn try_acquire_tenant_write_gate(tid: TenantId) -> Option<OwnedRwLockReadGuard<()>> => self.wgate(tid).try_read_owned().ok();
         pub async fn freeze_tenant_writes(tid: TenantId) -> OwnedRwLockWriteGuard<()> => self.wgate(tid).write_owned().await;
         pub fn min_active_snapshot_lsn() -> Lsn => self.min_over_shards(|s| min_opt(s.ro.min_ts(), s.rw.min_ts()));
         pub fn min_active_rw_snapshot_lsn() -> Lsn => self.min_over_shards(|s| s.rw.min_ts());

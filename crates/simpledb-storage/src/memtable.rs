@@ -76,6 +76,27 @@ impl MemTable {
             ret_if!(s >= e || self.is_empty(), 0);
             self.0.range((Bound::Included(Ik::new(s, u64::MAX)), Bound::Excluded(Ik::new(e, u64::MAX)))).take(4096).count() as u64
         }
+        pub fn sample_range_keys_into(&self, s: &[u8], e: &[u8], max_samples: usize, out: &mut Vec<B>) {
+            ret_if!(s >= e || self.is_empty() || max_samples == 0, ());
+            let mut all = Vec::new();
+            let mut last_uk = Vec::<u8>::new();
+            for ent in self.0.range((Bound::Included(Ik::new(s, u64::MAX)), Bound::Excluded(Ik::new(e, u64::MAX)))).take(16_384) {
+                if let Ok((uk, _)) = decode_mvcc_key(ent.key().as_bytes()) && uk != last_uk.as_slice() {
+                    last_uk.clear();
+                    last_uk.extend_from_slice(uk);
+                    all.push(B::copy_from_slice(uk));
+                }
+            }
+            if all.len() <= max_samples {
+                out.extend(all);
+                return;
+            }
+            let n = all.len();
+            for i in 0..max_samples {
+                let idx = (i * (n - 1)) / (max_samples - 1).max(1);
+                out.push(all[idx].clone());
+            }
+        }
     }
     pub fn count_visible_sorted_slices(&self, ks: &[&[u8]], ts: Lsn, mut skip: impl FnMut(&[u8], Lsn) -> bool) -> u64 {
         ret_if!(ks.is_empty(), 0);

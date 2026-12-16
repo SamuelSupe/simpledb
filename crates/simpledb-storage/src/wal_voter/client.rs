@@ -1,4 +1,4 @@
-use super::{MAX_TAIL, MultiLsOp, MultiLsReply, MultiLsRequest, Reply, Request, VolumeId, encode, receive};
+use super::{MAX_TAIL, MAX_TAIL_BYTES, MultiLsOp, MultiLsReply, MultiLsRequest, Reply, Request, VolumeId, encode, receive};
 use crate::{prelude::*, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use futures::{StreamExt, stream};
 use parking_lot::Mutex;
@@ -54,7 +54,7 @@ impl Peer {
 }
 def_struct! {
     #[derive(Default)]
-    struct Tail { indexed: u64, committed: u64, entries: VecDeque<B>, synced: [u64; 3], rejected: [bool; 3], fenced: bool }
+    struct Tail { indexed: u64, committed: u64, entries: VecDeque<B>, tail_bytes: usize, synced: [u64; 3], rejected: [bool; 3], fenced: bool }
     struct Log { scope: String, epoch: u64, ls_id: Option<String>, tail: Mutex<Tail>, ready: Notify }
     pub(crate) struct Group { log: Arc<Log>, changes: watch::Sender<u64>, pub(crate) publish: tokio::sync::Mutex<()>, pub(crate) members: [VolumeId; 3] }
 }
@@ -80,7 +80,9 @@ impl Group {
         pub(crate) fn indexed_through(&self, seq: u64) -> R<()> {
             let mut t = self.log.tail.lock(); ret_if!(seq <= t.indexed, Ok(()));
             bail_if!(seq > t.committed && !t.entries.is_empty(), E::WriterFenced); let n = t.entries.len().min((seq - t.indexed) as usize);
-            t.entries.drain(..n); (t.indexed, t.committed) = (seq, t.committed.max(seq)); Ok(())
+            let drained_bytes: usize = t.entries.drain(..n).map(|b| b.len()).sum();
+            t.tail_bytes = t.tail_bytes.saturating_sub(drained_bytes);
+            (t.indexed, t.committed) = (seq, t.committed.max(seq)); Ok(())
         }
         pub(crate) fn stage(&self, epoch: u64, seq: u64, bytes: B) -> R<bool> {
             bail_if!(epoch != self.epoch(), E::WriterFenced); let mut t = self.log.tail.lock();
@@ -88,7 +90,12 @@ impl Group {
             when!(let Some(b) = t.entries.get(off) => {
                 bail_if!(b != &bytes, E::WriterFenced); drop(t);
                 self.changes.send_if_modified(|cur| if seq > *cur { *cur = seq; true } else { false }); return Ok(true);
-            }); ret_if!(off != t.entries.len() || off >= MAX_TAIL, Ok(false));
+            });
+            ret_if!(
+                off != t.entries.len() || off >= MAX_TAIL || (!t.entries.is_empty() && t.tail_bytes.saturating_add(bytes.len()) > MAX_TAIL_BYTES),
+                Ok(false)
+            );
+            t.tail_bytes = t.tail_bytes.saturating_add(bytes.len());
             t.entries.push_back(bytes); drop(t); self.changes.send_if_modified(|cur| if seq > *cur { *cur = seq; true } else { false }); Ok(true)
         }
         pub(crate) async fn confirm(&self, seq: u64) -> R<()> {
@@ -205,7 +212,7 @@ mod tests {
             let (changes, _) = watch::channel(0); Self {
                 log: Arc::new(Log {
                     scope: "cell".into(), epoch, ls_id: None, ready: Notify::new(),
-                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), synced, rejected: [false; 3], fenced: false }),
+                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced, rejected: [false; 3], fenced: false }),
                 }), changes, members: [1, 2, 3], publish: tokio::sync::Mutex::new(()),
             }
         }
@@ -285,7 +292,7 @@ mod tests {
             let group = Group {
                 log: Arc::new(Log {
                     scope: format!("scope-{ls_id}"), epoch: 1, ls_id: Some(ls_id.to_owned()), ready: Notify::new(),
-                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), synced: [0; 3], rejected: [false; 3], fenced: false }),
+                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
                 }), changes, members: [volume, volume + 1, volume + 2], publish: tokio::sync::Mutex::new(()),
             };
             let mut updates = group.changes.subscribe();
@@ -306,5 +313,32 @@ mod tests {
             MultiLsReply::LsList(v) => assert_eq!(v, vec!["ls-alpha".to_string(), "ls-beta".to_string()]),
             other => panic!("expected LsList with both LSs, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn phase_d4_group_stage_enforces_max_tail_bytes() {
+        let (changes, _) = watch::channel(0u64);
+        let group = Group {
+            log: Arc::new(Log {
+                scope: "scope-cap".into(), epoch: 1, ls_id: None, ready: Notify::new(),
+                tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
+            }),
+            changes,
+            members: [1, 2, 3],
+            publish: tokio::sync::Mutex::new(()),
+        };
+        let chunk = Bytes::from(vec![0xABu8; 2 * 1024 * 1024]); // 2 MiB each
+        let mut staged = 0usize;
+        for seq in 1u64..=10 {
+            if group.stage(1, seq, chunk.clone()).unwrap() {
+                staged += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(staged, 6, "2 MiB * 6 == 12 MiB == MAX_TAIL_BYTES; 7th must return Ok(false)");
+        // Advancing indexed drops buffered entries & bytes, allowing staging to resume.
+        group.log.tail.lock().indexed = 3;
+        assert!(group.stage(1, 7, chunk).unwrap(), "staging must succeed after indexed trims tail_bytes");
     }
 }

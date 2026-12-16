@@ -231,14 +231,33 @@ impl DistributedRuntime {
     afns! {
         #[allow(clippy::too_many_arguments)]
         pub async fn try_execute_query(self: &Arc<Self>, guard: &crate::control::Access, slug: &str, db: &str, sql: &str, params: &[Datum], tx_id: Option<&str>, as_of_lsn: Option<Lsn>, minimum: u64, read_pref: ReadPreference, auth_ctx: Option<&TenantContext>, key: Option<&crate::replay::ReplayKey>) -> DbResult<Option<ExecutionOutput>> {
-            let Some(plan) = plan_distributed_sql(slug, db, sql, params, &self.catalog)? else {
-                bail_if!(tx_id.is_some_and(|id| id.starts_with(GLOBAL_TX_PREFIX)), unsup_err("local statement in distributed transaction"));
-                return Ok(None);
+            self.try_execute_query_with_plan(guard, slug, db, sql, params, tx_id, as_of_lsn, minimum, read_pref, auth_ctx, key, None).await
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn try_execute_query_with_plan(self: &Arc<Self>, guard: &crate::control::Access, slug: &str, db: &str, sql: &str, params: &[Datum], tx_id: Option<&str>, as_of_lsn: Option<Lsn>, minimum: u64, read_pref: ReadPreference, auth_ctx: Option<&TenantContext>, key: Option<&crate::replay::ReplayKey>, preplanned: Option<DistributedPlan>) -> DbResult<Option<ExecutionOutput>> {
+            let plan = match preplanned {
+                Some(p) => p,
+                None => match plan_distributed_sql(slug, db, sql, params, &self.catalog)? {
+                    Some(p) => p,
+                    None => {
+                        bail_if!(tx_id.is_some_and(|id| id.starts_with(GLOBAL_TX_PREFIX)), unsup_err("local statement in distributed transaction"));
+                        return Ok(None);
+                    }
+                },
             }; self.touch_activity();
             bail_if!(tx_id.is_some_and(|id| !id.starts_with(GLOBAL_TX_PREFIX)), unsup_err("distributed statement in local transaction"));
             let bad_hist = as_of_lsn.is_some() && matches!(plan, DistributedPlan::DistributedJoin { right_unpart: Some(_), .. });
             bail_if!(bad_hist, unsup_err("a local table cannot participate in a global historical snapshot"));
             if let Some(ctx) = auth_ctx { check_plan_rbac(ctx, &plan)?; }
+            match &plan {
+                DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                    bail_if!(!meta.state.accepts_writes(), conflict_err("table schema is changing; retry"));
+                }
+                DistributedPlan::DistributedSelect { meta, sl, .. } if sl.lock_for_update || sl.lock_for_share => {
+                    bail_if!(!meta.state.is_readable() || !meta.state.accepts_writes(), conflict_err("table schema is changing; retry"));
+                }
+                _ => {}
+            }
             self.check_copy_plan(guard, &plan)?; if let Some(tid) = tx_id && tid.starts_with(GLOBAL_TX_PREFIX) {
                 let mut s = self.lock_owned_session(slug, auth_ctx.map(|c| c.principal.as_str()), tid, "access", false).await?;
                 self.validate_session(&s)?; for (tdb, tbl) in plan.referenced_tables() {
@@ -356,6 +375,7 @@ impl DistributedRuntime {
                     }
                     let ts = as_of_lsn.or(rts.map(|t| t.min(latest))).unwrap_or(latest);
                     bail_if!(ts > latest || ts < minimum, DbError::ReplicaStale { local_lsn: ts.min(latest), required_lsn: minimum.max(ts) });
+                    let _read_pin = as_of_lsn.is_none().then(|| self.pin_active_ts(ts));
                     // INV-GC-2: Pin lagging replica snapshot before checking GC safepoint so GC cannot overtake `ts` mid-read.
                     let replica_pin = if rts.is_some() { Some(self.tso.bootstrap.pin_snapshot(ts).await?) } else { None };
                     if as_of_lsn.is_some() || rts.is_some() { bail_if!(ts <= self.tso.bootstrap.number(Control::Gc(0)).await?, DbError::TransactionAborted("expired snapshot".into())); }
@@ -376,6 +396,7 @@ impl DistributedRuntime {
                 return Ok(ExecutionOutput::affected(aff.into_iter().sum(), None, cts));
             }
             let (sts, mut staged) = (self.tso.allocate().await?.as_u64(), StagedMap::new());
+            let _write_pin = self.pin_active_ts(sts);
             if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts, crate::replay::preferred_cell(&plan)).await? {
                 let aff = *rows.first().ok_or_else(|| cor_err("empty replay payload"))?; return Ok(ExecutionOutput::affected(aff, None, ts));
             }
@@ -645,8 +666,11 @@ impl DistributedRuntime {
         }
         async fn execute_read_plan(self: &Arc<Self>, slug: &str, plan: DistributedPlan, read_ts: u64, read_pref: ReadPreference, tx_staged: Option<&StagedMap>) -> DbResult<ExecutionOutput> {
             for (db, tbl) in plan.referenced_tables() {
-                if let Some(m) = self.catalog.get_cached(slug, &db, &tbl) && m.schema.partition.as_ref().is_some_and(|p| read_ts < p.readable_since) {
-                    return Err(conflict_err("snapshot predates partition generation"));
+                if let Some(m) = self.catalog.get_cached(slug, &db, &tbl) {
+                    bail_if!(!m.state.is_readable(), conflict_err("table schema is changing; retry"));
+                    if m.schema.partition.as_ref().is_some_and(|p| read_ts < p.readable_since) {
+                        return Err(conflict_err("snapshot predates partition generation"));
+                    }
                 }
             }
             let eff_pref = if tx_staged.is_some() { ReadPreference::Primary } else { read_pref }; let read = (read_ts, eff_pref);

@@ -49,8 +49,17 @@ impl MultiLsLogService {
         let mut shards = Vec::with_capacity(count); for idx in 0..count {
             let sdir = root.join(format!("shard_{idx:02}")); std::fs::create_dir_all(&sdir)?;
             let (tx, mut rx) = mpsc::channel::<ShardJob>(256); std::thread::Builder::new().name(format!("multi-ls-log-{idx}")).spawn(move || {
-                let mut journals: HashMap<String, Journal> = HashMap::new(); while let Some(job) = rx.blocking_recv() {
-                    let _ = job.done.send(Self::exec_on_shard(&sdir, &mut journals, job.ls_id, job.op, job.verified));
+                let mut journals: HashMap<String, Journal> = HashMap::new();
+                let mut batch: Vec<ShardJob> = Vec::with_capacity(32);
+                while let Some(first) = rx.blocking_recv() {
+                    batch.push(first);
+                    while batch.len() < 32 {
+                        match rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    Self::exec_batch_on_shard(&sdir, &mut journals, &mut batch);
                 }
             }).map_err(io::Error::other)?; shards.push(tx);
         }
@@ -59,6 +68,81 @@ impl MultiLsLogService {
     #[inline] fn shard_idx(&self, ls_id: &str) -> usize { (fnv1a_64(ls_id.as_bytes()) as usize) % self.shards.len() }
     pub fn shard_count(&self) -> usize { self.shards.len() }
     #[allow(dead_code)] pub fn root(&self) -> &Path { &self.root }
+    fn exec_batch_on_shard(sdir: &Path, journals: &mut HashMap<String, Journal>, batch: &mut Vec<ShardJob>) {
+        // Coalesce consecutive Voter(Append) jobs targeting the same `ls_id` into one
+        // `execute_batch_verified` call (single fdatasync instead of N fdatasyncs).
+        let mut jobs = batch.drain(..).peekable();
+        while let Some(job) = jobs.next() {
+            if matches!(job.op, MultiLsOp::Voter(Request::Append { .. })) {
+                let ls_id = job.ls_id.clone();
+                let mut group = vec![job];
+                while let Some(next) = jobs.peek() {
+                    if next.ls_id == ls_id && matches!(next.op, MultiLsOp::Voter(Request::Append { .. })) {
+                        group.push(jobs.next().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                if group.len() > 1 {
+                    if !journals.contains_key(&ls_id) {
+                        match Journal::open(&sdir.join(&ls_id)) {
+                            Ok(j) => { journals.insert(ls_id.clone(), j); }
+                            Err(e) => {
+                                let msg = format!("open LS '{ls_id}': {e}");
+                                for g in group { let _ = g.done.send(MultiLsReply::Error(msg.clone())); }
+                                continue;
+                            }
+                        }
+                    }
+                    // Check consecutive append continuity so a single execute_batch_verified returns
+                    // the final Synced(high) or falls back individually if discontinuous.
+                    let contiguous = group.windows(2).all(|w| match (&w[0].op, &w[1].op) {
+                        (MultiLsOp::Voter(a), MultiLsOp::Voter(b)) => a.follows(b),
+                        _ => false,
+                    });
+                    if contiguous {
+                        let reqs: Vec<(&Request, bool)> = group.iter().map(|g| match &g.op {
+                            MultiLsOp::Voter(r) => (r, g.verified),
+                            _ => unreachable!(),
+                        }).collect();
+                        match journals.get_mut(&ls_id).unwrap().execute_batch_verified(reqs) {
+                            Ok(Reply::Synced(final_high)) => {
+                                // Each individual append in a contiguous run succeeded up to its own end seq.
+                                for g in group {
+                                    let ack = match &g.op {
+                                        MultiLsOp::Voter(Request::Append { first, entries, .. }) => {
+                                            Reply::Synced(first.saturating_add(entries.len() as u64 - 1).min(final_high))
+                                        }
+                                        _ => Reply::Synced(final_high),
+                                    };
+                                    let _ = g.done.send(MultiLsReply::Voter(ack));
+                                }
+                                continue;
+                            }
+                            Ok(other) => {
+                                for g in group { let _ = g.done.send(MultiLsReply::Voter(other.clone())); }
+                                continue;
+                            }
+                            Err(e) => {
+                                journals.remove(&ls_id);
+                                let msg = format!("exec LS '{ls_id}': {e}");
+                                for g in group { let _ = g.done.send(MultiLsReply::Error(msg.clone())); }
+                                continue;
+                            }
+                        }
+                    }
+                    for g in group {
+                        let _ = g.done.send(Self::exec_on_shard(sdir, journals, g.ls_id, g.op, g.verified));
+                    }
+                    continue;
+                }
+                let single = group.pop().unwrap();
+                let _ = single.done.send(Self::exec_on_shard(sdir, journals, single.ls_id, single.op, single.verified));
+            } else {
+                let _ = job.done.send(Self::exec_on_shard(sdir, journals, job.ls_id, job.op, job.verified));
+            }
+        }
+    }
     fn exec_on_shard(sdir: &Path, journals: &mut HashMap<String, Journal>, ls_id: String, op: MultiLsOp, verified: bool) -> MultiLsReply {
         match op {
             MultiLsOp::DeleteLs => {
@@ -117,11 +201,25 @@ pub async fn serve_multi_ls(addr: SocketAddr, directory: &Path, shard_count: usi
         }; let permit = ok_or!(conns.clone().try_acquire_owned() => continue);
         let (svc, tls, budget) = (svc.clone(), tls.clone(), budget.clone()); tokio::spawn(async move {
             let _p = permit; let res: io::Result<()> = async {
-                tcp.set_nodelay(true)?; let mut s = tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??; loop {
-                    let n = tokio::time::timeout(Duration::from_secs(60), read_len(&mut s)).await??;
-                    let (req, _mem): (MultiLsRequest, _) = tokio::time::timeout(Duration::from_secs(60), read_body_budgeted(&mut s, n, &budget)).await??;
-                    let enc = encode(&svc.execute(req).await)?; tokio::time::timeout(Duration::from_secs(5), s.write_all(&enc)).await??;
-                }
+                tcp.set_nodelay(true)?; let s = tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
+                let (mut rd, mut wr) = tokio::io::split(s);
+                let (req_tx, mut req_rx) = mpsc::channel::<(MultiLsRequest, tokio::sync::OwnedSemaphorePermit)>(super::WINDOW * 2);
+                let reader = async {
+                    while let Ok(slot) = req_tx.reserve().await {
+                        let n = tokio::time::timeout(Duration::from_secs(60), read_len(&mut rd)).await??;
+                        let item = tokio::time::timeout(Duration::from_secs(60), read_body_budgeted(&mut rd, n, &budget)).await??;
+                        slot.send(item);
+                    }
+                    Ok::<_, io::Error>(())
+                };
+                let responder = async {
+                    while let Some((req, _mem)) = req_rx.recv().await {
+                        let enc = encode(&svc.execute(req).await)?;
+                        tokio::time::timeout(Duration::from_secs(5), wr.write_all(&enc)).await??;
+                    }
+                    Ok::<_, io::Error>(())
+                };
+                tokio::select! { r = reader => r, r = responder => r }
             }.await; when!(let Err(error) = res => tracing::debug!(%peer, %error, "multi-ls log session ended"));
         });
     }

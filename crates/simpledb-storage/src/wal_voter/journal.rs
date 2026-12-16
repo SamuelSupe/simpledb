@@ -1,4 +1,4 @@
-use super::{MAX_FRAME, MAX_TAIL, Reply, Request, VolumeId};
+use super::{MAX_FRAME, MAX_TAIL, MAX_TAIL_BYTES, Reply, Request, VolumeId};
 use crate::{prelude::*, rest_all_zero, u32_le, wal::WalSegment, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -57,6 +57,15 @@ impl State {
                     let hdr = ok_or!(if preverified { WalSegment::peek_header_verified(b) } else { WalSegment::peek_header(b) } => return Reply::Rejected);
                     ret_if!(hdr.writer_epoch != *epoch || hdr.wal_seq != seq || hdr.is_fence_marker, Reply::Rejected); cnt += hdr.record_count as u64;
                 }
+                let eff_indexed = if same { self.indexed.max(*indexed) } else { *indexed };
+                let kept_bytes: usize = if same {
+                    self.tail.iter().filter(|&(&k, _)| k > eff_indexed).map(|(_, v)| v.len()).sum()
+                } else { 0 };
+                let added_bytes: usize = entries.iter().enumerate().filter(|(i, _)| {
+                    let seq = *first + *i as u64;
+                    !(same && self.tail.contains_key(&seq))
+                }).map(|(_, b)| b.len()).sum();
+                ret_if!(kept_bytes.saturating_add(added_bytes) > MAX_TAIL_BYTES, Reply::Rejected);
                 *txns += cnt; when!(!same => (self.accepted, self.indexed) = (*epoch, *indexed); self.tail.clear());
                 self.indexed = self.indexed.max(*indexed);
                 while self.tail.first_key_value().is_some_and(|(&k, _)| k <= self.indexed) { self.tail.pop_first(); }
@@ -107,7 +116,7 @@ impl JournalState for State {
     fn write_checkpoint(&self, f: &mut File) -> io::Result<()> { f.write_all(&record(self)?) }
     fn restore(&mut self, mut record: impl FnMut() -> io::Result<Vec<u8>>) -> io::Result<()> { *self = bincode::deserialize(&record()?).map_err(inv)?; Ok(()) }
     fn replay(&mut self, raw: &[u8]) -> io::Result<Reply> { Ok(self.apply(&bincode::deserialize(raw).map_err(inv)?, &mut 0, false)) }
-    fn rotation(&self, _: u64) -> u64 { ROTATE_BYTES + (self.volume as u64 % ROTATE_JITTER_BYTES) }
+    fn rotation(&self, checkpoint_bytes: u64) -> u64 { checkpoint_bytes.saturating_add(ROTATE_BYTES) + (self.volume as u64 % ROTATE_JITTER_BYTES) }
 }
 impl<S: JournalState> Journal<S> {
     def_fns! {
@@ -298,5 +307,48 @@ mod tests {
         for j in [&j1, &j2] { assert!((ROTATE_BYTES..ROTATE_BYTES + ROTATE_JITTER_BYTES).contains(&j.rotate_threshold())); }
         let len0 = j1.length; promise(&mut j1, 1, 0, 0); let len1 = j1.length; assert!(len1 > len0);
         promise(&mut j1, 1, 0, 0); assert_eq!(j1.length, len1); promise(&mut j1, 2, 1, 0); assert!(j1.length > len1);
+    }
+    #[test]
+    fn phase_d4_wal_voter_tail_byte_cap_and_rotation_checkpoint_floor() {
+        let d = tempfile::tempdir().unwrap();
+        let mut j = Journal::open(d.path()).unwrap();
+        promise(&mut j, 1, 0, 0);
+        // State::rotation(checkpoint_bytes) must scale above large checkpoint_bytes instead of
+        // remaining capped at ROTATE_BYTES (prevents O(N^2) checkpoint rewrite on every append).
+        let big_ckpt = ROTATE_BYTES * 2;
+        let rot = j.state.rotation(big_ckpt);
+        assert!(
+            rot >= big_ckpt + ROTATE_BYTES,
+            "rotation threshold {rot} must exceed checkpoint_bytes ({big_ckpt}) + ROTATE_BYTES ({ROTATE_BYTES})"
+        );
+        // Append large non-compressible WAL segments (~1 MiB each) until exceeding MAX_TAIL_BYTES (12 MiB) -> must return Reply::Rejected.
+        let mut raw = vec![0u8; 1024 * 1024];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for chunk in raw.as_chunks_mut::<8>().0 {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            *chunk = rng.to_le_bytes();
+        }
+        let payload = Bytes::from(raw);
+        let mut rejected_at = None;
+        for seq in 1u64..=20 {
+            let mut seg = WalSegment::fence_marker_at(1, seq, seq, 0);
+            seg.is_fence_marker = false;
+            seg.records.push(crate::wal::TxnWalRecord {
+                commit_ts: seq,
+                tenant_id: 1,
+                ops: vec![crate::WriteOp::Put { key: Bytes::from(format!("k{seq}")), value: payload.clone() }],
+            });
+            let enc = seg.encode().unwrap();
+            let rep = append(&mut j, 1, 0, seq, vec![enc]);
+            if rep == Reply::Rejected {
+                rejected_at = Some(seq);
+                break;
+            }
+            assert_eq!(rep, Reply::Synced(seq));
+        }
+        assert!(
+            rejected_at.is_some_and(|s| (10..=14).contains(&s)),
+            "expected MAX_TAIL_BYTES rejection around ~12 MiB, got {rejected_at:?}"
+        );
     }
 }

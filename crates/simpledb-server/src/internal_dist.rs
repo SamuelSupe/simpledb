@@ -217,11 +217,22 @@ afns! {
         }
         Ok(g)
     }
+    async fn try_write_gate(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let Some(g) = rt.sql.txn_manager().try_acquire_tenant_write_gate(ten.tenant_id) else {
+            return Err(busy_err(format!("tenant '{}' write gate busy during migration — retry", ten.tenant_slug)));
+        };
+        if let Some(m) = rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
+            if m.status == TenantStatus::MigratingReadOnly {
+                bail_if!(block_migrating, DbError::ReadOnly);
+            } else if m.status != TenantStatus::Active { return Err(DbError::TenantSuspended(ten.tenant_slug.clone())); }
+        }
+        Ok(g)
+    }
     async fn resolve_id_gated(rt: &NodeRuntime, t: &TableTarget) -> DbResult<(TenantContext, TableId, tokio::sync::OwnedRwLockReadGuard<()>)> {
         let (ten, tid) = resolve_id(rt, t).await?; let wg = write_gate(rt, &ten, false).await?; Ok((ten, tid, wg))
     }
     async fn reconcile_table(rt: &NodeRuntime, e: DdlEntry, schema: Option<TableSchema>, published: bool) -> DbResult<Option<(TenantId, TableId)>> {
-        let ten = resolve_tenant(rt, &e.tenant).await?; let _wg = write_gate(rt, &ten, true).await?;
+        let ten = resolve_tenant(rt, &e.tenant).await?; let _wg = try_write_gate(rt, &ten, true).await?;
         let (keep, prev) = if published { (e.after, e.before) } else { (e.before, e.after) }; if published {
             let (cat, tm) = (rt.sql.catalog(), rt.sql.txn_manager()); let cur = cat.get_table(ten.tenant_id, &e.db, &e.name, None).await?;
             bail_if!(cur.as_ref().is_some_and(|s| s.table_id != e.table_id || s.partition.is_none()), DbError::TableExists(e.name));
@@ -236,6 +247,17 @@ afns! {
                 } else if cat.drop_table(ten.tenant_id, &e.db, &e.name, true, &mut tx, lm).await?.is_some_and(|s| s.table_id != e.table_id || s.partition.is_none()) {
                     return Err(conflict_err("table changed during DDL"));
                 }
+                tx.commit(Durability::Sync, None).await?;
+            }
+        } else if e.before == 0 {
+            let (cat, tm) = (rt.sql.catalog(), rt.sql.txn_manager());
+            if let Some(cur) = cat.get_table(ten.tenant_id, &e.db, &e.name, None).await?
+                && cur.table_id == e.table_id
+                && cur.partition.is_some()
+            {
+                let (raw, lm) = (tm.begin_ephemeral_internal(&ten, IsolationLevel::RepeatableRead, false)?, tm.lock_manager());
+                let mut tx = simpledb_txn::EphemeralTxGuard::new(tm, raw);
+                let _ = cat.drop_table(ten.tenant_id, &e.db, &e.name, true, &mut tx, lm).await?;
                 tx.commit(Durability::Sync, None).await?;
             }
         }
@@ -303,7 +325,8 @@ afns! {
         let eng = rt.sql.storage(); match op {
             DistReadOp::PartialAgg(tbl, plan, ov) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
-                Ok(DistRpcResp::PartialAgg(simpledb_sql::partial_agg::execute_partial_agg_with_overlay(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov)).await?))
+                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
+                Ok(DistRpcResp::PartialAgg(simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov), b).await?))
             }
             DistReadOp::IndexOwners(tbl, pfx, n, uniq) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
@@ -323,7 +346,8 @@ afns! {
                 input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)
             }
             DistReadOp::ScanAllRows(tbl) => {
-                let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant(&t, rt.sql.tenant_mem_counter(t.tenant_id));
+                let (t, s) = resolve_tbl(rt, &tbl).await?;
+                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 let rows = dist_cell::scan_all_partition_rows_budgeted(eng, &s, t.tenant_id, rts, b).await?;
                 let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect(); Ok(DistRpcResp::Rows(cols, rows))
             }
@@ -369,7 +393,7 @@ afns! {
             | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..) | DistRpcReq::Commit2pc(..)
             | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..) | DistRpcReq::CheckTxnStatus(..)
             | DistRpcReq::CheckSecondaries(..) => Some(rt.control.schema_gate.read().await), _ => None,
-        }; let _sw = match &req { DistRpcReq::ApplyDdl(..) | DistRpcReq::DraftTable(..) => Some(rt.control.schema_gate.write().await), _ => None };
+        }; let _sw = match &req { DistRpcReq::ApplyDdl(..) => Some(rt.control.schema_gate.write().await), _ => None };
         match req {
             DistRpcReq::AcquirePessimisticLock { target, start_ts, for_update_ts, primary_key, primary_partition, ttl_ms, wait_timeout_ms, keys } => {
                 chk_gc_sp(store.as_ref(), start_ts)?; let (ten, table_id) = resolve_id(&rt, &target).await?;
@@ -414,15 +438,36 @@ afns! {
                 let approx_entries = store.approx_range_entries(&pfx, &end); let range_col = match sch.partition.as_ref().map(|p| &p.strategy) {
                     Some(simpledb_catalog::PartitionStrategy::Range { column, .. }) => sch.column_index(column), _ => None,
                 }; let (mut sampled, mut sample_bytes, mut range_vals) = (0u64, 0u64, Vec::new());
-                let eff_ts = if read_ts > 0 { read_ts } else { store.visible_lsn() }; let _ = perc()
-                    .mvcc_visit_puts(ten.tenant_id, sch.table_id, &pfx, &end, eff_ts, |_, raw| {
-                        sampled += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
-                        if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
-                            && let Some(v) = row.get(ci) && !v.is_null()
-                        { range_vals.push(v.clone()); }
-                        Ok(sampled < 256)
-                    }).await;
-                let approx_bytes = if sampled == 0 { 0 } else if sampled < 256 { sample_bytes } else { (sample_bytes / sampled).saturating_mul(approx_entries.max(sampled)) };
+                let eff_ts = if read_ts > 0 { read_ts } else { store.visible_lsn() };
+                // Sample across SST index/MemTable boundaries spanning the full keyspace so
+                // `sample_midpoint` reflects the true ~50% midpoint instead of row 128.
+                let bounds = store.sample_range_boundaries(&pfx, &end, 32).await;
+                let mut exact_full_scan = false;
+                if bounds.len() >= 2 && approx_entries > 256 {
+                    let per_bucket = (256usize / bounds.len()).clamp(1, 8);
+                    for bk in &bounds {
+                        let mut bucket_n = 0usize;
+                        let _ = perc()
+                            .mvcc_visit_puts(ten.tenant_id, sch.table_id, bk, &end, eff_ts, |_, raw| {
+                                sampled += 1; bucket_n += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
+                                if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
+                                    && let Some(v) = row.get(ci) && !v.is_null()
+                                { range_vals.push(v.clone()); }
+                                Ok(bucket_n < per_bucket)
+                            }).await;
+                    }
+                } else {
+                    let _ = perc()
+                        .mvcc_visit_puts(ten.tenant_id, sch.table_id, &pfx, &end, eff_ts, |_, raw| {
+                            sampled += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
+                            if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
+                                && let Some(v) = row.get(ci) && !v.is_null()
+                            { range_vals.push(v.clone()); }
+                            Ok(sampled < 256)
+                        }).await;
+                    exact_full_scan = sampled < 256;
+                }
+                let approx_bytes = if sampled == 0 { 0 } else if exact_full_scan { sample_bytes } else { (sample_bytes / sampled).saturating_mul(approx_entries.max(sampled)) };
                 let sample_midpoint = if range_vals.len() >= 2 { range_vals.sort(); Some(range_vals[range_vals.len() / 2].clone()) } else { None };
                 Ok(DistRpcResp::TableStats { approx_bytes, approx_entries: approx_entries.max(sampled), sample_midpoint })
             }
@@ -448,7 +493,12 @@ afns! {
                 Ok(DistRpcResp::Created(ten.tenant_id, sch.db_id, sch))
             }
             DistRpcReq::ApplyDdl(id, entries, published) => {
-                crate::dist_control::seal_ddl(store.as_ref(), id, false).await?; let mut retired = Vec::new();
+                if (id & crate::dist_control::F1_TABLE_DDL_TAG) != 0 && entries.len() == 1 {
+                    crate::dist_control::seal_table_ddl(store.as_ref(), entries[0].0.table_id, id).await?;
+                } else {
+                    crate::dist_control::seal_ddl(store.as_ref(), id, false).await?;
+                }
+                let mut retired = Vec::new();
                 for (e, s) in entries { if let Some(r) = reconcile_table(&rt, e, s, published).await? { retired.push(r); } }
                 drop(_sw); for (tid, prev) in retired { purge_retired_table(&rt, tid, prev).await?; }
                 let v = store.visible_lsn(); Ok(DistRpcResp::Ok(v, v))

@@ -11,6 +11,7 @@ use tokio::{net::TcpListener, sync::{Semaphore, mpsc, oneshot}};
 use tokio_rustls::TlsAcceptor;
 const MAX_FRAME: usize = 24 << 20;
 pub(crate) const MAX_TAIL: usize = 1024;
+pub(crate) const MAX_TAIL_BYTES: usize = 12 << 20;
 type VolumeId = u128;
 const STREAM: &[u8] = b"simpledb-wal/2";
 const WINDOW: usize = 4;

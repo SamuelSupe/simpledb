@@ -77,13 +77,22 @@ fn local_publication_requires_parent_sync_even_on_retry() {
 }
 def_struct! {
     #[derive(Clone)]
-    pub struct ObjectStoreClient(Operator, Option<Arc<Mutex<LocalWal>>>, Option<Arc<PathBuf>>, Arc<ObjectStoreMetrics>, Arc<AtomicBool>);
+    pub struct ObjectStoreClient(
+        Operator,
+        Option<Arc<Mutex<LocalWal>>>,
+        Option<Arc<PathBuf>>,
+        Arc<ObjectStoreMetrics>,
+        Arc<AtomicBool>,
+        moka::sync::Cache<String, Arc<crate::manifest::Manifest>>,
+    );
 }
 impl ObjectStoreClient {
     def_fns! {
         pub fn new(cfg: &Ocfg) -> R<Self> { Self::open(cfg, false) }
         pub(crate) fn uses_append_wal(&self) -> bool { self.1.is_some() }
-        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true))) }
+        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone()) }
+        pub(crate) fn get_cached_manifest(&self, path: &str) -> Option<Arc<crate::manifest::Manifest>> { self.5.get(path) }
+        pub(crate) fn put_cached_manifest(&self, path: String, m: Arc<crate::manifest::Manifest>) { self.5.insert(path, m); }
         pub fn export_local_wal(root: &Path) -> R<()> { LocalWal::finish(root).map_err(|e| sto(format!("local append WAL: {e}"))) }
         pub fn local_root(&self) -> Option<&Path> { self.2.as_deref().map(PathBuf::as_path) }
         pub fn metrics(&self) -> ObjectStoreMetricsSnapshot { self.3.snapshot() }
@@ -158,7 +167,7 @@ impl ObjectStoreClient {
                 build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
                     r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
             }
-        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false))))
+        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false)), moka::sync::Cache::new(256)))
     }
     pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: B) -> Result<(), Cpe> {
         let j = some_or!(self.1.clone() => return self.put_if_not_exists(&wal.object_path, data).await);
@@ -230,7 +239,7 @@ impl ObjectStoreClient {
     pub async fn list_prefix_with_meta(&self, pfx: &str) -> R<Vec<(String, Option<u64>)>> {
         let dir = pick!(pfx.is_empty() || pfx.ends_with('/') => pfx.to_string() ; format!("{pfx}/"));
         when!(let Some(j) = self.1.clone(), dir == "wal/" => return wal_task(move || j.lock().list()).await);
-        let entries = match self.0.list(&dir).await {
+        let entries = match self.0.list_with(&dir).recursive(true).await {
             Ok(l) => l, Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(op_err("list", &dir, e)),
         }; let local_root = self.2.as_deref();
         let mut out: Vec<_> = entries.into_iter().filter(|e| e.metadata().is_file() && !e.name().starts_with(".smdb_tmp_")).map(|e| {
