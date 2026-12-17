@@ -272,7 +272,44 @@ impl<'a> CellCtx<'a> {
         }
         out.extend(pend.into_iter().map(|(k, v)| ov.stage(k, v))); Ok(())
     }
-    async fn collect(&self, s: Option<&E>, c: &RowScope, o: &Ov, p: ScanOpt, needed: Option<&[bool]>, b: &mut CellBudget) -> DbResult<KeyRows> {
+    /// Check if an ascending non-global BTree `IndexScan` physically satisfies `ORDER BY` so we can
+    /// stream candidates in batches, batch-lookup base rows, and stop after `limit + offset` rows.
+    fn index_satisfies_order(&self, idx: &IndexDef, eq_len: usize, order_by: Option<&OrderBy>, rel: &str) -> bool {
+        let Some(ast::OrderByKind::Expressions(oes)) = order_by.map(|o| &o.kind) else { return false };
+        if oes.is_empty() || idx.is_global || idx.kind != IndexKind::BTree { return false; }
+        let mut idx_cols: Vec<usize> = Vec::with_capacity(idx.columns.len() + self.1.primary_key.len());
+        for cn in &idx.columns {
+            let Some(ci) = self.1.column_index(cn) else { return false };
+            idx_cols.push(ci);
+        }
+        if !idx.is_unique {
+            for pci in self.1.pk_col_indices() {
+                if !idx_cols.contains(&pci) { idx_cols.push(pci); }
+            }
+        }
+        let pinned = &idx_cols[..eq_len.min(idx_cols.len())];
+        let mut cursor = eq_len.min(idx_cols.len());
+        for o in oes {
+            if matches!(o.options.sort, Some(ast::OrderBySort::Desc)) { return false; }
+            if o.options.nulls_first == Some(false) { return false; }
+            let col_name = match &o.expr {
+                E::Identifier(id) => id.value.as_str(),
+                E::CompoundIdentifier(ids) if ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(rel) => ids[1].value.as_str(),
+                _ => return false,
+            };
+            let Some(ci) = self.1.column_index(col_name) else { return false };
+            let col = &self.1.columns[ci];
+            let mem_order_ok = matches!(col.data_type, DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt | DT::UnsignedBigInt | DT::Boolean | DT::Date | DT::DateTime | DT::Timestamp | DT::TimestampFsp(_))
+                || (matches!(col.data_type, DT::Varchar(_) | DT::Text) && col.collation == C::Utf8mb4Bin);
+            if !mem_order_ok { return false; }
+            if pinned.contains(&ci) { continue; }
+            if idx_cols.get(cursor) != Some(&ci) { return false; }
+            cursor += 1;
+        }
+        true
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn collect(&self, s: Option<&E>, c: &RowScope, o: &Ov, p: ScanOpt, order_by: Option<&OrderBy>, order_cap: Option<usize>, needed: Option<&[bool]>, b: &mut CellBudget) -> DbResult<KeyRows> {
         let cp = s.and_then(|e| CompiledPred::try_compile(e, c));
         let hit = |r: &Row| match (&cp, s) { (Some(p), _) => p.eval(r), (None, Some(w)) => eval_predicate(w, r, c), _ => Ok(true) };
         let rel = c.bindings.first().and_then(|b| b.table_alias.as_deref()); let ap = p.1.is_none().then(|| choose_access_path_for(self.1, rel, s));
@@ -300,6 +337,7 @@ impl<'a> CellCtx<'a> {
         if let Some(AccessPath::IndexScan { index: i, eq_prefix: eq, low, high }) = &ap && o.is_empty()
             && can_cover_btree_non_unique(self.1, i, needed)
         {
+            let eff_lim = p.0.or_else(|| order_cap.filter(|_| self.index_satisfies_order(i, eq.len(), order_by, rel.unwrap_or(&self.1.name))));
             let base = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(eq));
             let (lo_lk, hi_lk) = mvcc_range_bounds(&base, low, high, |buf, d| encode_datum_memcomparable(d, buf))?;
             if lo_lk >= hi_lk { return Ok(Vec::new()); }
@@ -308,8 +346,51 @@ impl<'a> CellCtx<'a> {
             self.0.mvcc_visit_puts(self.2, self.1.table_id, &wk_lo, &wk_hi, self.3, |k, _| {
                 scanned += 1; b.tick(scanned)?;
                 let (lkb, r) = decode_covering_btree_row(self.1, i, k)?; if hit(&r)? { b.charge_row(&r)?; out.push((lkb, r)); }
-                Ok(!p.0.is_some_and(|lim| out.len() >= lim))
+                Ok(!eff_lim.is_some_and(|lim| out.len() >= lim))
             }).await?; return Ok(out);
+        }
+        // Ordered non-covering BTree index early-stop + batched base-row lookup:
+        // stream index candidates in bounded batches, batch-fetch rows, and stop once `k` valid rows are found.
+        if let Some(AccessPath::IndexScan { index: i, eq_prefix: eq, low, high }) = &ap && o.is_empty()
+            && !i.is_global && i.kind == IndexKind::BTree
+            && let Some(lim) = p.0.or_else(|| order_cap.filter(|_| self.index_satisfies_order(i, eq.len(), order_by, rel.unwrap_or(&self.1.name))))
+        {
+            let base = encode_mvcc_index_logical_key(i.index_id, &encode_pk_suffix(eq));
+            let (lo_lk, hi_lk) = mvcc_range_bounds(&base, low, high, |buf, d| encode_datum_memcomparable(d, buf))?;
+            if lo_lk >= hi_lk { return Ok(Vec::new()); }
+            let mut wk_lo = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &lo_lk);
+            let wk_hi = encode_mvcc_write_key_prefix(self.2, self.1.table_id, &hi_lk);
+            let batch_sz = lim.saturating_mul(2).clamp(32, 256);
+            let (mut out, mut total_idx) = (Vec::with_capacity(lim.min(256)), 0usize);
+            while out.len() < lim && wk_lo < wk_hi {
+                let (mut batch_ks, mut last_idx_k, mut hit_batch_cap) = (Vec::with_capacity(batch_sz), Vec::new(), false);
+                self.0.mvcc_visit_puts(self.2, self.1.table_id, &wk_lo, &wk_hi, self.3, |k, v| {
+                    total_idx += 1; b.tick(total_idx)?;
+                    go!(bail total_idx > MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(
+                        format!("distributed cell row limit exceeded ({MAX_DIST_CELL_ROWS})")
+                    ));
+                    if i.is_unique && !v.is_empty() { batch_ks.push(v.clone()); } else { batch_ks.push(extract_btree_non_unique_pk(i, k)?); }
+                    last_idx_k.clear(); last_idx_k.extend_from_slice(k);
+                    if batch_ks.len() >= batch_sz { hit_batch_cap = true; return Ok(false); }
+                    Ok(true)
+                }).await?;
+                if batch_ks.is_empty() { break; }
+                let fetched = self.0.mvcc_multi_get(self.2, self.1.table_id, &batch_ks, self.3).await?;
+                for (lk, raw_opt) in batch_ks.into_iter().zip(fetched) {
+                    if let Some(raw) = raw_opt {
+                        let r = decode_row_inline_pruned(self.1, &raw, needed)?;
+                        if hit(&r)? {
+                            b.charge_row(&r)?;
+                            out.push((lk, r));
+                            if out.len() >= lim { break; }
+                        }
+                    }
+                }
+                if !hit_batch_cap || out.len() >= lim { break; }
+                let Some(next_wk) = prefix_end(&encode_mvcc_write_key_prefix(self.2, self.1.table_id, &last_idx_k)) else { break };
+                wk_lo = next_wk;
+            }
+            return Ok(out);
         }
         let cands = if p.1.is_some() { p.1 } else {
             match ap.unwrap_or(AccessPath::TableScan) {
@@ -415,9 +496,22 @@ impl<'a> CellCtx<'a> {
                 _ => None,
             }
         }; let (mut out, mut scanned) = (Vec::new(), 0usize); if let Some(keys) = cands {
-            for (i, lk) in keys.into_iter().enumerate() {
-                b.tick(i)?; if let Some(raw) = self.get(o, &lk).await? {
-                    let r = decode_row_inline_pruned(self.1, &raw, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((lk, r)); }
+            if o.is_empty() && keys.len() > 1 {
+                for (ci, chunk) in keys.chunks(256).enumerate() {
+                    b.tick(ci * 256)?;
+                    let fetched = self.0.mvcc_multi_get(self.2, self.1.table_id, chunk, self.3).await?;
+                    for (lk, raw_opt) in chunk.iter().zip(fetched) {
+                        if let Some(raw) = raw_opt {
+                            let r = decode_row_inline_pruned(self.1, &raw, needed)?;
+                            if hit(&r)? { b.charge_row(&r)?; out.push((lk.clone(), r)); }
+                        }
+                    }
+                }
+            } else {
+                for (i, lk) in keys.into_iter().enumerate() {
+                    b.tick(i)?; if let Some(raw) = self.get(o, &lk).await? {
+                        let r = decode_row_inline_pruned(self.1, &raw, needed)?; if hit(&r)? { b.charge_row(&r)?; out.push((lk, r)); }
+                    }
                 }
             }
             return Ok(out);
@@ -434,20 +528,33 @@ impl<'a> CellCtx<'a> {
         }
         Ok(out)
     }
-    async fn top_k(&self, col: usize, k: usize, desc: bool, nf: bool, b: &mut CellBudget) -> DbResult<Option<Vec<Row>>> {
-        let (mut h, mut fb, mut seq, mut cur_b, mut peak_b) = (BinaryHeap::<((bool, i64), u64, Bytes)>::new(), false, 0usize, 0u64, 0u64);
+    /// Multi-column (1..=4) integer bounded TopK heap: extracts only sort columns directly from
+    /// raw row bytes without full row decoding, keeps at most `k` raw rows in a max-heap, and
+    /// decodes projected columns only for the `<= k` winners.
+    async fn top_k_multi(&self, specs: &[(usize, bool, bool)], k: usize, needed: Option<&[bool]>, b: &mut CellBudget) -> DbResult<Option<Vec<Row>>> {
+        let n = specs.len();
+        if n == 0 || n > 4 { return Ok(None); }
+        let cols: Vec<usize> = specs.iter().map(|s| s.0).collect();
+        let max_col = cols.iter().copied().max().unwrap_or(0);
+        let (mut h, mut fb, mut seq, mut cur_b, mut peak_b) = (BinaryHeap::<([(bool, i64); 4], u64, Bytes)>::new(), false, 0usize, 0u64, 0u64);
+        let mut vals = [None::<i64>; 4];
         self.visit_rows(|_, raw| {
-            seq += 1; b.tick(seq)?; let mut v = [None]; if !extract_int_cols_from_row(raw, &[col], col, &mut v)? { fb = true; return Ok(false); }
-            let ord = (go!(iff nf => v[0].is_some(), v[0].is_none()), v[0].map_or(0, |x| go!(iff desc => !x, x)));
-            if h.len() < k || h.peek().is_some_and(|t| ord < t.0) {
-                if h.len() == k && let Some((_, _, old)) = h.pop() { cur_b = cur_b.saturating_sub(old.len() as u64 + 48); }
-                cur_b = cur_b.saturating_add(raw.len() as u64 + 48); if cur_b > peak_b { b.charge_mem(cur_b - peak_b)?; peak_b = cur_b; }
-                h.push((ord, seq as u64, raw.clone()));
+            seq += 1; b.tick(seq)?;
+            if !extract_int_cols_from_row(raw, &cols, max_col, &mut vals[..n])? { fb = true; return Ok(false); }
+            let mut key = [(false, 0i64); 4];
+            for (idx, &(_, desc, nf)) in specs.iter().enumerate() {
+                let v = vals[idx];
+                key[idx] = (go!(iff nf => v.is_some(), v.is_none()), v.map_or(0, |x| go!(iff desc => !x, x)));
+            }
+            if h.len() < k || h.peek().is_some_and(|t| key < t.0) {
+                if h.len() == k && let Some((_, _, old)) = h.pop() { cur_b = cur_b.saturating_sub(old.len() as u64 + 64); }
+                cur_b = cur_b.saturating_add(raw.len() as u64 + 64); if cur_b > peak_b { b.charge_mem(cur_b - peak_b)?; peak_b = cur_b; }
+                h.push((key, seq as u64, raw.clone()));
             }
             Ok(true)
         }).await?; go!(ret fb => Ok(None));
         let mut out = Vec::with_capacity(h.len()); for (i, (_, _, raw)) in h.into_sorted_vec().into_iter().enumerate() {
-            b.tick(i)?; let r = decode_row_inline(self.1, &raw)?; b.charge_row(&r)?; out.push(r);
+            b.tick(i)?; let r = decode_row_inline_pruned(self.1, &raw, needed)?; b.charge_row(&r)?; out.push(r);
         }
         Ok(Some(out))
     }
@@ -509,7 +616,7 @@ pub async fn cell_stage_dml_budgeted(engine: &Arc<dyn Engine>, schema: &Schema,
             (from.first().and_then(|t| tf_alias(&t.relation)), d.selection.as_ref(), None)
         }
         o => return Err(unsup(format!("cell_stage_dml unsupported: {o}"))),
-    }; let sc = table_scope(schema, alias.as_deref()); let cands = ctx.collect(sel, &sc, ov, (None, None), None, &mut b).await?;
+    }; let sc = table_scope(schema, alias.as_deref()); let cands = ctx.collect(sel, &sc, ov, (None, None), None, None, None, &mut b).await?;
     let (mut muts, mut deltas, aff) = (Vec::with_capacity(cands.len()), vec![], cands.len() as u64); let mut work = LayeredOv::new(ov);
     let build_new = |old_lk: &Bytes, old_r: &Row, asgs: &[ast::Assignment]| -> DbResult<Row> {
         let (mut nr, mut set) = (old_r.clone(), vec![false; schema.columns.len()]); for a in asgs {
@@ -556,7 +663,16 @@ pub async fn select_with_keys(engine: &Arc<dyn Engine>, schema: &Schema, tid: Te
 }
 #[allow(clippy::too_many_arguments)]
 pub async fn select_with_keys_budgeted(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
-    sql: &str, params: &[D], read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>, hints: Option<Vec<Bytes>>, mut b: CellBudget) -> DbResult<ExecOut> {
+    sql: &str, params: &[D], read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>, hints: Option<Vec<Bytes>>, b: CellBudget) -> DbResult<ExecOut> {
+    select_with_keys_budgeted_dep(engine, schema, tid, sql, params, read_ts, ov, hints, b).await.map(|(o, _)| o)
+}
+/// Variant of `select_with_keys_budgeted` that also returns `Some(dep_lsn)` when execution
+/// completed strictly via the single-key PK point-get fast path (without write overlay),
+/// allowing Primary `PartialRead` to wait only on the physical LSNs that actually determined
+/// this lookup instead of unrelated concurrent 1PC sync writes on the same Cell.
+#[allow(clippy::too_many_arguments)]
+pub async fn select_with_keys_budgeted_dep(engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId,
+    sql: &str, params: &[D], read_ts: u64, ov: &HashMap<Bytes, Option<Bytes>>, hints: Option<Vec<Bytes>>, mut b: CellBudget) -> DbResult<(ExecOut, Option<Lsn>)> {
     let ctx = CellCtx::new(engine, schema, tid, read_ts); if hints.is_none() && let Some((fast, _, lk)) = ctx.fast_pk(sql, params)
         && let PointOp::Select { proj: Some(proj), limit, offset } = &fast.op
     {
@@ -612,33 +728,61 @@ pub async fn select_with_keys_budgeted(engine: &Arc<dyn Engine>, schema: &Schema
         } else {
             None
         }; if let Some(p) = plan {
-            let mut rows = Vec::new(); if *offset == 0 && limit.is_none_or(|l| l > 0) && let Some(raw) = ctx.get(ov, &lk).await? {
-                let out_row = if p.simple_inline
-                    && let Some(pr) = simpledb_common::codec::decode_projected_row(&raw, schema.columns.len(), &p.idxs, &p.mask, p.ascending)?
-                { pr } else {
-                    let needed = p.mask.iter().any(|&v| !v).then_some(p.mask.as_slice()); let r = decode_row_inline_pruned(schema, &raw, needed)?;
-                    p.idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(D::Null)).collect()
-                }; b.charge_row(&out_row)?; rows.push(out_row);
+            let mut rows = Vec::new();
+            let mut exact_dep = None;
+            if *offset == 0 && limit.is_none_or(|l| l > 0) {
+                let raw_opt = if ov.is_empty() {
+                    let (v, dep) = ctx.0.mvcc_get_dep(ctx.2, ctx.1.table_id, &lk, ctx.3).await?;
+                    exact_dep = Some(dep);
+                    v
+                } else {
+                    ctx.get(ov, &lk).await?
+                };
+                if let Some(raw) = raw_opt {
+                    let out_row = if p.simple_inline
+                        && let Some(pr) = simpledb_common::codec::decode_projected_row(&raw, schema.columns.len(), &p.idxs, &p.mask, p.ascending)?
+                    { pr } else {
+                        let needed = p.mask.iter().any(|&v| !v).then_some(p.mask.as_slice()); let r = decode_row_inline_pruned(schema, &raw, needed)?;
+                        p.idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(D::Null)).collect()
+                    }; b.charge_row(&out_row)?; rows.push(out_row);
+                }
+            } else if ov.is_empty() {
+                exact_dep = Some(engine.catalog_meta_lsn().max(engine.cluster_meta_lsn()));
             }
-            return Ok(rows_out(p.cols.clone(), rows, read_ts));
+            return Ok((rows_out(p.cols.clone(), rows, read_ts), exact_dep));
         }
     }
     let (sel, order_by, (lim, off)) = parse_select(sql, params)?; let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
     let (sc, (cols, idxs)) = (table_scope(schema, alias.as_deref()), col_metas(schema, true));
     let rel_name = alias.as_deref().unwrap_or(&schema.name); let cap = sel.distinct.is_none().then(|| lim.map(|l| l.saturating_add(off))).flatten();
     let needed = select_needed_mask(schema, &sel, order_by.as_ref(), alias.as_deref());
-    // STOR-P1-3: guard integer top-k against generated columns and default_expr_sql.
+    // STOR-P1-3 + Multi-col TopK: support 1..=4 integer ORDER BY columns with zero-decode bounded heap.
     if hints.is_none() && ov.is_empty() && sel.selection.is_none() && let Some(k @ 1..=65536) = cap
         && let Some(ast::OrderByKind::Expressions(ord)) = order_by.as_ref().map(|o| &o.kind)
-        && let [o] = ord.as_slice() && let E::Identifier(name) = &o.expr && let Some(ci) = schema.column_index(&name.value)
-        && schema.columns[ci].generated.is_none() && schema.columns[ci].default_expr_sql.is_none()
-        && matches!(schema.columns[ci].data_type, DT::Int | DT::BigInt)
+        && !ord.is_empty() && ord.len() <= 4
     {
-        let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
-        go!(ret let Some(rows) = ctx.top_k(ci, k, desc, o.options.nulls_first.unwrap_or(!desc), &mut b).await? =>
-            project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| o));
+        let mut specs = Vec::with_capacity(ord.len());
+        let mut all_int = true;
+        for o in ord {
+            let cname = match &o.expr {
+                E::Identifier(name) => Some(name.value.as_str()),
+                E::CompoundIdentifier(ids) if ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(rel_name) => Some(ids[1].value.as_str()),
+                _ => None,
+            };
+            let Some(ci) = cname.and_then(|cn| schema.column_index(cn)) else { all_int = false; break; };
+            let col = &schema.columns[ci];
+            if col.generated.is_some() || col.default_expr_sql.is_some()
+                || !matches!(col.data_type, DT::TinyInt | DT::SmallInt | DT::Int | DT::BigInt)
+            { all_int = false; break; }
+            let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
+            specs.push((ci, desc, o.options.nulls_first.unwrap_or(!desc)));
+        }
+        if all_int {
+            go!(ret let Some(rows) = ctx.top_k_multi(&specs, k, needed.as_deref(), &mut b).await? =>
+                project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| (o, None)));
+        }
     }
-    let got = ctx.collect(sel.selection.as_ref(), &sc, ov, (order_by.is_none().then_some(cap).flatten(), hints), needed.as_deref(), &mut b).await?;
+    let got = ctx.collect(sel.selection.as_ref(), &sc, ov, (order_by.is_none().then_some(cap).flatten(), hints), order_by.as_ref(), cap, needed.as_deref(), &mut b).await?;
     let mut rows: Vec<Row> = got.into_iter().map(|(_, r)| r).collect();
     if let Some(ast::OrderByKind::Expressions(oes)) = order_by.as_ref().map(|o| &o.kind) {
         let mut kd = Vec::with_capacity(rows.len()); for (i, r) in rows.into_iter().enumerate() {
@@ -652,7 +796,7 @@ pub async fn select_with_keys_budgeted(engine: &Arc<dyn Engine>, schema: &Schema
         if let Some(k) = cap && k < kd.len() { kd.select_nth_unstable_by(k, cmp); kd.truncate(k); }
         kd.sort_by(cmp); rows = kd.into_iter().map(|(_, r)| r).collect();
     }
-    rows.truncate(cap.unwrap_or(usize::MAX)); project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| o)
+    rows.truncate(cap.unwrap_or(usize::MAX)); project(&[(rel_name, &cols, &idxs)], &sel, &sc, rows, read_ts, &mut b).map(|(o, _)| (o, None))
 }
 #[allow(clippy::too_many_arguments)]
 pub fn execute_hash_join(left: &Schema, right: Option<&Schema>, la: &str, lc: &[CM],
@@ -768,5 +912,146 @@ impl Projection {
         }
         Ok(Self { cols, colls, steps })
     }
+}
+/// Build a pruned Cell-side SQL scan query for a distributed window SELECT so each pruned Cell
+/// executes `PkRangeScan` / `IndexScan` + `WHERE` pushdown and transfers ONLY the base columns
+/// needed for window evaluation, projection, and final ordering.
+pub fn build_window_cell_scan_sql(schema: &Schema, sql: &str, params: &[D]) -> DbResult<(String, Vec<usize>)> {
+    let (sel, order_by, _) = parse_select(sql, params)?;
+    let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
+    let rel = alias.as_deref().unwrap_or(&schema.name);
+    let mut wildcard = sel.projection.iter().any(|it| matches!(it, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)));
+    let mut needed = vec![false; schema.columns.len()];
+    let mut visit_e = |e: &E| {
+        match e {
+            E::Identifier(id) => { if let Some(ci) = schema.column_index(&id.value) { needed[ci] = true; } }
+            E::CompoundIdentifier(ids) => {
+                if let [.., tbl, col] = ids.as_slice() && tbl.value.eq_ignore_ascii_case(rel) {
+                    if let Some(ci) = schema.column_index(&col.value) { needed[ci] = true; }
+                } else if let Some(col) = ids.last() && let Some(ci) = schema.column_index(&col.value) {
+                    needed[ci] = true;
+                }
+            }
+            E::Wildcard(_) | E::QualifiedWildcard(_, _) => wildcard = true,
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    };
+    let _ = visit_expressions(sel.as_ref(), &mut visit_e);
+    if let Some(ob) = &order_by { let _ = visit_expressions(ob, &mut visit_e); }
+    let col_indices: Vec<usize> = if wildcard {
+        schema.visible_columns().into_iter().map(|(i, _)| i).collect()
+    } else {
+        let mut v: Vec<usize> = needed.iter().enumerate().filter_map(|(i, &b)| b.then_some(i)).collect();
+        if v.is_empty() && let Some((i, _)) = schema.visible_columns().into_iter().next() { v.push(i); }
+        v
+    };
+    let esc = |s: &str| format!("`{}`", s.replace('`', "``"));
+    let col_list = col_indices.iter().map(|&i| esc(&schema.columns[i].name)).collect::<Vec<_>>().join(", ");
+    let from_clause = match alias.as_deref() {
+        Some(a) if !a.eq_ignore_ascii_case(&schema.name) => format!("{} AS {}", esc(&schema.name), esc(a)),
+        _ => esc(&schema.name),
+    };
+    let scan_sql = match &sel.selection {
+        Some(w) => format!("SELECT {col_list} FROM {from_clause} WHERE {}", crate::parser::format_mysql_node(w)),
+        None => format!("SELECT {col_list} FROM {from_clause}"),
+    };
+    Ok((scan_sql, col_indices))
+}
+/// Evaluate window functions, final projection, DISTINCT, ORDER BY, OFFSET, and LIMIT on
+/// router-collected rows reusing the exact local `crate::window::evaluate_windows` engine.
+pub fn eval_distributed_window(
+    schema: &Schema, sql: &str, params: &[D], mut rows: Vec<Row>, read_ts: u64, qos: &crate::qos::QueryQos,
+) -> DbResult<ExecOut> {
+    let (mut sel, order_by, (limit, offset)) = parse_select(sql, params)?;
+    let alias = sel.from.first().and_then(|t| tf_alias(&t.relation));
+    let rel_name = alias.as_deref().unwrap_or(&schema.name);
+    let mut sc = table_scope(schema, alias.as_deref());
+    let mut col_types: Vec<DT> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
+    if !rows.is_empty() {
+        crate::window::evaluate_windows(&mut sel.projection, &mut rows, &mut sc, &mut col_types, qos)?;
+    } else {
+        // Still strip window expressions into placeholder columns so Projection compiles metadata.
+        crate::window::evaluate_windows(&mut sel.projection, &mut rows, &mut sc, &mut col_types, qos)?;
+    }
+    let (cols, idxs) = col_metas(schema, true);
+    let mut plan = Projection::compile(&[(rel_name, &cols, &idxs)], &sel, &sc)?;
+    let mut ord_spec: Vec<(usize, bool, Option<bool>)> = Vec::new();
+    let mut extra_ord_steps: Vec<(ProjectionStep, C)> = Vec::new();
+    if let Some(ast::OrderByKind::Expressions(oes)) = order_by.as_ref().map(|o| &o.kind) {
+        let orig_vis = plan.steps.len();
+        for o in oes {
+            let desc = matches!(o.options.sort, Some(ast::OrderBySort::Desc));
+            let nf = o.options.nulls_first;
+            if let E::Value(v) = &o.expr && let ast::Value::Number(n, _) = &v.value && let Ok(pos) = n.parse::<usize>() {
+                let Some(pi) = pos.checked_sub(1).filter(|&i| i < orig_vis) else {
+                    return Err(sem(format!("ORDER BY ordinal {pos} out of range")));
+                };
+                ord_spec.push((pi, desc, nf));
+            } else {
+                let mut ke = o.expr.clone();
+                let is_bare = matches!(&ke, E::Identifier(_));
+                expr_visit_no_subquery_mut(&mut ke, &mut |sub| {
+                    if let E::Identifier(id) = sub && (is_bare || matches!(sc.resolve(None, &id.value), Err(DbError::ColumnNotFound(_)))) {
+                        let mut matched = None;
+                        for p in &sel.projection {
+                            if let SelectItem::ExprWithAlias { expr, alias: a } = p && a.value.eq_ignore_ascii_case(&id.value) {
+                                if matched.is_some() { return Err(sem(format!("column '{}' in ORDER BY is ambiguous", id.value))); }
+                                matched = Some(expr);
+                            }
+                        }
+                        if let Some(expr) = matched { *sub = expr.clone(); return Ok(false); }
+                    }
+                    Ok(true)
+                })?;
+                let c = expr_collation(&ke, &sc);
+                let st = if let Some(ci) = try_resolve_col(&ke, &sc) {
+                    ProjectionStep::Column(ci)
+                } else if let Some(ce) = CompiledExpr::try_compile(&ke, &sc) {
+                    ProjectionStep::Compiled(ce)
+                } else {
+                    ProjectionStep::Expr(Box::new(ke))
+                };
+                let slot = orig_vis + extra_ord_steps.len();
+                extra_ord_steps.push((st, c));
+                ord_spec.push((slot, desc, nf));
+            }
+        }
+    }
+    let vis_len = plan.cols.len();
+    for (st, c) in extra_ord_steps {
+        plan.steps.push(st);
+        plan.colls.push(c);
+    }
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for (i, r) in rows.into_iter().enumerate() {
+        if (i & 255) == 0 { qos.check_deadline()?; }
+        let pr = plan.eval(&r, &sc)?;
+        qos.try_alloc(approx_row_bytes(&pr))?;
+        out_rows.push(pr);
+    }
+    if sel.distinct.is_some() {
+        let mut seen: HashMap<Vec<EqKey>, Vec<Row>> = HashMap::new();
+        let mut deduped = Vec::with_capacity(out_rows.len());
+        for r in out_rows {
+            let key: Vec<EqKey> = r[..vis_len].iter().zip(&plan.colls[..vis_len]).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
+            let bucket = seen.entry(key).or_default();
+            let dup = bucket.iter().any(|ex| {
+                ex.iter().zip(&r[..vis_len]).zip(&plan.colls[..vis_len]).all(|((a, b), &c)| {
+                    (a.is_null() && b.is_null()) || (!a.is_null() && !b.is_null() && cmp_datum_collation(a, b, c) == Ordering::Equal)
+                })
+            });
+            if !dup {
+                bucket.push(r[..vis_len].to_vec());
+                deduped.push(r);
+            }
+        }
+        out_rows = deduped;
+    }
+    sort_and_slice_collated_nf(&mut out_rows, &ord_spec, offset, limit, &plan.colls);
+    if plan.steps.len() > vis_len {
+        for r in &mut out_rows { r.truncate(vis_len); }
+    }
+    Ok(rows_out(plan.cols, out_rows, read_ts))
 }
 }

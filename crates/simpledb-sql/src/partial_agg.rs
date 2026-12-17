@@ -405,20 +405,46 @@ fns! {
         let sk = cd::encode_mvcc_write_subtag_prefix(tid, schema.table_id, MVCC_SUBTAG_ROW);
         let ek = cd::prefix_end(&sk).ok_or_else(|| DbError::Internal("prefix overflow".into()))?;
         if ov.is_empty() && let Some((gb, ops, tgs, max_t)) = plan_fast_int(schema, plan) {
+            const DENSE_MAX: usize = 4096;
             let (mut vals, mut scanned, mut fb) = (vec![None::<i64>; tgs.len()], 0u64, false);
-            let (mut one, mut map) = (vec![EMPTY_FAST; ops.len()], HashMap::new());
+            let (mut one, mut dense, mut dense_cnt, mut map) = (
+                vec![EMPTY_FAST; ops.len()],
+                Vec::<Option<Vec<FastAcc>>>::new(),
+                0usize,
+                HashMap::new(),
+            );
             perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |_, raw| {
                 scanned += 1; budget.tick(scanned as usize)?;
                 if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? { fb = true; return Ok(false); }
                 let accs = match gb {
-                    None => &mut one, Some(gs) => {
-                        let gk = vals[gs]; if !map.contains_key(&gk) {
-                            go!(ret map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
-                                format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
-                            ))); budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                    None => &mut one,
+                    Some(gs) => match vals[gs] {
+                        Some(k) if (0..DENSE_MAX as i64).contains(&k) => {
+                            let idx = k as usize;
+                            if idx >= dense.len() {
+                                let new_len = (idx + 1).next_power_of_two().min(DENSE_MAX);
+                                dense.resize(new_len, None);
+                            }
+                            if dense[idx].is_none() {
+                                go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                                )));
+                                budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                                dense_cnt += 1;
+                                dense[idx] = Some(vec![EMPTY_FAST; ops.len()]);
+                            }
+                            dense[idx].as_mut().unwrap()
                         }
-                        map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
-                    }
+                        gk => {
+                            if !map.contains_key(&gk) {
+                                go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                                )));
+                                budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                            }
+                            map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
+                        }
+                    },
                 }; for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
                     if code == 0 { a.0 = a.0.saturating_add(1); } else if let Some(v) = vals[s] {
                         let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128)); *a = (n, sum, a.2.min(v), a.3.max(v), true);
@@ -427,8 +453,18 @@ fns! {
                 Ok(true)
             }).await?; go!(ret !fb => Ok(PartialAggBatch {
                 groups: match gb {
-                    None if scanned == 0 => Vec::new(), None => vec![(Vec::new(), fast_to_states(&ops, &one))],
-                    Some(_) => map.into_iter().map(|(k, a)| { (vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a)) }).collect(),
+                    None if scanned == 0 => Vec::new(),
+                    None => vec![(Vec::new(), fast_to_states(&ops, &one))],
+                    Some(_) => {
+                        let mut out = Vec::with_capacity(dense_cnt + map.len());
+                        for (idx, opt) in dense.into_iter().enumerate() {
+                            if let Some(a) = opt { out.push((vec![D::Int64(idx as i64)], fast_to_states(&ops, &a))); }
+                        }
+                        for (k, a) in map {
+                            out.push((vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a)));
+                        }
+                        out
+                    }
                 }, rows_scanned: scanned,
             }));
         }

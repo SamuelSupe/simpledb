@@ -72,11 +72,10 @@ impl GrpcPool {
         let lock = self.connect_locks.entry(norm.to_owned()).or_insert_with(|| Arc::new(AsyncMutex::new(()))).value().clone();
         let _g = lock.lock().await;
         if let Some(pool) = self.channels.get(norm) { return Ok(pool.value().clone()); }
-        let mut oltp = Vec::with_capacity(OLTP_CHANNELS_PER_ORIGIN);
-        for _ in 0..OLTP_CHANNELS_PER_ORIGIN {
-            oltp.push(connect_channel(norm, self.client_tls.as_ref()).await?);
-        }
-        let bulk = connect_channel(norm, self.client_tls.as_ref()).await?;
+        let futs = (0..=OLTP_CHANNELS_PER_ORIGIN).map(|_| connect_channel(norm, self.client_tls.as_ref()));
+        let mut chs = futures::future::try_join_all(futs).await?;
+        let bulk = chs.pop().unwrap();
+        let oltp = chs;
         let pool = Arc::new(OriginChannels { oltp, bulk, rr: AtomicUsize::new(0) });
         self.channels.insert(norm.to_owned(), pool.clone());
         Ok(pool)

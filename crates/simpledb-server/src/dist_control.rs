@@ -113,9 +113,9 @@ impl CellControl {
         let Some(lt) = eng.lock_table() else { return Ok(()); }; let ts = ts.min(u64::MAX - 3);
         lt.observe_ts(ts); if ts == 0 || ts <= lt.persisted_read_ts_floor() { return Ok(()); }
         let _g = self.read_ts_floor_mu.lock().await; if ts <= lt.persisted_read_ts_floor() { return Ok(()); }
-        // Leap forward by 500ms for wall-clock GlobalTs so at most ~2 WAL writes/sec per Cell;
-        // persist exact `ts` for synthetic test timestamps (< 1<<28).
-        let target = if ts >= (1u64 << 28) { ts.saturating_add(500u64 << 18).min(u64::MAX - 3) } else { ts };
+        // Leap forward by 5s for wall-clock GlobalTs so active Cells do at most ~0.2 Sync WAL writes/sec
+        // (10x reduction vs 500ms); persist exact `ts` for synthetic test timestamps (< 1<<28).
+        let target = if ts >= (1u64 << 28) { ts.saturating_add(5_000u64 << 18).min(u64::MAX - 3) } else { ts };
         put_u64(eng, simpledb_storage::DIST_MAX_READ_TS_FLOOR_KEY, target).await?; lt.set_persisted_read_ts_floor(target); Ok(())
     }
 }

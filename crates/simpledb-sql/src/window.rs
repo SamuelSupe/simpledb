@@ -129,6 +129,42 @@ fns! {
         UnnamedExpr(e) | ExprWithAlias { expr: e, .. } | ExprWithAliases { expr: e, .. } => expr_has_window(e), _ => false,
     });
     pub fn expr_has_window(expr: &Expr) -> bool => ex::expr_any_no_subquery(expr, &|e| matches!(e, Expr::Function(f) if f.over.is_some()));
+    pub fn validate_window_projection(items: &[SelectItem]) -> DbResult<()> => {
+        for item in items {
+            let (UnnamedExpr(e) | ExprWithAlias { expr: e, .. } | ExprWithAliases { expr: e, .. }) = item else { continue };
+            let err: std::cell::RefCell<Option<simpledb_common::DbError>> = std::cell::RefCell::new(None);
+            let _ = ex::expr_any_no_subquery(e, &|sub| {
+                if let Expr::Function(f) = sub && let Some(ref over) = f.over {
+                    match over {
+                        WindowType::WindowSpec(spec) => {
+                            let fname = ex::object_name_last(&f.name).to_ascii_uppercase();
+                            let ok_fn = matches!(
+                                fname.as_str(),
+                                "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LAG" | "LEAD"
+                                    | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                                    | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+                            );
+                            if !ok_fn {
+                                *err.borrow_mut() = Some(Unsup(format!("unsupported window function {fname}")));
+                                return true;
+                            }
+                            if let Err(e) = compile_frame(spec) {
+                                *err.borrow_mut() = Some(e);
+                                return true;
+                            }
+                        }
+                        WindowType::NamedWindow(_) => {
+                            *err.borrow_mut() = Some(Unsup("named WINDOW clause is not supported".into()));
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if let Some(e) = err.into_inner() { return Err(e); }
+        }
+        Ok(())
+    };
     pub fn evaluate_windows(
         projection: &mut [SelectItem], rows: &mut [Row], scope: &mut RowScope, col_types: &mut Vec<Dt>, qos: &QueryQos,
     ) -> DbResult<()> => {

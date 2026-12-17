@@ -1,4 +1,4 @@
-use crate::server::{AppState, NodeRuntime, build_node_runtime_with_budget};
+use crate::server::{AppState, NodeRuntime, build_node_runtime_with_resources};
 use crate::tls::{build_http_client, wait_shutdown};
 use crate::{busy_err, skip_interval, with_bearer};
 use serde_json::json;
@@ -25,7 +25,7 @@ afns! {
             let mut hooks = s.runtime_hooks.clone();
             if hooks.shared_cache.is_none() { hooks.shared_cache = Some(p.tiered_cache()); }
             if let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica_with_hooks(hooks)).await
-                && let Ok(new_rt) = build_node_runtime_with_budget(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone()).await
+                && let Ok(new_rt) = build_node_runtime_with_resources(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone(), s.shared_sql_plans.clone()).await
             {
                 let _hg = s.ha_lifecycle_lock.lock().await;
                 if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() || !Arc::ptr_eq(&s.current_runtime(), rt) {
@@ -130,7 +130,7 @@ afns! {
         };
         if let Some(t) = tracker { primary.set_sst_ref_tracker(state.cell_id.clone(), t); }
         let new_ep = lease.record.writer_epoch;
-        let new_rt = match build_node_runtime_with_budget(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone(), state.runtime_hooks.mem_budget.clone()).await {
+        let new_rt = match build_node_runtime_with_resources(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone(), state.runtime_hooks.mem_budget.clone(), state.shared_sql_plans.clone()).await {
             Ok(rt) => rt,
             Err(e) => { abort_primary(&primary, &coord, &lease).await; tracing::error!("HA promotion runtime build failed: {e}"); return false; }
         }; let _hg = state.ha_lifecycle_lock.lock().await;

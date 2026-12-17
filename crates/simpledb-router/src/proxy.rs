@@ -722,7 +722,7 @@ afns! {
                 let db = extract_database(headers, q.database.as_deref()); let v = dist.catalog.cached_version();
                 let is_local_candidate = matches!(classify_sql(&q.sql), StatementKind::ReadOnly | StatementKind::Write)
                     && !q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"))
-                    && if dist.catalog.is_empty_fast() {
+                    && if dist.catalog.is_empty_fast() || !dist.catalog.has_tables_for_tenant(tenant) {
                         true
                     } else {
                         let snap_gen = dist.catalog.snapshot_gen();

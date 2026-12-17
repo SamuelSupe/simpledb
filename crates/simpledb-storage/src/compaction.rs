@@ -1,5 +1,5 @@
 use crate::cache::TieredCache as Tc;
-use crate::manifest::{ColumnFamily, Manifest as Mf, ManifestCoordinator as Mc, RetiredObject, SstMeta as Sm, classify_cf, parse_epoch_manifest_path};
+use crate::manifest::{ColumnFamily, MANIFEST_DELTA_CHECKPOINT_INTERVAL, Manifest as Mf, ManifestCoordinator as Mc, RetiredObject, SstMeta as Sm, classify_cf, parse_any_manifest_path, parse_epoch_manifest_path};
 use crate::memtable::{EntryValue as Ev, MemTable};
 use crate::mvcc_lock::{MvccWrite as Mw, MvccWriteKind as Wk};
 use crate::prelude::*;
@@ -9,7 +9,7 @@ use crate::wal::{parse_any_wal_path, parse_epoch_wal_path};
 use crate::wal_archive::{PENDING_SUFFIX, pack_bounds, pack_end};
 use crate::{lock_table_id, same_logical_mvcc};
 use simpledb_common::codec::{
-    DATA_TAG_MVCC_DATA, decode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id, is_idem_key, is_idem_value_expired, is_mvcc_data_prefix,
+    DATA_TAG_MVCC_DATA, decode_mvcc_key, encode_mvcc_key, encode_mvcc_lock_table_prefix, extract_tenant_id, is_idem_key, is_idem_value_expired, is_mvcc_data_prefix,
     mvcc_write_key_prefix_and_ts as wk_parts, prefix_end, tenant_key_bounds_stack,
 };
 use simpledb_common::{TableId as Tbl, TenantId as Tid, config::StorageConfig as Sc, now_unix_ms, now_unix_secs};
@@ -35,6 +35,10 @@ impl CompactionIoLimiter {
     }
 }
 pub const ORPHAN_SST_GRACE_SECS: u64 = 24 * 3600;
+/// Number of historical manifest versions retained before S3 `manifest/` object & etcd index GC.
+/// Must be `>= 2 * MANIFEST_DELTA_CHECKPOINT_INTERVAL` (128) so active `SMDBMNF4` delta chains
+/// never lose their base full checkpoint.
+const MANIFEST_OBJECT_RETAIN_COUNT: u64 = 128;
 type SstRefHandle = (String, Arc<dyn crate::split::SstRefTracker>);
 def_struct! {
     pub(crate) struct CompactionCtx<'a> {
@@ -172,12 +176,13 @@ def_fns! {
 }
 impl CompactionCtx<'_> {
     def_fns! {
-        #[allow(clippy::too_many_arguments)] async fn stream_merge_prefixed(&self, lvl: u8, dir: &str, name_pfx: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>, unselected: &[(&[u8], &[u8])]) -> R<Vec<Sm>> {
+        #[allow(clippy::too_many_arguments)] async fn stream_merge_prefixed(&self, lvl: u8, dir: &str, name_pfx: &str, srcs: Vec<ClippedSource>, dropped: &BTreeMap<Tid, Lsn>, (d_gc, gc_wm): (Lsn, Lsn), is_bot: bool, max_in_key: Option<&[u8]>, unselected: &[(&[u8], &[u8])]) -> R<(Vec<Sm>, Option<Sm>)> {
             bail_if!((self.cancel)(), E::WriterFenced);
             let (now_ms, sp, sz) = (now_unix_ms(), self.global_gc_safepoint, (self.cfg.sst_block_size_bytes, self.cfg.bloom_bits_per_key));
             let warm = self.cfg.compaction_warm_l1_cache.then_some(self.cache);
             let (mut mg, mut roller) = (HeapMerger::new(srcs).await?, SstRoller::new_prefixed(self.store, warm, lvl, dir, name_pfx, sz));
             let (mut lik, mut luk, mut seen_b, mut lpfx, mut seen_m, mut obs, mut kept_sts, mut pdel, mut steps) = (None::<B>, None::<B>, false, Vec::new(), false, HashSet::<B>::new(), HashSet::<u64>::new(), None::<(B, Ev)>, 0usize);
+            let (mut pfx_tomb, mut cross_tomb): (Vec<(u64, B)>, Vec<B>) = (Vec::new(), Vec::new());
             while let Some((ik, val, idx)) = mg.pop() {
                 if let Err(e) = mg.advance(idx, None).await { roller.cleanup_uploaded().await; return Err(e); }
                 steps = steps.wrapping_add(1); if mg.3 >= 65_536 || (steps & 0xfff) == 0 {
@@ -194,17 +199,31 @@ impl CompactionCtx<'_> {
                 // STOR-P1-6: Drop orphaned MVCC_DATA (0x07) keys whose PutDataRef write was pruned.
                 cont_if!(is_bot && sp > 0 && ts <= gc_wm && !obs.is_empty() && is_mvcc_data_prefix(uk) && obs.remove(uk));
                 if sp > 0 && let Some((pfx, cts)) = wk_parts(uk) {
-                    when!(lpfx.as_slice() != pfx => lpfx.clear(); lpfx.extend_from_slice(pfx); seen_m = false; pdel = None; kept_sts.clear());
+                    if lpfx.as_slice() != pfx {
+                        for (sts, dk) in pfx_tomb.drain(..) { if !kept_sts.contains(&sts) { cross_tomb.push(dk); } }
+                        lpfx.clear(); lpfx.extend_from_slice(pfx); seen_m = false; pdel = None; kept_sts.clear();
+                    }
                     if ts <= gc_wm && cts <= sp {
                         let mw = match &val { Ev::Put(raw) => Mw::decode(raw).ok(), _ => None }; if seen_m {
                             if let Some(mw) = mw && mw.kind == Wk::PutDataRef && pfx.len() > 15 {
-                                if is_bot && obs.len() < 100_000 && !kept_sts.contains(&mw.start_ts) {
+                                if is_bot && !kept_sts.contains(&mw.start_ts) {
                                     let mut dk = Vec::with_capacity(pfx.len() + 8); dk.extend_from_slice(pfx); dk[14] = DATA_TAG_MVCC_DATA;
                                     dk.extend_from_slice(&(!mw.start_ts).to_be_bytes()); let pfx_end = prefix_end(pfx);
-                                    let covered = max_in_key.is_some_and(|mk| dk.as_slice() <= mk) && !unselected.iter().any(|&(mn, mx)| {
-                                            (dk.as_slice() >= mn && dk.as_slice() <= mx) || (pfx <= mx && pfx_end.as_deref().is_none_or(|pe| pe > mn))
-                                        });
-                                    cont_if!(covered && { obs.insert(B::from(dk)); true });
+                                    let pfx_unselected = unselected.iter().any(|&(mn, mx)| pfx <= mx && pfx_end.as_deref().is_none_or(|pe| pe > mn));
+                                    let dk_unselected = unselected.iter().any(|&(mn, mx)| dk.as_slice() >= mn && dk.as_slice() <= mx);
+                                    let covered = !pfx_unselected && !dk_unselected && max_in_key.is_some_and(|mk| dk.as_slice() <= mk);
+                                    if covered && obs.len() < 100_000 {
+                                        obs.insert(B::from(dk));
+                                        continue;
+                                    }
+                                    // Step 1b: Cross-SST >4 KiB MVCC_DATA (0x07) GC. When 0x06 and 0x07
+                                    // live in different SSTs (`!covered`), prune the obsolete PutDataRef
+                                    // and emit an L0 `data_gc_` Delete tombstone to purge the orphaned
+                                    // 0x07 value on the next compaction covering Default CF.
+                                    if !pfx_unselected && gc_wm > 0 && cross_tomb.len() + pfx_tomb.len() < 16_384 {
+                                        pfx_tomb.push((mw.start_ts, B::from(dk)));
+                                        continue;
+                                    }
                                 }
                             } else { continue; }
                         } else if let Some(mw) = mw {
@@ -230,12 +249,32 @@ impl CompactionCtx<'_> {
                 lik = Some(ik.clone()); if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
                 when!(let Some(n) = roller.add(ik.slice(..ulen), ik, val).await? => self.limiter.throttle(n, self.cancel).await);
             }
+            for (sts, dk) in pfx_tomb.drain(..) { if !kept_sts.contains(&sts) { cross_tomb.push(dk); } }
             if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
             when!(mg.3 > 0 => self.limiter.throttle(mg.3, self.cancel).await);
             if (self.cancel)() { roller.cleanup_uploaded().await; return Err(E::WriterFenced); }
-            let (out, tail) = roller.finish().await?; when!(let Some(n) = tail => self.limiter.throttle(n, self.cancel).await); Ok(out)
+            let (out, tail) = roller.finish().await?; when!(let Some(n) = tail => self.limiter.throttle(n, self.cancel).await);
+            let data_gc = if !cross_tomb.is_empty() {
+                cross_tomb.sort();
+                cross_tomb.dedup();
+                let mut tb = SstBuilder::new(sz.0, sz.1);
+                for dk in cross_tomb {
+                    if let Err(e) = tb.add(encode_mvcc_key(&dk, gc_wm), Ev::Delete) {
+                        for u in &out { let _ = self.store.delete(&u.path).await; }
+                        return Err(e);
+                    }
+                }
+                match write_sst_prefixed(self.store, 0, "l0", "data_gc_", tb, None).await {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        for u in &out { let _ = self.store.delete(&u.path).await; }
+                        return Err(e);
+                    }
+                }
+            } else { None };
+            Ok((out, data_gc))
         }
-        async fn merge_groups(&self, m: &Mf, li: usize, gs: SstGroups<'_>, wms: (Lsn, Lsn), bot: bool) -> R<(Vec<Sm>, Vec<String>)> {
+        async fn merge_groups(&self, m: &Mf, li: usize, gs: SstGroups<'_>, wms: (Lsn, Lsn), bot: bool) -> R<(Vec<Sm>, Option<Sm>, Vec<String>)> {
             let (mut srcs, sm) = (Vec::new(), self.cfg.sst_small_whole_read_bytes);
             let max_in_key = gs.iter().flat_map(|&(s, _)| s).map(|s| &s.max_user_key[..]).max();
             let selected_ids: HashSet<&str> = gs.iter().flat_map(|&(s, _)| s).map(|s| s.id.as_str()).collect();
@@ -245,8 +284,10 @@ impl CompactionCtx<'_> {
             let dir = pick!(li == 0 => "compacted".into() ; format!("l{}", li + 1)); let all_non_lock = gs.iter().flat_map(|&(s, _)| s)
                 .all(|s| !s.matches_cf(ColumnFamily::Lock));
             let pfx = if all_non_lock { "nl_" } else { "" };
-            let c = self.stream_merge_prefixed((li + 1) as u8, &dir, pfx, srcs, &m.dropped_tenants, wms, bot, max_in_key, &unselected).await?;
-            let ps = c.iter().map(|s| s.path.clone()).collect(); Ok((c, ps))
+            let (c, data_gc) = self.stream_merge_prefixed((li + 1) as u8, &dir, pfx, srcs, &m.dropped_tenants, wms, bot, max_in_key, &unselected).await?;
+            let mut ps: Vec<String> = c.iter().map(|s| s.path.clone()).collect();
+            if let Some(ref dg) = data_gc { ps.push(dg.path.clone()); }
+            Ok((c, data_gc, ps))
         }
     }
     // BUG-V20-4b + Phase 2.5: retire non-shared SSTs immediately, and retire shared Zero-Copy Split
@@ -289,7 +330,12 @@ impl CompactionCtx<'_> {
         &self, m: &Mf, (li, wms, bot): (usize, (Lsn, Lsn), bool), gs: SstGroups<'_>, ins: Vec<&Sm>, apply: F,
     ) -> OptM {
         let er = ins.iter().filter_map(|s| sst_max_drop_ts(s, &m.dropped_tenants, wms.0, false)).max().unwrap_or(0).max(wms.1);
-        let (comp, np) = self.merge_groups(m, li, gs, wms, bot).await?; self.commit(np, ins, er, |cm, rids| apply(cm, comp, rids)).await
+        let (comp, data_gc, np) = self.merge_groups(m, li, gs, wms, bot).await?;
+        self.commit(np, ins, er, |cm, rids| {
+            ret_if!(!apply(cm, comp, rids), false);
+            if let Some(dg) = data_gc { cm.l0_ssts.push(dg); }
+            true
+        }).await
     }
     def_fns! {
         /// Independent fast `CF_LOCK` compaction: purges 2PC lock Delete tombstones inside
@@ -304,7 +350,7 @@ impl CompactionCtx<'_> {
             let is_bot = !has_deeper_locks; let l0r: Vec<Sm> = lock_l0.iter().rev().cloned().collect(); let mut srcs = Vec::new();
             push_clipped_sst_sources(&mut srcs, self.store, self.cache, self.cfg.sst_small_whole_read_bytes, &l0r, &m.sst_clips, false).await?;
             let max_in_key = l0r.iter().map(|s| s.max_user_key.as_ref()).max();
-            let comp = self.stream_merge_prefixed(0, "l0", "lock_", srcs, &m.dropped_tenants, (d_gc, gc_wm), is_bot, max_in_key, &[]).await?;
+            let (comp, _) = self.stream_merge_prefixed(0, "l0", "lock_", srcs, &m.dropped_tenants, (d_gc, gc_wm), is_bot, max_in_key, &[]).await?;
             let np: Vec<String> = comp.iter().map(|s| s.path.clone()).collect();
             let er = lock_l0.iter().filter_map(|s| sst_max_drop_ts(s, &m.dropped_tenants, d_gc, false)).max().unwrap_or(0).max(gc_wm);
             let ins: Vec<&Sm> = lock_l0.iter().collect(); self.commit(np, ins, er, |cm, rids| {
@@ -350,15 +396,15 @@ impl CompactionCtx<'_> {
                     let lvl = cm.levels[li].clone();
                     let dirty: BTreeSet<usize> = lvl.iter().enumerate().filter(|(_, s)| sst_max_drop_ts(s, &cm.dropped_tenants, d_gc, false).is_some()).map(|(i, _)| i).collect();
                     cont_if!(dirty.is_empty());
-                    let (ds, orig, mut nl, mut np): (Vec<_>, _, _, Vec<String>) = (dirty.iter().map(|&i| &lvl[i]).collect(), sst_ids(&lvl), Vec::with_capacity(lvl.len()), vec![]);
+                    let (ds, orig, mut nl, mut np, mut extra_l0): (Vec<_>, _, _, Vec<String>, Vec<Sm>) = (dirty.iter().map(|&i| &lvl[i]).collect(), sst_ids(&lvl), Vec::with_capacity(lvl.len()), vec![], vec![]);
                     for (idx, sst) in lvl.iter().enumerate() {
                         when!(!dirty.contains(&idx) => nl.push(sst.clone()); continue);
-                        let (rw, p) = match self.merge_groups(&cm, li, &[(std::slice::from_ref(sst), false)], (d_gc, g_wm), is_bot_for(&cm, li + 1, std::iter::once(sst))).await {
+                        let (rw, dg, p) = match self.merge_groups(&cm, li, &[(std::slice::from_ref(sst), false)], (d_gc, g_wm), is_bot_for(&cm, li + 1, std::iter::once(sst))).await {
                             Ok(v) => v, Err(e) => { for path in np { let _ = self.store.delete(&path).await; } return Err(e); }
-                        }; np.extend(p); nl.extend(rw);
+                        }; np.extend(p); nl.extend(rw); if let Some(d) = dg { extra_l0.push(d); }
                     }
                     let er = ds.iter().filter_map(|s| sst_max_drop_ts(s, &cm.dropped_tenants, d_gc, false)).max().unwrap_or(0).max(g_wm);
-                    let res = self.commit(np, ds, er, |m, _| { ret_if!(li >= m.levels.len() || !same_ids(&m.levels[li], &orig), false); m.levels[li] = nl; true }).await?;
+                    let res = self.commit(np, ds, er, |m, _| { ret_if!(li >= m.levels.len() || !same_ids(&m.levels[li], &orig), false); m.levels[li] = nl; m.l0_ssts.extend(extra_l0); true }).await?;
                     when!(let Some(u) = res => latest = Some(u));
                 }
             }
@@ -439,10 +485,19 @@ def_fns! {
             }
         }
     }
-    // BUG-68: never prune etcd manifest log entries while historical snapshots are pinned.
-    let min_mid = pick!(m.pinned_snapshots.is_empty() => m.manifest_id.saturating_sub(1000) ; 0);
-    if min_mid > 0 && let Err(E::WriterFenced) = bk.prune_manifest_index_le(min_mid, m.writer_epoch).await {
-        coord.mark_fenced(); return Err(E::WriterFenced);
+    // BUG-68: never prune etcd manifest log entries or S3 manifest objects while historical snapshots are pinned.
+    let min_mid = pick!(m.pinned_snapshots.is_empty() => m.manifest_id.saturating_sub(MANIFEST_OBJECT_RETAIN_COUNT) ; 0);
+    let mut pruned_mid = 0u64;
+    if min_mid > 0 {
+        if bk.uses_epoch_paths() {
+            match bk.prune_manifest_index_le(min_mid, m.writer_epoch).await {
+                Ok(()) => { pruned_mid = min_mid; }
+                Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
+                Err(_) => {}
+            }
+        } else {
+            pruned_mid = min_mid;
+        }
     }
     // R6-S5: Prune stale manifest metadata (`dropped_tenants`, `mvcc_lock_tables`, `epoch_wal_history`)
     // once all SSTs/WALs referencing them have been fully compacted/pruned.
@@ -494,6 +549,31 @@ def_fns! {
             }
         }
     }
+    // Step 1b: Reclaim historical superseded S3 `manifest/` objects older than both `grace` and the
+    // delta-checkpoint retention window (`MANIFEST_OBJECT_RETAIN_COUNT >= 2 * checkpoint_interval`).
+    // List `manifest/` BEFORE reading `m_fresh` (BUG-24 invariant) so concurrently pinned snapshots
+    // or newly committed delta ancestors are never deleted.
+    let mut cached_manifest_objs: Option<Vec<(String, Option<u64>)>> = None;
+    if pruned_mid > 0 && !coord.is_fenced() && !newer_ep && let Ok(es) = store.list_prefix_with_meta("manifest/").await {
+        let m_fresh = coord.current().await;
+        if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true) {
+            let safe_retain = MANIFEST_OBJECT_RETAIN_COUNT
+                .max(u64::from(m_fresh.delta_chain_depth) + u64::from(MANIFEST_DELTA_CHECKPOINT_INTERVAL));
+            let cut = pruned_mid.min(m_fresh.manifest_id.saturating_sub(safe_retain));
+            let mut kept = Vec::with_capacity(es.len());
+            for (p, mt) in es {
+                bail_if!(coord.is_fenced(), E::WriterFenced);
+                if parse_any_manifest_path(&p).is_some_and(|(_, id)| id > 0 && id <= cut) && is_old(mt) && store.delete(&p).await.is_ok() {
+                    del += 1;
+                    continue;
+                }
+                kept.push((p, mt));
+            }
+            cached_manifest_objs = Some(kept);
+        } else {
+            cached_manifest_objs = Some(es);
+        }
+    }
     let stop = !bk.uses_epoch_paths() || coord.is_fenced() || newer_ep; ret_if!(stop, Ok(del));
     let ep = m.writer_epoch; let is_orph = |e: u64, id: u64, lo: u64, hi: u64| id > lo && (e < ep || (e == ep && id <= hi));
     let parse_w = |p: &str| parse_epoch_wal_path(p).or_else(|| pack_end(p)); if let Some(es) = wal_objs
@@ -513,8 +593,12 @@ def_fns! {
             } else { parse_epoch_wal_path(p).is_some_and(|(e, s)| is_orph(e, s, min_w, max_w)) }
         }).await?;
     }
-    // BUG-24: list S3 BEFORE etcd manifest refs.
-    if let Ok(es) = store.list_prefix_with_meta("manifest/").await && let Ok(cm) = bk.list_manifest_refs().await && !cm.is_empty()
+    // BUG-24: list S3 BEFORE etcd manifest refs (reuse `cached_manifest_objs` if already listed above).
+    let manifest_objs = match cached_manifest_objs {
+        Some(es) => Ok(es),
+        None => store.list_prefix_with_meta("manifest/").await,
+    };
+    if let Ok(es) = manifest_objs && let Ok(cm) = bk.list_manifest_refs().await && !cm.is_empty()
     {
         let lo = cm.first().map_or(u64::MAX, |r| r.manifest_id.saturating_sub(1)).max(min_mid);
         let hi = m.manifest_id.min(cm.last().map_or(0, |r| r.manifest_id));
@@ -607,4 +691,73 @@ async fn test_bug107_wpack_gc_preserves_inflight_archive_while_pending_exists() 
     let _ = run_gc(&store, &coord, 0).await.unwrap(); assert!(
         store.get(&inflight_pack).await.unwrap().is_none(), "superseded orphan .wpack must be garbage-collected once all seqs are published elsewhere"
     ); assert!(store.get(&winning_pack).await.unwrap().is_some(), "canonical winning .wpack must remain intact");
+}
+
+#[tokio::test]
+async fn step1b_cross_sst_large_mvcc_data_gc_and_historical_manifest_gc() {
+    use crate::manifest::load_latest_manifest;
+    use simpledb_common::codec::{encode_mvcc_data_key, encode_mvcc_row_logical_key, encode_mvcc_write_key, encode_pk_suffix};
+    use simpledb_common::config::ObjectStoreConfig;
+    use simpledb_common::Datum;
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let cache = TieredCache::new(4 << 20, None);
+    let coord = ManifestCoordinator::open_and_fence(store.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false))).await.unwrap();
+    let (tid, tbl) = (7u64, 99u32);
+    let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(42)]));
+    let wk_new = encode_mvcc_write_key(tid, tbl, &lk, 22);
+    let wk_old = encode_mvcc_write_key(tid, tbl, &lk, 12);
+    let dk_old = encode_mvcc_data_key(tid, tbl, &lk, 10);
+    // Build separate Default-CF L1 SST containing >4 KiB MVCC_DATA (0x07), and Write-CF L0 SST
+    // containing newer inline Put + obsolete PutDataRef (0x06). Because 0x06 < 0x07 and L1 is
+    // disjoint, L0->L1 compaction leaves `data_sst` UNSELECTED (`covered == false`).
+    let mut db = SstBuilder::new(4096, 10);
+    db.add(encode_mvcc_key(&dk_old, 10), EntryValue::Put(Bytes::from(vec![b'X'; 8192]))).unwrap();
+    let data_sst = write_sst_prefixed(&store, 1, "compacted", "nl_", db, None).await.unwrap();
+    let mut wb = SstBuilder::new(4096, 10);
+    let mw_new = Mw { start_ts: 20, kind: Wk::PutInline(Bytes::from_static(b"fresh")), has_overlapped_rollback: false };
+    let mw_old = Mw { start_ts: 10, kind: Wk::PutDataRef, has_overlapped_rollback: false };
+    wb.add(encode_mvcc_key(&wk_new, 22), EntryValue::Put(mw_new.encode().unwrap())).unwrap();
+    wb.add(encode_mvcc_key(&wk_old, 12), EntryValue::Put(mw_old.encode().unwrap())).unwrap();
+    let write_sst = write_sst_prefixed(&store, 0, "l0", "write_", wb, None).await.unwrap();
+    coord.update(|m| {
+        m.levels[0].push(data_sst.clone());
+        m.l0_ssts.push(write_sst.clone());
+        m.last_flushed_ts = 30;
+        m.refresh_level_disjoint();
+    }).await.unwrap();
+    let cfg = Sc::default();
+    let lim = CompactionIoLimiter::new(0);
+    let cancel = || false;
+    let wm = || u64::MAX;
+    let ctx = CompactionCtx {
+        store: &store, cache: &cache, coord: &coord, cfg: &cfg, limiter: &lim, cancel: &cancel,
+        on_manifest: &|_| {}, global_gc_safepoint: 30, active_watermark: &wm, sst_refs: None,
+    };
+    // Compaction 1: prunes obsolete PutDataRef in 0x06 and emits `sst/l0/data_gc_*.sst` tombstone!
+    let m1 = ctx.compact_l0_to_l1(30, false).await.unwrap().expect("compaction 1 must commit");
+    assert!(
+        m1.l0_ssts.iter().any(|s| s.path.starts_with("sst/l0/data_gc_")),
+        "cross-SST PutDataRef GC must emit data_gc_ L0 tombstone SST: {:?}", m1.l0_ssts
+    );
+    // Compaction 2: merges `data_gc_` L0 tombstone with L1 `data_sst` -> drops orphaned 8 KiB 0x07 blob!
+    let m2 = ctx.compact_l0_to_l1(30, false).await.unwrap().expect("compaction 2 must commit");
+    assert!(m2.l0_ssts.is_empty(), "data_gc_ tombstone must be compacted out of L0");
+    for s in &m2.levels[0] {
+        let r = SstReader::open(store.clone(), cache.clone(), s, 0).await.unwrap();
+        assert!(r.get_latest_visible(&dk_old, 100).await.unwrap().is_none(), "orphaned >4 KiB 0x07 MVCC_DATA must be purged from L1");
+    }
+    // Part B: Historical S3 `manifest/` object GC keeps delta-checkpoint window intact & deletes older manifests.
+    for i in 0..160u64 {
+        coord.update(|m| { m.last_flushed_wal_seq = i + 1; }).await.unwrap();
+    }
+    let before = store.list_prefix("manifest/").await.unwrap().len();
+    assert!(before >= 160, "expected >=160 manifests before GC, got {before}");
+    let deleted = run_gc(&store, &coord, 0).await.unwrap();
+    assert!(deleted >= 30, "expected >=30 historical manifest objects reclaimed, got {deleted}");
+    let after = store.list_prefix("manifest/").await.unwrap().len();
+    assert!(after <= 135, "historical manifest objects must stay bounded after GC, got {after}");
+    let head = coord.current().await;
+    let decoded = load_latest_manifest(&store).await.unwrap().unwrap();
+    assert_eq!(decoded.manifest_id, head.manifest_id, "latest manifest & MNF4 delta chain must remain decodable after historical manifest GC");
+    assert_eq!(decoded.last_flushed_wal_seq, head.last_flushed_wal_seq);
 }

@@ -5,7 +5,7 @@ use crate::grpc::build_cell_grpc_router;
 use crate::ha::{ORPHAN_PINS, abort_primary, claim_startup_primary_with_hooks, spawn_primary_lease_loop, spawn_standby_failover_loop};
 use crate::oidc::OidcVerifier;
 use crate::otel::OtelTracer;
-use crate::server::{AppState, ServerOptions, build_node_runtime_with_budget, build_router, make_app_state};
+use crate::server::{AppState, ServerOptions, build_node_runtime_with_resources, build_router, make_app_state};
 use crate::sse::{spawn_ha_hybrid_follower_with_tls, spawn_hybrid_follower_with_tls};
 use crate::tls::{build_http_client, build_tls_acceptor, serve_axum_and_grpc_with_optional_tls, wait_shutdown};
 use crate::{int_err, match_secret, sem_err};
@@ -74,7 +74,7 @@ impl LogStreamHost {
             ObjectStoreSstRefTracker::new(primary.object_store_client())
         };
         primary.set_sst_ref_tracker(self.ls_id.clone(), tracker); let _ = primary.clear_orphan_pins(ORPHAN_PINS).await;
-        let new_rt = build_node_runtime_with_budget(self.ls_id.clone(), NodeRole::Primary, primary.clone(), Some(primary), None, &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone())).await?;
+        let new_rt = build_node_runtime_with_resources(self.ls_id.clone(), NodeRole::Primary, primary.clone(), Some(primary), None, &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone()), self.state.shared_sql_plans.clone()).await?;
         self.state.swap_runtime(new_rt); rep.stop_background_sync(); for h in self.bg_handles.lock().await.drain(..) { h.abort(); }
         self.state.ha_term.store(term, Ordering::Release); self.state.ha_demoted.store(false, Ordering::Release); Ok(t0.elapsed())
     }
@@ -93,7 +93,7 @@ impl LogStreamHost {
         cur.control.shutdown();
         let hooks = StorageRuntimeHooks { shared_cache: Some(primary.tiered_cache()), mem_budget: Some(self.mem_arbiter.clone()), bg_runtime: Some(self.bg_runtime.clone()) };
         let replica = primary.demote_to_replica_with_hooks(hooks).await?;
-        let new_rt = build_node_runtime_with_budget(self.ls_id.clone(), NodeRole::Replica, replica.clone(), None, Some(replica.clone()), &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone())).await?;
+        let new_rt = build_node_runtime_with_resources(self.ls_id.clone(), NodeRole::Replica, replica.clone(), None, Some(replica.clone()), &self.state.storage_cfg, self.state.txn_cfg.clone(), Some(self.mem_arbiter.clone()), self.state.shared_sql_plans.clone()).await?;
         self.state.swap_runtime(new_rt); self.state.ha_demoted.store(false, Ordering::Release);
         if let Some(purl) = follow_primary_url && let Ok(cli) = build_http_client(self.state.client_tls.as_ref(), 4, 3) {
             self.bg_handles.lock().await.push(spawn_hybrid_follower_with_tls(purl, replica, cli, self.state.client_tls.clone(), self.state.auth_cfg.admin_token.clone(), self.state.shutdown_rx.clone()));
@@ -127,7 +127,8 @@ impl LogStreamHost {
 
 pub struct DataNodeState {
     pub node_id: String, pub shards: DashMap<String, Arc<LogStreamHost>>, pub default_ls: RwLock<Option<String>>,
-    pub shared_cache: TieredCache, pub sst_refs: Arc<InMemorySstRefTracker>, pub mem_arbiter: Arc<GlobalMemoryArbiter>,
+    pub shared_cache: TieredCache, pub shared_sql_plans: simpledb_sql::engine::SharedPlanCache,
+    pub sst_refs: Arc<InMemorySstRefTracker>, pub mem_arbiter: Arc<GlobalMemoryArbiter>,
     pub fg_runtime: tokio::runtime::Handle, pub bg_runtime: tokio::runtime::Handle,
     pub auth_cfg: AuthConfig, pub base_txn_cfg: TxnConfig, mount_lock: AsyncMutex<()>,
 }
@@ -140,8 +141,14 @@ pub struct DataNodeStatus {
 }
 
 impl DataNodeState {
-    pub async fn mount_ls(self: &Arc<Self>, cfg: LsMountConfig, advertise_url: &str) -> DbResult<Arc<LogStreamHost>> {
+    pub async fn mount_ls(self: &Arc<Self>, mut cfg: LsMountConfig, advertise_url: &str) -> DbResult<Arc<LogStreamHost>> {
         validate_ls_id(&cfg.ls_id)?;
+        // Step 1b: Bound per-LS WAL ring buffer inside the DataNode memory budget so 32-64 mounted
+        // LogStreams do not accumulate 2-4 GiB of off-budget ring buffers (default 64 MiB/LS).
+        let max_ls_ring = (self.mem_arbiter.snapshot().total_budget_bytes / 64).clamp(1 << 20, 8 << 20) as usize;
+        if cfg.storage.wal_ring_buffer_bytes > max_ls_ring {
+            cfg.storage.wal_ring_buffer_bytes = max_ls_ring;
+        }
         let _mg = self.mount_lock.lock().await;
         if self.shards.contains_key(&cfg.ls_id) { return Err(sem_err(format!("LS '{}' is already mounted on DataNode '{}'", cfg.ls_id, self.node_id))); }
         let root_key = cfg.storage.object_store.canonical_root_key();
@@ -198,7 +205,7 @@ impl DataNodeState {
             }
         };
         let ha_enabled = cfg.opts.ha.as_ref().is_some_and(|h| h.enabled);
-        let rt = match build_node_runtime_with_budget(cfg.ls_id.clone(), cfg.role, engine, primary.clone(), replica.clone(), &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone())).await {
+        let rt = match build_node_runtime_with_resources(cfg.ls_id.clone(), cfg.role, engine, primary.clone(), replica.clone(), &cfg.storage, cfg.txn.clone(), Some(self.mem_arbiter.clone()), Some(self.shared_sql_plans.clone())).await {
             Ok(rt) => rt,
             Err(e) => {
                 if let (Some(p), Some((l, c, _, _))) = (&primary, &pre_ha) { abort_primary(p, c, l).await; }
@@ -224,6 +231,7 @@ impl DataNodeState {
         );
         state.runtime_hooks = hooks;
         state.sst_refs = Some(self.sst_refs.clone());
+        state.shared_sql_plans = Some(self.shared_sql_plans.clone());
         let reaper_handle = AsyncMutex::new(Some(spawn_dump_session_reaper(state.clone(), shutdown_rx.clone())));
         if let Some((l, c, ha, adv)) = pre_ha {
             *state.ha_lease_handle.lock().await = Some(spawn_primary_lease_loop(state.clone(), ha, adv, l, c, lease_shutdown_rx));
@@ -298,6 +306,10 @@ impl RunningDataNode {
 }
 #[derive(Debug, Deserialize)]
 struct MountLsBody { ls_id: String, #[serde(default = "default_primary_str")] role: String, storage_uri: String, #[serde(default)] primary_url: Option<String> }
+#[derive(Debug, Deserialize)]
+struct SafeTsBatchEntry { ls_id: String, safe_ts: u64, gc_sp: u64, #[serde(default)] req_lsn: u64 }
+#[derive(Debug, Deserialize)]
+struct SafeTsBatchReq { entries: Vec<SafeTsBatchEntry> }
 fn default_primary_str() -> String { "primary".into() }
 fn json_err(code: StatusCode, msg: impl Into<String>) -> Response { (code, axum::Json(json!({ "error": msg.into() }))).into_response() }
 
@@ -310,6 +322,48 @@ fn check_datanode_admin(state: &DataNodeState, headers: &HeaderMap) -> Result<()
 async fn handle_dn_status(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
     axum::Json(dn.status()).into_response()
+}
+
+/// Node-level aggregated health endpoint returning `(role, visible_lsn, safe_ts)` for ALL mounted
+/// LogStreams in 1 HTTP call, cutting Router health-probe fanout by 16-40x on Multi-LS DataNodes.
+async fn handle_dn_health(State(dn): State<Arc<DataNodeState>>) -> Response {
+    let mut shards = serde_json::Map::with_capacity(dn.shards.len());
+    for e in dn.shards.iter() {
+        let rt = e.value().state.current_runtime();
+        let store = rt.sql.storage();
+        shards.insert(
+            e.key().clone(),
+            json!({
+                "role": rt.role.to_string(),
+                "visible_lsn": store.visible_lsn(),
+                "safe_ts": store.safe_ts(),
+            }),
+        );
+    }
+    axum::Json(json!({ "ok": true, "shards": shards })).into_response()
+}
+
+/// Node-level batched `SafeTs` endpoint coalescing per-LS `SafeTs` pushes into 1 call per DataNode.
+async fn handle_dn_safe_ts_batch(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap, axum::Json(body): axum::Json<SafeTsBatchReq>) -> Response {
+    if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
+    use crate::internal_dist::{execute_dist_rpc, wire::{DistRpcReq, DistRpcResp}};
+    let futs = body.entries.into_iter().map(|entry| {
+        let host_opt = dn.resolve_ls(Some(&entry.ls_id));
+        async move {
+            let Some(host) = host_opt else { return (entry.ls_id, None); };
+            let req = DistRpcReq::SafeTs(entry.safe_ts, entry.gc_sp, entry.req_lsn);
+            match execute_dist_rpc(Arc::new(host.state.clone()), req).await {
+                Ok(DistRpcResp::Ok(s, v)) => (entry.ls_id, Some((s, v))),
+                _ => (entry.ls_id, None),
+            }
+        }
+    });
+    let done = futures::future::join_all(futs).await;
+    let mut results = serde_json::Map::with_capacity(done.len());
+    for (ls_id, res) in done {
+        if let Some((s, v)) = res { results.insert(ls_id, json!([s, v])); }
+    }
+    axum::Json(json!({ "results": results })).into_response()
 }
 
 async fn handle_dn_mount(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap, axum::Json(body): axum::Json<MountLsBody>) -> Response {
@@ -410,12 +464,15 @@ pub async fn start_datanode(listen: SocketAddr, initial_shards: Vec<LsMountConfi
     let base_url = format!("{}://{addr}", if tls_enabled { "https" } else { "http" });
     let mem_arbiter = GlobalMemoryArbiter::new(opts.memory_limit_bytes);
     let shared_cache = TieredCache::open_async_with_l2_cap(mem_arbiter.block_cache_budget_bytes(), opts.cache_dir, opts.l2_cache_bytes).await;
+    let shared_sql_plans = simpledb_sql::engine::SharedPlanCache::new((mem_arbiter.sql_qos_budget_bytes() / 8).clamp(8 << 20, 64 << 20));
     let fg_runtime = tokio::runtime::Handle::current(); let bg_runtime = opts.bg_runtime.unwrap_or_else(|| fg_runtime.clone());
     let state = Arc::new(DataNodeState {
-        node_id: opts.node_id, shards: DashMap::new(), default_ls: RwLock::new(None), shared_cache, sst_refs: InMemorySstRefTracker::new(),
+        node_id: opts.node_id, shards: DashMap::new(), default_ls: RwLock::new(None), shared_cache, shared_sql_plans, sst_refs: InMemorySstRefTracker::new(),
         mem_arbiter, fg_runtime, bg_runtime, auth_cfg: opts.auth_cfg, base_txn_cfg: opts.base_txn_cfg, mount_lock: AsyncMutex::new(()),
     }); for shard in initial_shards { state.mount_ls(shard, &base_url).await?; }
     let http_router = Router::new().route("/v1/datanode/status", get(handle_dn_status))
+        .route("/v1/datanode/health", get(handle_dn_health))
+        .route("/v1/datanode/safe_ts_batch", post(handle_dn_safe_ts_batch))
         .route("/v1/datanode/shards", post(handle_dn_mount)).route("/v1/datanode/shards/{ls_id}", delete(handle_dn_unmount))
         .route("/v1/datanode/shards/{ls_id}/promote", post(handle_dn_promote)).route("/v1/datanode/shards/{ls_id}/demote", post(handle_dn_demote))
         .fallback(dispatch_ls_http).with_state(state.clone());

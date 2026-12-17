@@ -697,13 +697,9 @@ impl DistributedRuntime {
         }
     }
 
-    async fn push_safe_ts_cell(self: &Arc<Self>, cell: &Arc<CellPool>, safe_ts: u64, gc_sp: u64, force_replicas: bool) {
+    async fn push_safe_ts_replicas(self: &Arc<Self>, cell: &Arc<CellPool>, p_s: u64, p_v: u64, gc_sp: u64, force_replicas: bool) {
         let topo = cell.snapshot();
-        if !topo.primary.healthy.load(Ordering::Acquire) { return; }
         let tmo = Duration::from_millis(500);
-        let Ok(DistRpcResp::Ok(p_s, p_v)) = self.rpc_url_timeout(&topo.primary.url, &DistRpcReq::SafeTs(safe_ts, gc_sp, 0), tmo).await else {
-            return;
-        };
         let prev = self.cell_prev_safe_ts.insert(cell.cell_id.clone(), p_s).unwrap_or(0);
         // Primary pushes `(p_s, p_v, gc_sp)` directly over gRPC/SSE to connected Replicas;
         // only send direct RPCs to Replicas that are cold, lagging behind the prior push,
@@ -723,6 +719,16 @@ impl DistributedRuntime {
             }
         }))
         .await;
+    }
+
+    async fn push_safe_ts_cell(self: &Arc<Self>, cell: &Arc<CellPool>, safe_ts: u64, gc_sp: u64, force_replicas: bool) {
+        let topo = cell.snapshot();
+        if !topo.primary.healthy.load(Ordering::Acquire) { return; }
+        let tmo = Duration::from_millis(500);
+        let Ok(DistRpcResp::Ok(p_s, p_v)) = self.rpc_url_timeout(&topo.primary.url, &DistRpcReq::SafeTs(safe_ts, gc_sp, 0), tmo).await else {
+            return;
+        };
+        self.push_safe_ts_replicas(cell, p_s, p_v, gc_sp, force_replicas).await;
     }
 
     pub(crate) async fn refresh_safe_ts_for_cells(self: &Arc<Self>, cids: &[String]) {
@@ -745,10 +751,61 @@ impl DistributedRuntime {
         let Ok(latest) = self.alloc_u64().await else { return };
         let min_act = self.min_active_tx_ts().unwrap_or(latest);
         let (safe_ts, gc_sp) = (latest.min(min_act.saturating_sub(1)), self.gc_sp.load(Ordering::Acquire));
-        join_all(self.all_cells().into_iter().map(|cell| {
+        // Coalesce `SafeTs` pushes for Multi-LS Primaries sharing the same DataNode origin into
+        // 1 HTTP batch call per DataNode, eliminating O(LS) fanout at 200-node / 2k-LS scale.
+        let mut by_origin: BTreeMap<String, Vec<(String, Arc<CellPool>)>> = BTreeMap::new();
+        let mut single_cells: Vec<Arc<CellPool>> = Vec::new();
+        for cell in self.all_cells() {
+            let topo = cell.snapshot();
+            if !topo.primary.healthy.load(Ordering::Acquire) { continue; }
+            let ep = simpledb_proto::LsEndpoint::parse(&topo.primary.url);
+            if let Some(ls_id) = ep.ls_id {
+                by_origin.entry(ep.origin).or_default().push((ls_id, cell));
+            } else {
+                single_cells.push(cell);
+            }
+        }
+        let mut batched_origins = Vec::new();
+        for (origin, items) in by_origin {
+            if items.len() >= 2 { batched_origins.push((origin, items)); }
+            else { single_cells.extend(items.into_iter().map(|(_, c)| c)); }
+        }
+        let batch_futs = batched_origins.into_iter().map(|(origin, items)| {
+            let rt = self.clone();
+            async move {
+                let entries: Vec<_> = items.iter().map(|(ls_id, _)| serde_json::json!({
+                    "ls_id": ls_id, "safe_ts": safe_ts, "gc_sp": gc_sp, "req_lsn": 0u64,
+                })).collect();
+                let mut req = rt.directory.client.post(format!("{origin}/v1/datanode/safe_ts_batch"))
+                    .timeout(Duration::from_millis(500))
+                    .json(&serde_json::json!({ "entries": entries }));
+                if let Some(ref tok) = rt.internal_token { req = req.bearer_auth(tok); }
+                if let Ok(resp) = req.send().await && resp.status().is_success()
+                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                    && let Some(map) = val.get("results").and_then(|r| r.as_object())
+                {
+                    join_all(items.into_iter().map(|(ls_id, cell)| {
+                        let rt = rt.clone();
+                        let pair = map.get(&ls_id).and_then(|v| v.as_array())
+                            .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
+                        async move {
+                            if let Some((p_s, p_v)) = pair {
+                                rt.push_safe_ts_replicas(&cell, p_s, p_v, gc_sp, false).await;
+                            }
+                        }
+                    })).await;
+                    return;
+                }
+                join_all(items.into_iter().map(|(_, cell)| {
+                    let rt = rt.clone();
+                    async move { rt.push_safe_ts_cell(&cell, safe_ts, gc_sp, false).await; }
+                })).await;
+            }
+        });
+        let single_futs = single_cells.into_iter().map(|cell| {
             let rt = self.clone();
             async move { rt.push_safe_ts_cell(&cell, safe_ts, gc_sp, false).await; }
-        }))
-        .await;
+        });
+        futures::future::join(join_all(batch_futs), join_all(single_futs)).await;
     }
 }

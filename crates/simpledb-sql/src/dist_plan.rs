@@ -56,6 +56,7 @@ pub enum DistributedPlan {
     SplitPartition { meta: Meta, target_partition: String, split_at: Datum, left_name: String, right_name: String, target_cell: Option<String> },
     ShowPartitions { meta: Meta }, ExplainDistributed { plan_summary: Vec<(String, String)>, referenced_tables: Vec<(String, String)> },
     DistributedSelect { meta: Meta, targets: Vec<PartitionPlacement>, sql: String, params: Vec<Datum>, sl: SortLimit },
+    DistributedWindow { meta: Meta, targets: Vec<PartitionPlacement>, sql: String, params: Vec<Datum>, sl: SortLimit },
     TwoStageAgg { meta: Meta, targets: Vec<PartitionPlacement>, partial_plan: PartialAggPlan }, DistributedJoin {
         left_meta: Meta, right_meta: Option<Meta>, right_unpart: Option<(String, String)>, targets: Vec<PartitionPlacement>,
         left_alias: String, right_alias: String, left_join_col: String, right_join_col: String,
@@ -111,7 +112,7 @@ pub(crate) fn shared_sql_cache() -> &'static CacheMap => {
     C.get_or_init(|| DashMap::with_capacity(1024))
 };
 fn has_unsup_sel_clause(q: &a::Query, sel: &a::Select) -> bool => q.fetch.is_some() || sel.qualify.is_some() || sel.top.is_some()
-    || !matches!(&sel.group_by, a::GroupByExpr::Expressions(_, m) if m.is_empty()) || crate::window::projection_has_window(&sel.projection);
+    || !matches!(&sel.group_by, a::GroupByExpr::Expressions(_, m) if m.is_empty());
 pub(crate) fn query_has_agg(sel: &a::Select) -> bool => sel.projection.iter().filter_map(proj_expr).any(ex::expr_contains_agg)
     || sel.having.as_ref().is_some_and(ex::expr_contains_agg) || !matches!(sel.group_by, a::GroupByExpr::Expressions(ref v, _) if v.is_empty());
 pub(crate) fn check_write_shape(stmt: &St) -> DbResult<()> => {
@@ -195,11 +196,14 @@ fn describe_plan(p: &DistributedPlan) -> Vec<(String, String)> => {
                 format!("{}.{} equality columns={}", tn(meta), i.name, k.len())),
             None if t.len() == 1 => ("SinglePartitionRead (Pruned)", format!("{} -> {} ({})", tn(meta), t[0].name, t[0].cell_id)),
             None => ("ScatterGatherSelect", format!("{} ({} shards, limit={:?})", tn(meta), t.len(), sl.limit)),
-        }, P::TwoStageAgg { meta, targets: t, partial_plan: p } => ("TwoStagePartialFinalAgg",
+        }, P::DistributedWindow { meta, targets: t, sl, .. } => ("DistributedWindowSelect",
+            format!("{} ({} shards, limit={:?})", tn(meta), t.len(), sl.limit)),
+        P::TwoStageAgg { meta, targets: t, partial_plan: p } => ("TwoStagePartialFinalAgg",
             format!("{} ({} shards, {} aggs)", tn(meta), t.len(), p.agg_items.len())),
-        P::DistributedJoin { left_meta: l, right_meta: r, targets: t, left_join_col: lc, right_join_col: rc, colocated,.. } => g!(b *colocated =>
+        P::DistributedJoin { left_meta: l, right_meta: r, targets: t, left_join_col: lc, right_join_col: rc, colocated, sql, .. } => g!(b *colocated =>
             ("ColocatedPartitionWiseJoin", format!("{} JOIN {} ({} shards)", tn(l), r.as_deref().map_or("", tn), t.len()));
-            ("RouterHashShuffleJoin", format!("{} JOIN {} ON {lc}={rc}", tn(l), r.as_deref().map_or("unpartitioned", tn)))),
+            (g!(b sql.to_ascii_uppercase().contains("GROUP BY") => "RouterGroupedHashJoin"; "RouterHashShuffleJoin"),
+                format!("{} JOIN {} ON {lc}={rc}", tn(l), r.as_deref().map_or("unpartitioned", tn)))),
         P::DistributedInsert { meta, per_partition_rows: rs, .. } => {
             let n = rs.iter().map(|x| x.0).collect::<BTreeSet<_>>().len();
             (g!(b n <= 1 => "DistributedInsert (1PC Fast-Path)"; "DistributedInsert (Percolator 2PC)"), sh(meta, n))
@@ -214,7 +218,7 @@ fn ref_tables(p: &DistributedPlan) -> Vec<(String, String)> => {
         P::CreatePartitionedTable { db, table_name, .. } => vec![(db.clone(), table_name.clone())],
         P::DropPartitionedTable { meta, .. } | P::CreateGlobalIndex { meta, .. }
         | P::SplitPartition { meta, .. } | P::ShowPartitions { meta }
-        | P::DistributedSelect { meta, .. } | P::TwoStageAgg { meta, .. }
+        | P::DistributedSelect { meta, .. } | P::DistributedWindow { meta, .. } | P::TwoStageAgg { meta, .. }
         | P::DistributedInsert { meta, .. } | P::DistributedDml { meta, .. } => vec![pair(meta)],
         P::DistributedJoin { left_meta, right_meta, right_unpart, .. } =>
             std::iter::once(pair(left_meta)).chain(right_meta.as_deref().map(pair).or_else(|| right_unpart.clone())).collect(),
@@ -337,10 +341,121 @@ fn refs_global(c: Ctx<'_>, parsed: &ps::ParsedSql) -> bool => {
         _ => parsed.statements.iter().any(|stmt| stmt_refs_global(c, stmt)),
     }
 };
+/// Zero-parser fast template extraction for literal single-key equality queries:
+/// matches `SELECT/UPDATE/DELETE ... WHERE <col> = <non-negative i64 literal> [LIMIT <n>] [;]`
+/// with no placeholders, no compound boolean/sort/lock clauses, and replaces only the trailing
+/// integer literal with `?` so both Router and Cell reuse the cached `CompiledPointSql` plan.
+fn extract_literal_point_template(sql: &str) -> Option<(String, Datum)> => {
+    let b = sql.as_bytes();
+    if b.len() > MAX_CACHED_SQL_BYTES || b.len() < 16 { return None; }
+    let (mut i, mut depth, mut where_end) = (0usize, 0usize, None::<usize>);
+    let mut in_sq = false; let mut in_dq = false; let mut in_bt = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_sq {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'\'' { if b.get(i + 1) == Some(&b'\'') { i += 2; continue; } in_sq = false; }
+            i += 1; continue;
+        }
+        if in_dq {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { in_dq = false; }
+            i += 1; continue;
+        }
+        if in_bt {
+            if c == b'`' { in_bt = false; }
+            i += 1; continue;
+        }
+        if c == b'\'' { in_sq = true; i += 1; continue; }
+        if c == b'"' { in_dq = true; i += 1; continue; }
+        if c == b'`' { in_bt = true; i += 1; continue; }
+        if c == b'-' && b.get(i + 1) == Some(&b'-') { return None; }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') { return None; }
+        if c == b'?' || c == b'$' { return None; }
+        if c == b'(' { depth += 1; i += 1; continue; }
+        if c == b')' { depth = depth.checked_sub(1)?; i += 1; continue; }
+        if depth == 0 && i + 5 <= b.len() && b[i..i + 5].eq_ignore_ascii_case(b"WHERE") {
+            let prev_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'`');
+            let next_ok = b.get(i + 5).is_some_and(|x| x.is_ascii_whitespace());
+            if prev_ok && next_ok {
+                if where_end.is_some() { return None; }
+                where_end = Some(i + 5);
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if in_sq || in_dq || in_bt || depth != 0 { return None; }
+    let mut p = where_end?;
+    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    // Parse `<ident>` or `<ident>.<ident>` (optionally backtick-quoted).
+    let skip_ident = |mut k: usize| -> Option<usize> {
+        if k >= b.len() { return None; }
+        if b[k] == b'`' {
+            k += 1;
+            let start = k;
+            while k < b.len() && b[k] != b'`' { k += 1; }
+            (k > start && k < b.len()).then_some(k + 1)
+        } else if b[k].is_ascii_alphabetic() || b[k] == b'_' {
+            k += 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') { k += 1; }
+            Some(k)
+        } else { None }
+    };
+    p = skip_ident(p)?;
+    if b.get(p) == Some(&b'.') { p = skip_ident(p + 1)?; }
+    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    if b.get(p) != Some(&b'=') || b.get(p + 1) == Some(&b'=') { return None; }
+    p += 1;
+    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    let lit_start = p;
+    if lit_start >= b.len() || !b[lit_start].is_ascii_digit() { return None; }
+    while p < b.len() && b[p].is_ascii_digit() { p += 1; }
+    let lit_end = p;
+    // Reject float/hex/scientific/identifier suffix attached to digits.
+    if b.get(lit_end).is_some_and(|&c| c == b'.' || c.is_ascii_alphanumeric() || c == b'_') { return None; }
+    // Reject leading zero multi-digit strings like `0123` (ambiguous on string/octal casts).
+    if lit_end - lit_start > 1 && b[lit_start] == b'0' { return None; }
+    let val: i64 = sql[lit_start..lit_end].parse().ok()?;
+    while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    if p + 5 <= b.len() && b[p..p + 5].eq_ignore_ascii_case(b"LIMIT")
+        && b.get(p + 5).is_some_and(|x| x.is_ascii_whitespace())
+    {
+        p += 5;
+        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+        let ls = p;
+        while p < b.len() && b[p].is_ascii_digit() { p += 1; }
+        if p == ls || b.get(p).is_some_and(|&c| c == b',' || c == b'.' || c.is_ascii_alphanumeric() || c == b'_') { return None; }
+        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    }
+    if b.get(p) == Some(&b';') {
+        p += 1;
+        while p < b.len() && b[p].is_ascii_whitespace() { p += 1; }
+    }
+    if p != b.len() { return None; }
+    let mut tpl = String::with_capacity(sql.len() - (lit_end - lit_start) + 1);
+    tpl.push_str(&sql[..lit_start]);
+    tpl.push('?');
+    tpl.push_str(&sql[lit_end..]);
+    Some((tpl, Datum::Int64(val)))
+};
 fn plan_inner(c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8) -> DbResult<Option<DistributedPlan>> => {
     use DistributedPlan as P;
     if !params.is_empty() && let Some(h) = shared_sql_cache().get(sql) && let Some(ref t) = h.value().1 && let Some(p) = eval_fast(c, t, sql, params)?
     { return Ok(p); }
+    if params.is_empty() && !c.2.is_empty_fast() && let Some((tpl_sql, lit_val)) = extract_literal_point_template(sql) {
+        let tpl = if let Some(h) = shared_sql_cache().get(&tpl_sql) {
+            h.value().1.clone()
+        } else if let Ok(parsed_tpl) = ps::parse_mysql_sql(&tpl_sql)
+            && parsed_tpl.extended.is_none()
+            && parsed_tpl.partition_clause.is_none()
+            && parsed_tpl.statements.len() == 1
+        {
+            cache_insert(&tpl_sql, Arc::new(parsed_tpl.statements.into_iter().next().unwrap()))
+        } else { None };
+        if let Some(ref t) = tpl && let Some(p) = eval_fast(c, t, &tpl_sql, &[lit_val])? { return Ok(p); }
+    }
     let parsed = ps::parse_mysql_sql(sql)?; if let Some(ext) = parsed.extended {
         return match ext {
             Ec::ShowPartitions { database, table } => Ok(c_chk(c, database.as_deref()
@@ -407,10 +522,12 @@ fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St)
     let lock_for_update = q.locks.iter().any(|l| matches!(l.lock_type, a::LockType::Update));
     let lock_for_share = !lock_for_update && q.locks.iter().any(|l| matches!(l.lock_type, a::LockType::Share));
     let mut sl = g!(md SortLimit => distinct: sel.distinct.is_some(), lock_for_update, lock_for_share, order_by, nulls_first, limit, offset; Default::default());
+    let has_window = crate::window::projection_has_window(&sel.projection);
     let ob_has_agg = q.order_by.as_ref().is_some_and(|ob| {
         matches!(&ob.kind, a::OrderByKind::Expressions(es) if es.iter().any(|o| ex::expr_contains_agg(&o.expr)))
     }); g!(e l_meta.is_some() && (sel.from.len() != 1 || q.with.is_some() || first.joins.len() > 1
         || (has_agg && sl.distinct) || (!has_agg && (sel.having.is_some() || ob_has_agg))
+        || (has_window && (has_agg || !first.joins.is_empty() || lock_for_update || lock_for_share))
         || ((lock_for_update || lock_for_share) && (has_agg || !first.joins.is_empty() || sl.distinct))
         || has_unsup_sel_clause(q, sel)) => unsup("unsupported distributed SELECT shape"));
     let join_info = (first.joins.len() == 1).then(|| tbl_ref(&first.joins[0].relation)).flatten()
@@ -443,7 +560,7 @@ fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St)
     }
     let has_unpart_right = join_info.as_ref().is_some_and(|j| j.4.is_none());
     let need_lock_rewrite = l_meta.is_some() && (sl.lock_for_update || sl.lock_for_share);
-    let projected = if l_meta.is_some() && !has_agg && (!sl.order_by.is_empty() || need_lock_rewrite) && !has_unpart_right {
+    let projected = if l_meta.is_some() && !has_agg && !has_window && (!sl.order_by.is_empty() || need_lock_rewrite) && !has_unpart_right {
         let mut rw = q.clone(); rw.locks.clear(); let Se::Select(out) = rw.body.as_mut() else { unreachable!() };
         if let Some(a::OrderByKind::Expressions(keys)) = rw.order_by.as_mut().map(|o| &mut o.kind) {
             for k in keys {
@@ -486,12 +603,18 @@ fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St)
             Jo::Left(On(e)) | Jo::LeftOuter(On(e)) => (ShuffleJoinType::Left, Some(e)), _ => (ShuffleJoinType::Inner, None),
         }; if let Some((lc, rc)) = on.and_then(|e| extract_equi_join_cols(e, &la, &ra)) && let Some(left_meta) = l_meta
         {
-            if has_agg && let Some(a::OrderByKind::Expressions(ks)) = q.order_by.as_ref().map(|o| &o.kind) {
-                for (o, k) in sl.order_by.iter_mut().zip(ks) {
-                    if let E::Value(v) = &k.expr && let V::Number(n, _) = &v.value && let Ok(p) = n.parse::<usize>() {
-                        o.0 = sel.projection.get(p.wrapping_sub(1)).and_then(|it| match it {
-                            Si::ExprWithAlias { alias, .. } => Some(ident_name(alias)), Si::UnnamedExpr(e) => Some(e.to_string()), _ => None,
-                        }).ok_or_else(|| DbError::SemanticError(format!("ORDER BY ordinal {p} out of range")))?;
+            if has_agg {
+                // Unified planner + executor capability validation before returning a plan.
+                crate::dist_cell::join::Join::validate_agg_query(
+                    sel, q.order_by.as_ref(), &left_meta.schema, r_meta.as_ref().map(|m| &m.schema), &la, &ra,
+                )?;
+                if let Some(a::OrderByKind::Expressions(ks)) = q.order_by.as_ref().map(|o| &o.kind) {
+                    for (o, k) in sl.order_by.iter_mut().zip(ks) {
+                        if let E::Value(v) = &k.expr && let V::Number(n, _) = &v.value && let Ok(p) = n.parse::<usize>() {
+                            o.0 = sel.projection.get(p.wrapping_sub(1)).and_then(|it| match it {
+                                Si::ExprWithAlias { alias, .. } => Some(ident_name(alias)), Si::UnnamedExpr(e) => Some(e.to_string()), _ => None,
+                            }).ok_or_else(|| DbError::SemanticError(format!("ORDER BY ordinal {p} out of range")))?;
+                        }
                     }
                 }
             }
@@ -504,6 +627,12 @@ fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St)
     }
     let meta = g!(s l_meta => Ok(None)); g!(e !first.joins.is_empty() => unsup("unsupported distributed JOIN"));
     let scan = LogicalScan::bind(&meta.schema, Some(rel), sel.selection.as_ref()); let targets = prune_targets(&scan, need_spec(&meta.schema)?)?;
+    if has_window {
+        crate::window::validate_window_projection(&sel.projection)?;
+        sl.access = Some(scan.access_path());
+        let (sql, params) = fwd_sql(raw, params, bound);
+        return Ok(Some(g!(m P::DistributedWindow => meta, targets, sql, params, sl)));
+    }
     if has_agg {
         let partial_plan = build_partial_agg_plan(&db, &tbl, alias.map(str::to_owned), q, sel)?
             .ok_or_else(|| unsup("unsupported distributed aggregate"))?;
@@ -676,6 +805,16 @@ fn prune_targets(scan: &LogicalScan<'_>, spec: &PartitionSpec) -> DbResult<Vec<P
     }
     Ok(spec.prune_range(lo.as_ref(), hi.as_ref()).into_iter().filter(|p| in_s.as_ref().is_none_or(|s| s.contains(p)))
         .filter_map(|p| spec.placement_for(p).cloned()).collect())
+};
+pub fn prune_placements_for_filters(schema: &TableSchema, alias: &str, filter_sqls: &[String]) -> DbResult<Vec<PartitionPlacement>> => {
+    let spec = need_spec(schema)?;
+    if filter_sqls.is_empty() { return Ok(all_pl(spec)); }
+    let combined = filter_sqls.iter().map(|s| parse_single_expr(s).map(|e| (*e).clone()))
+        .collect::<DbResult<Vec<_>>>()?
+        .into_iter()
+        .reduce(|acc, e| E::BinaryOp { left: Box::new(acc), op: Op::And, right: Box::new(e) });
+    let scan = LogicalScan::bind(schema, Some(alias), combined.as_ref());
+    prune_targets(&scan, spec)
 };
 pub fn references_partitioned(slug: &str, db: &str, sql: &str, cat: &GlobalCatalogCache) -> DbResult<bool> => match ps::split_sql_statements(sql)? {
     Some(parts) => scan_multi((slug, db, cat), parts, false), None => Ok(refs_global((slug, db, cat), &ps::parse_mysql_sql(sql)?)),

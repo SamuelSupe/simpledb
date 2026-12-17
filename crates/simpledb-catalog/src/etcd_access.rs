@@ -289,22 +289,50 @@ impl EtcdGlobalCatalog {
             }
         })
     }
+    async fn get_prefix_paginated_at(&self, prefix: &str, rev: i64) -> DbResult<Vec<Vec<u8>>> {
+        const PAGE: i64 = 512;
+        let Some(range_end) = simpledb_common::codec::prefix_end(prefix.as_bytes()) else {
+            return Ok(Vec::new());
+        };
+        let mut cursor = prefix.as_bytes().to_vec();
+        let mut out = Vec::new();
+        loop {
+            let opts = GetOptions::new()
+                .with_range(range_end.to_vec())
+                .with_limit(PAGE)
+                .with_revision(rev);
+            let resp = retry_access(|| async { self.client.active().get(cursor.clone(), Some(opts.clone())).await }).await?;
+            let kvs = resp.kvs();
+            for kv in kvs { out.push(kv.value().to_vec()); }
+            if !resp.more() || kvs.is_empty() { break; }
+            let mut next = kvs.last().unwrap().key().to_vec();
+            next.push(0);
+            if next.as_slice() >= range_end.as_ref() { break; }
+            cursor = next;
+        }
+        Ok(out)
+    }
     #[allow(clippy::type_complexity)]
     async fn snapshot_full_with_revision(&self) -> DbResult<(u64, Vec<GlobalTableMeta>, Vec<TableRouteMeta>, Vec<TableDdlJob>, bool, bool, HashSet<String>, i64)> {
         let pfx = GetOptions::new().with_prefix(); let keys_pfx = GetOptions::new().with_prefix().with_keys_only();
+        // Read consistent control metadata + revision first, then paginate `tables/` & `routes/`
+        // at that exact `rev` so large catalogs (10k+ tables) never exceed etcd's 4 MiB frame cap.
         let res = self.access_txn(Txn::new().and_then([
-            TxnOp::get(self.k("schema_version"), None), TxnOp::get(self.k("tables/"), Some(pfx.clone())),
-            TxnOp::get(self.k("routes/"), Some(pfx.clone())), TxnOp::get(self.k("ddl/jobs/"), Some(pfx)),
+            TxnOp::get(self.k("schema_version"), None),
+            TxnOp::get(self.k("ddl/jobs/"), Some(pfx)),
             TxnOp::get(self.k("ddl"), None), TxnOp::get(self.k("copy_owner"), None),
             TxnOp::get(self.k("access/request/w/"), Some(keys_pfx.clone())),
             TxnOp::get(self.k("access/wait/"), Some(keys_pfx)),
         ])).await?; let rev = res.header().ok_or_else(|| DbError::Storage("missing etcd snapshot revision".into()))?.revision();
         let ops = res.op_responses();
-        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(tables), TxnOpResponse::Get(routes), TxnOpResponse::Get(jobs_r), TxnOpResponse::Get(ddl_r), TxnOpResponse::Get(copy_r), TxnOpResponse::Get(excl_w), TxnOpResponse::Get(excl_wait)] = ops.as_slice() else {
+        let [TxnOpResponse::Get(ver), TxnOpResponse::Get(jobs_r), TxnOpResponse::Get(ddl_r), TxnOpResponse::Get(copy_r), TxnOpResponse::Get(excl_w), TxnOpResponse::Get(excl_wait)] = ops.as_slice() else {
             return Err(DbError::Corruption("missing snapshot response".into()));
-        }; let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value())); let mut found = Vec::with_capacity(tables.kvs().len());
-        for kv in tables.kvs() { let m: GlobalTableMeta = dec_json(kv.value())?; if m.schema_version <= version { found.push(m); } }
-        let route_list = routes.kvs().iter().filter_map(|kv| dec_json::<TableRouteMeta>(kv.value()).ok()).filter(|r| r.schema_version <= version).collect();
+        }; let version = ver.kvs().first().map_or(0, |v| parse_u64(v.value()));
+        let table_raws = self.get_prefix_paginated_at(&self.k("tables/"), rev).await?;
+        let route_raws = self.get_prefix_paginated_at(&self.k("routes/"), rev).await?;
+        let mut found = Vec::with_capacity(table_raws.len());
+        for raw in &table_raws { let m: GlobalTableMeta = dec_json(raw)?; if m.schema_version <= version { found.push(m); } }
+        let route_list = route_raws.iter().filter_map(|raw| dec_json::<TableRouteMeta>(raw).ok()).filter(|r| r.schema_version <= version).collect();
         let jobs = jobs_r.kvs().iter().filter_map(|kv| dec_json::<TableDdlJob>(kv.value()).ok()).collect();
         let mut excl_keys: HashSet<String> = HashSet::new();
         for kv in excl_w.kvs().iter().chain(excl_wait.kvs().iter()) {

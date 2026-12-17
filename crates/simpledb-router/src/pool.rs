@@ -255,10 +255,67 @@ impl RouterDirectory {
         }
         pub async fn probe_cells_concurrently(self: &Arc<Self>, pools: Vec<Arc<CellPool>>) {
             use futures::stream::{self, StreamExt};
-            stream::iter(pools.into_iter().map(|p| async move { self.probe_cell(&p).await }))
-                .buffer_unordered(32)
-                .collect::<Vec<_>>()
-                .await;
+            #[derive(Deserialize)]
+            struct DnHealthResp { shards: std::collections::HashMap<String, HealthProbe> }
+            // Group `/ls/{id}` Multi-LS targets by DataNode origin so 1 HTTP call probes all LSs on a DataNode.
+            let mut by_origin: BTreeMap<String, Vec<(bool, String, Arc<NodeTarget>)>> = BTreeMap::new();
+            let mut standalone: Vec<Arc<CellPool>> = Vec::new();
+            for pool in pools {
+                let topo = pool.snapshot();
+                let mut any_standalone = false;
+                for (is_p, node) in std::iter::once((true, topo.primary.clone())).chain(topo.replicas.iter().cloned().map(|r| (false, r))) {
+                    let ep = simpledb_proto::LsEndpoint::parse(&node.url);
+                    if let Some(ls_id) = ep.ls_id {
+                        by_origin.entry(ep.origin).or_default().push((is_p, ls_id, node));
+                    } else {
+                        any_standalone = true;
+                    }
+                }
+                if any_standalone { standalone.push(pool); }
+            }
+            let dn_futs = by_origin.into_iter().map(|(origin, items)| async move {
+                let res = tokio::time::timeout(Duration::from_millis(500), async {
+                    let r = self.client.get(format!("{origin}/v1/datanode/health")).timeout(Duration::from_millis(500)).send().await.ok()?;
+                    r.status().is_success().then_some(())?;
+                    r.json::<DnHealthResp>().await.ok()
+                }).await;
+                if let Ok(Some(dn_h)) = res {
+                    for (is_p, ls_id, node) in items {
+                        let expect = if is_p { "primary" } else { "replica" };
+                        match dn_h.shards.get(&ls_id) {
+                            Some(p) if p.role.as_deref() == Some(expect) => {
+                                node.healthy.store(true, Ordering::Release);
+                                node.observe_lsn(p.visible_lsn);
+                                node.observe_safe_ts(p.safe_ts);
+                            }
+                            _ => node.healthy.store(false, Ordering::Release),
+                        }
+                    }
+                } else {
+                    // Fallback to individual `/v1/health` if remote is not a Multi-LS DataNode.
+                    join_all(items.into_iter().map(|(is_p, _, node)| async move {
+                        let r = tokio::time::timeout(Duration::from_millis(500), async {
+                            let resp = self.client.get(format!("{}/v1/health", node.url)).timeout(Duration::from_millis(500)).send().await.ok()?;
+                            resp.status().is_success().then_some(())?;
+                            resp.json::<HealthProbe>().await.ok()
+                        }).await;
+                        let expect = if is_p { "primary" } else { "replica" };
+                        match r {
+                            Ok(Some(p)) if p.role.as_deref() == Some(expect) => {
+                                node.healthy.store(true, Ordering::Release);
+                                node.observe_lsn(p.visible_lsn);
+                                node.observe_safe_ts(p.safe_ts);
+                            }
+                            _ => node.healthy.store(false, Ordering::Release),
+                        }
+                    })).await;
+                }
+            });
+            let cell_futs = standalone.into_iter().map(|p| async move { self.probe_cell(&p).await });
+            futures::future::join(
+                stream::iter(dn_futs).buffer_unordered(32).collect::<Vec<_>>(),
+                stream::iter(cell_futs).buffer_unordered(32).collect::<Vec<_>>(),
+            ).await;
         }
         pub async fn sync_topology_from_store(self: &Arc<Self>) -> DbResult<bool> { self.sync_topology_inner(None, true).await }
         pub async fn sync_topology_if_stale(self: &Arc<Self>, min_started: Instant) -> DbResult<bool> { self.sync_topology_inner(Some(min_started), false).await }

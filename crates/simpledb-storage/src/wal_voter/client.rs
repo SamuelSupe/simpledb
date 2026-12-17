@@ -3,23 +3,142 @@ use crate::{prelude::*, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use futures::{StreamExt, stream};
 use parking_lot::Mutex;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
-use simpledb_common::config::WalVoters;
-use std::{collections::{BTreeMap, VecDeque}, io};
-use tokio::{io::AsyncWriteExt, net::TcpStream, sync::{Notify, watch}, time::timeout};
+use simpledb_common::{config::WalVoters, fnv1a_64};
+use std::{collections::{BTreeMap, HashMap, VecDeque}, io, sync::{LazyLock, atomic::{AtomicUsize, Ordering}}};
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::{Notify, mpsc, oneshot, watch}, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::{ClientConfig, RootCertStore}};
 const RPC_TIMEOUT: Duration = ms(3_000);
+/// Step 1b: Bound each DataNode to at most 4 shared pipelined TLS connections per Multi-LS Voter
+/// endpoint (200 nodes x 4 = 800 conns << MAX_CONNS=4096 even with 32-64 Primary LSs per node).
+const MUX_LANES_PER_ENDPOINT: usize = 4;
+const MUX_MAX_INFLIGHT: usize = 32;
+const MUX_IDLE_CLOSE: Duration = Duration::from_secs(45);
+static MUX_CONNECT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MULTI_LS_VOTER_POOL: LazyLock<MultiLsVoterPool> = LazyLock::new(MultiLsVoterPool::new);
+pub fn multi_ls_voter_pool_lane_count() -> usize {
+    let mut g = MULTI_LS_VOTER_POOL.lanes.lock();
+    g.retain(|_, l| !l.tx.is_closed());
+    g.len()
+}
+pub fn multi_ls_voter_pool_connect_count() -> usize { MUX_CONNECT_COUNT.load(Ordering::Relaxed) }
 def_fns! {
     fn sto_v(e: impl std::fmt::Display) -> E { sto(format!("WAL voter: {e}")) }
-    fn tls(cfg: &WalVoters) -> R<TlsConnector> {
+    fn tls_with_fp(cfg: &WalVoters) -> R<(TlsConnector, u64)> {
         let (Some(ca), Some((cert, key))) = cfg.tls.load_pem_parts()? else {
             return Err(sto_v("mutual TLS requires CA, client certificate and key"));
-        }; let mut roots = RootCertStore::empty(); for c in CertificateDer::pem_slice_iter(&ca) { roots.add(c.map_err(sto_v)?).map_err(sto_v)?; }
+        };
+        let fp = fnv1a_64(&ca).rotate_left(13) ^ fnv1a_64(&cert).rotate_left(29) ^ fnv1a_64(&key);
+        let mut roots = RootCertStore::empty(); for c in CertificateDer::pem_slice_iter(&ca) { roots.add(c.map_err(sto_v)?).map_err(sto_v)?; }
         bail_if!(roots.is_empty(), sto_v("empty CA")); let certs = CertificateDer::pem_slice_iter(&cert).collect::<Result<_, _>>().map_err(sto_v)?;
         let key = PrivateKeyDer::from_pem_slice(&key).map_err(sto_v)?;
         let prov = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()); let mut cfg = ClientConfig::builder_with_provider(prov)
             .with_safe_default_protocol_versions().map_err(sto_v)?.with_root_certificates(roots).with_client_auth_cert(certs, key).map_err(sto_v)?;
-        cfg.alpn_protocols = vec![super::STREAM.to_vec(), b"http/1.1".to_vec()]; Ok(TlsConnector::from(Arc::new(cfg)))
+        cfg.alpn_protocols = vec![super::STREAM.to_vec(), b"http/1.1".to_vec()]; Ok((TlsConnector::from(Arc::new(cfg)), fp))
     }
+    fn parse_voter_endpoint(ep: &str) -> R<ServerName<'static>> {
+        let (h, p) = ep.rsplit_once(':').ok_or_else(|| sto_v("expected voter host:port"))?;
+        bail_if!(p.parse::<u16>().ok().is_none_or(|p| p == 0), sto_v("invalid voter port"));
+        ServerName::try_from(h.trim_matches(['[', ']']).to_owned()).map_err(sto_v)
+    }
+}
+struct MuxCall { frame: Vec<u8>, reply: oneshot::Sender<io::Result<Reply>> }
+#[derive(Clone)]
+struct MuxLane { tx: mpsc::Sender<MuxCall> }
+impl MuxLane {
+    async fn submit(&self, frame: Vec<u8>, to: Duration) -> io::Result<oneshot::Receiver<io::Result<Reply>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        timeout(to, self.tx.send(MuxCall { frame, reply: reply_tx }))
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux voter lane closed"))?;
+        Ok(reply_rx)
+    }
+    async fn rpc(&self, ls_id: &str, req: Request) -> io::Result<Reply> {
+        let frame = encode_voter_req(Some(ls_id), &req)?;
+        let rx = self.submit(frame, RPC_TIMEOUT).await?;
+        timeout(RPC_TIMEOUT, rx)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux voter connection reset"))?
+    }
+}
+struct MultiLsVoterPool { lanes: Mutex<HashMap<(String, u64, usize), MuxLane>> }
+impl MultiLsVoterPool {
+    fn new() -> Self { Self { lanes: Mutex::new(HashMap::new()) } }
+    fn lane(&self, ep: &str, sname: ServerName<'static>, tls: TlsConnector, tls_fp: u64, ls_id: &str) -> MuxLane {
+        let lane_idx = (fnv1a_64(ls_id.as_bytes()) as usize) % MUX_LANES_PER_ENDPOINT;
+        let key = (ep.to_owned(), tls_fp, lane_idx);
+        let mut g = self.lanes.lock();
+        if let Some(existing) = g.get(&key) && !existing.tx.is_closed() {
+            return existing.clone();
+        }
+        g.retain(|_, l| !l.tx.is_closed());
+        let (tx, rx) = mpsc::channel::<MuxCall>(64);
+        tokio::spawn(mux_lane_driver(ep.to_owned(), sname, tls, rx));
+        let lane = MuxLane { tx };
+        g.insert(key, lane.clone());
+        lane
+    }
+}
+async fn mux_lane_driver(ep: String, sname: ServerName<'static>, tls: TlsConnector, mut rx: mpsc::Receiver<MuxCall>) {
+    while let Some(first) = rx.recv().await {
+        if first.reply.is_closed() { continue; }
+        let conn: io::Result<TlsStream<TcpStream>> = async {
+            let tcp = timeout(RPC_TIMEOUT, TcpStream::connect(&ep)).await??;
+            tcp.set_nodelay(true)?;
+            timeout(RPC_TIMEOUT, tls.connect(sname.clone(), tcp)).await?
+        }.await;
+        let stream = match conn {
+            Ok(s) => { MUX_CONNECT_COUNT.fetch_add(1, Ordering::Relaxed); s }
+            Err(e) => { let _ = first.reply.send(Err(e)); continue; }
+        };
+        run_mux_stream(stream, first, &mut rx).await;
+    }
+}
+async fn run_mux_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: S, first: MuxCall, rx: &mut mpsc::Receiver<MuxCall>,
+) {
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (inflight_tx, mut inflight_rx) = mpsc::channel::<oneshot::Sender<io::Result<Reply>>>(MUX_MAX_INFLIGHT);
+    let mut first_opt = Some(first);
+    let writer = async {
+        loop {
+            if inflight_tx.capacity() == 0 && inflight_tx.reserve().await.is_err() { break; }
+            let call = if let Some(c) = first_opt.take() {
+                c
+            } else {
+                loop {
+                    match timeout(MUX_IDLE_CLOSE, rx.recv()).await {
+                        Ok(Some(c)) => break c,
+                        Ok(None) => return,
+                        Err(_) if inflight_tx.capacity() == MUX_MAX_INFLIGHT => return,
+                        Err(_) => {}
+                    }
+                }
+            };
+            if call.reply.is_closed() { continue; }
+            let Ok(slot) = inflight_tx.reserve().await else { break; };
+            match timeout(RPC_TIMEOUT, wr.write_all(&call.frame)).await {
+                Ok(Ok(())) => { slot.send(call.reply); }
+                Ok(Err(e)) => { let _ = call.reply.send(Err(e)); break; }
+                Err(_) => { let _ = call.reply.send(Err(io::ErrorKind::TimedOut.into())); break; }
+            }
+        }
+    };
+    let reader = async {
+        while let Some(reply_tx) = inflight_rx.recv().await {
+            match timeout(RPC_TIMEOUT * 2, receive_voter_reply(Some(""), &mut rd)).await {
+                Ok(Ok(rep)) => {
+                    let close = matches!(rep, Reply::Gap | Reply::Rejected);
+                    let _ = reply_tx.send(Ok(rep));
+                    if close { break; }
+                }
+                Ok(Err(e)) => { let _ = reply_tx.send(Err(e)); break; }
+                Err(_) => { let _ = reply_tx.send(Err(io::ErrorKind::TimedOut.into())); break; }
+            }
+        }
+    };
+    tokio::select! { _ = writer => {} _ = reader => {} }
 }
 fn encode_voter_req(ls_id: Option<&str>, req: &Request) -> io::Result<Vec<u8>> {
     match ls_id {
@@ -41,9 +160,7 @@ struct Peer(String, ServerName<'static>, TlsConnector, Option<TlsStream<TcpStrea
 impl Peer {
     def_fns! {
         fn new(ep: &str, tls: TlsConnector, ls_id: Option<String>) -> R<Self> {
-            let (h, p) = ep.rsplit_once(':').ok_or_else(|| sto_v("expected voter host:port"))?;
-            bail_if!(p.parse::<u16>().ok().is_none_or(|p| p == 0), sto_v("invalid voter port"));
-            Ok(Self(ep.to_owned(), ServerName::try_from(h.trim_matches(['[', ']']).to_owned()).map_err(sto_v)?, tls, None, ls_id))
+            Ok(Self(ep.to_owned(), parse_voter_endpoint(ep)?, tls, None, ls_id))
         }
         async fn rpc(&mut self, req: Request) -> io::Result<Reply> {
             let mut s = match self.3.take() {
@@ -111,7 +228,47 @@ impl Group {
         pub(crate) async fn prepare(
         cfg: &WalVoters, scope: String, epoch: u64, prev: u64, idx: u64, pinned: Option<[VolumeId; 3]>,
     ) -> R<(Self, Vec<B>)> {
-        let tls = tls(cfg)?; let ls_id = cfg.ls_id.clone(); let peers: Vec<_> = cfg.endpoints.iter().map(|a| Peer::new(a, tls.clone(), ls_id.clone())).collect::<Result<_, _>>()?;
+        let (tls, tls_fp) = tls_with_fp(cfg)?; let ls_id = cfg.ls_id.clone();
+        if let Some(ref lid) = ls_id {
+            // Step 1b: Multiplexed Multi-LS Voter transport — share at most 4 pipelined TLS lanes
+            // per Voter endpoint across all Primary LSs on this DataNode.
+            let lanes: Vec<MuxLane> = cfg.endpoints.iter().map(|ep| {
+                let sname = parse_voter_endpoint(ep)?;
+                Ok::<_, E>(MULTI_LS_VOTER_POOL.lane(ep, sname, tls.clone(), tls_fp, lid))
+            }).collect::<Result<_, _>>()?;
+            let mut probes = stream::iter(lanes.iter().cloned().enumerate().map(|(i, lane)| {
+                let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
+                let lid_owned = lid.clone();
+                async move { let res = lane.rpc(&lid_owned, req).await; (i, res) }
+            })).buffer_unordered(3);
+            let (mut members, mut prepped_idx, mut sel) = (pinned.unwrap_or_default(), [false; 3], BTreeMap::new());
+            let mut need = pick!(pinned.is_none() => 3 ; 2);
+            while let Some((i, resp)) = probes.next().await {
+                if let Ok(Reply::Promised { volume, ref tail }) = resp && volume != 0 && pinned.is_none_or(|ids| ids[i] == volume) {
+                    members[i] = volume;
+                    for (seq, b) in tail {
+                        bail_if!(sel.insert(*seq, b.clone()).is_some_and(|ex| ex != *b), cor(format!("conflicting voter records at WAL {seq}")));
+                    }
+                    prepped_idx[i] = true; need -= 1; brk_if!(need == 0);
+                } else { tracing::warn!(member = i, result = ?resp, "WAL voter did not promise (mux)"); }
+            }
+            bail_if!(need > 0, sto_v("not enough durable epoch promises"));
+            bail_if!(members[0] == members[1] || members[0] == members[2] || members[1] == members[2], sto_v("WAL voters must have three distinct volumes"));
+            drop(probes);
+            let mut rec = Vec::with_capacity(sel.len());
+            for (seq, data) in sel {
+                let h = crate::wal::WalSegment::peek_header(&data)?;
+                let bad = seq != idx + 1 + rec.len() as u64 || h.wal_seq != seq || h.writer_epoch != prev || h.is_fence_marker || data.len() > MAX_VOTER_ENTRY_BYTES;
+                bail_if!(bad, cor(format!("invalid voter suffix at WAL {seq}"))); rec.push(data);
+            }
+            let tail = Tail { indexed: idx, committed: idx, synced: [idx; 3], ..Default::default() };
+            let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ls_id: ls_id.clone(), ready: Notify::new(), tail: Mutex::new(tail) }), watch::channel(idx));
+            for (i, vol) in members.into_iter().enumerate() {
+                tokio::spawn(follow_mux(log.clone(), i, vol, lanes[i].clone(), changes.subscribe(), prepped_idx[i]));
+            }
+            return Ok((Self { log, changes, publish: tokio::sync::Mutex::new(()), members }, rec));
+        }
+        let peers: Vec<_> = cfg.endpoints.iter().map(|a| Peer::new(a, tls.clone(), ls_id.clone())).collect::<Result<_, _>>()?;
         let mut probes = stream::iter(peers.into_iter().enumerate().map(|(i, mut peer)| {
             let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
             async move { let res = timeout(RPC_TIMEOUT, peer.rpc(req)).await; (i, peer, res) }
@@ -157,6 +314,62 @@ def_fns! {
                 let s = peer.3.take().ok_or_else(|| inv("missing voter socket"))?; let alpn = s.get_ref().1.alpn_protocol() == Some(super::STREAM);
                 replicate(&log, i, vol, &mut ch, s, pick!(alpn => super::WINDOW ; 1)).await
             }.await; ret_if!(res.is_ok() || log.is_fenced(), ()); peer.3 = None; tokio::time::sleep(ms(100)).await;
+        }
+    }
+    async fn follow_mux(log: Arc<Log>, i: usize, vol: VolumeId, lane: MuxLane, mut ch: watch::Receiver<u64>, mut prepared: bool) {
+        let ls_id = log.ls_id.as_deref().unwrap_or_default();
+        ret_if!(ch.changed().await.is_err(), ());
+        while ch.has_changed().is_ok() && !log.is_fenced() {
+            let res: io::Result<()> = async {
+                if !prepared {
+                    let req = Request::Prepare { scope: log.scope.clone(), epoch: log.epoch, previous: 0, after: 0, expected: Some(vol) };
+                    match lane.rpc(ls_id, req).await? {
+                        Reply::Promised { volume: v, .. } if v == vol => { log.tail.lock().rejected[i] = false; prepared = true; }
+                        Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected epoch")); }
+                        _ => return Err(inv("voter refused epoch or volume")),
+                    }
+                }
+                replicate_mux(&log, i, vol, &lane, &mut ch).await
+            }.await;
+            ret_if!(res.is_ok() || log.is_fenced(), ());
+            prepared = false;
+            tokio::time::sleep(ms(100)).await;
+        }
+    }
+    async fn replicate_mux(log: &Log, i: usize, vol: VolumeId, lane: &MuxLane, ch: &mut watch::Receiver<u64>) -> io::Result<()> {
+        use tokio::time::Instant as TInst;
+        let ls_id = log.ls_id.as_deref().unwrap_or_default();
+        let mut sent = log.tail.lock().synced[i];
+        let mut pend = VecDeque::<(u64, usize, TInst, oneshot::Receiver<io::Result<Reply>>)>::with_capacity(super::WINDOW);
+        loop {
+            let avail = MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>();
+            let oldest = pend.front().map(|p| p.2);
+            tokio::select! {
+                biased;
+                res = async { (&mut pend.front_mut().unwrap().3).await }, if !pend.is_empty() => {
+                    let rep = res.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux voter reply dropped"))??;
+                    match rep {
+                        Reply::Synced(high) => {
+                            let pos = pend.iter().position(|p| p.0 == high).ok_or_else(|| inv("unexpected ack"))?;
+                            pend.drain(..=pos);
+                            { let mut t = log.tail.lock(); (t.synced[i], t.rejected[i]) = (high, false); }
+                            log.ready.notify_waiters();
+                        }
+                        Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected append")); }
+                        _ => return Err(inv("unconfirmed WAL append")),
+                    }
+                }
+                _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                next = next_append(log, vol, ch, sent, avail), if pend.len() < super::WINDOW && avail > 0 => {
+                    let (req, high, n) = some_or!(next => return Ok(()));
+                    let frame = encode_voter_req(Some(ls_id), &req)?;
+                    let rx = lane.submit(frame, RPC_TIMEOUT).await?;
+                    pend.push_back((high, n, TInst::now() + RPC_TIMEOUT, rx));
+                    sent = high;
+                }
+            }
         }
     }
     async fn next_append(log: &Log, vol: VolumeId, ch: &mut watch::Receiver<u64>, sent: u64, avail: usize) -> Option<(Request, u64, usize)> {
@@ -340,5 +553,124 @@ mod tests {
         // Advancing indexed drops buffered entries & bytes, allowing staging to resume.
         group.log.tail.lock().indexed = 3;
         assert!(group.stage(1, 7, chunk).unwrap(), "staging must succeed after indexed trims tail_bytes");
+    }
+
+    #[tokio::test]
+    async fn step1b_multi_ls_voter_pool_multiplexes_12_streams_over_bounded_lanes() {
+        // Pure in-process loopback TCP test (no child `openssl` fork that could race sibling
+        // `flock` unit tests) exercising `run_mux_stream` + `MuxLane` + `follow_mux` +
+        // `replicate_mux` + `MultiLsLogService` across 12 concurrent LogStreams x 3 voters.
+        use crate::wal::{TxnWalRecord, WalSegment, WriteOp};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let mut addrs = Vec::new();
+        let mut srv_handles = Vec::new();
+        for i in 0..3usize {
+            let vdir = dir.path().join(format!("v{i}"));
+            std::fs::create_dir_all(&vdir).unwrap();
+            let svc = super::super::MultiLsLogService::open(&vdir, 4).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap().to_string());
+            let acc_cnt = accepted.clone();
+            srv_handles.push(tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    acc_cnt.fetch_add(1, Ordering::Relaxed);
+                    let svc_c = svc.clone();
+                    tokio::spawn(async move {
+                        let _ = sock.set_nodelay(true);
+                        let (mut rd, mut wr) = tokio::io::split(sock);
+                        let (ptx, mut prx) = mpsc::channel::<oneshot::Receiver<MultiLsReply>>(32);
+                        let rdr = async {
+                            while let Ok(slot) = ptx.reserve().await {
+                                let Ok(req) = super::super::receive::<MultiLsRequest>(&mut rd).await else { break; };
+                                slot.send(svc_c.submit(req).await);
+                            }
+                        };
+                        let rsp = async {
+                            while let Some(rx) = prx.recv().await {
+                                let rep = rx.await.unwrap_or_else(|_| MultiLsReply::Error("closed".into()));
+                                let close = matches!(rep, MultiLsReply::Voter(Reply::Gap | Reply::Rejected));
+                                if wr.write_all(&encode(&rep).unwrap()).await.is_err() || close { break; }
+                            }
+                        };
+                        tokio::select! { _ = rdr => {} _ = rsp => {} }
+                    });
+                }
+            }));
+        }
+
+        // Create bounded `MUX_LANES_PER_ENDPOINT` (=4) shared TCP lanes per voter endpoint.
+        let mut lane_map: HashMap<(usize, usize), MuxLane> = HashMap::new();
+        let mut driver_handles = Vec::new();
+        let mut get_lane = |voter_idx: usize, ls_id: &str| -> MuxLane {
+            let lane_idx = (fnv1a_64(ls_id.as_bytes()) as usize) % MUX_LANES_PER_ENDPOINT;
+            lane_map.entry((voter_idx, lane_idx)).or_insert_with(|| {
+                let ep = addrs[voter_idx].clone();
+                let (tx, mut rx) = mpsc::channel::<MuxCall>(64);
+                driver_handles.push(tokio::spawn(async move {
+                    while let Some(first) = rx.recv().await {
+                        if first.reply.is_closed() { continue; }
+                        match TcpStream::connect(&ep).await {
+                            Ok(s) => { let _ = s.set_nodelay(true); run_mux_stream(s, first, &mut rx).await; }
+                            Err(e) => { let _ = first.reply.send(Err(e)); }
+                        }
+                    }
+                }));
+                MuxLane { tx }
+            }).clone()
+        };
+
+        let mut groups = Vec::new();
+        for idx in 0..12usize {
+            let ls_id = format!("ls-mux-{idx:02}");
+            let mut members = [0u128; 3];
+            let mut lanes = Vec::with_capacity(3);
+            for (v, m) in members.iter_mut().enumerate() {
+                let lane = get_lane(v, &ls_id);
+                let rep = lane.rpc(&ls_id, Request::Prepare { scope: format!("s-{ls_id}"), epoch: 1, previous: 0, after: 0, expected: None }).await.unwrap();
+                match rep {
+                    Reply::Promised { volume, tail } => { assert!(tail.is_empty()); *m = volume; }
+                    other => panic!("unexpected prepare reply: {other:?}"),
+                }
+                lanes.push(lane);
+            }
+            let (changes, _) = watch::channel(0u64);
+            let log = Arc::new(Log {
+                scope: format!("s-{ls_id}"), epoch: 1, ls_id: Some(ls_id.clone()), ready: Notify::new(),
+                tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
+            });
+            for (v, vol) in members.into_iter().enumerate() {
+                tokio::spawn(follow_mux(log.clone(), v, vol, lanes[v].clone(), changes.subscribe(), true));
+            }
+            groups.push((ls_id, Group { log, changes, publish: tokio::sync::Mutex::new(()), members }));
+        }
+        let mk_seg = |seq: u64, k: &str| {
+            WalSegment {
+                writer_epoch: 1, wal_seq: seq, min_ts: seq, max_ts: seq,
+                records: vec![TxnWalRecord { commit_ts: seq, tenant_id: 1, ops: vec![WriteOp::put(B::from(k.to_owned()), B::from_static(b"v"))] }],
+                ..Default::default()
+            }.encode().unwrap()
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (ls_id, g) in groups {
+            tasks.spawn(async move {
+                assert!(g.stage(1, 1, mk_seg(1, &format!("{ls_id}-1"))).unwrap());
+                assert!(g.stage(1, 2, mk_seg(2, &format!("{ls_id}-2"))).unwrap());
+                timeout(Duration::from_secs(5), g.confirm(1)).await.unwrap().unwrap();
+                timeout(Duration::from_secs(5), g.confirm(2)).await.unwrap().unwrap();
+                assert_eq!(g.committed(), 2);
+            });
+        }
+        while let Some(r) = tasks.join_next().await { r.unwrap(); }
+        let total_conns = accepted.load(Ordering::Relaxed);
+        assert!(
+            total_conns <= MUX_LANES_PER_ENDPOINT * 3,
+            "12 Multi-LS streams across 3 voters must share <= {} TCP connections (not 36), accepted {total_conns}",
+            MUX_LANES_PER_ENDPOINT * 3
+        );
+        for h in driver_handles { h.abort(); }
+        for h in srv_handles { h.abort(); }
     }
 }

@@ -1107,3 +1107,426 @@ async fn phase_f3c_local_unique_index_null_compiled_expr_parity_and_qos_release(
     c1.shutdown().await;
     c2.shutdown().await;
 }
+
+/// Shared 3-Cell RANGE-partitioned harness matching the TiDB v8.5.3 benchmark schema
+/// (`perf_accounts` split at 30,000 / 60,000 + `perf_dim` 0..=127).
+async fn start_3cell_perf_cluster() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    simpledb_server::RunningNode,
+    simpledb_server::RunningNode,
+    simpledb_server::RunningNode,
+    simpledb_router::RunningRouter,
+) {
+    let (d1, d2, d3) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", local_cfg(d1.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let c2 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c2", local_cfg(d2.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let c3 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c3", local_cfg(d3.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        c1.url(),
+        vec![],
+        RouterOptions {
+            default_cell_id: Some("c1".into()),
+            distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    router.state.directory.upsert_cell("c2".into(), c2.url(), vec![]);
+    router.state.directory.upsert_cell("c3".into(), c3.url(), vec![]);
+    (d1, d2, d3, c1, c2, c3, router)
+}
+
+async fn sql_ok(cli: &reqwest::Client, base: &str, sql: &str) -> Value {
+    let r = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": sql })).send().await.unwrap();
+    let st = r.status();
+    let body = r.text().await.unwrap();
+    assert_eq!(st, 200, "SQL failed ({st}): {sql}\n{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+async fn create_and_seed_perf_tables(cli: &reqwest::Client, base: &str, ranges: &[std::ops::RangeInclusive<i64>]) {
+    sql_ok(
+        cli,
+        base,
+        "CREATE TABLE perf_accounts (
+            id BIGINT PRIMARY KEY,
+            grp INT NOT NULL,
+            amount BIGINT NOT NULL,
+            counter BIGINT NOT NULL,
+            payload VARCHAR(128) NOT NULL,
+            INDEX by_grp (grp, id)
+        ) PARTITION BY RANGE (id) (
+            PARTITION p0 VALUES LESS THAN (30001),
+            PARTITION p1 VALUES LESS THAN (60001),
+            PARTITION p2 VALUES LESS THAN MAXVALUE
+        )",
+    ).await;
+    sql_ok(
+        cli,
+        base,
+        "CREATE TABLE perf_dim (
+            id INT PRIMARY KEY,
+            band INT NOT NULL
+        ) PARTITION BY HASH (id) PARTITIONS 3",
+    ).await;
+    let dim_vals: Vec<String> = (0..=127).map(|i| format!("({i}, {})", i % 8)).collect();
+    sql_ok(cli, base, &format!("INSERT INTO perf_dim VALUES {}", dim_vals.join(","))).await;
+    for rng in ranges {
+        let mut batch = Vec::with_capacity(500);
+        for id in rng.clone() {
+            let grp = (73 * id + 17) % 128;
+            let amt = (89 * id + 53) % 10_000;
+            batch.push(format!("({id},{grp},{amt},0,'p-{id:06}')"));
+            if batch.len() == 500 {
+                sql_ok(cli, base, &format!("INSERT INTO perf_accounts VALUES {}", batch.join(","))).await;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            sql_ok(cli, base, &format!("INSERT INTO perf_accounts VALUES {}", batch.join(","))).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn tidb_p0_p1_join_between_pruning_early_stop_and_concurrent_no_stall() {
+    use simpledb_sql::dist_cell::join::JoinScan;
+    use simpledb_sql::dist_plan::prune_placements_for_filters;
+    let (_d1, _d2, _d3, c1, c2, c3, router) = start_3cell_perf_cluster().await;
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    create_and_seed_perf_tables(&cli, &base, &[1..=200, 29_980..=30_050, 59_990..=60_020]).await;
+
+    // 1. Unit assertions: BETWEEN/IN/signed pushdown, physical PK range, needed_mask, per-side Cell pruning.
+    let dist = router.state.dist.as_ref().unwrap();
+    let meta = dist.catalog.get_cached("default", "default", "perf_accounts").unwrap();
+    let q_join = "SELECT a.id, d.band FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id BETWEEN 29991 AND 30390 ORDER BY a.id LIMIT 20";
+    let js = JoinScan::plan(&meta.schema, "a", "grp", true, q_join, &[]).unwrap();
+    assert!(!js.filters().is_empty(), "BETWEEN filter must push down into JoinScan::filters");
+    let compiled = js.compile(&meta.schema).unwrap();
+    assert!(compiled.pk_range().is_some(), "CompiledJoinScan must derive bounded physical PK range for BETWEEN");
+    let mask = compiled.needed_mask();
+    assert_eq!(mask, Some(&[true, true, false, false, false][..]), "only (id, grp) should be decoded; amount/counter/payload pruned");
+    let pruned = prune_placements_for_filters(&meta.schema, "a", js.filters()).unwrap();
+    assert_eq!(pruned.len(), 2, "BETWEEN 29991 AND 30390 must prune p2 and scan only p0+p1, got {pruned:?}");
+
+    let q_in_signed = "SELECT a.id, d.band FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id IN (10, 20, 30) AND a.grp >= -5";
+    let js_in = JoinScan::plan(&meta.schema, "a", "grp", true, q_in_signed, &[]).unwrap();
+    assert_eq!(js_in.filters().len(), 2, "both IN list and signed literal >= -5 must push down: {:?}", js_in.filters());
+    let pruned_in = prune_placements_for_filters(&meta.schema, "a", js_in.filters()).unwrap();
+    assert_eq!(pruned_in.len(), 1, "IN (10, 20, 30) must prune to only p0");
+
+    // 2. 8-way concurrent cross-shard JOIN execution: 0 stalls/timeouts (HTTP/2 shared bulk channel fix) + exact rows!
+    let expected: Vec<Value> = (29_991i64..=30_010).map(|id| json!([id, ((73 * id + 17) % 128) % 8])).collect();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (c, b, exp) = (cli.clone(), base.clone(), expected.clone());
+        set.spawn(async move {
+            for _ in 0..3 {
+                let res = tokio::time::timeout(Duration::from_secs(10), sql_ok(&c, &b, q_join)).await
+                    .expect("concurrent cross-shard JOIN must not stall/timeout on shared HTTP/2 bulk channel");
+                assert_eq!(res["rows"], Value::Array(exp.clone()));
+            }
+        });
+    }
+    while let Some(r) = set.join_next().await { r.unwrap(); }
+
+    // 3. Verify IN + signed filter end-to-end result.
+    let res_in = sql_ok(&cli, &base, "SELECT a.id, d.band FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id IN (10, 20, 30) AND a.grp >= -5 ORDER BY a.id").await;
+    let exp_in: Vec<Value> = [10i64, 20, 30].into_iter().map(|id| json!([id, ((73 * id + 17) % 128) % 8])).collect();
+    assert_eq!(res_in["rows"], Value::Array(exp_in));
+
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+    c3.shutdown().await;
+}
+
+#[tokio::test]
+async fn tidb_p1_literal_point_get_template_reuse_and_dep_lsn_wal_isolation() {
+    use simpledb_sql::dist_plan::{DistributedPlan, plan_distributed_sql};
+    // Part A: Literal PK point-get template extraction + Router/Cell plan reuse + single-cell fast path.
+    let (_d1, _d2, _d3, c1, c2, c3, router) = start_3cell_perf_cluster().await;
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    create_and_seed_perf_tables(&cli, &base, &[40..=50, 30_001..=30_010]).await;
+    let dist = router.state.dist.as_ref().unwrap();
+    let p42 = plan_distributed_sql("default", "default", "SELECT id, payload, counter FROM perf_accounts WHERE id = 42", &[], &dist.catalog).unwrap().unwrap();
+    let p43 = plan_distributed_sql("default", "default", "SELECT id, payload, counter FROM perf_accounts WHERE id = 43", &[], &dist.catalog).unwrap().unwrap();
+    match (p42, p43) {
+        (
+            DistributedPlan::DistributedSelect { targets: t1, sql: s1, params: ps1, .. },
+            DistributedPlan::DistributedSelect { targets: t2, sql: s2, params: ps2, .. },
+        ) => {
+            assert_eq!(t1.len(), 1);
+            assert_eq!(t2.len(), 1);
+            assert_eq!(s1, "SELECT id, payload, counter FROM perf_accounts WHERE id = ?");
+            assert_eq!(s1, s2, "distinct literal PK queries must share the exact parameterized template");
+            assert_eq!(ps1, vec![Datum::Int64(42)]);
+            assert_eq!(ps2, vec![Datum::Int64(43)]);
+        }
+        other => panic!("expected Single-Cell DistributedSelect template plan, got {other:?}"),
+    }
+    let r42 = sql_ok(&cli, &base, "SELECT id, payload, counter FROM perf_accounts WHERE id = 42").await;
+    assert_eq!(r42["rows"], json!([[42, "p-000042", 0]]));
+    let r30005 = sql_ok(&cli, &base, "SELECT id, payload, counter FROM perf_accounts WHERE id = 30005").await;
+    assert_eq!(r30005["rows"], json!([[30005, "p-030005", 0]]));
+    sql_ok(&cli, &base, "UPDATE perf_accounts SET counter = counter + 7 WHERE id = 42").await;
+    let r42_after = sql_ok(&cli, &base, "SELECT id, counter FROM perf_accounts WHERE id = 42 LIMIT 1").await;
+    assert_eq!(r42_after["rows"], json!([[42, 7]]));
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+    c3.shutdown().await;
+
+    // Part B: Exact per-key `dep_lsn` tracking isolates single-key reads from unrelated 1PC writes
+    // while strictly tracking target key updates AND 2PC lock releases!
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PrimaryStorage::open(local_cfg(dir.path())).await.unwrap();
+    let perc = PercolatorStorage::new(storage.clone());
+    let (tid, tbl) = (1u64, 88u32);
+    let lk1 = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)]));
+    let lk2 = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(2)]));
+    let lk3 = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(3)]));
+    perc.commit_local(tid, 10, vec![(tbl, 0, vec![PercolatorMutation { logical_key: lk1.clone(), kind: MutationKind::Put(Bytes::from_static(b"v1")) }])]).await.unwrap();
+    let lsn_after_k1 = storage.visible_lsn();
+    perc.commit_local(tid, 20, vec![(tbl, 0, vec![PercolatorMutation { logical_key: lk2.clone(), kind: MutationKind::Put(Bytes::from_static(b"v2")) }])]).await.unwrap();
+    let lsn_after_k2 = storage.visible_lsn();
+    assert!(lsn_after_k2 > lsn_after_k1);
+    let (v1, dep1) = perc.mvcc_get_dep(tid, tbl, &lk1, 25).await.unwrap();
+    assert_eq!(v1, Some(Bytes::from_static(b"v1")));
+    assert!(dep1 >= lsn_after_k1 && dep1 < lsn_after_k2, "read of k1 must depend on k1's LSN ({lsn_after_k1}) and NOT unrelated 1PC k2 LSN ({lsn_after_k2}), got dep_lsn={dep1}");
+    // Updating k1 advances dep_lsn to >= new k1 write LSN.
+    perc.commit_local(tid, 30, vec![(tbl, 0, vec![PercolatorMutation { logical_key: lk1.clone(), kind: MutationKind::Put(Bytes::from_static(b"v1_new")) }])]).await.unwrap();
+    let lsn_after_k1_v2 = storage.visible_lsn();
+    let (v1_new, dep2) = perc.mvcc_get_dep(tid, tbl, &lk1, 35).await.unwrap();
+    assert_eq!(v1_new, Some(Bytes::from_static(b"v1_new")));
+    assert!(dep2 >= lsn_after_k1_v2, "read of updated k1 must include k1's latest write LSN ({lsn_after_k1_v2}), got {dep2}");
+    // 2PC prewrite + commit deletes CF_LOCK -> last_lock_release_lsn advances so reads preserve lock-release durability.
+    perc.prewrite(PrewriteRequest {
+        tenant_id: tid, table_id: tbl, start_ts: 40, primary_key: lk3.clone(), primary_partition: 0, ttl_ms: 5_000, min_commit_ts: 41, use_async_commit: false,
+        secondaries: vec![], mutations: vec![PercolatorMutation { logical_key: lk3.clone(), kind: MutationKind::Put(Bytes::from_static(b"v3")) }],
+    }).await.unwrap();
+    perc.commit_2pc(tid, tbl, 40, 45, std::slice::from_ref(&lk3), Durability::Sync).await.unwrap();
+    let lsn_after_2pc = storage.visible_lsn();
+    let (_, dep3) = perc.mvcc_get_dep(tid, tbl, &lk1, 50).await.unwrap();
+    assert!(dep3 >= lsn_after_2pc, "2PC CF_LOCK deletion must advance dep_lsn ({lsn_after_2pc}) to preserve lock-release durability, got {dep3}");
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tidb_p1_p2_ordered_index_early_stop_multi_col_topk_and_dense_agg() {
+    let (_d1, _d2, _d3, c1, c2, c3, router) = start_3cell_perf_cluster().await;
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    let ranges = [1..=600, 29_800..=30_200, 59_800..=60_200];
+    create_and_seed_perf_tables(&cli, &base, &ranges).await;
+
+    let all_rows: Vec<(i64, i64, i64)> = ranges.iter().flat_map(|r| r.clone())
+        .map(|id| (id, (73 * id + 17) % 128, (89 * id + 53) % 10_000)).collect();
+
+    // 1. Ordered secondary index early-stop + batched base-row lookup: WHERE grp = 42 AND id >= 10 ORDER BY id LIMIT 5
+    let mut exp_idx: Vec<(i64, String)> = all_rows.iter()
+        .filter(|&&(id, grp, _)| grp == 42 && id >= 10)
+        .map(|&(id, _, _)| (id, format!("p-{id:06}")))
+        .collect();
+    exp_idx.sort_by_key(|x| x.0);
+    exp_idx.truncate(5);
+    let r_idx = sql_ok(&cli, &base, "SELECT id, payload FROM perf_accounts WHERE grp = 42 AND id >= 10 ORDER BY id LIMIT 5").await;
+    assert_eq!(r_idx["rows"], Value::Array(exp_idx.into_iter().map(|(id, p)| json!([id, p])).collect()));
+
+    // 2. Router sequential RANGE-partition early-stop: ORDER BY id ASC LIMIT 12 crossing p0->p1 without touching p2!
+    let r_seq = sql_ok(&cli, &base, "SELECT id, amount FROM perf_accounts WHERE id >= 29995 ORDER BY id ASC LIMIT 12").await;
+    let exp_seq: Vec<Value> = (29_995i64..=30_006).map(|id| json!([id, (89 * id + 53) % 10_000])).collect();
+    assert_eq!(r_seq["rows"], Value::Array(exp_seq));
+
+    // 3. Multi-column integer bounded TopK (2-col & 3-col with tie-breaking!)
+    let mut top2 = all_rows.clone();
+    top2.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    top2.truncate(20);
+    let r_top2 = sql_ok(&cli, &base, "SELECT id, amount FROM perf_accounts ORDER BY amount DESC, id ASC LIMIT 20").await;
+    assert_eq!(r_top2["rows"], Value::Array(top2.into_iter().map(|(id, _, amt)| json!([id, amt])).collect()));
+
+    let mut top3 = all_rows.clone();
+    top3.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0)));
+    top3.truncate(25);
+    let r_top3 = sql_ok(&cli, &base, "SELECT id, grp, amount FROM perf_accounts ORDER BY grp ASC, amount DESC, id ASC LIMIT 25").await;
+    assert_eq!(r_top3["rows"], Value::Array(top3.into_iter().map(|(id, grp, amt)| json!([id, grp, amt])).collect()));
+
+    // 4. Dense small-int GROUP BY accumulator (`grp` in 0..128)
+    let mut agg_ref: std::collections::BTreeMap<i64, (i64, i64, i64, i64)> = std::collections::BTreeMap::new();
+    for &(_, grp, amt) in &all_rows {
+        agg_ref.entry(grp)
+            .and_modify(|e| { e.0 += 1; e.1 += amt; e.2 = e.2.min(amt); e.3 = e.3.max(amt); })
+            .or_insert((1, amt, amt, amt));
+    }
+    let r_agg = sql_ok(&cli, &base, "SELECT grp, COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM perf_accounts GROUP BY grp ORDER BY grp").await;
+    let exp_agg: Vec<Value> = agg_ref.into_iter().map(|(g, (c, s, mn, mx))| json!([g, c, s, mn, mx])).collect();
+    assert_eq!(r_agg["rows"], Value::Array(exp_agg));
+
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+    c3.shutdown().await;
+}
+
+#[tokio::test]
+async fn tidb_sec6_grouped_join_and_bounded_sliding_window_exact_ground_truth() {
+    let (_d1, _d2, _d3, c1, c2, c3, router) = start_3cell_perf_cluster().await;
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    // Populate exact TiDB benchmark Sec 6.3 & Sec 6.4 ranges across all 3 RANGE shards (30,000 & 60,000 boundaries).
+    create_and_seed_perf_tables(&cli, &base, &[21..=4_020, 28_001..=32_000, 59_901..=60_100]).await;
+
+    // 1. Sec 6.3 Grouped JOIN Ground Truth #1: a.id BETWEEN 21 AND 4020
+    let gj1_sql = "SELECT d.band, COUNT(*), SUM(a.amount) FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id BETWEEN 21 AND 4020 GROUP BY d.band ORDER BY d.band";
+    let gj1 = sql_ok(&cli, &base, gj1_sql).await;
+    let exp_gj1: Vec<Value> = [2_512_000i64, 2_526_500, 2_511_000, 2_495_500, 2_480_000, 2_474_500, 2_483_000, 2_497_500]
+        .into_iter().enumerate().map(|(b, s)| json!([b as i64, 500, s])).collect();
+    assert_eq!(gj1["rows"], Value::Array(exp_gj1), "Sec 6.3 grouped JOIN [21..4020] must match TiDB ground truth");
+
+    // 2. Sec 6.3 Grouped JOIN Ground Truth #2 (cross-shard 30,000 boundary): a.id BETWEEN 28001 AND 32000
+    let gj2_sql = "SELECT d.band, COUNT(*), SUM(a.amount) FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id BETWEEN 28001 AND 32000 GROUP BY d.band ORDER BY d.band";
+    let gj2 = sql_ok(&cli, &base, gj2_sql).await;
+    let exp_gj2: Vec<Value> = [2_500_000i64, 2_514_500, 2_523_000, 2_517_500, 2_502_000, 2_496_500, 2_481_000, 2_475_500]
+        .into_iter().enumerate().map(|(b, s)| json!([b as i64, 500, s])).collect();
+    assert_eq!(gj2["rows"], Value::Array(exp_gj2), "Sec 6.3 cross-shard grouped JOIN [28001..32000] must match TiDB ground truth");
+
+    // 3. Grouped JOIN with HAVING, aggregate ORDER BY, and empty range
+    let gj_hav = sql_ok(&cli, &base, "SELECT d.band, SUM(a.amount) AS s FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id BETWEEN 21 AND 4020 GROUP BY d.band HAVING SUM(a.amount) >= 2510000 ORDER BY SUM(a.amount) DESC").await;
+    assert_eq!(gj_hav["rows"], json!([[1, 2_526_500], [0, 2_512_000], [2, 2_511_000]]));
+    let gj_empty = sql_ok(&cli, &base, "SELECT d.band, COUNT(*) FROM perf_accounts AS a JOIN perf_dim AS d ON d.id = a.grp WHERE a.id BETWEEN 999990 AND 999999 GROUP BY d.band ORDER BY d.band").await;
+    assert_eq!(gj_empty["rows"], json!([]));
+
+    // 4. Sec 6.4 Bounded Sliding Window Ground Truth (3 windows including 30,000 & 60,000 shard crossings!)
+    let w1_sql = "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS rolling_sum FROM perf_accounts WHERE id BETWEEN 42 AND 241 ORDER BY id";
+    let w1 = sql_ok(&cli, &base, w1_sql).await;
+    let w1_rows = w1["rows"].as_array().unwrap();
+    assert_eq!(w1_rows.len(), 200);
+    assert_eq!(w1_rows[0], json!([42, 3791]));
+    assert_eq!(w1_rows[8], json!([50, 37323]));
+    assert_eq!(w1_rows[199], json!([241, 10314]));
+
+    let w2 = sql_ok(&cli, &base, "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS rolling_sum FROM perf_accounts WHERE id BETWEEN 29901 AND 30100 ORDER BY id").await;
+    let w2_rows = w2["rows"].as_array().unwrap();
+    assert_eq!(w2_rows.len(), 200);
+    assert_eq!(w2_rows[0], json!([29901, 1242]));
+    assert_eq!(w2_rows[8], json!([29909, 14382]));
+    assert_eq!(w2_rows[100], json!([30001, 68074]), "cross-shard sliding window at id=30001 must match TiDB ground truth");
+
+    let w3 = sql_ok(&cli, &base, "SELECT id, SUM(amount) OVER (ORDER BY id ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) AS rolling_sum FROM perf_accounts WHERE id BETWEEN 59901 AND 60100 ORDER BY id").await;
+    let w3_rows = w3["rows"].as_array().unwrap();
+    assert_eq!(w3_rows.len(), 200);
+    assert_eq!(w3_rows[0], json!([59901, 1242]));
+    assert_eq!(w3_rows[8], json!([59909, 14382]));
+    assert_eq!(w3_rows[100], json!([60001, 68074]), "cross-shard sliding window at id=60001 must match TiDB ground truth");
+
+    // 5. Partitioned ROW_NUMBER() window over distributed table
+    let rn = sql_ok(&cli, &base, "SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amount DESC, id ASC) AS rn FROM perf_accounts WHERE id BETWEEN 42 AND 105 ORDER BY grp, rn LIMIT 10").await;
+    assert_eq!(rn["rows"].as_array().unwrap().len(), 10);
+    assert_eq!(rn["rows"][0][2], json!(1));
+
+    // 6. EXPLAIN DISTRIBUTED reports unified operators and rejects unsupported shapes at plan time!
+    let ex_gj = sql_ok(&cli, &base, &format!("EXPLAIN DISTRIBUTED {gj1_sql}")).await;
+    assert!(ex_gj["rows"].to_string().contains("RouterGroupedHashJoin"), "EXPLAIN must show RouterGroupedHashJoin: {}", ex_gj["rows"]);
+    let ex_win = sql_ok(&cli, &base, &format!("EXPLAIN DISTRIBUTED {w1_sql}")).await;
+    assert!(ex_win["rows"].to_string().contains("DistributedWindowSelect"), "EXPLAIN must show DistributedWindowSelect: {}", ex_win["rows"]);
+    let bad_ex = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "EXPLAIN DISTRIBUTED SELECT a.id, SUM(a.amount) OVER (ORDER BY a.id) FROM perf_accounts a JOIN perf_dim d ON d.id = a.grp"
+    })).send().await.unwrap();
+    assert_ne!(bad_ex.status().as_u16(), 200, "EXPLAIN DISTRIBUTED must reject unsupported JOIN+window at plan time");
+
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+    c3.shutdown().await;
+}
+
+#[tokio::test]
+async fn scale200_step1_datanode_batched_health_safe_ts_shared_plans_and_wal_ring_cap() {
+    use simpledb_common::NodeRole;
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    let dir = tempfile::tempdir().unwrap();
+    let dn = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![],
+        DataNodeOptions {
+            node_id: "dn-step1".into(),
+            memory_limit_bytes: Some(256 << 20),
+            ..Default::default()
+        },
+    ).await.unwrap();
+    for i in 0..4usize {
+        let d = dir.path().join(format!("ls_{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let scfg = StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: d.to_string_lossy().into() }, group_commit_interval_ms: 1, ..Default::default() };
+        dn.mount_ls(LsMountConfig {
+            ls_id: format!("ls-{i}"), role: NodeRole::Primary, storage: scfg, primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
+        }).await.unwrap();
+    }
+    // 1. Shared process-level SQL Plan Cache + capped WAL ring buffer across mounted LSs!
+    let h0 = dn.state.resolve_ls(Some("ls-0")).unwrap();
+    let h1 = dn.state.resolve_ls(Some("ls-1")).unwrap();
+    assert!(h0.state.sql().shares_plan_cache_with(&h1.state.sql()), "Multi-LS DataNode shards must share one process-level SQL Plan Cache");
+    assert!(
+        h0.state.storage_cfg.wal_ring_buffer_bytes <= (256 << 20) / 64,
+        "Multi-LS DataNode must cap per-LS WAL ring buffer below 64 MiB default, got {}",
+        h0.state.storage_cfg.wal_ring_buffer_bytes
+    );
+
+    // 2. Node-level aggregated `/v1/datanode/health` returns all 4 shards in 1 HTTP call!
+    let cli = reqwest::Client::new();
+    let health: Value = cli.get(format!("{}/v1/datanode/health", dn.url())).send().await.unwrap().json().await.unwrap();
+    assert_eq!(health["ok"], json!(true));
+    let shards = health["shards"].as_object().unwrap();
+    assert_eq!(shards.len(), 4);
+    for i in 0..4 {
+        let s = &shards[&format!("ls-{i}")];
+        assert_eq!(s["role"], json!("primary"));
+        assert!(s["visible_lsn"].is_u64());
+    }
+
+    // 3. Node-level batched `/v1/datanode/safe_ts_batch` updates all 4 Primaries in 1 HTTP call!
+    let batch_resp: Value = cli.post(format!("{}/v1/datanode/safe_ts_batch", dn.url())).json(&json!({
+        "entries": [
+            { "ls_id": "ls-0", "safe_ts": 5000, "gc_sp": 1000, "req_lsn": 0 },
+            { "ls_id": "ls-1", "safe_ts": 5000, "gc_sp": 1000, "req_lsn": 0 },
+            { "ls_id": "ls-2", "safe_ts": 5000, "gc_sp": 1000, "req_lsn": 0 },
+            { "ls_id": "ls-3", "safe_ts": 5000, "gc_sp": 1000, "req_lsn": 0 }
+        ]
+    })).send().await.unwrap().json().await.unwrap();
+    let results = batch_resp["results"].as_object().unwrap();
+    assert_eq!(results.len(), 4, "safe_ts_batch must report results for all 4 mounted Primaries");
+    let health2: Value = cli.get(format!("{}/v1/datanode/health", dn.url())).send().await.unwrap().json().await.unwrap();
+    for i in 0..4 {
+        assert!(health2["shards"][&format!("ls-{i}")]["safe_ts"].as_u64().unwrap() >= 5000);
+    }
+
+    // 4. Router connected to all 4 LSs on this DataNode batches health probes & SafeTs pushes cleanly!
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        dn.ls_url("ls-0"),
+        vec![],
+        RouterOptions {
+            default_cell_id: Some("ls-0".into()),
+            distributed: Some(DistributedConfig { enabled: true, safe_ts_broadcast_interval_ms: 25, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    for i in 1..4 { router.state.directory.upsert_cell(format!("ls-{i}"), dn.ls_url(&format!("ls-{i}")), vec![]); }
+    let pools: Vec<_> = (0..4).map(|i| router.state.directory.get_cell(&format!("ls-{i}")).unwrap()).collect();
+    router.state.directory.probe_cells_concurrently(pools).await;
+    for i in 0..4 {
+        let ep = router.state.directory.get_cell(&format!("ls-{i}")).unwrap().primary();
+        assert!(ep.healthy.load(std::sync::atomic::Ordering::Acquire), "batched DataNode health probe must mark ls-{i} healthy");
+    }
+    // Verify per-tenant standalone short-circuit in proxy (no distributed tables for default tenant yet).
+    assert!(!router.state.dist.as_ref().unwrap().catalog.has_tables_for_tenant("default"));
+    let r = sql_ok(&cli, &router.url(), "SELECT 1 + 1").await;
+    assert_eq!(r["rows"], json!([[2]]));
+
+    router.shutdown().await;
+    dn.shutdown().await;
+}

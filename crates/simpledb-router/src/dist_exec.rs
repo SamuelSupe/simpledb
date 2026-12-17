@@ -56,7 +56,7 @@ fns! {
             DistributedPlan::DropPartitionedTable { meta, .. } | DistributedPlan::CreateGlobalIndex { meta, .. } | DistributedPlan::SplitPartition { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Ddl),
             DistributedPlan::DistributedInsert { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Insert),
             DistributedPlan::DistributedDml { meta, is_delete, .. } => chk(&meta.db_name, &meta.schema.name, if *is_delete { Privilege::Delete } else { Privilege::Update }),
-            DistributedPlan::ShowPartitions { meta } | DistributedPlan::DistributedSelect { meta, .. } | DistributedPlan::TwoStageAgg { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Select),
+            DistributedPlan::ShowPartitions { meta } | DistributedPlan::DistributedSelect { meta, .. } | DistributedPlan::DistributedWindow { meta, .. } | DistributedPlan::TwoStageAgg { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Select),
             DistributedPlan::DistributedJoin { left_meta, right_meta, right_unpart, .. } => {
                 chk(&left_meta.db_name, &left_meta.schema.name, Privilege::Select)?;
                 if let Some(rm) = right_meta { chk(&rm.db_name, &rm.schema.name, Privilege::Select) }
@@ -205,8 +205,8 @@ impl DistributedRuntime {
                     bail_if!(job.covers(meta) || self.global_indexes(meta)?.iter().any(|m| job.covers(m)), conflict_err("table or global index is being migrated"));
                 }
                 DistributedPlan::ShowPartitions { .. } | DistributedPlan::DistributedSelect { .. } |
-                DistributedPlan::TwoStageAgg { .. } | DistributedPlan::DistributedJoin { .. } |
-                DistributedPlan::ExplainDistributed { .. } => {}
+                DistributedPlan::DistributedWindow { .. } | DistributedPlan::TwoStageAgg { .. } |
+                DistributedPlan::DistributedJoin { .. } | DistributedPlan::ExplainDistributed { .. } => {}
                 _ => return Err(conflict_err("distributed DDL in progress")),
             }
             Ok(())
@@ -218,7 +218,7 @@ impl DistributedRuntime {
                     if let Some((i, _)) = sl.index_read() && i.is_global && let Some(g) = self.catalog.get_cached(&meta.tenant_slug, &meta.db_name, &Self::global_index_table_name(meta.schema.table_id, &i.name)) && let Some(gp) = &g.schema.partition { v.extend(gp.distinct_cell_ids()); }
                     v
                 }
-                DistributedPlan::TwoStageAgg { targets, .. } | DistributedPlan::DistributedJoin { targets, colocated: true, right_meta: Some(_), .. } => dedup_cells(targets),
+                DistributedPlan::TwoStageAgg { targets, .. } | DistributedPlan::DistributedWindow { targets, .. } | DistributedPlan::DistributedJoin { targets, colocated: true, right_meta: Some(_), .. } => dedup_cells(targets),
                 DistributedPlan::DistributedJoin { left_meta, right_meta, .. } => left_meta.schema.partition.iter().chain(right_meta.as_deref().and_then(|m| m.schema.partition.as_ref())).flat_map(|p| p.distinct_cell_ids()).collect(),
                 _ => return None,
             }; cids.sort(); cids.dedup(); (!cids.is_empty()).then_some(cids)
@@ -678,6 +678,32 @@ impl DistributedRuntime {
             let eff_pref = if tx_staged.is_some() { ReadPreference::Primary } else { read_pref }; let read = (read_ts, eff_pref);
             let ov = |m: &GlobalTableMeta, cid: &str| tx_staged.map_or_else(Vec::new, |st| Self::collect_overlay(st, &m.db_name, &m.schema.name, cid));
             match plan {
+                DistributedPlan::DistributedWindow { meta, targets, sql, params, .. } => {
+                    let (scan_sql, col_indices) = simpledb_sql::dist_cell::build_window_cell_scan_sql(&meta.schema, &sql, &params)?;
+                    let tc = TenantContext::default_tenant();
+                    let tmem = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let qos = simpledb_sql::qos::QueryQos::new(&tc, std::time::Duration::from_secs(60), tmem);
+                    let mut full_rows = Vec::new();
+                    if !targets.is_empty() {
+                        let futs: Vec<_> = dedup_cells(&targets).into_iter().map(|cid| {
+                            let (m, op) = (meta.clone(), DistReadOp::Select(meta_target(&meta), scan_sql.clone(), Vec::new(), ov(&meta, &cid)));
+                            async move { self.partial_read_retry(&m, None, &cid, read_ts, eff_pref, op).await }
+                        }).collect();
+                        let (_, raw_rows) = collect_bounded_rows(futs).await?;
+                        let width = meta.schema.columns.len();
+                        full_rows.reserve(raw_rows.len());
+                        for (i, r) in raw_rows.into_iter().enumerate() {
+                            if (i & 255) == 0 { qos.check_deadline()?; }
+                            let mut sparse = vec![Datum::Null; width];
+                            for (src_i, &dst_i) in col_indices.iter().enumerate() {
+                                if let Some(val) = r.get(src_i) && dst_i < width { sparse[dst_i] = val.clone(); }
+                            }
+                            qos.try_alloc(simpledb_sql::qos::approx_row_bytes(&sparse))?;
+                            full_rows.push(sparse);
+                        }
+                    }
+                    simpledb_sql::dist_cell::eval_distributed_window(&meta.schema, &sql, &params, full_rows, read_ts, &qos)
+                }
                 DistributedPlan::TwoStageAgg { meta, targets, partial_plan } => {
                     self.partial_agg_total.fetch_add(1, Ordering::Relaxed); let futs: Vec<_> = dedup_cells(&targets).into_iter().map(|cid| {
                         let (m, op) = (meta.clone(), DistReadOp::PartialAgg(meta_target(&meta), partial_plan.clone(), ov(&meta, &cid))); async move {
@@ -711,6 +737,54 @@ impl DistributedRuntime {
                             return self.fanout_rows((&meta, None), &sub, read, &sl, |cid| DistReadOp::SelectKeys(meta_target(&meta), sql.clone(), params.clone(), keys.get(cid).cloned().unwrap_or_default())).await;
                         }
                     }
+                    // Fast path for single-Cell point / simple reads without sorting, DISTINCT, or hidden columns:
+                    // bypass fanout futures allocation and sort_and_slice_offload.
+                    if targets.len() == 1 && sl.order_by.is_empty() && !sl.distinct && sl.hidden == 0 {
+                        let cid = &targets[0].cell_id;
+                        let op = DistReadOp::Select(meta_target(&meta), sql, params, ov(&meta, cid));
+                        let DistRpcResp::Rows(cols, mut rows) = self.partial_read_retry(&meta, None, cid, read_ts, eff_pref, op).await?
+                            else { return Err(int_err("expected Rows from Select")); };
+                        if sl.offset > 0 { rows.drain(..sl.offset.min(rows.len())); }
+                        if let Some(lim) = sl.limit { rows.truncate(lim); }
+                        return Ok(rows_out(cols, rows, read_ts));
+                    }
+                    // Ordered RANGE-partition sequential early-stop: when ORDER BY matches the single
+                    // RANGE partition key ascending with LIMIT (no DISTINCT) and distinct Cells hold
+                    // non-interleaved ascending ranges, query Cells in range order and stop as soon
+                    // as `offset + limit` rows are accumulated.
+                    if targets.len() > 1 && !sl.distinct && let Some(lim) = sl.limit
+                        && let Some(spec) = meta.schema.partition.as_ref()
+                        && let simpledb_catalog::PartitionStrategy::Range { column, .. } = &spec.strategy
+                        && sl.order_by.first().is_some_and(|(col_name, desc)| {
+                            !*desc && (col_name.eq_ignore_ascii_case(column)
+                                || col_name.rsplit_once('.').is_some_and(|(_, c)| c.eq_ignore_ascii_case(column)))
+                        })
+                        && sl.nulls_first.first().copied().flatten() != Some(false)
+                        && (sl.order_by.len() == 1 || (meta.schema.primary_key.len() == 1 && meta.schema.primary_key[0].eq_ignore_ascii_case(column)))
+                    {
+                        let mut ordered_cids: Vec<String> = Vec::with_capacity(targets.len());
+                        let mut seen = HashSet::new();
+                        let mut non_interleaved = true;
+                        for pl in &targets {
+                            if ordered_cids.last().is_some_and(|c| c == &pl.cell_id) { continue; }
+                            if !seen.insert(pl.cell_id.clone()) { non_interleaved = false; break; }
+                            ordered_cids.push(pl.cell_id.clone());
+                        }
+                        if non_interleaved {
+                            let need = lim.saturating_add(sl.offset);
+                            let (mut cols, mut all_rows) = (Vec::new(), Vec::new());
+                            for cid in ordered_cids {
+                                let op = DistReadOp::Select(meta_target(&meta), sql.clone(), params.clone(), ov(&meta, &cid));
+                                let DistRpcResp::Rows(c, rs) = self.partial_read_retry(&meta, None, &cid, read_ts, eff_pref, op).await?
+                                    else { return Err(int_err("expected Rows from Select")); };
+                                if cols.is_empty() { cols = c; }
+                                all_rows.extend(rs);
+                                if all_rows.len() >= need { break; }
+                            }
+                            let (cols, rows) = Self::sort_and_slice_offload(cols, all_rows, sl).await?;
+                            return Ok(rows_out(cols, rows, read_ts));
+                        }
+                    }
                     self.fanout_rows((&meta, None), &targets, read, &sl, |cid| DistReadOp::Select(meta_target(&meta), sql.clone(), params.clone(), ov(&meta, cid))).await
                 }
                 DistributedPlan::DistributedJoin { left_meta, right_meta, right_unpart, targets, left_alias, right_alias, left_join_col, right_join_col, join_type, sql, params, mut sl, colocated } => {
@@ -720,7 +794,7 @@ impl DistributedRuntime {
                     }
                     let need_order = sl.hidden == 0 && !sl.order_by.is_empty(); let (mut out, out_colls, extra_hidden) = self.paged_join(
                         slug, &left_meta, right_meta.as_deref(), right_unpart, &left_alias, &left_join_col, &right_alias, &right_join_col,
-                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged, need_order,
+                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged, need_order, &sl,
                     ).await?; sl.collations = out_colls; if sl.hidden == 0 { sl.hidden = extra_hidden; }
                     let (cols, rows) = Self::sort_and_slice_offload(out.columns, out.rows, sl).await?; out.columns = cols; out.rows = rows; Ok(out)
                 }

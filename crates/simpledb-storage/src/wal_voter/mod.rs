@@ -3,6 +3,7 @@ mod journal;
 pub mod multi_ls;
 use crate::prelude::*;
 pub(crate) use client::Group;
+pub use client::{multi_ls_voter_pool_connect_count, multi_ls_voter_pool_lane_count};
 pub use multi_ls::{DEFAULT_MULTI_LS_SHARDS, MultiLsLogService, MultiLsOp, MultiLsReply, MultiLsRequest, serve_multi_ls};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, net::SocketAddr, path::Path};

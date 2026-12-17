@@ -209,9 +209,10 @@ pub async fn serve_multi_ls(addr: SocketAddr, directory: &Path, shard_count: usi
             let _p = permit; let res: io::Result<()> = async {
                 tcp.set_nodelay(true)?; let s = tokio::time::timeout(Duration::from_secs(5), tls.accept(tcp)).await??;
                 let (mut rd, mut wr) = tokio::io::split(s);
-                // Phase F3: Submit pipelined requests directly to shard writers as they arrive so
-                // contiguous `WINDOW=4` appends coalesce into 1 fdatasync, while preserving FIFO reply order.
-                let (pend_tx, mut pend_rx) = mpsc::channel::<(oneshot::Receiver<MultiLsReply>, tokio::sync::OwnedSemaphorePermit)>(super::WINDOW * 2);
+                // Phase F3 + Step 1b: Submit pipelined requests directly to shard writers as they
+                // arrive so contiguous appends coalesce into 1 fdatasync while multiplexed DataNode
+                // lanes can keep up to 32 concurrent frames in flight per shared TLS connection.
+                let (pend_tx, mut pend_rx) = mpsc::channel::<(oneshot::Receiver<MultiLsReply>, tokio::sync::OwnedSemaphorePermit)>(32);
                 let reader = async {
                     while let Ok(slot) = pend_tx.reserve().await {
                         let n = tokio::time::timeout(Duration::from_secs(60), read_len(&mut rd)).await??;

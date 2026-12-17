@@ -132,27 +132,49 @@ helpers! {
     };
 }
 async fn with_timeout<T>(d: Duration, f: impl Future<Output = DbResult<T>>) -> DbResult<T> { tokio::time::timeout(d, f).await.map_err(|_| to_err())? }
+/// Process-level shared SQL parse/plan cache (e.g. shared across all mounted LogStreams on a
+/// Multi-LS DataNode to avoid N_LS x 64 MiB off-budget plan caches).
+#[derive(Clone)]
+pub struct SharedPlanCache(Arc<moka::sync::Cache<String, Arc<CachedPlan>>>);
+impl SharedPlanCache {
+    pub fn new(max_bytes: u64) -> Self {
+        let cap = max_bytes.max(1 << 20);
+        Self(Arc::new(
+            moka::sync::Cache::builder()
+                .weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
+                .max_capacity(cap)
+                .build(),
+        ))
+    }
+}
+
 pub struct SqlEngine {
     pub sessions: Arc<crate::session::Sessions>, cfg: (u64, usize, Duration), eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>,
     cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
-    plans: moka::sync::Cache<String, Arc<CachedPlan>>, prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
+    plans: SharedPlanCache, prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
     tmem: Arc<TenantMemRegistry>, auto: Arc<AutoAnalyzeTracker>, jobs: Arc<IndexJobRegistry>,
 }
 impl SqlEngine {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_shared_resources(
+        eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
+        global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>, shared_plans: Option<SharedPlanCache>,
+    ) -> Arc<Self> {
+        let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
+        let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
+        let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
+        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new_with_global_budget(global_budget), Arc::default());
+        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
+    }
     m_fns! { self; @a pub fn new(
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64
-    ) -> Arc<Self> => Self::new_with_global_budget(eng, txn, cat, ten, blob_inline, lsn_wait_ms, None);
+    ) -> Arc<Self> => Self::new_with_shared_resources(eng, txn, cat, ten, blob_inline, lsn_wait_ms, None, None);
     @a pub fn new_with_global_budget(
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64,
         global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>
-    ) -> Arc<Self> => {
-        let sessions = Arc::new(crate::session::Sessions::new(cat.table_locks.clone())); let auto = AutoAnalyzeTracker::new_with_gates(&txn, &ten);
-        let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
-        let plans = moka::sync::Cache::builder().weigher(|k: &String, _| k.len().saturating_mul(4).clamp(256, u32::MAX as usize) as u32)
-            .max_capacity(64 << 20).build();
-        let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new_with_global_budget(global_budget), Arc::default());
-        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
-    }; @s pub fn storage() -> &Arc<dyn StorageEngine> => &self.eng;
+    ) -> Arc<Self> => Self::new_with_shared_resources(eng, txn, cat, ten, blob_inline, lsn_wait_ms, global_budget, None);
+    @s pub fn shares_plan_cache_with(other: &Self) -> bool => Arc::ptr_eq(&self.plans.0, &other.plans.0);
+    @s pub fn storage() -> &Arc<dyn StorageEngine> => &self.eng;
     @s pub fn txn_manager() -> &Arc<TxnManager> => &self.txn; @s pub fn catalog() -> &Arc<CatalogManager> => &self.cat;
     @s pub fn tenants() -> &Arc<TenantRegistry> => &self.ten; @s pub fn auto_analyze() -> &Arc<AutoAnalyzeTracker> => &self.auto;
     @s pub fn tenant_memory_in_use(tid: TenantId) -> u64 => self.tmem.in_use_bytes(tid);
@@ -235,8 +257,8 @@ impl SqlEngine {
         if sql.len() > MAX_CACHED_PLAN_SQL_BYTES { return Ok(cached_plan(crate::parser::parse_mysql_sql(sql)?)); }
         let id = self.cfg.0; let hit = TLS_PLAN_CACHE.with(|c| { c.borrow().iter().find(|x| x.0 == id && x.1.as_ref() == sql).map(|x| x.2.clone()) });
         if let Some(p) = hit { return Ok(p); }
-        let plan = if let Some(p) = self.plans.get(sql) { p } else {
-            let p = cached_plan(crate::parser::parse_mysql_sql(sql)?); self.plans.insert(sql.into(), p.clone()); p
+        let plan = if let Some(p) = self.plans.0.get(sql) { p } else {
+            let p = cached_plan(crate::parser::parse_mysql_sql(sql)?); self.plans.0.insert(sql.into(), p.clone()); p
         }; TLS_PLAN_CACHE.with(|c| { let mut b = c.borrow_mut(); if b.len() >= 8 { b.remove(0); } b.push((id, Arc::from(sql), plan.clone())); });
         Ok(plan)
     }; @s pub(crate) fn parse_cached_for_stream(sql: &str) -> DbResult<Arc<CachedPlan>> => self.parse_cached(sql);

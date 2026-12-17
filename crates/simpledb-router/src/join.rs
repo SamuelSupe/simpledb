@@ -3,12 +3,13 @@ use crate::dist_txn::{DistributedRuntime, StagedMap, meta_target};
 use crate::{cor_err, int_err, sto_err};
 use bytes::Bytes;
 use futures::stream::{self, StreamExt};
-use simpledb_catalog::GlobalTableMeta;
+use simpledb_catalog::{GlobalTableMeta, PartitionStrategy};
 use simpledb_common::{Collation, ColumnMeta, Datum, DbError, DbResult, ReadPreference, Row, codec};
 use simpledb_proto::ScanStreamReq;
 use simpledb_server::internal_dist::bincode_decode_rpc;
 use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcReq, DistRpcResp};
 use simpledb_sql::dist_cell::{decode_row_inline, join::{Join, JoinScan}};
+use simpledb_sql::dist_plan::{SortLimit, prune_placements_for_filters};
 use simpledb_sql::{ExecutionOutput, qos::approx_row_bytes, row_io};
 use simpledb_storage::MutationKind;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -29,13 +30,21 @@ impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
 struct Input { rx: mpsc::Receiver<DbResult<Vec<Row>>>, _driver: AbortOnDrop }
 
 impl Input {
-    fn new(rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: JoinScan, ts: u64, pref: ReadPreference, staged: Option<&StagedMap>) -> DbResult<Self> {
-        let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?; let mut cells = Vec::new();
-        for id in spec.distinct_cell_ids() {
+    fn new(
+        rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: JoinScan, ts: u64,
+        pref: ReadPreference, staged: Option<&StagedMap>, sequential: bool,
+    ) -> DbResult<(Self, bool)> {
+        let pruned = prune_placements_for_filters(&meta.schema, scan.alias(), scan.filters())?;
+        let mut seen_cids = HashSet::new();
+        let mut cells = Vec::new();
+        let mut has_staged_puts = false;
+        for pl in pruned {
+            if !seen_cids.insert(pl.cell_id.clone()) { continue; }
+            let id = pl.cell_id;
             let (mut changed, mut puts) = (HashSet::new(), Vec::new()); if let Some(staged) = staged {
                 for m in DistributedRuntime::collect_overlay(staged, &meta.db_name, &meta.schema.name, &id) {
                     if m.logical_key.first() != Some(&codec::MVCC_SUBTAG_ROW) { continue; }
-                    match m.kind { MutationKind::Put(v) => puts.push(v), MutationKind::Delete => {} MutationKind::LockOnly => continue }
+                    match m.kind { MutationKind::Put(v) => { has_staged_puts = true; puts.push(v); } MutationKind::Delete => {} MutationKind::LockOnly => continue }
                     changed.insert(m.logical_key);
                 }
             }
@@ -43,11 +52,21 @@ impl Input {
         }
         let (tx, rx) = mpsc::channel::<DbResult<Vec<Row>>>(16); let (rt, meta, scan) = (rt.clone(), Arc::new(meta.clone()), Arc::new(scan));
         let driver = tokio::spawn(async move {
-            let conc = cells.len().clamp(1, MAX_JOIN_SCAN_CONCURRENCY); let mut futs = stream::iter(cells.into_iter().map(|cell| {
-                let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
-                async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.send(Err(e)).await; } }
-            })).buffer_unordered(conc); while futs.next().await.is_some() { if tx.is_closed() { break; } }
-        }); Ok(Self { rx, _driver: AbortOnDrop(driver) })
+            if sequential {
+                for cell in cells {
+                    if tx.is_closed() { break; }
+                    if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            } else {
+                let conc = cells.len().clamp(1, MAX_JOIN_SCAN_CONCURRENCY); let mut futs = stream::iter(cells.into_iter().map(|cell| {
+                    let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
+                    async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.send(Err(e)).await; } }
+                })).buffer_unordered(conc); while futs.next().await.is_some() { if tx.is_closed() { break; } }
+            }
+        }); Ok((Self { rx, _driver: AbortOnDrop(driver) }, has_staged_puts))
     }
     async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
         match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r)), Some(Err(e)) => Err(e), None => Ok(None) }
@@ -212,23 +231,34 @@ impl DistributedRuntime {
     pub(crate) async fn paged_join(
         self: &Arc<Self>, slug: &str, left: &GlobalTableMeta, right: Option<&GlobalTableMeta>,
         unpart: Option<(String, String)>, la: &str, lk: &str, ra: &str, rk: &str, outer: bool,
-        sql: &str, params: &[Datum], ts: u64, pref: ReadPreference, staged: Option<&StagedMap>, project_order: bool,
+        sql: &str, params: &[Datum], ts: u64, pref: ReadPreference, staged: Option<&StagedMap>,
+        project_order: bool, sl: &SortLimit,
     ) -> DbResult<(ExecutionOutput, Vec<Collation>, usize)> {
-        let scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?; let lc = scan.metadata(&left.schema);
-        let mut probe = Input::new(self, left, scan, ts, pref, staged)?; let mut build = None; let (ordinary, rc, mut rows) = if let Some(m) = right {
-            let scan = JoinScan::plan(&m.schema, ra, rk, !outer, sql, params)?; let cols = scan.metadata(&m.schema);
-            build = Some(Input::new(self, m, scan, ts, pref, staged)?); (None, cols, Vec::new())
+        let left_scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?;
+        let lc = left_scan.metadata(&left.schema);
+        // Validate right scan + Join operator BEFORE spawning any network streams so unsupported
+        // shapes fail cleanly without leaking background scan tasks.
+        let (right_scan_opt, ordinary, rc, mut rows) = if let Some(m) = right {
+            let rscan = JoinScan::plan(&m.schema, ra, rk, !outer, sql, params)?;
+            let cols = rscan.metadata(&m.schema);
+            (Some((m, rscan)), None, cols, Vec::new())
         } else if let Some((db, tbl)) = unpart {
             let base = self.directory.resolve_cell(slug).primary().url.clone();
             match self.rpc_url(&base, &DistRpcReq::PartialRead(slug.into(), db, 0, 0, DistReadOp::ScanUnpartTable(tbl))).await? {
-                DistRpcResp::UnpartTable(sch, c, r) => (Some(sch), c, r), DistRpcResp::Rows(c, r) => (None, c, r),
+                DistRpcResp::UnpartTable(sch, c, r) => (None, Some(sch), c, r),
+                DistRpcResp::Rows(c, r) => (None, None, c, r),
                 _ => return Err(int_err("expected UnpartTable from ScanUnpartTable")),
             }
         } else { return Err(int_err("missing JOIN build side")); };
         let col_idx = |cs: &[ColumnMeta], name: &str| cs.iter().position(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| DbError::ColumnNotFound(name.into()));
         let mut op = Join::new(&left.schema, right.map(|r| &r.schema).or(ordinary.as_ref()), la, &lc, col_idx(&lc, lk)?, ra, &rc, col_idx(&rc, rk)?, outer, sql, params, ts, project_order)?;
-        let hidden_order = op.hidden_order_cols(); if op.done() { let (out, colls) = op.finish()?; return Ok((out, colls, hidden_order)); }
-        let mut spill = None; if let Some(mut build) = build {
+        let hidden_order = op.hidden_order_cols();
+        if op.done() { let (out, colls) = op.finish()?; return Ok((out, colls, hidden_order)); }
+        // Drain build side COMPLETELY before opening probe streams to eliminate shared HTTP/2
+        // bulk-channel flow-control deadlocks between concurrent unconsumed probe & build streams.
+        let mut spill = None;
+        if let Some((m, rscan)) = right_scan_opt {
+            let (mut build, _) = Input::new(self, m, rscan, ts, pref, staged, false)?;
             let mut size = 0; while let Some(page) = build.next().await? {
                 op.check_deadline()?; size += page.iter().map(|r| approx_row_bytes(r)).sum::<u64>(); if size > IN_MEMORY_BUILD && spill.is_none() {
                     let mut files = Box::<Spill>::default(); files.partition(&op, std::mem::take(&mut rows), true).await?; spill = Some(files);
@@ -236,10 +266,35 @@ impl DistributedRuntime {
                 if let Some(files) = &mut spill { files.partition(&op, page, true).await?; } else { rows.extend(page); }
             }
         }
+        // Short-circuit INNER JOIN with empty build side without touching probe cells.
+        if spill.is_none() && rows.is_empty() && !outer {
+            let (out, colls) = op.finish()?;
+            return Ok((out, colls, hidden_order));
+        }
+        // When probing an in-memory build in RANGE-partitioned single-column unique PK ascending order
+        // matching the leading ORDER BY key (with LIMIT and no DISTINCT), stream probe cells sequentially
+        // in partition order and cancel remaining scans as soon as `offset + limit` output rows are emitted.
+        let ordered_early_stop = spill.is_none()
+            && !sl.distinct
+            && sl.limit.is_some()
+            && left.schema.primary_key.len() == 1
+            && left.schema.partition.as_ref().is_some_and(|spec| {
+                matches!(&spec.strategy, PartitionStrategy::Range { column, .. }
+                    if column.eq_ignore_ascii_case(&left.schema.primary_key[0]))
+            })
+            && sl.order_by.first().is_some_and(|(col_name, desc)| {
+                !*desc && (col_name.eq_ignore_ascii_case(&left.schema.primary_key[0])
+                    || col_name.eq_ignore_ascii_case(&format!("{la}.{}", left.schema.primary_key[0])))
+            })
+            && sl.nulls_first.first().copied().flatten() != Some(false);
+        let (mut probe, left_has_staged_puts) = Input::new(self, left, left_scan, ts, pref, staged, ordered_early_stop)?;
+        if ordered_early_stop && !left_has_staged_puts && let Some(lim) = sl.limit {
+            op.set_ordered_cap(lim.saturating_add(sl.offset));
+        }
         if let Some(mut files) = spill {
             while let Some(page) = probe.next().await? { files.partition(&op, page, false).await?; }
             op = files.run(op).await?;
-        } else if !rows.is_empty() || outer {
+        } else {
             if rows.len() > 2048 {
                 // Phase E3: Offload large in-memory hash build & probe to the blocking thread pool.
                 let Input { mut rx, _driver } = probe;

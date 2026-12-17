@@ -159,11 +159,13 @@ impl Drop for PessimisticWaitGuard<'_> {
     }
 }
 
-pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>, AtomicUsize);
+pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>, AtomicUsize, AtomicU64);
 impl Default for CellLockTable { fn default() -> Self { Self::new() } }
 impl CellLockTable {
     def_fns! {
-        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default()), AtomicUsize::new(0)) }
+        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default()), AtomicUsize::new(0), AtomicU64::new(0)) }
+        #[inline] pub fn record_lock_release_lsn(&self, lsn: u64) { self.6.fetch_max(lsn, AR); }
+        #[inline] pub fn last_lock_release_lsn(&self) -> u64 { self.6.load(ACQ) }
         #[inline] fn wake_key_if_waiting(&self, k: &[u8]) { if self.5.load(ACQ) > 0 { self.4.lock().wake_key(k); } }
         #[inline] fn wake_all_if_waiting(&self) { if self.5.load(ACQ) > 0 { self.4.lock().wake_all(); } }
         fn latch_idx(k: &[u8]) -> usize { (fnv1a_64(k) as usize) & (TABLET_KEY_LATCH_SLOTS - 1) }

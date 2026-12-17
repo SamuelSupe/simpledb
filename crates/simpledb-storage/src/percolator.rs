@@ -119,18 +119,72 @@ impl PercolatorStorage {
             Ok(tg.len())
         }
         pub async fn mvcc_get(&self, t: Tid, b: Tbl, lk: &[u8], ts: u64) -> R<Option<B>> { Ok(self.mvcc_get_versioned(t, b, lk, ts).await?.map(|(_, v)| v)) }
+        pub async fn mvcc_get_dep(&self, t: Tid, b: Tbl, lk: &[u8], ts: u64) -> R<(Option<B>, Lsn)> {
+            let (opt, dep) = self.mvcc_get_versioned_dep(t, b, lk, ts).await?;
+            Ok((opt.map(|(_, v)| v), dep))
+        }
         pub async fn mvcc_get_versioned(&self, t: Tid, b: Tbl, k: &[u8], ts: u64) -> R<Option<(u64, B)>> {
-            when!(let Some(l) = self.1.record_read_and_check_lock_parts(t, b, k, ts) => return Err(locked_err(&l))); let pfx = wk_pfx(t, b, k);
+            Ok(self.mvcc_get_versioned_dep(t, b, k, ts).await?.0)
+        }
+        /// Single-key MVCC read returning `(value, exact_dep_lsn)` where `exact_dep_lsn` is the
+        /// highest physical LSN among every storage record that influenced this lookup (CF_WRITE
+        /// entries visited including tombstones/rollbacks, CF_DEFAULT data ref, 2PC lock releases,
+        /// and catalog/cluster metadata), allowing Primary reads to avoid waiting on unrelated
+        /// concurrent 1PC sync writes to other keys on the same Cell.
+        pub async fn mvcc_get_versioned_dep(&self, t: Tid, b: Tbl, k: &[u8], ts: u64) -> R<(Option<(u64, B)>, Lsn)> {
+            let mut dep = self.1.last_lock_release_lsn()
+                .max(self.0.catalog_meta_lsn())
+                .max(self.0.cluster_meta_lsn());
+            when!(let Some(l) = self.1.record_read_and_check_lock_parts(t, b, k, ts) => return Err(locked_err(&l)));
+            let pfx = wk_pfx(t, b, k);
             let mut sk = bytes::BytesMut::with_capacity(pfx.len() + 8); sk.extend_from_slice(&pfx);
             sk.extend_from_slice(&(!ts).to_be_bytes()); let (sc, sk, ek) = (self.sc(t), sk.freeze(), prefix_end_ok(&pfx)?);
-            let (cts, w) = some_or!(self.first_write(&sc, &sk, &ek, |c, w| (c <= ts && !matches!(w.kind, Wk::Rollback | Wk::Lock)).then_some(true)).await? => return Ok(None));
+            let (hit, w_lsn) = self.first_write_with_lsn(&sc, &sk, &ek, |c, w| (c <= ts && !matches!(w.kind, Wk::Rollback | Wk::Lock)).then_some(true)).await?;
+            dep = dep.max(w_lsn);
+            let (cts, w) = some_or!(hit => return Ok((None, dep)));
             match w.kind {
-                Wk::PutInline(v) => Ok(Some((cts, v))), Wk::PutDataRef => {
-                    let value = sc.get(&dk_key(t, b, k, w.start_ts), self.0.visible_lsn()).await?;
-                    Ok(Some((cts, self.required_data(value, ts, w.start_ts)?)))
+                Wk::PutInline(v) => Ok((Some((cts, v)), dep)),
+                Wk::PutDataRef => {
+                    let value = sc.get_with_ts(&dk_key(t, b, k, w.start_ts), self.0.visible_lsn()).await?;
+                    if let Some((d_lsn, _)) = &value { dep = dep.max(*d_lsn); }
+                    Ok((Some((cts, self.required_data(value.map(|(_, v)| v), ts, w.start_ts)?)), dep))
                 }
-                Wk::Delete | Wk::Rollback | Wk::Lock => Ok(None),
+                Wk::Delete | Wk::Rollback | Wk::Lock => Ok((None, dep)),
             }
+        }
+        /// Batched MVCC point lookup for ordered secondary index lookups: checks locks across all
+        /// keys up front, resolves write records, and batches `CF_DEFAULT` `PutDataRef` fetches.
+        pub async fn mvcc_multi_get(&self, t: Tid, b: Tbl, lks: &[B], ts: u64) -> R<Vec<Option<B>>> {
+            ret_if!(lks.is_empty(), Ok(Vec::new()));
+            let sc = self.sc(t);
+            let mut slots: Vec<Option<Result<B, u64>>> = Vec::with_capacity(lks.len());
+            let mut data_keys: Vec<(usize, B, u64)> = Vec::new();
+            for (idx, lk) in lks.iter().enumerate() {
+                when!(let Some(l) = self.1.record_read_and_check_lock_parts(t, b, lk, ts) => return Err(locked_err(&l)));
+                let pfx = wk_pfx(t, b, lk);
+                let mut sk = bytes::BytesMut::with_capacity(pfx.len() + 8);
+                sk.extend_from_slice(&pfx);
+                sk.extend_from_slice(&(!ts).to_be_bytes());
+                let ek = prefix_end_ok(&pfx)?;
+                let hit = self.first_write(&sc, &sk, &ek, |c, w| (c <= ts && !matches!(w.kind, Wk::Rollback | Wk::Lock)).then_some(true)).await?;
+                match hit.map(|(_, w)| w) {
+                    Some(Mw { kind: Wk::PutInline(v), .. }) => slots.push(Some(Ok(v))),
+                    Some(Mw { kind: Wk::PutDataRef, start_ts, .. }) => {
+                        data_keys.push((idx, dk_key(t, b, lk, start_ts), start_ts));
+                        slots.push(Some(Err(start_ts)));
+                    }
+                    _ => slots.push(None),
+                }
+            }
+            if !data_keys.is_empty() {
+                let rks: Vec<B> = data_keys.iter().map(|(_, dk, _)| dk.clone()).collect();
+                let fetched = sc.multi_get(&rks, self.0.visible_lsn()).await?;
+                if fetched.len() != data_keys.len() { return Err(cor("MVCC multi_get data batch length mismatch")); }
+                for ((slot_idx, _, start_ts), val) in data_keys.into_iter().zip(fetched) {
+                    slots[slot_idx] = Some(Ok(self.required_data(val, ts, start_ts)?));
+                }
+            }
+            Ok(slots.into_iter().map(|s| s.and_then(|r| r.ok())).collect())
         }
         fn stage_locks(&self, (t, b): (Tid, Tbl), s: u64, ms: &[Pm], mut mk: impl FnMut(&Pm) -> Ml) -> R<(LockInsertGuard, Vec<(B, u8)>)> {
             let (mut g, mut out) = (LockInsertGuard::new(self.1.clone(), s), Vec::with_capacity(ms.len())); for m in ms {
@@ -159,10 +213,16 @@ impl PercolatorStorage {
         }
     }
     async fn first_write<P: Fn(u64, &Mw) -> Option<bool> + Send + Sync>(&self, sc: &Tss, s: &[u8], e: &[u8], pred: P) -> R<Option<(u64, Mw)>> {
-        let mut found = None; sc.visit_puts(s, e, self.0.visible_lsn(), &mut |k, v| {
+        Ok(self.first_write_with_lsn(sc, s, e, pred).await?.0)
+    }
+    async fn first_write_with_lsn<P: Fn(u64, &Mw) -> Option<bool> + Send + Sync>(&self, sc: &Tss, s: &[u8], e: &[u8], pred: P) -> R<(Option<(u64, Mw)>, Lsn)> {
+        let (mut found, mut max_lsn) = (None, 0u64);
+        sc.visit_puts_with_lsn(s, e, self.0.visible_lsn(), &mut |k, v, kts| {
+            max_lsn = max_lsn.max(kts);
             let (_, cts) = some_or!(wk_parts(k) => return Ok(true)); let w = Mw::decode_bytes(v)?;
             Ok(match pred(cts, &w) { Some(true) => { found = Some((cts, w)); false } Some(false) => false, None => true })
-        }).await?; Ok(found)
+        }).await?;
+        Ok((found, max_lsn))
     }
     async fn visit_writes<F: FnMut(&[u8], u64, Mw, &mut bool) -> R<bool> + Send>(
         &self, sc: &Tss, s: &[u8], e: &[u8], (snap, hi): (u64, u64), mut on: F,

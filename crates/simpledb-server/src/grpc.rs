@@ -1,6 +1,6 @@
 //! Multiplexed `tonic` gRPC internal services sharing the node's HTTP/2 `--listen` port.
 use crate::internal_dist::wire::{DistRpcReq, DistRpcResp, TableTarget};
-use crate::internal_dist::{MAX_DIST_RPC_BYTES, bincode_decode_rpc, chk_gc_sp, execute_dist_rpc, load_generation_rows, resolve_tbl, resolve_tenant, scan_row_page, verify_internal_token};
+use crate::internal_dist::{MAX_DIST_RPC_BYTES, bincode_decode_rpc, chk_gc_sp, execute_dist_rpc, load_generation_rows, resolve_tbl, resolve_tenant, scan_row_page_bounded, verify_internal_token};
 use crate::server::AppState;
 use crate::tls::wait_shutdown;
 use bincode::Options as _;
@@ -121,7 +121,11 @@ impl DistDataService for DistDataSvc {
                         if live_schema.table_id != schema.table_id || live_schema.schema_version != schema.schema_version {
                             return Err(DbError::WriteConflict("schema changed during scan_stream".into()));
                         }
-                        scan_row_page(store, &schema, ten.tenant_id, rts, cursor.clone(), None, None).await?
+                        let (pk_range, needed_mask) = match compiled_join {
+                            Some(ref cj) => (cj.pk_range(), cj.needed_mask()),
+                            None => (None, None),
+                        };
+                        scan_row_page_bounded(store, &schema, ten.tenant_id, rts, cursor.clone(), pk_range, needed_mask, None).await?
                     };
                     let filtered = match compiled_join { Some(ref cj) => cj.apply(page)?, None => page };
                     if let Some(ref nk) = next { last_key = nk.clone(); }

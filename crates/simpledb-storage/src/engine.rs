@@ -38,6 +38,7 @@ type Pt<'a> = PointLookup<'a>;
 type KvVec = R<Vec<(B, B)>>;
 type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>;
 type VisFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B) -> R<bool> + Send);
+type VisLsnFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B, Lsn) -> R<bool> + Send);
 pub type ElrReleaseFn = Box<dyn FnOnce() + Send>;
 struct ElrGuard(Option<ElrReleaseFn>);
 impl ElrGuard { fn fire(&mut self) { when!(let Some(f) = self.0.take() => f()); } }
@@ -157,6 +158,9 @@ define_storage_engine! {
             for (k, v) in self.scan_raw(s, e, ts).await? { ret_if!(!f(&k, &v)?, Ok(())); }
             Ok(())
         }
+        async fn visit_raw_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
+            self.visit_raw_puts(s, e, ts, &mut |k, v| f(k, v, ts)).await
+        }
         async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> KvVec;
         async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: usize) -> KvVec {
             let mut out = self.scan_raw(s, e, ts).await?; out.truncate(lim); Ok(out)
@@ -232,6 +236,7 @@ impl TenantScopedStorage {
         scan_budgeted(mr: usize, mb: usize) [mr == 0 => ScanPage::default()] => scan_raw_budgeted : ScanPage;
         scan_ordered(l: Option<usize>, rev: bool) [l == Some(0) => vec![]] => scan_raw_ordered : Vec<(B, B)>;
         visit_puts(f: VisFn<'_>) [false => ()] => visit_raw_puts : ();
+        visit_puts_with_lsn(f: VisLsnFn<'_>) [false => ()] => visit_raw_puts_with_lsn : ();
     }
     tenant_fwd! { commit commit_ops() => commit_batch; }
     tenant_fwd! {
@@ -367,13 +372,17 @@ def_fns! {
         }
     }
     fn replay_wal_lock_ops(locks: &CellLockTable, seg: &WalSegment) {
-        for op in seg.records.iter().flat_map(|r| &r.ops) {
-            if is_mvcc_lock_key(op.key()) {
-                locks.apply_wal_lock_op(op.key(), pick!(let WriteOp::Put { value, .. } = op => Some(value) ; None));
-            } else if let WriteOp::Put { key, value } = op && value.len() >= 8 && let Ok((tid, tbl, lk, _)) = decode_mvcc_write_key(key)
-            {
-                let sts = u64::from_le_bytes(value[..8].try_into().unwrap()); let lock_k = encode_mvcc_lock_key(tid, tbl, &lk);
-                locks.remove_unpersisted_if_owned((tid, tbl), &lock_k, sts);
+        for rec in &seg.records {
+            for op in &rec.ops {
+                if is_mvcc_lock_key(op.key()) {
+                    let is_del = matches!(op, WriteOp::Delete { .. });
+                    locks.apply_wal_lock_op(op.key(), pick!(let WriteOp::Put { value, .. } = op => Some(value) ; None));
+                    if is_del { locks.record_lock_release_lsn(rec.commit_ts); }
+                } else if let WriteOp::Put { key, value } = op && value.len() >= 8 && let Ok((tid, tbl, lk, _)) = decode_mvcc_write_key(key)
+                {
+                    let sts = u64::from_le_bytes(value[..8].try_into().unwrap()); let lock_k = encode_mvcc_lock_key(tid, tbl, &lk);
+                    locks.remove_unpersisted_if_owned((tid, tbl), &lock_k, sts);
+                }
             }
         }
     }
@@ -468,6 +477,9 @@ impl LsmCore {
         }
         async fn visit_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisFn<'_>) -> R<()> {
             self.visit_entries((s, e, None, ts), |uk, v| pick!(let Ev::Put(b) = v => f(uk, b) ; Ok(true))).await
+        }
+        async fn visit_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
+            self.visit_entries_lsn((s, e, None, ts), |uk, v, kts| pick!(let Ev::Put(b) = v => f(uk, b, kts) ; Ok(true))).await
         }
         fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 {
             ret_if!(s >= e, 0); let g = self.state.read();
@@ -676,14 +688,20 @@ impl LsmCore {
         Ok(srcs)
     }
     def_fns! {
-        async fn visit_entries(&self, rng: (&[u8], &[u8], Option<Lsn>, Lsn), on: impl FnMut(&[u8], &Ev) -> R<bool>) -> R<()> {
-            ret_if!(rng.0 >= rng.1 || rng.2.is_some_and(|a| a >= rng.3), Ok(())); let snap = self.snap_read(rng.3, rng.2)?;
-            self.visit_entries_snap(snap, rng, on).await
+        async fn visit_entries(&self, rng: (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev) -> R<bool>) -> R<()> {
+            self.visit_entries_lsn(rng, |uk, v, _| on(uk, v)).await
         }
-        async fn visit_entries_snap(&self, (mems, m): ReadSnap, (s, e, after, ts): (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev) -> R<bool>) -> R<()> {
+        async fn visit_entries_lsn(&self, rng: (&[u8], &[u8], Option<Lsn>, Lsn), on: impl FnMut(&[u8], &Ev, Lsn) -> R<bool>) -> R<()> {
+            ret_if!(rng.0 >= rng.1 || rng.2.is_some_and(|a| a >= rng.3), Ok(())); let snap = self.snap_read(rng.3, rng.2)?;
+            self.visit_entries_snap_lsn(snap, rng, on).await
+        }
+        async fn visit_entries_snap(&self, snap: ReadSnap, rng: (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev) -> R<bool>) -> R<()> {
+            self.visit_entries_snap_lsn(snap, rng, |uk, v, _| on(uk, v)).await
+        }
+        async fn visit_entries_snap_lsn(&self, (mems, m): ReadSnap, (s, e, after, ts): (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev, Lsn) -> R<bool>) -> R<()> {
             ret_if!(s >= e || after.is_some_and(|a| a >= ts), Ok(())); let (eager, groups, total) = Self::collect_ssts(&m, s, e, after, ts);
             let skip = |uk: &[u8], t: Lsn| after.is_some_and(|x| t <= x) || is_dropped(&m.dropped_tenants, uk, ts);
-            when!(mems.len() == 1 && total == 0 => return mems[0].visit_visible_filtered(s, e, ts, skip, |r, l, _, v| on(&r[..l], v)));
+            when!(mems.len() == 1 && total == 0 => return mems[0].visit_visible_filtered(s, e, ts, skip, |r, l, kts, v| on(&r[..l], v, kts)));
             let (st, ca) = (&self.store, &self.cache); let mut srcs = self.open_range_sources(mems, &m, (eager, groups), (s, e, false),
                 |mt| MergeSource::Mem(mt.cursor_range(s, e)),
                 |mat, sm| MergeSource::Sst(Box::new(SstCursor::concat(st.clone(), ca.clone(), sm, mat, Some((s, e))))),
@@ -697,7 +715,7 @@ impl LsmCore {
                 }
                 if let Some((ik, val)) = srcs[idx].peek() {
                     let (uk, kts) = decode_mvcc_key(ik)?; if !has || uk != last.as_slice() {
-                        last.clear(); last.extend_from_slice(uk); has = true; ret_if!(!skip(&last, kts) && !on(&last, val)?, Ok(()));
+                        last.clear(); last.extend_from_slice(uk); has = true; ret_if!(!skip(&last, kts) && !on(&last, val, kts)?, Ok(()));
                     }
                 }
                 let alive = match srcs[idx].try_advance_in_mem(ts, Some(&last)) { Some(r) => r?, None => srcs[idx].seek_next_visible(ts, Some(&last), false).await? };
@@ -1545,6 +1563,9 @@ impl_storage_engine! {
         async fn visit_raw_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisFn<'_>) -> R<()> {
             self.inner.check_unfenced()?; self.inner.core.visit_puts(s, e, ts, f).await?; self.inner.check_unfenced()
         }
+        async fn visit_raw_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
+            self.inner.check_unfenced()?; self.inner.core.visit_puts_with_lsn(s, e, ts, f).await?; self.inner.check_unfenced()
+        }
         async fn wait_for_lsn(&self, min_lsn: Lsn, _t: Duration) -> R<Lsn> {
             self.inner.check_unfenced()?; let cur = self.visible_lsn();
             bail_if!(min_lsn > cur, E::ReplicaStale { local_lsn: cur, required_lsn: min_lsn }); Ok(cur)
@@ -1830,6 +1851,14 @@ impl_storage_engine! {
             let mut emitted = false; match self.core.visit_puts(s, e, ts, &mut |k, v| { emitted = true; f(k, v) }).await {
                 Err(E::Storage(_)) if !emitted && ts >= self.min_retained_gc_ts() => {
                     let _ = self.sync_once().await; self.core.visit_puts(s, e, ts, f).await
+                }
+                other => other,
+            }
+        }
+        async fn visit_raw_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
+            let mut emitted = false; match self.core.visit_puts_with_lsn(s, e, ts, &mut |k, v, kts| { emitted = true; f(k, v, kts) }).await {
+                Err(E::Storage(_)) if !emitted && ts >= self.min_retained_gc_ts() => {
+                    let _ = self.sync_once().await; self.core.visit_puts_with_lsn(s, e, ts, f).await
                 }
                 other => other,
             }

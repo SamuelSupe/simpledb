@@ -275,17 +275,18 @@ impl CatalogSnapshot {
         }
     }
 }
-/// Atomic `Arc<CatalogSnapshot>` snapshot cache (zero blackout, zero alloc, O(1) tenant/db checks & refresh skip).
+/// In-place mutable `RwLock<CatalogSnapshot>` cache (O(1) incremental updates with zero CoW
+/// HashMap clones, O(1) tenant/db checks & refresh skip).
 pub struct GlobalCatalogCache {
-    update: tokio::sync::Mutex<()>, store: Arc<dyn GlobalCatalogStore>, snap: RwLock<Arc<CatalogSnapshot>>, version: AtomicU64,
+    update: tokio::sync::Mutex<()>, store: Arc<dyn GlobalCatalogStore>, snap: RwLock<CatalogSnapshot>, version: AtomicU64,
     snap_gen: AtomicU64,
 }
 impl GlobalCatalogCache {
     pub fn new(store: Arc<dyn GlobalCatalogStore>) -> Arc<Self> {
-        Arc::new(Self { store, update: Default::default(), snap: RwLock::new(Arc::default()), version: AtomicU64::new(0), snap_gen: AtomicU64::new(0) })
+        Arc::new(Self { store, update: Default::default(), snap: RwLock::new(CatalogSnapshot::default()), version: AtomicU64::new(0), snap_gen: AtomicU64::new(0) })
     }
     fn patch_snap(&self, ver: Option<u64>, f: impl FnOnce(&mut CatalogSnapshot)) {
-        let mut g = self.snap.write(); let mut next = (**g).clone(); f(&mut next); *g = Arc::new(next);
+        let mut g = self.snap.write(); f(&mut g);
         self.snap_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(v) = ver { let _ = self.version.compare_exchange(v.saturating_sub(1), v, Ordering::AcqRel, Ordering::Acquire); }
     }
@@ -308,7 +309,7 @@ impl GlobalCatalogCache {
             if snap_ver < cur {
                 return Ok(cur);
             }
-            *g = Arc::new(CatalogSnapshot::from_tables(tables));
+            *g = CatalogSnapshot::from_tables(tables);
             self.snap_gen.fetch_add(1, Ordering::AcqRel);
             self.version.store(snap_ver, Ordering::Release);
             Ok(snap_ver)
@@ -345,11 +346,11 @@ impl GlobalCatalogCache {
         if max_ver < self.version.load(Ordering::Acquire) {
             return;
         }
-        *g = Arc::new(next);
+        *g = next;
         self.snap_gen.fetch_add(1, Ordering::AcqRel);
         self.version.store(max_ver, Ordering::Release);
     }
-    /// O(1) incremental table PUT from etcd Watch stream (rejects stale versions for same table_id).
+    /// O(1) incremental table PUT from etcd Watch stream (zero CoW clone; rejects stale versions).
     pub fn apply_incremental_put(&self, meta: GlobalTableMeta) {
         let key = fmt_key(&meta.tenant_slug, &meta.db_name, &meta.schema.name); let ver = meta.schema_version;
         let mut g = self.snap.write();
@@ -359,21 +360,21 @@ impl GlobalCatalogCache {
         {
             return;
         }
-        let arc = Arc::new(meta); let mut next = (**g).clone(); next.insert(key, arc);
-        *g = Arc::new(next); self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.fetch_max(ver, Ordering::AcqRel);
+        g.insert(key, Arc::new(meta));
+        self.snap_gen.fetch_add(1, Ordering::AcqRel); self.version.fetch_max(ver, Ordering::AcqRel);
     }
     /// O(1) incremental table DELETE using the `{enc_t}/{enc_d}/{enc_tbl}` etcd suffix.
     pub fn apply_incremental_delete_suffix(&self, suffix: &str) -> bool {
         let mut parts = suffix.splitn(3, '/'); let (Some(t), Some(d), Some(tbl)) = (parts.next(), parts.next(), parts.next()) else { return false; };
-        let key = format!("{t}\x1f{d}\x1f{tbl}"); let mut g = self.snap.write(); if !g.tables.contains_key(&key) { return false; }
-        let mut next = (**g).clone(); let removed = next.remove(&key); *g = Arc::new(next);
+        let key = format!("{t}\x1f{d}\x1f{tbl}"); let mut g = self.snap.write();
+        let removed = g.remove(&key);
         if removed { self.snap_gen.fetch_add(1, Ordering::AcqRel); }
         removed
     }
     /// O(1) incremental table DELETE by logical identifiers.
     pub fn apply_incremental_delete(&self, t: &str, d: &str, tbl: &str) -> bool {
-        let key = fmt_key(t, d, tbl); let mut g = self.snap.write(); if !g.tables.contains_key(&key) { return false; }
-        let mut next = (**g).clone(); let removed = next.remove(&key); *g = Arc::new(next);
+        let key = fmt_key(t, d, tbl); let mut g = self.snap.write();
+        let removed = g.remove(&key);
         if removed { self.snap_gen.fetch_add(1, Ordering::AcqRel); }
         removed
     }
@@ -385,7 +386,7 @@ impl GlobalCatalogCache {
         { return false; }
         let mut updated = (**existing).clone(); updated.partition_epoch = route.partition_epoch;
         updated.schema.partition = route.partition; updated.schema_version = updated.schema_version.max(route.schema_version);
-        updated.updated_at_ms = route.updated_at_ms; let mut next = (**g).clone(); next.insert(key, Arc::new(updated)); *g = Arc::new(next);
+        updated.updated_at_ms = route.updated_at_ms; g.insert(key, Arc::new(updated));
         self.snap_gen.fetch_add(1, Ordering::AcqRel);
         self.version.fetch_max(route.schema_version, Ordering::AcqRel); true
     }

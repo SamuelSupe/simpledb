@@ -109,17 +109,32 @@ fn input_result<T>(result: Result<T, simpledb_common::error::InputError>, succes
 }
 pub(crate) async fn scan_row_page(
     eng: &Arc<dyn StorageEngine>, schema: &TableSchema, tid: TenantId, rts: u64,
-    after: Option<Bytes>, needed: Option<&[bool]>, mut weights: Option<&mut HashMap<u32, u64>>,
+    after: Option<Bytes>, needed: Option<&[bool]>, weights: Option<&mut HashMap<u32, u64>>,
+) -> DbResult<(Vec<Row>, Option<Bytes>)> {
+    scan_row_page_bounded(eng, schema, tid, rts, after, None, needed, weights).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_row_page_bounded(
+    eng: &Arc<dyn StorageEngine>, schema: &TableSchema, tid: TenantId, rts: u64,
+    after: Option<Bytes>, pk_range: Option<(&Bytes, &Bytes)>, needed: Option<&[bool]>, mut weights: Option<&mut HashMap<u32, u64>>,
 ) -> DbResult<(Vec<Row>, Option<Bytes>)> {
     const PAGE_BYTES: u64 = 2 << 20;
     const PAGE_ROWS: usize = 512;
     let table = schema.table_id; let prefix = codec::encode_mvcc_write_subtag_prefix(tid, table, codec::MVCC_SUBTAG_ROW);
-    let end = codec::prefix_end(&prefix).ok_or_else(|| cor_err("invalid row prefix"))?;
-    // Resume past all versions of the last logical row, including older puts below tombstones.
-    let start = if let Some(key) = after {
+    let mut end = codec::prefix_end(&prefix).ok_or_else(|| cor_err("invalid row prefix"))?;
+    let mut start = if let Some(key) = after {
         bail_if!(key.first() != Some(&codec::MVCC_SUBTAG_ROW), sem_err("invalid row cursor"));
         codec::prefix_end(&codec::encode_mvcc_write_key_prefix(tid, table, &key)).ok_or_else(|| sem_err("invalid row cursor"))?
-    } else { prefix }; let mut rows = Vec::new(); let mut size = 0u64; let mut last = Vec::new();
+    } else { prefix };
+    if let Some((lo_lk, hi_lk)) = pk_range {
+        if lo_lk >= hi_lk { return Ok((Vec::new(), None)); }
+        let wk_lo = codec::encode_mvcc_write_key_prefix(tid, table, lo_lk);
+        let wk_hi = codec::encode_mvcc_write_key_prefix(tid, table, hi_lk);
+        if wk_lo > start { start = wk_lo; }
+        if wk_hi < end { end = wk_hi; }
+    }
+    if start >= end { return Ok((Vec::new(), None)); }
+    let mut rows = Vec::new(); let mut size = 0u64; let mut last = Vec::new();
     let mut more = false; PercolatorStorage::new(eng.clone()).mvcc_visit_puts(tid, table, &start, &end, rts, |key, raw| {
             let row = dist_cell::decode_row_inline_pruned(schema, raw, needed)?;
             size = size.saturating_add(simpledb_sql::qos::approx_row_bytes(&row));
@@ -321,50 +336,53 @@ afns! {
         store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(min_c.saturating_sub(1));
         input_result(PercolatorStorage::new(store.clone()).commit_local_inputs(ten.tenant_id, sts, batches, &c_ts).await, |cts| DistRpcResp::Ok(cts, cts))
     }
-    async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<DistRpcResp> {
+    async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<(DistRpcResp, Option<Lsn>)> {
         let eng = rt.sql.storage(); match op {
             DistReadOp::PartialAgg(tbl, plan, ov) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                Ok(DistRpcResp::PartialAgg(simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov), b).await?))
+                Ok((DistRpcResp::PartialAgg(simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov), b).await?), None))
             }
             DistReadOp::IndexOwners(tbl, pfx, n, uniq) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
-                Ok(DistRpcResp::Rows(vec![], dist_cell::scan_index_owners(eng, &s, t.tenant_id, &pfx, n, uniq, rts).await?))
+                Ok((DistRpcResp::Rows(vec![], dist_cell::scan_index_owners(eng, &s, t.tenant_id, &pfx, n, uniq, rts).await?), None))
             }
             DistReadOp::SelectKeys(tbl, sql, ps, ks) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                Ok(rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &HashMap::new(), Some(ks), b).await?))
+                Ok((rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &HashMap::new(), Some(ks), b).await?), None))
             }
             DistReadOp::Select(tbl, sql, ps, ov) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                Ok(rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &overlay_map(&ov), None, b).await?))
+                let (out, dep) = dist_cell::select_with_keys_budgeted_dep(eng, &s, t.tenant_id, &sql, &ps, rts, &overlay_map(&ov), None, b).await?;
+                Ok((rows_resp(out), dep))
             }
             DistReadOp::ColocatedJoin(lt, rt_n, sql, ps) => {
                 let ((t, ls), (_, rs)) = (resolve_tbl(rt, &lt).await?, resolve_tbl(rt, &rt_n).await?);
                 let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)
+                Ok((input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)?, None))
             }
             DistReadOp::ScanAllRows(tbl) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 let rows = dist_cell::scan_all_partition_rows_budgeted(eng, &s, t.tenant_id, rts, b).await?;
-                let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect(); Ok(DistRpcResp::Rows(cols, rows))
+                let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect(); Ok((DistRpcResp::Rows(cols, rows), None))
             }
             DistReadOp::JoinPage(tbl, after, scan) => {
-                let (t, s) = resolve_tbl(rt, &tbl).await?; let (rows, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, None, None).await?;
-                Ok(DistRpcResp::RowPage(scan.apply(&s, rows)?, next))
+                let (t, s) = resolve_tbl(rt, &tbl).await?;
+                let compiled = scan.compile(&s)?;
+                let (rows, next) = scan_row_page_bounded(eng, &s, t.tenant_id, rts, after, compiled.pk_range(), compiled.needed_mask(), None).await?;
+                Ok((DistRpcResp::RowPage(compiled.apply(rows)?, next), None))
             }
             DistReadOp::ScanPage(tbl, after, projection) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 if let Some(ref keep) = projection { bail_if!(keep.len() != s.columns.len(), sem_err("invalid projection")); }
                 let (rows, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, projection.as_deref(), None).await?;
-                Ok(DistRpcResp::RowPage(rows, next))
+                Ok((DistRpcResp::RowPage(rows, next), None))
             }
             DistReadOp::PartitionWeights(tbl, after) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?; let mut weights = HashMap::new();
                 let (_, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, None, Some(&mut weights)).await?;
-                Ok(DistRpcResp::PartitionWeights(weights.into_iter().collect(), next))
+                Ok((DistRpcResp::PartitionWeights(weights.into_iter().collect(), next), None))
             }
             DistReadOp::ScanUnpartTable(tbl) => {
                 let ten = resolve_tenant(rt, &tenant).await?; let snap = rt.sql.txn_manager().pin_read_snapshot();
@@ -372,7 +390,7 @@ afns! {
                     .get_table_arc_at(ten.tenant_id, &db, &tbl, None, Some(snap_lsn)).await?.ok_or_else(|| DbError::TableNotFound(tbl.clone()))?;
                 let mut opts = unpart_opts(db); opts.as_of_lsn = Some(snap_lsn); let o = rt.sql
                     .execute(&ten, opts, &format!("SELECT * FROM {}", quote_ident(&tbl)), &[]).await?;
-                Ok(DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows))
+                Ok((DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows), None))
             }
         }
     }
@@ -655,8 +673,10 @@ afns! {
                     }
                     let cur = store.safe_ts(); bail_if!(cur < rts, DbError::ReplicaStale { local_lsn: cur, required_lsn: rts });
                 }
-                chk_gc_sp(store.as_ref(), rts)?; let resp = dispatch_read_op(&rt, tenant, db, rts, op).await?; if rt.role == NodeRole::Primary {
-                    rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?;
+                chk_gc_sp(store.as_ref(), rts)?; let (resp, exact_dep_lsn) = dispatch_read_op(&rt, tenant, db, rts, op).await?; if rt.role == NodeRole::Primary {
+                    rt.control.persist_read_ts_floor(store.as_ref(), rts).await?;
+                    let wait_lsn = exact_dep_lsn.unwrap_or_else(|| store.visible_lsn());
+                    store.ensure_external_read_durable(wait_lsn).await?;
                 }
                 Ok(resp)
             }
