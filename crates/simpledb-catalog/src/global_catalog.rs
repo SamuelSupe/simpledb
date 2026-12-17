@@ -75,7 +75,7 @@ pub trait GlobalCatalogStore: Send + Sync {
     async fn remove_s3_sst_ref(&self, ref_id: &str, cell_id: &str) -> DbResult<usize>;
 }
 /// SEC-V20-7: Percent-escape delimiter/path characters (`%`, `/`, `\x1f`, `\0`).
-fn enc_seg(s: &str) -> String {
+pub(crate) fn enc_seg(s: &str) -> String {
     let mut out = String::with_capacity(s.len()); for b in s.bytes().map(|b| b.to_ascii_lowercase()) {
         match b {
             b'%' => out.push_str("%25"), b'/' => out.push_str("%2f"), 0x1f => out.push_str("%1f"), 0x00 => out.push_str("%00"),
@@ -163,16 +163,45 @@ impl_gc_store! { MemoryGlobalCatalog; self;
 }
 #[path = "etcd_access.rs"]
 mod etcd_access;
+pub(crate) use etcd_access::route_from_meta;
 #[path = "managed_storage.rs"]
 mod managed_storage;
+pub use managed_storage::ManagedBindingIdentity;
+pub(crate) use managed_storage::{build_restored_binding_json, build_stream_marker_json};
 #[path = "managed_ops.rs"]
 mod managed_ops;
 pub use managed_ops::{ManagedSnapshot, PublishedLeader};
-pub struct EtcdGlobalCatalog { lease: tokio::sync::Mutex<Option<(i64, std::time::Instant)>>, client: simpledb_common::etcd::Members, base: String }
+pub struct EtcdGlobalCatalog {
+    lease: tokio::sync::Mutex<Option<(i64, std::time::Instant)>>,
+    client: simpledb_common::etcd::Members,
+    base: String,
+    dr: std::sync::OnceLock<(Arc<crate::dr_meta::DrMetaStore>, u64)>,
+}
 impl EtcdGlobalCatalog {
     pub async fn connect(cfg: &simpledb_common::config::EtcdConfig) -> DbResult<Arc<Self>> {
         let client = simpledb_common::etcd::Members::connect(cfg, "schema_version").await?;
-        Ok(Arc::new(Self { client, lease: Default::default(), base: format!("{}/_global", cfg.prefix.trim_end_matches('/')) }))
+        Ok(Arc::new(Self {
+            client,
+            lease: Default::default(),
+            base: format!("{}/_global", cfg.prefix.trim_end_matches('/')),
+            dr: std::sync::OnceLock::new(),
+        }))
+    }
+    pub fn configure_dr(&self, store: Arc<crate::dr_meta::DrMetaStore>, generation: u64) {
+        let _ = self.dr.set((store, generation));
+    }
+    pub fn dr_meta(&self) -> Option<(Arc<crate::dr_meta::DrMetaStore>, u64)> {
+        self.dr.get().cloned()
+    }
+    pub(crate) async fn record_dr(&self, op: simpledb_common::dr::DrMetaOp) -> DbResult<()> {
+        if let Some((store, g)) = self.dr.get() {
+            if store.is_strict() {
+                store.append_meta_op(*g, op).await?;
+            } else if let Err(e) = store.append_meta_op(*g, op).await {
+                eprintln!("[simpledb-catalog] async DR meta/log append failed: {e}");
+            }
+        }
+        Ok(())
     }
     m_fns! { self;
         fn k(s: &str) -> String => format!("{}/{s}", self.base);
@@ -221,16 +250,53 @@ impl EtcdGlobalCatalog {
 }
 impl_gc_store! { EtcdGlobalCatalog; self;
     schema_version() -> u64 => Ok(self.get_raw(&self.k("schema_version"), false).await?.first().map_or(0, |b| parse_u64(b)));
-    alloc_global_table_id() -> TableId => self.cas(&self.k("next_table_id"), |c| { let n = c.map_or(0, parse_u64).max(1 << 31).checked_add(1).filter(|&v| v <= u32::MAX as u64).ok_or_else(|| DbError::DataOutOfRange("distributed table ID overflow".into()))?; Ok((Some(n.to_string().into_bytes()), n as TableId)) }).await;
+    alloc_global_table_id() -> TableId => {
+        let id = self.cas(&self.k("next_table_id"), |c| { let n = c.map_or(0, parse_u64).max(1 << 31).checked_add(1).filter(|&v| v <= u32::MAX as u64).ok_or_else(|| DbError::DataOutOfRange("distributed table ID overflow".into()))?; Ok((Some(n.to_string().into_bytes()), n as TableId)) }).await?;
+        self.record_dr(simpledb_common::dr::DrMetaOp::TableIdFloor { next_table_id: id }).await?;
+        Ok(id)
+    };
     get_table(t: &str, d: &str, tbl: &str) -> Option<GlobalTableMeta> => Ok(self.published_tables(self.tk(t, d, tbl), false).await?.pop());
     list_all_tables() -> Vec<GlobalTableMeta> => self.published_tables(self.k("tables/"), true).await;
     snapshot() -> (u64, Vec<GlobalTableMeta>) => self.published_tables_with_version(self.k("tables/"), true).await;
-    upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => { let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name); let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into()); Ok(self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap()) };
-    delete_table(t: &str, d: &str, tbl: &str) -> bool => { let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}")); Ok(self.mutate_table_cas(&tk, true, err, |_| Ok((TxnOp::delete(tk.as_str(), None), ()))).await?.is_some()) };
+    upsert_table(m: GlobalTableMeta) -> GlobalTableMeta => {
+        let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name);
+        let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into());
+        let saved = self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap();
+        self.record_dr(simpledb_common::dr::DrMetaOp::TableUpserted {
+            tenant: saved.tenant_slug.clone(),
+            db: saved.db_name.clone(),
+            table: saved.schema.name.clone(),
+            schema_version: saved.schema_version,
+            meta_json: enc_json(&saved)?,
+        }).await?;
+        Ok(saved)
+    };
+    delete_table(t: &str, d: &str, tbl: &str) -> bool => {
+        let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}"));
+        let deleted = self.mutate_table_cas(&tk, true, err, |v| Ok((TxnOp::delete(tk.as_str(), None), v))).await?;
+        if let Some(sv) = deleted {
+            self.record_dr(simpledb_common::dr::DrMetaOp::TableDeleted {
+                tenant: t.to_owned(), db: d.to_owned(), table: tbl.to_owned(), schema_version: sv,
+            }).await?;
+            Ok(true)
+        } else { Ok(false) }
+    };
     get_gc_safepoint() -> GlobalGcSafePoint => Ok(self.get_raw(&self.k("gc/safepoint"), false).await?.first().and_then(|b| dec_json(b).ok()).unwrap_or_default());
-    advance_gc_safepoint(ts: u64) -> GlobalGcSafePoint => self.cas(&self.k("gc/safepoint"), |c| { let mut sp = c.and_then(|b| dec_json(b).ok()).unwrap_or_default(); bump_gc(&mut sp, ts); Ok((Some(enc_json(&sp)?), sp)) }).await;
-    add_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, true).await;
-    remove_s3_sst_ref(r: &str, c: &str) -> usize => self.edit_sst_ref(r, c, false).await;
+    advance_gc_safepoint(ts: u64) -> GlobalGcSafePoint => {
+        let sp = self.cas(&self.k("gc/safepoint"), |c| { let mut sp = c.and_then(|b| dec_json(b).ok()).unwrap_or_default(); bump_gc(&mut sp, ts); Ok((Some(enc_json(&sp)?), sp)) }).await?;
+        self.record_dr(simpledb_common::dr::DrMetaOp::GcSafePoint { safe_ts: sp.safe_ts }).await?;
+        Ok(sp)
+    };
+    add_s3_sst_ref(r: &str, c: &str) -> usize => {
+        let n = self.edit_sst_ref(r, c, true).await?;
+        self.record_dr(simpledb_common::dr::DrMetaOp::SstRefDelta { ref_id: r.to_owned(), cell_id: c.to_owned(), added: true }).await?;
+        Ok(n)
+    };
+    remove_s3_sst_ref(r: &str, c: &str) -> usize => {
+        let n = self.edit_sst_ref(r, c, false).await?;
+        self.record_dr(simpledb_common::dr::DrMetaOp::SstRefDelta { ref_id: r.to_owned(), cell_id: c.to_owned(), added: false }).await?;
+        Ok(n)
+    };
 }
 #[derive(Default, Clone)]
 struct CatalogSnapshot {

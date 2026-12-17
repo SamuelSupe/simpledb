@@ -159,7 +159,7 @@ pub enum RelPlan {
         residual_on_sql: Option<String>,
     },
     SemiAntiJoin { outer: Box<RelPlan>, inner: Box<RelPlan>, kind: SemiAntiKind },
-    ProjectFilterAggWindow { input: Box<RelPlan>, query_sql: String },
+    ProjectFilterAggWindow { input: Box<RelPlan>, query_sql: String, scalar_subs: Vec<(String, RelPlan)> },
 }
 
 fn push_cell(out: &mut Vec<String>, cid: &str) {
@@ -184,7 +184,11 @@ impl RelPlan {
             }
             Self::UnpartTable { db, table, .. } => { *has_unpart = true; push_uniq((db.clone(), table.clone())); }
             Self::ValuesSelect { .. } | Self::CteRef { .. } => {}
-            Self::ReAlias { input, .. } | Self::ProjectFilterAggWindow { input, .. } => input.collect_refs(out, has_unpart),
+            Self::ReAlias { input, .. } => input.collect_refs(out, has_unpart),
+            Self::ProjectFilterAggWindow { input, scalar_subs, .. } => {
+                input.collect_refs(out, has_unpart);
+                for (_, sp) in scalar_subs { sp.collect_refs(out, has_unpart); }
+            }
             Self::WithCte { ctes, body } => {
                 for (_, _, p) in ctes { p.collect_refs(out, has_unpart); }
                 body.collect_refs(out, has_unpart);
@@ -242,8 +246,10 @@ impl RelPlan {
             },
             Self::UnpartTable { .. } => false,
             Self::ValuesSelect { .. } | Self::CteRef { .. } => true,
-            Self::ReAlias { input, .. } | Self::ProjectFilterAggWindow { input, .. } => {
+            Self::ReAlias { input, .. } => input.collect_leaf_cell_ids_in(catalog, out),
+            Self::ProjectFilterAggWindow { input, scalar_subs, .. } => {
                 input.collect_leaf_cell_ids_in(catalog, out)
+                    && scalar_subs.iter().all(|(_, sp)| sp.collect_leaf_cell_ids_in(catalog, out))
             }
             Self::WithCte { ctes, body } => {
                 ctes.iter().all(|(_, _, p)| p.collect_leaf_cell_ids_in(catalog, out))
@@ -284,7 +290,12 @@ impl RelPlan {
                 format!("{tag}({}, {})", left.describe(), right.describe())
             }
             Self::HashJoin { left, right, join_type, .. } => {
-                let jt = if *join_type == ShuffleJoinType::Left { "LeftHashJoin" } else { "HashJoin" };
+                let jt = match join_type {
+                    ShuffleJoinType::Left => "LeftHashJoin",
+                    ShuffleJoinType::Right => "RightHashJoin",
+                    ShuffleJoinType::Cross => "CrossJoin",
+                    ShuffleJoinType::Inner => "HashJoin",
+                };
                 format!("{jt}({}, {})", left.describe(), right.describe())
             }
             Self::SemiAntiJoin { outer, inner, kind } => {
@@ -298,7 +309,7 @@ impl RelPlan {
                 };
                 format!("{tag}({}, {})", outer.describe(), inner.describe())
             }
-            Self::ProjectFilterAggWindow { input, query_sql } => {
+            Self::ProjectFilterAggWindow { input, query_sql, .. } => {
                 let tag = if query_sql.to_ascii_uppercase().contains(" OVER") { "RelationalWindow" } else { "ProjectFilter" };
                 format!("{tag}({})", input.describe())
             }
@@ -310,7 +321,11 @@ impl RelPlan {
         match self {
             Self::CteRef { cte_name, .. } => { *counts.entry(cte_name.clone()).or_default() += 1; }
             Self::Leaf { .. } | Self::UnpartTable { .. } | Self::ValuesSelect { .. } => {}
-            Self::ReAlias { input, .. } | Self::ProjectFilterAggWindow { input, .. } => input.count_cte_refs(counts),
+            Self::ReAlias { input, .. } => input.count_cte_refs(counts),
+            Self::ProjectFilterAggWindow { input, scalar_subs, .. } => {
+                input.count_cte_refs(counts);
+                for (_, sp) in scalar_subs { sp.count_cte_refs(counts); }
+            }
             Self::WithCte { ctes, body } => {
                 for (_, _, p) in ctes { p.count_cte_refs(counts); }
                 body.count_cte_refs(counts);
@@ -422,6 +437,7 @@ fn plan_rel_query(c: PlanCtx<'_>, q: &a::Query, cte_scope: &CteScope) -> DbResul
                 Ok(RelPlan::ProjectFilterAggWindow {
                     input: Box::new(inner),
                     query_sql: fmt_sql(&St::Query(Box::new(wrap))),
+                    scalar_subs: Vec::new(),
                 })
             }
         }
@@ -671,19 +687,27 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         return Err(unsup("unsupported SELECT clause (QUALIFY / TOP / GROUP BY modifiers) in distributed SQL"));
     }
     if sel.from.is_empty() {
-        if expr_contains_any_subquery_pub(q) {
-            return Err(unsup("subquery in table-less SELECT is not supported in distributed SQL"));
+        let mut scalar_subs = Vec::new();
+        let mut q_mut = q.clone();
+        if expr_contains_any_subquery_pub(&q_mut) {
+            extract_uncorr_scalars_in_node(c, &mut q_mut, &HashSet::new(), &HashSet::new(), cte_scope, &mut scalar_subs)?;
+            if expr_contains_any_subquery_pub(&q_mut) {
+                return Err(unsup("unsupported subquery in table-less SELECT in distributed SQL"));
+            }
+            return Ok(RelPlan::ProjectFilterAggWindow {
+                input: Box::new(RelPlan::ValuesSelect { sql: "SELECT 1".into() }),
+                query_sql: fmt_sql(&St::Query(Box::new(q_mut))),
+                scalar_subs,
+            });
         }
         return Ok(RelPlan::ValuesSelect { sql: fmt_sql(&St::Query(Box::new(q.clone()))) });
-    }
-    if sel.from.len() != 1 {
-        return Err(unsup("comma-separated FROM tables are not supported; use explicit JOIN ... ON"));
     }
     let first = &sel.from[0];
 
     // Fast path: clean single partitioned table -> preserve pruning, TwoStageAgg, DistributedWindow & CellCoprCache,
     // while computing exact `out_cols` so collations on aliases & `__corr_N` survive into parent operators (BUG-T8).
-    if first.joins.is_empty()
+    if sel.from.len() == 1
+        && first.joins.is_empty()
         && !expr_contains_any_subquery_pub(q)
         && let Tf::Table { name, alias, .. } = &first.relation
         && is_cte_table(name, cte_scope).is_none()
@@ -699,8 +723,8 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         }
     }
 
-    let mut factors: Vec<FactorSource> = Vec::with_capacity(1 + first.joins.len());
-    let mut join_ops: Vec<&Jo> = Vec::with_capacity(first.joins.len());
+    let mut factors: Vec<FactorSource> = Vec::with_capacity(sel.from.len() + first.joins.len());
+    let mut join_ops: Vec<Jo> = Vec::with_capacity(sel.from.len() + first.joins.len());
     let mut alias_set: HashSet<String> = HashSet::new();
     let mut col_owners: HashMap<String, Vec<String>> = HashMap::new();
     let mut has_unknown_factor = false;
@@ -755,23 +779,43 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     };
 
     add_factor(&first.relation)?;
-    for j in &first.joins { add_factor(&j.relation)?; join_ops.push(&j.join_operator); }
-
-    // Reject unsupported subqueries outside top-level WHERE.
-    if sel.projection.iter().any(expr_contains_any_subquery_pub) {
-        return Err(unsup("subquery in SELECT projection is not supported in distributed SQL"));
+    for j in &first.joins { add_factor(&j.relation)?; join_ops.push(j.join_operator.clone()); }
+    for extra in sel.from.iter().skip(1) {
+        add_factor(&extra.relation)?;
+        join_ops.push(Jo::CrossJoin(a::JoinConstraint::None));
+        for j in &extra.joins { add_factor(&j.relation)?; join_ops.push(j.join_operator.clone()); }
     }
-    if let a::GroupByExpr::Expressions(ges, _) = &sel.group_by && ges.iter().any(expr_contains_any_subquery_pub) {
+
+    let outer_col_names: HashSet<String> = col_owners.keys().cloned().collect();
+    let mut scalar_subs: Vec<(String, RelPlan)> = Vec::new();
+    let mut out_q = q.clone();
+    out_q.with = None;
+    let Se::Select(out_sel_pre) = out_q.body.as_mut() else { unreachable!() };
+    for it in &mut out_sel_pre.projection {
+        if let Si::UnnamedExpr(e) | Si::ExprWithAlias { expr: e, .. } | Si::ExprWithAliases { expr: e, .. } = it {
+            extract_uncorr_scalars_in_node(c, e, &alias_set, &outer_col_names, cte_scope, &mut scalar_subs)?;
+            if expr_contains_any_subquery_pub(e) {
+                return Err(unsup("correlated or unsupported subquery in SELECT projection in distributed SQL"));
+            }
+        }
+    }
+    if let a::GroupByExpr::Expressions(ges, _) = &out_sel_pre.group_by && ges.iter().any(expr_contains_any_subquery_pub) {
         return Err(unsup("subquery in GROUP BY is not supported in distributed SQL"));
     }
-    if sel.having.as_ref().is_some_and(expr_contains_any_subquery_pub) {
-        return Err(unsup("subquery in HAVING is not supported in distributed SQL"));
+    if let Some(ref mut h) = out_sel_pre.having {
+        extract_uncorr_scalars_in_node(c, h, &alias_set, &outer_col_names, cte_scope, &mut scalar_subs)?;
+        if expr_contains_any_subquery_pub(h) {
+            return Err(unsup("correlated or unsupported subquery in HAVING in distributed SQL"));
+        }
     }
-    if q.order_by.as_ref().is_some_and(expr_contains_any_subquery_pub) {
-        return Err(unsup("subquery in ORDER BY is not supported in distributed SQL"));
+    if let Some(ref mut ob) = out_q.order_by {
+        extract_uncorr_scalars_in_node(c, ob, &alias_set, &outer_col_names, cte_scope, &mut scalar_subs)?;
+        if expr_contains_any_subquery_pub(ob) {
+            return Err(unsup("correlated or unsupported subquery in ORDER BY in distributed SQL"));
+        }
     }
     for jop in &join_ops {
-        if let Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::Left(On(e)) | Jo::LeftOuter(On(e)) = jop
+        if let Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::Left(On(e)) | Jo::LeftOuter(On(e)) | Jo::Right(On(e)) | Jo::RightOuter(On(e)) = jop
             && expr_contains_any_subquery_pub(e)
         {
             return Err(unsup("subquery in JOIN ON is not supported in distributed SQL"));
@@ -781,7 +825,6 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     let mut where_conjs = Vec::new();
     if let Some(ref w) = sel.selection { collect_and_conjuncts_norm(w, &mut where_conjs); }
     let (mut normal_conjs, mut subqueries) = (Vec::new(), Vec::new());
-    let outer_col_names: HashSet<String> = col_owners.keys().cloned().collect();
 
     for cj in where_conjs {
         match cj {
@@ -802,9 +845,12 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
                     subqueries.push(PlannedSubquery::CorrExists { corr_eqs, inner, negated });
                 }
             }
-            other => {
+            mut other => {
                 if expr_contains_any_subquery_pub(&other) {
-                    return Err(unsup("unsupported subquery predicate (e.g. inside OR / scalar comparison) in distributed SQL"));
+                    extract_uncorr_scalars_in_node(c, &mut other, &alias_set, &outer_col_names, cte_scope, &mut scalar_subs)?;
+                }
+                if expr_contains_any_subquery_pub(&other) {
+                    return Err(unsup("unsupported subquery predicate (e.g. correlated scalar / IN inside OR) in distributed SQL"));
                 }
                 normal_conjs.push(other);
             }
@@ -812,17 +858,24 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     }
 
     // Safe single-table WHERE pushdown (BUG-T7: skip bare-ident pushdown if any factor has unknown cols).
-    let mut pushable = vec![false; factors.len()];
-    pushable[0] = true;
+    let mut pushable = vec![true; factors.len()];
     let mut all_inner = true;
     for (idx, jop) in join_ops.iter().enumerate() {
+        if matches!(jop, Jo::Right(_) | Jo::RightOuter(_)) {
+            for p in &mut pushable[..=idx] { *p = false; }
+        }
         all_inner &= matches!(jop, Jo::Inner(_) | Jo::Join(_) | Jo::CrossJoin(_));
-        pushable[idx + 1] = all_inner;
+        if matches!(jop, Jo::Left(_) | Jo::LeftOuter(_)) { pushable[idx + 1] = false; }
+        else if !all_inner && !matches!(jop, Jo::Right(_) | Jo::RightOuter(_)) { pushable[idx + 1] = false; }
     }
     let (mut pushed_per_factor, mut residual_where) = (vec![Vec::new(); factors.len()], Vec::new());
     for cj in normal_conjs {
+        // Don't push expressions referencing scalar subquery placeholders down to a Cell!
+        let has_scalar_ph = visit_expressions(&cj, |sub| {
+            if let E::Identifier(id) = sub && id.value.starts_with("__smdb_scalar_") { Break(()) } else { Continue(()) }
+        }).is_break();
         let (touched, ambig) = expr_referenced_aliases(&cj, &alias_set, &col_owners, has_unknown_factor);
-        if !ambig && touched.len() == 1
+        if !has_scalar_ph && !ambig && touched.len() == 1
             && let Some(only) = touched.iter().next()
             && let Some(fi) = factors.iter().position(|f| ieq(f.alias(), only))
             && pushable[fi] && matches!(factors[fi], FactorSource::Partitioned { .. })
@@ -856,7 +909,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     if let Some(ref h) = sel.having { ref_expr(h); }
     if let Some(a::OrderByKind::Expressions(oes)) = q.order_by.as_ref().map(|o| &o.kind) { for o in oes { ref_expr(&o.expr); } }
     for jop in &join_ops {
-        if let Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::Left(On(e)) | Jo::LeftOuter(On(e)) = jop { ref_expr(e); }
+        if let Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::Left(On(e)) | Jo::LeftOuter(On(e)) | Jo::Right(On(e)) | Jo::RightOuter(On(e)) = jop { ref_expr(e); }
     }
     for sq in &subqueries {
         match sq {
@@ -897,30 +950,43 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     let (first_al, mut cur_plan) = it.next().unwrap();
     let mut left_aliases: HashSet<String> = HashSet::from([first_al]);
     for ((right_al, right_plan), jop) in it.zip(join_ops) {
-        let (join_type, on_e) = match jop {
-            Jo::Inner(On(e)) | Jo::Join(On(e)) => (ShuffleJoinType::Inner, e),
-            Jo::Left(On(e)) | Jo::LeftOuter(On(e)) => (ShuffleJoinType::Left, e),
-            _ => return Err(unsup("only INNER JOIN ... ON and LEFT JOIN ... ON are supported in multi-way distributed JOINs")),
+        let (join_type, on_opt) = match &jop {
+            Jo::Inner(On(e)) | Jo::Join(On(e)) | Jo::CrossJoin(On(e)) => (ShuffleJoinType::Inner, Some(e)),
+            Jo::Left(On(e)) | Jo::LeftOuter(On(e)) => (ShuffleJoinType::Left, Some(e)),
+            Jo::Right(On(e)) | Jo::RightOuter(On(e)) => (ShuffleJoinType::Right, Some(e)),
+            Jo::CrossJoin(a::JoinConstraint::None) | Jo::Inner(a::JoinConstraint::None) | Jo::Join(a::JoinConstraint::None) => (ShuffleJoinType::Cross, None),
+            _ => return Err(unsup("only INNER/LEFT/RIGHT/CROSS JOINs are supported in distributed JOINs")),
         };
-        let mut on_conjs = Vec::new();
-        collect_and_conjuncts_norm(on_e, &mut on_conjs);
-        let right_only = HashSet::from([right_al.clone()]);
         let (mut equi_pairs_sql, mut residual_on) = (Vec::new(), Vec::new());
-        for cj in on_conjs {
-            if let E::BinaryOp { left: el, op: Op::Eq, right: er } = dp::strip_nested(&cj) {
-                let (tl, al) = expr_referenced_aliases(el, &alias_set, &col_owners, has_unknown_factor);
-                let (tr, ar) = expr_referenced_aliases(er, &alias_set, &col_owners, has_unknown_factor);
-                let l_l = !al && !tl.is_empty() && tl.is_subset(&left_aliases);
-                let r_r = !ar && !tr.is_empty() && tr.is_subset(&right_only);
-                let r_l = !ar && !tr.is_empty() && tr.is_subset(&left_aliases);
-                let l_r = !al && !tl.is_empty() && tl.is_subset(&right_only);
-                if l_l && r_r { equi_pairs_sql.push((fmt_sql(el), fmt_sql(er))); continue; }
-                if l_r && r_l { equi_pairs_sql.push((fmt_sql(er), fmt_sql(el))); continue; }
+        if let Some(on_e) = on_opt {
+            let mut on_conjs = Vec::new();
+            collect_and_conjuncts_norm(on_e, &mut on_conjs);
+            let right_only = HashSet::from([right_al.clone()]);
+            for cj in on_conjs {
+                if let E::BinaryOp { left: el, op: Op::Eq, right: er } = dp::strip_nested(&cj) {
+                    let (tl, al) = expr_referenced_aliases(el, &alias_set, &col_owners, has_unknown_factor);
+                    let (tr, ar) = expr_referenced_aliases(er, &alias_set, &col_owners, has_unknown_factor);
+                    let l_l = !al && !tl.is_empty() && tl.is_subset(&left_aliases);
+                    let r_r = !ar && !tr.is_empty() && tr.is_subset(&right_only);
+                    let r_l = !ar && !tr.is_empty() && tr.is_subset(&left_aliases);
+                    let l_r = !al && !tl.is_empty() && tl.is_subset(&right_only);
+                    if l_l && r_r { equi_pairs_sql.push((fmt_sql(el), fmt_sql(er))); continue; }
+                    if l_r && r_l { equi_pairs_sql.push((fmt_sql(er), fmt_sql(el))); continue; }
+                }
+                residual_on.push(cj);
             }
-            residual_on.push(cj);
-        }
-        if equi_pairs_sql.is_empty() {
-            return Err(unsup("distributed multi-way JOIN requires at least one equi-join ON predicate"));
+            if equi_pairs_sql.is_empty() && join_type != ShuffleJoinType::Cross {
+                if join_type == ShuffleJoinType::Inner {
+                    // Fallback non-equi INNER JOIN to Cross + residual_on!
+                    cur_plan = RelPlan::HashJoin {
+                        left: Box::new(cur_plan), right: Box::new(right_plan), join_type: ShuffleJoinType::Cross,
+                        equi_pairs_sql, residual_on_sql: combine_and(residual_on).map(|e| fmt_sql(&e)),
+                    };
+                    left_aliases.insert(right_al);
+                    continue;
+                }
+                return Err(unsup("distributed OUTER JOIN requires at least one equi-join ON predicate"));
+            }
         }
         cur_plan = RelPlan::HashJoin {
             left: Box::new(cur_plan),
@@ -947,13 +1013,42 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     if crate::window::projection_has_window(&sel.projection) {
         crate::window::validate_window_projection(&sel.projection)?;
     }
-    let mut out_q = q.clone();
-    out_q.with = None;
     let Se::Select(out_sel) = out_q.body.as_mut() else { unreachable!() };
     out_sel.selection = combine_and(residual_where);
     let Se::Select(ph_sel) = *build_passthrough_wrapper_query()?.body else { unreachable!() };
     out_sel.from = ph_sel.from;
-    Ok(RelPlan::ProjectFilterAggWindow { input: Box::new(cur_plan), query_sql: fmt_sql(&St::Query(Box::new(out_q))) })
+    Ok(RelPlan::ProjectFilterAggWindow { input: Box::new(cur_plan), query_sql: fmt_sql(&St::Query(Box::new(out_q))), scalar_subs })
+}
+
+fn extract_uncorr_scalars_in_node<N: sqlparser::ast::VisitMut>(
+    c: PlanCtx<'_>,
+    node: &mut N,
+    outer_aliases: &HashSet<String>,
+    outer_cols: &HashSet<String>,
+    cte_scope: &CteScope,
+    scalar_subs: &mut Vec<(String, RelPlan)>,
+) -> DbResult<()> {
+    let mut err: Option<DbError> = None;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if err.is_some() { return Break(()); }
+        if let E::Subquery(sq) = e {
+            match query_references_outer(c, sq, outer_aliases, outer_cols, cte_scope) {
+                Ok(false) => match plan_rel_query(c, sq, cte_scope) {
+                    Ok(plan) => {
+                        let tag = format!("__smdb_scalar_{}", scalar_subs.len());
+                        scalar_subs.push((tag.clone(), plan));
+                        *e = E::Identifier(a::Ident::new(tag));
+                    }
+                    Err(e2) => { err = Some(e2); return Break(()); }
+                },
+                Ok(true) => {}
+                Err(e2) => { err = Some(e2); return Break(()); }
+            }
+        }
+        Continue(())
+    });
+    if let Some(e) = err { return Err(e); }
+    Ok(())
 }
 
 fn collect_inner_aliases_and_cols(c: PlanCtx<'_>, sel: &a::Select, cte_scope: &CteScope) -> DbResult<(HashSet<String>, HashSet<String>, bool)> {
@@ -1235,6 +1330,25 @@ pub fn eval_rel_hash_join(
         .map(|s| Ok::<_, DbError>(PredStep::compile(parse_single_expr(s)?.as_ref(), &combined_scope)))
         .transpose()?;
 
+    if join_type == ShuffleJoinType::Cross {
+        let mut out_rows = Vec::new();
+        let mut scratch = Vec::with_capacity(out_cols.len());
+        for (li, lrow) in left.rows.iter().enumerate() {
+            if (li & 63) == 0 { qos.check_deadline()?; }
+            for (ri, rrow) in right.rows.iter().enumerate() {
+                if (ri & 255) == 0 { qos.check_deadline()?; }
+                scratch.clear();
+                scratch.extend_from_slice(lrow);
+                scratch.extend_from_slice(rrow);
+                if let Some(ref pred) = residual_pred && !pred.eval(&scratch, &combined_scope)? { continue; }
+                check_row_cap(out_rows.len() + 1)?;
+                qos.try_alloc(approx_row_bytes(&scratch))?;
+                out_rows.push(scratch.clone());
+            }
+        }
+        return Ok(RelTable { cols: out_cols, rows: out_rows });
+    }
+
     let mut exact_flags = vec![0u8; join_colls.len()];
     let mut need_exact = false;
     let mut buckets: HashMap<Vec<EqKey>, Vec<(usize, Vec<Datum>)>> = HashMap::with_capacity(right.rows.len());
@@ -1253,8 +1367,11 @@ pub fn eval_rel_hash_join(
         buckets.entry(eq_key).or_default().push((ri, raw_key));
     }
 
-    let rlen = out_cols.len() - left_scope.bindings.len();
+    let llen = left_scope.bindings.len();
+    let rlen = out_cols.len() - llen;
+    let null_left = vec![Datum::Null; llen];
     let null_right = vec![Datum::Null; rlen];
+    let mut right_matched = if join_type == ShuffleJoinType::Right { vec![false; right.rows.len()] } else { Vec::new() };
     let mut out_rows = Vec::new();
     let (mut l_raw, mut l_eq, mut scratch) = (Vec::with_capacity(l_steps.len()), Vec::with_capacity(l_steps.len()), Vec::with_capacity(out_cols.len()));
     for (li, lrow) in left.rows.into_iter().enumerate() {
@@ -1281,6 +1398,7 @@ pub fn eval_rel_hash_join(
                 qos.try_alloc(approx_row_bytes(&scratch))?;
                 out_rows.push(scratch.clone());
                 matched = true;
+                if join_type == ShuffleJoinType::Right { right_matched[*ri] = true; }
             }
         }
         if !matched && join_type == ShuffleJoinType::Left {
@@ -1290,6 +1408,19 @@ pub fn eval_rel_hash_join(
             check_row_cap(out_rows.len() + 1)?;
             qos.try_alloc(approx_row_bytes(&combined))?;
             out_rows.push(combined);
+        }
+    }
+    if join_type == ShuffleJoinType::Right {
+        for (ri, rrow) in right.rows.into_iter().enumerate() {
+            if (ri & 255) == 0 { qos.check_deadline()?; }
+            if !right_matched[ri] {
+                let mut combined = Vec::with_capacity(llen + rrow.len());
+                combined.extend_from_slice(&null_left);
+                combined.extend(rrow);
+                check_row_cap(out_rows.len() + 1)?;
+                qos.try_alloc(approx_row_bytes(&combined))?;
+                out_rows.push(combined);
+            }
         }
     }
     Ok(RelTable { cols: out_cols, rows: out_rows })
@@ -1377,12 +1508,26 @@ pub fn eval_rel_semi_anti(outer: RelTable, inner: RelTable, kind: &SemiAntiKind,
 }
 
 pub fn eval_rel_values_select(sql: &str, qos: &QueryQos) -> DbResult<RelTable> {
-    eval_rel_select(RelTable { cols: Vec::new(), rows: vec![Vec::new()] }, sql, qos)
+    eval_rel_select(RelTable { cols: Vec::new(), rows: vec![Vec::new()] }, sql, &HashMap::new(), qos)
 }
 
-pub fn eval_rel_select(input: RelTable, query_sql: &str, qos: &QueryQos) -> DbResult<RelTable> {
-    let (stmt, _) = dp::get_or_cache_stmt(query_sql, true)?;
-    let St::Query(q) = stmt.as_ref() else { return Err(sem("expected SELECT")); };
+pub fn eval_rel_select(input: RelTable, query_sql: &str, scalar_vals: &HashMap<String, Datum>, qos: &QueryQos) -> DbResult<RelTable> {
+    let (stmt_arc, _) = dp::get_or_cache_stmt(query_sql, true)?;
+    let owned_stmt;
+    let stmt: &St = if !scalar_vals.is_empty() {
+        let mut s = (*stmt_arc).clone();
+        let _: std::ops::ControlFlow<()> = sqlparser::ast::visit_expressions_mut(&mut s, |e| {
+            if let E::Identifier(id) = e && let Some(val) = scalar_vals.get(&id.value) {
+                *e = ex::datum_to_ast_expr(val);
+            }
+            Continue(())
+        });
+        owned_stmt = s;
+        &owned_stmt
+    } else {
+        stmt_arc.as_ref()
+    };
+    let St::Query(q) = stmt else { return Err(sem("expected SELECT")); };
     let (limit, offset) = dp::extract_limit_offset(q)?;
     let Se::Select(sel) = q.body.as_ref() else { return Err(unsup("expected SELECT body")); };
 

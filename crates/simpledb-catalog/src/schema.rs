@@ -88,17 +88,25 @@ dto! {
     TableStats { db_id: DatabaseId, table_id: TableId, row_count: u64, sample_rows: u64, updated_at_unix: u64, analyzed_lsn: Lsn, #[serde(default)] columns: HashMap<String, ColumnStats> };
     DatabaseSchema { db_id: DatabaseId, name: String };
     #[derive(PartialEq, Eq)] GeneratedColumnDef { expr_sql: String, stored: bool };
-    #[derive(PartialEq, Eq)] ColumnDef { col_id: u16, name: String, data_type: DataType, #[serde(default)] declared_type: Option<String>, nullable: bool, default_expr_sql: Option<String>, #[serde(default)] on_update_precision: Option<u8>, auto_increment: bool, generated: Option<GeneratedColumnDef>, #[serde(default)] collation: Collation };
+    #[derive(PartialEq, Eq)] ColumnDef { col_id: u16, name: String, data_type: DataType, #[serde(default)] declared_type: Option<String>, nullable: bool, default_expr_sql: Option<String>, #[serde(default)] on_update_precision: Option<u8>, auto_increment: bool, generated: Option<GeneratedColumnDef>, #[serde(default)] collation: Collation, #[serde(default)] comment: Option<String> };
     #[derive(PartialEq, Eq)] #[serde(default)] InvertedIndexOptions { max_depth: usize, exclude_paths: Vec<String> };
-    #[derive(PartialEq, Eq)] IndexDef { index_id: IndexId, name: String, columns: Vec<String>, is_unique: bool, #[serde(default)] is_global: bool, kind: IndexKind, #[serde(default)] state: IndexState };
+    #[derive(PartialEq, Eq)] IndexDef { index_id: IndexId, name: String, columns: Vec<String>, is_unique: bool, #[serde(default)] is_global: bool, kind: IndexKind, #[serde(default)] state: IndexState, #[serde(default)] col_desc: Vec<bool>, #[serde(default)] prefix_lens: Vec<Option<u32>> };
     #[derive(PartialEq, Eq)] ForeignKeyDef { name: String, columns: Vec<String>, ref_table: String, ref_columns: Vec<String>, #[serde(default)] on_delete: ReferentialAction, #[serde(default)] on_update: ReferentialAction };
     #[derive(PartialEq, Eq)] CheckConstraintDef { name: String, expr_sql: String };
     ViewSchema { db_id: DatabaseId, name: String, query_sql: String, #[serde(default)] columns: Vec<String> };
     TriggerSchema { db_id: DatabaseId, name: String, table_name: String, timing: TriggerTiming, event: TriggerEvent, body_sql: String };
-    TableSchema { #[serde(default)] default_collation: Collation, table_id: TableId, db_id: DatabaseId, name: String, columns: Vec<ColumnDef>, primary_key: Vec<String>, has_implicit_rowid: bool, indexes: Vec<IndexDef>, #[serde(default)] foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] check_constraints: Vec<CheckConstraintDef>, #[serde(default)] has_inbound_fks: bool, #[serde(default)] has_triggers: bool, next_col_id: u16, next_index_id: IndexId, blob_inline_threshold_bytes: usize, #[serde(default)] partition: Option<crate::partition::PartitionSpec>, #[serde(default)] schema_version: u64, #[serde(default)] partition_group: Option<String> };
+    TableSchema { #[serde(default)] default_collation: Collation, table_id: TableId, db_id: DatabaseId, name: String, columns: Vec<ColumnDef>, primary_key: Vec<String>, has_implicit_rowid: bool, indexes: Vec<IndexDef>, #[serde(default)] foreign_keys: Vec<ForeignKeyDef>, #[serde(default)] check_constraints: Vec<CheckConstraintDef>, #[serde(default)] has_inbound_fks: bool, #[serde(default)] has_triggers: bool, next_col_id: u16, next_index_id: IndexId, blob_inline_threshold_bytes: usize, #[serde(default)] partition: Option<crate::partition::PartitionSpec>, #[serde(default)] schema_version: u64, #[serde(default)] partition_group: Option<String>, #[serde(default)] comment: Option<String>, #[serde(default)] created_at_unix: u64 };
 }
 
 impl Default for InvertedIndexOptions { fn default() -> Self { Self { max_depth: 12, exclude_paths: Vec::new() } } }
+impl IndexDef {
+    ts_fns! { self;
+        is_col_desc(i: usize) -> bool => self.col_desc.get(i).copied().unwrap_or(false);
+        col_prefix_len(i: usize) -> Option<u32> => self.prefix_lens.get(i).copied().flatten();
+        has_desc() -> bool => self.col_desc.iter().any(|&b| b);
+        has_prefix() -> bool => self.prefix_lens.iter().any(Option::is_some);
+    }
+}
 impl ColumnDef {
     ts_fns! { self;
         collation_name() -> &'static str => if self.collation == Collation::Utf8mb4Bin && !matches!(self.data_type, DataType::Varchar(_) | DataType::Text | DataType::Enum(_)) { "utf8mb4_bin" } else { self.collation.sql_name() };
@@ -141,12 +149,21 @@ impl TableSchema {
                 if c.auto_increment { s.push_str(" AUTO_INCREMENT"); }
                 if let Some(d) = &c.default_expr_sql { let _ = write!(s, " DEFAULT {d}"); }
                 if let Some(p) = c.on_update_precision { let _ = write!(s, " ON UPDATE CURRENT_TIMESTAMP({p})"); }
+                if let Some(ref cm) = c.comment { let _ = write!(s, " COMMENT '{}'", cm.replace('\\', "\\\\").replace('\'', "''")); }
                 s
             }).collect();
         if !self.has_implicit_rowid && !self.primary_key.is_empty() { parts.push(format!("PRIMARY KEY ({})", fmt_cols(&self.primary_key))); }
         for idx in self.indexes.iter().filter(|i| i.state == IndexState::Ready) {
             let (u, nm) = (if idx.is_unique { "UNIQUE " } else { "" }, q_ident(&idx.name)); parts.push(match &idx.kind {
-                IndexKind::BTree => format!("{u}KEY {nm} ({})", fmt_cols(&idx.columns)),
+                IndexKind::BTree => {
+                    let cols = idx.columns.iter().enumerate().map(|(i, c)| {
+                        let mut s = q_ident(c);
+                        if let Some(n) = idx.col_prefix_len(i) { let _ = write!(s, "({n})"); }
+                        if idx.is_col_desc(i) { s.push_str(" DESC"); }
+                        s
+                    }).collect::<Vec<_>>().join(", ");
+                    format!("{u}KEY {nm} ({cols})")
+                }
                 IndexKind::Functional { expr_sql } => format!("{u}KEY {nm} (({expr_sql}))"),
                 IndexKind::MultiValued { expr_sql, elem_type } => { format!("{u}KEY {nm} ((CAST({expr_sql} AS {elem_type} ARRAY)))") }
                 // BUG-63 + BUG-106a: preserve non-default InvertedIndexOptions with \\ & '' esc.
@@ -162,6 +179,7 @@ impl TableSchema {
         if include_fks { parts.extend(self.foreign_keys.iter().map(fmt_fk)); }
         for ck in &self.check_constraints { parts.push(format!("CONSTRAINT {} CHECK ({})", q_ident(&ck.name), ck.expr_sql)); }
         let mut ddl = format!("CREATE TABLE {} (\n  {}\n) COLLATE={}", q_ident(&self.name), parts.join(",\n  "), self.default_collation.sql_name());
+        if let Some(ref cm) = self.comment { let _ = write!(ddl, " COMMENT='{}'", cm.replace('\\', "\\\\").replace('\'', "''")); }
         if let Some(ref pg) = self.partition_group { let _ = write!(ddl, " PARTITION GROUP {}", q_ident(pg)); }
         if let Some(ref p) = self.partition { let _ = write!(ddl, " {}", p.show_partition_clause()); }
         ddl

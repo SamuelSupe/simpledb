@@ -54,7 +54,7 @@ pub async fn make_sql_env() -> (Arc<PrimaryStorage>, Arc<TxnManager>, Arc<Catalo
 pub fn mk_col(col_id: u16, name: &str, data_type: DataType, collation: Collation) -> ColumnDef {
     ColumnDef {
         col_id, name: name.into(), data_type, declared_type: None, nullable: false, default_expr_sql: None,
-        on_update_precision: None, auto_increment: false, generated: None, collation,
+        on_update_precision: None, auto_increment: false, generated: None, collation, comment: None,
     }
 }
 pub fn mk_schema(table_id: u32, name: &str, columns: Vec<ColumnDef>, pk: Vec<String>, partition: Option<PartitionSpec>) -> TableSchema {
@@ -62,7 +62,7 @@ pub fn mk_schema(table_id: u32, name: &str, columns: Vec<ColumnDef>, pk: Vec<Str
         default_collation: Collation::Utf8mb4Bin, table_id, db_id: 1, name: name.into(),
         next_col_id: (columns.len() as u16) + 1, columns, primary_key: pk, has_implicit_rowid: false,
         indexes: vec![], foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false,
-        has_triggers: false, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition, schema_version: 1, partition_group: None,
+        has_triggers: false, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     }
 }
 pub fn prewrite_req(tid: u64, tbl: u32, sts: u64, pk: Bytes, ttl_ms: u32, muts: Vec<PercolatorMutation>) -> PrewriteRequest {

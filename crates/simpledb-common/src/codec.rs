@@ -82,6 +82,14 @@ def_fns! {
     pub fn encode_row_key(tid: TenantId, t: TableId, pk: &[Datum]) -> Bytes { datums_key(Some((tid, t, DATA_TAG_ROW, None)), pk, None) }
     pub fn encode_pk_suffix(pk: &[Datum]) -> Bytes { datums_key(None, pk, None) }
     pub fn encode_index_key(tid: TenantId, t: TableId, idx: IndexId, vals: &[Datum], pk: Option<&[u8]>) -> Bytes { datums_key(Some((tid, t, DATA_TAG_INDEX, Some(idx))), vals, pk) }
+    pub fn encode_index_key_ordered(tid: TenantId, t: TableId, idx: IndexId, vals: &[Datum], desc: &[bool], pk: Option<&[u8]>) -> Bytes {
+        let mut b = data_pfx(tid, t, Some(DATA_TAG_INDEX), 32); b.put_u32(idx);
+        for (i, v) in vals.iter().enumerate() {
+            if desc.get(i).copied().unwrap_or(false) { encode_datum_memcomparable_desc(v, &mut b); } else { encode_datum_memcomparable(v, &mut b); }
+        }
+        if let Some(p) = pk { b.put_slice(p); }
+        b.freeze()
+    }
     pub fn encode_inverted_index_key(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal, pk: &[u8]) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_INVERTED), 32 + pk.len()); b.put_u32(idx); b.put_u32(pid); encode_canonical_json_val(val, &mut b); b.put_slice(pk); b.freeze() }
     pub fn encode_inverted_val_prefix(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal) -> Bytes { encode_inverted_index_key(tid, t, idx, pid, val, &[]) }
     pub fn extract_pk_from_inverted_key(k: &[u8]) -> DbResult<&[u8]> { if k.len() >= 24 { skip_canonical_json_val(&k[23..]) } else { Err(cor("inverted index key too short")) } }
@@ -291,6 +299,16 @@ pub fn encode_datum_memcomparable(d: &Datum, out: &mut BytesMut) {
         Datum::Timestamp(us) => encode_i64_memcomparable(*us, put_tag(out, MC_TIMESTAMP)),
         Datum::Jsonb(j) => encode_jsonb_ord(j.as_ref(), put_tag(out, MC_JSONB_ORD)),
     }
+}
+pub fn encode_datum_memcomparable_desc(d: &Datum, out: &mut BytesMut) {
+    let start = out.len();
+    encode_datum_memcomparable(d, out);
+    for b in &mut out[start..] { *b = !*b; }
+}
+pub fn decode_datum_memcomparable_desc(input: &[u8]) -> DbResult<(Datum, &[u8])> {
+    let inv: Vec<u8> = input.iter().map(|&b| !b).collect();
+    let (d, rem) = decode_datum_memcomparable(&inv)?;
+    Ok((d, &input[inv.len() - rem.len()..]))
 }
 pub fn decode_datum_memcomparable(input: &[u8]) -> DbResult<(Datum, &[u8])> {
     let (&tag, r) = input.split_first().ok_or_else(|| cor("empty memcomparable key"))?; match tag {

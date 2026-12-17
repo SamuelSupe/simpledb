@@ -263,9 +263,9 @@ mod tests {
         GlobalTableMeta {
             tenant_slug: "default".into(), tenant_id: 1, db_name: "default".into(), db_id: 1, schema: TableSchema {
                 default_collation: Collation::Utf8mb4Bin, table_id: (1 << 31) | tid, db_id: 1, name: name.into(),
-                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::Int, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin }],
+                columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::Int, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None }],
                 primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![], check_constraints: vec![],
-                has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition: None, schema_version: 1, partition_group: None,
+                has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition: None, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
             }, schema_version: 1, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
         }
     }

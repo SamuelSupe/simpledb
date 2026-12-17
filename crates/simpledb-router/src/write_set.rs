@@ -31,6 +31,15 @@ impl WriteSet {
         pub(crate) fn writes_table(&self, table_id: u32) -> bool {
             self.entries.range((table_id, Bytes::new())..).next().is_some_and(|((id, _), _)| *id == table_id)
         }
+        pub(crate) fn has_key(&self, table_id: u32, key: &Bytes) -> bool {
+            self.entries.contains_key(&(table_id, key.clone()))
+        }
+        pub(crate) fn stmt_key_ts_for(&self, table_id: u32, key: &Bytes) -> Option<u64> {
+            self.stmt_key_ts.get(&(table_id, key.clone())).copied()
+        }
+        pub(crate) fn add_stmt_key_ts(&mut self, table_id: u32, key: Bytes, ts: u64) {
+            self.stmt_key_ts.entry((table_id, key)).and_modify(|v| *v = (*v).max(ts)).or_insert(ts);
+        }
         pub fn checkpoint(&mut self) -> usize { self.depth += 1; self.undo.len() }
         pub(crate) fn first_cell(&self) -> Option<String> { self.entries.values().next().map(|i| i.target.2.clone()) }
         pub fn decision(&mut self, cell: &str, m: PercolatorMutation) -> DbResult<()> { self.put(0, (String::new(), String::new(), cell.into()), 0, m, 0) }
@@ -58,7 +67,7 @@ impl WriteSet {
             let key = (id, m.logical_key.clone()); let prev = self.entries.get(&key);
             if let Some(p) = prev { bail_if!(p.target != target, conflict_err("placement changed while staging")); }
             else { bail_if!(self.entries.len() >= 200_000, busy_err("distributed transaction mutation limit exceeded")); }
-            let conflict_ts = prev.map_or(c_ts, |p| if p.conflict_ts > 0 { p.conflict_ts } else { c_ts });
+            let conflict_ts = prev.map_or(c_ts, |p| p.conflict_ts);
             let next = self.bytes - prev.map_or(0, |i| mutation_bytes(&i.mutation)) + mutation_bytes(&m);
             bail_if!(next > simpledb_server::internal_dist::MAX_DIST_RPC_BYTES as usize, busy_err("distributed write set exceeds 64 MiB"));
             self.bytes = next; let th = target_hash(&target.0, &target.1, &target.2);
@@ -66,13 +75,31 @@ impl WriteSet {
             when!(old.is_none() => { self.by_target.entry(th).or_default().insert(key.clone()); });
             when!(self.depth != 0 => self.undo.push((key, old))); Ok(())
         }
-        pub fn stage(&mut self, meta: &GlobalTableMeta, cell: &str, mut pid: u32, muts: Vec<PercolatorMutation>) -> DbResult<()> {
+        pub fn stage(&mut self, meta: &GlobalTableMeta, cell: &str, pid: u32, muts: Vec<PercolatorMutation>) -> DbResult<()> {
+            self.stage_with_override_ts(meta, cell, pid, muts, None)
+        }
+        pub(crate) fn stage_with_override_ts(
+            &mut self, meta: &GlobalTableMeta, cell: &str, mut pid: u32, muts: Vec<PercolatorMutation>, override_ts: Option<u64>,
+        ) -> DbResult<()> {
             let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
-            let target = (meta.db_name.clone(), meta.schema.name.clone(), cell.to_owned()); for m in muts {
-                if m.logical_key.first() == Some(&simpledb_common::codec::MVCC_SUBTAG_ROW) { pid = simpledb_sql::dist_plan::partition_for_pk(&meta.schema, &m.logical_key[1..])?; }
+            let target = (meta.db_name.clone(), meta.schema.name.clone(), cell.to_owned());
+            let mut cur_row_lock_ts: Option<u64> = override_ts;
+            for m in muts {
+                let first_tag = m.logical_key.first().copied();
+                if first_tag == Some(simpledb_common::codec::MVCC_SUBTAG_ROW) {
+                    pid = simpledb_sql::dist_plan::partition_for_pk(&meta.schema, &m.logical_key[1..])?;
+                    cur_row_lock_ts = override_ts.or_else(|| self.stmt_key_ts.get(&(meta.schema.table_id, m.logical_key.clone())).copied());
+                }
                 bail_if!(!spec.placement_for(pid).is_some_and(|p| p.cell_id == cell), conflict_err("mutation outside owning partition"));
-                let c_ts = self.stmt_key_ts.get(&(meta.schema.table_id, m.logical_key.clone())).copied()
-                    .map_or(self.stmt_ts, |fts| fts.max(self.stmt_ts));
+                let direct_ts = override_ts.or_else(|| self.stmt_key_ts.get(&(meta.schema.table_id, m.logical_key.clone())).copied());
+                let inherited_ts = if direct_ts.is_none() && first_tag == Some(simpledb_common::codec::MVCC_SUBTAG_INDEX) {
+                    let is_unique_idx = m.logical_key.len() >= 5 && {
+                        let iid = u32::from_be_bytes([m.logical_key[1], m.logical_key[2], m.logical_key[3], m.logical_key[4]]);
+                        meta.schema.indexes.iter().any(|i| i.index_id == iid && i.is_unique)
+                    };
+                    if !is_unique_idx || matches!(m.kind, MutationKind::Delete) { cur_row_lock_ts } else { None }
+                } else { None };
+                let c_ts = direct_ts.or(inherited_ts).map_or(self.stmt_ts, |fts| fts.max(self.stmt_ts));
                 self.put(meta.schema.table_id, target.clone(), pid, m, c_ts)?;
             }
             Ok(())

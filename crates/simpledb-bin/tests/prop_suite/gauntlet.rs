@@ -38,7 +38,7 @@ use tempfile::TempDir;
 fn col_def(col_id: u16, name: &str, data_type: DataType) -> ColumnDef {
     ColumnDef {
         col_id, name: name.into(), data_type, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false,
-        generated: None, collation: Collation::Utf8mb4Bin,
+        generated: None, collation: Collation::Utf8mb4Bin, comment: None,
     }
 }
 fn make_schema(tid: TableId, name: &str, spec: Option<PartitionSpec>) -> TableSchema {
@@ -47,7 +47,7 @@ fn make_schema(tid: TableId, name: &str, spec: Option<PartitionSpec>) -> TableSc
         columns: vec![col_def(1, "id", DataType::BigInt), col_def(2, "bal", DataType::BigInt), col_def(3, "tag", DataType::Varchar(Some(64)))],
         primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: Vec::new(), foreign_keys: Vec::new(),
         check_constraints: Vec::new(), has_inbound_fks: false, has_triggers: false, next_col_id: 4,
-        next_index_id: 1, blob_inline_threshold_bytes: 256, partition: spec, schema_version: 1, partition_group: None,
+        next_index_id: 1, blob_inline_threshold_bytes: 256, partition: spec, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     }
 }
 fn make_meta(tid: TableId, name: &str, spec: PartitionSpec) -> GlobalTableMeta {

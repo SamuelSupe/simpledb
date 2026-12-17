@@ -151,11 +151,11 @@ async fn bug_a15_stream_scan_aliased_query_and_partitioned_rejection() {
     let mut tx = txns.begin_ephemeral(&tc, simpledb_common::IsolationLevel::RepeatableRead, false).unwrap(); let part_schema = TableSchema {
         default_collation: Collation::Utf8mb4Bin, table_id: 999, db_id: 1, name: "part_t".into(), columns: vec![ColumnDef {
             col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None,
-            nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+            nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None,
         }], primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
         foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1,
         blob_inline_threshold_bytes: 256, partition: Some(PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 2, &["c1".into()]).unwrap()),
-        schema_version: 1, partition_group: None,
+        schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     }; catalog.create_table(tc.tenant_id, "default", part_schema, false, &mut tx, txns.lock_manager()).await.unwrap();
     txns.commit_ephemeral(tx, Durability::Sync, None).await.unwrap(); let err = sql.try_execute_stream(&tc, &opts, "SELECT id FROM part_t", &[])
         .await.err().expect("partitioned table on stream_scan must return Unsupported");
@@ -537,7 +537,7 @@ async fn phase_d1_pt_proj_cache_schema_fp_isolation() {
     let perc = PercolatorStorage::new(storage.clone());
     let mk_col = |id: u16, name: &str, dt: DataType| ColumnDef {
         col_id: id, name: name.into(), data_type: dt, declared_type: None, nullable: false,
-        default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+        default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None,
     };
     // Two independent LS schemas with IDENTICAL (table_id=500, schema_version=1) but swapped column order!
     let schema_a = TableSchema {
@@ -545,7 +545,7 @@ async fn phase_d1_pt_proj_cache_schema_fp_isolation() {
         columns: vec![mk_col(1, "id", DataType::BigInt), mk_col(2, "name", DataType::Varchar(Some(64))), mk_col(3, "age", DataType::BigInt)],
         primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
         check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 4, next_index_id: 1,
-        blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None,
+        blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     };
     let schema_b = TableSchema {
         columns: vec![mk_col(1, "id", DataType::BigInt), mk_col(2, "age", DataType::BigInt), mk_col(3, "name", DataType::Varchar(Some(64)))],
@@ -735,12 +735,12 @@ async fn phase_e3_o1_catalog_sharded_active_ts_compiled_join_and_projection() {
         schema: TableSchema {
             default_collation: Collation::Utf8mb4Bin, table_id: tid, db_id: 1, name: name.into(),
             columns: vec![
-                ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin },
-                ColumnDef { col_id: 2, name: "v".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin },
+                ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None },
+                ColumnDef { col_id: 2, name: "v".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None },
             ],
             primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
             check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 3, next_index_id: 1,
-            blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None,
+            blob_inline_threshold_bytes: 256, partition: None, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
         },
         schema_version: 1, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
     };
@@ -884,12 +884,12 @@ async fn phase_f2_f1_seal_table_ddl_isolated_and_blocks_rollback_replay() {
     };
     let mk_schema = |tid: u32, name: &str| TableSchema {
         default_collation: Collation::Utf8mb4Bin, table_id: tid, db_id: 1, name: name.into(),
-        columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin }],
+        columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None }],
         primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
         check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1,
         blob_inline_threshold_bytes: 256,
         partition: Some(PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 2, &["c-f2".into()]).unwrap()),
-        schema_version: 1, partition_group: None,
+        schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     };
     // 1. Advance global `SEALED_DDL` to 105 on global table (1<<31)|101.
     const G_BIT: u32 = 1u32 << 31;
@@ -917,10 +917,10 @@ async fn phase_f2_catalog_cache_rejects_stale_snapshot_and_incremental_put() {
         tenant_slug: "acme".into(), tenant_id: 1, db_name: "db1".into(), db_id: 1,
         schema: TableSchema {
             default_collation: Collation::Utf8mb4Bin, table_id: 201, db_id: 1, name: "orders".into(),
-            columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin }],
+            columns: vec![ColumnDef { col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None }],
             primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![], foreign_keys: vec![],
             check_constraints: vec![], has_inbound_fks: false, has_triggers: false, next_col_id: 2, next_index_id: 1,
-            blob_inline_threshold_bytes: 256, partition: None, schema_version: ver, partition_group: None,
+            blob_inline_threshold_bytes: 256, partition: None, schema_version: ver, partition_group: None, comment: None, created_at_unix: 0,
         },
         schema_version: ver, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
     };

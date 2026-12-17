@@ -395,6 +395,31 @@ pub fn build_managed_datanode_mounts(
     Ok(mounts)
 }
 
+/// Attach live S3 DR per-LS committer settings onto managed DataNode mounts when `dr.mode != Off`.
+pub fn attach_managed_dr_to_mounts(
+    mounts: &mut [LsMountConfig],
+    spec: &ManagedClusterSpec,
+    generation: u64,
+    streams: &std::collections::BTreeMap<String, uuid::Uuid>,
+) -> DbResult<()> {
+    if spec.dr.mode == simpledb_common::dr::DrMode::Off {
+        return Ok(());
+    }
+    let recovery_root = simpledb_common::dr::resolve_dr_root(spec)?;
+    for m in mounts {
+        if let Some(&ls_uuid) = streams.get(&m.ls_id) {
+            m.storage.dr = Some(simpledb_common::dr::DrRuntimeConfig {
+                mode: spec.dr.mode,
+                recovery_root: recovery_root.clone(),
+                ls_id: m.ls_id.clone(),
+                ls_uuid,
+                generation,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub struct RunningDataNode { pub addr: SocketAddr, pub tls_enabled: bool, pub state: Arc<DataNodeState>, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()> }
 impl RunningDataNode {
     pub fn url(&self) -> String { format!("{}://{}", if self.tls_enabled { "https" } else { "http" }, self.addr) }

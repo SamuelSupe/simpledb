@@ -15,7 +15,34 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+/// Summary of post-restore Percolator lock convergence sweep across all restored Cells.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DrSweepReport {
+    pub passes: usize,
+    pub converged: bool,
+    pub remaining_min_lock_ts: Option<u64>,
+}
+
 impl DistributedRuntime {
+    /// Post-restore Percolator convergence sweep (Stage 2 DR):
+    /// repeatedly inspects and resolves all residual locks across all Cells (rolling forward
+    /// transactions whose Primary committed in S3, and rolling back uncommitted orphan prewrites)
+    /// until zero residual locks remain or `max_wait` expires.
+    pub async fn sweep_post_restore_locks(&self, max_wait: Duration) -> DbResult<DrSweepReport> {
+        let deadline = Instant::now() + max_wait;
+        let mut passes = 0usize;
+        loop {
+            passes += 1;
+            let remaining = self.inspect_locks().await?;
+            if remaining.is_none() {
+                return Ok(DrSweepReport { passes, converged: true, remaining_min_lock_ts: None });
+            }
+            if Instant::now() >= deadline {
+                return Ok(DrSweepReport { passes, converged: false, remaining_min_lock_ts: remaining });
+            }
+            sleep_ms(100).await;
+        }
+    }
     pub(crate) async fn resolve_decision_lock(
         &self,
         slug: &str,

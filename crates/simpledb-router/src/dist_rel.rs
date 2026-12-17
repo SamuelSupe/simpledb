@@ -155,11 +155,25 @@ impl DistributedRuntime {
                     )?;
                     eval_rel_semi_anti(ot, it, &kind, qos)
                 }
-                RelPlan::ProjectFilterAggWindow { input, query_sql } => {
+                RelPlan::ProjectFilterAggWindow { input, query_sql, scalar_subs } => {
                     let tbl = self
                         .exec_rel_node(slug, *input, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos)
                         .await?;
-                    eval_rel_select(tbl, &query_sql, qos)
+                    let mut scalar_vals = HashMap::with_capacity(scalar_subs.len());
+                    for (tag, sp) in scalar_subs {
+                        let stbl = self
+                            .exec_rel_node(slug, sp, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos)
+                            .await?;
+                        if stbl.cols.len() != 1 {
+                            return Err(sem_err(format!("Operand should contain 1 column(s), got {}", stbl.cols.len())));
+                        }
+                        if stbl.rows.len() > 1 {
+                            return Err(sem_err("scalar subquery returned more than 1 row"));
+                        }
+                        let val = stbl.rows.into_iter().next().and_then(|mut r| r.drain(..).next()).unwrap_or(simpledb_common::Datum::Null);
+                        scalar_vals.insert(tag, val);
+                    }
+                    eval_rel_select(tbl, &query_sql, &scalar_vals, qos)
                 }
             }
         })

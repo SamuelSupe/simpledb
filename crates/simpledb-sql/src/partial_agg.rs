@@ -63,6 +63,7 @@ macro_rules! fns {
 pub enum PartialAggOp {
     CountStar, CountExpr { expr_sql: String, distinct: bool }, Sum { expr_sql: String, distinct: bool }, Avg { expr_sql: String, distinct: bool },
     Min { expr_sql: String }, Max { expr_sql: String },
+    GroupConcat { expr_sql: String, distinct: bool, separator: String },
 }
 impl PartialAggOp {
     fns! {
@@ -71,10 +72,17 @@ impl PartialAggOp {
             Self::Sum { expr_sql, distinct } => Some(("SUM", expr_sql, *distinct)),
             Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)), Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
             Self::Max { expr_sql } => Some(("MAX", expr_sql, false)),
+            Self::GroupConcat { expr_sql, distinct, .. } => Some(("GROUP_CONCAT", expr_sql, *distinct)),
         };
         pub fn expr_sql(&self) -> Option<&str> => self.parts().map(|(_, e, _)| e);
-        pub fn canonical_sql(&self) -> String => match self.parts() {
-            None => "COUNT(*)".into(), Some((n, e, true)) => format!("{n}(DISTINCT {e})"), Some((n, e, false)) => format!("{n}({e})"),
+        pub fn canonical_sql(&self) -> String => match self {
+            Self::GroupConcat { expr_sql, distinct, separator } => {
+                let d = if *distinct { "DISTINCT " } else { "" };
+                format!("GROUP_CONCAT({d}{expr_sql} SEPARATOR '{}')", separator.replace('\'', "''"))
+            }
+            _ => match self.parts() {
+                None => "COUNT(*)".into(), Some((n, e, true)) => format!("{n}(DISTINCT {e})"), Some((n, e, false)) => format!("{n}({e})"),
+            },
         };
     }
 }
@@ -139,12 +147,18 @@ impl NumSum {
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub enum PartialAggState { Count(u64), SumAvg { sum: Option<NumSum>, count: u64 }, Ext { val: Option<D>, is_max: bool }, Distinct(Vec<D>) }
+pub enum PartialAggState {
+    Count(u64), SumAvg { sum: Option<NumSum>, count: u64 }, Ext { val: Option<D>, is_max: bool }, Distinct(Vec<D>),
+    Concat(Vec<String>),
+}
 impl PartialAggState {
     fns! {
-        pub fn empty_for(op: &Op) -> Self => match op.parts() {
-            None | Some(("COUNT", _, false)) => Self::Count(0), Some((_, _, true)) => Self::Distinct(Vec::new()),
-            Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 }, Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
+        pub fn empty_for(op: &Op) -> Self => match op {
+            Op::GroupConcat { .. } => Self::Concat(Vec::new()),
+            _ => match op.parts() {
+                None | Some(("COUNT", _, false)) => Self::Count(0), Some((_, _, true)) => Self::Distinct(Vec::new()),
+                Some(("SUM" | "AVG", _, false)) => Self::SumAvg { sum: None, count: 0 }, Some((n, _, _)) => Self::Ext { val: None, is_max: n == "MAX" },
+            },
         };
         pub fn feed_datum(&mut self, v: &D) -> DbResult<()> => self.feed_collated(v, C::Utf8mb4Bin);
         pub fn feed_collated(&mut self, v: &D, coll: C) -> DbResult<()> => {
@@ -153,6 +167,13 @@ impl PartialAggState {
                 Self::Count(c) => *c += 1, Self::Distinct(vs) => vs.push(v.clone()),
                 Self::SumAvg { sum, count } => add_sum(sum, Some(Ns::from_datum(v)), count, 1),
                 Self::Ext { val, is_max } => keep_ext(val, v.clone(), coll, *is_max),
+                Self::Concat(vs) => {
+                    let s = match v {
+                        D::String(s) | D::Enum(_, s) => s.clone(),
+                        _ => v.cast_to(&Dt::Text).ok().and_then(|d| if let D::String(s) = d { Some(s) } else { None }).unwrap_or_default(),
+                    };
+                    vs.push(s);
+                }
             }
             Ok(())
         };
@@ -162,7 +183,8 @@ impl PartialAggState {
             (Self::SumAvg { sum: sa, count: ca }, Self::SumAvg { sum: sb, count: cb }) => add_sum(sa, sb, ca, cb),
             (Self::Ext { val: a, is_max: m }, Self::Ext { val: Some(b), is_max: n })
                 if *m == n => keep_ext(a, b, coll, *m),
-            (Self::Distinct(a), Self::Distinct(b)) => a.extend(b), _ => {}
+            (Self::Distinct(a), Self::Distinct(b)) => a.extend(b),
+            (Self::Concat(a), Self::Concat(b)) => a.extend(b), _ => {}
         };
         pub fn finalize(self, op: &Op) -> D => self.finalize_collated(op, C::Utf8mb4Bin);
         pub fn finalize_collated(self, op: &Op, coll: C) -> D => match (self, op) {
@@ -180,6 +202,14 @@ impl PartialAggState {
                 dedup_datums(&mut vs, coll); go!(ret matches!(op, Op::CountExpr { .. }) => D::Int64(vs.len() as i64));
                 let mut acc = Self::SumAvg { sum: None, count: 0 }; vs.iter().for_each(|v| { let _ = acc.feed_datum(v); }); acc.finalize(op)
             }
+            (Self::Concat(mut vs), Op::GroupConcat { distinct, separator, .. }) => {
+                if vs.is_empty() { return D::Null; }
+                if *distinct {
+                    let mut seen = HashSet::with_capacity(vs.len());
+                    vs.retain(|s| seen.insert(s.clone()));
+                }
+                D::String(vs.join(separator))
+            }
             _ => D::Null,
         };
     }
@@ -193,7 +223,7 @@ pub(crate) enum AccState {
 }
 impl AccState {
     pub(crate) fn empty_for(op: &Op) -> Self {
-        if matches!(op.parts(), Some((_, _, true))) {
+        if !matches!(op, Op::GroupConcat { .. }) && matches!(op.parts(), Some((_, _, true))) {
             Self::Distinct(HashSet::new(), Vec::new(), matches!(op, Op::Sum {.. } | Op::Avg {.. }), 0)
         } else { Self::Wire(St::empty_for(op)) }
     }
@@ -212,7 +242,12 @@ impl AccState {
                 }
                 Ok(())
             }
-            Self::Wire(st) => st.feed_collated(v, coll),
+            Self::Wire(st) => {
+                if matches!(st, St::Concat(_)) && !v.is_null() {
+                    b.charge_mem(approx_row_bytes(std::slice::from_ref(v)) + 24)?;
+                }
+                st.feed_collated(v, coll)
+            }
         }
     }
     fn merge_wire(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {

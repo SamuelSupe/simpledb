@@ -34,6 +34,7 @@ impl DistributedRuntime {
         err: &DbError,
         meta: &mut Arc<GlobalTableMeta>,
         plans: &mut Vec<DistributedPlan>,
+        isolation: simpledb_common::IsolationLevel,
     ) -> bool {
         let Some(m) = self.catalog.get_cached(&meta.tenant_slug, &meta.db_name, &meta.schema.name) else {
             return false;
@@ -47,10 +48,10 @@ impl DistributedRuntime {
                 .iter()
                 .filter_map(|s| plan_distributed_sql(slug, db, &s.sql, &s.params, &self.catalog).ok().flatten())
                 .collect();
-            ret_if!(next.len() != stmts.len() || !is_fused_eligible(&m, &next), false);
+            ret_if!(next.len() != stmts.len() || !is_fused_eligible(&m, &next, isolation), false);
             (*meta, *plans) = (m, next);
         }
-        is_fused_eligible(meta, plans)
+        is_fused_eligible(meta, plans, isolation)
     }
 
     pub(crate) async fn drain_prewrites(&self, tables: &[Arc<GlobalTableMeta>]) -> DbResult<()> {
@@ -156,7 +157,11 @@ impl DistributedRuntime {
                 meta_target(meta)
             };
             let mut r = self.mk_pw(tgt, epoch, sts, pk.clone(), p_part, false, vec![], op.clone());
-            r.min_commit_ts = sts + 1;
+            let max_c = match &op {
+                DistWriteOp::RawMutationsAt(ms) => ms.iter().map(|(_, c)| *c).max().unwrap_or(sts).max(sts),
+                _ => sts,
+            };
+            r.min_commit_ts = max_c.saturating_add(1);
             match self.exec_1pc(cid, r).await {
                 Ok(out) => {
                     self.tx_1pc_total.fetch_add(1, Ordering::Relaxed);
@@ -184,11 +189,22 @@ impl DistributedRuntime {
         self: &Arc<Self>,
         loc: (&str, &str, u64),
         plans: Vec<DistributedPlan>,
+        isolation: simpledb_common::IsolationLevel,
         key: Option<&crate::replay::ReplayKey>,
     ) -> DbResult<(Vec<QueryResponse>, Lsn)> {
+        use simpledb_common::{IsolationPolicy, IsolationRules, ReadKind, ReadVersion};
         let ((slug, db, sts), mut staged, mut results) = (loc, StagedMap::new(), Vec::with_capacity(plans.len()));
+        let policy = IsolationPolicy::new(isolation);
+        let empty_locks = std::collections::HashMap::new();
         for p in plans {
-            let out = self.stage_plan_into_map(slug, db, sts, p, &mut staged).await?;
+            let stmt_ts = match policy.read_version(ReadKind::Dml) {
+                ReadVersion::TransactionSnapshot => sts,
+                ReadVersion::StatementSnapshot | ReadVersion::Current => self.alloc_u64().await?,
+            };
+            let base_conflict_ts = policy.first_write_conflict_ts(sts, stmt_ts, None);
+            let stmt = staged.statement_with_locks(base_conflict_ts, &empty_locks);
+            let out = self.stage_plan_into_map(slug, db, stmt_ts, p, stmt.writes).await?;
+            stmt.accept();
             results.push(QueryResponse::from_output(out, NodeRole::Primary, 0.0));
         }
         if let Some(k) = key {
@@ -366,15 +382,22 @@ impl DistributedRuntime {
     }
 
     async fn handle_retryable(&self, meta: &GlobalTableMeta, err: &DbError, caller: u64, attempt: usize, enc_cid: Option<&str>) -> DbResult<bool> {
+        let jitter = |base: u64| -> u64 {
+            let mix = caller.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ ((attempt as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            base + (mix % base.max(4))
+        };
         match err {
             DbError::KeyLocked { primary_key_hex, primary_partition, start_ts, ttl_ms } => {
                 let _ = self.resolve_encountered_lock_ttl(meta, primary_key_hex, *primary_partition, *start_ts, caller, *ttl_ms, enc_cid).await;
+                if attempt >= 2 {
+                    sleep_ms(jitter(((attempt as u64) * 2).min(20))).await;
+                }
             }
             DbError::WriteConflict(m) => {
                 if m.contains("schema") {
                     let _ = self.catalog.refresh().await;
                 }
-                sleep_ms(((attempt as u64 + 1) * 2).min(12)).await;
+                sleep_ms(jitter(((attempt as u64 + 1) * 2).min(16))).await;
             }
             DbError::StalePartitionEpoch { .. } => {
                 let _ = self.catalog.refresh().await;
@@ -455,6 +478,7 @@ impl DistributedRuntime {
         ctx: (&str, &str, &[BatchStatement], Instant),
         mut meta: Arc<GlobalTableMeta>,
         mut plans: Vec<DistributedPlan>,
+        isolation: simpledb_common::IsolationLevel,
     ) -> DbResult<Option<BatchTxResponse>> {
         let (slug, db, stmts, started) = ctx;
         for attempt in 0..=MAX_2PC_RETRIES {
@@ -480,7 +504,7 @@ impl DistributedRuntime {
                 {
                     Ok((aff, cts)) => return Ok(Some(build_batch_resp(plans.len(), vec![(idxs, aff)], cts, started))),
                     Err(e) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &e, sts, attempt, Some(&cid)).await? => {
-                        ret_if!(!self.replan_fused(slug, db, stmts, &e, &mut meta, &mut plans), Ok(None));
+                        ret_if!(!self.replan_fused(slug, db, stmts, &e, &mut meta, &mut plans, isolation), Ok(None));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -567,11 +591,11 @@ impl DistributedRuntime {
                 FusedOutcome::Restage => {
                     let next = self.alloc_u64().await?;
                     let _pin = self.pin_active_ts(next);
-                    let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, None).await?;
+                    let (results, commit_lsn) = self.stage_and_commit((slug, db, next), plans, isolation, None).await?;
                     return Ok(Some(batch_resp(results, commit_lsn, started)));
                 }
                 FusedOutcome::RetryableErr(ecid, err) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &err, sts, attempt, Some(&ecid)).await? => {
-                    ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans), Ok(None));
+                    ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans, isolation), Ok(None));
                     continue;
                 }
                 FusedOutcome::RetryableErr(_, err) | FusedOutcome::FatalErr(err) => return Err(err),
@@ -581,7 +605,7 @@ impl DistributedRuntime {
     }
 
     async fn stage_insert_chunk(
-        &self,
+        self: &Arc<Self>,
         slug: &str,
         meta: &Arc<GlobalTableMeta>,
         sts: u64,
@@ -613,7 +637,7 @@ impl DistributedRuntime {
         Ok(aff)
     }
 
-    pub async fn stage_plan_into_map(&self, slug: &str, _db: &str, sts: u64, plan: DistributedPlan, staged: &mut StagedMap) -> DbResult<ExecutionOutput> {
+    pub async fn stage_plan_into_map(self: &Arc<Self>, slug: &str, _db: &str, sts: u64, plan: DistributedPlan, staged: &mut StagedMap) -> DbResult<ExecutionOutput> {
         if let DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore: true } = &plan
             && meta.schema.indexes.iter().any(|i| i.is_global && i.is_unique)
         {
@@ -644,6 +668,108 @@ impl DistributedRuntime {
             DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore } => {
                 let aff = self.stage_insert_chunk(slug, &meta, sts, &per_partition_rows, ignore, staged).await?;
                 return Ok(ExecutionOutput::affected(aff, None, sts));
+            }
+            DistributedPlan::DistributedUpsert { meta, per_partition_rows, replace_into, on_dup_sql, row_alias, col_aliases } => {
+                let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+                let mut by_cell = BTreeMap::<String, (u32, Vec<Row>)>::new();
+                for (pid, row) in per_partition_rows {
+                    let pl = spec.placement_for(pid).ok_or_else(|| int_err("missing placement"))?;
+                    by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, vec![])).1.push(row);
+                }
+                let tasks: Vec<_> = by_cell
+                    .into_iter()
+                    .map(|(c, (p, rows))| {
+                        (
+                            c,
+                            p,
+                            DistWriteOp::UpsertRows {
+                                rows,
+                                replace_into,
+                                on_dup_sql: on_dup_sql.clone(),
+                                row_alias: row_alias.clone(),
+                                col_aliases: col_aliases.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                (meta, tasks)
+            }
+            DistributedPlan::DistributedInsertSelect { meta, target_cols, source_plan, ignore, replace_into, on_dup_sql, row_alias, col_aliases } => {
+                let has_local = matches!(
+                    source_plan.as_ref(),
+                    DistributedPlan::Relational { has_unpart_table: true, .. }
+                        | DistributedPlan::DistributedJoin { right_unpart: Some(_), .. }
+                );
+                let src_overlay = if has_local { None } else { Some(&*staged) };
+                let src_out = Box::pin(self.execute_read_plan(
+                    slug, *source_plan, sts, simpledb_common::ReadPreference::Primary, src_overlay, None,
+                )).await?;
+                if src_out.rows.is_empty() {
+                    return Ok(ExecutionOutput::affected(0, None, sts));
+                }
+                let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+                let per_partition_rows = simpledb_sql::dist_plan::route_rows_from_values(&meta.schema, spec, &target_cols, src_out.rows)?;
+                let next_plan = if replace_into || on_dup_sql.is_some() {
+                    DistributedPlan::DistributedUpsert { meta, per_partition_rows, replace_into, on_dup_sql, row_alias, col_aliases }
+                } else {
+                    DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore }
+                };
+                return Box::pin(self.stage_plan_into_map(slug, _db, sts, next_plan, staged)).await;
+            }
+            DistributedPlan::DistributedLimitedDml { meta, targets, is_delete, where_sql, order_by_sql, limit, assignments_sql } => {
+                ret_if!(targets.is_empty() || limit == Some(0), Ok(ExecutionOutput::affected(0, None, sts)));
+                let esc = |s: &str| format!("`{}`", s.replace('`', "``"));
+                let pk_cis = meta.schema.pk_col_indices();
+                let mut proj: Vec<String> = pk_cis.iter().map(|&ci| esc(&meta.schema.columns[ci].name)).collect();
+                let mut colls: Vec<simpledb_common::Collation> = pk_cis.iter().map(|&ci| meta.schema.columns[ci].collation).collect();
+                let mut ord_spec: Vec<(usize, bool, Option<bool>)> = Vec::with_capacity(order_by_sql.len());
+                for (expr_sql, desc, nf) in &order_by_sql {
+                    let slot = proj.len();
+                    proj.push(expr_sql.clone());
+                    let c = simpledb_sql::row_io::parse_single_expr(expr_sql)
+                        .map(|e| simpledb_sql::expr::expr_collation(&e, &simpledb_sql::row_io::table_scope(&meta.schema, None)))
+                        .unwrap_or(simpledb_common::Collation::Utf8mb4Bin);
+                    colls.push(c);
+                    ord_spec.push((slot, *desc, *nf));
+                }
+                let mut sel_sql = format!("SELECT {} FROM {}", proj.join(", "), esc(&meta.schema.name));
+                if let Some(ref w) = where_sql { sel_sql.push_str(&format!(" WHERE {w}")); }
+                let read_plan = DistributedPlan::DistributedSelect {
+                    meta: meta.clone(),
+                    targets: targets.clone(),
+                    sql: sel_sql,
+                    params: Vec::new(),
+                    sl: Default::default(),
+                };
+                let mut sel_out = Box::pin(self.execute_read_plan(
+                    slug, read_plan, sts, simpledb_common::ReadPreference::Primary, Some(staged), None,
+                )).await?;
+                if sel_out.rows.is_empty() {
+                    return Ok(ExecutionOutput::affected(0, None, sts));
+                }
+                simpledb_sql::dist_cell::sort_and_slice_collated_nf(&mut sel_out.rows, &ord_spec, 0, limit, &colls);
+                let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+                let mut per_cell_stmts: BTreeMap<String, (u32, Vec<(String, Vec<simpledb_common::Datum>)>)> = BTreeMap::new();
+                for r in sel_out.rows {
+                    let pk_vals: Vec<simpledb_common::Datum> = pk_cis.iter().enumerate().map(|(i, &ci)| {
+                        simpledb_sql::expr::normalize_datum_for_collation(&r[i], meta.schema.columns[ci].collation)
+                    }).collect();
+                    let sfx = simpledb_common::codec::encode_pk_suffix(&pk_vals);
+                    let pid = simpledb_sql::dist_plan::partition_for_pk(&meta.schema, &sfx)?;
+                    let pl = spec.placement_for(pid).ok_or_else(|| int_err("missing placement"))?;
+                    let pred = pk_cis.iter().enumerate().map(|(i, &ci)| {
+                        let lit = simpledb_sql::expr::datum_to_ast_expr(&r[i]);
+                        format!("{} = {}", esc(&meta.schema.columns[ci].name), simpledb_sql::parser::format_mysql_node(&lit))
+                    }).collect::<Vec<_>>().join(" AND ");
+                    let stmt_sql = if is_delete {
+                        format!("DELETE FROM {} WHERE {pred}", esc(&meta.schema.name))
+                    } else {
+                        format!("UPDATE {} SET {} WHERE {pred}", esc(&meta.schema.name), assignments_sql.as_deref().unwrap_or(""))
+                    };
+                    per_cell_stmts.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, Vec::new())).1.push((stmt_sql, Vec::new()));
+                }
+                let tasks: Vec<_> = per_cell_stmts.into_iter().map(|(c, (p, stmts))| (c, p, DistWriteOp::SqlStatements(stmts))).collect();
+                (meta, tasks)
             }
             DistributedPlan::DistributedDml { meta, targets, sql, params, .. } => {
                 ret_if!(targets.is_empty(), Ok(ExecutionOutput::affected(0, None, sts)));
@@ -695,7 +821,12 @@ impl DistributedRuntime {
             if let Some(meta) = self.catalog.get_cached(slug, &db, &tbl) {
                 return Ok(self.run_1pc_with_retry(&meta, &cid, Some(sts), pk, pid, meta.partition_epoch, op).await?.1);
             }
-            let r = self.mk_pw(target(&db, &tbl)?, 0, sts, pk, pid, false, vec![], op);
+            let max_c = match &op {
+                DistWriteOp::RawMutationsAt(ms) => ms.iter().map(|(_, c)| *c).max().unwrap_or(sts).max(sts),
+                _ => sts,
+            };
+            let mut r = self.mk_pw(target(&db, &tbl)?, 0, sts, pk, pid, false, vec![], op);
+            r.min_commit_ts = max_c.saturating_add(1);
             return Ok(self.exec_1pc(&cid, r).await?.1);
         }
         for (_, _, cell) in by_ct.keys() { self.cell_pool(cell)?; }

@@ -9,7 +9,7 @@ use simpledb_server::dist_control::Control;
 use simpledb_server::internal_dist::bincode_decode_rpc;
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
 use simpledb_server::internal_dist::{INTERNAL_DIST_RPC_PATH, INTERNAL_HDR_TOKEN, MAX_DIST_RPC_BYTES};
-use simpledb_tso::{EtcdTsoBackend, TsoBatchClient, TsoServer};
+use simpledb_tso::{DrBackedTsoBackend, EtcdTsoBackend, TsoBatchClient, TsoServer, TsoWindowBackend};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -355,7 +355,23 @@ impl RouterClock {
             }
             let Some((ec, url)) = &self.election else { return Err(DbError::TsoUnavailable("no TSO election".into())); };
             *last = Some(std::time::Instant::now()); let next = match EtcdTsoBackend::connect(ec, url, 6).await {
-                Ok(b) => Arc::new(TsoBatchClient::from_local(TsoServer::start(b, self.cfg.tso_window_ms).await?, self.cfg.tso_batch_wait_us)),
+                Ok(b) => {
+                    let bk: Arc<dyn TsoWindowBackend> = if let Some((dr_meta, g)) = self.bootstrap.etcd.as_ref().and_then(|e| e.dr_meta()) {
+                        DrBackedTsoBackend::new(
+                            b,
+                            Arc::new(move |next_ms| {
+                                let m = dr_meta.clone();
+                                Box::pin(async move {
+                                    let _ = m.append_meta_op(g, simpledb_common::dr::DrMetaOp::TsoWindowReserved { window_ms: next_ms }).await?;
+                                    Ok(())
+                                })
+                            }),
+                        )
+                    } else {
+                        b
+                    };
+                    Arc::new(TsoBatchClient::from_local(TsoServer::start(bk, self.cfg.tso_window_ms).await?, self.cfg.tso_batch_wait_us))
+                }
                 Err(e) => match EtcdTsoBackend::read_leader_url(ec).await? {
                     Some(addr) if addr != *url => {
                         let norm = addr.trim_end_matches('/');

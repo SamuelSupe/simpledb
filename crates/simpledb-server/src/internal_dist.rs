@@ -345,7 +345,19 @@ pub mod wire {
     }
     macro_rules! wire_enums { ($($vis:vis enum $n:ident { $($body:tt)* })*) => { $(#[derive(Debug, Clone, Serialize, Deserialize)] #[allow(clippy::type_complexity)] $vis enum $n { $($body)* })* }; }
     wire_enums! {
-        pub enum DistWriteOp { SqlStatements(Vec<(String, Vec<Datum>)>), InsertRows { rows: Vec<Row>, ignore: bool }, RawMutations(Vec<PercolatorMutation>), RawMutationsAt(Vec<(PercolatorMutation, u64)>) }
+        pub enum DistWriteOp {
+            SqlStatements(Vec<(String, Vec<Datum>)>),
+            InsertRows { rows: Vec<Row>, ignore: bool },
+            RawMutations(Vec<PercolatorMutation>),
+            RawMutationsAt(Vec<(PercolatorMutation, u64)>),
+            UpsertRows {
+                rows: Vec<Row>,
+                replace_into: bool,
+                on_dup_sql: Option<String>,
+                row_alias: Option<String>,
+                col_aliases: Option<Vec<String>>,
+            },
+        }
         pub enum DistReadOp {
             PartialAgg(TableTarget, PartialAggPlan, Vec<PercolatorMutation>), Select(TableTarget, String, Vec<Datum>, #[serde(default)] Vec<PercolatorMutation>),
             ColocatedJoin(TableTarget, TableTarget, String, Vec<Datum>), ScanAllRows(TableTarget), ScanUnpartTable(String),
@@ -606,6 +618,13 @@ afns! {
                         }
                     }
                 }
+                Ok((vec![a], m, ds))
+            }
+            DistWriteOp::UpsertRows { rows, replace_into, on_dup_sql, row_alias, col_aliases } => {
+                let (a, m, ds) = dist_cell::cell_stage_upsert_rows_budgeted(
+                    eng, sch, tid, &rows, replace_into, on_dup_sql.as_deref(),
+                    row_alias.as_deref(), col_aliases.as_deref(), sts, &mut ov, mk_budget(),
+                ).await?;
                 Ok((vec![a], m, ds))
             }
             DistWriteOp::RawMutations(m) => Ok((vec![m.len() as u64], m, vec![])),
@@ -1113,7 +1132,7 @@ mod wire_compat_tests {
             columns: vec![], primary_key: vec![], has_implicit_rowid: false, indexes: vec![],
             foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
             next_col_id: 1, next_index_id: 1, blob_inline_threshold_bytes: 4096,
-            partition: None, schema_version: 1, partition_group: None,
+            partition: None, schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
         };
         // Pin critical enum variant ordinals so accidental reordering breaks CI immediately.
         let req_cases: Vec<(u32, DistRpcReq)> = vec![

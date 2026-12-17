@@ -238,7 +238,25 @@ fn cast_bound(d: &D, ty: &DT, lo: bool, inc: bool, cc: C) -> Option<Rb<D>> {
             let c = d.cast_to(ty).ok()?; let o = c.cmp_sql(d); Some(wrap(c, (lo && o == Greater) || (!lo && o == Less)))
         }
         (DT::Varchar(_) | DT::Text, D::String(_)) | (DT::Date, D::Date(_))
-            | (DT::DateTime | DT::Timestamp, D::Timestamp(_)) | (DT::Boolean, D::Bool(_)) => Some(wrap(d.clone(), false)),
+            | (DT::DateTime | DT::Timestamp | DT::DateTimeFsp(_) | DT::TimestampFsp(_), D::Timestamp(_))
+            | (DT::Boolean, D::Bool(_)) => Some(wrap(d.clone(), false)),
+        (DT::Date, D::String(_) | D::Timestamp(_)) => {
+            const DAY_US: i64 = 86_400_000_000;
+            let us = match d {
+                D::Timestamp(u) => *u,
+                D::String(s) => simpledb_common::types::parse_timestamp_str(s).ok()?,
+                _ => return None,
+            };
+            let day = i32::try_from(us.div_euclid(DAY_US)).ok()?;
+            let rem = us.rem_euclid(DAY_US);
+            if rem == 0 { Some(wrap(D::Date(day), false)) }
+            else if lo { Some(Excluded(D::Date(day))) }
+            else { Some(Included(D::Date(day))) }
+        }
+        (DT::DateTime | DT::Timestamp | DT::DateTimeFsp(_) | DT::TimestampFsp(_), D::Date(_) | D::String(_)) => {
+            let ts = d.cast_to(&DT::Timestamp).ok()?;
+            Some(wrap(ts, false))
+        }
         _ => None,
     }
 }
@@ -314,7 +332,7 @@ pub(crate) fn extract_inverted_preds(cs: &[&E], rel: Option<&str>, jc: &str, opt
 pub(crate) fn extract_json_path_ref(expr: &E, rel: Option<&str>, jc: &str) -> Option<(String, usize, bool, bool)> {
     let parse_p = |pe: &E, unq: bool| {
         let D::String(p) = eval_const(pe)? else { return None }; let jp = get_compiled_json_path(&p).ok()?;
-        let ok = !jp.segments.is_empty() && !jp.segments.iter().any(|s| matches!(s, PathSegment::WildcardObject));
+        let ok = !jp.segments.is_empty() && !jp.segments.iter().any(|s| matches!(s, PathSegment::WildcardObject | PathSegment::DoubleStar | PathSegment::LastIndex(_)));
         ok.then(|| (jp.normalized_inverted_path(), jp.segments.len(), unq, jp.has_wildcard))
     }; match unwrap_nested(expr) {
         E::BinaryOp { left, op: op @ (Op::Arrow | Op::LongArrow), right }

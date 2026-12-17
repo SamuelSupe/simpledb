@@ -474,7 +474,7 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
         let mut schema = sql.catalog().get_table_for_update(t1.tenant_id, "default", "j_orders", &mut tx, sql.txn_manager().lock_manager()).await.unwrap().unwrap();
         let orphan_id = schema.next_index_id; schema.next_index_id += 1; schema.indexes.push(simpledb_catalog::IndexDef {
             index_id: orphan_id, name: "idx_orphan_amt".into(), columns: vec!["amt".into()], is_unique: false,
-            is_global: false, kind: IndexKind::BTree, state: IndexState::WriteOnly,
+            is_global: false, kind: IndexKind::BTree, state: IndexState::WriteOnly, col_desc: vec![], prefix_lens: vec![],
         }); sql.catalog().save_table_schema(t1.tenant_id, &schema, &mut tx, sql.txn_manager().lock_manager()).await.unwrap();
         tx.commit(Durability::Sync, None).await.unwrap();
     }

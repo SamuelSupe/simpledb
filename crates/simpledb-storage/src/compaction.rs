@@ -472,12 +472,18 @@ def_fns! {
         sst_refs: Option<&Arc<dyn crate::split::SstRefTracker>>, on_manifest: &(dyn Fn(Mf) + Send + Sync), wal_gc: WalGc,
     ) -> R<usize> {
     bail_if!(coord.is_fenced(), E::WriterFenced); let (mut m, bk, now) = (coord.current().await, coord.backend(), now_unix_secs());
+    let dr_pin = match bk.dr_committer() {
+        Some(dr) => crate::dr::DrPinGuard::load_for_stream(&dr.dr_store, &dr.ls_id).await,
+        None => crate::dr::DrPinGuard::default(),
+    };
+    ret_if!(dr_pin.fail_closed, Ok(0));
     when!(has_newer_ep(coord, &m).await? => coord.mark_fenced(); return Err(E::WriterFenced));
     let is_old = |mt: Option<u64>| mt.map_or(grace == 0, |t| now.saturating_sub(t) >= grace); let (mut del, mut exp) = (0usize, BTreeSet::new());
-    if m.pinned_snapshots.is_empty() {
+    let dr_manifest_pinned = dr_pin.min_manifest_id.is_some_and(|min_m| min_m <= m.manifest_id);
+    if m.pinned_snapshots.is_empty() && !dr_manifest_pinned {
         for obj in &m.retired_objects {
             bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
-            if !old { continue; }
+            if !old || dr_pin.is_path_protected(&obj.path) { continue; }
             // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
             if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
                 continue;
@@ -494,7 +500,9 @@ def_fns! {
     bail_if!(coord.is_fenced(), E::WriterFenced); let need_w = wal_gc != WalGc::Skip && (m.last_flushed_wal_seq > 16 || bk.uses_epoch_paths());
     let wal_objs = pick!(need_w => store.list_prefix_with_meta("wal/").await.ok() ; None); let mut pruned = 0u64;
     if m.pinned_snapshots.is_empty() && m.last_flushed_wal_seq > 16 && let Some(es) = &wal_objs {
-        let cut = m.last_flushed_wal_seq - 16; let (mut by_s, mut contig) = (BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new(), cut);
+        let mut cut = m.last_flushed_wal_seq - 16;
+        if let Some(min_w) = dr_pin.min_wal_seq { cut = cut.min(min_w.saturating_sub(1)); }
+        let (mut by_s, mut contig) = (BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new(), cut);
         for (p, mt) in es {
             if let Some((_, f, end)) = pack_bounds(p) {
                 when!(!is_old(*mt) && f <= cut => contig = contig.min(f.saturating_sub(1)));
@@ -556,11 +564,12 @@ def_fns! {
     {
         let m_fresh = coord.current().await; let has_untracked_shared = sst_refs.is_none()
             && (!m_fresh.applied_split_refs.is_empty() || m_fresh.sst_clips.values().any(|c| c.shared_ref_id.is_some()));
-        if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_untracked_shared && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true)
+        let dr_fresh_manifest_pinned = dr_pin.min_manifest_id.is_some_and(|min_m| min_m <= m_fresh.manifest_id);
+        if m_fresh.pinned_snapshots.is_empty() && !dr_fresh_manifest_pinned && !coord.is_fenced() && !has_untracked_shared && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true)
         {
             let mut live_ssts: HashSet<String> = m_fresh.l0_ssts.iter().chain(m_fresh.levels.iter().flatten()).map(|s| s.path.clone()).collect();
             live_ssts.extend(m_fresh.retired_objects.iter().map(|o| o.path.clone())); for (path, mtime) in sst_objs {
-                bail_if!(coord.is_fenced(), E::WriterFenced); if !path.ends_with(".sst") || live_ssts.contains(&path) { continue; }
+                bail_if!(coord.is_fenced(), E::WriterFenced); if !path.ends_with(".sst") || live_ssts.contains(&path) || dr_pin.is_path_protected(&path) { continue; }
                 let old_enough = mtime.map_or(orphan_sst_grace_secs == 0, |t| { now.saturating_sub(t) >= orphan_sst_grace_secs });
                 if !old_enough { continue; }
                 if let Some(tr) = sst_refs && tr.has_active_ref(&path).await.unwrap_or(true)
@@ -582,7 +591,8 @@ def_fns! {
         if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true) {
             let safe_retain = MANIFEST_OBJECT_RETAIN_COUNT
                 .max(u64::from(m_fresh.delta_chain_depth) + u64::from(MANIFEST_DELTA_CHECKPOINT_INTERVAL));
-            let cand_cut = m_fresh.manifest_id.saturating_sub(safe_retain);
+            let mut cand_cut = m_fresh.manifest_id.saturating_sub(safe_retain);
+            if let Some(min_m) = dr_pin.min_manifest_id { cand_cut = cand_cut.min(min_m.saturating_sub(1)); }
             let mut aligned_cut = 0u64;
             if cand_cut > 0 && let Ok(cm) = bk.list_manifest_refs().await {
                 let max_probe = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8;

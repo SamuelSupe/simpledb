@@ -16,18 +16,21 @@ const STATUS_NAMES: &str = "Visible_lsn Durable_lsn Writer_epoch Manifest_id Act
 L0_sst_count L1_sst_count L2_plus_sst_count Group_commit_batches Group_commit_txns \
 Object_store_gets Object_store_puts";
 const SP: &str = "\
-tables|@T TABLE_TYPE:32 ENGINE:32 TABLE_ROWS:b DATA_LENGTH:b TABLE_COLLATION;\
+tables|@T TABLE_TYPE:32 ENGINE:32 TABLE_ROWS:b DATA_LENGTH:b TABLE_COLLATION \
+AUTO_INCREMENT:b CREATE_TIME:ts TABLE_COMMENT:255;\
 columns|@T COLUMN_NAME ORDINAL_POSITION:i COLUMN_DEFAULT:t IS_NULLABLE:8 DATA_TYPE \
-COLUMN_TYPE:128 COLUMN_KEY:8 EXTRA COLLATION_NAME GENERATION_EXPRESSION:t;\
+COLUMN_TYPE:128 COLUMN_KEY:8 EXTRA COLLATION_NAME GENERATION_EXPRESSION:t \
+CHARACTER_MAXIMUM_LENGTH:b NUMERIC_PRECISION:b NUMERIC_SCALE:b DATETIME_PRECISION:b \
+CHARACTER_SET_NAME:32 COLUMN_COMMENT:255;\
 statistics|@T NON_UNIQUE:i INDEX_SCHEMA INDEX_NAME SEQ_IN_INDEX:i COLUMN_NAME COLLATION:4 \
-CARDINALITY:b INDEX_TYPE:32 EXPRESSION:t;table_constraints|@C TABLE_SCHEMA TABLE_NAME \
+CARDINALITY:b INDEX_TYPE:32 EXPRESSION:t SUB_PART:b;table_constraints|@C TABLE_SCHEMA TABLE_NAME \
 CONSTRAINT_TYPE:32;key_column_usage|@C @T COLUMN_NAME ORDINAL_POSITION:i REFERENCED_TABLE_SCHEMA \
 REFERENCED_TABLE_NAME REFERENCED_COLUMN_NAME;referential_constraints|@C UNIQUE_CONSTRAINT_NAME \
 UPDATE_RULE:32 DELETE_RULE:32 TABLE_NAME REFERENCED_TABLE_NAME;schemata|CATALOG_NAME SCHEMA_NAME \
 DEFAULT_CHARACTER_SET_NAME:32 DEFAULT_COLLATION_NAME;views|@T VIEW_DEFINITION:t IS_UPDATABLE:8;\
 triggers|TRIGGER_CATALOG TRIGGER_SCHEMA TRIGGER_NAME EVENT_MANIPULATION:16 EVENT_OBJECT_SCHEMA \
 EVENT_OBJECT_TABLE ACTION_STATEMENT:t ACTION_TIMING:16;engines|ENGINE:32 SUPPORT:16 COMMENT:255 \
-TRANSACTIONS:8 XA:8 SAVEPOINTS:8";
+TRANSACTIONS:8 XA:8 SAVEPOINTS:8;check_constraints|@C CHECK_CLAUSE:t";
 trait D { fn d(self) -> Dt; }
 macro_rules! id { ($($t:ty => $s:ident $e:expr;)*) => { $(impl D for $t { fn d($s) -> Dt { $e } })* }; }
 id! { &str => self Dt::String(self.into()); String => self Dt::String(self); &String => self Dt::String(self.clone()); i64 => self Dt::Int64(self); }
@@ -45,6 +48,20 @@ pub(crate) fn simple_out(cols: Vec<(&str, &str)>, rows: Vec<Row>, lsn: Lsn) -> E
 pub fn match_show_like(val: &str, pat: Option<&str>) -> bool { pat.is_none_or(|p| sql_like_match(val, p, true)) }
 pub fn extract_show_like_pattern(filter: &Option<ShowStatementFilter>) -> Option<String> {
     match filter { Some(ShowStatementFilter::Like(s) | ShowStatementFilter::ILike(s)) => Some(s.clone()), _ => None }
+}
+pub fn apply_show_where(mut out: ExecutionOutput, filter: Option<&ShowStatementFilter>) -> DbResult<ExecutionOutput> {
+    let Some(ShowStatementFilter::Where(expr)) = filter else { return Ok(out); };
+    let scope = crate::expr::RowScope {
+        bindings: out.columns.iter().enumerate().map(|(i, c)| crate::expr::ColumnBinding {
+            table_alias: None, col_name: c.name.clone(), index: i, collation: simpledb_common::Collation::MysqlGeneralCi,
+        }).collect(),
+    };
+    let mut kept = Vec::with_capacity(out.rows.len());
+    for row in out.rows {
+        if crate::expr::eval_predicate(expr, &row, &scope)? { kept.push(row); }
+    }
+    out.rows = kept;
+    Ok(out)
 }
 pub fn col_key_and_extra(t: &TableSchema, c: &ColumnDef) -> (&'static str, String) {
     let eq = |n: &str| n.eq_ignore_ascii_case(&c.name); let c0 = |i: &IndexDef| i.state == Ready && i.columns.first().is_some_and(|x| eq(x));
@@ -66,19 +83,23 @@ fn push_is_row(ctx: &ExecCtx<'_>, rs: &mut Vec<Row>, row: Row) -> DbResult<()> {
 }
 fn push_idx_rows(ctx: &ExecCtx<'_>, rs: &mut Vec<Row>, t: &TableSchema, st: Option<&TableStats>, db: Option<&str>) -> DbResult<()> {
     let card = |c: &str| st.and_then(|s| s.columns.get(&c.to_ascii_lowercase()));
-    let mut add = |nu: i64, n: &str, cs: &[String], it: &str, ex: Option<&str>| -> DbResult<()> {
+    let mut add = |nu: i64, n: &str, cs: &[String], it: &str, ex: Option<&str>, descs: &[bool], pfxs: &[Option<u32>]| -> DbResult<()> {
         for i in 0..cs.len().max(1) {
             let c = cs.get(i).map(String::as_str); let cd = c.and_then(card).map_or(0, |x| x.ndv as i64);
+            let coll = if descs.get(i).copied().unwrap_or(false) { "D" } else { "A" };
+            let sub_part = pfxs.get(i).copied().flatten().map(i64::from);
             let mut r = db.map_or_else(|| drow![&t.name, nu], |d| drow!["def", d, &t.name, nu, d]);
-            r.extend(drow![n, i as i64 + 1, c, "A", cd, it, ex]); push_is_row(ctx, rs, r)?;
+            r.extend(drow![n, i as i64 + 1, c, coll, cd, it, ex]);
+            if db.is_some() { r.push(sub_part.map_or(Dt::Null, Dt::Int64)); }
+            push_is_row(ctx, rs, r)?;
         }
         Ok(())
-    }; if !t.has_implicit_rowid && !t.primary_key.is_empty() { add(0, "PRIMARY", &t.primary_key, "BTREE", None)?; }
+    }; if !t.has_implicit_rowid && !t.primary_key.is_empty() { add(0, "PRIMARY", &t.primary_key, "BTREE", None, &[], &[])?; }
     for x in t.indexes.iter().filter(|i| i.state == Ready) {
         let (it, ex) = match &x.kind {
             IndexKind::BTree => ("BTREE", None), IndexKind::Functional { expr_sql } => ("BTREE", Some(expr_sql.as_str())),
             IndexKind::MultiValued { expr_sql, .. } => ("MULTIVALUED", Some(expr_sql.as_str())), IndexKind::Inverted(_) => ("INVERTED", None),
-        }; add(i64::from(!x.is_unique), &x.name, &x.columns, it, ex)?;
+        }; add(i64::from(!x.is_unique), &x.name, &x.columns, it, ex, &x.col_desc, &x.prefix_lens)?;
     }
     Ok(())
 }
@@ -90,7 +111,7 @@ pub async fn load_information_schema_table(
     let (idx, sp) = hit.ok_or_else(|| E::TableNotFound(format!("information_schema.{lo}")))?; let (ten, cat) = (ctx.tenant, ctx.catalog);
     let (tid, lsn) = (ten.tenant_id, ctx.catalog_lsn(tx)); let vis = |d: &str, n: &str| ten.can_see_table(d, n);
     let mut dbs = cat.list_databases_at(tid, tx, lsn).await?; dbs.retain(|d| ten.can_see_database(&d.name));
-    let mut tables = Vec::new(); for d in if idx < 6 { &dbs[..] } else { &[] } {
+    let mut tables = Vec::new(); for d in if idx < 6 || idx == 10 { &dbs[..] } else { &[] } {
         ctx.check_timeout()?; for t in cat.list_tables_at(tid, &d.name, tx, lsn).await? {
             let _ = (crate::dist_plan::check_not_internal_gidx(&t.name).is_ok() && vis(&d.name, &t.name)).then(|| tables.push((d.name.as_str(), t)));
         }
@@ -100,14 +121,39 @@ pub async fn load_information_schema_table(
             0 => {
                 let n = live_stats(ctx, &t).await.map_or(0, |s| s.row_count as i64);
                 let (c, m) = (t.default_collation.sql_name(), n.saturating_mul(128));
-                push_is_row(ctx, &mut rs, drow!["def", d, t.name, "BASE TABLE", ENG, n, m, c])?;
+                let ai = if t.has_visible_auto_increment() {
+                    cat.show_next_auto_increment(tid, t.table_id, tx, ctx.catalog_as_of()).await.ok().map(|v| v as i64)
+                } else { None };
+                let ct_ts = if t.created_at_unix > 0 { Dt::Timestamp((t.created_at_unix as i64).saturating_mul(1_000_000)) } else { Dt::Null };
+                let mut r = drow!["def", d, t.name, "BASE TABLE", ENG, n, m, c, ai];
+                r.push(ct_ts);
+                r.push(Dt::String(t.comment.clone().unwrap_or_default()));
+                push_is_row(ctx, &mut rs, r)?;
             }
             1 => {
                 for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let ((k, ex), s) = (col_key_and_extra(&t, c), c.sql_type()); let b = s.split(['(', ' ']).next().unwrap().to_ascii_lowercase();
                     let nul = if c.nullable { "YES" } else { "NO" }; let ge = c.generated.as_ref().map_or("", |g| g.expr_sql.as_str());
+                    let (char_max, num_p, num_s, dt_p, cs_name): (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<&str>) = match &c.data_type {
+                        DataType::Varchar(n) => (n.map(i64::from), None, None, None, Some("utf8mb4")),
+                        DataType::Text => (Some(65535), None, None, None, Some("utf8mb4")),
+                        DataType::Enum(ms) => (ms.iter().map(|m| m.chars().count() as i64).max(), None, None, None, Some("utf8mb4")),
+                        DataType::TinyInt | DataType::UnsignedTinyInt => (None, Some(3), Some(0), None, None),
+                        DataType::SmallInt | DataType::UnsignedSmallInt => (None, Some(5), Some(0), None, None),
+                        DataType::Int | DataType::UnsignedInt => (None, Some(10), Some(0), None, None),
+                        DataType::BigInt | DataType::UnsignedBigInt => (None, Some(19), Some(0), None, None),
+                        DataType::Float => (None, Some(12), None, None, None),
+                        DataType::Double => (None, Some(22), None, None, None),
+                        DataType::Decimal { precision, scale } => (None, Some(*precision as i64), Some(*scale as i64), None, None),
+                        DataType::Bit(m) => (None, Some(*m as i64), None, None, None),
+                        DataType::Year => (None, Some(4), Some(0), None, None),
+                        DataType::DateTime | DataType::Timestamp | DataType::Time => (None, None, None, Some(0), None),
+                        DataType::DateTimeFsp(p) | DataType::TimestampFsp(p) | DataType::TimeFsp(p) => (None, None, None, Some(*p as i64), None),
+                        _ => (None, None, None, None, None),
+                    };
                     let mut r = drow!["def", d, &t.name, &c.name, i as i64 + 1]; r.extend(drow![c.default_expr_sql.as_deref(), nul, b, s]);
-                    r.extend(drow![k, ex, c.collation_name(), ge]); push_is_row(ctx, &mut rs, r)?;
+                    r.extend(drow![k, ex, c.collation_name(), ge, char_max, num_p, num_s, dt_p, cs_name, c.comment.as_deref().unwrap_or("")]);
+                    push_is_row(ctx, &mut rs, r)?;
                 }
             }
             2 => push_idx_rows(ctx, &mut rs, &t, live_stats(ctx, &t).await.as_deref(), Some(d))?, 3 | 4 => {
@@ -132,6 +178,11 @@ pub async fn load_information_schema_table(
                     push_is_row(ctx, &mut rs, drow!["def", d, &f.name, "PRIMARY", u, dl, &t.name, r])?;
                 }
             }
+            10 => {
+                for ck in &t.check_constraints {
+                    push_is_row(ctx, &mut rs, drow!["def", d, &ck.name, &ck.expr_sql])?;
+                }
+            }
             _ => {}
         }
     }
@@ -140,7 +191,7 @@ pub async fn load_information_schema_table(
             6 => push_is_row(ctx, &mut rs, drow!["def", d, "utf8mb4", "utf8mb4_general_ci"])?, 0 | 7 => {
                 for v in cat.list_views_at(tid, d, tx, lsn).await? {
                     match (vis(d, &v.name), idx) {
-                        (true, 0) => push_is_row(ctx, &mut rs, drow!["def", d, v.name, "VIEW", N, 0i64, 0i64, N])?,
+                        (true, 0) => push_is_row(ctx, &mut rs, drow!["def", d, v.name, "VIEW", N, 0i64, 0i64, N, Option::<i64>::None, Option::<i64>::None, "VIEW"])?,
                         (true, _) => { push_is_row(ctx, &mut rs, drow!["def", d, v.name, v.query_sql, "NO"])? }
                         _ => {}
                     }
@@ -163,7 +214,7 @@ pub async fn load_information_schema_table(
     let s = s.replace("@C", "CONSTRAINT_CATALOG CONSTRAINT_SCHEMA CONSTRAINT_NAME"); let (mut ps, mut ts) = (Vec::new(), Vec::new());
     for c in s.split_whitespace() {
         let (n, w) = c.split_once(':').unwrap_or((c, "64")); ps.push((n.into(), Collation::Utf8mb4GeneralCi));
-        ts.push(match w { "i" => DataType::Int, "b" => DataType::BigInt, "t" => DataType::Text, w => DataType::Varchar(Some(w.parse().unwrap())) });
+        ts.push(match w { "i" => DataType::Int, "b" => DataType::BigInt, "t" => DataType::Text, "ts" => DataType::Timestamp, w => DataType::Varchar(Some(w.parse().unwrap())) });
     }
     let sc = RowScope::from_names_with_collations(Some(alias.unwrap_or(table_name).into()), &ps); Ok((rs, sc, ts))
 }

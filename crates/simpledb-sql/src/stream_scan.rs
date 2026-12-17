@@ -183,7 +183,7 @@ pub(crate) async fn try_start_stream_select(
         }; let run: DbResult<()> = STATEMENT_MICROS.scope(qos.statement_micros, async {
             if limit == Some(0) { return Ok(()); }
             let scoped = txn_c.scoped_storage(tenant_c.tenant_id);
-            let ctx = ExecCtx { engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c, tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline, inverted_index_hint: false, view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None };
+            let ctx = ExecCtx { engine: &eng_c, scoped: &scoped, lock_mgr: txn_c.lock_manager(), catalog: &cat_c, tenants: &ten_c, tenant: &tenant_c, database: &eff_db_c, snapshot_lsn: snap_lsn, is_as_of, blob_inline_threshold: blob_inline, inverted_index_hint: false, dml_ignore: false, view_depth: 0, trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None };
             let prefix = codec::encode_table_row_prefix(tenant_c.tenant_id, schema.table_id);
             let end = codec::prefix_end(&prefix).ok_or_else(|| DbError::Corruption("invalid table row prefix".into()))?;
             let (mut cursor, mut scanned, mut skipped, mut emitted) = (prefix.to_vec(), 0u64, 0usize, 0usize);

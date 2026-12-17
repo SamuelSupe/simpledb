@@ -136,6 +136,38 @@ impl TsoWindowBackend for EtcdTsoBackend {
 }
 
 pub trait ClockSource: Send + Sync { fn now_ms(&self) -> u64; }
+
+/// Callback invoked before advancing the TSO window so DR control-plane persistence
+/// (`DrMetaOp::TsoWindowReserved`) can durably record the upper bound in S3 before issuing timestamps.
+pub type TsoWindowReserveHook = Arc<
+    dyn Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Wraps any [`TsoWindowBackend`] and durably invokes `on_reserve(next_window_ms)` BEFORE
+/// advancing the underlying window. Guarantees strictly monotonic TSO across total etcd loss.
+pub struct DrBackedTsoBackend {
+    inner: Arc<dyn TsoWindowBackend>,
+    on_reserve: TsoWindowReserveHook,
+}
+
+impl DrBackedTsoBackend {
+    pub fn new(inner: Arc<dyn TsoWindowBackend>, on_reserve: TsoWindowReserveHook) -> Arc<Self> {
+        Arc::new(Self { inner, on_reserve })
+    }
+}
+
+#[async_trait]
+impl TsoWindowBackend for DrBackedTsoBackend {
+    async fn load_window_ms(&self) -> DbResult<u64> { self.inner.load_window_ms().await }
+    async fn advance_window_ms(&self, expected_ms: u64, next_ms: u64) -> DbResult<bool> {
+        (self.on_reserve)(next_ms).await?;
+        self.inner.advance_window_ms(expected_ms, next_ms).await
+    }
+    fn is_healthy(&self) -> bool { self.inner.is_healthy() }
+    fn shutdown(&self) { self.inner.shutdown(); }
+}
 #[derive(Debug, Default)]
 pub struct SystemClock;
 impl ClockSource for SystemClock { fns! { fn now_ms(&self) -> u64 => now_unix_ms(); } }

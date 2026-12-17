@@ -14,7 +14,32 @@ fns! {
         let name = name.map_or_else(|| format!("chk_{pfx}_{n}"), |id| ident_name(&id)); CheckConstraintDef { name, expr_sql: format_mysql_node(expr) }
     }
     pub(super) fn mk_index(index_id: u32, name: String, columns: Vec<String>, is_unique: bool, kind: Ik) -> Idx {
-        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready }
+        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc: Vec::new(), prefix_lens: Vec::new() }
+    }
+    pub(super) fn mk_index_ext(
+        index_id: u32, name: String, columns: Vec<String>, is_unique: bool, kind: Ik, col_desc: Vec<bool>, prefix_lens: Vec<Option<u32>>,
+    ) -> Idx {
+        Idx { index_id, name, columns, is_unique, is_global: false, kind, state: Is::Ready, col_desc, prefix_lens }
+    }
+    pub(super) fn infer_dt_from_meta_and_rows(meta_ty: &str, rows: &[Row], col_idx: usize) -> AstDt {
+        for r in rows {
+            if let Some(d) = r.get(col_idx) && !d.is_null() {
+                return match d {
+                    D::Bool(_) => AstDt::Boolean, D::Int64(_) => AstDt::BigInt(None), D::UInt64(_) => AstDt::BigIntUnsigned(None),
+                    D::Float64(_) => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
+                    D::Decimal(_) | D::WideDecimal(_) => AstDt::Decimal(sqlparser::ast::ExactNumberInfo::PrecisionAndScale(38, 6)),
+                    D::Date(_) => AstDt::Date, D::Timestamp(_) => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
+                    D::Bytes(_) => AstDt::Blob(None), D::Jsonb(_) => AstDt::JSON,
+                    D::String(_) | D::Enum(..) => AstDt::Text, D::Null => continue,
+                };
+            }
+        }
+        match meta_ty.to_ascii_uppercase().as_str() {
+            "BIGINT" => AstDt::BigInt(None), "INT" | "INTEGER" => AstDt::Int(None), "BOOLEAN" | "BOOL" => AstDt::Boolean,
+            "DOUBLE" | "FLOAT" => AstDt::Double(sqlparser::ast::ExactNumberInfo::None),
+            "DATE" => AstDt::Date, "TIMESTAMP" | "DATETIME" => AstDt::Timestamp(None, sqlparser::ast::TimezoneInfo::None),
+            "JSON" => AstDt::JSON, "BLOB" => AstDt::Blob(None), _ => AstDt::Text,
+        }
     }
 }
 items! {
@@ -25,6 +50,7 @@ items! {
     pub(super) struct ParsedColOpts {
         nullable: bool, def_sql: Option<String>, on_upd: Option<u8>, auto_inc: bool,
         is_pk: bool, is_uk: bool, generated: Option<GeneratedColumnDef>, collation: Coll, explicit_coll: bool,
+        comment: Option<String>,
     }
 }
 fns! {
@@ -33,7 +59,8 @@ fns! {
     ) -> Res<ParsedColOpts> {
         let mut o = ParsedColOpts { nullable: !is_pk, collation: coll, ..Default::default() }; for (name, opt) in opts {
             match opt {
-                Co::Null if !is_pk => o.nullable = true, Co::Null | Co::Comment(_) | Co::CharacterSet(_) => {}
+                Co::Null if !is_pk => o.nullable = true, Co::Null | Co::CharacterSet(_) => {}
+                Co::Comment(c) => o.comment = Some(c),
                 Co::NotNull => o.nullable = false, Co::Default(e) => o.def_sql = Some(format_mysql_node(&e)), Co::OnUpdate(e) => {
                     let ts = matches!(dt, Dt::Timestamp | Dt::DateTime | Dt::TimestampFsp(_) | Dt::DateTimeFsp(_));
                     let p = ts.then(|| match uc(&e.to_string()).as_str() {
@@ -62,7 +89,7 @@ fns! {
         }
         if o.auto_inc {
             ensure!(
-                matches!(dt, Dt::TinyInt | Dt::SmallInt | Dt::Int | Dt::BigInt | Dt::UnsignedBigInt),
+                matches!(dt, Dt::TinyInt | Dt::SmallInt | Dt::Int | Dt::BigInt | Dt::UnsignedTinyInt | Dt::UnsignedSmallInt | Dt::UnsignedInt | Dt::UnsignedBigInt),
                 sem_err!("incorrect column specifier for column '{cname}': AUTO_INCREMENT requires an integer type")
             ); ensure!(o.generated.is_none(), sem_err!("generated column '{cname}' cannot be AUTO_INCREMENT"));
         }
@@ -75,7 +102,7 @@ fns! {
         ).then(|| sdt.to_string()); Col {
             col_id, name, data_type, declared_type,
             nullable: o.nullable, default_expr_sql: o.def_sql, on_update_precision: o.on_upd, auto_increment: o.auto_inc,
-            generated: o.generated, collation: o.collation,
+            generated: o.generated, collation: o.collation, comment: o.comment,
         }
     }
 }
@@ -122,17 +149,29 @@ fns! {
                 .then(|| parse_inverted_index_options(&ic.index_options)).transpose()?; (ic.name, ic.columns, false, inv)
             }
             other => return Err(unsup!("ALTER TABLE ADD CONSTRAINT {other}")),
-        }; let (kind, cols) = if let [key] = keys.as_slice() && inverted.is_none()
-        {
-            match &key.column.expr {
-                E::Identifier(id) => (Ik::BTree, vec![ident_name(id)]), E::Nested(i) => classify_functional_or_mv_index(i)?,
+        };
+        let single_non_col = inverted.is_none() && keys.len() == 1 && crate::row_io::extract_col_and_prefix(columns, &keys[0].column.expr).is_none();
+        let (kind, cols, col_desc, prefix_lens) = if single_non_col {
+            let key = &keys[0];
+            let (k, cs) = match &key.column.expr {
+                E::Nested(i) => classify_functional_or_mv_index(i)?,
                 other => classify_functional_or_mv_index(other)?,
-            }
+            };
+            (k, cs, Vec::new(), Vec::new())
         } else {
-            let cols = keys.iter().map(|k| match &k.column.expr {
-                    E::Identifier(id) => ident_name(id), e => e.to_string().trim_matches('`').into(),
-                }).collect();
-            (inverted.map_or(Ik::BTree, Ik::Inverted), cols)
+            let mut cols = Vec::with_capacity(keys.len());
+            let mut descs = Vec::with_capacity(keys.len());
+            let mut pfxs = Vec::with_capacity(keys.len());
+            for k in &keys {
+                let (cn, plen) = crate::row_io::extract_col_and_prefix(columns, &k.column.expr)
+                    .unwrap_or_else(|| (k.column.expr.to_string().trim_matches('`').into(), None));
+                cols.push(cn);
+                descs.push(matches!(k.column.options.sort, Some(OrderBySort::Desc)));
+                pfxs.push(plen);
+            }
+            let cd = if descs.iter().any(|&b| b) { descs } else { Vec::new() };
+            let pl = if pfxs.iter().any(Option::is_some) { pfxs } else { Vec::new() };
+            (inverted.map_or(Ik::BTree, Ik::Inverted), cols, cd, pl)
         }; let label = if unique { "UNIQUE constraint" } else { "INDEX" };
         check_idx_cols(&cols, label, columns)?; let bad_mv = unique && matches!(kind, Ik::MultiValued { .. });
         ensure!(!bad_mv, unsup!("UNIQUE is not supported on multi-valued indexes")); if matches!(kind, Ik::Inverted(_)) {
@@ -141,7 +180,7 @@ fns! {
             let err = sem_err!("inverted index requires a JSON column, got {} for '{col}'", cd.data_type); ensure!(cd.data_type == Dt::Json, err);
         }
         let pfx = if unique { "uk" } else { "idx" }; let nm = name.map_or_else(|| format!("{pfx}_{next_id}"), |n| ident_name(&n));
-        Ok(mk_index(next_id, nm, cols, unique, kind))
+        Ok(mk_index_ext(next_id, nm, cols, unique, kind, col_desc, prefix_lens))
     }
     pub(super) fn parse_auto_increment(value: &Value) -> Res<u64> {
         if let Value::Number(s, _) = value && let Ok(n) = s.parse::<u64>()
@@ -150,19 +189,116 @@ fns! {
     }
 }
 afns! {
-    pub(super) async fn execute_create_table(ctx: &Ctx<'_>, tx: &mut Tx, ct: CreateTable) -> Res<Out> {
-        ensure!(ct.query.is_none() && ct.like.is_none() && ct.clone.is_none(), unsup!("CREATE TABLE ... AS SELECT / LIKE / CLONE is not supported"));
+    async fn rebuild_table_pk(ctx: &Ctx<'_>, tx: &mut Tx, schema: &mut Schema, new_pk: Option<Vec<String>>) -> Res<()> {
+        let pfx = ctx.row_pfx(schema.table_id);
+        let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
+        let mut all_rows = Vec::new();
+        while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
+            for (rk, rv) in pg {
+                let row = ctx.dec_row(Some(tx), schema, &rk[pfx.len()..], &rv).await?;
+                ctx.charge_row(&row)?;
+                all_rows.push(row);
+            }
+        }
+        crate::table_data::clear(ctx, tx, schema.table_id).await?;
+        if let Some(pk_cols) = new_pk {
+            // Drop implicit _rowid column if present
+            let rowid_pos = schema.has_implicit_rowid.then(|| schema.column_index("_rowid")).flatten();
+            if let Some(rp) = rowid_pos {
+                schema.columns.remove(rp);
+                for r in &mut all_rows { if rp < r.len() { r.remove(rp); } }
+            }
+            for p in &pk_cols {
+                let ci = schema.column_index(p).ok_or_else(|| DbError::ColumnNotFound(p.clone()))?;
+                for r in &all_rows { ensure!(!r[ci].is_null(), DbError::NotNullViolation(p.clone())); }
+                schema.columns[ci].nullable = false;
+            }
+            schema.primary_key = pk_cols;
+            schema.has_implicit_rowid = false;
+        } else {
+            // Add implicit _rowid column
+            let rid = schema.next_col_id;
+            schema.next_col_id = rid.checked_add(1).ok_or_else(|| sem_err!("too many columns in table"))?;
+            let o = ParsedColOpts { collation: Coll::Utf8mb4Bin, auto_inc: true, ..Default::default() };
+            schema.columns.push(make_col_def(rid, "_rowid".into(), Dt::BigInt, &AstDt::BigInt(None), o));
+            schema.primary_key = vec!["_rowid".into()];
+            schema.has_implicit_rowid = true;
+            for (idx, r) in all_rows.iter_mut().enumerate() { r.push(D::Int64(idx as i64 + 1)); }
+        }
+        let mut seen_pks = HashSet::with_capacity(all_rows.len());
+        for mut row in all_rows {
+            populate_generated_columns(schema, &mut row)?;
+            let epk = encode_table_pk_suffix(schema, &row);
+            ensure!(seen_pks.insert(epk.clone()), DbError::DuplicateKey("PRIMARY".into()));
+            write_row_and_indexes_with_epk(ctx, tx, schema, &row, None, Some(&epk)).await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn execute_create_table(ctx: &Ctx<'_>, tx: &mut Tx, mut ct: CreateTable) -> Res<Out> {
+        ensure!(ct.clone.is_none(), unsup!("CREATE TABLE ... CLONE is not supported"));
+        let (eff_db, table_name) = ctx.res_priv(&ct.name, P::Ddl)?; let lctx = ctx.with_db(&eff_db);
+        let orig_ctx = ctx; let ctx = &lctx;
+        if let Some(like_kind) = ct.like.take() {
+            let src_name = match like_kind {
+                sqlparser::ast::CreateTableLikeKind::Plain(l) | sqlparser::ast::CreateTableLikeKind::Parenthesized(l) => l.name,
+            };
+            let (src_db, src_tbl) = resolve_db_and_table(orig_ctx.database, &src_name)?;
+            ctx.priv_check(&src_db, Some(&src_tbl), P::Select)?;
+            let src_schema = orig_ctx.table_at(&src_db, &src_tbl, Some(tx)).await?.ok_or(DbError::TableNotFound(src_tbl))?;
+            let mut cloned = src_schema;
+            cloned.table_id = 0; cloned.db_id = 0; cloned.name = table_name;
+            cloned.foreign_keys.clear(); cloned.has_inbound_fks = false; cloned.has_triggers = false;
+            cloned.partition = None; cloned.partition_group = None; cloned.schema_version = 0;
+            cloned.created_at_unix = simpledb_common::now_unix_secs();
+            if ct.temporary {
+                crate::session::create_temp_table(ctx.database, cloned, ct.if_not_exists)?;
+                return Ok(Out::empty_ok(tx.read_ts));
+            }
+            ctx.catalog.create_table_with_auto_increment(ctx.tid(), ctx.database, cloned, ct.if_not_exists, None, tx, ctx.lock_mgr).await?;
+            return Ok(Out::empty_ok(tx.read_ts));
+        }
+        let ctas_rows = if let Some(q) = ct.query.take() {
+            let qout = exec_query((orig_ctx, Some(tx), &CteMap::new()), *q).await?;
+            if ct.columns.is_empty() {
+                let mut seen_n = HashSet::new();
+                for (ci, cm) in qout.out.columns.iter().enumerate() {
+                    let cname = if cm.name.is_empty() { format!("col_{ci}") } else { cm.name.clone() };
+                    ensure!(seen_n.insert(lc(&cname)), sem_err!("duplicate column '{cname}'"));
+                    let inferred = infer_dt_from_meta_and_rows(&cm.data_type, &qout.out.rows, ci);
+                    ct.columns.push(sqlparser::ast::ColumnDef { name: Ident::new(cname), data_type: inferred, options: Vec::new() });
+                }
+            }
+            Some(qout.out.rows)
+        } else { None };
         const MAX_TABLE_COLUMNS: usize = 4_096;
         let empty_err = || DbError::SyntaxError("CREATE TABLE must define at least one column".into()); ensure!(!ct.columns.is_empty(), empty_err());
         ensure!(ct.columns.len() <= MAX_TABLE_COLUMNS, sem_err!("too many columns in table (max {MAX_TABLE_COLUMNS})"));
-        let (eff_db, table_name) = ctx.res_priv(&ct.name, P::Ddl)?; let lctx = ctx.with_db(&eff_db);
-        let ctx = &lctx; let (mut tbl_col, mut ai_start) = (Coll::MysqlGeneralCi, None);
+        let (mut tbl_col, mut ai_start, mut tbl_comment) = (Coll::MysqlGeneralCi, None, None::<String>);
+        if let Some(ref c) = ct.comment {
+            tbl_comment = Some(match c {
+                sqlparser::ast::CommentDef::WithEq(s) | sqlparser::ast::CommentDef::WithoutEq(s) => s.clone(),
+            });
+        }
         if let sqlparser::ast::CreateTableOptions::Plain(opts) = &ct.table_options {
             for opt in opts {
-                let sqlparser::ast::SqlOption::KeyValue { key, value } = opt else { continue; }; match obj_uc(key).as_str() {
-                    "COLLATE" | "DEFAULT COLLATE" => tbl_col = Coll::from_name(&value.to_string()), "AUTO_INCREMENT" => {
-                        let E::Value(v) = value else { return Err(sem_err!("invalid AUTO_INCREMENT value '{value}'")); };
-                        ai_start = Some(parse_auto_increment(&v.value)?);
+                match opt {
+                    sqlparser::ast::SqlOption::KeyValue { key, value } => match obj_uc(key).as_str() {
+                        "COLLATE" | "DEFAULT COLLATE" => tbl_col = Coll::from_name(&value.to_string()),
+                        "AUTO_INCREMENT" => {
+                            let E::Value(v) = value else { return Err(sem_err!("invalid AUTO_INCREMENT value '{value}'")); };
+                            ai_start = Some(parse_auto_increment(&v.value)?);
+                        }
+                        "COMMENT" => {
+                            if let E::Value(v) = value && let Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) = &v.value {
+                                tbl_comment = Some(s.clone());
+                            }
+                        }
+                        _ => {}
+                    },
+                    sqlparser::ast::SqlOption::Comment(c) => {
+                        tbl_comment = Some(match c {
+                            sqlparser::ast::CommentDef::WithEq(s) | sqlparser::ast::CommentDef::WithoutEq(s) => s.clone(),
+                        });
                     }
                     _ => {}
                 }
@@ -218,11 +354,52 @@ afns! {
             }
         }
         let schema = Schema {
-            default_collation: tbl_col, table_id: 0, db_id: 0, name: table_name, columns, primary_key: pk_cols, has_implicit_rowid, indexes,
+            default_collation: tbl_col, table_id: 0, db_id: 0, name: table_name.clone(), columns, primary_key: pk_cols, has_implicit_rowid, indexes,
             foreign_keys, check_constraints: chks, has_inbound_fks: self_ref, has_triggers: false,
             next_col_id: next_cid, next_index_id: next_iid, blob_inline_threshold_bytes: ctx.blob_inline_threshold, partition: None,
-            schema_version: 0, partition_group: None,
-        }; ctx.catalog.create_table_with_auto_increment(ctx.tid(), ctx.database, schema, ct.if_not_exists, ai_start, tx, ctx.lock_mgr).await?;
+            schema_version: 0, partition_group: None, comment: tbl_comment, created_at_unix: simpledb_common::now_unix_secs(),
+        };
+        if ct.temporary {
+            let mut tmp_schema = schema;
+            tmp_schema.table_id = u32::MAX - 1;
+            crate::session::create_temp_table(ctx.database, tmp_schema, ct.if_not_exists)?;
+            if let Some(rows_in) = ctas_rows {
+                let mut next_id = ai_start.unwrap_or(1);
+                crate::session::with_temp_table_mut(ctx.database, &table_name, |sc, store| {
+                    let vis_idxs: Vec<usize> = sc.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect();
+                    for raw in rows_in {
+                        ensure!(raw.len() == vis_idxs.len(), sem_err!("column count ({}) != value count ({})", vis_idxs.len(), raw.len()));
+                        let mut row = vec![D::Null; sc.columns.len()];
+                        for (&ci, val) in vis_idxs.iter().zip(raw) { row[ci] = cast_column(&val, &sc.columns[ci])?; }
+                        for (i, c) in sc.columns.iter().enumerate() {
+                            if c.auto_increment && row[i].is_null() { row[i] = D::UInt64(next_id).cast_to(&c.data_type)?; next_id += 1; }
+                        }
+                        populate_generated_columns(sc, &mut row)?; validate_row(sc, &row)?;
+                        store.push(row);
+                    }
+                    Ok(())
+                }).transpose()?;
+            }
+            return Ok(Out::empty_ok(tx.read_ts));
+        }
+        ctx.catalog.create_table_with_auto_increment(ctx.tid(), ctx.database, schema, ct.if_not_exists, ai_start, tx, ctx.lock_mgr).await?;
+        if let Some(rows_in) = ctas_rows {
+            let created = ctx.need_tbl_dml(ctx.database, &table_name, tx).await?;
+            let vis_idxs: Vec<usize> = created.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect();
+            for raw in rows_in {
+                ensure!(raw.len() == vis_idxs.len(), sem_err!("column count ({}) != value count ({})", vis_idxs.len(), raw.len()));
+                let mut row = vec![D::Null; created.columns.len()];
+                for (&ci, val) in vis_idxs.iter().zip(raw) { row[ci] = cast_column(&val, &created.columns[ci])?; }
+                for (i, c) in created.columns.iter().enumerate() {
+                    if c.generated.is_none() && c.auto_increment && row[i].is_null() {
+                        let next = ctx.catalog.next_auto_increment(ctx.tid(), created.table_id, None).await?;
+                        row[i] = D::UInt64(next).cast_to(&c.data_type)?;
+                    }
+                }
+                populate_generated_columns(&created, &mut row)?; validate_row(&created, &row)?;
+                write_row_and_indexes(ctx, tx, &created, &row, None).await?;
+            }
+        }
         Ok(Out::empty_ok(tx.read_ts))
     }
     pub(super) async fn execute_create_index(ctx: &Ctx<'_>, tx: &mut Tx, ci: CreateIndex) -> Res<Out> {
@@ -275,6 +452,7 @@ afns! {
             ObjectType::Table => {
                 for n in names {
                     let (db, tn) = ctx.res_priv(&n, P::Ddl)?; check_not_internal_gidx(&tn)?;
+                    if crate::session::drop_temp_table(&db, &tn) { continue; }
                     if ctx.table_for_upd(&db, &tn, tx).await?.is_some() { ctx.check_refs(&db, &tn, None, tx, "drop").await?; }
                     if let Some(s) = ctx.catalog.drop_table(tid, &db, &tn, ie, tx, lm).await? {
                         let phys = s.partition.as_ref().map_or(s.table_id, |p| p.physical_id(s.table_id));
@@ -516,24 +694,71 @@ afns! {
                         sem_err!("too many columns in table '{}' (column ID limit exceeded)", schema.name)
                     })?; let dt = sql_type_to_data_type(&column_def.data_type)?;
                     let opts = column_def.options.into_iter().map(|x| (x.name, x.option)); let dc = def_col_collation(&dt, schema.default_collation);
-                    let o = parse_col_opts((&cname, &dt, dc, false, false), opts, None)?;
+                    let can_ai = !schema.columns.iter().any(|c| c.auto_increment && !(schema.has_implicit_rowid && c.name == "_rowid"));
+                    let (mut add_chks, mut add_fks) = (Vec::new(), Vec::new());
+                    let o = parse_col_opts((&cname, &dt, dc, false, can_ai), opts, Some((&mut add_chks, &mut add_fks)))?;
+                    let (is_uk, is_pk_opt, is_gen) = (o.is_uk, o.is_pk, o.generated.is_some());
+                    ensure!(!is_pk_opt || schema.has_implicit_rowid, sem_err!("multiple primary key defined"));
                     let col = make_col_def(schema.next_col_id, cname.clone(), dt, &column_def.data_type, o); validate_enum_definition(&col)?;
-                    let (def_val, end, vis) = (default_column_value(&col)?, pend(&pfx), ctx.engine.visible_lsn());
-                    if !col.nullable && def_val.is_null() {
+                    let (def_val, end, vis) = (if is_gen { D::Null } else { default_column_value(&col)? }, pend(&pfx), ctx.engine.visible_lsn());
+                    if !is_gen && !col.nullable && def_val.is_null() && !col.auto_increment {
                         let any = !tx.scan_at_limit(ctx.scoped, &pfx, &end, vis, 1).await?.is_empty();
                         ensure!(!any, DbError::NotNullViolation(cname));
-                    } else if !def_val.is_null() {
+                    } else if !is_gen && (!def_val.is_null() || col.auto_increment) {
                         ctx.check_storage_quota(0)?; let (pre_len, mut cur, mut wb) = (schema.columns.len(), pfx.clone(), 0u64);
+                        let mut next_ai = 1u64;
                         while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
                             for (rk, rv) in pg {
                                 let mut cells = decoded_cells(&rv, pre_len)?;
-                                let cell = write_blob(ctx, tx, &schema, (&rk[pfx.len()..], col.col_id, None, &def_val)).await?;
+                                let v = if col.auto_increment { let x = D::UInt64(next_ai).cast_to(&col.data_type)?; next_ai += 1; x } else { def_val.clone() };
+                                let cell = write_blob(ctx, tx, &schema, (&rk[pfx.len()..], col.col_id, None, &v)).await?;
                                 if let StoredCell::BlobRef(r) = &cell { wb = wb.saturating_add(r.byte_len as u64); } cells.push(cell);
                                 let enc = try_encode_row_cells(&cells)?; ctx.add_quota(&mut wb, enc.len() as u64)?; ctx.put(tx, rk, enc).await?;
                             }
                         }
                     }
                     schema.columns.push(col); schema.next_col_id = next_cid; reposition_col(ctx, tx, &mut schema, &cname, column_position).await?;
+                    if is_gen {
+                        generated_col_eval_order(&schema.columns)?;
+                        if schema.columns.iter().find(|c| eq_ci(&c.name, &cname)).is_some_and(|c| c.generated.as_ref().is_some_and(|g| g.stored)) {
+                            let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
+                            while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
+                                for (rk, rv) in pg {
+                                    let epk = &rk[pfx.len()..];
+                                    let mut r = ctx.dec_row(Some(tx), &schema, epk, &rv).await?;
+                                    populate_generated_columns(&schema, &mut r)?;
+                                    write_row_and_indexes_with_epk(ctx, tx, &schema, &r, None, Some(epk)).await?;
+                                }
+                            }
+                        }
+                    }
+                    if is_uk {
+                        let idx = mk_index(schema.next_index_id, format!("uk_{cname}"), vec![cname.clone()], true, Ik::BTree);
+                        backfill_index(ctx, tx, &schema, &idx).await?;
+                        schema.next_index_id += 1; schema.indexes.push(idx);
+                    }
+                    for chk in add_chks {
+                        schema.check_constraints.push(chk);
+                        let (mut cur, end, vis) = (pfx.clone(), pend(&pfx), ctx.engine.visible_lsn());
+                        while let Some(pg) = ctx.scan_latest_page(tx, &mut cur, &end, vis).await? {
+                            for (rk, rv) in pg {
+                                let r = ctx.dec_row(Some(tx), &schema, &rk[pfx.len()..], &rv).await?; check_table_constraints(&schema, &r)?;
+                            }
+                        }
+                    }
+                    for pfk in add_fks {
+                        let sf = (&*schema.name, schema.primary_key.as_slice(), schema.columns.as_slice());
+                        let new_fk = resolve_fk(ctx, tx, sf, pfk).await?;
+                        let parent_s = if eq_ci(&new_fk.ref_table, &schema.name) { schema.has_inbound_fks = true; None } else {
+                            let mut p = ctx.table_for_upd(ctx.database, &new_fk.ref_table, tx).await?
+                                .ok_or_else(|| DbError::ForeignKeyViolation(format!("{}: referenced table '{}' not found", new_fk.name, new_fk.ref_table)))?;
+                            p.has_inbound_fks = true; ctx.save_schema(&p, tx).await?; Some(p)
+                        };
+                        let ps = parent_s.as_ref().unwrap_or(&schema);
+                        validate_fk_for_existing_rows_batched(ctx, tx, &schema, ps, &new_fk).await?;
+                        schema.foreign_keys.push(new_fk);
+                    }
+                    if is_pk_opt { rebuild_table_pk(ctx, tx, &mut schema, Some(vec![cname])).await?; }
                 }
                 Ato::ModifyColumn { col_name, data_type, options, column_position } => {
                     let cn = ident_name(&col_name); modify_col(ctx, tx, &mut schema, (&cn, &cn, &data_type, Some(options), column_position)).await?;
@@ -646,8 +871,30 @@ afns! {
                         }; let ps = parent_s.as_ref().unwrap_or(&schema);
                         validate_fk_for_existing_rows_batched(ctx, tx, &schema, ps, &new_fk).await?; schema.foreign_keys.push(new_fk);
                     }
+                    Tc::PrimaryKey(pk) => {
+                        ensure!(schema.has_implicit_rowid, sem_err!("multiple primary key defined"));
+                        let pk_cols: Vec<String> = pk.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                        check_idx_cols(&pk_cols, "PRIMARY KEY", &schema.columns)?;
+                        rebuild_table_pk(ctx, tx, &mut schema, Some(pk_cols)).await?;
+                    }
                     other => return Err(unsup!("ALTER TABLE ADD CONSTRAINT {other}")),
-                }, Ato::DropConstraint { name, if_exists,.. } => {
+                }, Ato::DropPrimaryKey { .. } => {
+                    ensure!(!schema.has_implicit_rowid, sem_err!("table '{}' has no explicit PRIMARY KEY", schema.name));
+                    for pkc in &schema.primary_key {
+                        ctx.check_refs(ctx.database, &schema.name, Some(pkc), tx, "drop PRIMARY KEY on").await?;
+                        if let Some(ci) = schema.column_index(pkc) {
+                            ensure!(!schema.columns[ci].auto_increment, sem_err!("incorrect table definition; AUTO_INCREMENT column '{pkc}' must be defined as a key"));
+                        }
+                    }
+                    rebuild_table_pk(ctx, tx, &mut schema, None).await?;
+                }
+                Ato::DropForeignKey { name, .. } => {
+                    let cname = ident_name(&name);
+                    let b_fk = schema.foreign_keys.len();
+                    schema.foreign_keys.retain(|f| !eq_ci(&f.name, &cname));
+                    ensure!(schema.foreign_keys.len() < b_fk, sem_err!("foreign key '{cname}' not found"));
+                }
+                Ato::DropConstraint { name, if_exists,.. } => {
                     let (cname, b_fk, b_ck) = (ident_name(&name), schema.foreign_keys.len(), schema.check_constraints.len());
                     schema.foreign_keys.retain(|f| !eq_ci(&f.name, &cname)); schema.check_constraints.retain(|c| !eq_ci(&c.name, &cname));
                     let miss = schema.foreign_keys.len() == b_fk && schema.check_constraints.len() == b_ck;

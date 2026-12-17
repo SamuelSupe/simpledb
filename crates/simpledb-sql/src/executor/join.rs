@@ -18,6 +18,15 @@ pub(super) fn join_kind_and_on(op: &Jo) -> (Option<Jk>, Option<&E>) {
         _ => (None, None),
     }
 }
+pub(super) fn join_using_cols(op: &Jo) -> Option<(Jk, &[ObjectName])> {
+    match op {
+        Jo::Inner(Jc::Using(cs)) | Jo::Join(Jc::Using(cs)) | Jo::CrossJoin(Jc::Using(cs)) => Some((Jk::Inner, cs)),
+        Jo::LeftOuter(Jc::Using(cs)) | Jo::Left(Jc::Using(cs)) => Some((Jk::Left, cs)),
+        Jo::RightOuter(Jc::Using(cs)) | Jo::Right(Jc::Using(cs)) => Some((Jk::Right, cs)),
+        Jo::FullOuter(Jc::Using(cs)) => Some((Jk::Full, cs)),
+        _ => None,
+    }
+}
 pub(super) type PendingJoin<'a> = (&'a Tf, Jk, Option<&'a E>);
 fns! {
     pub(super) fn push_joins<'a>(pending: &mut Vec<PendingJoin<'a>>, joins: &'a [Join]) -> Res<()> {
@@ -181,9 +190,25 @@ items! {
     pub(super) type FactorIn<'a> = (&'a Tf, Option<&'a E>, OptU, Option<OrderPushHint<'a>>);
     pub(super) type FromOut = (Rel, bool, bool);
     #[derive(Clone, Copy)]
-    pub(super) struct FromCtx<'a>(pub(super) &'a Ctx<'a>, pub(super) Option<Lm>, pub(super) Option<(bool, &'a [&'a E])>, pub(super) &'a CteMap);
+    pub(super) struct FromCtx<'a>(pub(super) &'a Ctx<'a>, pub(super) Option<&'a RowLock>, pub(super) Option<(bool, &'a [&'a E])>, pub(super) &'a CteMap);
 }
-impl FromCtx<'_> {
+impl<'a> FromCtx<'a> {
+    #[inline(never)]
+    fn load_r_fast_boxed<'b>(self, tx: OptMutTx<'b>, sp: JoinStep<'b>, l: &'b Rel) -> BoxFut<'b, Res<Option<Rel>>> where 'a: 'b {
+        Box::pin(self.load_r_fast(tx, sp, l))
+    }
+    #[inline(never)]
+    fn eval_twj_boxed<'b>(self, tx: OptMutTx<'b>, inp: TwjIn<'b>) -> BoxFut<'b, Res<FromOut>> where 'a: 'b {
+        Box::pin(self.eval_twj(tx, inp))
+    }
+    #[inline(never)]
+    pub(super) fn eval_from_boxed<'b>(self, tx: OptMutTx<'b>, sel: &'b Select, h: FromHints<'b>) -> BoxFut<'b, Res<FromOut>> where 'a: 'b {
+        Box::pin(self.eval_from(tx, sel, h))
+    }
+    #[inline(never)]
+    fn load_factor_boxed<'b>(self, tx: OptMutTx<'b>, inp: FactorIn<'b>) -> BoxFut<'b, Res<FromOut>> where 'a: 'b {
+        Box::pin(self.load_factor(tx, inp))
+    }
     afns! {
         async fn load_r_fast(self, tx: OptMutTx<'_>, sp: JoinStep<'_>, l: &Rel) -> Res<Option<Rel>> {
             let (rel, kind, on_expr, r_pushed) = sp; ret_if!(self.1.is_some() || !matches!(kind, Jk::Inner | Jk::Left));
@@ -224,17 +249,35 @@ impl FromCtx<'_> {
             }; Ok(Some((out_rows, r_scope, r_types)))
         }
         async fn join_step(self, mut t: OptMutTx<'_>, sp: JoinStep<'_>, lim: OptU, l: Rel) -> Res<Rel> {
-            let r = match Box::pin(self.load_r_fast(t.as_deref_mut(), sp, &l)).await? {
-                Some(fast) => fast, None => { Box::pin(self.load_factor(t, (sp.0, sp.3, None, None))).await?.0 }
+            let r = match self.load_r_fast_boxed(t.as_deref_mut(), sp, &l).await? {
+                Some(fast) => fast, None => { self.load_factor_boxed(t, (sp.0, sp.3, None, None)).await?.0 }
             }; exec_join(self.0, sp.1, l, r, sp.2, lim)
         }
         async fn eval_twj(self, mut tx: OptMutTx<'_>, inp: TwjIn<'_>) -> Res<FromOut> {
-            let (item, sel, single, ual, (early_limit, join_limit, order_hint)) = inp; let mut pending = Vec::new();
+            let (item, sel, single, ual, (early_limit, join_limit, order_hint)) = inp;
+            let has_using = item.joins.iter().any(|j| join_using_cols(&j.join_operator).is_some());
+            if has_using {
+                let final_jlim = sel.is_none().then_some(join_limit).flatten();
+                let (mut l, _, _) = self.load_factor_boxed(tx.as_deref_mut(), (&item.relation, None, None, None)).await?;
+                let n = item.joins.len();
+                for (ji, j) in item.joins.iter().enumerate() {
+                    let step_lim = (ji + 1 == n).then_some(final_jlim).flatten();
+                    if let Some((k, ucols)) = join_using_cols(&j.join_operator) {
+                        let r = self.load_factor_boxed(tx.as_deref_mut(), (&j.relation, None, None, None)).await?.0;
+                        l = exec_join_using(self.0, k, l, r, ucols, step_lim)?;
+                    } else {
+                        let (Some(k), on_expr) = join_kind_and_on(&j.join_operator) else { return Err(unsup!("join type: {:?}", j.join_operator)); };
+                        l = self.join_step(tx.as_deref_mut(), (&j.relation, k, on_expr, None), step_lim, l).await?;
+                    }
+                }
+                return Ok((l, false, false));
+            }
+            let mut pending = Vec::new();
             push_joins(&mut pending, &item.joins)?; let final_jlim = sel.is_none().then_some(join_limit).flatten(); if !single && self.1.is_none() {
                 let cte_keys: StrSet = self.3.keys().cloned().collect();
                 if let Some(cbo) = plan_cbo_joins(self.0, tx.as_deref(), (&item.relation, &pending, sel, ual, &cte_keys)).await? {
                     let drv = &cbo.nodes[cbo.driving_idx];
-                    let mut l = Box::pin(self.load_factor(tx.as_deref_mut(), (drv.factor, drv.pushed_filter.as_ref(), None, None))).await?.0;
+                    let mut l = self.load_factor_boxed(tx.as_deref_mut(), (drv.factor, drv.pushed_filter.as_ref(), None, None)).await?.0;
                     let (mut offs, n_steps) = (vec![0usize; cbo.nodes.len()], cbo.steps.len()); for (si, step) in cbo.steps.iter().enumerate() {
                         let rn = &cbo.nodes[step.0]; offs[step.0] = l.2.len(); let step_lim = (si + 1 == n_steps).then_some(final_jlim).flatten();
                         let spec = (rn.factor, Jk::Inner, step.1.as_ref(), rn.pushed_filter.as_ref());
@@ -252,7 +295,7 @@ impl FromCtx<'_> {
             let last_right = pending.iter().rposition(|(_, k, _)| k.preserves_right()); let first_pushed = (!single && last_right.is_none())
                 .then(|| extract_pushed_join_filter(&item.relation, sel, ual)).flatten();
             let (flt, oh) = match single { true => (sel, order_hint), false => (first_pushed.as_ref(), None) };
-            let (mut l, filter_applied, order_sat) = Box::pin(self.load_factor(tx.as_deref_mut(), (&item.relation, flt, early_limit, oh))).await?;
+            let (mut l, filter_applied, order_sat) = self.load_factor_boxed(tx.as_deref_mut(), (&item.relation, flt, early_limit, oh)).await?;
             let n_pending = pending.len(); for (j_idx, (rel, kind, on_expr)) in pending.into_iter().enumerate() {
                 let r_pushed = (!kind.preserves_left() && last_right.is_none_or(|lr| lr <= j_idx))
                     .then(|| extract_pushed_join_filter(rel, sel, ual)).flatten();
@@ -270,10 +313,10 @@ impl FromCtx<'_> {
                     && let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, tx.as_deref()).await
                 { ab = table_scope(&s, alias.as_ref().map(|a| ident_name(&a.name)).as_deref()).bindings; }
                 Some((oe, lim, collect_shadowing_aliases(&sel.projection, &Scope { bindings: ab })))
-            } else { None }; let (mut l, flt_app, osat) = Box::pin(self.eval_twj(
+            } else { None }; let (mut l, flt_app, osat) = self.eval_twj_boxed(
                 tx.as_deref_mut(), (first, sel.selection.as_ref(), single, &ual, (early_lim, join_lim, oh)),
-            )).await?; for extra in sel.from.iter().skip(1) {
-                let r = Box::pin(self.eval_twj(tx.as_deref_mut(), (extra, sel.selection.as_ref(), false, &ual, (None, None, None)))).await?.0;
+            ).await?; for extra in sel.from.iter().skip(1) {
+                let r = self.eval_twj_boxed(tx.as_deref_mut(), (extra, sel.selection.as_ref(), false, &ual, (None, None, None))).await?.0;
                 l = exec_join(self.0, Jk::Inner, l, r, None, None)?;
             }
             Ok((l, flt_app && single, osat && single))
@@ -293,7 +336,13 @@ impl FromCtx<'_> {
                         let sc = scope_from_cols(Some(alias_name.unwrap_or(tn)), cols, colls);
                         return Ok(((rows.clone(), sc, vec![Dt::Text; cols.len()]), false, false));
                     }
-                    let table_opt = if self.1.is_some() {
+                    if let Some((ts, trows)) = crate::session::get_temp_table(&eff_db, &tn) {
+                        for (i, r) in trows.iter().enumerate() { ctx.tick(i)?; ctx.charge_row(r)?; }
+                        let (sc, types) = (table_scope(&ts, alias_name.as_deref()), table_col_types(&ts));
+                        return Ok(((trows, sc, types), false, false));
+                    }
+                    let eff_lock = self.1.filter(|rl| rl.applies_to(&tn, alias_name.as_deref()));
+                    let table_opt = if eff_lock.is_some() {
                         let t = tx.as_deref_mut().filter(|t| !t.read_only).ok_or(DbError::ReadOnly)?; ctx.table_for_dml(&eff_db, &tn, t).await?
                     } else { ctx.table_arc_at(&eff_db, &tn, tx.as_deref()).await? }; if let Some(s) = table_opt {
                         ensure!(s.partition.is_none(), unsup!("partitioned table '{}' must be queried through a distributed Router", s.name));
@@ -307,7 +356,7 @@ impl FromCtx<'_> {
                             let (ca, r, sat) = ordered_ap(&s, &scope, base_ap, (Some(oe), shadow, lim_cap.is_some()));
                             (ca, r, sat, if sat { lim_cap } else { early_lim })
                         } else { (base_ap, false, false, early_lim) };
-                        let so = ScanCtx::new(ctx, &s, (self.1, needed.as_ref(), &scope, flt, eff_lim));
+                        let so = ScanCtx::new(ctx, &s, (eff_lock, needed.as_ref(), &scope, flt, eff_lim));
                         let rows = Box::pin(so.by_ap(tx, &ap, rev)).await?; return Ok(((rows, scope, types), filter_applied, osat));
                     }
                     if let Some(view) = ctx.view_at(&eff_db, &tn, tx.as_deref()).await? {
@@ -327,6 +376,11 @@ impl FromCtx<'_> {
                     let (al, cl) = (ca.len(), qout.out.columns.len());
                     ensure!(al == 0 || al == cl, sem_err!("derived table alias column count ({al}) != column count ({cl})"));
                     Ok(finish_sq_factor(qout, alias.as_ref().map(|a| ident_name(&a.name)), &ca))
+                }
+                Tf::NestedJoin { table_with_joins, .. } => {
+                    let ual = collect_unique_table_aliases_from(std::slice::from_ref(table_with_joins.as_ref()));
+                    let (rel, _, _) = self.eval_twj_boxed(tx, (table_with_joins, None, false, &ual, (None, None, None))).await?;
+                    Ok((rel, false, false))
                 }
                 other => Err(unsup!("FROM clause: {other}")),
             }
@@ -476,6 +530,104 @@ impl JoinCtx<'_> {
     }
 }
 fns! {
+    pub(super) fn exec_join_using(ctx: &Ctx<'_>, kind: Jk, l: Rel, r: Rel, using_cols: &[ObjectName], lim: OptU) -> Res<Rel> {
+        let ((lrows, ls, ltypes), (rrows, rs, rtypes)) = (l, r);
+        let lw = ltypes.len();
+        let mut pairs: Vec<(usize, usize, Coll)> = Vec::with_capacity(using_cols.len());
+        let mut drop_r: Vec<usize> = Vec::with_capacity(using_cols.len());
+        for u in using_cols {
+            let cn = object_name_last(u);
+            let li = ls.resolve(None, &cn)?;
+            let ri = rs.resolve(None, &cn)?;
+            let col = ls.bindings.iter().find(|b| b.index == li).map_or(Coll::Utf8mb4Bin, |b| b.collation);
+            pairs.push((li, ri, col));
+            if !drop_r.contains(&ri) { drop_r.push(ri); }
+        }
+        // Build synthetic equi-join ON condition over combined scope using column indices directly
+        let mut joined_rows = Vec::new();
+        let mut r_matched = vec![false; usize::from(kind.preserves_right()) * rrows.len()];
+        let eq_key = |row: &[D], cols: &[(usize, Coll)]| -> Option<Vec<EqKey>> {
+            let mut ks = Vec::with_capacity(cols.len());
+            for &(idx, c) in cols {
+                if row[idx].is_null() { return None; }
+                ks.push(EqKey::from_datum(&row[idx], c));
+            }
+            Some(ks)
+        };
+        let l_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(li, _, c)| (li, c)).collect();
+        let r_cols: Vec<(usize, Coll)> = pairs.iter().map(|&(_, ri, c)| (ri, c)).collect();
+        let mut ht: HashMap<Vec<EqKey>, Vec<usize>> = HashMap::with_capacity(rrows.len());
+        for (ri_idx, rr) in rrows.iter().enumerate() {
+            ctx.tick(ri_idx)?;
+            if let Some(k) = eq_key(rr, &r_cols) { ht.entry(k).or_default().push(ri_idx); }
+        }
+        let mk_out = |lr: &[D], rr: &[D], coalesce_from_r: bool| -> Row {
+            let mut row = Vec::with_capacity(lw + rtypes.len() - drop_r.len());
+            row.extend_from_slice(lr);
+            if coalesce_from_r {
+                for &(li, ri, _) in &pairs {
+                    if row[li].is_null() { row[li] = rr[ri].clone(); }
+                }
+            }
+            for (i, v) in rr.iter().enumerate() {
+                if !drop_r.contains(&i) { row.push(v.clone()); }
+            }
+            row
+        };
+        let null_l = vec![D::Null; lw];
+        let null_r = vec![D::Null; rtypes.len()];
+        for (li_idx, lr) in lrows.iter().enumerate() {
+            ctx.tick(li_idx)?;
+            if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+            let mut matched = false;
+            if let Some(lk) = eq_key(lr, &l_cols) && let Some(cands) = ht.get(&lk) {
+                for &ri_idx in cands {
+                    let rr = &rrows[ri_idx];
+                    let exact = pairs.iter().all(|&(li, ri, c)| !lr[li].is_null() && !rr[ri].is_null() && cmp_datum_collation(&lr[li], &rr[ri], c) == Ord::Equal);
+                    if exact {
+                        let row = mk_out(lr, rr, false);
+                        ctx.charge_row(&row)?;
+                        joined_rows.push(row);
+                        matched = true;
+                        if kind.preserves_right() { r_matched[ri_idx] = true; }
+                        if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                    }
+                }
+            }
+            if !matched && kind.preserves_left() && !lim.is_some_and(|m| joined_rows.len() >= m) {
+                let row = mk_out(lr, &null_r, false);
+                ctx.charge_row(&row)?;
+                joined_rows.push(row);
+            }
+        }
+        if kind.preserves_right() {
+            for (ri_idx, rr) in rrows.iter().enumerate() {
+                if lim.is_some_and(|m| joined_rows.len() >= m) { break; }
+                if !r_matched[ri_idx] {
+                    let row = mk_out(&null_l, rr, true);
+                    ctx.charge_row(&row)?;
+                    joined_rows.push(row);
+                }
+            }
+        }
+        // Build combined scope without duplicating dropped USING columns in output
+        let mut out_bindings = ls.bindings;
+        let mut out_types = ltypes;
+        let mut r_index_map = vec![0usize; rtypes.len()];
+        for (i, ty) in rtypes.into_iter().enumerate() {
+            if !drop_r.contains(&i) {
+                r_index_map[i] = out_types.len();
+                out_types.push(ty);
+            }
+        }
+        for mut b in rs.bindings {
+            if !drop_r.contains(&b.index) {
+                b.index = r_index_map[b.index];
+                out_bindings.push(b);
+            }
+        }
+        Ok((joined_rows, Scope { bindings: out_bindings }, out_types))
+    }
     pub(super) fn exec_join(ctx: &Ctx<'_>, kind: Jk, l: Rel, r: Rel, on: Option<&E>, lim: OptU) -> Res<Rel> {
         let ((lrows, ls, mut ltypes), (rrows, rs, rtypes)) = (l, r);
         let (w, cs) = ((ltypes.len(), rtypes.len()), combine_scopes(&ls, &rs, ltypes.len()));

@@ -11,7 +11,7 @@ fns! {
             }
     }
     pub(super) fn covering_map(s: &Schema, idx: &Idx, nd: ColSet<'_>, flt: Option<&E>) -> Option<CovMap> {
-        ret_if!(!matches!(idx.kind, Ik::BTree) => None);
+        ret_if!(!matches!(idx.kind, Ik::BTree) || idx.has_prefix() || idx.has_desc() => None);
         let all_vis = || { s.columns.iter().filter(|c| !(s.has_implicit_rowid && c.name == "_rowid")).map(|c| c.col_id) };
         let mut req: HashSet<u16> = nd.cloned().unwrap_or_else(|| all_vis().collect());
         if let Some(f) = flt { match collect_referenced_col_ids(s, &[f], false) { Some(ids) => req.extend(ids), None => req.extend(all_vis()) } }
@@ -49,42 +49,60 @@ fns! {
         Ok(row)
     }
     pub(super) fn btree_epk(idx: &Idx, pfx_len: usize, nc: usize, k: &Bytes, v: &Bytes) -> Option<Bytes> {
-        ret_if!(idx.is_unique => Some(v.clone())); let mut rem = k.get(pfx_len..)?; for _ in 0..nc { rem = decode_datum_memcomparable(rem).ok()?.1; }
+        ret_if!(idx.is_unique => Some(v.clone())); let mut rem = k.get(pfx_len..)?;
+        for i in 0..nc {
+            rem = if idx.is_col_desc(i) { simpledb_common::codec::decode_datum_memcomparable_desc(rem).ok()?.1 }
+            else { decode_datum_memcomparable(rem).ok()?.1 };
+        }
         Some(k.slice(k.len() - rem.len()..))
     }
-    pub(super) fn access_path_satisfies_order(schema: &Schema, ap: &Ap, order_cols: &[usize]) -> bool {
-        let pk_ok = !schema.has_implicit_rowid && !schema.primary_key.is_empty(); let (key_cols, eq_len) = match ap {
-            Ap::PkPointGet { .. } => return true, Ap::TableScan if pk_ok => (schema.pk_col_indices(), 0),
-            Ap::PkRangeScan { eq_prefix, .. } if pk_ok => (schema.pk_col_indices(), eq_prefix.len()),
-            Ap::IndexScan { index, eq_prefix,.. } if matches!(index.kind, Ik::BTree) => {
+    pub(super) fn access_path_satisfies_order_dirs(schema: &Schema, ap: &Ap, order_cols: &[(usize, bool)]) -> Option<bool> {
+        let pk_ok = !schema.has_implicit_rowid && !schema.primary_key.is_empty();
+        let (key_cols, key_descs, eq_len): (Vec<usize>, Vec<bool>, usize) = match ap {
+            Ap::PkPointGet { .. } => return Some(false),
+            Ap::TableScan if pk_ok => { let pk = schema.pk_col_indices(); let d = vec![false; pk.len()]; (pk, d, 0) }
+            Ap::PkRangeScan { eq_prefix, .. } if pk_ok => { let pk = schema.pk_col_indices(); let d = vec![false; pk.len()]; (pk, d, eq_prefix.len()) }
+            Ap::IndexScan { index, eq_prefix, .. } if matches!(index.kind, Ik::BTree) && !index.has_prefix() => {
                 let mut kc: Vec<_> = index.columns.iter().filter_map(|c| schema.column_index(c)).collect();
-                ret_if!(kc.len() != index.columns.len() => false); if !index.is_unique && !schema.has_implicit_rowid {
-                    for pk_i in schema.pk_col_indices() { if !kc.contains(&pk_i) { kc.push(pk_i); } }
+                ret_if!(kc.len() != index.columns.len() => None);
+                let mut kd: Vec<bool> = (0..index.columns.len()).map(|i| index.is_col_desc(i)).collect();
+                if !index.is_unique && !schema.has_implicit_rowid {
+                    for pk_i in schema.pk_col_indices() { if !kc.contains(&pk_i) { kc.push(pk_i); kd.push(false); } }
                 }
-                (kc, eq_prefix.len())
+                (kc, kd, eq_prefix.len())
             }
-            _ => return false,
-        }; let pinned_end = eq_len.min(key_cols.len()); let (pinned, mut cursor) = (&key_cols[..pinned_end], pinned_end);
-        for &oc in order_cols { cont_if!(pinned.contains(&oc)); ret_if!(key_cols.get(cursor) != Some(&oc) => false); cursor += 1; }
-        true
+            _ => return None,
+        };
+        let pinned_end = eq_len.min(key_cols.len());
+        let (pinned, mut cursor) = (&key_cols[..pinned_end], pinned_end);
+        let mut chosen_rev: Option<bool> = None;
+        for &(oc, want_desc) in order_cols {
+            cont_if!(pinned.contains(&oc));
+            ret_if!(key_cols.get(cursor) != Some(&oc) => None);
+            let need_rev = key_descs[cursor] ^ want_desc;
+            if let Some(prev) = chosen_rev { ret_if!(prev != need_rev => None); } else { chosen_rev = Some(need_rev); }
+            cursor += 1;
+        }
+        Some(chosen_rev.unwrap_or(false))
     }
 }
 pub(super) type OrdIn<'a> = (Option<&'a [Obe]>, &'a StrSet, bool);
 fns! {
     pub(super) fn ordered_ap(s: &Schema, sc: &Scope, base: Ap, (oe, sh, has_lim): OrdIn<'_>) -> (Ap, bool, bool) {
         let Some(oe) = oe.filter(|oe| !oe.is_empty()) else { return (base, false, false); };
-        let asc = !matches!(oe[0].options.sort, Some(OrderBySort::Desc)); let Some(order_cols) = oe.iter().map(|o| {
-                ret_if!((!matches!(o.options.sort, Some(OrderBySort::Desc))) != asc => None);
+        let Some(order_cols) = oe.iter().map(|o| {
+                let want_desc = matches!(o.options.sort, Some(OrderBySort::Desc));
+                let asc = !want_desc;
                 ret_if!(matches!(&o.expr, E::Identifier(id) if sh.contains(&lc(&id.value))) => None); let ci = try_resolve_col(&o.expr, sc)?;
                 let col = s.columns.get(ci)?; (!(matches!(col.data_type, Dt::Json | Dt::Enum(_))
                     || explicit_collation_conflicts(&o.expr, col.collation)
-                    || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc))).then_some(ci)
+                    || (col.nullable && o.options.nulls_first.unwrap_or(asc) != asc))).then_some((ci, want_desc))
             }).collect::<Option<Vec<_>>>() else { return (base, false, false); };
-        let reverse = !asc; ret_if!(access_path_satisfies_order(s, &base, &order_cols) => (base, reverse, true));
+        if let Some(reverse) = access_path_satisfies_order_dirs(s, &base, &order_cols) { return (base, reverse, true); }
         if has_lim && matches!(base, Ap::TableScan) {
-            for idx in s.indexes.iter().filter(|i| { i.state == Is::Ready && matches!(i.kind, Ik::BTree) && unique_btree_null_complete(s, i, 0) }) {
+            for idx in s.indexes.iter().filter(|i| { i.state == Is::Ready && matches!(i.kind, Ik::BTree) && !i.has_prefix() && unique_btree_null_complete(s, i, 0) }) {
                 let cand = Ap::IndexScan { index: idx.clone(), eq_prefix: Vec::new(), low: Rb::Unbounded, high: Rb::Unbounded };
-                ret_if!(access_path_satisfies_order(s, &cand, &order_cols) => (cand, reverse, true));
+                if let Some(reverse) = access_path_satisfies_order_dirs(s, &cand, &order_cols) { return (cand, reverse, true); }
             }
         }
         (base, false, false)
@@ -105,9 +123,33 @@ fns! {
         let ipfx = |i: &Idx| encode_index_prefix(ctx.tid(), schema.table_id, i.index_id); match ap {
             Ap::TableScan => { let p = ctx.row_pfx(schema.table_id); let e = pend(&p); Some((p.clone(), vec![(p, e)], None)) }
             Ap::PkRangeScan { eq_prefix, low, high } => { let p = ctx.row_pfx(schema.table_id); Some((p.clone(), vec![rng(&p, eq_prefix, low, high)], None)) }
-            Ap::IndexScan { index, eq_prefix, low, high } => { let p = ipfx(index); Some((p.clone(), vec![rng(&p, eq_prefix, low, high)], Some((index, nc(index))))) }
+            Ap::IndexScan { index, eq_prefix, low, high } => {
+                let p = ipfx(index);
+                let trunc = |v: &D, slot: usize| match (index.col_prefix_len(slot), v) {
+                    (Some(n), D::String(s)) => D::String(s.chars().take(n as usize).collect()),
+                    (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
+                    (_, d) => d.clone(),
+                };
+                let eq_t: Vec<D> = eq_prefix.iter().enumerate().map(|(i, d)| trunc(d, i)).collect();
+                let (lo_t, hi_t) = if index.col_prefix_len(eq_t.len()).is_some() {
+                    let t_rb = |rb: &Rb<D>| match rb {
+                        Rb::Unbounded => Rb::Unbounded,
+                        Rb::Included(d) | Rb::Excluded(d) => Rb::Included(trunc(d, eq_t.len())),
+                    };
+                    (t_rb(low), t_rb(high))
+                } else { (low.clone(), high.clone()) };
+                Some((p.clone(), vec![prefixed_range_bounds_ordered(&p, &eq_t, &lo_t, &hi_t, &index.col_desc)], Some((index, nc(index)))))
+            }
             Ap::IndexMultiPointScan { index, prefix_list } => {
-                let (p, u) = (ipfx(index), &Rb::Unbounded); let rs = prefix_list.iter().map(|ep| rng(&p, ep, u, u)).collect();
+                let (p, u) = (ipfx(index), &Rb::Unbounded);
+                let rs = prefix_list.iter().map(|ep| {
+                    let eq_t: Vec<D> = ep.iter().enumerate().map(|(i, d)| match (index.col_prefix_len(i), d) {
+                        (Some(n), D::String(s)) => D::String(s.chars().take(n as usize).collect()),
+                        (Some(n), D::Bytes(b)) => D::Bytes(b.slice(..b.len().min(n as usize))),
+                        (_, v) => v.clone(),
+                    }).collect();
+                    prefixed_range_bounds_ordered(&p, &eq_t, u, u, &index.col_desc)
+                }).collect();
                 Some((p, rs, Some((index, nc(index)))))
             }
             _ => None,
@@ -115,11 +157,11 @@ fns! {
     }
 }
 items! {
-    pub(super) type ScanSpec<'a> = (Option<Lm>, ColSet<'a>, &'a Scope, Option<&'a E>, OptU);
-    pub(super) type LockKv<'a> = (&'a Bytes, &'a [u8], &'a Bytes, Lm, Option<&'a [bool]>, Lsn);
+    pub(super) type ScanSpec<'a> = (Option<&'a RowLock>, ColSet<'a>, &'a Scope, Option<&'a E>, OptU);
+    pub(super) type LockKv<'a> = (&'a Bytes, &'a [u8], &'a Bytes, &'a RowLock, Option<&'a [bool]>, Lsn);
     pub(super) type RangeIn<'a> = (&'a Bytes, Vec<Kv>, Option<(&'a Idx, usize)>, bool);
     #[derive(Clone, Copy)]
-    pub(super) struct ScanCtx<'a>(&'a Ctx<'a>, &'a Schema, Option<Lm>, ColSet<'a>, &'a Scope, Option<&'a E>, OptU);
+    pub(super) struct ScanCtx<'a>(&'a Ctx<'a>, &'a Schema, Option<&'a RowLock>, ColSet<'a>, &'a Scope, Option<&'a E>, OptU);
 }
 impl<'a> ScanCtx<'a> {
     fns! {
@@ -130,13 +172,27 @@ impl<'a> ScanCtx<'a> {
     }
     afns! {
         async fn lock_verify(self, t: &mut Tx, kv: LockKv<'_>) -> Res<Option<Row>> {
-            let (rk, epk, cv, lm, mask, ts) = kv; if let Some(we) = self.5 {
+            let (rk, epk, cv, rl, mask, ts) = kv; if let Some(we) = self.5 {
                 let d = (self.1, epk, cv, mask); let pre = self.0.dec_mask(Some(&*t), d, BlobReadMode::At(ts)).await?;
                 ret_if!(!eval_predicate(we, &pre, self.4)?);
             }
-            let (lv_opt, newly) = self.0.lock_get_prov(t, rk.clone(), lm).await?; if let Some(lv) = lv_opt {
+            let (lv_opt, vts, newly) = match rl.wait {
+                LockWait::Wait => self.0.lock_get_prov_ts(t, rk.clone(), rl.mode).await?,
+                LockWait::NoWait => match self.0.try_lock_get_prov_ts(t, rk.clone(), rl.mode).await? {
+                    Some(v) => v,
+                    None => return Err(DbError::LockNoWait),
+                },
+                LockWait::SkipLocked => match self.0.try_lock_get_prov_ts(t, rk.clone(), rl.mode).await? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                },
+            };
+            if let Some(lv) = lv_opt {
                 let r = self.0.dec_mask(Some(&*t), (self.1, epk, &lv, mask), true).await?;
-                if self.5.map_or(Ok(true), |we| eval_predicate(we, &r, self.4))? { return Ok(Some(r)); }
+                if self.5.map_or(Ok(true), |we| eval_predicate(we, &r, self.4))? {
+                    t.record_explicit_lock(rk.clone(), rl.mode, vts);
+                    return Ok(Some(r));
+                }
             }
             if newly { t.unlock_provisional(self.0.lock_mgr, rk); }
             Ok(None)
@@ -303,8 +359,19 @@ impl<'a> ExecCtx<'a> {
     }
 }
 pub(super) fn prefixed_range_bounds(base: &[u8], eq: &[D], lo: &Rb<D>, hi: &Rb<D>) -> Kv {
+    prefixed_range_bounds_ordered(base, eq, lo, hi, &[])
+}
+pub(super) fn prefixed_range_bounds_ordered(base: &[u8], eq: &[D], lo: &Rb<D>, hi: &Rb<D>, desc: &[bool]) -> Kv {
     let mut pfx = BytesMut::with_capacity(base.len() + eq.len() * 12); pfx.extend_from_slice(base);
-    eq.iter().for_each(|v| encode_datum_memcomparable(v, &mut pfx)); range_bounds(&pfx, (lo, hi), |b, d| encode_datum_memcomparable(d, b))
+    for (i, v) in eq.iter().enumerate() {
+        if desc.get(i).copied().unwrap_or(false) { simpledb_common::codec::encode_datum_memcomparable_desc(v, &mut pfx); }
+        else { encode_datum_memcomparable(v, &mut pfx); }
+    }
+    if desc.get(eq.len()).copied().unwrap_or(false) {
+        range_bounds(&pfx, (hi, lo), |b, d| simpledb_common::codec::encode_datum_memcomparable_desc(d, b))
+    } else {
+        range_bounds(&pfx, (lo, hi), |b, d| encode_datum_memcomparable(d, b))
+    }
 }
 items! {
     pub(super) fn range_bounds<T>(pfx: &[u8], (lo, hi): (&Rb<T>, &Rb<T>), f: impl Fn(&mut BytesMut, &T)) -> Kv {

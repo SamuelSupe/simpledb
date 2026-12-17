@@ -124,6 +124,10 @@ impl LockManager {
         fn rel_key(sh: &mut HashMap<Bytes, LockEntry>, tx_id: TxId, key: &Bytes) => { let had = sh.get(key).is_some_and(|e| !e.waiters.is_empty()); if let Some(e) = sh.get_mut(key) { e.holders.retain(|(t, _)| *t != tx_id); self.remove_waiter(e, tx_id, false); } self.wake_in_shard(sh, key, had); };
         fn remove_waiter(e: &mut LockEntry, tx_id: TxId, killed: bool) => { let (mut rem, mut i) = (false, 0); while i < e.waiters.len() { if e.waiters[i].tx_id == tx_id { let w = e.waiters.remove(i).unwrap(); rem = true; if killed { let _ = w.wake.send(Err(DbError::TransactionNotFound(format!("transaction {tx_id} killed by admin")))); } } else { i += 1; } } if rem { self.waiter_key.remove(&tx_id); } };
         pub async fn lock(tx_id: TxId, key: Bytes, mode: LockMode, to: Duration) -> DbResult<()> => self.lock_cancellable(tx_id, key, mode, to, None).await;
+        pub fn try_lock(tx_id: TxId, key: Bytes, mode: LockMode) -> bool => {
+            let mut sh = self.shards[s_idx(&key)].lock();
+            if let Some(e) = sh.get_mut(&key) { e.try_grant(tx_id, mode) } else { let mut e = LockEntry::default(); let ok = e.try_grant(tx_id, mode); sh.insert(key, e); ok }
+        };
         pub fn downgrade(tx_id: TxId, key: &Bytes, to_mode: LockMode) => self.with_entry(key, false, |e| if e.holder_mode(tx_id).is_some() { e.set_holder(tx_id, to_mode); });
         pub fn abort_waiters(tx_id: TxId) => if let Some((_, k)) = self.waiter_key.remove(&tx_id) { self.with_entry(&k, true, |e| self.remove_waiter(e, tx_id, true)); };
         pub fn held_entry_count() -> usize => self.shards.iter().map(|s| s.lock().len()).sum();

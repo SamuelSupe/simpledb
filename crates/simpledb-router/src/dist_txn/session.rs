@@ -315,12 +315,14 @@ impl DistributedRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn try_execute_tx_batch(
         self: &Arc<Self>,
         guard: &crate::control::Access,
         slug: &str,
         db: &str,
         stmts: &[BatchStatement],
+        isolation: IsolationLevel,
         auth_ctx: Option<&TenantContext>,
         key: Option<&crate::replay::ReplayKey>,
     ) -> DbResult<Option<BatchTxResponse>> {
@@ -358,7 +360,11 @@ impl DistributedRuntime {
             }
             for plan in ps {
                 match plan {
-                    DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                    DistributedPlan::DistributedInsert { meta, .. }
+                    | DistributedPlan::DistributedUpsert { meta, .. }
+                    | DistributedPlan::DistributedInsertSelect { meta, .. }
+                    | DistributedPlan::DistributedLimitedDml { meta, .. }
+                    | DistributedPlan::DistributedDml { meta, .. } => {
                         bail_if!(!meta.state.accepts_writes(), conflict_err("table schema is changing; retry"));
                     }
                     _ => {}
@@ -370,7 +376,7 @@ impl DistributedRuntime {
         check_batch_plans(&plans)?;
         let fused = if key.is_none()
             && let Some(DistributedPlan::DistributedDml { meta: m0, .. }) = plans.first()
-            && is_fused_eligible(m0, &plans)
+            && is_fused_eligible(m0, &plans, isolation)
         {
             Some(m0.clone())
         } else {
@@ -397,14 +403,15 @@ impl DistributedRuntime {
             Ok::<_, DbError>(ps)
         };
         if let Some(m0) = fused {
-            if let Some(resp) = self.exec_fused_batch((slug, db, stmts, started), m0, plans).await? {
+            if let Some(resp) = self.exec_fused_batch((slug, db, stmts, started), m0, plans, isolation).await? {
                 return Ok(Some(resp));
             }
             plans = replan().await?;
         }
         let plans_len = plans.len();
         let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
-        let mut point_pks = extract_point_pks(&plans);
+        let prelock_ok = isolation != IsolationLevel::ReadCommitted;
+        let mut point_pks = if prelock_ok { extract_point_pks(&plans) } else { BTreeMap::new() };
         for attempt in 0..=MAX_2PC_RETRIES {
             let sts = self.alloc_u64().await?;
             let _pin = self.pin_active_ts(sts);
@@ -442,7 +449,7 @@ impl DistributedRuntime {
             }
             if retry {
                 acquired_pess.release().await;
-                if need_replan { plans = replan().await?; point_pks = extract_point_pks(&plans); }
+                if need_replan { plans = replan().await?; point_pks = if prelock_ok { extract_point_pks(&plans) } else { BTreeMap::new() }; }
                 self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -457,12 +464,12 @@ impl DistributedRuntime {
                     Err(e) => { acquired_pess.release().await; return Err(e); }
                 }
             }
-            let stage_res = self.stage_and_commit((slug, db, sts), plans.clone(), key).await;
+            let stage_res = self.stage_and_commit((slug, db, sts), plans.clone(), isolation, key).await;
             acquired_pess.release().await;
             match stage_res {
                 Ok((results, commit_lsn)) => return Ok(Some(batch_resp(results, commit_lsn, started))),
                 Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => {
-                    plans = replan().await?; point_pks = extract_point_pks(&plans);
+                    plans = replan().await?; point_pks = if prelock_ok { extract_point_pks(&plans) } else { BTreeMap::new() };
                     self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::LockWaitTimeout) if attempt < MAX_2PC_RETRIES => {

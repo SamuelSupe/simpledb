@@ -30,10 +30,10 @@ async fn phase1_incremental_catalog_cache_and_f1_ddl_state_machine() {
     let spec_v1 = PartitionSpec::new_hash(vec!["id".into()], HashAlgo::ModInt, 2, &["c1".into()]).unwrap(); let schema = TableSchema {
         default_collation: Collation::Utf8mb4Bin, table_id: (1 << 31) | 42, db_id: 1, name: "orders".into(), columns: vec![ColumnDef {
             col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None,
-            nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+            nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None,
         }], primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
         foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
-        next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition: Some(spec_v1), schema_version: 1, partition_group: None,
+        next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition: Some(spec_v1), schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
     };
     // Incremental PUT (O(1) single-table Watch delta).
     let meta = GlobalTableMeta {

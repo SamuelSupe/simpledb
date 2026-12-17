@@ -3522,19 +3522,23 @@ dependencies = [
 name = "simpledb-sql"
 version = "2.0.0"
 dependencies = [
+ "base64 0.22.1",
  "bigdecimal",
  "bytes",
  "chrono",
+ "crc32fast",
  "dashmap",
  "encoding_rs",
  "hex",
  "moka",
  "parking_lot",
  "proptest",
+ "rand 0.9.5",
  "regex",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "simpledb-catalog",
  "simpledb-common",
  "simpledb-storage",
@@ -3574,6 +3578,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "ulid",
+ "uuid",
 ]
 
 [[package]]

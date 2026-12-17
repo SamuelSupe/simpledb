@@ -195,8 +195,8 @@ async fn test_sql_p0_p1_regressions() {
     sql.execute(&t, tx_opts(), r#"INSERT INTO inv_tx VALUES (1, '{"brand_new_key_v14": "eureka"}')"#, &[]).await.unwrap(); let inv_res = sql
         .execute(&t, tx_opts(), "SELECT id FROM inv_tx WHERE payload->>'$.brand_new_key_v14' = 'eureka'", &[]).await.unwrap();
     assert_eq!(inv_res.rows, vec![vec![Datum::Int64(1)]]); sql.txn_manager().commit(t.tenant_id, tok.tx_id, Durability::Sync, None).await.unwrap();
-    // 6. ALTER TABLE ADD/MODIFY COLUMN rejects unsupported constraints instead of silently dropping them
-    assert!(sql.execute(&t, opts(), "ALTER TABLE du_a ADD COLUMN u INT UNIQUE", &[]).await.is_err());
+    // 6. ALTER TABLE ADD COLUMN UNIQUE is supported (creates unique index) while unsupported MODIFY constraints reject
+    sql.execute(&t, opts(), "ALTER TABLE du_a ADD COLUMN u INT UNIQUE", &[]).await.unwrap();
     assert!(sql.execute(&t, opts(), "ALTER TABLE du_a MODIFY COLUMN v INT UNIQUE", &[]).await.is_err());
     // 7. Interactive tx statement rollback on error releases newly acquired row locks
     let (tok1, _) = sql.txn_manager().begin(&t, IsolationLevel::RepeatableRead, false).unwrap();

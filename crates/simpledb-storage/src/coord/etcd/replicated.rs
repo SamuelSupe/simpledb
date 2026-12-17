@@ -101,6 +101,7 @@ impl EtcdMetadataBackend {
             reply.map(|r| (r, retried)).map_err(|e| map_err("commit replicated WAL", e))
         }
         async fn replicate_impl(&self, e: &Wref, b: B, ep: Epoch) -> Result<(), Cpe> {
+            when!(self.dr_committer.get().is_some_and(|d| d.is_strict()) => return self.commit_wal_segment(e, b, ep).await);
             when!(let Some(g) = self.voters.get() => return self.commit_direct(g, e, b, ep).await);
             when!(b.len() > MAX_ENTRY_BYTES || e.is_fence_marker => return self.commit_wal_segment(e, b, ep).await);
             let r = Wref { content_digest: Some(blob_digest(&b)), object_path: pending_path(ep, e.wal_seq), ..e.clone() };
@@ -163,6 +164,11 @@ impl EtcdMetadataBackend {
                 when!(!page.more() => all = true; break); brk_if!(revs.len() >= PACK_ENTRIES);
             }
             let (obj, body, refs) = arch.finish()?; self.store.put(&obj, body).await?;
+            if let Some(dr) = self.dr_committer.get() {
+                if let Err(e) = dr.commit_wal_slot(&refs, ep, 0).await {
+                    tracing::warn!("DR archived WAL commit slot failed for {}: {e:?}", dr.ls_id);
+                }
+            }
             for (pg, rv) in refs.chunks(PAGE).zip(revs.chunks(PAGE)) { self.publish_page(&mut cli, ep, pg, rv).await?; }
             when!(let Some(h) = idx, all => self.archive_cursor.fetch_max(h.saturating_add(1), REL));
             Ok(ArchiveProgress { archived: refs.len(), remaining: pend.saturating_sub(refs.len()) })

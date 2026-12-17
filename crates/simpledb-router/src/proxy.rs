@@ -153,7 +153,16 @@ afns! {
             let rpc = build_internal_h2_client(opts.upstream_tls.as_ref(), 16, 3, None)?;
             let tok = dcfg.internal_auth_token.clone().or_else(|| opts.admin_token.clone()); let (ec, etcd) = match &opts.ha_coordinator {
                 Some(CoordinatorConfig::Etcd(e)) => (Some(e.clone()), Some(EtcdGlobalCatalog::connect(e).await?)), _ => (None, None),
-            }; let tso_cli = crate::control::build_tso_client(opts.upstream_tls.as_ref())?;
+            };
+            if let (Some(st), Some(spec)) = (etcd.as_ref(), opts.managed_cluster.as_ref())
+                && spec.dr.mode != simpledb_common::dr::DrMode::Off
+                && let Some(id) = st.read_managed_binding_identity().await?
+            {
+                let dr_cfg = simpledb_common::dr::resolve_dr_root(spec)?;
+                let dr_store = simpledb_storage::ObjectStoreClient::new(&dr_cfg)?;
+                st.configure_dr(simpledb_catalog::dr_meta::DrMetaStore::new(dr_store, spec.dr.mode), id.generation);
+            }
+            let tso_cli = crate::control::build_tso_client(opts.upstream_tls.as_ref())?;
             let boot = mk_bootstrap(etcd.clone(), dir.clone(), rpc.clone(), tso_cli, tok.clone());
             let on = (!opts.auth_enabled || tok.is_some()) && tok.as_deref() != Some("");
             let cat_store: Arc<dyn GlobalCatalogStore> = match etcd.clone() {
@@ -536,16 +545,20 @@ afns! {
         let route_tenant: &str = admin_path_slug.as_ref().map(|(s, _)| s.as_str()).or(admin_create_slug.as_deref()).unwrap_or(tenant);
         let mut local_ddl_guard = None; let mut signed_tenant: Option<String> = None;
         if let Some(ref dist) = state.dist && parts.method != Method::GET && path.starts_with("/v1/admin/")
+            && verify_token(
+                state.admin_token.as_deref(), state.auth_enabled, extract_bearer_token(&parts.headers),
+                "admin_token required when auth is enabled", "invalid or missing admin token",
+            ).is_ok()
         { if let Some((ref slug, _)) = admin_path_slug { dist.auth_cache.invalidate_tenant(slug); } else { dist.auth_cache.clear(); } }
         // R5-D3: Block `DELETE /v1/admin/tenants/{slug}` while the tenant still owns distributed
         // partitioned tables, holding a shared Access guard across the delete forward so no
         // concurrent distributed DDL can race with tenant deletion.
         if let Some(ref dist) = state.dist && parts.method == Method::DELETE && let Some((ref del_slug, true)) = admin_path_slug
         {
-            if state.auth_enabled && state.admin_token.is_some() && let Err(msg) = verify_token(
-                    state.admin_token.as_deref(), true, extract_bearer_token(&parts.headers), "admin_token required when auth is enabled",
-                    "invalid or missing admin token",
-                )
+            if let Err(msg) = verify_token(
+                state.admin_token.as_deref(), state.auth_enabled, extract_bearer_token(&parts.headers),
+                "admin_token required when auth is enabled", "invalid or missing admin token",
+            )
             { return json_err(StatusCode::UNAUTHORIZED, 1045, "28000", msg, false); }
             let g = match dist.acquire(None, false).await { Ok(g) => g, Err(e) => return ApiError(e).into_response() };
             if g.version != dist.catalog.cached_version() && let Err(e) = dist.catalog.refresh().await
@@ -1032,7 +1045,8 @@ afns! {
                 bail_if!(principal_ro, DbError::Forbidden("read-only principal cannot execute write batch".into()));
                 let Ok(req) = serde_json::from_slice::<BatchTxRequest>(body_bytes) else { return Ok(None) };
                 let db = extract_database(headers, req.database.as_deref()); let key = replay(&db, "");
-                let fut = Box::pin(dist.try_execute_tx_batch(guard, tenant, &db, &req.statements, auth_ctx.as_ref(), key.as_ref()));
+                let iso = req.isolation.unwrap_or_default();
+                let fut = Box::pin(dist.try_execute_tx_batch(guard, tenant, &db, &req.statements, iso, auth_ctx.as_ref(), key.as_ref()));
                 let Some(b) = run_with_timeout(None, headers, auth_ctx.as_ref(), "batch", fut).await? else { return Ok(None) };
                 let (lsn, ms) = (b.commit_lsn, b.duration_ms); finish_dist_resp(Json(b).into_response(), lsn, ms, key.as_ref(), true)
             }

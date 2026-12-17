@@ -143,6 +143,7 @@ fns! {
                                 "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "LAG" | "LEAD"
                                     | "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
                                     | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
+                                    | "PERCENT_RANK" | "CUME_DIST"
                             );
                             if !ok_fn {
                                 *err.borrow_mut() = Some(Unsup(format!("unsupported window function {fname}")));
@@ -285,7 +286,8 @@ fns! {
             pgroups
         }; let os: Vec<OrderSpec> = spec.order_by.iter().map(|o| (
             !matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first, ex::expr_collation(&o.expr, scope),
-        )).collect(); let need_peers = matches!(frame.0, Wfu::Range | Wfu::Groups) || matches!(fname.as_str(), "RANK" | "DENSE_RANK");
+        )).collect(); let need_peers = matches!(frame.0, Wfu::Range | Wfu::Groups)
+            || matches!(fname.as_str(), "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST");
         let single_ord = (os.len() == 1 && !matches!(frame.1, Bound::Range(..)) && !matches!(frame.2, Bound::Range(..)))
             .then(|| ex::try_resolve_col(&spec.order_by[0].expr, scope)).flatten();
         for mut part_raw in parts {
@@ -320,7 +322,15 @@ fns! {
             match fname.as_str() {
                 "ROW_NUMBER" => cx.run(&mut out, |p, _| Ok(D::Int64(p as i64 + 1)))?,
                 "RANK" => cx.run(&mut out, |p, _| Ok(D::Int64(cx.3.0[cx.3.1[p]].0 as i64 + 1)))?,
-                "DENSE_RANK" => cx.run(&mut out, |p, _| Ok(D::Int64(cx.3.1[p] as i64 + 1)))?, "NTILE" => {
+                "DENSE_RANK" => cx.run(&mut out, |p, _| Ok(D::Int64(cx.3.1[p] as i64 + 1)))?,
+                "PERCENT_RANK" => cx.run(&mut out, |p, _| {
+                    let r = if plen <= 1 { 0.0 } else { cx.3.0[cx.3.1[p]].0 as f64 / (plen - 1) as f64 };
+                    Ok(D::Float64(r))
+                })?,
+                "CUME_DIST" => cx.run(&mut out, |p, _| {
+                    let c = (cx.3.0[cx.3.1[p]].1 + 1) as f64 / plen as f64;
+                    Ok(D::Float64(c))
+                })?, "NTILE" => {
                     let d = args.first().ok_or_else(|| Sem("NTILE requires argument".into()))?;
                     let b = ex::eval_expr(d, &rows[cx.2[0]], scope)?.as_i64().filter(|&x| x >= 1)
                         .ok_or_else(|| Sem("NTILE argument must be a positive integer".into()))?
@@ -384,6 +394,21 @@ fns! {
                 "FIRST_VALUE" | "LAST_VALUE" => {
                     let (vs, first) = (req()?, fname == "FIRST_VALUE");
                     cx.framed(&mut out, D::Null, |l, h| Ok(vs[if first { l } else { h }].clone()))?;
+                }
+                "NTH_VALUE" => {
+                    let vs = req()?;
+                    let n_expr = args.get(1).ok_or_else(|| Sem("NTH_VALUE requires 2 arguments".into()))?;
+                    let n_val = ex::eval_expr(n_expr, &rows[cx.2[0]], scope)?;
+                    let n = match n_val {
+                        D::Null => 0usize,
+                        v => {
+                            let i = v.as_i64().filter(|&x| x >= 1).ok_or_else(|| Sem("NTH_VALUE N must be a positive integer".into()))?;
+                            usize::try_from(i).unwrap_or(usize::MAX)
+                        }
+                    };
+                    cx.framed(&mut out, D::Null, |l, h| {
+                        Ok(if n == 0 { D::Null } else { l.checked_add(n - 1).filter(|&idx| idx <= h).map_or(D::Null, |idx| vs[idx].clone()) })
+                    })?;
                 }
                 "MIN" | "MAX" => {
                     let (vs, keep) = (req()?, if fname == "MIN" { Less } else { Greater }); let (mut dq, mut rp, mut plo) = (VecDeque::new(), 0, 0);

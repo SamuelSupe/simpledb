@@ -228,7 +228,7 @@ async fn test_v18_online_index_write_only_replace_and_quota_exempt_rollback() {
     let mut tx = txn_mgr.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false).unwrap();
     let mut schema = catalog.get_table_for_update(tc.tenant_id, "default", "wo_t", &mut tx, txn_mgr.lock_manager()).await.unwrap().unwrap(); let idx = IndexDef {
         index_id: schema.next_index_id, name: "idx_wo_u".into(), columns: vec!["u".into()], is_unique: true,
-        is_global: false, kind: IndexKind::BTree, state: IndexState::WriteOnly,
+        is_global: false, kind: IndexKind::BTree, state: IndexState::WriteOnly, col_desc: vec![], prefix_lens: vec![],
     }; schema.next_index_id += 1; schema.indexes.push(idx.clone()); catalog.save_table_schema(tc.tenant_id, &schema, &mut tx, txn_mgr.lock_manager()).await.unwrap();
     let idx_key = simpledb_common::codec::encode_index_key(tc.tenant_id, schema.table_id, idx.index_id, &[Datum::Int64(100)], None);
     let pk1 = simpledb_common::codec::encode_pk_suffix(&[Datum::Int64(1)]);

@@ -17,6 +17,8 @@ use simpledb_storage::{
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+fn default_gen_one() -> u64 { 1 }
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Binding {
     format: u32,
@@ -26,6 +28,30 @@ struct Binding {
     namespace: String,
     root_digest: String,
     streams: BTreeMap<String, Uuid>,
+    #[serde(default = "default_gen_one")]
+    generation: u64,
+}
+
+/// Build an explicit generation-bound storage binding JSON for DR restore without mutating legacy markers.
+pub(crate) fn build_restored_binding_json(
+    cluster_id: &str,
+    cluster_uuid: Uuid,
+    etcd_cluster_id: u64,
+    namespace: &str,
+    root_digest: &str,
+    streams: &BTreeMap<String, Uuid>,
+    generation: u64,
+) -> DbResult<Vec<u8>> {
+    enc_json(&Binding {
+        format: 1,
+        cluster_id: cluster_id.to_owned(),
+        cluster_uuid,
+        etcd_cluster_id,
+        namespace: namespace.to_owned(),
+        root_digest: root_digest.to_owned(),
+        streams: streams.clone(),
+        generation,
+    })
 }
 
 fn invalid(reason: &str) -> DbError {
@@ -95,7 +121,12 @@ impl Binding {
             }
             Ok(())
         }
-        check(store, STORAGE_MARKER, enc_json(self)?, create).await?;
+        let root_marker = if self.generation > 1 {
+            simpledb_common::dr::paths::generation_binding_marker(self.generation)
+        } else {
+            STORAGE_MARKER.to_owned()
+        };
+        check(store, &root_marker, enc_json(self)?, create).await?;
         if all {
             for (ls, marker) in self.stream_markers()? {
                 check(store, &format!("{ls}/{STORAGE_MARKER}"), marker, create).await?;
@@ -105,7 +136,31 @@ impl Binding {
     }
 }
 
+/// Managed cluster identity loaded from `_global/ha/storage`.
+#[derive(Debug, Clone)]
+pub struct ManagedBindingIdentity {
+    pub cluster_uuid: Uuid,
+    pub etcd_cluster_id: u64,
+    pub generation: u64,
+    pub streams: BTreeMap<String, Uuid>,
+}
+
+/// Build the per-stream `_smdb_binding.json` marker payload matching `Binding::stream_markers`.
+pub(crate) fn build_stream_marker_json(cluster_uuid: Uuid, ls_id: &str, ls_uuid: Uuid) -> DbResult<Vec<u8>> {
+    enc_json(&(1u32, cluster_uuid, ls_id, ls_uuid))
+}
+
 impl EtcdGlobalCatalog {
+    pub async fn read_managed_binding_identity(&self) -> DbResult<Option<ManagedBindingIdentity>> {
+        let (_, binding) = self.read_binding(&self.k("ha/storage")).await?;
+        Ok(binding.map(|(b, _)| ManagedBindingIdentity {
+            cluster_uuid: b.cluster_uuid,
+            etcd_cluster_id: b.etcd_cluster_id,
+            generation: b.generation,
+            streams: b.streams,
+        }))
+    }
+
     async fn read_binding(&self, key: &str) -> DbResult<(u64, Option<(Binding, i64)>)> {
         let r = retry_access(|| async { self.client.active().get(key, None).await }).await?;
         let id = r
@@ -400,6 +455,7 @@ impl EtcdGlobalCatalog {
                         .iter()
                         .map(|s| (s.id.clone(), Uuid::new_v4()))
                         .collect(),
+                    generation: 1,
                 };
                 let tx = Txn::new()
                     .when([

@@ -182,9 +182,9 @@ async fn test_v17_sql_suite_1_generated_pk_ctas_cross_join_cross_db_multi_fk_and
     assert_eq!(rows_to_json(&cli.query("SELECT k FROM gen_pk WHERE k = 12", vec![]).await.unwrap().rows), vec![vec![json!(12)]]);
     // Modifying base column type of a generated PK must be rejected cleanly
     assert!(cli.query("ALTER TABLE gen_pk MODIFY COLUMN a VARCHAR(32) NOT NULL", vec![]).await.is_err());
-    // 2. CREATE TABLE AS SELECT / LIKE / empty columns fail closed
-    assert!(cli.query("CREATE TABLE ct_copy AS SELECT * FROM gen_pk", vec![]).await.is_err());
-    assert!(cli.query("CREATE TABLE ct_like LIKE gen_pk", vec![]).await.is_err()); assert!(cli.query("CREATE TABLE ct_empty ()", vec![]).await.is_err());
+    // 2. CREATE TABLE AS SELECT / LIKE are now supported, while empty columns still fail closed
+    cli.query("CREATE TABLE ct_copy AS SELECT * FROM gen_pk", vec![]).await.unwrap();
+    cli.query("CREATE TABLE ct_like LIKE gen_pk", vec![]).await.unwrap(); assert!(cli.query("CREATE TABLE ct_empty ()", vec![]).await.is_err());
     // 3. CROSS JOIN ... ON must apply the ON predicate!
     cli.query("CREATE TABLE cj_a (id INT PRIMARY KEY, v INT)", vec![]).await.unwrap();
     cli.query("CREATE TABLE cj_b (id INT PRIMARY KEY, v INT)", vec![]).await.unwrap(); cli.query("INSERT INTO cj_a VALUES (1, 10), (2, 20)", vec![]).await.unwrap();
@@ -244,8 +244,8 @@ async fn test_v17_sql_suite_2_unsupported_clauses_collation_unnest_view_spaceshi
     ).await.unwrap(); let cli = SimpleDbClient::builder(node.url()).build().unwrap();
     cli.query("CREATE TABLE t_misc (id INT PRIMARY KEY, grp INT, v INT)", vec![]).await
     .unwrap(); cli.query("INSERT INTO t_misc VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)", vec![]).await.unwrap();
-    // 2. Unsupported clauses fail closed (never silently ignored!)
-    assert!(cli.query("SELECT grp, COUNT(*) FROM t_misc GROUP BY grp WITH ROLLUP", vec![]).await.is_err());
+    // 2. GROUP BY WITH ROLLUP is supported; unsupported clauses still fail closed (never silently ignored!)
+    assert_eq!(cli.query("SELECT grp, COUNT(*) FROM t_misc GROUP BY grp WITH ROLLUP", vec![]).await.unwrap().rows.len(), 3);
     assert!(cli.query("SELECT grp, COUNT(*) FROM t_misc GROUP BY ALL", vec![]).await.is_err());
     assert!(cli.query("SELECT id, v FROM t_misc QUALIFY id > 1", vec![]).await.is_err());
     // Parenthesized SELECT ... FOR UPDATE rejected in read-only tx

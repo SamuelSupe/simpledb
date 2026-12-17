@@ -69,7 +69,7 @@ impl DistributedRuntime {
         }
         self.seal_generation(dest, high).await?; self.close_copy(guard, job).await?; Ok(weights)
     }
-    async fn write_generation_page(&self, job_id: u64, slug: &str, schema: &TableSchema, start: u64, rows: Vec<Row>) -> DbResult<u64> {
+    pub(crate) async fn write_generation_page(&self, job_id: u64, slug: &str, schema: &TableSchema, start: u64, rows: Vec<Row>) -> DbResult<u64> {
         let spec = schema.partition.as_ref().ok_or_else(|| sem_err("missing partition spec"))?;
         spec.validate_against_schema(schema)?;
         let mut by_cell: BTreeMap<String, Vec<Row>> = BTreeMap::new();
@@ -152,7 +152,7 @@ impl DistributedRuntime {
         })).await?;
         Ok(commits.into_iter().max().unwrap_or(start))
     }
-    async fn seal_generation(&self, schema: &mut TableSchema, high: u64) -> DbResult<u64> {
+    pub(crate) async fn seal_generation(&self, schema: &mut TableSchema, high: u64) -> DbResult<u64> {
         self.tso.try_advance_at_least(high).await?; let cut = self.tso.allocate().await?.as_u64();
         schema.partition.as_mut().unwrap().readable_since = cut; Ok(cut)
     }

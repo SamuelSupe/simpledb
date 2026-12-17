@@ -31,7 +31,7 @@ fn reader_value(ts: u64) -> String { format!("~{ts:020}") }
 fn gc_floor(resp: &GetResponse) -> DbResult<u64> {
     Ok(resp.kvs().first().map(|kv| dec_json::<GlobalGcSafePoint>(kv.value())).transpose()?.unwrap_or_default().safe_ts)
 }
-fn route_from_meta(m: &GlobalTableMeta, schema_version: u64) -> TableRouteMeta {
+pub(crate) fn route_from_meta(m: &GlobalTableMeta, schema_version: u64) -> TableRouteMeta {
     TableRouteMeta {
         table_id: m.schema.table_id, tenant_slug: m.tenant_slug.clone(), db_name: m.db_name.clone(),
         table_name: m.schema.name.clone(), partition_epoch: m.partition_epoch, schema_version,
@@ -191,6 +191,9 @@ impl EtcdGlobalCatalog {
                 return Err(DbError::WriteConflict("concurrent cluster spec or placement update".into()));
             }
             let new_rev = resp.header().map_or(rev + 1, |h| h.revision());
+            if let Ok(raw) = enc_json(&next) {
+                self.record_dr(simpledb_common::dr::DrMetaOp::SpecUpdated { persisted_spec_json: raw }).await?;
+            }
             return Ok((next, new_rev, true));
         }
         if expected_mod_rev != 0 {

@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod ddl;
+pub mod dr_meta;
 pub mod f1_ddl;
 pub mod global_catalog;
 pub mod partition;
@@ -11,7 +12,7 @@ pub use f1_ddl::{
     DEFAULT_NODE_HEARTBEAT_INTERVAL, DEFAULT_SCHEMA_LEASE_TTL, NodeLeaseState, SchemaLeaseTracker,
     SchemaState, TableDdlJob, TableDdlKind, TableRouteMeta,
 };
-pub use global_catalog::{EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta, MemoryGlobalCatalog};
+pub use global_catalog::{EtcdGlobalCatalog, GlobalCatalogCache, GlobalCatalogStore, GlobalGcSafePoint, GlobalTableMeta, ManagedBindingIdentity, MemoryGlobalCatalog};
 pub use partition::{HashAlgo, PartitionPlacement, PartitionSpec, PartitionState, PartitionStrategy, RangePartitionDef};
 pub use schema::{
     ApiKeyRecord, CheckConstraintDef, ColumnDef, ColumnStats, DatabaseSchema, ForeignKeyDef,

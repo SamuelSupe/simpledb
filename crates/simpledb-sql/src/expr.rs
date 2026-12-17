@@ -82,7 +82,7 @@ fns! {
         || d.fractional_digit_count().unsigned_abs() > MAX_WIDE_DECIMAL_DIGITS
         => Err(oor(format!("{op} numeric precision/scale exceeds limit ({MAX_WIDE_DECIMAL_DIGITS})"))) => Ok(()));
     fn val_e(v: Value) -> Expr => Expr::Value(v.into());
-    fn pair_col(a: &Expr, b: &Expr, s: &RowScope) -> Col => comb_ci(expr_ci(a, s), expr_ci(b, s)).0;
+    pub(crate) fn pair_col(a: &Expr, b: &Expr, s: &RowScope) -> Col => comb_ci(expr_ci(a, s), expr_ci(b, s)).0;
     fn fold_ci(es: &[&Expr], s: &RowScope) -> (Col, Co) => es.iter().fold(DEF_COL, |a, e| comb_ci(a, expr_ci(e, s)));
     fn parse_one_all(d: &D) -> Option<bool> => ["all", "one"].iter().position(|m| d.as_str().is_some_and(|s| s.eq_ignore_ascii_case(m)))
             .map(|i| i == 1);
@@ -172,18 +172,32 @@ impl CompiledInSet {
             Self::new_with_collation_info(items, (collation, Co::Column));
         pub fn new_with_collation_info(items: Vec<Datum>, (collation, coercibility): (Collation, Coercibility)) -> Arc<Self> => {
             let has_null = items.iter().any(D::is_null); let mut vals: Vec<_> = items.into_iter().filter(|d| !d.is_null()).collect();
-            let n = vals.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bool(_) | D::Bytes(_))); vals.sort_unstable();
+            let n = vals.iter().any(|d| matches!(d, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_))); vals.sort_unstable();
             vals.dedup(); Arc::new(mk!(Self => has_null, needs_sql_comparison: n, collation, coercibility, vals, ci_set: OnceLock::new()))
         };
         #[inline] pub fn eval(&self, tv: &Datum, negated: bool, col: Collation) -> Datum => {
             ret_if!(self.vals.is_empty() && !self.has_null => D::Bool(negated)); ret_if!(tv.is_null() => D::Null);
             let lin = || self.vals.iter().any(|v| cmp_d(tv, v, col) == O::Equal); let sql = self.needs_sql_comparison
-                || matches!(tv, D::Jsonb(_) | D::Bool(_) | D::Bytes(_));
+                || matches!(tv, D::Jsonb(_) | D::Bool(_) | D::Bytes(_) | D::Date(_) | D::Timestamp(_));
             let hit = iff!(sql => lin() => iff!(col.normalizes_keys() && tv.as_str().is_some() => {
                 let (cc, ci) = self.ci_set.get_or_init(|| {
                     let mut vs: Vec<_> = self.vals.iter().map(|d| norm_d(d, col)).collect(); vs.sort_unstable(); vs.dedup(); (col, vs)
                 }); iff!(*cc == col => ci.binary_search(&norm_d(tv, col)).is_ok() => lin())
             } => self.vals.binary_search(tv).is_ok())); iff!(hit => D::Bool(!negated) => iff!(self.has_null => D::Null => D::Bool(negated)))
+        };
+        pub fn eval_quantified(&self, tv: &Datum, op: &BinaryOperator, is_all: bool, col: Collation) -> DbResult<Datum> => {
+            if self.vals.is_empty() && !self.has_null { return Ok(D::Bool(is_all)); }
+            if tv.is_null() { return Ok(D::Null); }
+            let mut saw_null = self.has_null;
+            for v in &self.vals {
+                match eval_binary_datum(tv, op, v, col)?.as_bool() {
+                    Some(true) if !is_all => return Ok(D::Bool(true)),
+                    Some(false) if is_all => return Ok(D::Bool(false)),
+                    None => saw_null = true,
+                    _ => {}
+                }
+            }
+            Ok(if saw_null { D::Null } else { D::Bool(is_all) })
         };
     }
 }
@@ -206,6 +220,16 @@ fns! {
     pub fn lookup_in_set(id: u64) -> Option<Arc<CompiledInSet>> => IN_SET_MAP.get()?.get(&id).map(|e| e.value().clone());
     pub fn make_in_set_expr(target: Expr, id: u64, negated: bool) -> Expr =>
         make_fn_expr("__smdb_in_set", vec![target, val_e(Value::Number(id.to_string(), false)), val_e(Value::Boolean(negated))]);
+    pub fn make_quant_expr(target: Expr, op: &BinaryOperator, id: u64, is_all: bool) -> Expr => {
+        let os = match op {
+            BO::Eq => "=", BO::NotEq => "<>", BO::Lt => "<", BO::LtEq => "<=", BO::Gt => ">", BO::GtEq => ">=",
+            _ => "=",
+        };
+        make_fn_expr("__smdb_quant", vec![
+            target, val_e(Value::SingleQuotedString(os.into())),
+            val_e(Value::Number(id.to_string(), false)), val_e(Value::Boolean(is_all)),
+        ])
+    };
     pub fn wrap_column_collation(expr: Expr, col: Collation) -> Expr => {
         let is_s = matches!(&expr, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_) | Value::DoubleQuotedString(_)));
         ret_if!(!col.normalizes_keys() && !is_s => expr); let mut args = vec![expr];
@@ -532,19 +556,27 @@ impl CompiledPred {
     pub fn eval(&self, row: &[Datum]) -> DbResult<bool> { Ok(self.eval_3vl(row)? == Some(true)) }
 }
 fns! {
-    #[inline] pub fn is_agg_fn_name(s: &str) -> bool => matches!(s, "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG");
+    #[inline] pub fn is_agg_fn_name(s: &str) -> bool => matches!(
+        s,
+        "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+            | "GROUP_CONCAT" | "ANY_VALUE" | "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP"
+            | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+    );
     #[inline] pub fn try_resolve_col(e: &Expr, s: &RowScope) -> Option<usize> => col_ref(e, false).and_then(|(t, c)| s.resolve(t, c).ok());
     fn expr_any_all(e: &Expr, mut p: impl FnMut(&Expr) -> bool) -> bool => visit_expressions(e,
         |s| iff!(p(s) => ControlFlow::Break(()) => ControlFlow::Continue(()))).is_break();
     pub fn has_explicit_collate(expr: &Expr) -> bool => expr_any_all(expr, |e| matches!(e, Expr::Collate { .. }));
     pub fn expr_has_subquery(expr: &Expr) -> bool => expr_any_all(expr, |e| matches!(e,
-        Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { target: InTarget::Subquery(_), .. }));
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::In { target: InTarget::Subquery(_), .. }
+            | Expr::AnyOp { .. } | Expr::AllOp { .. }));
     pub fn expr_contains_agg(expr: &Expr) -> bool => expr_any_no_subquery(expr, &|e| matches!(e,
         Expr::Function(f) if f.over.is_none() && is_agg_fn_name(&object_name_last(&f.name).to_ascii_uppercase())));
     pub(crate) fn is_deterministic_expr(e: &Expr) -> bool => !expr_any_all(e, |sub| {
         const ND: &[&str] = &[
             "GET_LOCK", "RELEASE_LOCK", "UTC_TIMESTAMP", "NOW", "CURRENT_TIMESTAMP", "LOCALTIME",
-            "LOCALTIMESTAMP", "CURDATE", "CURRENT_DATE", "SYSDATE", "UUID", "RAND", "RANDOM", "DATABASE", "SCHEMA", "CONNECTION_ID", "USER",
+            "LOCALTIMESTAMP", "CURDATE", "CURRENT_DATE", "UTC_DATE", "CURTIME", "CURRENT_TIME",
+            "UTC_TIME", "SYSDATE", "UUID", "RAND", "RANDOM", "DATABASE", "SCHEMA", "CONNECTION_ID",
+            "USER", "LAST_INSERT_ID",
         ]; let Expr::Function(f) = sub else { return false; }; let u = object_name_last(&f.name).to_ascii_uppercase();
         ND.contains(&u.as_str()) || (u == "UNIX_TIMESTAMP" && fn_arg_exprs(&f.args).is_empty())
     });
@@ -558,12 +590,22 @@ macro_rules! walk_no_subq {
             Expr::In { expr: i, .. } | Expr::Convert { expr: i, .. } | Expr::UnaryOp { expr: i, .. }
             | Expr::Nested(i) | Expr::Cast { expr: i, .. } | Expr::Collate { expr: i, .. }
             | Expr::IsNull(i) | Expr::IsNotNull(i) | Expr::IsTrue(i) | Expr::IsFalse(i)
-            | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => $go(i, $arg)?, Expr::Function(f) => {
+            | Expr::IsNotTrue(i) | Expr::IsNotFalse(i) | Expr::IsUnknown(i) | Expr::IsNotUnknown(i)
+            | Expr::Extract { expr: i, .. } | Expr::Interval(sqlparser::ast::Interval { value: i, .. })
+            | Expr::Floor { expr: i, .. } | Expr::Ceil { expr: i, .. } => $go(i, $arg)?,
+            Expr::Position { expr: a, r#in: b } => for x in [a, b] { $go(x, $arg)?; },
+            Expr::AnyOp { left: a, right: b, .. } | Expr::AllOp { left: a, right: b, .. } => for x in [a, b] { $go(x, $arg)?; },
+            Expr::Function(f) => {
                 if let FunctionArguments::List(l) = &$($m)? f.args {
                     for a in &$($m)? l.args {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
                             | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. } = a
                         { $go(x, $arg)?; }
+                    }
+                    for cl in &$($m)? l.clauses {
+                        if let sqlparser::ast::FunctionArgumentClause::OrderBy(obs) = cl {
+                            for o in obs { $go(&$($m)? o.expr, $arg)?; }
+                        }
                     }
                 }
                 if let Some(x) = &$($m)? f.filter { $go(x, $arg)?; }
@@ -667,12 +709,15 @@ fns! {
             _ if col.is_case_insensitive() => cmp_str_ci(a, b), _ => a.cmp(b),
         }
     };
-    #[inline] pub fn cmp_datum_collation(a: &Datum, b: &Datum, col: Collation) -> Ordering => m! { (a, b) =>
+    #[inline] pub fn cmp_datum_collation(a: &Datum, b: &Datum, col: Collation) -> Ordering => {
+        if let Some(o) = simpledb_common::types::cmp_temporal_pair(a, b) { return o; }
+        m! { (a, b) =>
             (D::Enum(oa, la), D::Enum(ob, lb)) => m! { cmp_str_with_collation(la, lb, col) =>
                 O::Equal => O::Equal, s if oa == ob => s, _ => oa.cmp(ob),
             }, (D::Bytes(a), D::String(b)) => a.as_ref().cmp(b.as_bytes()), (D::String(a), D::Bytes(b)) => a.as_bytes().cmp(b.as_ref()),
             _ => m! { (a.as_str(), b.as_str()) => (Some(a), Some(b)) => cmp_str_with_collation(a, b, col), _ => a.cmp_sql(b) },
-        };
+        }
+    };
     /// R6-Q6: Strict total order for `slice::sort_by` / `select_nth_unstable_by` and window ordering.
     /// Partitions heterogeneous `Datum` variants into disjoint canonical ranks so cross-variant
     /// comparisons (`String` vs `Bytes` vs `Enum` vs `Jsonb`) can never form 3-cycles.
@@ -706,6 +751,7 @@ fns! {
         }
         hit
     };
+    pub(crate) fn mysql_locate(args: &[D], ci: bool) -> DbResult<D> => mysql::locate(args, ci);
     #[inline] pub fn expr_collation(expr: &Expr, scope: &RowScope) -> Collation => expr_ci(expr, scope).0;
     pub fn bind_params_in_expr(e: &mut Expr, p: &[Datum], cur: &mut usize) -> DbResult<()> => bind_params(e, p, cur);
     pub fn object_name_last(name: &ObjectName) -> String => name.0.last()
@@ -810,11 +856,21 @@ pub fn sql_type_to_data_type(dt: &SqlDataType) -> DbResult<DataType> {
         SDT::Timestamp(Some(p), _) | SDT::Datetime(Some(p)) => {
             let p = u8::try_from(*p).ok().filter(|&v| v <= 6).ok_or_else(|| sem("timestamp precision must be 0..6"))?;
             iff!(matches!(dt, SDT::Datetime(_)) => DT::DateTimeFsp(p) => DT::TimestampFsp(p))
+        }, SDT::Time(None, _) => DT::Time,
+        SDT::Time(Some(p), _) => {
+            let p = u8::try_from(*p).ok().filter(|&v| v <= 6).ok_or_else(|| sem("TIME precision must be 0..6"))?;
+            DT::TimeFsp(p)
+        }, SDT::Bit(m) | SDT::BitVarying(m) => {
+            let b = m.unwrap_or(1);
+            ret_if!(!(1..=64).contains(&b) => Err(sem(format!("BIT length must be 1..64, got {b}"))));
+            DT::Bit(b as u8)
         }, SDT::Custom(name, _) => m! { object_name_last(name).to_ascii_uppercase().as_str() =>
             "SIGNED" => DT::BigInt, "UNSIGNED" => DT::UnsignedBigInt, "JSON" | "JSONB" => DT::Json,
+            "YEAR" => DT::Year,
             "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => DT::Text, "TINYBLOB" | "MEDIUMBLOB" | "LONGBLOB" => DT::Blob,
             _ => return Err(unsup(format!("unsupported SQL data type: {dt}"))),
         }, other => m! { other.to_string().to_ascii_uppercase() =>
+            s if s.starts_with("YEAR") => DT::Year,
             s if s.starts_with("UNSIGNED") => DT::UnsignedBigInt, s if s.starts_with("SIGNED") => DT::BigInt,
             s if s.starts_with("CHAR") => DT::Varchar(None), _ => return Err(unsup(format!("unsupported SQL data type: {other}"))),
         },
@@ -831,6 +887,7 @@ fn eval_neg(v: Datum) -> DbResult<Datum> {
 }
 pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum> {
     let _g = EvalDepthGuard::enter()?; let ev = |e: &Expr| eval_expr(e, row, scope); m! { expr => Expr::Value(vw) => eval_value(&vw.value),
+        Expr::TypedString(ts) => eval_value(&ts.value.value)?.cast_to(&sql_type_to_data_type(&ts.data_type)?),
         Expr::Prefixed { prefix, value } => {
             let Expr::Value(v) = value.as_ref() else { return Err(unsup("expected a character set literal")); };
             let cs = prefix.value.to_ascii_lowercase();
@@ -851,13 +908,22 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
             Ok(row.get(scope.resolve(t, c)?).cloned().unwrap_or(D::Null))
         }, Expr::Nested(i) | Expr::Collate { expr: i, .. } => ev(i), Expr::UnaryOp { op, expr: i } => {
             let v = ev(i)?; ret_if!(v.is_null()); m! { (op, v) =>
-                (UO::Not, v) => Ok(D::Bool(!v.as_bool().unwrap_or(false))), (UO::Plus, v) => Ok(v),
+                (UO::Not | UO::BangNot, v) => Ok(D::Bool(!v.as_bool().unwrap_or(false))), (UO::Plus, v) => Ok(v),
                 (UO::Minus, v) => eval_neg(v),
                 (UO::BitwiseNot, v) => Ok(D::UInt64(!as_bit_u64(&v, "bitwise ~ expects integer")?)), _ => Err(unsup(format!("unary operator {op}"))),
             }
         }, Expr::BinaryOp { left, op, right } => eval_binary_op(left, op, right, row, scope),
         Expr::IsNull(e) | Expr::IsNotNull(e) => Ok(D::Bool(ev(e)?.is_null() ^ matches!(expr, Expr::IsNotNull(_)))),
         Expr::IsTrue(e) | Expr::IsFalse(e) => Ok(D::Bool(ev(e)?.as_bool() == Some(matches!(expr, Expr::IsTrue(_))))),
+        Expr::IsNotTrue(e) => Ok(D::Bool(ev(e)?.as_bool() != Some(true))),
+        Expr::IsNotFalse(e) => Ok(D::Bool(ev(e)?.as_bool() != Some(false))),
+        Expr::IsUnknown(e) => Ok(D::Bool(ev(e)?.as_bool().is_none())),
+        Expr::IsNotUnknown(e) => Ok(D::Bool(ev(e)?.as_bool().is_some())),
+        Expr::Position { expr: sub, r#in: hay } => {
+            let (sv, hv) = (ev(sub)?, ev(hay)?);
+            mysql::locate(&[sv, hv], pair_col(sub, hay, scope).is_case_insensitive())
+        },
+        Expr::Extract { field, expr: i, .. } => crate::mysql_funcs::eval_extract(field, &ev(i)?),
         Expr::In { expr: t, target: InTarget::List(ls), negated: neg, .. } => {
             ret_if!(let Expr::Tuple(f) = t.as_ref() => mysql::tuple_in(f, ls, *neg, (row, scope))); ret_if!(ls.is_empty() => Ok(D::Bool(*neg)));
             let tv = ev(t)?; ret_if!(tv.is_null()); let (tc, mut has_null) = (expr_ci(t, scope), false); for item in ls {
@@ -913,7 +979,15 @@ pub fn eval_expr(expr: &Expr, row: &[Datum], scope: &RowScope) -> DbResult<Datum
 }
 fns! {
     fn eval_value(val: &Value) -> DbResult<D> => Ok(m! { val => Value::Null => D::Null, Value::Boolean(b) => D::Bool(*b),
-        Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => D::String(s.clone()), Value::HexStringLiteral(h) =>
+        Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => D::String(s.clone()),
+        Value::SingleQuotedByteStringLiteral(b) => {
+            if !b.bytes().all(|c| c == b'0' || c == b'1') || b.len() > 64 {
+                return Err(syn(format!("invalid bit literal b'{b}'")));
+            }
+            let v = if b.is_empty() { 0u64 } else { u64::from_str_radix(b, 2).map_err(|_| syn(format!("invalid bit literal b'{b}'")))? };
+            D::UInt64(v)
+        },
+        Value::HexStringLiteral(h) =>
             D::Bytes(hex::decode(h).map_err(|e| syn(format!("invalid hex literal: {e}")))?.into()),
         Value::Number(n, _) => {
             ret_if!(n.len() > MAX_WIDE_DECIMAL_DIGITS as usize => Err(oor(format!(
@@ -946,7 +1020,9 @@ pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: C
     m! { op => _ if is_cmp_op(op) => Ok(D::Bool(cmp_ord(cmp_d(lv, rv, eff_col), op))),
         BO::Plus | BO::Minus | BO::Multiply | BO::Divide | BO::Modulo => eval_arithmetic(lv, op, rv), BO::MyIntegerDivide => {
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("DIV expects numeric operand")); let (a, b) = (bd(lv)?, bd(rv)?);
-            chk_wdec(&a, "DIV")?; chk_wdec(&b, "DIV")?; ret_if!(b == 0 => Err(DbError::DivisionByZero)); ret_if!(a == 0 => Ok(D::Int64(0)));
+            chk_wdec(&a, "DIV")?; chk_wdec(&b, "DIV")?;
+            if b == 0 { return if crate::session::div_by_zero_returns_null() { Ok(D::Null) } else { Err(DbError::DivisionByZero) }; }
+            ret_if!(a == 0 => Ok(D::Int64(0)));
             let id = |x: &BigDecimal| x.digits() as i128 - i128::from(x.fractional_digit_count()); let est = id(&a) - id(&b);
             ret_if!(est > 22 => Err(oor("DIV result out of range"))); ret_if!(est < -1 => Ok(D::Int64(0)));
             let (mut ai, sa) = a.into_bigint_and_exponent(); let (mut bi, sb) = b.into_bigint_and_exponent();
@@ -963,10 +1039,58 @@ pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: C
         }, BO::StringConcat => eval_concat([lv, rv], None, "||"), _ => Err(unsup(format!("binary operator {op}"))),
     }
 }
+fn eval_tuple_cmp(ls: &[Expr], op: &BO, rs: &[Expr], row: &[D], s: &RowScope) -> DbResult<D> {
+    if ls.len() != rs.len() { return Err(sem(format!("operand should contain {} column(s)", ls.len()))); }
+    let null_safe = matches!(op, BO::Spaceship);
+    let mut saw_null = false;
+    for (le, re) in ls.iter().zip(rs.iter()) {
+        let (lv, rv) = (eval_expr(le, row, s)?, eval_expr(re, row, s)?);
+        if lv.is_null() || rv.is_null() {
+            if null_safe {
+                if lv.is_null() && rv.is_null() { continue; }
+                return Ok(D::Bool(false));
+            }
+            saw_null = true;
+            if matches!(op, BO::Lt | BO::LtEq | BO::Gt | BO::GtEq) { return Ok(D::Null); }
+            continue;
+        }
+        let col = if lv.as_str().is_some() && rv.as_str().is_some() { pair_col(le, re, s) } else { Col::Utf8mb4Bin };
+        let ord = cmp_d(&lv, &rv, col);
+        if ord != O::Equal {
+            return Ok(match op {
+                BO::Eq | BO::Spaceship => D::Bool(false),
+                BO::NotEq => D::Bool(true),
+                _ => D::Bool(cmp_ord(ord, op)),
+            });
+        }
+    }
+    if saw_null { return Ok(D::Null); }
+    Ok(D::Bool(matches!(op, BO::Eq | BO::Spaceship | BO::LtEq | BO::GtEq)))
+}
 fn eval_binary_op(l: &Expr, op: &BO, r: &Expr, row: &[D], s: &RowScope) -> DbResult<D> {
     if matches!(op, BO::And | BO::Or) {
         let (is_or, lv) = (matches!(op, BO::Or), eval_expr(l, row, s)?.as_bool()); ret_if!(lv == Some(is_or) => Ok(D::Bool(is_or)));
         return Ok(logic_3vl(is_or, lv, eval_expr(r, row, s)?.as_bool()));
+    }
+    // Interval arithmetic: `date + INTERVAL ...`, `date - INTERVAL ...`, `INTERVAL ... + date`
+    if let (Expr::Interval(iv), BO::Plus) = (r, op) {
+        let lv = eval_expr(l, row, s)?;
+        let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
+        return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, false);
+    }
+    if let (Expr::Interval(iv), BO::Minus) = (r, op) {
+        let lv = eval_expr(l, row, s)?;
+        let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
+        return crate::mysql_funcs::add_interval_to_datum(&lv, m, u, true);
+    }
+    if let (Expr::Interval(iv), BO::Plus) = (l, op) {
+        let rv = eval_expr(r, row, s)?;
+        let Some((m, u)) = crate::mysql_funcs::eval_interval(iv, row, s)? else { return Ok(D::Null); };
+        return crate::mysql_funcs::add_interval_to_datum(&rv, m, u, false);
+    }
+    // Row constructor comparisons: `(a, b) = (1, 2)`, `(a, b) < (1, 2)`, etc.
+    if let (Expr::Tuple(ls), Expr::Tuple(rs)) = (l, r) && (is_cmp_op(op) || matches!(op, BO::Spaceship)) {
+        return eval_tuple_cmp(ls, op, rs, row, s);
     }
     let (lv, rv) = (eval_expr(l, row, s)?, eval_expr(r, row, s)?);
     // P2-3: skip AST collation walk unless both operands are strings/enums in a comparison.
@@ -982,19 +1106,20 @@ macro_rules! chk_arith {
     }};
 }
 pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<Datum> {
+    let div0 = || if crate::session::div_by_zero_returns_null() { Ok(D::Null) } else { Err(DbError::DivisionByZero) };
     let as_f = |d: &D| { d.as_f64().ok_or_else(|| typ(format!("non-numeric operand {d:?}"))) }; let fop = |a: f64, b: f64| {
         m! { op => BO::Plus => Ok(D::Float64(a + b)), BO::Minus => Ok(D::Float64(a - b)),
             BO::Multiply => Ok(D::Float64(a * b)), BO::Divide if b != 0.0 => Ok(D::Float64(a / b)), BO::Modulo if b != 0.0 => Ok(D::Float64(a % b)),
-            BO::Divide | BO::Modulo => Err(DbError::DivisionByZero), _ => unreachable!(),
+            BO::Divide | BO::Modulo => div0(), _ => unreachable!(),
         }
     }; let is_dm = matches!(op, BO::Divide | BO::Modulo); m! { (lv, rv) => (D::Int64(a), D::Int64(b)) => {
-            ret_if!(*b == 0 && is_dm => Err(DbError::DivisionByZero)); chk_arith!(a, *b, op, Int64, "BIGINT", Ok(D::Float64(*a as f64 / *b as f64)))
+            ret_if!(*b == 0 && is_dm => div0()); chk_arith!(a, *b, op, Int64, "BIGINT", Ok(D::Float64(*a as f64 / *b as f64)))
         }, (D::Float64(_), _) | (_, D::Float64(_)) => fop(as_f(lv)?, as_f(rv)?), (D::WideDecimal(_), _) | (_, D::WideDecimal(_))
         | (D::UInt64(_), _) | (_, D::UInt64(_)) => {
             const MAX_W: u64 = 100;
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required")); let (a, b) = (bd(lv)?, bd(rv)?);
             chk_wdec(&a, "DECIMAL")?; chk_wdec(&b, "DECIMAL")?;
-            let (fa, fb) = (a.fractional_digit_count(), b.fractional_digit_count()); ret_if!(b == 0 && is_dm => Err(DbError::DivisionByZero));
+            let (fa, fb) = (a.fractional_digit_count(), b.fractional_digit_count()); ret_if!(b == 0 && is_dm => div0());
             let mul_ov = a.digits().saturating_add(b.digits()) > MAX_W || (i128::from(fa) + i128::from(fb)).unsigned_abs() > u128::from(MAX_W);
             ret_if!(matches!(op, BO::Multiply) && mul_ov => Err(oor("DECIMAL multiplication precision limit exceeded")));
             ret_if!(matches!(op, BO::Plus | BO::Minus | BO::Modulo) && fa.abs_diff(fb) > MAX_W => Err(oor("DECIMAL scale limit exceeded")));
@@ -1004,7 +1129,7 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             ret_if!(ov => Err(oor("DECIMAL precision limit exceeded"))); Ok(D::exact_decimal(out))
         }, (D::Decimal(_), _) | (_, D::Decimal(_)) => {
             let dec = |d: &D| d.as_decimal().ok_or_else(|| typ("non-numeric operand")); let (a, b) = (dec(lv)?, dec(rv)?);
-            ret_if!(b.is_zero() && is_dm => Err(DbError::DivisionByZero)); let div = || a.checked_div(b).map(D::Decimal)
+            ret_if!(b.is_zero() && is_dm => div0()); let div = || a.checked_div(b).map(D::Decimal)
                 .ok_or_else(|| oor("DECIMAL division overflow"));
             chk_arith!(a, b, op, Decimal, "DECIMAL", div())
         }, _ => fop(as_f(lv)?, as_f(rv)?),
@@ -1148,12 +1273,36 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         "__SMDB_JSONB" if ae.len() == 1 => ret_if!(let D::Bytes(b) = ev(ae[0])? => Ok(D::Jsonb(Jsonb::from_bytes(b)?))),
         "__SMDB_IN_SET" => if let Some((t, set, neg)) = parse_in_set_fn(func) {
             let eff = comb_ci(expr_ci(t, scope), (set.collation, set.coercibility)).0; return Ok(set.eval(&ev(t)?, neg, eff));
+        }, "__SMDB_QUANT" if ae.len() == 4 => {
+            if let (Expr::Value(op_vw), Expr::Value(id_vw), is_all_e) = (ae[1], ae[2], ae[3])
+                && let (Value::SingleQuotedString(os), Value::Number(id_s, _)) = (&op_vw.value, &id_vw.value)
+                && let Some(set) = id_s.parse().ok().and_then(lookup_in_set)
+            {
+                let op = match os.as_str() {
+                    "=" => BO::Eq, "<>" => BO::NotEq, "<" => BO::Lt, "<=" => BO::LtEq, ">" => BO::Gt, ">=" => BO::GtEq,
+                    _ => return Err(unsup(format!("quantified operator {os}"))),
+                };
+                let is_all = matches!(is_all_e, Expr::Value(v) if v.value == Value::Boolean(true));
+                let eff = comb_ci(expr_ci(ae[0], scope), (set.collation, set.coercibility)).0;
+                return set.eval_quantified(&ev(ae[0])?, &op, is_all, eff);
+            }
         }, "IF" => {
             ret_if!(ae.len() < 3 => Err(sem("IF requires at least 3 arguments"))); return ev(ae[iff!(ev(ae[0])?.as_bool() == Some(true) => 1 => 2)]);
         }, "IFNULL" => {
             ret_if!(ae.len() < 2 => Err(sem("IFNULL requires at least 2 arguments")));
             return ev(ae[0]).and_then(|a| iff!(a.is_null() => ev(ae[1]) => Ok(a)));
         }, "COALESCE" => return ae.iter().try_fold(D::Null, |a, &e| iff!(a.is_null() => ev(e) => Ok(a))), _ => {},
+    }
+    if let Some(res) = crate::mysql_funcs::try_eval_special_fn(&name, &ae, row, scope) {
+        if name == "JSON_VALUE" && let FunctionArguments::List(ref l) = func.args {
+            for cl in &l.clauses {
+                if let sqlparser::ast::FunctionArgumentClause::JsonReturningClause(rc) = cl {
+                    let v = res?;
+                    return if v.is_null() { Ok(D::Null) } else { v.cast_to(&sql_type_to_data_type(&rc.data_type)?) };
+                }
+            }
+        }
+        return res;
     }
     let mut args = Vec::with_capacity(ae.len()); let mut arg_bytes = 0usize; for &e in &ae {
         let v = ev(e)?; arg_bytes = arg_bytes.saturating_add(datum_eval_bytes(&v)); if arg_bytes > MAX_FN_ARGS_BYTES {
@@ -1162,7 +1311,8 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         args.push(v);
     }
     let micros = || { crate::qos::STATEMENT_MICROS.try_with(|&u| u).unwrap_or_else(|_| Utc::now().timestamp_micros()) }; let n = name.as_str();
-    m! { n => n if n.starts_with("JSON_") || n == "__JSON_MEMBER_OF" => eval_json_fn(n, &args),
+    m! { n => "JSON_MERGE_PRESERVE" | "JSON_PRETTY" => crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
+        n if n.starts_with("JSON_") || n == "__JSON_MEMBER_OF" => eval_json_fn(n, &args),
         "VERSION" => iff!(matches!(&func.args, FunctionArguments::List(l) if l.args.is_empty())
             => Ok(D::String(crate::info_schema::MYSQL_VERSION.into())) => Err(sem("VERSION takes no arguments"))),
         "GET_LOCK" | "RELEASE_LOCK" => crate::session::named_lock(n == "GET_LOCK", &args), "HEX" => m! { args.as_slice() =>
@@ -1200,7 +1350,7 @@ fn eval_function(func: &Function, row: &[D], scope: &RowScope) -> DbResult<D> {
         }, "GREATEST" | "LEAST" => {
             ret_if!(args.iter().any(D::is_null)); let (c, it) = (fold_ci(&ae, scope).0, args.into_iter());
             let f = |a: &D, b: &D| cmp_d(a, b, c); Ok(iff!(n == "GREATEST" => it.max_by(f) => it.min_by(f)).unwrap_or(D::Null))
-        }, _ => Err(unsup(format!("unsupported SQL function '{n}'"))),
+        }, _ => crate::mysql_funcs::eval_extended_fn(n, &args, &ae, scope),
     }
 }
 #[path = "mysql_expr.rs"]

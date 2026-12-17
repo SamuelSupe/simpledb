@@ -148,16 +148,43 @@ fns! {
                 }; ctes.insert(cn, Arc::new((cols, colls, rows)));
             }
             ensure!(query.locks.is_empty() || !tx.as_ref().is_some_and(|t| t.read_only), DbError::ReadOnly);
-            let lm = query.locks.first().map(|l| match l.lock_type { LockType::Update => Lm::Exclusive, LockType::Share => Lm::Shared });
+            ensure!(query.locks.len() <= 1, unsup!("multiple locking clauses in a single SELECT are not supported"));
+            let lm = query.locks.first().map(|l| {
+                let mode = match l.lock_type { LockType::Update => Lm::Exclusive, LockType::Share => Lm::Shared };
+                let wait = match l.nonblock {
+                    None => LockWait::Wait,
+                    Some(sqlparser::ast::NonBlock::Nowait) => LockWait::NoWait,
+                    Some(sqlparser::ast::NonBlock::SkipLocked) => LockWait::SkipLocked,
+                };
+                RowLock { mode, wait, of: l.of.as_ref().map(object_name_last) }
+            });
             let (off, lim) = parse_limit_offset(&query)?; match *query.body {
-                Se::Select(mut sel) => Box::pin(exec_select((ctx, tx, &ctes), &mut sel, (query.order_by.as_ref(), lm, off, lim))).await, other => {
-                    let mut q = exec_set_expr((ctx, tx, &ctes), other, lm).await?;
+                Se::Select(mut sel) => exec_select_boxed((ctx, tx, &ctes), &mut sel, (query.order_by.as_ref(), lm.as_ref(), off, lim)).await,
+                body @ (Se::Insert(_) | Se::Update(_) | Se::Delete(_)) => exec_cte_dml((ctx, tx, &ctes), body).await,
+                other => {
+                    let mut q = exec_set_expr((ctx, tx, &ctes), other, lm.as_ref()).await?;
                     finalize_rows(ctx, &mut q.out.rows, (&q.out.columns, &q.collations, query.order_by.as_ref(), off, lim))?; Ok(q)
                 }
             }
         })
     }
-    pub(super) fn exec_set_expr<'a>((ctx, mut tx, ctes): MutExec<'a>, body: Se, lm: Option<Lm>) -> QFut<'a> {
+    #[inline(never)]
+    fn exec_select_boxed<'a>(env: MutExec<'a>, sel: &'a mut Select, opts: SelOpts<'a>) -> QFut<'a> {
+        Box::pin(exec_select(env, sel, opts))
+    }
+    #[inline(never)]
+    fn exec_cte_dml<'a>((ctx, tx, ctes): MutExec<'a>, body: Se) -> QFut<'a> {
+        Box::pin(async move {
+            let out = match body {
+                Se::Insert(Stmt::Insert(ins)) => execute_insert_with_ctes(ctx, need_tx(tx)?, ins, ctes).await?,
+                Se::Update(Stmt::Update(u)) => execute_update_with_ctes(ctx, need_tx(tx)?, u, ctes).await?,
+                Se::Delete(Stmt::Delete(d)) => execute_delete_with_ctes(ctx, need_tx(tx)?, d, ctes).await?,
+                other => return Err(unsup!("query body {other}")),
+            };
+            Ok(QueryOut { out, collations: Vec::new(), coercibilities: Vec::new() })
+        })
+    }
+    pub(super) fn exec_set_expr<'a>((ctx, mut tx, ctes): MutExec<'a>, body: Se, lm: Option<&'a RowLock>) -> QFut<'a> {
         Box::pin(async move {
             match body {
                 Se::Select(mut sel) => Box::pin(exec_select((ctx, tx, ctes), &mut sel, (None, lm, 0, None))).await,
@@ -400,15 +427,22 @@ fns! {
         let mut out: Vec<Row> = keyed.into_iter().map(|(r, _)| r).collect(); apply_offset_limit(&mut out, off, lim); Ok(out)
     }
 }
-pub(super) type SelOpts<'a> = (Option<&'a OrderBy>, Option<Lm>, usize, OptU);
+pub(super) type SelOpts<'a> = (Option<&'a OrderBy>, Option<&'a RowLock>, usize, OptU);
 afns! {
     pub(super) async fn exec_select(m: MutExec<'_>, sel: &mut Select, o: SelOpts<'_>) -> Res<QueryOut> {
         let ((ctx, mut tx, ctes), (ob, lm, off, lim)) = (m, o); for (bad, msg) in [
+            (sel.into.is_some(), "SELECT ... INTO is not supported"),
             (sel.qualify.is_some(), "QUALIFY clause is not supported"), (sel.top.is_some(), "TOP clause is not supported"),
-            (sel.prewhere.is_some(), "PREWHERE clause is not supported"), (!sel.named_window.is_empty(), "named WINDOW clause is not supported"),
+            (sel.prewhere.is_some(), "PREWHERE clause is not supported"),
         ] { ensure!(!bad, unsup!("{msg}")); }
-        let group_exprs = match &sel.group_by {
-            GroupByExpr::Expressions(e, mods) if mods.is_empty() => e.clone(),
+        let mut resolved_ob = ob.cloned();
+        if !sel.named_window.is_empty() {
+            resolve_named_windows(sel, resolved_ob.as_mut())?;
+        }
+        let ob = resolved_ob.as_ref();
+        let (group_exprs, with_rollup) = match &sel.group_by {
+            GroupByExpr::Expressions(e, mods) if mods.is_empty() => (e.clone(), false),
+            GroupByExpr::Expressions(e, mods) if mods.len() == 1 && matches!(mods[0], sqlparser::ast::GroupByWithModifier::Rollup) => (e.clone(), true),
             GroupByExpr::Expressions(_, mods) => { return Err(unsup!("GROUP BY modifiers ({mods:?}) are not supported")); }
             GroupByExpr::All(_) => return Err(unsup!("GROUP BY ALL is not supported")),
         }; let (mut in_sets, oa, mut has_corr_where) = (InSetScope::new(), collect_select_aliases(sel), false);
@@ -441,7 +475,7 @@ afns! {
             ((vec![Vec::new()], Scope::default(), Vec::new()), false, false)
         } else {
             let (star, refs) = collect_select_ref_exprs(sel, ob); let fc = FromCtx(ctx, lm, Some((star, &refs)), ctes);
-            Box::pin(fc.eval_from(tx.as_deref_mut(), sel, (early_lim, join_lim, order_hint))).await?
+            fc.eval_from_boxed(tx.as_deref_mut(), sel, (early_lim, join_lim, order_hint)).await?
         }; let qe = QEnv(ctx, tx.as_deref(), ctes);
         if !filter_applied && let Some(pe) = sel.selection.as_ref() { rows = Box::pin(qe.filter_rows(rows, pe, &scope)).await?; }
         if let Some(hv) = sel.having.as_ref() { sel.having = Some(resolve_select_aliases(hv, &sel.projection, &scope, is_agg, "HAVING")?); }
@@ -494,7 +528,7 @@ afns! {
                 }; for (pi, &w) in post_proj.iter_mut().zip(&win_flags) { if w && let Some(e) = select_item_expr_mut(pi) { rewrite_ge(e); } }
                 for o in eff_ov.iter_mut().flatten() { rewrite_ge(&mut o.expr); }
             }
-            let (c, mut or, mut os, orig_coercs, _) = Box::pin(qe.group_agg((&agg_sel, &rge, &rows, &scope), (None, &exp_al))).await?;
+            let (c, mut or, mut os, orig_coercs, _) = Box::pin(qe.group_agg((&agg_sel, &rge, with_rollup, &rows, &scope), (None, &exp_al))).await?;
             for (i, (&w, it)) in win_flags.iter().zip(&sel.projection).enumerate() {
                 if let Si::ExprWithAlias { expr: pe, alias } = it && let Some(sb) = try_resolve_col(pe, &scope).and_then(|ci| scope.bindings.get(ci))
                     && eq_ci(&ident_name(alias), &sb.col_name) && let Some(ob) = os.bindings.get_mut(i) && ob.table_alias.is_none()
@@ -522,7 +556,7 @@ afns! {
             let wcols = scope_colls(&wos);
             let res = finish_sel_rows(ctx, eff_ov.as_deref(), (wor, None), (&os, pre_or, &wos, &wcols, &exp_al), page)?; (wc, res, wcols, wcoercs)
         } else if is_agg {
-            let (c, or, os, ocoercs, okeys) = Box::pin(qe.group_agg((sel, &rge, &rows, &scope), (oe, &exp_al))).await?; let ocols = scope_colls(&os);
+            let (c, or, os, ocoercs, okeys) = Box::pin(qe.group_agg((sel, &rge, with_rollup, &rows, &scope), (oe, &exp_al))).await?; let ocols = scope_colls(&os);
             let res = finish_sel_rows(ctx, okeys.as_ref().and(oe), (or, okeys), (&scope, None, &os, &ocols, &exp_al), page)?; (c, res, ocols, ocoercs)
         } else {
             let (in_r, pre_r) = if eff_ord.is_some() { (Cow::Borrowed(rows.as_slice()), Some(rows.as_slice())) } else { (Cow::Owned(rows), None) };
@@ -536,6 +570,73 @@ fns! {
     // BUG-39c: Validate positional ORDER BY integers (0 or > column count is an error, even on empty sets!).
     pub(super) fn validate_order_by_positions(order_exprs: &[Obe], ncols: usize) -> Res<()> {
         for o in order_exprs { if let Some(p) = order_pos(&o.expr) { ensure!(p > 0 && p <= ncols, sem_err!("ORDER BY position {p} out of range")); } }
+        Ok(())
+    }
+    fn resolve_named_windows(sel: &mut Select, ob: Option<&mut OrderBy>) -> Res<()> {
+        use sqlparser::ast::{NamedWindowExpr as Nwe, WindowSpec as Ws, WindowType as Wt};
+        let mut raw: HashMap<String, Nwe> = HashMap::new();
+        for def in &sel.named_window {
+            let k = lc(&ident_name(&def.0));
+            ensure!(!raw.contains_key(&k), sem_err!("duplicate window name '{}'", def.0));
+            raw.insert(k, def.1.clone());
+        }
+        fn resolve_one(name: &str, raw: &HashMap<String, Nwe>, out: &mut HashMap<String, Ws>, visiting: &mut HashSet<String>) -> Res<Ws> {
+            if let Some(s) = out.get(name) { return Ok(s.clone()); }
+            ensure!(visiting.insert(name.to_string()), sem_err!("cyclic window definition '{name}'"));
+            let spec = match raw.get(name).cloned().ok_or_else(|| sem_err!("unknown window '{name}'"))? {
+                Nwe::NamedWindow(base) => resolve_one(&lc(&ident_name(&base)), raw, out, visiting)?,
+                Nwe::WindowSpec(mut ws) => {
+                    if let Some(base_id) = ws.window_name.take() {
+                        let base = resolve_one(&lc(&ident_name(&base_id)), raw, out, visiting)?;
+                        ensure!(ws.partition_by.is_empty() || base.partition_by.is_empty(), sem_err!("window cannot override PARTITION BY"));
+                        ensure!(base.window_frame.is_none(), sem_err!("cannot inherit from window with frame specification"));
+                        if ws.partition_by.is_empty() { ws.partition_by = base.partition_by; }
+                        if ws.order_by.is_empty() { ws.order_by = base.order_by; }
+                    }
+                    ws
+                }
+            };
+            visiting.remove(name);
+            out.insert(name.to_string(), spec.clone());
+            Ok(spec)
+        }
+        let mut resolved: HashMap<String, Ws> = HashMap::new();
+        let keys: Vec<String> = raw.keys().cloned().collect();
+        for k in &keys {
+            let mut vis = HashSet::new();
+            resolve_one(k, &raw, &mut resolved, &mut vis)?;
+        }
+        let patch = |expr: &mut E| -> Res<()> {
+            expr_visit_no_subquery_mut(expr, &mut |sub| {
+                if let E::Function(f) = sub && let Some(over) = f.over.as_mut() {
+                    match over {
+                        Wt::NamedWindow(id) => {
+                            let k = lc(&ident_name(id));
+                            let ws = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{id}'"))?;
+                            *over = Wt::WindowSpec(ws);
+                        }
+                        Wt::WindowSpec(ws) => {
+                            if let Some(base_id) = ws.window_name.take() {
+                                let k = lc(&ident_name(&base_id));
+                                let base = resolved.get(&k).cloned().ok_or_else(|| sem_err!("unknown window '{base_id}'"))?;
+                                ensure!(ws.partition_by.is_empty() || base.partition_by.is_empty(), sem_err!("window cannot override PARTITION BY"));
+                                ensure!(base.window_frame.is_none(), sem_err!("cannot inherit from window with frame specification"));
+                                if ws.partition_by.is_empty() { ws.partition_by = base.partition_by; }
+                                if ws.order_by.is_empty() { ws.order_by = base.order_by; }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })
+        };
+        for item in &mut sel.projection {
+            if let Some(e) = select_item_expr_mut(item) { patch(e)?; }
+        }
+        if let Some(ob) = ob && let OrderByKind::Expressions(es) = &mut ob.kind {
+            for o in es { patch(&mut o.expr)?; }
+        }
+        sel.named_window.clear();
         Ok(())
     }
     pub(super) fn rows_pair_need_exact(a: &[Row], b: &[Row], cols: &[Coll]) -> bool {

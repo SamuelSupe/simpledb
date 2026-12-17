@@ -57,8 +57,8 @@ proptest! {
                     let scoped = mgr.scoped_storage(tenant.tenant_id); let (lo, hi) = if a < b { (a, b) } else { (b, a) };
                     let (k1, k2) = (encode_row_key(1, 1, &[Datum::Int64(lo)]), encode_row_key(1, 1, &[Datum::Int64(hi)])); if ephemeral {
                         let mut tx = mgr.begin_ephemeral(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
-                        let b1 = i64::from_le_bytes(tx.lock_and_get_latest(&eng, &scoped, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
-                        let b2 = i64::from_le_bytes(tx.lock_and_get_latest(&eng, &scoped, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
+                        let b1 = i64::from_le_bytes(tx.explicit_lock_and_get(&eng, &scoped, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
+                        let b2 = i64::from_le_bytes(tx.explicit_lock_and_get(&eng, &scoped, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
                         tx.put(&eng, &scoped, mgr.lock_manager(), k1, Bytes::copy_from_slice(&(b1 - amt).to_le_bytes())).await.unwrap();
                         tx.put(&eng, &scoped, mgr.lock_manager(), k2, Bytes::copy_from_slice(&(b2 + amt).to_le_bytes())).await.unwrap();
                         mgr.commit_ephemeral(tx, Durability::Async, None).await.unwrap();
@@ -66,8 +66,8 @@ proptest! {
                         let (tok, _) = mgr.begin(&tenant, IsolationLevel::RepeatableRead, false).unwrap();
                         let tx_arc = mgr.get_tx(tenant.tenant_id, tok.tx_id).await.unwrap(); {
                             let mut tx = tx_arc.lock().await;
-                            let b1 = i64::from_le_bytes(tx.lock_and_get_latest(&eng, &scoped, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
-                            let b2 = i64::from_le_bytes(tx.lock_and_get_latest(&eng, &scoped, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
+                            let b1 = i64::from_le_bytes(tx.explicit_lock_and_get(&eng, &scoped, mgr.lock_manager(), k1.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
+                            let b2 = i64::from_le_bytes(tx.explicit_lock_and_get(&eng, &scoped, mgr.lock_manager(), k2.clone(), LockMode::Exclusive).await.unwrap().unwrap().as_ref().try_into().unwrap());
                             tx.put(&eng, &scoped, mgr.lock_manager(), k1, Bytes::copy_from_slice(&(b1 - amt).to_le_bytes())).await.unwrap();
                             tx.put(&eng, &scoped, mgr.lock_manager(), k2, Bytes::copy_from_slice(&(b2 + amt).to_le_bytes())).await.unwrap();
                         }

@@ -20,15 +20,18 @@ pub mod cgroup;
 pub mod cluster;
 pub mod codec;
 pub mod config;
+pub mod dr;
 pub mod error;
 #[cfg(feature = "etcd")]
 pub mod etcd;
+pub mod isolation;
 pub mod json_schema;
 pub mod jsonb;
 pub mod timestamp;
 pub mod types;
 pub use codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_LOCK, DATA_TAG_MVCC_WRITE};
 pub use error::{DbError, DbResult};
+pub use isolation::{ConflictRule, IsolationPolicy, IsolationRules, ReadKind, ReadVersion};
 pub use rust_decimal::Decimal;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use timestamp::GlobalTs;

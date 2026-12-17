@@ -7,7 +7,7 @@ use simpledb_catalog::{GlobalTableMeta, IndexDef, IndexKind, IndexState};
 use simpledb_catalog::{PartitionPlacement, PartitionSpec, PartitionStrategy};
 use simpledb_common::codec::{encode_mvcc_row_logical_key, encode_pk_suffix};
 use simpledb_common::{ColumnMeta, DataType, Datum, DbError, DbResult};
-use simpledb_common::{IsolationLevel, Lsn, Privilege, ReadPreference, Row};
+use simpledb_common::{Lsn, Privilege, ReadPreference, Row};
 use simpledb_common::{TenantContext, now_unix_ms};
 use simpledb_server::dist_control::Control;
 use simpledb_server::internal_dist::wire::{DistReadOp, DistRpcReq, DistRpcResp};
@@ -53,9 +53,22 @@ fns! {
     pub fn check_plan_rbac(ctx: &TenantContext, plan: &DistributedPlan) -> DbResult<()> {
         let chk = |db: &str, tbl: &str, p| ctx.check_privilege(db, Some(tbl), p); match plan {
             DistributedPlan::CreatePartitionedTable { db, table_name, .. } => chk(db, table_name, Privilege::Ddl),
-            DistributedPlan::DropPartitionedTable { meta, .. } | DistributedPlan::CreateGlobalIndex { meta, .. } | DistributedPlan::SplitPartition { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Ddl),
+            DistributedPlan::DropPartitionedTable { meta, .. } | DistributedPlan::CreateGlobalIndex { meta, .. } | DistributedPlan::SplitPartition { meta, .. } | DistributedPlan::TruncatePartitionedTable { meta } | DistributedPlan::AlterPartitionedTable { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Ddl),
             DistributedPlan::DistributedInsert { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Insert),
-            DistributedPlan::DistributedDml { meta, is_delete, .. } => chk(&meta.db_name, &meta.schema.name, if *is_delete { Privilege::Delete } else { Privilege::Update }),
+            DistributedPlan::DistributedUpsert { meta, replace_into, .. } => {
+                chk(&meta.db_name, &meta.schema.name, Privilege::Insert)?;
+                chk(&meta.db_name, &meta.schema.name, Privilege::Update)?;
+                if *replace_into { chk(&meta.db_name, &meta.schema.name, Privilege::Delete)?; }
+                Ok(())
+            }
+            DistributedPlan::DistributedInsertSelect { meta, source_plan, replace_into, on_dup_sql, .. } => {
+                chk(&meta.db_name, &meta.schema.name, Privilege::Insert)?;
+                if *replace_into || on_dup_sql.is_some() { chk(&meta.db_name, &meta.schema.name, Privilege::Update)?; }
+                if *replace_into { chk(&meta.db_name, &meta.schema.name, Privilege::Delete)?; }
+                check_plan_rbac(ctx, source_plan)
+            }
+            DistributedPlan::DistributedDml { meta, is_delete, .. }
+            | DistributedPlan::DistributedLimitedDml { meta, is_delete, .. } => chk(&meta.db_name, &meta.schema.name, if *is_delete { Privilege::Delete } else { Privilege::Update }),
             DistributedPlan::ShowPartitions { meta } | DistributedPlan::DistributedSelect { meta, .. } | DistributedPlan::DistributedWindow { meta, .. } | DistributedPlan::TwoStageAgg { meta, .. } => chk(&meta.db_name, &meta.schema.name, Privilege::Select),
             DistributedPlan::DistributedJoin { left_meta, right_meta, right_unpart, .. } => {
                 chk(&left_meta.db_name, &left_meta.schema.name, Privilege::Select)?;
@@ -130,7 +143,7 @@ fns! {
         GlobalTableMeta { tenant_slug: slug.into(), tenant_id, db_name: db.into(), db_id, partition_epoch: schema.partition.as_ref().map_or(1, |p| p.epoch), schema, schema_version: 0, updated_at_ms: now_unix_ms(), state: Default::default(), index_states: Default::default() }
     }
     fn mk_index_def(index_id: u32, name: &str, columns: &[String], is_unique: bool) -> IndexDef {
-        IndexDef { index_id, name: name.into(), columns: columns.to_vec(), is_unique, is_global: true, kind: IndexKind::BTree, state: IndexState::Ready }
+        IndexDef { index_id, name: name.into(), columns: columns.to_vec(), is_unique, is_global: true, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![] }
     }
     fn mk_del_mut(logical_key: Bytes) -> PercolatorMutation { PercolatorMutation { logical_key, kind: MutationKind::Delete } }
     fn mk_ins_plan(meta: Arc<GlobalTableMeta>, per_partition_rows: Vec<(u32, Row)>) -> DistributedPlan { DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore: false } }
@@ -177,7 +190,11 @@ impl DistributedRuntime {
         }
         pub(crate) fn check_copy_plan(&self, guard: &crate::control::Access, plan: &DistributedPlan) -> DbResult<()> {
             let Some(job) = &guard.copying else { return Ok(()) }; match plan {
-                DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                DistributedPlan::DistributedInsert { meta, .. }
+                | DistributedPlan::DistributedUpsert { meta, .. }
+                | DistributedPlan::DistributedInsertSelect { meta, .. }
+                | DistributedPlan::DistributedDml { meta, .. }
+                | DistributedPlan::DistributedLimitedDml { meta, .. } => {
                     bail_if!(job.covers(meta) || self.global_indexes(meta)?.iter().any(|m| job.covers(m)), conflict_err("table or global index is being migrated"));
                 }
                 DistributedPlan::ShowPartitions { .. } | DistributedPlan::DistributedSelect { .. } |
@@ -236,7 +253,11 @@ impl DistributedRuntime {
             bail_if!(bad_hist, unsup_err("a local table cannot participate in a global historical snapshot"));
             if let Some(ctx) = auth_ctx { check_plan_rbac(ctx, &plan)?; }
             match &plan {
-                DistributedPlan::DistributedInsert { meta, .. } | DistributedPlan::DistributedDml { meta, .. } => {
+                DistributedPlan::DistributedInsert { meta, .. }
+                | DistributedPlan::DistributedUpsert { meta, .. }
+                | DistributedPlan::DistributedInsertSelect { meta, .. }
+                | DistributedPlan::DistributedDml { meta, .. }
+                | DistributedPlan::DistributedLimitedDml { meta, .. } => {
                     bail_if!(!meta.state.accepts_writes(), conflict_err("table schema is changing; retry"));
                 }
                 DistributedPlan::DistributedSelect { meta, sl, .. } if sl.lock_for_update || sl.lock_for_share => {
@@ -255,24 +276,40 @@ impl DistributedRuntime {
                     }
                 }
                 if self.tso.bootstrap.etcd.is_some() && self.schema_lease.is_lease_valid() { self.sync_min_active_tx_ts(); } else { self.tso.bootstrap.number(Control::Pin(tid.into(), s.start_ts)).await?; }
-                s.last_active_ms = now_unix_ms(); let rc = s.isolation == IsolationLevel::ReadCommitted;
-                let sts = if rc { self.tso.allocate().await?.as_u64() } else { s.start_ts }; return match plan {
-                    DistributedPlan::DistributedInsert { .. } | DistributedPlan::DistributedDml { .. } => {
+                s.last_active_ms = now_unix_ms();
+                let policy = simpledb_common::IsolationPolicy::new(s.isolation);
+                let snap_ts = match simpledb_common::IsolationRules::read_version(&policy, simpledb_common::ReadKind::Snapshot) {
+                    simpledb_common::ReadVersion::StatementSnapshot | simpledb_common::ReadVersion::Current => self.tso.allocate().await?.as_u64(),
+                    simpledb_common::ReadVersion::TransactionSnapshot => s.start_ts,
+                };
+                return match plan {
+                    DistributedPlan::DistributedInsert { .. }
+                    | DistributedPlan::DistributedUpsert { .. }
+                    | DistributedPlan::DistributedInsertSelect { .. }
+                    | DistributedPlan::DistributedDml { .. }
+                    | DistributedPlan::DistributedLimitedDml { .. } => {
                         bail_if!(s.read_only, DbError::ReadOnly);
-                        // Use per-key `locked_key_ts` so locked rows read/check at their exact lock's
-                        // `for_update_ts` while unlocked rows preserve REPEATABLE READ at `s.start_ts`.
-                        let locked_read_ts = match &plan {
-                            DistributedPlan::DistributedDml { meta, pk_logical_key: Some(lk), .. } => {
-                                s.locked_key_ts.get(&(meta.schema.table_id, lk.clone())).copied()
-                            }
-                            DistributedPlan::DistributedDml { meta, .. } => s.locked_key_ts
-                                .iter().filter(|((tid, _), _)| *tid == meta.schema.table_id).map(|(_, &ts)| ts).max(),
-                            _ => None,
-                        }; let eff_ts = locked_read_ts.unwrap_or(sts).max(sts);
-                        let base_conflict_ts = if rc { sts } else { 0 }; let lkt = s.locked_key_ts.clone();
+                        if let DistributedPlan::DistributedInsertSelect { ref source_plan, .. } = plan {
+                            let has_local = matches!(
+                                source_plan.as_ref(),
+                                DistributedPlan::Relational { has_unpart_table: true, .. }
+                                    | DistributedPlan::DistributedJoin { right_unpart: Some(_), .. }
+                            );
+                            bail_if!(has_local, unsup_err("mixed INSERT ... SELECT with local table in distributed transaction"));
+                        }
+                        let eff_ts = match simpledb_common::IsolationRules::read_version(&policy, simpledb_common::ReadKind::Dml) {
+                            simpledb_common::ReadVersion::TransactionSnapshot => s.start_ts,
+                            simpledb_common::ReadVersion::StatementSnapshot => snap_ts,
+                            simpledb_common::ReadVersion::Current => self.tso.allocate().await?.as_u64(),
+                        };
+                        let (base_conflict_ts, lkt) = match simpledb_common::IsolationRules::conflict_rule(&policy) {
+                            simpledb_common::ConflictRule::FirstWrite => (eff_ts, s.locked_key_ts.clone()),
+                            simpledb_common::ConflictRule::TransactionOrLockedKey => (s.start_ts, s.locked_key_ts.clone()),
+                            simpledb_common::ConflictRule::TransactionSnapshot => (s.start_ts, std::collections::HashMap::new()),
+                        };
                         let stmt = s.staged.statement_with_locks(base_conflict_ts, &lkt);
                         let out = Box::pin(self.stage_plan_into_map(slug, db, eff_ts, plan, stmt.writes)).await?; stmt.accept();
-                        s.write_ts = Some(s.write_ts.unwrap_or(sts)); Ok(Some(out))
+                        s.write_ts = Some(s.write_ts.unwrap_or(s.start_ts)); Ok(Some(out))
                     }
                     DistributedPlan::DistributedSelect { meta, targets, sql, params, sl }
                         if sl.lock_for_update || sl.lock_for_share => {
@@ -288,11 +325,12 @@ impl DistributedRuntime {
                     DistributedPlan::CreatePartitionedTable { .. }
                     | DistributedPlan::DropPartitionedTable { .. }
                     | DistributedPlan::CreateGlobalIndex { .. }
-                    | DistributedPlan::SplitPartition { .. } => Err(unsup_err("distributed DDL is not supported inside an interactive transaction")),
+                    | DistributedPlan::SplitPartition { .. }
+                    | DistributedPlan::TruncatePartitionedTable { .. }
+                    | DistributedPlan::AlterPartitionedTable { .. } => Err(unsup_err("distributed DDL is not supported inside an interactive transaction")),
                     rp => {
-                        // In REPEATABLE READ, plain SELECT always reads at `s.start_ts` (never
-                        // shifted by prior SELECT ... FOR UPDATE on other rows).
-                        Box::pin(self.execute_read_plan(slug, rp, sts, read_pref, Some(&s.staged), auth_ctx)).await.map(Some)
+                        // Plain SELECT uses policy Snapshot version (start_ts for RR/StrictSnapshot, stmt_ts for RC).
+                        Box::pin(self.execute_read_plan(slug, rp, snap_ts, read_pref, Some(&s.staged), auth_ctx)).await.map(Some)
                     }
                 };
             }
@@ -301,11 +339,13 @@ impl DistributedRuntime {
                     | DistributedPlan::DropPartitionedTable { .. }
                     | DistributedPlan::CreateGlobalIndex { .. }
                     | DistributedPlan::SplitPartition { .. }
+                    | DistributedPlan::TruncatePartitionedTable { .. }
+                    | DistributedPlan::AlterPartitionedTable { .. }
             ); if is_ddl && let Some(k) = key {
                 let ts = self.alloc_u64().await?;
                 if let Some((_, aff)) = k.lookup(self, slug, ts, None).await? { return Ok(Some(ddl_ok(aff.first().copied().unwrap_or(0)))); }
             }
-            if matches!(&plan, DistributedPlan::DropPartitionedTable { .. } | DistributedPlan::CreateGlobalIndex { .. } | DistributedPlan::SplitPartition { .. }) {
+            if matches!(&plan, DistributedPlan::DropPartitionedTable { .. } | DistributedPlan::CreateGlobalIndex { .. } | DistributedPlan::SplitPartition { .. } | DistributedPlan::TruncatePartitionedTable { .. } | DistributedPlan::AlterPartitionedTable { .. }) {
                 let tables: Vec<_> = plan.referenced_tables().into_iter().filter_map(|(d, n)| self.catalog.get_cached(slug, &d, &n)).flat_map(|m| self.global_indexes(&m).unwrap_or_default().into_iter().chain([m])).collect();
                 Box::pin(self.drain_prewrites(&tables)).await?;
             }
@@ -324,6 +364,8 @@ impl DistributedRuntime {
                         let job = Box::pin(self.prepare_ddl(guard, tables.iter().map(|m| (m, true)))).await?;
                         Box::pin(self.publish_ddl(guard, &job, vec![])).await.map(|v| Some(ddl_ok(v)))
                     }
+                    DistributedPlan::TruncatePartitionedTable { meta } => Box::pin(self.exec_truncate_partitioned_table(guard, &meta)).await.map(Some),
+                    DistributedPlan::AlterPartitionedTable { meta, sql } => Box::pin(self.exec_alter_partitioned_table(guard, &meta, &sql)).await.map(Some),
                     DistributedPlan::CreateGlobalIndex { meta, unique, index_name, columns } => Box::pin(self.exec_create_global_index(guard, &meta, unique, &index_name, &columns)).await.map(Some),
                     DistributedPlan::SplitPartition { meta, target_partition, split_at, left_name, right_name, target_cell } => Box::pin(self.exec_generation_split(guard, &meta, (&target_partition, left_name, right_name, target_cell), split_at)).await.map(Some),
                     _ => unreachable!(),
@@ -341,7 +383,11 @@ impl DistributedRuntime {
                     let rows = plan_summary.into_iter().map(|(k, v)| vec![Datum::String(k), Datum::String(v)]).collect();
                     Ok(Some(rows_out(cols, rows, 0)))
                 }
-                DistributedPlan::DistributedInsert { .. } | DistributedPlan::DistributedDml { .. } => Box::pin(self.exec_autocommit_dml(slug, db, plan, key)).await.map(Some),
+                DistributedPlan::DistributedInsert { .. }
+                | DistributedPlan::DistributedUpsert { .. }
+                | DistributedPlan::DistributedInsertSelect { .. }
+                | DistributedPlan::DistributedDml { .. }
+                | DistributedPlan::DistributedLimitedDml { .. } => Box::pin(self.exec_autocommit_dml(slug, db, plan, key)).await.map(Some),
                 DistributedPlan::DistributedSelect { meta, targets, sql, params, sl }
                     if sl.lock_for_update || sl.lock_for_share => {
                     bail_if!(as_of_lsn.is_some(), unsup_err("AS OF historical read cannot use FOR UPDATE / FOR SHARE"));
@@ -505,6 +551,268 @@ impl DistributedRuntime {
             }
             Ok(f1_res)
         }
+        async fn exec_truncate_partitioned_table(&self, guard: &crate::control::Access, meta: &GlobalTableMeta) -> DbResult<ExecutionOutput> {
+            let cut = self.tso.allocate().await?.as_u64();
+            let mut next_tables = Vec::new();
+            for orig in std::iter::once(meta.clone()).chain(self.global_indexes(meta)?.into_iter().map(|m| (*m).clone())) {
+                let mut cand = orig.clone();
+                cand.schema.schema_version += 1;
+                let spec = cand.schema.partition.as_mut().ok_or_else(|| sem_err("not partitioned"))?;
+                spec.previous_storage_id = orig.physical_id();
+                spec.storage_id = self.catalog.store().alloc_global_table_id().await?;
+                spec.readable_since = cut;
+                next_tables.push(cand);
+            }
+            let job = self.prepare_ddl(guard, next_tables.iter().map(|m| (m, false))).await?;
+            self.publish_ddl(guard, &job, next_tables).await.map(ddl_ok)
+        }
+        async fn exec_alter_partitioned_table(&self, guard: &crate::control::Access, meta: &GlobalTableMeta, alter_sql: &str) -> DbResult<ExecutionOutput> {
+            use sqlparser::ast::{AlterColumnOperation as Aco, AlterTableOperation as Ato, ColumnOption as Co, Statement, TableConstraint as Tc};
+            let parsed = simpledb_sql::parser::parse_mysql_sql(alter_sql)?;
+            let Some(Statement::AlterTable(at)) = parsed.statements.into_iter().next() else {
+                return Err(sem_err("expected ALTER TABLE"));
+            };
+            let mut new_schema = meta.schema.clone();
+            let pcols: Vec<String> = new_schema.partition.as_ref().map(|p| p.partition_columns().into_iter().map(str::to_owned).collect()).unwrap_or_default();
+            let is_pk_or_part = |s: &simpledb_catalog::TableSchema, name: &str| {
+                s.primary_key.iter().any(|p| p.eq_ignore_ascii_case(name))
+                    || pcols.iter().any(|p| p.eq_ignore_ascii_case(name))
+            };
+            for op in at.operations {
+                match op {
+                    Ato::AddColumn { column_def, .. } => {
+                        let cname = expr::ident_name(&column_def.name);
+                        bail_if!(cname.eq_ignore_ascii_case("_rowid") || new_schema.column_index(&cname).is_some(), sem_err(format!("invalid or duplicate column '{cname}'")));
+                        let dt = expr::sql_type_to_data_type(&column_def.data_type)?;
+                        let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, new_schema.default_collation, None);
+                        for opt in column_def.options {
+                            match opt.option {
+                                Co::NotNull => nullable = false,
+                                Co::Null => nullable = true,
+                                Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
+                                Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
+                                Co::Comment(s) => comment = Some(s),
+                                Co::Unique(_) => {
+                                    let idx = IndexDef {
+                                        index_id: new_schema.next_index_id, name: format!("uk_{cname}"),
+                                        columns: vec![cname.clone()], is_unique: true, is_global: false,
+                                        kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
+                                    };
+                                    new_schema.next_index_id += 1;
+                                    new_schema.indexes.push(idx);
+                                }
+                                Co::Check(e) => {
+                                    let ck_name = opt.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("chk_{cname}"));
+                                    new_schema.check_constraints.push(simpledb_catalog::CheckConstraintDef { name: ck_name, expr_sql: simpledb_sql::parser::format_mysql_node(&e) });
+                                }
+                                o => return Err(unsup_err(format!("unsupported ADD COLUMN option on partitioned table: {o}"))),
+                            }
+                        }
+                        let cid = new_schema.next_col_id;
+                        new_schema.next_col_id = cid.checked_add(1).ok_or_else(|| sem_err("column ID limit exceeded"))?;
+                        new_schema.columns.push(simpledb_catalog::ColumnDef {
+                            col_id: cid, name: cname, data_type: dt, declared_type: Some(column_def.data_type.to_string()),
+                            nullable, default_expr_sql: def_sql, auto_increment: false, collation: coll,
+                            generated: None, on_update_precision: None, comment,
+                        });
+                    }
+                    Ato::DropColumn { column_names, if_exists, .. } => {
+                        for col_id in column_names {
+                            let cname = expr::ident_name(&col_id);
+                            let Some(pos) = new_schema.column_index(&cname) else {
+                                if if_exists { continue; } else { return Err(DbError::ColumnNotFound(cname)); }
+                            };
+                            bail_if!(is_pk_or_part(&new_schema, &cname), sem_err(format!("cannot drop PRIMARY KEY or partition column '{cname}'")));
+                            bail_if!(new_schema.indexes.iter().any(|i| i.columns.iter().any(|c| c.eq_ignore_ascii_case(&cname))), sem_err(format!("cannot drop indexed column '{cname}'")));
+                            new_schema.columns.remove(pos);
+                        }
+                    }
+                    Ato::RenameColumn { old_column_name, new_column_name } => {
+                        let (old_n, new_n) = (expr::ident_name(&old_column_name), expr::ident_name(&new_column_name));
+                        let pos = new_schema.column_index(&old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.clone()))?;
+                        bail_if!(new_schema.column_index(&new_n).is_some(), sem_err(format!("duplicate column '{new_n}'")));
+                        new_schema.columns[pos].name = new_n.clone();
+                        for pk in &mut new_schema.primary_key { if pk.eq_ignore_ascii_case(&old_n) { *pk = new_n.clone(); } }
+                        for idx in &mut new_schema.indexes {
+                            for c in &mut idx.columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
+                        }
+                        if let Some(ref mut ps) = new_schema.partition {
+                            match &mut ps.strategy {
+                                PartitionStrategy::Hash { columns, .. } | PartitionStrategy::Key { columns, .. } => {
+                                    for c in columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
+                                }
+                                PartitionStrategy::Range { column, .. } => {
+                                    if column.eq_ignore_ascii_case(&old_n) { *column = new_n.clone(); }
+                                }
+                            }
+                        }
+                    }
+                    Ato::ModifyColumn { col_name, data_type, options, .. } => {
+                        let cname = expr::ident_name(&col_name);
+                        let pos = new_schema.column_index(&cname).ok_or_else(|| DbError::ColumnNotFound(cname.clone()))?;
+                        let new_dt = expr::sql_type_to_data_type(&data_type)?;
+                        if is_pk_or_part(&new_schema, &cname) {
+                            bail_if!(new_schema.columns[pos].data_type != new_dt, sem_err(format!("cannot change type of PK/partition column '{cname}'")));
+                        }
+                        let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, new_schema.columns[pos].collation, new_schema.columns[pos].comment.clone());
+                        for opt in options {
+                            match opt {
+                                Co::NotNull => nullable = false, Co::Null => nullable = true,
+                                Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
+                                Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
+                                Co::Comment(s) => comment = Some(s),
+                                _ => {}
+                            }
+                        }
+                        if is_pk_or_part(&new_schema, &cname) {
+                            bail_if!(new_schema.columns[pos].collation != coll, sem_err(format!("cannot change collation of PK/partition column '{cname}'")));
+                        }
+                        new_schema.columns[pos].data_type = new_dt;
+                        new_schema.columns[pos].declared_type = Some(data_type.to_string());
+                        new_schema.columns[pos].nullable = nullable;
+                        new_schema.columns[pos].default_expr_sql = def_sql;
+                        new_schema.columns[pos].collation = coll;
+                        new_schema.columns[pos].comment = comment;
+                    }
+                    Ato::ChangeColumn { old_name, new_name, data_type, options, .. } => {
+                        let (old_n, new_n) = (expr::ident_name(&old_name), expr::ident_name(&new_name));
+                        let pos = new_schema.column_index(&old_n).ok_or_else(|| DbError::ColumnNotFound(old_n.clone()))?;
+                        let new_dt = expr::sql_type_to_data_type(&data_type)?;
+                        if is_pk_or_part(&new_schema, &old_n) {
+                            bail_if!(new_schema.columns[pos].data_type != new_dt, sem_err(format!("cannot change type of PK/partition column '{old_n}'")));
+                        }
+                        let (mut nullable, mut def_sql, mut coll, mut comment) = (true, None, new_schema.columns[pos].collation, new_schema.columns[pos].comment.clone());
+                        for opt in options {
+                            match opt {
+                                Co::NotNull => nullable = false, Co::Null => nullable = true,
+                                Co::Default(e) => def_sql = Some(simpledb_sql::parser::format_mysql_node(&e)),
+                                Co::Collation(c) => coll = simpledb_common::Collation::from_name(&c.to_string()),
+                                Co::Comment(s) => comment = Some(s),
+                                _ => {}
+                            }
+                        }
+                        new_schema.columns[pos].name = new_n.clone();
+                        new_schema.columns[pos].data_type = new_dt;
+                        new_schema.columns[pos].declared_type = Some(data_type.to_string());
+                        new_schema.columns[pos].nullable = nullable;
+                        new_schema.columns[pos].default_expr_sql = def_sql;
+                        new_schema.columns[pos].collation = coll;
+                        new_schema.columns[pos].comment = comment;
+                        if !old_n.eq_ignore_ascii_case(&new_n) {
+                            for pk in &mut new_schema.primary_key { if pk.eq_ignore_ascii_case(&old_n) { *pk = new_n.clone(); } }
+                            for idx in &mut new_schema.indexes {
+                                for c in &mut idx.columns { if c.eq_ignore_ascii_case(&old_n) { *c = new_n.clone(); } }
+                            }
+                        }
+                    }
+                    Ato::AlterColumn { column_name, op } => {
+                        let cname = expr::ident_name(&column_name);
+                        let pos = new_schema.column_index(&cname).ok_or_else(|| DbError::ColumnNotFound(cname.clone()))?;
+                        match op {
+                            Aco::SetDefault { value } => new_schema.columns[pos].default_expr_sql = Some(simpledb_sql::parser::format_mysql_node(&value)),
+                            Aco::DropDefault => new_schema.columns[pos].default_expr_sql = None,
+                            Aco::SetNotNull => new_schema.columns[pos].nullable = false,
+                            Aco::DropNotNull => {
+                                bail_if!(new_schema.primary_key.iter().any(|p| p.eq_ignore_ascii_case(&cname)), sem_err("PRIMARY KEY cannot be NULL"));
+                                new_schema.columns[pos].nullable = true;
+                            }
+                            other => return Err(unsup_err(format!("unsupported ALTER COLUMN on partitioned table: {other}"))),
+                        }
+                    }
+                    Ato::AddConstraint { constraint, .. } => match constraint {
+                        Tc::Index(ix) => {
+                            let cols: Vec<String> = ix.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                            for c in &cols { bail_if!(new_schema.column_index(c).is_none(), DbError::ColumnNotFound(c.clone())); }
+                            let nm = ix.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("idx_{}", new_schema.next_index_id));
+                            bail_if!(new_schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&nm)), DbError::IndexExists(nm));
+                            let idx = IndexDef {
+                                index_id: new_schema.next_index_id, name: nm, columns: cols, is_unique: false, is_global: false,
+                                kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
+                            };
+                            new_schema.next_index_id += 1; new_schema.indexes.push(idx);
+                        }
+                        Tc::Unique(uk) => {
+                            let cols: Vec<String> = uk.columns.iter().map(|c| c.column.expr.to_string().trim_matches('`').into()).collect();
+                            for c in &cols { bail_if!(new_schema.column_index(c).is_none(), DbError::ColumnNotFound(c.clone())); }
+                            let nm = uk.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("uk_{}", new_schema.next_index_id));
+                            bail_if!(new_schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&nm)), DbError::IndexExists(nm));
+                            let idx = IndexDef {
+                                index_id: new_schema.next_index_id, name: nm, columns: cols, is_unique: true, is_global: false,
+                                kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
+                            };
+                            new_schema.next_index_id += 1; new_schema.indexes.push(idx);
+                        }
+                        Tc::Check(ck) => {
+                            let nm = ck.name.map(|i| expr::ident_name(&i)).unwrap_or_else(|| format!("chk_{}", new_schema.check_constraints.len() + 1));
+                            new_schema.check_constraints.push(simpledb_catalog::CheckConstraintDef { name: nm, expr_sql: simpledb_sql::parser::format_mysql_node(&ck.expr) });
+                        }
+                        other => return Err(unsup_err(format!("unsupported ADD CONSTRAINT on partitioned table: {other}"))),
+                    },
+                    Ato::DropIndex { name } => {
+                        let nm = expr::ident_name(&name);
+                        bail_if!(new_schema.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&nm) && i.is_global), unsup_err("cannot drop global index via local DROP INDEX"));
+                        let before = new_schema.indexes.len();
+                        new_schema.indexes.retain(|i| !i.name.eq_ignore_ascii_case(&nm));
+                        bail_if!(new_schema.indexes.len() == before, DbError::IndexNotFound(nm));
+                    }
+                    Ato::DropConstraint { name, if_exists, .. } => {
+                        let nm = expr::ident_name(&name);
+                        let before = new_schema.check_constraints.len();
+                        new_schema.check_constraints.retain(|c| !c.name.eq_ignore_ascii_case(&nm));
+                        bail_if!(!if_exists && new_schema.check_constraints.len() == before, sem_err(format!("constraint '{nm}' not found")));
+                    }
+                    other => return Err(unsup_err(format!("unsupported ALTER TABLE operation on partitioned table: {other}"))),
+                }
+            }
+            new_schema.schema_version += 1;
+            let spec = new_schema.partition.as_mut().ok_or_else(|| sem_err("not partitioned"))?;
+            spec.previous_storage_id = meta.physical_id();
+            spec.storage_id = self.catalog.store().alloc_global_table_id().await?;
+            let mut next = meta.clone();
+            next.schema = new_schema;
+            let job = self.prepare_ddl(guard, [(&next, false)]).await?;
+            self.open_copy(guard, &job).await?;
+            let snapshot = self.tso.allocate().await?.as_u64();
+            let mut high = snapshot;
+            let old_by_cid: std::collections::HashMap<u16, usize> = meta.schema.columns.iter().enumerate().map(|(i, c)| (c.col_id, i)).collect();
+            let defaults: Vec<Datum> = next.schema.columns.iter().map(|c| {
+                if let Some(ref dsql) = c.default_expr_sql {
+                    let e = row_io::parse_single_expr(dsql)?;
+                    row_io::cast_column(&expr::eval_expr(&e, &[], &expr::RowScope::default())?, c)
+                } else { Ok(Datum::Null) }
+            }).collect::<DbResult<_>>()?;
+            let src_spec = meta.schema.partition.as_ref().ok_or_else(|| sem_err("not partitioned"))?;
+            for cid in src_spec.distinct_cell_ids() {
+                let mut cursor = None;
+                loop {
+                    let (rows, next_c) = self.scan_page(meta, &cid, snapshot, ReadPreference::Primary, cursor).await?;
+                    if !rows.is_empty() {
+                        let mut transformed = Vec::with_capacity(rows.len());
+                        for r in rows {
+                            let mut nr = Vec::with_capacity(next.schema.columns.len());
+                            for (ni, col) in next.schema.columns.iter().enumerate() {
+                                let raw_v = match old_by_cid.get(&col.col_id) {
+                                    Some(&oi) => r.get(oi).cloned().unwrap_or(Datum::Null),
+                                    None => defaults[ni].clone(),
+                                };
+                                let v = row_io::cast_column(&raw_v, col)?;
+                                bail_if!(!col.nullable && v.is_null(), DbError::NotNullViolation(col.name.clone()));
+                                nr.push(v);
+                            }
+                            row_io::populate_generated_columns(&next.schema, &mut nr)?;
+                            simpledb_sql::constraints::check_table_constraints(&next.schema, &nr)?;
+                            transformed.push(nr);
+                        }
+                        high = self.write_generation_page(job.id, &meta.tenant_slug, &next.schema, high, transformed).await?;
+                    }
+                    let Some(k) = next_c else { break };
+                    cursor = Some(k);
+                }
+            }
+            self.seal_generation(&mut next.schema, high).await?;
+            self.close_copy(guard, &job).await?;
+            self.publish_ddl(guard, &job, vec![next]).await.map(ddl_ok)
+        }
         async fn exec_generation_split(&self, guard: &crate::control::Access, meta: &GlobalTableMeta, (target_part, left, right, target_cell): (&str, String, String, Option<String>), split_at: Datum) -> DbResult<ExecutionOutput> {
             let mut upd = meta.schema.clone(); upd.schema_version += 1; let spec = upd.partition.as_mut().ok_or_else(|| sem_err("not partitioned"))?;
             let src_pl = spec.placement_by_name(target_part).ok_or_else(|| sem_err(format!("partition '{target_part}' not found")))?.clone();
@@ -528,7 +836,7 @@ impl DistributedRuntime {
             self.copy_generation(guard, &job, meta, &mut index_meta.schema, Some(idx)).await?;
             self.publish_ddl(guard, &job, vec![cand, index_meta]).await.map(ddl_ok)
         }
-        pub async fn stage_global_index_deltas(&self, slug: &str, db: &str, base: &GlobalTableMeta, deltas: &[(Option<Row>, Option<Row>)], sts: u64, staged: &mut StagedMap) -> DbResult<()> {
+        pub async fn stage_global_index_deltas(self: &Arc<Self>, slug: &str, db: &str, base: &GlobalTableMeta, deltas: &[(Option<Row>, Option<Row>)], sts: u64, staged: &mut StagedMap) -> DbResult<()> {
             let mut pending = Vec::new();
             for idx in base.schema.indexes.iter().filter(|i| i.is_global) {
                 let gtbl = Self::global_index_table_name(base.schema.table_id, &idx.name);
@@ -536,10 +844,21 @@ impl DistributedRuntime {
                 let gspec = gmeta.schema.partition.as_ref().ok_or_else(|| int_err("missing global index partition spec"))?;
                 let (mut per_p, build, indexed) = (BTreeMap::<u32, Vec<Row>>::new(), |r: &Row| global_index_row(base, idx, gspec, r), |r: &&Row| indexed_row(base, idx, r));
                 for (or, nr) in deltas {
+                    let row_lock_ts = or.as_ref().and_then(|r| {
+                        let lk = encode_mvcc_row_logical_key(&simpledb_sql::row_io::encode_table_pk_suffix(&base.schema, r));
+                        staged.stmt_key_ts_for(base.schema.table_id, &lk)
+                    });
                     let (oe, ne) = (or.as_ref().filter(indexed).map(&build).transpose()?, nr.as_ref().filter(indexed).map(&build).transpose()?);
                     if let (Some((_, ok, _)), Some((_, nk, _))) = (&oe, &ne) && ok == nk { continue; }
-                    if let Some((gp, olk, _)) = oe && let Some(pl) = gspec.placement_for(gp) { staged.stage(&gmeta, &pl.cell_id, gp, vec![mk_del_mut(olk)])?; }
-                    if let Some((gp, _, ir)) = ne { per_p.entry(gp).or_default().push(ir); }
+                    if let Some((gp, olk, _)) = oe && let Some(pl) = gspec.placement_for(gp) {
+                        staged.stage_with_override_ts(&gmeta, &pl.cell_id, gp, vec![mk_del_mut(olk)], row_lock_ts)?;
+                    }
+                    if let Some((gp, nlk, ir)) = ne {
+                        if !idx.is_unique && let Some(lts) = row_lock_ts {
+                            staged.add_stmt_key_ts(gmeta.schema.table_id, nlk, lts);
+                        }
+                        per_p.entry(gp).or_default().push(ir);
+                    }
                 }
                 if !per_p.is_empty() {
                     pending.push((gmeta, per_p.into_iter().flat_map(|(pid, rs)| rs.into_iter().map(move |r| (pid, r))).collect()));
@@ -594,9 +913,15 @@ impl DistributedRuntime {
                 }
             }
             let pk_cols = meta.schema.pk_col_indices(); let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
+            let allow_refresh = sess.as_deref().map_or(true, |s| simpledb_common::IsolationRules::allow_lock_refresh(&simpledb_common::IsolationPolicy::new(s.isolation)));
+            let fixed_snap_ts = sess.as_deref().map(|s| s.start_ts);
             'attempt: for attempt in 0..=16usize {
-                let mut for_update_ts = self.alloc_u64().await?;
-                if let Some(s) = sess.as_deref() { for_update_ts = for_update_ts.max(s.for_update_ts); }
+                let mut for_update_ts = if allow_refresh {
+                    self.alloc_u64().await?
+                } else {
+                    fixed_snap_ts.unwrap_or(lock_ts)
+                };
+                if allow_refresh && let Some(s) = sess.as_deref() { for_update_ts = for_update_ts.max(s.for_update_ts); }
                 let futs: Vec<_> = dedup_cells(&targets).into_iter().map(|cid| {
                     let ov = sess.as_deref().map_or_else(Vec::new, |s| Self::collect_overlay(&s.staged, &meta.db_name, &meta.schema.name, &cid));
                     let (m, op) = (meta.clone(), DistReadOp::Select(target_base.clone(), sql.clone(), params.clone(), ov));
@@ -612,7 +937,7 @@ impl DistributedRuntime {
                     if !already_held.contains(&(pl.cell_id.clone(), lk.clone())) { new_locks.entry(pl.cell_id.clone()).or_default().push((pid, lk)); }
                 }
                 if new_locks.is_empty() {
-                    if let Some(s) = sess.as_deref_mut() { s.for_update_ts = s.for_update_ts.max(for_update_ts); }
+                    if allow_refresh && let Some(s) = sess.as_deref_mut() { s.for_update_ts = s.for_update_ts.max(for_update_ts); }
                     return Ok(rows_out(cols, rows, for_update_ts));
                 }
                 let first_loc = new_locks.iter()
@@ -633,7 +958,7 @@ impl DistributedRuntime {
                             attempt_acquired.release().await;
                             return Err(int_err("expected PessimisticLocked"));
                         }
-                        Err(DbError::WriteConflict(_)) if attempt < 16 => {
+                        Err(DbError::WriteConflict(_)) if allow_refresh && attempt < 16 => {
                             attempt_acquired.release().await;
                             tokio::time::sleep(std::time::Duration::from_millis(((attempt as u64 + 1) * 2).min(16))).await;
                             self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
@@ -651,13 +976,18 @@ impl DistributedRuntime {
                 let acquired_vec = attempt_acquired.take_locks();
                 if let Some(s) = sess.as_deref_mut() {
                     if s.pessimistic_primary.is_none() { s.pessimistic_primary = Some(first_loc); }
-                    for (_, _, ks) in &acquired_vec {
-                        for k in ks {
-                            s.locked_key_ts.entry((meta.schema.table_id, k.clone()))
-                                .and_modify(|ts| *ts = (*ts).max(for_update_ts)).or_insert(for_update_ts);
+                    if allow_refresh {
+                        for (_, _, ks) in &acquired_vec {
+                            for k in ks {
+                                if !s.staged.has_key(meta.schema.table_id, k) {
+                                    s.locked_key_ts.entry((meta.schema.table_id, k.clone()))
+                                        .and_modify(|ts| *ts = (*ts).max(for_update_ts)).or_insert(for_update_ts);
+                                }
+                            }
                         }
+                        s.for_update_ts = s.for_update_ts.max(for_update_ts);
                     }
-                    s.pessimistic_locks.extend(acquired_vec); s.for_update_ts = s.for_update_ts.max(for_update_ts);
+                    s.pessimistic_locks.extend(acquired_vec);
                 } else { self.release_pessimistic_locks(lock_ts, acquired_vec).await; }
                 return Ok(rows_out(cols, rows, for_update_ts));
             }
@@ -847,7 +1177,7 @@ mod r6_stability_tests {
         let mk_col = |col_id: u16, name: &str| ColumnDef {
             col_id, name: name.into(), data_type: DataType::BigInt, declared_type: None,
             nullable: false, default_expr_sql: None, on_update_precision: None,
-            auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+            auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None,
         };
         let mk_meta = |id: u32, name: &str| {
             let mut schema = TableSchema {
@@ -869,6 +1199,8 @@ mod r6_stability_tests {
                 partition: Some(PartitionSpec::new_key(vec!["id".into()], 2, &["c1".into(), "c2".into()]).unwrap()),
                 schema_version: 1,
                 partition_group: None,
+                comment: None,
+                created_at_unix: 0,
             };
             schema.partition.as_mut().unwrap().epoch = 1;
             mk_global_meta("default", "default", 1, 1, schema)

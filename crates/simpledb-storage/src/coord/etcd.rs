@@ -161,6 +161,7 @@ def_struct! {
         active_lease_id: std::sync::atomic::AtomicI64,
         member_lease_id: std::sync::atomic::AtomicI64,
         last_manifest_path: SyncMutex<Option<(u64, String)>>, archive_cursor: AtomicU64, del_sem: Arc<tokio::sync::Semaphore>,
+        dr_committer: OnceLock<crate::dr::DrStreamCommitter>,
     }
 }
 impl EtcdLeaseBackend {
@@ -263,7 +264,7 @@ impl EtcdMetadataBackend {
                 active_lease_id: std::sync::atomic::AtomicI64::new(0),
                 member_lease_id: std::sync::atomic::AtomicI64::new(0),
                 proposal: SyncMutex::default(), last_manifest_path: SyncMutex::new(None), archive_cursor: AtomicU64::new(0),
-                del_sem: Arc::new(tokio::sync::Semaphore::new(16)),
+                del_sem: Arc::new(tokio::sync::Semaphore::new(16)), dr_committer: OnceLock::new(),
             })
         }
         async fn read_ep_head(&self) -> R<((Epoch, i64), (Option<Mref>, i64))> {
@@ -299,6 +300,9 @@ impl EtcdMetadataBackend {
         async fn publish_manifest_txn(&self, m: &Mf, ep: Epoch, hrev: i64, lid: Option<i64>, idemp: bool, ctx: &str) -> Result<u64, Cpe> {
             let enc = m.encode_for_store().map_err(Cpe::Other)?; let (dig, path) = (blob_digest(&enc), epoch_manifest_path_unique(ep, m.manifest_id));
             self.store.put(&path, enc).await.map_err(Cpe::Other)?;
+            if let Some(dr) = self.dr_committer.get() && dr.is_strict() {
+                dr.commit_manifest_slot(m, &path, dig).await?;
+            }
             let rj = enc_vec(&Mref::from_manifest(m.manifest_id, m, path.clone(), Some(dig))).map_err(Cpe::Other)?;
             let mut cmps = vec![self.cmp_ep(ep), cmp_mod(self.keys.mh(), hrev)];
             when!(let Some(l) = lid => cmps.push(cmp_lease(self.keys.claim(), l)));
@@ -310,7 +314,15 @@ impl EtcdMetadataBackend {
             let mut txn = Txn::new().when(cmps).and_then(ops);
             when!(idemp => txn = txn.or_else([get_op(self.keys.ep()), get_op(self.keys.mh())]));
             let resp = self.txn(txn, ctx).await.map_err(Cpe::Other)?;
-            when!(resp.succeeded() => *self.last_manifest_path.lock() = Some((m.manifest_id, path)); return Ok(resp.header().map_or(0, |h| h.revision() as u64)));
+            if resp.succeeded() {
+                if let Some(dr) = self.dr_committer.get() && !dr.is_strict() {
+                    if let Err(e) = dr.commit_manifest_slot(m, &path, dig).await {
+                        tracing::warn!("async DR manifest commit slot failed for {} id {}: {e:?}", dr.ls_id, m.manifest_id);
+                    }
+                }
+                *self.last_manifest_path.lock() = Some((m.manifest_id, path));
+                return Ok(resp.header().map_or(0, |h| h.revision() as u64));
+            }
             if idemp {
                 let (cep, kv) = parse_or_else(&resp); if cep == ep && let Some((mr, val)) = kv && let Ok(ex) = serde_json::from_slice::<Mref>(&val)
                     && ex.manifest_id == m.manifest_id && ex.writer_epoch == m.writer_epoch && ex.content_digest == Some(dig)
@@ -322,6 +334,9 @@ impl EtcdMetadataBackend {
             let _ = self.store.delete(&path).await; Err(Cpe::AlreadyExists)
         }
         async fn publish_wal_impl(&self, stamped: &Wref, ep: Epoch) -> Result<(), Cpe> {
+            if let Some(dr) = self.dr_committer.get() && dr.is_strict() {
+                dr.commit_wal_slot(std::slice::from_ref(stamped), ep, 0).await?;
+            }
             let (rj, lk) = (enc_vec(stamped).map_err(Cpe::Other)?, self.keys.wl(stamped.wal_seq));
             let mut cmps = self.cmp_ep_and_lease(ep);
             cmps.push(cmp_absent(lk.as_str()));
@@ -444,6 +459,11 @@ impl WalUploadBackend for EtcdMetadataBackend {
 impl MetadataCommitBackend for EtcdMetadataBackend {
     fn uses_epoch_paths(&self) -> bool { true }
     fn replicated_backend(&self) -> Option<&dyn crate::coord::ReplicatedWal> { Some(self) }
+    fn dr_committer(&self) -> Option<&crate::dr::DrStreamCommitter> { self.dr_committer.get() }
+    fn configure_dr(&self, committer: crate::dr::DrStreamCommitter) -> R<()> {
+        let _ = self.dr_committer.set(committer);
+        Ok(())
+    }
     fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { Some(self) }
     async fn pitr_barrier(&self) -> R<()> { self.wait_voter_index().await }
     async fn load_latest_manifest(&self) -> R<Option<Mf>> { self.load_latest_manifest_after(0).await }

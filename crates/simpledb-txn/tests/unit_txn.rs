@@ -42,10 +42,10 @@ async fn concurrent_bank_transfers_preserve_total_balance() {
                 let (a, b) = ((w + s) % 10, (w * 3 + s + 1) % 10); if a == b { continue; }
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) }; let mut tx = m.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, false).unwrap();
                 let ba = i64::from_le_bytes(
-                    tx.lock_and_get_latest(m.engine(), &sc, m.lock_manager(), ks[lo].clone(), LockMode::Exclusive).await.unwrap().unwrap()
+                    tx.explicit_lock_and_get(m.engine(), &sc, m.lock_manager(), ks[lo].clone(), LockMode::Exclusive).await.unwrap().unwrap()
                     .as_ref().try_into().unwrap(),
                 ); let bb = i64::from_le_bytes(
-                    tx.lock_and_get_latest(m.engine(), &sc, m.lock_manager(), ks[hi].clone(), LockMode::Exclusive).await.unwrap().unwrap()
+                    tx.explicit_lock_and_get(m.engine(), &sc, m.lock_manager(), ks[hi].clone(), LockMode::Exclusive).await.unwrap().unwrap()
                     .as_ref().try_into().unwrap(),
                 ); tx.put(m.engine(), &sc, m.lock_manager(), ks[lo].clone(), Bytes::from((ba - 1).to_le_bytes().to_vec())).await.unwrap();
                 tx.put(m.engine(), &sc, m.lock_manager(), ks[hi].clone(), Bytes::from((bb + 1).to_le_bytes().to_vec())).await

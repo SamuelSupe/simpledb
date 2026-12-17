@@ -83,7 +83,7 @@ def_fns! {
     pub fn is_rbac_wildcard(p: &str) -> bool { let p = p.trim(); !p.is_empty() && p.bytes().all(|b| b == b'*') }
     pub fn is_builtin_rbac_role(name: &str) -> bool { expand_builtin_rbac_role(name).is_some() }
     #[inline] fn bd_int_digits(d: &BigDecimal) -> i128 { d.digits() as i128 - i128::from(d.fractional_digit_count()) }
-    fn days_since_epoch(nd: NaiveDate) -> i32 { (nd - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32 }
+    pub fn days_since_epoch(nd: NaiveDate) -> i32 { (nd - NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()).num_days() as i32 }
     #[inline] pub fn cmp_str_ci(a: &str, b: &str) -> Ordering { if a.is_ascii() && b.is_ascii() { a.bytes().map(|x| x.to_ascii_lowercase()).cmp(b.bytes().map(|x| x.to_ascii_lowercase())) } else { a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)) } }
     pub fn expand_builtin_rbac_role(name: &str) -> Option<Vec<RbacGrant>> { Some(vec![RbacGrant::wildcard(match name.trim().to_ascii_lowercase().as_str() { "reader" | "read_only" | "readonly" | "viewer" => 1, "writer" | "dml" => 4, "ddl" | "ddl_admin" | "read_write" | "readwrite" => 5, "admin" | "owner" | "simpledb_admin" => 6, _ => return None })]) }
     #[inline] pub(crate) fn decode_f64_dyadic(f: f64) -> (bool, u64, i32) { let b = f.to_bits(); let (s, eb, fr) = ((b >> 63) != 0, ((b >> 52) & 0x7ff) as i32, b & ((1u64 << 52) - 1)); let (m, e) = if eb > 0 { ((1u64 << 52) | fr, eb - 1075) } else { (fr, -1074) }; let tz = m.trailing_zeros(); (s, m >> tz, e + tz as i32) }
@@ -145,11 +145,13 @@ def_data_types! {
     Timestamp => "TIMESTAMP", Json => "JSON", TimestampFsp(u8), DateTimeFsp(u8),
     UnsignedTinyInt => "TINYINT UNSIGNED", UnsignedSmallInt => "SMALLINT UNSIGNED",
     UnsignedInt => "INT UNSIGNED", UnsignedBigInt => "BIGINT UNSIGNED", Enum(Vec<String>),
+    Time => "TIME", TimeFsp(u8), Year => "YEAR", Bit(u8),
 }
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimestampFsp(p) => write!(f, "TIMESTAMP({p})"), Self::DateTimeFsp(p) => write!(f, "DATETIME({p})"),
+            Self::TimeFsp(p) => write!(f, "TIME({p})"), Self::Bit(m) => write!(f, "BIT({m})"),
             Self::Decimal { precision, scale } => write!(f, "DECIMAL({precision},{scale})"), Self::Varchar(Some(n)) => write!(f, "VARCHAR({n})"),
             Self::Varchar(None) => f.write_str("VARCHAR"), Self::Enum(ms) => {
                 let s: Vec<_> = ms.iter().map(|x| format!("'{}'", x.replace('\\', "\\\\").replace('\'', "''"))).collect();
@@ -332,6 +334,69 @@ impl Datum {
                 Self::Bytes(_) => Err(DbError::InvalidJson(format!("cannot cast {self:?} to JSON"))),
                 _ => Ok(Self::Jsonb(Jsonb::from_serde_value(&self.to_http_json()))),
             },
+            DataType::Year => {
+                let raw = match src {
+                    Self::String(s) => {
+                        let t = s.trim();
+                        if t.len() <= 2 && let Ok(v) = t.parse::<i64>() {
+                            if (0..=69).contains(&v) { 2000 + v } else if (70..=99).contains(&v) { 1900 + v } else { return Err(oor(format!("YEAR out of range: {s}"))); }
+                        } else {
+                            t.parse::<i64>().map_err(|_| te())?
+                        }
+                    }
+                    _ => src.as_i64().ok_or_else(te)?,
+                };
+                let y = if raw == 0 || (1901..=2155).contains(&raw) { raw }
+                    else if (1..=69).contains(&raw) { 2000 + raw }
+                    else if (70..=99).contains(&raw) { 1900 + raw }
+                    else { return Err(oor(format!("YEAR value {raw} out of range"))); };
+                Ok(Self::Int64(y))
+            }
+            DataType::Bit(m) => {
+                let bits = (*m).clamp(1, 64);
+                let u: u64 = match src {
+                    Self::UInt64(u) => *u,
+                    Self::Bool(b) => u64::from(*b),
+                    Self::Int64(i) if *i >= 0 => *i as u64,
+                    Self::Bytes(b) => {
+                        ensure!(b.len() <= 8 => oor("BIT value exceeds 64 bits".into()));
+                        b.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
+                    }
+                    Self::String(s) => {
+                        let t = s.trim();
+                        if let Ok(v) = t.parse::<u64>() { v }
+                        else {
+                            let bs = t.as_bytes();
+                            ensure!(bs.len() <= 8 => oor("BIT value exceeds 64 bits".into()));
+                            bs.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x))
+                        }
+                    }
+                    _ => return Err(te()),
+                };
+                let max_val = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                ensure!(u <= max_val => oor(format!("BIT({bits}) value {u} out of range")));
+                Ok(Self::UInt64(u))
+            }
+            DataType::Time | DataType::TimeFsp(_) => {
+                let fsp = match ty { DataType::TimeFsp(p) => { ensure!(*p <= 6 => DbError::SemanticError(format!("fsp {p} exceeds max 6"))); Some(*p) } _ => None };
+                let us: i64 = match src {
+                    Self::Timestamp(u) => {
+                        let dt = DateTime::<Utc>::from_timestamp_micros(*u).ok_or_else(|| oor("invalid timestamp".into()))?;
+                        (chrono::Timelike::num_seconds_from_midnight(&dt.time()) as i64) * 1_000_000 + (chrono::Timelike::nanosecond(&dt.time()) / 1000) as i64
+                    }
+                    Self::String(s) => parse_time_str_us(s)?,
+                    Self::Int64(n) => {
+                        let neg = *n < 0;
+                        let a = n.unsigned_abs();
+                        let (h, m, s) = (a / 10000, (a / 100) % 100, a % 100);
+                        ensure!(h <= 838 && m < 60 && s < 60 => oor(format!("TIME {n} out of range")));
+                        let tot = (h as i64 * 3600 + m as i64 * 60 + s as i64) * 1_000_000;
+                        if neg { -tot } else { tot }
+                    }
+                    _ => return Err(te()),
+                };
+                Ok(Self::String(format_time_us(us, fsp)))
+            }
         }
     }
     // BUG-55 + BUG-81: fallible param decoder enforcing MAX_JSONB_DEPTH & lossless $smdb_json wrapper.
@@ -474,4 +539,60 @@ pub fn parse_timestamp_str(s: &str) -> DbResult<i64> {
     for fmt in FMTS { if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) { return Ok(ndt.and_utc().timestamp_micros()); } }
     NaiveDate::parse_from_str(t, "%Y-%m-%d").map(|nd| { nd.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_micros() })
         .map_err(|_| DbError::TypeError(format!("invalid TIMESTAMP '{s}'")))
+}
+pub fn parse_time_str_us(s: &str) -> DbResult<i64> {
+    let t = s.trim();
+    let (neg, rest) = t.strip_prefix('-').map_or((false, t), |r| (true, r));
+    let parts: Vec<&str> = rest.split(':').collect();
+    ensure!(parts.len() == 2 || parts.len() == 3 => DbError::TypeError(format!("invalid TIME '{s}'")));
+    let h: i64 = parts[0].parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
+    let m: i64 = parts[1].parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
+    let (sec, frac_us) = if parts.len() == 3 {
+        if let Some((sp, fp)) = parts[2].split_once('.') {
+            let sv: i64 = sp.parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
+            let mut f: String = fp.chars().take(6).collect();
+            while f.len() < 6 { f.push('0'); }
+            let fv: i64 = f.parse().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?;
+            (sv, fv)
+        } else { (parts[2].parse::<i64>().map_err(|_| DbError::TypeError(format!("invalid TIME '{s}'")))?, 0) }
+    } else { (0, 0) };
+    ensure!((0..=838).contains(&h) && (0..60).contains(&m) && (0..60).contains(&sec) => DbError::DataOutOfRange(format!("TIME '{s}' out of range")));
+    let total = (h * 3600 + m * 60 + sec) * 1_000_000 + frac_us;
+    Ok(if neg { -total } else { total })
+}
+pub fn format_time_us(us: i64, fsp: Option<u8>) -> String {
+    let neg = us < 0;
+    let abs = us.unsigned_abs();
+    let total_secs = abs / 1_000_000;
+    let frac = (abs % 1_000_000) as u32;
+    let (h, m, s) = (total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60);
+    let sign = if neg { "-" } else { "" };
+    match fsp {
+        Some(0) => format!("{sign}{h:02}:{m:02}:{s:02}"),
+        Some(p) if p <= 6 => { let val = frac / 10u32.pow(6 - u32::from(p)); let w = p as usize; format!("{sign}{h:02}:{m:02}:{s:02}.{val:0w$}") }
+        _ if frac == 0 => format!("{sign}{h:02}:{m:02}:{s:02}"),
+        _ => format!("{sign}{h:02}:{m:02}:{s:02}.{frac:06}"),
+    }
+}
+/// Compares `Date`/`Timestamp` values against each other or valid ISO date/timestamp strings.
+/// Returns `None` if the operands are not a cross-type temporal comparison or the string is not a valid temporal literal.
+#[inline]
+pub fn cmp_temporal_pair(a: &Datum, b: &Datum) -> Option<Ordering> {
+    const DAY_US: i64 = 86_400_000_000;
+    fn cmp_date_str(d: i32, s: &str) -> Option<Ordering> {
+        let t = s.trim();
+        if let Ok(nd) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+            return Some(d.cmp(&days_since_epoch(nd)));
+        }
+        parse_timestamp_str(t).ok().map(|us| (d as i64).saturating_mul(DAY_US).cmp(&us))
+    }
+    match (a, b) {
+        (Datum::Date(d), Datum::Timestamp(us)) => Some((*d as i64).saturating_mul(DAY_US).cmp(us)),
+        (Datum::Timestamp(us), Datum::Date(d)) => Some(us.cmp(&(*d as i64).saturating_mul(DAY_US))),
+        (Datum::Date(d), Datum::String(s)) => cmp_date_str(*d, s),
+        (Datum::String(s), Datum::Date(d)) => cmp_date_str(*d, s).map(Ordering::reverse),
+        (Datum::Timestamp(us), Datum::String(s)) => parse_timestamp_str(s).ok().map(|rhs| us.cmp(&rhs)),
+        (Datum::String(s), Datum::Timestamp(us)) => parse_timestamp_str(s).ok().map(|lhs| lhs.cmp(us)),
+        _ => None,
+    }
 }

@@ -11,13 +11,13 @@ use crate::expr::{
     Coercibility as Coerc, ColumnBinding, CompiledExpr, CompiledPred, EqKey, InSetScope,
     MAX_BOUND_AST_BYTES, RowScope as Scope, bind_params, cmp_datum_collation, cmp_datum_sort,
     combine_collation_info, datum_ast_bytes, datum_to_ast_expr, datum_to_jsonb_value,
-    eval_binary_datum, eval_expr, eval_predicate, expr_collation, expr_collation_info,
+    eval_binary_datum, eval_expr, eval_predicate, expr_any_no_subquery, expr_collation, expr_collation_info,
     expr_contains_agg, expr_has_subquery, expr_visit_no_subquery_mut, fn_arg_exprs, ident_name,
-    is_agg_fn_name, is_deterministic_expr, make_in_set_expr, normalize_datum_for_collation,
+    is_agg_fn_name, is_deterministic_expr, make_in_set_expr, make_quant_expr, normalize_datum_for_collation,
     object_name_last, sql_type_to_data_type, try_resolve_col, update_exact_col_flags, wrap_column_collation, wrap_explicit_collation,
 };
 use crate::info_schema::{
-    col_key_and_extra, execute_show_indexes, execute_show_status, execute_show_table_status,
+    apply_show_where, col_key_and_extra, execute_show_indexes, execute_show_status, execute_show_table_status,
     execute_show_triggers, execute_show_variables, extract_show_like_pattern,
     load_information_schema_table, match_show_like, simple_out as simple_rows_out,
 };
@@ -201,11 +201,20 @@ impl QueryOut {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LockWait { Wait, NoWait, SkipLocked }
+#[derive(Clone, Debug)]
+pub(super) struct RowLock { pub(super) mode: Lm, pub(super) wait: LockWait, pub(super) of: Option<String> }
+impl RowLock {
+    pub(super) fn applies_to(&self, table: &str, alias: Option<&str>) -> bool {
+        self.of.as_deref().is_none_or(|o| eq_ci(o, table) || alias.is_some_and(|a| eq_ci(o, a)))
+    }
+}
 #[derive(Clone, Copy)]
 pub struct ExecCtx<'a> {
     pub engine: &'a Arc<dyn StorageEngine>, pub scoped: &'a TenantScopedStorage, pub lock_mgr: &'a LockManager, pub catalog: &'a Arc<CatalogManager>,
     pub tenants: &'a TenantRegistry, pub tenant: &'a TenantContext, pub database: &'a str, pub snapshot_lsn: Lsn,
-    pub is_as_of: bool, pub blob_inline_threshold: usize, pub inverted_index_hint: bool, pub view_depth: usize,
+    pub is_as_of: bool, pub blob_inline_threshold: usize, pub inverted_index_hint: bool, pub dml_ignore: bool, pub view_depth: usize,
     pub trigger_depth: usize, pub query_depth: usize, pub qos: &'a QueryQos, pub auto_analyze: Option<&'a Arc<AutoAnalyzeTracker>>,
 }
 
@@ -281,6 +290,12 @@ impl<'a> ExecCtx<'a> {
         }
         async fn lock_get_prov(&self, tx: &mut Tx, k: Bytes, m: Lm) -> Res<(Option<Bytes>, bool)> {
             tx.lock_and_get_latest_provisional(self.engine, self.scoped, self.lock_mgr, k, m).await
+        }
+        async fn lock_get_prov_ts(&self, tx: &mut Tx, k: Bytes, m: Lm) -> Res<(Option<Bytes>, Lsn, bool)> {
+            tx.lock_and_get_latest_provisional_with_ts(self.engine, self.scoped, self.lock_mgr, k, m).await
+        }
+        async fn try_lock_get_prov_ts(&self, tx: &mut Tx, k: Bytes, m: Lm) -> Res<Option<(Option<Bytes>, Lsn, bool)>> {
+            tx.try_lock_and_get_latest_provisional_with_ts(self.engine, self.scoped, self.lock_mgr, k, m).await
         }
         async fn scan_latest(&self, tx: &Tx, pfx: &[u8]) -> Res<Vec<(Bytes, Bytes)>> {
             tx.scan_at(self.scoped, pfx, &pend(pfx), self.engine.visible_lsn()).await
@@ -385,7 +400,10 @@ impl<'a> ExecCtx<'a> {
             Ok(out.map(|s| (s, al)))
         }
         async fn desc_tbl(&self, tx: OptTx<'_>, o: &ObjectName, lk: Option<&str>) -> Res<Out> {
-            let (db, tn) = self.res_priv(o, P::Select)?; let s = self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?;
+            let (db, tn) = self.res_priv(o, P::Select)?;
+            let s = if let Some((ts, _)) = crate::session::get_temp_table(&db, &tn) { ts } else {
+                self.table_at(&db, &tn, tx).await?.ok_or(DbError::TableNotFound(tn))?
+            };
             let rows = s.visible_columns().into_iter().filter(|(_, c)| match_show_like(&c.name, lk)).map(|(_, c)| {
                     let (key, extra) = col_key_and_extra(&s, c); let nl = if c.nullable { "YES" } else { "NO" };
                     let def = c.default_expr_sql.clone().map_or(D::Null, dstr);
@@ -601,7 +619,10 @@ afns! {
             Stmt::ShowDatabases { show_options, .. } | Stmt::ShowSchemas { show_options, .. } => {
                 let like = show_like(&show_options); let dbs = ctx.catalog.list_databases_at(ctx.tid(), tx.as_deref(), cat_lsn).await?;
                 let ok = |n: &str| ctx.tenant.can_see_database(n) && match_show_like(n, like.as_deref());
-                let rows = dbs.into_iter().filter(|d| ok(&d.name)).map(|d| vec![dstr(d.name)]).collect(); Ok(show_out("Database", rows, ro_lsn))
+                let rows = dbs.into_iter().filter(|d| ok(&d.name)).map(|d| vec![dstr(d.name)]).collect();
+                apply_show_where(show_out("Database", rows, ro_lsn), show_options.filter_position.as_ref().map(|p| match p {
+                    sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f,
+                }))
             }
             Stmt::ShowTables { full, show_options,.. } => {
                 let (like, db) = (show_like(&show_options), show_target_db(ctx, &show_options)?);
@@ -612,28 +633,40 @@ afns! {
                     .map(|t| (t.name, "BASE TABLE")).chain(vs.into_iter().map(|v| (v.name, "VIEW")));
                 let rows = all.filter(|(n, _)| can_see_like(ctx, &db, n, like.as_deref()))
                     .map(|(n, ty)| { [Some(dstr(n)), full.then(|| dstr(ty))].into_iter().flatten().collect() }).collect();
-                Ok(Out::rows(cols, rows, ro_lsn))
+                apply_show_where(Out::rows(cols, rows, ro_lsn), show_options.filter_position.as_ref().map(|p| match p {
+                    sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f,
+                }))
             }
             Stmt::ShowViews { show_options, .. } => {
                 let (like, db) = (show_like(&show_options), show_target_db(ctx, &show_options)?);
                 let vs = ctx.catalog.list_views_at(ctx.tid(), &db, tx.as_deref(), cat_lsn).await?; let rows = vs.into_iter()
                     .filter(|v| can_see_like(ctx, &db, &v.name, like.as_deref())).map(|v| vec![dstr(v.name)]).collect();
-                Ok(show_out("View", rows, ro_lsn))
+                apply_show_where(show_out("View", rows, ro_lsn), show_options.filter_position.as_ref().map(|p| match p {
+                    sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f,
+                }))
             }
             Stmt::ShowColumns { show_options, .. } => {
-                let like = show_like(&show_options); let obj = show_options.show_in.and_then(|s| s.parent_name);
+                let like = show_like(&show_options);
+                let filt = show_options.filter_position.as_ref().map(|p| match p {
+                    sqlparser::ast::ShowStatementFilterPosition::Infix(f) | sqlparser::ast::ShowStatementFilterPosition::Suffix(f) => f.clone(),
+                });
+                let obj = show_options.show_in.and_then(|s| s.parent_name);
                 let obj = obj.ok_or_else(|| DbError::SyntaxError("SHOW COLUMNS missing table".into()))?;
-                ctx.desc_tbl(tx.as_deref(), &obj, like.as_deref()).await
+                let out = ctx.desc_tbl(tx.as_deref(), &obj, like.as_deref()).await?;
+                apply_show_where(out, filt.as_ref())
             }
             Stmt::ExplainTable { table_name, .. } => { ctx.desc_tbl(tx.as_deref(), &table_name, None).await }
-            Stmt::ShowVariables { filter, .. } => Ok(execute_show_variables(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
-            Stmt::ShowStatus { filter, .. } => Ok(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn)),
+            Stmt::ShowVariables { filter, .. } => apply_show_where(execute_show_variables(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn), filter.as_ref()),
+            Stmt::ShowStatus { filter, .. } => apply_show_where(execute_show_status(ctx, extract_show_like_pattern(&filter).as_deref(), ro_lsn), filter.as_ref()),
             Stmt::ShowCollation { filter } => {
                 let like = extract_show_like_pattern(&filter);
-                let cs = [("utf8mb4_bin", ""), ("utf8mb4_0900_bin", ""), ("utf8mb4_general_ci", "Yes"), ("utf8mb4_unicode_ci", "")];
+                let cs = [
+                    ("utf8mb4_bin", ""), ("utf8mb4_0900_bin", ""), ("utf8mb4_general_ci", "Yes"),
+                    ("utf8mb4_unicode_ci", ""), ("utf8mb4_0900_ai_ci", ""), ("gbk_chinese_ci", ""),
+                ];
                 let rows = cs.into_iter().filter(|(n, _)| match_show_like(n, like.as_deref()))
-                    .map(|(n, d)| vec![dstr(n), dstr("utf8mb4"), dstr(d)]).collect();
-                Ok(show_out("Collation Charset Default", rows, ro_lsn))
+                    .map(|(n, d)| vec![dstr(n), dstr(if n.starts_with("gbk") { "gbk" } else { "utf8mb4" }), dstr(d)]).collect();
+                apply_show_where(show_out("Collation Charset Default", rows, ro_lsn), filter.as_ref())
             }
             Stmt::ShowCreate { obj_type, obj_name } => {
                 let (eff_db, tn) = ctx.res_priv(&obj_name, P::Select)?; check_not_internal_gidx(&tn)?;
@@ -642,6 +675,9 @@ afns! {
                     let esc = |s: &str| s.replace('`', "``"); let cl: Vec<_> = v.columns.iter().map(|c| format!("`{}`", esc(c))).collect();
                     let cols = if !cl.is_empty() { format!(" ({})", cl.join(", ")) } else { Default::default() };
                     let sql = format!("CREATE VIEW `{}`{cols} AS {}", esc(&v.name), v.query_sql); ("View", "Create View", v.name, sql)
+                } else if let Some((s, _)) = crate::session::get_temp_table(&eff_db, &tn) {
+                    let ddl = s.show_create_table().replacen("CREATE TABLE ", "CREATE TEMPORARY TABLE ", 1);
+                    ("Table", "Create Table", s.name, ddl)
                 } else {
                     let s = ctx.table_at(&eff_db, &tn, tx.as_deref()).await?.ok_or(DbError::TableNotFound(tn))?; let mut ddl = s.show_create_table();
                     if s.has_visible_auto_increment() {
@@ -652,9 +688,16 @@ afns! {
                     ("Table", "Create Table", s.name, ddl)
                 }; Ok(ddl_out(h1, h2, nm, ddl, ro_lsn))
             }
-            Stmt::Analyze(an) => execute_analyze(ctx, tx, an).await, Stmt::Explain { format, statement, .. } => {
-                let json = format.as_ref().is_some_and(|f| uc(&format!("{f:?}")).contains("JSON"));
-                Box::pin(execute_explain(ctx, tx.as_deref(), json, *statement)).await
+            Stmt::Analyze(an) => execute_analyze(ctx, tx, an).await, Stmt::Explain { analyze, format, statement, .. } => {
+                let fmt = if analyze {
+                    ExplainFmt::Analyze
+                } else if let Some(ref f) = format {
+                    let u = uc(&format!("{f:?}"));
+                    if u.contains("JSON") { ExplainFmt::Json }
+                    else if u.contains("TREE") { ExplainFmt::Tree }
+                    else { ExplainFmt::Traditional }
+                } else { ExplainFmt::Traditional };
+                Box::pin(execute_explain(ctx, tx, fmt, *statement)).await
             }
             Stmt::Set(sqlparser::ast::Set::SetNames { charset_name, collation_name }) => {
                 let ok = eq_ci(&charset_name.value, crate::info_schema::CONNECTION_CHARSET) && collation_name
@@ -671,6 +714,9 @@ afns! {
             Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2),
             Stmt::Query(q) => Ok(Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?.out), Stmt::Truncate(tr) => {
                 let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
+                if crate::session::with_temp_table_mut(&db, &name, |_, rows| { rows.clear(); Ok(()) }).is_some() {
+                    return Ok(Out::empty_ok(tx.read_ts));
+                }
                 let s = ctx.need_tbl_upd(&db, &name, tx).await?; let busy = s.indexes.iter().any(|i| i.state == Is::WriteOnly);
                 ensure!(!busy, DbError::ServerBusy(format!("index build on '{name}' in progress")));
                 ctx.check_refs(&db, &name, None, tx, "truncate").await?; crate::table_data::clear(ctx, tx, s.table_id).await?;

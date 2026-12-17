@@ -106,6 +106,8 @@ pub trait ReplicatedWal: Send + Sync {
 pub trait MetadataCommitBackend: Send + Sync {
     fn uses_epoch_paths(&self) -> bool { false }
     fn replicated_backend(&self) -> Option<&dyn ReplicatedWal> { None }
+    fn dr_committer(&self) -> Option<&crate::dr::DrStreamCommitter> { None }
+    fn configure_dr(&self, _committer: crate::dr::DrStreamCommitter) -> R<()> { Ok(()) }
     async fn pitr_barrier(&self) -> R<()> { Ok(()) }
     fn wal_upload_backend(&self) -> Option<&dyn WalUploadBackend> { None }
     async fn load_latest_manifest(&self) -> R<Option<Mf>>;

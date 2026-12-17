@@ -90,11 +90,11 @@ impl PreparedStmtEntry {
         Sk::TxRollback => "tx_rollback", Sk::UseDatabase => "use_database", }.into(), created_at_unix: self.5, exec_count: self.6.load(Relaxed),
     }; }
 }
-struct StmtGuard<'a>(OwnedMutexGuard<Transaction>, (usize, usize, usize), &'a LockManager, bool);
+struct StmtGuard<'a>(OwnedMutexGuard<Transaction>, (usize, usize, usize, usize), &'a LockManager, bool);
 impl Drop for StmtGuard<'_> {
     fn drop(&mut self) {
         self.0.clear_statement_snapshot();
-        if self.3 { self.0.lock_log.clear(); } else { let (a, b, c) = self.1; self.0.rollback_statement_with_savepoints(a, b, c, self.2); }
+        if self.3 { self.0.clear_statement_lock_logs(); } else { let (a, b, c, d) = self.1; self.0.rollback_statement_explicit(a, b, c, d, self.2); }
         self.0.touch();
     }
 }
@@ -338,14 +338,14 @@ impl SqlEngine {
         let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget()); let ctx = ExecCtx {
             engine: &self.eng, scoped: &scoped, lock_mgr: self.txn.lock_manager(),
             catalog: &self.cat, tenants: &self.ten, tenant: t, database: db, snapshot_lsn: lsn, is_as_of: as_of, blob_inline_threshold: self.cfg.1,
-            inverted_index_hint: plan.0.inverted_index_hint, view_depth: 0, trigger_depth: 0,
+            inverted_index_hint: plan.0.inverted_index_hint, dml_ignore: plan.0.dml_ignore, view_depth: 0, trigger_depth: 0,
             query_depth: 0, qos: &qos, auto_analyze: Some(&self.auto),
-        }; let fut = STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
+        }; let fut = crate::qos::CURRENT_DATABASE.scope(db.to_owned(), STATEMENT_MICROS.scope(qos.statement_micros, Box::pin(async {
             match &plan.0.extended {
                 Some(x) => Box::pin(ex::execute_extended_command(&ctx, tx, x.clone())).await,
                 None => ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await,
             }
-        })); let mut out = with_timeout(to, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; Ok(out)
+        }))); let mut out = with_timeout(to, Box::pin(fut)).await?; out.executed_ddl = plan.1 == Sk::Ddl; Ok(out)
     }; @f async fn change_table_locks(t: &TenantContext, db: &str, stmt: &St) -> DbResult<ExecutionOutput> => {
         let ns = crate::session::ACTIVE.try_with(|_| ()).is_err();
         ret!(err ns => E::SemanticError("LOCK/UNLOCK TABLES requires X-DB-Session-ID".into())); let mut req = std::collections::BTreeMap::new();
@@ -396,6 +396,7 @@ impl SqlEngine {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
             if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
+            ret!(err plan.0.partition_clause.is_some() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
             let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
             let busy = "statement requires write admission \
                 (prepared statement changed concurrently) — retry request";
@@ -425,7 +426,7 @@ impl SqlEngine {
                 } else {
                     return Box::pin(async {
                         let mut tx = tokio::time::timeout(to, txm.lock_tx(tid, tx_id)).await.map_err(|_| to_err())??;
-                        ret!(err tx.read_only && is_mut => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.named_savepoint_len());
+                        ret!(err tx.read_only && is_mut => E::ReadOnly); let sp = (tx.savepoint(), tx.lock_savepoint(), tx.explicit_lock_savepoint(), tx.named_savepoint_len());
                         let ts = tx.begin_statement_snapshot(e); let mut g = StmtGuard(tx, sp, txm.lock_manager(), false);
                         let r = self.exec(t, db, (ts, false, to), Some(&mut *g.0), &plan, p).await; let dur = g.0.max_observed_read_ts().max(ts);
                         g.3 = r.is_ok(); drop(g); if r.is_ok() { e.ensure_external_read_durable(dur).await?; }
@@ -474,26 +475,60 @@ impl SqlEngine {
         self.execute_batch_tx_with_idem_timeout_receipt(t, db, iso, dur, stmts, to_ms, idem, None).await;
     #[allow(clippy::too_many_arguments)]
     execute_batch_tx_with_idem_timeout_receipt(to_ms: Option<u64>, idem: BatchIdem, receipt_id: Option<String>) => {
-        self.check_writable(t)?; let qos = QueryQos::new_with_global(t, clamp_to(t, to_ms, None), self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
-        let mut tx = self.begin_eph(t, iso)?;
-        if let Some(rid) = receipt_id { tx.set_commit_receipt(rid); }
-        let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
-        let mut res = Vec::with_capacity(stmts.len()); let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
-        for (sql, mut p) in stmts {
-            qos.check_deadline()?; let mut plan = self.parse_cached(&sql)?; let disp = if check_single(&plan, bm)? {
-                crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?; self.dispatch_prep(t, &cur_db, false, &plan, &p)?
-            } else { Some(None) }; let out = match disp {
-                Some(None) => ExecutionOutput::empty_ok(snap), other => {
-                    let mut eff_db = cur_db.clone();
-                    if let Some(Some((e, b))) = other { e.6.fetch_add(1, Relaxed); (p, eff_db, plan) = (b, e.1.clone(), e.3.clone()); }
-                    crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?; let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
-                    let to = remaining_time(qos.deadline)?.min(sm); let out = self.run_tx(t, &eff_db, &mut tx, &plan, &p, to).await?;
-                    qos.try_alloc(out_mem_bytes(&out, false))?; if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
-                    out
+        self.check_writable(t)?;
+        let mut idem = idem;
+        let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
+        let max_to = clamp_to(t, to_ms, None);
+        let batch_deadline = Instant::now().checked_add(max_to).unwrap_or_else(Instant::now);
+        for att in 0..16u32 {
+            let rem = remaining_time(batch_deadline)?;
+            let qos = QueryQos::new_with_global(t, rem, self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
+            let mut tx = self.begin_eph(t, iso)?;
+            if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
+            let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
+            let mut res = Vec::with_capacity(stmts.len());
+            let mut attempt_err = None;
+            for (sql, p_orig) in &stmts {
+                if let Err(e) = qos.check_deadline() { attempt_err = Some(e); break; }
+                let mut p = p_orig.clone();
+                let mut plan = match self.parse_cached(sql) { Ok(pl) => pl, Err(e) => { attempt_err = Some(e); break; } };
+                let disp = match check_single(&plan, bm) {
+                    Ok(true) => match crate::dist_plan::check_parsed_not_internal_gidx(&plan.0).and_then(|_| self.dispatch_prep(t, &cur_db, false, &plan, &p)) {
+                        Ok(d) => d, Err(e) => { attempt_err = Some(e); break; }
+                    },
+                    Ok(false) => Some(None),
+                    Err(e) => { attempt_err = Some(e); break; }
+                };
+                let out = match disp {
+                    Some(None) => ExecutionOutput::empty_ok(snap),
+                    other => {
+                        let mut eff_db = cur_db.clone();
+                        if let Some(Some((e, b))) = other { e.6.fetch_add(1, Relaxed); (p, eff_db, plan) = (b, e.1.clone(), e.3.clone()); }
+                        if let Err(e) = crate::dist_plan::check_parsed_not_internal_gidx(&plan.0) { attempt_err = Some(e); break; }
+                        if plan.0.partition_clause.is_some() { attempt_err = Some(E::Unsupported("PARTITION BY requires a distributed Router".into())); break; }
+                        let sm = clamp_to(t, plan.0.max_execution_time_ms, None);
+                        let to = match remaining_time(qos.deadline) { Ok(r) => r.min(sm), Err(e) => { attempt_err = Some(e); break; } };
+                        let out = match self.run_tx(t, &eff_db, &mut tx, &plan, &p, to).await { Ok(o) => o, Err(e) => { attempt_err = Some(e); break; } };
+                        if let Err(e) = qos.try_alloc(out_mem_bytes(&out, false)) { attempt_err = Some(e); break; }
+                        if let Some(ndb) = &out.new_database { cur_db.clone_from(ndb); }
+                        out
+                    }
+                };
+                res.push(out);
+            }
+            if let Some(e) = attempt_err {
+                tx.rollback();
+                if matches!(e, E::WriteConflict(_) | E::Deadlock) && att < 15 && Instant::now() < batch_deadline {
+                    tokio::time::sleep(Duration::from_millis(((att as u64 + 1) * 2).min(16))).await;
+                    continue;
                 }
-            }; res.push(out);
+                return Err(e);
+            }
+            let idm = idem.take().map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1))));
+            let lsn = tx.commit(dur, idm).await?;
+            res.iter_mut().for_each(|r| r.lsn = lsn);
+            return Ok((res, lsn));
         }
-        let idem = idem.map(|(k, f)| (k, f(&res, self.eng.visible_lsn().saturating_add(1)))); let lsn = tx.commit(dur, idem).await?;
-        res.iter_mut().for_each(|r| r.lsn = lsn); Ok((res, lsn))
+        unreachable!()
     }; }
 }

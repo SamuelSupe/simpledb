@@ -22,7 +22,7 @@ impl SqlEngine {
         tenant: &TenantContext, opts: QueryRequestOpts, parts: &[&str], params: &[Datum], fingerprint: Option<&str>, output: &mut ExecutionOutput
     ) -> DbResult<()> => {
         let mut opts = opts; let (sid, sto) = (opts.session_id.take(), clamp_to(tenant, opts.timeout_ms, None));
-        self.with_session_to(tenant, sid, sto, async move {
+        self.with_session_to(tenant, sid, sto, crate::qos::SCRIPT_LAST_INSERT_ID.scope(Arc::new(AtomicU64::new(0)), async move {
             let lim_e = E::QueryLimitExceeded("too many SQL statements".into()); ret!(err parts.len() > MAX_BATCH_STATEMENTS => lim_e);
             let to = clamp_to(tenant, opts.timeout_ms, None); let qos = QueryQos::new_with_global(tenant, to, self.tenant_mem_counter(tenant.tenant_id), self.global_mem_budget());
             let (key, mut writes, mut cursor) = (opts.idempotency_key.take(), 0usize, 0usize); for sql in parts {
@@ -49,6 +49,6 @@ impl SqlEngine {
                 output.results.push(out);
             }
             Ok(())
-        }).await
+        })).await
     }; }
 }

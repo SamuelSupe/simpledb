@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore, watch};
 
 pub const GLOBAL_TX_PREFIX: &str = "gtx:";
-pub(super) const MAX_2PC_RETRIES: usize = 10;
+pub(super) const MAX_2PC_RETRIES: usize = 16;
 pub(super) const MAX_1PC_AUTOCOMMIT_RETRIES: usize = 64;
 pub(super) const ONE_PC_RETRY_BUDGET: Duration = Duration::from_secs(5);
 pub(super) const MAX_ACTIVE_SESSIONS: usize = 10_000;
@@ -173,8 +173,9 @@ pub(super) fn begin_resp(tx_id: String, read_lsn: u64) -> BeginTxResponse {
     BeginTxResponse { tx_id, read_lsn, expires_in_secs: 30, node_role: NodeRole::Router }
 }
 
-pub(super) fn is_fused_eligible(m0: &GlobalTableMeta, ps: &[DistributedPlan]) -> bool {
-    !m0.schema.indexes.iter().any(|i| i.is_global)
+pub(super) fn is_fused_eligible(m0: &GlobalTableMeta, ps: &[DistributedPlan], isolation: simpledb_common::IsolationLevel) -> bool {
+    simpledb_common::IsolationPolicy::new(isolation).allows_single_ts_fusion()
+        && !m0.schema.indexes.iter().any(|i| i.is_global)
         && !ps.is_empty()
         && ps.iter().all(|p| {
             matches!(
@@ -482,6 +483,9 @@ impl DistributedRuntime {
     }
 
     pub(super) fn can_async(&self, nkeys: usize, secs: &[(u32, Bytes)]) -> bool {
+        if self.cfg.dr_strict {
+            return false;
+        }
         let sec_b: usize = secs.iter().map(|(_, k)| k.len() + 4).sum();
         self.cfg.async_commit
             && nkeys <= self.cfg.async_commit_max_keys

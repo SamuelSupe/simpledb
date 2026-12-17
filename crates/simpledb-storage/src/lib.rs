@@ -117,6 +117,7 @@ pub mod cache;
 mod commit_queue;
 pub mod compaction;
 pub mod coord;
+pub mod dr;
 pub mod engine;
 pub mod lease;
 mod local_wal;

@@ -239,10 +239,10 @@ proptest! {
                 tenant_slug: "default".into(), tenant_id: 1, db_name: db.into(), db_id: 1, schema: TableSchema {
                     default_collation: Collation::Utf8mb4Bin, table_id: tid, db_id: 1, name: tbl.into(), columns: vec![ColumnDef {
                         col_id: 1, name: "id".into(), data_type: DataType::BigInt, declared_type: None,
-                        nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+                        nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin, comment: None,
                     }], primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: Vec::new(),
                     foreign_keys: Vec::new(), check_constraints: Vec::new(), has_inbound_fks: false, has_triggers: false,
-                    next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 256, partition: Some(spec.clone()), schema_version: 1, partition_group: None,
+                    next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 256, partition: Some(spec.clone()), schema_version: 1, partition_group: None, comment: None, created_at_unix: 0,
                 }, schema_version: 0, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
             };
             // (db = "a", tbl = "b/c") vs (db = "a/b", tbl = "c") and `\x1f` variants MUST stay distinct!

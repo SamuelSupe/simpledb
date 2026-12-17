@@ -14,7 +14,7 @@ fns! {
 items! {
     pub(super) type ProjIn<'a> = (Cow<'a, [Row]>, &'a Scope, &'a [Dt]);
     pub(super) type ProjOut = (Vec<ColumnMeta>, Vec<Row>, Scope, Vec<Coerc>);
-    pub(super) type AggIn<'a> = (&'a Select, &'a [E], &'a [Row], &'a Scope);
+    pub(super) type AggIn<'a> = (&'a Select, &'a [E], bool, &'a [Row], &'a Scope);
     pub(super) type GroupOut = (Vec<ColumnMeta>, Vec<Row>, Scope, Vec<Coerc>, Option<(Vec<Vec<D>>, Vec<Coll>)>);
     pub(super) type OuterRef<'a> = (&'a [D], &'a Scope);
     pub(super) type AliasMap = HashMap<String, usize>;
@@ -98,7 +98,7 @@ items! {
             Ok((cols, out, Scope { bindings: ob }, coercs))
         }
         pub(super) async fn group_agg(self, a: AggIn<'_>, o: GroupOrd<'_>) -> Res<GroupOut> {
-            let ((sel, ge, rows, sc), (oe, al)) = (a, o);
+            let ((sel, ge, with_rollup, rows, sc), (oe, al)) = (a, o);
             let (mut cols, mut pexprs, mut ob, mut coercs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new()); for item in &sel.projection {
                 let Some(e) = select_item_expr(item).cloned() else { return Err(sem_err!("cannot use * with GROUP BY/aggregate")); };
                 let n = select_item_name(item).unwrap(); let ta = matches!(item, Si::UnnamedExpr(_)).then(|| match &e {
@@ -131,8 +131,11 @@ items! {
             }
             // BUG-34 + R4-Q4 + R5-D6: Vec<EqKey> fast grouping with exact cmp_datum_collation fallback
             // when Bytes/Jsonb values appear under normalizing collations or Bytes meets Enum/Jsonb.
-            let mut groups_rows: Vec<Vec<&Row>> = Vec::new(); if ge.is_empty() { groups_rows.push(rows.iter().collect()); } else {
-                let gcols: Vec<_> = ge.iter().map(|e| expr_collation(e, sc)).collect(); let mut group_keys: Vec<Vec<D>> = Vec::new();
+            let mut groups_rows: Vec<Vec<&Row>> = Vec::new();
+            let mut gcols: Vec<Coll> = Vec::new();
+            let mut group_keys: Vec<Vec<D>> = Vec::new();
+            if ge.is_empty() { groups_rows.push(rows.iter().collect()); } else {
+                gcols = ge.iter().map(|e| expr_collation(e, sc)).collect();
                 let mut fast_map: HashMap<Vec<EqKey>, usize> = HashMap::new(); let mut col_flags = vec![0u8; gcols.len()];
                 let mut exact = false; for (ridx, r) in rows.iter().enumerate() {
                     self.0.tick(ridx)?; let (mut raw_k, mut kb, mut hit_exact) = (Vec::with_capacity(ge.len()), 96u64, false);
@@ -156,10 +159,46 @@ items! {
                         if let Some(&idx) = fast_map.get(&ek) { Some(idx) } else { fast_map.insert(ek, groups_rows.len()); None }
                     }; match gidx {
                         Some(idx) => groups_rows[idx].push(r),
-                        None => { self.0.charge_mem(kb)?; if exact { group_keys.push(raw_k); } groups_rows.push(vec![r]); }
+                        None => {
+                            self.0.charge_mem(kb)?;
+                            if exact || with_rollup { group_keys.push(raw_k); }
+                            groups_rows.push(vec![r]);
+                        }
                     }
                 }
             }
+            let eval_groups: Vec<(Vec<&Row>, usize)> = if with_rollup && !ge.is_empty() && !groups_rows.is_empty() {
+                let k = ge.len();
+                let mut pairs: Vec<(Vec<D>, Vec<&Row>)> = group_keys.into_iter().zip(groups_rows).collect();
+                let asc_dirs = vec![(true, None); k];
+                pairs.sort_by(|a, b| cmp_key_vecs(&a.0, &b.0, &asc_dirs, &gcols));
+                let mut out_g: Vec<(Vec<&Row>, usize)> = Vec::with_capacity(pairs.len() * 2);
+                let mut prefix_acc: Vec<Vec<&Row>> = vec![Vec::new(); k];
+                let n = pairs.len();
+                for i in 0..n {
+                    for p in 0..k { prefix_acc[p].extend_from_slice(&pairs[i].1); }
+                    let diff = if i + 1 < n {
+                        (0..k).find(|&j| cmp_datum_collation(&pairs[i].0[j], &pairs[i + 1].0[j], gcols[j]) != Ord::Equal)
+                    } else { None };
+                    let cur_rows = std::mem::take(&mut pairs[i].1);
+                    out_g.push((cur_rows, k));
+                    match diff {
+                        Some(d) => {
+                            for p in (d + 1..k).rev() {
+                                out_g.push((std::mem::take(&mut prefix_acc[p]), p));
+                            }
+                        }
+                        None => {
+                            for p in (0..k).rev() {
+                                out_g.push((std::mem::take(&mut prefix_acc[p]), p));
+                            }
+                        }
+                    }
+                }
+                out_g
+            } else {
+                groups_rows.into_iter().map(|g| (g, ge.len())).collect()
+            };
             let out_ocolls: Option<Vec<Coll>> = oe.map(|oe| {
                 oe.iter().zip(&ord_aggs).map(|(o, ra)| {
                     let pos_idx = order_pos(&o.expr).map(|p| p - 1).or_else(|| match &o.expr {
@@ -170,9 +209,9 @@ items! {
                         if expr_all_idents_in_scope(&o.expr, sc) { expr_collation(&o.expr, sc) } else { expr_collation(&o.expr, &out_sc) }
                     } else if expr_all_idents_in_scope(&o.expr, &out_sc) { expr_collation(&o.expr, &out_sc) } else { expr_collation(&o.expr, sc) }
                 }).collect()
-            }); let (mut out_rows, mut out_okeys) = (Vec::with_capacity(groups_rows.len()), oe.map(|_| Vec::with_capacity(groups_rows.len())));
-            for (gidx, grp) in groups_rows.iter().enumerate() {
-                self.0.tick(gidx)?; let ac = AggCtx(self, grp, sc);
+            }); let (mut out_rows, mut out_okeys) = (Vec::with_capacity(eval_groups.len()), oe.map(|_| Vec::with_capacity(eval_groups.len())));
+            for (gidx, (grp, null_from)) in eval_groups.iter().enumerate() {
+                self.0.tick(gidx)?; let ac = AggCtx(self, grp, sc, &ge[*null_from..]);
                 if let Some(hv) = &sel.having { cont_if!(!ac.eval(hv).await?.as_bool().unwrap_or(false)); }
                 let mut pr = Vec::with_capacity(pexprs.len()); for e in &pexprs { pr.push(ac.eval(e).await?); }
                 if let (Some(oe), Some(okeys)) = (oe, out_okeys.as_mut()) {
@@ -198,9 +237,12 @@ items! {
         }
         pub(super) async fn has_corr_sq(self, expr: &E, oa: &StrSet) -> bool {
             let (mut checks, mut def_corr) = (Vec::new(), false); let _ = visit_expressions(expr, |e| {
-                if let E::Subquery(q) | E::Exists { subquery: q, .. }
-                | E::In { target: InTarget::Subquery(q), .. } = e
-                {
+                let q_opt = match e {
+                    E::Subquery(q) | E::Exists { subquery: q, .. } | E::In { target: InTarget::Subquery(q), .. } => Some(q),
+                    E::AnyOp { right, .. } | E::AllOp { right, .. } => match right.as_ref() { E::Subquery(q) => Some(q), _ => None },
+                    _ => None,
+                };
+                if let Some(q) = q_opt {
                     let (ia, is_sel) = match &*q.body { Se::Select(sel) => (collect_select_aliases(sel), true), _ => (HashSet::new(), false) };
                     let mut unqual = Vec::new(); let hit = visit_expressions(&**q, |ie| match ie {
                         E::CompoundIdentifier(ids) if ids.len() >= 2 => {
@@ -225,7 +267,8 @@ items! {
                         let Ok((db, raw)) = resolve_db_and_table(self.0.database, name) else { continue; }; let tn = lc(&raw);
                         if name.0.len() == 1 && let Some(ec) = ectes.get(&tn)
                         { cols.extend(ec.iter().cloned()); } else if name.0.len() == 1 && let Some(e) = self.2.get(&tn)
-                        { cols.extend(e.0.iter().map(|c| lc(&c.name))); } else if let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, self.1).await {
+                        { cols.extend(e.0.iter().map(|c| lc(&c.name))); } else if let Some((ts, _)) = crate::session::get_temp_table(&db, &tn)
+                        { cols.extend(ts.columns.iter().map(|c| lc(&c.name))); } else if let Ok(Some(s)) = self.0.table_arc_at(&db, &tn, self.1).await {
                             cols.extend(s.columns.iter().map(|c| lc(&c.name)));
                         } else if let Ok(Some(v)) = self.0.view_at(&db, &tn, self.1).await {
                             if !v.columns.is_empty() {
@@ -331,6 +374,26 @@ items! {
                         let items = q.out.rows.into_iter().map(|mut r| { if !r.is_empty() { r.swap_remove(0) } else { D::Null } });
                         let sid = is.register_with_collation_info(items.collect(), info); Ok(make_in_set_expr(inner, sid, neg))
                     }
+                    E::AnyOp { left, compare_op, right, .. } => {
+                        let E::Subquery(sq) = *right else { return Err(unsup!("ANY requires a subquery")); };
+                        let inner_l = self.mat_sq(*left, o, is).await?;
+                        let q = self.exec_sq(*sq, o, false).await?;
+                        ensure!(q.out.columns.len() == 1, sem_err!("Operand should contain 1 column(s)"));
+                        let info = qcol(&q, 0);
+                        let items = q.out.rows.into_iter().map(|mut r| if !r.is_empty() { r.swap_remove(0) } else { D::Null });
+                        let sid = is.register_with_collation_info(items.collect(), info);
+                        Ok(make_quant_expr(inner_l, &compare_op, sid, false))
+                    }
+                    E::AllOp { left, compare_op, right } => {
+                        let E::Subquery(sq) = *right else { return Err(unsup!("ALL requires a subquery")); };
+                        let inner_l = self.mat_sq(*left, o, is).await?;
+                        let q = self.exec_sq(*sq, o, false).await?;
+                        ensure!(q.out.columns.len() == 1, sem_err!("Operand should contain 1 column(s)"));
+                        let info = qcol(&q, 0);
+                        let items = q.out.rows.into_iter().map(|mut r| if !r.is_empty() { r.swap_remove(0) } else { D::Null });
+                        let sid = is.register_with_collation_info(items.collect(), info);
+                        Ok(make_quant_expr(inner_l, &compare_op, sid, true))
+                    }
                     E::Exists { subquery, negated } => {
                         let q = self.exec_sq(*subquery, o, true).await?; Ok(E::Value(Value::Boolean(!q.out.rows.is_empty() ^ negated).into()))
                     }
@@ -397,6 +460,7 @@ items! {
                         let mut slots = Vec::new(); extract_tagged(&mut e, "__smdb_mat_", &mut slots, |s| {
                             let t = matches!(
                                 s, E::Subquery(_) | E::Exists { .. } | E::Case { .. } | E::In { target: InTarget::Subquery(_),.. }
+                                    | E::AnyOp { .. } | E::AllOp { .. }
                             ) || matches!(s, E::Function(f) if is_short_circuit_fn(f))
                                 || matches!(s, E::BinaryOp { op: Bo::And | Bo::Or, right, .. } if expr_has_subquery(right));
                             t && expr_has_subquery(s)
@@ -455,14 +519,42 @@ fns! {
 }
 items! {
     #[derive(Clone, Copy)]
-    pub(super) struct AggCtx<'a>(QEnv<'a>, &'a [&'a Row], &'a Scope); impl<'a> AggCtx<'a> {
+    pub(super) struct AggCtx<'a>(QEnv<'a>, &'a [&'a Row], &'a Scope, &'a [E]); impl<'a> AggCtx<'a> {
         fn rep_outer(self) -> Option<OuterRef<'a>> { self.1.first().map(|r| (r.as_slice(), self.2)) }
+        fn matches_rollup_null(self, e: &E) -> bool {
+            if self.3.is_empty() { return false; }
+            let e_ci = try_resolve_col(e, self.2);
+            self.3.iter().any(|rn| rn == e || (e_ci.is_some() && e_ci == try_resolve_col(rn, self.2)))
+        }
+        fn apply_rollup_nulls(self, expr: &mut E) -> Res<()> {
+            if self.3.is_empty() { return Ok(()); }
+            expr_visit_no_subquery_mut(expr, &mut |sub| {
+                if self.matches_rollup_null(sub) {
+                    *sub = null_expr();
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+        }
         async fn replace_leaves(self, expr: &mut E) -> Res<()> {
             let mut leaves = Vec::new(); extract_tagged(expr, "__agg_leaf_", &mut leaves, |e| {
                 let E::Function(f) = e else { return false }; if f.over.is_some() { *e = null_expr(); return false; }
-                is_agg_fn_name(&obj_uc(&f.name))
+                let u = obj_uc(&f.name);
+                is_agg_fn_name(&u) || u == "GROUPING"
             }); let mut resolved = HashMap::with_capacity(leaves.len()); for (synth, leaf) in leaves {
-                let E::Function(f) = leaf else { continue }; let (fn_name, val) = (obj_uc(&f.name), Box::pin(self.eval_fn(&f)).await?);
+                let E::Function(f) = leaf else { continue };
+                let fn_name = obj_uc(&f.name);
+                if fn_name == "GROUPING" {
+                    let args = fn_arg_exprs(&f.args);
+                    ensure!(!args.is_empty() && args.len() <= 64, sem_err!("GROUPING() requires 1..64 arguments"));
+                    let mut mask = 0i64;
+                    for a in args {
+                        mask = (mask << 1) | i64::from(self.matches_rollup_null(a));
+                    }
+                    resolved.insert(synth, datum_to_ast_expr(&D::Int64(mask)));
+                    continue;
+                }
+                let val = Box::pin(self.eval_fn(&f)).await?;
                 let lit = datum_to_ast_expr(&val);
                 let eff = if matches!(fn_name.as_str(), "MIN" | "MAX") && matches!(val, D::String(_) | D::Enum(_, _)) {
                     let (col, coerc) = fn_arg_exprs(&f.args).first().map_or((Coll::Utf8mb4Bin, Coerc::Default), |a| expr_collation_info(a, self.2));
@@ -501,7 +593,10 @@ items! {
                         match else_result { Some(e) => self.eval(e).await, None => Ok(D::Null) }
                     }
                     other => {
-                        let mut rw = other.clone(); if expr_contains_agg(&rw) { self.replace_leaves(&mut rw).await?; }
+                        let mut rw = other.clone();
+                        let has_grp = expr_any_no_subquery(&rw, &|sub| matches!(sub, E::Function(f) if f.over.is_none() && eq_ci(&object_name_last(&f.name), "GROUPING")));
+                        if expr_contains_agg(&rw) || has_grp { self.replace_leaves(&mut rw).await?; }
+                        self.apply_rollup_nulls(&mut rw)?;
                         let mut rs = InSetScope::new(); if expr_has_subquery(&rw) { rw = self.0.mat_sq(rw, self.rep_outer(), &mut rs).await?; }
                         let rep = self.1.first().copied().map_or(&[][..], Vec::as_slice); eval_expr(&rw, rep, self.2)
                     }
@@ -510,21 +605,127 @@ items! {
         }
         async fn eval_fn(self, f: &Function) -> Res<D> {
             use bigdecimal::BigDecimal as Bd;
-            let fname = obj_uc(&f.name); let (distinct, is_wc, arg_exprs, raw_len) = match &f.args {
+            use sqlparser::ast::FunctionArgumentClause as Fac;
+            let fname = obj_uc(&f.name); let (distinct, is_wc, arg_exprs, raw_len, clauses) = match &f.args {
                 FunctionArguments::List(l) => (
                     matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct)),
                     l.args.iter().any(|a| { matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_))) }),
-                    fn_arg_exprs(&f.args), l.args.len(),
-                ), _ => (false, false, Vec::new(), 0),
-            }; let ok = matches!(fname.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG");
+                    fn_arg_exprs(&f.args), l.args.len(), l.clauses.as_slice(),
+                ), _ => (false, false, Vec::new(), 0, &[][..]),
+            }; let ok = matches!(
+                fname.as_str(),
+                "COUNT" | "SUM" | "AVG" | "MIN" | "MAX" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG"
+                    | "GROUP_CONCAT" | "ANY_VALUE" | "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP"
+                    | "VARIANCE" | "VAR_POP" | "VAR_SAMP"
+            );
             ensure!(ok, unsup!("aggregate {fname}")); if is_wc {
                 ensure!(fname == "COUNT" && !distinct && raw_len == 1, DbError::SyntaxError(format!("invalid wildcard argument in {fname}()")));
+            }
+            let filter = f.filter.as_deref();
+            if fname == "GROUP_CONCAT" {
+                ensure!(!arg_exprs.is_empty() && arg_exprs.len() == raw_len, DbError::SyntaxError("GROUP_CONCAT() requires at least 1 argument".into()));
+                let (mut sep, mut ob_exprs) = (",".to_string(), Vec::<&Obe>::new());
+                for cl in clauses {
+                    match cl {
+                        Fac::Separator(vw) => {
+                            sep = match &vw.value {
+                                Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
+                                _ => vw.value.to_string(),
+                            };
+                        }
+                        Fac::OrderBy(obs) => ob_exprs.extend(obs.iter()),
+                        _ => {}
+                    }
+                }
+                let ob_colls: Vec<Coll> = ob_exprs.iter().map(|o| expr_collation(&o.expr, self.2)).collect();
+                let ob_dirs: Vec<(bool, Option<bool>)> = ob_exprs.iter().map(|o| (!matches!(o.options.sort, Some(OrderBySort::Desc)), o.options.nulls_first)).collect();
+                let mut entries: Vec<(String, Vec<D>)> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                let d_to_str = |v: &D| -> String {
+                    match v {
+                        D::String(s) | D::Enum(_, s) => s.clone(),
+                        _ => v.cast_to(&Dt::Text).ok().and_then(|d| if let D::String(s) = d { Some(s) } else { None }).unwrap_or_default(),
+                    }
+                };
+                for (idx, r) in self.1.iter().enumerate() {
+                    self.0.0.tick(idx)?;
+                    if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
+                    let mut piece = String::new();
+                    let mut any_null = false;
+                    for e in &arg_exprs {
+                        let v = self.0.eval_mat(e, r, self.2).await?;
+                        if v.is_null() { any_null = true; break; }
+                        piece.push_str(&d_to_str(&v));
+                    }
+                    cont_if!(any_null);
+                    if distinct && !seen.insert(piece.clone()) { continue; }
+                    let mut ok_vals = Vec::with_capacity(ob_exprs.len());
+                    for o in &ob_exprs { ok_vals.push(self.0.eval_mat(&o.expr, r, self.2).await?); }
+                    self.0.0.charge_mem(piece.len() as u64 + 64)?;
+                    entries.push((piece, ok_vals));
+                }
+                ret_if!(entries.is_empty() => Ok(D::Null));
+                if !ob_exprs.is_empty() {
+                    entries.sort_by(|a, b| cmp_key_vecs(&a.1, &b.1, &ob_dirs, &ob_colls));
+                }
+                let mut res = String::new();
+                for (i, (s, _)) in entries.into_iter().enumerate() {
+                    if i > 0 { res.push_str(&sep); }
+                    res.push_str(&s);
+                    ensure!(res.len() <= 16 * 1024 * 1024, DbError::QueryLimitExceeded("GROUP_CONCAT exceeded 16 MiB limit".into()));
+                }
+                return Ok(D::String(res));
+            }
+            if fname == "JSON_OBJECTAGG" {
+                ensure!(arg_exprs.len() == 2 && raw_len == 2, DbError::SyntaxError("JSON_OBJECTAGG() requires 2 arguments".into()));
+                let mut map = serde_json::Map::new();
+                for (idx, r) in self.1.iter().enumerate() {
+                    self.0.0.tick(idx)?;
+                    if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
+                    let k = self.0.eval_mat(arg_exprs[0], r, self.2).await?;
+                    ensure!(!k.is_null(), DbError::InvalidJson("JSON documents may not contain NULL member names".into()));
+                    let v = self.0.eval_mat(arg_exprs[1], r, self.2).await?;
+                    let ks = match &k {
+                        D::String(s) | D::Enum(_, s) => s.clone(),
+                        _ => k.cast_to(&Dt::Text).ok().and_then(|d| if let D::String(s) = d { Some(s) } else { None }).unwrap_or_default(),
+                    };
+                    self.0.0.charge_mem(ks.len() as u64 + approx_row_bytes(std::slice::from_ref(&v)) + 32)?;
+                    map.insert(ks, datum_to_jsonb_value(&v).as_ref().to_serde_value());
+                }
+                return Ok(if map.is_empty() { D::Null } else { D::Jsonb(Jsonb::try_from_serde_value(&serde_json::Value::Object(map))?) });
+            }
+            if fname == "ANY_VALUE" {
+                ensure!(arg_exprs.len() == 1 && raw_len == 1, DbError::SyntaxError("ANY_VALUE() requires 1 argument".into()));
+                for (idx, r) in self.1.iter().enumerate() {
+                    self.0.0.tick(idx)?;
+                    if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
+                    return self.0.eval_mat(arg_exprs[0], r, self.2).await;
+                }
+                return Ok(D::Null);
             }
             let is_cstar = fname == "COUNT" && is_wc; let is_multi_cd = fname == "COUNT" && distinct && arg_exprs.len() > 1; ensure!(
                 is_cstar || is_multi_cd || (arg_exprs.len() == 1 && raw_len == 1),
                 if arg_exprs.is_empty() { sem_err!("{fname}() requires an argument") } else { DbError::SyntaxError(format!("invalid argument count ({raw_len}) for aggregate {fname}()")) }
             ); ensure!(!is_multi_cd || arg_exprs.len() == raw_len, DbError::SyntaxError("invalid argument in COUNT(DISTINCT ...)".into()));
-            let arg = arg_exprs.first().copied(); let filter = f.filter.as_deref();
+            let arg = arg_exprs.first().copied();
+            if matches!(fname.as_str(), "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP") {
+                let mut vals = Vec::<f64>::new();
+                for (idx, r) in self.1.iter().enumerate() {
+                    self.0.0.tick(idx)?;
+                    if let Some(flt) = filter { cont_if!(!self.0.eval_pred(flt, r, self.2).await?); }
+                    let v = self.0.eval_mat(arg.unwrap(), r, self.2).await?;
+                    cont_if!(v.is_null());
+                    if let Some(x) = v.as_f64() { vals.push(x); }
+                }
+                let is_samp = matches!(fname.as_str(), "STDDEV_SAMP" | "VAR_SAMP");
+                let is_std = matches!(fname.as_str(), "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP");
+                if vals.is_empty() || (is_samp && vals.len() < 2) { return Ok(D::Null); }
+                let n = vals.len() as f64;
+                let mean = vals.iter().sum::<f64>() / n;
+                let ss = vals.iter().map(|x| (x - mean).powi(2)).sum::<f64>();
+                let var = ss / if is_samp { n - 1.0 } else { n };
+                return Ok(D::Float64(if is_std { var.sqrt() } else { var }));
+            }
             ret_if!(is_cstar && filter.is_none() => Ok(D::Int64(self.1.len() as i64))); if is_multi_cd {
                 let arg_cols: Vec<Coll> = arg_exprs.iter().map(|a| expr_collation(a, self.2)).collect();
                 let (mut cnt, mut seen, mut seen_exact, mut exact) = (0usize, HashSet::<Vec<EqKey>>::new(), Vec::<Row>::new(), false);
@@ -643,7 +844,9 @@ fns! {
     pub(super) fn table_alias_cols(a: &TableAlias) -> StrSet { a.columns.iter().map(|c| lc(&ident_name(&c.name))).collect() }
     pub(super) fn subq_slot_mut(e: &mut E) -> Option<(&mut Box<Query>, bool)> {
         match e {
-            E::Subquery(sq) | E::Exists { subquery: sq, .. } => Some((sq, false)), E::In { target: InTarget::Subquery(sq), .. } => Some((sq, true)),
+            E::Subquery(sq) | E::Exists { subquery: sq, .. } => Some((sq, false)),
+            E::In { target: InTarget::Subquery(sq), .. } => Some((sq, true)),
+            E::AnyOp { right, .. } | E::AllOp { right, .. } => match right.as_mut() { E::Subquery(sq) => Some((sq, true)), _ => None },
             _ => None,
         }
     }

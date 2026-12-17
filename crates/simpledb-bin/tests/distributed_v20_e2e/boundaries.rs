@@ -4,11 +4,13 @@ use super::*;
 async fn limit_and_unsupported_write_forms_fail_before_staging() {
     let c = ThreeCellCluster::start(false, false).await; c.query("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
     c.query("INSERT INTO t VALUES (1,1),(2,2),(3,3)").await; for sql in [
-        "UPDATE t SET v=0 WHERE v>0 ORDER BY id LIMIT 1", "DELETE FROM t LIMIT 1",
-        "REPLACE INTO t VALUES (1,4)", "INSERT INTO t VALUES(1,3) ON DUPLICATE KEY UPDATE v=3",
+        "UPDATE t a JOIN t b ON a.id = b.id SET a.v = 0",
+        "DELETE a FROM t a JOIN t b ON a.id = b.id",
+        "UPDATE t SET v = 0 RETURNING id",
+        "DELETE FROM t RETURNING id",
     ] { assert_eq!(c.query_raw(sql).await.0, 400, "{sql}"); }
-    let b = json!({"sql":"UPDATE t SET v=? WHERE id=? LIMIT 0","params":[0,1]}); for _ in 0..2 { assert_eq!(post(&c.url(), "/v1/query", b.clone()).await.0, 400); }
-    assert_eq!(c.tx_batch(json!([{"sql":"DELETE FROM t WHERE id=2"},{"sql":"DELETE FROM t LIMIT 1"}])).await.0, 400);
+    let b = json!({"sql":"UPDATE t SET v=? WHERE id=? LIMIT 0","params":[0,1]}); for _ in 0..2 { assert_eq!(post(&c.url(), "/v1/query", b.clone()).await.0, 200); }
+    assert_eq!(c.tx_batch(json!([{"sql":"DELETE FROM t WHERE id=2"},{"sql":"DELETE FROM t RETURNING id"}])).await.0, 400);
     assert_eq!(c.query("SELECT * FROM t ORDER BY id").await["rows"], json!([[1, 1], [2, 2], [3, 3]])); c.shutdown().await;
 }
 

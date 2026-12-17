@@ -174,7 +174,7 @@ async fn test_v20_tenant_slug_fk_triggers_unnest_window_cte_and_group_window() {
     let mut p_sch = _cat.get_table_for_update(tc.tenant_id, "default", "p_comp", &mut tx_meta, _tm.lock_manager()).await.unwrap().unwrap();
     p_sch.indexes.push(IndexDef {
         index_id: p_sch.next_index_id, name: "legacy_dup".into(), columns: vec!["a".into(), "a".into()], is_unique: false,
-        is_global: false, kind: IndexKind::BTree, state: IndexState::Ready,
+        is_global: false, kind: IndexKind::BTree, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
     }); p_sch.next_index_id += 1; _cat.save_table_schema(tc.tenant_id, &p_sch, &mut tx_meta, _tm.lock_manager()).await.unwrap();
     _tm.commit_ephemeral(tx_meta, Durability::Sync, None).await.unwrap();
     q("CREATE TABLE c_comp (id INT PRIMARY KEY, a INT, b INT, FOREIGN KEY (a, b) REFERENCES p_comp(a, b))").await.unwrap();

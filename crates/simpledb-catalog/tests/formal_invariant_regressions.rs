@@ -12,7 +12,7 @@ use simpledb_txn::{EphemeralTxGuard, LockMode, TxnManager};
 fn sample_col(col_id: u16, name: &str, data_type: DataType) -> ColumnDef {
     ColumnDef {
         col_id, name: name.into(), data_type, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false,
-        generated: None, collation: Collation::Utf8mb4Bin,
+        generated: None, collation: Collation::Utf8mb4Bin, comment: None,
     }
 }
 fn sample_schema(name: &str, table_id: u32) -> TableSchema {
@@ -21,6 +21,7 @@ fn sample_schema(name: &str, table_id: u32) -> TableSchema {
         columns: vec![sample_col(1, "id", DataType::Int)], primary_key: vec!["id".into()], has_implicit_rowid: false, indexes: vec![],
         foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false, has_triggers: false,
         next_col_id: 2, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition: None, schema_version: 1, partition_group: None,
+        comment: None, created_at_unix: 0,
     }
 }
 /// INV-CAT-1: GlobalCatalogCache::refresh() reads `(version, tables)` atomically so
@@ -166,12 +167,12 @@ fn r4_q1_partitioned_table_rejects_non_btree_indexes() {
         ("idx_mv", false, IndexKind::MultiValued { expr_sql: "CAST(j AS SIGNED ARRAY)".into(), elem_type: DataType::BigInt }),
     ] {
         let mut sch = sample_schema("p_non_btree", (1 << 31) | 99);
-        sch.indexes.push(IndexDef { index_id: 1, name: name.into(), columns: vec![], is_unique: false, is_global, kind, state: IndexState::Ready });
+        sch.indexes.push(IndexDef { index_id: 1, name: name.into(), columns: vec![], is_unique: false, is_global, kind, state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![] });
         assert!(matches!(spec.validate_against_schema(&sch), Err(DbError::Unsupported(_))), "partitioned table MUST reject unsupported index `{name}`");
     }
     // Phase 2.6: local JSONB USING INVERTED index IS supported on partitioned tables.
     let mut inv_sch = sample_schema("p_local_inv", (1 << 31) | 100); inv_sch.indexes.push(IndexDef {
         index_id: 1, name: "idx_inv_local".into(), columns: vec![], is_unique: false,
-        is_global: false, kind: IndexKind::Inverted(InvertedIndexOptions::default()), state: IndexState::Ready,
+        is_global: false, kind: IndexKind::Inverted(InvertedIndexOptions::default()), state: IndexState::Ready, col_desc: vec![], prefix_lens: vec![],
     }); assert!(spec.validate_against_schema(&inv_sch).is_ok());
 }

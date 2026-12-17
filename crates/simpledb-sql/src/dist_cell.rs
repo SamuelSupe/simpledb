@@ -601,6 +601,137 @@ pub async fn cell_stage_insert_rows_budgeted(engine: &Arc<dyn Engine>, schema: &
     }
     let delta = work.into_delta(); ov.extend(delta); Ok((aff, muts))
 }
+#[allow(clippy::too_many_arguments)]
+pub async fn cell_stage_upsert_rows_budgeted(
+    engine: &Arc<dyn Engine>, schema: &Schema, tid: TenantId, rows: &[Row],
+    replace_into: bool, on_dup_sql: Option<&str>, row_alias: Option<&str>, col_aliases: Option<&[String]>,
+    start_ts: u64, ov: &mut HashMap<Bytes, Option<Bytes>>, mut b: CellBudget,
+) -> DbResult<(u64, Vec<PercMut>, Vec<(Option<Row>, Option<Row>)>)> {
+    let ctx = CellCtx::new(engine, schema, tid, start_ts);
+    let validator = CheckedRowValidator::compile(schema)?;
+    let track_g = schema.indexes.iter().any(|i| i.is_global);
+    let assigns: Option<Vec<ast::Assignment>> = match on_dup_sql {
+        Some(sql) => {
+            let dummy = format!("UPDATE __t SET {sql}");
+            let st = parse_bound_stmt(&dummy, &[])?;
+            match st { Statement::Update(u) => Some(u.assignments), _ => return Err(sem("invalid ON DUPLICATE KEY UPDATE assignments")) }
+        }
+        None => None,
+    };
+    let sc = table_scope(schema, None);
+    let (mut muts, mut deltas, mut aff) = (Vec::with_capacity(rows.len()), Vec::new(), 0u64);
+    let mut work = LayeredOv::new(ov);
+    for (i, row) in rows.iter().enumerate() {
+        b.tick(i)?;
+        validator.validate(row)?;
+        let lk = pk_lk(schema, row);
+        // Check PK conflict first, then local unique B-Tree index conflicts.
+        let mut conflict_lks: Vec<Bytes> = Vec::new();
+        if ctx.get_layered(&work, &lk).await?.is_some() { conflict_lks.push(lk.clone()); }
+        for idx in schema.indexes.iter().filter(|i| i.is_unique && !i.is_global && matches!(i.kind, IndexKind::BTree)) {
+            let (mut buf, mut all_nn) = (BytesMut::with_capacity(24), true);
+            for c in &idx.columns {
+                let ci = schema.column_index(c).ok_or_else(|| DbError::ColumnNotFound(c.clone()))?;
+                let v = normalize_datum_for_collation(row.get(ci).unwrap_or(&D::Null), schema.columns[ci].collation);
+                if v.is_null() { all_nn = false; break; }
+                encode_datum_memcomparable(&v, &mut buf);
+            }
+            if all_nn {
+                let ik = encode_mvcc_index_logical_key(idx.index_id, &buf);
+                if let Some(owner_lk) = ctx.get_layered(&work, &ik).await?
+                    && !conflict_lks.contains(&owner_lk)
+                {
+                    conflict_lks.push(owner_lk);
+                }
+            }
+        }
+        if conflict_lks.is_empty() {
+            ctx.idx_muts(&mut work, [None, Some(row)], &mut muts).await?;
+            let raw = encode_row_inline(row); b.charge_mem(raw.len() as u64 + lk.len() as u64 + 64)?;
+            muts.push(work.stage(lk, Some(raw)));
+            if track_g { deltas.push((None, Some(row.clone()))); }
+            aff += 1;
+        } else if replace_into {
+            for clk in conflict_lks {
+                if let Some(old_raw) = ctx.get_layered(&work, &clk).await? {
+                    let old_r = decode_row_inline(schema, &old_raw)?;
+                    muts.push(work.stage(clk, None));
+                    ctx.idx_muts(&mut work, [Some(&old_r), None], &mut muts).await?;
+                    if track_g { deltas.push((Some(old_r), None)); }
+                    aff += 1;
+                }
+            }
+            ctx.idx_muts(&mut work, [None, Some(row)], &mut muts).await?;
+            let raw = encode_row_inline(row); b.charge_mem(raw.len() as u64 + lk.len() as u64 + 64)?;
+            muts.push(work.stage(lk, Some(raw)));
+            if track_g { deltas.push((None, Some(row.clone()))); }
+            aff += 1;
+        } else if let Some(ref asgs) = assigns {
+            let clk = &conflict_lks[0];
+            let old_raw = ctx.get_layered(&work, clk).await?.ok_or_else(|| DbError::Internal("conflict row missing".into()))?;
+            let old_r = decode_row_inline(schema, &old_raw)?;
+            let mut nr = old_r.clone();
+            let mut set = vec![false; schema.columns.len()];
+            for a in asgs {
+                let ast::AssignmentTarget::ColumnName(obj) = &a.target else { return Err(unsup("tuple assignment")); };
+                let cn = object_name_last(obj);
+                let ci = schema.column_index(&cn).ok_or(DbError::ColumnNotFound(cn))?;
+                let col = &schema.columns[ci];
+                go!(bail col.generated.is_some() => sem(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
+                let mut ve = a.value.clone();
+                let res = sqlparser::ast::visit_expressions_mut(&mut ve, |e| {
+                    if let E::Function(f) = e && object_name_last(&f.name).eq_ignore_ascii_case("VALUES")
+                        && let [a0] = fn_arg_exprs(&f.args).as_slice()
+                        && let Some(c) = match a0 {
+                            E::Identifier(id) => Some(id.value.as_str()),
+                            E::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
+                            _ => None,
+                        }
+                    {
+                        let Some(vci) = schema.column_index(c) else { return ControlFlow::Break(DbError::ColumnNotFound(c.into())); };
+                        *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
+                    } else if let Some(ran) = row_alias
+                        && let E::CompoundIdentifier(ids) = e && ids.len() == 2 && ids[0].value.eq_ignore_ascii_case(ran)
+                    {
+                        let c = &ids[1].value;
+                        let vci = if let Some(cas) = col_aliases.filter(|c| !c.is_empty()) {
+                            let Some(pos) = cas.iter().position(|x| x.eq_ignore_ascii_case(c)) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
+                            let vis: Vec<usize> = schema.visible_columns().into_iter().map(|(k, _)| k).collect();
+                            let Some(&k) = vis.get(pos) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
+                            k
+                        } else {
+                            let Some(k) = schema.column_index(c) else { return ControlFlow::Break(DbError::ColumnNotFound(c.clone())); };
+                            k
+                        };
+                        *e = wrap_column_collation(datum_to_ast_expr(&row[vci]), schema.columns[vci].collation);
+                    }
+                    ControlFlow::Continue(())
+                });
+                if let ControlFlow::Break(err) = res { return Err(err); }
+                set[ci] = true;
+                nr[ci] = cast_column(&eval_expr(&ve, &old_r, &sc)?, col)?;
+            }
+            if nr != old_r {
+                let now = chrono::Utc::now().timestamp_micros();
+                for (k, c) in schema.columns.iter().enumerate() {
+                    if !set[k] && let Some(p) = c.on_update_precision { nr[k] = D::Timestamp(now - now % 10_i64.pow(6 - u32::from(p))); }
+                }
+            }
+            rio::populate_generated_columns(schema, &mut nr)?;
+            validator.validate(&nr)?;
+            go!(bail pk_lk(schema, &nr) != *clk => unsup("ON DUPLICATE KEY UPDATE cannot change PRIMARY KEY / partition key on partitioned table"));
+            let raw = encode_row_inline(&nr); b.charge_mem(raw.len() as u64 + clk.len() as u64 + 64)?;
+            muts.push(work.stage(clk.clone(), Some(raw)));
+            ctx.idx_muts(&mut work, [Some(&old_r), Some(&nr)], &mut muts).await?;
+            if track_g { deltas.push((Some(old_r), Some(nr))); }
+            aff += 2;
+        } else {
+            return Err(DbError::DuplicateKey("PRIMARY".into()));
+        }
+    }
+    let delta = work.into_delta(); ov.extend(delta);
+    Ok((aff, muts, deltas))
+}
 pub async fn cell_stage_dml_with_overlay_and_deltas(engine: &Arc<dyn Engine>, schema: &Schema,
     tid: TenantId, sql: &str, params: &[D], start_ts: u64, ov: &mut HashMap<Bytes, Option<Bytes>>)
     -> DbResult<(ExecOut, Vec<PercMut>, Vec<(Option<Row>, Option<Row>)>)> {

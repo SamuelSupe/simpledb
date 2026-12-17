@@ -32,7 +32,7 @@ pub enum ExtendedCommand {
 }
 #[derive(Debug, Clone)]
 pub struct ParsedSql {
-    pub statements: Vec<S>, pub inverted_index_hint: bool, pub max_execution_time_ms: Option<u64>, pub extended: Option<ExtendedCommand>,
+    pub statements: Vec<S>, pub inverted_index_hint: bool, pub dml_ignore: bool, pub max_execution_time_ms: Option<u64>, pub extended: Option<ExtendedCommand>,
     pub partition_clause: Option<ParsedPartitionClause>,
 }
 pub const MAX_BATCH_STATEMENTS: usize = 4096;
@@ -373,9 +373,25 @@ fn try_parse_extended_command(sql: &str) -> Option<ExtendedCommand> => {
         _ => None,
     }
 };
-fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool)> => {
+fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool, bool)> => {
     let body = |raw: &str| {
-        let (mut hint, mut out) = (false, raw.trim().to_string()); let _ = pfx(&out, "CREATE INVERTED INDEX ")
+        let (mut hint, mut dml_ignore, mut out) = (false, false, raw.trim().to_string());
+        {
+            let mut lex = SqlLexer(&out, 0, 1);
+            if let Some((_, _, w1, _, _)) = lex.next_word()
+                && (w1.eq_ignore_ascii_case("UPDATE") || w1.eq_ignore_ascii_case("DELETE"))
+                && let Some((s2, e2, w2, _, _)) = lex.next_word()
+                && w2.eq_ignore_ascii_case("IGNORE")
+            {
+                out.replace_range(s2..e2, " ");
+                dml_ignore = true;
+            }
+        }
+        // Rewrite `ALTER TABLE ... DROP CHECK <name>` to `DROP CONSTRAINT <name>`
+        if has_kw(&out, &["ALTER", "TABLE"]) && let Some((ds, de)) = find_kw_span(&out, &["DROP", "CHECK"]) {
+            out.replace_range(ds..de, "DROP CONSTRAINT");
+        }
+        let _ = pfx(&out, "CREATE INVERTED INDEX ")
             .then(|| (hint, out) = (true, format!("CREATE INDEX {}", &out[22..])));
         let tr = trim_sql(&out); let ci = has_kw(tr, &["CREATE", "INDEX"]) || has_kw(tr, &["CREATE", "UNIQUE", "INDEX"]);
         if ci && let Some(s) = [" USING INVERTED", " USING GIN"].iter().find(|s| tr.len()
@@ -387,14 +403,14 @@ fn preprocess_extended_mysql(sql: &str) -> DbResult<(String, bool)> => {
             let b = trim_sql(&out[ep..]);
             if !b.is_empty() && !pfx(b, "BEGIN") && !pfx(b, "EXECUTE") { out = format!("{} BEGIN {}; END", &out[..ep], b); }
         }
-        (out, hint)
+        (out, hint, dml_ignore)
     }; if let Some(toks) = split_simple_tokens(sql) && toks.len() >= 4
         && toks[0].eq_ignore_ascii_case("PREPARE") && toks[2].eq_ignore_ascii_case("FROM")
     {
         let name = unquote_ident(toks[1]); let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
         g!(e !ok => syn(format!("invalid PREPARE statement name '{name}'"))); let inner = unquote_sql_string(&toks[3..].join(" "))
             .ok_or_else(|| syn("PREPARE ... FROM expects a SQL string literal"))?;
-        let (rw, hint) = body(&inner); return Ok((format!("PREPARE `{name}` AS {rw}"), hint));
+        let (rw, hint, dml_ignore) = body(&inner); return Ok((format!("PREPARE `{name}` AS {rw}"), hint, dml_ignore));
     }
     Ok(body(sql))
 };
@@ -438,9 +454,12 @@ fn norm_stmt(stmt: &mut S) -> DbResult<()> => {
         let ph = |s: &str| s.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         if let E::Identifier(id) = e && id.quote_style.is_none() && ph(&id.value) {
             *e = E::Value(V::Placeholder(id.value.clone()).into());
-        } else if let E::Function(f) = e { g!(r last_name(&f.name).eq_ignore_ascii_case("__smdb_in_set") => Break(())); }
+        } else if let E::Function(f) = e {
+            let ln = last_name(&f.name);
+            g!(r ln.eq_ignore_ascii_case("__smdb_in_set") || ln.eq_ignore_ascii_case("__smdb_quant") => Break(()));
+        }
         Continue(())
-    }); g!(e bad.is_break() => DbError::Forbidden("internal function '__smdb_in_set' cannot be invoked directly".into())); Ok(())
+    }); g!(e bad.is_break() => DbError::Forbidden("internal function cannot be invoked directly".into())); Ok(())
 };
 pub fn split_sql_statements(sql: &str) -> DbResult<Option<Vec<&str>>> => {
     g!(r !sql.contains(';') => Ok(None)); let mut parts = statement_slices(sql);
@@ -479,7 +498,8 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
     match stmt {
         Query(q) => {
             let wf = |e: &E| matches!(e, E::Function(f) if is_writer_fn(&last_name(&f.name)));
-            [K::ReadOnly, K::Write][usize::from(query_has_locks(q) || any_expr(q, wf))]
+            let body_dml = matches!(&*q.body, Se::Insert(_) | Se::Update(_) | Se::Delete(_));
+            [K::ReadOnly, K::Write][usize::from(body_dml || query_has_locks(q) || any_expr(q, wf))]
         }
         Explain { .. } | ExplainTable { .. } | ShowTables { .. } | ShowViews { .. } => K::ReadOnly,
         ShowDatabases { .. } | ShowSchemas { .. } | ShowCreate { .. } => K::ReadOnly,
@@ -494,12 +514,12 @@ pub fn classify_statement(stmt: &S) -> StatementKind => {
     }
 };
 pub fn parse_mysql_sql(sql: &str) -> DbResult<ParsedSql> => {
-    let mut out = g!(m ParsedSql => statements: Vec::new(), inverted_index_hint: false,
+    let mut out = g!(m ParsedSql => statements: Vec::new(), inverted_index_hint: false, dml_ignore: false,
         max_execution_time_ms: extract_max_execution_time_hint(sql), extended: try_parse_extended_command(sql), partition_clause: None);
     g!(r out.extended.is_some() => Ok(out)); let (sql_no_part, pc) = extract_partition_clause(sql)?;
-    let (rw, hint) = preprocess_extended_mysql(&sql_no_part)?; let (mut stmts, ms) = (parse_sql(&rw)?, out.max_execution_time_ms);
+    let (rw, hint, dml_ignore) = preprocess_extended_mysql(&sql_no_part)?; let (mut stmts, ms) = (parse_sql(&rw)?, out.max_execution_time_ms);
     stmts.iter_mut().try_for_each(norm_stmt)?; out.max_execution_time_ms = ms.or_else(|| extract_max_execution_time_hint(&rw));
-    (out.statements, out.inverted_index_hint, out.partition_clause) = (stmts, hint, pc); Ok(out)
+    (out.statements, out.inverted_index_hint, out.dml_ignore, out.partition_clause) = (stmts, hint, dml_ignore, pc); Ok(out)
 };
 pub fn parse_sql(sql: &str) -> DbResult<Vec<S>> => {
     let d = SimpleDbDialect::default(); let toks = Tokenizer::new(&d, sql).tokenize_with_location().map_err(|e| syn(e.to_string()))?;
@@ -552,6 +572,20 @@ macro_rules! impl_dialect {
             let mk = |e| g!(m E::Cast => kind: CastKind::Cast, expr: Box::new(e), data_type: DataType::Binary(None), format: None);
             Some(p.parse_subexpr(self.prec_value(Precedence::MulDivModOp)).map(mk))
         }
+        fn parse_infix(&self, p: &mut Parser, e: &E, pr: u8) -> Pr<E> {
+            if p.parse_keyword(Kw::MOD) {
+                return Some(p.parse_subexpr(pr).map(|r| E::BinaryOp {
+                    left: Box::new(e.clone()), op: sqlparser::ast::BinaryOperator::Modulo, right: Box::new(r),
+                }));
+            }
+            self.0.parse_infix(p, e, pr)
+        }
+        fn get_next_precedence(&self, p: &Parser) -> Pr<u8> {
+            if matches!(p.peek_token().token, Tk::Word(ref w) if w.keyword == Kw::MOD) {
+                return Some(Ok(self.prec_value(Precedence::MulDivModOp)));
+            }
+            self.0.get_next_precedence(p)
+        }
         $(fn $t(&self) -> bool { true })+
         $(fn $c(&self, c: char) -> bool { self.0.$c(c) })+
         $(fn $b(&self) -> bool { self.0.$b() })+
@@ -559,7 +593,7 @@ macro_rules! impl_dialect {
     } };
 }
 impl_dialect! {
-    t: supports_filter_during_aggregation; c: is_identifier_start is_identifier_part is_delimited_identifier_start;
+    t: supports_filter_during_aggregation supports_bang_not_operator; c: is_identifier_start is_identifier_part is_delimited_identifier_start;
     b: supports_string_literal_backslash_escape supports_string_literal_concatenation
        ignores_wildcard_escapes supports_numeric_prefix supports_bitwise_shift_operators
        supports_literal_prefix_in_qualified_name supports_singular_value_keyword
@@ -578,7 +612,5 @@ impl_dialect! {
     fn supports_string_literal_table_alias(e: bool) -> bool;
     fn ordered_bind_placeholder_style() -> Option<BindPlaceholderStyle>;
     fn is_table_factor_alias(e: bool, k: &Kw, p: &mut Parser) -> bool;
-    fn parse_infix(p: &mut Parser, e: &E, pr: u8) -> Pr<E>;
     fn parse_statement(p: &mut Parser) -> Pr<S>;
-    fn get_next_precedence(p: &Parser) -> Pr<u8>;
 }

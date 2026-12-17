@@ -36,7 +36,7 @@ macro_rules! fns {
     };
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShuffleJoinType { Inner, Left }
+pub enum ShuffleJoinType { Inner, Left, Right, Cross }
 #[derive(Debug, Clone, Default)]
 pub struct SortLimit {
     pub access: Option<AccessPath>, pub collations: Vec<Collation>, pub distinct: bool, pub hidden: usize,
@@ -68,7 +68,22 @@ pub enum DistributedPlan {
         left_alias: String, right_alias: String, left_join_col: String, right_join_col: String,
         join_type: ShuffleJoinType, sql: String, params: Vec<Datum>, sl: SortLimit, colocated: bool,
     }, DistributedInsert { meta: Meta, per_partition_rows: Vec<(u32, Row)>, ignore: bool },
+    DistributedUpsert {
+        meta: Meta, per_partition_rows: Vec<(u32, Row)>, replace_into: bool,
+        on_dup_sql: Option<String>, row_alias: Option<String>, col_aliases: Option<Vec<String>>,
+    },
+    DistributedInsertSelect {
+        meta: Meta, target_cols: Vec<usize>, source_plan: Box<DistributedPlan>,
+        ignore: bool, replace_into: bool, on_dup_sql: Option<String>,
+        row_alias: Option<String>, col_aliases: Option<Vec<String>>,
+    },
     DistributedDml { meta: Meta, targets: Vec<PartitionPlacement>, pk_logical_key: Option<Bytes>, sql: String, params: Vec<Datum>, is_delete: bool },
+    DistributedLimitedDml {
+        meta: Meta, targets: Vec<PartitionPlacement>, is_delete: bool, where_sql: Option<String>,
+        order_by_sql: Vec<(String, bool, Option<bool>)>, limit: Option<usize>, assignments_sql: Option<String>,
+    },
+    TruncatePartitionedTable { meta: Meta },
+    AlterPartitionedTable { meta: Meta, sql: String },
     Relational { root: Box<crate::rel_plan::RelPlan>, referenced_tables: Vec<(String, String)>, has_unpart_table: bool },
 }
 impl DistributedPlan {
@@ -186,7 +201,24 @@ pub(crate) fn parse_agg_op(f: &a::Function) -> Option<Ao> => {
         ("COUNT", Un(Fa::Wildcard | Fa::QualifiedWildcard(_))) if !d => Some(Ao::CountStar), (op, Un(Fa::Expr(e))) => match (op, fmt_sql(e)) {
             ("COUNT", expr_sql) => Some(g!(m Ao::CountExpr => expr_sql, distinct: d)),
             ("SUM", expr_sql) => Some(g!(m Ao::Sum => expr_sql, distinct: d)), ("AVG", expr_sql) => Some(g!(m Ao::Avg => expr_sql, distinct: d)),
-            ("MIN", expr_sql) if !d => Some(Ao::Min { expr_sql }), ("MAX", expr_sql) if !d => Some(Ao::Max { expr_sql }), _ => None,
+            ("MIN", expr_sql) if !d => Some(Ao::Min { expr_sql }), ("MAX", expr_sql) if !d => Some(Ao::Max { expr_sql }),
+            ("GROUP_CONCAT", expr_sql) => {
+                let mut sep = ",".to_string();
+                for cl in &l.clauses {
+                    match cl {
+                        a::FunctionArgumentClause::Separator(vw) => {
+                            sep = match &vw.value {
+                                V::SingleQuotedString(s) | V::DoubleQuotedString(s) => s.clone(),
+                                _ => vw.value.to_string(),
+                            };
+                        }
+                        a::FunctionArgumentClause::OrderBy(_) => return None,
+                        _ => return None,
+                    }
+                }
+                Some(Ao::GroupConcat { expr_sql, distinct: d, separator: sep })
+            }
+            _ => None,
         }, _ => None,
     }
 };
@@ -214,12 +246,18 @@ fn describe_plan(p: &DistributedPlan) -> Vec<(String, String)> => {
             ("ColocatedPartitionWiseJoin", format!("{} JOIN {} ({} shards)", tn(l), r.as_deref().map_or("", tn), t.len()));
             (g!(b sql.to_ascii_uppercase().contains("GROUP BY") => "RouterGroupedHashJoin"; "RouterHashShuffleJoin"),
                 format!("{} JOIN {} ON {lc}={rc}", tn(l), r.as_deref().map_or("unpartitioned", tn)))),
-        P::DistributedInsert { meta, per_partition_rows: rs, .. } => {
+        P::DistributedInsert { meta, per_partition_rows: rs, .. }
+        | P::DistributedUpsert { meta, per_partition_rows: rs, .. } => {
             let n = rs.iter().map(|x| x.0).collect::<BTreeSet<_>>().len();
-            (g!(b n <= 1 => "DistributedInsert (1PC Fast-Path)"; "DistributedInsert (Percolator 2PC)"), sh(meta, n))
+            let lbl = if matches!(p, P::DistributedUpsert { .. }) { "DistributedUpsert" } else { "DistributedInsert" };
+            (g!(b n <= 1 => lbl; lbl), sh(meta, n))
         }
+        P::DistributedInsertSelect { meta, .. } => ("DistributedInsertSelect", tn(meta).into()),
         P::DistributedDml { meta, targets: t, pk_logical_key: pk, .. } => (g!(b pk.is_some() =>
             "DistributedPointDml (1PC / Fused 2PC)"; "DistributedScanDml (Percolator 2PC)"), sh(meta, t.len())),
+        P::DistributedLimitedDml { meta, targets: t, .. } => ("DistributedLimitedDml", sh(meta, t.len())),
+        P::TruncatePartitionedTable { meta } => ("TruncatePartitionedTable", tn(meta).into()),
+        P::AlterPartitionedTable { meta, .. } => ("AlterPartitionedTable", tn(meta).into()),
         P::Relational { root, .. } => ("DistributedRelationalPlan", root.describe()),
     }; vec![("plan_type".into(), pt.into()), ("detail".into(), detail)]
 };
@@ -230,7 +268,13 @@ fn ref_tables(p: &DistributedPlan) -> Vec<(String, String)> => {
         P::DropPartitionedTable { meta, .. } | P::CreateGlobalIndex { meta, .. }
         | P::SplitPartition { meta, .. } | P::ShowPartitions { meta }
         | P::DistributedSelect { meta, .. } | P::DistributedWindow { meta, .. } | P::TwoStageAgg { meta, .. }
-        | P::DistributedInsert { meta, .. } | P::DistributedDml { meta, .. } => vec![pair(meta)],
+        | P::DistributedInsert { meta, .. } | P::DistributedUpsert { meta, .. } | P::DistributedDml { meta, .. }
+        | P::DistributedLimitedDml { meta, .. } | P::TruncatePartitionedTable { meta } | P::AlterPartitionedTable { meta, .. } => vec![pair(meta)],
+        P::DistributedInsertSelect { meta, source_plan, .. } => {
+            let mut v = vec![pair(meta)];
+            for t in source_plan.referenced_tables() { if !v.iter().any(|x| ieq(&x.0, &t.0) && ieq(&x.1, &t.1)) { v.push(t); } }
+            v
+        }
         P::DistributedJoin { left_meta, right_meta, right_unpart, .. } =>
             std::iter::once(pair(left_meta)).chain(right_meta.as_deref().map(pair).or_else(|| right_unpart.clone())).collect(),
         P::ExplainDistributed { referenced_tables, .. } | P::Relational { referenced_tables, .. } => referenced_tables.clone(),
@@ -516,19 +560,67 @@ fn plan_inner(c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8) -> DbResult<Op
     match &stmt {
         St::Drop { object_type: a::ObjectType::Table, names, if_exists, .. } if names.len() == 1 =>
             Ok(c_res(c, &names[0])?.2.map(|meta| g!(m P::DropPartitionedTable => meta, if_exists: *if_exists))),
+        St::Truncate(tr) => {
+            let tn = crate::executor::truncate_target(tr)?;
+            Ok(c_res(c, tn)?.2.map(|meta| P::TruncatePartitionedTable { meta }))
+        }
+        St::AlterTable(at) => {
+            Ok(c_res(c, &at.name)?.2.map(|meta| P::AlterPartitionedTable { meta, sql: fmt_sql(&stmt) }))
+        }
         St::Insert(ins) => {
             let name = g!(p &ins.table, a::TableObject::TableName(n) => n; Ok(None)); let meta = g!(s c_res(c, name)?.2 => Ok(None));
-            let spec = need_spec(&meta.schema)?; check_write_shape(&stmt)?; let per_partition_rows = route_insert_values(&meta.schema, spec, ins)?;
-            Ok(Some(g!(m P::DistributedInsert => meta, per_partition_rows, ignore: ins.ignore)))
+            let spec = need_spec(&meta.schema)?;
+            g!(e ins.returning.is_some() || ins.or.is_some() => unsup("unsupported distributed INSERT clause (RETURNING / OR)"));
+            let on_dup_sql = match &ins.on {
+                None => None,
+                Some(a::OnInsert::DuplicateKeyUpdate(asgs)) => Some(asgs.iter().map(fmt_sql).collect::<Vec<_>>().join(", ")),
+                Some(_) => return Err(unsup("unsupported ON INSERT clause in distributed SQL")),
+            };
+            let row_alias = ins.insert_alias.as_ref().map(|ia| object_name_last(&ia.row_alias));
+            let col_aliases = ins.insert_alias.as_ref().and_then(|ia| ia.col_aliases.as_ref()).filter(|c| !c.is_empty()).map(|cs| cs.iter().map(ident_name).collect());
+            if ins.source.as_ref().is_some_and(|s| !matches!(s.body.as_ref(), Se::Values(_))) {
+                let target_cols = resolve_insert_target_cols(&meta.schema, &ins.columns)?;
+                let src_q = ins.source.as_ref().unwrap();
+                let source_plan = crate::rel_plan::plan_relational_query(c, src_q)?;
+                return Ok(Some(P::DistributedInsertSelect {
+                    meta, target_cols, source_plan: Box::new(source_plan),
+                    ignore: ins.ignore, replace_into: ins.replace_into, on_dup_sql, row_alias, col_aliases,
+                }));
+            }
+            let per_partition_rows = route_insert_values(&meta.schema, spec, ins)?;
+            if ins.replace_into || on_dup_sql.is_some() {
+                Ok(Some(P::DistributedUpsert {
+                    meta, per_partition_rows, replace_into: ins.replace_into, on_dup_sql, row_alias, col_aliases,
+                }))
+            } else {
+                Ok(Some(g!(m P::DistributedInsert => meta, per_partition_rows, ignore: ins.ignore)))
+            }
         }
         St::Update(_) | St::Delete(_) => {
-            let (is_delete, tf, sel) = match &stmt {
-                St::Update(u) => (false, Some(&u.table.relation), u.selection.as_ref()), St::Delete(d) =>
-                    (true, delete_from(d).first().map(|t| &t.relation), d.selection.as_ref()),
+            let (is_delete, tf, sel, order_by, limit_expr, assignments_sql, bad_shape) = match &stmt {
+                St::Update(u) => (
+                    false, Some(&u.table.relation), u.selection.as_ref(), &u.order_by[..], u.limit.as_ref(),
+                    Some(u.assignments.iter().map(fmt_sql).collect::<Vec<_>>().join(", ")),
+                    !u.table.joins.is_empty() || u.from.is_some() || u.returning.is_some(),
+                ),
+                St::Delete(d) => (
+                    true, delete_from(d).first().map(|t| &t.relation), d.selection.as_ref(), &d.order_by[..], d.limit.as_ref(),
+                    None,
+                    d.using.is_some() || d.returning.is_some() || !d.tables.is_empty() || delete_from(d).len() != 1 || !delete_from(d)[0].joins.is_empty(),
+                ),
                 _ => unreachable!(),
-            }; let (name, alias) = g!(s tf.and_then(tbl_ref) => Ok(None)); let (_, tbl, meta) = c_res(c, name)?; let meta = g!(s meta => Ok(None));
-            check_write_shape(&stmt)?;
+            };
+            let (name, alias) = g!(s tf.and_then(tbl_ref) => Ok(None)); let (_, tbl, meta) = c_res(c, name)?; let meta = g!(s meta => Ok(None));
+            g!(e bad_shape => unsup("unsupported distributed write clause (JOIN / FROM / RETURNING)"));
             let (spec, scan) = (need_spec(&meta.schema)?, LogicalScan::bind(&meta.schema, Some(alias.unwrap_or(&tbl)), sel));
+            if limit_expr.is_some() || !order_by.is_empty() {
+                let limit = limit_expr.map(|e| crate::executor::eval_strict_limit(e, "LIMIT")).transpose()?;
+                let order_by_sql = order_by.iter().map(|o| (fmt_sql(&o.expr), matches!(o.options.sort, Some(a::OrderBySort::Desc)), o.options.nulls_first)).collect();
+                let targets = prune_targets(&scan, spec)?;
+                return Ok(Some(P::DistributedLimitedDml {
+                    meta, targets, is_delete, where_sql: sel.map(fmt_sql), order_by_sql, limit, assignments_sql,
+                }));
+            }
             let pk = scan.primary_key().map(|pk| -> DbResult<_> {
                 let sfx = codec::encode_pk_suffix(&pk); Ok(spec.placement_for(partition_for_pk(&meta.schema, &sfx)?)
                     .map(|p| (vec![p.clone()], Some(codec::encode_mvcc_row_logical_key(&sfx)))))
@@ -553,7 +645,10 @@ fn query_needs_rel_plan(q: &a::Query) -> bool => {
     let first = &sel.from[0];
     if !matches!(&first.relation, Tf::Table { .. })
         || first.joins.len() > 1
-        || first.joins.iter().any(|j| !matches!(&j.relation, Tf::Table { .. }))
+        || first.joins.iter().any(|j| {
+            !matches!(&j.relation, Tf::Table { .. })
+                || matches!(&j.join_operator, Jo::Right(_) | Jo::RightOuter(_) | Jo::CrossJoin(_) | Jo::Inner(a::JoinConstraint::None) | Jo::Join(a::JoinConstraint::None))
+        })
     {
         return true;
     }
@@ -806,9 +901,88 @@ fn build_partial_agg_plan(db: &str, table: &str, table_alias: Option<String>, q:
         where_sql: sel.selection.as_ref().map(fmt_sql), group_by_sql: gb_sql, group_out_names: gb_names, projection_order: proj, agg_items: items,
         having_sql: sel.having.as_ref().map(fmt_sql), order_by, nulls_first, limit, offset)))
 };
+fn resolve_insert_target_cols(schema: &TableSchema, cols: &[a::ObjectName]) -> DbResult<Vec<usize>> => {
+    if cols.is_empty() {
+        Ok(schema.visible_columns().into_iter().filter(|(_, c)| c.generated.is_none()).map(|(i, _)| i).collect())
+    } else {
+        let mut seen_cols = std::collections::HashSet::with_capacity(cols.len());
+        cols.iter().map(|c| {
+            let n = object_name_last(c); let ci = schema.column_index(&n).ok_or_else(|| DbError::ColumnNotFound(n.clone()))?;
+            g!(e !seen_cols.insert(ci) => DbError::SemanticError(format!("column '{n}' specified twice"))); Ok(ci)
+        }).collect()
+    }
+};
+pub fn route_rows_from_values(schema: &TableSchema, spec: &PartitionSpec, target_cols: &[usize], raw_rows: Vec<Row>) -> DbResult<Vec<(u32, Row)>> => {
+    const MAX_ROUTED_INSERT_BYTES: u64 = 64 << 20;
+    const MAX_ROUTED_INSERT_ROWS: usize = 1_000_000;
+    g!(e raw_rows.len() > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
+        "INSERT row count ({}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})", raw_rows.len()
+    )));
+    enum CompiledDefault { Const(Datum), Dynamic(Arc<E>) }
+    let mut defaults: Vec<Option<CompiledDefault>> = Vec::with_capacity(schema.columns.len());
+    let mut has_defaults = false;
+    for col in &schema.columns {
+        if col.generated.is_none() && let Some(ref d) = col.default_expr_sql {
+            let de = parse_single_expr(d)?;
+            let cd = if ex::is_deterministic_expr(&de) {
+                CompiledDefault::Const(cast_column(&eval_const(&de)?, col)?)
+            } else {
+                CompiledDefault::Dynamic(de)
+            };
+            defaults.push(Some(cd)); has_defaults = true;
+        } else { defaults.push(None); }
+    }
+    let has_gen = schema.has_generated_columns();
+    let mut out = Vec::with_capacity(raw_rows.len().min(4096));
+    let mut total_bytes = 0u64;
+    let mut provided = vec![false; schema.columns.len()];
+    for in_row in raw_rows {
+        g!(e in_row.len() != target_cols.len() => DbError::SemanticError("INSERT column/value count mismatch".into()));
+        let mut row = vec![Datum::Null; schema.columns.len()];
+        provided.fill(false);
+        for (val, &ci) in in_row.into_iter().zip(target_cols) {
+            let col = &schema.columns[ci];
+            g!(e col.generated.is_some() => DbError::SemanticError(format!("The value specified for generated column '{}' in table '{}' is not allowed", col.name, schema.name)));
+            row[ci] = cast_column(&val, col)?;
+            provided[ci] = true;
+        }
+        if has_defaults {
+            for (ci, def) in defaults.iter().enumerate() {
+                if !provided[ci] && let Some(cd) = def {
+                    row[ci] = match cd {
+                        CompiledDefault::Const(v) => v.clone(),
+                        CompiledDefault::Dynamic(de) => cast_column(&eval_const(de)?, &schema.columns[ci])?,
+                    };
+                }
+            }
+        }
+        if has_gen { rio::populate_generated_columns(schema, &mut row)?; }
+        total_bytes = total_bytes.saturating_add(crate::qos::approx_row_bytes(&row));
+        g!(e total_bytes > MAX_ROUTED_INSERT_BYTES => DbError::QueryLimitExceeded(format!(
+            "INSERT materialized size exceeds limit ({MAX_ROUTED_INSERT_BYTES} bytes)"
+        )));
+        out.push((route_row(schema, spec, &row)?, row));
+    }
+    Ok(out)
+};
 fn route_insert_values(schema: &TableSchema, spec: &PartitionSpec, ins: &a::Insert) -> DbResult<Vec<(u32, Row)>> => {
     const MAX_ROUTED_INSERT_BYTES: u64 = 64 << 20;
     const MAX_ROUTED_INSERT_ROWS: usize = 1_000_000;
+    if !ins.assignments.is_empty() && ins.source.is_none() {
+        g!(e !ins.columns.is_empty() => DbError::SyntaxError("INSERT ... SET cannot specify column list".into()));
+        let mut tcols = Vec::with_capacity(ins.assignments.len());
+        let mut vals = Vec::with_capacity(ins.assignments.len());
+        let mut seen = std::collections::HashSet::with_capacity(ins.assignments.len());
+        for asg in &ins.assignments {
+            let a::AssignmentTarget::ColumnName(obj) = &asg.target else { return Err(unsup("tuple assignment in INSERT SET")); };
+            let n = object_name_last(obj);
+            let ci = schema.column_index(&n).ok_or_else(|| DbError::ColumnNotFound(n.clone()))?;
+            g!(e !seen.insert(ci) => DbError::SemanticError(format!("column '{n}' specified twice")));
+            tcols.push(ci);
+            vals.push(eval_const(&asg.value)?);
+        }
+        return route_rows_from_values(schema, spec, &tcols, vec![vals]);
+    }
     let vals = g!(p ins.source.as_ref().map(|s| s.body.as_ref()), Some(Se::Values(v)) => v; Err(unsup("INSERT without VALUES")));
     g!(e vals.rows.len() > MAX_ROUTED_INSERT_ROWS => DbError::QueryLimitExceeded(format!(
         "INSERT VALUES row count ({}) exceeds limit ({MAX_ROUTED_INSERT_ROWS})", vals.rows.len()

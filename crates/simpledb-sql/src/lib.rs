@@ -9,6 +9,7 @@ pub mod executor;
 pub mod expr;
 mod fast_read;
 pub mod info_schema;
+mod mysql_funcs;
 pub mod online_index;
 pub mod parser;
 pub mod partial_agg;

@@ -3,6 +3,7 @@ mod balance;
 mod runtime;
 pub use runtime::*;
 use crate::config::{ObjectStoreConfig, redact_storage_uri};
+use crate::dr::{DrMode, ManagedDrPolicy};
 use crate::{DbError, DbResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -120,6 +121,8 @@ pub struct ManagedClusterSpec {
     pub repair: ManagedRepairPolicy,
     #[serde(default)]
     pub balance: ManagedBalancePolicy,
+    #[serde(default)]
+    pub dr: ManagedDrPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -360,6 +363,15 @@ impl ManagedClusterSpec {
                 }
             }
         }
+        if let Some(ref dr_root) = norm.dr.recovery_root {
+            if dr_root.trim().is_empty() {
+                return Err(sem("dr.recovery_root cannot be empty when specified"));
+            }
+            ObjectStoreConfig::from_uri(dr_root).map_err(|e| sem(format!("invalid dr.recovery_root: {e}")))?;
+        }
+        if norm.dr.mode == DrMode::Strict && norm.wal_durability.mode != ManagedWalMode::S3Sync {
+            return Err(sem("dr.mode='strict' requires wal_durability.mode='s3_sync' (etcd_pending and voter_pool are incompatible with RPO=0 S3 DR)"));
+        }
         Ok(norm)
     }
     /// v1 online update policy (§4.3): allows changing preferred_primary and tuning policies only.
@@ -369,6 +381,9 @@ impl ManagedClusterSpec {
         if old.default_cell != next.default_cell { return Err(sem("cannot change default_cell online")); }
         if old.wal_durability != next.wal_durability || old.ha != next.ha {
             return Err(sem("WAL durability and HA lease parameters cannot be changed online"));
+        }
+        if old.dr.mode != next.dr.mode || old.dr.recovery_root != next.dr.recovery_root {
+            return Err(sem("DR mode and recovery_root cannot be changed online; use a maintenance window"));
         }
         if old.nodes.len() != next.nodes.len() || old.nodes.iter().any(|n| next.node(&n.id) != Some(n)) {
             return Err(sem("node IDs, addresses and failure domains cannot be changed online"));

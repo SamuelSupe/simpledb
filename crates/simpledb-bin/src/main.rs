@@ -11,7 +11,8 @@ use simpledb_common::config::{
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::{
-    DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, build_managed_datanode_mounts,
+    DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, attach_managed_dr_to_mounts,
+    build_managed_datanode_mounts,
     build_single_managed_mount, start_datanode, start_primary_node,
     start_primary_node_with_options, start_replica_node_with_options,
 };
@@ -79,6 +80,23 @@ def_enums! {
         Status { #[arg(long)] managed_cluster: String, #[arg(long, default_value = "json")] format: String, #[command(flatten)] coord: CoordArgs },
         /// M2.2: Trigger a zero-data-loss controlled primary handoff for a LogStream.
         Handoff { #[arg(long)] managed_cluster: String, #[arg(long)] ls: String, #[arg(long)] to: String, #[arg(long, default_value_t = 2_000)] max_wait_ms: u64, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] coord: CoordArgs },
+        /// Decoupled Dual-Plane S3 Disaster Recovery (status / verify / plan / restore / resume / activate).
+        Recovery { #[command(subcommand)] cmd: RecoveryCmd },
+    }
+    #[derive(Subcommand, Debug)]
+    enum RecoveryCmd {
+        /// Inspect current DR generation, meta_seq, safe checkpoint, and streams from S3.
+        Status { #[arg(long)] root: String },
+        /// Verify control-plane meta-log hash chain and all per-LS S3 commit chains & digests.
+        Verify { #[arg(long)] root: String, #[arg(long)] data_root: String, #[arg(long, default_value_t = false)] full: bool },
+        /// Generate a read-only deterministic recovery plan against a fresh target etcd cluster.
+        Plan { #[arg(long)] root: String, #[arg(long)] data_root: String, #[arg(long, required = true, value_delimiter = ',')] target_etcd: Vec<String>, #[arg(long, default_value = "/simpledb")] etcd_prefix: String },
+        /// Restore cluster metadata and all LogStreams from S3 into a fresh target etcd cluster.
+        Restore { #[arg(long)] root: String, #[arg(long)] data_root: String, #[arg(long, required = true, value_delimiter = ',')] target_etcd: Vec<String>, #[arg(long, default_value = "/simpledb")] etcd_prefix: String, #[arg(long)] job: String, #[arg(long)] plan: Option<String>, #[arg(long, default_value_t = false)] force: bool, #[arg(long, default_value_t = false)] activate: bool },
+        /// Resume an interrupted DR restore job idempotently.
+        Resume { #[arg(long)] root: String, #[arg(long)] data_root: String, #[arg(long, required = true, value_delimiter = ',')] target_etcd: Vec<String>, #[arg(long, default_value = "/simpledb")] etcd_prefix: String, #[arg(long)] job: String, #[arg(long, default_value_t = false)] activate: bool },
+        /// Promote a READY restored generation to ACTIVE after quarantined startup & Percolator sweep.
+        Activate { #[arg(long)] root: String, #[arg(long)] job: String },
     }
     #[derive(Subcommand, Debug)]
     enum Command {
@@ -314,6 +332,7 @@ async fn run_cluster_cmd(cmd: ClusterCmd) -> Result<()> {
                 "cluster_id": spec.cluster_id,
                 "default_cell": spec.default_cell,
                 "wal_mode": spec.wal_durability.mode,
+                "dr_mode": spec.dr.mode,
                 "digest": spec.canonical_digest(),
                 "node_count": spec.nodes.len(),
                 "stream_count": spec.streams.len(),
@@ -331,6 +350,15 @@ async fn run_cluster_cmd(cmd: ClusterCmd) -> Result<()> {
                 return Ok(());
             }
             let (persisted, mod_rev, changed) = cat.apply_ha_spec(&spec, expected_revision).await?;
+            if persisted.spec.dr.mode != simpledb_common::dr::DrMode::Off
+                && let Some(id) = cat.read_managed_binding_identity().await?
+            {
+                let dr_cfg = simpledb_common::dr::resolve_dr_root(&persisted.spec)?;
+                let dr_store = simpledb_storage::ObjectStoreClient::new(&dr_cfg)?;
+                let dr_meta = simpledb_catalog::dr_meta::DrMetaStore::new(dr_store, persisted.spec.dr.mode);
+                let ns = format!("{}/_global", ec.prefix.trim_end_matches('/'));
+                dr_meta.init_generation_1(&persisted.spec, id.cluster_uuid, Some(id.etcd_cluster_id), &ns, id.streams).await?;
+            }
             let out = serde_json::json!({
                 "cluster_id": persisted.spec.cluster_id,
                 "generation": persisted.generation,
@@ -393,6 +421,57 @@ async fn run_cluster_cmd(cmd: ClusterCmd) -> Result<()> {
                 "handoff returned without a verified target term");
             println!("{text}");
         }
+        ClusterCmd::Recovery { cmd } => {
+            run_recovery_cmd(cmd).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_recovery_cmd(cmd: RecoveryCmd) -> Result<()> {
+    use simpledb_catalog::dr_meta::DrRecoveryEngine;
+    use simpledb_common::config::{EtcdConfig, EtcdCoordMode, ObjectStoreConfig};
+    use simpledb_storage::ObjectStoreClient;
+    let open_dr = |uri: &str| -> Result<ObjectStoreClient> {
+        let cfg = ObjectStoreConfig::from_uri(uri).map_err(|e| anyhow::anyhow!("invalid --root: {e}"))?;
+        Ok(ObjectStoreClient::new(&cfg)?)
+    };
+    let mk_etcd = |eps: Vec<String>, prefix: String| EtcdConfig {
+        endpoints: eps,
+        prefix,
+        cell_id: "_global".into(),
+        mode: EtcdCoordMode::Full,
+        ..EtcdConfig::default()
+    };
+    match cmd {
+        RecoveryCmd::Status { root } => {
+            let rep = DrRecoveryEngine::status(open_dr(&root)?).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        RecoveryCmd::Verify { root, data_root, full } => {
+            let rep = DrRecoveryEngine::verify(open_dr(&root)?, &data_root, full).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        RecoveryCmd::Plan { root, data_root, target_etcd, etcd_prefix } => {
+            let rep = DrRecoveryEngine::plan(open_dr(&root)?, &data_root, &mk_etcd(target_etcd, etcd_prefix)).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        RecoveryCmd::Restore { root, data_root, target_etcd, etcd_prefix, job, plan, force, activate } => {
+            let rep = DrRecoveryEngine::restore(
+                open_dr(&root)?, &data_root, &mk_etcd(target_etcd, etcd_prefix), &job, plan.as_deref(), force, activate,
+            ).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        RecoveryCmd::Resume { root, data_root, target_etcd, etcd_prefix, job, activate } => {
+            let rep = DrRecoveryEngine::restore(
+                open_dr(&root)?, &data_root, &mk_etcd(target_etcd, etcd_prefix), &job, None, false, activate,
+            ).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        RecoveryCmd::Activate { root, job } => {
+            let rep = DrRecoveryEngine::activate_ready_generation(open_dr(&root)?, &job).await?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
     }
     Ok(())
 }
@@ -408,7 +487,11 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
         let registration = managed_node::Registration::start(cat.clone(), &persisted, &node_id).await?;
         base_ec.managed = Some(registration.session.clone());
         let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key);
-        let mounts = build_managed_datanode_mounts(&persisted.spec, &node_id, &base_ec, voter_tls.clone(), TxnConfig::default(), ServerOptions::default())?;
+        let binding_id = cat.read_managed_binding_identity().await?;
+        let mut mounts = build_managed_datanode_mounts(&persisted.spec, &node_id, &base_ec, voter_tls.clone(), TxnConfig::default(), ServerOptions::default())?;
+        if let Some(ref bid) = binding_id {
+            attach_managed_dr_to_mounts(&mut mounts, &persisted.spec, bid.generation, &bid.streams)?;
+        }
         let opts = DataNodeOptions {
             node_id: node_id.clone(),
             managed_cluster: Some(cluster_id.clone()),
@@ -429,8 +512,8 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
         };
         // M2.1: Reconcile dynamic placement updates (`temp_members` Learner mount, `eligible_temp_members`
         // auto-promote upgrade, and safe temporary member unmount once permanent redundancy returns).
-        let (rec_cat, rec_dn, rec_nid, rec_spec, rec_ec, rec_vtls, rec_url) = (
-            cat.clone(), dn.state.clone(), node_id.clone(), persisted.spec.clone(), base_ec.clone(), voter_tls, dn.url(),
+        let (rec_cat, rec_dn, rec_nid, rec_spec, rec_ec, rec_vtls, rec_url, rec_bid) = (
+            cat.clone(), dn.state.clone(), node_id.clone(), persisted.spec.clone(), base_ec.clone(), voter_tls, dn.url(), binding_id,
         );
         let (rec_tx, mut rec_rx) = tokio::sync::watch::channel(false);
         let rec_handle = tokio::spawn(async move {
@@ -460,10 +543,15 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
                                 let _ = host.enable_auto_promote(ha, derive_ls_url(&my_node.origin, &pl.ls_id)).await;
                             }
                         } else if !rec_dn.failed_mounts.contains_key(&pl.ls_id)
-                            && let Ok(cfg) = build_single_managed_mount(
+                            && let Ok(mut cfg) = build_single_managed_mount(
                             &rec_spec, &pl.ls_id, &rec_nid, eligible, &rec_ec, rec_vtls.clone(), TxnConfig::default(), ServerOptions::default(),
-                        ) && let Err(e) = rec_dn.mount_ls(cfg, &rec_url).await {
-                            tracing::warn!(ls_id = %pl.ls_id, error = %e, "M2.1 dynamic placement mount failed");
+                        ) {
+                            if let Some(ref bid) = rec_bid {
+                                let _ = attach_managed_dr_to_mounts(std::slice::from_mut(&mut cfg), &rec_spec, bid.generation, &bid.streams);
+                            }
+                            if let Err(e) = rec_dn.mount_ls(cfg, &rec_url).await {
+                                tracing::warn!(ls_id = %pl.ls_id, error = %e, "M2.1 dynamic placement mount failed");
+                            }
                         }
                     } else if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id))
                         && host.role() != simpledb_common::NodeRole::Primary
@@ -526,7 +614,7 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
 async fn run_router(a: RouterArgs) -> Result<()> {
     validate_router_args(&a)?;
     let tso_mode = match a.tso_endpoint { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
-    let distributed = a.distributed.then(|| DistributedConfig {
+    let mut distributed = a.distributed.then(|| DistributedConfig {
         enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, auto_split_threshold_bytes: a.auto_split_bytes, pitr_retention_secs: a.pitr_retention_secs,
         tso_mode, internal_auth_token: a.admin_token.clone(),..Default::default()
     });
@@ -535,6 +623,12 @@ async fn run_router(a: RouterArgs) -> Result<()> {
         let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
         let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
         ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
+        if persisted.spec.dr.mode == simpledb_common::dr::DrMode::Strict {
+            if let Some(ref mut d) = distributed {
+                d.dr_strict = true;
+                d.async_commit = false;
+            }
+        }
         let default_cell = persisted.spec.default_cell.clone();
         let mut ha_ec = base_ec.clone();
         ha_ec.cell_id = default_cell.clone();

@@ -2,7 +2,10 @@ use crate::lock_manager::{LockManager, LockMode};
 use crate::manager::{TxTrack, TxnManagerInner};
 use crate::write_buf::{TxnWriteBuffer, WriteSlot};
 use bytes::Bytes;
-use simpledb_common::{DbError, DbResult, IsolationLevel, Lsn, TenantId, TxId, now_unix_ms};
+use simpledb_common::{
+    ConflictRule, DbError, DbResult, IsolationLevel, IsolationPolicy, IsolationRules, Lsn, ReadKind,
+    ReadVersion, TenantId, TxId, now_unix_ms,
+};
 use simpledb_storage::{ScanPage, StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -41,7 +44,10 @@ macro_rules! tx_fns {
 pub struct Transaction {
     pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
     pub isolation: IsolationLevel, pub read_only: bool, pub write_buffer: TxnWriteBuffer, pub named_savepoints: Vec<(String, usize)>,
-    pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>, pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
+    pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>,
+    pub explicit_locks: HashMap<Bytes, (LockMode, Lsn)>,
+    explicit_lock_log: Vec<(Bytes, Option<(LockMode, Lsn)>)>,
+    pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
     pub created_at: Instant, pub last_active: Instant, pub terminated: bool, lock_wait_timeout: Duration,
     pub commit_receipt_id: Option<String>,
     pub(crate) snap_shard: usize, pub(crate) meta: Option<Arc<ActiveTxnMeta>>, pub(crate) auto_cleanup: Option<EphemeralCleanup>,
@@ -70,7 +76,7 @@ impl Transaction {
         }); Self {
             tx_id, tenant_id, owner_principal, read_ts,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
-            held_locks: HashMap::new(), lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
+            held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
             created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
         }
     }
@@ -78,7 +84,7 @@ impl Transaction {
     fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
         if k.is_empty() || self.write_buffer.contains_key(&k) { return; }
         match prev {
-            None if self.held_locks.remove(&k).is_some() => rel.push(k),
+            None if self.held_locks.remove(&k).is_some() => { self.explicit_locks.remove(&k); rel.push(k); }
             Some(pm) if self.held_locks.get(&k).copied() != Some(pm) => { self.held_locks.insert(k.clone(), pm); lm.downgrade(self.tx_id, &k, pm); }
             _ => {}
         }
@@ -132,18 +138,36 @@ impl Transaction {
             for e in self.lock_log.iter_mut().rev() { if m(&*e) { e.0 = Bytes::new(); if prev.is_some() { break; } } }
         }
     }
-    async fn acquire_and_check(
+    async fn check_write_conflict(
+        &self, eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, k: &Bytes, baseline_override: Option<Lsn>, is_write: bool,
+    ) -> DbResult<()> {
+        if self.write_buffer.contains_key(k) { return Ok(()); }
+        let policy = IsolationPolicy::new(self.isolation);
+        let baseline = match (policy.conflict_rule(), is_write) {
+            (ConflictRule::TransactionSnapshot, _) => self.read_ts,
+            (ConflictRule::TransactionOrLockedKey, true) => {
+                let exp = baseline_override.or_else(|| self.explicit_locks.get(k).map(|&(_, ts)| ts));
+                policy.first_write_conflict_ts(self.read_ts, self.read_ts, exp)
+            }
+            // Internal locking reads under RR/RC defer conflict check until write time (after WHERE recheck).
+            _ => return Ok(()),
+        };
+        let vis = eng.visible_lsn(); self.observe_read_ts(vis);
+        match sc.get_latest_commit_ts(k, vis).await {
+            Ok(Some(cts)) if cts > baseline => Err(DbError::WriteConflict(format!(
+                "concurrent write committed at lsn {cts} > baseline {baseline}"
+            ))),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    async fn acquire_and_check_inner(
         &mut self, eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode,
+        baseline_override: Option<Lsn>, is_write: bool,
     ) -> DbResult<()> {
         let prev = self.held_locks.get(&k).copied(); self.acquire_lock(lm, k.clone(), mode).await?;
-        let res = if self.isolation == IsolationLevel::StrictSnapshot && !self.write_buffer.contains_key(&k)
-        {
-            let vis = eng.visible_lsn(); self.observe_read_ts(vis); match sc.get_latest_commit_ts(&k, vis).await {
-                Ok(Some(cts)) if cts > self.read_ts => Err(DbError::WriteConflict(format!(
-                    "concurrent write committed at lsn {cts} > snapshot {}", self.read_ts
-                ))), Ok(_) => Ok(()), Err(e) => Err(e),
-            }
-        } else { Ok(()) }; if let Err(e) = res {
+        let res = self.check_write_conflict(eng, sc, &k, baseline_override, is_write).await;
+        if let Err(e) = res {
             if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {
                 self.erase_lock_log(&k, Some(prev)); let mut rel = Vec::new();
                 self.revert_lock_entry(lm, k, prev, &mut rel); if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
@@ -153,33 +177,85 @@ impl Transaction {
         }
         Ok(())
     }
+    async fn acquire_and_check(
+        &mut self, eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode,
+    ) -> DbResult<()> {
+        self.acquire_and_check_inner(eng, sc, lm, k, mode, None, false).await
+    }
     tx_fns! { self;
         fn sync_hints() => if let Some(ref m) = self.meta { m.held_locks_hint.store(self.held_locks.len(), AO::Relaxed); m.staged_writes_hint.store(self.write_buffer.len(), AO::Relaxed); };
         fn find_sp(name: &str) -> DbResult<usize> => { let l = name.to_ascii_lowercase(); self.named_savepoints.iter().rposition(|(n, _)| *n == l).ok_or_else(|| DbError::SavepointNotFound(name.into())) };
-        mut async fn stage(chk: Option<(&Arc<dyn StorageEngine>, &TenantScopedStorage)>, lm: &LockManager, k: Bytes, v: Option<Bytes>) -> DbResult<()> => { if self.read_only { return Err(DbError::ReadOnly); } match chk { Some((eng, sc)) => self.acquire_and_check(eng, sc, lm, k.clone(), LockMode::Exclusive).await?, None => self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await? } self.write_buffer.insert(k, v)?; self.sync_hints(); Ok(()) };
+        mut async fn stage(chk: Option<(&Arc<dyn StorageEngine>, &TenantScopedStorage)>, lm: &LockManager, k: Bytes, v: Option<Bytes>, baseline_override: Option<Lsn>) -> DbResult<()> => { if self.read_only { return Err(DbError::ReadOnly); } match chk { Some((eng, sc)) => self.acquire_and_check_inner(eng, sc, lm, k.clone(), LockMode::Exclusive, baseline_override, true).await?, None => self.acquire_lock(lm, k.clone(), LockMode::Exclusive).await? } self.write_buffer.insert(k, v)?; self.sync_hints(); Ok(()) };
+        pub fn explicit_lock_ts(k: &Bytes) -> Option<Lsn> => self.explicit_locks.get(k).map(|&(_, ts)| ts);
+        mut pub fn record_explicit_lock(k: Bytes, mode: LockMode, verified_ts: Lsn) => {
+            if !IsolationPolicy::new(self.isolation).allow_lock_refresh() || self.write_buffer.contains_key(&k) { return; }
+            let prev = self.explicit_locks.get(&k).copied();
+            let eff_mode = match prev { Some((LockMode::Exclusive, _)) => LockMode::Exclusive, _ => mode };
+            let eff_ts = prev.map_or(verified_ts, |(_, pts)| pts.max(verified_ts));
+            self.explicit_locks.insert(k.clone(), (eff_mode, eff_ts));
+            self.explicit_lock_log.push((k, prev));
+        };
+        pub fn explicit_lock_savepoint() -> usize => self.explicit_lock_log.len();
+        mut pub fn clear_statement_lock_logs() => { self.lock_log.clear(); self.explicit_lock_log.clear(); };
         static pub fn new(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, 16 << 20, None, true, 0);
         static pub fn new_with_spill(tx_id: TxId, tenant_id: TenantId, read_ts: Lsn, isolation: IsolationLevel, read_only: bool, lock_wait_timeout: Duration, spill_bytes: usize, spill_dir: Option<PathBuf>) -> Self => Self::new_internal(tx_id, tenant_id, String::new(), read_ts, isolation, read_only, lock_wait_timeout, spill_bytes, spill_dir, true, 0);
         pub(crate) fn track(interactive: bool) -> TxTrack => TxTrack(self.tenant_id, self.tx_id, self.read_ts, interactive, self.read_only, self.snap_shard);
         pub(crate) fn is_killed() -> bool => self.meta.as_ref().is_some_and(|m| m.kill_requested.load(AO::Acquire));
         mut pub(crate) fn mark_terminated() => { self.terminated = true; if let Some(ref m) = self.meta { m.terminated.store(true, AO::Release); } };
-        mut pub(crate) fn drain_held_locks() -> Vec<Bytes> => { self.lock_log.clear(); self.held_locks.drain().map(|(k, _)| k).collect() };
+        mut pub(crate) fn drain_held_locks() -> Vec<Bytes> => { self.lock_log.clear(); self.explicit_lock_log.clear(); self.explicit_locks.clear(); self.held_locks.drain().map(|(k, _)| k).collect() };
         mut pub fn touch() => { self.last_active = Instant::now(); if let Some(ref m) = self.meta { m.last_active_ms.store(now_unix_ms(), AO::Release); } };
         pub fn savepoint() -> usize => self.write_buffer.savepoint();
         pub fn lock_savepoint() -> usize => self.lock_log.len();
         pub fn named_savepoint_len() -> usize => self.named_savepoints.len();
         pub fn observe_read_ts(ts: Lsn) => { let _ = self.max_read_lsn.fetch_max(ts, AO::AcqRel); };
         pub fn max_observed_read_ts() -> Lsn => self.max_read_lsn.load(AO::Acquire);
-        mut pub fn begin_statement_snapshot(eng: &Arc<dyn StorageEngine>) -> Lsn => { let ts = if self.isolation == IsolationLevel::ReadCommitted { eng.visible_lsn() } else { self.read_ts }; self.stmt_read_ts = Some(ts); self.observe_read_ts(ts); ts };
+        mut pub fn begin_statement_snapshot(eng: &Arc<dyn StorageEngine>) -> Lsn => {
+            let ts = match IsolationPolicy::new(self.isolation).read_version(ReadKind::Snapshot) {
+                ReadVersion::StatementSnapshot | ReadVersion::Current => eng.visible_lsn(),
+                ReadVersion::TransactionSnapshot => self.read_ts,
+            };
+            self.stmt_read_ts = Some(ts); self.observe_read_ts(ts); ts
+        };
         mut pub fn clear_statement_snapshot() => { self.stmt_read_ts = None; };
         mut pub fn rollback_to(sp: usize) => { self.write_buffer.rollback_to(sp); self.named_savepoints.retain(|(_, p)| *p <= sp); self.sync_hints(); };
-        mut pub fn rollback_statement(write_sp: usize, lock_sp: usize, lm: &LockManager) => { self.rollback_to(write_sp); let mut rel = Vec::new(); while self.lock_log.len() > lock_sp { if let Some((k, prev)) = self.lock_log.pop() { self.revert_lock_entry(lm, k, prev, &mut rel); } } if !rel.is_empty() { lm.release_all(self.tx_id, &rel); } self.sync_hints(); };
+        mut pub fn rollback_statement(write_sp: usize, lock_sp: usize, lm: &LockManager) => {
+            self.rollback_to(write_sp); let mut rel = Vec::new();
+            while self.lock_log.len() > lock_sp { if let Some((k, prev)) = self.lock_log.pop() { self.revert_lock_entry(lm, k, prev, &mut rel); } }
+            if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
+            self.sync_hints();
+        };
+        mut pub fn rollback_statement_explicit(write_sp: usize, lock_sp: usize, exp_sp: usize, nsp: usize, lm: &LockManager) => {
+            self.named_savepoints.truncate(nsp);
+            while self.explicit_lock_log.len() > exp_sp {
+                if let Some((k, prev)) = self.explicit_lock_log.pop() {
+                    match prev {
+                        Some(p) => { self.explicit_locks.insert(k, p); }
+                        None => { self.explicit_locks.remove(&k); }
+                    }
+                }
+            }
+            self.rollback_statement(write_sp, lock_sp, lm);
+        };
         mut pub fn rollback_statement_with_savepoints(wsp: usize, lsp: usize, nsp: usize, lm: &LockManager) => { self.named_savepoints.truncate(nsp); self.rollback_statement(wsp, lsp, lm); };
         mut pub fn set_named_savepoint(name: String) => self.named_savepoints.push((name.to_ascii_lowercase(), self.write_buffer.savepoint()));
         mut pub fn rollback_to_named_savepoint(name: &str) -> DbResult<()> => { let i = self.find_sp(name)?; self.write_buffer.rollback_to(self.named_savepoints[i].1); self.named_savepoints.truncate(i + 1); self.sync_hints(); Ok(()) };
         mut pub fn release_named_savepoint(name: &str) -> DbResult<()> => { let i = self.find_sp(name)?; self.named_savepoints.truncate(i); Ok(()) };
-        pub fn effective_read_ts(eng: &Arc<dyn StorageEngine>) -> Lsn => { let ts = self.stmt_read_ts.unwrap_or_else(|| if self.isolation == IsolationLevel::ReadCommitted { eng.visible_lsn() } else { self.read_ts }); self.observe_read_ts(ts); ts };
-        pub fn dml_scan_ts(eng: &Arc<dyn StorageEngine>) -> Lsn => { let ts = if self.isolation == IsolationLevel::StrictSnapshot { self.read_ts } else { eng.visible_lsn() }; self.observe_read_ts(ts); ts };
-        mut pub fn unlock_provisional(lm: &LockManager, k: &Bytes) => if !self.write_buffer.contains_key(k) && self.held_locks.remove(k).is_some() { self.erase_lock_log(k, None); lm.release_all(self.tx_id, std::slice::from_ref(k)); self.sync_hints(); };
+        pub fn effective_read_ts(eng: &Arc<dyn StorageEngine>) -> Lsn => {
+            let ts = self.stmt_read_ts.unwrap_or_else(|| match IsolationPolicy::new(self.isolation).read_version(ReadKind::Snapshot) {
+                ReadVersion::StatementSnapshot | ReadVersion::Current => eng.visible_lsn(),
+                ReadVersion::TransactionSnapshot => self.read_ts,
+            });
+            self.observe_read_ts(ts); ts
+        };
+        pub fn dml_scan_ts(eng: &Arc<dyn StorageEngine>) -> Lsn => {
+            let ts = match IsolationPolicy::new(self.isolation).read_version(ReadKind::Dml) {
+                ReadVersion::TransactionSnapshot => self.read_ts,
+                ReadVersion::StatementSnapshot => self.stmt_read_ts.unwrap_or_else(|| eng.visible_lsn()),
+                ReadVersion::Current => eng.visible_lsn(),
+            };
+            self.observe_read_ts(ts); ts
+        };
+        mut pub fn unlock_provisional(lm: &LockManager, k: &Bytes) => if !self.write_buffer.contains_key(k) && self.held_locks.remove(k).is_some() { self.explicit_locks.remove(k); self.erase_lock_log(k, None); lm.release_all(self.tx_id, std::slice::from_ref(k)); self.sync_hints(); };
         pub fn into_write_ops() -> DbResult<Vec<WriteOp>> => self.write_buffer.into_write_ops();
         mut pub fn take_write_op_stream() -> WriteOpStream => std::mem::replace(&mut self.write_buffer, TxnWriteBuffer::new(self.tx_id, 16 << 20, None)).into_write_op_stream();
         pub async fn get_at(sc: &TenantScopedStorage, k: &[u8], ts: Lsn) -> DbResult<Option<Bytes>> => { self.observe_read_ts(ts); if let Some(b) = self.write_buffer.get(k)? { return Ok(b); } sc.get(k, ts).await };
@@ -190,11 +266,50 @@ impl Transaction {
         pub async fn scan_at_budgeted(sc: &TenantScopedStorage, s: &[u8], e: &[u8], ts: Lsn, max_rows: usize, max_bytes: usize) -> DbResult<ScanPage> => self.scan_merged(sc, s, e, ts, max_rows, max_bytes, false).await;
         pub async fn scan_snapshot(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, s: &[u8], e: &[u8]) -> DbResult<Vec<(Bytes, Bytes)>> => self.scan_at(sc, s, e, self.effective_read_ts(eng)).await;
         mut pub async fn acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<()> => { if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); } let prev = self.held_locks.get(&k).copied(); if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(()); } lm.lock_cancellable(self.tx_id, k.clone(), mode, self.lock_wait_timeout, self.meta.as_deref().map(|m| &m.kill_requested)).await?; self.held_locks.insert(k.clone(), mode); self.lock_log.push((k, prev)); self.sync_hints(); Ok(()) };
-        mut pub async fn lock_and_get_latest(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<Bytes>> => { self.acquire_and_check(eng, sc, lm, k.clone(), mode).await?; if let Some(b) = self.write_buffer.get(&k)? { return Ok(b); } sc.get(&k, self.dml_scan_ts(eng)).await };
+        mut pub fn try_acquire_lock(lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<bool> => { if self.is_killed() { return Err(DbError::TransactionNotFound(self.tx_id.to_string())); } let prev = self.held_locks.get(&k).copied(); if prev.is_some_and(|h| h == LockMode::Exclusive || h == mode) { return Ok(true); } if !lm.try_lock(self.tx_id, k.clone(), mode) { return Ok(false); } self.held_locks.insert(k.clone(), mode); self.lock_log.push((k, prev)); self.sync_hints(); Ok(true) };
+        mut pub async fn lock_and_get_latest_with_ts(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<(Option<Bytes>, Lsn)> => {
+            self.acquire_and_check(eng, sc, lm, k.clone(), mode).await?;
+            let read_ts = self.dml_scan_ts(eng);
+            if let Some(b) = self.write_buffer.get(&k)? { return Ok((b, read_ts)); }
+            Ok((sc.get(&k, read_ts).await?, read_ts))
+        };
+        mut pub async fn lock_and_get_latest(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<Bytes>> => Ok(self.lock_and_get_latest_with_ts(eng, sc, lm, k, mode).await?.0);
+        mut pub async fn explicit_lock_and_get(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<Bytes>> => {
+            let (v, ts) = self.lock_and_get_latest_with_ts(eng, sc, lm, k.clone(), mode).await?;
+            if v.is_some() { self.record_explicit_lock(k, mode, ts); }
+            Ok(v)
+        };
         mut pub async fn lock_and_get_latest_provisional(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<(Option<Bytes>, bool)> => { let newly = !self.held_locks.contains_key(&k) && !self.write_buffer.contains_key(&k); Ok((self.lock_and_get_latest(eng, sc, lm, k, mode).await?, newly)) };
-        mut pub async fn put_metadata_unchecked(lm: &LockManager, k: Bytes, v: Bytes) -> DbResult<()> => self.stage(None, lm, k, Some(v)).await;
-        mut pub async fn delete_metadata_unchecked(lm: &LockManager, k: Bytes) -> DbResult<()> => self.stage(None, lm, k, None).await;
-        mut pub async fn put(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, v: Bytes) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, Some(v)).await;
-        mut pub async fn delete(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, None).await;
+        mut pub async fn lock_and_get_latest_provisional_with_ts(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<(Option<Bytes>, Lsn, bool)> => {
+            let newly = !self.held_locks.contains_key(&k) && !self.write_buffer.contains_key(&k);
+            let (v, ts) = self.lock_and_get_latest_with_ts(eng, sc, lm, k, mode).await?;
+            Ok((v, ts, newly))
+        };
+        mut pub async fn try_lock_and_get_latest_provisional_with_ts(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<(Option<Bytes>, Lsn, bool)>> => {
+            let prev = self.held_locks.get(&k).copied();
+            let newly = prev.is_none() && !self.write_buffer.contains_key(&k);
+            if !self.try_acquire_lock(lm, k.clone(), mode)? { return Ok(None); }
+            let res = self.check_write_conflict(eng, sc, &k, None, false).await;
+            if let Err(e) = res {
+                if prev.is_none_or(|p| p != mode && p != LockMode::Exclusive) {
+                    self.erase_lock_log(&k, Some(prev)); let mut rel = Vec::new();
+                    self.revert_lock_entry(lm, k, prev, &mut rel); if !rel.is_empty() { lm.release_all(self.tx_id, &rel); }
+                    self.sync_hints();
+                }
+                return Err(e);
+            }
+            let read_ts = self.dml_scan_ts(eng);
+            let val = if let Some(b) = self.write_buffer.get(&k)? { b } else { sc.get(&k, read_ts).await? };
+            Ok(Some((val, read_ts, newly)))
+        };
+        mut pub async fn try_lock_and_get_latest_provisional(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, mode: LockMode) -> DbResult<Option<(Option<Bytes>, bool)>> => {
+            Ok(self.try_lock_and_get_latest_provisional_with_ts(eng, sc, lm, k, mode).await?.map(|(v, _, n)| (v, n)))
+        };
+        mut pub async fn put_metadata_unchecked(lm: &LockManager, k: Bytes, v: Bytes) -> DbResult<()> => self.stage(None, lm, k, Some(v), None).await;
+        mut pub async fn delete_metadata_unchecked(lm: &LockManager, k: Bytes) -> DbResult<()> => self.stage(None, lm, k, None, None).await;
+        mut pub async fn put(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, v: Bytes) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, Some(v), None).await;
+        mut pub async fn put_with_baseline(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, v: Bytes, baseline: Option<Lsn>) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, Some(v), baseline).await;
+        mut pub async fn delete(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, None, None).await;
+        mut pub async fn delete_with_baseline(eng: &Arc<dyn StorageEngine>, sc: &TenantScopedStorage, lm: &LockManager, k: Bytes, baseline: Option<Lsn>) -> DbResult<()> => self.stage(Some((eng, sc)), lm, k, None, baseline).await;
     }
 }

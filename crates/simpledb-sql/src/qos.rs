@@ -123,4 +123,8 @@ pub fn approx_row_bytes(row: &[Datum]) -> u64 {
         _ => n,
     })
 }
-tokio::task_local! { pub(crate) static STATEMENT_MICROS: i64; }
+tokio::task_local! {
+    pub(crate) static STATEMENT_MICROS: i64;
+    pub(crate) static CURRENT_DATABASE: String;
+    pub(crate) static SCRIPT_LAST_INSERT_ID: Arc<AtomicU64>;
+}

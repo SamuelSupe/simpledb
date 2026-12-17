@@ -97,7 +97,7 @@ impl Job {
                 sem!(if !ok, "online index build aborted: schema changed on '{t}'");
                 let qos = QueryQos::new(&self.1, Duration::from_secs(300), self.5.clone()); let ctx = ExecCtx {
                     engine: eng, scoped: &ss, lock_mgr: lm, catalog: cat, tenants: ten, tenant: &self.1, database: d, snapshot_lsn: tx.read_ts,
-                    is_as_of: false, blob_inline_threshold: self.0.2, inverted_index_hint: false, view_depth: 0,
+                    is_as_of: false, blob_inline_threshold: self.0.2, inverted_index_hint: false, dml_ignore: false, view_depth: 0,
                     trigger_depth: 0, query_depth: 0, qos: &qos, auto_analyze: None,
                 }; for (rk, _) in &raw {
                     if cnt & 63 == 0 { qos.check_deadline()?; self.chk_cancel()?; }

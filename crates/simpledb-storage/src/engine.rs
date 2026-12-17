@@ -1293,6 +1293,7 @@ impl PrimaryStorage {
             bail_if!(cfg.local_append_wal && (term != 0 || lid.is_some() || !obj), sto("local append WAL requires a private primary without HA or etcd"));
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
+            attach_dr_committer(&cfg, &meta)?;
             Self::open_with_backends_and_hooks(cfg, store, meta, term, lid, hooks, None).await
         }
         /// Expose the underlying `TieredCache` so sibling shards or warm demotion can share L1/L2 cache.
@@ -2011,6 +2012,7 @@ impl ReplicaStorage {
         pub async fn open_with_hooks(cfg: StorageConfig, hooks: StorageRuntimeHooks) -> R<Arc<Self>> {
             bail_if!(cfg.local_append_wal, sto("local append WAL requires a private primary")); let store = Osc::new(&cfg.object_store)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
+            attach_dr_committer(&cfg, &meta)?;
             Self::open_with_backends_and_hooks(cfg, store, meta, hooks).await
         }
         pub fn tiered_cache(&self) -> Tc { self.core.cache.clone() }
@@ -2023,6 +2025,7 @@ impl ReplicaStorage {
         pub async fn promote_in_place_with_hooks(&self, cfg: StorageConfig, term: u64, lid: Option<i64>, hooks: StorageRuntimeHooks) -> R<Arc<PrimaryStorage>> {
             let store = Osc::open(&cfg.object_store, cfg.local_append_wal)?;
             let meta = build_metadata_backend(&cfg.coordinator, store.clone()).await?;
+            attach_dr_committer(&cfg, &meta)?;
             self.promote_in_place_with_backends_and_hooks(cfg, store, meta, term, lid, hooks).await
         }
         pub fn stop_background_sync(&self) { let _ = self.shutdown_tx.send(true); }
@@ -2248,4 +2251,17 @@ impl_storage_engine! {
             self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)))
         }
     }
+}
+
+fn attach_dr_committer(cfg: &StorageConfig, meta: &Arc<dyn Mcb>) -> R<()> {
+    let Some(ref dr) = cfg.dr else { return Ok(()); };
+    if dr.mode == simpledb_common::dr::DrMode::Off { return Ok(()); }
+    let dr_store = Osc::new(&dr.recovery_root)?;
+    meta.configure_dr(crate::dr::DrStreamCommitter::new(
+        dr_store,
+        dr.ls_id.clone(),
+        dr.ls_uuid,
+        dr.generation,
+        dr.mode,
+    ))
 }

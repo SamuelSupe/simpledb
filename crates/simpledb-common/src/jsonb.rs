@@ -19,7 +19,7 @@ pub struct SemanticJsonbRef<'a>(pub JsonbRef<'a>);
 impl_ord_by!(SemanticJsonbRef<'_>, |a, b| a.0.cmp_json(&b.0));
 impl Hash for SemanticJsonbRef<'_> { fn hash<H: Hasher>(&self, s: &mut H) { self.0.hash_semantic(s); } }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject }
+pub enum PathSegment { Field(String), Index(usize), WildcardArray, WildcardObject, LastIndex(usize), DoubleStar }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JsonPath { pub raw: String, pub segments: Vec<PathSegment>, pub has_wildcard: bool }
 def_fns! {
@@ -65,7 +65,7 @@ fn parse_quoted_key(s: &str, i: &mut usize) -> Result<String, &'static str> {
 }
 impl JsonPath {
     def_fns! {
-        pub fn normalized_inverted_path(&self) -> String { let mut out = String::from("$"); for seg in &self.segments { match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*") } } out }
+        pub fn normalized_inverted_path(&self) -> String { let mut out = String::from("$"); for seg in &self.segments { match seg { PathSegment::Field(k) => push_escaped_path_key(&mut out, k), PathSegment::Index(_) | PathSegment::WildcardArray | PathSegment::LastIndex(_) => out.push_str("[*]"), PathSegment::WildcardObject => out.push_str(".*"), PathSegment::DoubleStar => out.push_str("**") } } out }
     }
     pub fn parse(raw: &str) -> DbResult<Self> {
         let (s, bad) = (raw.trim(), |m: &str| { DbError::InvalidJson(format!("{m}: {raw}")) });
@@ -75,17 +75,41 @@ impl JsonPath {
                 b'.' => {
                     i += 1; match bytes.get(i).copied().ok_or_else(|| bad("trailing '.' in JSON path"))?
                     {
+                        b'*' if bytes.get(i..i + 2) == Some(b"**") => {
+                            i += 2;
+                            ensure!(bytes.get(i).is_some_and(|&c| c == b'.' || c == b'[') => bad("'**' must be followed by '.' or '['"));
+                            has_wildcard = true;
+                            PathSegment::DoubleStar
+                        }
                         b'*' => { (has_wildcard, i) = (true, i + 1); PathSegment::WildcardObject }
                         b'"' => PathSegment::Field(parse_quoted_key(s, &mut i).map_err(bad)?), _ => {
-                            let end = i + s[i..].find(['.', '[']).unwrap_or(s.len() - i); ensure!(end > i => bad("empty field segment in JSON path"));
+                            let end = i + s[i..].find(['.', '[', '*']).unwrap_or(s.len() - i); ensure!(end > i => bad("empty field segment in JSON path"));
                             let f = s[i..end].into(); i = end; PathSegment::Field(f)
                         }
                     }
                 }
+                b'*' if bytes.get(i..i + 2) == Some(b"**") => {
+                    i += 2;
+                    ensure!(bytes.get(i).is_some_and(|&c| c == b'.' || c == b'[') => bad("'**' must be followed by '.' or '['"));
+                    has_wildcard = true;
+                    PathSegment::DoubleStar
+                }
                 b'[' => {
                     let st = i + 1; let rel = s[st..].find(']').ok_or_else(|| bad("unclosed '[' in JSON path"))?;
                     let inn = s[st..st + rel].trim(); i = st + rel + 1;
-                    if inn == "*" { has_wildcard = true; PathSegment::WildcardArray } else { let e = |_| bad(&format!("invalid array index '{inn}'")); PathSegment::Index(inn.parse().map_err(e)?) }
+                    if inn == "*" {
+                        has_wildcard = true; PathSegment::WildcardArray
+                    } else if inn.eq_ignore_ascii_case("last") {
+                        PathSegment::LastIndex(0)
+                    } else if let Some(rest) = inn.get(..4).filter(|p| p.eq_ignore_ascii_case("last")).and_then(|_| inn.get(4..)) {
+                        let rest = rest.trim_start();
+                        let num = rest.strip_prefix('-').ok_or_else(|| bad(&format!("invalid array index '{inn}'")))?.trim();
+                        let off: usize = num.parse().map_err(|_| bad(&format!("invalid array index '{inn}'")))?;
+                        PathSegment::LastIndex(off)
+                    } else {
+                        let e = |_| bad(&format!("invalid array index '{inn}'"));
+                        PathSegment::Index(inn.parse().map_err(e)?)
+                    }
                 }
                 o => { return Err(bad(&format!("unexpected char '{}' in JSON path", o as char))); }
             }; segments.push(seg);
@@ -179,7 +203,8 @@ impl<'a> JsonbRef<'a> {
         pub fn json_length(&self) -> usize { self.array_len().or_else(|| self.object_len()).unwrap_or(1) }
         pub fn json_depth(&self) -> usize { match self.tag() { TAG_ARRAY => 1 + self.array_iter().map(|e| e.json_depth()).max().unwrap_or(0), TAG_OBJECT => 1 + self.object_iter().map(|(_, v)| v.json_depth()).max().unwrap_or(0), _ => 1 } }
         pub fn get_field(&self, key: &str) -> Option<JsonbRef<'a>> { let (s, c) = self.container(TAG_OBJECT)?; let (t, mut lo, mut hi) = (key.as_bytes(), 0, c); while lo < hi { let m = lo + (hi - lo) / 2; match object_key_at(s, m).cmp(t) { Ordering::Equal => return Some(decode_val_entry(s, 9 + c * 8 + m * 5)), Ordering::Less => lo = m + 1, Ordering::Greater => hi = m } } None }
-        pub fn get_by_simple_path(&self, p: &JsonPath) -> Option<JsonbRef<'a>> { (!p.has_wildcard).then(|| p.segments.iter().try_fold(*self, |c, s| match s { PathSegment::Field(k) => c.get_field(k), PathSegment::Index(i) => c.get_index(*i), _ => None }))? }
+        #[inline] pub fn get_last_index(&self, off: usize) -> Option<JsonbRef<'a>> { let (s, c) = self.container(TAG_ARRAY)?; (c > off).then(|| decode_val_entry(s, 9 + (c - 1 - off) * 5)) }
+        pub fn get_by_simple_path(&self, p: &JsonPath) -> Option<JsonbRef<'a>> { (!p.has_wildcard).then(|| p.segments.iter().try_fold(*self, |c, s| match s { PathSegment::Field(k) => c.get_field(k), PathSegment::Index(i) => c.get_index(*i), PathSegment::LastIndex(o) => c.get_last_index(*o), _ => None }))? }
         pub fn extract_path(&self, p: &JsonPath) -> Option<Jsonb> { if !p.has_wildcard { return self.get_by_simple_path(p).map(|r| r.to_owned_jsonb()); } let mut m = Vec::new(); collect_matches(*self, &p.segments, &mut m); (!m.is_empty()).then(|| build_jsonb(TAG_ARRAY, m.iter().map(|&r| ("", r)))) }
         pub fn try_extract_path(&self, p: &JsonPath) -> DbResult<Option<Jsonb>> { let Some(o) = self.extract_path(p) else { return Ok(None); }; ensure!(!p.has_wildcard || o.as_ref().json_depth() <= MAX_JSONB_DEPTH + 1 => depth_err()); Ok(Some(o)) }
         pub fn to_owned_jsonb(&self) -> Jsonb { match self { Self::InlineNull | Self::InlineFalse | Self::InlineTrue => Jsonb(Bytes::from_static(&STATIC_TAGS[self.tag() as usize..][..1])), Self::Slice(s) => Jsonb(Bytes::copy_from_slice(&s[..node_len(s)])), Self::InlineInt32(v) => { let b = v.to_le_bytes(); Jsonb(Bytes::copy_from_slice(&[TAG_INT32, b[0], b[1], b[2], b[3]])) } } }
@@ -331,7 +356,16 @@ fn encode_canonical_key_ref(r: JsonbRef<'_>, out: &mut BytesMut, inl: bool) -> O
 fn collect_matches<'a>(cur: JsonbRef<'a>, segs: &[PathSegment], out: &mut Vec<JsonbRef<'a>>) {
     let Some((first, rest)) = segs.split_first() else { return out.push(cur); }; let mut go = |n| collect_matches(n, rest, out); match first {
         PathSegment::Field(k) => cur.get_field(k).into_iter().for_each(go), PathSegment::Index(i) => cur.get_index(*i).into_iter().for_each(go),
+        PathSegment::LastIndex(o) => cur.get_last_index(*o).into_iter().for_each(go),
         PathSegment::WildcardArray => cur.array_iter().for_each(go), PathSegment::WildcardObject => cur.object_iter().for_each(|(_, v)| go(v)),
+        PathSegment::DoubleStar => {
+            collect_matches(cur, rest, out);
+            match cur.tag() {
+                TAG_OBJECT => cur.object_iter().for_each(|(_, v)| collect_matches(v, segs, out)),
+                TAG_ARRAY => cur.array_iter().for_each(|e| collect_matches(e, segs, out)),
+                _ => {}
+            }
+        }
     }
 }
 fn merge_sorted_objects<'a, E>(
@@ -448,6 +482,18 @@ fn modify_jsonb(cur: JsonbRef<'_>, segs: &[PathSegment], nv: Option<JsonbRef<'_>
                     _ => return None,
                 }
             } else { es[*idx] = RawNode::O(modify_jsonb(es.get(*idx)?.as_ref(), rest, nv, mode)?); }
+            Some(build_jsonb(TAG_ARRAY, es.iter().map(|v| ("", v.as_ref()))))
+        }
+        (TAG_ARRAY, PathSegment::LastIndex(off)) => {
+            let mut es: Vec<_> = cur.array_iter().map(RawNode::B).collect();
+            let idx = es.len().checked_sub(1)?.checked_sub(*off)?;
+            if leaf {
+                match mode {
+                    Mode::Set | Mode::Replace => es[idx] = RawNode::B(nv?),
+                    Mode::Remove => { es.remove(idx); }
+                    _ => return None,
+                }
+            } else { es[idx] = RawNode::O(modify_jsonb(es[idx].as_ref(), rest, nv, mode)?); }
             Some(build_jsonb(TAG_ARRAY, es.iter().map(|v| ("", v.as_ref()))))
         }
         _ => None,

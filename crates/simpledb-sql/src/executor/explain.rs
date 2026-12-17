@@ -13,6 +13,7 @@ pub(super) type ExpJoin<'a> = (ExpRight<'a>, Option<Jk>, Option<&'a E>);
 pub(super) type ExpSel<'a> = (&'a Query, &'a Select, &'a [String]);
 pub(super) type ApIn<'a> = (Option<&'a str>, Option<&'a E>, ColSet<'a>);
 pub(super) type Flags4 = (bool, bool, bool, bool);
+pub(super) enum ExplainFmt { Traditional, Json, Tree, Analyze }
 #[derive(Default)]
 pub(super) struct ExplainState {
     plan: Vec<String>, pkeys: Vec<String>, extra: Vec<String>, sel_type: String,
@@ -92,6 +93,9 @@ impl ExplainState {
                 } else {
                     let mut exp_state: Option<ExpLeft> = None; if unqual && ctes.iter().any(|c| eq_ci(c, &tname)) {
                         self.acc_type = "CTE".into(); self.plan.push(format!("CteScan({tname})"));
+                    } else if let Some((ts, trows)) = crate::session::get_temp_table(&first_db, &tname) {
+                        self.acc_type = "ALL".into(); self.est_rows = trows.len().max(1) as u64;
+                        self.plan.push(format!("TempTableScan({})", ts.name));
                     } else if let Some(s) = ctx.table_arc_at(&first_db, &tname, tx).await? {
                         let t_sc = table_scope(&s, talias.as_deref()); let nd = collect_referenced_col_ids(&s, &refs, star);
                         let (eff_rel, flt) = (talias.as_deref().unwrap_or(&s.name), sel.selection.as_ref());
@@ -193,37 +197,70 @@ fns! {
     }
 }
 afns! {
-    pub(super) async fn execute_explain(ctx: &Ctx<'_>, tx: OptTx<'_>, is_json: bool, stmt: Stmt) -> Res<Out> {
+    pub(super) async fn execute_explain(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, fmt: ExplainFmt, stmt: Stmt) -> Res<Out> {
         let mut st = ExplainState { sel_type: "SIMPLE".into(), acc_type: "ALL".into(), ..Default::default() };
-        let (mut cte_names, mut flags) = (Vec::new(), (false, false, false, false)); match stmt {
+        let (mut cte_names, mut flags) = (Vec::new(), (false, false, false, false)); match &stmt {
             Stmt::Query(q) => {
-                check_exp_q(ctx, &q, &HashSet::new())?; if let Some(w) = &q.with {
+                check_exp_q(ctx, q, &HashSet::new())?; if let Some(w) = &q.with {
                     if w.recursive { st.sel_type = "RECURSIVE_CTE".into(); }
                     cte_names = w.cte_tables.iter().map(|c| ident_name(&c.alias.name)).collect();
                     st.plan.push(format!("WithCTE({})", cte_names.join(", ")));
                 }
                 match &*q.body {
-                    Se::Select(sel) => flags = st.plan_select(ctx, tx, (&q, sel, &cte_names)).await?,
+                    Se::Select(sel) => flags = st.plan_select(ctx, tx.as_deref(), (q, sel, &cte_names)).await?,
                     Se::SetOperation { op, .. } => { st.sel_type = uc(&format!("{op:?}")); st.plan.push(format!("SetOperation({op:?})")); }
                     _ => st.plan.push("Query".into()),
                 }
             }
             other => st.plan.push(format!("DirectExecution({other})")),
         }
-        let ((has_win, has_agg, has_sort, has_lim), plan_str, extra_str) = (flags, st.plan.join(" -> "), st.extra.join("; ")); if is_json {
-            let j = serde_json::json!({
-                "query_block": {
-                    "select_type": st.sel_type, "table": st.tbl, "access_type": st.acc_type,
-                    "possible_keys": st.pkeys, "key": st.used_key, "rows": st.est_rows,
-                    "cost": (st.est_cost * 100.0).round() / 100.0, "used_stats": st.used_stats,
-                    "plan": plan_str, "ctes": cte_names, "has_window": has_win, "has_aggregate": has_agg, "has_sort": has_sort, "has_limit": has_lim,
-                    "pruned_blobs": st.pruned, "extra": extra_str
+        let ((has_win, has_agg, has_sort, has_lim), plan_str, extra_str) = (flags, st.plan.join(" -> "), st.extra.join("; "));
+        let cost = (st.est_cost * 100.0).round() / 100.0;
+        match fmt {
+            ExplainFmt::Json => {
+                let j = serde_json::json!({
+                    "query_block": {
+                        "select_type": st.sel_type, "table": st.tbl, "access_type": st.acc_type,
+                        "possible_keys": st.pkeys, "key": st.used_key, "rows": st.est_rows,
+                        "cost": cost, "used_stats": st.used_stats,
+                        "plan": plan_str, "ctes": cte_names, "has_window": has_win, "has_aggregate": has_agg, "has_sort": has_sort, "has_limit": has_lim,
+                        "pruned_blobs": st.pruned, "extra": extra_str
+                    }
+                }); let row = vec![vec![D::Jsonb(Jsonb::from_serde_value(&j))]];
+                Ok(simple_rows_out(vec![("EXPLAIN", "JSON")], row, ctx.snapshot_lsn))
+            }
+            ExplainFmt::Tree | ExplainFmt::Analyze => {
+                let actual = if matches!(fmt, ExplainFmt::Analyze) {
+                    let Stmt::Query(q) = stmt else {
+                        return Err(unsup!("EXPLAIN ANALYZE only supports SELECT queries"));
+                    };
+                    let t0 = std::time::Instant::now();
+                    let qout = Box::pin(exec_query((ctx, tx.as_deref_mut(), &CteMap::new()), *q)).await?;
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    Some((ms, qout.out.rows.len()))
+                } else { None };
+                let mut lines = Vec::with_capacity(st.plan.len());
+                for (depth, op) in st.plan.iter().rev().enumerate() {
+                    let indent = "    ".repeat(depth);
+                    let stats = if depth == 0 {
+                        if let Some((ms, rows)) = actual {
+                            format!("  (cost={cost:.2} rows={}) (actual time={ms:.3}..{ms:.3} rows={rows} loops=1)", st.est_rows)
+                        } else {
+                            format!("  (cost={cost:.2} rows={})", st.est_rows)
+                        }
+                    } else if depth + 1 == st.plan.len() {
+                        format!("  (cost={cost:.2} rows={})", st.est_rows)
+                    } else { String::new() };
+                    lines.push(format!("{indent}-> {op}{stats}"));
                 }
-            }); let row = vec![vec![D::Jsonb(Jsonb::from_serde_value(&j))]];
-            return Ok(simple_rows_out(vec![("EXPLAIN", "JSON")], row, ctx.snapshot_lsn));
+                let tree = lines.join("\n");
+                Ok(show_out("EXPLAIN:TEXT", vec![vec![dstr(tree)]], ctx.snapshot_lsn))
+            }
+            ExplainFmt::Traditional => {
+                let pk_val = if !st.pkeys.is_empty() { dstr(st.pkeys.join(",")) } else { D::Null }; let row = vec![
+                    dstr(plan_str), dstr(st.sel_type), dstr(st.tbl), dstr(st.acc_type), pk_val, st.used_key.map_or(D::Null, dstr), dstr(extra_str),
+                ]; Ok(show_out("Plan:TEXT select_type table type possible_keys key Extra", vec![row], ctx.snapshot_lsn))
+            }
         }
-        let pk_val = if !st.pkeys.is_empty() { dstr(st.pkeys.join(",")) } else { D::Null }; let row = vec![
-            dstr(plan_str), dstr(st.sel_type), dstr(st.tbl), dstr(st.acc_type), pk_val, st.used_key.map_or(D::Null, dstr), dstr(extra_str),
-        ]; Ok(show_out("Plan:TEXT select_type table type possible_keys key Extra", vec![row], ctx.snapshot_lsn))
     }
 }
