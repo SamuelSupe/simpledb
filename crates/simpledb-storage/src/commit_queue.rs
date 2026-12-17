@@ -11,10 +11,14 @@ def_struct! {
         pub encode_us_total: u64, pub persist_us_total: u64, pub persisted_batches_total: u64,
         pub voter_collect_total: u64, pub voter_collect_us_total: u64,
         pub sync_confirmed_total: u64, pub durability_waits_total: u64, pub durability_wait_us_total: u64,
+        /// W0 confirm-latency breakdown & W1/W3 pipelining/throttling telemetry.
+        pub prestage_hits_total: u64, pub prestage_fallbacks_total: u64,
+        pub quorum_confirm_us_total: u64, pub quorum_confirm_count: u64, pub quorum_confirm_ewma_us: u64,
+        pub post_quorum_publish_us_total: u64, pub pipelined_batches_total: u64, pub io_throttle_active_total: u64,
     }
     #[derive(Default)]
     struct Pending(usize, u64, usize, HashMap<TenantId, usize>, BTreeMap<Instant, usize>);
-    pub(crate) struct CommitQueue(usize, usize, usize, Option<Duration>, Mutex<Pending>, tokio::sync::Notify, [AtomicU64; 10]);
+    pub(crate) struct CommitQueue(usize, usize, usize, Option<Duration>, Mutex<Pending>, tokio::sync::Notify, [AtomicU64; 17]);
 }
 impl CommitQueue {
     def_fns! {
@@ -22,12 +26,31 @@ impl CommitQueue {
             Arc::new(Self(
                 c.wal_max_pending_transactions.max(1), c.wal_max_pending_bytes.max(1),
                 c.wal_max_pending_tenant_bytes.max(1), (c.wal_max_pending_age_ms > 0).then(|| ms(c.wal_max_pending_age_ms)),
-                Mutex::default(), tokio::sync::Notify::new(), [0; 10].map(AtomicU64::new),
+                Mutex::default(), tokio::sync::Notify::new(), [0; 17].map(AtomicU64::new),
             ))
         }
         fn inc(&self, i: usize, v: u64) { self.6[i].fetch_add(v, RLX); }
         pub(crate) fn record_encode(&self, s: Instant) { self.inc(2, s.elapsed().as_micros() as u64); }
-        pub(crate) fn record_persist(&self, s: Instant, ok: bool) { self.inc(3, s.elapsed().as_micros() as u64); self.inc(4, u64::from(ok)); }
+        pub(crate) fn record_persist(&self, s: Instant, ok: bool) {
+            let us = s.elapsed().as_micros() as u64;
+            self.inc(3, us);
+            self.inc(4, u64::from(ok));
+            if ok {
+                self.inc(12, us);
+                self.inc(13, 1);
+                let _ = self.6[14].try_update(RLX, RLX, |cur| {
+                    let next = if cur == 0 { us } else { (cur.saturating_mul(7).saturating_add(us)) / 8 };
+                    Some(next)
+                });
+            }
+        }
+        pub(crate) fn record_prestage(&self, hit: bool) { self.inc(if hit { 10 } else { 11 }, 1); }
+        pub(crate) fn record_post_quorum_publish(&self, s: Instant) { self.inc(15, s.elapsed().as_micros() as u64); }
+        pub(crate) fn record_pipelined_batch(&self) { self.inc(16, 1); }
+        pub(crate) fn quorum_confirm_ewma_us(&self) -> u64 { self.6[14].load(RLX) }
+        pub(crate) fn oldest_pending_us(&self) -> u64 {
+            self.4.lock().4.first_key_value().map_or(0, |(t, _)| t.elapsed().as_micros() as u64)
+        }
         pub(crate) fn record_sync_confirmed(&self, n: usize) { self.inc(5, n as u64); }
         pub(crate) fn record_voter_collect(&self, elapsed: Duration) { self.inc(8, 1); self.inc(9, elapsed.as_micros() as u64); }
         pub(crate) fn record_durability_wait(&self, s: Instant) { self.inc(6, 1); self.inc(7, s.elapsed().as_micros() as u64); }
@@ -38,6 +61,9 @@ impl CommitQueue {
                 rejected_total: g(0), rejected_oldest_age_total: p.1, queue_us_total: g(1),
                 encode_us_total: g(2), persist_us_total: g(3), persisted_batches_total: g(4), voter_collect_total: g(8), voter_collect_us_total: g(9),
                 sync_confirmed_total: g(5), durability_waits_total: g(6), durability_wait_us_total: g(7),
+                prestage_hits_total: g(10), prestage_fallbacks_total: g(11),
+                quorum_confirm_us_total: g(12), quorum_confirm_count: g(13), quorum_confirm_ewma_us: g(14),
+                post_quorum_publish_us_total: g(15), pipelined_batches_total: g(16), io_throttle_active_total: 0,
             }
         }
         pub(crate) async fn wait_for_progress(&self) {

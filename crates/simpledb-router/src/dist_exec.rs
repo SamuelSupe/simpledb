@@ -62,7 +62,10 @@ fns! {
                 if let Some(rm) = right_meta { chk(&rm.db_name, &rm.schema.name, Privilege::Select) }
                 else if let Some((rdb, rtbl)) = right_unpart { chk(rdb, rtbl, Privilege::Select) } else { Ok(()) }
             }
-            DistributedPlan::ExplainDistributed { referenced_tables, .. } => referenced_tables.iter().try_for_each(|(db, tbl)| chk(db, tbl, Privilege::Select)),
+            DistributedPlan::ExplainDistributed { referenced_tables, .. }
+            | DistributedPlan::Relational { referenced_tables, .. } => {
+                referenced_tables.iter().try_for_each(|(db, tbl)| chk(db, tbl, Privilege::Select))
+            }
         }
     }
     fn esc_id(s: &str) -> String { s.replace('`', "``") }
@@ -206,7 +209,8 @@ impl DistributedRuntime {
                 }
                 DistributedPlan::ShowPartitions { .. } | DistributedPlan::DistributedSelect { .. } |
                 DistributedPlan::DistributedWindow { .. } | DistributedPlan::TwoStageAgg { .. } |
-                DistributedPlan::DistributedJoin { .. } | DistributedPlan::ExplainDistributed { .. } => {}
+                DistributedPlan::DistributedJoin { .. } | DistributedPlan::ExplainDistributed { .. } |
+                DistributedPlan::Relational { .. } => {}
                 _ => return Err(conflict_err("distributed DDL in progress")),
             }
             Ok(())
@@ -220,6 +224,11 @@ impl DistributedRuntime {
                 }
                 DistributedPlan::TwoStageAgg { targets, .. } | DistributedPlan::DistributedWindow { targets, .. } | DistributedPlan::DistributedJoin { targets, colocated: true, right_meta: Some(_), .. } => dedup_cells(targets),
                 DistributedPlan::DistributedJoin { left_meta, right_meta, .. } => left_meta.schema.partition.iter().chain(right_meta.as_deref().and_then(|m| m.schema.partition.as_ref())).flat_map(|p| p.distinct_cell_ids()).collect(),
+                DistributedPlan::Relational { root, has_unpart_table: false, .. } => {
+                    let mut v = Vec::new();
+                    if !root.collect_leaf_cell_ids(&mut v) { return None; }
+                    v
+                }
                 _ => return None,
             }; cids.sort(); cids.dedup(); (!cids.is_empty()).then_some(cids)
         }
@@ -246,7 +255,11 @@ impl DistributedRuntime {
                 },
             }; self.touch_activity();
             bail_if!(tx_id.is_some_and(|id| !id.starts_with(GLOBAL_TX_PREFIX)), unsup_err("distributed statement in local transaction"));
-            let bad_hist = as_of_lsn.is_some() && matches!(plan, DistributedPlan::DistributedJoin { right_unpart: Some(_), .. });
+            let bad_hist = as_of_lsn.is_some() && matches!(
+                plan,
+                DistributedPlan::DistributedJoin { right_unpart: Some(_), .. }
+                    | DistributedPlan::Relational { has_unpart_table: true, .. }
+            );
             bail_if!(bad_hist, unsup_err("a local table cannot participate in a global historical snapshot"));
             if let Some(ctx) = auth_ctx { check_plan_rbac(ctx, &plan)?; }
             match &plan {
@@ -666,7 +679,7 @@ impl DistributedRuntime {
             let (cols, rows) = collect_bounded_rows(futs).await?; let (cols, rows) = Self::sort_and_slice_offload(cols, rows, sl.clone()).await?;
             Ok(rows_out(cols, rows, ts))
         }
-        async fn execute_read_plan(self: &Arc<Self>, slug: &str, plan: DistributedPlan, read_ts: u64, read_pref: ReadPreference, tx_staged: Option<&StagedMap>) -> DbResult<ExecutionOutput> {
+        pub(crate) async fn execute_read_plan(self: &Arc<Self>, slug: &str, plan: DistributedPlan, read_ts: u64, read_pref: ReadPreference, tx_staged: Option<&StagedMap>) -> DbResult<ExecutionOutput> {
             for (db, tbl) in plan.referenced_tables() {
                 if let Some(m) = self.catalog.get_cached(slug, &db, &tbl) {
                     bail_if!(!m.state.is_readable(), conflict_err("table schema is changing; retry"));
@@ -798,6 +811,10 @@ impl DistributedRuntime {
                     ).await?; sl.collations = out_colls; if sl.hidden == 0 { sl.hidden = extra_hidden; }
                     let (cols, rows) = Self::sort_and_slice_offload(out.columns, out.rows, sl).await?; out.columns = cols; out.rows = rows; Ok(out)
                 }
+                DistributedPlan::Relational { root, has_unpart_table, .. } => {
+                    bail_if!(tx_staged.is_some() && has_unpart_table, unsup_err("mixed relational query with local table in distributed transaction"));
+                    self.execute_relational_plan(slug, *root, read_ts, eff_pref, tx_staged).await
+                }
                 _ => Err(int_err("expected read plan")),
             }
         }
@@ -827,5 +844,78 @@ mod r6_stability_tests {
         let mut cols = vec![col_m("v", "ANY")]; let mut mixed: Vec<Row> = (0..4_000u32)
             .map(|i| { if i % 2 == 0 { vec![Datum::Bytes(Bytes::from(format!("b{i}")))] } else { vec![Datum::String(format!("s{i}"))] } }).collect();
         let err = sort_and_slice_named(&mut cols, &mut mixed, &sl).unwrap_err(); assert!(matches!(err, DbError::QueryLimitExceeded(_)), "{err}");
+    }
+
+    #[test]
+    fn rel_plan_enforces_recursive_rbac_across_cte_union_in_exists_and_multi_join() {
+        use simpledb_catalog::{ColumnDef, GlobalCatalogCache, MemoryGlobalCatalog, PartitionSpec, TableSchema};
+        use simpledb_common::{ApiKeyRole, Collation, DataType, RbacGrant};
+
+        let mk_col = |col_id: u16, name: &str| ColumnDef {
+            col_id, name: name.into(), data_type: DataType::BigInt, declared_type: None,
+            nullable: false, default_expr_sql: None, on_update_precision: None,
+            auto_increment: false, generated: None, collation: Collation::Utf8mb4Bin,
+        };
+        let mk_meta = |id: u32, name: &str| {
+            let mut schema = TableSchema {
+                default_collation: Collation::Utf8mb4Bin,
+                table_id: id,
+                db_id: 1,
+                name: name.into(),
+                columns: vec![mk_col(1, "id"), mk_col(2, "grp"), mk_col(3, "band")],
+                primary_key: vec!["id".into()],
+                has_implicit_rowid: false,
+                indexes: vec![],
+                foreign_keys: vec![],
+                check_constraints: vec![],
+                has_inbound_fks: false,
+                has_triggers: false,
+                next_col_id: 4,
+                next_index_id: 1,
+                blob_inline_threshold_bytes: 4096,
+                partition: Some(PartitionSpec::new_key(vec!["id".into()], 2, &["c1".into(), "c2".into()]).unwrap()),
+                schema_version: 1,
+                partition_group: None,
+            };
+            schema.partition.as_mut().unwrap().epoch = 1;
+            mk_global_meta("default", "default", 1, 1, schema)
+        };
+        let cat = GlobalCatalogCache::new(Arc::new(MemoryGlobalCatalog::default()));
+        cat.replace_snapshot(1, vec![mk_meta(10, "perf_accounts"), mk_meta(11, "perf_dim")]);
+
+        // Principal granted SELECT ONLY on `perf_accounts`, NOT on `perf_dim`.
+        let mut only_accounts = TenantContext::default_tenant();
+        only_accounts.role = ApiKeyRole::ReadOnly;
+        only_accounts.grants = vec![RbacGrant {
+            database: "default".into(),
+            table: "perf_accounts".into(),
+            privileges: vec![Privilege::Select],
+        }];
+        let mut only_other = TenantContext::default_tenant();
+        only_other.role = ApiKeyRole::ReadOnly;
+        only_other.grants = vec![RbacGrant {
+            database: "default".into(),
+            table: "unrelated_table".into(),
+            privileges: vec![Privilege::Select],
+        }];
+
+        // 1. CTE referencing `perf_accounts` must deny `only_other` and allow `only_accounts`.
+        let p_cte = plan_distributed_sql("default", "default", "WITH k AS (SELECT id FROM perf_accounts WHERE id < 5) SELECT id FROM k", &[], &cat).unwrap().unwrap();
+        assert!(matches!(check_plan_rbac(&only_other, &p_cte), Err(DbError::Forbidden(_))));
+        assert!(check_plan_rbac(&only_accounts, &p_cte).is_ok());
+
+        // 2. IN subquery / EXISTS / 3-way JOIN touching `perf_dim` must deny `only_accounts`!
+        for sql in [
+            "SELECT id FROM perf_accounts WHERE grp IN (SELECT id FROM perf_dim WHERE band = 2)",
+            "SELECT a.id FROM perf_accounts a WHERE EXISTS (SELECT 1 FROM perf_dim d WHERE d.id = a.grp)",
+            "SELECT a.id, d.band FROM perf_accounts a JOIN perf_dim d ON a.grp = d.id JOIN perf_dim t ON a.grp = t.id",
+            "SELECT id FROM perf_accounts WHERE id = 1 UNION ALL SELECT id FROM perf_dim WHERE id = 2",
+        ] {
+            let plan = plan_distributed_sql("default", "default", sql, &[], &cat).unwrap().unwrap();
+            assert!(
+                matches!(check_plan_rbac(&only_accounts, &plan), Err(DbError::Forbidden(_))),
+                "recursive RBAC must deny unauthorized inner table perf_dim for SQL: {sql}"
+            );
+        }
     }
 }

@@ -44,12 +44,32 @@ def_fns! {
     fn decode_mvcc_ts_key(k: &[u8], tag: u8, lbl: &str) -> DbResult<(TenantId, TableId, Vec<u8>, u64)> { let mut lk = Vec::with_capacity(k.len().saturating_sub(24)); let ts = decode_mvcc_ts_into(k, tag, lbl, &mut lk)?; let (tid, tbl) = data_key_hdr(k); Ok((tid, tbl, lk, ts)) }
     #[inline] pub fn tenant_key_bounds_stack(tid: TenantId) -> ([u8; 9], [u8; 9], usize) { let mk = |t: u64| { let mut a = [NS_TENANT; 9]; a[1..9].copy_from_slice(&t.to_be_bytes()); a }; let p = mk(tid); tid.checked_add(1).map_or((p, [NS_TENANT + 1, 0, 0, 0, 0, 0, 0, 0, 0], 1), |n| (p, mk(n), 9)) }
     pub fn prefix_end(prefix: &[u8]) -> Option<Bytes> { let mut e = prefix.to_vec(); while let Some(l) = e.pop() { if l < 0xFF { e.push(l + 1); return Some(Bytes::from(e)); } } None }
+    /// Zero-allocation variant of `prefix_end` writing the strict exclusive upper bound into `out`.
+    pub fn prefix_end_into(prefix: &[u8], out: &mut Vec<u8>) -> bool {
+        out.clear();
+        out.extend_from_slice(prefix);
+        while let Some(l) = out.pop() {
+            if l < 0xFF { out.push(l + 1); return true; }
+        }
+        false
+    }
     pub fn encode_tenant_slug_key(slug: &str) -> Bytes { let mut b = BytesMut::with_capacity(16 + slug.len()); put_tag(&mut b, NS_CLUSTER_META).put_slice(b"tenant/by_slug/"); b.put_slice(slug.as_bytes()); b.freeze() }
     pub fn encode_tenant_slug_prefix() -> Bytes { encode_tenant_slug_key("") }
     pub fn encode_tenant_next_id_key() -> Bytes { Bytes::from_static(b"\x00tenant/next_id") }
     pub fn tenant_key_prefix(tid: TenantId) -> Bytes { let mut b = BytesMut::with_capacity(9); put_tag(&mut b, NS_TENANT).put_u64(tid); b.freeze() }
     pub fn tenant_key_end(tid: TenantId) -> Bytes { tid.checked_add(1).map_or_else(|| Bytes::from_static(&[NS_TENANT + 1]), tenant_key_prefix) }
     #[inline] pub fn extract_tenant_id(k: &[u8]) -> Option<TenantId> { (k.len() >= 9 && k[0] == NS_TENANT).then(|| u64::from_be_bytes(k[1..9].try_into().unwrap())) }
+    /// Extracts `(tenant_id, table_id, optional_mvcc_write_commit_ts)` from any tenant data key.
+    #[inline] pub fn extract_data_table_and_write_ts(k: &[u8]) -> Option<(TenantId, TableId, Option<u64>)> {
+        if k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_DATA {
+            let (tid, tbl) = data_key_hdr(k);
+            let wts = (k[14] == DATA_TAG_MVCC_WRITE && k.len() >= 25)
+                .then(|| !u64::from_be_bytes(k[k.len() - 8..].try_into().unwrap()));
+            Some((tid, tbl, wts))
+        } else {
+            None
+        }
+    }
     pub fn encode_trigger_key(tid: TenantId, db: DatabaseId, tbl: &str, trig: &str) -> Bytes { let mut b = tenant_pfx(tid, TENANT_NS_CATALOG, 25 + tbl.len() + trig.len()); b.put_slice(b"trig/"); b.put_u32(db); encode_bytes_ascending(tbl.as_bytes(), &mut b); b.put_slice(trig.as_bytes()); b.freeze() }
     pub fn encode_trigger_table_prefix(tid: TenantId, db: DatabaseId, tbl: &str) -> Bytes { encode_trigger_key(tid, db, tbl, "") }
     #[inline] pub fn is_idem_key(k: &[u8]) -> bool { k.len() >= 15 && k[0] == NS_TENANT && k[9] == TENANT_NS_CATALOG && k[10..15] == *b"idem/" }

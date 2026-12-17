@@ -137,7 +137,7 @@ pub use coord::{
     ClaimedLease, CoordBootstrapReport, LeaseBackend, LeaseWatchEvent, ManifestEntryRef,
     MetadataCommitBackend, WalEntryRef, bootstrap_etcd_from_object_store, build_lease_backend, build_metadata_backend,
 };
-pub use engine::{ElrReleaseFn, PrimaryStorage, ReplicaStorage, ScanPage, StorageEngine, StorageMetricsSnapshot, StorageRuntimeHooks, TenantScopedStorage};
+pub use engine::{ElrReleaseFn, PrimaryStorage, ReplicaStorage, ScanAmpMetrics, ScanPage, StorageEngine, StorageMetricsSnapshot, StorageRuntimeHooks, TenantScopedStorage, VisitAction};
 pub use lease::{LeaseCoordinator, LeaseRecord};
 pub use manifest::{EpochWalRange, Manifest, SstClipMeta, SstMeta};
 pub use mvcc_lock::{CellLockTable, DIST_MAX_READ_TS_FLOOR_KEY, LockKind, MvccLock, MvccWrite, MvccWriteKind};

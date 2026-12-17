@@ -673,4 +673,33 @@ mod tests {
         for h in driver_handles { h.abort(); }
         for h in srv_handles { h.abort(); }
     }
+
+    /// W3 safety invariant: 2-batch pipelined pre-staging enforces strict contiguous prefix
+    /// confirmation (`confirm(2)` cannot commit before `confirm(1)`) and immediately fences `seq=2`
+    /// if the voter quorum rejects/fences.
+    #[tokio::test]
+    async fn w3_pipelined_two_batch_contiguous_confirm_and_fence_safety() {
+        let g = Group::test_group(5, [2, 2, 0]);
+        assert!(g.stage(5, 1, Bytes::from_static(b"batch-1")).unwrap());
+        assert!(g.stage(5, 2, Bytes::from_static(b"batch-2")).unwrap());
+        // Idempotent re-stage hit on batch 2 returns true.
+        assert!(g.stage(5, 2, Bytes::from_static(b"batch-2")).unwrap());
+        // Out-of-order confirm(2) before confirm(1) MUST fail closed with WriterFenced!
+        assert!(matches!(g.confirm(2).await, Err(DbError::WriterFenced)));
+        // Contiguous order confirm(1) -> confirm(2) succeeds cleanly.
+        g.confirm(1).await.unwrap();
+        assert_eq!(g.committed(), 1);
+        g.confirm(2).await.unwrap();
+        assert_eq!(g.committed(), 2);
+
+        // If quorum rejects/fences while batch N+1 is staged, confirm(N+1) MUST fail with WriterFenced.
+        let g2 = Group::test_group(5, [0, 0, 0]);
+        assert!(g2.stage(5, 1, Bytes::from_static(b"b1")).unwrap());
+        assert!(g2.stage(5, 2, Bytes::from_static(b"b2")).unwrap());
+        g2.log.mark_rejected(0);
+        g2.log.mark_rejected(1);
+        assert!(matches!(g2.confirm(1).await, Err(DbError::WriterFenced)));
+        assert!(matches!(g2.confirm(2).await, Err(DbError::WriterFenced)));
+        assert_eq!(g2.committed(), 0);
+    }
 }

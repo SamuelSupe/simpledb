@@ -119,7 +119,9 @@ impl ReplicatedWal for EtcdMetadataBackend {
     fn configure_voters(&self, cfg: &simpledb_common::config::WalVoters, en: bool) -> R<()> {
         self.voter_config.set((cfg.clone(), en)).map_err(|_| E::WriterFenced)
     }
-    fn stage(&self, e: &Wref, b: B, ep: Epoch) { when!(let Some(g) = self.voters.get(), self.can_stage(e, &b) => g.stage(ep, e.wal_seq, b).ok()); }
+    fn stage(&self, e: &Wref, b: B, ep: Epoch) -> bool {
+        self.voters.get().filter(|_| self.can_stage(e, &b)).and_then(|g| g.stage(ep, e.wal_seq, b).ok()).unwrap_or(false)
+    }
     async fn publish_prefix(&self, ep: Epoch, bar: bool) -> R<()> { if bar { self.checkpoint_voters(ep).await } else { self.flush_voters().await } }
     async fn check_members(&self) -> R<()> {
         let m = self.client.clone().member_list().await.map_err(|e| map_err("member list", e))?;

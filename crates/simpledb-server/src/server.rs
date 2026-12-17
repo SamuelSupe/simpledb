@@ -55,7 +55,7 @@ macro_rules! or_replay { ($e:expr) => { match $e { Ok(v) => v, Err(r) => return 
 type PhysSchemaCache = dashmap::DashMap<(u64, u32, u32, u64, u64, u32), (Arc<simpledb_catalog::TableSchema>, Arc<simpledb_catalog::TableSchema>)>;
 structs! {
     #[derive(Debug, Clone, Default)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub ha: Option<HaConfig>, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig> }
-    pub struct NodeRuntime { pub(crate) control: crate::dist_control::CellControl, pub(crate) phys_schema_cache: PhysSchemaCache, pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>>, pub replica_storage: Option<Arc<ReplicaStorage>> }
+    pub struct NodeRuntime { pub(crate) control: crate::dist_control::CellControl, pub(crate) phys_schema_cache: PhysSchemaCache, pub(crate) copr_cache: Arc<crate::internal_dist::CellCoprCache>, pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>>, pub replica_storage: Option<Arc<ReplicaStorage>> }
     #[derive(Clone)] pub struct AppState {
         pub cell_id: String, pub runtime: Arc<RwLock<Arc<NodeRuntime>>>, pub storage_cfg: StorageConfig,
         pub client_tls: Option<ClientTlsConfig>, pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>,
@@ -145,9 +145,10 @@ afns! {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_node_runtime_with_resources(cell_id: String, role: NodeRole, eng: Arc<dyn StorageEngine>, primary_storage: Option<Arc<PrimaryStorage>>, replica_storage: Option<Arc<ReplicaStorage>>, cfg: &StorageConfig, txn_cfg: TxnConfig, global_budget: Option<Arc<simpledb_common::GlobalMemoryBudget>>, shared_plans: Option<simpledb_sql::engine::SharedPlanCache>) -> DbResult<Arc<NodeRuntime>> {
         let tenants = TenantRegistry::new(eng.clone()); if role == NodeRole::Primary { tenants.bootstrap().await?; }
+        let copr_cache = Arc::new(crate::internal_dist::CellCoprCache::new(global_budget.as_deref()));
         let sql = SqlEngine::new_with_shared_resources(eng.clone(), TxnManager::new(cell_id, txn_cfg, eng.clone()), CatalogManager::new(eng), tenants, cfg.blob_inline_threshold_bytes, cfg.replica_lsn_wait_timeout_ms, global_budget, shared_plans);
         if role == NodeRole::Primary { let _ = sql.recover_orphan_write_only_indexes().await; }
-        Ok(Arc::new(NodeRuntime { control: Default::default(), phys_schema_cache: DashMap::new(), role, sql, primary_storage, replica_storage }))
+        Ok(Arc::new(NodeRuntime { control: Default::default(), phys_schema_cache: DashMap::new(), copr_cache, role, sql, primary_storage, replica_storage }))
     }
 }
 
@@ -973,7 +974,8 @@ pub_ep! {
     }}
     handle_metrics() -> Response { |s| {
         let rt = s.current_runtime();
-        let body = s.metrics.render_prometheus(rt.role, &rt.sql.storage().metrics_snapshot(), rt.sql.txn_manager().active_txn_count(), rt.sql.tenants(), rt.sql.txn_manager().lock_manager(), &s.diagnostics, &rt.sql).await;
+        let mut body = s.metrics.render_prometheus(rt.role, &rt.sql.storage().metrics_snapshot(), rt.sql.txn_manager().active_txn_count(), rt.sql.tenants(), rt.sql.txn_manager().lock_manager(), &s.diagnostics, &rt.sql).await;
+        crate::metrics::append_copr_cache_metrics(&mut body, rt.role, rt.copr_cache.snapshot());
         Response::builder().status(StatusCode::OK).header("content-type", "text/plain; version=0.0.4; charset=utf-8").body(Body::from(body)).unwrap()
     }}
     handle_auth_oidc_config() -> Json<OidcPublicConfig> { |s| {

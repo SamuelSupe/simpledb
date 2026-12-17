@@ -63,6 +63,7 @@ pub enum DistributedPlan {
         join_type: ShuffleJoinType, sql: String, params: Vec<Datum>, sl: SortLimit, colocated: bool,
     }, DistributedInsert { meta: Meta, per_partition_rows: Vec<(u32, Row)>, ignore: bool },
     DistributedDml { meta: Meta, targets: Vec<PartitionPlacement>, pk_logical_key: Option<Bytes>, sql: String, params: Vec<Datum>, is_delete: bool },
+    Relational { root: Box<crate::rel_plan::RelPlan>, referenced_tables: Vec<(String, String)>, has_unpart_table: bool },
 }
 impl DistributedPlan {
     pub fn describe(&self) -> Vec<(String, String)> { describe_plan(self) }
@@ -210,6 +211,7 @@ fn describe_plan(p: &DistributedPlan) -> Vec<(String, String)> => {
         }
         P::DistributedDml { meta, targets: t, pk_logical_key: pk, .. } => (g!(b pk.is_some() =>
             "DistributedPointDml (1PC / Fused 2PC)"; "DistributedScanDml (Percolator 2PC)"), sh(meta, t.len())),
+        P::Relational { root, .. } => ("DistributedRelationalPlan", root.describe()),
     }; vec![("plan_type".into(), pt.into()), ("detail".into(), detail)]
 };
 fn ref_tables(p: &DistributedPlan) -> Vec<(String, String)> => {
@@ -222,7 +224,7 @@ fn ref_tables(p: &DistributedPlan) -> Vec<(String, String)> => {
         | P::DistributedInsert { meta, .. } | P::DistributedDml { meta, .. } => vec![pair(meta)],
         P::DistributedJoin { left_meta, right_meta, right_unpart, .. } =>
             std::iter::once(pair(left_meta)).chain(right_meta.as_deref().map(pair).or_else(|| right_unpart.clone())).collect(),
-        P::ExplainDistributed { referenced_tables, .. } => referenced_tables.clone(),
+        P::ExplainDistributed { referenced_tables, .. } | P::Relational { referenced_tables, .. } => referenced_tables.clone(),
     }
 };
 fn parse_ph(raw: &str) -> Option<Option<usize>> => (raw == "?").then_some(None).or_else(|| {
@@ -513,8 +515,46 @@ fn plan_inner(c: Ctx<'_>, sql: &str, params: &[Datum], depth: u8) -> DbResult<Op
         St::Query(q) => plan_query(c, q, sql, params, &stmt), _ => Ok(None),
     }
 };
+pub(crate) fn check_not_internal_gidx_pub(table: &str) -> DbResult<()> => check_not_internal_gidx(table);
+pub(crate) fn prune_targets_pub(scan: &LogicalScan<'_>, spec: &PartitionSpec) -> DbResult<Vec<PartitionPlacement>> => prune_targets(scan, spec);
+pub(crate) fn plan_simple_query_leaf(c: Ctx<'_>, q: &a::Query) -> DbResult<Option<DistributedPlan>> => {
+    let st = St::Query(Box::new(q.clone()));
+    let raw = fmt_sql(&st);
+    plan_query_inner(c, q, &raw, &[], &st, false)
+};
+fn query_needs_rel_plan(q: &a::Query) -> bool => {
+    if q.with.is_some() { return true; }
+    let Se::Select(sel) = q.body.as_ref() else { return true; };
+    if sel.from.len() != 1 { return sel.from.len() > 1; }
+    let first = &sel.from[0];
+    if !matches!(&first.relation, Tf::Table { .. })
+        || first.joins.len() > 1
+        || first.joins.iter().any(|j| !matches!(&j.relation, Tf::Table { .. }))
+    {
+        return true;
+    }
+    if crate::window::projection_has_window(&sel.projection) && !first.joins.is_empty() {
+        return true;
+    }
+    visit_expressions(q, |e| {
+        if matches!(e, E::Subquery(_) | E::Exists { .. } | E::In { target: a::InTarget::Subquery(_), .. }) {
+            Break(())
+        } else {
+            Continue(())
+        }
+    }).is_break()
+};
 fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St) -> DbResult<Option<DistributedPlan>> => {
+    plan_query_inner(c, q, raw, params, bound, true)
+};
+fn plan_query_inner(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St, allow_rel: bool) -> DbResult<Option<DistributedPlan>> => {
     use DistributedPlan as P;
+    if allow_rel && query_needs_rel_plan(q) {
+        if !stmt_refs_global(c, bound) {
+            return Ok(None);
+        }
+        return crate::rel_plan::plan_relational_query(c, q).map(Some);
+    }
     let sel = g!(p q.body.as_ref(), Se::Select(s) => s; Ok(None)); let first = g!(s sel.from.first() => Ok(None));
     let (name, alias) = g!(s tbl_ref(&first.relation) => Ok(None)); let ((db, tbl, l_meta), (limit, offset), has_agg) =
         (c_res(c, name)?, extract_limit_offset(q)?, query_has_agg(sel));
@@ -625,7 +665,21 @@ fn plan_query(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound: &St)
                 join_type, sql: projected.unwrap_or_else(|| fmt_sql(bound)), params: Vec::new(), sl, colocated)));
         }
     }
-    let meta = g!(s l_meta => Ok(None)); g!(e !first.joins.is_empty() => unsup("unsupported distributed JOIN"));
+    let meta = match l_meta {
+        Some(m) => m,
+        None => {
+            if allow_rel && !first.joins.is_empty() && stmt_refs_global(c, bound) {
+                return crate::rel_plan::plan_relational_query(c, q).map(Some);
+            }
+            return Ok(None);
+        }
+    };
+    if !first.joins.is_empty() {
+        if allow_rel {
+            return crate::rel_plan::plan_relational_query(c, q).map(Some);
+        }
+        return Err(unsup("unsupported distributed JOIN"));
+    }
     let scan = LogicalScan::bind(&meta.schema, Some(rel), sel.selection.as_ref()); let targets = prune_targets(&scan, need_spec(&meta.schema)?)?;
     if has_window {
         crate::window::validate_window_projection(&sel.projection)?;

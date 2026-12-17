@@ -1433,10 +1433,16 @@ async fn tidb_sec6_grouped_join_and_bounded_sliding_window_exact_ground_truth() 
     assert!(ex_gj["rows"].to_string().contains("RouterGroupedHashJoin"), "EXPLAIN must show RouterGroupedHashJoin: {}", ex_gj["rows"]);
     let ex_win = sql_ok(&cli, &base, &format!("EXPLAIN DISTRIBUTED {w1_sql}")).await;
     assert!(ex_win["rows"].to_string().contains("DistributedWindowSelect"), "EXPLAIN must show DistributedWindowSelect: {}", ex_win["rows"]);
+    let ok_join_win_ex = sql_ok(&cli, &base, "EXPLAIN DISTRIBUTED SELECT a.id, SUM(a.amount) OVER (ORDER BY a.id) FROM perf_accounts a JOIN perf_dim d ON d.id = a.grp").await;
+    assert!(
+        ok_join_win_ex["rows"].to_string().contains("RelationalWindow"),
+        "EXPLAIN DISTRIBUTED must now plan JOIN+window via RelationalWindow: {}",
+        ok_join_win_ex["rows"]
+    );
     let bad_ex = cli.post(format!("{base}/v1/query")).json(&json!({
-        "sql": "EXPLAIN DISTRIBUTED SELECT a.id, SUM(a.amount) OVER (ORDER BY a.id) FROM perf_accounts a JOIN perf_dim d ON d.id = a.grp"
+        "sql": "EXPLAIN DISTRIBUTED WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 5) SELECT n FROM perf_accounts JOIN r ON perf_accounts.id = r.n"
     })).send().await.unwrap();
-    assert_ne!(bad_ex.status().as_u16(), 200, "EXPLAIN DISTRIBUTED must reject unsupported JOIN+window at plan time");
+    assert_ne!(bad_ex.status().as_u16(), 200, "EXPLAIN DISTRIBUTED must reject unsupported WITH RECURSIVE at plan time");
 
     router.shutdown().await;
     c1.shutdown().await;
@@ -1529,4 +1535,208 @@ async fn scale200_step1_datanode_batched_health_safe_ts_shared_plans_and_wal_rin
 
     router.shutdown().await;
     dn.shutdown().await;
+}
+
+/// Parse a single Prometheus gauge/counter value from `/v1/metrics` text.
+fn prom_metric_u64(body: &str, name: &str) -> u64 {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix(name)
+            && (rest.starts_with('{') || rest.starts_with(' '))
+            && let Some(val) = rest.split_whitespace().last()
+            && let Ok(n) = val.parse::<u64>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+#[tokio::test]
+async fn deep_opt_48_of_48_complex_sql_and_cell_copr_cache() {
+    let (_d1, _d2, _d3, c1, c2, c3, router) = start_3cell_perf_cluster().await;
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    // Seed ranges covering Queries 1-7 across all 3 RANGE shards (30,000 & 60,000 boundaries).
+    create_and_seed_perf_tables(&cli, &base, &[1..=50, 29_901..=30_100, 60_001..=60_050]).await;
+
+    // -------------------------------------------------------------------------
+    // Query 1: Derived Table (`FROM (SELECT ...) x`)
+    // -------------------------------------------------------------------------
+    let q1_sql = "SELECT x.grp FROM (SELECT grp FROM perf_accounts WHERE id = 20) x";
+    let q1 = sql_ok(&cli, &base, q1_sql).await;
+    assert_eq!(q1["rows"], json!([[69]]), "Query 1 derived table must match exact TiDB ground truth [[69]]");
+    let ex1 = sql_ok(&cli, &base, &format!("EXPLAIN DISTRIBUTED {q1_sql}")).await;
+    assert!(
+        ex1["rows"].to_string().contains("SinglePartitionRead (Pruned)"),
+        "Query 1 inner point-get must preserve single-Cell pruning: {}",
+        ex1["rows"]
+    );
+    // Edge cases: nested derived table, column alias, inner LIMIT + outer WHERE, empty derived set.
+    let q1_nested = sql_ok(&cli, &base, "SELECT y.g2 FROM (SELECT x.g1 AS g2 FROM (SELECT grp FROM perf_accounts WHERE id = 20) x(g1)) y").await;
+    assert_eq!(q1_nested["rows"], json!([[69]]));
+    let q1_lim = sql_ok(&cli, &base, "SELECT x.id FROM (SELECT id FROM perf_accounts WHERE id <= 10 ORDER BY id LIMIT 6) x WHERE x.id >= 4 ORDER BY x.id").await;
+    assert_eq!(q1_lim["rows"], json!([[4], [5], [6]]));
+    let q1_empty = sql_ok(&cli, &base, "SELECT x.grp FROM (SELECT grp FROM perf_accounts WHERE id = 999999) x").await;
+    assert_eq!(q1_empty["rows"], json!([]));
+
+    // -------------------------------------------------------------------------
+    // Query 2: Non-Recursive CTE (`WITH`)
+    // -------------------------------------------------------------------------
+    let q2 = sql_ok(&cli, &base, "WITH k AS (SELECT id FROM perf_accounts WHERE id < 5) SELECT id FROM k ORDER BY id").await;
+    assert_eq!(q2["rows"], json!([[1], [2], [3], [4]]), "Query 2 CTE must match exact TiDB ground truth [1,2,3,4]");
+    // Column aliases + multi-reference (materialized once) + table shadowing + WITH RECURSIVE rejection.
+    let q2_multi = sql_ok(&cli, &base, "WITH k(cid) AS (SELECT id FROM perf_accounts WHERE id <= 3) SELECT a.cid, b.cid FROM k a JOIN k b ON a.cid = b.cid ORDER BY a.cid").await;
+    assert_eq!(q2_multi["rows"], json!([[1, 1], [2, 2], [3, 3]]));
+    let q2_shadow = sql_ok(&cli, &base, "WITH perf_accounts AS (SELECT 777 AS id) SELECT id FROM perf_accounts").await;
+    assert_eq!(q2_shadow["rows"], json!([[777]]));
+    let q2_rec = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT a.id FROM perf_accounts a JOIN r ON a.id = r.n"
+    })).send().await.unwrap();
+    assert_ne!(q2_rec.status().as_u16(), 200, "WITH RECURSIVE must be rejected cleanly");
+
+    // -------------------------------------------------------------------------
+    // Query 3: UNION ALL (and UNION DISTINCT / INTERSECT / EXCEPT)
+    // -------------------------------------------------------------------------
+    let q3 = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id = 1 UNION ALL SELECT id FROM perf_accounts WHERE id = 30001").await;
+    let mut q3_ids: Vec<i64> = q3["rows"].as_array().unwrap().iter().map(|r| r[0].as_i64().unwrap()).collect();
+    q3_ids.sort();
+    assert_eq!(q3_ids, vec![1, 30_001], "Query 3 UNION ALL must match exact multiset {{1, 30001}}");
+    // Duplicate preservation vs UNION DISTINCT + outer ORDER BY / LIMIT / OFFSET + column count mismatch.
+    let q3_dup = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id = 1 UNION ALL SELECT id FROM perf_accounts WHERE id = 1").await;
+    assert_eq!(q3_dup["rows"], json!([[1], [1]]));
+    let q3_dist = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id = 1 UNION SELECT id FROM perf_accounts WHERE id = 1").await;
+    assert_eq!(q3_dist["rows"], json!([[1]]));
+    let q3_ord = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id = 1 UNION ALL SELECT id FROM perf_accounts WHERE id = 30001 UNION ALL SELECT id FROM perf_accounts WHERE id = 60001 ORDER BY id DESC LIMIT 2 OFFSET 1").await;
+    assert_eq!(q3_ord["rows"], json!([[30_001], [1]]));
+    let q3_bad = cli.post(format!("{base}/v1/query")).json(&json!({
+        "sql": "SELECT id FROM perf_accounts WHERE id = 1 UNION ALL SELECT id, grp FROM perf_accounts WHERE id = 2"
+    })).send().await.unwrap();
+    assert_ne!(q3_bad.status().as_u16(), 200, "UNION column count mismatch must fail");
+
+    // -------------------------------------------------------------------------
+    // Query 4: Uncorrelated IN / NOT IN Subquery (with exact 3VL NULL handling!)
+    // -------------------------------------------------------------------------
+    let q4 = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id <= 20 AND grp IN (SELECT id FROM perf_dim WHERE band = 2) ORDER BY id").await;
+    assert_eq!(q4["rows"], json!([[1], [9], [17]]), "Query 4 IN subquery must match exact TiDB ground truth [1, 9, 17]");
+    // Exact 3VL: `x NOT IN (1, NULL)` MUST return 0 rows!
+    let q4_null_not_in = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id <= 5 AND id NOT IN (SELECT CASE WHEN id = 1 THEN NULL ELSE id END FROM perf_dim WHERE id IN (1, 2)) ORDER BY id").await;
+    assert_eq!(q4_null_not_in["rows"], json!([]), "NOT IN with NULL in subquery must evaluate to UNKNOWN (0 rows)");
+    // Exact 3VL: `x NOT IN (<empty>)` MUST return all outer rows!
+    let q4_empty_not_in = sql_ok(&cli, &base, "SELECT id FROM perf_accounts WHERE id <= 3 AND id NOT IN (SELECT id FROM perf_dim WHERE band = 999) ORDER BY id").await;
+    assert_eq!(q4_empty_not_in["rows"], json!([[1], [2], [3]]));
+
+    // -------------------------------------------------------------------------
+    // Query 5: Correlated EXISTS / NOT EXISTS (decorrelated semi/anti-semi join!)
+    // -------------------------------------------------------------------------
+    let q5 = sql_ok(&cli, &base, "SELECT a.id FROM perf_accounts a WHERE a.id <= 20 AND EXISTS (SELECT 1 FROM perf_dim d WHERE d.id = a.grp) ORDER BY a.id").await;
+    let exp_q5: Vec<Value> = (1i64..=20).map(|id| json!([id])).collect();
+    assert_eq!(q5["rows"], Value::Array(exp_q5), "Query 5 correlated EXISTS must match exact TiDB ground truth 1..=20");
+    let q5_not = sql_ok(&cli, &base, "SELECT a.id FROM perf_accounts a WHERE a.id <= 20 AND NOT EXISTS (SELECT 1 FROM perf_dim d WHERE d.id = a.grp AND d.band = 2) ORDER BY a.id").await;
+    let exp_q5_not: Vec<Value> = (1i64..=20).filter(|id| !matches!(id, 1 | 9 | 17)).map(|id| json!([id])).collect();
+    assert_eq!(q5_not["rows"], Value::Array(exp_q5_not), "NOT EXISTS must return exact complement of [1, 9, 17]");
+
+    // -------------------------------------------------------------------------
+    // Query 6: 3-Table Multi-Way JOIN
+    // -------------------------------------------------------------------------
+    let q6 = sql_ok(&cli, &base, "SELECT a.id, d.band FROM perf_accounts a JOIN perf_dim d ON a.grp = d.id JOIN perf_dim t ON a.grp = t.id WHERE a.id <= 10 ORDER BY a.id").await;
+    let exp_q6: Vec<Value> = (1i64..=10).map(|id| json!([id, ((73 * id + 17) % 128) % 8])).collect();
+    assert_eq!(q6["rows"], Value::Array(exp_q6), "Query 6 3-table JOIN must match exact TiDB ground truth");
+    assert_eq!(q6["rows"][9], json!([10, 3]));
+    // 3-table LEFT JOIN preservation when right-most table matches nothing.
+    let q6_left = sql_ok(&cli, &base, "SELECT a.id, d.band, t.band FROM perf_accounts a JOIN perf_dim d ON a.grp = d.id LEFT JOIN perf_dim t ON a.grp = t.id AND t.band = 999 WHERE a.id <= 3 ORDER BY a.id").await;
+    assert_eq!(q6_left["rows"].as_array().unwrap().len(), 3);
+    assert!(q6_left["rows"][0][2].is_null(), "LEFT JOIN unmatched 3rd table must emit NULL");
+
+    // -------------------------------------------------------------------------
+    // Query 7: Cross-Shard Window AFTER JOIN
+    // -------------------------------------------------------------------------
+    let q7 = sql_ok(&cli, &base, "SELECT a.id, SUM(a.amount) OVER (ORDER BY a.id ROWS BETWEEN 8 PRECEDING AND CURRENT ROW) FROM perf_accounts a JOIN perf_dim d ON d.id = a.grp WHERE a.id BETWEEN 29901 AND 30100 ORDER BY a.id").await;
+    let q7_rows = q7["rows"].as_array().unwrap();
+    assert_eq!(q7_rows.len(), 200, "Query 7 cross-shard JOIN+window must return 200 rows");
+    assert_eq!(q7_rows[0], json!([29_901, 1242]), "Query 7 first row must match TiDB ground truth");
+    assert_eq!(q7_rows[100], json!([30_001, 68_074]), "Query 7 cross-shard boundary id=30001 must match TiDB ground truth");
+    assert_eq!(q7_rows[199], json!([30_100, 77_373]), "Query 7 last row id=30100 must match TiDB ground truth");
+    // Window PARTITION BY d.band after JOIN.
+    let q7_part = sql_ok(&cli, &base, "SELECT a.id, d.band, ROW_NUMBER() OVER (PARTITION BY d.band ORDER BY a.amount DESC, a.id ASC) AS rn FROM perf_accounts a JOIN perf_dim d ON d.id = a.grp WHERE a.id <= 20 ORDER BY d.band, rn LIMIT 8").await;
+    assert_eq!(q7_part["rows"].as_array().unwrap().len(), 8);
+    assert_eq!(q7_part["rows"][0][2], json!(1));
+
+    // -------------------------------------------------------------------------
+    // Per-Cell Coprocessor Result Cache (`CellCoprCache`) + Per-Shard Invalidation!
+    // -------------------------------------------------------------------------
+    let agg_sql = "SELECT grp, COUNT(*), SUM(amount) FROM perf_accounts GROUP BY grp ORDER BY grp";
+    let top_sql = "SELECT id, amount FROM perf_accounts ORDER BY amount DESC, id ASC LIMIT 20";
+
+    // Cold run #1 -> populates cache on all 3 Cells.
+    let agg1 = sql_ok(&cli, &base, agg_sql).await;
+    let top1 = sql_ok(&cli, &base, top_sql).await;
+    let ts_before_update = agg1["lsn"].as_u64().unwrap();
+
+    // Warm run #2 -> must hit CellCoprCache on ALL 3 Cells and return bit-for-bit identical output!
+    let agg2 = sql_ok(&cli, &base, agg_sql).await;
+    let top2 = sql_ok(&cli, &base, top_sql).await;
+    assert_eq!(agg2["rows"], agg1["rows"]);
+    assert_eq!(top2["rows"], top1["rows"]);
+
+    let cell_urls = [c1.url(), c2.url(), c3.url()];
+    let mut hits_before = [0u64; 3];
+    let mut misses_before = [0u64; 3];
+    for (i, u) in cell_urls.iter().enumerate() {
+        let m = cli.get(format!("{u}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+        hits_before[i] = prom_metric_u64(&m, "simpledb_copr_cache_hits_total");
+        misses_before[i] = prom_metric_u64(&m, "simpledb_copr_cache_misses_total");
+        assert!(hits_before[i] >= 2, "Cell {i} must record >= 2 copr cache hits on repeated GROUP BY + Top 20, got {}", hits_before[i]);
+        assert!(prom_metric_u64(&m, "simpledb_scan_range_total") > 0, "R0 scan metrics must be exported on Cell {i}");
+    }
+
+    // Mutate ONLY 1 row on Cell 1 (`id = 1`, which lives in p0 on c1).
+    sql_ok(&cli, &base, "UPDATE perf_accounts SET amount = amount + 100000 WHERE id = 1").await;
+
+    // Re-run GROUP BY & Top 20 immediately after write:
+    // 1. Must reflect exact +100000 update (ZERO stale reads!).
+    // 2. Cell 1 must miss & recompute; Cell 2 & Cell 3 must stay 100% WARM (0 new misses, +2 new hits)!
+    let agg3 = sql_ok(&cli, &base, agg_sql).await;
+    let top3 = sql_ok(&cli, &base, top_sql).await;
+    assert_ne!(agg3["rows"], agg1["rows"], "Cell 1 write must immediately invalidate Cell 1 copr cache");
+    assert_eq!(top3["rows"][0][0], json!(1), "updated id=1 (+100000) must immediately become #1 in Top 20");
+
+    for (i, u) in cell_urls.iter().enumerate() {
+        let m = cli.get(format!("{u}/v1/metrics")).send().await.unwrap().text().await.unwrap();
+        let h = prom_metric_u64(&m, "simpledb_copr_cache_hits_total");
+        let ms = prom_metric_u64(&m, "simpledb_copr_cache_misses_total");
+        if i == 0 {
+            assert!(ms > misses_before[0], "mutated Cell 1 must record cache misses after UPDATE");
+        } else {
+            assert_eq!(ms, misses_before[i], "untouched sibling Cell {} must NOT be invalidated by Cell 1 write!", i + 1);
+            assert!(h >= hits_before[i] + 2, "untouched sibling Cell {} must serve both queries from warm cache!", i + 1);
+        }
+    }
+
+    // Historical `as_of_lsn` read BEFORE the update MUST return pre-update `agg1` and MUST NOT poison cache!
+    let agg_hist = cli
+        .post(format!("{base}/v1/query"))
+        .json(&json!({ "sql": agg_sql, "as_of_lsn": ts_before_update }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(agg_hist["rows"], agg1["rows"], "historical as_of_lsn read must bypass latest cache and return old snapshot");
+    let agg4 = sql_ok(&cli, &base, agg_sql).await;
+    assert_eq!(agg4["rows"], agg3["rows"], "historical read must NEVER poison latest CellCoprCache");
+
+    // Interactive transaction overlay MUST bypass cache and never poison other readers!
+    let tx_id = cli.post(format!("{base}/v1/tx/begin")).json(&json!({})).send().await.unwrap().json::<Value>().await.unwrap()["tx_id"].as_str().unwrap().to_owned();
+    let _ = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": "UPDATE perf_accounts SET amount = amount + 500000 WHERE id = 2", "tx_id": &tx_id })).send().await.unwrap();
+    let tx_top = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": top_sql, "tx_id": &tx_id })).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(tx_top["rows"][0][0], json!(2), "in-tx Top 20 must bypass copr cache and see uncommitted overlay");
+    let _ = cli.post(format!("{base}/v1/tx/rollback")).json(&json!({ "tx_id": &tx_id })).send().await.unwrap();
+    let agg5 = sql_ok(&cli, &base, agg_sql).await;
+    assert_eq!(agg5["rows"], agg3["rows"], "rolled-back tx overlay must never poison copr cache");
+
+    router.shutdown().await;
+    c1.shutdown().await;
+    c2.shutdown().await;
+    c3.shutdown().await;
 }

@@ -180,6 +180,8 @@ impl CellLockTable {
         pub fn set_persisted_read_ts_floor(&self, ts: u64) { self.3.fetch_max(ts.min(u64::MAX - 3), SC); }
         pub fn len(&self) -> usize { self.0.iter().map(|e| e.1.load(SC)).sum() }
         pub fn is_empty(&self) -> bool { self.len() == 0 }
+        /// O(1) lock-free check whether `(tid, tbl)` currently has any active (persisted or tentative) lock.
+        #[inline] pub fn has_any_lock(&self, tid: Tid, tbl: Tbl) -> bool { self.0.get(&(tid, tbl)).is_some_and(|s| s.nonempty()) }
         pub fn clear(&self) { self.0.clear(); self.wake_all_if_waiting(); }
         pub fn clear_table(&self, tid: Tid, tbl: Tbl) { self.0.remove(&(tid, tbl)); self.2.remove_if(&(tid, tbl), |_, v| Arc::strong_count(v) == 1); self.wake_all_if_waiting(); }
         pub fn clear_tenant(&self, tid: Tid) {

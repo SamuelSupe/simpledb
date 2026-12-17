@@ -96,7 +96,7 @@ pub trait WalUploadBackend: Send + Sync {
 pub trait ReplicatedWal: Send + Sync {
     async fn check_members(&self) -> R<()>;
     fn configure_voters(&self, _cfg: &simpledb_common::config::WalVoters, _en: bool) -> R<()> { Err(sto("dedicated WAL voters require etcd full")) }
-    fn stage(&self, _e: &WalEntryRef, _b: B, _ep: Epoch) {}
+    fn stage(&self, _e: &WalEntryRef, _b: B, _ep: Epoch) -> bool { false }
     async fn publish_prefix(&self, _ep: Epoch, _bar: bool) -> R<()> { Ok(()) }
     async fn replicate(&self, e: &WalEntryRef, b: B, ep: Epoch) -> Result<(), Cpe>;
     async fn read_pending(&self, seq: u64, path: &str) -> R<Option<B>>;

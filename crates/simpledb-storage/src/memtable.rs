@@ -116,17 +116,44 @@ impl MemTable {
     }
     pub(crate) fn visit_visible_filtered<Err>(
         &self, s: &[u8], e: &[u8], ts: Lsn,
-        mut skip: impl FnMut(&[u8], Lsn) -> bool, mut on_entry: impl FnMut(&B, usize, Lsn, &Ev) -> Result<bool, Err>,
+        skip: impl FnMut(&[u8], Lsn) -> bool, mut on_entry: impl FnMut(&B, usize, Lsn, &Ev) -> Result<bool, Err>,
     ) -> Result<(), Err> {
-        ret_if!(s >= e, Ok(())); let mut cur = self.0.lower_bound(Bound::Included(&Ik::new(s, u64::MAX))); while let Some(en) = cur {
-            let raw = &en.key().0; let (uk, kts) = ok_or!(decode_mvcc_key(raw) => { cur = en.next(); continue }); brk_if!(uk >= e); if kts > ts {
+        let _ = self.visit_visible_filtered_seek(s, e, ts, skip, |raw, ul, kts, v, _| {
+            Ok(if on_entry(raw, ul, kts, v)? { crate::VisitAction::Continue } else { crate::VisitAction::Stop })
+        })?;
+        Ok(())
+    }
+    pub(crate) fn visit_visible_filtered_seek<Err>(
+        &self, s: &[u8], e: &[u8], ts: Lsn,
+        mut skip: impl FnMut(&[u8], Lsn) -> bool,
+        mut on_entry: impl FnMut(&B, usize, Lsn, &Ev, &mut Vec<u8>) -> Result<crate::VisitAction, Err>,
+    ) -> Result<(u64, u64), Err> {
+        ret_if!(s >= e, Ok((0, 0)));
+        let (mut visited, mut jumps) = (0u64, 0u64);
+        let mut seek_buf = Vec::with_capacity(64);
+        let mut cur = self.0.lower_bound(Bound::Included(&Ik::new(s, u64::MAX)));
+        while let Some(en) = cur {
+            let raw = &en.key().0; let (uk, kts) = ok_or!(decode_mvcc_key(raw) => { cur = en.next(); continue }); brk_if!(uk >= e);
+            visited += 1;
+            if kts > ts {
                 let t = Ik::new(uk, ts); cur = match en.next() { Some(n) if n.key() < &t => self.0.lower_bound(Bound::Included(&t)), o => o };
                 continue;
             }
-            brk_if!(!skip(uk, kts) && !on_entry(raw, uk.len(), kts, en.value())?);
+            if !skip(uk, kts) {
+                match on_entry(raw, uk.len(), kts, en.value(), &mut seek_buf)? {
+                    crate::VisitAction::Stop => break,
+                    crate::VisitAction::SeekTo if !seek_buf.is_empty() && seek_buf.as_slice() > uk => {
+                        jumps += 1;
+                        if seek_buf.as_slice() >= e { break; }
+                        cur = self.0.lower_bound(Bound::Included(&Ik::new(&seek_buf, u64::MAX)));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             cur = match en.next() { Some(n) if n.key().user_key() == uk => { self.0.lower_bound(Bound::Excluded(&Ik::new(uk, 0))) } o => o };
         }
-        Ok(())
+        Ok((visited, jumps))
     }
     pub fn visit_puts_filtered<Err>(
         &self, s: &[u8], e: &[u8], ts: Lsn, skip: impl FnMut(&[u8], Lsn) -> bool, mut on_put: impl FnMut(&B, usize, &B) -> Result<bool, Err>,
@@ -176,6 +203,29 @@ impl MemCursor {
                 }
                 ret_if!(!self.refill(Some(ts), skip), false);
             }
+        }
+        /// R1: Jump forward to the first visible entry with `user_key >= target`.
+        pub fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> bool {
+            if let Some((ik, _)) = self.3.front() && decode_mvcc_key(ik).is_ok_and(|(uk, t)| uk >= target && t <= ts) {
+                return true;
+            }
+            if let Some((bik, _)) = self.3.back() && decode_mvcc_key(bik).is_ok_and(|(uk, _)| uk >= target) {
+                while let Some((ik, _)) = self.3.front() {
+                    if decode_mvcc_key(ik).is_ok_and(|(uk, t)| uk >= target && t <= ts) { return true; }
+                    self.3.pop_front();
+                }
+            } else {
+                self.3.clear();
+                if self.2.as_ref().is_some_and(|hi| target >= hi.user_key()) {
+                    self.4 = true;
+                    return false;
+                }
+                let next_lo = Ik::new(target, u64::MAX);
+                let adv = matches!(&self.1, Bound::Unbounded)
+                    || matches!(&self.1, Bound::Included(c) | Bound::Excluded(c) if c < &next_lo);
+                if adv { self.1 = Bound::Included(next_lo); }
+            }
+            self.seek_next_visible(ts, None, false)
         }
         fn refill(&mut self, ts: Option<Lsn>, skip: Option<&[u8]>) -> bool {
         ret_if!(self.4, false); if let Some(s) = skip {

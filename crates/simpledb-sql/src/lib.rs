@@ -13,6 +13,7 @@ pub mod parser;
 pub mod partial_agg;
 pub mod planner;
 pub mod qos;
+pub mod rel_plan;
 pub mod row_io;
 pub mod session;
 pub mod stream_scan;

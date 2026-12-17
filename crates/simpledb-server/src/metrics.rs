@@ -59,7 +59,16 @@ impl ServerMetrics {
                 "simpledb_wal_persist_us_total" => wc.persist_us_total, "simpledb_wal_persisted_batches_total" => wc.persisted_batches_total,
                 "simpledb_wal_voter_collect_total" => wc.voter_collect_total, "simpledb_wal_voter_collect_us_total" => wc.voter_collect_us_total,
                 "simpledb_wal_sync_confirmed_total" => wc.sync_confirmed_total, "simpledb_wal_durability_waits_total" => wc.durability_waits_total,
-                "simpledb_wal_durability_wait_us_total" => wc.durability_wait_us_total, "simpledb_active_txns" => active_txns,
+                "simpledb_wal_durability_wait_us_total" => wc.durability_wait_us_total,
+                "simpledb_wal_prestage_hits_total" => wc.prestage_hits_total,
+                "simpledb_wal_prestage_fallbacks_total" => wc.prestage_fallbacks_total,
+                "simpledb_wal_quorum_confirm_us_total" => wc.quorum_confirm_us_total,
+                "simpledb_wal_quorum_confirm_count" => wc.quorum_confirm_count,
+                "simpledb_wal_quorum_confirm_ewma_us" => wc.quorum_confirm_ewma_us,
+                "simpledb_wal_post_quorum_publish_us_total" => wc.post_quorum_publish_us_total,
+                "simpledb_wal_pipelined_batches_total" => wc.pipelined_batches_total,
+                "simpledb_compaction_io_throttle_active_total" => wc.io_throttle_active_total,
+                "simpledb_active_txns" => active_txns,
                 "simpledb_held_locks" => locks.held_entry_count(), "simpledb_deadlocks_total" => locks.deadlocks_total(),
                 "simpledb_slow_queries_total" => diag.slow_queries_total(), "simpledb_auth_failures_total" => diag.auth_failures_total(),
                 "simpledb_audit_exported_total" => diag.audit_exported_total(), "simpledb_audit_dropped_total" => diag.audit_dropped_total(),
@@ -71,6 +80,12 @@ impl ServerMetrics {
                 "simpledb_object_store_puts_total" => s.object_store.puts + s.object_store.conditional_puts,
                 "simpledb_block_cache_hits_l1_total" => s.cache.block_hits_l1, "simpledb_block_cache_hits_l2_total" => s.cache.block_hits_l2,
                 "simpledb_block_cache_misses_total" => s.cache.block_misses,
+                "simpledb_scan_range_total" => s.scan_amp.range_scans_total,
+                "simpledb_scan_internal_keys_total" => s.scan_amp.internal_keys_visited,
+                "simpledb_scan_mvcc_versions_skipped_total" => s.scan_amp.mvcc_versions_skipped,
+                "simpledb_scan_visible_rows_total" => s.scan_amp.visible_rows_emitted,
+                "simpledb_scan_seek_jumps_total" => s.scan_amp.seek_jumps_total,
+                "simpledb_scan_seek_blocks_skipped_total" => s.scan_amp.seek_blocks_skipped,
             }
             let all_tenants = tenants.list_tenants_arc().await.ok(); if let Some(ref all) = all_tenants && !all.is_empty() {
                 let live: std::collections::HashSet<&str> = all.iter().map(|t| t.slug.as_str()).collect(); self.prune_tenants(&live);
@@ -97,5 +112,15 @@ impl ServerMetrics {
             let omitted = om_q.max(om_s);
             when!(omitted > 0 => { let _ = writeln!(out, "simpledb_tenants_omitted_from_metrics{{role=\"{r}\"}} {omitted}"); }); out
         }
+    }
+}
+
+pub fn append_copr_cache_metrics(out: &mut String, r: NodeRole, c: crate::internal_dist::CoprCacheSnapshot) {
+    emit_g! { out, r,
+        "simpledb_copr_cache_hits_total" => c.hits,
+        "simpledb_copr_cache_misses_total" => c.misses,
+        "simpledb_copr_cache_inserts_total" => c.inserts,
+        "simpledb_copr_cache_coalesced_total" => c.coalesced,
+        "simpledb_copr_cache_weighted_bytes" => c.weighted_bytes,
     }
 }

@@ -38,13 +38,15 @@ def_fns! {
                 r.and_then(|()| inner.check_unfenced().map(|()| bytes).map_err(|_| Cpe::AlreadyExists))
             }
             Err(e) => Err(e),
-        }; inner.commit_queue.record_persist(started, res.is_ok()); drop(permits);
+        }; inner.commit_queue.record_persist(started, res.is_ok()); inner.update_io_pressure(); drop(permits);
         when!(matches!(res, Err(Cpe::AlreadyExists)) => inner.fenced.store(true, REL));
         if let Some(tx) = ack { when!(res.is_err() => inner.durable_notify.notify_waiters()); let _ = tx.send(res.map(|_| ())); return; }
         match res {
             Ok(bytes) => {
+                let pub_start = Instant::now();
                 inner.publish_durable_wal(wref.wal_seq, wref.max_ts, wref.commit_unix_ms, mid, bytes);
                 inner.commit_queue.record_sync_confirmed(sync_w.into_iter().map(|(tx, ts)| usize::from(tx.send(Ok(ts)).is_ok())).sum());
+                inner.commit_queue.record_post_quorum_publish(pub_start);
             }
             Err(err) => {
                 tracing::error!(wal_seq = wref.wal_seq, "pipelined WAL persist failed; fencing primary"); inner.fence_and_notify();

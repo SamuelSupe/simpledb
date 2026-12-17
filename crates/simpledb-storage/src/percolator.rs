@@ -162,12 +162,25 @@ impl PercolatorStorage {
             for (idx, lk) in lks.iter().enumerate() {
                 when!(let Some(l) = self.1.record_read_and_check_lock_parts(t, b, lk, ts) => return Err(locked_err(&l)));
                 let pfx = wk_pfx(t, b, lk);
-                let mut sk = bytes::BytesMut::with_capacity(pfx.len() + 8);
-                sk.extend_from_slice(&pfx);
-                sk.extend_from_slice(&(!ts).to_be_bytes());
                 let ek = prefix_end_ok(&pfx)?;
-                let hit = self.first_write(&sc, &sk, &ek, |c, w| (c <= ts && !matches!(w.kind, Wk::Rollback | Wk::Lock)).then_some(true)).await?;
-                match hit.map(|(_, w)| w) {
+                let mut hit: Option<Mw> = None;
+                sc.visit_puts_seek(&pfx, &ek, self.0.visible_lsn(), &mut |raw_k, raw_v, seek_buf| {
+                    let (_, c) = some_or!(wk_parts(raw_k) => return Ok(crate::VisitAction::Continue));
+                    if c > ts {
+                        self.0.record_table_write_ts(t, b, c);
+                        seek_buf.clear();
+                        seek_buf.extend_from_slice(&pfx);
+                        seek_buf.extend_from_slice(&(!ts).to_be_bytes());
+                        return Ok(crate::VisitAction::SeekTo);
+                    }
+                    let w = Mw::decode_bytes(raw_v)?;
+                    if matches!(w.kind, Wk::Rollback | Wk::Lock) {
+                        return Ok(crate::VisitAction::Continue);
+                    }
+                    hit = Some(w);
+                    Ok(crate::VisitAction::Stop)
+                }).await?;
+                match hit {
                     Some(Mw { kind: Wk::PutInline(v), .. }) => slots.push(Some(Ok(v))),
                     Some(Mw { kind: Wk::PutDataRef, start_ts, .. }) => {
                         data_keys.push((idx, dk_key(t, b, lk, start_ts), start_ts));
@@ -227,11 +240,49 @@ impl PercolatorStorage {
     async fn visit_writes<F: FnMut(&[u8], u64, Mw, &mut bool) -> R<bool> + Send>(
         &self, sc: &Tss, s: &[u8], e: &[u8], (snap, hi): (u64, u64), mut on: F,
     ) -> R<()> {
-        let (mut last, mut done) = (Vec::with_capacity(64), false); sc.visit_puts(s, e, snap, &mut |k, v| {
+        let (mut last, mut done, mut skipped_on_row) = (Vec::with_capacity(64), false, 0u32);
+        let (mut total_skipped, mut total_visible) = (0u64, 0u64);
+        let res = sc.visit_puts_seek(s, e, snap, &mut |k, v, seek_buf| {
             let (pfx, ts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
-            when!(last.as_slice() != pfx => last.clear(); last.extend_from_slice(pfx); done = false); ret_if!(done || ts > hi, Ok(true));
-            let w = Mw::decode_bytes(v)?; ret_if!(matches!(w.kind, Wk::Rollback | Wk::Lock), Ok(true)); on(k, ts, w, &mut done)
-        }).await
+            if last.as_slice() != pfx {
+                last.clear();
+                last.extend_from_slice(pfx);
+                done = false;
+                skipped_on_row = 0;
+            }
+            if done {
+                total_skipped += 1;
+                skipped_on_row += 1;
+                // R1: After deciding a row's visible result (first visible Put/Delete at ts <= hi),
+                // jump all LSM cursors directly to `prefix_end(pfx)` on the very first obsolete
+                // historical version so long update chains skip linear memcmp + dead SST blocks.
+                // Single-version rows never reach this branch (zero overhead on fresh/compacted data).
+                if skipped_on_row >= 1 && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
+                    return Ok(crate::VisitAction::SeekTo);
+                }
+                return Ok(crate::VisitAction::Continue);
+            }
+            if ts > hi {
+                if let Some((tid, tbl, _)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
+                    self.0.record_table_write_ts(tid, tbl, ts);
+                }
+                total_skipped += 1;
+                return Ok(crate::VisitAction::Continue);
+            }
+            let w = Mw::decode_bytes(v)?;
+            if matches!(w.kind, Wk::Rollback | Wk::Lock) {
+                total_skipped += 1;
+                return Ok(crate::VisitAction::Continue);
+            }
+            let was_done = done;
+            let keep = on(k, ts, w, &mut done)?;
+            if done && !was_done { total_visible += 1; }
+            Ok(if keep { crate::VisitAction::Continue } else { crate::VisitAction::Stop })
+        }).await;
+        if total_skipped > 0 || total_visible > 0 {
+            self.0.record_mvcc_scan_amp(total_skipped, total_visible);
+        }
+        res
     }
     pub async fn mvcc_visit_puts<F: FnMut(&[u8], &B) -> R<bool> + Send>(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, mut f: F) -> R<()> {
         when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));

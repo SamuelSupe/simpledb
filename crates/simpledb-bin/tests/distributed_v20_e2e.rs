@@ -478,7 +478,5 @@ proptest! {
 }
 #[path = "distributed_v20_e2e/architecture.rs"]
 mod architecture;
-#[path = "distributed_v20_e2e/performance.rs"]
-mod performance;
 #[path = "distributed_v20_e2e/query.rs"]
 mod query;

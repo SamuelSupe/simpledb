@@ -60,6 +60,7 @@ pub mod auth_cache;
 mod control;
 mod ddl;
 pub mod dist_exec;
+mod dist_rel;
 pub mod dist_txn;
 mod generation;
 pub mod grpc_client;

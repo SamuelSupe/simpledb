@@ -324,9 +324,11 @@ async fn distributed_plans_never_fall_through_to_local_storage() {
     let c = ThreeCellCluster::start(true, false).await; c.query("CREATE TABLE api_t (id BIGINT PRIMARY KEY,val BIGINT) PARTITION BY HASH(id) PARTITIONS 3")
     .await; c.query("INSERT INTO api_t VALUES (0,30),(1,20),(2,20)").await; for (path, b) in [
         ("/v1/query/batch", json!({"queries":[{"sql":"SELECT 1"},{"sql":"SELECT * FROM api_t"}]})), ("/v1/query/stream", json!({"sql":"SELECT * FROM api_t"})),
-        ("/v1/prepare", json!({"sql":"SELECT * FROM api_t WHERE id=?"})), ("/v1/query", json!({"sql":"SELECT * FROM api_t UNION ALL SELECT * FROM api_t"})),
+        ("/v1/prepare", json!({"sql":"SELECT * FROM api_t WHERE id=?"})),
+        ("/v1/query", json!({"sql":"WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n < 3) SELECT id FROM api_t JOIN r ON api_t.id = r.n"})),
         ("/v1/dump/sessions", json!({"database":"default"})),
     ] { let r = c.post(path, &b).await; assert_eq!(r.status(), 400, "{path} {:?}", r.text().await.unwrap()); }
+    assert_eq!(c.query("SELECT * FROM api_t UNION ALL SELECT * FROM api_t").await["rows"].as_array().unwrap().len(), 6);
     for sql in ["SELECT * FROM api_t", "SELECT val FROM api_t WHERE id=1", "INSERT INTO api_t VALUES (3,31)"] { let (status, v) = post(&c.primaries[0].url(), "/v1/query", json!({"sql":sql})).await; assert_eq!(status, 400, "{sql} {v}"); }
     for (sql, want) in [
         ("SELECT DISTINCT val FROM api_t ORDER BY val", json!([[20], [30]])), ("SELECT DISTINCT val FROM api_t ORDER BY val LIMIT 1 OFFSET 1", json!([[30]])),

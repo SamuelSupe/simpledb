@@ -37,8 +37,15 @@ type OptHit = R<Option<Hit>>;
 type Pt<'a> = PointLookup<'a>;
 type KvVec = R<Vec<(B, B)>>;
 type WatermarkFn = Arc<dyn Fn() -> Lsn + Send + Sync>;
+/// R1 iterator control returned by range-scan callbacks (`visit_raw_puts_seek`).
+/// Returning `SeekTo` after writing a target key into the provided scratch buffer jumps all
+/// underlying LSM cursors directly to the first visible entry `>= target` (skipping long chains
+/// of obsolete MVCC row versions without linear `memcmp` merging or decoding intermediate SST blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisitAction { Continue, Stop, SeekTo }
 type VisFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B) -> R<bool> + Send);
 type VisLsnFn<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v B, Lsn) -> R<bool> + Send);
+type VisSeekFn<'a> = &'a mut (dyn for<'k, 'v, 's> FnMut(&'k [u8], &'v B, &'s mut Vec<u8>) -> R<VisitAction> + Send);
 pub type ElrReleaseFn = Box<dyn FnOnce() + Send>;
 struct ElrGuard(Option<ElrReleaseFn>);
 impl ElrGuard { fn fire(&mut self) { when!(let Some(f) = self.0.take() => f()); } }
@@ -60,6 +67,25 @@ pub struct StorageRuntimeHooks {
 def_struct! {
     #[derive(Debug, Clone, Default)]
     pub struct ScanPage { pub entries: Vec<(B, B)>, pub has_more: bool }
+    /// R0 per-shard scan amplification telemetry accumulated across range scans & MVCC visibility passes.
+    #[derive(Debug, Clone, Default)]
+    pub struct ScanAmpMetrics {
+        pub range_scans_total: u64,
+        pub internal_keys_visited: u64,
+        pub mvcc_versions_skipped: u64,
+        pub visible_rows_emitted: u64,
+        pub seek_jumps_total: u64,
+        pub seek_blocks_skipped: u64,
+    }
+    #[derive(Default)]
+    struct ScanAmpCounters {
+        range_scans: AtomicU64,
+        internal_keys: AtomicU64,
+        mvcc_skipped: AtomicU64,
+        visible_rows: AtomicU64,
+        seek_jumps: AtomicU64,
+        seek_blocks_skipped: AtomicU64,
+    }
     #[derive(Debug, Clone, Default)]
     pub struct StorageMetricsSnapshot {
         pub visible_lsn: Lsn, pub durable_lsn: Lsn, pub writer_epoch: Epoch, pub manifest_id: u64,
@@ -67,11 +93,16 @@ def_struct! {
         pub l2_plus_sst_count: usize, pub group_commit_batches: u64, pub group_commit_txns: u64,
         pub pushed_wal_applied: u64, pub readable_lsn: Lsn, pub wal_commit: WalCommitMetrics,
         pub object_store: ObjectStoreMetricsSnapshot, pub cache: CacheMetricsSnapshot,
+        pub scan_amp: ScanAmpMetrics,
     }
     struct LsmCore {
         cfg: StorageConfig, store: Osc, cache: Tc, state: RwLock<LsmState>,
         atoms: [AtomicU64; 9], cat_shards: [RwLock<HashMap<Tid, (u64, Lsn)>>; TENANT_CAT_SHARDS],
         lock_table: Arc<CellLockTable>, safe_ts_tx: watch::Sender<u64>,
+        scan_amp: ScanAmpCounters,
+        table_write_state: dashmap::DashMap<(Tid, u32), (u64, u64)>,
+        copr_global_epoch: AtomicU64,
+        scan_amp_waker: std::sync::OnceLock<Arc<Notify>>,
     }
     struct PrimaryInner {
         lease_fence: std::sync::OnceLock<lease_fence::LeaseFence>, core: LsmCore,
@@ -87,6 +118,7 @@ def_struct! {
         _mem_waker: Option<Arc<dyn Fn() + Send + Sync>>,
         bg_runtime: Option<tokio::runtime::Handle>,
         split_barrier_mid: AtomicU64,
+        last_compact_scan_amp: SyncMutex<(u64, u64)>,
     }
     pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
     pub struct ReplicaStorage {
@@ -131,6 +163,11 @@ define_storage_engine! {
         lock_table() -> Option<&Arc<CellLockTable>> = None; safe_ts() -> u64 = 0;
         subscribe_safe_ts() -> Option<watch::Receiver<u64>> = None; set_safe_ts(_ts: u64) -> () = ();
         advance_replica_safe_ts(_ts: u64, _req: Lsn) -> bool = false; global_gc_safepoint() -> u64 = 0; set_global_gc_safepoint(_ts: u64) -> () = ();
+        record_mvcc_scan_amp(_skipped: u64, _visible: u64) -> () = ();
+        scan_amp_snapshot() -> ScanAmpMetrics = ScanAmpMetrics::default();
+        table_write_state(_tid: Tid, _tbl: u32) -> (u64, u64, u64) = (0, 0, 0);
+        record_table_write_ts(_tid: Tid, _tbl: u32, _cts: u64) -> () = ();
+        bump_copr_epoch() -> () = ();
     }
     rest {
         fn visible_lsn(&self) -> Lsn;
@@ -160,6 +197,10 @@ define_storage_engine! {
         }
         async fn visit_raw_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
             self.visit_raw_puts(s, e, ts, &mut |k, v| f(k, v, ts)).await
+        }
+        async fn visit_raw_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
+            let mut seek_buf = Vec::new();
+            self.visit_raw_puts(s, e, ts, &mut |k, v| Ok(!matches!(f(k, v, &mut seek_buf)?, VisitAction::Stop))).await
         }
         async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> KvVec;
         async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: usize) -> KvVec {
@@ -237,6 +278,7 @@ impl TenantScopedStorage {
         scan_ordered(l: Option<usize>, rev: bool) [l == Some(0) => vec![]] => scan_raw_ordered : Vec<(B, B)>;
         visit_puts(f: VisFn<'_>) [false => ()] => visit_raw_puts : ();
         visit_puts_with_lsn(f: VisLsnFn<'_>) [false => ()] => visit_raw_puts_with_lsn : ();
+        visit_puts_seek(f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek : ();
     }
     tenant_fwd! { commit commit_ops() => commit_batch; }
     tenant_fwd! {
@@ -386,17 +428,26 @@ def_fns! {
             }
         }
     }
-    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>) {
-        let (mut tc, mut tcat, mut tb) = (false, Vec::new(), Vec::<(Tid, u64)>::new()); for rec in &seg.records {
+    fn apply_wal_ops(mem: &MemTable, seg: &WalSegment) -> (bool, Vec<Tid>, Vec<(Tid, u32, u64)>) {
+        let (mut tc, mut tcat, mut tb, mut tbls) = (false, Vec::new(), Vec::<(Tid, u64)>::new(), Vec::<(Tid, u32, u64)>::new()); for rec in &seg.records {
             for op in &rec.ops {
                 let k = op.key(); let (put, val) = pick!(let WriteOp::Put { value, .. } = op => (true, Ev::Put(value.clone())) ; (false, Ev::Delete));
-                record_meta_touch(k, put, &mut tc, &mut tcat); if let Some((tid, b)) = crate::memtable::tenant_data_entry_bytes(k, &val) {
+                record_meta_touch(k, put, &mut tc, &mut tcat);
+                if let Some((tid, tbl, wts)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
+                    let cts = wts.unwrap_or(0);
+                    if let Some(ent) = tbls.iter_mut().find(|(t, b, _)| *t == tid && *b == tbl) {
+                        ent.2 = ent.2.max(cts);
+                    } else {
+                        tbls.push((tid, tbl, cts));
+                    }
+                }
+                if let Some((tid, b)) = crate::memtable::tenant_data_entry_bytes(k, &val) {
                     pick!(let Some((_, a)) = tb.iter_mut().find(|(t, _)| *t == tid) => *a += b ; tb.push((tid, b)));
                 }
                 mem.insert_raw(k, rec.commit_ts, val, seg.wal_seq);
             }
         }
-        when!(!tb.is_empty() => mem.add_tenant_bytes_batch(tb)); when!(seg.commit_unix_ms > 0 => mem.record_commit_ms(seg.commit_unix_ms)); (tc, tcat)
+        when!(!tb.is_empty() => mem.add_tenant_bytes_batch(tb)); when!(seg.commit_unix_ms > 0 => mem.record_commit_ms(seg.commit_unix_ms)); (tc, tcat, tbls)
     }
 }
 impl LsmCore {
@@ -412,12 +463,37 @@ impl LsmCore {
         fn apply_wal_drops(&self, drops: &[(Tid, Lsn)]) {
             ret_if!(drops.is_empty(), ()); let mut g = self.state.write(); let mut m = (*g.2).clone(); m.merge_drops(drops.iter().copied());
             m.refresh_level_disjoint(); g.2 = Arc::new(m);
+            self.copr_global_epoch.fetch_add(1, AR);
         }
         fn evict_dropped_tenant_cat_shard(&self, tid: Tid, dlsn: Lsn) {
             let prev_ed = self.cat_shards[(tid as usize) & (TENANT_CAT_SHARDS - 1)].write().remove(&tid).map_or(0, |(ed, _)| ed);
             self.atoms[A_CM_LSN].fetch_max(dlsn, AR); self.atoms[A_CM_EP].fetch_add(1, REL);
             self.atoms[A_BASE_LSN].fetch_max(dlsn, AR); self.atoms[A_BASE_EP].fetch_add(prev_ed.saturating_add(1), REL);
             self.atoms[A_CAT_LSN].fetch_max(dlsn, AR); self.atoms[A_CAT_EP].fetch_add(1, REL);
+            self.table_write_state.retain(|&(t, _), _| t != tid);
+            self.copr_global_epoch.fetch_add(1, AR);
+        }
+        fn record_table_writes(&self, tbls: &[(Tid, u32, u64)]) {
+            for &(tid, tbl, max_cts) in tbls {
+                self.table_write_state
+                    .entry((tid, tbl))
+                    .and_modify(|e| { e.0 = e.0.saturating_add(1); e.1 = e.1.max(max_cts); })
+                    .or_insert((1, max_cts));
+            }
+        }
+        fn record_table_write_ts(&self, tid: Tid, tbl: u32, cts: u64) {
+            self.table_write_state
+                .entry((tid, tbl))
+                .and_modify(|e| { e.1 = e.1.max(cts); })
+                .or_insert((0, cts));
+        }
+        fn table_write_state(&self, tid: Tid, tbl: u32) -> (u64, u64, u64) {
+            let ep = self.copr_global_epoch.load(ACQ);
+            let (wgen, cts) = self.table_write_state.get(&(tid, tbl)).map_or((0, 0), |v| *v.value());
+            (wgen, cts, ep)
+        }
+        fn bump_copr_epoch(&self) {
+            self.copr_global_epoch.fetch_add(1, AR);
         }
         fn bump_meta_epochs(&self, tc: bool, tcat: &[Tid], all_cat: bool, max_ts: Lsn) {
             let bump = |l: usize, e: usize| { self.atoms[l].fetch_max(max_ts, AR); self.atoms[e].fetch_add(1, REL); };
@@ -481,6 +557,32 @@ impl LsmCore {
         async fn visit_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
             self.visit_entries_lsn((s, e, None, ts), |uk, v, kts| pick!(let Ev::Put(b) = v => f(uk, b, kts) ; Ok(true))).await
         }
+        async fn visit_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
+            ret_if!(s >= e, Ok(()));
+            let snap = self.snap_read(ts, None)?;
+            self.visit_entries_snap_seek(snap, (s, e, None, ts), |uk, v, _, sb| {
+                pick!(let Ev::Put(b) = v => f(uk, b, sb) ; Ok(VisitAction::Continue))
+            }).await
+        }
+        fn scan_amp_snapshot(&self) -> ScanAmpMetrics {
+            ScanAmpMetrics {
+                range_scans_total: self.scan_amp.range_scans.load(RLX),
+                internal_keys_visited: self.scan_amp.internal_keys.load(RLX),
+                mvcc_versions_skipped: self.scan_amp.mvcc_skipped.load(RLX),
+                visible_rows_emitted: self.scan_amp.visible_rows.load(RLX),
+                seek_jumps_total: self.scan_amp.seek_jumps.load(RLX),
+                seek_blocks_skipped: self.scan_amp.seek_blocks_skipped.load(RLX),
+            }
+        }
+        fn record_mvcc_scan_amp(&self, skipped: u64, visible: u64) {
+            if skipped > 0 { self.scan_amp.mvcc_skipped.fetch_add(skipped, RLX); }
+            if visible > 0 { self.scan_amp.visible_rows.fetch_add(visible, RLX); }
+            if skipped >= 512 && skipped >= visible.saturating_mul(2)
+                && let Some(w) = self.scan_amp_waker.get()
+            {
+                w.notify_one();
+            }
+        }
         fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 {
             ret_if!(s >= e, 0); let g = self.state.read();
             let mut est = g.all_mems().fold(0u64, |a, m| a.saturating_add(m.approx_range_entries(s, e)));
@@ -501,6 +603,7 @@ impl LsmCore {
                 l2_plus_sst_count: g.2.levels.iter().skip(1).map(Vec::len).sum(),
                 group_commit_batches: batches, group_commit_txns: txns, pushed_wal_applied: pushed,
                 object_store: self.store.metrics(), cache: self.cache.metrics(), readable_lsn: vis, wal_commit: WalCommitMetrics::default(),
+                scan_amp: self.scan_amp_snapshot(),
             }
         }
         fn all_tenant_storage_bytes(&self) -> HashMap<Tid, u64> {
@@ -537,7 +640,10 @@ impl LsmCore {
                 cfg, store, cache, state: RwLock::new(LsmState(active, VecDeque::new(), Arc::new(m))),
                 atoms: [vis, 1, vis, 1, vis, 1, vis, 0, 0].map(AtomicU64::new),
                 cat_shards: std::array::from_fn(|_| RwLock::new(HashMap::new())), lock_table: Arc::new(CellLockTable::new()),
-                safe_ts_tx: watch::channel(0).0,
+                safe_ts_tx: watch::channel(0).0, scan_amp: ScanAmpCounters::default(),
+                table_write_state: dashmap::DashMap::new(),
+                copr_global_epoch: AtomicU64::new(1),
+                scan_amp_waker: std::sync::OnceLock::new(),
             }; core.hydrate_locks_from_lsm(vis).await?;
             if let Some((_, Ev::Put(b))) = core.read_entry(crate::mvcc_lock::DIST_MAX_READ_TS_FLOOR_KEY, vis).await? && b.len() == 8
             {
@@ -698,30 +804,75 @@ impl LsmCore {
         async fn visit_entries_snap(&self, snap: ReadSnap, rng: (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev) -> R<bool>) -> R<()> {
             self.visit_entries_snap_lsn(snap, rng, |uk, v, _| on(uk, v)).await
         }
-        async fn visit_entries_snap_lsn(&self, (mems, m): ReadSnap, (s, e, after, ts): (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev, Lsn) -> R<bool>) -> R<()> {
+        async fn visit_entries_snap_lsn(&self, snap: ReadSnap, rng: (&[u8], &[u8], Option<Lsn>, Lsn), mut on: impl FnMut(&[u8], &Ev, Lsn) -> R<bool>) -> R<()> {
+            self.visit_entries_snap_seek(snap, rng, |uk, v, kts, _| {
+                Ok(if on(uk, v, kts)? { VisitAction::Continue } else { VisitAction::Stop })
+            }).await
+        }
+        async fn visit_entries_snap_seek(
+            &self, (mems, m): ReadSnap, (s, e, after, ts): (&[u8], &[u8], Option<Lsn>, Lsn),
+            mut on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<VisitAction>,
+        ) -> R<()> {
             ret_if!(s >= e || after.is_some_and(|a| a >= ts), Ok(())); let (eager, groups, total) = Self::collect_ssts(&m, s, e, after, ts);
             let skip = |uk: &[u8], t: Lsn| after.is_some_and(|x| t <= x) || is_dropped(&m.dropped_tenants, uk, ts);
-            when!(mems.len() == 1 && total == 0 => return mems[0].visit_visible_filtered(s, e, ts, skip, |r, l, kts, v| on(&r[..l], v, kts)));
+            self.scan_amp.range_scans.fetch_add(1, RLX);
+            if mems.len() == 1 && total == 0 {
+                let (vis_k, jumps) = mems[0].visit_visible_filtered_seek(s, e, ts, skip, |r, l, kts, v, sb| on(&r[..l], v, kts, sb))?;
+                if vis_k > 0 { self.scan_amp.internal_keys.fetch_add(vis_k, RLX); }
+                if jumps > 0 { self.scan_amp.seek_jumps.fetch_add(jumps, RLX); }
+                return Ok(());
+            }
             let (st, ca) = (&self.store, &self.cache); let mut srcs = self.open_range_sources(mems, &m, (eager, groups), (s, e, false),
                 |mt| MergeSource::Mem(mt.cursor_range(s, e)),
                 |mat, sm| MergeSource::Sst(Box::new(SstCursor::concat(st.clone(), ca.clone(), sm, mat, Some((s, e))))),
                 |r, a, b| MergeSource::Sst(Box::new(r.into_cursor_range(a, b)))).await?;
             let mut i = 0; while i < srcs.len() { pick!(srcs[i].seek_next_visible(ts, None, false).await? => i += 1 ; _ = srcs.swap_remove(i)); }
-            let (mut last, mut has) = (Vec::with_capacity(64), false); while !srcs.is_empty() {
-                let mut idx = 0; if srcs.len() > 1 {
-                    let mut best = srcs[0].peek().unwrap().0; for (j, src) in srcs.iter().enumerate().skip(1) {
-                        let k = src.peek().unwrap().0; when!(simpledb_common::codec::cmp_internal_key(k, best).is_lt() => (idx, best) = (j, k));
+            let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
+            let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
+            let res: R<()> = async {
+                while !srcs.is_empty() {
+                    let mut idx = 0; if srcs.len() > 1 {
+                        let mut best = srcs[0].peek().unwrap().0; for (j, src) in srcs.iter().enumerate().skip(1) {
+                            let k = src.peek().unwrap().0; when!(simpledb_common::codec::cmp_internal_key(k, best).is_lt() => (idx, best) = (j, k));
+                        }
                     }
-                }
-                if let Some((ik, val)) = srcs[idx].peek() {
-                    let (uk, kts) = decode_mvcc_key(ik)?; if !has || uk != last.as_slice() {
-                        last.clear(); last.extend_from_slice(uk); has = true; ret_if!(!skip(&last, kts) && !on(&last, val, kts)?, Ok(()));
+                    let mut act = VisitAction::Continue;
+                    if let Some((ik, val)) = srcs[idx].peek() {
+                        vis_keys += 1;
+                        let (uk, kts) = decode_mvcc_key(ik)?; if !has || uk != last.as_slice() {
+                            last.clear(); last.extend_from_slice(uk); has = true;
+                            if !skip(&last, kts) {
+                                act = on(&last, val, kts, &mut seek_buf)?;
+                                if act == VisitAction::Stop { return Ok(()); }
+                            }
+                        }
                     }
+                    if act == VisitAction::SeekTo && !seek_buf.is_empty() && seek_buf.as_slice() > last.as_slice() {
+                        seek_jumps += 1;
+                        if seek_buf.as_slice() >= e { return Ok(()); }
+                        let mut si = 0usize;
+                        while si < srcs.len() {
+                            let needs_seek = srcs[si].peek().is_none_or(|(ik, _)| {
+                                decode_mvcc_key(ik).is_ok_and(|(uk, _)| uk < seek_buf.as_slice())
+                            });
+                            if needs_seek {
+                                let (alive, bskip) = srcs[si].seek_ge(&seek_buf, ts).await?;
+                                blocks_skipped += bskip;
+                                if !alive { srcs.swap_remove(si); continue; }
+                            }
+                            si += 1;
+                        }
+                        continue;
+                    }
+                    let alive = match srcs[idx].try_advance_in_mem(ts, Some(&last)) { Some(r) => r?, None => srcs[idx].seek_next_visible(ts, Some(&last), false).await? };
+                    when!(!alive => _ = srcs.swap_remove(idx));
                 }
-                let alive = match srcs[idx].try_advance_in_mem(ts, Some(&last)) { Some(r) => r?, None => srcs[idx].seek_next_visible(ts, Some(&last), false).await? };
-                when!(!alive => _ = srcs.swap_remove(idx));
-            }
-            Ok(())
+                Ok(())
+            }.await;
+            if vis_keys > 0 { self.scan_amp.internal_keys.fetch_add(vis_keys, RLX); }
+            if seek_jumps > 0 { self.scan_amp.seek_jumps.fetch_add(seek_jumps, RLX); }
+            if blocks_skipped > 0 { self.scan_amp.seek_blocks_skipped.fetch_add(blocks_skipped, RLX); }
+            res
         }
         async fn scan_rev(&self, s: &[u8], e: &[u8], ts: Lsn, lim: Option<usize>) -> KvVec {
             ret_if!(s >= e || lim == Some(0), Ok(vec![])); let (mems, m) = self.snap_read(ts, None)?;
@@ -791,7 +942,63 @@ impl PrimaryInner {
         fn check_unfenced(&self) -> R<()> { bail_if!(self.fenced.load(ACQ) || self.lease_expired(), E::WriterFenced); Ok(()) }
         fn check_writable(&self) -> R<()> { bail_if!(self.check_unfenced().is_err() || self.shutdown.load(ACQ), E::WriterFenced); Ok(()) }
         fn compaction_cancelled(&self) -> bool { self.shutdown.load(ACQ) || self.check_unfenced().is_err() }
-        fn install_manifest(&self, u: Mf) -> u64 { install_manifest_locked(&mut self.core.state.write(), u) }
+        fn install_manifest(&self, u: Mf) -> u64 {
+            let mut g = self.core.state.write();
+            let struct_changed = g.2.sst_clips != u.sst_clips || g.2.dropped_tenants != u.dropped_tenants;
+            let mid = install_manifest_locked(&mut g, u);
+            drop(g);
+            if struct_changed { self.core.bump_copr_epoch(); }
+            mid
+        }
+        /// R2: Determine whether background L0->L1 compaction should trigger based on:
+        /// 1. CF_LOCK fast purge (`lock_l0 >= 2`),
+        /// 2. Configured L0 file-count threshold (`data_l0 >= l0_compaction_trigger`),
+        /// 3. Overlapping L0 version-density byte threshold (`data_l0 >= 2`, overlapping ranges,
+        ///    total L0 bytes >= max(256 KiB, memtable_size_bytes / 2)), preventing multi-version
+        ///    stalls right below `l0_compaction_trigger`, or
+        /// 4. Observed MVCC scan amplification (`data_l0 >= 1` overlapping L0/L1 and live
+        ///    `mvcc_versions_skipped` delta >= 2x `visible_rows` delta with >= 500 rows).
+        fn should_trigger_l0_compaction(&self, m: &Mf, consume_scan_amp: bool) -> bool {
+            let lock_l0 = m.l0_ssts.iter().filter(|s| s.cf_filter() == Some(crate::manifest::ColumnFamily::Lock)).count();
+            if lock_l0 >= 2 { return true; }
+            let data_l0: Vec<&Sm> = m.l0_ssts.iter().filter(|s| s.cf_filter() != Some(crate::manifest::ColumnFamily::Lock)).collect();
+            if data_l0.len() >= self.core.cfg.l0_compaction_trigger { return true; }
+            if data_l0.is_empty() { return false; }
+            let overlaps = |a: &Sm, b: &Sm| a.max_user_key.as_ref() >= b.min_user_key.as_ref() && b.max_user_key.as_ref() >= a.min_user_key.as_ref();
+            let l1 = m.levels.first().map(Vec::as_slice).unwrap_or(&[]);
+            let has_overlap = data_l0.iter().enumerate().any(|(i, a)| {
+                data_l0[i + 1..].iter().any(|b| overlaps(a, b)) || l1.iter().any(|b| overlaps(a, b))
+            });
+            if !has_overlap { return false; }
+            let data_l0_bytes: u64 = data_l0.iter().map(|s| s.file_size).sum();
+            let density_bytes = (self.core.cfg.memtable_size_bytes as u64 / 2).max(256 << 10);
+            if data_l0.len() >= 2 && data_l0_bytes >= density_bytes {
+                return true;
+            }
+            let snap = self.core.scan_amp_snapshot();
+            let mut prev = self.last_compact_scan_amp.lock();
+            let d_skip = snap.mvcc_versions_skipped.saturating_sub(prev.0);
+            let d_vis = snap.visible_rows_emitted.saturating_sub(prev.1);
+            if d_vis >= 500 && d_skip >= d_vis.saturating_mul(2) {
+                if consume_scan_amp { *prev = (snap.mvcc_versions_skipped, snap.visible_rows_emitted); }
+                return true;
+            }
+            false
+        }
+        fn should_freeze_active_for_scan_amp(&self) -> bool {
+            let (active_sz, has_ssts) = {
+                let g = self.core.state.read();
+                (g.0.approx_size(), g.has_ssts())
+            };
+            if !has_ssts || active_sz < (self.core.cfg.memtable_size_bytes / 2).max(256 << 10) {
+                return false;
+            }
+            let snap = self.core.scan_amp_snapshot();
+            let prev = self.last_compact_scan_amp.lock();
+            let d_skip = snap.mvcc_versions_skipped.saturating_sub(prev.0);
+            let d_vis = snap.visible_rows_emitted.saturating_sub(prev.1);
+            d_vis >= 500 && d_skip >= d_vis.saturating_mul(2)
+        }
         fn emit_manifest_event(&self, mid: u64) { self.emit_repl(0, self.core.get_a(A_VIS), mid, None); }
         async fn update_manifest(&self, emit: bool, f: impl FnMut(&mut Mf) + Send) -> R<()> {
             let mid = self.install_manifest(self.manifest_coord.update(f).await?); when!(emit => self.emit_manifest_event(mid)); Ok(())
@@ -822,6 +1029,25 @@ impl PrimaryInner {
         fn advance_durable(&self, wal_seq: u64, lsn: Lsn, cms: u64) {
             self.atoms[P_DUR_WAL].fetch_max(wal_seq, AR); self.atoms[P_DUR_LSN].fetch_max(lsn, AR);
             self.atoms[P_READ_LSN].fetch_max(lsn, REL); self.atoms[P_DUR_MS].fetch_max(cms, AR); self.durable_notify.notify_waiters();
+        }
+        /// W1: Dynamically adjust background compaction I/O bandwidth with hysteresis based on
+        /// live WAL quorum-confirm EWMA and oldest pending commit age (floor 25%).
+        pub(super) fn update_io_pressure(&self) {
+            let ewma_us = self.commit_queue.quorum_confirm_ewma_us();
+            let oldest_us = self.commit_queue.oldest_pending_us();
+            let cur = self.io_limiter.pressure_pct();
+            let next = if ewma_us >= 20_000 || oldest_us >= 35_000 {
+                25
+            } else if ewma_us >= 12_000 || oldest_us >= 20_000 {
+                cur.min(50)
+            } else if ewma_us <= 6_000 && oldest_us <= 10_000 {
+                cur.saturating_add(25).min(100)
+            } else {
+                cur
+            };
+            if next != cur {
+                self.io_limiter.set_pressure_pct(next);
+            }
         }
         fn record_commit_stats(&self, tc: bool, tcat: &[Tid], ts: Lsn, has_sync: bool, txns: u64) {
             when!(has_sync => _ = self.atoms[P_SYNC_ELR].fetch_max(ts, REL)); self.core.bump_meta_epochs(tc, tcat, false, ts);
@@ -910,10 +1136,10 @@ impl PrimaryInner {
                     let (mid, need_now) = {
                         let mut g = self.core.state.write(); when!(let Some(p) = g.1.iter().position(|m| Arc::ptr_eq(m, &imm)) => _ = g.1.remove(p));
                         opt_m.map_or((None, false), |nm| {
-                            let lock_l0 = nm.l0_ssts.iter().filter(|s| s.cf_filter() == Some(crate::manifest::ColumnFamily::Lock)).count();
-                            let data_l0 = nm.l0_ssts.len() - lock_l0;
-                            let r = (Some(nm.manifest_id), lock_l0 >= 2 || data_l0 >= self.core.cfg.l0_compaction_trigger);
-                            install_manifest_locked(&mut g, nm); r
+                            let need = self.should_trigger_l0_compaction(&nm, false);
+                            let mid = nm.manifest_id;
+                            install_manifest_locked(&mut g, nm);
+                            (Some(mid), need)
                         })
                     };
                     let imm_bytes = imm.approx_size() as u64;
@@ -922,8 +1148,7 @@ impl PrimaryInner {
             }
             need_c |= trigger && {
                 let g = self.core.state.read();
-                let lock_l0 = g.2.l0_ssts.iter().filter(|s| s.cf_filter() == Some(crate::manifest::ColumnFamily::Lock)).count();
-                lock_l0 >= 2 || (g.2.l0_ssts.len() - lock_l0) >= self.core.cfg.l0_compaction_trigger
+                self.should_trigger_l0_compaction(&g.2, false)
             }; when!(need_c => self.compact_notify.notify_one()); Ok(())
         }
     }
@@ -1147,7 +1372,10 @@ impl PrimaryStorage {
                 atoms: [mseq, max_ts, max_ms, max_ts, max_ts, 0, 0].map(AtomicU64::new), commit_queue: cq, wal_ring: WalRingBuffer::new(ring_b),
                 repl_tx, safe_ts_hint_tx: watch::channel((0, 0, 0)).0, shutdown: AtomicBool::new(false), watermark_fn: RwLock::new(None), io_limiter: CompactionIoLimiter::new(io_bps),
                 sst_refs: RwLock::new(None), mem_budget: hooks.mem_budget, tracked_mem_bytes: AtomicU64::new(init_mem_bytes), _mem_waker: mem_waker, bg_runtime: hooks.bg_runtime, split_barrier_mid: AtomicU64::new(0),
-            }); let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
+                last_compact_scan_amp: SyncMutex::new((0, 0)),
+            });
+            let _ = inner.core.scan_amp_waker.set(cnf.clone());
+            let (commits, wk) = (run_group_commit_loop(inner.clone(), mseq, max_ms, commit_rx), Arc::downgrade(&inner));
             if let Some(w) = wal_worker {
                 w.send(Box::pin(commits)).map_err(|_| int_err("WAL worker stopped during open"))?;
                 when!(inner.core.cfg.wal_voters.is_some() => _ = bg_rt.spawn(wal_persist::run_indexer(wk.clone())));
@@ -1162,10 +1390,10 @@ impl PrimaryStorage {
 }
 def_fns! {
     fn apply_memtable(inner: &PrimaryInner, seg: &WalSegment, ts: Lsn, sync: bool) -> (bool, u64) {
-        let (freeze, mid, tc, tcat) = {
+        let (freeze, mid, tc, tcat, tbls) = {
             let _al = inner.apply_lock.lock(); let (a, mid) = { let g = inner.core.state.read(); (g.0.clone(), g.2.manifest_id) };
             let before_sz = a.approx_size() as u64;
-            let (tc, tcat) = apply_wal_ops(&a, seg);
+            let (tc, tcat, tbls) = apply_wal_ops(&a, seg);
             let after_sz = a.approx_size() as u64;
             inner.track_mem_delta(after_sz.saturating_sub(before_sz));
             let lim = inner.core.cfg.memtable_size_bytes;
@@ -1174,11 +1402,13 @@ def_fns! {
             let freeze = should_freeze && {
                 let mut g = inner.core.state.write(); let ok = Arc::ptr_eq(&g.0, &a) && (g.0.approx_size() >= lim || global_press);
                 when!(ok => g.freeze_active(&inner.core.cfg)); ok
-            }; (freeze, mid, tc, tcat)
+            }; (freeze, mid, tc, tcat, tbls)
         };
-        // Two-phase lock sync around A_VIS: stage incoming Put locks BEFORE advancing A_VIS,
-        // and apply exact WAL lock ops (including Deletes / min_commit_ts bumps) strictly AFTER.
-        stage_wal_lock_puts(&inner.core.lock_table, seg); inner.record_commit_stats(tc, &tcat, ts, sync, seg.records.len() as u64);
+        // Two-phase lock & copr-cache sync around A_VIS: stage incoming Put locks & bump per-table
+        // write generations BEFORE advancing A_VIS, and apply exact WAL lock ops strictly AFTER.
+        stage_wal_lock_puts(&inner.core.lock_table, seg);
+        inner.core.record_table_writes(&tbls);
+        inner.record_commit_stats(tc, &tcat, ts, sync, seg.records.len() as u64);
         replay_wal_lock_ops(&inner.core.lock_table, seg); (freeze, mid)
     }
 }
@@ -1319,20 +1549,31 @@ def_fns! {
             when!(local_sync && first.0.1 == Durability::Sync && deferred.is_empty() && ctrl.is_empty() && inner.p(P_DUR_WAL) < sc.2 =>
                 _ = inner.wait_wal_timeout(sc.2, fwin.min(ms(5))).await);
             b.push(first, &mut deferred); b.drain(&mut rx, &mut deferred, &mut ctrl);
+            const MAX_PIPELINED_WAL_BATCHES: u64 = 2;
+            const VOTER_PIPELINE_BATCH_TRIGGER: usize = 8;
+            const VOTER_MICRO_COLLECT_TARGET: usize = 16;
             let voter_b = cfg.replicated_wal && cfg.adaptive_group_commit && cfg.wal_voters.is_some();
             let target = pick!(local_sync => 8 ; pick!(cfg.replicated_wal && cfg.adaptive_group_commit && !voter_b => 32 ; 256));
             if inner.check_writable().is_ok() && b.0.len() < target && b.0.len() < 256 && b.1 < b.3 && deferred.is_empty() && ctrl.is_empty() && b.0.iter().any(|r| r.0.1 != Durability::Async) {
-                let (now, mut drain_after, mut voter_wait) = (tnow(), false, false); let (mut dl, linger) = if cfg.adaptive_group_commit {
-                    let (iv, out) = (fwin.min(ms(5)), sc.2.saturating_sub(inner.p(P_DUR_WAL)));
+                let (now, mut drain_after, mut voter_wait, mut micro_collect) = (tnow(), false, false, false);
+                let out_now = sc.2.saturating_sub(inner.p(P_DUR_WAL));
+                let mut wait_seq = sc.2;
+                let (mut dl, linger) = if cfg.adaptive_group_commit {
+                    let (iv, out) = (fwin.min(ms(5)), out_now);
                     let mut dl = last_sync_at.map_or(now, |l: tokio::time::Instant| l + iv); if voter_b {
                         (drain_after, dl) = (true, now);
-                        // A second tiny batch would contend for the same disks.
-                        // Collect behind the last issued sequence, not the penultimate
-                        // one. Idle traffic pays no timer and a slow quorum cannot
-                        // hold a partial batch past the existing collection budget.
-                        if out > 0 {
-                            // Two isolated singletons are a poor batching signal.
-                            // Keep their short budget anchored to the previous send.
+                        // W3: Bounded 2-batch pipelined WAL pre-staging.
+                        // - `out == 0`: flush immediately (0us single-client overhead).
+                        // - `out == 1`: if >= 8 txns (or half max batch bytes) are already queued,
+                        //   seal & stage batch N+1 immediately so Multi-LS voters coalesce [N, N+1]
+                        //   into fewer fdatasyncs; otherwise collect behind N (breaking early if
+                        //   arrivals reach >= 12 txns).
+                        // - `out >= 2`: wait for N-1 to confirm so at most 2 batches are in flight.
+                        if out >= MAX_PIPELINED_WAL_BATCHES {
+                            wait_seq = sc.2.saturating_sub(MAX_PIPELINED_WAL_BATCHES - 1);
+                            dl = now + (iv * 10).min(ms(20));
+                            voter_wait = dl > now;
+                        } else if out > 0 && b.0.len() < VOTER_PIPELINE_BATCH_TRIGGER && b.1 < b.3 / 2 {
                             dl = if out == 1 && last_sync_n <= 1 && b.0.len() == 1 && rx.is_empty() {
                                 last_sync_at.map_or(now, |last| last + iv.min(ms(2)))
                             } else { now + (iv * 10).min(ms(20)) }; voter_wait = dl > now;
@@ -1353,16 +1594,34 @@ def_fns! {
                     (dl, iv)
                 } else { (now + fwin.min(us(1200)), us(180)) };
                 // Keep one waiter and one absolute deadline across arrivals.
-                let deadline = dl; let wait = async { tokio::time::timeout_at(deadline, inner.wait_atomic_ge(P_DUR_WAL, sc.2, false)).await };
+                let deadline = dl; let had_voter_wait = voter_wait;
+                let wait = async { tokio::time::timeout_at(deadline, inner.wait_atomic_ge(P_DUR_WAL, wait_seq, false)).await };
                 tokio::pin!(wait); while b.0.len() < target && b.1 < b.3 {
                     let now = tnow(); let item = if voter_wait && now < dl {
-                        tokio::select! { biased; _ = &mut wait => { dl = tnow(); rx.try_recv().ok() } it = rx.recv() => it }
-                    } else if now < dl { tokio::time::timeout((dl - now).min(linger), rx.recv()).await.ok().flatten() }
-                    else { pick!(drain_after => rx.try_recv().ok() ; None) }; let req = some_or!(item.and_then(|it| ctrl.route(it)) => break);
+                        tokio::select! { biased; _ = &mut wait => {
+                            voter_wait = false;
+                            // W2: Adaptive post-confirm micro-collection (120..250us) only under
+                            // active multi-writer concurrency (`last_sync_n >= 4`, batch < 16).
+                            if voter_b && b.0.len() < VOTER_MICRO_COLLECT_TARGET && last_sync_n >= 4 && deferred.is_empty() && ctrl.is_empty() {
+                                let micro_us = (120 + (VOTER_MICRO_COLLECT_TARGET - b.0.len()) as u64 * 8).min(250);
+                                dl = tnow() + us(micro_us);
+                                micro_collect = true;
+                                match rx.try_recv() { Ok(it) => Some(it), Err(_) => continue }
+                            } else {
+                                dl = tnow();
+                                rx.try_recv().ok()
+                            }
+                        } it = rx.recv() => it }
+                    } else if now < dl {
+                        let step_lim = if micro_collect { us(250) } else { linger };
+                        tokio::time::timeout((dl - now).min(step_lim), rx.recv()).await.ok().flatten()
+                    } else { pick!(drain_after => rx.try_recv().ok() ; None) }; let req = some_or!(item.and_then(|it| ctrl.route(it)) => break);
                     brk_if!(!b.push(req, &mut deferred)); b.drain(&mut rx, &mut deferred, &mut ctrl);
                     brk_if!(!deferred.is_empty() || !ctrl.is_empty());
+                    if micro_collect && b.0.len() >= VOTER_MICRO_COLLECT_TARGET { break; }
+                    if voter_wait && out_now == 1 && b.0.len() >= 12 { break; }
                 }
-                when!(voter_wait => inner.commit_queue.record_voter_collect(now.elapsed()));
+                when!(had_voter_wait => inner.commit_queue.record_voter_collect(now.elapsed()));
             }
             when!(inner.check_writable().is_err() => b.0.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(E::WriterFenced))); continue);
             if sample_n > 0 && let Some(sent) = last_sync_at {
@@ -1395,9 +1654,13 @@ def_fns! {
                 let (s, res) = (Instant::now(), seg.encode()); inner.commit_queue.record_encode(s);
                 Some(ok_or!(res => |e| { sc.2 -= 1; drop(cbs); fail_waiters(sync_w.into_iter().chain(async_w), &e); continue }))
             } else { None }; let (freeze, mid) = apply_memtable(&inner, &seg, cur_ts, has_sync); drop(cbs); if has_sync {
+                if sc.2.saturating_sub(inner.p(P_DUR_WAL)) > 1 {
+                    inner.commit_queue.record_pipelined_batch();
+                }
                 (last_sync_n, last_sync_at) = (seg.records.len(), Some(tnow()));
                 if cfg.replicated_wal && cfg.wal_voters.is_some() && inner.check_unfenced().is_ok() && let Some(log) = inner.meta_backend.replicated_backend() {
-                    log.stage(&wref, enc.as_ref().unwrap().clone(), inner.writer_epoch);
+                    let staged = log.stage(&wref, enc.as_ref().unwrap().clone(), inner.writer_epoch);
+                    inner.commit_queue.record_prestage(staged);
                 }
             }
             let job = (wref, (!encode_now).then(|| Box::new(seg)), enc, mid, sync_w, None, permits);
@@ -1434,12 +1697,19 @@ def_fns! {
     }
     async fn run_background_compaction(weak: Weak<PrimaryInner>, notify: Arc<Notify>) {
         loop {
-            let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
-            let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => return); let need = {
+            let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+            let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => return);
+            // R2: If active MemTable holds >= half a memtable of updates overlapping SSTs while live
+            // scans experience heavy version amplification, flush it first so versions collapse to L1.
+            if inner.should_freeze_active_for_scan_amp() && inner.check_unfenced().is_ok() {
+                let _ = inner.freeze_active();
+                let _ = inner.drain_immutables_fifo(false).await;
+            }
+            let need = {
                 let g = inner.core.state.read();
-                let lock_l0 = g.2.l0_ssts.iter().filter(|s| s.cf_filter() == Some(crate::manifest::ColumnFamily::Lock)).count();
-                lock_l0 >= 2 || (g.2.l0_ssts.len() - lock_l0) >= inner.core.cfg.l0_compaction_trigger
-            }; if need && inner.check_unfenced().is_ok()
+                inner.should_trigger_l0_compaction(&g.2, true)
+            };
+            if need && inner.check_unfenced().is_ok()
                 && let Err(e) = inner.run_compaction(inner.core.get_a(A_VIS), None, false).await && !matches!(e, E::WriterFenced)
             { tracing::error!("background compaction failed: {e}"); }
         }
@@ -1489,6 +1759,11 @@ macro_rules! impl_storage_engine {
                 }
             }
             fn set_global_gc_safepoint(&self, ts: u64) { self.lsm_core().atoms[A_GC_SP].fetch_max(ts, AR); }
+            fn record_mvcc_scan_amp(&self, skipped: u64, visible: u64) { self.lsm_core().record_mvcc_scan_amp(skipped, visible); }
+            fn scan_amp_snapshot(&self) -> ScanAmpMetrics { self.lsm_core().scan_amp_snapshot() }
+            fn table_write_state(&self, tid: Tid, tbl: u32) -> (u64, u64, u64) { self.lsm_core().table_write_state(tid, tbl) }
+            fn record_table_write_ts(&self, tid: Tid, tbl: u32, cts: u64) { self.lsm_core().record_table_write_ts(tid, tbl, cts); }
+            fn bump_copr_epoch(&self) { self.lsm_core().bump_copr_epoch(); }
             fn advance_replica_safe_ts(&self, ts: u64, req: Lsn) -> bool {
                 ret_if!(self.lsm_core().get_a(A_VIS) < req, false); self.lsm_core().lock_table.observe_ts(ts);
                 let next = self.lsm_core().lock_table.compute_safe_ts(ts); if self.lsm_core().atoms[A_SAFE_TS].fetch_max(next, AR) < next {
@@ -1566,6 +1841,9 @@ impl_storage_engine! {
         async fn visit_raw_puts_with_lsn(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisLsnFn<'_>) -> R<()> {
             self.inner.check_unfenced()?; self.inner.core.visit_puts_with_lsn(s, e, ts, f).await?; self.inner.check_unfenced()
         }
+        async fn visit_raw_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
+            self.inner.check_unfenced()?; self.inner.core.visit_puts_seek(s, e, ts, f).await?; self.inner.check_unfenced()
+        }
         async fn wait_for_lsn(&self, min_lsn: Lsn, _t: Duration) -> R<Lsn> {
             self.inner.check_unfenced()?; let cur = self.visible_lsn();
             bail_if!(min_lsn > cur, E::ReplicaStale { local_lsn: cur, required_lsn: min_lsn }); Ok(cur)
@@ -1628,7 +1906,11 @@ impl_storage_engine! {
         fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
             let mut m = self.inner.core.base_metrics((
                 self.durable_lsn(), self.inner.writer_epoch, self.inner.atoms[P_BATCHES].load(RLX), self.inner.atoms[P_TXNS].load(RLX), 0,
-            )); (m.readable_lsn, m.wal_commit) = (self.inner.p(P_READ_LSN), self.inner.commit_queue.snapshot()); m
+            ));
+            let mut wc = self.inner.commit_queue.snapshot();
+            wc.io_throttle_active_total = self.inner.io_limiter.throttle_active_total();
+            (m.readable_lsn, m.wal_commit) = (self.inner.p(P_READ_LSN), wc);
+            m
         }
     }
 }
@@ -1696,12 +1978,13 @@ impl ReplicaStorage {
         fn apply_replica_seg(&self, seg: &WalSegment) -> Lsn {
             // Phase 1 (BEFORE A_VIS advances): stage any incoming lock Put ops so readers/safe_ts never skip them.
             stage_wal_lock_puts(&self.core.lock_table, seg); let active = self.core.state.read().0.clone();
-            let (tc, mut tcat) = apply_wal_ops(&active, seg);
+            let (tc, mut tcat, tbls) = apply_wal_ops(&active, seg);
             self.sync_replica_mem_budget(active.approx_size() as u64);
             if !seg.dropped_tenants.is_empty() {
                 for &(tid, _) in &seg.dropped_tenants { when!(!tcat.contains(&tid) => tcat.push(tid)); }
                 self.core.apply_wal_drops(&seg.dropped_tenants);
             }
+            self.core.record_table_writes(&tbls);
             self.core.bump_meta_epochs(tc || !seg.dropped_tenants.is_empty(), &tcat, false, seg.max_ts);
             self.last_wal_seq.store(seg.wal_seq, REL); self.writer_epoch.fetch_max(seg.writer_epoch, AR);
             let vis = self.core.atoms[A_VIS].fetch_max(seg.max_ts, AR).max(seg.max_ts);
@@ -1810,7 +2093,10 @@ impl ReplicaStorage {
                 self.writer_epoch.fetch_max(ep, AR);
                 if replaced { self.sync_replica_mem_budget(g.0.approx_size() as u64); }
             }
-            when!(fseq > cur_seq || vis_ts > prev_vis || da || sst_changed => self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis)));
+            when!(fseq > cur_seq || vis_ts > prev_vis || da || sst_changed => {
+                self.core.bump_meta_epochs(true, &[], true, vis_ts.max(prev_vis));
+                self.core.bump_copr_epoch();
+            });
             self.core.atoms[A_VIS].fetch_max(vis_ts, AR);
             // Phase 2 (STRICTLY AFTER A_VIS advances): finalize lock deletions / exact snapshot.
             if let Some(entries) = locks { self.core.lock_table.replace_all(entries); }
@@ -1859,6 +2145,14 @@ impl_storage_engine! {
             let mut emitted = false; match self.core.visit_puts_with_lsn(s, e, ts, &mut |k, v, kts| { emitted = true; f(k, v, kts) }).await {
                 Err(E::Storage(_)) if !emitted && ts >= self.min_retained_gc_ts() => {
                     let _ = self.sync_once().await; self.core.visit_puts_with_lsn(s, e, ts, f).await
+                }
+                other => other,
+            }
+        }
+        async fn visit_raw_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
+            let mut emitted = false; match self.core.visit_puts_seek(s, e, ts, &mut |k, v, sb| { emitted = true; f(k, v, sb) }).await {
+                Err(E::Storage(_)) if !emitted && ts >= self.min_retained_gc_ts() => {
+                    let _ = self.sync_once().await; self.core.visit_puts_seek(s, e, ts, f).await
                 }
                 other => other,
             }

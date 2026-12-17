@@ -19,17 +19,39 @@ pub(crate) type OptM = R<Option<Mf>>;
 type SstGroups<'a> = &'a [(&'a [Sm], bool)];
 const LEVEL_BUDGET_BYTES: [u64; 3] = [256 << 20, 2_560 << 20, 25_600 << 20];
 
-pub struct CompactionIoLimiter(u64, Duration, parking_lot::Mutex<Instant>);
+pub struct CompactionIoLimiter(u64, Duration, parking_lot::Mutex<Instant>, std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64);
 impl CompactionIoLimiter {
     def_fns! {
         pub fn new(rate: u64) -> Self {
             let b = pick!(rate == 0 => Duration::ZERO ; Duration::from_secs_f64((rate as f64 / 4.0).min(2.0 * 1024.0 * 1024.0) / rate as f64));
-            Self(rate, b, parking_lot::Mutex::new(Instant::now()))
+            Self(rate, b, parking_lot::Mutex::new(Instant::now()), std::sync::atomic::AtomicU32::new(100), std::sync::atomic::AtomicU64::new(0))
+        }
+        /// W1: Dynamically scale effective background compaction I/O bandwidth (`25..=100%`)
+        /// in response to live WAL confirm latency / pending-age pressure while preserving a
+        /// 25% floor so compaction debt never stalls completely.
+        pub fn set_pressure_pct(&self, pct: u32) {
+            self.3.store(pct.clamp(25, 100), RLX);
+        }
+        pub fn pressure_pct(&self) -> u32 { self.3.load(RLX) }
+        pub fn throttle_active_total(&self) -> u64 { self.4.load(RLX) }
+        pub fn effective_rate(&self) -> u64 {
+            let pct = self.3.load(RLX).clamp(25, 100) as u64;
+            if self.0 == 0 {
+                if pct >= 100 { 0 } else { ((32u64 << 20) * pct / 100).max(1 << 20) }
+            } else if pct >= 100 {
+                self.0
+            } else {
+                (self.0.saturating_mul(pct) / 100).max((self.0 / 4).max(1))
+            }
         }
         pub async fn throttle(&self, bytes: u64, cancel: &(dyn Fn() -> bool + Send + Sync)) {
-            ret_if!(self.0 == 0 || bytes == 0 || cancel(), ()); let target = {
+            let eff = self.effective_rate();
+            ret_if!(eff == 0 || bytes == 0 || cancel(), ());
+            if self.3.load(RLX) < 100 { self.4.fetch_add(1, RLX); }
+            let burst = if self.0 == 0 { Duration::from_millis(50) } else { self.1 };
+            let target = {
                 let (mut next, now) = (self.2.lock(), Instant::now());
-                *next = (*next).max(now.checked_sub(self.1).unwrap_or(now)) + Duration::from_secs_f64(bytes as f64 / self.0 as f64); *next
+                *next = (*next).max(now.checked_sub(burst).unwrap_or(now)) + Duration::from_secs_f64(bytes as f64 / eff as f64); *next
             }; while !cancel() { let now = Instant::now(); brk_if!(now >= target); tokio::time::sleep((target - now).min(ms(100))).await; }
         }
     }

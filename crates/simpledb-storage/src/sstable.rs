@@ -168,7 +168,62 @@ impl SstCursor {
         }
         pub async fn seek_next_visible(&mut self, ts: Lsn, skip: Option<&[u8]>, mut st: bool) -> R<bool> {
             loop {
-                when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r); st = false; ret_if!(!self.load_next(skip).await?, Ok(false));
+                when!(let Some(r) = self.try_advance_in_mem(ts, skip, st) => return r); st = false; ret_if!(!self.load_next(skip, None).await?, Ok(false));
+            }
+        }
+        /// R1: Jump forward to the first visible entry with `user_key >= target`, using galloping
+        /// search within the loaded block and index binary-search across SST blocks/files.
+        pub async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
+            if self.3.as_deref().is_some_and(|e| target >= e) {
+                self.7.clear();
+                (self.4, self.0, self.6) = (None, None, None);
+                return Ok((false, 0));
+            }
+            let mut blocks_skipped = 0u64;
+            if let Some(ref blk) = self.4 && self.5 < blk.entries.len() {
+                if decode_mvcc_key(&blk.entries[self.5].0).is_ok_and(|(uk, kts)| uk >= target && kts <= ts) {
+                    return Ok((true, 0));
+                }
+                let in_cur_blk = blk.entries.last().is_some_and(|(lk, _)| !cmp_ik(lk, target, u64::MAX).is_lt());
+                if in_cur_blk {
+                    let len = blk.entries.len();
+                    let mut lo = self.5;
+                    let mut step = 1usize;
+                    while lo + step < len && cmp_ik(&blk.entries[lo + step].0, target, u64::MAX).is_lt() {
+                        lo += step;
+                        step <<= 1;
+                    }
+                    let hi = (lo + step + 1).min(len);
+                    self.5 = lo + blk.entries[lo..hi].partition_point(|(k, _)| cmp_ik(k, target, u64::MAX).is_lt());
+                    if let Some(res) = self.try_advance_in_mem(ts, None, false) {
+                        return Ok((res?, 0));
+                    }
+                } else {
+                    self.4 = None;
+                    self.5 = 0;
+                }
+            } else {
+                self.4 = None;
+            }
+            if let Some(ref r) = self.0 {
+                if target > r.0.bounds.max_user_key.as_ref() {
+                    blocks_skipped += r.0.index.len().saturating_sub(self.1) as u64;
+                    self.7.clear();
+                    self.0 = None;
+                } else {
+                    let rel = r.0.index[self.1..].partition_point(|b| !cmp_ik(&b.first_internal_key, target, u64::MAX).is_gt());
+                    let target_bi = if rel == 0 { self.1 } else { self.1 + rel - 1 };
+                    if target_bi > self.1 {
+                        blocks_skipped += (target_bi - self.1) as u64;
+                        self.1 = target_bi;
+                        self.7.clear();
+                    }
+                    self.2 = Some(B::copy_from_slice(target));
+                }
+            }
+            loop {
+                if let Some(r) = self.try_advance_in_mem(ts, None, false) { return Ok((r?, blocks_skipped)); }
+                if !self.load_next(None, Some(target)).await? { return Ok((false, blocks_skipped)); }
             }
         }
         fn init_reader(&mut self, r: SstReader, range: Option<(&[u8], &[u8])>) {
@@ -193,7 +248,7 @@ impl SstCursor {
                 bi += 1;
             }
         }
-        async fn load_next(&mut self, skip: Option<&[u8]>) -> R<bool> {
+        async fn load_next(&mut self, skip: Option<&[u8]>, seek_ge: Option<&[u8]>) -> R<bool> {
             loop {
                 if let Some(bm) = self.0.as_ref().and_then(|r| r.0.index.get(self.1).cloned()) {
                     when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => self.7.clear(); (self.0, self.6) = (None, None); return Ok(false));
@@ -223,9 +278,27 @@ impl SstCursor {
                 }
                 self.7.clear();
                 self.0 = None; let t = some_or!(self.6.as_deref_mut() => return Ok(false));
-                let rng = t.5.clone(); let nxt = t.next_open(|m| skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)).await?;
+                let rng = t.5.clone();
+                let nxt = t.next_open(|m| {
+                    skip.is_some_and(|sk| m.max_user_key.as_ref() <= sk)
+                        || seek_ge.is_some_and(|tg| m.max_user_key.as_ref() < tg)
+                }).await?;
                 let r = some_or!(nxt => { self.6 = None; return Ok(false) });
-                self.init_reader(r, rng.as_ref().map(|(s, e)| (skip.filter(|sk| *sk > s.as_ref()).unwrap_or(s), e.as_ref())));
+                let eff_range = rng.as_ref().map(|(s, e)| {
+                    let mut st: &[u8] = s.as_ref();
+                    if let Some(sk) = skip && sk > st { st = sk; }
+                    if let Some(tg) = seek_ge && tg > st { st = tg; }
+                    (st, e.as_ref())
+                });
+                self.init_reader(r, eff_range);
+                if eff_range.is_none()
+                    && let Some(tg) = seek_ge
+                    && let Some(ref rd) = self.0
+                {
+                    let bi = rd.0.index.partition_point(|b| !cmp_ik(&b.first_internal_key, tg, u64::MAX).is_gt());
+                    self.1 = bi.saturating_sub(1);
+                    self.2 = Some(B::copy_from_slice(tg));
+                }
             }
         }
         pub fn try_advance_in_mem(&mut self, ts: Lsn, skip: Option<&[u8]>, step: bool) -> Option<R<bool>> {
@@ -405,6 +478,9 @@ impl MergeSource {
         }
         pub(crate) async fn seek_next_visible(&mut self, ts: Lsn, sk: Option<&[u8]>, st: bool) -> R<bool> {
             match self { Self::Mem(m) => Ok(m.seek_next_visible(ts, sk, st)), Self::Sst(s) => s.seek_next_visible(ts, sk, st).await }
+        }
+        pub(crate) async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
+            match self { Self::Mem(m) => Ok((m.seek_ge(target, ts), 0)), Self::Sst(s) => s.seek_ge(target, ts).await }
         }
     }
 }
