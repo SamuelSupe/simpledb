@@ -460,7 +460,7 @@ impl DistributedRuntime {
     pub(crate) fn pick_read_target(&self, cid: &str, read_ts: u64, pref: ReadPreference, force_primary: bool) -> DbResult<(Arc<NodeTarget>, bool)> {
         let cell = self.cell_pool(cid)?;
         let find_rep = || {
-            cell.snapshot()
+            cell.replica_snapshot()?
                 .replicas
                 .iter()
                 .find(|r| {
@@ -478,7 +478,7 @@ impl DistributedRuntime {
         if !force_primary && pref != ReadPreference::Primary && let Some(r) = find_rep() {
             return Ok((r, true));
         }
-        Ok((cell.primary(), false))
+        Ok((cell.require_primary()?, false))
     }
 
     pub(super) fn can_async(&self, nkeys: usize, secs: &[(u32, Bytes)]) -> bool {
@@ -583,11 +583,11 @@ impl DistributedRuntime {
     }
 
     pub async fn rpc_cell(&self, cid: &str, req: &DistRpcReq) -> DbResult<DistRpcResp> {
-        self.rpc_url(&self.cell_pool(cid)?.primary().url, req).await
+        self.rpc_url(&self.cell_pool(cid)?.require_primary()?.url, req).await
     }
 
     pub(crate) async fn rpc_cell_timeout(&self, cid: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
-        self.rpc_url_timeout(&self.cell_pool(cid)?.primary().url, req, timeout).await
+        self.rpc_url_timeout(&self.cell_pool(cid)?.require_primary()?.url, req, timeout).await
     }
 
     pub(super) async fn rpc_tmo(&self, cid: &str, req: &DistRpcReq, tmo: Option<Duration>) -> DbResult<DistRpcResp> {
@@ -615,11 +615,11 @@ impl DistributedRuntime {
             )));
         }
         if !self.grpc.should_skip_origin(base)
-            && let Some(resp) = self.grpc.try_unary_bytes(base, self.internal_token.as_deref(), raw_req.clone(), timeout).await?
+            && let Some(resp) = self.grpc.try_unary_encoded(base, self.internal_token.as_deref(), raw_req.clone(), timeout, crate::control::decision_ts(req)).await?
         {
             return Ok(resp);
         }
-        crate::control::send_bytes_with_timeout(&self.rpc_client, self.internal_token.as_deref(), base, raw_req, timeout).await
+        crate::control::send_bytes_with_timeout(&self.rpc_client, self.internal_token.as_deref(), base, raw_req, timeout, crate::control::decision_ts(req)).await
     }
 
     pub async fn authenticate_client(&self, slug: &str, bearer: Option<&str>) -> DbResult<TenantContext> {
@@ -631,7 +631,7 @@ impl DistributedRuntime {
         if !bypass_cache && let Some(ctx) = self.auth_cache.get(slug, &cell.cell_id, bearer) {
             return Ok(ctx);
         }
-        let url = cell.primary().url.clone();
+        let url = cell.require_primary()?.url.clone();
         match self.rpc_url(&url, &DistRpcReq::AuthenticateTenant(slug.into(), bearer.map(str::to_string))).await {
             Ok(DistRpcResp::Authenticated(ctx)) => {
                 self.auth_cache.put(slug, &cell.cell_id, bearer, ctx.clone());
@@ -699,7 +699,7 @@ impl DistributedRuntime {
     }
 
     async fn push_safe_ts_replicas(self: &Arc<Self>, cell: &Arc<CellPool>, p_s: u64, p_v: u64, gc_sp: u64, force_replicas: bool) {
-        let topo = cell.snapshot();
+        let Some(topo) = cell.replica_snapshot() else { return; };
         let tmo = Duration::from_millis(500);
         let prev = self.cell_prev_safe_ts.insert(cell.cell_id.clone(), p_s).unwrap_or(0);
         // Primary pushes `(p_s, p_v, gc_sp)` directly over gRPC/SSE to connected Replicas;
@@ -723,10 +723,10 @@ impl DistributedRuntime {
     }
 
     async fn push_safe_ts_cell(self: &Arc<Self>, cell: &Arc<CellPool>, safe_ts: u64, gc_sp: u64, force_replicas: bool) {
-        let topo = cell.snapshot();
-        if !topo.primary.healthy.load(Ordering::Acquire) { return; }
+        let Ok(primary) = cell.require_primary() else { return; };
+        if !primary.healthy.load(Ordering::Acquire) { return; }
         let tmo = Duration::from_millis(500);
-        let Ok(DistRpcResp::Ok(p_s, p_v)) = self.rpc_url_timeout(&topo.primary.url, &DistRpcReq::SafeTs(safe_ts, gc_sp, 0), tmo).await else {
+        let Ok(DistRpcResp::Ok(p_s, p_v)) = self.rpc_url_timeout(&primary.url, &DistRpcReq::SafeTs(safe_ts, gc_sp, 0), tmo).await else {
             return;
         };
         self.push_safe_ts_replicas(cell, p_s, p_v, gc_sp, force_replicas).await;
@@ -757,9 +757,9 @@ impl DistributedRuntime {
         let mut by_origin: BTreeMap<String, Vec<(String, Arc<CellPool>)>> = BTreeMap::new();
         let mut single_cells: Vec<Arc<CellPool>> = Vec::new();
         for cell in self.all_cells() {
-            let topo = cell.snapshot();
-            if !topo.primary.healthy.load(Ordering::Acquire) { continue; }
-            let ep = simpledb_proto::LsEndpoint::parse(&topo.primary.url);
+            let Ok(primary) = cell.require_primary() else { continue; };
+            if !primary.healthy.load(Ordering::Acquire) { continue; }
+            let ep = simpledb_proto::LsEndpoint::parse(&primary.url);
             if let Some(ls_id) = ep.ls_id {
                 by_origin.entry(ep.origin).or_default().push((ls_id, cell));
             } else {

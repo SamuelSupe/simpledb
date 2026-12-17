@@ -18,32 +18,38 @@ afns! {
     async fn fence_primary(s: &AppState, ha: &HaConfig, adv: &str, rt: &Arc<NodeRuntime>, c: &Arc<dyn LeaseBackend>, l: &ClaimedLease) {
         if !Arc::ptr_eq(&s.current_runtime(), rt) { revoke_2s(c, l).await; return; }
         demote_primary(s); rt.control.shutdown(); revoke_2s(c, l).await;
-        // Phase 2.2 + F3b: Symmetric auto-promoting leaders cleanly demote in-place to a live warm Replica
-        // preserving hot L1/L2 cache and subscribing to the new leader, verifying `Arc::ptr_eq`
-        // under `ha_lifecycle_lock` so an obsolete lease loop can never overwrite a newer runtime.
-        if ha.auto_promote && !*s.shutdown_rx.borrow() && !*s.lease_shutdown_rx.borrow() && let Some(p) = &rt.primary_storage {
-            let mut hooks = s.runtime_hooks.clone();
-            if hooks.shared_cache.is_none() { hooks.shared_cache = Some(p.tiered_cache()); }
-            if let Ok(Ok(rep)) = tokio::time::timeout(Duration::from_secs(3), p.demote_to_replica_with_hooks(hooks)).await
-                && let Ok(new_rt) = build_node_runtime_with_resources(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone(), s.shared_sql_plans.clone()).await
-            {
-                let _hg = s.ha_lifecycle_lock.lock().await;
-                if *s.shutdown_rx.borrow() || *s.lease_shutdown_rx.borrow() || !Arc::ptr_eq(&s.current_runtime(), rt) {
+        if ha.auto_promote && let Some(p) = &rt.primary_storage {
+            p.retire_primary();
+            // A session loss may outlast the first reopen attempt. Stay fenced and
+            // keep trying until shutdown or another lifecycle transition wins.
+            let mut stop = s.shutdown_rx.clone();
+            while !*stop.borrow() && !*s.lease_shutdown_rx.borrow() && Arc::ptr_eq(&s.current_runtime(), rt) {
+                let mut hooks = s.runtime_hooks.clone();
+                if hooks.shared_cache.is_none() { hooks.shared_cache = Some(p.tiered_cache()); }
+                let mut cfg = s.storage_cfg.clone();
+                cfg.local_append_wal = false;
+                let result = tokio::select! {
+                    _ = wait_shutdown(&mut stop) => return,
+                    result = simpledb_storage::ReplicaStorage::open_with_hooks(cfg, hooks) => result,
+                };
+                if let Ok(rep) = result {
+                    if let Ok(new_rt) = build_node_runtime_with_resources(s.cell_id.clone(), NodeRole::Replica, rep.clone(), None, Some(rep.clone()), &s.storage_cfg, s.txn_cfg.clone(), s.runtime_hooks.mem_budget.clone(), s.shared_sql_plans.clone()).await {
+                        let _hg = s.ha_lifecycle_lock.lock().await;
+                        if *stop.borrow() || *s.lease_shutdown_rx.borrow() || !Arc::ptr_eq(&s.current_runtime(), rt) {
+                            rep.stop_background_sync();
+                            return;
+                        }
+                        s.swap_runtime(new_rt);
+                        s.ha_demoted.store(false, Ordering::Release);
+                        resume_standby(s, ha.clone(), adv.to_owned(), rep);
+                        s.diagnostics.record_audit("ha.demote_to_replica", &ha.node_id, None, &s.cell_id, "ok", format!("term={} url={adv}", l.record.term));
+                        return;
+                    }
                     rep.stop_background_sync();
-                    return;
                 }
-                s.swap_runtime(new_rt); s.ha_demoted.store(false, Ordering::Release);
-                let (f_tx, f_rx) = watch::channel(false); let (mut sd, stop_c) = (s.shutdown_rx.clone(), f_tx.clone());
-                tokio::spawn(async move { wait_shutdown(&mut sd).await; let _ = stop_c.send(true); });
-                if let Ok(cli) = build_http_client(s.client_tls.as_ref(), 4, 3) {
-                    drop(crate::sse::spawn_ha_hybrid_follower_with_tls(
-                        None, adv.to_owned(), s.storage_cfg.clone(), rep, cli, s.client_tls.clone(), s.auth_cfg.admin_token.clone(), f_rx,
-                    ));
-                }
-                drop(spawn_standby_failover_loop(s.clone(), ha.clone(), adv.to_owned(), f_tx, s.shutdown_rx.clone()));
-                s.diagnostics.record_audit("ha.demote_to_replica", &ha.node_id, None, &s.cell_id, "ok", format!("term={} url={adv}", l.record.term));
-                return;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
+            return;
         }
         if let Some(p) = &rt.primary_storage { let _ = tokio::time::timeout(Duration::from_secs(2), p.graceful_shutdown()).await; }
     }
@@ -207,7 +213,12 @@ fns! {
         })
     }
     pub fn spawn_standby_failover_loop(state: AppState, ha: HaConfig, adv: String, f_stop: watch::Sender<bool>, mut sd: watch::Receiver<bool>) -> JoinHandle<()> {
+        if state.ha_election_running.swap(true, Ordering::AcqRel) {
+            return tokio::spawn(async {});
+        }
+        let guard = ElectionGuard(state.ha_election_running.clone());
         tokio::spawn(async move {
+            let _guard = guard;
             let Ok(cli) = build_http_client(state.client_tls.as_ref(), 4, 2) else { return };
             let Some(coord) = connect_lease_until_shutdown(&state.storage_cfg, &mut sd).await else { return }; let ttl_ms = ha.lease_ttl_ms.max(600);
             let (ttl, mut tk) = (Duration::from_millis(ttl_ms), skip_interval(Duration::from_millis((ttl_ms / 4).clamp(100, 500))));
@@ -243,6 +254,9 @@ fns! {
                     }
                 }
             }
+            // A failed recovery revokes its own claim and triggers the watcher.
+            // Bound the resulting retries so a corrupt LS cannot flood etcd.
+            let mut retry_after = Instant::now();
             while !*sd.borrow() && state.role() != NodeRole::Primary {
                 let imm = tokio::select! {
                     _ = wait_shutdown(&mut sd) => break, ev = recv_failover(&mut rx) => match ev {
@@ -258,9 +272,42 @@ fns! {
                         continue;
                     }
                     Some(lo.as_ref().map_or(0, |l| l.term))
-                } else { None }; when!(try_promote_standby(&state, &ha, &adv, coord.clone(), (exp, ttl_ms), &f_stop, &sd).await => break);
+                } else { None };
+                if let Some(delay) = retry_after.checked_duration_since(Instant::now()) {
+                    tokio::select! { _ = wait_shutdown(&mut sd) => break, _ = tokio::time::sleep(delay) => {} }
+                }
+                when!(try_promote_standby(&state, &ha, &adv, coord.clone(), (exp, ttl_ms), &f_stop, &sd).await => break);
                 last_prog = Instant::now();
+                retry_after = last_prog + Duration::from_millis(400);
             }
         })
     }
+}
+
+
+struct ElectionGuard(Arc<AtomicBool>);
+impl Drop for ElectionGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Each demotion needs its own follower stop signal and a fresh election loop.
+/// The previous signal was consumed by promotion and must never be reused.
+pub(crate) fn resume_standby(s: &AppState, mut ha: HaConfig, adv: String, rep: Arc<simpledb_storage::ReplicaStorage>) {
+    let (f_tx, f_rx) = watch::channel(false);
+    let (mut sd, stop) = (s.shutdown_rx.clone(), f_tx.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = wait_shutdown(&mut sd) => { let _ = stop.send(true); }
+            _ = stop.closed() => {}
+        }
+    });
+    if let Ok(cli) = build_http_client(s.client_tls.as_ref(), 4, 3) {
+        drop(crate::sse::spawn_ha_hybrid_follower_with_tls(
+            None, adv.clone(), s.storage_cfg.clone(), rep, cli, s.client_tls.clone(), s.auth_cfg.admin_token.clone(), f_rx,
+        ));
+    }
+    ha.auto_promote = true;
+    drop(spawn_standby_failover_loop(s.clone(), ha, adv, f_tx, s.shutdown_rx.clone()));
 }

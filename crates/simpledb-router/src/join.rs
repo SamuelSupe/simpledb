@@ -249,7 +249,7 @@ impl DistributedRuntime {
             let cols = rscan.metadata(&m.schema);
             (Some((m, rscan)), None, cols, Vec::new())
         } else if let Some((db, tbl)) = unpart {
-            let base = self.directory.resolve_cell(slug).primary().url.clone();
+            let base = self.directory.resolve_cell(slug).require_primary()?.url.clone();
             match self.rpc_url(&base, &DistRpcReq::PartialRead(slug.into(), db, 0, 0, DistReadOp::ScanUnpartTable(tbl))).await? {
                 DistRpcResp::UnpartTable(sch, c, r) => (None, Some(sch), c, r),
                 DistRpcResp::Rows(c, r) => (None, None, c, r),

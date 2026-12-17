@@ -1,5 +1,6 @@
 """Local, process-isolated v2.0 fault and load drills. See docs/PREPRODUCTION.md."""
 import argparse
+import base64
 import concurrent.futures
 import http.client
 import json
@@ -47,9 +48,10 @@ clients = threading.local()
 
 
 class HttpError(RuntimeError):
-    def __init__(self, route, status, body):
+    def __init__(self, route, status, body, headers=None):
         super().__init__(f"{route} HTTP {status} {body[:300]}")
         self.status = status
+        self.headers = headers or {}
         try:
             self.error = json.loads(body).get("error", {})
         except (ValueError, AttributeError):
@@ -81,7 +83,7 @@ def call(p, route, body=None, key=None, timeout=10):
         resp = conn.getresponse()
         data = resp.read()
         if not 200 <= resp.status < 300:
-            raise HttpError(route, resp.status, data)
+            raise HttpError(route, resp.status, data, resp.headers)
         if route == "/v1/metrics":
             return data.decode()
         return json.loads(data), resp.headers
@@ -250,8 +252,14 @@ def drill(c):
     try:
         write(a, 2)
     except HttpError as err:
-        assert err.status == 503 and err.error.get("retryable") is True, err
-        log(stage="quorum_lost", elapsed=round(time.monotonic()-start, 3), error=str(err))
+        # The access lease can expire before dispatch or during the batch.
+        # Only a definitive rejection permits an unconditional retry.
+        outcome = err.headers.get("x-simpledb-outcome")
+        assert err.status == 503 and outcome in ("rejected", "unknown"), err
+        assert err.error.get("retryable") is (outcome == "rejected"), err
+        if outcome == "unknown":
+            assert err.error["sql_state"] == "08007", err
+        log(stage="quorum_lost", elapsed=round(time.monotonic()-start, 3), outcome=outcome)
     else:
         raise AssertionError("acknowledged with no quorum")
     time.sleep(6)
@@ -280,23 +288,41 @@ def drill(c):
         eventually(lambda: check(b, 3))
     log(stage="rolling_restart", final_ts=last, balance_sum=0)
 
-    # A fresh Router must obtain its first access lease. Stall the live voters
-    # beyond one etcd RPC timeout, then complete the original HTTP read.
-    c.stop(a)
-    c.router(0)
+    # Restart the actual TSO leader on its original port while the previous
+    # process may still own the lease. Neither Router may issue a lower ts.
+    def clock_owner():
+        key = base64.b64encode(f"{c.prefix}/_global/tso/leader".encode()).decode()
+        records = call(c.etcd[0], "/v3/kv/range", {"key": key})[0].get("kvs")
+        if records:
+            leader = base64.b64decode(records[0]["value"]).decode()
+            return next(p for p in c.routers if url(p) == leader)
+
+    owner = eventually(clock_owner)
+    c.stop(owner)
+    c.router(c.routers.index(owner))
+    for router in c.routers:
+        eventually(lambda: check(router, 3))
+    log(stage="tso_leader_restart", final_ts=last)
+
+    # Normal reads may already hold a valid schema lease after startup.
+    # An explicit snapshot has to register its read boundary with etcd.
+    snapshot = {"sql": "SELECT * FROM bank ORDER BY id", "as_of_lsn": last}
     voters = [c.processes[p] for p in c.etcd]
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         try:
             for member in voters:
                 member.send_signal(signal.SIGSTOP)
             start = time.monotonic()
-            pending = pool.submit(check, a, 3)
+            pending = pool.submit(call, a, "/v1/query", snapshot)
             time.sleep(2.5)
             early = pending.done()
         finally:
             for member in voters:
                 member.send_signal(signal.SIGCONT)
-        assert pending.result() and not early, "read completed without a live quorum"
+        response, _ = pending.result()
+        assert not early, "snapshot registered without a live quorum"
+        assert response["rows"] == [[1, -3], [2, 3]], response
+        check(a, 3)
         log(stage="stalled_quorum", elapsed=round(time.monotonic()-start, 3), final_ts=last)
 
 

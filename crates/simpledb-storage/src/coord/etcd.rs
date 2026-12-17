@@ -1,4 +1,5 @@
 mod direct;
+mod managed;
 mod renewal;
 mod replicated;
 use crate::coord::{
@@ -17,6 +18,7 @@ use etcd_client::{
     SortOrder, SortTarget, Txn, TxnOp, TxnOpResponse::Get as TGet, TxnResponse, WatchOptions,
 };
 use parking_lot::Mutex as SyncMutex;
+use simpledb_common::etcd::Members;
 use simpledb_common::codec::prefix_end;
 use simpledb_common::config::{EtcdConfig as Ec, ObjectStoreConfig as Ocfg};
 use simpledb_common::{dec_json, enc_json};
@@ -66,6 +68,13 @@ def_fns! {
     pub async fn connect_etcd(cfg: &Ec) -> R<Client> {
         Client::connect(&cfg.endpoints, Some(simpledb_common::etcd::options(cfg)?)).await.map_err(|e| map_err("connect", e))
     }
+    // Managed LSes share the process registration's responsive member. A
+    // round-robin channel may send a fraction of WAL/lease calls to a dead
+    // endpoint even when etcd has a majority. Do not retry ambiguous writes.
+    async fn members(cfg: &Ec) -> R<Members> {
+        if let Some(s) = &cfg.managed { return Ok(s.members.clone()); }
+        Ok(Members::fixed(connect_etcd(cfg).await?))
+    }
     async fn sleep_or_exit(rx: &mut watch::Receiver<bool>, d: u64) -> bool {
         tokio::select! { r = rx.changed() => r.is_err() || *rx.borrow(), _ = tokio::time::sleep(ms(d)) => false }
     }
@@ -76,7 +85,7 @@ async fn etcd_get_json<T: serde::de::DeserializeOwned>(cli: &Client, k: impl Int
 // BUG-95: reorder responsive etcd endpoints first without dropping slow members.
 def_fns! {
     pub async fn promotion_endpoints(cfg: &Ec) -> Option<Ec> {
-        ret_if!(cfg.endpoints.len() < 2, None); let checks = cfg.endpoints.clone().into_iter().map(|ep| {
+        ret_if!(cfg.managed.is_some() || cfg.endpoints.len() < 2, None); let checks = cfg.endpoints.clone().into_iter().map(|ep| {
             let single = Ec { endpoints: vec![ep.clone()], ..cfg.clone() };
             async move { (ep, tokio::time::timeout(ms(400), async { connect_etcd(&single).await.ok()?.status().await.ok() }).await.is_ok_and(|r| r.is_some())) }
         }); let (mut resp, mut other) = (Vec::new(), Vec::new());
@@ -110,9 +119,10 @@ impl WatchMode {
     }
 }
 def_fns! {
-    fn spawn_watcher(mut cli: Client, key: String, mut rev: i64, mut srx: watch::Receiver<bool>, mode: WatchMode) {
+    fn spawn_watcher(clients: Members, key: String, mut rev: i64, mut srx: watch::Receiver<bool>, mode: WatchMode) {
         tokio::spawn(async move {
             let mut first = true; while !*srx.borrow() && !mode.is_closed() {
+                let mut cli = clients.active();
                 if !first {
                     let full = ok_or!(cli.get(key.as_str(), None).await => { ret_if!(sleep_or_exit(&mut srx, 150).await, ()); continue });
                     rev = resp_rev(&full); ret_if!(!mode.emit(full.kvs().first().and_then(parse_lease_kv), &mut srx).await, ());
@@ -141,26 +151,28 @@ def_fns! {
         });
     }
 }
-struct ActiveKeeper(Arc<LeaseDeadline>, watch::Sender<bool>);
+struct ActiveKeeper(Arc<LeaseDeadline>, watch::Sender<bool>, i64);
 impl Drop for ActiveKeeper { def_fns! { fn drop(&mut self) { self.0.expire(); let _ = self.1.send(true); } } }
 def_struct! {
-    pub struct EtcdLeaseBackend { client: Client, cfg: Ec, keys: EtcdKeys, keepers: Arc<SyncMutex<HashMap<i64, ActiveKeeper>>> }
+    pub struct EtcdLeaseBackend { client: Members, cfg: Ec, keys: EtcdKeys, keepers: Arc<SyncMutex<HashMap<i64, ActiveKeeper>>> }
     pub struct EtcdMetadataBackend {
-        client: Client, store: Osc, keys: EtcdKeys, cfg: Ec, proposal: SyncMutex<replicated::ProposalRoute>,
+        client: Members, store: Osc, keys: EtcdKeys, cfg: Ec, proposal: SyncMutex<replicated::ProposalRoute>,
         voter_config: OnceLock<(simpledb_common::config::WalVoters, bool)>, voters: OnceLock<crate::wal_voter::Group>,
         active_lease_id: std::sync::atomic::AtomicI64,
+        member_lease_id: std::sync::atomic::AtomicI64,
         last_manifest_path: SyncMutex<Option<(u64, String)>>, archive_cursor: AtomicU64, del_sem: Arc<tokio::sync::Semaphore>,
     }
 }
 impl EtcdLeaseBackend {
     def_fns! {
         pub async fn connect(cfg: Ec) -> R<Self> {
-            let (client, keys) = (connect_etcd(&cfg).await?, EtcdKeys::new(&cfg));
+            let (client, keys) = (members(&cfg).await?, EtcdKeys::new(&cfg));
             Ok(Self { client, cfg, keys, keepers: Arc::new(SyncMutex::new(HashMap::new())) })
         }
         fn stop_keeper(&self, lid: i64) { self.keepers.lock().remove(&lid); }
         async fn claim_term_impl(&self, leader_id: String, advertise_url: String, writer_epoch: Epoch, ttl_ms: u64) -> R<Option<Cl>> {
-            let (req_ttl_ms, mut cli, claimed_at) = (ttl_ms.max(2_000), self.client.clone(), Instant::now());
+            let member_id = managed::session_id(&self.cfg)?;
+            let (req_ttl_ms, mut cli, claimed_at) = (ttl_ms.max(2_000), self.client.active(), Instant::now());
             let grant = cli.lease_grant(req_ttl_ms.div_ceil(1000).max(2) as i64, None).await.map_err(|e| map_err("lease_grant", e))?;
             let lid = grant.id(); let granted_ttl_ms = (grant.ttl().max(0) as u64).saturating_mul(1000); if granted_ttl_ms < 1_000 {
                 let _ = cli.lease_revoke(lid).await; return Err(sto(format!("etcd granted invalid lease ttl {}s", grant.ttl())));
@@ -170,25 +182,32 @@ impl EtcdLeaseBackend {
                 let (ct, trev) = kv_u64(&etcd_get(&cli, tk.as_str(), None, "get ha/term").await?);
                 let rec = Lr { term: ct + 1, lease_seq: 1, leader_id, advertise_url, writer_epoch, ttl_ms };
                 let ops = [put_op(tk.as_str(), rec.term.to_string()), put_lease(ck.as_str(), enc_vec(&rec)?, lid), TxnOp::delete(lk, None)];
-                let txn = Txn::new().when([cmp_absent(ck), cmp_mod(tk, trev)]).and_then(ops);
-                ret_if!(!etcd_txn(&cli, txn, "txn claim_term").await?.succeeded(), Ok(None)); self.start_keeper(lid, ttl_ms, claimed_at).await?;
+                let mut cmps = vec![cmp_absent(ck), cmp_mod(tk, trev)];
+                if !self.check_member(&rec, member_id, &mut cmps).await? { return Ok(None); }
+                let txn = Txn::new().when(cmps).and_then(ops);
+                ret_if!(!etcd_txn(&cli, txn, "txn claim_term").await?.succeeded(), Ok(None)); self.start_keeper(lid, ttl_ms, claimed_at, member_id).await?;
                 Ok(Some(Cl { record: rec, backend_lease_id: Some(lid), claimed_at }))
             }.await; when!(!matches!(res, Ok(Some(_))) => cli.lease_revoke(lid).await.ok()); res
         }
         async fn publish_lease_impl(&self, c: &mut Cl) -> R<bool> {
             let lid = some_or!(c.backend_lease_id => return Ok(false)); let t = Instant::now();
-            let cmps = [cmp_lease(self.keys.claim(), lid), cmp_eq(self.keys.term(), c.record.term.to_string())];
+            let mut cmps = vec![cmp_lease(self.keys.claim(), lid), cmp_eq(self.keys.term(), c.record.term.to_string())];
+            let member_id = self.keepers.lock().get(&lid).map_or(0, |k| k.2);
+            if !self.check_member(&c.record, member_id, &mut cmps).await? { return Ok(false); }
             let txn = Txn::new().when(cmps).and_then([put_lease(self.keys.leader(), enc_vec(&c.record)?, lid)]);
-            let ok = etcd_txn(&self.client, txn, "txn publish_lease").await?.succeeded(); when!(ok => c.claimed_at = t); Ok(ok)
+            let ok = etcd_txn(&self.client.active(), txn, "txn publish_lease").await?.succeeded(); when!(ok => c.claimed_at = t); Ok(ok)
         }
         async fn renew_lease_impl(&self, c: &mut Cl, ep: Epoch) -> R<bool> {
-            let lid = some_or!(c.backend_lease_id => return Ok(false)); let alive = self.keepers.lock().get(&lid).map(|k| k.0.get() > Instant::now());
+            let lid = some_or!(c.backend_lease_id => return Ok(false));
+            let Ok(member_id) = managed::session_id(&self.cfg) else { return Ok(false) };
+            let alive = self.keepers.lock().get(&lid).map(|k| k.0.get() > Instant::now() && k.2 == member_id);
             match alive {
                 Some(false) => { self.stop_keeper(lid); return Ok(false); }
-                None => self.start_keeper(lid, c.record.ttl_ms, c.claimed_at).await?, Some(true) => {}
+                None if self.cfg.managed.is_some() => return Ok(false),
+                None => self.start_keeper(lid, c.record.ttl_ms, c.claimed_at, member_id).await?, Some(true) => {}
             }
             let mut next = c.record.clone(); (next.lease_seq, next.writer_epoch) = (next.lease_seq + 1, ep);
-            when!(self.renew_if_held(lid, &c.record, &next).await? => c.record = next; return Ok(true)); self.stop_keeper(lid); Ok(false)
+            when!(self.renew_if_held(lid, &c.record, &next, member_id).await? => c.record = next; return Ok(true)); self.stop_keeper(lid); Ok(false)
         }
     }
 }
@@ -203,20 +222,20 @@ impl LeaseBackend for EtcdLeaseBackend {
     }
     fn shared_fence_deadline(&self, c: &Cl) -> Option<Arc<LeaseDeadline>> { self.keepers.lock().get(&c.backend_lease_id?).map(|k| k.0.clone()) }
     async fn revoke_lease(&self, c: &Cl) -> R<()> {
-        when!(let Some(lid) = c.backend_lease_id => self.stop_keeper(lid); _ = self.client.clone().lease_revoke(lid).await); Ok(())
+        when!(let Some(lid) = c.backend_lease_id => self.stop_keeper(lid); _ = self.client.active().lease_revoke(lid).await); Ok(())
     }
-    async fn read_published_lease(&self) -> R<Option<Lr>> { etcd_get_json(&self.client, self.keys.leader(), "get ha/leader").await }
+    async fn read_published_lease(&self) -> R<Option<Lr>> { etcd_get_json(&self.client.active(), self.keys.leader(), "get ha/leader").await }
     async fn read_lease(&self) -> R<Option<Lr>> {
         when!(let Some(r) = self.read_published_lease().await? => return Ok(Some(r)));
-        etcd_get_json(&self.client, self.keys.claim(), "get ha/leader_claim").await
+        etcd_get_json(&self.client.active(), self.keys.claim(), "get ha/leader_claim").await
     }
     async fn watch_published_lease(&self, srx: watch::Receiver<bool>) -> R<watch::Receiver<Option<Lr>>> {
-        let key = self.keys.leader(); let init = etcd_get(&self.client, key.as_str(), None, "init ha/leader").await?;
+        let key = self.keys.leader(); let init = etcd_get(&self.client.active(), key.as_str(), None, "init ha/leader").await?;
         let (tx, rx) = watch::channel(init.kvs().first().and_then(parse_lease_kv));
         spawn_watcher(self.client.clone(), key, resp_rev(&init), srx, WatchMode::Leader(tx)); Ok(rx)
     }
     async fn subscribe_failover_trigger(&self, srx: watch::Receiver<bool>) -> R<Option<mpsc::Receiver<LeaseWatchEvent>>> {
-        let key = self.keys.claim(); let init = etcd_get(&self.client, key.as_str(), None, "init ha/leader_claim").await?;
+        let key = self.keys.claim(); let init = etcd_get(&self.client.active(), key.as_str(), None, "init ha/leader_claim").await?;
         let (tx, rx) = mpsc::channel(32); spawn_watcher(self.client.clone(), key, resp_rev(&init), srx, WatchMode::Failover(tx)); Ok(Some(rx))
     }
 }
@@ -228,24 +247,27 @@ impl EtcdMetadataBackend {
         pub(super) fn cmp_ep_and_lease(&self, ep: Epoch) -> Vec<Compare> {
             let mut cmps = vec![self.cmp_ep(ep)];
             let lid = self.active_lease_id.load(ACQ);
-            when!(lid > 0 => cmps.push(cmp_lease(self.keys.claim(), lid)));
+            when!(lid != 0 => cmps.push(cmp_lease(self.keys.claim(), lid)));
+            managed::session_guards(&self.cfg, self.member_lease_id.load(ACQ), &mut cmps);
             cmps
         }
-        pub(super) async fn get(&self, k: impl Into<Vec<u8>>, o: Option<GetOptions>, c: &str) -> R<GetResponse> { etcd_get(&self.client, k, o, c).await }
-        pub(super) async fn txn(&self, t: Txn, c: &str) -> R<TxnResponse> { etcd_txn(&self.client, t, c).await }
+        pub(super) async fn get(&self, k: impl Into<Vec<u8>>, o: Option<GetOptions>, c: &str) -> R<GetResponse> { etcd_get(&self.client.active(), k, o, c).await }
+        pub(super) async fn txn(&self, t: Txn, c: &str) -> R<TxnResponse> { etcd_txn(&self.client.active(), t, c).await }
         pub(super) async fn txn_fenced(&self, cmps: Vec<Compare>, ops: Vec<TxnOp>, c: &str) -> R<()> {
             bail_if!(!self.txn(Txn::new().when(cmps).and_then(ops), c).await?.succeeded(), E::WriterFenced); Ok(())
         }
         pub async fn connect(cfg: Ec, store: Osc) -> R<Self> {
-            let (client, keys) = (connect_etcd(&cfg).await?, EtcdKeys::new(&cfg)); Ok(Self {
+            Self::verify_marker(&cfg, &store).await?;
+            let (client, keys) = (members(&cfg).await?, EtcdKeys::new(&cfg)); Ok(Self {
                 client, store, keys, cfg, voter_config: OnceLock::new(), voters: OnceLock::new(),
                 active_lease_id: std::sync::atomic::AtomicI64::new(0),
+                member_lease_id: std::sync::atomic::AtomicI64::new(0),
                 proposal: SyncMutex::default(), last_manifest_path: SyncMutex::new(None), archive_cursor: AtomicU64::new(0),
                 del_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             })
         }
         async fn read_ep_head(&self) -> R<((Epoch, i64), (Option<Mref>, i64))> {
-            let (ep, hd) = get_pair(&self.client, self.keys.ep(), self.keys.mh(), "epoch+head").await?;
+            let (ep, hd) = get_pair(&self.client.active(), self.keys.ep(), self.keys.mh(), "epoch+head").await?;
             let head = match hd.kvs().first() { Some(kv) => (Some(dec_json(kv.value())?), kv.mod_revision()), None => (None, 0) };
             Ok((kv_u64(&ep), head))
         }
@@ -280,7 +302,12 @@ impl EtcdMetadataBackend {
             let rj = enc_vec(&Mref::from_manifest(m.manifest_id, m, path.clone(), Some(dig))).map_err(Cpe::Other)?;
             let mut cmps = vec![self.cmp_ep(ep), cmp_mod(self.keys.mh(), hrev)];
             when!(let Some(l) = lid => cmps.push(cmp_lease(self.keys.claim(), l)));
-            let mut txn = Txn::new().when(cmps).and_then([put_op(self.keys.mh(), rj.clone()), put_op(self.keys.ml(m.manifest_id), rj)]);
+            managed::session_guards(&self.cfg, self.member_lease_id.load(ACQ), &mut cmps);
+            let mut ops = vec![put_op(self.keys.mh(), rj.clone()), put_op(self.keys.ml(m.manifest_id), rj)];
+            if hrev == 0 && self.cfg.managed.is_some() {
+                self.finish_init(&mut cmps, &mut ops).await.map_err(Cpe::Other)?;
+            }
+            let mut txn = Txn::new().when(cmps).and_then(ops);
             when!(idemp => txn = txn.or_else([get_op(self.keys.ep()), get_op(self.keys.mh())]));
             let resp = self.txn(txn, ctx).await.map_err(Cpe::Other)?;
             when!(resp.succeeded() => *self.last_manifest_path.lock() = Some((m.manifest_id, path)); return Ok(resp.header().map_or(0, |h| h.revision() as u64)));
@@ -323,13 +350,18 @@ impl EtcdMetadataBackend {
             Err(Cpe::AlreadyExists)
         }
         async fn open_fence_impl(&self, term: u64, lid: Option<i64>) -> R<(Mf, u64)> {
+            let member_id = managed::session_id(&self.cfg)?;
+            if self.cfg.managed.is_some() && lid.is_none() { return Err(E::WriterFenced); }
+            Self::verify_marker(&self.cfg, &self.store).await?;
             let mut fenced_ep = None; for _ in 0..16 {
                 let ((pep, erev), (ph, _)) = self.read_ep_head().await?;
                 bail_if!(ph.as_ref().is_some_and(|h| h.lease_term > 0 && term < h.lease_term), E::WriterFenced);
                 let nep = pep.max(ph.as_ref().map_or(0, |h| h.writer_epoch)) + 1; let mut cmps = vec![cmp_mod(self.keys.ep(), erev)];
                 when!(self.voter_config.get().is_none() => cmps.push(cmp_absent(self.keys.voters())));
                 when!(let Some(l) = lid => cmps.push(cmp_lease(self.keys.claim(), l)));
-                let txn = Txn::new().when(cmps).and_then([put_op(self.keys.ep(), nep.to_string())])
+                let mut writes = vec![put_op(self.keys.ep(), nep.to_string())];
+                self.guard_open(ph.is_some(), member_id, &mut cmps, &mut writes).await?;
+                let txn = Txn::new().when(cmps).and_then(writes)
                     .or_else([get_op(self.keys.voters()), get_op(self.keys.claim())]);
                 let resp = self.txn(txn, "txn fence_epoch").await?; when!(resp.succeeded() => fenced_ep = Some(nep); break);
                 let ops = resp.op_responses();
@@ -337,6 +369,7 @@ impl EtcdMetadataBackend {
                 bail_if!(lid.is_some_and(|l| matches!(ops.get(1), Some(TGet(g)) if g.kvs().first().is_none_or(|k| k.lease() != l))), E::WriterFenced);
             }
             let nep = fenced_ep.ok_or(E::WriterFenced)?;
+            self.member_lease_id.store(member_id, REL);
             self.active_lease_id.store(lid.unwrap_or(0), REL);
             self.recover_voters(nep, lid).await?;
             let ((cep, _), (ph, hrev)) = self.read_ep_head().await?; bail_if!(cep != nep, E::WriterFenced); let next = match ph {
@@ -344,6 +377,9 @@ impl EtcdMetadataBackend {
                 Some(hr) => {
                     bail_if!(hr.lease_term > 0 && term < hr.lease_term, E::WriterFenced); let mut prev = self.load_mref(&hr).await?;
                     let wals = self.list_wal_refs_after(prev.last_flushed_wal_seq).await?;
+                    if self.cfg.managed.is_some() {
+                        self.verify_managed_history(&hr, &prev, &wals).await?;
+                    }
                     prev.epoch_wal_history = merge_epoch_wal_history(&prev.epoch_wal_history, &wals);
                     (prev.manifest_id, prev.writer_epoch, prev.lease_term) = (prev.manifest_id + 1, nep, prev.lease_term.max(term));
                     prev.prev_manifest_path = Some(hr.object_path); prev
@@ -367,7 +403,7 @@ impl EtcdMetadataBackend {
                 ts.pending_delta = None; ts.delta_chain_depth = 0;
             }
             let lid = self.active_lease_id.load(ACQ);
-            self.publish_manifest_txn(&ts, ep, rev as i64, (lid > 0).then_some(lid), true, "commit_manifest").await
+            self.publish_manifest_txn(&ts, ep, rev as i64, (lid != 0).then_some(lid), true, "commit_manifest").await
         }
         async fn prune_wal_impl(&self, max_s: u64, ep: Epoch) -> R<()> {
             let o = GetOptions::new().with_range(self.keys.pend(max_s.saturating_add(1))).with_limit(1).with_keys_only();
@@ -377,7 +413,7 @@ impl EtcdMetadataBackend {
     }
     async fn list_index<T: serde::de::DeserializeOwned>(&self, f: String, p: String, c: &str) -> R<Vec<T>> {
         let end = prefix_end(p.as_bytes()).unwrap_or_else(|| B::from_static(&[0]));
-        let (mut cli, mut cur, mut out) = (self.client.clone(), f.as_bytes().to_vec(), vec![]);
+        let (mut cli, mut cur, mut out) = (self.client.active(), f.as_bytes().to_vec(), vec![]);
         let (mut rev, mut lim, mut rest, mut ret) = (0, 256, false, 0); loop {
             let opts = GetOptions::new().with_range(end.to_vec()).with_limit(lim).with_sort(SortTarget::Key, SortOrder::Ascend).with_revision(rev);
             let page = match cli.get(cur.clone(), Some(opts)).await {
@@ -414,7 +450,7 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
     async fn open_and_fence_manifest(&self, term: u64, lid: Option<i64>) -> R<(Mf, u64)> { self.open_fence_impl(term, lid).await }
     async fn commit_manifest(&self, next: &Mf, ep: Epoch, rev: u64) -> Result<u64, Cpe> { self.commit_mf_impl(next, ep, rev).await }
     async fn load_latest_manifest_after(&self, after: u64) -> R<Option<Mf>> {
-        let g = etcd_get_json::<Mref>(&self.client, self.keys.mh(), "manifest/head").await?; let hr = some_or!(g => return Ok(None));
+        let g = etcd_get_json::<Mref>(&self.client.active(), self.keys.mh(), "manifest/head").await?; let hr = some_or!(g => return Ok(None));
         ret_if!(hr.manifest_id <= after, Ok(None)); Ok(Some(self.load_mref(&hr).await?))
     }
     async fn list_manifest_refs(&self) -> R<Vec<Mref>> { let p = self.keys.ml_pfx(); self.list_index(p.clone(), p, "list manifest/log").await }
@@ -425,14 +461,14 @@ impl MetadataCommitBackend for EtcdMetadataBackend {
     async fn list_wal_refs_after(&self, after: u64) -> R<Vec<Wref>> {
         let f = some_or!(after.checked_add(1) => return Ok(vec![])); self.list_index(self.keys.wl(f), self.keys.wl_pfx(), "list wal/log").await
     }
-    async fn get_wal_ref(&self, seq: u64) -> R<Option<Wref>> { etcd_get_json(&self.client, self.keys.wl(seq), "get wal/log").await }
+    async fn get_wal_ref(&self, seq: u64) -> R<Option<Wref>> { etcd_get_json(&self.client.active(), self.keys.wl(seq), "get wal/log").await }
     async fn prune_wal_index_le(&self, max_s: u64, ep: Epoch) -> R<()> { self.prune_wal_impl(max_s, ep).await }
     async fn prune_manifest_index_le(&self, max_id: u64, ep: Epoch) -> R<()> {
         ret_if!(max_id == 0, Ok(())); let (s, e) = (self.keys.ml(0).into_bytes(), self.keys.ml(max_id.saturating_add(1)).into_bytes());
         self.prune_chunked(s, e, ep, "prune manifest/log").await
     }
     async fn metadata_heads(&self) -> R<Option<(u64, u64)>> {
-        let (m, w) = get_pair(&self.client, self.keys.mh(), self.keys.wh(), "heads").await?;
+        let (m, w) = get_pair(&self.client.active(), self.keys.mh(), self.keys.wh(), "heads").await?;
         let mid = kv_json::<Mref>(&m)?.map_or(0, |r| r.manifest_id); let wseq = kv_json::<Wref>(&w)?.map_or(0, |r| r.wal_seq); Ok(Some((mid, wseq)))
     }
     async fn watch_metadata_notify(&self, srx: watch::Receiver<bool>) -> R<Option<mpsc::Receiver<()>>> {

@@ -116,13 +116,14 @@ afns! {
         }; let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
         let addr = listener.local_addr().map_err(|e| int_err(format!("local_addr: {e}")))?;
         let bound_url = resolve_bound_url(opts.advertise_url.as_deref(), &opts.ha_coordinator, opts.distributed.as_ref(), addr, tls_enabled)?;
+        let reporting_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(ref spec) = opts.managed_cluster {
             let Some(CoordinatorConfig::Etcd(ref base_ec)) = opts.ha_coordinator else {
                 return Err(sem_err("managed_cluster router requires an etcd ha_coordinator"));
             };
             bg.extend(dir.attach_managed_cluster(spec, base_ec).await);
             bg.push(crate::ha_controller::spawn_managed_ha_controller(
-                spec.clone(), base_ec.clone(), dir.clone(), opts.admin_token.clone(), rx.clone(),
+                spec.clone(), base_ec.clone(), dir.clone(), opts.admin_token.clone(), reporting_ready.clone(), rx.clone(),
             ));
         } else {
             if let Some(ref cfg) = opts.topology_storage {
@@ -159,12 +160,15 @@ afns! {
                 Some(st) => {
                     if on {
                         let dom = st.bootstrap_identity(&uuid::Uuid::new_v4().to_string()).await?;
-                        st.verify_bootstrap(&boot.bind(&dom, &dcfg.tso_mode).await?).await?;
+                        boot.bind(&dom, &dcfg.tso_mode).await?;
                     }
                     st
                 }
                 None => { if on { boot.bind("cell", &dcfg.tso_mode).await?; } boot.clone() }
             }; let cat = GlobalCatalogCache::new(cat_store); if on { cat.refresh().await?; }
+            // An idle follower otherwise never allocates a timestamp after the
+            // TSO leader exits. GC and SafeTs broadcasts wait for local election.
+            let elects_tso = ec.is_some() && matches!(dcfg.tso_mode, TsoMode::Embedded);
             let tso = crate::control::RouterClock::start_with_tls(boot, dcfg.clone(), ec, bound_url, opts.upstream_tls.clone()).await?;
             let dist = DistributedRuntime::new_with_tls(dcfg, dir.clone(), cat.clone(), tso, rpc, opts.upstream_tls.clone(), tok);
             if on && let Some(st) = etcd {
@@ -173,10 +177,24 @@ afns! {
                 bg.push(st.spawn_node_lease_heartbeat(&cat, dist.schema_lease.clone(), rx.clone()));
                 bg.push(dir.attach_etcd_topology(st, rx.clone()));
             }
+            if opts.managed_cluster.is_some() || (on && elects_tso) {
+                *dir.tso_valid_until.write() = Some(Instant::now());
+                let weak = Arc::downgrade(&dist);
+                bg.push(spawn_poller(rx.clone(), Duration::from_millis(300), false, move || {
+                    let weak = weak.clone();
+                    async move {
+                        let Some(rt) = weak.upgrade() else { return; };
+                        let started = Instant::now();
+                        let ready = matches!(tokio::time::timeout(Duration::from_millis(900), rt.tso.allocate()).await, Ok(Ok(_)));
+                        *rt.directory.tso_valid_until.write() = Some(if ready { started + Duration::from_secs(1) } else { started });
+                    }
+                }));
+            }
             Some(dist)
         } else { None }; let state = mk_router_state(dir, opts.admin_token, opts.auth_enabled, otel, dist);
         let app = build_router_app(Arc::new(state.clone())); let grpc_app = crate::grpc_client::build_router_grpc_router(Arc::new(state.clone()));
         let join_handle = tokio::spawn(serve_axum_and_grpc_with_optional_tls(listener, app, Some(grpc_app), tls_acc, rx));
+        reporting_ready.store(true, Ordering::Release);
         Ok(mk_running_router(addr, tls_enabled, state, tx, join_handle, bg))
     }
 }
@@ -275,10 +293,12 @@ fns! {
     fn build_health_resp(state: &RouterState, path: &str) -> Response {
         let topo = state.directory.default_cell.snapshot(); let ph = state.directory.default_cell.has_leader() && topo.primary.healthy.load(Ordering::Acquire);
         let hr = topo.replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).count();
-        let ready = ph || hr > 0; let sc = if path == "/v1/ready" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+        let ready = if state.directory.managed_cluster().is_some() {
+            ph && state.directory.tso_ready() && state.directory.cells.iter().all(|cell| cell.has_leader())
+        } else { ph || hr > 0 }; let sc = if path == "/v1/ready" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
         (sc, Json(json!({
             "status": if ready { "ok" } else { "degraded" }, "role": NodeRole::Router, "primary_url": topo.primary.url,
-            "primary_healthy": ph, "primary_lsn": topo.primary.visible_lsn.load(Ordering::Acquire),
+            "tso_ready": state.directory.tso_ready(), "primary_healthy": ph, "primary_lsn": topo.primary.visible_lsn.load(Ordering::Acquire),
             "healthy_replicas": hr, "total_replicas": topo.replicas.len(), "primary_routed": state.primary_routed.load(Ordering::Relaxed),
             "replica_routed": state.replica_routed.load(Ordering::Relaxed), "replica_fallbacks": state.replica_fallbacks.load(Ordering::Relaxed),
         }))).into_response()
@@ -576,10 +596,12 @@ afns! {
             if dir.has_topology_store() { let _ = dir.sync_topology_if_stale(Instant::now()).await; }
             let new_cell = dir.resolve_cell(route_tenant);
             if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_url { drain_body(resp).await; Box::pin(forward_to_cell(&state, &new_cell, &ctx)).await.0 } else { resp }
-        } else if outcome_unknown && !has_idem && client_tx_id.is_some() && outcome_hdr != Some("unknown") {
-            drain_body(resp).await;
-            ApiError(DbError::CommitOutcomeUnknown(format!("upstream write to cell '{}' ended with indeterminate transport state", cell.cell_id))).into_response()
         } else { resp };
+        if outcome_unknown && client_tx_id.is_some() && !resp.status().is_success()
+            && !resp.headers().get(HDR_OUTCOME).is_some_and(|v| v == "unknown") {
+            drain_body(resp).await;
+            resp = ApiError(DbError::CommitOutcomeUnknown(format!("upstream write to cell '{}' ended with indeterminate transport state", cell.cell_id))).into_response();
+        }
         if let Some(ref tid) = client_tx_id && !resp.headers().contains_key(HDR_CLIENT_TX_ID) && let Ok(v) = HeaderValue::from_str(tid) {
             resp.headers_mut().insert(HDR_CLIENT_TX_ID, v);
         }
@@ -607,10 +629,10 @@ afns! {
                 }
             } else if c.read_pref == ReadPreference::Replica { return (busy_json("no healthy replica available for read_preference=replica"), false); }
         }
-        if !cell.has_leader() {
+        let Ok(primary) = cell.require_primary() else {
             return (ApiError(DbError::WriterFenced).into_response(), false);
-        }
-        let primary = cell.primary(); state.primary_routed.fetch_add(1, Ordering::Relaxed);
+        };
+        state.primary_routed.fetch_add(1, Ordering::Relaxed);
         match forward_request(&state.directory.client, &primary, false, c).await {
             Ok(r) => {
                 let amb = r.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()) == Some("unknown");
@@ -620,7 +642,8 @@ afns! {
             Err((msg, amb)) => {
                 primary.healthy.store(false, Ordering::Release);
                 state.otel.record_span_with(c.tc, "router.forward", 3, false, || vec![("db.tenant".into(), c.tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), msg.clone())]);
-                (busy_json(&format!("primary error: {msg}")), amb)
+                let err = if amb && c.client_tx_id.is_some() { DbError::CommitOutcomeUnknown(msg) } else { busy_err(format!("primary error: {msg}")) };
+                (ApiError(err).into_response(), amb)
             }
         }
     }
@@ -685,8 +708,7 @@ afns! {
                 }
                 if s.local.is_none() {
                     let cell = dist.directory.resolve_cell(tenant);
-                    bail_if!(!cell.has_leader(), DbError::WriterFenced);
-                    let (cid, url) = (cell.cell_id.clone(), cell.primary().url.clone());
+                    let (cid, url) = (cell.cell_id.clone(), cell.require_primary()?.url.clone());
                     let mut begin = clean_hdrs(); begin.remove("idempotency-key");
                     if let Some(m) = [s.min_lsn, extract_u64_header(headers, HDR_MIN_LSN)].into_iter().flatten().max()
                         && let Ok(hv) = HeaderValue::from_str(&m.to_string())
@@ -704,22 +726,38 @@ afns! {
         let mut data = payload.take().or_else(|| serde_json::from_slice(body).ok()).unwrap_or_else(|| json!({}));
         bail_if!(!data.is_object(), sem_err("invalid transaction request")); data["tx_id"] = json!(local);
         let pool = dist.cell_pool(&cid)?;
-        bail_if!(!pool.has_leader(), DbError::WriterFenced);
-        let url = pool.primary().url.clone();
+        let url = pool.require_primary()?.url.clone();
         let can_failover_retry = (path == "/v1/tx/commit" && idem_key.is_some()) || path == "/v1/tx/rollback";
         let first = dist.directory.client.post(format!("{url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await;
+        let commit = path == "/v1/tx/commit";
+        let ambiguous = commit && match &first {
+            Err(e) => !e.is_connect(),
+            Ok(r) => r.status().is_server_error() && !r.headers().get(HDR_OUTCOME).is_some_and(|h| h == "rejected"),
+        };
+        let map_transport = |e: reqwest::Error| if ambiguous || (commit && !e.is_connect()) {
+            DbError::CommitOutcomeUnknown(format!("transaction {id}: {e}"))
+        } else { busy_err(e) };
         let r = match first {
             Ok(resp) if !(can_failover_retry && resp.status() == StatusCode::SERVICE_UNAVAILABLE) => resp, other => {
                 if can_failover_retry && dist.directory.has_topology_store() { let _ = dist.directory.sync_topology_if_stale(Instant::now()).await; }
-                let next_url = dist.cell_pool(&cid)?.primary().url.clone(); if can_failover_retry && next_url != url {
-                    dist.directory.client.post(format!("{next_url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await.map_err(busy_err)?
-                } else { other.map_err(busy_err)? }
+                if can_failover_retry && let Ok(target) = dist.cell_pool(&cid)?.require_primary() && target.url != url {
+                    let next_url = target.url.clone();
+                    dist.directory.client.post(format!("{next_url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await.map_err(map_transport)?
+                } else { other.map_err(map_transport)? }
             }
-        }; if live.is_some() && path != "/v1/query" && r.status().is_success() {
+        };
+        if ambiguous && !r.status().is_success() && !r.headers().get(HDR_OUTCOME).is_some_and(|h| h == "unknown") {
+            return Err(DbError::CommitOutcomeUnknown(format!("transaction {id}: cannot verify first commit attempt")));
+        }
+        if live.is_some() && path != "/v1/query" && r.status().is_success() {
             if r.status() == StatusCode::OK && let Some(ik) = idem_key { dist.record_local_replay(tenant, principal.unwrap_or(""), ik, id.clone(), cid, local); }
             dist.sessions.remove(&id);
         }
-        drop(live); Ok(Some(resp_from_upstream(r).await?))
+        drop(live);
+        let resp = resp_from_upstream(r).await.map_err(|e| if commit {
+            DbError::CommitOutcomeUnknown(format!("transaction {id}: {e}"))
+        } else { e })?;
+        Ok(Some(resp))
     }
     async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> DistHandle {
         let (path, headers, body_bytes, tenant) = req; let res: DbResult<DistHandle> = async {
@@ -948,7 +986,7 @@ afns! {
                 None
             }; out.unwrap_or_else(|_| {
                 let mutating = matches!(path, "/v1/tx/commit" | "/v1/tx/batch" | "/v1/query");
-                if has_detached || mutating { Err(DbError::ServerBusy("distributed request lease expired; outcome ambiguous".into())) } else { Err(DbError::TransactionAborted("distributed request lease expired".into())) }
+                if has_detached || mutating { Err(DbError::CommitOutcomeUnknown("distributed request lease expired".into())) } else { Err(DbError::TransactionAborted("distributed request lease expired".into())) }
             }).map(|opt| match opt { Some(r) => DistHandle::Responded(r), None => DistHandle::Forward(fwd_guard, signed_tenant) })
         }.await; match res { Ok(h) => h, Err(e) => DistHandle::Responded(ApiError(e).into_response()) }
     }

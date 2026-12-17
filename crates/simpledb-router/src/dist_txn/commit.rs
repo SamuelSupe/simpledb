@@ -4,7 +4,7 @@ use super::{
     ONE_PC_RETRY_BUDGET, PrewriteOut, StageOut, StagedMap, batch_resp, build_batch_resp,
     encode_secondary_v2, is_fused_eligible, meta_target, primary_reference, raw_op, sleep_ms, split_primary,
 };
-use crate::{busy_err, conflict_err, cor_err, int_err, unsup_err};
+use crate::{conflict_err, cor_err, int_err, unsup_err};
 use bytes::Bytes;
 use futures::future::{join_all, try_join_all};
 use simpledb_catalog::GlobalTableMeta;
@@ -119,12 +119,13 @@ impl DistributedRuntime {
         let (rt, cid, dg) = (self.clone(), cid.to_owned(), self.enter_detached_2pc());
         tokio::spawn(async move {
             let _dg = dg;
+            let sts = req.start_ts;
             let response = rt.rpc_cell(&cid, &DistRpcReq::ExecPrewrite(req)).await?;
             let DistRpcResp::Prewritten(mcts, cts_o, aff, _) = response else {
                 return Err(int_err("expected Prewritten"));
             };
             let cts = cts_o.unwrap_or(mcts);
-            rt.tso.try_advance_at_least(cts).await?;
+            rt.tso.try_advance_at_least(cts).await.map_err(|e| crate::control::lost_reply(Some(sts),e))?;
             Ok((aff, cts))
         })
         .await
@@ -262,7 +263,7 @@ impl DistributedRuntime {
             }
             let (last_err, (primary, secs)) = (last_err.unwrap(), split_primary(ok_parts, pid));
             let Some((p_db, p_tbl, p_cid, p_ks)) = primary else {
-                return Err(busy_err("missing async primary decision"));
+                return Err(DbError::CommitOutcomeUnknown(format!("missing async primary decision for {sts}")));
             };
             let abort_req = DistRpcReq::Rollback2pc(TableTarget::new(slug, p_db.as_str(), p_tbl.as_str()), sts, p_ks);
             return match self.rpc_cell(&p_cid, &abort_req).await {
@@ -270,7 +271,7 @@ impl DistributedRuntime {
                     self.rollback_parts(slug, sts, secs).await;
                     Err(last_err)
                 }
-                _ => Err(busy_err(format!("commit outcome ambiguous after TSO error: {last_err}"))),
+                _ => Err(DbError::CommitOutcomeUnknown(format!("commit outcome ambiguous after TSO error: {last_err}"))),
             };
         }
         // Phase F1: When locks were prewritten with `use_async_commit = true` but fell back to
@@ -280,7 +281,7 @@ impl DistributedRuntime {
         if use_async {
             let (primary, secs) = split_primary(ok_parts, pid);
             let Some((db, tbl, cid, ks)) = primary else {
-                return Err(busy_err("missing async primary mutation"));
+                return Err(DbError::CommitOutcomeUnknown(format!("missing async primary mutation for {sts}")));
             };
             let p_tgt = TableTarget::new(slug, db.as_str(), tbl.as_str());
             if let Err(e) = self.tso.try_advance_at_least(max_min).await {
@@ -290,7 +291,7 @@ impl DistributedRuntime {
                         self.rollback_parts(slug, sts, secs).await;
                         Err(e)
                     }
-                    _ => Err(busy_err(format!("async fallback commit outcome ambiguous after TSO error: {e}"))),
+                    _ => Err(DbError::CommitOutcomeUnknown(format!("async fallback commit outcome ambiguous after TSO error: {e}"))),
                 };
             }
             let commit_req = DistRpcReq::Commit2pc(p_tgt.clone(), sts, max_min, ks.clone(), true);
@@ -314,10 +315,10 @@ impl DistributedRuntime {
                             self.rollback_parts(slug, sts, secs).await;
                             Err(e)
                         } else {
-                            Err(busy_err(format!("async fallback primary decision ambiguous: {e}")))
+                            Err(DbError::CommitOutcomeUnknown(format!("async fallback primary decision ambiguous: {e}")))
                         }
                     }
-                    _ => Err(busy_err(format!("async fallback primary status unknown: {e}"))),
+                    _ => Err(DbError::CommitOutcomeUnknown(format!("async fallback primary status unknown: {e}"))),
                 };
             }
             self.tx_2pc_async_total.fetch_add(1, Ordering::Relaxed);
@@ -399,7 +400,7 @@ impl DistributedRuntime {
         if let Some((target, cell, pk)) = primary {
             let abort = DistRpcReq::Rollback2pc(target.clone(), sts, vec![pk.clone()]);
             if !matches!(self.rpc_cell(cell, &abort).await, Ok(DistRpcResp::Ok(..))) {
-                return Err(busy_err(format!("transaction {sts} primary decision unknown")));
+                return Err(DbError::CommitOutcomeUnknown(format!("transaction {sts} primary decision unknown")));
             }
         }
         self.rollback_parts(slug, sts, parts).await;
@@ -752,7 +753,7 @@ impl DistributedRuntime {
                     let resp = rt.rpc_cell(&c, &rq).await;
                     if let Ok(DistRpcResp::Ok(cts, _)) = &resp {
                         rt.tx_1pc_total.fetch_add(1, Ordering::Relaxed);
-                        rt.tso.try_advance_at_least(*cts).await?;
+                        rt.tso.try_advance_at_least(*cts).await.map_err(|e| crate::control::lost_reply(Some(sts),e))?;
                     }
                     resp
                 })

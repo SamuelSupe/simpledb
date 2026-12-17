@@ -120,7 +120,7 @@ def_struct! {
         split_barrier_mid: AtomicU64,
         last_compact_scan_amp: SyncMutex<(u64, u64)>,
     }
-    pub struct PrimaryStorage { inner: Arc<PrimaryInner>, commit_tx: mpsc::UnboundedSender<CommitItem> }
+    pub struct PrimaryStorage { inner: Arc<PrimaryInner>, admission: tokio::sync::RwLock<()>, commit_tx: mpsc::UnboundedSender<CommitItem> }
     pub struct ReplicaStorage {
         core: LsmCore, meta_backend: Arc<dyn Mcb>, last_wal_seq: AtomicU64, writer_epoch: AtomicU64, lsn_notify: Notify, sync_lock: AsyncMutex<()>,
         pushed_wal_applied: AtomicU64, pending_safe_ts: SyncMutex<(u64, Lsn)>, shutdown_tx: watch::Sender<bool>,
@@ -397,7 +397,7 @@ def_fns! {
         Wref::new(seg.wal_seq, seg.writer_epoch, seg.max_ts, seg.commit_unix_ms, wal_path_for(meta, seg.writer_epoch, seg.wal_seq), seg.is_fence_marker, None)
     }
     // BUG-69: strictly validate decoded wal_seq & optional content digest.
-    fn decode_checked_wal(raw: &[u8], seq: u64, digest: Option<u64>) -> R<WalSegment> {
+    pub(crate) fn decode_checked_wal(raw: &[u8], seq: u64, digest: Option<u64>) -> R<WalSegment> {
         let seg = WalSegment::decode(raw)?;
         bail_if!(seg.wal_seq != seq || digest.is_some_and(|d| crate::coord::blob_digest(raw) != d), cor(format!("WAL mismatch at {seq}"))); Ok(seg)
     }
@@ -1208,9 +1208,16 @@ impl PrimaryStorage {
             ).await
         }
         pub fn is_fenced(&self) -> bool { self.inner.check_unfenced().is_err() }
+        pub fn admits_commits(&self) -> bool { self.admission.try_read().is_ok() && !self.is_fenced() }
         pub fn mark_fenced(&self) { self.inner.fence_and_notify(); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one(); }
         pub fn current_manifest_snapshot(&self) -> Arc<Mf> { self.inner.core.state.read().2.clone() }
         pub async fn wait_for_wal_progress(&self) { self.inner.commit_queue.wait_for_progress().await; }
+        pub fn durable_wal_seq(&self) -> u64 { self.inner.p(P_DUR_WAL) }
+        /// Serializes the last enqueue with a controlled handoff, including writes that
+        /// passed the HTTP/gRPC admission checks before draining began.
+        pub async fn pause_commits(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+            self.admission.write().await
+        }
         pub async fn drain_commit_queue(&self) -> R<()> {
             let (tx, rx) = oneshot::channel();
             when!(self.commit_tx.send(CommitItem::Drain(tx)).is_err() => self.inner.fence_and_notify(); return Err(E::WriterFenced));
@@ -1295,19 +1302,28 @@ impl PrimaryStorage {
         pub async fn demote_to_replica(&self) -> R<Arc<ReplicaStorage>> {
             self.demote_to_replica_with_hooks(StorageRuntimeHooks { shared_cache: Some(self.inner.core.cache.clone()), mem_budget: self.inner.mem_budget.clone(), bg_runtime: self.inner.bg_runtime.clone() }).await
         }
+        /// Close a primary whose commit queue has already been drained, or whose lease was lost.
+        pub fn retire_primary(&self) {
+            self.mark_fenced(); self.inner.shutdown.store(true, REL);
+            self.inner.durable_notify.notify_waiters(); self.inner.flush_notify.notify_one();
+            self.inner.compact_notify.notify_one();
+        }
         pub async fn demote_to_replica_with_hooks(&self, hooks: StorageRuntimeHooks) -> R<Arc<ReplicaStorage>> {
             // R2.2: Drain already-queued (incl. client-ACK'd Async) WAL commits BEFORE marking
             // fenced so planned demotions never drop in-flight Async writes.
             let _ = tokio::time::timeout(Duration::from_secs(5), self.drain_commit_queue()).await;
-            self.mark_fenced(); self.inner.shutdown.store(true, REL);
-            self.inner.durable_notify.notify_waiters(); self.inner.flush_notify.notify_one();
-            self.inner.compact_notify.notify_one();
+            self.retire_primary();
             let mut cfg = self.inner.core.cfg.clone(); cfg.local_append_wal = false;
             ReplicaStorage::open_with_backends_and_hooks(cfg, self.inner.core.store.clone(), self.inner.meta_backend.clone(), hooks).await
         }
     }
     async fn send_commit<T>(&self, mk: impl FnOnce(oneshot::Sender<R<T>>) -> CommitItem) -> R<T> {
-        let (tx, rx) = oneshot::channel(); self.commit_tx.send(mk(tx)).map_err(|_| sto("group commit sequencer closed"))?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let _admitted = self.admission.try_read().map_err(|_| E::WriterFenced)?;
+            self.inner.check_writable()?;
+            self.commit_tx.send(mk(tx)).map_err(|_| sto("group commit sequencer closed"))?;
+        }
         rx.await.map_err(|_| sto("group commit waiter dropped"))?
     }
     def_fns! {
@@ -1349,6 +1365,9 @@ impl PrimaryStorage {
             };
             let (mut mseq, rts, min_ms, mut max_ms, _, mut drops, mut replayed_tbls) = replay_wals_after(&store, &*meta, &active, (replay_after, Some(ep), None, false)).await
                 .inspect_err(|e| when!(matches!(e, E::WriterFenced) => fenced.store(true, REL)))?;
+            if matches!(&cfg.coordinator, simpledb_common::config::CoordinatorConfig::Etcd(ec) if ec.managed.is_some()) {
+                bail_if!(meta.metadata_heads().await? != Some((mf.manifest_id, mseq)), cor("managed recovery did not reach the fenced WAL head"));
+            }
             drops.extend(warm_drops); let rts = rts.max(warm_rts);
             max_ms = max_ms.max(mf.last_flushed_unix_ms); if max_ms == 0 && fl_seq > 0 && let Ok(Some(w)) = meta.get_wal_ref(fl_seq).await {
                 if w.commit_unix_ms > 0 { max_ms = max_ms.max(w.commit_unix_ms); }
@@ -1404,7 +1423,7 @@ impl PrimaryStorage {
             // BUG-29a + Phase B1: Spawn background GC, Flush, and Compaction on `bg_rt` so
             // heavy LZ4/IO compaction never starves foreground OLTP workers.
             bg_rt.spawn(run_background_gc(wk.clone())); bg_rt.spawn(run_background_flush(wk.clone(), fnf));
-            bg_rt.spawn(run_background_compaction(wk, cnf)); Ok(Arc::new(Self { inner, commit_tx }))
+            bg_rt.spawn(run_background_compaction(wk, cnf)); Ok(Arc::new(Self { inner, admission: Default::default(), commit_tx }))
         }
     }
 }
@@ -1535,11 +1554,7 @@ impl SeqCtx<'_> {
             let ok = res.is_ok() && dur == Durability::Sync; when!(rtx.send(res).is_ok() && ok => inner.commit_queue.record_sync_confirmed(1));
         }
         async fn run_ctrl_wal(&mut self, ctrl: &mut CtrlBuf) {
-            let (inner, ep) = (self.0, self.0.writer_epoch); for d in ctrl.0.drain(..) {
-                if let Err(mpsc::error::SendError(PersistJob::Drain(d))) = self.1.send(PersistJob::Drain(d)).await {
-                    self.0.fence_and_notify(); let _ = d.send(Err(E::WriterFenced));
-                }
-            }
+            let (inner, ep) = (self.0, self.0.writer_epoch);
             for (tid, rtx) in ctrl.1.drain(..) {
                 let res: R<()> = async {
                     self.drain_persister().await?; inner.check_unfenced()?;
@@ -1571,6 +1586,11 @@ impl SeqCtx<'_> {
                 }.await; let _ = rtx.send(res);
             }
             for req in ctrl.2.drain(..) { self.handle_stream_commit(req).await; }
+            for d in ctrl.0.drain(..) {
+                if let Err(mpsc::error::SendError(PersistJob::Drain(d))) = self.1.send(PersistJob::Drain(d)).await {
+                    self.0.fence_and_notify(); let _ = d.send(Err(E::WriterFenced));
+                }
+            }
         }
     }
 }
@@ -1982,6 +2002,7 @@ impl Drop for ReplicaStorage {
     }
 }
 impl ReplicaStorage {
+    pub fn applied_wal_seq(&self) -> u64 { self.last_wal_seq.load(ACQ) }
     def_fns! {
         pub async fn open(cfg: StorageConfig) -> R<Arc<Self>> { Self::open_with_shared_cache(cfg, None).await }
         pub async fn open_with_shared_cache(cfg: StorageConfig, shared_cache: Option<Tc>) -> R<Arc<Self>> {

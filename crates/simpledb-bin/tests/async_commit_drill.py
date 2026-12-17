@@ -7,6 +7,8 @@ import http.server
 import json
 from pathlib import Path
 import signal
+import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,7 +17,7 @@ from preproduction import Cluster, HttpError, call, eventually, log, port, query
 
 
 class ClockGate(http.server.ThreadingHTTPServer):
-    """Use the real TSO for all timestamps. Delay only the decision under test."""
+    """Use a real TSO, holding the writer below the next read timestamp."""
     def __init__(self, clock):
         super().__init__(("127.0.0.1", 0), ClockHandler)
         self.clock = clock
@@ -23,6 +25,10 @@ class ClockGate(http.server.ThreadingHTTPServer):
         self.fail_advance = True
         self.coordinator_lost = False
         self.attempts = []
+        self.starts = set()
+        self.reader = None
+        self.writer_port = None
+        self.resolvers = set()
         self.serial = threading.Lock()
         self.prewritten = threading.Event()
         self.resolving = threading.Event()
@@ -32,15 +38,56 @@ class ClockGate(http.server.ThreadingHTTPServer):
 
 
 @contextmanager
+def h2_bridge(backend):
+    # Router RPCs prefer gRPC, then h2c. Decline gRPC before dispatch and
+    # keep the h2c connection alive even while a Cell is deliberately paused.
+    with tempfile.TemporaryDirectory(prefix="simpledb-gate-") as tmp:
+        frontend = port()
+        config = Path(tmp) / "haproxy.cfg"
+        config.write_text(f"""global
+    nbthread 1
+defaults
+    mode http
+    retries 0
+    timeout connect 2s
+    timeout client 40s
+    timeout server 40s
+listen gate
+    bind 127.0.0.1:{frontend}
+    http-request set-header X-Fixture-Client %[src_port]
+    http-request return status 404 if {{ req.hdr(content-type) -m beg application/grpc }}
+    server fixture 127.0.0.1:{backend}
+""")
+        with subprocess.Popen(["haproxy", "-db", "-f", config]) as proxy:
+            def ready():
+                if proxy.poll() is not None:
+                    raise AssertionError("HTTP/2 test proxy exited")
+                with socket.create_connection(("127.0.0.1", frontend), timeout=.5):
+                    return True
+            try:
+                eventually(ready, timeout=5)
+                yield frontend
+            finally:
+                proxy.terminate()
+
+
+@contextmanager
 def running(server):
-    with server:
+    with server, h2_bridge(server.server_port) as frontend:
+        server.router_port = frontend
         thread = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
         thread.start()
         try:
             yield server
         finally:
+            server.coordinator_lost = True
             server.shutdown()
             thread.join()
+
+
+def route_cell(router, index, endpoint):
+    call(router, "/v1/router/cells", {"cell_id": f"cell-{index+1}", "primary_url": url(endpoint),
+                                      "replica_urls": []})
 
 
 class FixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -73,36 +120,72 @@ class FixtureHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", self.headers.get_content_type())
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if data:
+            self.wfile.write(data)
 
 
 class ClockHandler(FixtureHandler):
     def do_POST(self):
         gate = self.server
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        failed = False
+        client = self.headers["X-Fixture-Client"]
+        if gate.writer_port is None:
+            gate.writer_port = client
+        if (gate.armed and client == gate.writer_port and self.path.endswith("/alloc")
+                and not gate.release_coordinator.is_set()):
+            if gate.prewritten.is_set():
+                # SafeTs heartbeats on this Router would advance its local floor.
+                return self.reply(503, b"")
+            code, data = self.forward(gate.clock, body)
+            # Another Router reads after the allocation but before prewrite.
+            # Thus the real lock minimum exceeds the coordinator's local floor.
+            batch = json.loads(data)
+            with gate.serial:
+                # One allocation reserves each timestamp and its odd commit slot.
+                gate.starts.update(batch["first_ts"] + 2 * i for i in range(batch["count"]))
+            # A different key in the same partition does not wait on the transfer.
+            query(gate.reader, "SELECT v FROM bank WHERE id=4")
+            if gate.prewritten.is_set():
+                return self.reply(503, b"")
+            return self.reply(code, data)
         if gate.armed and self.path.endswith("/advance"):
             with gate.serial:
                 gate.attempts.append(json.loads(body)["min_ts"])
                 attempt = len(gate.attempts)
-            last = 6 if gate.fail_advance else 1
-            failed = gate.fail_advance and attempt <= last
-            if attempt == 1:
-                gate.prewritten.set()
-            if attempt == last:
+            gate.prewritten.set()
+            if attempt == (6 if gate.fail_advance else 1):
                 gate.release_coordinator.wait(4.8)
                 if gate.coordinator_lost:
                     self.close_connection = True
-                    return  # The coordinator exited before advancing the real TSO.
-            elif attempt > last:
-                if attempt > last + 1:
-                    gate.competing.set()
-                gate.resolving.set()
+                    return
+            if gate.fail_advance:
+                return self.reply(503, b"")
+        self.reply(*self.forward(gate.clock, body))
+
+
+class ResolutionHandler(FixtureHandler):
+    """Stop the reader before its primary lock decision reaches the actual Cell."""
+    def do_GET(self):
+        self.reply(*self.forward(self.server.target, None))
+
+    def do_POST(self):
+        gate = self.server.gate
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        # ResolveLock carries the original start_ts and chosen commit_ts next
+        # to each other, encoded by bincode. A reader can skip /advance when
+        # it already holds a newer timestamp.
+        if gate.attempts and not gate.release_resolvers.is_set():
+            chosen = gate.attempts[0].to_bytes(8, "little")
+            with gate.serial:
+                match = any(start.to_bytes(8, "little") + chosen in body for start in gate.starts)
+                if match:
+                    gate.resolvers.add(self.headers["X-Fixture-Client"])
+                    if len(gate.resolvers) >= 2:
+                        gate.competing.set()
+                    gate.resolving.set()
+            if match:
                 gate.release_resolvers.wait(4.8)
-        if failed:
-            self.reply(503, b"")
-        else:
-            self.reply(*self.forward(gate.clock, body))
+        self.reply(*self.forward(self.server.target, body))
 
 
 def locks(c, i):
@@ -156,16 +239,13 @@ def lose_reply(c, gate, race, transfer):
         transfer = {"statements": [{"sql": "UPDATE bank SET v=v-10 WHERE id<2"},
                                    {"sql": "UPDATE bank SET v=v+10 WHERE id>1"}]}
 
-    def route(p):
-        call(a, "/v1/router/cells", {"cell_id": f"cell-{index+1}", "primary_url": url(p), "replica_urls": []})
-
     with running(http.server.ThreadingHTTPServer(("127.0.0.1", 0), CellHandler)) as cell:
         cell.cluster, cell.index, cell.target = c, index, c.cells[index]
         cell.serial, cell.applied, cell.release = threading.Lock(), threading.Event(), threading.Event()
         cell.coordinator_lost = False
         cell.pending = 0
         cell.transition = (1, 0) if commit else (0, 1)
-        route(cell.server_port)
+        route_cell(a, index, cell.router_port)
         with ThreadPoolExecutor(max_workers=1) as pool:
             write = pool.submit(call, a, "/v1/tx/batch", transfer, timeout=16)
             try:
@@ -176,7 +256,7 @@ def lose_reply(c, gate, race, transfer):
                     cell.coordinator_lost = True
                     c.stop(a)
                     cell.release.set()
-                    c.router(0, tso=url(gate.server_port))
+                    c.router(0, tso=url(gate.router_port))
                     snap = {"sql": "SELECT id,v FROM bank ORDER BY id", "as_of_lsn": response["commit_lsn"]}
                     assert call(b, "/v1/query", snap)[0]["rows"] == [[1, 90], [2, 110]]
                 else:
@@ -191,7 +271,7 @@ def lose_reply(c, gate, race, transfer):
                     cell.release.set()
                     expect_unavailable(write)
                     assert locks(c, 1) == 0
-                    route(cell.target)
+                    route_cell(a, index, cell.target)
             finally:
                 cell.release.set()
 
@@ -252,7 +332,7 @@ def after_prewrite(c, gate, race, transfer):
                     pass
                 else:
                     raise AssertionError("unexpected response from terminated coordinator")
-            c.router(0, tso=url(gate.server_port))
+            c.router(0, tso=url(gate.router_port))
             if offline == 2:
                 # Preserve the primary decision under newer commits on the same key.
                 gate.armed = False
@@ -262,6 +342,8 @@ def after_prewrite(c, gate, race, transfer):
                 c.primary(offline)
                 assert locks(c, offline) == 1
             if offline != 2:
+                for reader in (a, b):
+                    route_cell(reader, 1, gate.resolution_port)
                 time.sleep(3.1)
                 one = pool.submit(query, a, "SELECT v FROM bank WHERE id=1", timeout=10)
                 assert gate.resolving.wait(2), "first resolver did not propose a decision"
@@ -285,8 +367,10 @@ def drill(c, gate, race):
     a, b = c.routers
     for i in range(3):
         c.primary(i)
-    for i in range(2):
-        c.router(i, tso=url(gate.server_port))
+    # Establish the coordinator's h2c connection before the second Router
+    # starts. Both use exactly the same TSO URL and bootstrap identity.
+    gate.reader = b
+    c.router(0, tso=url(gate.router_port))
     query(a, "CREATE TABLE bank(id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3")
     assert [r[2] for r in query(a, "SHOW PARTITIONS FROM bank")["rows"]] == ["cell-1", "cell-2", "cell-3"]
     for k in (1, 2):
@@ -295,6 +379,7 @@ def drill(c, gate, race):
     def balances(router):
         return query(router, "SELECT id,v FROM bank ORDER BY id")["rows"]
 
+    c.router(1, tso=url(gate.router_port))
     initial = [[1, 100], [2, 100]]
     assert balances(b) == initial
     transfer = {"statements": [{"sql": "UPDATE bank SET v=v-10 WHERE id=1"},
@@ -305,16 +390,27 @@ def drill(c, gate, race):
         if race in ("lost_primary_prewrite", "lost_secondary_prewrite"):
             expected = initial
     elif race.startswith("late_"):
-        delayed_prewrite(c, race, transfer)
+        index = 1 if race == "late_primary" else 2
+        with h2_bridge(c.cells[index]) as frontend:
+            route_cell(a, index, frontend)
+            try:
+                delayed_prewrite(c, race, transfer)
+            finally:
+                route_cell(a, index, c.cells[index])
         expected = initial
     else:
-        gate.armed = True
-        if race in ("ack_primary_offline", "ack_secondary_offline", "coordinator_lost"):
-            after_prewrite(c, gate, race, transfer)
-        else:
-            rollback_race(c, gate, race, transfer)
-            if race == "rollback_first":
-                expected = initial
+        with running(http.server.ThreadingHTTPServer(("127.0.0.1", 0), ResolutionHandler)) as primary:
+            primary.target, primary.gate, primary.coordinator_lost = c.cells[1], gate, False
+            gate.resolution_port = primary.router_port
+            gate.armed = True
+            if race in ("ack_primary_offline", "ack_secondary_offline", "coordinator_lost"):
+                after_prewrite(c, gate, race, transfer)
+            else:
+                rollback_race(c, gate, race, transfer)
+                if race == "rollback_first":
+                    expected = initial
+            for p in (a, b):
+                route_cell(p, 1, primary.target)
     for router in (a, b):
         assert (rows := balances(router)) == expected, rows
     assert locks(c, 1) == locks(c, 2) == 0
@@ -338,6 +434,7 @@ def rollback_race(c, gate, race, transfer):
         try:
             assert gate.prewritten.wait(3), "transfer did not reach prewrite"
             assert locks(c, 1) == locks(c, 2) == 1
+            route_cell(b, 1, gate.resolution_port)
             time.sleep(3.1)  # Router lock TTL is three seconds.
             read = pool.submit(query, b, "SELECT v FROM bank WHERE id=1", timeout=12)
             assert gate.resolving.wait(1.5), "reader did not inspect the expired lock set"
@@ -390,7 +487,7 @@ def run(args, race):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True)
     parser.add_argument("--include-timeouts", action="store_true",
                         help="also hold each participant beyond the 30s RPC deadline")

@@ -7,18 +7,16 @@ pub(super) const MAX_PENDING: u64 = 2048;
 pub(super) struct ProposalRoute(Option<u64>, Option<Client>, Option<Instant>);
 def_fns! {
     pub(super) fn pending_path(ep: Epoch, seq: u64) -> String { format!("wal/e{ep:010}_s{seq:020}{PENDING_SUFFIX}") }
-    /// R2.1: Inspect `wl(seq)` BEFORE epoch so an entry that actually committed before a
-    /// concurrent failover returns `Ok(())` rather than false `AlreadyExists`. When probing
-    /// after a transport error (`from_failed_txn == false`) and `slot` is absent under a newer
-    /// epoch, return `None` (caller emits `CommitOutcomeUnknown`) because the new primary may
-    /// have already flushed & pruned our committed WAL.
-    fn known_outcome(resp: &TxnResponse, exp: &Wref, ep: Epoch, from_failed_txn: bool) -> Option<Result<(), Cpe>> {
+    // Only an unambiguous failed CAS can reject stale work outright. After a
+    // lost response the old epoch may have committed before the new one took
+    // over, and a missing slot can already have been checkpointed and pruned.
+    fn known_outcome(resp: &TxnResponse, exp: &Wref, ep: Epoch, definitive_rejection: bool) -> Option<Result<(), Cpe>> {
         let (cur, slot) = parse_or_else(resp);
+        ret_if!(definitive_rejection && cur != ep, Some(Err(Cpe::AlreadyExists)));
         if let Some((_, raw)) = slot {
             let canon: Wref = ok_or!(dec_json(&raw) => |e| return Some(Err(Cpe::Other(e))));
             return Some(pick!(wal_ref_matches(&canon, exp, ep) => Ok(()) ; Err(Cpe::AlreadyExists)));
         }
-        ret_if!(from_failed_txn && cur != ep, Some(Err(Cpe::AlreadyExists)));
         None
     }
 }
@@ -41,14 +39,23 @@ impl EtcdMetadataBackend {
         async fn confirm_slow(&self, exp: &Wref, ep: Epoch) -> Option<Result<(), Cpe>> {
             let st = tokio::time::Instant::now(); for d in [40, 150, 350] {
                 tokio::time::sleep_until(st + ms(d)).await;
-                let r = self.client.clone().txn(Txn::new().and_then([get_op(self.keys.ep()), get_op(self.keys.wl(exp.wal_seq))])).await.ok()?;
+                let r = self.client.active().txn(Txn::new().and_then([get_op(self.keys.ep()), get_op(self.keys.wl(exp.wal_seq))])).await.ok()?;
                 when!(let Some(res) = known_outcome(&r, exp, ep, false) => return Some(res));
             }
             None
         }
         async fn publish_page(&self, cli: &mut Client, ep: Epoch, refs: &[Wref], revs: &[i64]) -> R<()> {
             let (mut cmps, mut ops) = (self.cmp_ep_and_lease(ep), Vec::with_capacity(refs.len() + 2)); for (e, &r) in refs.iter().zip(revs) {
-                cmps.extend([cmp_mod(self.keys.pend(e.wal_seq), r), cmp_mod(self.keys.wl(e.wal_seq), r)]);
+                // Within the writing epoch both keys must still share their original
+                // revision. Only after a managed takeover verified the older history
+                // can a restored index have a different revision. Check its full value.
+                let index = if self.cfg.managed.is_some() && e.writer_epoch < ep {
+                    let pending = Wref { object_path: pending_path(e.writer_epoch, e.wal_seq), ..e.clone() };
+                    cmp_eq(self.keys.wl(e.wal_seq), enc_vec(&pending)?)
+                } else {
+                    cmp_mod(self.keys.wl(e.wal_seq), r)
+                };
+                cmps.extend([cmp_mod(self.keys.pend(e.wal_seq), r), index]);
                 ops.push(put_op(self.keys.wl(e.wal_seq), enc_vec(e)?));
             }
             let (first, end, head) = (refs[0].wal_seq, refs.last().unwrap(), self.keys.wh());
@@ -58,17 +65,40 @@ impl EtcdMetadataBackend {
             let ok = cli.txn(Txn::new().when(cmps).and_then(ops)).await.map_err(|e| map_err("publish replicated WAL archive", e))?.succeeded();
             bail_if!(!ok, E::WriterFenced); self.archive_cursor.fetch_max(end.wal_seq.saturating_add(1), REL); Ok(())
         }
-        async fn propose_wal(&self, txn: Txn) -> R<TxnResponse> {
-            let (pref, routed) = { let r = self.proposal.lock(); (r.1.clone(), r.0.is_some()) }; if let Some(mut cli) = pref {
-                return cli.txn(txn).await.map_err(|e| {
-                    let mut r = self.proposal.lock(); (r.1, r.2) = (None, Some(Instant::now() + Duration::from_secs(2)));
-                    map_err("commit replicated WAL", e)
-                });
-            }
-            let (mut cli, bud) = (self.client.clone(), ms(self.cfg.request_timeout_ms.max(500))); let r = tokio::time::timeout(bud, async {
-                if routed { for _ in 0..2 { when!(let Ok(r) = tokio::time::timeout(ms(300), cli.txn(txn.clone())).await => return r); } }
-                cli.txn(txn).await
-            }).await.map_err(|_| sto("etcd WAL proposal timeout"))?; r.map_err(|e| map_err("commit replicated WAL", e))
+        // A cached Raft leader can outlive its connection. Resend only this
+        // exact slot CAS (same payload, term, epoch and leases), never the SQL.
+        // A failed retry cannot disprove a commit by a prior attempt.
+        async fn propose_wal(&self, txn: Txn) -> R<(TxnResponse, bool)> {
+            let (preferred, routed) = {
+                let route = self.proposal.lock();
+                (route.1.clone(), route.0.is_some())
+            };
+            let mut retried = false;
+            let budget = ms(self.cfg.request_timeout_ms.max(500));
+            let reply = tokio::time::timeout(budget, async {
+                if let Some(mut cli) = preferred {
+                    if let Ok(Ok(r)) = tokio::time::timeout(ms(300), cli.txn(txn.clone())).await {
+                        return Ok(r);
+                    }
+                    retried = true;
+                    let mut route = self.proposal.lock();
+                    (route.1, route.2) = (None, Some(Instant::now() + Duration::from_secs(2)));
+                }
+                if routed {
+                    for backoff in [50, 350] {
+                        // Re-read the process's responsive member after each
+                        // failure. Holding a cloned client pins a dead endpoint.
+                        let mut cli = self.client.active();
+                        if let Ok(Ok(r)) = tokio::time::timeout(ms(300), cli.txn(txn.clone())).await {
+                            return Ok(r);
+                        }
+                        retried = true;
+                        tokio::time::sleep(ms(backoff)).await;
+                    }
+                }
+                self.client.active().txn(txn).await
+            }).await.map_err(|_| sto("etcd WAL proposal timeout"))?;
+            reply.map(|r| (r, retried)).map_err(|e| map_err("commit replicated WAL", e))
         }
         async fn replicate_impl(&self, e: &Wref, b: B, ep: Epoch) -> Result<(), Cpe> {
             when!(let Some(g) = self.voters.get() => return self.commit_direct(g, e, b, ep).await);
@@ -77,10 +107,12 @@ impl EtcdMetadataBackend {
             let (json, key) = (enc_vec(&r).map_err(Cpe::Other)?, self.keys.wl(e.wal_seq));
             let mut cmps = self.cmp_ep_and_lease(ep);
             cmps.extend([cmp_absent(key.as_str()), cmp_absent(self.keys.pend(e.wal_seq))]);
-            let old = self.archive_cursor.load(ACQ); when!(e.wal_seq > MAX_PENDING && e.wal_seq - MAX_PENDING >= old =>
-                cmps.push(Compare::version(self.keys.pend(old), CompareOp::Equal, 0).with_range(self.keys.pend(e.wal_seq - MAX_PENDING + 1))));
+            let limit = self.cfg.managed.as_ref().map_or(MAX_PENDING, |s| s.max_pending_batches);
+            let old = self.archive_cursor.load(ACQ); when!(e.wal_seq > limit && e.wal_seq - limit >= old =>
+                cmps.push(Compare::version(self.keys.pend(old), CompareOp::Equal, 0).with_range(self.keys.pend(e.wal_seq - limit + 1))));
             let ops = [put_op(self.keys.pend(e.wal_seq), b.to_vec()), put_op(key.as_str(), json.clone()), self.wal_head_put(e.wal_seq, json)];
-            let txn = Txn::new().when(cmps).and_then(ops).or_else([get_op(self.keys.ep()), get_op(key)]); let resp = tokio::select! { biased;
+            let txn = Txn::new().when(cmps).and_then(ops).or_else([get_op(self.keys.ep()), get_op(key)]);
+            let (resp, retried) = tokio::select! { biased;
                 res = self.propose_wal(txn) => match res {
                     Ok(resp) => resp,
                     Err(err) => {
@@ -90,10 +122,16 @@ impl EtcdMetadataBackend {
                 },
                 Some(out) = self.confirm_slow(&r, ep) => return out,
             }; ret_if!(resp.succeeded(), Ok(()));
-            when!(let Some(out) = known_outcome(&resp, &r, ep, true) => return out); self.commit_wal_segment(e, b, ep).await
+            when!(let Some(out) = known_outcome(&resp, &r, ep, !retried) => return out);
+            if retried {
+                return Err(Cpe::Other(E::CommitOutcomeUnknown(format!(
+                    "no authoritative WAL slot after an unconfirmed proposal at epoch {ep} seq {}", e.wal_seq
+                ))));
+            }
+            self.commit_wal_segment(e, b, ep).await
         }
         async fn read_pending_impl(&self, seq: u64, path: &str) -> R<Option<B>> {
-            let (data, log) = get_pair(&self.client, self.keys.pend(seq), self.keys.wl(seq), "read pending").await?;
+            let (data, log) = get_pair(&self.client.active(), self.keys.pend(seq), self.keys.wl(seq), "read pending").await?;
             let r = some_or!(kv_json::<Wref>(&log)? => return Ok(None)); let raw = if let Some(dk) = data.kvs().first() {
                 bail_if!(r.object_path != path, cor("replicated WAL reference mismatch")); B::copy_from_slice(dk.value())
             } else { some_or!(self.store.get_wal(&r.object_path).await? => return Ok(None)) };
@@ -107,7 +145,7 @@ impl EtcdMetadataBackend {
                 // indexing can add more. A racing publication will be visible
                 // on the next poll; never advance the cursor on this shortcut.
                 ret_if!(g.epoch() == ep && cur > head, Ok(ArchiveProgress::default())); Some(head)
-            } else { None }; self.refresh_route().await; let mut cli = self.client.clone();
+            } else { None }; self.refresh_route().await; let mut cli = self.client.active();
             let (mut arch, mut revs, mut rev, mut pend, mut all) = (Archive::default(), Vec::with_capacity(PAGE), 0, 0, false); 'pack: loop {
                 let o = GetOptions::new().with_range(self.keys.pend(u64::MAX)).with_limit(PAGE as i64).with_revision(rev);
                 let page = self.get(self.keys.pend(cur), Some(o), "scan replicated WAL").await?; if rev == 0 {
@@ -141,7 +179,7 @@ impl ReplicatedWal for EtcdMetadataBackend {
     }
     async fn publish_prefix(&self, ep: Epoch, bar: bool) -> R<()> { if bar { self.checkpoint_voters(ep).await } else { self.flush_voters().await } }
     async fn check_members(&self) -> R<()> {
-        let m = self.client.clone().member_list().await.map_err(|e| map_err("member list", e))?;
+        let m = self.client.active().member_list().await.map_err(|e| map_err("member list", e))?;
         let bad = m.members().len() != 3 || m.members().iter().any(|x| x.is_learner());
         bail_if!(bad, sto("replicated WAL requires 3 voting etcd members")); if let Some(h) = m.header() && self.voter_config.get().is_none()
         { self.proposal.lock().0 = Some(h.cluster_id()); self.refresh_route().await; }

@@ -66,7 +66,7 @@ impl EtcdMetadataBackend {
             let snap = self.get(self.keys.voters(), None, "inspect voter mode").await?; ret_if!(snap.kvs().is_empty(), Ok(()));
             let st = snap.header().ok_or(E::WriterFenced)?.revision(); let wait = async {
                 loop {
-                    let (m, b) = get_pair(&self.client, self.keys.voters(), self.keys.rt(), "WAL barrier").await?;
+                    let (m, b) = get_pair(&self.client.active(), self.keys.voters(), self.keys.rt(), "WAL barrier").await?;
                     let bar = b.kvs().first().and_then(|k| k.value_str().ok()?.parse::<i64>().ok());
                     ret_if!(m.kvs().is_empty() || m.kvs()[0].mod_revision() > st || bar.is_some_and(|r| r > st), Ok(()));
                     tokio::time::sleep(ms(50)).await;
@@ -75,7 +75,7 @@ impl EtcdMetadataBackend {
         }
         pub(super) async fn recover_voters(&self, ep: u64, lid: Option<i64>) -> R<()> {
         let (cfg, en) = some_or!(self.voter_config.get() => return Ok(()));
-        let (act, anc_resp) = get_pair(&self.client, self.keys.voters(), self.keys.anchors(), "voter epoch+anchors").await?;
+        let (act, anc_resp) = get_pair(&self.client.active(), self.keys.voters(), self.keys.anchors(), "voter epoch+anchors").await?;
         let prev = kv_json::<Active>(&act)?; ret_if!(!en && prev.is_none(), Ok(()));
         let prev_anchors = merge_anchors(prev.as_ref().and_then(|a| a.anchors), kv_json::<[VolumeAnchor; 3]>(&anc_resp)?);
         let cid = act.header().ok_or_else(|| sto("no cluster identity"))?.cluster_id();
@@ -84,6 +84,7 @@ impl EtcdMetadataBackend {
         let (g, tail) = Group::prepare_anchored(cfg, scope, ep, pep, head, mems, prev_anchors).await?;
         self.index_pages(&g, head, &tail, &[], None).await?;
         let mut checks = vec![self.cmp_ep(ep)]; when!(let Some(id) = lid => checks.push(cmp_lease(self.keys.claim(), id)));
+        super::managed::session_guards(&self.cfg, self.member_lease_id.load(ACQ), &mut checks);
         let anchors_now = g.snapshot_anchors();
         let ops = if *en {
             vec![
@@ -197,12 +198,12 @@ async fn check_pack_retry(end: u64) {
     backend.archive_cursor.store(1, Ordering::Release); assert!(backend.voters.set(group).is_ok()); backend.checkpoint_voters(epoch).await.unwrap();
     // A collision on the last page requires a separate fenced barrier.
     // A successful last page can publish both in the same revision.
-    let (head, barrier) = get_pair(&backend.client, backend.keys.wh(), backend.keys.rt(), "test barrier").await
+    let (head, barrier) = get_pair(&backend.client.active(), backend.keys.wh(), backend.keys.rt(), "test barrier").await
     .unwrap(); let revision = head.kvs()[0].mod_revision();
     if end == 1 { assert!(barrier.kvs()[0].mod_revision() > revision); } else { assert_eq!(barrier.kvs()[0].mod_revision(), revision); }
     // With no new confirmed entry a PITR waiter must still see progress.
     backend.checkpoint_voters(epoch).await.unwrap();
-    let (head, barrier) = get_pair(&backend.client, backend.keys.wh(), backend.keys.rt(), "idle barrier").await
+    let (head, barrier) = get_pair(&backend.client.active(), backend.keys.wh(), backend.keys.rt(), "idle barrier").await
     .unwrap(); assert_eq!(head.kvs()[0].mod_revision(), revision);
     assert!(barrier.kvs()[0].mod_revision() > revision); assert!(barrier.kvs()[0].value_str().unwrap().parse::<i64>().unwrap() >= revision);
     let pending = backend.get_wal_ref(1).await.unwrap().unwrap(); assert_eq!(pending.object_path, replicated::pending_path(epoch, 1));
@@ -216,5 +217,5 @@ async fn check_pack_retry(end: u64) {
     assert!(!backend.can_stage(&probe, &payload)); assert_eq!(backend.archive(epoch).await.unwrap().archived, 1);
     assert!(backend.can_stage(&probe, &payload)); assert_eq!(backend.archive(epoch).await.unwrap().archived, 0);
     assert!(backend.get_wal_ref(end + 1).await.unwrap().is_none()); assert_eq!(backend.voters.get().unwrap().indexed(), end); backend.client
-        .clone().delete(ns, Some(DeleteOptions::new().with_prefix())).await.unwrap();
+        .active().delete(ns, Some(DeleteOptions::new().with_prefix())).await.unwrap();
 }

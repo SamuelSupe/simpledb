@@ -20,7 +20,11 @@ pub fn options(cfg: &EtcdConfig) -> DbResult<ConnectOptions> {
 }
 #[derive(Clone)]
 pub struct Members(watch::Receiver<Client>);
+impl std::fmt::Debug for Members {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Members") }
+}
 impl Members {
+    pub fn fixed(client: Client) -> Self { Self(watch::channel(client).1) }
     pub fn active(&self) -> Client { self.0.borrow().clone() }
     pub async fn connect(cfg: &EtcdConfig, probe: &str) -> DbResult<Self> {
         let (opts, endpoints) = (options(cfg)?, cfg.endpoints.clone()); let key = format!("{}/_global/{probe}", cfg.prefix.trim_end_matches('/'));

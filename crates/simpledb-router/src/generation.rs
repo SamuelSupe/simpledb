@@ -95,7 +95,7 @@ impl DistributedRuntime {
                     size = 0;
                 }
                 if !batches.is_empty() {
-                    let base = self.cell_pool(&cid)?.primary().url.clone();
+                    let base = self.cell_pool(&cid)?.require_primary()?.url.clone();
                     if let Some((ep, ch)) = self.grpc.try_connect_origin(&base).await {
                         // Stream batches lazily one frame at a time without double-buffering `batches` + `frames`.
                         let (tx, rx) = tokio::sync::mpsc::channel(4);

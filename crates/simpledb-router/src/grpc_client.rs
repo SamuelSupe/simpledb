@@ -1,5 +1,6 @@
 //! Pooled internal `tonic` gRPC client + Router-hosted `TsoService` gRPC server.
 use crate::proxy::RouterState;
+use crate::control::{decision_ts,lost_reply};
 use crate::{busy_err, cor_err, int_err};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -140,9 +141,13 @@ impl GrpcPool {
         if raw_req.len() as u64 > MAX_DIST_RPC_BYTES {
             return Err(DbError::QueryLimitExceeded(format!("rpc {base} request exceeds {MAX_DIST_RPC_BYTES} bytes ({})", raw_req.len())));
         }
-        self.try_unary_bytes(base, token, Bytes::from(raw_req), timeout).await
+        self.try_unary_encoded(base, token, Bytes::from(raw_req), timeout, decision_ts(req)).await
     }
     pub async fn try_unary_bytes(&self, base: &str, token: Option<&str>, raw_req: Bytes, timeout: Duration) -> DbResult<Option<DistRpcResp>> {
+        let decision = bincode_decode_rpc::<DistRpcReq>(&raw_req).ok().as_ref().and_then(decision_ts);
+        self.try_unary_encoded(base, token, raw_req, timeout, decision).await
+    }
+    pub(crate) async fn try_unary_encoded(&self, base: &str, token: Option<&str>, raw_req: Bytes, timeout: Duration, decision: Option<u64>) -> DbResult<Option<DistRpcResp>> {
         let ep = LsEndpoint::parse(base);
         if self.should_skip(&ep.origin) { return Ok(None); }
         let Some(pool) = self.try_connect_pool(&ep.origin).await else { return Ok(None); };
@@ -151,7 +156,14 @@ impl GrpcPool {
             Ok(resp) => {
                 self.unary_total.fetch_add(1, Ordering::Relaxed);
                 bincode_decode_rpc::<DbResult<DistRpcResp>>(&resp.into_inner().payload)
-                    .map_err(|e| cor_err(format!("gRPC unary dec: {e}")))?.map(Some)
+                    .map_err(|e| lost_reply(decision,cor_err(format!("gRPC unary dec: {e}"))))?.map(Some)
+            }
+            Err(st) if decision.is_some() && st.details().is_empty() && !matches!(st.code(),
+                tonic::Code::Unimplemented | tonic::Code::InvalidArgument | tonic::Code::Unauthenticated | tonic::Code::PermissionDenied) => {
+                // An HTTP/2 disconnect can occur after the primary committed.
+                // Do not replay the same decision through the HTTP fallback.
+                self.channels.remove(&ep.origin);
+                Err(lost_reply(decision,busy_err(format!("gRPC {base}: {st}"))))
             }
             Err(st) => self.map_status(base, "", &ep.origin, true, st),
         }

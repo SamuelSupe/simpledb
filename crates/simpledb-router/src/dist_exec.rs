@@ -167,7 +167,7 @@ fns! {
 impl DistributedRuntime {
     fns! {
         pub(crate) fn cell_ids(&self) -> Vec<String> { self.all_cells().into_iter().map(|c| c.cell_id.clone()).collect() }
-        pub(crate) fn is_cell_healthy(&self, cid: &str) -> bool { self.cell_pool(cid).is_ok_and(|p| p.primary().healthy.load(Ordering::Acquire)) }
+        pub(crate) fn is_cell_healthy(&self, cid: &str) -> bool { self.cell_pool(cid).and_then(|p| p.require_primary()).is_ok_and(|p| p.healthy.load(Ordering::Acquire)) }
         pub fn global_index_table_name(tid: u32, name: &str) -> String { format!("__gidx_{tid}_{}", name.to_ascii_lowercase()) }
         fn global_indexes(&self, m: &GlobalTableMeta) -> DbResult<Vec<Arc<GlobalTableMeta>>> {
             m.schema.indexes.iter().filter(|i| i.is_global).map(|idx| {
@@ -207,7 +207,7 @@ impl DistributedRuntime {
         }
         fn replica_snapshot_ts(&self, plan: &DistributedPlan) -> Option<u64> {
             let cids = self.plan_replica_cells(plan)?;
-            cids.iter().try_fold(u64::MAX, |acc, cid| self.cell_pool(cid).ok()?.snapshot().replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).map(|r| r.safe_ts.load(Ordering::Acquire)).max().map(|m| acc.min(m)))
+            cids.iter().try_fold(u64::MAX, |acc, cid| self.cell_pool(cid).ok()?.replica_snapshot()?.replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).map(|r| r.safe_ts.load(Ordering::Acquire)).max().map(|m| acc.min(m)))
         }
     }
     afns! {
@@ -510,7 +510,7 @@ impl DistributedRuntime {
             let src_pl = spec.placement_by_name(target_part).ok_or_else(|| sem_err(format!("partition '{target_part}' not found")))?.clone();
             let cells = self.cell_ids();
             let dst = target_cell.unwrap_or_else(|| cells.iter().find(|c| c.as_str() != src_pl.cell_id && self.is_cell_healthy(c)).cloned().unwrap_or(src_pl.cell_id));
-            bail_if!(!self.cell_pool(&dst)?.primary().healthy.load(Ordering::Acquire), crate::busy_err(format!("target cell '{dst}' is unhealthy")));
+            bail_if!(!self.cell_pool(&dst)?.require_primary()?.healthy.load(Ordering::Acquire), crate::busy_err(format!("target cell '{dst}' is unhealthy")));
             let PartitionStrategy::Range { column, .. } = &spec.strategy else { return Err(unsup_err("SPLIT requires RANGE")); };
             let col = &meta.schema.columns[meta.schema.column_index(column).ok_or_else(|| DbError::ColumnNotFound(column.clone()))?];
             let sb = row_io::cast_column(&split_at, col)?;

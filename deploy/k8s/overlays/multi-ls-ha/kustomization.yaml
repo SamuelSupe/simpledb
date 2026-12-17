@@ -13,11 +13,7 @@ kind: Kustomization
 namespace: simpledb
 
 resources:
-  - ../../base
-  - ../s3-etcd/etcd-service.yaml
-  - ../s3-etcd/etcd-statefulset.yaml
-  - ../s3-etcd/etcd-pdb.yaml
-  - ../s3-etcd/secret-s3-etcd.yaml
+  - ../s3-etcd
   - cluster-configmap.yaml
   - cluster-apply-job.yaml
 
@@ -28,8 +24,11 @@ images:
 
 configMapGenerator:
   - name: simpledb-env
-    behavior: merge
+    # Managed CLI rejects legacy SIMPLEDB_{STORAGE,CELL_ID,TOPOLOGY_STORAGE}.
+    behavior: replace
     literals:
+      - RUST_LOG=info
+      - SIMPLEDB_SHUTDOWN_DRAIN_MS=5000
       - SIMPLEDB_MANAGED_CLUSTER=prod
       - SIMPLEDB_COORD_BACKEND=etcd
       - SIMPLEDB_ETCD_MODE=full
@@ -43,3 +42,32 @@ configMapGenerator:
 patches:
   - path: patch-nodes-managed.yaml
   - path: patch-router-managed.yaml
+  # A reachable etcd port does not mean the bootstrap Job committed the spec.
+  # Wait for the binding and spec, without requiring an elected primary.
+  - target:
+      kind: Deployment|StatefulSet
+      name: simpledb-(node|router)
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/initContainers/0
+        value:
+          name: wait-for-managed-spec
+          image: simpledb:v2.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: simpledb-env
+            - secretRef:
+                name: simpledb-credentials
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until simpledb cluster status --managed-cluster="$SIMPLEDB_MANAGED_CLUSTER" >/dev/null; do
+                sleep 2
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

@@ -16,6 +16,7 @@ macro_rules! def_fns {
 macro_rules! const_u8 { ($v:vis $($n:ident = $x:expr),* $(,)?) => { $($v const $n: u8 = $x;)* }; }
 macro_rules! ensure { ($c:expr => $e:expr) => { if !$c { return Err($e); } }; ($c:expr, $e:expr) => { if !$c { return Err($e); } }; }
 pub(crate) use impl_ord_by;
+pub mod cgroup;
 pub mod cluster;
 pub mod codec;
 pub mod config;
@@ -106,15 +107,7 @@ pub struct GlobalMemoryBudget {
 
 impl GlobalMemoryBudget {
     pub fn detect_cgroup_memory_limit() -> Option<u64> {
-        for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
-            if let Ok(raw) = std::fs::read_to_string(path)
-                && let Ok(v) = raw.trim().parse::<u64>()
-                && ((64 << 20)..(1u64 << 50)).contains(&v)
-            {
-                return Some(v);
-            }
-        }
-        None
+        cgroup::memory_limit()
     }
     pub fn new(explicit_limit_bytes: Option<u64>) -> std::sync::Arc<Self> {
         let (total_budget_bytes, cgroup_detected) = match explicit_limit_bytes.filter(|&v| v > 0) {

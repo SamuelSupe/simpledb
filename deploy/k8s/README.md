@@ -1,4 +1,6 @@
-# SimpleDB Kubernetes 部署指南（S3 / S3+etcd 双方案）
+# SimpleDB Kubernetes 部署指南
+
+三个 DataNode 交错部署、一主一热备和双 Router 请使用 [multi-ls-ha](overlays/multi-ls-ha/README.md)。该示例复用 S3 与三成员 etcd，增加受管配置、初始化 Job 和独立就绪检查。下面两种方案面向非受管部署，任选一种，避免在同一命名空间叠加应用。
 
 本目录提供基于 **Kustomize**（`kubectl apply -k` 原生支持，无需额外工具）的两套 SimpleDB Kubernetes 生产部署方案，底层统一采用存算分离架构：
 

@@ -79,7 +79,11 @@ def_fns! {
         }).map_err(|e| sto(format!("start WAL worker: {e}")))?; prx.await.map_err(|_| int_err("WAL worker stopped before open"))??; Ok(stx)
     }
     pub(super) async fn run_archiver(weak: Weak<PrimaryInner>) {
-        let (poll, coal, mut delay) = (ms(150), ms(750), ms(150)); loop {
+        let poll = weak.upgrade().and_then(|i| match &i.core.cfg.coordinator {
+            simpledb_common::config::CoordinatorConfig::Etcd(ec) => ec.managed.as_ref().map(|s| ms(s.archive_pack_interval_ms)),
+            _ => None,
+        }).unwrap_or(ms(150));
+        let (coal, mut delay) = (poll.saturating_mul(5), poll); loop {
             tokio::time::sleep(delay).await; let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => break);
             let b = some_or!(inner.meta_backend.replicated_backend() => break); let s = Instant::now();
             delay = match b.archive(inner.writer_epoch).await {

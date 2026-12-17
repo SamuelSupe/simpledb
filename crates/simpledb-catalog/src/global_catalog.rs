@@ -163,6 +163,11 @@ impl_gc_store! { MemoryGlobalCatalog; self;
 }
 #[path = "etcd_access.rs"]
 mod etcd_access;
+#[path = "managed_storage.rs"]
+mod managed_storage;
+#[path = "managed_ops.rs"]
+mod managed_ops;
+pub use managed_ops::{ManagedSnapshot, PublishedLeader};
 pub struct EtcdGlobalCatalog { lease: tokio::sync::Mutex<Option<(i64, std::time::Instant)>>, client: simpledb_common::etcd::Members, base: String }
 impl EtcdGlobalCatalog {
     pub async fn connect(cfg: &simpledb_common::config::EtcdConfig) -> DbResult<Arc<Self>> {

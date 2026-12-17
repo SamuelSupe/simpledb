@@ -93,6 +93,13 @@ impl ObjectStoreClient {
         pub fn new(cfg: &Ocfg) -> R<Self> { Self::open(cfg, false) }
         pub(crate) fn uses_append_wal(&self) -> bool { self.1.is_some() }
         pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone(), self.6.clone(), self.7) }
+        /// A process can disappear between a successful probe PUT and DELETE.
+        /// Ignore only an actual probe, never arbitrary data under the prefix.
+        pub async fn is_conditional_put_probe(&self, path: &str) -> R<bool> {
+            let Some(name) = path.strip_prefix(".smdb_probe/cas_") else { return Ok(false); };
+            if name.parse::<ulid::Ulid>().is_err() { return Ok(false); }
+            Ok(self.get(path).await?.is_none_or(|raw| raw.as_ref() == b"cas-probe"))
+        }
         /// R2.4: Startup CAS probe for cloud object stores verifying `If-None-Match: *` is genuinely
         /// enforced before trusting `ObjectStoreMetadataBackend` for fencing.
         pub async fn verify_conditional_put_support(&self) -> R<()> {

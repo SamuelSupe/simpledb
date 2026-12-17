@@ -1,294 +1,351 @@
-//! M2: Managed Multi-LS HA Controller (Auto-Repair Learner/Eligible + Controlled 1/1/1 Balance).
+//! One health observation per Router tick, shared between routing and HA
+//! management. A slow planned migration must never stall route discovery.
+mod observation;
 use crate::pool::RouterDirectory;
-use serde::Deserialize;
+use observation::Observation;
+pub use observation::cluster_status;
 use simpledb_catalog::EtcdGlobalCatalog;
 use simpledb_common::cluster::{
-    ManagedClusterSpec, ManagedControllerLeader, ManagedHandoffLease, ManagedOpKind,
-    ManagedOpsState, ManagedReconcileAction, ReconcileInput, derive_ls_url,
-    plan_cluster_reconcile,
+    ManagedClusterSpec, ManagedControllerLeader, ManagedReconcileAction as Action, ReconcileInput,
+    derive_ls_url, plan_cluster_reconcile,
 };
-use simpledb_common::config::{CoordinatorConfig, EtcdConfig, EtcdCoordMode};
-use simpledb_common::now_unix_ms;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use simpledb_common::config::EtcdConfig;
+use simpledb_common::{DbResult, now_unix_ms};
+use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-#[derive(Deserialize)]
-struct DnHealthMap {
-    shards: HashMap<String, DnShardHealth>,
-}
-#[derive(Deserialize)]
-struct DnShardHealth {
-    visible_lsn: u64,
-    #[serde(default)]
-    write_ready: bool,
-}
-
-/// Spawn the leader-elected Router-side Managed HA Controller when `repair.enabled || balance.enabled`
-/// (and always syncs placement temporary members into `RouterDirectory` replica pools).
 pub fn spawn_managed_ha_controller(
-    initial_spec: ManagedClusterSpec,
-    base_etcd: EtcdConfig,
+    spec: ManagedClusterSpec,
+    ec: EtcdConfig,
     dir: Arc<RouterDirectory>,
-    admin_token: Option<String>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    token: Option<String>,
+    ready: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let controller_id = format!("router-ctrl-{}", uuid::Uuid::new_v4().simple());
-        let mut global_ec = base_etcd.clone();
-        global_ec.cell_id = "_global".into();
-        let mut offline_since: HashMap<String, u64> = HashMap::new();
-        let mut online_since: HashMap<String, u64> = HashMap::new();
-        let mut lease_id: Option<i64> = None;
-
-        while !*shutdown_rx.borrow() {
-            let cat = match EtcdGlobalCatalog::connect(&global_ec).await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("M2 HA controller etcd connect failed: {e}");
-                    tokio::select! {
-                        biased;
-                        _ = crate::wait_shutdown(&mut shutdown_rx) => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+        let id = format!("router-{}", uuid::Uuid::new_v4().simple());
+        let mut report_lease = None;
+        let mut scheduler = Scheduler::default();
+        let mut catalog = None;
+        while !*shutdown.borrow() {
+            let cat = tokio::select! {
+                _ = crate::wait_shutdown(&mut shutdown) => break,
+                r = EtcdGlobalCatalog::connect(&ec) => match r {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("HA catalog connection failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
                     }
                 }
             };
-
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            while !*shutdown_rx.borrow() {
-                tokio::select! {
-                    biased;
-                    _ = crate::wait_shutdown(&mut shutdown_rx) => break,
-                    _ = tick.tick() => {}
-                }
-                if *shutdown_rx.borrow() { break; }
-
-                let spec = match cat.get_ha_spec_with_rev().await {
-                    Ok(Some((p, _))) if p.spec.cluster_id == initial_spec.cluster_id => p.spec,
-                    Ok(_) => continue,
-                    Err(e) => { tracing::warn!("M2 HA controller read spec failed: {e}"); break; }
-                };
-
-                // Keep RouterDirectory's replica lists aligned with placement (permanent + temp members).
-                let placements_vec = match cat.list_ha_placements().await {
-                    Ok(v) => v,
-                    Err(e) => { tracing::warn!("M2 HA controller list placements failed: {e}"); break; }
-                };
-                for pl in &placements_vec {
-                    if let Some(pool) = dir.get_cell(&pl.ls_id) {
-                        let urls: Vec<String> = pl.permanent_members.iter()
-                            .chain(&pl.eligible_temp_members)
-                            .chain(&pl.temp_members)
-                            .filter_map(|nid| spec.node(nid).map(|n| derive_ls_url(&n.origin, &pl.ls_id)))
-                            .collect();
-                        pool.sync_replicas_marking_demoted(&urls, None);
-                    }
-                }
-
-                if !spec.repair.enabled && !spec.balance.enabled {
-                    if let Some(lid) = lease_id.take() {
-                        let _ = cat.revoke_node_lease(lid, &controller_id).await;
-                    }
-                    continue;
-                }
-
-                // Leader election for `_global/ha/controller` (single active reconciler cluster-wide).
-                let is_leader = if let Some(lid) = lease_id {
-                    match cat.keep_alive_node_lease(lid).await {
-                        Ok(()) => true,
-                        Err(_) => { lease_id = None; false }
-                    }
-                } else {
-                    match cat.grant_node_lease(10).await {
-                        Ok(lid) => {
-                            let rec = ManagedControllerLeader {
-                                controller_id: controller_id.clone(),
-                                cluster_id: spec.cluster_id.clone(),
-                                elected_at_unix_ms: now_unix_ms(),
-                            };
-                            match cat.try_acquire_ha_controller(&rec, lid).await {
-                                Ok(true) => {
-                                    lease_id = Some(lid);
-                                    tracing::info!(controller_id = %controller_id, cluster = %spec.cluster_id, "acquired M2 managed HA controller leadership");
-                                    true
-                                }
-                                _ => {
-                                    let _ = cat.revoke_node_lease(lid, &controller_id).await;
-                                    false
-                                }
-                            }
+            catalog = Some(cat.clone());
+            let (tx, mut rx) = watch::channel(None);
+            let observe = async {
+                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_keepalive = Instant::now();
+                loop {
+                    tick.tick().await;
+                    let obs = Observation::read(&cat, &dir.client).await?;
+                    if obs.snap.persisted.spec.cluster_id != spec.cluster_id {
+                        for cell in dir.cells.iter() {
+                            cell.mark_no_leader();
                         }
-                        Err(_) => false,
+                        break Err::<(), _>(crate::busy_err("managed cluster identity changed"));
                     }
-                };
-                if !is_leader { continue; }
-
-                if let Err(e) = reconcile_once(
-                    &cat, &spec, &global_ec, &dir.client, admin_token.as_deref(),
-                    &mut offline_since, &mut online_since,
-                ).await {
-                    tracing::warn!("M2 HA controller reconcile tick error: {e}");
+                    let report = obs.update_routes(&dir, &id);
+                    if !ready.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let lid = if let Some(lid) = report_lease {
+                        if last_keepalive.elapsed() >= Duration::from_secs(1) {
+                            cat.keep_alive_node_lease(lid).await?;
+                            last_keepalive = Instant::now();
+                        }
+                        lid
+                    } else {
+                        let lid = cat.grant_node_lease(5).await?;
+                        report_lease = Some(lid);
+                        last_keepalive = Instant::now();
+                        lid
+                    };
+                    cat.report_ha_routes(&report, lid).await?;
+                    tx.send_replace(Some(Arc::new(obs)));
                 }
+            };
+            let reconcile = async {
+                while rx.changed().await.is_ok() {
+                    let Some(obs) = rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    if let Err(e) = scheduler
+                        .tick(&cat, &id, &obs, &dir.client, token.as_deref())
+                        .await
+                    {
+                        tracing::warn!("HA scheduler tick failed: {e}");
+                    }
+                }
+            };
+            tokio::select! {
+                _ = crate::wait_shutdown(&mut shutdown) => break,
+                r = observe => if let Err(e) = r { tracing::warn!("HA observation interrupted: {e}"); },
+                _ = reconcile => {}
             }
-            if let Some(lid) = lease_id.take() {
-                let _ = cat.revoke_node_lease(lid, &controller_id).await;
+            if let Some(lid) = report_lease.take() {
+                cat.release_ha_lease(lid).await;
             }
+            scheduler.reset(&cat).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if let Some(cat) = catalog {
+            if let Some(lid) = report_lease {
+                cat.release_ha_lease(lid).await;
+            }
+            scheduler.reset(&cat).await;
         }
     })
 }
 
-async fn reconcile_once(
-    cat: &EtcdGlobalCatalog,
-    spec: &ManagedClusterSpec,
-    base_etcd: &EtcdConfig,
-    http: &reqwest::Client,
-    admin_token: Option<&str>,
-    offline_since: &mut HashMap<String, u64>,
-    online_since: &mut HashMap<String, u64>,
-) -> simpledb_common::DbResult<()> {
-    let now = now_unix_ms();
-    let live_list = cat.list_ha_nodes().await?;
-    let live_nodes: HashMap<String, _> = live_list.into_iter().map(|n| (n.node_id.clone(), n)).collect();
-    for n in &spec.nodes {
-        if live_nodes.contains_key(&n.id) {
-            offline_since.remove(&n.id);
-            online_since.entry(n.id.clone()).or_insert(now);
+#[derive(Default)]
+struct Scheduler {
+    lease: Option<i64>,
+    last_election: Option<Instant>,
+    online: HashMap<String, (String, u64)>,
+    offline: HashMap<(String, String), u64>,
+    last_attempt: HashMap<String, Instant>,
+}
+
+impl Scheduler {
+    async fn reset(&mut self, cat: &EtcdGlobalCatalog) {
+        if let Some(id) = self.lease.take() {
+            cat.release_ha_lease(id).await;
+        }
+        *self = Self::default();
+    }
+
+    async fn controller(
+        &mut self,
+        cat: &EtcdGlobalCatalog,
+        id: &str,
+        obs: &Observation,
+    ) -> DbResult<Option<i64>> {
+        // KeepAlive only proves that a lease is alive. The key can be
+        // deleted or acquired by a different Router while that is true.
+        let owner = obs.snap.controller.as_ref().map(|(_, lease)| *lease);
+        if self.lease.is_some() && self.lease != owner {
+            self.reset(cat).await;
+        }
+        if owner.is_some() && self.lease.is_none() {
+            return Ok(None);
+        }
+        if self
+            .last_election
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return Ok(self.lease);
+        }
+        self.last_election = Some(Instant::now());
+        if let Some(lid) = self.lease {
+            if cat.keep_alive_node_lease(lid).await.is_ok() {
+                return Ok(Some(lid));
+            }
+            self.reset(cat).await;
+            return Ok(None);
+        }
+        let lid = cat.grant_node_lease(10).await?;
+        let rec = ManagedControllerLeader {
+            controller_id: id.to_owned(),
+            cluster_id: obs.snap.persisted.spec.cluster_id.clone(),
+            elected_at_unix_ms: now_unix_ms(),
+        };
+        if cat.try_acquire_ha_controller(&rec, lid).await? {
+            self.lease = Some(lid);
         } else {
-            online_since.remove(&n.id);
-            offline_since.entry(n.id.clone()).or_insert(now);
+            cat.release_ha_lease(lid).await;
         }
+        Ok(self.lease)
     }
 
-    // Batch-probe `/v1/datanode/health` once per live DataNode.
-    let mut member_health: HashMap<(String, String), (bool, u64)> = HashMap::new();
-    for (nid, reg) in &live_nodes {
-        let url = format!("{}/v1/datanode/health", reg.origin.trim_end_matches('/'));
-        if let Ok(resp) = http.get(&url).timeout(Duration::from_millis(600)).send().await
-            && resp.status().is_success()
-            && let Ok(h) = resp.json::<DnHealthMap>().await
+    fn inputs(&mut self, obs: &Observation) -> ReconcileInput {
+        let snap = &obs.snap;
+        let now = now_unix_ms();
+        let mut input = ReconcileInput {
+            placements: snap.placements.clone(),
+            now_ms: now,
+            active_handoffs: snap.handoffs.keys().cloned().collect(),
+            ..Default::default()
+        };
+        for n in &snap.persisted.spec.nodes {
+            let id = &n.id;
+            if let Some(reg) = snap
+                .valid_registration(id)
+                .filter(|_| obs.health.contains_key(id))
+            {
+                input.live_nodes.insert(id.clone(), reg.clone());
+                if obs.sufficient_capacity(id) {
+                    input.available_capacity.insert(id.clone());
+                }
+                if obs.health[id].capacity_available {
+                    let entry = self
+                        .online
+                        .entry(id.clone())
+                        .or_insert((reg.boot_id.clone(), now));
+                    if entry.0 != reg.boot_id {
+                        *entry = (reg.boot_id.clone(), now);
+                    }
+                    input.node_online_since_ms.insert(id.clone(), entry.1);
+                    continue;
+                }
+            }
+            self.online.remove(id);
+        }
+        for (ls, p) in &snap.placements {
+            let Some((leader, h)) = obs.primary(ls) else {
+                continue;
+            };
+            input
+                .leaders
+                .insert(ls.clone(), (leader.leader_id.clone(), h.durable_lsn));
+            for id in p
+                .permanent_members
+                .iter()
+                .chain(&p.temp_members)
+                .chain(&p.eligible_temp_members)
+            {
+                let key = (ls.clone(), id.clone());
+                let is_primary = id == &leader.leader_id;
+                let mounted = obs.shard(ls, id).is_some_and(|r| {
+                    is_primary
+                        || (r.role == "replica"
+                            && (!p.is_eligible_member(id) || r.election_running))
+                });
+                if mounted {
+                    self.offline.remove(&key);
+                    let r = obs.shard(ls, id).unwrap();
+                    input
+                        .member_health
+                        .insert(key, (is_primary || obs.covered(ls, id, h), r.visible_lsn));
+                } else {
+                    let since = *self.offline.entry(key.clone()).or_insert(now);
+                    input.member_offline_since_ms.insert(key, since);
+                }
+            }
+        }
+        input
+    }
+
+    async fn tick(
+        &mut self,
+        cat: &EtcdGlobalCatalog,
+        id: &str,
+        obs: &Observation,
+        client: &reqwest::Client,
+        token: Option<&str>,
+    ) -> DbResult<()> {
+        let snap = &obs.snap;
+        let spec = &snap.persisted.spec;
+        if !spec.repair.enabled
+            && !spec.balance.enabled
+            && snap
+                .placements
+                .values()
+                .all(|p| p.temp_members.is_empty() && p.eligible_temp_members.is_empty())
         {
-            for (ls_id, sh) in h.shards {
-                member_health.insert((ls_id, nid.clone()), (true, sh.visible_lsn));
-                let _ = sh.write_ready;
+            if self.lease.is_some() {
+                self.reset(cat).await;
             }
+            return Ok(());
         }
-    }
-
-    let mut placements = HashMap::new();
-    let mut placement_revs = HashMap::new();
-    let mut leaders = HashMap::new();
-    for s in &spec.streams {
-        if let Some((pl, rev)) = cat.get_ha_placement(&s.id).await? {
-            placements.insert(s.id.clone(), pl);
-            placement_revs.insert(s.id.clone(), rev);
+        let Some(lid) = self.controller(cat, id, obs).await? else {
+            return Ok(());
+        };
+        if obs.started.elapsed() >= Duration::from_secs(1) {
+            return Ok(());
         }
-        let mut ls_ec = base_etcd.clone();
-        ls_ec.cell_id = s.id.clone();
-        ls_ec.mode = EtcdCoordMode::Full;
-        if let Ok(bk) = simpledb_storage::build_lease_backend(&CoordinatorConfig::Etcd(ls_ec), None).await
-            && let Ok(Some(l)) = bk.read_published_lease().await
-        {
-            let lsn = member_health.get(&(s.id.clone(), l.leader_id.clone())).map_or(0, |&(_, v)| v);
-            leaders.insert(s.id.clone(), (l.leader_id, lsn));
-        }
-    }
-
-    let active_handoffs: HashSet<String> = cat.list_ha_handoffs().await?.into_iter().map(|h| h.ls_id).collect();
-    let input = ReconcileInput {
-        placements: placements.clone(),
-        live_nodes: live_nodes.clone(),
-        node_offline_since_ms: offline_since.clone(),
-        node_online_since_ms: online_since.clone(),
-        leaders: leaders.clone(),
-        member_health,
-        active_handoffs,
-        now_ms: now,
-    };
-
-    for act in plan_cluster_reconcile(spec, &input) {
-        match act {
-            ManagedReconcileAction::AddTempLearner { ls_id, node_id } => {
-                if let (Some(mut pl), Some(&rev)) = (placements.get(&ls_id).cloned(), placement_revs.get(&ls_id)) {
-                    pl.temp_members.push(node_id.clone());
-                    pl.placement_version = pl.placement_version.saturating_add(1);
-                    if cat.cas_update_ha_placement(&pl, rev).await? {
-                        let _ = cat.put_ha_ops(&ManagedOpsState {
-                            ls_id: ls_id.clone(), kind: ManagedOpKind::RepairAddLearner,
-                            target_node_id: node_id.clone(), source_node_id: None,
-                            started_at_unix_ms: now, note: "added temporary learner after offline grace".into(),
-                        }).await;
-                        tracing::info!(ls_id = %ls_id, node_id = %node_id, "M2.1 added temporary learner");
-                    }
-                }
+        let input = self.inputs(obs);
+        let actions = plan_cluster_reconcile(spec, &input);
+        // Re-read after any membership change. In particular do not schedule a
+        // migration against a placement we just changed in this tick.
+        let Some(action) = actions.into_iter().min_by_key(|a| match a {
+            Action::PromoteTempEligible { .. } => 0,
+            Action::AddTempLearner { .. } => 1,
+            Action::RemoveTempMember { .. } => 2,
+            Action::StartHandoff { .. } => 3,
+        }) else {
+            return Ok(());
+        };
+        let mut next = match action {
+            Action::AddTempLearner { ls_id, node_id } => {
+                let mut p = snap.placements[&ls_id].clone();
+                p.temp_members.push(node_id);
+                p
             }
-            ManagedReconcileAction::PromoteTempEligible { ls_id, node_id } => {
-                if let (Some(mut pl), Some(&rev)) = (placements.get(&ls_id).cloned(), placement_revs.get(&ls_id)) {
-                    pl.temp_members.retain(|m| m != &node_id);
-                    if !pl.eligible_temp_members.iter().any(|m| m == &node_id) {
-                        pl.eligible_temp_members.push(node_id.clone());
-                    }
-                    pl.placement_version = pl.placement_version.saturating_add(1);
-                    if cat.cas_update_ha_placement(&pl, rev).await? {
-                        let _ = cat.put_ha_ops(&ManagedOpsState {
-                            ls_id: ls_id.clone(), kind: ManagedOpKind::RepairPromoteEligible,
-                            target_node_id: node_id.clone(), source_node_id: None,
-                            started_at_unix_ms: now, note: "learner caught up and promoted to eligible standby".into(),
-                        }).await;
-                        tracing::info!(ls_id = %ls_id, node_id = %node_id, "M2.1 promoted temp learner to eligible standby");
-                    }
-                }
+            Action::PromoteTempEligible { ls_id, node_id } => {
+                let mut p = snap.placements[&ls_id].clone();
+                p.temp_members.retain(|m| m != &node_id);
+                p.eligible_temp_members.push(node_id);
+                p
             }
-            ManagedReconcileAction::RemoveTempMember { ls_id, node_id } => {
-                if let (Some(mut pl), Some(&rev)) = (placements.get(&ls_id).cloned(), placement_revs.get(&ls_id)) {
-                    pl.temp_members.retain(|m| m != &node_id);
-                    pl.eligible_temp_members.retain(|m| m != &node_id);
-                    pl.placement_version = pl.placement_version.saturating_add(1);
-                    if cat.cas_update_ha_placement(&pl, rev).await? {
-                        let _ = cat.delete_ha_ops(&ls_id).await;
-                        tracing::info!(ls_id = %ls_id, node_id = %node_id, "M2.1 retired temporary member after permanent redundancy restored");
-                    }
-                }
+            Action::RemoveTempMember { ls_id, node_id } => {
+                let mut p = snap.placements[&ls_id].clone();
+                p.temp_members.retain(|m| m != &node_id);
+                p.eligible_temp_members.retain(|m| m != &node_id);
+                p
             }
-            ManagedReconcileAction::StartHandoff { ls_id, from_node_id, to_node_id, reason } => {
-                let Some(from_node) = spec.node(&from_node_id) else { continue };
-                let Some(to_node) = spec.node(&to_node_id) else { continue };
-                let Some((mut pl, rev)) = placements.get(&ls_id).cloned().zip(placement_revs.get(&ls_id).copied()) else { continue };
-                let min_lsn = leaders.get(&ls_id).map_or(0, |&(_, lsn)| lsn);
-                let handoff = ManagedHandoffLease {
-                    ls_id: ls_id.clone(), from_node_id: from_node_id.clone(), to_node_id: to_node_id.clone(),
-                    min_lsn, placement_version: pl.placement_version, created_at_unix_ms: now,
+            Action::StartHandoff {
+                ls_id,
+                from_node_id,
+                to_node_id,
+                reason,
+            } => {
+                if self
+                    .last_attempt
+                    .get(&ls_id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                {
+                    return Ok(());
+                }
+                let (Some(from), Some(to)) = (spec.node(&from_node_id), spec.node(&to_node_id))
+                else {
+                    return Ok(());
                 };
-                if cat.create_ha_handoff(&handoff, 10).await?.is_none() { continue; }
-                let _ = cat.put_ha_ops(&ManagedOpsState {
-                    ls_id: ls_id.clone(), kind: reason, target_node_id: to_node_id.clone(),
-                    source_node_id: Some(from_node_id.clone()), started_at_unix_ms: now,
-                    note: format!("controlled handoff {from_node_id} -> {to_node_id}"),
-                }).await;
-                let url = format!("{}/v1/datanode/shards/{ls_id}/handoff", from_node.origin.trim_end_matches('/'));
-                let mut req = http.post(&url).timeout(Duration::from_secs(5)).json(&serde_json::json!({
-                    "target_node_id": to_node_id,
-                    "target_url": derive_ls_url(&to_node.origin, &ls_id),
-                    "max_wait_ms": 2000,
-                }));
-                if let Some(tok) = admin_token { req = req.bearer_auth(tok); }
-                match req.send().await {
-                    Ok(r) if r.status().is_success() => {
-                        pl.last_migration_unix_ms = now_unix_ms();
-                        pl.placement_version = pl.placement_version.saturating_add(1);
-                        let _ = cat.cas_update_ha_placement(&pl, rev).await;
-                        tracing::info!(ls_id = %ls_id, from = %from_node_id, to = %to_node_id, "M2.2 controlled handoff succeeded");
-                    }
-                    Ok(r) => tracing::warn!(ls_id = %ls_id, status = %r.status(), "M2.2 controlled handoff rejected/aborted"),
-                    Err(e) => tracing::warn!(ls_id = %ls_id, error = %e, "M2.2 controlled handoff RPC error"),
+                let Some((l, _)) = obs.primary(&ls_id) else {
+                    return Ok(());
+                };
+                if !snap.routes_match(&ls_id, l) {
+                    return Ok(());
                 }
-                let _ = cat.delete_ha_handoff(&ls_id).await;
-                let _ = cat.delete_ha_ops(&ls_id).await;
+                self.last_attempt.insert(ls_id.clone(), Instant::now());
+                let url = format!(
+                    "{}/v1/datanode/shards/{ls_id}/handoff",
+                    from.origin.trim_end_matches('/')
+                );
+                let mut req = client.post(url).timeout(Duration::from_secs(20)).json(&serde_json::json!({
+                    "target_node_id":to_node_id,"target_url":derive_ls_url(&to.origin,&ls_id),
+                    "max_wait_ms":2000,"source_term":l.term,"placement_version":snap.placements[&ls_id].placement_version,
+                    "controller_lease":lid,"reason":reason
+                }));
+                if let Some(tok) = token {
+                    req = req.bearer_auth(tok);
+                }
+                let reply = req.send().await.map_err(crate::busy_err)?;
+                if !reply.status().is_success() {
+                    tracing::warn!(ls=%ls_id,status=%reply.status(),"controlled handoff failed; will reobserve");
+                }
+                return Ok(());
             }
+        };
+        next.placement_version += 1;
+        if cat.reconcile_placement(snap, lid, &next).await? {
+            tracing::info!(ls=%next.ls_id,version=next.placement_version,"managed placement committed");
         }
+        Ok(())
     }
-    Ok(())
 }

@@ -238,9 +238,9 @@ In etcd full mode, synchronous commits wait for the shared WAL object and the or
 
 On the dedicated WAL port, upgraded peers negotiate bounded pipelining over mutual TLS. Voters can sync contiguous frames together before returning a cumulative acknowledgement. Older peers continue to exchange one request at a time. The primary can collect new writes while waiting for durability. After quorum confirmation, the background publisher can upload an archive pack and index its references directly in etcd. Slow or failed uploads fall back to the pending WAL path. The client HTTP APIs and journal format are unchanged.
 
-### 4. Kubernetes Deployment (`s3-only` & `s3-etcd`)
+### 4. Kubernetes Deployment
 
-SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and two Kustomize overlays under [`deploy/k8s/`](deploy/k8s/README.md):
+SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and three Kustomize overlays under [`deploy/k8s/`](deploy/k8s/README.md). Choose one per namespace. For three DataNodes hosting staggered primary/standby pairs, configure [`multi-ls-ha`](deploy/k8s/overlays/multi-ls-ha/README.md) first. Managed clusters default to `etcd_pending`. Select `s3_sync` at creation to wait for object storage on every synchronous batch.
 
 ```bash
 # Build container image
@@ -251,6 +251,9 @@ kubectl apply -k deploy/k8s/overlays/s3-only
 
 # Option B: S3 + etcd v3 (millisecond watch failover & linearized metadata, recommended for production)
 kubectl apply -k deploy/k8s/overlays/s3-etcd
+
+# Option C: Managed Multi-LS with two Routers, three DataNodes, S3 and etcd Full
+kubectl apply -k deploy/k8s/overlays/multi-ls-ha
 ```
 
 See [`deploy/k8s/README.md`](deploy/k8s/README.md) for configuration, EKS IRSA / MinIO setup, rolling restarts, and lossless `coord-bootstrap` migration.

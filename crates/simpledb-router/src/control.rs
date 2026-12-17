@@ -13,19 +13,40 @@ use simpledb_tso::{EtcdTsoBackend, TsoBatchClient, TsoServer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Loss of the reply to a decision RPC is not a rejection. Preserve
+/// application errors carried by a complete response without reclassifying them.
+pub(crate) fn decision_ts(req: &DistRpcReq) -> Option<u64> {
+    match req {
+        DistRpcReq::ExecPrewrite(r) if r.is_1pc || r.use_async_commit => Some(r.start_ts),
+        DistRpcReq::LocalBatch(ts,..) | DistRpcReq::LocalBatchAt(ts,..)
+        | DistRpcReq::Commit2pc(_,ts,_,_,true) => Some(*ts),
+        _ => None,
+    }
+}
+
+pub(crate) fn lost_reply(decision: Option<u64>, err: DbError) -> DbError {
+    match decision {
+        Some(ts) => DbError::CommitOutcomeUnknown(format!("transaction {ts}: {err}")),
+        None => err,
+    }
+}
 afns! {
     pub(crate) async fn send_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
         let raw_req = bincode::serialize(req).map_err(int_err)?;
-        send_bytes_with_timeout(cli, tok, base, bytes::Bytes::from(raw_req), timeout).await
+        send_bytes_with_timeout(cli, tok, base, bytes::Bytes::from(raw_req), timeout, decision_ts(req)).await
     }
-    pub(crate) async fn send_bytes_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, raw_req: bytes::Bytes, timeout: Duration) -> DbResult<DistRpcResp> {
+    pub(crate) async fn send_bytes_with_timeout(cli: &reqwest::Client, tok: Option<&str>, base: &str, raw_req: bytes::Bytes, timeout: Duration, decision: Option<u64>) -> DbResult<DistRpcResp> {
         let url = format!("{}{INTERNAL_DIST_RPC_PATH}", base.trim_end_matches('/'));
         bail_if!(
             raw_req.len() as u64 > MAX_DIST_RPC_BYTES,
             DbError::QueryLimitExceeded(format!("rpc {url} request exceeds {MAX_DIST_RPC_BYTES} bytes ({})", raw_req.len()))
         ); let mut b = cli.post(&url).timeout(timeout).header("content-type", "application/octet-stream").body(raw_req);
         if let Some(t) = tok { b = b.header(INTERNAL_HDR_TOKEN, t); }
-        let mut r = b.send().await.map_err(|e| busy_err(format!("rpc {url}: {e}")))?; let st = r.status(); if !st.is_success() {
+        let mut r = b.send().await.map_err(|e| {
+            let err = busy_err(format!("rpc {url}: {e}"));
+            if e.is_connect() { err } else { lost_reply(decision,err) }
+        })?; let st = r.status(); if !st.is_success() {
             const MAX_ERR_BYTES: usize = 4096;
             let mut err_buf = Vec::with_capacity(r.content_length().map_or(256, |n| (n as usize).min(MAX_ERR_BYTES)));
             while err_buf.len() < MAX_ERR_BYTES {
@@ -37,22 +58,26 @@ afns! {
                     _ => break,
                 }
             }
-            let msg = format!("rpc {url} {st}: {}", String::from_utf8_lossy(&err_buf)); return Err(match st.as_u16() {
+            let msg = format!("rpc {url} {st}: {}", String::from_utf8_lossy(&err_buf));
+            if st.is_server_error() && !r.headers().get("x-simpledb-outcome").is_some_and(|h| h == "rejected") {
+                return Err(lost_reply(decision, busy_err(msg)));
+            }
+            return Err(match st.as_u16() {
                 413 => DbError::QueryLimitExceeded(msg), 401 => DbError::Unauthorized(msg),
                 403 => DbError::Forbidden(msg), 400 => DbError::SemanticError(msg), 500 => DbError::Internal(msg), _ => DbError::ServerBusy(msg),
             });
         }
         if let Some(cl) = r.content_length() && cl > MAX_DIST_RPC_BYTES {
-            return Err(DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes ({cl})")));
+            return Err(lost_reply(decision, DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes ({cl})"))));
         }
         let mut raw = Vec::with_capacity(r.content_length().map_or(0, |n| (n as usize).min(64 * 1024)));
-        while let Some(chunk) = r.chunk().await.map_err(|e| busy_err(format!("rpc {url}: {e}")))? {
+        while let Some(chunk) = r.chunk().await.map_err(|e| lost_reply(decision,busy_err(format!("rpc {url}: {e}"))))? {
             if raw.len().saturating_add(chunk.len()) as u64 > MAX_DIST_RPC_BYTES {
-                return Err(DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes")));
+                return Err(lost_reply(decision, DbError::QueryLimitExceeded(format!("rpc {url} response exceeds {MAX_DIST_RPC_BYTES} bytes"))));
             }
             raw.extend_from_slice(&chunk);
         }
-        bincode_decode_rpc::<DbResult<DistRpcResp>>(&raw).map_err(|e| cor_err(format!("rpc dec: {e}")))?
+        bincode_decode_rpc::<DbResult<DistRpcResp>>(&raw).map_err(|e| lost_reply(decision,cor_err(format!("rpc dec: {e}"))))?
     }
 }
 structs! {
@@ -118,15 +143,25 @@ impl Bootstrap {
         async fn cell(&self, cmd: Control) -> DbResult<DistRpcResp> {
             let t = match &cmd {
                 Control::Leave(_) | Control::Allocate(..) | Control::Advance(..) => Duration::from_secs(3), _ => Duration::from_secs(30),
-            }; send_with_timeout(&self.client, self.token.as_deref(), &self.directory.default_cell.primary().url, &DistRpcReq::Control(cmd), t).await
+            }; send_with_timeout(&self.client, self.token.as_deref(), &self.directory.default_cell.require_primary()?.url, &DistRpcReq::Control(cmd), t).await
         }
         pub async fn bind(&self, catalog: &str, mode: &TsoMode) -> DbResult<String> {
             let clock = match mode { TsoMode::Embedded => "embedded", TsoMode::Remote { endpoints } => endpoints.first().ok_or_else(|| DbError::TsoUnavailable("missing remote TSO endpoint".into()))? };
             let dom = serde_json::to_string(&(catalog, &self.directory.default_cell.cell_id, clock)).map_err(int_err)?;
-            match self.call(Control::BindReplay(dom)).await? {
-                DistRpcResp::ReplayBinding(id, sharded) => { self.sharded_replay.store(sharded, Ordering::Release); Ok(id) }
-                _ => Err(cor_err("expected bootstrap identity")),
-            }
+            let managed = self.etcd.as_ref().filter(|_| self.directory.managed_cluster().is_some());
+            let (id, sharded) = match (self.call(Control::BindReplay(dom.clone())).await, managed) {
+                (Ok(DistRpcResp::ReplayBinding(id, sharded)), managed) => {
+                    if let Some(st) = &self.etcd { st.verify_bootstrap(&id).await?; }
+                    if let Some(st) = managed {
+                        st.managed_replay_binding(&dom, Some((id, sharded))).await?
+                    } else { (id, sharded) }
+                }
+                (Err(DbError::WriterFenced), Some(st)) => st.managed_replay_binding(&dom, None).await?,
+                (Err(e), _) => return Err(e),
+                _ => return Err(cor_err("expected bootstrap identity")),
+            };
+            self.sharded_replay.store(sharded, Ordering::Release);
+            Ok(id)
         }
         pub async fn number(&self, cmd: Control) -> DbResult<u64> {
             match self.call(cmd).await? { DistRpcResp::Ok(n, _) => Ok(n), _ => Err(cor_err("control response")) }
@@ -268,7 +303,19 @@ impl RouterClock {
             let remote = match &cfg.tso_mode {
                 TsoMode::Remote { endpoints } if !endpoints.is_empty() => Some(endpoints.clone()), _ => None,
             }; let clock = mk_clock(bootstrap, cfg, ec.filter(|_| remote.is_none()).map(|e| (e, url)), client_tls);
-            if let Some(addrs) = remote { *clock.current.write() = Some(clock.remote_endpoints(addrs)); } else if clock.election.is_some() { clock.discover(None).await?; }
+            if let Some(addrs) = remote {
+                *clock.current.write() = Some(clock.remote_endpoints(addrs));
+            } else if let Some((ec,url)) = &clock.election {
+                // After a crash the previous process may still own the six-second
+                // TSO lease at our URL. Do not call ourselves or steal the lease.
+                let until = std::time::Instant::now() + Duration::from_secs(8);
+                while let Err(err) = clock.discover(None).await {
+                    if std::time::Instant::now() >= until || EtcdTsoBackend::read_leader_url(ec).await?.as_ref() != Some(url) {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
             Ok(clock)
         }
         pub async fn allocate(&self) -> DbResult<GlobalTs> {
@@ -326,5 +373,49 @@ impl RouterClock {
             if let Some(prev) = cur.replace(next) { prev.shutdown(); }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use simpledb_server::internal_dist::wire::TableTarget;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Read the entire RPC before dropping the reply. A connect failure would
+    // exercise a different branch and cannot represent a lost commit response.
+    async fn rpc(req: DistRpcReq, reject: bool) -> DbError {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let expected = bincode::serialize(&req).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let mut body = vec![0; expected.len()];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, expected);
+            if reject {
+                let error: DbResult<DistRpcResp> = Err(DbError::WriterFenced);
+                let reply = bincode::serialize(&error).unwrap();
+                let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", reply.len());
+                socket.write_all(h.as_bytes()).await.unwrap();
+                socket.write_all(&reply).await.unwrap();
+            }
+        });
+        let cli = reqwest::Client::builder().no_proxy().http1_only().build().unwrap();
+        let result = send_with_timeout(&cli, None, &base, &req, Duration::from_secs(3)).await;
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        result.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn commit_reply_loss_is_indeterminate_but_typed_rejection_is_definite() {
+        let commit = DistRpcReq::Commit2pc(TableTarget::new("x", "db", "t"), 1, 2, vec![], true);
+        assert!(matches!(rpc(commit.clone(), false).await, DbError::CommitOutcomeUnknown(_)));
+        assert!(matches!(rpc(commit, true).await, DbError::WriterFenced));
+        assert!(matches!(rpc(DistRpcReq::InspectLocks, false).await, DbError::ServerBusy(_)));
     }
 }
