@@ -159,13 +159,29 @@ impl Drop for PessimisticWaitGuard<'_> {
     }
 }
 
-pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>, AtomicUsize, AtomicU64);
+pub struct CellLockTable(DashMap<(Tid, Tbl), Arc<TableLockShard>>, ReadTsShards, DashMap<(Tid, Tbl), Arc<TabletKeyLatches>>, AtomicU64, parking_lot::Mutex<PessimisticWaitState>, AtomicUsize, AtomicU64, Box<[AtomicU64]>, AtomicU64);
 impl Default for CellLockTable { fn default() -> Self { Self::new() } }
 impl CellLockTable {
     def_fns! {
-        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default()), AtomicUsize::new(0), AtomicU64::new(0)) }
+        pub fn new() -> Self { Self(DashMap::new(), ReadTsShards::default(), DashMap::new(), AtomicU64::new(0), parking_lot::Mutex::new(PessimisticWaitState::default()), AtomicUsize::new(0), AtomicU64::new(0), (0..TABLET_KEY_LATCH_SLOTS).map(|_| AtomicU64::new(0)).collect(), AtomicU64::new(0)) }
         #[inline] pub fn record_lock_release_lsn(&self, lsn: u64) { self.6.fetch_max(lsn, AR); }
         #[inline] pub fn last_lock_release_lsn(&self) -> u64 { self.6.load(ACQ) }
+        #[inline] pub fn bump_global_write_epoch(&self) { self.8.fetch_add(1, AR); }
+        #[inline] pub fn stripe_gen_for_lock_key(&self, k: &[u8]) -> (u64, u64) {
+            let g = self.8.load(ACQ); let s = self.7[Self::latch_idx(k)].load(ACQ); (g, s)
+        }
+        #[inline] pub fn bump_stripe_for_write_parts(&self, t: Tid, b: Tbl, lk: &[u8]) {
+            let mut h = 0xcbf29ce484222325u64;
+            let mut feed = |bytes: &[u8]| { for &x in bytes { h ^= u64::from(x); h = h.wrapping_mul(0x100000001b3); } };
+            let mut hdr = [0u8; 15];
+            hdr[0] = simpledb_common::codec::NS_TENANT;
+            hdr[1..9].copy_from_slice(&t.to_be_bytes());
+            hdr[9] = simpledb_common::codec::TENANT_NS_DATA;
+            hdr[10..14].copy_from_slice(&b.to_be_bytes());
+            hdr[14] = simpledb_common::codec::DATA_TAG_MVCC_LOCK;
+            feed(&hdr); feed(lk);
+            self.7[(h as usize) & (TABLET_KEY_LATCH_SLOTS - 1)].fetch_add(1, AR);
+        }
         #[inline] fn wake_key_if_waiting(&self, k: &[u8]) { if self.5.load(ACQ) > 0 { self.4.lock().wake_key(k); } }
         #[inline] fn wake_all_if_waiting(&self) { if self.5.load(ACQ) > 0 { self.4.lock().wake_all(); } }
         fn latch_idx(k: &[u8]) -> usize { (fnv1a_64(k) as usize) & (TABLET_KEY_LATCH_SLOTS - 1) }
@@ -261,6 +277,21 @@ impl CellLockTable {
         #[inline] pub fn record_read_and_check_lock_parts(&self, t: Tid, b: Tbl, lk: &[u8], ts: u64) -> Option<Arc<Ml>> {
             self.read_barrier(ts); let s = self.nonempty_shard((t, b))?; let k = simpledb_common::codec::encode_mvcc_lock_key(t, b, lk);
             s.0.read().locks.get(&k).filter(|(l, _)| l.blocks_read(ts)).map(|(l, _)| l.clone())
+        }
+        /// PERF-7: Single `SeqCst` read barrier + single lock-shard read guard across a batch of keys.
+        pub fn record_read_and_check_locks_batch(&self, t: Tid, b: Tbl, lks: &[B], ts: u64) -> Option<Arc<Ml>> {
+            self.read_barrier(ts); let s = self.nonempty_shard((t, b))?;
+            let g = s.0.read(); let mut buf = Vec::with_capacity(64);
+            buf.push(simpledb_common::codec::NS_TENANT);
+            buf.extend_from_slice(&t.to_be_bytes());
+            buf.push(simpledb_common::codec::TENANT_NS_DATA);
+            buf.extend_from_slice(&b.to_be_bytes());
+            buf.push(simpledb_common::codec::DATA_TAG_MVCC_LOCK);
+            for lk in lks {
+                buf.truncate(15); buf.extend_from_slice(lk);
+                if let Some((l, _)) = g.locks.get(buf.as_slice()) && l.blocks_read(ts) { return Some(l.clone()); }
+            }
+            None
         }
         pub fn record_read_and_check_lock(&self, k: &[u8], ts: u64) -> Option<Arc<Ml>> {
             self.read_barrier(ts);

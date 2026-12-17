@@ -203,37 +203,38 @@ impl TsoServer {
         }
         let mut g = self.1.lock(); g.2 = g.2.max(target); Ok(())
     }
-    pub fn try_allocate_batch_fast(&self, count: u32) -> Option<DbResult<(GlobalTs, u32)>> {
-        if self.is_fenced() { return Some(Err(unavail("TSO fenced"))); }
-        let (count, max_e) = (count.clamp(1, 65_536), (TSO_MAX_LOGICAL & !1) as u64);
-        let span = (count as u64) * 2;
-        let now = self.0.1.now_ms();
-        let mut g = self.1.lock();
+    fn try_alloc_from_state(g: &mut TsoState, now: u64, count: u32) -> Result<(GlobalTs, u32), u64> {
         let floor = g.3;
-        if Self::apply_floor(&mut g, floor).is_some() { return None; }
+        if let Some(mp) = Self::apply_floor(g, floor) { return Err(mp); }
         if now > g.0 && now < g.2 { (g.0, g.1) = (now, 0); }
-        let base = (g.1 as u64 + 1) & !1;
+        let (span, max_e, base) = ((count as u64) * 2, (TSO_MAX_LOGICAL & !1) as u64, (g.1 as u64 + 1) & !1);
         if base + span <= max_e && g.0 < g.2 {
             g.1 = (base + span) as u32;
-            return Some(Ok((GlobalTs::compose(g.0, (base + 2) as u32), count)));
+            return Ok((GlobalTs::compose(g.0, (base + 2) as u32), count));
         }
         if g.0.saturating_add(1) < g.2 {
             (g.0, g.1) = (g.0.saturating_add(1), span as u32);
-            return Some(Ok((GlobalTs::compose(g.0, 2), count)));
+            return Ok((GlobalTs::compose(g.0, 2), count));
         }
-        None
+        Err(g.0.saturating_add(2))
+    }
+    pub fn try_allocate_batch_fast(&self, count: u32) -> Option<DbResult<(GlobalTs, u32)>> {
+        if self.is_fenced() { return Some(Err(unavail("TSO fenced"))); }
+        let mut g = self.1.lock();
+        Self::try_alloc_from_state(&mut g, self.0.1.now_ms(), count.clamp(1, 65_536)).ok().map(Ok)
     }
     pub async fn allocate_batch(&self, count: u32) -> DbResult<(GlobalTs, u32)> {
-        let (count, max_e) = (count.clamp(1, 65_536), (TSO_MAX_LOGICAL & !1) as u64); let span = (count as u64) * 2; for _ in 0..4 {
-            ensure!(!self.is_fenced(), unavail("TSO fenced")); let now = self.0.1.now_ms(); let mp = {
-                let mut g = self.1.lock(); let floor = g.3; if let Some(mp) = Self::apply_floor(&mut g, floor) { mp } else {
-                    if now > g.0 && now < g.2 { (g.0, g.1) = (now, 0); }
-                    let base = (g.1 as u64 + 1) & !1;
-                    if base + span <= max_e && g.0 < g.2 { g.1 = (base + span) as u32; return Ok((GlobalTs::compose(g.0, (base + 2) as u32), count)); }
-                    if g.0.saturating_add(1) < g.2 { (g.0, g.1) = (g.0.saturating_add(1), span as u32); return Ok((GlobalTs::compose(g.0, 2), count)); }
-                    g.0.saturating_add(2)
+        let count = count.clamp(1, 65_536);
+        for _ in 0..4 {
+            ensure!(!self.is_fenced(), unavail("TSO fenced"));
+            let mp = {
+                let mut g = self.1.lock();
+                match Self::try_alloc_from_state(&mut g, self.0.1.now_ms(), count) {
+                    Ok(res) => return Ok(res),
+                    Err(mp) => mp,
                 }
-            }; self.extend_window(mp).await?;
+            };
+            self.extend_window(mp).await?;
         }
         Err(unavail("TSO window extend failed"))
     }

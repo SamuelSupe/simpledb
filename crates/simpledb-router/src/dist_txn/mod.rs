@@ -216,6 +216,7 @@ pub struct DistributedRuntime {
     pub sessions: DashMap<String, Arc<AsyncMutex<DistTxSession>>>,
     pub schema_lease: Arc<simpledb_catalog::SchemaLeaseTracker>,
     pub auth_cache: crate::auth_cache::AuthDecisionCache,
+    pub tenant_mem: Arc<simpledb_sql::qos::TenantMemRegistry>,
     pub(crate) replay_owners: DashMap<u16, String>,
     pub(crate) local_commit_replays: LocalReplayMap,
     active_ts_shards: Box<[ActiveTsShard]>,
@@ -274,6 +275,7 @@ impl DistributedRuntime {
             internal_token,
             schema_lease,
             auth_cache: Default::default(),
+            tenant_mem: simpledb_sql::qos::TenantMemRegistry::new(),
             sessions: DashMap::new(),
             replay_owners: DashMap::new(),
             local_commit_replays: DashMap::new(),
@@ -330,46 +332,45 @@ impl DistributedRuntime {
         (min_val != u64::MAX).then_some(min_val)
     }
 
-    #[inline]
-    pub fn register_active_ts(&self, key: u64, ts: u64) {
-        let shard = &self.active_ts_shards[active_ts_shard_idx(key)];
-        let changed = {
-            let mut g = shard.inner.lock();
-            let (entries, counts) = &mut *g;
-            if let Some(prev) = entries.insert(key, ts)
-                && let Some(c) = counts.get_mut(&prev)
-            {
-                if *c <= 1 { counts.remove(&prev); } else { *c -= 1; }
+    pub(crate) fn build_query_qos(&self, slug: &str, auth_ctx: Option<&TenantContext>) -> simpledb_sql::QueryQos {
+        let default_tc;
+        let tc = match auth_ctx {
+            Some(ctx) => ctx,
+            None => {
+                default_tc = TenantContext { tenant_slug: slug.into(), ..TenantContext::default_tenant() };
+                &default_tc
             }
-            *counts.entry(ts).or_insert(0) += 1;
-            let new_min = counts.keys().next().copied().unwrap_or(u64::MAX);
-            let old_min = shard.min_ts.swap(new_min, Ordering::AcqRel);
-            old_min != new_min
         };
-        if changed {
-            self.sync_min_active_tx_ts();
-        }
+        let timeout = Duration::from_millis(tc.quota.max_query_timeout_ms.max(1_000));
+        let tmem = self.tenant_mem.counter_for(tc.tenant_id);
+        simpledb_sql::QueryQos::new_with_global(tc, timeout, tmem, self.tenant_mem.global_budget())
     }
 
     #[inline]
-    pub fn unregister_active_ts(&self, key: u64) {
+    fn update_active_ts(&self, key: u64, next_ts: Option<u64>) {
         let shard = &self.active_ts_shards[active_ts_shard_idx(key)];
         let changed = {
             let mut g = shard.inner.lock();
             let (entries, counts) = &mut *g;
-            if let Some(ts) = entries.remove(&key)
-                && let Some(c) = counts.get_mut(&ts)
-            {
-                if *c <= 1 { counts.remove(&ts); } else { *c -= 1; }
+            let prev = match next_ts {
+                Some(ts) => entries.insert(key, ts),
+                None => entries.remove(&key),
+            };
+            if let Some(p) = prev && let Some(c) = counts.get_mut(&p) {
+                if *c <= 1 { counts.remove(&p); } else { *c -= 1; }
             }
+            if let Some(ts) = next_ts { *counts.entry(ts).or_insert(0) += 1; }
             let new_min = counts.keys().next().copied().unwrap_or(u64::MAX);
-            let old_min = shard.min_ts.swap(new_min, Ordering::AcqRel);
-            old_min != new_min
+            shard.min_ts.swap(new_min, Ordering::AcqRel) != new_min
         };
-        if changed {
-            self.sync_min_active_tx_ts();
-        }
+        if changed { self.sync_min_active_tx_ts(); }
     }
+
+    #[inline]
+    pub fn register_active_ts(&self, key: u64, ts: u64) { self.update_active_ts(key, Some(ts)); }
+
+    #[inline]
+    pub fn unregister_active_ts(&self, key: u64) { self.update_active_ts(key, None); }
 
     pub(crate) fn sync_min_active_tx_ts(&self) {
         let _pub = self.min_ts_publish_mu.lock();

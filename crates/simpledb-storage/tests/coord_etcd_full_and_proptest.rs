@@ -503,7 +503,7 @@ async fn late_wal_index_response_cannot_acknowledge_after_keeper_expiry() {
             // Leave ownership intact in the mock. The transaction can commit
             // remotely even when the old primary can no longer acknowledge it.
             gate.expired.store(true, Ordering::Release); gate.release_index.notify_one();
-            let outcome = pending.await.unwrap(); assert!(matches!(outcome, Err(DbError::WriterFenced)), "{path:?} {outcome:?}");
+            let outcome = pending.await.unwrap(); assert!(matches!(outcome, Err(DbError::CommitOutcomeUnknown(_))), "{path:?} {outcome:?}");
             assert_eq!(backend.list_wal_refs_after(previous).await.unwrap().len(), 1); assert_eq!(primary.durable_lsn(), lsn);
             gate.expired.store(false, Ordering::Release); assert!(matches!(primary.confirm_lease_renewal(Instant::now()), Err(DbError::WriterFenced)));
             assert!(primary.is_fenced());

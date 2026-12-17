@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["etcd"]
-etcd = ["simpledb-common/etcd", "dep:etcd-client", "dep:tokio-rustls", "dep:rustls-pki-types"]
+default = ["etcd", "tls-voter"]
+tls-voter = ["dep:tokio-rustls", "dep:rustls-pki-types"]
+etcd = ["simpledb-common/etcd", "dep:etcd-client", "tls-voter"]
 
 [dependencies]
 async-trait.workspace = true

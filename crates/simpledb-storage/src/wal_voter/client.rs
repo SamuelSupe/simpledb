@@ -1,4 +1,4 @@
-use super::{MAX_TAIL, MAX_TAIL_BYTES, MultiLsOp, MultiLsReply, MultiLsRequest, Reply, Request, VolumeId, encode, receive};
+use super::{MAX_TAIL, MAX_TAIL_BYTES, MultiLsOp, MultiLsReply, MultiLsRequest, Reply, Request, VolumeAnchor, VolumeId, VoterProof, encode, receive};
 use crate::{prelude::*, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use futures::{StreamExt, stream};
 use parking_lot::Mutex;
@@ -41,21 +41,25 @@ def_fns! {
         ServerName::try_from(h.trim_matches(['[', ']']).to_owned()).map_err(sto_v)
     }
 }
-struct MuxCall { frame: Vec<u8>, reply: oneshot::Sender<io::Result<Reply>> }
+struct MuxCall { frame: Vec<u8>, retry_on_stale: bool, reply: oneshot::Sender<io::Result<Reply>> }
 #[derive(Clone)]
 struct MuxLane { tx: mpsc::Sender<MuxCall> }
 impl MuxLane {
     async fn submit(&self, frame: Vec<u8>, to: Duration) -> io::Result<oneshot::Receiver<io::Result<Reply>>> {
+        self.submit_with_retry(frame, false, to).await
+    }
+    async fn submit_with_retry(&self, frame: Vec<u8>, retry_on_stale: bool, to: Duration) -> io::Result<oneshot::Receiver<io::Result<Reply>>> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        timeout(to, self.tx.send(MuxCall { frame, reply: reply_tx }))
+        timeout(to, self.tx.send(MuxCall { frame, retry_on_stale, reply: reply_tx }))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux voter lane closed"))?;
         Ok(reply_rx)
     }
     async fn rpc(&self, ls_id: &str, req: Request) -> io::Result<Reply> {
+        let retry_on_stale = matches!(req, Request::Prepare { .. });
         let frame = encode_voter_req(Some(ls_id), &req)?;
-        let rx = self.submit(frame, RPC_TIMEOUT).await?;
+        let rx = self.submit_with_retry(frame, retry_on_stale, RPC_TIMEOUT).await?;
         timeout(RPC_TIMEOUT, rx)
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -80,8 +84,19 @@ impl MultiLsVoterPool {
         lane
     }
 }
+fn is_stale_conn_err(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
+}
+fn is_retryable_prepare_err(e: &io::Error) -> bool {
+    is_stale_conn_err(e) || matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::NotConnected)
+}
 async fn mux_lane_driver(ep: String, sname: ServerName<'static>, tls: TlsConnector, mut rx: mpsc::Receiver<MuxCall>) {
-    while let Some(first) = rx.recv().await {
+    let mut pending_first: Option<MuxCall> = None;
+    loop {
+        let first = match pending_first.take() {
+            Some(c) => c,
+            None => match rx.recv().await { Some(c) => c, None => break },
+        };
         if first.reply.is_closed() { continue; }
         let conn: io::Result<TlsStream<TcpStream>> = async {
             let tcp = timeout(RPC_TIMEOUT, TcpStream::connect(&ep)).await??;
@@ -92,53 +107,65 @@ async fn mux_lane_driver(ep: String, sname: ServerName<'static>, tls: TlsConnect
             Ok(s) => { MUX_CONNECT_COUNT.fetch_add(1, Ordering::Relaxed); s }
             Err(e) => { let _ = first.reply.send(Err(e)); continue; }
         };
-        run_mux_stream(stream, first, &mut rx).await;
+        pending_first = run_mux_stream(stream, first, &mut rx).await;
     }
 }
+/// M0.2: If an idempotent (`retry_on_stale`) call fails on a *reused* pooled stream due to a peer
+/// restart (EOF / BrokenPipe / Reset), return it to `mux_lane_driver` for an immediate fresh dial
+/// without disturbing unrelated lanes or burning an epoch.
 async fn run_mux_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     stream: S, first: MuxCall, rx: &mut mpsc::Receiver<MuxCall>,
-) {
+) -> Option<MuxCall> {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let (inflight_tx, mut inflight_rx) = mpsc::channel::<oneshot::Sender<io::Result<Reply>>>(MUX_MAX_INFLIGHT);
+    let (inflight_tx, mut inflight_rx) = mpsc::channel::<(oneshot::Sender<io::Result<Reply>>, Option<Vec<u8>>)>(MUX_MAX_INFLIGHT);
     let mut first_opt = Some(first);
     let writer = async {
         loop {
-            if inflight_tx.capacity() == 0 && inflight_tx.reserve().await.is_err() { break; }
-            let call = if let Some(c) = first_opt.take() {
-                c
+            if inflight_tx.capacity() == 0 && inflight_tx.reserve().await.is_err() { break None; }
+            let (call, reused) = if let Some(c) = first_opt.take() {
+                (c, false)
             } else {
-                loop {
+                let c = loop {
                     match timeout(MUX_IDLE_CLOSE, rx.recv()).await {
                         Ok(Some(c)) => break c,
-                        Ok(None) => return,
-                        Err(_) if inflight_tx.capacity() == MUX_MAX_INFLIGHT => return,
+                        Ok(None) => return None,
+                        Err(_) if inflight_tx.capacity() == MUX_MAX_INFLIGHT => return None,
                         Err(_) => {}
                     }
-                }
+                };
+                (c, true)
             };
             if call.reply.is_closed() { continue; }
-            let Ok(slot) = inflight_tx.reserve().await else { break; };
+            let Ok(slot) = inflight_tx.reserve().await else { break None; };
+            let retry_frame = (reused && call.retry_on_stale).then(|| call.frame.clone());
             match timeout(RPC_TIMEOUT, wr.write_all(&call.frame)).await {
-                Ok(Ok(())) => { slot.send(call.reply); }
-                Ok(Err(e)) => { let _ = call.reply.send(Err(e)); break; }
-                Err(_) => { let _ = call.reply.send(Err(io::ErrorKind::TimedOut.into())); break; }
+                Ok(Ok(())) => { slot.send((call.reply, retry_frame)); }
+                Ok(Err(e)) if reused && call.retry_on_stale && is_stale_conn_err(&e) => {
+                    return Some(MuxCall { frame: call.frame, retry_on_stale: false, reply: call.reply });
+                }
+                Ok(Err(e)) => { let _ = call.reply.send(Err(e)); break None; }
+                Err(_) => { let _ = call.reply.send(Err(io::ErrorKind::TimedOut.into())); break None; }
             }
         }
     };
     let reader = async {
-        while let Some(reply_tx) = inflight_rx.recv().await {
+        while let Some((reply_tx, retry_frame)) = inflight_rx.recv().await {
             match timeout(RPC_TIMEOUT * 2, receive_voter_reply(Some(""), &mut rd)).await {
                 Ok(Ok(rep)) => {
                     let close = matches!(rep, Reply::Gap | Reply::Rejected);
                     let _ = reply_tx.send(Ok(rep));
                     if close { break; }
                 }
+                Ok(Err(e)) if retry_frame.is_some() && is_stale_conn_err(&e) => {
+                    return Some(MuxCall { frame: retry_frame.unwrap(), retry_on_stale: false, reply: reply_tx });
+                }
                 Ok(Err(e)) => { let _ = reply_tx.send(Err(e)); break; }
                 Err(_) => { let _ = reply_tx.send(Err(io::ErrorKind::TimedOut.into())); break; }
             }
         }
+        None
     };
-    tokio::select! { _ = writer => {} _ = reader => {} }
+    tokio::select! { r = writer => r, r = reader => r }
 }
 fn encode_voter_req(ls_id: Option<&str>, req: &Request) -> io::Result<Vec<u8>> {
     match ls_id {
@@ -171,8 +198,8 @@ impl Peer {
 }
 def_struct! {
     #[derive(Default)]
-    struct Tail { indexed: u64, committed: u64, entries: VecDeque<B>, tail_bytes: usize, synced: [u64; 3], rejected: [bool; 3], fenced: bool }
-    struct Log { scope: String, epoch: u64, ls_id: Option<String>, tail: Mutex<Tail>, ready: Notify }
+    struct Tail { indexed: u64, committed: u64, entries: VecDeque<B>, tail_bytes: usize, synced: [u64; 3], confirmed_synced: [u64; 3], confirmed_indexed: [u64; 3], rejected: [bool; 3], fenced: bool }
+    struct Log { scope: String, epoch: u64, ls_id: Option<String>, tail: Mutex<Tail>, anchors: Mutex<[VolumeAnchor; 3]>, ready: Notify }
     pub(crate) struct Group { log: Arc<Log>, changes: watch::Sender<u64>, pub(crate) publish: tokio::sync::Mutex<()>, pub(crate) members: [VolumeId; 3] }
 }
 impl Log {
@@ -225,154 +252,276 @@ impl Group {
                 changed.await;
             }
         }
-        pub(crate) async fn prepare(
-        cfg: &WalVoters, scope: String, epoch: u64, prev: u64, idx: u64, pinned: Option<[VolumeId; 3]>,
-    ) -> R<(Self, Vec<B>)> {
-        let (tls, tls_fp) = tls_with_fp(cfg)?; let ls_id = cfg.ls_id.clone();
-        if let Some(ref lid) = ls_id {
-            // Step 1b: Multiplexed Multi-LS Voter transport — share at most 4 pipelined TLS lanes
-            // per Voter endpoint across all Primary LSs on this DataNode.
-            let lanes: Vec<MuxLane> = cfg.endpoints.iter().map(|ep| {
-                let sname = parse_voter_endpoint(ep)?;
-                Ok::<_, E>(MULTI_LS_VOTER_POOL.lane(ep, sname, tls.clone(), tls_fp, lid))
-            }).collect::<Result<_, _>>()?;
-            let mut probes = stream::iter(lanes.iter().cloned().enumerate().map(|(i, lane)| {
-                let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
-                let lid_owned = lid.clone();
-                async move { let res = lane.rpc(&lid_owned, req).await; (i, res) }
-            })).buffer_unordered(3);
-            let (mut members, mut prepped_idx, mut sel) = (pinned.unwrap_or_default(), [false; 3], BTreeMap::new());
-            let mut need = pick!(pinned.is_none() => 3 ; 2);
-            while let Some((i, resp)) = probes.next().await {
-                if let Ok(Reply::Promised { volume, ref tail }) = resp && volume != 0 && pinned.is_none_or(|ids| ids[i] == volume) {
-                    members[i] = volume;
-                    for (seq, b) in tail {
-                        bail_if!(sel.insert(*seq, b.clone()).is_some_and(|ex| ex != *b), cor(format!("conflicting voter records at WAL {seq}")));
-                    }
-                    prepped_idx[i] = true; need -= 1; brk_if!(need == 0);
-                } else { tracing::warn!(member = i, result = ?resp, "WAL voter did not promise (mux)"); }
+        pub(crate) fn snapshot_anchors(&self) -> [VolumeAnchor; 3] {
+            // R1.5: Anchor ONLY per-member sequences actually confirmed on that voter's disk
+            // (`confirmed_synced[i]` / `confirmed_indexed[i]`), never primary-global `t.indexed`
+            // or synthetic replication cursors (`t.synced[i]`), preventing false rollback lockout.
+            let t = self.log.tail.lock();
+            let mut a = *self.log.anchors.lock();
+            for (i, slot) in a.iter_mut().enumerate() {
+                slot.volume_id = self.members[i];
+                slot.min_synced_seq = slot.min_synced_seq.max(t.confirmed_synced[i]);
+                slot.min_indexed_seq = slot.min_indexed_seq.max(t.confirmed_indexed[i]);
             }
-            bail_if!(need > 0, sto_v("not enough durable epoch promises"));
+            a
+        }
+        /// M0.2 + M0.3 + R1.5: Bounded same-epoch Prepare with stale-connection reconnect per slot,
+        /// hardware `disk_binding` check, and external high-water rollback detection.
+        pub(crate) async fn prepare_anchored(
+            cfg: &WalVoters, scope: String, epoch: u64, prev: u64, idx: u64,
+            pinned: Option<[VolumeId; 3]>, prev_anchors: Option<[VolumeAnchor; 3]>,
+        ) -> R<(Self, Vec<B>)> {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum SlotState { Pending, Promised, HardRejected }
+            let (tls, tls_fp) = tls_with_fp(cfg)?; let ls_id = cfg.ls_id.clone();
+            let (mut members, mut sel) = (pinned.unwrap_or_default(), BTreeMap::new());
+            let mut anchors = prev_anchors.unwrap_or_default();
+            for (i, &v) in members.iter().enumerate() { if anchors[i].volume_id == 0 { anchors[i].volume_id = v; } }
+            let mut slots = [SlotState::Pending; 3];
+            let mut need = pick!(pinned.is_none() => 3 ; 2);
+            let mut rollback_err: Option<E> = None;
+            let lanes_opt: Option<Vec<MuxLane>> = if let Some(ref lid) = ls_id {
+                Some(cfg.endpoints.iter().map(|ep| {
+                    Ok::<_, E>(MULTI_LS_VOTER_POOL.lane(ep, parse_voter_endpoint(ep)?, tls.clone(), tls_fp, lid))
+                }).collect::<Result<_, _>>()?)
+            } else { None };
+            let mut prepped_peers: Vec<(usize, Peer)> = Vec::new();
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            let backoffs = [0u64, 30, 80, 150, 250];
+            for &delay_ms in &backoffs {
+                if need == 0 { break; }
+                let pending_idxs: Vec<usize> = (0..3).filter(|&i| slots[i] == SlotState::Pending).collect();
+                if pending_idxs.len() < need { break; }
+                if delay_ms > 0 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() { break; }
+                    tokio::time::sleep(ms(delay_ms).min(rem)).await;
+                }
+                let mut record_promise = |i: usize, resp: io::Result<Reply>, peer_opt: Option<Peer>| -> R<bool> {
+                    if slots[i] != SlotState::Pending { return Ok(need == 0); }
+                    match resp {
+                        Ok(Reply::Promised { volume, ref tail, proof }) => {
+                            if volume == 0 || pinned.is_some_and(|ids| ids[i] != volume) {
+                                tracing::warn!(member = i, volume, "WAL voter volume identity mismatch");
+                                slots[i] = SlotState::HardRejected;
+                                return Ok(false);
+                            }
+                            if let Err(e) = verify_voter_proof(i, prev_anchors.map(|a| a[i]), &proof) {
+                                tracing::error!(member = i, error = %e, "WAL voter rollback or disk-binding violation");
+                                slots[i] = SlotState::HardRejected;
+                                rollback_err.get_or_insert(e);
+                                return Ok(false);
+                            }
+                            for (seq, b) in tail {
+                                bail_if!(sel.insert(*seq, b.clone()).is_some_and(|ex| ex != *b), cor(format!("conflicting voter records at WAL {seq}")));
+                            }
+                            members[i] = volume;
+                            anchors[i].volume_id = volume;
+                            if proof.disk_binding != 0 { anchors[i].disk_binding = proof.disk_binding; }
+                            anchors[i].min_promised_epoch = anchors[i].min_promised_epoch.max(epoch);
+                            anchors[i].min_synced_seq = anchors[i].min_synced_seq.max(proof.max_seq);
+                            anchors[i].min_indexed_seq = anchors[i].min_indexed_seq.max(proof.indexed);
+                            slots[i] = SlotState::Promised;
+                            if let Some(p) = peer_opt { prepped_peers.push((i, p)); }
+                            need -= 1;
+                            Ok(need == 0)
+                        }
+                        Ok(Reply::Rejected) => {
+                            tracing::warn!(member = i, "WAL voter rejected epoch");
+                            slots[i] = SlotState::HardRejected;
+                            Ok(false)
+                        }
+                        Ok(other) => {
+                            tracing::warn!(member = i, reply = ?other, "WAL voter unexpected prepare reply");
+                            slots[i] = SlotState::HardRejected;
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            tracing::warn!(member = i, error = %e, retryable = is_retryable_prepare_err(&e), "WAL voter prepare transport error");
+                            if !is_retryable_prepare_err(&e) { slots[i] = SlotState::HardRejected; }
+                            Ok(false)
+                        }
+                    }
+                };
+                if let Some(ref lanes) = lanes_opt {
+                    let lid = ls_id.as_ref().unwrap();
+                    let mut probes = stream::iter(pending_idxs.into_iter().map(|i| {
+                        let (lane, req, lid_owned) = (lanes[i].clone(), Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) }, lid.clone());
+                        async move { (i, lane.rpc(&lid_owned, req).await) }
+                    })).buffer_unordered(3);
+                    while let Some((i, resp)) = probes.next().await {
+                        if record_promise(i, resp, None)? { break; }
+                    }
+                } else {
+                    let peers: Vec<(usize, Peer)> = pending_idxs.into_iter().map(|i| {
+                        Ok::<_, E>((i, Peer::new(&cfg.endpoints[i], tls.clone(), ls_id.clone())?))
+                    }).collect::<Result<_, _>>()?;
+                    let mut probes = stream::iter(peers.into_iter().map(|(i, mut peer)| {
+                        let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
+                        async move { let res = timeout(RPC_TIMEOUT, peer.rpc(req)).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())); (i, peer, res) }
+                    })).buffer_unordered(3);
+                    while let Some((i, peer, resp)) = probes.next().await {
+                        if record_promise(i, resp, Some(peer))? { break; }
+                    }
+                }
+            }
+            if need > 0 {
+                if let Some(e) = rollback_err { return Err(e); }
+                return Err(sto_v("not enough durable epoch promises"));
+            }
             bail_if!(members[0] == members[1] || members[0] == members[2] || members[1] == members[2], sto_v("WAL voters must have three distinct volumes"));
-            drop(probes);
             let mut rec = Vec::with_capacity(sel.len());
             for (seq, data) in sel {
                 let h = crate::wal::WalSegment::peek_header(&data)?;
                 let bad = seq != idx + 1 + rec.len() as u64 || h.wal_seq != seq || h.writer_epoch != prev || h.is_fence_marker || data.len() > MAX_VOTER_ENTRY_BYTES;
                 bail_if!(bad, cor(format!("invalid voter suffix at WAL {seq}"))); rec.push(data);
             }
-            let tail = Tail { indexed: idx, committed: idx, synced: [idx; 3], ..Default::default() };
-            let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ls_id: ls_id.clone(), ready: Notify::new(), tail: Mutex::new(tail) }), watch::channel(idx));
-            for (i, vol) in members.into_iter().enumerate() {
-                tokio::spawn(follow_mux(log.clone(), i, vol, lanes[i].clone(), changes.subscribe(), prepped_idx[i]));
-            }
-            return Ok((Self { log, changes, publish: tokio::sync::Mutex::new(()), members }, rec));
-        }
-        let peers: Vec<_> = cfg.endpoints.iter().map(|a| Peer::new(a, tls.clone(), ls_id.clone())).collect::<Result<_, _>>()?;
-        let mut probes = stream::iter(peers.into_iter().enumerate().map(|(i, mut peer)| {
-            let req = Request::Prepare { scope: scope.clone(), epoch, previous: prev, after: idx, expected: pinned.map(|ids| ids[i]) };
-            async move { let res = timeout(RPC_TIMEOUT, peer.rpc(req)).await; (i, peer, res) }
-        })).buffer_unordered(3); let (mut members, mut prepped, mut sel) = (pinned.unwrap_or_default(), vec![], BTreeMap::new());
-        let mut need = pick!(pinned.is_none() => 3 ; 2); while let Some((i, peer, resp)) = probes.next().await {
-            if let Ok(Ok(Reply::Promised { volume, ref tail })) = resp && volume != 0 && pinned.is_none_or(|ids| ids[i] == volume) {
-                members[i] = volume; for (seq, b) in tail {
-                    bail_if!(sel.insert(*seq, b.clone()).is_some_and(|ex| ex != *b), cor(format!("conflicting voter records at WAL {seq}")));
+            let tail = Tail { indexed: idx, committed: idx, synced: [idx; 3], confirmed_synced: [0; 3], confirmed_indexed: [0; 3], ..Default::default() };
+            let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ls_id: ls_id.clone(), ready: Notify::new(), tail: Mutex::new(tail), anchors: Mutex::new(anchors) }), watch::channel(idx));
+            // R1.5: Never spawn `follow_member` for a `HardRejected` (rolled-back / mismatched) voter.
+            if let Some(lanes) = lanes_opt {
+                for (i, vol) in members.into_iter().enumerate() {
+                    if slots[i] == SlotState::HardRejected { continue; }
+                    tokio::spawn(follow_member(log.clone(), i, vol, prev_anchors.map(|a| a[i]), VoterTransport::Mux { lane: lanes[i].clone(), prepared: slots[i] == SlotState::Promised }, changes.subscribe()));
                 }
-                prepped.push((i, peer)); need -= 1; brk_if!(need == 0);
-            } else { tracing::warn!(member = i, result = ?resp, "WAL voter did not promise"); }
+            } else {
+                let mut prepped = prepped_peers;
+                for (i, vol) in members.into_iter().enumerate() {
+                    if slots[i] == SlotState::HardRejected { continue; }
+                    let peer = match prepped.iter().position(|(k, _)| *k == i) {
+                        Some(p) => prepped.swap_remove(p).1, None => Peer::new(&cfg.endpoints[i], tls.clone(), ls_id.clone())?,
+                    };
+                    tokio::spawn(follow_member(log.clone(), i, vol, prev_anchors.map(|a| a[i]), VoterTransport::Legacy(Box::new(peer)), changes.subscribe()));
+                }
+            }
+            Ok((Self { log, changes, publish: tokio::sync::Mutex::new(()), members }, rec))
         }
-        bail_if!(need > 0, sto_v("not enough durable epoch promises"));
-        bail_if!(members[0] == members[1] || members[0] == members[2] || members[1] == members[2], sto_v("WAL voters must have three distinct volumes"));
-        drop(probes); let mut rec = Vec::with_capacity(sel.len()); for (seq, data) in sel {
-            let h = crate::wal::WalSegment::peek_header(&data)?; let bad = seq != idx + 1 + rec.len() as u64 || h.wal_seq != seq
-                || h.writer_epoch != prev || h.is_fence_marker || data.len() > MAX_VOTER_ENTRY_BYTES;
-            bail_if!(bad, cor(format!("invalid voter suffix at WAL {seq}"))); rec.push(data);
-        }
-        let tail = Tail { indexed: idx, committed: idx, synced: [idx; 3], ..Default::default() };
-        let (log, (changes, _)) = (Arc::new(Log { scope, epoch, ls_id: ls_id.clone(), ready: Notify::new(), tail: Mutex::new(tail) }), watch::channel(idx));
-        for (i, vol) in members.into_iter().enumerate() {
-            let peer = match prepped.iter().position(|(k, _)| *k == i) {
-                Some(p) => prepped.swap_remove(p).1, None => Peer::new(&cfg.endpoints[i], tls.clone(), ls_id.clone())?,
-            }; tokio::spawn(follow(log.clone(), i, vol, peer, changes.subscribe()));
-        }
-        Ok((Self { log, changes, publish: tokio::sync::Mutex::new(()), members }, rec))
     }
+}
+fn verify_voter_proof(i: usize, expected: Option<VolumeAnchor>, proof: &VoterProof) -> R<()> {
+    if let Some(anc) = expected {
+        if anc.disk_binding != 0 && proof.disk_binding != 0 && proof.disk_binding != anc.disk_binding {
+            return Err(cor(format!(
+                "WAL voter member {i} disk binding mismatch: expected {:x}, got {:x} (cloned/restored snapshot volume rejected)",
+                anc.disk_binding, proof.disk_binding
+            )));
+        }
+        if proof.prev_promised < anc.min_promised_epoch {
+            return Err(cor(format!(
+                "WAL voter member {i} volume rollback detected: promised epoch {} < anchored {}",
+                proof.prev_promised, anc.min_promised_epoch
+            )));
+        }
+        if proof.max_seq < anc.min_synced_seq || proof.indexed < anc.min_indexed_seq {
+            return Err(cor(format!(
+                "WAL voter member {i} volume rollback detected: max_seq={} indexed={} < anchored synced={} indexed={}",
+                proof.max_seq, proof.indexed, anc.min_synced_seq, anc.min_indexed_seq
+            )));
+        }
+    }
+    Ok(())
+}
+enum VoterTransport { Legacy(Box<Peer>), Mux { lane: MuxLane, prepared: bool } }
+fn handle_sync_reply<T>(log: &Log, i: usize, pend: &mut VecDeque<(u64, usize, u64, T)>, rep: Reply) -> io::Result<()> {
+    match rep {
+        Reply::Synced(high) => {
+            let pos = pend.iter().position(|p| p.0 == high).ok_or_else(|| inv("unexpected ack"))?;
+            let max_idx = pend.drain(..=pos).map(|p| p.2).max().unwrap_or(0);
+            {
+                let mut t = log.tail.lock();
+                t.synced[i] = high;
+                t.confirmed_synced[i] = t.confirmed_synced[i].max(high);
+                t.confirmed_indexed[i] = t.confirmed_indexed[i].max(max_idx);
+                t.rejected[i] = false;
+            }
+            log.ready.notify_waiters(); Ok(())
+        }
+        Reply::Rejected => { log.mark_rejected(i); Err(inv("voter rejected append")) }
+        _ => Err(inv("unconfirmed WAL append")),
     }
 }
 def_fns! {
-    async fn follow(log: Arc<Log>, i: usize, vol: VolumeId, mut peer: Peer, mut ch: watch::Receiver<u64>) {
-        ret_if!(ch.changed().await.is_err(), ()); while ch.has_changed().is_ok() && !log.is_fenced() {
-            let res: io::Result<()> = async {
-                if peer.3.is_none() {
-                    let req = Request::Prepare { scope: log.scope.clone(), epoch: log.epoch, previous: 0, after: 0, expected: Some(vol) };
-                    match timeout(RPC_TIMEOUT, peer.rpc(req)).await?? {
-                        Reply::Promised { volume: v, .. } if v == vol => log.tail.lock().rejected[i] = false,
-                        Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected epoch")); }
-                        _ => return Err(inv("voter refused epoch or volume")),
-                    }
+    fn check_prepare_reply(log: &Log, i: usize, vol: VolumeId, expected_anchor: Option<VolumeAnchor>, rep: Reply) -> Result<(), (io::Error, bool)> {
+        match rep {
+            Reply::Promised { volume: v, proof, .. } if v == vol => {
+                if let Err(e) = verify_voter_proof(i, expected_anchor, &proof) {
+                    tracing::error!(member = i, error = %e, "reconnecting WAL voter failed proof verification; quarantining slot");
+                    log.mark_rejected(i);
+                    return Err((inv(e.to_string()), true));
                 }
-                let s = peer.3.take().ok_or_else(|| inv("missing voter socket"))?; let alpn = s.get_ref().1.alpn_protocol() == Some(super::STREAM);
-                replicate(&log, i, vol, &mut ch, s, pick!(alpn => super::WINDOW ; 1)).await
-            }.await; ret_if!(res.is_ok() || log.is_fenced(), ()); peer.3 = None; tokio::time::sleep(ms(100)).await;
+                {
+                    let mut a = log.anchors.lock();
+                    a[i].volume_id = vol;
+                    if proof.disk_binding != 0 { a[i].disk_binding = proof.disk_binding; }
+                    a[i].min_promised_epoch = a[i].min_promised_epoch.max(log.epoch);
+                    a[i].min_synced_seq = a[i].min_synced_seq.max(proof.max_seq);
+                    a[i].min_indexed_seq = a[i].min_indexed_seq.max(proof.indexed);
+                }
+                log.tail.lock().rejected[i] = false;
+                Ok(())
+            }
+            Reply::Rejected => { log.mark_rejected(i); Err((inv("voter rejected epoch"), false)) }
+            _ => Err((inv("voter refused epoch or volume"), false)),
         }
     }
-    async fn follow_mux(log: Arc<Log>, i: usize, vol: VolumeId, lane: MuxLane, mut ch: watch::Receiver<u64>, mut prepared: bool) {
-        let ls_id = log.ls_id.as_deref().unwrap_or_default();
+    async fn follow_member(log: Arc<Log>, i: usize, vol: VolumeId, expected_anchor: Option<VolumeAnchor>, mut transport: VoterTransport, mut ch: watch::Receiver<u64>) {
         ret_if!(ch.changed().await.is_err(), ());
         while ch.has_changed().is_ok() && !log.is_fenced() {
-            let res: io::Result<()> = async {
-                if !prepared {
-                    let req = Request::Prepare { scope: log.scope.clone(), epoch: log.epoch, previous: 0, after: 0, expected: Some(vol) };
-                    match lane.rpc(ls_id, req).await? {
-                        Reply::Promised { volume: v, .. } if v == vol => { log.tail.lock().rejected[i] = false; prepared = true; }
-                        Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected epoch")); }
-                        _ => return Err(inv("voter refused epoch or volume")),
+            let res: Result<(), (io::Error, bool)> = async {
+                let req = || Request::Prepare { scope: log.scope.clone(), epoch: log.epoch, previous: 0, after: 0, expected: Some(vol) };
+                match &mut transport {
+                    VoterTransport::Legacy(peer) => {
+                        if peer.3.is_none() {
+                            let rep = timeout(RPC_TIMEOUT, peer.rpc(req())).await.map_err(|_| (io::Error::from(io::ErrorKind::TimedOut), false))?.map_err(|e| (e, false))?;
+                            check_prepare_reply(&log, i, vol, expected_anchor, rep)?;
+                        }
+                        let s = peer.3.take().ok_or_else(|| (inv("missing voter socket"), false))?;
+                        let win = pick!(s.get_ref().1.alpn_protocol() == Some(super::STREAM) => super::WINDOW ; 1);
+                        replicate(&log, i, vol, &mut ch, s, win).await.map_err(|e| (e, false))
+                    }
+                    VoterTransport::Mux { lane, prepared } => {
+                        let ls_id = log.ls_id.as_deref().unwrap_or_default();
+                        if !*prepared {
+                            let rep = lane.rpc(ls_id, req()).await.map_err(|e| (e, false))?;
+                            check_prepare_reply(&log, i, vol, expected_anchor, rep)?;
+                            *prepared = true;
+                        }
+                        replicate_mux(&log, i, vol, lane, &mut ch).await.map_err(|e| (e, false))
                     }
                 }
-                replicate_mux(&log, i, vol, &lane, &mut ch).await
             }.await;
-            ret_if!(res.is_ok() || log.is_fenced(), ());
-            prepared = false;
+            match res {
+                Ok(()) => return,
+                Err((_, true)) => return, // Permanent quarantine on proof / disk-binding violation.
+                Err((_, false)) if log.is_fenced() => return,
+                Err((_, false)) => {}
+            }
+            match &mut transport { VoterTransport::Legacy(p) => p.3 = None, VoterTransport::Mux { prepared, .. } => *prepared = false }
             tokio::time::sleep(ms(100)).await;
         }
     }
     async fn replicate_mux(log: &Log, i: usize, vol: VolumeId, lane: &MuxLane, ch: &mut watch::Receiver<u64>) -> io::Result<()> {
         use tokio::time::Instant as TInst;
-        let ls_id = log.ls_id.as_deref().unwrap_or_default();
-        let mut sent = log.tail.lock().synced[i];
-        let mut pend = VecDeque::<(u64, usize, TInst, oneshot::Receiver<io::Result<Reply>>)>::with_capacity(super::WINDOW);
+        let (ls_id, mut sent) = (log.ls_id.as_deref().unwrap_or_default(), log.tail.lock().synced[i]);
+        let mut pend = VecDeque::<(u64, usize, u64, (TInst, oneshot::Receiver<io::Result<Reply>>))>::with_capacity(super::WINDOW);
         loop {
-            let avail = MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>();
-            let oldest = pend.front().map(|p| p.2);
+            let (avail, oldest) = (MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>(), pend.front().map(|p| p.3.0));
             tokio::select! {
                 biased;
-                res = async { (&mut pend.front_mut().unwrap().3).await }, if !pend.is_empty() => {
+                res = async { (&mut pend.front_mut().unwrap().3.1).await }, if !pend.is_empty() => {
                     let rep = res.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mux voter reply dropped"))??;
-                    match rep {
-                        Reply::Synced(high) => {
-                            let pos = pend.iter().position(|p| p.0 == high).ok_or_else(|| inv("unexpected ack"))?;
-                            pend.drain(..=pos);
-                            { let mut t = log.tail.lock(); (t.synced[i], t.rejected[i]) = (high, false); }
-                            log.ready.notify_waiters();
-                        }
-                        Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected append")); }
-                        _ => return Err(inv("unconfirmed WAL append")),
-                    }
+                    handle_sync_reply(log, i, &mut pend, rep)?;
                 }
-                _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
+                _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => return Err(io::ErrorKind::TimedOut.into()),
                 next = next_append(log, vol, ch, sent, avail), if pend.len() < super::WINDOW && avail > 0 => {
-                    let (req, high, n) = some_or!(next => return Ok(()));
-                    let frame = encode_voter_req(Some(ls_id), &req)?;
-                    let rx = lane.submit(frame, RPC_TIMEOUT).await?;
-                    pend.push_back((high, n, TInst::now() + RPC_TIMEOUT, rx));
-                    sent = high;
+                    let (req, high, n, sent_idx) = some_or!(next => return Ok(()));
+                    let rx = lane.submit(encode_voter_req(Some(ls_id), &req)?, RPC_TIMEOUT).await?;
+                    pend.push_back((high, n, sent_idx, (TInst::now() + RPC_TIMEOUT, rx))); sent = high;
                 }
             }
         }
     }
-    async fn next_append(log: &Log, vol: VolumeId, ch: &mut watch::Receiver<u64>, sent: u64, avail: usize) -> Option<(Request, u64, usize)> {
+    async fn next_append(log: &Log, vol: VolumeId, ch: &mut watch::Receiver<u64>, sent: u64, avail: usize) -> Option<(Request, u64, usize, u64)> {
         loop {
             let high = *ch.borrow_and_update(); if high > sent {
                 let t = log.tail.lock(); let st = t.indexed.max(sent); if st < high {
@@ -383,37 +532,31 @@ def_fns! {
                         if !entries.is_empty() && total_bytes.saturating_add(b.len()) > MAX_BATCH_BYTES { break; }
                         total_bytes = total_bytes.saturating_add(b.len()); entries.push(b.clone());
                     }
-                    let n = entries.len(); let req = Request::Append { epoch: log.epoch, volume: vol, indexed: t.indexed, first: st + 1, entries };
-                    return Some((req, st + n as u64, n));
+                    let (n, sent_idx) = (entries.len(), t.indexed);
+                    let req = Request::Append { epoch: log.epoch, volume: vol, indexed: sent_idx, first: st + 1, entries };
+                    return Some((req, st + n as u64, n, sent_idx));
                 }
             }
             ch.changed().await.ok()?;
         }
     }
     async fn replicate(
-    log: &Log, i: usize, vol: VolumeId, ch: &mut watch::Receiver<u64>, socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, win: usize,
-) -> io::Result<()> {
-    use tokio::time::{Instant as TInst, timeout_at};
-    let ((mut rd, mut wr), mut sent) = (tokio::io::split(socket), log.tail.lock().synced[i]);
-    let mut pend = VecDeque::<(u64, usize, TInst)>::with_capacity(win); loop {
-        let resp = receive_voter_reply(log.ls_id.as_deref(), &mut rd); tokio::pin!(resp); loop {
-            let avail = MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>(); let oldest = pend.front().map(|p| p.2); tokio::select! { biased;
-                reply = &mut resp, if oldest.is_some() => match reply? {
-                    Reply::Synced(high) => {
-                        let pos = pend.iter().position(|p| p.0 == high).ok_or_else(|| inv("unexpected ack"))?; pend.drain(..=pos);
-                        { let mut t = log.tail.lock(); (t.synced[i], t.rejected[i]) = (high, false); }
-                        log.ready.notify_waiters(); break;
+        log: &Log, i: usize, vol: VolumeId, ch: &mut watch::Receiver<u64>, socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, win: usize,
+    ) -> io::Result<()> {
+        use tokio::time::{Instant as TInst, timeout_at};
+        let ((mut rd, mut wr), mut sent) = (tokio::io::split(socket), log.tail.lock().synced[i]);
+        let mut pend = VecDeque::<(u64, usize, u64, TInst)>::with_capacity(win); loop {
+            let resp = receive_voter_reply(log.ls_id.as_deref(), &mut rd); tokio::pin!(resp); loop {
+                let (avail, oldest) = (MAX_TAIL - pend.iter().map(|p| p.1).sum::<usize>(), pend.front().map(|p| p.3)); tokio::select! { biased;
+                    reply = &mut resp, if oldest.is_some() => { handle_sync_reply(log, i, &mut pend, reply?)?; break; }
+                    _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => return Err(io::ErrorKind::TimedOut.into()),
+                    next = next_append(log, vol, ch, sent, avail), if pend.len() < win && avail > 0 => {
+                        let (req, high, n, sent_idx) = some_or!(next => return Ok(())); let (dl, frame) = (TInst::now() + RPC_TIMEOUT, encode_voter_req(log.ls_id.as_deref(), &req)?);
+                        timeout_at(oldest.unwrap_or(dl), wr.write_all(&frame)).await??; pend.push_back((high, n, sent_idx, dl)); sent = high;
                     }
-                    Reply::Rejected => { log.mark_rejected(i); return Err(inv("voter rejected append")); }
-                    _ => return Err(inv("unconfirmed WAL append")),
-                }, _ = async { tokio::time::sleep_until(oldest.unwrap()).await }, if oldest.is_some() => return Err(io::ErrorKind::TimedOut.into()),
-                next = next_append(log, vol, ch, sent, avail), if pend.len() < win && avail > 0 => {
-                    let (req, high, n) = some_or!(next => return Ok(())); let (dl, frame) = (TInst::now() + RPC_TIMEOUT, encode_voter_req(log.ls_id.as_deref(), &req)?);
-                    timeout_at(oldest.unwrap_or(dl), wr.write_all(&frame)).await??; pend.push_back((high, n, dl)); sent = high;
                 }
             }
         }
-    }
     }
 }
 #[cfg(test)]
@@ -425,7 +568,8 @@ mod tests {
             let (changes, _) = watch::channel(0); Self {
                 log: Arc::new(Log {
                     scope: "cell".into(), epoch, ls_id: None, ready: Notify::new(),
-                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced, rejected: [false; 3], fenced: false }),
+                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced, confirmed_synced: synced, confirmed_indexed: [0; 3], rejected: [false; 3], fenced: false }),
+                    anchors: Mutex::new([VolumeAnchor::default(); 3]),
                 }), changes, members: [1, 2, 3], publish: tokio::sync::Mutex::new(()),
             }
         }
@@ -497,7 +641,7 @@ mod tests {
             let prep = Request::Prepare { scope: format!("scope-{ls_id}"), epoch: 1, previous: 0, after: 0, expected: None };
             cli_s.write_all(&encode_voter_req(Some(ls_id), &prep).unwrap()).await.unwrap();
             let volume = match receive_voter_reply(Some(ls_id), &mut cli_s).await.unwrap() {
-                Reply::Promised { volume, tail } => { assert!(tail.is_empty()); volume }
+                Reply::Promised { volume, tail, .. } => { assert!(tail.is_empty()); volume }
                 other => panic!("unexpected prepare reply for {ls_id}: {other:?}"),
             };
             // Replicate 2 WAL segments over the same Multi-LS connection via `replicate()`.
@@ -505,7 +649,7 @@ mod tests {
             let group = Group {
                 log: Arc::new(Log {
                     scope: format!("scope-{ls_id}"), epoch: 1, ls_id: Some(ls_id.to_owned()), ready: Notify::new(),
-                    tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
+                    tail: Mutex::new(Tail::default()), anchors: Mutex::new([VolumeAnchor::default(); 3]),
                 }), changes, members: [volume, volume + 1, volume + 2], publish: tokio::sync::Mutex::new(()),
             };
             let mut updates = group.changes.subscribe();
@@ -534,7 +678,7 @@ mod tests {
         let group = Group {
             log: Arc::new(Log {
                 scope: "scope-cap".into(), epoch: 1, ls_id: None, ready: Notify::new(),
-                tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
+                tail: Mutex::new(Tail::default()), anchors: Mutex::new([VolumeAnchor::default(); 3]),
             }),
             changes,
             members: [1, 2, 3],
@@ -610,10 +754,12 @@ mod tests {
                 let ep = addrs[voter_idx].clone();
                 let (tx, mut rx) = mpsc::channel::<MuxCall>(64);
                 driver_handles.push(tokio::spawn(async move {
-                    while let Some(first) = rx.recv().await {
+                    let mut pending: Option<MuxCall> = None;
+                    loop {
+                        let first = match pending.take() { Some(c) => c, None => match rx.recv().await { Some(c) => c, None => break } };
                         if first.reply.is_closed() { continue; }
                         match TcpStream::connect(&ep).await {
-                            Ok(s) => { let _ = s.set_nodelay(true); run_mux_stream(s, first, &mut rx).await; }
+                            Ok(s) => { let _ = s.set_nodelay(true); pending = run_mux_stream(s, first, &mut rx).await; }
                             Err(e) => { let _ = first.reply.send(Err(e)); }
                         }
                     }
@@ -631,7 +777,7 @@ mod tests {
                 let lane = get_lane(v, &ls_id);
                 let rep = lane.rpc(&ls_id, Request::Prepare { scope: format!("s-{ls_id}"), epoch: 1, previous: 0, after: 0, expected: None }).await.unwrap();
                 match rep {
-                    Reply::Promised { volume, tail } => { assert!(tail.is_empty()); *m = volume; }
+                    Reply::Promised { volume, tail, .. } => { assert!(tail.is_empty()); *m = volume; }
                     other => panic!("unexpected prepare reply: {other:?}"),
                 }
                 lanes.push(lane);
@@ -639,10 +785,10 @@ mod tests {
             let (changes, _) = watch::channel(0u64);
             let log = Arc::new(Log {
                 scope: format!("s-{ls_id}"), epoch: 1, ls_id: Some(ls_id.clone()), ready: Notify::new(),
-                tail: Mutex::new(Tail { indexed: 0, committed: 0, entries: VecDeque::new(), tail_bytes: 0, synced: [0; 3], rejected: [false; 3], fenced: false }),
+                tail: Mutex::new(Tail::default()), anchors: Mutex::new([VolumeAnchor::default(); 3]),
             });
             for (v, vol) in members.into_iter().enumerate() {
-                tokio::spawn(follow_mux(log.clone(), v, vol, lanes[v].clone(), changes.subscribe(), true));
+                tokio::spawn(follow_member(log.clone(), v, vol, None, VoterTransport::Mux { lane: lanes[v].clone(), prepared: true }, changes.subscribe()));
             }
             groups.push((ls_id, Group { log, changes, publish: tokio::sync::Mutex::new(()), members }));
         }
@@ -701,5 +847,135 @@ mod tests {
         assert!(matches!(g2.confirm(1).await, Err(DbError::WriterFenced)));
         assert!(matches!(g2.confirm(2).await, Err(DbError::WriterFenced)));
         assert_eq!(g2.committed(), 0);
+    }
+
+    /// M0.2: Killing and restarting a Multi-LS voter on the same port while the client keeps its
+    /// pooled `MuxLane` intact MUST succeed 13/13 times on the FIRST Prepare call (0 stale-conn EOFs).
+    #[tokio::test]
+    async fn m0_2_mux_stale_conn_restart_13_of_13_first_round_prepare_succeeds() {
+        use tokio::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let ls_id = "ls-restart-matrix";
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let spawn_voter = |dir_path: std::path::PathBuf, bind_addr: std::net::SocketAddr| {
+            let svc = super::super::MultiLsLogService::open(&dir_path, 2).unwrap();
+            let stop = Arc::new(Notify::new());
+            let stop_bg = stop.clone();
+            let h = tokio::spawn(async move {
+                let listener = TcpListener::bind(bind_addr).await.unwrap();
+                let mut conn_tasks = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = stop_bg.notified() => break,
+                        res = listener.accept() => {
+                            let Ok((s, _)) = res else { break };
+                            let _ = s.set_nodelay(true);
+                            let svc_c = svc.clone();
+                            conn_tasks.push(tokio::spawn(async move {
+                                let (mut rd, mut wr) = tokio::io::split(s);
+                                while let Ok(req) = super::super::receive::<MultiLsRequest>(&mut rd).await {
+                                    let rep = svc_c.execute(req).await;
+                                    if wr.write_all(&encode(&rep).unwrap()).await.is_err() { break; }
+                                }
+                            }));
+                        }
+                    }
+                }
+                for t in conn_tasks { t.abort(); }
+                drop(listener);
+            });
+            (stop, h)
+        };
+
+        let ep = addr.to_string();
+        let (tx, mut rx) = mpsc::channel::<MuxCall>(64);
+        let driver = tokio::spawn(async move {
+            let mut pending: Option<MuxCall> = None;
+            loop {
+                let first = match pending.take() { Some(c) => c, None => match rx.recv().await { Some(c) => c, None => break } };
+                if first.reply.is_closed() { continue; }
+                match TcpStream::connect(&ep).await {
+                    Ok(s) => { let _ = s.set_nodelay(true); pending = run_mux_stream(s, first, &mut rx).await; }
+                    Err(e) => { let _ = first.reply.send(Err(e)); }
+                }
+            }
+        });
+        let lane = MuxLane { tx };
+
+        // Round 0: start voter and warm the pooled MuxLane connection.
+        let (mut stop, mut srv) = spawn_voter(dir.path().to_path_buf(), addr);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let vol = match lane.rpc(ls_id, Request::Prepare { scope: "s-restart".into(), epoch: 1, previous: 0, after: 0, expected: None }).await.unwrap() {
+            Reply::Promised { volume, .. } => volume,
+            other => panic!("unexpected initial reply: {other:?}"),
+        };
+
+        // Repeat 13 kill+restart cycles keeping the exact same `MuxLane` pool without clearing it.
+        for round in 1u64..=13 {
+            stop.notify_waiters();
+            let _ = srv.await;
+            (stop, srv) = spawn_voter(dir.path().to_path_buf(), addr);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let rep = lane.rpc(ls_id, Request::Prepare { scope: "s-restart".into(), epoch: round + 1, previous: round, after: 0, expected: Some(vol) }).await
+                .unwrap_or_else(|e| panic!("M0.2 regression: round {round}/13 failed on reused MuxLane: {e}"));
+            match rep {
+                Reply::Promised { volume: v, proof, .. } => {
+                    assert_eq!(v, vol);
+                    assert_eq!(proof.prev_promised, round);
+                }
+                other => panic!("round {round}/13 unexpected reply: {other:?}"),
+            }
+        }
+        stop.notify_waiters();
+        let _ = srv.await;
+        driver.abort();
+    }
+
+    /// R1.5: Verify `snapshot_anchors` never fabricates `min_indexed_seq` / `min_synced_seq`
+    /// from unconfirmed primary-global `t.indexed` or synthetic `t.synced`, AND `check_prepare_reply`
+    /// permanently quarantines a reconnecting voter that fails proof / disk-binding checks.
+    #[test]
+    fn r1_5_voter_anchors_do_not_brick_clean_failovers_and_follow_member_enforces_proof() {
+        let g = Group::test_group(2, [5, 5, 5]);
+        {
+            let mut t = g.log.tail.lock();
+            t.indexed = 5;
+            t.committed = 5;
+            t.confirmed_synced = [0, 0, 0];
+            t.confirmed_indexed = [0, 0, 0];
+        }
+        // Unconfirmed primary-global `t.indexed = 5` and synthetic `synced = [5,5,5]` MUST NOT
+        // pollute anchors for voters that never actually persisted `seq=5` / `indexed=5`.
+        let snap = g.snapshot_anchors();
+        for slot in snap {
+            assert_eq!(slot.min_synced_seq, 0);
+            assert_eq!(slot.min_indexed_seq, 0);
+        }
+
+        // Reconnecting voter with rolled-back proof MUST fail fatally (`quarantine == true`).
+        let expected = Some(VolumeAnchor {
+            volume_id: 1, disk_binding: 0xABCD, min_promised_epoch: 5, min_synced_seq: 10, min_indexed_seq: 4,
+        });
+        let rolled_back_rep = Reply::Promised {
+            volume: 1, tail: vec![],
+            proof: VoterProof { disk_binding: 0xABCD, prev_promised: 5, accepted: 5, indexed: 4, max_seq: 3 },
+        };
+        let err = check_prepare_reply(&g.log, 0, 1, expected, rolled_back_rep).unwrap_err();
+        assert!(err.1, "rollback violation on reconnect must return fatal quarantine flag");
+        assert!(g.log.tail.lock().rejected[0]);
+
+        // Valid reconnect passes and records updated anchor proof.
+        let ok_rep = Reply::Promised {
+            volume: 2, tail: vec![],
+            proof: VoterProof { disk_binding: 0xBEEF, prev_promised: 5, accepted: 5, indexed: 4, max_seq: 10 },
+        };
+        let expected_ok = Some(VolumeAnchor {
+            volume_id: 2, disk_binding: 0xBEEF, min_promised_epoch: 5, min_synced_seq: 10, min_indexed_seq: 4,
+        });
+        assert!(check_prepare_reply(&g.log, 1, 2, expected_ok, ok_rep).is_ok());
+        assert_eq!(g.log.anchors.lock()[1].min_synced_seq, 10);
     }
 }

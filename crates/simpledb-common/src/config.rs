@@ -175,7 +175,7 @@ impl ClientTlsConfig {
         }; Ok((self.ca_cert_path.as_deref().map(|p| rd("CA", p)).transpose()?, id))
     }
 }
-def_cfg! { pub struct HaConfig { pub enabled: bool, pub node_id: String = crate::short_id("node-", 8), pub advertise_url: Option<String>, pub lease_ttl_ms: u64 = 3_000, pub auto_promote: bool, pub router_url: Option<String>, @secret secret pub router_admin_token: Option<String> } }
+def_cfg! { pub struct HaConfig { pub enabled: bool, pub node_id: String = crate::short_id("node-", 8), pub advertise_url: Option<String>, pub lease_ttl_ms: u64 = 3_000, #[serde(default)] pub preferred_wait_ms: u64, pub auto_promote: bool, pub router_url: Option<String>, @secret secret pub router_admin_token: Option<String> } }
 def_cfg! { pub struct AuditSinkConfig { pub object_store: Option<ObjectStoreConfig>, pub object_store_prefix: String = "audit".into(), pub webhook_url: Option<String>, @secret secret pub webhook_secret: Option<String>, pub otlp_logs_endpoint: Option<String>, pub flush_interval_ms: u64 = 2_000, pub batch_size: usize = 256 } }
 impl AuditSinkConfig {
     def_fns! { pub fn is_enabled(&self) -> bool { self.object_store.is_some() || self.webhook_url.is_some() || self.otlp_logs_endpoint.is_some() } }

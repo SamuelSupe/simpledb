@@ -15,6 +15,7 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+simpledb-catalog.workspace = true
 simpledb-common.workspace = true
 simpledb-router.workspace = true
 simpledb-server.workspace = true
@@ -24,6 +25,7 @@ simpledb-tso.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true
@@ -34,11 +36,9 @@ hex.workspace = true
 proptest.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
-simpledb-catalog.workspace = true
 simpledb-proto.workspace = true
 simpledb-sdk.workspace = true
 simpledb-txn.workspace = true
 tempfile.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
-uuid.workspace = true

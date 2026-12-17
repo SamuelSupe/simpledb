@@ -86,7 +86,8 @@ pub mod ui;
 pub use audit_sink::{AuditSinkHandle, compute_hmac_sha256_hex};
 pub use datanode::{
     DataNodeOptions, DataNodeState, DataNodeStatus, GlobalMemoryArbiter, HDR_LS_ID, LogStreamHost,
-    LsMountConfig, MemoryArbiterSnapshot, RunningDataNode, start_datanode,
+    LsMountConfig, MemoryArbiterSnapshot, RunningDataNode, build_managed_datanode_mounts,
+    build_single_managed_mount, start_datanode,
 };
 pub use diagnostics::{AuditEvent, DiagnosticsStore, SlowQueryRecord};
 pub use otel::{HDR_TRACE_ID, HDR_TRACEPARENT, OtelTracer, TraceContext};

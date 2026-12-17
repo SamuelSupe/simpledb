@@ -56,6 +56,7 @@ impl ObjectStoreMetadataBackend {
 impl MetadataCommitBackend for ObjectStoreMetadataBackend {
     async fn load_latest_manifest(&self) -> R<Option<Mf>> { load_latest_manifest(&self.0).await }
     async fn open_and_fence_manifest(&self, term: u64, _: Option<i64>) -> R<(Mf, u64)> {
+        self.0.verify_conditional_put_support().await?;
         for _ in 0..8 {
             let m = match load_latest_manifest(&self.0).await? {
                 None => { let mut m = Mf::initial(); m.lease_term = term; m }

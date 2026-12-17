@@ -153,18 +153,19 @@ impl PercolatorStorage {
             }
         }
         /// Batched MVCC point lookup for ordered secondary index lookups: checks locks across all
-        /// keys up front, resolves write records, and batches `CF_DEFAULT` `PutDataRef` fetches.
+        /// keys up front in one read barrier + one shard guard, resolves write records, and batches `CF_DEFAULT` fetches.
         pub async fn mvcc_multi_get(&self, t: Tid, b: Tbl, lks: &[B], ts: u64) -> R<Vec<Option<B>>> {
             ret_if!(lks.is_empty(), Ok(Vec::new()));
+            when!(let Some(l) = self.1.record_read_and_check_locks_batch(t, b, lks, ts) => return Err(locked_err(&l)));
             let sc = self.sc(t);
             let mut slots: Vec<Option<Result<B, u64>>> = Vec::with_capacity(lks.len());
             let mut data_keys: Vec<(usize, B, u64)> = Vec::new();
+            let snap = self.0.visible_lsn();
             for (idx, lk) in lks.iter().enumerate() {
-                when!(let Some(l) = self.1.record_read_and_check_lock_parts(t, b, lk, ts) => return Err(locked_err(&l)));
                 let pfx = wk_pfx(t, b, lk);
                 let ek = prefix_end_ok(&pfx)?;
                 let mut hit: Option<Mw> = None;
-                sc.visit_puts_seek(&pfx, &ek, self.0.visible_lsn(), &mut |raw_k, raw_v, seek_buf| {
+                sc.visit_puts_seek(&pfx, &ek, snap, &mut |raw_k, raw_v, seek_buf| {
                     let (_, c) = some_or!(wk_parts(raw_k) => return Ok(crate::VisitAction::Continue));
                     if c > ts {
                         self.0.record_table_write_ts(t, b, c);
@@ -191,7 +192,7 @@ impl PercolatorStorage {
             }
             if !data_keys.is_empty() {
                 let rks: Vec<B> = data_keys.iter().map(|(_, dk, _)| dk.clone()).collect();
-                let fetched = sc.multi_get(&rks, self.0.visible_lsn()).await?;
+                let fetched = sc.multi_get(&rks, snap).await?;
                 if fetched.len() != data_keys.len() { return Err(cor("MVCC multi_get data batch length mismatch")); }
                 for ((slot_idx, _, start_ts), val) in data_keys.into_iter().zip(fetched) {
                     slots[slot_idx] = Some(Ok(self.required_data(val, ts, start_ts)?));
@@ -240,7 +241,8 @@ impl PercolatorStorage {
     async fn visit_writes<F: FnMut(&[u8], u64, Mw, &mut bool) -> R<bool> + Send>(
         &self, sc: &Tss, s: &[u8], e: &[u8], (snap, hi): (u64, u64), mut on: F,
     ) -> R<()> {
-        let (mut last, mut done, mut skipped_on_row) = (Vec::with_capacity(64), false, 0u32);
+        const SEEK_SKIP_THRESHOLD: u32 = 4;
+        let (mut last, mut done, mut skipped_on_row, mut future_on_row) = (Vec::with_capacity(64), false, 0u32, 0u32);
         let (mut total_skipped, mut total_visible) = (0u64, 0u64);
         let res = sc.visit_puts_seek(s, e, snap, &mut |k, v, seek_buf| {
             let (pfx, ts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
@@ -249,24 +251,31 @@ impl PercolatorStorage {
                 last.extend_from_slice(pfx);
                 done = false;
                 skipped_on_row = 0;
+                future_on_row = 0;
             }
             if done {
                 total_skipped += 1;
                 skipped_on_row += 1;
-                // R1: After deciding a row's visible result (first visible Put/Delete at ts <= hi),
-                // jump all LSM cursors directly to `prefix_end(pfx)` on the very first obsolete
-                // historical version so long update chains skip linear memcmp + dead SST blocks.
-                // Single-version rows never reach this branch (zero overhead on fresh/compacted data).
-                if skipped_on_row >= 1 && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
+                // R1 + PERF-9b: Jump directly to `prefix_end(pfx)` after `SEEK_SKIP_THRESHOLD`
+                // obsolete versions so short 1-3 version updates stay sequential in L1 while
+                // long update chains skip dead blocks & O(N) memcmps.
+                if skipped_on_row >= SEEK_SKIP_THRESHOLD && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
                     return Ok(crate::VisitAction::SeekTo);
                 }
                 return Ok(crate::VisitAction::Continue);
             }
             if ts > hi {
-                if let Some((tid, tbl, _)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
+                if future_on_row == 0 && let Some((tid, tbl, _)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
                     self.0.record_table_write_ts(tid, tbl, ts);
                 }
                 total_skipped += 1;
+                future_on_row += 1;
+                if future_on_row >= SEEK_SKIP_THRESHOLD {
+                    seek_buf.clear();
+                    seek_buf.extend_from_slice(&last);
+                    seek_buf.extend_from_slice(&(!hi).to_be_bytes());
+                    return Ok(crate::VisitAction::SeekTo);
+                }
                 return Ok(crate::VisitAction::Continue);
             }
             let w = Mw::decode_bytes(v)?;
@@ -384,12 +393,18 @@ impl PercolatorStorage {
             ret_if!(req.mutations.is_empty(), Ok(Presp { min_commit_ts: base, written_keys: vec![] })); req.mutations = collapse(req.mutations);
             let (t, b, s, now) = (req.tenant_id, req.table_id, req.start_ts, now_unix_ms());
             let (sc, lks): (_, Vec<_>) = (self.sc(t), req.mutations.iter().map(|m| lk_key(t, b, &m.logical_key)).collect());
-            // Phase 2.3 two-phase latch protocol: prefetch cold LSM/S3 conflict & rollback state
-            // BEFORE acquiring any per-tablet key latch so S3 cold-read I/O never blocks sibling keys.
-            let pre_vis = self.0.visible_lsn(); let mut prefetched: Vec<(Option<(u64, Mw)>, bool)> = Vec::with_capacity(req.mutations.len());
-            for m in &req.mutations {
-                let chk = c_ts.get(&m.logical_key).copied().unwrap_or(s).max(s);
-                let (conf, rb, _) = self.probe_conflict_and_rb(&sc, (t, b), &m.logical_key, s, chk).await?; prefetched.push((conf, rb));
+            // Phase 2.3 + PERF-8 two-phase latch protocol: prefetch cold LSM/S3 conflict & rollback
+            // state BEFORE acquiring key latches, using per-stripe write generations so concurrent
+            // writes to unrelated keys never invalidate the prefetch.
+            let use_stripes = self.0.lock_table().is_some();
+            let pre_vis = self.0.visible_lsn();
+            type PrefetchedKey = (Option<(u64, Mw)>, bool, (u64, u64));
+            let mut prefetched: Vec<PrefetchedKey> = Vec::with_capacity(req.mutations.len());
+            for (m, lk) in req.mutations.iter().zip(&lks) {
+                let pre_gen = self.1.stripe_gen_for_lock_key(lk);
+                let chk = if c_ts.is_empty() { s } else { c_ts.get(&m.logical_key).copied().unwrap_or(s).max(s) };
+                let (conf, rb, _) = self.probe_conflict_and_rb(&sc, (t, b), &m.logical_key, s, chk).await?;
+                prefetched.push((conf, rb, pre_gen));
             }
             let latches = self.1.lock_keys(&lks).await; let lsm_unchanged = self.0.visible_lsn() == pre_vis;
             let (guard, staged) = self.stage_locks((t, b), s, &req.mutations, |m| {
@@ -402,15 +417,16 @@ impl PercolatorStorage {
             })?; let (mut fmin, mut rmin) = (base.max(self.1.max_read_ts().saturating_add(1)) | 1, 0u64);
             bail_if!(fmin == u64::MAX, E::SemanticError("start_ts overflow".into()));
             let (mut ops, mut written_keys) = (Vec::with_capacity(staged.len() * 2), vec![]);
-            for ((m, (lk, st)), (pre_conf, pre_rb)) in req.mutations.into_iter().zip(staged).zip(prefetched) {
-                let chk = c_ts.get(&m.logical_key).copied().unwrap_or(s).max(s);
-                let conf = if lsm_unchanged { pre_conf } else { self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? };
+            for ((m, (lk, st)), (pre_conf, pre_rb, pre_gen)) in req.mutations.into_iter().zip(staged).zip(prefetched) {
+                let chk = if c_ts.is_empty() { s } else { c_ts.get(&m.logical_key).copied().unwrap_or(s).max(s) };
+                let key_unchanged = lsm_unchanged || (use_stripes && self.1.stripe_gen_for_lock_key(&lk) == pre_gen);
+                let conf = if key_unchanged { pre_conf } else { self.conflict(&sc, (t, b), &m.logical_key, s, chk).await? };
                 if let Some((cts, w)) = conf {
                     bail_if!(w.start_ts != s, E::WriteConflict(format!("conflict {cts} >= {chk}")));
                     bail_if!(w.kind == Wk::Rollback, E::TransactionAborted(format!("rb {s}"))); when!(st == 1 => _ = self.1.remove_if_owned(&lk, s));
                     rmin = rmin.max(cts); written_keys.push(m.logical_key); continue;
                 }
-                let is_rb = if lsm_unchanged { pre_rb } else { self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await? };
+                let is_rb = if key_unchanged { pre_rb } else { self.has_rb(&sc, &wk_key(t, b, &m.logical_key, s)).await? };
                 bail_if!(is_rb, E::TransactionAborted(format!("rb {s}")));
                 let l = self.1.get_lock(&lk).filter(|l| l.start_ts == s).ok_or_else(|| E::TransactionAborted(format!("lock {s} evicted")))?;
                 if st == 2 {
@@ -441,31 +457,40 @@ impl PercolatorStorage {
         /// Like commit_local_at, preserving the index of a blocked input group.
         pub async fn commit_local_inputs(&self, t: Tid, s: u64, gs: Vec<(Tbl, u32, Vec<Pm>)>, c_ts: &HashMap<(Tbl, B), u64>) -> Result<u64, InputError> {
             self.rw()?; chk_sts(s)?; self.chk_gc(s)?; let (mut col, mut lks, mut max_chk) = (Vec::with_capacity(gs.len()), Vec::new(), s);
+            let has_cts = !c_ts.is_empty();
             for (b, pp, muts) in gs {
                 let muts = collapse(muts);
-                for m in &muts { when!(let Some(&c) = c_ts.get(&(b, m.logical_key.clone())) => max_chk = max_chk.max(c)); lks.push(lk_key(t, b, &m.logical_key)); }
+                for m in &muts {
+                    if has_cts && let Some(&c) = c_ts.get(&(b, m.logical_key.clone())) { max_chk = max_chk.max(c); }
+                    lks.push(lk_key(t, b, &m.logical_key));
+                }
                 col.push((b, pp, muts));
             }
             let sc = self.sc(t);
-            // Phase 2.3 two-phase latch protocol: lock-free cold LSM/S3 prefetch before acquiring key latches.
-            // Preserve exact error priority (`stage_locks` KeyLocked + InputError index before WriteConflict).
-            type PrefetchedKey = (Option<(u64, Mw)>, bool, u64);
+            // Phase 2.3 + PERF-8 two-phase latch protocol with per-stripe write-gen invalidation.
+            type PrefetchedKey = (Option<(u64, Mw)>, bool, u64, (u64, u64), u64);
+            let use_stripes = self.0.lock_table().is_some();
             let pre_vis = self.0.visible_lsn(); let mut prefetched: Vec<Vec<PrefetchedKey>> = Vec::with_capacity(col.len());
+            let mut lk_i = 0usize;
             for (b, _, muts) in &col {
                 let mut gpre = Vec::with_capacity(muts.len()); for m in muts {
-                    let chk = c_ts.get(&(*b, m.logical_key.clone())).copied().unwrap_or(s).max(s);
-                    gpre.push(self.probe_conflict_and_rb(&sc, (t, *b), &m.logical_key, s, chk).await?);
+                    let pre_gen = self.1.stripe_gen_for_lock_key(&lks[lk_i]); lk_i += 1;
+                    let chk = if has_cts { c_ts.get(&(*b, m.logical_key.clone())).copied().unwrap_or(s).max(s) } else { s };
+                    let (conf, rb, latest) = self.probe_conflict_and_rb(&sc, (t, *b), &m.logical_key, s, chk).await?;
+                    gpre.push((conf, rb, latest, pre_gen, chk));
                 }
                 prefetched.push(gpre);
             }
             // STOR-P0-2: Hold per-tablet key latches across tentative 1PC staging, conflict validation, WAL commit.
             let latches = self.1.lock_keys(&lks).await; let lsm_unchanged = self.0.visible_lsn() == pre_vis;
-            let mut existing_locks = Vec::new(); let mut max_min = 0u64; for (b, _, muts) in &col {
+            let mut existing_locks = Vec::new(); let mut max_min = 0u64; let mut lk_j = 0usize;
+            for (b, _, muts) in &col {
                 for m in muts {
-                    let lk = lk_key(t, *b, &m.logical_key); if let Some(l) = self.1.get_lock(&lk).filter(|l| l.start_ts == s) {
+                    let lk = &lks[lk_j]; lk_j += 1;
+                    if let Some(l) = self.1.get_lock(lk).filter(|l| l.start_ts == s) {
                         // Snapshot persisted BEFORE stage_locks overwrites the lock entry with persisted=false.
-                        let persisted = self.1.is_lock_persisted(&lk, s); max_min = max_min.max(l.min_commit_ts);
-                        existing_locks.push((*b, m.logical_key.clone(), lk, l, persisted, matches!(&m.kind, Mk::Put(v) if v.len() > INLINE_MAX)));
+                        let persisted = self.1.is_lock_persisted(lk, s); max_min = max_min.max(l.min_commit_ts);
+                        existing_locks.push((*b, m.logical_key.clone(), lk.clone(), l, persisted, matches!(&m.kind, Mk::Put(v) if v.len() > INLINE_MAX)));
                     }
                 }
             }
@@ -480,13 +505,14 @@ impl PercolatorStorage {
                 if *persisted { ops.push(Wo::del(lk.clone())); }
                 if old_l.lock_type == Lk::Put && old_l.short_value.is_none() && !*new_big_put { ops.push(Wo::del(dk_key(t, *b, k, s))); }
             }
+            let mut lk_k = 0usize;
             for ((b, muts), gpre) in batches.into_iter().zip(prefetched) {
-                for (m, (pre_conf, pre_rb, pre_latest)) in muts.into_iter().zip(gpre) {
-                    let (conf, is_rb, latest_cts) = if lsm_unchanged { (pre_conf, pre_rb, pre_latest) } else {
-                        let chk = c_ts.get(&(b, m.logical_key.clone())).copied().unwrap_or(s).max(s);
+                for (m, (pre_conf, pre_rb, pre_latest, pre_gen, chk)) in muts.into_iter().zip(gpre) {
+                    let lk = &lks[lk_k]; lk_k += 1;
+                    let key_unchanged = lsm_unchanged || (use_stripes && self.1.stripe_gen_for_lock_key(lk) == pre_gen);
+                    let (conf, is_rb, latest_cts) = if key_unchanged { (pre_conf, pre_rb, pre_latest) } else {
                         self.probe_conflict_and_rb(&sc, (t, b), &m.logical_key, s, chk).await?
                     }; if let Some((c, _)) = conf {
-                        let chk = c_ts.get(&(b, m.logical_key.clone())).copied().unwrap_or(s).max(s);
                         return Err(E::WriteConflict(format!("1PC conflict {c} >= {chk}")).into());
                     }
                     bail_if!(is_rb, E::TransactionAborted(format!("1PC rb {s}")).into()); let wk = wk_key(t, b, &m.logical_key, cts);

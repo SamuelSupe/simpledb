@@ -8,7 +8,7 @@ use crate::{busy_err, conflict_err, cor_err, int_err, unsup_err};
 use bytes::Bytes;
 use futures::future::{join_all, try_join_all};
 use simpledb_catalog::GlobalTableMeta;
-use simpledb_common::{DbError, DbResult, Lsn, NodeRole};
+use simpledb_common::{DbError, DbResult, Lsn, NodeRole, Row};
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp, DistWriteOp, ExecPrewriteReq, TableTarget};
 use simpledb_server::protocol::{BatchStatement, BatchTxResponse, QueryResponse};
 use simpledb_sql::{DistributedPlan, ExecutionOutput, plan_distributed_sql};
@@ -223,7 +223,7 @@ impl DistributedRuntime {
         (err, ok, affs, max_min, all_l)
     }
 
-    async fn stage_cell_retry(&self, meta: &GlobalTableMeta, cid: &str, sts: u64, req: &DistRpcReq) -> DbResult<StageOut> {
+    pub(crate) async fn stage_cell_retry(&self, meta: &GlobalTableMeta, cid: &str, sts: u64, req: &DistRpcReq) -> DbResult<StageOut> {
         for _ in 0..=MAX_2PC_RETRIES {
             match self.rpc_cell(cid, req).await {
                 Ok(DistRpcResp::Staged(a, m, d)) => return Ok((a, m, d)),
@@ -579,19 +579,61 @@ impl DistributedRuntime {
         Err(conflict_err("2PC batch exceeded retry budget"))
     }
 
+    async fn stage_insert_chunk(
+        &self,
+        slug: &str,
+        meta: &Arc<GlobalTableMeta>,
+        sts: u64,
+        rows: &[(u32, Row)],
+        ignore: bool,
+        staged: &mut StagedMap,
+    ) -> DbResult<u64> {
+        let spec = meta.schema.partition.as_ref().unwrap();
+        let mut by_cell = BTreeMap::<String, (u32, Vec<Row>)>::new();
+        for (pid, row) in rows {
+            let pl = spec.placement_for(*pid).ok_or_else(|| int_err("missing placement"))?;
+            by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, vec![])).1.push(row.clone());
+        }
+        let db = meta.db_name.as_str();
+        let futs = by_cell.into_iter().map(|(cid, (pid, crows))| {
+            let (m, ov) = (meta.clone(), Self::collect_overlay(staged, db, &meta.schema.name, &cid));
+            let req = DistRpcReq::Stage(meta_target(&m), sts, DistWriteOp::InsertRows { rows: crows, ignore }, ov);
+            async move { Ok::<_, DbError>((cid.clone(), pid, self.stage_cell_retry(&m, &cid, sts, &req).await?)) }
+        });
+        let (mut aff, mut deltas) = (0u64, Vec::new());
+        for (cid, pid, (a, muts, ds)) in try_join_all(futs).await? {
+            aff += a.into_iter().sum::<u64>();
+            if !muts.is_empty() { staged.stage(meta, &cid, pid, muts)?; }
+            deltas.extend(ds);
+        }
+        if !deltas.is_empty() {
+            self.stage_global_index_deltas(slug, db, meta, &deltas, sts, staged).await?;
+        }
+        Ok(aff)
+    }
+
     pub async fn stage_plan_into_map(&self, slug: &str, _db: &str, sts: u64, plan: DistributedPlan, staged: &mut StagedMap) -> DbResult<ExecutionOutput> {
         if let DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore: true } = &plan
             && meta.schema.indexes.iter().any(|i| i.is_global && i.is_unique)
         {
-            let mut accepted = 0;
-            for (pid, row) in per_partition_rows {
+            // PERF-6a: Optimistic bulk stage + left-first binary split on unique-GIDX DuplicateKey.
+            // Preserves exact input-order first-row-wins semantics while cutting 2N serial RTTs to
+            // O(1) (2 RTTs) when conflict-free and O(k log(N/k)) when sparse duplicates exist.
+            let mut stack: Vec<&[(u32, Row)]> = vec![per_partition_rows.as_slice()];
+            let mut accepted = 0u64;
+            while let Some(chunk) = stack.pop() {
+                if chunk.is_empty() { continue; }
                 let mark = staged.checkpoint();
-                let single = DistributedPlan::DistributedInsert { meta: meta.clone(), per_partition_rows: vec![(*pid, row.clone())], ignore: false };
-                let res = Box::pin(self.stage_plan_into_map(slug, &meta.db_name, sts, single, staged)).await;
+                let res = self.stage_insert_chunk(slug, meta, sts, chunk, true, staged).await;
                 staged.finish(mark, res.is_ok());
                 match res {
-                    Ok(out) => accepted += out.rows_affected,
-                    Err(DbError::DuplicateKey(_)) => continue,
+                    Ok(aff) => accepted += aff,
+                    Err(DbError::DuplicateKey(_)) if chunk.len() == 1 => continue,
+                    Err(DbError::DuplicateKey(_)) => {
+                        let mid = chunk.len() / 2;
+                        stack.push(&chunk[mid..]);
+                        stack.push(&chunk[..mid]);
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -599,18 +641,8 @@ impl DistributedRuntime {
         }
         let (meta, tasks) = match plan {
             DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore } => {
-                let spec = meta.schema.partition.as_ref().unwrap();
-                // Coalesce multi-partition inserts by owning Cell (1 RPC per Cell).
-                let mut by_cell = BTreeMap::<String, (u32, Vec<_>)>::new();
-                for (pid, row) in per_partition_rows {
-                    let pl = spec.placement_for(pid).ok_or_else(|| int_err("missing placement"))?;
-                    by_cell.entry(pl.cell_id.clone()).or_insert_with(|| (pl.partition_id, vec![])).1.push(row);
-                }
-                let tasks: Vec<_> = by_cell
-                    .into_iter()
-                    .map(|(cid, (pid, rows))| (cid, pid, DistWriteOp::InsertRows { rows, ignore }))
-                    .collect();
-                (meta, tasks)
+                let aff = self.stage_insert_chunk(slug, &meta, sts, &per_partition_rows, ignore, staged).await?;
+                return Ok(ExecutionOutput::affected(aff, None, sts));
             }
             DistributedPlan::DistributedDml { meta, targets, sql, params, .. } => {
                 ret_if!(targets.is_empty(), Ok(ExecutionOutput::affected(0, None, sts)));
@@ -618,7 +650,7 @@ impl DistributedRuntime {
                 for pl in targets {
                     by_c.entry(pl.cell_id).or_insert(pl.partition_id);
                 }
-                let tasks = by_c
+                let tasks: Vec<_> = by_c
                     .into_iter()
                     .map(|(c, p)| (c, p, DistWriteOp::SqlStatements(vec![(sql.clone(), params.clone())])))
                     .collect();

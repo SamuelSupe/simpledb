@@ -16,6 +16,7 @@ hdrs! {
     HDR_READONLY = "x-db-readonly", HDR_DURABILITY = "x-db-durability", HDR_LSN = "x-db-lsn",
     HDR_DURABLE_LSN = "x-db-durable-lsn", HDR_NODE_ROLE = "x-db-node-role",
     HDR_EXECUTION_MS = "x-db-execution-ms", HDR_TIMEOUT_MS = "x-db-timeout-ms",
+    HDR_OUTCOME = "x-simpledb-outcome", HDR_CLIENT_TX_ID = "x-simpledb-tx-id",
 }
 pub const MAX_QUERY_PARAMS: usize = 65_536;
 
@@ -53,6 +54,7 @@ dto! {
     pub struct CommitTxResponse { pub commit_lsn: Lsn, pub duration_ms: f64 }
     #[derive(Default)] #[serde(default)] pub struct RollbackTxRequest { pub tx_id: Option<String> }
     pub struct RollbackTxResponse { pub rolled_back: bool }
+    pub struct TxStatusResponse { pub tx_id: String, pub status: String, #[serde(skip_serializing_if = "Option::is_none")] pub commit_lsn: Option<Lsn>, pub writer_epoch: Epoch, pub node_role: NodeRole }
     pub struct BatchTxRequest { pub database: Option<String>, pub isolation: Option<IsolationLevel>, pub durability: Option<Durability>, pub statements: Vec<BatchStatement> }
     pub struct BatchTxResponse { pub results: Vec<QueryResponse>, pub commit_lsn: Lsn, pub duration_ms: f64 }
     pub struct HealthResponse { pub status: String, pub role: NodeRole, pub cell_id: String, pub visible_lsn: Lsn, pub writer_epoch: Epoch, pub active_txns: usize, #[serde(default)] pub safe_ts: u64 }
@@ -112,6 +114,8 @@ impl ApiError {
             let mut resp = (st, Json(body)).into_response();
             if st == StatusCode::TOO_MANY_REQUESTS { resp.headers_mut().insert("retry-after", HeaderValue::from_static("1")); }
             if matches!(e, DbError::TenantSuspended(_)) { resp.headers_mut().insert("x-db-tenant-suspended", HeaderValue::from_static("1")); }
+            if matches!(e, DbError::WriterFenced | DbError::ServerBusy(_) | DbError::ReadOnly) { resp.headers_mut().insert(HDR_OUTCOME, HeaderValue::from_static("rejected")); }
+            if matches!(e, DbError::CommitOutcomeUnknown(_)) { resp.headers_mut().insert(HDR_OUTCOME, HeaderValue::from_static("unknown")); }
             resp
         }
     }

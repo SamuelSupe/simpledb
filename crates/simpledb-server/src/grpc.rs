@@ -1,6 +1,6 @@
 //! Multiplexed `tonic` gRPC internal services sharing the node's HTTP/2 `--listen` port.
 use crate::internal_dist::wire::{DistRpcReq, DistRpcResp, TableTarget};
-use crate::internal_dist::{MAX_DIST_RPC_BYTES, bincode_decode_rpc, chk_gc_sp, execute_dist_rpc, load_generation_rows, resolve_tbl, resolve_tenant, scan_row_page_bounded, verify_internal_token};
+use crate::internal_dist::{DistRpcWire, MAX_DIST_RPC_BYTES, bincode_decode_rpc, chk_gc_sp, execute_dist_rpc_wire, load_generation_rows, resolve_tbl, resolve_tenant, scan_row_page_bounded, verify_internal_token};
 use crate::server::AppState;
 use crate::tls::wait_shutdown;
 use bincode::Options as _;
@@ -67,11 +67,18 @@ impl DistDataService for DistDataSvc {
     type ScanStreamStream = BoxStream<RowChunkFrame>;
     async fn unary(&self, request: Request<DistRpcFrame>) -> Result<Response<DistRpcFrame>, Status> {
         verify_wire_version(request.metadata())?;
-        let tok = extract_internal_token(request.metadata()); let res: DbResult<DistRpcResp> = match verify_internal_token(&self.state, tok) {
+        let tok = extract_internal_token(request.metadata());
+        let wire_res: DbResult<DistRpcWire> = match verify_internal_token(&self.state, tok) {
             Err(e) => Err(e), Ok(()) => match bincode_decode_rpc::<DistRpcReq>(&request.into_inner().payload) {
-                Ok(req) => execute_dist_rpc(self.state.clone(), req).await, Err(e) => Err(e),
+                Ok(req) => execute_dist_rpc_wire(self.state.clone(), req).await, Err(e) => Err(e),
             },
-        }; Ok(Response::new(DistRpcFrame { payload: bincode_encode(&res)? }))
+        };
+        let payload = match wire_res {
+            Ok(DistRpcWire::PreEncodedOk(bs)) => bs,
+            Ok(DistRpcWire::Resp(r)) => bincode_encode(&Ok::<DistRpcResp, DbError>(r))?,
+            Err(e) => bincode_encode(&Err::<DistRpcResp, DbError>(e))?,
+        };
+        Ok(Response::new(DistRpcFrame { payload }))
     }
     async fn scan_stream(&self, request: Request<ScanStreamReq>) -> Result<Response<Self::ScanStreamStream>, Status> {
         verify_wire_version(request.metadata())?;

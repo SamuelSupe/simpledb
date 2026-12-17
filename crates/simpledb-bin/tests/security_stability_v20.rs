@@ -10,22 +10,22 @@
 //! - SEC-V20-7: Global catalog key delimiter / slash collision isolation
 //! - STAB-V20-1: `check_txn_status` concurrent `commit_2pc` race — zero ghost locks & linearizability
 //! - STAB-V20-5: Malformed `PartitionSpec` zero-panic & `PartialAgg` `Decimal`/`i128` overflow safety
+mod common;
+use common::{DistCluster, DistClusterOpts, local_cfg};
 use bytes::Bytes;
 use proptest::prelude::*;
-use reqwest::Client;
 use serde_json::{Value, json};
 use simpledb_catalog::{ColumnDef, GlobalCatalogCache, GlobalTableMeta, HashAlgo, MemoryGlobalCatalog, PartitionSpec, PartitionStrategy, TableSchema};
 use simpledb_common::codec::{
     NS_CLUSTER_META, encode_mvcc_data_table_prefix, encode_mvcc_lock_key, encode_mvcc_row_logical_key, encode_mvcc_write_key_prefix, encode_mvcc_write_table_prefix,
     encode_pk_suffix, encode_row_key, prefix_end,
 };
-use simpledb_common::config::{AuthConfig, CoordinatorConfig, DistributedConfig, EtcdConfig, ObjectStoreConfig, StorageConfig, TsoMode, TxnConfig};
+use simpledb_common::config::{CoordinatorConfig, DistributedConfig, EtcdConfig, StorageConfig, TsoMode};
 use simpledb_common::timestamp::{GlobalTs, TSO_MAX_PHYSICAL_MS};
 use simpledb_common::{Collation, DataType, Datum, DbError, Durability, TableId, TenantId};
-use simpledb_router::{RouterOptions, RunningRouter, start_router_node_with_options};
+use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
 use simpledb_server::internal_dist::{INTERNAL_DIST_RPC_PATH, bincode_decode_rpc};
-use simpledb_server::{RunningNode, start_primary_node};
 use simpledb_sql::parser::{extract_partition_clause, parse_mysql_sql};
 use simpledb_sql::partial_agg::NumSum;
 use simpledb_sql::{PartialAggOp, PartialAggState, plan_distributed_sql};
@@ -37,48 +37,14 @@ use simpledb_storage::{
 use simpledb_tso::{MAX_TSO_ADVANCE_SKEW_MS, MemoryTsoBackend, TsoServer};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::TempDir;
-fn open_storage_cfg(dir: &TempDir) -> StorageConfig {
-    StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().to_string() }, group_commit_interval_ms: 1,
-        gc_grace_period_secs: 0,..StorageConfig::default()
-    }
-}
+fn open_storage_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
 fn rt() -> tokio::runtime::Runtime { tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap() }
-struct SecCluster { _dirs: Vec<TempDir>, primaries: Vec<RunningNode>, router: RunningRouter, client: Client }
+struct SecCluster;
 impl SecCluster {
-    async fn start(auth_enabled: bool, admin_token: Option<String>) -> Self {
-        let (mut dirs, mut primaries, mut specs) = (Vec::new(), Vec::new(), Vec::new()); let auth = AuthConfig { auth_enabled, admin_token: admin_token.clone() };
-        for i in 1..=3 {
-            let cid = format!("cell-{i}"); let dir = tempfile::tempdir().unwrap();
-            let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_storage_cfg(&dir), TxnConfig::default(), auth.clone()).await
-            .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(dir);
-        }
-        let dcfg = DistributedConfig {
-            enabled: true, tso_mode: TsoMode::Embedded, async_commit: true, lock_ttl_ms: 2_000,
-            internal_auth_token: admin_token.clone(),..DistributedConfig::default()
-        }; let router = start_router_node_with_options(
-            "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(),
-            vec![], RouterOptions { default_cell_id: Some(specs[0].0.clone()), distributed: Some(dcfg), admin_token, auth_enabled,..RouterOptions::default() },
-        ).await.unwrap(); for (cid, url) in specs.into_iter().skip(1) { router.state.directory.upsert_cell(cid, url, vec![]); }
-        tokio::time::sleep(Duration::from_millis(30)).await; Self { _dirs: dirs, primaries, router, client: Client::builder().no_gzip().no_zstd().build().unwrap() }
+    async fn start(auth_enabled: bool, admin_token: Option<String>) -> DistCluster {
+        DistCluster::start_with(DistClusterOpts { auth_enabled, admin_token, lock_ttl_ms: 2_000, settle_ms: 30, ..Default::default() }).await
     }
-    async fn create_tenant_on_all(&self, slug: &str, admin_tok: &str) -> String {
-        let mut key = String::new(); for (i, p) in self.primaries.iter().enumerate() {
-            let r = self.client.post(format!("{}/v1/admin/tenants", p.url())).bearer_auth(admin_tok)
-                .json(&json!({ "slug": slug, "name": slug })).send().await.unwrap();
-            assert!(r.status().is_success(), "create tenant on cell {} failed: {}", i + 1, r.status()); let body: Value = r.json().await.unwrap();
-            if i == 0 { key = body["initial_api_key"].as_str().unwrap().to_string(); }
-        }
-        key
-    }
-    async fn create_ro_key(&self, slug: &str, admin_tok: &str) -> String {
-        let r = self.client.post(format!("{}/v1/admin/tenants/{slug}/keys", self.primaries[0].url())).bearer_auth(admin_tok)
-            .json(&json!({ "role": "read_only" })).send().await.unwrap();
-        assert!(r.status().is_success()); let body: Value = r.json().await.unwrap(); body["api_key"].as_str().unwrap().to_string()
-    }
-    async fn shutdown(self) { self.router.shutdown().await; for p in self.primaries { p.shutdown().await; } }
 }
 // ===========================================================================
 // SEC-V20-1: Distributed AuthN enforcement & authenticated ShuffleJoin

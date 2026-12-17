@@ -38,12 +38,13 @@ dto! {
 structs! {
     #[derive(Debug)] pub struct NodeTarget { pub url: String, pub healthy: AtomicBool, pub draining: AtomicBool, pub visible_lsn: AtomicU64, pub safe_ts: AtomicU64, pub ewma_latency_us: AtomicU64 }
     pub struct CellTopology { pub primary: Arc<NodeTarget>, pub replicas: Vec<Arc<NodeTarget>> }
-    pub struct CellPool { pub cell_id: String, topology: RwLock<Arc<CellTopology>>, rr_cursor: AtomicUsize, primary_term: AtomicU64 }
+    pub struct CellPool { pub cell_id: String, topology: RwLock<Arc<CellTopology>>, rr_cursor: AtomicUsize, primary_term: AtomicU64, has_leader: AtomicBool }
     #[derive(Deserialize)] struct HealthProbe { visible_lsn: Lsn, #[serde(default)] safe_ts: u64, #[serde(default)] role: Option<String> }
     struct WatchedCell { id: u64, cfg_key: Vec<u8>, stop_tx: tokio::sync::watch::Sender<bool> }
     pub struct RouterDirectory {
         pub default_cell: Arc<CellPool>, pub cells: DashMap<String, Arc<CellPool>>,
         pub tenant_cell_ids: DashMap<String, String>, pub client: reqwest::Client,
+        managed_cluster: RwLock<Option<String>>,
         cell_ha_configs: DashMap<String, (Option<ObjectStoreConfig>, Option<CoordinatorConfig>)>,
         watched_cells: DashMap<String, WatchedCell>, next_watcher_id: AtomicU64, topology_store: RwLock<Option<ObjectStoreClient>>,
         etcd_topology: RwLock<Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>>, topology_revision: AtomicU64, topology_nonce: RwLock<Option<String>>,
@@ -72,24 +73,43 @@ impl NodeStatusView {
 impl CellPool {
     fns! {
         pub fn new(cell_id: impl Into<String>, primary_url: String, replica_urls: Vec<String>) -> Arc<Self> {
-            let topo = CellTopology { primary: NodeTarget::new(primary_url), replicas: replica_urls.into_iter().map(NodeTarget::new).collect() };
-            Arc::new(Self { cell_id: cell_id.into(), topology: RwLock::new(Arc::new(topo)), rr_cursor: AtomicUsize::new(0), primary_term: AtomicU64::new(0) })
+            let norm_p = norm_url(&primary_url);
+            let has_leader = !norm_p.is_empty();
+            let primary = NodeTarget::new(norm_p);
+            if !has_leader { primary.healthy.store(false, Ordering::Release); }
+            let topo = CellTopology { primary, replicas: replica_urls.into_iter().map(NodeTarget::new).collect() };
+            Arc::new(Self { cell_id: cell_id.into(), topology: RwLock::new(Arc::new(topo)), rr_cursor: AtomicUsize::new(0), primary_term: AtomicU64::new(0), has_leader: AtomicBool::new(has_leader) })
         }
         pub fn snapshot(&self) -> Arc<CellTopology> { self.topology.read().clone() }
         pub fn primary(&self) -> Arc<NodeTarget> { self.topology.read().primary.clone() }
+        pub fn has_leader(&self) -> bool { self.has_leader.load(Ordering::Acquire) && !self.topology.read().primary.url.is_empty() }
+        pub fn mark_no_leader(&self) {
+            let g = self.topology.write();
+            self.has_leader.store(false, Ordering::Release);
+            g.primary.healthy.store(false, Ordering::Release);
+        }
         pub fn primary_term(&self) -> u64 { self.primary_term.load(Ordering::Acquire) }
         pub fn set_primary(&self, url: String) { let _ = self.set_primary_with_term(url, None); }
         pub fn set_primary_authoritative(&self, url: String, term: u64) {
             let g = self.topology.write(); self.primary_term.store(term, Ordering::Release); self.swap_primary(g, norm_url(&url), false);
         }
         fn swap_primary(&self, mut g: parking_lot::RwLockWriteGuard<'_, Arc<CellTopology>>, norm: String, demote: bool) {
-            if g.primary.url == norm { return; }
+            if norm.is_empty() {
+                self.has_leader.store(false, Ordering::Release);
+                g.primary.healthy.store(false, Ordering::Release);
+                return;
+            }
+            if g.primary.url == norm {
+                self.has_leader.store(true, Ordering::Release);
+                return;
+            }
             let was_rep = demote && g.replicas.iter().any(|r| r.url == norm);
             let mut reps: Vec<_> = g.replicas.iter().filter(|r| r.url != norm).cloned().collect();
             if was_rep && !g.primary.url.is_empty() && !reps.iter().any(|r| r.url == g.primary.url) {
                 let d = NodeTarget::new(g.primary.url.clone()); d.healthy.store(false, Ordering::Release); reps.push(d);
             }
             *g = Arc::new(CellTopology { primary: NodeTarget::new(norm), replicas: reps });
+            self.has_leader.store(true, Ordering::Release);
         }
         pub fn set_primary_with_term(&self, url: String, term: Option<u64>) -> bool {
             let (norm, g) = (norm_url(&url), self.topology.write()); if let Some(t) = term {
@@ -141,6 +161,8 @@ impl RouterDirectory {
         pub fn new_with_tls_and_shutdown(dc: Arc<CellPool>, ctls: Option<&ClientTlsConfig>, sd: tokio::sync::watch::Receiver<bool>) -> DbResult<Arc<Self>> { Self::new_inner(dc, ctls, sd, None) }
         pub fn set_topology_store(&self, store: ObjectStoreClient) { *self.topology_store.write() = Some(store); }
         pub fn has_topology_store(&self) -> bool { self.topology_store.read().is_some() }
+        pub fn set_managed_cluster(&self, cluster_id: String) { *self.managed_cluster.write() = Some(cluster_id); }
+        pub fn managed_cluster(&self) -> Option<String> { self.managed_cluster.read().clone() }
         pub fn topology_revision(&self) -> u64 { self.topology_revision.load(Ordering::Acquire) }
         pub fn get_cell(&self, cid: &str) -> Option<Arc<CellPool>> { self.cells.get(cid).map(|e| e.value().clone()) }
         pub fn bind_tenant_to_cell(&self, slug: String, cid: String) -> bool { ret_if!(!self.cells.contains_key(&cid), false); self.tenant_cell_ids.insert(slug, cid); true }
@@ -149,7 +171,7 @@ impl RouterDirectory {
         #[allow(clippy::too_many_arguments)]
         fn build_dir(dc: Arc<CellPool>, client: reqwest::Client, rev: u64, nonce: Option<String>, recent: Vec<String>, shutdown_rx: tokio::sync::watch::Receiver<bool>, owned_tx: Option<tokio::sync::watch::Sender<bool>>) -> Arc<Self> {
             let cells = DashMap::new(); cells.insert(dc.cell_id.clone(), dc.clone()); Arc::new(Self {
-                default_cell: dc, cells, tenant_cell_ids: DashMap::new(), client, cell_ha_configs: DashMap::new(),
+                default_cell: dc, cells, tenant_cell_ids: DashMap::new(), client, managed_cluster: RwLock::new(None), cell_ha_configs: DashMap::new(),
                 watched_cells: DashMap::new(), next_watcher_id: AtomicU64::new(1), topology_store: RwLock::new(None), etcd_topology: RwLock::new(None), topology_revision: AtomicU64::new(rev),
                 topology_nonce: RwLock::new(nonce), topology_recent_nonces: RwLock::new(recent),
                 topology_cas_lock: tokio::sync::Mutex::new(()), last_sync_started: RwLock::new(None),
@@ -190,6 +212,13 @@ impl RouterDirectory {
             PersistedRouterTopology { revision, cells, tenant_bindings, write_nonce: self.topology_nonce.read().clone(), prev_nonce: None, recent_nonces: self.topology_recent_nonces.read().clone() }
         }
         fn apply_topology_preserve_higher_terms(&self, snap: &PersistedRouterTopology, allow_downgrade: bool) {
+            if self.managed_cluster.read().is_some() {
+                // M1.4: In managed HA mode, cell membership & primary terms are authoritative from
+                // `_global/ha/spec` + per-LS `watch_published_lease`; only sync tenant bindings here.
+                self.tenant_cell_ids.retain(|s, _| snap.tenant_bindings.contains_key(s));
+                for (s, cid) in &snap.tenant_bindings { when!(self.cells.contains_key(cid) => { self.tenant_cell_ids.insert(s.clone(), cid.clone()); }); }
+                return;
+            }
             let (keep, def_id): (HashSet<&str>, &str) = (snap.cells.iter().map(|c| c.cell_id.as_str()).collect(), &self.default_cell.cell_id);
             self.cells.retain(|cid, _| {
                 let live = cid == def_id || keep.contains(cid.as_str()); if !live { self.cell_ha_configs.remove(cid); self.stop_cell_watcher(cid); }
@@ -262,8 +291,13 @@ impl RouterDirectory {
             let mut standalone: Vec<Arc<CellPool>> = Vec::new();
             for pool in pools {
                 let topo = pool.snapshot();
+                let pool_has_leader = pool.has_leader();
                 let mut any_standalone = false;
                 for (is_p, node) in std::iter::once((true, topo.primary.clone())).chain(topo.replicas.iter().cloned().map(|r| (false, r))) {
+                    if node.url.is_empty() || (is_p && !pool_has_leader) {
+                        node.healthy.store(false, Ordering::Release);
+                        continue;
+                    }
                     let ep = simpledb_proto::LsEndpoint::parse(&node.url);
                     if let Some(ls_id) = ep.ls_id {
                         by_origin.entry(ep.origin).or_default().push((is_p, ls_id, node));
@@ -321,8 +355,13 @@ impl RouterDirectory {
         pub async fn sync_topology_if_stale(self: &Arc<Self>, min_started: Instant) -> DbResult<bool> { self.sync_topology_inner(Some(min_started), false).await }
         pub async fn probe_cell(&self, cell: &CellPool) {
             let topo = cell.snapshot();
+            let has_leader = cell.has_leader();
             let nodes = std::iter::once((true, topo.primary.clone())).chain(topo.replicas.iter().cloned().map(|r| (false, r)));
             join_all(nodes.map(|(is_p, node)| async move {
+                if node.url.is_empty() || (is_p && !has_leader) {
+                    node.healthy.store(false, Ordering::Release);
+                    return;
+                }
                 let res = tokio::time::timeout(Duration::from_millis(500), async {
                     let r = self.client.get(format!("{}/v1/health", node.url)).timeout(Duration::from_millis(500)).send().await.ok()?;
                     r.status().is_success().then_some(())?; r.json::<HealthProbe>().await.ok()
@@ -467,7 +506,7 @@ impl RouterDirectory {
         { let _ = old.stop_tx.send(true); }
         let (weak, mut s_rx) = (Arc::downgrade(self), self.shutdown_rx.clone()); let coord = ha_coordinator.unwrap_or(CoordinatorConfig::ObjectStore);
         Some(tokio::spawn(async move {
-            let (mut last_term, mut backoff) = (0u64, 200u64); 'outer: while !*s_rx.borrow() && !*stop_rx.borrow() {
+            let (mut last_term, mut backoff, mut saw_leader) = (0u64, 200u64, false); 'outer: while !*s_rx.borrow() && !*stop_rx.borrow() {
                 if weak.upgrade().is_none() { break; }
                 let (wtx, wrx) = tokio::sync::watch::channel(false); let res = tokio::select! {
                     biased; _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
@@ -484,8 +523,20 @@ impl RouterDirectory {
                     }
                 }; loop {
                     let Some(dir) = weak.upgrade() else { let _ = wtx.send(true); break 'outer; }; let cur_l = lrx.borrow().clone();
-                    if let Some(l) = cur_l && l.term > last_term && let Some(p) = dir.get_cell(&cell_id)
-                    { last_term = l.term; if p.set_primary_with_term(l.advertise_url, Some(l.term)) { dir.probe_cell(&p).await; } }
+                    match cur_l {
+                        Some(l) => {
+                            saw_leader = true;
+                            if let Some(p) = dir.get_cell(&cell_id) && (l.term > last_term || (l.term == last_term && !p.has_leader())) {
+                                last_term = l.term;
+                                if p.set_primary_with_term(l.advertise_url, Some(l.term)) { dir.probe_cell(&p).await; }
+                            }
+                        }
+                        None => {
+                            if saw_leader && let Some(p) = dir.get_cell(&cell_id) {
+                                p.mark_no_leader();
+                            }
+                        }
+                    }
                     drop(dir); let closed = tokio::select! {
                         biased; _ = crate::wait_shutdown(&mut s_rx) => { let _ = wtx.send(true); break 'outer; }
                         _ = crate::wait_shutdown(&mut stop_rx) => { let _ = wtx.send(true); break 'outer; }
@@ -507,6 +558,39 @@ impl RouterDirectory {
             simpledb_storage::build_lease_backend(&coord, ha_storage).await?.read_published_lease().await
         }).await; if let Ok(Ok(Some(l))) = res && let Some(p) = self.get_cell(cell_id)
         { p.set_primary_with_term(l.advertise_url, Some(l.term)); }
+    }
+    /// M1.4: Attach all streams from a validated `ManagedClusterSpec` so both default and
+    /// non-default cells run identical per-LS `watch_published_lease` HA watchers with
+    /// explicit `NoLeader` state until a primary lease is published.
+    pub async fn attach_managed_cluster(
+        self: &Arc<Self>,
+        spec: &simpledb_common::cluster::ManagedClusterSpec,
+        base_etcd: &simpledb_common::config::EtcdConfig,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        self.set_managed_cluster(spec.cluster_id.clone());
+        let mut handles = Vec::with_capacity(spec.streams.len());
+        for s in &spec.streams {
+            let member_urls: Vec<String> = s
+                .members
+                .iter()
+                .filter_map(|nid| spec.node(nid).map(|n| simpledb_common::cluster::derive_ls_url(&n.origin, &s.id)))
+                .collect();
+            if s.id == self.default_cell.cell_id {
+                self.default_cell.sync_replicas_marking_demoted(&member_urls, None);
+            } else {
+                let pool = CellPool::new(s.id.clone(), String::new(), member_urls);
+                self.cells.insert(s.id.clone(), pool);
+            }
+            let mut ec = base_etcd.clone();
+            ec.cell_id = s.id.clone();
+            ec.mode = simpledb_common::config::EtcdCoordMode::Full;
+            let coord = Some(CoordinatorConfig::Etcd(ec));
+            self.sync_cell_ha_primary_once(&s.id, None, coord.as_ref()).await;
+            if let Some(h) = self.ensure_cell_ha_watcher(s.id.clone(), None, coord).await {
+                handles.push(h);
+            }
+        }
+        handles
     }
 }
 

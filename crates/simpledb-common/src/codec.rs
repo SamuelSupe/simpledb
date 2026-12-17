@@ -13,6 +13,9 @@ const_u8! { CJ_NULL = 0, CJ_BOOL = 1, CJ_NUMBER = 2, CJ_STRING = 3, CJ_CONTAINER
 const_u8! { CN_NEG_INF = 0x00, CN_NEG_HUGE = 0x10, CN_NEG_DEC = 0x20, CN_NEG_TINY = 0x30, CN_ZERO = 0x40, CN_POS_TINY = 0x50, CN_POS_DEC = 0x60, CN_POS_HUGE = 0x70, CN_POS_INF = 0x80, CN_NAN = 0x90 }
 const_u8! { CELL_NULL = 0, CELL_BOOL = 1, CELL_INT64 = 2, CELL_FLOAT64 = 3, CELL_DECIMAL = 4, CELL_STRING = 5, CELL_BYTES = 6, CELL_DATE = 7, CELL_TIMESTAMP = 8, CELL_JSONB_INLINE = 9, CELL_JSONB_BLOB_REF = 10, CELL_UINT64 = 11, CELL_ENUM = 12, CELL_WIDE_DECIMAL = 13 }
 const IDEM_VAL_MAGIC: [u8; 4] = *b"IDM1";
+pub const TX_RECEIPT_KEY_PREFIX: &str = "__txr:";
+pub const TX_RECEIPT_TTL_MS: u64 = 300_000;
+pub fn tx_receipt_idem_key(tx_id: &str) -> String { format!("{TX_RECEIPT_KEY_PREFIX}{tx_id}") }
 fn take_arr<'a, const N: usize>(r: &'a [u8], msg: &str) -> DbResult<([u8; N], &'a [u8])> {
     Ok((r.get(..N).ok_or_else(|| cor(msg))?.try_into().unwrap(), &r[N..]))
 }
@@ -158,6 +161,41 @@ def_keys! {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalKey(pub Bytes);
+#[repr(transparent)]
+pub struct RawInternalKey([u8]);
+impl RawInternalKey {
+    #[inline]
+    pub fn from_bytes(raw: &[u8]) -> &Self {
+        // SAFETY: `RawInternalKey` is `#[repr(transparent)]` over `[u8]`.
+        unsafe { &*(raw as *const [u8] as *const Self) }
+    }
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] { &self.0 }
+}
+impl PartialEq for RawInternalKey { #[inline] fn eq(&self, other: &Self) -> bool { self.0 == other.0 } }
+impl Eq for RawInternalKey {}
+impl PartialOrd for RawInternalKey { #[inline] fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for RawInternalKey { #[inline] fn cmp(&self, other: &Self) -> Ordering { cmp_internal_key(&self.0, &other.0) } }
+impl std::borrow::Borrow<RawInternalKey> for InternalKey {
+    #[inline]
+    fn borrow(&self) -> &RawInternalKey { RawInternalKey::from_bytes(&self.0) }
+}
+/// Format `(uk, !ts)` onto a stack buffer (≤248 B user key, zero heap alloc) and pass `&RawInternalKey` to `f`.
+#[inline]
+pub fn with_internal_key<R>(uk: &[u8], ts: Lsn, f: impl FnOnce(&RawInternalKey) -> R) -> R {
+    let total = uk.len() + 8;
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..uk.len()].copy_from_slice(uk);
+        buf[uk.len()..total].copy_from_slice(&(!ts).to_be_bytes());
+        f(RawInternalKey::from_bytes(&buf[..total]))
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(uk);
+        buf.extend_from_slice(&(!ts).to_be_bytes());
+        f(RawInternalKey::from_bytes(&buf))
+    }
+}
 impl InternalKey {
     def_fns! {
         #[inline] pub fn new(uk: &[u8], ts: Lsn) -> Self { Self(encode_mvcc_key(uk, ts)) }

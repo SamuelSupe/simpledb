@@ -16,7 +16,8 @@ macro_rules! define_db_errors {
             fn meta(&self) -> (u16, &'static str, u16, bool) {
                 match self { $( define_db_errors!(@p $v $( ( $ty ) )? $( { $( $fn ),* } )?) => ($e, $st, $h, $r), )* } }
             pub fn mysql_errno(&self) -> u16 { self.meta().0 } pub fn sql_state(&self) -> &'static str { self.meta().1 }
-            pub fn http_status(&self) -> u16 { self.meta().2 } pub fn is_retryable(&self) -> bool { self.meta().3 } } };
+            pub fn http_status(&self) -> u16 { self.meta().2 } pub fn is_retryable(&self) -> bool { self.meta().3 }
+            pub fn is_outcome_unknown(&self) -> bool { matches!(self, Self::CommitOutcomeUnknown(_)) } } };
     (@p $v:ident ( $ty:ty )) => { Self::$v(_) }; (@p $v:ident { $( $f:ident ),* }) => { Self::$v { .. } }; (@p $v:ident) => { Self::$v }; }
 define_db_errors! { SyntaxError(String) => ("SQL syntax error: {0}", 1064, "42000", 400, false),
 SemanticError(String) => ("semantic error: {0}", 1054, "42S22", 400, false),
@@ -47,6 +48,7 @@ TsoUnavailable(String) => ("global TSO unavailable: {0}", 1205, "HY000", 503, tr
 TransactionAborted(String) => ("distributed transaction aborted: {0}", 1205, "40001", 409, true),
 ReadOnly => ("server is read-only (cannot execute write on replica or read-only key)", 1290, "HY000", 403, false),
 WriterFenced => ("primary writer was fenced by a newer epoch", 1290, "HY000", 503, true),
+CommitOutcomeUnknown(String) => ("commit outcome unknown after write dispatch (verify via tx status or idempotency replay): {0}", 1180, "08007", 503, false),
 ServerBusy(String) => ("server busy (write backpressure or transient overload): {0}", 1205, "HY000", 503, true),
 ReplicaStale { local_lsn: u64, required_lsn: u64 } => ("replica stale: local LSN {local_lsn} < required LSN {required_lsn}", 1205, "HY000", 503, true),
 Unauthorized(String) => ("unauthorized: {0}", 1045, "28000", 401, false),

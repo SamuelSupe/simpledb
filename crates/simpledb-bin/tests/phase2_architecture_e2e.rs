@@ -50,7 +50,7 @@ async fn phase2_multi_ls_datanode_warm_failover_rto_under_500ms() {
     let dn = start_datanode(
         "127.0.0.1:0".parse().unwrap(), initial_shards, DataNodeOptions {
             node_id: "dn-phase2-e2e".into(), memory_limit_bytes: Some(512 << 20), cache_dir: Some(cache_dir.to_string_lossy().into()), l2_cache_bytes: 16 << 20,
-            auth_cfg: AuthConfig::default(), base_txn_cfg: TxnConfig::default(), tls: None, bg_runtime: None,
+            auth_cfg: AuthConfig::default(), base_txn_cfg: TxnConfig::default(), tls: None, bg_runtime: None, ..Default::default()
         },
     ).await.unwrap(); let cli = reqwest::Client::new(); let status: Value = cli.get(format!("{}/v1/datanode/status", dn.url())).send()
         .await.unwrap().json().await.unwrap();

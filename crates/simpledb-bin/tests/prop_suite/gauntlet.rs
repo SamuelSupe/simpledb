@@ -89,46 +89,13 @@ async fn etcd_large_restore_rolls_back_invisible_staging_before_next_version() {
     assert_eq!(catalog.list_all_tables().await.unwrap().len(), 130); fresh.ddl("recovery", &job, DdlAction::Finish).await.unwrap();
     fresh.leave("recovery").await.unwrap();
 }
-fn open_storage_cfg(dir: &TempDir) -> StorageConfig {
-    StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().to_string() }, group_commit_interval_ms: 1,
-        gc_grace_period_secs: 0,..StorageConfig::default()
-    }
-}
-fn datum_i64(v: &Value) -> i64 {
-    if let Some(i) = v.as_i64() { return i; }
-    if let Some(f) = v.as_f64() { return f.round() as i64; }
-    v.as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
-}
-struct MiniCluster { _dirs: Vec<TempDir>, primaries: Vec<RunningNode>, router: RunningRouter, client: Client }
+use crate::common::{DistCluster, DistClusterOpts, datum_i64, local_cfg};
+fn open_storage_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
+struct MiniCluster;
 impl MiniCluster {
-    async fn start(async_commit: bool, admin_token: Option<String>) -> Self {
-        let (mut dirs, mut primaries, mut specs) = (Vec::new(), Vec::new(), Vec::new());
-        let auth = AuthConfig { admin_token: admin_token.clone(),..AuthConfig::default() }; for i in 1..=3 {
-            let cid = format!("cell-{i}"); let dir = tempfile::tempdir().unwrap();
-            let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_storage_cfg(&dir), TxnConfig::default(), auth.clone()).await
-            .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(dir);
-        }
-        let dcfg = DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit, lock_ttl_ms: 2_000,..DistributedConfig::default() };
-        let router = start_router_node_with_options(
-            "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(),
-            vec![], RouterOptions { default_cell_id: Some(specs[0].0.clone()), distributed: Some(dcfg), admin_token,..RouterOptions::default() },
-        ).await.unwrap(); for (cid, url) in specs.into_iter().skip(1) { router.state.directory.upsert_cell(cid, url, vec![]); }
-        tokio::time::sleep(Duration::from_millis(30)).await; Self { _dirs: dirs, primaries, router, client: Client::builder().no_gzip().no_zstd().build().unwrap() }
+    async fn start(async_commit: bool, admin_token: Option<String>) -> DistCluster {
+        DistCluster::start_with(DistClusterOpts { async_commit, admin_token, lock_ttl_ms: 2_000, settle_ms: 30, ..Default::default() }).await
     }
-    async fn query(&self, sql: &str) -> Value {
-        let r = self.client.post(format!("{}/v1/query", self.router.url())).json(&json!({ "sql": sql })).send().await.unwrap();
-        let st = r.status().as_u16(); let txt = r.text().await.unwrap(); assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {txt}"); serde_json::from_str(&txt).unwrap()
-    }
-    async fn query_raw(&self, sql: &str) -> (u16, Value) {
-        let r = self.client.post(format!("{}/v1/query", self.router.url())).json(&json!({ "sql": sql })).send().await.unwrap();
-        (r.status().as_u16(), r.json().await.unwrap())
-    }
-    async fn tx_batch(&self, stmts: Value) -> (u16, Value) {
-        let r = self.client.post(format!("{}/v1/tx/batch", self.router.url())).json(&json!({ "statements": stmts })).send().await.unwrap();
-        (r.status().as_u16(), r.json().await.unwrap())
-    }
-    async fn shutdown(self) { self.router.shutdown().await; for p in self.primaries { p.shutdown().await; } }
 }
 // ===========================================================================
 // BUG-V20-1: GlobalCatalogCache atomic snapshot (zero blackout + O(1) skip)

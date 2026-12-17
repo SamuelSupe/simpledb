@@ -2,9 +2,9 @@ use crate::server::{AppState, NodeRuntime, build_node_runtime_with_resources};
 use crate::tls::{build_http_client, wait_shutdown};
 use crate::{busy_err, skip_interval, with_bearer};
 use serde_json::json;
-use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, ObjectStoreConfig, StorageConfig};
+use simpledb_common::config::{ClientTlsConfig, CoordinatorConfig, HaConfig, StorageConfig};
 use simpledb_common::{DbResult, NodeRole};
-use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, ObjectStoreSstRefTracker, PrimaryStorage, SstRefTracker, StorageEngine, StorageRuntimeHooks, build_lease_backend};
+use simpledb_storage::{ClaimedLease, LeaseBackend, LeaseWatchEvent, PrimaryStorage, StorageEngine, StorageRuntimeHooks, build_lease_backend};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
@@ -123,12 +123,9 @@ afns! {
                 Ok(p) => p, Err(e) => { tracing::error!("HA promotion PrimaryStorage::open failed: {e}"); return false; }
             }
         }; if *sd.borrow() { abort_primary(&primary, &coord, &lease).await; return true; }
-        let tracker: Option<Arc<dyn SstRefTracker>> = if matches!(cfg.object_store, ObjectStoreConfig::Memory) {
-            state.sst_refs.clone().map(|t| t as Arc<dyn SstRefTracker>)
-        } else {
-            Some(ObjectStoreSstRefTracker::new(primary.object_store_client()))
-        };
-        if let Some(t) = tracker { primary.set_sst_ref_tracker(state.cell_id.clone(), t); }
+        if let Some(t) = crate::datanode::build_sst_ref_tracker(&cfg, &primary, state.sst_refs.as_ref()) {
+            primary.set_sst_ref_tracker(state.cell_id.clone(), t);
+        }
         let new_ep = lease.record.writer_epoch;
         let new_rt = match build_node_runtime_with_resources(state.cell_id.clone(), NodeRole::Primary, primary.clone(), Some(primary.clone()), None, &cfg, state.txn_cfg.clone(), state.runtime_hooks.mem_budget.clone(), state.shared_sql_plans.clone()).await {
             Ok(rt) => rt,
@@ -215,7 +212,38 @@ fns! {
             let Some(coord) = connect_lease_until_shutdown(&state.storage_cfg, &mut sd).await else { return }; let ttl_ms = ha.lease_ttl_ms.max(600);
             let (ttl, mut tk) = (Duration::from_millis(ttl_ms), skip_interval(Duration::from_millis((ttl_ms / 4).clamp(100, 500))));
             let mut rx = coord.subscribe_failover_trigger(sd.clone()).await.ok().flatten();
-            let (mut last_key, mut last_prog) = (None::<(u64, u64)>, Instant::now()); while !*sd.borrow() && state.role() != NodeRole::Primary {
+            // M1.3: On all-replica managed boot, if no leader has claimed this LS yet, preferred primary
+            // claims immediately while non-preferred waits `preferred_wait_ms` before competing.
+            // If a leader is already active (e.g. old primary restarting with the exact same command),
+            // stay as Replica and follow seamlessly without ever failing startup!
+            let (mut last_key, mut last_prog) = (None::<(u64, u64)>, Instant::now());
+            if let Ok(initial) = coord.read_lease().await {
+                match initial {
+                    Some(l) => { last_key = Some((l.term, l.lease_seq)); }
+                    None => {
+                        if ha.preferred_wait_ms > 0 {
+                            let wait = Duration::from_millis(ha.preferred_wait_ms.min(ttl_ms.saturating_sub(200)));
+                            tokio::select! {
+                                _ = wait_shutdown(&mut sd) => return,
+                                ev = recv_failover(&mut rx) => {
+                                    if let Some(LeaseWatchEvent::Updated(r)) = ev {
+                                        last_key = Some((r.term, r.lease_seq));
+                                    }
+                                }
+                                _ = tokio::time::sleep(wait) => {}
+                            }
+                        }
+                        if !*sd.borrow() && state.role() != NodeRole::Primary && last_key.is_none()
+                            && matches!(coord.read_lease().await, Ok(None))
+                            && try_promote_standby(&state, &ha, &adv, coord.clone(), (None, ttl_ms), &f_stop, &sd).await
+                        {
+                            return;
+                        }
+                        last_prog = Instant::now();
+                    }
+                }
+            }
+            while !*sd.borrow() && state.role() != NodeRole::Primary {
                 let imm = tokio::select! {
                     _ = wait_shutdown(&mut sd) => break, ev = recv_failover(&mut rx) => match ev {
                         Some(LeaseWatchEvent::ExpiredOrDeleted) => true,

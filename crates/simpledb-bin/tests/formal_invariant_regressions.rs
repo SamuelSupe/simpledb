@@ -1,39 +1,14 @@
 //! End-to-end regression tests for disproved SQL, distributed planning, functional index,
 //! trigger, script timeout, and cmp_sql total-preorder implicit invariants.
+mod common;
+use common::{make_sql_env, mk_col, mk_schema, qopts};
 use std::cmp::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use simpledb_catalog::{CatalogManager, ColumnDef, GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog, PartitionSpec, TableSchema, TenantRegistry};
+use simpledb_catalog::{GlobalCatalogCache, GlobalTableMeta, MemoryGlobalCatalog, PartitionSpec};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::jsonb::Jsonb;
-use simpledb_common::{Collation, DataType, Datum, DbError, TenantContext};
+use simpledb_common::{Collation, DataType, Datum, DbError};
 use simpledb_sql::dist_plan::{DistributedPlan, plan_distributed_sql, route_row};
-use simpledb_sql::{QueryRequestOpts, SqlEngine};
-use simpledb_storage::PrimaryStorage;
-use simpledb_txn::TxnManager;
-fn mk_col(col_id: u16, name: &str, data_type: DataType, collation: Collation) -> ColumnDef {
-    ColumnDef {
-        col_id, name: name.into(), data_type, declared_type: None, nullable: false, default_expr_sql: None, on_update_precision: None, auto_increment: false,
-        generated: None, collation,
-    }
-}
-fn mk_schema(table_id: u32, name: &str, columns: Vec<ColumnDef>, pk: Vec<String>, partition: Option<PartitionSpec>) -> TableSchema {
-    TableSchema {
-        default_collation: Collation::Utf8mb4Bin, table_id, db_id: 1, name: name.into(),
-        next_col_id: (columns.len() as u16) + 1, columns, primary_key: pk, has_implicit_rowid: false,
-        indexes: vec![], foreign_keys: vec![], check_constraints: vec![], has_inbound_fks: false,
-        has_triggers: false, next_index_id: 1, blob_inline_threshold_bytes: 4096, partition, schema_version: 1, partition_group: None,
-    }
-}
-async fn make_sql_env() -> (Arc<PrimaryStorage>, Arc<TxnManager>, Arc<CatalogManager>, Arc<TenantRegistry>, Arc<SqlEngine>, TenantContext) {
-    let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1,..StorageConfig::default() };
-    let storage = PrimaryStorage::open(cfg).await.unwrap(); let tenants = TenantRegistry::new(storage.clone());
-    tenants.bootstrap().await.unwrap(); let catalog = CatalogManager::new(storage.clone());
-    let txn = TxnManager::new("inv-reg", TxnConfig::default(), storage.clone());
-    let sql = SqlEngine::new(storage.clone(), txn.clone(), catalog.clone(), tenants.clone(), 10_000, 64 * 1024 * 1024);
-    (storage, txn, catalog, tenants, sql, TenantContext::default_tenant())
-}
-fn qopts() -> QueryRequestOpts { QueryRequestOpts::default() }
 /// INV-1.4 / BUG-105 Transitivity Counterexample:
 /// Witness triple `(Jsonb(true), Int64(1), Jsonb(-5))` MUST satisfy strict total-preorder
 /// transitivity under `Datum::cmp_sql`, never panic `slice::sort_by`, and agree between

@@ -1,8 +1,32 @@
 use super::*;
 use crate::wal_archive::{Archive, MAX_ENTRY_BYTES, MAX_VOTER_ENTRY_BYTES, PAGE};
-use crate::wal_voter::Group;
+use crate::wal_voter::{Group, VolumeAnchor};
 use serde::{Deserialize, Serialize};
-def_struct! { #[derive(Serialize, Deserialize)] struct Active { epoch: u64, members: [u128; 3] } }
+def_struct! {
+    #[derive(Serialize, Deserialize)]
+    struct Active {
+        epoch: u64,
+        members: [u128; 3],
+        #[serde(default)] anchors: Option<[VolumeAnchor; 3]>,
+        #[serde(default)] max_anchored_seq: u64,
+    }
+}
+fn merge_anchors(a: Option<[VolumeAnchor; 3]>, b: Option<[VolumeAnchor; 3]>) -> Option<[VolumeAnchor; 3]> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (Some(mut x), Some(y)) => {
+            for (s, o) in x.iter_mut().zip(y) {
+                if s.volume_id == 0 { s.volume_id = o.volume_id; }
+                if s.disk_binding == 0 { s.disk_binding = o.disk_binding; }
+                s.min_promised_epoch = s.min_promised_epoch.max(o.min_promised_epoch);
+                s.min_synced_seq = s.min_synced_seq.max(o.min_synced_seq);
+                s.min_indexed_seq = s.min_indexed_seq.max(o.min_indexed_seq);
+            }
+            Some(x)
+        }
+    }
+}
 def_fns! { pub(super) fn classify(e: E) -> Cpe { pick!(let E::WriterFenced = e => Cpe::AlreadyExists; Cpe::Other(e)) } }
 impl EtcdMetadataBackend {
     def_fns! {
@@ -20,9 +44,14 @@ impl EtcdMetadataBackend {
             if !g.stage(ep, seq, b.clone()).map_err(classify)? {
                 self.flush_voters().await.map_err(classify)?; bail_if!(!g.stage(ep, seq, b).map_err(classify)?, Cpe::AlreadyExists);
             }
-            // BUG-139: transient confirm timeout MUST be retryable (`Other`), NOT `AlreadyExists`.
+            // M0.1: Once staged to voters, >=1 voter may persist this batch; any confirm error or
+            // timeout leaves the commit fate indeterminate (CommitOutcomeUnknown, never blind retry).
             let r = tokio::time::timeout(ms(self.cfg.request_timeout_ms.max(3_000)), g.confirm(seq)).await;
-            r.map_err(|_| Cpe::Other(sto(format!("WAL voter confirm timeout at {seq}"))))?.map_err(classify)
+            match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(Cpe::Other(E::CommitOutcomeUnknown(format!("WAL voter confirm outcome unknown at epoch {ep} seq {seq}: {err}")))),
+                Err(_) => Err(Cpe::Other(E::CommitOutcomeUnknown(format!("WAL voter confirm timeout at epoch {ep} seq {seq}")))),
+            }
         }
         pub(super) async fn checkpoint_voters(&self, ep: u64) -> R<()> {
             let g = some_or!(self.voters.get() => return Ok(())); bail_if!(g.epoch() != ep, E::WriterFenced);
@@ -31,7 +60,7 @@ impl EtcdMetadataBackend {
             // An empty prefix, a concurrent flush or a reconciled write still
             // needs its own epoch-checked transaction.
             ret_if!(self.publish_confirmed(g, rev).await?, Ok(()));
-            self.txn_fenced(vec![self.cmp_ep(ep)], vec![put_op(self.keys.rt(), rev.to_string())], "WAL publication barrier").await
+            self.txn_fenced(self.cmp_ep_and_lease(ep), vec![put_op(self.keys.rt(), rev.to_string())], "WAL publication barrier").await
         }
         pub(super) async fn wait_voter_index(&self) -> R<()> {
             let snap = self.get(self.keys.voters(), None, "inspect voter mode").await?; ret_if!(snap.kvs().is_empty(), Ok(()));
@@ -45,15 +74,24 @@ impl EtcdMetadataBackend {
             }; tokio::time::timeout(Duration::from_secs(10), wait).await.map_err(|_| sto("PITR requires active voter WAL to be indexed"))?
         }
         pub(super) async fn recover_voters(&self, ep: u64, lid: Option<i64>) -> R<()> {
-        let (cfg, en) = some_or!(self.voter_config.get() => return Ok(())); let act = self.get(self.keys.voters(), None, "voter epoch").await?;
+        let (cfg, en) = some_or!(self.voter_config.get() => return Ok(()));
+        let (act, anc_resp) = get_pair(&self.client, self.keys.voters(), self.keys.anchors(), "voter epoch+anchors").await?;
         let prev = kv_json::<Active>(&act)?; ret_if!(!en && prev.is_none(), Ok(()));
+        let prev_anchors = merge_anchors(prev.as_ref().and_then(|a| a.anchors), kv_json::<[VolumeAnchor; 3]>(&anc_resp)?);
         let cid = act.header().ok_or_else(|| sto("no cluster identity"))?.cluster_id();
         let head = self.metadata_heads().await?.ok_or(E::WriterFenced)?.1;
         let (pep, mems) = (prev.as_ref().map_or(0, |a| a.epoch), prev.map(|a| a.members)); let scope = format!("{cid}:{}", self.keys.0);
-        let (g, tail) = Group::prepare(cfg, scope, ep, pep, head, mems).await?; self.index_pages(&g, head, &tail, &[], None).await?;
+        let (g, tail) = Group::prepare_anchored(cfg, scope, ep, pep, head, mems, prev_anchors).await?;
+        self.index_pages(&g, head, &tail, &[], None).await?;
         let mut checks = vec![self.cmp_ep(ep)]; when!(let Some(id) = lid => checks.push(cmp_lease(self.keys.claim(), id)));
-        let op = if *en { put_op(self.keys.voters(), enc_vec(&Active { epoch: ep, members: g.members })?) } else { TxnOp::delete(self.keys.voters(), None) };
-        self.txn_fenced(checks, vec![op], "activate voters").await?; if *en {
+        let anchors_now = g.snapshot_anchors();
+        let ops = if *en {
+            vec![
+                put_op(self.keys.voters(), enc_vec(&Active { epoch: ep, members: g.members, anchors: Some(anchors_now), max_anchored_seq: g.indexed() })?),
+                put_op(self.keys.anchors(), enc_vec(&anchors_now)?),
+            ]
+        } else { vec![TxnOp::delete(self.keys.voters(), None), TxnOp::delete(self.keys.anchors(), None)] };
+        self.txn_fenced(checks, ops, "activate voters").await?; if *en {
             let o = GetOptions::new().with_range(self.keys.pend(u64::MAX)).with_limit(1).with_keys_only();
             let old = self.get(self.keys.pend(0), Some(o), "oldest pending WAL").await?; let floor = match old.kvs().first() {
                 Some(kv) => std::str::from_utf8(kv.key()).ok().and_then(|s| s.rsplit('/').next()?.parse().ok())
@@ -66,7 +104,7 @@ impl EtcdMetadataBackend {
     async fn index_pages(&self, g: &Group, base: u64, data: &[B], packed: &[Wref], barrier: Option<i64>) -> R<bool> {
         let mut off = 0; while off < data.len() {
             let arch = off < packed.len(); let stop = pick!(arch => packed.len() ; data.len());
-            let (mut cmps, mut ops, mut es) = (vec![self.cmp_ep(g.epoch())], vec![], vec![]); let (mut bytes, mut head) = (0usize, vec![]);
+            let (mut cmps, mut ops, mut es) = (self.cmp_ep_and_lease(g.epoch()), vec![], vec![]); let (mut bytes, mut head) = (0usize, vec![]);
             let mut uploaded_orphans = Vec::new(); for raw in data[off..stop].iter().take(PAGE) {
                 brk_if!(!arch && !es.is_empty() && bytes + raw.len() > 1 << 20); let seq = base + off as u64 + es.len() as u64 + 1;
                 let (r, inline_etcd) = if arch { (packed[off + es.len()].clone(), false) } else {
@@ -86,7 +124,9 @@ impl EtcdMetadataBackend {
                 when!(inline_etcd => ops.push(put_op(pay, raw.to_vec()))); ops.push(put_op(key, head.clone()));
                 bytes += if inline_etcd { raw.len() } else { head.len() }; es.push(r);
             }
-            ops.push(self.wal_head_put(es.last().map_or(base, |r| r.wal_seq), head)); let last = barrier.filter(|_| off + es.len() == data.len());
+            ops.push(self.wal_head_put(es.last().map_or(base, |r| r.wal_seq), head));
+            ops.push(put_op(self.keys.anchors(), enc_vec(&g.snapshot_anchors())?));
+            let last = barrier.filter(|_| off + es.len() == data.len());
             when!(let Some(rev) = last => ops.push(put_op(self.keys.rt(), rev.to_string()))); let txn = Txn::new().when(cmps).and_then(ops)
                 .or_else([get_op(self.keys.ep()), get_op(self.keys.wh())]);
             let resp = self.txn(txn, "index voter prefix").await?;

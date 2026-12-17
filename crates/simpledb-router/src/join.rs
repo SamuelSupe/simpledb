@@ -36,10 +36,15 @@ impl Input {
     ) -> DbResult<(Self, bool)> {
         let pruned = prune_placements_for_filters(&meta.schema, scan.alias(), scan.filters())?;
         let mut seen_cids = HashSet::new();
-        let mut cells = Vec::new();
+        let mut cells: Vec<Cell> = Vec::new();
         let mut has_staged_puts = false;
+        let mut non_interleaved = true;
         for pl in pruned {
-            if !seen_cids.insert(pl.cell_id.clone()) { continue; }
+            if cells.last().is_some_and(|c| c.id == pl.cell_id) { continue; }
+            if !seen_cids.insert(pl.cell_id.clone()) {
+                non_interleaved = false;
+                continue;
+            }
             let id = pl.cell_id;
             let (mut changed, mut puts) = (HashSet::new(), Vec::new()); if let Some(staged) = staged {
                 for m in DistributedRuntime::collect_overlay(staged, &meta.db_name, &meta.schema.name, &id) {
@@ -50,9 +55,10 @@ impl Input {
             }
             cells.push(Cell { id, changed, puts });
         }
+        let can_early_stop = !has_staged_puts && non_interleaved;
         let (tx, rx) = mpsc::channel::<DbResult<Vec<Row>>>(16); let (rt, meta, scan) = (rt.clone(), Arc::new(meta.clone()), Arc::new(scan));
         let driver = tokio::spawn(async move {
-            if sequential {
+            if sequential && can_early_stop {
                 for cell in cells {
                     if tx.is_closed() { break; }
                     if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await {
@@ -66,7 +72,7 @@ impl Input {
                     async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.send(Err(e)).await; } }
                 })).buffer_unordered(conc); while futs.next().await.is_some() { if tx.is_closed() { break; } }
             }
-        }); Ok((Self { rx, _driver: AbortOnDrop(driver) }, has_staged_puts))
+        }); Ok((Self { rx, _driver: AbortOnDrop(driver) }, can_early_stop))
     }
     async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
         match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r)), Some(Err(e)) => Err(e), None => Ok(None) }
@@ -271,24 +277,21 @@ impl DistributedRuntime {
             let (out, colls) = op.finish()?;
             return Ok((out, colls, hidden_order));
         }
-        // When probing an in-memory build in RANGE-partitioned single-column unique PK ascending order
-        // matching the leading ORDER BY key (with LIMIT and no DISTINCT), stream probe cells sequentially
-        // in partition order and cancel remaining scans as soon as `offset + limit` output rows are emitted.
+        // BUG-T6: Only enable ordered early-stop when the planner verified the leading ORDER BY
+        // matches the left RANGE-partitioned single-col binary/numeric PK ASC without alias
+        // shadowing or right-table ambiguity, AND left's pruned Cells are non-interleaved.
         let ordered_early_stop = spill.is_none()
             && !sl.distinct
             && sl.limit.is_some()
+            && sl.order_by_safe_part
+            && sl.order_by_safe_pk
             && left.schema.primary_key.len() == 1
             && left.schema.partition.as_ref().is_some_and(|spec| {
                 matches!(&spec.strategy, PartitionStrategy::Range { column, .. }
                     if column.eq_ignore_ascii_case(&left.schema.primary_key[0]))
-            })
-            && sl.order_by.first().is_some_and(|(col_name, desc)| {
-                !*desc && (col_name.eq_ignore_ascii_case(&left.schema.primary_key[0])
-                    || col_name.eq_ignore_ascii_case(&format!("{la}.{}", left.schema.primary_key[0])))
-            })
-            && sl.nulls_first.first().copied().flatten() != Some(false);
-        let (mut probe, left_has_staged_puts) = Input::new(self, left, left_scan, ts, pref, staged, ordered_early_stop)?;
-        if ordered_early_stop && !left_has_staged_puts && let Some(lim) = sl.limit {
+            });
+        let (mut probe, can_early_stop) = Input::new(self, left, left_scan, ts, pref, staged, ordered_early_stop)?;
+        if ordered_early_stop && can_early_stop && let Some(lim) = sl.limit {
             op.set_ordered_cap(lim.saturating_add(sl.offset));
         }
         if let Some(mut files) = spill {

@@ -139,12 +139,14 @@ impl SstSeq {
 const COMPACT_PREFETCH_BLOCKS: usize = 4;
 struct CursorPrefetch {
     bypass_cache: bool,
+    seq_blocks: u16,
     queue: std::collections::VecDeque<(usize, tokio::task::JoinHandle<R<Arc<Db>>>)>,
 }
 impl CursorPrefetch {
-    fn normal() -> Self { Self { bypass_cache: false, queue: std::collections::VecDeque::new() } }
-    fn bypass() -> Self { Self { bypass_cache: true, queue: std::collections::VecDeque::new() } }
+    fn normal() -> Self { Self { bypass_cache: false, seq_blocks: 0, queue: std::collections::VecDeque::new() } }
+    fn bypass() -> Self { Self { bypass_cache: true, seq_blocks: 0, queue: std::collections::VecDeque::new() } }
     fn clear(&mut self) {
+        self.seq_blocks = 0;
         for (_, h) in self.queue.drain(..) { h.abort(); }
     }
 }
@@ -174,15 +176,24 @@ impl SstCursor {
         /// R1: Jump forward to the first visible entry with `user_key >= target`, using galloping
         /// search within the loaded block and index binary-search across SST blocks/files.
         pub async fn seek_ge(&mut self, target: &[u8], ts: Lsn) -> R<(bool, u64)> {
-            if self.3.as_deref().is_some_and(|e| target >= e) {
+            let past_end = self.3.as_deref().is_some_and(|e| target >= e)
+                || self.6.as_ref().and_then(|t| t.5.as_ref()).is_some_and(|(_, e)| target >= e.as_ref());
+            if past_end {
                 self.7.clear();
                 (self.4, self.0, self.6) = (None, None, None);
                 return Ok((false, 0));
             }
             let mut blocks_skipped = 0u64;
             if let Some(ref blk) = self.4 && self.5 < blk.entries.len() {
-                if decode_mvcc_key(&blk.entries[self.5].0).is_ok_and(|(uk, kts)| uk >= target && kts <= ts) {
-                    return Ok((true, 0));
+                if let Ok((uk, kts)) = decode_mvcc_key(&blk.entries[self.5].0) && uk >= target {
+                    if self.3.as_deref().is_some_and(|e| uk >= e) {
+                        self.7.clear();
+                        (self.4, self.0, self.6) = (None, None, None);
+                        return Ok((false, 0));
+                    }
+                    if kts <= ts {
+                        return Ok((true, 0));
+                    }
                 }
                 let in_cur_blk = blk.entries.last().is_some_and(|(lk, _)| !cmp_ik(lk, target, u64::MAX).is_lt());
                 if in_cur_blk {
@@ -235,15 +246,28 @@ impl SstCursor {
             self.0 = Some(r);
         }
         fn schedule_prefetch(&mut self) {
-            if !self.7.bypass_cache { return; }
+            let max_depth = if self.7.bypass_cache || self.7.seq_blocks >= 6 {
+                COMPACT_PREFETCH_BLOCKS
+            } else if self.7.seq_blocks >= 2 {
+                2
+            } else {
+                return;
+            };
             let Some(ref r) = self.0 else { return; };
             let next_to_spawn = self.7.queue.back().map_or(self.1, |(idx, _)| idx + 1);
             let mut bi = next_to_spawn;
-            while self.7.queue.len() < COMPACT_PREFETCH_BLOCKS {
+            while self.7.queue.len() < max_depth {
                 let Some(bm) = r.0.index.get(bi).cloned() else { break; };
                 if let Some(ref e) = self.3 && !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() { break; }
-                let (sfm, st, ca) = (r.0.clone(), r.1.clone(), r.2.clone());
-                let h = tokio::spawn(async move { sfm.read_block_bypass(&st, &ca, &bm).await });
+                // For normal cache-backed scans, skip spawning a task if the block is already hot in L1.
+                if !self.7.bypass_cache && r.2.has_l1_block(Bck { sst_id: r.0.sst_id_num, offset: bm.offset }) {
+                    break;
+                }
+                let (sfm, st, ca, bypass) = (r.0.clone(), r.1.clone(), r.2.clone(), self.7.bypass_cache);
+                let h = tokio::spawn(async move {
+                    if bypass { sfm.read_block_bypass(&st, &ca, &bm).await }
+                    else { sfm.read_block(&st, &ca, &bm, None).await.map(|(d, _)| d) }
+                });
                 self.7.queue.push_back((bi, h));
                 bi += 1;
             }
@@ -254,24 +278,23 @@ impl SstCursor {
                     when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => self.7.clear(); (self.0, self.6) = (None, None); return Ok(false));
                     let cur_bi = self.1;
                     self.1 += 1;
-                    let dec = if self.7.bypass_cache {
-                        let prefetched = if self.7.queue.front().is_some_and(|(idx, _)| *idx == cur_bi) {
-                            self.7.queue.pop_front().map(|(_, h)| h)
-                        } else {
-                            self.7.clear();
-                            None
-                        };
-                        self.schedule_prefetch();
-                        match prefetched {
-                            Some(h) => h.await.map_err(|e| int_err(format!("sst prefetch task: {e}")))??,
-                            None => {
-                                let r = self.0.as_ref().unwrap();
-                                r.0.read_block_bypass(&r.1, &r.2, &bm).await?
-                            }
-                        }
+                    self.7.seq_blocks = self.7.seq_blocks.saturating_add(1);
+                    let prefetched = if self.7.queue.front().is_some_and(|(idx, _)| *idx == cur_bi) {
+                        self.7.queue.pop_front().map(|(_, h)| h)
                     } else {
-                        let r = self.0.as_ref().unwrap();
-                        r.0.read_block(&r.1, &r.2, &bm, None).await?.0
+                        if !self.7.queue.is_empty() {
+                            for (_, h) in self.7.queue.drain(..) { h.abort(); }
+                        }
+                        None
+                    };
+                    self.schedule_prefetch();
+                    let dec = match prefetched {
+                        Some(h) => h.await.map_err(|e| int_err(format!("sst prefetch task: {e}")))??,
+                        None => {
+                            let r = self.0.as_ref().unwrap();
+                            if self.7.bypass_cache { r.0.read_block_bypass(&r.1, &r.2, &bm).await? }
+                            else { r.0.read_block(&r.1, &r.2, &bm, None).await?.0 }
+                        }
                     };
                     self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt())); self.4 = Some(dec);
                     return Ok(true);

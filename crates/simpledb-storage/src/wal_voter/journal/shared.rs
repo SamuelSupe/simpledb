@@ -62,7 +62,9 @@ impl SharedJournal {
         let mut replies = Vec::with_capacity(jobs.len()); for (port, batch, done) in jobs.drain(..) {
             let mut reply = Reply::Rejected; for frame in batch {
                 let (req, verified) = (frame.request, frame.verified); let mutated;
-                (reply, mutated) = self.state.apply_verified(port, &req, verified)?; if matches!(reply, Reply::Gap | Reply::Rejected) { break; }
+                (reply, mutated) = self.state.apply_verified(port, &req, verified)?;
+                if let Reply::Promised { ref mut proof, .. } = reply { proof.disk_binding = self.disk_binding; }
+                if matches!(reply, Reply::Gap | Reply::Rejected) { break; }
                 if mutated { append_record(&mut data, &(port, req))?; changed.insert(port); }
             }
             replies.push((done, reply));

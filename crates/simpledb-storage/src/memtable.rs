@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use crossbeam_skiplist::SkipMap;
 use parking_lot::Mutex;
-use simpledb_common::codec::{InternalKey as Ik, NS_TENANT, TENANT_NS_DATA, decode_mvcc_key, extract_tenant_id};
+use simpledb_common::codec::{InternalKey as Ik, NS_TENANT, TENANT_NS_DATA, decode_mvcc_key, extract_tenant_id, with_internal_key};
 use simpledb_common::{TenantId as Tid, config::StorageConfig, fnv1a_64, splitmix64};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Bound;
@@ -57,7 +57,8 @@ impl MemTable {
         }
         pub fn get_visible(&self, uk: &[u8], ts: Lsn) -> Option<(Lsn, Ev)> {
             ret_if!(self.filter_slot(uk).is_some_and(|(w, m)| w.load(ACQ) & m != m), None);
-            let e = self.0.lower_bound(Bound::Included(&Ik::new(uk, ts)))?; let (ek, kts) = decode_mvcc_key(e.key().as_bytes()).ok()?;
+            let e = with_internal_key(uk, ts, |k| self.0.lower_bound(Bound::Included(k)))?;
+            let (ek, kts) = decode_mvcc_key(e.key().as_bytes()).ok()?;
             (ek == uk).then(|| (kts, e.value().clone()))
         }
         pub fn count_visible_sorted(&self, ks: &[B], ts: Lsn, skip: impl FnMut(&[u8], Lsn) -> bool) -> u64 {
@@ -131,12 +132,17 @@ impl MemTable {
         ret_if!(s >= e, Ok((0, 0)));
         let (mut visited, mut jumps) = (0u64, 0u64);
         let mut seek_buf = Vec::with_capacity(64);
-        let mut cur = self.0.lower_bound(Bound::Included(&Ik::new(s, u64::MAX)));
+        let mut cur = with_internal_key(s, u64::MAX, |k| self.0.lower_bound(Bound::Included(k)));
         while let Some(en) = cur {
             let raw = &en.key().0; let (uk, kts) = ok_or!(decode_mvcc_key(raw) => { cur = en.next(); continue }); brk_if!(uk >= e);
             visited += 1;
             if kts > ts {
-                let t = Ik::new(uk, ts); cur = match en.next() { Some(n) if n.key() < &t => self.0.lower_bound(Bound::Included(&t)), o => o };
+                cur = match en.next() {
+                    Some(n) if simpledb_common::codec::cmp_internal_key_parts(n.key().as_bytes(), uk, ts).is_lt() => {
+                        with_internal_key(uk, ts, |k| self.0.lower_bound(Bound::Included(k)))
+                    }
+                    o => o,
+                };
                 continue;
             }
             if !skip(uk, kts) {
@@ -145,13 +151,16 @@ impl MemTable {
                     crate::VisitAction::SeekTo if !seek_buf.is_empty() && seek_buf.as_slice() > uk => {
                         jumps += 1;
                         if seek_buf.as_slice() >= e { break; }
-                        cur = self.0.lower_bound(Bound::Included(&Ik::new(&seek_buf, u64::MAX)));
+                        cur = with_internal_key(&seek_buf, u64::MAX, |k| self.0.lower_bound(Bound::Included(k)));
                         continue;
                     }
                     _ => {}
                 }
             }
-            cur = match en.next() { Some(n) if n.key().user_key() == uk => { self.0.lower_bound(Bound::Excluded(&Ik::new(uk, 0))) } o => o };
+            cur = match en.next() {
+                Some(n) if n.key().user_key() == uk => with_internal_key(uk, 0, |k| self.0.lower_bound(Bound::Excluded(k))),
+                o => o,
+            };
         }
         Ok((visited, jumps))
     }
@@ -258,11 +267,11 @@ impl MemRevCursor {
             when!(b < self.2.as_ref() => self.2 = B::copy_from_slice(b));
         }
         when!(let Some(it) = self.4.pop_front() => return Some(it)); when!(self.5 || self.2 <= self.1 => self.5 = true; return None);
-        let mut cur = self.0.0.upper_bound(Bound::Excluded(&Ik::new(&self.2, u64::MAX))); let mut cap = false; while let Some(e) = cur {
+        let mut cur = with_internal_key(&self.2, u64::MAX, |k| self.0.0.upper_bound(Bound::Excluded(k))); let mut cap = false; while let Some(e) = cur {
             let raw = &e.key().0; let (uk, kts) = ok_or!(decode_mvcc_key(raw) => { cur = e.prev(); continue });
             brk_if!(uk < self.1.as_ref()); let ukb = raw.slice(..uk.len()); self.2 = ukb.clone(); let (vis, next) = match e.prev() {
                 Some(p) if p.key().user_key() == uk => (
-                    self.0.get_visible(uk, self.3), self.0.0.upper_bound(Bound::Excluded(&Ik::new(uk, u64::MAX))),
+                    self.0.get_visible(uk, self.3), with_internal_key(uk, u64::MAX, |k| self.0.0.upper_bound(Bound::Excluded(k))),
                 ), other => ((kts <= self.3).then(|| (kts, e.value().clone())), other),
             }; if let Some((bt, bv)) = vis { self.4.push_back((ukb, bt, bv)); when!(self.4.len() >= 64 => cap = true; break); }
             cur = next;

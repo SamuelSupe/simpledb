@@ -84,13 +84,33 @@ def_struct! {
         Arc<ObjectStoreMetrics>,
         Arc<AtomicBool>,
         moka::sync::Cache<String, Arc<crate::manifest::Manifest>>,
+        Operator,
+        bool,
     );
 }
 impl ObjectStoreClient {
     def_fns! {
         pub fn new(cfg: &Ocfg) -> R<Self> { Self::open(cfg, false) }
         pub(crate) fn uses_append_wal(&self) -> bool { self.1.is_some() }
-        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone()) }
+        pub fn with_conditional_put_disabled(&self) -> Self { Self(self.0.clone(), self.1.clone(), self.2.clone(), self.3.clone(), Arc::new(AtomicBool::new(true)), self.5.clone(), self.6.clone(), self.7) }
+        /// R2.4: Startup CAS probe for cloud object stores verifying `If-None-Match: *` is genuinely
+        /// enforced before trusting `ObjectStoreMetadataBackend` for fencing.
+        pub async fn verify_conditional_put_support(&self) -> R<()> {
+            ret_if!(!self.7, Ok(()));
+            let probe = format!(".smdb_probe/cas_{}", ulid::Ulid::new());
+            let data = B::from_static(b"cas-probe");
+            self.put_if_not_exists(&probe, data.clone()).await.map_err(|e| match e {
+                Cpe::AlreadyExists => sto(format!("unexpected probe collision on '{probe}'")),
+                Cpe::Other(err) => err,
+            })?;
+            let second = self.put_if_not_exists(&probe, data).await;
+            let _ = self.delete(&probe).await;
+            match second {
+                Err(Cpe::AlreadyExists) => Ok(()),
+                Ok(()) => Err(E::Unsupported("object store does not enforce conditional put (If-None-Match: *); cannot safely run ObjectStore coordination mode".into())),
+                Err(Cpe::Other(err)) => Err(err),
+            }
+        }
         pub(crate) fn get_cached_manifest(&self, path: &str) -> Option<Arc<crate::manifest::Manifest>> { self.5.get(path) }
         pub(crate) fn put_cached_manifest(&self, path: String, m: Arc<crate::manifest::Manifest>) { self.5.insert(path, m); }
         pub fn export_local_wal(root: &Path) -> R<()> { LocalWal::finish(root).map_err(|e| sto(format!("local append WAL: {e}"))) }
@@ -119,7 +139,9 @@ impl ObjectStoreClient {
         pub async fn delete(&self, path: &str) -> R<()> {
             self.3.deletes.fetch_add(1, RLX);
             if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { return wal_task(move || j.lock().delete(q)).await; }
-            match self.0.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
+            // R2.4: Use bounded, non-retrying `del_op` (`self.6`, 3s timeout, 0 retries) so a
+            // lease-expired old primary cannot have an in-flight S3 DELETE retry for 15-60s.
+            match self.6.delete(path).await { Ok(_) => Ok(()), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(op_err("delete", path, e)) }
         }
         pub(crate) fn open(cfg: &Ocfg, append: bool) -> R<Self> {
         let werr = |e: std::io::Error| sto(format!("local append WAL: {e}")); let append_wal = match cfg {
@@ -128,9 +150,11 @@ impl ObjectStoreClient {
                 return Err(sto("this volume requires local append WAL or offline wal-export"));
             }
             _ if append => return Err(sto("append WAL requires a private file:// volume")), _ => None,
-        }; let wrap = |r: opendal::Result<Operator>, k: &str| {
-            Ok(r.map_err(|e| sto(format!("opendal {k} init: {e}")))?
-                .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15))).layer(RetryLayer::new()))
+        }; let wrap = |r: opendal::Result<Operator>, k: &str| -> R<(Operator, Operator)> {
+            let base = r.map_err(|e| sto(format!("opendal {k} init: {e}")))?;
+            let op = base.clone().layer(TimeoutLayer::new().with_timeout(Duration::from_secs(15)).with_io_timeout(Duration::from_secs(15))).layer(RetryLayer::new());
+            let del_op = base.layer(TimeoutLayer::new().with_timeout(Duration::from_secs(3)).with_io_timeout(Duration::from_secs(3)));
+            Ok((op, del_op))
         };
         fn ne(o: &Option<String>) -> Option<&str> { o.as_deref().filter(|s| !s.is_empty()) }
         macro_rules! build_op {
@@ -139,7 +163,9 @@ impl ObjectStoreClient {
                 wrap(Operator::new(b), $k)?
             }};
         }
-        let mut local_root = None; let op = match cfg {
+        let mut local_root = None;
+        let is_remote = !matches!(cfg, Ocfg::Memory | Ocfg::LocalFs { .. });
+        let (op, del_op) = match cfg {
             Ocfg::Memory => wrap(Operator::new(Memory::default()), "memory")?, Ocfg::LocalFs { root } => {
                 std::fs::create_dir_all(root).map_err(|e| sto(format!("mkdir '{root}': {e}")))?; local_root = Some(Arc::new(PathBuf::from(root)));
                 wrap(Operator::new(Fs::default().root(root)), "fs")?
@@ -167,7 +193,7 @@ impl ObjectStoreClient {
                 build_op!(S3::default().bucket(&r.bucket).region("auto").endpoint(&ep), "r2",
                     r.prefix, (access_key_id, r.access_key_id), (secret_access_key, r.secret_access_key))
             }
-        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false)), moka::sync::Cache::new(256)))
+        }; Ok(Self(op, append_wal, local_root, Arc::new(ObjectStoreMetrics::default()), Arc::new(AtomicBool::new(false)), moka::sync::Cache::new(256), del_op, is_remote))
     }
     pub(crate) async fn put_wal(&self, wal: &crate::coord::WalEntryRef, data: B) -> Result<(), Cpe> {
         let j = some_or!(self.1.clone() => return self.put_if_not_exists(&wal.object_path, data).await);
@@ -230,7 +256,7 @@ impl ObjectStoreClient {
             bail_if!(is_fenced(), E::WriterFenced); when!(paced && next > tokio::time::Instant::now() => tokio::time::sleep_until(next).await);
             bail_if!(is_fenced(), E::WriterFenced); next = tokio::time::Instant::now() + ms(500);
             let ks: Vec<_> = c.iter().map(|&p| p.to_owned()).collect();
-            if batch && c.len() > 1 && self.0.delete_iter(ks).await.is_ok() { self.3.deletes.fetch_add(c.len() as u64, RLX); del += c.len(); } else {
+            if batch && c.len() > 1 && self.6.delete_iter(ks).await.is_ok() { self.3.deletes.fetch_add(c.len() as u64, RLX); del += c.len(); } else {
                 for p in c { bail_if!(is_fenced(), E::WriterFenced); del += usize::from(self.delete(p).await.is_ok()); }
             }
         }

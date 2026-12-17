@@ -20,7 +20,7 @@ use frame::{FOOTER, FrameRef, HEADER, footer, header};
 def_struct! {
     struct Pack { path: PathBuf, first: u64, frames: Vec<FrameRef>, modified: Option<u64> }
     pub(crate) struct LocalWal {
-        root: PathBuf, volume_lock: File, log: File, entries: BTreeMap<u64, B>, packs: BTreeMap<u64, Pack>, length: u64, failed: bool,
+        root: PathBuf, volume_lock: File, log: File, entries: BTreeMap<u64, B>, packs: BTreeMap<u64, Pack>, length: u64, failed: bool, max_legacy_obj_seq: u64,
     }
 }
 impl Pack {
@@ -103,12 +103,14 @@ impl LocalWal {
         }
         when!(!path.try_exists()? => fs::rename(&trans, &path)?; lock.sync_all()?); let log = active_opts().open(path)?;
         log.sync_all()?; lock.sync_all()?; let mut s = Self {
-            root: root.to_owned(), volume_lock: lock, log, entries: BTreeMap::new(), packs: BTreeMap::new(), length: 0, failed: false,
+            root: root.to_owned(), volume_lock: lock, log, entries: BTreeMap::new(), packs: BTreeMap::new(), length: 0, failed: false, max_legacy_obj_seq: 0,
         }; s.recover()?; Ok(s)
     }
     fn recover(&mut self) -> io::Result<()> {
         let dir = self.root.join(OBJECTS); for e in fs::read_dir(&dir)? {
-            let e = e?; let n = e.file_name(); let r = some_or!(n.to_string_lossy().strip_prefix(PACK_PFX).map(str::to_owned) => continue);
+            let e = e?; let n = e.file_name(); let ns = n.to_string_lossy();
+            if let Some(q) = parse_wal_seq(&ns) { self.max_legacy_obj_seq = self.max_legacy_obj_seq.max(q); continue; }
+            let r = some_or!(ns.strip_prefix(PACK_PFX).map(str::to_owned) => continue);
             let (f, l) = r.split_once('_').ok_or_else(|| inv("sealed WAL filename"))?;
             let first: u64 = f.parse().map_err(|_| inv("sealed WAL first sequence"))?;
             let last: u64 = l.parse().map_err(|_| inv("sealed WAL last sequence"))?;
@@ -170,12 +172,14 @@ impl LocalWal {
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0)); Ok(out)
     }
     pub(crate) fn append(&mut self, seq: u64, epoch: u64, data: B) -> io::Result<bool> {
-        self.check_ok()?; let dup = self.entries.contains_key(&seq) || self.pack_overlaps(seq, seq).is_some() || self.obj(seq).try_exists()?;
+        self.check_ok()?;
+        let has_obj = |q: u64| -> io::Result<bool> { if q <= self.max_legacy_obj_seq { self.obj(q).try_exists() } else { Ok(false) } };
+        let dup = self.entries.contains_key(&seq) || self.pack_overlaps(seq, seq).is_some() || has_obj(seq)?;
         ret_if!(dup, Ok(false));
         // BUG-23: validate monotonicity & gaps BEFORE setting `self.failed = true`.
         let mut need_gap = false; if let Some((&last, _)) = self.entries.last_key_value() && last.checked_add(1) != Some(seq) {
             bail_if!(seq <= last, inv("append WAL out of order")); for m in last + 1..seq {
-                let miss = self.pack_overlaps(m, m).is_none() && !self.obj(m).try_exists()?; bail_if!(miss, inv("append WAL sequence gap"));
+                let miss = self.pack_overlaps(m, m).is_none() && !has_obj(m)?; bail_if!(miss, inv("append WAL sequence gap"));
             }
             need_gap = true;
         }
@@ -197,6 +201,7 @@ impl LocalWal {
         let (dir, mut staged, pack) = (self.root.join(OBJECTS), Vec::new(), &self.packs[&first]); let mut r = File::open(&pack.path)?;
         for (i, idx) in pack.frames.iter().enumerate() {
             let (seq, bytes) = (first + i as u64, idx.read(&mut r)?); let path = self.obj(seq);
+            self.max_legacy_obj_seq = self.max_legacy_obj_seq.max(seq);
             if path.try_exists()? { bail_if!(fs::read(&path)? != bytes.as_ref(), inv("conflicting legacy WAL object")); } else {
                 let tmp = dir.join(format!(".smdb_tmp_append_{seq}")); let _ = rm_opt(&tmp)?;
                 let mut f = File::create_new(&tmp)?; f.write_all(&bytes)?; f.sync_data()?; staged.push((tmp, path));

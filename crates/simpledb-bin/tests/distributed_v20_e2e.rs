@@ -3,82 +3,30 @@
 //! Spins up real 3-Cell clusters (3 Primary + optional Replica nodes + distributed Router with
 //! embedded TSO, Percolator 1-RTT Async Commit 2PC, Two-Stage Global Agg, Co-located & Shuffle
 //! Joins, Generation-based Partition Split, and Global Secondary Indexes).
+mod common;
+use common::{DistCluster, datum_f64, datum_i64};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use bytes::Bytes;
 use proptest::prelude::*;
+#[allow(unused_imports)]
 use reqwest::{Client, Response};
 use serde_json::{Value, json};
 use simpledb_common::Datum;
 use simpledb_common::codec::{encode_mvcc_row_logical_key, encode_pk_suffix};
+#[allow(unused_imports)]
 use simpledb_common::config::{AuthConfig, DistributedConfig, ObjectStoreConfig, StorageConfig, TsoMode, TxnConfig};
+#[allow(unused_imports)]
 use simpledb_router::{RouterOptions, RunningRouter, start_router_node_with_options};
 use simpledb_server::internal_dist::INTERNAL_DIST_RPC_PATH;
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp, DistWriteOp, ExecPrewriteReq, TableTarget};
+#[allow(unused_imports)]
 use simpledb_server::{RunningNode, start_primary_node, start_replica_node};
 use simpledb_storage::{MutationKind, PercolatorMutation};
+#[allow(unused_imports)]
 use tempfile::TempDir;
-struct ThreeCellCluster { _dirs: Vec<TempDir>, primaries: Vec<RunningNode>, replicas: Vec<RunningNode>, router: RunningRouter, client: Client }
-impl ThreeCellCluster {
-    async fn start(async_commit: bool, with_replicas: bool) -> Self {
-        let mut dirs = Vec::new(); let mut primaries = Vec::new();
-        let mut replicas = Vec::new(); let mut cell_specs: Vec<(String, String, Vec<String>)> = Vec::new(); for i in 1..=3 {
-            let cid = format!("cell-{i}"); let dir = tempfile::tempdir().unwrap(); let storage_cfg = StorageConfig {
-                object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().to_string() }, group_commit_interval_ms: 1,
-                gc_grace_period_secs: 0, replica_poll_interval_ms: 20, replica_lsn_wait_timeout_ms: 500, blob_inline_threshold_bytes: 256,..StorageConfig::default()
-            }; let primary = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, storage_cfg.clone(), TxnConfig::default(), AuthConfig::default())
-            .await.unwrap(); let mut rep_urls = Vec::new(); if with_replicas {
-                let rep = start_replica_node(
-                    "127.0.0.1:0".parse().unwrap(), &cid, storage_cfg.clone(), TxnConfig::default(), AuthConfig::default(), Some(primary.url()),
-                ).await.unwrap(); rep_urls.push(rep.url()); replicas.push(rep);
-            }
-            cell_specs.push((cid, primary.url(), rep_urls)); primaries.push(primary); dirs.push(dir);
-        }
-        let dist_cfg = DistributedConfig {
-            enabled: true, tso_mode: TsoMode::Embedded, async_commit, async_commit_max_keys: 256,
-            async_commit_max_secondary_bytes: 4096, lock_ttl_ms: 3_000,..DistributedConfig::default()
-        }; let router = start_router_node_with_options(
-            "127.0.0.1:0".parse().unwrap(), cell_specs[0].1.clone(),
-            cell_specs[0].2.clone(), RouterOptions { default_cell_id: Some(cell_specs[0].0.clone()), distributed: Some(dist_cfg),..RouterOptions::default() },
-        ).await.unwrap(); for (cid, purl, rurls) in cell_specs.into_iter().skip(1) { router.state.directory.upsert_cell(cid, purl, rurls); }
-        // Let initial health & safe_ts loops settle.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        Self { _dirs: dirs, primaries, replicas, router, client: Client::builder().no_gzip().no_zstd().build().unwrap() }
-    }
-    fn url(&self) -> String { self.router.url() }
-    async fn post(&self, path: &str, body: &Value) -> Response { self.client.post(format!("{}{path}", self.url())).json(body).send().await.unwrap() }
-    async fn query(&self, sql: &str) -> Value { self.query_params(sql, json!([])).await }
-    async fn query_params(&self, sql: &str, params: Value) -> Value {
-        let resp = self.post("/v1/query", &json!({ "sql": sql, "params": params })).await; let status = resp.status(); let text = resp.text().await.unwrap();
-        assert_eq!(status.as_u16(), 200, "SQL `{sql}` failed: {text}"); serde_json::from_str(&text).unwrap()
-    }
-    async fn query_raw(&self, sql: &str) -> (u16, Value) {
-        let resp = self.post("/v1/query", &json!({ "sql": sql })).await; let status = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap(); (status, val)
-    }
-    async fn tx_batch(&self, statements: Value) -> (u16, Value) {
-        let resp = self.post("/v1/tx/batch", &json!({ "statements": statements })).await;
-        let status = resp.status().as_u16(); let val: Value = resp.json().await.unwrap(); (status, val)
-    }
-    async fn shutdown(self) { self.router.shutdown().await; for r in self.replicas { r.shutdown().await; } for p in self.primaries { p.shutdown().await; } }
-}
-fn datum_i64(v: &Value) -> i64 {
-    if let Some(i) = v.as_i64() { return i; }
-    if let Some(f) = v.as_f64() { return f.round() as i64; }
-    if let Some(s) = v.as_str() {
-        if let Ok(i) = s.parse::<i64>() { return i; }
-        if let Ok(f) = s.parse::<f64>() { return f.round() as i64; }
-    }
-    panic!("expected numeric value, got {v:?}");
-}
-fn datum_f64(v: &Value) -> f64 {
-    if let Some(f) = v.as_f64() { return f; }
-    if let Some(i) = v.as_i64() { return i as f64; }
-    if let Some(s) = v.as_str() && let Ok(f) = s.parse::<f64>()
-    { return f; }
-    panic!("expected float/decimal value, got {v:?}");
-}
+type ThreeCellCluster = DistCluster;
 // ---------------------------------------------------------------------------
 // T1: Partition DDL, Validation, Routing, SHOW PARTITIONS & EXPLAIN DISTRIBUTED
 // ---------------------------------------------------------------------------

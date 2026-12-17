@@ -18,7 +18,7 @@ use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::Arc};
 struct GroupTable { entries: Vec<(Vec<D>, Vec<AccState>)>, fast: HashMap<Vec<EqKey>, usize>, exact: bool, col_flags: Vec<u8> }
 impl GroupTable {
     fn new() -> Self { Self { entries: Vec::new(), fast: HashMap::new(), exact: false, col_flags: Vec::new() } }
-    fn get_or_insert_mut(&mut self, gv: Vec<D>, gcols: &[C], plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<&mut Vec<AccState>> {
+    fn get_or_insert_mut(&mut self, gv: &[D], gk: &mut Vec<EqKey>, gcols: &[C], plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<&mut Vec<AccState>> {
         if self.col_flags.len() < gv.len() { self.col_flags.resize(gv.len(), 0); }
         let mut needs_exact = false; for (i, d) in gv.iter().enumerate() {
             let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
@@ -29,17 +29,22 @@ impl GroupTable {
         if !self.exact && needs_exact { self.exact = true; self.fast.clear(); }
         let idx = if self.exact {
             self.entries.iter().position(|(eg, _)| {
-                eg.len() == gv.len() && eg.iter().zip(&gv).enumerate().all(|(i, (a, b))| {
-                        let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin); ex::cmp_datum_collation(a, b, c) == Equal
-                    })
+                eg.len() == gv.len() && eg.iter().zip(gv).enumerate().all(|(i, (a, b))| {
+                    let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin); ex::cmp_datum_collation(a, b, c) == Equal
+                })
             })
-        } else { let gk = gkey(&gv, gcols); self.fast.get(&gk).copied() }; if let Some(i) = idx { return Ok(&mut self.entries[i].1); }
+        } else {
+            gk.clear();
+            for (i, v) in gv.iter().enumerate() { gk.push(EqKey::from_datum(v, gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin))); }
+            self.fast.get(gk.as_slice()).copied()
+        };
+        if let Some(i) = idx { return Ok(&mut self.entries[i].1); }
         if self.entries.len() >= MAX_DIST_CELL_ROWS {
             return Err(DbError::QueryLimitExceeded(format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")));
         }
-        budget.charge_mem(approx_row_bytes(&gv) + 96 + (plan.agg_items.len() as u64) * 48)?; let pos = self.entries.len();
-        if !self.exact { self.fast.insert(gkey(&gv, gcols), pos); }
-        self.entries.push((gv, empty_acc_states(plan))); Ok(&mut self.entries[pos].1)
+        budget.charge_mem(approx_row_bytes(gv) + 96 + (plan.agg_items.len() as u64) * 48)?; let pos = self.entries.len();
+        if !self.exact { self.fast.insert(gk.clone(), pos); }
+        self.entries.push((gv.to_vec(), empty_acc_states(plan))); Ok(&mut self.entries[pos].1)
     }
 }
 type FastAcc = (u64, i128, i64, i64, bool);
@@ -67,6 +72,7 @@ impl PartialAggOp {
             Self::Avg { expr_sql, distinct } => Some(("AVG", expr_sql, *distinct)), Self::Min { expr_sql } => Some(("MIN", expr_sql, false)),
             Self::Max { expr_sql } => Some(("MAX", expr_sql, false)),
         };
+        pub fn expr_sql(&self) -> Option<&str> => self.parts().map(|(_, e, _)| e);
         pub fn canonical_sql(&self) -> String => match self.parts() {
             None => "COUNT(*)".into(), Some((n, e, true)) => format!("{n}(DISTINCT {e})"), Some((n, e, false)) => format!("{n}({e})"),
         };
@@ -211,19 +217,8 @@ impl AccState {
     }
     fn merge_wire(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {
         match (self, other) {
-            (Self::Distinct(seen, vs, unj, flags), St::Distinct(ovs)) => {
-                for (i, mut v) in ovs.into_iter().enumerate() {
-                    b.tick(i)?; if *unj && let Some(u) = unwrap_json_ref(&v) { v = u; }
-                    go!(cont v.is_null()); match v { D::Bytes(_) => *flags |= 1, D::Enum(..) | D::Jsonb(_) => *flags |= 2, _ => {} }
-                    if (*flags & 4) == 0 && ((*flags & 3) == 3 || (coll.normalizes_keys() && matches!(v, D::Bytes(_) | D::Jsonb(_))))
-                    { *flags |= 4; seen.clear(); }
-                    let is_new = if (*flags & 4) != 0 { !vs.iter().any(|o| ex::cmp_datum_collation(o, &v, coll) == Equal) } else { seen.insert(EqKey::from_datum(&v, coll)) };
-                    if is_new {
-                        go!(ret vs.len() >= MAX_DIST_DISTINCT => Err(DbError::QueryLimitExceeded(
-                            format!("distributed DISTINCT limit exceeded ({MAX_DIST_DISTINCT})")
-                        ))); b.charge_mem(approx_row_bytes(std::slice::from_ref(&v)) + 48)?; vs.push(v);
-                    }
-                }
+            (me @ Self::Distinct(..), St::Distinct(ovs)) => {
+                for (i, v) in ovs.iter().enumerate() { b.tick(i)?; me.feed(v, coll, b)?; }
                 Ok(())
             }
             (Self::Wire(a), o) => { a.merge_collated(o, coll); Ok(()) }
@@ -261,7 +256,6 @@ fns! {
             *vs = out;
         } else { let mut seen = HashSet::with_capacity(vs.len()); vs.retain(|v| !v.is_null() && seen.insert(EqKey::from_datum(v, c))); }
     };
-    fn gkey(gv: &[D], cs: &[C]) -> Vec<EqKey> => gv.iter().zip(cs).map(|(d, &c)| EqKey::from_datum(d, c)).collect();
     fn empty_acc_states(p: &PartialAggPlan) -> Vec<AccState> => p.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect();
     fn fast_to_states(ops: &[(usize, u8)], accs: &[FastAcc]) -> Vec<St> => ops.iter().zip(accs).map(|(&(_, c), &(n, s, mn, mx, h))| match c {
             0 | 1 => St::Count(n), 2 => St::SumAvg { sum: h.then_some(Ns::Int(s)), count: n },
@@ -309,9 +303,10 @@ impl<'a> PartialAggMerger<'a> {
         Ok(Self { plan, g_c, a_c, o_c, cols, merged: GroupTable::new(), budget: CellBudget::new(), seen_groups: 0 })
     }
     pub fn push_batch(&mut self, batch: PartialAggBatch) -> DbResult<()> {
+        let mut gk = Vec::with_capacity(self.g_c.len());
         for (gv, sts) in batch.groups {
             self.seen_groups = self.seen_groups.wrapping_add(1); self.budget.tick(self.seen_groups)?;
-            let a = self.merged.get_or_insert_mut(gv, &self.g_c, self.plan, &mut self.budget)?;
+            let a = self.merged.get_or_insert_mut(&gv, &mut gk, &self.g_c, self.plan, &mut self.budget)?;
             for ((d, s), &c) in a.iter_mut().zip(sts).zip(&self.a_c) { d.merge_wire(s, c, &mut self.budget)?; }
         }
         Ok(())
@@ -470,15 +465,47 @@ fns! {
         }
         let scope = table_scope(schema, plan.table_alias.as_deref()); let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
         let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope)); let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
-        let (mut gmap, mut scanned) = (GroupTable::new(), 0u64); let mut feed = |raw: &Bytes| -> DbResult<bool> {
+        // PERF-4: Compile group/agg steps + derive column-pruning mask & reusable row/key buffers!
+        let gb_steps: Vec<crate::collated_ops::EvalStep> = gb_es.iter().map(|e| crate::collated_ops::EvalStep::compile(e, &scope)).collect();
+        let agg_steps: Vec<Option<crate::collated_ops::EvalStep>> = agg_es.iter().map(|oe| oe.as_ref().map(|e| crate::collated_ops::EvalStep::compile(e, &scope))).collect();
+        let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+        let needed_mask = if has_virt {
+            None
+        } else {
+            let mut mask = vec![false; schema.columns.len()];
+            let mut mark = |e: &Expr| {
+                let _ = sqlparser::ast::visit_expressions(e, |sub| {
+                    if let Some(ci) = ex::try_resolve_col(sub, &scope) && ci < mask.len() { mask[ci] = true; }
+                    else if matches!(sub, Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _)) { mask.fill(true); }
+                    ControlFlow::<()>::Continue(())
+                });
+            };
+            if let Some(ref w) = we { mark(w); }
+            for e in &gb_es { mark(e); }
+            for e in agg_es.iter().flatten() { mark(e); }
+            mask.iter().any(|&v| !v).then_some(mask)
+        };
+        let (mut gmap, mut scanned) = (GroupTable::new(), 0u64);
+        let (mut row_buf, mut blob_buf, mut gv_buf, mut gk_buf) = (
+            Vec::with_capacity(schema.columns.len()), Vec::new(), Vec::with_capacity(gb_steps.len()), Vec::with_capacity(gb_steps.len()),
+        );
+        let mut feed = |raw: &Bytes| -> DbResult<bool> {
             scanned += 1; budget.tick(scanned as usize)?;
-            // SQL-P0-3: Populate VIRTUAL generated cols via decode_row_inline before WHERE/AGG.
-            let row = decode_row_inline(schema, raw)?;
-            let ok = cw.as_ref().map_or_else(|| we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row, &scope)), |cp| cp.eval(&row))?;
-            go!(ret !ok => Ok(true)); let gv: Vec<_> = gb_es.iter().map(|e| ex::eval_expr(e, &row, &scope)).collect::<DbResult<_>>()?;
-            let sts = gmap.get_or_insert_mut(gv, &gb_c, plan, &mut budget)?; for (st, (ae, &c)) in sts.iter_mut().zip(agg_es.iter().zip(&agg_c)) {
+            if has_virt {
+                row_buf = decode_row_inline(schema, raw)?;
+            } else {
+                cd::decode_row_into(raw, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
+                row_buf.truncate(schema.columns.len());
+            }
+            let ok = cw.as_ref().map_or_else(|| we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row_buf, &scope)), |cp| cp.eval(&row_buf))?;
+            go!(ret !ok => Ok(true));
+            gv_buf.clear();
+            for gs in &gb_steps { gv_buf.push(gs.eval(&row_buf, &scope)?); }
+            let sts = gmap.get_or_insert_mut(&gv_buf, &mut gk_buf, &gb_c, plan, &mut budget)?;
+            for (st, (ae, &c)) in sts.iter_mut().zip(agg_steps.iter().zip(&agg_c)) {
                 match (ae, st) {
-                    (Some(ae), st) => st.feed(&ex::eval_expr(ae, &row, &scope)?, c, &mut budget)?, (None, AccState::Wire(St::Count(n))) => *n += 1,
+                    (Some(ae), st) => st.feed(&ae.eval(&row_buf, &scope)?, c, &mut budget)?,
+                    (None, AccState::Wire(St::Count(n))) => *n += 1,
                     _ => {}
                 }
             }

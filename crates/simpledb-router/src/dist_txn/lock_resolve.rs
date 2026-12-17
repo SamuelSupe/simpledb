@@ -188,54 +188,30 @@ impl DistributedRuntime {
                                 } else {
                                     let (mut max_min, mut abort, mut sec_err) = (min_commit_ts, false, false);
                                     'probe: for (_, sk) in secondaries {
-                                        if let Some((stgt, scid, skey)) = decode_secondary_v2(&sk) {
-                                            if Instant::now() >= deadline || dead_cells.contains(&scid) { sec_err = true; continue; }
+                                        let targets: Vec<(TableTarget, String, Bytes)> = if let Some((stgt, scid, skey)) = decode_secondary_v2(&sk) {
+                                            vec![(stgt, scid, skey)]
+                                        } else {
+                                            all_cids.iter().map(|sc| (rtgt.clone(), sc.clone(), sk.clone())).collect()
+                                        };
+                                        let (single, mut found, mut e_flag) = (targets.len() == 1, false, false);
+                                        for (stgt, scid, skey) in targets {
+                                            if Instant::now() >= deadline || dead_cells.contains(&scid) { sec_err = true; e_flag = true; continue; }
                                             match self.rpc_cell_timeout(&scid, &DistRpcReq::CheckSecondaries(stgt, l.start_ts, vec![skey]), tmo).await {
                                                 Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::AlreadyCommitted { commit_ts })) => {
-                                                    decision = Some(commit_ts);
-                                                    break 'probe;
+                                                    decision = Some(commit_ts); break 'probe;
                                                 }
                                                 Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::AllLocked { max_min_commit_ts })) => {
-                                                    max_min = max_min.max(max_min_commit_ts);
+                                                    max_min = max_min.max(max_min_commit_ts); found = true;
                                                 }
-                                                Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::Aborted)) => {
-                                                    abort = true;
-                                                    break 'probe;
-                                                }
-                                                Ok(_) => { sec_err = true; }
-                                                Err(e) => {
-                                                    if matches!(e, DbError::ServerBusy(_)) { dead_cells.insert(scid); }
-                                                    sec_err = true;
-                                                }
-                                            }
-                                            continue;
-                                        }
-                                        let (mut found, mut e_flag) = (false, false);
-                                        for sc in &all_cids {
-                                            if Instant::now() >= deadline || dead_cells.contains(sc) {
-                                                sec_err = true;
-                                                e_flag = true;
-                                                continue;
-                                            }
-                                            match self.rpc_cell_timeout(sc, &DistRpcReq::CheckSecondaries(rtgt.clone(), l.start_ts, vec![sk.clone()]), tmo).await {
-                                                Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::AlreadyCommitted { commit_ts })) => {
-                                                    decision = Some(commit_ts);
-                                                    break 'probe;
-                                                }
-                                                Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::AllLocked { max_min_commit_ts })) => {
-                                                    max_min = max_min.max(max_min_commit_ts);
-                                                    found = true;
-                                                }
-                                                Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::Aborted)) => {}
+                                                Ok(DistRpcResp::SecondaryCheck(SecondaryLockCheck::Aborted)) => if single { abort = true; break 'probe; },
                                                 Ok(_) => { sec_err = true; e_flag = true; }
                                                 Err(e) => {
-                                                    if matches!(e, DbError::ServerBusy(_)) { dead_cells.insert(sc.clone()); }
-                                                    sec_err = true;
-                                                    e_flag = true;
+                                                    if matches!(e, DbError::ServerBusy(_)) { dead_cells.insert(scid); }
+                                                    sec_err = true; e_flag = true;
                                                 }
                                             }
                                         }
-                                        if !found && !e_flag { abort = true; break; }
+                                        if !single && !found && !e_flag { abort = true; break; }
                                     }
                                     if decision.is_some() {
                                         expired_p_cid = Some(pc.as_str());

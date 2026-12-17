@@ -83,7 +83,7 @@ impl AppState {
         pub fn swap_runtime(&self, next: Arc<NodeRuntime>) { *self.runtime.write() = next; }
         pub fn is_ha_demoted(&self) -> bool { self.ha_demoted.load(Ordering::Acquire) }
         pub(crate) fn is_primary_fenced(&self, rt: &NodeRuntime) -> bool { self.is_ha_demoted() || rt.primary_storage.as_ref().is_some_and(|p| p.is_fenced()) }
-        fn check_not_fenced(&self, rt: &NodeRuntime) -> Result<(), ApiError> { api_bail_if!(rt.role == NodeRole::Primary && self.is_primary_fenced(rt), busy_err("primary node fenced/demoted — retry against new leader")); Ok(()) }
+        fn check_not_fenced(&self, rt: &NodeRuntime) -> Result<(), ApiError> { api_bail_if!(rt.role == NodeRole::Primary && self.is_primary_fenced(rt), DbError::WriterFenced); Ok(()) }
         fn audit_admin(&self, act: &str, ten: Option<String>, tgt: &str, d: impl Into<String>) { self.diagnostics.record_audit(act, "admin", ten, tgt, "ok", d); }
         fn audit_denied(&self, act: &str, actor: &str, ten: Option<String>, tgt: &str, d: impl Into<String>) { self.diagnostics.record_audit(act, actor, ten, tgt, "denied", d); }
     }
@@ -341,12 +341,16 @@ afns! {
 }
 afns! {
     pub async fn start_primary_node_with_options(listen: SocketAddr, cell_id: impl Into<String>, storage_cfg: StorageConfig, txn_cfg: TxnConfig, auth_cfg: AuthConfig, opts: ServerOptions) -> DbResult<RunningNode> {
+        let cell_id = cell_id.into();
         let bind = bind_with_url(listen, opts.tls.is_some()).await?; let (primary, pre_ha) = if let Some(ref ha) = opts.ha && ha.enabled {
             let adv = ha.advertise_url.clone().unwrap_or_else(|| bind.2.clone());
             let (p, l, c) = claim_startup_primary(&storage_cfg, ha, &adv, opts.client_tls.as_ref()).await?; (p, Some((l, c)))
         } else { let p = PrimaryStorage::open(storage_cfg.clone()).await?; let _ = p.clear_orphan_pins(ORPHAN_PINS).await; (p, None) };
+        if let Some(tracker) = crate::datanode::build_sst_ref_tracker(&storage_cfg, &primary, None) {
+            primary.set_sst_ref_tracker(cell_id.clone(), tracker);
+        }
         let (ch, c_ha, c_p) = (watch::channel(false), pre_ha.as_ref().map(|(l, c)| (l.clone(), c.clone())), primary.clone());
-        match start_node(bind, cell_id.into(), NodeRole::Primary, primary.clone(), Some(primary), None, (&storage_cfg, txn_cfg, auth_cfg, opts), None, pre_ha, ch).await {
+        match start_node(bind, cell_id, NodeRole::Primary, primary.clone(), Some(primary), None, (&storage_cfg, txn_cfg, auth_cfg, opts), None, pre_ha, ch).await {
             Ok(node) => Ok(node), Err(e) => {
                 if let Some((l, c)) = c_ha { abort_primary(&c_p, &c, &l).await; } else { c_p.mark_fenced(); let _ = c_p.graceful_shutdown().await; }
                 Err(e)
@@ -474,6 +478,7 @@ fns! {
             "/v1/schema" => get(handle_schema), "/v1/dump/sessions" => post(handle_dump_session_create),
             "/v1/dump/sessions/{session_id}/scan" => post(handle_dump_session_scan), "/v1/dump/sessions/{session_id}" => delete(handle_dump_session_close),
             "/v1/tx/begin" => post(handle_tx_begin), "/v1/tx/commit" => post(handle_tx_commit), "/v1/tx/rollback" => post(handle_tx_rollback),
+            "/v1/tx/status/{tx_id}" => get(handle_tx_status),
             "/v1/health" => get(handle_health), "/v1/ready" => get(handle_health), "/v1/metrics" => get(handle_metrics),
             "/v1/openapi.json" => get(handle_openapi_json), "/v1/docs" => get(handle_docs_html),
             "/ui" => get(handle_ui_index), "/ui/" => get(handle_ui_index), "/ui/{*path}" => get(handle_ui_wildcard),
@@ -541,15 +546,26 @@ fns! {
         rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum::<u64>().saturating_add(extra)
     }
     fn raw_qopts(r: &QueryRequest) -> RawOpts<'_> { (r.tx_id.as_deref(), r.durability, r.min_lsn, r.as_of_lsn, r.timeout_ms) }
+    fn resolve_client_tx_id(h: &HeaderMap, is_write: bool) -> Option<String> {
+        is_write.then(|| {
+            header_str(h, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+        })
+    }
+    fn attach_tx_id_hdr(resp: &mut Response, tx_id: Option<&str>) {
+        if let Some(id) = tx_id && let Ok(v) = axum::http::HeaderValue::from_str(id) {
+            resp.headers_mut().insert(HDR_CLIENT_TX_ID, v);
+        }
+    }
     fn mk_qopts(s: &AppState, tr: &TenantReq, h: &HeaderMap, db: String, (tx, dur, min, as_of, tmo): RawOpts<'_>) -> Result<QueryRequestOpts, ApiError> {
         Ok(QueryRequestOpts {
             session_id: sql_session_hdr(h)?, database: db, tx_id: opt_tx_id(s, &tr.rt, &tr.tenant, h, tx)?, durability: extract_durability(h, dur),
             min_lsn: min.or_else(|| extract_u64_header(h, HDR_MIN_LSN)), as_of_lsn: as_of.or_else(|| extract_u64_header(h, HDR_AS_OF_LSN)),
-            idempotency_key: None, timeout_ms: tmo.or_else(|| extract_u64_header(h, HDR_TIMEOUT_MS)), require_read_only: !tr.is_write,
+            idempotency_key: None, timeout_ms: tmo.or_else(|| extract_u64_header(h, HDR_TIMEOUT_MS)), require_read_only: !tr.is_write, tx_receipt_id: None,
         })
     }
     fn mk_batch_qopts(session_id: Option<Uuid>, database: String, durability: Durability, min_lsn: Option<Lsn>, as_of_lsn: Option<Lsn>, timeout_ms: Option<u64>, require_read_only: bool) -> QueryRequestOpts {
-        QueryRequestOpts { session_id, database, tx_id: None, durability, min_lsn, as_of_lsn, idempotency_key: None, timeout_ms, require_read_only }
+        QueryRequestOpts { session_id, database, tx_id: None, durability, min_lsn, as_of_lsn, idempotency_key: None, timeout_ms, require_read_only, tx_receipt_id: None }
     }
     fn mk_qbatch_resp(results: Vec<QueryResponse>, lsn: Lsn, node_role: NodeRole, duration_ms: f64) -> Response { Json(QueryBatchResponse { results, lsn, node_role, duration_ms }).into_response() }
     fn mk_begin_tx_resp(tx_id: String, read_lsn: Lsn, expires_in_secs: u64, node_role: NodeRole) -> Response { Json(BeginTxResponse { tx_id, read_lsn, expires_in_secs, node_role }).into_response() }
@@ -598,7 +614,9 @@ afns! {
         let mut tr = TenantReq::finalize(&s, pre, (fin_w, qcost, false)).await?;
         let (is_w, db) = (matches!(kind, StatementKind::Write | StatementKind::Ddl), extract_database(&h, req.database.as_deref()));
         let async_ddl = header_str(&h, "x-db-async-ddl").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let (opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
+        let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "query", is_w), raw_qopts(&req), &(&req.sql, &req.params, &db, async_ddl)).await?);
+        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none());
+        opts.tx_receipt_id = client_tx_id.clone();
         if let Some(parts) = parts {
             let tm = tr.rt.sql.txn_manager();
             // SRV-P0-1: Pre-check `script:0:{ik}` hash before running any prefix statement.
@@ -623,7 +641,9 @@ afns! {
         let res = if kind == StatementKind::Ddl && opts.tx_id.is_none() && opts.as_of_lsn.is_none() && opts.session_id.is_none() && tr.rt.sql.is_create_index_sql(&req.sql) {
             drop(tr._wgate.take()); tr.rt.sql.execute_create_index_online_with_idem(&tr.tenant, &db, &req.sql, async_ddl, opts.timeout_ms, fmt).await
         } else { tr.rt.sql.execute_with_idem(&tr.tenant, opts, &req.sql, &req.params, fmt).await };
-        Ok(finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, res))
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.query", "/v1/query"), &db, &req.sql, kind == StatementKind::Ddl, res);
+        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        Ok(resp)
     }
     async fn handle_query_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut pre = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
@@ -742,9 +762,16 @@ afns! {
             }
         }; let tr = TenantReq::finalize(&s, p, (!tx_ro && !missing, Some(1), true)).await?;
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_commit", !tx_ro && tr.tenant.role != ApiKeyRole::ReadOnly, &raw).await?);
+        let client_tx_id = resolve_client_tx_id(&h, !tx_ro);
         let (tx_id, prev) = (validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?, serde_json::to_value(mk_commit_tx_resp(0, 0.0)).unwrap_or_default());
-        let lsn = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, &prev)))).await?;
-        Ok(tr.ok_resp(Json(mk_commit_tx_resp(lsn, tr.exec_ms())).into_response(), lsn))
+        if let Some(ref rid) = client_tx_id { tr.rt.sql.txn_manager().set_tx_receipt(tr.tenant.tenant_id, tx_id, rid.clone()).await?; }
+        let res = tr.rt.sql.txn_manager().commit(tr.tenant.tenant_id, tx_id, extract_durability(&h, req.durability), ik_pair.map(|(k, eh)| (k, wrap_idem(&eh, &prev)))).await;
+        let mut resp = match res {
+            Ok(lsn) => tr.ok_resp(Json(mk_commit_tx_resp(lsn, tr.exec_ms())).into_response(), lsn),
+            Err(e) => tr.err_resp(&s, "simpledb.tx_commit", e),
+        };
+        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        Ok(resp)
     }
     async fn handle_execute_prepared(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let mut p = TenantReq::prepare(&s, &h, None, resolve_wait_lsn(&h, None, None)).await?;
@@ -754,9 +781,13 @@ afns! {
         let is_w = matches!(kind, StatementKind::Write | StatementKind::Ddl); let tr = TenantReq::finalize(&s, p, (is_w, Some(1), false)).await?;
         let raw_o = (req.tx_id.as_deref(), req.durability, req.min_lsn, req.as_of_lsn, req.timeout_ms);
         let payload = (&req.stmt_id, entry.sql(), &req.params, &db);
-        let (opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
+        let (mut opts, ik_pair, _ig) = or_replay!(prep_opts_idem(&s, &tr, &h, (db.clone(), "execute_prepared", is_w), raw_o, &payload).await?);
+        let client_tx_id = resolve_client_tx_id(&h, is_w && opts.tx_id.is_none());
+        opts.tx_receipt_id = client_tx_id.clone();
         let res = tr.rt.sql.execute_prepared_entry_with_idem(&tr.tenant, opts, entry, &req.params, make_query_idem_fmt(ik_pair, tr.rt.role)).await;
-        Ok(finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &req.stmt_id, kind == StatementKind::Ddl, res))
+        let mut resp = finish_single_sql(&s, tr, ("simpledb.execute_prepared", "/v1/execute"), &db, &req.stmt_id, kind == StatementKind::Ddl, res);
+        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        Ok(resp)
     }
     async fn handle_tx_batch(State(s): SState, h: HeaderMap, body: Body) -> ApiRes {
         let pre = TenantReq::prepare(&s, &h, Some(true), extract_u64_header(&h, HDR_MIN_LSN)).await?;
@@ -765,19 +796,26 @@ afns! {
         let tr = TenantReq::finalize(&s, pre, (true, Some(req.statements.len().max(1) as u32), false)).await?;
         let db = extract_database(&h, req.database.as_deref());
         let (ik_pair, _ig) = or_replay!(tr.resolve_idem(&s, &h, "tx_batch", true, &(&req, &db)).await?);
+        let client_tx_id = resolve_client_tx_id(&h, true);
         let (n, role) = (req.statements.len(), tr.rt.role); let stmt_sqls: Vec<_> = req.statements.iter().map(|x| x.sql.clone()).collect();
         let stmts: Vec<_> = req.statements.into_iter().map(|x| (x.sql, x.params)).collect();
         let idem_fmt = ik_pair.map(|(k, eh)| (k, Box::new(move |outs: &[ExecutionOutput], lsn: Lsn| {
             let results = outs.iter().cloned().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, 0.0) }).collect();
             wrap_idem(&eh, &serde_json::to_value(mk_batch_tx_resp(results, lsn, 0.0)).unwrap_or_default())
         }) as Box<dyn FnOnce(&[ExecutionOutput], Lsn) -> Bytes + Send>));
-        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt).await {
-            Ok(r) => r, Err(e) => return Ok(tr.err_resp(&s, "simpledb.tx_batch", e)),
+        let (outs, lsn) = match tr.rt.sql.execute_batch_tx_with_session_and_receipt(&tr.tenant, &db, req.isolation.unwrap_or(IsolationLevel::RepeatableRead), extract_durability(&h, req.durability), stmts, extract_u64_header(&h, HDR_TIMEOUT_MS), sql_session_hdr(&h)?, idem_fmt, client_tx_id.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                let mut resp = tr.err_resp(&s, "simpledb.tx_batch", e);
+                attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+                return Ok(resp);
+            }
         }; for (o, ssql) in outs.iter().zip(stmt_sqls.iter()) { when!(o.executed_ddl => tr.audit_ddl(&s, &db, ssql)); }
         let (rows, ms) = (outs.iter().map(|o| o.rows.len() as u64).sum(), tr.exec_ms());
         let results = outs.into_iter().map(|mut o| { o.lsn = lsn; QueryResponse::from_output(o, role, ms) }).collect();
-        let resp = Json(mk_batch_tx_resp(results, lsn, ms)).into_response();
-        Ok(tr.finish_ok(&s, ("simpledb.tx_batch", "/v1/tx/batch"), (&db, &format!("<tx_batch {n} stmts>")), (rows, lsn), resp))
+        let mut resp = tr.finish_ok(&s, ("simpledb.tx_batch", "/v1/tx/batch"), (&db, &format!("<tx_batch {n} stmts>")), (rows, lsn), Json(mk_batch_tx_resp(results, lsn, ms)).into_response());
+        attach_tx_id_hdr(&mut resp, client_tx_id.as_deref());
+        Ok(resp)
     }
 }
 dto! {
@@ -834,6 +872,17 @@ tenant_ep! {
         let raw = require_tx_raw(&h, req.tx_id.as_deref())?;
         tr.rt.sql.txn_manager().rollback(tr.tenant.tenant_id, validate_tx_token(&s, &tr.rt, &tr.tenant, raw)?).await?;
         tr.ok_resp(Json(RollbackTxResponse { rolled_back: true }).into_response(), tr.rt.sql.storage().visible_lsn())
+    }
+    handle_tx_status(Some(1), Path(tx_id): Path<String>) -> |_s, _h, tr| {
+        let receipt = tr.rt.sql.txn_manager().lookup_tx_receipt(tr.tenant.tenant_id, &tx_id).await?;
+        let st = tr.rt.sql.storage();
+        let (status, commit_lsn) = match receipt {
+            simpledb_txn::TxReceiptStatus::Committed(lsn) => ("committed", Some(lsn)),
+            simpledb_txn::TxReceiptStatus::Expired => ("expired", None),
+            simpledb_txn::TxReceiptStatus::NotFound => ("not_found", None),
+        };
+        let body = TxStatusResponse { tx_id, status: status.into(), commit_lsn, writer_epoch: st.writer_epoch(), node_role: tr.rt.role };
+        tr.ok_resp(Json(body).into_response(), commit_lsn.unwrap_or_else(|| st.visible_lsn()))
     }
     handle_dump_session_create(Some(1), body: Body) -> |s, h, tr| {
         let req: CreateDumpSessionRequest = match read_opt_json_body(body, 64 << 10).await { Ok(r) => r, Err(r) => return Ok(r) };

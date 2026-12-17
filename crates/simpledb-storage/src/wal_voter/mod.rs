@@ -4,7 +4,7 @@ pub mod multi_ls;
 use crate::prelude::*;
 pub(crate) use client::Group;
 pub use client::{multi_ls_voter_pool_connect_count, multi_ls_voter_pool_lane_count};
-pub use multi_ls::{DEFAULT_MULTI_LS_SHARDS, MultiLsLogService, MultiLsOp, MultiLsReply, MultiLsRequest, serve_multi_ls};
+pub use multi_ls::{DEFAULT_MULTI_LS_SHARDS, MultiLsLogService, MultiLsOp, MultiLsReply, MultiLsRequest, serve_multi_ls, serve_multi_ls_with_quarantine};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, net::SocketAddr, path::Path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,6 +16,26 @@ pub(crate) const MAX_TAIL_BYTES: usize = 12 << 20;
 type VolumeId = u128;
 const STREAM: &[u8] = b"simpledb-wal/2";
 const WINDOW: usize = 4;
+def_struct! {
+    /// M0.3: Monotonic durability & hardware-binding proof returned by a voter on Prepare/Inspect.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct VoterProof {
+        pub disk_binding: u128,
+        pub prev_promised: u64,
+        pub accepted: u64,
+        pub indexed: u64,
+        pub max_seq: u64,
+    }
+    /// M0.3: Externally persisted high-water anchor stored in etcd per voter slot to detect rollback.
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct VolumeAnchor {
+        pub volume_id: VolumeId,
+        #[serde(default)] pub disk_binding: u128,
+        #[serde(default)] pub min_promised_epoch: u64,
+        #[serde(default)] pub min_synced_seq: u64,
+        #[serde(default)] pub min_indexed_seq: u64,
+    }
+}
 def_enum! {
     #[derive(Serialize, Deserialize, Debug, Clone)]
     pub enum Request {
@@ -23,7 +43,7 @@ def_enum! {
         Append { epoch: u64, volume: VolumeId, indexed: u64, first: u64, entries: Vec<B> },
     }
     #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-    pub enum Reply { Promised { volume: VolumeId, tail: Vec<(u64, B)> }, Synced(u64), Gap, Rejected }
+    pub enum Reply { Promised { volume: VolumeId, tail: Vec<(u64, B)>, proof: VoterProof }, Synced(u64), Gap, Rejected }
 }
 def_fns! {
     async fn read_len(s: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usize> {

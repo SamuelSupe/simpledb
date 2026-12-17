@@ -144,6 +144,7 @@ def_fns! {
         store.put_cached_manifest(p.clone(), Arc::new(decoded.clone()));
         Ok(Some(decoded))
     }
+    pub fn is_delta_manifest_bytes(raw: &[u8]) -> bool { raw.starts_with(MNF4) }
     pub async fn decode_manifest_with_store(store: &Osc, raw: &[u8]) -> R<Manifest> {
         if !raw.starts_with(MNF4) { return Manifest::decode(raw); }
         let first = ManifestDeltaFrame::decode(raw)?;

@@ -92,15 +92,9 @@ fns! {
         let n = l.map(|r| r.advertise_url.as_str()).or_else(|| (!saw).then_some(fb).flatten())?.trim_end_matches('/');
         (!n.is_empty() && n != self_n).then(|| n.into())
     }
-    pub fn spawn_hybrid_follower(primary_url: String, replica: Arc<ReplicaStorage>, cli: reqwest::Client, tok: Option<String>, sd: watch::Receiver<bool>) -> JoinHandle<()> {
-        spawn_hybrid_follower_with_tls(primary_url, replica, cli, None, tok, sd)
-    }
     pub fn spawn_hybrid_follower_with_tls(primary_url: String, replica: Arc<ReplicaStorage>, cli: reqwest::Client, ctls: Option<ClientTlsConfig>, tok: Option<String>, sd: watch::Receiver<bool>) -> JoinHandle<()> {
         let (tx, rx) = watch::channel(Some(primary_url.trim_end_matches('/').into()));
         tokio::spawn(async move { let _k = tx; run_sse_follower_loop(rx, replica, cli, ctls, tok, sd).await; })
-    }
-    pub fn spawn_ha_hybrid_follower(init_url: Option<String>, self_adv: String, cfg: StorageConfig, replica: Arc<ReplicaStorage>, cli: reqwest::Client, tok: Option<String>, sd: watch::Receiver<bool>) -> JoinHandle<()> {
-        spawn_ha_hybrid_follower_with_tls(init_url, self_adv, cfg, replica, cli, None, tok, sd)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_ha_hybrid_follower_with_tls(init_url: Option<String>, self_adv: String, cfg: StorageConfig, replica: Arc<ReplicaStorage>, cli: reqwest::Client, ctls: Option<ClientTlsConfig>, tok: Option<String>, mut sd: watch::Receiver<bool>) -> JoinHandle<()> {

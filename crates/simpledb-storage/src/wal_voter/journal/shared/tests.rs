@@ -39,16 +39,15 @@ fn one_sync_recovers_two_prefixes_and_separate_epoch_fences() {
     assert_eq!(*stats.lock(), Counters { syncs: 1, streams: 2, merged: 1 }); drop(j);
     assert!(SharedJournal::open_shared(dir.path(), [1, 3]).is_err()); assert!(SharedJournal::open_shared(dir.path(), [1]).is_err());
     assert!(Journal::open(dir.path()).is_err()); let mut j = SharedJournal::open_shared(dir.path(), [2, 1]).unwrap();
-    j.length = j.rotate_threshold(); assert_eq!(
-        group(
-            &mut j, &stats, [(1, prepare("a", 4, 3, Some(a))), (1, append(a, 3, 2)), (2, append(a, 7, 2)), (2, append(b, 7, 3)), (2, append(b, 7, 2))]
-        ), [Reply::Promised { volume: a, tail: vec![(1, entry(3, 1))] }, Reply::Rejected, Reply::Rejected, Reply::Gap, Reply::Synced(2)]
-    ); drop(j); let mut j = SharedJournal::open_shared(dir.path(), [1, 2]).unwrap(); assert_eq!(
-        group(&mut j, &stats, [(1, append(a, 3, 2)), (1, prepare("a", 4, 3, Some(a))), (2, prepare("b", 8, 7, Some(b)))]), [
-            Reply::Rejected, Reply::Promised { volume: a, tail: vec![(1, entry(3, 1))] },
-            Reply::Promised { volume: b, tail: vec![(1, entry(7, 1)), (2, entry(7, 2))] },
-        ]
-    );
+    j.length = j.rotate_threshold();
+    let r1 = group(&mut j, &stats, [(1, prepare("a", 4, 3, Some(a))), (1, append(a, 3, 2)), (2, append(a, 7, 2)), (2, append(b, 7, 3)), (2, append(b, 7, 2))]);
+    assert!(matches!(&r1[0], Reply::Promised { volume, tail, proof } if *volume == a && *tail == vec![(1, entry(3, 1))] && proof.prev_promised == 3 && proof.max_seq == 1 && proof.disk_binding != 0));
+    assert_eq!(&r1[1..], &[Reply::Rejected, Reply::Rejected, Reply::Gap, Reply::Synced(2)]);
+    drop(j); let mut j = SharedJournal::open_shared(dir.path(), [1, 2]).unwrap();
+    let r2 = group(&mut j, &stats, [(1, append(a, 3, 2)), (1, prepare("a", 4, 3, Some(a))), (2, prepare("b", 8, 7, Some(b)))]);
+    assert_eq!(r2[0], Reply::Rejected);
+    assert!(matches!(&r2[1], Reply::Promised { volume, tail, .. } if *volume == a && *tail == vec![(1, entry(3, 1))]));
+    assert!(matches!(&r2[2], Reply::Promised { volume, tail, .. } if *volume == b && *tail == vec![(1, entry(7, 1)), (2, entry(7, 2))]));
 }
 
 #[test]
@@ -79,10 +78,10 @@ fn assert_failed_group(file: impl FnOnce(&Path) -> File, expected: Option<io::Er
     let (jb, mut rb) = job(2, append(b, 7, 2)); let err = j.execute_group(&mut vec![ja, jb], &stats).unwrap_err();
     if let Some(kind) = expected { assert_eq!(err.kind(), kind); }
     assert_eq!(ra.try_recv(), Err(oneshot::error::TryRecvError::Closed)); assert_eq!(rb.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-    drop(j); assert_eq!(stats.lock().syncs, 1); let mut j = SharedJournal::open_shared(dir.path(), [1, 2]).unwrap(); assert_eq!(
-        group(&mut j, &stats, [(1, prepare("a", 4, 3, Some(a))), (2, prepare("b", 8, 7, Some(b)))]),
-        [Reply::Promised { volume: a, tail: vec![(1, entry(3, 1))] }, Reply::Promised { volume: b, tail: vec![(1, entry(7, 1))] }]
-    );
+    drop(j); assert_eq!(stats.lock().syncs, 1); let mut j = SharedJournal::open_shared(dir.path(), [1, 2]).unwrap();
+    let r3 = group(&mut j, &stats, [(1, prepare("a", 4, 3, Some(a))), (2, prepare("b", 8, 7, Some(b)))]);
+    assert!(matches!(&r3[0], Reply::Promised { volume, tail, .. } if *volume == a && *tail == vec![(1, entry(3, 1))]));
+    assert!(matches!(&r3[1], Reply::Promised { volume, tail, .. } if *volume == b && *tail == vec![(1, entry(7, 1))]));
 }
 
 #[test]

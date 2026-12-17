@@ -1,5 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use simpledb_catalog::EtcdGlobalCatalog;
+use simpledb_common::cluster::{ManagedClusterSpec, ManagedNodeRegistration, derive_ls_url};
 use simpledb_common::config::{
     AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig as CoordCfg, DiagnosticsConfig,
     DistributedConfig, EtcdConfig, EtcdCoordMode, HaConfig, NodeFileConfig,
@@ -8,7 +10,8 @@ use simpledb_common::config::{
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
 use simpledb_router::{RouterOptions, start_router_node_with_options};
 use simpledb_server::{
-    DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, start_datanode, start_primary_node,
+    DataNodeOptions, LsMountConfig, RunningNode, ServerOptions, build_managed_datanode_mounts,
+    build_single_managed_mount, start_datanode, start_primary_node,
     start_primary_node_with_options, start_replica_node_with_options,
 };
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
@@ -66,7 +69,20 @@ def_enums! {
     #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
     enum EtcdModeArg { Full, LeaseOnly }
     #[derive(Subcommand, Debug)]
+    enum ClusterCmd {
+        /// Offline validate a managed cluster spec JSON file.
+        Validate { #[arg(long)] file: String },
+        /// Apply a managed cluster spec atomically into etcd `_global/ha/spec`.
+        Apply { #[arg(long)] file: String, #[arg(long, default_value_t = 0)] expected_revision: i64, #[command(flatten)] coord: CoordArgs },
+        /// Inspect managed cluster health, per-LS leaders, redundancy, and balance status.
+        Status { #[arg(long)] managed_cluster: String, #[arg(long, default_value = "json")] format: String, #[command(flatten)] coord: CoordArgs },
+        /// M2.2: Trigger a zero-data-loss controlled primary handoff for a LogStream.
+        Handoff { #[arg(long)] managed_cluster: String, #[arg(long)] ls: String, #[arg(long)] to: String, #[arg(long, default_value_t = 2_000)] max_wait_ms: u64, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] coord: CoordArgs },
+    }
+    #[derive(Subcommand, Debug)]
     enum Command {
+        /// Manage stateless Multi-LS HA cluster specs and inspect cluster state.
+        Cluster { #[command(subcommand)] cmd: ClusterCmd },
         WalVoter {
             #[arg(long, required = true, value_delimiter = ',')] listen: Vec<SocketAddr>,
             /// Share one journal between distinct Cell ports. Use a new directory and keep the same port set on restart.
@@ -74,6 +90,8 @@ def_enums! {
             /// Phase 2.2: Single-port Multi-LS Shared Log Service (unlimited dynamic LsIds, sharded disk writers).
             #[arg(long, default_value_t = false)] multi_ls: bool,
             #[arg(long, default_value_t = simpledb_storage::wal_voter::DEFAULT_MULTI_LS_SHARDS)] log_shards: usize,
+            /// M0.3: Open Multi-LS voter in read-only quarantine mode (rejects Prepare/Append/DeleteLs/RetireLs; InspectLs only).
+            #[arg(long, default_value_t = false)] restore_quarantine: bool,
             #[arg(long)] directory: std::path::PathBuf, #[arg(long)] tls_cert: String, #[arg(long)] tls_key: String, #[arg(long)] tls_client_ca: String
         }, DataNode(DataNodeArgs),
         Primary { #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] group_commit_ms: Option<u64>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String> },
@@ -103,7 +121,11 @@ def_args! {
         #[command(flatten)] coord: CoordArgs, #[command(flatten)] tls: ServerTlsArgs, #[command(flatten)] ha: HaArgs, #[command(flatten)] obs: ObsArgs,
     }
     struct RouterArgs {
-        #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr, #[arg(long)] primary: String, #[arg(long, value_delimiter = ',')] replicas: Vec<String>, #[arg(long, env = "SIMPLEDB_CELL_ID", default_value = "default")] cell_id: String,
+        #[arg(long, default_value = "127.0.0.1:8000")] listen: SocketAddr,
+        #[arg(long, env = "SIMPLEDB_MANAGED_CLUSTER")] managed_cluster: Option<String>,
+        #[arg(long)] primary: Option<String>,
+        #[arg(long, value_delimiter = ',')] replicas: Vec<String>,
+        #[arg(long, env = "SIMPLEDB_CELL_ID")] cell_id: Option<String>,
         #[arg(long, default_value_t = false)] auth_enabled: bool, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[arg(long, env = "SIMPLEDB_HA_STORAGE")] ha_storage: Option<String>, #[arg(long, env = "SIMPLEDB_TOPOLOGY_STORAGE")] topology_storage: Option<String>,
         #[arg(long)] otlp_traces_endpoint: Option<String>, #[arg(long, env = "SIMPLEDB_DISTRIBUTED", default_value_t = false)] distributed: bool, #[arg(long, env = "SIMPLEDB_ASYNC_COMMIT", default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)] async_commit: bool,
         #[arg(long, env = "SIMPLEDB_REBALANCE_INTERVAL_SECS", default_value_t = 0)] rebalance_interval_secs: u64, #[arg(long, env = "SIMPLEDB_AUTO_SPLIT_BYTES", default_value_t = 0)] auto_split_bytes: u64, #[arg(long, env = "SIMPLEDB_PITR_RETENTION_SECS", default_value_t = 0)] pitr_retention_secs: u64,
@@ -115,9 +137,10 @@ def_args! {
     struct PitrArgs { #[arg(long)] source: String, #[arg(long)] target: String, #[arg(long, default_value = "default")] cell_id: String, #[arg(long)] to_lsn: Option<u64>, #[arg(long)] to_time: Option<String>, #[command(flatten)] coord: CoordArgs }
     struct DataNodeArgs {
         #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr,
+        #[arg(long, env = "SIMPLEDB_MANAGED_CLUSTER")] managed_cluster: Option<String>,
         #[arg(long, env = "SIMPLEDB_NODE_ID")] node_id: Option<String>,
-        #[arg(long, env = "SIMPLEDB_STORAGE", default_value = "memory://")] storage: String,
-        #[arg(long, value_delimiter = ',', default_value = "ls-0")] shards: Vec<String>,
+        #[arg(long, env = "SIMPLEDB_STORAGE")] storage: Option<String>,
+        #[arg(long, value_delimiter = ',')] shards: Option<Vec<String>>,
         #[arg(long)] cache_dir: Option<String>,
         #[arg(long, default_value_t = 0)] l2_cache_bytes: u64,
         #[arg(long)] memory_limit_bytes: Option<u64>,
@@ -224,46 +247,20 @@ fn main() -> Result<()> {
 async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
     let f = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")); tracing_subscriber::fmt().with_env_filter(f).init();
     match cli.command {
-        Command::WalVoter { listen, shared_wal, multi_ls, log_shards, directory, tls_cert, tls_key, tls_client_ca } => {
+        Command::Cluster { cmd } => run_cluster_cmd(cmd).await?,
+        Command::WalVoter { listen, shared_wal, multi_ls, log_shards, restore_quarantine, directory, tls_cert, tls_key, tls_client_ca } => {
             let cfg = TlsConfig { cert_path: tls_cert, key_path: tls_key, client_ca_path: Some(tls_client_ca) };
             let tls = simpledb_server::tls::build_tls_acceptor(&cfg)?;
-            ensure!(shared_wal || listen.len() == 1, "multiple WAL voter ports require --shared-wal"); tokio::select! {
+            ensure!(shared_wal || listen.len() == 1, "multiple WAL voter ports require --shared-wal");
+            ensure!(!restore_quarantine || multi_ls, "--restore-quarantine requires --multi-ls");
+            tokio::select! {
                 res = async {
-                    if multi_ls { simpledb_storage::wal_voter::serve_multi_ls(listen[0], &directory, log_shards, tls).await } else if shared_wal { simpledb_storage::wal_voter::serve_shared(&listen, &directory, tls).await } else { simpledb_storage::wal_voter::serve(listen[0], &directory, tls).await }
+                    if multi_ls { simpledb_storage::wal_voter::serve_multi_ls_with_quarantine(listen[0], &directory, log_shards, tls, restore_quarantine).await } else if shared_wal { simpledb_storage::wal_voter::serve_shared(&listen, &directory, tls).await } else { simpledb_storage::wal_voter::serve(listen[0], &directory, tls).await }
                 } => { res?; }
                 _ = shutdown_signal() => {}
             }
         }
-        Command::DataNode(a) => {
-            let base_obj = parse_uri(&a.storage)?;
-            let voter_eps: Option<[String; 3]> = if a.wal_voters.is_empty() { None } else {
-                ensure!(a.wal_voters.len() == 3, "--wal-voters requires exactly 3 comma-separated voter endpoints");
-                Some([a.wal_voters[0].clone(), a.wal_voters[1].clone(), a.wal_voters[2].clone()])
-            };
-            let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key).unwrap_or_default();
-            let mut mounts = Vec::with_capacity(a.shards.len()); for ls_id in &a.shards {
-                let obj = base_obj.with_sub_prefix(ls_id);
-                if let Osc::LocalFs { ref root } = obj { std::fs::create_dir_all(root)?; }
-                let wal_voters = voter_eps.as_ref().map(|eps| simpledb_common::config::WalVoters {
-                    endpoints: eps.clone(), tls: voter_tls.clone(), ls_id: Some(ls_id.clone()),
-                });
-                let coordinator = a.coord.to_coordinator(ls_id);
-                mounts.push(LsMountConfig {
-                    ls_id: ls_id.clone(), role: simpledb_common::NodeRole::Primary,
-                    storage: StorageConfig { object_store: obj, replicated_wal: a.replicated_wal, wal_voters, coordinator, ..StorageConfig::default() },
-                    primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
-                });
-            }
-            let opts = DataNodeOptions {
-                node_id: a.node_id.unwrap_or_else(|| simpledb_common::short_id("dn-", 8)), memory_limit_bytes: a.memory_limit_bytes,
-                cache_dir: a.cache_dir, l2_cache_bytes: a.l2_cache_bytes,
-                auth_cfg: AuthConfig { auth_enabled: a.auth_enabled, admin_token: a.admin_token }, base_txn_cfg: TxnConfig::default(),
-                tls: a.tls.to_config()?, bg_runtime,
-            }; let dn = start_datanode(a.listen, mounts, opts).await?; let u = dn.url(); run_served(
-                format!("SimpleDB Multi-LS DataNode '{}' listening on {u} ({} shards mounted)", dn.state.node_id, dn.state.shards.len()),
-                dn.shutdown(),
-            ).await;
-        }
+        Command::DataNode(a) => run_datanode_cmd(a, bg_runtime).await?,
         Command::WalExport { storage } => {
             let Osc::LocalFs { root } = parse_uri(&storage)? else { bail!("wal-export requires a local file:// volume"); };
             simpledb_storage::ObjectStoreClient::export_local_wal(std::path::Path::new(&root))?;
@@ -281,21 +278,364 @@ async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Res
     Ok(())
 }
 
+fn validate_datanode_args(a: &DataNodeArgs) -> Result<()> {
+    if a.managed_cluster.is_some() {
+        ensure!(
+            a.storage.is_none() && a.shards.is_none() && a.wal_voters.is_empty() && !a.replicated_wal,
+            "data-node --managed-cluster cannot be combined with --storage, --shards, --wal-voters, or --replicated-wal"
+        );
+        ensure!(a.node_id.as_deref().is_some_and(|s| !s.trim().is_empty()), "data-node --managed-cluster requires --node-id");
+        ensure!(a.coord.is_etcd(), "data-node --managed-cluster requires etcd coordinator (--etcd-endpoints)");
+    }
+    Ok(())
+}
+
+fn validate_router_args(a: &RouterArgs) -> Result<()> {
+    if a.managed_cluster.is_some() {
+        ensure!(
+            a.primary.is_none() && a.replicas.is_empty() && a.cell_id.is_none() && a.ha_storage.is_none() && a.topology_storage.is_none(),
+            "router --managed-cluster cannot be combined with --primary, --replicas, --cell-id, --ha-storage, or --topology-storage"
+        );
+        ensure!(a.coord.is_etcd(), "router --managed-cluster requires etcd coordinator (--etcd-endpoints)");
+    } else {
+        ensure!(a.primary.as_deref().is_some_and(|s| !s.trim().is_empty()), "router requires --primary unless --managed-cluster is set");
+    }
+    Ok(())
+}
+
+async fn run_cluster_cmd(cmd: ClusterCmd) -> Result<()> {
+    match cmd {
+        ClusterCmd::Validate { file } => {
+            let spec = ManagedClusterSpec::from_json_file(&file)?;
+            let out = serde_json::json!({
+                "valid": true,
+                "cluster_id": spec.cluster_id,
+                "default_cell": spec.default_cell,
+                "wal_mode": spec.wal_durability.mode,
+                "digest": spec.canonical_digest(),
+                "node_count": spec.nodes.len(),
+                "stream_count": spec.streams.len(),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        ClusterCmd::Apply { file, expected_revision, coord } => {
+            ensure!(coord.is_etcd(), "cluster apply requires etcd coordinator (--etcd-endpoints)");
+            let spec = ManagedClusterSpec::from_json_file(&file)?;
+            let cat = EtcdGlobalCatalog::connect(&coord.to_etcd_config("_global")).await?;
+            let (persisted, mod_rev, changed) = cat.apply_ha_spec(&spec, expected_revision).await?;
+            let out = serde_json::json!({
+                "cluster_id": persisted.spec.cluster_id,
+                "generation": persisted.generation,
+                "mod_revision": mod_rev,
+                "digest": persisted.digest,
+                "changed": changed,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        ClusterCmd::Status { managed_cluster, format, coord } => {
+            ensure!(coord.is_etcd(), "cluster status requires etcd coordinator (--etcd-endpoints)");
+            let base_ec = coord.to_etcd_config("_global");
+            let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+            let (persisted, mod_rev) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec)"))?;
+            ensure!(persisted.spec.cluster_id == managed_cluster, "etcd spec cluster_id '{}' does not match --managed-cluster '{managed_cluster}'", persisted.spec.cluster_id);
+            let placements: std::collections::HashMap<_, _> = cat.list_ha_placements().await?.into_iter().map(|p| (p.ls_id.clone(), p)).collect();
+            let live_nodes = cat.list_ha_nodes().await?;
+            let handoffs = cat.list_ha_handoffs().await?;
+            let ops = cat.list_ha_ops().await?;
+            let live_ids: std::collections::HashSet<&str> = live_nodes.iter().map(|n| n.node_id.as_str()).collect();
+            let (mut all_serving, mut all_redundant, mut all_balanced) = (true, true, true);
+            let mut stream_views = Vec::with_capacity(persisted.spec.streams.len());
+            for s in &persisted.spec.streams {
+                let mut ls_ec = base_ec.clone();
+                ls_ec.cell_id = s.id.clone();
+                ls_ec.mode = EtcdCoordMode::Full;
+                let leader = simpledb_storage::build_lease_backend(&CoordCfg::Etcd(ls_ec), None).await?.read_published_lease().await?;
+                let live_members: Vec<&String> = s.members.iter().filter(|m| live_ids.contains(m.as_str())).collect();
+                let serving = leader.is_some();
+                let redundant = live_members.len() == s.members.len();
+                let balanced = leader.as_ref().is_some_and(|l| l.leader_id == s.preferred_primary);
+                all_serving &= serving;
+                all_redundant &= redundant;
+                all_balanced &= balanced;
+                let init_state = placements.get(&s.id).map(|p| p.init_state);
+                stream_views.push(serde_json::json!({
+                    "ls_id": s.id,
+                    "preferred_primary": s.preferred_primary,
+                    "members": s.members,
+                    "live_members": live_members,
+                    "init_state": init_state,
+                    "leader_node_id": leader.as_ref().map(|l| l.leader_id.as_str()),
+                    "leader_url": leader.as_ref().map(|l| l.advertise_url.as_str()),
+                    "term": leader.as_ref().map(|l| l.term),
+                    "serving": serving,
+                    "redundancy_restored": redundant,
+                    "balanced": balanced,
+                }));
+            }
+            let out = serde_json::json!({
+                "cluster_id": persisted.spec.cluster_id,
+                "generation": persisted.generation,
+                "mod_revision": mod_rev,
+                "wal_mode": persisted.spec.wal_durability.mode,
+                "serving": all_serving,
+                "redundancy_restored": all_redundant,
+                "balanced": all_balanced,
+                "live_nodes": live_nodes,
+                "handoffs": handoffs,
+                "ops": ops,
+                "streams": stream_views,
+            });
+            if format.eq_ignore_ascii_case("text") {
+                println!(
+                    "cluster={} gen={} wal_mode={:?} serving={} redundancy_restored={} balanced={} live_nodes={}/{}",
+                    persisted.spec.cluster_id, persisted.generation, persisted.spec.wal_durability.mode,
+                    all_serving, all_redundant, all_balanced, live_nodes.len(), persisted.spec.nodes.len()
+                );
+                for sv in &stream_views {
+                    println!(
+                        "  ls={} leader={} term={} preferred={} serving={} redundant={} balanced={}",
+                        sv["ls_id"], sv["leader_node_id"], sv["term"], sv["preferred_primary"], sv["serving"], sv["redundancy_restored"], sv["balanced"]
+                    );
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+        }
+        ClusterCmd::Handoff { managed_cluster, ls, to, max_wait_ms, admin_token, coord } => {
+            ensure!(coord.is_etcd(), "cluster handoff requires etcd coordinator (--etcd-endpoints)");
+            let base_ec = coord.to_etcd_config("_global");
+            let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+            let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd"))?;
+            ensure!(persisted.spec.cluster_id == managed_cluster, "etcd spec cluster_id '{}' does not match '{managed_cluster}'", persisted.spec.cluster_id);
+            let to_node = persisted.spec.node(&to).ok_or_else(|| anyhow::anyhow!("target node '{to}' not declared in cluster"))?;
+            let mut ls_ec = base_ec.clone();
+            ls_ec.cell_id = ls.clone();
+            ls_ec.mode = EtcdCoordMode::Full;
+            let leader = simpledb_storage::build_lease_backend(&CoordCfg::Etcd(ls_ec), None).await?.read_published_lease().await?
+                .ok_or_else(|| anyhow::anyhow!("stream '{ls}' currently has no published primary"))?;
+            ensure!(leader.leader_id != to, "stream '{ls}' is already led by '{to}'");
+            let from_node = persisted.spec.node(&leader.leader_id).ok_or_else(|| anyhow::anyhow!("current leader '{}' not in cluster spec", leader.leader_id))?;
+            let cli = simpledb_server::tls::build_http_client(None, 4, 5)?;
+            let url = format!("{}/v1/datanode/shards/{ls}/handoff", from_node.origin.trim_end_matches('/'));
+            let mut req = cli.post(&url).json(&serde_json::json!({
+                "target_node_id": to,
+                "target_url": derive_ls_url(&to_node.origin, &ls),
+                "max_wait_ms": max_wait_ms,
+            }));
+            if let Some(ref tok) = admin_token { req = req.bearer_auth(tok); }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            ensure!(status.is_success(), "controlled handoff failed ({status}): {text}");
+            println!("{text}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
+    validate_datanode_args(&a)?;
+    if let Some(cluster_id) = a.managed_cluster {
+        let node_id = a.node_id.expect("validated node_id");
+        let base_ec = a.coord.to_etcd_config("_global");
+        let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+        let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
+        ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
+        let node_spec = persisted.spec.node(&node_id).ok_or_else(|| anyhow::anyhow!("node_id '{node_id}' is not declared in cluster '{cluster_id}'"))?;
+        let lease_ttl_secs = ((persisted.spec.ha.lease_ttl_ms / 1000) as i64).clamp(5, 60);
+        let lease_id = cat.grant_node_lease(lease_ttl_secs).await?;
+        let reg = ManagedNodeRegistration {
+            node_id: node_id.clone(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            origin: node_spec.origin.clone(),
+            spec_generation: persisted.generation,
+            maintenance: false,
+            updated_at_unix_ms: simpledb_common::now_unix_ms(),
+        };
+        if !cat.register_ha_node(&reg, lease_id).await? {
+            let _ = cat.revoke_node_lease(lease_id, &node_id).await;
+            bail!("duplicate live node_id '{node_id}' is already registered in cluster '{cluster_id}'");
+        }
+        let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key);
+        let mounts = build_managed_datanode_mounts(&persisted.spec, &node_id, &base_ec, voter_tls.clone(), TxnConfig::default(), ServerOptions::default())?;
+        let (ka_tx, mut ka_rx) = tokio::sync::watch::channel(false);
+        let (ka_cat, ka_nid) = (cat.clone(), node_id.clone());
+        let ka_interval = std::time::Duration::from_millis(((lease_ttl_secs as u64) * 1000 / 3).max(1000));
+        let ka_handle = tokio::spawn(async move {
+            let mut tk = tokio::time::interval(ka_interval);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ka_rx.changed() => if *ka_rx.borrow() { break; },
+                    _ = tk.tick() => {
+                        if let Err(e) = ka_cat.keep_alive_node_lease(lease_id).await {
+                            tracing::warn!(node_id = %ka_nid, "managed node session keepalive failed: {e}");
+                        }
+                    }
+                }
+            }
+        });
+        let opts = DataNodeOptions {
+            node_id: node_id.clone(),
+            managed_cluster: Some(cluster_id.clone()),
+            memory_limit_bytes: a.memory_limit_bytes,
+            cache_dir: a.cache_dir,
+            l2_cache_bytes: a.l2_cache_bytes,
+            auth_cfg: AuthConfig { auth_enabled: a.auth_enabled, admin_token: a.admin_token },
+            base_txn_cfg: TxnConfig::default(),
+            tls: a.tls.to_config()?,
+            bg_runtime,
+        };
+        let dn = match start_datanode(a.listen, mounts, opts).await {
+            Ok(dn) => dn,
+            Err(e) => {
+                let _ = ka_tx.send(true);
+                let _ = ka_handle.await;
+                let _ = cat.revoke_node_lease(lease_id, &node_id).await;
+                return Err(e.into());
+            }
+        };
+        // M2.1: Reconcile dynamic placement updates (`temp_members` Learner mount, `eligible_temp_members`
+        // auto-promote upgrade, and safe temporary member unmount once permanent redundancy returns).
+        let (rec_cat, rec_dn, rec_nid, rec_spec, rec_ec, rec_vtls, rec_url) = (
+            cat.clone(), dn.state.clone(), node_id.clone(), persisted.spec.clone(), base_ec.clone(), voter_tls, dn.url(),
+        );
+        let mut rec_rx = ka_tx.subscribe();
+        let rec_handle = tokio::spawn(async move {
+            let mut tk = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rec_rx.changed() => if *rec_rx.borrow() { break; },
+                    _ = tk.tick() => {}
+                }
+                if *rec_rx.borrow() { break; }
+                let Ok(placements) = rec_cat.list_ha_placements().await else { continue };
+                let Some(my_node) = rec_spec.node(&rec_nid) else { continue };
+                for pl in placements {
+                    let assigned = pl.is_assigned_member(&rec_nid);
+                    let eligible = pl.is_eligible_member(&rec_nid);
+                    if assigned {
+                        if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id)) {
+                            if eligible {
+                                let ha = HaConfig {
+                                    enabled: true, node_id: rec_nid.clone(),
+                                    advertise_url: Some(derive_ls_url(&my_node.origin, &pl.ls_id)),
+                                    lease_ttl_ms: rec_spec.ha.lease_ttl_ms,
+                                    preferred_wait_ms: if pl.preferred_primary == rec_nid { 0 } else { rec_spec.ha.preferred_wait_ms },
+                                    auto_promote: true, router_url: None, router_admin_token: None,
+                                };
+                                let _ = host.enable_auto_promote(ha, derive_ls_url(&my_node.origin, &pl.ls_id)).await;
+                            }
+                        } else if let Ok(cfg) = build_single_managed_mount(
+                            &rec_spec, &pl.ls_id, &rec_nid, eligible, &rec_ec, rec_vtls.clone(), TxnConfig::default(), ServerOptions::default(),
+                        ) && let Err(e) = rec_dn.mount_ls(cfg, &rec_url).await {
+                            tracing::warn!(ls_id = %pl.ls_id, error = %e, "M2.1 dynamic placement mount failed");
+                        }
+                    } else if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id))
+                        && host.role() != simpledb_common::NodeRole::Primary
+                    {
+                        let _ = rec_dn.unmount_ls(&pl.ls_id).await;
+                    }
+                }
+            }
+        });
+        let u = dn.url();
+        let msg = format!(
+            "SimpleDB Managed Multi-LS DataNode '{}' (cluster='{}', wal_mode={:?}) listening on {u} ({} mounted, {} pending retry)",
+            dn.state.node_id, cluster_id, persisted.spec.wal_durability.mode, dn.state.shards.len(), dn.state.failed_mounts.len()
+        );
+        run_served(msg, async move {
+            let _ = ka_tx.send(true);
+            let _ = ka_handle.await;
+            let _ = rec_handle.await;
+            dn.shutdown().await;
+            let _ = cat.revoke_node_lease(lease_id, &node_id).await;
+        }).await;
+        return Ok(());
+    }
+    let storage_uri = a.storage.unwrap_or_else(|| "memory://".into());
+    let shards = a.shards.unwrap_or_else(|| vec!["ls-0".into()]);
+    let base_obj = parse_uri(&storage_uri)?;
+    let voter_eps: Option<[String; 3]> = if a.wal_voters.is_empty() { None } else {
+        ensure!(a.wal_voters.len() == 3, "--wal-voters requires exactly 3 comma-separated voter endpoints");
+        Some([a.wal_voters[0].clone(), a.wal_voters[1].clone(), a.wal_voters[2].clone()])
+    };
+    let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key).unwrap_or_default();
+    let mut mounts = Vec::with_capacity(shards.len());
+    for ls_id in &shards {
+        let obj = base_obj.with_sub_prefix(ls_id);
+        if let Osc::LocalFs { ref root } = obj { std::fs::create_dir_all(root)?; }
+        let wal_voters = voter_eps.as_ref().map(|eps| simpledb_common::config::WalVoters {
+            endpoints: eps.clone(), tls: voter_tls.clone(), ls_id: Some(ls_id.clone()),
+        });
+        let coordinator = a.coord.to_coordinator(ls_id);
+        mounts.push(LsMountConfig {
+            ls_id: ls_id.clone(), role: simpledb_common::NodeRole::Primary,
+            storage: StorageConfig { object_store: obj, replicated_wal: a.replicated_wal, wal_voters, coordinator, ..StorageConfig::default() },
+            primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
+        });
+    }
+    let opts = DataNodeOptions {
+        node_id: a.node_id.unwrap_or_else(|| simpledb_common::short_id("dn-", 8)), managed_cluster: None,
+        memory_limit_bytes: a.memory_limit_bytes, cache_dir: a.cache_dir, l2_cache_bytes: a.l2_cache_bytes,
+        auth_cfg: AuthConfig { auth_enabled: a.auth_enabled, admin_token: a.admin_token }, base_txn_cfg: TxnConfig::default(),
+        tls: a.tls.to_config()?, bg_runtime,
+    };
+    let dn = start_datanode(a.listen, mounts, opts).await?;
+    let u = dn.url();
+    run_served(
+        format!("SimpleDB Multi-LS DataNode '{}' listening on {u} ({} shards mounted)", dn.state.node_id, dn.state.shards.len()),
+        dn.shutdown(),
+    ).await;
+    Ok(())
+}
+
 async fn run_router(a: RouterArgs) -> Result<()> {
-    let ha_storage = a.ha_storage.as_deref().map(parse_uri).transpose()?;
-    let topology_storage = a.topology_storage.as_deref().map(parse_uri).transpose()?;
-    let ha_coordinator = if a.coord.is_etcd() { Some(CoordCfg::Etcd(a.coord.to_etcd_config(&a.cell_id))) } else { ha_storage.as_ref().map(|_| CoordCfg::ObjectStore) };
+    validate_router_args(&a)?;
     let tso_mode = match a.tso_endpoint { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
     let distributed = a.distributed.then(|| DistributedConfig {
         enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, auto_split_threshold_bytes: a.auto_split_bytes, pitr_retention_secs: a.pitr_retention_secs,
         tso_mode, internal_auth_token: a.admin_token.clone(),..Default::default()
-    }); let opts = RouterOptions {
+    });
+    if let Some(cluster_id) = a.managed_cluster {
+        let base_ec = a.coord.to_etcd_config("_global");
+        let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+        let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
+        ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
+        let default_cell = persisted.spec.default_cell.clone();
+        let mut ha_ec = base_ec.clone();
+        ha_ec.cell_id = default_cell.clone();
+        ha_ec.mode = EtcdCoordMode::Full;
+        let opts = RouterOptions {
+            tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,
+            ha_storage: None, ha_coordinator: Some(CoordCfg::Etcd(ha_ec)), topology_storage: None,
+            default_cell_id: Some(default_cell.clone()),
+            otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None),
+            distributed, advertise_url: a.advertise_url, managed_cluster: Some(persisted.spec.clone()),
+        };
+        let rt = start_router_node_with_options(a.listen, String::new(), vec![], opts).await?;
+        let u = rt.url();
+        let msg = format!(
+            "SimpleDB Managed Router (cluster='{cluster_id}', default_cell='{default_cell}', streams={}) listening on {u} (ui={u}/ui)",
+            persisted.spec.streams.len()
+        );
+        run_served(msg, rt.shutdown()).await;
+        return Ok(());
+    }
+    let cell_id = a.cell_id.unwrap_or_else(|| "default".into());
+    let primary = a.primary.expect("validated primary");
+    let ha_storage = a.ha_storage.as_deref().map(parse_uri).transpose()?;
+    let topology_storage = a.topology_storage.as_deref().map(parse_uri).transpose()?;
+    let ha_coordinator = if a.coord.is_etcd() { Some(CoordCfg::Etcd(a.coord.to_etcd_config(&cell_id))) } else { ha_storage.as_ref().map(|_| CoordCfg::ObjectStore) };
+    let opts = RouterOptions {
         tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,
-        ha_storage, ha_coordinator, topology_storage, default_cell_id: Some(a.cell_id),
+        ha_storage, ha_coordinator, topology_storage, default_cell_id: Some(cell_id),
         otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None), distributed, advertise_url: a.advertise_url,
-    }; let (p, reps) = (a.primary.clone(), a.replicas.clone());
-    let rt = start_router_node_with_options(a.listen, p, reps, opts).await?; let u = rt.url();
-    let msg = format!("SimpleDB Router listening on {u} (primary={}, replicas={:?}, ui={u}/ui)", a.primary, a.replicas);
+        managed_cluster: None,
+    }; let reps = a.replicas.clone();
+    let rt = start_router_node_with_options(a.listen, primary.clone(), reps, opts).await?; let u = rt.url();
+    let msg = format!("SimpleDB Router listening on {u} (primary={primary}, replicas={:?}, ui={u}/ui)", a.replicas);
     run_served(msg, rt.shutdown()).await; Ok(())
 }
 
@@ -444,5 +784,55 @@ mod tests {
         assert!(parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit"]));
         assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit=false"]));
         assert!(!parse(&["simpledb", "router", "--primary", "http://127.0.0.1:8080", "--distributed", "--async-commit", "false"]));
+    }
+    #[test]
+    fn m1_cli_managed_cluster_mutual_exclusion_and_subcommands() {
+        // DataNode managed-cluster valid vs conflicting flags
+        let ok_dn = Cli::try_parse_from([
+            "simpledb", "data-node", "--managed-cluster", "prod", "--node-id", "dn-0",
+            "--etcd-endpoints", "http://127.0.0.1:2379",
+        ]).unwrap();
+        let Command::DataNode(dn) = ok_dn.command else { panic!("expected DataNode") };
+        validate_datanode_args(&dn).unwrap();
+
+        let bad_dn = Cli::try_parse_from([
+            "simpledb", "data-node", "--managed-cluster", "prod", "--node-id", "dn-0",
+            "--etcd-endpoints", "http://127.0.0.1:2379", "--shards", "ls-0",
+        ]).unwrap();
+        let Command::DataNode(dn_bad) = bad_dn.command else { panic!("expected DataNode") };
+        assert!(validate_datanode_args(&dn_bad).is_err());
+
+        // Router managed-cluster valid vs conflicting --primary
+        let ok_rt = Cli::try_parse_from([
+            "simpledb", "router", "--managed-cluster", "prod", "--etcd-endpoints", "http://127.0.0.1:2379",
+        ]).unwrap();
+        let Command::Router(rt) = ok_rt.command else { panic!("expected Router") };
+        validate_router_args(&rt).unwrap();
+
+        let bad_rt = Cli::try_parse_from([
+            "simpledb", "router", "--managed-cluster", "prod", "--primary", "http://127.0.0.1:8080",
+            "--etcd-endpoints", "http://127.0.0.1:2379",
+        ]).unwrap();
+        let Command::Router(rt_bad) = bad_rt.command else { panic!("expected Router") };
+        assert!(validate_router_args(&rt_bad).is_err());
+
+        // Legacy router still requires --primary
+        let missing_primary = Cli::try_parse_from(["simpledb", "router"]).unwrap();
+        let Command::Router(rt_miss) = missing_primary.command else { panic!("expected Router") };
+        assert!(validate_router_args(&rt_miss).is_err());
+
+        // Cluster subcommands & WalVoter --restore-quarantine parse cleanly
+        let cl = Cli::try_parse_from(["simpledb", "cluster", "validate", "--file", "/tmp/c.json"]).unwrap();
+        assert!(matches!(cl.command, Command::Cluster { cmd: ClusterCmd::Validate { .. } }));
+        let ho = Cli::try_parse_from([
+            "simpledb", "cluster", "handoff", "--managed-cluster", "prod", "--ls", "ls-0", "--to", "dn-1",
+            "--etcd-endpoints", "http://127.0.0.1:2379",
+        ]).unwrap();
+        assert!(matches!(ho.command, Command::Cluster { cmd: ClusterCmd::Handoff { .. } }));
+        let wv = Cli::try_parse_from([
+            "simpledb", "wal-voter", "--listen", "127.0.0.1:9001", "--multi-ls", "--restore-quarantine",
+            "--directory", "/tmp/v", "--tls-cert", "c", "--tls-key", "k", "--tls-client-ca", "ca",
+        ]).unwrap();
+        assert!(matches!(wv.command, Command::WalVoter { restore_quarantine: true, multi_ls: true, .. }));
     }
 }

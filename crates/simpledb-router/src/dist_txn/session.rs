@@ -376,34 +376,34 @@ impl DistributedRuntime {
         } else {
             None
         };
-        if let Some(m0) = fused {
-            if let Some(resp) = self.exec_fused_batch((slug, db, stmts, started), m0, plans).await? {
-                return Ok(Some(resp));
-            }
-            let _ = self.catalog.refresh().await;
-            let next = plan_batch(&self.catalog)?;
-            bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
-            plans = next.into_iter().map(Option::unwrap).collect();
-            check_batch_plans(&plans)?;
-        }
-        let plans_len = plans.len();
-        let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
-        // Phase 2.4 + D1: Acquire canonical-order in-memory pessimistic locks for hot point-PK
-        // batches with RAII cancel-safe release and automatic StalePartitionEpoch replanning.
         type PointPkMap = BTreeMap<(String, String, String), (TableTarget, u32, Vec<Bytes>)>;
         let extract_point_pks = |ps: &[DistributedPlan]| -> PointPkMap {
             let mut m: PointPkMap = BTreeMap::new();
             for p in ps {
                 if let DistributedPlan::DistributedDml { meta, targets, pk_logical_key: Some(lk), .. } = p && targets.len() == 1 {
                     let pl = &targets[0];
-                    let e = m
-                        .entry((pl.cell_id.clone(), meta.db_name.clone(), meta.schema.name.clone()))
-                        .or_insert_with(|| (meta_target(meta), pl.partition_id, Vec::new()));
-                    e.2.push(lk.clone());
+                    m.entry((pl.cell_id.clone(), meta.db_name.clone(), meta.schema.name.clone()))
+                        .or_insert_with(|| (meta_target(meta), pl.partition_id, Vec::new())).2.push(lk.clone());
                 }
             }
             m
         };
+        let replan = || async {
+            let _ = self.catalog.refresh().await;
+            let next = plan_batch(&self.catalog)?;
+            bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
+            let ps: Vec<DistributedPlan> = next.into_iter().map(Option::unwrap).collect();
+            check_batch_plans(&ps)?;
+            Ok::<_, DbError>(ps)
+        };
+        if let Some(m0) = fused {
+            if let Some(resp) = self.exec_fused_batch((slug, db, stmts, started), m0, plans).await? {
+                return Ok(Some(resp));
+            }
+            plans = replan().await?;
+        }
+        let plans_len = plans.len();
+        let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
         let mut point_pks = extract_point_pks(&plans);
         for attempt in 0..=MAX_2PC_RETRIES {
             let sts = self.alloc_u64().await?;
@@ -413,10 +413,7 @@ impl DistributedRuntime {
                 match k.lookup(self, slug, sts, preferred.as_deref()).await {
                     Ok(Some((ts, aff))) => return Ok(replay(ts, aff)),
                     Ok(None) => {}
-                    Err(DbError::ServerBusy(_)) if attempt < MAX_2PC_RETRIES => {
-                        sleep_ms(((attempt as u64 + 1) * 4).min(20)).await;
-                        continue;
-                    }
+                    Err(DbError::ServerBusy(_)) if attempt < MAX_2PC_RETRIES => { sleep_ms(((attempt as u64 + 1) * 4).min(20)).await; continue; }
                     Err(e) => return Err(e),
                 }
             }
@@ -427,78 +424,37 @@ impl DistributedRuntime {
                     let mut sorted_ks = ks.clone();
                     sorted_ks.sort();
                     sorted_ks.dedup();
-                    let pk_ref = if p_tgt.db == *db_n && p_tgt.table == *tbl_n {
-                        p_key.clone()
-                    } else {
-                        primary_reference(p_tgt, p_cid, &p_key)?
-                    };
+                    let pk_ref = if p_tgt.db == *db_n && p_tgt.table == *tbl_n { p_key.clone() } else { primary_reference(p_tgt, p_cid, &p_key)? };
                     let req = DistRpcReq::AcquirePessimisticLock {
-                        target: tgt.clone(),
-                        start_ts: sts,
-                        for_update_ts: sts,
-                        primary_key: pk_ref,
-                        primary_partition: *p_part,
-                        ttl_ms: self.cfg.lock_ttl_ms,
-                        wait_timeout_ms: 5_000,
-                        keys: sorted_ks,
+                        target: tgt.clone(), start_ts: sts, for_update_ts: sts, primary_key: pk_ref,
+                        primary_partition: *p_part, ttl_ms: self.cfg.lock_ttl_ms, wait_timeout_ms: 5_000, keys: sorted_ks,
                     };
                     match self.rpc_cell(cid, &req).await {
-                        Ok(DistRpcResp::PessimisticLocked(locked)) => {
-                            acquired_pess.push((tgt.clone(), cid.clone(), locked));
+                        Ok(DistRpcResp::PessimisticLocked(locked)) => acquired_pess.push((tgt.clone(), cid.clone(), locked)),
+                        Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => { retry = true; need_replan = true; break; }
+                        Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::Deadlock | DbError::LockWaitTimeout) if attempt < MAX_2PC_RETRIES => {
+                            sleep_ms(((attempt as u64 + 1) * 2).min(16)).await; retry = true; break;
                         }
-                        Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => {
-                            retry = true;
-                            need_replan = true;
-                            break;
-                        }
-                        Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::Deadlock | DbError::LockWaitTimeout)
-                            if attempt < MAX_2PC_RETRIES =>
-                        {
-                            sleep_ms(((attempt as u64 + 1) * 2).min(16)).await;
-                            retry = true;
-                            break;
-                        }
-                        Err(e) => {
-                            acquired_pess.release().await;
-                            return Err(e);
-                        }
-                        Ok(_) => {
-                            acquired_pess.release().await;
-                            return Err(int_err("expected PessimisticLocked"));
-                        }
+                        Err(e) => { acquired_pess.release().await; return Err(e); }
+                        Ok(_) => { acquired_pess.release().await; return Err(int_err("expected PessimisticLocked")); }
                     }
                 }
             }
             if retry {
                 acquired_pess.release().await;
-                if need_replan {
-                    let _ = self.catalog.refresh().await;
-                    let next = plan_batch(&self.catalog)?;
-                    bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
-                    plans = next.into_iter().map(Option::unwrap).collect();
-                    check_batch_plans(&plans)?;
-                    point_pks = extract_point_pks(&plans);
-                }
+                if need_replan { plans = replan().await?; point_pks = extract_point_pks(&plans); }
                 self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             if !acquired_pess.is_empty() && let Some(k) = key {
                 let re_ts = self.alloc_u64().await?;
                 match k.lookup(self, slug, re_ts, preferred.as_deref()).await {
-                    Ok(Some((ts, aff))) => {
-                        acquired_pess.release().await;
-                        return Ok(replay(ts, aff));
-                    }
+                    Ok(Some((ts, aff))) => { acquired_pess.release().await; return Ok(replay(ts, aff)); }
                     Ok(None) => {}
                     Err(DbError::ServerBusy(_)) if attempt < MAX_2PC_RETRIES => {
-                        acquired_pess.release().await;
-                        sleep_ms(((attempt as u64 + 1) * 4).min(20)).await;
-                        continue;
+                        acquired_pess.release().await; sleep_ms(((attempt as u64 + 1) * 4).min(20)).await; continue;
                     }
-                    Err(e) => {
-                        acquired_pess.release().await;
-                        return Err(e);
-                    }
+                    Err(e) => { acquired_pess.release().await; return Err(e); }
                 }
             }
             let stage_res = self.stage_and_commit((slug, db, sts), plans.clone(), key).await;
@@ -506,21 +462,12 @@ impl DistributedRuntime {
             match stage_res {
                 Ok((results, commit_lsn)) => return Ok(Some(batch_resp(results, commit_lsn, started))),
                 Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => {
-                    let _ = self.catalog.refresh().await;
-                    let next = plan_batch(&self.catalog)?;
-                    bail_if!(next.iter().any(Option::is_none), conflict_err("schema changed during batch; retry"));
-                    plans = next.into_iter().map(Option::unwrap).collect();
-                    check_batch_plans(&plans)?;
-                    point_pks = extract_point_pks(&plans);
+                    plans = replan().await?; point_pks = extract_point_pks(&plans);
                     self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
-                    continue;
                 }
-                Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::LockWaitTimeout)
-                    if attempt < MAX_2PC_RETRIES =>
-                {
+                Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::LockWaitTimeout) if attempt < MAX_2PC_RETRIES => {
                     self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                     sleep_ms(((attempt as u64 + 1) * 2).min(16)).await;
-                    continue;
                 }
                 Err(e) => return Err(e),
             }

@@ -64,6 +64,7 @@ mod dist_rel;
 pub mod dist_txn;
 mod generation;
 pub mod grpc_client;
+pub mod ha_controller;
 mod join;
 pub mod pool;
 pub mod proxy;

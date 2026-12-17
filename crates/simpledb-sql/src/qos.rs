@@ -90,6 +90,7 @@ impl Drop for QosMemTracker {
         }
     }
 }
+#[derive(Clone)]
 pub struct QueryQos { pub deadline: Instant, pub statement_micros: i64, mem: Arc<QosMemTracker> }
 impl QueryQos {
     qos_fns! { self;

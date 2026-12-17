@@ -131,7 +131,7 @@ impl Collation {
 }
 macro_rules! def_data_types {
     ($($v:ident $(($t:ty))? $({ $($f:ident: $ft:ty),* })? $(=> $s:literal)?),* $(,)?) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum DataType { $($v $(($t))? $({ $($f: $ft),* })?,)* }
         impl DataType {
             fn unit_sql(&self) -> Option<&'static str> { $(if matches!(self, Self::$v {.. }) { return def_data_types!(@opt $($s)?); })* None }

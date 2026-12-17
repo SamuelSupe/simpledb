@@ -127,10 +127,14 @@ impl PrimaryStorage {
             let (sid_c, pending_c, tracker_c, cs_c, ce_c) = (sid.clone(), pending_holder.clone(), tracker_opt.clone(), cs.clone(), ce.clone());
             async move {
                 let (mut shared_ssts, mut per_sst_clips) = matching_split_ssts(&cur_m, tid, tbl, &cs_c, &ce_c);
-                let mut cutover_lsn = cur_m.last_flushed_ts;
+                // R1.1: Capture cutover_lsn from `cur_m` (matching the exact SST set selected under
+                // L_COMPACT). Never overwrite it with a later `m.last_flushed_ts` from concurrent
+                // L_FLUSH, or writes flushed during async ref-pinning would be skipped by delta sync!
+                let cutover_lsn = cur_m.last_flushed_ts;
                 if shared_ssts.is_empty() {
                     return Ok((None, (cutover_lsn, shared_ssts, per_sst_clips)));
                 }
+                let initial_paths: HashSet<String> = shared_ssts.iter().map(|s| s.path.clone()).collect();
                 let mut pinned: Vec<String> = Vec::with_capacity(shared_ssts.len());
                 if let Some((ref holder, ref tracker)) = tracker_c {
                     for s in &shared_ssts {
@@ -146,20 +150,22 @@ impl PrimaryStorage {
                     }
                 }
                 let upd_res = mc.try_update(|m| {
-                    cutover_lsn = m.last_flushed_ts;
                     let (mut cur_shared, cur_clips) = matching_split_ssts(m, tid, tbl, &cs_c, &ce_c);
-                    // Only include SSTs that were already pinned above while holding L_COMPACT.
-                    if tracker_c.is_some() {
-                        let pin_set: HashSet<&str> = pinned.iter().map(String::as_str).collect();
-                        cur_shared.retain(|s| pin_set.contains(s.path.as_str()));
-                    }
+                    // Only include SSTs from the captured `cur_m` snapshot (which are pinned when
+                    // tracker is configured); any SST flushed concurrently after `cutover_lsn`
+                    // will be faithfully transferred by `ExportSplitDelta(after_lsn = cutover_lsn)`.
+                    cur_shared.retain(|s| initial_paths.contains(s.path.as_str()));
                     shared_ssts = cur_shared;
                     per_sst_clips = cur_clips;
                     ret_if!(shared_ssts.is_empty(), false);
                     m.retired_objects.retain(|o| !shared_ssts.iter().any(|s| s.path == o.path));
                     for s in &shared_ssts {
                         let e = m.sst_clips.entry(s.id.clone()).or_default();
-                        when!(e.shared_ref_id.is_none() => e.shared_ref_id = Some(format!("{sid_c}:src:{}", s.id)));
+                        if e.shared_ref_id.is_none() {
+                            let rid = format!("{sid_c}:src:{}", s.id);
+                            if tracker_c.is_none() { m.applied_split_refs.insert(rid.clone()); }
+                            e.shared_ref_id = Some(rid);
+                        }
                     }
                     true
                 }).await;

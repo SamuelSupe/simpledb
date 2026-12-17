@@ -35,32 +35,14 @@ use simpledb_txn::TxnManager;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-fn open_cfg(dir: &TempDir) -> StorageConfig {
-    StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() }, group_commit_interval_ms: 1,
-        gc_grace_period_secs: 0, replica_poll_interval_ms: 20, replica_lsn_wait_timeout_ms: 1_000, blob_inline_threshold_bytes: 256,..StorageConfig::default()
-    }
-}
-struct AuditCluster { _dirs: Vec<TempDir>, primaries: Vec<RunningNode>, router: RunningRouter, client: Client }
+use crate::common::{DistCluster, local_cfg};
+fn open_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
+struct AuditCluster(DistCluster);
+impl std::ops::Deref for AuditCluster { type Target = DistCluster; fn deref(&self) -> &Self::Target { &self.0 } }
 impl AuditCluster {
-    async fn start() -> Self {
-        let (mut dirs, mut primaries, mut specs) = (Vec::new(), Vec::new(), Vec::new()); for i in 1..=3 {
-            let cid = format!("cell-{i}"); let dir = tempfile::tempdir().unwrap();
-            let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&dir), TxnConfig::default(), AuthConfig::default()).await
-            .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(dir);
-        }
-        let dcfg = DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit: true, lock_ttl_ms: 3_000,..DistributedConfig::default() };
-        let router = start_router_node_with_options(
-            "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(),
-            vec![], RouterOptions { default_cell_id: Some(specs[0].0.clone()), distributed: Some(dcfg),..RouterOptions::default() },
-        ).await.unwrap(); for (cid, url) in specs.into_iter().skip(1) { router.state.directory.upsert_cell(cid, url, vec![]); }
-        tokio::time::sleep(Duration::from_millis(50)).await; Self { _dirs: dirs, primaries, router, client: Client::builder().no_gzip().no_zstd().build().unwrap() }
-    }
-    async fn query(&self, sql: &str, params: Value) -> Value {
-        let r = self.client.post(format!("{}/v1/query", self.router.url())).json(&json!({"sql": sql, "params": params})).send().await.unwrap();
-        let st = r.status().as_u16(); let txt = r.text().await.unwrap(); assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {txt}"); serde_json::from_str(&txt).unwrap()
-    }
-    async fn shutdown(self) { self.router.shutdown().await; for p in self.primaries { p.shutdown().await; } }
+    async fn start() -> Self { Self(DistCluster::start_3cell().await) }
+    async fn query(&self, sql: &str, params: Value) -> Value { self.0.query_params(sql, params).await }
+    async fn shutdown(self) { self.0.shutdown().await; }
 }
 // ===========================================================================
 // 1. SQL-P0-1: Lossless MySQL string escaping round-trip & zero SQLi

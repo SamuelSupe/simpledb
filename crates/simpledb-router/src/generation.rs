@@ -256,6 +256,11 @@ impl DistributedRuntime {
             }
         }
         let cutover_started = Instant::now();
+        // R1.2: Track whether `publish_ddl` was entered so a cutover timeout/error after
+        // etcd `DdlAction::Publish` NEVER sends `TrimSplitSource` to `target_cell` (which
+        // would wipe the newly published live partition!).
+        let publish_attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_flag = publish_attempted.clone();
         let cutover_res = with_guard!(g = self.acquire(None, true).await?; Duration::from_secs(30) => {
             self.catalog.refresh().await?; let cur = self.catalog.get_cached(&meta.tenant_slug, &meta.db_name, &meta.schema.name)
                 .filter(|m| m.schema.table_id == meta.schema.table_id && m.schema_version == meta.schema_version)
@@ -271,7 +276,9 @@ impl DistributedRuntime {
             let mut next = (*cur).clone(); next.partition_epoch = new_schema.partition.as_ref().map_or(cur.partition_epoch + 1, |p| p.epoch);
             next.schema = new_schema; next.schema_version = next.schema.schema_version; let trim_target = meta_target(&next);
             let src_keeps_parts = next.schema.partition.as_ref().is_some_and(|p| p.distinct_cell_ids().iter().any(|c| c == source_cell));
-            let job = self.prepare_ddl(&g, [(&next, false)]).await?; self.publish_ddl(&g, &job, vec![next]).await?;
+            let job = self.prepare_ddl(&g, [(&next, false)]).await?;
+            pub_flag.store(true, Ordering::Release);
+            self.publish_ddl(&g, &job, vec![next]).await?;
             if source_cell != target_cell && (!src_keeps_parts || clip_start.is_some() || clip_end.is_some()) {
                 let mut last_err = None;
                 for attempt in 0..3 {
@@ -288,8 +295,9 @@ impl DistributedRuntime {
         match cutover_res {
             Ok(Ok(())) => {}
             other => {
-                // Phase F2: Clean up staged split rows on `target_cell` if cutover aborted before publish.
-                if source_cell != target_cell && (used_zero_copy_sst || delta_ops_applied > 0) {
+                // Phase F2 + R1.2: Clean up staged split rows on `target_cell` ONLY when cutover
+                // deterministically aborted BEFORE `publish_ddl` was attempted.
+                if !publish_attempted.load(Ordering::Acquire) && source_cell != target_cell && (used_zero_copy_sst || delta_ops_applied > 0) {
                     let _ = self.rpc_cell(target_cell, &DistRpcReq::TrimSplitSource { target: src_target, clip_start, clip_end }).await;
                 }
                 other.map_err(|_| DbError::LockWaitTimeout)??;

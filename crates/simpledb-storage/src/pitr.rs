@@ -65,10 +65,12 @@ def_fns! {
     let (mut wals, mut weps) = (BTreeMap::<u64, Vec<(Option<Epoch>, String)>>::new(), HashSet::new()); for p in src.list_prefix("wal/").await? {
         if let Some((ep, _)) = crate::wal_archive::pack_end(&p) {
             if let Some(raw) = src.get(&p).await? {
-                match crate::wal_archive::pack_entries(&p, &raw) {
-                    Ok(es) => { weps.insert(ep); for (s, q) in es { wals.entry(s).or_default().push((Some(ep), q)); } }
-                    Err(e) => tracing::warn!(path = %p, error = %e, "skipping corrupt WAL archive"),
-                }
+                // R2.3: Fail closed on corrupt `.wpack` archives instead of silently skipping
+                // and dropping committed tail transactions during offline PITR / DR bootstrap.
+                let es = crate::wal_archive::pack_entries(&p, &raw)
+                    .map_err(|e| cor(format!("corrupt WAL archive '{p}': {e}")))?;
+                weps.insert(ep);
+                for (s, q) in es { wals.entry(s).or_default().push((Some(ep), q)); }
             }
         } else if let Some((ep, seq)) = parse_any_wal_path(&p) {
             when!(let Some(e) = ep => weps.insert(e)); wals.entry(seq).or_default().push((ep, p));

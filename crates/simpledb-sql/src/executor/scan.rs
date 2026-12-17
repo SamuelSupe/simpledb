@@ -149,19 +149,34 @@ impl<'a> ScanCtx<'a> {
             let (mut rows, mut scanned, pl) = (Vec::new(), 0usize, pfx.len()); for (mut lo, mut hi) in ranges {
                 let mut page = if cur { 1024 } else { self.6.map_or(1024, |n| n.clamp(1, 256)) }; loop {
                     let cap = page.min(max_s.saturating_sub(scanned).saturating_add(1));
-                    let kvs = cx.scan_ord(tx.as_deref(), (&lo, &hi), ts, (Some(cap), rev)).await?; for (k, v) in &kvs {
-                        scanned += 1; cx.check_scan(scanned, max_s)?; let r_opt = if let Some((idx, nc)) = sec {
-                            if let Some(cmap) = cov.as_ref() {
-                                Some(decode_cov_row(s, idx, pl, (k, v), cmap)?)
-                            } else if let Some(epk) = btree_epk(idx, pl, nc, k, v) && let Some(rv) = cx
-                                    .get_snap(tx.as_deref(), &cx.row_key(s.table_id, &epk)).await? {
-                                Some(cx.dec_mask(tx.as_deref(), (s, &epk, &rv, mask.as_deref()), false).await?)
-                            } else { None }
-                        } else if let (Some(lm), Some(t)) = (self.2, tx.as_deref_mut()) {
-                            self.lock_verify(t, (k, &k[pl..], v, lm, mask.as_deref(), ts)).await?
-                        } else { let d = (s, &k[pl..], v, mask.as_deref()); Some(cx.dec_mask(tx.as_deref(), d, BlobReadMode::At(ts)).await?) };
-                        if let Some(r) = r_opt && (cur || eval_opt_pred(fp.as_ref(), self.5, &r, self.4)?)
-                        { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                    let kvs = cx.scan_ord(tx.as_deref(), (&lo, &hi), ts, (Some(cap), rev)).await?;
+                    // PERF-6c: Batch non-covering secondary-index base-row fetches via `multi_get` when read-only/auto-commit.
+                    if let Some((idx, nc)) = sec && cov.is_none() && tx.is_none() && kvs.len() > 1 {
+                        let epks: Vec<Option<Bytes>> = kvs.iter().map(|(k, v)| btree_epk(idx, pl, nc, k, v)).collect();
+                        let rks: Vec<Bytes> = epks.iter().flatten().map(|epk| cx.row_key(s.table_id, epk)).collect();
+                        let mut vals = cx.scoped.multi_get(&rks, cx.snapshot_lsn).await?.into_iter();
+                        for epk_opt in epks {
+                            scanned += 1; cx.check_scan(scanned, max_s)?;
+                            if let Some(epk) = epk_opt && let Some(Some(rv)) = vals.next() {
+                                let r = cx.dec_mask(None, (s, &epk, &rv, mask.as_deref()), false).await?;
+                                if eval_opt_pred(fp.as_ref(), self.5, &r, self.4)? { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                            }
+                        }
+                    } else {
+                        for (k, v) in &kvs {
+                            scanned += 1; cx.check_scan(scanned, max_s)?; let r_opt = if let Some((idx, nc)) = sec {
+                                if let Some(cmap) = cov.as_ref() {
+                                    Some(decode_cov_row(s, idx, pl, (k, v), cmap)?)
+                                } else if let Some(epk) = btree_epk(idx, pl, nc, k, v) && let Some(rv) = cx
+                                        .get_snap(tx.as_deref(), &cx.row_key(s.table_id, &epk)).await? {
+                                    Some(cx.dec_mask(tx.as_deref(), (s, &epk, &rv, mask.as_deref()), false).await?)
+                                } else { None }
+                            } else if let (Some(lm), Some(t)) = (self.2, tx.as_deref_mut()) {
+                                self.lock_verify(t, (k, &k[pl..], v, lm, mask.as_deref(), ts)).await?
+                            } else { let d = (s, &k[pl..], v, mask.as_deref()); Some(cx.dec_mask(tx.as_deref(), d, BlobReadMode::At(ts)).await?) };
+                            if let Some(r) = r_opt && (cur || eval_opt_pred(fp.as_ref(), self.5, &r, self.4)?)
+                            { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                        }
                     }
                     brk_if!(kvs.len() < cap); let last = &kvs.last().unwrap().0;
                     if rev { hi = last.clone(); } else { let mut next = last.to_vec(); next.push(0); lo = Bytes::from(next); }
@@ -181,17 +196,35 @@ impl<'a> ScanCtx<'a> {
             let (fp, mask) = (self.5.and_then(|w| CompiledPred::try_compile(w, self.4)), col_mask(s, self.3)); let (pks, count_scan) = match ap {
                 Ap::PkMultiPointGet { pk_vals_list } if !cur => (pk_vals_list.iter().map(|v| encode_pk_suffix(v)).collect::<Vec<_>>(), true),
                 _ => (cx.scan_pks(tx.as_deref(), s, ap, (ts, self.5.is_none().then_some(self.6).flatten()), rev).await?, false),
-            }; let mut rows = Vec::with_capacity(self.6.unwrap_or(pks.len()).min(pks.len())); for (i, epk) in pks.into_iter().enumerate() {
-                if count_scan { cx.check_scan(i + 1, max_s)?; } else { cx.tick(i)?; }
-                let rk = cx.row_key(s.table_id, &epk); let r_opt = if let (Some(lm), Some(t)) = (self.2, tx.as_deref_mut()) {
-                    match t.get_at(cx.scoped, &rk, ts).await? {
-                        Some(cv) => { self.lock_verify(t, (&rk, &epk, &cv, lm, mask.as_deref(), ts)).await? }
-                        None => None,
+            };
+            let mut rows = Vec::with_capacity(self.6.unwrap_or(pks.len()).min(pks.len()));
+            if !cur && tx.is_none() && pks.len() > 1 {
+                let chunk_sz = if count_scan { 256.min(max_s.saturating_add(1)).max(1) } else { 256 };
+                for (ci, chunk) in pks.chunks(chunk_sz).enumerate() {
+                    let rks: Vec<Bytes> = chunk.iter().map(|epk| cx.row_key(s.table_id, epk)).collect();
+                    let vals = cx.scoped.multi_get(&rks, cx.snapshot_lsn).await?;
+                    for (j, (epk, rv_opt)) in chunk.iter().zip(vals).enumerate() {
+                        let idx_i = ci * chunk_sz + j;
+                        if count_scan { cx.check_scan(idx_i + 1, max_s)?; } else { cx.tick(idx_i)?; }
+                        if let Some(rv) = rv_opt {
+                            let r = cx.dec_mask(None, (s, epk, &rv, mask.as_deref()), false).await?;
+                            if eval_opt_pred(fp.as_ref(), self.5, &r, self.4)? { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                        }
                     }
-                } else if let Some(rv) = cx.get_snap(tx.as_deref(), &rk).await? {
-                    let r = cx.dec_mask(tx.as_deref(), (s, &epk, &rv, mask.as_deref()), false).await?;
-                    eval_opt_pred(fp.as_ref(), self.5, &r, self.4)?.then_some(r)
-                } else { None }; if let Some(r) = r_opt { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                }
+            } else {
+                for (i, epk) in pks.into_iter().enumerate() {
+                    if count_scan { cx.check_scan(i + 1, max_s)?; } else { cx.tick(i)?; }
+                    let rk = cx.row_key(s.table_id, &epk); let r_opt = if let (Some(lm), Some(t)) = (self.2, tx.as_deref_mut()) {
+                        match t.get_at(cx.scoped, &rk, ts).await? {
+                            Some(cv) => { self.lock_verify(t, (&rk, &epk, &cv, lm, mask.as_deref(), ts)).await? }
+                            None => None,
+                        }
+                    } else if let Some(rv) = cx.get_snap(tx.as_deref(), &rk).await? {
+                        let r = cx.dec_mask(tx.as_deref(), (s, &epk, &rv, mask.as_deref()), false).await?;
+                        eval_opt_pred(fp.as_ref(), self.5, &r, self.4)?.then_some(r)
+                    } else { None }; if let Some(r) = r_opt { ret_if!(self.push(&mut rows, r)? => Ok(rows)); }
+                }
             }
             Ok(rows)
         }
@@ -240,29 +273,12 @@ impl<'a> ExecCtx<'a> {
                         }
                         ret_if!(pids.is_empty() => Ok(Vec::new())); let (mut multi, mut is_eq, mut ppks) = (pids.len() > 1, true, Vec::new());
                         for pid in pids {
-                            let eq_s = |v: &Jv| { let p = encode_inverted_val_prefix(tid, tbl, iid, pid, v); let e = pend(&p); (p, e, true) };
-                            let mut scans = Vec::with_capacity(3); match pred {
-                                Ip::Eq { val, .. } => {
-                                    scans.push(eq_s(val)); if let Jv::Bool(b) = val { scans.push(eq_s(&Jv::from_i64(i64::from(*b)))); }
-                                    else if *val == Jv::from_i64(0) { scans.push(eq_s(&Jv::Bool(false))); }
-                                    else if *val == Jv::from_i64(1) { scans.push(eq_s(&Jv::Bool(true))); }
-                                }
-                                Ip::Range { low, high, .. } => {
-                                    let nhi = match high {
-                                        Rb::Included(Jv::Bool(v)) => Rb::Included(Jv::from_i64(i64::from(*v))),
-                                        Rb::Excluded(Jv::Bool(v)) => Rb::Excluded(Jv::from_i64(i64::from(*v))), o => o.clone(),
-                                    }; let (a, b) = jrng(&encode_inverted_path_prefix(tid, tbl, iid, pid), low, &nhi);
-                                    if matches!(low, Rb::Included(Jv::Number(_)) | Rb::Excluded(Jv::Number(_))) {
-                                        for bv in [false, true] {
-                                            let nv = Jv::from_i64(i64::from(bv));
-                                            let ok_l = match low { Rb::Included(l) => nv >= *l, Rb::Excluded(l) => nv > *l, _ => false };
-                                            let ok_h = match &nhi { Rb::Unbounded => true, Rb::Included(h) => nv <= *h, Rb::Excluded(h) => nv < *h };
-                                            if ok_l && ok_h { scans.push(eq_s(&Jv::Bool(bv))); }
-                                        }
-                                    }
-                                    scans.push((a, b, false));
-                                }
-                            }
+                            let eq_s = |v: &Jv| { let p = encode_inverted_val_prefix(tid, tbl, iid, pid, v); let e = pend(&p); Ok((p, e, true)) };
+                            let scans = crate::collated_ops::expand_inverted_pred_scans(
+                                pred,
+                                eq_s,
+                                |low, nhi| { let (a, b) = jrng(&encode_inverted_path_prefix(tid, tbl, iid, pid), low, nhi); Ok(Some((a, b, false))) },
+                            )?;
                             multi |= scans.len() > 1; for (lo, hi, eq_f) in scans {
                                 is_eq &= eq_f;
                                 // Item 5: push early_limit down for single exact pure-object Eq predicate.

@@ -388,8 +388,13 @@ impl CompactionCtx<'_> {
         }
         pub(crate) async fn compact_l0_to_l1(&self, safe_gc_ts: Lsn, force: bool) -> OptM {
             let mut latest = self.compact_lock_cf(safe_gc_ts, force).await?; let m = self.coord.current().await;
-            // Keep CF_LOCK isolated in `sst/l0_lock/` unless force-compacting legacy/deep state.
-            let l0: Vec<Sm> = m.l0_ssts.iter().filter(|s| force || s.cf_filter() != Some(ColumnFamily::Lock)).cloned().collect();
+            // R1.4: Keep CF_LOCK isolated in `sst/l0/lock_*` on the normal fast path, EXCEPT when
+            // any unprefixed/mixed L0 SST (`handle_stream_commit` / `install_shared_split_ssts`)
+            // also contains CF_LOCK keys — in that case, compact `lock_*` together with L0->L1 so
+            // older lock SSTs can never stay in L0 above newer lock tombstones pushed to L1!
+            let has_mixed_lock = m.l0_ssts.iter().any(|s| s.cf_filter() != Some(ColumnFamily::Lock) && s.matches_cf(ColumnFamily::Lock));
+            let include_locks = force || has_mixed_lock;
+            let l0: Vec<Sm> = m.l0_ssts.iter().filter(|s| include_locks || s.cf_filter() != Some(ColumnFamily::Lock)).cloned().collect();
             let (l1, deeper) = (m.levels.first().cloned().unwrap_or_default(), m.levels.iter().skip(1).any(|lv| !lv.is_empty()));
             let (d_gc, gc_wm, has_drop) = gc_wms(&m, safe_gc_ts); ret_if!(l0.is_empty() && l1.is_empty() && !deeper, Ok(latest)); if force && deeper {
                 let (bot, l0r): (_, Vec<_>) = (m.levels.len().saturating_sub(1), l0.iter().rev().cloned().collect());
@@ -469,14 +474,16 @@ def_fns! {
     bail_if!(coord.is_fenced(), E::WriterFenced); let (mut m, bk, now) = (coord.current().await, coord.backend(), now_unix_secs());
     when!(has_newer_ep(coord, &m).await? => coord.mark_fenced(); return Err(E::WriterFenced));
     let is_old = |mt: Option<u64>| mt.map_or(grace == 0, |t| now.saturating_sub(t) >= grace); let (mut del, mut exp) = (0usize, BTreeSet::new());
-    for obj in &m.retired_objects {
-        bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
-        if !old { continue; }
-        // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
-        if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
-            continue;
+    if m.pinned_snapshots.is_empty() {
+        for obj in &m.retired_objects {
+            bail_if!(coord.is_fenced(), E::WriterFenced); let old = now.saturating_sub(obj.retired_at_unix_secs) >= grace;
+            if !old { continue; }
+            // Phase F2: Fail closed against deleting any retired SST that still has an active cross-LS pin.
+            if let Some(tracker) = sst_refs && !matches!(tracker.has_active_ref(&obj.path).await, Ok(false)) {
+                continue;
+            }
+            when!(store.delete(&obj.path).await.is_ok() => exp.insert(obj.path.clone()); del += 1);
         }
-        when!(store.delete(&obj.path).await.is_ok() => exp.insert(obj.path.clone()); del += 1);
     }
     if !exp.is_empty() {
         match coord.update(|cm| cm.retired_objects.retain(|o| !exp.contains(&o.path))).await {
@@ -486,7 +493,7 @@ def_fns! {
     }
     bail_if!(coord.is_fenced(), E::WriterFenced); let need_w = wal_gc != WalGc::Skip && (m.last_flushed_wal_seq > 16 || bk.uses_epoch_paths());
     let wal_objs = pick!(need_w => store.list_prefix_with_meta("wal/").await.ok() ; None); let mut pruned = 0u64;
-    if m.last_flushed_wal_seq > 16 && let Some(es) = &wal_objs {
+    if m.pinned_snapshots.is_empty() && m.last_flushed_wal_seq > 16 && let Some(es) = &wal_objs {
         let cut = m.last_flushed_wal_seq - 16; let (mut by_s, mut contig) = (BTreeMap::<u64, Vec<(&str, Option<u64>)>>::new(), cut);
         for (p, mt) in es {
             if let Some((_, f, end)) = pack_bounds(p) {
@@ -507,20 +514,11 @@ def_fns! {
             }
         }
     }
-    // BUG-68: never prune etcd manifest log entries or S3 manifest objects while historical snapshots are pinned.
-    let min_mid = pick!(m.pinned_snapshots.is_empty() => m.manifest_id.saturating_sub(MANIFEST_OBJECT_RETAIN_COUNT) ; 0);
+    // R1.3: Defer manifest pruning until Step 1b where we align `aligned_cut` strictly below a
+    // verified FULL checkpoint (never deleting the base checkpoint of retained `SMDBMNF4` deltas)
+    // and NEVER delete historical manifests in ObjectStore / LeaseOnly mode (`!uses_epoch_paths`),
+    // where `manifest/{id}` existence is the CAS fencing & replication advance barrier.
     let mut pruned_mid = 0u64;
-    if min_mid > 0 {
-        if bk.uses_epoch_paths() {
-            match bk.prune_manifest_index_le(min_mid, m.writer_epoch).await {
-                Ok(()) => { pruned_mid = min_mid; }
-                Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
-                Err(_) => {}
-            }
-        } else {
-            pruned_mid = min_mid;
-        }
-    }
     // R6-S5: Prune stale manifest metadata (`dropped_tenants`, `mvcc_lock_tables`, `epoch_wal_history`)
     // once all SSTs/WALs referencing them have been fully compacted/pruned.
     let has_prunable_meta = m.dropped_tenants.iter().any(|(&t, &d)| can_prune_dropped_tenant(&m, t, d))
@@ -557,7 +555,7 @@ def_fns! {
         && !newer_ep && let Ok(sst_objs) = store.list_prefix_with_meta("sst/").await
     {
         let m_fresh = coord.current().await; let has_untracked_shared = sst_refs.is_none()
-            && m_fresh.sst_clips.values().any(|c| c.shared_ref_id.is_some());
+            && (!m_fresh.applied_split_refs.is_empty() || m_fresh.sst_clips.values().any(|c| c.shared_ref_id.is_some()));
         if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_untracked_shared && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true)
         {
             let mut live_ssts: HashSet<String> = m_fresh.l0_ssts.iter().chain(m_fresh.levels.iter().flatten()).map(|s| s.path.clone()).collect();
@@ -571,27 +569,52 @@ def_fns! {
             }
         }
     }
-    // Step 1b: Reclaim historical superseded S3 `manifest/` objects older than both `grace` and the
-    // delta-checkpoint retention window (`MANIFEST_OBJECT_RETAIN_COUNT >= 2 * checkpoint_interval`).
-    // List `manifest/` BEFORE reading `m_fresh` (BUG-24 invariant) so concurrently pinned snapshots
-    // or newly committed delta ancestors are never deleted.
+    // Step 1b (R1.3): Reclaim historical superseded S3 `manifest/` objects ONLY in epoch-indexed
+    // mode (`bk.uses_epoch_paths()`) and ONLY strictly below a verified FULL checkpoint (`!MNF4`),
+    // so every retained `SMDBMNF4` delta chain remains 100% decodable for PITR & DR bootstrap.
+    // List `manifest/` BEFORE reading `m_fresh` (BUG-24 invariant).
     let mut cached_manifest_objs: Option<Vec<(String, Option<u64>)>> = None;
-    if pruned_mid > 0 && !coord.is_fenced() && !newer_ep && let Ok(es) = store.list_prefix_with_meta("manifest/").await {
+    let mut cached_canon_refs: Option<Vec<crate::coord::ManifestEntryRef>> = None;
+    if bk.uses_epoch_paths() && m.pinned_snapshots.is_empty() && m.manifest_id > MANIFEST_OBJECT_RETAIN_COUNT
+        && !coord.is_fenced() && !newer_ep && let Ok(es) = store.list_prefix_with_meta("manifest/").await
+    {
         let m_fresh = coord.current().await;
         if m_fresh.pinned_snapshots.is_empty() && !coord.is_fenced() && !has_newer_ep(coord, &m_fresh).await.unwrap_or(true) {
             let safe_retain = MANIFEST_OBJECT_RETAIN_COUNT
                 .max(u64::from(m_fresh.delta_chain_depth) + u64::from(MANIFEST_DELTA_CHECKPOINT_INTERVAL));
-            let cut = pruned_mid.min(m_fresh.manifest_id.saturating_sub(safe_retain));
-            let mut kept = Vec::with_capacity(es.len());
-            for (p, mt) in es {
-                bail_if!(coord.is_fenced(), E::WriterFenced);
-                if parse_any_manifest_path(&p).is_some_and(|(_, id)| id > 0 && id <= cut) && is_old(mt) && store.delete(&p).await.is_ok() {
-                    del += 1;
-                    continue;
+            let cand_cut = m_fresh.manifest_id.saturating_sub(safe_retain);
+            let mut aligned_cut = 0u64;
+            if cand_cut > 0 && let Ok(cm) = bk.list_manifest_refs().await {
+                let max_probe = (MANIFEST_DELTA_CHECKPOINT_INTERVAL as usize) + 8;
+                for r in cm.iter().rev().filter(|r| r.manifest_id <= cand_cut + 1).take(max_probe) {
+                    if let Ok(Some(raw)) = store.get(&r.object_path).await && !crate::manifest::is_delta_manifest_bytes(&raw) {
+                        aligned_cut = r.manifest_id.saturating_sub(1);
+                        break;
+                    }
                 }
-                kept.push((p, mt));
+                cached_canon_refs = Some(cm);
             }
-            cached_manifest_objs = Some(kept);
+            if aligned_cut > 0 {
+                match bk.prune_manifest_index_le(aligned_cut, m_fresh.writer_epoch).await {
+                    Ok(()) => { pruned_mid = aligned_cut; }
+                    Err(E::WriterFenced) => { coord.mark_fenced(); return Err(E::WriterFenced); }
+                    Err(_) => {}
+                }
+            }
+            if pruned_mid > 0 {
+                let mut kept = Vec::with_capacity(es.len());
+                for (p, mt) in es {
+                    bail_if!(coord.is_fenced(), E::WriterFenced);
+                    if parse_any_manifest_path(&p).is_some_and(|(_, id)| id > 0 && id <= pruned_mid) && is_old(mt) && store.delete(&p).await.is_ok() {
+                        del += 1;
+                        continue;
+                    }
+                    kept.push((p, mt));
+                }
+                cached_manifest_objs = Some(kept);
+            } else {
+                cached_manifest_objs = Some(es);
+            }
         } else {
             cached_manifest_objs = Some(es);
         }
@@ -620,9 +643,13 @@ def_fns! {
         Some(es) => Ok(es),
         None => store.list_prefix_with_meta("manifest/").await,
     };
-    if let Ok(es) = manifest_objs && let Ok(cm) = bk.list_manifest_refs().await && !cm.is_empty()
+    let canon_refs = match cached_canon_refs {
+        Some(cm) => Ok(cm),
+        None => bk.list_manifest_refs().await,
+    };
+    if let Ok(es) = manifest_objs && let Ok(cm) = canon_refs && !cm.is_empty()
     {
-        let lo = cm.first().map_or(u64::MAX, |r| r.manifest_id.saturating_sub(1)).max(min_mid);
+        let lo = cm.first().map_or(u64::MAX, |r| r.manifest_id.saturating_sub(1)).max(pruned_mid);
         let hi = m.manifest_id.min(cm.last().map_or(0, |r| r.manifest_id));
         let canon: HashSet<String> = cm.into_iter().map(|r| r.object_path).collect(); del += sweep_orphans(store, coord, es, &canon, is_old, |p| {
             parse_epoch_manifest_path(p).is_some_and(|(e, id)| is_orph(e, id, lo, hi))
@@ -768,18 +795,20 @@ async fn step1b_cross_sst_large_mvcc_data_gc_and_historical_manifest_gc() {
         let r = SstReader::open(store.clone(), cache.clone(), s, 0).await.unwrap();
         assert!(r.get_latest_visible(&dk_old, 100).await.unwrap().is_none(), "orphaned >4 KiB 0x07 MVCC_DATA must be purged from L1");
     }
-    // Part B: Historical S3 `manifest/` object GC keeps delta-checkpoint window intact & deletes older manifests.
+    // Part B (R1.3): ObjectStore (`!uses_epoch_paths()`) preserves historical `manifest/` objects
+    // so `put_if_not_exists` CAS fencing, `has_newer_ep()`, and sequential Replica sync never break,
+    // while every MNF4 delta chain remains 100% decodable.
     for i in 0..160u64 {
         coord.update(|m| { m.last_flushed_wal_seq = i + 1; }).await.unwrap();
     }
     let before = store.list_prefix("manifest/").await.unwrap().len();
     assert!(before >= 160, "expected >=160 manifests before GC, got {before}");
-    let deleted = run_gc(&store, &coord, 0).await.unwrap();
-    assert!(deleted >= 30, "expected >=30 historical manifest objects reclaimed, got {deleted}");
+    let _deleted = run_gc(&store, &coord, 0).await.unwrap();
     let after = store.list_prefix("manifest/").await.unwrap().len();
-    assert!(after <= 135, "historical manifest objects must stay bounded after GC, got {after}");
+    assert!(after >= before, "R1.3: ObjectStore mode must preserve historical manifest objects for CAS fencing (before={before}, after={after})");
+    assert!(store.exists(&crate::manifest::manifest_path(1)).await.unwrap());
     let head = coord.current().await;
     let decoded = load_latest_manifest(&store).await.unwrap().unwrap();
-    assert_eq!(decoded.manifest_id, head.manifest_id, "latest manifest & MNF4 delta chain must remain decodable after historical manifest GC");
+    assert_eq!(decoded.manifest_id, head.manifest_id, "latest manifest & MNF4 delta chain must remain decodable");
     assert_eq!(decoded.last_flushed_wal_seq, head.last_flushed_wal_seq);
 }

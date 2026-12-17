@@ -7,10 +7,19 @@ pub(super) const MAX_PENDING: u64 = 2048;
 pub(super) struct ProposalRoute(Option<u64>, Option<Client>, Option<Instant>);
 def_fns! {
     pub(super) fn pending_path(ep: Epoch, seq: u64) -> String { format!("wal/e{ep:010}_s{seq:020}{PENDING_SUFFIX}") }
-    fn known_outcome(resp: &TxnResponse, exp: &Wref, ep: Epoch) -> Option<Result<(), Cpe>> {
-        let (cur, slot) = parse_or_else(resp); ret_if!(cur != ep, Some(Err(Cpe::AlreadyExists)));
-        let canon: Wref = ok_or!(dec_json(&slot?.1) => |e| return Some(Err(Cpe::Other(e))));
-        Some(pick!(wal_ref_matches(&canon, exp, ep) => Ok(()) ; Err(Cpe::AlreadyExists)))
+    /// R2.1: Inspect `wl(seq)` BEFORE epoch so an entry that actually committed before a
+    /// concurrent failover returns `Ok(())` rather than false `AlreadyExists`. When probing
+    /// after a transport error (`from_failed_txn == false`) and `slot` is absent under a newer
+    /// epoch, return `None` (caller emits `CommitOutcomeUnknown`) because the new primary may
+    /// have already flushed & pruned our committed WAL.
+    fn known_outcome(resp: &TxnResponse, exp: &Wref, ep: Epoch, from_failed_txn: bool) -> Option<Result<(), Cpe>> {
+        let (cur, slot) = parse_or_else(resp);
+        if let Some((_, raw)) = slot {
+            let canon: Wref = ok_or!(dec_json(&raw) => |e| return Some(Err(Cpe::Other(e))));
+            return Some(pick!(wal_ref_matches(&canon, exp, ep) => Ok(()) ; Err(Cpe::AlreadyExists)));
+        }
+        ret_if!(from_failed_txn && cur != ep, Some(Err(Cpe::AlreadyExists)));
+        None
     }
 }
 impl EtcdMetadataBackend {
@@ -33,12 +42,12 @@ impl EtcdMetadataBackend {
             let st = tokio::time::Instant::now(); for d in [40, 150, 350] {
                 tokio::time::sleep_until(st + ms(d)).await;
                 let r = self.client.clone().txn(Txn::new().and_then([get_op(self.keys.ep()), get_op(self.keys.wl(exp.wal_seq))])).await.ok()?;
-                when!(let Some(res) = known_outcome(&r, exp, ep) => return Some(res));
+                when!(let Some(res) = known_outcome(&r, exp, ep, false) => return Some(res));
             }
             None
         }
         async fn publish_page(&self, cli: &mut Client, ep: Epoch, refs: &[Wref], revs: &[i64]) -> R<()> {
-            let (mut cmps, mut ops) = (vec![self.cmp_ep(ep)], Vec::with_capacity(refs.len() + 2)); for (e, &r) in refs.iter().zip(revs) {
+            let (mut cmps, mut ops) = (self.cmp_ep_and_lease(ep), Vec::with_capacity(refs.len() + 2)); for (e, &r) in refs.iter().zip(revs) {
                 cmps.extend([cmp_mod(self.keys.pend(e.wal_seq), r), cmp_mod(self.keys.wl(e.wal_seq), r)]);
                 ops.push(put_op(self.keys.wl(e.wal_seq), enc_vec(e)?));
             }
@@ -66,14 +75,22 @@ impl EtcdMetadataBackend {
             when!(b.len() > MAX_ENTRY_BYTES || e.is_fence_marker => return self.commit_wal_segment(e, b, ep).await);
             let r = Wref { content_digest: Some(blob_digest(&b)), object_path: pending_path(ep, e.wal_seq), ..e.clone() };
             let (json, key) = (enc_vec(&r).map_err(Cpe::Other)?, self.keys.wl(e.wal_seq));
-            let mut cmps = vec![self.cmp_ep(ep), cmp_absent(key.as_str()), cmp_absent(self.keys.pend(e.wal_seq))];
+            let mut cmps = self.cmp_ep_and_lease(ep);
+            cmps.extend([cmp_absent(key.as_str()), cmp_absent(self.keys.pend(e.wal_seq))]);
             let old = self.archive_cursor.load(ACQ); when!(e.wal_seq > MAX_PENDING && e.wal_seq - MAX_PENDING >= old =>
                 cmps.push(Compare::version(self.keys.pend(old), CompareOp::Equal, 0).with_range(self.keys.pend(e.wal_seq - MAX_PENDING + 1))));
             let ops = [put_op(self.keys.pend(e.wal_seq), b.to_vec()), put_op(key.as_str(), json.clone()), self.wal_head_put(e.wal_seq, json)];
             let txn = Txn::new().when(cmps).and_then(ops).or_else([get_op(self.keys.ep()), get_op(key)]); let resp = tokio::select! { biased;
-                res = self.propose_wal(txn) => res.map_err(Cpe::Other)?, Some(out) = self.confirm_slow(&r, ep) => return out,
+                res = self.propose_wal(txn) => match res {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        if let Some(out) = self.confirm_slow(&r, ep).await { return out; }
+                        return Err(Cpe::Other(E::CommitOutcomeUnknown(format!("etcd pending WAL outcome unknown at epoch {ep} seq {}: {err}", e.wal_seq))));
+                    }
+                },
+                Some(out) = self.confirm_slow(&r, ep) => return out,
             }; ret_if!(resp.succeeded(), Ok(()));
-            when!(let Some(out) = known_outcome(&resp, &r, ep) => return out); self.commit_wal_segment(e, b, ep).await
+            when!(let Some(out) = known_outcome(&resp, &r, ep, true) => return out); self.commit_wal_segment(e, b, ep).await
         }
         async fn read_pending_impl(&self, seq: u64, path: &str) -> R<Option<B>> {
             let (data, log) = get_pair(&self.client, self.keys.pend(seq), self.keys.wl(seq), "read pending").await?;

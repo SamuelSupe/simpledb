@@ -5,6 +5,10 @@ use crate::f1_ddl::{DEFAULT_NODE_HEARTBEAT_INTERVAL, DEFAULT_SCHEMA_LEASE_TTL, N
 use std::collections::HashSet;
 use etcd_client::{Compare, CompareOp, EventType, GetOptions, GetResponse, PutOptions, SortOrder, SortTarget, Txn, TxnOp, TxnOpResponse, WatchOptions};
 use serde::de::DeserializeOwned;
+use simpledb_common::cluster::{
+    ManagedClusterSpec, ManagedControllerLeader, ManagedHandoffLease, ManagedInitState,
+    ManagedNodeRegistration, ManagedOpsState, ManagedPlacementRecord, PersistedClusterSpec,
+};
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -79,6 +83,98 @@ impl EtcdGlobalCatalog {
         pub async fn get_topology_with_rev() -> DbResult<Option<(Vec<u8>, i64)>> => { let key = self.k("topology/current"); let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?; Ok(r.kvs().first().map(|kv| (kv.value().to_vec(), kv.mod_revision()))) };
         pub async fn put_topology(raw: Vec<u8>) -> DbResult<()> => { let key = self.k("topology/current"); retry_access(|| async { self.client.active().put(key.as_str(), raw.clone(), None).await }).await?; Ok(()) };
         pub async fn cas_put_topology(raw: Vec<u8>, expected_mod_rev: i64) -> DbResult<bool> => { let key = self.k("topology/current"); let cmp = if expected_mod_rev == 0 { Compare::create_revision(key.as_str(), CompareOp::Equal, 0) } else { Compare::mod_revision(key.as_str(), CompareOp::Equal, expected_mod_rev) }; Ok(self.access_txn(Txn::new().when([cmp]).and_then([TxnOp::put(key.as_str(), raw, None)])).await?.succeeded()) };
+        pub async fn get_ha_spec_with_rev() -> DbResult<Option<(PersistedClusterSpec, i64)>> => {
+            let key = self.k("ha/spec");
+            let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?;
+            r.kvs().first().map(|kv| Ok((dec_json::<PersistedClusterSpec>(kv.value())?, kv.mod_revision()))).transpose()
+        };
+        pub async fn get_ha_placement(ls_id: &str) -> DbResult<Option<(ManagedPlacementRecord, i64)>> => {
+            let key = self.k(&format!("ha/placement/{ls_id}"));
+            let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?;
+            r.kvs().first().map(|kv| Ok((dec_json::<ManagedPlacementRecord>(kv.value())?, kv.mod_revision()))).transpose()
+        };
+        pub async fn list_ha_placements() -> DbResult<Vec<ManagedPlacementRecord>> => self.list_json("ha/placement/").await;
+        pub async fn list_ha_nodes() -> DbResult<Vec<ManagedNodeRegistration>> => self.list_json("ha/nodes/").await;
+        pub async fn register_ha_node(reg: &ManagedNodeRegistration, lease_id: i64) -> DbResult<bool> => {
+            let key = self.k(&format!("ha/nodes/{}", reg.node_id));
+            let payload = enc_json(reg)?;
+            let opts = PutOptions::new().with_lease(lease_id);
+            let cur = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?;
+            let cmp = match cur.kvs().first() {
+                None => Compare::create_revision(key.as_str(), CompareOp::Equal, 0),
+                Some(kv) => {
+                    let ex: ManagedNodeRegistration = dec_json(kv.value())?;
+                    if ex.boot_id != reg.boot_id { return Ok(false); }
+                    Compare::mod_revision(key.as_str(), CompareOp::Equal, kv.mod_revision())
+                }
+            };
+            Ok(self.access_txn(Txn::new().when([cmp]).and_then([TxnOp::put(key.as_str(), payload, Some(opts))])).await?.succeeded())
+        };
+        pub async fn advance_ha_init_state(ls_id: &str, expected_rev: i64, next: ManagedInitState) -> DbResult<bool> => {
+            let Some((mut cur, rev)) = self.get_ha_placement(ls_id).await? else { return Ok(false); };
+            if rev != expected_rev { return Ok(false); }
+            let valid = matches!((cur.init_state, next), (ManagedInitState::New, ManagedInitState::Initializing | ManagedInitState::Ready) | (ManagedInitState::Initializing, ManagedInitState::Ready));
+            if !valid { return Ok(cur.init_state == next); }
+            cur.init_state = next;
+            cur.placement_version = cur.placement_version.saturating_add(1);
+            let key = self.k(&format!("ha/placement/{ls_id}"));
+            let txn = Txn::new()
+                .when([Compare::mod_revision(key.as_str(), CompareOp::Equal, expected_rev)])
+                .and_then([TxnOp::put(key.as_str(), enc_json(&cur)?, None)]);
+            Ok(self.access_txn(txn).await?.succeeded())
+        };
+        pub async fn try_acquire_ha_controller(leader: &ManagedControllerLeader, lease_id: i64) -> DbResult<bool> => {
+            let key = self.k("ha/controller");
+            let opts = PutOptions::new().with_lease(lease_id);
+            let txn = Txn::new()
+                .when([Compare::create_revision(key.as_str(), CompareOp::Equal, 0)])
+                .and_then([TxnOp::put(key.as_str(), enc_json(leader)?, Some(opts))]);
+            Ok(self.access_txn(txn).await?.succeeded())
+        };
+        pub async fn cas_update_ha_placement(pl: &ManagedPlacementRecord, expected_rev: i64) -> DbResult<bool> => {
+            let key = self.k(&format!("ha/placement/{}", pl.ls_id));
+            let txn = Txn::new()
+                .when([Compare::mod_revision(key.as_str(), CompareOp::Equal, expected_rev)])
+                .and_then([TxnOp::put(key.as_str(), enc_json(pl)?, None)]);
+            Ok(self.access_txn(txn).await?.succeeded())
+        };
+        pub async fn create_ha_handoff(handoff: &ManagedHandoffLease, ttl_secs: i64) -> DbResult<Option<i64>> => {
+            let lease_id = self.grant_node_lease(ttl_secs.clamp(5, 30)).await?;
+            let key = self.k(&format!("ha/handoff/{}", handoff.ls_id));
+            let opts = PutOptions::new().with_lease(lease_id);
+            let txn = Txn::new()
+                .when([Compare::create_revision(key.as_str(), CompareOp::Equal, 0)])
+                .and_then([TxnOp::put(key.as_str(), enc_json(handoff)?, Some(opts))]);
+            if self.access_txn(txn).await?.succeeded() {
+                Ok(Some(lease_id))
+            } else {
+                let _ = self.client.active().lease_revoke(lease_id).await;
+                Ok(None)
+            }
+        };
+        pub async fn get_ha_handoff(ls_id: &str) -> DbResult<Option<ManagedHandoffLease>> => {
+            let key = self.k(&format!("ha/handoff/{ls_id}"));
+            let r = retry_access(|| async { self.client.active().get(key.as_str(), None).await }).await?;
+            r.kvs().first().map(|kv| dec_json(kv.value())).transpose()
+        };
+        pub async fn list_ha_handoffs() -> DbResult<Vec<ManagedHandoffLease>> => self.list_json("ha/handoff/").await;
+        pub async fn delete_ha_handoff(ls_id: &str) -> DbResult<()> => {
+            let key = self.k(&format!("ha/handoff/{ls_id}"));
+            let _ = retry_access(|| async { self.client.active().delete(key.as_str(), None).await }).await?;
+            Ok(())
+        };
+        pub async fn put_ha_ops(op: &ManagedOpsState) -> DbResult<()> => {
+            let key = self.k(&format!("ha/ops/{}", op.ls_id));
+            let payload = enc_json(op)?;
+            retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), None).await }).await?;
+            Ok(())
+        };
+        pub async fn delete_ha_ops(ls_id: &str) -> DbResult<()> => {
+            let key = self.k(&format!("ha/ops/{ls_id}"));
+            let _ = retry_access(|| async { self.client.active().delete(key.as_str(), None).await }).await?;
+            Ok(())
+        };
+        pub async fn list_ha_ops() -> DbResult<Vec<ManagedOpsState>> => self.list_json("ha/ops/").await;
         pub async fn gc_limit(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, false).await;
         pub async fn collect_until(candidate: u64) -> DbResult<u64> => self.gc_bound(candidate, true).await;
         pub async fn register(id: &str, ts: Option<u64>, exclusive: Option<bool>) -> DbResult<(u64, u64, bool)> => self.register_inner(id, ts, exclusive, None).await;
@@ -86,6 +182,62 @@ impl EtcdGlobalCatalog {
     }
     async fn list_json<T: DeserializeOwned>(&self, prefix: &str) -> DbResult<Vec<T>> {
         Ok(self.get_raw(&self.k(prefix), true).await?.into_iter().filter_map(|b| dec_json(&b).ok()).collect())
+    }
+    /// Conditionally create (`expected_mod_rev == 0`) or update (`expected_mod_rev > 0`) `_global/ha/spec`
+    /// and its per-LS `_global/ha/placement/{ls}` records in a single atomic etcd transaction.
+    pub async fn apply_ha_spec(&self, raw_spec: &ManagedClusterSpec, expected_mod_rev: i64) -> DbResult<(PersistedClusterSpec, i64, bool)> {
+        let spec = raw_spec.validate_and_normalize()?;
+        let digest = spec.canonical_digest();
+        if let Some((existing, rev)) = self.get_ha_spec_with_rev().await? {
+            if existing.digest == digest {
+                return Ok((existing, rev, false));
+            }
+            if expected_mod_rev == 0 || rev != expected_mod_rev {
+                return Err(DbError::WriteConflict(format!(
+                    "cluster spec conflict: expected mod_revision {expected_mod_rev}, actual {rev} (generation {})",
+                    existing.generation
+                )));
+            }
+            ManagedClusterSpec::validate_online_update(&existing.spec, &spec)?;
+            let next = PersistedClusterSpec { spec: spec.clone(), generation: existing.generation + 1, digest, updated_at_unix_ms: now_unix_ms() };
+            let sk = self.k("ha/spec");
+            let mut cmps = vec![Compare::mod_revision(sk.as_str(), CompareOp::Equal, expected_mod_rev)];
+            let mut ops = vec![TxnOp::put(sk.as_str(), enc_json(&next)?, None)];
+            for s in &spec.streams {
+                if let Some((mut pl, prev)) = self.get_ha_placement(&s.id).await? && pl.preferred_primary != s.preferred_primary {
+                    let pk = self.k(&format!("ha/placement/{}", s.id));
+                    pl.preferred_primary = s.preferred_primary.clone();
+                    pl.placement_version = pl.placement_version.saturating_add(1);
+                    cmps.push(Compare::mod_revision(pk.as_str(), CompareOp::Equal, prev));
+                    ops.push(TxnOp::put(pk.as_str(), enc_json(&pl)?, None));
+                }
+            }
+            let resp = self.access_txn(Txn::new().when(cmps).and_then(ops)).await?;
+            if !resp.succeeded() {
+                return Err(DbError::WriteConflict("concurrent cluster spec or placement update".into()));
+            }
+            let new_rev = resp.header().map_or(rev + 1, |h| h.revision());
+            return Ok((next, new_rev, true));
+        }
+        if expected_mod_rev != 0 {
+            return Err(DbError::WriteConflict(format!("cluster spec does not exist yet (expected mod_revision {expected_mod_rev})")));
+        }
+        let persisted = PersistedClusterSpec { spec: spec.clone(), generation: 1, digest, updated_at_unix_ms: now_unix_ms() };
+        let sk = self.k("ha/spec");
+        let mut cmps = vec![Compare::create_revision(sk.as_str(), CompareOp::Equal, 0)];
+        let mut ops = vec![TxnOp::put(sk.as_str(), enc_json(&persisted)?, None)];
+        for s in &spec.streams {
+            let pk = self.k(&format!("ha/placement/{}", s.id));
+            let pl = ManagedPlacementRecord::from_stream(s, ManagedInitState::New);
+            cmps.push(Compare::create_revision(pk.as_str(), CompareOp::Equal, 0));
+            ops.push(TxnOp::put(pk.as_str(), enc_json(&pl)?, None));
+        }
+        let resp = self.access_txn(Txn::new().when(cmps).and_then(ops)).await?;
+        if !resp.succeeded() {
+            return Err(DbError::WriteConflict("concurrent cluster bootstrap conflict on _global/ha/spec or placement".into()));
+        }
+        let new_rev = resp.header().map_or(1, |h| h.revision());
+        Ok((persisted, new_rev, true))
     }
     pub async fn enter_copy(&self, id: &str) -> DbResult<Option<DdlJob>> {
         let key = self.k("copy_owner"); let Some(owner) = self.get_raw(&key, false).await?.into_iter().next() else { return Ok(None); };

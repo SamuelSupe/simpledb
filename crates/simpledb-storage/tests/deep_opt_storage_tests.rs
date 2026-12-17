@@ -229,3 +229,138 @@ async fn w1_dynamic_compaction_io_limiter_scales_with_floor_and_counts_throttle(
     assert!(lsn > 0);
     st.graceful_shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn bug_t4_sst_cursor_seek_ge_enforces_end_bound() {
+    use simpledb_storage::{VisitAction, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    let st = PrimaryStorage::open(local_cfg(dir.path())).await.unwrap();
+    // Write k10, k30, k40 into a single flushed SST block.
+    st.commit_batch(
+        1,
+        vec![
+            WriteOp::Put { key: Bytes::from_static(b"k10"), value: Bytes::from_static(b"v10") },
+            WriteOp::Put { key: Bytes::from_static(b"k30"), value: Bytes::from_static(b"v30") },
+            WriteOp::Put { key: Bytes::from_static(b"k40"), value: Bytes::from_static(b"v40") },
+        ],
+        Durability::Sync,
+    )
+    .await
+    .unwrap();
+    st.flush_memtable().await.unwrap();
+
+    // Range scan [k00, k25): after seeing k10, seek_ge to k20 (< end k25).
+    // The next key in the SAME block is k30 (>= end k25) -> MUST NOT be emitted!
+    let mut visited = Vec::new();
+    st.visit_raw_puts_seek(b"k00", b"k25", st.visible_lsn(), &mut |k, _, seek_buf| {
+        visited.push(Bytes::copy_from_slice(k));
+        if k == b"k10" {
+            seek_buf.clear();
+            seek_buf.extend_from_slice(b"k20");
+            return Ok(VisitAction::SeekTo);
+        }
+        Ok(VisitAction::Continue)
+    })
+    .await
+    .unwrap();
+    assert_eq!(visited, vec![Bytes::from_static(b"k10")], "BUG-T4: seek_ge must never emit keys >= range end bound");
+    st.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bug_t9_primary_open_replayed_memtable_charges_primary_not_replica_budget() {
+    use simpledb_common::GlobalMemoryBudget;
+    use simpledb_storage::{StorageRuntimeHooks, WriteOp};
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let st = PrimaryStorage::open(local_cfg(dir.path())).await.unwrap();
+        let ops: Vec<WriteOp> = (0..150u32)
+            .map(|i| WriteOp::Put { key: Bytes::from(format!("rk_{i:04}")), value: Bytes::from(vec![b'x'; 256]) })
+            .collect();
+        st.commit_batch(1, ops, Durability::Sync).await.unwrap();
+        // Simulate crash (no graceful_shutdown flush) so WAL replays into active MemTable on reopen!
+        drop(st);
+    }
+    let budget = GlobalMemoryBudget::new(Some(64 << 20));
+    let hooks = StorageRuntimeHooks { mem_budget: Some(budget.clone()), ..Default::default() };
+    let reopened = PrimaryStorage::open_with_hooks(local_cfg(dir.path()), 2, None, hooks).await.unwrap();
+    assert_eq!(
+        budget.replica_memtable_in_use_bytes(), 0,
+        "BUG-T9: PrimaryStorage::open must NEVER charge replayed MemTable to replica_memtable_in_use"
+    );
+    assert!(
+        budget.memtable_in_use_bytes() > 0,
+        "BUG-T9: PrimaryStorage::open must charge replayed MemTable to primary memtable_in_use"
+    );
+    reopened.graceful_shutdown().await.unwrap();
+    drop(reopened);
+    assert_eq!(budget.memtable_in_use_bytes(), 0, "primary memtable budget must release cleanly to 0 on drop");
+    assert_eq!(budget.replica_memtable_in_use_bytes(), 0);
+}
+
+#[tokio::test]
+async fn bug_t2_t3_perf7_8_9_replay_write_state_stripe_gen_and_raw_key_lookup() {
+    use simpledb_common::codec::encode_mvcc_lock_key;
+    use simpledb_storage::WriteOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (tid, tbl) = (1u64, 91u32);
+    let lk_short = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)]));
+    // Long key (> 248 bytes) exercises heap-fallback branch of `with_internal_key` (PERF-9).
+    let lk_long = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::String("L".repeat(320))]));
+    {
+        let st = PrimaryStorage::open(local_cfg(dir.path())).await.unwrap();
+        let perc = PercolatorStorage::new(st.clone());
+        let cts = perc
+            .commit_1pc(
+                tid,
+                tbl,
+                10,
+                vec![
+                    PercolatorMutation { logical_key: lk_short.clone(), kind: MutationKind::Put(Bytes::from_static(b"short_v1")) },
+                    PercolatorMutation { logical_key: lk_long.clone(), kind: MutationKind::Put(Bytes::from_static(b"long_v1")) },
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(cts > 10);
+        // PERF-7: mvcc_multi_get returns exact values for both short and >248B long keys.
+        let mg = perc.mvcc_multi_get(tid, tbl, &[lk_short.clone(), lk_long.clone()], cts).await.unwrap();
+        assert_eq!(mg, vec![Some(Bytes::from_static(b"short_v1")), Some(Bytes::from_static(b"long_v1"))]);
+
+        // PERF-8: stripe_gen bumps on commit AND concurrent WriteConflict is still detected!
+        let lkey = encode_mvcc_lock_key(tid, tbl, &lk_short);
+        let gen_before = st.lock_table().unwrap().stripe_gen_for_lock_key(&lkey);
+        let cts2 = perc
+            .commit_1pc(tid, tbl, cts + 1, vec![PercolatorMutation { logical_key: lk_short.clone(), kind: MutationKind::Put(Bytes::from_static(b"short_v2")) }])
+            .await
+            .unwrap();
+        let gen_after = st.lock_table().unwrap().stripe_gen_for_lock_key(&lkey);
+        assert!(gen_after > gen_before, "PERF-8: committed MVCC write must bump stripe_gen");
+        let conflict = perc
+            .prewrite(PrewriteRequest {
+                tenant_id: tid, table_id: tbl, start_ts: cts, primary_key: lk_short.clone(), primary_partition: 0,
+                ttl_ms: 5_000, min_commit_ts: cts + 1, use_async_commit: false, secondaries: vec![],
+                mutations: vec![PercolatorMutation { logical_key: lk_short.clone(), kind: MutationKind::Put(Bytes::from_static(b"stale")) }],
+            })
+            .await;
+        assert!(conflict.is_err(), "PERF-8: prewrite with stale start_ts must still detect WriteConflict");
+        assert!(cts2 > cts);
+        // Simulate crash (no graceful_shutdown flush) so WAL segments replay on reopen!
+        drop(perc);
+        drop(st);
+    }
+
+    // BUG-T2: After crash restart, `table_write_state(tid, tbl)` MUST be populated from WAL replay!
+    let reopened = PrimaryStorage::open(local_cfg(dir.path())).await.unwrap();
+    let (wgen, last_cts, epoch_before) = reopened.table_write_state(tid, tbl);
+    assert!(wgen > 0 && last_cts > 0, "BUG-T2: WAL replay must populate table_write_state, got ({wgen}, {last_cts}, {epoch_before})");
+
+    // BUG-T3: `commit_stream_elr` must advance `table_write_state` & `copr_epoch`!
+    let wk = simpledb_common::codec::encode_mvcc_write_key(tid, tbl, &lk_short, last_cts + 10);
+    let ops = Box::new(vec![Ok(WriteOp::Put { key: wk, value: Bytes::from_static(b"stream_w") })].into_iter());
+    reopened.commit_stream_elr(tid, ops, Durability::Sync, None).await.unwrap();
+    let (wgen2, last_cts2, epoch_after) = reopened.table_write_state(tid, tbl);
+    assert!(wgen2 > wgen && last_cts2 >= last_cts + 10, "BUG-T3: commit_stream_elr must update table_write_state");
+    assert!(epoch_after > epoch_before, "BUG-T3: commit_stream_elr must bump copr_epoch");
+    reopened.graceful_shutdown().await.unwrap();
+}

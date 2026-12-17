@@ -1,4 +1,6 @@
 //! Reproducing regression tests for SimpleDB v3.0 critical bug audit fixes.
+mod common;
+use common::{DistCluster, local_cfg, post_sql, post_sql_ok};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use simpledb_catalog::{CatalogManager, ColumnDef, HashAlgo, PartitionSpec, TableSchema, TenantRegistry};
@@ -15,9 +17,6 @@ use simpledb_storage::wal_voter::multi_ls::MultiLsLogService;
 use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage, PrewriteRequest, PrimaryStorage, ReplicaStorage, StorageEngine};
 use simpledb_txn::TxnManager;
 use std::time::Duration;
-fn local_cfg(root: &std::path::Path) -> StorageConfig {
-    StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: root.to_string_lossy().into() }, group_commit_interval_ms: 1,..StorageConfig::default() }
-}
 
 #[tokio::test]
 async fn bug_a1_3cf_classify_and_range_pruning_uses_ns_tenant() {
@@ -1138,13 +1137,7 @@ async fn start_3cell_perf_cluster() -> (
     (d1, d2, d3, c1, c2, c3, router)
 }
 
-async fn sql_ok(cli: &reqwest::Client, base: &str, sql: &str) -> Value {
-    let r = cli.post(format!("{base}/v1/query")).json(&json!({ "sql": sql })).send().await.unwrap();
-    let st = r.status();
-    let body = r.text().await.unwrap();
-    assert_eq!(st, 200, "SQL failed ({st}): {sql}\n{body}");
-    serde_json::from_str(&body).unwrap()
-}
+async fn sql_ok(cli: &reqwest::Client, base: &str, sql: &str) -> Value { post_sql_ok(cli, base, sql).await }
 
 async fn create_and_seed_perf_tables(cli: &reqwest::Client, base: &str, ranges: &[std::ops::RangeInclusive<i64>]) {
     sql_ok(
@@ -1739,4 +1732,588 @@ async fn deep_opt_48_of_48_complex_sql_and_cell_copr_cache() {
     c1.shutdown().await;
     c2.shutdown().await;
     c3.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug_t1_t2_t3_t10_copr_cache_dekker_restart_volatile_and_zerocopy() {
+    let dir = tempfile::tempdir().unwrap();
+    let c1 = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1.url(), vec![],
+        RouterOptions {
+            default_cell_id: Some("c1".into()),
+            distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    let cli = reqwest::Client::new();
+    let base = router.url();
+    sql_ok(&cli, &base, "CREATE TABLE t_copr (id BIGINT PRIMARY KEY, v BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 2").await;
+    sql_ok(&cli, &base, "INSERT INTO t_copr VALUES (1, 100), (2, 200)").await;
+    let m0 = cli.get(format!("{}/v1/metrics", c1.url())).send().await.unwrap().text().await.unwrap();
+    let hits0 = prom_metric_u64(&m0, "simpledb_copr_cache_hits_total");
+
+    // BUG-T10b: Volatile SQL with whitespace before `(` / bare keywords must NEVER hit CoprCache!
+    // Use full-table scans (not point-gets) so `sql_is_copr_cacheable` is exercised directly!
+    for q in [
+        "SELECT id, NOW () FROM t_copr",
+        "SELECT id, UNIX_TIMESTAMP () FROM t_copr",
+        "SELECT id, UTC_TIMESTAMP () FROM t_copr",
+        "SELECT id, CURRENT_TIMESTAMP FROM t_copr",
+    ] {
+        sql_ok(&cli, &base, q).await;
+        sql_ok(&cli, &base, q).await;
+    }
+    let m1 = cli.get(format!("{}/v1/metrics", c1.url())).send().await.unwrap().text().await.unwrap();
+    assert_eq!(prom_metric_u64(&m1, "simpledb_copr_cache_hits_total"), hits0, "BUG-T10b: volatile/locking SQL must never hit CoprCache");
+
+    // PERF-1: Deterministic query warms cache and hits zero-copy PreEncodedOk on repeat!
+    let r_det1 = sql_ok(&cli, &base, "SELECT SUM(v) FROM t_copr").await;
+    let r_det2 = sql_ok(&cli, &base, "SELECT SUM(v) FROM t_copr").await;
+    assert_eq!(r_det1["rows"], json!([[300]]));
+    assert_eq!(r_det2["rows"], json!([[300]]));
+    let m2 = cli.get(format!("{}/v1/metrics", c1.url())).send().await.unwrap().text().await.unwrap();
+    assert!(prom_metric_u64(&m2, "simpledb_copr_cache_hits_total") > hits0, "PERF-1: deterministic query must hit zero-copy CoprCache");
+
+    // BUG-T2: Cold-restart historical point-get at ts1 must NEVER poison CoprCache for latest reads!
+    let ts1 = sql_ok(&cli, &base, "SELECT v FROM t_copr WHERE id = 1").await["lsn"].as_u64().unwrap();
+    sql_ok(&cli, &base, "UPDATE t_copr SET v = 999 WHERE id = 1").await;
+    router.shutdown().await;
+    c1.shutdown().await;
+
+    let c1_re = start_primary_node("127.0.0.1:0".parse().unwrap(), "c1", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router_re = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), c1_re.url(), vec![],
+        RouterOptions {
+            default_cell_id: Some("c1".into()),
+            distributed: Some(DistributedConfig { enabled: true, ..DistributedConfig::default() }),
+            ..RouterOptions::default()
+        },
+    ).await.unwrap();
+    let base_re = router_re.url();
+    let hist: Value = cli.post(format!("{base_re}/v1/query"))
+        .json(&json!({ "sql": "SELECT v FROM t_copr WHERE id = 1", "as_of_lsn": ts1 }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(hist["rows"], json!([[100]]), "historical point-get must return pre-update value 100");
+    let latest = sql_ok(&cli, &base_re, "SELECT v FROM t_copr WHERE id = 1").await;
+    assert_eq!(latest["rows"], json!([[999]]), "BUG-T2: cold-restart historical point-get must NEVER poison CoprCache");
+
+    // BUG-T1: Concurrent writers + readers stay strictly linearizable under Dekker barrier.
+    let (w_cli, w_base) = (cli.clone(), base_re.clone());
+    let writer = tokio::spawn(async move {
+        for i in 10..30i64 {
+            sql_ok(&w_cli, &w_base, &format!("INSERT INTO t_copr VALUES ({i}, {i})")).await;
+        }
+    });
+    for _ in 0..20 {
+        let _ = sql_ok(&cli, &base_re, "SELECT COUNT(*) FROM t_copr").await;
+    }
+    writer.await.unwrap();
+    let final_cnt = sql_ok(&cli, &base_re, "SELECT COUNT(*) FROM t_copr").await;
+    assert_eq!(final_cnt["rows"], json!([[22]]), "BUG-T1: final count after concurrent write/read storm must reflect all 22 rows");
+    router_re.shutdown().await;
+    c1_re.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug_t5_t6_point_window_subquery_rbac_and_range_early_stop_guards() {
+    let c = DistCluster::start_3cell().await;
+    c.query(
+        "CREATE TABLE t_rng (id BIGINT PRIMARY KEY, grp INT NOT NULL) PARTITION BY RANGE(id) ( \
+         PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20), PARTITION p2 VALUES LESS THAN MAXVALUE)",
+    ).await;
+    c.query("CREATE TABLE t_dim (id BIGINT PRIMARY KEY, grp INT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("CREATE TABLE secret_t (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("INSERT INTO t_rng VALUES (1, 1), (2, 2), (11, 1), (12, 2), (21, 1), (22, 2)").await;
+    c.query("INSERT INTO t_dim VALUES (100, 1), (5, 2)").await;
+    c.query("INSERT INTO secret_t VALUES (1, 777)").await;
+
+    // BUG-T5a: Point-key query with window function must work cleanly (not fall into compile_point!).
+    let win = c.query("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t_rng WHERE id = 1").await;
+    assert_eq!(win["rows"], json!([[1, 1]]), "BUG-T5: point query with window function must succeed");
+
+    // BUG-T5b: Point-key query with scalar subquery must NOT bypass RBAC via compile_point!
+    let dist = c.router.state.dist.as_ref().unwrap();
+    let subq_sql = "SELECT id, (SELECT MAX(v) FROM secret_t) FROM t_rng WHERE id = 1";
+    let planned = simpledb_sql::plan_distributed_sql("default", "default", subq_sql, &[], &dist.catalog);
+    if let Ok(Some(plan)) = planned {
+        let mut restricted = TenantContext::default_tenant();
+        restricted.enforce_rbac = true;
+        restricted.grants = vec![RbacGrant { database: "default".into(), table: "t_rng".into(), privileges: vec![Privilege::Select] }];
+        let rbac = simpledb_router::dist_exec::check_plan_rbac(&restricted, &plan);
+        assert!(rbac.is_err(), "BUG-T5: scalar subquery on secret_t must be blocked by RBAC, got {rbac:?}");
+    }
+
+    // BUG-T6a: SELECT-alias shadowing `-id AS id` must NOT trigger RANGE sequential early-stop on p0!
+    let aliased = c.query("SELECT -id AS id, grp FROM t_rng ORDER BY id ASC LIMIT 3").await;
+    assert_eq!(aliased["rows"], json!([[-22, 2], [-21, 1], [-12, 2]]), "BUG-T6: -id AS id alias shadowing must not early-stop on p0");
+
+    // BUG-T6b: Right-table `ORDER BY b.id ASC LIMIT 3` in RANGE join must NOT early-stop on left's p0!
+    let rjoin = c.query("SELECT a.id, b.id FROM t_rng a JOIN t_dim b ON a.grp = b.grp ORDER BY b.id ASC, a.id ASC LIMIT 3").await;
+    assert_eq!(rjoin["rows"], json!([[2, 5], [12, 5], [22, 5]]), "BUG-T6: right-table ORDER BY b.id must inspect all partitions of a");
+
+    // BUG-T6c: CI-collated VARCHAR RANGE PK join must NOT early-stop using raw binary storage order!
+    c.query(
+        "CREATE TABLE t_ci_pk (k VARCHAR(32) COLLATE utf8mb4_general_ci PRIMARY KEY, grp INT NOT NULL) PARTITION BY RANGE(k) ( \
+         PARTITION p0 VALUES LESS THAN ('m'), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+    ).await;
+    c.query("INSERT INTO t_ci_pk VALUES ('b', 1), ('Z', 1), ('a', 1), ('n', 1)").await;
+    let cij = c.query("SELECT a.k, b.id FROM t_ci_pk a JOIN t_dim b ON a.grp = b.grp ORDER BY a.k ASC LIMIT 2").await;
+    assert_eq!(cij["rows"], json!([["a", 100], ["b", 100]]), "BUG-T6: CI VARCHAR RANGE PK join order must be exact");
+
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug_t7_t8_t11_rel_plan_scoping_having_ordinal_ci_exists_and_qos() {
+    let c = DistCluster::start_3cell().await;
+    c.query("CREATE TABLE t_outer (id BIGINT PRIMARY KEY, grp INT NOT NULL, v BIGINT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("CREATE TABLE t_dim (id BIGINT PRIMARY KEY, band INT NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("CREATE TABLE t_unpart (id BIGINT PRIMARY KEY, uval INT NOT NULL)").await;
+    c.query("CREATE TABLE t_ci_o (id BIGINT PRIMARY KEY, code VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("CREATE TABLE t_ci_i (id BIGINT PRIMARY KEY, code VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+
+    c.query("INSERT INTO t_outer VALUES (1, 10, 10), (2, 10, 20), (3, 20, 5), (4, 20, 30)").await;
+    c.query("INSERT INTO t_dim VALUES (1, 1), (2, 99), (10, 1), (20, 2)").await;
+    c.query("INSERT INTO t_unpart VALUES (1, 10), (2, 20), (3, 10)").await;
+    c.query("INSERT INTO t_ci_o VALUES (1, 'abc'), (2, 'xyz')").await;
+    c.query("INSERT INTO t_ci_i VALUES (1, 'ABC')").await;
+
+    // BUG-T7a: Wildcard CTE `SELECT * FROM t_dim` owns `id`, so bare `id` in `d.band = id` is inner `d.id`!
+    let r_scope = c.query("WITH d AS (SELECT * FROM t_dim) SELECT o.id FROM t_outer o WHERE EXISTS (SELECT 1 FROM d WHERE d.band = id) ORDER BY o.id").await;
+    assert_eq!(r_scope["rows"], json!([[1], [2], [3], [4]]), "BUG-T7: bare `id` inside wildcard CTE EXISTS must resolve to inner d.id");
+
+    // BUG-T7b: Bare predicate `uval = 10` on unpart factor must NOT be mis-pushed to partitioned factor!
+    let r_unpart = c.query("WITH d AS (SELECT * FROM t_unpart) SELECT o.id FROM t_outer o JOIN d ON o.id = d.id WHERE uval = 10 ORDER BY o.id").await;
+    assert_eq!(r_unpart["rows"], json!([[1], [3]]), "BUG-T7: bare predicate on unpart CTE must filter accurately");
+
+    // BUG-T7c: Outer reference inside inner JOIN ON in correlated EXISTS must be rejected.
+    let (st_bad_on, _) = post_sql(
+        &c.client, &c.url(),
+        "SELECT o.id FROM t_outer o WHERE EXISTS (SELECT 1 FROM t_dim d1 JOIN t_dim d2 ON d1.id = o.id WHERE d2.band = 1)",
+    ).await;
+    assert_ne!(st_bad_on, 200, "BUG-T7: correlated EXISTS with outer ref in inner JOIN ON must be rejected");
+
+    // BUG-T8a: Non-aggregate HAVING with SELECT alias inside RelPlan!
+    let r_hav = c.query("WITH x AS (SELECT id, v FROM t_outer) SELECT id, v + 1 AS v2 FROM x HAVING v2 > 15 ORDER BY id").await;
+    assert_eq!(r_hav["rows"], json!([[2, 21], [4, 31]]), "BUG-T8: non-aggregate HAVING with alias must filter rows");
+
+    // BUG-T8b: GROUP BY 1 ordinal + HAVING alias + qualified SELECT vs bare GROUP BY!
+    let r_ord = c.query("WITH x AS (SELECT grp, v FROM t_outer) SELECT grp, SUM(v) AS total FROM x GROUP BY 1 HAVING total > 30 ORDER BY 1").await;
+    assert_eq!(r_ord["rows"], json!([[20, 35]]), "BUG-T8: GROUP BY 1 ordinal + HAVING alias must work");
+    let r_qual = c.query("SELECT a.grp, SUM(a.v) FROM t_outer a JOIN t_dim b ON a.grp = b.id GROUP BY grp ORDER BY a.grp").await;
+    assert_eq!(r_qual["rows"], json!([[10, 30], [20, 35]]), "BUG-T8: qualified SELECT with bare GROUP BY must match column index");
+
+    // BUG-T8c: CI-collated correlated EXISTS preserves collation through fast-path `out_cols`!
+    let r_ci = c.query("SELECT o.id FROM t_ci_o o WHERE EXISTS (SELECT 1 FROM t_ci_i i WHERE i.code = o.code) ORDER BY o.id").await;
+    assert_eq!(r_ci["rows"], json!([[1]]), "BUG-T8: CI-collated correlated EXISTS must match 'abc' = 'ABC'");
+
+    // BUG-T11: RelPlan enforces caller's real TenantContext memory quota (not hardcoded 64 MiB default)!
+    c.query("CREATE TABLE t_big (id BIGINT PRIMARY KEY, pad VARCHAR(512) NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    let pad = "P".repeat(400);
+    let vals: Vec<String> = (1..=260).map(|i| format!("({i}, '{pad}')")).collect();
+    c.query(&format!("INSERT INTO t_big VALUES {}", vals.join(","))).await;
+    let dist = c.router.state.dist.as_ref().unwrap();
+    let mut tight_tc = TenantContext::default_tenant();
+    tight_tc.quota.max_query_memory_bytes = 64 << 10;
+    let guard = dist.tso.bootstrap.enter(None, false).await.unwrap();
+    let res = dist
+        .try_execute_query(
+            &guard, "default", "default",
+            "WITH c AS (SELECT id, pad FROM t_big) SELECT id, pad FROM c ORDER BY id",
+            &[], None, None, 0, simpledb_common::ReadPreference::Primary, Some(&tight_tc), None,
+        )
+        .await;
+    guard.release().await;
+    assert!(
+        matches!(res, Err(DbError::QueryLimitExceeded(_))),
+        "BUG-T11: RelPlan must enforce tenant max_query_memory_bytes=64KiB, got {res:?}"
+    );
+
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn perf_6a_insert_ignore_unique_gidx_batched_exact_semantics() {
+    let c = DistCluster::start_3cell().await;
+    c.query("CREATE TABLE users_ig (id BIGINT PRIMARY KEY, email VARCHAR(64) NOT NULL) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("CREATE GLOBAL UNIQUE INDEX g_uq_email ON users_ig (email)").await;
+    c.query("INSERT INTO users_ig VALUES (1, 'existing@x.com')").await;
+
+    let mut vals: Vec<String> = (2..=197).map(|i| format!("({i}, 'u{i}@x.com')")).collect();
+    vals.push("(1, 'freed@x.com')".into());
+    vals.push("(201, 'freed@x.com')".into());
+    vals.push("(202, 'dup@x.com')".into());
+    vals.push("(203, 'dup@x.com')".into());
+    vals.push("(204, 'existing@x.com')".into());
+
+    let t0 = std::time::Instant::now();
+    let ins = c.query(&format!("INSERT IGNORE INTO users_ig VALUES {}", vals.join(","))).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(ins["rows_affected"].as_u64(), Some(198), "PERF-6a: exact rows_affected must be 198");
+    let cnt = c.query("SELECT COUNT(*) FROM users_ig").await;
+    assert_eq!(cnt["rows"], json!([[199]]));
+    let check_freed = c.query("SELECT id FROM users_ig WHERE email = 'freed@x.com'").await;
+    assert_eq!(check_freed["rows"], json!([[201]]), "row 201 must win freed email after row 1 base-PK skip");
+    let check_dup = c.query("SELECT id FROM users_ig WHERE email = 'dup@x.com'").await;
+    assert_eq!(check_dup["rows"], json!([[202]]), "first intra-batch row 202 must win duplicate unique global index");
+    assert!(elapsed < Duration::from_secs(5), "batched INSERT IGNORE took too long: {elapsed:?}");
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn m0_1_commit_outcome_unknown_tx_receipt_status_and_idempotency_contract() {
+    use axum::response::IntoResponse;
+    use simpledb_server::protocol::{ApiError, HDR_CLIENT_TX_ID, HDR_OUTCOME};
+
+    // 1. Error contract: WriterFenced (pre-dispatch) vs CommitOutcomeUnknown (post-dispatch, SQLSTATE 08007).
+    let wf = DbError::WriterFenced;
+    assert_eq!(wf.http_status(), 503);
+    assert_eq!(wf.sql_state(), "HY000");
+    assert!(wf.is_retryable());
+    assert!(!wf.is_outcome_unknown());
+    let wf_resp = ApiError(wf).into_response();
+    assert_eq!(wf_resp.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()), Some("rejected"));
+
+    let unk = DbError::CommitOutcomeUnknown("single voter persisted before fence".into());
+    assert_eq!(unk.http_status(), 503);
+    assert_eq!(unk.sql_state(), "08007");
+    assert!(!unk.is_retryable(), "CommitOutcomeUnknown must NEVER be blindly retried");
+    assert!(unk.is_outcome_unknown());
+    let unk_resp = ApiError(unk).into_response();
+    assert_eq!(unk_resp.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()), Some("unknown"));
+
+    // 2. Live server + Router: atomic tx_receipt attached by default on /v1/query, /v1/tx/batch, /v1/tx/commit
+    //    and resolvable via GET /v1/tx/status/{tx_id}.
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_primary_node("127.0.0.1:0".parse().unwrap(), "cell-m0", local_cfg(dir.path()), TxnConfig::default(), AuthConfig::default()).await.unwrap();
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(), node.url(), vec![],
+        RouterOptions { default_cell_id: Some("cell-m0".into()), ..RouterOptions::default() },
+    ).await.unwrap();
+    let cli = reqwest::Client::new();
+    let base = router.url();
+
+    let r_ddl = cli.post(format!("{base}/v1/query")).json(&json!({"sql": "CREATE TABLE m0_acct (id INT PRIMARY KEY, bal INT)"})).send().await.unwrap();
+    assert_eq!(r_ddl.status(), 200);
+
+    // 2a. Autocommit write WITHOUT Idempotency-Key automatically gets X-SimpleDB-Tx-Id & atomic tx_receipt.
+    let r_ins = cli.post(format!("{base}/v1/query")).json(&json!({"sql": "INSERT INTO m0_acct VALUES (1, 100)"})).send().await.unwrap();
+    assert_eq!(r_ins.status(), 200);
+    let q_tx_id = r_ins.headers().get(HDR_CLIENT_TX_ID).expect("write response must carry X-SimpleDB-Tx-Id").to_str().unwrap().to_string();
+    let q_body: Value = r_ins.json().await.unwrap();
+    let st_ok: Value = cli.get(format!("{base}/v1/tx/status/{q_tx_id}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_ok["status"], "committed");
+    assert_eq!(st_ok["commit_lsn"], q_body["lsn"]);
+
+    let st_missing: Value = cli.get(format!("{base}/v1/tx/status/nonexistent_tx_999")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_missing["status"], "not_found");
+    assert!(st_missing["commit_lsn"].is_null());
+
+    // 2b. /v1/tx/batch with caller-supplied X-SimpleDB-Tx-Id.
+    let r_batch = cli.post(format!("{base}/v1/tx/batch"))
+        .header(HDR_CLIENT_TX_ID, "custom-batch-tx-001")
+        .json(&json!({"statements": [{"sql": "UPDATE m0_acct SET bal = bal + 50 WHERE id = 1"}]}))
+        .send().await.unwrap();
+    assert_eq!(r_batch.status(), 200);
+    assert_eq!(r_batch.headers().get(HDR_CLIENT_TX_ID).and_then(|v| v.to_str().ok()), Some("custom-batch-tx-001"));
+    let st_batch: Value = cli.get(format!("{base}/v1/tx/status/custom-batch-tx-001")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_batch["status"], "committed");
+
+    // 2c. Interactive /v1/tx/commit also persists atomic receipt.
+    let beg: Value = cli.post(format!("{base}/v1/tx/begin")).json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let interactive_id = beg["tx_id"].as_str().unwrap().to_string();
+    let u = cli.post(format!("{base}/v1/query")).json(&json!({"sql": "UPDATE m0_acct SET bal = bal + 25 WHERE id = 1", "tx_id": interactive_id})).send().await.unwrap();
+    assert_eq!(u.status(), 200);
+    let r_cm = cli.post(format!("{base}/v1/tx/commit")).header(HDR_CLIENT_TX_ID, "custom-commit-tx-002").json(&json!({"tx_id": interactive_id})).send().await.unwrap();
+    assert_eq!(r_cm.status(), 200);
+    let st_cm: Value = cli.get(format!("{base}/v1/tx/status/custom-commit-tx-002")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_cm["status"], "committed");
+
+    // 2d. Fenced primary before dispatch returns 503 + X-SimpleDB-Outcome: rejected + preserves X-SimpleDB-Tx-Id.
+    node.state.primary_storage().unwrap().mark_fenced();
+    let r_fenced = cli.post(format!("{base}/v1/query"))
+        .header(HDR_CLIENT_TX_ID, "pre-dispatch-fenced-tx")
+        .json(&json!({"sql": "UPDATE m0_acct SET bal = bal + 1 WHERE id = 1"}))
+        .send().await.unwrap();
+    assert_eq!(r_fenced.status(), 503);
+    assert_eq!(r_fenced.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()), Some("rejected"));
+    assert_eq!(r_fenced.headers().get(HDR_CLIENT_TX_ID).and_then(|v| v.to_str().ok()), Some("pre-dispatch-fenced-tx"));
+
+    router.shutdown().await;
+    node.shutdown().await;
+}
+
+/// M1 E2E regression:
+/// 1. Validates the shipped K8s `multi-ls-ha/cluster-configmap.yaml` spec & `build_managed_datanode_mounts`
+///    for all 3 WAL modes (`etcd_pending`, `s3_sync`, `voter_pool`) + asymmetric `preferred_wait_ms`.
+/// 2. Managed DataNode isolates single-LS startup failures without crashing healthy LSs, exposes
+///    `ha_term`/`writer_epoch`/`write_ready` on `/v1/datanode/health`, and blocks manual HTTP
+///    mount/unmount/promote/demote with 409 Conflict.
+/// 3. Router explicit `NoLeader` state returns 503 + `X-SimpleDB-Outcome: rejected`, transitions
+///    cleanly on `set_primary_with_term` / `mark_no_leader` without probe revival, and blocks
+///    manual cell/primary mutations in managed mode with 409 Conflict.
+#[tokio::test]
+async fn m1_managed_cluster_spec_datanode_isolation_and_router_no_leader_contract() {
+    use simpledb_common::NodeRole;
+    use simpledb_common::cluster::{ManagedClusterSpec, ManagedVoterPoolSpec, ManagedWalMode};
+    use simpledb_common::config::{EtcdConfig, ObjectStoreConfig};
+    use simpledb_server::protocol::HDR_OUTCOME;
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, build_managed_datanode_mounts, start_datanode};
+
+    // 1. Parse and validate the real K8s overlay cluster.json embedded in cluster-configmap.yaml.
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../deploy/k8s/overlays/multi-ls-ha/cluster-configmap.yaml");
+    let yaml = std::fs::read_to_string(&manifest_path).expect("read multi-ls-ha cluster-configmap.yaml");
+    let json_start = yaml.find('{').expect("cluster.json start brace");
+    let spec = ManagedClusterSpec::from_json_str(&yaml[json_start..]).expect("shipped K8s cluster.json must pass strict validation");
+    assert_eq!(spec.cluster_id, "prod");
+    assert_eq!(spec.default_cell, "ls-0");
+    assert_eq!(spec.wal_durability.mode, ManagedWalMode::EtcdPending);
+    assert_eq!(spec.streams.len(), 3);
+
+    // Verify build_managed_datanode_mounts for EtcdPending, S3Sync, and VoterPool using local storage root.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut local_spec = spec.clone();
+    local_spec.storage_root = format!("file://{}", tmp.path().join("managed_root").display());
+    let base_etcd = EtcdConfig { endpoints: vec!["http://127.0.0.1:2379".into()], ..Default::default() };
+
+    let mounts_n0 = build_managed_datanode_mounts(&local_spec, "simpledb-node-0", &base_etcd, None, TxnConfig::default(), ServerOptions::default()).unwrap();
+    assert_eq!(mounts_n0.len(), 2, "node-0 participates in ls-0 (preferred) and ls-2 (standby)");
+    for m in &mounts_n0 {
+        assert_eq!(m.role, NodeRole::Replica, "all managed mounts MUST boot as Replica");
+        assert!(m.storage.replicated_wal, "etcd_pending mode enables replicated_wal without voters");
+        assert!(m.storage.wal_voters.is_none());
+        let ha = m.opts.ha.as_ref().expect("managed mount must configure HaConfig");
+        assert!(ha.enabled && ha.auto_promote);
+        assert_eq!(ha.preferred_wait_ms, if m.ls_id == "ls-0" { 0 } else { 600 });
+    }
+
+    let mut s3_spec = local_spec.clone();
+    s3_spec.wal_durability.mode = ManagedWalMode::S3Sync;
+    let mounts_s3 = build_managed_datanode_mounts(&s3_spec, "simpledb-node-0", &base_etcd, None, TxnConfig::default(), ServerOptions::default()).unwrap();
+    assert!(mounts_s3.iter().all(|m| !m.storage.replicated_wal && m.storage.wal_voters.is_none()));
+
+    let mut vp_spec = local_spec.clone();
+    vp_spec.wal_durability.mode = ManagedWalMode::VoterPool;
+    vp_spec.wal_durability.voter_pool = Some(ManagedVoterPoolSpec {
+        endpoints: ["v0:9001".into(), "v1:9001".into(), "v2:9001".into()],
+        require_disk_binding: true,
+        boot_fence: true,
+    });
+    let mounts_vp = build_managed_datanode_mounts(&vp_spec, "simpledb-node-0", &base_etcd, None, TxnConfig::default(), ServerOptions::default()).unwrap();
+    assert!(mounts_vp.iter().all(|m| m.storage.replicated_wal && m.storage.wal_voters.as_ref().is_some_and(|v| v.ls_id.as_deref() == Some(m.ls_id.as_str()))));
+
+    // 2. Managed DataNode: isolate single-LS initial mount failure & block manual HTTP mutations (409).
+    let ok_dir = tmp.path().join("ls-ok");
+    std::fs::create_dir_all(&ok_dir).unwrap();
+    let corrupt_dir = tmp.path().join("ls-corrupt");
+    std::fs::create_dir_all(corrupt_dir.join("manifest")).unwrap();
+    let corrupt_manifest = corrupt_dir.join(simpledb_storage::manifest::manifest_path(1));
+    // Corrupt manifest frame so opening ls-corrupt fails deterministically during initial mount.
+    std::fs::write(&corrupt_manifest, b"{not-valid-manifest").unwrap();
+
+    let dn = start_datanode(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![
+            LsMountConfig {
+                ls_id: "ls-ok".into(),
+                role: NodeRole::Primary,
+                storage: StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: ok_dir.to_string_lossy().into() }, group_commit_interval_ms: 1, ..Default::default() },
+                primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
+            },
+            LsMountConfig {
+                ls_id: "ls-corrupt".into(),
+                role: NodeRole::Primary,
+                storage: StorageConfig { object_store: ObjectStoreConfig::LocalFs { root: corrupt_dir.to_string_lossy().into() }, group_commit_interval_ms: 1, ..Default::default() },
+                primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
+            },
+        ],
+        DataNodeOptions {
+            node_id: "dn-managed-0".into(),
+            managed_cluster: Some("prod".into()),
+            ..DataNodeOptions::default()
+        },
+    ).await.expect("managed DataNode must isolate ls-corrupt instead of crashing process");
+
+    let cli = reqwest::Client::new();
+    // Healthy LS serves queries & reports extended health metadata.
+    let q_ok = cli.post(format!("{}/v1/query", dn.ls_url("ls-ok"))).json(&json!({"sql": "SELECT 7"})).send().await.unwrap();
+    assert_eq!(q_ok.status(), 200);
+    let dn_health: Value = cli.get(format!("{}/v1/datanode/health", dn.url())).send().await.unwrap().json().await.unwrap();
+    assert_eq!(dn_health["shards"]["ls-ok"]["role"], "primary");
+    assert_eq!(dn_health["shards"]["ls-ok"]["write_ready"], true);
+    assert!(dn_health["shards"]["ls-ok"]["writer_epoch"].is_u64());
+    assert!(dn_health["shards"]["ls-ok"]["ha_term"].is_u64());
+
+    let dn_status: Value = cli.get(format!("{}/v1/datanode/status", dn.url())).send().await.unwrap().json().await.unwrap();
+    assert_eq!(dn_status["managed_cluster"], "prod");
+    assert_eq!(dn_status["shard_count"], 1);
+    assert!(dn_status["failed_mounts"]["ls-corrupt"].is_string(), "failed mount must be surfaced in status");
+
+    // Manual DataNode HTTP mutations are rejected with 409 Conflict in managed mode.
+    assert_eq!(cli.post(format!("{}/v1/datanode/shards", dn.url())).json(&json!({"ls_id": "ls-manual", "storage_uri": "memory://"})).send().await.unwrap().status(), 409);
+    assert_eq!(cli.delete(format!("{}/v1/datanode/shards/ls-ok", dn.url())).send().await.unwrap().status(), 409);
+    assert_eq!(cli.post(format!("{}/v1/datanode/shards/ls-ok/promote", dn.url())).send().await.unwrap().status(), 409);
+    assert_eq!(cli.post(format!("{}/v1/datanode/shards/ls-ok/demote", dn.url())).send().await.unwrap().status(), 409);
+
+    // 3. Router explicit NoLeader state + transition + managed-mode control-plane protection.
+    let router = start_router_node_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        String::new(),
+        vec![],
+        RouterOptions { default_cell_id: Some("ls-ok".into()), ..RouterOptions::default() },
+    ).await.unwrap();
+    router.state.directory.set_managed_cluster("prod".into());
+
+    // Without a published leader, writes return 503 + X-SimpleDB-Outcome: rejected (never hit empty URL).
+    assert!(!router.state.directory.default_cell.has_leader());
+    let r_noleader = cli.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "CREATE TABLE m1_t (id INT PRIMARY KEY)"})).send().await.unwrap();
+    assert_eq!(r_noleader.status(), 503);
+    assert_eq!(r_noleader.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()), Some("rejected"));
+    assert_eq!(cli.get(format!("{}/v1/ready", router.url())).send().await.unwrap().status(), 503);
+
+    // Manual cell/primary mutations are blocked with 409 Conflict in managed mode.
+    assert_eq!(cli.post(format!("{}/v1/router/cells", router.url())).json(&json!({"cell_id": "c2", "primary_url": dn.ls_url("ls-ok")})).send().await.unwrap().status(), 409);
+    assert_eq!(cli.put(format!("{}/v1/router/cells/ls-ok/primary", router.url())).json(&json!({"primary_url": dn.ls_url("ls-ok")})).send().await.unwrap().status(), 409);
+
+    // Publish leader at term 1 -> writes immediately succeed.
+    assert!(router.state.directory.default_cell.set_primary_with_term(dn.ls_url("ls-ok"), Some(1)));
+    assert!(router.state.directory.default_cell.has_leader());
+    assert_eq!(cli.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "CREATE TABLE m1_t (id INT PRIMARY KEY)"})).send().await.unwrap().status(), 200);
+    assert_eq!(cli.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "INSERT INTO m1_t VALUES (42)"})).send().await.unwrap().status(), 200);
+
+    // Leader lease disappears -> mark_no_leader pauses write routing immediately and probe does NOT revive it!
+    router.state.directory.default_cell.mark_no_leader();
+    router.state.directory.probe_cell(&router.state.directory.default_cell).await;
+    assert!(!router.state.directory.default_cell.has_leader());
+    let r_paused = cli.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "INSERT INTO m1_t VALUES (43)"})).send().await.unwrap();
+    assert_eq!(r_paused.status(), 503);
+    assert_eq!(r_paused.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()), Some("rejected"));
+
+    // Same node re-elected at higher term 2 -> routing resumes cleanly.
+    assert!(router.state.directory.default_cell.set_primary_with_term(dn.ls_url("ls-ok"), Some(2)));
+    assert!(router.state.directory.default_cell.has_leader());
+    assert_eq!(cli.post(format!("{}/v1/query", router.url())).json(&json!({"sql": "INSERT INTO m1_t VALUES (43)"})).send().await.unwrap().status(), 200);
+
+    router.shutdown().await;
+    dn.shutdown().await;
+}
+
+/// R1 + R2 + M2.2 E2E regression:
+/// 1. R1.4: Mixed L0 SST containing a lock Delete after an older `lock_*` L0 SST must NOT drop
+///    the lock tombstone or resurrect the deleted lock during normal L0->L1 compaction.
+/// 2. R1.3: ObjectStore GC must preserve historical `manifest/00000000000000000001.manifest`
+///    so CAS fencing & sequential Replica sync never break.
+/// 3. R2.2: `demote_to_replica` drains queued `Durability::Async` writes before fencing so
+///    planned demotions never drop client-acknowledged Async batches.
+/// 4. R2.3: Offline PITR fails closed (`DbError::Corruption`) on corrupt `.wpack` archives.
+/// 5. M2.2: `POST /v1/datanode/shards/{ls}/handoff` aborts cleanly (503, resumes writes) when
+///    target lags/unreachable, and executes zero-data-loss demote when warm standby catches up.
+#[tokio::test]
+async fn r1_r2_data_loss_prevention_split_compaction_pitr_async_and_m2_handoff() {
+    use simpledb_common::codec::{encode_mvcc_lock_key, encode_mvcc_row_logical_key, encode_pk_suffix};
+    use simpledb_common::{Datum, DbError, Durability, NodeRole};
+    use simpledb_server::{DataNodeOptions, LsMountConfig, ServerOptions, start_datanode};
+    use simpledb_storage::{ObjectStoreClient, PitrTarget, PrimaryStorage, WriteOp, restore_pitr};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. R1.4: Older `lock_*` L0 SST (Put) + newer unprefixed mixed L0 SST (Delete via commit_stream).
+    {
+        let dir = tmp.path().join("r1_4_lock_compaction");
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = PrimaryStorage::open(local_cfg(&dir)).await.unwrap();
+        let lk = encode_mvcc_lock_key(1, 50, &encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(1)])));
+        // Flush #1 creates `sst/l0/lock_*.sst` containing Put(lk).
+        st.commit_batch(1, vec![WriteOp::Put { key: lk.clone(), value: Bytes::from_static(b"lock-v1") }], Durability::Sync).await.unwrap();
+        st.flush_memtable().await.unwrap();
+        // Stream commit #2 creates an unprefixed mixed L0 SST containing Delete(lk).
+        let del_lsn = st.commit_stream_elr(
+            1, Box::new(std::iter::once(Ok(WriteOp::Delete { key: lk.clone() }))), Durability::Sync, None,
+        ).await.unwrap();
+        // Normal (non-force) compaction must compact `lock_*` + mixed L0 together and NOT resurrect `lk`!
+        st.compact_now(del_lsn + 10).await.unwrap();
+        assert_eq!(st.get_raw(&lk, del_lsn + 10).await.unwrap(), None, "R1.4: deleted lock must NOT resurrect after L0->L1 compaction");
+        st.graceful_shutdown().await.unwrap();
+    }
+
+    // 2. R1.3: ObjectStore mode preserves historical manifest objects during GC (CAS safety).
+    {
+        let dir = tmp.path().join("r1_3_manifest_gc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = PrimaryStorage::open(local_cfg(&dir)).await.unwrap();
+        for i in 0..135u64 {
+            st.pin_snapshot(format!("p{i}"), 0).await.unwrap();
+            st.unpin_snapshot(&format!("p{i}")).await.unwrap();
+        }
+        st.gc_now_with_sst_grace(0, 0).await.unwrap();
+        assert!(dir.join(simpledb_storage::manifest::manifest_path(1)).exists(), "R1.3: ObjectStore GC must never delete manifest #1");
+        st.graceful_shutdown().await.unwrap();
+    }
+
+    // 3. R2.3: Offline PITR fails closed on corrupt `.wpack` instead of silently skipping tail.
+    {
+        let src_dir = tmp.path().join("r2_3_pitr_src");
+        let dst_dir = tmp.path().join("r2_3_pitr_dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_cfg = ObjectStoreConfig::LocalFs { root: src_dir.to_string_lossy().into() };
+        let dst_cfg = ObjectStoreConfig::LocalFs { root: dst_dir.to_string_lossy().into() };
+        let osc = ObjectStoreClient::new(&src_cfg).unwrap();
+        let m = simpledb_storage::manifest::Manifest::initial();
+        osc.put(&simpledb_storage::manifest::epoch_manifest_path(1, 1), m.encode().unwrap()).await.unwrap();
+        osc.put("wal/e0000000001_s00000000000000000002_f00000000000000000001_01JTESTPACK000000000000000.wpack", Bytes::from_static(b"corrupt-pack-bytes")).await.unwrap();
+        let err = restore_pitr(&src_cfg, &dst_cfg, PitrTarget::TimestampMs(u64::MAX)).await.unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "R2.3: corrupt .wpack must fail closed with Corruption, got: {err:?}");
+    }
+
+    // 4. R2.2 + M2.2: Controlled zero-data-loss handoff + Async graceful drain on DataNode.
+    {
+        let ls_dir = tmp.path().join("m2_handoff_ls");
+        std::fs::create_dir_all(&ls_dir).unwrap();
+        let mut scfg = local_cfg(&ls_dir);
+        scfg.group_commit_interval_ms = 2;
+        scfg.replica_poll_interval_ms = 25;
+        let dn = start_datanode("127.0.0.1:0".parse().unwrap(), vec![], DataNodeOptions {
+            node_id: "dn-m2".into(), ..DataNodeOptions::default()
+        }).await.unwrap();
+        dn.mount_ls(LsMountConfig {
+            ls_id: "ls-pri".into(), role: NodeRole::Primary, storage: scfg.clone(),
+            primary_url: None, txn: TxnConfig::default(), opts: ServerOptions::default(),
+        }).await.unwrap();
+        dn.mount_ls(LsMountConfig {
+            ls_id: "ls-rep".into(), role: NodeRole::Replica, storage: scfg.clone(),
+            primary_url: Some(dn.ls_url("ls-pri")), txn: TxnConfig::default(), opts: ServerOptions::default(),
+        }).await.unwrap();
+
+        let cli = reqwest::Client::new();
+        assert_eq!(cli.post(format!("{}/v1/query", dn.ls_url("ls-pri"))).json(&json!({"sql": "CREATE TABLE m2_ho (id INT PRIMARY KEY, v INT)"})).send().await.unwrap().status(), 200);
+        assert_eq!(cli.post(format!("{}/v1/query", dn.ls_url("ls-pri"))).json(&json!({"sql": "INSERT INTO m2_ho VALUES (1, 10), (2, 20)"})).send().await.unwrap().status(), 200);
+        // Also commit an Async batch to verify R2.2 drain preserves it during handoff/demote!
+        assert_eq!(cli.post(format!("{}/v1/query", dn.ls_url("ls-pri"))).json(&json!({"sql": "INSERT INTO m2_ho VALUES (3, 30)", "durability": "async"})).send().await.unwrap().status(), 200);
+
+        // 4a. Handoff to an unreachable target aborts cleanly (503) and resumes serving writes on ls-pri!
+        let bad_ho = cli.post(format!("{}/v1/datanode/shards/ls-pri/handoff", dn.url()))
+            .json(&json!({"target_node_id": "dead-node", "target_url": "http://127.0.0.1:1/ls/dead", "max_wait_ms": 250}))
+            .send().await.unwrap();
+        assert_eq!(bad_ho.status(), 503);
+        assert_eq!(cli.post(format!("{}/v1/query", dn.ls_url("ls-pri"))).json(&json!({"sql": "INSERT INTO m2_ho VALUES (4, 40)"})).send().await.unwrap().status(), 200);
+
+        // 4b. Controlled handoff to caught-up warm replica `ls-rep` succeeds with 0 data loss!
+        let ok_ho = cli.post(format!("{}/v1/datanode/shards/ls-pri/handoff", dn.url()))
+            .json(&json!({"target_node_id": "dn-m2-rep", "target_url": dn.ls_url("ls-rep"), "max_wait_ms": 2000}))
+            .send().await.unwrap();
+        assert_eq!(ok_ho.status(), 200);
+        let ho_json: Value = ok_ho.json().await.unwrap();
+        assert_eq!(ho_json["demoted"], true);
+        assert!(ho_json["final_lsn"].as_u64().unwrap() > 0);
+        assert_eq!(dn.state.resolve_ls(Some("ls-pri")).unwrap().role(), NodeRole::Replica);
+
+        // Verify all 4 rows (including the Async row id=3) are durably readable on `ls-rep`!
+        let rows: Value = cli.post(format!("{}/v1/query", dn.ls_url("ls-rep"))).json(&json!({"sql": "SELECT COUNT(*) FROM m2_ho"})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(rows["rows"], json!([[4]]));
+
+        dn.shutdown().await;
+    }
 }

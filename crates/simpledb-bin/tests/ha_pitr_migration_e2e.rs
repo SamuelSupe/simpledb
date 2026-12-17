@@ -13,7 +13,7 @@ async fn test_hot_router_topology_and_clock_skew_free_ha_auto_failover() {
     let scfg = StorageConfig { object_store: store_cfg.clone(), group_commit_interval_ms: 2, replica_poll_interval_ms: 25,..StorageConfig::default() };
     // Start Primary with HA Lease enabled (fast 700ms TTL for test)
     let primary_ha = HaConfig {
-        enabled: true, node_id: "primary-a".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: false, router_url: None, router_admin_token: None,
+        enabled: true, node_id: "primary-a".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: false, router_url: None, router_admin_token: None, ..HaConfig::default()
     }; let primary = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "default", scfg.clone(), TxnConfig::default(),
         AuthConfig::default(), ServerOptions { ha: Some(primary_ha),..ServerOptions::default() },
@@ -26,7 +26,7 @@ async fn test_hot_router_topology_and_clock_skew_free_ha_auto_failover() {
     // Start Standby Replica with --auto-promote and router notification
     let standby_ha = HaConfig {
         enabled: true, node_id: "standby-b".into(), advertise_url: None, lease_ttl_ms: 700,
-        auto_promote: true, router_url: Some(rurl.clone()), router_admin_token: Some("r-adm".into()),
+        auto_promote: true, router_url: Some(rurl.clone()), router_admin_token: Some("r-adm".into()), ..HaConfig::default()
     }; let standby = start_replica_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "default", scfg.clone(), TxnConfig::default(),
         AuthConfig::default(), Some(primary_url.clone()), ServerOptions { ha: Some(standby_ha),..ServerOptions::default() },
@@ -436,11 +436,11 @@ async fn test_round3_persistent_router_topology_per_cell_ha_readonly_header_and_
     ).await.unwrap();
     // Cell B: HA Primary B1 + HA Auto-Promote Standby B2 (non-default cell!)
     let ha_b1 = HaConfig {
-        enabled: true, node_id: "cell-b-p1".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: false, router_url: None, router_admin_token: None,
+        enabled: true, node_id: "cell-b-p1".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: false, router_url: None, router_admin_token: None, ..HaConfig::default()
     }; let primary_b1 = start_primary_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "cell-b", scfg_b.clone(), TxnConfig::default(), auth.clone(), ServerOptions { ha: Some(ha_b1),..ServerOptions::default() },
     ).await.unwrap(); let ha_b2 = HaConfig {
-        enabled: true, node_id: "cell-b-p2".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: true, router_url: None, router_admin_token: None,
+        enabled: true, node_id: "cell-b-p2".into(), advertise_url: None, lease_ttl_ms: 700, auto_promote: true, router_url: None, router_admin_token: None, ..HaConfig::default()
     }; let standby_b2 = start_replica_node_with_options(
         "127.0.0.1:0".parse().unwrap(), "cell-b", scfg_b, TxnConfig::default(),
         auth, Some(primary_b1.url()), ServerOptions { ha: Some(ha_b2),..ServerOptions::default() },
@@ -581,7 +581,7 @@ async fn test_k8s_statefulset_symmetric_auto_promote_and_rolling_restart() {
     let dir = tempfile::tempdir().unwrap(); let store = ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() };
     let scfg = StorageConfig { object_store: store.clone(), group_commit_interval_ms: 2, replica_poll_interval_ms: 25,..StorageConfig::default() };
     let auth = AuthConfig { auth_enabled: false, admin_token: Some("k8s-adm".into()) }; let mk_ha = |id: &str| HaConfig {
-        enabled: true, node_id: id.into(), advertise_url: None, lease_ttl_ms: 600, auto_promote: true, router_url: None, router_admin_token: None,
+        enabled: true, node_id: id.into(), advertise_url: None, lease_ttl_ms: 600, auto_promote: true, router_url: None, router_admin_token: None, ..HaConfig::default()
     };
     // Start 3 symmetric StatefulSet-style nodes — all launched as auto-promoting replicas with no static primary_url.
     let n0 = start_replica_node_with_options(

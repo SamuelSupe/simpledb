@@ -1,4 +1,5 @@
 pub mod cbo;
+pub mod collated_ops;
 mod collations;
 pub mod constraints;
 pub mod dist_cell;

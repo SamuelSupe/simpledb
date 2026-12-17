@@ -46,17 +46,28 @@ struct CoprCacheKey {
 
 #[derive(Clone)]
 struct CachedCoprEntry {
-    resp: Arc<wire::DistRpcResp>,
+    wire_ok: Bytes,
     min_valid_read_ts: u64,
     dep_lsn: Lsn,
-    approx_bytes: u32,
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum DistRpcWire {
+    Resp(wire::DistRpcResp),
+    PreEncodedOk(Bytes),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ReadOpOut {
+    Resp(wire::DistRpcResp, Option<Lsn>),
+    PreEncoded(Bytes, Option<Lsn>),
 }
 
 /// Bounded per-Cell coprocessor result cache (PartialAgg & deterministic read-only Select scans).
 ///
 /// Keyed by `(tenant_id, physical_table_id, schema_version, partition_epoch, table_write_gen,
-/// copr_global_epoch, exact_request_bytes)` with singleflight miss coalescing, guaranteeing
-/// immediate per-shard/per-table invalidation and zero cross-shard invalidation.
+/// copr_global_epoch, exact_request_bytes)` with singleflight miss coalescing, pre-encoded wire
+/// `Bytes` zero-copy hits, and strict Percolator Dekker barrier linearizability.
 pub struct CellCoprCache {
     enabled: bool,
     cache: moka::sync::Cache<CoprCacheKey, CachedCoprEntry>,
@@ -75,7 +86,7 @@ struct InflightGuard<'a> {
 
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        self.map.remove(&self.key);
+        self.map.remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.notify));
         self.notify.notify_waiters();
     }
 }
@@ -90,7 +101,7 @@ impl CellCoprCache {
         let cache = moka::sync::Cache::builder()
             .max_capacity(cap.max(1))
             .weigher(|k: &CoprCacheKey, v: &CachedCoprEntry| -> u32 {
-                (k.payload.len().saturating_add(96).saturating_add(v.approx_bytes as usize))
+                (k.payload.len().saturating_add(96).saturating_add(v.wire_ok.len()))
                     .min(u32::MAX as usize) as u32
             })
             .build();
@@ -120,62 +131,166 @@ impl CellCoprCache {
         }
     }
 
-    fn try_hit(&self, key: &CoprCacheKey, rts: u64, eng: &dyn StorageEngine) -> Option<(wire::DistRpcResp, Option<Lsn>)> {
-        let entry = self.cache.get(key)?;
-        if rts < entry.min_valid_read_ts {
-            return None;
-        }
-        // Preserve Percolator linearizability: advance read_ts watermark on cache hit so future
-        // 1PC / Async-Commit transactions cannot pick a commit_ts <= rts.
+    #[inline]
+    fn dekker_probe(eng: &dyn StorageEngine, tid: TenantId, tbl: TableId, rts: u64) -> Option<(u64, u64, u64)> {
+        // BUG-T1 (Dekker barrier): advance read_ts watermark + SeqCst fence STRICTLY BEFORE
+        // checking active locks and table_write_state so concurrent 1PC/Async-Commit writers
+        // cannot choose commit_ts <= rts after our check.
         if let Some(lt) = eng.lock_table() {
             lt.observe_ts(rts);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if lt.has_any_lock(tid, tbl) { return None; }
         }
+        let st = eng.table_write_state(tid, tbl);
+        (rts >= st.1).then_some(st)
+    }
+
+    #[inline]
+    fn try_hit(&self, key: &CoprCacheKey, rts: u64) -> Option<ReadOpOut> {
+        let entry = self.cache.get(key)?;
+        if rts < entry.min_valid_read_ts { return None; }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(((*entry.resp).clone(), Some(entry.dep_lsn)))
+        Some(ReadOpOut::PreEncoded(entry.wire_ok.clone(), Some(entry.dep_lsn)))
+    }
+
+    /// Unified cache lookup + singleflight miss coalescing + pre-encoded wire `Bytes` caching.
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_cached<K, F, Fut>(
+        &self,
+        eng: &Arc<dyn StorageEngine>,
+        tid: TenantId,
+        sch: &TableSchema,
+        rts: u64,
+        op_tag: u8,
+        cacheable: bool,
+        key_payload: &K,
+        compute: F,
+    ) -> DbResult<ReadOpOut>
+    where
+        K: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = DbResult<(wire::DistRpcResp, Option<Lsn>, bool)>>,
+    {
+        let mut cache_ctx = None;
+        if self.enabled && cacheable
+            && let Some((gen_b, _, ep_b)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+            && let Some(key) = build_copr_key(op_tag, tid, sch, gen_b, ep_b, key_payload)
+        {
+            if let Some(hit) = self.try_hit(&key, rts) { return Ok(hit); }
+            if let Some(wait_n) = self.inflight.get(&key).map(|v| v.value().clone()) {
+                let fut = wait_n.notified();
+                tokio::pin!(fut);
+                fut.as_mut().enable();
+                // BUG-T10a: compare Notify Arc identity to prevent ABA 5-second hang.
+                if self.inflight.get(&key).is_some_and(|v| Arc::ptr_eq(v.value(), &wait_n)) {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
+                }
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                if let Some((gen_c, _, ep_c)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+                    && gen_c == gen_b && ep_c == ep_b
+                    && let Some(hit) = self.try_hit(&key, rts)
+                {
+                    return Ok(hit);
+                }
+            }
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let guard = match self.inflight.entry(key.clone()) {
+                dashmap::mapref::entry::Entry::Vacant(v) => {
+                    v.insert(notify.clone());
+                    Some(InflightGuard { map: &self.inflight, key: key.clone(), notify })
+                }
+                dashmap::mapref::entry::Entry::Occupied(_) => None,
+            };
+            cache_ctx = Some((key, gen_b, ep_b, guard));
+        }
+        let (resp, dep, allow_cache) = compute().await?;
+        if allow_cache && let Some((key, gen_b, ep_b, _guard)) = cache_ctx
+            && let Some((gen_a, _, ep_a)) = Self::dekker_probe(eng.as_ref(), tid, sch.table_id, rts)
+            && gen_a == gen_b && ep_a == ep_b
+            && let Ok(wire_ok) = bincode_encode_ok_resp(&resp)
+            && wire_ok.len() <= MAX_COPR_ENTRY_BYTES
+        {
+            let dep_lsn = eng.visible_lsn();
+            self.cache.insert(key, CachedCoprEntry { wire_ok: wire_ok.clone(), min_valid_read_ts: rts, dep_lsn });
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+            return Ok(ReadOpOut::PreEncoded(wire_ok, dep));
+        }
+        Ok(ReadOpOut::Resp(resp, dep))
     }
 }
 
+/// Zero-allocation ASCII SQL token scanner rejecting locking reads, session variables (`@@`),
+/// and non-deterministic / side-effecting SQL functions regardless of whitespace before `(`.
 fn sql_is_copr_cacheable(sql: &str) -> bool {
-    let up = sql.to_ascii_uppercase();
-    const FORBIDDEN: &[&str] = &[
-        "FOR UPDATE", "LOCK IN SHARE", "FOR SHARE",
-        "NOW(", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
-        "LOCALTIME", "LOCALTIMESTAMP", "SYSDATE(", "UTC_TIMESTAMP",
-        "UTC_DATE", "UTC_TIME", "UNIX_TIMESTAMP(", "RAND(", "RANDOM(",
-        "UUID(", "UUID_SHORT(", "SLEEP(", "CONNECTION_ID(",
-        "LAST_INSERT_ID(", "FOUND_ROWS(", "ROW_COUNT(", "VERSION(",
-        "DATABASE(", "SCHEMA(", "CURRENT_USER", "SESSION_USER",
-        "SYSTEM_USER", "USER(", "BENCHMARK(", "@@",
-    ];
-    !FORBIDDEN.iter().any(|tok| up.contains(tok))
+    let bytes = sql.as_bytes();
+    let (mut i, n) = (0usize, bytes.len());
+    let (mut prev1, mut prev2): (&[u8], &[u8]) = (b"", b"");
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < n {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' { i = (i + 2).min(n); continue; }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < n && bytes[i] == b'\'' { i += 1; continue; }
+                        break;
+                    }
+                    i += 1;
+                }
+                (prev2, prev1) = (prev1, b"");
+            }
+            b'@' if i + 1 < n && bytes[i + 1] == b'@' => return false,
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < n && is_id(bytes[i]) { i += 1; }
+                let tok = &bytes[start..i];
+                let mut j = i;
+                while j < n && bytes[j].is_ascii_whitespace() { j += 1; }
+                let is_call = j < n && bytes[j] == b'(';
+                if (prev1.eq_ignore_ascii_case(b"FOR") && (tok.eq_ignore_ascii_case(b"UPDATE") || tok.eq_ignore_ascii_case(b"SHARE")))
+                    || (prev2.eq_ignore_ascii_case(b"LOCK") && prev1.eq_ignore_ascii_case(b"IN") && tok.eq_ignore_ascii_case(b"SHARE"))
+                {
+                    return false;
+                }
+                const VOLATILE_BARE: &[&[u8]] = &[
+                    b"CURRENT_TIMESTAMP", b"CURRENT_DATE", b"CURRENT_TIME",
+                    b"LOCALTIME", b"LOCALTIMESTAMP", b"UTC_TIMESTAMP", b"UTC_DATE", b"UTC_TIME",
+                    b"CURRENT_USER", b"SESSION_USER", b"SYSTEM_USER", b"CURDATE", b"CURTIME",
+                ];
+                if VOLATILE_BARE.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
+                if is_call {
+                    const VOLATILE_FNS: &[&[u8]] = &[
+                        b"NOW", b"SYSDATE", b"UNIX_TIMESTAMP", b"RAND", b"RANDOM",
+                        b"UUID", b"UUID_SHORT", b"SLEEP", b"CONNECTION_ID",
+                        b"LAST_INSERT_ID", b"FOUND_ROWS", b"ROW_COUNT", b"VERSION",
+                        b"DATABASE", b"SCHEMA", b"USER", b"BENCHMARK",
+                        b"GET_LOCK", b"RELEASE_LOCK", b"IS_FREE_LOCK", b"IS_USED_LOCK", b"RELEASE_ALL_LOCKS",
+                    ];
+                    if VOLATILE_FNS.iter().any(|k| tok.eq_ignore_ascii_case(k)) { return false; }
+                }
+                (prev2, prev1) = (prev1, tok);
+            }
+            b if b.is_ascii_whitespace() => { i += 1; }
+            _ => { i += 1; (prev2, prev1) = (prev1, b""); }
+        }
+    }
+    true
 }
 
 fn partial_agg_is_copr_cacheable(plan: &PartialAggPlan) -> bool {
     if let Some(w) = &plan.where_sql && !sql_is_copr_cacheable(w) { return false; }
     if let Some(h) = &plan.having_sql && !sql_is_copr_cacheable(h) { return false; }
     if plan.group_by_sql.iter().any(|g| !sql_is_copr_cacheable(g)) { return false; }
-    for item in &plan.agg_items {
-        if !sql_is_copr_cacheable(&item.op.canonical_sql()) {
-            return false;
-        }
-    }
-    true
+    plan.agg_items.iter().all(|it| it.op.expr_sql().is_none_or(sql_is_copr_cacheable))
 }
 
-fn approx_copr_resp_bytes(resp: &wire::DistRpcResp) -> usize {
-    match resp {
-        wire::DistRpcResp::PartialAgg(b) => {
-            b.groups.iter().map(|(g, st)| {
-                (simpledb_sql::qos::approx_row_bytes(g) as usize) + st.len() * 48 + 32
-            }).sum::<usize>().saturating_add(128)
-        }
-        wire::DistRpcResp::Rows(cols, rows) => {
-            cols.iter().map(|c| c.name.len() + c.data_type.len() + 24).sum::<usize>()
-                .saturating_add(rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r) as usize).sum::<usize>())
-                .saturating_add(128)
-        }
-        _ => MAX_COPR_ENTRY_BYTES + 1,
-    }
+fn bincode_encode_ok_resp(resp: &wire::DistRpcResp) -> DbResult<Bytes> {
+    let ok: Result<&wire::DistRpcResp, &DbError> = Ok(resp);
+    bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_DIST_RPC_BYTES)
+        .serialize(&ok).map(Bytes::from).map_err(|e| DbError::Internal(format!("bincode: {e}")))
 }
 
 fn build_copr_key<T: Serialize>(
@@ -398,26 +513,26 @@ afns! {
         }
         resolve_tbl(rt, t).await.map(|(ten, sch)| (ten, sch.table_id))
     }
-    async fn write_gate(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<tokio::sync::OwnedRwLockReadGuard<()>> {
-        bail_if!(block_migrating && ten.migrating_read_only, DbError::ReadOnly);
-        let g = rt.sql.txn_manager().acquire_tenant_write_gate(ten.tenant_id).await;
+    async fn check_tenant_writable(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<()> {
         if let Some(m) = rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
             if m.status == TenantStatus::MigratingReadOnly {
                 bail_if!(block_migrating, DbError::ReadOnly);
-            } else if m.status != TenantStatus::Active { return Err(DbError::TenantSuspended(ten.tenant_slug.clone())); }
+            } else if m.status != TenantStatus::Active {
+                return Err(DbError::TenantSuspended(ten.tenant_slug.clone()));
+            }
         }
-        Ok(g)
+        Ok(())
+    }
+    async fn write_gate(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<tokio::sync::OwnedRwLockReadGuard<()>> {
+        bail_if!(block_migrating && ten.migrating_read_only, DbError::ReadOnly);
+        let g = rt.sql.txn_manager().acquire_tenant_write_gate(ten.tenant_id).await;
+        check_tenant_writable(rt, ten, block_migrating).await?; Ok(g)
     }
     async fn try_write_gate(rt: &NodeRuntime, ten: &TenantContext, block_migrating: bool) -> DbResult<tokio::sync::OwnedRwLockReadGuard<()>> {
         let Some(g) = rt.sql.txn_manager().try_acquire_tenant_write_gate(ten.tenant_id) else {
             return Err(busy_err(format!("tenant '{}' write gate busy during migration — retry", ten.tenant_slug)));
         };
-        if let Some(m) = rt.sql.tenants().get_tenant_arc(&ten.tenant_slug).await? {
-            if m.status == TenantStatus::MigratingReadOnly {
-                bail_if!(block_migrating, DbError::ReadOnly);
-            } else if m.status != TenantStatus::Active { return Err(DbError::TenantSuspended(ten.tenant_slug.clone())); }
-        }
-        Ok(g)
+        check_tenant_writable(rt, ten, block_migrating).await?; Ok(g)
     }
     async fn resolve_id_gated(rt: &NodeRuntime, t: &TableTarget) -> DbResult<(TenantContext, TableId, tokio::sync::OwnedRwLockReadGuard<()>)> {
         let (ten, tid) = resolve_id(rt, t).await?; let wg = write_gate(rt, &ten, false).await?; Ok((ten, tid, wg))
@@ -512,161 +627,67 @@ afns! {
         store.lock_table().ok_or(DbError::ReadOnly)?.observe_ts(min_c.saturating_sub(1));
         input_result(PercolatorStorage::new(store.clone()).commit_local_inputs(ten.tenant_id, sts, batches, &c_ts).await, |cts| DistRpcResp::Ok(cts, cts))
     }
-    async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<(DistRpcResp, Option<Lsn>)> {
+    async fn dispatch_read_op(rt: &NodeRuntime, tenant: String, db: String, rts: u64, op: DistReadOp) -> DbResult<ReadOpOut> {
         let eng = rt.sql.storage(); match op {
             DistReadOp::PartialAgg(tbl, plan, ov) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
-                let cacheable = rt.copr_cache.enabled && ov.is_empty() && partial_agg_is_copr_cacheable(&plan);
-                let has_lock = |eng: &Arc<dyn StorageEngine>| eng.lock_table().is_some_and(|lt| lt.has_any_lock(t.tenant_id, s.table_id));
-                let mut cache_ctx = None;
-                if cacheable && !has_lock(eng) {
-                    let (gen_b, max_cts_b, ep_b) = eng.table_write_state(t.tenant_id, s.table_id);
-                    if rts >= max_cts_b && let Some(key) = build_copr_key(1, t.tenant_id, &s, gen_b, ep_b, &plan) {
-                        if let Some(hit) = rt.copr_cache.try_hit(&key, rts, eng.as_ref()) {
-                            return Ok(hit);
-                        }
-                        if let Some(wait_n) = rt.copr_cache.inflight.get(&key).map(|v| v.value().clone()) {
-                            let fut = wait_n.notified();
-                            tokio::pin!(fut);
-                            fut.as_mut().enable();
-                            if rt.copr_cache.inflight.contains_key(&key) {
-                                let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
-                            }
-                            rt.copr_cache.coalesced.fetch_add(1, Ordering::Relaxed);
-                            let (gen_c, max_cts_c, ep_c) = eng.table_write_state(t.tenant_id, s.table_id);
-                            if gen_c == gen_b && ep_c == ep_b && rts >= max_cts_c && !has_lock(eng)
-                                && let Some(hit) = rt.copr_cache.try_hit(&key, rts, eng.as_ref())
-                            {
-                                return Ok(hit);
-                            }
-                        }
-                        rt.copr_cache.misses.fetch_add(1, Ordering::Relaxed);
-                        let notify = Arc::new(tokio::sync::Notify::new());
-                        let guard = match rt.copr_cache.inflight.entry(key.clone()) {
-                            dashmap::mapref::entry::Entry::Vacant(v) => {
-                                v.insert(notify.clone());
-                                Some(InflightGuard { map: &rt.copr_cache.inflight, key: key.clone(), notify })
-                            }
-                            dashmap::mapref::entry::Entry::Occupied(_) => None,
-                        };
-                        cache_ctx = Some((key, gen_b, ep_b, guard));
-                    }
-                }
-                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                let resp = DistRpcResp::PartialAgg(
-                    simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov), b).await?,
-                );
-                if let Some((key, gen_b, ep_b, _guard)) = cache_ctx {
-                    let (gen_a, max_cts_a, ep_a) = eng.table_write_state(t.tenant_id, s.table_id);
-                    let approx = approx_copr_resp_bytes(&resp);
-                    if gen_a == gen_b && ep_a == ep_b && rts >= max_cts_a && !has_lock(eng) && approx <= MAX_COPR_ENTRY_BYTES {
-                        let dep_lsn = eng.visible_lsn();
-                        rt.copr_cache.cache.insert(key, CachedCoprEntry {
-                            resp: Arc::new(resp.clone()),
-                            min_valid_read_ts: rts,
-                            dep_lsn,
-                            approx_bytes: approx as u32,
-                        });
-                        rt.copr_cache.inserts.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Ok((resp, None))
+                let cacheable = ov.is_empty() && partial_agg_is_copr_cacheable(&plan);
+                rt.copr_cache.exec_cached(eng, t.tenant_id, &s, rts, 1, cacheable, &plan, || async {
+                    let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
+                    let resp = DistRpcResp::PartialAgg(
+                        simpledb_sql::partial_agg::execute_partial_agg_with_overlay_budgeted(eng, &s, t.tenant_id, &plan, rts, &overlay_map(&ov), b).await?,
+                    );
+                    Ok((resp, None, true))
+                }).await
             }
             DistReadOp::IndexOwners(tbl, pfx, n, uniq) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
-                Ok((DistRpcResp::Rows(vec![], dist_cell::scan_index_owners(eng, &s, t.tenant_id, &pfx, n, uniq, rts).await?), None))
+                Ok(ReadOpOut::Resp(DistRpcResp::Rows(vec![], dist_cell::scan_index_owners(eng, &s, t.tenant_id, &pfx, n, uniq, rts).await?), None))
             }
             DistReadOp::SelectKeys(tbl, sql, ps, ks) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?; let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                Ok((rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &HashMap::new(), Some(ks), b).await?), None))
+                Ok(ReadOpOut::Resp(rows_resp(dist_cell::select_with_keys_budgeted(eng, &s, t.tenant_id, &sql, &ps, rts, &HashMap::new(), Some(ks), b).await?), None))
             }
             DistReadOp::Select(tbl, sql, ps, ov) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
-                let cacheable = rt.copr_cache.enabled && ov.is_empty() && sql_is_copr_cacheable(&sql);
-                let has_lock = |eng: &Arc<dyn StorageEngine>| eng.lock_table().is_some_and(|lt| lt.has_any_lock(t.tenant_id, s.table_id));
-                let mut cache_ctx = None;
-                if cacheable && !has_lock(eng) {
-                    let (gen_b, max_cts_b, ep_b) = eng.table_write_state(t.tenant_id, s.table_id);
-                    if rts >= max_cts_b && let Some(key) = build_copr_key(2, t.tenant_id, &s, gen_b, ep_b, &(&sql, &ps)) {
-                        if let Some(hit) = rt.copr_cache.try_hit(&key, rts, eng.as_ref()) {
-                            return Ok(hit);
-                        }
-                        if let Some(wait_n) = rt.copr_cache.inflight.get(&key).map(|v| v.value().clone()) {
-                            let fut = wait_n.notified();
-                            tokio::pin!(fut);
-                            fut.as_mut().enable();
-                            if rt.copr_cache.inflight.contains_key(&key) {
-                                let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
-                            }
-                            rt.copr_cache.coalesced.fetch_add(1, Ordering::Relaxed);
-                            let (gen_c, max_cts_c, ep_c) = eng.table_write_state(t.tenant_id, s.table_id);
-                            if gen_c == gen_b && ep_c == ep_b && rts >= max_cts_c && !has_lock(eng)
-                                && let Some(hit) = rt.copr_cache.try_hit(&key, rts, eng.as_ref())
-                            {
-                                return Ok(hit);
-                            }
-                        }
-                        rt.copr_cache.misses.fetch_add(1, Ordering::Relaxed);
-                        let notify = Arc::new(tokio::sync::Notify::new());
-                        let guard = match rt.copr_cache.inflight.entry(key.clone()) {
-                            dashmap::mapref::entry::Entry::Vacant(v) => {
-                                v.insert(notify.clone());
-                                Some(InflightGuard { map: &rt.copr_cache.inflight, key: key.clone(), notify })
-                            }
-                            dashmap::mapref::entry::Entry::Occupied(_) => None,
-                        };
-                        cache_ctx = Some((key, gen_b, ep_b, guard));
-                    }
-                }
-                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                let (out, dep) = dist_cell::select_with_keys_budgeted_dep(eng, &s, t.tenant_id, &sql, &ps, rts, &overlay_map(&ov), None, b).await?;
-                let resp = rows_resp(out);
-                // Only cache scan/TopN/range coprocessor results (`dep.is_none()`); single-key
-                // point-gets already bypass scans via `mvcc_get_versioned_dep` and must not evict
-                // hot summaries or bypass historical-write detection.
-                if dep.is_none() && let Some((key, gen_b, ep_b, _guard)) = cache_ctx {
-                    let (gen_a, max_cts_a, ep_a) = eng.table_write_state(t.tenant_id, s.table_id);
-                    let approx = approx_copr_resp_bytes(&resp);
-                    if gen_a == gen_b && ep_a == ep_b && rts >= max_cts_a && !has_lock(eng) && approx <= MAX_COPR_ENTRY_BYTES {
-                        let dep_lsn = eng.visible_lsn();
-                        rt.copr_cache.cache.insert(key, CachedCoprEntry {
-                            resp: Arc::new(resp.clone()),
-                            min_valid_read_ts: rts,
-                            dep_lsn,
-                            approx_bytes: approx as u32,
-                        });
-                        rt.copr_cache.inserts.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Ok((resp, dep))
+                let cacheable = ov.is_empty() && sql_is_copr_cacheable(&sql);
+                let key_pair = (&sql, &ps);
+                rt.copr_cache.exec_cached(eng, t.tenant_id, &s, rts, 2, cacheable, &key_pair, || async {
+                    let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
+                    let (out, dep) = dist_cell::select_with_keys_budgeted_dep(eng, &s, t.tenant_id, &sql, &ps, rts, &overlay_map(&ov), None, b).await?;
+                    // Only cache scan/TopN/range coprocessor results (`dep.is_none()`); point-gets
+                    // return `dep.is_some()` and must not evict hot summaries or bypass history checks.
+                    let allow = dep.is_none();
+                    Ok((rows_resp(out), dep, allow))
+                }).await
             }
             DistReadOp::ColocatedJoin(lt, rt_n, sql, ps) => {
                 let ((t, ls), (_, rs)) = (resolve_tbl(rt, &lt).await?, resolve_tbl(rt, &rt_n).await?);
                 let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
-                Ok((input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)?, None))
+                Ok(ReadOpOut::Resp(input_result(dist_cell::cell_execute_colocated_join_budgeted(eng, &ls, &rs, t.tenant_id, &sql, &ps, rts, b).await, rows_resp)?, None))
             }
             DistReadOp::ScanAllRows(tbl) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
                 let rows = dist_cell::scan_all_partition_rows_budgeted(eng, &s, t.tenant_id, rts, b).await?;
-                let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect(); Ok((DistRpcResp::Rows(cols, rows), None))
+                let cols = s.columns.iter().map(|c| col_meta(c.name.clone(), c.data_type.to_string())).collect(); Ok(ReadOpOut::Resp(DistRpcResp::Rows(cols, rows), None))
             }
             DistReadOp::JoinPage(tbl, after, scan) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 let compiled = scan.compile(&s)?;
                 let (rows, next) = scan_row_page_bounded(eng, &s, t.tenant_id, rts, after, compiled.pk_range(), compiled.needed_mask(), None).await?;
-                Ok((DistRpcResp::RowPage(compiled.apply(rows)?, next), None))
+                Ok(ReadOpOut::Resp(DistRpcResp::RowPage(compiled.apply(rows)?, next), None))
             }
             DistReadOp::ScanPage(tbl, after, projection) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 if let Some(ref keep) = projection { bail_if!(keep.len() != s.columns.len(), sem_err("invalid projection")); }
                 let (rows, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, projection.as_deref(), None).await?;
-                Ok((DistRpcResp::RowPage(rows, next), None))
+                Ok(ReadOpOut::Resp(DistRpcResp::RowPage(rows, next), None))
             }
             DistReadOp::PartitionWeights(tbl, after) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?; let mut weights = HashMap::new();
                 let (_, next) = scan_row_page(eng, &s, t.tenant_id, rts, after, None, Some(&mut weights)).await?;
-                Ok((DistRpcResp::PartitionWeights(weights.into_iter().collect(), next), None))
+                Ok(ReadOpOut::Resp(DistRpcResp::PartitionWeights(weights.into_iter().collect(), next), None))
             }
             DistReadOp::ScanUnpartTable(tbl) => {
                 let ten = resolve_tenant(rt, &tenant).await?; let snap = rt.sql.txn_manager().pin_read_snapshot();
@@ -674,9 +695,36 @@ afns! {
                     .get_table_arc_at(ten.tenant_id, &db, &tbl, None, Some(snap_lsn)).await?.ok_or_else(|| DbError::TableNotFound(tbl.clone()))?;
                 let mut opts = unpart_opts(db); opts.as_of_lsn = Some(snap_lsn); let o = rt.sql
                     .execute(&ten, opts, &format!("SELECT * FROM {}", quote_ident(&tbl)), &[]).await?;
-                Ok((DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows), None))
+                Ok(ReadOpOut::Resp(DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows), None))
             }
         }
+    }
+    async fn dispatch_rpc_wire(st: &AppState, req: DistRpcReq) -> DbResult<DistRpcWire> {
+        if let DistRpcReq::PartialRead(tenant, db, rts, wait_ms, op) = req {
+            let rt = st.current_runtime(); let store = rt.sql.storage();
+            let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
+            let _sr = rt.control.schema_gate.read().await;
+            bail_if!(rt.role == NodeRole::Primary && st.is_primary_fenced(&rt), busy_err("primary fenced"));
+            if rt.role == NodeRole::Replica {
+                if store.safe_ts() < rts && wait_ms > 0 {
+                    let wait = Duration::from_millis(wait_ms.min(50));
+                    if let Some(mut rx) = store.subscribe_safe_ts() { let _ = tokio::time::timeout(wait, rx.wait_for(|&cur| cur >= rts)).await; }
+                }
+                let cur = store.safe_ts(); bail_if!(cur < rts, DbError::ReplicaStale { local_lsn: cur, required_lsn: rts });
+            }
+            chk_gc_sp(store.as_ref(), rts)?;
+            let out = dispatch_read_op(&rt, tenant, db, rts, op).await?;
+            let dep = match &out { ReadOpOut::Resp(_, d) | ReadOpOut::PreEncoded(_, d) => *d };
+            if rt.role == NodeRole::Primary {
+                rt.control.persist_read_ts_floor(store.as_ref(), rts).await?;
+                store.ensure_external_read_durable(dep.unwrap_or_else(|| store.visible_lsn())).await?;
+            }
+            return Ok(match out {
+                ReadOpOut::Resp(r, _) => DistRpcWire::Resp(r),
+                ReadOpOut::PreEncoded(b, _) => DistRpcWire::PreEncodedOk(b),
+            });
+        }
+        Ok(DistRpcWire::Resp(dispatch_rpc(st, req).await?))
     }
     async fn dispatch_rpc(st: &AppState, req: DistRpcReq) -> DbResult<DistRpcResp> {
         let rt = st.current_runtime(); let store = rt.sql.storage(); let perc = || PercolatorStorage::new(store.clone());
@@ -749,31 +797,23 @@ afns! {
                 // Sample across SST index/MemTable boundaries spanning the full keyspace so
                 // `sample_midpoint` reflects the true ~50% midpoint instead of row 128.
                 let bounds = store.sample_range_boundaries(&pfx, &end, 32).await;
-                let mut exact_full_scan = false;
-                if bounds.len() >= 2 && approx_entries > 256 {
-                    let per_bucket = (256usize / bounds.len()).clamp(1, 8);
-                    for bk in &bounds {
-                        let mut bucket_n = 0usize;
-                        let _ = perc()
-                            .mvcc_visit_puts(ten.tenant_id, sch.table_id, bk, &end, eff_ts, |_, raw| {
-                                sampled += 1; bucket_n += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
-                                if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
-                                    && let Some(v) = row.get(ci) && !v.is_null()
-                                { range_vals.push(v.clone()); }
-                                Ok(bucket_n < per_bucket)
-                            }).await;
-                    }
+                let blen = bounds.len();
+                let (buckets, per_bucket, exact_full_scan) = if blen >= 2 && approx_entries > 256 {
+                    (bounds, (256usize / blen).clamp(1, 8), false)
                 } else {
-                    let _ = perc()
-                        .mvcc_visit_puts(ten.tenant_id, sch.table_id, &pfx, &end, eff_ts, |_, raw| {
-                            sampled += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
-                            if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
-                                && let Some(v) = row.get(ci) && !v.is_null()
-                            { range_vals.push(v.clone()); }
-                            Ok(sampled < 256)
-                        }).await;
-                    exact_full_scan = sampled < 256;
+                    (vec![pfx], 256, true)
+                };
+                for bk in &buckets {
+                    let mut bucket_n = 0usize;
+                    let _ = perc().mvcc_visit_puts(ten.tenant_id, sch.table_id, bk, &end, eff_ts, |_, raw| {
+                        sampled += 1; bucket_n += 1; sample_bytes = sample_bytes.saturating_add(raw.len() as u64 + 32);
+                        if let Some(ci) = range_col && let Ok(row) = dist_cell::decode_row_inline(&sch, raw)
+                            && let Some(v) = row.get(ci) && !v.is_null()
+                        { range_vals.push(v.clone()); }
+                        Ok(bucket_n < per_bucket)
+                    }).await;
                 }
+                let exact_full_scan = exact_full_scan && sampled < 256;
                 let approx_bytes = if sampled == 0 { 0 } else if exact_full_scan { sample_bytes } else { (sample_bytes / sampled).saturating_mul(approx_entries.max(sampled)) };
                 let sample_midpoint = if range_vals.len() >= 2 { range_vals.sort(); Some(range_vals[range_vals.len() / 2].clone()) } else { None };
                 Ok(DistRpcResp::TableStats { approx_bytes, approx_entries: approx_entries.max(sampled), sample_midpoint })
@@ -876,43 +916,21 @@ afns! {
                             .or_else(|| slug.eq_ignore_ascii_case(simpledb_common::DEFAULT_TENANT_SLUG).then_some(simpledb_common::DEFAULT_TENANT_ID));
                         cache.insert(slug.as_str(), v); v
                     };
-                    if let Some(tid) = tid {
-                        tid_slug.entry(tid).or_insert_with(|| slug.clone());
-                        local.push((tid, *tbl));
-                    }
+                    if let Some(tid) = tid { tid_slug.entry(tid).or_insert_with(|| slug.clone()); local.push((tid, *tbl)); }
                 }
                 let min = lt.min_for_tables(&local);
-                let mut out = Vec::new();
-                if min.is_some() {
-                    let wanted: HashSet<(u64, u32)> = local.iter().copied().collect();
-                    let mut seen = HashSet::new();
-                    for (key, lock) in lt.expired_locks(now_unix_ms()) {
-                        if let Some((tenant_id, table_id, _)) = codec::parse_mvcc_lock_key(&key)
-                            && wanted.contains(&(tenant_id, table_id))
-                            && seen.insert((tenant_id, table_id, lock.start_ts))
-                        {
-                            let slug = tid_slug.get(&tenant_id).cloned().unwrap_or_default();
-                            out.push(mk_pending_lock(tenant_id, slug, table_id, lock.start_ts, lock.primary_key.clone(), lock.primary_partition));
-                            when!(out.len() == 128 => break);
-                        }
-                    }
-                }
+                let wanted: HashSet<(u64, u32)> = local.iter().copied().collect();
+                let out = collect_expired_locks(lt, min, Some(&wanted), |tid| tid_slug.get(&tid).cloned().unwrap_or_default());
                 Ok(DistRpcResp::Locks(min, out))
             }
             DistRpcReq::InspectLocks => {
-                let locks = store.lock_table().ok_or_else(|| int_err("no lock table"))?;
-                let (min, mut out, mut seen) = (locks.min_active_lock_start_ts(), vec![], HashSet::new()); if min.is_some() {
-                    let expired = locks.expired_locks(now_unix_ms()); if !expired.is_empty() {
-                        let tenants = rt.sql.tenants().list_tenants_arc().await.unwrap_or_default(); for (key, lock) in expired {
-                            if let Some((tenant_id, table_id, _)) = codec::parse_mvcc_lock_key(&key) && seen.insert((tenant_id, table_id, lock.start_ts)) {
-                                let slug = tenants.binary_search_by_key(&tenant_id, |t| t.tenant_id).map(|i| tenants[i].slug.clone())
-                                    .unwrap_or_else(|_| if tenant_id == simpledb_common::DEFAULT_TENANT_ID { simpledb_common::DEFAULT_TENANT_SLUG.into() } else { String::new() });
-                                out.push(mk_pending_lock(tenant_id, slug, table_id, lock.start_ts, lock.primary_key.clone(), lock.primary_partition));
-                                when!(out.len() == 128 => break);
-                            }
-                        }
-                    }
-                }
+                let lt = store.lock_table().ok_or_else(|| int_err("no lock table"))?;
+                let min = lt.min_active_lock_start_ts();
+                let tenants = if min.is_some() { rt.sql.tenants().list_tenants_arc().await.unwrap_or_default() } else { Arc::new(Vec::new()) };
+                let out = collect_expired_locks(lt, min, None, |tid| {
+                    tenants.binary_search_by_key(&tid, |t| t.tenant_id).map(|i| tenants[i].slug.clone())
+                        .unwrap_or_else(|_| if tid == simpledb_common::DEFAULT_TENANT_ID { simpledb_common::DEFAULT_TENANT_SLUG.into() } else { String::new() })
+                });
                 Ok(DistRpcResp::Locks(min, out))
             }
             DistRpcReq::Replay(slug, key, ts) => {
@@ -964,16 +982,28 @@ afns! {
                     }
                     let cur = store.safe_ts(); bail_if!(cur < rts, DbError::ReplicaStale { local_lsn: cur, required_lsn: rts });
                 }
-                chk_gc_sp(store.as_ref(), rts)?; let (resp, exact_dep_lsn) = dispatch_read_op(&rt, tenant, db, rts, op).await?; if rt.role == NodeRole::Primary {
+                chk_gc_sp(store.as_ref(), rts)?;
+                let out = dispatch_read_op(&rt, tenant, db, rts, op).await?;
+                let exact_dep_lsn = match &out { ReadOpOut::Resp(_, d) | ReadOpOut::PreEncoded(_, d) => *d };
+                if rt.role == NodeRole::Primary {
                     rt.control.persist_read_ts_floor(store.as_ref(), rts).await?;
                     let wait_lsn = exact_dep_lsn.unwrap_or_else(|| store.visible_lsn());
                     store.ensure_external_read_durable(wait_lsn).await?;
                 }
-                Ok(resp)
+                match out {
+                    ReadOpOut::Resp(r, _) => Ok(r),
+                    ReadOpOut::PreEncoded(b, _) => bincode_decode_rpc::<DbResult<DistRpcResp>>(&b)?,
+                }
             }
         }
     }
     pub(crate) async fn execute_dist_rpc(st: Arc<AppState>, req: DistRpcReq) -> DbResult<DistRpcResp> {
+        match execute_dist_rpc_wire(st, req).await? {
+            DistRpcWire::Resp(r) => Ok(r),
+            DistRpcWire::PreEncodedOk(b) => bincode_decode_rpc::<DbResult<DistRpcResp>>(&b)?,
+        }
+    }
+    pub(crate) async fn execute_dist_rpc_wire(st: Arc<AppState>, req: DistRpcReq) -> DbResult<DistRpcWire> {
         let txn = matches!(&req, DistRpcReq::ExecPrewrite(..) | DistRpcReq::LocalBatch(..) | DistRpcReq::LocalBatchAt(..)
             | DistRpcReq::Commit2pc(..) | DistRpcReq::ResolveLock(..) | DistRpcReq::Rollback2pc(..)
             | DistRpcReq::CheckTxnStatus(..) | DistRpcReq::CheckSecondaries(..));
@@ -983,21 +1013,48 @@ afns! {
         // Keep latches until WAL completion even if the Router goes
         // away. This includes single-Cell batches with replay rows.
         if txn || matches!(&req, DistRpcReq::Control(crate::dist_control::Control::ReplayOwner(..))) {
-            tokio::spawn(async move { dispatch_rpc(&st, req).await }).await.map_err(int_err)?
-        } else { dispatch_rpc(&st, req).await }
+            tokio::spawn(async move { dispatch_rpc_wire(&st, req).await }).await.map_err(int_err)?
+        } else { dispatch_rpc_wire(&st, req).await }
     }
     async fn handle_dist_rpc(State(st): State<Arc<AppState>>, h: HeaderMap, body: Body) -> Response {
-        let g = header_str(&h, INTERNAL_HDR_TOKEN).or_else(|| extract_bearer_token(&h)); let auth = verify_internal_token(&st, g);
-        let res: DbResult<DistRpcResp> = match auth {
+        let g = header_str(&h, INTERNAL_HDR_TOKEN).or_else(|| extract_bearer_token(&h));
+        let wire_res: DbResult<DistRpcWire> = match verify_internal_token(&st, g) {
             Err(e) => Err(e), Ok(()) => {
                 let b = match crate::server::read_body_limited(body, MAX_DIST_RPC_BYTES as usize).await { Ok(b) => b, Err(code) => return code.into_response() };
-                async { let req = bincode_decode_rpc(&b)?; execute_dist_rpc(st, req).await }.await
+                async { let req = bincode_decode_rpc(&b)?; execute_dist_rpc_wire(st, req).await }.await
             }
-        }; match bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_DIST_RPC_BYTES).serialize(&res) {
+        };
+        let encoded = match wire_res {
+            Ok(DistRpcWire::PreEncodedOk(bs)) => Ok(bs),
+            Ok(DistRpcWire::Resp(r)) => bincode_encode_ok_resp(&r),
+            Err(e) => bincode::DefaultOptions::new().with_fixint_encoding().with_limit(MAX_DIST_RPC_BYTES)
+                .serialize(&Err::<DistRpcResp, DbError>(e)).map(Bytes::from).map_err(|err| DbError::Internal(format!("bincode: {err}"))),
+        };
+        match encoded {
             Ok(bs) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/octet-stream")], bs).into_response(),
-            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("bincode: {e}")).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         }
     }
+}
+fn collect_expired_locks(
+    lt: &simpledb_storage::CellLockTable,
+    min: Option<u64>,
+    wanted: Option<&HashSet<(u64, u32)>>,
+    mut slug_for: impl FnMut(u64) -> String,
+) -> Vec<PendingLock> {
+    let mut out = Vec::new();
+    if min.is_none() { return out; }
+    let mut seen = HashSet::new();
+    for (key, lock) in lt.expired_locks(now_unix_ms()) {
+        if let Some((tenant_id, table_id, _)) = codec::parse_mvcc_lock_key(&key)
+            && wanted.is_none_or(|w| w.contains(&(tenant_id, table_id)))
+            && seen.insert((tenant_id, table_id, lock.start_ts))
+        {
+            out.push(mk_pending_lock(tenant_id, slug_for(tenant_id), table_id, lock.start_ts, lock.primary_key.clone(), lock.primary_partition));
+            when!(out.len() == 128 => break);
+        }
+    }
+    out
 }
 pub(crate) fn verify_internal_token(st: &AppState, given: Option<&str>) -> DbResult<()> {
     match st.auth_cfg.admin_token.as_deref() {
@@ -1103,5 +1160,28 @@ mod wire_compat_tests {
         let write_bytes = encode_fixint(&write_op);
         assert_eq!(variant_tag(&write_bytes), 0, "DistWriteOp::SqlStatements tag drifted");
         let _: DistWriteOp = bincode_decode_rpc(&write_bytes).unwrap();
+    }
+
+    #[test]
+    fn bug_t10b_copr_cacheable_tokenizer_blocks_volatile_and_locking_sql() {
+        for bad in [
+            "SELECT NOW () FROM t",
+            "SELECT RAND () FROM t",
+            "SELECT CURDATE() FROM t",
+            "SELECT CURRENT_TIMESTAMP FROM t",
+            "SELECT GET_LOCK ('k', 0) FROM t",
+            "SELECT @@version FROM t",
+            "SELECT id FROM t FOR  UPDATE",
+            "SELECT id FROM t FOR\nSHARE",
+            "SELECT id FROM t LOCK  IN  SHARE MODE",
+        ] {
+            assert!(!super::sql_is_copr_cacheable(bad), "expected non-cacheable: {bad}");
+        }
+        for ok in [
+            "SELECT id, v FROM t WHERE note = 'NOW() FOR UPDATE @@x'",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp",
+        ] {
+            assert!(super::sql_is_copr_cacheable(ok), "expected cacheable: {ok}");
+        }
     }
 }

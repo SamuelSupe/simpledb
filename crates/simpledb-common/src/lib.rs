@@ -16,6 +16,7 @@ macro_rules! def_fns {
 macro_rules! const_u8 { ($v:vis $($n:ident = $x:expr),* $(,)?) => { $($v const $n: u8 = $x;)* }; }
 macro_rules! ensure { ($c:expr => $e:expr) => { if !$c { return Err($e); } }; ($c:expr, $e:expr) => { if !$c { return Err($e); } }; }
 pub(crate) use impl_ord_by;
+pub mod cluster;
 pub mod codec;
 pub mod config;
 pub mod error;

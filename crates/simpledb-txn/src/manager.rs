@@ -4,7 +4,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::Serialize;
-use simpledb_common::codec::{decode_idem_value, encode_idem_key, encode_idem_value, is_idem_value_expired};
+use simpledb_common::codec::{TX_RECEIPT_TTL_MS, decode_idem_value, encode_idem_key, encode_idem_value, is_idem_value_expired, tx_receipt_idem_key};
 use simpledb_common::config::TxnConfig;
 use simpledb_common::{DEFAULT_TENANT_ID, DbError, DbResult, Durability, IsolationLevel, Lsn, TenantContext, TenantId, TxId, TxToken, now_unix_ms};
 use simpledb_storage::{ElrReleaseFn, StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream};
@@ -28,6 +28,8 @@ fn min_opt(a: Option<Lsn>, b: Option<Lsn>) -> Option<Lsn> { match (a, b) { (Some
 fn with_cnt<R>(m: &DashMap<TenantId, AtomicU32>, tid: TenantId, f: impl FnOnce(&AtomicU32) -> R) -> R {
     if let Some(c) = m.get(&tid) { f(&c) } else { f(&m.entry(tid).or_insert_with(|| AtomicU32::new(0))) }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxReceiptStatus { Committed(Lsn), Expired, NotFound }
 #[derive(Default)]
 struct SnapBucket { fast_ts: Lsn, fast_cnt: usize, overflow: BTreeMap<Lsn, usize> }
 impl SnapBucket {
@@ -76,6 +78,7 @@ impl TxnManagerInner {
     mgr_fns! { self;
         fn scoped_storage(tid: TenantId) -> TenantScopedStorage => TenantScopedStorage::new(self.engine.clone(), tid);
         fn encode_idem_op(tid: TenantId, ik: &str, body: &Bytes) -> (Bytes, Bytes) => { let exp = if self.cfg.idempotency_ttl_secs > 0 { now_unix_ms().saturating_add(self.cfg.idempotency_ttl_secs.saturating_mul(1_000)) } else { 0 }; (encode_idem_key(tid, ik), encode_idem_value(exp, body)) };
+        fn encode_tx_receipt_op(tid: TenantId, tx_id: &str) -> (Bytes, Bytes) => { let exp = now_unix_ms().saturating_add(TX_RECEIPT_TTL_MS); (encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), encode_idem_value(exp, b"OK")) };
         pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() { self.lock_mgr.release_all(t.1, held); } self.release_tracking(t); };
         fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
         fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
@@ -111,12 +114,24 @@ impl TxnManagerInner {
     ) -> (TxTrack, Lsn, LockGuard, TrackGuard, CommitOpt) {
         let (t, max_rts) = (tx.track(interactive), tx.max_observed_read_ts().max(tx.read_ts));
         let lg = LockGuard(self.lock_mgr.clone(), t.1, tx.drain_held_locks()); let tg = TrackGuard(self.clone(), t);
+        let receipt = tx.commit_receipt_id.take();
         let pres = commit.map(|(dur, idem)| {
             let has_w = !tx.write_buffer.is_empty(); let eff = (!t.4 && (has_w || !self.engine.is_read_only())).then_some(idem).flatten();
+            let eff_receipt = (!t.4 && has_w).then_some(receipt).flatten();
             let p = if has_w && tx.write_buffer.is_spilled() {
-                let stg = eff.map(|(ik, body)| { let (k, v) = self.encode_idem_op(t.0, &ik, &body); tx.write_buffer.insert(k, Some(v)) });
+                let mut stg = eff.map(|(ik, body)| { let (k, v) = self.encode_idem_op(t.0, &ik, &body); tx.write_buffer.insert(k, Some(v)) });
+                if stg.as_ref().is_none_or(Result::is_ok) && let Some(rid) = eff_receipt {
+                    let (k, v) = self.encode_tx_receipt_op(t.0, &rid); stg = Some(tx.write_buffer.insert(k, Some(v)));
+                }
                 stg.transpose().map(|_| TxCommitPayload::Stream(tx.take_write_op_stream()))
-            } else { tx.into_write_ops().map(|ops| TxCommitPayload::Batch(ops, eff)) }; (dur, p)
+            } else {
+                tx.into_write_ops().map(|mut ops| {
+                    if let Some(rid) = eff_receipt {
+                        let (key, value) = self.encode_tx_receipt_op(t.0, &rid); ops.push(WriteOp::Put { key, value });
+                    }
+                    TxCommitPayload::Batch(ops, eff)
+                })
+            }; (dur, p)
         }); (t, max_rts, lg, tg, pres)
     }
     // BUG-59c: ELR releases locks on ordering; `_tg` keeps RW counts & snapshots pinned to WAL.
@@ -196,6 +211,19 @@ impl TxnManager {
         pub async fn lookup_idempotency(tid: TenantId, key: &str) -> DbResult<Option<Bytes>> => Ok(self.lookup_idempotency_with_lsn(tid, key).await?.map(|(b, _)| b));
         // BUG-110: pin read snapshot across storage read so compaction cannot advance GC past read_ts.
         pub async fn lookup_idempotency_with_lsn(tid: TenantId, key: &str) -> DbResult<Option<(Bytes, Lsn)>> => { let snap = self.pin_read_snapshot(); let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, key), snap.read_ts()).await? else { return Ok(None); }; drop(snap); if is_idem_value_expired(&raw, now_unix_ms()) { return Ok(None); } self.inner.engine.ensure_external_read_durable(cts).await?; Ok(Some((decode_idem_value(&raw).1, cts))) };
+        pub async fn lookup_tx_receipt(tid: TenantId, tx_id: &str) -> DbResult<TxReceiptStatus> => {
+            let snap = self.pin_read_snapshot();
+            let Some((cts, raw)) = self.scoped_storage(tid).get_with_ts(&encode_idem_key(tid, &tx_receipt_idem_key(tx_id)), snap.read_ts()).await? else {
+                return Ok(TxReceiptStatus::NotFound);
+            };
+            drop(snap);
+            self.inner.engine.ensure_external_read_durable(cts).await?;
+            if is_idem_value_expired(&raw, now_unix_ms()) {
+                return Ok(TxReceiptStatus::Expired);
+            }
+            Ok(TxReceiptStatus::Committed(cts))
+        };
+        pub async fn set_tx_receipt(tid: TenantId, tx_id: TxId, receipt_id: String) -> DbResult<()> => { let mut tx = self.lock_tx(tid, tx_id).await?; tx.set_commit_receipt(receipt_id); Ok(()) };
         pub async fn store_idempotency_receipt(tid: TenantId, key: &str, body: Bytes) -> DbResult<Lsn> => { let (key, value) = self.inner.encode_idem_op(tid, key, &body); self.scoped_storage(tid).commit_ops(vec![WriteOp::Put { key, value }], Durability::Sync).await };
         pub async fn commit_ephemeral(tx: Transaction, dur: Durability, idem: Option<(String, Bytes)>) -> DbResult<Lsn> => { let mut tx = tx; tx.auto_cleanup = None; let (t, mr, lg, tg, pr) = self.inner.prepare_commit(&mut tx, false, Some((dur, idem))); drop(tx); self.inner.execute_payload(t.0, mr, dur, pr.unwrap().1?, lg, tg).await };
         pub fn rollback_ephemeral(tx: Transaction) => { let mut tx = tx; tx.auto_cleanup = None; let held = tx.drain_held_locks(); self.inner.release_res(tx.track(false), &held); };

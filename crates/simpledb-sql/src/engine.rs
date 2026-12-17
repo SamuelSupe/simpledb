@@ -61,13 +61,13 @@ type PrepDisp = Option<Option<(Arc<PreparedStmtEntry>, Vec<Datum>)>>;
 pub struct QueryRequestOpts {
     pub database: String, pub tx_id: Option<TxId>, pub session_id: Option<uuid::Uuid>, pub durability: Durability,
     pub min_lsn: Option<Lsn>, pub as_of_lsn: Option<Lsn>, pub idempotency_key: Option<String>, pub timeout_ms: Option<u64>,
-    pub require_read_only: bool,
+    pub require_read_only: bool, pub tx_receipt_id: Option<String>,
 }
 impl Default for QueryRequestOpts {
     fn default() -> Self {
         Self {
             database: DEFAULT_DATABASE.into(), session_id: None, tx_id: None, durability: Durability::Sync,
-            min_lsn: None, as_of_lsn: None, idempotency_key: None, timeout_ms: None, require_read_only: false,
+            min_lsn: None, as_of_lsn: None, idempotency_key: None, timeout_ms: None, require_read_only: false, tx_receipt_id: None,
         }
     }
 }
@@ -445,7 +445,9 @@ impl SqlEngine {
             }
             Box::pin(async {
                 for att in 0..4u32 {
-                    let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?; match self.run_tx(t, db, &mut tx, &plan, p, to).await {
+                    let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
+                    if let Some(ref rid) = opts.tx_receipt_id { tx.set_commit_receipt(rid.clone()); }
+                    match self.run_tx(t, db, &mut tx, &plan, p, to).await {
                         Ok(mut out) => {
                             let idm = idem.take().map(|(k, f)| (k, f(&out))); out.lsn = tx.commit(opts.durability, idm).await?; return Ok(out);
                         }
@@ -463,11 +465,19 @@ impl SqlEngine {
     }; execute_batch_tx_with_idem(idem: BatchIdem) => self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, None, idem).await;
     #[allow(clippy::too_many_arguments)]
     execute_batch_tx_with_session(to: Option<u64>, sid: Option<uuid::Uuid>, idem: BatchIdem) =>
-        self.with_session_to(t, sid, clamp_to(t, to, None), self.execute_batch_tx_with_idem_timeout(t, db, iso, dur, stmts, to, idem)).await;
+        self.with_session_to(t, sid, clamp_to(t, to, None), self.execute_batch_tx_with_idem_timeout_receipt(t, db, iso, dur, stmts, to, idem, None)).await;
     #[allow(clippy::too_many_arguments)]
-    execute_batch_tx_with_idem_timeout(to_ms: Option<u64>, idem: BatchIdem) => {
+    execute_batch_tx_with_session_and_receipt(to: Option<u64>, sid: Option<uuid::Uuid>, idem: BatchIdem, receipt_id: Option<String>) =>
+        self.with_session_to(t, sid, clamp_to(t, to, None), self.execute_batch_tx_with_idem_timeout_receipt(t, db, iso, dur, stmts, to, idem, receipt_id)).await;
+    #[allow(clippy::too_many_arguments)]
+    execute_batch_tx_with_idem_timeout(to_ms: Option<u64>, idem: BatchIdem) =>
+        self.execute_batch_tx_with_idem_timeout_receipt(t, db, iso, dur, stmts, to_ms, idem, None).await;
+    #[allow(clippy::too_many_arguments)]
+    execute_batch_tx_with_idem_timeout_receipt(to_ms: Option<u64>, idem: BatchIdem, receipt_id: Option<String>) => {
         self.check_writable(t)?; let qos = QueryQos::new_with_global(t, clamp_to(t, to_ms, None), self.tmem.counter_for(t.tenant_id), self.tmem.global_budget());
-        let mut tx = self.begin_eph(t, iso)?; let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
+        let mut tx = self.begin_eph(t, iso)?;
+        if let Some(rid) = receipt_id { tx.set_commit_receipt(rid); }
+        let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
         let mut res = Vec::with_capacity(stmts.len()); let bm = "each statement entry in /v1/tx/batch must contain a single SQL statement";
         for (sql, mut p) in stmts {
             qos.check_deadline()?; let mut plan = self.parse_cached(&sql)?; let disp = if check_single(&plan, bm)? {

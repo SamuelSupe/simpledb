@@ -7,8 +7,19 @@ type PreparedWal = (PendingWal, PRes<(B, Option<Wref>)>, Instant);
 type CommitLoop = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 pub(super) async fn retry<T, F: Future<Output = PRes<T>>>(inner: &PrimaryInner, max: u32, mut attempt: impl FnMut() -> F) -> PRes<T> {
     for r in 0..=max {
-        bail_if!(inner.check_unfenced().is_err(), Cpe::AlreadyExists);
-        match attempt().await { Err(Cpe::Other(_)) if r < max => tokio::time::sleep(ms(10 << r)).await, res => return res }
+        if inner.check_unfenced().is_err() {
+            return Err(Cpe::AlreadyExists);
+        }
+        match attempt().await {
+            // R2.1: Never retry after a post-dispatch `CommitOutcomeUnknown`; retrying across
+            // failover would hit `Cpe::AlreadyExists` and wrongly downgrade an ambiguous commit
+            // to retryable `WriterFenced` (`rejected`).
+            Err(Cpe::Other(e)) if matches!(e, E::CommitOutcomeUnknown(_)) => return Err(Cpe::Other(e)),
+            Err(Cpe::Other(_)) if r < max => {
+                tokio::time::sleep(ms(10 << r)).await;
+            }
+            res => return res,
+        }
     }
     unreachable!()
 }
@@ -35,11 +46,13 @@ def_fns! {
                         None => Err(Cpe::Other(int_err("missing replicated WAL backend"))),
                     }
                 } else { retry(inner, 4, || inner.meta_backend.commit_wal_segment(&wref, bytes.clone(), ep)).await };
-                r.and_then(|()| inner.check_unfenced().map(|()| bytes).map_err(|_| Cpe::AlreadyExists))
+                r.and_then(|()| inner.check_unfenced().map(|()| bytes).map_err(|_| {
+                    Cpe::Other(E::CommitOutcomeUnknown(format!("primary fenced after durable WAL persist at epoch {ep} seq {}", wref.wal_seq)))
+                }))
             }
             Err(e) => Err(e),
         }; inner.commit_queue.record_persist(started, res.is_ok()); inner.update_io_pressure(); drop(permits);
-        when!(matches!(res, Err(Cpe::AlreadyExists)) => inner.fenced.store(true, REL));
+        when!(matches!(res, Err(Cpe::AlreadyExists | Cpe::Other(E::CommitOutcomeUnknown(_)))) => inner.fenced.store(true, REL));
         if let Some(tx) = ack { when!(res.is_err() => inner.durable_notify.notify_waiters()); let _ = tx.send(res.map(|_| ())); return; }
         match res {
             Ok(bytes) => {
@@ -77,17 +90,16 @@ def_fns! {
         }
     }
     pub(super) async fn run_indexer(weak: Weak<PrimaryInner>) {
-        // Phase 0.5: Publish confirmed WAL prefixes every 250ms (or 120-batch burst) when dirty,
-        // and only emit idle PITR read-through barriers every 3s (12x lower idle etcd write tax,
-        // well within wait_voter_index's 10s SLA).
-        let (mut next, mut pub_seq, batch) = (Instant::now(), 0u64, (2 * crate::wal_archive::PAGE) as u64); let mut last_barrier = Instant::now();
+        // M0.3: Publish confirmed WAL prefixes and monotonic voter slot anchors every 50ms (or 16 batches)
+        // when dirty to shrink the unanchored window, while emitting idle PITR barriers every 3s.
+        let (mut next, mut pub_seq, batch) = (Instant::now(), 0u64, 16u64); let mut last_barrier = Instant::now();
         loop {
             tokio::time::sleep(ms(10)).await; let inner = some_or!(weak.upgrade().filter(|i| !i.compaction_cancelled()) => break);
             let b = some_or!(inner.meta_backend.replicated_backend() => break); let dur = inner.p(P_DUR_WAL);
             let dirty = dur > pub_seq; let now = Instant::now();
             if dirty { cont_if!(now < next && dur.saturating_sub(pub_seq) < batch); } else { cont_if!(now.duration_since(last_barrier) < Duration::from_secs(3)); }
             match b.publish_prefix(inner.writer_epoch, true).await {
-                Ok(()) => { let done = Instant::now(); (pub_seq, next, last_barrier) = (dur, done + ms(250), done); }
+                Ok(()) => { let done = Instant::now(); (pub_seq, next, last_barrier) = (dur, done + ms(50), done); }
                 Err(E::WriterFenced) => { inner.fence_and_notify(); break; }
                 Err(e) => { tracing::warn!(error = %e, "WAL index publication deferred"); tokio::time::sleep(ms(70)).await; }
             }

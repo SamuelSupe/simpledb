@@ -8,7 +8,7 @@ use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::hash::Hash;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{OnceLock, Weak, atomic::AtomicU64};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use ulid::Ulid;
@@ -38,7 +38,7 @@ struct SlabLoc { seg_idx: u32, seg_gen: u64, offset: u64, payload_len: u32 }
 struct SlabSegment { file: Arc<File>, generation: AtomicU64, io_lock: SyncRwLock<()>, keys: SyncMutex<Vec<BlockCacheKey>> }
 struct SlabWriterState { active_seg: usize, write_pos: u64, next_seq: u64 }
 pub(crate) struct SlabL2Cache {
-    dir: PathBuf, seg_size: u64, segments: Vec<SlabSegment>,
+    seg_size: u64, segments: Vec<SlabSegment>,
     writer: SyncMutex<SlabWriterState>, index: DashMap<BlockCacheKey, SlabLoc>, resident_bytes: AtomicU64,
 }
 
@@ -56,7 +56,7 @@ impl SlabL2Cache {
             segments.push(SlabSegment { file: Arc::new(file), generation: AtomicU64::new(1), io_lock: SyncRwLock::new(()), keys: SyncMutex::new(Vec::new()) });
         }
         let slab = Arc::new(Self {
-            dir, seg_size, segments, writer: SyncMutex::new(SlabWriterState { active_seg: 0, write_pos: 0, next_seq: 1 }),
+            seg_size, segments, writer: SyncMutex::new(SlabWriterState { active_seg: 0, write_pos: 0, next_seq: 1 }),
             index: DashMap::new(), resident_bytes: AtomicU64::new(0),
         }); slab.hydrate_existing(); Some(slab)
     }
@@ -110,7 +110,7 @@ impl SlabL2Cache {
             && u32::from_le_bytes(buf[32..36].try_into().unwrap()) == loc.payload_len
             && crc32fast::hash(&buf[8..]) == u32::from_le_bytes(buf[4..8].try_into().unwrap());
         if !ok { self.remove_if_matching(key, loc); return None; }
-        Some(B::copy_from_slice(&buf[SLAB_REC_HDR_LEN..]))
+        Some(B::from(buf).slice(SLAB_REC_HDR_LEN..))
     }
     fn append_block(&self, key: BlockCacheKey, payload: &[u8]) {
         if self.index.contains_key(&key) || payload.is_empty() { return; }
@@ -159,7 +159,6 @@ impl SlabL2Cache {
     }
     fn resident_bytes(&self) -> u64 { self.resident_bytes.load(RLX) }
     fn segment_count(&self) -> usize { self.segments.len() }
-    #[allow(dead_code)] fn dir(&self) -> &Path { &self.dir }
 }
 def_fns! { pub fn sst_id_key(id: &str) -> u128 { Ulid::from_string(id).map_or_else(|_| ((fnv1a_64(id.as_bytes()) as u128) << 64) | id.len() as u128, |u| u.0) } }
 def_struct! {
@@ -191,6 +190,7 @@ impl TieredCache {
         pub(crate) fn peek_meta(&self, id: u128) -> Option<Arc<Sfm>> { self.1.get(&id) }
         pub fn put_meta(&self, id: u128, meta: Arc<Sfm>) { self.1.insert(id, meta); }
         pub(crate) fn put_encoded(&self, key: BlockCacheKey, data: B) { self.0.insert(key, CachedBlock::Encoded(data)); }
+        #[inline] pub(crate) fn has_l1_block(&self, key: BlockCacheKey) -> bool { self.0.contains_key(&key) }
         pub fn l2_resident_bytes(&self) -> u64 { self.2.as_ref().map_or(0, |s| s.resident_bytes()) }
         pub fn l2_segment_count(&self) -> usize { self.2.as_ref().map_or(0, |s| s.segment_count()) }
         pub(crate) fn get_block(&self, k: BlockCacheKey, h: Option<u64>) -> Option<(Arc<Db>, Option<usize>)> {

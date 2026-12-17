@@ -3,13 +3,14 @@
 //! Actively hammers the running system under concurrency storms, client disconnects,
 //! cancellations, crash/corruption fuzzing, 3-cell distributed 2PC chaos, multi-tenant
 //! churn, and adversarial SQL/expression/JSONB workloads to surface live runtime issues.
+mod common;
+use common::{DistCluster, DistClusterOpts, local_cfg, post_sql, post_sql_ok};
 use bytes::Bytes;
 use reqwest::Client;
 use serde_json::{Value, json};
 use simpledb_common::Durability;
 use simpledb_common::codec::encode_mvcc_key;
-use simpledb_common::config::{AuthConfig, DistributedConfig, ObjectStoreConfig, StorageConfig, TsoMode, TxnConfig};
-use simpledb_router::{RouterOptions, start_router_node_with_options};
+use simpledb_common::config::{AuthConfig, ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_server::internal_dist::INTERNAL_DIST_RPC_PATH;
 use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
 use simpledb_server::{start_primary_node, start_replica_node};
@@ -23,20 +24,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-fn open_cfg(dir: &TempDir) -> StorageConfig {
-    StorageConfig {
-        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() }, group_commit_interval_ms: 1,
-        gc_grace_period_secs: 0, replica_poll_interval_ms: 20, replica_lsn_wait_timeout_ms: 1_000, blob_inline_threshold_bytes: 256,..StorageConfig::default()
-    }
-}
-async fn post_sql(client: &Client, base: &str, sql: &str) -> (u16, Value) {
-    let resp = client.post(format!("{base}/v1/query")).json(&json!({ "sql": sql, "params": [] })).send().await.expect("http send");
-    let status = resp.status().as_u16(); let txt = resp.text().await.unwrap_or_default();
-    let val = serde_json::from_str(&txt).unwrap_or_else(|_| json!({ "raw": txt })); (status, val)
-}
-async fn post_sql_ok(client: &Client, base: &str, sql: &str) -> Value {
-    let (st, v) = post_sql(client, base, sql).await; assert_eq!(st, 200, "SQL `{sql}` failed ({st}): {v}"); v
-}
+fn open_cfg(dir: &TempDir) -> StorageConfig { local_cfg(dir.path()) }
 // ===========================================================================
 // CHAOS 1: Concurrent DDL + DML + Online Index + Savepoint + Mid-Flight Cancel Storm
 // ===========================================================================
@@ -108,21 +96,8 @@ async fn chaos_1_concurrent_ddl_dml_online_index_cancel_storm() {
 // CHAOS 2: 3-Cell Distributed 2PC Bank Conservation + Abort/Cancel + Replica Read Storm
 // ===========================================================================
 async fn run_3cell_2pc_storm(async_commit: bool) {
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); let mut replicas = Vec::new(); let mut specs = Vec::new(); for i in 1..=3 {
-        let cid = format!("cell-{i}"); let dir = tempfile::tempdir().unwrap();
-        let cfg = open_cfg(&dir); let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, cfg.clone(), TxnConfig::default(), AuthConfig::default())
-        .await.unwrap(); let r = start_replica_node("127.0.0.1:0".parse().unwrap(), &cid, cfg, TxnConfig::default(), AuthConfig::default(), Some(p.url())).await
-        .unwrap(); specs.push((cid, p.url(), vec![r.url()])); primaries.push(p); replicas.push(r); dirs.push(dir);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), specs[0].2.clone(), RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()),
-            distributed: Some(DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit, lock_ttl_ms: 1_500,..DistributedConfig::default() }),
-            ..RouterOptions::default()
-        },
-    ).await.unwrap(); for (cid, pu, ru) in specs.into_iter().skip(1) { router.state.directory.upsert_cell(cid, pu, ru); }
-    tokio::time::sleep(Duration::from_millis(80)).await; let base = router.url(); let client = Client::builder()
-        .no_gzip().no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let cl = DistCluster::start_with(DistClusterOpts { with_replicas: true, async_commit, lock_ttl_ms: 1_500, settle_ms: 80, ..Default::default() }).await;
+    let (base, client, primaries) = (cl.url(), cl.client.clone(), &cl.primaries);
     post_sql_ok(
         &client, &base,
         "CREATE TABLE accounts (id INT PRIMARY KEY, bal INT NOT NULL, tag VARCHAR(32)) \
@@ -182,10 +157,7 @@ async fn run_3cell_2pc_storm(async_commit: bool) {
             assert!(locks.is_empty(), "cell-{} leaked {} stuck Percolator locks (async_commit={async_commit}): {locks:?}", idx + 1, locks.len());
         }
     }
-    tokio::time::timeout(Duration::from_secs(8), async {
-        router.shutdown().await; for r in replicas { r.shutdown().await; }
-        for p in primaries { p.shutdown().await; }
-    }).await.expect("chaos_2 cluster shutdown timed out!");
+    tokio::time::timeout(Duration::from_secs(8), cl.shutdown()).await.expect("chaos_2 cluster shutdown timed out!");
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chaos_2_distributed_3cell_2pc_bank_and_fault_storm() { run_3cell_2pc_storm(true).await; run_3cell_2pc_storm(false).await; }
@@ -535,19 +507,8 @@ async fn chaos_7_http_compressed_wire_limit_preauth_and_2pc_orphan_lock_recovery
         loop { match sse_resp.chunk().await { Ok(Some(_)) => continue, Ok(None) | Err(_) => break true } }
     }).await; assert_eq!(closed, Ok(true), "D4 fenced primary must close open /internal/events SSE stream promptly!"); node.shutdown().await;
     // --- C3: Orphan secondary lock whose primary NEVER arrived is resolved immediately after TTL ---
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); let mut specs = Vec::new(); for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), AuthConfig::default()).await
-        .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()), distributed: Some(DistributedConfig {
-                enabled: true, tso_mode: TsoMode::Embedded, async_commit: false, lock_ttl_ms: 100,..DistributedConfig::default()
-            }),..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![]);
-    tokio::time::sleep(Duration::from_millis(60)).await; let rbase = router.url();
+    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 100, settle_ms: 60, ..Default::default() }).await;
+    let (router, primaries, rbase) = (&cl.router, &cl.primaries, cl.url());
     post_sql_ok(&client, &rbase, "CREATE TABLE orph (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2").await;
     post_sql_ok(&client, &rbase, "INSERT INTO orph VALUES (1, 10), (2, 20)").await;
     // Locate which cell holds id=1 vs id=2, and prewrite an orphan secondary lock on cell B
@@ -567,7 +528,7 @@ async fn chaos_7_http_compressed_wire_limit_preauth_and_2pc_orphan_lock_recovery
     // Wait just past the 40ms lock TTL (well before 7.5s GC tick!) and query via Router:
     tokio::time::sleep(Duration::from_millis(65)).await; let res = post_sql_ok(&client, &rbase, "SELECT id, v FROM orph WHERE id = 2").await;
     assert_eq!(res["rows"][0][1].as_i64(), Some(20), "C3 reader must clear expired orphan secondary lock immediately!");
-    router.shutdown().await; for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }
 // ===========================================================================
 // R5-1: Non-Bottommost Percolator Rollback Compaction Survival (S1)
@@ -696,20 +657,8 @@ async fn r5_2_sql_correctness_indexes_unnest_and_show_partitions_rbac() {
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_3_distributed_sql_gidx_enum_check_agg_nulls_join_and_schema() {
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); let mut specs = Vec::new(); for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), AuthConfig::default()).await
-        .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()), distributed: Some(DistributedConfig {
-                enabled: true, tso_mode: TsoMode::Embedded, async_commit: true, lock_ttl_ms: 2_000,..DistributedConfig::default()
-            }),..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![]);
-    tokio::time::sleep(Duration::from_millis(60)).await; let base = router.url(); let cli = Client::builder().no_gzip()
-        .no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, lock_ttl_ms: 2_000, settle_ms: 60, ..Default::default() }).await;
+    let (base, cli) = (cl.url(), cl.client.clone());
     // Q1: Global index on ENUM and NO-PAD VARCHAR with trailing spaces
     post_sql_ok(&cli, &base, "CREATE TABLE t_enum (id INT PRIMARY KEY, status ENUM('open', 'closed')) PARTITION BY HASH(id) PARTITIONS 2").await;
     post_sql_ok(&cli, &base, "CREATE GLOBAL INDEX idx_status ON t_enum (status)").await;
@@ -773,7 +722,7 @@ async fn r5_3_distributed_sql_gidx_enum_check_agg_nulls_join_and_schema() {
     let r_ord1 = post_sql_ok(&cli, &base, "SELECT COUNT(*) FROM tj1 JOIN tj2 ON tj1.id = tj2.id ORDER BY 1").await;
     assert_eq!(r_ord1["rows"], json!([[1]]), "Q10b agg join ORDER BY 1 failed");
     let r_hav = post_sql_ok(&cli, &base, "SELECT v, COUNT(t_nf.*) FROM t_nf GROUP BY v HAVING COUNT(t_nf.*) > 0").await;
-    assert_eq!(r_hav["rows"].as_array().unwrap().len(), 3, "Q10c HAVING COUNT(t.*) failed"); router.shutdown().await; for p in primaries { p.shutdown().await; }
+    assert_eq!(r_hav["rows"].as_array().unwrap().len(), 3, "Q10c HAVING COUNT(t.*) failed"); cl.shutdown().await;
 }
 // ===========================================================================
 // R5-4: Divergent Tenant IDs (D2), Unhealthy Cell Rebalance Guard (D4),
@@ -781,22 +730,9 @@ async fn r5_3_distributed_sql_gidx_enum_check_agg_nulls_join_and_schema() {
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_4_distributed_control_plane_divergent_tid_unhealthy_rebalance_replay_and_auth() {
-    let mut dirs = Vec::new(); let mut primaries = Vec::new();
-    let mut specs = Vec::new(); let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-r5-4".into()) }; for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), auth.clone()).await
-        .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()), admin_token: Some("adm-r5-4".into()), auth_enabled: true, distributed: Some(DistributedConfig {
-                enabled: true, tso_mode: TsoMode::Embedded, async_commit: false, lock_ttl_ms: 1_500,
-                internal_auth_token: Some("adm-r5-4".into()),..DistributedConfig::default()
-            }),..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![]);
-    tokio::time::sleep(Duration::from_millis(60)).await; let rbase = router.url(); let cli = Client::builder().no_gzip()
-        .no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let mut cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 1_500, auth_enabled: true, admin_token: Some("adm-r5-4".into()), settle_ms: 60, ..Default::default() }).await;
+    let (rbase, cli) = (cl.url(), cl.client.clone());
+    let (router, primaries) = (&cl.router, &mut cl.primaries);
     // D2: Force divergent tenant_id across cell-1 (alpha=2) and cell-2 (dummy=2, alpha=3)!
     let _ = cli.post(format!("{}/v1/admin/tenants", primaries[1].url())).bearer_auth("adm-r5-4").json(&json!({ "slug": "dummy", "name": "dummy" }))
         .send().await.unwrap();
@@ -850,7 +786,7 @@ async fn r5_4_distributed_control_plane_divergent_tid_unhealthy_rebalance_replay
     let ok_after = cli.post(format!("{rbase}/v1/query")).header("x-db-tenant", "alpha").bearer_auth(&rw_key)
         .json(&json!({ "sql": "SELECT COUNT(*) FROM lt", "params": [] })).send().await.unwrap();
     assert_eq!(ok_after.status().as_u16(), 200, "D4 cluster was wedged after rebalance with unhealthy cell-2!");
-    router.shutdown().await; for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }
 // ===========================================================================
 // R6-1: Percolator GC Safepoint Guard (ST1), Split Source Shared SST Pin (ST2),
@@ -974,22 +910,8 @@ async fn r6_2_sql_desc_dml_update_from_eqkey_collation_gidx_and_multi_recursive_
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r6_3_distributed_point_ph_wildcard_ord_enum_split_and_replay_isolation() {
-    let mut dirs = Vec::new(); let mut primaries = Vec::new();
-    let mut specs = Vec::new(); let auth = AuthConfig { auth_enabled: true, admin_token: Some("adm-r6-3".into()) }; for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), auth.clone()).await
-        .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()), admin_token: Some("adm-r6-3".into()), auth_enabled: true, distributed: Some(DistributedConfig {
-                enabled: true, tso_mode: TsoMode::Embedded, async_commit: false, lock_ttl_ms: 1_500,
-                internal_auth_token: Some("adm-r6-3".into()),..DistributedConfig::default()
-            }),..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![]);
-    tokio::time::sleep(Duration::from_millis(60)).await; let rbase = router.url(); let cli = Client::builder().no_gzip()
-        .no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, async_commit: false, lock_ttl_ms: 1_500, auth_enabled: true, admin_token: Some("adm-r6-3".into()), settle_ms: 60, ..Default::default() }).await;
+    let (primaries, rbase, cli) = (&cl.primaries, cl.url(), cl.client.clone());
     // Provision tenant `alpha` on both cells with two distinct RW principals
     let alpha1: Value = cli.post(format!("{}/v1/admin/tenants", primaries[0].url())).bearer_auth("adm-r6-3").json(&json!({ "slug": "alpha", "name": "alpha" }))
         .send().await.unwrap().json().await.unwrap();
@@ -1045,7 +967,7 @@ async fn r6_3_distributed_point_ph_wildcard_ord_enum_split_and_replay_isolation(
     let c_other_p = cli.post(format!("{rbase}/v1/tx/commit")).header("x-db-tenant", "alpha").bearer_auth(&rw_key2)
         .header("idempotency-key", "idem-rt1-k").json(&json!({ "tx_id": gtx1 })).send().await.unwrap();
     assert_ne!(c_other_p.status().as_u16(), 200, "RT1 cross-principal replay leakage must NOT return 200!");
-    router.shutdown().await; for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }
 // ===========================================================================
 // R7-1: Async-Commit Immutable min_commit_ts on Retry + Mismatched commit_ts Reject (R7-3)
@@ -1179,20 +1101,8 @@ async fn r7_2_online_index_delete_lock_tables_timeout_and_pitr_clone_no_locks() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_3_distributed_ddl_no_starvation_and_enum_pk_gbk_fused_2pc() {
     use std::sync::atomic::AtomicBool;
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); let mut specs = Vec::new(); for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), AuthConfig::default()).await
-        .unwrap(); specs.push((cid, p.url())); primaries.push(p); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()), distributed: Some(DistributedConfig {
-                enabled: true, tso_mode: TsoMode::Embedded, async_commit: true, lock_ttl_ms: 1_500,..DistributedConfig::default()
-            }),..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![]);
-    tokio::time::sleep(Duration::from_millis(60)).await; let rbase = router.url(); let cli = Client::builder().no_gzip()
-        .no_zstd().timeout(Duration::from_secs(15)).build().unwrap();
+    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, lock_ttl_ms: 1_500, settle_ms: 60, ..Default::default() }).await;
+    let (rbase, cli) = (cl.url(), cl.client.clone());
     // --- R7-1: SPLIT PARTITION must succeed on FIRST try under continuous 8-worker OLTP traffic ---
     post_sql_ok(
         &cli, &rbase,
@@ -1230,7 +1140,7 @@ async fn r7_3_distributed_ddl_no_starvation_and_enum_pk_gbk_fused_2pc() {
         })).send().await.unwrap();
     assert_eq!(batch_r.status().as_u16(), 200, "R7-11 default-collation ENUM PK fused /v1/tx/batch failed: {}", batch_r.text().await.unwrap_or_default());
     let r_ci = post_sql_ok(&cli, &rbase, "SELECT k, v FROM te_ci ORDER BY v").await; assert_eq!(r_ci["rows"], json!([["open", 100], ["closed", 200]]));
-    router.shutdown().await; for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }
 // ===========================================================================
 // R8-1: CellLockTable Synchronous WAL Sync, Failed Pessimistic Upgrade Restore,
@@ -1351,21 +1261,8 @@ async fn r8_2_lock_tables_atomic_compiled_eval_isolation_and_functional_index_eq
 // ===========================================================================
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r8_3_distributed_replica_read_show_table_status_and_rename_guard() {
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); let mut replicas = Vec::new(); let mut specs = Vec::new(); for i in 1..=2 {
-        let cid = format!("cell-{i}"); let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), &cid, open_cfg(&d), TxnConfig::default(), AuthConfig::default()).await.unwrap();
-        let r = start_replica_node("127.0.0.1:0".parse().unwrap(), &format!("{cid}-rep"), open_cfg(&d), TxnConfig::default(), AuthConfig::default(), Some(p.url()))
-        .await.unwrap(); specs.push((cid, p.url(), r.url())); primaries.push(p); replicas.push(r); dirs.push(d);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), specs[0].1.clone(), vec![specs[0].2.clone()], RouterOptions {
-            default_cell_id: Some(specs[0].0.clone()),
-            distributed: Some(DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit: false,..DistributedConfig::default() }),
-            ..RouterOptions::default()
-        },
-    ).await.unwrap(); router.state.directory.upsert_cell(specs[1].0.clone(), specs[1].1.clone(), vec![specs[1].2.clone()]);
-    tokio::time::sleep(Duration::from_millis(80)).await; let rbase = router.url(); let cli = Client::builder().no_gzip()
-        .no_zstd().timeout(Duration::from_secs(10)).build().unwrap();
+    let cl = DistCluster::start_with(DistClusterOpts { cells: 2, with_replicas: true, async_commit: false, settle_ms: 80, ..Default::default() }).await;
+    let (primaries, rbase, cli) = (&cl.primaries, cl.url(), cl.client.clone());
     post_sql_ok(&cli, &rbase, "CREATE TABLE tp_r8 (id INT PRIMARY KEY, v INT) PARTITION BY HASH(id) PARTITIONS 2").await;
     post_sql_ok(&cli, &rbase, "CREATE GLOBAL UNIQUE INDEX uq_v ON tp_r8(v)").await; post_sql_ok(&cli, &rbase, "INSERT INTO tp_r8 VALUES (1, 10), (2, 20)").await;
     // R8-2: Distributed read_preference=replica WITHOUT as_of_lsn must succeed cleanly!
@@ -1388,8 +1285,7 @@ async fn r8_3_distributed_replica_read_show_table_status_and_rename_guard() {
     let (st_rn, v_rn) = post_sql(&cli, &primaries[0].url(), "RENAME TABLE tp_r8 TO tp_evil").await;
     assert!(st_rn >= 400, "R8-4 local RENAME TABLE on partitioned table must be rejected, got {st_rn}: {v_rn}");
     let still_ok = post_sql_ok(&cli, &rbase, "SELECT COUNT(*) FROM tp_r8").await; assert_eq!(still_ok["rows"], json!([[3]]));
-    router.shutdown().await; for r in replicas { r.shutdown().await; }
-    for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }
 // ===========================================================================
 // ROUND 9 REGRESSION TESTS — ALL 11 VERIFIED P0/P1 STABILITY & SECURITY FIXES
@@ -1539,19 +1435,8 @@ async fn test_r9_2_split_sst_tenant_bytes_clipping_and_dist_control_lease_barrie
 #[tokio::test]
 async fn test_r9_3_distributed_rc_multistmt_fused_batch_gidx_split_and_dist_quota() {
     use simpledb_server::internal_dist::wire::TableTarget;
-    let mut dirs = Vec::new(); let mut primaries = Vec::new(); for i in 1..=3 {
-        let d = tempfile::tempdir().unwrap();
-        let p = start_primary_node("127.0.0.1:0".parse().unwrap(), format!("cell-{i}"), open_cfg(&d), TxnConfig::default(), AuthConfig::default()).await
-        .unwrap(); dirs.push(d); primaries.push(p);
-    }
-    let router = start_router_node_with_options(
-        "127.0.0.1:0".parse().unwrap(), primaries[0].url(), vec![], RouterOptions {
-            default_cell_id: Some("cell-1".into()),
-            distributed: Some(DistributedConfig { enabled: true, tso_mode: TsoMode::Embedded, async_commit: true,..DistributedConfig::default() }),
-            ..RouterOptions::default()
-        },
-    ).await.unwrap(); for i in 2..=3 { router.state.directory.upsert_cell(format!("cell-{i}"), primaries[i - 1].url(), vec![]); }
-    let rbase = router.url(); let cli = Client::builder().no_gzip().no_zstd().build().unwrap();
+    let cl = DistCluster::start_3cell().await;
+    let (router, primaries, rbase, cli) = (&cl.router, &cl.primaries, cl.url(), cl.client.clone());
     // 1. R9-7: Multi-statement READ COMMITTED interactive distributed txn (no spurious WriteConflict + same-key lost-update protection)
     post_sql_ok(&cli, &rbase, "CREATE TABLE t_rc (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH(id) PARTITIONS 3").await;
     post_sql_ok(&cli, &rbase, "INSERT INTO t_rc VALUES (1, 10), (2, 20)").await; let beg1: Value = cli.post(format!("{rbase}/v1/tx/begin"))
@@ -1622,7 +1507,7 @@ async fn test_r9_3_distributed_rc_multistmt_fused_batch_gidx_split_and_dist_quot
     assert_eq!(r_em.status().as_u16(), 200); assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'a2@x'").await["rows"], json!([[100]]));
     assert_eq!(post_sql_ok(&cli, &rbase, "SELECT id FROM t_fb WHERE email = 'b2@x'").await["rows"], json!([[700]]));
     // 3. R9-11b: Distributed tenant storage quota enforced on partitioned INSERT/UPDATE (DELETE allowed)
-    let mut t_key = String::new(); for p in &primaries {
+    let mut t_key = String::new(); for p in primaries {
         let v: Value = cli.post(format!("{}/v1/admin/tenants", p.url())).json(&json!({
                 "slug": "r9_dist_q", "quota": {
                     "max_qps": 1000, "max_write_qps": 1000, "max_concurrent_queries": 16, "max_active_txns": 16, "max_storage_bytes": 512, "max_scan_rows": 10000,
@@ -1641,5 +1526,5 @@ async fn test_r9_3_distributed_rc_multistmt_fused_batch_gidx_split_and_dist_quot
     let (upd_st, upd_v) = dq("UPDATE tdq SET pad = 'still_blocked' WHERE id = 1").await;
     assert_eq!(upd_st, 507, "R9-11b: distributed UPDATE over quota must return 507: {upd_v}"); let (del_st, del_v) = dq("DELETE FROM tdq WHERE id = 1").await;
     assert_eq!(del_st, 200, "R9-11b: distributed DELETE must still succeed when over quota: {del_v}");
-    router.shutdown().await; for p in primaries { p.shutdown().await; }
+    cl.shutdown().await;
 }

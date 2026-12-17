@@ -50,10 +50,10 @@ structs! {
     #[derive(Deserialize)] struct BindTenantCellReq { cell_id: String }
     #[derive(Deserialize)] struct BackupReq { tenant: String }
     #[derive(Deserialize)] struct RebalanceReq { tenant: String, dry_run: bool }
-    #[derive(Debug, Clone, Default)] pub struct RouterOptions { pub tls: Option<TlsConfig>, pub upstream_tls: Option<ClientTlsConfig>, pub admin_token: Option<String>, pub auth_enabled: bool, pub ha_storage: Option<ObjectStoreConfig>, pub ha_coordinator: Option<CoordinatorConfig>, pub topology_storage: Option<ObjectStoreConfig>, pub default_cell_id: Option<String>, pub otel: Option<OtelConfig>, pub distributed: Option<DistributedConfig>, pub advertise_url: Option<String> }
+    #[derive(Debug, Clone, Default)] pub struct RouterOptions { pub tls: Option<TlsConfig>, pub upstream_tls: Option<ClientTlsConfig>, pub admin_token: Option<String>, pub auth_enabled: bool, pub ha_storage: Option<ObjectStoreConfig>, pub ha_coordinator: Option<CoordinatorConfig>, pub topology_storage: Option<ObjectStoreConfig>, pub default_cell_id: Option<String>, pub otel: Option<OtelConfig>, pub distributed: Option<DistributedConfig>, pub advertise_url: Option<String>, pub managed_cluster: Option<simpledb_common::cluster::ManagedClusterSpec> }
     #[derive(Clone)] pub struct RouterState { pub directory: Arc<RouterDirectory>, pub admin_token: Option<String>, pub auth_enabled: bool, pub otel: OtelTracer, pub primary_routed: Arc<AtomicU64>, pub replica_routed: Arc<AtomicU64>, pub replica_fallbacks: Arc<AtomicU64>, pub dist: Option<Arc<DistributedRuntime>> }
     pub struct RunningRouter { pub addr: SocketAddr, pub tls_enabled: bool, pub state: RouterState, shutdown_tx: watch::Sender<bool>, join_handle: JoinHandle<()>, bg_handles: Vec<JoinHandle<()>> }
-    struct ForwardCtx<'a> { method: &'a Method, pq: &'a str, path: &'a str, headers: &'a HeaderMap, body: &'a Bytes, tenant: &'a str, tc: &'a TraceContext, child_tp: &'a str, is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn>, signed_tenant: Option<&'a str> }
+    struct ForwardCtx<'a> { method: &'a Method, pq: &'a str, path: &'a str, headers: &'a HeaderMap, body: &'a Bytes, tenant: &'a str, tc: &'a TraceContext, child_tp: &'a str, is_stream: bool, route_to_replica: bool, read_pref: ReadPreference, min_lsn: Option<Lsn>, signed_tenant: Option<&'a str>, client_tx_id: Option<&'a str> }
     struct AccessHold { access: Option<Arc<crate::control::Access>>, dist: Arc<DistributedRuntime>, defer: bool }
 }
 enum DistHandle { Responded(Response), Forward(Option<Arc<crate::control::Access>>, Option<String>) }
@@ -107,28 +107,46 @@ afns! {
     pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: String, replica_urls: Vec<String>, opts: RouterOptions) -> DbResult<RunningRouter> {
         let tls_acc = opts.tls.as_ref().map(build_tls_acceptor).transpose()?;
         let (tls_enabled, (tx, rx), mut bg) = (tls_acc.is_some(), watch::channel(false), Vec::new());
-        let cell = CellPool::new(opts.default_cell_id.unwrap_or_else(|| "default".into()), primary_url, replica_urls);
+        let default_cid = opts.managed_cluster.as_ref().map(|s| s.default_cell.clone()).or(opts.default_cell_id).unwrap_or_else(|| "default".into());
+        let (init_primary, init_replicas) = if opts.managed_cluster.is_some() { (String::new(), Vec::new()) } else { (primary_url, replica_urls) };
+        let cell = CellPool::new(default_cid, init_primary, init_replicas);
         let dir = RouterDirectory::new_with_tls_and_shutdown(cell, opts.upstream_tls.as_ref(), rx.clone())?; let otel = match opts.otel {
             Some(c) => { let (t, h) = OtelTracer::spawn_with_handle(c, build_http_client(None, 4, 5)?, rx.clone()); bg.extend(h); t }
             None => OtelTracer::disabled("simpledb-router"),
         }; let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
         let addr = listener.local_addr().map_err(|e| int_err(format!("local_addr: {e}")))?;
         let bound_url = resolve_bound_url(opts.advertise_url.as_deref(), &opts.ha_coordinator, opts.distributed.as_ref(), addr, tls_enabled)?;
-        if let Some(ref cfg) = opts.topology_storage {
-            // R6-D6: Fail fast if explicitly configured topology_storage cannot initialize
-            // instead of silently degrading into volatile single-node split-brain routing.
-            let store = simpledb_storage::ObjectStoreClient::new(cfg)?; dir.set_topology_store(store);
-            let _ = dir.sync_topology_from_store().await; let d = dir.clone();
-            bg.push(spawn_poller(rx.clone(), Duration::from_secs(2), true, move || {
-                let d = d.clone(); async move { let _ = d.sync_topology_from_store().await; }
-            }));
-        }
-        if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
-            let cid = dir.default_cell.cell_id.clone();
-            dir.sync_cell_ha_primary_once(&cid, opts.ha_storage.as_ref(), opts.ha_coordinator.as_ref()).await;
-            bg.extend(dir.ensure_cell_ha_watcher(cid, opts.ha_storage.clone(), opts.ha_coordinator.clone()).await);
+        if let Some(ref spec) = opts.managed_cluster {
+            let Some(CoordinatorConfig::Etcd(ref base_ec)) = opts.ha_coordinator else {
+                return Err(sem_err("managed_cluster router requires an etcd ha_coordinator"));
+            };
+            bg.extend(dir.attach_managed_cluster(spec, base_ec).await);
+            bg.push(crate::ha_controller::spawn_managed_ha_controller(
+                spec.clone(), base_ec.clone(), dir.clone(), opts.admin_token.clone(), rx.clone(),
+            ));
+        } else {
+            if let Some(ref cfg) = opts.topology_storage {
+                // R6-D6: Fail fast if explicitly configured topology_storage cannot initialize
+                // instead of silently degrading into volatile single-node split-brain routing.
+                let store = simpledb_storage::ObjectStoreClient::new(cfg)?; dir.set_topology_store(store);
+                let _ = dir.sync_topology_from_store().await; let d = dir.clone();
+                bg.push(spawn_poller(rx.clone(), Duration::from_secs(2), true, move || {
+                    let d = d.clone(); async move { let _ = d.sync_topology_from_store().await; }
+                }));
+            }
+            if opts.ha_coordinator.is_some() || opts.ha_storage.is_some() {
+                let cid = dir.default_cell.cell_id.clone();
+                dir.sync_cell_ha_primary_once(&cid, opts.ha_storage.as_ref(), opts.ha_coordinator.as_ref()).await;
+                bg.extend(dir.ensure_cell_ha_watcher(cid, opts.ha_storage.clone(), opts.ha_coordinator.clone()).await);
+            }
         }
         let dist = if let Some(dcfg) = opts.distributed.clone().filter(|d| d.enabled) {
+            if opts.managed_cluster.is_some() && !dir.default_cell.has_leader() {
+                let wait_until = Instant::now() + Duration::from_secs(5);
+                while !dir.default_cell.has_leader() && Instant::now() < wait_until {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
             // Internal Router<->Cell RPCs multiplex over HTTP/2 (h2c / TLS ALPN h2),
             // avoiding HTTP/1.1 connection churn during group-commit bursts.
             let rpc = build_internal_h2_client(opts.upstream_tls.as_ref(), 16, 3, None)?;
@@ -255,7 +273,7 @@ fns! {
         Ok(Some(resp))
     }
     fn build_health_resp(state: &RouterState, path: &str) -> Response {
-        let topo = state.directory.default_cell.snapshot(); let ph = topo.primary.healthy.load(Ordering::Acquire);
+        let topo = state.directory.default_cell.snapshot(); let ph = state.directory.default_cell.has_leader() && topo.primary.healthy.load(Ordering::Acquire);
         let hr = topo.replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).count();
         let ready = ph || hr > 0; let sc = if path == "/v1/ready" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
         (sc, Json(json!({
@@ -405,6 +423,9 @@ afns! {
             return Ok(Json(dir.topology_view()).into_response());
         }
         if path == "/v1/router/cells" && *method == Method::POST {
+            if let Some(cl) = dir.managed_cluster() {
+                return Ok(json_err(StatusCode::CONFLICT, 1205, "HY000", &format!("managed cluster '{cl}' router forbids direct cell mutations"), false));
+            }
             let req: UpsertCellReq = parse_body(body)?;
             let (cid, purl, ha_s, ha_c) = (req.cell_id, norm_url(&req.primary_url), req.ha_storage, req.ha_coordinator);
             let rurls: Vec<String> = req.replica_urls.into_iter().map(|u| norm_url(&u)).collect();
@@ -414,6 +435,9 @@ afns! {
             dir.probe_cell(&pool).await; return Ok((StatusCode::CREATED, Json(pool.view())).into_response());
         }
         if let Some(rest) = path.strip_prefix("/v1/router/cells/") {
+            if let Some(cl) = dir.managed_cluster() {
+                return Ok(json_err(StatusCode::CONFLICT, 1205, "HY000", &format!("managed cluster '{cl}' router forbids direct primary/replica mutations"), false));
+            }
             if let Some(cid) = rest.strip_suffix("/primary") && *method == Method::PUT {
                 let req: SetPrimaryReq = parse_body(body)?; let purl = norm_url(&req.primary_url);
                 let (upd, pool) = mutate_cell_draft(dir, cid, |sp| apply_set_primary(sp, &purl, req.term)).await?;
@@ -529,19 +553,37 @@ afns! {
         }
         let dir = &state.directory; let cell = dir.resolve_cell(route_tenant); let prev_url = cell.primary().url.clone();
         let (route_to_replica, read_pref, min_lsn) = decide_routing(path, parts.uri.query(), &parts.headers, &body_bytes);
-        let ctx = ForwardCtx { method: &parts.method, pq, path, headers: &parts.headers, body: &body_bytes, tenant: route_tenant, tc: &tc, child_tp, is_stream, route_to_replica, read_pref, min_lsn, signed_tenant: signed_tenant.as_deref() };
+        let client_tx_id: Option<String> = (!route_to_replica && parts.method != Method::GET && matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit")).then(|| {
+            header_str(&parts.headers, HDR_CLIENT_TX_ID).filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+        });
+        let ctx = ForwardCtx { method: &parts.method, pq, path, headers: &parts.headers, body: &body_bytes, tenant: route_tenant, tc: &tc, child_tp, is_stream, route_to_replica, read_pref, min_lsn, signed_tenant: signed_tenant.as_deref(), client_tx_id: client_tx_id.as_deref() };
         let (resp, ambiguous) = Box::pin(forward_to_cell(&state, &cell, &ctx)).await; if let Some(ref dist) = state.dist {
             if parts.method != Method::GET && path.starts_with("/v1/admin/") {
                 if let Some((ref slug, _)) = admin_path_slug { dist.auth_cache.invalidate_tenant(slug); } else { dist.auth_cache.clear(); }
             } else if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) { dist.auth_cache.invalidate_tenant(route_tenant); }
         }
-        let safe_503 = route_to_replica || parts.method == Method::GET || (!ambiguous && matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit") && header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty()));
+        // M0.1: Distinguish definitely-rejected (outcome=rejected) vs indeterminate (outcome=unknown or
+        // transport ambiguity). Never blindly retry non-idempotent writes on unknown outcome; only
+        // replay with identical Idempotency-Key (atomic receipt) or return SQLSTATE 08007 + tx_id.
+        let outcome_hdr = resp.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok());
+        let outcome_rejected = outcome_hdr == Some("rejected");
+        let outcome_unknown = ambiguous || outcome_hdr == Some("unknown");
+        let has_idem = matches!(path, "/v1/query" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/commit") && header_str(&parts.headers, "idempotency-key").is_some_and(|s| !s.is_empty());
+        let safe_503 = route_to_replica || parts.method == Method::GET || outcome_rejected || has_idem;
         let suspended = resp.status() == StatusCode::FORBIDDEN && resp.headers().get("x-db-tenant-suspended").is_some();
-        let resp = if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
+        let mut resp = if (suspended && !ambiguous) || (resp.status() == StatusCode::SERVICE_UNAVAILABLE && safe_503) {
             if dir.has_topology_store() { let _ = dir.sync_topology_if_stale(Instant::now()).await; }
             let new_cell = dir.resolve_cell(route_tenant);
             if new_cell.cell_id != cell.cell_id || new_cell.primary().url != prev_url { drain_body(resp).await; Box::pin(forward_to_cell(&state, &new_cell, &ctx)).await.0 } else { resp }
-        } else { resp }; if let Some(g) = local_ddl_guard { release_shared(g).await; }
+        } else if outcome_unknown && !has_idem && client_tx_id.is_some() && outcome_hdr != Some("unknown") {
+            drain_body(resp).await;
+            ApiError(DbError::CommitOutcomeUnknown(format!("upstream write to cell '{}' ended with indeterminate transport state", cell.cell_id))).into_response()
+        } else { resp };
+        if let Some(ref tid) = client_tx_id && !resp.headers().contains_key(HDR_CLIENT_TX_ID) && let Ok(v) = HeaderValue::from_str(tid) {
+            resp.headers_mut().insert(HDR_CLIENT_TX_ID, v);
+        }
+        if let Some(g) = local_ddl_guard { release_shared(g).await; }
         resp
     }
 }
@@ -565,9 +607,16 @@ afns! {
                 }
             } else if c.read_pref == ReadPreference::Replica { return (busy_json("no healthy replica available for read_preference=replica"), false); }
         }
+        if !cell.has_leader() {
+            return (ApiError(DbError::WriterFenced).into_response(), false);
+        }
         let primary = cell.primary(); state.primary_routed.fetch_add(1, Ordering::Relaxed);
         match forward_request(&state.directory.client, &primary, false, c).await {
-            Ok(r) => { record("primary", primary.url.clone(), r.status().is_success()); (r, false) }
+            Ok(r) => {
+                let amb = r.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()) == Some("unknown");
+                record("primary", primary.url.clone(), r.status().is_success());
+                (r, amb)
+            }
             Err((msg, amb)) => {
                 primary.healthy.store(false, Ordering::Release);
                 state.otel.record_span_with(c.tc, "router.forward", 3, false, || vec![("db.tenant".into(), c.tenant.into()), ("simpledb.target_role".into(), "primary".into()), ("error".into(), msg.clone())]);
@@ -584,6 +633,7 @@ afns! {
             if !skip && let Ok(val) = v.to_str() { rb = rb.header(n, val); }
         }
         if let Some(sig) = c.signed_tenant { rb = rb.header(simpledb_server::signed_auth::HDR_SIGNED_TENANT, sig); }
+        if let Some(tid) = c.client_tx_id && !c.headers.contains_key(HDR_CLIENT_TX_ID) { rb = rb.header(HDR_CLIENT_TX_ID, tid); }
         let (map_req, fut) = (|e: reqwest::Error| (e.to_string(), !e.is_connect()), rb.header(HDR_TRACEPARENT, c.child_tp).send());
         let up = if c.is_stream {
             tokio::time::timeout(Duration::from_secs(60), fut).await.map_err(|_| ("upstream streaming response header timed out".into(), true))?.map_err(map_req)?
@@ -634,7 +684,9 @@ afns! {
                     bail_if!(s.local.is_some(), unsup_err("distributed statement in local transaction")); s.auto_scope = false; return Ok(None);
                 }
                 if s.local.is_none() {
-                    let cell = dist.directory.resolve_cell(tenant); let (cid, url) = (cell.cell_id.clone(), cell.primary().url.clone());
+                    let cell = dist.directory.resolve_cell(tenant);
+                    bail_if!(!cell.has_leader(), DbError::WriterFenced);
+                    let (cid, url) = (cell.cell_id.clone(), cell.primary().url.clone());
                     let mut begin = clean_hdrs(); begin.remove("idempotency-key");
                     if let Some(m) = [s.min_lsn, extract_u64_header(headers, HDR_MIN_LSN)].into_iter().flatten().max()
                         && let Ok(hv) = HeaderValue::from_str(&m.to_string())
@@ -651,7 +703,9 @@ afns! {
         } else if let Some(ik) = idem_key && let Some((cid, local)) = dist.lookup_local_replay(tenant, principal.unwrap_or(""), ik, &id)? { (cid, local, None) } else { return Ok(None) };
         let mut data = payload.take().or_else(|| serde_json::from_slice(body).ok()).unwrap_or_else(|| json!({}));
         bail_if!(!data.is_object(), sem_err("invalid transaction request")); data["tx_id"] = json!(local);
-        let url = dist.cell_pool(&cid)?.primary().url.clone();
+        let pool = dist.cell_pool(&cid)?;
+        bail_if!(!pool.has_leader(), DbError::WriterFenced);
+        let url = pool.primary().url.clone();
         let can_failover_retry = (path == "/v1/tx/commit" && idem_key.is_some()) || path == "/v1/tx/rollback";
         let first = dist.directory.client.post(format!("{url}{path}")).timeout(Duration::from_secs(60)).headers(clean_hdrs()).json(&data).send().await;
         let r = match first {

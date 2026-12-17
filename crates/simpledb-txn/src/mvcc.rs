@@ -43,6 +43,7 @@ pub struct Transaction {
     pub isolation: IsolationLevel, pub read_only: bool, pub write_buffer: TxnWriteBuffer, pub named_savepoints: Vec<(String, usize)>,
     pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>, pub stmt_read_ts: Option<Lsn>, max_read_lsn: AtomicU64,
     pub created_at: Instant, pub last_active: Instant, pub terminated: bool, lock_wait_timeout: Duration,
+    pub commit_receipt_id: Option<String>,
     pub(crate) snap_shard: usize, pub(crate) meta: Option<Arc<ActiveTxnMeta>>, pub(crate) auto_cleanup: Option<EphemeralCleanup>,
 }
 
@@ -70,9 +71,10 @@ impl Transaction {
             tx_id, tenant_id, owner_principal, read_ts,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
             held_locks: HashMap::new(), lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
-            created_at: now, last_active: now, terminated: false, lock_wait_timeout, snap_shard, meta, auto_cleanup: None,
+            created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,
         }
     }
+    pub fn set_commit_receipt(&mut self, tx_id: String) { self.commit_receipt_id = Some(tx_id); }
     fn revert_lock_entry(&mut self, lm: &LockManager, k: Bytes, prev: Option<LockMode>, rel: &mut Vec<Bytes>) {
         if k.is_empty() || self.write_buffer.contains_key(&k) { return; }
         match prev {

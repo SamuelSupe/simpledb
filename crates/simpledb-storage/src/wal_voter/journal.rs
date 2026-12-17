@@ -1,4 +1,4 @@
-use super::{MAX_FRAME, MAX_TAIL, MAX_TAIL_BYTES, Reply, Request, VolumeId};
+use super::{MAX_FRAME, MAX_TAIL, MAX_TAIL_BYTES, Reply, Request, VolumeAnchor, VolumeId, VoterProof};
 use crate::{prelude::*, rest_all_zero, u32_le, wal::WalSegment, wal_archive::MAX_VOTER_ENTRY_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,17 +21,71 @@ fn reserve_tail(_f: &File, _end: u64) -> Option<u64> {
     if _end < RESERVE_BYTES && rustix::fs::fallocate(_f, rustix::fs::FallocateFlags::KEEP_SIZE, 0, RESERVE_BYTES).is_ok() { return Some(_end); }
     None
 }
+fn digest_u128(buf: &[u8]) -> u128 {
+    let lo = crate::coord::blob_digest(buf);
+    let mut hi_buf = Vec::with_capacity(buf.len() + 4);
+    hi_buf.extend_from_slice(b"hi|:");
+    hi_buf.extend_from_slice(buf);
+    let hi = crate::coord::blob_digest(&hi_buf);
+    (u128::from(lo) | (u128::from(hi) << 64)) | 1
+}
+fn compute_disk_binding(dir: &Path) -> u128 {
+    if let Ok(explicit) = std::env::var("SIMPLEDB_VOTER_DISK_BINDING") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let mut buf = Vec::with_capacity(12 + trimmed.len());
+            buf.extend_from_slice(b"env-binding:");
+            buf.extend_from_slice(trimmed.as_bytes());
+            return digest_u128(&buf);
+        }
+    }
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(b"dir-binding:");
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    buf.extend_from_slice(canon.to_string_lossy().as_bytes());
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(dir) {
+        use std::os::unix::fs::MetadataExt;
+        let dev = meta.dev();
+        buf.extend_from_slice(&dev.to_le_bytes());
+        buf.extend_from_slice(&meta.ino().to_le_bytes());
+        // On Linux, also fold block device WWID/serial from sysfs when available so volume
+        // hardware identity is bound beyond mount path & inode.
+        #[cfg(target_os = "linux")]
+        {
+            let major = (dev >> 8) & 0xfff | ((dev >> 32) & !0xfff);
+            let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+            for attr in ["wwid", "serial"] {
+                let p = format!("/sys/dev/block/{major}:{minor}/device/{attr}");
+                if let Ok(id) = std::fs::read(&p) {
+                    buf.extend_from_slice(b"|blk:");
+                    buf.extend_from_slice(&id);
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(mid) = std::fs::read("/etc/machine-id") {
+        buf.extend_from_slice(b"|mid:");
+        buf.extend_from_slice(&mid);
+    }
+    digest_u128(&buf)
+}
 def_struct! {
     #[derive(Default, Serialize, Deserialize)]
     pub(super) struct State { volume: VolumeId, scope: String, promised: u64, accepted: u64, indexed: u64, tail: BTreeMap<u64, B> }
 }
 pub(super) struct Journal<S = State> {
     #[cfg(test)] syncs: u64,
-    _lock: File, dir: PathBuf, data: File, length: u64, zeroed_through: Option<u64>, rotate_at: u64, state: S,
+    _lock: File, dir: PathBuf, disk_binding: u128, data: File, length: u64, zeroed_through: Option<u64>, rotate_at: u64, state: S,
 }
 impl State {
     def_fns! {
     fn fresh() -> Self { Self { volume: ulid::Ulid::new().0, ..Default::default() } }
+    pub(super) fn max_seq(&self) -> u64 { self.tail.last_key_value().map_or(self.indexed, |(&s, _)| s) }
+    pub(super) fn snapshot_proof(&self, disk_binding: u128) -> VoterProof {
+        VoterProof { disk_binding, prev_promised: self.promised, accepted: self.accepted, indexed: self.indexed, max_seq: self.max_seq() }
+    }
     fn apply_record_verified(&mut self, req: &Request, preverified: bool) -> (Reply, bool) {
         let (prev_p, prev_e) = (self.promised, self.scope.is_empty()); let reply = self.apply(req, &mut 0, preverified);
         let changed = !matches!(reply, Reply::Gap | Reply::Rejected) && (matches!(req, Request::Append { .. }) || self.promised != prev_p || prev_e);
@@ -41,9 +95,13 @@ impl State {
         match req {
             Request::Prepare { scope, epoch, previous, after, expected } => {
                 let bad = *epoch == 0 || *epoch < self.promised || scope.is_empty() || scope.len() > 4096 || (!self.scope.is_empty() && scope != &self.scope) || expected.is_some_and(|v| v != self.volume);
-                ret_if!(bad, Reply::Rejected); self.scope.clone_from(scope); self.promised = *epoch;
+                ret_if!(bad, Reply::Rejected);
+                let prev_promised = self.promised;
+                let max_seq = self.max_seq();
+                self.scope.clone_from(scope); self.promised = *epoch;
                 let tail = pick!(self.accepted == *previous => self.tail.range(after.saturating_add(1)..).map(|(&k, v)| (k, v.clone())).collect() ; vec![]);
-                Reply::Promised { volume: self.volume, tail }
+                let proof = VoterProof { disk_binding: 0, prev_promised, accepted: self.accepted, indexed: self.indexed, max_seq };
+                Reply::Promised { volume: self.volume, tail, proof }
             }
             Request::Append { epoch, volume, indexed, first, entries } => {
                 let bad = *epoch == 0 || *epoch != self.promised || *volume != self.volume || *first <= *indexed || entries.is_empty() || entries.len() > MAX_TAIL;
@@ -121,7 +179,12 @@ impl JournalState for State {
 impl<S: JournalState> Journal<S> {
     def_fns! {
     fn load(dir: &Path, mut state: S) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?; let lock = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("voter.lock"))?;
+        let dir_existed = dir.exists();
+        std::fs::create_dir_all(dir)?;
+        if !dir_existed && let Some(parent) = dir.parent() && let Ok(pf) = File::open(parent) {
+            let _ = pf.sync_all();
+        }
+        let lock = OpenOptions::new().write(true).create(true).truncate(false).open(dir.join("voter.lock"))?;
         lock.try_lock()?; let mut data = match OpenOptions::new().read(true).write(true).open(dir.join("journal")) {
             Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::NotFound => Self::checkpoint(dir, &state)?, Err(e) => return Err(e),
         }; data.seek(SeekFrom::Start(0))?; let (mut rd, mut magic) = (BufReader::new(&data), [0; 8]); rd.read_exact(&mut magic)?;
@@ -139,7 +202,8 @@ impl<S: JournalState> Journal<S> {
         drop(rd); if !has_footer { data = Self::checkpoint(dir, &state)?; end = data.metadata()?.len(); }
         else { when!(end != len => data.set_len(end)?); data.sync_all()?; }
         data.seek(SeekFrom::Start(end))?; let zeroed_through = reserve_tail(&data, end);
-        Ok(Self { #[cfg(test)] syncs: 0, _lock: lock, dir: dir.to_owned(), data, length: end, zeroed_through, rotate_at, state })
+        let disk_binding = compute_disk_binding(dir);
+        Ok(Self { #[cfg(test)] syncs: 0, _lock: lock, dir: dir.to_owned(), disk_binding, data, length: end, zeroed_through, rotate_at, state })
     }
     fn checkpoint(dir: &Path, state: &S) -> io::Result<File> {
         let p = dir.join("journal.next"); let mut f = OpenOptions::new().create(true).write(true).read(true).truncate(true).open(&p)?;
@@ -166,6 +230,27 @@ impl<S: JournalState> Journal<S> {
 impl Journal {
     def_fns! {
     pub(super) fn open(dir: &Path) -> io::Result<Self> { Self::load(dir, State::fresh()) }
+    pub(super) fn inspect(&self) -> (VolumeId, VoterProof) { (self.state.volume, self.state.snapshot_proof(self.disk_binding)) }
+    pub(super) fn can_retire(&self, retired_epoch: u64, min_archived_seq: u64) -> bool {
+        self.state.promised <= retired_epoch && self.state.max_seq() <= min_archived_seq
+    }
+    /// M0.3: Fail-closed startup verification against an externally persisted high-water anchor.
+    #[allow(dead_code)]
+    pub(super) fn verify_external_anchor(&self, anc: &VolumeAnchor) -> io::Result<()> {
+        if anc.volume_id != 0 && self.state.volume != anc.volume_id {
+            return Err(inv(format!("voter volume id mismatch: local {} != anchored {}", self.state.volume, anc.volume_id)));
+        }
+        if anc.disk_binding != 0 && self.disk_binding != anc.disk_binding {
+            return Err(inv(format!("voter disk binding mismatch: local {:x} != anchored {:x} (cloned snapshot volume rejected)", self.disk_binding, anc.disk_binding)));
+        }
+        if self.state.promised < anc.min_promised_epoch {
+            return Err(inv(format!("voter volume rollback detected: local promised epoch {} < anchored {}", self.state.promised, anc.min_promised_epoch)));
+        }
+        if self.state.max_seq() < anc.min_synced_seq || self.state.indexed < anc.min_indexed_seq {
+            return Err(inv(format!("voter volume rollback detected: local max_seq={} indexed={} < anchored synced={} indexed={}", self.state.max_seq(), self.state.indexed, anc.min_synced_seq, anc.min_indexed_seq)));
+        }
+        Ok(())
+    }
     pub(super) fn execute_batch_verified<'a>(&mut self, requests: impl IntoIterator<Item = (&'a Request, bool)>) -> io::Result<Reply> {
         let replies = self.execute_batch_verified_per_req(requests)?;
         Ok(replies.into_iter().last().unwrap_or(Reply::Rejected))
@@ -176,7 +261,8 @@ impl Journal {
     pub(super) fn execute_batch_verified_per_req<'a>(&mut self, requests: impl IntoIterator<Item = (&'a Request, bool)>) -> io::Result<Vec<Reply>> {
         let (mut data, mut replies) = (Vec::new(), Vec::new());
         #[cfg(test)] let mut append = false; for (req, verified) in requests {
-            let (reply, changed) = self.state.apply_record_verified(req, verified);
+            let (mut reply, changed) = self.state.apply_record_verified(req, verified);
+            if let Reply::Promised { ref mut proof, .. } = reply { proof.disk_binding = self.disk_binding; }
             let stop = matches!(reply, Reply::Gap | Reply::Rejected);
             replies.push(reply);
             brk_if!(stop);

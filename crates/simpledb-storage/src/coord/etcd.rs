@@ -37,7 +37,7 @@ macro_rules! key_getters {
 key_getters! {
     term => "ha/term", claim => "ha/leader_claim", leader => "ha/leader", ep => "meta/epoch",
     mh => "meta/manifest/head", ml_pfx => "meta/manifest/log/", wh => "meta/wal/head",
-    wl_pfx => "meta/wal/log/", meta => "meta/", voters => "replicated/active", rt => "replicated/read-through";
+    wl_pfx => "meta/wal/log/", meta => "meta/", voters => "replicated/active", anchors => "replicated/anchors", rt => "replicated/read-through";
     ml => "meta/manifest/log/", wl => "meta/wal/log/", pend => "replicated/pending/",
 }
 def_fns! {
@@ -148,6 +148,7 @@ def_struct! {
     pub struct EtcdMetadataBackend {
         client: Client, store: Osc, keys: EtcdKeys, cfg: Ec, proposal: SyncMutex<replicated::ProposalRoute>,
         voter_config: OnceLock<(simpledb_common::config::WalVoters, bool)>, voters: OnceLock<crate::wal_voter::Group>,
+        active_lease_id: std::sync::atomic::AtomicI64,
         last_manifest_path: SyncMutex<Option<(u64, String)>>, archive_cursor: AtomicU64, del_sem: Arc<tokio::sync::Semaphore>,
     }
 }
@@ -222,6 +223,14 @@ impl LeaseBackend for EtcdLeaseBackend {
 impl EtcdMetadataBackend {
     def_fns! {
         pub(super) fn cmp_ep(&self, ep: Epoch) -> Compare { cmp_eq(self.keys.ep(), ep.to_string()) }
+        /// M1.2: Fence every managed WAL/Manifest/prune transaction by BOTH `meta/epoch` AND the
+        /// active HA claim lease ID so a lease-expired old primary can never commit before epoch bump.
+        pub(super) fn cmp_ep_and_lease(&self, ep: Epoch) -> Vec<Compare> {
+            let mut cmps = vec![self.cmp_ep(ep)];
+            let lid = self.active_lease_id.load(ACQ);
+            when!(lid > 0 => cmps.push(cmp_lease(self.keys.claim(), lid)));
+            cmps
+        }
         pub(super) async fn get(&self, k: impl Into<Vec<u8>>, o: Option<GetOptions>, c: &str) -> R<GetResponse> { etcd_get(&self.client, k, o, c).await }
         pub(super) async fn txn(&self, t: Txn, c: &str) -> R<TxnResponse> { etcd_txn(&self.client, t, c).await }
         pub(super) async fn txn_fenced(&self, cmps: Vec<Compare>, ops: Vec<TxnOp>, c: &str) -> R<()> {
@@ -230,6 +239,7 @@ impl EtcdMetadataBackend {
         pub async fn connect(cfg: Ec, store: Osc) -> R<Self> {
             let (client, keys) = (connect_etcd(&cfg).await?, EtcdKeys::new(&cfg)); Ok(Self {
                 client, store, keys, cfg, voter_config: OnceLock::new(), voters: OnceLock::new(),
+                active_lease_id: std::sync::atomic::AtomicI64::new(0),
                 proposal: SyncMutex::default(), last_manifest_path: SyncMutex::new(None), archive_cursor: AtomicU64::new(0),
                 del_sem: Arc::new(tokio::sync::Semaphore::new(16)),
             })
@@ -258,7 +268,7 @@ impl EtcdMetadataBackend {
                 let o = GetOptions::new().with_range(stop.clone()).with_limit(CHUNK + 1).with_keys_only();
                 let page = self.get(s.clone(), Some(o), ctx).await?;
                 let end = page.kvs().get(CHUNK as usize).map_or_else(|| stop.clone(), |k| k.key().to_vec());
-                self.txn_fenced(vec![self.cmp_ep(ep)], vec![TxnOp::delete(s, Some(DeleteOptions::new().with_range(end.clone())))], ctx).await?;
+                self.txn_fenced(self.cmp_ep_and_lease(ep), vec![TxnOp::delete(s, Some(DeleteOptions::new().with_range(end.clone())))], ctx).await?;
                 brk_if!(end == stop); s = end;
             }
             Ok(())
@@ -286,10 +296,25 @@ impl EtcdMetadataBackend {
         }
         async fn publish_wal_impl(&self, stamped: &Wref, ep: Epoch) -> Result<(), Cpe> {
             let (rj, lk) = (enc_vec(stamped).map_err(Cpe::Other)?, self.keys.wl(stamped.wal_seq));
-            let txn = Txn::new().when([self.cmp_ep(ep), cmp_absent(lk.as_str())])
+            let mut cmps = self.cmp_ep_and_lease(ep);
+            cmps.push(cmp_absent(lk.as_str()));
+            let txn = Txn::new().when(cmps)
                 .and_then([put_op(lk.as_str(), rj.clone()), self.wal_head_put(stamped.wal_seq, rj)])
                 .or_else([get_op(self.keys.ep()), get_op(lk.as_str())]);
-            let resp = self.txn(txn, "txn commit_wal").await.map_err(Cpe::Other)?; ret_if!(resp.succeeded(), Ok(()));
+            let resp = match self.txn(txn, "txn commit_wal").await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if let Ok(probe) = self.txn(Txn::new().and_then([get_op(self.keys.ep()), get_op(lk.as_str())]), "probe commit_wal").await {
+                        let (_, existing) = parse_or_else(&probe);
+                        if let Some((_, val)) = existing && let Ok(canon) = dec_json::<Wref>(&val) {
+                            when!(canon.object_path != stamped.object_path => self.store.delete(&stamped.object_path).await.ok());
+                            ret_if!(wal_ref_matches(&canon, stamped, stamped.writer_epoch), Ok(()));
+                            return Err(Cpe::AlreadyExists);
+                        }
+                    }
+                    return Err(Cpe::Other(E::CommitOutcomeUnknown(format!("etcd WAL publish outcome unknown at epoch {ep} seq {}: {err}", stamped.wal_seq))));
+                }
+            }; ret_if!(resp.succeeded(), Ok(()));
             let (epoch, existing) = parse_or_else(&resp); if let Some((_, val)) = existing {
                 let canon: Wref = dec_json(&val).map_err(Cpe::Other)?;
                 when!(canon.object_path != stamped.object_path => self.store.delete(&stamped.object_path).await.ok());
@@ -311,7 +336,9 @@ impl EtcdMetadataBackend {
                 bail_if!(self.voter_config.get().is_none() && matches!(ops.first(), Some(TGet(g)) if !g.kvs().is_empty()), sto("active WAL voters required to recover or disable the direct log"));
                 bail_if!(lid.is_some_and(|l| matches!(ops.get(1), Some(TGet(g)) if g.kvs().first().is_none_or(|k| k.lease() != l))), E::WriterFenced);
             }
-            let nep = fenced_ep.ok_or(E::WriterFenced)?; self.recover_voters(nep, lid).await?;
+            let nep = fenced_ep.ok_or(E::WriterFenced)?;
+            self.active_lease_id.store(lid.unwrap_or(0), REL);
+            self.recover_voters(nep, lid).await?;
             let ((cep, _), (ph, hrev)) = self.read_ep_head().await?; bail_if!(cep != nep, E::WriterFenced); let next = match ph {
                 None => { let mut m = Mf::initial(); (m.writer_epoch, m.lease_term) = (nep, term); m }
                 Some(hr) => {
@@ -339,7 +366,8 @@ impl EtcdMetadataBackend {
                 // Unknown unique ULID predecessor path -> emit a full self-contained checkpoint.
                 ts.pending_delta = None; ts.delta_chain_depth = 0;
             }
-            self.publish_manifest_txn(&ts, ep, rev as i64, None, true, "commit_manifest").await
+            let lid = self.active_lease_id.load(ACQ);
+            self.publish_manifest_txn(&ts, ep, rev as i64, (lid > 0).then_some(lid), true, "commit_manifest").await
         }
         async fn prune_wal_impl(&self, max_s: u64, ep: Epoch) -> R<()> {
             let o = GetOptions::new().with_range(self.keys.pend(max_s.saturating_add(1))).with_limit(1).with_keys_only();
