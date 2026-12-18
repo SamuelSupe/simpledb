@@ -58,6 +58,10 @@ enum ClusterOp {
         file: PathBuf,
     },
     NativeStatus(PeerOptions),
+    VerifyNativeBase {
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -71,6 +75,10 @@ async fn main() -> Result<()> {
             let out = match operation {
                 ClusterOp::ValidateNative { file } => {
                     ClusterSpec::parse(&fs::read(file)?)?.summary()
+                }
+                ClusterOp::VerifyNativeBase { file } => {
+                    let spec = Arc::new(ClusterSpec::parse(&fs::read(file)?)?);
+                    serde_json::to_value(native::verify_baseline(spec).await?)?
                 }
                 ClusterOp::NativeStatus(peer) => {
                     let (spec, key, tls) = peer.read()?;

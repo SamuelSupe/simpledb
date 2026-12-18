@@ -5,7 +5,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use simpledb_catalog::native::objects::{ObjectAction, Operation};
 use simpledb_common::{
-    config::{ObjectStoreConfig, StorageConfig},
+    config::StorageConfig,
     native::{Group, Position},
 };
 use simpledb_consensus::Peer;
@@ -32,25 +32,26 @@ pub(super) struct Data {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataRead {
+    Capture,
     Progress,
     Resolve(Uuid),
     Point { key: Bytes, ts: Option<u64> },
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
+    Captured(simpledb_storage::backup::Piece),
     Progress(Position, Frontier),
     Applied(ResultData),
     Resolution(Option<BatchResult>),
     Point(Option<(u64, Bytes)>),
 }
 impl Data {
-    pub fn new(spec: &ClusterSpec) -> DbResult<Self> {
-        let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
+    pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
         Ok(Self {
             pool: Default::default(),
             slots: Default::default(),
             cache: TieredCache::new(StorageConfig::default().block_cache_bytes, None),
-            store: ObjectStoreClient::new(&cfg)?,
+            store,
         })
     }
     fn local(&self, id: u64) -> DbResult<Arc<Slot>> {
@@ -99,6 +100,20 @@ impl Cluster {
         let machine = self.local_machine(id)?;
         let at = peer.read_index().await?;
         let reply = match q {
+            DataRead::Capture => {
+                let snapshot = peer.capture().await?;
+                let cursor = machine.cursor();
+                if cursor.last_changed > snapshot.position.index {
+                    return Err(crate::busy_err("base changed"));
+                }
+                let content = self.backup.repo.put(snapshot.result.into()).await?;
+                DataReply::Captured(simpledb_storage::backup::Piece {
+                    position: snapshot.position,
+                    first: 0,
+                    content,
+                    lsn: cursor.lsn,
+                })
+            }
             DataRead::Progress => DataReply::Progress(at, machine.cursor()),
             DataRead::Resolve(key) => DataReply::Resolution(machine.receipt(*key)),
             DataRead::Point { key, ts } => {

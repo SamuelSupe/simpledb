@@ -35,6 +35,7 @@ pub struct BatchResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
     Initialize { bootstrap: Uuid, digest: [u8; 32] },
+    Activate { decision: Position },
     Batch(BatchCommand),
     Freeze { through: u64 },
     Install(Install),
@@ -51,6 +52,7 @@ pub struct Command {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Frontier {
     pub initialized: Option<Position>,
+    pub activated: Option<Position>,
     pub last_changed: u64,
     pub lsn: u64,
     pub timestamp: u64,
@@ -96,6 +98,7 @@ pub struct DataMachine {
     bootstrap: Uuid,
     digest: [u8; 32],
     group: Group,
+    meta: Uuid,
     mode: Mode,
     active: RwLock<Active>,
     staged: SyncMutex<Option<(Position, [u8; 32], Active)>>,
@@ -129,6 +132,7 @@ impl DataMachine {
             digest: spec.digest(),
             group,
             mode: spec.dr.mode,
+            meta: spec.groups().next().unwrap().uuid,
             active: RwLock::new(Active {
                 state: State::default(),
                 core,
@@ -194,6 +198,19 @@ impl DataMachine {
             }
             _ if cur.initialized.is_none() => {
                 return Err(E::ServerBusy("stream not initialized".into()));
+            }
+            Action::Activate { decision } => {
+                if decision.group != self.meta
+                    || decision.index == 0
+                    || decision.term == 0
+                    || cur.activated.is_some_and(|p| p != decision)
+                {
+                    return Err(reject("invalid activation decision"));
+                }
+                if cur.activated.is_none() {
+                    cur.activated = Some(decision);
+                    cur.last_changed = at.index;
+                }
             }
             Action::Batch(b) => {
                 let command = bincode::serialize(&b).map_err(int_err)?;
@@ -359,6 +376,9 @@ impl StateMachine for DataMachine {
     }
     async fn checkpoint(&self, at: Position) -> R<Option<Vec<u8>>> {
         self.export(at, true)
+    }
+    async fn backup(&self, at: Position) -> R<Option<Vec<u8>>> {
+        self.export(at, false)
     }
     async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
         let active = self.load(at, image).await?;

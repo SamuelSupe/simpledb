@@ -115,6 +115,7 @@ where
 pub mod bloom;
 pub mod cache;
 mod commit_queue;
+pub mod backup;
 pub mod compaction;
 pub mod coord;
 pub mod dr;

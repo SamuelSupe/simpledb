@@ -19,6 +19,7 @@ enum Action {
     Read,
     Transfer(u64),
     Checkpoint,
+    Capture,
     Campaign,
 }
 enum Event {
@@ -255,6 +256,9 @@ impl Peer {
     }
     pub async fn checkpoint(&self) -> DbResult<Position> {
         self.call(Action::Checkpoint).await.map(|r| r.position)
+    }
+    pub async fn capture(&self) -> DbResult<Receipt> {
+        self.call(Action::Capture).await
     }
     pub async fn transfer(&self, to: u64) -> DbResult<()> {
         self.call(Action::Transfer(to)).await.map(|_| ())
@@ -504,6 +508,17 @@ impl Driver {
                 "group {} leader {}",
                 self.spec.group.id, self.node.raft.leader_id
             ))),
+            Action::Capture => {
+                let mut receipt = self.receipt();
+                match self.machine.backup(receipt.position).await {
+                    Ok(Some(image)) => {
+                        receipt.result = image;
+                        Ok(receipt)
+                    }
+                    Ok(None) => Err(busy("group not ready to capture a base")),
+                    Err(e) => Err(e),
+                }
+            }
             Action::Transfer(to) => {
                 if self
                     .node

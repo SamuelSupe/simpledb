@@ -231,6 +231,44 @@ impl ObjectStoreClient {
         } else { self.0.write(path, data).await.map(|_| ()).map_err(|e| Cpe::Other(op_err("put", path, e))) };
         when!(res.is_ok() => self.3.bytes_written.fetch_add(len, RLX)); res
     }
+    /// Read the bytes and the exact precondition token for that version. A racing
+    /// replacement invalidates the GET rather than pairing old bytes with a new ETag.
+    pub async fn read_version(&self, path: &str) -> R<Option<(B,String)>> {
+        for attempt in 0..8 {
+            let stat = match self.6.stat(path).await {
+                Ok(m) => m,
+                Err(e) if e.kind()==ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.is_temporary() && attempt<3 => {
+                    tokio::time::sleep(Duration::from_millis(10<<attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(op_err("stat",path,e)),
+            };
+            let token=stat.etag().filter(|tag|!tag.is_empty()).ok_or_else(||E::Unsupported("S3 ETag required".into()))?.to_string();
+            match self.6.read_with(path).if_match(&token).await {
+                Ok(b) => return Ok(Some((b.to_bytes(),token))),
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConditionNotMatch) => continue,
+                Err(e) if e.is_temporary() && attempt<3 => {
+                    tokio::time::sleep(Duration::from_millis(10<<attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(op_err("get version",path,e)),
+            }
+        }
+        Err(E::ServerBusy("object changed during read".into()))
+    }
+    /// No automatic retry on ambiguous success. The publisher must compare the new HEAD.
+    pub async fn replace_version(&self,path:&str,expected:Option<&str>,bytes:B)->R<bool> {
+        if self.4.load(ACQ) || !self.7 { return Err(E::Unsupported("remote conditional write required".into())); }
+        self.3.conditional_puts.fetch_add(1,RLX);
+        let put=self.6.write_with(path,bytes);
+        let put=match expected{Some(tag)=>put.if_match(tag), None=>put.if_not_exists(true)};
+        match put.await {
+            Ok(_)=>Ok(true),
+            Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch|ErrorKind::AlreadyExists)=>Ok(false),
+            Err(e)=>Err(op_err("compare and swap",path,e)),
+        }
+    }
     pub async fn get(&self, path: &str) -> R<Option<B>> {
         self.3.gets.fetch_add(1, RLX);
         let data = if let Some(j) = self.1.clone() && let Some(q) = local_wal_seq(path) { wal_task(move || j.lock().get(q)).await? } else {

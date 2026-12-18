@@ -1,8 +1,10 @@
 //! Deterministic Meta-Raft commands. No network access, local leases or wall clock on apply.
 pub mod objects;
+pub mod recovery;
 use async_trait::async_trait;
 use objects::{ObjectAction, ObjectState, Objects};
 use parking_lot::RwLock;
+use recovery::{Recovery, RecoveryOp};
 use serde::{Deserialize, Serialize};
 use simpledb_common::{
     DbError, DbResult,
@@ -82,29 +84,38 @@ impl Directory {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaCommand {
-    Bootstrap { id: Uuid, digest: [u8; 32] },
+    Bootstrap {
+        id: Uuid,
+        digest: [u8; 32],
+        lineage: Uuid,
+    },
+    Recovery(RecoveryOp),
     Object(ObjectAction),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaQuery {
     Directory,
+    Recovery,
     Object(String),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaReply {
     Directory(Box<Directory>),
+    Recovery(Box<Recovery>),
     Object(Option<ObjectState>),
     Pending,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
     pub layout: Directory,
+    pub recovery: Recovery,
     pub objects: Objects,
 }
 impl Image {
     fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match q {
             MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
+            MetaQuery::Recovery => Ok(MetaReply::Recovery(Box::new(self.recovery.clone()))),
             MetaQuery::Object(path) => Ok(MetaReply::Object(self.objects.get(path).cloned())),
         }
     }
@@ -134,15 +145,28 @@ impl MetaMachine {
     fn execute(&self, at: Position, cmd: MetaCommand) -> DbResult<MetaReply> {
         let mut guard = self.image.write();
         match cmd {
-            MetaCommand::Bootstrap { id, digest } => {
-                if self.spec.bootstrap_id != id || self.spec.digest() != digest {
+            MetaCommand::Bootstrap {
+                id,
+                digest,
+                lineage,
+            } => {
+                if lineage.is_nil() || self.spec.bootstrap_id != id || self.spec.digest() != digest
+                {
                     return Err(DbError::WriteConflict("conflicting bootstrap".into()));
                 }
                 let state = guard.get_or_insert_with(|| Image {
                     layout: Directory::initial(&self.spec, at),
+                    recovery: Recovery::new(&self.spec, lineage),
                     objects: Objects::default(),
                 });
                 state.query(&MetaQuery::Directory)
+            }
+            MetaCommand::Recovery(op) => {
+                let state = guard
+                    .as_mut()
+                    .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
+                state.recovery.apply(&state.layout, at, op)?;
+                state.query(&MetaQuery::Recovery)
             }
             MetaCommand::Object(op) => {
                 let state = guard
@@ -220,6 +244,7 @@ mod tests {
         };
         let again = Position { index: 3, ..at };
         let cmd = MetaCommand::Bootstrap {
+            lineage: Uuid::new_v4(),
             id: spec.bootstrap_id,
             digest: spec.digest(),
         };
@@ -233,6 +258,7 @@ mod tests {
                 .execute(
                     again,
                     MetaCommand::Bootstrap {
+                        lineage: Uuid::new_v4(),
                         id: Uuid::new_v4(),
                         digest: spec.digest()
                     }

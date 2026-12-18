@@ -1,5 +1,7 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
+mod backup;
 mod data;
+pub use backup::{VerifiedBase, verify_baseline};
 mod rpc;
 pub use data::{DataRead, DataReply};
 mod volume;
@@ -31,6 +33,7 @@ pub struct Cluster {
     meta: Arc<MetaMachine>,
     volume: Volume,
     data: data::Data,
+    backup: backup::Backup,
     dispatch: rpc::Dispatch,
 }
 pub struct Running {
@@ -73,7 +76,11 @@ pub fn network(
 }
 
 impl Cluster {
-    async fn open(opts: &Options, net: Network) -> DbResult<Arc<Self>> {
+    async fn open(
+        opts: &Options,
+        net: Network,
+        store: simpledb_storage::ObjectStoreClient,
+    ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
         let volume = Volume::open(&spec, opts.node, &opts.dir, opts.bootstrap)?;
         let meta = Arc::new(MetaMachine::new(spec.clone()));
@@ -100,8 +107,10 @@ impl Cluster {
         } else {
             None
         };
-        let data = data::Data::new(&spec)?;
+        let backup = backup::Backup::new(spec.clone(), store.clone());
+        let data = data::Data::new(store)?;
         Ok(Arc::new(Self {
+            backup,
             data,
             net,
             spec,
@@ -121,6 +130,7 @@ impl Cluster {
         }
         if matches!(self.meta.query(&MetaQuery::Directory)?, MetaReply::Pending) {
             let init = MetaCommand::Bootstrap {
+                lineage: uuid::Uuid::new_v4(),
                 id: self.spec.bootstrap_id,
                 digest: self.spec.digest(),
             };
@@ -142,6 +152,14 @@ impl Cluster {
     }
 }
 pub async fn start(opts: Options) -> DbResult<Running> {
+    let cfg = simpledb_common::config::ObjectStoreConfig::from_uri(&opts.spec.dr.root)
+        .map_err(crate::sem_err)?;
+    start_with_store(opts, simpledb_storage::ObjectStoreClient::new(&cfg)?).await
+}
+pub async fn start_with_store(
+    opts: Options,
+    store: simpledb_storage::ObjectStoreClient,
+) -> DbResult<Running> {
     let n = opts.spec.node(opts.node)?;
     let net = network(&opts.spec, opts.node, &opts.key, opts.tls.as_ref())?;
     let acceptor = opts
@@ -154,7 +172,7 @@ pub async fn start(opts: Options) -> DbResult<Running> {
         .map(|a| a.to_string())
         .unwrap_or_else(|| n.internal.split_once("://").unwrap().1.to_owned());
     let listener = TcpListener::bind(addr).await.map_err(crate::sto_err)?;
-    let cluster = Cluster::open(&opts, net).await?;
+    let cluster = Cluster::open(&opts, net, store).await?;
     let (end, stop) = watch::channel(false);
     let tasks = vec![
         tokio::spawn(crate::tls::serve_axum_with_optional_tls(
@@ -164,6 +182,7 @@ pub async fn start(opts: Options) -> DbResult<Running> {
             stop.clone(),
         )),
         tokio::spawn(cluster.clone().serve_streams(stop.clone())),
+        tokio::spawn(cluster.clone().backup_worker(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {

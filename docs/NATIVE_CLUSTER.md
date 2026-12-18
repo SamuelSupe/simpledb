@@ -47,3 +47,26 @@ simpledb cluster native-status --file "$SPEC" --node-id "$NODE" --peer-key "$KEY
 内部单批写入核对组、任期、租户、路由、Schema、轮次、时间戳和预期序号，重试保留原请求身份及输入。状态机复用 LSM 读路径。只有已提交的数据进入应用，Strict 的待发布变更单独留存。刷表先由 D 冻结同一段 MemTable，Leader 在事件循环外登记引用、上传和读回校验，再由全组按父版本安装 Manifest。检查点使用 Manifest 的完整编码，保存去重、MVCC 尾部和未刷表内容。未覆盖的日志会阻止截断。接收快照时先验证对象及摘要，完成后再切换状态。M 对每个对象版本串行处理 Pin、释放、撤销、各副本排空证明和删除许可，许可一经提交就不能再次引用同名文件。
 
 `cargo test --locked -p simpledb-server --no-default-features --test native_cluster` 验证四个融合实例的远程目录和 D 访问、独立切主、原请求查证、重试去重、未覆盖日志保护和原盘恢复。`cargo test --locked -p simpledb-storage --no-default-features --lib engine::native::` 验证不同可见性、刷表和损坏快照拒绝。
+
+## 首个 S3 恢复点
+
+`dr.root` 下使用 `OWNER` 固定集群、代际、清单摘要、模式和首次建群产生的随机标识。仅可在未被占用的独立前缀首次创建。使用 `AWS_ENDPOINT_URL`、`AWS_REGION` 和运行环境的 S3 凭据，禁止将密钥放入清单。`HEAD` 是唯一的恢复入口。每次更新保留前一版本摘要，使用 ETag 作条件令牌，提交后回读确认。M 任期授权发布者，换任先保留原业务截点和预留上界，旧授权不能再替换根。预留时间戳或 ID 时不增加业务清单序号。
+
+首次需要 M 和各 D 的三个初始投票者都已应用初始化。M 决定就绪，D 记录决定。发布者并行准备各组基线，上传不可变清单及内容摘要，发布包含第一段预留范围的根。没有根、身份冲突、S3 忽略条件替换或无法重新验证基线时，禁止首次对外放流。原盘重启和普通切主无需重新等待全部初始投票者。
+
+```sh
+simpledb cluster verify-native-base --file "$SPEC"
+```
+
+这个命令从清单和 S3 在隔离状态机加载基线，验证摘要、完整组集合、空库激活决定和各组 LS 序号。它不会切换代际、改写对象或启动监听器。增量链与整簇恢复需走相应的重放和换代流程。
+
+### 发布器单项验证
+
+使用独立测试桶和 `SIMPLEDB_TEST_S3=s3://bucket/private-test-prefix` 运行以下命令。测试会在随机子前缀制造损坏对象，禁止传入业务桶。
+
+```sh
+cargo test --locked -p simpledb-storage --no-default-features --lib backup::tests::s3 -- --ignored --nocapture
+cargo test --locked -p simpledb-server --no-default-features --test native_cluster s3_base -- --ignored
+```
+
+OrbStack 中的一组本机 MinIO 模拟试验使用 4 组、每批 64 条逻辑记录，每组每条 256 字节，发布时与上界扩展并发。五轮各 20 批，得到 24.9–35.2 批/秒，各轮中位等待 26.6–31.8 ms，样本最大等待 47.6–94.2 ms。每轮只有 20 个样本，P99 落在最大值。测量包括模拟数据生成、对象上传与校验、条件发布和回读。只用于估计发布器开销，不能推算 SQL 吞吐或完整 RPO。

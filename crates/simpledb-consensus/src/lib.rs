@@ -88,6 +88,10 @@ pub trait StateMachine: Send + Sync + 'static {
     async fn apply(&self, at: Position, command: &[u8]) -> DbResult<Vec<u8>>;
     /// Return None when a consumer (backup, learner, etc.) still needs the current log.
     async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>>;
+    /// Capture a portable base without authorizing truncation of any local log.
+    async fn backup(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
+        self.checkpoint(at).await
+    }
     /// Validate and stage dependencies before an incoming image can replace the old log.
     async fn stage(&self, _at: Position, _image: &[u8]) -> DbResult<()> {
         Ok(())

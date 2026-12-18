@@ -46,6 +46,7 @@ pub struct Info {
     pub streams: BTreeMap<u64, simpledb_storage::engine::native::Frontier>,
     pub meta_initialized: bool,
     pub sql_ready: bool,
+    pub recovery: Option<simpledb_catalog::native::recovery::Recovery>,
 }
 
 pub(super) struct Dispatch {
@@ -119,6 +120,11 @@ impl Cluster {
             identity: self.spec.identity,
             groups,
             sql_ready: false,
+            recovery: if let Ok(MetaReply::Recovery(r)) = self.meta.query(&MetaQuery::Recovery) {
+                Some(*r)
+            } else {
+                None
+            },
             meta_initialized: matches!(
                 self.meta.query(&MetaQuery::Directory),
                 Ok(MetaReply::Directory(_))
