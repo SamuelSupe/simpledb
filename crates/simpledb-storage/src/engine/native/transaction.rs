@@ -236,6 +236,9 @@ pub(super) struct Transactions {
     private: BTreeMap<B, u64>,
 }
 impl Transactions {
+    pub(super) fn unresolved(&self) -> bool {
+        !self.incomplete.is_empty()
+    }
     pub(super) fn busy(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -337,7 +340,10 @@ impl DataMachine {
             s.transactions.check(writes, plan.tenant)?;
             (a.core.clone(), s.cursor.clone())
         };
-        if cur.round != plan.round || cur.activated.is_none() {
+        if cur.closing.is_some() || cur.round != plan.round {
+            return Err(E::ServerBusy("stale recovery round".into()));
+        }
+        if cur.activated.is_none() {
             return Err(E::WriterFenced);
         }
         *expected_lsn = cur.lsn;
@@ -425,6 +431,7 @@ impl DataMachine {
                 state.gates.check(cur, &access)?;
                 state.transactions.check(&writes, p.tenant)?;
                 if cur.activated.is_none()
+                    || cur.closing.is_some()
                     || p.round != cur.round
                     || expected_lsn != cur.lsn
                     || min_commit <= cur.timestamp.max(p.start)
@@ -559,6 +566,7 @@ impl DataMachine {
             state.transactions.incomplete.insert(tx);
         }
         state.cursor.last_changed = at.index;
+        state.cursor.last_business = at.index;
         state.transactions.records.insert(tx, status.clone());
         Ok(status)
     }

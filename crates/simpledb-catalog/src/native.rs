@@ -91,6 +91,11 @@ pub enum MetaCommand {
         lineage: Uuid,
     },
     Recovery(RecoveryOp),
+    Close {
+        term: u64,
+        round: u64,
+        ts: u64,
+    },
     Admission(admission::Command),
     Object(ObjectAction),
 }
@@ -185,6 +190,58 @@ impl MetaMachine {
                 });
                 state.query(&MetaQuery::Directory)
             }
+            MetaCommand::Close { term, round, ts } => {
+                let state = guard.as_mut().ok_or(DbError::WriterFenced)?;
+                let a = &mut state.admission;
+                let r = &mut state.recovery;
+                if let Some(c) = &r.closing {
+                    if c.cut.round != round {
+                        return Err(DbError::WriterFenced);
+                    }
+                    return state.query(&MetaQuery::Recovery);
+                }
+                if term != at.term
+                    || round != a.round
+                    || r.active.is_none()
+                    || ts <= r.safe_ts
+                    || ts >= r.limits.timestamp
+                    || ts >= a.clock.next
+                    || a.current.is_some_and(|id| a.jobs[&id].finished.is_empty())
+                {
+                    return Err(DbError::ServerBusy(
+                        "cannot freeze an incomplete catalog or clock".into(),
+                    ));
+                }
+                let groups = state
+                    .layout
+                    .placements
+                    .iter()
+                    .filter(|(id, _)| **id != META)
+                    .map(|(id, g)| (*id, g.group.uuid))
+                    .collect();
+                let schema = if a.current.is_some_and(|id| {
+                    matches!(a.jobs[&id].change, admission::Change::Schema { .. })
+                }) {
+                    a.schema.checked_add(1).ok_or(DbError::WriterFenced)?
+                } else {
+                    a.schema
+                };
+                let cut = simpledb_storage::backup::Cut {
+                    identity: state.layout.identity,
+                    at,
+                    round,
+                    timestamp: ts,
+                    layout: state.layout.version,
+                    schema,
+                    groups,
+                };
+                a.round = a.round.checked_add(1).ok_or(DbError::WriterFenced)?;
+                r.closing = Some(recovery::Closing {
+                    cut,
+                    seals: Default::default(),
+                });
+                state.query(&MetaQuery::Recovery)
+            }
             MetaCommand::Recovery(op) => {
                 let state = guard
                     .as_mut()
@@ -193,6 +250,18 @@ impl MetaMachine {
                 state.query(&MetaQuery::Recovery)
             }
             MetaCommand::Admission(cmd) => {
+                if matches!(cmd, admission::Command::Begin { .. })
+                    && guard.as_ref().is_some_and(|s| {
+                        s.recovery
+                            .closing
+                            .as_ref()
+                            .is_some_and(|p| p.seals.is_empty())
+                    })
+                {
+                    return Err(DbError::ServerBusy(
+                        "catalog frozen for recovery round".into(),
+                    ));
+                }
                 let state = guard
                     .as_mut()
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
@@ -234,6 +303,18 @@ impl StateMachine for MetaMachine {
         bincode::serialize(&self.execute(at, cmd)).map_err(bad)
     }
     async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
+        if self.image.read().as_ref().is_some_and(|s| {
+            s.recovery.active.as_ref().is_some_and(|root| {
+                root.through
+                    .get(&at.group)
+                    .is_none_or(|index| *index < at.index)
+            })
+        }) {
+            return Ok(None);
+        }
+        self.backup(at).await
+    }
+    async fn backup(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
         let image = self.image.read();
         if image.is_none() {
             return Ok(None);

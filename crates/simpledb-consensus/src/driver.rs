@@ -19,6 +19,7 @@ enum Action {
     Read,
     Transfer(u64),
     Checkpoint,
+    Archived(Position, Vec<u8>),
     Capture,
     Campaign,
 }
@@ -35,6 +36,7 @@ enum Event {
 }
 
 struct Endpoint {
+    journal: Journal,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
     inbound: Arc<Semaphore>,
@@ -69,6 +71,7 @@ struct Driver {
     reads: HashMap<Vec<u8>, Reader>,
     applied: u64,
     applied_term: u64,
+    last_config: u64,
 }
 
 fn busy(reason: impl Into<String>) -> DbError {
@@ -140,6 +143,7 @@ impl Peer {
         let (view, status) = watch::channel(Status::default());
         let (done, stopped) = watch::channel(false);
         let inner = Arc::new(Endpoint {
+            journal: node.store().journal.clone(),
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
             status,
@@ -159,6 +163,7 @@ impl Peer {
             reads: Default::default(),
             applied,
             applied_term,
+            last_config: applied,
         };
         driver.ready().await?;
         driver.publish();
@@ -214,6 +219,7 @@ impl Peer {
     }
     async fn call(&self, cmd: Action) -> DbResult<Receipt> {
         let size = match &cmd {
+            Action::Archived(_, b) => b.len().min(self.0.settings.max_bytes),
             Action::Propose(b) => b.len(),
             Action::Change(c) => c.compute_size().max(1) as usize,
             _ => 1,
@@ -254,8 +260,44 @@ impl Peer {
     pub async fn change(&self, c: ConfChangeV2) -> DbResult<Position> {
         self.call(Action::Change(c)).await.map(|r| r.position)
     }
+    /// The caller obtains both the descriptor and digest from an accepted M
+    /// publication. Validate bytes before entering the Raft driver's event loop.
+    pub async fn checkpoint_archived(
+        &self,
+        at: Position,
+        image: Vec<u8>,
+        digest: [u8; 32],
+    ) -> DbResult<Position> {
+        use sha2::{Digest, Sha256};
+        if image.is_empty()
+            || image.len() > 60 << 20
+            || <[u8; 32]>::from(Sha256::digest(&image)) != digest
+        {
+            return Err(fault("archived checkpoint digest or size"));
+        }
+        self.call(Action::Archived(at, image))
+            .await
+            .map(|r| r.position)
+    }
     pub async fn checkpoint(&self) -> DbResult<Position> {
         self.call(Action::Checkpoint).await.map(|r| r.position)
+    }
+    pub fn purge_log_files(&self) -> DbResult<Vec<u64>> {
+        self.0.journal.purge()
+    }
+    pub async fn log_range(&self, from: u64, through: u64) -> DbResult<Vec<crate::Record>> {
+        let status = self.status();
+        if status.applied < through
+            || status.fault.is_some()
+            || status.snapshot >= from
+            || from > through
+        {
+            return Err(busy("requested archive range is not available"));
+        }
+        let journal = self.0.journal.clone();
+        tokio::task::spawn_blocking(move || journal.range(status.group, from, through))
+            .await
+            .map_err(fault)?
     }
     pub async fn capture(&self) -> DbResult<Receipt> {
         self.call(Action::Capture).await
@@ -344,6 +386,9 @@ impl Driver {
             return Err(fault("noncontiguous apply"));
         }
         let at = self.at(e.index, e.term);
+        if e.get_entry_type() != EntryType::EntryNormal {
+            self.last_config = e.index;
+        }
         let result = match e.get_entry_type() {
             EntryType::EntryNormal if !e.data.is_empty() => {
                 self.machine.apply(at, e.get_data()).await?
@@ -395,6 +440,7 @@ impl Driver {
                     .restore(self.at(md.index, md.term), snap.get_data())
                     .await?;
                 self.node.mut_store().installed(snap);
+                self.last_config = md.index;
                 self.applied = md.index;
                 self.applied_term = md.term;
             }
@@ -451,10 +497,25 @@ impl Driver {
         let Some(data) = self.machine.checkpoint(receipt.position).await? else {
             return Err(busy("raft log still pinned"));
         };
+        self.checkpoint_at(receipt.position, data).await
+    }
+    async fn checkpoint_at(&mut self, at: Position, data: Vec<u8>) -> DbResult<Receipt> {
+        if at.group != self.spec.group.uuid
+            || at.index > self.applied
+            || at.index < self.last_config
+            || at.index <= self.node.store().base
+            || self.node.store().term(at.index).ok() != Some(at.term)
+        {
+            return Err(busy("archive base outside applied configuration"));
+        }
+        let receipt = Receipt {
+            position: at,
+            result: Vec::new(),
+        };
         let mut snap = Snapshot::default();
         let md = snap.mut_metadata();
-        md.index = self.applied;
-        md.term = self.applied_term;
+        md.index = at.index;
+        md.term = at.term;
         md.set_conf_state(self.node.raft.prs().conf().to_conf_state());
         snap.set_data(data.into());
         let hs = self.node.raft.hard_state();
@@ -497,6 +558,13 @@ impl Driver {
             self.node.raft.state == StateRole::Leader && self.applied_term == self.node.raft.term;
         let r = match cmd {
             Action::Campaign => self.node.campaign().map(|_| self.receipt()).map_err(fault),
+            Action::Archived(at, data) => {
+                let result = self.checkpoint_at(at, data).await;
+                if let Err(DbError::Storage(e)) = &result {
+                    return Err(fault(e));
+                }
+                result
+            }
             Action::Checkpoint => {
                 let result = self.checkpoint().await;
                 if let Err(DbError::Storage(e)) = &result {

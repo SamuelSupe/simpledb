@@ -1,7 +1,12 @@
 //! Bootstrap and publication authority are part of the Meta state machine.
 use super::*;
 use simpledb_common::native::Published;
-use simpledb_storage::backup::{Authority, Lifecycle, Limits, Owner, Publication};
+use simpledb_storage::backup::{Authority, Cut, Lifecycle, Limits, Owner, Publication, Seal};
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Closing {
+    pub cut: Cut,
+    pub seals: BTreeMap<u64, Seal>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepared {
@@ -18,6 +23,10 @@ pub enum RecoveryOp {
         groups: BTreeMap<u64, Prepared>,
     },
     Accepted(Box<Publication>),
+    Sealed {
+        round: u64,
+        seals: BTreeMap<u64, Seal>,
+    },
     Extended {
         publisher: Authority,
         revision: u64,
@@ -33,6 +42,9 @@ pub struct Recovery {
     pub limits: Limits,
     pub revision: u64,
     pub safe_ts: u64,
+    pub closing: Option<Closing>,
+    pub baseline: Option<simpledb_storage::backup::Manifest>,
+    pub replay_bytes: u64,
 }
 impl Recovery {
     pub fn new(spec: &ClusterSpec, lineage: Uuid) -> Self {
@@ -44,10 +56,24 @@ impl Recovery {
             limits: Limits::default(),
             revision: 0,
             safe_ts: 0,
+            closing: None,
+            baseline: None,
+            replay_bytes: 0,
         }
     }
     pub(super) fn apply(&mut self, dir: &Directory, at: Position, op: RecoveryOp) -> DbResult<()> {
         match op {
+            RecoveryOp::Sealed { round, seals } => {
+                let c = self.closing.as_mut().ok_or(DbError::WriterFenced)?;
+                if c.cut.round != round
+                    || seals.len() != c.cut.groups.len()
+                    || (!c.seals.is_empty() && c.seals != seals)
+                    || !seals.iter().all(|(id, s)| s.covers(&c.cut, *id))
+                {
+                    return Err(DbError::WriterFenced);
+                }
+                c.seals = seals;
+            }
             RecoveryOp::Grant { node, term } => {
                 if term != at.term || !dir.placements[&META].peers.values().any(|n| *n == node) {
                     return Err(DbError::WriterFenced);
@@ -119,6 +145,41 @@ impl Recovery {
                     })
                 {
                     return Err(DbError::WriterFenced);
+                }
+                if let Some(old) = &self.active
+                    && m.round != old.round
+                {
+                    let pending = self.closing.as_ref().ok_or(DbError::WriterFenced)?;
+                    if old.round.checked_add(1) != Some(m.round)
+                        || m.round != pending.cut.round
+                        || m.safe_ts != pending.cut.timestamp
+                        || pending.seals.len() != pending.cut.groups.len()
+                        || m.pieces
+                            .get(&META)
+                            .is_none_or(|v| v.position != pending.cut.at)
+                        || !pending.seals.iter().all(|(id, s)| {
+                            m.pieces
+                                .get(id)
+                                .is_some_and(|v| v.position == s.at && v.lsn == s.lsn)
+                        })
+                    {
+                        return Err(DbError::WriterFenced);
+                    }
+                    self.replay_bytes = self.replay_bytes.saturating_add(
+                        pending
+                            .seals
+                            .values()
+                            .fold(0u64, |n, s| n.saturating_add(s.bytes)),
+                    );
+                    self.closing = None;
+                } else if let Some(old) = &self.active
+                    && (old.through != p.proof.through || m.safe_ts != self.safe_ts)
+                {
+                    return Err(DbError::WriterFenced);
+                }
+                if m.base {
+                    self.baseline = Some(m.clone());
+                    self.replay_bytes = 0;
                 }
                 self.safe_ts = m.safe_ts;
                 self.revision = self.revision.max(head.revision);

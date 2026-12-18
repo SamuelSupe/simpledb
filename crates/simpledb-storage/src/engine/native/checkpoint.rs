@@ -60,7 +60,10 @@ impl DataMachine {
         if at.group != self.group.uuid
             || cur.initialized.is_none()
             || cur.last_changed > at.index
-            || (truncate && (cur.protected_index < cur.last_changed || !a.state.pending.is_empty()))
+            || (truncate
+                && (cur.protected_index < cur.last_changed
+                    || (cur.activated.is_some() && cur.protected_index < at.index)
+                    || !a.state.pending.is_empty()))
         {
             return Ok(None);
         }

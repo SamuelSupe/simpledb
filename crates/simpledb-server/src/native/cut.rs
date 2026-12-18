@@ -1,0 +1,242 @@
+//! Seal first, then publish immutable ranges. S3 is completely outside the
+//! transition that opens the next round. Only one unpublished cut is needed.
+use super::*;
+use futures::{StreamExt, TryStreamExt, stream};
+use simpledb_catalog::native::recovery::{Closing, Recovery, RecoveryOp};
+use simpledb_common::{
+    native::{Mode, Published},
+    now_unix_ms,
+};
+use simpledb_storage::{
+    backup::{Manifest, Publication, Publisher, Seal},
+    engine::native::{Action, Frontier, ResultData},
+};
+use std::collections::BTreeMap;
+
+fn waiting() -> DbError {
+    crate::busy_err("global archive cut incomplete")
+}
+impl Cluster {
+    fn groups(&self) -> Vec<u64> {
+        self.spec.groups().skip(1).map(|g| g.id).collect()
+    }
+    async fn progress(&self) -> DbResult<BTreeMap<u64, Frontier>> {
+        stream::iter(self.groups())
+            .map(|g| async move {
+                match self.read_group(g, DataRead::Progress).await? {
+                    DataReply::Progress(_, f) => Ok((g, f)),
+                    _ => Err(waiting()),
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect()
+            .await
+    }
+    async fn close_round(&self, r: &Recovery, force: bool, term: u64) -> DbResult<Option<Closing>> {
+        if let Some(c) = r.closing.clone() {
+            return Ok(Some(c));
+        }
+        let root = r.active.as_ref().ok_or_else(waiting)?;
+        let cursors = self.progress().await?;
+        if cursors.values().any(|f| f.publication < root.sequence) {
+            self.activate_proof(root).await?;
+        }
+        if !force
+            && !cursors
+                .values()
+                .any(|c| c.last_business > c.protected_index)
+        {
+            return Ok(None);
+        }
+        let t = self.timestamp(Demand::default()).await?;
+        if t.barrier.term != term || root.round.checked_add(1) != Some(t.round) {
+            return Err(DbError::WriterFenced);
+        }
+        match self
+            .write_meta(MetaCommand::Close {
+                term,
+                round: t.round,
+                ts: t.first,
+            })
+            .await?
+        {
+            MetaReply::Recovery(r) => Ok(r.closing),
+            _ => Err(waiting()),
+        }
+    }
+    async fn fence_groups(&self, c: &Closing) -> DbResult<Closing> {
+        if !c.seals.is_empty() {
+            return Ok(c.clone());
+        }
+        let cut = &c.cut;
+        let ids = self.groups();
+        stream::iter(ids.clone())
+            .map(|g| async move {
+                match self.write_group(g, Action::Close(cut.clone())).await? {
+                    ResultData::Progress(f)
+                        if f.closing.as_ref() == Some(cut)
+                            || f.sealed.as_ref().is_some_and(|s| s.covers(cut, g)) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(waiting()),
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        // No more E prewrites can appear. Settle the union before sealing even
+        // the first group, including a missing primary or a delayed secondary.
+        let pending = stream::iter(ids.clone())
+            .map(|g| async move {
+                match self.read_group(g, DataRead::Unfinished).await? {
+                    DataReply::Unfinished(v) => Ok(v),
+                    _ => Err(waiting()),
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let jobs = pending
+            .into_iter()
+            .flatten()
+            .filter(|s| s.plan().round <= cut.round)
+            .map(|s| (s.plan().id, s))
+            .collect::<BTreeMap<_, _>>();
+        stream::iter(jobs.into_values())
+            .map(|s| async move { self.reconcile_transaction(s, now_unix_ms()).await })
+            .buffer_unordered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let seals = stream::iter(ids)
+            .map(|g| async move {
+                let ResultData::Progress(f) =
+                    self.write_group(g, Action::Seal(cut.clone())).await?
+                else {
+                    return Err(waiting());
+                };
+                let seal = f.sealed.filter(|s| s.covers(cut, g)).ok_or_else(waiting)?;
+                Ok((g, seal))
+            })
+            .buffer_unordered(16)
+            .try_collect::<BTreeMap<u64, Seal>>()
+            .await?;
+        self.recovery_op(RecoveryOp::Sealed {
+            round: cut.round,
+            seals,
+        })
+        .await?
+        .closing
+        .ok_or_else(waiting)
+    }
+    async fn upload_cut(&self, p: &Publisher, r: &Recovery, c: &Closing) -> DbResult<Publication> {
+        let (head, previous) = p.repo().latest().await?;
+        let tip = head.tip.clone().ok_or_else(waiting)?;
+        if head.publisher != p.authority() || head.owner != r.owner {
+            return Err(DbError::WriterFenced);
+        }
+        if previous.round == c.cut.round {
+            // CAS succeeded but the reply or the subsequent M acknowledgement was lost.
+            let proof = previous.proof(tip.digest);
+            return Ok(Publication {
+                proof,
+                head,
+                manifest: previous,
+            });
+        }
+        if r.active.as_ref() != Some(&previous.proof(tip.digest))
+            || previous.round.checked_add(1) != Some(c.cut.round)
+            || c.cut.groups.len() != c.seals.len()
+        {
+            return Err(DbError::WriterFenced);
+        }
+        let round = c.cut.round;
+        let prev = &previous.pieces;
+        let mut pieces = stream::iter(c.seals.clone())
+            .map(|(g, seal)| async move {
+                let q = DataRead::Archive {
+                    owner: r.owner.clone(),
+                    prior: prev[&g].clone(),
+                    seal: seal.clone(),
+                };
+                let DataReply::Captured(piece) = self.read_group(g, q).await? else {
+                    return Err(waiting());
+                };
+                if piece.position != seal.at || piece.lsn != seal.lsn || !seal.covers(&c.cut, g) {
+                    return Err(DbError::WriterFenced);
+                }
+                Ok((g, piece))
+            })
+            .buffer_unordered(8)
+            .try_collect::<BTreeMap<_, _>>()
+            .await?;
+        let peer = self.net.peer(META).ok_or_else(waiting)?;
+        let m = p
+            .repo()
+            .archive(&peer, &r.owner, round, &prev[&META], c.cut.at, 0)
+            .await?;
+        pieces.insert(META, m);
+        let manifest = Manifest {
+            owner: r.owner.clone(),
+            sequence: previous
+                .sequence
+                .checked_add(1)
+                .ok_or(DbError::WriterFenced)?,
+            parent: Some(tip),
+            round,
+            safe_ts: c.cut.timestamp,
+            base: false,
+            pieces,
+        };
+        if !peer.status().is_leader() || peer.status().term != p.authority().grant.term {
+            return Err(DbError::WriterFenced);
+        }
+        p.publish(manifest, r.limits).await
+    }
+    pub async fn publish_round(&self, force: bool) -> DbResult<Published> {
+        let _guard = self.backup.serial.lock().await;
+        let peer = self.net.peer(META).ok_or_else(waiting)?;
+        let status = peer.status();
+        if !status.is_leader() {
+            return Err(DbError::WriterFenced);
+        }
+        let r = self.recovery().await?;
+        let active = r.active.clone().ok_or_else(waiting)?;
+        let Some(c) = self.close_round(&r, force, status.term).await? else {
+            return Ok(active);
+        };
+        let closed = self.fence_groups(&c).await?;
+        let p = self
+            .backup
+            .publisher
+            .read()
+            .clone()
+            .filter(|p| p.authority().grant.term == status.term)
+            .ok_or_else(waiting)?;
+        let publication = self.upload_cut(&p, &r, &closed).await?;
+        let accepted = self
+            .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
+            .await?;
+        let proof = accepted.active.ok_or_else(waiting)?;
+        self.activate_proof(&proof).await?;
+        Ok(proof)
+    }
+    pub(super) async fn archive_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        if self.spec.dr.mode == Mode::Strict {
+            return;
+        }
+        let mut tick = crate::skip_interval(Duration::from_millis(self.spec.dr.interval_ms.max(5)));
+        loop {
+            tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tick.tick()=>{}}
+            if !self.net.peer(META).is_some_and(|p| p.status().is_leader())
+                || self.local_clock().is_err()
+            {
+                continue;
+            }
+            let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round(false)=>r};
+            if let Err(e) = outcome {
+                tracing::debug!(%e,"incremental publication pending")
+            }
+        }
+    }
+}

@@ -1,10 +1,12 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
 mod backup;
 mod clock;
+mod cut;
 mod data;
 mod ddl;
-pub use backup::{VerifiedBase, verify_baseline};
+mod replay;
 pub use clock::{ClockStats, Demand, Snapshot};
+pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;
 pub use data::{DataRead, DataReply};
 mod volume;
@@ -192,6 +194,8 @@ pub async fn start_with_store(
         tokio::spawn(cluster.clone().guard_readers(stop.clone())),
         tokio::spawn(cluster.clone().resume_changes(stop.clone())),
         tokio::spawn(cluster.clone().resolve_transactions(stop.clone())),
+        tokio::spawn(cluster.clone().archive_worker(stop.clone())),
+        tokio::spawn(cluster.clone().checkpoint_worker(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {

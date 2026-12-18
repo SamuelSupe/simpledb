@@ -1,0 +1,277 @@
+#[path = "../../simpledb-server/tests/support/native.rs"]
+mod support;
+use bytes::Bytes;
+use simpledb_common::{
+    DbError,
+    native::{META, Mode},
+};
+use simpledb_router::native::TxnRouter;
+use simpledb_server::native::{Cluster, DataRead, DataReply, replay_archive};
+use simpledb_storage::{StorageEngine, WriteOp};
+use std::{collections::BTreeMap, process::Command, time::Duration};
+use tokio::time::{sleep, timeout};
+
+struct Pause(u32);
+impl Pause {
+    fn suspend() -> Self {
+        let pid = std::env::var("SIMPLEDB_DISPOSABLE_MINIO_PID")
+            .expect("isolated MinIO child PID")
+            .parse::<u32>()
+            .unwrap();
+        assert!(pid > 1);
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        assert_eq!(exe.file_name().unwrap(), "minio");
+        assert!(
+            Command::new("kill")
+                .args(["-STOP", &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        Self(pid)
+    }
+}
+impl Drop for Pause {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+async fn write(
+    c: &TxnRouter,
+    id: u64,
+    k: &'static str,
+    v: Bytes,
+) -> simpledb_common::DbResult<u64> {
+    let snap = c.cluster.snapshot(0, None, false).await?;
+    let w = BTreeMap::from([(
+        id,
+        vec![WriteOp::Put {
+            key: k.into(),
+            value: v,
+        }],
+    )]);
+    let p = c.plan(&snap, 1, id, vec![id], &w)?;
+    Ok(c.commit(&p, w, Duration::from_secs(4))
+        .await?
+        .verdict
+        .commit
+        .unwrap())
+}
+async fn wait_round(c: &Cluster, round: u64) {
+    timeout(Duration::from_secs(25), async {
+        loop {
+            if let Ok(r) = c.recovery().await
+                && r.active.is_some_and(|p| p.round >= round)
+            {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "exclusively owns an isolated MinIO process"]
+async fn ordered_cut_stall_bounded_debt_and_diskless_replay() {
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| {
+        s.dr.interval_ms = 850;
+        s.dr.max_unprotected_bytes = 32 << 10;
+    })
+    .await;
+    let leader = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let router = TxnRouter::new(nodes[&2].cluster.clone());
+    let before = leader.recovery().await.unwrap();
+    let paused = Pause::suspend();
+    let a = write(&router, 2, "A", "first".into()).await.unwrap();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if leader
+                .recovery()
+                .await
+                .unwrap()
+                .closing
+                .is_some_and(|p| p.seals.len() == 3)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let b = write(&router, 3, "B", "later".into()).await.unwrap();
+    assert!(b > a);
+    let frozen = leader.recovery().await.unwrap();
+    assert_eq!(frozen.active, before.active);
+    assert_eq!(frozen.safe_ts, before.safe_ts);
+    assert!(matches!(
+        write(&router, 4, "big", vec![0; 40 << 10].into()).await,
+        Err(DbError::ServerBusy(_))
+    ));
+    let DataReply::Progress(_, f) = leader.read_group(3, DataRead::Progress).await.unwrap() else {
+        panic!()
+    };
+    assert!(f.debt > 0 && f.visible_lsn > f.protected_lsn);
+    drop(paused);
+    wait_round(&leader, 1).await;
+    let partial = replay_archive(s.clone()).await.unwrap();
+    let val = |id: u64| partial.groups[&id].view();
+    let first = val(2);
+    let second = val(3);
+    assert_eq!(
+        first.get_raw(b"A", first.limit()).await.unwrap().unwrap(),
+        "first"
+    );
+    if partial.manifest.round == 1 {
+        assert!(
+            second
+                .get_raw(b"B", second.limit())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    println!(
+        "first readable round={} A_lsn={} B_lsn={} bytes={}",
+        partial.manifest.round,
+        partial.groups[&2].cursor().lsn,
+        partial.groups[&3].cursor().lsn,
+        partial.replay_bytes
+    );
+    wait_round(&leader, 2).await;
+    let delta = replay_archive(s.clone()).await.unwrap();
+    assert!(delta.replay_bytes > 0);
+    assert_eq!(
+        delta.groups[&3]
+            .view()
+            .get_raw(b"B", b)
+            .await
+            .unwrap()
+            .unwrap(),
+        "later"
+    );
+    let baseline = leader.roll_base().await.unwrap();
+    let compact = replay_archive(s.clone()).await.unwrap();
+    assert!(compact.manifest.base && compact.replay_bytes == 0);
+    for n in nodes.values() {
+        n.cluster.compact_published().await.unwrap();
+    }
+    for (id, piece) in &compact.manifest.pieces {
+        let peer = leader.net.peer(*id).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while peer.status().snapshot < piece.position.index {
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(peer.status().snapshot, piece.position.index);
+    }
+    assert_eq!(baseline.through, delta.proof().unwrap().through);
+    let final_ts = write(&router, 4, "C", "tail".into()).await.unwrap();
+    wait_round(&leader, 3).await;
+    let final_r = leader.recovery().await.unwrap();
+    assert!(final_r.closing.is_none());
+    drop(router);
+    drop(leader);
+    for node in nodes.into_values() {
+        node.shutdown().await;
+    }
+    let mut restarted = BTreeMap::new();
+    for id in 1..=3 {
+        restarted.insert(
+            id,
+            simpledb_server::native::start(support::config(&s, &root, id, false))
+                .await
+                .unwrap(),
+        );
+    }
+    let probe = &restarted[&3].cluster;
+    wait_round(probe, 3).await;
+    timeout(Duration::from_secs(22), async {
+        loop {
+            if let Ok(DataReply::Point(Some((_, v)))) = probe
+                .read_group(
+                    4,
+                    DataRead::Point {
+                        key: "C".into(),
+                        ts: None,
+                    },
+                )
+                .await
+                && v == "tail"
+            {
+                break;
+            }
+            sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(probe.recovery().await.unwrap().active, final_r.active);
+    support::teardown(root, restarted).await;
+    let rebuilt = replay_archive(s.clone()).await.unwrap();
+    assert_eq!(rebuilt.proof().unwrap(), final_r.active.unwrap());
+    for (id, key, value) in [(2, "A", "first"), (3, "B", "later"), (4, "C", "tail")] {
+        let view = rebuilt.groups[&id].view();
+        assert_eq!(
+            view.get_raw(key.as_bytes(), view.limit().min(final_ts))
+                .await
+                .unwrap()
+                .unwrap(),
+            value
+        );
+    }
+    println!(
+        "diskless replay sequence={} round={} bytes={}",
+        rebuilt.head.sequence, rebuilt.manifest.round, rebuilt.replay_bytes
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires isolated MinIO"]
+async fn no_publication_if_an_idle_group_cannot_supply_a_witness() {
+    let (root, s, nodes) = support::real_cluster(Mode::Balanced).await;
+    let c = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let before = c.recovery().await.unwrap();
+    for id in [1, 2, 3] {
+        nodes[&id].cluster.net.peer(4).unwrap().shutdown().await;
+    }
+    let router = TxnRouter::new(c.clone());
+    write(&router, 2, "A", "fresh".into()).await.unwrap();
+    write(&router, 3, "B", "dependent".into()).await.unwrap();
+    assert!(
+        timeout(Duration::from_secs(10), c.publish_round(true))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let read = c.recovery().await.unwrap();
+    assert_eq!(read.active, before.active);
+    assert_eq!(read.safe_ts, before.safe_ts);
+    let rebuilt = replay_archive(s).await.unwrap();
+    assert_eq!(rebuilt.manifest.round, 0);
+    assert_eq!(
+        (
+            rebuilt.groups[&2].cursor().lsn,
+            rebuilt.groups[&3].cursor().lsn
+        ),
+        (0, 0)
+    );
+    drop(c);
+    drop(router);
+    support::teardown(root, nodes).await;
+}

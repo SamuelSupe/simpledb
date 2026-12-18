@@ -312,3 +312,53 @@ impl Storage for Disk {
         Snapshot::parse_from_bytes(&raw).map_err(other)
     }
 }
+
+/// Portable, ordered records. A replayed configuration record is a progress
+/// marker, never an instruction to reinstate voting rights in another generation.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Record {
+    pub index: u64,
+    pub term: u64,
+    pub kind: RecordKind,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub enum RecordKind {
+    Noop,
+    Membership(Vec<u8>),
+    Command(Vec<u8>),
+}
+impl Journal {
+    pub(crate) fn range(&self, id: u64, from: u64, through: u64) -> DbResult<Vec<Record>> {
+        use raft::eraftpb::EntryType;
+        let end = through
+            .checked_add(1)
+            .ok_or_else(|| fault("unbounded interval"))?;
+        if from == 0 || from > end {
+            return Err(fault("invalid archive interval"));
+        }
+        let mut entries = Vec::new();
+        self.0
+            .fetch_entries_to::<Entries>(id, from, end, Some(4 << 20), &mut entries)
+            .map_err(fault)?;
+        if entries.is_empty()
+            || entries
+                .iter()
+                .enumerate()
+                .any(|(n, e)| e.index != from + n as u64 || e.term == 0 || e.index > through)
+        {
+            return Err(fault("gap in archived log range"));
+        }
+        Ok(entries
+            .into_iter()
+            .map(|e| Record {
+                index: e.index,
+                term: e.term,
+                kind: match e.get_entry_type() {
+                    EntryType::EntryNormal if e.data.is_empty() => RecordKind::Noop,
+                    EntryType::EntryNormal => RecordKind::Command(e.data.into()),
+                    _ => RecordKind::Membership(e.data.into()),
+                },
+            })
+            .collect())
+    }
+}

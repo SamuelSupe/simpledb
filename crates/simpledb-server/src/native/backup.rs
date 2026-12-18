@@ -1,30 +1,29 @@
 use super::*;
 use futures::{StreamExt, TryStreamExt, stream};
 use parking_lot::RwLock;
-use serde::Serialize;
 use simpledb_catalog::native::recovery::{Prepared, Recovery, RecoveryOp};
 use simpledb_common::{
-    config::{ObjectStoreConfig, StorageConfig},
-    native::{Identity, Published},
+    native::Published,
     timestamp::{GlobalTs, TSO_MAX_PHYSICAL_MS},
 };
-use simpledb_consensus::StateMachine;
 use simpledb_storage::{
     ObjectStoreClient,
     backup::{Limits, Manifest, Piece, Publication, Publisher, Repository},
-    engine::native::{Action, DataMachine},
+    engine::native::Action,
 };
 use std::collections::BTreeMap;
 
 pub(super) struct Backup {
     pub repo: Repository,
-    publisher: RwLock<Option<Publisher>>,
+    pub(super) publisher: RwLock<Option<Publisher>>,
+    pub(super) serial: tokio::sync::Mutex<()>,
 }
 impl Backup {
     pub fn new(spec: Arc<ClusterSpec>, store: ObjectStoreClient) -> Self {
         Self {
             repo: Repository::new(spec, store),
             publisher: Default::default(),
+            serial: Default::default(),
         }
     }
 }
@@ -177,7 +176,7 @@ impl Cluster {
         };
         p.publish(base, limits).await
     }
-    async fn activate_proof(&self, proof: &Published) -> DbResult<()> {
+    pub(super) async fn activate_proof(&self, proof: &Published) -> DbResult<()> {
         for g in self.spec.groups().skip(1).collect::<Vec<_>>() {
             let DataReply::Progress(_, state) = self.read_group(g.id, DataRead::Progress).await?
             else {
@@ -309,50 +308,4 @@ impl Cluster {
             }
         }
     }
-}
-#[derive(Serialize)]
-pub struct VerifiedBase {
-    pub identity: Identity,
-    pub sequence: u64,
-    pub positions: BTreeMap<u64, u64>,
-    pub limits: Limits,
-}
-/// Caller supplies the bootstrap manifest and S3 credentials only. Reconstruct isolated
-/// state machines and check activation, content addresses and the physical LSM prefix.
-pub async fn verify_baseline(spec: Arc<ClusterSpec>) -> DbResult<VerifiedBase> {
-    let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
-    let store = ObjectStoreClient::new(&cfg)?;
-    let repo = Repository::new(spec.clone(), store.clone());
-    let (head, manifest) = repo.latest().await?;
-    if !manifest.base {
-        return Err(crate::cor_err("tip requires incremental replay"));
-    }
-    let meta = MetaMachine::new(spec.clone());
-    let piece = &manifest.pieces[&META];
-    meta.restore(piece.position, &repo.get(&piece.content).await?)
-        .await?;
-    let MetaReply::Recovery(restored) = meta.query(&MetaQuery::Recovery)? else {
-        return Err(not_ready());
-    };
-    if restored.owner != head.owner || restored.ready.is_none() {
-        return Err(crate::cor_err("unrecognized recovery owner"));
-    }
-    let mut positions = BTreeMap::from([(META, piece.position.index)]);
-    for g in spec.groups().skip(1).collect::<Vec<_>>() {
-        let id = g.id;
-        let piece = &manifest.pieces[&id];
-        let d = DataMachine::new(&spec, g, StorageConfig::default(), store.clone(), None).await?;
-        d.restore(piece.position, &repo.get(&piece.content).await?)
-            .await?;
-        if d.cursor().lsn != piece.lsn || d.cursor().activated != restored.ready {
-            return Err(crate::cor_err("incomplete recovery base"));
-        }
-        positions.insert(id, piece.position.index);
-    }
-    Ok(VerifiedBase {
-        identity: head.owner.identity,
-        sequence: head.sequence,
-        positions,
-        limits: head.limits,
-    })
 }

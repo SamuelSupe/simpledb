@@ -55,6 +55,8 @@ pub enum Action {
     },
     Install(Install),
     Protect(Published),
+    Close(crate::backup::Cut),
+    Seal(crate::backup::Cut),
     Retire(ObjectVersion),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,6 +71,9 @@ pub struct Frontier {
     pub initialized: Option<Position>,
     pub activated: Option<Position>,
     pub last_changed: u64,
+    pub last_business: u64,
+    pub closing: Option<crate::backup::Cut>,
+    pub sealed: Option<crate::backup::Seal>,
     pub lsn: u64,
     pub timestamp: u64,
     pub visible_lsn: u64,
@@ -166,6 +171,25 @@ impl DataMachine {
     pub fn group(&self) -> &Group {
         &self.group
     }
+    pub fn accepts_writes(&self, bytes: u64) -> bool {
+        let a = self.active.read();
+        let physical = a
+            .core
+            .state
+            .read()
+            .all_mems()
+            .map(|v| v.approx_size() as u64)
+            .sum::<u64>();
+        let reserved = if self.mode == Mode::Strict {
+            a.state.cursor.debt
+        } else {
+            0
+        };
+        physical.saturating_add(reserved).saturating_add(bytes)
+            <= (a.core.cfg.memtable_size_bytes as u64)
+                .saturating_mul(3)
+                .max(32 << 20)
+    }
     pub fn cursor(&self) -> Frontier {
         self.active.read().state.cursor.clone()
     }
@@ -189,6 +213,33 @@ impl DataMachine {
     }
     pub fn manifest(&self) -> Arc<Mf> {
         self.active.read().core.state.read().2.clone()
+    }
+    pub async fn verify_files(&self) -> R<()> {
+        let store = self.active.read().core.store.clone();
+        for file in self.objects() {
+            let data = store
+                .get(&file.path)
+                .await?
+                .ok_or_else(|| cor("missing referenced SST"))?;
+            file.check(&data)?;
+        }
+        Ok(())
+    }
+    /// Only used on an isolated M/D reconstruction. No log position is minted.
+    pub fn expose_restored(&self, proof: &Published) -> R<()> {
+        let mut g = self.active.write();
+        let Active { core, state } = &mut *g;
+        let cur = &state.cursor;
+        let through = *proof.through.get(&self.group.uuid).ok_or(E::WriterFenced)?;
+        if proof.identity != self.identity
+            || proof.sequence < cur.publication
+            || through < cur.last_changed
+            || through < cur.protected_index
+        {
+            return Err(E::WriterFenced);
+        }
+        expose(core, state, proof, through);
+        Ok(())
     }
     pub fn objects(&self) -> Vec<ObjectVersion> {
         self.active.read().state.objects.values().cloned().collect()
@@ -251,6 +302,44 @@ impl DataMachine {
                 core.lock_table.set_persisted_read_ts_floor(cur.read_floor);
                 cur.last_changed = at.index;
             }
+            Action::Close(cut) | Action::Seal(cut)
+                if cur
+                    .sealed
+                    .as_ref()
+                    .is_some_and(|s| s.covers(&cut, self.group.id)) => {}
+            Action::Close(cut) => {
+                if cut.identity != self.identity
+                    || cut.at.group != self.meta
+                    || cut.at.index == 0
+                    || cut.at.term == 0
+                    || cut.groups.get(&self.group.id) != Some(&self.group.uuid)
+                    || cut.round != cur.round
+                    || cut.schema != cur.schema
+                    || cur.activated.is_none()
+                    || cur.closing.as_ref().is_some_and(|c| *c != cut)
+                {
+                    return Err(E::WriterFenced);
+                }
+                if cur.closing.is_none() {
+                    cur.closing = Some(cut);
+                    cur.last_changed = at.index
+                }
+            }
+            Action::Seal(cut) => {
+                if cur.closing.as_ref() != Some(&cut) || state.transactions.unresolved() {
+                    return Err(E::ServerBusy("unsettled recovery round".into()));
+                }
+                cur.round = cur.round.checked_add(1).ok_or(E::WriterFenced)?;
+                cur.sealed = Some(crate::backup::Seal {
+                    bytes: cur.debt,
+                    at,
+                    lsn: cur.lsn,
+                    round: cut.round,
+                    authority: cut.at,
+                });
+                cur.closing = None;
+                cur.last_changed = at.index;
+            }
             Action::Transaction(step) => {
                 let result = self.transaction(state, core, at, *step)?;
                 return Ok(ResultData::Transaction(Box::new(result)));
@@ -270,7 +359,13 @@ impl DataMachine {
                         "safe point blocked by unresolved locks".into(),
                     ));
                 }
+                if cur.closing.is_some() {
+                    return Err(E::ServerBusy("round closing".into()));
+                }
                 let witness = state.gates.apply(self.meta, cur, at, b, d)?;
+                if witness.position == at {
+                    cur.last_business = at.index;
+                }
                 core.atoms[A_GC_SP].store(cur.gc, REL);
                 return Ok(ResultData::Witness(witness));
             }
@@ -296,6 +391,7 @@ impl DataMachine {
                     || b.writes.is_empty()
                     || b.epoch != cur.epoch
                     || b.schema != cur.schema
+                    || cur.closing.is_some()
                     || b.round != cur.round
                     || b.expected_lsn != cur.lsn
                     || b.timestamp <= cur.timestamp
@@ -330,21 +426,7 @@ impl DataMachine {
                 {
                     return Err(reject("obsolete or inconsistent backup proof"));
                 }
-                while state
-                    .pending
-                    .first_key_value()
-                    .is_some_and(|(i, _)| *i <= through)
-                {
-                    let (_, p) = state.pending.pop_first().unwrap();
-                    if let Some(seg) = p.held {
-                        make_visible(core, cur, &seg);
-                    }
-                    cur.debt = cur.debt.saturating_sub(p.bytes);
-                    cur.protected_lsn = p.lsn;
-                }
-                state.transactions.published(through);
-                cur.protected_index = through;
-                cur.publication = root.sequence;
+                expose(core, state, &root, through);
             }
             Action::Freeze { through } => {
                 if state.transactions.busy()
@@ -423,6 +505,7 @@ impl DataMachine {
             timestamp: b.timestamp,
         };
         cur.last_changed = at.index;
+        cur.last_business = at.index;
         cur.lsn = lsn;
         cur.timestamp = cur.timestamp.max(b.timestamp);
         cur.debt = cur.debt.saturating_add(bytes);
@@ -446,6 +529,24 @@ impl DataMachine {
     }
 }
 
+fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
+    let cur = &mut state.cursor;
+    while state
+        .pending
+        .first_key_value()
+        .is_some_and(|(i, _)| *i <= through)
+    {
+        let (_, p) = state.pending.pop_first().unwrap();
+        if let Some(seg) = p.held {
+            make_visible(core, cur, &seg);
+        }
+        cur.debt = cur.debt.saturating_sub(p.bytes);
+        cur.protected_lsn = p.lsn;
+    }
+    state.transactions.published(through);
+    cur.protected_index = through;
+    cur.publication = root.sequence;
+}
 fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
     stage_wal_lock_puts(&core.lock_table, seg);
     let (cluster, tenants, tables) = apply_wal_ops(&core.state.read().0, seg);

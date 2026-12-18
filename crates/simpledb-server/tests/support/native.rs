@@ -38,6 +38,12 @@ pub fn config(spec: &Arc<ClusterSpec>, root: &Path, node: u64, bootstrap: bool) 
 pub async fn real_cluster(
     mode: simpledb_common::native::Mode,
 ) -> (std::path::PathBuf, Arc<ClusterSpec>, BTreeMap<u64, Running>) {
+    configured(mode, |_| {}).await
+}
+pub async fn configured(
+    mode: simpledb_common::native::Mode,
+    configure: impl FnOnce(&mut ClusterSpec),
+) -> (std::path::PathBuf, Arc<ClusterSpec>, BTreeMap<u64, Running>) {
     let mut s = (*spec()).clone();
     s.nodes.truncate(3);
     s.dr.mode = mode;
@@ -46,6 +52,7 @@ pub async fn real_cluster(
         std::env::var("SIMPLEDB_TEST_S3").unwrap(),
         Uuid::new_v4()
     );
+    configure(&mut s);
     let s = Arc::new(s);
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
     let mut nodes = BTreeMap::new();

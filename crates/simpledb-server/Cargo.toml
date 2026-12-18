@@ -16,6 +16,7 @@ bincode.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
+fs2 = "0.4"
 futures.workspace = true
 hex.workspace = true
 hyper.workspace = true

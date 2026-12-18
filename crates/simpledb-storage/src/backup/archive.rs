@@ -1,0 +1,209 @@
+//! Portable log ranges. Every physical Raft index is accounted for, including
+//! no-ops and membership records. No Raft voting state is imported by replay.
+use super::*;
+use simpledb_consensus::{Peer, Record, RecordKind, StateMachine};
+const MAGIC: [u8; 4] = *b"SDA1";
+const MAX_BLOCK: usize = 48 << 20;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Delta {
+    magic: [u8; 4],
+    owner: Owner,
+    round: u64,
+    prior: Blob,
+    from: Position,
+    through: Position,
+    lsn: u64,
+    chunks: Vec<Blob>,
+}
+#[derive(Serialize, Deserialize)]
+struct Block {
+    group: Uuid,
+    previous: Blob,
+    entries: Vec<Record>,
+}
+fn pack(block: Block) -> R<B> {
+    let raw = encode(&block)?;
+    if raw.len() > MAX_BLOCK {
+        return Err(cor("archive block above maximum"));
+    }
+    Ok(lz4_flex::compress_prepend_size(&raw).into())
+}
+fn unpack(buf: B) -> R<Block> {
+    if buf.len() < 4 || u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize > MAX_BLOCK {
+        return Err(cor("archive block length"));
+    }
+    decode(&lz4_flex::decompress_size_prepended(&buf).map_err(cor)?)
+}
+impl Repository {
+    pub async fn archive(
+        &self,
+        peer: &Peer,
+        owner: &Owner,
+        round: u64,
+        prev: &Piece,
+        through: Position,
+        lsn: u64,
+    ) -> R<Piece> {
+        let from = prev.position;
+        if round == 0
+            || through.group != from.group
+            || through.index <= from.index
+            || through.term < from.term
+            || lsn < prev.lsn
+            || !self
+                .spec
+                .groups()
+                .any(|g| g.uuid == from.group && g.id == peer.status().group)
+        {
+            return Err(cor("invalid sealed interval"));
+        }
+        let mut delta = Delta {
+            magic: MAGIC,
+            owner: owner.clone(),
+            round,
+            prior: prev.content.clone(),
+            from,
+            through,
+            lsn,
+            chunks: Vec::new(),
+        };
+        let mut index = from.index;
+        let mut term = from.term;
+        let mut previous = prev.content.clone();
+        while index < through.index {
+            let entries = peer.log_range(index + 1, through.index).await?;
+            for e in &entries {
+                if e.term < term || e.index != index + 1 {
+                    return Err(cor("non-contiguous local archive"));
+                }
+                index = e.index;
+                term = e.term;
+            }
+            let bytes = tokio::task::spawn_blocking(move || {
+                pack(Block {
+                    group: through.group,
+                    previous,
+                    entries,
+                })
+            })
+            .await
+            .map_err(int_err)??;
+            previous = self.put(bytes).await?;
+            delta.chunks.push(previous.clone());
+        }
+        if term != through.term {
+            return Err(cor("sealed term changed"));
+        }
+        let content = self.put(encode(&delta)?).await?;
+        Ok(Piece {
+            position: through,
+            first: from.index + 1,
+            content,
+            lsn,
+        })
+    }
+    /// Fetch, authenticate and replay one complete interval. The caller stages
+    /// into an isolated machine and discards it on any failure.
+    pub async fn replay(
+        &self,
+        owner: &Owner,
+        round: u64,
+        prev: &Piece,
+        piece: &Piece,
+        machine: &dyn StateMachine,
+    ) -> R<u64> {
+        let d: Delta = decode(&self.get(&piece.content).await?)?;
+        if d.magic != MAGIC
+            || d.owner != *owner
+            || d.round != round
+            || d.prior != prev.content
+            || d.from != prev.position
+            || d.through != piece.position
+            || d.through.group != d.from.group
+            || d.lsn != piece.lsn
+            || d.lsn < prev.lsn
+            || d.chunks.is_empty()
+            || d.from.index.checked_add(1) != Some(piece.first)
+        {
+            return Err(cor("mismatched archive ancestry"));
+        }
+        let mut previous = d.prior;
+        let mut at = d.from;
+        let mut bytes = 0;
+        for blob in d.chunks {
+            let data = self.get(&blob).await?;
+            bytes += blob.bytes;
+            let block = tokio::task::spawn_blocking(move || unpack(data))
+                .await
+                .map_err(int_err)??;
+            if block.previous != previous || block.group != at.group || block.entries.is_empty() {
+                return Err(cor("broken block chain"));
+            }
+            for e in block.entries {
+                if at.index.checked_add(1) != Some(e.index)
+                    || e.term < at.term
+                    || e.index > d.through.index
+                {
+                    return Err(cor("gap or order inversion in Raft prefix"));
+                }
+                at.index = e.index;
+                at.term = e.term;
+                match e.kind {
+                    RecordKind::Command(data) if !data.is_empty() => {
+                        machine.apply(at, &data).await?;
+                    }
+                    RecordKind::Noop => {}
+                    RecordKind::Membership(bytes) if !bytes.is_empty() => {}
+                    _ => return Err(cor("empty archive command")),
+                }
+            }
+            previous = blob;
+        }
+        if at != d.through {
+            return Err(cor("incomplete sealed archive"));
+        }
+        Ok(bytes)
+    }
+    pub async fn chain(&self, head: &Head) -> R<Vec<Manifest>> {
+        let mut tip = head
+            .tip
+            .clone()
+            .ok_or_else(|| cor("no committed recovery point"))?;
+        let mut sequence = head.sequence;
+        let mut all = Vec::new();
+        loop {
+            let m = self.get_manifest(&tip, &head.owner).await?;
+            if m.sequence != sequence || m.safe_ts >= head.limits.timestamp {
+                return Err(cor("broken manifest sequence"));
+            }
+            let base = m.base;
+            if !base {
+                tip = m
+                    .parent
+                    .clone()
+                    .ok_or_else(|| cor("missing previous manifest"))?;
+                sequence = sequence
+                    .checked_sub(1)
+                    .ok_or_else(|| cor("invalid manifest sequence"))?;
+            }
+            all.push(m);
+            if base {
+                break;
+            }
+        }
+        all.reverse();
+        for pair in all.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.round.checked_add(1) != Some(b.round)
+                || b.safe_ts <= a.safe_ts
+                || a.pieces
+                    .iter()
+                    .any(|(id, p)| p.position.index.checked_add(1) != Some(b.pieces[id].first))
+            {
+                return Err(cor("non-contiguous global recovery rounds"));
+            }
+        }
+        Ok(all)
+    }
+}

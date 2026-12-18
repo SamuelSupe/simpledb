@@ -24,6 +24,7 @@ struct Slot {
     machine: Arc<DataMachine>,
     serial: Mutex<u64>,
     flush: Mutex<()>,
+    upload: Mutex<Option<simpledb_storage::backup::Piece>>,
 }
 pub(super) struct Data {
     pool: OnceCell<Pool>,
@@ -35,12 +36,20 @@ pub(super) struct Data {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataRead {
     Capture,
+    Archive {
+        prior: simpledb_storage::backup::Piece,
+        owner: simpledb_storage::backup::Owner,
+        seal: simpledb_storage::backup::Seal,
+    },
     Barrier(Access),
     Progress,
     Resolve(Uuid),
     Transaction(Uuid),
     Unfinished,
-    Point { key: Bytes, ts: Option<u64> },
+    Point {
+        key: Bytes,
+        ts: Option<u64>,
+    },
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
@@ -106,6 +115,34 @@ impl Cluster {
         {
             slot.machine.check_write(b.timestamp)?;
         }
+        let incoming = match &action {
+            Action::Transaction(s) => match &**s {
+                simpledb_storage::engine::native::transaction::Step::Start {
+                    plan, writes, ..
+                } if slot.machine.transaction_status(plan.id).is_none() => Some(writes),
+                _ => None,
+            },
+            Action::Batch(b) if slot.machine.receipt(b.request).is_none() => Some(&b.writes),
+            _ => None,
+        };
+        if let Some(ops) = incoming {
+            let incoming = ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
+            let debt = self
+                .data
+                .slots
+                .read()
+                .values()
+                .fold(0u64, |a, s| a.saturating_add(s.machine.cursor().debt));
+            if incoming.saturating_add(debt) > self.spec.dr.max_unprotected_bytes
+                || fs2::available_space(&self.volume.path).map_err(crate::sto_err)?
+                    < self.spec.dr.reserve_disk_bytes.saturating_add(incoming)
+                || !slot.machine.accepts_writes(incoming)
+            {
+                return Err(crate::busy_err(
+                    "local backup, disk or flush capacity exhausted",
+                ));
+            }
+        }
         if let Action::Transaction(step) = &mut action {
             slot.machine.validate_transaction(step).await?;
         }
@@ -160,6 +197,30 @@ impl Cluster {
         let machine = self.local_machine(id)?;
         let at = peer.read_index().await?;
         let reply = match q {
+            DataRead::Archive { prior, owner, seal } => {
+                if machine.cursor().sealed.as_ref() != Some(seal)
+                    || owner.identity != self.spec.identity
+                {
+                    return Err(DbError::WriterFenced);
+                }
+                let slot = self.data.local(id)?;
+                let mut cache = slot.upload.lock().await;
+                let piece = if let Some(p) = cache
+                    .as_ref()
+                    .filter(|p| p.position == seal.at && p.first == prior.position.index + 1)
+                {
+                    p.clone()
+                } else {
+                    let piece = self
+                        .backup
+                        .repo
+                        .archive(peer, owner, seal.round, prior, seal.at, seal.lsn)
+                        .await?;
+                    *cache = Some(piece.clone());
+                    piece
+                };
+                DataReply::Captured(piece)
+            }
             DataRead::Capture => {
                 let snapshot = peer.capture().await?;
                 let cursor = machine.cursor();
@@ -265,6 +326,7 @@ impl Cluster {
                 machine,
                 serial: Mutex::new(0),
                 flush: Mutex::new(()),
+                upload: Mutex::new(None),
             }),
         );
         Ok(())

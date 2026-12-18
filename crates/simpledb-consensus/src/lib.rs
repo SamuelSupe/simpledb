@@ -7,7 +7,7 @@ mod tests;
 pub use pool::Pool;
 pub mod transport;
 
-pub use disk::Journal;
+pub use disk::{Journal, Record, RecordKind};
 pub use driver::Peer;
 pub use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Message,

@@ -164,6 +164,9 @@ impl Cluster {
                 ..Default::default()
             })
             .await?;
+        if p.round != t.round {
+            return Err(crate::busy_err("transaction round closed before decision"));
+        }
         let ts = p.guard.next_commit(t.first)?;
         let step = Step::Decide {
             plan: p.clone(),

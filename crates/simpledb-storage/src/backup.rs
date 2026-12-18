@@ -6,7 +6,35 @@ use sha2::{Digest, Sha256};
 use simpledb_common::native::{ClusterSpec, Identity, Mode, Position, Published};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+pub mod archive;
 mod publish;
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Cut {
+    pub identity: Identity,
+    pub at: Position,
+    pub round: u64,
+    pub timestamp: u64,
+    pub layout: u64,
+    pub schema: u64,
+    pub groups: BTreeMap<u64, Uuid>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Seal {
+    pub bytes: u64,
+    pub at: Position,
+    pub lsn: u64,
+    pub round: u64,
+    pub authority: Position,
+}
+impl Seal {
+    pub fn covers(&self, c: &Cut, group: u64) -> bool {
+        self.round == c.round
+            && self.authority == c.at
+            && self.at.index > 0
+            && self.at.term > 0
+            && c.groups.get(&group) == Some(&self.at.group)
+    }
+}
 pub use publish::{Publication, Publisher};
 #[cfg(test)]
 mod tests;
