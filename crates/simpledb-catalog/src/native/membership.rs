@@ -4,6 +4,8 @@
 use super::*;
 use simpledb_common::native::Placement as Policy;
 use std::collections::BTreeSet;
+mod balance;
+pub use balance::{Automation, Balance, Control, Election, Reason, Switch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
@@ -28,13 +30,18 @@ pub enum Intent {
     Join(Node),
     Drain(u64),
     Repair(Repair),
+    Balance(Balance),
 }
 impl Intent {
+    pub fn automatic_move(&self) -> bool {
+        matches!(self, Self::Repair(_)) || matches!(self,Self::Balance(p) if !p.transfer())
+    }
     pub fn node(&self) -> u64 {
         match self {
             Self::Join(n) => n.id,
             Self::Drain(n) => *n,
             Self::Repair(r) => r.source,
+            Self::Balance(p) => p.source,
         }
     }
 }
@@ -73,6 +80,8 @@ impl Move {
 pub enum Phase {
     Joining,
     Draining,
+    Transferring,
+    Inconclusive,
     Adding,
     Catching(Position),
     Promoting,
@@ -106,6 +115,7 @@ pub struct Job {
     pub cancel: bool,
     pub unavailable: Option<u64>,
     pub stop: Option<Stop>,
+    pub election: Option<Election>,
     pub finished: Option<Position>,
 }
 impl Job {
@@ -131,6 +141,7 @@ impl Job {
 pub struct Fleet {
     pub revision: u64,
     pub repairs: u64,
+    pub control: Control,
     pub last_repair: Option<Uuid>,
     /// Tickets for replacement must never reuse a disk known to have lost a log.
     pub failed_stores: BTreeSet<Uuid>,
@@ -144,6 +155,7 @@ impl Fleet {
         Self {
             revision: 1,
             repairs: 0,
+            control: Default::default(),
             last_repair: None,
             failed_stores: Default::default(),
             next_peer: spec
@@ -179,6 +191,7 @@ pub enum Command {
         job: Uuid,
         revision: u64,
         evidence: Evidence,
+        observed_ms: u64,
     },
     Unavailable {
         job: Uuid,
@@ -197,6 +210,7 @@ pub enum Command {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Evidence {
     Ready,
+    Election(Election),
     Learner(Position),
     CaughtUp,
     EnteredJoint,
@@ -303,7 +317,11 @@ impl Directory {
                 check.validate()?;
                 Phase::Joining
             }
+            Intent::Balance(plan) => plan.check(self, spec, r, at)?,
             Intent::Repair(f) => {
+                if self.fleet.control.paused.contains(&Automation::Repair) {
+                    return Err(busy("automatic repair paused"));
+                }
                 let p = self.placements.get(&f.group).ok_or(DbError::WriterFenced)?;
                 let voters = p
                     .peers
@@ -355,7 +373,9 @@ impl Directory {
             if matches!(&req.intent, Intent::Join(_)) && r.degraded {
                 break;
             }
-            if matches!(&req.intent,Intent::Repair(f) if f.group!=group) {
+            if matches!(&req.intent,Intent::Balance(p) if p.transfer() || p.group!=group)
+                || matches!(&req.intent,Intent::Repair(f) if f.group!=group)
+            {
                 continue;
             }
             let before = &self.placements[&group].peers;
@@ -378,6 +398,7 @@ impl Directory {
                             continue;
                         }
                         Intent::Drain(n) if source != *n || target == *n => continue,
+                        Intent::Balance(p) if from != p.from || target != p.target => continue,
                         Intent::Repair(f) if from != f.peer => continue,
                         _ => {}
                     }
@@ -386,6 +407,11 @@ impl Directory {
                     let Ok(coverage) = zones(spec.placement, &nodes, &peers, group == META) else {
                         continue;
                     };
+                    if let Intent::Balance(p) = &req.intent
+                        && (coverage < existing || p.reason == Reason::Zone && coverage == existing)
+                    {
+                        continue;
+                    }
                     let total = reserved
                         .get(&target)
                         .copied()
@@ -416,7 +442,7 @@ impl Directory {
             let Some((std::cmp::Reverse(zones), _, _, target, source, from)) =
                 choices.first().copied()
             else {
-                if matches!(req.intent, Intent::Repair(_)) {
+                if req.intent.automatic_move() {
                     return Err(busy(
                         "no healthy target meeting host, zone, role and disk reservations",
                     ));
@@ -462,6 +488,7 @@ impl Directory {
             cancel: false,
             unavailable: None,
             stop: None,
+            election: None,
             finished: None,
         })
     }
@@ -501,6 +528,7 @@ impl Image {
         }
         // Do not expose half of a rejected transition, including reservations.
         let mut d = self.layout.clone();
+        let mut observed_ms = 0;
         let mut job = match cmd {
             Command::Submit(req, r) => {
                 let j = d.plan(spec, &req, &r, at)?;
@@ -518,7 +546,9 @@ impl Image {
                 job,
                 revision,
                 evidence,
+                observed_ms: now,
             } => {
+                observed_ms = now;
                 let mut j = d.take(job, revision)?;
                 d.advance(spec, at, &mut j, evidence)?;
                 j
@@ -533,7 +563,7 @@ impl Image {
                 cause,
             } => {
                 let mut j = d.take(job, revision)?;
-                if !matches!(j.request.intent, Intent::Repair(_))
+                if !j.request.intent.automatic_move()
                     || j.unavailable.is_some()
                     || term != at.term
                     || observations < 3
@@ -545,12 +575,20 @@ impl Image {
                 }
                 let m = j.current().cloned().ok_or(DbError::WriterFenced)?;
                 let node = match j.phase {
-                    Phase::Adding | Phase::Catching(_) | Phase::Promoting if peer == m.to => {
+                    Phase::Adding | Phase::Catching(_) | Phase::Promoting
+                        if peer == m.to
+                            || matches!(j.request.intent, Intent::Balance(_))
+                                && m.before.contains_key(&peer) =>
+                    {
                         // Never assume that a timed out promotion did not commit.
                         // A leader will either finish the joint or fence the old learner.
                         j.cancel = true;
                         j.phase = Phase::Cancelling;
-                        m.target
+                        if peer == m.to {
+                            m.target
+                        } else {
+                            m.before[&peer]
+                        }
                     }
                     Phase::Verifying => {
                         let node = *m.after().get(&peer).ok_or(DbError::WriterFenced)?;
@@ -587,6 +625,9 @@ impl Image {
             d.fleet.current = Some(job);
         } else {
             job.reserved.clear();
+            d.fleet
+                .control
+                .finish(&job, observed_ms, spec.scheduling.cooldown_ms);
             if matches!(job.request.intent, Intent::Repair(_)) && !job.completed.is_empty() {
                 if job.phase == Phase::Completed {
                     d.fleet.repairs = d.fleet.repairs.saturating_add(1);
@@ -633,6 +674,9 @@ impl Directory {
             Ok(())
         };
         j.phase = match (j.phase, evidence) {
+            (Phase::Transferring, Evidence::Election(result)) => {
+                self.election(spec, j, at, result)?
+            }
             (Phase::Joining | Phase::Draining, Evidence::Ready) => {
                 if cur.is_some() {
                     Phase::Adding
@@ -646,7 +690,7 @@ impl Directory {
             }
             (Phase::Catching(_), Evidence::CaughtUp) => Phase::Promoting,
             (Phase::Promoting | Phase::Cancelling, Evidence::EnteredJoint) => {
-                if matches!(j.request.intent, Intent::Repair(_)) {
+                if j.request.intent.automatic_move() {
                     j.cancel = false;
                 }
                 Phase::Joint
@@ -659,6 +703,7 @@ impl Directory {
                 zones(spec.placement, &self.nodes, &peers, m.group == META)?;
                 self.placements.get_mut(&m.group).unwrap().peers = peers;
                 self.fleet.invalid_peers.insert((m.group, m.from));
+                self.fleet.control.verified_leaders.remove(&m.group);
                 let held = j.reserved.get_mut(&m.target).ok_or(DbError::WriterFenced)?;
                 *held = held.checked_sub(m.bytes).ok_or(DbError::WriterFenced)?;
                 j.completed.push(pos);
@@ -677,7 +722,7 @@ impl Directory {
             (Phase::Finalizing, Evidence::Finished(instance)) => {
                 j.finished = Some(at);
                 if j.unavailable.is_some() {
-                    if !matches!(j.request.intent, Intent::Repair(_)) || j.completed.len() != 1 {
+                    if !j.request.intent.automatic_move() || j.completed.len() != 1 {
                         return Err(DbError::WriterFenced);
                     }
                     j.phase = Phase::Degraded;
@@ -723,7 +768,7 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (ClusterSpec, Image, Position, Request, Resources) {
+    pub(super) fn fixture() -> (ClusterSpec, Image, Position, Request, Resources) {
         let mut spec = ClusterSpec::parse(include_bytes!(
             "../../../../deploy/native/cluster.example.json"
         ))
@@ -891,6 +936,7 @@ mod tests {
                     Some(evidence) => Command::Advance {
                         job: id,
                         revision,
+                        observed_ms: 100,
                         evidence,
                     },
                 };

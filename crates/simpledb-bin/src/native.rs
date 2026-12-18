@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use simpledb_catalog::native::membership::{Intent, Request};
+use simpledb_catalog::native::membership::{Automation, Intent, Request, Switch};
 use simpledb_common::{config::TlsConfig, native::ClusterSpec};
 use simpledb_server::native::{
     self,
@@ -99,8 +99,28 @@ impl Operation {
         }
     }
 }
+#[derive(Args)]
+struct PolicyChange {
+    /// repair, replica or leader
+    #[arg(long)]
+    kind: Automation,
+    #[arg(long)]
+    revision: u64,
+}
+impl PolicyChange {
+    fn set(self, paused: bool) -> Administration {
+        Administration::SetAutomation(Switch {
+            revision: self.revision,
+            kind: self.kind,
+            paused,
+        })
+    }
+}
 #[derive(Subcommand)]
 enum Membership {
+    /// Stop scheduling new work of one kind. In-flight operations finish safely.
+    Pause(PolicyChange),
+    Resume(PolicyChange),
     Status {
         #[arg(long)]
         job_id: Option<uuid::Uuid>,
@@ -187,6 +207,8 @@ async fn run() -> Result<()> {
                 ClusterOp::Membership { peer, action } => {
                     let (_, net) = peer.network()?;
                     let cmd = match action {
+                        Membership::Pause(op) => op.set(true),
+                        Membership::Resume(op) => op.set(false),
                         Membership::Status { job_id } => Administration::Status(job_id),
                         Membership::Join { op, member } => {
                             op.request(Intent::Join(serde_json::from_slice(&fs::read(member)?)?))

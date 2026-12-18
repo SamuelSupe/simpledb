@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Administration {
     Status(Option<Uuid>),
+    SetAutomation(model::Switch),
     Submit { request: Request, preview: bool },
     Cancel { job: Uuid, revision: u64 },
 }
@@ -114,6 +115,16 @@ impl Cluster {
     pub(in crate::native) async fn admin(&self, cmd: &Administration) -> DbResult<Report> {
         let mut d = self.directory().await?;
         let job = match cmd {
+            Administration::SetAutomation(op) => {
+                let MetaReply::Directory(new) = self
+                    .write_meta(MetaCommand::SetAutomation(op.clone()))
+                    .await?
+                else {
+                    return Err(DbError::WriterFenced);
+                };
+                d = *new;
+                d.fleet.current.clone()
+            }
             Administration::Status(None) => d.fleet.current.clone(),
             Administration::Status(Some(id)) => {
                 if let Some(j) = d.fleet.current.as_ref().filter(|j| j.request.job == *id) {
@@ -135,7 +146,7 @@ impl Cluster {
                 }
             }
             Administration::Submit { request, preview } => {
-                if matches!(request.intent, Intent::Repair(_)) {
+                if !matches!(request.intent, Intent::Join(_) | Intent::Drain(_)) {
                     return Err(DbError::WriterFenced);
                 }
                 if let Some(old) = self.job(request.job).await? {
@@ -257,6 +268,7 @@ impl Cluster {
     async fn next_step(&self, d: &Directory, j: &Job) -> DbResult<Evidence> {
         let node = j.request.intent.node();
         match j.phase {
+            Phase::Transferring => self.observe_transfer(d, j).await,
             Phase::Joining => {
                 let info = self.node_info(d, node).await?;
                 if !info.sql_ready || info.revision < d.fleet.revision || !info.groups.is_empty() {
@@ -343,6 +355,7 @@ impl Cluster {
             job: j.request.job,
             revision: d.fleet.revision,
             evidence,
+            observed_ms: simpledb_common::now_unix_ms(),
         })
         .await?;
         Ok(())

@@ -54,6 +54,9 @@ pub struct Status {
     pub group: u64,
     pub peer: u64,
     pub leader: u64,
+    /// Local eligibility for new work. Still requires a read/proposal barrier.
+    pub serving: bool,
+    pub transferring_to: Option<u64>,
     pub term: u64,
     pub committed: u64,
     pub applied: u64,

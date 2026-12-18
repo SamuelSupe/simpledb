@@ -99,12 +99,20 @@ pub struct Node {
 pub struct Scheduling {
     pub offline_grace_ms: u64,
     pub recovery_bytes_per_sec: u64,
+    pub stable_ms: u64,
+    pub cooldown_ms: u64,
+    pub min_improvement_percent: u64,
+    pub transfer_timeout_ms: u64,
 }
 impl Default for Scheduling {
     fn default() -> Self {
         Self {
             offline_grace_ms: crate::cluster::ManagedRepairPolicy::default().offline_grace_ms,
             recovery_bytes_per_sec: 64 << 20,
+            stable_ms: crate::cluster::ManagedBalancePolicy::default().stable_ms,
+            cooldown_ms: crate::cluster::ManagedBalancePolicy::default().cooldown_ms,
+            min_improvement_percent: 15,
+            transfer_timeout_ms: 10_000,
         }
     }
 }
@@ -334,6 +342,15 @@ impl ClusterSpec {
         {
             return Err(invalid(
                 "repair grace must be positive and recovery budget at least 1 MiB/s",
+            ));
+        }
+        if self.scheduling.stable_ms == 0
+            || self.scheduling.cooldown_ms == 0
+            || !(1..=100).contains(&self.scheduling.min_improvement_percent)
+            || !(1_000..=300_000).contains(&self.scheduling.transfer_timeout_ms)
+        {
+            return Err(invalid(
+                "balance stability and cooldown must be positive, improvement 1..100%, transfer timeout 1..300 s",
             ));
         }
         if self.dr.max_unprotected_bytes == 0

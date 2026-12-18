@@ -355,3 +355,41 @@ python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1 --mode stric
 | `retarget`、`reverify` | 新目标在入联合配置前或刚进入联合配置后中断，分别记录取消或降级，最终在另一台独立主机补齐 |
 
 以上均在 OrbStack Ubuntu 上以真实进程故障和隔离的本机存储目录验证。每轮核对四组的物理票数、旧 peer 失效、原盘冷重启和 SQL 结果。磁盘目录移出用于模拟日志目录丢失，未模拟硬件断电或真实可用区毁损。
+
+## 自动均衡和调度控制
+
+M 在原生集群默认启用三种调度。`repair` 修复缺票，`replica` 调整健康副本和 AZ，`leader` 调整领导权。`cluster membership … status` 的 `directory.fleet.control` 包含持久化开关、冷却截止时间、上次作业和完成计数。用上一节的 `PEER` 参数向任意可达成员查询，每次修改都携带最新版本。
+
+```sh
+REV=$(simpledb cluster membership "${PEER[@]}" status | jq -r .directory.fleet.revision)
+simpledb cluster membership "${PEER[@]}" pause --kind leader --revision "$REV"
+REV=$(simpledb cluster membership "${PEER[@]}" status | jq -r .directory.fleet.revision)
+simpledb cluster membership "${PEER[@]}" resume --kind leader --revision "$REV"
+```
+
+并发操作导致版本落后时重查。暂停只阻止该类新作业。既有授权仍按真实配置完成，排空、故障选举及其他开关独立。自动搬迁在晋升前失去保留成员时，等宽限期后先清除旧 learner，释放预留，让修复接管。已提交的联合配置只能安全收尾。
+
+### 如何判断需要搬迁
+
+- 每秒采集成员和组状态，以相同实例、目录和任期下的连续差值得到 `health.balance.nodes` 与 `groups`。CPU 取进程所属 cgroup 的消耗与配额，未能取得时保留空值。按组显示请求、写入字节、事务请求、排队和应用时间、距提交位置的落后量及两个可接管成员。`leader_gap` 和 `replica_gap` 只计 D。M 的负载始终计入所在节点。
+- 按当前组的真投票配置过滤。组内三票必须健康、非联合且完成恢复。采样阶段要求近期心跳、匹配与落后在 64 个日志位置内。执行时要求目标实际稳定、应用位置和 Leader 确认的复制进度均达到本次读屏障。复制目标还要满足角色、主机、AZ、卷身份、磁盘余量与预留要求。
+- 先消除容量危险和可修复的 AZ 降级，再比较无数据搬运的转主、复制负荷与副本数。按吞吐和排队估算转移前后的全簇最高负载，第三台未受影响的高负载节点也参与比较。Leader 评分将每秒请求数、每秒写入字节除以 32 KiB 和每秒排队微秒除以 4 000 相加，排队项不超过请求项。节点另加 CPU 千分比的一半。副本比较平均应用开销、写入流量和目标余量。分数用于排序，不能解释成 CPU 利用率或延迟预测。M 不参与按主数转移，持续过载转主还要求 CPU 达到 85%。
+- 同负载优先缩小主数和副本数差。若最忙和最闲节点不能直接交换，调度器寻找经过中间主机的可行路径，完成一步后重算。普通数量偏差不搬预计复制时间超过一分钟的大组。`copy_ms` 为估算字节除以限速所得的下限。三区覆盖优先级高于均分，`G < N` 时允许无主入口。
+- 清单 `scheduling.stable_ms` 默认 120 000，`cooldown_ms` 默认 600 000，`min_improvement_percent` 默认 15，`transfer_timeout_ms` 默认 10 000。相同组、目标、任期和配置下至少三个连续样本达到稳定窗口才提交，负载动作还需达到改善阈值。不同组独立冷却。共享恢复根探测超过 350 ms 或发布权未就绪会清除候选计时。`health.balance.blocked` 给出观察、冷却、滞后、共享存储或布局受限的原因。
+- 转主前刷新 M 授权、组任期和配置位置。发送成功只表示请求已交付。新 Leader 完成新任期的读屏障，且身份与目标相符，M 才增加 `transfers`。超时先清路由提示再复查，结果缺失或选出其他 Leader 计为 `Inconclusive`，进入冷却。新目录只保留仍有效的路由提示。交接中的旧主和未应用本任期日志的新主都返回重定向。仅在所有响应都明确未执行时短暂重试，绝不重放结果未知的写入。
+
+### 第 5.16 步的实测
+
+在 OrbStack Ubuntu 中使用 [native_balance.py](../crates/simpledb-bin/tests/native_balance.py) 的独立数据卷和临时 MinIO 验证。演练将稳定窗口和冷却缩短为 1.8 秒与 8 秒，热点场景为 3.2 秒与 12 秒，改善阈值为 10%。其余场景沿用 15%。模拟物理主机及 AZ 标签的进程共享一台机器。下面是功能和短窗口结果，不能外推为独立服务器的容量。
+
+| 场景 | 观测 |
+|---|---|
+| `--nodes 3 --groups 12 --mode strict` | 12、12、12 份 D 副本不移动，数据 Leader 从 3、6、3 变为 4、4、4，50 笔写和 13 次因果读通过 |
+| `--nodes 5 --groups 12` | 从 12、12、12、0、0 调整到 7、7、8、7、7，数据 Leader 为 3、2、3、2、2。14 次复制、8 次成功转主，采样跨度约 106 秒。1 536 笔写共 1 844 行，384 次因果读，客户端重试 0 次。冷重启后逐行核对和原键回查通过 |
+| `--nodes 3 --groups 9 --scenario hot` | 同一节点两组点查，0.8 秒突发未触发转主。持续发压后第 7 组从节点 3 转至 1。转主前最后一个最高负载评分为 4 362，转主后有效样本为 2 939、2 907、2 908。8 个客户端合计 36 419 次成功读取，无需重试。切换前后短窗 P99 为 4.945 ms 与 4.942 ms，没有可辨认的尾延迟改善 |
+| `--nodes 3 --groups 9 --scenario interrupt` | 在 M 授权后中止目标。复查仍为原任期，计为未完成，投票集不变。暂停过程中完成查证，恢复后继续均衡 |
+| `--nodes 4 --groups 6 --mode strict --scenario store` | 专用 MinIO 暂停期间不会发起迁移，恢复后两项最大差各为 1。此场景要求设置 `SIMPLEDB_DISPOSABLE_MINIO_PID` |
+| `--nodes 5 --groups 3 --scenario zone` | 补票开关暂停时两票继续写入。恢复修复后，先用独立主机补回两区三票。三区主机返场后分别修复 M 和 3 个 D 的覆盖，跨入口读回全部行 |
+| `--nodes 4 --groups 3 --mode strict --scenario preempt` | 均衡中保留成员失联，晋升被阻止。撤销 learner 并释放预留后按真实缺口重新补齐四组。原成员返场逐一核对投票集 |
+
+五节点和热点复测使用每进程 4 CPU、6 GiB 的 cgroup。最初与其他演练同时运行的五节点测试出现过 61 次同键重试，热点窗口 P99 为 14.99 / 16.99 ms。增加交接期准入检查和路由刷新后复测，热点的并行环境和组数也有变化，不能据此把差异全部归因于路由改动。每轮见工作目录 `samples.jsonl`，持续写入另附 `ledger.json`，热点另附 `hot.json`。

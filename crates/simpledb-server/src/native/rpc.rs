@@ -9,7 +9,7 @@ use axum::{
 use bytes::Bytes;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use simpledb_catalog::native::{MetaCommand, MetaQuery, MetaReply};
+use simpledb_catalog::native::{Directory, MetaCommand, MetaQuery, MetaReply};
 use simpledb_consensus::Status;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -53,6 +53,7 @@ impl Call {
                 | Self::Admin(
                     membership::Administration::Submit { preview: false, .. }
                         | membership::Administration::Cancel { .. }
+                        | membership::Administration::SetAutomation(_)
                 )
                 | Self::Handoff { .. }
                 | Self::Quiesce { .. }
@@ -79,6 +80,9 @@ pub struct Info {
     pub instance: uuid::Uuid,
     pub revision: u64,
     pub available: u64,
+    pub disk: u64,
+    /// Cumulative CPU microseconds and the effective quota in millicores.
+    pub cpu: Option<(u64, u64)>,
     pub copy: simpledb_consensus::CopyStats,
     pub bytes: BTreeMap<u64, u64>,
     pub scheduler_blocked: Option<String>,
@@ -103,8 +107,24 @@ pub(super) struct Dispatch {
     permits: Semaphore,
 }
 impl Dispatch {
-    pub(super) fn invalidate(&self) {
-        self.hints.write().clear();
+    pub(super) fn invalidate(&self, group: u64) {
+        self.hints.write().remove(&group);
+    }
+    pub(super) fn refresh(&self, prior: Option<&Directory>, d: &Directory) {
+        let mut h = self.hints.write();
+        h.retain(|g, n| {
+            d.placements
+                .get(g)
+                .is_some_and(|p| p.peers.values().any(|host| host == n))
+        });
+        for (&g, &(peer, term)) in &d.fleet.control.verified_leaders {
+            if prior.and_then(|old| old.fleet.control.verified_leaders.get(&g))
+                != Some(&(peer, term))
+                && let Some(&n) = d.placements.get(&g).and_then(|p| p.peers.get(&peer))
+            {
+                h.insert(g, n);
+            }
+        }
     }
     pub fn new() -> Self {
         Self {
@@ -182,6 +202,9 @@ impl Cluster {
             store_id: self.member.store_id,
             instance: self.clock.instance(),
             available: fs2::available_space(&self.volume.path).unwrap_or_default(),
+            disk: fs2::total_space(&self.volume.path).unwrap_or_default(),
+            cpu: simpledb_common::cgroup::cpu_usage()
+                .map(|(us, cores)| (us, (cores * 1000.0).round() as u64)),
             bytes,
             copy: self.net.copy_budget().stats(),
             revision: self.topology.revision(),
@@ -248,6 +271,16 @@ impl Cluster {
                 self.net.node(id, status.leader).unwrap_or(0),
             ));
         }
+        if !status.serving {
+            // Neither the outgoing leader nor a freshly elected leader that
+            // has yet to apply its term can safely accept this new request.
+            return Ok(Reply::Redirect(
+                status
+                    .transferring_to
+                    .and_then(|p| self.net.node(id, p))
+                    .unwrap_or(0),
+            ));
+        }
         match cmd {
             Call::Info | Call::Confirm { .. } | Call::Quiesce { .. } => unreachable!(),
             Call::Admin(req) => Ok(Reply::Admin(Box::new(Box::pin(self.admin(req)).await?))),
@@ -278,52 +311,65 @@ impl Cluster {
         }
     }
     pub(super) async fn route(&self, group: u64, cmd: &Call) -> DbResult<Reply> {
-        let leader = self
-            .net
-            .peer(group)
-            .and_then(|p| self.net.node(group, p.status().leader))
-            .or_else(|| self.dispatch.hints.read().get(&group).copied());
-        let mut targets = self.net.targets(group);
-        if group == META {
-            // A non-voter may only have an old seed list. Any still known
-            // server can redirect it to the latest leader.
-            let mut others = self.net.nodes();
-            others.retain(|n| !targets.contains(n));
-            targets.extend(others);
-        }
-        targets.reverse();
-        if let Some(n) = leader {
-            targets.push(n);
-        }
-        let mut attempted = std::collections::BTreeSet::new();
-        let mut err = crate::busy_err(format!("group {group} has no available leader"));
-        while let Some(node) = targets.pop() {
-            if node == 0 || !attempted.insert(node) {
-                continue;
+        // Retry only redirects before dispatch. In particular, a transport
+        // error after a write and a signed application result return unchanged.
+        let mut retry = [5, 15, 40].into_iter();
+        loop {
+            let leader = self
+                .net
+                .peer(group)
+                .and_then(|p| self.net.node(group, p.status().leader))
+                .or_else(|| self.dispatch.hints.read().get(&group).copied());
+            let mut targets = self.net.targets(group);
+            if group == META {
+                // A non-voter may only have an old seed list. Any still known
+                // server can redirect it to the latest leader.
+                let mut others = self.net.nodes();
+                others.retain(|n| !targets.contains(n));
+                targets.extend(others);
             }
-            let reply = if node == self.net.local() {
-                self.execute(cmd).await
-            } else {
-                match remote(&self.net, node, cmd).await {
-                    Ok(r) => r,
-                    Err(e @ DbError::ServerBusy(_)) => {
-                        err = e;
-                        continue;
+            targets.reverse();
+            if let Some(n) = leader {
+                targets.push(n);
+            }
+            let mut attempted = std::collections::BTreeSet::new();
+            let mut unreachable = None;
+            while let Some(node) = targets.pop() {
+                if node == 0 || !attempted.insert(node) {
+                    continue;
+                }
+                let reply = if node == self.net.local() {
+                    self.execute(cmd).await
+                } else {
+                    match remote(&self.net, node, cmd).await {
+                        Ok(r) => r,
+                        Err(e @ DbError::ServerBusy(_)) => {
+                            unreachable = Some(e);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                match reply {
+                    Ok(Reply::Redirect(n)) => targets.push(n),
+                    Ok(reply) => {
+                        self.dispatch.hints.write().insert(group, node);
+                        return Ok(reply);
                     }
                     Err(e) => return Err(e),
                 }
-            };
-            match reply {
-                Ok(Reply::Redirect(n)) => targets.push(n),
-                Ok(reply) => {
-                    self.dispatch.hints.write().insert(group, node);
-                    return Ok(reply);
-                }
-                Err(e) => return Err(e),
             }
+            self.dispatch.invalidate(group);
+            if let Some(e) = unreachable {
+                return Err(e);
+            }
+            let Some(delay) = retry.next() else {
+                return Err(crate::busy_err(format!(
+                    "group {group} has no available leader"
+                )));
+            };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
-        self.dispatch.hints.write().remove(&group);
-        Err(err)
     }
     pub async fn read_meta(&self, q: MetaQuery) -> DbResult<MetaReply> {
         match self.route(META, &Call::Query(q)).await? {

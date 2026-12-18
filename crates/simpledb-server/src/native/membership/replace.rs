@@ -139,6 +139,9 @@ impl Cluster {
                     && self.topology.revision() >= revision
             })
             .ok_or_else(|| wait("movement authorization not current"))?;
+        if j.phase == Phase::Transferring {
+            return self.transfer_authorized(p, &d, j, &s, at).await;
+        }
         let m = j
             .current()
             .filter(|m| m.group == s.group)
@@ -221,7 +224,7 @@ impl Cluster {
                     // Only M may authorize a degraded finish, and only for a
                     // repair whose replacement already left joint consensus.
                     if j.unavailable == Some(peer) && peer != s.peer {
-                        if !matches!(j.request.intent, Intent::Repair(_)) {
+                        if !j.request.intent.automatic_move() {
                             return Err(DbError::WriterFenced);
                         }
                         continue;

@@ -419,6 +419,10 @@ impl Driver {
             group: self.spec.group.id,
             peer: self.spec.peer,
             leader: r.leader_id,
+            serving: r.state == StateRole::Leader
+                && self.applied_term == r.term
+                && r.lead_transferee.is_none(),
+            transferring_to: r.lead_transferee,
             term: r.term,
             applied: self.applied,
             committed: r.raft_log.committed,

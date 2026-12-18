@@ -11,6 +11,7 @@ use simpledb_consensus::{Peer, Status};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+mod balance;
 mod control;
 mod health;
 mod replace;
@@ -22,6 +23,7 @@ pub(super) struct Topology {
     pub(super) blocked: RwLock<Option<String>>,
     pub(super) health: RwLock<Health>,
     pub(super) local_serial: tokio::sync::Mutex<()>,
+    last_transfer: parking_lot::Mutex<Option<(Uuid, tokio::time::Instant)>>,
     pub(super) restoring: RwLock<std::collections::BTreeSet<u64>>,
     pub(super) mount_errors: RwLock<BTreeMap<u64, String>>,
 }
@@ -32,6 +34,7 @@ impl Topology {
             blocked: Default::default(),
             health: Default::default(),
             local_serial: Default::default(),
+            last_transfer: Default::default(),
             restoring: Default::default(),
             mount_errors: Default::default(),
         }
@@ -299,7 +302,8 @@ impl Cluster {
             }
             self.volume.remember(&next)?;
             install(&self.net, &next)?;
-            self.dispatch.invalidate();
+            self.dispatch
+                .refresh(self.topology.load().as_deref(), &next);
             *self.topology.cached.write() = Some(Arc::new(next));
         }
         if let Some(d) = self.topology.load() {

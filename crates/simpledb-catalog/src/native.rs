@@ -97,6 +97,7 @@ pub enum MetaCommand {
         lineage: Uuid,
     },
     Schedule(Box<membership::Command>),
+    SetAutomation(membership::Switch),
     Recovery(RecoveryOp),
     Close {
         term: u64,
@@ -380,6 +381,10 @@ impl MetaMachine {
                 });
                 state.query(&MetaQuery::Recovery)
             }
+            MetaCommand::SetAutomation(op) => guard
+                .as_mut()
+                .ok_or(DbError::WriterFenced)?
+                .set_automation(op),
             MetaCommand::Schedule(cmd) => guard
                 .as_mut()
                 .ok_or(DbError::WriterFenced)?

@@ -109,6 +109,10 @@ fn repair_parameters_are_validated_and_bound_to_the_cluster() {
     assert_eq!(custom.scheduling.recovery_bytes_per_sec, 64 << 20);
     for invalid in [
         json!({"offline_grace_ms":0}),
+        json!({"stable_ms":0}),
+        json!({"cooldown_ms":0}),
+        json!({"transfer_timeout_ms":999}),
+        json!({"min_improvement_percent":101}),
         json!({"recovery_bytes_per_sec":(1<<20)-1}),
     ] {
         v["scheduling"] = invalid;

@@ -19,6 +19,7 @@ pub struct Health {
     pub zone_degraded: Vec<u64>,
     pub repair_blocker: Option<Degraded>,
     pub scheduling: Option<String>,
+    pub balance: Option<balance::Report>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Degraded {
@@ -39,6 +40,7 @@ struct Missing {
 #[derive(Default)]
 struct Monitor {
     term: u64,
+    balance: balance::Monitor,
     missing: BTreeMap<(u64, u64), Missing>,
 }
 impl Monitor {
@@ -275,7 +277,7 @@ impl Cluster {
         missing: &mut BTreeSet<(u64, u64)>,
     ) -> Option<Degraded> {
         let j = d.fleet.current.as_ref()?;
-        if !matches!(j.request.intent, Intent::Repair(_)) || j.unavailable.is_some() {
+        if !j.request.intent.automatic_move() || j.unavailable.is_some() {
             return None;
         }
         let m = j.current()?;
@@ -283,7 +285,13 @@ impl Cluster {
         let after = m.after();
         let candidates = match j.phase {
             Phase::Adding | Phase::Catching(_) | Phase::Promoting => {
-                BTreeMap::from([(m.to, m.target)])
+                // A planned move yields to a newly missing voter. A repair
+                // intentionally starts without its old voter.
+                if matches!(j.request.intent, Intent::Balance(_)) {
+                    d.routes(group)
+                } else {
+                    BTreeMap::from([(m.to, m.target)])
+                }
             }
             Phase::Verifying => after.clone(),
             _ => return None,
@@ -313,7 +321,11 @@ impl Cluster {
             let blocked = if j.phase == Phase::Verifying {
                 "verifying a committed replacement after a second failure"
             } else {
-                "replacement learner unavailable"
+                if peer == m.to {
+                    "replacement learner unavailable"
+                } else {
+                    "voter failed during planned placement"
+                }
             };
             return Some(Degraded {
                 group,
@@ -371,6 +383,9 @@ impl Cluster {
                 let reason = match majority(&observed, peer) {
                     Err(e) => e,
                     Ok(_) if d.fleet.current.is_some() => "placement in progress",
+                    Ok(_) if d.fleet.control.paused.contains(&model::Automation::Repair) => {
+                        "automatic repair paused"
+                    }
                     Ok(_)
                         if elapsed_ms < self.spec.scheduling.offline_grace_ms
                             || observations < 3 =>
@@ -436,6 +451,9 @@ impl Cluster {
                 Err(e) => e.to_string(),
             });
         }
+        if d.fleet.current.is_some() || !health.degraded.is_empty() {
+            monitor.balance = balance::Monitor::default();
+        }
         // Group 1 is M. Only a single movement and reservation can be
         // admitted at a time. A blocked group cannot starve other repairs.
         if !plans.is_empty()
@@ -448,6 +466,12 @@ impl Cluster {
             return health;
         }
         let inventory = resources(&nodes, d);
+        if d.fleet.current.is_none() && health.degraded.is_empty() {
+            health.balance = Some(
+                self.balance_tick(&mut monitor.balance, d, &nodes, &inventory, now)
+                    .await,
+            );
+        }
         for (index, failure) in plans {
             let group = failure.group;
             match self.authorize_repair(d, &inventory, failure).await {
