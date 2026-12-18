@@ -331,6 +331,12 @@ pub enum DistJoinStrategy {
 /// when `TableStats` are unavailable. Considers schema column width, composite PKs (fact tables
 /// like `lineitem`/`partsupp` vs dimension tables like `nation`/`part`), and pushed filter count.
 pub fn estimate_leaf_join_cost(schema: &TableSchema, pushed_filters: usize) -> f64 {
+    let width = (schema.columns.len().max(1) as f64) * 16.0;
+    estimate_leaf_rows(schema, pushed_filters) * width
+}
+
+/// Cardinality prior for plans without persisted global statistics.
+pub(crate) fn estimate_leaf_rows(schema: &TableSchema, pushed_filters: usize) -> f64 {
     let base_rows = if schema.primary_key.len() >= 2 {
         400_000.0
     } else if schema.columns.len() >= 8 {
@@ -339,8 +345,7 @@ pub fn estimate_leaf_join_cost(schema: &TableSchema, pushed_filters: usize) -> f
         30_000.0
     };
     let sel = 0.25_f64.powi(pushed_filters.min(4) as i32);
-    let width = (schema.columns.len().max(1) as f64) * 16.0;
-    base_rows * sel * width
+    base_rows * sel
 }
 
 /// Stage 4 CBO: Calibrated distributed join strategy selector balancing network bytes, Cell CPU,

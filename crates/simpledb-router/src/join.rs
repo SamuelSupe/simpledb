@@ -27,12 +27,15 @@ const SCAN_STREAM_CHUNK_BYTES: u32 = 512 * 1024;
 struct Cell { id: String, changed: HashSet<Bytes>, puts: Vec<Bytes> }
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-pub(crate) struct Input { rx: mpsc::Receiver<DbResult<Vec<Row>>>, _driver: AbortOnDrop }
+mod exchange;
+use exchange::{Page, Producer};
+pub(crate) struct Input { rx: mpsc::Receiver<DbResult<Page>>, _driver: AbortOnDrop }
 
 impl Input {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_qos(
         rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: JoinScan, ts: u64,
-        pref: ReadPreference, staged: Option<&StagedMap>, sequential: bool,
+        pref: ReadPreference, staged: Option<&StagedMap>, sequential: bool, qos: &simpledb_sql::QueryQos,
     ) -> DbResult<(Self, bool)> {
         let pruned = prune_placements_for_filters(&meta.schema, scan.alias(), scan.filters())?;
         let mut seen_cids = HashSet::new();
@@ -56,32 +59,32 @@ impl Input {
             cells.push(Cell { id, changed, puts });
         }
         let can_early_stop = !has_staged_puts && non_interleaved;
-        let (tx, rx) = mpsc::channel::<DbResult<Vec<Row>>>(16); let (rt, meta, scan) = (rt.clone(), Arc::new(meta.clone()), Arc::new(scan));
+        let (tx, rx) = Producer::channel(qos); let (rt, meta, scan) = (rt.clone(), Arc::new(meta.clone()), Arc::new(scan));
         let driver = tokio::spawn(async move {
             if sequential && can_early_stop {
                 for cell in cells {
                     if tx.is_closed() { break; }
                     if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await {
-                        let _ = tx.send(Err(e)).await;
+                        let _ = tx.errors.send(Err(e)).await;
                         break;
                     }
                 }
             } else {
                 let conc = cells.len().clamp(1, MAX_JOIN_SCAN_CONCURRENCY); let mut futs = stream::iter(cells.into_iter().map(|cell| {
                     let (rt, meta, scan, tx) = (rt.clone(), meta.clone(), scan.clone(), tx.clone());
-                    async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.send(Err(e)).await; } }
+                    async move { if let Err(e) = stream_cell_input(&rt, &meta, &scan, ts, pref, cell, &tx).await { let _ = tx.errors.send(Err(e)).await; } }
                 })).buffer_unordered(conc); while futs.next().await.is_some() { if tx.is_closed() { break; } }
             }
         }); Ok((Self { rx, _driver: AbortOnDrop(driver) }, can_early_stop))
     }
     pub(crate) async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
-        match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r)), Some(Err(e)) => Err(e), None => Ok(None) }
+        match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r.rows)), Some(Err(e)) => Err(e), None => Ok(None) }
     }
 }
 
 async fn stream_cell_input(
     rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: &JoinScan, ts: u64, pref: ReadPreference,
-    mut cell: Cell, tx: &mpsc::Sender<DbResult<Vec<Row>>>,
+    mut cell: Cell, tx: &Producer,
 ) -> DbResult<()> {
     const MAX_RETRIES_PER_LOCK: usize = 16;
     const MAX_LOCK_RESOLUTIONS: usize = 1024;
@@ -95,7 +98,17 @@ async fn stream_cell_input(
     let join_scan_bincode = if cell.changed.is_empty() { Bytes::from(bincode::serialize(scan).map_err(int_err)?) } else { Bytes::new() };
     let (mut after, mut force_p, mut busy, mut attempts, mut res_start, mut resolutions, mut use_grpc) =
         (None::<Bytes>, pref == ReadPreference::Primary, 0u64, BTreeMap::<u64, usize>::new(), None::<Instant>, 0usize, true);
+    // Use the existing bounded JoinPage transport only when the selected target
+    // is proven local. Each page is re-admitted and fenced by read_target.
+    if cell.changed.is_empty() && simpledb_sql::qos::batch_pipeline_enabled()
+        && rt.directory.fused.get().is_some_and(|l| l.read.load(Ordering::Acquire))
+        && let Ok((target, replica)) = rt.pick_read_target(&cell.id, ts, pref, force_p)
+        && matches!(rt.cell_pool(&cell.id)?.local_route(&target, replica), Ok(Some(_)))
+    {
+        use_grpc = false;
+    }
     loop {
+        tx.qos.check_deadline()?;
         if tx.is_closed() { return Ok(()); }
         if use_grpc {
             let (target, rep) = rt.pick_read_target(&cell.id, ts, pref, force_p)?; let req = ScanStreamReq {
@@ -112,9 +125,10 @@ async fn stream_cell_input(
                             break;
                         }
                         if !frame.rows_bincode.is_empty() {
+                            tx.qos.profile().exchange.scan_payload_bytes.fetch_add(frame.rows_bincode.len() as u64, Ordering::Relaxed);
                             let mut rows: Vec<Row> = bincode_decode_rpc(&frame.rows_bincode).map_err(|e| cor_err(format!("scan_stream rows dec: {e}")))?;
                             if !cell.changed.is_empty() { rows = apply_overlay(rows, &cell.changed)?; }
-                            if !rows.is_empty() && tx.send(Ok(rows)).await.is_err() { return Ok(()); }
+                            if !rows.is_empty() && !tx.push(rows).await? { return Ok(()); }
                         }
                         if !frame.done && !frame.last_key.is_empty() {
                             if after.as_ref().is_some_and(|prev| frame.last_key <= *prev) { return Err(cor_err("non-advancing ScanStream cursor")); }
@@ -152,7 +166,7 @@ async fn stream_cell_input(
             if next.is_some() && next <= cur { return Err(cor_err("non-advancing JOIN cursor")); }
             (rows, next)
         } else { let (rows, next) = rt.scan_page(meta, &cell.id, ts, pref, cur).await?; (apply_overlay(rows, &cell.changed)?, next) };
-        if !rows.is_empty() && tx.send(Ok(rows)).await.is_err() { return Ok(()); }
+        if !rows.is_empty() && !tx.push(rows).await? { return Ok(()); }
         if next.is_none() { break; }
         after = next;
     }
@@ -160,7 +174,7 @@ async fn stream_cell_input(
         let (mut rows, mut size) = (Vec::new(), 0usize); while let Some(raw) = cell.puts.pop() {
             size += raw.len(); rows.push(decode_row_inline(schema, &raw)?); if rows.len() == 512 || size >= 2 << 20 { break; }
         }
-        let filtered = compiled_scan.apply(rows)?; if !filtered.is_empty() && tx.send(Ok(filtered)).await.is_err() { return Ok(()); }
+        let filtered = compiled_scan.apply(rows)?; if !filtered.is_empty() && !tx.push(filtered).await? { return Ok(()); }
     }
     Ok(())
 }
@@ -239,7 +253,7 @@ impl DistributedRuntime {
         self: &Arc<Self>, slug: &str, left: &GlobalTableMeta, right: Option<&GlobalTableMeta>,
         unpart: Option<(String, String)>, la: &str, lk: &str, ra: &str, rk: &str, outer: bool,
         sql: &str, params: &[Datum], ts: u64, pref: ReadPreference, staged: Option<&StagedMap>,
-        project_order: bool, sl: &SortLimit,
+        project_order: bool, sl: &SortLimit, qos: &simpledb_sql::QueryQos,
     ) -> DbResult<(ExecutionOutput, Vec<Collation>, usize)> {
         let left_scan = JoinScan::plan(&left.schema, la, lk, true, sql, params)?;
         let lc = left_scan.metadata(&left.schema);
@@ -265,7 +279,7 @@ impl DistributedRuntime {
         // bulk-channel flow-control deadlocks between concurrent unconsumed probe & build streams.
         let mut spill = None;
         if let Some((m, rscan)) = right_scan_opt {
-            let (mut build, _) = Input::new(self, m, rscan, ts, pref, staged, false)?;
+            let (mut build, _) = Input::with_qos(self, m, rscan, ts, pref, staged, false, qos)?;
             let mut size = 0; while let Some(page) = build.next().await? {
                 op.check_deadline()?; size += page.iter().map(|r| approx_row_bytes(r)).sum::<u64>(); if size > IN_MEMORY_BUILD && spill.is_none() {
                     let mut files = Box::<Spill>::default(); files.partition(&op, std::mem::take(&mut rows), true).await?; spill = Some(files);
@@ -291,7 +305,7 @@ impl DistributedRuntime {
                 matches!(&spec.strategy, PartitionStrategy::Range { column, .. }
                     if column.eq_ignore_ascii_case(&left.schema.primary_key[0]))
             });
-        let (mut probe, can_early_stop) = Input::new(self, left, left_scan, ts, pref, staged, ordered_early_stop)?;
+        let (mut probe, can_early_stop) = Input::with_qos(self, left, left_scan, ts, pref, staged, ordered_early_stop, qos)?;
         if ordered_early_stop && can_early_stop && let Some(lim) = sl.limit {
             op.set_ordered_cap(lim.saturating_add(sl.offset));
         }
@@ -307,7 +321,7 @@ impl DistributedRuntime {
                     while !op.done() {
                         op.check_deadline()?;
                         match rx.blocking_recv() {
-                            Some(Ok(page)) => op.probe(&index, &page)?,
+                            Some(Ok(page)) => op.probe(&index, &page.rows)?,
                             Some(Err(e)) => return Err(e),
                             None => break,
                         }

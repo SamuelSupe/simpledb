@@ -13,6 +13,7 @@ pub(crate) fn classify(req: &DistRpcReq) -> &'static str {
             DistReadOp::SelectKeys(..) => "keys",
             DistReadOp::PartialAgg(..) => "aggregate",
             DistReadOp::CellTask(..) => "cell_task",
+            DistReadOp::JoinPage(..) => "scan_page",
             _ => "other_read",
         },
         LocalBatch(..)
@@ -112,6 +113,10 @@ impl Timer<'_> {
 impl Drop for Timer<'_> {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed().as_micros() as u64;
+        if elapsed >= 10_000 {
+            tracing::debug!(op = self.op, path = self.path, node = ?self.node, elapsed_us = elapsed,
+                request_bytes = self.bytes, "slow distributed dispatch");
+        }
         let mut t = self
             .metrics
             .totals

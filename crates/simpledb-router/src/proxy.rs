@@ -329,16 +329,42 @@ fns! {
     fn build_metrics_resp(state: &RouterState) -> Response {
         let mut text = String::new();
         state.directory.dispatch.render(&mut text);
+        let (waited, recovered) = state.directory.cells.iter().map(|c| c.refresh_counts())
+            .fold((0, 0), |(w, r), (dw, dr)| (w + dw, r + dr));
+        let _ = writeln!(text, "simpledb_route_expired_waits_total {waited}");
+        let _ = writeln!(text, "simpledb_route_expired_recovered_total {recovered}");
         if let Some(local) = state.directory.fused.get() { local.render(&mut text); }
         for (n, c) in [("router_primary_requests_total", &state.primary_routed), ("router_replica_requests_total", &state.replica_routed), ("router_replica_fallbacks_total", &state.replica_fallbacks)] {
             let _ = writeln!(text, "simpledb_{n} {}", c.load(Ordering::Relaxed));
         }
         if let Some(ref d) = state.dist {
+            let (local, remote) = d.tso.client_metrics();
+            let _ = writeln!(text, "simpledb_dist_tso_local {}", u8::from(local));
+            if let Some(m) = remote {
+                for (name, value) in [
+                    ("alloc_calls", &m.alloc_calls), ("alloc_requests", &m.alloc_requests),
+                    ("alloc_collect_us", &m.alloc_collect_us), ("alloc_rpc_us", &m.alloc_rpc_us),
+                    ("advance_calls", &m.advance_calls), ("advance_requests", &m.advance_requests),
+                    ("advance_collect_us", &m.advance_collect_us), ("advance_rpc_us", &m.advance_rpc_us),
+                ] {
+                    let _ = writeln!(text, "simpledb_dist_tso_{name}_total {}", value.load(Ordering::Relaxed));
+                }
+            }
             let _ = writeln!(text, "simpledb_dist_schema_lease_valid {}", u8::from(d.schema_lease.is_lease_valid()));
             let _ = writeln!(text, "simpledb_dist_schema_lease_version {}", d.schema_lease.loaded_version());
             let _ = writeln!(text, "simpledb_dist_schema_lease_fast_path_total {}", d.schema_lease.fast_path_hits());
             let _ = writeln!(text, "simpledb_dist_schema_watch_events_total {}", d.schema_lease.watch_events_applied());
-            for (n, c) in [("tx_1pc_total", &d.tx_1pc_total), ("tx_2pc_async_total", &d.tx_2pc_async_total), ("tx_2pc_classic_total", &d.tx_2pc_classic_total), ("tx_retries_total", &d.tx_retries_total), ("locks_resolved_total", &d.locks_resolved_total), ("partial_agg_total", &d.partial_agg_total), ("splits_total", &d.splits_total),
+            let _ = writeln!(text, "simpledb_dist_schema_watch_lag {}", d.schema_lease.watch_lag());
+            let lease = &d.schema_lease.metrics;
+            for (phase, reason, value) in lease.misses() {
+                let _ = writeln!(text, "simpledb_dist_schema_lease_misses_total{{phase=\"{phase}\",reason=\"{reason}\"}} {value}");
+            }
+            for (name, count) in [("heartbeat_ticks", &lease.heartbeat_ticks), ("heartbeat_notifications", &lease.heartbeat_notifications),
+                ("heartbeat_errors", &lease.heartbeat_errors), ("node_puts", &lease.node_puts), ("drain_wakes", &lease.drain_wakes)] {
+                let _ = writeln!(text, "simpledb_dist_schema_{name}_total {}", count.load(Ordering::Relaxed));
+            }
+            d.request_profiles.render(&mut text);
+            for (n, c) in [("one_pc_rpc_us_total", &d.one_pc_rpc_us), ("one_pc_advance_us_total", &d.one_pc_advance_us), ("direct_inserts_total", &d.direct_inserts), ("tx_1pc_total", &d.tx_1pc_total), ("tx_2pc_async_total", &d.tx_2pc_async_total), ("tx_2pc_classic_total", &d.tx_2pc_classic_total), ("tx_retries_total", &d.tx_retries_total), ("locks_resolved_total", &d.locks_resolved_total), ("partial_agg_total", &d.partial_agg_total), ("splits_total", &d.splits_total),
                 ("auth_cache_hits_total", &d.auth_cache.hits), ("auth_cache_misses_total", &d.auth_cache.misses),
                 ("auth_cache_invalidations_total", &d.auth_cache.invalidations), ("grpc_unary_total", &d.grpc.unary_total),
                 ("grpc_scan_stream_total", &d.grpc.scan_stream_total), ("grpc_load_stream_total", &d.grpc.load_stream_total),
@@ -608,7 +634,10 @@ afns! {
         } else if let Some(ref dist) = state.dist && parts.method == Method::POST
             && matches!(path, "/v1/query" | "/v1/query/batch" | "/v1/query/stream" | "/v1/prepare" | "/v1/execute" | "/v1/tx/batch" | "/v1/tx/begin" | "/v1/tx/commit" | "/v1/tx/rollback")
         {
-            match Box::pin(try_handle_distributed(dist, state.auth_enabled, (path, &parts.headers, &body_bytes, tenant))).await {
+            let span = tracing::debug_span!("distributed_request", trace_id = tc.trace_id_str(), span_id = tc.span_id_str(),
+                path, operation = tracing::field::Empty, access = tracing::field::Empty, fallback = tracing::field::Empty);
+            let handle = try_handle_distributed(dist, state.auth_enabled, &span, (path, &parts.headers, &body_bytes, tenant));
+            match tracing::Instrument::instrument(Box::pin(handle), span.clone()).await {
                 DistHandle::Responded(r) => return r, DistHandle::Forward(g, signed) => { local_ddl_guard = g; signed_tenant = signed; }
             }
         }
@@ -801,7 +830,8 @@ afns! {
         } else { e })?;
         Ok(Some(resp))
     }
-    async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, req: (&str, &HeaderMap, &Bytes, &str)) -> DistHandle {
+    async fn try_handle_distributed(dist: &Arc<DistributedRuntime>, auth_enabled: bool, span: &tracing::Span, req: (&str, &HeaderMap, &Bytes, &str)) -> DistHandle {
+        let started = Instant::now();
         let (path, headers, body_bytes, tenant) = req; let res: DbResult<DistHandle> = async {
             // Phase E3: Parse QueryRequest once for query endpoints instead of double-parsing
             // JSON into `serde_json::Value` + `QueryRequest`.
@@ -840,7 +870,16 @@ afns! {
                 }
             }
             let has_gtx = [header_str(headers, HDR_TX_ID), query.as_ref().and_then(|q| q.tx_id.as_deref())].into_iter().flatten().any(|s| s.starts_with(GLOBAL_TX_PREFIX));
-            let exclusive = path == "/v1/query" && !has_gtx && query.as_ref().is_some_and(|r| classify_sql(&r.sql) == StatementKind::Ddl);
+            let kind = query.as_ref().filter(|_| path != "/v1/prepare").map(|q| classify_sql(&q.sql));
+            if !span.is_disabled() {
+                span.record("operation", match kind {
+                    Some(StatementKind::ReadOnly) => "read",
+                    Some(StatementKind::Write) => "write",
+                    Some(StatementKind::Ddl) => "ddl",
+                    _ => "session",
+                });
+            }
+            let exclusive = path == "/v1/query" && !has_gtx && kind == Some(StatementKind::Ddl);
             let snap = (path == "/v1/query" && !exclusive && !has_gtx).then(|| query.as_ref().and_then(|r| r.as_of_lsn).or_else(|| extract_u64_header(headers, HDR_AS_OF_LSN))).flatten();
             // Reserve >= 40s headroom below ACCESS_TTL_SECS (120s) on shared requests so a
             // detached 2PC/1PC drain (35s max) finishes before coordinator lease expiry.
@@ -854,7 +893,7 @@ afns! {
                 && header_str(headers, HDR_TX_ID).is_none() && query.as_ref().is_some_and(|q| q.tx_id.is_none());
             if standalone && let Some(q) = query.as_ref() {
                 let db = extract_database(headers, q.database.as_deref()); let v = dist.catalog.cached_version();
-                let is_local_candidate = matches!(classify_sql(&q.sql), StatementKind::ReadOnly | StatementKind::Write)
+                let is_local_candidate = matches!(kind, Some(StatementKind::ReadOnly | StatementKind::Write))
                     && !q.sql.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"__gidx_"))
                     && if dist.catalog.is_empty_fast() || !dist.catalog.has_tables_for_tenant(tenant) {
                         true
@@ -872,7 +911,6 @@ afns! {
                 if is_local_candidate {
                     if dist.tso.bootstrap.etcd.is_some() {
                         if let Some(_lg) = dist.schema_lease.try_enter_lease_fast() {
-                            dist.schema_lease.record_fast_path_hit();
                             return Ok(DistHandle::Forward(None, signed_tenant));
                         }
                     } else if v == dist.catalog.store().schema_version().await? {
@@ -885,8 +923,7 @@ afns! {
                     .is_some_and(|b| b.queries.iter().any(|q| matches!(classify_sql(&q.sql), StatementKind::Ddl | StatementKind::Prepared))),
                 "/v1/tx/batch" => serde_json::from_slice::<BatchTxRequest>(body_bytes).ok()
                     .is_some_and(|b| b.statements.iter().any(|s| matches!(classify_sql(&s.sql), StatementKind::Ddl | StatementKind::Prepared))),
-                "/v1/query" | "/v1/query/stream" => query.as_ref()
-                    .is_some_and(|q| matches!(classify_sql(&q.sql), StatementKind::Ddl | StatementKind::Prepared)),
+                "/v1/query" | "/v1/query/stream" => matches!(kind, Some(StatementKind::Ddl | StatementKind::Prepared)),
                 _ => false,
             }; if exclusive || snap.is_some() {
                 let Some(q) = query.as_ref() else { return Ok(DistHandle::Forward(None, signed_tenant)) }; let g = dist.acquire(None, false).await?;
@@ -966,8 +1003,10 @@ afns! {
             // shared Access key up front, never extend a lease_fast guard past its fence.
             let long_read = matches!(&preplanned, Some((_, simpledb_sql::DistributedPlan::Relational { .. }
                 | simpledb_sql::DistributedPlan::TwoStageAgg { .. })));
-            let lease_guard = if !long_read && !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some() {
-                if dist.schema_lease.active_job_count() > 0 && path == "/v1/query" && let Some(q) = query.as_ref() {
+            let entering = Instant::now();
+            let eligible = !long_read && !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some();
+            let lease_guard = if eligible {
+                let admission = if dist.schema_lease.active_job_count() > 0 && path == "/v1/query" && let Some(q) = query.as_ref() {
                     let cur_gen = dist.catalog.snapshot_gen();
                     if !preplanned.as_ref().is_some_and(|(g, _)| *g == cur_gen) {
                         let db = extract_database(headers, q.database.as_deref());
@@ -980,12 +1019,15 @@ afns! {
                         .as_ref()
                         .map(|(_, p)| p.referenced_tables().into_iter().map(|(d, t)| (tenant.to_owned(), d, t)).collect())
                         .unwrap_or_default();
-                    dist.schema_lease.try_enter_lease_fast_for_tables(&refs)
+                    dist.schema_lease.enter_lease_fast_for_tables(&refs)
                 } else {
-                    dist.schema_lease.try_enter_lease_fast()
-                }
+                    dist.schema_lease.enter_lease_fast_for_tables(&[])
+                };
+                admission.inspect_err(|reason| { span.record("fallback", *reason); }).ok()
             } else { None };
             let lease_fast = lease_guard.is_some();
+            let (access_kind, profile) = dist.request_profiles.select(eligible, lease_fast);
+            if !span.is_disabled() { span.record("access", access_kind); }
             let req_ttl = if lease_fast {
                 ttl.min(dist.schema_lease.lease_ttl().saturating_sub(Duration::from_secs(5)).max(Duration::from_secs(5)))
             } else {
@@ -993,7 +1035,8 @@ afns! {
             };
             let access = if let Some(lg) = lease_guard {
                 Arc::new(crate::control::Access::lease_backed(dist.catalog.cached_version(), dist.tso.bootstrap.clone(), lg))
-            } else { Arc::new(dist.acquire(snap, exclusive).await?) };
+            } else { Arc::new(dist.acquire(snap, exclusive).await.inspect_err(|_| profile.rejected(started, entering))?) };
+            let running = Instant::now();
             let mut hold = AccessHold { access: Some(access), dist: dist.clone(), defer: !exclusive };
             let out = tokio::time::timeout(req_ttl, async {
                 let guard = hold.access.as_deref().unwrap(); if guard.version != dist.catalog.cached_version() { dist.catalog.refresh().await?; }
@@ -1025,12 +1068,15 @@ afns! {
                 }
                 Ok(Some(r))
             }).await;
+            let leaving = Instant::now();
             let err_out = !matches!(&out, Ok(Ok(None))) && !matches!(&out, Ok(Ok(Some(r))) if !r.status().is_server_error() && !matches!(r.status(), StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT));
             let has_detached = dist.has_detached_2pc();
             let fwd_guard = if matches!(&out, Ok(Ok(None))) && hold_on_forward { hold.access.take() } else {
                 if !(hold.defer && has_detached && err_out) && let Some(a) = hold.access.take() { release_shared(a).await; }
                 None
-            }; out.unwrap_or_else(|_| {
+            };
+            profile.finish(access_kind, started, entering, running, leaving);
+            out.unwrap_or_else(|_| {
                 let mutating = matches!(path, "/v1/tx/commit" | "/v1/tx/batch" | "/v1/query");
                 if has_detached || mutating { Err(DbError::CommitOutcomeUnknown("distributed request lease expired".into())) } else { Err(DbError::TransactionAborted("distributed request lease expired".into())) }
             }).map(|opt| match opt { Some(r) => DistHandle::Responded(r), None => DistHandle::Forward(fwd_guard, signed_tenant) })

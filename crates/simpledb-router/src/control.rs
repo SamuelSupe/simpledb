@@ -143,7 +143,12 @@ impl Bootstrap {
         async fn cell(&self, cmd: Control) -> DbResult<DistRpcResp> {
             let t = match &cmd {
                 Control::Leave(_) | Control::Allocate(..) | Control::Advance(..) => Duration::from_secs(3), _ => Duration::from_secs(30),
-            }; send_with_timeout(&self.client, self.token.as_deref(), &self.directory.default_cell.require_primary()?.url, &DistRpcReq::Control(cmd), t).await
+            };
+            let deadline = tokio::time::Instant::now() + t;
+            let primary = self.directory.default_cell.primary_for_dispatch(deadline).await?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() { return Err(busy_err("control deadline elapsed before dispatch")); }
+            send_with_timeout(&self.client, self.token.as_deref(), &primary.url, &DistRpcReq::Control(cmd), remaining).await
         }
         pub async fn bind(&self, catalog: &str, mode: &TsoMode) -> DbResult<String> {
             let clock = match mode { TsoMode::Embedded => "embedded", TsoMode::Remote { endpoints } => endpoints.first().ok_or_else(|| DbError::TsoUnavailable("missing remote TSO endpoint".into()))? };
@@ -268,6 +273,13 @@ impl GlobalCatalogStore for Bootstrap {
 }
 
 impl RouterClock {
+    pub(crate) fn client_metrics(&self) -> (bool, Option<Arc<simpledb_tso::TsoBatchMetrics>>) {
+        let current = self.current.read();
+        match current.as_ref() {
+            Some(c) => (c.local_server().is_some(), c.remote_metrics()),
+            None => (false, None),
+        }
+    }
     fns! {
         fn remote(&self, addr: String) -> Arc<TsoBatchClient> { self.remote_endpoints(vec![addr]) }
         fn remote_endpoints(&self, addrs: Vec<String>) -> Arc<TsoBatchClient> {

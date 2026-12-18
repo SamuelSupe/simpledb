@@ -91,7 +91,7 @@ impl EtcdGlobalCatalog {
         let txn = Txn::new()
             .when(guards)
             .and_then([TxnOp::get(self.k("ha/spec"), None)]);
-        let result = self.client.active().txn(txn).await.map_err(storage)?;
+        let result = self.client.lease_member().client.txn(txn).await.map_err(storage)?;
         if !result.succeeded() {
             return Ok(None);
         }
@@ -226,16 +226,42 @@ impl EtcdGlobalCatalog {
     }
 
     pub async fn report_ha_routes(&self, report: &RouterReport, lease: i64) -> DbResult<()> {
-        self.client
-            .active()
-            .put(
-                self.k(&format!("ha/routers/{}", report.router_id)),
-                enc_json(report)?,
-                Some(PutOptions::new().with_lease(lease)),
-            )
-            .await
-            .map_err(storage)?;
-        Ok(())
+        let snap = self.managed_snapshot().await?;
+        if self.publish_observed_routes(&snap, report, lease).await? {
+            Ok(())
+        } else {
+            Err(conflict("superseded Router observation"))
+        }
+    }
+
+    /// Never overwrite a newer report, including one from a replacement
+    /// Router process that has adopted the same logical ID.
+    pub async fn publish_observed_routes(
+        &self,
+        snap: &ManagedSnapshot,
+        report: &RouterReport,
+        lease: i64,
+    ) -> DbResult<bool> {
+        let suffix = format!("routers/{}", report.router_id);
+        let key = self.k(&format!("ha/{suffix}"));
+        let ttl = (snap.persisted.spec.ha.lease_ttl_ms / 2).min(2_000);
+        if report.generation != snap.persisted.generation
+            || report.observed_at_ms.abs_diff(now_unix_ms()) >= ttl
+            || snap.routers.get(&report.router_id).is_some_and(|r| r.observed_at_ms > report.observed_at_ms)
+        {
+            return Ok(false);
+        }
+        let previous = snap.revisions.get(&suffix).copied().unwrap_or(0);
+        let mut guards = vec![
+            Compare::mod_revision(self.k("ha/spec"), Equal, snap.spec_revision),
+            Compare::mod_revision(key.as_str(), Equal, previous),
+        ];
+        if previous != 0 {
+            guards.push(Compare::lease(key.as_str(), Equal, lease));
+        }
+        let put = TxnOp::put(key, enc_json(report)?, Some(PutOptions::new().with_lease(lease)));
+        let txn = Txn::new().when(guards).and_then([put]);
+        Ok(self.client.active().txn(txn).await.map_err(storage)?.succeeded())
     }
 
     fn action_guards(

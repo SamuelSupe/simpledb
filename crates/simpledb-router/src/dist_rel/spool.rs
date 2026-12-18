@@ -57,7 +57,7 @@ impl Reservation {
         if bytes == 0 { return true; }
         if self.0.try_alloc(bytes).is_ok() { self.1 += bytes; true } else { false }
     }
-    fn shrink_to(&mut self, target: u64) {
+    pub(super) fn shrink_to(&mut self, target: u64) {
         if self.1 > target {
             self.0.release_mem(self.1 - target);
             self.1 = target;
@@ -244,6 +244,7 @@ impl Run {
                         }
                         buf.resize(len as usize, 0);
                         f.read_exact(buf).map_err(sto_err)?;
+                        self.budget.qos.profile().exchange.spill_read_bytes.fetch_add(len + 8, Ordering::Relaxed);
                         remaining -= len + 8;
                     }
                     self.budget.qos.check_deadline()?;

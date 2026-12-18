@@ -78,6 +78,7 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
     };
     let mut sorted = vec![];
     let mut mem = b.reserve(0)?;
+    let prefix = group.ordered_prefix();
     for part in parts {
         let mut budget = CellBudget::from_qos(&b.qos);
         part.visit(|row| {
@@ -86,12 +87,19 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
             }
             Ok(())
         })?;
-        let rows = group.flush(&mut budget)?;
+        let mut rows = group.flush(&mut budget)?;
         if group.needs_final_sort() {
+            if let Some(k) = prefix {
+                group.keep_prefix(&mut rows, k);
+            }
             let bytes = rows.iter().map(|r| approx_row_bytes(r)).sum();
             budget.release_partition();
             mem.grow(bytes)?;
             sorted.extend(rows);
+            if let Some(k) = prefix {
+                group.keep_prefix(&mut sorted, k);
+                mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
+            }
         } else {
             for row in rows {
                 result.run.push_owned(row)?;
@@ -101,7 +109,9 @@ pub(super) fn project(input: Batch, sql: String, scalars: HashMap<String, Datum>
     }
     if group.needs_final_sort() {
         group.finish(&mut sorted, &b.qos)?;
+        mem.shrink_to(sorted.iter().map(|r| approx_row_bytes(r)).sum());
         for row in sorted {
+            mem.shrink_to(mem.held().saturating_sub(approx_row_bytes(&row)));
             result.run.push_owned(row)?;
         }
     }

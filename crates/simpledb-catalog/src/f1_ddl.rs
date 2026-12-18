@@ -86,9 +86,27 @@ pub struct LeaseFastGuard {
 }
 impl Drop for LeaseFastGuard {
     fn drop(&mut self) {
-        if self.tracker.inflight_lease_fast.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.tracker.barrier_notify.notify_waiters();
-        }
+        self.tracker.leave_fast();
+    }
+}
+
+const MISS_REASONS: [&str; 6] = ["unregistered", "watch", "lease", "ddl", "exclusive", "table"];
+
+#[derive(Default)]
+pub struct SchemaLeaseMetrics {
+    misses: [[AtomicU64; MISS_REASONS.len()]; 2],
+    pub heartbeat_ticks: AtomicU64,
+    pub heartbeat_notifications: AtomicU64,
+    pub heartbeat_errors: AtomicU64,
+    pub node_puts: AtomicU64,
+    pub drain_wakes: AtomicU64,
+}
+
+impl SchemaLeaseMetrics {
+    pub fn misses(&self) -> impl Iterator<Item = (&'static str, &'static str, u64)> + '_ {
+        self.misses.iter().zip(["entry", "recheck"]).flat_map(|(counters, phase)| {
+            counters.iter().zip(MISS_REASONS).map(move |(v, reason)| (phase, reason, v.load(Ordering::Relaxed)))
+        })
     }
 }
 
@@ -97,6 +115,8 @@ pub struct SchemaLeaseTracker {
     fenced: AtomicBool, legacy_ddl_active: AtomicBool, node_lease_registered: AtomicBool, exclusive_active: AtomicBool,
     node_lease_reg_rev: AtomicI64, watch_observed_rev: AtomicI64,
     exclusive_barrier_rev: AtomicI64, inflight_lease_fast: AtomicU64, barrier_notify: Notify,
+    published_ack: AtomicI64, watch_suspended: AtomicBool, wake_every_drain: bool,
+    pub metrics: SchemaLeaseMetrics,
     fast_path_hits: AtomicU64, watch_events_applied: AtomicU64,
     table_jobs: DashMap<String, TableDdlJob>,
 }
@@ -110,6 +130,9 @@ impl SchemaLeaseTracker {
             node_lease_registered: AtomicBool::new(false), exclusive_active: AtomicBool::new(false),
             node_lease_reg_rev: AtomicI64::new(0), watch_observed_rev: AtomicI64::new(0),
             exclusive_barrier_rev: AtomicI64::new(0), inflight_lease_fast: AtomicU64::new(0), barrier_notify: Notify::new(),
+            published_ack: AtomicI64::new(0), watch_suspended: AtomicBool::new(false),
+            wake_every_drain: std::env::var("SIMPLEDB_SCHEMA_HEARTBEAT").as_deref() == Ok("legacy"),
+            metrics: SchemaLeaseMetrics::default(),
             fast_path_hits: AtomicU64::new(0), watch_events_applied: AtomicU64::new(0), table_jobs: DashMap::new(),
         })
     }
@@ -117,7 +140,7 @@ impl SchemaLeaseTracker {
     pub fn lease_ttl(&self) -> Duration { Duration::from_millis(self.lease_ttl_ms) }
     #[inline] fn now_rel_ms(&self) -> u64 { (self.origin.elapsed().as_millis() as u64).saturating_add(1) }
     #[inline] pub fn is_lease_valid(&self) -> bool {
-        if self.fenced.load(Ordering::Acquire) { return false; }
+        if self.fenced.load(Ordering::Acquire) || self.watch_suspended.load(Ordering::SeqCst) { return false; }
         let last = self.last_sync_ms.load(Ordering::Acquire); last != 0 && self.now_rel_ms().saturating_sub(last) < self.lease_ttl_ms
     }
     #[inline] pub fn record_sync(&self, schema_version: u64) {
@@ -136,6 +159,27 @@ impl SchemaLeaseTracker {
     }
     #[inline] pub fn record_watch_rev(&self, rev: i64) {
         if rev > 0 { self.watch_observed_rev.fetch_max(rev, Ordering::SeqCst); }
+    }
+    pub(crate) fn suspend_watch(&self) { self.watch_suspended.store(true, Ordering::SeqCst); }
+    pub(crate) fn resume_watch(&self, rev: i64) {
+        self.record_watch_rev(rev);
+        self.watch_suspended.store(false, Ordering::SeqCst);
+    }
+    pub fn watch_lag(&self) -> i64 {
+        self.node_lease_reg_rev.load(Ordering::SeqCst).saturating_sub(self.watch_observed_rev.load(Ordering::SeqCst)).max(0)
+    }
+    pub(crate) fn record_published_ack(&self, rev: i64) {
+        self.published_ack.fetch_max(rev, Ordering::SeqCst);
+    }
+    fn leave_fast(&self) {
+        // An exclusive arrival also notifies, covering a race with the last reader's exit.
+        if self.inflight_lease_fast.fetch_sub(1, Ordering::SeqCst) == 1
+            && (self.wake_every_drain || (self.is_exclusive_active()
+                && self.exclusive_barrier_rev() > self.published_ack.load(Ordering::SeqCst)))
+        {
+            self.metrics.drain_wakes.fetch_add(1, Ordering::Relaxed);
+            self.barrier_notify.notify_waiters();
+        }
     }
     #[inline] pub fn is_node_lease_registered(&self) -> bool { self.node_lease_registered.load(Ordering::SeqCst) }
     #[inline] pub fn set_legacy_ddl_active(&self, active: bool) {
@@ -170,31 +214,31 @@ impl SchemaLeaseTracker {
     /// tables with an active F1 `TableDdlJob` fall back to etcd while unrelated tables stay on
     /// the zero-etcd fast path. When `tables` is empty, fails closed if any `TableDdlJob` is active.
     pub fn try_enter_lease_fast_for_tables(self: &Arc<Self>, tables: &[(String, String, String)]) -> Option<LeaseFastGuard> {
-        let ok = || {
-            let table_clear = if tables.is_empty() {
-                self.table_jobs.is_empty()
-            } else {
-                !tables.iter().any(|(t, d, n)| self.table_jobs.contains_key(&Self::job_key(t, d, n)))
-            };
-            let reg_rev = self.node_lease_reg_rev.load(Ordering::SeqCst);
-            let watch_ok = reg_rev == 0 || self.watch_observed_rev.load(Ordering::SeqCst) >= reg_rev;
-            self.node_lease_registered.load(Ordering::SeqCst)
-                && watch_ok
-                && self.is_lease_valid()
-                && !self.legacy_ddl_active.load(Ordering::SeqCst)
-                && !self.exclusive_active.load(Ordering::SeqCst)
-                && table_clear
+        self.enter_lease_fast_for_tables(tables).ok()
+    }
+    /// Same admission proof as `try_enter_lease_fast_for_tables`, with the precise
+    /// fallback reason captured at the failing check for the request's trace.
+    pub fn enter_lease_fast_for_tables(self: &Arc<Self>, tables: &[(String, String, String)]) -> Result<LeaseFastGuard, &'static str> {
+        let check = |phase: usize| {
+            let reason = if !self.is_node_lease_registered() { 0 }
+            else if self.watch_suspended.load(Ordering::SeqCst) || self.watch_lag() > 0 { 1 }
+            else if !self.is_lease_valid() { 2 }
+            else if self.is_legacy_ddl_active() { 3 }
+            else if self.is_exclusive_active() { 4 }
+            else if (tables.is_empty() && !self.table_jobs.is_empty())
+                || tables.iter().any(|(t, d, n)| self.table_jobs.contains_key(&Self::job_key(t, d, n))) { 5 }
+            else { return Ok(()); };
+            self.metrics.misses[phase][reason].fetch_add(1, Ordering::Relaxed);
+            Err(MISS_REASONS[reason])
         };
-        if !ok() { return None; }
+        check(0)?;
         self.inflight_lease_fast.fetch_add(1, Ordering::SeqCst);
-        if !ok() {
-            if self.inflight_lease_fast.fetch_sub(1, Ordering::SeqCst) == 1 {
-                self.barrier_notify.notify_waiters();
-            }
-            return None;
+        if let Err(reason) = check(1) {
+            self.leave_fast();
+            return Err(reason);
         }
         self.fast_path_hits.fetch_add(1, Ordering::Relaxed);
-        Some(LeaseFastGuard { tracker: self.clone() })
+        Ok(LeaseFastGuard { tracker: self.clone() })
     }
     pub fn replace_table_jobs(&self, jobs: Vec<TableDdlJob>) { self.table_jobs.clear(); for j in jobs { self.set_table_job(j); } }
     #[inline] pub fn loaded_version(&self) -> u64 { self.loaded_version.load(Ordering::Acquire) }
@@ -224,6 +268,57 @@ impl SchemaLeaseTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn ordinary_drain_is_quiet_but_last_barrier_reader_wakes_ack() {
+        let mut t = SchemaLeaseTracker::new("node", DEFAULT_SCHEMA_LEASE_TTL);
+        Arc::get_mut(&mut t).unwrap().wake_every_drain = false;
+        t.set_node_lease_registered_at(true, 7);
+        t.record_sync(1);
+        t.record_watch_rev(7);
+        let quiet = t.notified_barrier();
+        tokio::pin!(quiet);
+        quiet.as_mut().enable();
+        for _ in 0..32 { drop(t.try_enter_lease_fast().unwrap()); }
+        assert!(tokio::time::timeout(Duration::ZERO, &mut quiet).await.is_err());
+        let first = t.try_enter_lease_fast().unwrap();
+        let last = t.try_enter_lease_fast().unwrap();
+        t.set_exclusive_state(true, 8);
+        quiet.await;
+        assert!(t.try_enter_lease_fast().is_none());
+        let drain = t.notified_barrier();
+        tokio::pin!(drain);
+        drain.as_mut().enable();
+        drop(first);
+        assert!(t.ackable_barrier_rev().is_none());
+        assert!(tokio::time::timeout(Duration::ZERO, &mut drain).await.is_err());
+        drop(last);
+        tokio::time::timeout(Duration::from_millis(100), drain).await.unwrap();
+        assert_eq!(t.ackable_barrier_rev(), Some(8));
+        assert_eq!(t.metrics.drain_wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn renewal_cannot_open_fast_path_during_watch_rebuild() {
+        let t = SchemaLeaseTracker::new("node", DEFAULT_SCHEMA_LEASE_TTL);
+        t.set_node_lease_registered_at(true, 100);
+        t.record_sync(1);
+        t.record_watch_rev(100);
+        assert!(t.try_enter_lease_fast().is_some());
+        t.suspend_watch();
+        t.record_sync(2);
+        assert_eq!(t.enter_lease_fast_for_tables(&[]).err(), Some("watch"));
+        t.set_node_lease_registered_at(true, 110);
+        t.resume_watch(109);
+        assert!(t.try_enter_lease_fast().is_none());
+        assert_eq!(t.watch_lag(), 1);
+        t.set_exclusive_state(true, 110);
+        t.record_watch_rev(110);
+        assert!(t.try_enter_lease_fast().is_none());
+        t.set_exclusive_state(false, 111);
+        assert!(t.try_enter_lease_fast().is_some());
+        let misses = t.metrics.misses().filter(|(_, _, n)| *n > 0).collect::<Vec<_>>();
+        assert_eq!(misses, [("entry", "watch", 2), ("entry", "exclusive", 1)]);
+    }
     #[test]
     fn f1_schema_state_machine_enforces_adjacent_transitions() {
         let mut job = TableDdlJob { job_id: 1, tenant_slug: "t1".into(), db_name: "db1".into(), table_name: "orders".into(), table_id: 100, physical_id: 0, action: TableDdlKind::AddGlobalIndex { index_name: "idx_uid".into() }, state: SchemaState::Absent, schema_version: 1, target_cells: vec!["cell-1".into()], owner_node: "router-1".into(), updated_at_ms: 0 };

@@ -39,6 +39,7 @@ pub fn supported_read(req: &DistRpcReq) -> bool {
                 | DistReadOp::SelectKeys(..)
                 | DistReadOp::PartialAgg(..)
                 | DistReadOp::CellTask(..)
+                | DistReadOp::JoinPage(..)
         )
     )
 }

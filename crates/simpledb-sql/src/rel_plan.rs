@@ -5,6 +5,8 @@
 //! and Cross-Shard Window Functions under a single snapshot `read_ts`, recursive RBAC, and `QueryQos`.
 mod optimize;
 pub mod batch;
+pub mod compound;
+pub mod physical;
 use crate::collated_ops::{
     EvalStep, InMemoryGroupAgg, PredStep, datums_eq_collated, dedup_rows_collated,
     expand_select_aliases, sort_dedup_slice_collated,
@@ -297,14 +299,17 @@ impl RelPlan {
                 };
                 format!("{tag}({}, {})", left.describe(), right.describe())
             }
-            Self::HashJoin { left, right, join_type, .. } => {
+            Self::HashJoin { left, right, join_type, equi_pairs_sql, residual_on_sql } => {
                 let jt = match join_type {
                     ShuffleJoinType::Left => "LeftHashJoin",
                     ShuffleJoinType::Right => "RightHashJoin",
                     ShuffleJoinType::Cross => "CrossJoin",
                     ShuffleJoinType::Inner => "HashJoin",
                 };
-                format!("{jt}({}, {})", left.describe(), right.describe())
+                let candidate = if matches!(join_type, ShuffleJoinType::Inner) && residual_on_sql.is_none() {
+                    physical::leaf::describe_inner(left, right, equi_pairs_sql).unwrap_or_default()
+                } else { String::new() };
+                format!("{jt}{candidate}({}, {})", left.describe(), right.describe())
             }
             Self::SemiAntiJoin { outer, inner, kind } => {
                 let tag = match kind {
@@ -317,9 +322,10 @@ impl RelPlan {
                 };
                 format!("{tag}({}, {})", outer.describe(), inner.describe())
             }
-            Self::ProjectFilterAggWindow { input, query_sql, .. } => {
+            Self::ProjectFilterAggWindow { input, query_sql, scalar_subs } => {
                 let tag = if query_sql.to_ascii_uppercase().contains(" OVER") { "RelationalWindow" } else { "ProjectFilter" };
-                format!("{tag}({})", input.describe())
+                let physical = physical::describe_project(input, query_sql, !scalar_subs.is_empty());
+                format!("{tag}{physical}({})", input.describe())
             }
         }
     }

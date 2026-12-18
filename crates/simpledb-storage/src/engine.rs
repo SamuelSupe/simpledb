@@ -321,8 +321,36 @@ impl Batch {
     def_fns! {
         fn new(max_b: usize, tcap: usize) -> Self { Self(Vec::with_capacity(32), 0, HashMap::new(), max_b, tcap) }
         fn push(&mut self, req: CommitReq, deferred: &mut VecDeque<CommitReq>) -> bool {
-            let tb = self.2.get(&req.0.0).copied().unwrap_or(0); when!(tb > 0 && tb + req.2 > self.4 => deferred.push_back(req); return false);
+            let tb = self.2.get(&req.0.0).copied().unwrap_or(0);
+            // A single oversize transaction still makes progress through the
+            // existing fallback. Never split it or let a later request pass it.
+            if (!self.0.is_empty() && self.1.saturating_add(req.2) > self.3) || (tb > 0 && tb.saturating_add(req.2) > self.4) {
+                deferred.push_front(req);
+                return false;
+            }
             self.1 += req.2; *self.2.entry(req.0.0).or_insert(0) += req.2; self.0.push(req); true
+        }
+        // Overlap collection with the previous durable frontier. A barrier,
+        // a full batch or a deferred request always ends collection first.
+        async fn collect_pending(
+            &mut self, rx: &mut mpsc::UnboundedReceiver<CommitItem>, def: &mut VecDeque<CommitReq>, ctrl: &mut CtrlBuf,
+            confirmed: impl std::future::Future<Output = bool>, target: usize,
+        ) {
+            tokio::pin!(confirmed);
+            while self.0.len() < target && self.1 < self.3 && def.is_empty() && ctrl.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = &mut confirmed => {
+                        self.drain(rx, def, ctrl);
+                        break;
+                    }
+                    item = rx.recv() => {
+                        let Some(req) = item.and_then(|it| ctrl.route(it)) else { break };
+                        if !self.push(req, def) { break; }
+                        self.drain(rx, def, ctrl);
+                    }
+                }
+            }
         }
         // BUG-65: while control ops are pending, do not refill `deferred` from `rx`.
         fn drain(&mut self, rx: &mut mpsc::UnboundedReceiver<CommitItem>, def: &mut VecDeque<CommitReq>, ctrl: &mut CtrlBuf) {
@@ -1004,7 +1032,7 @@ def_fns! {
 }
 impl PrimaryInner {
     def_fns! {
-        pub(super) fn fence_and_notify(&self) { self.fenced.store(true, REL); self.durable_notify.notify_waiters(); }
+        pub(super) fn fence_and_notify(&self) { self.fence_once("commit_worker", None); }
         fn p(&self, i: usize) -> u64 { self.atoms[i].load(ACQ) }
         fn check_unfenced(&self) -> R<()> { bail_if!(self.fenced.load(ACQ) || self.lease_expired(), E::WriterFenced); Ok(()) }
         fn check_writable(&self) -> R<()> { bail_if!(self.check_unfenced().is_err() || self.shutdown.load(ACQ), E::WriterFenced); Ok(()) }
@@ -1165,7 +1193,8 @@ impl PrimaryInner {
             }
         }
         async fn admit_write(&self, tid: Tid, approx: usize) -> R<CommitPermit> {
-            self.check_writable()?; let (l0, imm) = { let g = self.core.state.read(); (g.2.l0_ssts.len(), g.1.len()) };
+            self.check_writable()?;
+            let (l0, imm) = { let g = self.core.state.read(); (g.2.l0_ssts.len(), g.1.len()) };
             bail_if!(l0 >= self.core.cfg.l0_stop_trigger || imm >= self.core.cfg.max_imm_memtables * 2, E::ServerBusy(format!("write backpressure active (l0={l0}, imm={imm})")));
             if let Some(ref b) = self.mem_budget && b.memtable_over_budget() {
                 let _ = self.freeze_active_for_memory_pressure();
@@ -1180,7 +1209,23 @@ impl PrimaryInner {
                     b.memtable_in_use_bytes(), b.memtable_budget_bytes()
                 )));
             }
-            when!(l0 >= self.core.cfg.l0_slowdown_trigger => tokio::time::sleep(ms(5)).await); self.commit_queue.admit(tid, approx)
+            when!(l0 >= self.core.cfg.l0_slowdown_trigger => tokio::time::sleep(ms(5)).await);
+            // Recheck after a possible memory/backpressure wait.
+            if self.core.cfg.replicated_wal && self.core.cfg.wal_voters.is_none() {
+                // A stalled upload can leave a large unpublished suffix. Yield once before
+                // admission, without holding a WAL slot or waiting behind a background permit.
+                if let simpledb_common::config::CoordinatorConfig::Etcd(ec) = &self.core.cfg.coordinator
+                    && let Some(session) = ec.managed.as_ref().filter(|s| s.isolate_wal_io)
+                    && let Some(b) = self.meta_backend.replicated_backend()
+                    && b.archive_backlog().0.saturating_mul(4) >= session.max_pending_batches.saturating_mul(3)
+                {
+                    self.commit_queue.record_archive_wait();
+                    tokio::time::sleep(ms(5)).await;
+                }
+                self.check_writable()?;
+                self.wait_for_lease_margin().await?;
+            }
+            self.commit_queue.admit(tid, approx)
         }
         async fn run_compaction(&self, hint: Lsn, lvl: Option<(usize, u64)>, force: bool) -> R<bool> {
             let _cg = self.locks[L_COMPACT].lock().await; self.check_unfenced()?;
@@ -1261,7 +1306,8 @@ impl PrimaryStorage {
         }
         pub fn is_fenced(&self) -> bool { self.inner.check_unfenced().is_err() }
         pub fn admits_commits(&self) -> bool { self.admission.try_read().is_ok() && !self.is_fenced() }
-        pub fn mark_fenced(&self) { self.inner.fence_and_notify(); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one(); }
+        pub fn mark_fenced(&self) { self.mark_fenced_for("retired"); }
+        pub fn mark_fenced_for(&self, reason: &'static str) { self.inner.fence_once(reason, None); }
         pub fn current_manifest_snapshot(&self) -> Arc<Mf> { self.inner.core.state.read().2.clone() }
         pub async fn wait_for_wal_progress(&self) { self.inner.commit_queue.wait_for_progress().await; }
         pub fn durable_wal_seq(&self) -> u64 { self.inner.p(P_DUR_WAL) }
@@ -1278,7 +1324,7 @@ impl PrimaryStorage {
         pub async fn compact_level_with_budget(&self, src: usize, bud: u64, gc_ts: Lsn) -> R<bool> { self.inner.check_unfenced()?; self.inner.run_compaction(gc_ts, Some((src, bud)), false).await }
         pub async fn graceful_shutdown(&self) -> R<()> {
             self.inner.shutdown.store(true, REL); self.inner.durable_notify.notify_waiters(); self.inner.flush_notify.notify_one(); self.inner.compact_notify.notify_one();
-            let _ = self.drain_commit_queue().await; when!(!self.is_fenced() => _ = self.flush_memtable().await); self.mark_fenced(); Ok(())
+            let _ = self.drain_commit_queue().await; when!(!self.is_fenced() => _ = self.flush_memtable().await); self.mark_fenced_for("shutdown"); Ok(())
         }
         pub(crate) async fn try_update_split_manifest(&self, f: impl FnOnce(&mut Mf) -> bool + Send) -> R<Option<u64>> {
             self.inner.check_unfenced()?; let _cg = self.inner.locks[L_COMPACT].lock().await; self.inner.check_unfenced()?;
@@ -1416,10 +1462,13 @@ impl PrimaryStorage {
                 }
                 _ => (Arc::new(MemTable::for_storage(&cfg)), fl_seq, 0, Vec::new()),
             };
+            let replay_start = Instant::now();
             let (mut mseq, rts, min_ms, mut max_ms, _, mut drops, mut replayed_tbls) = replay_wals_after(&store, &*meta, &active, (replay_after, Some(ep), None, false)).await
                 .inspect_err(|e| when!(matches!(e, E::WriterFenced) => fenced.store(true, REL)))?;
             if matches!(&cfg.coordinator, simpledb_common::config::CoordinatorConfig::Etcd(ec) if ec.managed.is_some()) {
                 bail_if!(meta.metadata_heads().await? != Some((mf.manifest_id, mseq)), cor("managed recovery did not reach the fenced WAL head"));
+                tracing::info!(term, epoch=ep, replay_after, end_seq=mseq, replay_ms=replay_start.elapsed().as_millis() as u64,
+                    "HA verified WAL replay");
             }
             drops.extend(warm_drops); let rts = rts.max(warm_rts);
             max_ms = max_ms.max(mf.last_flushed_unix_ms); if max_ms == 0 && fl_seq > 0 && let Ok(Some(w)) = meta.get_wal_ref(fl_seq).await {
@@ -1651,6 +1700,10 @@ def_fns! {
     async fn run_group_commit_loop(inner: Arc<PrimaryInner>, wal_seq: u64, last_ms: u64, mut rx: mpsc::UnboundedReceiver<CommitItem>) {
         let mut fg = FenceGuard::new(inner.clone()); let (mut deferred, mut ctrl, cfg) = (VecDeque::new(), CtrlBuf::default(), &inner.core.cfg);
         let (fwin, us, tnow) = (ms(cfg.group_commit_interval_ms.max(1)), Duration::from_micros, tokio::time::Instant::now);
+        let policy = std::env::var("SIMPLEDB_PENDING_COALESCE");
+        let pending = cfg.replicated_wal && cfg.wal_voters.is_none() && cfg.adaptive_group_commit;
+        let legacy = matches!(policy.as_deref(), Ok("legacy" | "off" | "0"));
+        let collect_pending = pending && !matches!(policy.as_deref(), Ok("off" | "0"));
         let (mut last_sync_at, mut last_sync_n, mut rel_rate, mut skip_linger) = (None, 0, 2.0f64, 0u8); let (ptx, prx) = mpsc::channel(4096);
         let (phandle, mut sc) = (tokio::spawn(wal_persist::run(inner.clone(), prx)), SeqCtx(&inner, &ptx, wal_seq, last_ms)); loop {
             when!(deferred.is_empty() && !ctrl.is_empty() => sc.run_ctrl_wal(&mut ctrl).await); let first = some_or!(deferred.pop_front() => {
@@ -1666,10 +1719,21 @@ def_fns! {
             const VOTER_MICRO_COLLECT_TARGET: usize = 16;
             let voter_b = cfg.replicated_wal && cfg.adaptive_group_commit && cfg.wal_voters.is_some();
             let target = pick!(local_sync => 8 ; pick!(cfg.replicated_wal && cfg.adaptive_group_commit && !voter_b => 32 ; 256));
-            if inner.check_writable().is_ok() && b.0.len() < target && b.0.len() < 256 && b.1 < b.3 && deferred.is_empty() && ctrl.is_empty() && b.0.iter().any(|r| r.0.1 != Durability::Async) {
+            let eligible = inner.check_writable().is_ok() && b.0.len() < target && b.1 < b.3
+                && deferred.is_empty() && ctrl.is_empty() && b.0.iter().any(|r| r.0.1 != Durability::Async);
+            if eligible && pending && !legacy {
+                if inner.p(P_DUR_WAL) < sc.2 {
+                    let before = b.0.len();
+                    let wait = inner.wait_wal_timeout(sc.2, (fwin * 10).min(ms(20)));
+                    let began = Instant::now();
+                    b.collect_pending(&mut rx, &mut deferred, &mut ctrl, wait, target).await;
+                    inner.commit_queue.record_overlap(began.elapsed(), b.0.len() - before);
+                }
+            } else if eligible {
                 let (now, mut drain_after, mut voter_wait, mut micro_collect) = (tnow(), false, false, false);
                 let out_now = sc.2.saturating_sub(inner.p(P_DUR_WAL));
                 let mut wait_seq = sc.2;
+                let mut collect_goal = target;
                 let (mut dl, linger) = if cfg.adaptive_group_commit {
                     let (iv, out) = (fwin.min(ms(5)), out_now);
                     let mut dl = last_sync_at.map_or(now, |l: tokio::time::Instant| l + iv); if voter_b {
@@ -1697,7 +1761,17 @@ def_fns! {
                         let (burst, coal, idle) = (last_sync_n + ready_n >= target * 3 / 4, out > 0 && ready_n > 1 && inner.p(P_DUR_WAL) >= sc.2, out == 0 && last_sync_n <= 1 && dl <= now);
                         let lg = if burst && coal && ready_n < target && skip_linger > 0 { skip_linger -= 1; Duration::ZERO }
                         else if burst { when!(coal => sample_n = last_sync_n.min(target.saturating_sub(ready_n))); iv.min(ms(2)) }
-                        else { pick!(coal || idle => Duration::ZERO ; us(400)) }; dl = tnow() + lg;
+                        else if collect_pending && coal && prev_us >= 1_200 && last_sync_n >= 2 && ready_n < 6 {
+                            // One RPC per insert removes the Stage barrier that used to align
+                            // arrivals. Collect only behind an active, slow quorum. Stop after
+                            // one or two additional arrivals and skip unproductive windows.
+                            if skip_linger > 0 { skip_linger -= 1; Duration::ZERO }
+                            else {
+                                sample_n = last_sync_n;
+                                collect_goal = ready_n + (last_sync_n / 2).clamp(1, 2);
+                                iv.min(us((prev_us / 4).min(850)))
+                            }
+                        } else { pick!(coal || idle => Duration::ZERO ; us(400)) }; dl = tnow() + lg;
                     } else if !local_sync && out > 0 {
                         drain_after = inner.meta_backend.uses_epoch_paths();
                         let bud = pick!(cfg.wal_upload_concurrency > 1 && out > 1 => (iv * 2).min(ms(5)) ; iv);
@@ -1707,8 +1781,9 @@ def_fns! {
                 } else { (now + fwin.min(us(1200)), us(180)) };
                 // Keep one waiter and one absolute deadline across arrivals.
                 let deadline = dl; let had_voter_wait = voter_wait;
+                let collecting = tnow();
                 let wait = async { tokio::time::timeout_at(deadline, inner.wait_atomic_ge(P_DUR_WAL, wait_seq, false)).await };
-                tokio::pin!(wait); while b.0.len() < target && b.1 < b.3 {
+                tokio::pin!(wait); while b.0.len() < collect_goal && b.1 < b.3 {
                     let now = tnow(); let item = if voter_wait && now < dl {
                         tokio::select! { biased; _ = &mut wait => {
                             voter_wait = false;
@@ -1733,6 +1808,9 @@ def_fns! {
                     if micro_collect && b.0.len() >= VOTER_MICRO_COLLECT_TARGET { break; }
                     if voter_wait && out_now == 1 && b.0.len() >= 12 { break; }
                 }
+                if cfg.replicated_wal && cfg.wal_voters.is_none() && cfg.adaptive_group_commit {
+                    inner.commit_queue.record_collect(prev_us, deadline.saturating_duration_since(collecting), collecting.elapsed(), b.0.len().saturating_sub(ready_n));
+                }
                 when!(had_voter_wait => inner.commit_queue.record_voter_collect(now.elapsed()));
             }
             when!(inner.check_writable().is_err() => b.0.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(E::WriterFenced))); continue);
@@ -1744,10 +1822,10 @@ def_fns! {
             let mut live = Vec::with_capacity(b.0.len());
             b.0.into_iter().for_each(|r| pick!(r.0.3.is_closed() => fail_hdr(r.0, None) ; live.push(r))); cont_if!(live.is_empty());
             let (base_ts, n) = (inner.core.get_a(A_VIS), live.len()); if base_ts.checked_add(n as u64).is_none() {
-                inner.fence_and_notify(); live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 LSN overflow")))); continue;
+                inner.fence_once("lsn_overflow", None); live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 LSN overflow")))); continue;
             }
             let Some(next_seq) = sc.2.checked_add(1) else {
-                inner.fence_and_notify(); live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 sequence overflow")))); continue;
+                inner.fence_once("wal_seq_overflow", None); live.into_iter().for_each(|(h, _, _)| fail_hdr(h, Some(cor("u64 sequence overflow")))); continue;
             }; (sc.2, sc.3) = (next_seq, sc.3.max(now_unix_ms()));
             let (mut cur_ts, mut recs, mut sync_w, mut async_w, mut cbs, mut permits) = (base_ts, Vec::with_capacity(n), vec![], vec![], Vec::with_capacity(n), Vec::with_capacity(n));
             for ((tid, dur, on_ord, tx, permit), ops, _) in live {
@@ -1777,7 +1855,7 @@ def_fns! {
             }
             let job = (wref, (!encode_now).then(|| Box::new(seg)), enc, mid, sync_w, None, permits);
             when!(let Err(mpsc::error::SendError(PersistJob::Wal(p))) = ptx.send(PersistJob::Wal(job)).await =>
-                inner.fence_and_notify(); fail_waiters(p.4.into_iter().chain(async_w), &int_err("wal persister closed")); continue);
+                inner.fence_once("wal_channel_closed", Some(p.0.wal_seq)); fail_waiters(p.4.into_iter().chain(async_w), &int_err("wal persister closed")); continue);
             when!(freeze => inner.flush_notify.notify_one()); async_w.into_iter().for_each(|(tx, ts)| _ = tx.send(Ok(ts)));
         }
         let closed = || sto("group commit sequencer closed"); ctrl.3.into_iter().for_each(|(_, tx)| _ = tx.send(Err(closed())));
@@ -2043,6 +2121,8 @@ impl_storage_engine! {
             ));
             let mut wc = self.inner.commit_queue.snapshot();
             wc.io_throttle_active_total = self.inner.io_limiter.throttle_active_total();
+            wc.compaction_io_pct = u64::from(self.inner.io_limiter.pressure_pct());
+            if let Some(b) = self.inner.meta_backend.replicated_backend() { b.record_metrics(&mut wc); }
             (m.readable_lsn, m.wal_commit) = (self.inner.p(P_READ_LSN), wc);
             m
         }
@@ -2310,7 +2390,9 @@ impl_storage_engine! {
             }
         }
         fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
-            self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)))
+            let mut m = self.core.base_metrics((self.visible_lsn(), self.writer_epoch(), 0, 0, self.pushed_wal_applied.load(RLX)));
+            if let Some(b) = self.meta_backend.replicated_backend() { b.record_metrics(&mut m.wal_commit); }
+            m
         }
     }
 }
@@ -2326,4 +2408,36 @@ fn attach_dr_committer(cfg: &StorageConfig, meta: &Arc<dyn Mcb>) -> R<()> {
         dr.generation,
         dr.mode,
     ))
+}
+
+#[cfg(test)]
+mod pending_batch_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn collection_stops_before_control_and_keeps_the_next_transaction_in_order() {
+        let q = CommitQueue::new(&StorageConfig::default());
+        let make = |tid: Tid, n| {
+            let (tx, _) = oneshot::channel();
+            ((tid, Durability::Sync, ElrGuard(None), tx, q.admit(tid, n).unwrap()), vec![], n)
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut def, mut ctrl) = (VecDeque::new(), CtrlBuf::default());
+        let mut b = Batch::new(100, 80);
+        assert!(b.push(make(1, 55), &mut def));
+        tx.send(CommitItem::Req(make(2, 50))).ok().unwrap();
+        tx.send(CommitItem::Drain(oneshot::channel().0)).ok().unwrap();
+        tx.send(CommitItem::Req(make(3, 10))).ok().unwrap();
+        b.collect_pending(&mut rx, &mut def, &mut ctrl, std::future::pending(), 32).await;
+        assert_eq!((b.0.len(), b.1, def.len()), (1, 55, 1));
+        let mut b = Batch::new(100, 80);
+        b.drain(&mut rx, &mut def, &mut ctrl);
+        assert_eq!((b.0.len(), b.1, ctrl.0.len(), rx.len()), (1, 50, 1, 1));
+        assert!(def.is_empty());
+        let mut ctrl = CtrlBuf::default();
+        b.collect_pending(&mut rx, &mut def, &mut ctrl, std::future::ready(true), 32).await;
+        assert_eq!((b.0.len(), b.1), (2, 60));
+        assert!(!b.push(make(2, 35), &mut def));
+        assert_eq!(def.front().unwrap().2, 35);
+    }
 }

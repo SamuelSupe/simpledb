@@ -1,5 +1,5 @@
 //! Registration and process-lease maintenance for a managed DataNode.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use simpledb_catalog::EtcdGlobalCatalog;
 use simpledb_common::cluster::{ManagedNodeRegistration, ManagedSession, PersistedClusterSpec};
 use std::sync::Arc;
@@ -42,6 +42,10 @@ impl Registration {
             cat.release_ha_lease(id_lease).await;
             anyhow::bail!("duplicate live node_id '{id}' is already registered");
         }
+        if Instant::now() >= start + window {
+            cat.release_ha_lease(id_lease).await;
+            anyhow::bail!("node registration exceeded its safety window");
+        }
         session.confirm_generation(id_lease, start + window, reg.spec_generation);
         let current = session.clone();
         let original = spec.clone();
@@ -57,8 +61,9 @@ impl Registration {
                 }
                 let attempt = async {
                     let sent = Instant::now();
-                    if current.lease_id().is_some()
-                        && cat.keep_alive_node_lease(id_lease).await.is_ok()
+                    let previous_generation = reg.spec_generation;
+                    if current.lease_id() == Some(id_lease)
+                        && let Some(remaining) = cat.renew_node_lease(id_lease).await?
                         && let Some(latest) = cat
                             .registered_spec(&reg, id_lease, current.binding_revision)
                             .await?
@@ -72,20 +77,28 @@ impl Registration {
                             let mut updated = reg.clone();
                             updated.spec_generation = latest.generation;
                             updated.updated_at_unix_ms = simpledb_common::now_unix_ms();
-                            ensure!(
-                                cat.register_ha_node(&updated, id_lease, current.binding_revision)
-                                    .await?,
-                                "lost node identity"
-                            );
+                            if !cat
+                                .register_ha_node(&updated, id_lease, current.binding_revision)
+                                .await?
+                            {
+                                current.invalidate();
+                                anyhow::bail!("lost node identity during generation change");
+                            }
                             reg = updated;
                         }
-                        if current.lease_id() == Some(id_lease) {
-                            current.confirm_generation(id_lease, sent + window, reg.spec_generation);
+                        let until = sent + Duration::from_millis(remaining.min(ttl) * 800);
+                        if current.renew_registration(
+                            id_lease,
+                            previous_generation,
+                            reg.spec_generation,
+                            until,
+                        ) {
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
                     // Never renew a locally expired session in place. A new lease ID fences
                     // every LS that was opened under the old registration, even after SIGSTOP.
+                    tracing::warn!(node=%reg.node_id, boot=%reg.boot_id, id_lease, "registration expired or ownership changed");
                     current.invalidate();
                     let (latest, _) = cat
                         .get_ha_spec_with_rev()
@@ -106,18 +119,26 @@ impl Registration {
                         cat.release_ha_lease(fresh).await;
                         anyhow::bail!("node ID belongs to another boot");
                     }
+                    if Instant::now() >= sent + window {
+                        cat.release_ha_lease(fresh).await;
+                        anyhow::bail!("new registration exceeded its safety window");
+                    }
                     let previous = std::mem::replace(&mut id_lease, fresh);
                     current.confirm_generation(fresh, sent + window, reg.spec_generation);
                     cat.release_ha_lease(previous).await;
                     Ok(())
                 };
                 match tokio::time::timeout(Duration::from_millis(ttl * 500), attempt).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => continue,
                     Ok(Err(e)) => {
-                        tracing::warn!(node=%reg.node_id, "managed registration failed: {e}")
+                        tracing::warn!(node=%reg.node_id, id_lease, "managed registration failed: {e}")
                     }
-                    Err(_) => tracing::warn!(node=%reg.node_id, "managed registration timeout"),
+                    Err(_) => {
+                        tracing::warn!(node=%reg.node_id, id_lease, "managed registration timeout")
+                    }
                 }
+                current.require_verification(id_lease);
+                interval.reset_after(Duration::from_millis(200));
             }
             current.invalidate();
             cat.release_ha_lease(id_lease).await;

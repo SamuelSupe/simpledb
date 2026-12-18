@@ -98,6 +98,7 @@ def window(c, args, kind, seconds, label, seq, ledger):
         rng = random.Random(args.seed + i)
         connections = [http.client.HTTPConnection("127.0.0.1", p, timeout=35) for p in c.routers]
         successes = {"read": [], "write": []}
+        scheduled_us = {"read": [], "write": []}
         errors, missed, slot = [], 0, 0
         with (args.output / f"worker-{i}.jsonl").open("a", buffering=256 * 1024) as out:
             while True:
@@ -157,6 +158,8 @@ def window(c, args, kind, seconds, label, seq, ledger):
                     ledger[i][key] = outcome
                 if outcome == "ok":
                     successes[op].append(elapsed)
+                    if args.rate:
+                        scheduled_us[op].append(round((sent - scheduled) * 1e6) + elapsed)
                 elif len(errors) < 5:
                     errors.append((op, key, outcome, detail))
                 print(
@@ -168,7 +171,7 @@ def window(c, args, kind, seconds, label, seq, ledger):
                 slot += 1
         for conn in connections:
             conn.close()
-        return successes, errors, missed, slot - missed, time.perf_counter()
+        return successes, errors, missed, slot - missed, time.perf_counter(), scheduled_us
 
     with ThreadPoolExecutor(n) as pool:
         jobs = [pool.submit(worker, i) for i in range(n)]
@@ -188,6 +191,14 @@ def window(c, args, kind, seconds, label, seq, ledger):
     for op in ["read", "write"]:
         times = [v for r in records for v in r[0][op]]
         data[op] = dict(success=len(times), qps=round(len(times) / duration, 2), ms=percentiles(times))
+        if args.rate:
+            scheduled = [v for r in records for v in r[5][op]]
+            data[op]["scheduled_ms"] = percentiles(scheduled)
+            data[op]["within_100ms"] = sum(t <= 100_000 for t in scheduled)
+    if args.rate:
+        data["planned"] = math.ceil(seconds * args.rate)
+        data["unsent"] = data["planned"] - data["attempts"]
+        data["tail_unsent"] = data["unsent"] - data["missed"]
     data["failed"] = data["attempts"] - sum(data[k]["success"] for k in ("read", "write"))
     log(window=label, **data)
     return data

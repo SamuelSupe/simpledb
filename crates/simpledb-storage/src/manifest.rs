@@ -417,14 +417,18 @@ impl Manifest {
         }
     }
 }
-type LeaseExpiredFn = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) enum ManifestLeaseAction { Check, Fence }
+type LeaseExpiredFn = Arc<dyn Fn(ManifestLeaseAction) -> bool + Send + Sync>;
 def_struct! { pub struct ManifestCoordinator(Arc<dyn Mcb>, Mutex<(Manifest, u64, String)>, Arc<AtomicBool>, OnceLock<LeaseExpiredFn>); }
 impl ManifestCoordinator {
     def_fns! {
         pub(crate) fn bind_lease_check(&self, f: LeaseExpiredFn) { let _ = self.3.set(f); }
         pub fn backend(&self) -> &Arc<dyn Mcb> { &self.0 }
-        pub fn is_fenced(&self) -> bool { self.2.load(ACQ) || self.3.get().is_some_and(|f| f()) }
-        pub fn mark_fenced(&self) { self.2.store(true, REL); }
+        pub fn is_fenced(&self) -> bool { self.2.load(ACQ) || self.3.get().is_some_and(|f| f(ManifestLeaseAction::Check)) }
+        pub fn mark_fenced(&self) {
+            if let Some(check) = self.3.get() { check(ManifestLeaseAction::Fence); }
+            self.2.store(true, REL);
+        }
         pub async fn open_and_fence(store: Osc, fenced: Arc<AtomicBool>) -> R<Self> { Self::open_with_backend(Arc::new(Osm::new(store)), fenced, 0, None).await }
         pub async fn open_with_backend(b: Arc<dyn Mcb>, fenced: Arc<AtomicBool>, term: u64, lid: Option<i64>) -> R<Self> {
             let (m, rev) = b.open_and_fence_manifest(term, lid).await.inspect_err(|e| when!(matches!(e, E::WriterFenced) => fenced.store(true, REL)))?;

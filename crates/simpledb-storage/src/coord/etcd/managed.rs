@@ -24,7 +24,7 @@ pub(super) fn session_guards(cfg: &Ec, id: i64, cmps: &mut Vec<Compare>) {
 pub(super) fn session_id(cfg: &Ec) -> R<i64> {
     cfg.managed
         .as_ref()
-        .map_or(Ok(0), |s| s.lease_id().ok_or(E::WriterFenced))
+        .map_or(Ok(0), |s| s.claim_lease_id().ok_or(E::WriterFenced))
 }
 
 impl EtcdLeaseBackend {
@@ -40,7 +40,7 @@ impl EtcdLeaseBackend {
             cmps.push(cmp_absent(pk));
             return Ok(true);
         };
-        if id == 0 || session.lease_id() != Some(id) || session.node_id != record.leader_id {
+        if id == 0 || session.claim_lease_id() != Some(id) || session.node_id != record.leader_id {
             return Ok(false);
         }
         let nk = key(cfg, &format!("nodes/{}", session.node_id));

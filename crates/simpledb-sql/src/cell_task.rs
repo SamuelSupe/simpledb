@@ -35,11 +35,21 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+mod compound;
+pub use compound::build_bytes as compound_build_bytes;
 mod peer_groups;
+mod selection;
+mod scheduler;
 
 pub const CELL_TASK_VERSION: u16 = 1;
 pub const MAX_BROADCAST_BUILD_BYTES: u64 = 8 << 20;
 pub const MAX_BROADCAST_BUILD_ROWS: usize = 50_000;
+
+/// Ordinary broadcast retains a hash-table entry in addition to each row.
+pub fn broadcast_build_bytes(row_bytes: u64, rows: usize) -> u64 {
+    row_bytes.saturating_add((rows as u64).saturating_mul(32))
+}
+
 pub const MAX_RUNTIME_FILTER_KEYS: usize = 65_536;
 pub const MAX_BATCH_LOOKUP_KEYS: usize = 8_192;
 const PARALLEL_PROBE_THRESHOLD: u64 = 16_384;
@@ -48,6 +58,10 @@ const END: usize = usize::MAX;
 // A distinct internal refusal keeps the v1 wire shape. Only this condition allows
 // the Router to abandon the unary task. Tenant/node limits and timeouts propagate.
 const PAGED_JOIN: &str = "cell join requires paged input";
+
+pub fn paged_join_refusal() -> DbError {
+    DbError::QueryLimitExceeded(PAGED_JOIN.to_owned())
+}
 
 pub fn needs_paged_join(err: &DbError) -> bool {
     matches!(err, DbError::QueryLimitExceeded(reason) if reason == PAGED_JOIN)
@@ -633,28 +647,54 @@ pub fn extract_safe_cell_having(plan: &FusedAggPlan) -> Option<String> {
 
 /// Merge all Cells' `PartialAggBatch` outputs for a `FusedAggPlan` on the Router using `GroupTable`.
 pub fn merge_fused_partial_agg(plan: &FusedAggPlan, batches: Vec<PartialAggBatch>, qos: &QueryQos) -> DbResult<RelTable> {
-    let mut budget = CellBudget::from_qos(qos);
-    let mut gtab = GroupTable::new();
+    let mut merger = FusedAggMerger::new(plan, qos);
     for b in batches {
-        gtab.merge_batch(b, &plan.group_colls, &plan.agg_colls, &plan.cell_spec.agg_items, &mut budget)?;
+        merger.merge(b)?;
     }
-    if gtab.entries.is_empty() && plan.cell_spec.group_by_sql.is_empty() {
-        gtab.entries.push((Vec::new(), plan.cell_spec.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect()));
+    merger.finish()
+}
+
+/// One merge per execution attempt. Dropping an unfinished attempt also returns
+/// its group-table reservation before a paged fallback starts.
+pub struct FusedAggMerger<'a> {
+    plan: &'a FusedAggPlan,
+    qos: &'a QueryQos,
+    budget: CellBudget,
+    groups: GroupTable,
+}
+impl Drop for FusedAggMerger<'_> {
+    fn drop(&mut self) {
+        std::mem::take(&mut self.budget).release_partition();
     }
-    let rows = gtab
-        .entries
-        .into_iter()
-        .map(|(gv, sts)| {
-            let mut r = Vec::with_capacity(gv.len() + sts.len());
-            r.extend(gv);
-            for ((s, it), &c) in sts.into_iter().zip(&plan.cell_spec.agg_items).zip(&plan.agg_colls) {
-                r.push(s.finalize(&it.op, c));
-            }
-            r
-        })
-        .collect();
-    budget.release_partition();
-    eval_rel_select(RelTable { cols: plan.post_input_cols.clone(), rows }, &plan.post_query_sql, &HashMap::new(), qos)
+}
+impl<'a> FusedAggMerger<'a> {
+    pub fn new(plan: &'a FusedAggPlan, qos: &'a QueryQos) -> Self {
+        Self { plan, qos, budget: CellBudget::from_qos(qos), groups: GroupTable::new() }
+    }
+    pub fn merge(&mut self, batch: PartialAggBatch) -> DbResult<()> {
+        let plan = self.plan;
+        self.groups.merge_batch(batch, &plan.group_colls, &plan.agg_colls, &plan.cell_spec.agg_items, &mut self.budget).map(|_| ())
+    }
+    pub fn finish(mut self) -> DbResult<RelTable> {
+        let (plan, qos) = (self.plan, self.qos);
+        let mut entries = std::mem::take(&mut self.groups.entries);
+        if entries.is_empty() && plan.cell_spec.group_by_sql.is_empty() {
+            entries.push((Vec::new(), plan.cell_spec.agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect()));
+        }
+        let rows = entries
+            .into_iter()
+            .map(|(gv, sts)| {
+                let mut r = Vec::with_capacity(gv.len() + sts.len());
+                r.extend(gv);
+                for ((s, it), &c) in sts.into_iter().zip(&plan.cell_spec.agg_items).zip(&plan.agg_colls) {
+                    r.push(s.finalize(&it.op, c));
+                }
+                r
+            })
+            .collect();
+        drop(self);
+        eval_rel_select(RelTable { cols: plan.post_input_cols.clone(), rows }, &plan.post_query_sql, &HashMap::new(), qos)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -928,16 +968,42 @@ where
                 zonemap_blocks_skipped: Some(zm_counter.clone()),
             };
             let mut seen = 0usize;
-            perc.mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
+            let mut vector = selection::Selection::plan(schema, scan_spec, compiled, budget);
+            let mut stopped = false;
+            let result = perc.mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
                 seen += 1;
                 budget.tick(seen)?;
-                match compiled.decode_and_filter(schema, raw, prof, &mut blobs)? {
-                    Some(row) => on_row(row, budget),
-                    None => Ok(true),
+                if let Some((sel, _)) = &mut vector {
+                    match sel.add(raw, compiled.compiled.raw_preds())? {
+                        cd::RawMatch::Reject => {
+                            prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
+                            prof.scan_prefilter_rejected.fetch_add(1, Ordering::Relaxed);
+                            return Ok(true);
+                        }
+                        cd::RawMatch::ExactMatch => {
+                            prof.scan_visible_rows.fetch_add(1, Ordering::Relaxed);
+                            stopped = sel.full() && !sel.drain(prof, budget, &mut on_row)?;
+                            return Ok(!stopped);
+                        }
+                        cd::RawMatch::NeedsFallback => {
+                            stopped = !sel.drain(prof, budget, &mut on_row)?;
+                            if stopped { return Ok(false); }
+                        }
+                    }
                 }
-            })
-            .await
-            .map_err(InputError::at(input_idx))?;
+                if let Some(row) = compiled.decode_and_filter(schema, raw, prof, &mut blobs)? {
+                    stopped = !on_row(row, budget)?;
+                }
+                Ok(!stopped)
+            }).await.map_err(InputError::at(input_idx));
+            if let Some((mut sel, reserved)) = vector {
+                let flushed = if result.is_ok() && !stopped { sel.drain(prof, budget, &mut on_row) } else { Ok(false) };
+                drop(sel);
+                budget.release_mem(reserved);
+                flushed?;
+                tracing::debug!(read_ts, table = schema.table_id, seen, reserved, "column comparison batch scan");
+            }
+            result?;
             let skp = zm_counter.load(Ordering::Relaxed);
             if skp > 0 {
                 prof.scan_blocks_skipped_zonemap.fetch_add(skp, Ordering::Relaxed);
@@ -1071,6 +1137,7 @@ pub async fn execute_cell_task(
     if spec.version != CELL_TASK_VERSION {
         return Err(DbError::Unsupported(format!("unsupported CellTask version {} (expected {CELL_TASK_VERSION})", spec.version)).into());
     }
+    let _admission = scheduler::admit(&spec.scan.access, &budget).await?;
     let prof = Arc::new(QueryProfileCounters::default());
     prof.cell_tasks_executed.fetch_add(1, Ordering::Relaxed);
     let comp_scan = Arc::new(CompiledCellScan::compile(primary, &spec.scan)?);
@@ -1141,6 +1208,11 @@ pub async fn execute_cell_task(
             })
             .await?;
             Ok(CellTaskOutput::PartialAgg { batch: sink.into_batch(), profile: prof.snapshot() })
+        }
+        [CellStage::BroadcastHashJoin { .. }, CellStage::ColocatedJoin { .. }, CellStage::FusedPartialAgg(_)] => {
+            let header = secondary.ok_or_else(|| DbError::SemanticError("compound join requires secondary table".into()))?;
+            let mut stages = spec.stages;
+            compound::execute(engine, primary, header, tid, read_ts, &spec.scan, &comp_scan, &mut stages, &mut budget, &prof).await
         }
         [CellStage::BroadcastHashJoin { .. }] | [CellStage::BroadcastHashJoin { .. }, CellStage::FusedPartialAgg(_)] => {
             prof.broadcast_joins.fetch_add(1, Ordering::Relaxed);
@@ -1266,7 +1338,7 @@ async fn exec_broadcast_hash_join(
     if build_rows.len() > MAX_BROADCAST_BUILD_ROWS {
         return Err(DbError::QueryLimitExceeded(format!("BroadcastHashJoin build rows exceeded limit ({MAX_BROADCAST_BUILD_ROWS})")).into());
     }
-    let build_bytes: u64 = build_rows.iter().map(|r| approx_row_bytes(r) + 32).sum();
+    let build_bytes = broadcast_build_bytes(build_rows.iter().map(|r| approx_row_bytes(r)).sum(), build_rows.len());
     if build_bytes > MAX_BROADCAST_BUILD_BYTES {
         return Err(DbError::QueryLimitExceeded(format!("BroadcastHashJoin build bytes exceeded limit ({MAX_BROADCAST_BUILD_BYTES})")).into());
     }
@@ -1298,8 +1370,10 @@ async fn exec_broadcast_hash_join(
 
     let (sk, ek) = comp_scan.write_key_bounds(tid, primary.table_id)?;
     let perc = PercolatorStorage::new(engine.clone());
-    let ranges = if matches!(scan_spec.access, CellAccess::Full) && sk < ek && engine.approx_range_entries(&sk, &ek) >= PARALLEL_PROBE_THRESHOLD {
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+    let (workers, _extra) = if matches!(scan_spec.access, CellAccess::Full) && sk < ek && engine.approx_range_entries(&sk, &ek) >= PARALLEL_PROBE_THRESHOLD {
+        scheduler::probe_workers()
+    } else { (1, None) };
+    let ranges = if workers > 1 {
         let splits = perc.split_mvcc_write_ranges(&sk, &ek, workers).await;
         if splits.len() > 1 {
             perc.check_range_read_locks(tid, primary.table_id, &sk, &ek, read_ts).map_err(InputError::at(0))?;
@@ -1312,6 +1386,7 @@ async fn exec_broadcast_hash_join(
 
     let multi = ranges.len() > 1;
     let mut handles = Vec::with_capacity(ranges.len());
+    let mut cancel = scheduler::CancelWorkers::default();
     for (r_start, r_end) in ranges {
         let (eng, sch, scan_s, cscan, mk, ht_c, cagg, pad, pr) = (
             engine.clone(), primary.clone(), scan_spec.clone(), comp_scan.clone(), mk.clone(), ht.clone(),
@@ -1329,7 +1404,9 @@ async fn exec_broadcast_hash_join(
             Ok::<_, InputError>((local_rows, local_sink.map(FusedAggSink::into_batch)))
         };
         if multi {
-            handles.push(tokio::spawn(fut));
+            let worker = tokio::spawn(fut);
+            cancel.0.push(worker.abort_handle());
+            handles.push(worker);
         } else {
             let (rows, batch_opt) = fut.await?;
             return Ok(match batch_opt {
@@ -1462,7 +1539,7 @@ async fn exec_colocated_join(
             let row_bytes = (32 + out_cols.len() * std::mem::size_of::<Datum>()) as u64;
             let matches = probe.saturating_mul(ht.rows.len() as u64) / build.max(1);
             if matches.saturating_mul(row_bytes) > budget.remaining_bytes() {
-                return Err(DbError::QueryLimitExceeded(PAGED_JOIN.into()).into());
+                return Err(paged_join_refusal().into());
             }
         }
         let pad = vec![Datum::Null; if build_left { left_cols.len() } else { right_cols.len() }];

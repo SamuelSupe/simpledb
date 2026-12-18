@@ -593,6 +593,68 @@ async fn live_lease_retries_cannot_overwrite_newer_renewals() {
     assert!(writer.is_fenced()); assert!(matches!(writer.confirm_lease_renewal(std::time::Instant::now()), Err(DbError::WriterFenced)));
     client.delete(namespace, Some(DeleteOptions::new().with_prefix())).await.unwrap();
 }
+/// A successful renewal can lose its response. The same leader value must
+/// not authorize a retry after a different process or storage binding took over.
+#[cfg(feature = "etcd")]
+#[tokio::test]
+#[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
+async fn live_lost_renewal_reply_rechecks_registration_and_binding() {
+    use etcd_client::{DeleteOptions, PutOptions};
+    use simpledb_common::cluster::{
+        ManagedInitState, ManagedNodeRegistration, ManagedPlacementRecord, ManagedSession,
+        ManagedStreamSpec, derive_ls_url,
+    };
+    use simpledb_common::config::EtcdConfig;
+    use simpledb_storage::coord::etcd::{EtcdLeaseBackend, connect_etcd};
+
+    let mut accepted = Vec::new();
+    for replace_member in [true, false] {
+        let mut cfg = EtcdConfig {
+            endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(str::to_owned).collect(),
+            prefix: format!("/test-managed-renew-{}", ulid::Ulid::new()),
+            ..Default::default()
+        };
+        let mut client = connect_etcd(&cfg).await.unwrap();
+        let prefix = format!("{}/", cfg.prefix);
+        let ha = format!("{prefix}_global/ha");
+        let binding = client.put(format!("{ha}/storage"), "a", None).await.unwrap().header().unwrap().revision();
+        let reg = ManagedNodeRegistration {
+            node_id: "n1".into(), boot_id: "boot".into(), origin: "http://n1".into(),
+            spec_generation: 1, maintenance: false, updated_at_unix_ms: 0,
+        };
+        let pl = ManagedPlacementRecord::from_stream(&ManagedStreamSpec {
+            id: cfg.cell_id.clone(), members: vec!["n1".into(), "n2".into()], preferred_primary: "n1".into(),
+        }, ManagedInitState::Ready);
+        client.put(format!("{ha}/placement/{}", cfg.cell_id), serde_json::to_vec(&pl).unwrap(), None).await.unwrap();
+        let member = client.lease_grant(10, None).await.unwrap().id();
+        let key = format!("{ha}/nodes/n1");
+        let value = serde_json::to_vec(&reg).unwrap();
+        client.put(key.as_str(), value.clone(), Some(PutOptions::new().with_lease(member))).await.unwrap();
+        let session = Arc::new(ManagedSession::new(
+            &reg, simpledb_common::etcd::Members::fixed(client.clone()), binding, BTreeMap::new(), &Default::default(),
+        ));
+        session.confirm_generation(member, Instant::now() + Duration::from_secs(8), 1);
+        cfg.managed = Some(session);
+        let url = derive_ls_url(&reg.origin, &cfg.cell_id);
+        let backend = EtcdLeaseBackend::connect(cfg).await.unwrap();
+        let mut current = backend.try_claim_next_term(reg.node_id, url, 1, 3000).await.unwrap().unwrap();
+        let mut retry = current.clone();
+        assert!(backend.renew_lease(&mut current, 2).await.unwrap());
+        let replacement = client.lease_grant(10, None).await.unwrap().id();
+        if replace_member {
+            client.put(key, value, Some(PutOptions::new().with_lease(replacement))).await.unwrap();
+        } else {
+            client.put(format!("{ha}/storage"), "b", None).await.unwrap();
+        }
+        accepted.push(backend.renew_lease(&mut retry, 2).await.unwrap());
+        assert_eq!(backend.read_published_lease().await.unwrap(), Some(current.record.clone()));
+        backend.revoke_lease(&current).await.unwrap();
+        client.delete(prefix, Some(DeleteOptions::new().with_prefix())).await.unwrap();
+        for id in [member, replacement] { client.lease_revoke(id).await.unwrap(); }
+    }
+    assert_eq!(accepted, [false, false], "accepted a lost-reply retry under a superseded identity");
+}
+
 #[cfg(feature = "etcd")]
 #[tokio::test]
 #[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
@@ -639,6 +701,7 @@ async fn live_replica_checkpoint_keeps_newer_values_and_tombstones() {
 #[ignore = "requires a live etcd endpoint in SIMPLEDB_TEST_ETCD_ENDPOINTS"]
 async fn live_replicated_wal_survives_archive_switch_and_default_reopen() {
     use etcd_client::{DeleteOptions, Txn, TxnOp};
+    use simpledb_common::cluster::{ManagedNodeRegistration, ManagedSession, STORAGE_MARKER};
     use simpledb_common::config::EtcdConfig;
     use simpledb_storage::coord::ReplicatedWal;
     use simpledb_storage::coord::etcd::{EtcdMetadataBackend, connect_etcd};
@@ -648,7 +711,8 @@ async fn live_replicated_wal_survives_archive_switch_and_default_reopen() {
         prefix: format!("/test-replicated-{}", ulid::Ulid::new()),..Default::default()
     }; let mut client = connect_etcd(&cfg).await.unwrap();
     let namespace = format!("{}/", cfg.prefix); let cell = format!("{}{}", namespace, cfg.cell_id.trim_matches('/'));
-    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap(); let backend = Arc::new(EtcdMetadataBackend::connect(cfg, store.clone()).await.unwrap());
+    let store = ObjectStoreClient::new(&ObjectStoreConfig::Memory).unwrap();
+    let backend = Arc::new(EtcdMetadataBackend::connect(cfg.clone(), store.clone()).await.unwrap());
     if client.member_list().await.unwrap().members().len() == 1 { assert!(backend.check_members().await.is_err()); }
     // Drive individual protocol operations so the archive cannot race the checks.
     let (stop, shutdown) = tokio::sync::watch::channel(false); let mut changes = backend.watch_metadata_notify(shutdown).await.unwrap().unwrap();
@@ -670,9 +734,42 @@ async fn live_replicated_wal_survives_archive_switch_and_default_reopen() {
     assert!(tokio::time::timeout(std::time::Duration::from_secs(3), changes.recv()).await.unwrap().is_some());
     assert_eq!(backend.metadata_heads().await.unwrap(), Some((manifest.manifest_id, 3))); let _ = stop.send(true);
     assert!(store.list_prefix("wal/").await.unwrap().is_empty()); assert!(backend.prune_wal_index_le(3, epoch).await.is_err());
+    let pending = backend.list_wal_refs_after(0).await.unwrap();
+    let range = backend.read_pending_run(&pending).await.unwrap().unwrap();
+    assert_eq!(range.len(), 3);
+    // Exercise a managed reader against the same slots before and after publication.
+    // Only the original writer holds authority to publish.
+    let marker = b"managed-reader";
+    store.put(STORAGE_MARKER, Bytes::from_static(marker)).await.unwrap();
+    let registration = ManagedNodeRegistration {
+        node_id: "reader".into(), boot_id: "boot".into(), origin: "http://reader".into(),
+        spec_generation: 1, maintenance: false, updated_at_unix_ms: 0,
+    };
+    let session = Arc::new(ManagedSession::new(
+        &registration, simpledb_common::etcd::Members::connect(&cfg, "schema_version").await.unwrap(), 1,
+        BTreeMap::from([(cfg.cell_id.clone(), marker.to_vec())]), &Default::default(),
+    ));
+    let managed = EtcdMetadataBackend::connect(EtcdConfig { managed: Some(session.clone()), ..cfg }, store.clone()).await.unwrap();
+    if managed.supports_pending_runs() {
+        assert_eq!(managed.read_pending_run(&pending).await.unwrap().unwrap(), range);
+    }
+    for (w, bytes) in pending.iter().zip(&range) {
+        assert_eq!(backend.read_pending(w.wal_seq, &w.object_path).await.unwrap().as_ref(), Some(bytes));
+        assert_eq!(managed.read_pending(w.wal_seq, &w.object_path).await.unwrap().as_ref(), Some(bytes));
+    }
+    let mut metrics = simpledb_storage::WalCommitMetrics::default();
+    managed.record_metrics(&mut metrics);
+    assert_eq!(metrics.background_io_isolated, u64::from(session.isolate_wal_io));
+    assert!(metrics.recovery_bytes_total >= range.iter().map(|b| b.len() as u64).sum());
+    let mut wrong = pending.clone();
+    wrong[1].content_digest = None;
+    assert!(backend.read_pending_run(&wrong).await.is_err());
     let stale = backend.get_wal_ref(1).await.unwrap().unwrap(); let replica =
         ReplicaStorage::open_with_backends(Default::default(), store.clone(), backend.clone()).await.unwrap();
     assert_eq!(replica.get_raw(&key, 3).await.unwrap().unwrap()[0], 3); assert_eq!(backend.archive(epoch).await.unwrap().archived, 3);
+    assert_eq!(backend.archive_backlog().0, 0);
+    assert_eq!(managed.read_pending(1, &stale.object_path).await.unwrap().as_ref(), Some(&range[0]));
+    assert!(backend.read_pending_run(&pending).await.unwrap().is_none(), "an archived range must resolve fresh paths");
     assert_eq!(store.list_prefix("wal/").await.unwrap().len(), 1); assert_eq!(backend.metadata_heads().await.unwrap(), Some((manifest.manifest_id, 3)));
     let before = store.metrics().range_gets; let reopened = ReplicaStorage::open_with_backends(Default::default(), store.clone(), backend.clone()).await.unwrap();
     for ts in 1..=3 { assert_eq!(reopened.get_raw(&key, ts).await.unwrap().unwrap()[0], ts as u8); }

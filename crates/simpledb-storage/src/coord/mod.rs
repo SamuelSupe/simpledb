@@ -99,7 +99,20 @@ pub trait ReplicatedWal: Send + Sync {
     fn stage(&self, _e: &WalEntryRef, _b: B, _ep: Epoch) -> bool { false }
     async fn publish_prefix(&self, _ep: Epoch, _bar: bool) -> R<()> { Ok(()) }
     async fn replicate(&self, e: &WalEntryRef, b: B, ep: Epoch) -> Result<(), Cpe>;
+    /// Revalidate the local writer before a pending-WAL proposal is resent.
+    /// A lost reply still requires read-only outcome resolution.
+    async fn replicate_guarded(&self, e: &WalEntryRef, b: B, ep: Epoch, _can_send: &(dyn Fn() -> bool + Sync)) -> Result<(), Cpe> {
+        self.replicate(e, b, ep).await
+    }
+    fn record_metrics(&self, _out: &mut crate::WalCommitMetrics) {}
+    /// Last observed unarchived batches after successful page publications, and the oldest
+    /// age at scan time. Only a pacing hint. Publication is always guarded by the WAL CAS.
+    fn archive_backlog(&self) -> (u64, u64) { (0, 0) }
     async fn read_pending(&self, seq: u64, path: &str) -> R<Option<B>>;
+    fn supports_pending_runs(&self) -> bool { false }
+    /// Read a bounded contiguous pending prefix at one revision. None asks
+    /// the caller to resolve each slot again (e.g. archive publication raced).
+    async fn read_pending_run(&self, _refs: &[WalEntryRef]) -> R<Option<Vec<B>>> { Ok(None) }
     async fn archive(&self, ep: Epoch) -> R<ArchiveProgress>;
 }
 #[async_trait]

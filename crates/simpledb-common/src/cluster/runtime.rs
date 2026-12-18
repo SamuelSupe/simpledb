@@ -14,6 +14,7 @@ struct ActiveLease {
     generation: u64,
     since: Instant,
     until: Instant,
+    verifying: bool,
 }
 
 #[derive(Debug)]
@@ -26,6 +27,18 @@ pub struct ManagedSession {
     pub markers: BTreeMap<String, Vec<u8>>,
     pub max_pending_batches: u64,
     pub archive_pack_interval_ms: u64,
+    #[cfg(feature = "etcd")]
+    pub archive_slots: tokio::sync::Semaphore,
+    /// One set of background connections shared by every mounted LS in this session.
+    #[cfg(feature = "etcd")]
+    pub background_members: tokio::sync::OnceCell<crate::etcd::Members>,
+    pub isolate_wal_io: bool,
+    pub pending_ranges: bool,
+    pub pace_archive: bool,
+    pub adaptive_admission: bool,
+    pub bounded_probes: bool,
+    #[cfg(feature = "etcd")]
+    pub recovery_slots: tokio::sync::Semaphore,
     lease: RwLock<Option<ActiveLease>>,
 }
 
@@ -46,6 +59,17 @@ impl ManagedSession {
             markers,
             max_pending_batches: wal.max_pending_batches,
             archive_pack_interval_ms: wal.archive_pack_interval_ms,
+            archive_slots: tokio::sync::Semaphore::new(2),
+            background_members: tokio::sync::OnceCell::new(),
+            isolate_wal_io: wal.mode == super::ManagedWalMode::EtcdPending
+                && std::env::var("SIMPLEDB_BACKGROUND_IO").as_deref() != Ok("legacy"),
+            recovery_slots: tokio::sync::Semaphore::new(16),
+            adaptive_admission: std::env::var("SIMPLEDB_WAL_ADMISSION").as_deref() != Ok("legacy"),
+            bounded_probes: std::env::var("SIMPLEDB_WAL_CONFIRMATION").as_deref() != Ok("legacy"),
+            pending_ranges: wal.mode == super::ManagedWalMode::EtcdPending
+                && std::env::var("SIMPLEDB_WAL_RECOVERY_BATCH").as_deref() != Ok("off"),
+            pace_archive: wal.mode == super::ManagedWalMode::EtcdPending
+                && std::env::var("SIMPLEDB_WAL_ARCHIVE_PACING").as_deref() != Ok("off"),
             lease: RwLock::new(None),
         }
     }
@@ -66,7 +90,51 @@ impl ManagedSession {
             generation,
             since,
             until,
+            verifying: false,
         });
+    }
+
+    /// A network error cannot extend or revoke an existing proof. Suspend new
+    /// claims and local observations until this registration has been verified.
+    pub fn require_verification(&self, id: i64) {
+        if let Some(l) = self.lease.write().unwrap().as_mut().filter(|l| l.id == id) {
+            l.verifying = true;
+        }
+    }
+
+    pub fn claim_lease_id(&self) -> Option<i64> {
+        self.lease
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|l| !l.verifying && Instant::now() < l.until)
+            .map(|l| l.id)
+    }
+
+    /// Check the previous deadline under the write lock. A late keepalive
+    /// must never revive an expired boot, even with an unchanged etcd ID.
+    pub fn renew_registration(
+        &self,
+        id: i64,
+        expected: u64,
+        generation: u64,
+        until: Instant,
+    ) -> bool {
+        let mut current = self.lease.write().unwrap();
+        let now = Instant::now();
+        let Some(l) = current.as_mut() else {
+            return false;
+        };
+        if l.id != id || l.generation != expected || now >= l.until || now >= until {
+            return false;
+        }
+        if l.verifying || l.generation != generation {
+            l.since = now;
+        }
+        l.until = until;
+        l.generation = generation;
+        l.verifying = false;
+        true
     }
 
     /// A refreshed registration cannot extend the lifetime of an earlier routing proof.
@@ -76,7 +144,10 @@ impl ManagedSession {
             .unwrap()
             .as_ref()
             .filter(|l| {
-                l.generation == generation && l.since <= started && Instant::now() < l.until
+                !l.verifying
+                    && l.generation == generation
+                    && l.since <= started
+                    && Instant::now() < l.until
             })
             .map(|l| l.id)
     }
@@ -186,15 +257,26 @@ mod tests {
         let observed = Instant::now();
         session.confirm_generation(11, until, 1);
         assert_eq!(session.observed_lease(observed, 1), Some(11));
+        session.require_verification(11);
+        assert_eq!(session.lease_id(), Some(11));
+        assert_eq!(session.claim_lease_id(), None);
+        assert_eq!(session.observed_lease(observed, 1), None);
+        assert!(session.renew_registration(11, 1, 1, until));
+        assert_eq!(session.claim_lease_id(), Some(11));
+        assert_eq!(session.observed_lease(observed, 1), None);
         session.invalidate();
+        assert!(!session.renew_registration(11, 1, 1, until));
         assert_eq!(session.observed_lease(observed, 1), None);
         session.confirm_generation(12, until, 1);
         assert_eq!(session.observed_lease(observed, 1), None);
         let fresh = Instant::now();
         assert_eq!(session.observed_lease(fresh, 1), Some(12));
-        session.confirm_generation(12, until, 2);
+        assert!(!session.renew_registration(11, 1, 1, until));
+        assert!(session.renew_registration(12, 1, 2, until));
+        assert!(!session.renew_registration(12, 1, 1, until));
         assert_eq!(session.observed_lease(fresh, 1), None);
         session.confirm_generation(12, Instant::now(), 2);
+        assert!(!session.renew_registration(12, 2, 2, until));
         assert_eq!(session.observed_lease(Instant::now(), 2), None);
     }
 }

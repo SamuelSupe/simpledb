@@ -15,10 +15,44 @@ def_struct! {
         pub prestage_hits_total: u64, pub prestage_fallbacks_total: u64,
         pub quorum_confirm_us_total: u64, pub quorum_confirm_count: u64, pub quorum_confirm_ewma_us: u64,
         pub post_quorum_publish_us_total: u64, pub pipelined_batches_total: u64, pub io_throttle_active_total: u64,
+        pub proposal_attempts_total: u64,
+        pub proposal_retries_total: u64,
+        pub confirmation_probes_total: u64,
+        pub confirmation_resolved_total: u64,
+        pub proposal_unknown_total: u64,
+        pub pending_fallback_total: u64,
+        pub pending_snapshot_batches: u64,
+        pub pending_snapshot_oldest_ms: u64,
+        pub archive_batches_total: u64,
+        pub archive_publish_us_total: u64,
+        pub archive_remaining: u64,
+        pub archive_slot_wait_us_total: u64,
+        pub archive_inflight_bytes: u64,
+        pub archive_uploaded_bytes_total: u64,
+        pub recovery_bytes_total: u64,
+        pub recovery_slot_wait_us_total: u64,
+        pub proposal_inflight_bytes: u64,
+        pub background_io_isolated: u64,
+        pub compaction_io_pct: u64,
+        pub archive_admission_waits_total: u64,
+        pub lease_admission_waits_total: u64,
+        pub previous_batch_wait_us_total: u64,
+        pub overlap_batches_total: u64,
+        pub overlap_extra_txns_total: u64,
+        pub collect_budget_us_total: u64,
+        pub collect_elapsed_us_total: u64,
+        pub collect_windows_total: u64,
+        pub collect_extra_txns_total: u64,
+        pub collect_empty_total: u64,
+        pub collect_overshoot_us_total: u64,
+        pub confirm_over_100ms_total: u64,
+        pub proposal_elapsed_us_total: u64,
+        pub confirmation_elapsed_us_total: u64,
+        pub proposal_slow_total: u64,
     }
     #[derive(Default)]
     struct Pending(usize, u64, usize, HashMap<TenantId, usize>, BTreeMap<Instant, usize>);
-    pub(crate) struct CommitQueue(usize, usize, usize, Option<Duration>, Mutex<Pending>, tokio::sync::Notify, [AtomicU64; 17]);
+    pub(crate) struct CommitQueue(usize, usize, usize, Option<Duration>, Mutex<Pending>, tokio::sync::Notify, [AtomicU64; 30]);
 }
 impl CommitQueue {
     def_fns! {
@@ -26,7 +60,7 @@ impl CommitQueue {
             Arc::new(Self(
                 c.wal_max_pending_transactions.max(1), c.wal_max_pending_bytes.max(1),
                 c.wal_max_pending_tenant_bytes.max(1), (c.wal_max_pending_age_ms > 0).then(|| ms(c.wal_max_pending_age_ms)),
-                Mutex::default(), tokio::sync::Notify::new(), [0; 17].map(AtomicU64::new),
+                Mutex::default(), tokio::sync::Notify::new(), [0; 30].map(AtomicU64::new),
             ))
         }
         fn inc(&self, i: usize, v: u64) { self.6[i].fetch_add(v, RLX); }
@@ -34,6 +68,10 @@ impl CommitQueue {
         pub(crate) fn record_persist(&self, s: Instant, ok: bool) {
             let us = s.elapsed().as_micros() as u64;
             self.inc(3, us);
+            if us >= 100_000 { self.inc(25, 1); }
+            // Only the pre-order admission guard uses this decaying peak.
+            // A long commit must not permanently throttle the next epoch.
+            let _ = self.6[28].try_update(RLX, RLX, |old| Some((old * 15 / 16).max(us.min(150_000))));
             self.inc(4, u64::from(ok));
             if ok {
                 self.inc(12, us);
@@ -44,9 +82,31 @@ impl CommitQueue {
                 });
             }
         }
+        pub(crate) fn record_overlap(&self, elapsed: Duration, extra: usize) {
+            self.inc(18, elapsed.as_micros() as u64);
+            self.inc(26, 1);
+            self.inc(27, extra as u64);
+        }
+        pub(crate) fn record_collect(&self, prior_us: u64, budget: Duration, spent: Duration, extra: usize) {
+            self.inc(18, prior_us);
+            if budget.is_zero() { return; }
+            self.inc(19, budget.as_micros() as u64);
+            self.inc(20, spent.as_micros() as u64);
+            self.inc(21, 1);
+            self.inc(22, extra as u64);
+            self.inc(23, u64::from(extra == 0));
+            self.inc(24, spent.saturating_sub(budget).as_micros() as u64);
+        }
         pub(crate) fn record_prestage(&self, hit: bool) { self.inc(if hit { 10 } else { 11 }, 1); }
         pub(crate) fn record_post_quorum_publish(&self, s: Instant) { self.inc(15, s.elapsed().as_micros() as u64); }
         pub(crate) fn record_pipelined_batch(&self) { self.inc(16, 1); }
+        pub(crate) fn record_lease_wait(&self) { self.inc(17, 1); }
+        pub(crate) fn record_archive_wait(&self) { self.inc(29, 1); }
+        pub(crate) fn lease_budget(&self) -> Duration {
+            let avg = self.quorum_confirm_ewma_us().saturating_mul(2);
+            let tail = self.6[28].load(RLX).saturating_add(self.oldest_pending_us());
+            Duration::from_micros(avg.max(tail).clamp(20_000, 150_000))
+        }
         pub(crate) fn quorum_confirm_ewma_us(&self) -> u64 { self.6[14].load(RLX) }
         pub(crate) fn oldest_pending_us(&self) -> u64 {
             self.4.lock().4.first_key_value().map_or(0, |(t, _)| t.elapsed().as_micros() as u64)
@@ -63,7 +123,18 @@ impl CommitQueue {
                 sync_confirmed_total: g(5), durability_waits_total: g(6), durability_wait_us_total: g(7),
                 prestage_hits_total: g(10), prestage_fallbacks_total: g(11),
                 quorum_confirm_us_total: g(12), quorum_confirm_count: g(13), quorum_confirm_ewma_us: g(14),
-                post_quorum_publish_us_total: g(15), pipelined_batches_total: g(16), io_throttle_active_total: 0,
+                post_quorum_publish_us_total: g(15), pipelined_batches_total: g(16), lease_admission_waits_total: g(17),
+                previous_batch_wait_us_total: g(18),
+                overlap_batches_total: g(26), overlap_extra_txns_total: g(27),
+                collect_budget_us_total: g(19),
+                collect_elapsed_us_total: g(20),
+                collect_windows_total: g(21),
+                collect_extra_txns_total: g(22),
+                collect_empty_total: g(23),
+                collect_overshoot_us_total: g(24),
+                confirm_over_100ms_total: g(25),
+                archive_admission_waits_total: g(29),
+                ..Default::default()
             }
         }
         pub(crate) async fn wait_for_progress(&self) {

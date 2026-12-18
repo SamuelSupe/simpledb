@@ -309,8 +309,21 @@ impl GrpcTsoConn {
         }
     }
 }
+/// Per remote timestamp client, reset when the elected endpoint is replaced.
+#[derive(Default)]
+pub struct TsoBatchMetrics {
+    pub alloc_calls: AtomicU64,
+    pub alloc_requests: AtomicU64,
+    pub alloc_collect_us: AtomicU64,
+    pub alloc_rpc_us: AtomicU64,
+    pub advance_calls: AtomicU64,
+    pub advance_requests: AtomicU64,
+    pub advance_collect_us: AtomicU64,
+    pub advance_rpc_us: AtomicU64,
+}
 #[derive(Clone)]
 struct RemoteTso {
+    timing: Arc<TsoBatchMetrics>,
     client: reqwest::Client, endpoints: Arc<Vec<String>>, active_idx: Arc<AtomicUsize>,
     token: Option<String>, client_tls: Option<ClientTlsConfig>, bg_adv: Arc<(AtomicU64, AtomicBool)>,
     grpc_conn: Arc<parking_lot::RwLock<Option<Arc<GrpcTsoConn>>>>,
@@ -322,7 +335,7 @@ impl RemoteTso {
         let mut norm: Vec<String> = endpoints.into_iter().map(|e| e.trim_end_matches('/').to_owned()).filter(|e| !e.is_empty()).collect();
         if norm.is_empty() { norm.push(String::new()); }
         Self {
-            client, endpoints: Arc::new(norm), active_idx: Arc::new(AtomicUsize::new(0)), token, client_tls,
+            timing: Arc::default(), client, endpoints: Arc::new(norm), active_idx: Arc::new(AtomicUsize::new(0)), token, client_tls,
             bg_adv: Arc::default(), grpc_conn: Arc::new(parking_lot::RwLock::new(None)),
             grpc_connect_mu: Arc::new(tokio::sync::Mutex::new(())), grpc_skip_until: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -392,10 +405,41 @@ impl RemoteTso {
     }
 }
 
-async fn drain_batch<T>(rx: &mut mpsc::Receiver<T>, ws: &mut Vec<T>, min_batch: usize, linger: Duration) {
+#[derive(Clone, Copy)]
+enum Collection {
+    Ready,
+    YieldOnce,
+    Timed(Duration),
+    Legacy(Duration),
+}
+impl Collection {
+    fn policy(name: &str, wait_us: u64) -> Self {
+        if wait_us == 0 { return Self::Ready; }
+        match std::env::var(name).as_deref() {
+            Ok("ready") => Self::Ready,
+            Ok("timed") => Self::Timed(Duration::from_micros(wait_us)),
+            Ok("legacy") => Self::Legacy(Duration::from_micros(wait_us)),
+            _ => Self::YieldOnce,
+        }
+    }
+}
+
+// Sub-millisecond empty receives can wait an entire timer tick. Reuse work
+// already scheduled on this runtime, without allocating speculative timestamps.
+async fn drain_batch<T>(rx: &mut mpsc::Receiver<T>, ws: &mut Vec<T>, min_batch: usize, policy: Collection) {
     while ws.len() < 256 && let Ok(w) = rx.try_recv() { ws.push(w); }
-    if ws.len() < min_batch && !linger.is_zero() {
-        let dl = TokioInstant::now() + linger; while ws.len() < 256 && let Ok(Some(w)) = timeout_at(dl, rx.recv()).await { ws.push(w); }
+    if ws.len() >= min_batch { return; }
+    match policy {
+        Collection::Ready => {}
+        Collection::YieldOnce => {
+            tokio::task::yield_now().await;
+            while ws.len() < 256 && let Ok(w) = rx.try_recv() { ws.push(w); }
+        }
+        Collection::Legacy(linger) | Collection::Timed(linger) => {
+            let target = if matches!(policy, Collection::Timed(_)) { min_batch } else { 256 };
+            let dl = TokioInstant::now() + linger;
+            while ws.len() < target && let Ok(Some(w)) = timeout_at(dl, rx.recv()).await { ws.push(w); }
+        }
     }
 }
 #[derive(Clone)]
@@ -406,6 +450,9 @@ enum TsoMode {
 #[derive(Clone)]
 pub struct TsoBatchClient(TsoMode);
 impl TsoBatchClient {
+    pub fn remote_metrics(&self) -> Option<Arc<TsoBatchMetrics>> {
+        if let TsoMode::Remote { remote, .. } = &self.0 { Some(remote.timing.clone()) } else { None }
+    }
     fns! {
         pub fn from_local(server: Arc<TsoServer>, _wait_us: u64) -> Self => Self(TsoMode::Local(server));
         pub fn local_server(&self) -> Option<&Arc<TsoServer>> => if let TsoMode::Local(s) = &self.0 { Some(s) } else { None };
@@ -431,23 +478,33 @@ impl TsoBatchClient {
         let r = RemoteTso::new(client, endpoints, token, client_tls);
         let (alloc_tx, mut alloc_rx) = mpsc::channel::<oneshot::Sender<DbResult<GlobalTs>>>(4096);
         let (adv_tx, mut adv_rx) = mpsc::channel::<(u64, oneshot::Sender<DbResult<()>>)>(4096); let confirmed_floor = Arc::new(AtomicU64::new(0));
-        let (bg_alloc, alloc_sem, alloc_floor, linger) = (r.clone(), Arc::new(Semaphore::new(4)), confirmed_floor.clone(), Duration::from_micros(wait_us.min(1_000)));
+        let (bg_alloc, alloc_sem, alloc_floor, linger) = (r.clone(), Arc::new(Semaphore::new(4)), confirmed_floor.clone(), Collection::policy("SIMPLEDB_TSO_ALLOC_BATCH", wait_us.min(1_000)));
         tokio::spawn(async move {
             while let Some(first) = alloc_rx.recv().await {
+                let started = Instant::now();
                 let Ok(permit) = alloc_sem.clone().acquire_owned().await else { break; }; let mut ws = Vec::with_capacity(256);
                 ws.push(first); drain_batch(&mut alloc_rx, &mut ws, 64, linger).await;
+                bg_alloc.timing.alloc_collect_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                bg_alloc.timing.alloc_requests.fetch_add(ws.len() as u64, Ordering::Relaxed);
                 let (bg, fl) = (bg_alloc.clone(), alloc_floor.clone()); tokio::spawn(async move {
-                    let _permit = permit; let cnt = ws.len() as u32; let res = bg.alloc(cnt).await.map(|(ts, _)| ts);
+                    let _permit = permit; let cnt = ws.len() as u32;
+                    let started = Instant::now();
+                    let res = bg.alloc(cnt).await.map(|(ts, _)| ts);
+                    bg.timing.alloc_calls.fetch_add(1, Ordering::Relaxed);
+                    bg.timing.alloc_rpc_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     if let Ok(base_ts) = res { fl.fetch_max(base_ts.saturating_add_logical(cnt.saturating_sub(1) * 2).as_u64() | 1, Ordering::Release); }
                     for (i, w) in ws.into_iter().enumerate() { let _ = w.send(res.clone().map(|t| t.saturating_add_logical((i as u32) * 2))); }
                 });
             }
-        }); let (bg_adv, adv_sem, floor_bg, adv_linger) = (r.clone(), Arc::new(Semaphore::new(4)), confirmed_floor.clone(), Duration::from_micros(wait_us.min(500)));
+        }); let (bg_adv, adv_sem, floor_bg, adv_linger) = (r.clone(), Arc::new(Semaphore::new(4)), confirmed_floor.clone(), Collection::policy("SIMPLEDB_TSO_ADVANCE_BATCH", wait_us.min(500)));
         tokio::spawn(async move {
             while let Some(first) = adv_rx.recv().await {
+                let started = Instant::now();
                 let Ok(permit) = adv_sem.clone().acquire_owned().await else { break; };
                 let mut ws = Vec::with_capacity(256);
                 ws.push(first); drain_batch(&mut adv_rx, &mut ws, 32, adv_linger).await;
+                bg_adv.timing.advance_collect_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                bg_adv.timing.advance_requests.fetch_add(ws.len() as u64, Ordering::Relaxed);
                 let max_ts = ws.iter().map(|(ts, _)| *ts).max().unwrap_or(0);
                 if floor_bg.load(Ordering::Acquire) >= max_ts {
                     drop(permit);
@@ -457,7 +514,11 @@ impl TsoBatchClient {
                 let (bg, fl) = (bg_adv.clone(), floor_bg.clone());
                 tokio::spawn(async move {
                     let _permit = permit;
-                    match bg.advance(max_ts).await {
+                    let started = Instant::now();
+                    let result = bg.advance(max_ts).await;
+                    bg.timing.advance_calls.fetch_add(1, Ordering::Relaxed);
+                    bg.timing.advance_rpc_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    match result {
                         Ok(()) => { fl.fetch_max(max_ts, Ordering::Release); for (_, tx) in ws { let _ = tx.send(Ok(())); } }
                         Err(DbError::SemanticError(_)) if ws.len() > 1 => {
                             for (ts, tx) in ws {
@@ -484,6 +545,22 @@ mod tests {
         let boundary = GlobalTs::compose(SAFE_MAX_PHYSICAL_MS, TSO_MAX_LOGICAL - 2);
         assert!(matches!(tso.try_advance_at_least(boundary), Err(DbError::SemanticError(_)))); assert!(tso.1.lock().3 < boundary);
         assert!(tso.allocate_one().await.unwrap().physical_ms() <= SAFE_MAX_PHYSICAL_MS);
+    }
+    #[test]
+    fn timestamp_collection_needs_no_timer_and_keeps_the_tail() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let (tx, mut rx) = mpsc::channel(300);
+            let mut batch = vec![0];
+            // No following sender and no timer drive are needed for the normal policy.
+            drain_batch(&mut rx, &mut batch, 64, Collection::YieldOnce).await;
+            assert_eq!(batch, [0]);
+            for i in 1..=280 { tx.try_send(i).unwrap(); }
+            drain_batch(&mut rx, &mut batch, 64, Collection::Ready).await;
+            assert_eq!(batch, (0..256).collect::<Vec<_>>());
+            batch.clear();
+            drain_batch(&mut rx, &mut batch, 32, Collection::YieldOnce).await;
+            assert_eq!(batch, (256..=280).collect::<Vec<_>>());
+        });
     }
     #[tokio::test]
     async fn phase0_remote_tso_batches_advance_isolates_errors_and_fails_over() {

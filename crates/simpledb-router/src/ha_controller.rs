@@ -7,7 +7,7 @@ pub use observation::cluster_status;
 use simpledb_catalog::EtcdGlobalCatalog;
 use simpledb_common::cluster::{
     ManagedClusterSpec, ManagedControllerLeader, ManagedReconcileAction as Action, ReconcileInput,
-    derive_ls_url, plan_cluster_reconcile,
+    RouterReport, derive_ls_url, plan_cluster_reconcile,
 };
 use simpledb_common::config::EtcdConfig;
 use simpledb_common::{DbResult, now_unix_ms};
@@ -30,9 +30,6 @@ pub fn spawn_managed_ha_controller(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let id = dir.router_id.clone();
-        let mut report_lease = None;
-        let mut scheduler = Scheduler::default();
-        let mut catalog = None;
         while !*shutdown.borrow() {
             let cat = tokio::select! {
                 _ = crate::wait_shutdown(&mut shutdown) => break,
@@ -45,12 +42,12 @@ pub fn spawn_managed_ha_controller(
                     }
                 }
             };
-            catalog = Some(cat.clone());
-            let (tx, mut rx) = watch::channel(None);
+            let (latest, rx) = watch::channel(None);
             let observe = async {
-                let mut tick = tokio::time::interval(Duration::from_millis(250));
+                let phase = id.bytes().fold(0u64, |v, b| (v * 31 + u64::from(b)) % 100);
+                let start = tokio::time::Instant::now() + Duration::from_millis(phase);
+                let mut tick = tokio::time::interval_at(start, Duration::from_millis(250));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut last_keepalive = Instant::now();
                 loop {
                     tick.tick().await;
                     let obs = Observation::read(&cat, &dir.client).await?;
@@ -61,56 +58,112 @@ pub fn spawn_managed_ha_controller(
                         break Err::<(), _>(crate::busy_err("managed cluster identity changed"));
                     }
                     let report = obs.update_routes(&dir, &id);
-                    if !ready.load(Ordering::Acquire) {
-                        continue;
+                    if ready.load(Ordering::Acquire) {
+                        latest.send_replace(Some((Arc::new(obs), report)));
                     }
-                    let lid = if let Some(lid) = report_lease {
+                }
+            };
+            let mut scheduler = Scheduler::default();
+            let mut lease = None;
+            let reports =
+                publish_and_reconcile(&cat, &dir, token.as_deref(), &mut scheduler, &mut lease, rx);
+            let stopping = tokio::select! {
+                _ = crate::wait_shutdown(&mut shutdown) => true,
+                r = observe => {
+                    if let Err(e) = r { tracing::warn!("HA observation interrupted: {e}"); }
+                    false
+                },
+                _ = reports => true
+            };
+            if let Some(lid) = lease {
+                cat.release_ha_lease(lid).await;
+            }
+            scheduler.reset(&cat).await;
+            if stopping {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
+// The observer never waits for a write to etcd. Keep one in-flight report,
+// coalesce superseded observations and give the scheduler only acknowledged
+// reports. An interrupted publishing session cancels its scheduler as well.
+async fn publish_and_reconcile(
+    cat: &EtcdGlobalCatalog,
+    dir: &RouterDirectory,
+    token: Option<&str>,
+    scheduler: &mut Scheduler,
+    lease: &mut Option<i64>,
+    mut latest: watch::Receiver<Option<(Arc<Observation>, RouterReport)>>,
+) {
+    loop {
+        let (tx, mut rx) = watch::channel(None);
+        let publisher = async {
+            let mut last_keepalive = Instant::now();
+            while latest.changed().await.is_ok() {
+                let Some((obs, report)) = latest.borrow_and_update().clone() else {
+                    continue;
+                };
+                let lid = match *lease {
+                    Some(lid) => {
                         if last_keepalive.elapsed() >= Duration::from_secs(1) {
                             cat.keep_alive_node_lease(lid).await?;
                             last_keepalive = Instant::now();
                         }
                         lid
-                    } else {
+                    }
+                    None => {
                         let lid = cat.grant_node_lease(5).await?;
-                        report_lease = Some(lid);
+                        *lease = Some(lid);
                         last_keepalive = Instant::now();
                         lid
-                    };
-                    cat.report_ha_routes(&report, lid).await?;
-                    tx.send_replace(Some(Arc::new(obs)));
-                }
-            };
-            let reconcile = async {
-                while rx.changed().await.is_ok() {
-                    let Some(obs) = rx.borrow_and_update().clone() else {
-                        continue;
-                    };
-                    if let Err(e) = scheduler
-                        .tick(&cat, &id, &obs, &dir.client, token.as_deref())
-                        .await
-                    {
-                        tracing::warn!("HA scheduler tick failed: {e}");
                     }
+                };
+                let ttl =
+                    Duration::from_millis((obs.snap.persisted.spec.ha.lease_ttl_ms / 2).min(2_000));
+                if obs.started.elapsed() < ttl
+                    && !latest.has_changed().unwrap_or(true)
+                    && cat.publish_observed_routes(&obs.snap, &report, lid).await?
+                    && !latest.has_changed().unwrap_or(true)
+                    && obs.started.elapsed() < ttl
+                {
+                    tx.send_replace(Some(obs));
                 }
-            };
-            tokio::select! {
-                _ = crate::wait_shutdown(&mut shutdown) => break,
-                r = observe => if let Err(e) = r { tracing::warn!("HA observation interrupted: {e}"); },
-                _ = reconcile => {}
             }
-            if let Some(lid) = report_lease.take() {
-                cat.release_ha_lease(lid).await;
+            Ok::<(), simpledb_common::DbError>(())
+        };
+        let reconcile = async {
+            while rx.changed().await.is_ok() {
+                let Some(obs) = rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                let ttl = (obs.snap.persisted.spec.ha.lease_ttl_ms / 2).min(2_000);
+                if obs.started.elapsed() >= Duration::from_millis(ttl) {
+                    continue;
+                }
+                if let Err(e) = scheduler
+                    .tick(cat, &dir.router_id, &obs, &dir.client, token)
+                    .await
+                {
+                    tracing::warn!("HA scheduler tick failed: {e}");
+                }
             }
-            scheduler.reset(&cat).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        tokio::select! {
+            r = publisher => match r {
+                Ok(()) => break,
+                Err(e) => tracing::warn!("HA route publication interrupted: {e}"),
+            },
+            _ = reconcile => break,
         }
-        if let Some(cat) = catalog {
-            if let Some(lid) = report_lease {
-                cat.release_ha_lease(lid).await;
-            }
-            scheduler.reset(&cat).await;
+        if let Some(lid) = lease.take() {
+            cat.release_ha_lease(lid).await;
         }
-    })
+        scheduler.reset(cat).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 #[derive(Default)]

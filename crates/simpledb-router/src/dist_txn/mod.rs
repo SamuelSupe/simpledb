@@ -1,6 +1,7 @@
 //! Distributed commit coordinator, interactive sessions, and lock recovery.
 mod commit;
 mod lock_resolve;
+mod request_profile;
 mod session;
 
 pub use crate::write_set::WriteSet as StagedMap;
@@ -216,6 +217,7 @@ pub struct DistributedRuntime {
     pub internal_token: Option<String>,
     pub sessions: DashMap<String, Arc<AsyncMutex<DistTxSession>>>,
     pub schema_lease: Arc<simpledb_catalog::SchemaLeaseTracker>,
+    pub(crate) request_profiles: request_profile::RequestProfiles,
     pub auth_cache: crate::auth_cache::AuthDecisionCache,
     pub tenant_mem: Arc<simpledb_sql::qos::TenantMemRegistry>,
     pub(crate) replay_owners: DashMap<u16, String>,
@@ -231,6 +233,10 @@ pub struct DistributedRuntime {
     pub(super) stop_tx: watch::Sender<bool>,
     bg_handles: parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub tx_1pc_total: AtomicU64,
+    pub(crate) direct_insert: bool,
+    pub(crate) direct_inserts: AtomicU64,
+    pub(crate) one_pc_rpc_us: AtomicU64,
+    pub(crate) one_pc_advance_us: AtomicU64,
     pub tx_2pc_async_total: AtomicU64,
     pub tx_2pc_classic_total: AtomicU64,
     pub tx_retries_total: AtomicU64,
@@ -276,6 +282,7 @@ impl DistributedRuntime {
             grpc,
             internal_token,
             schema_lease,
+            request_profiles: Default::default(),
             auth_cache: Default::default(),
             tenant_mem: simpledb_sql::qos::TenantMemRegistry::new_with_global_budget(budget),
             sessions: DashMap::new(),
@@ -292,6 +299,10 @@ impl DistributedRuntime {
             stop_tx,
             bg_handles: parking_lot::Mutex::new(Vec::new()),
             tx_1pc_total: Default::default(),
+            direct_insert: !matches!(std::env::var("SIMPLEDB_DIRECT_INSERT").as_deref(), Ok("off" | "0")),
+            direct_inserts: Default::default(),
+            one_pc_rpc_us: Default::default(),
+            one_pc_advance_us: Default::default(),
             tx_2pc_async_total: Default::default(),
             tx_2pc_classic_total: Default::default(),
             tx_retries_total: Default::default(),
@@ -588,11 +599,15 @@ impl DistributedRuntime {
     }
 
     pub async fn rpc_cell(&self, cid: &str, req: &DistRpcReq) -> DbResult<DistRpcResp> {
-        self.rpc_url(&self.cell_pool(cid)?.require_primary()?.url, req).await
+        self.rpc_cell_timeout(cid, req, Duration::from_secs(30)).await
     }
 
     pub(crate) async fn rpc_cell_timeout(&self, cid: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
-        self.rpc_url_timeout(&self.cell_pool(cid)?.require_primary()?.url, req, timeout).await
+        let deadline = tokio::time::Instant::now() + timeout;
+        let target = self.cell_pool(cid)?.primary_for_dispatch(deadline).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { return Err(busy_err("RPC deadline elapsed before dispatch")); }
+        self.rpc_url_timeout(&target.url, req, remaining).await
     }
 
     pub(super) async fn rpc_tmo(&self, cid: &str, req: &DistRpcReq, tmo: Option<Duration>) -> DbResult<DistRpcResp> {
@@ -639,7 +654,7 @@ impl DistributedRuntime {
         if !bypass_cache && let Some(ctx) = self.auth_cache.get(slug, &cell.cell_id, bearer) {
             return Ok(ctx);
         }
-        let url = cell.require_primary()?.url.clone();
+        let url = cell.primary_for_dispatch(tokio::time::Instant::now() + Duration::from_millis(500)).await?.url.clone();
         match self.rpc_url(&url, &DistRpcReq::AuthenticateTenant(slug.into(), bearer.map(str::to_string))).await {
             Ok(DistRpcResp::Authenticated(ctx)) => {
                 self.auth_cache.put(slug, &cell.cell_id, bearer, ctx.clone());

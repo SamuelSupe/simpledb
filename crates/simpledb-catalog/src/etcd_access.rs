@@ -11,6 +11,7 @@ use simpledb_common::cluster::{
 };
 use simpledb_common::{DbError, DbResult, now_unix_ms};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 pub(super) fn storage(e: etcd_client::Error) -> DbError {
     match &e {
@@ -54,14 +55,27 @@ impl EtcdGlobalCatalog {
         pub async fn grant_node_lease(ttl_secs: i64) -> DbResult<i64> => retry_access(|| async { Ok(self.client.active().lease_grant(ttl_secs.max(5), None).await?.id()) }).await;
         pub async fn put_node_lease(state: &NodeLeaseState, lease_id: i64) -> DbResult<()> => { let _ = self.put_node_lease_with_rev(state, lease_id).await?; Ok(()) };
         pub async fn put_node_lease_with_rev(state: &NodeLeaseState, lease_id: i64) -> DbResult<i64> => { let (key, payload, opts) = (self.nk(&state.node_id), enc_json(state)?, PutOptions::new().with_lease(lease_id)); let r = retry_access(|| async { self.client.active().put(key.as_str(), payload.clone(), Some(opts.clone())).await }).await?; Ok(r.header().map_or(0, |h| h.revision())) };
-        pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => retry_access(|| async {
-            let (mut k, mut s) = self.client.active().lease_keep_alive(lease_id).await?;
+        pub async fn renew_node_lease(lease_id: i64) -> DbResult<Option<u64>> => retry_access(|| async {
+            let mut cli = self.client.lease_member().client;
+            let (mut k, mut s) = match cli.lease_keep_alive(lease_id).await {
+                Ok(pair) => pair,
+                // The client consumes the first reply, conflating a missing
+                // lease with a failed send. Only authoritative absence is loss.
+                Err(e @ etcd_client::Error::LeaseKeepAliveError(_)) => {
+                    let status = cli.lease_time_to_live(lease_id, None).await?;
+                    if status.id() == lease_id && status.ttl() < 0 { return Ok(None); }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             k.keep_alive().await?;
             match s.message().await? {
-                Some(r) if r.id() == lease_id && r.ttl() > 0 => Ok(()),
-                _ => Err(etcd_client::Error::LeaseKeepAliveError(format!("node lease {lease_id} expired or revoked"))),
+                Some(r) if r.id() == lease_id => Ok((r.ttl() > 0).then_some(r.ttl() as u64)),
+                _ => Err(etcd_client::Error::LeaseKeepAliveError("unverified lease response".into())),
             }
         }).await;
+        pub async fn keep_alive_node_lease(lease_id: i64) -> DbResult<()> => self.renew_node_lease(lease_id).await?
+            .map(|_| ()).ok_or_else(|| DbError::Storage(format!("node lease {lease_id} expired or revoked")));
         pub async fn revoke_node_lease(lease_id: i64, node_id: &str) -> DbResult<()> => { let _ = self.client.active().delete(self.nk(node_id), None).await; let _ = self.client.active().lease_revoke(lease_id).await; Ok(()) };
         pub async fn list_node_leases() -> DbResult<Vec<NodeLeaseState>> => self.list_json("nodes/").await;
         pub async fn list_table_ddl_jobs() -> DbResult<Vec<TableDdlJob>> => self.list_json("ddl/jobs/").await;
@@ -488,8 +502,13 @@ impl EtcdGlobalCatalog {
         let (store, cache, ttl_secs) = (self.clone(), Arc::downgrade(cache), (tracker.lease_ttl().as_secs() as i64).max(5)); tokio::spawn(async move {
             let (mut lease_id, mut last_sent) = (None::<i64>, None::<(u64, u64, i64)>);
             let mut last_acked_rev: i64 = 0;
+            // Extra schema and barrier work must not postpone the next GC watermark publication.
+            let mut timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + DEFAULT_NODE_HEARTBEAT_INTERVAL, DEFAULT_NODE_HEARTBEAT_INTERVAL);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             while cache.strong_count() > 0 && !*stop_rx.borrow() {
                 let notified = tracker.notified_barrier(); tokio::pin!(notified); notified.as_mut().enable();
+                tracker.metrics.heartbeat_ticks.fetch_add(1, Relaxed);
                 let tick = async {
                     let lid = match lease_id {
                         Some(id) if store.keep_alive_node_lease(id).await.is_ok() => id,
@@ -503,6 +522,8 @@ impl EtcdGlobalCatalog {
                             node_id: tracker.node_id().to_owned(), loaded_schema_version: cur_ver,
                             min_active_tx_ts: cur_min_tx, updated_at_ms: now_unix_ms(), acked_barrier_rev: last_acked_rev,
                         }, lid).await?;
+                        tracker.record_published_ack(last_acked_rev);
+                        tracker.metrics.node_puts.fetch_add(1, Relaxed);
                         last_sent = Some((cur_ver, cur_min_tx, last_acked_rev));
                     }
                     tracker.set_node_lease_registered_at(true, reg_rev);
@@ -511,11 +532,19 @@ impl EtcdGlobalCatalog {
                     else if let Some(c) = cache.upgrade() { tracker.record_sync(c.refresh().await?); }
                     Ok::<_, DbError>(())
                 }; let ok = tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, r = tick => r.is_ok() };
-                if !ok { lease_id = None; last_sent = None; tracker.set_node_lease_registered(false); }
+                if !ok {
+                    tracker.metrics.heartbeat_errors.fetch_add(1, Relaxed);
+                    lease_id = None; last_sent = None; tracker.set_node_lease_registered(false);
+                }
                 let pending_ack = tracker.exclusive_barrier_rev() > last_acked_rev && tracker.ackable_barrier_rev().is_some();
                 if ok && pending_ack { continue; }
-                let wait = if ok { DEFAULT_NODE_HEARTBEAT_INTERVAL } else { Duration::from_millis(500) };
-                tokio::select! { biased; _ = wait_stop_rx(&mut stop_rx) => break, _ = &mut notified => {}, _ = tokio::time::sleep(wait) => {} }
+                tokio::select! {
+                    biased;
+                    _ = wait_stop_rx(&mut stop_rx) => break,
+                    _ = timer.tick() => {},
+                    _ = &mut notified => { tracker.metrics.heartbeat_notifications.fetch_add(1, Relaxed); },
+                    _ = tokio::time::sleep(Duration::from_millis(500)), if !ok => {},
+                }
             }
             tracker.set_node_lease_registered(false);
             if let Some(lid) = lease_id { let _ = store.revoke_node_lease(lid, tracker.node_id()).await; }
@@ -691,13 +720,18 @@ impl EtcdGlobalCatalog {
         self.spawn_subscribe(cache, Some(tracker), Some(stop_rx))
     }
     fn spawn_subscribe(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Option<Arc<SchemaLeaseTracker>>, mut stop_rx: Option<tokio::sync::watch::Receiver<bool>>) -> tokio::task::JoinHandle<()> {
+        if let Some(t) = &tracker { t.suspend_watch(); }
         let (store, cache) = (self.clone(), Arc::downgrade(cache)); tokio::spawn(async move {
             let (base_pfx, tables_pfx, routes_pfx, jobs_pfx) = (format!("{}/", store.base), store.k("tables/"), store.k("routes/"), store.k("ddl/jobs/"));
             let (ver_key, ddl_key, copy_key) = (store.k("schema_version"), store.k("ddl"), store.k("copy_owner"));
             let (excl_w_pfx, excl_wait_pfx) = (store.k("access/request/w/"), store.k("access/wait/"));
             let apply_snap = |c: &GlobalCatalogCache, v: u64, ts: Vec<GlobalTableMeta>, rs: Vec<TableRouteMeta>, js: Vec<TableDdlJob>, legacy_on: bool, excl_on: bool, rev: i64| {
+                if let Some(t) = &tracker { t.suspend_watch(); }
                 c.replace_snapshot_with_routes(v, ts, rs);
-                if let Some(t) = &tracker { t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.set_exclusive_state(excl_on, rev); t.record_watch_rev(rev); t.record_sync(v); }
+                if let Some(t) = &tracker {
+                    t.replace_table_jobs(js); t.set_legacy_ddl_active(legacy_on); t.set_exclusive_state(excl_on, rev);
+                    t.record_sync(v); t.resume_watch(rev);
+                }
             }; while cache.strong_count() > 0 && !is_stopped(&stop_rx) {
                 let run = async {
                     let (snap_ver, tables, routes, jobs, mut ddl_on, mut copy_on, mut excl_keys, rev) = store.snapshot_full_with_revision().await?;
@@ -729,12 +763,15 @@ impl EtcdGlobalCatalog {
                             m = w_all.message() => m,
                         }; let Some(resp) = msg.map_err(storage)? else { return Ok(()); };
                         if resp.canceled() || resp.compact_revision() > 0 { return Ok(()); }
-                        let resp_rev = resp.header().map_or(0, |h| h.revision());
-                        if let Some(t) = &tracker { t.record_watch_rev(resp_rev); }
+                        // A created response or replay header can be newer than the events already
+                        // applied. Only publish the event watermark after applying this whole batch.
+                        let mut batch_rev = applied_rev;
+                        let mut exclusive_rev = 0;
                         let Some(c) = cache.upgrade() else { return Ok(()); }; let (cur_ver, mut bumped_ver) = (c.cached_version(), None::<u64>);
                         for ev in resp.events() {
                             let Some(kv) = ev.kv() else { continue };
                             if kv.mod_revision() <= applied_rev { continue; }
+                            batch_rev = batch_rev.max(kv.mod_revision());
                             let Ok(kstr) = std::str::from_utf8(kv.key()) else { continue };
                             if kstr == ver_key {
                                 if ev.event_type() == EventType::Put { let nv = parse_u64(kv.value()); bumped_ver = Some(bumped_ver.map_or(nv, |p| p.max(nv))); }
@@ -746,11 +783,8 @@ impl EtcdGlobalCatalog {
                                     EventType::Put => { excl_keys.insert(kstr.to_owned()); }
                                     EventType::Delete => { excl_keys.remove(kstr); }
                                 }
-                                if let Some(t) = &tracker {
-                                    let ev_rev = kv.mod_revision().max(resp_rev);
-                                    t.set_exclusive_state(!excl_keys.is_empty(), ev_rev);
-                                    t.record_watch_event();
-                                }
+                                exclusive_rev = exclusive_rev.max(kv.mod_revision());
+                                if let Some(t) = &tracker { t.record_watch_event(); }
                             } else if let Some(suffix) = kstr.strip_prefix(tables_pfx.as_str()) {
                                 match ev.event_type() {
                                     EventType::Put => if let Ok(meta) = dec_json::<GlobalTableMeta>(kv.value()) {
@@ -784,10 +818,15 @@ impl EtcdGlobalCatalog {
                             pending_routes.retain(|r| if r.schema_version <= next_v { c.apply_route_update(r.clone()); false } else { true });
                             c.apply_version(next_v); if let Some(t) = &tracker { t.record_sync(next_v); t.record_watch_event(); }
                         }
+                        if let Some(t) = &tracker {
+                            if exclusive_rev > 0 { t.set_exclusive_state(!excl_keys.is_empty(), exclusive_rev); }
+                            t.record_watch_rev(batch_rev);
+                        }
+                        applied_rev = batch_rev;
                     }
                     Ok::<_, DbError>(())
                 }; tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = run => {} }
-                if let Some(t) = &tracker { t.mark_fenced(); }
+                if let Some(t) = &tracker { t.suspend_watch(); t.mark_fenced(); }
                 if cache.strong_count() == 0 || is_stopped(&stop_rx) { break; }
                 tokio::select! { biased; _ = wait_stop(&mut stop_rx) => break, _ = tokio::time::sleep(Duration::from_millis(200)) => {} }
             }

@@ -9,6 +9,9 @@ pub(super) struct Verification {
     replicas_until: Option<Instant>,
     route: Option<(ManagedRoute, Instant)>,
     local: Option<LocalTarget>,
+    refreshed: Arc<tokio::sync::Notify>,
+    expired_waits: AtomicU64,
+    expired_recovered: AtomicU64,
 }
 
 impl CellPool {
@@ -37,6 +40,47 @@ impl CellPool {
         Ok(primary.clone())
     }
 
+    /// Only an expired observation can wait for the next shared probe.
+    /// Never reuse its URL, or replay a request after dispatch.
+    pub(crate) async fn primary_for_dispatch(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> DbResult<Arc<NodeTarget>> {
+        if let Ok(primary) = self.require_primary() {
+            return Ok(primary);
+        }
+        let refresh = {
+            let guard = self.verification.read();
+            guard.as_ref().and_then(|v| {
+                let (_, until) = v.route.as_ref()?;
+                if Instant::now() < *until {
+                    return None;
+                }
+                v.expired_waits.fetch_add(1, Ordering::Relaxed);
+                Some(v.refreshed.clone().notified_owned())
+            })
+        };
+        if let Some(refresh) = refresh {
+            let until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(500));
+            let _ = tokio::time::timeout_at(until, refresh).await;
+            let primary = self.require_primary()?;
+            if let Some(v) = self.verification.read().as_ref() {
+                v.expired_recovered.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(primary);
+        }
+        self.require_primary()
+    }
+
+    pub(crate) fn refresh_counts(&self) -> (u64, u64) {
+        self.verification.read().as_ref().map_or((0, 0), |v| {
+            (
+                v.expired_waits.load(Ordering::Relaxed),
+                v.expired_recovered.load(Ordering::Relaxed),
+            )
+        })
+    }
+
     pub(crate) fn replica_snapshot(&self) -> Option<Arc<CellTopology>> {
         let topo = self.topology.read();
         if self
@@ -61,6 +105,7 @@ impl CellPool {
         if let Some(v) = self.verification.write().as_mut() {
             v.local = None;
             v.invalidated = Some(Instant::now());
+            v.refreshed.notify_waiters();
             v.replicas_until = None;
             v.route = None;
         }
@@ -176,6 +221,7 @@ impl CellPool {
             replicas: next,
         });
         self.has_leader.store(verified.is_some(), Ordering::Release);
+        v.refreshed.notify_waiters();
         verified.map(|(r, _)| r)
     }
 }
@@ -183,6 +229,59 @@ impl CellPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_waiting_request_uses_only_a_new_verified_primary() {
+        let pool = CellPool::new("ls", String::new(), vec![]);
+        *pool.verification.write() = Some(Verification::default());
+        let install = |term, url: &str| {
+            let h = ShardHealth {
+                role: "primary".into(),
+                ha_term: term,
+                writer_epoch: term,
+                write_ready: true,
+                ..Default::default()
+            };
+            let r = ManagedRoute {
+                url: url.into(),
+                term,
+                writer_epoch: term,
+            };
+            pool.install_verified_route(
+                Instant::now(),
+                Duration::from_secs(2),
+                Some((r, &h)),
+                vec![],
+                None,
+            )
+            .unwrap();
+        };
+        install(1, "http://a");
+        pool.verification
+            .write()
+            .as_mut()
+            .unwrap()
+            .route
+            .as_mut()
+            .unwrap()
+            .1 = Instant::now();
+        assert!(
+            pool.primary_for_dispatch(tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        let wait = pool.primary_for_dispatch(tokio::time::Instant::now() + Duration::from_secs(1));
+        let (result, ()) = tokio::join!(biased; wait, async { install(2, "http://b") });
+        assert_eq!(result.unwrap().url, "http://b");
+        assert_eq!(pool.refresh_counts(), (2, 1));
+        pool.mark_no_leader();
+        assert!(
+            pool.primary_for_dispatch(tokio::time::Instant::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(pool.refresh_counts(), (2, 1));
+    }
+
     #[test]
     fn a_late_probe_or_an_expired_observation_cannot_restore_write_routing() {
         let pool = CellPool::new("ls", String::new(), vec![]);

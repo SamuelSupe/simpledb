@@ -44,12 +44,15 @@ impl DistributedRuntime {
         tx_staged: Option<&StagedMap>,
         auth_ctx: Option<&TenantContext>,
     ) -> DbResult<ExecutionOutput> {
+        let started = std::time::Instant::now();
         let qos = self.build_query_qos(slug, auth_ctx);
         let cte_env: CteEnv = HashMap::new();
         let result = self
             .exec_rel_node(slug, root, read_ts, eff_pref, tx_staged, auth_ctx, &cte_env, &qos)
             .await;
-        tracing::debug!(read_ts, success = result.is_ok(), profile = ?qos.profile().snapshot(), "distributed query finished");
+        tracing::debug!(read_ts, success = result.is_ok(), elapsed_us = started.elapsed().as_micros() as u64,
+            peak_reserved_bytes = qos.peak_reserved_bytes(), exchange = ?qos.profile().exchange,
+            profile = ?qos.profile().snapshot(), "distributed query finished");
         let tbl = result?;
         let cols = tbl.col_metas();
         Ok(ExecutionOutput { columns: cols, rows: tbl.rows, ..ExecutionOutput::empty_ok(read_ts) })
@@ -210,7 +213,7 @@ impl BatchContext<'_>{
             match node{
                 RelPlan::Leaf{plan,scan:Some(scan),out_cols:Some(cols)}=>{
                     let DistributedPlan::DistributedSelect{meta,..}=*plan else{return Err(int_err("expected a projected scan"));};
-                    let (mut input,_)=Input::new(self.rt,&meta,scan,self.ts,self.pref,self.staged,false)?;
+                    let (mut input,_)=Input::with_qos(self.rt,&meta,scan,self.ts,self.pref,self.staged,false,&b.qos)?;
                     let mut batch=Batch::empty(cols,b)?;
                     while let Some(rows)=input.next().await?{
                         b.qos.check_deadline()?;
@@ -261,6 +264,17 @@ impl BatchContext<'_>{
                         values.insert(name,v);
                     }
                     let can_reduce = values.is_empty() && self.staged.is_none_or(|s| s.is_empty());
+                    if can_reduce && let Some(plan) = simpledb_sql::rel_plan::physical::plan_project(&input, &query_sql) {
+                        use simpledb_sql::rel_plan::physical::PhysicalProject;
+                        let started = std::time::Instant::now();
+                        let (strategy, batch) = match plan {
+                            PhysicalProject::OuterCount(p) => ("outer_count", pushdown::outer_count::try_execute(self, &input, *p).await?),
+                            PhysicalProject::Compound(p) => ("compound", pushdown::compound::try_execute(self, *p).await?),
+                        };
+                        tracing::debug!(read_ts = self.ts, strategy, fallback = batch.is_none(),
+                            elapsed_us = started.elapsed().as_micros() as u64, "physical project");
+                        if let Some(batch) = batch { return Ok(batch); }
+                    }
                     if can_reduce && let Some((batch, aggregated)) =
                         pushdown::reduce::peers::try_peer_groups(self, &input, &query_sql, &values).await?
                     {

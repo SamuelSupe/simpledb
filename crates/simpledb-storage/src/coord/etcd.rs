@@ -162,6 +162,7 @@ def_struct! {
         member_lease_id: std::sync::atomic::AtomicI64,
         last_manifest_path: SyncMutex<Option<(u64, String)>>, archive_cursor: AtomicU64, del_sem: Arc<tokio::sync::Semaphore>,
         dr_committer: OnceLock<crate::dr::DrStreamCommitter>,
+        pending_stats: replicated::PendingStats,
     }
 }
 impl EtcdLeaseBackend {
@@ -200,7 +201,12 @@ impl EtcdLeaseBackend {
         }
         async fn renew_lease_impl(&self, c: &mut Cl, ep: Epoch) -> R<bool> {
             let lid = some_or!(c.backend_lease_id => return Ok(false));
-            let Ok(member_id) = managed::session_id(&self.cfg) else { return Ok(false) };
+            // A transient registration check suspends new claims, but the
+            // current lease is still bounded by its original local deadline.
+            let member_id = match &self.cfg.managed {
+                Some(s) => some_or!(s.lease_id() => return Ok(false)),
+                None => 0,
+            };
             let alive = self.keepers.lock().get(&lid).map(|k| k.0.get() > Instant::now() && k.2 == member_id);
             match alive {
                 Some(false) => { self.stop_keeper(lid); return Ok(false); }
@@ -208,7 +214,14 @@ impl EtcdLeaseBackend {
                 None => self.start_keeper(lid, c.record.ttl_ms, c.claimed_at, member_id).await?, Some(true) => {}
             }
             let mut next = c.record.clone(); (next.lease_seq, next.writer_epoch) = (next.lease_seq + 1, ep);
-            when!(self.renew_if_held(lid, &c.record, &next, member_id).await? => c.record = next; return Ok(true)); self.stop_keeper(lid); Ok(false)
+            let sent = Instant::now();
+            let deadline = c.claimed_at + ms(c.record.ttl_ms).mul_f64(0.8);
+            if sent < deadline && self.renew_if_held(lid, &c.record, &next, member_id, deadline).await?
+                && Instant::now() < deadline && self.fence_deadline(c).is_some_and(|d| Instant::now() < d)
+                && self.cfg.managed.as_ref().is_none_or(|s| s.lease_id() == Some(member_id)) {
+                c.record = next; c.claimed_at = sent; return Ok(true);
+            }
+            self.stop_keeper(lid); Ok(false)
         }
     }
 }
@@ -223,7 +236,18 @@ impl LeaseBackend for EtcdLeaseBackend {
     }
     fn shared_fence_deadline(&self, c: &Cl) -> Option<Arc<LeaseDeadline>> { self.keepers.lock().get(&c.backend_lease_id?).map(|k| k.0.clone()) }
     async fn revoke_lease(&self, c: &Cl) -> R<()> {
-        when!(let Some(lid) = c.backend_lease_id => self.stop_keeper(lid); _ = self.client.active().lease_revoke(lid).await); Ok(())
+        if let Some(lid) = c.backend_lease_id {
+            self.stop_keeper(lid);
+            match self.client.lease_member().client.lease_revoke(lid).await {
+                Ok(r) => tracing::info!(ls=%self.cfg.cell_id, lid, revision=?r.header().map(|h| h.revision()), "HA lease revoked"),
+                Err(etcd_client::Error::GRpcStatus(status)) if status.code() as i32 == 5 => {
+                    // gRPC NOT_FOUND: lease expiration raced local retirement.
+                    tracing::info!(ls=%self.cfg.cell_id, lid, "HA lease already absent");
+                }
+                Err(e) => tracing::warn!(ls=%self.cfg.cell_id, lid, error=%e, "HA lease revoke unconfirmed"),
+            }
+        }
+        Ok(())
     }
     async fn read_published_lease(&self) -> R<Option<Lr>> { etcd_get_json(&self.client.active(), self.keys.leader(), "get ha/leader").await }
     async fn read_lease(&self) -> R<Option<Lr>> {
@@ -264,6 +288,7 @@ impl EtcdMetadataBackend {
                 active_lease_id: std::sync::atomic::AtomicI64::new(0),
                 member_lease_id: std::sync::atomic::AtomicI64::new(0),
                 proposal: SyncMutex::default(), last_manifest_path: SyncMutex::new(None), archive_cursor: AtomicU64::new(0),
+                pending_stats: Default::default(),
                 del_sem: Arc::new(tokio::sync::Semaphore::new(16)), dr_committer: OnceLock::new(),
             })
         }

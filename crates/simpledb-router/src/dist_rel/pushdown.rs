@@ -3,7 +3,9 @@
 //! Covers `ColocatedJoin`, `BroadcastHashJoin`, routed `BatchKeys` multi-point PK lookup,
 //! `RuntimeFilter` pushdown (`ExactI64`/`ExactStrBin`/`Bloom64`), and O(1)-RAM `StreamingGroupAgg`.
 
+pub(super) mod compound;
 pub(super) mod reduce;
+pub(super) mod outer_count;
 use super::{Batch, BatchContext, hash};
 use crate::dist_txn::{DistributedRuntime, StagedMap, meta_target};
 use crate::int_err;
@@ -20,30 +22,15 @@ use simpledb_sql::cell_task::{
 };
 use simpledb_sql::collated_ops::EvalStep;
 use simpledb_sql::dist_cell::join::JoinScan;
-use simpledb_sql::dist_plan::{DistributedPlan, ShuffleJoinType as Join, prune_placements_for_filters};
+use simpledb_sql::dist_plan::{ShuffleJoinType as Join, prune_placements_for_filters};
 use simpledb_sql::expr::{self as ex, RowScope, combine_collation};
 use simpledb_sql::rel_plan::{RelCol, RelPlan, RelTable, SemiAntiKind};
 use simpledb_sql::row_io::parse_single_expr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+pub(super) use simpledb_sql::rel_plan::physical::leaf::{LeafRef, extract_leaf, are_leaves_colocated};
+use simpledb_sql::rel_plan::physical::leaf::{is_signed_int, is_unsigned_int, plan_inner};
 
 const MAX_CELL_TASK_CONCURRENCY: usize = 16;
-
-pub(super) struct LeafRef<'a> {
-    pub(super) meta: &'a Arc<GlobalTableMeta>,
-    pub(super) scan: &'a JoinScan,
-    pub(super) cols: &'a [RelCol],
-}
-
-pub(super) fn extract_leaf(node: &RelPlan) -> Option<LeafRef<'_>> {
-    if let RelPlan::Leaf { plan, scan: Some(scan), out_cols: Some(cols) } = node
-        && let DistributedPlan::DistributedSelect { meta, .. } = plan.as_ref()
-        && meta.schema.partition.is_some()
-    {
-        return Some(LeafRef { meta, scan, cols });
-    }
-    None
-}
 
 pub(super) fn has_staged_overlay(staged: Option<&StagedMap>, meta: &GlobalTableMeta) -> bool {
     let (Some(st), Some(spec)) = (staged, meta.schema.partition.as_ref()) else { return false };
@@ -77,26 +64,6 @@ fn join_out_cols(left_cols: &[RelCol], right_cols: &[RelCol], kind: CellJoinKind
         cols.extend_from_slice(right_cols);
     }
     cols
-}
-
-fn is_signed_int(d: &DataType) -> bool {
-    matches!(d, DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt)
-}
-
-fn is_unsigned_int(d: &DataType) -> bool {
-    matches!(d, DataType::UnsignedTinyInt | DataType::UnsignedSmallInt | DataType::UnsignedInt | DataType::UnsignedBigInt)
-}
-
-/// True iff two data types + collations produce identical partition routing & memcomparable PK bytes for all equal values.
-fn routing_key_compatible(a_dt: &DataType, a_coll: Collation, b_dt: &DataType, b_coll: Collation) -> bool {
-    if is_signed_int(a_dt) && is_signed_int(b_dt) { return true; }
-    if is_unsigned_int(a_dt) && is_unsigned_int(b_dt) { return true; }
-    if matches!(a_dt, DataType::Date) && matches!(b_dt, DataType::Date) { return true; }
-    if matches!(a_dt, DataType::Timestamp) && matches!(b_dt, DataType::Timestamp) { return true; }
-    if matches!(a_dt, DataType::Varchar(_) | DataType::Text) && matches!(b_dt, DataType::Varchar(_) | DataType::Text) {
-        return !a_coll.normalizes_keys() && !b_coll.normalizes_keys();
-    }
-    false
 }
 
 /// Bijective, lossless coercion of a build datum to match `probe_dt`'s exact PK storage representation (Bug B6 fix).
@@ -156,100 +123,8 @@ fn resolve_probe_equi_pair(
     Some((probe_ci, phys_ci, step, small_coll))
 }
 
-pub(super) fn are_leaves_colocated(l: &LeafRef<'_>, r: &LeafRef<'_>, equi_pairs: &[(String, String)], membership: bool) -> bool {
-    let (Some(ls), Some(rs)) = (l.meta.schema.partition.as_ref(), r.meta.schema.partition.as_ref()) else { return false };
-    if !ls.is_colocated_with(rs) { return false; }
-    let (lp, rp) = (ls.partition_columns(), rs.partition_columns());
-    if lp.is_empty() || lp.len() != rp.len() { return false; }
-    let (l_scope, r_scope) = (scope_of(l.cols), scope_of(r.cols));
-    let mut matched = vec![false; lp.len()];
-    for (lsql, rsql) in equi_pairs {
-        let Some(lci) = parse_single_expr(lsql).ok().and_then(|e| ex::try_resolve_col(&e, &l_scope)) else { continue };
-        let Some(rci) = (if membership {
-            (r.cols.len() == 1).then_some(0)
-        } else {
-            parse_single_expr(rsql).ok().and_then(|e| ex::try_resolve_col(&e, &r_scope))
-        }) else { continue };
-        let (lc, rc) = (&l.cols[lci], &r.cols[rci]);
-        if !routing_key_compatible(&lc.data_type, lc.collation, &rc.data_type, rc.collation) { continue; }
-        for k in 0..lp.len() {
-            if lc.name.eq_ignore_ascii_case(lp[k]) && rc.name.eq_ignore_ascii_case(rp[k]) {
-                matched[k] = true;
-            }
-        }
-    }
-    matched.into_iter().all(|v| v)
-}
-
-async fn fanout_cell_task(
-    ctx: &BatchContext<'_>,
-    primary: &GlobalTableMeta,
-    secondary: Option<&GlobalTableMeta>,
-    cell_specs: Vec<(String, CellTaskSpec)>,
-) -> DbResult<Vec<CellTaskOutput>> {
-    if cell_specs.is_empty() { return Ok(Vec::new()); }
-    let (rt, ts, pref) = (ctx.rt, ctx.ts, ctx.pref);
-    let (pt, st) = (meta_target(primary), secondary.map(meta_target));
-    let conc = cell_specs.len().clamp(1, MAX_CELL_TASK_CONCURRENCY);
-    let results: Vec<DbResult<CellTaskOutput>> = stream::iter(cell_specs.into_iter().map(|(cid, spec)| {
-        let (pt, st) = (pt.clone(), st.clone());
-        async move {
-            match rt.partial_read_retry(primary, secondary, &cid, ts, pref, DistReadOp::CellTask(pt, st, spec)).await? {
-                DistRpcResp::CellTask(out) => Ok(out),
-                _ => Err(int_err("expected DistRpcResp::CellTask")),
-            }
-        }
-    }))
-    .buffer_unordered(conc)
-    .collect()
-    .await;
-    // A refusal invalidates the entire fanout. Prefer any real error over
-    // restarting the join, and never merge partial rows from different attempts.
-    let mut outs = Vec::with_capacity(results.len());
-    let mut refusal = None;
-    for res in results {
-        match res {
-            Ok(out) => outs.push(out),
-            Err(e) if needs_paged_join(&e) => refusal = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    if tracing::enabled!(tracing::Level::DEBUG) {
-        let (mut rows, mut groups) = (0usize, 0usize);
-        for output in &outs {
-            match output {
-                CellTaskOutput::Rows { rows: r, .. } => rows += r.len(),
-                CellTaskOutput::PartialAgg { batch, .. } => groups += batch.groups.len(),
-            }
-        }
-        tracing::debug!(read_ts = ts, table = primary.schema.table_id, rows, groups,
-            discarded = refusal.is_some(), "distributed cell outputs");
-    }
-    if let Some(e) = refusal { return Err(e); }
-    for out in &outs {
-        match out {
-            CellTaskOutput::Rows { profile, .. } | CellTaskOutput::PartialAgg { profile, .. } => {
-                ctx.budget.qos.profile().merge_snapshot(profile);
-            }
-        }
-    }
-    Ok(outs)
-}
-
-async fn fanout_uniform(
-    ctx: &BatchContext<'_>,
-    primary: &GlobalTableMeta,
-    secondary: Option<&GlobalTableMeta>,
-    cells: Vec<String>,
-    scan: CellScanSpec,
-    stages: Vec<CellStage>,
-) -> DbResult<Vec<CellTaskOutput>> {
-    let specs = cells
-        .into_iter()
-        .map(|cid| (cid, CellTaskSpec { version: CELL_TASK_VERSION, scan: scan.clone(), stages: stages.clone() }))
-        .collect();
-    fanout_cell_task(ctx, primary, secondary, specs).await
-}
+mod exchange;
+use exchange::{fanout_cell_fold, fanout_uniform, fanout_batch};
 
 fn collect_rows_batch(ctx: &BatchContext<'_>, cols: Vec<RelCol>, outs: Vec<CellTaskOutput>) -> DbResult<Batch> {
     let mut batch = Batch::empty(cols, &ctx.budget)?;
@@ -314,14 +189,21 @@ fn broadcast_allowed(kind: CellJoinKind, local_is_left: bool) -> bool {
     }
 }
 
-fn prefer_eval_left_first(left: &RelPlan, right: &RelPlan, kind: CellJoinKind) -> bool {
+fn prefer_eval_left_first(left: &RelPlan, right: &RelPlan, jp: &JoinParams, clean: bool) -> bool {
     match (extract_leaf(left), extract_leaf(right)) {
         (None, Some(_)) | (None, None) => true,
         (Some(_), None) => false,
-        (Some(ll), Some(rr)) => match kind {
+        (Some(ll), Some(rr)) => match jp.kind {
             CellJoinKind::Semi | CellJoinKind::Anti | CellJoinKind::Left => false,
             CellJoinKind::Right => true,
             CellJoinKind::Inner => {
+                if clean && jp.residual_on.is_none()
+                    && let Some(plan) = plan_inner(&ll, &rr, &jp.equi_pairs)
+                    && let Some(build_left) = plan.build_left()
+                {
+                    tracing::debug!(candidate = ?plan, build_left, "distributed join build");
+                    return build_left;
+                }
                 simpledb_sql::cbo::estimate_leaf_join_cost(&ll.meta.schema, ll.scan.filters().len())
                     <= simpledb_sql::cbo::estimate_leaf_join_cost(&rr.meta.schema, rr.scan.filters().len())
             }
@@ -564,7 +446,7 @@ pub(super) async fn execute_join_with_pushdown(
             membership: jp.membership,
         }];
         if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
-        let outs = match fanout_uniform(ctx, ll.meta, Some(rr.meta), cells, scan_spec(ll.scan, CellAccess::Full, Vec::new()), stages).await {
+        let mut batch = match fanout_batch(ctx, ll.meta, Some(rr.meta), cells, scan_spec(ll.scan, CellAccess::Full, Vec::new()), stages, &out_cols, fused_plan.as_ref()).await {
             Err(e) if needs_paged_join(&e) => {
                 // Re-read only the leaf inputs at the same snapshot. The Router's
                 // partitioned join can spill both input and output runs.
@@ -573,20 +455,19 @@ pub(super) async fn execute_join_with_pushdown(
             result => result?,
         };
         return match fused_plan {
-            Some(fp) => {
-                let mut batch = collect_agg_batch(ctx, &fp, outs)?;
+            Some(_) => {
                 if local.is_some() && let Some((stmt, values)) = fused_agg_sql {
                     batch = reduce::router_projection(batch, &out_cols, stmt, values)?;
                 }
                 Ok((batch, true))
             }
-            None => Ok((collect_rows_batch(ctx, out_cols, outs)?, false)),
+            None => Ok((batch, false)),
         };
     }
 
     // Strategy 2/3/4: Asymmetric build-first evaluation for BatchKeys, BroadcastHashJoin, or RuntimeFilter!
     let (left_is_leaf, right_is_leaf) = (extract_leaf(&left).is_some(), extract_leaf(&right).is_some());
-    let eval_left_first = prefer_eval_left_first(&left, &right, jp.kind);
+    let eval_left_first = prefer_eval_left_first(&left, &right, &jp, clean);
     let probe_is_leaf = if eval_left_first { right_is_leaf } else { left_is_leaf };
     if (left_is_leaf || right_is_leaf) && probe_is_leaf {
         let (build_node, probe_node, local_is_left) = if eval_left_first { (left, right, false) } else { (right, left, true) };
@@ -638,8 +519,8 @@ async fn join_built(
                 .into_iter()
                 .map(|(cid, ks)| (cid, CellTaskSpec { version: CELL_TASK_VERSION, scan: scan_spec(probe_leaf.scan, CellAccess::BatchKeys(ks), Vec::new()), stages: Vec::new() }))
                 .collect();
-            let outs = fanout_cell_task(ctx, probe_leaf.meta, None, specs).await?;
-            let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
+            let probe_batch = fanout_cell_fold(ctx, probe_leaf.meta, None, specs,
+                Batch::empty(probe_leaf.cols.to_vec(), &ctx.budget)?, exchange::append_rows).await?;
             return finish_router_join(build_batch, probe_batch, op).await;
         }
 
@@ -647,7 +528,7 @@ async fn join_built(
         if broadcast_allowed(jp.kind, local_is_left)
             && build_batch.run.is_in_memory()
             && build_batch.run.count <= MAX_BROADCAST_BUILD_ROWS
-            && build_batch.run.bytes <= MAX_BROADCAST_BUILD_BYTES
+            && simpledb_sql::cell_task::broadcast_build_bytes(build_batch.run.bytes, build_batch.run.count) <= MAX_BROADCAST_BUILD_BYTES
         {
             let build_rows = build_batch.run.mem_rows().unwrap_or(&[]);
             let right_has_null = jp.membership && jp.kind == CellJoinKind::Anti && build_rows.iter().any(|r| r.first().is_none_or(Datum::is_null));
@@ -670,14 +551,11 @@ async fn join_built(
             }];
             if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
             let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
-            let outs = match fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages).await {
+            let batch = match fanout_batch(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages, &out_cols, fused_plan.as_ref()).await {
                 Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
                 result => result?,
             };
-            return match fused_plan {
-                Some(fp) => Ok((collect_agg_batch(ctx, &fp, outs)?, true)),
-                None => Ok((collect_rows_batch(ctx, out_cols, outs)?, false)),
-            };
+            return Ok((batch, fused_plan.is_some()));
         }
 
         // Strategy 4: RuntimeFilter pushdown into probe leaf Cell scan.
@@ -689,11 +567,10 @@ async fn join_built(
         };
         if rf_safe && let Some(rf) = try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)? {
             let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
-            let outs = match fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, vec![rf]), Vec::new()).await {
+            let probe_batch = match fanout_batch(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, vec![rf]), Vec::new(), probe_leaf.cols, None).await {
                 Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
                 result => result?,
             };
-            let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
             return finish_router_join(build_batch, probe_batch, op).await;
         }
     }

@@ -120,12 +120,18 @@ impl DistributedRuntime {
         tokio::spawn(async move {
             let _dg = dg;
             let sts = req.start_ts;
-            let response = rt.rpc_cell(&cid, &DistRpcReq::ExecPrewrite(req)).await?;
+            let started = Instant::now();
+            let response = rt.rpc_cell(&cid, &DistRpcReq::ExecPrewrite(req)).await;
+            rt.one_pc_rpc_us.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            let response = response?;
             let DistRpcResp::Prewritten(mcts, cts_o, aff, _) = response else {
                 return Err(int_err("expected Prewritten"));
             };
             let cts = cts_o.unwrap_or(mcts);
-            rt.tso.try_advance_at_least(cts).await.map_err(|e| crate::control::lost_reply(Some(sts),e))?;
+            let started = Instant::now();
+            let advanced = rt.tso.try_advance_at_least(cts).await;
+            rt.one_pc_advance_us.fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            advanced.map_err(|e| crate::control::lost_reply(Some(sts), e))?;
             Ok((aff, cts))
         })
         .await

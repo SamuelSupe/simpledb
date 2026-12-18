@@ -38,6 +38,64 @@ async fn flush_all_cells(c: &DistCluster) {
 }
 
 #[tokio::test]
+async fn outer_count_merges_shards_before_grouping_and_keeps_unmatched_rows() {
+    let c = DistCluster::start_3cell().await;
+    for sql in [
+        "CREATE TABLE owners (id INT NOT NULL PRIMARY KEY, bucket INT)
+            PARTITION BY HASH(id) PARTITIONS 3",
+        "CREATE TABLE events_t (seq INT NOT NULL PRIMARY KEY, owner_id INT, v INT, note VARCHAR(32))
+            PARTITION BY RANGE(seq) (PARTITION p0 VALUES LESS THAN (10),
+            PARTITION p1 VALUES LESS THAN (20), PARTITION p2 VALUES LESS THAN MAXVALUE)",
+        "INSERT INTO owners VALUES (1,1),(2,1),(3,2),(4,3),(5,4)",
+        "INSERT INTO events_t VALUES (1,1,11,'ok'),(11,1,11,'ok'),(21,1,0,'ok'),
+            (22,2,7,'hide'),(3,2,7,NULL),(12,3,NULL,'ok'),(13,NULL,9,'ok'),(4,5,4,'ok')",
+    ] {
+        c.query(sql).await;
+    }
+    let sql = "SELECT n, COUNT(*) AS freq FROM (
+        SELECT x.id, COUNT(y.v) FROM owners x
+        LEFT JOIN events_t y ON x.id=y.owner_id AND y.note NOT LIKE '%hide%'
+        GROUP BY x.id) AS totals(k,n) GROUP BY n ORDER BY n";
+    let plan = c.query(&format!("EXPLAIN DISTRIBUTED {sql}")).await;
+    if std::env::var_os("SIMPLEDB_OUTER_COUNT").as_deref() != Some(std::ffi::OsStr::new("off")) {
+        assert!(plan["rows"][1][1].as_str().unwrap().contains("LeftCount"), "{plan}");
+    }
+    // Owner 1 matches all three partitions. Owners 2, 3 and 4 have only
+    // excluded matches, only a NULL argument and no match, respectively.
+    assert_eq!(c.query(sql).await["rows"], json!([[0, 3], [1, 1], [3, 1]]));
+    for (other, rows) in [
+        (sql.replace("COUNT(y.v)", "COUNT(y.seq)"), json!([[0, 2], [1, 2], [3, 1]])),
+        (sql.replace("COUNT(y.v)", "COUNT(y.owner_id)"), json!([[0, 2], [1, 2], [3, 1]])),
+        (sql.replace("COUNT(y.v)", "COUNT(*)"), json!([[1, 4], [3, 1]])),
+        (sql.replace("COUNT(y.v)", "COUNT(DISTINCT y.v)"), json!([[0, 3], [1, 1], [2, 1]])),
+        (sql.replace("x.id", "x.bucket"), json!([[0, 3], [6, 1]])),
+        (sql.replace("AND y.note", "AND x.id <> 1 AND y.note"), json!([[0, 4], [1, 1]])),
+    ] {
+        assert_eq!(c.query(&other).await["rows"], rows, "{other}");
+    }
+    // Both orientations must preserve projected columns and duplicates when
+    // probing the complete key on the other side of a non-colocated join.
+    for sources in ["owners x JOIN events_t y", "events_t y JOIN owners x"] {
+        let sql = format!("SELECT k, seq FROM (SELECT x.id AS k, y.seq FROM {sources}
+            ON x.id=y.owner_id WHERE y.v=11 AND y.seq<20) AS matches ORDER BY seq");
+        let result = c.query(&sql).await;
+        assert_eq!(result["rows"], json!([[1, 1], [1, 11]]), "{sql}");
+        if std::env::var_os("SIMPLEDB_LEAF_CBO").as_deref() != Some(std::ffi::OsStr::new("off")) {
+            let plan = c.query(&format!("EXPLAIN DISTRIBUTED {sql}")).await;
+            assert!(plan["rows"][1][1].as_str().unwrap().contains("BatchKeyLookup"), "{plan}");
+
+            // Three conjuncts on the foreign-key side do not prove it is
+            // smaller than a filtered primary-key side. Check both orders.
+            let filtered = sql.replace("y.v=11", "x.bucket=1 AND y.seq>=1 AND y.v=11");
+            let plan = c.query(&format!("EXPLAIN DISTRIBUTED {filtered}")).await;
+            assert!(!plan["rows"][1][1].as_str().unwrap().contains("BatchKeyLookup"), "{plan}");
+            assert_eq!(c.query(&filtered).await["rows"], result["rows"]);
+        }
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn large_unfused_join_restarts_without_losing_or_duplicating_rows() {
     let c = DistCluster::start_3cell().await;
     c.query("CREATE TABLE dim (id INT PRIMARY KEY, k INT) PARTITION BY HASH(id) PARTITIONS 3")
@@ -75,6 +133,17 @@ async fn large_unfused_join_restarts_without_losing_or_duplicating_rows() {
         assert_eq!(datum_i64(&result["rows"][0][0]), 320 * 320 + 3, "{source}");
         assert_eq!(result["rows"][0][1], pad, "{source}");
     }
+    // The 42,436 four-column rows fit an 8 MiB row buffer but not the
+    // ordinary broadcast hash table. Taking that path used to fail on the
+    // receiving Cell instead of selecting the filtered Router join.
+    let result = c.query(
+        "SELECT COUNT(*), SUM(d.a+d.b+d.ky) FROM (
+           SELECT x.id AS a,y.id AS b,x.k AS kx,y.k AS ky FROM dim x JOIN dim y ON x.k=y.k
+           WHERE x.id>=1 AND x.id<=206 AND y.id>=1 AND y.id<=206
+         ) AS d JOIN keys_t z ON d.kx=z.k"
+    ).await;
+    assert_eq!(datum_i64(&result["rows"][0][0]), 206 * 206);
+    assert_eq!(datum_i64(&result["rows"][0][1]), 206 * 206 * 208);
 }
 
 #[tokio::test]
@@ -157,6 +226,44 @@ async fn selective_join_cycle_keeps_the_closing_key_and_fact_multiplicity() {
         if predicate.is_empty() {
             assert_eq!(r["columns"][2], json!({"name":"total","type":"DECIMAL(38,10)"}));
         }
+    }
+}
+
+#[tokio::test]
+async fn dual_colocated_joins_preserve_duplicate_lines_and_require_both_lookup_keys() {
+    let c = DistCluster::start_3cell().await;
+    for stmt in [
+        "CREATE TABLE products (p_id INT PRIMARY KEY, label VARCHAR(16)) PARTITION BY HASH(p_id) PARTITIONS 3",
+        "CREATE TABLE prices (sku INT NOT NULL, vendor INT NOT NULL, cost INT, PRIMARY KEY(sku,vendor)) PARTITION BY HASH(sku) PARTITIONS 3",
+        "CREATE TABLE headers (h_id INT PRIMARY KEY, area INT) PARTITION BY HASH(h_id) PARTITIONS 3",
+        "CREATE TABLE items (invoice INT NOT NULL, seq INT NOT NULL, product INT, merchant INT, price INT, PRIMARY KEY(invoice,seq)) PARTITION BY HASH(invoice) PARTITIONS 3",
+        "INSERT INTO products VALUES (1,'blue'),(2,'red'),(3,'blue')",
+        "INSERT INTO prices VALUES (1,9,5),(1,8,7),(2,8,1),(3,8,4)",
+        "INSERT INTO headers VALUES (10,8),(11,8),(12,9)",
+        "INSERT INTO items VALUES (10,1,1,9,20),(10,2,1,9,20),(11,1,1,8,10),
+         (12,1,3,8,10),(12,2,3,9,100),(11,2,2,8,100),(11,3,1,NULL,100),
+         (11,4,NULL,9,100),(13,1,1,8,200),(11,5,1,8,NULL)",
+    ] {
+        c.query(stmt).await;
+    }
+    let sql = "SELECT region, SUM(margin) AS total, COUNT(margin) AS n FROM (
+        SELECT area AS region, price-cost AS margin FROM products,items,prices,headers
+        WHERE p_id=product AND product=sku AND vendor=merchant AND invoice=h_id
+        AND label LIKE '%blue%') AS amounts GROUP BY region ORDER BY region";
+    let plan = c.query(&format!("EXPLAIN DISTRIBUTED {sql}")).await;
+    if std::env::var_os("SIMPLEDB_COMPOUND_JOIN").as_deref() != Some(std::ffi::OsStr::new("off")) {
+        assert!(plan["rows"][1][1].as_str().unwrap().contains("DualColocatedJoin"), "{plan}");
+    }
+    // The extra crossing edge makes the simple two-key plan inapplicable.
+    for (predicate, expected) in [
+        ("", vec![(8, 33, 3), (9, 6, 1)]),
+        ("AND merchant=area", vec![(8, 3, 1)]),
+        ("AND label='missing'", vec![]),
+    ] {
+        let res = c.query(&sql.replace(") AS amounts", &format!(" {predicate}) AS amounts"))).await;
+        let actual: Vec<_> = res["rows"].as_array().unwrap().iter()
+            .map(|r| (datum_i64(&r[0]), datum_i64(&r[1]), datum_i64(&r[2]))).collect();
+        assert_eq!(actual, expected, "{predicate}");
     }
 }
 
@@ -679,6 +786,11 @@ async fn test_stage0_to_4_tpch_queries_correctness_and_invariants_3cells() {
     tx_q("INSERT INTO lineitem VALUES (999, 1, 1, 1, 400.00, 40000.00, 0.06, 0.04, 'A', 'O', DATE '1994-02-05', DATE '1994-02-10', DATE '1994-02-15', 'MAIL')").await;
     let ov_join = tx_q("SELECT COUNT(*) FROM orders o JOIN lineitem l ON o.o_orderkey = l.l_orderkey WHERE o.o_orderkey = 999").await;
     assert_eq!(datum_i64(&ov_join["rows"][0][0]), 1, "overlay colocated join must see uncommitted row: {ov_join}");
+    let ov_count = tx_q("SELECT n FROM (
+        SELECT o.o_orderkey, COUNT(l.l_linenumber) FROM orders o
+        LEFT JOIN lineitem l ON o.o_orderkey=l.l_orderkey GROUP BY o.o_orderkey
+        ) AS counts(id,n) WHERE id=999").await;
+    assert_eq!(ov_count["rows"], json!([[1]]), "left counts must see both staged rows");
     let ov_sagg = tx_q("SELECT l_orderkey FROM lineitem WHERE l_orderkey = 999 GROUP BY l_orderkey HAVING SUM(l_quantity) > 300").await;
     assert_eq!(datum_i64(&ov_sagg["rows"][0][0]), 999, "overlay streaming agg must see uncommitted row: {ov_sagg}");
     let ov_bcast = tx_q("SELECT COUNT(*) FROM lineitem l JOIN part p ON l.l_partkey = p.p_partkey WHERE l.l_orderkey = 999").await;
@@ -923,4 +1035,36 @@ async fn test_stage1_to_4_parallel_vec_zonemap_perf_and_counters() {
         q1_prof.scan_blocks_skipped_zonemap,
         q1_prof.scan_decoded_rows,
     );
+}
+
+#[test]
+fn topn_after_having_keeps_the_global_offset_and_hidden_order_key() {
+    use simpledb_sql::rel_plan::{RelCol, batch::GroupStage};
+    let cols = ["k", "v"].map(|name| RelCol {
+        name: name.into(),
+        alias: None,
+        data_type: DataType::BigInt,
+        collation: Collation::Utf8mb4Bin,
+    });
+    let sql = "SELECT k FROM t GROUP BY k HAVING SUM(v) > 0 ORDER BY SUM(v) DESC, k LIMIT 2 OFFSET 1";
+    let mut group = GroupStage::compile(&cols, sql, &HashMap::new()).unwrap().unwrap();
+    let mut winners = Vec::new();
+    let qos = simpledb_sql::QueryQos::new(&TenantContext::default_tenant(), Duration::from_secs(3), Arc::default());
+    for part in [[(1, 10), (3, 30), (5, 30), (7, 5), (9, -1)], [(2, 15), (4, 30), (6, 1), (8, 50), (2, 40)]] {
+        let mut budget = CellBudget::from_qos(&qos);
+        for (k, v) in part {
+            group.feed(&[Datum::Int64(k), Datum::Int64(v)], &mut budget).unwrap();
+        }
+        let mut rows = group.flush(&mut budget).unwrap();
+        if let Some(k) = group.ordered_prefix() {
+            group.keep_prefix(&mut rows, k);
+            winners.extend(rows);
+            group.keep_prefix(&mut winners, k);
+        } else {
+            winners.extend(rows);
+        }
+        budget.release_partition();
+    }
+    group.finish(&mut winners, &qos).unwrap();
+    assert_eq!(winners, vec![vec![Datum::Int64(8)], vec![Datum::Int64(3)]]);
 }

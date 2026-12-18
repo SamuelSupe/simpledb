@@ -7,6 +7,8 @@ pub(crate) const PENDING_SUFFIX: &str = "_pending.wal";
 pub(crate) const MAX_ENTRY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_VOTER_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const PAGE: usize = 60;
+// At most 512 KiB of normal etcd_pending payload per range read.
+pub(crate) const PENDING_PAGE: usize = 8;
 pub(crate) const PACK_ENTRIES: usize = 4 * PAGE;
 #[cfg(feature = "etcd")]
 const PACK_BYTES: usize = 8 * 1024 * 1024;
@@ -58,8 +60,16 @@ def_fns! {
         bail_if!(pack_end(obj).is_none() || st < 12 || en <= st || en - st > MAX_VOTER_ENTRY_BYTES as u64, bad()); Ok((st, en))
     }
     pub(crate) fn ordered_reads<'a>(st: &'a Osc, m: &'a dyn Mcb, refs: &'a [Wref]) -> impl Stream<Item = R<(&'a Wref, Option<B>)>> + 'a {
-        let same = |a: &Wref, b: &Wref| a.object_path.split_once('#').zip(b.object_path.split_once('#')).is_some_and(|(l, r)| l.0 == r.0);
-        stream::iter(refs.chunk_by(same).flat_map(|r| r.chunks(PAGE))).map(move |r| read_run(st, m, r)).buffered(16)
+        let pending = m.replicated_backend().is_some_and(|b| b.supports_pending_runs());
+        let same = move |a: &Wref, b: &Wref| {
+            if a.object_path.ends_with(PENDING_SUFFIX) {
+                pending && b.object_path.ends_with(PENDING_SUFFIX) && a.writer_epoch == b.writer_epoch && a.wal_seq.checked_add(1) == Some(b.wal_seq)
+            } else {
+                a.object_path.split_once('#').zip(b.object_path.split_once('#')).is_some_and(|(l, r)| l.0 == r.0)
+            }
+        };
+        let runs = refs.chunk_by(same).flat_map(|r| r.chunks(if r[0].object_path.ends_with(PENDING_SUFFIX) { PENDING_PAGE } else { PAGE }));
+        stream::iter(runs).map(move |r| read_run(st, m, r)).buffered(16)
             .map_ok(|v| stream::iter(v.into_iter().map(Ok))).try_flatten()
     }
 }
@@ -75,6 +85,15 @@ impl Osc {
 def_fns! {
 async fn read_run<'a>(st: &Osc, m: &dyn Mcb, refs: &'a [Wref]) -> R<Vec<(&'a Wref, Option<B>)>> {
     when!(let [w] = refs => return Ok(vec![(w, read_wal(st, Some(m), w.wal_seq, &w.object_path).await?)]));
+    if refs[0].object_path.ends_with(PENDING_SUFFIX) {
+        if let Some(backend) = m.replicated_backend() && let Some(raw) = backend.read_pending_run(refs).await? {
+            bail_if!(raw.len() != refs.len(), cor("incomplete WAL recovery range"));
+            return Ok(refs.iter().zip(raw.into_iter().map(Some)).collect());
+        }
+        let mut resolved = Vec::with_capacity(refs.len());
+        for w in refs { resolved.push((w, read_wal(st, Some(m), w.wal_seq, &w.object_path).await?)); }
+        return Ok(resolved);
+    }
     let (mut ranges, mut base, mut end, mut obj) = (Vec::with_capacity(refs.len()), 0, 0u64, ""); for w in refs {
         let (k, r) = w.object_path.split_once('#').expect("grouped archive path"); let (s, sp) = frame_bounds(k, r)?;
         if ranges.is_empty() { (obj, base) = (k, s - 4); }

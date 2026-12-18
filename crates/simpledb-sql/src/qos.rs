@@ -5,9 +5,17 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
 
+/// Process-level rollback for the incremental exchange and vector scan kernels.
+pub fn batch_pipeline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !matches!(std::env::var("SIMPLEDB_BATCH_PIPELINE").as_deref(), Ok("off" | "0" | "legacy")))
+}
+
 /// Stage 0: Lightweight per-query execution profile counters (zero overhead when unread).
 #[derive(Debug, Default)]
 pub struct QueryProfileCounters {
+    // Local execution/transport observations. Keep these out of the CellTask wire snapshot.
+    pub exchange: ExchangeProfile,
     pub scan_visible_rows: AtomicU64,
     pub scan_prefilter_rejected: AtomicU64,
     pub scan_decoded_rows: AtomicU64,
@@ -22,6 +30,19 @@ pub struct QueryProfileCounters {
     pub streaming_aggs: AtomicU64,
     pub runtime_filter_rejected: AtomicU64,
     pub batch_key_lookups: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+pub struct ExchangeProfile {
+    pub pages: AtomicU64,
+    pub rows: AtomicU64,
+    pub groups: AtomicU64,
+    pub scan_payload_bytes: AtomicU64,
+    pub largest_cell_us: AtomicU64,
+    pub attempted_stages: AtomicU64,
+    pub discarded_stages: AtomicU64,
+    pub peak_queue_bytes: AtomicU64,
+    pub spill_read_bytes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +122,7 @@ impl TenantMemRegistry {
         pub fn remove_tenant(tid: TenantId) => drop(self.0.remove(&tid));
     }
 }
-pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String, Option<Arc<GlobalMemoryBudget>>);
+pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String, Option<Arc<GlobalMemoryBudget>>, AtomicU64);
 impl QosMemTracker {
     qos_fns! { self;
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.alloc_with_limit_reason(bytes, None);
@@ -152,6 +173,7 @@ impl QosMemTracker {
                             ));
                         }
                         res = self.3.fetch_add(chunk, AcqRel).saturating_add(chunk);
+                        self.7.fetch_max(res, Relaxed);
                     }
                     Err(c) => return fail(format!("tenant '{s}' working memory quota exceeded ({} > {t} bytes)", c.saturating_add(nd))),
                 }
@@ -179,7 +201,7 @@ impl QueryQos {
         @a pub fn new_with_global(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>, global: Option<Arc<GlobalMemoryBudget>>) -> Self => {
             let (q, f, s) = (&tenant.quota, 64u64 << 10, tenant.tenant_slug.clone());
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
-            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global)); let now = Instant::now();
+            let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global, 0u64.into())); let now = Instant::now();
             let capped = timeout.min(Duration::from_secs(86_400)); let deadline = now.checked_add(capped).unwrap_or(now);
             let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem, profile: Arc::new(QueryProfileCounters::default()) }
         };
@@ -193,6 +215,7 @@ impl QueryQos {
         #[inline] pub(crate) fn alloc_with_limit_reason(bytes: u64, reason: Option<&'static str>) -> DbResult<()> => self.mem.alloc_with_limit_reason(bytes, reason);
         #[inline] pub fn release_mem(bytes: u64) => self.mem.release(bytes);
         pub fn used_bytes() -> u64 => self.mem.used_bytes();
+        pub fn peak_reserved_bytes() -> u64 => self.mem.7.load(Relaxed);
     }
 }
 #[inline]

@@ -161,6 +161,13 @@ class ManagedCluster(Cluster):
                    and not self.kv("range", "_global/ha/nodes/dn-1").get("kvs")
                    and not self.kv("range", "_global/ha/nodes/dn-2").get("kvs"))
 
+    def member(self, i):
+        if self.args.scenario == ["leader_turnover"]:
+            # Bound the election itself to isolate a stranded renewal from a
+            # legitimate loss of quorum exceeding the 2 s LS lease budget.
+            return super().member(i, "--heartbeat-interval", "50", "--election-timeout", "300")
+        return super().member(i)
+
     def start_services(self):
         # Never inherit a live cluster endpoint or write to a caller's bucket.
         for key in list(os.environ):
@@ -718,6 +725,160 @@ class ManagedCluster(Cluster):
                 eventually(lambda: not self.kv("range", f"ls-0/replicated/pending/{seq:020}").get("kvs"))
             log(safety=victim, rows=len(self.rows))
 
+    def direct_insert(self):
+        p = self.routers[0]
+
+        def commits():
+            return sum(int(line.split()[-1]) for r in self.routers
+                       for line in call(r, "/v1/metrics").splitlines()
+                       if line.startswith("simpledb_dist_direct_inserts_total "))
+
+        query(p, "CREATE TABLE one_row (id BIGINT PRIMARY KEY, v BIGINT) "
+                 "PARTITION BY HASH(id) PARTITIONS 3")
+        base = commits()
+        out = query(p, "INSERT INTO one_row VALUES (1,10)")
+        require(out["rows_affected"] == 1 and out["lsn"] > 0 and commits() == base + 1, out)
+
+        def contend(r, concurrent=True):
+            try:
+                return query(r, "INSERT INTO one_row VALUES (2,20)")["rows_affected"]
+            except HttpError as err:
+                # SQL constraint errors use HTTP 409, independently of the
+                # availability/outcome headers on 503 responses.
+                codes = (1062, 1020, 1205) if concurrent else (1062,)
+                require(err.status == 409 and err.error.get("code") in codes, str(err))
+                return 0
+
+        with ThreadPoolExecutor(len(self.routers)) as pool:
+            require(sum(pool.map(contend, self.routers)) == 1, "concurrent key committed twice")
+        require(contend(p, concurrent=False) == 0, "duplicate primary key accepted")
+        require(query(p, "INSERT IGNORE INTO one_row VALUES (2,99)")["rows_affected"] == 0, "IGNORE")
+        require(query(p, "INSERT INTO one_row VALUES (3,30),(4,40)")["rows_affected"] == 2, "batch")
+        replay = [query(r, "INSERT INTO one_row VALUES (5,50)", key="one-row-replay") for r in self.routers]
+        require(len({r["lsn"] for r in replay}) == 1, replay)
+        require(commits() == base + 2, "unexpected direct insert count")
+        for r in self.routers:
+            rows = query(r, "SELECT id,v FROM one_row ORDER BY id")["rows"]
+            require(rows == [[i, i * 10] for i in range(1, 6)], rows)
+        log(direct_insert="passed", direct_commits=2, rows=len(rows))
+
+    def leader_turnover(self):
+        self.stable_reads()
+        for turn in range(3):
+            before = {s["ls_id"]: s["term"] for s in self.status()["streams"]}
+            old = eventually(self.leader)
+            started = time.monotonic()
+            self.stop(old)
+            new = eventually(self.leader)
+            election = round((time.monotonic() - started) * 1000)
+            eventually(self.member(self.etcd.index(old)))
+            self.stable_reads(timeout=70)
+            self.write()
+            after = {s["ls_id"]: s["term"] for s in self.status()["streams"]}
+            log(turn=turn, old=old, new=new, election_ms=election, before=before, after=after)
+            require(election < 1000, f"election took {election} ms, short-election fixture unavailable")
+            require(before == after, (turn, before, after))
+            time.sleep(1)
+
+    def member_stall(self):
+        # A frozen follower leaves its TCP channels open. The other two etcd
+        # members can still serve both renewal proofs for longer than an LS TTL.
+        self.stable_reads()
+        leader = eventually(self.leader)
+        for port_id in self.etcd:
+            if port_id == leader:
+                continue
+            before = {s["ls_id"]: s["term"] for s in self.status()["streams"]}
+            proc = self.processes[port_id]
+            try:
+                proc.send_signal(signal.SIGSTOP)
+                time.sleep(2.2)
+                states = [call(p, "/v1/datanode/health")[0] for p in self.cells]
+                ready = {k: v["ha_term"] for node in states for k, v in node["shards"].items()
+                         if v["role"] == "primary" and v["write_ready"]}
+                require(ready == before, (port_id, before, ready))
+            finally:
+                proc.send_signal(signal.SIGCONT)
+            self.stable_reads()
+            self.write()
+            after = {s["ls_id"]: s["term"] for s in self.status()["streams"]}
+            require(before == after, (port_id, before, after))
+            log(member_stall=port_id, before=before, after=after)
+
+    def lease_stall(self):
+        # Pause only the three temporary etcd members owned by this drill. A
+        # stop longer than the LS budget must fence even if node TTL remains.
+        p = self.routers[0]
+        query(p, "CREATE TABLE stall_test (id BIGINT PRIMARY KEY, v BIGINT) "
+                 "PARTITION BY HASH(id) PARTITIONS 3")
+
+        def terms():
+            return {s["ls_id"]: s["term"] for s in self.status()["streams"]}
+
+        def insert(i):
+            try:
+                result = query(self.routers[i % len(self.routers)],
+                               f"INSERT INTO stall_test VALUES ({i},{i*10})", timeout=15)
+                require(result["rows_affected"] == 1, result)
+                return "ack"
+            except HttpError as err:
+                if err.commit_unknown():
+                    return "unknown"
+                require(err.headers.get("x-simpledb-outcome") == "rejected", str(err))
+                return "rejected"
+            except (OSError, http.client.HTTPException):
+                return "transport"
+
+        expected = []
+        for n, delay in enumerate((0.35, 0.9, 2.4)):
+            self.stable_reads()
+            before = terms()
+            indices = range(3*n+1, 3*n+4)
+            with ThreadPoolExecutor(3) as pool:
+                stopped = []
+                try:
+                    for port_id in self.etcd:
+                        proc = self.processes[port_id]
+                        proc.send_signal(signal.SIGSTOP)
+                        stopped.append(proc)
+                    start = time.monotonic()
+                    futures = {i: pool.submit(insert, i) for i in indices}
+                    time.sleep(delay)
+                    require(not any(f.done() and f.result() == "ack" for f in futures.values()),
+                            "acknowledged while all etcd members were stopped")
+                    if delay > 2:
+                        for node in self.cells:
+                            shards = call(node, "/v1/datanode/health")[0]["shards"]
+                            require(all(not s["write_ready"] for s in shards.values()), shards)
+                finally:
+                    for proc in stopped:
+                        proc.send_signal(signal.SIGCONT)
+                elapsed = time.monotonic() - start
+                outcomes = {i: f.result() for i, f in futures.items()}
+            self.stable_reads(timeout=60)
+            after = terms()
+            rows = query(p, "SELECT id,v FROM stall_test ORDER BY id")["rows"]
+            for i, result in outcomes.items():
+                present = [i, i*10] in rows
+                require(result != "ack" or present, (i, result, rows))
+                require(result != "rejected" or not present, (i, result, rows))
+                if present:
+                    expected.append([i, i*10])
+            require(expected == rows, rows)
+            log(etcd_pause_s=round(elapsed, 3), before=before, after=after,
+                outcomes=outcomes, visible=[i for i, _ in rows])
+            if delay < 1:
+                require(before == after, "short etcd stall caused a new LS term")
+            else:
+                require(all(after[k] > t for k, t in before.items()), "expired LS term survived")
+            self.write()
+        self.stop_all()
+        self.start_all()
+        self.stable_reads(timeout=60)
+        for r in self.routers:
+            require(query(r, "SELECT id,v FROM stall_test ORDER BY id")["rows"] == expected, expected)
+        log(lease_stall="passed", recovered=len(expected))
+
     def disaster(self):
         # A single etcd loss must allow progress. With no majority, stop confirming writes.
         terms = {s["ls_id"]: s["term"] for s in self.status()["streams"]}
@@ -945,7 +1106,8 @@ def main():
     parser.add_argument("--topology", choices=["split2", "split3", "fused"], default="split2")
     parser.add_argument("--local-ops", choices=["off", "read"], default="off")
     parser.add_argument("--wal", choices=["etcd_pending", "s3_sync"], default="etcd_pending")
-    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery", "local", "tso_pause"], default=scenarios)
+    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery", "local", "tso_pause",
+                      "direct_insert", "lease_stall", "member_stall", "leader_turnover"], default=scenarios)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--faults", type=int, default=5)
@@ -957,6 +1119,8 @@ def main():
         parser.error("local operations require a fused server")
     if args.topology == "fused" and args.legacy_bin:
         parser.error("use a split deployment to adopt a legacy cluster")
+    if "leader_turnover" in args.scenario and len(args.scenario) != 1:
+        parser.error("run leader_turnover alone with its short etcd election timeout")
     if "recovery" in args.scenario and (len(args.scenario) != 1 or args.legacy_bin or args.late_start):
         parser.error("run recovery alone on a fresh cluster")
     if args.rounds < 1 or args.seconds < 1 or args.faults < 0:

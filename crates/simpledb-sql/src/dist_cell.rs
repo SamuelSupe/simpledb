@@ -66,6 +66,8 @@ impl CellBudget {
         self.qos.as_ref().map(|q| q.profile())
     }
     #[inline]
+    pub(crate) fn deadline(&self) -> Instant { self.deadline }
+    #[inline]
     pub(crate) fn check_deadline(&self) -> DbResult<()> {
         go!(bail Instant::now() >= self.deadline => DbError::QueryLimitExceeded("distributed cell execution timeout exceeded".into())); Ok(())
     }

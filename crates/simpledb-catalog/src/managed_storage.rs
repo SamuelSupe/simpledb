@@ -267,6 +267,7 @@ impl EtcdGlobalCatalog {
         // Individual stream markers are checked when mounting, so one broken LS does not
         // prevent healthy siblings from being served.
         let (binding, rev) = self.verify_binding(spec, false).await?;
+        self.client.enable_lease_routes();
         Ok(ManagedSession::new(
             node,
             self.client.clone(),

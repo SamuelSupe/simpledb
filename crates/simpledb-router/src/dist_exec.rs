@@ -20,6 +20,21 @@ use simpledb_storage::{MutationKind, PercolatorMutation};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+fn direct_insert_target<'a>(meta: &'a GlobalTableMeta, pid: u32, row: &Row) -> DbResult<Option<&'a PartitionPlacement>> {
+    let s = &meta.schema;
+    let Some(spec) = &s.partition else { return Ok(None) };
+    if s.has_implicit_rowid || s.primary_key.is_empty() || !s.indexes.is_empty()
+        || s.has_triggers || !s.foreign_keys.is_empty() || s.has_inbound_fks
+        || s.columns.len() != row.len() || s.columns.iter().any(|c| c.auto_increment || c.generated.is_some() || c.default_expr_sql.is_some())
+        || s.primary_key.iter().any(|k| s.column_index(k).and_then(|i| row.get(i)).is_none_or(|v| matches!(v, Datum::Null)))
+        || spec.epoch != meta.partition_epoch || meta.partition_epoch == 0
+        || dist_plan::route_row(s, spec, row)? != pid
+    {
+        return Ok(None);
+    }
+    Ok(spec.placement_for(pid).filter(|pl| pl.state == simpledb_catalog::PartitionState::Active))
+}
+
 const MAX_RETRIES_PER_LOCK: usize = 6;
 const MAX_LOCK_RESOLUTIONS: usize = 128;
 const READ_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
@@ -432,18 +447,37 @@ impl DistributedRuntime {
             if let Some(k) = key && let Some((ts, rows)) = k.lookup(self, slug, sts, crate::replay::preferred_cell(&plan)).await? {
                 let aff = *rows.first().ok_or_else(|| cor_err("empty replay payload"))?; return Ok(ExecutionOutput::affected(aff, None, ts));
             }
+            // A plain single-key insert returns no intermediate Stage result.
+            // The cell validates the row under the write gate and commits the
+            // exact key synchronously before exposing its affected-row count.
+            if self.direct_insert && key.is_none()
+                && let DistributedPlan::DistributedInsert { meta, per_partition_rows, ignore: false } = &plan
+                && let [(pid, row)] = per_partition_rows.as_slice()
+                && let Some(pl) = direct_insert_target(meta, *pid, row)?
+            {
+                let pk = encode_mvcc_row_logical_key(&row_io::encode_table_pk_suffix(&meta.schema, row));
+                let op = DistWriteOp::InsertRows { rows: vec![row.clone()], ignore: false };
+                let (aff, cts) = self.run_1pc_with_retry(meta, &pl.cell_id, Some(sts), pk, *pid, meta.partition_epoch, op).await?;
+                self.direct_inserts.fetch_add(1, Ordering::Relaxed);
+                return Ok(ExecutionOutput::affected(aff.into_iter().sum(), None, cts));
+            }
             let mut out = self.stage_plan_into_map(slug, db, sts, plan, &mut staged).await?;
             if let Some(k) = key { k.stage(&mut staged, &[out.rows_affected])?; }
             out.lsn = self.commit_staged_mutations(slug, sts, staged).await?; Ok(out)
         }
         #[allow(clippy::too_many_arguments)]
-        pub(crate) async fn partial_read_retry(&self, meta: &GlobalTableMeta, extra_meta: Option<&GlobalTableMeta>, cid: &str, read_ts: u64, read_pref: ReadPreference, op: DistReadOp) -> DbResult<DistRpcResp> {
+        pub(crate) async fn partial_read_retry(&self, meta: &GlobalTableMeta, extra_meta: Option<&GlobalTableMeta>, cid: &str, read_ts: u64, read_pref: ReadPreference, op: impl std::borrow::Borrow<DistReadOp>) -> DbResult<DistRpcResp> {
+            let op = op.borrow();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let (mut force_p, mut busy) = (read_pref == ReadPreference::Primary, 0u64);
             // A Cell reports just the first blocking lock. Retrying the same
             // snapshot may uncover another already decided transaction.
             let mut attempts = BTreeMap::<u64, usize>::new(); let mut resolution_start = None; let mut resolutions = 0; loop {
-                let (target, rep) = self.pick_read_target(cid, read_ts, read_pref, force_p)?;
+                let (target, rep) = match self.pick_read_target(cid, read_ts, read_pref, force_p) {
+                    Err(DbError::WriterFenced) if force_p || read_pref != ReadPreference::Replica =>
+                        (self.cell_pool(cid)?.primary_for_dispatch(deadline).await?, false),
+                    result => result?,
+                };
                 let req = DistRpcReq::PartialRead(meta.tenant_slug.clone(), meta.db_name.clone(), read_ts, if rep { 10 } else { 0 }, op.clone());
                 let (blocked, result) = match self.read_target(cid, &target, rep, req, deadline).await {
                     Ok(DistRpcResp::InputLocked(i, e)) => {
@@ -451,7 +485,7 @@ impl DistributedRuntime {
                             (0, Some(_)) => meta,
                             // A broadcast probe or filtered aggregate reads one local
                             // table. Its scan still identifies a lock as input zero.
-                            (0, None) if matches!(&op, DistReadOp::CellTask(_, None, _)) => meta,
+                            (0, None) if matches!(op, DistReadOp::CellTask(_, None, _)) => meta,
                             (1, Some(right)) => right,
                             _ => return Err(cor_err("unknown blocked join input")),
                         }; (table, Err(e))
@@ -1135,7 +1169,7 @@ impl DistributedRuntime {
                     }
                     let need_order = sl.hidden == 0 && !sl.order_by.is_empty(); let (mut out, out_colls, extra_hidden) = self.paged_join(
                         slug, &left_meta, right_meta.as_deref(), right_unpart, &left_alias, &left_join_col, &right_alias, &right_join_col,
-                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged, need_order, &sl,
+                        join_type == ShuffleJoinType::Left, &sql, &params, read_ts, eff_pref, tx_staged, need_order, &sl, &self.build_query_qos(slug, auth_ctx),
                     ).await?; sl.collations = out_colls; if sl.hidden == 0 { sl.hidden = extra_hidden; }
                     let (cols, rows) = Self::sort_and_slice_offload(out.columns, out.rows, sl).await?; out.columns = cols; out.rows = rows; Ok(out)
                 }

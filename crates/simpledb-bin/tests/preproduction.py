@@ -132,7 +132,7 @@ class Cluster:
         proc.kill()
         proc.wait(timeout=10)
 
-    def member(self, i):
+    def member(self, i, *options):
         members = ",".join(f"n{j}={url(p)}" for j, p in enumerate(self.peers))
         p = self.etcd[i]
         return self.spawn(p, [
@@ -140,7 +140,7 @@ class Cluster:
             "--initial-cluster", members, "--initial-cluster-token", self.prefix,
             "--listen-client-urls", url(p), "--advertise-client-urls", url(p),
             "--listen-peer-urls", url(self.peers[i]),
-            "--initial-advertise-peer-urls", url(self.peers[i])])
+            "--initial-advertise-peer-urls", url(self.peers[i]), *options])
 
     def leader(self):
         statuses = [call(p, "/v3/maintenance/status", {}, timeout=2)[0]

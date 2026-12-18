@@ -177,6 +177,19 @@ impl GroupStage {
     pub fn needs_final_sort(&self) -> bool {
         self.distinct || !self.order.is_empty() || self.limit.is_some() || self.offset > 0
     }
+    /// A bucket emits final, disjoint groups after HAVING. DISTINCT can still
+    /// collapse rows from different buckets, so it must see the full result.
+    pub fn ordered_prefix(&self) -> Option<usize> {
+        if self.distinct || self.order.is_empty() || !crate::qos::batch_pipeline_enabled() {
+            return None;
+        }
+        self.offset.checked_add(self.limit?).filter(|&n| n <= 4096)
+    }
+    pub fn keep_prefix(&self, rows: &mut Vec<Row>, n: usize) {
+        if rows.len() > n {
+            crate::dist_cell::sort_and_slice_collated_nf(rows, &self.order, 0, Some(n), &self.colls);
+        }
+    }
     pub fn accept(&self, row: &[Datum]) -> DbResult<bool> {
         match &self.pred {
             Some(p) => p.eval(row, &self.scope),
