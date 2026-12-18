@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+[ -s /etc/ssl/certs/ca-certificates.crt ] || { echo "missing CA roots" >&2; exit 1; }
+# The operator issues one blank-volume ticket after checking the actual Pod,
+# host and claim. A replacement Pod may reopen only the already bound store.
+ticket=/plan/$POD_NAME.ticket
+until [ -s "$ticket" ] && [ -s /plan/cluster.json ]; do sleep 1; done
+read -r node host pod pvc action < "$ticket"
+[ "$host" = "$NODE_NAME" ] || { echo "unexpected host for $POD_NAME" >&2; exit 1; }
+[ "$action" != retired ] || { echo "retired ordinal" >&2; exit 1; }
+export SIMPLEDB_PVC_UID="$pvc"
+set -- server --file /plan/cluster.json --store /data/store --node-id "$node" \
+    --internal-bind 0.0.0.0:9300 --sql-bind 0.0.0.0:8080 \
+    --contacts /plan/contacts.json --peer-key /run/db/peer.key --peer-tls /plan/peer.json \
+    --auth /run/db/auth.json --sql-tls /plan/sql.json --shutdown-seconds 25
+if [ ! -f /data/store/store.json ]; then
+    [ "$pod" = "$SIMPLEDB_POD_UID" ] || { echo "unapproved empty volume" >&2; exit 1; }
+    case "$action" in
+        bootstrap|join) set -- "$@" "--$action" ;;
+        *) echo "blank-volume ticket already consumed" >&2; exit 1 ;;
+    esac
+fi
+exec /usr/local/bin/simpledb "$@"

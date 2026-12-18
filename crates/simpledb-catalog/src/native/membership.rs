@@ -5,7 +5,9 @@ use super::*;
 use simpledb_common::native::Placement as Policy;
 use std::collections::BTreeSet;
 mod balance;
+mod maintenance;
 pub use balance::{Automation, Balance, Control, Election, Reason, Switch};
+pub use maintenance::{Checkpoint, Maintenance, NATIVE_FORMAT, Pod, Window};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
@@ -29,6 +31,7 @@ pub struct Repair {
 pub enum Intent {
     Join(Node),
     Drain(u64),
+    Maintain(Maintenance),
     Repair(Repair),
     Balance(Balance),
 }
@@ -40,6 +43,7 @@ impl Intent {
         match self {
             Self::Join(n) => n.id,
             Self::Drain(n) => *n,
+            Self::Maintain(m) => m.node,
             Self::Repair(r) => r.source,
             Self::Balance(p) => p.source,
         }
@@ -80,6 +84,8 @@ impl Move {
 pub enum Phase {
     Joining,
     Draining,
+    Quiescing,
+    Offline,
     Transferring,
     Inconclusive,
     Adding,
@@ -100,6 +106,7 @@ pub struct Stop {
     pub identity: Identity,
     pub node: u64,
     pub store: Uuid,
+    pub peer_cert_sha256: Option<[u8; 32]>,
     pub instance: Uuid,
     pub job: Uuid,
     pub at: Position,
@@ -115,6 +122,7 @@ pub struct Job {
     pub cancel: bool,
     pub unavailable: Option<u64>,
     pub stop: Option<Stop>,
+    pub window: Option<Box<Window>>,
     pub election: Option<Election>,
     pub finished: Option<Position>,
 }
@@ -177,6 +185,12 @@ impl Fleet {
             .filter(|j| j.adding())
             .and_then(Job::current)
     }
+    pub fn quiescing(&self, node: u64, instance: Uuid) -> bool {
+        self.draining(node)
+            || self.current.as_ref().is_some_and(
+                |j| matches!(&j.request.intent, Intent::Maintain(t) if t.matches(node,instance)),
+            )
+    }
     pub fn draining(&self, node: u64) -> bool {
         self.current
             .as_ref()
@@ -211,6 +225,8 @@ pub enum Command {
 pub enum Evidence {
     Ready,
     Election(Election),
+    Prepared(Checkpoint),
+    Rejoined(Checkpoint),
     Learner(Position),
     CaughtUp,
     EnteredJoint,
@@ -284,13 +300,13 @@ impl Directory {
             Intent::Join(n) => {
                 if nodes.contains_key(&n.id)
                     || self.fleet.retired.contains_key(&n.id)
-                    || self
-                        .fleet
-                        .retired
-                        .values()
-                        .any(|old| old.store == n.store_id)
+                    || self.fleet.retired.values().any(|old| {
+                        old.store == n.store_id
+                            || (n.peer_cert_sha256.is_some()
+                                && old.peer_cert_sha256 == n.peer_cert_sha256)
+                    })
                 {
-                    return Err(conflict("node or store identity already used"));
+                    return Err(conflict("node, certificate or store identity already used"));
                 }
                 n.validate()?;
                 nodes.insert(n.id, n.clone());
@@ -317,6 +333,7 @@ impl Directory {
                 check.validate()?;
                 Phase::Joining
             }
+            Intent::Maintain(m) => m.check(self, r)?,
             Intent::Balance(plan) => plan.check(self, spec, r, at)?,
             Intent::Repair(f) => {
                 if self.fleet.control.paused.contains(&Automation::Repair) {
@@ -370,7 +387,9 @@ impl Directory {
         for group in groups {
             // A join with a missing voter adds capacity first. Leave every
             // placement unchanged until the deficit is independently confirmed.
-            if matches!(&req.intent, Intent::Join(_)) && r.degraded {
+            if matches!(&req.intent, Intent::Maintain(_))
+                || matches!(&req.intent, Intent::Join(_)) && r.degraded
+            {
                 break;
             }
             if matches!(&req.intent,Intent::Balance(p) if p.transfer() || p.group!=group)
@@ -488,6 +507,7 @@ impl Directory {
             cancel: false,
             unavailable: None,
             stop: None,
+            window: None,
             election: None,
             finished: None,
         })
@@ -674,6 +694,10 @@ impl Directory {
             Ok(())
         };
         j.phase = match (j.phase, evidence) {
+            (Phase::Quiescing, Evidence::Prepared(p)) => self.maintain(j, at, p, false)?,
+            (Phase::Quiescing | Phase::Offline, Evidence::Rejoined(p)) => {
+                self.maintain(j, at, p, true)?
+            }
             (Phase::Transferring, Evidence::Election(result)) => {
                 self.election(spec, j, at, result)?
             }
@@ -748,6 +772,7 @@ impl Directory {
                         identity: self.identity,
                         node: id,
                         store: n.store_id,
+                        peer_cert_sha256: n.peer_cert_sha256,
                         instance: instance
                             .filter(|i| !i.is_nil())
                             .ok_or(DbError::WriterFenced)?,

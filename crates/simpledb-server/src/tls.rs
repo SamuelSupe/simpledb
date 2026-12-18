@@ -77,7 +77,18 @@ afns! {
                         let hs = tokio::select! {
                             _ = wait_shutdown(&mut csd) => return, r = tokio::time::timeout(Duration::from_secs(10), acc.accept(tcp)) => r,
                         }; match hs {
-                            Ok(Ok(s)) => serve_io(s, app, gapp, csd, "TLS", peer).await,
+                            Ok(Ok(s)) => {
+                                // Only the verified handshake can populate this extension.
+                                let app = match s.get_ref().1.peer_certificates().and_then(|c| c.first()) {
+                                    Some(leaf) => {
+                                        use sha2::{Digest, Sha256};
+                                        let digest: [u8; 32] = Sha256::digest(leaf.as_ref()).into();
+                                        app.layer(axum::Extension(digest))
+                                    }
+                                    None => app,
+                                };
+                                serve_io(s, app, gapp, csd, "TLS", peer).await;
+                            }
                             Ok(Err(e)) => tracing::debug!("TLS handshake rejected {peer}: {e}"),
                             Err(_) => tracing::debug!("TLS handshake timed out {peer}"),
                         }

@@ -2,6 +2,8 @@
 
 [第五阶段设计](PHASE5_MULTI_RAFT_DESIGN.md)说明目标协议与放行条件。以下记录各阶段已经接入的入口。旧受管配置仍使用原来的校验命令，不能把旧目录直接挂到新集群。
 
+生产部署与变更见[原生集群部署和受控升级](NATIVE_OPERATIONS.md)。内部 HTTPS 节点须分别设置 `peer_cert_sha256`，值为本机 mTLS 叶证书 DER 摘要的 32 个字节组成的 JSON 数组。Kubernetes 工具从已核对的公开叶证书生成。回环 HTTP 测试无需这个字段。
+
 ## 离线检查
 
 ```sh

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Administration {
     Status(Option<Uuid>),
+    Permit { job: Uuid, revision: u64 },
     SetAutomation(model::Switch),
     Submit { request: Request, preview: bool },
     Cancel { job: Uuid, revision: u64 },
@@ -125,6 +126,20 @@ impl Cluster {
                 d = *new;
                 d.fleet.current.clone()
             }
+            Administration::Permit { job, revision } => {
+                let j = d
+                    .fleet
+                    .current
+                    .as_ref()
+                    .filter(|j| {
+                        j.request.job == *job
+                            && d.fleet.revision == *revision
+                            && j.phase == Phase::Offline
+                    })
+                    .ok_or(DbError::WriterFenced)?;
+                self.permit(&d, j).await?;
+                Some(j.clone())
+            }
             Administration::Status(None) => d.fleet.current.clone(),
             Administration::Status(Some(id)) => {
                 if let Some(j) = d.fleet.current.as_ref().filter(|j| j.request.job == *id) {
@@ -146,7 +161,10 @@ impl Cluster {
                 }
             }
             Administration::Submit { request, preview } => {
-                if !matches!(request.intent, Intent::Join(_) | Intent::Drain(_)) {
+                if !matches!(
+                    request.intent,
+                    Intent::Join(_) | Intent::Drain(_) | Intent::Maintain(_)
+                ) {
                     return Err(DbError::WriterFenced);
                 }
                 if let Some(old) = self.job(request.job).await? {
@@ -168,6 +186,9 @@ impl Cluster {
                         {
                             return Err(crate::sem_err("peer TLS policy mismatch"));
                         }
+                    }
+                    if let Intent::Maintain(t) = &request.intent {
+                        self.preflight(&d, t).await?;
                     }
                     let capacity = self
                         .capacity(&d, matches!(request.intent, Intent::Join(_)))
@@ -223,7 +244,7 @@ impl Cluster {
         let d = self.directory().await?;
         let id = self.net.local();
         if self.topology.revision() < d.fleet.revision
-            || !d.fleet.draining(id)
+            || !d.fleet.quiescing(id, self.clock.instance())
             || d.fleet
                 .current
                 .as_ref()
@@ -238,7 +259,7 @@ impl Cluster {
         }
         Ok(self.clock.instance())
     }
-    async fn drain_ack(&self, d: &Directory, j: &Job, resume: bool) -> DbResult<()> {
+    pub(super) async fn drain_ack(&self, d: &Directory, j: &Job, resume: bool) -> DbResult<()> {
         let id = j.request.intent.node();
         let instance = if id == self.net.local() {
             self.quiesce(j.request.job, resume).await?
@@ -268,6 +289,7 @@ impl Cluster {
     async fn next_step(&self, d: &Directory, j: &Job) -> DbResult<Evidence> {
         let node = j.request.intent.node();
         match j.phase {
+            Phase::Quiescing | Phase::Offline => self.maintenance_step(d, j).await,
             Phase::Transferring => self.observe_transfer(d, j).await,
             Phase::Joining => {
                 let info = self.node_info(d, node).await?;

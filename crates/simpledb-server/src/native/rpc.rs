@@ -21,6 +21,7 @@ const MAX: usize = (36 << 20) + 64;
 #[derive(Serialize, Deserialize)]
 pub(super) enum Call {
     Info,
+    Barrier(u64),
     Retire(uuid::Uuid),
     Admin(membership::Administration),
     Handoff {
@@ -63,6 +64,7 @@ impl Call {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
     Info(Box<Info>),
+    Barrier(simpledb_common::native::Position),
     Admin(Box<membership::Report>),
     Handoff(simpledb_catalog::native::membership::Evidence),
     Quiesced(uuid::Uuid),
@@ -75,6 +77,8 @@ pub(super) enum Reply {
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Info {
+    pub pod: Option<simpledb_catalog::native::membership::Pod>,
+    pub native_format: u32,
     pub node: u64,
     pub store_id: uuid::Uuid,
     pub instance: uuid::Uuid,
@@ -171,10 +175,14 @@ pub async fn inspect(net: &Network, id: u64) -> DbResult<Info> {
         _ => Err(wrong()),
     }
 }
-async fn accept(State(cluster): State<Arc<Cluster>>, frame: Bytes) -> Result<Vec<u8>, StatusCode> {
+async fn accept(
+    State(cluster): State<Arc<Cluster>>,
+    leaf: Option<axum::Extension<[u8; 32]>>,
+    frame: Bytes,
+) -> Result<Vec<u8>, StatusCode> {
     let req = cluster
         .net
-        .verify(RPC, frame)
+        .verify(RPC, frame, leaf)
         .map_err(|_| StatusCode::FORBIDDEN)?;
     let call: Call = decode(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let body =
@@ -199,6 +207,8 @@ impl Cluster {
             bytes.insert(META, p.journal().bytes());
         }
         Info {
+            pod: self.pod,
+            native_format: simpledb_catalog::native::membership::NATIVE_FORMAT,
             store_id: self.member.store_id,
             instance: self.clock.instance(),
             available: fs2::available_space(&self.volume.path).unwrap_or_default(),
@@ -258,7 +268,9 @@ impl Cluster {
             ));
         }
         let id = match cmd {
-            Call::Handoff { group, .. } | Call::Configuration(group, _) => *group,
+            Call::Barrier(group) | Call::Handoff { group, .. } | Call::Configuration(group, _) => {
+                *group
+            }
             Call::DataRead(id, _) | Call::DataWrite(id, _) => *id,
             _ => META,
         };
@@ -283,6 +295,7 @@ impl Cluster {
         }
         match cmd {
             Call::Info | Call::Confirm { .. } | Call::Quiesce { .. } => unreachable!(),
+            Call::Barrier(_) => Ok(Reply::Barrier(peer.read_index().await?)),
             Call::Admin(req) => Ok(Reply::Admin(Box::new(Box::pin(self.admin(req)).await?))),
             Call::Handoff { job, revision, .. } => Ok(Reply::Handoff(
                 Box::pin(self.handoff(&peer, *job, *revision)).await?,

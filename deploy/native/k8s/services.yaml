@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: simpledb-internal
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: simpledb-native}
+  ports:
+    - {name: peer, port: 9300, targetPort: peer}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: simpledb-sql
+spec:
+  selector: {app: simpledb-native}
+  ports:
+    - {name: https, port: 8080, targetPort: sql}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: simpledb-native
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: simpledb-native}

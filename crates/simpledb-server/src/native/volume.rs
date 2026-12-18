@@ -16,11 +16,20 @@ struct Binding {
     identity: Identity,
     node: u64,
     store: Uuid,
+    #[serde(default)]
+    pvc: Option<Uuid>,
+    #[serde(default = "first_format")]
+    format: u32,
     digest: [u8; 32],
     /// After a log has once been attached, its future absence means loss of the disk.
     bound: BTreeSet<u64>,
     #[serde(default)]
     instances: BTreeSet<Uuid>,
+}
+// The first native stamps predate the explicit format field. Never use
+// the current binary version as a fallback when opening an old volume.
+fn first_format() -> u32 {
+    1
 }
 pub(super) struct Volume {
     pub path: PathBuf,
@@ -34,13 +43,14 @@ fn bad(s: impl std::fmt::Display) -> DbError {
 impl Volume {
     #[cfg(test)]
     pub fn open(spec: &ClusterSpec, node: u64, path: &Path, bootstrap: bool) -> DbResult<Self> {
-        Self::open_as(spec, spec.node(node)?, path, bootstrap)
+        Self::open_as(spec, spec.node(node)?, path, bootstrap, None)
     }
     pub fn open_as(
         spec: &ClusterSpec,
         n: &simpledb_common::native::Node,
         path: &Path,
         bootstrap: bool,
+        pvc: Option<Uuid>,
     ) -> DbResult<Self> {
         let node = n.id;
         validate_store_path(path)?;
@@ -56,6 +66,8 @@ impl Volume {
             identity: spec.identity,
             node,
             store: n.store_id,
+            pvc,
+            format: simpledb_catalog::native::membership::NATIVE_FORMAT,
             digest: spec.digest(),
             bound: BTreeSet::new(),
             instances: Default::default(),
@@ -218,6 +230,9 @@ mod tests {
         drop(v);
         assert!(Volume::open(&s, 1, &temp, false).unwrap().exists(1));
         assert!(Volume::open(&s, 2, &temp, true).is_err());
+        assert!(
+            Volume::open_as(&s, s.node(1).unwrap(), &temp, false, Some(Uuid::new_v4())).is_err()
+        );
         s.bootstrap_id = Uuid::new_v4();
         assert!(Volume::open(&s, 1, &temp, true).is_err());
         fs::remove_dir_all(temp).unwrap();

@@ -119,3 +119,19 @@ fn repair_parameters_are_validated_and_bound_to_the_cluster() {
         assert!(parse(&v).is_err());
     }
 }
+
+#[test]
+fn peer_certificates_are_unique_and_bound_to_the_bootstrap_identity() {
+    let mut v = example();
+    for (i, n) in v["nodes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        n["internal"] = json!(format!("https://db-{i}.cluster:9300"));
+        n["peer_cert_sha256"] = json!(vec![i as u8 + 1; 32]);
+    }
+    let before = parse(&v).unwrap().digest();
+    v["nodes"][0]["peer_cert_sha256"] = json!(vec![9; 32]);
+    assert_ne!(parse(&v).unwrap().digest(), before);
+    v["nodes"][1]["peer_cert_sha256"] = json!(vec![9; 32]);
+    assert!(parse(&v).is_err());
+    v["nodes"][1]["peer_cert_sha256"] = Value::Null;
+    assert!(parse(&v).is_err());
+}

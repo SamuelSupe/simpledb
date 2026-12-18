@@ -14,6 +14,8 @@ use uuid::Uuid;
 mod balance;
 mod control;
 mod health;
+mod maintenance;
+pub(in crate::native) use maintenance::pod_identity;
 mod replace;
 pub use control::{Administration, Report, administer};
 pub use health::{Degraded, Health};
@@ -68,13 +70,7 @@ pub(super) fn install(net: &Network, d: &Directory) -> DbResult<()> {
             .and_then(Job::current)
             .map(|m| (m.group, m.to)),
     );
-    net.install(
-        d.nodes
-            .iter()
-            .map(|(&n, e)| (n, e.internal.clone()))
-            .collect(),
-        routes,
-    );
+    net.install(d.nodes.clone(), routes);
     Ok(())
 }
 pub(super) async fn join_directory(spec: &ClusterSpec, net: &Network) -> DbResult<Directory> {
@@ -107,9 +103,10 @@ pub(super) async fn join_directory(spec: &ClusterSpec, net: &Network) -> DbResul
 impl Cluster {
     pub fn accepts_sql(&self) -> bool {
         let id = self.net.local();
-        self.topology
-            .load()
-            .is_some_and(|d| d.nodes.contains_key(&id) && !d.fleet.draining(id))
+        !self.stopping.load(std::sync::atomic::Ordering::Acquire)
+            && self.topology.load().is_some_and(|d| {
+                d.nodes.contains_key(&id) && !d.fleet.quiescing(id, self.clock.instance())
+            })
     }
 
     pub(super) async fn open_replica(

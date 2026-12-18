@@ -88,6 +88,9 @@ pub struct Node {
     pub zone: Option<String>,
     pub sql: String,
     pub internal: String,
+    /// SHA-256 of this member's leaf DER, bound to both directions of peer mTLS.
+    #[serde(default)]
+    pub peer_cert_sha256: Option<[u8; 32]>,
     #[serde(default = "yes")]
     pub meta: bool,
     #[serde(default = "yes")]
@@ -266,6 +269,17 @@ impl Node {
         {
             return Err(invalid("invalid node, store, host or zone identity"));
         }
+        if self
+            .internal
+            .split_once("://")
+            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("https"))
+            != self.peer_cert_sha256.is_some()
+            || self.peer_cert_sha256 == Some([0; 32])
+        {
+            return Err(invalid(
+                "HTTPS peers require a pinned client/server leaf certificate",
+            ));
+        }
         if endpoint(&self.sql)? == endpoint(&self.internal)? {
             return Err(invalid("SQL and internal endpoints must differ"));
         }
@@ -368,16 +382,18 @@ impl ClusterSpec {
             BTreeSet::new(),
             BTreeSet::new(),
         );
+        let mut pins = BTreeSet::new();
         for n in &self.nodes {
             n.validate()?;
             if ids.insert(n.id, n).is_some()
+                || n.peer_cert_sha256.is_some_and(|pin| !pins.insert(pin))
                 || !volumes.insert(n.store_id)
                 || !hosts.insert(n.host.to_ascii_lowercase())
                 || !endpoints.insert(endpoint(&n.sql)?)
                 || !endpoints.insert(endpoint(&n.internal)?)
             {
                 return Err(invalid(
-                    "duplicate node, store, host or advertised endpoint",
+                    "duplicate node, certificate, store, host or advertised endpoint",
                 ));
             }
         }

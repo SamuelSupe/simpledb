@@ -99,6 +99,8 @@ pub struct Cluster {
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
     sql_ready: std::sync::atomic::AtomicBool,
+    stopping: std::sync::atomic::AtomicBool,
+    pod: Option<simpledb_catalog::native::membership::Pod>,
 }
 pub struct Running {
     pub cluster: Arc<Cluster>,
@@ -147,7 +149,7 @@ pub fn add_contacts(
                 "internal endpoints require mutual TLS outside loopback",
             ));
         }
-        net.set_node(n.id, n.internal.clone());
+        net.set_node(n.clone());
     }
     Ok(())
 }
@@ -163,7 +165,14 @@ impl Cluster {
     ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
         let baseline = Baseline::from_env()?;
-        let volume = Volume::open_as(&spec, &member, &opts.dir, opts.bootstrap || joining)?;
+        let pod = membership::pod_identity()?;
+        let volume = Volume::open_as(
+            &spec,
+            &member,
+            &opts.dir,
+            opts.bootstrap || joining,
+            pod.map(|p| p.pvc),
+        )?;
         if let Some(d) = &known {
             membership::install(&net, d)?;
             if joining {
@@ -193,6 +202,8 @@ impl Cluster {
             dispatch: rpc::Dispatch::new(),
             clock,
             sql_ready: Default::default(),
+            stopping: Default::default(),
+            pod,
         });
         // A bound volume can lose just its M journal. Keep the remaining
         // D voters online and route Meta requests remotely. Reconciliation
@@ -328,6 +339,16 @@ async fn start_member(
     })
 }
 impl Running {
+    /// A failed worker is a local fault. A slow or unavailable remote
+    /// dependency keeps the worker running and must not trip liveness.
+    pub async fn critical_worker_exit(&self) {
+        while !self.tasks.iter().any(JoinHandle::is_finished) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.cluster
+            .stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.end.subscribe()
     }

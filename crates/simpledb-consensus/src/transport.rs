@@ -2,7 +2,7 @@
 //! endpoint and a fresh nonce. Replicated commands must also deduplicate retries.
 use crate::{Message, Outbound, Peer, fault};
 use axum::{
-    Router,
+    Extension, Router,
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::post,
@@ -12,10 +12,10 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use protobuf::Message as _;
 use raft::eraftpb::MessageType;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use simpledb_common::{
     DbResult,
-    native::{ClusterSpec, Group, Identity},
+    native::{ClusterSpec, Group, Identity, Node},
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::{Semaphore, mpsc};
@@ -32,7 +32,7 @@ struct Inner {
     identity: Identity,
     bootstrap: [u8; 32],
     key: Vec<u8>,
-    directory: RwLock<BTreeMap<u64, String>>,
+    directory: RwLock<BTreeMap<u64, Arc<Node>>>,
     routes: RwLock<BTreeMap<(u64, u64), u64>>,
     groups: BTreeMap<u64, Uuid>,
     peers: RwLock<BTreeMap<u64, Peer>>,
@@ -65,6 +65,7 @@ impl Network {
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .tls_info(true)
             .connect_timeout(Duration::from_secs(2))
             .tcp_nodelay(true)
             .build()
@@ -72,7 +73,7 @@ impl Network {
         let directory = spec
             .nodes
             .iter()
-            .map(|n| (n.id, n.internal.clone()))
+            .map(|n| (n.id, Arc::new(n.clone())))
             .collect();
         let routes = spec
             .groups()
@@ -103,8 +104,8 @@ impl Network {
     }
     /// Publish the complete set. In particular old peer IDs must stop routing
     /// as soon as removal is applied, even if a host remains in other groups.
-    pub fn install(&self, nodes: BTreeMap<u64, String>, routes: BTreeMap<(u64, u64), u64>) {
-        *self.0.directory.write() = nodes;
+    pub fn install(&self, nodes: BTreeMap<u64, Node>, routes: BTreeMap<(u64, u64), u64>) {
+        *self.0.directory.write() = nodes.into_iter().map(|(id, n)| (id, Arc::new(n))).collect();
         *self.0.routes.write() = routes;
     }
     pub fn targets(&self, group: u64) -> Vec<u64> {
@@ -118,8 +119,8 @@ impl Network {
     pub fn nodes(&self) -> Vec<u64> {
         self.0.directory.read().keys().copied().collect()
     }
-    pub fn set_node(&self, node: u64, url: String) {
-        self.0.directory.write().insert(node, url);
+    pub fn set_node(&self, node: Node) {
+        self.0.directory.write().insert(node.id, Arc::new(node));
     }
     pub fn set_route(&self, group: u64, peer: u64, node: u64) {
         self.0.routes.write().insert((group, peer), node);
@@ -198,8 +199,23 @@ impl Network {
             body: frame.slice(FRAME..),
         })
     }
-    pub fn verify(&self, path: &str, bytes: Bytes) -> DbResult<Request> {
-        self.open(path, false, bytes)
+    pub fn verify(
+        &self,
+        path: &str,
+        bytes: Bytes,
+        leaf: Option<Extension<[u8; 32]>>,
+    ) -> DbResult<Request> {
+        let req = self.open(path, false, bytes)?;
+        if self
+            .0
+            .directory
+            .read()
+            .get(&req.from)
+            .is_none_or(|n| n.peer_cert_sha256 != leaf.map(|v| v.0))
+        {
+            return Err(fault("peer TLS identity does not match sender"));
+        }
+        Ok(req)
     }
     pub fn reply(&self, path: &str, req: &Request, body: &[u8]) -> Vec<u8> {
         self.frame(path, req.from, req.nonce, true, body)
@@ -225,7 +241,7 @@ impl Network {
         let mut res = self
             .0
             .client
-            .post(format!("{}{path}", endpoint.trim_end_matches('/')))
+            .post(format!("{}{path}", endpoint.internal.trim_end_matches('/')))
             .timeout(timeout)
             .body(self.frame(path, node, nonce, false, body))
             .send()
@@ -233,6 +249,14 @@ impl Network {
             .map_err(fault)?
             .error_for_status()
             .map_err(fault)?;
+        let leaf = res
+            .extensions()
+            .get::<reqwest::tls::TlsInfo>()
+            .and_then(|tls| tls.peer_certificate())
+            .map(|der| <[u8; 32]>::from(Sha256::digest(der)));
+        if endpoint.peer_cert_sha256 != leaf {
+            return Err(fault("peer TLS identity does not match recipient"));
+        }
         let mut buf = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(fault)? {
             if buf.len() + chunk.len() > LIMIT + FRAME {
@@ -250,17 +274,24 @@ impl Network {
         Router::new()
             .route(
                 PATH,
-                post(|State(n): State<Network>, b: Bytes| async move { n.receive(PATH, b) }),
+                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(PATH, b,leaf) }),
             )
             .route(
                 SNAP_PATH,
-                post(|State(n): State<Network>, b: Bytes| async move { n.receive(SNAP_PATH, b) }),
+                post(|State(n): State<Network>, leaf:Option<Extension<[u8;32]>>, b: Bytes| async move { n.receive(SNAP_PATH, b,leaf) }),
             )
             .layer(DefaultBodyLimit::max(LIMIT + FRAME))
             .with_state(self.clone())
     }
-    fn receive(&self, path: &str, body: Bytes) -> Result<Vec<u8>, StatusCode> {
-        let req = self.verify(path, body).map_err(|_| StatusCode::FORBIDDEN)?;
+    fn receive(
+        &self,
+        path: &str,
+        body: Bytes,
+        leaf: Option<Extension<[u8; 32]>>,
+    ) -> Result<Vec<u8>, StatusCode> {
+        let req = self
+            .verify(path, body, leaf)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
         let buf = &req.body;
         if buf.len() < 24 {
             return Err(StatusCode::BAD_REQUEST);
@@ -384,21 +415,33 @@ mod tests {
         let b = Network::new(&spec, 2, &[42; 32]).unwrap();
         let challenge = Uuid::new_v4();
         let frame: Bytes = a.frame(PATH, 2, challenge, false, b"payload").into();
-        let req = b.verify(PATH, frame.clone()).unwrap();
+        let req = b.verify(PATH, frame.clone(), None).unwrap();
         assert_eq!(req.from, 1);
         assert_eq!(req.body.as_ref(), b"payload");
-        assert!(b.verify(SNAP_PATH, frame.clone()).is_err());
-        assert!(a.verify(PATH, frame.clone()).is_err());
+        assert!(b.verify(SNAP_PATH, frame.clone(), None).is_err());
+        assert!(a.verify(PATH, frame.clone(), None).is_err());
         assert!(b.open(PATH, true, frame.clone()).is_err());
         spec.identity = spec.identity.successor().unwrap();
         assert!(
             Network::new(&spec, 2, &[42; 32])
                 .unwrap()
-                .verify(PATH, frame.clone())
+                .verify(PATH, frame.clone(), None)
                 .is_err()
         );
+        let mut source = spec.nodes[0].clone();
+        source.peer_cert_sha256 = Some([5; 32]);
+        b.set_node(source);
+        assert!(
+            b.verify(PATH, frame.clone(), Some(Extension([5; 32])))
+                .is_ok()
+        );
+        assert!(
+            b.verify(PATH, frame.clone(), Some(Extension([9; 32])))
+                .is_err()
+        );
+        assert!(b.verify(PATH, frame.clone(), None).is_err());
         let mut tamper = frame.to_vec();
         tamper[FRAME] ^= 1;
-        assert!(b.verify(PATH, tamper.into()).is_err());
+        assert!(b.verify(PATH, tamper.into(), None).is_err());
     }
 }

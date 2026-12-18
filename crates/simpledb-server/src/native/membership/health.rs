@@ -167,7 +167,7 @@ impl Cluster {
             .ok()
             .and_then(Result::ok)
     }
-    async fn inventory(&self, d: &Directory) -> BTreeMap<u64, Info> {
+    pub(super) async fn inventory(&self, d: &Directory) -> BTreeMap<u64, Info> {
         stream::iter(d.nodes.keys().copied().collect::<Vec<_>>())
             .map(|id| async move { self.probe(d, id).await.map(|i| (id, i)) })
             .buffer_unordered(16)

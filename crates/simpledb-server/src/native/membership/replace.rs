@@ -139,6 +139,9 @@ impl Cluster {
                     && self.topology.revision() >= revision
             })
             .ok_or_else(|| wait("movement authorization not current"))?;
+        if matches!(j.phase, Phase::Quiescing | Phase::Offline) {
+            return self.yield_for_restart(p, &d, j, &s, at).await;
+        }
         if j.phase == Phase::Transferring {
             return self.transfer_authorized(p, &d, j, &s, at).await;
         }

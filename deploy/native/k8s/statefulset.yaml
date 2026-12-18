@@ -1,0 +1,106 @@
+# Render with native_ops.py. A bare apply intentionally creates no voters.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: simpledb
+spec:
+  replicas: 0
+  serviceName: simpledb-internal
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels: {app: simpledb-native}
+  template:
+    metadata:
+      labels: {app: simpledb-native}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchFields:
+                  - {key: metadata.name, operator: In, values: [unassigned]}
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: simpledb-native}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: simpledb
+          image: simpledb.invalid/native:unset
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - {name: peer, containerPort: 9300}
+            - {name: sql, containerPort: 8080}
+          resources:
+            requests: {cpu: "500m", memory: 512Mi}
+            limits: {cpu: "4", memory: 6Gi}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: SIMPLEDB_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+            - {name: TOKIO_WORKER_THREADS, value: "4"}
+            - {name: RAYON_NUM_THREADS, value: "4"}
+          envFrom:
+            - secretRef: {name: simpledb-objects}
+          startupProbe:
+            exec:
+              command: [simpledb, cluster, native-live, --peer-tls, /plan/peer.json]
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 100
+          livenessProbe:
+            exec:
+              command: [simpledb, cluster, native-live, --peer-tls, /plan/peer.json]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 5
+          readinessProbe:
+            httpGet: {scheme: HTTPS, path: /v1/ready, port: sql}
+            timeoutSeconds: 3
+            periodSeconds: 2
+            failureThreshold: 2
+          volumeMounts:
+            - {name: journal, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+            - {name: plan, mountPath: /plan, readOnly: true}
+            - {name: runtime, mountPath: /run/db, readOnly: true}
+            - {name: keys, mountPath: /run/peer.crt, subPathExpr: "$(POD_NAME).crt", readOnly: true}
+            - {name: keys, mountPath: /run/peer.key, subPathExpr: "$(POD_NAME).key", readOnly: true}
+      volumes:
+        - name: plan
+          configMap: {name: simpledb-plan}
+        - name: runtime
+          secret: {secretName: simpledb-runtime, defaultMode: 288}
+        - name: keys
+          secret: {secretName: simpledb-peers, defaultMode: 288}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata: {name: journal}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 16Gi}
