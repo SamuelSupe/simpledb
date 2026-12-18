@@ -605,6 +605,11 @@ async fn dispatch_ls_grpc(State(dn): State<Arc<DataNodeState>>, req: Request<Bod
 
 pub async fn start_datanode(listen: SocketAddr, initial_shards: Vec<LsMountConfig>, opts: DataNodeOptions) -> DbResult<RunningDataNode> {
     let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("datanode bind {listen}: {e}")))?;
+    start_datanode_on(listener, initial_shards, opts).await
+}
+
+/// Accept a listener reserved before registering a managed node.
+pub async fn start_datanode_on(listener: TcpListener, initial_shards: Vec<LsMountConfig>, opts: DataNodeOptions) -> DbResult<RunningDataNode> {
     let addr = listener.local_addr().map_err(|e| int_err(format!("datanode local_addr: {e}")))?;
     let tls_acc = opts.tls.as_ref().map(build_tls_acceptor).transpose()?; let tls_enabled = tls_acc.is_some();
     let base_url = format!("{}://{addr}", if tls_enabled { "https" } else { "http" });

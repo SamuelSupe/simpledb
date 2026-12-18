@@ -111,17 +111,23 @@ pub(super) async fn handle_dn_health(State(dn): State<Arc<DataNodeState>>) -> Re
     axum::Json(dn.health()).into_response()
 }
 
+impl DataNodeState {
+    pub fn is_ready(&self) -> bool {
+        let health = self.health();
+        self.failed_mounts.is_empty()
+            && (self.managed_cluster.is_none()
+                || (health.registered
+                    && self.permanent.iter().all(|ls| {
+                        health
+                            .shards
+                            .get(ls)
+                            .is_some_and(|s| s.write_ready || s.election_running)
+                    })))
+    }
+}
+
 pub(super) async fn handle_dn_ready(State(dn): State<Arc<DataNodeState>>) -> Response {
-    let health = dn.health();
-    let ready = dn.failed_mounts.is_empty()
-        && (dn.managed_cluster.is_none()
-            || (health.registered
-                && dn.permanent.iter().all(|ls| {
-                    health
-                        .shards
-                        .get(ls)
-                        .is_some_and(|s| s.write_ready || s.election_running)
-                })));
+    let ready = dn.is_ready();
     let code = if ready {
         StatusCode::OK
     } else {

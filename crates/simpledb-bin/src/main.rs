@@ -2,6 +2,7 @@ use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use simpledb_catalog::EtcdGlobalCatalog;
 mod managed_node;
+mod server_cmd;
 use simpledb_common::cluster::{ManagedClusterSpec, derive_ls_url};
 use simpledb_common::config::{
     AuditSinkConfig, AuthConfig, ClientTlsConfig, CoordinatorConfig as CoordCfg, DiagnosticsConfig,
@@ -113,6 +114,8 @@ def_enums! {
             #[arg(long, default_value_t = false)] restore_quarantine: bool,
             #[arg(long)] directory: std::path::PathBuf, #[arg(long)] tls_cert: String, #[arg(long)] tls_key: String, #[arg(long)] tls_client_ca: String
         }, DataNode(DataNodeArgs),
+        /// Run a distributed Router and a managed Multi-LS DataNode together.
+        Server(server_cmd::ServerArgs),
         Primary { #[arg(long, default_value = "127.0.0.1:8080")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] group_commit_ms: Option<u64>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String> },
         Replica { #[arg(long, default_value = "127.0.0.1:8081")] listen: SocketAddr, #[command(flatten)] common: NodeCommon, #[arg(long)] primary_url: Option<String>, #[arg(long, env = "SIMPLEDB_ADMIN_TOKEN")] admin_token: Option<String>, #[command(flatten)] upstream_tls: ClientTlsArgs },
         Router(RouterArgs), Tso(TsoArgs), Standalone(StandaloneArgs), Pitr(PitrArgs), WalExport { #[arg(long)] storage: String },
@@ -254,17 +257,22 @@ async fn shutdown_signal() {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let (fg_workers, bg_workers) = match &cli.command { Command::DataNode(a) => (a.worker_threads, a.bg_threads), _ => (None, None) };
+    let (fg_workers, bg_workers) = match &cli.command { Command::DataNode(a) => (a.worker_threads, a.bg_threads), Command::Server(a) => a.workers(), _ => (None, None) };
     let mut fg_builder = tokio::runtime::Builder::new_multi_thread(); fg_builder.thread_stack_size(8 * 1024 * 1024).enable_all();
     if let Some(w) = fg_workers.filter(|&n| n > 0) { fg_builder.worker_threads(w); }
     let bg_rt = bg_workers.filter(|&n| n > 0).map(|w| {
         tokio::runtime::Builder::new_multi_thread().worker_threads(w).thread_name("simpledb-bg").thread_stack_size(8 * 1024 * 1024)
             .enable_all().build()
     }).transpose()?; let bg_handle = bg_rt.as_ref().map(|r| r.handle().clone());
-    let res = fg_builder.build()?.block_on(async_main(cli, bg_handle)); drop(bg_rt); res
+    let sql_rt = matches!(cli.command, Command::Server(_)).then(|| {
+        tokio::runtime::Builder::new_multi_thread().thread_name("simpledb-router")
+            .thread_stack_size(8 * 1024 * 1024).enable_all().build()
+    }).transpose()?;
+    let sql = sql_rt.as_ref().map(|r| r.handle().clone());
+    fg_builder.build()?.block_on(async_main(cli, bg_handle, sql))
 }
 
-async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
+async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>, sql: Option<tokio::runtime::Handle>) -> Result<()> {
     let f = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")); tracing_subscriber::fmt().with_env_filter(f).init();
     match cli.command {
         Command::Cluster { cmd } => run_cluster_cmd(cmd).await?,
@@ -280,6 +288,7 @@ async fn async_main(cli: Cli, bg_runtime: Option<tokio::runtime::Handle>) -> Res
                 _ = shutdown_signal() => {}
             }
         }
+        Command::Server(a) => server_cmd::run(a, bg_runtime, sql.expect("server SQL runtime")).await?,
         Command::DataNode(a) => run_datanode_cmd(a, bg_runtime).await?,
         Command::WalExport { storage } => {
             let Osc::LocalFs { root } = parse_uri(&storage)? else { bail!("wal-export requires a local file:// volume"); };
@@ -476,17 +485,17 @@ async fn run_recovery_cmd(cmd: RecoveryCmd) -> Result<()> {
     Ok(())
 }
 
-async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
-    validate_datanode_args(&a)?;
-    if let Some(cluster_id) = a.managed_cluster {
-        let node_id = a.node_id.expect("validated node_id");
-        let mut base_ec = a.coord.to_etcd_config("_global");
-        let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
-        let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
-        ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
-        let registration = managed_node::Registration::start(cat.clone(), &persisted, &node_id).await?;
-        base_ec.managed = Some(registration.session.clone());
-        let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key);
+async fn start_managed_node(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Handle>, listener: tokio::net::TcpListener) -> Result<server_cmd::ManagedNode> {
+    let cluster_id = a.managed_cluster.expect("validated managed cluster");
+    let node_id = a.node_id.expect("validated node_id");
+    let mut base_ec = a.coord.to_etcd_config("_global");
+    let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+    let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
+    ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
+    let voter_tls = merge_ctls(None, &a.voter_tls.tls_ca, &a.voter_tls.tls_client_cert, &a.voter_tls.tls_client_key);
+    let registration = managed_node::Registration::start(cat.clone(), &persisted, &node_id).await?;
+    base_ec.managed = Some(registration.session.clone());
+    let opening = async {
         let binding_id = cat.read_managed_binding_identity().await?;
         let mut mounts = build_managed_datanode_mounts(&persisted.spec, &node_id, &base_ec, voter_tls.clone(), TxnConfig::default(), ServerOptions::default())?;
         if let Some(ref bid) = binding_id {
@@ -503,75 +512,84 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
             tls: a.tls.to_config()?,
             bg_runtime,
         };
-        let dn = match start_datanode(a.listen, mounts, opts).await {
-            Ok(dn) => dn,
-            Err(e) => {
-                registration.close().await;
-                return Err(e.into());
-            }
-        };
-        // M2.1: Reconcile dynamic placement updates (`temp_members` Learner mount, `eligible_temp_members`
-        // auto-promote upgrade, and safe temporary member unmount once permanent redundancy returns).
-        let (rec_cat, rec_dn, rec_nid, rec_spec, rec_ec, rec_vtls, rec_url, rec_bid) = (
-            cat.clone(), dn.state.clone(), node_id.clone(), persisted.spec.clone(), base_ec.clone(), voter_tls, dn.url(), binding_id,
-        );
-        let (rec_tx, mut rec_rx) = tokio::sync::watch::channel(false);
-        let rec_handle = tokio::spawn(async move {
-            let mut tk = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = rec_rx.changed() => if *rec_rx.borrow() { break; },
-                    _ = tk.tick() => {}
-                }
-                if *rec_rx.borrow() { break; }
-                let Ok(placements) = rec_cat.list_ha_placements().await else { continue };
-                let Some(my_node) = rec_spec.node(&rec_nid) else { continue };
-                for pl in placements {
-                    let assigned = pl.is_assigned_member(&rec_nid);
-                    let eligible = pl.is_eligible_member(&rec_nid);
-                    if assigned {
-                        if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id)) {
-                            if eligible {
-                                let ha = HaConfig {
-                                    enabled: true, node_id: rec_nid.clone(),
-                                    advertise_url: Some(derive_ls_url(&my_node.origin, &pl.ls_id)),
-                                    lease_ttl_ms: rec_spec.ha.lease_ttl_ms,
-                                    preferred_wait_ms: if pl.preferred_primary == rec_nid { 0 } else { rec_spec.ha.preferred_wait_ms },
-                                    auto_promote: true, router_url: None, router_admin_token: None,
-                                };
-                                let _ = host.enable_auto_promote(ha, derive_ls_url(&my_node.origin, &pl.ls_id)).await;
-                            }
-                        } else if !rec_dn.failed_mounts.contains_key(&pl.ls_id)
-                            && let Ok(mut cfg) = build_single_managed_mount(
-                            &rec_spec, &pl.ls_id, &rec_nid, eligible, &rec_ec, rec_vtls.clone(), TxnConfig::default(), ServerOptions::default(),
-                        ) {
-                            if let Some(ref bid) = rec_bid {
-                                let _ = attach_managed_dr_to_mounts(std::slice::from_mut(&mut cfg), &rec_spec, bid.generation, &bid.streams);
-                            }
-                            if let Err(e) = rec_dn.mount_ls(cfg, &rec_url).await {
-                                tracing::warn!(ls_id = %pl.ls_id, error = %e, "M2.1 dynamic placement mount failed");
-                            }
-                        }
-                    } else if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id))
-                        && host.role() != simpledb_common::NodeRole::Primary
-                    {
-                        let _ = rec_dn.unmount_ls(&pl.ls_id).await;
-                    }
-                }
-            }
-        });
-        let u = dn.url();
-        let msg = format!(
-            "SimpleDB Managed Multi-LS DataNode '{}' (cluster='{}', wal_mode={:?}) listening on {u} ({} mounted, {} pending retry)",
-            dn.state.node_id, cluster_id, persisted.spec.wal_durability.mode, dn.state.shards.len(), dn.state.failed_mounts.len()
-        );
-        run_served(msg, async move {
-            let _ = rec_tx.send(true);
-            let _ = rec_handle.await;
-            dn.shutdown().await;
+        Ok::<_, anyhow::Error>((simpledb_server::datanode::start_datanode_on(listener, mounts, opts).await?, binding_id))
+    }.await;
+    let (dn, binding_id) = match opening {
+        Ok(dn) => dn,
+        Err(e) => {
             registration.close().await;
-        }).await;
+            return Err(e);
+        }
+    };
+    // M2.1: Reconcile dynamic placement updates (`temp_members` Learner mount, `eligible_temp_members`
+    // auto-promote upgrade, and safe temporary member unmount once permanent redundancy returns).
+    let (rec_cat, rec_dn, rec_nid, rec_spec, rec_ec, rec_vtls, rec_url, rec_bid) = (
+        cat.clone(), dn.state.clone(), node_id.clone(), persisted.spec.clone(), base_ec.clone(), voter_tls, dn.url(), binding_id,
+    );
+    let (rec_tx, mut rec_rx) = tokio::sync::watch::channel(false);
+    let rec_handle = tokio::spawn(async move {
+        let mut tk = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                biased;
+                _ = rec_rx.changed() => break,
+                _ = tk.tick() => {}
+            }
+            if *rec_rx.borrow() { break; }
+            let Ok(placements) = rec_cat.list_ha_placements().await else { continue };
+            let Some(my_node) = rec_spec.node(&rec_nid) else { continue };
+            for pl in placements {
+                let assigned = pl.is_assigned_member(&rec_nid);
+                let eligible = pl.is_eligible_member(&rec_nid);
+                if assigned {
+                    if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id)) {
+                        if eligible {
+                            let ha = HaConfig {
+                                enabled: true, node_id: rec_nid.clone(),
+                                advertise_url: Some(derive_ls_url(&my_node.origin, &pl.ls_id)),
+                                lease_ttl_ms: rec_spec.ha.lease_ttl_ms,
+                                preferred_wait_ms: if pl.preferred_primary == rec_nid { 0 } else { rec_spec.ha.preferred_wait_ms },
+                                auto_promote: true, router_url: None, router_admin_token: None,
+                            };
+                            let _ = host.enable_auto_promote(ha, derive_ls_url(&my_node.origin, &pl.ls_id)).await;
+                        }
+                    } else if !rec_dn.failed_mounts.contains_key(&pl.ls_id)
+                        && let Ok(mut cfg) = build_single_managed_mount(
+                        &rec_spec, &pl.ls_id, &rec_nid, eligible, &rec_ec, rec_vtls.clone(), TxnConfig::default(), ServerOptions::default(),
+                    ) {
+                        if let Some(ref bid) = rec_bid
+                            && let Err(e) = attach_managed_dr_to_mounts(std::slice::from_mut(&mut cfg), &rec_spec, bid.generation, &bid.streams)
+                        {
+                            tracing::warn!(ls_id = %pl.ls_id, error = %e, "cannot bind managed DR on temporary member");
+                            continue;
+                        }
+                        if let Err(e) = rec_dn.mount_ls(cfg, &rec_url).await {
+                            tracing::warn!(ls_id = %pl.ls_id, error = %e, "M2.1 dynamic placement mount failed");
+                        }
+                    }
+                } else if let Some(host) = rec_dn.resolve_ls(Some(&pl.ls_id))
+                    && host.role() != simpledb_common::NodeRole::Primary
+                {
+                    let _ = rec_dn.unmount_ls(&pl.ls_id).await;
+                }
+            }
+        }
+    });
+    let u = dn.url();
+    tracing::info!(
+        "SimpleDB Managed Multi-LS DataNode '{}' (cluster='{}', wal_mode={:?}) listening on {u} ({} mounted, {} pending retry)",
+        dn.state.node_id, cluster_id, persisted.spec.wal_durability.mode, dn.state.shards.len(), dn.state.failed_mounts.len()
+    );
+    Ok(server_cmd::ManagedNode { dn, registration, rec_tx, rec_handle })
+}
+
+async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Handle>) -> Result<()> {
+    validate_datanode_args(&a)?;
+    if a.managed_cluster.is_some() {
+        let listener = tokio::net::TcpListener::bind(a.listen).await?;
+        let node = start_managed_node(a, bg_runtime, listener).await?;
+        shutdown_signal().await;
+        node.shutdown().await;
         return Ok(());
     }
     let storage_uri = a.storage.unwrap_or_else(|| "memory://".into());
@@ -611,42 +629,48 @@ async fn run_datanode_cmd(a: DataNodeArgs, bg_runtime: Option<tokio::runtime::Ha
     Ok(())
 }
 
-async fn run_router(a: RouterArgs) -> Result<()> {
-    validate_router_args(&a)?;
-    let tso_mode = match a.tso_endpoint { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
-    let mut distributed = a.distributed.then(|| DistributedConfig {
+fn distributed_config(a: &RouterArgs) -> Option<DistributedConfig> {
+    let tso_mode = match a.tso_endpoint.clone() { Some(ep) => TsoMode::Remote { endpoints: vec![ep] }, None => TsoMode::Embedded };
+    a.distributed.then(|| DistributedConfig {
         enabled: true, async_commit: a.async_commit, rebalance_interval_secs: a.rebalance_interval_secs, auto_split_threshold_bytes: a.auto_split_bytes, pitr_retention_secs: a.pitr_retention_secs,
         tso_mode, internal_auth_token: a.admin_token.clone(),..Default::default()
-    });
-    if let Some(cluster_id) = a.managed_cluster {
-        let base_ec = a.coord.to_etcd_config("_global");
-        let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
-        let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
-        ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
-        if persisted.spec.dr.mode == simpledb_common::dr::DrMode::Strict && let Some(d) = &mut distributed {
-            d.dr_strict = true;
-            d.async_commit = false;
-        }
-        let default_cell = persisted.spec.default_cell.clone();
-        let mut ha_ec = base_ec.clone();
-        ha_ec.cell_id = default_cell.clone();
-        ha_ec.mode = EtcdCoordMode::Full;
-        let opts = RouterOptions {
-            tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,
-            ha_storage: None, ha_coordinator: Some(CoordCfg::Etcd(ha_ec)), topology_storage: None,
-            default_cell_id: Some(default_cell.clone()),
-            otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None),
-            distributed, advertise_url: a.advertise_url, managed_cluster: Some(persisted.spec.clone()),
-        };
-        let rt = start_router_node_with_options(a.listen, String::new(), vec![], opts).await?;
-        let u = rt.url();
-        let msg = format!(
-            "SimpleDB Managed Router (cluster='{cluster_id}', default_cell='{default_cell}', streams={}) listening on {u} (ui={u}/ui)",
-            persisted.spec.streams.len()
-        );
-        run_served(msg, rt.shutdown()).await;
+    })
+}
+
+async fn managed_router_options(a: RouterArgs) -> Result<RouterOptions> {
+    let mut distributed = distributed_config(&a);
+    let cluster_id = a.managed_cluster.expect("validated managed cluster");
+    let base_ec = a.coord.to_etcd_config("_global");
+    let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
+    let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
+    ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
+    if persisted.spec.dr.mode == simpledb_common::dr::DrMode::Strict && let Some(d) = &mut distributed {
+        d.dr_strict = true;
+        d.async_commit = false;
+    }
+    let default_cell = persisted.spec.default_cell.clone();
+    let mut ha_ec = base_ec.clone();
+    ha_ec.cell_id = default_cell.clone();
+    ha_ec.mode = EtcdCoordMode::Full;
+    Ok(RouterOptions {
+        tls: a.tls.to_config()?, upstream_tls: a.upstream_tls.to_config(), admin_token: a.admin_token, auth_enabled: a.auth_enabled,
+        ha_storage: None, ha_coordinator: Some(CoordCfg::Etcd(ha_ec)), topology_storage: None,
+        default_cell_id: Some(default_cell.clone()),
+        otel: merge_otel(a.otlp_traces_endpoint.as_ref(), "simpledb-router", None),
+        distributed, advertise_url: a.advertise_url, managed_cluster: Some(persisted.spec.clone()),
+    })
+}
+
+async fn run_router(a: RouterArgs) -> Result<()> {
+    validate_router_args(&a)?;
+    if a.managed_cluster.is_some() {
+        let listen = a.listen;
+        let opts = managed_router_options(a).await?;
+        let rt = start_router_node_with_options(listen, String::new(), vec![], opts).await?;
+        run_served(format!("SimpleDB Managed Router listening on {}", rt.url()), rt.shutdown()).await;
         return Ok(());
     }
+    let distributed = distributed_config(&a);
     let cell_id = a.cell_id.unwrap_or_else(|| "default".into());
     let primary = a.primary.expect("validated primary");
     let ha_storage = a.ha_storage.as_deref().map(parse_uri).transpose()?;

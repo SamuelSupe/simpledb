@@ -190,6 +190,12 @@ impl EtcdGlobalCatalog {
         Ok((binding, rev))
     }
 
+    /// Allows a combined node to keep serving its storage peers while the
+    /// first Router waits for the default LS to publish its replay identity.
+    pub async fn has_managed_replay_binding(&self) -> DbResult<bool> {
+        Ok(!self.get_raw(&self.k("ha/replay_binding"), false).await?.is_empty())
+    }
+
     /// Preserve the result of a successful BindReplay for cold Router restarts
     /// during a default-LS outage. Never manufacture a binding from the spec.
     pub async fn managed_replay_binding(

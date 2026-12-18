@@ -46,7 +46,9 @@ structs! {
     pub struct RouterDirectory {
         pub default_cell: Arc<CellPool>, pub cells: DashMap<String, Arc<CellPool>>,
         pub tenant_cell_ids: DashMap<String, String>, pub client: reqwest::Client,
-        pub(crate) dispatch: crate::dispatch::Metrics, managed_cluster: RwLock<Option<String>>, pub(crate) tso_valid_until: RwLock<Option<Instant>>,
+        pub(crate) fused: std::sync::OnceLock<Arc<crate::fused::LocalAccess>>,
+        pub(crate) dispatch: crate::dispatch::Metrics, pub(crate) router_id: String,
+        managed_cluster: RwLock<Option<String>>, pub(crate) tso_valid_until: RwLock<Option<Instant>>,
         cell_ha_configs: DashMap<String, (Option<ObjectStoreConfig>, Option<CoordinatorConfig>)>,
         watched_cells: DashMap<String, WatchedCell>, next_watcher_id: AtomicU64, topology_store: RwLock<Option<ObjectStoreClient>>,
         etcd_topology: RwLock<Option<Arc<simpledb_catalog::EtcdGlobalCatalog>>>, topology_revision: AtomicU64, topology_nonce: RwLock<Option<String>>,
@@ -171,7 +173,7 @@ impl RouterDirectory {
         #[allow(clippy::too_many_arguments)]
         fn build_dir(dc: Arc<CellPool>, client: reqwest::Client, rev: u64, nonce: Option<String>, recent: Vec<String>, shutdown_rx: tokio::sync::watch::Receiver<bool>, owned_tx: Option<tokio::sync::watch::Sender<bool>>) -> Arc<Self> {
             let cells = DashMap::new(); cells.insert(dc.cell_id.clone(), dc.clone()); Arc::new(Self {
-                default_cell: dc, cells, tenant_cell_ids: DashMap::new(), client, dispatch: Default::default(), managed_cluster: RwLock::new(None), tso_valid_until: Default::default(), cell_ha_configs: DashMap::new(),
+                default_cell: dc, cells, tenant_cell_ids: DashMap::new(), client, fused: Default::default(), dispatch: Default::default(), router_id: format!("router-{}", uuid::Uuid::new_v4().simple()), managed_cluster: RwLock::new(None), tso_valid_until: Default::default(), cell_ha_configs: DashMap::new(),
                 watched_cells: DashMap::new(), next_watcher_id: AtomicU64::new(1), topology_store: RwLock::new(None), etcd_topology: RwLock::new(None), topology_revision: AtomicU64::new(rev),
                 topology_nonce: RwLock::new(nonce), topology_recent_nonces: RwLock::new(recent),
                 topology_cas_lock: tokio::sync::Mutex::new(()), last_sync_started: RwLock::new(None),

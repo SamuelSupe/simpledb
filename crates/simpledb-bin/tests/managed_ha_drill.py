@@ -444,6 +444,22 @@ class ManagedCluster(Cluster):
         # With only one Router, a deleted controller key cannot be masked by
         # a competitor. A positive TTL on the detached lease is insufficient.
         path = "_global/ha/controller"
+        if self.fused:
+            self.set_scheduler(True)
+            old = eventually(lambda: self.kv("range", path).get("kvs"))[0]
+            leader = json.loads(base64.b64decode(old["value"]))["controller_id"]
+            victim = next(i for i, p in enumerate(self.routers)
+                          if call(p, "/v1/health")[0]["router_id"] == leader)
+            self.stop(self.cells[victim])
+            self.wait_out(victim)
+            eventually(lambda: (rows := self.kv("range", path).get("kvs"))
+                       and rows[0]["lease"] != old["lease"] and self.status()["serving"])
+            self.write()
+            self.restart(victim)
+            eventually(self.all_routers_healthy)
+            self.set_scheduler(False)
+            log(controller_reelection="passed", rows=len(self.rows))
+            return
         for p in self.routers[1:]:
             self.stop(p)
         eventually(lambda: len(self.status()["routers"]) == 1)
@@ -478,6 +494,30 @@ class ManagedCluster(Cluster):
         self.set_scheduler(False)
         eventually(lambda: not self.kv("range", path).get("kvs"))
         log(controller_reelection="passed", rows=len(self.rows))
+
+    def tso_pause(self):
+        def elected():
+            rows = self.kv("range", "_global/tso/leader").get("kvs")
+            return base64.b64decode(rows[0]["value"]).decode() if rows else None
+
+        leader = eventually(elected)
+        i = self.routers.index(urlsplit(leader).port)
+        target = self.cells[i] if self.fused else self.routers[i]
+        process = self.processes[target]
+        self.paused.add(i)
+        start = time.monotonic()
+        process.send_signal(signal.SIGSTOP)
+        try:
+            # No client traffic should be needed to rediscover a clock whose
+            # TCP connection is open but no longer delivers responses.
+            new = eventually(lambda: (u := elected()) and u != leader and u, timeout=18)
+            eventually(lambda: self.status()["serving"] and self.check(), timeout=15)
+            self.write()
+            log(tso_pause="passed", old=leader, new=new, seconds=round(time.monotonic()-start,3))
+        finally:
+            process.send_signal(signal.SIGCONT)
+            self.paused.discard(i)
+        self.stable_reads()
 
     def session(self):
         before = next(s for s in self.status()["streams"] if s["ls_id"] == stream(0))
@@ -852,7 +892,7 @@ def main():
     parser.add_argument("--topology", choices=["split2", "split3", "fused"], default="split2")
     parser.add_argument("--local-ops", choices=["off", "read"], default="off")
     parser.add_argument("--wal", choices=["etcd_pending", "s3_sync"], default="etcd_pending")
-    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery"], default=scenarios)
+    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery", "tso_pause"], default=scenarios)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--faults", type=int, default=5)

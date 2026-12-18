@@ -59,6 +59,7 @@ mod archive;
 pub mod auth_cache;
 mod control;
 mod dispatch;
+pub mod fused;
 mod ddl;
 pub mod dist_exec;
 mod dist_rel;

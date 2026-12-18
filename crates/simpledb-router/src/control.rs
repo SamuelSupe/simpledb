@@ -318,6 +318,22 @@ impl RouterClock {
             }
             Ok(clock)
         }
+        /// A paused peer can leave its socket open longer than the probe's
+        /// deadline. A cancelled allocation never reaches normal rediscovery.
+        pub(crate) async fn probe(&self) -> bool {
+            let old = self.current.read().clone();
+            match tokio::time::timeout(Duration::from_millis(900), self.allocate()).await {
+                Ok(result) => result.is_ok(),
+                Err(_) => {
+                    if self.election.is_some() && let Some(c) = old && !self.stopped.load(Ordering::Acquire) {
+                        // discover checks client identity and acquires the etcd
+                        // lease. Only a subsequent successful probe restores readiness.
+                        let _ = self.discover(Some(&c)).await;
+                    }
+                    false
+                }
+            }
+        }
         pub async fn allocate(&self) -> DbResult<GlobalTs> {
             let ts = self.allocate_batch(1).await?.0; self.bootstrap.observed_ts.fetch_max(ts.as_u64(), Ordering::Release); Ok(ts)
         }

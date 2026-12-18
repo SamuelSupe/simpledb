@@ -105,6 +105,10 @@ impl RunningRouter {
 }
 afns! {
     pub async fn start_router_node_with_options(listen: SocketAddr, primary_url: String, replica_urls: Vec<String>, opts: RouterOptions) -> DbResult<RunningRouter> {
+        let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
+        start_router_on(listener, primary_url, replica_urls, opts, None).await
+    }
+    pub async fn start_router_on(listener: TcpListener, primary_url: String, replica_urls: Vec<String>, opts: RouterOptions, local: Option<Arc<crate::fused::LocalAccess>>) -> DbResult<RunningRouter> {
         let tls_acc = opts.tls.as_ref().map(build_tls_acceptor).transpose()?;
         let (tls_enabled, (tx, rx), mut bg) = (tls_acc.is_some(), watch::channel(false), Vec::new());
         let default_cid = opts.managed_cluster.as_ref().map(|s| s.default_cell.clone()).or(opts.default_cell_id).unwrap_or_else(|| "default".into());
@@ -113,7 +117,8 @@ afns! {
         let dir = RouterDirectory::new_with_tls_and_shutdown(cell, opts.upstream_tls.as_ref(), rx.clone())?; let otel = match opts.otel {
             Some(c) => { let (t, h) = OtelTracer::spawn_with_handle(c, build_http_client(None, 4, 5)?, rx.clone()); bg.extend(h); t }
             None => OtelTracer::disabled("simpledb-router"),
-        }; let listener = TcpListener::bind(listen).await.map_err(|e| int_err(format!("bind {listen}: {e}")))?;
+        };
+        if let Some(local) = local { let _ = dir.fused.set(local); }
         let addr = listener.local_addr().map_err(|e| int_err(format!("local_addr: {e}")))?;
         let bound_url = resolve_bound_url(opts.advertise_url.as_deref(), &opts.ha_coordinator, opts.distributed.as_ref(), addr, tls_enabled)?;
         let reporting_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -169,6 +174,10 @@ afns! {
             let cat_store: Arc<dyn GlobalCatalogStore> = match etcd.clone() {
                 Some(st) => {
                     if on {
+                        if dir.fused.get().is_some() && !dir.default_cell.has_leader()
+                            && !st.has_managed_replay_binding().await? {
+                            return Err(DbError::WriterFenced);
+                        }
                         let dom = st.bootstrap_identity(&uuid::Uuid::new_v4().to_string()).await?;
                         boot.bind(&dom, &dcfg.tso_mode).await?;
                     }
@@ -195,7 +204,7 @@ afns! {
                     async move {
                         let Some(rt) = weak.upgrade() else { return; };
                         let started = Instant::now();
-                        let ready = matches!(tokio::time::timeout(Duration::from_millis(900), rt.tso.allocate()).await, Ok(Ok(_)));
+                        let ready = rt.tso.probe().await;
                         *rt.directory.tso_valid_until.write() = Some(if ready { started + Duration::from_secs(1) } else { started });
                     }
                 }));
@@ -305,17 +314,22 @@ fns! {
         let hr = topo.replicas.iter().filter(|r| r.healthy.load(Ordering::Acquire) && !r.draining.load(Ordering::Acquire)).count();
         let ready = if state.directory.managed_cluster().is_some() {
             ph && state.directory.tso_ready() && state.directory.cells.iter().all(|cell| cell.has_leader())
-        } else { ph || hr > 0 }; let sc = if path == "/v1/ready" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
-        (sc, Json(json!({
+        } else { ph || hr > 0 };
+        let ready = ready && state.directory.fused.get().is_none_or(|f| !f.draining() && (path != "/v1/server/ready" || f.node_ready()));
+        let sc = if path != "/v1/health" && !ready { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+        let mut body = json!({
             "status": if ready { "ok" } else { "degraded" }, "role": NodeRole::Router, "primary_url": topo.primary.url,
             "tso_ready": state.directory.tso_ready(), "primary_healthy": ph, "primary_lsn": topo.primary.visible_lsn.load(Ordering::Acquire),
             "healthy_replicas": hr, "total_replicas": topo.replicas.len(), "primary_routed": state.primary_routed.load(Ordering::Relaxed),
             "replica_routed": state.replica_routed.load(Ordering::Relaxed), "replica_fallbacks": state.replica_fallbacks.load(Ordering::Relaxed),
-        }))).into_response()
+        });
+        if state.directory.fused.get().is_some() { body["router_id"] = json!(&state.directory.router_id); }
+        (sc, Json(body)).into_response()
     }
     fn build_metrics_resp(state: &RouterState) -> Response {
         let mut text = String::new();
         state.directory.dispatch.render(&mut text);
+        if let Some(local) = state.directory.fused.get() { local.render(&mut text); }
         for (n, c) in [("router_primary_requests_total", &state.primary_routed), ("router_replica_requests_total", &state.replica_routed), ("router_replica_fallbacks_total", &state.replica_fallbacks)] {
             let _ = writeln!(text, "simpledb_{n} {}", c.load(Ordering::Relaxed));
         }
@@ -496,6 +510,7 @@ afns! {
     async fn handle_proxy(State(state): State<Arc<RouterState>>, req: Request) -> Response {
         let (mut parts, body) = req.into_parts(); let (pq, path) = (parts.uri.path_and_query().map_or("/", |pq| pq.as_str()), parts.uri.path());
         ret_if!(!is_safe_proxy_path(pq), (StatusCode::BAD_REQUEST, "invalid proxy request path").into_response()); match path {
+            "/v1/server/ready" if state.directory.fused.get().is_some() => return build_health_resp(&state, path),
             "/v1/health" | "/v1/ready" => return build_health_resp(&state, path), "/v1/metrics" => return build_metrics_resp(&state),
             "/v1/openapi.json" => return handle_openapi_json().await, "/v1/docs" => return handle_docs_html().await,
             "/internal/tso/alloc" | "/internal/tso/advance" if parts.method == Method::POST => return handle_tso_rpc(&state, path, &parts.headers, body).await,
@@ -517,6 +532,12 @@ afns! {
             }
             _ => {}
         }
+        let _admission = if let Some(f) = state.directory.fused.get() {
+            match f.admit() {
+                Some(permit) => Some(permit),
+                None => return ApiError(busy_err("server request capacity reached")).into_response(),
+            }
+        } else { None };
         // BUG-135: Strip hop-by-hop + Connection-nominated + internal signed-auth headers ONCE at ingress.
         strip_hop_by_hop_headers(&mut parts.headers); parts.headers.remove(simpledb_server::signed_auth::HDR_SIGNED_TENANT);
         let tc = TraceContext::from_headers_with_start(&parts.headers, Instant::now(), state.otel.is_enabled());
@@ -528,6 +549,11 @@ afns! {
                 return (sc, format!("invalid request body: {msg}")).into_response();
             }
         }; let (tenant, is_stream) = (extract_tenant_slug(&parts.headers), matches!(path, "/v1/query/stream" | "/internal/events"));
+        if state.directory.fused.get().is_some_and(|f| f.draining())
+            && !extract_global_tx_id(&parts.headers, &body_bytes)
+                .is_some_and(|id| state.dist.as_ref().is_some_and(|d| d.sessions.contains_key(&id))) {
+            return ApiError(busy_err("server draining")).into_response();
+        }
         // R5-D4: Resolve `/v1/admin/tenants/{slug}...` (and `POST /v1/admin/tenants` with body slug)
         // using the target tenant slug instead of `X-Db-Tenant` (which defaults to `"default"`).
         let admin_path_slug: Option<(String, bool)> = path.strip_prefix("/v1/admin/tenants/").and_then(|rest| {

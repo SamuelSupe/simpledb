@@ -29,7 +29,7 @@ pub fn spawn_managed_ha_controller(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let id = format!("router-{}", uuid::Uuid::new_v4().simple());
+        let id = dir.router_id.clone();
         let mut report_lease = None;
         let mut scheduler = Scheduler::default();
         let mut catalog = None;

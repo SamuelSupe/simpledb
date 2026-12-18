@@ -266,6 +266,7 @@ impl DistributedRuntime {
             simpledb_catalog::DEFAULT_SCHEMA_LEASE_TTL,
         );
         let grpc = Arc::new(crate::grpc_client::GrpcPool::new(client_tls));
+        let budget = directory.fused.get().map(|f| f.budget.clone());
         let rt = Arc::new(Self {
             cfg,
             directory,
@@ -276,7 +277,7 @@ impl DistributedRuntime {
             internal_token,
             schema_lease,
             auth_cache: Default::default(),
-            tenant_mem: simpledb_sql::qos::TenantMemRegistry::new(),
+            tenant_mem: simpledb_sql::qos::TenantMemRegistry::new_with_global_budget(budget),
             sessions: DashMap::new(),
             replay_owners: DashMap::new(),
             local_commit_replays: DashMap::new(),
