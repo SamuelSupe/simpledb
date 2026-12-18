@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/simpledb-common",
+    "crates/simpledb-consensus",
     "crates/simpledb-proto",
     "crates/simpledb-tso",
     "crates/simpledb-storage",
@@ -23,6 +24,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # Internal crates
 simpledb-common = { path = "crates/simpledb-common" }
+simpledb-consensus = { path = "crates/simpledb-consensus" }
 simpledb-proto = { path = "crates/simpledb-proto" }
 simpledb-tso = { path = "crates/simpledb-tso" }
 simpledb-storage = { path = "crates/simpledb-storage" }

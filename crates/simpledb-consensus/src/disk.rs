@@ -1,0 +1,314 @@
+//! One engine per durability lane. All writes that authorize a Raft response are synchronous.
+use crate::{Replica, fault};
+use parking_lot::Mutex;
+use protobuf::Message as _;
+use raft::{
+    GetEntriesContext, RaftState, Ready, Storage, StorageError,
+    eraftpb::{Entry, HardState, Snapshot},
+};
+use raft_engine::{Command, Config, Engine, LogBatch, MessageExt, ReadableSize, RecoveryMode};
+use simpledb_common::{DbError, DbResult};
+use std::{collections::HashSet, path::Path, sync::Arc};
+mod exact;
+use exact::Exact;
+
+const BIND: &[u8] = b"replica/v1";
+const HS: &[u8] = b"hard-state";
+const SNAP: &[u8] = b"snapshot";
+
+struct Entries;
+impl MessageExt for Entries {
+    type Entry = Entry;
+    fn index(e: &Entry) -> u64 {
+        e.index
+    }
+}
+
+fn other(e: impl std::fmt::Display) -> raft::Error {
+    StorageError::Other(std::io::Error::other(e.to_string()).into()).into()
+}
+
+#[derive(Clone)]
+pub struct Journal(
+    Arc<Engine<Exact>>,
+    Arc<Mutex<HashSet<u64>>>,
+    #[cfg(test)] Arc<std::sync::atomic::AtomicBool>,
+);
+
+pub(crate) struct Lease(Arc<Mutex<HashSet<u64>>>, u64);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.lock().remove(&self.1);
+    }
+}
+
+impl Journal {
+    pub fn open(path: &Path) -> DbResult<Self> {
+        simpledb_common::native::validate_store_path(path)?;
+        let cfg = Config {
+            dir: path
+                .to_str()
+                .ok_or_else(|| fault("invalid raft log path"))?
+                .to_owned(),
+            recovery_mode: RecoveryMode::AbsoluteConsistency,
+            target_file_size: ReadableSize::mb(32),
+            purge_threshold: ReadableSize::mb(256),
+            recovery_threads: 2,
+            enable_log_recycle: false,
+            ..Config::default()
+        };
+        Ok(Self(
+            Arc::new(Engine::open_with_file_system(cfg, Arc::new(Exact)).map_err(fault)?),
+            Default::default(),
+            #[cfg(test)]
+            Default::default(),
+        ))
+    }
+    pub fn bytes(&self) -> u64 {
+        self.0.get_used_size() as u64
+    }
+    #[cfg(test)]
+    pub fn fail_writes(&self) {
+        self.2.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn groups(&self) -> Vec<u64> {
+        self.0.raft_groups()
+    }
+    pub fn purge(&self) -> DbResult<Vec<u64>> {
+        self.0.purge_expired_files().map_err(fault)
+    }
+    fn write(&self, mut batch: LogBatch) -> DbResult<()> {
+        #[cfg(test)]
+        if self.2.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(fault("injected sync failure"));
+        }
+        if !batch.is_empty() {
+            self.0.write(&mut batch, true).map_err(fault)?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn sync(&self, batch: LogBatch) -> DbResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let journal = self.clone();
+        tokio::task::spawn_blocking(move || journal.write(batch))
+            .await
+            .map_err(fault)?
+    }
+
+    pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
+        self.0
+            .get(id, BIND)
+            .map(|b| bincode::deserialize(&b).map_err(fault))
+            .transpose()
+    }
+
+    pub(crate) fn attach(&self, spec: &Replica, create: bool) -> DbResult<Disk> {
+        let id = spec.group.id;
+        if !self.1.lock().insert(id) {
+            return Err(fault("replica already active in journal"));
+        }
+        let lease = Lease(self.1.clone(), id);
+        match self.binding(id)? {
+            Some(current) if &current != spec => {
+                return Err(DbError::Corruption(format!(
+                    "wrong group or peer in local log {id}"
+                )));
+            }
+            Some(_) => {}
+            None if create && !self.groups().contains(&id) => {
+                let mut b = LogBatch::default();
+                b.put(id, BIND.to_vec(), bincode::serialize(spec).map_err(fault)?)
+                    .map_err(fault)?;
+                self.write(b)?;
+            }
+            None => {
+                return Err(DbError::Corruption(format!(
+                    "no valid persistent identity for group {id}"
+                )));
+            }
+        }
+        let snapshot = self
+            .0
+            .get_message::<Snapshot>(id, SNAP)
+            .map_err(fault)?
+            .unwrap_or_default();
+        let md = snapshot.get_metadata();
+        let disk = Disk {
+            journal: self.clone(),
+            replica: spec.clone(),
+            base: md.index,
+            base_term: md.term,
+            _lease: lease,
+        };
+        let hard = disk.initial_state().map_err(fault)?.hard_state;
+        let last = disk.last_index().map_err(fault)?;
+        if hard.commit < disk.base
+            || hard.commit > last
+            || disk
+                .journal
+                .0
+                .first_index(id)
+                .is_some_and(|first| first != disk.base + 1)
+            || (last > 0 && disk.term(last).map_err(fault)? > hard.term)
+        {
+            return Err(DbError::Corruption(format!(
+                "invalid hard state or missing log in group {id}"
+            )));
+        }
+        Ok(disk)
+    }
+}
+
+pub(crate) struct Disk {
+    _lease: Lease,
+    pub journal: Journal,
+    replica: Replica,
+    pub base: u64,
+    base_term: u64,
+}
+
+impl Disk {
+    fn id(&self) -> u64 {
+        self.replica.group.id
+    }
+    pub fn prepare(&self, rd: &Ready) -> DbResult<LogBatch> {
+        let id = self.id();
+        let mut b = LogBatch::default();
+        let snap = rd.snapshot();
+        if !snap.is_empty() {
+            let meta = snap.get_metadata();
+            if meta.index <= self.base || rd.hs().is_none_or(|hs| hs.commit < meta.index) {
+                return Err(fault("invalid incoming snapshot boundary"));
+            }
+            // The incoming snapshot replaces the entire old log, including divergent suffixes.
+            b.add_command(id, Command::Clean);
+            b.put(
+                id,
+                BIND.to_vec(),
+                bincode::serialize(&self.replica).map_err(fault)?,
+            )
+            .map_err(fault)?;
+            b.put_message(id, SNAP.to_vec(), snap).map_err(fault)?;
+        }
+        if !rd.entries().is_empty() {
+            b.add_entries::<Entries>(id, rd.entries()).map_err(fault)?;
+        }
+        if let Some(hard) = rd.hs() {
+            b.put_message(id, HS.to_vec(), hard).map_err(fault)?;
+        }
+        Ok(b)
+    }
+    pub fn installed(&mut self, s: &Snapshot) {
+        self.base = s.get_metadata().index;
+        self.base_term = s.get_metadata().term;
+    }
+    pub async fn checkpoint(&mut self, s: Snapshot, hard: HardState) -> DbResult<()> {
+        let md = s.get_metadata();
+        if md.index <= self.base
+            || md.index > hard.commit
+            || self.term(md.index).map_err(fault)? != md.term
+        {
+            return Err(fault("checkpoint not within stable committed log"));
+        }
+        // Metadata, state image and compaction marker must recover atomically.
+        let mut b = LogBatch::default();
+        b.put_message(self.id(), SNAP.to_vec(), &s).map_err(fault)?;
+        b.put_message(self.id(), HS.to_vec(), &hard)
+            .map_err(fault)?;
+        b.add_command(
+            self.id(),
+            Command::Compact {
+                index: md.index + 1,
+            },
+        );
+        self.journal.sync(b).await?;
+        self.installed(&s);
+        Ok(())
+    }
+}
+
+impl Storage for Disk {
+    fn initial_state(&self) -> raft::Result<RaftState> {
+        let hs = self
+            .journal
+            .0
+            .get_message(self.id(), HS)
+            .map_err(other)?
+            .unwrap_or_default();
+        let cs = if self.base > 0 {
+            self.snapshot(0, 0)?.get_metadata().get_conf_state().clone()
+        } else {
+            // A new learner starts outside the bootstrap voters. It may replay from
+            // index one or install a later snapshot with its actual membership.
+            (self.replica.group.voters.to_vec(), Vec::<u64>::new()).into()
+        };
+        Ok(RaftState::new(hs, cs))
+    }
+    fn entries(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: impl Into<Option<u64>>,
+        _: GetEntriesContext,
+    ) -> raft::Result<Vec<Entry>> {
+        if low <= self.base {
+            return Err(StorageError::Compacted.into());
+        }
+        if high < low || high > self.last_index()?.saturating_add(1) {
+            return Err(StorageError::Unavailable.into());
+        }
+        let mut out = Vec::new();
+        if low == high {
+            return Ok(out);
+        }
+        let limit = max_size
+            .into()
+            .map(|n| n.max(1).min(usize::MAX as u64) as usize);
+        self.journal
+            .0
+            .fetch_entries_to::<Entries>(self.id(), low, high, limit, &mut out)
+            .map_err(other)?;
+        if out.is_empty()
+            || out
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.index != low + i as u64)
+        {
+            return Err(StorageError::Unavailable.into());
+        }
+        Ok(out)
+    }
+    fn term(&self, idx: u64) -> raft::Result<u64> {
+        if idx == self.base {
+            return Ok(self.base_term);
+        }
+        if idx < self.base {
+            return Err(StorageError::Compacted.into());
+        }
+        self.journal
+            .0
+            .get_entry::<Entries>(self.id(), idx)
+            .map_err(other)?
+            .map(|e| e.term)
+            .ok_or_else(|| StorageError::Unavailable.into())
+    }
+    fn first_index(&self) -> raft::Result<u64> {
+        Ok(self.base + 1)
+    }
+    fn last_index(&self) -> raft::Result<u64> {
+        Ok(self.journal.0.last_index(self.id()).unwrap_or(self.base))
+    }
+    fn snapshot(&self, request_index: u64, _: u64) -> raft::Result<Snapshot> {
+        if self.base == 0 || request_index > self.base {
+            return Err(StorageError::SnapshotTemporarilyUnavailable.into());
+        }
+        let raw = self
+            .journal
+            .0
+            .get(self.id(), SNAP)
+            .ok_or(StorageError::Unavailable)?;
+        Snapshot::parse_from_bytes(&raw).map_err(other)
+    }
+}

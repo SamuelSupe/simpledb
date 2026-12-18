@@ -1,0 +1,28 @@
+[package]
+name = "simpledb-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+hmac = "0.12"
+parking_lot.workspace = true
+protobuf = "2.28"
+raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
+raft-engine = { version = "0.4.2", default-features = false }
+reqwest.workspace = true
+serde.workspace = true
+sha2.workspace = true
+simpledb-common.workspace = true
+slog = "2"
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,451 @@
+use super::*;
+use crate::transport::Network;
+use axum::{
+    Json,
+    routing::{get, post},
+};
+use parking_lot::RwLock;
+use simpledb_common::native::ClusterSpec;
+use std::{
+    path::Path,
+    process::{Child, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+
+#[derive(Default)]
+struct Prefix {
+    values: RwLock<Vec<u8>>,
+    reject: AtomicBool,
+}
+#[async_trait::async_trait]
+impl StateMachine for Prefix {
+    async fn apply(&self, _: Position, cmd: &[u8]) -> DbResult<Vec<u8>> {
+        if self.reject.load(Ordering::Relaxed) {
+            return Err(fault("apply failed"));
+        }
+        self.values.write().extend(cmd);
+        Ok(cmd.to_vec())
+    }
+    async fn checkpoint(&self, _: Position) -> DbResult<Option<Vec<u8>>> {
+        Ok(Some(self.values.read().clone()))
+    }
+    async fn restore(&self, _: Position, buf: &[u8]) -> DbResult<()> {
+        *self.values.write() = buf.to_vec();
+        Ok(())
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        tick: Duration::from_millis(30),
+        election_ticks: 15,
+        deadline: Duration::from_secs(2),
+        ..Default::default()
+    }
+}
+fn manifest() -> ClusterSpec {
+    ClusterSpec::parse(include_bytes!(
+        "../../../deploy/native/cluster.example.json"
+    ))
+    .unwrap()
+}
+fn replica(peer: u64) -> Replica {
+    let spec = manifest();
+    Replica {
+        identity: spec.identity,
+        group: spec.groups().next().unwrap(),
+        peer,
+        learner: peer > 3,
+    }
+}
+async fn until(mut ok: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(10), async {
+        while !ok() {
+            sleep(Duration::from_millis(15)).await
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partition_reorder_membership_and_io_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+    let connected = Arc::new(RwLock::new(BTreeMap::<u64, Peer>::new()));
+    let network = connected.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            let n = network.read();
+            if !n.contains_key(&m.message.from) {
+                continue;
+            }
+            if let Some(p) = n.get(&m.message.to) {
+                let _ = p.receive(m.message.clone());
+                if m.message.get_msg_type() == raft::eraftpb::MessageType::MsgAppend {
+                    let _ = p.receive(m.message);
+                }
+            }
+        }
+    });
+    let mut nodes = BTreeMap::new();
+    for id in 1..=4 {
+        let j = Journal::open(&dir.path().join(id.to_string())).unwrap();
+        let state = Arc::new(Prefix::default());
+        let p = Peer::start(
+            j.clone(),
+            replica(id),
+            true,
+            state.clone(),
+            tx.clone(),
+            settings(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            Peer::start(
+                j.clone(),
+                replica(id),
+                true,
+                state.clone(),
+                tx.clone(),
+                settings()
+            )
+            .await
+            .is_err()
+        );
+        connected.write().insert(id, p.clone());
+        nodes.insert(id, (p, j, state));
+    }
+    let first = &nodes[&1].0;
+    first.campaign().await.unwrap();
+    until(|| first.status().is_leader() && first.status().applied > 0).await;
+    let ack = first.propose(vec![1]).await.unwrap();
+    assert_eq!(ack.result, [1]);
+    assert!(first.read_index().await.unwrap().index >= ack.position.index);
+    until(|| nodes[&3].2.values.read().as_slice() == [1]).await;
+    assert!(first.change(ConfChangeV2::default()).await.is_err());
+    let mut add = ConfChangeV2::default();
+    let mut learner = ConfChangeSingle::default();
+    learner.node_id = 4;
+    learner.set_change_type(ConfChangeType::AddLearnerNode);
+    add.mut_changes().push(learner);
+    first.change(add).await.unwrap();
+    until(|| nodes[&4].2.values.read().as_slice() == [1]).await;
+    let mut joint = ConfChangeV2::default();
+    joint.set_transition(ConfChangeTransition::Explicit);
+    for (id, op) in [
+        (4, ConfChangeType::AddNode),
+        (3, ConfChangeType::RemoveNode),
+    ] {
+        let mut c = ConfChangeSingle::default();
+        c.node_id = id;
+        c.set_change_type(op);
+        joint.mut_changes().push(c);
+    }
+    first.change(joint).await.unwrap();
+    until(|| !first.status().outgoing.is_empty()).await;
+    first.change(ConfChangeV2::default()).await.unwrap();
+    until(|| {
+        [1, 2, 4].iter().all(|k| {
+            let s = nodes[k].0.status();
+            s.voters.contains(&4) && !s.voters.contains(&3) && s.outgoing.is_empty()
+        })
+    })
+    .await;
+    connected.write().remove(&1);
+    let (barrier, append) = tokio::join!(first.read_index(), first.propose(vec![99]));
+    assert!(barrier.is_err() && append.is_err());
+    assert_eq!(&*nodes[&1].2.values.read(), &[1]);
+    until(|| [2, 4].iter().any(|id| nodes[id].0.status().is_leader())).await;
+    let (leader, other) = if nodes[&2].0.status().is_leader() {
+        (2, 4)
+    } else {
+        (4, 2)
+    };
+    let current = &nodes[&leader].0;
+    until(|| current.status().applied >= first.status().applied + 1).await;
+    current.propose(vec![2]).await.unwrap();
+    connected.write().insert(1, first.clone());
+    until(|| nodes[&1].2.values.read().as_slice() == [1, 2]).await;
+    let old_applied = nodes[&other].0.status().applied;
+    nodes[&other].2.reject.store(true, Ordering::Relaxed);
+    current.propose(vec![3]).await.unwrap();
+    until(|| nodes[&other].0.status().fault.is_some()).await;
+    assert!(nodes[&other].0.status().applied >= old_applied);
+    assert_eq!(&*nodes[&other].2.values.read(), &[1, 2]);
+    let before = current.read_index().await.unwrap().index;
+    nodes[&leader].1.fail_writes();
+    assert!(current.propose(vec![4]).await.is_err());
+    until(|| current.status().fault.is_some()).await;
+    assert_eq!(current.status().applied, before);
+    assert_eq!(&*nodes[&leader].2.values.read(), &[1, 2, 3]);
+    for (peer, _, _) in nodes.values() {
+        peer.shutdown().await;
+    }
+    let bad = Replica {
+        peer: 2,
+        ..replica(1)
+    };
+    assert!(
+        Peer::start(
+            nodes[&1].1.clone(),
+            bad,
+            false,
+            Arc::new(Prefix::default()),
+            tx,
+            settings()
+        )
+        .await
+        .is_err()
+    );
+    pump.abort();
+}
+
+#[tokio::test]
+async fn persisted_then_commit_only_ready_replays_once() {
+    use raft::eraftpb::{Entry, MessageType};
+    let dir = tempfile::tempdir().unwrap();
+    let j = Journal::open(dir.path()).unwrap();
+    let (out, _rx) = mpsc::channel(32);
+    let machine = Arc::new(Prefix::default());
+    let p = Peer::start(
+        j.clone(),
+        replica(2),
+        true,
+        machine.clone(),
+        out.clone(),
+        settings(),
+    )
+    .await
+    .unwrap();
+    let mut m = Message::default();
+    m.from = 1;
+    m.to = 2;
+    m.term = 1;
+    m.set_msg_type(MessageType::MsgAppend);
+    let mut e = Entry::default();
+    e.term = 1;
+    e.index = 1;
+    e.data = vec![42].into();
+    m.mut_entries().push(e);
+    p.receive(m.clone()).unwrap();
+    until(|| p.status().stable == 1).await;
+    assert_eq!(p.status().applied, 0);
+    assert!(machine.values.read().is_empty());
+    let mut commit = m.clone();
+    commit.clear_entries();
+    commit.set_msg_type(MessageType::MsgHeartbeat);
+    commit.commit = 1;
+    p.receive(commit.clone()).unwrap();
+    p.receive(m).unwrap();
+    p.receive(commit).unwrap();
+    until(|| p.status().applied == 1).await;
+    p.shutdown().await;
+    assert_eq!(&*machine.values.read(), &[42]);
+    let restart = Arc::new(Prefix::default());
+    let p = Peer::start(j, replica(2), false, restart.clone(), out, settings())
+        .await
+        .unwrap();
+    assert_eq!(&*restart.values.read(), &[42]);
+    assert_eq!(p.status().applied, 1);
+    p.shutdown().await;
+}
+
+#[test]
+fn damaged_tail_rejected() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let j = Journal::open(dir.path()).unwrap();
+        let _disk = j.attach(&replica(1), true).unwrap();
+    }
+    let file = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .max_by_key(|e| e.metadata().unwrap().len())
+        .unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(file.path())
+        .unwrap();
+    file.write_all(&[0xff; 64]).unwrap();
+    file.sync_all().unwrap();
+    assert!(Journal::open(dir.path()).is_err());
+}
+
+// Each child opens a different on-disk log. The parent uses SIGKILL without a graceful close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve() {
+    let Ok(dir) = std::env::var("SIMPLEDB_TEST_RAFT_DIR") else {
+        return;
+    };
+    let root = Path::new(&dir);
+    let spec: ClusterSpec =
+        serde_json::from_slice(&std::fs::read(root.join("cluster")).unwrap()).unwrap();
+    let id = std::env::var("SIMPLEDB_TEST_RAFT_ID")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let net = Network::new(&spec, id, &[4; 32]).unwrap();
+    let state = Arc::new(Prefix::default());
+    let j = Pool::open(&root.join(id.to_string()), &net, true, 1).unwrap();
+    let rep = replica(id);
+    let peer = j
+        .start(rep.clone(), true, state.clone(), settings())
+        .await
+        .unwrap();
+    net.attach(&rep.group, peer.clone()).unwrap();
+    let status = peer.clone();
+    let write = peer.clone();
+    let app = net
+        .router()
+        .route(
+            "/status",
+            get(move || async move { Json((status.status(), state.values.read().clone())) }),
+        )
+        .route(
+            "/append",
+            post(move |payload: bytes::Bytes| async move {
+                let ok = write.propose(payload.to_vec()).await.is_ok()
+                    && write.read_index().await.is_ok();
+                Json(ok)
+            }),
+        )
+        .route(
+            "/image",
+            post(move || async move { Json(peer.checkpoint().await.is_ok()) }),
+        );
+    let addr = spec
+        .node(id)
+        .unwrap()
+        .internal
+        .trim_start_matches("http://");
+    axum::serve(tokio::net::TcpListener::bind(addr).await.unwrap(), app)
+        .await
+        .unwrap();
+}
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn start(root: &Path, id: u64) -> Process {
+    Process(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::serve", "--nocapture"])
+            .env("SIMPLEDB_TEST_RAFT_DIR", root)
+            .env("SIMPLEDB_TEST_RAFT_ID", id.to_string())
+            .spawn()
+            .unwrap(),
+    )
+}
+async fn inspect(
+    spec: &ClusterSpec,
+    nodes: &[u64],
+    ok: impl Fn(&[(Status, Vec<u8>)]) -> bool,
+) -> Vec<(Status, Vec<u8>)> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut results = vec![];
+    for _ in 0..220 {
+        results.clear();
+        for &id in nodes {
+            if let Ok(res) = client
+                .get(format!("{}/status", spec.node(id).unwrap().internal))
+                .send()
+                .await
+            {
+                results.push(res.json().await.unwrap());
+            }
+        }
+        if results.len() == nodes.len() && ok(&results) {
+            return results;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    panic!("did not converge: {results:?}");
+}
+async fn send(spec: &ClusterSpec, id: u64, op: &str, bytes: &'static [u8]) {
+    let url = format!("{}/{op}", spec.node(id).unwrap().internal);
+    assert!(
+        reqwest::Client::new()
+            .post(url)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap()
+            .json::<bool>()
+            .await
+            .unwrap()
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_three_process_cluster() {
+    let root = tempfile::tempdir().unwrap();
+    let mut spec = manifest();
+    let ports = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect::<Vec<_>>();
+    for (n, socket) in spec.nodes.iter_mut().zip(&ports) {
+        n.internal = format!("http://{}", socket.local_addr().unwrap());
+    }
+    std::fs::write(
+        root.path().join("cluster"),
+        serde_json::to_vec(&spec).unwrap(),
+    )
+    .unwrap();
+    drop(ports);
+    let mut ps = BTreeMap::new();
+    for n in &spec.nodes {
+        ps.insert(n.id, start(root.path(), n.id));
+    }
+    let all = [1, 2, 3];
+    let elected = |v: &[(Status, Vec<u8>)]| {
+        v.iter()
+            .any(|(s, _)| s.is_leader() && s.term > 0 && s.applied >= 1 && s.committed == s.applied)
+    };
+    let states = inspect(&spec, &all, elected).await;
+    let old = states.iter().find(|(s, _)| s.is_leader()).unwrap().0.peer;
+    send(&spec, old, "append", b"a").await;
+    inspect(&spec, &all, |v| v.iter().all(|(_, p)| p == b"a")).await;
+    drop(ps.remove(&old));
+    let live = ps.keys().copied().collect::<Vec<_>>();
+    let states = inspect(&spec, &live, |v| {
+        elected(v) && v.iter().all(|(s, _)| s.leader != old && s.applied >= 3)
+    })
+    .await;
+    let next = states.iter().find(|(s, _)| s.is_leader()).unwrap().0.peer;
+    send(&spec, next, "append", b"bc").await;
+    inspect(&spec, &live, |v| v.iter().all(|(_, p)| p == b"abc")).await;
+    for &id in &live {
+        send(&spec, id, "image", b"").await;
+    }
+    send(&spec, next, "append", b"d").await;
+    ps.insert(old, start(root.path(), old));
+    inspect(&spec, &all, |v| {
+        v.iter()
+            .all(|(s, p)| p == b"abcd" && s.snapshot > 0 && s.applied <= s.stable)
+    })
+    .await;
+    ps.clear();
+    for &id in &all {
+        ps.insert(id, start(root.path(), id));
+    }
+    inspect(&spec, &all, |v| {
+        elected(v) && v.iter().all(|(s, p)| p == b"abcd" && s.applied <= s.stable)
+    })
+    .await;
+}

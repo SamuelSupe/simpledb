@@ -1,0 +1,99 @@
+//! Independent Raft groups backed by durable, per-node log engines.
+mod disk;
+mod driver;
+mod pool;
+#[cfg(test)]
+mod tests;
+pub use pool::Pool;
+pub mod transport;
+
+pub use disk::Journal;
+pub use driver::Peer;
+pub use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Message,
+};
+use serde::{Deserialize, Serialize};
+use simpledb_common::{
+    DbError, DbResult,
+    native::{Group, Identity, Position},
+};
+use std::{collections::BTreeMap, time::Duration};
+
+fn fault(e: impl std::fmt::Display) -> DbError {
+    DbError::Storage(format!("raft: {e}"))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Replica {
+    pub identity: Identity,
+    pub group: Group,
+    pub peer: u64,
+    pub learner: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub group: u64,
+    pub peer: u64,
+    pub leader: u64,
+    pub term: u64,
+    pub committed: u64,
+    pub applied: u64,
+    pub stable: u64,
+    pub snapshot: u64,
+    pub voters: Vec<u64>,
+    pub outgoing: Vec<u64>,
+    pub learners: Vec<u64>,
+    pub matched: BTreeMap<u64, u64>,
+    pub fault: Option<String>,
+}
+
+impl Status {
+    pub fn is_leader(&self) -> bool {
+        self.leader != 0 && self.leader == self.peer && self.fault.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub tick: Duration,
+    pub election_ticks: usize,
+    pub deadline: Duration,
+    pub max_bytes: usize,
+    pub queue: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(100),
+            election_ticks: 15,
+            deadline: Duration::from_secs(5),
+            max_bytes: 32 << 20,
+            queue: 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Receipt {
+    pub position: Position,
+    pub result: Vec<u8>,
+}
+
+/// Only deterministic commands reach the machine. Application-level rejections are encoded
+/// in the result. Returning Err here quarantines the replica, including on recovery.
+#[async_trait::async_trait]
+pub trait StateMachine: Send + Sync + 'static {
+    async fn apply(&self, at: Position, command: &[u8]) -> DbResult<Vec<u8>>;
+    /// Return None when a consumer (backup, learner, etc.) still needs the current log.
+    async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>>;
+    async fn restore(&self, at: Position, image: &[u8]) -> DbResult<()>;
+}
+
+pub struct Outbound {
+    _bytes: tokio::sync::OwnedSemaphorePermit,
+    pub group: u64,
+    pub message: Message,
+    pub source: Peer,
+}
