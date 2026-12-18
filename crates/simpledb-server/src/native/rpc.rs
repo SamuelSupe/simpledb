@@ -23,10 +23,12 @@ pub(super) enum Call {
     Info,
     Query(MetaQuery),
     Change(MetaCommand),
+    DataRead(u64, DataRead),
+    DataWrite(u64, simpledb_storage::engine::native::Action),
 }
 impl Call {
     fn mutates(&self) -> bool {
-        matches!(self, Self::Change(_))
+        matches!(self, Self::Change(_) | Self::DataWrite(..))
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -34,12 +36,14 @@ pub(super) enum Reply {
     Info(Box<Info>),
     Meta(MetaReply),
     Redirect(u64),
+    Data(DataReply),
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Info {
     pub node: u64,
     pub identity: simpledb_common::native::Identity,
     pub groups: Vec<Status>,
+    pub streams: BTreeMap<u64, simpledb_storage::engine::native::Frontier>,
     pub meta_initialized: bool,
     pub sql_ready: bool,
 }
@@ -110,6 +114,7 @@ impl Cluster {
     pub fn info(&self) -> Info {
         let groups = self.net.peers().iter().map(|p| p.status()).collect();
         Info {
+            streams: self.data.cursors(),
             node: self.net.local(),
             identity: self.spec.identity,
             groups,
@@ -129,7 +134,10 @@ impl Cluster {
         if matches!(cmd, Call::Info) {
             return Ok(Reply::Info(Box::new(self.info())));
         }
-        let id = META;
+        let id = match cmd {
+            Call::DataRead(id, _) | Call::DataWrite(id, _) => *id,
+            _ => META,
+        };
         let Some(peer) = self.net.peer(id) else {
             return Ok(Reply::Redirect(0));
         };
@@ -141,6 +149,10 @@ impl Cluster {
         }
         match cmd {
             Call::Info => unreachable!(),
+            Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
+            Call::DataWrite(_, action) => Ok(Reply::Data(
+                self.local_write(id, &peer, action.clone()).await?,
+            )),
             Call::Query(q) => {
                 let at = peer.read_index().await?;
                 let result = self.meta.query(q)?;
@@ -216,6 +228,7 @@ impl Cluster {
                 Ok(*layout)
             }
             MetaReply::Pending => Err(crate::busy_err("cluster is initializing")),
+            _ => Err(wrong()),
         }
     }
 }

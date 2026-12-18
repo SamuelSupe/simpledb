@@ -117,7 +117,7 @@ def_fns! {
         let built = pick!(b.approx_bytes() >= 256 << 10 => blocking("SST", move || b.finish()).await?? ; b.finish()?);
         write_built_sst_prefixed(st, lvl, dir, name_pfx, built, ca).await
     }
-    fn build_l0_cfs(mem: &MemTable, blk_sz: usize, bloom_bpk: usize) -> R<BuiltL0Cfs> {
+    pub(crate) fn build_l0_cfs(mem: &MemTable, blk_sz: usize, bloom_bpk: usize) -> R<BuiltL0Cfs> {
         let mut lt = BTreeSet::new(); let (mut lock_b, mut write_b, mut data_b) = (
             SstBuilder::new(blk_sz, bloom_bpk), SstBuilder::new(blk_sz, bloom_bpk), SstBuilder::new(blk_sz, bloom_bpk),
         ); for (ik, val) in mem.internal_entries() {

@@ -375,6 +375,13 @@ impl Driver {
     async fn ready(&mut self) -> DbResult<()> {
         while self.node.has_ready() {
             let mut rd = self.node.ready();
+            if !rd.snapshot().is_empty() {
+                let snap = rd.snapshot();
+                let md = snap.get_metadata();
+                self.machine
+                    .stage(self.at(md.index, md.term), snap.get_data())
+                    .await?;
+            }
             let batch = self.node.store().prepare(&rd)?;
             self.node.store().journal.sync(batch).await?;
             if !rd.snapshot().is_empty() {

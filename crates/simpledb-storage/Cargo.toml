@@ -25,7 +25,9 @@ opendal.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 simpledb-common.workspace = true
+simpledb-consensus.workspace = true
 tokio.workspace = true
 tokio-rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }

@@ -1,5 +1,7 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
+mod data;
 mod rpc;
+pub use data::{DataRead, DataReply};
 mod volume;
 pub use rpc::{Info, inspect};
 use simpledb_catalog::native::{MetaCommand, MetaMachine, MetaQuery, MetaReply};
@@ -28,6 +30,7 @@ pub struct Cluster {
     _meta_pool: Option<Pool>,
     meta: Arc<MetaMachine>,
     volume: Volume,
+    data: data::Data,
     dispatch: rpc::Dispatch,
 }
 pub struct Running {
@@ -97,7 +100,9 @@ impl Cluster {
         } else {
             None
         };
+        let data = data::Data::new(&spec)?;
         Ok(Arc::new(Self {
+            data,
             net,
             spec,
             meta,
@@ -158,6 +163,7 @@ pub async fn start(opts: Options) -> DbResult<Running> {
             acceptor,
             stop.clone(),
         )),
+        tokio::spawn(cluster.clone().serve_streams(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {

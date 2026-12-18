@@ -1,0 +1,378 @@
+//! The replicated LS state machine writes into the existing LSM only on committed apply.
+//! Raft index, logical LSN, MVCC timestamp and published position are independent.
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use simpledb_common::native::{Applied, Group, Identity, Mode, ObjectVersion, Position, Published};
+use simpledb_consensus::StateMachine;
+use uuid::Uuid;
+mod checkpoint;
+mod flush;
+mod view;
+pub use flush::{Install, Upload};
+pub use view::DataView;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchCommand {
+    pub request: Uuid,
+    pub tenant: Tid,
+    pub expected_lsn: u64,
+    pub schema: u64,
+    pub round: u64,
+    pub epoch: u64,
+    pub timestamp: u64,
+    pub unix_ms: u64,
+    pub writes: Vec<WriteOp>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchResult {
+    pub applied: Applied,
+    pub lsn: u64,
+    pub timestamp: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Action {
+    Initialize { bootstrap: Uuid, digest: [u8; 32] },
+    Batch(BatchCommand),
+    Freeze { through: u64 },
+    Install(Install),
+    Protect(Published),
+    Retire(ObjectVersion),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Command {
+    pub identity: Identity,
+    pub group: Uuid,
+    pub term: u64,
+    pub action: Action,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Frontier {
+    pub initialized: Option<Position>,
+    pub last_changed: u64,
+    pub lsn: u64,
+    pub timestamp: u64,
+    pub visible_lsn: u64,
+    pub visible_ts: u64,
+    pub protected_lsn: u64,
+    pub protected_index: u64,
+    pub publication: u64,
+    pub epoch: u64,
+    pub schema: u64,
+    pub round: u64,
+    pub manifest: u64,
+    pub debt: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ResultData {
+    Progress(Frontier),
+    Written(BatchResult),
+    Retired(Position),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Pending {
+    lsn: u64,
+    ts: u64,
+    bytes: u64,
+    // Strict keeps private versions here until coverage is proved. They still conflict.
+    held: Option<WalSegment>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct State {
+    cursor: Frontier,
+    results: BTreeMap<Uuid, BatchResult>,
+    pending: BTreeMap<u64, Pending>,
+    objects: BTreeMap<String, ObjectVersion>,
+    retired: BTreeMap<String, (ObjectVersion, Position)>,
+}
+struct Active {
+    state: State,
+    core: Arc<LsmCore>,
+}
+pub struct DataMachine {
+    identity: Identity,
+    bootstrap: Uuid,
+    digest: [u8; 32],
+    group: Group,
+    mode: Mode,
+    active: RwLock<Active>,
+    staged: SyncMutex<Option<(Position, [u8; 32], Active)>>,
+    changes: watch::Sender<u64>,
+}
+
+fn reject(reason: &str) -> E {
+    E::WriteConflict(reason.to_owned())
+}
+fn sum(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+impl DataMachine {
+    pub async fn new(
+        spec: &simpledb_common::native::ClusterSpec,
+        group: Group,
+        cfg: StorageConfig,
+        store: Osc,
+        cache: Option<Tc>,
+    ) -> R<Arc<Self>> {
+        if group.id <= simpledb_common::native::META || !spec.groups().any(|g| g == group) {
+            return Err(cor("unrecognized data group"));
+        }
+        let mem = Arc::new(MemTable::for_storage(&cfg));
+        let core =
+            Arc::new(LsmCore::open_with_cache(cfg, store, mem, Mf::default(), 0, cache).await?);
+        Ok(Arc::new(Self {
+            identity: spec.identity,
+            bootstrap: spec.bootstrap_id,
+            digest: spec.digest(),
+            group,
+            mode: spec.dr.mode,
+            active: RwLock::new(Active {
+                state: State::default(),
+                core,
+            }),
+            staged: SyncMutex::new(None),
+            changes: watch::channel(0).0,
+        }))
+    }
+    pub fn group(&self) -> &Group {
+        &self.group
+    }
+    pub fn cursor(&self) -> Frontier {
+        self.active.read().state.cursor.clone()
+    }
+    pub fn receipt(&self, id: Uuid) -> Option<BatchResult> {
+        self.active.read().state.results.get(&id).cloned()
+    }
+    pub fn view(&self) -> DataView {
+        let g = self.active.read();
+        DataView::new(g.core.clone(), g.state.cursor.visible_ts)
+    }
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    pub fn command(&self, term: u64, action: Action) -> Command {
+        Command {
+            identity: self.identity,
+            group: self.group.uuid,
+            term,
+            action,
+        }
+    }
+    pub fn manifest(&self) -> Arc<Mf> {
+        self.active.read().core.state.read().2.clone()
+    }
+    pub fn objects(&self) -> Vec<ObjectVersion> {
+        self.active.read().state.objects.values().cloned().collect()
+    }
+
+    fn execute(&self, at: Position, c: Command) -> R<ResultData> {
+        if at.group != self.group.uuid
+            || c.group != at.group
+            || c.identity != self.identity
+            || c.term != at.term
+        {
+            return Err(E::WriterFenced);
+        }
+        let mut a = self.active.write();
+        let Active { core, state } = &mut *a;
+        let cur = &mut state.cursor;
+        match c.action {
+            Action::Initialize { bootstrap, digest } => {
+                if self.bootstrap != bootstrap || self.digest != digest {
+                    return Err(reject("different bootstrap"));
+                }
+                if cur.initialized.is_none() {
+                    cur.initialized = Some(at);
+                    cur.last_changed = at.index;
+                    cur.round = 1;
+                    cur.schema = 1;
+                    cur.epoch = 1;
+                }
+            }
+            _ if cur.initialized.is_none() => {
+                return Err(E::ServerBusy("stream not initialized".into()));
+            }
+            Action::Batch(b) => {
+                let command = bincode::serialize(&b).map_err(int_err)?;
+                let digest = sum(&command);
+                if let Some(prev) = state.results.get(&b.request) {
+                    if prev.applied.digest != digest {
+                        return Err(reject("request reused with different input"));
+                    }
+                    return Ok(ResultData::Written(prev.clone()));
+                }
+                if b.request.is_nil()
+                    || b.writes.is_empty()
+                    || b.epoch != cur.epoch
+                    || b.schema != cur.schema
+                    || b.round != cur.round
+                    || b.expected_lsn != cur.lsn
+                    || b.timestamp <= cur.timestamp
+                {
+                    return Err(reject(
+                        "noncurrent LSN, schema, round, timestamp or routing epoch",
+                    ));
+                }
+                if b.writes.iter().any(|op| {
+                    op.key().is_empty()
+                        || (op.key()[0] == NS_TENANT
+                            && extract_tenant_id(op.key()) != Some(b.tenant))
+                }) {
+                    return Err(reject("tenant key mismatch"));
+                }
+                let lsn = cur
+                    .lsn
+                    .checked_add(1)
+                    .ok_or_else(|| reject("LSN exhausted"))?;
+                let seg = WalSegment {
+                    writer_epoch: at.term,
+                    wal_seq: lsn,
+                    min_ts: b.timestamp,
+                    max_ts: b.timestamp,
+                    commit_unix_ms: b.unix_ms,
+                    records: vec![TxnWalRecord {
+                        commit_ts: b.timestamp,
+                        tenant_id: b.tenant,
+                        ops: b.writes,
+                    }],
+                    ..Default::default()
+                };
+                let result = BatchResult {
+                    applied: Applied {
+                        identity: self.identity,
+                        position: at,
+                        round: b.round,
+                        digest,
+                    },
+                    lsn,
+                    timestamp: b.timestamp,
+                };
+                state.results.insert(b.request, result.clone());
+                let bytes = command.len() as u64;
+                cur.last_changed = at.index;
+                cur.lsn = lsn;
+                cur.timestamp = b.timestamp;
+                cur.debt = cur.debt.saturating_add(bytes);
+                let held = if self.mode == Mode::Strict {
+                    Some(seg)
+                } else {
+                    make_visible(core, cur, &seg);
+                    None
+                };
+                state.pending.insert(
+                    at.index,
+                    Pending {
+                        lsn,
+                        ts: b.timestamp,
+                        bytes,
+                        held,
+                    },
+                );
+                return Ok(ResultData::Written(result));
+            }
+            Action::Protect(root) => {
+                let through = *root
+                    .through
+                    .get(&self.group.uuid)
+                    .ok_or_else(|| reject("missing stream proof"))?;
+                if root.identity != self.identity
+                    || root.manifest == [0; 32]
+                    || root.sequence == 0
+                    || through >= at.index
+                    || through < cur.protected_index
+                    || cur.publication > root.sequence
+                    || (cur.publication == root.sequence && cur.protected_index != through)
+                {
+                    return Err(reject("obsolete or inconsistent backup proof"));
+                }
+                while state
+                    .pending
+                    .first_key_value()
+                    .is_some_and(|(i, _)| *i <= through)
+                {
+                    let (_, p) = state.pending.pop_first().unwrap();
+                    if let Some(seg) = p.held {
+                        make_visible(core, cur, &seg);
+                    }
+                    cur.debt = cur.debt.saturating_sub(p.bytes);
+                    cur.protected_lsn = p.lsn;
+                }
+                cur.protected_index = through;
+                cur.publication = root.sequence;
+            }
+            Action::Freeze { through } => {
+                let mut g = core.state.write();
+                if through != cur.visible_lsn || g.0.is_empty() || !g.1.is_empty() {
+                    return Err(reject("flush boundary changed"));
+                }
+                g.freeze_active(&core.cfg);
+                cur.last_changed = at.index;
+            }
+            Action::Install(plan) => {
+                self.install(at, state, core, plan)?;
+            }
+            Action::Retire(v) => {
+                if let Some((version, pos)) = state.retired.get(&v.path) {
+                    if *version != v {
+                        return Err(reject("object version mismatch"));
+                    }
+                    return Ok(ResultData::Retired(*pos));
+                }
+                if v.owner != self.group.uuid
+                    || state.objects.contains_key(&v.path)
+                    || !v.path.starts_with(&self.prefix())
+                {
+                    return Err(reject("object still referenced or wrong group"));
+                }
+                state.retired.insert(v.path.clone(), (v, at));
+                cur.last_changed = at.index;
+                return Ok(ResultData::Retired(at));
+            }
+        }
+        Ok(ResultData::Progress(state.cursor.clone()))
+    }
+}
+
+fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
+    stage_wal_lock_puts(&core.lock_table, seg);
+    let (cluster, tenants, tables) = apply_wal_ops(&core.state.read().0, seg);
+    core.record_table_writes(&tables);
+    core.bump_meta_epochs(cluster, &tenants, false, seg.max_ts);
+    core.atoms[A_VIS].store(seg.max_ts, REL);
+    replay_wal_lock_ops(&core.lock_table, seg);
+    cur.visible_lsn = seg.wal_seq;
+    cur.visible_ts = seg.max_ts;
+}
+
+#[async_trait]
+impl StateMachine for DataMachine {
+    async fn apply(&self, at: Position, command: &[u8]) -> R<Vec<u8>> {
+        let cmd = bincode::deserialize(command).map_err(cor)?;
+        let result = self.execute(at, cmd);
+        if result.is_ok() {
+            self.changes.send_replace(at.index);
+        }
+        bincode::serialize(&result).map_err(int_err)
+    }
+    async fn checkpoint(&self, at: Position) -> R<Option<Vec<u8>>> {
+        self.export(at, true)
+    }
+    async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
+        let active = self.load(at, image).await?;
+        *self.staged.lock() = Some((at, sum(image), active));
+        Ok(())
+    }
+    async fn restore(&self, at: Position, image: &[u8]) -> R<()> {
+        let staged = self.staged.lock().take();
+        let active = match staged {
+            Some((position, digest, active)) if position == at && digest == sum(image) => active,
+            _ => self.load(at, image).await?,
+        };
+        *self.active.write() = active;
+        self.changes.send_replace(at.index);
+        Ok(())
+    }
+}

@@ -142,6 +142,27 @@ pub struct Published {
     pub through: BTreeMap<Uuid, u64>,
 }
 
+/// Immutable version of an object. Names are never recycled after a deletion grant.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct ObjectVersion {
+    pub owner: Uuid,
+    pub path: String,
+    pub digest: [u8; 32],
+    pub bytes: u64,
+}
+impl ObjectVersion {
+    pub fn check(&self, data: &[u8]) -> DbResult<()> {
+        if data.len() as u64 != self.bytes || <[u8; 32]>::from(Sha256::digest(data)) != self.digest
+        {
+            return Err(DbError::Corruption(format!(
+                "object verification failed for {}",
+                self.path
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn invalid(reason: impl Into<String>) -> DbError {
     DbError::SemanticError(reason.into())
 }

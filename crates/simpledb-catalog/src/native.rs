@@ -1,5 +1,7 @@
 //! Deterministic Meta-Raft commands. No network access, local leases or wall clock on apply.
+pub mod objects;
 use async_trait::async_trait;
+use objects::{ObjectAction, ObjectState, Objects};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use simpledb_common::{
@@ -81,24 +83,29 @@ impl Directory {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaCommand {
     Bootstrap { id: Uuid, digest: [u8; 32] },
+    Object(ObjectAction),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaQuery {
     Directory,
+    Object(String),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaReply {
     Directory(Box<Directory>),
+    Object(Option<ObjectState>),
     Pending,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
     pub layout: Directory,
+    pub objects: Objects,
 }
 impl Image {
     fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match q {
             MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
+            MetaQuery::Object(path) => Ok(MetaReply::Object(self.objects.get(path).cloned())),
         }
     }
 }
@@ -133,8 +140,19 @@ impl MetaMachine {
                 }
                 let state = guard.get_or_insert_with(|| Image {
                     layout: Directory::initial(&self.spec, at),
+                    objects: Objects::default(),
                 });
                 state.query(&MetaQuery::Directory)
+            }
+            MetaCommand::Object(op) => {
+                let state = guard
+                    .as_mut()
+                    .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
+                Ok(MetaReply::Object(Some(state.objects.apply(
+                    &state.layout,
+                    at,
+                    op,
+                )?)))
             }
         }
     }
@@ -163,15 +181,23 @@ impl StateMachine for MetaMachine {
         }
         Ok(Some(bincode::serialize(&(at, &*image)).map_err(bad)?))
     }
+    async fn stage(&self, at: Position, bytes: &[u8]) -> DbResult<()> {
+        self.checked_image(at, bytes).map(drop)
+    }
     async fn restore(&self, at: Position, bytes: &[u8]) -> DbResult<()> {
+        *self.image.write() = Some(self.checked_image(at, bytes)?);
+        Ok(())
+    }
+}
+impl MetaMachine {
+    fn checked_image(&self, at: Position, bytes: &[u8]) -> DbResult<Image> {
         let (pos, image): (Position, Option<Image>) = bincode::deserialize(bytes).map_err(bad)?;
         let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
         image.layout.validate(&self.spec)?;
         if !self.valid_position(at) || pos != at || image.layout.initialized.index > at.index {
             return Err(bad("incorrect Meta checkpoint position"));
         }
-        *self.image.write() = Some(image);
-        Ok(())
+        Ok(image)
     }
 }
 

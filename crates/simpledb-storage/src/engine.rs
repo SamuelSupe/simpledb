@@ -1906,12 +1906,17 @@ def_fns! {
     }
 }
 macro_rules! run_read {
+    (native, $s:expr, $ts:expr, $op:expr) => {{ $s.ensure_visible($ts)?; let out = $op.await?; $s.ensure_visible($ts)?; Ok(out) }};
     (primary, $s:expr, $_ts:expr, $op:expr) => {{ $s.inner.check_unfenced()?; let out = $op.await?; $s.inner.check_unfenced()?; Ok(out) }};
     (replica, $s:expr, $ts:expr, $op:expr) => {
         match $op.await { Err(E::Storage(_)) if $ts >= $s.min_retained_gc_ts() => { let _ = $s.sync_once().await; $op.await } other => other }
     };
 }
 macro_rules! mode_bool {
+    (native, ro) => { true }; (native, mem, $s:expr, $ts:expr) => { $s.ensure_visible($ts).is_ok() };
+    (native, value, $s:expr, $i:expr) => { if $i == A_VIS { $s.limit() } else { $s.lsm_core().get_a($i) } };
+    ($mode:ident, value, $s:expr, $i:expr) => { $s.lsm_core().get_a($i) };
+    ($mode:ident, mem, $s:expr, $ts:expr) => { mode_bool!($mode, mem, $s) };
     (primary, ro) => { false }; (replica, ro) => { true }; (primary, mem, $s:expr) => { !$s.is_fenced() }; (replica, mem, $_s:expr) => { true };
 }
 macro_rules! impl_storage_engine {
@@ -1929,7 +1934,7 @@ macro_rules! impl_storage_engine {
         #[async_trait]
         impl StorageEngine for $ty {
             fn is_read_only(&self) -> bool { mode_bool!($mode, ro) }
-            $(fn $ag(&self) -> u64 { self.lsm_core().get_a($ai) })*
+            $(fn $ag(&self) -> u64 { mode_bool!($mode, value, self, $ai) })*
             fn tenant_catalog_meta(&self, tid: Tid) -> (u64, Lsn) { self.lsm_core().tenant_catalog_meta(tid) }
             fn min_retained_gc_ts(&self) -> Lsn { self.lsm_core().state.read().2.min_retained_gc_ts }
             fn approx_range_entries(&self, s: &[u8], e: &[u8]) -> u64 { self.lsm_core().approx_range_entries(s, e) }
@@ -1962,13 +1967,13 @@ macro_rules! impl_storage_engine {
                 true
             }
             fn try_count_memtable_sorted(&self, sk: &[&[u8]], ts: Lsn) -> Option<u64> {
-                if !mode_bool!($mode, mem, self) { return None; }
-                let res = self.lsm_core().try_count_memtable_sorted(sk, ts)?; mode_bool!($mode, mem, self).then_some(res)
+                if !mode_bool!($mode, mem, self, ts) { return None; }
+                let res = self.lsm_core().try_count_memtable_sorted(sk, ts)?; mode_bool!($mode, mem, self, ts).then_some(res)
             }
             fn try_visit_memtable_puts(&self, s: &[u8], e: &[u8], ts: Lsn, f: &mut dyn FnMut(&[u8], &B) -> R<bool>) -> Option<R<()>> {
-                if !mode_bool!($mode, mem, self) { return None; }
+                if !mode_bool!($mode, mem, self, ts) { return None; }
                 let res = self.lsm_core().try_visit_memtable_puts(s, e, ts, f)?;
-                if res.is_ok() && !mode_bool!($mode, mem, self) { return Some(Err(E::WriterFenced)); }
+                if res.is_ok() && !mode_bool!($mode, mem, self, ts) { return Some(Err(E::WriterFenced)); }
                 Some(res)
             }
             async fn get_raw_with_ts(&self, k: &[u8], ts: Lsn) -> R<Option<(Lsn, B)>> {
@@ -1997,14 +2002,14 @@ macro_rules! impl_storage_engine {
                 else { run_read!($mode, self, ts, self.lsm_core().scan_limit(s, e, ts, l)) }
             }
             async fn scan_changes_since(&self, s: &[u8], e: &[u8], a: Lsn, u: Lsn) -> R<Vec<(B, Option<B>)>> {
-                run_read!($mode, self, a.min(u), async {
+                run_read!($mode, self, change_check_bound!($mode, a, u), async {
                     let mut out = Vec::new(); self.lsm_core().visit_entries((s, e, Some(a), u), |uk, v| {
                         out.push((B::copy_from_slice(uk), pick!(let Ev::Put(b) = v => Some(b.clone()) ; None))); Ok(true)
                     }).await?; Ok(out)
                 })
             }
             async fn scan_changes_since_page(&self, start: &[u8], end: &[u8], after: Lsn, up_to: Lsn, max_rows: usize, max_bytes: usize) -> R<(Vec<(B, Option<B>)>, bool)> {
-                ret_if!(start >= end || after >= up_to || max_rows == 0, Ok((Vec::new(), false))); run_read!($mode, self, after.min(up_to), async {
+                ret_if!(start >= end || after >= up_to || max_rows == 0, Ok((Vec::new(), false))); run_read!($mode, self, change_check_bound!($mode, after, up_to), async {
                     let (mut out, mut used, mut has_more) = (Vec::with_capacity(max_rows.min(1024)), 0usize, false);
                     self.lsm_core().visit_entries((start, end, Some(after), up_to), |uk, v| {
                         let vlen = pick!(let Ev::Put(b) = v => b.len() ; 0); let eb = uk.len().saturating_add(vlen).saturating_add(64);
@@ -2018,6 +2023,11 @@ macro_rules! impl_storage_engine {
         }
     };
 }
+macro_rules! change_check_bound {
+    (native, $a:expr, $b:expr) => { $b };
+    ($mode:ident, $a:expr, $b:expr) => { $a.min($b) };
+}
+pub mod native;
 impl_storage_engine! {
     PrimaryStorage, primary, inner.core, {
         fn durable_lsn(&self) -> Lsn { self.inner.p(P_DUR_LSN) }

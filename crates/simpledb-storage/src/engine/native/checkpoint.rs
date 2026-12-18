@@ -1,0 +1,187 @@
+use super::*;
+use bincode::Options;
+
+const MAGIC: &[u8; 4] = b"DLS1";
+const MAX: usize = 128 << 20;
+#[derive(Serialize, Deserialize)]
+struct Table {
+    seq: u64,
+    ms: u64,
+    rows: Vec<(B, Option<B>)>,
+}
+impl Table {
+    fn capture(m: &MemTable) -> Self {
+        Self {
+            seq: m.max_wal_seq(),
+            ms: m.max_commit_ms(),
+            rows: m
+                .internal_entries()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        match v {
+                            Ev::Put(v) => Some(v),
+                            Ev::Delete => None,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+    fn restore(self, cfg: &StorageConfig, low: u64, high: u64) -> R<Arc<MemTable>> {
+        let m = Arc::new(MemTable::for_storage(cfg));
+        for (ik, value) in self.rows {
+            let (key, ts) = decode_mvcc_key(&ik)?;
+            if ts <= low || ts > high {
+                return Err(cor("snapshot MVCC version outside tail"));
+            }
+            m.insert(key, ts, value.map(Ev::Put).unwrap_or(Ev::Delete), self.seq);
+        }
+        m.record_commit_ms(self.ms);
+        Ok(m)
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Image {
+    at: Position,
+    identity: Identity,
+    digest: [u8; 32],
+    manifest: B,
+    state: State,
+    active: Table,
+    frozen: Vec<Table>,
+}
+
+impl DataMachine {
+    /// Return a portable base or refuse compaction until every consumer has caught up.
+    pub fn export(&self, at: Position, truncate: bool) -> R<Option<Vec<u8>>> {
+        let a = self.active.read();
+        let cur = &a.state.cursor;
+        if at.group != self.group.uuid
+            || cur.initialized.is_none()
+            || cur.last_changed > at.index
+            || (truncate && (cur.protected_index < cur.last_changed || !a.state.pending.is_empty()))
+        {
+            return Ok(None);
+        }
+        let g = a.core.state.read();
+        if g.all_mems().map(|m| m.approx_size()).sum::<usize>() > MAX {
+            return Ok(None);
+        }
+        let image = Image {
+            at,
+            identity: self.identity,
+            digest: self.digest,
+            manifest: g.2.encode()?,
+            state: a.state.clone(),
+            active: Table::capture(&g.0),
+            frozen: g.1.iter().map(|m| Table::capture(m)).collect(),
+        };
+        drop(g);
+        drop(a);
+        let raw = bincode::serialize(&image).map_err(int_err)?;
+        if raw.len() > MAX {
+            return Ok(None);
+        }
+        let packed = lz4_flex::compress_prepend_size(&raw);
+        if packed.len() > 60 << 20 {
+            return Ok(None);
+        }
+        let mut result = Vec::with_capacity(36 + packed.len());
+        result.extend(MAGIC);
+        result.extend(sum(&packed));
+        result.extend(packed);
+        Ok(Some(result))
+    }
+
+    pub(super) async fn load(&self, at: Position, bytes: &[u8]) -> R<Active> {
+        if bytes.len() < 40
+            || &bytes[..4] != MAGIC
+            || sum(&bytes[36..]) != bytes[4..36]
+            || u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize > MAX
+        {
+            return Err(cor("damaged LS image"));
+        }
+        let raw = lz4_flex::decompress_size_prepended(&bytes[36..]).map_err(cor)?;
+        let image: Image = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX as u64)
+            .deserialize(&raw)
+            .map_err(cor)?;
+        let cur = &image.state.cursor;
+        let m = Mf::decode(&image.manifest)?;
+        if image.at != at
+            || at.group != self.group.uuid
+            || image.identity != self.identity
+            || image.digest != self.digest
+            || cur
+                .initialized
+                .is_none_or(|p| p.group != at.group || p.index > at.index)
+            || cur.last_changed > at.index
+            || cur.protected_index > at.index
+            || cur.visible_lsn > cur.lsn
+            || cur.visible_ts > cur.timestamp
+            || cur.protected_lsn > cur.visible_lsn
+            || m.manifest_id != cur.manifest
+            || m.last_flushed_wal_seq > cur.visible_lsn
+            || m.last_flushed_ts > cur.visible_ts
+        {
+            return Err(cor("snapshot position, version or identity mismatch"));
+        }
+        let old = self.active.read().core.clone();
+        let cfg = old.cfg.clone();
+        let store = old.store.clone();
+        let mut count = 0;
+        for sst in m.l0_ssts.iter().chain(m.levels.iter().flatten()) {
+            let v = image
+                .state
+                .objects
+                .get(&sst.path)
+                .ok_or_else(|| cor("missing object checksum"))?;
+            if v.path != sst.path
+                || v.bytes != sst.file_size
+                || v.owner != self.group.uuid
+                || !v.path.starts_with(&self.prefix())
+            {
+                return Err(cor("invalid object reference"));
+            }
+            let bytes = store
+                .get(&sst.path)
+                .await?
+                .ok_or_else(|| cor("missing checkpoint SST"))?;
+            v.check(&bytes)?;
+            count += 1;
+        }
+        if count != image.state.objects.len() {
+            return Err(cor("orphan checkpoint reference"));
+        }
+        let mut frozen = VecDeque::new();
+        let (mut low, mut lsn) = (m.last_flushed_ts, m.last_flushed_wal_seq);
+        for f in image.frozen {
+            let table = f.restore(&cfg, low, cur.visible_ts)?;
+            if table.is_empty() || table.max_wal_seq() <= lsn {
+                return Err(cor("invalid frozen sequence"));
+            }
+            low = table.max_ts();
+            lsn = table.max_wal_seq();
+            frozen.push_back(table);
+        }
+        let mem = image.active.restore(&cfg, low, cur.visible_ts)?;
+        if mem.max_ts().max(low) != cur.visible_ts || mem.max_wal_seq().max(lsn) != cur.visible_lsn
+        {
+            return Err(cor("incomplete snapshot tail"));
+        }
+        let core = Arc::new(
+            LsmCore::open_with_cache(cfg, store, mem, m, cur.visible_ts, Some(old.cache.clone()))
+                .await?,
+        );
+        if !frozen.is_empty() {
+            core.state.write().1 = frozen;
+            core.hydrate_locks_from_lsm(cur.visible_ts).await?;
+        }
+        Ok(Active {
+            core,
+            state: image.state,
+        })
+    }
+}

@@ -39,3 +39,11 @@ simpledb cluster native-status --file "$SPEC" --node-id "$NODE" --peer-key "$KEY
 首次建群显式指定 `--bootstrap`。原盘重启去掉此参数。初始化期间可用相同清单续做。进程独占持久目录，`store.json` 绑定清单摘要、节点、卷和已经建立的组。禁止复制目录克隆投票权。发现错卷、日志缺失或集群身份不匹配时，保留故障卷并检查其余副本。状态接口显示真实选举和应用进度，内部 `/live` 只说明本机监听器可响应。`meta_initialized` 是本地观测，非 M 节点通过内部 RPC 和 Leader 的 ReadIndex 查询目录。
 
 回环环境可使用 HTTP。其他内部地址必须全部使用 HTTPS，并在两个命令上附加 `--peer-tls /run/secrets/peer.json`。该文件包含 `cert_path`、`key_path`、`client_ca_path`，分别指向节点证书、私钥和 CA 的 PEM 文件。证书需支持双向 TLS，并匹配清单中的服务地址。需要单独指定监听地址时使用 `--internal-bind`。
+
+## 数据组与恢复边界
+
+每个 D 使用 M 已确认的初始布局建群。已经绑盘的 D 可以不经 M 重新授权而恢复自己的日志和心跳。`cluster native-status` 的 `groups` 列出各组实际任期、Leader、稳定位置、提交和应用位置。`streams` 的 `lsn` 是业务写序号，`visible_lsn` 是已对读视图发布的位置，`protected_lsn` 是已获恢复证明的位置。持久化队列不返回 SQL 成功。
+
+内部单批写入核对组、任期、租户、路由、Schema、轮次、时间戳和预期序号，重试保留原请求身份及输入。状态机复用 LSM 读路径。只有已提交的数据进入应用，Strict 的待发布变更单独留存。刷表先由 D 冻结同一段 MemTable，Leader 在事件循环外登记引用、上传和读回校验，再由全组按父版本安装 Manifest。检查点使用 Manifest 的完整编码，保存去重、MVCC 尾部和未刷表内容。未覆盖的日志会阻止截断。接收快照时先验证对象及摘要，完成后再切换状态。M 对每个对象版本串行处理 Pin、释放、撤销、各副本排空证明和删除许可，许可一经提交就不能再次引用同名文件。
+
+`cargo test --locked -p simpledb-server --no-default-features --test native_cluster` 验证四个融合实例的远程目录和 D 访问、独立切主、原请求查证、重试去重、未覆盖日志保护和原盘恢复。`cargo test --locked -p simpledb-storage --no-default-features --lib engine::native::` 验证不同可见性、刷表和损坏快照拒绝。

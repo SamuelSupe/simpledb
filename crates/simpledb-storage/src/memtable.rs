@@ -32,6 +32,7 @@ impl MemTable {
         pub fn max_commit_ms(&self) -> u64 { self.4[2].load(RLX) }
         pub(crate) fn record_commit_ms(&self, ms: u64) { self.4[2].fetch_max(ms, RLX); }
         pub fn is_empty(&self) -> bool { self.0.is_empty() }
+        pub(crate) fn entry_count(&self) -> usize { self.0.len() }
         pub fn cursor_range(self: Arc<Self>, s: &[u8], e: &[u8]) -> MemCursor { MemCursor(self, Bound::Included(Ik::new(s, u64::MAX)), Some(Ik::new(e, u64::MAX)), VecDeque::new(), s >= e) }
         pub fn cursor_all(self: Arc<Self>) -> MemCursor { let d = self.is_empty(); MemCursor(self, Bound::Unbounded, None, VecDeque::new(), d) }
         pub fn cursor_range_rev(self: Arc<Self>, s: &[u8], e: &[u8], ts: Lsn) -> MemRevCursor { MemRevCursor(self, B::copy_from_slice(s), B::copy_from_slice(e), ts, VecDeque::new(), s >= e) }
