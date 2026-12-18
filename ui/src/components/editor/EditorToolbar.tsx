@@ -1,3 +1,4 @@
+import type { Lsn } from '../../api/types';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
@@ -18,7 +19,7 @@ interface EditorToolbarProps {
   placeholderCount: number;
   paramsOpen: boolean;
   inTransaction: boolean;
-  asOfLsn?: number;
+  asOfLsn?: Lsn;
   onRunActive: () => void;
   onRunAllBatch: () => void;
   onRunAllTxBatch: () => void;

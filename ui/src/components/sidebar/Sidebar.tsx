@@ -1,3 +1,4 @@
+import type { Lsn } from '../../api/types';
 import React, { useState } from 'react';
 import { Bookmark, Database, History } from 'lucide-react';
 import type { QueryHistoryEntry, SchemaResponse, SqlSnippet } from '../../api/types';
@@ -12,7 +13,7 @@ interface SidebarProps {
   schema: SchemaResponse | null;
   schemaLoading: boolean;
   schemaError: { message: string; isAuth: boolean } | null;
-  asOfLsn?: number;
+  asOfLsn?: Lsn;
   activeTxId?: string;
   history: QueryHistoryEntry[];
   snippets: SqlSnippet[];

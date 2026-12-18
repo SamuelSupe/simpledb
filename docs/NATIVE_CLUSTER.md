@@ -139,3 +139,23 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 | 查询 | Q12 | Q13 | Q14 | Q15 | Q16 | Q17 | Q18 | Q19 | Q20 | Q21 | Q22 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 时间 | 1.993 | 1.037 | 8.953 | 8.579 | 0.792 | 1.095 | 1.802 | 1.075 | 1.525 | 1.923 | 2.429 |
+
+## 客户端身份绑定与查证
+
+通过受信 HTTP 入口发现 `GET /v1/identity`。业务请求及响应绑定 `X-DB-Cluster-UUID` 和 `X-DB-Generation`。单机 SDK 构造方式保持不变，原生集群显式使用下列入口。
+
+| 客户端 | 新建原生会话 | 查证方法 |
+| --- | --- | --- |
+| Rust | `SimpleDbClient::builder(url).build_native().await?` | `lookup_receipt` |
+| Go | `NewNativeClient(ctx, cfg)` | `LookupReceipt` |
+| Java | `SimpleDbClient.nativeClient(opts)` | `lookupReceipt` |
+| Python | `SimpleDbClient.native(url)` | `lookup_receipt` |
+| TypeScript | `await SimpleDbClient.native({ url })` | `lookupReceipt` |
+| CLI | `simpledb-cli exec --native --url "$URL" 'SELECT 1'` | 保留错误中的来源身份和键，使用 SDK 或 HTTP 查证 |
+| Studio | 打开 `/ui/` 后自动发现 | 停用页保留待查证的请求键。记录后点「重新连接」 |
+
+1. 同代切主可用原请求键重试。换代、响应身份缺失或不一致时立即停用绑定，丢弃迟到响应，停止流式输出和事务重试。显式创建新客户端，再认证并重新建立事务。旧连接的派生会话也已失效。编辑器可保留 SQL 文本，重连不会自动执行。
+2. 应用在提交前记录来源身份、租户、原主体、请求键、作用域和请求摘要。新会话用**新代请求头**及原主体凭据发送 `POST /v1/recovery/lookup`，正文为 `{"source":{"cluster_uuid":"…","generation":1},"scope":"tx_commit","key":"…","digest":"…"}`。`digest` 为服务端规范请求的 UTF-8 紧凑 JSON 的 SHA-256 十六进制串。`tx_commit` 使用带 JSON 引号的原事务 ID，普通 `query` 使用 `[sql,params,database,async_ddl]`，可参考 [HTTP 测试](../crates/simpledb-bin/tests/native_cluster.py)。
+3. `found` 带有 `source_lsn` 与原结果，不推进新水位。`unknown` 必须核账，禁止据此自动补写。摘要不符拒绝。5.10 只在模拟端点验证跨代结果，整簇恢复时的真实来源验证见 5.13。
+
+**换代测试**　从项目根目录运行 `python3 sdks/native_contract.py cargo test -p simpledb-sdk --test native_generation -- --ignored`。再用 `SIMPLEDB_TEST_RETRY=1` 复测。两种场景先检查同代 503 后重试键相同，再分别测试显式 409 和重试前发现新代。测试端点让旧查询在新客户端连接后才完成，同时检查旧流、事务回滚、结果查证和超过 2⁵³ 的水位。五套 SDK 均通过两种场景。Chrome 测试用两套独立三进程实例切换同一入口，临时代理注入提交 409 时，页面展示的待查证键与原始请求一致。

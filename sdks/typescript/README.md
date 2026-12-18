@@ -2,6 +2,10 @@
 
 Zero-dependency HTTP/JSON OLTP client using standard Web `fetch` and `crypto.randomUUID()`. Works out of the box in **Node 22/24+**, **Deno**, **Bun**, and **Cloudflare Workers**.
 
+## Native Multi-Raft
+
+Use `await SimpleDbClient.native({ url })` to discover and bind the cluster before the first operation. On `GenerationMismatch`, stop using all sessions derived from that client, including open streams and transactions. Reconnect explicitly with a fresh client. Keep the source identity and idempotency key for ambiguous writes. Use `lookupReceipt(source, scope, key, digest)` to check a [receipt](../../docs/NATIVE_CLUSTER.md) without advancing the new session's watermark. An unknown outcome requires reconciliation before resubmission.
+
 ## Features
 - **Automatic Causal RYW (`X-DB-Min-LSN`)**: tracks `lastLsn` per session and transparently sends `X-DB-Min-LSN` on reads so read replicas never serve stale writes.
 - **Automatic Idempotency & Retry**: generates UUID v4 `Idempotency-Key` headers for writes/commits and retries retryable errors (`409`, `429`, `503`) with exponential backoff.

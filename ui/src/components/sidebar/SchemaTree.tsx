@@ -1,3 +1,4 @@
+import type { Lsn } from '../../api/types';
 import React, { useState } from 'react';
 import {
   Check,
@@ -26,7 +27,7 @@ interface SchemaTreeProps {
   schema: SchemaResponse | null;
   loading: boolean;
   error: { message: string; isAuth: boolean } | null;
-  asOfLsn?: number;
+  asOfLsn?: Lsn;
   activeTxId?: string;
   onRefresh: () => void;
   onInsertText: (text: string) => void;

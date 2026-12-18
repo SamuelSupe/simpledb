@@ -2,6 +2,10 @@
 
 Zero-dependency Go 1.22+ HTTP/2 & mTLS client for SimpleDB.
 
+## Native Multi-Raft
+
+Use `NewNativeClient(ctx, cfg)` to discover and bind the cluster before the first operation. On `*GenerationMismatch`, stop using all sessions derived from that client, including open streams and transactions. Reconnect explicitly with a fresh client. Keep the source identity and idempotency key for ambiguous writes. Use `LookupReceipt(ctx, source, scope, key, digest)` to check a [receipt](../../docs/NATIVE_CLUSTER.md) without advancing the new session's watermark. An unknown outcome requires reconciliation before resubmission.
+
 ## Features
 - Native HTTP/2 connection pooling & TLS 1.3 / mTLS (`CACertPath`, `ClientCertPath`, `ClientKeyPath`)
 - Automatic Read-Your-Writes `X-DB-Min-LSN` tracking (`atomic.Uint64`)

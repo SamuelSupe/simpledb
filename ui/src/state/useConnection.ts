@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { StudioSession, maxLsn } from '../api/session';
+import type { Lsn } from '../api/types';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fetchAuthMe, fetchHealth, fetchOidcConfig, fetchSchema, SimpleDbApiError } from '../api/client';
 import type { AuthMeResponse, ConnectionProfile, HealthInfo, OidcPublicConfig, SchemaResponse } from '../api/types';
 import { consumeOidcCallback, startOidcLogin } from '../utils/oidc';
@@ -59,7 +61,7 @@ function saveProfiles(profiles: ConnectionProfile[]): void {
   }
 }
 
-export function useConnection(activeTxId?: string) {
+export function useConnection(schemaTx?: { id: string; session: string }) {
   const [profiles, setProfiles] = useState<ConnectionProfile[]>(loadProfiles);
   const [activeProfileId, setActiveProfileId] = useState<string>(() => {
     try {
@@ -69,7 +71,11 @@ export function useConnection(activeTxId?: string) {
     }
   });
 
-  const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
+  const profile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0];
+  const session = useMemo(() => new StudioSession(), [profile.id, profile.baseUrl, profile.tenant, profile.apiKey]);
+  const failure = useSyncExternalStore(session.subscribe, session.failure);
+  const activeProfile = useMemo(() => session.attach(profile), [profile, session]);
+  const activeTxId = schemaTx?.session === session.id ? schemaTx.id : undefined;
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthStatus, setHealthStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting');
@@ -79,9 +85,23 @@ export function useConnection(activeTxId?: string) {
   const [schema, setSchema] = useState<SchemaResponse | null>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaError, setSchemaError] = useState<{ message: string; isAuth: boolean } | null>(null);
-  const [asOfLsn, setAsOfLsn] = useState<number | undefined>(undefined);
-  const [minLsn, setMinLsn] = useState<number>(0);
+  const [asOfLsn, setAsOfLsn] = useState<Lsn | undefined>(undefined);
+  const [minLsn, setMinLsn] = useState<Lsn>(0);
 
+  const [owner, setOwner] = useState(session);
+  if (owner !== session) {
+    setOwner(session);
+    setMinLsn(0);
+    setAsOfLsn(undefined);
+    setSchema(null);
+    setAuthMe(null);
+    setHealth(null);
+  }
+  const previous = useRef(session);
+  useEffect(() => {
+    if (previous.current !== session) previous.current.lifetime.abort();
+    previous.current = session;
+  }, [session]);
   const profileRef = useRef(activeProfile);
   profileRef.current = activeProfile;
 
@@ -125,17 +145,19 @@ export function useConnection(activeTxId?: string) {
   const refreshHealth = useCallback(async () => {
     try {
       const info = await fetchHealth(profileRef.current);
+      session.check();
       setHealth(info);
       setHealthStatus('connected');
       return info;
     } catch {
+      if (session.lifetime.signal.aborted) return null;
       setHealthStatus('disconnected');
       return null;
     }
-  }, []);
+  }, [session]);
 
   const refreshSchema = useCallback(
-    async (opts?: { database?: string; minLsnOverride?: number; asOfOverride?: number | null; txIdOverride?: string | null }) => {
+    async (opts?: { database?: string; minLsnOverride?: Lsn; asOfOverride?: Lsn | null; txIdOverride?: string | null }) => {
       setSchemaLoading(true);
       setSchemaError(null);
       const prof = profileRef.current;
@@ -147,14 +169,16 @@ export function useConnection(activeTxId?: string) {
         const { data } = await fetchSchema(prof, {
           database: targetDb,
           asOfLsn: effAsOf,
-          minLsn: effMin > 0 ? effMin : undefined,
+          minLsn: BigInt(effMin) > 0n ? effMin : undefined,
           txId: effTx,
         });
+        session.check();
         setSchema(data);
-        if (data.lsn > 0) {
-          setHealth((prev) => (prev ? { ...prev, visible_lsn: Math.max(prev.visible_lsn, data.lsn) } : prev));
+        if (BigInt(data.lsn) > 0n) {
+          setHealth((prev) => (prev ? { ...prev, visible_lsn: maxLsn(prev.visible_lsn, data.lsn) } : prev));
         }
       } catch (err) {
+        if (session.lifetime.signal.aborted) return;
         if (err instanceof SimpleDbApiError) {
           // If saved database no longer exists, gracefully fall back to default
           if (err.code === 1049 && targetDb !== 'default') {
@@ -172,17 +196,11 @@ export function useConnection(activeTxId?: string) {
           });
         }
       } finally {
-        setSchemaLoading(false);
+        if (!session.lifetime.signal.aborted) setSchemaLoading(false);
       }
     },
-    [asOfLsn, activeTxId, minLsn, updateActiveProfile],
+    [asOfLsn, activeTxId, minLsn, updateActiveProfile, session],
   );
-
-  // Reset cluster-scoped LSN cursors when switching connection profile or endpoint
-  useEffect(() => {
-    setMinLsn(0);
-    setAsOfLsn(undefined);
-  }, [activeProfile.id, activeProfile.baseUrl]);
 
   // Consume OIDC PKCE callback (?code=...&state=...) on initial load
   useEffect(() => {
@@ -227,10 +245,10 @@ export function useConnection(activeTxId?: string) {
   useEffect(() => {
     const ac = new AbortController();
     fetchAuthMe(profileRef.current, ac.signal)
-      .then((me) => setAuthMe(me))
-      .catch(() => setAuthMe(null));
+      .then((me) => { if (!ac.signal.aborted) setAuthMe(me); })
+      .catch(() => { if (!ac.signal.aborted) setAuthMe(null); });
     return () => ac.abort();
-  }, [activeProfile.baseUrl, activeProfile.tenant, activeProfile.apiKey]);
+  }, [session]);
 
   const startSsoLogin = useCallback(async (profileOverride?: ConnectionProfile) => {
     const target = profileOverride ?? profileRef.current;
@@ -270,14 +288,16 @@ export function useConnection(activeTxId?: string) {
     refreshSchema,
   ]);
 
-  const observeWriteLsn = useCallback((lsn: number) => {
-    if (lsn > 0) {
-      setMinLsn((prev) => Math.max(prev, lsn));
-      setHealth((prev) => (prev ? { ...prev, visible_lsn: Math.max(prev.visible_lsn, lsn) } : prev));
+  const observeWriteLsn = useCallback((lsn: Lsn) => {
+    if (!session.lifetime.signal.aborted && BigInt(lsn) > 0n) {
+      setMinLsn((prev) => maxLsn(prev, lsn));
+      setHealth((prev) => (prev ? { ...prev, visible_lsn: maxLsn(prev.visible_lsn, lsn) } : prev));
     }
-  }, []);
+  }, [session]);
 
   return {
+    failure,
+    sessionId: session.id,
     profiles,
     activeProfile,
     setActiveProfileId,

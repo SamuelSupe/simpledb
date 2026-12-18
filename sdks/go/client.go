@@ -157,6 +157,7 @@ func (e *Error) Error() string {
 }
 
 type Client struct {
+	binding      *generationBinding
 	baseURL      string
 	cfg          Config
 	httpClient   *http.Client
@@ -236,10 +237,14 @@ func NewClient(cfg Config) (*Client, error) {
 		streamHC = &sc
 	}
 
+	client := *hc
+	client.CheckRedirect = noRedirect
+	streamHC.CheckRedirect = noRedirect
 	return &Client{
+		binding:      newBinding(),
 		baseURL:      strings.TrimRight(cfg.URL, "/"),
 		cfg:          cfg,
-		httpClient:   hc,
+		httpClient:   &client,
 		streamClient: streamHC,
 	}, nil
 }
@@ -261,6 +266,11 @@ func observeMax(counter *atomic.Uint64, lsn uint64) {
 }
 
 func (c *Client) observeBodyLSN(h http.Header, value uint64) {
+	c.binding.mu.Lock()
+	defer c.binding.mu.Unlock()
+	if c.binding.lifetime.Err() != nil {
+		return
+	}
 	if h.Get("X-DB-Global-Ts") == "" && h.Get("X-DB-Catalog-Version") == "" {
 		c.observeLSN(value)
 	}
@@ -567,6 +577,8 @@ func normalizePayload(v any) any {
 }
 
 func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload any, opts *QueryOptions, idem string, txID string, allowRetry bool) ([]byte, http.Header, error) {
+	ctx, cancel := c.sessionContext(ctx)
+	defer cancel()
 	var bodyBytes []byte
 	var err error
 	if payload != nil {
@@ -597,6 +609,11 @@ func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload 
 			case <-time.After(backoff):
 			}
 		}
+		if attempt > 0 {
+			if err := c.verifyRetry(ctx, idem); err != nil {
+				return nil, nil, err
+			}
+		}
 		var reader io.Reader
 		if bodyBytes != nil {
 			reader = bytes.NewReader(bodyBytes)
@@ -616,8 +633,15 @@ func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload 
 		}
 		c.applyHeaders(req, db, dur, rp, minLSN, asOfLSN, idem, asyncDDL, tp, txID)
 
-		resp, err := c.httpClient.Do(req)
+		if path == receiptPath {
+			req.Header.Del("X-DB-Min-LSN")
+			req.Header.Del("X-DB-Min-Global-Ts")
+		}
+		resp, err := c.send(c.httpClient, req, idem)
 		if err != nil {
+			if errors.Is(err, ErrGenerationMismatch) {
+				return nil, nil, err
+			}
 			lastErr = err
 			if attempt+1 < maxAttempts {
 				continue
@@ -626,17 +650,16 @@ func (c *Client) doJSONWithTx(ctx context.Context, method, path string, payload 
 		}
 		raw, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
+		if err := c.checkResponse(resp.StatusCode, raw, idem); err != nil {
+			return nil, nil, err
+		}
 		if readErr != nil {
 			lastErr = readErr
 			continue
 		}
-		if global := resp.Header.Get("X-DB-Global-Ts"); global != "" {
-			if ts, e := strconv.ParseUint(global, 10, 64); e == nil {
-				observeMax(&c.lastGlobalTS, ts)
-			}
-		} else if lsnStr := resp.Header.Get("X-DB-LSN"); lsnStr != "" && resp.Header.Get("X-DB-Catalog-Version") == "" {
-			if v, perr := strconv.ParseUint(lsnStr, 10, 64); perr == nil {
-				c.observeLSN(v)
+		if path != receiptPath {
+			if err := c.observeHeaders(resp.Header, idem); err != nil {
+				return nil, nil, err
 			}
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -838,6 +861,8 @@ func (c *Client) TxBatch(ctx context.Context, statements []Statement, txOpts *Tx
 
 // QueryStream executes a query over `/v1/query/stream` and streams NDJSON rows to `onRow`.
 func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts *QueryOptions, onRow func(row []any) error) (*StreamHeader, error) {
+	ctx, cancel := c.sessionContext(ctx)
+	defer cancel()
 	if params == nil {
 		params = []any{}
 	}
@@ -863,20 +888,29 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 	}
 	c.applyHeaders(req, db, dur, rp, minLSN, asOfLSN, "", false, tp, "")
 
-	resp, err := c.streamClient.Do(req)
+	resp, err := c.send(c.streamClient, req, "")
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(resp.Body)
+		if e := c.checkResponse(resp.StatusCode, raw, ""); e != nil {
+			return nil, e
+		}
 		return nil, parseAPIError(resp.StatusCode, raw)
 	}
 
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	readLine := func() ([]byte, error) {
 		for {
+			if e := c.ensureCurrent(""); e != nil {
+				return nil, e
+			}
 			raw, err := reader.ReadBytes('\n')
+			if e := c.ensureCurrent(""); e != nil {
+				return nil, e
+			}
 			if err != nil && !errors.Is(err, io.EOF) {
 				return nil, err
 			}
@@ -900,7 +934,10 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 	if err := json.Unmarshal(hdrLine, &hdr); err != nil {
 		return nil, err
 	}
-	c.observeLSN(hdr.LSN)
+	if err := c.observeHeaders(resp.Header, ""); err != nil {
+		return nil, err
+	}
+	c.observeBodyLSN(resp.Header, hdr.LSN)
 	for {
 		line, err := readLine()
 		if err != nil {
@@ -915,6 +952,9 @@ func (c *Client) QueryStream(ctx context.Context, sql string, params []any, opts
 		}
 		for i := range row {
 			row[i] = normalizeJSONValue(row[i])
+		}
+		if e := c.ensureCurrent(""); e != nil {
+			return &hdr, e
 		}
 		if err := onRow(row); err != nil {
 			return &hdr, err

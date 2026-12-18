@@ -1,6 +1,10 @@
 export const zh = {
   appName: 'SimpleDB Studio',
   appSubtitle: 'SQL 工作台',
+  generationChanged: '集群身份已变化',
+  generationReconnectHint: '旧会话已停止。请重新连接并认证，先查证未确认的写入，再决定是否重试。',
+  pendingRequestKeys: '待查证的请求键',
+  reconnect: '重新连接',
   connected: '已连接',
   disconnected: '未连接',
   connecting: '连接中...',

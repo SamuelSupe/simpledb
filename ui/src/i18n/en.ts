@@ -3,6 +3,10 @@ import type { I18nDict } from './zh';
 export const en: I18nDict = {
   appName: 'SimpleDB Studio',
   appSubtitle: 'SQL Workbench',
+  generationChanged: 'Cluster identity changed',
+  generationReconnectHint: 'This session has ended. Reconnect to authenticate again. Verify pending writes before resubmitting them.',
+  pendingRequestKeys: 'Pending request keys',
+  reconnect: 'Reconnect',
   connected: 'Connected',
   disconnected: 'Disconnected',
   connecting: 'Connecting...',

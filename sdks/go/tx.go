@@ -130,12 +130,22 @@ func (t *Tx) Commit(ctx context.Context) (uint64, error) {
 			case <-time.After(backoff):
 			}
 		}
+		if attempt > 0 {
+			if err := t.client.verifyRetry(ctx, idem); err != nil {
+				t.closed = true
+				return 0, err
+			}
+		}
 		b, hdr, err := t.client.doJSONWithTx(ctx, http.MethodPost, "/v1/tx/commit", body, opts, idem, t.txID, false)
 		if err == nil {
 			t.closed = true
 			headers = hdr
 			raw = b
 			break
+		}
+		if errors.Is(err, ErrGenerationMismatch) {
+			t.closed = true
+			return 0, err
 		}
 		var apiErr *Error
 		if errors.As(err, &apiErr) {

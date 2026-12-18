@@ -1,4 +1,7 @@
+import { isWriteOrDdl } from '../utils/sqlParser';
+import { boundFetch, checkResponse, parseLsn, parsePayload, readPayload } from './session';
 import type {
+  Lsn,
   ApiErrorBody,
   AuthMeResponse,
   BatchTxRequest,
@@ -44,8 +47,8 @@ export class SimpleDbApiError extends Error {
 export interface RequestOverrides {
   database?: string;
   txId?: string;
-  minLsn?: number;
-  asOfLsn?: number;
+  minLsn?: Lsn;
+  asOfLsn?: Lsn;
   durability?: Durability;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -55,7 +58,7 @@ export interface ResponseMeta {
   clientMs: number;
   traceId?: string;
   routedVia?: string;
-  lsn?: number;
+  lsn?: Lsn;
   nodeRole?: NodeRole;
 }
 
@@ -95,7 +98,7 @@ function buildHeaders(
   }
   if (opts.asOfLsn !== undefined) {
     headers['X-DB-As-Of-LSN'] = String(opts.asOfLsn);
-  } else if (opts.minLsn !== undefined && opts.minLsn > 0) {
+  } else if (opts.minLsn !== undefined && BigInt(opts.minLsn) > 0n) {
     headers['X-DB-Min-LSN'] = String(opts.minLsn);
   }
   const timeoutMs = opts.timeoutMs ?? profile.timeoutMs;
@@ -112,18 +115,20 @@ function parseMeta(resp: Response, startMs: number): ResponseMeta {
     clientMs: performance.now() - startMs,
     traceId: resp.headers.get('x-db-trace-id') ?? undefined,
     routedVia: resp.headers.get('x-db-routed-via') ?? undefined,
-    lsn: lsnHeader ? Number(lsnHeader) : undefined,
+    lsn: lsnHeader ? parseLsn(lsnHeader) : undefined,
     nodeRole: roleHeader ?? undefined,
   };
 }
 
 async function throwIfNotOk(resp: Response): Promise<void> {
+  checkResponse(resp);
   if (resp.ok) return;
   const traceId = resp.headers.get('x-db-trace-id') ?? undefined;
   const text = await resp.text().catch(() => '');
   try {
     const parsed = JSON.parse(text) as { error?: ApiErrorBody };
     if (parsed && parsed.error) {
+      checkResponse(resp, parsed.error.code);
       throw new SimpleDbApiError(parsed.error.message, {
         status: resp.status,
         code: parsed.error.code,
@@ -133,6 +138,7 @@ async function throwIfNotOk(resp: Response): Promise<void> {
       });
     }
   } catch (err) {
+    checkResponse(resp);
     if (err instanceof SimpleDbApiError) throw err;
   }
   throw new SimpleDbApiError(text || `HTTP ${resp.status} ${resp.statusText}`, {
@@ -145,19 +151,15 @@ export async function fetchHealth(
   profile: ConnectionProfile,
   signal?: AbortSignal,
 ): Promise<HealthInfo> {
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/health'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/health'), {
     method: 'GET',
     signal,
   });
   await throwIfNotOk(resp);
-  const raw = (await resp.json()) as Record<string, unknown>;
+  const raw = (await readPayload(resp)) as Record<string, unknown>;
   const role = (raw.role as NodeRole) || 'primary';
-  const visible_lsn =
-    typeof raw.visible_lsn === 'number'
-      ? raw.visible_lsn
-      : typeof raw.primary_lsn === 'number'
-        ? raw.primary_lsn
-        : 0;
+  const visible = raw.visible_lsn ?? raw.primary_lsn ?? 0;
+  const visible_lsn = parseLsn(String(visible));
   return {
     status: String(raw.status ?? 'ok'),
     role,
@@ -176,25 +178,25 @@ export async function fetchOidcConfig(
   profile: ConnectionProfile,
   signal?: AbortSignal,
 ): Promise<OidcPublicConfig> {
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/auth/oidc/config'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/auth/oidc/config'), {
     method: 'GET',
     signal,
   });
   await throwIfNotOk(resp);
-  return (await resp.json()) as OidcPublicConfig;
+  return (await readPayload(resp)) as OidcPublicConfig;
 }
 
 export async function fetchAuthMe(
   profile: ConnectionProfile,
   signal?: AbortSignal,
 ): Promise<AuthMeResponse> {
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/auth/me'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/auth/me'), {
     method: 'GET',
     headers: buildHeaders(profile, {}, false),
     signal,
   });
   await throwIfNotOk(resp);
-  return (await resp.json()) as AuthMeResponse;
+  return (await readPayload(resp)) as AuthMeResponse;
 }
 
 export async function fetchSchema(
@@ -206,20 +208,20 @@ export async function fetchSchema(
   const db = opts.database ?? profile.database;
   if (db) qs.set('database', db);
   if (opts.asOfLsn !== undefined) qs.set('as_of_lsn', String(opts.asOfLsn));
-  if (opts.minLsn !== undefined && opts.minLsn > 0 && opts.asOfLsn === undefined) {
+  if (opts.minLsn !== undefined && BigInt(opts.minLsn) > 0n && opts.asOfLsn === undefined) {
     qs.set('min_lsn', String(opts.minLsn));
   }
   if (opts.txId && opts.asOfLsn === undefined) qs.set('tx_id', opts.txId);
 
   const query = qs.toString();
   const url = resolveUrl(profile.baseUrl, `/v1/schema${query ? `?${query}` : ''}`);
-  const resp = await fetch(url, {
+  const resp = await boundFetch(profile, url, {
     method: 'GET',
     headers: buildHeaders(profile, opts, false),
     signal: opts.signal,
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as SchemaResponse;
+  const data = (await readPayload(resp)) as SchemaResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
@@ -239,14 +241,15 @@ export async function executeQuery(
     durability: req.durability ?? opts.durability ?? profile.durability,
     timeout_ms: req.timeout_ms ?? opts.timeoutMs ?? profile.timeoutMs,
   };
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query'), {
+  const { min_lsn, as_of_lsn, ...query } = payload;
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/query'), {
     method: 'POST',
-    headers: buildHeaders(profile, opts, true),
-    body: JSON.stringify(payload),
+    headers: buildHeaders(profile, { ...opts, minLsn: min_lsn, asOfLsn: as_of_lsn }),
+    body: JSON.stringify(query),
     signal: opts.signal,
-  });
+  }, !query.tx_id && isWriteOrDdl(query.sql));
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as QueryResponse;
+  const data = (await readPayload(resp)) as QueryResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
@@ -263,14 +266,15 @@ export async function executeQueryBatch(
     min_lsn: opts.asOfLsn !== undefined ? undefined : (req.min_lsn ?? opts.minLsn),
     queries: req.queries,
   };
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query/batch'), {
+  const { min_lsn, as_of_lsn, ...query } = payload;
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/query/batch'), {
     method: 'POST',
-    headers: buildHeaders(profile, opts, true),
-    body: JSON.stringify(payload),
+    headers: buildHeaders(profile, { ...opts, minLsn: min_lsn, asOfLsn: as_of_lsn }),
+    body: JSON.stringify(query),
     signal: opts.signal,
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as QueryBatchResponse;
+  const data = (await readPayload(resp)) as QueryBatchResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
@@ -286,20 +290,20 @@ export async function executeTxBatch(
     durability: req.durability ?? opts.durability ?? profile.durability,
     statements: req.statements,
   };
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/batch'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/tx/batch'), {
     method: 'POST',
     headers: buildHeaders(profile, opts, true),
     body: JSON.stringify(payload),
     signal: opts.signal,
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as BatchTxResponse;
+  const data = (await readPayload(resp)) as BatchTxResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
 export interface StreamHeaderPayload {
   columns: ColumnMeta[];
-  lsn: number;
+  lsn: Lsn;
   node_role: NodeRole;
   rows_affected: number;
 }
@@ -325,10 +329,11 @@ export async function streamQuery(
     durability: req.durability ?? opts.durability ?? profile.durability,
     timeout_ms: req.timeout_ms ?? opts.timeoutMs ?? profile.timeoutMs,
   };
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/query/stream'), {
+  const { min_lsn, as_of_lsn, ...query } = payload;
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/query/stream'), {
     method: 'POST',
-    headers: buildHeaders(profile, opts, true),
-    body: JSON.stringify(payload),
+    headers: buildHeaders(profile, { ...opts, minLsn: min_lsn, asOfLsn: as_of_lsn }),
+    body: JSON.stringify(query),
     signal: opts.signal,
   });
   await throwIfNotOk(resp);
@@ -345,6 +350,7 @@ export async function streamQuery(
 
   const flushRows = () => {
     if (pendingRows.length > 0) {
+      checkResponse(resp);
       callbacks.onRows(pendingRows);
       pendingRows = [];
       lastFlush = performance.now();
@@ -354,6 +360,7 @@ export async function streamQuery(
   try {
     while (true) {
       const { done, value } = await reader.read();
+      checkResponse(resp);
       if (value) {
         buffer += decoder.decode(value, { stream: !done });
       } else if (done) {
@@ -367,7 +374,7 @@ export async function streamQuery(
           if (line.length > 0) {
             if (!gotHeader) {
               gotHeader = true;
-              const hdr = JSON.parse(line) as StreamHeaderPayload;
+              const hdr = parsePayload(line) as StreamHeaderPayload;
               callbacks.onHeader(hdr, initialMeta);
             } else {
               pendingRows.push(JSON.parse(line) as unknown[]);
@@ -384,12 +391,13 @@ export async function streamQuery(
         if (tail.length > 0) {
           if (!gotHeader) {
             gotHeader = true;
-            callbacks.onHeader(JSON.parse(tail) as StreamHeaderPayload, initialMeta);
+            callbacks.onHeader(parsePayload(tail) as StreamHeaderPayload, initialMeta);
           } else {
             pendingRows.push(JSON.parse(tail) as unknown[]);
           }
         }
         flushRows();
+        checkResponse(resp);
         callbacks.onDone({ ...initialMeta, clientMs: performance.now() - start });
         break;
       }
@@ -404,13 +412,13 @@ export async function beginTx(
   req: BeginTxRequest = {},
 ): Promise<{ data: BeginTxResponse; meta: ResponseMeta }> {
   const start = performance.now();
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/begin'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/tx/begin'), {
     method: 'POST',
     headers: buildHeaders(profile, {}, true),
     body: JSON.stringify(req),
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as BeginTxResponse;
+  const data = (await readPayload(resp)) as BeginTxResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
@@ -420,13 +428,13 @@ export async function commitTx(
   durability?: Durability,
 ): Promise<{ data: CommitTxResponse; meta: ResponseMeta }> {
   const start = performance.now();
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/commit'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/tx/commit'), {
     method: 'POST',
     headers: buildHeaders(profile, { txId, durability }, true),
     body: JSON.stringify({ tx_id: txId, durability: durability ?? profile.durability }),
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as CommitTxResponse;
+  const data = (await readPayload(resp)) as CommitTxResponse;
   return { data, meta: parseMeta(resp, start) };
 }
 
@@ -435,12 +443,12 @@ export async function rollbackTx(
   txId: string,
 ): Promise<{ data: RollbackTxResponse; meta: ResponseMeta }> {
   const start = performance.now();
-  const resp = await fetch(resolveUrl(profile.baseUrl, '/v1/tx/rollback'), {
+  const resp = await boundFetch(profile, resolveUrl(profile.baseUrl, '/v1/tx/rollback'), {
     method: 'POST',
     headers: buildHeaders(profile, { txId }, true),
     body: JSON.stringify({ tx_id: txId }),
   });
   await throwIfNotOk(resp);
-  const data = (await resp.json()) as RollbackTxResponse;
+  const data = (await readPayload(resp)) as RollbackTxResponse;
   return { data, meta: parseMeta(resp, start) };
 }

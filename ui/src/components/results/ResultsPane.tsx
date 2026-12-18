@@ -1,3 +1,4 @@
+import type { Lsn } from '../../api/types';
 import React, { useMemo, useState } from 'react';
 import {
   Check,
@@ -27,7 +28,7 @@ interface ResultsPaneProps {
   statusMessage: string | null;
   running: boolean;
   runningElapsedMs: number;
-  minLsn: number;
+  minLsn: Lsn;
   onSelectResultIdx: (idx: number) => void;
   onInsertJsonPath: (expr: string) => void;
 }
@@ -351,7 +352,7 @@ export const ResultsPane: React.FC<ResultsPaneProps> = ({
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          {minLsn > 0 && <span title="Read-Your-Writes X-DB-Min-LSN watermark">RYW ≥ {minLsn}</span>}
+          {BigInt(minLsn) > 0n && <span title="Read-Your-Writes X-DB-Min-LSN watermark">RYW ≥ {minLsn}</span>}
           {active?.traceId && (
             <button
               type="button"

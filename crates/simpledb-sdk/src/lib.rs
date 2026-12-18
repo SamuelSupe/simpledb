@@ -1,3 +1,6 @@
+mod binding;
+pub use binding::SessionBinding;
+pub use simpledb_common::native::Identity as ClusterIdentity;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -40,6 +43,8 @@ macro_rules! builder_setters {
 }
 #[derive(Debug, Error)]
 pub enum SdkError {
+    #[error("GENERATION_MISMATCH: reconnect explicitly and verify pending writes (source={identity:?}, key={idempotency_key:?})")]
+    GenerationMismatch { identity:Option<ClusterIdentity>, idempotency_key:Option<String> },
     #[error("HTTP transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error("TLS / client configuration error: {0}")]
@@ -98,7 +103,7 @@ def_structs! {
 /// BUG-138: Shared across `for_tenant()` handles via `Arc`. (epoch, cooldown_ms, urls, unhealthy, rr)
 struct ReplicaPoolState(Instant, u64, Vec<String>, Vec<AtomicU64>, AtomicUsize);
 #[derive(Clone)]
-struct ClientInner(reqwest::Client, reqwest::Client, ClientCfg, Arc<ReplicaPoolState>);
+struct ClientInner(reqwest::Client, reqwest::Client, ClientCfg, Arc<ReplicaPoolState>, SessionBinding);
 #[derive(Clone)]
 pub struct SimpleDbClient(Arc<ClientInner>, Arc<AtomicU64>, Arc<AtomicU64>);
 /// R2-02 & BUG-87: O(N) cursor NDJSON line framer with 64 MiB memory bound. (data, pos, scan_pos)
@@ -120,7 +125,7 @@ fns! {
     // BUG-87: reject invalid header values instead of silently dropping headers.
     fn try_set_hdr(h: &mut HeaderMap, name: &'static str, val: &str) -> SdkResult<()> => { h.insert(HeaderName::from_static(name), HeaderValue::from_str(val).map_err(|e| SdkError::Config(format!("invalid HTTP header '{name}': {e}")))?); Ok(()) };
     fn set_bearer(h: &mut HeaderMap, tok: Option<&String>, label: &str) -> SdkResult<()> => { if let Some(t) = tok { h.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| SdkError::Config(format!("invalid {label} header: {e}")))?); } Ok(()) };
-    fn spawn_rollback(client: SimpleDbClient, tx_id: String, h: HeaderMap) => if let Ok(rt) = tokio::runtime::Handle::try_current() { rt.spawn(async move { let u = format!("{}/v1/tx/rollback", client.0.2.base_url); let _ = client.0.0.post(u).headers(h).json(&json!({ "tx_id": tx_id })).send().await; }); };
+    fn spawn_rollback(client: SimpleDbClient, tx_id: String, h: HeaderMap) => if let Ok(rt) = tokio::runtime::Handle::try_current() { rt.spawn(async move { let u = format!("{}/v1/tx/rollback", client.0.2.base_url); let _ = client.0.4.send(client.0.0.post(u).headers(h).json(&json!({ "tx_id": tx_id })),None).await; }); };
     fn encode_path_segment(s: &str) -> String => s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
     fn parse_server_error(http_status: u16, raw: &[u8]) -> SdkError => { let d = serde_json::from_slice::<ErrorEnv>(raw).map(|e| e.error).unwrap_or_else(|_| ErrorDetail { code: 1105, sql_state: "HY000".into(), message: String::from_utf8_lossy(raw).into_owned(), retryable: matches!(http_status, 429 | 502..=504), statement_index: None }); SdkError::Server { http_status, code: d.code, sql_state: d.sql_state, message: d.message, retryable: d.retryable, statement_index: d.statement_index } };
 }
@@ -203,7 +208,7 @@ impl SimpleDbClientBuilder {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); let tls = self.tls.as_ref()
             .map(|ct| { ct.load_pem_parts().map_err(|e| SdkError::Config(e.to_string())) }).transpose()?;
         let build_cli = |with_to: bool| -> SdkResult<reqwest::Client> {
-            let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).no_gzip()
+            let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).no_gzip()
                 .no_zstd().pool_max_idle_per_host(self.pool_max_idle).connect_timeout(self.connect_timeout);
             if with_to { b = b.timeout(self.cfg.request_timeout); } else { b = b.read_timeout(self.cfg.request_timeout); }
             if let Some((ca, id)) = &tls {
@@ -222,7 +227,7 @@ impl SimpleDbClientBuilder {
         }; let (http, stream_http) = (build_cli(true)?, build_cli(false)?); let un = self.replica_urls.iter().map(|_| AtomicU64::new(0)).collect();
         let cd = self.replica_cooldown.as_millis().min(u64::MAX as u128) as u64;
         let pool = ReplicaPoolState(Instant::now(), cd, self.replica_urls, un, AtomicUsize::new(0));
-        let inner = ClientInner(http, stream_http, self.cfg, Arc::new(pool)); Ok(SimpleDbClient::from_inner(Arc::new(inner)))
+        let inner = ClientInner(http, stream_http, self.cfg, Arc::new(pool),SessionBinding::standalone()); Ok(SimpleDbClient::from_inner(Arc::new(inner)))
     }
 }
 
@@ -312,7 +317,7 @@ impl SimpleDbClient {
         pub fn observe_lsn(&self, lsn: Lsn) => { self.1.fetch_max(lsn, Ordering::AcqRel); };
         pub fn for_tenant(&self, tenant: impl Into<String>, api_key: Option<String>) -> Self => { let mut inner = (*self.0).clone(); (inner.2.tenant, inner.2.api_key) = (tenant.into(), api_key); Self::from_inner(Arc::new(inner)) };
         fn observe_headers(&self, h: &HeaderMap) -> (bool, bool) => { let gts = h.contains_key("x-db-global-ts"); let is_dist = gts || h.contains_key("x-db-catalog-version"); if let Some(ts) = hdr_u64(h, "x-db-global-ts") { self.2.fetch_max(ts, Ordering::AcqRel); } else if !is_dist && let Some(lsn) = hdr_u64(h, "x-db-lsn") { self.observe_lsn(lsn); } (gts || h.contains_key("x-db-lsn"), is_dist) };
-        fn base_headers(&self, db: Option<&str>, dur: Option<Durability>, rp: Option<ReadPreference>, auto_lsn: bool) -> SdkResult<HeaderMap> => { let (cfg, mut h) = (&self.0.2, HeaderMap::new()); try_set_hdr(&mut h, "x-db-tenant", &cfg.tenant)?; try_set_hdr(&mut h, "x-db-database", db.unwrap_or(&cfg.database))?; h.insert(HeaderName::from_static("x-db-durability"), HeaderValue::from_static(dur_str(dur.unwrap_or(cfg.durability)))); h.insert(HeaderName::from_static("x-db-read-preference"), HeaderValue::from_static(rp_str(rp.unwrap_or(cfg.read_preference)))); set_bearer(&mut h, cfg.api_key.as_ref(), "API key")?; for (k, v) in [("x-db-min-global-ts", self.last_global_ts()), ("x-db-min-lsn", if auto_lsn { self.last_lsn() } else { 0 })] { if v > 0 { try_set_hdr(&mut h, k, &v.to_string())?; } } Ok(h) };
+        fn base_headers(&self, db: Option<&str>, dur: Option<Durability>, rp: Option<ReadPreference>, auto_lsn: bool) -> SdkResult<HeaderMap> => { self.0.4.ensure_current(None)?; let (cfg, mut h) = (&self.0.2, HeaderMap::new()); try_set_hdr(&mut h, "x-db-tenant", &cfg.tenant)?; try_set_hdr(&mut h, "x-db-database", db.unwrap_or(&cfg.database))?; h.insert(HeaderName::from_static("x-db-durability"), HeaderValue::from_static(dur_str(dur.unwrap_or(cfg.durability)))); h.insert(HeaderName::from_static("x-db-read-preference"), HeaderValue::from_static(rp_str(rp.unwrap_or(cfg.read_preference)))); set_bearer(&mut h, cfg.api_key.as_ref(), "API key")?; for (k, v) in [("x-db-min-global-ts", self.last_global_ts()), ("x-db-min-lsn", if auto_lsn { self.last_lsn() } else { 0 })] { if v > 0 { try_set_hdr(&mut h, k, &v.to_string())?; } } Ok(h) };
         pub async fn query(&self, sql: &str, params: Vec<Datum>) -> SdkResult<QueryResult> => self.query_with_opts(sql, params, QueryOptions::default()).await;
         #[allow(clippy::possible_missing_else)] pub async fn query_with_opts(&self, sql: &str, params: Vec<Datum>, opts: QueryOptions) -> SdkResult<QueryResult> => { let mut h = self.base_headers(opts.database.as_deref(), opts.durability, opts.read_preference, false)?; if let Some(l) = opts.min_lsn.or_else(|| opts.as_of_lsn.is_none().then(|| self.last_lsn()).filter(|&l| l > 0)) { try_set_hdr(&mut h, "x-db-min-lsn", &l.to_string())?; } if let Some(a) = opts.as_of_lsn { h.remove("x-db-min-global-ts"); try_set_hdr(&mut h, "x-db-as-of-lsn", &a.to_string())?; } let is_w = looks_like_write(sql); if let Some(ik) = opts.idempotency_key.or_else(|| is_w.then(|| Uuid::new_v4().to_string())) { try_set_hdr(&mut h, "idempotency-key", &ik)?; } let ro = (!is_w).then(|| opts.read_preference.unwrap_or(self.0.2.read_preference)); self.post("/v1/query", h, &wire_stmt(sql, &params, None), ro, true).await };
         pub async fn query_batch(&self, queries: Vec<Statement>) -> SdkResult<QueryBatchResult> => { let h = self.base_headers(None, None, None, true)?; let ro = !queries.iter().any(|q| looks_like_write(&q.sql)); self.post("/v1/query/batch", h, &WireQueryBatchReq { queries: wire_stmts(&queries) }, ro.then_some(self.0.2.read_preference), ro).await };
@@ -352,24 +357,32 @@ impl SimpleDbClient {
     async fn send_req<T: for<'de> Deserialize<'de>>(
         &self, base: &str, method: Method, path: &str, headers: HeaderMap, body: Option<Bytes>, allow_retry: bool,
     ) -> SdkResult<T> {
-        let (url, mut attempt) = (format!("{base}{path}"), 0u32); loop {
+        let (url, mut attempt) = (format!("{base}{path}"), 0u32);
+        let key=headers.get("idempotency-key").and_then(|v|v.to_str().ok());
+        let binding=&self.0.4;
+        loop {
+            if base!=self.0.2.base_url || attempt>0 {binding.verify_target(&self.0.0,base,key).await?}
             let mut rb = self.0.0.request(method.clone(), &url).headers(headers.clone());
             if let Some(ref b) = body { rb = rb.header(CONTENT_TYPE, "application/json").body(b.clone()); }
-            let (err, ra) = match rb.send().await {
+            let (err, ra) = match binding.send(rb,key).await {
                 Ok(resp) => {
                     let (st, ra) = (resp.status().as_u16(), hdr_u64(resp.headers(), "retry-after"));
-                    let (has_wm, is_dist) = self.observe_headers(resp.headers()); let is_ok = (200..300).contains(&st);
-                    let cap = if is_ok { MAX_NDJSON_BUF_BYTES } else { 64 << 10 }; match read_resp_bounded(resp, cap, !is_ok).await {
+                    let response_headers=resp.headers().clone(); let is_ok = (200..300).contains(&st);
+                    let cap = if is_ok { MAX_NDJSON_BUF_BYTES } else { 64 << 10 }; match binding.guard(key,read_resp_bounded(resp, cap, !is_ok)).await {
                         Ok(raw) if is_ok => {
-                            let dec = serde_json::from_slice(&raw).map_err(|e| proto_err(&format!("decode {path}"), e))?; if !has_wm && !is_dist
+                            let dec = serde_json::from_slice(&raw).map_err(|e| proto_err(&format!("decode {path}"), e))?;
+                            binding.current(key,||{
+                            if path=="/v1/recovery/lookup"{return}
+                            let (has_wm,is_dist)=self.observe_headers(&response_headers);
+                            if !has_wm && !is_dist
                                 && WM_PATHS.contains(&path) && let Ok(w) = serde_json::from_slice::<Wm>(&raw)
-                            { self.observe_lsn(w.lsn); }
+                            { self.observe_lsn(w.lsn); }})?;
                             return Ok(dec);
                         }
-                        Ok(raw) => (parse_server_error(st, &raw), ra), Err(e) => (e, ra),
+                        Ok(raw) => {binding.check_error(st,&raw,key)?; if path!="/v1/recovery/lookup" {binding.current(key,||self.observe_headers(&response_headers))?;} (parse_server_error(st, &raw), ra)}, Err(e) => (e, ra),
                     }
                 }
-                Err(e) => (SdkError::Transport(e), None),
+                Err(e) => (e, None),
             }; if !allow_retry || attempt >= self.0.2.retry.max_retries || !err.is_retryable() { return Err(err); }
             sleep(self.0.2.retry.delay_for(attempt, ra)).await; attempt += 1;
         }
@@ -391,24 +404,33 @@ impl SimpleDbClient {
         let resp = self.failover(
                 !looks_like_write(sql), self.0.2.read_preference, true, |base, _| {
                     let (h, raw) = (h.clone(), raw.clone()); async move {
+                        if base!=self.0.2.base_url {self.0.4.verify_target(&self.0.0,base,None).await?}
                         let u = format!("{base}/v1/query/stream"); let req = self.0.1.post(u).headers(h).header(CONTENT_TYPE, "application/json");
-                        let resp = timeout(to, req.body(raw).send()).await.map_err(to_err("query_stream response header timed out"))??;
+                        let resp = timeout(to, self.0.4.send(req.body(raw),None)).await.map_err(to_err("query_stream response header timed out"))??;
                         let st = resp.status().as_u16(); if (200..300).contains(&st) { return Ok(resp); }
                         let body = timeout(to, read_resp_bounded(resp, 64 << 10, true)).await.map_err(to_err("query_stream error body timed out"))??;
-                        Err(parse_server_error(st, &body))
+                        self.0.4.check_error(st,&body,None)?;Err(parse_server_error(st, &body))
                     }
                 },
             ).await?;
         // SRV-P1-2: Observe distributed headers and avoid poisoning last_lsn.
-        let (_, is_dist) = self.observe_headers(resp.headers()); let (mut bs, mut buf, mut eof) = (resp.bytes_stream(), NdjsonBuf::default(), false);
+        let response_headers=resp.headers().clone(); let (mut bs, mut buf, mut eof) = (resp.bytes_stream(), NdjsonBuf::default(), false);
         let hdr_fut = next_ndjson(&mut bs, &mut buf, &mut eof, to, |l| {
             serde_json::from_slice::<StreamHeader>(l).map_err(|e| proto_err("decode NDJSON header", e))
-        }); let header = timeout(to, hdr_fut).await.map_err(to_err("query_stream NDJSON header timed out"))?
+        }); let header = self.0.4.guard(None,async{timeout(to, hdr_fut).await.map_err(to_err("query_stream NDJSON header timed out"))}).await?
             .ok_or_else(|| SdkError::Protocol("empty NDJSON stream".into()))??;
-        if !is_dist { self.observe_lsn(header.lsn); }
+        self.0.4.current(None,|| {
+            let (_,is_dist)=self.observe_headers(&response_headers);
+            if !is_dist {self.observe_lsn(header.lsn)}
+        })?;
         let rows = futures::stream::unfold(
-            (bs, buf, eof), move |(mut bs, mut buf, mut eof)| async move {
-                let item = next_ndjson(&mut bs, &mut buf, &mut eof, to, decode_response_row_bytes).await?; Some((item, (bs, buf, eof)))
+            (bs, buf, eof, self.0.4.clone(), false), move |(mut bs, mut buf, mut eof,binding,done)| async move {
+                if done{return None}
+                let item = binding.guard(None,async{
+                    next_ndjson(&mut bs, &mut buf, &mut eof, to, decode_response_row_bytes).await.transpose()
+                }).await.transpose()?;
+                let done=item.is_err();
+                Some((item, (bs, buf, eof,binding,done)))
             },
         ).fuse(); Ok(QueryStream { header, rows: Box::pin(rows) })
     }
@@ -468,18 +490,27 @@ impl TransactionHandle {
     }
     pub async fn commit(self) -> SdkResult<Lsn> {
         let mut h = self.tx_headers()?; try_set_hdr(&mut h, "idempotency-key", &Uuid::new_v4().to_string())?;
+        // Once sent, a cancelled future or failed rediscovery cannot safely roll back.
+        self.5.store(true, Ordering::SeqCst);
         let body = json!({ "tx_id": self.1, "durability": self.4 }); let (mut attempt, mut prior_ambig) = (0u32, None); loop {
+            if attempt>0 {
+                let key=h.get("idempotency-key").and_then(|v|v.to_str().ok());
+                self.0.0.4.verify_target(&self.0.0.0,&self.0.0.2.base_url,key).await?;
+            }
             let more = attempt < self.0.0.2.retry.max_retries; let res: SdkResult<CommitTxResp> = self
                 .0.post("/v1/tx/commit", h.clone(), &body, None, false).await;
             match res {
                 Ok(r) => { self.5.store(true, Ordering::SeqCst); return Ok(r.commit_lsn); }
                 Err(e) => {
+                    if matches!(e,SdkError::GenerationMismatch{..}) {self.5.store(true,Ordering::SeqCst);return Err(e)}
                     let ambig = matches!(e, SdkError::Transport(_) | SdkError::Server { http_status: 502..=504,.. });
                     let is_429 = matches!(e, SdkError::Server { http_status: 429,.. });
                     let is_404 = matches!(e, SdkError::Server { http_status: 404,.. }); if ambig {
                         prior_ambig = Some(e); if !more { self.5.store(true, Ordering::SeqCst); return Err(prior_ambig.unwrap()); }
                     } else if !is_429 || !more {
-                        if prior_ambig.is_some() || is_404 { self.5.store(true, Ordering::SeqCst); }
+                        if prior_ambig.is_none() && !is_404 && matches!(e, SdkError::Server { http_status: 400..=499, .. }) {
+                            self.5.store(false, Ordering::SeqCst);
+                        }
                         return Err(prior_ambig.unwrap_or(e));
                     }
                     sleep(self.0.0.2.retry.delay_for(attempt, None)).await; attempt += 1;

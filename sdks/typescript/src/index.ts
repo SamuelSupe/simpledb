@@ -403,10 +403,15 @@ export class SimpleDbTransaction {
     let priorTransportErr: unknown = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
+        if (attempt > 0) await this.client._verifyRetry(idem);
         const resp = await this.client._requestJson<{ commit_lsn: number | bigint }>("POST", "/v1/tx/commit", headers, body, false);
         this.finished = true;
         return resp.commit_lsn;
       } catch (err) {
+        if (err instanceof GenerationMismatch) {
+          this.finished = true;
+          throw err;
+        }
         if (err instanceof SimpleDbError) {
           if (err.httpStatus === 429 && attempt + 1 < maxAttempts) {
             await sleep(this.client._backoffDelayMs(attempt, null));
@@ -452,7 +457,121 @@ export class SimpleDbTransaction {
   }
 }
 
+export interface ClusterIdentity {
+  readonly cluster_uuid: string;
+  readonly generation: number;
+}
+
+export class GenerationMismatch extends SimpleDbError {
+  readonly source?: ClusterIdentity;
+  readonly idempotencyKey?: string;
+  constructor(source?: ClusterIdentity, key?: string) {
+    super(409, 1105, "HY000", "GENERATION_MISMATCH. Reconnect and verify pending writes.", false);
+    this.name = "GenerationMismatch";
+    this.source = source;
+    this.idempotencyKey = key;
+  }
+}
+
+class SessionBinding {
+  readonly lifetime = new AbortController();
+  readonly id?: ClusterIdentity;
+  constructor(id?: ClusterIdentity) {
+    if (id) this.id = Object.freeze({ ...id });
+  }
+
+  ensure(key?: string): void {
+    if (this.lifetime.signal.aborted) throw new GenerationMismatch(this.id, key);
+  }
+
+  headers(): Record<string, string> {
+    if (!this.id) return {};
+    return { "x-db-cluster-uuid": this.id.cluster_uuid, "x-db-generation": String(this.id.generation) };
+  }
+
+  validate(headers: Headers, key?: string): void {
+    const cluster = headers.get("x-db-cluster-uuid");
+    const generation = headers.get("x-db-generation");
+    if (cluster !== (this.id?.cluster_uuid ?? null) ||
+        generation !== (this.id ? String(this.id.generation) : null)) this.lifetime.abort();
+    this.ensure(key);
+  }
+
+  checkBody(status: number, raw: string, key?: string): void {
+    if (status === 409) {
+      try {
+        if (JSON.parse(raw)?.error?.code === "GENERATION_MISMATCH") this.lifetime.abort();
+      } catch { /* The server error decoder handles malformed bodies. */ }
+    }
+    this.ensure(key);
+  }
+}
+
 export class SimpleDbClient {
+  private binding = new SessionBinding();
+
+  static async native(opts: SimpleDbClientOptions): Promise<SimpleDbClient> {
+    const client = new SimpleDbClient(opts);
+    client.binding = await client.discover();
+    return client;
+  }
+
+  get clusterIdentity(): ClusterIdentity | undefined { return this.binding.id; }
+  retire(): void { this.binding.lifetime.abort(); }
+
+  private async discover(): Promise<SessionBinding> {
+    const resp = await this.fetchImpl(this.baseUrl + "/v1/identity", {
+      method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (resp.status === 429 || (resp.status >= 502 && resp.status <= 504)) {
+      throw parseServerError(resp.status, await resp.text());
+    }
+    if (resp.status !== 200) throw new GenerationMismatch();
+    const raw = await resp.text();
+    if (raw.length > 4096) throw new GenerationMismatch();
+    let id: ClusterIdentity;
+    try { id = JSON.parse(raw); } catch { throw new GenerationMismatch(); }
+    if (!id || typeof id.cluster_uuid !== "string" ||
+        !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id.cluster_uuid) ||
+        id.cluster_uuid === "00000000-0000-0000-0000-000000000000" ||
+        !Number.isSafeInteger(id.generation) || id.generation < 1) throw new GenerationMismatch();
+    const binding = new SessionBinding({cluster_uuid: id.cluster_uuid, generation: id.generation});
+    binding.validate(resp.headers);
+    return binding;
+  }
+
+  /** @internal */
+  async _verifyRetry(key?: string): Promise<void> {
+    this.binding.ensure(key);
+    const source = this.clusterIdentity;
+    if (!source) return;
+    try {
+      const peer = (await this.discover()).id;
+      if (peer?.cluster_uuid !== source.cluster_uuid || peer.generation !== source.generation) this.retire();
+    } catch (err) {
+      if (!(err instanceof GenerationMismatch)) throw err;
+      this.retire();
+    }
+    this.binding.ensure(key);
+  }
+
+  async lookupReceipt(source: ClusterIdentity, scope: string, key: string, digest: string): Promise<{
+    source: ClusterIdentity; state: "found" | "unknown"; source_lsn?: number | bigint; result?: unknown;
+  }> {
+    return this._requestJson("POST", "/v1/recovery/lookup", {}, {source, scope, key, digest}, false);
+  }
+
+  private observeHeaders(lsn: string | null, globalTs: string | null, catalog: string | null): void {
+    this.binding.ensure();
+    if (globalTs && /^\d+$/.test(globalTs)) {
+      const ts = BigInt(globalTs);
+      if (ts > this._lastGlobalTs) this._lastGlobalTs = ts;
+    } else if (lsn && !catalog && /^\d+$/.test(lsn)) {
+      this.observeLsn(BigInt(lsn));
+    }
+  }
+
+
   private readonly baseUrl: string;
   private readonly tenant: string;
   private readonly database: string;
@@ -465,7 +584,7 @@ export class SimpleDbClient {
   private readonly maxBackoffMs: number;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof globalThis.fetch;
-  private _lastLsn = 0;
+  private _lastLsn: number | bigint = 0;
   private _lastGlobalTs = 0n;
 
   get lastGlobalTs(): bigint { return this._lastGlobalTs; }
@@ -485,25 +604,18 @@ export class SimpleDbClient {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
-  get lastLsn(): number {
+  get lastLsn(): number | bigint {
     return this._lastLsn;
   }
 
   observeLsn(lsn: number | bigint): void {
-    if (typeof lsn === "bigint") {
-      const n = Number(lsn);
-      if (Number.isSafeInteger(n) && n > this._lastLsn) {
-        this._lastLsn = n;
-      }
-      return;
-    }
-    if (Number.isFinite(lsn) && lsn > this._lastLsn) {
-      this._lastLsn = lsn;
-    }
+    this.binding.ensure();
+    if (typeof lsn === "number" && !Number.isSafeInteger(lsn)) return;
+    if (lsn > this._lastLsn) this._lastLsn = lsn > Number.MAX_SAFE_INTEGER ? BigInt(lsn) : Number(lsn);
   }
 
   newSession(): SimpleDbClient {
-    return new SimpleDbClient({
+    const child = new SimpleDbClient({
       url: this.baseUrl,
       tenant: this.tenant,
       database: this.database,
@@ -515,10 +627,12 @@ export class SimpleDbClient {
       timeoutMs: this.timeoutMs,
       fetch: this.fetchImpl,
     });
+    child.binding = this.binding;
+    return child;
   }
 
   forTenant(tenant: string, apiKey?: string): SimpleDbClient {
-    return new SimpleDbClient({
+    const child = new SimpleDbClient({
       url: this.baseUrl,
       tenant,
       database: this.database,
@@ -530,9 +644,13 @@ export class SimpleDbClient {
       timeoutMs: this.timeoutMs,
       fetch: this.fetchImpl,
     });
+    child.binding = this.binding;
+    return child;
   }
 
   private buildHeaders(extra: Record<string, string> = {}, isAdmin = false): Record<string, string> {
+    this.binding.ensure(extra["idempotency-key"]);
+    extra = { ...extra, ...this.binding.headers() };
     if (isAdmin) {
       return {
         "content-type": "application/json",
@@ -581,6 +699,9 @@ export class SimpleDbClient {
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers = this.buildHeaders(extraHeaders, isAdmin);
+    const key = headers["idempotency-key"];
+    const lookup = path === "/v1/recovery/lookup";
+    if (lookup) delete headers["x-db-min-global-ts"];
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const maxAttempts = allowRetry ? this.maxRetries + 1 : 1;
 
@@ -589,28 +710,29 @@ export class SimpleDbClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
+        if (attempt > 0) await this._verifyRetry(key);
+        this.binding.ensure(key);
         const resp = await this.fetchImpl(url, {
           method,
           headers,
           body: payload,
-          signal: controller.signal,
+          signal: AbortSignal.any([controller.signal, this.binding.lifetime.signal]),
+          redirect: "error",
         });
+        this.binding.validate(resp.headers, key);
         const lsnHdr = resp.headers.get("x-db-lsn");
         const globalTs = resp.headers.get("x-db-global-ts");
         const catalog = resp.headers.get("x-db-catalog-version");
-        if (globalTs && /^\d+$/.test(globalTs)) {
-          const ts = BigInt(globalTs);
-          if (ts > this._lastGlobalTs) this._lastGlobalTs = ts;
-        } else if (lsnHdr && !catalog) this.observeLsn(Number(lsnHdr));
-
         const text = await resp.text();
+        this.binding.checkBody(resp.status, text, key);
+        if (!lookup) this.observeHeaders(lsnHdr, globalTs, catalog);
         if (resp.ok) {
           try {
             const result = (text ? parseJsonPreservingBigInts<T>(text) : {}) as T;
-            if (!isAdmin && !lsnHdr && !globalTs && !catalog && result && typeof result === "object") {
+            if (!isAdmin && !lookup && !lsnHdr && !globalTs && !catalog && result && typeof result === "object") {
               const obj = result as Record<string, unknown>;
               const value = obj.lsn ?? obj.commit_lsn ?? obj.read_lsn;
-              if (typeof value === "number") this.observeLsn(value);
+              if (typeof value === "number" || typeof value === "bigint") this.observeLsn(value);
             }
             return result;
           } catch (parseErr) {
@@ -625,6 +747,7 @@ export class SimpleDbClient {
         }
         throw err;
       } catch (err) {
+        this.binding.ensure(key);
         if (err instanceof SimpleDbError) throw err;
         if (allowRetry && attempt + 1 < maxAttempts) {
           await sleep(this.backoffDelayMs(attempt, null));
@@ -707,6 +830,8 @@ export class SimpleDbClient {
     if (minLsn !== undefined) extra["x-db-min-lsn"] = String(minLsn);
     if (opts.asOfLsn !== undefined) extra["x-db-as-of-lsn"] = String(opts.asOfLsn);
 
+    const binding = this.binding;
+    binding.ensure();
     const timeoutMs = this.timeoutMs;
     const makeTimeoutError = () => new Error(`SimpleDB queryStream timed out after ${timeoutMs}ms`);
     const controller = new AbortController();
@@ -749,27 +874,25 @@ export class SimpleDbClient {
           method: "POST",
           headers: this.buildHeaders(extra),
           body: JSON.stringify({ sql, params: normalizeSqlParams(params) }),
-          signal: controller.signal,
+          signal: AbortSignal.any([controller.signal, this.binding.lifetime.signal]),
+          redirect: "error",
         }),
       );
+      binding.validate(resp.headers);
       if (!resp.ok) {
         const errText = await raceWithAbort(resp.text());
+        binding.checkBody(resp.status, errText);
         throw parseServerError(resp.status, errText);
       }
     } catch (err) {
       clearHeaderTimer();
+      binding.ensure();
       throw err;
     }
 
     const lsnHdr = resp.headers.get("x-db-lsn");
     const globalTs = resp.headers.get("x-db-global-ts");
     const catalog = resp.headers.get("x-db-catalog-version");
-    if (globalTs && /^\d+$/.test(globalTs)) {
-      const ts = BigInt(globalTs);
-      if (ts > this._lastGlobalTs) this._lastGlobalTs = ts;
-    } else if (lsnHdr && !catalog) {
-      this.observeLsn(Number(lsnHdr));
-    }
 
     if (resp.body && typeof resp.body.getReader === "function") {
       // Headers arrived on 200 OK; clear initial header timer and enforce per-read idle timeout.
@@ -781,6 +904,7 @@ export class SimpleDbClient {
       let done = false;
 
       const readWithTimeout = async () => {
+        binding.ensure();
         let readTimer: ReturnType<typeof setTimeout> | undefined;
         const timeoutErr = makeTimeoutError();
         const readPromise = reader.read();
@@ -834,6 +958,7 @@ export class SimpleDbClient {
         reader.cancel().catch(() => {});
         throw err;
       }
+      this.observeHeaders(lsnHdr, globalTs, catalog);
       if (!lsnHdr && !globalTs && !catalog && (typeof header.lsn === "number" || typeof header.lsn === "bigint")) {
         this.observeLsn(header.lsn);
       }
@@ -842,15 +967,18 @@ export class SimpleDbClient {
         let isDone = done;
         try {
           while (true) {
+            binding.ensure();
             let nl = buf.indexOf("\n");
             while (nl >= 0) {
               const line = buf.slice(0, nl).trim();
               buf = buf.slice(nl + 1);
+              binding.ensure();
               if (line.length > 0) yield parseJsonPreservingBigInts<unknown[]>(line);
               nl = buf.indexOf("\n");
             }
             if (isDone) break;
             const chunk = await readWithTimeout();
+            binding.ensure();
             if (chunk.done) {
               isDone = true;
               buf += decoder.decode();
@@ -861,6 +989,9 @@ export class SimpleDbClient {
             }
             buf += decoder.decode(chunk.value, { stream: true });
           }
+        } catch (err) {
+          binding.ensure();
+          throw err;
         } finally {
           if (!isDone && !controller.signal.aborted) controller.abort();
           reader.cancel().catch(() => {});
@@ -878,12 +1009,14 @@ export class SimpleDbClient {
     const lines = text.split("\n").filter((l) => l.trim().length > 0);
     if (lines.length === 0) throw new Error("Empty NDJSON stream response");
     const header = parseJsonPreservingBigInts<StreamHeader>(lines[0]);
-    if (!lsnHdr && !globalTs && !catalog && (typeof header.lsn === "number" || typeof header.lsn === "bigint")) {
+    this.observeHeaders(lsnHdr, globalTs, catalog);
+      if (!lsnHdr && !globalTs && !catalog && (typeof header.lsn === "number" || typeof header.lsn === "bigint")) {
       this.observeLsn(header.lsn);
     }
 
     async function* rowGen(): AsyncGenerator<unknown[], void, unknown> {
       for (let i = 1; i < lines.length; i++) {
+        binding.ensure();
         yield parseJsonPreservingBigInts<unknown[]>(lines[i]);
       }
     }

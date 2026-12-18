@@ -2,6 +2,10 @@
 
 Zero-dependency JDK 17+ HTTP/2 & mTLS client for SimpleDB (`java.net.http.HttpClient`).
 
+## Native Multi-Raft
+
+Use `SimpleDbClient.nativeClient(opts)` to discover and bind the cluster before the first operation. On `GenerationMismatch`, stop using all sessions derived from that client, including open streams and transactions. Reconnect explicitly with a fresh client. Keep the source identity and idempotency key for ambiguous writes. Use `lookupReceipt(source, scope, key, digest)` to check a [receipt](../../docs/NATIVE_CLUSTER.md) without advancing the new session's watermark. An unknown outcome requires reconciliation before resubmission.
+
 ## Features
 - Pure JDK 17+ HTTP/2 pooling & PEM TLS 1.3 / mTLS (`caCertPath`, `clientCertPath`, `clientKeyPath`)
 - Automatic Read-Your-Writes `X-DB-Min-LSN` tracking (`AtomicLong`)

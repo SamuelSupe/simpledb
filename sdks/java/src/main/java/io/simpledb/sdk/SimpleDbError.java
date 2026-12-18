@@ -1,6 +1,6 @@
 package io.simpledb.sdk;
 
-public final class SimpleDbError extends RuntimeException {
+public class SimpleDbError extends RuntimeException {
     private final int httpStatus;
     private final int code;
     private final String sqlState;

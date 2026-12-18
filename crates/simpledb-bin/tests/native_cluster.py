@@ -58,6 +58,10 @@ class BoundConnection(http.client.HTTPConnection):
         self.request("POST", path, json.dumps(data), {"Content-Type": "application/json", **(headers or {})})
         r = self.getresponse()
         body = r.read()
+        if r.status == 409 and json.loads(body).get("error", {}).get("code") == "GENERATION_MISMATCH":
+            self.stale = True
+            self.close()
+            raise RuntimeError(("stale generation", self.identity, (headers or {}).get("Idempotency-Key")))
         if status != r.status:
             raise AssertionError((path, status, r.status, body[:1024]))
         return json.loads(body)

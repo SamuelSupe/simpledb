@@ -1,10 +1,12 @@
+import type { Lsn } from '../api/types';
 import { useCallback, useEffect, useState } from 'react';
 import { beginTx, commitTx, executeQuery, rollbackTx } from '../api/client';
 import type { ActiveTransactionState, ConnectionProfile, IsolationLevel } from '../api/types';
 
 export function useTransaction(
   profile: ConnectionProfile,
-  onCommitLsn: (lsn: number) => void,
+  sessionId: string,
+  onCommitLsn: (lsn: Lsn) => void,
   onSchemaDirty: () => void,
   onTxIdChange?: (txId: string | undefined) => void,
 ) {
@@ -13,6 +15,13 @@ export function useTransaction(
   const [readOnly, setReadOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState<number>(0);
+
+  const [owner, setOwner] = useState(sessionId);
+  if (owner !== sessionId) {
+    setOwner(sessionId);
+    setTx(null);
+    setBusy(false);
+  }
 
   // Live TTL countdown while tx is active
   useEffect(() => {

@@ -7,7 +7,7 @@ import {
   SimpleDbApiError,
   streamQuery,
 } from './api/client';
-import type { ExecutionErrorState, ExecutionResultItem } from './api/types';
+import type { Lsn, ExecutionErrorState, ExecutionResultItem } from './api/types';
 import { ConnectionModal } from './components/ConnectionModal';
 import { EditorTabs } from './components/editor/EditorTabs';
 import { EditorToolbar } from './components/editor/EditorToolbar';
@@ -103,24 +103,25 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [running]);
 
-  const [activeTxIdForSchema, setActiveTxIdForSchema] = useState<string | undefined>(undefined);
+  const [activeTxIdForSchema, setActiveTxIdForSchema] = useState<{ id: string; session: string }>();
   const conn = useConnection(activeTxIdForSchema);
 
   const txApi = useTransaction(
     conn.activeProfile,
+    conn.sessionId,
     (lsn) => conn.observeWriteLsn(lsn),
     () => {
       void conn.refreshSchema({ txIdOverride: null });
     },
-    setActiveTxIdForSchema,
+    id => setActiveTxIdForSchema(id ? { id, session: conn.sessionId } : undefined),
   );
 
   // Deduplicated recent LSNs from query history for Time Travel quick-pick chips
   const recentLsns = useMemo(() => {
-    const seen = new Set<number>();
-    const list: { lsn: number; time: string }[] = [];
+    const seen = new Set<Lsn>();
+    const list: { lsn: Lsn; time: string }[] = [];
     for (const h of workbench.history) {
-      if (h.ok && h.lsn !== undefined && h.lsn > 0 && !seen.has(h.lsn)) {
+      if (h.sessionId === conn.sessionId && h.ok && h.lsn !== undefined && BigInt(h.lsn) > 0n && !seen.has(h.lsn)) {
         seen.add(h.lsn);
         list.push({
           lsn: h.lsn,
@@ -130,7 +131,7 @@ export const App: React.FC = () => {
       }
     }
     return list;
-  }, [workbench.history]);
+  }, [workbench.history, conn.sessionId]);
 
   const activeStatementText = useMemo(() => {
     const stmt = getStatementAtCursor(workbench.activeTab.sql, cursorInfo.cursor);
@@ -189,6 +190,7 @@ export const App: React.FC = () => {
           },
         }));
         workbench.pushHistory({
+          sessionId: conn.sessionId,
           sql: sqlText,
           database: conn.activeProfile.database,
           tenant: conn.activeProfile.tenant,
@@ -205,6 +207,7 @@ export const App: React.FC = () => {
           error: { sql: sqlText, status: 0, message: msg, clientMs },
         }));
         workbench.pushHistory({
+          sessionId: conn.sessionId,
           sql: sqlText,
           database: conn.activeProfile.database,
           tenant: conn.activeProfile.tenant,
@@ -337,7 +340,7 @@ export const App: React.FC = () => {
         database: conn.activeProfile.database,
         txId: conn.asOfLsn === undefined ? txApi.tx?.txId : undefined,
         asOfLsn: conn.asOfLsn,
-        minLsn: conn.asOfLsn === undefined && conn.minLsn > 0 ? conn.minLsn : undefined,
+        minLsn: conn.asOfLsn === undefined && BigInt(conn.minLsn) > 0n ? conn.minLsn : undefined,
         signal: controller.signal,
       };
 
@@ -392,6 +395,7 @@ export const App: React.FC = () => {
                   };
                   setTabState(tabId, (prev) => ({ ...prev, results: [finished] }));
                   workbench.pushHistory({
+                    sessionId: conn.sessionId,
                     sql: finalSql,
                     database: conn.activeProfile.database,
                     tenant: conn.activeProfile.tenant,
@@ -453,6 +457,7 @@ export const App: React.FC = () => {
           }
 
           workbench.pushHistory({
+            sessionId: conn.sessionId,
             sql: finalSql,
             database: conn.activeProfile.database,
             tenant: conn.activeProfile.tenant,
@@ -591,6 +596,7 @@ export const App: React.FC = () => {
           conn.observeWriteLsn(data.commit_lsn);
           if (hasDdl) void conn.refreshSchema({ minLsnOverride: data.commit_lsn });
           workbench.pushHistory({
+            sessionId: conn.sessionId,
             sql: `<tx_batch ${spans.length} statements>\n${spans[0].text}`,
             database: conn.activeProfile.database,
             tenant: conn.activeProfile.tenant,
@@ -606,12 +612,12 @@ export const App: React.FC = () => {
             {
               database: conn.activeProfile.database,
               as_of_lsn: conn.asOfLsn,
-              min_lsn: conn.asOfLsn === undefined && conn.minLsn > 0 ? conn.minLsn : undefined,
+              min_lsn: conn.asOfLsn === undefined && BigInt(conn.minLsn) > 0n ? conn.minLsn : undefined,
               queries: spans.map((s) => ({ sql: s.text })),
             },
             {
               asOfLsn: conn.asOfLsn,
-              minLsn: conn.asOfLsn === undefined && conn.minLsn > 0 ? conn.minLsn : undefined,
+              minLsn: conn.asOfLsn === undefined && BigInt(conn.minLsn) > 0n ? conn.minLsn : undefined,
               signal: controller.signal,
             },
           );
@@ -644,6 +650,7 @@ export const App: React.FC = () => {
           if (hasDdl) void conn.refreshSchema({ minLsnOverride: data.lsn });
 
           workbench.pushHistory({
+            sessionId: conn.sessionId,
             sql: `<batch ${spans.length} statements>\n${spans[0].text}`,
             database: conn.activeProfile.database,
             tenant: conn.activeProfile.tenant,
@@ -933,6 +940,25 @@ export const App: React.FC = () => {
       onInsertJsonPath={handleInsertText}
     />
   );
+
+  if (conn.failure) {
+    const { source, keys } = conn.failure;
+    return (
+      <main role="alert" className="h-full flex items-center justify-center p-6"
+        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}>
+        <section className="max-w-lg space-y-4">
+          <h1 className="text-xl font-semibold">{t('generationChanged')}</h1>
+          <p className="text-sm">{t('generationReconnectHint')}</p>
+          {source && <p className="font-mono-code break-all text-xs">{source.cluster_uuid} · {source.generation}</p>}
+          {keys.length > 0 && <p className="text-sm break-all">{t('pendingRequestKeys')} {keys.join(', ')}</p>}
+          <button className="rounded-md px-4 py-2 text-sm font-medium" type="button"
+            style={{ background: 'var(--accent)', color: 'white' }} onClick={() => window.location.reload()}>
+            {t('reconnect')}
+          </button>
+        </section>
+      </main>
+    );
+  }
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--bg-canvas)' }}>

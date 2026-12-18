@@ -1,6 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use simpledb_sdk::{SdkError, SessionBinding};
 use reqwest::{Certificate, Identity, Method};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -50,6 +51,8 @@ def_structs! {
     struct Cli { #[command(subcommand)] command: Command }
     #[derive(Args, Debug, Clone)]
     struct ConnOpts {
+        /// Discover the Multi-Raft generation and pin it until this process exits.
+        #[arg(long)] native: bool,
         #[arg(long, default_value = "http://127.0.0.1:8000")] url: String, #[arg(long, default_value = "default")] tenant: String,
         #[arg(long)] api_key: Option<String>, #[arg(long, default_value = "default")] database: String,
         #[arg(long)] tls_ca: Option<String>, #[arg(long)] tls_client_cert: Option<String>, #[arg(long)] tls_client_key: Option<String>,
@@ -65,7 +68,7 @@ def_structs! {
         #[arg(long, default_value_t = 500)] rows: usize, #[arg(long, default_value = "sync")] durability: String, #[arg(long, default_value_t = 50)] batch_size: usize,
     }
     #[derive(Clone)]
-    struct HttpClient { client: reqwest::Client, sql_session: Option<String>, url: String, tenant: String, api_key: Option<String>, database: String }
+    struct HttpClient { binding: SessionBinding, client: reqwest::Client, sql_session: Option<String>, url: String, tenant: String, api_key: Option<String>, database: String }
     #[derive(Deserialize)]
     struct DumpColumnInfo { name: String, #[serde(rename = "type")] data_type: String }
     #[derive(Deserialize)]
@@ -86,15 +89,38 @@ impl HttpClient {
         fn is_dist(h: &reqwest::header::HeaderMap) -> bool => h.contains_key("x-db-global-ts") || h.contains_key("x-db-catalog-version");
         fn req(&self, m: Method, path: &str) -> reqwest::RequestBuilder => { let r = self.client.request(m, format!("{}{path}", self.url)).header("x-db-tenant", &self.tenant).header("x-db-database", &self.database); let r = self.api_key.iter().fold(r, |r, k| r.header("authorization", format!("Bearer {k}"))); self.sql_session.iter().fold(r, |r, id| r.header("x-db-session-id", id)) };
         async fn q(&self, sql: &str) -> Result<Value> => self.query(sql, None, None, None).await.map(|(v, _)| v);
-        async fn tx_raw(&self, path: &str, tx_id: Option<&str>, body: &Value) -> Result<(Value, bool)> => { let r = tx_id.into_iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, t| r.header("x-tx-id", t)).json(body).send().await?; let d = Self::is_dist(r.headers()); Ok((r.json().await?, d)) };
-        async fn delete_path(&self, path: &str, ok_404: bool) -> Result<()> => { let r = self.req(Method::DELETE, path).timeout(Duration::from_secs(10)).send().await?; let st = r.status(); ensure!(st.is_success() || (ok_404 && st.as_u16() == 404), "HTTP {st}: {}", r.text().await.unwrap_or_default()); Ok(()) };
+        async fn tx_raw(&self, path: &str, tx_id: Option<&str>, body: &Value) -> Result<(Value, bool)> => {
+            let mut h=Vec::new();
+            if let Some(id)=tx_id { h.push(("x-tx-id",id.to_owned())); }
+            if path=="/v1/tx/commit" {h.push(("idempotency-key",uuid::Uuid::new_v4().to_string()));}
+            self.post_json(path,&h,body,1).await
+        };
+        async fn delete_path(&self, path: &str, ok_404: bool) -> Result<()> => { let r = self.binding.send(self.req(Method::DELETE, path).timeout(Duration::from_secs(10)),None).await?; let st = r.status(); ensure!(st.is_success() || (ok_404 && st.as_u16() == 404), "HTTP {st}: {}", r.text().await.unwrap_or_default()); Ok(()) };
         async fn tx_batch(&self, stmts: Vec<Value>, k: &str) -> Result<u64> => { let (v, _): (Value, _) = self.post_json("/v1/tx/batch", &[("idempotency-key", k.into())], &json!({"statements": stmts}), 4).await?; Ok(v["results"].as_array().ok_or_else(|| anyhow::anyhow!("invalid tx_batch"))?.iter().map(|r| r["rows_affected"].as_u64().unwrap_or(0)).sum()) };
         async fn ensure_sql_session(&mut self) -> Result<()> => { if self.sql_session.is_none() { let (v, _): (Value, _) = self.post_json("/v1/sessions", &[], &json!({}), 1).await?; self.sql_session = Some(v["session_id"].as_str().ok_or_else(|| anyhow::anyhow!("missing session_id"))?.into()); } Ok(()) };
         async fn close_sql_session(&mut self) -> Result<()> => { if let Some(id) = self.sql_session.take() { self.delete_path(&format!("/v1/sessions/{id}"), false).await?; } Ok(()) };
-        async fn bench_post(&self, path: &str, dur: &str, body: &Value) -> Result<String> => { let r = self.req(Method::POST, path).timeout(Duration::from_secs(60)).header("x-db-durability", dur).json(body).send().await?; ensure!(r.status().is_success(), "HTTP {}", r.status()); let role = r.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()).unwrap_or("primary").into(); let _ = r.bytes().await?; Ok(role) };
-        async fn query(&self, sql: &str, tx: Option<&str>, lsn: Option<u64>, idem: Option<&str>) -> Result<(Value, bool)> => { let retry = tx.is_none() && (idem.is_some() || is_safe_ro_retry_sql(sql)); let h: Vec<_> = [tx.map(|v| ("x-tx-id", v.into())), lsn.map(|v| ("x-db-min-lsn", v.to_string())), idem.map(|v| ("idempotency-key", v.into()))].into_iter().flatten().collect(); self.post_json("/v1/query", &h, &json!({ "sql": sql, "params": [] }), if retry { 4 } else { 1 }).await };
-        fn new(conn: &ConnOpts, pool: usize) -> Result<Self> => { let mut b = reqwest::Client::builder().tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(10)).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64)); if let Some(ca) = &conn.tls_ca { b = Certificate::from_pem_bundle(&std::fs::read(ca)?)?.into_iter().fold(b, |b, c| b.add_root_certificate(c)); } match (&conn.tls_client_cert, &conn.tls_client_key) { (Some(cp), Some(kp)) => { b = b.identity(Identity::from_pem(&[std::fs::read(cp)?, b"\n".to_vec(), std::fs::read(kp)?].concat())?); } (None, None) => {} _ => bail!("both --tls-client-cert and --tls-client-key must be provided together"), } Ok(Self { client: b.build()?, sql_session: None, url: conn.url.trim_end_matches('/').into(), tenant: conn.tenant.clone(), api_key: conn.api_key.clone(), database: conn.database.clone() }) };
-        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, bool)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; for attempt in 0..attempts { let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match r.json(body).send().await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let (st, dist) = (resp.status(), Self::is_dist(resp.headers())); let txt = match resp.text().await { Ok(t) => t, Err(_) if retry && st.is_success() => { sleep(Duration::from_millis(100u64 << attempt)).await; continue; } Err(e) if st.is_success() => return Err(e.into()), Err(_) => String::new() }; ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, dist)); } Err(_) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
+        async fn bench_post(&self, path: &str, dur: &str, body: &Value) -> Result<String> => { let mut op = self.req(Method::POST, path).timeout(Duration::from_secs(60)).header("x-db-durability", dur).json(body);
+            let write=path=="/v1/tx/batch" || body["sql"].as_str().is_some_and(|sql|!is_safe_ro_retry_sql(sql));
+            let key=(write && self.binding.identity().is_some()).then(||uuid::Uuid::new_v4().to_string());
+            if let Some(k)=&key {op=op.header("idempotency-key",k);}
+            let r = self.binding.send(op,key.as_deref()).await?;
+            let status=r.status();
+            let role = r.headers().get("x-db-node-role").and_then(|v| v.to_str().ok()).unwrap_or("primary").into();
+            let raw = r.bytes().await?;
+            self.binding.check_error(status.as_u16(),&raw,key.as_deref())?;
+            ensure!(status.is_success(), "HTTP {status}");
+            Ok(role) };
+        async fn query(&self, sql: &str, tx: Option<&str>, lsn: Option<u64>, idem: Option<&str>) -> Result<(Value, bool)> => { let generated = (tx.is_none() && self.binding.identity().is_some() && idem.is_none() && !is_safe_ro_retry_sql(sql)).then(||uuid::Uuid::new_v4().to_string());
+            let idem=idem.or(generated.as_deref());
+            let retry = tx.is_none() && (idem.is_some() || is_safe_ro_retry_sql(sql)); let h: Vec<_> = [tx.map(|v| ("x-tx-id", v.into())), lsn.map(|v| ("x-db-min-lsn", v.to_string())), idem.map(|v| ("idempotency-key", v.into()))].into_iter().flatten().collect(); self.post_json("/v1/query", &h, &json!({ "sql": sql, "params": [] }), if retry { 4 } else { 1 }).await };
+        async fn new(conn: &ConnOpts, pool: usize) -> Result<Self> => { let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).tcp_nodelay(true).tcp_keepalive(Duration::from_secs(15)).connect_timeout(Duration::from_secs(10)).no_gzip().no_zstd().pool_max_idle_per_host(pool.max(64)); if let Some(ca) = &conn.tls_ca { b = Certificate::from_pem_bundle(&std::fs::read(ca)?)?.into_iter().fold(b, |b, c| b.add_root_certificate(c)); } match (&conn.tls_client_cert, &conn.tls_client_key) { (Some(cp), Some(kp)) => { b = b.identity(Identity::from_pem(&[std::fs::read(cp)?, b"\n".to_vec(), std::fs::read(kp)?].concat())?); } (None, None) => {} _ => bail!("both --tls-client-cert and --tls-client-key must be provided together"), } let client=b.build()?;
+            let binding=if conn.native { SessionBinding::discover(&client,&conn.url,true).await? } else { SessionBinding::standalone() };
+            Ok(Self { binding,client, sql_session: None, url: conn.url.trim_end_matches('/').into(), tenant: conn.tenant.clone(), api_key: conn.api_key.clone(), database: conn.database.clone() }) };
+        async fn post_raw(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(String, bool)> => { let attempts = if self.sql_session.is_some() { 1 } else { max_attempts.max(1) }; let key=hdrs.iter().find(|(name,_)|*name=="idempotency-key").map(|(_,k)|k.as_str());
+            for attempt in 0..attempts {
+                if attempt>0 {self.binding.verify_target(&self.client,&self.url,key).await?;}
+                let r = hdrs.iter().fold(self.req(Method::POST, path).timeout(Duration::from_secs(60)), |r, (k, v)| r.header(*k, v)); let retry = attempt + 1 < attempts; match self.binding.send(r.json(body),key).await { Ok(resp) if matches!(resp.status().as_u16(), 429 | 502..=504) && retry => {} Ok(resp) => { let (st, dist) = (resp.status(), Self::is_dist(resp.headers())); let txt = match resp.text().await { Ok(t) => t, Err(_) if retry && st.is_success() => { sleep(Duration::from_millis(100u64 << attempt)).await; continue; } Err(e) if st.is_success() => return Err(e.into()), Err(_) => String::new() }; self.binding.check_error(st.as_u16(),txt.as_bytes(),key)?;
+                ensure!(st.is_success(), "HTTP {st}: {txt}"); return Ok((txt, dist)); } Err(SdkError::Transport(_)) if retry => {} Err(e) => return Err(e.into()), } sleep(Duration::from_millis(100u64 << attempt)).await; } bail!("{path} retries exhausted") };
     }
     async fn post_json<T: DeserializeOwned>(&self, path: &str, hdrs: &[(&str, String)], body: &Value, max_attempts: usize) -> Result<(T, bool)> { let (txt, dist) = self.post_raw(path, hdrs, body, max_attempts).await?; Ok((serde_json::from_str(&txt)?, dist)) }
 }
@@ -102,17 +128,17 @@ impl HttpClient {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Repl { conn } => run_repl(conn).await,
-        Command::Exec { conn, sql } => { print_query_result(&HttpClient::new(&conn, 4)?.q(&sql).await?); Ok(()) }
+        Command::Exec { conn, sql } => { print_query_result(&HttpClient::new(&conn, 4).await?.q(&sql).await?); Ok(()) }
         Command::Dump(a) => run_dump(a).await, Command::Load(a) => run_load(a).await, Command::Bench(a) => run_bench(a).await,
     }
 }
 fns! {
     async fn run_repl(conn: ConnOpts) -> Result<()> => {
         use tokio::io::AsyncBufReadExt;
-        let mut hc = HttpClient::new(&conn, 4)?; let (mut active_tx, mut last_lsn) = (None::<String>, None::<u64>);
+        let mut hc = HttpClient::new(&conn, 4).await?; let (mut active_tx, mut last_lsn) = (None::<String>, None::<u64>);
         println!("Connected to {} (tenant={}, db={})\nCommands: \\begin, \\commit, \\rollback, \\tenant <slug>, \\health, \\quit", hc.url, hc.tenant, hc.database);
         let (mut reader, mut stdout, mut buf) = (tokio::io::BufReader::new(tokio::io::stdin()), io::stdout(), Vec::new()); loop {
-            let tag = if active_tx.is_some() { "[TX] " } else { "" }; print!("simpledb({}/{}) {tag}> ", hc.tenant, hc.database);
+            hc.binding.ensure_current(None)?; let tag = if active_tx.is_some() { "[TX] " } else { "" }; print!("simpledb({}/{}) {tag}> ", hc.tenant, hc.database);
             let _ = stdout.flush(); buf.clear(); let n = match reader.read_until(b'\n', &mut buf).await {
                 Ok(0) => break, Ok(n) => n, Err(e) => { eprintln!("ERROR reading stdin: {e}"); break; }
             }; let Ok(raw) = std::str::from_utf8(&buf[..n]) else { eprintln!("ERROR: invalid UTF-8 input line"); continue; };
@@ -123,7 +149,7 @@ fns! {
                 (hc.tenant, last_lsn) = (cmd[8..].trim().into(), None); println!("Switched tenant to '{}'", hc.tenant);
             } else if cmd == "\\health" {
                 let u = format!("{}/v1/health", hc.url);
-                match async { Ok::<_, anyhow::Error>(hc.client.get(u).timeout(Duration::from_secs(60)).send().await?.json::<Value>().await?) }.await {
+                match async { Ok::<_, anyhow::Error>(hc.binding.send(hc.client.get(u).timeout(Duration::from_secs(60)),None).await?.json::<Value>().await?) }.await {
                     Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())), Err(e) => eprintln!("ERROR: {e}"),
                 }
             } else if cmd == "\\begin" || cmd.eq_ignore_ascii_case("BEGIN") {
@@ -169,7 +195,7 @@ fns! {
     };
     async fn run_bench(a: BenchArgs) -> Result<()> => {
         use Workload::*;
-        let hc = HttpClient::new(&a.conn, a.concurrency)?; let (cities, r) = (["Shanghai", "Beijing", "Tokyo", "London", "NYC"], a.rows);
+        let hc = HttpClient::new(&a.conn, a.concurrency).await?; let (cities, r) = (["Shanghai", "Beijing", "Tokyo", "London", "NYC"], a.rows);
         let (tbl, cols, chunk, n, extra) = match a.workload {
             BankTransfer => ("bench_accounts", "id, balance", 50, r.max(20), "balance BIGINT NOT NULL"),
             JsonOltp => ("bench_events", "id, payload", 25, r, "payload JSON NOT NULL"),
@@ -207,7 +233,12 @@ fns! {
                         }
                         JsonOltp if seq.is_multiple_of(5) => qj("UPDATE bench_events SET payload = JSON_SET(payload, '$.user.city', ?) WHERE id = ?", json!([cities[(seq as usize) % 5], id])),
                         JsonOltp => qj("SELECT id, payload->>'$.user.city' FROM bench_events WHERE payload->>'$.user.city' = ? LIMIT 10", json!([cities[(id as usize) % 5]])),
-                    }; if let Ok(role) = hc.bench_post(path, &dur, &body).await {
+                    }; let result = hc.bench_post(path, &dur, &body).await;
+                    if hc.binding.is_closed() {
+                        if let Err(error) = result { eprintln!("Benchmark stopped: {error}"); }
+                        break;
+                    }
+                    if let Ok(role) = result {
                         c[0].fetch_add(ops, Ordering::Relaxed); c[if role == "replica" { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
                         lats.push(t0.elapsed().as_micros() as u64);
                     } else { c[1].fetch_add(1, Ordering::Relaxed); }
@@ -216,6 +247,7 @@ fns! {
             }));
         }
         let mut lat = Vec::new(); for h in handles { lat.extend(h.await?); }
+        hc.binding.ensure_current(None)?;
         lat.sort_unstable(); let elapsed = start_all.elapsed().as_secs_f64(); let [ok, err, ph, rh] = ctrs.map(|c| c.load(Ordering::Relaxed));
         let pct = |p: f64| lat.get(((lat.len() as f64 * p) as usize).min(lat.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1000.0;
         let (tps, p50, p95, p99) = (ok as f64 / elapsed.max(0.001), pct(0.50), pct(0.95), pct(0.99));
@@ -278,7 +310,7 @@ fns! {
     fn dump_header(fmt: DumpFormat, tn: &str, db: &str, lsn: u64) -> String => match fmt { DumpFormat::Sql => format!("-- SimpleDB logical dump (tenant={tn}, db={db}, as_of_lsn={lsn})"), DumpFormat::Jsonl => json!({"type": "meta", "tenant": tn, "database": db, "as_of_lsn": lsn}).to_string() };
     #[allow(clippy::too_many_arguments)] fn write_dump_row(w: &mut impl Write, fmt: DumpFormat, tbl: &str, qtbl: &str, cl: &str, cn: &[&str], ct: &[&str], r: &[Value]) -> Result<()> => { let get = |i| r.get(i).unwrap_or(&Value::Null); match fmt { DumpFormat::Sql => { let v: Vec<_> = ct.iter().enumerate().map(|(i, c)| sql_literal_for_col(get(i), c)).collect(); writeln!(w, "INSERT INTO {qtbl} ({cl}) VALUES ({});", v.join(", "))? } DumpFormat::Jsonl => { let v: Vec<_> = (0..cn.len()).map(|i| get(i).clone()).collect(); writeln!(w, "{}", json!({"type": "row", "table": tbl, "columns": cn, "column_types": ct, "values": v}))? } }; Ok(()) };
     fn deterministic_load_run_id_file(tenant: &str, db: &str, path: &str) -> Result<String> => { let mut h = Sha256::new(); for p in [tenant.as_bytes(), &[0u8], db.as_bytes(), &[0u8]] { h.update(p); } io::copy(&mut std::fs::File::open(path)?, &mut h)?; Ok(h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()) };
-    async fn run_load(a: LoadArgs) -> Result<()> => { let mut hc = HttpClient::new(&a.conn, 8)?; let (res, cl) = (load_file(&mut hc, &a.input, a.format, a.batch_size).await, hc.close_sql_session().await); let (d, r, b) = match (res, cl) { (Err(l), Err(c)) => bail!("{l:#}; failed to close SQL session: {c:#}"), (Err(e), _) | (_, Err(e)) => return Err(e), (Ok(c), Ok(())) => c }; println!("Loaded {d} DDL statements and {r} rows ({b} batches) from {}", a.input); Ok(()) };
+    async fn run_load(a: LoadArgs) -> Result<()> => { let mut hc = HttpClient::new(&a.conn, 8).await?; let (res, cl) = (load_file(&mut hc, &a.input, a.format, a.batch_size).await, hc.close_sql_session().await); let (d, r, b) = match (res, cl) { (Err(l), Err(c)) => bail!("{l:#}; failed to close SQL session: {c:#}"), (Err(e), _) | (_, Err(e)) => return Err(e), (Ok(c), Ok(())) => c }; println!("Loaded {d} DDL statements and {r} rows ({b} batches) from {}", a.input); Ok(()) };
 }
 
 struct TempFileGuard(std::path::PathBuf, bool);
@@ -345,7 +377,7 @@ impl SqlSplitter {
 }
 fns! {
     async fn run_dump(a: DumpArgs) -> Result<()> => {
-        let hc = HttpClient::new(&a.conn, 4)?; let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        let hc = HttpClient::new(&a.conn, 4).await?; let env_u = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         let (mut body, mut hdrs) = (json!({ "database": hc.database }), Vec::new());
         if let Some(l) = a.as_of_lsn { body["as_of_lsn"] = json!(l); hdrs.push(("x-db-as-of-lsn", l.to_string())); }
         if let Some(t) = env_u("SIMPLEDB_DUMP_TTL_SECS") { body["ttl_secs"] = json!(t); }
@@ -475,8 +507,8 @@ mod tests {
                 .await;
         }); let conn = ConnOpts {
             url: format!("http://{addr}"), tenant: "default".into(), database: "default".into(), api_key: None,
-            tls_ca: None, tls_client_cert: None, tls_client_key: None,
-        }; let hc = HttpClient::new(&conn, 2).unwrap();
+            native:false, tls_ca: None, tls_client_cert: None, tls_client_key: None,
+        }; let hc = HttpClient::new(&conn, 2).await.unwrap();
         // With max_attempts=2: attempt 1 truncated body triggers retry and attempt 2 succeeds.
         let (v, _): (Value, _) = hc.post_json("/v1/query", &[], &json!({"sql": "SELECT 42", "params": []}), 2).await.unwrap();
         assert_eq!(v["rows"], json!([[42]]));

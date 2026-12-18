@@ -2,6 +2,10 @@
 
 Zero-dependency Python 3.9+ HTTP/JSON OLTP client built purely on the Python standard library (`urllib.request`, `ssl`, `json`).
 
+## Native Multi-Raft
+
+Use `SimpleDbClient.native(url, **kwargs)` to discover and bind the cluster before the first operation. On `GenerationMismatch`, stop using all sessions derived from that client, including open streams and transactions. Reconnect explicitly with a fresh client. Keep the source identity and idempotency key for ambiguous writes. Use `lookup_receipt(source, scope, key, digest)` to check a [receipt](../../docs/NATIVE_CLUSTER.md) without advancing the new session's watermark. An unknown outcome requires reconciliation before resubmission.
+
 ## Features
 - **Automatic Causal RYW (`X-DB-Min-LSN`)**: tracks `last_lsn` per session and passes `X-DB-Min-LSN` on subsequent reads.
 - **Automatic Idempotency & Retry**: attaches UUID v4 `Idempotency-Key` on writes/commits and retries retryable errors (`409`, `429`, `503`) with exponential backoff.

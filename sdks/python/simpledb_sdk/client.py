@@ -8,6 +8,7 @@ import math
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -388,10 +389,15 @@ class SimpleDbTransaction:
         prior_transport_err: Optional[Exception] = None
         for attempt in range(max_attempts):
             try:
+                if attempt:
+                    self._client._verify_retry(extra["idempotency-key"])
                 data = self._client._request_json("POST", "/v1/tx/commit", extra, body, allow_retry=False)
                 self._finished = True
                 commit_lsn = int(data["commit_lsn"])
                 return commit_lsn
+            except GenerationMismatch:
+                self._finished = True
+                raise
             except SimpleDbError as err:
                 if err.http_status == 429 and attempt + 1 < max_attempts:
                     time.sleep(self._client.retry.delay_for(attempt))
@@ -430,6 +436,59 @@ class SimpleDbTransaction:
         )
 
 
+@dataclass(frozen=True)
+class ClusterIdentity:
+    cluster_uuid: str
+    generation: int
+
+    def __post_init__(self):
+        identifier = uuid.UUID(self.cluster_uuid)
+        if (not identifier.int or str(identifier) != self.cluster_uuid or
+                type(self.generation) is not int or not 0 < self.generation < 2**64):
+            raise ValueError("Invalid cluster identity")
+
+    def headers(self):
+        return {"x-db-cluster-uuid": self.cluster_uuid, "x-db-generation": str(self.generation)}
+
+
+class GenerationMismatch(SimpleDbError):
+    def __init__(self, identity, key):
+        super().__init__(409, 1105, "HY000", "GENERATION_MISMATCH. Reconnect and verify pending writes.")
+        self.identity = identity
+        self.idempotency_key = key
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class _Binding:
+    def __init__(self, identity: Optional[ClusterIdentity] = None):
+        self.identity = identity
+        self.lock = threading.RLock()
+        self.closed = False
+
+    def ensure(self, key=None):
+        with self.lock:
+            if self.closed:
+                raise GenerationMismatch(self.identity, key)
+
+    def retire(self):
+        with self.lock:
+            self.closed = True
+
+    def check(self, headers, key=None):
+        expected = self.identity.headers() if self.identity else {}
+        for name in ("x-db-cluster-uuid", "x-db-generation"):
+            actual = headers.get_all(name, []) if hasattr(headers, "get_all") else (
+                [headers[name]] if name in headers else []
+            )
+            if actual != ([expected[name]] if name in expected else []):
+                self.retire()
+        self.ensure(key)
+
+
 class SimpleDbClient:
     """Zero-dependency Python HTTP client for SimpleDB with causal RYW, auto-idempotency, and TLS/mTLS."""
 
@@ -448,7 +507,9 @@ class SimpleDbClient:
         tls_ca_file: Optional[str] = None,
         tls_client_cert: Optional[str] = None,
         tls_client_key: Optional[str] = None,
+        _binding: Optional[_Binding] = None,
     ) -> None:
+        self._binding = _binding or _Binding()
         self.base_url = url.rstrip("/")
         self.tenant = tenant
         self.database = database
@@ -465,6 +526,77 @@ class SimpleDbClient:
         self._last_lsn = 0
         self._last_global_ts = 0
         self.sql_session_id: Optional[str] = None
+
+    @classmethod
+    def native(cls, url: str, **kwargs) -> "SimpleDbClient":
+        client = cls(url, **kwargs)
+        client._binding = _Binding(client._discover())
+        return client
+
+    @property
+    def cluster_identity(self) -> Optional[ClusterIdentity]:
+        return self._binding.identity
+
+    def retire(self):
+        self._binding.retire()
+
+    def _open(self, req):
+        # Redirects could send credentials or a bound write to a different target.
+        opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=self._ssl_ctx))
+        return opener.open(req, timeout=self.timeout_secs)
+
+    def _discover(self) -> ClusterIdentity:
+        req = urllib.request.Request(self.base_url + "/v1/identity", method="GET")
+        with self._open(req) as resp:
+            if resp.status != 200:
+                raise ValueError("Identity discovery failed")
+            raw = resp.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("Oversized discovery response")
+            identity = ClusterIdentity(**json.loads(raw))
+            _Binding(identity).check(resp.headers)
+        return identity
+
+    def _verify_retry(self, key):
+        self._binding.ensure(key)
+        if self.cluster_identity is not None:
+            try:
+                if self._discover() != self.cluster_identity:
+                    self.retire()
+            except (GenerationMismatch, TypeError, ValueError):
+                self.retire()
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code in (429, 502, 503, 504):
+                    raise
+                self.retire()
+            self._binding.ensure(key)
+
+    def _check_error(self, exc, raw, key):
+        self._binding.check(exc.headers, key)
+        if exc.code == 409:
+            try:
+                if json.loads(raw)["error"]["code"] == "GENERATION_MISMATCH":
+                    self.retire()
+            except (ValueError, TypeError, KeyError):
+                pass
+        self._binding.ensure(key)
+
+    def _observe(self, response, key):
+        with self._binding.lock:
+            self._binding.check(response.headers, key)
+            lsn = response.headers.get("x-db-lsn")
+            ts = response.headers.get("x-db-global-ts")
+            catalog = response.headers.get("x-db-catalog-version")
+            if ts and ts.isdigit():
+                self._last_global_ts = max(self._last_global_ts, int(ts))
+            elif not catalog and lsn and lsn.isdigit():
+                self.observe_lsn(int(lsn))
+            return bool(ts or catalog or lsn)
+
+    def lookup_receipt(self, source: ClusterIdentity, scope: str, key: str, digest: str) -> Dict[str, Any]:
+        body = {"source": vars(source), "scope": scope, "key": key, "digest": digest}
+        return self._request_json("POST", "/v1/recovery/lookup", None, body, allow_retry=False)
 
     def _build_ssl_context(self) -> Optional[ssl.SSLContext]:
         if not (self._tls_ca_file or self._tls_client_cert or self.base_url.startswith("https://")):
@@ -483,8 +615,9 @@ class SimpleDbClient:
         return self._last_global_ts
 
     def observe_lsn(self, lsn: int) -> None:
-        if lsn > self._last_lsn:
-            self._last_lsn = lsn
+        with self._binding.lock:
+            self._binding.ensure()
+            self._last_lsn = max(lsn, self._last_lsn)
 
     def new_session(self) -> "SimpleDbClient":
         return SimpleDbClient(
@@ -500,6 +633,7 @@ class SimpleDbClient:
             tls_ca_file=self._tls_ca_file,
             tls_client_cert=self._tls_client_cert,
             tls_client_key=self._tls_client_key,
+            _binding=self._binding,
         )
 
     def open_sql_session(self) -> None:
@@ -528,6 +662,7 @@ class SimpleDbClient:
             tls_ca_file=self._tls_ca_file,
             tls_client_cert=self._tls_client_cert,
             tls_client_key=self._tls_client_key,
+            _binding=self._binding,
         )
 
     def _build_headers(
@@ -553,6 +688,9 @@ class SimpleDbClient:
                 hdrs["Authorization"] = f"Bearer {self.api_key}"
         if extra:
             hdrs.update(extra)
+        self._binding.ensure(hdrs.get("idempotency-key"))
+        if self.cluster_identity is not None:
+            hdrs.update(self.cluster_identity.headers())
         return hdrs
 
     def _request_raw(
@@ -567,6 +705,11 @@ class SimpleDbClient:
     ) -> tuple[bytes, bool]:
         url = f"{self.base_url}{path}"
         headers = self._build_headers(extra_headers, is_admin=is_admin)
+        key = headers.get("idempotency-key")
+        lookup = path == "/v1/recovery/lookup"
+        if lookup:
+            headers.pop("x-db-min-global-ts", None)
+            headers.pop("X-DB-Session-ID", None)
         payload = None if body is None else json.dumps(body, default=_json_default_nested, allow_nan=False).encode("utf-8")
         max_attempts = (self.retry.max_retries + 1) if allow_retry else 1
         last_err: Optional[Exception] = None
@@ -574,20 +717,20 @@ class SimpleDbClient:
         for attempt in range(max_attempts):
             req = urllib.request.Request(url, data=payload, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx) as resp:
-                    lsn_hdr = resp.headers.get("x-db-lsn")
-                    global_ts = resp.headers.get("x-db-global-ts")
-                    catalog = resp.headers.get("x-db-catalog-version")
-                    if global_ts and global_ts.isdigit():
-                        self._last_global_ts = max(self._last_global_ts, int(global_ts))
-                    elif not catalog and lsn_hdr and lsn_hdr.isdigit():
-                        self.observe_lsn(int(lsn_hdr))
-                    return resp.read(), bool(global_ts or catalog or lsn_hdr)
+                if attempt:
+                    self._verify_retry(key)
+                self._binding.ensure(key)
+                with self._open(req) as resp:
+                    self._binding.check(resp.headers, key)
+                    raw = resp.read()
+                    self._binding.ensure(key)
+                    return raw, lookup or self._observe(resp, key)
             except urllib.error.HTTPError as exc:
                 try:
                     raw = exc.read()
                 finally:
                     exc.close()
+                self._check_error(exc, raw, key)
                 err = _parse_server_error(exc.code, raw)
                 if allow_retry and attempt + 1 < max_attempts and err.retryable:
                     time.sleep(self.retry.delay_for(attempt, exc.headers.get("retry-after")))
@@ -618,6 +761,7 @@ class SimpleDbClient:
             method, path, extra_headers, body, allow_retry=allow_retry, is_admin=is_admin
         )
         result = json.loads(raw.decode("utf-8")) if raw else {}
+        self._binding.ensure((extra_headers or {}).get("idempotency-key"))
         if not observed and isinstance(result, dict) and not is_admin:
             for field in ("lsn", "commit_lsn", "read_lsn"):
                 if isinstance(result.get(field), int):
@@ -733,16 +877,18 @@ class SimpleDbClient:
         payload = json.dumps({"sql": sql, "params": _encode_params(params)}, default=_json_default_nested, allow_nan=False).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
         try:
-            resp = urllib.request.urlopen(req, timeout=self.timeout_secs, context=self._ssl_ctx)
+            resp = self._open(req)
         except urllib.error.HTTPError as exc:
             try:
                 raw = exc.read()
             finally:
                 exc.close()
+            self._check_error(exc, raw, None)
             raise _parse_server_error(exc.code, raw) from None
 
         header_line = ""
         try:
+            self._binding.check(resp.headers)
             for raw_line in resp:
                 decoded = raw_line.decode("utf-8").strip()
                 if decoded:
@@ -752,7 +898,8 @@ class SimpleDbClient:
                 resp.close()
                 raise RuntimeError("Empty NDJSON stream response")
             header = json.loads(header_line)
-            self.observe_lsn(int(header.get("lsn", 0)))
+            if not self._observe(resp, None):
+                self.observe_lsn(int(header.get("lsn", 0)))
         except Exception:
             resp.close()
             raise
@@ -761,7 +908,9 @@ class SimpleDbClient:
             for raw_line in resp:
                 decoded = raw_line.decode("utf-8").strip()
                 if decoded:
+                    self._binding.ensure()
                     yield json.loads(decoded)
+            self._binding.ensure()
 
         return QueryStream(header, _row_iter(), closer=resp.close)
 

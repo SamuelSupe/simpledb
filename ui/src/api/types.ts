@@ -1,3 +1,5 @@
+export type Lsn = number | string;
+
 export type NodeRole = 'primary' | 'replica' | 'router';
 export type IsolationLevel = 'repeatable_read' | 'strict_snapshot' | 'read_committed';
 export type Durability = 'sync' | 'async';
@@ -16,8 +18,8 @@ export interface QueryRequest {
   params?: unknown[];
   database?: string;
   tx_id?: string;
-  min_lsn?: number;
-  as_of_lsn?: number;
+  min_lsn?: Lsn;
+  as_of_lsn?: Lsn;
   durability?: Durability;
   timeout_ms?: number;
 }
@@ -27,7 +29,7 @@ export interface QueryResponse {
   rows: unknown[][];
   rows_affected: number;
   last_insert_id: number | null;
-  lsn: number;
+  lsn: Lsn;
   node_role: NodeRole;
   execution_ms: number;
   new_database?: string;
@@ -41,14 +43,14 @@ export interface BatchStatement {
 export interface QueryBatchRequest {
   database?: string;
   durability?: Durability;
-  min_lsn?: number;
-  as_of_lsn?: number;
+  min_lsn?: Lsn;
+  as_of_lsn?: Lsn;
   queries: BatchStatement[];
 }
 
 export interface QueryBatchResponse {
   results: QueryResponse[];
-  lsn: number;
+  lsn: Lsn;
   node_role: NodeRole;
   duration_ms: number;
 }
@@ -62,7 +64,7 @@ export interface BatchTxRequest {
 
 export interface BatchTxResponse {
   results: QueryResponse[];
-  commit_lsn: number;
+  commit_lsn: Lsn;
   duration_ms: number;
 }
 
@@ -73,13 +75,13 @@ export interface BeginTxRequest {
 
 export interface BeginTxResponse {
   tx_id: string;
-  read_lsn: number;
+  read_lsn: Lsn;
   expires_in_secs: number;
   node_role: NodeRole;
 }
 
 export interface CommitTxResponse {
-  commit_lsn: number;
+  commit_lsn: Lsn;
   duration_ms: number;
 }
 
@@ -91,7 +93,7 @@ export interface HealthInfo {
   status: string;
   role: NodeRole;
   cell_id?: string;
-  visible_lsn: number;
+  visible_lsn: Lsn;
   writer_epoch?: number;
   active_txns?: number;
   // Router-specific fields
@@ -169,8 +171,8 @@ export interface SchemaResponse {
   tables: TableSchemaSummary[];
   views: ViewSchemaSummary[];
   triggers: TriggerSchemaSummary[];
-  lsn: number;
-  as_of_lsn?: number;
+  lsn: Lsn;
+  as_of_lsn?: Lsn;
   node_role: NodeRole;
 }
 
@@ -239,6 +241,7 @@ export interface SqlTab {
 }
 
 export interface QueryHistoryEntry {
+  sessionId?: string;
   id: string;
   sql: string;
   database: string;
@@ -248,7 +251,7 @@ export interface QueryHistoryEntry {
   executionMs: number;
   rowsCount: number;
   rowsAffected: number;
-  lsn?: number;
+  lsn?: Lsn;
   errorMessage?: string;
   starred?: boolean;
 }
@@ -263,7 +266,7 @@ export interface SqlSnippet {
 
 export interface ActiveTransactionState {
   txId: string;
-  readLsn: number;
+  readLsn: Lsn;
   isolation: IsolationLevel;
   readOnly: boolean;
   expiresInSecs: number;
@@ -278,7 +281,7 @@ export interface ExecutionResultItem {
   rows: unknown[][];
   rowsAffected: number;
   lastInsertId: number | null;
-  lsn: number;
+  lsn: Lsn;
   nodeRole: NodeRole;
   serverMs: number;
   clientMs: number;

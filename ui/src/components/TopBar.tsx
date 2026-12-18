@@ -1,3 +1,5 @@
+import { maxLsn, parseLsn } from '../api/session';
+import type { Lsn } from '../api/types';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
@@ -25,14 +27,14 @@ interface TopBarProps {
   healthStatus: 'connecting' | 'connected' | 'disconnected';
   authMe?: AuthMeResponse | null;
   databases: string[];
-  asOfLsn?: number;
-  minLsn: number;
-  recentLsns: { lsn: number; time: string }[];
+  asOfLsn?: Lsn;
+  minLsn: Lsn;
+  recentLsns: { lsn: Lsn; time: string }[];
   sidebarOpen: boolean;
   theme: Theme;
   onToggleSidebar: () => void;
   onSelectDatabase: (db: string) => void;
-  onChangeAsOfLsn: (lsn: number | undefined) => void;
+  onChangeAsOfLsn: (lsn: Lsn | undefined) => void;
   onOpenConnectionModal: () => void;
   onLogoutSso?: () => void;
   onOpenShortcuts: () => void;
@@ -101,9 +103,8 @@ export const TopBar: React.FC<TopBarProps> = ({
       setTtOpen(false);
       return;
     }
-    const parsed = Number(trimmed);
-    if (Number.isInteger(parsed) && parsed >= 0) {
-      onChangeAsOfLsn(parsed);
+    if (/^\d{1,20}$/.test(trimmed) && BigInt(trimmed) <= 18446744073709551615n) {
+      onChangeAsOfLsn(parseLsn(trimmed));
       setTtOpen(false);
     }
   };
@@ -326,13 +327,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const cur = Math.max(health?.visible_lsn ?? 0, minLsn);
+                    const cur = maxLsn(health?.visible_lsn ?? 0, minLsn);
                     setTtInput(String(cur));
                   }}
                   className="underline hover:opacity-80"
                   style={{ color: 'var(--accent)' }}
                 >
-                  {t('useCurrentLsn')} ({Math.max(health?.visible_lsn ?? 0, minLsn)})
+                  {t('useCurrentLsn')} ({maxLsn(health?.visible_lsn ?? 0, minLsn)})
                 </button>
                 {asOfLsn !== undefined && (
                   <button

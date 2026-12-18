@@ -47,10 +47,14 @@ public final class SimpleDbTransaction implements AutoCloseable {
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             if (attempt > 0) client.backoffSleep(attempt);
             try {
+                if (attempt > 0) client.verifyRetry(idemKey);
                 Map<String, Object> res = client.postJsonWithTxIdem("/v1/tx/commit", Map.of("tx_id", txId), txId, idemKey, false);
                 closed = true;
                 long commitLsn = QueryResult.asLong(res.get("commit_lsn"), 0L);
                 return commitLsn;
+            } catch (GenerationMismatch mismatch) {
+                closed = true;
+                throw mismatch;
             } catch (SimpleDbError err) {
                 int st = err.httpStatus();
                 if (st == 429 && attempt + 1 < maxAttempts) continue;

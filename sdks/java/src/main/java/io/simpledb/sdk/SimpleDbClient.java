@@ -50,7 +50,88 @@ public final class SimpleDbClient implements AutoCloseable {
     private final AtomicLong lastGlobalTs = new AtomicLong(0);
     public long lastGlobalTs() { return lastGlobalTs.get(); }
 
-    public SimpleDbClient(SimpleDbOptions opts) {
+    private final ClusterIdentity identity;
+    private volatile boolean retired;
+    private static final String LOOKUP = "/v1/recovery/lookup";
+    private static final String CLUSTER = "X-DB-Cluster-UUID";
+    private static final String GENERATION = "X-DB-Generation";
+
+    public static SimpleDbClient nativeClient(SimpleDbOptions opts) {
+        return new SimpleDbClient(opts, true);
+    }
+
+    public ClusterIdentity clusterIdentity() { return identity; }
+
+    public synchronized void retire() { retired = true; }
+
+    private void check(String key) {
+        if (retired) throw new GenerationMismatch(identity, key);
+    }
+
+    private static boolean matches(java.net.http.HttpHeaders h, ClusterIdentity id) {
+        return h.allValues(CLUSTER).equals(id == null ? List.of() : List.of(id.clusterUuid()))
+            && h.allValues(GENERATION).equals(id == null ? List.of() : List.of(Long.toString(id.generation())));
+    }
+
+    private ClusterIdentity discover() {
+        if (http.followRedirects() != HttpClient.Redirect.NEVER)
+            throw new IllegalArgumentException("Native HTTP clients must reject redirects");
+        var req = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/identity"))
+                .timeout(Duration.ofMillis(opts.timeoutMs)).GET().build();
+        try {
+            var r = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (r.statusCode() == 429 || (r.statusCode() >= 502 && r.statusCode() <= 504))
+                throw parseError(r.statusCode(), r.body());
+            if (r.statusCode() == 200 && r.body().length() <= 4096) {
+                try {
+                    if (MiniJson.parse(r.body()) instanceof Map<?, ?> obj
+                        && obj.get("cluster_uuid") instanceof String uuid
+                        && obj.get("generation") instanceof Long gen) {
+                        var target = new ClusterIdentity(uuid, gen);
+                        if (matches(r.headers(), target)) return target;
+                    }
+                } catch (RuntimeException ignored) { /* Invalid discovery cannot authorize a retry. */ }
+            }
+            throw new GenerationMismatch(null, null);
+        } catch (IOException e) {
+            throw new SimpleDbError(0, 0, "08006", e.getMessage(), true);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SimpleDbError(0, 0, "HY000", "interrupted", false);
+        }
+    }
+
+    void verifyRetry(String key) {
+        check(key);
+        if (identity != null) {
+            try {
+                if (!identity.equals(discover())) retire();
+            } catch (GenerationMismatch mismatch) {
+                retire();
+            }
+            check(key);
+        }
+    }
+
+    private void validate(HttpResponse<?> resp, String key, String body) {
+        if (!matches(resp.headers(), identity)) retire();
+        if (resp.statusCode() == 409 && body != null) {
+            try {
+                if (MiniJson.parse(body) instanceof Map<?, ?> parsed &&
+                    parsed.get("error") instanceof Map<?, ?> error &&
+                    "GENERATION_MISMATCH".equals(error.get("code"))) retire();
+            } catch (RuntimeException ignored) { /* parseError handles malformed bodies. */ }
+        }
+        check(key);
+    }
+
+    public Map<String, Object> lookupReceipt(ClusterIdentity source, String scope, String key, String digest) {
+        return postJson(LOOKUP, Map.of("source", source.json(), "scope", scope, "key", key, "digest", digest), false, false);
+    }
+
+    public SimpleDbClient(SimpleDbOptions opts) { this(opts, false); }
+
+    private SimpleDbClient(SimpleDbOptions opts, boolean nativeMode) {
         if (opts == null || opts.url == null || opts.url.isEmpty()) {
             throw new IllegalArgumentException("SimpleDbOptions.url is required");
         }
@@ -72,11 +153,13 @@ public final class SimpleDbClient implements AutoCloseable {
             this.http = b.build();
             this.ownsHttpClient = true;
         }
+        this.identity = nativeMode ? discover() : null;
     }
 
     @Override
     public void close() {
-        if (ownsHttpClient && http instanceof AutoCloseable ac) {
+        retire();
+        if (ownsHttpClient && (Object) http instanceof AutoCloseable ac) {
             try { ac.close(); } catch (Exception ignored) {}
         }
     }
@@ -149,23 +232,28 @@ public final class SimpleDbClient implements AutoCloseable {
         try {
             HttpResponse<java.io.InputStream> resp = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
             try (java.io.InputStream in = resp.body()) {
+                validate(resp, null, null);
                 if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
                     String errBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                    validate(resp, null, errBody);
                     throw parseError(resp.statusCode(), errBody);
                 }
                 BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
                 String first = br.readLine();
                 if (first == null) throw new SimpleDbError(500, 500, "HY000", "empty NDJSON stream", false);
                 Map<String, Object> header = (Map<String, Object>) MiniJson.parse(first);
-                observeLsn(QueryResult.asLong(header.get("lsn"), 0L));
+                observe(resp, header, null);
                 String line;
                 while ((line = br.readLine()) != null) {
+                    check(null);
                     if (line.isBlank()) continue;
                     onRow.accept((List<Object>) MiniJson.parse(line));
                 }
+                check(null);
                 return header;
             }
         } catch (IOException e) {
+            check(null);
             throw new SimpleDbError(0, 0, "08006", e.getMessage(), true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -186,7 +274,7 @@ public final class SimpleDbClient implements AutoCloseable {
         int maxAttempts = opts.maxRetries + 1;
         SimpleDbError lastErr = null;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            if (attempt > 0) sleepBackoff(attempt);
+            if (attempt > 0) { sleepBackoff(attempt); verifyRetry(null); }
             boolean commitPhase = false;
             try (SimpleDbTransaction tx = beginTx(isolation, false)) {
                 T out = fn.apply(tx);
@@ -239,33 +327,22 @@ public final class SimpleDbClient implements AutoCloseable {
         RuntimeException lastErr = null;
 
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            if (attempt > 0) sleepBackoff(attempt);
+            if (attempt > 0) { sleepBackoff(attempt); verifyRetry(idemKey); }
             HttpRequest req = buildRequest(method, path, jsonBody, idemKey, traceparent, txId);
             try {
                 HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                validate(resp, idemKey, resp.body());
                 String traceId = resp.headers().firstValue("x-db-trace-id").orElse(null);
                 if (resp.statusCode() >= 200 && resp.statusCode() < 300) {
                     Object parsed = MiniJson.parse(resp.body());
-                    var global = resp.headers().firstValue("x-db-global-ts");
-                    if (global.isPresent()) {
-                        try { lastGlobalTs.accumulateAndGet(Long.parseLong(global.get()), Math::max); }
-                        catch (NumberFormatException ignored) {}
-                    } else if (resp.headers().firstValue("x-db-catalog-version").isEmpty()) {
-                        resp.headers().firstValue("x-db-lsn").ifPresent(v -> {
-                            try { observeLsn(Long.parseLong(v)); } catch (NumberFormatException ignored) {}
-                        });
-                        if (parsed instanceof Map<?, ?> data) {
-                            for (String key : List.of("lsn", "read_lsn", "commit_lsn")) {
-                                observeLsn(QueryResult.asLong(data.get(key), 0L));
-                            }
-                        }
-                    }
+                    if (!LOOKUP.equals(path)) observe(resp, parsed, idemKey);
                     return new ResponseEnvelope((Map<String, Object>) parsed, traceId);
                 }
                 SimpleDbError err = parseError(resp.statusCode(), resp.body());
                 lastErr = err;
                 if (!err.isRetryable() || attempt + 1 >= maxAttempts) throw err;
             } catch (IOException e) {
+                check(idemKey);
                 lastErr = new SimpleDbError(0, 0, "08006", e.getMessage(), true);
                 if (attempt + 1 >= maxAttempts) throw lastErr;
             } catch (InterruptedException e) {
@@ -276,7 +353,25 @@ public final class SimpleDbClient implements AutoCloseable {
         throw lastErr;
     }
 
+    private synchronized void observe(HttpResponse<?> resp, Object body, String key) {
+        check(key);
+        var global = resp.headers().firstValue("x-db-global-ts");
+        if (global.isPresent()) {
+            try { lastGlobalTs.accumulateAndGet(Long.parseLong(global.get()), Math::max); }
+            catch (NumberFormatException ignored) {}
+        } else if (resp.headers().firstValue("x-db-catalog-version").isEmpty()) {
+            resp.headers().firstValue("x-db-lsn").ifPresent(v -> {
+                try { observeLsn(Long.parseLong(v)); } catch (NumberFormatException ignored) {}
+            });
+            if (body instanceof Map<?, ?> data) {
+                for (String name : List.of("lsn", "read_lsn", "commit_lsn"))
+                    observeLsn(QueryResult.asLong(data.get(name), 0L));
+            }
+        }
+    }
+
     private HttpRequest buildRequest(String method, String path, String jsonBody, String idemKey, String traceparent, String txId) {
+        check(idemKey);
         String rp = txId != null ? "primary" : opts.readPreference;
         HttpRequest.Builder b = HttpRequest.newBuilder()
                 .uri(URI.create(baseUrl + path))
@@ -286,11 +381,12 @@ public final class SimpleDbClient implements AutoCloseable {
                 .header("X-DB-Database", opts.database)
                 .header("X-DB-Durability", opts.durability)
                 .header("X-DB-Read-Preference", rp);
+        if (identity != null) b.header(CLUSTER, identity.clusterUuid()).header(GENERATION, Long.toString(identity.generation()));
         if (txId != null) b.header("X-Tx-Id", txId);
         if (opts.apiKey != null && !opts.apiKey.isEmpty()) b.header("Authorization", "Bearer " + opts.apiKey);
-        if (lastGlobalTs.get() > 0) b.header("X-DB-Min-Global-Ts", Long.toString(lastGlobalTs.get()));
+        if (!LOOKUP.equals(path) && lastGlobalTs.get() > 0) b.header("X-DB-Min-Global-Ts", Long.toString(lastGlobalTs.get()));
         long cur = lastLsn.get();
-        if (cur > 0) b.header("X-DB-Min-LSN", Long.toString(cur));
+        if (!LOOKUP.equals(path) && cur > 0) b.header("X-DB-Min-LSN", Long.toString(cur));
         if (idemKey != null) b.header("Idempotency-Key", idemKey);
         if (traceparent != null) b.header("traceparent", traceparent);
         if ("GET".equals(method)) b.GET();

@@ -9,6 +9,7 @@ name = "simpledb-cli"
 path = "src/main.rs"
 
 [dependencies]
+simpledb-sdk.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rand.workspace = true
