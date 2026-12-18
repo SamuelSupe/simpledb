@@ -128,6 +128,16 @@ impl DataMachine {
         {
             return Err(cor("snapshot position, version or identity mismatch"));
         }
+        if let Some(p) = cur.clock {
+            if p.identity != self.identity
+                || p.next_commit(cur.read_floor.max(cur.timestamp.saturating_sub(1)))
+                    .is_err()
+            {
+                return Err(cor("unprotected read or commit timestamp"));
+            }
+        } else if cur.read_floor != 0 {
+            return Err(cor("read floor without guard"));
+        }
         let old = self.active.read().core.clone();
         let cfg = old.cfg.clone();
         let store = old.store.clone();
@@ -175,6 +185,9 @@ impl DataMachine {
             LsmCore::open_with_cache(cfg, store, mem, m, cur.visible_ts, Some(old.cache.clone()))
                 .await?,
         );
+        core.lock_table.set_persisted_read_ts_floor(cur.read_floor);
+        core.lock_table.observe_ts(cur.read_floor);
+        core.atoms[A_GC_SP].store(cur.gc, REL);
         if !frozen.is_empty() {
             core.state.write().1 = frozen;
             core.hydrate_locks_from_lsm(cur.visible_ts).await?;

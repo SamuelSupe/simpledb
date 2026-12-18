@@ -283,3 +283,193 @@ async fn s3_base_requires_every_initial_replica_then_rebuilds_offline() {
     assert_eq!(rebuilt.limits, ready.limits);
     assert_eq!(rebuilt.sequence, 1);
 }
+
+async fn real_cluster(
+    mode: simpledb_common::native::Mode,
+) -> (std::path::PathBuf, Arc<ClusterSpec>, BTreeMap<u64, Running>) {
+    let mut s = (*spec()).clone();
+    s.nodes.truncate(3);
+    s.dr.mode = mode;
+    s.dr.root = format!(
+        "{}/{}",
+        std::env::var("SIMPLEDB_TEST_S3").unwrap(),
+        Uuid::new_v4()
+    );
+    let s = Arc::new(s);
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let mut nodes = BTreeMap::new();
+    for id in 1..=3 {
+        nodes.insert(
+            id,
+            native::start(config(&s, &root, id, true)).await.unwrap(),
+        );
+    }
+    timeout(Duration::from_secs(35), async {
+        loop {
+            if let Ok(r) = nodes[&1].cluster.recovery().await
+                && r.active.is_some()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await
+        }
+    })
+    .await
+    .unwrap();
+    (root, s, nodes)
+}
+async fn teardown(root: std::path::PathBuf, nodes: BTreeMap<u64, Running>) {
+    for s in nodes.into_values() {
+        s.shutdown().await;
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "uses an isolated real S3 prefix"]
+async fn s3_windows_protection_schema_and_election() {
+    use native::Demand;
+    use simpledb_catalog::native::admission::{CatalogCache, Change, Definitions, Query, Reply};
+    use simpledb_common::native::Mode;
+    use std::time::Instant;
+    let (root, s, mut nodes) = real_cluster(Mode::Balanced).await;
+    let leader = nodes[&1]
+        .cluster
+        .recovery()
+        .await
+        .unwrap()
+        .grant
+        .unwrap()
+        .node;
+    let server = &nodes[&leader].cluster;
+    let c = nodes[&(leader % 3 + 1)].cluster.clone();
+    let mut previous = 0;
+    for logged in [true, false] {
+        let start = Instant::now();
+        let before = server.clock_stats();
+        for _ in 0..32 {
+            let t = c
+                .timestamp(Demand {
+                    floor: previous,
+                    count: 2,
+                    logged,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(t.first > previous && t.first % 2 == 0);
+            previous = t.last();
+        }
+        let proposals = server.clock_stats().proposals - before.proposals;
+        println!(
+            "timestamp logged={logged} us_per_call={} proposals={proposals}/32",
+            start.elapsed().as_micros() / 32
+        );
+        if logged {
+            assert_eq!(proposals, 32)
+        } else {
+            assert!(proposals < 10)
+        }
+    }
+    let before = server.clock_stats();
+    let mut out = futures::future::join_all((0..128).map(|_| c.timestamp(Demand::default())))
+        .await
+        .into_iter()
+        .map(|r| r.unwrap().first)
+        .collect::<Vec<_>>();
+    out.sort();
+    out.dedup();
+    assert_eq!(out.len(), 128);
+    assert!(out[0] > previous);
+    let after = server.clock_stats();
+    println!(
+        "concurrent timestamp batches={} calls=128 proposals={}",
+        after.batches - before.batches,
+        after.proposals - before.proposals
+    );
+    assert!(after.batches - before.batches < 128);
+    assert!(
+        c.timestamp(Demand {
+            floor: u64::MAX,
+            ..Default::default()
+        })
+        .await
+        .is_err()
+    );
+    let mut earlier = None;
+    for per_reader in [true, false] {
+        let mut m = 0;
+        let mut d = 0;
+        let before = server.net.peer(META).unwrap().status().applied;
+        for _ in 0..24 {
+            let start = Instant::now();
+            let read = c.snapshot(0, None, per_reader).await.unwrap();
+            m += start.elapsed().as_micros();
+            let start = Instant::now();
+            let (_, f) = c.read_barrier(2, &read, vec![10]).await.unwrap();
+            assert!(f.read_floor >= read.ts && f.read_floor < read.ticket.guard.exclusive);
+            d += start.elapsed().as_micros();
+            earlier = Some(read);
+        }
+        println!(
+            "per_reader={per_reader} admission_us={} D_barrier_us={} M_entries={}/24",
+            m / 24,
+            d / 24,
+            server.net.peer(META).unwrap().status().applied - before
+        );
+    }
+    let old = earlier.unwrap();
+    let job = Uuid::new_v4();
+    let change = Change::Schema {
+        expected: old.ticket.schema,
+        definitions: Definitions(BTreeMap::from([(10, Some(b"accounts".to_vec()))])),
+    };
+    c.begin_change(job, change).await.unwrap();
+    let final_job = c.finish_change(job, true).await.unwrap();
+    assert_eq!(final_job.finished.len(), 3);
+    assert!(c.finish_change(job, false).await.is_err());
+    assert!(c.read_barrier(2, &old, vec![10]).await.is_err());
+    c.read_barrier(2, &old, vec![11]).await.unwrap();
+    let mut cache = CatalogCache::default();
+    let Reply::Catalog(feed) = c
+        .admission_query(Query::Catalog {
+            cursor: None,
+            tables: Default::default(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    cache.accept(s.identity, feed).unwrap();
+    assert_eq!(cache.objects[&10], b"accounts");
+    let Reply::Catalog(filtered) = c
+        .admission_query(Query::Catalog {
+            cursor: Some((s.identity, 1)),
+            tables: [11].into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(filtered.version, 2);
+    assert!(filtered.updates[0].values.0.is_empty());
+    assert!(cache.accept(s.identity, filtered).is_err());
+    assert!(cache.cursor.is_none());
+    let last = c.clock_state().await.unwrap();
+    drop(old);
+    nodes.remove(&leader).unwrap().shutdown().await;
+    let t = timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(t) = c.timestamp(Demand::default()).await {
+                break t;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(t.first >= last.next);
+    assert_eq!(t.schema, 2);
+    teardown(root, nodes).await;
+}

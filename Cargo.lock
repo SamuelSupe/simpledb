@@ -3698,6 +3698,7 @@ dependencies = [
  "simpledb-common",
  "simpledb-consensus",
  "simpledb-storage",
+ "simpledb-tso",
  "simpledb-txn",
  "tempfile",
  "tokio",
@@ -3956,6 +3957,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

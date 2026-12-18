@@ -241,6 +241,40 @@ impl Cluster {
         Ok(p)
     }
 
+    async fn extend_limits(&self, p: &Publisher) -> DbResult<()> {
+        let s = self.local_clock()?;
+        let r = match self.meta.query(&MetaQuery::Recovery)? {
+            MetaReply::Recovery(r) => r,
+            _ => return Err(not_ready()),
+        };
+        let now = s
+            .next
+            .max(GlobalTs::compose(simpledb_common::now_unix_ms(), 0).0);
+        if r.limits.timestamp.saturating_sub(now) > (300_000 << 18)
+            && r.limits.id.saturating_sub(s.next_id) > (1 << 16)
+        {
+            return Ok(());
+        }
+        let limits = Limits {
+            timestamp: now
+                .checked_add(3_600_000 << 18)
+                .ok_or_else(not_ready)?
+                .max(r.limits.timestamp),
+            id: s
+                .next_id
+                .checked_add(1 << 20)
+                .ok_or_else(not_ready)?
+                .max(r.limits.id),
+        };
+        let head = p.reserve(limits).await?;
+        self.recovery_op(RecoveryOp::Extended {
+            publisher: head.publisher,
+            revision: head.revision,
+            limits: head.limits,
+        })
+        .await?;
+        Ok(())
+    }
     pub(super) async fn backup_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut delay = Duration::from_millis(200);
         loop {
@@ -255,13 +289,11 @@ impl Cluster {
                 delay = Duration::from_millis(200);
                 continue;
             };
-            if self
-                .backup
-                .publisher
-                .read()
-                .as_ref()
-                .is_some_and(|p| p.authority().grant.term == s.term)
-            {
+            let publisher = self.backup.publisher.read().clone();
+            if let Some(p) = publisher.filter(|p| p.authority().grant.term == s.term) {
+                if let Err(e) = self.extend_limits(&p).await {
+                    tracing::warn!(%e,"clock reservation not extended");
+                }
                 continue;
             }
             let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.bootstrap_backup(s.term)=>r};

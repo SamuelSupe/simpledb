@@ -1,4 +1,5 @@
 //! Deterministic Meta-Raft commands. No network access, local leases or wall clock on apply.
+pub mod admission;
 pub mod objects;
 pub mod recovery;
 use async_trait::async_trait;
@@ -90,6 +91,7 @@ pub enum MetaCommand {
         lineage: Uuid,
     },
     Recovery(RecoveryOp),
+    Admission(admission::Command),
     Object(ObjectAction),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -97,6 +99,7 @@ pub enum MetaQuery {
     Directory,
     Recovery,
     Object(String),
+    Admission(admission::Query),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaReply {
@@ -104,16 +107,23 @@ pub enum MetaReply {
     Recovery(Box<Recovery>),
     Object(Option<ObjectState>),
     Pending,
+    Admission(Box<admission::Reply>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
     pub layout: Directory,
     pub recovery: Recovery,
     pub objects: Objects,
+    pub admission: admission::Admission,
 }
 impl Image {
     fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match q {
+            MetaQuery::Admission(q) => Ok(MetaReply::Admission(Box::new(self.admission.query(
+                &self.layout,
+                &self.recovery,
+                q,
+            )?))),
             MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
             MetaQuery::Recovery => Ok(MetaReply::Recovery(Box::new(self.recovery.clone()))),
             MetaQuery::Object(path) => Ok(MetaReply::Object(self.objects.get(path).cloned())),
@@ -158,6 +168,7 @@ impl MetaMachine {
                     layout: Directory::initial(&self.spec, at),
                     recovery: Recovery::new(&self.spec, lineage),
                     objects: Objects::default(),
+                    admission: Default::default(),
                 });
                 state.query(&MetaQuery::Directory)
             }
@@ -167,6 +178,17 @@ impl MetaMachine {
                     .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
                 state.recovery.apply(&state.layout, at, op)?;
                 state.query(&MetaQuery::Recovery)
+            }
+            MetaCommand::Admission(cmd) => {
+                let state = guard
+                    .as_mut()
+                    .ok_or_else(|| DbError::ServerBusy("metadata not initialized".into()))?;
+                Ok(MetaReply::Admission(Box::new(state.admission.apply(
+                    &state.layout,
+                    &state.recovery,
+                    at,
+                    cmd,
+                )?)))
             }
             MetaCommand::Object(op) => {
                 let state = guard

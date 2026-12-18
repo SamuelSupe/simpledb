@@ -1,0 +1,641 @@
+//! Shared linearization point for timestamp grants, schema barriers and snapshot lifetime.
+use super::*;
+use sha2::{Digest, Sha256};
+use simpledb_common::native::ClockGuard;
+use simpledb_storage::engine::native::gate::{Barrier, Decision, Operation, Witness};
+use simpledb_tso::native::{Clock, Request, Window};
+use std::collections::{BTreeSet, VecDeque};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Definitions(pub BTreeMap<u64, Option<Vec<u8>>>);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Change {
+    Schema {
+        expected: u64,
+        definitions: Definitions,
+    },
+    Collect {
+        through: u64,
+        now: u64,
+        retain_ms: u64,
+    },
+    Revoke(Uuid),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub barrier: Barrier,
+    pub change: Change,
+    pub layout: u64,
+    pub groups: BTreeMap<u64, (Uuid, u64)>,
+    pub decision: Option<Decision>,
+    pub finished: BTreeMap<u64, Witness>,
+    pub final_at: Option<Position>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Command {
+    Reserve(Request),
+    Drain(Uuid),
+    Protect {
+        instance: Uuid,
+        floor: u64,
+    },
+    Pin {
+        instance: Uuid,
+        reader: Uuid,
+        ts: u64,
+    },
+    Unpin {
+        instance: Uuid,
+        reader: Uuid,
+    },
+    Begin {
+        job: Uuid,
+        change: Change,
+    },
+    Decide {
+        job: Uuid,
+        commit: bool,
+        prepared: BTreeMap<u64, Witness>,
+    },
+    Finish {
+        job: Uuid,
+        done: BTreeMap<u64, Witness>,
+    },
+    Expose(Uuid),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Query {
+    Clock,
+    Job(Option<Uuid>),
+    Catalog {
+        cursor: Option<(Identity, u64)>,
+        tables: BTreeSet<u64>,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Reply {
+    Window(Window),
+    Clock(Summary),
+    Job(Option<Box<Job>>),
+    Catalog(Feed),
+    Acknowledged,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Summary {
+    pub guard: ClockGuard,
+    pub latest: Option<Window>,
+    pub next: u64,
+    pub next_id: u64,
+    pub round: u64,
+    pub schema: u64,
+    pub lower: u64,
+    pub floors: BTreeMap<Uuid, u64>,
+    pub changing: Option<Operation>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Delta {
+    pub at: Position,
+    pub version: u64,
+    pub values: Definitions,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Feed {
+    pub identity: Identity,
+    pub from: Option<u64>,
+    pub version: u64,
+    pub updates: Vec<Delta>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct CatalogCache {
+    pub cursor: Option<(Identity, u64)>,
+    pub objects: BTreeMap<u64, Vec<u8>>,
+}
+impl CatalogCache {
+    pub fn accept(&mut self, expected: Identity, feed: Feed) -> DbResult<()> {
+        if expected != feed.identity
+            || feed
+                .from
+                .is_some_and(|v| self.cursor != Some((expected, v)))
+            || (feed.from.is_none()
+                && (feed.updates.len() != 1 || feed.updates[0].version != feed.version))
+            || feed.from.is_some_and(|start| {
+                start.checked_add(feed.updates.len() as u64) != Some(feed.version)
+                    || feed
+                        .updates
+                        .iter()
+                        .enumerate()
+                        .any(|(i, d)| d.version != start + i as u64 + 1)
+            })
+        {
+            self.cursor = None;
+            self.objects.clear();
+            return Err(DbError::WriterFenced);
+        }
+        if feed.from.is_none() {
+            self.objects.clear()
+        }
+        for d in feed.updates {
+            for (k, v) in d.values.0 {
+                if let Some(v) = v {
+                    self.objects.insert(k, v);
+                } else {
+                    self.objects.remove(&k);
+                }
+            }
+        }
+        self.cursor = Some((expected, feed.version));
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Admission {
+    pub clock: Clock,
+    pub round: u64,
+    pub schema: u64,
+    pub gc: u64,
+    pub floors: BTreeMap<Uuid, u64>,
+    pub current: Option<Uuid>,
+    pub jobs: BTreeMap<Uuid, Job>,
+    readers: BTreeMap<Uuid, (Uuid, u64)>,
+    revoked: BTreeSet<Uuid>,
+    drained: BTreeSet<Uuid>,
+    definitions: BTreeMap<u64, Vec<u8>>,
+    history: VecDeque<Delta>,
+}
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            clock: Default::default(),
+            round: 1,
+            schema: 1,
+            gc: 0,
+            floors: Default::default(),
+            readers: Default::default(),
+            revoked: Default::default(),
+            drained: Default::default(),
+            current: None,
+            jobs: Default::default(),
+            definitions: Default::default(),
+            history: Default::default(),
+        }
+    }
+}
+fn busy() -> DbError {
+    DbError::ServerBusy("catalog, recovery or snapshot barrier pending".into())
+}
+fn guard(r: &Recovery) -> DbResult<ClockGuard> {
+    if r.active.is_none() {
+        return Err(busy());
+    }
+    Ok(ClockGuard {
+        identity: r.owner.identity,
+        revision: r.revision,
+        exclusive: r.limits.timestamp,
+    })
+}
+impl Job {
+    fn check(&self, dir: &Directory, proofs: &BTreeMap<u64, Witness>, done: bool) -> DbResult<()> {
+        if self.layout != dir.version
+            || self.groups.len() != proofs.len()
+            || !self.groups.iter().all(|(id, (group, epoch))| {
+                dir.placements
+                    .get(id)
+                    .is_some_and(|p| p.group.uuid == *group && p.epoch == *epoch)
+                    && proofs.get(id).is_some_and(|w| {
+                        w.epoch == *epoch
+                            && w.position.group == *group
+                            && w.position.term != 0
+                            && w.position.index != 0
+                            && w.barrier == self.barrier
+                            && if done {
+                                w.decision == self.decision
+                            } else {
+                                w.decision.is_none()
+                            }
+                    })
+            })
+        {
+            return Err(DbError::WriterFenced);
+        }
+        Ok(())
+    }
+}
+impl Admission {
+    fn pending(&self) -> Option<&Operation> {
+        self.current
+            .and_then(|j| self.jobs.get(&j))
+            .map(|j| &j.barrier.operation)
+    }
+    fn lower(&self) -> u64 {
+        if let Some(Operation::Garbage { through }) = self.pending() {
+            *through
+        } else {
+            self.gc
+        }
+    }
+    fn blocked(&self, instance: Uuid) -> bool {
+        instance.is_nil()
+            || self.revoked.contains(&instance)
+            || self.drained.contains(&instance)
+            || matches!(self.pending(),Some(Operation::Revoke{instance:i}) if *i==instance)
+    }
+    fn safe(&self, through: u64) -> bool {
+        self.floors.values().all(|f| *f > through)
+            && self.readers.values().all(|(_, v)| *v > through)
+    }
+    pub(super) fn query(&self, dir: &Directory, r: &Recovery, q: &Query) -> DbResult<Reply> {
+        Ok(match q {
+            Query::Clock => Reply::Clock(Summary {
+                guard: guard(r)?,
+                latest: self.clock.latest,
+                next: self.clock.next,
+                next_id: self.clock.next_id,
+                round: self.round,
+                schema: self.schema,
+                lower: self.lower(),
+                floors: self.floors.clone(),
+                changing: self.pending().cloned(),
+            }),
+            Query::Job(job) => Reply::Job(
+                job.or(self.current)
+                    .and_then(|id| self.jobs.get(&id).cloned())
+                    .map(Box::new),
+            ),
+            Query::Catalog { cursor, tables } => {
+                guard(r)?;
+                let from = cursor
+                    .filter(|(i, n)| {
+                        *i == dir.identity
+                            && *n <= self.schema
+                            && (*n == self.schema
+                                || self
+                                    .history
+                                    .front()
+                                    .is_some_and(|d| d.version <= n.saturating_add(1)))
+                    })
+                    .map(|(_, v)| v);
+                let mut updates = match from {
+                    Some(v) => self
+                        .history
+                        .iter()
+                        .filter(|d| d.version > v)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    None => vec![Delta {
+                        at: self.history.back().map_or(dir.initialized, |v| v.at),
+                        version: self.schema,
+                        values: Definitions(
+                            self.definitions
+                                .iter()
+                                .map(|(k, v)| (*k, Some(v.clone())))
+                                .collect(),
+                        ),
+                    }],
+                };
+                if !tables.is_empty() {
+                    for d in &mut updates {
+                        d.values.0.retain(|k, _| tables.contains(k));
+                    }
+                }
+                Reply::Catalog(Feed {
+                    identity: dir.identity,
+                    from,
+                    version: self.schema,
+                    updates,
+                })
+            }
+        })
+    }
+    pub(super) fn apply(
+        &mut self,
+        dir: &Directory,
+        r: &Recovery,
+        at: Position,
+        cmd: Command,
+    ) -> DbResult<Reply> {
+        let proof = guard(r)?;
+        match cmd {
+            Command::Reserve(mut req) => {
+                req.floor = req.floor.max(r.safe_ts).max(self.lower());
+                Ok(Reply::Window(self.clock.reserve(
+                    at,
+                    req,
+                    proof,
+                    r.limits.id,
+                )?))
+            }
+            Command::Drain(i) => {
+                if !self.floors.contains_key(&i)
+                    || self.readers.values().any(|(owner, _)| *owner == i)
+                {
+                    return Err(busy());
+                }
+                self.drained.insert(i);
+                Ok(Reply::Acknowledged)
+            }
+            Command::Protect { instance, floor } => {
+                if self.blocked(instance)
+                    || floor <= self.lower()
+                    || self.floors.get(&instance).is_some_and(|v| *v > floor)
+                {
+                    return Err(DbError::WriterFenced);
+                }
+                proof.next_commit(floor)?;
+                self.floors.insert(instance, floor);
+                Ok(Reply::Acknowledged)
+            }
+            Command::Pin {
+                instance,
+                reader,
+                ts,
+            } => {
+                if reader.is_nil()
+                    || self.blocked(instance)
+                    || !self.floors.contains_key(&instance)
+                    || ts <= self.lower()
+                    || self
+                        .readers
+                        .get(&reader)
+                        .is_some_and(|v| *v != (instance, ts))
+                {
+                    return Err(DbError::WriterFenced);
+                }
+                proof.next_commit(ts)?;
+                self.readers.insert(reader, (instance, ts));
+                Ok(Reply::Acknowledged)
+            }
+            Command::Unpin { instance, reader } => {
+                if self.readers.get(&reader).is_some_and(|v| v.0 != instance) {
+                    return Err(DbError::WriterFenced);
+                }
+                self.readers.remove(&reader);
+                Ok(Reply::Acknowledged)
+            }
+            Command::Begin { job, change } => {
+                if let Some(existing) = self.jobs.get(&job) {
+                    return if existing.change == change {
+                        Ok(Reply::Job(Some(Box::new(existing.clone()))))
+                    } else {
+                        Err(DbError::WriterFenced)
+                    };
+                }
+                if job.is_nil() || self.current.is_some() {
+                    return Err(busy());
+                }
+                let operation = match &change {
+                    Change::Schema {
+                        expected,
+                        definitions,
+                    } => {
+                        if *expected != self.schema
+                            || *expected == u64::MAX
+                            || definitions.0.is_empty()
+                        {
+                            return Err(DbError::WriterFenced);
+                        }
+                        Operation::Schema {
+                            before: *expected,
+                            tables: definitions.0.keys().copied().collect(),
+                            digest: Sha256::digest(bincode::serialize(definitions).map_err(bad)?)
+                                .into(),
+                        }
+                    }
+                    Change::Collect {
+                        through,
+                        now,
+                        retain_ms,
+                    } => {
+                        let retention = (*retain_ms)
+                            .max(10_000)
+                            .checked_mul(1 << 18)
+                            .ok_or_else(busy)?;
+                        if *now > self.clock.next
+                            || *through <= self.gc
+                            || *through >= now.saturating_sub(retention)
+                            || *through >= r.safe_ts
+                            || !self.safe(*through)
+                        {
+                            return Err(busy());
+                        }
+                        Operation::Garbage { through: *through }
+                    }
+                    Change::Revoke(instance) => {
+                        if !self.floors.contains_key(instance)
+                            || !self.drained.contains(instance)
+                            || self.readers.values().any(|(i, _)| i == instance)
+                        {
+                            return Err(busy());
+                        }
+                        Operation::Revoke {
+                            instance: *instance,
+                        }
+                    }
+                };
+                let entry = Job {
+                    barrier: Barrier {
+                        job,
+                        begin: at,
+                        operation,
+                    },
+                    layout: dir.version,
+                    change,
+                    groups: dir
+                        .placements
+                        .iter()
+                        .filter(|(id, _)| **id != META)
+                        .map(|(id, p)| (*id, (p.group.uuid, p.epoch)))
+                        .collect(),
+                    decision: None,
+                    finished: Default::default(),
+                    final_at: None,
+                };
+                self.current = Some(job);
+                self.jobs.insert(job, entry);
+                self.query(dir, r, &Query::Job(Some(job)))
+            }
+            Command::Decide {
+                job,
+                commit,
+                prepared,
+            } => {
+                let j = self.jobs.get(&job).ok_or_else(busy)?;
+                if let Some(d) = &j.decision {
+                    if d.commit != commit {
+                        return Err(DbError::WriterFenced);
+                    }
+                } else {
+                    if self.current != Some(job) {
+                        return Err(DbError::WriterFenced);
+                    }
+                    if commit {
+                        j.check(dir, &prepared, false)?;
+                        if let Change::Collect { through, .. } = j.change
+                            && !self.safe(through)
+                        {
+                            return Err(busy());
+                        }
+                    }
+                    self.jobs.get_mut(&job).unwrap().decision = Some(Decision { at, commit });
+                }
+                self.query(dir, r, &Query::Job(Some(job)))
+            }
+            Command::Finish { job, done } => {
+                let j = self.jobs.get_mut(&job).ok_or_else(busy)?;
+                if j.finished.is_empty() {
+                    if j.decision.is_none() || self.current != Some(job) {
+                        return Err(DbError::WriterFenced);
+                    }
+                    j.check(dir, &done, true)?;
+                    j.finished = done;
+                }
+                self.query(dir, r, &Query::Job(Some(job)))
+            }
+            Command::Expose(job) => {
+                let j = self.jobs.get_mut(&job).ok_or_else(busy)?;
+                if j.final_at.is_none() {
+                    let d = j.decision.as_ref().ok_or_else(busy)?;
+                    if j.finished.is_empty() || self.current != Some(job) {
+                        return Err(busy());
+                    }
+                    if dir.mode == Mode::Strict {
+                        let root = r.active.as_ref().ok_or_else(busy)?;
+                        for pos in
+                            std::iter::once(d.at).chain(j.finished.values().map(|w| w.position))
+                        {
+                            if root
+                                .through
+                                .get(&pos.group)
+                                .is_none_or(|idx| *idx < pos.index)
+                            {
+                                return Err(busy());
+                            }
+                        }
+                    }
+                    match &j.change {
+                        Change::Schema { definitions, .. } => {
+                            self.schema += 1;
+                            let values = if d.commit {
+                                definitions.clone()
+                            } else {
+                                Definitions::default()
+                            };
+                            for (k, v) in &values.0 {
+                                if let Some(v) = v {
+                                    self.definitions.insert(*k, v.clone());
+                                } else {
+                                    self.definitions.remove(k);
+                                }
+                            }
+                            self.history.push_back(Delta {
+                                at,
+                                version: self.schema,
+                                values,
+                            });
+                            while self.history.len() > 256 {
+                                self.history.pop_front();
+                            }
+                        }
+                        Change::Revoke(i) if d.commit => {
+                            self.drained.remove(i);
+                            self.revoked.insert(*i);
+                            self.floors.remove(i);
+                        }
+                        Change::Collect { through, .. } if d.commit => self.gc = *through,
+                        _ => {}
+                    }
+                    self.current = None;
+                    j.final_at = Some(at);
+                }
+                self.query(dir, r, &Query::Job(Some(job)))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pins_limit_gc_and_a_missing_router_cannot_be_evicted_by_age() {
+        let spec = ClusterSpec::parse(include_bytes!(
+            "../../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let mut at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 2,
+        };
+        let dir = Directory::initial(&spec, at);
+        let mut r = Recovery::new(&spec, Uuid::new_v4());
+        r.revision = 1;
+        r.limits.timestamp = 90000 << 18;
+        r.safe_ts = 70000 << 18;
+        r.active = Some(simpledb_common::native::Published {
+            identity: dir.identity,
+            sequence: 1,
+            round: 1,
+            manifest: [1; 32],
+            through: Default::default(),
+        });
+        let mut a = Admission::default();
+        a.clock.next = 80000 << 18;
+        let instance = Uuid::new_v4();
+        let reader = Uuid::new_v4();
+        let mut apply = |cmd| {
+            at.index += 1;
+            a.apply(&dir, &r, at, cmd)
+        };
+        apply(Command::Protect {
+            instance,
+            floor: 65000 << 18,
+        })
+        .unwrap();
+        apply(Command::Pin {
+            instance,
+            reader,
+            ts: 10000 << 18,
+        })
+        .unwrap();
+        let begin = |ts: u64| Command::Begin {
+            job: Uuid::new_v4(),
+            change: Change::Collect {
+                through: ts << 18,
+                now: 70000 << 18,
+                retain_ms: 1,
+            },
+        };
+        assert!(apply(begin(20000)).is_err());
+        assert!(apply(Command::Drain(instance)).is_err());
+        apply(Command::Unpin { instance, reader }).unwrap();
+        assert!(
+            apply(Command::Begin {
+                job: Uuid::new_v4(),
+                change: Change::Revoke(instance)
+            })
+            .is_err()
+        );
+        assert!(apply(begin(61000)).is_err());
+        let Reply::Job(Some(j)) = apply(begin(40000)).unwrap() else {
+            panic!()
+        };
+        assert!(
+            apply(Command::Pin {
+                instance,
+                reader,
+                ts: 10000 << 18
+            })
+            .is_err()
+        );
+        assert!(
+            apply(Command::Decide {
+                job: j.barrier.job,
+                commit: true,
+                prepared: Default::default()
+            })
+            .is_err()
+        );
+        assert_eq!(a.gc, 0);
+    }
+}

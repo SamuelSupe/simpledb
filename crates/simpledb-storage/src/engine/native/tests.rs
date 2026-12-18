@@ -173,3 +173,60 @@ async fn flush_snapshot_keeps_history_tail_and_manifest() {
     assert!(follower.stage(pos(&m, 9), &image).await.is_err());
     assert_eq!(follower.cursor().visible_lsn, 2);
 }
+
+#[tokio::test]
+async fn persisted_reader_survives_restart_and_reserves_space_for_an_odd_commit() {
+    use simpledb_common::native::ClockGuard;
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    step(
+        &m,
+        3,
+        Action::Activate {
+            decision: Position {
+                group: m.meta,
+                index: 2,
+                term: 1,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let proof = ClockGuard {
+        identity: s.identity,
+        revision: 1,
+        exclusive: 5000,
+    };
+    step(
+        &m,
+        4,
+        Action::ReadFloor {
+            proof,
+            observed: 4990,
+        },
+    )
+    .await
+    .unwrap();
+    let floor = m.cursor().read_floor;
+    assert!(floor >= 4990 && proof.next_commit(floor).unwrap() + 1 < 5000);
+    assert!(
+        step(
+            &m,
+            5,
+            Action::ReadFloor {
+                proof,
+                observed: 4998
+            }
+        )
+        .await
+        .is_err()
+    );
+    let bytes = m.export(pos(&m, 5), false).unwrap().unwrap();
+    let copy = machine(&s, store).await;
+    copy.restore(pos(&copy, 5), &bytes).await.unwrap();
+    assert!(copy.check_write(floor).is_err());
+    copy.check_write(proof.next_commit(floor).unwrap()).unwrap();
+    assert!(copy.check_write(4999).is_err());
+}

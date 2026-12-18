@@ -9,6 +9,7 @@ use simpledb_common::{
     native::{Group, Position},
 };
 use simpledb_consensus::Peer;
+use simpledb_storage::engine::native::gate::Access;
 use simpledb_storage::{
     ObjectStoreClient, StorageEngine,
     cache::TieredCache,
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 struct Slot {
     machine: Arc<DataMachine>,
-    serial: Mutex<()>,
+    serial: Mutex<u64>,
     flush: Mutex<()>,
 }
 pub(super) struct Data {
@@ -33,6 +34,7 @@ pub(super) struct Data {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataRead {
     Capture,
+    Barrier(Access),
     Progress,
     Resolve(Uuid),
     Point { key: Bytes, ts: Option<u64> },
@@ -41,6 +43,7 @@ pub enum DataRead {
 pub enum DataReply {
     Captured(simpledb_storage::backup::Piece),
     Progress(Position, Frontier),
+    Barrier(Position, Frontier),
     Applied(ResultData),
     Resolution(Option<BatchResult>),
     Point(Option<(u64, Bytes)>),
@@ -80,10 +83,23 @@ impl Cluster {
         action: Action,
     ) -> DbResult<DataReply> {
         let slot = self.data.local(id)?;
-        let _serial = slot.serial.lock().await;
+        let mut seen = slot.serial.lock().await;
         let status = peer.status();
         if !status.is_leader() {
             return Err(DbError::WriterFenced);
+        }
+        if *seen != status.term {
+            let at = peer.read_index().await?;
+            if at.term != status.term {
+                return Err(DbError::WriterFenced);
+            }
+            slot.machine.observe(slot.machine.cursor().read_floor);
+            *seen = at.term;
+        }
+        if let Action::Batch(b) = &action
+            && slot.machine.receipt(b.request).is_none()
+        {
+            slot.machine.check_write(b.timestamp)?;
         }
         let cmd = slot.machine.command(status.term, action);
         let receipt = peer.propose(encode(&cmd)?).await?;
@@ -97,6 +113,39 @@ impl Cluster {
         peer: &Peer,
         q: &DataRead,
     ) -> DbResult<DataReply> {
+        if let DataRead::Barrier(access) = q {
+            let slot = self.data.local(id)?;
+            let mut seen = slot.serial.lock().await;
+            let m = &slot.machine;
+            let mut at = peer.read_index().await?;
+            let cur = m.cursor();
+            if *seen != at.term {
+                m.observe(cur.read_floor);
+                *seen = at.term;
+            }
+            m.check_access(access)?;
+            if cur.read_floor < access.ts
+                || cur
+                    .clock
+                    .is_none_or(|p| p.exclusive < access.proof.exclusive)
+            {
+                let cmd = m.command(
+                    at.term,
+                    Action::ReadFloor {
+                        proof: access.proof,
+                        observed: access.ts,
+                    },
+                );
+                let receipt = peer.propose(encode(&cmd)?).await?;
+                decode::<DbResult<ResultData>>(&receipt.result)??;
+                at = receipt.position;
+            }
+            m.observe(access.ts);
+            if peer.status().term != at.term || !peer.status().is_leader() {
+                return Err(DbError::WriterFenced);
+            }
+            return Ok(DataReply::Barrier(at, m.cursor()));
+        }
         let machine = self.local_machine(id)?;
         let at = peer.read_index().await?;
         let reply = match q {
@@ -114,6 +163,7 @@ impl Cluster {
                     lsn: cursor.lsn,
                 })
             }
+            DataRead::Barrier(_) => unreachable!(),
             DataRead::Progress => DataReply::Progress(at, machine.cursor()),
             DataRead::Resolve(key) => DataReply::Resolution(machine.receipt(*key)),
             DataRead::Point { key, ts } => {
@@ -129,6 +179,25 @@ impl Cluster {
             return Err(DbError::WriterFenced);
         }
         Ok(reply)
+    }
+    pub async fn read_barrier(
+        &self,
+        id: u64,
+        snap: &Snapshot,
+        tables: Vec<u64>,
+    ) -> DbResult<(Position, Frontier)> {
+        let access = Access {
+            instance: snap.instance,
+            ts: snap.ts,
+            proof: snap.ticket.guard,
+            tables,
+            schema: snap.ticket.schema,
+            epoch: 1,
+        };
+        match self.read_group(id, DataRead::Barrier(access)).await? {
+            DataReply::Barrier(at, cur) => Ok((at, cur)),
+            _ => Err(crate::cor_err("missing read proof")),
+        }
     }
     pub async fn read_group(&self, id: u64, q: DataRead) -> DbResult<DataReply> {
         match self.route(id, &Call::DataRead(id, q)).await? {
@@ -179,7 +248,7 @@ impl Cluster {
             id,
             Arc::new(Slot {
                 machine,
-                serial: Mutex::new(()),
+                serial: Mutex::new(0),
                 flush: Mutex::new(()),
             }),
         );

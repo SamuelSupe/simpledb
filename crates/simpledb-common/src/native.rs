@@ -142,6 +142,41 @@ pub struct Published {
     pub through: BTreeMap<Uuid, u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClockGuard {
+    pub identity: Identity,
+    pub revision: u64,
+    pub exclusive: u64,
+}
+impl ClockGuard {
+    /// Even timestamps are allocated by M. Leave room for an odd commit and the
+    /// next even timestamp. Never clamp a client-supplied timestamp.
+    pub fn next_commit(self, observed: u64) -> DbResult<u64> {
+        let commit = observed
+            .checked_add(1)
+            .ok_or_else(|| invalid("TSO overflow"))?
+            | 1;
+        if self.revision == 0
+            || commit
+                .checked_add(1)
+                .is_none_or(|next| next >= self.exclusive)
+        {
+            return Err(DbError::ServerBusy(
+                "protected timestamp window exhausted".into(),
+            ));
+        }
+        Ok(commit)
+    }
+    pub fn read_reserve(self, observed: u64) -> DbResult<u64> {
+        self.next_commit(observed)?;
+        let wanted = observed.saturating_add(5_000u64 << crate::timestamp::TSO_LOGICAL_BITS);
+        let max = (self.exclusive.saturating_sub(3)) & !1;
+        let floor = wanted.min(max).max(observed);
+        self.next_commit(floor)?;
+        Ok(floor)
+    }
+}
+
 /// Immutable version of an object. Names are never recycled after a deletion grant.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct ObjectVersion {

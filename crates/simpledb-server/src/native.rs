@@ -1,7 +1,10 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
 mod backup;
+mod clock;
 mod data;
+mod ddl;
 pub use backup::{VerifiedBase, verify_baseline};
+pub use clock::{ClockStats, Demand, Snapshot};
 mod rpc;
 pub use data::{DataRead, DataReply};
 mod volume;
@@ -35,6 +38,7 @@ pub struct Cluster {
     data: data::Data,
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
+    clock: clock::Sequencer,
 }
 pub struct Running {
     pub cluster: Arc<Cluster>,
@@ -118,6 +122,7 @@ impl Cluster {
             _meta_pool: pool,
             volume,
             dispatch: rpc::Dispatch::new(),
+            clock: clock::Sequencer::new(),
         }))
     }
 
@@ -183,6 +188,9 @@ pub async fn start_with_store(
         )),
         tokio::spawn(cluster.clone().serve_streams(stop.clone())),
         tokio::spawn(cluster.clone().backup_worker(stop.clone())),
+        tokio::spawn(cluster.clone().sequence(stop.clone())),
+        tokio::spawn(cluster.clone().guard_readers(stop.clone())),
+        tokio::spawn(cluster.clone().resume_changes(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {

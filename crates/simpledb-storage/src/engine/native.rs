@@ -8,6 +8,7 @@ use simpledb_consensus::StateMachine;
 use uuid::Uuid;
 mod checkpoint;
 mod flush;
+pub mod gate;
 mod view;
 pub use flush::{Install, Upload};
 pub use view::DataView;
@@ -34,10 +35,22 @@ pub struct BatchResult {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
-    Initialize { bootstrap: Uuid, digest: [u8; 32] },
-    Activate { decision: Position },
+    Initialize {
+        bootstrap: Uuid,
+        digest: [u8; 32],
+    },
+    Activate {
+        decision: Position,
+    },
     Batch(BatchCommand),
-    Freeze { through: u64 },
+    ReadFloor {
+        proof: simpledb_common::native::ClockGuard,
+        observed: u64,
+    },
+    Fence(gate::Barrier, Option<gate::Decision>),
+    Freeze {
+        through: u64,
+    },
     Install(Install),
     Protect(Published),
     Retire(ObjectVersion),
@@ -66,12 +79,16 @@ pub struct Frontier {
     pub round: u64,
     pub manifest: u64,
     pub debt: u64,
+    pub clock: Option<simpledb_common::native::ClockGuard>,
+    pub read_floor: u64,
+    pub gc: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ResultData {
     Progress(Frontier),
     Written(BatchResult),
     Retired(Position),
+    Witness(gate::Witness),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending {
@@ -84,6 +101,7 @@ struct Pending {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct State {
     cursor: Frontier,
+    gates: gate::Gates,
     results: BTreeMap<Uuid, BatchResult>,
     pending: BTreeMap<u64, Pending>,
     objects: BTreeMap<String, ObjectVersion>,
@@ -212,6 +230,39 @@ impl DataMachine {
                     cur.last_changed = at.index;
                 }
             }
+            Action::ReadFloor { proof, observed } => {
+                if proof.identity != self.identity
+                    || cur.activated.is_none()
+                    || cur.clock.is_some_and(|v| {
+                        v.revision > proof.revision
+                            || v.exclusive > proof.exclusive
+                            || (v.revision == proof.revision && v != proof)
+                    })
+                {
+                    return Err(E::WriterFenced);
+                }
+                let floor = proof.read_reserve(observed)?;
+                cur.clock = Some(proof);
+                cur.read_floor = cur.read_floor.max(floor);
+                core.lock_table.set_persisted_read_ts_floor(cur.read_floor);
+                cur.last_changed = at.index;
+            }
+            Action::Fence(b, d) => {
+                if d.is_none()
+                    && let gate::Operation::Garbage { through } = &b.operation
+                    && core
+                        .lock_table
+                        .min_active_lock_start_ts()
+                        .is_some_and(|ts| ts <= *through)
+                {
+                    return Err(E::ServerBusy(
+                        "safe point blocked by unresolved locks".into(),
+                    ));
+                }
+                let witness = state.gates.apply(self.meta, cur, at, b, d)?;
+                core.atoms[A_GC_SP].store(cur.gc, REL);
+                return Ok(ResultData::Witness(witness));
+            }
             Action::Batch(b) => {
                 let command = bincode::serialize(&b).map_err(int_err)?;
                 let digest = sum(&command);
@@ -220,6 +271,12 @@ impl DataMachine {
                         return Err(reject("request reused with different input"));
                     }
                     return Ok(ResultData::Written(prev.clone()));
+                }
+                if let Some(proof) = cur.clock {
+                    proof.next_commit(b.timestamp.saturating_sub(1))?;
+                    if b.timestamp <= cur.gc {
+                        return Err(reject("timestamp below safe point"));
+                    }
                 }
                 if b.request.is_nil()
                     || b.writes.is_empty()

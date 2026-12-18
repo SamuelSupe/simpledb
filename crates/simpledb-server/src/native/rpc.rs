@@ -22,6 +22,7 @@ const MAX: usize = (36 << 20) + 64;
 pub(super) enum Call {
     Info,
     Query(MetaQuery),
+    Time(Demand),
     Change(MetaCommand),
     DataRead(u64, DataRead),
     DataWrite(u64, simpledb_storage::engine::native::Action),
@@ -36,6 +37,7 @@ pub(super) enum Reply {
     Info(Box<Info>),
     Meta(MetaReply),
     Redirect(u64),
+    Time(simpledb_tso::native::Ticket),
     Data(DataReply),
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -155,6 +157,7 @@ impl Cluster {
         }
         match cmd {
             Call::Info => unreachable!(),
+            Call::Time(d) => Ok(Reply::Time(self.clock.request(*d).await?)),
             Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
             Call::DataWrite(_, action) => Ok(Reply::Data(
                 self.local_write(id, &peer, action.clone()).await?,
