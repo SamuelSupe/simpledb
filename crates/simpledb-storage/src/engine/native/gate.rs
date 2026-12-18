@@ -277,6 +277,12 @@ impl DataMachine {
         let (w, edits) = state.gates.apply(self.meta, cur, at, b, d, rows)?;
         if w.position == at {
             cur.last_business = at.index;
+            cur.staged_ddl_bytes = state.gates.pending.as_ref().map_or(0, |(_, ops)| {
+                ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>()
+            });
+            if self.mode == Mode::Strict {
+                state.strict.catalog(at, cur.lsn);
+            }
         }
         core.atoms[A_GC_SP].store(cur.gc, REL);
         if let Operation::Rewrite { plan, digest, .. } = &w.barrier.operation

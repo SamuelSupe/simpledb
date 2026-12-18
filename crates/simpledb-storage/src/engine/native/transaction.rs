@@ -173,7 +173,8 @@ impl Verdict {
     }
     pub fn covered(&self, p: &Published) -> bool {
         p.identity == self.applied.identity
-            && p.round >= self.plan.round
+            && (p.round >= self.plan.round
+                || (p.strict_delta && p.round.checked_add(1) == Some(self.plan.round)))
             && p.manifest != [0; 32]
             && std::iter::once(self.applied.position)
                 .chain(self.prepared.values().map(|v| v.applied.position))
@@ -479,6 +480,8 @@ impl DataMachine {
                     for op in &writes {
                         state.transactions.locks.insert(op.key().clone(), p.id);
                     }
+                    state.cursor.prewrite_bytes +=
+                        writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
                     state.transactions.redo.insert(p.id, Intent { writes });
                     Status::Prepared(p, w)
                 }
@@ -568,6 +571,9 @@ impl DataMachine {
         }
         state.cursor.last_changed = at.index;
         state.cursor.last_business = at.index;
+        if self.mode == Mode::Strict {
+            state.strict.record(at, state.cursor.lsn, &status);
+        }
         state.transactions.records.insert(tx, status.clone());
         Ok(status)
     }
@@ -617,6 +623,7 @@ impl DataMachine {
         };
         if let Some(intent) = state.transactions.redo.remove(&p.id) {
             for op in intent.writes {
+                state.cursor.prewrite_bytes -= op.approx_bytes() as u64;
                 state.transactions.locks.remove(op.key());
             }
         }

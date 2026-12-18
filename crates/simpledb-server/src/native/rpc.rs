@@ -73,7 +73,10 @@ fn wrong() -> DbError {
     crate::cor_err("unexpected group reply")
 }
 
-async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<Reply> {
+// The outer error describes delivery. Once a peer returned a signed
+// application result, never replace its backpressure or retry guidance
+// with a later transport failure against a different voter.
+async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbResult<Reply>> {
     let buf = encode(cmd)?;
     let ttl = if matches!(cmd, Call::DataRead(_, DataRead::Compute { .. })) {
         32
@@ -90,10 +93,10 @@ async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<Reply> {
                 crate::busy_err(e)
             }
         })?;
-    decode::<DbResult<Reply>>(&reply)?
+    decode::<DbResult<Reply>>(&reply)
 }
 pub async fn inspect(net: &Network, id: u64) -> DbResult<Info> {
-    match remote(net, id, &Call::Info).await? {
+    match remote(net, id, &Call::Info).await?? {
         Reply::Info(info) => Ok(*info),
         _ => Err(wrong()),
     }
@@ -210,16 +213,20 @@ impl Cluster {
             let reply = if node == self.net.local() {
                 self.execute(cmd).await
             } else {
-                remote(&self.net, node, cmd).await
+                match remote(&self.net, node, cmd).await {
+                    Ok(r) => r,
+                    Err(e @ DbError::ServerBusy(_)) => {
+                        err = e;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             match reply {
                 Ok(Reply::Redirect(n)) => targets.push(n),
                 Ok(reply) => {
                     self.dispatch.hints.write().insert(group, node);
                     return Ok(reply);
-                }
-                Err(e @ DbError::ServerBusy(_)) => {
-                    err = e;
                 }
                 Err(e) => return Err(e),
             }

@@ -97,15 +97,81 @@ pub struct Manifest {
     pub round: u64,
     pub safe_ts: u64,
     pub base: bool,
+    /// Exact set of prewrites without a decision in this fast prefix.
+    pub strict: Option<crate::engine::native::strict::Open>,
     pub pieces: BTreeMap<u64, Piece>,
 }
 impl Manifest {
+    pub fn log_round(&self) -> R<u64> {
+        self.round
+            .checked_add(u64::from(self.strict.is_some()))
+            .ok_or(E::WriterFenced)
+    }
+    /// Reusing a part never permits replacing its bytes at an unchanged position.
+    pub fn follows(&self, prev: &Self) -> bool {
+        if prev.sequence.checked_add(1) != Some(self.sequence)
+            || self.owner != prev.owner
+            || self.pieces.len() != prev.pieces.len()
+            || self.parent.is_none()
+        {
+            return false;
+        }
+        if self.strict.is_some() {
+            if self.owner.mode != Mode::Strict
+                || self.base
+                || self.round != prev.round
+                || self.safe_ts != prev.safe_ts
+                || self
+                    .pieces
+                    .get(&simpledb_common::native::META)
+                    .map(|v| v.position)
+                    != prev
+                        .pieces
+                        .get(&simpledb_common::native::META)
+                        .map(|v| v.position)
+                || self
+                    .pieces
+                    .iter()
+                    .all(|(g, p)| prev.pieces.get(g).is_some_and(|v| v.position == p.position))
+            {
+                return false;
+            }
+        } else if self.base {
+            if prev.strict.is_some() || self.round != prev.round || self.safe_ts != prev.safe_ts {
+                return false;
+            }
+        } else if prev.round.checked_add(1) != Some(self.round) || self.safe_ts <= prev.safe_ts {
+            return false;
+        }
+        prev.pieces.iter().all(|(id, p)| {
+            self.pieces.get(id).is_some_and(|n| {
+                if n.position.group != p.position.group
+                    || n.position.term < p.position.term
+                    || n.lsn < p.lsn
+                {
+                    return false;
+                }
+                if self.base {
+                    return n.first == 0 && n.position == p.position && n.lsn == p.lsn;
+                }
+                if p.position.index.checked_add(1) != Some(n.first) {
+                    return false;
+                }
+                n.position.index > p.position.index
+                    || (self.strict.is_some()
+                        && n.position == p.position
+                        && n.lsn == p.lsn
+                        && n.content == p.content)
+            })
+        })
+    }
     pub fn proof(&self, digest: [u8; 32]) -> Published {
         Published {
             identity: self.owner.identity,
             sequence: self.sequence,
             manifest: digest,
             round: self.round,
+            strict_delta: self.strict.is_some(),
             through: self
                 .pieces
                 .values()
@@ -270,6 +336,7 @@ impl Repository {
     pub async fn get_manifest(&self, blob: &Blob, owner: &Owner) -> R<Manifest> {
         let manifest: Manifest = decode(&self.get(blob).await?)?;
         if manifest.owner != *owner
+            || (manifest.strict.is_some() && (manifest.base || owner.mode != Mode::Strict))
             || manifest.sequence == 0
             || manifest.pieces.len() != self.spec.groups().count()
             || (manifest.sequence == 1) != (manifest.parent.is_none())

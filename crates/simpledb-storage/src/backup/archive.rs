@@ -195,12 +195,7 @@ impl Repository {
         all.reverse();
         for pair in all.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if a.round.checked_add(1) != Some(b.round)
-                || b.safe_ts <= a.safe_ts
-                || a.pieces
-                    .iter()
-                    .any(|(id, p)| p.position.index.checked_add(1) != Some(b.pieces[id].first))
-            {
+            if !b.follows(a) {
                 return Err(cor("non-contiguous global recovery rounds"));
             }
         }

@@ -168,9 +168,6 @@ async fn gate(
     identify(Response::from_parts(head, Body::from_stream(b)), id)
 }
 async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -> DbResult<Router> {
-    if c.spec.dr.mode == Mode::Strict {
-        return Err(DbError::ServerBusy("waiting for Strict publication".into()));
-    }
     let r = c.recovery().await?;
     if r.active.is_none() || r.ready.is_none() {
         return Err(DbError::ServerBusy("initial backup pending".into()));

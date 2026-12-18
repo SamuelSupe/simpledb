@@ -162,6 +162,35 @@ impl MetaMachine {
             image: RwLock::new(None),
         }
     }
+    /// Finish only a catalog decision covered by the verified archive. This
+    /// operates on an isolated reconstruction, never on a live Raft peer.
+    pub fn expose_restored(
+        &self,
+        head: &simpledb_storage::backup::Head,
+        m: &simpledb_storage::backup::Manifest,
+    ) -> DbResult<()> {
+        let proof = m.proof(head.tip.as_ref().ok_or(DbError::WriterFenced)?.digest);
+        let mut guard = self.image.write();
+        let s = guard.as_mut().ok_or(DbError::WriterFenced)?;
+        if s.recovery.owner != head.owner
+            || head.owner != m.owner
+            || head.sequence != m.sequence
+            || head.limits.merge(s.recovery.limits) != head.limits
+        {
+            return Err(DbError::WriterFenced);
+        }
+        s.recovery.active = Some(proof);
+        s.recovery.limits = head.limits;
+        s.recovery.safe_ts = m.safe_ts;
+        s.recovery.revision = head.revision;
+        if let Some(id) = s.admission.current {
+            let at = m.pieces[&META].position;
+            s.admission
+                .apply(&s.layout, &s.recovery, at, admission::Command::Expose(id))?;
+        }
+        s.recovery.closing = None;
+        Ok(())
+    }
     /// The service must complete a fresh ReadIndex before using this view for a decision.
     pub fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match self.image.read().as_ref() {

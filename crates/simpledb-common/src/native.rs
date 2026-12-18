@@ -139,6 +139,8 @@ pub struct Published {
     pub sequence: u64,
     pub manifest: [u8; 32],
     pub round: u64,
+    /// A Strict delta covers business positions in the open round, without advancing safe time.
+    pub strict_delta: bool,
     pub through: BTreeMap<Uuid, u64>,
 }
 

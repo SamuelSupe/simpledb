@@ -275,3 +275,114 @@ async fn no_publication_if_an_idle_group_cannot_supply_a_witness() {
     drop(router);
     support::teardown(root, nodes).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "exclusively owns an isolated MinIO process"]
+async fn strict_open_prepare_then_independent_write_and_private_decision() {
+    use simpledb_storage::engine::native::transaction::Protocol;
+    let (root, s, nodes) = support::real_cluster(Mode::Strict).await;
+    let c = nodes[&2].cluster.clone();
+    let router = TxnRouter::new(c.clone());
+    let snap = c.snapshot(0, None, false).await.unwrap();
+    let writes = BTreeMap::from_iter([2, 3, 4].map(|id| {
+        (
+            id,
+            vec![WriteOp::Put {
+                key: format!("X-{id}").into(),
+                value: "complete".into(),
+            }],
+        )
+    }));
+    let mut plan = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+    plan.resolve_after_ms += 120_000;
+    assert_eq!(plan.protocol, Protocol::Two);
+    c.start_participant(2, &plan, writes[&2].clone())
+        .await
+        .unwrap();
+    let y = write(&router, 2, "Y", "independent".into()).await.unwrap();
+    let partial = replay_archive(s.clone()).await.unwrap();
+    let open = partial.manifest.strict.as_ref().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[&(2, plan.id)].primary, 2);
+    assert_eq!(partial.manifest.round, 0);
+    assert_eq!(partial.manifest.safe_ts, 0);
+    let d = partial.groups[&2].view();
+    assert_eq!(d.get_raw(b"Y", y).await.unwrap().unwrap(), "independent");
+    assert!(d.get_raw(b"X-2", y).await.unwrap().is_none());
+
+    let pause = Pause::suspend();
+    let all = c.prepare_transaction(&plan, writes.clone()).await.unwrap();
+    let v = timeout(Duration::from_secs(3), c.decide_primary(&plan, all))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(v.commit.is_some());
+    c.complete_secondaries(&v).await.unwrap();
+    assert!(matches!(
+        c.wait_for_decision(&v, Duration::from_millis(250)).await,
+        Err(DbError::CommitOutcomeUnknown(_))
+    ));
+    let later = c.snapshot(0, None, false).await.unwrap();
+    let again = router.plan(&later, 1, 2, vec![1], &writes).unwrap();
+    assert!(matches!(
+        c.start_participant(2, &again, writes[&2].clone()).await,
+        Err(DbError::ServerBusy(_))
+    ));
+    let before = c.snapshot(0, Some(y), false).await.unwrap();
+    for n in nodes.values() {
+        assert!(matches!(
+            n.cluster.lookup_decision(2, plan.id).await,
+            Err(DbError::CommitOutcomeUnknown(_))
+        ));
+        for id in [2, 3, 4] {
+            let state = n
+                .cluster
+                .read_group(
+                    id,
+                    DataRead::Point {
+                        key: format!("X-{id}").into(),
+                        ts: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(state, DataReply::Point(None)));
+            assert!(matches!(
+                n.cluster.read_barrier(id, &later, vec![1]).await,
+                Err(DbError::ServerBusy(_))
+            ));
+            n.cluster.read_barrier(id, &before, vec![1]).await.unwrap();
+        }
+    }
+    drop(pause);
+    let proved = c
+        .wait_for_decision(&v, Duration::from_secs(25))
+        .await
+        .unwrap();
+    assert!(proved.protection.unwrap().strict_delta);
+    let latest = replay_archive(s.clone()).await.unwrap();
+    assert!(latest.manifest.strict.as_ref().unwrap().is_empty());
+    assert_eq!(latest.manifest.round, 0);
+    for (id, g) in &latest.groups {
+        let view = g.view();
+        assert_eq!(
+            view.get_raw(format!("X-{id}").as_bytes(), view.limit())
+                .await
+                .unwrap()
+                .unwrap(),
+            "complete"
+        );
+    }
+    let leader = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap();
+    let sealed = leader.cluster.publish_round(true).await.unwrap();
+    assert_eq!(sealed.round, 1);
+    assert!(!sealed.strict_delta);
+    leader.cluster.roll_base().await.unwrap();
+    let base = replay_archive(s.clone()).await.unwrap();
+    assert!(base.manifest.base);
+    assert_eq!(base.groups[&2].cursor().visible_lsn, 2);
+    support::teardown(root, nodes).await;
+}

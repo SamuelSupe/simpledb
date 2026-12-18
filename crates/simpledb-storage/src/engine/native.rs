@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod checkpoint;
 mod flush;
 pub mod gate;
+pub mod strict;
 pub mod transaction;
 mod view;
 pub use flush::{Install, Upload};
@@ -87,6 +88,10 @@ pub struct Frontier {
     pub round: u64,
     pub manifest: u64,
     pub debt: u64,
+    pub pending_writes: u64,
+    pub prewrite_bytes: u64,
+    pub staged_ddl_bytes: u64,
+    pub oldest_pending_ms: u64,
     pub clock: Option<simpledb_common::native::ClockGuard>,
     pub read_floor: u64,
     pub gc: u64,
@@ -104,6 +109,7 @@ struct Pending {
     lsn: u64,
     ts: u64,
     bytes: u64,
+    created_ms: u64,
     // Strict keeps private versions here until coverage is proved. They still conflict.
     held: Option<WalSegment>,
 }
@@ -112,6 +118,7 @@ struct State {
     cursor: Frontier,
     gates: gate::Gates,
     transactions: transaction::Transactions,
+    strict: strict::Journal,
     results: BTreeMap<Uuid, BatchResult>,
     pending: BTreeMap<u64, Pending>,
     objects: BTreeMap<String, ObjectVersion>,
@@ -181,12 +188,19 @@ impl DataMachine {
             .all_mems()
             .map(|v| v.approx_size() as u64)
             .sum::<u64>();
+        if self.mode == Mode::Strict && a.state.strict.full() {
+            return false;
+        }
         let reserved = if self.mode == Mode::Strict {
             a.state.cursor.debt
         } else {
             0
         };
-        physical.saturating_add(reserved).saturating_add(bytes)
+        physical
+            .saturating_add(reserved)
+            .saturating_add(a.state.cursor.prewrite_bytes)
+            .saturating_add(a.state.cursor.staged_ddl_bytes)
+            .saturating_add(bytes)
             <= (a.core.cfg.memtable_size_bytes as u64)
                 .saturating_mul(3)
                 .max(32 << 20)
@@ -386,6 +400,9 @@ impl DataMachine {
                     return Err(reject("tenant key mismatch"));
                 }
                 let result = self.apply_batch(state, core, at, b, digest, command.len() as u64)?;
+                if self.mode == Mode::Strict {
+                    state.strict.local(at, state.cursor.lsn);
+                }
                 state.results.insert(result.0, result.1.clone());
                 return Ok(ResultData::Written(result.1));
             }
@@ -487,6 +504,10 @@ impl DataMachine {
         cur.lsn = lsn;
         cur.timestamp = cur.timestamp.max(b.timestamp);
         cur.debt = cur.debt.saturating_add(bytes);
+        if state.pending.is_empty() {
+            cur.oldest_pending_ms = b.unix_ms
+        }
+        cur.pending_writes += 1;
         let held = if self.mode == Mode::Strict {
             state.transactions.hold(at.index, &seg.records[0].ops);
             Some(seg)
@@ -499,6 +520,7 @@ impl DataMachine {
             Pending {
                 lsn,
                 ts: b.timestamp,
+                created_ms: b.unix_ms,
                 bytes,
                 held,
             },
@@ -521,7 +543,13 @@ fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
         cur.debt = cur.debt.saturating_sub(p.bytes);
         cur.protected_lsn = p.lsn;
     }
+    cur.pending_writes = state.pending.len() as u64;
+    cur.oldest_pending_ms = state
+        .pending
+        .first_key_value()
+        .map_or(0, |(_, p)| p.created_ms);
     state.transactions.published(through);
+    state.strict.published(through);
     cur.protected_index = through;
     cur.publication = root.sequence;
 }

@@ -279,7 +279,7 @@ def smoke_auth(exe):
         secret = os.urandom(32).hex()
         json.dump({"auth_enabled":True, "admin_token":secret},cfg)
         cfg.flush()
-        with Cluster(exe,auth=cfg.name) as c:
+        with Cluster(exe, auth=cfg.name, mode=os.environ.get("SIMPLEDB_TEST_MODE", "balanced")) as c:
             a,b=c.connect(1),c.connect(2)
             admin={"Authorization":"Bearer "+secret}
             created=a.call("/v1/admin/tenants",{"slug":"isolated"},admin,201)

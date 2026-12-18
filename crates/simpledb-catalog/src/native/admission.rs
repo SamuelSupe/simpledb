@@ -610,6 +610,7 @@ mod tests {
         r.limits.timestamp = 90000 << 18;
         r.safe_ts = 70000 << 18;
         r.active = Some(simpledb_common::native::Published {
+            strict_delta: false,
             identity: dir.identity,
             sequence: 1,
             round: 1,

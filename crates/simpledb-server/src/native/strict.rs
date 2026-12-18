@@ -1,0 +1,130 @@
+//! Merge independent data prefixes without moving the global catalog/clock cut.
+//! The Meta leader serializes only publication. Replication and apply continue.
+use super::*;
+use futures::{StreamExt, TryStreamExt, stream};
+use simpledb_catalog::native::recovery::{Recovery, RecoveryOp};
+use simpledb_common::native::Published;
+use simpledb_storage::{
+    backup::{Manifest, Publication, Publisher},
+    engine::native::{Action, strict::select},
+};
+use std::collections::BTreeMap;
+
+impl Cluster {
+    pub(super) async fn accept_publication(&self, publication: Publication) -> DbResult<Published> {
+        let accepted = self
+            .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
+            .await?;
+        let proof = accepted.active.ok_or(DbError::WriterFenced)?;
+        self.activate_proof(&proof).await?;
+        Ok(proof)
+    }
+    /// A None result requests a normal seal (DDL, checkpoint or explicit drain).
+    pub(super) async fn strict_prefix(
+        &self,
+        r: &Recovery,
+        p: &Publisher,
+        force: bool,
+    ) -> DbResult<Option<Published>> {
+        let old = r.active.as_ref().ok_or(DbError::WriterFenced)?;
+        let round = old.round.checked_add(1).ok_or(DbError::WriterFenced)?;
+        let ids = self.spec.groups().skip(1).collect::<Vec<_>>();
+        let windows = stream::iter(ids)
+            .map(|g| async move {
+                let after = old.through[&g.uuid];
+                let q = DataRead::StrictWindow { after, round };
+                let DataReply::StrictWindow(window) = self.read_group(g.id, q).await? else {
+                    return Err(DbError::WriterFenced);
+                };
+                if window.installed < after {
+                    self.write_group(g.id, Action::Protect(old.clone())).await?;
+                }
+                Ok((g.id, window))
+            })
+            .buffer_unordered(16)
+            .try_collect::<BTreeMap<_, _>>()
+            .await?;
+        let full = force || r.fast_batches >= 128;
+        let catalog = windows.values().any(|w| w.needs_cut);
+        if !full && !catalog && windows.values().all(|w| w.is_empty()) {
+            return Ok(Some(old.clone()));
+        }
+        let (head, previous) = p.repo().latest().await?;
+        let tip = head.tip.clone().ok_or(DbError::WriterFenced)?;
+        if head.publisher != p.authority() || head.owner != r.owner {
+            return Err(DbError::WriterFenced);
+        }
+        let proof = previous.proof(tip.digest);
+        if old != &proof {
+            // Previous CAS succeeded but its response or the M ACK was lost.
+            // Adopt only its direct successor before proposing a different cut.
+            if previous.parent.as_ref().map(|b| b.digest) != Some(old.manifest)
+                || old.sequence.checked_add(1) != Some(previous.sequence)
+            {
+                return Err(DbError::WriterFenced);
+            }
+            return self
+                .accept_publication(Publication {
+                    proof,
+                    head,
+                    manifest: previous,
+                })
+                .await
+                .map(Some);
+        }
+        let chosen = select(&windows, previous.strict.as_ref())?;
+        if full || (catalog && chosen.ends.is_empty()) {
+            return Ok(None);
+        }
+        if chosen.ends.is_empty() {
+            return Ok(Some(old.clone()));
+        }
+        let prior = previous.pieces;
+        let ends = &chosen.ends;
+        let pieces = stream::iter(prior)
+            .map(|(id, piece)| async move {
+                let Some(&(end, lsn)) = ends.get(&id) else {
+                    let mut v = piece.clone();
+                    v.first = v
+                        .position
+                        .index
+                        .checked_add(1)
+                        .ok_or(DbError::WriterFenced)?;
+                    return Ok((id, v));
+                };
+                let request = DataRead::StrictArchive {
+                    prior: piece.clone(),
+                    owner: r.owner.clone(),
+                    round,
+                    end,
+                    lsn,
+                };
+                let DataReply::Captured(next) = self.read_group(id, request).await? else {
+                    return Err(DbError::WriterFenced);
+                };
+                if next.position != end || next.lsn != lsn {
+                    return Err(DbError::WriterFenced);
+                }
+                Ok((id, next))
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        let manifest = Manifest {
+            owner: r.owner.clone(),
+            sequence: old.sequence.checked_add(1).ok_or(DbError::WriterFenced)?,
+            parent: Some(tip),
+            base: false,
+            round: old.round,
+            safe_ts: previous.safe_ts,
+            pieces,
+            strict: Some(chosen.open),
+        };
+        let st = self.net.peer(META).ok_or(DbError::WriterFenced)?.status();
+        if !st.is_leader() || st.term != p.authority().grant.term {
+            return Err(DbError::WriterFenced);
+        }
+        let publication = p.publish(manifest, r.limits).await?;
+        self.accept_publication(publication).await.map(Some)
+    }
+}

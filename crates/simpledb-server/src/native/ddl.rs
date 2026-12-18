@@ -75,6 +75,28 @@ impl Cluster {
             self.admission_command(Command::Finish { job: id, done })
                 .await?;
         }
+        if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+            let job_state = job(self.admission_query(Query::Job(Some(id))).await?)?;
+            let decision = job_state.decision.as_ref().ok_or(DbError::WriterFenced)?;
+            // Do not submit speculative Expose commands on each poll. The
+            // publication worker can seal immediately after Finish.
+            let wait = async {
+                loop {
+                    let r = self.recovery().await?;
+                    if r.active.as_ref().is_some_and(|p| {
+                        std::iter::once(decision.at)
+                            .chain(job_state.finished.values().map(|w| w.position))
+                            .all(|v| p.through.get(&v.group).is_some_and(|i| *i >= v.index))
+                    }) {
+                        return Ok::<_, DbError>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(8), wait)
+                .await
+                .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))??;
+        }
         job(self.admission_command(Command::Expose(id)).await?)
     }
     pub(super) async fn resume_changes(self: Arc<Self>, mut stop: watch::Receiver<bool>) {

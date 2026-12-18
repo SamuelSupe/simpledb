@@ -367,7 +367,8 @@ impl Read {
             let (at, progress, observed) = loop {
                 match c.read_barrier_floor(id, s, vec![]).await {
                     Err(DbError::ServerBusy(m))
-                        if m.contains("waiting for primary")
+                        if (m.contains("waiting for primary")
+                            || m == "read waiting for publication")
                             && tokio::time::Instant::now() < deadline =>
                     {
                         tokio::time::sleep(Duration::from_millis(3)).await

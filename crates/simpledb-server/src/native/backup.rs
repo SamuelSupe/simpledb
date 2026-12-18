@@ -158,6 +158,7 @@ impl Cluster {
             },
         );
         let base = Manifest {
+            strict: None,
             owner: r.owner.clone(),
             sequence: 1,
             parent: None,
@@ -177,16 +178,25 @@ impl Cluster {
         p.publish(base, limits).await
     }
     pub(super) async fn activate_proof(&self, proof: &Published) -> DbResult<()> {
-        for g in self.spec.groups().skip(1).collect::<Vec<_>>() {
-            let DataReply::Progress(_, state) = self.read_group(g.id, DataRead::Progress).await?
-            else {
-                return Err(not_ready());
-            };
-            if state.publication < proof.sequence {
-                self.write_group(g.id, Action::Protect(proof.clone()))
-                    .await?;
-            }
-        }
+        let targets = self.spec.groups().skip(1).collect::<Vec<_>>();
+        stream::iter(targets)
+            .map(|g| async move {
+                let DataReply::Progress(_, state) =
+                    self.read_group(g.id, DataRead::Progress).await?
+                else {
+                    return Err(not_ready());
+                };
+                if state.protected_index < proof.through[&g.uuid]
+                    || (!proof.strict_delta && state.publication < proof.sequence)
+                {
+                    self.write_group(g.id, Action::Protect(proof.clone()))
+                        .await?;
+                }
+                Ok::<_, DbError>(())
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
         Ok(())
     }
     async fn bootstrap_backup(self: &Arc<Self>, term: u64) -> DbResult<Publisher> {

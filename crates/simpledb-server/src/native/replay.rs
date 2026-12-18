@@ -52,16 +52,24 @@ impl Rebuild {
         {
             return Err(crate::cor_err("unsealed metadata at recovery boundary"));
         }
+        let mut outstanding = BTreeMap::new();
         for (id, g) in &self.groups {
+            if m.strict.is_some() {
+                let prepares = g.outstanding_prepares();
+                if g.unfinished().len() != prepares.len() {
+                    return Err(crate::cor_err("unfinished decision in Strict manifest"));
+                }
+                outstanding.extend(prepares);
+            }
             let cursor = g.cursor();
             let p = &m.pieces[id];
             if cursor.lsn != p.lsn
                 || cursor.activated != restored.ready
                 || cursor.last_changed > p.position.index
                 || cursor.round != m.round.checked_add(1).ok_or(DbError::WriterFenced)?
-                || !g.unfinished().is_empty()
+                || (m.strict.is_none() && !g.unfinished().is_empty())
                 || cursor.timestamp >= self.head.limits.timestamp
-                || cut.is_some_and(|cut| {
+                || cut.filter(|_| m.strict.is_none()).is_some_and(|cut| {
                     cursor
                         .sealed
                         .as_ref()
@@ -72,6 +80,9 @@ impl Rebuild {
                     "incomplete recovery prefix for group {id}"
                 )));
             }
+        }
+        if m.strict.as_ref().is_some_and(|v| v != &outstanding) {
+            return Err(crate::cor_err("Strict unresolved prewrite ledger mismatch"));
         }
         Ok(())
     }
@@ -129,20 +140,49 @@ async fn replay_at(spec: Arc<ClusterSpec>, head: Head, publish_view: bool) -> Db
     rebuilt.validate(&rebuilt.manifest)?;
     for m in chain {
         let previous = &rebuilt.manifest.pieces;
+        let mut windows = BTreeMap::new();
+        let mut expected = BTreeMap::new();
+        let round = m.log_round()?;
         for (&id, piece) in &m.pieces {
+            if piece.position == previous[&id].position {
+                continue;
+            }
             let machine: &dyn StateMachine = if id == META {
                 rebuilt.meta.as_ref()
             } else {
                 rebuilt.groups[&id].as_ref()
             };
             rebuilt.replay_bytes += repo
-                .replay(&m.owner, m.round, &previous[&id], piece, machine)
+                .replay(&m.owner, round, &previous[&id], piece, machine)
                 .await?;
+            if m.strict.is_some() {
+                let w = rebuilt
+                    .groups
+                    .get(&id)
+                    .ok_or(DbError::WriterFenced)?
+                    .strict_window(previous[&id].position.index, round)?;
+                windows.insert(id, w);
+                expected.insert(id, (piece.position, piece.lsn));
+            }
+        }
+        if let Some(open) = &m.strict {
+            let selection = simpledb_storage::engine::native::strict::select(
+                &windows,
+                rebuilt.manifest.strict.as_ref(),
+            )?;
+            if selection.ends != expected || selection.open != *open {
+                return Err(crate::cor_err("invalid Strict dependency closure"));
+            }
         }
         rebuilt.validate(&m)?;
         rebuilt.manifest = m;
     }
     let proof = rebuilt.proof()?;
+    if publish_view {
+        rebuilt
+            .meta
+            .expose_restored(&rebuilt.head, &rebuilt.manifest)?;
+    }
     for d in rebuilt.groups.values() {
         d.verify_files().await?;
         if publish_view {
@@ -178,6 +218,9 @@ impl Cluster {
             .clone()
             .ok_or(DbError::WriterFenced)?;
         let (head, previous) = p.repo().latest().await?;
+        if previous.strict.is_some() {
+            return Err(crate::busy_err("seal Strict deltas before rolling base"));
+        }
         if previous.base {
             return Ok(previous.proof(head.tip.as_ref().unwrap().digest));
         }
@@ -209,6 +252,7 @@ impl Cluster {
             return Err(DbError::WriterFenced);
         }
         let base = Manifest {
+            strict: None,
             owner: head.owner,
             sequence: head.sequence.checked_add(1).ok_or(DbError::WriterFenced)?,
             parent: head.tip,
@@ -296,7 +340,9 @@ impl Cluster {
                 };
                 if self.net.peer(META).is_some_and(|p| p.status().is_leader())
                     && r.closing.is_none()
-                    && (active.round.saturating_sub(b.round) >= 128 || r.replay_bytes >= 128 << 20)
+                    && !active.strict_delta
+                    && (active.sequence.saturating_sub(b.sequence) >= 128
+                        || r.replay_bytes >= 128 << 20)
                 {
                     self.roll_base().await?;
                 }

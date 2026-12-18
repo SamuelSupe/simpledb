@@ -202,11 +202,9 @@ async fn strict_internal_evidence_never_authorizes_incomplete_client_results() {
     assert_eq!(p.protocol, Protocol::Two);
     let receipts = c.prepare_transaction(&p, w).await.unwrap();
     let v = c.decide_primary(&p, receipts).await.unwrap();
-    assert!(matches!(
-        c.lookup_decision(2, p.id).await,
-        Err(DbError::CommitOutcomeUnknown(_))
-    ));
+    assert!(visible(Mode::Strict, &v, None).is_err());
     let mut proof = Published {
+        strict_delta: false,
         identity: s.identity,
         sequence: 2,
         round: p.round,
@@ -231,24 +229,25 @@ async fn strict_internal_evidence_never_authorizes_incomplete_client_results() {
         panic!()
     };
     assert!(complete);
-    assert!(matches!(
-        c.read_group(
-            2,
-            DataRead::Point {
-                key: "key-2".into(),
-                ts: None
-            }
-        )
+    let result = c
+        .wait_for_decision(&v, Duration::from_secs(10))
         .await
-        .unwrap(),
-        DataReply::Point(None)
-    ));
-    let newer = c.snapshot(0, None, false).await.unwrap();
-    let w = ops("blocked");
-    let later = r.plan(&newer, 1, 2, vec![1], &w).unwrap();
-    assert!(matches!(
-        c.start_participant(2, &later, w[&2].clone()).await,
-        Err(DbError::ServerBusy(_))
-    ));
+        .unwrap();
+    let protected = result.protection.unwrap();
+    assert!(protected.strict_delta);
+    assert_eq!(protected.round + 1, p.round);
+    assert_eq!(c.lookup_decision(p.primary, p.id).await.unwrap().verdict, v);
+    check(c, "held").await;
+    let rebuilt = simpledb_server::native::replay_archive(s).await.unwrap();
+    assert!(rebuilt.manifest.strict.as_ref().unwrap().is_empty());
+    for g in [2, 3, 4] {
+        assert_eq!(
+            rebuilt.groups[&g]
+                .transaction_status(p.id)
+                .unwrap()
+                .verdict(),
+            Some(&v)
+        );
+    }
     teardown(root, nodes).await;
 }

@@ -159,3 +159,13 @@ python3 crates/simpledb-bin/tests/native_cluster.py "$CARGO_TARGET_DIR/debug/sim
 3. `found` 带有 `source_lsn` 与原结果，不推进新水位。`unknown` 必须核账，禁止据此自动补写。摘要不符拒绝。5.10 只在模拟端点验证跨代结果，整簇恢复时的真实来源验证见 5.13。
 
 **换代测试**　从项目根目录运行 `python3 sdks/native_contract.py cargo test -p simpledb-sdk --test native_generation -- --ignored`。再用 `SIMPLEDB_TEST_RETRY=1` 复测。两种场景先检查同代 503 后重试键相同，再分别测试显式 409 和重试前发现新代。测试端点让旧查询在新客户端连接后才完成，同时检查旧流、事务回滚、结果查证和超过 2⁵³ 的水位。五套 SDK 均通过两种场景。Chrome 测试用两套独立三进程实例切换同一入口，临时代理注入提交 409 时，页面展示的待查证键与原始请求一致。
+
+## Strict 的发布门槛与排障
+
+在全新集群清单中设 `dr.mode=strict`。所有组沿用同步多数派刷盘。1PC 先内部应用，跨组事务使用普通 2PC，primary 不等对象存储即可驱动次级。已应用的私有变更继续占用冲突键和容量。`native-status` 的 `pending_writes`、`oldest_pending_ms`、`prewrite_bytes` 和 `staged_ddl_bytes` 供内部运维诊断，不能作为客户端提交证明。
+
+- M Leader 合并各组未发布的连续前缀。每组每次最多检查 4,096 个事件。任一参与者缺少终态或 primary 缺少完成记录，所有相关组都截到该决定之前，反复检查其他受影响事务。可以只保留预写，清单逐笔记录这些未决项，重放时与实际锁和重做数据核对。
+- 快速发布沿用已封闭的目录、轮次和 `safe_ts`。新增块并行上传，条件替换同一个 `HEAD`。前次更新成功且回包丢失时，先验证并收编唯一直接后继。M 接受根、各 D 安装覆盖证明，才能展示相应结果。每 128 批、目录变更或显式排空会触发全组封闭，再推进全局时间。只重放最近基线会漏掉已确认事务。
+- S3 暂停时，强读、流式读取、查证和重试不能穿过快照内未发布写入。更早且已受保护的历史快照仍可读。DDL 和管理变更还要覆盖 M 决定与全组见证。超时并返回 `1180` 时保留原键查证，切勿换键重新提交。没有自动回退到 Balanced 的路径。
+
+在仅供测试的 MinIO 上运行 `python3 crates/simpledb-bin/tests/native_strict.py "$BINARY"`。设置独立的 `SIMPLEDB_TEST_S3` 和 `SIMPLEDB_DISPOSABLE_MINIO_PID`，脚本会向该 MinIO 发送暂停和恢复信号。三进程实测中，S3 暂停时三个 D 均已应用，只有旧快照能返回原值。恢复后原键重试与查证返回同一水位。暂停期间强杀 M 发布者，余下两台换主后原键仍只更新一次。另验证了管理目录隔离、提交超时和仅从 S3 重放未决预写与独立事务。此处验证的是重放与可见性，整簇换代另行验收。

@@ -150,19 +150,7 @@ impl Publisher {
         self.repo.get_manifest(&blob, &self.owner).await?;
         if let Some(previous) = &manifest.parent {
             let prev = self.repo.get_manifest(previous, &self.owner).await?;
-            if prev.sequence.checked_add(1) != Some(manifest.sequence)
-                || prev.safe_ts > manifest.safe_ts
-                || prev.round > manifest.round
-                || prev.pieces.iter().any(|(id, a)| {
-                    let b = &manifest.pieces[id];
-                    a.position.index > b.position.index
-                        || a.position.term > b.position.term
-                        || a.lsn > b.lsn
-                        || (a.position.index == b.position.index
-                            && a.position.term != b.position.term)
-                        || (!manifest.base && a.position.index.checked_add(1) != Some(b.first))
-                })
-            {
+            if !manifest.follows(&prev) {
                 return Err(cor("discontinuous or regressive cut"));
             }
         }

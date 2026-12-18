@@ -177,6 +177,7 @@ impl Cluster {
             .await?;
         pieces.insert(META, m);
         let manifest = Manifest {
+            strict: None,
             owner: r.owner.clone(),
             sequence: previous
                 .sequence
@@ -202,7 +203,20 @@ impl Cluster {
         }
         let r = self.recovery().await?;
         let active = r.active.clone().ok_or_else(waiting)?;
-        let Some(c) = self.close_round(&r, force, status.term).await? else {
+        let strict = self.spec.dr.mode == Mode::Strict;
+        if strict && r.closing.is_none() {
+            let publisher = self
+                .backup
+                .publisher
+                .read()
+                .clone()
+                .filter(|p| p.authority().grant.term == status.term)
+                .ok_or_else(waiting)?;
+            if let Some(proof) = self.strict_prefix(&r, &publisher, force).await? {
+                return Ok(proof);
+            }
+        }
+        let Some(c) = self.close_round(&r, force || strict, status.term).await? else {
             return Ok(active);
         };
         let closed = self.fence_groups(&c).await?;
@@ -214,18 +228,15 @@ impl Cluster {
             .filter(|p| p.authority().grant.term == status.term)
             .ok_or_else(waiting)?;
         let publication = self.upload_cut(&p, &r, &closed).await?;
-        let accepted = self
-            .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
-            .await?;
-        let proof = accepted.active.ok_or_else(waiting)?;
-        self.activate_proof(&proof).await?;
-        Ok(proof)
+        self.accept_publication(publication).await
     }
     pub(super) async fn archive_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        if self.spec.dr.mode == Mode::Strict {
-            return;
-        }
-        let mut tick = crate::skip_interval(Duration::from_millis(self.spec.dr.interval_ms.max(5)));
+        let interval = if self.spec.dr.mode == Mode::Strict {
+            self.spec.dr.interval_ms.min(15)
+        } else {
+            self.spec.dr.interval_ms
+        };
+        let mut tick = crate::skip_interval(Duration::from_millis(interval.max(5)));
         loop {
             tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tick.tick()=>{}}
             if !self.net.peer(META).is_some_and(|p| p.status().is_leader())

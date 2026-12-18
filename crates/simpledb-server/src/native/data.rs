@@ -42,6 +42,17 @@ pub enum DataRead {
         request: Bytes,
     },
     Capture,
+    StrictWindow {
+        after: u64,
+        round: u64,
+    },
+    StrictArchive {
+        prior: simpledb_storage::backup::Piece,
+        owner: simpledb_storage::backup::Owner,
+        round: u64,
+        end: Position,
+        lsn: u64,
+    },
     Archive {
         prior: simpledb_storage::backup::Piece,
         owner: simpledb_storage::backup::Owner,
@@ -72,6 +83,7 @@ pub enum DataRead {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
     Computed(Bytes),
+    StrictWindow(simpledb_storage::engine::native::strict::Window),
     Captured(simpledb_storage::backup::Piece),
     Progress(Position, Frontier),
     Barrier(Position, Frontier, u64),
@@ -157,12 +169,12 @@ impl Cluster {
         };
         if let Some(ops) = incoming {
             let incoming = ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
-            let debt = self
-                .data
-                .slots
-                .read()
-                .values()
-                .fold(0u64, |a, s| a.saturating_add(s.machine.cursor().debt));
+            let debt = self.data.slots.read().values().fold(0u64, |a, s| {
+                let f = s.machine.cursor();
+                a.saturating_add(f.debt)
+                    .saturating_add(f.prewrite_bytes)
+                    .saturating_add(f.staged_ddl_bytes)
+            });
             if incoming.saturating_add(debt) > self.spec.dr.max_unprotected_bytes
                 || fs2::available_space(&self.volume.path).map_err(crate::sto_err)?
                     < self.spec.dr.reserve_disk_bytes.saturating_add(incoming)
@@ -180,7 +192,7 @@ impl Cluster {
         let cmd = slot.machine.command(status.term, action);
         let receipt = peer.propose(encode(&cmd)?).await?;
         let result = decode::<DbResult<ResultData>>(&receipt.result)??;
-        if quiet && slot.machine.needs_freeze() {
+        if quiet && slot.machine.needs_freeze() && !slot.machine.waiting_for_publication(u64::MAX) {
             // The next round is not admitted yet. Freeze at this naturally
             // drained boundary so steady prewrites cannot starve a flush.
             let freeze = Action::Freeze {
@@ -209,6 +221,9 @@ impl Cluster {
                 *seen = at.term;
             }
             m.check_access(access)?;
+            if m.waiting_for_publication(access.ts) {
+                return Err(crate::busy_err("read waiting for publication"));
+            }
             if m.has_pending_read(access) {
                 return Err(crate::busy_err("read waiting for primary decision"));
             }
@@ -246,6 +261,27 @@ impl Cluster {
                 let view = machine.view();
                 let out = self.compute(view, access, context, request).await?;
                 DataReply::Computed(out)
+            }
+            DataRead::StrictWindow { after, round } => {
+                DataReply::StrictWindow(machine.strict_window(*after, *round)?)
+            }
+            DataRead::StrictArchive {
+                prior,
+                owner,
+                round,
+                end,
+                lsn,
+            } => {
+                if owner.identity != self.spec.identity {
+                    return Err(DbError::WriterFenced);
+                }
+                machine.strict_target(prior.position.index, *round, *end, *lsn)?;
+                let p = self
+                    .backup
+                    .repo
+                    .archive(peer, owner, *round, prior, *end, *lsn)
+                    .await?;
+                DataReply::Captured(p)
             }
             DataRead::Archive { prior, owner, seal } => {
                 if machine.cursor().sealed.as_ref() != Some(seal)

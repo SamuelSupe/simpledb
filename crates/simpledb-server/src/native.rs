@@ -6,6 +6,7 @@ mod cut;
 mod data;
 mod ddl;
 mod replay;
+mod strict;
 pub use clock::{ClockStats, Demand, Snapshot};
 pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;

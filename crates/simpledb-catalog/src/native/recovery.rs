@@ -45,6 +45,7 @@ pub struct Recovery {
     pub closing: Option<Closing>,
     pub baseline: Option<simpledb_storage::backup::Manifest>,
     pub replay_bytes: u64,
+    pub fast_batches: u64,
 }
 impl Recovery {
     pub fn new(spec: &ClusterSpec, lineage: Uuid) -> Self {
@@ -59,6 +60,7 @@ impl Recovery {
             closing: None,
             baseline: None,
             replay_bytes: 0,
+            fast_batches: 0,
         }
     }
     pub(super) fn apply(&mut self, dir: &Directory, at: Position, op: RecoveryOp) -> DbResult<()> {
@@ -146,7 +148,34 @@ impl Recovery {
                 {
                     return Err(DbError::WriterFenced);
                 }
-                if let Some(old) = &self.active
+                if m.strict.is_some() && self.active.as_ref() != Some(&p.proof) {
+                    let old = self.active.as_ref().ok_or(DbError::WriterFenced)?;
+                    if dir.mode != Mode::Strict
+                        || m.base
+                        || self.closing.is_some()
+                        || m.round != old.round
+                        || m.safe_ts != self.safe_ts
+                        || old.sequence.checked_add(1) != Some(m.sequence)
+                        || m.parent.as_ref().map(|v| v.digest) != Some(old.manifest)
+                        || !m.pieces.iter().all(|(id, piece)| {
+                            let prior = old.through.get(&piece.position.group);
+                            prior.is_some_and(|prev| {
+                                prev.checked_add(1) == Some(piece.first)
+                                    && (*id != META || *prev == piece.position.index)
+                            })
+                        })
+                        || p.proof.through == old.through
+                    {
+                        return Err(DbError::WriterFenced);
+                    }
+                    self.fast_batches = self.fast_batches.saturating_add(1);
+                    self.replay_bytes = self.replay_bytes.saturating_add(
+                        m.pieces
+                            .values()
+                            .filter(|v| v.first <= v.position.index)
+                            .fold(0u64, |n, v| n.saturating_add(v.content.bytes)),
+                    );
+                } else if let Some(old) = &self.active
                     && m.round != old.round
                 {
                     let pending = self.closing.as_ref().ok_or(DbError::WriterFenced)?;
@@ -171,6 +200,7 @@ impl Recovery {
                             .values()
                             .fold(0u64, |n, s| n.saturating_add(s.bytes)),
                     );
+                    self.fast_batches = 0;
                     self.closing = None;
                 } else if let Some(old) = &self.active
                     && (old.through != p.proof.through || m.safe_ts != self.safe_ts)

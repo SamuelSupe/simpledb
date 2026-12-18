@@ -57,6 +57,7 @@ async fn build(p: &Publisher, sequence: u64, previous: Option<Blob>, batch: u64)
         );
     }
     Manifest {
+        strict: None,
         owner: p.owner().clone(),
         sequence,
         parent: previous,

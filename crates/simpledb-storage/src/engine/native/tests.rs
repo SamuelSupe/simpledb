@@ -38,6 +38,7 @@ async fn step(m: &DataMachine, i: u64, op: Action) -> R<ResultData> {
 }
 fn protect(m: &DataMachine, through: u64) -> Action {
     Action::Protect(Published {
+        strict_delta: false,
         identity: m.identity,
         sequence: through,
         round: 1,
