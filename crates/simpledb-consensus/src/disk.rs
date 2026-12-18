@@ -92,6 +92,52 @@ impl Journal {
         Ok(())
     }
 
+    /// Install a verified recovery image as the *initial* log. A crash before
+    /// the caller stamps the volume may retry the same seed, never replace a log.
+    pub fn seed(&self, replica: &Replica, bytes: Vec<u8>) -> DbResult<()> {
+        let id = replica.group.id;
+        let active = self.1.lock();
+        if active.contains(&id)
+            || replica.learner
+            || replica.identity.generation <= 1
+            || !replica.group.voters.contains(&replica.peer)
+            || bytes.is_empty()
+            || bytes.len() > 60 << 20
+        {
+            return Err(fault("invalid recovery bootstrap"));
+        }
+        let mut snap = Snapshot::default();
+        snap.set_data(bytes.into());
+        let m = snap.mut_metadata();
+        m.term = 1;
+        m.index = 1;
+        m.set_conf_state((replica.group.voters.to_vec(), Vec::<u64>::new()).into());
+        if let Some(old) = self.binding(id)? {
+            if old != *replica
+                || self.0.get_message::<Snapshot>(id, SNAP).map_err(fault)? != Some(snap)
+            {
+                return Err(fault("conflicting recovery seed"));
+            }
+            return Ok(());
+        }
+        if self.groups().contains(&id) {
+            return Err(fault("partial group, refusing to seed"));
+        }
+        let mut hs = HardState::default();
+        hs.term = 1;
+        hs.commit = 1;
+        let mut b = LogBatch::default();
+        b.put(
+            id,
+            BIND.to_vec(),
+            bincode::serialize(replica).map_err(fault)?,
+        )
+        .map_err(fault)?;
+        b.put_message(id, SNAP.to_vec(), &snap).map_err(fault)?;
+        b.put_message(id, HS.to_vec(), &hs).map_err(fault)?;
+        self.write(b)
+    }
+
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
         self.0
             .get(id, BIND)

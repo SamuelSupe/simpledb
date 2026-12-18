@@ -109,7 +109,11 @@ impl Rebuild {
         }
     }
 }
-async fn replay_at(spec: Arc<ClusterSpec>, head: Head, publish_view: bool) -> DbResult<Rebuild> {
+pub(super) async fn replay_at(
+    spec: Arc<ClusterSpec>,
+    head: Head,
+    publish_view: bool,
+) -> DbResult<Rebuild> {
     let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
     let store = ObjectStoreClient::new(&cfg)?;
     let repo = Repository::new(spec.clone(), store.clone());
@@ -206,7 +210,8 @@ impl Cluster {
         // Freeze only root publication. The data round is open throughout
         // reconstruction. Otherwise a busy writer can starve every base CAS.
         let _serial = self.backup.serial.lock().await;
-        if self.recovery().await?.closing.is_some() {
+        let state = self.recovery().await?;
+        if state.closing.is_some() || state.retirement.is_some() {
             return Err(crate::busy_err(
                 "finish the active cut before rolling the base",
             ));

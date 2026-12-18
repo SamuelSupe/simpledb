@@ -470,3 +470,155 @@ async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decis
     drop((snap, router, c));
     support::teardown(root, nodes).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "uses a private S3-compatible test bucket"]
+async fn sealed_restore_copies_sst_and_discards_only_an_undecided_prewrite() {
+    use simpledb_common::config::ObjectStoreConfig;
+    use simpledb_server::native::{self, Isolation, inspect_archive, restore_native};
+    use simpledb_storage::{ObjectStoreClient, engine::native::Action};
+    use std::sync::Arc;
+    use uuid::Uuid;
+    let (root, s, nodes) = support::real_cluster(Mode::Strict).await;
+    let c = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let router = TxnRouter::new(c.clone());
+    let first = write(&router, 2, "sst-key", "persisted".into())
+        .await
+        .unwrap();
+    let DataReply::Progress(_, f) = c.read_group(2, DataRead::Progress).await.unwrap() else {
+        panic!()
+    };
+    c.write_group(
+        2,
+        Action::Freeze {
+            through: f.visible_lsn,
+        },
+    )
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(DataReply::Progress(_, p)) = c.read_group(2, DataRead::Progress).await
+                && p.manifest > 0
+            {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await
+        }
+    })
+    .await
+    .unwrap();
+    c.publish_round(true).await.unwrap();
+    let snap = c.snapshot(0, None, false).await.unwrap();
+    let writes = BTreeMap::from_iter([2, 3].map(|id| {
+        (
+            id,
+            vec![WriteOp::Put {
+                key: "abandoned".into(),
+                value: "never".into(),
+            }],
+        )
+    }));
+    let mut plan = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+    plan.resolve_after_ms += 120_000;
+    c.start_participant(2, &plan, writes[&2].clone())
+        .await
+        .unwrap();
+    let last = write(&router, 2, "other", "safe".into()).await.unwrap();
+    drop(snap);
+    drop(router);
+    drop(c);
+    support::teardown(root, nodes).await;
+    let report = inspect_archive(&s.dr.root).await.unwrap();
+    assert_eq!(report.unresolved_prepares, 1);
+    let source = replay_archive(s.clone()).await.unwrap();
+    let file = source.groups[&2].objects().pop().unwrap();
+    let old = ObjectStoreClient::new(&ObjectStoreConfig::from_uri(&s.dr.root).unwrap()).unwrap();
+    let mut next = (*support::spec()).clone();
+    next.nodes.truncate(3);
+    next.nodes
+        .iter_mut()
+        .for_each(|n| n.store_id = Uuid::new_v4());
+    next.bootstrap_id = Uuid::new_v4();
+    next.identity = s.identity.successor().unwrap();
+    next.dr.mode = Mode::Strict;
+    next.dr.root = format!(
+        "{}/{}",
+        std::env::var("SIMPLEDB_TEST_S3").unwrap(),
+        Uuid::new_v4()
+    );
+    let next = Arc::new(next);
+    let job = Uuid::new_v4();
+    let proof = || Isolation {
+        source: s.identity,
+        job_id: job,
+        manifest: report.manifest.clone(),
+        authority: "integration test".into(),
+        ingress_disabled: true,
+        writers_disabled: true,
+        publishers_disabled: true,
+        deletes_disabled: true,
+    };
+    let bytes = old.get(&file.path).await.unwrap().unwrap();
+    old.put(&file.path, "broken".into()).await.unwrap();
+    assert!(
+        restore_native(&s.dr.root, next.clone(), job, proof())
+            .await
+            .is_err()
+    );
+    old.put(&file.path, bytes).await.unwrap();
+    assert_eq!(
+        inspect_archive(&s.dr.root).await.unwrap().successor_job,
+        None
+    );
+    let restored = restore_native(&s.dr.root, next.clone(), job, proof())
+        .await
+        .unwrap();
+    assert_eq!(restored.copied_sst_bytes, file.bytes);
+    old.put(&file.path, "source permanently offline".into())
+        .await
+        .unwrap();
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    let mut nodes = BTreeMap::new();
+    for i in 1..=3 {
+        nodes.insert(
+            i,
+            native::start(support::config(&next, &root, i, true))
+                .await
+                .unwrap(),
+        );
+    }
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(r) = nodes[&1].cluster.recovery().await
+                && r.active.is_some()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await
+        }
+    })
+    .await
+    .unwrap();
+    let rebuilt = replay_archive(next.clone()).await.unwrap();
+    let d = rebuilt.groups[&2].view();
+    assert_eq!(
+        d.get_raw(b"sst-key", first).await.unwrap().unwrap(),
+        "persisted"
+    );
+    assert_eq!(d.get_raw(b"other", last).await.unwrap().unwrap(), "safe");
+    assert!(d.get_raw(b"abandoned", last).await.unwrap().is_none());
+    assert!(rebuilt.groups[&2].unfinished().is_empty());
+    let router = TxnRouter::new(nodes[&1].cluster.clone());
+    let ts = write(&router, 2, "abandoned", "reused".into())
+        .await
+        .unwrap();
+    assert!(ts >= source.head.limits.timestamp);
+    drop(router);
+    support::teardown(root, nodes).await;
+}

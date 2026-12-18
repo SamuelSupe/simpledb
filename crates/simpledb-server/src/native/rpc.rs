@@ -21,6 +21,7 @@ const MAX: usize = (36 << 20) + 64;
 #[derive(Serialize, Deserialize)]
 pub(super) enum Call {
     Info,
+    Retire(uuid::Uuid),
     Query(MetaQuery),
     Time(Demand),
     Change(MetaCommand),
@@ -29,7 +30,10 @@ pub(super) enum Call {
 }
 impl Call {
     fn mutates(&self) -> bool {
-        matches!(self, Self::Change(_) | Self::DataWrite(..))
+        matches!(
+            self,
+            Self::Change(_) | Self::DataWrite(..) | Self::Retire(_)
+        )
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -82,7 +86,7 @@ fn wrong() -> DbError {
 // The outer error describes delivery. Once a peer returned a signed
 // application result, never replace its backpressure or retry guidance
 // with a later transport failure against a different voter.
-async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbResult<Reply>> {
+pub(super) async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<DbResult<Reply>> {
     let buf = encode(cmd)?;
     let ttl = if matches!(cmd, Call::DataRead(_, DataRead::Compute { .. })) {
         32
@@ -181,6 +185,7 @@ impl Cluster {
         }
         match cmd {
             Call::Info => unreachable!(),
+            Call::Retire(job) => Ok(Reply::Meta(Box::pin(self.begin_retirement(*job)).await?)),
             Call::Time(d) => Ok(Reply::Time(self.clock.request(*d).await?)),
             Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
             Call::DataWrite(_, action) => Ok(Reply::Data(

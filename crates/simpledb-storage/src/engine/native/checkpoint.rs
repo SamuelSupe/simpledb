@@ -82,6 +82,9 @@ impl DataMachine {
         };
         drop(g);
         drop(a);
+        Self::pack(image)
+    }
+    fn pack(image: Image) -> R<Option<Vec<u8>>> {
         let raw = bincode::serialize(&image).map_err(int_err)?;
         if raw.len() > MAX {
             return Ok(None);
@@ -199,5 +202,136 @@ impl DataMachine {
             core,
             state: image.state,
         })
+    }
+}
+
+impl DataMachine {
+    /// Count and hash every visible raw key, its version and value. The
+    /// metadata bucket includes authorization, catalog and receipt records.
+    pub async fn audit_view(&self) -> R<BTreeMap<String, (u64, String)>> {
+        let view = self.view();
+        let mut tables = BTreeMap::<Option<(u64, u32)>, (u64, Sha256)>::new();
+        view.visit_raw_puts_with_lsn(&[], &[255], view.limit(), &mut |key, value, ts| {
+            let id = simpledb_common::codec::extract_data_table_and_write_ts(key)
+                .map(|(t, i, _)| (t, i));
+            let (count, d) = tables.entry(id).or_default();
+            *count += 1;
+            d.update((key.len() as u64).to_be_bytes());
+            d.update(key);
+            d.update(ts.to_be_bytes());
+            d.update((value.len() as u64).to_be_bytes());
+            d.update(value);
+            Ok(true)
+        })
+        .await?;
+        Ok(tables
+            .into_iter()
+            .map(|(id, (n, h))| {
+                (
+                    id.map_or_else(|| "metadata".into(), |(t, i)| format!("{t}/{i}")),
+                    (n, hex::encode(h.finalize())),
+                )
+            })
+            .collect())
+    }
+
+    /// Operates on an offline reconstruction after audit_archive and sealing.
+    /// Preserve MVCC bytes and LS order. Recreate volatile/coordination state.
+    pub async fn successor_image(&self, target: &Self, sealed: &crate::backup::Head) -> R<Vec<u8>> {
+        let crate::backup::Lifecycle::Sealed { successor, .. } = &sealed.lifecycle else {
+            return Err(E::WriterFenced);
+        };
+        if self.identity != sealed.owner.identity
+            || self.identity.successor()? != target.identity
+            || target.digest != successor.target.bootstrap
+            || self.group.name != target.group.name
+            || self.group.id != target.group.id
+            || self.mode != target.mode
+        {
+            return Err(E::WriterFenced);
+        }
+        let at = Position {
+            group: target.group.uuid,
+            term: 1,
+            index: 1,
+        };
+        let (mut image, mut mf, source, objects) = {
+            let a = self.active.read();
+            let g = a.core.state.read();
+            let c = &a.state.cursor;
+            if c.lsn != c.visible_lsn
+                || c.last_changed > c.protected_index
+                || !a.state.pending.is_empty()
+                || c.staged_ddl_bytes != 0
+                || c.closing.is_some()
+                || c.timestamp >= sealed.limits.timestamp
+            {
+                return Err(cor("incomplete visible archive"));
+            }
+            let cursor = Frontier {
+                initialized: Some(at),
+                last_changed: 1,
+                round: 1,
+                epoch: 1,
+                lsn: c.lsn,
+                visible_lsn: c.visible_lsn,
+                protected_lsn: c.visible_lsn,
+                timestamp: c.timestamp,
+                visible_ts: c.visible_ts,
+                manifest: c.manifest,
+                schema: c.schema,
+                gc: c.gc,
+                ..Default::default()
+            };
+            let image = Image {
+                at,
+                identity: target.identity,
+                digest: target.digest,
+                manifest: B::new(),
+                state: State {
+                    cursor,
+                    ..Default::default()
+                },
+                active: Table::capture(&g.0),
+                frozen: g.1.iter().map(|m| Table::capture(m)).collect(),
+            };
+            (
+                image,
+                (*g.2).clone(),
+                a.core.store.clone(),
+                a.state.objects.clone(),
+            )
+        };
+        // Deployment-local references are rebuilt from the new M and D images.
+        mf.retired_objects.clear();
+        mf.pinned_snapshots.clear();
+        mf.prev_manifest_path = None;
+        let dest = target.active.read().core.store.clone();
+        let prefix = self.prefix();
+        for sst in mf.l0_ssts.iter_mut().chain(mf.levels.iter_mut().flatten()) {
+            let mut object = objects
+                .get(&sst.path)
+                .cloned()
+                .ok_or_else(|| cor("missing archived SST reference"))?;
+            let suffix = sst.path.strip_prefix(&prefix).ok_or(E::WriterFenced)?;
+            let data = source
+                .get(&sst.path)
+                .await?
+                .ok_or_else(|| cor("missing archived SST"))?;
+            object.check(&data)?;
+            object.path = format!("{}{suffix}", target.prefix());
+            object.owner = target.group.uuid;
+            match dest.put_if_not_exists(&object.path, data).await {
+                Ok(()) | Err(Cpe::AlreadyExists) => {}
+                Err(Cpe::Other(e)) => return Err(e),
+            }
+            sst.path = object.path.clone();
+            image.state.objects.insert(sst.path.clone(), object);
+        }
+        image.manifest = mf.encode()?;
+        let bytes =
+            Self::pack(image)?.ok_or_else(|| cor("restore seed exceeds snapshot budget"))?;
+        target.restore(at, &bytes).await?;
+        Ok(bytes)
     }
 }

@@ -466,6 +466,9 @@ impl Cluster {
             peer: self.net.local(),
             learner: false,
         };
+        if !self.volume.exists(id) {
+            restore::seed_replica(&self.backup.repo, pool, &rep, machine.as_ref()).await?;
+        }
         let peer = pool
             .start(
                 rep,

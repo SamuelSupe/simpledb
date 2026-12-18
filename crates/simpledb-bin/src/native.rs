@@ -64,6 +64,31 @@ enum ClusterOp {
         file: PathBuf,
     },
     NativeStatus(PeerOptions),
+    /// Replay the source HEAD and check every object without changing anything.
+    InspectArchive {
+        #[arg(long)]
+        source: String,
+    },
+    /// Permanently stop admission. Finishing requires a fresh, replayable global cut.
+    RetireNative {
+        #[command(flatten)]
+        peer: PeerOptions,
+        #[arg(long)]
+        job_id: uuid::Uuid,
+        #[arg(long, default_value_t = 180)]
+        timeout_secs: u64,
+    },
+    /// Seal an isolated source and prepare the successor's independent images.
+    RestoreNative {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        job_id: uuid::Uuid,
+        #[arg(long)]
+        isolation: PathBuf,
+    },
     VerifyNativeBase {
         #[arg(long)]
         file: PathBuf,
@@ -92,6 +117,38 @@ async fn run() -> Result<()> {
                 ClusterOp::VerifyNativeBase { file } => {
                     let spec = Arc::new(ClusterSpec::parse(&fs::read(file)?)?);
                     serde_json::to_value(native::verify_baseline(spec).await?)?
+                }
+                ClusterOp::InspectArchive { source } => {
+                    serde_json::to_value(native::inspect_archive(&source).await?)?
+                }
+                ClusterOp::RestoreNative {
+                    source,
+                    target,
+                    job_id,
+                    isolation,
+                } => {
+                    let spec = Arc::new(ClusterSpec::parse(&fs::read(target)?)?);
+                    let proof = serde_json::from_slice(&fs::read(isolation)?)?;
+                    serde_json::to_value(
+                        native::restore_native(&source, spec, job_id, proof).await?,
+                    )?
+                }
+                ClusterOp::RetireNative {
+                    peer,
+                    job_id,
+                    timeout_secs,
+                } => {
+                    let (spec, key, tls) = peer.read()?;
+                    let net = native::network(&spec, peer.node_id, &key, tls.as_ref())?;
+                    serde_json::to_value(
+                        native::retire_native(
+                            spec,
+                            &net,
+                            job_id,
+                            std::time::Duration::from_secs(timeout_secs),
+                        )
+                        .await?,
+                    )?
                 }
                 ClusterOp::NativeStatus(peer) => {
                     let (spec, key, tls) = peer.read()?;

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -66,5 +67,50 @@ func TestNativeGeneration(t *testing.T) {
 	}
 	if _, e = fresh.Query(ctx, "SELECT fresh", nil, nil); e != nil || fresh.LastLSN() != 7 || old.LastLSN() != high {
 		t.Fatal(e, old.LastLSN(), fresh.LastLSN())
+	}
+}
+
+func TestRealRestore(t *testing.T) {
+	env := func(name string) string { return os.Getenv("SIMPLEDB_DR_" + name) }
+	if env("URL") == "" {
+		t.Skip("run via native_restore.py --clients")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	connect := func() *Client {
+		c, e := NewNativeClient(ctx, Config{URL: env("URL")})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return c
+	}
+	old := connect()
+	source, _ := old.ClusterIdentity()
+	if _, err := old.Query(ctx, "SELECT k FROM t", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env("READY"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(env("RESUME")); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if _, err := old.Query(ctx, "UPDATE t SET v=0", nil, nil); !errors.Is(err, ErrGenerationMismatch) {
+		t.Fatal(err)
+	}
+	fresh := connect()
+	receipt, err := fresh.LookupReceipt(ctx, source, "query", "same", env("DIGEST"))
+	if err != nil || strconv.FormatUint(uint64(receipt.SourceLSN), 10) != env("LSN") || fresh.LastLSN() != 0 {
+		t.Fatal(receipt, err)
+	}
+	if _, err := fresh.Query(ctx, "SELECT k FROM t", nil, nil); err != nil {
+		t.Fatal(err)
 	}
 }

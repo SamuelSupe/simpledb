@@ -89,6 +89,7 @@ pub enum Reply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Summary {
     pub sealing: bool,
+    pub retiring: bool,
     pub guard: ClockGuard,
     pub latest: Option<Window>,
     pub next: u64,
@@ -228,6 +229,23 @@ impl Job {
     }
 }
 impl Admission {
+    pub(super) fn successor(&self, limits: simpledb_storage::backup::Limits) -> DbResult<Self> {
+        if self.current.is_some()
+            || self.clock.next > limits.timestamp
+            || self.clock.next_id > limits.id
+        {
+            return Err(bad("unresolved catalog decision or unprotected clock"));
+        }
+        let mut next = Self {
+            schema: self.schema,
+            gc: self.gc,
+            definitions: self.definitions.clone(),
+            ..Default::default()
+        };
+        next.clock.skip(limits.timestamp, limits.id)?;
+        Ok(next)
+    }
+
     fn pending(&self) -> Option<&Operation> {
         self.current
             .and_then(|j| self.jobs.get(&j))
@@ -253,6 +271,7 @@ impl Admission {
     pub(super) fn query(&self, dir: &Directory, r: &Recovery, q: &Query) -> DbResult<Reply> {
         Ok(match q {
             Query::Clock => Reply::Clock(Summary {
+                retiring: r.retirement.is_some(),
                 sealing: r.closing.as_ref().is_some_and(|c| c.seals.is_empty()),
                 guard: guard(r)?,
                 latest: self.clock.latest,

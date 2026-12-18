@@ -36,3 +36,21 @@ test("retire pending commits, streams and concurrent responses across generation
   assert.equal(fresh.lastLsn, 7);
   assert.equal(old.lastLsn, high);
 });
+
+test("reconnect to a real restored cluster", { skip: !process.env.SIMPLEDB_DR_URL, timeout: 150000 }, async () => {
+  const env = (key: string) => process.env["SIMPLEDB_DR_" + key]!;
+  const { writeFileSync, existsSync } = await import("node:fs");
+  const { setTimeout: wait } = await import("node:timers/promises");
+  const endpoint = { url: env("URL") };
+  const old = await SimpleDbClient.native(endpoint);
+  const source = old.clusterIdentity!;
+  await old.query("SELECT k FROM t");
+  writeFileSync(env("READY"), "");
+  while (!existsSync(env("RESUME"))) await wait(100);
+  await assert.rejects(old.query("UPDATE t SET v=0"), GenerationMismatch);
+  const fresh = await SimpleDbClient.native(endpoint);
+  const receipt = await fresh.lookupReceipt(source, "query", "same", env("DIGEST"));
+  assert.equal(receipt.source_lsn, BigInt(env("LSN")));
+  assert.equal(fresh.lastLsn, 0);
+  await fresh.query("SELECT k FROM t");
+});

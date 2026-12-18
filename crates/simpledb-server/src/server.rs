@@ -57,6 +57,7 @@ structs! {
     #[derive(Debug, Clone, Default)] pub struct ServerOptions { pub tls: Option<TlsConfig>, pub client_tls: Option<ClientTlsConfig>, pub diagnostics: DiagnosticsConfig, pub ha: Option<HaConfig>, pub audit_sink: Option<AuditSinkConfig>, pub otel: Option<OtelConfig>, pub oidc: Option<OidcConfig> }
     pub struct NodeRuntime { pub(crate) control: crate::dist_control::CellControl, pub(crate) phys_schema_cache: PhysSchemaCache, pub(crate) copr_cache: Arc<crate::internal_dist::CellCoprCache>, pub role: NodeRole, pub sql: Arc<SqlEngine>, pub primary_storage: Option<Arc<PrimaryStorage>>, pub replica_storage: Option<Arc<ReplicaStorage>> }
     #[derive(Clone)] pub struct AppState {
+        native_identity: Option<simpledb_common::native::Identity>,
         pub cell_id: String, pub runtime: Arc<RwLock<Arc<NodeRuntime>>>, pub storage_cfg: StorageConfig,
         pub client_tls: Option<ClientTlsConfig>, pub auth_cfg: AuthConfig, pub oidc: Option<Arc<OidcVerifier>>,
         pub txn_cfg: TxnConfig, pub quotas: Arc<QuotaEnforcer>, pub metrics: Arc<ServerMetrics>,
@@ -251,7 +252,7 @@ impl TenantReq {
     ) -> Result<Result<IdemOut, Response>, ApiError> {
         ret_if!(!enabled, Ok(Ok((None, None))));
         let Some(raw) = header_str(h, HDR_IDEMPOTENCY_KEY).filter(|v| !v.is_empty()) else { return Ok(Ok((None, None))); };
-        let ik = format!("{scope}:{}:{raw}", hash_req(&self.tenant.principal));
+        let ik = scoped_idempotency(s.native_identity, scope, &hash_req(&self.tenant.principal), raw);
         let afp = hash_req(&(&self.tenant.role, &self.tenant.rbac_roles, &self.tenant.grants)); let eh = format!("{}:{afp}", hash_req(payload));
         let guard = lock_map_key(&s.idem_locks, (self.tenant.tenant_id, ik.clone())).await; let tm = self.rt.sql.txn_manager();
         if let Some((cached, lsn)) = tm.lookup_idempotency_with_lsn(self.tenant.tenant_id, &ik).await?
@@ -448,7 +449,7 @@ macro_rules! add_routes { ($r:expr, $($p:literal => $h:expr),* $(,)?) => { $r $(
 fns! {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_app_state(cell_id: String, rt: Arc<NodeRuntime>, storage_cfg: StorageConfig, client_tls: Option<ClientTlsConfig>, auth_cfg: AuthConfig, oidc: Option<Arc<OidcVerifier>>, txn_cfg: TxnConfig, role: NodeRole, diag: DiagnosticsConfig, audit: Option<crate::AuditSinkHandle>, otel: OtelTracer, term: u64, shutdown_rx: watch::Receiver<bool>, lease_shutdown_rx: watch::Receiver<bool>) -> AppState {
-        AppState { cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, ha_term: Arc::new(AtomicU64::new(term)), ha_demoted: Default::default(), ha_election_running: Default::default(), migrations: Default::default(), active_migrations: Default::default(), idem_locks: Default::default(), import_locks: Default::default(), import_jobs: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, lease_shutdown_rx, ha_lease_handle: Default::default(), ha_lifecycle_lock: Default::default(), last_replica_auth_sync_ms: Default::default(), detached_ops: Default::default(), runtime_hooks: Default::default(), sst_refs: None, shared_sql_plans: None }
+        AppState { native_identity: None, cell_id, runtime: Arc::new(RwLock::new(rt)), storage_cfg, client_tls, auth_cfg, oidc, txn_cfg, quotas: QuotaEnforcer::new(), metrics: ServerMetrics::new(role), diagnostics: DiagnosticsStore::new_with_sink(diag, audit), otel, ha_term: Arc::new(AtomicU64::new(term)), ha_demoted: Default::default(), ha_election_running: Default::default(), migrations: Default::default(), active_migrations: Default::default(), idem_locks: Default::default(), import_locks: Default::default(), import_jobs: Default::default(), dump_sessions: DumpSessionManager::new(), shutdown_rx, lease_shutdown_rx, ha_lease_handle: Default::default(), ha_lifecycle_lock: Default::default(), last_replica_auth_sync_ms: Default::default(), detached_ops: Default::default(), runtime_hooks: Default::default(), sst_refs: None, shared_sql_plans: None }
     }
     fn wrap_idem(h: &str, b: &Value) -> Bytes { Bytes::from(serde_json::to_vec(&IdemEnvelope { h: h.into(), b: b.clone(), script_step: false }).unwrap_or_default()) }
     fn decode_idem_replay(cached: Bytes, scope: &str, eh: &str, lsn: Lsn) -> Result<(Bytes, &'static str), ApiError> {
@@ -1032,9 +1033,17 @@ pub_ep! {
     }}
 }
 
+fn scoped_idempotency(id: Option<simpledb_common::native::Identity>, scope: &str, principal: &str, key: &str) -> String {
+    match id {
+        Some(i) => format!("{scope}:{principal}:{}:{}:{key}", i.cluster_uuid, i.generation),
+        None => format!("{scope}:{principal}:{key}"),
+    }
+}
+
 /// Build only the authenticated SQL runtime. The fused owner controls
 /// admission, routing, TLS, replication and shutdown.
 pub async fn native_sql_state(
+    identity: simpledb_common::native::Identity,
     engine: Arc<dyn StorageEngine>, cell: String, auth: AuthConfig,
     queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, stop: watch::Receiver<bool>,
 ) -> DbResult<AppState> {
@@ -1042,8 +1051,10 @@ pub async fn native_sql_state(
     let txn = TxnConfig::default();
     let rt = build_node_runtime(cell.clone(), NodeRole::Primary, engine, None, None, &cfg, txn.clone()).await?;
     rt.sql.distributed.set(queries).map_err(|_| int_err("duplicate SQL adapter"))?;
-    Ok(make_app_state(cell, rt, cfg, None, auth, None, txn, NodeRole::Primary,
-        Default::default(), None, OtelTracer::disabled("simpledb-native"), 0, stop.clone(), stop))
+    let mut app = make_app_state(cell, rt, cfg, None, auth, None, txn, NodeRole::Primary,
+        Default::default(), None, OtelTracer::disabled("simpledb-native"), 0, stop.clone(), stop);
+    app.native_identity = Some(identity);
+    Ok(app)
 }
 
 /// Authenticate even a stale native request without decoding its business payload.
@@ -1062,13 +1073,14 @@ pub async fn native_authenticate(s: &AppState, headers: &HeaderMap, admin: bool)
 /// Read an existing receipt without a write admission, lock acquisition, allocation
 /// or transaction resolver. Restrict it to the authenticated principal and grants.
 pub async fn native_receipt(
+    source: simpledb_common::native::Identity,
     s: &AppState, h: &HeaderMap, scope: &str, key: &str, digest: &str,
 ) -> Result<Option<(u64, Value)>, ApiError> {
     let pre = TenantReq::prepare(s, h, Some(false), None).await?;
     let tr = TenantReq::finalize(s, pre, (false, Some(1), false)).await?;
     if !matches!(scope, "query" | "query_stream" | "tx_commit" | "tx_batch" | "execute_prepared")
         || key.is_empty() || key.len() > 1024 || digest.is_empty() { return Err(ApiError(sem_err("invalid receipt query"))); }
-    let ik = format!("{scope}:{}:{key}", hash_req(&tr.tenant.principal));
+    let ik = scoped_idempotency(Some(source), scope, &hash_req(&tr.tenant.principal), key);
     let fingerprint = hash_req(&(&tr.tenant.role, &tr.tenant.rbac_roles, &tr.tenant.grants));
     let Some((raw, lsn)) = tr.rt.sql.txn_manager().lookup_idempotency_with_lsn(tr.tenant.tenant_id, &ik).await? else { return Ok(None); };
     // Old unwrapped values are never evidence for a digest-bound lookup.

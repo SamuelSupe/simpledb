@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 pub mod archive;
 mod publish;
+mod restore;
+pub use restore::{Seed, Successor};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Cut {
     pub identity: Identity,
@@ -183,7 +185,13 @@ impl Manifest {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Lifecycle {
     Active,
-    Sealed { successor: Uuid },
+    Retired {
+        job: Uuid,
+    },
+    Sealed {
+        successor: Successor,
+        retirement: Option<Uuid>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
@@ -313,7 +321,7 @@ impl Repository {
         if self.store.get(CLAIM).await?.as_ref() != Some(&bytes) {
             return Err(E::WriterFenced);
         }
-        Ok(())
+        self.save_spec().await
     }
     pub async fn read_head(&self) -> R<Option<(Head, String)>> {
         let Some((bytes, tag)) = self.store.read_version(HEAD).await? else {

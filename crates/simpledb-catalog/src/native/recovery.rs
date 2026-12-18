@@ -46,6 +46,8 @@ pub struct Recovery {
     pub baseline: Option<simpledb_storage::backup::Manifest>,
     pub replay_bytes: u64,
     pub fast_batches: u64,
+    /// Set in the same M entry that irrevocably closes the final round.
+    pub retirement: Option<Uuid>,
 }
 impl Recovery {
     pub fn new(spec: &ClusterSpec, lineage: Uuid) -> Self {
@@ -61,6 +63,7 @@ impl Recovery {
             baseline: None,
             replay_bytes: 0,
             fast_batches: 0,
+            retirement: None,
         }
     }
     pub(super) fn apply(&mut self, dir: &Directory, at: Position, op: RecoveryOp) -> DbResult<()> {

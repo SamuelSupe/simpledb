@@ -77,12 +77,15 @@ async fn lookup(
     h: HeaderMap,
     Json(q): Json<Lookup>,
 ) -> Result<Response, ApiError> {
-    if q.source != id {
+    if q.source.cluster_uuid != id.cluster_uuid
+        || q.source.generation == 0
+        || q.source.generation > id.generation
+    {
         return Err(ApiError(DbError::SemanticError(
             "unrecognized receipt source".into(),
         )));
     }
-    let found = server::native_receipt(&app, &h, &q.scope, &q.key, &q.digest).await?;
+    let found = server::native_receipt(q.source, &app, &h, &q.scope, &q.key, &q.digest).await?;
     Ok(Json(match found {
         Some((lsn, body)) => {
             json!({"source":q.source,"state":"found","source_lsn":lsn,"result":body})
@@ -102,7 +105,8 @@ async fn gate(
     let path = req.uri().path();
     if req.method() == Method::GET && path == "/v1/ready" {
         let check = tokio::time::timeout(Duration::from_secs(2), store.tx.cluster.recovery()).await;
-        if !matches!(check, Ok(Ok(ref r)) if r.active.is_some() && r.ready.is_some()) {
+        if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && r.active.is_some() && r.ready.is_some())
+        {
             return identify(StatusCode::SERVICE_UNAVAILABLE.into_response(), id);
         }
     }
@@ -168,10 +172,7 @@ async fn gate(
     identify(Response::from_parts(head, Body::from_stream(b)), id)
 }
 async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -> DbResult<Router> {
-    let r = c.recovery().await?;
-    if r.active.is_none() || r.ready.is_none() {
-        return Err(DbError::ServerBusy("initial backup pending".into()));
-    }
+    c.check_sql_bootstrap().await?;
     let store = Store::new(c.clone()).await?;
     let f = store.begin().await?;
     f.read()?.all().await?;
@@ -180,7 +181,14 @@ async fn build(c: Arc<Cluster>, auth: AuthConfig, stop: watch::Receiver<bool>) -
     let app = CURRENT
         .scope(
             f,
-            server::native_sql_state(store.clone(), cell, auth, dispatcher.clone(), stop),
+            server::native_sql_state(
+                c.spec.identity,
+                store.clone(),
+                cell,
+                auth,
+                dispatcher.clone(),
+                stop,
+            ),
         )
         .await?;
     dispatcher.bind(&app.sql())?;

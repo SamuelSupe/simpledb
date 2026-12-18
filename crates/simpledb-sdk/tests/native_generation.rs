@@ -53,3 +53,37 @@ async fn retired_pool_cannot_roll_back_or_publish_an_old_response() {
     assert_eq!(fresh.last_lsn(), 7);
     assert_eq!(old.last_lsn(), HIGH);
 }
+
+#[tokio::test]
+#[ignore = "run via native_restore.py --clients"]
+async fn real_restore() {
+    if std::env::var_os("SIMPLEDB_DR_URL").is_none() {
+        return;
+    }
+    let read = |name: &str| std::env::var(format!("SIMPLEDB_DR_{name}")).unwrap();
+    let builder = SimpleDbClient::builder(read("URL"));
+    let old = builder.clone().build_native().await.unwrap();
+    let source = old.cluster_identity().unwrap();
+    old.query("SELECT k FROM t", vec![]).await.unwrap();
+    std::fs::write(read("READY"), []).unwrap();
+    let gate = std::path::PathBuf::from(read("RESUME"));
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
+        while !gate.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        old.query("UPDATE t SET v=0", vec![]).await,
+        Err(SdkError::GenerationMismatch { .. })
+    ));
+    let fresh = builder.build_native().await.unwrap();
+    let receipt = fresh
+        .lookup_receipt(source, "query", "same", &read("DIGEST"))
+        .await
+        .unwrap();
+    assert_eq!(receipt["source_lsn"], read("LSN").parse::<u64>().unwrap());
+    assert_eq!(fresh.last_lsn(), 0);
+    fresh.query("SELECT k FROM t", vec![]).await.unwrap();
+}

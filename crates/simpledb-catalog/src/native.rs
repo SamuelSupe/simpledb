@@ -95,6 +95,7 @@ pub enum MetaCommand {
         term: u64,
         round: u64,
         ts: u64,
+        retirement: Option<Uuid>,
     },
     Admission(admission::Command),
     Object(ObjectAction),
@@ -191,6 +192,59 @@ impl MetaMachine {
         s.recovery.closing = None;
         Ok(())
     }
+    /// Construct the new generation at log position one. The sealed deployment
+    /// contributes business state, never peers, old reader leases or delete permits.
+    pub fn successor_image(
+        &self,
+        spec: &ClusterSpec,
+        sealed: &simpledb_storage::backup::Head,
+        files: Vec<(simpledb_common::native::ObjectVersion, Uuid)>,
+    ) -> DbResult<Vec<u8>> {
+        let simpledb_storage::backup::Lifecycle::Sealed { successor, .. } = &sealed.lifecycle
+        else {
+            return Err(DbError::WriterFenced);
+        };
+        let guard = self.image.read();
+        let old = guard.as_ref().ok_or(DbError::WriterFenced)?;
+        if old.recovery.owner != sealed.owner
+            || old.layout.identity.successor()? != spec.identity
+            || old.recovery.active.as_ref().map(|p| p.manifest) != Some(successor.source.digest)
+            || old.recovery.limits != sealed.limits
+            || self.spec.streams.keys().ne(spec.streams.keys())
+            || old.layout.default_cell != spec.default_cell
+            || successor.target.bootstrap != spec.digest()
+        {
+            return Err(DbError::WriterFenced);
+        }
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            index: 1,
+            term: 1,
+        };
+        let layout = Directory::initial(spec, at);
+        let mut objects = Objects::default();
+        for (object, owner) in files {
+            objects.apply(
+                &layout,
+                at,
+                ObjectAction {
+                    object,
+                    operation: objects::Operation::Pin(owner),
+                },
+            )?;
+        }
+        let mut recovery = Recovery::new(spec, successor.job);
+        recovery.limits = sealed.limits;
+        let image = Image {
+            layout,
+            recovery,
+            objects,
+            admission: old.admission.successor(sealed.limits)?,
+            buckets: old.buckets.clone(),
+        };
+        bincode::serialize(&(at, Some(image))).map_err(bad)
+    }
+
     /// The service must complete a fresh ReadIndex before using this view for a decision.
     pub fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match self.image.read().as_ref() {
@@ -222,10 +276,29 @@ impl MetaMachine {
                 });
                 state.query(&MetaQuery::Directory)
             }
-            MetaCommand::Close { term, round, ts } => {
+            MetaCommand::Close {
+                term,
+                round,
+                ts,
+                retirement,
+            } => {
                 let state = guard.as_mut().ok_or(DbError::WriterFenced)?;
                 let a = &mut state.admission;
                 let r = &mut state.recovery;
+                if let Some(old) = r.retirement {
+                    return if Some(old) == retirement {
+                        state.query(&MetaQuery::Recovery)
+                    } else {
+                        Err(DbError::WriterFenced)
+                    };
+                }
+                if retirement
+                    .is_some_and(|job| job.is_nil() || r.closing.is_some() || a.current.is_some())
+                {
+                    return Err(DbError::ServerBusy(
+                        "finish the pending publication or catalog change before retirement".into(),
+                    ));
+                }
                 if let Some(c) = &r.closing {
                     if c.cut.round != round {
                         return Err(DbError::WriterFenced);
@@ -271,6 +344,7 @@ impl MetaMachine {
                     groups,
                 };
                 a.round = a.round.checked_add(1).ok_or(DbError::WriterFenced)?;
+                r.retirement = retirement;
                 r.closing = Some(recovery::Closing {
                     cut,
                     seals: Default::default(),
@@ -285,6 +359,16 @@ impl MetaMachine {
                 state.query(&MetaQuery::Recovery)
             }
             MetaCommand::Admission(cmd) => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|s| s.recovery.retirement.is_some())
+                    && !matches!(
+                        cmd,
+                        admission::Command::Unpin { .. } | admission::Command::Drain(_)
+                    )
+                {
+                    return Err(DbError::WriterFenced);
+                }
                 if matches!(cmd, admission::Command::Begin { .. })
                     && guard.as_ref().is_some_and(|s| {
                         s.recovery

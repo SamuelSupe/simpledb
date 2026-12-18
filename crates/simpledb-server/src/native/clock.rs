@@ -167,6 +167,9 @@ impl Cluster {
         let peer = self.net.peer(META).ok_or_else(unavailable)?;
         let mut barrier = peer.read_index().await?;
         let mut s = self.local_clock()?;
+        if s.retiring {
+            return Err(DbError::WriterFenced);
+        }
         let mut req = Request {
             batch: Uuid::new_v4(),
             process: self.clock.process,
@@ -192,7 +195,8 @@ impl Cluster {
             };
             barrier = ack.position;
             s = self.local_clock()?;
-            if s.latest != Some(w)
+            if s.retiring
+                || s.latest != Some(w)
                 || w.position != barrier
                 || w.request.batch != req.batch
                 || w.request.term != barrier.term

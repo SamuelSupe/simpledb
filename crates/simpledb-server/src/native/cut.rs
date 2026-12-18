@@ -54,6 +54,7 @@ impl Cluster {
                 term,
                 round: t.round,
                 ts: t.first,
+                retirement: None,
             })
             .await?
         {
@@ -208,6 +209,14 @@ impl Cluster {
         }
         let r = self.recovery().await?;
         let active = r.active.clone().ok_or_else(waiting)?;
+        if let Some(job) = r.retirement
+            && r.closing.is_none()
+        {
+            self.activate_proof(&active).await?;
+            let (head, _) = self.backup.repo.latest().await?;
+            self.backup.repo.retire(&head, job, &active).await?;
+            return Ok(active);
+        }
         let strict = self.spec.dr.mode == Mode::Strict;
         if strict && r.closing.is_none() {
             let publisher = self
@@ -233,7 +242,12 @@ impl Cluster {
             .filter(|p| p.authority().grant.term == status.term)
             .ok_or_else(waiting)?;
         let publication = self.upload_cut(&p, &r, &closed).await?;
-        self.accept_publication(publication).await
+        let head = publication.head.clone();
+        let proof = self.accept_publication(publication).await?;
+        if let Some(job) = r.retirement {
+            self.backup.repo.retire(&head, job, &proof).await?;
+        }
+        Ok(proof)
     }
     pub(super) async fn archive_worker(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let interval = if self.spec.dr.mode == Mode::Strict {

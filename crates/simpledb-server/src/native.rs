@@ -6,6 +6,10 @@ mod cut;
 mod data;
 mod ddl;
 mod replay;
+mod restore;
+pub use restore::{
+    Isolation, RecoveryPlan, RestoreReport, inspect_archive, restore_native, retire_native,
+};
 mod strict;
 pub use clock::{ClockStats, Demand, Snapshot};
 pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
@@ -140,6 +144,7 @@ impl Cluster {
         let spec = opts.spec.clone();
         let baseline = Baseline::from_env()?;
         let volume = Volume::open(&spec, opts.node, &opts.dir, opts.bootstrap)?;
+        let backup = backup::Backup::new(spec.clone(), store.clone());
         let meta = Arc::new(MetaMachine::new(spec.clone()));
         let group = spec.groups().next().unwrap();
         let pool = if group.voters.contains(&opts.node) {
@@ -150,6 +155,9 @@ impl Cluster {
                 peer: opts.node,
                 learner: false,
             };
+            if !volume.exists(META) {
+                restore::seed_replica(&backup.repo, &lane, &replica, meta.as_ref()).await?;
+            }
             let peer = lane
                 .start(
                     replica,
@@ -164,7 +172,6 @@ impl Cluster {
         } else {
             None
         };
-        let backup = backup::Backup::new(spec.clone(), store.clone());
         let data = Arc::new(data::Data::new(store)?);
         Ok(Arc::new(Self {
             baseline,

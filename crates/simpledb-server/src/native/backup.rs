@@ -31,6 +31,27 @@ fn not_ready() -> DbError {
     crate::busy_err("waiting for initial replicas and protected baseline")
 }
 impl Cluster {
+    /// A positive retirement/seal is permanent. A transient store outage on a
+    /// previously active, original-volume cluster does not constitute a fence.
+    /// Source isolation must be established out of band before forced DR.
+    pub async fn check_sql_bootstrap(&self) -> DbResult<()> {
+        let state = self.recovery().await?;
+        if state.retirement.is_some() || state.active.is_none() || state.ready.is_none() {
+            return Err(not_ready());
+        }
+        match tokio::time::timeout(Duration::from_secs(2), self.backup.repo.read_head()).await {
+            Ok(Ok(Some((h, _))))
+                if h.owner == state.owner
+                    && h.lifecycle == simpledb_storage::backup::Lifecycle::Active
+                    && h.tip.is_some() =>
+            {
+                Ok(())
+            }
+            Ok(Ok(_)) => Err(DbError::WriterFenced),
+            Ok(Err(e @ DbError::Corruption(_))) => Err(e),
+            Ok(Err(_)) | Err(_) => Ok(()),
+        }
+    }
     pub async fn recovery(&self) -> DbResult<Recovery> {
         match self.read_meta(MetaQuery::Recovery).await? {
             MetaReply::Recovery(r) => Ok(*r),
@@ -126,7 +147,7 @@ impl Cluster {
                     else {
                         return Err(not_ready());
                     };
-                    if f.lsn != 0 {
+                    if f.lsn != 0 && c.spec.identity.generation == 1 {
                         return Err(crate::cor_err("nonempty group before initial baseline"));
                     }
                     if f.activated != Some(decision) {
@@ -136,7 +157,7 @@ impl Cluster {
                     else {
                         return Err(not_ready());
                     };
-                    if piece.lsn != 0 {
+                    if piece.lsn != f.lsn {
                         return Err(not_ready());
                     }
                     Ok::<_, DbError>((id, piece))
@@ -172,8 +193,13 @@ impl Cluster {
             .filter(|n| *n < TSO_MAX_PHYSICAL_MS)
             .ok_or_else(|| crate::sem_err("initial TSO horizon overflow"))?;
         let limits = Limits {
-            timestamp: GlobalTs::compose(next, 0).0,
-            id: 1 << 20,
+            timestamp: GlobalTs::compose(next, 0).0.max(
+                r.limits
+                    .timestamp
+                    .checked_add(3_600_000 << 18)
+                    .ok_or_else(not_ready)?,
+            ),
+            id: r.limits.id.checked_add(1 << 20).ok_or_else(not_ready)?,
         };
         p.publish(base, limits).await
     }
@@ -225,7 +251,7 @@ impl Cluster {
         let (head, _) = p.repo().read_head().await?.ok_or_else(not_ready)?;
         if head.publisher != grant
             || head.revision < r.revision
-            || head.limits.merge(r.limits) != head.limits
+            || (head.tip.is_some() && head.limits.merge(r.limits) != head.limits)
         {
             return Err(DbError::WriterFenced);
         }
@@ -240,6 +266,12 @@ impl Cluster {
                 proof,
             }
         };
+        if r.active.is_none() && self.spec.identity.generation > 1 {
+            let restored = replay_archive(self.spec.clone()).await?;
+            if restored.proof()? != publication.proof || restored.head != publication.head {
+                return Err(DbError::WriterFenced);
+            }
+        }
         if r.active.as_ref() != Some(&publication.proof) || r.limits != publication.head.limits {
             r = self
                 .recovery_op(RecoveryOp::Accepted(Box::new(publication)))
@@ -252,6 +284,9 @@ impl Cluster {
 
     async fn extend_limits(&self, p: &Publisher) -> DbResult<()> {
         let s = self.local_clock()?;
+        if s.retiring {
+            return Ok(());
+        }
         let r = match self.meta.query(&MetaQuery::Recovery)? {
             MetaReply::Recovery(r) => r,
             _ => return Err(not_ready()),

@@ -170,3 +170,87 @@ async fn s3_reject_foreign_prefix_and_unsupported_preconditions() {
     let disabled = Repository::new(spec.clone(), repo.store.with_conditional_put_disabled());
     assert!(disabled.preflight().await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated S3-compatible test bucket"]
+async fn s3_seal_includes_latest_reservation_and_fences_every_old_publisher() {
+    let spec = spec();
+    let repo = repository(spec.clone());
+    let owner = Owner::new(&spec, Uuid::new_v4());
+    let p = Publisher::acquire(repo.clone(), owner.clone(), grant(&spec, 1))
+        .await
+        .unwrap();
+    let old = p
+        .publish(
+            build(&p, 1, None, 4).await,
+            Limits {
+                timestamp: 1000,
+                id: 100,
+            },
+        )
+        .await
+        .unwrap();
+    let job = Uuid::new_v4();
+    let successor = Successor {
+        target: Owner {
+            identity: spec.identity.successor().unwrap(),
+            lineage: job,
+            bootstrap: [19; 32],
+            mode: spec.dr.mode,
+        },
+        job,
+        source: old.head.tip.clone().unwrap(),
+        isolation: [1; 32],
+    };
+    let head = p
+        .reserve(Limits {
+            timestamp: 2000,
+            id: 300,
+        })
+        .await
+        .unwrap();
+    assert!(repo.seal(&old.head, successor.clone()).await.is_err());
+    let sealed = repo.seal(&head, successor.clone()).await.unwrap();
+    assert_eq!(sealed.limits, head.limits);
+    assert_eq!(repo.seal(&sealed, successor.clone()).await.unwrap(), sealed);
+    let mut other = successor.clone();
+    other.target.bootstrap = [12; 32];
+    assert!(repo.seal(&sealed, other).await.is_err());
+    assert!(
+        p.reserve(Limits {
+            timestamp: 3000,
+            id: 400
+        })
+        .await
+        .is_err()
+    );
+    assert!(
+        p.publish(build(&p, 2, old.head.tip, 4).await, head.limits)
+            .await
+            .is_err()
+    );
+    assert!(
+        Publisher::acquire(repo.clone(), owner, grant(&spec, 2))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        Repository::discover(&spec.dr.root, repo.storage())
+            .await
+            .unwrap()
+            .latest()
+            .await
+            .unwrap()
+            .0,
+        sealed
+    );
+    repo.storage()
+        .put("CLUSTER.json", "{}".into())
+        .await
+        .unwrap();
+    assert!(
+        Repository::discover(&spec.dr.root, repo.storage())
+            .await
+            .is_err()
+    );
+}

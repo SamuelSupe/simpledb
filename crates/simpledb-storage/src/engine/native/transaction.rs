@@ -693,3 +693,105 @@ impl DataMachine {
         })
     }
 }
+
+/// Validate the terminal records of *all* participants before discarding old
+/// coordinator state. Only the prepare-only set listed in the sealed Strict
+/// manifest may be absent from the business view of the successor.
+pub fn audit_archive(
+    groups: &BTreeMap<u64, Arc<DataMachine>>,
+    open: Option<&strict::Open>,
+) -> R<(u64, u64)> {
+    let mut done = 0;
+    let mut abandoned = BTreeSet::new();
+    let mut unresolved = 0;
+    for (&gid, machine) in groups {
+        let active = machine.active.read();
+        let txs = &active.state.transactions;
+        if !txs.private.is_empty() || !active.state.pending.is_empty() {
+            return Err(cor("protected versions have not been exposed"));
+        }
+        for (&id, status) in &txs.records {
+            let p = status.plan();
+            p.verify(machine.mode, machine.identity, &machine.group)?;
+            if p.id != id {
+                return Err(E::WriterFenced);
+            }
+            match status {
+                Status::Prepared(_, receipt) => {
+                    let redo = txs
+                        .redo
+                        .get(&id)
+                        .ok_or_else(|| cor("missing archived prewrite"))?;
+                    let participant = &p.participants[&gid];
+                    if open
+                        .and_then(|v| v.get(&(gid, id)))
+                        .is_none_or(|w| w.primary != p.primary || w.receipt != *receipt)
+                        || receipt.plan != p.digest()?
+                        || receipt.id != id
+                        || Participant::new(machine.group.uuid, participant.epoch, &redo.writes)?
+                            != *participant
+                        || redo
+                            .writes
+                            .iter()
+                            .any(|w| txs.locks.get(w.key()) != Some(&id))
+                    {
+                        return Err(cor("unproven archived prewrite"));
+                    }
+                    for other in p.participants.keys().filter(|&&i| i != gid) {
+                        if let Some(s) = groups
+                            .get(other)
+                            .ok_or(E::WriterFenced)?
+                            .transaction_status(id)
+                            && (s.plan() != p || s.verdict().is_some())
+                        {
+                            return Err(cor("conflicting archived decision"));
+                        }
+                    }
+                    abandoned.insert(id);
+                    unresolved += 1;
+                }
+                Status::Final {
+                    verdict,
+                    local,
+                    complete,
+                    ..
+                } => {
+                    verdict.verify()?;
+                    if !*complete
+                        || local.identity != machine.identity
+                        || local.position.group != machine.group.uuid
+                        || txs.redo.contains_key(&id)
+                        || txs.incomplete.contains(&id)
+                    {
+                        return Err(cor("incomplete archived transaction"));
+                    }
+                    if gid == p.primary {
+                        done += 1
+                    }
+                    // Check every secondary against its primary, and the primary against
+                    // every planned secondary. Aborted participants also need a tombstone.
+                    for other in p
+                        .participants
+                        .keys()
+                        .filter(|&&i| i != gid && (gid == p.primary || i == p.primary))
+                    {
+                        if groups
+                            .get(other)
+                            .ok_or(E::WriterFenced)?
+                            .transaction_status(id)
+                            .as_ref()
+                            .and_then(Status::verdict)
+                            != Some(verdict)
+                        {
+                            return Err(cor("missing or conflicting archived participant"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if unresolved != open.map_or(0, |v| v.len()) {
+        return Err(cor("unclassified Strict prepare"));
+    }
+    Ok((done, abandoned.len() as u64))
+}
