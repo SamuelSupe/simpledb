@@ -470,11 +470,13 @@ impl SstSeq {
         }
     }
 }
+mod prefetch;
+use prefetch::Pending;
 const COMPACT_PREFETCH_BLOCKS: usize = 8;
 struct CursorPrefetch {
     bypass_cache: bool,
     seq_blocks: u16,
-    queue: std::collections::VecDeque<(usize, tokio::task::JoinHandle<R<Arc<Db>>>)>,
+    queue: std::collections::VecDeque<(usize, Pending)>,
     zone_preds: Option<Arc<[ZoneMapPred]>>,
     zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -490,7 +492,7 @@ impl CursorPrefetch {
     }
     fn clear(&mut self) {
         self.seq_blocks = 0;
-        for (_, h) in self.queue.drain(..) { h.abort(); }
+        self.queue.clear();
     }
 }
 impl Drop for CursorPrefetch {
@@ -653,41 +655,6 @@ impl SstCursor {
             } else { (self.1, self.2, self.3) = (0, None, None); }
             self.0 = Some(r);
         }
-        fn schedule_prefetch(&mut self) {
-            let max_depth = if self.7.bypass_cache || self.7.seq_blocks >= 4 {
-                COMPACT_PREFETCH_BLOCKS
-            } else if self.7.seq_blocks >= 2 {
-                4
-            } else {
-                return;
-            };
-            let Some(ref r) = self.0 else { return; };
-            let next_to_spawn = self.7.queue.back().map_or(self.1, |(idx, _)| idx + 1);
-            let mut bi = next_to_spawn;
-            while self.7.queue.len() < max_depth {
-                let Some(bm) = r.0.index.get(bi).cloned() else { break; };
-                if let Some(ref e) = self.3 && !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() { break; }
-                // Stage 4: Never issue I/O or prefetch for blocks provably disjoint by SST v3 ZoneMap!
-                if let Some(ref zp) = self.7.zone_preds
-                    && let Some(zm) = r.0.zonemaps.get(bi)
-                    && !zm.may_match(zp)
-                {
-                    bi += 1;
-                    continue;
-                }
-                // For normal cache-backed scans, skip spawning a task if the block is already hot in L1.
-                if !self.7.bypass_cache && r.2.has_l1_block(Bck { sst_id: r.0.sst_id_num, offset: bm.offset }) {
-                    break;
-                }
-                let (sfm, st, ca, bypass) = (r.0.clone(), r.1.clone(), r.2.clone(), self.7.bypass_cache);
-                let h = tokio::spawn(async move {
-                    if bypass { sfm.read_block_bypass(&st, &ca, &bm).await }
-                    else { sfm.read_block(&st, &ca, &bm, None).await.map(|(d, _)| d) }
-                });
-                self.7.queue.push_back((bi, h));
-                bi += 1;
-            }
-        }
         async fn load_next(&mut self, skip: Option<&[u8]>, seek_ge: Option<&[u8]>) -> R<bool> {
             loop {
                 if let Some(bm) = self.0.as_ref().and_then(|r| r.0.index.get(self.1).cloned()) {
@@ -706,22 +673,13 @@ impl SstCursor {
                         continue;
                     }
                     self.7.seq_blocks = self.7.seq_blocks.saturating_add(1);
-                    let prefetched = if self.7.queue.front().is_some_and(|(idx, _)| *idx == cur_bi) {
-                        self.7.queue.pop_front().map(|(_, h)| h)
-                    } else {
-                        if !self.7.queue.is_empty() {
-                            for (_, h) in self.7.queue.drain(..) { h.abort(); }
-                        }
-                        None
-                    };
-                    self.schedule_prefetch();
+                    let r = self.0.as_ref().unwrap();
+                    let prefetched = self.7.take(cur_bi, r).await?;
+                    self.7.schedule(r, self.1, self.3.as_deref());
                     let dec = match prefetched {
-                        Some(h) => h.await.map_err(|e| int_err(format!("sst prefetch task: {e}")))??,
-                        None => {
-                            let r = self.0.as_ref().unwrap();
-                            if self.7.bypass_cache { r.0.read_block_bypass(&r.1, &r.2, &bm).await? }
-                            else { r.0.read_block(&r.1, &r.2, &bm, None).await?.0 }
-                        }
+                        Some(d) => d,
+                        None if self.7.bypass_cache => r.0.read_block_bypass(&r.1, &r.2, &bm).await?,
+                        None => r.0.read_block(&r.1, &r.2, &bm, None).await?.0,
                     };
                     self.5 = self.2.take().map_or(0, |s| dec.entries.partition_point(|(k, _)| cmp_ik(k, &s, u64::MAX).is_lt())); self.4 = Some(dec);
                     return Ok(true);
@@ -1066,6 +1024,60 @@ mod tests {
             entry_count: built.bounds.entry_count,
             tenant_bytes: built.tenant_bytes.clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn sequential_ranges_coalesce_without_crossing_end_cache_or_corruption() {
+        let mut builder = SstBuilder::new(4096, 10);
+        let key = |i: u64| encode_mvcc_key(&i.to_be_bytes(), 1);
+        for i in 0..256 {
+            builder.add(key(i), Ev::Put(B::from(vec![i as u8; 1024]))).unwrap();
+        }
+        let built = builder.finish().unwrap();
+        let meta = mk_meta("sequential", "sst/sequential", &built);
+        let store = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        store.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let reader = SstReader::open(store.clone(), TieredCache::new(1 << 20, None), &meta, 0).await.unwrap();
+        let blocks = &reader.0.index;
+        assert!(blocks.len() >= 16);
+        let start = store.metrics().range_gets;
+        let mut cursor = reader.clone().into_cursor_all_bypass();
+        for i in 0..256 {
+            let (k, Ev::Put(v)) = cursor.next_internal(None).await.unwrap().unwrap() else { panic!("missing value") };
+            assert_eq!(k, key(i));
+            assert_eq!(v.as_ref(), &[i as u8; 1024]);
+        }
+        assert!(cursor.next_internal(None).await.unwrap().is_none());
+        let requests = store.metrics().range_gets - start;
+        assert!(requests * 2 < blocks.len() as u64, "{requests} requests for {} blocks", blocks.len());
+
+        // A warm block in the middle must not be fetched again. Stop on the
+        // first key of another block and verify the exact compressed byte count.
+        reader.0.read_block(&store, &reader.2, &blocks[3], None).await.unwrap();
+        let end = decode_mvcc_key(&blocks[10].first_internal_key).unwrap().0;
+        let before = store.metrics().bytes_read;
+        let mut bounded = reader.clone().into_cursor_range_opts(&0u64.to_be_bytes(), end, true, None, None);
+        while let Some((k, _)) = bounded.next_internal(None).await.unwrap() {
+            assert!(decode_mvcc_key(&k).unwrap().0 < end);
+        }
+        assert_eq!(store.metrics().bytes_read - before, blocks[10].offset - blocks[0].offset - blocks[3].len as u64);
+
+        // A bad trailing block cannot invalidate a LIMIT, but consuming
+        // the same block must verify its independent checksum.
+        let mut damaged = built.bytes.to_vec();
+        damaged[blocks[6].offset as usize] ^= 1;
+        store.put(&meta.path, damaged.into()).await.unwrap();
+        let mut cursor = reader.clone().into_cursor_all_bypass();
+        let mut last = None;
+        loop {
+            match cursor.next_internal(None).await {
+                Ok(Some((k, _))) => last = Some(k),
+                Ok(None) => panic!("corrupt data block was not checked"),
+                Err(_) => break,
+            }
+        }
+        let last = last.unwrap();
+        assert!(last >= blocks[5].first_internal_key && last < blocks[6].first_internal_key);
     }
 
     fn enc_mvcc_inline_row(tid: u64, tbl: u32, pk: i64, commit_ts: u64, row: &[Datum]) -> (B, Ev) {

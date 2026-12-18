@@ -571,7 +571,7 @@ fns! {
             | Expr::AnyOp { .. } | Expr::AllOp { .. }));
     pub fn expr_contains_agg(expr: &Expr) -> bool => expr_any_no_subquery(expr, &|e| matches!(e,
         Expr::Function(f) if f.over.is_none() && is_agg_fn_name(&object_name_last(&f.name).to_ascii_uppercase())));
-    pub(crate) fn is_deterministic_expr(e: &Expr) -> bool => !expr_any_all(e, |sub| {
+    pub fn is_deterministic_expr(e: &Expr) -> bool => !expr_any_all(e, |sub| {
         const ND: &[&str] = &[
             "GET_LOCK", "RELEASE_LOCK", "UTC_TIMESTAMP", "NOW", "CURRENT_TIMESTAMP", "LOCALTIME",
             "LOCALTIMESTAMP", "CURDATE", "CURRENT_DATE", "UTC_DATE", "CURTIME", "CURRENT_TIME",

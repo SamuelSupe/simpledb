@@ -261,6 +261,7 @@ pub(super) fn scalar_join(
         input: Box::new(input),
         alias: tag,
         col_aliases: vec![],
+        scalar_group_key: pairs.first().map(|p| p.1.clone()),
     };
     Ok(Some((ScalarJoin { keys: pairs, plan }, val)))
 }

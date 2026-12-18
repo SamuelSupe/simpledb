@@ -24,8 +24,8 @@ use simpledb_common::codec::{
 };
 use simpledb_common::{Collation, DataType, Datum, TenantContext};
 use simpledb_sql::cell_task::{
-    CELL_TASK_VERSION, CellAccess, CellScanSpec, CellStage, CellTaskOutput, CellTaskSpec,
-    RuntimeFilter, execute_cell_task, merge_fused_partial_agg, try_plan_fused_agg,
+    CELL_TASK_VERSION, CellAccess, CellJoinKind, CellScanSpec, CellStage, CellTaskOutput, CellTaskSpec,
+    RuntimeFilter, execute_cell_task, merge_fused_partial_agg, needs_paged_join, try_plan_fused_agg,
 };
 use simpledb_sql::dist_cell::{CellBudget, decode_row_inline};
 use simpledb_sql::expr::{cmp_datum_collation, eval_expr, eval_predicate};
@@ -68,6 +68,126 @@ async fn insert_raw_rows(
         })
         .collect();
     perc.commit_1pc(tid, table_id, ts, muts).await.unwrap();
+}
+
+#[tokio::test]
+async fn colocated_join_uses_filtered_build_size() {
+    let (_dir, engine) = open_mem_engine().await;
+    let schema = mk_schema(
+        52,
+        "orders",
+        vec![
+            mk_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+            mk_col(2, "v", DataType::BigInt, Collation::Utf8mb4Bin),
+        ],
+        vec!["id".into()],
+        None,
+    );
+    let rows = (1..=1024)
+        .map(|id| (id, encode_row_inline_datums(&[Datum::Int64(id), Datum::Int64(id + 1)])))
+        .collect();
+    insert_raw_rows(&engine, 1, schema.table_id, 10, rows).await;
+    // Neither filter narrows the physical PK range. Only one build row and
+    // one joined result survive, even though the unfiltered build exceeds 64 KiB.
+    let scan = |alias: &str| CellScanSpec {
+        alias: alias.into(),
+        columns: vec![0],
+        filters: vec![format!("{alias}.v = 18")],
+        access: CellAccess::Full,
+        runtime_filters: vec![],
+    };
+    let spec = CellTaskSpec {
+        version: CELL_TASK_VERSION,
+        scan: scan("a"),
+        stages: vec![CellStage::ColocatedJoin {
+            right_scan: scan("b"),
+            kind: CellJoinKind::Inner,
+            equi_pairs_sql: vec![("a.id".into(), "b.id".into())],
+            inequalities_sql: vec![],
+            residual_on_sql: None,
+            membership: false,
+        }],
+    };
+    let mut tenant = TenantContext::default_tenant();
+    tenant.quota.max_query_memory_bytes = 64 << 10;
+    let budget = CellBudget::for_tenant(&tenant, Arc::new(AtomicU64::new(0)));
+    let result = execute_cell_task(&engine, &schema, Some(&schema), 1, 20, spec, budget).await.unwrap();
+    let CellTaskOutput::Rows { rows, .. } = result else { panic!("expected joined rows") };
+    assert_eq!(rows, vec![vec![Datum::Int64(17), Datum::Int64(17)]]);
+}
+
+#[tokio::test]
+async fn filtered_rows_use_available_quota_and_preserve_tenant_errors() {
+    let (_dir, engine) = open_mem_engine().await;
+    let schema = mk_schema(
+        51,
+        "probe",
+        vec![
+            mk_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+            mk_col(2, "pad", DataType::Text, Collation::Utf8mb4Bin),
+        ],
+        vec!["id".into()],
+        None,
+    );
+    let rows = (1..=80)
+        .map(|id| {
+            (
+                id,
+                encode_row_inline_datums(&[Datum::Int64(id), Datum::String("x".repeat(1024))]),
+            )
+        })
+        .collect();
+    insert_raw_rows(&engine, 1, schema.table_id, 10, rows).await;
+    let spec = CellTaskSpec {
+        version: CELL_TASK_VERSION,
+        scan: CellScanSpec {
+            alias: "p".into(),
+            columns: vec![0, 1],
+            filters: vec![],
+            access: CellAccess::Full,
+            runtime_filters: vec![RuntimeFilter::ExactI64 {
+                col_idx: 0,
+                sorted_keys: (1..=80).collect(),
+            }],
+        },
+        stages: vec![],
+    };
+    // The same result fits a fresh query, needs paging if another worker holds
+    // half the budget, and must propagate an independent tenant limit.
+    for (held, tenant_limit) in [(0, 256), (64, 256), (0, 64)] {
+        let mut tenant = TenantContext::default_tenant();
+        tenant.quota.max_query_memory_bytes = 128 << 10;
+        tenant.quota.max_tenant_memory_bytes = tenant_limit << 10;
+        let mem = Arc::new(AtomicU64::new(0));
+        let qos = QueryQos::new(&tenant, Duration::from_secs(10), mem.clone());
+        qos.try_alloc(held << 10).unwrap();
+        let result = execute_cell_task(
+            &engine,
+            &schema,
+            None,
+            1,
+            20,
+            spec.clone(),
+            CellBudget::from_qos(&qos),
+        )
+        .await;
+        if held != 0 {
+            assert!(needs_paged_join(&result.unwrap_err().error));
+        } else if tenant_limit == 64 {
+            let err = result.unwrap_err().error;
+            assert!(
+                matches!(err, simpledb_common::DbError::QueryLimitExceeded(_))
+                    && !needs_paged_join(&err)
+            );
+        } else {
+            let CellTaskOutput::Rows { rows, .. } = result.unwrap() else {
+                panic!("expected probe rows")
+            };
+            assert_eq!(rows.len(), 80);
+        }
+        drop(qos);
+        assert_eq!(mem.load(AtomOrd::SeqCst), 0);
+    }
 }
 
 // ---------------------------------------------------------------------------

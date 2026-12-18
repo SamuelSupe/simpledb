@@ -28,6 +28,7 @@ impl Drop for Statement<'_> {
 impl WriteSet {
     fns! {
         pub fn new() -> Self { Self::default() }
+        pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
         pub(crate) fn writes_table(&self, table_id: u32) -> bool {
             self.entries.range((table_id, Bytes::new())..).next().is_some_and(|((id, _), _)| *id == table_id)
         }

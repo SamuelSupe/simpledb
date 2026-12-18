@@ -46,9 +46,11 @@ impl DistributedRuntime {
     ) -> DbResult<ExecutionOutput> {
         let qos = self.build_query_qos(slug, auth_ctx);
         let cte_env: CteEnv = HashMap::new();
-        let tbl = self
+        let result = self
             .exec_rel_node(slug, root, read_ts, eff_pref, tx_staged, auth_ctx, &cte_env, &qos)
-            .await?;
+            .await;
+        tracing::debug!(read_ts, success = result.is_ok(), profile = ?qos.profile().snapshot(), "distributed query finished");
+        let tbl = result?;
         let cols = tbl.col_metas();
         Ok(ExecutionOutput { columns: cols, rows: tbl.rows, ..ExecutionOutput::empty_ok(read_ts) })
     }
@@ -129,7 +131,7 @@ impl DistributedRuntime {
                     };
                     RelTable { cols, rows }.re_alias(&alias, &[])
                 }
-                RelPlan::ReAlias { input, alias, col_aliases } => {
+                RelPlan::ReAlias { input, alias, col_aliases, .. } => {
                     self.exec_rel_node(slug, *input, read_ts, eff_pref, tx_staged, auth_ctx, cte_env, qos)
                         .await?
                         .re_alias(&alias, &col_aliases)
@@ -214,6 +216,8 @@ impl BatchContext<'_>{
                         b.qos.check_deadline()?;
                         for row in rows{batch.run.push_owned(row)?;}
                     }
+                    tracing::debug!(read_ts = self.ts, table = meta.schema.table_id, rows = batch.run.count,
+                        bytes = batch.run.bytes, "distributed paged input");
                     Ok(batch)
                 }
                 RelPlan::CteRef{cte_name,alias}=>{
@@ -233,7 +237,7 @@ impl BatchContext<'_>{
                     let cols=RelTable{cols,rows:vec![]}.re_alias(&alias,&[])?.cols;
                     Ok(Batch{cols,run:Run::from_shared(b,rows,bytes)?})
                 }
-                RelPlan::ReAlias{input,alias,col_aliases}=>{
+                RelPlan::ReAlias{input,alias,col_aliases,..}=>{
                     let mut t=self.eval(*input).await?;
                     t.cols=RelTable{cols:t.cols,rows:vec![]}.re_alias(&alias,&col_aliases)?.cols;
                     Ok(t)
@@ -256,13 +260,28 @@ impl BatchContext<'_>{
                         sub.run.visit(|mut row|{if let Some(x)=row.pop(){v=x;}Ok(())})?;
                         values.insert(name,v);
                     }
+                    let can_reduce = values.is_empty() && self.staged.is_none_or(|s| s.is_empty());
+                    if can_reduce && let Some((batch, aggregated)) =
+                        pushdown::reduce::peers::try_peer_groups(self, &input, &query_sql, &values).await?
+                    {
+                        if aggregated { return Ok(batch); }
+                        return self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await;
+                    }
+                    let (input, output) = if can_reduce && let Some(rewrite) =
+                        pushdown::reduce::rewrite(self, &input, &query_sql)
+                    {
+                        (Box::new(rewrite.input), rewrite.output)
+                    } else { (input, None) };
                     // Stage 3a: Fuse `FusedPartialAgg` directly into `ColocatedJoin` / `BroadcastHashJoin`!
                     match *input {
                         RelPlan::HashJoin{left,right,join_type,equi_pairs_sql,residual_on_sql}=>{
                             let op=hash::Operation::Join(join_type,equi_pairs_sql,residual_on_sql);
                             let (batch,already_agg)=pushdown::execute_join_with_pushdown(self,*left,*right,op,Some((&query_sql,&values))).await?;
-                            if already_agg { return Ok(batch); }
-                            return self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await;
+                            let mut result = if already_agg { batch } else {
+                                self.worker(move|b|aggregate::project(batch,query_sql,values,b)).await?
+                            };
+                            if let Some(cols) = output { result.cols = cols; }
+                            return Ok(result);
                         }
                         RelPlan::SemiAntiJoin{outer,inner,kind}=>{
                             let op=hash::Operation::Filter(kind);

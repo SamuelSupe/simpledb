@@ -3,6 +3,7 @@
 //! Covers `ColocatedJoin`, `BroadcastHashJoin`, routed `BatchKeys` multi-point PK lookup,
 //! `RuntimeFilter` pushdown (`ExactI64`/`ExactStrBin`/`Bloom64`), and O(1)-RAM `StreamingGroupAgg`.
 
+pub(super) mod reduce;
 use super::{Batch, BatchContext, hash};
 use crate::dist_txn::{DistributedRuntime, StagedMap, meta_target};
 use crate::int_err;
@@ -15,7 +16,7 @@ use simpledb_sql::cell_task::{
     CELL_TASK_VERSION, CellAccess, CellJoinKind, CellScanSpec, CellStage, CellTaskOutput,
     CellTaskSpec, FusedAggPlan, MAX_BATCH_LOOKUP_KEYS, MAX_BROADCAST_BUILD_BYTES,
     MAX_BROADCAST_BUILD_ROWS, MAX_RUNTIME_FILTER_KEYS, RuntimeFilter, extract_safe_cell_having,
-    merge_fused_partial_agg, try_plan_fused_agg,
+    merge_fused_partial_agg, needs_paged_join, try_plan_fused_agg,
 };
 use simpledb_sql::collated_ops::EvalStep;
 use simpledb_sql::dist_cell::join::JoinScan;
@@ -202,15 +203,35 @@ async fn fanout_cell_task(
     .buffer_unordered(conc)
     .collect()
     .await;
+    // A refusal invalidates the entire fanout. Prefer any real error over
+    // restarting the join, and never merge partial rows from different attempts.
     let mut outs = Vec::with_capacity(results.len());
+    let mut refusal = None;
     for res in results {
-        let out = res?;
-        match &out {
+        match res {
+            Ok(out) => outs.push(out),
+            Err(e) if needs_paged_join(&e) => refusal = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let (mut rows, mut groups) = (0usize, 0usize);
+        for output in &outs {
+            match output {
+                CellTaskOutput::Rows { rows: r, .. } => rows += r.len(),
+                CellTaskOutput::PartialAgg { batch, .. } => groups += batch.groups.len(),
+            }
+        }
+        tracing::debug!(read_ts = ts, table = primary.schema.table_id, rows, groups,
+            discarded = refusal.is_some(), "distributed cell outputs");
+    }
+    if let Some(e) = refusal { return Err(e); }
+    for out in &outs {
+        match out {
             CellTaskOutput::Rows { profile, .. } | CellTaskOutput::PartialAgg { profile, .. } => {
                 ctx.budget.qos.profile().merge_snapshot(profile);
             }
         }
-        outs.push(out);
     }
     Ok(outs)
 }
@@ -397,6 +418,43 @@ fn try_build_runtime_filter(small: &Batch, small_is_left: bool, probe: &LeafRef<
     Ok(None)
 }
 
+// The decorrelator projects its single GROUP BY column unchanged. Restricting the
+// inner scan to complete groups preserves the scalar value, including duplicate
+// outer keys. AVG must still merge partial sums/counts across *all* target Cells.
+async fn filtered_scalar_groups(
+    ctx: &BatchContext<'_>,
+    outer: &Batch,
+    outer_key: &str,
+    inner: &RelPlan,
+    alias: &str,
+) -> DbResult<Option<Batch>> {
+    let RelPlan::ProjectFilterAggWindow { input, query_sql, scalar_subs } = inner else { return Ok(None) };
+    let Some(leaf) = extract_leaf(input) else { return Ok(None) };
+    let Some(rows) = outer.run.mem_rows() else { return Ok(None) };
+    if rows.is_empty() || rows.len() > MAX_RUNTIME_FILTER_KEYS || !scalar_subs.is_empty() || has_staged_overlay(ctx.staged, leaf.meta) {
+        return Ok(None);
+    }
+    let Some(ci) = ex::try_resolve_col(parse_single_expr(outer_key)?.as_ref(), &scope_of(&outer.cols)) else { return Ok(None) };
+    if !is_signed_int(&outer.cols[ci].data_type) { return Ok(None); }
+    let Some(plan) = try_plan_fused_agg(leaf.cols, query_sql, &HashMap::new())? else { return Ok(None) };
+    let [group_key] = plan.cell_spec.group_by_sql.as_slice() else { return Ok(None) };
+    let Some(gi) = ex::try_resolve_col(parse_single_expr(group_key)?.as_ref(), &scope_of(leaf.cols)) else { return Ok(None) };
+    let Some(&phys) = leaf.scan.columns().get(gi) else { return Ok(None) };
+    let Some(RuntimeFilter::ExactI64 { col_idx, sorted_keys }) = RuntimeFilter::build_from_datums(
+        &leaf.meta.schema, phys, leaf.cols[gi].collation, rows.iter().map(|row| row[ci].clone()),
+    ) else { return Ok(None) };
+    // Bound partial group state independently of outer duplicate count.
+    if sorted_keys.len() > MAX_BATCH_LOOKUP_KEYS { return Ok(None); }
+    let rf = RuntimeFilter::ExactI64 { col_idx, sorted_keys };
+    let cells = target_cells_for_scan(leaf.meta, leaf.scan)?;
+    let scan = scan_spec(leaf.scan, CellAccess::Full, vec![rf]);
+    let stages = vec![CellStage::FusedPartialAgg(plan.cell_spec.clone())];
+    let outs = fanout_uniform(ctx, leaf.meta, None, cells, scan, stages).await?;
+    let mut grouped = collect_agg_batch(ctx, &plan, outs)?;
+    grouped.cols = RelTable { cols: grouped.cols, rows: vec![] }.re_alias(alias, &[])?.cols;
+    Ok(Some(grouped))
+}
+
 /// O(1)-RAM `StreamingGroupAgg` when `GROUP BY` matches a leading PK prefix containing ALL partition columns.
 pub(super) async fn try_exec_streaming_leaf_agg(
     ctx: &BatchContext<'_>,
@@ -438,6 +496,11 @@ pub(super) async fn try_exec_streaming_leaf_agg(
     Ok(Some(collect_agg_batch(ctx, &fused, outs)?))
 }
 
+async fn router_join(ctx: &BatchContext<'_>, left: RelPlan, right: RelPlan, op: hash::Operation) -> DbResult<(Batch, bool)> {
+    let (l, r) = tokio::try_join!(ctx.eval(left), ctx.eval(right))?;
+    Ok((ctx.worker(move |b| hash::execute(l, r, op, b)).await?, false))
+}
+
 pub(super) async fn execute_join_with_pushdown(
     ctx: &BatchContext<'_>,
     left: RelPlan,
@@ -446,17 +509,43 @@ pub(super) async fn execute_join_with_pushdown(
     fused_agg_sql: Option<(&str, &HashMap<String, Datum>)>,
 ) -> DbResult<(Batch, bool)> {
     let Some(jp) = join_params_from_op(&op) else {
-        let (l, r) = tokio::try_join!(ctx.eval(left), ctx.eval(right))?;
-        return Ok((ctx.worker(move |b| hash::execute(l, r, op, b)).await?, false));
+        return router_join(ctx, left, right, op).await;
     };
 
+    let clean = ctx.staged.is_none_or(|s| s.is_empty());
+    if clean && let Some((stmt, scalars)) = fused_agg_sql && scalars.is_empty()
+        && let Some(batch) = reduce::filtered_local(ctx, &left, &right, &jp, stmt, scalars).await?
+    {
+        return Ok((batch, true));
+    }
+    if jp.kind == CellJoinKind::Left
+        && let [(outer_key, right_key)] = jp.equi_pairs.as_slice()
+        && let RelPlan::ReAlias { input, alias, scalar_group_key: Some(key), .. } = &right
+        && key == right_key
+        && extract_leaf(&left).is_none()
+    {
+        let map = if clean { reduce::reuse_map(&left, outer_key, input) } else { None };
+        let l = ctx.eval(left).await?;
+        let r = if let Some(grouped) = reduce::reuse_groups(ctx, &l, alias, map).await? {
+            grouped
+        } else if let Some(grouped) = filtered_scalar_groups(ctx, &l, outer_key, input, alias).await? {
+            grouped
+        } else {
+            ctx.eval(right).await?
+        };
+        return Ok((ctx.worker(move |b| hash::execute(l, r, op, b)).await?, false));
+    }
+
+    let local = if clean { reduce::local_exists(&left, &right, &jp) } else { None };
+    let (local_right, pairs) = local.as_ref().map_or((&right, &jp.equi_pairs), |(r, p)| (*r, p));
     // Strategy 1: ColocatedJoin (+ optional FusedPartialAgg) on Cells.
     if !(jp.membership && jp.kind == CellJoinKind::Anti)
-        && let (Some(ll), Some(rr)) = (extract_leaf(&left), extract_leaf(&right))
+        && let (Some(ll), Some(rr)) = (extract_leaf(&left), extract_leaf(local_right))
         && !has_staged_overlay(ctx.staged, ll.meta)
         && !has_staged_overlay(ctx.staged, rr.meta)
-        && are_leaves_colocated(&ll, &rr, &jp.equi_pairs, jp.membership)
+        && are_leaves_colocated(&ll, &rr, pairs, jp.membership)
     {
+        if local.is_some() { tracing::debug!("distributed colocated EXISTS"); }
         let out_cols = join_out_cols(ll.cols, rr.cols, jp.kind);
         let fused_plan = match fused_agg_sql { Some((s, sc)) => try_plan_fused_agg(&out_cols, s, sc)?, None => None };
         let l_cells: BTreeSet<String> = target_cells_for_scan(ll.meta, ll.scan)?.into_iter().collect();
@@ -469,15 +558,28 @@ pub(super) async fn execute_join_with_pushdown(
         let mut stages = vec![CellStage::ColocatedJoin {
             right_scan: scan_spec(rr.scan, CellAccess::Full, Vec::new()),
             kind: jp.kind,
-            equi_pairs_sql: jp.equi_pairs.clone(),
+            equi_pairs_sql: pairs.clone(),
             inequalities_sql: jp.inequalities.clone(),
             residual_on_sql: jp.residual_on.clone(),
             membership: jp.membership,
         }];
         if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
-        let outs = fanout_uniform(ctx, ll.meta, Some(rr.meta), cells, scan_spec(ll.scan, CellAccess::Full, Vec::new()), stages).await?;
+        let outs = match fanout_uniform(ctx, ll.meta, Some(rr.meta), cells, scan_spec(ll.scan, CellAccess::Full, Vec::new()), stages).await {
+            Err(e) if needs_paged_join(&e) => {
+                // Re-read only the leaf inputs at the same snapshot. The Router's
+                // partitioned join can spill both input and output runs.
+                return router_join(ctx, left, right, op).await;
+            }
+            result => result?,
+        };
         return match fused_plan {
-            Some(fp) => Ok((collect_agg_batch(ctx, &fp, outs)?, true)),
+            Some(fp) => {
+                let mut batch = collect_agg_batch(ctx, &fp, outs)?;
+                if local.is_some() && let Some((stmt, values)) = fused_agg_sql {
+                    batch = reduce::router_projection(batch, &out_cols, stmt, values)?;
+                }
+                Ok((batch, true))
+            }
             None => Ok((collect_rows_batch(ctx, out_cols, outs)?, false)),
         };
     }
@@ -489,96 +591,113 @@ pub(super) async fn execute_join_with_pushdown(
     if (left_is_leaf || right_is_leaf) && probe_is_leaf {
         let (build_node, probe_node, local_is_left) = if eval_left_first { (left, right, false) } else { (right, left, true) };
         let build_batch = ctx.eval(build_node).await?;
-        let probe_leaf = extract_leaf(&probe_node).unwrap();
-        let out_cols = if local_is_left {
-            join_out_cols(probe_leaf.cols, &build_batch.cols, jp.kind)
-        } else {
-            join_out_cols(&build_batch.cols, probe_leaf.cols, jp.kind)
-        };
-
-        if build_batch.run.count == 0
-            && matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi)
-            && (jp.kind == CellJoinKind::Inner || local_is_left)
-        {
-            return Ok((Batch::empty(out_cols, &ctx.budget)?, false));
-        }
-
-        let small_is_left = !local_is_left;
-        let finish_router_join = |build_b: Batch, probe_b: Batch, op: hash::Operation| async move {
-            let (l_b, r_b) = if small_is_left { (build_b, probe_b) } else { (probe_b, build_b) };
-            Ok::<_, simpledb_common::DbError>((ctx.worker(move |b| hash::execute(l_b, r_b, op, b)).await?, false))
-        };
-
-        if !has_staged_overlay(ctx.staged, probe_leaf.meta) {
-            // Strategy 2: Routed BatchKeys multi-point PK lookup.
-            let batch_keys_safe = match jp.kind {
-                CellJoinKind::Inner => true,
-                CellJoinKind::Right => !small_is_left,
-                CellJoinKind::Left | CellJoinKind::Semi | CellJoinKind::Anti => small_is_left,
-            };
-            if batch_keys_safe && let Some(routed) = try_extract_batch_keys(&build_batch, small_is_left, &probe_leaf, &jp)? {
-                let specs = routed
-                    .into_iter()
-                    .map(|(cid, ks)| (cid, CellTaskSpec { version: CELL_TASK_VERSION, scan: scan_spec(probe_leaf.scan, CellAccess::BatchKeys(ks), Vec::new()), stages: Vec::new() }))
-                    .collect();
-                let outs = fanout_cell_task(ctx, probe_leaf.meta, None, specs).await?;
-                let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
-                return finish_router_join(build_batch, probe_batch, op).await;
-            }
-
-            // Strategy 3: BroadcastHashJoin (+ optional FusedPartialAgg) on Cells.
-            if broadcast_allowed(jp.kind, local_is_left)
-                && build_batch.run.is_in_memory()
-                && build_batch.run.count <= MAX_BROADCAST_BUILD_ROWS
-                && build_batch.run.bytes <= MAX_BROADCAST_BUILD_BYTES
-            {
-                let build_rows = build_batch.run.mem_rows().unwrap_or(&[]);
-                let right_has_null = jp.membership && jp.kind == CellJoinKind::Anti && build_rows.iter().any(|r| r.first().is_none_or(Datum::is_null));
-                let fused_plan = match fused_agg_sql { Some((s, sc)) => try_plan_fused_agg(&out_cols, s, sc)?, None => None };
-                let rfs = if matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi) {
-                    try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)?.into_iter().collect()
-                } else {
-                    Vec::new()
-                };
-                let mut stages = vec![CellStage::BroadcastHashJoin {
-                    local_is_left,
-                    kind: jp.kind,
-                    build_cols: build_batch.cols.clone(),
-                    build_rows: build_rows.to_vec(),
-                    equi_pairs_sql: jp.equi_pairs.clone(),
-                    inequalities_sql: jp.inequalities.clone(),
-                    residual_on_sql: jp.residual_on.clone(),
-                    membership: jp.membership,
-                    right_has_null,
-                }];
-                if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
-                let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
-                let outs = fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages).await?;
-                return match fused_plan {
-                    Some(fp) => Ok((collect_agg_batch(ctx, &fp, outs)?, true)),
-                    None => Ok((collect_rows_batch(ctx, out_cols, outs)?, false)),
-                };
-            }
-
-            // Strategy 4: RuntimeFilter pushdown into probe leaf Cell scan.
-            let rf_safe = match jp.kind {
-                CellJoinKind::Inner => true,
-                CellJoinKind::Right => !small_is_left,
-                CellJoinKind::Left | CellJoinKind::Semi => small_is_left,
-                CellJoinKind::Anti => false,
-            };
-            if rf_safe && let Some(rf) = try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)? {
-                let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
-                let outs = fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, vec![rf]), Vec::new()).await?;
-                let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
-                return finish_router_join(build_batch, probe_batch, op).await;
-            }
-        }
-
-        let probe_batch = ctx.eval(probe_node).await?;
-        return finish_router_join(build_batch, probe_batch, op).await;
+        return join_built(ctx, build_batch, probe_node, local_is_left, op, jp, fused_agg_sql).await;
     }
 
-    let (l, r) = tokio::try_join!(ctx.eval(left), ctx.eval(right))?;
-    Ok((ctx.worker(move |b| hash::execute(l, r, op, b)).await?, false))
+    router_join(ctx, left, right, op).await
+}
+
+async fn join_built(
+    ctx: &BatchContext<'_>,
+    build_batch: Batch,
+    probe_node: RelPlan,
+    local_is_left: bool,
+    op: hash::Operation,
+    jp: JoinParams,
+    fused_agg_sql: Option<(&str, &HashMap<String, Datum>)>,
+) -> DbResult<(Batch, bool)> {
+    let probe_leaf = extract_leaf(&probe_node).unwrap();
+    let out_cols = if local_is_left {
+        join_out_cols(probe_leaf.cols, &build_batch.cols, jp.kind)
+    } else {
+        join_out_cols(&build_batch.cols, probe_leaf.cols, jp.kind)
+    };
+
+    if build_batch.run.count == 0
+        && matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi)
+        && (jp.kind == CellJoinKind::Inner || local_is_left)
+    {
+        return Ok((Batch::empty(out_cols, &ctx.budget)?, false));
+    }
+
+    let small_is_left = !local_is_left;
+    let finish_router_join = |build_b: Batch, probe_b: Batch, op: hash::Operation| async move {
+        let (l_b, r_b) = if small_is_left { (build_b, probe_b) } else { (probe_b, build_b) };
+        Ok::<_, simpledb_common::DbError>((ctx.worker(move |b| hash::execute(l_b, r_b, op, b)).await?, false))
+    };
+
+    if !has_staged_overlay(ctx.staged, probe_leaf.meta) {
+        // Strategy 2: Routed BatchKeys multi-point PK lookup.
+        let batch_keys_safe = match jp.kind {
+            CellJoinKind::Inner => true,
+            CellJoinKind::Right => !small_is_left,
+            CellJoinKind::Left | CellJoinKind::Semi | CellJoinKind::Anti => small_is_left,
+        };
+        if batch_keys_safe && let Some(routed) = try_extract_batch_keys(&build_batch, small_is_left, &probe_leaf, &jp)? {
+            let specs = routed
+                .into_iter()
+                .map(|(cid, ks)| (cid, CellTaskSpec { version: CELL_TASK_VERSION, scan: scan_spec(probe_leaf.scan, CellAccess::BatchKeys(ks), Vec::new()), stages: Vec::new() }))
+                .collect();
+            let outs = fanout_cell_task(ctx, probe_leaf.meta, None, specs).await?;
+            let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
+            return finish_router_join(build_batch, probe_batch, op).await;
+        }
+
+        // Strategy 3: BroadcastHashJoin (+ optional FusedPartialAgg) on Cells.
+        if broadcast_allowed(jp.kind, local_is_left)
+            && build_batch.run.is_in_memory()
+            && build_batch.run.count <= MAX_BROADCAST_BUILD_ROWS
+            && build_batch.run.bytes <= MAX_BROADCAST_BUILD_BYTES
+        {
+            let build_rows = build_batch.run.mem_rows().unwrap_or(&[]);
+            let right_has_null = jp.membership && jp.kind == CellJoinKind::Anti && build_rows.iter().any(|r| r.first().is_none_or(Datum::is_null));
+            let fused_plan = match fused_agg_sql { Some((s, sc)) => try_plan_fused_agg(&out_cols, s, sc)?, None => None };
+            let rfs = if matches!(jp.kind, CellJoinKind::Inner | CellJoinKind::Semi) {
+                try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)?.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let mut stages = vec![CellStage::BroadcastHashJoin {
+                local_is_left,
+                kind: jp.kind,
+                build_cols: build_batch.cols.clone(),
+                build_rows: build_rows.to_vec(),
+                equi_pairs_sql: jp.equi_pairs.clone(),
+                inequalities_sql: jp.inequalities.clone(),
+                residual_on_sql: jp.residual_on.clone(),
+                membership: jp.membership,
+                right_has_null,
+            }];
+            if let Some(ref fp) = fused_plan { stages.push(CellStage::FusedPartialAgg(fp.cell_spec.clone())); }
+            let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
+            let outs = match fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, rfs), stages).await {
+                Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
+                result => result?,
+            };
+            return match fused_plan {
+                Some(fp) => Ok((collect_agg_batch(ctx, &fp, outs)?, true)),
+                None => Ok((collect_rows_batch(ctx, out_cols, outs)?, false)),
+            };
+        }
+
+        // Strategy 4: RuntimeFilter pushdown into probe leaf Cell scan.
+        let rf_safe = match jp.kind {
+            CellJoinKind::Inner => true,
+            CellJoinKind::Right => !small_is_left,
+            CellJoinKind::Left | CellJoinKind::Semi => small_is_left,
+            CellJoinKind::Anti => false,
+        };
+        if rf_safe && let Some(rf) = try_build_runtime_filter(&build_batch, small_is_left, &probe_leaf, &jp)? {
+            let cells = target_cells_for_scan(probe_leaf.meta, probe_leaf.scan)?;
+            let outs = match fanout_uniform(ctx, probe_leaf.meta, None, cells, scan_spec(probe_leaf.scan, CellAccess::Full, vec![rf]), Vec::new()).await {
+                Err(e) if needs_paged_join(&e) => return finish_router_join(build_batch, ctx.eval(probe_node).await?, op).await,
+                result => result?,
+            };
+            let probe_batch = collect_rows_batch(ctx, probe_leaf.cols.to_vec(), outs)?;
+            return finish_router_join(build_batch, probe_batch, op).await;
+        }
+    }
+
+    let probe_batch = ctx.eval(probe_node).await?;
+    finish_router_join(build_batch, probe_batch, op).await
 }

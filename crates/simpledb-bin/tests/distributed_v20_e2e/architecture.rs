@@ -112,6 +112,19 @@ async fn one_snapshot_can_resolve_many_independent_committed_secondaries() {
 
 #[tokio::test]
 async fn cross_table_commit_survives_missing_second_phase() {
+    read_committed_secondary("SELECT bal FROM acct_b WHERE id=2").await;
+}
+
+#[tokio::test]
+async fn cell_task_resolves_committed_secondary_on_single_local_input() {
+    // The first join supplies a small build side. Only acct_b is read by the
+    // probe task, which identifies its pending secondary lock as input zero.
+    read_committed_secondary(
+        "SELECT b.bal FROM acct_a a JOIN acct_a x ON a.id=x.id JOIN acct_b b ON b.id=x.id+1",
+    ).await;
+}
+
+async fn read_committed_secondary(read_sql: &str) {
     let c = ThreeCellCluster::start(false, false).await; let dist = c.router.state.dist.as_ref().unwrap().clone(); for (t, k) in [("acct_a", 1), ("acct_b", 2)] {
         c.query(&format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, bal BIGINT) PARTITION BY HASH(id) PARTITIONS 3")).await;
         c.query(&format!("INSERT INTO {t} VALUES ({k},100)")).await;
@@ -140,7 +153,7 @@ async fn cross_table_commit_survives_missing_second_phase() {
     let m = dist.catalog.get_cached("default", "default", "acct_b").unwrap(); let locator = simpledb_router::dist_txn::primary_reference(&ta, &ca, &ka).unwrap();
     dist.resolve_encountered_lock(&m, &hex::encode(locator), p1, sts, cts + 1, Some(&cb)).await.unwrap();
     dist.rpc_cell(&ca, &DistRpcReq::Commit2pc(ta, sts, cts, vec![ka], true)).await.unwrap();
-    assert_eq!(c.query("SELECT bal FROM acct_b WHERE id=2").await["rows"], json!([[110]]));
+    assert_eq!(c.query(read_sql).await["rows"], json!([[110]]));
     assert_eq!(c.query("SELECT bal FROM acct_a WHERE id=1").await["rows"], json!([[90]])); dist.rpc_cell(&cb, &DistRpcReq::Commit2pc(tb, sts, cts, vec![kb], true))
         .await.unwrap();
     c.shutdown().await;

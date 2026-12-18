@@ -104,9 +104,12 @@ impl TenantMemRegistry {
 pub struct QosMemTracker(u64, u64, AtomicU64, AtomicU64, Arc<AtomicU64>, String, Option<Arc<GlobalMemoryBudget>>);
 impl QosMemTracker {
     qos_fns! { self;
-        #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => {
+        #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.alloc_with_limit_reason(bytes, None);
+        // Test the shared query limit with the reservation itself. Parallel scan
+        // workers must not make admission decisions from a stale used_bytes().
+        #[inline] fn alloc_with_limit_reason(bytes: u64, reason: Option<&'static str>) -> DbResult<()> => {
             let next = (bytes > 0).then(|| self.2.fetch_add(bytes, Relaxed).saturating_add(bytes));
-            next.filter(|&n| n > self.0 || n > self.3.load(Acquire)).map_or(Ok(()), |n| self.slow_alloc(bytes, n))
+            next.filter(|&n| n > self.0 || n > self.3.load(Acquire)).map_or(Ok(()), |n| self.slow_alloc(bytes, n, reason))
         };
         pub fn used_bytes() -> u64 => self.2.load(Relaxed);
         pub fn release(bytes: u64) => {
@@ -130,11 +133,11 @@ impl QosMemTracker {
                 }
             }
         };
-        #[cold] fn slow_alloc(bytes: u64, next: u64) -> DbResult<()> => {
+        #[cold] fn slow_alloc(bytes: u64, next: u64, reason: Option<&'static str>) -> DbResult<()> => {
             let (q, t, s, mut res) = (self.0, self.1, &self.5, self.3.load(Acquire)); let fail = |msg: String| {
                 let _ = self.2.try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(bytes)));
                 Err(DbError::QueryLimitExceeded(msg))
-            }; if next > q { return fail(format!("query memory quota exceeded ({next} > {q} bytes)")); }
+            }; if next > q { return fail(reason.map_or_else(|| format!("query memory quota exceeded ({next} > {q} bytes)"), str::to_owned)); }
             while next > res {
                 let (nd, cap) = (next - res, (64u64 << 10).min(q.saturating_sub(res))); let want = nd.max(if t <= 4u64 << 20 { 0 } else { cap });
                 let add = |c: u64| [nd, want][usize::from(c.saturating_add(want) <= t)];
@@ -187,6 +190,7 @@ impl QueryQos {
         #[inline] pub fn check_deadline() -> DbResult<()> => (Instant::now() < self.deadline).then_some(())
             .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.mem.try_alloc(bytes);
+        #[inline] pub(crate) fn alloc_with_limit_reason(bytes: u64, reason: Option<&'static str>) -> DbResult<()> => self.mem.alloc_with_limit_reason(bytes, reason);
         #[inline] pub fn release_mem(bytes: u64) => self.mem.release(bytes);
         pub fn used_bytes() -> u64 => self.mem.used_bytes();
     }

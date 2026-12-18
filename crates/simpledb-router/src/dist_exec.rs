@@ -447,7 +447,12 @@ impl DistributedRuntime {
                 let (blocked, result) = match self.rpc_url(&target.url, &req).await {
                     Ok(DistRpcResp::InputLocked(i, e)) => {
                         let table = match (i, extra_meta) {
-                            (0, Some(_)) => meta, (1, Some(right)) => right, _ => return Err(cor_err("unknown blocked join input")),
+                            (0, Some(_)) => meta,
+                            // A broadcast probe or filtered aggregate reads one local
+                            // table. Its scan still identifies a lock as input zero.
+                            (0, None) if matches!(&op, DistReadOp::CellTask(_, None, _)) => meta,
+                            (1, Some(right)) => right,
+                            _ => return Err(cor_err("unknown blocked join input")),
                         }; (table, Err(e))
                     }
                     // A legacy response without the input identity is retryable,

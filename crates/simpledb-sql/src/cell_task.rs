@@ -35,6 +35,8 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+mod peer_groups;
+
 pub const CELL_TASK_VERSION: u16 = 1;
 pub const MAX_BROADCAST_BUILD_BYTES: u64 = 8 << 20;
 pub const MAX_BROADCAST_BUILD_ROWS: usize = 50_000;
@@ -42,6 +44,19 @@ pub const MAX_RUNTIME_FILTER_KEYS: usize = 65_536;
 pub const MAX_BATCH_LOOKUP_KEYS: usize = 8_192;
 const PARALLEL_PROBE_THRESHOLD: u64 = 16_384;
 const END: usize = usize::MAX;
+
+// A distinct internal refusal keeps the v1 wire shape. Only this condition allows
+// the Router to abandon the unary task. Tenant/node limits and timeouts propagate.
+const PAGED_JOIN: &str = "cell join requires paged input";
+
+pub fn needs_paged_join(err: &DbError) -> bool {
+    matches!(err, DbError::QueryLimitExceeded(reason) if reason == PAGED_JOIN)
+}
+
+#[inline]
+fn charge_join_row(b: &mut CellBudget, row: &[Datum]) -> DbResult<()> {
+    b.charge_row_with_limit_reason(row, Some(PAGED_JOIN))
+}
 
 /// Soundness guard (Bug B7): returns true iff build datum `d` belongs to the SAME `EqKey`
 /// equivalence domain as probe column type `probe_dt` under `coll`, guaranteeing zero false negatives:
@@ -328,6 +343,14 @@ pub enum CellStage {
     TopN {
         order_by: Vec<(usize, bool, Option<bool>)>,
         limit: usize,
+    },
+    /// EXISTS(other peer) AND NOT EXISTS(other qualifying peer) in
+    /// complete, ordered groups. Peer filtering is applied at group close.
+    PeerGroups {
+        group: usize,
+        peer: usize,
+        predicate_sql: String,
+        allowed: Vec<i64>,
     },
 }
 
@@ -965,7 +988,7 @@ fn emit_joined(
         let mut row = Vec::with_capacity(l.len() + r.len());
         row.extend_from_slice(l);
         row.extend_from_slice(r);
-        b.charge_row(&row)?;
+        charge_join_row(b, &row)?;
         out_rows.push(row);
         Ok(())
     }
@@ -976,7 +999,7 @@ fn emit_single(row: Row, sink: &mut Option<FusedAggSink<'_>>, out_rows: &mut Vec
     if let Some(s) = sink {
         s.feed(&row, b)
     } else {
-        b.charge_row(&row)?;
+        charge_join_row(b, &row)?;
         out_rows.push(row);
         Ok(())
     }
@@ -1056,7 +1079,7 @@ pub async fn execute_cell_task(
         [] => {
             let mut rows = Vec::new();
             stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
-                b.charge_row(&row)?;
+                if spec.scan.runtime_filters.is_empty() { b.charge_row(&row)?; } else { charge_join_row(b, &row)?; }
                 rows.push(row);
                 Ok(true)
             })
@@ -1093,6 +1116,17 @@ pub async fn execute_cell_task(
             .await?;
             trim(&mut rows, &mut retained_bytes, &mut budget);
             Ok(CellTaskOutput::Rows { cols: comp_scan.out_cols.clone(), rows, profile: prof.snapshot() })
+        }
+        [CellStage::PeerGroups { group, peer, predicate_sql, allowed }] => {
+            prof.streaming_aggs.fetch_add(1, Ordering::Relaxed);
+            let mut groups = peer_groups::Groups::new(primary, &spec.scan, &comp_scan.out_cols, *group, *peer, predicate_sql, allowed)?;
+            stream_scan_range(engine, primary, tid, read_ts, &spec.scan, &comp_scan, None, true, 0, &mut budget, &prof, |row, b| {
+                groups.push(&row, b)?;
+                Ok(true)
+            }).await?;
+            groups.flush(&mut budget)?;
+            let cols = [*group.min(peer), *group.max(peer)].map(|i| comp_scan.out_cols[i].clone()).to_vec();
+            Ok(CellTaskOutput::Rows { cols, rows: groups.rows, profile: prof.snapshot() })
         }
         [CellStage::StreamingGroupAgg { projected_group_cols, agg, having_post_sql }] => {
             prof.streaming_aggs.fetch_add(1, Ordering::Relaxed);
@@ -1306,10 +1340,23 @@ async fn exec_broadcast_hash_join(
     }
 
     let (mut all_rows, mut all_batches) = (Vec::new(), Vec::with_capacity(handles.len()));
+    // Drain even after a refusal so detached workers cannot compete with the paged scan.
+    let mut failure = None;
     for h in handles {
-        let (rows, batch_opt) = h.await.map_err(|e| DbError::Internal(format!("parallel BroadcastHashJoin worker panicked: {e}")))??;
+        let (rows, batch_opt) = match h.await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                if failure.is_none() || !needs_paged_join(&e.error) { failure = Some(e); }
+                continue;
+            }
+            Err(e) => {
+                failure = Some(DbError::Internal(format!("parallel BroadcastHashJoin worker panicked: {e}")).into());
+                continue;
+            }
+        };
         if let Some(b) = batch_opt { all_batches.push(b); } else { all_rows.extend(rows); }
     }
+    if let Some(e) = failure { return Err(e); }
     if let Some(ref cagg) = comp_agg {
         let (mut gtab, mut scanned) = (GroupTable::new(), 0u64);
         for b in all_batches {
@@ -1350,10 +1397,12 @@ async fn exec_colocated_join(
         comp_left.write_key_bounds(tid, left_schema.table_id)?,
         comp_right.write_key_bounds(tid, right_schema.table_id)?,
     );
+    let (ln, rn) = (engine.approx_range_entries(&l_sk, &l_ek), engine.approx_range_entries(&r_sk, &r_ek));
     let build_left = match kind {
-        CellJoinKind::Inner => engine.approx_range_entries(&l_sk, &l_ek) < engine.approx_range_entries(&r_sk, &r_ek),
+        CellJoinKind::Inner => ln < rn,
+        CellJoinKind::Semi => ln < rn && !membership && inequalities_sql.is_empty() && residual_on_sql.is_none(),
         CellJoinKind::Right => true,
-        CellJoinKind::Left | CellJoinKind::Semi | CellJoinKind::Anti => false,
+        CellJoinKind::Left | CellJoinKind::Anti => false,
     };
 
     let (mut ht, mut right_has_null) = (JoinHashTable::with_capacity(0), false);
@@ -1363,7 +1412,7 @@ async fn exec_colocated_join(
         (right_schema, right_scan, &comp_right, 1usize, 1usize)
     };
     stream_scan_range(engine, b_schema, tid, read_ts, b_spec, b_comp, None, true, b_idx, budget, prof, |row, b| {
-        b.charge_row(&row)?;
+        if fused_agg.is_none() || kind == CellJoinKind::Semi { charge_join_row(b, &row)?; } else { b.charge_row(&row)?; }
         let h = mk.hash(&row, b_side)?;
         if !build_left && membership && h.is_none() {
             right_has_null = true;
@@ -1377,7 +1426,45 @@ async fn exec_colocated_join(
     let (mut agg_sink, mut out_rows, mut joined_buf) = (comp_agg.as_ref().map(FusedAggSink::new), Vec::new(), Vec::new());
     let skip_probe = (matches!(kind, CellJoinKind::Inner | CellJoinKind::Semi) && ht.rows.is_empty())
         || (membership && kind == CellJoinKind::Anti && right_has_null);
-    if !skip_probe {
+    if !skip_probe && build_left && kind == CellJoinKind::Semi {
+        // One bit per retained left row, including duplicates. A repeated
+        // match on the probe side must not multiply the left row.
+        budget.charge_mem(ht.rows.len().div_ceil(8) as u64)?;
+        let mut matched = vec![0u8; ht.rows.len().div_ceil(8)];
+        stream_scan_range(engine, right_schema, tid, read_ts, right_scan, &comp_right, None, true, 1, budget, prof, |row, b| {
+            let mut i = mk.hash(&row, 1)?.and_then(|k| ht.index.get(&k).copied()).unwrap_or(END);
+            let mut steps = 0;
+            while i != END {
+                steps += 1;
+                b.tick(steps)?;
+                let bit = 1 << (i % 8);
+                if matched[i/8] & bit == 0 && mk.matches(&ht.rows[i], &row)? {
+                    matched[i/8] |= bit;
+                }
+                i = ht.next[i];
+            }
+            Ok(true)
+        }).await?;
+        for (i, row) in ht.rows.into_iter().enumerate() {
+            budget.tick(i)?;
+            if matched[i/8] & (1 << (i%8)) != 0 {
+                // The build row has already been charged.
+                if let Some(s) = &mut agg_sink { s.feed(&row, budget)?; }
+                else { out_rows.push(row); }
+            }
+        }
+    } else if !skip_probe {
+        // Range counts ignore predicates. Wait for the filtered build, then
+        // estimate inner matches assuming uniform keys. Skew or probe filters
+        // can invalidate that estimate, so every emitted row is still charged.
+        if kind == CellJoinKind::Inner && fused_agg.is_none() {
+            let (build, probe) = if build_left { (ln, rn) } else { (rn, ln) };
+            let row_bytes = (32 + out_cols.len() * std::mem::size_of::<Datum>()) as u64;
+            let matches = probe.saturating_mul(ht.rows.len() as u64) / build.max(1);
+            if matches.saturating_mul(row_bytes) > budget.remaining_bytes() {
+                return Err(DbError::QueryLimitExceeded(PAGED_JOIN.into()).into());
+            }
+        }
         let pad = vec![Datum::Null; if build_left { left_cols.len() } else { right_cols.len() }];
         let (p_schema, p_spec, p_comp, p_idx) = if build_left {
             (right_schema, right_scan, &comp_right, 1usize)

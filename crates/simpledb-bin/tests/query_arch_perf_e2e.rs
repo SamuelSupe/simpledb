@@ -38,6 +38,194 @@ async fn flush_all_cells(c: &DistCluster) {
 }
 
 #[tokio::test]
+async fn large_unfused_join_restarts_without_losing_or_duplicating_rows() {
+    let c = DistCluster::start_3cell().await;
+    c.query("CREATE TABLE dim (id INT PRIMARY KEY, k INT) PARTITION BY HASH(id) PARTITIONS 3")
+        .await;
+    c.query("CREATE TABLE fact (k INT NOT NULL, id INT NOT NULL, pad VARCHAR(800), PRIMARY KEY(k,id)) PARTITION BY HASH(k) PARTITIONS 3").await;
+    c.query("CREATE TABLE keys_t (k INT PRIMARY KEY) PARTITION BY HASH(k) PARTITIONS 3")
+        .await;
+    c.query("INSERT INTO keys_t VALUES (1),(2),(3),(4)").await;
+
+    // One hot key alone yields 320² × 768 bytes of payload before the next
+    // join. Cold keys exercise the case where other Cells already succeeded.
+    let pad = "x".repeat(768);
+    for start in (0..320).step_by(80) {
+        let ids = start..start + 80;
+        let dim = ids
+            .clone()
+            .map(|i| format!("({i},1)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let fact = ids
+            .map(|i| format!("(1,{i},'{pad}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        c.query(&format!("INSERT INTO dim VALUES {dim}")).await;
+        c.query(&format!("INSERT INTO fact VALUES {fact}")).await;
+    }
+    c.query("INSERT INTO dim VALUES (321,2),(322,3),(323,4)")
+        .await;
+    c.query("INSERT INTO fact VALUES (2,321,'a'),(3,322,'b'),(4,323,'c')")
+        .await;
+    for source in ["dim", "fact"] {
+        let result = c.query(&format!(
+            "SELECT COUNT(*), MAX(y.pad) FROM {source} x JOIN fact y ON x.k=y.k JOIN keys_t z ON y.k=z.k"
+        )).await;
+        assert_eq!(datum_i64(&result["rows"][0][0]), 320 * 320 + 3, "{source}");
+        assert_eq!(result["rows"][0][1], pad, "{source}");
+    }
+}
+
+#[tokio::test]
+async fn scalar_groups_preserve_outer_multiplicity_and_missing_keys() {
+    let c = DistCluster::start_3cell().await;
+    c.query("CREATE TABLE requests (id INT PRIMARY KEY, k INT) PARTITION BY HASH(id) PARTITIONS 3")
+        .await;
+    c.query("CREATE TABLE samples (id INT PRIMARY KEY, k INT, v INT) PARTITION BY HASH(id) PARTITIONS 3").await;
+    c.query("INSERT INTO requests VALUES (1,10),(2,10),(3,20),(4,30),(5,NULL)")
+        .await;
+    c.query("INSERT INTO samples VALUES (1,10,1),(2,10,8),(3,10,NULL),(4,20,6),(5,30,-1),(6,NULL,4),(7,40,100)").await;
+    let sql = "SELECT r.id FROM requests r JOIN requests t ON t.id=r.id
+               WHERE (SELECT AVG(s.v) FROM samples s WHERE s.k=r.k AND s.v>0)";
+    for (predicate, ids) in [
+        ("= 4.5", vec![1, 2]),
+        ("> 5", vec![3]),
+        ("IS NULL", vec![4, 5]),
+    ] {
+        let result = c.query(&format!("{sql} {predicate} ORDER BY r.id")).await;
+        let actual: Vec<_> = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| datum_i64(&row[0]))
+            .collect();
+        assert_eq!(actual, ids, "{predicate}");
+    }
+}
+
+#[tokio::test]
+async fn selective_join_cycle_keeps_the_closing_key_and_fact_multiplicity() {
+    let c = DistCluster::start_3cell().await;
+    for stmt in [
+        "CREATE TABLE zones (zid INT PRIMARY KEY, active INT) PARTITION BY HASH(zid) PARTITIONS 3",
+        "CREATE TABLE towns (tid INT PRIMARY KEY, zone_id INT) PARTITION BY HASH(tid) PARTITIONS 3",
+        "CREATE TABLE vendors (vid INT PRIMARY KEY, vt INT) PARTITION BY HASH(vid) PARTITIONS 3",
+        "CREATE TABLE buyers (bid INT PRIMARY KEY, bt INT) PARTITION BY HASH(bid) PARTITIONS 3",
+        "CREATE TABLE invoices (iid INT PRIMARY KEY, buyer INT, yr INT) PARTITION BY HASH(iid) PARTITIONS 3",
+        "CREATE TABLE entries (invoice INT NOT NULL, seq INT NOT NULL, vendor INT, amount INT, PRIMARY KEY(invoice,seq)) PARTITION BY HASH(invoice) PARTITIONS 3",
+        "INSERT INTO zones VALUES (1,1),(2,0)",
+        "INSERT INTO towns VALUES (1,1),(2,1),(3,2)",
+        "INSERT INTO vendors VALUES (11,1),(12,1),(21,2),(31,3)",
+        "INSERT INTO buyers VALUES (1,1),(2,2),(3,3),(4,NULL)",
+        "INSERT INTO invoices VALUES (1,1,9),(2,2,9),(3,3,9),(4,4,9),(5,1,8)",
+        "INSERT INTO entries VALUES (1,1,11,4),(1,2,11,4),(1,3,12,6),(1,4,21,50),
+         (2,1,21,17),(3,1,31,7),(4,1,11,9),(5,1,11,10)",
+    ] {
+        c.query(stmt).await;
+    }
+    let cycle = "SELECT tid, SUM(amount) AS total FROM zones
+                 JOIN towns ON zid=zone_id JOIN vendors ON vt=tid
+                 JOIN entries ON vid=vendor JOIN invoices ON invoice=iid
+                 JOIN buyers ON buyer=bid AND vt=bt
+                 WHERE active=1 AND yr=9 GROUP BY tid ORDER BY tid";
+    let result = c.query(cycle).await;
+    let rows: Vec<_> = result["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (datum_i64(&r[0]), datum_i64(&r[1])))
+        .collect();
+    assert_eq!(rows, [(1, 14), (2, 17)]);
+    assert_eq!(
+        c.query(&cycle.replace("active=1", "active=5")).await["rows"],
+        json!([])
+    );
+
+    // The HAVING restriction selects an invoice, not the individual rows
+    // participating in its outer SUM. An additional outer filter matters.
+    let sum = "SELECT bid, iid, SUM(e.amount) AS total FROM invoices
+               JOIN buyers ON buyer=bid JOIN entries e ON iid=e.invoice
+               WHERE iid IN (SELECT t.invoice FROM entries t GROUP BY t.invoice HAVING SUM(t.amount)>30)
+               GROUP BY bid,iid ORDER BY iid";
+    for (predicate, expected) in [("", 64), ("AND e.amount < 10", 14)] {
+        let r = c
+            .query(&sum.replace("GROUP BY bid", &format!("{predicate} GROUP BY bid")))
+            .await;
+        assert_eq!(r["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(datum_i64(&r["rows"][0][2]), expected);
+        if predicate.is_empty() {
+            assert_eq!(r["columns"][2], json!({"name":"total","type":"DECIMAL(38,10)"}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_existence_counts_duplicates_and_checks_competitors_outside_the_filter() {
+    let c = DistCluster::start_3cell().await;
+    for stmt in [
+        "CREATE TABLE headers (hid INT PRIMARY KEY, done INT) PARTITION BY HASH(hid) PARTITIONS 3",
+        "CREATE TABLE details (fk INT NOT NULL, seq INT NOT NULL, due INT, peer INT NOT NULL, arrived INT, PRIMARY KEY(fk,seq)) PARTITION BY HASH(fk) PARTITIONS 3",
+        "CREATE TABLE owners (oid INT PRIMARY KEY, area INT, label VARCHAR(12)) PARTITION BY HASH(oid) PARTITIONS 3",
+        "CREATE TABLE areas (aid INT PRIMARY KEY, wanted INT) PARTITION BY HASH(aid) PARTITIONS 3",
+        "INSERT INTO headers VALUES (1,1),(2,1),(3,1),(4,0),(5,1),(6,1)",
+        "INSERT INTO owners VALUES (10,1,'in'),(20,2,'out'),(30,1,'also')",
+        "INSERT INTO areas VALUES (1,1),(2,0)",
+        "INSERT INTO details (fk,seq,peer,arrived,due) VALUES
+         (1,1,10,2,1),(1,2,10,3,1),(1,3,20,1,1),
+         (2,1,10,2,1),(2,2,20,4,1),
+         (3,1,10,2,1),(3,2,10,1,1),
+         (4,1,10,2,1),(4,2,20,1,1),
+         (5,1,20,NULL,1),(5,2,30,3,1),
+         (6,1,20,2,1),(6,2,10,1,1)",
+    ] {
+        c.query(stmt).await;
+    }
+    let sql = "SELECT label, COUNT(*) AS n FROM owners, details a, headers, areas
+               WHERE oid=a.peer AND hid=a.fk AND done=1 AND a.arrived>a.due
+               AND EXISTS (SELECT 1 FROM details b WHERE b.fk=a.fk AND b.peer<>a.peer)
+               AND NOT EXISTS (SELECT 1 FROM details d WHERE d.fk=a.fk AND d.peer<>a.peer AND d.arrived>d.due)
+               AND area=aid AND wanted=1 GROUP BY label ORDER BY label";
+    let result = c.query(sql).await;
+    assert_eq!(result["rows"], json!([["also", 1], ["in", 2]]));
+    // A different anti predicate changes the answer and must not be folded.
+    let other = c
+        .query(&sql.replace("d.arrived>d.due", "d.arrived<d.due"))
+        .await;
+    assert_eq!(other["rows"], json!([["also", 1], ["in", 3]]));
+    assert_eq!(result["columns"], other["columns"]);
+}
+
+#[tokio::test]
+async fn grouped_rewrites_preserve_filtered_rows_and_missing_groups() {
+    let c = DistCluster::start_3cell().await;
+    for stmt in [
+        "CREATE TABLE products (pid INT PRIMARY KEY, active INT) PARTITION BY HASH(pid) PARTITIONS 3",
+        "CREATE TABLE offers (item INT NOT NULL, shop INT NOT NULL, stock INT, PRIMARY KEY(item,shop)) PARTITION BY HASH(item) PARTITIONS 3",
+        "CREATE TABLE sales (id INT PRIMARY KEY, product INT, vendor INT, qty INT) PARTITION BY HASH(id) PARTITIONS 3",
+        "INSERT INTO products VALUES (1,1),(2,0),(3,1)",
+        "INSERT INTO offers VALUES (1,11,7),(1,12,5),(1,13,8),(1,14,2),(2,21,9),(3,31,10)",
+        "INSERT INTO sales VALUES (1,1,11,1),(2,1,11,5),(3,1,11,NULL),(4,1,12,12),(5,1,14,NULL),(6,2,21,5)",
+    ] {
+        c.query(stmt).await;
+    }
+    let sql = "SELECT shop FROM offers
+               WHERE item IN (SELECT pid FROM products WHERE active=1)
+               AND stock > (SELECT SUM(qty) FROM sales WHERE product=item AND vendor=shop)
+               ORDER BY shop";
+    assert_eq!(c.query(sql).await["rows"], json!([[11]]));
+    let nullable = sql
+        .replace("stock > ", "")
+        .replace("shop)\n", "shop) IS NULL\n");
+    assert_eq!(c.query(&nullable).await["rows"], json!([[13], [14], [31]]));
+    // Removing a row from the outer scan must not change the scalar's mean.
+    let avg = "SELECT s.id FROM sales s JOIN products p ON s.product=p.pid
+               WHERE p.active=1 AND s.qty<6 AND s.qty<(SELECT AVG(t.qty) FROM sales t WHERE t.product=p.pid)
+               ORDER BY s.id";
+    assert_eq!(c.query(avg).await["rows"], json!([[1], [2]]));
+}
+
+#[tokio::test]
 async fn test_stage0_to_4_tpch_queries_correctness_and_invariants_3cells() {
     let c = DistCluster::start(true, false).await;
 

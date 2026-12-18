@@ -71,12 +71,25 @@ impl CellBudget {
     }
     #[inline]
     pub(crate) fn tick(&self, i: usize) -> DbResult<()> { if i & 255 == 0 { self.check_deadline()?; } Ok(()) }
+    pub(crate) fn remaining_bytes(&self) -> u64 {
+        self.qos.as_ref().map_or_else(|| self.max_mem.saturating_sub(self.mem), QueryQos::remaining_budget_bytes)
+    }
     #[inline]
     pub(crate) fn charge_mem(&mut self, bytes: u64) -> DbResult<()> {
-        if let Some(ref qos) = self.qos { qos.try_alloc(bytes)?; self.mem += bytes; return Ok(()); }
-        self.mem = self.mem.saturating_add(bytes); go!(bail self.mem > self.max_mem => DbError::QueryLimitExceeded(format!(
-            "distributed cell memory limit exceeded ({} > {} bytes)", self.mem, self.max_mem
-        ))); Ok(())
+        self.charge_mem_with_limit_reason(bytes, None)
+    }
+    #[inline]
+    fn charge_mem_with_limit_reason(&mut self, bytes: u64, reason: Option<&'static str>) -> DbResult<()> {
+        let next = self.mem.saturating_add(bytes);
+        if let Some(ref qos) = self.qos {
+            qos.alloc_with_limit_reason(bytes, reason)?;
+        } else if next > self.max_mem {
+            return Err(DbError::QueryLimitExceeded(reason.map_or_else(
+                || format!("distributed cell memory limit exceeded ({next} > {} bytes)", self.max_mem), str::to_owned,
+            )));
+        }
+        self.mem = next;
+        Ok(())
     }
     #[inline]
     pub(crate) fn release_mem(&mut self, bytes: u64) {
@@ -89,10 +102,15 @@ impl CellBudget {
     }
     #[inline]
     pub(crate) fn charge_row(&mut self, row: &[D]) -> DbResult<()> {
+        self.charge_row_with_limit_reason(row, None)
+    }
+    #[inline]
+    pub(crate) fn charge_row_with_limit_reason(&mut self, row: &[D], reason: Option<&'static str>) -> DbResult<()> {
         self.rows += 1; if self.rows & 255 == 0 { self.check_deadline()?; }
-        go!(bail self.rows > MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(format!(
-            "distributed cell row limit exceeded ({MAX_DIST_CELL_ROWS})"
-        ))); self.charge_mem(approx_row_bytes(row))
+        go!(bail self.rows > MAX_DIST_CELL_ROWS => DbError::QueryLimitExceeded(reason.map_or_else(
+            || format!("distributed cell row limit exceeded ({MAX_DIST_CELL_ROWS})"), str::to_owned
+        )));
+        self.charge_mem_with_limit_reason(approx_row_bytes(row), reason)
     }
 }
 struct LayeredOv<'a>(&'a Ov, Ov);

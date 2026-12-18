@@ -152,6 +152,28 @@ impl PercolatorStorage {
                 Wk::Delete | Wk::Rollback | Wk::Lock => Ok((None, dep)),
             }
         }
+        async fn batch_write_at(&self, sc: &Tss, t: Tid, b: Tbl, lk: &[u8], ts: u64, snap: Lsn) -> R<Option<Mw>> {
+            let pfx = wk_pfx(t, b, lk);
+            let ek = prefix_end_ok(&pfx)?;
+            let mut hit: Option<Mw> = None;
+            sc.visit_puts_seek(&pfx, &ek, snap, &mut |raw_k, raw_v, seek_buf| {
+                let (_, c) = some_or!(wk_parts(raw_k) => return Ok(crate::VisitAction::Continue));
+                if c > ts {
+                    self.0.record_table_write_ts(t, b, c);
+                    seek_buf.clear();
+                    seek_buf.extend_from_slice(&pfx);
+                    seek_buf.extend_from_slice(&(!ts).to_be_bytes());
+                    return Ok(crate::VisitAction::SeekTo);
+                }
+                let w = Mw::decode_bytes(raw_v)?;
+                if matches!(w.kind, Wk::Rollback | Wk::Lock) {
+                    return Ok(crate::VisitAction::Continue);
+                }
+                hit = Some(w);
+                Ok(crate::VisitAction::Stop)
+            }).await?;
+            Ok(hit)
+        }
         /// Batched MVCC point lookup for ordered secondary index lookups: checks locks across all
         /// keys up front in one read barrier + one shard guard, resolves write records, and batches `CF_DEFAULT` fetches.
         pub async fn mvcc_multi_get(&self, t: Tid, b: Tbl, lks: &[B], ts: u64) -> R<Vec<Option<B>>> {
@@ -161,26 +183,17 @@ impl PercolatorStorage {
             let mut slots: Vec<Option<Result<B, u64>>> = Vec::with_capacity(lks.len());
             let mut data_keys: Vec<(usize, B, u64)> = Vec::new();
             let snap = self.0.visible_lsn();
+            // Keep the original lock barrier and snapshot. Overlap a bounded
+            // number of SST misses without reordering results or errors.
+            use futures::stream::{self, StreamExt};
+            let lookup = |i: usize| self.batch_write_at(&sc, t, b, &lks[i], ts, snap);
+            let mut pending = stream::iter(0..lks.len()).map(lookup).buffered(8);
             for (idx, lk) in lks.iter().enumerate() {
-                let pfx = wk_pfx(t, b, lk);
-                let ek = prefix_end_ok(&pfx)?;
-                let mut hit: Option<Mw> = None;
-                sc.visit_puts_seek(&pfx, &ek, snap, &mut |raw_k, raw_v, seek_buf| {
-                    let (_, c) = some_or!(wk_parts(raw_k) => return Ok(crate::VisitAction::Continue));
-                    if c > ts {
-                        self.0.record_table_write_ts(t, b, c);
-                        seek_buf.clear();
-                        seek_buf.extend_from_slice(&pfx);
-                        seek_buf.extend_from_slice(&(!ts).to_be_bytes());
-                        return Ok(crate::VisitAction::SeekTo);
-                    }
-                    let w = Mw::decode_bytes(raw_v)?;
-                    if matches!(w.kind, Wk::Rollback | Wk::Lock) {
-                        return Ok(crate::VisitAction::Continue);
-                    }
-                    hit = Some(w);
-                    Ok(crate::VisitAction::Stop)
-                }).await?;
+                let hit = if lks.len() < 32 {
+                    lookup(idx).await?
+                } else {
+                    pending.next().await.expect("one write lookup per key")?
+                };
                 match hit {
                     Some(Mw { kind: Wk::PutInline(v), .. }) => slots.push(Some(Ok(v))),
                     Some(Mw { kind: Wk::PutDataRef, start_ts, .. }) => {
@@ -805,6 +818,32 @@ mod tests {
     use super::*;
     use crate::engine::PrimaryStorage;
     use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+    #[tokio::test]
+    async fn batch_snapshot_survives_duplicate_missing_deleted_and_out_of_line_rows() {
+        let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, ..Default::default() };
+        let eng = PrimaryStorage::open(cfg).await.unwrap();
+        let p = PercolatorStorage::new(eng.clone());
+        let keys: Vec<_> = (0u8..48).map(|i| B::from(vec![1, i])).collect();
+        let puts = keys[..40].iter().enumerate().map(|(i,k)| Pm {
+            logical_key: k.clone(),
+            kind: Mk::Put(B::from(vec![i as u8; if i%3==0 { INLINE_MAX+1 } else { 10 }])),
+        }).collect();
+        let a = p.commit_1pc(1, 100, 10, puts).await.unwrap();
+        let b = p.commit_1pc(1, 100, a+1, vec![
+            Pm { logical_key: keys[0].clone(), kind: Mk::Delete },
+            Pm { logical_key: keys[1].clone(), kind: Mk::Put(B::from_static(b"new")) },
+        ]).await.unwrap();
+        eng.flush_memtable().await.unwrap();
+        let batch: Vec<_> = keys.iter().rev().chain(&keys[..4]).cloned().collect();
+        for ts in [a,b] {
+            let actual = p.mvcc_multi_get(1,100,&batch,ts).await.unwrap();
+            assert_eq!(actual.len(), batch.len());
+            for (v,k) in actual.into_iter().zip(&batch) {
+                assert_eq!(v,p.mvcc_get(1,100,k,ts).await.unwrap());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn phase2_in_memory_pessimistic_lock_fifo_wait_deadlock_and_zero_wal() {
         let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1,..Default::default() };

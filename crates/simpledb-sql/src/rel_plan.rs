@@ -144,7 +144,12 @@ pub enum RelPlan {
     UnpartTable { db: String, table: String, alias: String },
     ValuesSelect { sql: String },
     CteRef { cte_name: String, alias: String },
-    ReAlias { input: Box<RelPlan>, alias: String, col_aliases: Vec<String> },
+    ReAlias {
+        input: Box<RelPlan>, alias: String, col_aliases: Vec<String>,
+        /// First qualified output key of a decorrelated scalar aggregate.
+        /// User-authored derived tables can have LIMIT or other cross-group dependencies.
+        scalar_group_key: Option<String>,
+    },
     WithCte { ctes: Vec<(String, Vec<String>, RelPlan)>, body: Box<RelPlan> },
     SetOp {
         op: RelSetOpKind,
@@ -986,7 +991,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
             }
             FactorSource::Unpart { db, table, alias } => RelPlan::UnpartTable { db, table, alias },
             FactorSource::Cte { cte_name, alias } => RelPlan::CteRef { cte_name, alias },
-            FactorSource::Derived { plan, alias, col_aliases } => RelPlan::ReAlias { input: Box::new(plan), alias, col_aliases },
+            FactorSource::Derived { plan, alias, col_aliases } => RelPlan::ReAlias { input: Box::new(plan), alias, col_aliases, scalar_group_key: None },
         };
         factor_plans.push((al_low, p));
     }
