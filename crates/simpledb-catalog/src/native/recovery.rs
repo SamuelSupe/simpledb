@@ -80,7 +80,7 @@ impl Recovery {
                 c.seals = seals;
             }
             RecoveryOp::Grant { node, term } => {
-                if term != at.term || !dir.placements[&META].peers.values().any(|n| *n == node) {
+                if term != at.term || !dir.routes(META).values().any(|n| *n == node) {
                     return Err(DbError::WriterFenced);
                 }
                 if let Some(grant) = self.grant {

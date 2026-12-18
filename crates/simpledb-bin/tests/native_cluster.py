@@ -172,7 +172,11 @@ class Cluster:
         return BoundConnection(self.port(i), self.identity)
 
     def args(self, i):
-        return ["--file", self.file, "--node-id", str(i), "--peer-key", self.key]
+        args = ["--file", self.file, "--node-id", str(i), "--peer-key", self.key]
+        contacts = self.dir / "contacts.json"
+        if contacts.is_file():
+            args.extend(["--contacts", contacts])
+        return args
 
     def status(self, i):
         p = subprocess.run([self.exe, "cluster", "native-status", *self.args(i)],
@@ -180,13 +184,15 @@ class Cluster:
         if p.returncode == 0:
             return json.loads(p.stdout)
 
-    def start(self, i):
+    def start(self, i, joining=False):
         assert i not in self.nodes
         store = self.dir / f"node-{i}"
         cmd = [self.exe, "server", *self.args(i), "--store", store]
         if self.auth:
             cmd += ["--auth",self.auth]
-        if not store.exists():
+        if joining:
+            cmd.append("--join")
+        elif not store.exists():
             cmd.append("--bootstrap")
         if group := os.environ.get("SIMPLEDB_TEST_CGROUP"):
             # Join before exec so helper threads cannot escape the configured limits.

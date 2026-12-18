@@ -1,7 +1,11 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
+use simpledb_catalog::native::membership::{Intent, Request};
 use simpledb_common::{config::TlsConfig, native::ClusterSpec};
-use simpledb_server::native;
+use simpledb_server::native::{
+    self,
+    membership::{Administration, administer},
+};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -19,6 +23,8 @@ enum Command {
         store: PathBuf,
         #[arg(long)]
         bootstrap: bool,
+        #[arg(long, conflicts_with = "bootstrap")]
+        join: bool,
         #[arg(long)]
         internal_bind: Option<SocketAddr>,
         #[arg(long)]
@@ -43,8 +49,23 @@ struct PeerOptions {
     peer_key: PathBuf,
     #[arg(long)]
     peer_tls: Option<PathBuf>,
+    /// JSON list of additional member addresses for discovery after scaling.
+    #[arg(long)]
+    contacts: Option<PathBuf>,
 }
 impl PeerOptions {
+    fn contacts(&self) -> Result<Vec<simpledb_common::native::Node>> {
+        match &self.contacts {
+            Some(file) => Ok(serde_json::from_slice(&fs::read(file)?)?),
+            None => Ok(vec![]),
+        }
+    }
+    fn network(&self) -> Result<(Arc<ClusterSpec>, native::Network)> {
+        let (spec, key, tls) = self.read()?;
+        let net = native::network(&spec, self.node_id, &key, tls.as_ref())?;
+        native::add_contacts(&net, &self.contacts()?, tls.is_some())?;
+        Ok((spec, net))
+    }
     fn read(&self) -> Result<(Arc<ClusterSpec>, Vec<u8>, Option<TlsConfig>)> {
         let spec = Arc::new(ClusterSpec::parse(&fs::read(&self.file)?)?);
         let tls = self
@@ -57,6 +78,52 @@ impl PeerOptions {
         Ok((spec, fs::read(&self.peer_key)?, tls))
     }
 }
+#[derive(Args)]
+struct Operation {
+    #[arg(long)]
+    job_id: uuid::Uuid,
+    #[arg(long)]
+    revision: u64,
+    #[arg(long)]
+    preview: bool,
+}
+impl Operation {
+    fn request(self, intent: Intent) -> Administration {
+        Administration::Submit {
+            request: Request {
+                job: self.job_id,
+                expected: self.revision,
+                intent,
+            },
+            preview: self.preview,
+        }
+    }
+}
+#[derive(Subcommand)]
+enum Membership {
+    Status {
+        #[arg(long)]
+        job_id: Option<uuid::Uuid>,
+    },
+    Join {
+        #[command(flatten)]
+        op: Operation,
+        #[arg(long)]
+        member: PathBuf,
+    },
+    Drain {
+        #[command(flatten)]
+        op: Operation,
+        #[arg(long)]
+        target: u64,
+    },
+    Cancel {
+        #[arg(long)]
+        job_id: uuid::Uuid,
+        #[arg(long)]
+        revision: u64,
+    },
+}
 #[derive(Subcommand)]
 enum ClusterOp {
     ValidateNative {
@@ -64,6 +131,12 @@ enum ClusterOp {
         file: PathBuf,
     },
     NativeStatus(PeerOptions),
+    Membership {
+        #[command(flatten)]
+        peer: PeerOptions,
+        #[command(subcommand)]
+        action: Membership,
+    },
     /// Replay the source HEAD and check every object without changing anything.
     InspectArchive {
         #[arg(long)]
@@ -111,6 +184,21 @@ async fn run() -> Result<()> {
     match Native::parse().command {
         Command::Cluster { operation } => {
             let out = match operation {
+                ClusterOp::Membership { peer, action } => {
+                    let (_, net) = peer.network()?;
+                    let cmd = match action {
+                        Membership::Status { job_id } => Administration::Status(job_id),
+                        Membership::Join { op, member } => {
+                            op.request(Intent::Join(serde_json::from_slice(&fs::read(member)?)?))
+                        }
+                        Membership::Drain { op, target } => op.request(Intent::Drain(target)),
+                        Membership::Cancel { job_id, revision } => Administration::Cancel {
+                            job: job_id,
+                            revision,
+                        },
+                    };
+                    serde_json::to_value(administer(&net, cmd).await?)?
+                }
                 ClusterOp::ValidateNative { file } => {
                     ClusterSpec::parse(&fs::read(file)?)?.summary()
                 }
@@ -138,8 +226,7 @@ async fn run() -> Result<()> {
                     job_id,
                     timeout_secs,
                 } => {
-                    let (spec, key, tls) = peer.read()?;
-                    let net = native::network(&spec, peer.node_id, &key, tls.as_ref())?;
+                    let (spec, net) = peer.network()?;
                     serde_json::to_value(
                         native::retire_native(
                             spec,
@@ -151,8 +238,7 @@ async fn run() -> Result<()> {
                     )?
                 }
                 ClusterOp::NativeStatus(peer) => {
-                    let (spec, key, tls) = peer.read()?;
-                    let net = native::network(&spec, peer.node_id, &key, tls.as_ref())?;
+                    let (_, net) = peer.network()?;
                     serde_json::to_value(native::inspect(&net, peer.node_id).await?)?
                 }
             };
@@ -162,6 +248,7 @@ async fn run() -> Result<()> {
             peer,
             store,
             bootstrap,
+            join,
             internal_bind,
             sql_bind,
             sql_tls,
@@ -179,7 +266,7 @@ async fn run() -> Result<()> {
                 .map(|b| serde_json::from_slice(&b))
                 .transpose()?
                 .unwrap_or_default();
-            let service = native::start(native::Options {
+            let opts = native::Options {
                 spec,
                 node: peer.node_id,
                 dir: store,
@@ -187,8 +274,12 @@ async fn run() -> Result<()> {
                 internal_bind,
                 key,
                 tls,
-            })
-            .await?;
+            };
+            let service = if join {
+                native::join(opts, &peer.contacts()?).await?
+            } else {
+                native::start(opts).await?
+            };
             tracing::info!(node = peer.node_id, "native internal listener started");
             let mut sql =
                 simpledb_router::native::http::start(&service, sql_bind, public_tls, auth).await?;

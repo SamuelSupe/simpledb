@@ -179,6 +179,16 @@ impl DataMachine {
     pub fn group(&self) -> &Group {
         &self.group
     }
+    pub fn resident_bytes(&self) -> u64 {
+        self.active
+            .read()
+            .core
+            .state
+            .read()
+            .all_mems()
+            .map(|m| m.approx_size() as u64)
+            .sum()
+    }
     pub fn accepts_writes(&self, bytes: u64) -> bool {
         let a = self.active.read();
         let physical = a

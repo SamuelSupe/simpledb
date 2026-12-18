@@ -41,6 +41,9 @@ pub struct Job {
 pub enum Command {
     Reserve(Request),
     Drain(Uuid),
+    /// Evidence is reacquisition of the same store's exclusive lock.
+    /// Never submitted on the basis of silence or elapsed time.
+    Exited(Uuid),
     Protect {
         instance: Uuid,
         floor: u64,
@@ -351,6 +354,19 @@ impl Admission {
                     r.limits.id,
                 )?))
             }
+            Command::Exited(i) => {
+                if i.is_nil() {
+                    return Err(DbError::WriterFenced);
+                }
+                // With no floor no snapshot could have opened. Remember the
+                // tombstone anyway to reject a delayed Protect from this owner.
+                if !self.floors.contains_key(&i) {
+                    self.revoked.insert(i);
+                } else {
+                    self.drained.insert(i);
+                }
+                Ok(Reply::Acknowledged)
+            }
             Command::Drain(i) => {
                 if !self.floors.contains_key(&i)
                     || self.readers.values().any(|(owner, _)| *owner == i)
@@ -406,7 +422,10 @@ impl Admission {
                         Err(DbError::WriterFenced)
                     };
                 }
-                if job.is_nil() || self.current.is_some() {
+                if job.is_nil()
+                    || self.current.is_some()
+                    || (dir.fleet.changing().is_some() && !matches!(change, Change::Revoke(_)))
+                {
                     return Err(busy());
                 }
                 let operation = match &change {
@@ -476,10 +495,7 @@ impl Admission {
                         Operation::Garbage { through: *through }
                     }
                     Change::Revoke(instance) => {
-                        if !self.floors.contains_key(instance)
-                            || !self.drained.contains(instance)
-                            || self.readers.values().any(|(i, _)| i == instance)
-                        {
+                        if !self.floors.contains_key(instance) || !self.drained.contains(instance) {
                             return Err(busy());
                         }
                         Operation::Revoke {
@@ -596,6 +612,7 @@ impl Admission {
                             self.drained.remove(i);
                             self.revoked.insert(*i);
                             self.floors.remove(i);
+                            self.readers.retain(|_, (owner, _)| owner != i);
                         }
                         Change::Collect { through, .. } if d.commit => self.gc = *through,
                         _ => {}

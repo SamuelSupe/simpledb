@@ -91,6 +91,23 @@ impl Network {
     pub fn local(&self) -> u64 {
         self.0.local
     }
+    /// Publish the complete set. In particular old peer IDs must stop routing
+    /// as soon as removal is applied, even if a host remains in other groups.
+    pub fn install(&self, nodes: BTreeMap<u64, String>, routes: BTreeMap<(u64, u64), u64>) {
+        *self.0.directory.write() = nodes;
+        *self.0.routes.write() = routes;
+    }
+    pub fn targets(&self, group: u64) -> Vec<u64> {
+        self.0
+            .routes
+            .read()
+            .range((group, 0)..=(group, u64::MAX))
+            .map(|(_, id)| *id)
+            .collect()
+    }
+    pub fn nodes(&self) -> Vec<u64> {
+        self.0.directory.read().keys().copied().collect()
+    }
     pub fn set_node(&self, node: u64, url: String) {
         self.0.directory.write().insert(node, url);
     }

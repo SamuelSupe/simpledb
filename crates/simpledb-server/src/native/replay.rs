@@ -286,9 +286,16 @@ impl Cluster {
         if !base.base || base.owner != r.owner || base.sequence > proof.sequence {
             return Err(DbError::WriterFenced);
         }
+        // Take this fence *after* loading the published base. A new learner
+        // starts at a base no older than an already admitted compaction. We
+        // retain its suffix until it joins the committed configuration.
+        let pinned = self.directory().await?.fleet.changing().map(|m| m.group);
         let mut count = 0;
         for peer in self.net.peers() {
             let st = peer.status();
+            if pinned == Some(st.group) {
+                continue;
+            }
             let p = base.pieces.get(&st.group).ok_or(DbError::WriterFenced)?;
             if st.snapshot >= p.position.index || st.applied < p.position.index {
                 continue;

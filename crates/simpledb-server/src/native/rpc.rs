@@ -22,6 +22,17 @@ const MAX: usize = (36 << 20) + 64;
 pub(super) enum Call {
     Info,
     Retire(uuid::Uuid),
+    Admin(membership::Administration),
+    Handoff {
+        group: u64,
+        job: uuid::Uuid,
+        revision: u64,
+    },
+    Quiesce {
+        job: uuid::Uuid,
+        resume: bool,
+    },
+    Configuration(u64, simpledb_common::native::Position),
     Query(MetaQuery),
     Time(Demand),
     Change(MetaCommand),
@@ -32,13 +43,22 @@ impl Call {
     fn mutates(&self) -> bool {
         matches!(
             self,
-            Self::Change(_) | Self::DataWrite(..) | Self::Retire(_)
+            Self::Change(_)
+                | Self::DataWrite(..)
+                | Self::Retire(_)
+                | Self::Admin(_)
+                | Self::Handoff { .. }
+                | Self::Quiesce { .. }
         )
     }
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
     Info(Box<Info>),
+    Admin(Box<membership::Report>),
+    Handoff(simpledb_catalog::native::membership::Evidence),
+    Quiesced(uuid::Uuid),
+    Configuration(Vec<u8>),
     Meta(MetaReply),
     Redirect(u64),
     Time(simpledb_tso::native::Ticket),
@@ -47,6 +67,12 @@ pub(super) enum Reply {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Info {
     pub node: u64,
+    pub store_id: uuid::Uuid,
+    pub instance: uuid::Uuid,
+    pub revision: u64,
+    pub available: u64,
+    pub bytes: BTreeMap<u64, u64>,
+    pub scheduler_blocked: Option<String>,
     pub identity: simpledb_common::native::Identity,
     pub groups: Vec<Status>,
     pub baseline: Baseline,
@@ -66,6 +92,9 @@ pub(super) struct Dispatch {
     permits: Semaphore,
 }
 impl Dispatch {
+    pub(super) fn invalidate(&self) {
+        self.hints.write().clear();
+    }
     pub fn new() -> Self {
         Self {
             hints: Default::default(),
@@ -134,7 +163,17 @@ impl Cluster {
     }
     pub fn info(&self) -> Info {
         let groups = self.net.peers().iter().map(|p| p.status()).collect();
+        let mut bytes = self.data.sizes();
+        if let Some(p) = &self._meta_pool {
+            bytes.insert(META, p.journal().bytes());
+        }
         Info {
+            store_id: self.member.store_id,
+            instance: self.clock.instance(),
+            available: fs2::available_space(&self.volume.path).unwrap_or_default(),
+            bytes,
+            revision: self.topology.revision(),
+            scheduler_blocked: self.topology.blocked.read().clone(),
             streams: self.data.cursors(),
             node: self.net.local(),
             identity: self.spec.identity,
@@ -145,7 +184,9 @@ impl Cluster {
             pipelines: self.data.pipelines(),
             clock: self.clock_stats(),
             objects: self.data.objects(),
-            sql_ready: self.sql_ready.load(std::sync::atomic::Ordering::Acquire),
+            sql_ready: self.accepts_sql()
+                && self.sql_ready.load(std::sync::atomic::Ordering::Acquire)
+                && !matches!(self.meta.query(&MetaQuery::Recovery),Ok(MetaReply::Recovery(r)) if r.retirement.is_some()),
             recovery: if let Ok(MetaReply::Recovery(r)) = self.meta.query(&MetaQuery::Recovery) {
                 Some(*r)
             } else {
@@ -170,7 +211,13 @@ impl Cluster {
         if matches!(cmd, Call::Info) {
             return Ok(Reply::Info(Box::new(self.info())));
         }
+        if let Call::Quiesce { job, resume } = cmd {
+            return Ok(Reply::Quiesced(
+                Box::pin(self.quiesce(*job, *resume)).await?,
+            ));
+        }
         let id = match cmd {
+            Call::Handoff { group, .. } | Call::Configuration(group, _) => *group,
             Call::DataRead(id, _) | Call::DataWrite(id, _) => *id,
             _ => META,
         };
@@ -184,13 +231,20 @@ impl Cluster {
             ));
         }
         match cmd {
-            Call::Info => unreachable!(),
+            Call::Info | Call::Quiesce { .. } => unreachable!(),
+            Call::Admin(req) => Ok(Reply::Admin(Box::new(Box::pin(self.admin(req)).await?))),
+            Call::Handoff { job, revision, .. } => Ok(Reply::Handoff(
+                Box::pin(self.handoff(&peer, *job, *revision)).await?,
+            )),
             Call::Retire(job) => Ok(Reply::Meta(Box::pin(self.begin_retirement(*job)).await?)),
             Call::Time(d) => Ok(Reply::Time(self.clock.request(*d).await?)),
             Call::DataRead(_, q) => Ok(Reply::Data(self.local_read(id, &peer, q).await?)),
             Call::DataWrite(_, action) => Ok(Reply::Data(
                 self.local_write(id, &peer, action.clone()).await?,
             )),
+            Call::Configuration(_, at) => {
+                Ok(Reply::Configuration(peer.configuration_at(*at).await?))
+            }
             Call::Query(q) => {
                 let at = peer.read_index().await?;
                 let result = self.meta.query(q)?;
@@ -206,17 +260,19 @@ impl Cluster {
         }
     }
     pub(super) async fn route(&self, group: u64, cmd: &Call) -> DbResult<Reply> {
-        let g = self
-            .spec
-            .groups()
-            .find(|g| g.id == group)
-            .ok_or_else(|| crate::sem_err("unknown group"))?;
         let leader = self
             .net
             .peer(group)
             .and_then(|p| self.net.node(group, p.status().leader))
             .or_else(|| self.dispatch.hints.read().get(&group).copied());
-        let mut targets = g.voters.to_vec();
+        let mut targets = self.net.targets(group);
+        if group == META {
+            // A non-voter may only have an old seed list. Any still known
+            // server can redirect it to the latest leader.
+            let mut others = self.net.nodes();
+            others.retain(|n| !targets.contains(n));
+            targets.extend(others);
+        }
         targets.reverse();
         if let Some(n) = leader {
             targets.push(n);

@@ -111,6 +111,9 @@ impl Data {
             store,
         })
     }
+    pub(super) fn unmount(&self, id: u64) {
+        self.slots.write().remove(&id);
+    }
     fn local(&self, id: u64) -> DbResult<Arc<Slot>> {
         self.slots
             .read()
@@ -131,6 +134,32 @@ impl Data {
     pub fn sync_stats(&self) -> Option<simpledb_consensus::SyncStats> {
         self.pool.get().map(|p| p.journal().sync_stats())
     }
+    pub(super) fn sizes(&self) -> BTreeMap<u64, u64> {
+        // The engine shares files across groups. Use the whole lane as a
+        // conservative bound on a group's uncompacted suffix when reserving.
+        let log = self.pool.get().map_or(0, |p| p.journal().bytes());
+        self.slots
+            .read()
+            .iter()
+            .map(|(&g, s)| {
+                let f = s.machine.cursor();
+                let live = s
+                    .machine
+                    .objects()
+                    .iter()
+                    .fold(0u64, |a, o| a.saturating_add(o.bytes));
+                (
+                    g,
+                    live.saturating_add(log)
+                        .saturating_add(f.debt)
+                        .saturating_add(f.prewrite_bytes)
+                        .saturating_add(f.staged_ddl_bytes)
+                        .saturating_add(s.machine.resident_bytes())
+                        .saturating_add(1 << 20),
+                )
+            })
+            .collect()
+    }
     pub fn cursors(&self) -> BTreeMap<u64, Frontier> {
         self.slots
             .read()
@@ -141,6 +170,10 @@ impl Data {
 }
 impl Cluster {
     pub fn local_machine(&self, id: u64) -> DbResult<Arc<DataMachine>> {
+        let s = self.net.peer(id).ok_or(DbError::WriterFenced)?.status();
+        if !s.voters.contains(&s.peer) || s.fault.is_some() {
+            return Err(DbError::WriterFenced);
+        }
         Ok(self.data.local(id)?.machine.clone())
     }
     pub(super) async fn local_write(
@@ -441,7 +474,7 @@ impl Cluster {
             _ => Err(crate::cor_err("unexpected data write reply")),
         }
     }
-    async fn mount(&self, g: &Group) -> DbResult<()> {
+    pub(super) async fn mount(&self, g: &Group, peer_id: u64) -> DbResult<()> {
         let id = g.id;
         let pool = self
             .data
@@ -463,21 +496,10 @@ impl Cluster {
         let rep = Replica {
             identity: self.spec.identity,
             group: g.clone(),
-            peer: self.net.local(),
-            learner: false,
+            peer: peer_id,
+            learner: !g.voters.contains(&peer_id),
         };
-        if !self.volume.exists(id) {
-            restore::seed_replica(&self.backup.repo, pool, &rep, machine.as_ref()).await?;
-        }
-        let peer = pool
-            .start(
-                rep,
-                !self.volume.exists(id),
-                machine.clone(),
-                self.baseline.settings(),
-            )
-            .await?;
-        self.volume.bind(id)?;
+        let peer = self.open_replica(pool, rep, machine.clone()).await?;
         self.net.attach(g, peer.clone())?;
         self.data.slots.write().insert(
             id,
@@ -529,40 +551,9 @@ impl Cluster {
     }
 
     pub(super) async fn serve_streams(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let provisioned = self
-            .spec
-            .groups()
-            .filter(|g| g.id != META && g.voters.contains(&self.net.local()))
-            .collect::<Vec<_>>();
         let mut tick = crate::skip_interval(Duration::from_millis(200));
-        let mut authorized = false;
         loop {
             tokio::select! {_=crate::tls::wait_shutdown(&mut shutdown)=>break,_=tick.tick()=>{}}
-            // An already bound stream starts independently of M. Only a new disk needs
-            // a linearizable authorization from the initialized bootstrap directory.
-            let mut missing = false;
-            for group in &provisioned {
-                if self.net.peer(group.id).is_some() {
-                    continue;
-                }
-                if !self.volume.exists(group.id) && !authorized {
-                    missing = true;
-                    continue;
-                }
-                if let Err(e) = self.mount(group).await {
-                    tracing::error!(group=group.id,%e,"stream could not mount");
-                }
-            }
-            if missing
-                && !authorized
-                && let Ok(layout) = self.directory().await
-            {
-                authorized = provisioned.iter().all(|g| {
-                    layout.placements.get(&g.id).is_some_and(|p| {
-                        p.group == *g && p.peers.get(&self.net.local()) == Some(&self.net.local())
-                    })
-                });
-            }
             for (id, cursor) in self.data.cursors() {
                 let Some(peer) = self.net.peer(id).filter(|p| p.status().is_leader()) else {
                     continue;

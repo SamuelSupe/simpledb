@@ -101,7 +101,9 @@ impl TxnRouter {
         let id = p.id;
         let deadline = tokio::time::Instant::now() + budget;
         // A network cancellation does not cancel a dispatched primary decision.
+        let ownership = c.track_commit()?;
         let task = tokio::spawn(async move {
+            let commit_guard = ownership;
             let v = match c.commit_internal(&p, ops).await {
                 Ok(v) => v,
                 Err(DbError::CommitOutcomeUnknown(_)) => {
@@ -132,7 +134,9 @@ impl TxnRouter {
             };
             if p.protocol == Protocol::Async {
                 let (cluster, decision) = (c.clone(), v.clone());
+                let retained = commit_guard.clone();
                 tokio::spawn(async move {
+                    let _guard = retained;
                     if let Err(e) = cluster.complete_secondaries(&decision).await {
                         tracing::debug!(%e, tx=%decision.plan.id, "secondary repair pending");
                     }

@@ -332,8 +332,8 @@ pub async fn retire_native(
                 }
             }
             if !requested {
-                for n in &spec.nodes {
-                    match rpc::remote(net, n.id, &rpc::Call::Retire(job)).await {
+                for n in net.nodes() {
+                    match rpc::remote(net, n, &rpc::Call::Retire(job)).await {
                         Ok(Ok(rpc::Reply::Meta(MetaReply::Recovery(r))))
                             if r.retirement == Some(job) =>
                         {

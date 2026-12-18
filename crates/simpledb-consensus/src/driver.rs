@@ -16,12 +16,13 @@ type Reply = oneshot::Sender<DbResult<Receipt>>;
 enum Action {
     Fence,
     Propose(Vec<u8>),
-    Change(ConfChangeV2),
+    Change(ConfChangeV2, Option<(u64, u64)>),
     Read,
-    Transfer(u64),
+    Transfer(u64, Option<(u64, u64)>),
     Checkpoint,
     Archived(Position, Vec<u8>),
     Capture,
+    ConfigAt(Position),
     Campaign,
 }
 enum Event {
@@ -77,6 +78,7 @@ struct Driver {
     applied: u64,
     applied_term: u64,
     last_config: u64,
+    configs: BTreeMap<u64, raft::eraftpb::ConfState>,
 }
 
 fn busy(reason: impl Into<String>) -> DbError {
@@ -175,6 +177,7 @@ impl Peer {
             outbound: Arc::new(Semaphore::new(96 << 20)),
         });
         let mut driver = Driver {
+            configs: BTreeMap::from([(applied, node.raft.prs().conf().to_conf_state())]),
             node,
             spec,
             machine,
@@ -247,10 +250,10 @@ impl Peer {
         let size = match &cmd {
             Action::Archived(_, b) => b.len().min(self.0.settings.max_bytes),
             Action::Propose(b) => b.len(),
-            Action::Change(c) => c.compute_size().max(1) as usize,
+            Action::Change(c, _) => c.compute_size().max(1) as usize,
             _ => 1,
         };
-        let mutation = matches!(cmd, Action::Fence | Action::Propose(_) | Action::Change(_));
+        let mutation = matches!(cmd, Action::Fence | Action::Propose(_) | Action::Change(..));
         if size == 0 || size > self.0.settings.max_bytes {
             return Err(DbError::SemanticError("invalid Raft command size".into()));
         }
@@ -314,8 +317,21 @@ impl Peer {
     pub async fn read_index(&self) -> DbResult<Position> {
         self.call(Action::Read).await.map(|r| r.position)
     }
+    /// Return the exact historical membership matching an archived state image.
+    /// A Raft snapshot for that index predates a new learner and cannot simply
+    /// have the current voters grafted onto it.
+    pub async fn configuration_at(&self, at: Position) -> DbResult<Vec<u8>> {
+        self.call(Action::ConfigAt(at)).await.map(|r| r.result)
+    }
     pub async fn change(&self, c: ConfChangeV2) -> DbResult<Position> {
-        self.call(Action::Change(c)).await.map(|r| r.position)
+        self.call(Action::Change(c, None)).await.map(|r| r.position)
+    }
+    /// The queued change must still refer to exactly the inspected term and
+    /// configuration, even if a cancellation has restored the same voter set.
+    pub async fn change_if(&self, c: ConfChangeV2, seen: &Status) -> DbResult<Position> {
+        self.call(Action::Change(c, Some((seen.term, seen.config_index))))
+            .await
+            .map(|r| r.position)
     }
     /// The caller obtains both the descriptor and digest from an accepted M
     /// publication. Validate bytes before entering the Raft driver's event loop.
@@ -368,7 +384,12 @@ impl Peer {
         self.call(Action::Capture).await
     }
     pub async fn transfer(&self, to: u64) -> DbResult<()> {
-        self.call(Action::Transfer(to)).await.map(|_| ())
+        self.call(Action::Transfer(to, None)).await.map(|_| ())
+    }
+    pub async fn transfer_if(&self, to: u64, seen: &Status) -> DbResult<()> {
+        self.call(Action::Transfer(to, Some((seen.term, seen.config_index))))
+            .await
+            .map(|_| ())
     }
     pub async fn campaign(&self) -> DbResult<()> {
         self.call(Action::Campaign).await.map(|_| ())
@@ -401,6 +422,7 @@ impl Driver {
             committed: r.raft_log.committed,
             stable: self.node.store().last_index().unwrap_or_default(),
             snapshot: self.node.store().base,
+            config_index: self.last_config,
             voters: conf.take_voters(),
             outgoing: conf.take_voters_outgoing(),
             learners: conf.take_learners(),
@@ -481,6 +503,10 @@ impl Driver {
                 Vec::new()
             }
         };
+        if e.get_entry_type() != EntryType::EntryNormal {
+            self.configs
+                .insert(e.index, self.node.raft.prs().conf().to_conf_state());
+        }
         self.applied = e.index;
         self.applied_term = e.term;
         self.node.advance_apply_to(e.index);
@@ -520,6 +546,8 @@ impl Driver {
                     .restore(self.at(md.index, md.term), snap.get_data())
                     .await?;
                 self.node.mut_store().installed(snap);
+                self.configs.clear();
+                self.configs.insert(md.index, md.get_conf_state().clone());
                 self.last_config = md.index;
                 self.applied = md.index;
                 self.applied_term = md.term;
@@ -608,6 +636,10 @@ impl Driver {
         snap.set_data(data.into());
         let hs = self.node.raft.hard_state();
         self.node.mut_store().checkpoint(snap, hs).await?;
+        // checkpoint_at does not compact across a later change.
+        self.configs.clear();
+        self.configs
+            .insert(at.index, self.node.raft.prs().conf().to_conf_state());
         Ok(receipt)
     }
 
@@ -664,6 +696,24 @@ impl Driver {
                 "group {} leader {}",
                 self.spec.group.id, self.node.raft.leader_id
             ))),
+            Action::ConfigAt(at) => {
+                if at.group != self.spec.group.uuid
+                    || at.index == 0
+                    || at.index > self.applied
+                    || self.node.store().term(at.index).ok() != Some(at.term)
+                {
+                    Err(busy("checkpoint outside the local committed log"))
+                } else if let Some((_, cfg)) = self.configs.range(..=at.index).next_back() {
+                    cfg.write_to_bytes()
+                        .map(|result| Receipt {
+                            position: at,
+                            result,
+                        })
+                        .map_err(fault)
+                } else {
+                    Err(busy("no matching historical configuration"))
+                }
+            }
             Action::Capture => {
                 let mut receipt = self.receipt();
                 match self.machine.backup(receipt.position).await {
@@ -675,7 +725,12 @@ impl Driver {
                     Err(e) => Err(e),
                 }
             }
-            Action::Transfer(to) => {
+            Action::Transfer(_, Some(seen)) | Action::Change(_, Some(seen))
+                if seen != (self.node.raft.term, self.last_config) =>
+            {
+                Err(busy("configuration guard expired"))
+            }
+            Action::Transfer(to, _) => {
                 if self
                     .node
                     .raft
@@ -726,17 +781,17 @@ impl Driver {
             }
             Action::Read => Err(busy("too many pending raft reads")),
             _ if self.pending.len() >= max => Err(busy("too many pending raft proposals")),
-            Action::Change(_) if self.node.raft.has_pending_conf() => {
+            Action::Change(..) if self.node.raft.has_pending_conf() => {
                 Err(busy("membership transition pending"))
             }
-            Action::Change(ref c) if let Err(e) = self.check_change(c) => Err(e),
-            Action::Fence | Action::Propose(_) | Action::Change(_) => {
+            Action::Change(ref c, _) if let Err(e) = self.check_change(c) => Err(e),
+            Action::Fence | Action::Propose(_) | Action::Change(..) => {
                 let index = self.node.raft.raft_log.last_index() + 1;
                 let token = Uuid::new_v4().as_bytes().to_vec();
                 let r = match cmd {
                     Action::Fence => self.node.propose(token.clone(), Vec::new()),
                     Action::Propose(data) => self.node.propose(token.clone(), data),
-                    Action::Change(cc) => self.node.propose_conf_change(token.clone(), cc),
+                    Action::Change(cc, _) => self.node.propose_conf_change(token.clone(), cc),
                     _ => unreachable!(),
                 };
                 if r.is_ok() && self.node.raft.raft_log.last_index() == index {

@@ -57,6 +57,7 @@ pub struct Status {
     pub applied: u64,
     pub stable: u64,
     pub snapshot: u64,
+    pub config_index: u64,
     pub voters: Vec<u64>,
     pub outgoing: Vec<u64>,
     pub learners: Vec<u64>,

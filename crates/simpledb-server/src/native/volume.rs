@@ -19,6 +19,8 @@ struct Binding {
     digest: [u8; 32],
     /// After a log has once been attached, its future absence means loss of the disk.
     bound: BTreeSet<u64>,
+    #[serde(default)]
+    instances: BTreeSet<Uuid>,
 }
 pub(super) struct Volume {
     pub path: PathBuf,
@@ -30,9 +32,18 @@ fn bad(s: impl std::fmt::Display) -> DbError {
     DbError::Storage(format!("native volume: {s}"))
 }
 impl Volume {
+    #[cfg(test)]
     pub fn open(spec: &ClusterSpec, node: u64, path: &Path, bootstrap: bool) -> DbResult<Self> {
+        Self::open_as(spec, spec.node(node)?, path, bootstrap)
+    }
+    pub fn open_as(
+        spec: &ClusterSpec,
+        n: &simpledb_common::native::Node,
+        path: &Path,
+        bootstrap: bool,
+    ) -> DbResult<Self> {
+        let node = n.id;
         validate_store_path(path)?;
-        let n = spec.node(node)?;
         if bootstrap {
             fs::create_dir_all(path).map_err(bad)?;
         }
@@ -47,6 +58,7 @@ impl Volume {
             store: n.store_id,
             digest: spec.digest(),
             bound: BTreeSet::new(),
+            instances: Default::default(),
         };
         let stamp = path.join("store.json");
         let new = !stamp.try_exists().map_err(bad)?;
@@ -70,6 +82,7 @@ impl Volume {
             let found: Binding =
                 serde_json::from_slice(&fs::read(&stamp).map_err(bad)?).map_err(bad)?;
             expected.bound = found.bound.clone();
+            expected.instances = found.instances.clone();
             if expected != found {
                 return Err(bad("wrong cluster, manifest, node or store"));
             }
@@ -101,6 +114,76 @@ impl Volume {
         file.sync_all().map_err(bad)?;
         fs::rename(tmp, self.path.join("store.json")).map_err(bad)?;
         self.dir.sync_all().map_err(bad)
+    }
+    /// A routing hint and list of already authorized local peer identities.
+    /// It never grants permission to change a configuration.
+    pub fn cached(
+        spec: &ClusterSpec,
+        path: &Path,
+    ) -> DbResult<Option<simpledb_catalog::native::Directory>> {
+        use sha2::{Digest, Sha256};
+        let file = path.join("membership.bin");
+        if !file.try_exists().map_err(bad)? {
+            return Ok(None);
+        }
+        if !file.symlink_metadata().map_err(bad)?.is_file() {
+            return Err(bad("invalid membership file"));
+        }
+        let data = fs::read(file).map_err(bad)?;
+        if data.len() < 32 || Sha256::digest(&data[32..])[..] != data[..32] {
+            return Err(bad("damaged membership hint"));
+        }
+        let d: simpledb_catalog::native::Directory =
+            bincode::deserialize(&data[32..]).map_err(bad)?;
+        d.validate(spec)?;
+        Ok(Some(d))
+    }
+    pub fn remember(&self, d: &simpledb_catalog::native::Directory) -> DbResult<()> {
+        use sha2::{Digest, Sha256};
+        let bytes = bincode::serialize(d).map_err(bad)?;
+        let path = self.path.join("membership.pending");
+        if path.try_exists().map_err(bad)? {
+            fs::remove_file(&path).map_err(bad)?;
+        }
+        let mut file = File::create_new(&path).map_err(bad)?;
+        file.write_all(&Sha256::digest(&bytes)).map_err(bad)?;
+        file.write_all(&bytes).map_err(bad)?;
+        file.sync_all().map_err(bad)?;
+        fs::rename(path, self.path.join("membership.bin")).map_err(bad)?;
+        self.dir.sync_all().map_err(bad)
+    }
+    pub fn track(&self, id: Uuid) -> DbResult<()> {
+        self.update_instances(None, Some(id))
+    }
+    pub fn forget(&self, id: Uuid) -> DbResult<()> {
+        self.update_instances(Some(id), None)
+    }
+    pub fn rotate(&self, old: Uuid, next: Uuid) -> DbResult<()> {
+        self.update_instances(Some(old), Some(next))
+    }
+    pub fn previous(&self, current: Uuid) -> Vec<Uuid> {
+        self.binding
+            .lock()
+            .instances
+            .iter()
+            .copied()
+            .filter(|v| *v != current)
+            .collect()
+    }
+    fn update_instances(&self, old: Option<Uuid>, next: Option<Uuid>) -> DbResult<()> {
+        let mut state = self.binding.lock();
+        let before = state.instances.clone();
+        if let Some(old) = old {
+            state.instances.remove(&old);
+        }
+        if let Some(next) = next {
+            state.instances.insert(next);
+        }
+        if let Err(e) = self.write(&state) {
+            state.instances = before;
+            return Err(e);
+        }
+        Ok(())
     }
     pub fn exists(&self, id: u64) -> bool {
         self.binding.lock().bound.contains(&id)

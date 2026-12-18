@@ -105,7 +105,7 @@ async fn gate(
     let path = req.uri().path();
     if req.method() == Method::GET && path == "/v1/ready" {
         let check = tokio::time::timeout(Duration::from_secs(2), store.tx.cluster.recovery()).await;
-        if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && r.active.is_some() && r.ready.is_some())
+        if !matches!(check, Ok(Ok(ref r)) if r.retirement.is_none() && store.tx.cluster.accepts_sql() && r.active.is_some() && r.ready.is_some())
         {
             return identify(StatusCode::SERVICE_UNAVAILABLE.into_response(), id);
         }
@@ -154,6 +154,17 @@ async fn gate(
             "message":"Reconnect and bind the current cluster identity","retryable":false}})),
             )
                 .into_response(),
+            id,
+        );
+    }
+    if !store.tx.cluster.accepts_sql()
+        && !matches!(
+            path,
+            "/v1/tx/commit" | "/v1/tx/rollback" | "/v1/recovery/lookup"
+        )
+    {
+        return identify(
+            ApiError(DbError::ServerBusy("node draining".into())).into_response(),
             id,
         );
     }
@@ -224,7 +235,7 @@ pub async fn start(
     auth: AuthConfig,
 ) -> DbResult<JoinHandle<DbResult<()>>> {
     let c = service.cluster.clone();
-    let n = c.spec.node(c.net.local())?;
+    let n = &c.member;
     let url = reqwest::Url::parse(&n.sql).map_err(|e| DbError::SemanticError(e.to_string()))?;
     let accept = tls_cfg.as_ref().map(tls::build_tls_acceptor).transpose()?;
     if (url.scheme() == "https") != accept.is_some() {

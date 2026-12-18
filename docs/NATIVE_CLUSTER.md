@@ -271,3 +271,61 @@ python3 crates/simpledb-bin/tests/native_restore.py "$BINARY" --clients "$CLIENT
 - 断开前两笔已确认写入和历史版本均可恢复。断开后同一条跨组更新在 Balanced 收到成功，在 Strict 仅内部应用。测试强杀源端并移除自有卷、旧清单与通信密钥，再仅凭归档和新部署参数恢复。恢复竞争每次只有一个作业成功，原作业重试产生相同报告。
 - 两种计划退役均在 S3 暂停时拿不到凭证。恢复后中止管理工具，同一个作业 ID 续查成功。所有四种场景中，五套 SDK 均拒绝旧绑定写入，新建会话查回原始结果且不推进新代水位。新代同名键可独立提交，DDL 和再次冷启动后的状态均核对通过。
 - 独立的 SST 演练破坏源对象，确认失败时仍未封定。修复后复制并校验，随后再破坏源 SST，新代仍可读取基线和增量。Strict 中未决定的预写未生效，原键可重新写入。另测了预留上界与封定竞争、旧发布者拒写、错误所有者和归档清单损坏。
+
+## 在线扩缩容
+
+建群清单固定集群身份和初始组 UUID。上线后的成员、运行状态与作业以 M 的提交记录为准。各节点在自己的持久卷保存带校验的 `membership.bin`，用于重启寻址和打开已授权的本地组。**不要修改原清单来扩容，不要复制原盘来创建新副本。** 所有管理操作走内部认证链路。下例使用 Bash，`PEER` 由一台仍在役的节点代为联系集群，远程部署还需提供 `--peer-tls`。
+
+```sh
+PEER=(--file "$FILE" --node-id "$SPONSOR" --peer-key "$KEY")
+simpledb cluster membership "${PEER[@]}" status
+```
+
+从 `directory.fleet.revision` 读取 `REV`。操作号 `JOB` 为本次新生成的 UUID。新节点描述 `MEMBER` 是与建群清单 `nodes` 中单个元素同结构的 JSON 对象，使用新的节点 ID、卷 UUID、主机标识和两个可达地址。初始地址已下线时，在 `PEER` 以及新节点命令中加 `--contacts "$CONTACTS"`，文件为最新节点描述的 JSON 数组。地址只用于发现，不改变投票权。
+
+```sh
+simpledb cluster membership "${PEER[@]}" join --job-id "$JOB" --revision "$REV" --member "$MEMBER" --preview
+simpledb cluster membership "${PEER[@]}" join --job-id "$JOB" --revision "$REV" --member "$MEMBER"
+simpledb server --join --file "$FILE" --node-id "$NEW_NODE" --peer-key "$KEY" --store "$NEW_STORE"
+```
+
+注册提交后才在新机器启动最后一条命令。首次加入用空卷，已持有 `store.json` 和有效成员缓存时按原盘重启。新进程先通过 SQL 就绪检查，再逐组承接数据副本。扩容不增加 M 或 D 的稳定票数。作业属于 M，管理客户端退出不影响执行。用同一个操作号和原参数可重查结果，改参复用被拒绝。缓存过期时先查询当前作业和版本。
+
+```sh
+simpledb cluster membership "${PEER[@]}" status --job-id "$JOB"
+simpledb cluster membership "${PEER[@]}" drain --target "$OLD_NODE" --job-id "$DRAIN" --revision "$LATEST" --preview
+simpledb cluster membership "${PEER[@]}" drain --target "$OLD_NODE" --job-id "$DRAIN" --revision "$LATEST"
+simpledb cluster membership "${PEER[@]}" status --job-id "$DRAIN"
+```
+
+- `DRAIN` 使用另一 UUID，`LATEST` 为执行前重新读取的布局版本。预览列出组、原始和目标 peer、主机、预计字节、AZ 数及目标预留。实际执行重新校验。三个独立主机是硬约束。按整批操作预留，容量估计保守地为每个 D 计入共享日志文件体积、数据、在途写和安全余量。
+- `blocked` 是当前 Leader 最近一次探测的等待原因。通过 `job.phase`、`changes`、`completed` 和 `reserved` 区分等待进程、追平、换票和终态。`groups` 中的 `voters`、`learners`、`outgoing` 和 `config_index` 反映本机的真实配置。`epoch` 是业务路由版本，换票不改分区、默认 LS 或幂等桶。
+- 排空会摘除入口流量，保留事务收尾。快照、脱离连接的提交和次级处理结束后才封禁旧实例。原卷独占锁重新取得后，后继进程可清理该卷上一次运行的读者登记。M 先禁止旧实例登记，再由所有 D 提交围栏，最后移除保护。单纯失联不会释放读者。
+- 取消排空使用 `simpledb cluster membership "${PEER[@]}" cancel --job-id "$DRAIN" --revision "$CURRENT"`。每次重试前重读版本。进入联合配置前，目标组提交清除 learner 或阻止迟到指令的配置记录。已进入联合配置时先安全完成这一组，已完成组不回滚。
+- **只在 `job.phase=Completed` 且 `job.stop` 的代际、作业、节点、卷及运行实例均吻合时停机。** 排空末尾重查所有投票副本、实例保护、目标组清空和发布权移交。取消、超时、仅 SQL 未就绪都不能当作停机凭证。保留旧卷供诊断，禁止重用已退役节点或卷的 ID。
+
+### 换票与日志连续性
+
+每个移动使用新的 peer ID。新副本先取 M 确认的不可变基线，向当前组查询基线位置对应的真实历史 ConfState，验证组 UUID、任期、内容摘要和引用，再将绑定、HardState、快照原子同步写盘。历史配置不含新 peer 时不能篡改原配置或直接发给尚未加入的 Raft 节点。迁移期间固定对应组的日志回收位置，追平从基线到当前读屏障的连续后缀。
+
+调度器只允许一个在途换票。目标组 Leader 复查 M 的作业、任期、配置位置、放置和复制进度。必要时先将 Leader 交给保留成员，再显式进入并退出联合配置。最终三份投票副本均须报告新配置、稳定和应用位置。各自快照不得越过已证实的归档，未归档后缀仍可在新配置中取出。M 最后更新稳定路由、写入失效记录并释放预留。离组中的 M 通过现任多数派确认目录，避免因旧日志不再更新而永远等待。
+
+### 第 5.14 步的伸缩演练
+
+在隔离的 MinIO 前缀和 OrbStack Ubuntu 上用原生调试构建运行下列测试。各进程单独持卷，但共享一台宿主机。下表仅用于核对在线操作与事务结果。两种模式注入的故障不同，耗时不能用于性能对比。
+
+```sh
+python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 12 --replace-seeds --pause-publisher
+python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 12 --mode strict --failover
+python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1
+python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1 --mode strict
+```
+
+`--pause-publisher` 会暂停并恢复 `SIMPLEDB_DISPOSABLE_MINIO_PID` 指定的**专用临时** MinIO。不得指向共享服务。不注入停顿时省略该开关。每次使用不同的 `SIMPLEDB_TEST_S3` 私有前缀。脚本在启动时输出工作目录，`observations.jsonl` 记录观测到的配置步骤，`ledger.json` 记录完整写入键、请求、LSN 和重试，结束后对整表排序核账并抽查原键回放。
+
+| 模式 | 3 → 4、4 → 5、5 → 4、4 → 3 各步耗时，秒 | 各步完成写入 | 全程确认写入 / 行数 / 因果读 |
+|---|---|---|---|
+| Balanced | 10.626、7.322、9.926、10.128 | 83、61、97、114 | 373 / 448 / 94 |
+| Strict | 12.378、8.648、8.755、13.346 | 33、26、35、33 | 136 / 164 / 34 |
+
+各次移动 9、7、8、10 个组。每个稳态逐台核实 13 组共 39 票，无残留 learner 或联合配置。全程含作业间的写入和两次排空取消。两轮均强杀过首次加入的节点，拒绝并发排空和缩至两台。Strict 在加入时强杀 M Leader，原作业换主续做。Balanced 在 M 移交时暂停发布，`Finalizing` 等待新发布者接管，随后又替换了所有初始节点。仅从 4、6、7 号原盘冷重启成功。两轮均在冷重启后核对相同数据，再计划退役和离线验证归档。另以 N = 5、G = 1 分别验证了两个无副本入口间的建表、写入和因果读。

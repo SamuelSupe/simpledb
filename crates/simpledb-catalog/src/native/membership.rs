@@ -1,0 +1,710 @@
+//! The only source of authorization for replica replacements is a committed
+//! Meta decision. Group membership is observed separately, never inferred from
+//! having sent the last request. Physical movement preserves the logical LS epoch.
+use super::*;
+use simpledb_common::native::Placement as Policy;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Intent {
+    Join(Node),
+    Drain(u64),
+}
+impl Intent {
+    pub fn node(&self) -> u64 {
+        match self {
+            Self::Join(n) => n.id,
+            Self::Drain(n) => *n,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Request {
+    pub job: Uuid,
+    pub expected: u64,
+    pub intent: Intent,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Resources {
+    pub free: BTreeMap<u64, u64>,
+    pub bytes: BTreeMap<u64, u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub group: u64,
+    pub from: u64,
+    pub to: u64,
+    pub source: u64,
+    pub target: u64,
+    pub before: BTreeMap<u64, u64>,
+    pub bytes: u64,
+    pub zones: usize,
+}
+impl Move {
+    pub fn after(&self) -> BTreeMap<u64, u64> {
+        let mut next = self.before.clone();
+        next.remove(&self.from);
+        next.insert(self.to, self.target);
+        next
+    }
+}
+#[derive(Clone, Debug, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Joining,
+    Draining,
+    Adding,
+    Catching(Position),
+    Promoting,
+    Joint,
+    Verifying,
+    Cancelling,
+    Finalizing,
+    Completed,
+    Cancelled,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    pub identity: Identity,
+    pub node: u64,
+    pub store: Uuid,
+    pub instance: Uuid,
+    pub job: Uuid,
+    pub at: Position,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub request: Request,
+    pub accepted: Position,
+    pub phase: Phase,
+    pub changes: Vec<Move>,
+    pub completed: Vec<Position>,
+    pub reserved: BTreeMap<u64, u64>,
+    pub cancel: bool,
+    pub stop: Option<Stop>,
+    pub finished: Option<Position>,
+}
+impl Job {
+    pub fn current(&self) -> Option<&Move> {
+        self.changes.get(self.completed.len())
+    }
+    pub fn running(&self) -> bool {
+        self.finished.is_none()
+    }
+    pub fn adding(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Adding
+                | Phase::Catching(_)
+                | Phase::Promoting
+                | Phase::Joint
+                | Phase::Verifying
+                | Phase::Cancelling
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fleet {
+    pub revision: u64,
+    pub next_peer: u64,
+    pub current: Option<Job>,
+    pub retired: BTreeMap<u64, Stop>,
+    pub invalid_peers: BTreeSet<(u64, u64)>,
+}
+impl Fleet {
+    pub(super) fn new(spec: &ClusterSpec) -> Self {
+        Self {
+            revision: 1,
+            next_peer: spec
+                .nodes
+                .iter()
+                .map(|n| n.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .max(1 << 32),
+            current: None,
+            retired: Default::default(),
+            invalid_peers: Default::default(),
+        }
+    }
+    pub fn changing(&self) -> Option<&Move> {
+        self.current
+            .as_ref()
+            .filter(|j| j.adding())
+            .and_then(Job::current)
+    }
+    pub fn draining(&self, node: u64) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|j| matches!(j.request.intent,Intent::Drain(id) if id==node))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Command {
+    Submit(Request, Resources),
+    Advance {
+        job: Uuid,
+        revision: u64,
+        evidence: Evidence,
+    },
+    Cancel {
+        job: Uuid,
+        revision: u64,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Evidence {
+    Ready,
+    Learner(Position),
+    CaughtUp,
+    EnteredJoint,
+    LeftJoint,
+    Stable(Position),
+    CancelFence(Position),
+    Finished(Option<Uuid>),
+}
+
+fn conflict(s: &str) -> DbError {
+    DbError::WriteConflict(format!("membership: {s}"))
+}
+fn busy(s: &str) -> DbError {
+    DbError::ServerBusy(format!("membership: {s}"))
+}
+pub fn zones(
+    policy: Policy,
+    nodes: &BTreeMap<u64, Node>,
+    peers: &BTreeMap<u64, u64>,
+    meta: bool,
+) -> DbResult<usize> {
+    let voters = peers
+        .values()
+        .map(|id| nodes.get(id).ok_or_else(|| conflict("unknown member")))
+        .collect::<DbResult<Vec<_>>>()?;
+    policy.check(
+        voters
+            .try_into()
+            .map_err(|_| conflict("need exactly three voters"))?,
+        meta,
+    )
+}
+
+impl Directory {
+    pub fn routes(&self, id: u64) -> BTreeMap<u64, u64> {
+        let mut peers = self
+            .placements
+            .get(&id)
+            .map(|p| p.peers.clone())
+            .unwrap_or_default();
+        if let Some(m) = self.fleet.changing().filter(|m| m.group == id) {
+            peers.insert(m.to, m.target);
+        }
+        peers
+    }
+    pub fn hosts(&self, node: u64) -> BTreeMap<u64, u64> {
+        self.placements
+            .keys()
+            .filter_map(|&id| {
+                self.routes(id)
+                    .into_iter()
+                    .find_map(|(peer, n)| (n == node).then_some((id, peer)))
+            })
+            .collect()
+    }
+    pub fn plan(
+        &self,
+        spec: &ClusterSpec,
+        req: &Request,
+        r: &Resources,
+        at: Position,
+    ) -> DbResult<Job> {
+        if req.job.is_nil() || req.expected != self.fleet.revision {
+            return Err(conflict("stale layout version or invalid job"));
+        }
+        if self.fleet.current.is_some() {
+            return Err(busy("another placement operation is in progress"));
+        }
+        let mut nodes = self.nodes.clone();
+        let phase = match &req.intent {
+            Intent::Join(n) => {
+                if nodes.contains_key(&n.id)
+                    || self.fleet.retired.contains_key(&n.id)
+                    || self
+                        .fleet
+                        .retired
+                        .values()
+                        .any(|old| old.store == n.store_id)
+                {
+                    return Err(conflict("node or store identity already used"));
+                }
+                n.validate()?;
+                nodes.insert(n.id, n.clone());
+                let mut check = spec.clone();
+                check.nodes = nodes.values().cloned().collect();
+                check.meta = self.placements[&META]
+                    .peers
+                    .values()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .map_err(|_| conflict("invalid Meta voters"))?;
+                for g in self.placements.values().filter(|p| p.group.id != META) {
+                    check.streams.insert(
+                        g.group.name.clone(),
+                        g.peers
+                            .values()
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .try_into()
+                            .map_err(|_| conflict("invalid data voters"))?,
+                    );
+                }
+                check.validate()?;
+                Phase::Joining
+            }
+            Intent::Drain(id) => {
+                if !nodes.contains_key(id) || nodes.len() <= 3 {
+                    return Err(conflict("draining requires three other active hosts"));
+                }
+                Phase::Draining
+            }
+        };
+        let mut counts = nodes
+            .keys()
+            .map(|&n| (n, 0usize))
+            .collect::<BTreeMap<_, _>>();
+        for p in self.placements.values().filter(|p| p.group.id != META) {
+            for id in p.peers.values() {
+                *counts.get_mut(id).ok_or(DbError::WriterFenced)? += 1;
+            }
+        }
+        let mut changes = vec![];
+        let mut reserved = BTreeMap::<u64, u64>::new();
+        let mut next = self.fleet.next_peer;
+        let mut groups = self.placements.keys().copied().collect::<Vec<_>>();
+        groups.sort_by_key(|&g| (g == META, g));
+        for group in groups {
+            let before = &self.placements[&group].peers;
+            let bytes = r.bytes.get(&group).copied().unwrap_or(0).max(1 << 20);
+            let mut choices = vec![];
+            let existing = zones(spec.placement, &nodes, before, group == META)?;
+            for (&from, &source) in before {
+                for &target in nodes.keys() {
+                    if before.values().any(|&v| v == target) {
+                        continue;
+                    }
+                    match &req.intent {
+                        Intent::Join(n)
+                            if group == META
+                                || target != n.id
+                                || counts[&source] <= counts[&target] + 1 =>
+                        {
+                            continue;
+                        }
+                        Intent::Drain(n) if source != *n || target == *n => continue,
+                        _ => {}
+                    }
+                    let mut peers = before.clone();
+                    peers.insert(from, target);
+                    let Ok(coverage) = zones(spec.placement, &nodes, &peers, group == META) else {
+                        continue;
+                    };
+                    let total = reserved
+                        .get(&target)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(bytes);
+                    if let Intent::Join(_) = req.intent {
+                        if coverage < existing {
+                            continue;
+                        }
+                    } else if r
+                        .free
+                        .get(&target)
+                        .is_none_or(|free| free.saturating_sub(spec.dr.reserve_disk_bytes) < total)
+                    {
+                        continue;
+                    }
+                    choices.push((
+                        std::cmp::Reverse(coverage),
+                        counts[&target],
+                        std::cmp::Reverse(counts[&source]),
+                        target,
+                        source,
+                        from,
+                    ));
+                }
+            }
+            choices.sort();
+            let Some((std::cmp::Reverse(zones), _, _, target, source, from)) =
+                choices.first().copied()
+            else {
+                if let Intent::Drain(id) = req.intent
+                    && before.values().any(|&n| n == id)
+                {
+                    return Err(busy(
+                        "no eligible host, zone or disk capacity for evacuation",
+                    ));
+                }
+                continue;
+            };
+            *reserved.entry(target).or_default() = reserved
+                .get(&target)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(bytes)
+                .ok_or(DbError::WriterFenced)?;
+            if group != META {
+                *counts.get_mut(&target).unwrap() += 1;
+                *counts.get_mut(&source).unwrap() -= 1;
+            }
+            changes.push(Move {
+                group,
+                from,
+                to: next,
+                source,
+                target,
+                before: before.clone(),
+                bytes,
+                zones,
+            });
+            next = next.checked_add(1).ok_or(DbError::WriterFenced)?;
+        }
+        Ok(Job {
+            request: req.clone(),
+            accepted: at,
+            phase,
+            changes,
+            completed: vec![],
+            reserved,
+            cancel: false,
+            stop: None,
+            finished: None,
+        })
+    }
+}
+
+impl Image {
+    pub(super) fn schedule(
+        &mut self,
+        spec: &ClusterSpec,
+        at: Position,
+        cmd: Command,
+    ) -> DbResult<MetaReply> {
+        let id = match &cmd {
+            Command::Submit(req, _) => req.job,
+            Command::Advance { job, .. } | Command::Cancel { job, .. } => *job,
+        };
+        let current = self.layout.fleet.current.as_ref();
+        let previous = self
+            .history
+            .get(&id)
+            .or_else(|| current.filter(|j| j.request.job == id));
+        if let (Command::Submit(req, _), Some(old)) = (&cmd, previous) {
+            if req != &old.request {
+                return Err(conflict(
+                    "request identity reused with different parameters",
+                ));
+            }
+            return self.query(&MetaQuery::Job(id));
+        }
+        if self.recovery.active.is_none()
+            || self.recovery.retirement.is_some()
+            || self.admission.current.is_some()
+        {
+            return Err(busy("activation, retirement or catalog barrier"));
+        }
+        // Do not expose half of a rejected transition, including reservations.
+        let mut d = self.layout.clone();
+        let mut job = match cmd {
+            Command::Submit(req, r) => {
+                let j = d.plan(spec, &req, &r, at)?;
+                if let Intent::Join(n) = &req.intent {
+                    d.nodes.insert(n.id, n.clone());
+                }
+                d.fleet.next_peer = d
+                    .fleet
+                    .next_peer
+                    .checked_add(j.changes.len() as u64)
+                    .ok_or(DbError::WriterFenced)?;
+                j
+            }
+            Command::Advance {
+                job,
+                revision,
+                evidence,
+            } => {
+                let mut j = d.take(job, revision)?;
+                d.advance(spec, at, &mut j, evidence)?;
+                j
+            }
+            Command::Cancel { job, revision } => {
+                let mut j = d.take(job, revision)?;
+                if !matches!(j.request.intent, Intent::Drain(_)) {
+                    return Err(conflict("only evacuation may be cancelled"));
+                }
+                j.cancel = true;
+                j.phase = match j.phase {
+                    Phase::Draining => Phase::Finalizing,
+                    Phase::Adding | Phase::Catching(_) | Phase::Promoting => Phase::Cancelling,
+                    _ => j.phase,
+                };
+                j
+            }
+        };
+        d.fleet.revision = d
+            .fleet
+            .revision
+            .checked_add(1)
+            .ok_or(DbError::WriterFenced)?;
+        if job.running() {
+            d.fleet.current = Some(job);
+        } else {
+            job.reserved.clear();
+            self.history.insert(id, job);
+        }
+        self.layout = d;
+        self.query(&MetaQuery::Job(id))
+    }
+}
+impl Directory {
+    fn take(&mut self, job: Uuid, revision: u64) -> DbResult<Job> {
+        if self.fleet.revision != revision {
+            return Err(conflict("another scheduler advanced"));
+        }
+        self.fleet
+            .current
+            .take()
+            .filter(|j| j.request.job == job)
+            .ok_or_else(|| conflict("not the active job"))
+    }
+    fn advance(
+        &mut self,
+        spec: &ClusterSpec,
+        at: Position,
+        j: &mut Job,
+        evidence: Evidence,
+    ) -> DbResult<()> {
+        let cur = j.current().cloned();
+        let check = |p: Position| -> DbResult<()> {
+            let m = cur.as_ref().ok_or(DbError::WriterFenced)?;
+            let group = self.placements.get(&m.group).ok_or(DbError::WriterFenced)?;
+            if p.group != group.group.uuid || p.index == 0 || p.term == 0 || group.peers != m.before
+            {
+                return Err(DbError::WriterFenced);
+            }
+            Ok(())
+        };
+        j.phase = match (j.phase, evidence) {
+            (Phase::Joining | Phase::Draining, Evidence::Ready) => {
+                if cur.is_some() {
+                    Phase::Adding
+                } else {
+                    Phase::Finalizing
+                }
+            }
+            (Phase::Adding, Evidence::Learner(pos)) => {
+                check(pos)?;
+                Phase::Catching(pos)
+            }
+            (Phase::Catching(_), Evidence::CaughtUp) => Phase::Promoting,
+            (Phase::Promoting | Phase::Cancelling, Evidence::EnteredJoint) => Phase::Joint,
+            (Phase::Joint, Evidence::LeftJoint) => Phase::Verifying,
+            (Phase::Verifying, Evidence::Stable(pos)) => {
+                check(pos)?;
+                let m = cur.unwrap();
+                let peers = m.after();
+                zones(spec.placement, &self.nodes, &peers, m.group == META)?;
+                self.placements.get_mut(&m.group).unwrap().peers = peers;
+                self.fleet.invalid_peers.insert((m.group, m.from));
+                let held = j.reserved.get_mut(&m.target).ok_or(DbError::WriterFenced)?;
+                *held = held.checked_sub(m.bytes).ok_or(DbError::WriterFenced)?;
+                j.completed.push(pos);
+                if j.cancel || j.current().is_none() {
+                    Phase::Finalizing
+                } else {
+                    Phase::Adding
+                }
+            }
+            (Phase::Cancelling, Evidence::CancelFence(pos)) => {
+                check(pos)?;
+                let m = cur.unwrap();
+                self.fleet.invalid_peers.insert((m.group, m.to));
+                Phase::Finalizing
+            }
+            (Phase::Finalizing, Evidence::Finished(instance)) => {
+                j.finished = Some(at);
+                if j.cancel {
+                    return {
+                        j.phase = Phase::Cancelled;
+                        Ok(())
+                    };
+                }
+                if let Intent::Drain(id) = j.request.intent {
+                    if j.completed.len() != j.changes.len()
+                        || self
+                            .placements
+                            .values()
+                            .any(|p| p.peers.values().any(|&n| n == id))
+                    {
+                        return Err(busy("voters still depend on draining node"));
+                    }
+                    let n = self.nodes.remove(&id).ok_or(DbError::WriterFenced)?;
+                    let cert = Stop {
+                        identity: self.identity,
+                        node: id,
+                        store: n.store_id,
+                        instance: instance
+                            .filter(|i| !i.is_nil())
+                            .ok_or(DbError::WriterFenced)?,
+                        job: j.request.job,
+                        at,
+                    };
+                    self.fleet.retired.insert(id, cert.clone());
+                    j.stop = Some(cert);
+                }
+                Phase::Completed
+            }
+            _ => return Err(conflict("out-of-order membership evidence")),
+        };
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (ClusterSpec, Image, Position, Request, Resources) {
+        let mut spec = ClusterSpec::parse(include_bytes!(
+            "../../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let mut n = spec.nodes[0].clone();
+        n.id = 4;
+        n.store_id = Uuid::new_v4();
+        n.host = "db-4".into();
+        n.zone = Some("zone-4".into());
+        n.internal = "http://127.0.0.1:19104".into();
+        n.sql = "http://127.0.0.1:19004".into();
+        spec.nodes.push(n);
+        spec.validate().unwrap();
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            index: 2,
+            term: 1,
+        };
+        let mut r = Recovery::new(&spec, Uuid::new_v4());
+        r.active = Some(simpledb_common::native::Published {
+            identity: spec.identity,
+            sequence: 1,
+            round: 1,
+            strict_delta: false,
+            through: Default::default(),
+            manifest: [1; 32],
+        });
+        let image = Image {
+            layout: Directory::initial(&spec, at),
+            history: Default::default(),
+            recovery: r,
+            admission: Default::default(),
+            objects: Default::default(),
+            buckets: vec![],
+        };
+        let req = Request {
+            job: Uuid::new_v4(),
+            expected: image.layout.fleet.revision,
+            intent: Intent::Drain(1),
+        };
+        let r = Resources {
+            free: BTreeMap::from([(4, spec.dr.reserve_disk_bytes + (4 << 20))]),
+            bytes: BTreeMap::new(),
+        };
+        (spec, image, at, req, r)
+    }
+    #[test]
+    fn evacuation_checks_the_whole_reservation_and_the_final_meta_placement() {
+        let (mut s, mut i, at, mut req, mut r) = fixture();
+        let j = i.layout.plan(&s, &req, &r, at).unwrap();
+        assert_eq!(j.changes.len(), 4);
+        assert_eq!(j.changes.last().unwrap().group, META);
+        assert_eq!(j.reserved[&4], 4 << 20);
+        *r.free.get_mut(&4).unwrap() -= 1;
+        assert!(i.layout.plan(&s, &req, &r, at).is_err());
+        *r.free.get_mut(&4).unwrap() += 1;
+        req.expected += 1;
+        assert!(i.layout.plan(&s, &req, &r, at).is_err());
+        req.expected -= 1;
+        i.layout.nodes.get_mut(&4).unwrap().meta = false;
+        assert!(i.layout.plan(&s, &req, &r, at).is_err());
+        i.layout.nodes.get_mut(&4).unwrap().meta = true;
+        i.layout.nodes.get_mut(&4).unwrap().host = "DB-2".into();
+        assert!(i.layout.plan(&s, &req, &r, at).is_err());
+        i.layout.nodes.get_mut(&4).unwrap().host = "db-4".into();
+        s.placement = Policy::RequireThreeZones;
+        i.layout.nodes.get_mut(&4).unwrap().zone = Some("ZONE-3".into());
+        assert!(i.layout.plan(&s, &req, &r, at).is_err());
+    }
+
+    #[test]
+    fn cancellation_fences_late_add_or_finishes_an_already_committed_joint() {
+        for joint in [false, true] {
+            let (s, mut image, mut at, req, resources) = fixture();
+            let id = req.job;
+            let submit = Command::Submit(req, resources);
+            image.schedule(&s, at, submit.clone()).unwrap();
+            let after = image.layout.clone();
+            image.schedule(&s, at, submit.clone()).unwrap();
+            assert_eq!(image.layout, after);
+            let mut step = |img: &mut Image, cmd: Option<Evidence>| {
+                at.index += 1;
+                let revision = img.layout.fleet.revision;
+                let c = match cmd {
+                    None => Command::Cancel { job: id, revision },
+                    Some(evidence) => Command::Advance {
+                        job: id,
+                        revision,
+                        evidence,
+                    },
+                };
+                img.schedule(&s, at, c).map(|_| ())
+            };
+            let m = after.fleet.current.as_ref().unwrap().changes[0].clone();
+            let proof = Position {
+                group: after.placements[&m.group].group.uuid,
+                index: 23,
+                term: 2,
+            };
+            step(&mut image, Some(Evidence::Ready)).unwrap();
+            assert_eq!(image.layout.routes(m.group).get(&m.to), Some(&m.target));
+            step(&mut image, Some(Evidence::Learner(proof))).unwrap();
+            step(&mut image, Some(Evidence::CaughtUp)).unwrap();
+            step(&mut image, None).unwrap();
+            let frozen = image.layout.clone();
+            assert!(step(&mut image, Some(Evidence::Finished(Some(Uuid::new_v4())))).is_err());
+            assert_eq!(image.layout, frozen);
+            if joint {
+                step(&mut image, Some(Evidence::EnteredJoint)).unwrap();
+                step(&mut image, Some(Evidence::LeftJoint)).unwrap();
+                step(&mut image, Some(Evidence::Stable(proof))).unwrap();
+                assert_eq!(image.layout.placements[&m.group].peers, m.after());
+            } else {
+                step(&mut image, Some(Evidence::CancelFence(proof))).unwrap();
+                assert_eq!(image.layout.placements[&m.group].peers, m.before);
+            }
+            assert!(
+                image
+                    .layout
+                    .fleet
+                    .invalid_peers
+                    .contains(&(m.group, if joint { m.from } else { m.to }))
+            );
+            assert!(step(&mut image, Some(Evidence::Learner(proof))).is_err());
+            step(&mut image, Some(Evidence::Finished(None))).unwrap();
+            assert!(image.layout.fleet.retired.is_empty());
+            let saved = &image.history[&id];
+            assert!(saved.cancel && saved.reserved.is_empty() && saved.stop.is_none());
+            assert_eq!(saved.completed.len(), usize::from(joint));
+            assert!(image.layout.fleet.current.is_none());
+        }
+    }
+}

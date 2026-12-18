@@ -138,6 +138,60 @@ impl Journal {
         self.write(b)
     }
 
+    /// Provision a never-voted peer from the verified image of an M-published
+    /// base. A prior local binding must already have a permanent M tombstone.
+    /// Clean + identity + image are a single sync. A restart never repeats Clean.
+    pub fn provision(
+        &self,
+        old: Option<&Replica>,
+        next: &Replica,
+        at: simpledb_common::native::Position,
+        config: &[u8],
+        image: Vec<u8>,
+    ) -> DbResult<()> {
+        let id = next.group.id;
+        let active = self.1.lock();
+        let cs = raft::eraftpb::ConfState::parse_from_bytes(config).map_err(fault)?;
+        if active.contains(&id)
+            || !next.learner
+            || next.peer == 0
+            || at.group != next.group.uuid
+            || at.index == 0
+            || at.term == 0
+            || image.is_empty()
+            || image.len() > 60 << 20
+            || cs.voters.len() != 3
+            || cs.voters.contains(&next.peer)
+            || cs.voters_outgoing.contains(&next.peer)
+            || self.binding(id)?.as_ref() != old
+            || old.is_none() && self.groups().contains(&id)
+            || old.is_some_and(|o| {
+                o.group != next.group || o.identity != next.identity || o.peer == next.peer
+            })
+        {
+            return Err(fault("unexpected binding or checkpoint for new learner"));
+        }
+        let mut snap = Snapshot::default();
+        snap.set_data(image.into());
+        let md = snap.mut_metadata();
+        md.index = at.index;
+        md.term = at.term;
+        md.set_conf_state(cs);
+        let mut hs = HardState::default();
+        hs.term = at.term;
+        hs.commit = at.index;
+        let mut batch = LogBatch::default();
+        if old.is_some() {
+            batch.add_command(id, Command::Clean);
+        }
+        batch
+            .put(id, BIND.to_vec(), bincode::serialize(next).map_err(fault)?)
+            .map_err(fault)?;
+        batch.put_message(id, SNAP.to_vec(), &snap).map_err(fault)?;
+        batch.put_message(id, HS.to_vec(), &hs).map_err(fault)?;
+        self.write(batch)
+    }
+
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
         self.0
             .get(id, BIND)

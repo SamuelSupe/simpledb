@@ -1,5 +1,6 @@
 //! Deterministic Meta-Raft commands. No network access, local leases or wall clock on apply.
 pub mod admission;
+pub mod membership;
 pub mod objects;
 pub mod recovery;
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ pub struct Directory {
     pub mode: Mode,
     pub default_cell: String,
     pub nodes: BTreeMap<u64, Node>,
+    pub fleet: membership::Fleet,
     pub placements: BTreeMap<u64, Placement>,
     pub version: u64,
 }
@@ -44,6 +46,7 @@ impl Directory {
             initialized: at,
             mode: spec.dr.mode,
             default_cell: spec.default_cell.clone(),
+            fleet: membership::Fleet::new(spec),
             nodes: spec.nodes.iter().map(|n| (n.id, n.clone())).collect(),
             placements: spec
                 .groups()
@@ -72,9 +75,12 @@ impl Directory {
             || self.version == 0
             || self.placements.len() != spec.groups().count()
             || !spec.groups().all(|g| {
-                self.placements
-                    .get(&g.id)
-                    .is_some_and(|p| p.group == g && p.epoch != 0)
+                self.placements.get(&g.id).is_some_and(|p| {
+                    p.group == g
+                        && p.epoch != 0
+                        && membership::zones(spec.placement, &self.nodes, &p.peers, g.id == META)
+                            .is_ok()
+                })
             })
         {
             return Err(bad("metadata incarnation or placement mismatch"));
@@ -90,6 +96,7 @@ pub enum MetaCommand {
         digest: [u8; 32],
         lineage: Uuid,
     },
+    Schedule(Box<membership::Command>),
     Recovery(RecoveryOp),
     Close {
         term: u64,
@@ -102,6 +109,7 @@ pub enum MetaCommand {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaQuery {
+    Job(Uuid),
     Directory,
     Recovery,
     Object(String),
@@ -111,6 +119,7 @@ pub enum MetaQuery {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MetaReply {
+    Job(Option<Box<membership::Job>>),
     Directory(Box<Directory>),
     Recovery(Box<Recovery>),
     Object(Option<ObjectState>),
@@ -121,6 +130,7 @@ pub enum MetaReply {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
+    history: BTreeMap<Uuid, membership::Job>,
     pub layout: Directory,
     pub recovery: Recovery,
     pub objects: Objects,
@@ -130,6 +140,16 @@ pub struct Image {
 impl Image {
     fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
         match q {
+            MetaQuery::Job(id) => Ok(MetaReply::Job(
+                self.layout
+                    .fleet
+                    .current
+                    .as_ref()
+                    .filter(|j| j.request.job == *id)
+                    .or_else(|| self.history.get(id))
+                    .cloned()
+                    .map(Box::new),
+            )),
             MetaQuery::Admission(q) => Ok(MetaReply::Admission(Box::new(self.admission.query(
                 &self.layout,
                 &self.recovery,
@@ -157,6 +177,10 @@ fn bad(s: impl std::fmt::Display) -> DbError {
     DbError::Corruption(format!("meta: {s}"))
 }
 impl MetaMachine {
+    /// Called only after stopping the old local peer and its apply loop.
+    pub fn unmount(&self) {
+        *self.image.write() = None
+    }
     pub fn new(spec: Arc<ClusterSpec>) -> Self {
         Self {
             spec,
@@ -236,6 +260,7 @@ impl MetaMachine {
         let mut recovery = Recovery::new(spec, successor.job);
         recovery.limits = sealed.limits;
         let image = Image {
+            history: Default::default(),
             layout,
             recovery,
             objects,
@@ -265,6 +290,7 @@ impl MetaMachine {
                     return Err(DbError::WriteConflict("conflicting bootstrap".into()));
                 }
                 let state = guard.get_or_insert_with(|| Image {
+                    history: Default::default(),
                     layout: Directory::initial(&self.spec, at),
                     recovery: Recovery::new(&self.spec, lineage),
                     objects: Objects::default(),
@@ -292,9 +318,12 @@ impl MetaMachine {
                         Err(DbError::WriterFenced)
                     };
                 }
-                if retirement
-                    .is_some_and(|job| job.is_nil() || r.closing.is_some() || a.current.is_some())
-                {
+                if retirement.is_some_and(|job| {
+                    job.is_nil()
+                        || state.layout.fleet.current.is_some()
+                        || r.closing.is_some()
+                        || a.current.is_some()
+                }) {
                     return Err(DbError::ServerBusy(
                         "finish the pending publication or catalog change before retirement".into(),
                     ));
@@ -351,6 +380,10 @@ impl MetaMachine {
                 });
                 state.query(&MetaQuery::Recovery)
             }
+            MetaCommand::Schedule(cmd) => guard
+                .as_mut()
+                .ok_or(DbError::WriterFenced)?
+                .schedule(&self.spec, at, *cmd),
             MetaCommand::Recovery(op) => {
                 let state = guard
                     .as_mut()

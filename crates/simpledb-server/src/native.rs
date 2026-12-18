@@ -5,13 +5,14 @@ mod compute;
 mod cut;
 mod data;
 mod ddl;
+pub mod membership;
 mod replay;
 mod restore;
 pub use restore::{
     Isolation, RecoveryPlan, RestoreReport, inspect_archive, restore_native, retire_native,
 };
 mod strict;
-pub use clock::{ClockStats, Demand, Snapshot};
+pub use clock::{ClockStats, CommitGuard, Demand, Snapshot};
 pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
 mod rpc;
 pub use data::{DataRead, DataReply};
@@ -23,7 +24,8 @@ use simpledb_common::{
     config::{ClientTlsConfig, TlsConfig},
     native::{ClusterSpec, META},
 };
-use simpledb_consensus::{Pool, Replica, Settings, transport::Network};
+pub use simpledb_consensus::transport::Network;
+use simpledb_consensus::{Pool, Replica, Settings};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use volume::Volume;
@@ -86,6 +88,8 @@ impl Baseline {
 pub struct Cluster {
     pub baseline: Baseline,
     pub spec: Arc<ClusterSpec>,
+    pub member: simpledb_common::native::Node,
+    topology: membership::Topology,
     pub net: Network,
     _meta_pool: Option<Pool>,
     meta: Arc<MetaMachine>,
@@ -118,10 +122,23 @@ pub fn network(
         Some(_) => return Err(crate::sem_err("peer TLS requires a client CA")),
         None => None,
     };
-    for n in &spec.nodes {
+    let builder = crate::tls::apply_client_tls(reqwest::Client::builder(), client.as_ref())?;
+    let net = Network::with_client(spec, node, key, builder)?;
+    add_contacts(&net, &spec.nodes, tls.is_some())?;
+    Ok(net)
+}
+
+/// Contacts supply addresses for discovery, never voting rights or membership.
+pub fn add_contacts(
+    net: &Network,
+    nodes: &[simpledb_common::native::Node],
+    tls: bool,
+) -> DbResult<()> {
+    for n in nodes {
+        n.validate()?;
         let address = reqwest::Url::parse(&n.internal).map_err(crate::sem_err)?;
-        if (address.scheme() == "https") != client.is_some()
-            || (client.is_none()
+        if (address.scheme() == "https") != tls
+            || (!tls
                 && !address
                     .host_str()
                     .is_some_and(|s| matches!(s, "127.0.0.1" | "[::1]" | "localhost")))
@@ -130,9 +147,9 @@ pub fn network(
                 "internal endpoints require mutual TLS outside loopback",
             ));
         }
+        net.set_node(n.id, n.internal.clone());
     }
-    let builder = crate::tls::apply_client_tls(reqwest::Client::builder(), client.as_ref())?;
-    Network::with_client(spec, node, key, builder)
+    Ok(())
 }
 
 impl Cluster {
@@ -140,40 +157,31 @@ impl Cluster {
         opts: &Options,
         net: Network,
         store: simpledb_storage::ObjectStoreClient,
+        member: simpledb_common::native::Node,
+        known: Option<simpledb_catalog::native::Directory>,
+        joining: bool,
     ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
         let baseline = Baseline::from_env()?;
-        let volume = Volume::open(&spec, opts.node, &opts.dir, opts.bootstrap)?;
+        let volume = Volume::open_as(&spec, &member, &opts.dir, opts.bootstrap || joining)?;
+        if let Some(d) = &known {
+            membership::install(&net, d)?;
+            if joining {
+                volume.remember(d)?;
+            }
+        }
         let backup = backup::Backup::new(spec.clone(), store.clone());
         let meta = Arc::new(MetaMachine::new(spec.clone()));
-        let group = spec.groups().next().unwrap();
-        let pool = if group.voters.contains(&opts.node) {
-            let lane = Pool::open(&volume.path.join("meta"), &net, true, 2)?;
-            let replica = Replica {
-                group: group.clone(),
-                identity: spec.identity,
-                peer: opts.node,
-                learner: false,
-            };
-            if !volume.exists(META) {
-                restore::seed_replica(&backup.repo, &lane, &replica, meta.as_ref()).await?;
-            }
-            let peer = lane
-                .start(
-                    replica,
-                    !volume.exists(META),
-                    meta.clone(),
-                    baseline.settings(),
-                )
-                .await?;
-            volume.bind(META)?;
-            net.attach(&group, peer)?;
-            Some(lane)
-        } else {
-            None
-        };
+        let pool = member
+            .meta
+            .then(|| Pool::open(&volume.path.join("meta"), &net, true, 2))
+            .transpose()?;
         let data = Arc::new(data::Data::new(store)?);
-        Ok(Arc::new(Self {
+        let clock = clock::Sequencer::new();
+        volume.track(clock.instance())?;
+        let cluster = Arc::new(Self {
+            member,
+            topology: membership::Topology::new(known),
             baseline,
             backup,
             data,
@@ -183,9 +191,11 @@ impl Cluster {
             _meta_pool: pool,
             volume,
             dispatch: rpc::Dispatch::new(),
-            clock: clock::Sequencer::new(),
+            clock,
             sql_ready: Default::default(),
-        }))
+        });
+        cluster.boot_meta().await?;
+        Ok(cluster)
     }
 
     async fn initialize_meta(&self) -> DbResult<()> {
@@ -227,8 +237,39 @@ pub async fn start_with_store(
     opts: Options,
     store: simpledb_storage::ObjectStoreClient,
 ) -> DbResult<Running> {
-    let n = opts.spec.node(opts.node)?;
+    start_member(opts, store, None).await
+}
+pub async fn join(opts: Options, contacts: &[simpledb_common::native::Node]) -> DbResult<Running> {
+    if opts.bootstrap {
+        return Err(crate::sem_err("joining and bootstrap are exclusive"));
+    }
+    let cfg = simpledb_common::config::ObjectStoreConfig::from_uri(&opts.spec.dr.root)
+        .map_err(crate::sem_err)?;
+    start_member(
+        opts,
+        simpledb_storage::ObjectStoreClient::new(&cfg)?,
+        Some(contacts),
+    )
+    .await
+}
+async fn start_member(
+    opts: Options,
+    store: simpledb_storage::ObjectStoreClient,
+    contacts: Option<&[simpledb_common::native::Node]>,
+) -> DbResult<Running> {
     let net = network(&opts.spec, opts.node, &opts.key, opts.tls.as_ref())?;
+    let joining = contacts.is_some();
+    let known = if let Some(addresses) = contacts {
+        add_contacts(&net, addresses, opts.tls.is_some())?;
+        Some(membership::join_directory(&opts.spec, &net).await?)
+    } else {
+        Volume::cached(&opts.spec, &opts.dir)?
+    };
+    let n = match &known {
+        Some(d) => d.nodes.get(&opts.node).ok_or(DbError::WriterFenced)?,
+        None => opts.spec.node(opts.node)?,
+    }
+    .clone();
     let acceptor = opts
         .tls
         .as_ref()
@@ -239,7 +280,7 @@ pub async fn start_with_store(
         .map(|a| a.to_string())
         .unwrap_or_else(|| n.internal.split_once("://").unwrap().1.to_owned());
     let listener = TcpListener::bind(addr).await.map_err(crate::sto_err)?;
-    let cluster = Cluster::open(&opts, net, store).await?;
+    let cluster = Cluster::open(&opts, net, store, n, known, joining).await?;
     let (end, stop) = watch::channel(false);
     let tasks = vec![
         tokio::spawn(crate::tls::serve_axum_with_optional_tls(
@@ -248,6 +289,8 @@ pub async fn start_with_store(
             acceptor,
             stop.clone(),
         )),
+        tokio::spawn(cluster.clone().watch_directory(stop.clone())),
+        tokio::spawn(cluster.clone().schedule(stop.clone())),
         tokio::spawn(cluster.clone().serve_streams(stop.clone())),
         tokio::spawn(cluster.clone().backup_worker(stop.clone())),
         tokio::spawn(cluster.clone().sequence(stop.clone())),

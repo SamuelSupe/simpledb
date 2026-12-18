@@ -39,6 +39,7 @@ type Work = (Demand, Instant, oneshot::Sender<DbResult<Ticket>>);
 #[derive(Default)]
 struct Readers {
     draining: bool,
+    commits: usize,
     floor: u64,
     confirmed: u64,
     high: u64,
@@ -67,7 +68,7 @@ pub(super) struct Sequencer {
     unpin: Mutex<Option<mpsc::UnboundedReceiver<Uuid>>>,
     registration: tokio::sync::Mutex<()>,
     readers: Arc<Mutex<Readers>>,
-    pub process: Uuid,
+    process: Mutex<Uuid>,
     metrics: Metrics,
 }
 pub struct Snapshot {
@@ -77,6 +78,14 @@ pub struct Snapshot {
     id: Uuid,
     readers: Arc<Mutex<Readers>>,
     release: Option<mpsc::UnboundedSender<Uuid>>,
+}
+/// Keep primary resolution and any detached secondary finalization inside
+/// the process drain barrier, even after the originating HTTP future is gone.
+pub struct CommitGuard(Arc<Mutex<Readers>>);
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        self.0.lock().commits -= 1;
+    }
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
@@ -98,13 +107,16 @@ fn summary(reply: MetaReply) -> DbResult<Summary> {
     Err(unavailable())
 }
 impl Sequencer {
+    pub(super) fn instance(&self) -> Uuid {
+        *self.process.lock()
+    }
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let (releases, unpin) = mpsc::unbounded_channel();
         Self {
             tx,
             rx: Mutex::new(Some(rx)),
-            process: Uuid::new_v4(),
+            process: Mutex::new(Uuid::new_v4()),
             releases,
             unpin: Mutex::new(Some(unpin)),
             readers: Default::default(),
@@ -124,6 +136,16 @@ impl Sequencer {
     }
 }
 impl Cluster {
+    // A plan may carry another ingress's snapshot. Count work on the
+    // executing process. D fences still check the original snapshot owner.
+    pub fn track_commit(&self) -> DbResult<Arc<CommitGuard>> {
+        let mut r = self.clock.readers.lock();
+        if r.draining {
+            return Err(DbError::WriterFenced);
+        }
+        r.commits += 1;
+        Ok(Arc::new(CommitGuard(self.clock.readers.clone())))
+    }
     pub fn clock_stats(&self) -> ClockStats {
         let m = &self.clock.metrics;
         ClockStats {
@@ -172,7 +194,7 @@ impl Cluster {
         }
         let mut req = Request {
             batch: Uuid::new_v4(),
-            process: self.clock.process,
+            process: self.clock.instance(),
             term: barrier.term,
             physical_ms: now_unix_ms(),
             count: batch.iter().map(|w| w.0.count).sum(),
@@ -291,6 +313,9 @@ impl Cluster {
             return Ok(());
         }
         let _one = c.registration.lock().await;
+        if c.readers.lock().draining {
+            return Err(DbError::WriterFenced);
+        }
         let initial = c.readers.lock().floor == 0;
         let base = if initial {
             self.clock_state()
@@ -314,7 +339,7 @@ impl Cluster {
             s.floor
         };
         self.admission_command(Command::Protect {
-            instance: c.process,
+            instance: c.instance(),
             floor,
         })
         .await?;
@@ -329,7 +354,7 @@ impl Cluster {
     ) -> DbResult<Snapshot> {
         let c = &self.clock;
         self.register(false).await?;
-        let instance = c.process;
+        let instance = c.instance();
         let ticket = self
             .timestamp(Demand {
                 floor,
@@ -377,31 +402,73 @@ impl Cluster {
     /// all local guards and every individually pinned history reader to disappear.
     pub async fn drain_instance(&self) -> DbResult<()> {
         let c = &self.clock;
+        let _serial = c.registration.lock().await;
         {
             let mut s = c.readers.lock();
+            if !s.open.is_empty() || s.commits != 0 {
+                return Err(crate::busy_err("active snapshots or commits pending"));
+            }
             s.draining = true;
-            if !s.open.is_empty() {
-                return Err(crate::busy_err("active snapshots pending"));
-            }
-            if s.confirmed == 0 {
-                return Ok(());
-            }
         }
-        self.admission_command(Command::Drain(c.process)).await?;
-        let j = Uuid::new_v4();
-        self.begin_change(
-            j,
-            simpledb_catalog::native::admission::Change::Revoke(c.process),
-        )
-        .await?;
-        self.finish_change(j, true).await?;
+        self.reap_instances().await?;
+        let instance = c.instance();
+        if self.clock_state().await?.floors.contains_key(&instance) {
+            self.admission_command(Command::Drain(instance)).await?;
+            // Re-enter an interrupted D fence using the same operation identity.
+            self.begin_change(
+                instance,
+                simpledb_catalog::native::admission::Change::Revoke(instance),
+            )
+            .await?;
+            self.finish_change(instance, true).await?;
+        }
         c.readers.lock().confirmed = 0;
+        Ok(())
+    }
+    pub(super) async fn resume_instance(&self) -> DbResult<()> {
+        let c = &self.clock;
+        // Cancellation may race a lost Drain/Revoke reply. Complete the
+        // fence before a new process identity is allowed to serve requests.
+        if c.readers.lock().draining {
+            self.drain_instance().await?;
+        }
+        let _serial = c.registration.lock().await;
+        if c.readers.lock().draining {
+            if self.clock_state().await?.floors.contains_key(&c.instance()) {
+                return Err(crate::busy_err(
+                    "finish old reader protection before resuming",
+                ));
+            }
+            let next = Uuid::new_v4();
+            self.volume.rotate(c.instance(), next)?;
+            *c.process.lock() = next;
+            *c.readers.lock() = Readers::default();
+        }
+        Ok(())
+    }
+    async fn reap_instances(&self) -> DbResult<()> {
+        // Only the process which reacquired the same exclusively locked
+        // store has positive proof that these readers have gone away.
+        for prior in self.volume.previous(self.clock.instance()) {
+            self.admission_command(Command::Exited(prior)).await?;
+            if self.clock_state().await?.floors.contains_key(&prior) {
+                self.begin_change(
+                    prior,
+                    simpledb_catalog::native::admission::Change::Revoke(prior),
+                )
+                .await?;
+                self.finish_change(prior, true).await?;
+            }
+            self.volume.forget(prior)?;
+        }
         Ok(())
     }
     pub(super) async fn guard_readers(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut q = self.clock.unpin.lock().take().unwrap();
         let mut interval = crate::skip_interval(Duration::from_secs(2));
         let mut pending = std::collections::VecDeque::new();
+        let mut sweep = tokio::time::interval(Duration::from_secs(30));
+        sweep.tick().await;
         loop {
             tokio::select! {
                 _=crate::tls::wait_shutdown(&mut stop)=>break,
@@ -410,12 +477,18 @@ impl Cluster {
                         tracing::warn!(%e,"instance protection retained");
                     }
                 }
+                _=sweep.tick()=>{
+                    if !self.volume.previous(self.clock.instance()).is_empty() {
+                        let _serial=self.clock.registration.lock().await;
+                        if let Err(e)=self.reap_instances().await {tracing::warn!(%e,"old reader protections retained")}
+                    }
+                }
                 Some(reader)=q.recv()=>pending.push_back(reader)
             }
             while let Some(reader) = pending.front().copied() {
                 if self
                     .admission_command(Command::Unpin {
-                        instance: self.clock.process,
+                        instance: self.clock.instance(),
                         reader,
                     })
                     .await
