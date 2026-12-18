@@ -1,4 +1,5 @@
 //! Unified binary (`bincode`) distributed RPC endpoint (`POST /internal/dist/rpc`).
+pub mod native;
 use crate::protocol::{HDR_TENANT, extract_bearer_token, header_str, quote_ident};
 use crate::server::{AppState, NodeRuntime};
 use crate::{busy_err, conflict_err, cor_err, int_err, match_secret, next_key_after, sem_err, unauth_err, unsup_err};

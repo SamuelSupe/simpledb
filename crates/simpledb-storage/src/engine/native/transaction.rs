@@ -1,0 +1,622 @@
+//! The primary data group is the only decision maker. The replicated prewrite
+//! contains everything a new coordinator needs to complete a secondary.
+use super::*;
+use gate::{Access, Operation};
+use simpledb_common::native::ClockGuard;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Protocol {
+    One,
+    Two,
+    Async,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Participant {
+    pub group: Uuid,
+    pub epoch: u64,
+    pub digest: [u8; 32],
+    pub count: u32,
+}
+impl Participant {
+    pub fn new(group: Uuid, epoch: u64, writes: &[WriteOp]) -> R<Self> {
+        if writes.is_empty() || writes.len() > 1 << 20 {
+            return Err(reject("invalid write count"));
+        }
+        let mut hash = Sha256::new();
+        for op in writes {
+            let key = op.key();
+            hash.update((key.len() as u64).to_be_bytes());
+            hash.update(key);
+            match op {
+                WriteOp::Put { value, .. } => {
+                    hash.update([1]);
+                    hash.update((value.len() as u64).to_be_bytes());
+                    hash.update(value);
+                }
+                WriteOp::Delete { .. } => hash.update([0]),
+            }
+        }
+        Ok(Self {
+            group,
+            epoch,
+            digest: hash.finalize().into(),
+            count: writes.len() as u32,
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Plan {
+    pub id: Uuid,
+    pub tenant: Tid,
+    pub start: u64,
+    pub instance: Uuid,
+    pub round: u64,
+    pub schema: u64,
+    pub tables: Vec<u64>,
+    pub guard: ClockGuard,
+    pub protocol: Protocol,
+    pub primary: u64,
+    pub participants: BTreeMap<u64, Participant>,
+    pub created_ms: u64,
+    pub resolve_after_ms: u64,
+}
+impl Plan {
+    pub fn digest(&self) -> R<[u8; 32]> {
+        Ok(sum(&bincode::serialize(self).map_err(int_err)?))
+    }
+    pub fn access(&self, id: u64) -> R<Access> {
+        Ok(Access {
+            instance: self.instance,
+            ts: self.start,
+            proof: self.guard,
+            tables: self.tables.clone(),
+            schema: self.schema,
+            epoch: self.participants.get(&id).ok_or(E::WriterFenced)?.epoch,
+        })
+    }
+    fn verify(&self, mode: Mode, identity: Identity, group: &Group) -> R<()> {
+        if self.guard.identity != identity
+            || self.id.is_nil()
+            || self.start == 0
+            || self.instance.is_nil()
+            || self.round == 0
+            || self.resolve_after_ms < self.created_ms
+            || self
+                .participants
+                .get(&group.id)
+                .is_none_or(|p| p.group != group.uuid)
+            || !self.participants.contains_key(&self.primary)
+            || self.participants.keys().any(|id| *id <= 1)
+            || self
+                .participants
+                .values()
+                .map(|p| p.group)
+                .collect::<BTreeSet<_>>()
+                .len()
+                != self.participants.len()
+            || (self.protocol == Protocol::One) != (self.participants.len() == 1)
+            || (mode == Mode::Strict && self.protocol == Protocol::Async)
+        {
+            return Err(E::WriterFenced);
+        }
+        self.guard.next_commit(self.start)?;
+        Ok(())
+    }
+    pub fn validate_prepares(&self, proofs: &BTreeMap<u64, Prepared>) -> R<u64> {
+        let digest = self.digest()?;
+        if proofs.len() != self.participants.len() {
+            return Err(reject("missing transaction participants"));
+        }
+        let mut min = self.guard.next_commit(self.start)?;
+        for (id, p) in &self.participants {
+            let w = proofs
+                .get(id)
+                .ok_or_else(|| reject("missing prewrite receipt"))?;
+            if w.id != self.id
+                || w.plan != digest
+                || w.applied.identity != self.guard.identity
+                || w.applied.position.group != p.group
+                || w.applied.position.index == 0
+                || w.applied.position.term == 0
+                || w.applied.digest != p.digest
+                || w.applied.round != self.round
+                || w.min_commit <= self.start
+                || w.min_commit & 1 != 1
+            {
+                return Err(reject("inconsistent prewrite receipt"));
+            }
+            min = min.max(w.min_commit);
+        }
+        self.guard.next_commit(min - 1)?;
+        Ok(min)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Prepared {
+    pub id: Uuid,
+    pub plan: [u8; 32],
+    pub applied: Applied,
+    pub min_commit: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Verdict {
+    pub plan: Plan,
+    pub commit: Option<u64>,
+    pub prepared: BTreeMap<u64, Prepared>,
+    pub applied: Applied,
+}
+impl Verdict {
+    pub fn verify(&self) -> R<()> {
+        let p = &self.plan;
+        if self.applied.identity != p.guard.identity
+            || self.applied.round != p.round
+            || self.applied.digest != p.digest()?
+            || self.applied.position.group
+                != p.participants.get(&p.primary).ok_or(E::WriterFenced)?.group
+            || self.applied.position.index == 0
+            || self.applied.position.term == 0
+        {
+            return Err(E::WriterFenced);
+        }
+        if let Some(t) = self.commit {
+            if t <= p.start || t & 1 == 0 || p.guard.next_commit(t - 1)? != t {
+                return Err(reject("invalid commit timestamp"));
+            }
+            if p.protocol != Protocol::One && t < p.validate_prepares(&self.prepared)? {
+                return Err(reject("commit below participant minimum"));
+            }
+        } else if !self.prepared.is_empty() {
+            return Err(reject("abort contains commit evidence"));
+        }
+        Ok(())
+    }
+    pub fn covered(&self, p: &Published) -> bool {
+        p.identity == self.applied.identity
+            && p.round >= self.plan.round
+            && p.manifest != [0; 32]
+            && std::iter::once(self.applied.position)
+                .chain(self.prepared.values().map(|v| v.applied.position))
+                .all(|at| p.through.get(&at.group).is_some_and(|n| *n >= at.index))
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Step {
+    Start {
+        plan: Plan,
+        writes: Vec<WriteOp>,
+        expected_lsn: u64,
+        min_commit: u64,
+    },
+    Decide {
+        plan: Plan,
+        commit: Option<u64>,
+        prepared: BTreeMap<u64, Prepared>,
+    },
+    Resolve(Verdict),
+    Complete {
+        tx: Uuid,
+        proofs: BTreeMap<u64, Applied>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Prepared(Plan, Prepared),
+    Final {
+        verdict: Verdict,
+        local: Applied,
+        lsn: u64,
+        complete: bool,
+    },
+}
+impl Status {
+    pub fn plan(&self) -> &Plan {
+        match self {
+            Self::Prepared(p, _) => p,
+            Self::Final { verdict, .. } => &verdict.plan,
+        }
+    }
+    pub fn verdict(&self) -> Option<&Verdict> {
+        match self {
+            Self::Final { verdict, .. } => Some(verdict),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Intent {
+    writes: Vec<WriteOp>,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub(super) struct Transactions {
+    records: BTreeMap<Uuid, Status>,
+    redo: BTreeMap<Uuid, Intent>,
+    locks: BTreeMap<B, Uuid>,
+    incomplete: BTreeSet<Uuid>,
+    private: BTreeMap<B, u64>,
+}
+impl Transactions {
+    pub(super) fn busy(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub(super) fn blocks(&self, op: &Operation) -> bool {
+        self.redo.keys().any(|id| {
+            let p = self.records[id].plan();
+            match op {
+                Operation::Schema { tables, .. } => {
+                    p.tables.is_empty() || p.tables.iter().any(|t| tables.contains(t))
+                }
+                Operation::Garbage { through } => p.start <= *through,
+                Operation::Revoke { instance } => p.instance == *instance,
+            }
+        })
+    }
+    pub(super) fn hold(&mut self, index: u64, writes: &[WriteOp]) {
+        for w in writes {
+            self.private.insert(w.key().clone(), index);
+        }
+    }
+    pub(super) fn published(&mut self, through: u64) {
+        self.private.retain(|_, i| *i > through);
+    }
+    fn check(&self, writes: &[WriteOp], tenant: Tid) -> R<()> {
+        let mut distinct = BTreeSet::new();
+        for w in writes {
+            let k = w.key();
+            if k.is_empty()
+                || (k[0] == NS_TENANT && extract_tenant_id(k) != Some(tenant))
+                || !distinct.insert(k)
+            {
+                return Err(reject("duplicate key or wrong tenant in participant"));
+            }
+            if self.private.contains_key(k) {
+                return Err(E::ServerBusy("waiting for publication".into()));
+            }
+            if self.locks.contains_key(k) {
+                return Err(E::ServerBusy("transaction resolution pending".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DataMachine {
+    pub fn transaction_status(&self, id: Uuid) -> Option<Status> {
+        self.active
+            .read()
+            .state
+            .transactions
+            .records
+            .get(&id)
+            .cloned()
+    }
+    pub fn unfinished(&self) -> Vec<Status> {
+        let a = self.active.read();
+        let t = &a.state.transactions;
+        t.incomplete
+            .iter()
+            .map(|id| t.records[id].clone())
+            .collect()
+    }
+    pub fn has_pending_read(&self, a: &Access) -> bool {
+        let guard = self.active.read();
+        let t = &guard.state.transactions;
+        t.redo.keys().any(|id| match &t.records[id] {
+            Status::Prepared(p, w) => {
+                w.min_commit <= a.ts
+                    && (p.tables.is_empty()
+                        || a.tables.is_empty()
+                        || a.tables.iter().any(|k| p.tables.contains(k)))
+            }
+            _ => false,
+        })
+    }
+    /// Called while the local leader's proposal sequencer is held. Only the
+    /// concrete precondition and timestamp are logged, never an SST read on apply.
+    pub async fn validate_transaction(&self, step: &mut Step) -> R<()> {
+        let Step::Start {
+            plan,
+            writes,
+            expected_lsn,
+            min_commit,
+        } = step
+        else {
+            return Ok(());
+        };
+        plan.verify(self.mode, self.identity, &self.group)?;
+        let (core, cur) = {
+            let a = self.active.read();
+            let s = &a.state;
+            if let Some(old) = s.transactions.records.get(&plan.id) {
+                if old.plan() != plan {
+                    return Err(reject("transaction ID reused"));
+                }
+                return Ok(());
+            }
+            s.gates.check(&s.cursor, &plan.access(self.group.id)?)?;
+            s.transactions.check(writes, plan.tenant)?;
+            (a.core.clone(), s.cursor.clone())
+        };
+        if cur.round != plan.round || cur.activated.is_none() {
+            return Err(E::WriterFenced);
+        }
+        *expected_lsn = cur.lsn;
+        *min_commit = plan.guard.next_commit(
+            plan.start
+                .max(cur.timestamp)
+                .max(core.lock_table.max_read_ts()),
+        )?;
+        if cur.visible_ts > plan.start {
+            for w in writes.iter() {
+                if core
+                    .read_entry(w.key(), cur.visible_ts)
+                    .await?
+                    .is_some_and(|(ts, _)| ts > plan.start)
+                {
+                    return Err(reject("key changed after transaction snapshot"));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn local_receipt(&self, p: &Plan, at: Position) -> R<Applied> {
+        Ok(Applied {
+            identity: self.identity,
+            round: p.round,
+            position: at,
+            digest: p.digest()?,
+        })
+    }
+    fn apply_version(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        p: &Plan,
+        writes: Vec<WriteOp>,
+        ts: u64,
+    ) -> R<u64> {
+        let bytes = writes.iter().map(|w| w.approx_bytes() as u64).sum();
+        let b = BatchCommand {
+            tenant: p.tenant,
+            request: p.id,
+            expected_lsn: state.cursor.lsn,
+            schema: p.schema,
+            round: p.round,
+            epoch: state.cursor.epoch,
+            timestamp: ts,
+            unix_ms: p.created_ms,
+            writes,
+        };
+        Ok(self
+            .apply_batch(state, core, at, b, p.digest()?, bytes)?
+            .1
+            .lsn)
+    }
+    pub(super) fn transaction(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        step: Step,
+    ) -> R<Status> {
+        let id = self.group.id;
+        let status = match step {
+            Step::Start {
+                plan: p,
+                writes,
+                expected_lsn,
+                min_commit,
+            } => {
+                p.verify(self.mode, self.identity, &self.group)?;
+                let participant = &p.participants[&id];
+                if &Participant::new(self.group.uuid, state.cursor.epoch, &writes)? != participant {
+                    return Err(reject("write set does not match plan"));
+                }
+                if let Some(old) = state.transactions.records.get(&p.id) {
+                    return if old.plan() == &p {
+                        Ok(old.clone())
+                    } else {
+                        Err(reject("transaction ID reused"))
+                    };
+                }
+                let cur = &mut state.cursor;
+                let access = p.access(id)?;
+                state.gates.check(cur, &access)?;
+                state.transactions.check(&writes, p.tenant)?;
+                if cur.activated.is_none()
+                    || p.round != cur.round
+                    || expected_lsn != cur.lsn
+                    || min_commit <= cur.timestamp.max(p.start)
+                    || p.guard.next_commit(min_commit - 1)? != min_commit
+                    || cur
+                        .clock
+                        .is_some_and(|g| g.revision == p.guard.revision && g != p.guard)
+                {
+                    return Err(E::WriterFenced);
+                }
+                if cur.clock.is_none_or(|g| g.revision < p.guard.revision) {
+                    if cur.clock.is_some_and(|g| g.exclusive > p.guard.exclusive) {
+                        return Err(E::WriterFenced);
+                    }
+                    cur.clock = Some(p.guard);
+                }
+                if p.protocol == Protocol::One {
+                    let local = self.local_receipt(&p, at)?;
+                    let lsn = self.apply_version(state, core, at, &p, writes, min_commit)?;
+                    let verdict = Verdict {
+                        plan: p,
+                        commit: Some(min_commit),
+                        prepared: Default::default(),
+                        applied: local.clone(),
+                    };
+                    Status::Final {
+                        verdict,
+                        local,
+                        lsn,
+                        complete: true,
+                    }
+                } else {
+                    let w = Prepared {
+                        id: p.id,
+                        plan: p.digest()?,
+                        min_commit,
+                        applied: Applied {
+                            identity: self.identity,
+                            position: at,
+                            digest: participant.digest,
+                            round: p.round,
+                        },
+                    };
+                    for op in &writes {
+                        state.transactions.locks.insert(op.key().clone(), p.id);
+                    }
+                    state.transactions.redo.insert(p.id, Intent { writes });
+                    Status::Prepared(p, w)
+                }
+            }
+            Step::Decide {
+                plan: p,
+                commit,
+                prepared,
+            } => {
+                p.verify(self.mode, self.identity, &self.group)?;
+                if id != p.primary {
+                    return Err(E::WriterFenced);
+                }
+                if let Some(old) = state.transactions.records.get(&p.id) {
+                    if old.plan() != &p {
+                        return Err(reject("transaction ID reused"));
+                    }
+                    if let Some(v) = old.verdict() {
+                        return if v.commit == commit {
+                            Ok(old.clone())
+                        } else {
+                            Err(reject("primary already decided"))
+                        };
+                    }
+                }
+                if commit.is_some() && p.protocol == Protocol::One {
+                    return Err(reject("one phase commit requires atomic writes"));
+                }
+                let v = Verdict {
+                    applied: self.local_receipt(&p, at)?,
+                    plan: p,
+                    commit,
+                    prepared,
+                };
+                self.apply_verdict(state, core, at, v)?
+            }
+            Step::Resolve(v) => {
+                v.plan.verify(self.mode, self.identity, &self.group)?;
+                if v.plan.primary == id {
+                    return Err(E::WriterFenced);
+                }
+                self.apply_verdict(state, core, at, v)?
+            }
+            Step::Complete { tx, proofs } => {
+                let mut s = state
+                    .transactions
+                    .records
+                    .get(&tx)
+                    .ok_or(E::WriterFenced)?
+                    .clone();
+                let Status::Final {
+                    verdict: v,
+                    complete,
+                    ..
+                } = &mut s
+                else {
+                    return Err(E::WriterFenced);
+                };
+                if *complete {
+                    return Ok(s);
+                }
+                if v.plan.primary != id
+                    || proofs.len() + 1 != v.plan.participants.len()
+                    || !v.plan.participants.iter().all(|(g, p)| {
+                        *g == id
+                            || proofs.get(g).is_some_and(|a| {
+                                a.digest == v.applied.digest
+                                    && a.identity == self.identity
+                                    && a.round == v.plan.round
+                                    && a.position.group == p.group
+                                    && a.position.term > 0
+                                    && a.position.index > 0
+                            })
+                    })
+                {
+                    return Err(reject("incomplete secondary acknowledgements"));
+                }
+                *complete = true;
+                s
+            }
+        };
+        let tx = status.plan().id;
+        if matches!(status, Status::Final { complete: true, .. }) {
+            state.transactions.incomplete.remove(&tx);
+        } else {
+            state.transactions.incomplete.insert(tx);
+        }
+        state.cursor.last_changed = at.index;
+        state.transactions.records.insert(tx, status.clone());
+        Ok(status)
+    }
+    fn apply_verdict(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        v: Verdict,
+    ) -> R<Status> {
+        v.verify()?;
+        let p = &v.plan;
+        let group = self.group.id;
+        if let Some(old) = state.transactions.records.get(&p.id) {
+            if old.plan() != p {
+                return Err(reject("different transaction plan"));
+            }
+            if let Some(prev) = old.verdict() {
+                return if prev == &v {
+                    Ok(old.clone())
+                } else {
+                    Err(reject("incompatible decision"))
+                };
+            }
+        }
+        let local = self.local_receipt(p, at)?;
+        let lsn = if let Some(ts) = v.commit {
+            let Some(Status::Prepared(_, w)) = state.transactions.records.get(&p.id) else {
+                return Err(reject("prewrite absent"));
+            };
+            if v.prepared.get(&group) != Some(w)
+                || ts <= state.cursor.gc
+                || state.cursor.lsn == u64::MAX
+            {
+                return Err(reject("cannot redo this decision"));
+            }
+            let writes = state
+                .transactions
+                .redo
+                .get(&p.id)
+                .ok_or_else(|| cor("prewrite payload absent"))?
+                .writes
+                .clone();
+            self.apply_version(state, core, at, p, writes, ts)?
+        } else {
+            state.cursor.lsn
+        };
+        if let Some(intent) = state.transactions.redo.remove(&p.id) {
+            for op in intent.writes {
+                state.transactions.locks.remove(op.key());
+            }
+        }
+        let complete = p.primary != group || p.participants.len() == 1;
+        Ok(Status::Final {
+            verdict: v,
+            local,
+            lsn,
+            complete,
+        })
+    }
+}

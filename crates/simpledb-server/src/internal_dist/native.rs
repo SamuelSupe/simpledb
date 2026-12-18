@@ -1,0 +1,322 @@
+//! Native transaction RPC. Only an internal caller may consume an Applied
+//! reply. A Strict external observer needs coverage of the primary and redo.
+use crate::native::{Cluster, DataRead, DataReply, Demand};
+use futures::{StreamExt, TryStreamExt, stream};
+use simpledb_common::{
+    DbError, DbResult,
+    native::{META, Mode, Published},
+    now_unix_ms,
+};
+use simpledb_storage::{
+    WriteOp,
+    engine::native::{
+        Action, ResultData,
+        transaction::{Plan, Prepared, Protocol, Status, Step, Verdict},
+    },
+};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub verdict: Verdict,
+    pub protection: Option<Published>,
+}
+pub fn visible(mode: Mode, v: &Verdict, root: Option<&Published>) -> DbResult<Resolved> {
+    v.verify()?;
+    let protection = match mode {
+        Mode::Balanced => None,
+        Mode::Strict => Some(
+            root.filter(|r| v.covered(r))
+                .ok_or_else(|| unknown(v.plan.id))?
+                .clone(),
+        ),
+    };
+    Ok(Resolved {
+        verdict: v.clone(),
+        protection,
+    })
+}
+fn unknown(id: Uuid) -> DbError {
+    DbError::CommitOutcomeUnknown(format!("transaction {id}"))
+}
+impl Cluster {
+    pub async fn transaction_step(&self, group: u64, step: Step) -> DbResult<Status> {
+        match self
+            .write_group(group, Action::Transaction(Box::new(step)))
+            .await?
+        {
+            ResultData::Transaction(status) => Ok(*status),
+            _ => Err(crate::cor_err("incorrect transaction response")),
+        }
+    }
+    pub async fn lookup_internal(&self, group: u64, tx: Uuid) -> DbResult<Option<Status>> {
+        match self.read_group(group, DataRead::Transaction(tx)).await? {
+            DataReply::Transaction(s) => Ok(s.map(|b| *b)),
+            _ => Err(crate::cor_err("incorrect status response")),
+        }
+    }
+    pub async fn lookup_decision(&self, primary: u64, tx: Uuid) -> DbResult<Resolved> {
+        let status = self
+            .lookup_internal(primary, tx)
+            .await?
+            .ok_or_else(|| unknown(tx))?;
+        let v = status
+            .verdict()
+            .filter(|v| v.plan.primary == primary)
+            .ok_or_else(|| unknown(tx))?;
+        if let Some(ts) = v.commit
+            && v.plan.protocol == Protocol::One
+            && ts > v.plan.start + 1
+        {
+            // The original coordinator may have crashed between local apply and
+            // AdvanceAtLeast. A successful status lookup has the same causal contract.
+            self.timestamp(Demand {
+                floor: ts,
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| unknown(tx))?;
+        }
+        self.client_decision(v).await
+    }
+    pub async fn client_decision(&self, v: &Verdict) -> DbResult<Resolved> {
+        let proof = if self.spec.dr.mode == Mode::Strict {
+            self.recovery()
+                .await
+                .map_err(|_| unknown(v.plan.id))?
+                .active
+        } else {
+            None
+        };
+        visible(self.spec.dr.mode, v, proof.as_ref())
+    }
+    pub async fn wait_for_decision(&self, v: &Verdict, budget: Duration) -> DbResult<Resolved> {
+        let wait = async {
+            loop {
+                match self.client_decision(v).await {
+                    Err(DbError::CommitOutcomeUnknown(_)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    r => return r,
+                }
+            }
+        };
+        tokio::time::timeout(budget, wait)
+            .await
+            .map_err(|_| unknown(v.plan.id))?
+    }
+    pub async fn start_participant(
+        &self,
+        id: u64,
+        p: &Plan,
+        writes: Vec<WriteOp>,
+    ) -> DbResult<Status> {
+        self.transaction_step(
+            id,
+            Step::Start {
+                plan: p.clone(),
+                writes,
+                expected_lsn: 0,
+                min_commit: 0,
+            },
+        )
+        .await
+    }
+    pub async fn prepare_transaction(
+        &self,
+        p: &Plan,
+        writes: BTreeMap<u64, Vec<WriteOp>>,
+    ) -> DbResult<BTreeMap<u64, Prepared>> {
+        if p.protocol == Protocol::One || !p.participants.keys().eq(writes.keys()) {
+            return Err(DbError::WriterFenced);
+        }
+        let receipts = stream::iter(writes)
+            .map(|(id, ops)| async move {
+                match self.start_participant(id, p, ops).await? {
+                    Status::Prepared(known, w) if known == *p => Ok((id, w)),
+                    Status::Final { verdict, .. } if verdict.commit.is_none() => {
+                        Err(DbError::TransactionAborted(p.id.to_string()))
+                    }
+                    _ => Err(unknown(p.id)),
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect::<BTreeMap<_, _>>()
+            .await?;
+        p.validate_prepares(&receipts)?;
+        Ok(receipts)
+    }
+    /// A crash at any point after this response leaves enough information on
+    /// the primary to finish all secondaries, even with S3 disconnected.
+    pub async fn decide_primary(
+        &self,
+        p: &Plan,
+        prepared: BTreeMap<u64, Prepared>,
+    ) -> DbResult<Verdict> {
+        let min = p.validate_prepares(&prepared)?;
+        // Advance before making a commit irrevocable. A failure still permits a
+        // checked rollback on the primary, never recovery by inference.
+        let t = self
+            .timestamp(Demand {
+                floor: min - 1,
+                ..Default::default()
+            })
+            .await?;
+        let ts = p.guard.next_commit(t.first)?;
+        let step = Step::Decide {
+            plan: p.clone(),
+            commit: Some(ts),
+            prepared,
+        };
+        match self.transaction_step(p.primary, step).await {
+            Ok(Status::Final { verdict, .. }) => Ok(verdict),
+            _ => self.read_primary(p).await,
+        }
+    }
+    async fn read_primary(&self, p: &Plan) -> DbResult<Verdict> {
+        match self.lookup_internal(p.primary, p.id).await {
+            Ok(Some(Status::Final { verdict, .. })) if verdict.plan == *p => Ok(verdict),
+            _ => Err(unknown(p.id)),
+        }
+    }
+    pub async fn abort_primary(&self, p: &Plan) -> DbResult<Verdict> {
+        let step = Step::Decide {
+            plan: p.clone(),
+            commit: None,
+            prepared: Default::default(),
+        };
+        match self.transaction_step(p.primary, step).await {
+            Ok(Status::Final { verdict, .. }) => Ok(verdict),
+            _ => self.read_primary(p).await,
+        }
+    }
+    pub async fn complete_secondaries(&self, v: &Verdict) -> DbResult<()> {
+        v.verify()?;
+        let p = &v.plan;
+        if p.participants.len() == 1 {
+            return Ok(());
+        }
+        let ids = p
+            .participants
+            .keys()
+            .filter(|id| **id != p.primary)
+            .copied()
+            .collect::<Vec<_>>();
+        let proofs = stream::iter(ids)
+            .map(|id| async move {
+                match self.transaction_step(id, Step::Resolve(v.clone())).await? {
+                    Status::Final { verdict, local, .. } if verdict == *v => Ok((id, local)),
+                    _ => Err(unknown(p.id)),
+                }
+            })
+            .buffer_unordered(8)
+            .try_collect()
+            .await?;
+        self.transaction_step(p.primary, Step::Complete { tx: p.id, proofs })
+            .await?;
+        Ok(())
+    }
+    async fn abort_on_error(&self, p: &Plan, error: DbError) -> DbResult<Verdict> {
+        let v = self.abort_primary(p).await?;
+        let _ = self.complete_secondaries(&v).await;
+        if v.commit.is_some() {
+            return Ok(v);
+        }
+        if self.spec.dr.mode == Mode::Strict {
+            self.wait_for_decision(&v, Duration::from_secs(8)).await?;
+        }
+        Err(error)
+    }
+    pub async fn commit_internal(
+        &self,
+        p: &Plan,
+        mut writes: BTreeMap<u64, Vec<WriteOp>>,
+    ) -> DbResult<Verdict> {
+        if !p.participants.keys().eq(writes.keys()) {
+            return Err(DbError::WriterFenced);
+        }
+        let v = if p.protocol == Protocol::One {
+            let ops = writes.remove(&p.primary).ok_or(DbError::WriterFenced)?;
+            match self.start_participant(p.primary, p, ops).await {
+                Ok(Status::Final { verdict, .. }) => verdict,
+                Err(DbError::CommitOutcomeUnknown(_)) => self.read_primary(p).await?,
+                Err(e) => return Err(e),
+                _ => return Err(unknown(p.id)),
+            }
+        } else {
+            let prepared = match self.prepare_transaction(p, writes).await {
+                Ok(pr) => pr,
+                Err(e) => return self.abort_on_error(p, e).await,
+            };
+            match self.decide_primary(p, prepared).await {
+                Ok(v) => v,
+                Err(e @ DbError::CommitOutcomeUnknown(_)) => return Err(e),
+                Err(e) => return self.abort_on_error(p, e).await,
+            }
+        };
+        if let Some(ts) = v.commit
+            && p.protocol == Protocol::One
+            && ts > p.start + 1
+        {
+            self.timestamp(Demand {
+                floor: ts,
+                ..Default::default()
+            })
+            .await
+            .map_err(|_| unknown(p.id))?;
+        }
+        if p.protocol == Protocol::Two {
+            // The durable decision outlives a failed secondary RPC. The repair
+            // worker also uses this exact branch after a coordinator shutdown.
+            if let Err(e) = self.complete_secondaries(&v).await {
+                tracing::debug!(%e,tx=%p.id,"secondary repair pending")
+            }
+        }
+        Ok(v)
+    }
+    pub async fn reconcile_transaction(&self, status: Status, now: u64) -> DbResult<()> {
+        let p = status.plan();
+        let v = if let Some(v) = status.verdict() {
+            v.clone()
+        } else {
+            match self.lookup_internal(p.primary, p.id).await? {
+                Some(Status::Final { verdict, .. }) if verdict.plan == *p => verdict,
+                _ if now >= p.resolve_after_ms => self.abort_primary(p).await?,
+                _ => return Err(crate::busy_err("undecided transaction")),
+            }
+        };
+        self.complete_secondaries(&v).await
+    }
+    pub(crate) async fn resolve_transactions(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut tick = crate::skip_interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tick.tick()=>{}}
+            let now = now_unix_ms();
+            let mut jobs = BTreeMap::new();
+            for peer in self.net.peers() {
+                let s = peer.status();
+                if s.group == META || !s.is_leader() {
+                    continue;
+                }
+                let Ok(m) = self.local_machine(s.group) else {
+                    continue;
+                };
+                for status in m.unfinished() {
+                    let p = status.plan();
+                    if status.verdict().is_some() || now >= p.resolve_after_ms {
+                        jobs.insert(p.id, status);
+                    }
+                }
+            }
+            stream::iter(jobs.into_values())
+                .for_each_concurrent(8, |s| async {
+                    if let Err(e) = self.reconcile_transaction(s, now).await {
+                        tracing::debug!(%e,"transaction recovery waiting")
+                    }
+                })
+                .await;
+        }
+    }
+}

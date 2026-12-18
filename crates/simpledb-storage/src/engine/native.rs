@@ -9,6 +9,7 @@ use uuid::Uuid;
 mod checkpoint;
 mod flush;
 pub mod gate;
+pub mod transaction;
 mod view;
 pub use flush::{Install, Upload};
 pub use view::DataView;
@@ -43,6 +44,7 @@ pub enum Action {
         decision: Position,
     },
     Batch(BatchCommand),
+    Transaction(Box<transaction::Step>),
     ReadFloor {
         proof: simpledb_common::native::ClockGuard,
         observed: u64,
@@ -89,6 +91,7 @@ pub enum ResultData {
     Written(BatchResult),
     Retired(Position),
     Witness(gate::Witness),
+    Transaction(Box<transaction::Status>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending {
@@ -102,6 +105,7 @@ struct Pending {
 struct State {
     cursor: Frontier,
     gates: gate::Gates,
+    transactions: transaction::Transactions,
     results: BTreeMap<Uuid, BatchResult>,
     pending: BTreeMap<u64, Pending>,
     objects: BTreeMap<String, ObjectVersion>,
@@ -247,7 +251,14 @@ impl DataMachine {
                 core.lock_table.set_persisted_read_ts_floor(cur.read_floor);
                 cur.last_changed = at.index;
             }
+            Action::Transaction(step) => {
+                let result = self.transaction(state, core, at, *step)?;
+                return Ok(ResultData::Transaction(Box::new(result)));
+            }
             Action::Fence(b, d) => {
+                if d.is_none() && state.transactions.blocks(&b.operation) {
+                    return Err(E::ServerBusy("unresolved transaction at barrier".into()));
+                }
                 if d.is_none()
                     && let gate::Operation::Garbage { through } = &b.operation
                     && core
@@ -278,6 +289,9 @@ impl DataMachine {
                         return Err(reject("timestamp below safe point"));
                     }
                 }
+                if state.transactions.busy() {
+                    return Err(E::ServerBusy("outstanding prewrites".into()));
+                }
                 if b.request.is_nil()
                     || b.writes.is_empty()
                     || b.epoch != cur.epoch
@@ -297,55 +311,9 @@ impl DataMachine {
                 }) {
                     return Err(reject("tenant key mismatch"));
                 }
-                let lsn = cur
-                    .lsn
-                    .checked_add(1)
-                    .ok_or_else(|| reject("LSN exhausted"))?;
-                let seg = WalSegment {
-                    writer_epoch: at.term,
-                    wal_seq: lsn,
-                    min_ts: b.timestamp,
-                    max_ts: b.timestamp,
-                    commit_unix_ms: b.unix_ms,
-                    records: vec![TxnWalRecord {
-                        commit_ts: b.timestamp,
-                        tenant_id: b.tenant,
-                        ops: b.writes,
-                    }],
-                    ..Default::default()
-                };
-                let result = BatchResult {
-                    applied: Applied {
-                        identity: self.identity,
-                        position: at,
-                        round: b.round,
-                        digest,
-                    },
-                    lsn,
-                    timestamp: b.timestamp,
-                };
-                state.results.insert(b.request, result.clone());
-                let bytes = command.len() as u64;
-                cur.last_changed = at.index;
-                cur.lsn = lsn;
-                cur.timestamp = b.timestamp;
-                cur.debt = cur.debt.saturating_add(bytes);
-                let held = if self.mode == Mode::Strict {
-                    Some(seg)
-                } else {
-                    make_visible(core, cur, &seg);
-                    None
-                };
-                state.pending.insert(
-                    at.index,
-                    Pending {
-                        lsn,
-                        ts: b.timestamp,
-                        bytes,
-                        held,
-                    },
-                );
-                return Ok(ResultData::Written(result));
+                let result = self.apply_batch(state, core, at, b, digest, command.len() as u64)?;
+                state.results.insert(result.0, result.1.clone());
+                return Ok(ResultData::Written(result.1));
             }
             Action::Protect(root) => {
                 let through = *root
@@ -374,10 +342,16 @@ impl DataMachine {
                     cur.debt = cur.debt.saturating_sub(p.bytes);
                     cur.protected_lsn = p.lsn;
                 }
+                state.transactions.published(through);
                 cur.protected_index = through;
                 cur.publication = root.sequence;
             }
             Action::Freeze { through } => {
+                if state.transactions.busy()
+                    || (self.mode == Mode::Strict && !state.pending.is_empty())
+                {
+                    return Err(E::ServerBusy("unresolved versions at flush".into()));
+                }
                 let mut g = core.state.write();
                 if through != cur.visible_lsn || g.0.is_empty() || !g.1.is_empty() {
                     return Err(reject("flush boundary changed"));
@@ -410,15 +384,77 @@ impl DataMachine {
     }
 }
 
+impl DataMachine {
+    fn apply_batch(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        b: BatchCommand,
+        digest: [u8; 32],
+        bytes: u64,
+    ) -> R<(Uuid, BatchResult)> {
+        let cur = &mut state.cursor;
+        let lsn = cur
+            .lsn
+            .checked_add(1)
+            .ok_or_else(|| reject("LSN exhausted"))?;
+        let seg = WalSegment {
+            writer_epoch: at.term,
+            wal_seq: lsn,
+            min_ts: b.timestamp,
+            max_ts: b.timestamp,
+            commit_unix_ms: b.unix_ms,
+            records: vec![TxnWalRecord {
+                commit_ts: b.timestamp,
+                tenant_id: b.tenant,
+                ops: b.writes,
+            }],
+            ..Default::default()
+        };
+        let result = BatchResult {
+            applied: Applied {
+                identity: self.identity,
+                position: at,
+                round: b.round,
+                digest,
+            },
+            lsn,
+            timestamp: b.timestamp,
+        };
+        cur.last_changed = at.index;
+        cur.lsn = lsn;
+        cur.timestamp = cur.timestamp.max(b.timestamp);
+        cur.debt = cur.debt.saturating_add(bytes);
+        let held = if self.mode == Mode::Strict {
+            state.transactions.hold(at.index, &seg.records[0].ops);
+            Some(seg)
+        } else {
+            make_visible(core, cur, &seg);
+            None
+        };
+        state.pending.insert(
+            at.index,
+            Pending {
+                lsn,
+                ts: b.timestamp,
+                bytes,
+                held,
+            },
+        );
+        Ok((b.request, result))
+    }
+}
+
 fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
     stage_wal_lock_puts(&core.lock_table, seg);
     let (cluster, tenants, tables) = apply_wal_ops(&core.state.read().0, seg);
     core.record_table_writes(&tables);
     core.bump_meta_epochs(cluster, &tenants, false, seg.max_ts);
-    core.atoms[A_VIS].store(seg.max_ts, REL);
+    core.atoms[A_VIS].fetch_max(seg.max_ts, REL);
     replay_wal_lock_ops(&core.lock_table, seg);
     cur.visible_lsn = seg.wal_seq;
-    cur.visible_ts = seg.max_ts;
+    cur.visible_ts = cur.visible_ts.max(seg.max_ts);
 }
 
 #[async_trait]

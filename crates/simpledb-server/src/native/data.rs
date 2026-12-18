@@ -10,6 +10,7 @@ use simpledb_common::{
 };
 use simpledb_consensus::Peer;
 use simpledb_storage::engine::native::gate::Access;
+use simpledb_storage::engine::native::transaction::Status as TxStatus;
 use simpledb_storage::{
     ObjectStoreClient, StorageEngine,
     cache::TieredCache,
@@ -37,6 +38,8 @@ pub enum DataRead {
     Barrier(Access),
     Progress,
     Resolve(Uuid),
+    Transaction(Uuid),
+    Unfinished,
     Point { key: Bytes, ts: Option<u64> },
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -46,6 +49,8 @@ pub enum DataReply {
     Barrier(Position, Frontier),
     Applied(ResultData),
     Resolution(Option<BatchResult>),
+    Transaction(Option<Box<TxStatus>>),
+    Unfinished(Vec<TxStatus>),
     Point(Option<(u64, Bytes)>),
 }
 impl Data {
@@ -80,7 +85,7 @@ impl Cluster {
         &self,
         id: u64,
         peer: &Peer,
-        action: Action,
+        mut action: Action,
     ) -> DbResult<DataReply> {
         let slot = self.data.local(id)?;
         let mut seen = slot.serial.lock().await;
@@ -100,6 +105,9 @@ impl Cluster {
             && slot.machine.receipt(b.request).is_none()
         {
             slot.machine.check_write(b.timestamp)?;
+        }
+        if let Action::Transaction(step) = &mut action {
+            slot.machine.validate_transaction(step).await?;
         }
         let cmd = slot.machine.command(status.term, action);
         let receipt = peer.propose(encode(&cmd)?).await?;
@@ -124,6 +132,9 @@ impl Cluster {
                 *seen = at.term;
             }
             m.check_access(access)?;
+            if m.has_pending_read(access) {
+                return Err(crate::busy_err("read waiting for primary decision"));
+            }
             if cur.read_floor < access.ts
                 || cur
                     .clock
@@ -165,6 +176,10 @@ impl Cluster {
             }
             DataRead::Barrier(_) => unreachable!(),
             DataRead::Progress => DataReply::Progress(at, machine.cursor()),
+            DataRead::Transaction(id) => {
+                DataReply::Transaction(machine.transaction_status(*id).map(Box::new))
+            }
+            DataRead::Unfinished => DataReply::Unfinished(machine.unfinished()),
             DataRead::Resolve(key) => DataReply::Resolution(machine.receipt(*key)),
             DataRead::Point { key, ts } => {
                 let view = machine.view();

@@ -1,0 +1,234 @@
+#[path = "../../simpledb-server/tests/support/native.rs"]
+mod support;
+use simpledb_common::{
+    DbError,
+    native::{Mode, Published},
+};
+use simpledb_router::native::{Changes, Replay, TxnRouter};
+use simpledb_server::{
+    internal_dist::native::visible,
+    native::{Cluster, DataRead, DataReply},
+};
+use simpledb_storage::{
+    WriteOp,
+    engine::native::transaction::{Protocol, Status, Step},
+};
+use std::{collections::BTreeMap, time::Duration};
+use support::{real_cluster, teardown};
+use tokio::time::{sleep, timeout};
+
+fn ops(value: &str) -> Changes {
+    [2, 3, 4]
+        .into_iter()
+        .map(|g| {
+            (
+                g,
+                vec![WriteOp::Put {
+                    key: format!("key-{g}").into(),
+                    value: value.to_owned().into(),
+                }],
+            )
+        })
+        .collect()
+}
+async fn check(c: &Cluster, v: &str) {
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let mut hits = 0;
+            for g in [2, 3, 4] {
+                if let Ok(DataReply::Point(Some((_, raw)))) = c
+                    .read_group(
+                        g,
+                        DataRead::Point {
+                            key: format!("key-{g}").into(),
+                            ts: None,
+                        },
+                    )
+                    .await
+                    && raw == v
+                {
+                    hits += 1;
+                }
+            }
+            if hits == 3 {
+                break;
+            }
+            sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires isolated MinIO"]
+async fn primary_recovery_before_and_after_decision_and_replay() {
+    let (root, s, mut nodes) = real_cluster(Mode::Balanced).await;
+    let mut router = TxnRouter::new(nodes[&1].cluster.clone());
+    let other = nodes[&2].cluster.clone();
+    let snap = router.cluster.snapshot(0, None, false).await.unwrap();
+    let writes = ops("aborted");
+    let tx = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+    assert_eq!(tx.protocol, Protocol::Async);
+    let all = router
+        .cluster
+        .prepare_transaction(&tx, writes.clone())
+        .await
+        .unwrap();
+    let mut missing = all.clone();
+    missing.remove(&3);
+    assert!(other.decide_primary(&tx, missing).await.is_err());
+    let mut corrupt = all.clone();
+    corrupt.get_mut(&4).unwrap().applied.digest[0] ^= 1;
+    assert!(other.decide_primary(&tx, corrupt).await.is_err());
+    // Coordinator stops without a primary decision. Another node resolves by a
+    // mutually exclusive primary abort command, never by inspecting the clock alone.
+    let pending = other.lookup_internal(3, tx.id).await.unwrap().unwrap();
+    other
+        .reconcile_transaction(pending, tx.resolve_after_ms)
+        .await
+        .unwrap();
+    let abort = other.lookup_decision(2, tx.id).await.unwrap();
+    assert!(abort.verdict.commit.is_none());
+    assert!(
+        other
+            .transaction_step(
+                2,
+                Step::Decide {
+                    plan: tx.clone(),
+                    commit: Some(snap.ts + 101),
+                    prepared: all
+                }
+            )
+            .await
+            .is_err()
+    );
+    let old = other
+        .start_participant(3, &tx, writes[&3].clone())
+        .await
+        .unwrap();
+    assert_eq!(old.verdict().unwrap().commit, None);
+    router.config.async_commit = false;
+    let writes = ops("committed");
+    let p = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
+    let all = router
+        .cluster
+        .prepare_transaction(&p, writes)
+        .await
+        .unwrap();
+    let verdict = router.cluster.decide_primary(&p, all).await.unwrap();
+    assert!(verdict.commit.is_some());
+    drop(snap);
+    drop(router);
+    nodes.remove(&1).unwrap().shutdown().await;
+    check(&other, "committed").await;
+    let proof = other.lookup_decision(2, p.id).await.unwrap();
+    assert_eq!(proof.verdict, verdict);
+    assert_eq!(other.abort_primary(&p).await.unwrap(), verdict);
+    nodes.insert(
+        1,
+        simpledb_server::native::start(support::config(&s, &root, 1, false))
+            .await
+            .unwrap(),
+    );
+    let router = TxnRouter::new(other.clone());
+    let r = Replay::new(1, "actor", "repeat", "/v1/query", "db", "", b"one");
+    let snapshot = other.snapshot(0, None, false).await.unwrap();
+    assert!(r.lookup(&router, &snapshot).await.unwrap().is_none());
+    let owner = router.owner(r.bucket).await.unwrap();
+    let write = BTreeMap::from([(owner, vec![r.mutation(b"original", 0)])]);
+    let plan = router.plan(&snapshot, 1, owner, vec![1], &write).unwrap();
+    assert_eq!(plan.protocol, Protocol::One);
+    let result = router
+        .commit(&plan, write.clone(), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let again = router
+        .commit(&plan, write, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(result.verdict, again.verdict);
+    let alt = TxnRouter::new(nodes[&3].cluster.clone());
+    let snapshot = alt.cluster.snapshot(0, None, false).await.unwrap();
+    assert_eq!(
+        r.lookup(&alt, &snapshot).await.unwrap().unwrap().1,
+        "original"
+    );
+    let mismatch = Replay::new(1, "actor", "repeat", "/v1/query", "db", "", b"two");
+    assert!(matches!(
+        mismatch.lookup(&alt, &snapshot).await,
+        Err(DbError::WriteConflict(_))
+    ));
+    let writes = ops("async");
+    let plan = router.plan(&snapshot, 1, 2, vec![1], &writes).unwrap();
+    let decision = router
+        .commit(&plan, writes, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(decision.verdict.commit.is_some());
+    check(&other, "async").await;
+    teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires isolated MinIO"]
+async fn strict_internal_evidence_never_authorizes_incomplete_client_results() {
+    let (root, s, nodes) = real_cluster(Mode::Strict).await;
+    let r = TxnRouter::new(nodes[&1].cluster.clone());
+    let c = &r.cluster;
+    let snapshot = c.snapshot(0, None, false).await.unwrap();
+    let w = ops("held");
+    let p = r.plan(&snapshot, 1, 2, vec![1], &w).unwrap();
+    assert_eq!(p.protocol, Protocol::Two);
+    let receipts = c.prepare_transaction(&p, w).await.unwrap();
+    let v = c.decide_primary(&p, receipts).await.unwrap();
+    assert!(matches!(
+        c.lookup_decision(2, p.id).await,
+        Err(DbError::CommitOutcomeUnknown(_))
+    ));
+    let mut proof = Published {
+        identity: s.identity,
+        sequence: 2,
+        round: p.round,
+        manifest: [2; 32],
+        through: BTreeMap::from([(v.applied.position.group, v.applied.position.index)]),
+    };
+    assert!(visible(Mode::Strict, &v, Some(&proof)).is_err());
+    for pr in v.prepared.values() {
+        proof
+            .through
+            .entry(pr.applied.position.group)
+            .or_insert(pr.applied.position.index);
+    }
+    assert!(
+        visible(Mode::Strict, &v, Some(&proof))
+            .unwrap()
+            .protection
+            .is_some()
+    );
+    c.complete_secondaries(&v).await.unwrap();
+    let Status::Final { complete, .. } = c.lookup_internal(2, p.id).await.unwrap().unwrap() else {
+        panic!()
+    };
+    assert!(complete);
+    assert!(matches!(
+        c.read_group(
+            2,
+            DataRead::Point {
+                key: "key-2".into(),
+                ts: None
+            }
+        )
+        .await
+        .unwrap(),
+        DataReply::Point(None)
+    ));
+    let newer = c.snapshot(0, None, false).await.unwrap();
+    let w = ops("blocked");
+    let later = r.plan(&newer, 1, 2, vec![1], &w).unwrap();
+    assert!(matches!(
+        c.start_participant(2, &later, w[&2].clone()).await,
+        Err(DbError::ServerBusy(_))
+    ));
+    teardown(root, nodes).await;
+}

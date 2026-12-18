@@ -99,6 +99,7 @@ pub enum MetaQuery {
     Directory,
     Recovery,
     Object(String),
+    Bucket(u16),
     Admission(admission::Query),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +107,7 @@ pub enum MetaReply {
     Directory(Box<Directory>),
     Recovery(Box<Recovery>),
     Object(Option<ObjectState>),
+    Owner(u64),
     Pending,
     Admission(Box<admission::Reply>),
 }
@@ -115,6 +117,7 @@ pub struct Image {
     pub recovery: Recovery,
     pub objects: Objects,
     pub admission: admission::Admission,
+    pub buckets: Vec<u64>,
 }
 impl Image {
     fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
@@ -124,6 +127,12 @@ impl Image {
                 &self.recovery,
                 q,
             )?))),
+            MetaQuery::Bucket(b) => Ok(MetaReply::Owner(
+                *self
+                    .buckets
+                    .get(*b as usize)
+                    .ok_or_else(|| bad("invalid replay bucket"))?,
+            )),
             MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
             MetaQuery::Recovery => Ok(MetaReply::Recovery(Box::new(self.recovery.clone()))),
             MetaQuery::Object(path) => Ok(MetaReply::Object(self.objects.get(path).cloned())),
@@ -169,6 +178,10 @@ impl MetaMachine {
                     recovery: Recovery::new(&self.spec, lineage),
                     objects: Objects::default(),
                     admission: Default::default(),
+                    // Bucket ownership is a provisioned part of M, independent of later membership.
+                    buckets: (0..4096)
+                        .map(|b| 2 + (b % self.spec.streams.len()) as u64)
+                        .collect(),
                 });
                 state.query(&MetaQuery::Directory)
             }
@@ -240,6 +253,14 @@ impl MetaMachine {
         let (pos, image): (Position, Option<Image>) = bincode::deserialize(bytes).map_err(bad)?;
         let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
         image.layout.validate(&self.spec)?;
+        if image.buckets.len() != 4096
+            || image
+                .buckets
+                .iter()
+                .any(|b| *b == META || !image.layout.placements.contains_key(b))
+        {
+            return Err(bad("invalid replay map"));
+        }
         if !self.valid_position(at) || pos != at || image.layout.initialized.index > at.index {
             return Err(bad("incorrect Meta checkpoint position"));
         }

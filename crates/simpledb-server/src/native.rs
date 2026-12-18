@@ -191,6 +191,7 @@ pub async fn start_with_store(
         tokio::spawn(cluster.clone().sequence(stop.clone())),
         tokio::spawn(cluster.clone().guard_readers(stop.clone())),
         tokio::spawn(cluster.clone().resume_changes(stop.clone())),
+        tokio::spawn(cluster.clone().resolve_transactions(stop.clone())),
         tokio::spawn(cluster.clone().maintain(stop)),
     ];
     Ok(Running {
