@@ -33,6 +33,10 @@ pub(super) enum Call {
         resume: bool,
     },
     Configuration(u64, simpledb_common::native::Position),
+    Confirm {
+        failure: simpledb_catalog::native::membership::Repair,
+        revision: u64,
+    },
     Query(MetaQuery),
     Time(Demand),
     Change(MetaCommand),
@@ -46,7 +50,10 @@ impl Call {
             Self::Change(_)
                 | Self::DataWrite(..)
                 | Self::Retire(_)
-                | Self::Admin(_)
+                | Self::Admin(
+                    membership::Administration::Submit { preview: false, .. }
+                        | membership::Administration::Cancel { .. }
+                )
                 | Self::Handoff { .. }
                 | Self::Quiesce { .. }
         )
@@ -59,6 +66,7 @@ pub(super) enum Reply {
     Handoff(simpledb_catalog::native::membership::Evidence),
     Quiesced(uuid::Uuid),
     Configuration(Vec<u8>),
+    Confirmed,
     Meta(MetaReply),
     Redirect(u64),
     Time(simpledb_tso::native::Ticket),
@@ -71,8 +79,11 @@ pub struct Info {
     pub instance: uuid::Uuid,
     pub revision: u64,
     pub available: u64,
+    pub copy: simpledb_consensus::CopyStats,
     pub bytes: BTreeMap<u64, u64>,
     pub scheduler_blocked: Option<String>,
+    pub restoring: std::collections::BTreeSet<u64>,
+    pub mount_errors: BTreeMap<u64, String>,
     pub identity: simpledb_common::native::Identity,
     pub groups: Vec<Status>,
     pub baseline: Baseline,
@@ -172,8 +183,11 @@ impl Cluster {
             instance: self.clock.instance(),
             available: fs2::available_space(&self.volume.path).unwrap_or_default(),
             bytes,
+            copy: self.net.copy_budget().stats(),
             revision: self.topology.revision(),
             scheduler_blocked: self.topology.blocked.read().clone(),
+            restoring: self.topology.restoring.read().clone(),
+            mount_errors: self.topology.mount_errors.read().clone(),
             streams: self.data.cursors(),
             node: self.net.local(),
             identity: self.spec.identity,
@@ -211,6 +225,10 @@ impl Cluster {
         if matches!(cmd, Call::Info) {
             return Ok(Reply::Info(Box::new(self.info())));
         }
+        if let Call::Confirm { failure, revision } = cmd {
+            self.confirm(failure, *revision).await?;
+            return Ok(Reply::Confirmed);
+        }
         if let Call::Quiesce { job, resume } = cmd {
             return Ok(Reply::Quiesced(
                 Box::pin(self.quiesce(*job, *resume)).await?,
@@ -231,7 +249,7 @@ impl Cluster {
             ));
         }
         match cmd {
-            Call::Info | Call::Quiesce { .. } => unreachable!(),
+            Call::Info | Call::Confirm { .. } | Call::Quiesce { .. } => unreachable!(),
             Call::Admin(req) => Ok(Reply::Admin(Box::new(Box::pin(self.admin(req)).await?))),
             Call::Handoff { job, revision, .. } => Ok(Reply::Handoff(
                 Box::pin(self.handoff(&peer, *job, *revision)).await?,

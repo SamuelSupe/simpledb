@@ -84,9 +84,10 @@ def submit(c, name, *params):
     return id
 
 
-def add(c, i, interrupt=False):
+def add(c, i, interrupt=False, zone=None):
+    prior = len(status(c)["directory"]["nodes"])
     a, b = ports(2)
-    n = dict(id=i, host=f"host-{i-1}", zone=f"az-{i-1}", store_id=str(uuid.uuid4()),
+    n = dict(id=i, host=f"host-{i-1}", zone=zone or f"az-{i-1}", store_id=str(uuid.uuid4()),
              internal=f"http://127.0.0.1:{a}", sql=f"http://127.0.0.1:{b}")
     member = c.dir / f"{i}.json"
     member.write_text(json.dumps(n))
@@ -120,7 +121,7 @@ def add(c, i, interrupt=False):
         c.start(i)
     r = wait_for(c, id)
     assert r["job"]["phase"] == "Completed"
-    assert len(r["directory"]["nodes"]) == len(c.nodes)
+    assert len(r["directory"]["nodes"]) == prior+1
     with contextlib.closing(c.connect(i)) as a:
         a.sql("SELECT 1")
     return r

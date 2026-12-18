@@ -5,16 +5,36 @@ use super::*;
 use simpledb_common::native::Placement as Policy;
 use std::collections::BTreeSet;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Failure {
+    Offline,
+    FailedReplica,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repair {
+    pub group: u64,
+    pub peer: u64,
+    pub source: u64,
+    pub witnesses: [u64; 2],
+    pub term: u64,
+    pub leader: u64,
+    pub meta_term: u64,
+    pub elapsed_ms: u64,
+    pub observations: u64,
+    pub cause: Failure,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Intent {
     Join(Node),
     Drain(u64),
+    Repair(Repair),
 }
 impl Intent {
     pub fn node(&self) -> u64 {
         match self {
             Self::Join(n) => n.id,
             Self::Drain(n) => *n,
+            Self::Repair(r) => r.source,
         }
     }
 }
@@ -28,6 +48,7 @@ pub struct Request {
 pub struct Resources {
     pub free: BTreeMap<u64, u64>,
     pub bytes: BTreeMap<u64, u64>,
+    pub degraded: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
@@ -61,6 +82,9 @@ pub enum Phase {
     Finalizing,
     Completed,
     Cancelled,
+    /// The new configuration is committed and verified by a quorum, but
+    /// another voter has since failed. No successful repair is reported.
+    Degraded,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
@@ -80,6 +104,7 @@ pub struct Job {
     pub completed: Vec<Position>,
     pub reserved: BTreeMap<u64, u64>,
     pub cancel: bool,
+    pub unavailable: Option<u64>,
     pub stop: Option<Stop>,
     pub finished: Option<Position>,
 }
@@ -105,6 +130,10 @@ impl Job {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fleet {
     pub revision: u64,
+    pub repairs: u64,
+    pub last_repair: Option<Uuid>,
+    /// Tickets for replacement must never reuse a disk known to have lost a log.
+    pub failed_stores: BTreeSet<Uuid>,
     pub next_peer: u64,
     pub current: Option<Job>,
     pub retired: BTreeMap<u64, Stop>,
@@ -114,6 +143,9 @@ impl Fleet {
     pub(super) fn new(spec: &ClusterSpec) -> Self {
         Self {
             revision: 1,
+            repairs: 0,
+            last_repair: None,
+            failed_stores: Default::default(),
             next_peer: spec
                 .nodes
                 .iter()
@@ -147,6 +179,15 @@ pub enum Command {
         job: Uuid,
         revision: u64,
         evidence: Evidence,
+    },
+    Unavailable {
+        job: Uuid,
+        revision: u64,
+        peer: u64,
+        term: u64,
+        observations: u64,
+        elapsed_ms: u64,
+        cause: Failure,
     },
     Cancel {
         job: Uuid,
@@ -262,6 +303,31 @@ impl Directory {
                 check.validate()?;
                 Phase::Joining
             }
+            Intent::Repair(f) => {
+                let p = self.placements.get(&f.group).ok_or(DbError::WriterFenced)?;
+                let voters = p
+                    .peers
+                    .iter()
+                    .filter(|(peer, _)| **peer != f.peer)
+                    .map(|(_, &n)| n)
+                    .collect::<BTreeSet<_>>();
+                if p.peers.get(&f.peer) != Some(&f.source)
+                    || voters.len() != 2
+                    || voters != f.witnesses.into_iter().collect()
+                    || !p.peers.contains_key(&f.leader)
+                    || f.leader == f.peer
+                    || f.term == 0
+                    || f.meta_term != at.term
+                    || (f.group == META && f.term != at.term)
+                    || f.elapsed_ms < spec.scheduling.offline_grace_ms
+                    || f.observations < 3
+                {
+                    return Err(conflict(
+                        "repair requires continuous failure, two remaining voters and a current M term",
+                    ));
+                }
+                Phase::Adding
+            }
             Intent::Drain(id) => {
                 if !nodes.contains_key(id) || nodes.len() <= 3 {
                     return Err(conflict("draining requires three other active hosts"));
@@ -284,13 +350,23 @@ impl Directory {
         let mut groups = self.placements.keys().copied().collect::<Vec<_>>();
         groups.sort_by_key(|&g| (g == META, g));
         for group in groups {
+            // A join with a missing voter adds capacity first. Leave every
+            // placement unchanged until the deficit is independently confirmed.
+            if matches!(&req.intent, Intent::Join(_)) && r.degraded {
+                break;
+            }
+            if matches!(&req.intent,Intent::Repair(f) if f.group!=group) {
+                continue;
+            }
             let before = &self.placements[&group].peers;
             let bytes = r.bytes.get(&group).copied().unwrap_or(0).max(1 << 20);
             let mut choices = vec![];
             let existing = zones(spec.placement, &nodes, before, group == META)?;
             for (&from, &source) in before {
                 for &target in nodes.keys() {
-                    if before.values().any(|&v| v == target) {
+                    if self.fleet.failed_stores.contains(&nodes[&target].store_id)
+                        || before.values().any(|&v| v == target)
+                    {
                         continue;
                     }
                     match &req.intent {
@@ -302,6 +378,7 @@ impl Directory {
                             continue;
                         }
                         Intent::Drain(n) if source != *n || target == *n => continue,
+                        Intent::Repair(f) if from != f.peer => continue,
                         _ => {}
                     }
                     let mut peers = before.clone();
@@ -339,6 +416,11 @@ impl Directory {
             let Some((std::cmp::Reverse(zones), _, _, target, source, from)) =
                 choices.first().copied()
             else {
+                if matches!(req.intent, Intent::Repair(_)) {
+                    return Err(busy(
+                        "no healthy target meeting host, zone, role and disk reservations",
+                    ));
+                }
                 if let Intent::Drain(id) = req.intent
                     && before.values().any(|&n| n == id)
                 {
@@ -378,6 +460,7 @@ impl Directory {
             completed: vec![],
             reserved,
             cancel: false,
+            unavailable: None,
             stop: None,
             finished: None,
         })
@@ -393,7 +476,9 @@ impl Image {
     ) -> DbResult<MetaReply> {
         let id = match &cmd {
             Command::Submit(req, _) => req.job,
-            Command::Advance { job, .. } | Command::Cancel { job, .. } => *job,
+            Command::Advance { job, .. }
+            | Command::Unavailable { job, .. }
+            | Command::Cancel { job, .. } => *job,
         };
         let current = self.layout.fleet.current.as_ref();
         let previous = self
@@ -438,6 +523,47 @@ impl Image {
                 d.advance(spec, at, &mut j, evidence)?;
                 j
             }
+            Command::Unavailable {
+                job,
+                revision,
+                peer,
+                term,
+                observations,
+                elapsed_ms,
+                cause,
+            } => {
+                let mut j = d.take(job, revision)?;
+                if !matches!(j.request.intent, Intent::Repair(_))
+                    || j.unavailable.is_some()
+                    || term != at.term
+                    || observations < 3
+                    || elapsed_ms < spec.scheduling.offline_grace_ms
+                {
+                    return Err(conflict(
+                        "automatic repair interruption lacks fresh failure evidence",
+                    ));
+                }
+                let m = j.current().cloned().ok_or(DbError::WriterFenced)?;
+                let node = match j.phase {
+                    Phase::Adding | Phase::Catching(_) | Phase::Promoting if peer == m.to => {
+                        // Never assume that a timed out promotion did not commit.
+                        // A leader will either finish the joint or fence the old learner.
+                        j.cancel = true;
+                        j.phase = Phase::Cancelling;
+                        m.target
+                    }
+                    Phase::Verifying => {
+                        let node = *m.after().get(&peer).ok_or(DbError::WriterFenced)?;
+                        j.unavailable = Some(peer);
+                        node
+                    }
+                    _ => return Err(conflict("cannot abandon a voting configuration")),
+                };
+                if cause == Failure::FailedReplica {
+                    d.fleet.failed_stores.insert(d.nodes[&node].store_id);
+                }
+                j
+            }
             Command::Cancel { job, revision } => {
                 let mut j = d.take(job, revision)?;
                 if !matches!(j.request.intent, Intent::Drain(_)) {
@@ -461,6 +587,17 @@ impl Image {
             d.fleet.current = Some(job);
         } else {
             job.reserved.clear();
+            if matches!(job.request.intent, Intent::Repair(_)) && !job.completed.is_empty() {
+                if job.phase == Phase::Completed {
+                    d.fleet.repairs = d.fleet.repairs.saturating_add(1);
+                    d.fleet.last_repair = Some(id);
+                }
+                if let Intent::Repair(f) = &job.request.intent
+                    && f.cause == Failure::FailedReplica
+                {
+                    d.fleet.failed_stores.insert(d.nodes[&f.source].store_id);
+                }
+            }
             self.history.insert(id, job);
         }
         self.layout = d;
@@ -508,7 +645,12 @@ impl Directory {
                 Phase::Catching(pos)
             }
             (Phase::Catching(_), Evidence::CaughtUp) => Phase::Promoting,
-            (Phase::Promoting | Phase::Cancelling, Evidence::EnteredJoint) => Phase::Joint,
+            (Phase::Promoting | Phase::Cancelling, Evidence::EnteredJoint) => {
+                if matches!(j.request.intent, Intent::Repair(_)) {
+                    j.cancel = false;
+                }
+                Phase::Joint
+            }
             (Phase::Joint, Evidence::LeftJoint) => Phase::Verifying,
             (Phase::Verifying, Evidence::Stable(pos)) => {
                 check(pos)?;
@@ -534,6 +676,13 @@ impl Directory {
             }
             (Phase::Finalizing, Evidence::Finished(instance)) => {
                 j.finished = Some(at);
+                if j.unavailable.is_some() {
+                    if !matches!(j.request.intent, Intent::Repair(_)) || j.completed.len() != 1 {
+                        return Err(DbError::WriterFenced);
+                    }
+                    j.phase = Phase::Degraded;
+                    return Ok(());
+                }
                 if j.cancel {
                     return {
                         j.phase = Phase::Cancelled;
@@ -616,10 +765,89 @@ mod tests {
             intent: Intent::Drain(1),
         };
         let r = Resources {
+            degraded: false,
             free: BTreeMap::from([(4, spec.dr.reserve_disk_bytes + (4 << 20))]),
             bytes: BTreeMap::new(),
         };
         (spec, image, at, req, r)
+    }
+    #[test]
+    fn repair_requires_current_survivors_independent_capacity_and_the_full_grace() {
+        let (mut spec, mut image, at, req, mut r) = fixture();
+        let f = Repair {
+            group: META,
+            peer: 3,
+            source: 3,
+            witnesses: [1, 2],
+            term: at.term,
+            leader: 1,
+            meta_term: at.term,
+            elapsed_ms: spec.scheduling.offline_grace_ms,
+            observations: 3,
+            cause: Failure::Offline,
+        };
+        let check = |d: &Directory, spec: &ClusterSpec, r: &Resources, f: Repair| {
+            d.plan(
+                spec,
+                &Request {
+                    intent: Intent::Repair(f),
+                    ..req.clone()
+                },
+                r,
+                at,
+            )
+        };
+        let j = check(&image.layout, &spec, &r, f.clone()).unwrap();
+        assert_eq!(j.changes.len(), 1);
+        assert_eq!(j.changes[0].target, 4);
+        assert_eq!(j.changes[0].from, 3);
+        assert_eq!(j.reserved[&4], 1 << 20);
+        for bad in [
+            Repair {
+                witnesses: [1, 1],
+                ..f.clone()
+            },
+            Repair {
+                witnesses: [1, 3],
+                ..f.clone()
+            },
+            Repair {
+                leader: 3,
+                ..f.clone()
+            },
+            Repair {
+                observations: 2,
+                ..f.clone()
+            },
+            Repair {
+                elapsed_ms: f.elapsed_ms - 1,
+                ..f.clone()
+            },
+            Repair {
+                meta_term: 2,
+                ..f.clone()
+            },
+            Repair {
+                term: 2,
+                ..f.clone()
+            },
+            Repair {
+                source: 4,
+                ..f.clone()
+            },
+        ] {
+            assert!(check(&image.layout, &spec, &r, bad).is_err());
+        }
+        let disk = image.layout.nodes[&4].store_id;
+        image.layout.fleet.failed_stores.insert(disk);
+        assert!(check(&image.layout, &spec, &r, f.clone()).is_err());
+        image.layout.fleet.failed_stores.clear();
+        r.free.insert(4, spec.dr.reserve_disk_bytes + (1 << 20) - 1);
+        assert!(check(&image.layout, &spec, &r, f.clone()).is_err());
+        r.free.insert(4, spec.dr.reserve_disk_bytes + (1 << 20));
+        spec.placement = Policy::RequireThreeZones;
+        image.layout.nodes.get_mut(&4).unwrap().zone = Some("ZONE-1".into());
+        assert!(check(&image.layout, &spec, &r, f).is_err());
     }
     #[test]
     fn evacuation_checks_the_whole_reservation_and_the_final_meta_placement() {

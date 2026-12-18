@@ -218,6 +218,14 @@ impl Cluster {
                 // The synced, contiguous suffix then covers every pending cut.
                 let protected = self.published_index(s.group).await?;
                 for (peer, node) in m.after() {
+                    // Only M may authorize a degraded finish, and only for a
+                    // repair whose replacement already left joint consensus.
+                    if j.unavailable == Some(peer) && peer != s.peer {
+                        if !matches!(j.request.intent, Intent::Repair(_)) {
+                            return Err(DbError::WriterFenced);
+                        }
+                        continue;
+                    }
                     let actual = self.target_status(&d, m, peer, node).await?;
                     if !same(&actual.voters, &m.after())
                         || !actual.outgoing.is_empty()

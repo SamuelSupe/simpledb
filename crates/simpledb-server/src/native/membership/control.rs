@@ -11,6 +11,7 @@ pub enum Administration {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Report {
+    pub health: Health,
     pub directory: Directory,
     pub job: Option<Job>,
     pub blocked: Option<String>,
@@ -51,14 +52,17 @@ impl Cluster {
         }
         Ok(info)
     }
-    async fn capacity(&self, d: &Directory) -> DbResult<Resources> {
+    async fn capacity(&self, d: &Directory, joining: bool) -> DbResult<Resources> {
         let mut r = Resources::default();
         let mut healthy = BTreeMap::<u64, usize>::new();
         let mut q = stream::iter(d.nodes.keys().copied().collect::<Vec<_>>())
             .map(|id| self.node_info(d, id))
             .buffer_unordered(8);
         while let Some(item) = q.next().await {
-            let info = item?;
+            let info = match item {
+                Ok(info) => info,
+                Err(_) => continue,
+            };
             r.free.insert(info.node, info.available);
             for s in info.groups {
                 if let Some(p) = d.placements.get(&s.group)
@@ -77,7 +81,15 @@ impl Cluster {
                 }
             }
         }
-        if d.placements.keys().any(|id| healthy.get(id) != Some(&3)) {
+        r.degraded = d.placements.keys().any(|id| healthy.get(id) != Some(&3));
+        if joining
+            && d.placements
+                .keys()
+                .any(|id| healthy.get(id).copied().unwrap_or_default() < 2)
+        {
+            return Err(wait("joining while a group lacks a confirmed majority"));
+        }
+        if !joining && r.degraded {
             return Err(wait(
                 "all current voters must be healthy for planned movement",
             ));
@@ -123,6 +135,9 @@ impl Cluster {
                 }
             }
             Administration::Submit { request, preview } => {
+                if matches!(request.intent, Intent::Repair(_)) {
+                    return Err(DbError::WriterFenced);
+                }
                 if let Some(old) = self.job(request.job).await? {
                     if old.request != *request {
                         return Err(DbError::WriteConflict(
@@ -143,7 +158,9 @@ impl Cluster {
                             return Err(crate::sem_err("peer TLS policy mismatch"));
                         }
                     }
-                    let capacity = self.capacity(&d).await?;
+                    let capacity = self
+                        .capacity(&d, matches!(request.intent, Intent::Join(_)))
+                        .await?;
                     if *preview {
                         Some(
                             d.plan(
@@ -183,6 +200,7 @@ impl Cluster {
             }
         };
         Ok(Report {
+            health: self.topology.health.read().clone(),
             directory: d,
             job,
             blocked: self.topology.blocked.read().clone(),
@@ -271,7 +289,7 @@ impl Cluster {
                         }
                         // A previous group's last observation may be stale by
                         // the time M finishes the last move. Recheck all voters.
-                        self.capacity(d).await?;
+                        self.capacity(d, false).await?;
                         departing = Some(info.instance);
                         let r = self.recovery().await?;
                         let publisher = self

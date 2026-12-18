@@ -329,3 +329,29 @@ python3 crates/simpledb-bin/tests/native_scale.py "$BIN" --groups 1 --mode stric
 | Strict | 12.378、8.648、8.755、13.346 | 33、26、35、33 | 136 / 164 / 34 |
 
 各次移动 9、7、8、10 个组。每个稳态逐台核实 13 组共 39 票，无残留 learner 或联合配置。全程含作业间的写入和两次排空取消。两轮均强杀过首次加入的节点，拒绝并发排空和缩至两台。Strict 在加入时强杀 M Leader，原作业换主续做。Balanced 在 M 移交时暂停发布，`Finalizing` 等待新发布者接管，随后又替换了所有初始节点。仅从 4、6、7 号原盘冷重启成功。两轮均在冷重启后核对相同数据，再计划退役和离线验证归档。另以 N = 5、G = 1 分别验证了两个无副本入口间的建表、写入和因果读。
+
+## 自动补副本
+
+新集群默认对 M 和各 D 开启修复。清单 `scheduling.offline_grace_ms` 默认为 60 000，`scheduling.recovery_bytes_per_sec` 默认为 67 108 864（64 MiB/s，下限 1 MiB/s）。参数属于不可变建群清单。快照和 learner 的增量日志在发送端限流，基线与引用的 SST 在拉取端限流。同一进程共享字节预算。投票心跳和正常多数派写入不等待这份预算。`cluster native-status` 的 `copy.bytes` 是累计计费字节，包含重试，`copy.queued_us` 为各次预订的等待时长之和。
+
+从 `cluster membership … status` 读取 M Leader 的观测。先比对 `health.term`、`health.revision`、`health.sampled_ms` 与当前任期、目录和时间，再看 `degraded` 中每个缺口的 `cause`、`elapsed_ms`、`observations`、`blocked`。`unreachable` 标记探测无响应的进程，`zone_degraded` 单列不足三区的组。`restoring`、`mount_errors`、`groups[].last_ack_ms` 分别表示本机正在装载、最近装载失败和当届 Leader 看到的 Raft 回复距今多久。各字段是观测值，不能拿来直接授权停机。
+
+1. M 约每秒采样。失联和日志故障分别计时，要求至少三次不同采样并达到宽限期。换任、采样中断超过四秒、故障类型变化、进程恢复或近期 Raft 回复会重置计时。正常选举不等宽限期。
+2. 原组须有两名保留成员，看到同一任期和 Leader，并有近期复制确认。M 和保留成员交叉探测故障方，读屏障复核任期。还要检查恢复根、当前发布权、主机、AZ、角色、可用字节与磁盘预留。S3 故障或缺少多数派时都不提交新换票。M 优先，单次只预留并修复一个组。
+3. 三机失一机时保留两票，不在同机补票。可先注册第四个独立主机，缺票期间的注册不搬动任何组，随后自动修复。强制三区时需补入合格 AZ。已确认丢过日志的卷列入 `fleet.failed_stores`，不能再接收新副本。持原卷返场只能恢复仍然合法的组。禁止用空目录恢复原身份。
+4. 修复期间再次失效见 `health.repair_blocker`。尚未进入联合配置时，由原组提交取消围栏，回收预留并选择新目标。若换票实际已提交，则先完成联合配置。退出联合配置后又缺一票，只有 M 再次确认持续故障、两份真实稳定配置和新的读屏障一致时，才允许以 `Degraded` 结束本次尝试，并按新配置另行补票。该结果不计入 `fleet.repairs`，不签发停机证明。失去多数派时等待原票恢复，不能靠超时放行。
+5. 成功计数和最后一份成功证据在 `fleet.repairs` 和 `fleet.last_repair`。用 `status --job-id` 复核观测、见证节点、原始和目标 peer、配置位置、预留释放与失效记录。替换副本不会移除整台机器，也不代表它可以直接销毁。
+
+### 第 5.15 步的故障演练
+
+使用 [native_repair.py](../crates/simpledb-bin/tests/native_repair.py) 和一次性 MinIO，每次新建 3 至 5 个进程及独立目录。示例使用 `python3 crates/simpledb-bin/tests/native_repair.py "$BIN" --mode strict --scenario reverify`。仅 `storage` 需要指定专用的 `SIMPLEDB_DISPOSABLE_MINIO_PID`。`default` 运行完整默认宽限期，其余场景使用 4 秒宽限和 2 MiB/s 的恢复预算以缩短演练。SQL 配额和同步提交语义不变。
+
+| 场景 | 核对结果 |
+|---|---|
+| `lost`、`default`、`return` | 短断联保留全部选票。长期宕机替换 M 与三个 D。M 修复中返场仅替换 M，三份原 D 保持有效 |
+| `disk`、`meta` | 丢失 D 日志时保留 M，仅替换 D。原卷正常重启时单独缺 M 日志，拒绝自行重建旧票，保留三个 D 并使用远程 M。显式引导仍拒绝缺失已绑定日志的卷 |
+| `spare`、`zone` | 无合格目标时给出具体阻塞原因。两票仍能读写，加入合格主机后补齐 |
+| `quorum`、`storage` | 再失一票时不提票、不确认写入。专用 MinIO 暂停时无新换票，恢复后完成 |
+| `retarget`、`reverify` | 新目标在入联合配置前或刚进入联合配置后中断，分别记录取消或降级，最终在另一台独立主机补齐 |
+
+以上均在 OrbStack Ubuntu 上以真实进程故障和隔离的本机存储目录验证。每轮核对四组的物理票数、旧 peer 失效、原盘冷重启和 SQL 结果。磁盘目录移出用于模拟日志目录丢失，未模拟硬件断电或真实可用区毁损。

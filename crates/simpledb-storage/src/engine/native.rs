@@ -591,7 +591,17 @@ impl StateMachine for DataMachine {
         self.export(at, false)
     }
     async fn stage(&self, at: Position, image: &[u8]) -> R<()> {
-        let active = self.load(at, image).await?;
+        let active = self.load(at, image, None).await?;
+        *self.staged.lock() = Some((at, sum(image), active));
+        Ok(())
+    }
+    async fn stage_learner(
+        &self,
+        at: Position,
+        image: &[u8],
+        limit: &simpledb_consensus::CopyBudget,
+    ) -> R<()> {
+        let active = self.load(at, image, Some(limit)).await?;
         *self.staged.lock() = Some((at, sum(image), active));
         Ok(())
     }
@@ -599,7 +609,7 @@ impl StateMachine for DataMachine {
         let staged = self.staged.lock().take();
         let active = match staged {
             Some((position, digest, active)) if position == at && digest == sum(image) => active,
-            _ => self.load(at, image).await?,
+            _ => self.load(at, image, None).await?,
         };
         *self.active.write() = active;
         self.changes.send_replace(at.index);

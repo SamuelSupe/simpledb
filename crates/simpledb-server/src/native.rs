@@ -194,7 +194,26 @@ impl Cluster {
             clock,
             sql_ready: Default::default(),
         });
-        cluster.boot_meta().await?;
+        // A bound volume can lose just its M journal. Keep the remaining
+        // D voters online and route Meta requests remotely. Reconciliation
+        // reports the missing log and will never recreate the original vote.
+        // Explicit bootstrap always fails closed on a missing bound log.
+        let lost_meta = !opts.bootstrap
+            && !joining
+            && cluster.volume.exists(META)
+            && cluster.topology.load().is_some()
+            && cluster
+                ._meta_pool
+                .as_ref()
+                .ok_or(DbError::WriterFenced)?
+                .journal()
+                .binding(META)?
+                .is_none();
+        if lost_meta {
+            tracing::warn!("missing bound Meta log, waiting for authorized replacement");
+        } else {
+            cluster.boot_meta().await?;
+        }
         Ok(cluster)
     }
 
@@ -291,6 +310,7 @@ async fn start_member(
         )),
         tokio::spawn(cluster.clone().watch_directory(stop.clone())),
         tokio::spawn(cluster.clone().schedule(stop.clone())),
+        tokio::spawn(cluster.clone().watch_health(stop.clone())),
         tokio::spawn(cluster.clone().serve_streams(stop.clone())),
         tokio::spawn(cluster.clone().backup_worker(stop.clone())),
         tokio::spawn(cluster.clone().sequence(stop.clone())),

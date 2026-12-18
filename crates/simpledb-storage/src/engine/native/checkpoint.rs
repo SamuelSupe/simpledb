@@ -100,7 +100,12 @@ impl DataMachine {
         Ok(Some(result))
     }
 
-    pub(super) async fn load(&self, at: Position, bytes: &[u8]) -> R<Active> {
+    pub(super) async fn load(
+        &self,
+        at: Position,
+        bytes: &[u8],
+        limit: Option<&simpledb_consensus::CopyBudget>,
+    ) -> R<Active> {
         if bytes.len() < 40
             || &bytes[..4] != MAGIC
             || sum(&bytes[36..]) != bytes[4..36]
@@ -160,6 +165,9 @@ impl DataMachine {
                 || !v.path.starts_with(&self.prefix())
             {
                 return Err(cor("invalid object reference"));
+            }
+            if let Some(budget) = limit {
+                budget.charge(sst.file_size).await;
             }
             let bytes = store
                 .get(&sst.path)

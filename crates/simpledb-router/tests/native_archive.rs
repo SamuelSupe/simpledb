@@ -490,17 +490,28 @@ async fn sealed_restore_copies_sst_and_discards_only_an_undecided_prewrite() {
     let first = write(&router, 2, "sst-key", "persisted".into())
         .await
         .unwrap();
-    let DataReply::Progress(_, f) = c.read_group(2, DataRead::Progress).await.unwrap() else {
-        panic!()
-    };
-    c.write_group(
-        2,
-        Action::Freeze {
-            through: f.visible_lsn,
-        },
-    )
+    // The Strict receipt proves that M already durably covers the write.
+    // D may still be applying Protect. A manual flush must wait for the same
+    // visibility boundary as the automatic flusher.
+    let through = timeout(Duration::from_secs(10), async {
+        loop {
+            let DataReply::Progress(_, f) = c.read_group(2, DataRead::Progress).await.unwrap()
+            else {
+                panic!()
+            };
+            if f.lsn > 0
+                && f.visible_lsn == f.lsn
+                && f.protected_lsn == f.lsn
+                && f.pending_writes == 0
+            {
+                return f.visible_lsn;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("protected write was not exposed on D");
+    c.write_group(2, Action::Freeze { through }).await.unwrap();
     timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(DataReply::Progress(_, p)) = c.read_group(2, DataRead::Progress).await

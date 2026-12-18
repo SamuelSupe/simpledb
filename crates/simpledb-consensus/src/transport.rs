@@ -37,6 +37,8 @@ struct Inner {
     groups: BTreeMap<u64, Uuid>,
     peers: RwLock<BTreeMap<u64, Peer>>,
     client: reqwest::Client,
+    budget: crate::CopyBudget,
+    learner: RwLock<Option<(u64, u64)>>,
 }
 
 pub struct Request {
@@ -86,7 +88,15 @@ impl Network {
             routes: RwLock::new(routes),
             groups: spec.groups().map(|g| (g.id, g.uuid)).collect(),
             client,
+            budget: crate::CopyBudget::new(spec.scheduling.recovery_bytes_per_sec),
+            learner: Default::default(),
         })))
+    }
+    pub fn copy_budget(&self) -> &crate::CopyBudget {
+        &self.0.budget
+    }
+    pub fn set_learner(&self, target: Option<(u64, u64)>) {
+        *self.0.learner.write() = target
     }
     pub fn local(&self) -> u64 {
         self.0.local
@@ -318,13 +328,19 @@ impl Network {
         let control = Arc::new(Semaphore::new(64));
         let data = Arc::new(Semaphore::new(64));
         let images = Arc::new(Semaphore::new(2));
+        let copy = Arc::new(Semaphore::new(8));
         tokio::spawn(async move {
             while let Some(packet) = rx.recv().await {
                 let Some(inner) = inner.upgrade() else { break };
                 let typ = packet.message.get_msg_type();
                 let snapshot = typ == MessageType::MsgSnapshot;
+                let catchup = typ == MessageType::MsgAppend
+                    && !packet.message.entries.is_empty()
+                    && *inner.learner.read() == Some((packet.group, packet.message.to));
                 let slots = if snapshot {
                     &images
+                } else if catchup {
+                    &copy
                 } else if typ == MessageType::MsgAppend {
                     &data
                 } else {
@@ -336,6 +352,12 @@ impl Network {
                     continue;
                 };
                 tokio::spawn(async move {
+                    if snapshot || catchup {
+                        inner
+                            .budget
+                            .charge(packet.message.compute_size().into())
+                            .await;
+                    }
                     let res = Network(inner).send(&packet, snapshot).await;
                     if let Err(e) = &res {
                         tracing::debug!(%e,to,"raft send failed");

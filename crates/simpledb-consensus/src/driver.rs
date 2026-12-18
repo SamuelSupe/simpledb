@@ -75,6 +75,7 @@ struct Driver {
     read_batch: Option<Vec<u8>>,
     waiting: usize,
     counters: PipelineStats,
+    last_ack: BTreeMap<u64, (u64, Instant)>,
     applied: u64,
     applied_term: u64,
     last_config: u64,
@@ -189,6 +190,7 @@ impl Peer {
             read_batch: None,
             waiting: 0,
             counters: Default::default(),
+            last_ack: Default::default(),
             applied,
             applied_term,
             last_config: applied,
@@ -427,6 +429,14 @@ impl Driver {
             outgoing: conf.take_voters_outgoing(),
             learners: conf.take_learners(),
             matched: r.prs().iter().map(|(id, p)| (*id, p.matched)).collect(),
+            last_ack_ms: self
+                .last_ack
+                .iter()
+                .filter_map(|(&id, (term, at))| {
+                    (*term == r.term && r.state == StateRole::Leader && r.prs().get(id).is_some())
+                        .then(|| (id, at.elapsed().as_millis() as u64))
+                })
+                .collect(),
             fault: None,
             counters: self.counters,
         };
@@ -504,6 +514,8 @@ impl Driver {
             }
         };
         if e.get_entry_type() != EntryType::EntryNormal {
+            self.last_ack
+                .retain(|id, _| self.node.raft.prs().get(*id).is_some());
             self.configs
                 .insert(e.index, self.node.raft.prs().conf().to_conf_state());
         }
@@ -899,8 +911,17 @@ impl Driver {
             if let Some(e) = event {
                 match e {
                     Event::Received(msg, _bytes) => {
+                        let ack = matches!(
+                            msg.get_msg_type(),
+                            MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
+                        ) && msg.term == self.node.raft.term
+                            && self.node.raft.state == StateRole::Leader;
+                        let from = msg.from;
+                        let term = msg.term;
                         if let Err(e) = self.node.step(msg) {
                             tracing::debug!(%e,"dropped raft message");
+                        } else if ack && self.node.raft.prs().get(from).is_some() {
+                            self.last_ack.insert(from, (term, Instant::now()));
                         }
                     }
                     Event::Feedback(to, snap, ok) => {

@@ -12,20 +12,28 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 mod control;
+mod health;
 mod replace;
 pub use control::{Administration, Report, administer};
+pub use health::{Degraded, Health};
 
 pub(super) struct Topology {
     cached: RwLock<Option<Arc<Directory>>>,
     pub(super) blocked: RwLock<Option<String>>,
+    pub(super) health: RwLock<Health>,
     pub(super) local_serial: tokio::sync::Mutex<()>,
+    pub(super) restoring: RwLock<std::collections::BTreeSet<u64>>,
+    pub(super) mount_errors: RwLock<BTreeMap<u64, String>>,
 }
 impl Topology {
     pub(super) fn new(known: Option<Directory>) -> Self {
         Self {
             cached: RwLock::new(known.map(Arc::new)),
             blocked: Default::default(),
+            health: Default::default(),
             local_serial: Default::default(),
+            restoring: Default::default(),
+            mount_errors: Default::default(),
         }
     }
     pub fn load(&self) -> Option<Arc<Directory>> {
@@ -48,6 +56,15 @@ pub(super) fn install(net: &Network, d: &Directory) -> DbResult<()> {
             routes.insert((id, peer), node);
         }
     }
+    // Once the new peer can vote it must no longer use the learner lane.
+    net.set_learner(
+        d.fleet
+            .current
+            .as_ref()
+            .filter(|j| matches!(j.phase, Phase::Adding | Phase::Catching(_)))
+            .and_then(Job::current)
+            .map(|m| (m.group, m.to)),
+    );
     net.install(
         d.nodes
             .iter()
@@ -66,9 +83,13 @@ pub(super) async fn join_directory(spec: &ClusterSpec, net: &Network) -> DbResul
                     remote(net, node, &query).await
                 {
                     d.validate(spec)?;
-                    if !d.fleet.current.as_ref().is_some_and(|j|j.phase==Phase::Joining &&
-                        matches!(&j.request.intent,Intent::Join(n) if n.id==net.local() && d.nodes.get(&net.local())==Some(n))) {
-                        return Err(DbError::WriterFenced)
+                    let permitted = d.fleet.current.as_ref().is_some_and(|j| {
+                        j.phase == Phase::Joining
+                            && matches!(&j.request.intent,Intent::Join(n)
+                            if n.id==net.local() && d.nodes.get(&net.local())==Some(n))
+                    });
+                    if !permitted {
+                        return Err(DbError::WriterFenced);
                     }
                     return Ok(*d);
                 }
@@ -134,8 +155,10 @@ impl Cluster {
                 else {
                     return Err(DbError::WriterFenced);
                 };
+                let budget = self.net.copy_budget();
+                budget.charge(piece.content.bytes).await;
                 let bytes = self.backup.repo.get(&piece.content).await?;
-                machine.stage(at, &bytes).await?;
+                machine.stage_learner(at, &bytes, budget).await?;
                 if !authorized(&self.directory().await?) {
                     return Err(DbError::WriterFenced);
                 }
@@ -216,17 +239,38 @@ impl Cluster {
                 }
             }
         }
+        // Isolate a bad log. A later, independent LS must still start,
+        // replicate and be visible to the repair controller.
+        self.topology
+            .mount_errors
+            .write()
+            .retain(|g, _| wanted.contains_key(g));
+        let mut failure = None;
         for (group, peer) in wanted {
             if self.net.peer(group).is_some() {
                 continue;
             }
-            if group == META {
-                self.mount_meta(peer).await?
+            self.topology.restoring.write().insert(group);
+            let result = if group == META {
+                self.mount_meta(peer).await
             } else {
-                self.mount(&d.placements[&group].group, peer).await?
+                self.mount(&d.placements[&group].group, peer).await
+            };
+            self.topology.restoring.write().remove(&group);
+            match result {
+                Ok(()) => {
+                    self.topology.mount_errors.write().remove(&group);
+                }
+                Err(e) => {
+                    self.topology
+                        .mount_errors
+                        .write()
+                        .insert(group, e.to_string());
+                    failure = Some(e);
+                }
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
     async fn refresh_directory(&self) -> DbResult<()> {
         let local = self.net.peer(META);

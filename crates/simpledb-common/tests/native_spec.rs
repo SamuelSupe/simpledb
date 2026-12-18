@@ -97,3 +97,21 @@ fn canonical_bootstrap_detects_reconfiguration_and_fences_prior_sessions() {
     assert!(!new.matches(Some(&uuid), Some("1")));
     assert!(!new.matches(Some(&uuid), None));
 }
+
+#[test]
+fn repair_parameters_are_validated_and_bound_to_the_cluster() {
+    let mut v = example();
+    let base = parse(&v).unwrap();
+    assert_eq!(base.scheduling.offline_grace_ms, 60_000);
+    v["scheduling"] = json!({"offline_grace_ms":8000});
+    let custom = parse(&v).unwrap();
+    assert_ne!(base.digest(), custom.digest());
+    assert_eq!(custom.scheduling.recovery_bytes_per_sec, 64 << 20);
+    for invalid in [
+        json!({"offline_grace_ms":0}),
+        json!({"recovery_bytes_per_sec":(1<<20)-1}),
+    ] {
+        v["scheduling"] = invalid;
+        assert!(parse(&v).is_err());
+    }
+}

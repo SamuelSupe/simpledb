@@ -95,12 +95,29 @@ pub struct Node {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scheduling {
+    pub offline_grace_ms: u64,
+    pub recovery_bytes_per_sec: u64,
+}
+impl Default for Scheduling {
+    fn default() -> Self {
+        Self {
+            offline_grace_ms: crate::cluster::ManagedRepairPolicy::default().offline_grace_ms,
+            recovery_bytes_per_sec: 64 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterSpec {
     pub identity: Identity,
     pub bootstrap_id: Uuid,
     #[serde(default)]
     pub placement: Placement,
+    #[serde(default)]
+    pub scheduling: Scheduling,
     pub dr: Backup,
     pub nodes: Vec<Node>,
     /// Only bootstrap voters use their node ID as their peer ID.
@@ -313,6 +330,12 @@ impl ClusterSpec {
                 "recovery root must be s3://bucket/nonempty-prefix without credentials",
             ));
         }
+        if self.scheduling.offline_grace_ms == 0 || self.scheduling.recovery_bytes_per_sec < 1 << 20
+        {
+            return Err(invalid(
+                "repair grace must be positive and recovery budget at least 1 MiB/s",
+            ));
+        }
         if self.dr.max_unprotected_bytes == 0
             || self.dr.reserve_disk_bytes == 0
             || self.dr.interval_ms == 0
@@ -387,7 +410,7 @@ impl ClusterSpec {
     }
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({"identity":self.identity,"manifest_digest":hex::encode(self.digest()),
-            "mode":self.dr.mode,"placement":self.placement,"nodes":self.nodes.len(),
+            "mode":self.dr.mode,"placement":self.placement,"scheduling":self.scheduling,"nodes":self.nodes.len(),
             "groups":self.groups().collect::<Vec<_>>()})
     }
 }

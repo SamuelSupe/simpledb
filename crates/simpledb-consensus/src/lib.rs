@@ -2,6 +2,8 @@
 mod disk;
 mod driver;
 mod pool;
+mod recovery;
+pub use recovery::{CopyBudget, CopyStats};
 #[cfg(test)]
 mod tests;
 pub use pool::Pool;
@@ -62,6 +64,8 @@ pub struct Status {
     pub outgoing: Vec<u64>,
     pub learners: Vec<u64>,
     pub matched: BTreeMap<u64, u64>,
+    /// Monotonic age of the last authenticated append/heartbeat reply in this term.
+    pub last_ack_ms: BTreeMap<u64, u64>,
     pub fault: Option<String>,
     pub counters: PipelineStats,
 }
@@ -117,6 +121,9 @@ pub trait StateMachine: Send + Sync + 'static {
     /// Validate and stage dependencies before an incoming image can replace the old log.
     async fn stage(&self, _at: Position, _image: &[u8]) -> DbResult<()> {
         Ok(())
+    }
+    async fn stage_learner(&self, at: Position, image: &[u8], _limit: &CopyBudget) -> DbResult<()> {
+        self.stage(at, image).await
     }
     async fn restore(&self, at: Position, image: &[u8]) -> DbResult<()>;
 }
