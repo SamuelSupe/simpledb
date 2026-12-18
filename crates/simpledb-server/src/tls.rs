@@ -27,7 +27,7 @@ fns! {
         let mut scfg = builder.with_single_cert(chain, key).map_err(|e| int_err(format!("configure TLS cert: {e}")))?;
         scfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()]; Ok(TlsAcceptor::from(Arc::new(scfg)))
     }
-    fn apply_client_tls(mut b: reqwest::ClientBuilder, ctls: Option<&ClientTlsConfig>) -> DbResult<reqwest::ClientBuilder> {
+    pub(crate) fn apply_client_tls(mut b: reqwest::ClientBuilder, ctls: Option<&ClientTlsConfig>) -> DbResult<reqwest::ClientBuilder> {
         if let Some(ct) = ctls {
             let (ca, id) = ct.load_pem_parts()?; if let Some(pem) = ca {
                 let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| int_err(format!("parse client CA: {e}")))?;

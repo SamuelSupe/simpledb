@@ -73,6 +73,7 @@ pub mod ha;
 pub mod internal_dist;
 pub mod metrics;
 pub mod migration;
+pub mod native;
 pub mod oidc;
 pub mod openapi;
 pub mod otel;

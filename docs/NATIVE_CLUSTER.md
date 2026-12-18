@@ -19,3 +19,23 @@ simpledb cluster validate-native --file deploy/native/cluster.example.json
 同一个日志引擎中每组只能有一个写入者。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。
 
 在 OrbStack 的 Ubuntu 中运行 `cargo test --locked -p simpledb-consensus`。三进程用例从独立目录启动，强杀 Leader 后向余下两票写入，截断日志，验证旧节点安装快照，并强杀整组三进程后核对前缀。其余用例覆盖投票成员替换、重复及迟到的追加消息、仅提交的 Ready、丢失多数、应用失败和刷盘失败。该测试使用小型确定性状态机，物理断电与跨机房延迟需另测。
+
+## 编译、引导与原盘重启
+
+在 OrbStack Ubuntu 中执行以下命令。`--no-default-features` 选择不依赖 etcd 的原生二进制。保留默认构建可运行原有受管命令。两种构建的文件名相同，切换构建时请分开目标目录。
+
+```sh
+cargo build --locked -p simpledb-bin --no-default-features --bin simpledb
+cargo tree --locked -p simpledb-bin --no-default-features -e normal
+```
+
+各节点使用同一份清单、同一份独立生成的二进制 peer 密钥和各自的持久目录。示例中 `$NODE` 分别取 1、2、3，`$STORE` 是本节点私有的绝对路径。仓库中的示例 UUID 仅用于一次性回环测试。
+
+```sh
+simpledb server --file "$SPEC" --node-id "$NODE" --store "$STORE" --peer-key "$KEY" --bootstrap
+simpledb cluster native-status --file "$SPEC" --node-id "$NODE" --peer-key "$KEY"
+```
+
+首次建群显式指定 `--bootstrap`。原盘重启去掉此参数。初始化期间可用相同清单续做。进程独占持久目录，`store.json` 绑定清单摘要、节点、卷和已经建立的组。禁止复制目录克隆投票权。发现错卷、日志缺失或集群身份不匹配时，保留故障卷并检查其余副本。状态接口显示真实选举和应用进度，内部 `/live` 只说明本机监听器可响应。`meta_initialized` 是本地观测，非 M 节点通过内部 RPC 和 Leader 的 ReadIndex 查询目录。
+
+回环环境可使用 HTTP。其他内部地址必须全部使用 HTTPS，并在两个命令上附加 `--peer-tls /run/secrets/peer.json`。该文件包含 `cert_path`、`key_path`、`client_ca_path`，分别指向节点证书、私钥和 CA 的 PEM 文件。证书需支持双向 TLS，并匹配清单中的服务地址。需要单独指定监听地址时使用 `--internal-bind`。

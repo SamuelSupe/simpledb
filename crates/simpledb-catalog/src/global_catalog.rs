@@ -2,6 +2,7 @@
 use crate::TableSchema;
 use crate::f1_ddl::{SchemaState, TableRouteMeta};
 use async_trait::async_trait;
+#[cfg(feature = "etcd")]
 use etcd_client::{Compare, CompareOp, GetOptions, Txn, TxnOp};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -105,9 +106,13 @@ fn contains_db_key(map: &HashMap<String, usize>, t: &str, d: &str) -> bool {
     }
     map.contains_key(&fmt_db_key(t, d))
 }
+#[cfg(feature = "etcd")]
 fn enc_json<T: Serialize>(v: &T) -> DbResult<Vec<u8>> { serde_json::to_vec(v).map_err(|e| DbError::Internal(e.to_string())) }
+#[cfg(feature = "etcd")]
 fn dec_json<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> { serde_json::from_slice(b).map_err(|e| DbError::Corruption(e.to_string())) }
+#[cfg(feature = "etcd")]
 fn parse_u64(b: &[u8]) -> u64 { std::str::from_utf8(b).ok().and_then(|s| s.parse().ok()).unwrap_or(0) }
+#[cfg(feature = "etcd")]
 fn rev_cmp(k: &str, rev: i64) -> Compare {
     if rev == 0 { Compare::create_revision(k, CompareOp::Equal, 0) } else { Compare::mod_revision(k, CompareOp::Equal, rev) }
 }
@@ -161,22 +166,31 @@ impl_gc_store! { MemoryGlobalCatalog; self;
     add_s3_sst_ref(r: &str, c: &str) -> usize => Ok(self.edit_ref(r, c, true));
     remove_s3_sst_ref(r: &str, c: &str) -> usize => Ok(self.edit_ref(r, c, false));
 }
+#[cfg(feature = "etcd")]
 #[path = "etcd_access.rs"]
 mod etcd_access;
+#[cfg(feature = "etcd")]
 pub(crate) use etcd_access::route_from_meta;
+#[cfg(feature = "etcd")]
 #[path = "managed_storage.rs"]
 mod managed_storage;
+#[cfg(feature = "etcd")]
 pub use managed_storage::ManagedBindingIdentity;
+#[cfg(feature = "etcd")]
 pub(crate) use managed_storage::{build_restored_binding_json, build_stream_marker_json};
+#[cfg(feature = "etcd")]
 #[path = "managed_ops.rs"]
 mod managed_ops;
+#[cfg(feature = "etcd")]
 pub use managed_ops::{ManagedSnapshot, PublishedLeader};
+#[cfg(feature = "etcd")]
 pub struct EtcdGlobalCatalog {
     lease: tokio::sync::Mutex<Option<(i64, std::time::Instant)>>,
     client: simpledb_common::etcd::Members,
     base: String,
     dr: std::sync::OnceLock<(Arc<crate::dr_meta::DrMetaStore>, u64)>,
 }
+#[cfg(feature = "etcd")]
 impl EtcdGlobalCatalog {
     pub async fn connect(cfg: &simpledb_common::config::EtcdConfig) -> DbResult<Arc<Self>> {
         let client = simpledb_common::etcd::Members::connect(cfg, "schema_version").await?;
@@ -264,6 +278,7 @@ impl EtcdGlobalCatalog {
         Err(conflict())
     }
 }
+#[cfg(feature = "etcd")]
 impl_gc_store! { EtcdGlobalCatalog; self;
     schema_version() -> u64 => Ok(self.get_raw(&self.k("schema_version"), false).await?.first().map_or(0, |b| parse_u64(b)));
     alloc_global_table_id() -> TableId => {

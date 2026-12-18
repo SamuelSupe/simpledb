@@ -35,6 +35,7 @@ use tower::ServiceExt;
 
 mod health;
 pub mod local;
+#[cfg(feature = "managed")]
 mod handoff;
 pub use health::probe_managed_node;
 use health::{handle_dn_health, handle_dn_ready};
@@ -446,6 +447,7 @@ impl RunningDataNode {
             .await;
     }
 }
+#[cfg(feature = "managed")]
 #[derive(Debug, Deserialize)]
 struct HandoffLsBody {
     target_node_id: String, target_url: String,
@@ -453,6 +455,7 @@ struct HandoffLsBody {
     source_term: Option<u64>, controller_lease: Option<i64>, placement_version: Option<u64>,
     reason: Option<simpledb_common::cluster::ManagedOpKind>,
 }
+#[cfg(feature = "managed")]
 fn default_handoff_wait_ms() -> u64 { 2_000 }
 #[derive(Debug, Deserialize)]
 struct MountLsBody { ls_id: String, #[serde(default = "default_primary_str")] role: String, storage_uri: String, #[serde(default)] primary_url: Option<String> }
@@ -560,6 +563,7 @@ async fn handle_dn_demote(State(dn): State<Arc<DataNodeState>>, headers: HeaderM
     }
 }
 
+#[cfg(feature = "managed")]
 async fn handle_dn_handoff(State(dn): State<Arc<DataNodeState>>, headers: HeaderMap, Path(ls_id): Path<String>, axum::Json(body): axum::Json<HandoffLsBody>) -> Response {
     if let Err(r) = check_datanode_admin(&dn, &headers) { return r; }
     let Some(host) = dn.resolve_ls(Some(&ls_id)) else { return json_err(StatusCode::NOT_FOUND, "LS not found"); };
@@ -666,9 +670,10 @@ pub async fn start_datanode_on(listener: TcpListener, initial_shards: Vec<LsMoun
         .route("/v1/datanode/ready", get(handle_dn_ready))
         .route("/v1/datanode/safe_ts_batch", post(handle_dn_safe_ts_batch))
         .route("/v1/datanode/shards", post(handle_dn_mount)).route("/v1/datanode/shards/{ls_id}", delete(handle_dn_unmount))
-        .route("/v1/datanode/shards/{ls_id}/promote", post(handle_dn_promote)).route("/v1/datanode/shards/{ls_id}/demote", post(handle_dn_demote))
-        .route("/v1/datanode/shards/{ls_id}/handoff", post(handle_dn_handoff))
-        .fallback(dispatch_ls_http).with_state(state.clone());
+        .route("/v1/datanode/shards/{ls_id}/promote", post(handle_dn_promote)).route("/v1/datanode/shards/{ls_id}/demote", post(handle_dn_demote));
+    #[cfg(feature = "managed")]
+    let http_router = http_router.route("/v1/datanode/shards/{ls_id}/handoff", post(handle_dn_handoff));
+    let http_router = http_router.fallback(dispatch_ls_http).with_state(state.clone());
     let grpc_router = Router::new().fallback(dispatch_ls_grpc).with_state(state.clone());
     let join_handle = tokio::spawn(serve_axum_and_grpc_with_optional_tls(listener, http_router, Some(grpc_router), tls_acc, shutdown_rx));
     Ok(RunningDataNode { addr, tls_enabled, state, shutdown_tx, join_handle })

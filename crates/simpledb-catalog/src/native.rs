@@ -1,0 +1,222 @@
+//! Deterministic Meta-Raft commands. No network access, local leases or wall clock on apply.
+use async_trait::async_trait;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use simpledb_common::{
+    DbError, DbResult,
+    native::{ClusterSpec, Group, Identity, META, Mode, Node, Position},
+};
+use simpledb_consensus::StateMachine;
+use std::{collections::BTreeMap, sync::Arc};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Placement {
+    pub group: Group,
+    pub epoch: u64,
+    /// Peer IDs are immutable. Replacing a node allocates a fresh one.
+    pub peers: BTreeMap<u64, u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Directory {
+    pub identity: Identity,
+    pub bootstrap_id: Uuid,
+    pub digest: [u8; 32],
+    pub initialized: Position,
+    pub mode: Mode,
+    pub default_cell: String,
+    pub nodes: BTreeMap<u64, Node>,
+    pub placements: BTreeMap<u64, Placement>,
+    pub version: u64,
+}
+impl Directory {
+    fn initial(spec: &ClusterSpec, at: Position) -> Self {
+        Self {
+            identity: spec.identity,
+            bootstrap_id: spec.bootstrap_id,
+            digest: spec.digest(),
+            initialized: at,
+            mode: spec.dr.mode,
+            default_cell: spec.default_cell.clone(),
+            nodes: spec.nodes.iter().map(|n| (n.id, n.clone())).collect(),
+            placements: spec
+                .groups()
+                .map(|group| {
+                    (
+                        group.id,
+                        Placement {
+                            peers: group.voters.into_iter().map(|p| (p, p)).collect(),
+                            group,
+                            epoch: 1,
+                        },
+                    )
+                })
+                .collect(),
+            version: 1,
+        }
+    }
+    pub fn validate(&self, spec: &ClusterSpec) -> DbResult<()> {
+        if self.identity != spec.identity
+            || self.bootstrap_id != spec.bootstrap_id
+            || self.digest != spec.digest()
+            || self.mode != spec.dr.mode
+            || self.initialized.group != spec.groups().next().unwrap().uuid
+            || self.initialized.index == 0
+            || self.initialized.term == 0
+            || self.version == 0
+            || self.placements.len() != spec.groups().count()
+            || !spec.groups().all(|g| {
+                self.placements
+                    .get(&g.id)
+                    .is_some_and(|p| p.group == g && p.epoch != 0)
+            })
+        {
+            return Err(bad("metadata incarnation or placement mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MetaCommand {
+    Bootstrap { id: Uuid, digest: [u8; 32] },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MetaQuery {
+    Directory,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MetaReply {
+    Directory(Box<Directory>),
+    Pending,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Image {
+    pub layout: Directory,
+}
+impl Image {
+    fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
+        match q {
+            MetaQuery::Directory => Ok(MetaReply::Directory(Box::new(self.layout.clone()))),
+        }
+    }
+}
+pub struct MetaMachine {
+    spec: Arc<ClusterSpec>,
+    image: RwLock<Option<Image>>,
+}
+
+fn bad(s: impl std::fmt::Display) -> DbError {
+    DbError::Corruption(format!("meta: {s}"))
+}
+impl MetaMachine {
+    pub fn new(spec: Arc<ClusterSpec>) -> Self {
+        Self {
+            spec,
+            image: RwLock::new(None),
+        }
+    }
+    /// The service must complete a fresh ReadIndex before using this view for a decision.
+    pub fn query(&self, q: &MetaQuery) -> DbResult<MetaReply> {
+        match self.image.read().as_ref() {
+            Some(i) => i.query(q),
+            None => Ok(MetaReply::Pending),
+        }
+    }
+    fn execute(&self, at: Position, cmd: MetaCommand) -> DbResult<MetaReply> {
+        let mut guard = self.image.write();
+        match cmd {
+            MetaCommand::Bootstrap { id, digest } => {
+                if self.spec.bootstrap_id != id || self.spec.digest() != digest {
+                    return Err(DbError::WriteConflict("conflicting bootstrap".into()));
+                }
+                let state = guard.get_or_insert_with(|| Image {
+                    layout: Directory::initial(&self.spec, at),
+                });
+                state.query(&MetaQuery::Directory)
+            }
+        }
+    }
+    fn valid_position(&self, at: Position) -> bool {
+        self.spec
+            .groups()
+            .any(|g| g.id == META && g.uuid == at.group)
+            && at.index > 0
+            && at.term > 0
+    }
+}
+
+#[async_trait]
+impl StateMachine for MetaMachine {
+    async fn apply(&self, at: Position, command: &[u8]) -> DbResult<Vec<u8>> {
+        if !self.valid_position(at) {
+            return Err(bad("wrong Meta group"));
+        }
+        let cmd = bincode::deserialize(command).map_err(bad)?;
+        bincode::serialize(&self.execute(at, cmd)).map_err(bad)
+    }
+    async fn checkpoint(&self, at: Position) -> DbResult<Option<Vec<u8>>> {
+        let image = self.image.read();
+        if image.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(bincode::serialize(&(at, &*image)).map_err(bad)?))
+    }
+    async fn restore(&self, at: Position, bytes: &[u8]) -> DbResult<()> {
+        let (pos, image): (Position, Option<Image>) = bincode::deserialize(bytes).map_err(bad)?;
+        let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
+        image.layout.validate(&self.spec)?;
+        if !self.valid_position(at) || pos != at || image.layout.initialized.index > at.index {
+            return Err(bad("incorrect Meta checkpoint position"));
+        }
+        *self.image.write() = Some(image);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn bootstrap_is_idempotent_and_snapshots_are_bound() {
+        let spec = Arc::new(
+            ClusterSpec::parse(include_bytes!(
+                "../../../deploy/native/cluster.example.json"
+            ))
+            .unwrap(),
+        );
+        let machine = MetaMachine::new(spec.clone());
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 2,
+        };
+        let again = Position { index: 3, ..at };
+        let cmd = MetaCommand::Bootstrap {
+            id: spec.bootstrap_id,
+            digest: spec.digest(),
+        };
+        let bin = bincode::serialize(&cmd).unwrap();
+        assert_eq!(
+            machine.apply(at, &bin).await.unwrap(),
+            machine.apply(again, &bin).await.unwrap()
+        );
+        assert!(
+            machine
+                .execute(
+                    again,
+                    MetaCommand::Bootstrap {
+                        id: Uuid::new_v4(),
+                        digest: spec.digest()
+                    }
+                )
+                .is_err()
+        );
+        let snap = machine.checkpoint(again).await.unwrap().unwrap();
+        let copy = MetaMachine::new(spec.clone());
+        assert!(copy.restore(at, &snap).await.is_err());
+        copy.restore(again, &snap).await.unwrap();
+        assert_eq!(copy.image.read().as_ref().unwrap().layout.initialized, at);
+    }
+}

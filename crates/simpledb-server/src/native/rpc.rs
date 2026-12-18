@@ -1,0 +1,221 @@
+//! A single implementation of local and authenticated remote group requests.
+use super::*;
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use bytes::Bytes;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use simpledb_catalog::native::{MetaCommand, MetaQuery, MetaReply};
+use simpledb_consensus::Status;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+const RPC: &str = "/internal/v1/cluster";
+const MAX: usize = (36 << 20) + 64;
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum Call {
+    Info,
+    Query(MetaQuery),
+    Change(MetaCommand),
+}
+impl Call {
+    fn mutates(&self) -> bool {
+        matches!(self, Self::Change(_))
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub(super) enum Reply {
+    Info(Box<Info>),
+    Meta(MetaReply),
+    Redirect(u64),
+}
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Info {
+    pub node: u64,
+    pub identity: simpledb_common::native::Identity,
+    pub groups: Vec<Status>,
+    pub meta_initialized: bool,
+    pub sql_ready: bool,
+}
+
+pub(super) struct Dispatch {
+    hints: RwLock<BTreeMap<u64, u64>>,
+    permits: Semaphore,
+}
+impl Dispatch {
+    pub fn new() -> Self {
+        Self {
+            hints: Default::default(),
+            permits: Semaphore::new(256),
+        }
+    }
+}
+pub(super) fn encode<T: Serialize>(t: &T) -> DbResult<Vec<u8>> {
+    bincode::serialize(t).map_err(crate::int_err)
+}
+pub(super) fn decode<T: serde::de::DeserializeOwned>(b: &[u8]) -> DbResult<T> {
+    bincode::deserialize(b).map_err(crate::cor_err)
+}
+fn wrong() -> DbError {
+    crate::cor_err("unexpected group reply")
+}
+
+async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<Reply> {
+    let buf = encode(cmd)?;
+    let reply = net
+        .call(node, RPC, &buf, Duration::from_secs(6))
+        .await
+        .map_err(|e| {
+            if cmd.mutates() {
+                DbError::CommitOutcomeUnknown(format!("internal RPC to {node}: {e}"))
+            } else {
+                crate::busy_err(e)
+            }
+        })?;
+    decode::<DbResult<Reply>>(&reply)?
+}
+pub async fn inspect(net: &Network, id: u64) -> DbResult<Info> {
+    match remote(net, id, &Call::Info).await? {
+        Reply::Info(info) => Ok(*info),
+        _ => Err(wrong()),
+    }
+}
+async fn accept(State(cluster): State<Arc<Cluster>>, frame: Bytes) -> Result<Vec<u8>, StatusCode> {
+    let req = cluster
+        .net
+        .verify(RPC, frame)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let call: Call = decode(&req.body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let body =
+        encode(&cluster.execute(&call).await).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(cluster.net.reply(RPC, &req, &body))
+}
+
+impl Cluster {
+    pub(super) fn router(self: &Arc<Self>) -> Router {
+        self.net.router().merge(
+            Router::new()
+                .route(RPC, post(accept))
+                .route("/live", get(|| async { "ok" }))
+                .layer(DefaultBodyLimit::max(MAX))
+                .with_state(self.clone()),
+        )
+    }
+    pub fn info(&self) -> Info {
+        let groups = self.net.peers().iter().map(|p| p.status()).collect();
+        Info {
+            node: self.net.local(),
+            identity: self.spec.identity,
+            groups,
+            sql_ready: false,
+            meta_initialized: matches!(
+                self.meta.query(&MetaQuery::Directory),
+                Ok(MetaReply::Directory(_))
+            ),
+        }
+    }
+    async fn execute(&self, cmd: &Call) -> DbResult<Reply> {
+        let _slot = self
+            .dispatch
+            .permits
+            .try_acquire()
+            .map_err(|_| crate::busy_err("busy group endpoint"))?;
+        if matches!(cmd, Call::Info) {
+            return Ok(Reply::Info(Box::new(self.info())));
+        }
+        let id = META;
+        let Some(peer) = self.net.peer(id) else {
+            return Ok(Reply::Redirect(0));
+        };
+        let status = peer.status();
+        if !status.is_leader() {
+            return Ok(Reply::Redirect(
+                self.net.node(id, status.leader).unwrap_or(0),
+            ));
+        }
+        match cmd {
+            Call::Info => unreachable!(),
+            Call::Query(q) => {
+                let at = peer.read_index().await?;
+                let result = self.meta.query(q)?;
+                if !peer.status().is_leader() || peer.status().term != at.term {
+                    return Err(crate::busy_err("metadata leadership changed"));
+                }
+                Ok(Reply::Meta(result))
+            }
+            Call::Change(c) => {
+                let ack = peer.propose(encode(c)?).await?;
+                Ok(Reply::Meta(decode::<DbResult<MetaReply>>(&ack.result)??))
+            }
+        }
+    }
+    pub(super) async fn route(&self, group: u64, cmd: &Call) -> DbResult<Reply> {
+        let g = self
+            .spec
+            .groups()
+            .find(|g| g.id == group)
+            .ok_or_else(|| crate::sem_err("unknown group"))?;
+        let leader = self
+            .net
+            .peer(group)
+            .and_then(|p| self.net.node(group, p.status().leader))
+            .or_else(|| self.dispatch.hints.read().get(&group).copied());
+        let mut targets = g.voters.to_vec();
+        targets.reverse();
+        if let Some(n) = leader {
+            targets.push(n);
+        }
+        let mut attempted = std::collections::BTreeSet::new();
+        let mut err = crate::busy_err(format!("group {group} has no available leader"));
+        while let Some(node) = targets.pop() {
+            if node == 0 || !attempted.insert(node) {
+                continue;
+            }
+            let reply = if node == self.net.local() {
+                self.execute(cmd).await
+            } else {
+                remote(&self.net, node, cmd).await
+            };
+            match reply {
+                Ok(Reply::Redirect(n)) => targets.push(n),
+                Ok(reply) => {
+                    self.dispatch.hints.write().insert(group, node);
+                    return Ok(reply);
+                }
+                Err(e @ DbError::ServerBusy(_)) => {
+                    err = e;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.dispatch.hints.write().remove(&group);
+        Err(err)
+    }
+    pub async fn read_meta(&self, q: MetaQuery) -> DbResult<MetaReply> {
+        match self.route(META, &Call::Query(q)).await? {
+            Reply::Meta(r) => Ok(r),
+            _ => Err(wrong()),
+        }
+    }
+    pub async fn write_meta(&self, c: MetaCommand) -> DbResult<MetaReply> {
+        match self.route(META, &Call::Change(c)).await? {
+            Reply::Meta(r) => Ok(r),
+            _ => Err(wrong()),
+        }
+    }
+    pub async fn directory(&self) -> DbResult<simpledb_catalog::native::Directory> {
+        match self.read_meta(MetaQuery::Directory).await? {
+            MetaReply::Directory(layout) => {
+                layout.validate(&self.spec)?;
+                Ok(*layout)
+            }
+            MetaReply::Pending => Err(crate::busy_err("cluster is initializing")),
+        }
+    }
+}

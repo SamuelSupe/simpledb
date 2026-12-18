@@ -46,13 +46,21 @@ pub struct Request {
 }
 impl Network {
     pub fn new(spec: &ClusterSpec, local: u64, key: &[u8]) -> DbResult<Self> {
+        Self::with_client(spec, local, key, reqwest::Client::builder())
+    }
+    pub fn with_client(
+        spec: &ClusterSpec,
+        local: u64,
+        key: &[u8],
+        builder: reqwest::ClientBuilder,
+    ) -> DbResult<Self> {
         spec.validate()?;
         if local == 0 || key.len() < 32 {
             return Err(fault(
                 "peer authentication requires a node and at least 32 key bytes",
             ));
         }
-        let client = reqwest::Client::builder()
+        let client = builder
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(2))

@@ -26,12 +26,12 @@ license = "Apache-2.0"
 simpledb-common = { path = "crates/simpledb-common" }
 simpledb-consensus = { path = "crates/simpledb-consensus" }
 simpledb-proto = { path = "crates/simpledb-proto" }
-simpledb-tso = { path = "crates/simpledb-tso" }
-simpledb-storage = { path = "crates/simpledb-storage" }
+simpledb-tso = { path = "crates/simpledb-tso", default-features = false }
+simpledb-storage = { path = "crates/simpledb-storage", default-features = false }
 simpledb-txn = { path = "crates/simpledb-txn" }
-simpledb-catalog = { path = "crates/simpledb-catalog" }
+simpledb-catalog = { path = "crates/simpledb-catalog", default-features = false }
 simpledb-sql = { path = "crates/simpledb-sql" }
-simpledb-server = { path = "crates/simpledb-server" }
+simpledb-server = { path = "crates/simpledb-server", default-features = false }
 simpledb-router = { path = "crates/simpledb-router" }
 simpledb-sdk = { path = "crates/simpledb-sdk" }
 
