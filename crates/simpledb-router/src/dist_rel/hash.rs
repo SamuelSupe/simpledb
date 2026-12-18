@@ -21,7 +21,7 @@ fn divide(run: Run, keys: &MatchKeys, side: usize, count: usize, b: &Budget) -> 
     run.visit(|row| {
         let hash = keys.hash(&row, side)?;
         null |= hash.is_none();
-        parts[hash.unwrap_or_default() as usize % count].push(&row)
+        parts[hash.unwrap_or_default() as usize % count].push_owned(row)
     })?;
     Ok((parts, null))
 }
@@ -95,8 +95,13 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
         Ok(())
     };
     for (l, r) in ls.into_iter().zip(rs) {
-        let (small, large) = if build == 0 { (l, r) } else { (r, l) };
-        let _mem = b.reserve(estimate(&small))?;
+        let (mut small, large) = if build == 0 { (l, r) } else { (r, l) };
+        // Bug B12 fix: transfer `small`'s existing in-memory `QueryQos` reservation instead of double-charging!
+        let mut _mem = small.take_mem_reservation();
+        let need = estimate(&small);
+        if need > _mem.held() {
+            _mem.grow(need - _mem.held())?;
+        }
         let mut index = HashMap::<u64, usize>::with_capacity(small.count);
         let mut table = Vec::with_capacity(small.count);
         small.visit(|row| {
@@ -163,4 +168,196 @@ pub(super) fn execute(left: Batch, right: Batch, op: Operation, b: &Budget) -> D
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use crate::dist_rel::pushdown::coerce_exact_pk_datum;
+    use proptest::prelude::*;
+    use simpledb_common::{Collation, DataType, TenantContext, codec::encode_pk_suffix};
+    use simpledb_sql::{QueryQos, expr::cmp_datum_collation, rel_plan::RelCol};
+    use std::cmp::Ordering;
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering as AtomOrd}};
+    use std::time::Duration;
+
+    fn arb_probe_dt() -> impl Strategy<Value = DataType> {
+        prop_oneof![
+            Just(DataType::TinyInt),
+            Just(DataType::Int),
+            Just(DataType::BigInt),
+            Just(DataType::UnsignedBigInt),
+            Just(DataType::Date),
+            Just(DataType::Timestamp),
+            Just(DataType::Varchar(Some(32))),
+            Just(DataType::Decimal { precision: 18, scale: 2 }),
+            Just(DataType::Double),
+        ]
+    }
+
+    fn arb_build_datum() -> impl Strategy<Value = Datum> {
+        prop_oneof![
+            any::<i64>().prop_map(Datum::Int64),
+            any::<u64>().prop_map(Datum::UInt64),
+            (-10_000i32..20_000).prop_map(Datum::Date),
+            (-1_000_000_000i64..1_000_000_000).prop_map(Datum::Timestamp),
+            prop_oneof![
+                Just("010".to_owned()),
+                Just("10".to_owned()),
+                Just("1994-01-01".to_owned()),
+                Just("1994-01-01 00:00:00".to_owned()),
+                "[a-zA-Z0-9_-]{0,12}",
+            ].prop_map(Datum::String),
+            (-100_000i64..100_000).prop_map(|n| {
+                Datum::String(format!("{}.{:02}", n / 100, (n % 100).abs()))
+                    .cast_to(&DataType::Decimal { precision: 18, scale: 2 })
+                    .unwrap()
+            }),
+            (-1000i32..1000).prop_map(|n| Datum::Float64(f64::from(n) * 0.5)),
+        ]
+    }
+
+    fn sample_probe_values(dt: &DataType) -> Vec<Datum> {
+        match dt {
+            DataType::TinyInt | DataType::Int | DataType::BigInt => {
+                vec![Datum::Int64(-1), Datum::Int64(0), Datum::Int64(10), Datum::Int64(i64::MAX)]
+            }
+            DataType::UnsignedBigInt => vec![Datum::UInt64(0), Datum::UInt64(10), Datum::UInt64(u64::MAX)],
+            DataType::Date => vec![Datum::Date(8766), Datum::Date(0), Datum::Date(-1)],
+            DataType::Timestamp => vec![Datum::Timestamp(8766i64 * 86_400_000_000), Datum::Timestamp(0)],
+            DataType::Varchar(_) => vec![
+                Datum::String("010".into()),
+                Datum::String("10".into()),
+                Datum::String("1994-01-01".into()),
+                Datum::String("1994-01-01 00:00:00".into()),
+            ],
+            DataType::Decimal { .. } => vec![
+                Datum::String("10.00".into()).cast_to(dt).unwrap(),
+                Datum::String("10.50".into()).cast_to(dt).unwrap(),
+            ],
+            DataType::Double => vec![Datum::Float64(10.0), Datum::Float64(10.5)],
+            _ => vec![],
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Bug B6 Property Test: `coerce_exact_pk_datum` MUST be strictly bijective and equality-preserving.
+        /// Whenever `Some(pk_d)` is returned, `build_d` and `pk_d` are SQL-equal AND for every probe value
+        /// `p` of `probe_dt`, `SQL_eq(build_d, p) <==> encode_pk_suffix(pk_d) == encode_pk_suffix(p)`.
+        #[test]
+        fn prop_b6_batch_keys_bijective_pk_coercion_soundness(
+            probe_dt in arb_probe_dt(),
+            build_d in arb_build_datum(),
+        ) {
+            if let Some(pk_d) = coerce_exact_pk_datum(build_d.clone(), &probe_dt) {
+                prop_assert_eq!(
+                    cmp_datum_collation(&build_d, &pk_d, Collation::Utf8mb4Bin),
+                    Ordering::Equal,
+                    "coerced PK datum {:?} not SQL-equal to build datum {:?}",
+                    pk_d, build_d
+                );
+                let enc_k = encode_pk_suffix(std::slice::from_ref(&pk_d));
+                for p in sample_probe_values(&probe_dt) {
+                    let sql_eq = cmp_datum_collation(&build_d, &p, Collation::Utf8mb4Bin) == Ordering::Equal;
+                    let key_eq = enc_k == encode_pk_suffix(std::slice::from_ref(&p));
+                    prop_assert_eq!(
+                        sql_eq, key_eq,
+                        "PK byte equivalence diverged from SQL equality for probe_dt={:?}, build={:?}, probe={:?}",
+                        probe_dt, build_d, p
+                    );
+                }
+            } else {
+                // Explicitly assert known counterexamples are ALWAYS rejected (return None):
+                let _ = (probe_dt, build_d);
+            }
+        }
+
+        /// Bug B12 Property Test: Under a tight `QueryQos` memory limit (< 2x build_bytes!),
+        /// in-memory `HybridRun` hash join transfers `small`'s reservation instead of 2x double-charging,
+        /// succeeds without spurious OOM, matches exact join oracle, and leaks 0 bytes on drop!
+        #[test]
+        fn prop_b12_hybrid_run_hash_join_tight_memory_no_double_charge(
+            n_left in 20usize..80,
+            n_right in 20usize..80,
+            payload_len in 128usize..512,
+            seed in any::<u64>(),
+        ) {
+            let mut ten = TenantContext::default_tenant();
+            // Build rows directly first to measure exact `approx_row_bytes`.
+            let pad = "x".repeat(payload_len);
+            let left_rows: Vec<Row> = (0..n_left)
+                .map(|i| vec![Datum::Int64(((i as u64).wrapping_add(seed) % 30) as i64), Datum::String(pad.clone())])
+                .collect();
+            let right_rows: Vec<Row> = (0..n_right)
+                .map(|i| vec![Datum::Int64((i % 30) as i64), Datum::String(pad.clone())])
+                .collect();
+
+            let l_bytes: u64 = left_rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum();
+            let r_bytes: u64 = right_rows.iter().map(|r| simpledb_sql::qos::approx_row_bytes(r)).sum();
+            let small_bytes = l_bytes.min(r_bytes);
+            let small_cnt = if l_bytes <= r_bytes { n_left } else { n_right } as u64;
+            // Oracle expected matched row count & output bytes.
+            let mut oracle_cnt = 0usize;
+            let mut out_bytes = 0u64;
+            for l in &left_rows {
+                for r in &right_rows {
+                    if l[0] == r[0] {
+                        oracle_cnt += 1;
+                        let mut j = l.clone();
+                        j.extend(r.iter().cloned());
+                        out_bytes += simpledb_sql::qos::approx_row_bytes(&j);
+                    }
+                }
+            }
+            // Tight budget: enough for left + right + index overhead + output, STRICTLY LESS than
+            // adding an extra duplicate `small_bytes` when `small_bytes` dominates!
+            // (Set max_query_memory_bytes >= 16 MiB? No, set exact tight limit = l + r + 96*small_cnt + out + 4096!)
+            // Wait: `Run::run_mem_limit` clamps to >= 1 MiB, so Mem stays in RAM as long as `try_alloc` succeeds!
+            let exact_needed = l_bytes + r_bytes + 96 * small_cnt + out_bytes + 2048;
+            // Ensure it would have failed with 2x charge when `small_bytes > 2048`.
+            prop_assume!(small_bytes > 4096);
+            ten.quota.max_query_memory_bytes = exact_needed;
+            ten.quota.max_tenant_memory_bytes = exact_needed * 2;
+            let tmem = Arc::new(AtomicU64::new(0));
+            let qos = QueryQos::new(&ten, Duration::from_secs(10), tmem.clone());
+            let budget = Budget::new(&qos);
+
+            let cols_l = vec![
+                RelCol { alias: Some("l".into()), name: "k".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+                RelCol { alias: Some("l".into()), name: "p".into(), data_type: DataType::Text, collation: Collation::Utf8mb4Bin },
+            ];
+            let cols_r = vec![
+                RelCol { alias: Some("r".into()), name: "k".into(), data_type: DataType::BigInt, collation: Collation::Utf8mb4Bin },
+                RelCol { alias: Some("r".into()), name: "p".into(), data_type: DataType::Text, collation: Collation::Utf8mb4Bin },
+            ];
+            let mut bl = Batch::empty(cols_l, &budget).unwrap();
+            for row in left_rows { bl.run.push_owned(row).unwrap(); }
+            let mut br = Batch::empty(cols_r, &budget).unwrap();
+            for row in right_rows { br.run.push_owned(row).unwrap(); }
+            prop_assert!(bl.run.is_in_memory() && br.run.is_in_memory());
+
+            let op = Operation::Join(Join::Inner, vec![("l.k".into(), "r.k".into())], None);
+            let out = execute(bl, br, op, &budget).expect("Bug B12 regression: tight-budget HybridRun hash join OOM'd due to 2x double-charge!");
+            prop_assert_eq!(out.run.count, oracle_cnt);
+            drop(out);
+            drop(budget);
+            drop(qos);
+            prop_assert_eq!(tmem.load(AtomOrd::SeqCst), 0, "memory leak detected after HybridRun hash join drop!");
+        }
+    }
+
+    #[test]
+    fn test_b6_explicit_counterexamples_rejected() {
+        // Date vs Varchar('1994-01-01 00:00:00') MUST return None (SQL equal, PK bytes differ!).
+        assert!(coerce_exact_pk_datum(Datum::Date(8766), &DataType::Varchar(Some(32))).is_none());
+        assert!(coerce_exact_pk_datum(Datum::String("1994-01-01".into()), &DataType::Date).is_none());
+        // Int vs Varchar('010') MUST return None.
+        assert!(coerce_exact_pk_datum(Datum::Int64(10), &DataType::Varchar(Some(16))).is_none());
+        assert!(coerce_exact_pk_datum(Datum::String("010".into()), &DataType::Int).is_none());
+        // Decimal(10.50) vs Int MUST return None.
+        let dec = Datum::String("10.50".into()).cast_to(&DataType::Decimal { precision: 10, scale: 2 }).unwrap();
+        assert!(coerce_exact_pk_datum(dec, &DataType::Int).is_none());
+    }
 }

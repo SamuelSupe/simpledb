@@ -15,12 +15,35 @@ use simpledb_storage::{PercolatorStorage, StorageEngine};
 use sqlparser::ast::{Expr, Ident, visit_expressions_mut};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::{collections::{HashMap, HashSet}, ops::ControlFlow, sync::Arc};
-struct GroupTable { entries: Vec<(Vec<D>, Vec<AccState>)>, fast: HashMap<Vec<EqKey>, usize>, exact: bool, col_flags: Vec<u8> }
+pub(crate) struct GroupTable {
+    pub(crate) entries: Vec<(Vec<D>, Vec<AccState>)>,
+    fast: HashMap<Vec<EqKey>, usize>,
+    exact: bool,
+    col_flags: Vec<u8>,
+}
 impl GroupTable {
-    fn new() -> Self { Self { entries: Vec::new(), fast: HashMap::new(), exact: false, col_flags: Vec::new() } }
-    fn get_or_insert_mut(&mut self, gv: &[D], gk: &mut Vec<EqKey>, gcols: &[C], plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<&mut Vec<AccState>> {
+    pub(crate) fn new() -> Self {
+        Self { entries: Vec::new(), fast: HashMap::new(), exact: false, col_flags: Vec::new() }
+    }
+    pub(crate) fn get_or_insert_items(
+        &mut self,
+        gv: &[D],
+        gk: &mut Vec<EqKey>,
+        gcols: &[C],
+        agg_items: &[PartialAggItem],
+        budget: &mut CellBudget,
+    ) -> DbResult<&mut Vec<AccState>> {
+        // Fast path for ungrouped global aggregation: zero hashing, zero EqKey allocations!
+        if gv.is_empty() {
+            if self.entries.is_empty() {
+                budget.charge_mem(96 + (agg_items.len() as u64) * 48)?;
+                self.entries.push((Vec::new(), agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect()));
+            }
+            return Ok(&mut self.entries[0].1);
+        }
         if self.col_flags.len() < gv.len() { self.col_flags.resize(gv.len(), 0); }
-        let mut needs_exact = false; for (i, d) in gv.iter().enumerate() {
+        let mut needs_exact = false;
+        for (i, d) in gv.iter().enumerate() {
             let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
             if matches!(d, D::Bytes(_) | D::Jsonb(_)) && c.normalizes_keys() { needs_exact = true; }
             match d { D::Bytes(_) => self.col_flags[i] |= 1, D::Enum(..) | D::Jsonb(_) => self.col_flags[i] |= 2, _ => {} }
@@ -30,21 +53,53 @@ impl GroupTable {
         let idx = if self.exact {
             self.entries.iter().position(|(eg, _)| {
                 eg.len() == gv.len() && eg.iter().zip(gv).enumerate().all(|(i, (a, b))| {
-                    let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin); ex::cmp_datum_collation(a, b, c) == Equal
+                    let c = gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin);
+                    ex::cmp_datum_collation(a, b, c) == Equal
                 })
             })
         } else {
             gk.clear();
-            for (i, v) in gv.iter().enumerate() { gk.push(EqKey::from_datum(v, gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin))); }
+            for (i, v) in gv.iter().enumerate() {
+                gk.push(EqKey::from_datum(v, gcols.get(i).copied().unwrap_or(C::Utf8mb4Bin)));
+            }
             self.fast.get(gk.as_slice()).copied()
         };
         if let Some(i) = idx { return Ok(&mut self.entries[i].1); }
         if self.entries.len() >= MAX_DIST_CELL_ROWS {
             return Err(DbError::QueryLimitExceeded(format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")));
         }
-        budget.charge_mem(approx_row_bytes(gv) + 96 + (plan.agg_items.len() as u64) * 48)?; let pos = self.entries.len();
+        budget.charge_mem(approx_row_bytes(gv) + 96 + (agg_items.len() as u64) * 48)?;
+        let pos = self.entries.len();
         if !self.exact { self.fast.insert(gk.clone(), pos); }
-        self.entries.push((gv.to_vec(), empty_acc_states(plan))); Ok(&mut self.entries[pos].1)
+        self.entries.push((gv.to_vec(), agg_items.iter().map(|it| AccState::empty_for(&it.op)).collect()));
+        Ok(&mut self.entries[pos].1)
+    }
+    fn get_or_insert_mut(&mut self, gv: &[D], gk: &mut Vec<EqKey>, gcols: &[C], plan: &PartialAggPlan, budget: &mut CellBudget) -> DbResult<&mut Vec<AccState>> {
+        self.get_or_insert_items(gv, gk, gcols, &plan.agg_items, budget)
+    }
+    pub(crate) fn merge_batch(
+        &mut self,
+        batch: PartialAggBatch,
+        gcols: &[C],
+        acols: &[C],
+        agg_items: &[PartialAggItem],
+        budget: &mut CellBudget,
+    ) -> DbResult<u64> {
+        let mut gk = Vec::with_capacity(gcols.len());
+        for (i, (gv, sts)) in batch.groups.into_iter().enumerate() {
+            budget.tick(i)?;
+            let dsts = self.get_or_insert_items(&gv, &mut gk, gcols, agg_items, budget)?;
+            for ((dst, src), &c) in dsts.iter_mut().zip(sts).zip(acols) {
+                dst.merge_wire_pub(src, c, budget)?;
+            }
+        }
+        Ok(batch.rows_scanned)
+    }
+    pub(crate) fn into_batch(self, rows_scanned: u64) -> PartialAggBatch {
+        PartialAggBatch {
+            groups: self.entries.into_iter().map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect())).collect(),
+            rows_scanned,
+        }
     }
 }
 type FastAcc = (u64, i128, i64, i64, bool);
@@ -642,7 +697,7 @@ async fn exec_partial_agg_subrange(
         }
     }
 
-    // Fast path 2 (Stage 2 + Stage 4): Vectorized `ColumnBatch` + CSE + InlineStr16 + SST v3 ZoneMap + cache bypass!
+    // Fast path 2 (Stage 2 + Stage 4): Vectorized `ColumnBatch` + CSE + InlineStr16 + SST ZoneMap + cache bypass!
     let approx_entries = engine.approx_range_entries(sk, ek);
     let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if let Some(prog) = vec_prog {
@@ -652,26 +707,36 @@ async fn exec_partial_agg_subrange(
             zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
             zonemap_blocks_skipped: Some(zm_counter.clone()),
         };
+        // Bug B11 fix: Run vectorized attempt on a forked child budget so any fallback cleanly releases
+        // its memory charges and avoids double-counting ZoneMap/scan profile metrics!
+        let mut vb = budget.fork_worker(1);
         let mut worker = crate::vec_batch::VecAggWorker::new(prog);
         let run_res = perc
             .mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
-                worker.feed_raw(raw, budget)?;
+                worker.feed_raw(raw, &mut vb)?;
                 Ok(true)
             })
             .await;
-        if let Some(prof) = budget.profile() {
-            let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
-            if skp > 0 {
-                prof.scan_blocks_skipped_zonemap
-                    .fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+        match run_res.and_then(|_| worker.finish(schema, plan, &mut vb)) {
+            Ok(batch) => {
+                if let Some(prof) = budget.profile() {
+                    let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    if skp > 0 {
+                        prof.scan_blocks_skipped_zonemap
+                            .fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                vb.release_partition();
+                return Ok(batch);
             }
-        }
-        match run_res.and_then(|_| worker.finish(schema, plan, budget)) {
-            Ok(batch) => return Ok(batch),
             Err(DbError::DataOutOfRange(_)) => {
-                // Rare i128 intermediate overflow: seamlessly fall back to exact Datum/BigDecimal engine.
+                zm_counter.store(0, std::sync::atomic::Ordering::Relaxed);
+                vb.release_partition();
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                vb.release_partition();
+                return Err(e);
+            }
         }
     }
 
@@ -713,11 +778,11 @@ async fn exec_partial_agg_subrange(
             return Ok(true);
         }
         decoded += 1;
-        let raw_b = Bytes::copy_from_slice(raw);
         if has_virt {
+            let raw_b = Bytes::copy_from_slice(raw);
             row_buf = decode_row_inline(schema, &raw_b)?;
         } else {
-            cd::decode_row_into(&raw_b, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
+            cd::decode_row_into_slice(raw, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
             row_buf.truncate(schema.columns.len());
         }
         let ok = cw.as_ref().map_or_else(

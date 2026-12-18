@@ -84,7 +84,8 @@ const ZM_POW10: [i128; 19] = [
 fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
     use simpledb_common::codec::{MVCC_SUBTAG_ROW, cell_tags, is_mvcc_write_key};
     let mut accs = [ZoneColAcc::Empty; MAX_ZONEMAP_COLS];
-    let mut max_seen_col = 0usize;
+    let mut min_col_count = MAX_ZONEMAP_COLS;
+    let mut block_tbl: Option<&[u8]> = None;
     let mut has_non_pure_row = false;
 
     for (ik, ev) in entries {
@@ -100,20 +101,28 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
             has_non_pure_row = true;
             break;
         }
+        // Bug B4 fix: Require every entry in a ZoneMap-enabled block to belong to the SAME
+        // `(tenant_id, table_id)` (bytes 0..15) so cross-table boundary blocks stay conservative.
+        if let Some(prev_tbl) = block_tbl {
+            if prev_tbl != &uk[..15] {
+                has_non_pure_row = true;
+                break;
+            }
+        } else {
+            block_tbl = Some(&uk[..15]);
+        }
         let raw_row = match crate::mvcc_lock::MvccWrite::decode_ref(val_bytes.as_ref()) {
-            Ok(crate::mvcc_lock::MvccWriteRef::PutInline(r)) => r,
+            Ok(crate::mvcc_lock::MvccWriteRef::PutInline(r)) if r.len() >= 2 => r,
             _ => {
                 has_non_pure_row = true;
                 break;
             }
         };
-        if raw_row.len() < 2 {
-            has_non_pure_row = true;
-            break;
-        }
         let col_count = u16::from_le_bytes([raw_row[0], raw_row[1]]) as usize;
         let lim = col_count.min(MAX_ZONEMAP_COLS);
-        max_seen_col = max_seen_col.max(lim);
+        // Bug B4 fix: Track minimum column count across all rows in the block so any column
+        // added via `ALTER TABLE ADD COLUMN ... DEFAULT` (`ci >= min_col_count`) is never emitted!
+        min_col_count = min_col_count.min(lim);
         let mut pos = 2usize;
         for ci in 0..lim {
             let Some(&tag) = raw_row.get(pos) else {
@@ -154,37 +163,26 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                         _ => ZoneColAcc::Invalid,
                     };
                 }
-                cell_tags::UINT64 | cell_tags::FLOAT64 => {
-                    pos += 8;
-                    accs[ci] = ZoneColAcc::Invalid;
-                }
-                10 /* CELL_JSONB_BLOB_REF */ => {
-                    pos += 14;
-                    accs[ci] = ZoneColAcc::Invalid;
-                }
+                cell_tags::UINT64 | cell_tags::FLOAT64 => { pos += 8; accs[ci] = ZoneColAcc::Invalid; }
+                10 => { pos += 14; accs[ci] = ZoneColAcc::Invalid; }
                 cell_tags::DECIMAL => {
                     let Some(sl) = raw_row.get(pos..pos + 16) else { has_non_pure_row = true; break; };
                     pos += 16;
-                    let b: [u8; 16] = sl.try_into().unwrap();
-                    if let Some((m, s)) = simpledb_common::codec::decode_raw_decimal_parts(b)
-                        && s <= 18
-                    {
+                    if let Some((m, s)) = simpledb_common::codec::decode_raw_decimal_parts(sl.try_into().unwrap()) && s <= 18 {
                         accs[ci] = match accs[ci] {
                             ZoneColAcc::Empty => ZoneColAcc::Dec { min: m, max: m, scale: s },
+                            ZoneColAcc::Dec { min, max, scale } if s == scale => {
+                                ZoneColAcc::Dec { min: min.min(m), max: max.max(m), scale }
+                            }
+                            ZoneColAcc::Dec { min, max, scale } if s < scale => {
+                                m.checked_mul(ZM_POW10[(scale - s) as usize])
+                                    .map_or(ZoneColAcc::Invalid, |am| ZoneColAcc::Dec { min: min.min(am), max: max.max(am), scale })
+                            }
                             ZoneColAcc::Dec { min, max, scale } => {
-                                if s == scale {
-                                    ZoneColAcc::Dec { min: min.min(m), max: max.max(m), scale }
-                                } else if s < scale {
-                                    match m.checked_mul(ZM_POW10[(scale - s) as usize]) {
-                                        Some(am) => ZoneColAcc::Dec { min: min.min(am), max: max.max(am), scale },
-                                        None => ZoneColAcc::Invalid,
-                                    }
-                                } else {
-                                    let f = ZM_POW10[(s - scale) as usize];
-                                    match (min.checked_mul(f), max.checked_mul(f)) {
-                                        (Some(amn), Some(amx)) => ZoneColAcc::Dec { min: amn.min(m), max: amx.max(m), scale: s },
-                                        _ => ZoneColAcc::Invalid,
-                                    }
+                                let f = ZM_POW10[(s - scale) as usize];
+                                match (min.checked_mul(f), max.checked_mul(f)) {
+                                    (Some(amn), Some(amx)) => ZoneColAcc::Dec { min: amn.min(m), max: amx.max(m), scale: s },
+                                    _ => ZoneColAcc::Invalid,
                                 }
                             }
                             _ => ZoneColAcc::Invalid,
@@ -199,22 +197,17 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
                     pos = pos.saturating_add(4).saturating_add(len);
                     accs[ci] = ZoneColAcc::Invalid;
                 }
-                _ => {
-                    has_non_pure_row = true;
-                    break;
-                }
+                _ => { has_non_pure_row = true; break; }
             }
         }
-        if has_non_pure_row {
-            break;
-        }
+        if has_non_pure_row { break; }
     }
 
-    if has_non_pure_row {
+    if has_non_pure_row || entries.is_empty() {
         return BlockZoneMap { has_non_pure_row: true, cols: Vec::new() };
     }
     let mut cols = Vec::new();
-    for (ci, acc) in accs.iter().take(max_seen_col).enumerate() {
+    for (ci, acc) in accs.iter().take(min_col_count).enumerate() {
         match *acc {
             ZoneColAcc::I64(mn, mx) => cols.push((ci as u16, ColMinMax::I64(mn, mx))),
             ZoneColAcc::Date(mn, mx) => cols.push((ci as u16, ColMinMax::Date(mn, mx))),
@@ -224,6 +217,24 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
         }
     }
     BlockZoneMap { has_non_pure_row: false, cols }
+}
+
+#[inline]
+fn range_overlaps<T: Ord + Copy>(mn: T, mx: T, lo: Option<(T, bool)>, hi: Option<(T, bool)>) -> bool {
+    if let Some((l, inc)) = lo && (if inc { mx < l } else { mx <= l }) { return false; }
+    if let Some((h, inc)) = hi && (if inc { mn > h } else { mn >= h }) { return false; }
+    true
+}
+
+#[inline]
+fn cmp_dec_scaled(am: i128, asc: u8, bm: i128, bsc: u8) -> Option<std::cmp::Ordering> {
+    if asc == bsc {
+        Some(am.cmp(&bm))
+    } else if asc < bsc {
+        Some(am.checked_mul(*ZM_POW10.get((bsc - asc) as usize)?)?.cmp(&bm))
+    } else {
+        Some(am.cmp(&bm.checked_mul(*ZM_POW10.get((asc - bsc) as usize)?)?))
+    }
 }
 
 impl BlockZoneMap {
@@ -237,78 +248,30 @@ impl BlockZoneMap {
         for pred in preds {
             match pred {
                 ZoneMapPred::I64Range { col_idx, lo, hi } => {
-                    let Some((_, ColMinMax::I64(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
-                        continue;
-                    };
-                    if let Some((l, inc)) = *lo
-                        && (if inc { *mx < l } else { *mx <= l })
-                    {
-                        return false;
-                    }
-                    if let Some((h, inc)) = *hi
-                        && (if inc { *mn > h } else { *mn >= h })
-                    {
-                        return false;
-                    }
+                    if let Some((_, ColMinMax::I64(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                        && !range_overlaps(*mn, *mx, *lo, *hi)
+                    { return false; }
                 }
                 ZoneMapPred::DateRange { col_idx, lo, hi } => {
-                    let Some((_, ColMinMax::Date(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
-                        continue;
-                    };
-                    if let Some((l, inc)) = *lo
-                        && (if inc { *mx < l } else { *mx <= l })
-                    {
-                        return false;
-                    }
-                    if let Some((h, inc)) = *hi
-                        && (if inc { *mn > h } else { *mn >= h })
-                    {
-                        return false;
-                    }
+                    if let Some((_, ColMinMax::Date(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                        && !range_overlaps(*mn, *mx, *lo, *hi)
+                    { return false; }
                 }
                 ZoneMapPred::TimestampRange { col_idx, lo, hi } => {
-                    let Some((_, ColMinMax::Timestamp(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
-                        continue;
-                    };
-                    if let Some((l, inc)) = *lo
-                        && (if inc { *mx < l } else { *mx <= l })
-                    {
-                        return false;
-                    }
-                    if let Some((h, inc)) = *hi
-                        && (if inc { *mn > h } else { *mn >= h })
-                    {
-                        return false;
-                    }
+                    if let Some((_, ColMinMax::Timestamp(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx)
+                        && !range_overlaps(*mn, *mx, *lo, *hi)
+                    { return false; }
                 }
                 ZoneMapPred::DecRange { col_idx, lo, hi } => {
-                    let Some((_, ColMinMax::Dec { min, max, scale })) = self.cols.iter().find(|(c, _)| c == col_idx) else {
-                        continue;
-                    };
-                    let cmp_dec = |am: i128, asc: u8, bm: i128, bsc: u8| -> Option<std::cmp::Ordering> {
-                        if asc == bsc {
-                            Some(am.cmp(&bm))
-                        } else if asc < bsc {
-                            let diff = (bsc - asc) as usize;
-                            let f = *ZM_POW10.get(diff)?;
-                            Some(am.checked_mul(f)?.cmp(&bm))
-                        } else {
-                            let diff = (asc - bsc) as usize;
-                            let f = *ZM_POW10.get(diff)?;
-                            Some(am.cmp(&bm.checked_mul(f)?))
-                        }
-                    };
-                    if let Some((lm, ls, inc)) = *lo
-                        && let Some(ord) = cmp_dec(*max, *scale, lm, ls)
-                        && (if inc { ord.is_lt() } else { ord.is_le() })
-                    {
-                        return false;
-                    }
-                    if let Some((hm, hs, inc)) = *hi
-                        && let Some(ord) = cmp_dec(*min, *scale, hm, hs)
-                        && (if inc { ord.is_gt() } else { ord.is_ge() })
-                    {
-                        return false;
+                    if let Some((_, ColMinMax::Dec { min, max, scale })) = self.cols.iter().find(|(c, _)| c == col_idx) {
+                        if let Some((lm, ls, inc)) = *lo
+                            && let Some(ord) = cmp_dec_scaled(*max, *scale, lm, ls)
+                            && (if inc { ord.is_lt() } else { ord.is_le() })
+                        { return false; }
+                        if let Some((hm, hs, inc)) = *hi
+                            && let Some(ord) = cmp_dec_scaled(*min, *scale, hm, hs)
+                            && (if inc { ord.is_gt() } else { ord.is_ge() })
+                        { return false; }
                     }
                 }
             }
@@ -335,7 +298,12 @@ def_struct! {
 use {BlockIndexEntry as Bie, BuiltSst as Bs, DecodedBlock as Db, SstFooterMeta as Sfm};
 def_struct! {
     #[derive(Default)]
-    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool, Vec<BlockZoneMap>);
+    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool, Vec<BlockZoneMap>, Vec<Option<B>>);
+}
+#[inline]
+fn mvcc_write_prefix_of_ik(ik: &[u8]) -> Option<&[u8]> {
+    let (uk, _) = decode_mvcc_key(ik).ok()?;
+    simpledb_common::codec::is_mvcc_write_key(uk).then(|| &uk[..uk.len() - 8])
 }
 impl SstBuilder {
     def_fns! {
@@ -366,12 +334,23 @@ impl SstBuilder {
                     "sst entry uncompressed size {} exceeds block limit {}", 4usize.saturating_add(entry_sz), crate::wal::MAX_LZ4_DECOMPRESS_BYTES
                 ))
             );
-            when!(!self.3.is_empty() && 4usize.saturating_add(self.4).saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES => self.flush_block());
-            self.4 += entry_sz; self.3.push((ik, val)); when!(self.4 >= self.0 => self.flush_block()); Ok(())
+            // Bug B5 fix: Prefer flushing BEFORE a different MVCC logical-key prefix (up to 4x block cap
+            // so a single hot key never bloats a block to 64 MiB); any hard split across the same prefix
+            // is guarded in `finish()` by disabling ZoneMaps on `bi - 1`.
+            let diff_pfx = self.3.last().is_some_and(|(prev_ik, _)| {
+                match (mvcc_write_prefix_of_ik(prev_ik), mvcc_write_prefix_of_ik(&ik)) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => true,
+                }
+            });
+            let cap_4x = self.0.saturating_mul(4);
+            when!(!self.3.is_empty() && ((self.4 >= self.0 && diff_pfx) || self.4 >= cap_4x || 4usize.saturating_add(self.4).saturating_add(entry_sz) > crate::wal::MAX_LZ4_DECOMPRESS_BYTES) => self.flush_block());
+            self.4 += entry_sz; self.3.push((ik, val)); Ok(())
         }
         fn flush_block(&mut self) {
             ret_if!(self.3.is_empty(), ());
             let zm = build_block_zonemap(&self.3);
+            let last_pfx = self.3.last().and_then(|(k, _)| mvcc_write_prefix_of_ik(k).map(B::copy_from_slice));
             let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
             raw.put_u32_le(self.3.len() as u32); for (k, v) in self.3.drain(..) {
                 let (tag, vb) = pick!(let Ev::Put(b) = v => (1u8, b) ; (0, B::new()));
@@ -381,9 +360,23 @@ impl SstBuilder {
             self.2.put_slice(&comp); self.2.put_u32_le(crc32fast::hash(&comp));
             self.5.push(Bie { first_internal_key, offset, len: (self.2.len() as u64 - offset) as u32 });
             self.14.push(zm);
+            self.15.push(last_pfx);
         }
         pub fn finish(mut self) -> R<Bs> {
             bail_if!(self.11 == 0, int_err("cannot finish empty SSTable")); self.flush_block();
+            // Bug B5 belt-and-suspenders: if any hard block split placed MVCC versions of the same
+            // logical key across blocks `bi - 1` and `bi`, disable ZoneMap skipping on `bi - 1` so
+            // skipping `bi - 1` can NEVER unmask an overwritten older version in `bi`!
+            for bi in 1..self.14.len() {
+                if let (Some(prev_last), Some(next_first)) = (
+                    self.15[bi - 1].as_deref(),
+                    mvcc_write_prefix_of_ik(&self.5[bi].first_internal_key),
+                ) && prev_last == next_first
+                {
+                    self.14[bi - 1].has_non_pure_row = true;
+                    self.14[bi - 1].cols.clear();
+                }
+            }
             let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes_with_prefix(self.6.into_iter(), self.1, self.13).encode();
             let idx = bincode::serialize(&self.5).map_err(|e| int_err(format!("sst index: {e}")))?;
             let bounds = SstBounds { min_user_key: self.7.unwrap_or_default(), max_user_key: B::from(self.8), min_ts: self.9, max_ts: self.10, entry_count: self.11 };
@@ -521,6 +514,64 @@ impl SstCursor {
             Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))), CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped))
         }
         pub fn peek(&self) -> Option<(&[u8], &Ev)> { self.4.as_ref()?.entries.get(self.5).map(|(k, v)| (k.as_ref(), v)) }
+        /// Fast single-SST block-slice visitor avoiding per-row virtual dispatch & redundant `decode_mvcc_key`.
+        pub(crate) async fn visit_single_visible_seek(
+            &mut self, ts: Lsn, end_bound: &[u8],
+            mut on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<crate::VisitAction>,
+        ) -> R<(u64, u64, u64)> {
+            let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
+            let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
+            loop {
+                if let Some(blk) = self.4.clone() {
+                    let len = blk.entries.len();
+                    let mut i = self.5;
+                    let mut did_seek = false;
+                    while i < len {
+                        let (ref ik, ref val) = blk.entries[i];
+                        let (uk, kts) = decode_mvcc_key(ik)?;
+                        if uk >= end_bound || self.3.as_deref().is_some_and(|e| uk >= e) {
+                            self.7.clear();
+                            (self.4, self.0, self.6) = (None, None, None);
+                            return Ok((vis_keys, seek_jumps, blocks_skipped));
+                        }
+                        i += 1;
+                        if kts > ts || (has && uk == last.as_slice()) {
+                            continue;
+                        }
+                        vis_keys += 1;
+                        last.clear();
+                        last.extend_from_slice(uk);
+                        has = true;
+                        match on(&last, val, kts, &mut seek_buf)? {
+                            crate::VisitAction::Continue => {}
+                            crate::VisitAction::Stop => return Ok((vis_keys, seek_jumps, blocks_skipped)),
+                            crate::VisitAction::SeekTo => {
+                                if !seek_buf.is_empty() && seek_buf.as_slice() > last.as_slice() {
+                                    seek_jumps += 1;
+                                    if seek_buf.as_slice() >= end_bound {
+                                        return Ok((vis_keys, seek_jumps, blocks_skipped));
+                                    }
+                                    self.5 = i;
+                                    let (alive, bskip) = self.seek_ge(&seek_buf, ts).await?;
+                                    blocks_skipped += bskip;
+                                    if !alive {
+                                        return Ok((vis_keys, seek_jumps, blocks_skipped));
+                                    }
+                                    did_seek = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if did_seek { continue; }
+                    self.4 = None;
+                    self.5 = 0;
+                }
+                if !self.load_next(has.then_some(last.as_slice()), None).await? {
+                    return Ok((vis_keys, seek_jumps, blocks_skipped));
+                }
+            }
+        }
         pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
             ret_if!(!self.seek_next_visible(u64::MAX, skip, false).await?, Ok(None)); let it = self.4.as_ref().unwrap().entries[self.5].clone();
             self.5 += 1; Ok(Some(it))
@@ -995,5 +1046,206 @@ mod tests {
             }
         }
         assert!(rejected >= 180, "expected >=90% prefix Bloom rejection for absent keys, got {rejected}/200");
+    }
+
+    use crate::mvcc_lock::{MvccWrite, MvccWriteKind};
+    use proptest::prelude::*;
+    use simpledb_common::codec::encode_row_inline_datums;
+
+    fn mk_meta(id: &str, path: &str, built: &BuiltSst) -> Sm {
+        Sm {
+            id: id.into(),
+            path: path.into(),
+            level: 1,
+            file_size: built.bytes.len() as u64,
+            meta_tail_offset: built.meta_tail_offset,
+            min_user_key: built.bounds.min_user_key.clone(),
+            max_user_key: built.bounds.max_user_key.clone(),
+            min_ts: built.bounds.min_ts,
+            max_ts: built.bounds.max_ts,
+            entry_count: built.bounds.entry_count,
+            tenant_bytes: built.tenant_bytes.clone(),
+        }
+    }
+
+    fn enc_mvcc_inline_row(tid: u64, tbl: u32, pk: i64, commit_ts: u64, row: &[Datum]) -> (B, Ev) {
+        let lk = encode_mvcc_row_logical_key(&encode_pk_suffix(&[Datum::Int64(pk)]));
+        let wk = encode_mvcc_write_key(tid, tbl, &lk, commit_ts);
+        let ik = encode_mvcc_key(&wk, commit_ts);
+        let w = MvccWrite {
+            start_ts: commit_ts.saturating_sub(1),
+            kind: MvccWriteKind::PutInline(encode_row_inline_datums(row)),
+            has_overlapped_rollback: false,
+        };
+        (ik, Ev::Put(w.encode().unwrap()))
+    }
+
+    /// Scan an SST applying MVCC latest-visible-per-logical-key semantics with optional ZoneMapPred.
+    async fn scan_mvcc_latest_col1(
+        reader: &SstReader,
+        start: &[u8],
+        end: &[u8],
+        read_ts: u64,
+        zps: Option<Arc<[ZoneMapPred]>>,
+        pred: impl Fn(Option<i64>) -> bool,
+    ) -> Vec<(i64, Option<i64>)> {
+        let mut cur = reader.clone().into_cursor_range_opts(start, end, false, zps, None);
+        let mut last_lk: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
+        cur.visit_single_visible_seek(u64::MAX, end, |uk, val, _kts, _seek| {
+            let Some((pfx, commit_ts)) = simpledb_common::codec::mvcc_write_key_prefix_and_ts(uk) else {
+                return Ok(crate::VisitAction::Continue);
+            };
+            if commit_ts > read_ts || pfx == last_lk.as_slice() {
+                return Ok(crate::VisitAction::Continue);
+            }
+            last_lk.clear();
+            last_lk.extend_from_slice(pfx);
+            if let Ev::Put(vb) = val
+                && let Ok(mw) = MvccWrite::decode(vb)
+                && let MvccWriteKind::PutInline(raw_row) = mw.kind
+            {
+                let cells = simpledb_common::codec::decode_row_cells(&raw_row).unwrap();
+                let pk = match cells.first() {
+                    Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(v))) => *v,
+                    _ => return Ok(crate::VisitAction::Continue),
+                };
+                let c1 = match cells.get(1) {
+                    Some(simpledb_common::codec::StoredCell::Inline(Datum::Int64(v))) => Some(*v),
+                    _ => None,
+                };
+                if pred(c1) {
+                    out.push((pk, c1));
+                }
+            }
+            Ok(crate::VisitAction::Continue)
+        })
+        .await
+        .unwrap();
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Bug B4 Property Test: SST blocks mixing short legacy rows (ALTER TABLE ADD COLUMN) and wider
+        /// rows, OR straddling two `(tenant_id, table_id)`s, MUST NEVER falsely skip blocks via ZoneMap!
+        #[test]
+        fn prop_b4_sst_zonemap_short_legacy_rows_and_multitable_boundary(
+            rows in prop::collection::vec((any::<bool>(), -500i64..500, -500i64..500), 4..40),
+            split_idx in 1usize..39,
+            lo in -600i64..600,
+            hi in -600i64..600,
+        ) {
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            let mut entries = Vec::with_capacity(rows.len());
+            let mut has_short = false;
+            let mut tables = std::collections::HashSet::new();
+            for (i, &(is_short, c1, c2)) in rows.iter().enumerate() {
+                let tbl = if i < split_idx.min(rows.len()) { 10u32 } else { 11u32 };
+                tables.insert(tbl);
+                let row = if is_short {
+                    has_short = true;
+                    vec![Datum::Int64(i as i64), Datum::Int64(c1)]
+                } else {
+                    vec![Datum::Int64(i as i64), Datum::Int64(c1), Datum::Int64(c2)]
+                };
+                entries.push(enc_mvcc_inline_row(1, tbl, i as i64, 100, &row));
+            }
+            let zm = build_block_zonemap(&entries);
+            if tables.len() > 1 {
+                // Multi-table boundary block MUST disable ZoneMap completely.
+                prop_assert!(zm.has_non_pure_row, "multi-table SST block must disable ZoneMap");
+            }
+            if has_short {
+                // Short legacy rows (2 cols) MUST prevent ZoneMap stats on col 2!
+                prop_assert!(zm.cols.iter().all(|(ci, _)| *ci < 2), "short legacy block emitted ZoneMap for col >= min_col_count: {:?}", zm.cols);
+            }
+            // Soundness: if any row matches `c1 in [lo, hi]`, ZoneMap MUST say `may_match == true`!
+            let any_match = rows.iter().any(|&(_, c1, _)| c1 >= lo && c1 <= hi);
+            if any_match {
+                let zp = [ZoneMapPred::I64Range { col_idx: 1, lo: Some((lo, true)), hi: Some((hi, true)) }];
+                prop_assert!(zm.may_match(&zp), "ZoneMap falsely skipped matching block! zm={:?}, lo={lo}, hi={hi}", zm);
+            }
+        }
+
+        /// Bug B5 Property Test: Multi-version MVCC key histories across forced 4 KiB SST block splits
+        /// MUST NEVER resurrect overwritten older versions when scanned with `ZoneMapPred`!
+        #[test]
+        fn prop_b5_sst_zonemap_mvcc_cross_block_version_chain_no_resurrection(
+            // Each key has 1..=4 versions: (ts_step, col1_val)
+            key_versions in prop::collection::vec(
+                prop::collection::vec((1u64..10, 0i64..1000), 1..=4),
+                12..32
+            ),
+            read_ts in 1u64..60,
+            lo in 0i64..1000,
+            hi in 0i64..1000,
+        ) {
+            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let (with_zm, oracle) = rt.block_on(async move {
+                let mut builder = SstBuilder::new(4096, 10);
+                let (tid, tbl) = (1u64, 77u32);
+                let pad = Datum::String("p".repeat(220)); // ~220 B per entry -> multiple 4 KiB blocks!
+                for (k_idx, vers) in key_versions.iter().enumerate() {
+                    let mut ts_list = Vec::with_capacity(vers.len());
+                    let mut cur_ts = 2u64;
+                    for &(step, val) in vers {
+                        cur_ts += step;
+                        ts_list.push((cur_ts, val));
+                    }
+                    // MVCC internal-key order for same logical key: DESCENDING commit_ts!
+                    for &(cts, val) in ts_list.iter().rev() {
+                        let (ik, ev) = enc_mvcc_inline_row(tid, tbl, k_idx as i64, cts, &[Datum::Int64(k_idx as i64), Datum::Int64(val), pad.clone()]);
+                        builder.add(ik, ev).unwrap();
+                    }
+                }
+                let built = builder.finish().unwrap();
+                let meta = mk_meta("sst-b5", "sst/l1/b5.sst", &built);
+                let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+                osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+                let cache = TieredCache::new(1 << 20, None);
+                let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+                let start = simpledb_common::codec::encode_mvcc_write_subtag_prefix(tid, tbl, simpledb_common::codec::MVCC_SUBTAG_ROW);
+                let end = simpledb_common::codec::prefix_end(&start).unwrap();
+                let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range { col_idx: 1, lo: Some((lo, true)), hi: Some((hi, true)) }]);
+                let pred = |c1: Option<i64>| c1.is_some_and(|v| v >= lo && v <= hi);
+                let with_zm = scan_mvcc_latest_col1(&reader, &start, &end, read_ts, Some(zps), pred).await;
+                let oracle = scan_mvcc_latest_col1(&reader, &start, &end, read_ts, None, pred).await;
+                (with_zm, oracle)
+            });
+            prop_assert_eq!(
+                with_zm, oracle,
+                "Bug B5 violation: ZoneMap scan diverged from oracle (resurrected stale MVCC version or skipped live version)!"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_b5_hard_block_split_version_chain_disables_prev_block_zonemap() {
+        // Explicit adversarial B5 counterexample: key 1 has newer version (ts=20, col1=999) and older
+        // version (ts=10, col1=5), with >4*blk_sz payload forcing a HARD split across block 0 -> block 1.
+        let mut builder = SstBuilder::new(4096, 10);
+        let (tid, tbl) = (1u64, 88u32);
+        let big = Datum::String("Z".repeat(20_000)); // > 4 * 4096 -> forces hard split across same key!
+        let (ik_new, ev_new) = enc_mvcc_inline_row(tid, tbl, 1, 20, &[Datum::Int64(1), Datum::Int64(999), big.clone()]);
+        let (ik_old, ev_old) = enc_mvcc_inline_row(tid, tbl, 1, 10, &[Datum::Int64(1), Datum::Int64(5), big]);
+        builder.add(ik_new, ev_new).unwrap();
+        builder.add(ik_old, ev_old).unwrap();
+        let built = builder.finish().unwrap();
+        let meta = mk_meta("sst-b5-hard", "sst/l1/b5_hard.sst", &built);
+        let osc = ObjectStoreClient::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+        osc.put(&meta.path, built.bytes.clone()).await.unwrap();
+        let cache = TieredCache::new(4 << 20, None);
+        let reader = SstReader::open(osc, cache, &meta, 0).await.unwrap();
+        assert!(reader.0.index.len() >= 2, "expected forced multi-block hard split");
+        // Block 0 MUST have ZoneMap disabled by `finish()` belt-and-suspenders guard!
+        assert!(reader.0.zonemaps.is_empty() || reader.0.zonemaps[0].has_non_pure_row);
+        let start = simpledb_common::codec::encode_mvcc_write_subtag_prefix(tid, tbl, simpledb_common::codec::MVCC_SUBTAG_ROW);
+        let end = simpledb_common::codec::prefix_end(&start).unwrap();
+        let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range { col_idx: 1, lo: None, hi: Some((10, true)) }]);
+        let got = scan_mvcc_latest_col1(&reader, &start, &end, 25, Some(zps), |c1| c1.is_some_and(|v| v <= 10)).await;
+        assert!(got.is_empty(), "CRITICAL Bug B5: overwritten old version (col1=5) was resurrected! got={got:?}");
     }
 }

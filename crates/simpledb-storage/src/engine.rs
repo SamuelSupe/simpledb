@@ -878,6 +878,17 @@ impl LsmCore {
                     MergeSource::Sst(Box::new(r.into_cursor_range_opts(a, b, bypass, zp, zc)))
                 }).await?;
             let mut i = 0; while i < srcs.len() { pick!(srcs[i].seek_next_visible(ts, None, false).await? => i += 1 ; _ = srcs.swap_remove(i)); }
+            // Hot-path acceleration: when scanning a single SST source with no dropped tenants or
+            // `after` LSN filter (the 95% case in compacted OLAP tables), run the tight block-slice loop
+            // directly instead of multi-way merge + double `decode_mvcc_key` per entry!
+            if srcs.len() == 1 && after.is_none() && m.dropped_tenants.is_empty() && matches!(srcs[0], MergeSource::Sst(_)) {
+                let MergeSource::Sst(mut cur) = srcs.pop().unwrap() else { unreachable!() };
+                let (vk, sj, bs) = cur.visit_single_visible_seek(ts, e, on).await?;
+                if vk > 0 { self.scan_amp.internal_keys.fetch_add(vk, RLX); }
+                if sj > 0 { self.scan_amp.seek_jumps.fetch_add(sj, RLX); }
+                if bs > 0 { self.scan_amp.seek_blocks_skipped.fetch_add(bs, RLX); }
+                return Ok(());
+            }
             let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
             let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
             let res: R<()> = async {

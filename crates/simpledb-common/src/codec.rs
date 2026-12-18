@@ -122,6 +122,8 @@ def_fns! {
     fn datums_key(pfx: Option<(TenantId, TableId, u8, Option<IndexId>)>, vals: &[Datum], pk: Option<&[u8]>) -> Bytes { let mut b = pfx.map_or_else(|| BytesMut::with_capacity(16), |(tid, t, tag, idx)| { let mut b = data_pfx(tid, t, Some(tag), 32); if let Some(i) = idx { b.put_u32(i); } b }); vals.iter().for_each(|v| encode_datum_memcomparable(v, &mut b)); if let Some(p) = pk { b.put_slice(p); } b.freeze() }
     fn encode_dec_parts(neg: bool, exp: i64, digits: &[u8], out: &mut BytesMut) { let st = out.len(); out.put_u8(0xC0); if (-999..=64_534).contains(&exp) { out.put_u16((exp + 1000) as u16); } else { out.put_u16(if exp < -999 { 0x0000 } else { 0xFFFF }); encode_i64_memcomparable(exp, out); } out.put_slice(digits); out.put_u8(0); if neg { out[st..].iter_mut().for_each(|b| *b = !*b); } }
     pub fn decode_row_into(buf: &Bytes, col_len: usize, needed: Option<&[bool]>, row: &mut Vec<Datum>, blobs: &mut Vec<(usize, BlobRef)>) -> DbResult<()> { row.clear(); blobs.clear(); row.reserve(col_len); decode_cells_core(buf, Some(buf), needed, |idx, c| match c { StoredCell::Inline(d) => row.push(d), StoredCell::BlobRef(r) => { blobs.push((idx, r)); row.push(Datum::Null); } })?; if row.len() < col_len { row.resize(col_len, Datum::Null); } Ok(()) }
+    /// Zero-copy slice variant of `decode_row_into` avoiding `Bytes::copy_from_slice` heap alloc per row.
+    pub fn decode_row_into_slice(raw: &[u8], col_len: usize, needed: Option<&[bool]>, row: &mut Vec<Datum>, blobs: &mut Vec<(usize, BlobRef)>) -> DbResult<()> { row.clear(); blobs.clear(); row.reserve(col_len); decode_cells_core(raw, None, needed, |idx, c| match c { StoredCell::Inline(d) => row.push(d), StoredCell::BlobRef(r) => { blobs.push((idx, r)); row.push(Datum::Null); } })?; if row.len() < col_len { row.resize(col_len, Datum::Null); } Ok(()) }
 }
 macro_rules! def_keys {
     ($(@cat pub fn $cn:ident(tid: TenantId $(, $cid:ident: $cidt:ty)* $(; $ct:ident: &str)?) => $ch:expr;)*
@@ -639,271 +641,302 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+/// Three-valued outcome of raw-byte prefiltering.
+/// - `Reject`: row is provably FALSE or UNKNOWN under the conjunctive predicate.
+/// - `ExactMatch`: every predicate was evaluated with exact SQL semantics on a standard non-short row.
+/// - `NeedsFallback`: row had a legacy short column count, wide decimal, or non-ASCII CI string and
+///   MUST be verified by the full SQL evaluator before being accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawMatch {
+    Reject,
+    ExactMatch,
+    NeedsFallback,
+}
+
 #[inline]
-fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> bool {
+fn read_raw_cell_slice<'a>(raw: &'a [u8], pos: &mut usize, tag: u8) -> DbResult<&'a [u8]> {
+    match tag {
+        CELL_NULL => Ok(&[]),
+        CELL_BOOL => take(raw, pos, 1),
+        CELL_DATE => take(raw, pos, 4),
+        CELL_INT64 | CELL_UINT64 | CELL_FLOAT64 | CELL_TIMESTAMP => take(raw, pos, 8),
+        CELL_JSONB_BLOB_REF => take(raw, pos, 14),
+        CELL_DECIMAL => take(raw, pos, 16),
+        CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => {
+            let len = rd_le!(raw, pos, u32) as usize;
+            take(raw, pos, len)
+        }
+        o => Err(DbError::Corruption(format!("unknown row cell tag {o}"))),
+    }
+}
+
+#[inline]
+fn eval_raw_cell(tag: u8, cell_bytes: &[u8], cond: &RawPredCond) -> RawMatch {
+    use RawMatch::{ExactMatch as Yes, NeedsFallback as Fb, Reject as No};
+    let b2m = |ok: bool| if ok { Yes } else { No };
     if tag == CELL_NULL {
-        return matches!(cond, RawPredCond::IsNull);
+        return b2m(matches!(cond, RawPredCond::IsNull));
     }
     match cond {
-        RawPredCond::IsNull => false,
-        RawPredCond::IsNotNull => true,
+        RawPredCond::IsNull => No,
+        RawPredCond::IsNotNull => Yes,
         RawPredCond::BoolEq(want) => match tag {
-            CELL_BOOL => (cell_bytes[0] != 0) == *want,
-            CELL_INT64 => (i64::from_le_bytes(cell_bytes.try_into().unwrap()) != 0) == *want,
-            _ => true,
+            CELL_BOOL => b2m((cell_bytes[0] != 0) == *want),
+            CELL_INT64 => b2m((i64::from_le_bytes(cell_bytes.try_into().unwrap()) != 0) == *want),
+            _ => Fb,
         },
         RawPredCond::I64Cmp(op, rhs) => match tag {
-            CELL_INT64 => op.matches_ord(i64::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs)),
+            CELL_INT64 => b2m(op.matches_ord(i64::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs))),
             CELL_UINT64 => {
                 let u = u64::from_le_bytes(cell_bytes.try_into().unwrap());
-                let ord = if *rhs < 0 { Ordering::Greater } else { u.cmp(&(*rhs as u64)) };
-                op.matches_ord(ord)
+                b2m(op.matches_ord(if *rhs < 0 { Ordering::Greater } else { u.cmp(&(*rhs as u64)) }))
             }
-            CELL_DECIMAL => {
-                let b: [u8; 16] = cell_bytes.try_into().unwrap();
-                if b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 {
-                    op.matches_ord(Decimal::deserialize(b).cmp(&Decimal::from(*rhs)))
-                } else {
-                    true
-                }
-            }
-            _ => true,
+            CELL_DECIMAL => match decode_raw_decimal_parts(cell_bytes.try_into().unwrap()) {
+                Some(_) => b2m(op.matches_ord(Decimal::deserialize(cell_bytes.try_into().unwrap()).cmp(&Decimal::from(*rhs)))),
+                None => Fb,
+            },
+            _ => Fb,
         },
         RawPredCond::I64Between(lo, hi) => match tag {
             CELL_INT64 => {
                 let v = i64::from_le_bytes(cell_bytes.try_into().unwrap());
-                v >= *lo && v <= *hi
+                b2m(v >= *lo && v <= *hi)
             }
-            CELL_DECIMAL => {
-                let b: [u8; 16] = cell_bytes.try_into().unwrap();
-                if b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 {
-                    let d = Decimal::deserialize(b);
-                    d >= Decimal::from(*lo) && d <= Decimal::from(*hi)
-                } else {
-                    true
+            CELL_DECIMAL => match decode_raw_decimal_parts(cell_bytes.try_into().unwrap()) {
+                Some(_) => {
+                    let d = Decimal::deserialize(cell_bytes.try_into().unwrap());
+                    b2m(d >= Decimal::from(*lo) && d <= Decimal::from(*hi))
                 }
-            }
-            _ => true,
+                None => Fb,
+            },
+            _ => Fb,
         },
         RawPredCond::I64In(sorted) => match tag {
             CELL_INT64 => {
                 let v = i64::from_le_bytes(cell_bytes.try_into().unwrap());
-                if sorted.len() <= 8 {
-                    sorted.contains(&v)
-                } else {
-                    sorted.binary_search(&v).is_ok()
-                }
+                b2m(if sorted.len() <= 8 { sorted.contains(&v) } else { sorted.binary_search(&v).is_ok() })
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::DateCmp(op, rhs) => match tag {
-            CELL_DATE => op.matches_ord(i32::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs)),
-            _ => true,
+            CELL_DATE => b2m(op.matches_ord(i32::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs))),
+            _ => Fb,
         },
         RawPredCond::DateBetween(lo, hi) => match tag {
             CELL_DATE => {
                 let v = i32::from_le_bytes(cell_bytes.try_into().unwrap());
-                v >= *lo && v <= *hi
+                b2m(v >= *lo && v <= *hi)
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::TimestampCmp(op, rhs) => match tag {
-            CELL_TIMESTAMP => op.matches_ord(i64::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs)),
-            _ => true,
+            CELL_TIMESTAMP => b2m(op.matches_ord(i64::from_le_bytes(cell_bytes.try_into().unwrap()).cmp(rhs))),
+            _ => Fb,
         },
         RawPredCond::DecCmp(op, rhs) => match tag {
-            CELL_DECIMAL => {
-                let b: [u8; 16] = cell_bytes.try_into().unwrap();
-                if b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 {
-                    op.matches_ord(Decimal::deserialize(b).cmp(rhs))
-                } else {
-                    true
-                }
-            }
-            CELL_INT64 => {
-                let v = i64::from_le_bytes(cell_bytes.try_into().unwrap());
-                op.matches_ord(Decimal::from(v).cmp(rhs))
-            }
-            _ => true,
+            CELL_DECIMAL => match decode_raw_decimal_parts(cell_bytes.try_into().unwrap()) {
+                Some(_) => b2m(op.matches_ord(Decimal::deserialize(cell_bytes.try_into().unwrap()).cmp(rhs))),
+                None => Fb,
+            },
+            CELL_INT64 => b2m(op.matches_ord(Decimal::from(i64::from_le_bytes(cell_bytes.try_into().unwrap())).cmp(rhs))),
+            _ => Fb,
         },
         RawPredCond::DecBetween(lo, hi) => match tag {
-            CELL_DECIMAL => {
-                let b: [u8; 16] = cell_bytes.try_into().unwrap();
-                if b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 {
-                    let d = Decimal::deserialize(b);
-                    d >= *lo && d <= *hi
-                } else {
-                    true
+            CELL_DECIMAL => match decode_raw_decimal_parts(cell_bytes.try_into().unwrap()) {
+                Some(_) => {
+                    let d = Decimal::deserialize(cell_bytes.try_into().unwrap());
+                    b2m(d >= *lo && d <= *hi)
                 }
-            }
+                None => Fb,
+            },
             CELL_INT64 => {
                 let d = Decimal::from(i64::from_le_bytes(cell_bytes.try_into().unwrap()));
-                d >= *lo && d <= *hi
+                b2m(d >= *lo && d <= *hi)
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::StrCmp { op, val, ascii_ci } => match tag {
             CELL_STRING => {
                 if *ascii_ci && (!cell_bytes.is_ascii() || !val.is_ascii()) {
-                    return true;
+                    return Fb;
                 }
-                op.matches_ord(cmp_ascii_bytes(cell_bytes, val.as_bytes(), *ascii_ci))
+                b2m(op.matches_ord(cmp_ascii_bytes(cell_bytes, val.as_bytes(), *ascii_ci)))
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::StrIn { vals, ascii_ci } => match tag {
             CELL_STRING => {
                 if *ascii_ci && !cell_bytes.is_ascii() {
-                    return true;
+                    return Fb;
                 }
-                vals.iter().any(|v| {
+                for v in vals {
                     if *ascii_ci {
                         if !v.is_ascii() {
-                            return true;
+                            return Fb;
                         }
-                        cell_bytes.eq_ignore_ascii_case(v.as_bytes())
-                    } else {
-                        cell_bytes == v.as_bytes()
+                        if cell_bytes.eq_ignore_ascii_case(v.as_bytes()) {
+                            return Yes;
+                        }
+                    } else if cell_bytes == v.as_bytes() {
+                        return Yes;
                     }
-                })
+                }
+                No
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::StrStartsWith { prefix, ascii_ci } => match tag {
             CELL_STRING => {
                 let pb = prefix.as_bytes();
                 if *ascii_ci {
                     if !cell_bytes.is_ascii() || !prefix.is_ascii() {
-                        return true;
+                        return Fb;
                     }
-                    cell_bytes.len() >= pb.len() && cell_bytes[..pb.len()].eq_ignore_ascii_case(pb)
+                    b2m(cell_bytes.len() >= pb.len() && cell_bytes[..pb.len()].eq_ignore_ascii_case(pb))
                 } else {
-                    cell_bytes.starts_with(pb)
+                    b2m(cell_bytes.starts_with(pb))
                 }
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::StrContains { needle, ascii_ci } => match tag {
             CELL_STRING => {
                 let nb = needle.as_bytes();
+                // Bug B3 fix: empty needle (`LIKE '%%'`) matches EVERY non-null string including `""`!
+                if nb.is_empty() {
+                    return Yes;
+                }
                 if *ascii_ci {
                     if !cell_bytes.is_ascii() || !needle.is_ascii() {
-                        return true;
+                        return Fb;
                     }
-                    contains_ascii_ci(cell_bytes, nb)
+                    b2m(contains_ascii_ci(cell_bytes, nb))
                 } else {
-                    cell_bytes.windows(nb.len().max(1)).any(|w| nb.is_empty() || w == nb)
+                    b2m(cell_bytes.len() >= nb.len() && cell_bytes.windows(nb.len()).any(|w| w == nb))
                 }
             }
-            _ => true,
+            _ => Fb,
         },
         RawPredCond::StrEndsWith { suffix, ascii_ci } => match tag {
             CELL_STRING => {
                 let sb = suffix.as_bytes();
                 if *ascii_ci {
                     if !cell_bytes.is_ascii() || !suffix.is_ascii() {
-                        return true;
+                        return Fb;
                     }
-                    cell_bytes.len() >= sb.len() && cell_bytes[cell_bytes.len() - sb.len()..].eq_ignore_ascii_case(sb)
+                    b2m(cell_bytes.len() >= sb.len() && cell_bytes[cell_bytes.len() - sb.len()..].eq_ignore_ascii_case(sb))
                 } else {
-                    cell_bytes.ends_with(sb)
+                    b2m(cell_bytes.ends_with(sb))
                 }
             }
-            _ => true,
+            _ => Fb,
         },
     }
 }
 
-/// Evaluate conjunctive `preds` (MUST be sorted ascending by `col_idx`) directly over raw row bytes.
-/// Stops walking the row payload as soon as any predicate rejects OR after `max_col` is visited.
+/// Evaluate conjunctive `preds` (MUST be sorted ascending by `col_idx`) returning exact 3-state `RawMatch`.
 #[inline]
-pub fn eval_raw_row_preds(raw: &[u8], preds: &[RawColPred], max_col: usize) -> DbResult<bool> {
+pub fn eval_raw_row_preds_exact(raw: &[u8], preds: &[RawColPred], max_col: usize) -> DbResult<RawMatch> {
     if preds.is_empty() {
-        return Ok(true);
+        return Ok(RawMatch::ExactMatch);
     }
     let mut pos = 0usize;
     let count = rd_le!(raw, &mut pos, u16) as usize;
-    // Legacy short rows after ALTER TABLE ADD COLUMN must fall back to full schema-aware decoder.
+    // Bug B2 fix: Legacy short rows after ALTER TABLE ADD COLUMN MUST report `NeedsFallback`!
     if count <= max_col {
-        return Ok(true);
+        return Ok(RawMatch::NeedsFallback);
     }
-    let mut pi = 0usize;
-    let n_preds = preds.len();
+    let (mut pi, n_preds, mut needs_fb) = (0usize, preds.len(), false);
     for idx in 0..=max_col {
         let tag = take(raw, &mut pos, 1)?[0];
         if pi >= n_preds || preds[pi].col_idx != idx {
             skip_cell(raw, &mut pos, tag)?;
             continue;
         }
-        let cell_bytes = match tag {
-            CELL_NULL => &[][..],
-            CELL_BOOL => take(raw, &mut pos, 1)?,
-            CELL_DATE => take(raw, &mut pos, 4)?,
-            CELL_INT64 | CELL_UINT64 | CELL_FLOAT64 | CELL_TIMESTAMP => take(raw, &mut pos, 8)?,
-            CELL_JSONB_BLOB_REF => take(raw, &mut pos, 14)?,
-            CELL_DECIMAL => take(raw, &mut pos, 16)?,
-            CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => {
-                let len = rd_le!(raw, &mut pos, u32) as usize;
-                take(raw, &mut pos, len)?
-            }
-            o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))),
-        };
+        let cell_bytes = read_raw_cell_slice(raw, &mut pos, tag)?;
         while pi < n_preds && preds[pi].col_idx == idx {
-            if !eval_raw_cell(tag, cell_bytes, &preds[pi].cond) {
-                return Ok(false);
+            match eval_raw_cell(tag, cell_bytes, &preds[pi].cond) {
+                RawMatch::Reject => return Ok(RawMatch::Reject),
+                RawMatch::NeedsFallback => needs_fb = true,
+                RawMatch::ExactMatch => {}
             }
             pi += 1;
         }
         if pi >= n_preds {
-            return Ok(true);
+            break;
         }
     }
-    Ok(true)
+    Ok(if needs_fb { RawMatch::NeedsFallback } else { RawMatch::ExactMatch })
 }
 
-/// Zero-copy raw cell visitor used by `ColumnBatch` vectorized decoders.
-/// Calls `on_cell(col_idx, tag, slice)` ONLY for columns where `needed[col_idx]` is true up to `max_col`.
-/// Returns `Ok(false)` if the row is a legacy short row (`count <= max_col`) or contains an inline blob ref
-/// on a needed column, signalling caller to fall back to the full schema-aware decoder.
+/// Conservative boolean prefilter over raw row bytes (false ONLY when guaranteed rejected).
 #[inline]
-pub fn visit_raw_row_cells<F>(
+pub fn eval_raw_row_preds(raw: &[u8], preds: &[RawColPred], max_col: usize) -> DbResult<bool> {
+    Ok(eval_raw_row_preds_exact(raw, preds, max_col)? != RawMatch::Reject)
+}
+
+/// Fused single-pass raw prefilter + columnar cell visitor for `ColumnBatch` vectorized decoders.
+/// Evaluates `preds` AND visits `needed` columns in ONE forward pass over `raw` (up to `max_col`).
+/// Returns `Ok(RawMatch::Reject)` if rejected, `Ok(RawMatch::NeedsFallback)` if the row is short,
+/// hits a conservative prefilter cell, or `on_cell` returns `false`, and `Ok(RawMatch::ExactMatch)`
+/// when both prefiltering and cell decoding succeeded completely.
+#[inline]
+pub fn filter_and_visit_raw_row<F>(
     raw: &[u8],
+    preds: &[RawColPred],
     needed: &[bool],
     max_col: usize,
     mut on_cell: F,
-) -> DbResult<bool>
+) -> DbResult<RawMatch>
 where
     F: FnMut(usize, u8, &[u8]) -> DbResult<bool>,
 {
     let mut pos = 0usize;
     let count = rd_le!(raw, &mut pos, u16) as usize;
     if count <= max_col {
-        return Ok(false);
+        return Ok(RawMatch::NeedsFallback);
     }
+    let (mut pi, n_preds, mut needs_fb) = (0usize, preds.len(), false);
     for idx in 0..=max_col {
         let tag = take(raw, &mut pos, 1)?[0];
-        if !needed.get(idx).copied().unwrap_or(false) {
+        let has_pred = pi < n_preds && preds[pi].col_idx == idx;
+        let is_needed = needed.get(idx).copied().unwrap_or(false);
+        if !has_pred && !is_needed {
             skip_cell(raw, &mut pos, tag)?;
             continue;
         }
-        let cell_bytes = match tag {
-            CELL_NULL => &[][..],
-            CELL_BOOL => take(raw, &mut pos, 1)?,
-            CELL_DATE => take(raw, &mut pos, 4)?,
-            CELL_INT64 | CELL_UINT64 | CELL_FLOAT64 | CELL_TIMESTAMP => take(raw, &mut pos, 8)?,
-            CELL_JSONB_BLOB_REF => return Ok(false),
-            CELL_DECIMAL => take(raw, &mut pos, 16)?,
-            CELL_WIDE_DECIMAL | CELL_ENUM | CELL_STRING | CELL_BYTES | CELL_JSONB_INLINE => {
-                let len = rd_le!(raw, &mut pos, u32) as usize;
-                take(raw, &mut pos, len)?
+        let cell_bytes = read_raw_cell_slice(raw, &mut pos, tag)?;
+        if has_pred {
+            while pi < n_preds && preds[pi].col_idx == idx {
+                match eval_raw_cell(tag, cell_bytes, &preds[pi].cond) {
+                    RawMatch::Reject => return Ok(RawMatch::Reject),
+                    RawMatch::NeedsFallback => needs_fb = true,
+                    RawMatch::ExactMatch => {}
+                }
+                pi += 1;
             }
-            o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))),
-        };
-        if !on_cell(idx, tag, cell_bytes)? {
-            return Ok(false);
+        }
+        if is_needed && !needs_fb {
+            if tag == CELL_JSONB_BLOB_REF || !on_cell(idx, tag, cell_bytes)? {
+                needs_fb = true;
+            }
         }
     }
-    Ok(true)
+    Ok(if needs_fb { RawMatch::NeedsFallback } else { RawMatch::ExactMatch })
+}
+
+/// Zero-copy raw cell visitor used by `ColumnBatch` decoders.
+#[inline]
+pub fn visit_raw_row_cells<F>(
+    raw: &[u8],
+    needed: &[bool],
+    max_col: usize,
+    on_cell: F,
+) -> DbResult<bool>
+where
+    F: FnMut(usize, u8, &[u8]) -> DbResult<bool>,
+{
+    Ok(filter_and_visit_raw_row(raw, &[], needed, max_col, on_cell)? == RawMatch::ExactMatch)
 }
 
 /// Decode a validated 16-byte `CELL_DECIMAL` payload into `(signed_mantissa_i128, scale)`.
