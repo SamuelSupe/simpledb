@@ -42,7 +42,7 @@ impl Registration {
             cat.release_ha_lease(id_lease).await;
             anyhow::bail!("duplicate live node_id '{id}' is already registered");
         }
-        session.confirm(id_lease, start + window);
+        session.confirm_generation(id_lease, start + window, reg.spec_generation);
         let current = session.clone();
         let original = spec.clone();
         let (stop, mut stopped) = oneshot::channel();
@@ -80,7 +80,7 @@ impl Registration {
                             reg = updated;
                         }
                         if current.lease_id() == Some(id_lease) {
-                            current.confirm(id_lease, sent + window);
+                            current.confirm_generation(id_lease, sent + window, reg.spec_generation);
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
@@ -107,7 +107,7 @@ impl Registration {
                         anyhow::bail!("node ID belongs to another boot");
                     }
                     let previous = std::mem::replace(&mut id_lease, fresh);
-                    current.confirm(fresh, sent + window);
+                    current.confirm_generation(fresh, sent + window, reg.spec_generation);
                     cat.release_ha_lease(previous).await;
                     Ok(())
                 };

@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 mod health;
+pub mod local;
 mod handoff;
 pub use health::probe_managed_node;
 use health::{handle_dn_health, handle_dn_ready};
@@ -56,6 +57,8 @@ fn validate_ls_id(ls_id: &str) -> DbResult<()> {
 }
 
 pub struct LogStreamHost {
+    mounted_at: Instant,
+    local_reads: tokio::sync::RwLock<()>,
     pub ls_id: String, pub state: AppState, pub http_router: Router, pub grpc_router: Router, sst_refs: Arc<InMemorySstRefTracker>,
     mem_arbiter: Arc<GlobalMemoryArbiter>, bg_runtime: tokio::runtime::Handle, storage_root_key: Option<String>,
     ha_enabled: bool,
@@ -132,6 +135,7 @@ impl LogStreamHost {
         Ok(())
     }
     pub async fn shutdown(&self) {
+        let _exclusive = self.local_reads.write().await;
         self.state.ha_demoted.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         let _hg = tokio::time::timeout(Duration::from_secs(5), self.state.ha_lifecycle_lock.lock()).await;
@@ -266,6 +270,7 @@ impl DataNodeState {
             bg.push(spawn_standby_failover_loop(state.clone(), ha, adv, ftx_stored.clone(), shutdown_rx));
         }
         let host = Arc::new(LogStreamHost {
+            mounted_at: Instant::now(), local_reads: Default::default(),
             ls_id: cfg.ls_id.clone(), http_router: build_router(state.clone()), grpc_router: build_cell_grpc_router(Arc::new(state.clone())),
             state, sst_refs: self.sst_refs.clone(), mem_arbiter: self.mem_arbiter.clone(), bg_runtime: self.bg_runtime.clone(),
             storage_root_key: root_key, ha_enabled, shutdown_tx, lease_shutdown_tx, reaper_handle, bg_handles: AsyncMutex::new(bg),

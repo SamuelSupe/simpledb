@@ -1,12 +1,14 @@
 //! A managed route is valid only for a bounded time after a joint etcd
 //! and DataNode observation. Always take topology before verification.
 use super::*;
+use simpledb_server::datanode::local::LocalTarget;
 
 #[derive(Default)]
 pub(super) struct Verification {
     invalidated: Option<Instant>,
     replicas_until: Option<Instant>,
     route: Option<(ManagedRoute, Instant)>,
+    local: Option<LocalTarget>,
 }
 
 impl CellPool {
@@ -57,6 +59,7 @@ impl CellPool {
             self.primary_term.store(term, Ordering::Release);
         }
         if let Some(v) = self.verification.write().as_mut() {
+            v.local = None;
             v.invalidated = Some(Instant::now());
             v.replicas_until = None;
             v.route = None;
@@ -65,12 +68,47 @@ impl CellPool {
         topo.primary.healthy.store(false, Ordering::Release);
     }
 
+    /// Pair the exact chosen target with its proof under the same lock order
+    /// used to install it. A reused URL alone cannot authorize execution.
+    pub(crate) fn local_route(
+        &self,
+        selected: &Arc<NodeTarget>,
+        replica: bool,
+    ) -> DbResult<Option<LocalTarget>> {
+        let topo = self.topology.read();
+        let verification = self.verification.read();
+        let Some(v) = verification.as_ref() else {
+            return Ok(None);
+        };
+        let current = if replica {
+            topo.replicas.iter().any(|r| Arc::ptr_eq(r, selected))
+                && v.replicas_until.is_some_and(|t| Instant::now() < t)
+        } else {
+            Arc::ptr_eq(&topo.primary, selected)
+                && self.has_leader()
+                && v.route.as_ref().is_some_and(|(r, t)| {
+                    Instant::now() < *t && r.term == self.primary_term() && r.url == selected.url
+                })
+        };
+        if !current
+            || !selected.healthy.load(Ordering::Acquire)
+            || selected.draining.load(Ordering::Acquire)
+        {
+            return Err(crate::busy_err("selected read route changed"));
+        }
+        Ok(v.local
+            .as_ref()
+            .filter(|p| p.matches(&selected.url, replica))
+            .cloned())
+    }
+
     pub(crate) fn install_verified_route(
         &self,
         started: Instant,
         valid_for: Duration,
         route: Option<(ManagedRoute, &ShardHealth)>,
         replicas: Vec<(String, &ShardHealth)>,
+        local: Option<LocalTarget>,
     ) -> Option<ManagedRoute> {
         let mut topo = self.topology.write();
         let mut verification = self.verification.write();
@@ -84,6 +122,7 @@ impl CellPool {
             node.observe_safe_ts(health.safe_ts);
             node
         };
+        v.local = local;
         v.replicas_until = Some(started + valid_for);
         let mut next = Vec::with_capacity(replicas.len());
         for (url, health) in replicas {
@@ -163,23 +202,29 @@ mod tests {
         let start = Instant::now();
         let ttl = Duration::from_secs(2);
         assert!(
-            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![])
+            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![], None)
                 .is_none()
         );
         health.writer_epoch = 12;
         assert!(
-            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![])
+            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![], None)
                 .is_some()
         );
         assert_eq!(pool.require_primary().unwrap().url, route.url);
         pool.mark_no_leader();
         assert!(
-            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![])
+            pool.install_verified_route(start, ttl, Some((route.clone(), &health)), vec![], None)
                 .is_none()
         );
         assert!(pool.require_primary().is_err());
         assert!(!pool.set_primary_with_term(route.url.clone(), Some(9)));
-        pool.install_verified_route(Instant::now(), ttl, Some((route.clone(), &health)), vec![]);
+        pool.install_verified_route(
+            Instant::now(),
+            ttl,
+            Some((route.clone(), &health)),
+            vec![],
+            None,
+        );
         assert!(pool.has_leader());
         pool.verification
             .write()
@@ -192,8 +237,65 @@ mod tests {
         assert!(pool.require_primary().is_err());
         pool.invalidate_leader(Some(9));
         assert!(
-            pool.install_verified_route(Instant::now(), ttl, Some((route, &health)), vec![])
+            pool.install_verified_route(Instant::now(), ttl, Some((route, &health)), vec![], None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn local_dispatch_cannot_reuse_a_selected_address_after_reelection() {
+        let pool = CellPool::new("ls", String::new(), vec![]);
+        *pool.verification.write() = Some(Verification::default());
+        let ttl = Duration::from_secs(1);
+        let install = |term| {
+            let health = ShardHealth {
+                role: "primary".into(),
+                ha_term: term,
+                writer_epoch: term,
+                write_ready: true,
+                ..Default::default()
+            };
+            let route = ManagedRoute {
+                url: "http://node/ls/ls".into(),
+                term,
+                writer_epoch: term,
+            };
+            let replica = ShardHealth {
+                role: "replica".into(),
+                election_running: true,
+                ..Default::default()
+            };
+            pool.install_verified_route(
+                Instant::now(),
+                ttl,
+                Some((route, &health)),
+                vec![("http://backup/ls/ls".into(), &replica)],
+                None,
+            )
+            .unwrap();
+        };
+        install(1);
+        let primary = pool.require_primary().unwrap();
+        let replica = pool.replica_snapshot().unwrap().replicas[0].clone();
+        assert!(pool.local_route(&primary, false).is_ok());
+        assert!(pool.local_route(&replica, true).is_ok());
+        assert!(pool.local_route(&replica, false).is_err());
+        pool.mark_no_leader();
+        assert!(pool.local_route(&primary, false).is_err());
+        assert!(pool.local_route(&replica, true).is_err());
+        install(2);
+        let replacement = pool.require_primary().unwrap();
+        assert_eq!(primary.url, replacement.url);
+        assert!(pool.local_route(&primary, false).is_err());
+        assert!(pool.local_route(&replacement, false).is_ok());
+        pool.verification
+            .write()
+            .as_mut()
+            .unwrap()
+            .route
+            .as_mut()
+            .unwrap()
+            .1 = Instant::now();
+        assert!(pool.local_route(&replacement, false).is_err());
     }
 }

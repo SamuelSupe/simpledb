@@ -94,11 +94,34 @@ impl Observation {
                     }
                 }
             }
+            let local = dir.fused.get().and_then(|f| {
+                let node = f.node.upgrade()?;
+                if node.managed_cluster.as_deref() != Some(&spec.cluster_id) {
+                    return None;
+                }
+                let reg = self.snap.valid_registration(&node.node_id)?;
+                let health = self.shard(ls, &node.node_id)?;
+                let url = derive_ls_url(&reg.origin, ls);
+                if !primary.is_some_and(|(l, _)| l.leader_id == node.node_id)
+                    && !replicas.iter().any(|(u, _)| *u == url)
+                {
+                    return None;
+                }
+                simpledb_server::datanode::local::LocalTarget::observe(
+                    &node,
+                    reg,
+                    ls,
+                    health,
+                    self.started,
+                    self.started + ttl,
+                )
+            });
             if let Some(route) = cell.install_verified_route(
                 self.started,
                 ttl,
                 primary.map(|(l, h)| (l.route(), h)),
                 replicas,
+                local,
             ) {
                 routes.insert(ls.clone(), route);
             }

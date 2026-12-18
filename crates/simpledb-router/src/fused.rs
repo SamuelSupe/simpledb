@@ -1,7 +1,7 @@
 //! Optional process-local resources. A split Router never receives this handle.
-use simpledb_common::GlobalMemoryBudget;
+use simpledb_common::{DbResult, GlobalMemoryBudget};
 use simpledb_server::datanode::DataNodeState;
-
+use simpledb_server::internal_dist::wire::{DistRpcReq, DistRpcResp};
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -87,5 +87,31 @@ impl LocalAccess {
             "simpledb_local_inflight{{op=\"read\"}} {}",
             self.max_slots - self.slots.available_permits()
         );
+    }
+}
+
+impl crate::DistributedRuntime {
+    pub(crate) async fn read_target(
+        &self,
+        cid: &str,
+        target: &Arc<crate::NodeTarget>,
+        replica: bool,
+        req: DistRpcReq,
+        _deadline: tokio::time::Instant,
+    ) -> DbResult<DistRpcResp> {
+        let Some(local) = self.directory.fused.get() else {
+            return self.rpc_url(&target.url, &req).await;
+        };
+        if simpledb_server::datanode::local::supported_read(&req) {
+            let cell = self.cell_pool(cid)?;
+            let proof = cell.local_route(target, replica);
+            if matches!(proof, Ok(Some(_))) {
+                local.candidates.fetch_add(1, Ordering::Relaxed);
+            }
+            if proof.is_err() {
+                local.rejected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.rpc_url(&target.url, &req).await
     }
 }

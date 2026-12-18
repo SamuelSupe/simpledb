@@ -438,13 +438,14 @@ impl DistributedRuntime {
         }
         #[allow(clippy::too_many_arguments)]
         pub(crate) async fn partial_read_retry(&self, meta: &GlobalTableMeta, extra_meta: Option<&GlobalTableMeta>, cid: &str, read_ts: u64, read_pref: ReadPreference, op: DistReadOp) -> DbResult<DistRpcResp> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             let (mut force_p, mut busy) = (read_pref == ReadPreference::Primary, 0u64);
             // A Cell reports just the first blocking lock. Retrying the same
             // snapshot may uncover another already decided transaction.
             let mut attempts = BTreeMap::<u64, usize>::new(); let mut resolution_start = None; let mut resolutions = 0; loop {
                 let (target, rep) = self.pick_read_target(cid, read_ts, read_pref, force_p)?;
                 let req = DistRpcReq::PartialRead(meta.tenant_slug.clone(), meta.db_name.clone(), read_ts, if rep { 10 } else { 0 }, op.clone());
-                let (blocked, result) = match self.rpc_url(&target.url, &req).await {
+                let (blocked, result) = match self.read_target(cid, &target, rep, req, deadline).await {
                     Ok(DistRpcResp::InputLocked(i, e)) => {
                         let table = match (i, extra_meta) {
                             (0, Some(_)) => meta,

@@ -9,6 +9,14 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 #[derive(Debug)]
+struct ActiveLease {
+    id: i64,
+    generation: u64,
+    since: Instant,
+    until: Instant,
+}
+
+#[derive(Debug)]
 pub struct ManagedSession {
     #[cfg(feature = "etcd")]
     pub members: crate::etcd::Members,
@@ -18,7 +26,7 @@ pub struct ManagedSession {
     pub markers: BTreeMap<String, Vec<u8>>,
     pub max_pending_batches: u64,
     pub archive_pack_interval_ms: u64,
-    lease: RwLock<Option<(i64, Instant)>>,
+    lease: RwLock<Option<ActiveLease>>,
 }
 
 impl ManagedSession {
@@ -43,7 +51,34 @@ impl ManagedSession {
     }
 
     pub fn confirm(&self, id: i64, until: Instant) {
-        *self.lease.write().unwrap() = Some((id, until));
+        self.confirm_generation(id, until, 0);
+    }
+
+    pub fn confirm_generation(&self, id: i64, until: Instant, generation: u64) {
+        let mut current = self.lease.write().unwrap();
+        let now = Instant::now();
+        let since = current
+            .as_ref()
+            .filter(|l| l.id == id && l.generation == generation && now < l.until)
+            .map_or(now, |l| l.since);
+        *current = Some(ActiveLease {
+            id,
+            generation,
+            since,
+            until,
+        });
+    }
+
+    /// A refreshed registration cannot extend the lifetime of an earlier routing proof.
+    pub fn observed_lease(&self, started: Instant, generation: u64) -> Option<i64> {
+        self.lease
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|l| {
+                l.generation == generation && l.since <= started && Instant::now() < l.until
+            })
+            .map(|l| l.id)
     }
 
     pub fn invalidate(&self) {
@@ -51,8 +86,12 @@ impl ManagedSession {
     }
 
     pub fn lease_id(&self) -> Option<i64> {
-        let (id, deadline) = (*self.lease.read().unwrap())?;
-        (Instant::now() < deadline).then_some(id)
+        self.lease
+            .read()
+            .unwrap()
+            .as_ref()
+            .filter(|l| Instant::now() < l.until)
+            .map(|l| l.id)
     }
 }
 
@@ -116,4 +155,46 @@ pub struct RouterReport {
     pub tso_ready: bool,
     pub generation: u64,
     pub routes: BTreeMap<String, ManagedRoute>,
+}
+
+#[cfg(all(test, feature = "etcd"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn old_observations_cannot_follow_a_new_lease_or_generation() {
+        let reg = ManagedNodeRegistration {
+            node_id: "dn".into(),
+            boot_id: "boot".into(),
+            origin: "http://dn".into(),
+            spec_generation: 1,
+            maintenance: false,
+            updated_at_unix_ms: 0,
+        };
+        let client = etcd_client::Client::connect(["http://127.0.0.1:1"], None)
+            .await
+            .unwrap();
+        let session = ManagedSession::new(
+            &reg,
+            crate::etcd::Members::fixed(client),
+            1,
+            BTreeMap::new(),
+            &Default::default(),
+        );
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        session.confirm_generation(11, until, 1);
+        let observed = Instant::now();
+        session.confirm_generation(11, until, 1);
+        assert_eq!(session.observed_lease(observed, 1), Some(11));
+        session.invalidate();
+        assert_eq!(session.observed_lease(observed, 1), None);
+        session.confirm_generation(12, until, 1);
+        assert_eq!(session.observed_lease(observed, 1), None);
+        let fresh = Instant::now();
+        assert_eq!(session.observed_lease(fresh, 1), Some(12));
+        session.confirm_generation(12, until, 2);
+        assert_eq!(session.observed_lease(fresh, 1), None);
+        session.confirm_generation(12, Instant::now(), 2);
+        assert_eq!(session.observed_lease(Instant::now(), 2), None);
+    }
 }
