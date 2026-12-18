@@ -610,7 +610,9 @@ impl DistributedRuntime {
     }
 
     pub(crate) async fn rpc_url_timeout(&self, base: &str, req: &DistRpcReq, timeout: Duration) -> DbResult<DistRpcResp> {
+        let mut timer = self.directory.dispatch.start(crate::dispatch::classify(req), "grpc", base);
         let raw_req = Bytes::from(bincode::serialize(req).map_err(int_err)?);
+        timer.encoded(raw_req.len());
         if raw_req.len() as u64 > simpledb_server::internal_dist::MAX_DIST_RPC_BYTES {
             return Err(DbError::QueryLimitExceeded(format!(
                 "rpc {base} request exceeds {} bytes ({})",
@@ -623,6 +625,7 @@ impl DistributedRuntime {
         {
             return Ok(resp);
         }
+        timer.path = "http";
         crate::control::send_bytes_with_timeout(&self.rpc_client, self.internal_token.as_deref(), base, raw_req, timeout, crate::control::decision_ts(req)).await
     }
 

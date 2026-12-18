@@ -102,7 +102,8 @@ async fn stream_cell_input(
                 tenant_slug: meta.tenant_slug.clone(), db_name: meta.db_name.clone(), read_ts: ts,
                 wait_ms: if rep { 10 } else { 0 }, target_bincode: target_bincode.clone(),
                 join_scan_bincode: join_scan_bincode.clone(), after_key: after.clone().unwrap_or_default(), chunk_bytes: SCAN_STREAM_CHUNK_BYTES,
-            }; match rt.grpc.open_scan_stream(&target.url, rt.internal_token.as_deref(), req, Duration::from_secs(30)).await {
+            }; let _timer = rt.directory.dispatch.start("scan", "grpc", &target.url);
+            match rt.grpc.open_scan_stream(&target.url, rt.internal_token.as_deref(), req, Duration::from_secs(30)).await {
                 Ok(Some(mut stream)) => {
                     let (mut stream_err, mut finished) = (None::<DbError>, false); while let Some(item) = stream.next().await {
                         let frame = match item { Ok(f) => f, Err(st) => { stream_err = Some(crate::busy_err(format!("scan_stream: {st}"))); break; } };

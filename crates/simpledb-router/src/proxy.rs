@@ -121,6 +121,7 @@ afns! {
             let Some(CoordinatorConfig::Etcd(ref base_ec)) = opts.ha_coordinator else {
                 return Err(sem_err("managed_cluster router requires an etcd ha_coordinator"));
             };
+            dir.dispatch.configure(spec);
             bg.extend(dir.attach_managed_cluster(spec, base_ec).await);
             bg.push(crate::ha_controller::spawn_managed_ha_controller(
                 spec.clone(), base_ec.clone(), dir.clone(), opts.admin_token.clone(), reporting_ready.clone(), rx.clone(),
@@ -314,6 +315,7 @@ fns! {
     }
     fn build_metrics_resp(state: &RouterState) -> Response {
         let mut text = String::new();
+        state.directory.dispatch.render(&mut text);
         for (n, c) in [("router_primary_requests_total", &state.primary_routed), ("router_replica_requests_total", &state.replica_routed), ("router_replica_fallbacks_total", &state.replica_fallbacks)] {
             let _ = writeln!(text, "simpledb_{n} {}", c.load(Ordering::Relaxed));
         }
@@ -631,7 +633,7 @@ afns! {
             ]);
         }; if c.route_to_replica {
             if let Some(rep) = cell.pick_replica(c.min_lsn) {
-                match forward_request(&state.directory.client, &rep, true, c).await {
+                match forward_request(&state.directory, &rep, true, c).await {
                     Ok(r) if c.read_pref == ReadPreference::Replica || (r.status() != StatusCode::SERVICE_UNAVAILABLE
                             && !(r.status() == StatusCode::FORBIDDEN && r.headers().get("x-db-tenant-suspended").is_some())) => {
                         state.replica_routed.fetch_add(1, Ordering::Relaxed); record("replica", rep.url.clone(), r.status().is_success()); return (r, false);
@@ -646,7 +648,7 @@ afns! {
             return (ApiError(DbError::WriterFenced).into_response(), false);
         };
         state.primary_routed.fetch_add(1, Ordering::Relaxed);
-        match forward_request(&state.directory.client, &primary, false, c).await {
+        match forward_request(&state.directory, &primary, false, c).await {
             Ok(r) => {
                 let amb = r.headers().get(HDR_OUTCOME).and_then(|v| v.to_str().ok()) == Some("unknown");
                 record("primary", primary.url.clone(), r.status().is_success());
@@ -660,9 +662,10 @@ afns! {
             }
         }
     }
-    async fn forward_request(cli: &reqwest::Client, target: &Arc<NodeTarget>, is_replica: bool, c: &ForwardCtx<'_>) -> Result<Response, (String, bool)> {
+    async fn forward_request(dir: &RouterDirectory, target: &Arc<NodeTarget>, is_replica: bool, c: &ForwardCtx<'_>) -> Result<Response, (String, bool)> {
         let start = Instant::now(); let method = reqwest::Method::from_bytes(c.method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
-        let mut rb = cli.request(method, format!("{}{}", target.url, c.pq)).body(c.body.clone());
+        let _timer = dir.dispatch.start("proxy", "http", &target.url);
+        let mut rb = dir.client.request(method, format!("{}{}", target.url, c.pq)).body(c.body.clone());
         when!(!c.is_stream => rb = rb.timeout(Duration::from_secs(60))); for (k, v) in c.headers {
             let n = k.as_str();
             let skip = STD_HOP_BY_HOP.contains(&n) || matches!(n, "host" | "content-length" | "content-encoding" | "accept-encoding" | "traceparent" | "x-db-signed-tenant");

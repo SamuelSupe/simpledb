@@ -1,4 +1,4 @@
-"""Exercise the managed CLI with three real etcd members, MinIO, three DataNodes and two Routers."""
+"""Exercise the managed CLI with three real etcd members, MinIO, three managed nodes and split or fused Routers."""
 import argparse
 import base64
 from collections import Counter
@@ -35,6 +35,13 @@ def stream(i):
 class ManagedCluster(Cluster):
     def __init__(self, root, args):
         super().__init__(root, args)
+        self.fused = args.topology == "fused"
+        self.paused = set()
+        if args.topology != "split2":
+            extra = port()
+            while extra in self.cells + self.routers + self.etcd + self.peers:
+                extra = port()
+            self.routers.append(extra)
         self.spec = dict(
             schema_version=1, cluster_id="drill", default_cell=stream(0),
             storage_root="s3://managed-ha/data", wal_durability={"mode": args.wal},
@@ -100,13 +107,29 @@ class ManagedCluster(Cluster):
         status = self.healthy()
         return status and len(status["routers"]) == len(self.routers)
 
+    def live_routers(self):
+        if self.fused:
+            return [p for i, p in enumerate(self.routers)
+                    if self.cells[i] in self.processes and i not in self.paused]
+        return [p for i, p in enumerate(self.routers) if p in self.processes and i not in self.paused]
+
     def node(self, i, *options):
         p = self.cells[i]
+        if self.fused:
+            sql = self.routers[i]
+            return self.spawn(p, [self.args.bin, "server", *self.command, "--node-id", name(i),
+                                  "--listen", f"127.0.0.1:{sql}", "--advertise-url", url(sql),
+                                  "--internal-listen", f"127.0.0.1:{p}",
+                                  "--local-ops", self.args.local_ops, *options])
         return self.spawn(p, [self.args.bin, "data-node", *self.command, "--node-id", name(i),
                               "--listen", f"127.0.0.1:{p}", *options])
 
     def router(self, i):
         p = self.routers[i]
+        if self.fused:
+            if self.cells[i] in self.processes:
+                eventually(lambda: call(p, "/v1/health", timeout=2))
+            return
         eventually(self.spawn(p, [self.args.bin, "router", *self.command, "--distributed",
                                   "--listen", f"127.0.0.1:{p}", "--advertise-url", url(p)]))
 
@@ -123,11 +146,11 @@ class ManagedCluster(Cluster):
     def start_all(self):
         for wait in [self.node(i) for i in range(3)]:
             eventually(wait)
-        for i in range(2):
+        for i in range(len(self.routers)):
             self.router(i)
 
     def stop_all(self):
-        for p in self.routers + self.cells:
+        for p in (self.cells if self.fused else self.routers + self.cells):
             self.stop(p)
         eventually(lambda: not self.kv("range", "_global/ha/nodes/dn-0").get("kvs")
                    and not self.kv("range", "_global/ha/nodes/dn-1").get("kvs")
@@ -202,7 +225,7 @@ class ManagedCluster(Cluster):
                     "resumed bootstrap changed storage identity")
             for wait in [self.node(i) for i in (1, 2)]:
                 eventually(wait)
-            for i in range(2):
+            for i in range(len(self.routers)):
                 self.router(i)
             eventually(lambda: self.status()["serving"])
             degraded = self.status()
@@ -228,7 +251,7 @@ class ManagedCluster(Cluster):
                          if s["primary"]["healthy"]} == leaders for p in self.routers)
                 eventually(routed)
             else:
-                eventually(lambda: len(self.status()["routers"]) == 2 and self.healthy(True))
+                eventually(lambda: len(self.status()["routers"]) == len(self.routers) and self.healthy(True))
         query(self.routers[0], "CREATE TABLE ledger (id BIGINT PRIMARY KEY, v BIGINT) "
                               "PARTITION BY HASH(id) PARTITIONS 3")
         parts = query(self.routers[0], "SHOW PARTITIONS FROM ledger")["rows"]
@@ -255,7 +278,9 @@ class ManagedCluster(Cluster):
         return query(p, "SELECT id,v FROM ledger ORDER BY id", timeout=4)["rows"]
 
     def check(self):
-        for p in self.routers:
+        live = self.live_routers()
+        require(live, "no running Router")
+        for p in live:
             data = self.read(p)
             require(data == self.rows, f"router {p} expected {len(self.rows)} rows, got "
                                        f"{len(data)}, tail={data[-5:]}")
@@ -266,9 +291,10 @@ class ManagedCluster(Cluster):
         batch = [[i, 10 * i] for i in range(start, start + 6)]
         values = ",".join(f"({k},{v})" for k, v in batch)
         sql = "INSERT INTO ledger VALUES " + values
-        r = (start // 6) % 2 if router is None else router
+        live = self.live_routers()
+        r = (start // 6) % len(live) if router is None else router
         key = f"test-{start}" if replay else None
-        query(self.routers[r], sql, key=key)
+        query(live[r], sql, key=key)
         self.rows.extend(batch)
         eventually(self.check)
         return sql, key
@@ -337,7 +363,13 @@ class ManagedCluster(Cluster):
     def restart(self, i):
         self.wait_out(i)
         eventually(self.node(i))
-        eventually(self.healthy)
+        if self.fused:
+            # Existing Routers can report healthy storage before the new
+            # Router has even joined. Check both roles of the replacement.
+            eventually(self.all_routers_healthy)
+            eventually(lambda: call(self.routers[i], "/v1/server/ready", timeout=2))
+        else:
+            eventually(self.healthy)
 
     def set_scheduler(self, enable):
         for key in ("repair", "balance"):
@@ -370,10 +402,10 @@ class ManagedCluster(Cluster):
             after = next(s for s in self.status()["streams"] if s["ls_id"] == stream(i))
             require(after["leader_node_id"] == name(i) and after["term"] > before["term"]
                     and after["writer_epoch"] > before["writer_epoch"], after)
-            _, headers = call(self.routers[1], "/v1/query", {"sql": sql}, key=key)
+            _, headers = call(self.live_routers()[1], "/v1/query", {"sql": sql}, key=key)
             require(headers.get("x-idempotency-replayed") == "true", "request not replayed")
             self.check()
-            for r in (0, 1):
+            for r in range(len(self.live_routers())):
                 self.write(r)
             elapsed = time.monotonic() - start
             self.restart(target)
@@ -412,7 +444,8 @@ class ManagedCluster(Cluster):
         # With only one Router, a deleted controller key cannot be masked by
         # a competitor. A positive TTL on the detached lease is insufficient.
         path = "_global/ha/controller"
-        self.stop(self.routers[1])
+        for p in self.routers[1:]:
+            self.stop(p)
         eventually(lambda: len(self.status()["routers"]) == 1)
         self.set_scheduler(True)
         eventually(lambda: self.kv("range", path).get("kvs"))
@@ -430,8 +463,9 @@ class ManagedCluster(Cluster):
         require(self.read(self.routers[0]) == self.rows, "single-Router repair lost data")
         self.restart(0)
         eventually(lambda: self.healthy(True))
-        self.router(1)
-        eventually(lambda: len(self.status()["routers"]) == 2 and self.healthy())
+        for i in range(1, len(self.routers)):
+            self.router(i)
+        eventually(lambda: len(self.status()["routers"]) == len(self.routers) and self.healthy())
         self.stop(self.routers[0])
         old = current
         elected = eventually(replacement, timeout=20)
@@ -439,7 +473,7 @@ class ManagedCluster(Cluster):
                 json.loads(base64.b64decode(old["value"]))["controller_id"],
                 "controller did not move to the surviving Router")
         self.router(0)
-        eventually(lambda: len(self.status()["routers"]) == 2 and self.healthy())
+        eventually(lambda: len(self.status()["routers"]) == len(self.routers) and self.healthy())
         self.write()
         self.set_scheduler(False)
         eventually(lambda: not self.kv("range", path).get("kvs"))
@@ -450,6 +484,7 @@ class ManagedCluster(Cluster):
         if before["leader_node_id"] != name(0):
             self.handoff(stream(0), 0)
         proc = self.processes[self.cells[0]]
+        self.paused.add(0)
         proc.send_signal(signal.SIGSTOP)
         try:
             self.wait_out(0)
@@ -457,6 +492,7 @@ class ManagedCluster(Cluster):
             self.write()
         finally:
             proc.send_signal(signal.SIGCONT)
+            self.paused.discard(0)
         try:
             call(self.cells[0], "/ls/ls-0/v1/query", {"sql": "CREATE TABLE stale_writer (k BIGINT PRIMARY KEY)"})
             raise AssertionError("expired writer accepted a new write after SIGCONT")
@@ -750,7 +786,7 @@ class ManagedCluster(Cluster):
                 start = (i + 1) * 100_000_000 + len(result) * 6
                 values = ",".join(f"({k},{10*k})" for k in range(start, start + 6))
                 try:
-                    query(self.routers[i % 2], "INSERT INTO ledger VALUES " + values, timeout=6)
+                    query(self.routers[i % len(self.routers)], "INSERT INTO ledger VALUES " + values, timeout=6)
                     outcome = "confirmed"
                 except HttpError as err:
                     outcome = err.headers.get("x-simpledb-outcome", f"http_{err.status}")
@@ -759,8 +795,8 @@ class ManagedCluster(Cluster):
                 result.append((start, outcome, (time.monotonic() - sent) * 1000))
             return result
 
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            runs = [workers.submit(worker, i) for i in range(2)]
+        with ThreadPoolExecutor(max_workers=len(self.routers)) as workers:
+            runs = [workers.submit(worker, i) for i in range(len(self.routers))]
             for i in range(self.args.faults):
                 time.sleep(1)
                 victim = i % 3
@@ -798,7 +834,7 @@ class ManagedCluster(Cluster):
             (self.root / "requests.json").write_text(json.dumps(records))
         log(traffic=dict(Counter(outcome for _, outcome, _ in results)), rows=len(self.rows),
             committed_after_uncertain=sum(k in expected and outcome != "confirmed" for k, outcome, _ in results),
-            missed_slots=40 * self.args.seconds - len(results),
+            missed_slots=len(self.routers) * 20 * self.args.seconds - len(results),
             confirmed_ms={f"p{n}": round(latencies[math.ceil(len(latencies) * n / 100) - 1], 2)
                           for n in (50, 95, 99)})
 
@@ -813,6 +849,8 @@ def main():
     initial.add_argument("--late-start", action="store_true", help="resume bootstrap and delay the preferred primary")
     parser.add_argument("--etcd", default="etcd")
     parser.add_argument("--minio", default="minio")
+    parser.add_argument("--topology", choices=["split2", "split3", "fused"], default="split2")
+    parser.add_argument("--local-ops", choices=["off", "read"], default="off")
     parser.add_argument("--wal", choices=["etcd_pending", "s3_sync"], default="etcd_pending")
     parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery"], default=scenarios)
     parser.add_argument("--rounds", type=int, default=1)
@@ -820,6 +858,10 @@ def main():
     parser.add_argument("--faults", type=int, default=5)
     parser.add_argument("--logs", type=Path)
     args = parser.parse_args()
+    if args.topology != "fused" and args.local_ops != "off":
+        parser.error("local operations require a fused server")
+    if args.topology == "fused" and args.legacy_bin:
+        parser.error("use a split deployment to adopt a legacy cluster")
     if "recovery" in args.scenario and (len(args.scenario) != 1 or args.legacy_bin or args.late_start):
         parser.error("run recovery alone on a fresh cluster")
     if args.rounds < 1 or args.seconds < 1 or args.faults < 0:
