@@ -312,6 +312,27 @@ impl DataMachine {
         let s = self.active.read();
         s.state.gates.check(&s.state.cursor, a)
     }
+    /// Atomically bind a local follower view to the leader's visibility
+    /// proof. A data entry can be applied long before its Strict release.
+    pub fn certified_view(&self, a: &Access, required: &Frontier) -> R<DataView> {
+        if a.proof.identity != self.identity {
+            return Err(E::WriterFenced);
+        }
+        a.proof.next_commit(a.ts)?;
+        let s = self.active.read();
+        let cur = &s.state.cursor;
+        s.state.gates.check(cur, a)?;
+        if cur.activated != required.activated
+            || cur.visible_lsn < required.visible_lsn
+            || cur.protected_index < required.protected_index
+            || cur.publication < required.publication
+        {
+            return Err(E::ServerBusy(
+                "local replica behind visibility proof".into(),
+            ));
+        }
+        Ok(DataView::new(s.core.clone(), cur.visible_ts))
+    }
     pub fn observe(&self, ts: u64) {
         self.active.read().core.lock_table.observe_ts(ts);
     }

@@ -352,6 +352,22 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
                 Err(DbError::ServerBusy(_))
             ));
             n.cluster.read_barrier(id, &before, vec![1]).await.unwrap();
+            // A point barrier can bypass only unrelated locks. That success
+            // must not authorize a read of X or an entire scan.
+            n.cluster
+                .read_barrier_for(id, &later, vec![1], Some("unrelated".into()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                n.cluster
+                    .read_barrier_for(id, &later, vec![1], Some(format!("X-{id}").into()))
+                    .await,
+                Err(DbError::ServerBusy(_))
+            ));
+            assert!(matches!(
+                n.cluster.read_barrier(id, &later, vec![1]).await,
+                Err(DbError::ServerBusy(_))
+            ));
         }
     }
     drop(pause);
@@ -384,5 +400,73 @@ async fn strict_open_prepare_then_independent_write_and_private_decision() {
     let base = replay_archive(s.clone()).await.unwrap();
     assert!(base.manifest.base);
     assert_eq!(base.groups[&2].cursor().visible_lsn, 2);
+    support::teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires an isolated MinIO instance"]
+async fn seal_finishes_an_orphan_without_waiting_for_ttl_and_keeps_a_prior_decision() {
+    let (root, s, nodes) = support::configured(Mode::Balanced, |s| s.dr.interval_ms = 950).await;
+    let c = nodes
+        .values()
+        .find(|n| n.cluster.net.peer(META).unwrap().status().is_leader())
+        .unwrap()
+        .cluster
+        .clone();
+    let router = TxnRouter::new(c.clone());
+    let snap = c.snapshot(0, None, false).await.unwrap();
+    let transaction = |name: &str| {
+        let ops = BTreeMap::from_iter([2, 3, 4].map(|id| {
+            (
+                id,
+                vec![WriteOp::Put {
+                    key: format!("{name}-{id}").into(),
+                    value: name.to_owned().into(),
+                }],
+            )
+        }));
+        let mut p = router.plan(&snap, 1, 2, vec![1], &ops).unwrap();
+        p.resolve_after_ms += 120_000;
+        (p, ops)
+    };
+    let (committed, writes) = transaction("committed");
+    let (orphan, pending) = transaction("orphan");
+    let receipts = c.prepare_transaction(&committed, writes).await.unwrap();
+    let v = c.decide_primary(&committed, receipts).await.unwrap();
+    // No coordinator for the secondaries. A second transaction has a single
+    // prewrite, deliberately on a group other than its primary.
+    c.start_participant(3, &orphan, pending[&3].clone())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), c.publish_round(true))
+        .await
+        .unwrap()
+        .unwrap();
+    let verdict = c.lookup_decision(2, orphan.id).await.unwrap();
+    assert_eq!(verdict.verdict.commit, None);
+    assert_eq!(c.lookup_decision(2, committed.id).await.unwrap().verdict, v);
+    for (id, ops) in pending {
+        let reply = c.start_participant(id, &orphan, ops).await.unwrap();
+        assert_eq!(reply.verdict().unwrap().commit, None);
+    }
+    let rebuilt = replay_archive(s).await.unwrap();
+    for (id, d) in &rebuilt.groups {
+        let view = d.view();
+        assert!(d.unfinished().is_empty());
+        assert!(
+            view.get_raw(format!("orphan-{id}").as_bytes(), view.limit())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            view.get_raw(format!("committed-{id}").as_bytes(), view.limit())
+                .await
+                .unwrap()
+                .unwrap(),
+            "committed"
+        );
+    }
+    drop((snap, router, c));
     support::teardown(root, nodes).await;
 }

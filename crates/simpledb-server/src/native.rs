@@ -33,13 +33,60 @@ pub struct Options {
     pub key: Vec<u8>,
     pub tls: Option<TlsConfig>,
 }
+/// Diagnostic controls only. All profiles use the same durability and gates.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Baseline {
+    pub write: bool,
+    pub read: bool,
+    pub sync: bool,
+    pub clock: bool,
+    pub reader: bool,
+    pub two_phase: bool,
+    pub round: bool,
+    pub strict: bool,
+}
+impl Baseline {
+    fn from_env() -> DbResult<Self> {
+        let mut b = Self::default();
+        for flag in std::env::var("SIMPLEDB_NATIVE_BASELINE")
+            .unwrap_or_default()
+            .split(',')
+        {
+            match flag.trim() {
+                "write" => b.write = true,
+                "read" => b.read = true,
+                "sync" => b.sync = true,
+                "clock" => b.clock = true,
+                "reader" => b.reader = true,
+                "2pc" => b.two_phase = true,
+                "round" => b.round = true,
+                "strict" => b.strict = true,
+                "" => {}
+                _ => {
+                    return Err(crate::sem_err(format!(
+                        "unknown native baseline option {flag}"
+                    )));
+                }
+            }
+        }
+        Ok(b)
+    }
+    fn settings(self) -> Settings {
+        Settings {
+            batch_reads: !self.read,
+            batch_proposals: !self.write,
+            ..Default::default()
+        }
+    }
+}
 pub struct Cluster {
+    pub baseline: Baseline,
     pub spec: Arc<ClusterSpec>,
     pub net: Network,
     _meta_pool: Option<Pool>,
     meta: Arc<MetaMachine>,
     volume: Volume,
-    data: data::Data,
+    data: Arc<data::Data>,
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
@@ -91,6 +138,7 @@ impl Cluster {
         store: simpledb_storage::ObjectStoreClient,
     ) -> DbResult<Arc<Self>> {
         let spec = opts.spec.clone();
+        let baseline = Baseline::from_env()?;
         let volume = Volume::open(&spec, opts.node, &opts.dir, opts.bootstrap)?;
         let meta = Arc::new(MetaMachine::new(spec.clone()));
         let group = spec.groups().next().unwrap();
@@ -107,7 +155,7 @@ impl Cluster {
                     replica,
                     !volume.exists(META),
                     meta.clone(),
-                    Settings::default(),
+                    baseline.settings(),
                 )
                 .await?;
             volume.bind(META)?;
@@ -117,8 +165,9 @@ impl Cluster {
             None
         };
         let backup = backup::Backup::new(spec.clone(), store.clone());
-        let data = data::Data::new(store)?;
+        let data = Arc::new(data::Data::new(store)?);
         Ok(Arc::new(Self {
+            baseline,
             backup,
             data,
             net,

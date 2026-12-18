@@ -3,10 +3,7 @@
 use super::*;
 use futures::{StreamExt, TryStreamExt, stream};
 use simpledb_catalog::native::recovery::{Closing, Recovery, RecoveryOp};
-use simpledb_common::{
-    native::{Mode, Published},
-    now_unix_ms,
-};
+use simpledb_common::native::{Mode, Published};
 use simpledb_storage::{
     backup::{Manifest, Publication, Publisher, Seal},
     engine::native::{Action, Frontier, ResultData},
@@ -104,7 +101,15 @@ impl Cluster {
             .map(|s| (s.plan().id, s))
             .collect::<BTreeMap<_, _>>();
         stream::iter(jobs.into_values())
-            .map(|s| async move { self.reconcile_transaction(s, now_unix_ms()).await })
+            .map(|s| async move {
+                // Every D has fenced new starts. Race the coordinator by
+                // ordering an abort on the primary. A prior commit wins.
+                let v = match s.verdict() {
+                    Some(v) => v.clone(),
+                    None => self.abort_primary(s.plan()).await?,
+                };
+                self.complete_secondaries(&v).await
+            })
             .buffer_unordered(8)
             .try_collect::<Vec<_>>()
             .await?;
@@ -236,9 +241,13 @@ impl Cluster {
         } else {
             self.spec.dr.interval_ms
         };
-        let mut tick = crate::skip_interval(Duration::from_millis(interval.max(5)));
+        let normal = Duration::from_millis(interval.max(5));
+        let mut delay = normal;
         loop {
-            tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tick.tick()=>{}}
+            // A long cut must leave an admission window before the next
+            // one. Retry an unfinished local seal without waiting a full interval.
+            tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,_=tokio::time::sleep(delay)=>{}}
+            delay = normal;
             if !self.net.peer(META).is_some_and(|p| p.status().is_leader())
                 || self.local_clock().is_err()
             {
@@ -246,6 +255,9 @@ impl Cluster {
             }
             let outcome = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,r=self.publish_round(false)=>r};
             if let Err(e) = outcome {
+                if self.local_clock().is_ok_and(|s| s.sealing) {
+                    delay = Duration::from_millis(20).min(normal);
+                }
                 tracing::debug!(%e,"incremental publication pending")
             }
         }

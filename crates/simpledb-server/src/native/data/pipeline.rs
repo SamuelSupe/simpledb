@@ -1,0 +1,346 @@
+//! Disjoint prewrites share a validation snapshot. A wave submits separate
+//! ordered Raft entries without waiting between them. Only actual apply
+//! receipts escape the wave. No speculative version enters the read path.
+use super::*;
+use simpledb_common::native::Backup;
+use simpledb_storage::engine::native::transaction::{Protocol, Step};
+use std::{collections::BTreeSet, path::Path, sync::Weak, time::Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+const MAX_WAVE: usize = 16;
+const MAX_QUEUED: u32 = 32 << 20;
+const UNCERTAIN: u64 = u64::MAX;
+
+pub(super) struct Reservation(Arc<parking_lot::Mutex<u64>>, u64);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        *self.0.lock() -= self.1;
+    }
+}
+impl Data {
+    pub(super) fn reserve(
+        &self,
+        slot: &Slot,
+        dr: &Backup,
+        path: &Path,
+        incoming: u64,
+        wave: u64,
+    ) -> DbResult<Reservation> {
+        let free = fs2::available_space(path).map_err(crate::sto_err)?;
+        let mut outstanding = self.reserved.lock();
+        let debt = self.slots.read().values().fold(0u64, |a, s| {
+            let f = s.machine.cursor();
+            a.saturating_add(f.debt)
+                .saturating_add(f.prewrite_bytes)
+                .saturating_add(f.staged_ddl_bytes)
+        });
+        let total = outstanding.saturating_add(incoming);
+        if total.saturating_add(debt) > dr.max_unprotected_bytes
+            || free < dr.reserve_disk_bytes.saturating_add(total)
+            || !slot.machine.accepts_writes(incoming.saturating_add(wave))
+        {
+            return Err(crate::busy_err(
+                "local backup, disk or flush capacity exhausted",
+            ));
+        }
+        *outstanding = total;
+        Ok(Reservation(self.reserved.clone(), incoming))
+    }
+}
+
+impl Slot {
+    pub(super) async fn enter(&self, peer: &Peer, seen: &mut u64) -> DbResult<u64> {
+        let s = peer.status();
+        if !s.is_leader() {
+            return Err(DbError::WriterFenced);
+        }
+        if *seen != s.term {
+            let at = if *seen == UNCERTAIN {
+                peer.fence().await?
+            } else {
+                peer.read_index().await?
+            };
+            if at.term != s.term {
+                return Err(DbError::WriterFenced);
+            }
+            self.machine.observe(self.machine.cursor().read_floor);
+            *seen = at.term;
+        }
+        Ok(s.term)
+    }
+    pub(super) async fn ordered(
+        &self,
+        peer: &Peer,
+        cmd: Vec<u8>,
+        seen: &mut u64,
+    ) -> DbResult<simpledb_consensus::Receipt> {
+        let term = std::mem::replace(seen, UNCERTAIN);
+        let ack = peer.propose(cmd).await?;
+        if ack.position.term == term {
+            *seen = term
+        }
+        Ok(ack)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
+pub struct Measurements {
+    pub requests: u64,
+    pub replayed: u64,
+    pub starts: u64,
+    pub decides: u64,
+    pub aborted: u64,
+    pub resolves: u64,
+    pub completions: u64,
+    pub waves: u64,
+    pub peak_width: u64,
+    pub overlaps: u64,
+    pub queue_us: u64,
+    pub validate_us: u64,
+    pub raft_us: u64,
+    pub errors: u64,
+    pub unknown: u64,
+}
+pub(super) struct Writer {
+    tx: mpsc::Sender<Work>,
+    budget: Arc<Semaphore>,
+    metrics: parking_lot::Mutex<Measurements>,
+}
+struct Work {
+    step: Step,
+    term: u64,
+    queued: Instant,
+    _permit: OwnedSemaphorePermit,
+    reply: oneshot::Sender<DbResult<DataReply>>,
+}
+impl Work {
+    fn id(&self) -> Uuid {
+        match &self.step {
+            Step::Start { plan, .. } | Step::Decide { plan, .. } => plan.id,
+            Step::Resolve(v) => v.plan.id,
+            Step::Complete { tx, .. } => *tx,
+        }
+    }
+}
+struct Worker {
+    rx: mpsc::Receiver<Work>,
+    data: Weak<Data>,
+    slot: Weak<Slot>,
+    peer: Peer,
+    width: usize,
+    dr: Backup,
+    path: PathBuf,
+}
+fn unknown() -> DbError {
+    DbError::CommitOutcomeUnknown("data group changed during proposal, check primary".into())
+}
+impl Writer {
+    pub(super) fn new(c: &Cluster, slot: Weak<Slot>, peer: Peer) -> Self {
+        let (tx, rx) = mpsc::channel(128);
+        let worker = Worker {
+            rx,
+            slot,
+            data: Arc::downgrade(&c.data),
+            peer,
+            width: if c.baseline.write { 1 } else { MAX_WAVE },
+            dr: c.spec.dr.clone(),
+            path: c.volume.path.clone(),
+        };
+        tokio::spawn(worker.run());
+        Self {
+            tx,
+            budget: Arc::new(Semaphore::new(MAX_QUEUED as usize)),
+            metrics: Default::default(),
+        }
+    }
+    pub(super) fn metrics(&self) -> Measurements {
+        *self.metrics.lock()
+    }
+    pub(super) async fn submit(&self, step: Step, term: u64) -> DbResult<DataReply> {
+        let bytes = bincode::serialized_size(&step).map_err(crate::int_err)?;
+        let size = u32::try_from(bytes).map_err(crate::sem_err)?;
+        let permit = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(size)
+            .map_err(|_| crate::busy_err("data pipeline byte limit"))?;
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .try_send(Work {
+                step,
+                term,
+                queued: Instant::now(),
+                _permit: permit,
+                reply,
+            })
+            .map_err(|_| crate::busy_err("data pipeline backlog"))?;
+        rx.await.map_err(|_| unknown())?
+    }
+}
+impl Worker {
+    async fn run(mut self) {
+        let mut carry = None;
+        loop {
+            let first = match carry.take() {
+                Some(w) => w,
+                None => match self.rx.recv().await {
+                    Some(w) => w,
+                    None => return,
+                },
+            };
+            let (Some(slot), Some(data)) = (self.slot.upgrade(), self.data.upgrade()) else {
+                return;
+            };
+            let mut seen = slot.serial.lock().await;
+            let term = match slot.enter(&self.peer, &mut seen).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = first.reply.send(Err(e));
+                    continue;
+                }
+            };
+            let mut batch = vec![first];
+            let starts = matches!(batch[0].step, Step::Start { .. });
+            let mut ids = BTreeSet::from([batch[0].id()]);
+            let mut keys = BTreeSet::new();
+            if self.width > 1 {
+                if let Step::Start { writes, .. } = &batch[0].step {
+                    keys.extend(writes.iter().map(|w| w.key().clone()))
+                }
+                if self.rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            }
+            while batch.len() < self.width {
+                let Ok(w) = self.rx.try_recv() else { break };
+                if starts != matches!(w.step, Step::Start { .. }) {
+                    carry = Some(w);
+                    break;
+                }
+                if !ids.insert(w.id())
+                    || matches!(&w.step,Step::Start{writes,..} if writes.iter().any(|op|!keys.insert(op.key().clone())))
+                {
+                    slot.pipeline.metrics.lock().overlaps += 1;
+                    carry = Some(w);
+                    break;
+                }
+                batch.push(w);
+            }
+            self.write(&slot, &data, batch, term, &mut seen).await;
+        }
+    }
+    async fn write(&self, slot: &Slot, data: &Data, batch: Vec<Work>, term: u64, seen: &mut u64) {
+        let m = &slot.machine;
+        let start = Instant::now();
+        let cur = m.cursor();
+        let (mut lsn, mut high) = (cur.lsn, cur.timestamp);
+        let mut commands = Vec::with_capacity(batch.len());
+        let mut replies = Vec::with_capacity(batch.len());
+        let mut wave_bytes = 0;
+        {
+            let mut s = slot.pipeline.metrics.lock();
+            s.requests += batch.len() as u64;
+            s.queue_us += batch
+                .iter()
+                .map(|w| start.saturating_duration_since(w.queued).as_micros() as u64)
+                .sum::<u64>();
+        }
+        for mut w in batch {
+            if w.reply.is_closed() {
+                continue;
+            }
+            if w.term == term
+                && let Some(status) = m.completed_step(&w.step)
+            {
+                slot.pipeline.metrics.lock().replayed += 1;
+                let _ = w
+                    .reply
+                    .send(Ok(DataReply::Applied(ResultData::Transaction(Box::new(
+                        status,
+                    )))));
+                continue;
+            }
+            {
+                let mut stats = slot.pipeline.metrics.lock();
+                match &w.step {
+                    Step::Start { .. } => stats.starts += 1,
+                    Step::Decide { commit, .. } => {
+                        stats.decides += 1;
+                        stats.aborted += u64::from(commit.is_none())
+                    }
+                    Step::Resolve(_) => stats.resolves += 1,
+                    Step::Complete { .. } => stats.completions += 1,
+                }
+            }
+            let planned = async {
+                if w.term != term {
+                    return Err(DbError::WriterFenced);
+                }
+                if w.queued.elapsed() > Duration::from_secs(5) {
+                    return Err(crate::busy_err("expired before data admission"));
+                }
+                m.validate_transaction(&mut w.step).await?;
+                let mut hold = None;
+                if let Step::Start {
+                    plan,
+                    writes,
+                    expected_lsn,
+                    min_commit,
+                } = &mut w.step
+                    && m.transaction_status(plan.id).is_none()
+                {
+                    let incoming = writes.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
+                    let reservation =
+                        data.reserve(slot, &self.dr, &self.path, incoming, wave_bytes)?;
+                    *expected_lsn = lsn;
+                    *min_commit = plan.guard.next_commit((*min_commit - 1).max(high))?;
+                    if plan.protocol == Protocol::One {
+                        lsn = lsn.checked_add(1).ok_or(DbError::WriterFenced)?;
+                        high = *min_commit;
+                    }
+                    wave_bytes += incoming;
+                    hold = Some(reservation);
+                }
+                let cmd = m.command(term, Action::Transaction(Box::new(w.step)));
+                Ok::<_, DbError>((encode(&cmd)?, hold))
+            }
+            .await;
+            match planned {
+                Err(e) => {
+                    slot.pipeline.metrics.lock().errors += 1;
+                    let _ = w.reply.send(Err(e));
+                }
+                Ok((cmd, hold)) => {
+                    commands.push(cmd);
+                    replies.push((w.reply, hold, w._permit));
+                }
+            }
+        }
+        if commands.is_empty() {
+            return;
+        }
+        let width = commands.len() as u64;
+        let before = Instant::now();
+        *seen = UNCERTAIN;
+        let results = self.peer.propose_many(commands).await;
+        let mut stats = slot.pipeline.metrics.lock();
+        stats.waves += 1;
+        stats.peak_width = stats.peak_width.max(width);
+        stats.validate_us += before.duration_since(start).as_micros() as u64;
+        stats.raft_us += before.elapsed().as_micros() as u64;
+        if results
+            .iter()
+            .all(|r| matches!(r,Ok(ack) if ack.position.term==term))
+        {
+            *seen = term
+        }
+        for (result, (reply, _reservation, _bytes)) in results.into_iter().zip(replies) {
+            let out = result
+                .and_then(|r| decode::<DbResult<ResultData>>(&r.result)?)
+                .map(DataReply::Applied);
+            stats.errors += u64::from(out.is_err());
+            stats.unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
+            let _ = reply.send(out);
+        }
+    }
+}

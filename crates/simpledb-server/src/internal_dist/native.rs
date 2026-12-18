@@ -308,7 +308,10 @@ impl Cluster {
                 };
                 for status in m.unfinished() {
                     let p = status.plan();
-                    if status.verdict().is_some() || now >= p.resolve_after_ms {
+                    // Let an active coordinator finish before dispatching duplicate repairs.
+                    if now >= p.resolve_after_ms
+                        || (status.verdict().is_some() && now >= p.created_ms.saturating_add(250))
+                    {
                         jobs.insert(p.id, status);
                     }
                 }

@@ -134,7 +134,8 @@ impl Cluster {
             wait_us: m.wait_us.load(Relaxed),
         }
     }
-    pub async fn timestamp(&self, d: Demand) -> DbResult<Ticket> {
+    pub async fn timestamp(&self, mut d: Demand) -> DbResult<Ticket> {
+        d.logged |= self.baseline.clock;
         match self.route(META, &Call::Time(d)).await? {
             Reply::Time(ticket) => Ok(ticket),
             _ => Err(unavailable()),
@@ -245,7 +246,7 @@ impl Cluster {
         loop {
             let first = tokio::select! {_=crate::tls::wait_shutdown(&mut stop)=>break,w=queue.recv()=>match w{Some(w)=>w,None=>break}};
             let mut batch = vec![first];
-            if !batch[0].0.logged {
+            if !batch[0].0.logged && !self.baseline.round {
                 tokio::task::yield_now().await;
                 while batch.len() < 16
                     && let Ok(w) = queue.try_recv()
@@ -343,7 +344,7 @@ impl Cluster {
                 return Err(DbError::WriterFenced);
             }
             s.high = s.high.max(ticket.first);
-            if per_reader || ts < s.floor {
+            if per_reader || self.baseline.reader || ts < s.floor {
                 true
             } else {
                 s.open.insert(id, ts);

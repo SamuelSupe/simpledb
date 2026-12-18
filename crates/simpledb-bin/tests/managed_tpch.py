@@ -1,4 +1,4 @@
-"""DuckDB SF1 reference, three-way range load and ordered result comparison."""
+"""DuckDB SF1 reference, range-partitioned load and ordered result comparison."""
 
 import concurrent.futures
 import datetime
@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 
 
-def query(c, q):
+def query(c, q, headers=None):
     start = time.perf_counter()
     try:
         c.request(
@@ -21,6 +21,7 @@ def query(c, q):
                 "Content-Type": "application/json",
                 "X-DB-Read-Preference": "primary",
                 "X-DB-Durability": "sync",
+                **(headers or {}),
             },
         )
         r = c.getresponse()
@@ -92,7 +93,12 @@ def compare(q, rows):
 
 
 class Tpch:
-    def __init__(self, port: int, out: Path):
+    def __init__(self, port: int, out: Path, *, streams=None, partitions=None, workers=4, chunk=200):
+        self.streams = sorted(streams or ["ls-0", "ls-1", "ls-2"])
+        self.partitions = len(self.streams) if partitions is None else partitions
+        self.workers, self.chunk = workers, chunk
+        if min(self.workers, self.chunk, self.partitions) < 1:
+            raise ValueError("workers, chunk and partitions must be positive")
         self.port = port
         self.out = out
         self.db = out / "tpch.duckdb"
@@ -110,6 +116,27 @@ class Tpch:
 
     def connect(self):
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+
+    def boundaries(self, lo, hi):
+        # REGION has only five rows, even when the cluster hosts 12 LS.
+        count = min(self.partitions, hi - lo + 1)
+        return [lo + (hi - lo + 1) * i // count for i in range(1, count)]
+
+    @staticmethod
+    def ranges(bounds):
+        return ",".join(
+            f"PARTITION p{i} VALUES LESS THAN ({v})" for i, v in enumerate([*bounds, 2147483647])
+        )
+
+    def schema(self):
+        # Never overwrite a shared reference when changing topology.
+        data = self.read("schema.json")
+        for item in data.values():
+            _, lo, hi, _ = item["expected"]
+            item["bounds"] = self.boundaries(lo, hi)
+            prefix = item["ddl"].split("(PARTITION p0 VALUES")[0]
+            item["ddl"] = prefix + "(" + self.ranges(item["bounds"]) + ")"
+        return data
 
     def reference(self):
         import duckdb
@@ -133,12 +160,10 @@ class Tpch:
             agg = f"select count(*),min({k}),max({k}),sum({k}) from {t}"
             test = list(d.sql(agg).fetchone())
             _, lo, hi, _ = test
-            bounds = [lo + (hi - lo + 1) * i // 3 for i in (1, 2)]
+            bounds = self.boundaries(lo, hi)
             types = {"INTEGER": "INT", "VARCHAR": "VARCHAR(255)", "BIGINT": "BIGINT", "DATE": "DATE"}
             fields = [n + " " + types.get(typ, typ) + " NOT NULL" for n, typ, *_ in cols]
-            parts = ",".join(
-                "PARTITION p%d VALUES LESS THAN (%d)" % (i, v) for i, v in enumerate(bounds + [2147483647])
-            )
+            parts = self.ranges(bounds)
             ddl = (
                 f"CREATE TABLE {t} ("
                 + ",".join(fields)
@@ -176,6 +201,9 @@ class Tpch:
             return "NULL"
         return str(v)
 
+    def insert_chunk(self, client, sql):
+        return checked(client, sql)
+
     def load(self):
         import duckdb
 
@@ -183,15 +211,17 @@ class Tpch:
             raise ValueError("expected SF1")
         d = duckdb.connect(str(self.db), read_only=True)
         c = self.connect()
-        tables = self.read("schema.json")
+        tables = self.schema()
+        self.save("loaded-schema.json", tables)
         start = time.monotonic()
         for name, m in tables.items():
             checked(c, m["ddl"])
             place = checked(c, "SHOW PARTITIONS FROM " + name)["rows"]
             self.line("placement.jsonl", dict(table=name, rows=place))
             if (
-                len(place) != 3
-                or {p[2] for p in place} != {"ls-0", "ls-1", "ls-2"}
+                len(place) != len(m["bounds"]) + 1
+                or len({p[2] for p in place}) != min(len(place), len(self.streams))
+                or not {p[2] for p in place}.issubset(self.streams)
                 or not all(p[3] == "Active" for p in place)
             ):
                 raise AssertionError(place)
@@ -206,7 +236,7 @@ class Tpch:
                     + " VALUES "
                     + ",".join("(" + ",".join(map(self.value, r)) + ")" for r in rows)
                 )
-                r = checked(client, q)
+                r = self.insert_chunk(client, q)
                 if r["affected"] != len(rows):
                     raise AssertionError(r)
                 ack += len(rows)
@@ -217,14 +247,14 @@ class Tpch:
             t = time.monotonic()
             count = 0
             cur = d.execute("select * from " + name + " order by " + pk)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
                 while True:
-                    tasks = [[] for _ in range(4)]
-                    for i in range(32):
-                        rows = cur.fetchmany(200)
+                    tasks = [[] for _ in range(self.workers)]
+                    for i in range(8 * self.workers):
+                        rows = cur.fetchmany(self.chunk)
                         if not rows:
                             break
-                        tasks[i % 4].append((name, rows))
+                        tasks[i % self.workers].append((name, rows))
                     if not tasks[0]:
                         break
                     count += sum(pool.map(insert, tasks))
@@ -267,7 +297,7 @@ class Tpch:
         c.close()
         return all(r["ok"] for r in data.values())
 
-    def run(self, snapshot=None):
+    def run(self, snapshot=None, repeats=3):
         if self.read("settings.json")["sf"] != "1":
             raise ValueError("expected SF1")
         if not self.verify("before"):
@@ -277,7 +307,9 @@ class Tpch:
             raise FileExistsError("runs.jsonl")
         if snapshot:
             snapshot("q-start")
-        for rep in range(1, 4):
+        if repeats < 1:
+            raise ValueError('repeats must be positive')
+        for rep in range(1, repeats + 1):
             for n in range(1, 23):
                 q = self.read("q%02d.json" % n)
                 r = query(client, q["sql"])

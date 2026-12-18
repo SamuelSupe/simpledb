@@ -295,6 +295,40 @@ impl DataMachine {
             .get(&id)
             .cloned()
     }
+    /// Only immutable final decisions may satisfy an identical retry without
+    /// another log entry. Prepared votes always follow the normal sequencer.
+    pub fn completed_step(&self, step: &Step) -> Option<Status> {
+        let id = match step {
+            Step::Start { plan, .. } | Step::Decide { plan, .. } => plan.id,
+            Step::Resolve(v) => v.plan.id,
+            Step::Complete { tx, .. } => *tx,
+        };
+        let a = self.active.read();
+        let old = a.state.transactions.records.get(&id)?;
+        let Status::Final {
+            verdict: v,
+            complete,
+            ..
+        } = old
+        else {
+            return None;
+        };
+        let primary = v.plan.primary == self.group.id;
+        let matches = match step {
+            Step::Start { plan, writes, .. } => {
+                plan == &v.plan
+                    && v.plan.participants.get(&self.group.id)
+                        == Some(
+                            &Participant::new(self.group.uuid, a.state.cursor.epoch, writes)
+                                .ok()?,
+                        )
+            }
+            Step::Decide { plan, commit, .. } => primary && plan == &v.plan && *commit == v.commit,
+            Step::Resolve(previous) => !primary && previous == v,
+            Step::Complete { .. } => primary && *complete,
+        };
+        matches.then(|| old.clone())
+    }
     pub fn unfinished(&self) -> Vec<Status> {
         let a = self.active.read();
         let t = &a.state.transactions;
@@ -302,6 +336,24 @@ impl DataMachine {
             .iter()
             .map(|id| t.records[id].clone())
             .collect()
+    }
+    /// A narrow proof may only be used for this exact physical point. A
+    /// later scan still needs its own whole-group barrier on the same TSO.
+    pub fn check_point_pending(&self, a: &Access, key: &[u8]) -> R<()> {
+        let active = self.active.read();
+        let state = &active.state;
+        let t = &state.transactions;
+        if let Some(index) = t.private.get(key)
+            && state.pending.get(index).is_none_or(|p| p.ts <= a.ts)
+        {
+            return Err(E::ServerBusy("read waiting for publication".into()));
+        }
+        if let Some(id) = t.locks.get(key)
+            && !matches!(t.records.get(id),Some(Status::Prepared(_,w)) if w.min_commit>a.ts)
+        {
+            return Err(E::ServerBusy("read waiting for primary decision".into()));
+        }
+        Ok(())
     }
     pub fn has_pending_read(&self, a: &Access) -> bool {
         let guard = self.active.read();
@@ -522,6 +574,11 @@ impl DataMachine {
                 v.plan.verify(self.mode, self.identity, &self.group)?;
                 if v.plan.primary == id {
                     return Err(E::WriterFenced);
+                }
+                if let Some(old) = state.transactions.records.get(&v.plan.id)
+                    && old.verdict() == Some(&v)
+                {
+                    return Ok(old.clone());
                 }
                 self.apply_verdict(state, core, at, v)?
             }

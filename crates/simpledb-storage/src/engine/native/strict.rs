@@ -261,6 +261,50 @@ pub fn select(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Select
     }
 }
 
+/// Diagnostic unbatched publisher. Prefer one independent local operation.
+/// A distributed decision may force a larger prefix to close a dependency cycle.
+pub fn single(windows: &BTreeMap<u64, Window>, prior: Option<&Open>) -> R<Selection> {
+    for (&id, w) in windows {
+        if let Some(first) = w.marks.first()
+            && matches!(first.event, Event::Local | Event::Prepare(_))
+        {
+            let one = Window {
+                marks: vec![first.clone()],
+                needs_cut: false,
+                installed: w.installed,
+            };
+            return select(&BTreeMap::from([(id, one)]), prior);
+        }
+    }
+    let largest = windows
+        .values()
+        .map(|w| w.marks.len())
+        .max()
+        .unwrap_or_default();
+    let mut n = 1;
+    while n < largest {
+        let prefix = windows
+            .iter()
+            .map(|(&id, w)| {
+                (
+                    id,
+                    Window {
+                        marks: w.marks[..n.min(w.marks.len())].to_vec(),
+                        needs_cut: false,
+                        installed: w.installed,
+                    },
+                )
+            })
+            .collect();
+        let choice = select(&prefix, prior)?;
+        if !choice.ends.is_empty() {
+            return Ok(choice);
+        }
+        n *= 2;
+    }
+    select(windows, prior)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

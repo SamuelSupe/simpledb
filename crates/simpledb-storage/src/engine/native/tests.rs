@@ -284,3 +284,52 @@ async fn cell_range_estimates_and_workers_use_visible_row_keyspace() {
         );
     }
 }
+
+#[tokio::test]
+async fn follower_must_have_installed_release_even_if_data_index_is_current() {
+    use simpledb_common::native::ClockGuard;
+    let s = spec(Mode::Strict);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let leader = machine(&s, store.clone()).await;
+    let follower = machine(&s, store).await;
+    let b = batch(1);
+    for m in [&leader, &follower] {
+        init(&s, m).await;
+        step(
+            m,
+            3,
+            Action::Activate {
+                decision: Position {
+                    group: m.meta,
+                    index: 2,
+                    term: 1,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        step(m, 4, Action::Batch(b.clone())).await.unwrap();
+    }
+    let read = gate::Access {
+        instance: Uuid::new_v4(),
+        ts: 101,
+        proof: ClockGuard {
+            identity: s.identity,
+            revision: 1,
+            exclusive: 5000,
+        },
+        schema: 1,
+        epoch: 1,
+        tables: Vec::new(),
+    };
+    step(&leader, 5, protect(&leader, 4)).await.unwrap();
+    let required = leader.cursor();
+    assert_eq!(follower.cursor().lsn, required.lsn);
+    assert!(matches!(
+        follower.certified_view(&read, &required),
+        Err(E::ServerBusy(_))
+    ));
+    step(&follower, 5, protect(&follower, 4)).await.unwrap();
+    let view = follower.certified_view(&read, &required).unwrap();
+    assert_eq!(view.get_raw(b"key", 101).await.unwrap().unwrap(), "1");
+}

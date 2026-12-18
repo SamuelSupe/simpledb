@@ -7,7 +7,7 @@ mod tests;
 pub use pool::Pool;
 pub mod transport;
 
-pub use disk::{Journal, Record, RecordKind};
+pub use disk::{Journal, Record, RecordKind, SyncStats};
 pub use driver::Peer;
 pub use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Message,
@@ -31,6 +31,22 @@ pub struct Replica {
     pub learner: bool,
 }
 
+/// Cumulative counters for one live replica. Reset on process or replica restart.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct PipelineStats {
+    pub read_requests: u64,
+    pub read_rounds: u64,
+    pub proposals: u64,
+    pub proposal_bytes: u64,
+    pub peak_pending: u64,
+    pub peak_read_batch: u64,
+    pub queue_us: u64,
+    pub ready_sync_us: u64,
+    pub committed_us: u64,
+    pub apply_us: u64,
+    pub applied_commands: u64,
+    pub barrier_us: u64,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     pub group: u64,
@@ -46,6 +62,7 @@ pub struct Status {
     pub learners: Vec<u64>,
     pub matched: BTreeMap<u64, u64>,
     pub fault: Option<String>,
+    pub counters: PipelineStats,
 }
 
 impl Status {
@@ -61,6 +78,8 @@ pub struct Settings {
     pub deadline: Duration,
     pub max_bytes: usize,
     pub queue: usize,
+    pub batch_reads: bool,
+    pub batch_proposals: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +90,8 @@ impl Default for Settings {
             deadline: Duration::from_secs(5),
             max_bytes: 32 << 20,
             queue: 1024,
+            batch_reads: true,
+            batch_proposals: true,
         }
     }
 }

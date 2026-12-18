@@ -10,7 +10,9 @@ use raft_engine::{Command, Config, Engine, LogBatch, MessageExt, ReadableSize, R
 use simpledb_common::{DbError, DbResult};
 use std::{collections::HashSet, path::Path, sync::Arc};
 mod exact;
+mod sync;
 use exact::Exact;
+pub use sync::SyncStats;
 
 const BIND: &[u8] = b"replica/v1";
 const HS: &[u8] = b"hard-state";
@@ -32,6 +34,7 @@ fn other(e: impl std::fmt::Display) -> raft::Error {
 pub struct Journal(
     Arc<Engine<Exact>>,
     Arc<Mutex<HashSet<u64>>>,
+    Arc<sync::Lane>,
     #[cfg(test)] Arc<std::sync::atomic::AtomicBool>,
 );
 
@@ -60,6 +63,7 @@ impl Journal {
         Ok(Self(
             Arc::new(Engine::open_with_file_system(cfg, Arc::new(Exact)).map_err(fault)?),
             Default::default(),
+            Default::default(),
             #[cfg(test)]
             Default::default(),
         ))
@@ -69,7 +73,7 @@ impl Journal {
     }
     #[cfg(test)]
     pub fn fail_writes(&self) {
-        self.2.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.3.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn groups(&self) -> Vec<u64> {
         self.0.raft_groups()
@@ -79,22 +83,13 @@ impl Journal {
     }
     fn write(&self, mut batch: LogBatch) -> DbResult<()> {
         #[cfg(test)]
-        if self.2.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.3.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(fault("injected sync failure"));
         }
         if !batch.is_empty() {
             self.0.write(&mut batch, true).map_err(fault)?;
         }
         Ok(())
-    }
-    pub(crate) async fn sync(&self, batch: LogBatch) -> DbResult<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let journal = self.clone();
-        tokio::task::spawn_blocking(move || journal.write(batch))
-            .await
-            .map_err(fault)?
     }
 
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {

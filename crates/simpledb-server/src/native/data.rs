@@ -20,13 +20,17 @@ use std::collections::BTreeMap;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
+mod pipeline;
+pub use pipeline::Measurements;
 struct Slot {
+    pipeline: pipeline::Writer,
     machine: Arc<DataMachine>,
     serial: Mutex<u64>,
     flush: Mutex<()>,
     upload: Mutex<Option<simpledb_storage::backup::Piece>>,
 }
 pub(super) struct Data {
+    reserved: Arc<parking_lot::Mutex<u64>>,
     pub(super) queries: Arc<simpledb_sql::qos::TenantMemRegistry>,
     pool: OnceCell<Pool>,
     slots: RwLock<BTreeMap<u64, Arc<Slot>>>,
@@ -59,6 +63,7 @@ pub enum DataRead {
         seal: simpledb_storage::backup::Seal,
     },
     Barrier(Access),
+    PointBarrier(Access, Bytes),
     Progress,
     Resolve(Uuid),
     Transaction(Uuid),
@@ -98,6 +103,7 @@ pub enum DataReply {
 impl Data {
     pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
         Ok(Self {
+            reserved: Default::default(),
             queries: simpledb_sql::qos::TenantMemRegistry::new(),
             pool: Default::default(),
             slots: Default::default(),
@@ -111,6 +117,19 @@ impl Data {
             .get(&id)
             .cloned()
             .ok_or_else(|| crate::busy_err("stream not hosted"))
+    }
+    pub fn pipelines(&self) -> BTreeMap<u64, Measurements> {
+        self.slots
+            .read()
+            .iter()
+            .map(|(&id, s)| (id, s.pipeline.metrics()))
+            .collect()
+    }
+    pub fn objects(&self) -> simpledb_storage::store::ObjectStoreMetricsSnapshot {
+        self.store.metrics()
+    }
+    pub fn sync_stats(&self) -> Option<simpledb_consensus::SyncStats> {
+        self.pool.get().map(|p| p.journal().sync_stats())
     }
     pub fn cursors(&self) -> BTreeMap<u64, Frontier> {
         self.slots
@@ -128,22 +147,14 @@ impl Cluster {
         &self,
         id: u64,
         peer: &Peer,
-        mut action: Action,
+        action: Action,
     ) -> DbResult<DataReply> {
         let slot = self.data.local(id)?;
+        if let Action::Transaction(step) = action {
+            return slot.pipeline.submit(*step, peer.status().term).await;
+        }
         let mut seen = slot.serial.lock().await;
-        let status = peer.status();
-        if !status.is_leader() {
-            return Err(DbError::WriterFenced);
-        }
-        if *seen != status.term {
-            let at = peer.read_index().await?;
-            if at.term != status.term {
-                return Err(DbError::WriterFenced);
-            }
-            slot.machine.observe(slot.machine.cursor().read_floor);
-            *seen = at.term;
-        }
+        let term = slot.enter(peer, &mut seen).await?;
         if let Action::Batch(b) = &action
             && slot.machine.receipt(b.request).is_none()
         {
@@ -157,40 +168,22 @@ impl Cluster {
             slot.machine.check_write(plan.commit)?;
         }
         let incoming = match &action {
-            Action::Transaction(s) => match &**s {
-                simpledb_storage::engine::native::transaction::Step::Start {
-                    plan, writes, ..
-                } if slot.machine.transaction_status(plan.id).is_none() => Some(writes),
-                _ => None,
-            },
             Action::Batch(b) if slot.machine.receipt(b.request).is_none() => Some(&b.writes),
             Action::Stage(b, writes) if !slot.machine.has_barrier(b.job) => Some(writes),
             _ => None,
         };
-        if let Some(ops) = incoming {
-            let incoming = ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
-            let debt = self.data.slots.read().values().fold(0u64, |a, s| {
-                let f = s.machine.cursor();
-                a.saturating_add(f.debt)
-                    .saturating_add(f.prewrite_bytes)
-                    .saturating_add(f.staged_ddl_bytes)
-            });
-            if incoming.saturating_add(debt) > self.spec.dr.max_unprotected_bytes
-                || fs2::available_space(&self.volume.path).map_err(crate::sto_err)?
-                    < self.spec.dr.reserve_disk_bytes.saturating_add(incoming)
-                || !slot.machine.accepts_writes(incoming)
-            {
-                return Err(crate::busy_err(
-                    "local backup, disk or flush capacity exhausted",
-                ));
-            }
-        }
-        if let Action::Transaction(step) = &mut action {
-            slot.machine.validate_transaction(step).await?;
-        }
+        let _reservation = if let Some(ops) = incoming {
+            let bytes = ops.iter().map(|w| w.approx_bytes() as u64).sum::<u64>();
+            Some(
+                self.data
+                    .reserve(&slot, &self.spec.dr, &self.volume.path, bytes, 0)?,
+            )
+        } else {
+            None
+        };
         let quiet = matches!(action, Action::Seal(_) | Action::Protect(_));
-        let cmd = slot.machine.command(status.term, action);
-        let receipt = peer.propose(encode(&cmd)?).await?;
+        let cmd = slot.machine.command(term, action);
+        let receipt = slot.ordered(peer, encode(&cmd)?, &mut seen).await?;
         let result = decode::<DbResult<ResultData>>(&receipt.result)??;
         if quiet && slot.machine.needs_freeze() && !slot.machine.waiting_for_publication(u64::MAX) {
             // The next round is not admitted yet. Freeze at this naturally
@@ -198,8 +191,8 @@ impl Cluster {
             let freeze = Action::Freeze {
                 through: slot.machine.cursor().visible_lsn,
             };
-            let cmd = slot.machine.command(status.term, freeze);
-            let ack = peer.propose(encode(&cmd)?).await?;
+            let cmd = slot.machine.command(term, freeze);
+            let ack = slot.ordered(peer, encode(&cmd)?, &mut seen).await?;
             decode::<DbResult<ResultData>>(&ack.result)??;
         }
         Ok(DataReply::Applied(result))
@@ -210,21 +203,30 @@ impl Cluster {
         peer: &Peer,
         q: &DataRead,
     ) -> DbResult<DataReply> {
-        if let DataRead::Barrier(access) = q {
+        if let DataRead::Barrier(access) | DataRead::PointBarrier(access, _) = q {
             let slot = self.data.local(id)?;
-            let mut seen = slot.serial.lock().await;
             let m = &slot.machine;
             let mut at = peer.read_index().await?;
+            let mut seen = slot.serial.lock().await;
+            if slot.enter(peer, &mut seen).await? != at.term {
+                return Err(DbError::WriterFenced);
+            }
+            // A write, resolution or Protect may have won the serial gate
+            // while this reader was collecting its batched proof. Do not
+            // pair that earlier index with a newer visibility frontier.
+            if *m.subscribe().borrow() > at.index {
+                at = peer.read_index().await?;
+                if *seen != at.term || *m.subscribe().borrow() > at.index {
+                    return Err(DbError::WriterFenced);
+                }
+            }
             let cur = m.cursor();
-            if *seen != at.term {
-                m.observe(cur.read_floor);
-                *seen = at.term;
-            }
             m.check_access(access)?;
-            if m.waiting_for_publication(access.ts) {
+            if let DataRead::PointBarrier(_, key) = q {
+                m.check_point_pending(access, key)?;
+            } else if m.waiting_for_publication(access.ts) {
                 return Err(crate::busy_err("read waiting for publication"));
-            }
-            if m.has_pending_read(access) {
+            } else if m.has_pending_read(access) {
                 return Err(crate::busy_err("read waiting for primary decision"));
             }
             if cur.read_floor < access.ts
@@ -239,7 +241,7 @@ impl Cluster {
                         observed: access.ts,
                     },
                 );
-                let receipt = peer.propose(encode(&cmd)?).await?;
+                let receipt = slot.ordered(peer, encode(&cmd)?, &mut seen).await?;
                 decode::<DbResult<ResultData>>(&receipt.result)??;
                 at = receipt.position;
             }
@@ -321,7 +323,7 @@ impl Cluster {
                     lsn: cursor.lsn,
                 })
             }
-            DataRead::Barrier(_) => unreachable!(),
+            DataRead::Barrier(_) | DataRead::PointBarrier(_, _) => unreachable!(),
             DataRead::Progress => DataReply::Progress(at, machine.cursor()),
             DataRead::Transaction(id) => {
                 DataReply::Transaction(machine.transaction_status(*id).map(Box::new))
@@ -401,6 +403,15 @@ impl Cluster {
         snap: &Snapshot,
         tables: Vec<u64>,
     ) -> DbResult<(Position, Frontier, u64)> {
+        self.read_barrier_for(id, snap, tables, None).await
+    }
+    pub async fn read_barrier_for(
+        &self,
+        id: u64,
+        snap: &super::Snapshot,
+        tables: Vec<u64>,
+        key: Option<Bytes>,
+    ) -> DbResult<(Position, Frontier, u64)> {
         let access = Access {
             instance: snap.instance,
             ts: snap.ts,
@@ -409,7 +420,11 @@ impl Cluster {
             schema: snap.ticket.schema,
             epoch: 1,
         };
-        match self.read_group(id, DataRead::Barrier(access)).await? {
+        let q = match key {
+            Some(k) => DataRead::PointBarrier(access, k),
+            None => DataRead::Barrier(access),
+        };
+        match self.read_group(id, q).await? {
             DataReply::Barrier(at, cur, floor) => Ok((at, cur, floor)),
             _ => Err(crate::cor_err("missing read proof")),
         }
@@ -432,7 +447,9 @@ impl Cluster {
             .data
             .pool
             .get_or_try_init(|| async {
-                Pool::open(&self.volume.path.join("data"), &self.net, false, 2)
+                let p = Pool::open(&self.volume.path.join("data"), &self.net, false, 2)?;
+                p.journal().merge_writes(!self.baseline.sync);
+                Ok::<_, DbError>(p)
             })
             .await?;
         let machine = DataMachine::new(
@@ -454,14 +471,15 @@ impl Cluster {
                 rep,
                 !self.volume.exists(id),
                 machine.clone(),
-                Settings::default(),
+                self.baseline.settings(),
             )
             .await?;
         self.volume.bind(id)?;
         self.net.attach(g, peer.clone())?;
         self.data.slots.write().insert(
             id,
-            Arc::new(Slot {
+            Arc::new_cyclic(|slot| Slot {
+                pipeline: pipeline::Writer::new(self, slot.clone(), peer),
                 machine,
                 serial: Mutex::new(0),
                 flush: Mutex::new(()),

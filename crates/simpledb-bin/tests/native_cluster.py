@@ -12,7 +12,7 @@ import tempfile
 import time
 import uuid
 
-from managed_tpch import Tpch
+from managed_tpch import Tpch, keys, query as tpch_query
 
 
 def ports(n):
@@ -72,12 +72,64 @@ class BoundConnection(http.client.HTTPConnection):
 
 
 class NativeTpch(Tpch):
-    def __init__(self, port, out, identity):
-        super().__init__(port, out)
+    def __init__(self, port, out, identity, **kwargs):
+        super().__init__(port, out, **kwargs)
         self.identity = identity
 
     def connect(self):
         return BoundConnection(self.port, self.identity)
+
+
+    def insert_chunk(self, client, sql):
+        return load_chunk(client, sql)
+
+    def audit(self, phase):
+        """Verify each real range against the oracle, including both PK columns."""
+        import duckdb
+
+        report = {}
+        totals = {stream: 0 for stream in self.streams}
+        with contextlib.closing(self.connect()) as client, duckdb.connect(str(self.db), read_only=True) as ref:
+            for name, spec in self.schema().items():
+                pk = keys[name].split(",")
+                first = pk[0]
+                # SQL arithmetic remains within signed BIGINT on SF1.
+                terms = ["count(*)", f"min({first})", f"max({first})"]
+                terms.extend(f"sum({key})" for key in pk)
+                terms.append(f"sum(CAST({first} AS BIGINT) * ({pk[-1]} % 997))")
+                place = sorted(client.sql("SHOW PARTITIONS FROM " + name)["rows"], key=lambda p: int(p[0]))
+                edges = [spec["expected"][1], *spec["bounds"], 2147483647]
+                if len(place) != len(edges) - 1 or any(p[3] != "Active" for p in place):
+                    raise AssertionError((name, place))
+                parts = []
+                for p, lo, hi in zip(place, edges, edges[1:]):
+                    sql = f"SELECT {','.join(terms)} FROM {name} WHERE {first}>={lo} AND {first}<{hi}"
+                    expected = list(ref.execute(sql).fetchone())
+                    raw = client.sql(sql)["rows"][0]
+                    actual = [int(x) if x is not None else None for x in raw]
+                    if actual != expected:
+                        raise AssertionError((name, p, actual, expected))
+                    totals[p[2]] += actual[0]
+                    parts.append(dict(placement=p, lo=lo, hi=hi, summary=actual))
+                report[name] = parts
+        self.save(phase + "-buckets.json", dict(tables=report, per_stream=totals))
+        expected_rows = sum(t["expected"][0] for t in self.schema().values())
+        if min(totals.values()) == 0 or sum(totals.values()) != expected_rows:
+            raise AssertionError(totals)
+        print(phase, "verified ranges", totals, flush=True)
+
+
+def load_chunk(client, sql):
+    """Retry a load only with its original key, never under a new identity."""
+    key = "load-" + hashlib.sha256(sql.encode()).hexdigest()
+    for attempt in range(10):
+        r = tpch_query(client, sql, {"Idempotency-Key": key})
+        if "error" not in r:
+            return r
+        if client.stale or r.get("http") not in (None, 0, 500, 503, 504) and "1180" not in r["error"]:
+            break
+        time.sleep(min(.1 * 2**attempt, 2))
+    raise RuntimeError((key, r))
 
 
 class Cluster:
@@ -312,17 +364,31 @@ if __name__=="__main__":
     args.add_argument("--sf1",type=Path)
     args.add_argument("--work",type=Path)
     args.add_argument("--loaded",action="store_true")
+    args.add_argument("--nodes",type=int,default=3)
+    args.add_argument("--groups",type=int,default=3)
+    args.add_argument("--partitions",type=int)
+    args.add_argument("--repeats",type=int,default=3)
+    args.add_argument("--chunk",type=int,default=500)
+    args.add_argument("--workers",type=int,default=4)
+    args.add_argument("--audit",action="store_true")
     ns=args.parse_args()
     if ns.loaded and (not ns.sf1 or not ns.work or not (ns.work/"cluster.json").exists()):
         args.error("--loaded requires --sf1 and an existing --work")
-    with Cluster(ns.exe,work=ns.work,mode=os.environ.get("SIMPLEDB_TEST_MODE","balanced")) as cluster:
+    with Cluster(ns.exe,work=ns.work,mode=os.environ.get("SIMPLEDB_TEST_MODE","balanced"),
+                 n=ns.nodes,groups=ns.groups) as cluster:
         if ns.sf1:
-            bench=NativeTpch(cluster.port(1),ns.sf1,cluster.identity)
+            bench=NativeTpch(cluster.port(1),ns.sf1,cluster.identity,
+                             streams=cluster.cfg["streams"], partitions=ns.partitions,
+                             workers=ns.workers,chunk=ns.chunk)
             if not bench.db.exists():
                 bench.reference()
             if not ns.loaded:
                 bench.load()
-            bench.run()
+            if ns.audit:
+                bench.audit("before")
+            bench.run(repeats=ns.repeats)
+            if ns.audit:
+                bench.audit("after")
         else:
             smoke(cluster)
     if not ns.sf1:

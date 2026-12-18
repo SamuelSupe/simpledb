@@ -68,6 +68,7 @@ impl TxnRouter {
         let protocol = if participants.len() == 1 {
             Protocol::One
         } else if spec.dr.mode == Mode::Balanced
+            && !self.cluster.baseline.two_phase
             && !c.dr_strict
             && c.async_commit
             && keys <= c.async_commit_max_keys

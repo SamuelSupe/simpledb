@@ -11,12 +11,12 @@ macro_rules! store_metrics {
     ($($f:ident),* $(,)?) => {
         #[derive(Debug, Default)]
         pub struct ObjectStoreMetrics { $(pub $f: AtomicU64,)* }
-        #[derive(Debug, Clone, Default)]
+        #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
         pub struct ObjectStoreMetricsSnapshot { $(pub $f: u64,)* }
         impl ObjectStoreMetrics { pub fn snapshot(&self) -> ObjectStoreMetricsSnapshot { ObjectStoreMetricsSnapshot { $($f: self.$f.load(RLX),)* } } }
     };
 }
-store_metrics!(gets, range_gets, puts, conditional_puts, deletes, bytes_read, bytes_written);
+store_metrics!(gets, range_gets, puts, conditional_puts, deletes, bytes_read, bytes_written, version_stats);
 def_fns! {
     fn local_wal_seq(p: &str) -> Option<u64> {
         let n = p.strip_prefix("wal/")?.strip_suffix(".wal")?;
@@ -235,6 +235,7 @@ impl ObjectStoreClient {
     /// replacement invalidates the GET rather than pairing old bytes with a new ETag.
     pub async fn read_version(&self, path: &str) -> R<Option<(B,String)>> {
         for attempt in 0..8 {
+            self.3.version_stats.fetch_add(1, RLX);
             let stat = match self.6.stat(path).await {
                 Ok(m) => m,
                 Err(e) if e.kind()==ErrorKind::NotFound => return Ok(None),
@@ -245,8 +246,12 @@ impl ObjectStoreClient {
                 Err(e) => return Err(op_err("stat",path,e)),
             };
             let token=stat.etag().filter(|tag|!tag.is_empty()).ok_or_else(||E::Unsupported("S3 ETag required".into()))?.to_string();
+            self.3.gets.fetch_add(1, RLX);
             match self.6.read_with(path).if_match(&token).await {
-                Ok(b) => return Ok(Some((b.to_bytes(),token))),
+                Ok(b) => {
+                    self.3.bytes_read.fetch_add(b.len() as u64, RLX);
+                    return Ok(Some((b.to_bytes(),token)));
+                }
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConditionNotMatch) => continue,
                 Err(e) if e.is_temporary() && attempt<3 => {
                     tokio::time::sleep(Duration::from_millis(10<<attempt)).await;
@@ -261,10 +266,11 @@ impl ObjectStoreClient {
     pub async fn replace_version(&self,path:&str,expected:Option<&str>,bytes:B)->R<bool> {
         if self.4.load(ACQ) || !self.7 { return Err(E::Unsupported("remote conditional write required".into())); }
         self.3.conditional_puts.fetch_add(1,RLX);
+        let len = bytes.len() as u64;
         let put=self.6.write_with(path,bytes);
         let put=match expected{Some(tag)=>put.if_match(tag), None=>put.if_not_exists(true)};
         match put.await {
-            Ok(_)=>Ok(true),
+            Ok(_)=>{ self.3.bytes_written.fetch_add(len, RLX); Ok(true) },
             Err(e) if matches!(e.kind(), ErrorKind::ConditionNotMatch|ErrorKind::AlreadyExists)=>Ok(false),
             Err(e)=>Err(op_err("compare and swap",path,e)),
         }

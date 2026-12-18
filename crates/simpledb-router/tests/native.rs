@@ -251,3 +251,124 @@ async fn strict_internal_evidence_never_authorizes_incomplete_client_results() {
     }
     teardown(root, nodes).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires isolated MinIO"]
+async fn pipeline_keeps_conflicts_ordered_and_returns_the_original_lsn() {
+    for mode in [Mode::Balanced, Mode::Strict] {
+        let (root, _, nodes) = support::configured(mode, |s| s.dr.interval_ms = 950).await;
+        let src = &nodes[&1].cluster;
+        let id = src.net.peer(2).unwrap().status().leader;
+        let c = &nodes[&id].cluster;
+        let router = TxnRouter::new(c.clone());
+        let snapshot = after_publication(c).await;
+        let mut plans = Vec::new();
+        for i in 0..48 {
+            let key = if i % 3 == 0 {
+                "collision".to_owned()
+            } else {
+                format!("free-{i}")
+            };
+            let ops = vec![WriteOp::Put {
+                key: key.into(),
+                value: format!("v-{i}").into(),
+            }];
+            let p = router
+                .plan(
+                    &snapshot,
+                    1,
+                    2,
+                    vec![1],
+                    &BTreeMap::from([(2, ops.clone())]),
+                )
+                .unwrap();
+            plans.push((p, ops));
+        }
+        let mut pending = Vec::new();
+        for (plan, ops) in &plans {
+            pending.push(c.start_participant(2, plan, ops.clone()));
+        }
+        let mut received = futures::future::join_all(pending).await;
+        // A real archive worker may close the round during the burst. Carry
+        // only pre-dispatch rejections forward, preserving the read snapshot.
+        for _ in 0..3 {
+            let stale: Vec<_> = received
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| match r {
+                    Err(DbError::ServerBusy(msg)) if msg == "stale recovery round" => Some(i),
+                    _ => None,
+                })
+                .collect();
+            if stale.is_empty() {
+                break;
+            }
+            let next = after_publication(c).await;
+            for i in stale {
+                let (p, ops) = &mut plans[i];
+                assert!(c.lookup_internal(2, p.id).await.unwrap().is_none());
+                p.round = next.ticket.round;
+                p.guard = next.ticket.guard;
+                received[i] = c.start_participant(2, p, ops.clone()).await;
+            }
+        }
+        let mut winners = Vec::new();
+        let mut successful = Vec::new();
+        for (i, r) in received.iter().enumerate() {
+            if let Ok(Status::Final {
+                lsn,
+                local,
+                verdict,
+                ..
+            }) = r
+            {
+                if i % 3 == 0 {
+                    winners.push(i)
+                }
+                successful.push((local.position.index, *lsn, verdict.commit.unwrap(), i));
+            } else {
+                assert!(i % 3 == 0, "unexpected result {r:?}");
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(successful.len(), 33);
+        successful.sort();
+        for pair in successful.windows(2) {
+            assert!(pair[0].0 < pair[1].0 && pair[0].1 + 1 == pair[1].1 && pair[0].2 < pair[1].2);
+        }
+        let measured = c.info().pipelines[&2];
+        if c.baseline.write {
+            assert_eq!(measured.peak_width, 1)
+        } else {
+            assert!((2..=16).contains(&measured.peak_width));
+        }
+        let proof = after_publication(c).await;
+        // Reverse the completion/retry order. No duplicate LSN or new application.
+        for &(_, _, _, i) in successful.iter().rev() {
+            let (p, ops) = &plans[i];
+            let repeated = c.start_participant(2, p, ops.clone()).await.unwrap();
+            assert_eq!(&repeated, received[i].as_ref().unwrap());
+            let DataReply::Point(Some((_, v))) = c
+                .read_group(
+                    2,
+                    DataRead::Point {
+                        key: ops[0].key().clone(),
+                        ts: None,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("missing key {i}")
+            };
+            assert_eq!(v, format!("v-{i}"));
+        }
+        assert_eq!(c.local_machine(2).unwrap().cursor().lsn, 33);
+        eprintln!(
+            "{mode:?} {measured:?} {}",
+            c.net.peer(2).unwrap().status().counters.peak_pending
+        );
+        drop((proof, snapshot, router));
+        teardown(root, nodes).await;
+    }
+}

@@ -72,7 +72,11 @@ impl Cluster {
                 .await
                 .map(Some);
         }
-        let chosen = select(&windows, previous.strict.as_ref())?;
+        let chosen = if self.baseline.strict {
+            simpledb_storage::engine::native::strict::single(&windows, previous.strict.as_ref())?
+        } else {
+            select(&windows, previous.strict.as_ref())?
+        };
         if full || (catalog && chosen.ends.is_empty()) {
             return Ok(None);
         }

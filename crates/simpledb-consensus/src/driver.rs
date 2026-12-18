@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 type Reply = oneshot::Sender<DbResult<Receipt>>;
 enum Action {
+    Fence,
     Propose(Vec<u8>),
     Change(ConfChangeV2),
     Read,
@@ -49,15 +50,16 @@ struct Endpoint {
 pub struct Peer(Arc<Endpoint>);
 
 struct Proposal {
+    sent: Instant,
     token: Vec<u8>,
     reply: Reply,
     _bytes: OwnedSemaphorePermit,
 }
 struct Reader {
-    deadline: Instant,
+    waiters: Vec<(Instant, Reply)>,
     index: Option<u64>,
     term: u64,
-    reply: Reply,
+    since: Instant,
 }
 
 struct Driver {
@@ -69,6 +71,9 @@ struct Driver {
     view: watch::Sender<Status>,
     pending: BTreeMap<u64, Proposal>,
     reads: HashMap<Vec<u8>, Reader>,
+    read_batch: Option<Vec<u8>>,
+    waiting: usize,
+    counters: PipelineStats,
     applied: u64,
     applied_term: u64,
     last_config: u64,
@@ -83,6 +88,20 @@ fn unknown() -> DbError {
     )
 }
 
+struct Wait {
+    rx: oneshot::Receiver<DbResult<Receipt>>,
+    deadline: Instant,
+    mutation: bool,
+}
+impl Wait {
+    async fn finish(self) -> DbResult<Receipt> {
+        match tokio::time::timeout_at(self.deadline, self.rx).await {
+            Ok(Ok(r)) => r,
+            _ if self.mutation => Err(unknown()),
+            _ => Err(busy("raft barrier unavailable")),
+        }
+    }
+}
 impl Peer {
     /// Start one serialized group on the caller's runtime. Use a separate runtime and journal for Meta.
     pub async fn start(
@@ -164,6 +183,9 @@ impl Peer {
             view,
             pending: Default::default(),
             reads: Default::default(),
+            read_batch: None,
+            waiting: 0,
+            counters: Default::default(),
             applied,
             applied_term,
             last_config: applied,
@@ -221,14 +243,14 @@ impl Peer {
         }
         let _ = self.0.stopped.clone().wait_for(|done| *done).await;
     }
-    async fn call(&self, cmd: Action) -> DbResult<Receipt> {
+    fn enqueue(&self, cmd: Action) -> DbResult<Wait> {
         let size = match &cmd {
             Action::Archived(_, b) => b.len().min(self.0.settings.max_bytes),
             Action::Propose(b) => b.len(),
             Action::Change(c) => c.compute_size().max(1) as usize,
             _ => 1,
         };
-        let mutation = matches!(cmd, Action::Propose(_) | Action::Change(_));
+        let mutation = matches!(cmd, Action::Fence | Action::Propose(_) | Action::Change(_));
         if size == 0 || size > self.0.settings.max_bytes {
             return Err(DbError::SemanticError("invalid Raft command size".into()));
         }
@@ -249,14 +271,45 @@ impl Peer {
                 bytes,
             })
             .map_err(|_| busy("raft queue unavailable"))?;
-        match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(r)) => r,
-            _ if mutation => Err(unknown()),
-            _ => Err(busy("raft barrier unavailable")),
+        Ok(Wait {
+            rx,
+            deadline,
+            mutation,
+        })
+    }
+    async fn call(&self, cmd: Action) -> DbResult<Receipt> {
+        self.enqueue(cmd)?.finish().await
+    }
+    /// Enqueue in caller order, before waiting on the first receipt. Never
+    /// enqueue a suffix if backpressure rejected a predecessor.
+    pub async fn propose_many(&self, commands: Vec<Vec<u8>>) -> Vec<DbResult<Receipt>> {
+        let mut blocked = false;
+        let queued: Vec<_> = commands
+            .into_iter()
+            .map(|data| {
+                if blocked {
+                    return Err(busy("earlier proposal was not admitted"));
+                }
+                let r = self.enqueue(Action::Propose(data));
+                blocked = r.is_err();
+                r
+            })
+            .collect();
+        let mut result = Vec::with_capacity(queued.len());
+        for item in queued {
+            result.push(match item {
+                Ok(w) => w.finish().await,
+                Err(e) => Err(e),
+            });
         }
+        result
     }
     pub async fn propose(&self, command: Vec<u8>) -> DbResult<Receipt> {
         self.call(Action::Propose(command)).await
+    }
+    /// Order a no-op behind an uncertain proposal before validating dependent writes.
+    pub async fn fence(&self) -> DbResult<Position> {
+        self.call(Action::Fence).await.map(|r| r.position)
     }
     pub async fn read_index(&self) -> DbResult<Position> {
         self.call(Action::Read).await.map(|r| r.position)
@@ -353,6 +406,7 @@ impl Driver {
             learners: conf.take_learners(),
             matched: r.prs().iter().map(|(id, p)| (*id, p.matched)).collect(),
             fault: None,
+            counters: self.counters,
         };
         self.view.send_replace(s);
     }
@@ -361,8 +415,11 @@ impl Driver {
             let _ = p.reply.send(Err(unknown()));
         }
         for (_, r) in self.reads.drain() {
-            let _ = r.reply.send(Err(busy("lost raft leadership")));
+            for (_, tx) in r.waiters {
+                let _ = tx.send(Err(busy("lost raft leadership")));
+            }
         }
+        self.waiting = 0;
     }
     fn dispatch(&mut self, messages: Vec<Message>) {
         for m in messages {
@@ -401,9 +458,16 @@ impl Driver {
         if e.get_entry_type() != EntryType::EntryNormal {
             self.last_config = e.index;
         }
+        let applying = Instant::now();
+        if let Some(p) = self.pending.get(&e.index) {
+            self.counters.committed_us += p.sent.elapsed().as_micros() as u64;
+        }
         let result = match e.get_entry_type() {
             EntryType::EntryNormal if !e.data.is_empty() => {
-                self.machine.apply(at, e.get_data()).await?
+                let result = self.machine.apply(at, e.get_data()).await?;
+                self.counters.apply_us += applying.elapsed().as_micros() as u64;
+                self.counters.applied_commands += 1;
+                result
             }
             EntryType::EntryNormal => Vec::new(),
             EntryType::EntryConfChange => {
@@ -444,7 +508,11 @@ impl Driver {
                     .await?;
             }
             let batch = self.node.store().prepare(&rd)?;
-            self.node.store().journal.sync(batch).await?;
+            if !batch.is_empty() {
+                let before = Instant::now();
+                self.node.store().journal.sync(batch).await?;
+                self.counters.ready_sync_us += before.elapsed().as_micros() as u64;
+            }
             if !rd.snapshot().is_empty() {
                 let snap = rd.snapshot();
                 let md = snap.get_metadata();
@@ -482,7 +550,11 @@ impl Driver {
         }
         let mut completed = Vec::new();
         self.reads.retain(|id, r| {
-            if r.deadline <= Instant::now() || r.reply.is_closed() {
+            let n = r.waiters.len();
+            r.waiters
+                .retain(|(deadline, tx)| *deadline > Instant::now() && !tx.is_closed());
+            self.waiting -= n - r.waiters.len();
+            if r.waiters.is_empty() {
                 return false;
             }
             if r.index.is_some_and(|idx| idx <= self.applied) || r.term != self.node.raft.term {
@@ -497,7 +569,11 @@ impl Driver {
             } else {
                 Err(busy("obsolete read proof"))
             };
-            let _ = r.reply.send(result);
+            self.waiting -= r.waiters.len();
+            self.counters.barrier_us += r.since.elapsed().as_micros() as u64;
+            for (_, tx) in r.waiters {
+                let _ = tx.send(result.clone());
+            }
         }
         Ok(())
     }
@@ -621,18 +697,31 @@ impl Driver {
                     Err(busy("transfer target not ready"))
                 }
             }
-            Action::Read if self.reads.len() < max => {
-                let token = Uuid::new_v4().as_bytes().to_vec();
-                self.node.read_index(token.clone());
-                self.reads.insert(
-                    token,
-                    Reader {
-                        deadline,
-                        index: None,
-                        reply,
-                        term: self.node.raft.term,
-                    },
-                );
+            Action::Read if self.waiting < max => {
+                let token = if let Some(token) = &self.read_batch {
+                    token.clone()
+                } else {
+                    let token = Uuid::new_v4().as_bytes().to_vec();
+                    self.node.read_index(token.clone());
+                    self.counters.read_rounds += 1;
+                    self.read_batch = Some(token.clone());
+                    self.reads.insert(
+                        token.clone(),
+                        Reader {
+                            waiters: Vec::new(),
+                            index: None,
+                            term: self.node.raft.term,
+                            since: Instant::now(),
+                        },
+                    );
+                    token
+                };
+                let r = self.reads.get_mut(&token).unwrap();
+                r.waiters.push((deadline, reply));
+                self.waiting += 1;
+                self.counters.read_requests += 1;
+                self.counters.peak_read_batch =
+                    self.counters.peak_read_batch.max(r.waiters.len() as u64);
                 return Ok(());
             }
             Action::Read => Err(busy("too many pending raft reads")),
@@ -641,18 +730,26 @@ impl Driver {
                 Err(busy("membership transition pending"))
             }
             Action::Change(ref c) if let Err(e) = self.check_change(c) => Err(e),
-            Action::Propose(_) | Action::Change(_) => {
+            Action::Fence | Action::Propose(_) | Action::Change(_) => {
                 let index = self.node.raft.raft_log.last_index() + 1;
                 let token = Uuid::new_v4().as_bytes().to_vec();
                 let r = match cmd {
+                    Action::Fence => self.node.propose(token.clone(), Vec::new()),
                     Action::Propose(data) => self.node.propose(token.clone(), data),
                     Action::Change(cc) => self.node.propose_conf_change(token.clone(), cc),
                     _ => unreachable!(),
                 };
                 if r.is_ok() && self.node.raft.raft_log.last_index() == index {
+                    self.counters.proposals += 1;
+                    self.counters.proposal_bytes += bytes.num_permits() as u64;
+                    self.counters.peak_pending = self
+                        .counters
+                        .peak_pending
+                        .max(self.pending.len() as u64 + 1);
                     self.pending.insert(
                         index,
                         Proposal {
+                            sent: Instant::now(),
                             token,
                             reply,
                             _bytes: bytes,
@@ -669,11 +766,81 @@ impl Driver {
     async fn run(&mut self, mut rx: mpsc::Receiver<Event>, settings: Settings) -> DbResult<()> {
         let mut tick = tokio::time::interval_at(Instant::now() + settings.tick, settings.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut carry = None;
         loop {
-            let event = tokio::select! {
-                _=tick.tick()=>{self.node.tick();None},
-                next=rx.recv()=>match next{Some(e)=>Some(e),None=>break}
+            let mut event = if carry.is_some() {
+                carry.take()
+            } else {
+                tokio::select! {
+                    _=tick.tick()=>{self.node.tick();None},
+                    next=rx.recv()=>match next{Some(e)=>Some(e),None=>break}
+                }
             };
+            // Seal a read cohort before issuing its ReadIndex. An RPC arriving
+            // after the proof starts must not consume the earlier proof.
+            let merge = match &event {
+                Some(Event::Request {
+                    cmd: Action::Read, ..
+                }) if settings.batch_reads => Some(true),
+                Some(Event::Request {
+                    cmd: Action::Propose(_),
+                    ..
+                }) if settings.batch_proposals => Some(false),
+                _ => None,
+            };
+            if let Some(read) = merge {
+                let mut cohort = vec![event.take().unwrap()];
+                if read && rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                while cohort.len() < 64 {
+                    match rx.try_recv() {
+                        Ok(e)
+                            if matches!(
+                                e,
+                                Event::Request {
+                                    cmd: Action::Read,
+                                    ..
+                                }
+                            ) && read =>
+                        {
+                            cohort.push(e)
+                        }
+                        Ok(e)
+                            if matches!(
+                                e,
+                                Event::Request {
+                                    cmd: Action::Propose(_),
+                                    ..
+                                }
+                            ) && !read =>
+                        {
+                            cohort.push(e)
+                        }
+                        Ok(e) => {
+                            carry = Some(e);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                for e in cohort {
+                    if let Event::Request {
+                        cmd,
+                        deadline,
+                        reply,
+                        bytes,
+                    } = e
+                    {
+                        self.counters.queue_us += settings
+                            .deadline
+                            .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                            .as_micros() as u64;
+                        self.request(cmd, deadline, reply, bytes, settings.queue)
+                            .await?
+                    }
+                }
+            }
             if let Some(e) = event {
                 match e {
                     Event::Received(msg, _bytes) => {
@@ -702,6 +869,10 @@ impl Driver {
                         reply,
                         bytes,
                     } => {
+                        self.counters.queue_us += settings
+                            .deadline
+                            .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                            .as_micros() as u64;
                         self.request(cmd, deadline, reply, bytes, settings.queue)
                             .await?
                     }
@@ -711,6 +882,7 @@ impl Driver {
                     }
                 }
             }
+            self.read_batch = None;
             self.ready().await?;
             self.publish();
         }

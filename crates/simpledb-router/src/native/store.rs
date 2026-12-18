@@ -50,6 +50,7 @@ pub(super) struct Read {
     pub cat: Arc<Catalog>,
     pub cluster: Arc<Cluster>,
     shards: BTreeMap<u64, OnceCell<Arc<Shard>>>,
+    point_fallbacks: std::sync::atomic::AtomicU64,
 }
 pub(super) struct Shard {
     pub id: u64,
@@ -123,6 +124,7 @@ impl Store {
             cluster: c.clone(),
             cat,
             shards,
+            point_fallbacks: Default::default(),
         }))
     }
     pub async fn begin(self: &Arc<Self>) -> DbResult<Arc<Frame>> {
@@ -360,58 +362,90 @@ impl Read {
     }
     pub async fn shard(&self, id: u64) -> DbResult<Arc<Shard>> {
         let slot = self.shards.get(&id).ok_or_else(stale)?;
-        slot.get_or_try_init(|| async {
-            let c = &self.cluster;
-            let s = &self.snap;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            let (at, progress, observed) = loop {
-                match c.read_barrier_floor(id, s, vec![]).await {
-                    Err(DbError::ServerBusy(m))
-                        if (m.contains("waiting for primary")
-                            || m == "read waiting for publication")
-                            && tokio::time::Instant::now() < deadline =>
-                    {
-                        tokio::time::sleep(Duration::from_millis(3)).await
-                    }
-                    v => break v?,
-                }
-            };
-            if progress.activated.is_none() || progress.protected_index == 0 {
-                return Err(pending("initial baseline not installed"));
-            }
-            let access = Access {
-                instance: s.instance,
-                ts: s.ts,
-                proof: s.ticket.guard,
-                tables: vec![],
-                schema: s.ticket.schema,
-                epoch: progress.epoch,
-            };
-            let mut view = None;
-            if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
-                if p.status().applied < at.index {
-                    let mut changed = m.subscribe();
-                    let _ = tokio::time::timeout(Duration::from_millis(5), async {
-                        while p.status().applied < at.index && changed.changed().await.is_ok() {}
-                    })
-                    .await;
-                }
-                if p.status().applied >= at.index && m.check_access(&access).is_ok() {
-                    view = Some(Arc::new(m.view()));
-                }
-            }
-            Ok::<_, DbError>(Arc::new(Shard {
-                id,
-                view,
-                cluster: c.clone(),
-                access,
-                floor: progress.gc,
-                observed,
-            }))
-        })
-        .await
-        .cloned()
+        slot.get_or_try_init(|| self.acquire_shard(id, None, true))
+            .await
+            .cloned()
     }
+    async fn for_point(&self, id: u64, key: &[u8]) -> DbResult<Arc<Shard>> {
+        let slot = self.shards.get(&id).ok_or_else(stale)?;
+        // On a busy group avoid parking a disjoint point lookup behind
+        // another transaction. Never install a point proof as a scan proof.
+        // Bulk writers switch back to a single group proof after eight misses.
+        let bulk = self
+            .point_fallbacks
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 8;
+        match slot
+            .get_or_try_init(|| self.acquire_shard(id, None, bulk))
+            .await
+        {
+            Ok(v) => Ok(v.clone()),
+            Err(DbError::ServerBusy(m)) if !bulk && pending_read(&m) => {
+                self.point_fallbacks
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.acquire_shard(id, Some(key), true).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn acquire_shard(&self, id: u64, key: Option<&[u8]>, wait: bool) -> DbResult<Arc<Shard>> {
+        let c = &self.cluster;
+        let s = &self.snap;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let (at, progress, observed) = loop {
+            match c
+                .read_barrier_for(id, s, vec![], key.map(Bytes::copy_from_slice))
+                .await
+            {
+                Err(DbError::ServerBusy(m))
+                    if wait && pending_read(&m) && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(3)).await
+                }
+                v => break v?,
+            }
+        };
+        if progress.activated.is_none() || progress.protected_index == 0 {
+            return Err(pending("initial baseline not installed"));
+        }
+        let access = Access {
+            instance: s.instance,
+            ts: s.ts,
+            proof: s.ticket.guard,
+            tables: vec![],
+            schema: s.ticket.schema,
+            epoch: progress.epoch,
+        };
+        let mut view = None;
+        if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
+            if p.status().applied < at.index {
+                let mut changed = m.subscribe();
+                let _ = tokio::time::timeout(Duration::from_millis(5), async {
+                    while p.status().applied < at.index && changed.changed().await.is_ok() {}
+                })
+                .await;
+            }
+            if p.status().applied >= at.index
+                && let Ok(local) = m.certified_view(&access, &progress)
+            {
+                view = Some(Arc::new(local));
+            }
+        }
+        Ok::<_, DbError>(Arc::new(Shard {
+            id,
+            view,
+            cluster: c.clone(),
+            access,
+            floor: progress.gc,
+            observed,
+        }))
+    }
+}
+fn pending_read(reason: &str) -> bool {
+    matches!(
+        reason,
+        "read waiting for publication" | "read waiting for primary decision"
+    )
 }
 impl Shard {
     fn access(&self, ts: u64) -> DbResult<Access> {
@@ -663,7 +697,11 @@ impl StorageEngine for Store {
         if sequence(k) {
             // DDL seeds and resets the sequence atomically in M. Subsequent
             // exclusive block allocations use the ordinary D conflict check.
-            let data = r.shard(self.route(&r.cat, k)?).await?.point(k, ts).await?;
+            let data = r
+                .for_point(self.route(&r.cat, k)?, k)
+                .await?
+                .point(k, ts)
+                .await?;
             if let Some((at, value)) = r.cat.get(k, ts)
                 && data.as_ref().is_none_or(|(written, _)| *written < at)
             {
@@ -677,12 +715,19 @@ impl StorageEngine for Store {
                 return Ok(v.and_then(|(ts, b)| b.map(|b| (ts, b))));
             }
         }
-        r.shard(self.route(&r.cat, k)?).await?.point(k, ts).await
+        r.for_point(self.route(&r.cat, k)?, k)
+            .await?
+            .point(k, ts)
+            .await
     }
     async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
         let r = read()?;
         if sequence(k) {
-            let data = r.shard(self.route(&r.cat, k)?).await?.latest(k, ts).await?;
+            let data = r
+                .for_point(self.route(&r.cat, k)?, k)
+                .await?
+                .latest(k, ts)
+                .await?;
             return Ok(data.max(r.cat.get(k, ts).map(|(at, _)| at)));
         }
         if metadata(k) || codec::is_idem_key(k) {
@@ -691,7 +736,10 @@ impl StorageEngine for Store {
                 return Ok(v.map(|(ts, _)| ts));
             }
         }
-        r.shard(self.route(&r.cat, k)?).await?.latest(k, ts).await
+        r.for_point(self.route(&r.cat, k)?, k)
+            .await?
+            .latest(k, ts)
+            .await
     }
     async fn scan_raw(&self, s: &[u8], e: &[u8], ts: u64) -> DbResult<Pairs> {
         self.ordered(s, e, ts, usize::MAX, false).await

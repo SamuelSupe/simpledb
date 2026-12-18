@@ -449,3 +449,88 @@ async fn durable_three_process_cluster() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn batched_proposals_out_of_order_ack_and_late_reader() {
+    use raft::eraftpb::MessageType;
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = BTreeMap::new();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(2048);
+    let mut states = Vec::new();
+    for id in 1..=3 {
+        let machine = Arc::new(Prefix::default());
+        let j = Journal::open(&dir.path().join(id.to_string())).unwrap();
+        let p = Peer::start(
+            j,
+            replica(id),
+            true,
+            machine.clone(),
+            tx.clone(),
+            settings(),
+        )
+        .await
+        .unwrap();
+        nodes.insert(id, p);
+        states.push(machine);
+    }
+    let delay = Arc::new(AtomicBool::new(false));
+    let paused = delay.clone();
+    let held = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let buffer = held.clone();
+    let route = nodes.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            if paused.load(Ordering::SeqCst)
+                && m.message.to == 1
+                && m.message.get_msg_type() == MessageType::MsgAppendResponse
+            {
+                buffer.lock().push(m.message);
+            } else {
+                let _ = route[&m.message.to].receive(m.message);
+            }
+        }
+    });
+    let leader = &nodes[&1];
+    leader.campaign().await.unwrap();
+    until(|| leader.status().is_leader() && leader.status().applied > 0).await;
+    let base = leader.read_index().await.unwrap().index;
+    delay.store(true, Ordering::SeqCst);
+    let copy = leader.clone();
+    let flight = tokio::spawn(async move {
+        copy.propose_many((1u8..=24).map(|i| vec![i]).collect())
+            .await
+    });
+    until(|| held.lock().iter().any(|m| m.index == base + 24)).await;
+    assert!(states[0].values.read().is_empty() && !flight.is_finished());
+    delay.store(false, Ordering::SeqCst);
+    let mut responses = std::mem::take(&mut *held.lock());
+    responses.sort_by_key(|m| std::cmp::Reverse(m.index));
+    for m in responses {
+        leader.receive(m.clone()).unwrap();
+        leader.receive(m).unwrap();
+    }
+    for (i, r) in flight.await.unwrap().into_iter().enumerate() {
+        let ack = r.unwrap();
+        assert_eq!(ack.position.index, base + i as u64 + 1);
+        assert_eq!(ack.result, vec![(i + 1) as u8]);
+    }
+    let (a, b, c, d) = tokio::join!(
+        leader.read_index(),
+        leader.read_index(),
+        leader.read_index(),
+        leader.read_index()
+    );
+    for r in [a, b, c, d] {
+        assert!(r.unwrap().index >= base + 24)
+    }
+    let late = leader.propose(vec![25]).await.unwrap();
+    assert!(leader.read_index().await.unwrap().index >= late.position.index);
+    let s = leader.status().counters;
+    assert!(s.peak_pending >= 2 && s.peak_read_batch >= 2 && s.read_rounds < s.read_requests);
+    let expected: Vec<u8> = (1..=25).collect();
+    until(|| states.iter().all(|s| *s.values.read() == expected)).await;
+    pump.abort();
+    for p in nodes.values() {
+        p.shutdown().await
+    }
+}
