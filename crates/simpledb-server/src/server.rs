@@ -1031,3 +1031,54 @@ pub_ep! {
         match s.oidc { Some(ref v) => Json(v.public_config().await), None => Json(OidcPublicConfig { enabled: false, issuer: String::new(), client_id: None, authorization_endpoint: None, token_endpoint: None, scopes: "openid profile email".into() }) }
     }}
 }
+
+/// Build only the authenticated SQL runtime. The fused owner controls
+/// admission, routing, TLS, replication and shutdown.
+pub async fn native_sql_state(
+    engine: Arc<dyn StorageEngine>, cell: String, auth: AuthConfig,
+    queries: Arc<dyn simpledb_sql::engine::DistributedQuery>, stop: watch::Receiver<bool>,
+) -> DbResult<AppState> {
+    let cfg = StorageConfig::default();
+    let txn = TxnConfig::default();
+    let rt = build_node_runtime(cell.clone(), NodeRole::Primary, engine, None, None, &cfg, txn.clone()).await?;
+    rt.sql.distributed.set(queries).map_err(|_| int_err("duplicate SQL adapter"))?;
+    Ok(make_app_state(cell, rt, cfg, None, auth, None, txn, NodeRole::Primary,
+        Default::default(), None, OtelTracer::disabled("simpledb-native"), 0, stop.clone(), stop))
+}
+
+/// Authenticate even a stale native request without decoding its business payload.
+/// The normal handler authenticates requests whose binding is current.
+pub async fn native_authenticate(s: &AppState, headers: &HeaderMap, admin: bool) -> Result<(), ApiError> {
+    if admin {
+        let mut parts = axum::http::Request::new(()).into_parts().0;
+        parts.headers = headers.clone();
+        AdminRt::from_request_parts(&mut parts, &Arc::new(s.clone())).await?;
+    } else {
+        authenticate_tenant_fresh(s, &s.current_runtime(), headers).await?;
+    }
+    Ok(())
+}
+
+/// Read an existing receipt without a write admission, lock acquisition, allocation
+/// or transaction resolver. Restrict it to the authenticated principal and grants.
+pub async fn native_receipt(
+    s: &AppState, h: &HeaderMap, scope: &str, key: &str, digest: &str,
+) -> Result<Option<(u64, Value)>, ApiError> {
+    let pre = TenantReq::prepare(s, h, Some(false), None).await?;
+    let tr = TenantReq::finalize(s, pre, (false, Some(1), false)).await?;
+    if !matches!(scope, "query" | "query_stream" | "tx_commit" | "tx_batch" | "execute_prepared")
+        || key.is_empty() || key.len() > 1024 || digest.is_empty() { return Err(ApiError(sem_err("invalid receipt query"))); }
+    let ik = format!("{scope}:{}:{key}", hash_req(&tr.tenant.principal));
+    let fingerprint = hash_req(&(&tr.tenant.role, &tr.tenant.rbac_roles, &tr.tenant.grants));
+    let Some((raw, lsn)) = tr.rt.sql.txn_manager().lookup_idempotency_with_lsn(tr.tenant.tenant_id, &ik).await? else { return Ok(None); };
+    // Old unwrapped values are never evidence for a digest-bound lookup.
+    let _: IdemEnvelope = serde_json::from_slice(&raw).map_err(|_| ApiError(sem_err("invalid receipt format")))?;
+    let (result, ct) = decode_idem_replay(raw, scope, &format!("{digest}:{fingerprint}"), lsn)?;
+    if ct.is_empty() { return Ok(None); } // Partial script, no final response yet.
+    let body = if ct == "application/x-ndjson" {
+        Value::String(std::str::from_utf8(&result).map_err(|_| ApiError(sem_err("invalid stream receipt")))?.to_owned())
+    } else {
+        serde_json::from_slice(&result).map_err(|_| ApiError(sem_err("invalid receipt result")))?
+    };
+    Ok(Some((lsn, body)))
+}

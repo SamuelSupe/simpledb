@@ -182,7 +182,7 @@ impl TxnManager {
         fn pin_ro_with(f: impl FnOnce(&dyn StorageEngine) -> Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = f(&*self.inner.engine)?; s.snaps.lock().ro.upd(read_ts, true); Some(ReadSnapshotGuard { mgr: self, read_ts, shard }) };
         fn lookup_active_tx(tid: TenantId, tx_id: TxId, chk_kill: bool) -> DbResult<Arc<Mutex<Transaction>>> => { let (etid, meta, arc) = self.inner.active_txns.get(&tx_id).ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string()))?.value().clone(); if etid != tid { return Err(DbError::Forbidden("cannot access transaction belonging to another tenant".into())); } if chk_kill && meta.kill_requested.load(Ordering::Acquire) { return Err(DbError::TransactionNotFound(tx_id.to_string())); } Ok(arc) };
         async fn finish_tx(tid: TenantId, tx_id: TxId, commit: Option<(Durability, Option<(String, Bytes)>)>) -> DbResult<Lsn> => { let arc = self.lookup_active_tx(tid, tx_id, false)?; Self::terminate_tx_inner(&self.inner, arc, Some(tid), commit).await?.ok_or_else(|| DbError::TransactionNotFound(tx_id.to_string())) };
-        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, ro: bool, bypass: bool, eph: bool) -> DbResult<Transaction> => { if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); } let (sh, tid) = (tls_snap_shard(), t.tenant_id); let slow = self.inner.inc_quota(t, ro, bypass, sh)?; let rts = { let _sg = self.inner.snap_shards[sh].gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(tid, ts, !ro, true, sh); ts }; let mut tx = Transaction::new_internal(id, tid, t.principal.clone(), rts, iso, ro, Duration::from_millis(self.inner.cfg.lock_wait_timeout_ms), self.inner.cfg.write_buffer_spill_threshold_bytes, self.inner.cfg.spill_dir.as_ref().map(std::path::PathBuf::from), !eph, sh | if slow { SLOW_QUOTA_BIT } else { 0 }); if eph { tx.auto_cleanup = Some(EphemeralCleanup { inner: self.inner.clone() }); } Ok(tx) };
+        fn init_tx(t: &TenantContext, id: TxId, iso: IsolationLevel, ro: bool, bypass: bool, eph: bool) -> DbResult<Transaction> => { if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); } let (sh, tid) = (tls_snap_shard(), t.tenant_id); let slow = self.inner.inc_quota(t, ro, bypass, sh)?; let rts = { let _sg = self.inner.snap_shards[sh].gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(tid, ts, !ro, true, sh); ts }; let mut tx = Transaction::new_internal(id, tid, t.principal.clone(), rts, iso, ro, Duration::from_millis(self.inner.cfg.lock_wait_timeout_ms), self.inner.cfg.write_buffer_spill_threshold_bytes, self.inner.cfg.spill_dir.as_ref().map(std::path::PathBuf::from), !eph, sh | if slow { SLOW_QUOTA_BIT } else { 0 }); if eph { tx.auto_cleanup = Some(EphemeralCleanup { inner: self.inner.clone() }); } else { tx.start_pin = self.inner.engine.transaction_pin(); } Ok(tx) };
         pub fn engine() -> &Arc<dyn StorageEngine> => &self.inner.engine;
         pub fn lock_manager() -> &Arc<LockManager> => &self.inner.lock_mgr;
         pub fn scoped_storage(tid: TenantId) -> TenantScopedStorage => self.inner.scoped_storage(tid);
@@ -254,9 +254,16 @@ impl TxnManager {
     ) -> DbResult<Option<Lsn>> {
         let mut tx = arc.lock().await; if tx.terminated || (commit.is_some() && tx.is_killed()) { return Ok(None); }
         if exp_tid.is_some_and(|et| tx.tenant_id != et) { return Err(DbError::Forbidden("tenant mismatch".into())); }
+        let pin = tx.start_pin.take();
         tx.mark_terminated(); let (t, max_rts, lg, tg, pres) = inner.prepare_commit(&mut tx, true, commit); tx.write_buffer.clear(); drop(tx);
         match pres {
-            Some((dur, Ok(p))) => inner.execute_payload(t.0, max_rts, dur, p, lg, tg).await.map(Some),
+            Some((dur, Ok(p))) => {
+                let f = inner.execute_payload(t.0, max_rts, dur, p, lg, tg);
+                match pin {
+                    Some(pin) => simpledb_storage::engine::COMMIT_PIN.scope(pin, f).await,
+                    None => f.await,
+                }.map(Some)
+            }
             Some((_, Err(e))) => Err(e), None => Ok(Some(t.2)),
         }
     }

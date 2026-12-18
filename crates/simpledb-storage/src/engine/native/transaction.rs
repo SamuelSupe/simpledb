@@ -246,6 +246,7 @@ impl Transactions {
         self.redo.keys().any(|id| {
             let p = self.records[id].plan();
             match op {
+                Operation::Rewrite { .. } => true,
                 Operation::Schema { tables, .. } => {
                     p.tables.is_empty() || p.tables.iter().any(|t| tables.contains(t))
                 }

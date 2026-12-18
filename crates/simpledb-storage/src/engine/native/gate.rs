@@ -17,6 +17,31 @@ pub enum Operation {
     Revoke {
         instance: Uuid,
     },
+    Rewrite {
+        before: u64,
+        digest: [u8; 32],
+        plan: Rewrite,
+    },
+}
+/// Only the per-stream digests enter M. A prepared participant holds its own
+/// redo in its snapshot. Neither a timeout nor a local restart resolves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rewrite {
+    pub tenant: Tid,
+    pub start: u64,
+    pub commit: u64,
+    pub parts: BTreeMap<u64, [u8; 32]>,
+}
+impl Rewrite {
+    pub fn digest(writes: &[WriteOp]) -> R<[u8; 32]> {
+        let bytes = bincode::serialize(writes).map_err(int_err)?;
+        if bytes.len() > 16 << 20 {
+            return Err(E::Unsupported(
+                "DDL rewrite exceeds 16 MiB in a single stream".into(),
+            ));
+        }
+        Ok(sum(&bytes))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Barrier {
@@ -47,7 +72,7 @@ pub struct Access {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Gates {
-    pending: Option<Witness>,
+    pending: Option<(Witness, Vec<WriteOp>)>,
     completed: BTreeMap<Uuid, Witness>,
     revoked: BTreeSet<Uuid>,
     version: BTreeMap<u64, u64>,
@@ -61,6 +86,7 @@ impl Gates {
             || a.epoch != c.epoch
             || a.schema > c.schema
             || a.schema == 0
+            || self.version.get(&0).is_some_and(|v| a.schema < *v)
             || (a.tables.is_empty() && c.schema != a.schema)
             || a.tables
                 .iter()
@@ -68,8 +94,9 @@ impl Gates {
         {
             return Err(E::WriterFenced);
         }
-        if let Some(w) = &self.pending {
+        if let Some((w, _)) = &self.pending {
             let conflict = match &w.barrier.operation {
+                Operation::Rewrite { .. } => true,
                 Operation::Schema { tables, .. } => {
                     a.tables.is_empty() || a.tables.iter().any(|t| tables.contains(t))
                 }
@@ -89,28 +116,32 @@ impl Gates {
         at: Position,
         b: Barrier,
         d: Option<Decision>,
-    ) -> R<Witness> {
+        rows: Vec<WriteOp>,
+    ) -> R<(Witness, Vec<WriteOp>)> {
         if b.job.is_nil() || b.begin.group != meta || b.begin.term == 0 || b.begin.index == 0 {
             return Err(E::WriterFenced);
         }
         if let Some(w) = self.completed.get(&b.job) {
             return if w.barrier == b && d == w.decision {
-                Ok(w.clone())
+                Ok((w.clone(), vec![]))
             } else {
                 Err(E::WriterFenced)
             };
         }
-        if let Some(w) = &self.pending {
+        if let Some((w, _)) = &self.pending {
             if w.barrier != b {
                 return Err(reject("another barrier is in progress"));
             }
             if d.is_none() && w.epoch == c.epoch {
-                return Ok(w.clone());
+                return Ok((w.clone(), vec![]));
             }
         } else if b.begin.index <= self.highest || d.as_ref().is_some_and(|d| d.commit) {
             return Err(E::WriterFenced);
         }
         match &b.operation {
+            Operation::Rewrite { before, .. } if *before != c.schema || *before == u64::MAX => {
+                return Err(E::WriterFenced);
+            }
             Operation::Schema { before, tables, .. }
                 if *before != c.schema || *before == u64::MAX || tables.is_empty() =>
             {
@@ -128,15 +159,27 @@ impl Gates {
             barrier: b.clone(),
             decision: d.clone(),
         };
+        let mut committed = vec![];
         if let Some(d) = d {
             if d.at.group != meta
                 || d.at.index <= b.begin.index
                 || d.at.term < b.begin.term
-                || (d.commit && self.pending.as_ref().is_none_or(|w| w.epoch != c.epoch))
+                || (d.commit
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_none_or(|(w, _)| w.epoch != c.epoch))
             {
                 return Err(E::WriterFenced);
             }
             match b.operation {
+                Operation::Rewrite { before, .. } => {
+                    c.schema = before + 1;
+                    self.version.insert(0, c.schema);
+                    if d.commit {
+                        committed = self.pending.take().unwrap().1;
+                    }
+                }
                 Operation::Schema { before, tables, .. } => {
                     c.schema = before + 1;
                     for t in tables {
@@ -152,15 +195,109 @@ impl Gates {
             self.pending = None;
             self.completed.insert(b.job, proof.clone());
         } else {
-            self.pending = Some(proof.clone());
+            self.pending = Some((proof.clone(), rows));
         }
         self.highest = b.begin.index;
         c.last_changed = at.index;
-        Ok(proof)
+        Ok((proof, committed))
     }
 }
 
 impl DataMachine {
+    pub fn has_barrier(&self, job: Uuid) -> bool {
+        let a = self.active.read();
+        let g = &a.state.gates;
+        g.completed.contains_key(&job)
+            || g.pending
+                .as_ref()
+                .is_some_and(|(w, _)| w.barrier.job == job)
+    }
+    pub(super) fn fence(
+        &self,
+        state: &mut State,
+        core: &LsmCore,
+        at: Position,
+        b: Barrier,
+        d: Option<Decision>,
+        rows: Vec<WriteOp>,
+    ) -> R<ResultData> {
+        let cur = &mut state.cursor;
+        if cur.closing.is_some() {
+            return Err(E::ServerBusy("round closing".into()));
+        }
+        if d.is_none() && state.transactions.blocks(&b.operation) {
+            return Err(E::ServerBusy("unresolved transaction at barrier".into()));
+        }
+        if d.is_none()
+            && let Operation::Garbage { through } = b.operation
+            && core
+                .lock_table
+                .min_active_lock_start_ts()
+                .is_some_and(|ts| ts <= through)
+        {
+            return Err(E::ServerBusy(
+                "safe point blocked by unresolved locks".into(),
+            ));
+        }
+        if !rows.is_empty() && (d.is_some() || !matches!(b.operation, Operation::Rewrite { .. })) {
+            return Err(E::WriterFenced);
+        }
+        if d.is_none()
+            && let Operation::Rewrite { plan, .. } = &b.operation
+            && !state.gates.completed.contains_key(&b.job)
+            && state.gates.pending.is_none()
+        {
+            if cur.timestamp > plan.start
+                || plan.start <= cur.gc
+                || plan.commit <= plan.start
+                || cur.lsn == u64::MAX
+            {
+                return Err(reject("DDL snapshot changed before fence"));
+            }
+            if self.mode == Mode::Strict && !state.pending.is_empty() {
+                return Err(E::ServerBusy(
+                    "previous versions awaiting publication".into(),
+                ));
+            }
+            if let Some(hash) = plan.parts.get(&self.group.id) {
+                if rows.is_empty() {
+                    return Err(E::ServerBusy("DDL redo not yet staged".into()));
+                }
+                if &Rewrite::digest(&rows)? != hash
+                    || rows
+                        .iter()
+                        .any(|op| extract_tenant_id(op.key()) != Some(plan.tenant))
+                {
+                    return Err(E::WriterFenced);
+                }
+            } else if !rows.is_empty() {
+                return Err(E::WriterFenced);
+            }
+        }
+        let (w, edits) = state.gates.apply(self.meta, cur, at, b, d, rows)?;
+        if w.position == at {
+            cur.last_business = at.index;
+        }
+        core.atoms[A_GC_SP].store(cur.gc, REL);
+        if let Operation::Rewrite { plan, digest, .. } = &w.barrier.operation
+            && !edits.is_empty()
+        {
+            let bytes = edits.iter().map(|op| op.approx_bytes() as u64).sum();
+            let batch = BatchCommand {
+                request: w.barrier.job,
+                tenant: plan.tenant,
+                expected_lsn: cur.lsn,
+                schema: cur.schema,
+                epoch: cur.epoch,
+                round: cur.round,
+                timestamp: plan.commit,
+                unix_ms: plan.commit >> 18,
+                writes: edits,
+            };
+            self.apply_batch(state, core, at, batch, *digest, bytes)?;
+        }
+        Ok(ResultData::Witness(w))
+    }
     pub fn check_access(&self, a: &Access) -> R<()> {
         if a.proof.identity != self.identity {
             return Err(E::WriterFenced);

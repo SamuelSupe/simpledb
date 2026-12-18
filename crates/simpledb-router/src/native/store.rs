@@ -1,0 +1,810 @@
+//! Physical SQL keys use a single MVCC layer. Every statement pins one TSO
+//! snapshot and schema. A local follower can answer only after applying the
+//! leader's quorum barrier. Non-hosts page the same snapshot through that leader.
+use super::{
+    catalog::{Catalog, Draft, metadata, sequence},
+    *,
+};
+use async_trait::async_trait;
+use futures::future::try_join_all;
+use parking_lot::{Mutex, RwLock};
+use simpledb_common::{Durability, native::ClusterSpec};
+use simpledb_server::native::Demand;
+use simpledb_storage::{
+    ScanPage, StorageEngine, StorageMetricsSnapshot, VisitAction,
+    engine::{
+        COMMIT_PIN, TransactionPin,
+        native::{DataView, gate::Access},
+    },
+};
+use tokio::sync::OnceCell;
+type Visitor<'a> = &'a mut (dyn for<'k, 'v> FnMut(&'k [u8], &'v Bytes) -> DbResult<bool> + Send);
+type SeekVisitor<'a> = &'a mut (
+            dyn for<'k, 'v, 's> FnMut(&'k [u8], &'v Bytes, &'s mut Vec<u8>) -> DbResult<VisitAction>
+                + Send
+        );
+type Pairs = Vec<(Bytes, Bytes)>;
+type ChangesPage = Vec<(Bytes, Option<Bytes>)>;
+const PAGE: usize = 2048;
+const BYTES: usize = 2 << 20;
+fn stale() -> DbError {
+    DbError::WriterFenced
+}
+fn pending(s: &str) -> DbError {
+    DbError::ServerBusy(s.into())
+}
+pub(super) struct Store {
+    pub tx: TxnRouter,
+    buckets: Vec<u64>,
+    cells: Vec<String>,
+    catalog: tokio::sync::Mutex<Option<Arc<Catalog>>>,
+}
+pub(super) struct Frame {
+    store: Arc<Store>,
+    current: RwLock<Arc<Read>>,
+    pub draft: Mutex<Option<Draft>>,
+    poisoned: std::sync::atomic::AtomicBool,
+}
+pub(super) struct Read {
+    pub snap: Arc<Snapshot>,
+    pub cat: Arc<Catalog>,
+    pub cluster: Arc<Cluster>,
+    shards: BTreeMap<u64, OnceCell<Arc<Shard>>>,
+}
+pub(super) struct Shard {
+    pub id: u64,
+    pub view: Option<Arc<DataView>>,
+    cluster: Arc<Cluster>,
+    pub access: Access,
+    floor: u64,
+    observed: u64,
+}
+tokio::task_local! { pub(super) static CURRENT: Arc<Frame>; }
+pub(super) fn frame() -> DbResult<Arc<Frame>> {
+    CURRENT.try_with(Clone::clone).map_err(|_| stale())
+}
+fn read() -> DbResult<Arc<Read>> {
+    frame()?.read()
+}
+fn group_id(spec: &ClusterSpec, cell: &str) -> DbResult<u64> {
+    spec.streams
+        .keys()
+        .position(|k| k == cell)
+        .map(|i| i as u64 + 2)
+        .ok_or_else(stale)
+}
+fn retry_round(e: &DbError) -> bool {
+    matches!(e, DbError::TransactionAborted(_))
+        || matches!(e, DbError::ServerBusy(m) if matches!(m.as_str(),"stale recovery round"|"transaction round closed before decision"|"transaction resolution pending"|"waiting for publication"))
+}
+impl Store {
+    pub async fn new(cluster: Arc<Cluster>) -> DbResult<Arc<Self>> {
+        let MetaReply::Buckets(buckets) = cluster.read_meta(MetaQuery::Buckets).await? else {
+            return Err(stale());
+        };
+        let cells: Vec<_> = cluster.spec.streams.keys().cloned().collect();
+        if buckets.len() != 4096
+            || buckets
+                .iter()
+                .any(|&g| g < 2 || g as usize >= cells.len() + 2)
+            || !cells.contains(&cluster.spec.default_cell)
+        {
+            return Err(stale());
+        }
+        Ok(Arc::new(Self {
+            tx: TxnRouter::new(cluster),
+            cells,
+            buckets,
+            catalog: Default::default(),
+        }))
+    }
+    pub async fn snapshot(&self, floor: u64, history: Option<u64>) -> DbResult<Arc<Read>> {
+        let c = &self.tx.cluster;
+        let snap = Arc::new(c.snapshot(floor, history, false).await?);
+        let mut cached = self.catalog.lock().await;
+        if cached
+            .as_ref()
+            .is_none_or(|m| m.version != snap.ticket.schema)
+        {
+            let next = Arc::new(Catalog::load(c, snap.ticket.schema).await?);
+            *cached = Some(next);
+        }
+        let cat = cached.as_ref().unwrap().clone();
+        drop(cached);
+        let cat = match history {
+            Some(ts) if ts < cat.latest => Arc::new(cat.historical(ts)?),
+            _ => cat,
+        };
+        let shards = (2..self.cells.len() as u64 + 2)
+            .map(|g| (g, OnceCell::new()))
+            .collect();
+        Ok(Arc::new(Read {
+            snap,
+            cluster: c.clone(),
+            cat,
+            shards,
+        }))
+    }
+    pub async fn begin(self: &Arc<Self>) -> DbResult<Arc<Frame>> {
+        Ok(Arc::new(Frame {
+            store: self.clone(),
+            current: RwLock::new(self.snapshot(0, None).await?),
+            draft: Default::default(),
+            poisoned: Default::default(),
+        }))
+    }
+    fn route(&self, cat: &Catalog, k: &[u8]) -> DbResult<u64> {
+        if codec::is_idem_key(k) {
+            let h = Sha256::digest(k);
+            return Ok(self.buckets[usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096]);
+        }
+        if let Some((tenant, table, _)) = codec::extract_data_table_and_write_ts(k) {
+            if k[14] == codec::DATA_TAG_ROW
+                && let Some(t) = cat.by_id.get(&(tenant, table))
+            {
+                let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, &k[15..])?;
+                let p = t
+                    .schema
+                    .partition
+                    .as_ref()
+                    .and_then(|s| s.placement_for(pid))
+                    .ok_or_else(stale)?;
+                return group_id(&self.tx.cluster.spec, &p.cell_id);
+            }
+            return Ok(2 + u64::from(table) % self.cells.len() as u64);
+        }
+        group_id(&self.tx.cluster.spec, &self.tx.cluster.spec.default_cell)
+    }
+    async fn commit_data(&self, ctx: &Read, tid: u64, ops: Vec<WriteOp>) -> DbResult<u64> {
+        let start = COMMIT_PIN
+            .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
+            .unwrap_or_else(|_| Ok(ctx.snap.clone()))?;
+        if start.ticket.schema != ctx.cat.version || start.instance != ctx.snap.instance {
+            return Err(stale());
+        }
+        let mut groups = Changes::new();
+        let mut owner = None;
+        for op in ops {
+            let id = self.route(&ctx.cat, op.key())?;
+            if codec::is_idem_key(op.key()) {
+                owner.get_or_insert(id);
+            }
+            groups.entry(id).or_default().push(op);
+        }
+        let primary = owner
+            .or_else(|| groups.keys().next().copied())
+            .ok_or_else(stale)?;
+        let mut ticket = ctx.snap.ticket;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            // During Close, some groups may still be in E while others already
+            // accept E+1. Starting a cross-group transaction here would create
+            // rollback records in E and prevent the remaining groups sealing.
+            while ticket.sealing {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(pending("waiting for all data groups to seal"));
+                }
+                tokio::time::sleep(Duration::from_millis(6)).await;
+                ticket = self
+                    .tx
+                    .cluster
+                    .timestamp(Demand {
+                        instance: Some(start.instance),
+                        ..Default::default()
+                    })
+                    .await?;
+            }
+            if ticket.schema != start.ticket.schema {
+                return Err(stale());
+            }
+            let mut plan = self.tx.plan(&start, tid, primary, vec![], &groups)?;
+            plan.round = ticket.round;
+            plan.guard = ticket.guard;
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if budget.is_zero() {
+                return Err(pending("transaction admission timeout"));
+            }
+            match self.tx.commit(&plan, groups.clone(), budget).await {
+                Ok(r) => return r.verdict.commit.ok_or_else(stale),
+                // Only definitive pre-dispatch rejection or a durably aborted
+                // decision is retried. Unknown outcomes retain their original ID.
+                Err(e) if retry_round(&e) => {
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    ticket = self
+                        .tx
+                        .cluster
+                        .timestamp(Demand {
+                            instance: Some(start.instance),
+                            ..Default::default()
+                        })
+                        .await?;
+                    if ticket.schema != start.ticket.schema {
+                        return Err(stale());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    async fn commit_catalog(
+        &self,
+        f: &Frame,
+        ctx: &Read,
+        tenant: u64,
+        ops: Vec<WriteOp>,
+    ) -> DbResult<u64> {
+        use simpledb_catalog::native::admission::Change;
+        use simpledb_storage::engine::native::gate::Rewrite;
+        let c = &self.tx.cluster;
+        let start = COMMIT_PIN
+            .try_with(|pin| pin.0.clone().downcast::<Snapshot>().map_err(|_| stale()))
+            .unwrap_or_else(|_| Ok(ctx.snap.clone()))?;
+        if start.ticket.schema != ctx.cat.version || start.instance != ctx.snap.instance {
+            return Err(stale());
+        }
+        let mut entries = vec![];
+        let mut rows = Changes::new();
+        for op in ops {
+            if metadata(op.key()) || sequence(op.key()) || codec::is_idem_key(op.key()) {
+                entries.push(op);
+            } else {
+                rows.entry(self.route(&ctx.cat, op.key())?)
+                    .or_default()
+                    .push(op);
+            }
+        }
+        // A newly elected D leader conservatively restores its durable read
+        // reservation. Advance past what it actually observed, never past the
+        // next unused reservation merely because another DDL ran.
+        let mut floor = ctx.snap.ts;
+        if !rows.is_empty() {
+            for shard in ctx.all().await? {
+                floor = floor.max(shard.observed);
+            }
+        }
+        let ticket = c
+            .timestamp(Demand {
+                floor,
+                instance: Some(ctx.snap.instance),
+                ..Default::default()
+            })
+            .await?;
+        if ctx.cat.version != ticket.schema {
+            return Err(stale());
+        }
+        let ts = ticket.guard.next_commit(ticket.first)?;
+        let mut change = ctx
+            .cat
+            .change(entries, ts, &self.cells, f.draft.lock().take())?;
+        if !rows.is_empty() {
+            let Change::Schema {
+                expected,
+                definitions,
+            } = change
+            else {
+                return Err(stale());
+            };
+            let parts = rows
+                .iter()
+                .map(|(id, ops)| Ok((*id, Rewrite::digest(ops)?)))
+                .collect::<DbResult<_>>()?;
+            change = Change::Rewrite {
+                expected,
+                definitions,
+                plan: Rewrite {
+                    tenant,
+                    start: start.ts,
+                    commit: ts,
+                    parts,
+                },
+            };
+        }
+        let id = Uuid::new_v4();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match c.begin_change(id, change.clone()).await {
+                Err(DbError::ServerBusy(reason))
+                    if reason == "catalog frozen for recovery round"
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        let job = match c.finish_with_rows(id, true, &rows).await {
+            Ok(j) => j,
+            Err(e) if !rows.is_empty() && c.finish_change(id, false).await.is_ok() => {
+                return Err(e);
+            }
+            Err(_) => return Err(DbError::CommitOutcomeUnknown(id.to_string())),
+        };
+        if job.final_at.is_none() || !job.decision.is_some_and(|d| d.commit) {
+            return Err(stale());
+        }
+        Ok(ts)
+    }
+}
+impl Frame {
+    pub fn read(&self) -> DbResult<Arc<Read>> {
+        if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(stale());
+        }
+        Ok(self.current.read().clone())
+    }
+    pub async fn history(&self, ts: u64) -> DbResult<Arc<Read>> {
+        let initial = self.read()?;
+        if ts > initial.snap.ts {
+            return Err(DbError::ReplicaStale {
+                local_lsn: initial.snap.ts,
+                required_lsn: ts,
+            });
+        }
+        let history = self.store.snapshot(0, Some(ts)).await?;
+        if history.cat.version != initial.cat.version {
+            return Err(stale());
+        }
+        *self.current.write() = history.clone();
+        Ok(history)
+    }
+}
+impl Read {
+    pub fn cell_id(&self, name: &str) -> DbResult<u64> {
+        group_id(&self.cluster.spec, name)
+    }
+    pub async fn all(&self) -> DbResult<Vec<Arc<Shard>>> {
+        try_join_all(self.shards.keys().map(|g| self.shard(*g))).await
+    }
+    pub async fn shard(&self, id: u64) -> DbResult<Arc<Shard>> {
+        let slot = self.shards.get(&id).ok_or_else(stale)?;
+        slot.get_or_try_init(|| async {
+            let c = &self.cluster;
+            let s = &self.snap;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            let (at, progress, observed) = loop {
+                match c.read_barrier_floor(id, s, vec![]).await {
+                    Err(DbError::ServerBusy(m))
+                        if m.contains("waiting for primary")
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(3)).await
+                    }
+                    v => break v?,
+                }
+            };
+            if progress.activated.is_none() || progress.protected_index == 0 {
+                return Err(pending("initial baseline not installed"));
+            }
+            let access = Access {
+                instance: s.instance,
+                ts: s.ts,
+                proof: s.ticket.guard,
+                tables: vec![],
+                schema: s.ticket.schema,
+                epoch: progress.epoch,
+            };
+            let mut view = None;
+            if let (Ok(m), Some(p)) = (c.local_machine(id), c.net.peer(id)) {
+                if p.status().applied < at.index {
+                    let mut changed = m.subscribe();
+                    let _ = tokio::time::timeout(Duration::from_millis(5), async {
+                        while p.status().applied < at.index && changed.changed().await.is_ok() {}
+                    })
+                    .await;
+                }
+                if p.status().applied >= at.index && m.check_access(&access).is_ok() {
+                    view = Some(Arc::new(m.view()));
+                }
+            }
+            Ok::<_, DbError>(Arc::new(Shard {
+                id,
+                view,
+                cluster: c.clone(),
+                access,
+                floor: progress.gc,
+                observed,
+            }))
+        })
+        .await
+        .cloned()
+    }
+}
+impl Shard {
+    fn access(&self, ts: u64) -> DbResult<Access> {
+        let mut a = self.access.clone();
+        a.ts = a.ts.min(ts);
+        if a.ts <= self.floor {
+            return Err(DbError::Storage("snapshot below GC floor".into()));
+        }
+        Ok(a)
+    }
+    pub async fn point(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
+        let a = self.access(ts)?;
+        if let Some(v) = &self.view {
+            return v.get_raw_with_ts(k, a.ts.min(v.limit())).await;
+        }
+        match self
+            .cluster
+            .read_group(
+                self.id,
+                DataRead::Point {
+                    key: Bytes::copy_from_slice(k),
+                    ts: Some(a.ts),
+                },
+            )
+            .await?
+        {
+            DataReply::Point(p) => Ok(p),
+            _ => Err(stale()),
+        }
+    }
+    async fn latest(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
+        let a = self.access(ts)?;
+        if let Some(v) = &self.view {
+            return v.get_latest_commit_ts(k, a.ts.min(v.limit())).await;
+        }
+        match self
+            .cluster
+            .read_group(
+                self.id,
+                DataRead::Version {
+                    key: Bytes::copy_from_slice(k),
+                    access: a,
+                },
+            )
+            .await?
+        {
+            DataReply::Version(p) => Ok(p),
+            _ => Err(stale()),
+        }
+    }
+    pub async fn page(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        rows: usize,
+        bytes: usize,
+        reverse: bool,
+    ) -> DbResult<ScanPage> {
+        if rows == 0 || s >= e {
+            return Ok(ScanPage::default());
+        }
+        let a = self.access(ts)?;
+        if let Some(v) = &self.view {
+            let ts = a.ts.min(v.limit());
+            if reverse {
+                let mut entries = v
+                    .scan_raw_ordered(s, e, ts, Some(rows.saturating_add(1)), true)
+                    .await?;
+                let has_more = entries.len() > rows;
+                entries.truncate(rows);
+                return Ok(ScanPage { entries, has_more });
+            }
+            return v.scan_raw_budgeted(s, e, ts, rows, bytes).await;
+        }
+        let q = DataRead::Page {
+            access: a,
+            start: Bytes::copy_from_slice(s),
+            end: Bytes::copy_from_slice(e),
+            rows,
+            bytes,
+            reverse,
+        };
+        match self.cluster.read_group(self.id, q).await? {
+            DataReply::Page(entries, has_more) => Ok(ScanPage { entries, has_more }),
+            _ => Err(stale()),
+        }
+    }
+}
+
+impl Store {
+    async fn page(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        n: usize,
+        mb: usize,
+        rev: bool,
+    ) -> DbResult<ScanPage> {
+        if s >= e || n == 0 {
+            return Ok(ScanPage::default());
+        }
+        let r = read()?;
+        let mut entries = Vec::new();
+        let mut more = false;
+        if metadata(s) {
+            entries = r.cat.scan(s, e, ts)
+        } else {
+            let shards = r.all().await?;
+            let pages = try_join_all(
+                shards
+                    .iter()
+                    .map(|g| g.page(s, e, ts, n.min(PAGE), mb.min(BYTES), rev)),
+            )
+            .await?;
+            let mut bound: Option<Bytes> = None;
+            for p in pages {
+                if p.has_more {
+                    let last = p
+                        .entries
+                        .last()
+                        .ok_or_else(|| pending("scan byte limit"))?
+                        .0
+                        .clone();
+                    if bound
+                        .as_ref()
+                        .is_none_or(|b| if rev { last > *b } else { last < *b })
+                    {
+                        bound = Some(last)
+                    }
+                    more = true;
+                }
+                entries.extend(p.entries);
+            }
+            // A shard can end its page early on its byte budget. Emitting keys
+            // beyond that shard's last key would silently skip rows on resume.
+            if let Some(k) = bound {
+                entries.retain(|(key, _)| if rev { key >= &k } else { key <= &k })
+            }
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        if rev {
+            entries.reverse()
+        }
+        let mut used = 0usize;
+        let take = entries
+            .iter()
+            .take(n)
+            .take_while(|(k, v)| {
+                let first = used == 0;
+                used = used.saturating_add(k.len() + v.len());
+                first || used <= mb
+            })
+            .count();
+        more |= entries.len() > take;
+        entries.truncate(take);
+        Ok(ScanPage {
+            entries,
+            has_more: more,
+        })
+    }
+    async fn ordered(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        lim: usize,
+        reverse: bool,
+    ) -> DbResult<Pairs> {
+        let (mut start, mut end, mut out) = (s.to_vec(), e.to_vec(), vec![]);
+        while out.len() < lim {
+            let page = self
+                .page(&start, &end, ts, lim - out.len(), BYTES, reverse)
+                .await?;
+            out.extend(page.entries);
+            if !page.has_more {
+                break;
+            }
+            let k = &out.last().ok_or_else(stale)?.0;
+            if reverse {
+                end = k.to_vec()
+            } else {
+                start = k.to_vec();
+                start.push(0);
+            }
+        }
+        Ok(out)
+    }
+}
+#[async_trait]
+impl StorageEngine for Store {
+    async fn spawn_reader(
+        &self,
+        ts: u64,
+        reader: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ) -> DbResult<tokio::task::JoinHandle<()>> {
+        let owner = frame()?;
+        if owner.read()?.snap.ts != ts {
+            owner.history(ts).await?;
+        }
+        Ok(tokio::spawn(CURRENT.scope(owner, reader)))
+    }
+    fn transaction_pin(&self) -> Option<TransactionPin> {
+        read().ok().map(|r| TransactionPin(r.snap.clone()))
+    }
+    fn sequence_epoch(&self) -> Option<u64> {
+        Some(self.catalog_meta_epoch())
+    }
+    fn visible_lsn(&self) -> u64 {
+        read().map_or(0, |r| r.snap.ts)
+    }
+    fn readable_lsn(&self) -> Option<u64> {
+        read().ok().map(|r| r.snap.ts)
+    }
+    fn check_readable_snapshot(&self) -> DbResult<()> {
+        read().map(|_| ())
+    }
+    fn writer_epoch(&self) -> u64 {
+        self.tx.cluster.spec.identity.generation
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    fn cluster_meta_epoch(&self) -> u64 {
+        read().map_or(0, |r| r.cat.version)
+    }
+    fn catalog_meta_epoch(&self) -> u64 {
+        self.cluster_meta_epoch()
+    }
+    fn cluster_meta_lsn(&self) -> u64 {
+        self.catalog_meta_lsn()
+    }
+    fn catalog_meta_lsn(&self) -> u64 {
+        read().map_or(0, |r| r.cat.latest)
+    }
+    async fn wait_for_lsn(&self, min: u64, _timeout: Duration) -> DbResult<u64> {
+        let local = read()?.snap.ts;
+        if local < min {
+            return Err(DbError::ReplicaStale {
+                local_lsn: local,
+                required_lsn: min,
+            });
+        }
+        Ok(local)
+    }
+    async fn get_raw_with_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<(u64, Bytes)>> {
+        let r = read()?;
+        if sequence(k) {
+            // DDL seeds and resets the sequence atomically in M. Subsequent
+            // exclusive block allocations use the ordinary D conflict check.
+            let data = r.shard(self.route(&r.cat, k)?).await?.point(k, ts).await?;
+            if let Some((at, value)) = r.cat.get(k, ts)
+                && data.as_ref().is_none_or(|(written, _)| *written < at)
+            {
+                return Ok(value.map(|v| (at, v)));
+            }
+            return Ok(data);
+        }
+        if metadata(k) || codec::is_idem_key(k) {
+            let v = r.cat.get(k, ts);
+            if metadata(k) || v.is_some() {
+                return Ok(v.and_then(|(ts, b)| b.map(|b| (ts, b))));
+            }
+        }
+        r.shard(self.route(&r.cat, k)?).await?.point(k, ts).await
+    }
+    async fn get_latest_commit_ts(&self, k: &[u8], ts: u64) -> DbResult<Option<u64>> {
+        let r = read()?;
+        if sequence(k) {
+            let data = r.shard(self.route(&r.cat, k)?).await?.latest(k, ts).await?;
+            return Ok(data.max(r.cat.get(k, ts).map(|(at, _)| at)));
+        }
+        if metadata(k) || codec::is_idem_key(k) {
+            let v = r.cat.get(k, ts);
+            if metadata(k) || v.is_some() {
+                return Ok(v.map(|(ts, _)| ts));
+            }
+        }
+        r.shard(self.route(&r.cat, k)?).await?.latest(k, ts).await
+    }
+    async fn scan_raw(&self, s: &[u8], e: &[u8], ts: u64) -> DbResult<Pairs> {
+        self.ordered(s, e, ts, usize::MAX, false).await
+    }
+    async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: u64, n: usize) -> DbResult<Pairs> {
+        self.ordered(s, e, ts, n, false).await
+    }
+    async fn scan_raw_ordered(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        n: Option<usize>,
+        rev: bool,
+    ) -> DbResult<Pairs> {
+        self.ordered(s, e, ts, n.unwrap_or(usize::MAX), rev).await
+    }
+    async fn scan_raw_budgeted(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        n: usize,
+        mb: usize,
+    ) -> DbResult<ScanPage> {
+        self.page(s, e, ts, n, mb, false).await
+    }
+    async fn visit_raw_puts(&self, s: &[u8], e: &[u8], ts: u64, f: Visitor<'_>) -> DbResult<()> {
+        self.visit_raw_puts_seek(s, e, ts, &mut |k, v, _| {
+            Ok(if f(k, v)? {
+                VisitAction::Continue
+            } else {
+                VisitAction::Stop
+            })
+        })
+        .await
+    }
+    async fn visit_raw_puts_seek(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        ts: u64,
+        f: SeekVisitor<'_>,
+    ) -> DbResult<()> {
+        let mut start = s.to_vec();
+        let mut seek = Vec::new();
+        'pages: while start.as_slice() < e {
+            let p = self.page(&start, e, ts, PAGE, BYTES, false).await?;
+            for (k, v) in &p.entries {
+                match f(k, v, &mut seek)? {
+                    VisitAction::Stop => return Ok(()),
+                    VisitAction::SeekTo if seek.as_slice() > k.as_ref() => {
+                        start.clone_from(&seek);
+                        continue 'pages;
+                    }
+                    _ => {}
+                }
+            }
+            if !p.has_more {
+                break;
+            }
+            start = p.entries.last().ok_or_else(stale)?.0.to_vec();
+            start.push(0)
+        }
+        Ok(())
+    }
+    async fn scan_changes_since(
+        &self,
+        _s: &[u8],
+        _e: &[u8],
+        _a: u64,
+        _u: u64,
+    ) -> DbResult<ChangesPage> {
+        Err(DbError::Unsupported(
+            "physical change feed requires a group cursor".into(),
+        ))
+    }
+    async fn scan_changes_since_page(
+        &self,
+        s: &[u8],
+        e: &[u8],
+        a: u64,
+        u: u64,
+        _n: usize,
+        _b: usize,
+    ) -> DbResult<(ChangesPage, bool)> {
+        Ok((self.scan_changes_since(s, e, a, u).await?, false))
+    }
+    fn metrics_snapshot(&self) -> StorageMetricsSnapshot {
+        StorageMetricsSnapshot {
+            writer_epoch: self.writer_epoch(),
+            visible_lsn: self.visible_lsn(),
+            durable_lsn: self.visible_lsn(),
+            readable_lsn: self.visible_lsn(),
+            ..Default::default()
+        }
+    }
+    async fn commit_batch(&self, tid: u64, ops: Vec<WriteOp>, _dur: Durability) -> DbResult<u64> {
+        let f = frame()?;
+        let ctx = f.read()?;
+        if ops.is_empty() {
+            return Ok(ctx.snap.ts);
+        }
+        let ts = if ops.iter().any(|op| metadata(op.key())) {
+            self.commit_catalog(&f, &ctx, tid, ops).await?
+        } else {
+            self.commit_data(&ctx, tid, ops).await?
+        };
+        // A later statement in a script must see its own commit. Losing the
+        // following read barrier cannot revoke the already durable result.
+        match self.snapshot(ts, None).await {
+            Ok(r) => *f.current.write() = r,
+            Err(_) => f.poisoned.store(true, std::sync::atomic::Ordering::Release),
+        }
+        Ok(ts)
+    }
+}

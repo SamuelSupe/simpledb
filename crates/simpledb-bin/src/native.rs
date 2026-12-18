@@ -21,6 +21,12 @@ enum Command {
         bootstrap: bool,
         #[arg(long)]
         internal_bind: Option<SocketAddr>,
+        #[arg(long)]
+        sql_bind: Option<SocketAddr>,
+        #[arg(long)]
+        sql_tls: Option<PathBuf>,
+        #[arg(long)]
+        auth: Option<PathBuf>,
     },
     Cluster {
         #[command(subcommand)]
@@ -63,8 +69,15 @@ enum ClusterOp {
         file: PathBuf,
     },
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Match the existing SQL frontend's recursion budget for nested subqueries.
+    tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 << 20)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -93,8 +106,22 @@ async fn main() -> Result<()> {
             store,
             bootstrap,
             internal_bind,
+            sql_bind,
+            sql_tls,
+            auth,
         } => {
             let (spec, key, tls) = peer.read()?;
+            let public_tls = sql_tls
+                .map(fs::read)
+                .transpose()?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?;
+            let auth = auth
+                .map(fs::read)
+                .transpose()?
+                .map(|b| serde_json::from_slice(&b))
+                .transpose()?
+                .unwrap_or_default();
             let service = native::start(native::Options {
                 spec,
                 node: peer.node_id,
@@ -106,15 +133,18 @@ async fn main() -> Result<()> {
             })
             .await?;
             tracing::info!(node = peer.node_id, "native internal listener started");
+            let mut sql =
+                simpledb_router::native::http::start(&service, sql_bind, public_tls, auth).await?;
             #[cfg(unix)]
             {
                 let mut term =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-                tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+                tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}, r=&mut sql=>{r??;anyhow::bail!("SQL listener stopped")}}
             }
             #[cfg(not(unix))]
             tokio::signal::ctrl_c().await?;
             service.shutdown().await;
+            sql.await??;
         }
     }
     Ok(())

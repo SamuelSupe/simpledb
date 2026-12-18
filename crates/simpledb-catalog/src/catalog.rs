@@ -40,7 +40,7 @@ fn rewrite_fk_refs(fks: &mut [ForeignKeyDef], lo: &str, ln: &str) -> bool {
     ch
 }
 
-struct AutoIncState { next_val: Option<u64>, persisted_hi: u64, loaded: bool }
+struct AutoIncState { next_val: Option<u64>, persisted_hi: u64, loaded: bool, epoch: Option<u64> }
 struct PathAllocState { next_id: PathId, loaded: bool, epoch: u64, inv_gen: u64, map: HashMap<String, PathId> }
 struct PathDictEntry {
     // PERF-2: in-place RwLock HashMap eliminates O(P^2) full-map cloning on every new path.
@@ -120,14 +120,18 @@ impl CatalogManager {
     }
     async fn put_and_bump(&self, tid: TenantId, k: Bytes, v: &impl Serialize, tx: &mut Transaction, lm: &LockManager) -> DbResult<()> { tx.put(&self.engine, &self.scoped(tid), lm, k, enc_json(v)?).await?; self.bump_ver(tid, tx, lm).await?; Ok(()) }
     async fn update_auto_inc(
-        &self, tid: TenantId, tbl_id: TableId, f: impl FnOnce(&AutoIncState) -> DbResult<(u64, Option<u64>, Option<u64>)>,
+        &self, tid: TenantId, tbl_id: TableId, f: impl Fn(&AutoIncState) -> DbResult<(u64, Option<u64>, Option<u64>)>,
     ) -> DbResult<u64> {
         let cell = self.auto_inc.entry((tid, tbl_id))
-            .or_insert_with(|| { let init = AutoIncState { next_val: Some(1), persisted_hi: 0, loaded: false }; Arc::new(AsyncMutex::new(init)) })
+            .or_insert_with(|| { let init = AutoIncState { next_val: Some(1), persisted_hi: 0, loaded: false, epoch: None }; Arc::new(AsyncMutex::new(init)) })
             .value().clone();
-        let (mut st, sc, sk) = (cell.lock().await, self.scoped(tid), encode_seq_key(tid, tbl_id)); if !st.loaded {
+        let (mut st, sc, sk) = (cell.lock().await, self.scoped(tid), encode_seq_key(tid, tbl_id));
+        let epoch = self.engine.sequence_epoch();
+        // Other SQL frontends can reserve intervening blocks. Refresh at block
+        // boundaries (or a schema reset), then let MVCC reject a racing reserve.
+        if !st.loaded || st.epoch != epoch || (epoch.is_some() && f(&st)?.1.is_some()) {
             st.persisted_hi = dec_u64(sc.get(&sk, self.engine.visible_lsn()).await?, 0); st.next_val = st.persisted_hi.checked_add(1);
-            st.loaded = true;
+            st.loaded = true; st.epoch = epoch;
         }
         let (ret, new_hi, next_val) = f(&st)?; if let Some(hi) = new_hi {
             st.loaded = false; sc.commit_ops(vec![WriteOp::Put { key: sk, value: le_u64(hi) }], Durability::Sync)
@@ -183,7 +187,7 @@ impl CatalogManager {
         pub async fn list_triggers_at(tid: TenantId, db: &str, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<Vec<TriggerSchema>> => self.list_in_db_at(tid, db, tx, as_of, encode_trigger_db_prefix, |t: &TriggerSchema| &t.name).await;
         pub async fn list_triggers_for_dml(tid: TenantId, db: &str, tbl: &str, tx: &Transaction) -> DbResult<Arc<Vec<TriggerSchema>>> => { let (ldb, lt) = (db.to_ascii_lowercase(), tbl.to_ascii_lowercase()); let ((base_ep, clsn), vis) = (self.engine.tenant_catalog_meta(tid), self.engine.visible_lsn()); let ck = CatKey::Trig(tid, ldb.clone(), lt.clone()); let (cache_ok, ep) = (tx.write_buffer.catalog_write_count() == 0 && vis >= clsn, self.cache_epoch(tid, &ck, base_ep)); if cache_ok && let Some((cep, CatVal::Trig(val))) = self.cache.get(&ck) && cep == ep { tx.observe_read_ts(vis); return Ok(val); } let db_opt = if ldb == DEFAULT_DATABASE { Some(default_db()) } else { tx.get_at(&self.scoped(tid), &encode_db_key(tid, &ldb), vis).await?.map(|b| dec_json(&b)).transpose()? }; let Some(d) = db_opt else { return Ok(Arc::new(Vec::new())); }; let tp = encode_trigger_table_prefix(tid, d.db_id, &lt); let mut out: Vec<TriggerSchema> = self.scan_pfx(tid, tx, &tp, vis).await?.into_iter().map(|(_, v)| dec_json(&v)).collect::<DbResult<_>>()?; out.sort_by(|a, b| a.name.cmp(&b.name)); let arc = Arc::new(out); let (ep2, clsn2) = self.engine.tenant_catalog_meta(tid); if cache_ok && self.cache_epoch(tid, &ck, ep2) == ep && self.engine.visible_lsn() >= clsn2 { self.cache.insert(ck, (ep, CatVal::Trig(arc.clone()))); } Ok(arc) };
         pub async fn get_auto_increment_persisted_hi_at(tid: TenantId, tbl_id: TableId, as_of: Lsn) -> DbResult<u64> => Ok(dec_u64(self.scoped(tid).get(&encode_seq_key(tid, tbl_id), as_of).await?, 0));
-        pub async fn show_next_auto_increment(tid: TenantId, table: TableId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<u64> => { if let Some(tx) = tx && let Some(hi) = Self::staged_sequence(tx, table)? { return Ok(hi.saturating_add(1)); } if as_of.is_none() && let Some(c) = self.auto_inc.get(&(tid, table)).map(|e| e.value().clone()) { let st = c.lock().await; if st.loaded { return Ok(st.next_val.unwrap_or(u64::MAX)); } } let at = as_of.unwrap_or_else(|| self.engine.visible_lsn()); Ok(self.get_auto_increment_persisted_hi_at(tid, table, at).await?.saturating_add(1)) };
+        pub async fn show_next_auto_increment(tid: TenantId, table: TableId, tx: Option<&Transaction>, as_of: Option<Lsn>) -> DbResult<u64> => { if let Some(tx) = tx && let Some(hi) = Self::staged_sequence(tx, table)? { return Ok(hi.saturating_add(1)); } if as_of.is_none() && let Some(c) = self.auto_inc.get(&(tid, table)).map(|e| e.value().clone()) { let st = c.lock().await; if st.loaded && st.epoch == self.engine.sequence_epoch() { return Ok(st.next_val.unwrap_or(u64::MAX)); } } let at = as_of.unwrap_or_else(|| self.engine.visible_lsn()); Ok(self.get_auto_increment_persisted_hi_at(tid, table, at).await?.saturating_add(1)) };
         pub async fn advance_reset_sequence(tx: &mut Transaction, lm: &LockManager, table: TableId, explicit: Option<u64>) -> DbResult<Option<u64>> => { let Some(hi) = Self::staged_sequence(tx, table)? else { return Ok(None); }; let v = match explicit { Some(n) => n, None => hi.checked_add(1).ok_or_else(|| DbError::DataOutOfRange("AUTO_INCREMENT sequence exhausted".into()))? }; if v > hi { tx.put_metadata_unchecked(lm, encode_seq_key(tx.tenant_id, table), le_u64(v)).await?; } Ok(Some(v)) };
         pub async fn next_auto_increment(tid: TenantId, tbl_id: TableId, explicit: Option<u64>) -> DbResult<u64> => self.update_auto_inc(tid, tbl_id, |st| { let (a, hi) = match explicit { Some(ev) => (ev, (ev > st.persisted_hi).then(|| ev.saturating_add(AUTO_INC_BLOCK))), None => { let n = st.next_val.ok_or_else(|| DbError::DataOutOfRange("AUTO_INCREMENT sequence exhausted".into()))?; (n, (n > st.persisted_hi).then(|| n.saturating_add(AUTO_INC_BLOCK - 1))) } }; let nv = match explicit { None => a.checked_add(1), Some(ev) => st.next_val.zip(ev.checked_add(1)).map(|(c, n)| c.max(n)) }; Ok((a, hi, nv)) }).await;
         pub async fn raise_auto_increment(tid: TenantId, tbl_id: TableId, min_next: u64) -> DbResult<u64> => self.update_auto_inc(tid, tbl_id, |st| { let eff = st.next_val.map(|c| c.max(min_next.max(1))); let need = eff.map_or(u64::MAX, |n| n.saturating_sub(1)); Ok((eff.unwrap_or(u64::MAX), (need > st.persisted_hi).then_some(need), eff)) }).await;

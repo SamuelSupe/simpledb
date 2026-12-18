@@ -217,6 +217,7 @@ impl Cluster {
             .iter()
             .map(|(d, _, _)| {
                 let ticket = Ticket {
+                    sealing: s.sealing,
                     first,
                     count: d.count,
                     first_id: if d.ids == 0 { 0 } else { first_id },

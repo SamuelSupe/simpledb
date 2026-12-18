@@ -147,6 +147,13 @@ macro_rules! define_storage_engine {
         }
     };
 }
+/// The snapshot guard held by an interactive transaction can outlive several HTTP requests.
+#[derive(Clone)]
+pub struct TransactionPin(pub Arc<dyn std::any::Any + Send + Sync>);
+impl std::fmt::Debug for TransactionPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("TransactionPin") }
+}
+tokio::task_local! { pub static COMMIT_PIN: TransactionPin; }
 define_storage_engine! {
     ro {
         commit_batch(_tid: Tid, _ops: Vec<WriteOp>, _dur: Durability) -> Lsn; advance_lsn_at_least(_min: Lsn) -> Lsn;
@@ -155,6 +162,9 @@ define_storage_engine! {
         flush_memtable() -> (); compact_now(_safe_gc_ts: Lsn) -> ();
     }
     sync_def {
+        transaction_pin() -> Option<TransactionPin> = None;
+        sequence_epoch() -> Option<u64> = None;
+        direct_cell_rows() -> bool = false;
         readable_lsn() -> Option<Lsn> = None; check_readable_snapshot() -> R<()> = Ok(());
         cluster_meta_lsn() -> Lsn = 0; min_retained_gc_ts() -> Lsn = 0;
         set_snapshot_watermark(_provider: WatermarkFn) -> () = (); try_count_memtable_sorted(_keys: &[&[u8]], _ts: Lsn) -> Option<u64> = None;
@@ -170,6 +180,10 @@ define_storage_engine! {
         bump_copr_epoch() -> () = ();
     }
     rest {
+        /// A streaming producer executes on a separate Tokio task. Engines with
+        /// a request-bound snapshot must propagate its lifetime to that task.
+        async fn spawn_reader(&self, _ts: Lsn, reader: std::pin::Pin<Box<dyn std::future::Future<Output=()> + Send>>)
+            -> R<tokio::task::JoinHandle<()>> { Ok(tokio::spawn(reader)) }
         fn visible_lsn(&self) -> Lsn;
         fn durable_lsn(&self) -> Lsn { self.visible_lsn() }
         fn writer_epoch(&self) -> Epoch;

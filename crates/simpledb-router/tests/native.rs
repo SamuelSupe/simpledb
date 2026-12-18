@@ -60,10 +60,28 @@ async fn check(c: &Cluster, v: &str) {
     .unwrap();
 }
 
+// The low-level coordinator test issues one particular prewrite and decision
+// without the SQL path's retry loop. Start each scenario after the preceding
+// round has actually been published, even on slow test disks.
+async fn after_publication(c: &Cluster) -> simpledb_server::native::Snapshot {
+    timeout(Duration::from_secs(25),async {
+        loop{
+            let mut ready=true;
+            for group in [2,3,4]{
+                ready &= matches!(c.read_group(group,DataRead::Progress).await,
+                    Ok(DataReply::Progress(_,f)) if f.closing.is_none() && f.protected_index>=f.last_business);
+            }
+            if ready && let Ok(s)=c.snapshot(0,None,false).await && !s.ticket.sealing {return s}
+            sleep(Duration::from_millis(40)).await;
+        }
+    }).await.unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "requires isolated MinIO"]
 async fn primary_recovery_before_and_after_decision_and_replay() {
-    let (root, s, mut nodes) = real_cluster(Mode::Balanced).await;
+    let (root, s, mut nodes) =
+        support::configured(Mode::Balanced, |s| s.dr.interval_ms = 850).await;
     let mut router = TxnRouter::new(nodes[&1].cluster.clone());
     let other = nodes[&2].cluster.clone();
     let snap = router.cluster.snapshot(0, None, false).await.unwrap();
@@ -108,6 +126,8 @@ async fn primary_recovery_before_and_after_decision_and_replay() {
         .await
         .unwrap();
     assert_eq!(old.verdict().unwrap().commit, None);
+    drop(snap);
+    let snap = after_publication(&other).await;
     router.config.async_commit = false;
     let writes = ops("committed");
     let p = router.plan(&snap, 1, 2, vec![1], &writes).unwrap();
@@ -133,7 +153,7 @@ async fn primary_recovery_before_and_after_decision_and_replay() {
     );
     let router = TxnRouter::new(other.clone());
     let r = Replay::new(1, "actor", "repeat", "/v1/query", "db", "", b"one");
-    let snapshot = other.snapshot(0, None, false).await.unwrap();
+    let snapshot = after_publication(&other).await;
     assert!(r.lookup(&router, &snapshot).await.unwrap().is_none());
     let owner = router.owner(r.bucket).await.unwrap();
     let write = BTreeMap::from([(owner, vec![r.mutation(b"original", 0)])]);
@@ -149,7 +169,7 @@ async fn primary_recovery_before_and_after_decision_and_replay() {
         .unwrap();
     assert_eq!(result.verdict, again.verdict);
     let alt = TxnRouter::new(nodes[&3].cluster.clone());
-    let snapshot = alt.cluster.snapshot(0, None, false).await.unwrap();
+    let snapshot = after_publication(&alt.cluster).await;
     assert_eq!(
         r.lookup(&alt, &snapshot).await.unwrap().unwrap().1,
         "original"

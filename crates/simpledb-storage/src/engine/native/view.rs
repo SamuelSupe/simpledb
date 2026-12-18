@@ -25,6 +25,7 @@ impl DataView {
 
 impl_storage_engine! {
     DataView,native,core,{
+        fn direct_cell_rows(&self) -> bool { true }
         fn writer_epoch(&self)->Epoch{self.core.state.read().2.writer_epoch}
         fn readable_lsn(&self)->Option<Lsn>{Some(self.limit)}
         async fn wait_for_lsn(&self,want:u64,_timeout:Duration)->R<Lsn>{self.ensure_visible(want)?;Ok(self.limit)}

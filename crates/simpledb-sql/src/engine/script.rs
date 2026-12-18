@@ -41,7 +41,7 @@ impl SqlEngine {
                     }
                 }
                 let rem = remaining_time(qos.deadline)?; opts.timeout_ms = Some((rem.as_millis() as u64).max(1)); let out = match replay {
-                    Some(out) => out, None => { let f = self.execute_plan_with_idem(tenant, opts.clone(), plan, &[], idem); Box::pin(f).await? }
+                    Some(out) => out, None => { let f = self.execute_plan_with_idem(tenant, opts.clone(), plan, &[], idem, sql); Box::pin(f).await? }
                 }; if out.executed_ddl { (opts.tx_id, output.executed_ddl) = (None, true); }
                 if let Some(db) = &out.new_database { opts.database.clone_from(db); output.new_database = Some(db.clone()); }
                 output.lsn = output.lsn.max(out.lsn); output.rows_affected = output.rows_affected.saturating_add(out.rows_affected);

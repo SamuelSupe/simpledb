@@ -30,6 +30,9 @@ pub struct Window {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ticket {
+    /// No new participants until every stream has durably closed the prior round.
+    /// Reads can proceed. S3 publication happens after this barrier.
+    pub sealing: bool,
     pub first: u64,
     pub count: u32,
     pub first_id: u64,

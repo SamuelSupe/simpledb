@@ -57,6 +57,21 @@ def_fns! {
 }
 #[derive(Clone)]
 pub struct PercolatorStorage(Arc<dyn StorageEngine>, Arc<CellLockTable>);
+// Native SQL uses the LSM timestamp directly. Convert only logical ROW
+// boundaries, never treat an index or a physical !commit_ts as a row key.
+fn native_row_bound(t: Tid, b: Tbl, key: &[u8]) -> R<B> {
+    use simpledb_common::codec as cd;
+    let p = sub_pfx(t, b, MVCC_SUBTAG_ROW);
+    let rows = cd::encode_table_row_prefix(t,b);
+    if key == p { return Ok(rows); }
+    if key == prefix_end_ok(&p)? { return prefix_end_ok(&rows); }
+    if key.len() <= 15 || key[..15] != p[..15] { return Err(E::WriterFenced); }
+    let (logical, rest) = cd::decode_bytes_ascending(&key[15..])?;
+    if !rest.is_empty() { return Err(E::WriterFenced); }
+    if logical.as_slice() == [MVCC_SUBTAG_ROW + 1] { return prefix_end_ok(&rows); }
+    let pk = logical.strip_prefix(&[MVCC_SUBTAG_ROW]).ok_or(E::WriterFenced)?;
+    Ok(cd::encode_row_key_from_pk_bytes(t,b,pk))
+}
 impl PercolatorStorage {
     def_fns! {
         pub fn new(engine: Arc<dyn StorageEngine>) -> Self {
@@ -178,6 +193,12 @@ impl PercolatorStorage {
         /// keys up front in one read barrier + one shard guard, resolves write records, and batches `CF_DEFAULT` fetches.
         pub async fn mvcc_multi_get(&self, t: Tid, b: Tbl, lks: &[B], ts: u64) -> R<Vec<Option<B>>> {
             ret_if!(lks.is_empty(), Ok(Vec::new()));
+            if self.0.direct_cell_rows() {
+                let keys = lks.iter().map(|k| k.strip_prefix(&[MVCC_SUBTAG_ROW])
+                    .map(|pk| simpledb_common::codec::encode_row_key_from_pk_bytes(t,b,pk))
+                    .ok_or(E::WriterFenced)).collect::<R<Vec<_>>>()?;
+                return self.0.multi_get_raw(&keys, ts.min(self.0.visible_lsn())).await;
+            }
             when!(let Some(l) = self.1.record_read_and_check_locks_batch(t, b, lks, ts) => return Err(locked_err(&l)));
             let sc = self.sc(t);
             let mut slots: Vec<Option<Result<B, u64>>> = Vec::with_capacity(lks.len());
@@ -306,11 +327,42 @@ impl PercolatorStorage {
         }
         res
     }
+    /// Estimates and split points must use the same physical keyspace as the scanner.
+    pub fn approx_row_entries(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8]) -> R<u64> {
+        if self.0.direct_cell_rows() {
+            let (s, e) = (native_row_bound(t, b, swk)?, native_row_bound(t, b, ewk)?);
+            Ok(self.0.approx_range_entries(&s, &e))
+        } else {
+            Ok(self.0.approx_range_entries(swk, ewk))
+        }
+    }
+
+    pub async fn split_row_ranges(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], parts: usize) -> R<Vec<(B, B)>> {
+        if !self.0.direct_cell_rows() || parts <= 1 || swk >= ewk {
+            return Ok(self.split_mvcc_write_ranges(swk, ewk, parts).await);
+        }
+        let (s, e) = (native_row_bound(t, b, swk)?, native_row_bound(t, b, ewk)?);
+        let prefix = simpledb_common::codec::encode_table_row_prefix(t, b);
+        let keys = self.0.sample_range_boundaries(&s, &e, parts.saturating_mul(4)).await;
+        let mut splits = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(pk) = key.strip_prefix(prefix.as_ref()) else { continue };
+            let mut logical = Vec::with_capacity(pk.len() + 1);
+            logical.push(MVCC_SUBTAG_ROW);
+            logical.extend_from_slice(pk);
+            let split = wk_pfx(t, b, &logical);
+            if swk < split.as_ref() && split.as_ref() < ewk {
+                splits.push(split);
+            }
+        }
+        Ok(Self::disjoint_ranges(swk, ewk, parts, splits))
+    }
+
     /// Stage 1: Partition an MVCC write-key range `[swk, ewk)` into up to `parts` strictly disjoint
     /// sub-ranges aligned to **logical-key prefixes** (stripping the trailing 8-byte `!commit_ts`)
     /// so all MVCC versions of any row always land in the exact same worker with zero duplicates.
     pub async fn split_mvcc_write_ranges(&self, swk: &[u8], ewk: &[u8], parts: usize) -> Vec<(B, B)> {
-        if parts <= 1 || swk >= ewk {
+        if parts <= 1 || swk >= ewk || self.0.direct_cell_rows() {
             return vec![(B::copy_from_slice(swk), B::copy_from_slice(ewk))];
         }
         let samples = self.0.sample_range_boundaries(swk, ewk, parts.saturating_mul(4)).await;
@@ -322,6 +374,9 @@ impl PercolatorStorage {
                 splits.push(B::copy_from_slice(pfx));
             }
         }
+        Self::disjoint_ranges(swk, ewk, parts, splits)
+    }
+    fn disjoint_ranges(swk: &[u8], ewk: &[u8], parts: usize, mut splits: Vec<B>) -> Vec<(B, B)> {
         splits.sort();
         splits.dedup();
         if splits.is_empty() {
@@ -363,6 +418,12 @@ impl PercolatorStorage {
     pub async fn mvcc_visit_raw_values_opts<F: FnMut(&[u8]) -> R<bool> + Send>(
         &self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, check_locks: bool, opts: &crate::ScanOpts, mut f: F,
     ) -> R<()> {
+        if self.0.direct_cell_rows() {
+            let (s,e) = (native_row_bound(t,b,swk)?,native_row_bound(t,b,ewk)?);
+            return self.0.visit_raw_puts_seek_opts(&s,&e,ts.min(self.0.visible_lsn()),opts,&mut |_,v,_| {
+                Ok(if f(v)? { crate::VisitAction::Continue } else { crate::VisitAction::Stop })
+            }).await;
+        }
         if check_locks {
             when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
         }

@@ -498,7 +498,7 @@ fns! {
         // when supported, otherwise raw-byte prefilter + zero-copy MVCC value scan).
         if ov.is_empty() {
             const PARALLEL_THRESHOLD: u64 = 16_384;
-            let approx = engine.approx_range_entries(&sk, &ek);
+            let approx = perc.approx_row_entries(tid, schema.table_id, &sk, &ek)?;
             let vec_prog = crate::vec_batch::try_compile_vec_agg(schema, plan).map(Arc::new);
             let workers = if approx >= PARALLEL_THRESHOLD {
                 std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4)
@@ -506,7 +506,7 @@ fns! {
                 1
             };
             let ranges = if workers > 1 {
-                perc.split_mvcc_write_ranges(&sk, &ek, workers).await
+                perc.split_row_ranges(tid, schema.table_id, &sk, &ek, workers).await?
             } else {
                 vec![(sk.clone(), ek.clone())]
             };
@@ -698,7 +698,7 @@ async fn exec_partial_agg_subrange(
     }
 
     // Fast path 2 (Stage 2 + Stage 4): Vectorized `ColumnBatch` + CSE + InlineStr16 + SST ZoneMap + cache bypass!
-    let approx_entries = engine.approx_range_entries(sk, ek);
+    let approx_entries = perc.approx_row_entries(tid, schema.table_id, sk, ek)?;
     let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if let Some(prog) = vec_prog {
         let zps = crate::vec_batch::raw_preds_to_zone_preds(&prog.raw_preds.preds);

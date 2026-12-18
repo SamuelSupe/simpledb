@@ -963,7 +963,7 @@ where
             };
             let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let scan_opts = simpledb_storage::ScanOpts {
-                bypass_cache: engine.approx_range_entries(sk, ek) >= 32_768,
+                bypass_cache: perc.approx_row_entries(tid, schema.table_id, sk, ek)? >= 32_768,
                 zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
                 zonemap_blocks_skipped: Some(zm_counter.clone()),
             };
@@ -1370,11 +1370,11 @@ async fn exec_broadcast_hash_join(
 
     let (sk, ek) = comp_scan.write_key_bounds(tid, primary.table_id)?;
     let perc = PercolatorStorage::new(engine.clone());
-    let (workers, _extra) = if matches!(scan_spec.access, CellAccess::Full) && sk < ek && engine.approx_range_entries(&sk, &ek) >= PARALLEL_PROBE_THRESHOLD {
+    let (workers, _extra) = if matches!(scan_spec.access, CellAccess::Full) && sk < ek && perc.approx_row_entries(tid, primary.table_id, &sk, &ek)? >= PARALLEL_PROBE_THRESHOLD {
         scheduler::probe_workers()
     } else { (1, None) };
     let ranges = if workers > 1 {
-        let splits = perc.split_mvcc_write_ranges(&sk, &ek, workers).await;
+        let splits = perc.split_row_ranges(tid, primary.table_id, &sk, &ek, workers).await?;
         if splits.len() > 1 {
             perc.check_range_read_locks(tid, primary.table_id, &sk, &ek, read_ts).map_err(InputError::at(0))?;
             prof.scan_parallel_workers.fetch_add(splits.len() as u64, Ordering::Relaxed);
@@ -1474,14 +1474,26 @@ async fn exec_colocated_join(
         comp_left.write_key_bounds(tid, left_schema.table_id)?,
         comp_right.write_key_bounds(tid, right_schema.table_id)?,
     );
-    let (ln, rn) = (engine.approx_range_entries(&l_sk, &l_ek), engine.approx_range_entries(&r_sk, &r_ek));
+    let perc = PercolatorStorage::new(engine.clone());
+    let ln = perc.approx_row_entries(tid, left_schema.table_id, &l_sk, &l_ek)?;
+    let rn = perc.approx_row_entries(tid, right_schema.table_id, &r_sk, &r_ek)?;
+    // File bounds include unrelated rows when an SST spans several tables.
+    // A pushed exact membership test is applied before retaining build rows.
+    let weight = |n: u64, scan: &CellScanSpec| {
+        if scan.runtime_filters.iter().any(|f| matches!(f, RuntimeFilter::ExactI64{..} | RuntimeFilter::ExactStrBin{..})) {
+            n.div_ceil(4)
+        } else { n }
+    };
     let build_left = match kind {
-        CellJoinKind::Inner => ln < rn,
+        CellJoinKind::Inner => weight(ln, left_scan) < weight(rn, right_scan),
         CellJoinKind::Semi => ln < rn && !membership && inequalities_sql.is_empty() && residual_on_sql.is_none(),
         CellJoinKind::Right => true,
         CellJoinKind::Left | CellJoinKind::Anti => false,
     };
 
+    tracing::debug!(read_ts, left = left_schema.table_id, right = right_schema.table_id, ln, rn,
+        left_filters = left_scan.runtime_filters.len(), right_filters = right_scan.runtime_filters.len(),
+        build_left, "colocated join estimates");
     let (mut ht, mut right_has_null) = (JoinHashTable::with_capacity(0), false);
     let (b_schema, b_spec, b_comp, b_side, b_idx) = if build_left {
         (left_schema, left_scan, comp_left, 0usize, 0usize)
@@ -1489,7 +1501,7 @@ async fn exec_colocated_join(
         (right_schema, right_scan, &comp_right, 1usize, 1usize)
     };
     stream_scan_range(engine, b_schema, tid, read_ts, b_spec, b_comp, None, true, b_idx, budget, prof, |row, b| {
-        if fused_agg.is_none() || kind == CellJoinKind::Semi { charge_join_row(b, &row)?; } else { b.charge_row(&row)?; }
+        charge_join_row(b, &row)?;
         let h = mk.hash(&row, b_side)?;
         if !build_left && membership && h.is_none() {
             right_has_null = true;

@@ -58,6 +58,7 @@ pub enum Action {
     Close(crate::backup::Cut),
     Seal(crate::backup::Cut),
     Retire(ObjectVersion),
+    Stage(gate::Barrier, Vec<WriteOp>),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
@@ -344,31 +345,8 @@ impl DataMachine {
                 let result = self.transaction(state, core, at, *step)?;
                 return Ok(ResultData::Transaction(Box::new(result)));
             }
-            Action::Fence(b, d) => {
-                if d.is_none() && state.transactions.blocks(&b.operation) {
-                    return Err(E::ServerBusy("unresolved transaction at barrier".into()));
-                }
-                if d.is_none()
-                    && let gate::Operation::Garbage { through } = &b.operation
-                    && core
-                        .lock_table
-                        .min_active_lock_start_ts()
-                        .is_some_and(|ts| ts <= *through)
-                {
-                    return Err(E::ServerBusy(
-                        "safe point blocked by unresolved locks".into(),
-                    ));
-                }
-                if cur.closing.is_some() {
-                    return Err(E::ServerBusy("round closing".into()));
-                }
-                let witness = state.gates.apply(self.meta, cur, at, b, d)?;
-                if witness.position == at {
-                    cur.last_business = at.index;
-                }
-                core.atoms[A_GC_SP].store(cur.gc, REL);
-                return Ok(ResultData::Witness(witness));
-            }
+            Action::Stage(b, rows) => return self.fence(state, core, at, b, None, rows),
+            Action::Fence(b, d) => return self.fence(state, core, at, b, d, vec![]),
             Action::Batch(b) => {
                 let command = bincode::serialize(&b).map_err(int_err)?;
                 let digest = sum(&command);

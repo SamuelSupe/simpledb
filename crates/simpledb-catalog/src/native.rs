@@ -105,6 +105,7 @@ pub enum MetaQuery {
     Recovery,
     Object(String),
     Bucket(u16),
+    Buckets,
     Admission(admission::Query),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,6 +114,7 @@ pub enum MetaReply {
     Recovery(Box<Recovery>),
     Object(Option<ObjectState>),
     Owner(u64),
+    Buckets(Vec<u64>),
     Pending,
     Admission(Box<admission::Reply>),
 }
@@ -132,6 +134,7 @@ impl Image {
                 &self.recovery,
                 q,
             )?))),
+            MetaQuery::Buckets => Ok(MetaReply::Buckets(self.buckets.clone())),
             MetaQuery::Bucket(b) => Ok(MetaReply::Owner(
                 *self
                     .buckets
@@ -220,7 +223,10 @@ impl MetaMachine {
                     .map(|(id, g)| (*id, g.group.uuid))
                     .collect();
                 let schema = if a.current.is_some_and(|id| {
-                    matches!(a.jobs[&id].change, admission::Change::Schema { .. })
+                    matches!(
+                        a.jobs[&id].change,
+                        admission::Change::Schema { .. } | admission::Change::Rewrite { .. }
+                    )
                 }) {
                     a.schema.checked_add(1).ok_or(DbError::WriterFenced)?
                 } else {

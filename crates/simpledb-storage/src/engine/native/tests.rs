@@ -230,3 +230,56 @@ async fn persisted_reader_survives_restart_and_reserves_space_for_an_odd_commit(
     copy.check_write(proof.next_commit(floor).unwrap()).unwrap();
     assert!(copy.check_write(4999).is_err());
 }
+
+#[tokio::test]
+async fn cell_range_estimates_and_workers_use_visible_row_keyspace() {
+    use simpledb_common::codec as cd;
+    let s = spec(Mode::Balanced);
+    let m = machine(
+        &s,
+        Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap(),
+    )
+    .await;
+    init(&s, &m).await;
+    for n in 1..=2 {
+        let mut b = batch(n);
+        b.writes = (0..33u32)
+            .map(|i| WriteOp::Put {
+                key: cd::encode_row_key_from_pk_bytes(1, 9, &i.to_be_bytes()),
+                value: B::from(vec![i as u8, n as u8]),
+            })
+            .collect();
+        step(&m, n + 2, Action::Batch(b)).await.unwrap();
+    }
+    let scan = crate::PercolatorStorage::new(Arc::new(m.view()));
+    let prefix = |table| cd::encode_mvcc_write_subtag_prefix(1, table, cd::MVCC_SUBTAG_ROW);
+    let count = |p: &B| scan.approx_row_entries(1, 9, p, &cd::prefix_end(p).unwrap());
+    assert!(count(&prefix(9)).unwrap() >= 33);
+    let other = prefix(8);
+    assert_eq!(
+        scan.approx_row_entries(1, 8, &other, &cd::prefix_end(&other).unwrap())
+            .unwrap(),
+        0
+    );
+    let p = prefix(9);
+    let e = cd::prefix_end(&p).unwrap();
+    let splits = scan.split_row_ranges(1, 9, &p, &e, 4).await.unwrap();
+    assert!(splits.len() > 1);
+    for version in 1..=2 {
+        let mut rows = vec![];
+        for (lo, hi) in &splits {
+            scan.mvcc_visit_raw_values(1, 9, lo, hi, 100 + version, false, |row| {
+                rows.push(row.to_vec());
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            rows,
+            (0..33u8)
+                .map(|i| vec![i, version as u8])
+                .collect::<Vec<_>>()
+        );
+    }
+}

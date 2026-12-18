@@ -21,6 +21,11 @@ pub enum Change {
         retain_ms: u64,
     },
     Revoke(Uuid),
+    Rewrite {
+        expected: u64,
+        definitions: Definitions,
+        plan: simpledb_storage::engine::native::gate::Rewrite,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -83,6 +88,7 @@ pub enum Reply {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Summary {
+    pub sealing: bool,
     pub guard: ClockGuard,
     pub latest: Option<Window>,
     pub next: u64,
@@ -247,6 +253,7 @@ impl Admission {
     pub(super) fn query(&self, dir: &Directory, r: &Recovery, q: &Query) -> DbResult<Reply> {
         Ok(match q {
             Query::Clock => Reply::Clock(Summary {
+                sealing: r.closing.as_ref().is_some_and(|c| c.seals.is_empty()),
                 guard: guard(r)?,
                 latest: self.clock.latest,
                 next: self.clock.next,
@@ -384,6 +391,35 @@ impl Admission {
                     return Err(busy());
                 }
                 let operation = match &change {
+                    Change::Rewrite {
+                        expected,
+                        definitions,
+                        plan,
+                    } => {
+                        if *expected != self.schema
+                            || *expected == u64::MAX
+                            || definitions.0.is_empty()
+                            || plan.parts.is_empty()
+                            || plan.tenant == 0
+                            || plan.start <= self.gc
+                            || plan.commit <= plan.start
+                            || plan.commit & 1 == 0
+                            || plan.commit >= self.clock.next
+                            || plan.commit >= r.limits.timestamp
+                            || plan
+                                .parts
+                                .keys()
+                                .any(|id| *id == META || !dir.placements.contains_key(id))
+                        {
+                            return Err(DbError::WriterFenced);
+                        }
+                        Operation::Rewrite {
+                            before: *expected,
+                            digest: Sha256::digest(bincode::serialize(definitions).map_err(bad)?)
+                                .into(),
+                            plan: plan.clone(),
+                        }
+                    }
                     Change::Schema {
                         expected,
                         definitions,
@@ -513,7 +549,8 @@ impl Admission {
                         }
                     }
                     match &j.change {
-                        Change::Schema { definitions, .. } => {
+                        Change::Schema { definitions, .. }
+                        | Change::Rewrite { definitions, .. } => {
                             self.schema += 1;
                             let values = if d.commit {
                                 definitions.clone()

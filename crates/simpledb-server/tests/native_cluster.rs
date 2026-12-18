@@ -50,8 +50,10 @@ async fn meta_quorum_remote_discovery_failover_and_missing_disk() {
     let id = leader.status().peer;
     leader.checkpoint().await.unwrap();
     servers.remove(&id).unwrap().shutdown().await;
+    assert!(leader.purge_log_files().is_err());
     assert_eq!(view, discover(&servers[&4]).await);
     let again = isolated(config(&spec, &root, id, false)).await.unwrap();
+    assert!(leader.status().fault.is_some());
     assert_eq!(view, discover(&again).await);
     let info = native::inspect(&servers[&4].cluster.net, id).await.unwrap();
     assert_eq!(info.identity, view.identity);
@@ -403,5 +405,96 @@ async fn s3_windows_protection_schema_and_election() {
     .unwrap();
     assert!(t.first >= last.next);
     assert_eq!(t.schema, 2);
+    teardown(root, nodes).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "requires isolated MinIO"]
+async fn s3_schema_redo_requires_every_participant_and_survives_coordinator_exit() {
+    use native::{DataRead, DataReply};
+    use simpledb_catalog::native::admission::{Change, Definitions};
+    use simpledb_common::{codec, native::Mode};
+    use simpledb_storage::{
+        WriteOp,
+        engine::native::{Action, gate::Rewrite},
+    };
+    let (root, s, mut nodes) = real_cluster(Mode::Balanced).await;
+    let origin = nodes[&1].cluster.clone();
+    let replacement = nodes[&2].cluster.clone();
+    let key = codec::encode_row_key_from_pk_bytes(1, 77, b"row");
+    let rows = vec![WriteOp::Put {
+        key: key.clone(),
+        value: "new".into(),
+    }];
+    let digest = Rewrite::digest(&rows).unwrap();
+    for commit in [false, true] {
+        let snapshot = origin.snapshot(0, None, false).await.unwrap();
+        let id = Uuid::new_v4();
+        let change = Change::Rewrite {
+            expected: snapshot.ticket.schema,
+            definitions: Definitions([(77, Some(vec![2]))].into()),
+            plan: Rewrite {
+                tenant: 1,
+                start: snapshot.ts,
+                commit: snapshot.ticket.guard.next_commit(snapshot.ts).unwrap(),
+                parts: [(2, digest), (3, digest)].into(),
+            },
+        };
+        let job = origin.begin_change(id, change).await.unwrap();
+        assert!(
+            origin
+                .write_group(
+                    2,
+                    Action::Stage(
+                        job.barrier.clone(),
+                        vec![WriteOp::Delete { key: key.clone() }]
+                    )
+                )
+                .await
+                .is_err()
+        );
+        origin
+            .write_group(2, Action::Stage(job.barrier.clone(), rows.clone()))
+            .await
+            .unwrap();
+        assert!(origin.finish_change(id, true).await.is_err());
+        assert!(origin.read_barrier(2, &snapshot, vec![]).await.is_err());
+        if commit {
+            origin
+                .write_group(3, Action::Stage(job.barrier.clone(), rows.clone()))
+                .await
+                .unwrap();
+            nodes.remove(&1).unwrap().shutdown().await;
+        }
+        timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(j) = replacement.finish_change(id, commit).await {
+                    assert!(j.final_at.is_some());
+                    break;
+                }
+                sleep(Duration::from_millis(120)).await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(replacement.finish_change(id, !commit).await.is_err());
+        for g in [2, 3] {
+            let DataReply::Point(row) = replacement
+                .read_group(
+                    g,
+                    DataRead::Point {
+                        key: key.clone(),
+                        ts: None,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(row.map(|(_, b)| b), commit.then(|| "new".into()));
+        }
+    }
+    drop((origin, replacement, s));
     teardown(root, nodes).await;
 }

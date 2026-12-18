@@ -36,7 +36,7 @@ enum Event {
 }
 
 struct Endpoint {
-    journal: Journal,
+    journal: Weak<Journal>,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
     inbound: Arc<Semaphore>,
@@ -142,8 +142,11 @@ impl Peer {
         let (tx, rx) = mpsc::channel(settings.queue);
         let (view, status) = watch::channel(Status::default());
         let (done, stopped) = watch::channel(false);
+        // A retained routing or monitoring handle must not keep the old
+        // engine's exclusive file lock after shutdown has acknowledged.
+        let journal = Arc::new(node.store().journal.clone());
         let inner = Arc::new(Endpoint {
-            journal: node.store().journal.clone(),
+            journal: Arc::downgrade(&journal),
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
             status,
@@ -177,6 +180,7 @@ impl Peer {
             }
             driver.cancel();
             drop(driver);
+            drop(journal);
             let _ = done.send(true);
         });
         Ok(Self(inner))
@@ -283,7 +287,11 @@ impl Peer {
         self.call(Action::Checkpoint).await.map(|r| r.position)
     }
     pub fn purge_log_files(&self) -> DbResult<Vec<u64>> {
-        self.0.journal.purge()
+        self.0
+            .journal
+            .upgrade()
+            .ok_or_else(|| busy("peer is stopped"))?
+            .purge()
     }
     pub async fn log_range(&self, from: u64, through: u64) -> DbResult<Vec<crate::Record>> {
         let status = self.status();
@@ -294,7 +302,11 @@ impl Peer {
         {
             return Err(busy("requested archive range is not available"));
         }
-        let journal = self.0.journal.clone();
+        let journal = self
+            .0
+            .journal
+            .upgrade()
+            .ok_or_else(|| busy("peer is stopped"))?;
         tokio::task::spawn_blocking(move || journal.range(status.group, from, through))
             .await
             .map_err(fault)?

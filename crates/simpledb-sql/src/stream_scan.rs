@@ -173,7 +173,8 @@ pub(crate) async fn try_start_stream_select(
     let timeout = Duration::from_millis([opts.timeout_ms, plan.0.max_execution_time_ms].into_iter().flatten().filter(|&m| m > 0).fold(tenant.quota.max_query_timeout_ms.clamp(1, 86_400_000), u64::min));
     let (tx, mut rx) = mpsc::channel::<DbResult<StreamBatch>>(STREAM_CHANNEL_CAP);
     let (eng_c, txn_c, cat_c, ten_c, tmem_c, tenant_c, eff_db_c) = (eng.clone(), txn.clone(), cat.clone(), ten.clone(), tmem.clone(), tenant.clone(), eff_db.into_owned());
-    let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect(); let driver = tokio::spawn(async move {
+    let visible_indices: Vec<usize> = schema.visible_columns().into_iter().map(|(i, _)| i).collect();
+    let driver = eng.spawn_reader(snap_lsn, Box::pin(async move {
         let _snap_pin = snap_pin; let tmem_counter = tmem_c.counter_for(tenant_c.tenant_id);
         let (max_q_mem, max_t_mem) = (tenant_c.quota.max_query_memory_bytes.max(64 << 10), tenant_c.quota.max_tenant_memory_bytes.max(64 << 10));
         let global_budget = tmem_c.global_budget();
@@ -238,6 +239,6 @@ pub(crate) async fn try_start_stream_select(
             if !batch.is_empty() { let _ = tx.send(Ok(pack_batch(batch)?)).await; }
             Ok(())
         }).await; if let Err(e) = run { let _ = tx.send(Err(e)).await; }
-    }); let first_batch = match rx.recv().await { Some(Ok(b)) => Some(b), Some(Err(e)) => { driver.abort(); return Err(e); } None => None };
+    })).await?; let first_batch = match rx.recv().await { Some(Ok(b)) => Some(b), Some(Err(e)) => { driver.abort(); return Err(e); } None => None };
     Ok(Some(StreamSelectHandle { columns, lsn: snap_lsn, first_batch, rx, driver }))
 }

@@ -27,6 +27,7 @@ struct Slot {
     upload: Mutex<Option<simpledb_storage::backup::Piece>>,
 }
 pub(super) struct Data {
+    pub(super) queries: Arc<simpledb_sql::qos::TenantMemRegistry>,
     pool: OnceCell<Pool>,
     slots: RwLock<BTreeMap<u64, Arc<Slot>>>,
     cache: TieredCache,
@@ -35,6 +36,11 @@ pub(super) struct Data {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataRead {
+    Compute {
+        access: Access,
+        context: Bytes,
+        request: Bytes,
+    },
     Capture,
     Archive {
         prior: simpledb_storage::backup::Piece,
@@ -46,6 +52,18 @@ pub enum DataRead {
     Resolve(Uuid),
     Transaction(Uuid),
     Unfinished,
+    Version {
+        access: Access,
+        key: Bytes,
+    },
+    Page {
+        access: Access,
+        start: Bytes,
+        end: Bytes,
+        rows: usize,
+        bytes: usize,
+        reverse: bool,
+    },
     Point {
         key: Bytes,
         ts: Option<u64>,
@@ -53,18 +71,22 @@ pub enum DataRead {
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub enum DataReply {
+    Computed(Bytes),
     Captured(simpledb_storage::backup::Piece),
     Progress(Position, Frontier),
-    Barrier(Position, Frontier),
+    Barrier(Position, Frontier, u64),
     Applied(ResultData),
     Resolution(Option<BatchResult>),
     Transaction(Option<Box<TxStatus>>),
     Unfinished(Vec<TxStatus>),
+    Version(Option<u64>),
+    Page(Vec<(Bytes, Bytes)>, bool),
     Point(Option<(u64, Bytes)>),
 }
 impl Data {
     pub fn new(store: ObjectStoreClient) -> DbResult<Self> {
         Ok(Self {
+            queries: simpledb_sql::qos::TenantMemRegistry::new(),
             pool: Default::default(),
             slots: Default::default(),
             cache: TieredCache::new(StorageConfig::default().block_cache_bytes, None),
@@ -115,6 +137,13 @@ impl Cluster {
         {
             slot.machine.check_write(b.timestamp)?;
         }
+        if let Action::Stage(b, _) | Action::Fence(b, None) = &action
+            && let simpledb_storage::engine::native::gate::Operation::Rewrite { plan, .. } =
+                &b.operation
+            && !slot.machine.has_barrier(b.job)
+        {
+            slot.machine.check_write(plan.commit)?;
+        }
         let incoming = match &action {
             Action::Transaction(s) => match &**s {
                 simpledb_storage::engine::native::transaction::Step::Start {
@@ -123,6 +152,7 @@ impl Cluster {
                 _ => None,
             },
             Action::Batch(b) if slot.machine.receipt(b.request).is_none() => Some(&b.writes),
+            Action::Stage(b, writes) if !slot.machine.has_barrier(b.job) => Some(writes),
             _ => None,
         };
         if let Some(ops) = incoming {
@@ -146,11 +176,21 @@ impl Cluster {
         if let Action::Transaction(step) = &mut action {
             slot.machine.validate_transaction(step).await?;
         }
+        let quiet = matches!(action, Action::Seal(_) | Action::Protect(_));
         let cmd = slot.machine.command(status.term, action);
         let receipt = peer.propose(encode(&cmd)?).await?;
-        Ok(DataReply::Applied(decode::<DbResult<ResultData>>(
-            &receipt.result,
-        )??))
+        let result = decode::<DbResult<ResultData>>(&receipt.result)??;
+        if quiet && slot.machine.needs_freeze() {
+            // The next round is not admitted yet. Freeze at this naturally
+            // drained boundary so steady prewrites cannot starve a flush.
+            let freeze = Action::Freeze {
+                through: slot.machine.cursor().visible_lsn,
+            };
+            let cmd = slot.machine.command(status.term, freeze);
+            let ack = peer.propose(encode(&cmd)?).await?;
+            decode::<DbResult<ResultData>>(&ack.result)??;
+        }
+        Ok(DataReply::Applied(result))
     }
     pub(super) async fn local_read(
         &self,
@@ -192,11 +232,21 @@ impl Cluster {
             if peer.status().term != at.term || !peer.status().is_leader() {
                 return Err(DbError::WriterFenced);
             }
-            return Ok(DataReply::Barrier(at, m.cursor()));
+            return Ok(DataReply::Barrier(at, m.cursor(), m.max_read()));
         }
         let machine = self.local_machine(id)?;
         let at = peer.read_index().await?;
         let reply = match q {
+            DataRead::Compute {
+                access,
+                context,
+                request,
+            } => {
+                machine.check_access(access)?;
+                let view = machine.view();
+                let out = self.compute(view, access, context, request).await?;
+                DataReply::Computed(out)
+            }
             DataRead::Archive { prior, owner, seal } => {
                 if machine.cursor().sealed.as_ref() != Some(seal)
                     || owner.identity != self.spec.identity
@@ -242,10 +292,53 @@ impl Cluster {
             }
             DataRead::Unfinished => DataReply::Unfinished(machine.unfinished()),
             DataRead::Resolve(key) => DataReply::Resolution(machine.receipt(*key)),
+            DataRead::Version { access, key } => {
+                machine.check_access(access)?;
+                let view = machine.view();
+                DataReply::Version(
+                    view.get_latest_commit_ts(key, access.ts.min(view.limit()))
+                        .await?,
+                )
+            }
+            DataRead::Page {
+                access,
+                start,
+                end,
+                rows,
+                bytes,
+                reverse,
+            } => {
+                machine.check_access(access)?;
+                let view = machine.view();
+                let ts = access.ts.min(view.limit());
+                let rows = (*rows).clamp(1, 8192);
+                let bytes = (*bytes).clamp(1, 4 << 20);
+                if *reverse {
+                    let mut entries = view
+                        .scan_raw_ordered(start, end, ts, Some(rows + 1), true)
+                        .await?;
+                    let mut used = 0usize;
+                    let n = entries
+                        .iter()
+                        .take(rows)
+                        .take_while(|(k, v)| {
+                            let first = used == 0;
+                            used = used.saturating_add(k.len() + v.len());
+                            first || used <= bytes
+                        })
+                        .count();
+                    let more = n < entries.len();
+                    entries.truncate(n);
+                    DataReply::Page(entries, more)
+                } else {
+                    let p = view.scan_raw_budgeted(start, end, ts, rows, bytes).await?;
+                    DataReply::Page(p.entries, p.has_more)
+                }
+            }
             DataRead::Point { key, ts } => {
                 let view = machine.view();
                 DataReply::Point(
-                    view.get_raw_with_ts(key, ts.unwrap_or(view.limit()))
+                    view.get_raw_with_ts(key, ts.unwrap_or(view.limit()).min(view.limit()))
                         .await?,
                 )
             }
@@ -262,6 +355,16 @@ impl Cluster {
         snap: &Snapshot,
         tables: Vec<u64>,
     ) -> DbResult<(Position, Frontier)> {
+        self.read_barrier_floor(id, snap, tables)
+            .await
+            .map(|(at, frontier, _)| (at, frontier))
+    }
+    pub async fn read_barrier_floor(
+        &self,
+        id: u64,
+        snap: &Snapshot,
+        tables: Vec<u64>,
+    ) -> DbResult<(Position, Frontier, u64)> {
         let access = Access {
             instance: snap.instance,
             ts: snap.ts,
@@ -271,7 +374,7 @@ impl Cluster {
             epoch: 1,
         };
         match self.read_group(id, DataRead::Barrier(access)).await? {
-            DataReply::Barrier(at, cur) => Ok((at, cur)),
+            DataReply::Barrier(at, cur, floor) => Ok((at, cur, floor)),
             _ => Err(crate::cor_err("missing read proof")),
         }
     }

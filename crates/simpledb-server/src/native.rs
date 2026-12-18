@@ -1,6 +1,7 @@
 //! Fused native cluster. Bootstrap and normal restart are separate operations.
 mod backup;
 mod clock;
+mod compute;
 mod cut;
 mod data;
 mod ddl;
@@ -41,6 +42,7 @@ pub struct Cluster {
     backup: backup::Backup,
     dispatch: rpc::Dispatch,
     clock: clock::Sequencer,
+    sql_ready: std::sync::atomic::AtomicBool,
 }
 pub struct Running {
     pub cluster: Arc<Cluster>,
@@ -125,6 +127,7 @@ impl Cluster {
             volume,
             dispatch: rpc::Dispatch::new(),
             clock: clock::Sequencer::new(),
+            sql_ready: Default::default(),
         }))
     }
 
@@ -205,6 +208,9 @@ pub async fn start_with_store(
     })
 }
 impl Running {
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.end.subscribe()
+    }
     pub async fn shutdown(mut self) {
         let _ = self.end.send(true);
         for task in self.tasks.drain(..) {

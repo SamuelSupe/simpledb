@@ -75,8 +75,13 @@ fn wrong() -> DbError {
 
 async fn remote(net: &Network, node: u64, cmd: &Call) -> DbResult<Reply> {
     let buf = encode(cmd)?;
+    let ttl = if matches!(cmd, Call::DataRead(_, DataRead::Compute { .. })) {
+        32
+    } else {
+        6
+    };
     let reply = net
-        .call(node, RPC, &buf, Duration::from_secs(6))
+        .call(node, RPC, &buf, Duration::from_secs(ttl))
         .await
         .map_err(|e| {
             if cmd.mutates() {
@@ -121,7 +126,7 @@ impl Cluster {
             node: self.net.local(),
             identity: self.spec.identity,
             groups,
-            sql_ready: false,
+            sql_ready: self.sql_ready.load(std::sync::atomic::Ordering::Acquire),
             recovery: if let Ok(MetaReply::Recovery(r)) = self.meta.query(&MetaQuery::Recovery) {
                 Some(*r)
             } else {
@@ -132,6 +137,10 @@ impl Cluster {
                 Ok(MetaReply::Directory(_))
             ),
         }
+    }
+    pub fn mark_sql_ready(&self, ready: bool) {
+        self.sql_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
     }
     async fn execute(&self, cmd: &Call) -> DbResult<Reply> {
         let _slot = self

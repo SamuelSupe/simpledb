@@ -111,6 +111,17 @@ async fn colocated_join_uses_filtered_build_size() {
     let mut tenant = TenantContext::default_tenant();
     tenant.quota.max_query_memory_bytes = 64 << 10;
     let budget = CellBudget::for_tenant(&tenant, Arc::new(AtomicU64::new(0)));
+    // Equal physical counts, but only the filtered side fits. The row limit
+    // must be applied to the retained build, not to all probe rows.
+    let mut asymmetric = spec.clone();
+    asymmetric.scan.filters.clear();
+    asymmetric.scan.runtime_filters.push(RuntimeFilter::ExactI64 { col_idx: 0, sorted_keys: vec![17] });
+    let CellStage::ColocatedJoin { right_scan, .. } = &mut asymmetric.stages[0] else { unreachable!() };
+    right_scan.filters.clear();
+    let small = CellBudget::for_tenant(&tenant, Arc::new(AtomicU64::new(0)));
+    let output = execute_cell_task(&engine, &schema, Some(&schema), 1, 20, asymmetric, small).await.unwrap();
+    let CellTaskOutput::Rows { rows, .. } = output else { panic!("expected joined rows") };
+    assert_eq!(rows, vec![vec![Datum::Int64(17), Datum::Int64(17)]]);
     let result = execute_cell_task(&engine, &schema, Some(&schema), 1, 20, spec, budget).await.unwrap();
     let CellTaskOutput::Rows { rows, .. } = result else { panic!("expected joined rows") };
     assert_eq!(rows, vec![vec![Datum::Int64(17), Datum::Int64(17)]]);

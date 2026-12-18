@@ -163,6 +163,14 @@ pub async fn verify_baseline(spec: Arc<ClusterSpec>) -> DbResult<VerifiedBase> {
 impl Cluster {
     /// Use the already sealed positions, not live captures taken at different times.
     pub async fn roll_base(&self) -> DbResult<Published> {
+        // Freeze only root publication. The data round is open throughout
+        // reconstruction. Otherwise a busy writer can starve every base CAS.
+        let _serial = self.backup.serial.lock().await;
+        if self.recovery().await?.closing.is_some() {
+            return Err(crate::busy_err(
+                "finish the active cut before rolling the base",
+            ));
+        }
         let p = self
             .backup
             .publisher
@@ -196,7 +204,6 @@ impl Cluster {
                 },
             );
         }
-        let _serial = self.backup.serial.lock().await;
         let r = self.recovery().await?;
         if r.closing.is_some() || r.active.as_ref() != Some(&rebuilt.proof()?) {
             return Err(DbError::WriterFenced);

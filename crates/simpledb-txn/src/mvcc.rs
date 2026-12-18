@@ -47,6 +47,7 @@ enum ConflictCheck {
 
 #[derive(Debug)]
 pub struct Transaction {
+    pub(crate) start_pin: Option<simpledb_storage::engine::TransactionPin>,
     pub tx_id: TxId, pub tenant_id: TenantId, pub owner_principal: String, pub read_ts: Lsn,
     pub isolation: IsolationLevel, pub read_only: bool, pub write_buffer: TxnWriteBuffer, pub named_savepoints: Vec<(String, usize)>,
     pub held_locks: HashMap<Bytes, LockMode>, pub lock_log: Vec<(Bytes, Option<LockMode>)>,
@@ -79,7 +80,7 @@ impl Transaction {
                 terminated: AtomicBool::new(false), kill_requested: AtomicBool::new(false),
             })
         }); Self {
-            tx_id, tenant_id, owner_principal, read_ts,
+            tx_id, tenant_id, owner_principal, read_ts, start_pin: None,
             isolation, read_only, write_buffer: TxnWriteBuffer::new(tx_id, spill_bytes, spill_dir), named_savepoints: Vec::new(),
             held_locks: HashMap::new(), lock_log: Vec::new(), explicit_locks: HashMap::new(), explicit_lock_log: Vec::new(), stmt_read_ts: None, max_read_lsn: AtomicU64::new(read_ts),
             created_at: now, last_active: now, terminated: false, lock_wait_timeout, commit_receipt_id: None, snap_shard, meta, auto_cleanup: None,

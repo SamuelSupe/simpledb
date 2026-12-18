@@ -403,7 +403,7 @@ fn extract_order_by_sql(q: &a::Query) -> DbResult<Vec<(String, bool, Option<bool
 }
 
 /// Entry point called by `dist_plan::plan_query` for complex queries touching partitioned tables.
-pub(crate) fn plan_relational_query(c: PlanCtx<'_>, q: &a::Query) -> DbResult<DistributedPlan> {
+pub fn plan_relational_query(c: (&str, &str, &GlobalCatalogCache), q: &a::Query) -> DbResult<DistributedPlan> {
     if !q.locks.is_empty() {
         return Err(unsup("FOR UPDATE / FOR SHARE is not supported in complex distributed queries"));
     }

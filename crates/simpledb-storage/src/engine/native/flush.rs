@@ -52,7 +52,10 @@ impl DataMachine {
     pub fn needs_freeze(&self) -> bool {
         let a = self.active.read();
         let g = a.core.state.read();
-        g.1.is_empty() && g.0.approx_size() >= a.core.cfg.memtable_size_bytes
+        g.1.is_empty()
+            && g.0.approx_size() >= a.core.cfg.memtable_size_bytes
+            && !a.state.transactions.busy()
+            && (self.mode != Mode::Strict || a.state.pending.is_empty())
     }
     pub fn has_frozen(&self) -> bool {
         !self.active.read().core.state.read().1.is_empty()

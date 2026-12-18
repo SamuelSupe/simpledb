@@ -19,13 +19,18 @@ impl Cluster {
             .admission_command(Command::Begin { job: id, change })
             .await?)
     }
-    async fn witnesses(&self, j: &Job) -> DbResult<BTreeMap<u64, Witness>> {
+    async fn witnesses(
+        &self,
+        j: &Job,
+        rows: &BTreeMap<u64, Vec<simpledb_storage::WriteOp>>,
+    ) -> DbResult<BTreeMap<u64, Witness>> {
         stream::iter(j.groups.keys().copied().collect::<Vec<_>>())
             .map(|g| async move {
-                match self
-                    .write_group(g, Action::Fence(j.barrier.clone(), j.decision.clone()))
-                    .await?
-                {
+                let action = match (j.decision.is_none(), rows.get(&g)) {
+                    (true, Some(ops)) => Action::Stage(j.barrier.clone(), ops.clone()),
+                    _ => Action::Fence(j.barrier.clone(), j.decision.clone()),
+                };
+                match self.write_group(g, action).await? {
                     ResultData::Witness(w) => Ok((g, w)),
                     _ => Err(crate::cor_err("wrong barrier response")),
                 }
@@ -35,6 +40,14 @@ impl Cluster {
             .await
     }
     pub async fn finish_change(&self, id: Uuid, commit: bool) -> DbResult<Job> {
+        self.finish_with_rows(id, commit, &Default::default()).await
+    }
+    pub async fn finish_with_rows(
+        &self,
+        id: Uuid,
+        commit: bool,
+        rows: &BTreeMap<u64, Vec<simpledb_storage::WriteOp>>,
+    ) -> DbResult<Job> {
         let mut j = job(self.admission_query(Query::Job(Some(id))).await?)?;
         if let Some(d) = &j.decision {
             if d.commit != commit {
@@ -42,7 +55,7 @@ impl Cluster {
             }
         } else {
             let prepared = if commit {
-                self.witnesses(&j).await?
+                self.witnesses(&j, rows).await?
             } else {
                 BTreeMap::new()
             };
@@ -58,7 +71,7 @@ impl Cluster {
             return Ok(j);
         }
         if j.finished.is_empty() {
-            let done = self.witnesses(&j).await?;
+            let done = self.witnesses(&j, &Default::default()).await?;
             self.admission_command(Command::Finish { job: id, done })
                 .await?;
         }
@@ -77,12 +90,19 @@ impl Cluster {
             else {
                 continue;
             };
-            if let Reply::Job(Some(j)) = *v
-                && let Err(e) = self
-                    .finish_change(j.barrier.job, j.decision.is_none_or(|d| d.commit))
-                    .await
-            {
-                tracing::debug!(job=%j.barrier.job,%e,"resuming catalog barrier");
+            if let Reply::Job(Some(j)) = *v {
+                // Lost coordinators may have staged only a subset. A timeout
+                // can request an M abort but can never override a decision.
+                let commit = j.decision.as_ref().map_or_else(
+                    || {
+                        !matches!(&j.change,Change::Rewrite{plan,..}
+                    if simpledb_common::now_unix_ms().saturating_sub(plan.commit>>18)>30_000)
+                    },
+                    |d| d.commit,
+                );
+                if let Err(e) = self.finish_change(j.barrier.job, commit).await {
+                    tracing::debug!(job=%j.barrier.job,%e,"resuming catalog barrier");
+                }
             }
         }
     }

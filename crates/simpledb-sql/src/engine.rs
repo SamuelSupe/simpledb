@@ -148,7 +148,16 @@ impl SharedPlanCache {
     }
 }
 
+/// Optional distributed execution at the authenticated statement boundary.
+/// Returning None delegates to the physical SQL executor on the same storage snapshot.
+#[async_trait::async_trait]
+pub trait DistributedQuery: Send + Sync {
+    async fn dispatch(&self, tenant: &TenantContext, opts: &QueryRequestOpts,
+        raw: &str, parsed: &ParsedSql, params: &[Datum], qos: QueryQos)
+        -> DbResult<Option<ExecutionOutput>>;
+}
 pub struct SqlEngine {
+    pub distributed: std::sync::OnceLock<Arc<dyn DistributedQuery>>,
     pub sessions: Arc<crate::session::Sessions>, cfg: (u64, usize, Duration), eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>,
     cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>,
     plans: SharedPlanCache, prep: DashMap<(TenantId, String, String), Arc<PreparedStmtEntry>>,
@@ -164,7 +173,7 @@ impl SqlEngine {
         let (id, wt) = (NEXT_ENGINE_ID.fetch_add(1, Relaxed), Duration::from_millis(lsn_wait_ms)); let cfg = (id, blob_inline, wt);
         let plans = shared_plans.unwrap_or_else(|| SharedPlanCache::new(64 << 20));
         let (prep, tmem, jobs) = (DashMap::new(), TenantMemRegistry::new_with_global_budget(global_budget), Arc::default());
-        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs })
+        Arc::new(Self { sessions, cfg, eng, txn, cat, ten, plans, prep, tmem, auto, jobs, distributed: Default::default() })
     }
     m_fns! { self; @a pub fn new(
         eng: Arc<dyn StorageEngine>, txn: Arc<TxnManager>, cat: Arc<CatalogManager>, ten: Arc<TenantRegistry>, blob_inline: usize, lsn_wait_ms: u64
@@ -279,7 +288,7 @@ impl SqlEngine {
         t: &TenantContext, opts: QueryRequestOpts, e: Arc<PreparedStmtEntry>, p: &[Datum], idem: OutIdem
     ) -> DbResult<ExecutionOutput> => {
         e.6.fetch_add(1, Relaxed); let o = QueryRequestOpts { database: e.1.clone(), ..opts };
-        self.execute_plan_with_idem(t, o, e.3.clone(), p, idem).await
+        self.execute_plan_with_idem(t, o, e.3.clone(), p, idem, &e.2).await
     }; @f pub async fn execute_create_index_online(t: &TenantContext, db: &str, sql: &str, a: bool)
         -> DbResult<ExecutionOutput> => self.execute_create_index_online_with_idem(t, db, sql, a, None, None).await;
     @f pub async fn execute_create_index_online_with_idem(
@@ -318,7 +327,7 @@ impl SqlEngine {
         self.with_session_to(t, sid, sto, async move {
             let plan = self.parse_cached(sql)?; match self.dispatch_prep(t, &opts.database, opts.as_of_lsn.is_some(), &plan, p)? {
                 Some(None) => Ok(self.empty_ok()), Some(Some((e, b))) => Box::pin(self.execute_prepared_entry_with_idem(t, opts, e, &b, idem)).await,
-                None => Box::pin(self.execute_plan_with_idem(t, opts, plan, p, idem)).await,
+                None => Box::pin(self.execute_plan_with_idem(t, opts, plan, p, idem, sql)).await,
             }
         }).await
     }; @f pub async fn draft_partitioned_table(t: &TenantContext, db: &str, name: &str, sql: &str) -> DbResult<TableSchema> => {
@@ -388,7 +397,7 @@ impl SqlEngine {
             _ => Ok(()),
         }
     }; @f async fn execute_plan_with_idem(
-        t: &TenantContext, opts: QueryRequestOpts, plan: Arc<CachedPlan>, p: &[Datum], idem: OutIdem
+        t: &TenantContext, opts: QueryRequestOpts, plan: Arc<CachedPlan>, p: &[Datum], idem: OutIdem, raw: &str
     ) -> DbResult<ExecutionOutput> => {
         let (mut opts, mut idem) = (opts, idem);
         let (sid, sto) = (opts.session_id.take(), clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms));
@@ -396,12 +405,20 @@ impl SqlEngine {
             let (e, txm, tid, db) = (&self.eng, &self.txn, t.tenant_id, opts.database.as_str());
             if let Some(m) = opts.min_lsn { e.wait_for_lsn(m, self.cfg.2).await?; }
             ret!(!check_single(&plan, SINGLE_ERR)? => Ok(self.empty_ok())); crate::dist_plan::check_parsed_not_internal_gidx(&plan.0)?;
-            ret!(err plan.0.partition_clause.is_some() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
+            ret!(err plan.0.partition_clause.is_some() && self.distributed.get().is_none() => E::Unsupported("PARTITION BY requires a distributed Router".into()));
             let is_mut = matches!(plan.1, Sk::Write | Sk::Ddl);
             let busy = "statement requires write admission \
                 (prepared statement changed concurrently) — retry request";
             ret!(err opts.require_read_only && is_mut => E::ServerBusy(busy.into())); if is_mut { self.check_writable(t)?; }
-            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms); if let Some(as_of) = opts.as_of_lsn {
+            let to = clamp_to(t, opts.timeout_ms, plan.0.max_execution_time_ms);
+            if let Some(dispatch) = self.distributed.get()
+                && (plan.0.partition_clause.is_some() || (plan.1 == Sk::ReadOnly && opts.tx_id.is_none()))
+            {
+                let qos = QueryQos::new_with_global(t, to, self.tmem.counter_for(tid), self.tmem.global_budget());
+                let result = dispatch.dispatch(t, &opts, raw, &plan.0, p, qos);
+                if let Some(output) = with_timeout(to, result).await? { return Ok(output); }
+            }
+            if let Some(as_of) = opts.as_of_lsn {
                 return Box::pin(async {
                     ret!(err plan.1 != Sk::ReadOnly => E::ReadOnly); let gc = || match e.min_retained_gc_ts() {
                         g if as_of < g => Err(E::Storage(format!(

@@ -1,4 +1,12 @@
 //! Native transaction routing. Membership changes never rehash existing keys.
+#[cfg(not(feature = "managed"))]
+mod catalog;
+#[cfg(not(feature = "managed"))]
+pub(crate) mod executor;
+#[cfg(not(feature = "managed"))]
+pub mod http;
+#[cfg(not(feature = "managed"))]
+mod store;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use simpledb_catalog::native::{MetaQuery, MetaReply};
@@ -90,16 +98,57 @@ impl TxnRouter {
         let c = self.cluster.clone();
         let p = p.clone();
         let id = p.id;
+        let deadline = tokio::time::Instant::now() + budget;
         // A network cancellation does not cancel a dispatched primary decision.
         let task = tokio::spawn(async move {
-            let v = c.commit_internal(&p, ops).await?;
-            let r = c.wait_for_decision(&v, budget).await?;
+            let v = match c.commit_internal(&p, ops).await {
+                Ok(v) => v,
+                Err(DbError::CommitOutcomeUnknown(_)) => {
+                    // A quorum can be changing leaders while the first status
+                    // probe runs. Only poll the same primary and the same plan.
+                    // Absence never authorizes a fresh transaction.
+                    let check = async {
+                        let mut backoff = Duration::from_millis(20);
+                        loop {
+                            match c.lookup_decision(p.primary, id).await {
+                                Ok(res) if res.verdict.plan == p => return Ok(res.verdict),
+                                Err(
+                                    DbError::ServerBusy(_)
+                                    | DbError::CommitOutcomeUnknown(_)
+                                    | DbError::WriterFenced,
+                                ) => {}
+                                _ => return Err(DbError::CommitOutcomeUnknown(id.to_string())),
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_millis(250));
+                        }
+                    };
+                    tokio::time::timeout_at(deadline, check)
+                        .await
+                        .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))??
+                }
+                Err(e) => return Err(e),
+            };
+            if p.protocol == Protocol::Async {
+                let (cluster, decision) = (c.clone(), v.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = cluster.complete_secondaries(&decision).await {
+                        tracing::debug!(%e, tx=%decision.plan.id, "secondary repair pending");
+                    }
+                });
+            }
+            let r = c
+                .wait_for_decision(
+                    &v,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await?;
             if v.commit.is_none() {
                 return Err(DbError::TransactionAborted(id.to_string()));
             }
             Ok(r)
         });
-        tokio::time::timeout(budget, task)
+        tokio::time::timeout_at(deadline, task)
             .await
             .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
             .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
