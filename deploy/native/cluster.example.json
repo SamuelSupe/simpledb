@@ -1,0 +1,59 @@
+{
+  "identity": {
+    "cluster_uuid": "f9c46142-c55f-4782-abc9-a0b96c3150a5",
+    "generation": 1
+  },
+  "bootstrap_id": "6f1ba80a-e557-487b-972a-efc3206ae827",
+  "dr": {
+    "root": "s3://simpledb/native-demo"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "store_id": "bc14ee6b-b495-418c-a5db-388018e30cd1",
+      "host": "db-1",
+      "zone": "zone-1",
+      "sql": "http://127.0.0.1:19001",
+      "internal": "http://127.0.0.1:19101"
+    },
+    {
+      "id": 2,
+      "store_id": "bc14ee6b-b495-418c-a5db-388018e30cd2",
+      "host": "db-2",
+      "zone": "zone-2",
+      "sql": "http://127.0.0.1:19002",
+      "internal": "http://127.0.0.1:19102"
+    },
+    {
+      "id": 3,
+      "store_id": "bc14ee6b-b495-418c-a5db-388018e30cd3",
+      "host": "db-3",
+      "zone": "zone-3",
+      "sql": "http://127.0.0.1:19003",
+      "internal": "http://127.0.0.1:19103"
+    }
+  ],
+  "meta": [
+    1,
+    2,
+    3
+  ],
+  "streams": {
+    "ls-0": [
+      1,
+      2,
+      3
+    ],
+    "ls-1": [
+      2,
+      3,
+      1
+    ],
+    "ls-2": [
+      3,
+      1,
+      2
+    ]
+  },
+  "default_cell": "ls-0"
+}

@@ -27,6 +27,7 @@ pub mod etcd;
 pub mod isolation;
 pub mod json_schema;
 pub mod jsonb;
+pub mod native;
 pub mod timestamp;
 pub mod types;
 pub use codec::{DATA_TAG_MVCC_DATA, DATA_TAG_MVCC_LOCK, DATA_TAG_MVCC_WRITE};

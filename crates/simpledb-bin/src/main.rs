@@ -73,6 +73,8 @@ def_enums! {
     enum EtcdModeArg { Full, LeaseOnly }
     #[derive(Subcommand, Debug)]
     enum ClusterCmd {
+        /// Verify a new Multi-Raft cluster manifest without opening a store or contacting peers.
+        ValidateNative { #[arg(long)] file: String },
         /// Offline validate a managed cluster spec JSON file.
         Validate { #[arg(long)] file: String },
         /// Apply a managed cluster spec atomically into etcd `_global/ha/spec`.
@@ -334,6 +336,10 @@ fn validate_router_args(a: &RouterArgs) -> Result<()> {
 
 async fn run_cluster_cmd(cmd: ClusterCmd) -> Result<()> {
     match cmd {
+        ClusterCmd::ValidateNative { file } => {
+            let manifest = simpledb_common::native::ClusterSpec::parse(&std::fs::read(file)?)?;
+            println!("{}", serde_json::to_string_pretty(&manifest.summary())?);
+        }
         ClusterCmd::Validate { file } => {
             let spec = ManagedClusterSpec::from_json_file(&file)?;
             let out = serde_json::json!({
