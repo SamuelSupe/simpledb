@@ -97,7 +97,7 @@ impl crate::DistributedRuntime {
         target: &Arc<crate::NodeTarget>,
         replica: bool,
         req: DistRpcReq,
-        _deadline: tokio::time::Instant,
+        deadline: tokio::time::Instant,
     ) -> DbResult<DistRpcResp> {
         let Some(local) = self.directory.fused.get() else {
             return self.rpc_url(&target.url, &req).await;
@@ -108,10 +108,36 @@ impl crate::DistributedRuntime {
             if matches!(proof, Ok(Some(_))) {
                 local.candidates.fetch_add(1, Ordering::Relaxed);
             }
-            if proof.is_err() {
-                local.rejected.fetch_add(1, Ordering::Relaxed);
+            if local.read.load(Ordering::Acquire) {
+                if proof.is_err() {
+                    local.rejected.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(p) = proof? {
+                    let _slot = local.slots.try_acquire().map_err(|_| {
+                        local.rejected.fetch_add(1, Ordering::Relaxed);
+                        crate::busy_err("local read capacity reached")
+                    })?;
+                    let _timer = self.directory.dispatch.start(
+                        crate::dispatch::classify(&req),
+                        "local",
+                        &target.url,
+                    );
+                    let selected = target.clone();
+                    return tokio::time::timeout_at(
+                        deadline,
+                        p.read(req, self.internal_token.clone(), move || {
+                            matches!(cell.local_route(&selected, replica), Ok(Some(_)))
+                        }),
+                    )
+                    .await
+                    .map_err(|_| crate::busy_err("local read deadline exceeded"))?;
+                }
             }
         }
-        self.rpc_url(&target.url, &req).await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::busy_err("read deadline exceeded before dispatch"));
+        }
+        self.rpc_url_timeout(&target.url, &req, remaining).await
     }
 }

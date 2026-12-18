@@ -63,6 +63,41 @@ simpledb cluster apply --file cluster.json --expected-revision "$revision" --ado
 4. 接管会核对放置、Manifest、活跃 SST 是否存在、未刷盘 WAL 的连续性和内容校验、写入代次与主认领。失败时保持停写，核对原因并恢复原始数据。不得通过删除元数据或更换前缀绕过检查。若响应丢失，先用 `cluster status` 和同配置的普通 `apply` 核实绑定是否已经生效。
 5. 只启动新版受管 DataNode 和 Router。对照最终写入边界、原业务唯一键、两台 Router 的跨分片读写和热备进度，验证后再开放流量。已接收新写入的部署不可直接切回旧快照。
 
+## 单进程受管 Server
+
+三台机器分别执行以下命令。集群必须已经完成存储绑定，节点 ID 和内部监听端口与受管配置一致。示例沿用部署环境中的 etcd 地址、前缀和对象存储凭证。客户端通过 8000 访问，节点复制和分片服务通过 8080 访问。不要对外发布内部端口。
+
+```sh
+simpledb server --managed-cluster prod --node-id "$POD_NAME" \
+  --coord-backend etcd --etcd-mode full --etcd-endpoints "$SIMPLEDB_ETCD_ENDPOINTS" \
+  --listen 0.0.0.0:8000 --advertise-url "http://$POD_IP:8000" \
+  --internal-listen 0.0.0.0:8080 --local-ops off
+```
+
+- 保留独立的 `router` 和 `data-node` 命令。已有独立 Cell 的三副本集群不能照此直接切换。新命令要求受管 Multi-LS 配置并隐含 `--distributed`，沿用单个 DataNode 的存储绑定、注册和动态放置。更换角色时先停止原进程，禁止重复注册。
+- `--listen` 和 `--advertise-url` 指向 Router。显式覆盖原节点环境里指向 8080 的 `SIMPLEDB_ADVERTISE_URL`。`--internal-listen` 对应节点 `origin`。需要认证时按原部署传入 `--auth-enabled` 和管理凭证。SQL 入口使用 `--tls-cert` 等参数，内部监听使用 `--internal-tls-cert`、`--internal-tls-key`、`--internal-tls-client-ca`。Router 上游和 WAL voter 的客户端证书分别用 `--tls-*` 与 `--voter-tls-*` 配置。
+- `--local-ops` 默认为 `off`。`read` 允许对已选中本机的 `Select`、`SelectKeys`、`PartialAgg` 和 `CellTask` 直接调用。普通表 HTTP、gRPC 扫描流、写入和事务决议继续走原路径。保留读偏好、快照、锁解析、访问控制、RPC 大小上限和持久化屏障。Router 和各 LS 共用进程 SQL 预算，查询及租户的默认配额不变。
+- 可传 `--local-ops read --local-ops-file /run/simpledb/ops`。按完整文件原子替换，每秒重读。值 `off` 或文件不可用、无效时，新分发改走网络。在途调用仍按原路径完成。启动参数为 `off` 时文件无法扩大权限。可通过 8000 的 `/v1/metrics` 检查 `simpledb_local_ops_enabled`、`simpledb_local_candidate_total`、`simpledb_local_inflight` 和 `simpledb_dispatch_total`。`path="local"` 才是实际本地调用，`node` 是受管配置节点数组的零起始序号。
+- 在 SQL 端口使用 `/v1/server/ready` 检查两个角色的联合就绪状态。Router 自身用 `/v1/ready`，节点内部用 `/v1/datanode/ready` 和 `/v1/datanode/health`。初次启动的默认 LS 未就绪时，内部角色仍可参与选主。维护时先摘除新会话，保留事务亲和，按上节命令将主分片迁给已追平的成员，再发 SIGTERM。建议预留至少 120 秒退出时间。排空超时要检查 WAL 和事务结果后再操作下一台。
+- 遇到问题先通过文件关闭直调，再把入口切回健康的独立 Router。逐台恢复旧的 `data-node` 命令，每一步都检查路由报告、可服务状态和冗余。角色切换无需清空数据或重建 etcd。
+
+### 验证本地读与持续负载
+
+以下命令在本地 OrbStack Ubuntu 中从仓库根目录执行，依赖下节的工具和构建产物。压测脚本使用隔离的三个 etcd 进程、一个 MinIO 实例和随机回环端口。仅 SF1 测试需要 Python 包 `duckdb==1.4.3` 及其 `tpch` 扩展。输出目录必须不存在。
+
+```sh
+bin="${CARGO_TARGET_DIR:-target}/release/simpledb"
+tests=crates/simpledb-bin/tests
+python3 "$tests/managed_ha_drill.py" --bin "$bin" --topology fused \
+  --local-ops read --late-start --scenario tso_pause local session cycles controller
+python3 "$tests/managed_local_bench.py" --bin "$bin" --topology fused \
+  --local-ops read --profile tpch-sf1 --output results/fused-read-sf1
+python3 "$tests/managed_local_bench.py" --bin "$bin" --topology fused \
+  --local-ops read --profile comparison --seconds 300 --output results/fused-read-oltp
+```
+
+各组保持相同 WAL 模式、机器资源、读偏好和配额。把最后两个命令中的部署参数依次换成 `--topology split2`、`--topology split3`、`--topology fused --local-ops off`，每组使用新目录。比较入口数、同进程部署及读直调的影响。`comparison` 先测均匀点查、本地主和远端主，再测同步单写和等比例混合读写。`--seconds` 指混合窗口长度。`oltp` 则按相同窗口分别测读、写和混合负载。缺省闭环，`--rate` 可指定全体线程总到达率。每组检查 `summary.json`、`metrics.jsonl`、`worker-*.jsonl`、`ledger-check.json` 和恢复后的 `recovered.json`。每条客户端记录依次为窗口、线程、序号、操作、入口、键、结果、相对发送时间和用时，后两项单位均为微秒。测试脚本本身不修改宿主机 cgroup，正式对比需为每对 Router 和 DataNode 或融合进程设置相同的节点资源限制。
+
 ## 复现故障演练
 
 原址重启时，上一个进程的 TSO 租约可能仍然有效。使用 etcd 选主的内嵌 TSO 在启动时保留 8 秒的重试窗口。遇到租约刚过期或已由另一台 Router 接管的情况，Router 重新发现主节点，避免向自身转发或抢占有效租约。

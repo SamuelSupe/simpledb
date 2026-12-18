@@ -1,10 +1,13 @@
 //! A read-only capability tied to an observed registration and a specific LS
 //! mount. No storage handle or general-purpose RPC executor leaves this crate.
 use super::{DataNodeState, LogStreamHost};
-use crate::internal_dist::wire::{DistReadOp, DistRpcReq};
-use crate::server::NodeRuntime;
+use crate::internal_dist::{
+    DistRpcWire, MAX_DIST_RPC_BYTES, bincode_decode_rpc, dispatch_read_wire, verify_internal_token,
+    wire::{DistReadOp, DistRpcReq, DistRpcResp},
+};
+use crate::{busy_err, int_err, server::NodeRuntime};
 use simpledb_common::{
-    NodeRole,
+    DbError, DbResult, GlobalMemoryBudget, NodeRole,
     cluster::{ManagedNodeRegistration, ShardHealth, derive_ls_url},
 };
 use std::{
@@ -78,12 +81,7 @@ impl LocalTarget {
     }
 
     pub fn matches(&self, url: &str, replica: bool) -> bool {
-        Instant::now() < self.expires
-            && self.url == url
-            && self.replica == replica
-            && self.node.strong_count() > 0
-            && self.host.strong_count() > 0
-            && self.runtime.strong_count() > 0
+        self.url == url && self.replica == replica
     }
 
     fn current(
@@ -116,5 +114,126 @@ impl LocalTarget {
                 && state.writable(self.term, self.epoch)
                 && !host.state.is_primary_fenced(rt)
         }
+    }
+
+    /// The JoinSet aborts the producer on timeout or dropped consumer. Never
+    /// detach a storage read just because a frontend stopped polling.
+    pub async fn read(
+        self,
+        req: DistRpcReq,
+        token: Option<String>,
+        still_selected: impl FnOnce() -> bool + Send + 'static,
+    ) -> DbResult<DistRpcResp> {
+        if !supported_read(&req) {
+            return Err(DbError::Unsupported("not a local read".into()));
+        }
+        let node = self.node.upgrade().ok_or_else(stale)?;
+        let handle = node.fg_runtime.clone();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn_on(
+            async move {
+                let host = self.host.upgrade().ok_or_else(stale)?;
+                let _guard = host.local_reads.try_read().map_err(|_| stale())?;
+                let rt = self.runtime.upgrade().ok_or_else(stale)?;
+                verify_internal_token(&host.state, token.as_deref())?;
+                let input = Charge::new(&node.mem_arbiter, checked_size(&req)?)?;
+                if Instant::now() >= self.expires
+                    || !still_selected()
+                    || !self.current(&node, &host, &rt)
+                {
+                    return Err(stale());
+                }
+                let out = dispatch_read_wire(&host.state, rt.clone(), req).await?;
+                drop(input);
+                // The validity deadline bounds admission, not an already admitted
+                // scan. A role/lease change during execution still discards its result.
+                if !self.current(&node, &host, &rt) {
+                    return Err(stale());
+                }
+                let result = match out {
+                    DistRpcWire::Resp(r) => r,
+                    DistRpcWire::PreEncodedOk(bytes) => {
+                        bincode_decode_rpc::<DbResult<DistRpcResp>>(&bytes)??
+                    }
+                };
+                let bytes = checked_size(&Ok::<_, DbError>(&result))?;
+                Ok::<_, DbError>((result, Charge::new(&node.mem_arbiter, bytes)?))
+            },
+            &handle,
+        );
+        let (result, _in_transit) = tasks
+            .join_next()
+            .await
+            .expect("one local read")
+            .map_err(int_err)??;
+        Ok(result)
+    }
+}
+
+fn stale() -> DbError {
+    busy_err("local read target changed")
+}
+
+fn checked_size<T: serde::Serialize>(value: &T) -> DbResult<u64> {
+    let bytes = bincode::serialized_size(value).map_err(int_err)?;
+    if bytes > MAX_DIST_RPC_BYTES {
+        return Err(DbError::QueryLimitExceeded(format!(
+            "local RPC exceeds {MAX_DIST_RPC_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+struct Charge(Arc<GlobalMemoryBudget>, u64);
+
+impl Charge {
+    fn new(budget: &Arc<GlobalMemoryBudget>, bytes: u64) -> DbResult<Self> {
+        if !budget.try_reserve_sql(bytes) {
+            return Err(DbError::QueryLimitExceeded(
+                "node SQL budget exhausted by local RPC".into(),
+            ));
+        }
+        Ok(Self(budget.clone(), bytes))
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.release_sql(self.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn retain_the_wire_size_limit_without_allocating_a_frame() {
+        let limit = MAX_DIST_RPC_BYTES as usize;
+        let value = Bytes::from(vec![0; limit - 8]);
+        assert_eq!(checked_size(&value).unwrap(), MAX_DIST_RPC_BYTES);
+        assert!(matches!(
+            checked_size(&(value, 1u8)),
+            Err(DbError::QueryLimitExceeded(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_returns_the_in_transit_budget() {
+        let budget = GlobalMemoryBudget::new(Some(64 << 20));
+        let capacity = budget.sql_qos_budget_bytes();
+        let b = budget.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _pending = Charge::new(&b, capacity).unwrap();
+            started.send(()).unwrap();
+            std::future::pending::<()>().await
+        });
+        ready.await.unwrap();
+        assert!(Charge::new(&budget, 1).is_err());
+        task.abort();
+        let _ = task.await;
+        assert_eq!(budget.sql_qos_in_use_bytes(), 0);
     }
 }

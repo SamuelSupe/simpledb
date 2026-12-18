@@ -37,6 +37,9 @@ class ManagedCluster(Cluster):
         super().__init__(root, args)
         self.fused = args.topology == "fused"
         self.paused = set()
+        self.ops_file = self.root / "local-ops" if "local" in args.scenario else None
+        if self.ops_file:
+            self.ops_file.write_text(args.local_ops)
         if args.topology != "split2":
             extra = port()
             while extra in self.cells + self.routers + self.etcd + self.peers:
@@ -117,6 +120,8 @@ class ManagedCluster(Cluster):
         p = self.cells[i]
         if self.fused:
             sql = self.routers[i]
+            if self.ops_file:
+                options = (*options, "--local-ops-file", self.ops_file)
             return self.spawn(p, [self.args.bin, "server", *self.command, "--node-id", name(i),
                                   "--listen", f"127.0.0.1:{sql}", "--advertise-url", url(sql),
                                   "--internal-listen", f"127.0.0.1:{p}",
@@ -809,6 +814,54 @@ class ManagedCluster(Cluster):
         self.write()
         log(leader_deletion="passed", old_term=before["term"], new_term=after["term"])
 
+    def local(self):
+        def switch(value, enabled):
+            tmp = self.ops_file.with_suffix(".tmp")
+            tmp.write_text(value)
+            tmp.replace(self.ops_file)
+            expected = 'simpledb_local_ops_enabled{op="read"} ' + str(int(enabled))
+            eventually(lambda: all(expected in call(p, "/v1/metrics") for p in self.routers))
+
+        def count(i):
+            return sum(int(v.split()[-1]) for v in call(self.routers[i], "/v1/metrics").splitlines()
+                       if v.startswith("simpledb_dispatch_total{") and 'path="local"' in v)
+
+        for p in self.routers:
+            eventually(lambda: call(p, "/v1/server/ready"))
+        sql = "SELECT id,v FROM route_probe WHERE id=1"
+        query(self.routers[0], "CREATE TABLE route_probe(id BIGINT PRIMARY KEY,v BIGINT) "
+              "PARTITION BY RANGE(id) (PARTITION p0 VALUES LESS THAN (100),"
+              "PARTITION p1 VALUES LESS THAN (200), PARTITION p2 VALUES LESS THAN (300))")
+        query(self.routers[0], "INSERT INTO route_probe VALUES(1,10),(101,20),(201,30)")
+        switch("off", False)
+        ref = query(self.routers[0], sql)
+        require(ref["rows"] == [[1,10]], ref)
+        def check(i, local):
+            before = count(i)
+            r = query(self.routers[i], sql)
+            require(r["rows"] == ref["rows"] and r["columns"] == ref["columns"], r)
+            require((count(i) > before) == local, (i, local, before, count(i)))
+        check(0, False)
+        if not self.healthy(True):
+            self.set_scheduler(True)
+            eventually(lambda: self.healthy(True))
+            self.set_scheduler(False)
+        switch("read", True)
+        check(0, True)
+        check(1, False)
+        self.handoff(stream(0), 1)
+        check(0, False)
+        check(1, True)
+        switch("invalid", False)
+        check(1, False)
+        self.handoff(stream(0), 0)
+        switch("read", True)
+        check(0, True)
+        for p in self.routers:
+            require(not any('path="local"' in line and 'op="write"' in line
+                            for line in call(p, "/v1/metrics").splitlines()), "unexpected local write")
+        log(local="passed", switches=4, handoffs=2)
+
     def traffic(self):
         expected = {k: v for k, v in self.rows}
         end = time.monotonic() + self.args.seconds
@@ -892,12 +945,14 @@ def main():
     parser.add_argument("--topology", choices=["split2", "split3", "fused"], default="split2")
     parser.add_argument("--local-ops", choices=["off", "read"], default="off")
     parser.add_argument("--wal", choices=["etcd_pending", "s3_sync"], default="etcd_pending")
-    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery", "tso_pause"], default=scenarios)
+    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery", "local", "tso_pause"], default=scenarios)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--faults", type=int, default=5)
     parser.add_argument("--logs", type=Path)
     args = parser.parse_args()
+    if "local" in args.scenario and (args.topology != "fused" or args.local_ops != "read"):
+        parser.error("local requires --topology fused --local-ops read")
     if args.topology != "fused" and args.local_ops != "off":
         parser.error("local operations require a fused server")
     if args.topology == "fused" and args.legacy_bin:

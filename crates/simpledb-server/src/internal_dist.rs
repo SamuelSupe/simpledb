@@ -756,8 +756,15 @@ afns! {
         }
     }
     async fn dispatch_rpc_wire(st: &AppState, req: DistRpcReq) -> DbResult<DistRpcWire> {
+        if matches!(req, DistRpcReq::PartialRead(..)) {
+            return dispatch_read_wire(st, st.current_runtime(), req).await;
+        }
+        Ok(DistRpcWire::Resp(dispatch_rpc(st, req).await?))
+    }
+    /// Both transports use this exact snapshot, including its GC pin and durability barrier.
+    pub(crate) async fn dispatch_read_wire(st: &AppState, rt: Arc<NodeRuntime>, req: DistRpcReq) -> DbResult<DistRpcWire> {
         if let DistRpcReq::PartialRead(tenant, db, rts, wait_ms, op) = req {
-            let rt = st.current_runtime(); let store = rt.sql.storage();
+            let store = rt.sql.storage();
             let _snap_pin = rt.sql.txn_manager().pin_read_snapshot();
             let _sr = rt.control.schema_gate.read().await;
             bail_if!(rt.role == NodeRole::Primary && st.is_primary_fenced(&rt), busy_err("primary fenced"));
@@ -780,7 +787,7 @@ afns! {
                 ReadOpOut::PreEncoded(b, _) => DistRpcWire::PreEncodedOk(b),
             });
         }
-        Ok(DistRpcWire::Resp(dispatch_rpc(st, req).await?))
+        Err(sem_err("expected a distributed read"))
     }
     async fn dispatch_rpc(st: &AppState, req: DistRpcReq) -> DbResult<DistRpcResp> {
         let rt = st.current_runtime(); let store = rt.sql.storage(); let perc = || PercolatorStorage::new(store.clone());

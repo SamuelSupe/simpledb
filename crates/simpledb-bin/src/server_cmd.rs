@@ -224,7 +224,6 @@ pub(super) async fn run(
     bg: Option<tokio::runtime::Handle>,
     sql: tokio::runtime::Handle,
 ) -> Result<()> {
-    ensure!(a.local_ops == LocalOps::Off, "local reads not enabled in this build");
     a.router.distributed = true;
     let node_args = a.node_args()?;
     let listener = std::net::TcpListener::bind(a.router.listen)?;
