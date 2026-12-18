@@ -315,10 +315,10 @@ impl EtcdMetadataBackend {
             when!(idemp => txn = txn.or_else([get_op(self.keys.ep()), get_op(self.keys.mh())]));
             let resp = self.txn(txn, ctx).await.map_err(Cpe::Other)?;
             if resp.succeeded() {
-                if let Some(dr) = self.dr_committer.get() && !dr.is_strict() {
-                    if let Err(e) = dr.commit_manifest_slot(m, &path, dig).await {
-                        tracing::warn!("async DR manifest commit slot failed for {} id {}: {e:?}", dr.ls_id, m.manifest_id);
-                    }
+                if let Some(dr) = self.dr_committer.get() && !dr.is_strict()
+                    && let Err(e) = dr.commit_manifest_slot(m, &path, dig).await
+                {
+                    tracing::warn!("async DR manifest commit slot failed for {} id {}: {e:?}", dr.ls_id, m.manifest_id);
                 }
                 *self.last_manifest_path.lock() = Some((m.manifest_id, path));
                 return Ok(resp.header().map_or(0, |h| h.revision() as u64));
@@ -332,6 +332,15 @@ impl EtcdMetadataBackend {
                 }
             }
             let _ = self.store.delete(&path).await; Err(Cpe::AlreadyExists)
+        }
+        // Fence markers and oversized segments bypass the pending-WAL archiver.
+        // On retry only the canonical object survived the etcd CAS.
+        async fn record_direct_wal(&self, entry: &Wref) {
+            if let Some(dr) = self.dr_committer.get() && !dr.is_strict()
+                && let Err(e) = dr.commit_wal_slot(std::slice::from_ref(entry), entry.writer_epoch, 0).await
+            {
+                tracing::warn!("async DR WAL commit slot failed for {} seq {}: {e:?}", dr.ls_id, entry.wal_seq);
+            }
         }
         async fn publish_wal_impl(&self, stamped: &Wref, ep: Epoch) -> Result<(), Cpe> {
             if let Some(dr) = self.dr_committer.get() && dr.is_strict() {
@@ -350,17 +359,27 @@ impl EtcdMetadataBackend {
                         let (_, existing) = parse_or_else(&probe);
                         if let Some((_, val)) = existing && let Ok(canon) = dec_json::<Wref>(&val) {
                             when!(canon.object_path != stamped.object_path => self.store.delete(&stamped.object_path).await.ok());
-                            ret_if!(wal_ref_matches(&canon, stamped, stamped.writer_epoch), Ok(()));
+                            if wal_ref_matches(&canon, stamped, stamped.writer_epoch) {
+                                self.record_direct_wal(&canon).await;
+                                return Ok(());
+                            }
                             return Err(Cpe::AlreadyExists);
                         }
                     }
                     return Err(Cpe::Other(E::CommitOutcomeUnknown(format!("etcd WAL publish outcome unknown at epoch {ep} seq {}: {err}", stamped.wal_seq))));
                 }
-            }; ret_if!(resp.succeeded(), Ok(()));
+            };
+            if resp.succeeded() {
+                self.record_direct_wal(stamped).await;
+                return Ok(());
+            }
             let (epoch, existing) = parse_or_else(&resp); if let Some((_, val)) = existing {
                 let canon: Wref = dec_json(&val).map_err(Cpe::Other)?;
                 when!(canon.object_path != stamped.object_path => self.store.delete(&stamped.object_path).await.ok());
-                ret_if!(epoch == ep && wal_ref_matches(&canon, stamped, stamped.writer_epoch), Ok(()));
+                if epoch == ep && wal_ref_matches(&canon, stamped, stamped.writer_epoch) {
+                    self.record_direct_wal(&canon).await;
+                    return Ok(());
+                }
             }
             Err(Cpe::AlreadyExists)
         }

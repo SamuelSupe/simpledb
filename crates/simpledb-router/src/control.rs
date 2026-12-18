@@ -305,12 +305,12 @@ impl RouterClock {
             }; let clock = mk_clock(bootstrap, cfg, ec.filter(|_| remote.is_none()).map(|e| (e, url)), client_tls);
             if let Some(addrs) = remote {
                 *clock.current.write() = Some(clock.remote_endpoints(addrs));
-            } else if let Some((ec,url)) = &clock.election {
-                // After a crash the previous process may still own the six-second
-                // TSO lease at our URL. Do not call ourselves or steal the lease.
+            } else if clock.election.is_some() {
+                // The previous six-second lease may expire or change hands between
+                // a failed claim and discovery. Retry the election, never call our own URL.
                 let until = std::time::Instant::now() + Duration::from_secs(8);
                 while let Err(err) = clock.discover(None).await {
-                    if std::time::Instant::now() >= until || EtcdTsoBackend::read_leader_url(ec).await?.as_ref() != Some(url) {
+                    if !matches!(err, DbError::TsoUnavailable(_)) || std::time::Instant::now() >= until {
                         return Err(err);
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;

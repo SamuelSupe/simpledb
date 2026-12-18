@@ -164,10 +164,10 @@ impl EtcdMetadataBackend {
                 when!(!page.more() => all = true; break); brk_if!(revs.len() >= PACK_ENTRIES);
             }
             let (obj, body, refs) = arch.finish()?; self.store.put(&obj, body).await?;
-            if let Some(dr) = self.dr_committer.get() {
-                if let Err(e) = dr.commit_wal_slot(&refs, ep, 0).await {
-                    tracing::warn!("DR archived WAL commit slot failed for {}: {e:?}", dr.ls_id);
-                }
+            if let Some(dr) = self.dr_committer.get()
+                && let Err(e) = dr.commit_wal_slot(&refs, ep, 0).await
+            {
+                tracing::warn!("DR archived WAL commit slot failed for {}: {e:?}", dr.ls_id);
             }
             for (pg, rv) in refs.chunks(PAGE).zip(revs.chunks(PAGE)) { self.publish_page(&mut cli, ep, pg, rv).await?; }
             when!(let Some(h) = idx, all => self.archive_cursor.fetch_max(h.saturating_add(1), REL));

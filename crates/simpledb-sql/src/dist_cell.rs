@@ -44,8 +44,26 @@ impl CellBudget {
         let timeout = Duration::from_millis(tenant.quota.max_query_timeout_ms.max(1_000)); let qos = QueryQos::new_with_global(tenant, timeout, tmem, global);
         Self::from_qos(&qos)
     }
+    /// Releases the charges owned by this partition after its rows have been consumed.
+    pub fn release_partition(self) {
+        if let Some(qos) = self.qos { qos.release_mem(self.mem); }
+    }
     pub fn from_qos(qos: &QueryQos) -> Self {
-        Self { qos: Some(qos.clone()), mem: qos.used_bytes(), max_mem: u64::MAX, rows: 0, deadline: qos.deadline }
+        Self { qos: Some(qos.clone()), mem: 0, max_mem: u64::MAX, rows: 0, deadline: qos.deadline }
+    }
+    /// Fork a worker-scoped budget sharing the parent's `QueryQos` and deadline.
+    pub fn fork_worker(&self, workers: usize) -> Self {
+        Self {
+            qos: self.qos.clone(),
+            mem: 0,
+            max_mem: if self.qos.is_some() { u64::MAX } else { (self.max_mem / (workers.max(1) as u64)).max(4 << 20) },
+            rows: 0,
+            deadline: self.deadline,
+        }
+    }
+    #[inline]
+    pub fn profile(&self) -> Option<&Arc<crate::qos::QueryProfileCounters>> {
+        self.qos.as_ref().map(|q| q.profile())
     }
     #[inline]
     pub(crate) fn check_deadline(&self) -> DbResult<()> {
@@ -55,7 +73,7 @@ impl CellBudget {
     pub(crate) fn tick(&self, i: usize) -> DbResult<()> { if i & 255 == 0 { self.check_deadline()?; } Ok(()) }
     #[inline]
     pub(crate) fn charge_mem(&mut self, bytes: u64) -> DbResult<()> {
-        if let Some(ref qos) = self.qos { qos.try_alloc(bytes)?; self.mem = qos.used_bytes(); return Ok(()); }
+        if let Some(ref qos) = self.qos { qos.try_alloc(bytes)?; self.mem += bytes; return Ok(()); }
         self.mem = self.mem.saturating_add(bytes); go!(bail self.mem > self.max_mem => DbError::QueryLimitExceeded(format!(
             "distributed cell memory limit exceeded ({} > {} bytes)", self.mem, self.max_mem
         ))); Ok(())
@@ -64,7 +82,7 @@ impl CellBudget {
     pub(crate) fn release_mem(&mut self, bytes: u64) {
         if let Some(ref qos) = self.qos {
             qos.release_mem(bytes);
-            self.mem = qos.used_bytes();
+            self.mem = self.mem.saturating_sub(bytes);
         } else {
             self.mem = self.mem.saturating_sub(bytes);
         }

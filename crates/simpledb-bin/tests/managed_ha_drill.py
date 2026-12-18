@@ -14,6 +14,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from preproduction import Cluster, HttpError, call, eventually, log, port, query, url
 
@@ -46,6 +47,9 @@ class ManagedCluster(Cluster):
             balance=dict(enabled=False, stable_ms=1800, cooldown_ms=2500))
         self.rows = []
         self.command = ["--managed-cluster", "drill"]
+        if args.scenario == ["recovery"]:
+            self.spec["dr"] = dict(mode="strict" if args.wal == "s3_sync" else "async",
+                                   recovery_root="s3://managed-ha/dr")
 
     def ctl(self, *args, reject=False, **env):
         result = subprocess.run([self.args.bin, "cluster", *args], capture_output=True,
@@ -76,7 +80,7 @@ class ManagedCluster(Cluster):
         def probe():
             nonlocal since
             try:
-                if self.healthy() and self.check():
+                if self.all_routers_healthy() and self.check():
                     since = since or time.monotonic()
                     return time.monotonic() - since >= 1
             except (OSError, RuntimeError, http.client.HTTPException):
@@ -90,6 +94,11 @@ class ManagedCluster(Cluster):
         s = self.status()
         if s["serving"] and s["redundancy_restored"] and (not balanced or s["balanced"]):
             return s
+
+    def all_routers_healthy(self):
+        # A single registered Router can make the cluster serve during a cold start.
+        status = self.healthy()
+        return status and len(status["routers"]) == len(self.routers)
 
     def node(self, i, *options):
         p = self.cells[i]
@@ -238,8 +247,7 @@ class ManagedCluster(Cluster):
             self.kv("put", path, value=head["value"])
             require(self.ctl(*args)["adopted"], "legacy adoption failed")
             self.start_all()
-            eventually(self.healthy)
-            self.check()
+            self.stable_reads()
             self.write()
             log(legacy_adoption="passed", rows=len(self.rows))
 
@@ -267,6 +275,64 @@ class ManagedCluster(Cluster):
 
     def wait_out(self, i):
         eventually(lambda: all(n["node_id"] != name(i) for n in self.status()["live_nodes"]))
+
+    def recovery(self):
+        def recover(verb, *options):
+            return self.ctl("recovery", verb, "--root", self.spec["dr"]["recovery_root"], *options)
+
+        data = ["--data-root", self.spec["storage_root"]]
+        query(self.routers[0], "CREATE TABLE retired (id BIGINT PRIMARY KEY) PARTITION BY HASH(id) PARTITIONS 3")
+        query(self.routers[1], "DROP TABLE retired")
+
+        def checkpoint(ls):
+            streams = self.status()["streams"]
+            boundary = {s["ls_id"]: s["wal_seq"] for s in streams}
+
+            def archived():
+                report = recover("verify", *data, "--full")
+                return all(report["streams"][k]["latest_wal_seq"] >= seq for k, seq in boundary.items())
+
+            eventually(archived)
+            endpoint = urlsplit(next(s["leader_url"] for s in streams if s["ls_id"] == ls))
+            call(endpoint.port, endpoint.path + "/v1/admin/compact", {})
+            eventually(lambda: recover("verify", *data, "--full")["streams"][ls]["verified_sst_count"] > 0)
+
+        # Restore WAL only, an SST with a WAL suffix, and a fully flushed stream together.
+        checkpoint(stream(2))
+        sql, key = self.write(replay=True)
+        checkpoint(stream(1))
+        self.stop_all()
+        for p in self.etcd:
+            self.stop(p)
+        status = recover("status")
+        require(status["table_count"] == 1, status)
+        target = self.root / "recovery-etcd"
+        target.mkdir()
+        fresh = Cluster(target, self.args)
+        try:
+            for wait in [fresh.member(i) for i in range(3)]:
+                eventually(wait)
+            eventually(fresh.leader)
+            endpoints = ",".join(map(url, fresh.etcd))
+            options = [*data, "--target-etcd", endpoints, "--etcd-prefix", fresh.prefix]
+            plan = recover("plan", *options)
+            require(plan["target_etcd_empty"], plan)
+            restored = recover("restore", *options, "--job", "drill", "--plan", plan["plan_digest"])
+            require(restored["state"] == "ready" and restored["tables_restored"] == 1, restored)
+            replayed = {k: v["wals_registered"] for k, v in restored["streams"].items()}
+            require(replayed[stream(1)] == 0 and replayed[stream(2)] > 0, replayed)
+            recover("activate", "--job", "drill")
+            self.etcd, self.prefix = fresh.etcd, fresh.prefix
+            os.environ.update(SIMPLEDB_ETCD_ENDPOINTS=endpoints, SIMPLEDB_ETCD_PREFIX=self.prefix)
+            self.start_all()
+            self.stable_reads()
+            _, headers = call(self.routers[0], "/v1/query", {"sql": sql}, key=key)
+            require(headers.get("x-idempotency-replayed") == "true", "replay lost after restore")
+            self.check()
+            self.write()
+            log(recovery="passed", mode=self.spec["dr"]["mode"], rows=len(self.rows), replayed_wals=replayed)
+        finally:
+            fresh.close()
 
     def restart(self, i):
         self.wait_out(i)
@@ -616,8 +682,7 @@ class ManagedCluster(Cluster):
         self.stop_all()
         self.apply(self.spec, reject=True, SIMPLEDB_ETCD_PREFIX=self.prefix + "-after-crash")
         self.start_all()
-        eventually(self.healthy)
-        self.check()
+        self.stable_reads()
         log(disaster="passed", rows=len(self.rows))
 
     def store_pause(self):
@@ -707,7 +772,7 @@ class ManagedCluster(Cluster):
         require(latencies, "no writes confirmed")
         self.stop_all()
         self.start_all()
-        eventually(self.healthy)
+        eventually(self.all_routers_healthy)
         reference = None
         for p in self.routers:
             actual = self.read(p)
@@ -749,12 +814,14 @@ def main():
     parser.add_argument("--etcd", default="etcd")
     parser.add_argument("--minio", default="minio")
     parser.add_argument("--wal", choices=["etcd_pending", "s3_sync"], default="etcd_pending")
-    parser.add_argument("--scenario", nargs="+", choices=scenarios, default=scenarios)
+    parser.add_argument("--scenario", nargs="+", choices=[*scenarios, "recovery"], default=scenarios)
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--faults", type=int, default=5)
     parser.add_argument("--logs", type=Path)
     args = parser.parse_args()
+    if "recovery" in args.scenario and (len(args.scenario) != 1 or args.legacy_bin or args.late_start):
+        parser.error("run recovery alone on a fresh cluster")
     if args.rounds < 1 or args.seconds < 1 or args.faults < 0:
         parser.error("--rounds and --seconds must be positive, --faults must be nonnegative")
     args.bin = args.bin.resolve(strict=True)

@@ -293,6 +293,171 @@ impl PercolatorStorage {
         }
         res
     }
+    /// Stage 1: Partition an MVCC write-key range `[swk, ewk)` into up to `parts` strictly disjoint
+    /// sub-ranges aligned to **logical-key prefixes** (stripping the trailing 8-byte `!commit_ts`)
+    /// so all MVCC versions of any row always land in the exact same worker with zero duplicates.
+    pub async fn split_mvcc_write_ranges(&self, swk: &[u8], ewk: &[u8], parts: usize) -> Vec<(B, B)> {
+        if parts <= 1 || swk >= ewk {
+            return vec![(B::copy_from_slice(swk), B::copy_from_slice(ewk))];
+        }
+        let samples = self.0.sample_range_boundaries(swk, ewk, parts.saturating_mul(4)).await;
+        let mut splits: Vec<B> = Vec::with_capacity(samples.len());
+        for k in samples {
+            // Align strictly to logical-key prefix boundary so MVCC versions of one key never straddle.
+            let pfx = wk_parts(&k).map_or(k.as_ref(), |(p, _)| p);
+            if pfx > swk && pfx < ewk {
+                splits.push(B::copy_from_slice(pfx));
+            }
+        }
+        splits.sort();
+        splits.dedup();
+        if splits.is_empty() {
+            return vec![(B::copy_from_slice(swk), B::copy_from_slice(ewk))];
+        }
+        let desired = (parts - 1).min(splits.len());
+        let mut chosen = Vec::with_capacity(desired);
+        for i in 1..=desired {
+            let idx = (i * splits.len()) / (desired + 1);
+            let k = &splits[idx.min(splits.len() - 1)];
+            if chosen.last().is_none_or(|prev: &B| k > prev) {
+                chosen.push(k.clone());
+            }
+        }
+        let mut ranges = Vec::with_capacity(chosen.len() + 1);
+        let mut cur = B::copy_from_slice(swk);
+        for sp in chosen {
+            if sp > cur && sp.as_ref() < ewk {
+                ranges.push((cur, sp.clone()));
+                cur = sp;
+            }
+        }
+        ranges.push((cur, B::copy_from_slice(ewk)));
+        ranges
+    }
+
+    /// Stage 1: Zero-copy MVCC value scanner skipping logical-key decode & `Bytes::slice` Arc churn
+    /// on inline values. Caller may set `check_locks = false` ONLY after checking locks once across
+    /// the parent range `[swk, ewk)` before fanning out parallel workers.
+    pub async fn mvcc_visit_raw_values<F: FnMut(&[u8]) -> R<bool> + Send>(
+        &self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, check_locks: bool, f: F,
+    ) -> R<()> {
+        self.mvcc_visit_raw_values_opts(t, b, swk, ewk, ts, check_locks, &crate::ScanOpts::default(), f).await
+    }
+
+    /// Stage 1 + Stage 4: Zero-copy MVCC value scanner with SST v3 ZoneMap block skipping and
+    /// OLTP/OLAP block-cache pollution guard (`ScanOpts`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mvcc_visit_raw_values_opts<F: FnMut(&[u8]) -> R<bool> + Send>(
+        &self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, check_locks: bool, opts: &crate::ScanOpts, mut f: F,
+    ) -> R<()> {
+        if check_locks {
+            when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
+        }
+        const SEEK_SKIP_THRESHOLD: u32 = 4;
+        const MAX_BUF_ROWS: usize = 64;
+        const MAX_BUF_BYTES: usize = 4 << 20;
+        let (sc, mut scr) = (self.sc(t), Vec::with_capacity(64));
+        let (mut next_swk, mut buf): (Option<B>, Vec<(Vec<u8>, Result<B, u64>)>) = (None, Vec::new());
+        let mut last = Vec::with_capacity(64);
+        loop {
+            let snap = self.0.visible_lsn();
+            let (mut buf_bytes, mut resume) = (0usize, None::<B>);
+            let (mut done, mut skipped_on_row, mut future_on_row) = (false, 0u32, 0u32);
+            let (mut total_skipped, mut total_visible) = (0u64, 0u64);
+            last.clear();
+            let cur = next_swk.as_deref().unwrap_or(swk);
+            let res = sc.visit_puts_seek_opts(cur, ewk, snap, opts, &mut |k, v, seek_buf| {
+                let (pfx, kts) = wk_parts(k).ok_or_else(|| cor("invalid write key"))?;
+                if last.as_slice() != pfx {
+                    last.clear();
+                    last.extend_from_slice(pfx);
+                    done = false;
+                    skipped_on_row = 0;
+                    future_on_row = 0;
+                }
+                if done {
+                    total_skipped += 1;
+                    skipped_on_row += 1;
+                    if skipped_on_row >= SEEK_SKIP_THRESHOLD && simpledb_common::codec::prefix_end_into(&last, seek_buf) {
+                        return Ok(crate::VisitAction::SeekTo);
+                    }
+                    return Ok(crate::VisitAction::Continue);
+                }
+                if kts > ts {
+                    if future_on_row == 0 && let Some((tid, tbl, _)) = simpledb_common::codec::extract_data_table_and_write_ts(k) {
+                        self.0.record_table_write_ts(tid, tbl, kts);
+                    }
+                    total_skipped += 1;
+                    future_on_row += 1;
+                    if future_on_row >= SEEK_SKIP_THRESHOLD {
+                        seek_buf.clear();
+                        seek_buf.extend_from_slice(&last);
+                        seek_buf.extend_from_slice(&(!ts).to_be_bytes());
+                        return Ok(crate::VisitAction::SeekTo);
+                    }
+                    return Ok(crate::VisitAction::Continue);
+                }
+                match Mw::decode_ref(v.as_ref())? {
+                    crate::mvcc_lock::MvccWriteRef::Rollback | crate::mvcc_lock::MvccWriteRef::Lock => {
+                        total_skipped += 1;
+                        return Ok(crate::VisitAction::Continue);
+                    }
+                    crate::mvcc_lock::MvccWriteRef::Delete => {
+                        done = true;
+                        total_visible += 1;
+                        return Ok(crate::VisitAction::Continue);
+                    }
+                    crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) if buf.is_empty() => {
+                        done = true;
+                        total_visible += 1;
+                        return Ok(if f(raw_val)? { crate::VisitAction::Continue } else { crate::VisitAction::Stop });
+                    }
+                    crate::mvcc_lock::MvccWriteRef::PutInline(raw_val) => {
+                        done = true;
+                        total_visible += 1;
+                        dec_log(k, &mut scr)?;
+                        buf_bytes += scr.len() + raw_val.len();
+                        buf.push((scr.clone(), Ok(B::copy_from_slice(raw_val))));
+                    }
+                    crate::mvcc_lock::MvccWriteRef::PutDataRef(start_ts) => {
+                        done = true;
+                        total_visible += 1;
+                        dec_log(k, &mut scr)?;
+                        buf_bytes += scr.len();
+                        buf.push((scr.clone(), Err(start_ts)));
+                    }
+                }
+                if buf.len() >= MAX_BUF_ROWS || buf_bytes >= MAX_BUF_BYTES {
+                    resume = prefix_end(&k[..k.len() - 8]);
+                    return Ok(crate::VisitAction::Stop);
+                }
+                Ok(crate::VisitAction::Continue)
+            }).await;
+            if total_skipped > 0 || total_visible > 0 {
+                self.0.record_mvcc_scan_amp(total_skipped, total_visible);
+            }
+            res?;
+            if !buf.is_empty() {
+                let rks: Vec<_> = buf.iter().filter_map(|(lk, it)| it.as_ref().err().map(|&s| dk_key(t, b, lk, s))).collect();
+                let values = sc.multi_get(&rks, snap.max(self.0.visible_lsn())).await?;
+                if values.len() != rks.len() { return Err(cor("MVCC data batch length mismatch")); }
+                let mut vals = values.into_iter();
+                for (_, it) in buf.drain(..) {
+                    let v = match it { Ok(v) => v, Err(start_ts) => self.required_data(vals.next().flatten(), ts, start_ts)? };
+                    if !f(v.as_ref())? { return Ok(()); }
+                }
+            }
+            match resume { Some(n) if n.as_ref() < ewk => next_swk = Some(n), _ => break }
+        }
+        Ok(())
+    }
+
+    /// Check range read locks once before spawning parallel sub-range workers.
+    pub fn check_range_read_locks(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64) -> R<()> {
+        when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
+        Ok(())
+    }
+
     pub async fn mvcc_visit_puts<F: FnMut(&[u8], &B) -> R<bool> + Send>(&self, t: Tid, b: Tbl, swk: &[u8], ewk: &[u8], ts: u64, mut f: F) -> R<()> {
         when!(let Some(l) = self.1.record_range_read_and_check_overlap(t, b, swk, ewk, ts) => return Err(locked_err(&l)));
         const MAX_BUF_ROWS: usize = 64;

@@ -240,12 +240,53 @@ pub struct VerifiedDrStream {
     pub manifest_records: Vec<DrStreamManifestRecord>,
     pub head_manifest_record: DrStreamManifestRecord,
     pub head_manifest: Manifest,
+    /// Original checkpoint entry, kept out of replay because its payload may have been collected.
+    pub flushed_wal: Option<WalEntryRef>,
+    /// Only the unflushed suffix is replayed.
     pub wal_refs: Vec<WalEntryRef>,
     pub max_writer_epoch: u64,
     pub max_lease_term: u64,
     pub max_ts: u64,
     pub latest_wal_seq: u64,
     pub verified_sst_count: usize,
+}
+
+fn decode_commit_slot(
+    raw: &[u8], ls_id: &str, uuid: Uuid, seq: u64, path: &str,
+) -> R<DrStreamCommitRecord> {
+    let slot: DrStreamCommitRecord = dec_json(raw)?;
+    bail_if!(slot.format_version != DR_FORMAT_VERSION, cor(format!("unsupported DR commit format {}", slot.format_version)));
+    bail_if!(slot.ls_id != ls_id || slot.ls_uuid != uuid || slot.wal_seq_end != seq
+        || slot.entries.last().map(|e| e.wal_seq) != Some(seq), cor(format!("DR commit identity mismatch at '{path}'")));
+    Ok(slot)
+}
+
+impl From<DrWalEntryRef> for WalEntryRef {
+    fn from(e: DrWalEntryRef) -> Self {
+        Self {
+            wal_seq: e.wal_seq, writer_epoch: e.writer_epoch, max_ts: e.max_ts,
+            commit_unix_ms: e.commit_unix_ms, object_path: e.object_path,
+            is_fence_marker: e.is_fence_marker, content_digest: Some(e.content_digest),
+        }
+    }
+}
+
+impl VerifiedDrStream {
+    /// Retain the original boundary entry when it was archived. Otherwise
+    /// startup would try to publish a replacement marker in an immutable slot.
+    pub async fn prepare_restore(&mut self, store: &ObjectStoreClient, mode: DrMode) -> R<()> {
+        let seq = self.head_manifest.last_flushed_wal_seq;
+        if seq > 0 && self.flushed_wal.is_none() {
+            let path = paths::stream_commit_path(&self.ls_id, seq);
+            if let Some(raw) = store.get(&path).await? {
+                let mut slot = decode_commit_slot(&raw, &self.ls_id, self.ls_uuid, seq, &path)?;
+                self.flushed_wal = slot.entries.pop().map(Into::into);
+            } else if mode == DrMode::Strict {
+                return Err(cor(format!("missing DR commit slot '{path}'")));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Deterministically verify a LogStream's history strictly from its authoritative DR commit records.
@@ -329,8 +370,8 @@ pub async fn verify_dr_stream(
             .await?;
     }
 
-    // 2. Load ONLY authoritative WAL commit slots strictly above `last_flushed_wal_seq`!
-    //    Filename already encodes `wal_seq_end`, skipping 100% of flushed historical slots without S3 GETs.
+    // 2. Load the unflushed suffix. After a full flush, managed election
+    // still needs the final commit record, but never its old WAL payload.
     let c_pfx = paths::stream_commit_prefix(ls_id);
     let flushed_seq = head_manifest.last_flushed_wal_seq;
     let mut c_keys: Vec<(u64, String)> = dr_store
@@ -349,14 +390,13 @@ pub async fn verify_dr_stream(
         }
     }
 
+    if flushed_seq > 0 && (c_keys.is_empty() || max_wal_cap.is_some_and(|cap| cap <= flushed_seq)) {
+        c_keys = vec![(flushed_seq, paths::stream_commit_path(ls_id, flushed_seq))];
+    }
     let mut slots: Vec<DrStreamCommitRecord> = stream::iter(c_keys)
-        .map(|(_, path)| async move {
+        .map(|(seq, path)| async move {
             let raw = dr_store.get(&path).await?.ok_or_else(|| cor(format!("missing DR commit slot '{path}'")))?;
-            let slot: DrStreamCommitRecord = dec_json(&raw)?;
-            bail_if!(slot.format_version != DR_FORMAT_VERSION, cor(format!("unsupported DR commit format {}", slot.format_version)));
-            bail_if!(slot.ls_id != ls_id || slot.ls_uuid != expected_ls_uuid,
-                cor(format!("DR commit identity mismatch at '{path}'")));
-            Ok::<_, E>(slot)
+            decode_commit_slot(&raw, ls_id, expected_ls_uuid, seq, &path)
         })
         .buffer_unordered(DR_IO_CONCURRENCY)
         .try_collect()
@@ -367,22 +407,22 @@ pub async fn verify_dr_stream(
     let mut max_writer_epoch = head_rec.writer_epoch;
     let mut max_lease_term = head_rec.lease_term;
     let mut max_ts = head_rec.last_flushed_ts;
+    let mut flushed_wal = None;
     for slot in slots {
-        if slot.wal_seq_end <= flushed_seq { continue; }
         if let Some(cap) = max_wal_cap && slot.wal_seq_start > cap { break; }
         max_writer_epoch = max_writer_epoch.max(slot.writer_epoch);
         max_lease_term = max_lease_term.max(slot.lease_term);
         max_ts = max_ts.max(slot.max_ts);
         for e in slot.entries {
-            if e.wal_seq <= flushed_seq || max_wal_cap.is_some_and(|cap| e.wal_seq > cap) { continue; }
-            let wref = WalEntryRef {
-                wal_seq: e.wal_seq, writer_epoch: e.writer_epoch, max_ts: e.max_ts,
-                commit_unix_ms: e.commit_unix_ms, object_path: e.object_path,
-                is_fence_marker: e.is_fence_marker, content_digest: Some(e.content_digest),
-            };
-            if let Some(prev) = wal_by_seq.insert(e.wal_seq, wref.clone()) {
+            if e.wal_seq < flushed_seq || max_wal_cap.is_some_and(|cap| e.wal_seq > cap) { continue; }
+            let wref = WalEntryRef::from(e);
+            if wref.wal_seq == flushed_seq {
+                flushed_wal = Some(wref);
+                continue;
+            }
+            if let Some(prev) = wal_by_seq.insert(wref.wal_seq, wref.clone()) {
                 bail_if!(prev.content_digest != wref.content_digest || prev.writer_epoch != wref.writer_epoch,
-                    cor(format!("conflicting DR WAL commit slots for '{ls_id}' seq {}", e.wal_seq)));
+                    cor(format!("conflicting DR WAL commit slots for '{ls_id}' seq {}", wref.wal_seq)));
             }
         }
     }
@@ -426,12 +466,14 @@ pub async fn verify_dr_stream(
         max_ts = max_ts.max(ts);
     }
 
+    bail_if!(expected_seq > 0 && wal_refs.is_empty() && flushed_wal.is_none(), cor(format!("missing DR WAL head for '{ls_id}' seq {expected_seq}")));
     Ok(VerifiedDrStream {
         ls_id: ls_id.to_owned(),
         ls_uuid: expected_ls_uuid,
         manifest_records,
         head_manifest_record: head_rec,
         head_manifest,
+        flushed_wal,
         wal_refs,
         max_writer_epoch,
         max_lease_term,
@@ -487,7 +529,7 @@ pub async fn restore_dr_stream_to_etcd(
         };
         ops.push((format!("{base}/meta/manifest/log/{:020}", mr.manifest_id), enc_json(&mref)?.to_vec()));
     }
-    for w in &verified.wal_refs {
+    for w in verified.flushed_wal.iter().chain(&verified.wal_refs) {
         ops.push((format!("{base}/meta/wal/log/{:020}", w.wal_seq), enc_json(w)?.to_vec()));
     }
     for chunk in ops.chunks(128) {
@@ -517,7 +559,7 @@ pub async fn restore_dr_stream_to_etcd(
         TxnOp::put(format!("{base}/ha/term"), next_term.to_string().into_bytes(), None),
         TxnOp::put(ep_key.as_str(), next_epoch.to_string().into_bytes(), None),
     ];
-    if let Some(lw) = verified.wal_refs.last() {
+    if let Some(lw) = verified.wal_refs.last().or(verified.flushed_wal.as_ref()) {
         head_ops.push(TxnOp::put(format!("{base}/meta/wal/head"), enc_json(lw)?.to_vec(), None));
     }
     let txn = if force {

@@ -32,6 +32,9 @@ def_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub enum LockKind { Put, Delete, Pessimistic }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub enum MvccWriteKind { PutInline(B), PutDataRef, Delete, Rollback, Lock }
 }
+/// Zero-copy borrowed view of an encoded [`MvccWrite`] payload for hot analytical scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MvccWriteRef<'a> { PutInline(&'a [u8]), PutDataRef(u64), Delete, Rollback, Lock }
 def_struct! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct MvccLock {
@@ -72,6 +75,26 @@ impl MvccWrite {
     }
     #[inline] pub fn decode_bytes(raw: &B) -> R<Self> { Self::decode_inner(raw.as_ref(), Some(raw)) }
     #[inline] pub fn decode(raw: &[u8]) -> R<Self> { Self::decode_inner(raw, None) }
+    /// Zero-copy borrowed decode avoiding `Bytes::slice` atomic refcount churn on hot scans.
+    #[inline] pub fn decode_ref(raw: &[u8]) -> R<MvccWriteRef<'_>> {
+        if raw.len() < 13 || raw.len() as u64 > MAX_MVCC_RECORD_BYTES { return Err(cor("invalid MvccWrite length")); }
+        let (start_ts, tag) = (u64::from_le_bytes(raw[0..8].try_into().unwrap()), u32::from_le_bytes(raw[8..12].try_into().unwrap()));
+        let (kind, rb_off) = match tag {
+            0 => {
+                if raw.len() < 21 { return Err(cor("truncated MvccWrite::PutInline")); }
+                let len = u64::from_le_bytes(raw[12..20].try_into().unwrap()) as usize;
+                let end = 20usize.checked_add(len).filter(|&e| e < raw.len()).ok_or_else(|| cor("invalid MvccWrite::PutInline len"))?;
+                (MvccWriteRef::PutInline(&raw[20..end]), end)
+            }
+            1 => (MvccWriteRef::PutDataRef(start_ts), 12),
+            2 => (MvccWriteRef::Delete, 12),
+            3 => (MvccWriteRef::Rollback, 12),
+            4 => (MvccWriteRef::Lock, 12),
+            _ => return Err(cor(format!("unknown MvccWriteKind tag {tag}"))),
+        };
+        if raw[rb_off] > 1 { return Err(cor("invalid MvccWrite bool")); }
+        Ok(kind)
+    }
     #[inline] fn decode_inner(raw: &[u8], owner: Option<&B>) -> R<Self> {
         if raw.len() < 13 || raw.len() as u64 > MAX_MVCC_RECORD_BYTES { return Err(cor("invalid MvccWrite length")); }
         let (start_ts, tag) = (u64::from_le_bytes(raw[0..8].try_into().unwrap()), u32::from_le_bytes(raw[8..12].try_into().unwrap()));

@@ -377,8 +377,8 @@ afns! {
             let selection = match selection { Some(we) => Some(qe.hoist_uncorr(we, &oa, &mut isets).await?), None => None };
             let mut matched: Vec<usize> = Vec::new();
             for (i, r) in trows.iter().enumerate() {
-                if let Some(ref we) = selection {
-                    if !orig_ctx.eval_pred(Some(tx), we, r, &scope, ctes).await? { continue; }
+                if let Some(ref we) = selection && !orig_ctx.eval_pred(Some(tx), we, r, &scope, ctes).await? {
+                    continue;
                 }
                 matched.push(i);
             }

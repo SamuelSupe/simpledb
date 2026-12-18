@@ -12,7 +12,311 @@ use simpledb_common::codec::{InternalKey, cmp_internal_key_parts as cmp_ik, deco
 use std::{borrow::Cow, cmp::Reverse, collections::{BTreeMap, BinaryHeap}};
 const SST_MAGIC_V1: &[u8; 8] = b"SMDBSST1";
 const SST_MAGIC_V2: &[u8; 8] = b"SMDBSST2";
+const SST_MAGIC_V3: &[u8; 8] = b"SMDBSST3";
+const ZM_TRAILER_MAGIC: &[u8; 4] = b"ZM01";
 const FOOTER_LEN: usize = 64;
+const MAX_ZONEMAP_COLS: usize = 16;
+
+/// Stage 4: Block-level Min/Max envelope for numeric/date columns inside an SST v3 data block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColMinMax {
+    I64(i64, i64),
+    Date(i32, i32),
+    Timestamp(i64, i64),
+    Dec { min: i128, max: i128, scale: u8 },
+}
+
+/// Stage 4: Per-block Zone Map persisted in SST v3 footer tail.
+///
+/// MVCC safety invariant: `has_non_pure_row == true` disables skipping for the block whenever ANY
+/// entry is a storage tombstone, MVCC delete/rollback/lock/DataRef, or non-row key. Furthermore,
+/// `SstCursor` ONLY applies Zone Maps on bottom-most non-overlapping SSTs so upper-level updates
+/// can NEVER be skipped to unmask stale older versions in deeper levels.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlockZoneMap {
+    pub has_non_pure_row: bool,
+    pub cols: Vec<(u16, ColMinMax)>,
+}
+
+/// Stage 4: Conjunctive range predicate tested against `BlockZoneMap` before reading/decompressing
+/// an SST v3 data block.
+#[derive(Debug, Clone)]
+pub enum ZoneMapPred {
+    I64Range { col_idx: u16, lo: Option<(i64, bool)>, hi: Option<(i64, bool)> },
+    DateRange { col_idx: u16, lo: Option<(i32, bool)>, hi: Option<(i32, bool)> },
+    TimestampRange { col_idx: u16, lo: Option<(i64, bool)>, hi: Option<(i64, bool)> },
+    DecRange {
+        col_idx: u16,
+        /// `(mantissa, scale, inclusive)` for exact decimal bound comparison without `rust_decimal` dep.
+        lo: Option<(i128, u8, bool)>,
+        hi: Option<(i128, u8, bool)>,
+    },
+}
+
+/// Stage 4: Optional scan configuration controlling block-cache pollution guard and ZoneMap skipping.
+#[derive(Clone, Default)]
+pub struct ScanOpts {
+    /// Reuse L1 if hot, but bypass L1/L2 insertion on miss (prevents OLAP scans from evicting OLTP cache).
+    pub bypass_cache: bool,
+    /// Conjunctive block-level ZoneMap predicates for bottom-most disjoint SSTs.
+    pub zone_preds: Option<Arc<[ZoneMapPred]>>,
+    /// Optional counter incremented for every SST v3 data block skipped by ZoneMaps.
+    pub zonemap_blocks_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+#[derive(Clone, Copy)]
+enum ZoneColAcc {
+    Empty,
+    I64(i64, i64),
+    Date(i32, i32),
+    Timestamp(i64, i64),
+    Dec { min: i128, max: i128, scale: u8 },
+    Invalid,
+}
+
+const ZM_POW10: [i128; 19] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000,
+    1_000_000_000_000_000, 10_000_000_000_000_000, 100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
+
+fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
+    use simpledb_common::codec::{MVCC_SUBTAG_ROW, cell_tags, is_mvcc_write_key};
+    let mut accs = [ZoneColAcc::Empty; MAX_ZONEMAP_COLS];
+    let mut max_seen_col = 0usize;
+    let mut has_non_pure_row = false;
+
+    for (ik, ev) in entries {
+        let Ok((uk, _)) = decode_mvcc_key(ik) else {
+            has_non_pure_row = true;
+            break;
+        };
+        let Ev::Put(val_bytes) = ev else {
+            has_non_pure_row = true;
+            break;
+        };
+        if !is_mvcc_write_key(uk) || uk.get(15) != Some(&MVCC_SUBTAG_ROW) {
+            has_non_pure_row = true;
+            break;
+        }
+        let raw_row = match crate::mvcc_lock::MvccWrite::decode_ref(val_bytes.as_ref()) {
+            Ok(crate::mvcc_lock::MvccWriteRef::PutInline(r)) => r,
+            _ => {
+                has_non_pure_row = true;
+                break;
+            }
+        };
+        if raw_row.len() < 2 {
+            has_non_pure_row = true;
+            break;
+        }
+        let col_count = u16::from_le_bytes([raw_row[0], raw_row[1]]) as usize;
+        let lim = col_count.min(MAX_ZONEMAP_COLS);
+        max_seen_col = max_seen_col.max(lim);
+        let mut pos = 2usize;
+        for ci in 0..lim {
+            let Some(&tag) = raw_row.get(pos) else {
+                has_non_pure_row = true;
+                break;
+            };
+            pos += 1;
+            match tag {
+                cell_tags::NULL => {}
+                cell_tags::BOOL => pos += 1,
+                cell_tags::DATE => {
+                    let Some(sl) = raw_row.get(pos..pos + 4) else { has_non_pure_row = true; break; };
+                    let v = i32::from_le_bytes(sl.try_into().unwrap());
+                    pos += 4;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::Date(v, v),
+                        ZoneColAcc::Date(mn, mx) => ZoneColAcc::Date(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }
+                cell_tags::INT64 => {
+                    let Some(sl) = raw_row.get(pos..pos + 8) else { has_non_pure_row = true; break; };
+                    let v = i64::from_le_bytes(sl.try_into().unwrap());
+                    pos += 8;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::I64(v, v),
+                        ZoneColAcc::I64(mn, mx) => ZoneColAcc::I64(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }
+                cell_tags::TIMESTAMP => {
+                    let Some(sl) = raw_row.get(pos..pos + 8) else { has_non_pure_row = true; break; };
+                    let v = i64::from_le_bytes(sl.try_into().unwrap());
+                    pos += 8;
+                    accs[ci] = match accs[ci] {
+                        ZoneColAcc::Empty => ZoneColAcc::Timestamp(v, v),
+                        ZoneColAcc::Timestamp(mn, mx) => ZoneColAcc::Timestamp(mn.min(v), mx.max(v)),
+                        _ => ZoneColAcc::Invalid,
+                    };
+                }
+                cell_tags::UINT64 | cell_tags::FLOAT64 => {
+                    pos += 8;
+                    accs[ci] = ZoneColAcc::Invalid;
+                }
+                10 /* CELL_JSONB_BLOB_REF */ => {
+                    pos += 14;
+                    accs[ci] = ZoneColAcc::Invalid;
+                }
+                cell_tags::DECIMAL => {
+                    let Some(sl) = raw_row.get(pos..pos + 16) else { has_non_pure_row = true; break; };
+                    pos += 16;
+                    let b: [u8; 16] = sl.try_into().unwrap();
+                    if let Some((m, s)) = simpledb_common::codec::decode_raw_decimal_parts(b)
+                        && s <= 18
+                    {
+                        accs[ci] = match accs[ci] {
+                            ZoneColAcc::Empty => ZoneColAcc::Dec { min: m, max: m, scale: s },
+                            ZoneColAcc::Dec { min, max, scale } => {
+                                if s == scale {
+                                    ZoneColAcc::Dec { min: min.min(m), max: max.max(m), scale }
+                                } else if s < scale {
+                                    match m.checked_mul(ZM_POW10[(scale - s) as usize]) {
+                                        Some(am) => ZoneColAcc::Dec { min: min.min(am), max: max.max(am), scale },
+                                        None => ZoneColAcc::Invalid,
+                                    }
+                                } else {
+                                    let f = ZM_POW10[(s - scale) as usize];
+                                    match (min.checked_mul(f), max.checked_mul(f)) {
+                                        (Some(amn), Some(amx)) => ZoneColAcc::Dec { min: amn.min(m), max: amx.max(m), scale: s },
+                                        _ => ZoneColAcc::Invalid,
+                                    }
+                                }
+                            }
+                            _ => ZoneColAcc::Invalid,
+                        };
+                    } else {
+                        accs[ci] = ZoneColAcc::Invalid;
+                    }
+                }
+                cell_tags::STRING | cell_tags::BYTES | cell_tags::ENUM | 9 | 13 => {
+                    let Some(ls) = raw_row.get(pos..pos + 4) else { has_non_pure_row = true; break; };
+                    let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                    pos = pos.saturating_add(4).saturating_add(len);
+                    accs[ci] = ZoneColAcc::Invalid;
+                }
+                _ => {
+                    has_non_pure_row = true;
+                    break;
+                }
+            }
+        }
+        if has_non_pure_row {
+            break;
+        }
+    }
+
+    if has_non_pure_row {
+        return BlockZoneMap { has_non_pure_row: true, cols: Vec::new() };
+    }
+    let mut cols = Vec::new();
+    for (ci, acc) in accs.iter().take(max_seen_col).enumerate() {
+        match *acc {
+            ZoneColAcc::I64(mn, mx) => cols.push((ci as u16, ColMinMax::I64(mn, mx))),
+            ZoneColAcc::Date(mn, mx) => cols.push((ci as u16, ColMinMax::Date(mn, mx))),
+            ZoneColAcc::Timestamp(mn, mx) => cols.push((ci as u16, ColMinMax::Timestamp(mn, mx))),
+            ZoneColAcc::Dec { min, max, scale } => cols.push((ci as u16, ColMinMax::Dec { min, max, scale })),
+            ZoneColAcc::Empty | ZoneColAcc::Invalid => {}
+        }
+    }
+    BlockZoneMap { has_non_pure_row: false, cols }
+}
+
+impl BlockZoneMap {
+    /// Returns `false` ONLY when it is mathematically impossible for ANY entry in this block
+    /// to satisfy all conjunctive predicates in `preds`.
+    #[inline]
+    pub fn may_match(&self, preds: &[ZoneMapPred]) -> bool {
+        if self.has_non_pure_row || preds.is_empty() {
+            return true;
+        }
+        for pred in preds {
+            match pred {
+                ZoneMapPred::I64Range { col_idx, lo, hi } => {
+                    let Some((_, ColMinMax::I64(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
+                        continue;
+                    };
+                    if let Some((l, inc)) = *lo
+                        && (if inc { *mx < l } else { *mx <= l })
+                    {
+                        return false;
+                    }
+                    if let Some((h, inc)) = *hi
+                        && (if inc { *mn > h } else { *mn >= h })
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::DateRange { col_idx, lo, hi } => {
+                    let Some((_, ColMinMax::Date(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
+                        continue;
+                    };
+                    if let Some((l, inc)) = *lo
+                        && (if inc { *mx < l } else { *mx <= l })
+                    {
+                        return false;
+                    }
+                    if let Some((h, inc)) = *hi
+                        && (if inc { *mn > h } else { *mn >= h })
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::TimestampRange { col_idx, lo, hi } => {
+                    let Some((_, ColMinMax::Timestamp(mn, mx))) = self.cols.iter().find(|(c, _)| c == col_idx) else {
+                        continue;
+                    };
+                    if let Some((l, inc)) = *lo
+                        && (if inc { *mx < l } else { *mx <= l })
+                    {
+                        return false;
+                    }
+                    if let Some((h, inc)) = *hi
+                        && (if inc { *mn > h } else { *mn >= h })
+                    {
+                        return false;
+                    }
+                }
+                ZoneMapPred::DecRange { col_idx, lo, hi } => {
+                    let Some((_, ColMinMax::Dec { min, max, scale })) = self.cols.iter().find(|(c, _)| c == col_idx) else {
+                        continue;
+                    };
+                    let cmp_dec = |am: i128, asc: u8, bm: i128, bsc: u8| -> Option<std::cmp::Ordering> {
+                        if asc == bsc {
+                            Some(am.cmp(&bm))
+                        } else if asc < bsc {
+                            let diff = (bsc - asc) as usize;
+                            let f = *ZM_POW10.get(diff)?;
+                            Some(am.checked_mul(f)?.cmp(&bm))
+                        } else {
+                            let diff = (asc - bsc) as usize;
+                            let f = *ZM_POW10.get(diff)?;
+                            Some(am.cmp(&bm.checked_mul(f)?))
+                        }
+                    };
+                    if let Some((lm, ls, inc)) = *lo
+                        && let Some(ord) = cmp_dec(*max, *scale, lm, ls)
+                        && (if inc { ord.is_lt() } else { ord.is_le() })
+                    {
+                        return false;
+                    }
+                    if let Some((hm, hs, inc)) = *hi
+                        && let Some(ord) = cmp_dec(*min, *scale, hm, hs)
+                        && (if inc { ord.is_gt() } else { ord.is_ge() })
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 def_struct! {
     #[derive(Debug, Clone)]
     pub struct DecodedBlock { pub entries: Vec<(B, Ev)>, pub approx_bytes: usize }
@@ -24,13 +328,14 @@ def_struct! {
     pub struct SstFooterMeta {
         pub sst_id_num: u128, pub sst_id: Arc<str>, pub sst_path: Arc<str>,
         pub bloom: BloomFilter, pub index: Vec<BlockIndexEntry>, pub bounds: SstBounds,
+        pub zonemaps: Vec<BlockZoneMap>,
     }
     pub struct BuiltSst { pub bytes: B, pub meta_tail_offset: u64, pub bounds: SstBounds, pub tenant_bytes: BTreeMap<Tid, u64> }
 }
 use {BlockIndexEntry as Bie, BuiltSst as Bs, DecodedBlock as Db, SstFooterMeta as Sfm};
 def_struct! {
     #[derive(Default)]
-    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool);
+    pub struct SstBuilder(usize, usize, BytesMut, Vec<(B, Ev)>, usize, Vec<Bie>, Vec<(u64, u64)>, Option<B>, Vec<u8>, Lsn, Lsn, u64, BTreeMap<Tid, u64>, bool, Vec<BlockZoneMap>);
 }
 impl SstBuilder {
     def_fns! {
@@ -65,7 +370,9 @@ impl SstBuilder {
             self.4 += entry_sz; self.3.push((ik, val)); when!(self.4 >= self.0 => self.flush_block()); Ok(())
         }
         fn flush_block(&mut self) {
-            ret_if!(self.3.is_empty(), ()); let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
+            ret_if!(self.3.is_empty(), ());
+            let zm = build_block_zonemap(&self.3);
+            let (first_internal_key, mut raw) = (self.3[0].0.clone(), BytesMut::with_capacity(self.4 + 4));
             raw.put_u32_le(self.3.len() as u32); for (k, v) in self.3.drain(..) {
                 let (tag, vb) = pick!(let Ev::Put(b) = v => (1u8, b) ; (0, B::new()));
                 raw.put_u32_le(k.len() as u32); raw.put_u8(tag); raw.put_u32_le(vb.len() as u32); raw.put_slice(&k); raw.put_slice(&vb);
@@ -73,14 +380,24 @@ impl SstBuilder {
             self.4 = 0; let (comp, offset) = (lz4_flex::compress_prepend_size(&raw), self.2.len() as u64);
             self.2.put_slice(&comp); self.2.put_u32_le(crc32fast::hash(&comp));
             self.5.push(Bie { first_internal_key, offset, len: (self.2.len() as u64 - offset) as u32 });
+            self.14.push(zm);
         }
         pub fn finish(mut self) -> R<Bs> {
             bail_if!(self.11 == 0, int_err("cannot finish empty SSTable")); self.flush_block();
             let meta_tail_offset = self.2.len() as u64; let flt = BloomFilter::from_hashes_with_prefix(self.6.into_iter(), self.1, self.13).encode();
             let idx = bincode::serialize(&self.5).map_err(|e| int_err(format!("sst index: {e}")))?;
             let bounds = SstBounds { min_user_key: self.7.unwrap_or_default(), max_user_key: B::from(self.8), min_ts: self.9, max_ts: self.10, entry_count: self.11 };
-            let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?; let mut f = BytesMut::with_capacity(FOOTER_LEN);
+            let meta = bincode::serialize(&bounds).map_err(|e| int_err(format!("sst meta: {e}")))?;
+            let has_zm = self.14.iter().any(|z| !z.has_non_pure_row && !z.cols.is_empty());
+            let mut f = BytesMut::with_capacity(FOOTER_LEN);
             for s in [flt.as_ref(), idx.as_ref(), meta.as_ref()] { f.put_u64_le(self.2.len() as u64); self.2.put_slice(s); f.put_u64_le(s.len() as u64); }
+            // Stage 4: Append optional `ZM01`-tagged block ZoneMaps right after `bounds` inside the
+            // CRC-protected SMDBSST2 tail — 100% backward- AND forward-compatible with SMDBSST2 readers!
+            if has_zm {
+                let zms = bincode::serialize(&self.14).map_err(|e| int_err(format!("sst zonemaps: {e}")))?;
+                self.2.put_slice(ZM_TRAILER_MAGIC);
+                self.2.put_slice(&zms);
+            }
             let tail_crc = crc32fast::hash(&self.2[meta_tail_offset as usize..]);
             f.put_u32_le(crc32fast::hash(&f)); f.put_u32_le(tail_crc); f.put_slice(SST_MAGIC_V2); self.2.put_slice(&f);
             Ok(Bs { bytes: self.2.freeze(), meta_tail_offset, bounds, tenant_bytes: self.12 })
@@ -107,20 +424,44 @@ def_fns! {
     }
     fn parse_tail(sst: &Sm, id: u128, tail: &B, base: u64) -> R<Sfm> {
         bail_if!(tail.len() < FOOTER_LEN, cor("sst tail too small")); let f = &tail[tail.len() - FOOTER_LEN..];
-        let is_v2 = if &f[56..64] == SST_MAGIC_V2 { true } else if &f[56..64] == SST_MAGIC_V1 { false } else { return Err(cor("invalid sst magic")); };
-        bail_if!(u32_le(f, 48) != crc32fast::hash(&f[0..48]), cor("sst footer crc mismatch")); let body_end = tail.len() - FOOTER_LEN; if is_v2 {
+        let version: u8 = if &f[56..64] == SST_MAGIC_V3 { 3 } else if &f[56..64] == SST_MAGIC_V2 { 2 } else if &f[56..64] == SST_MAGIC_V1 { 1 } else { return Err(cor("invalid sst magic")); };
+        bail_if!(u32_le(f, 48) != crc32fast::hash(&f[0..48]), cor("sst footer crc mismatch")); let body_end = tail.len() - FOOTER_LEN; if version >= 2 {
             let s = usize::try_from(u64_le(f, 0).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
             bail_if!(s > body_end || u32_le(f, 52) != crc32fast::hash(&tail[s..body_end]), cor("sst tail crc mismatch"));
         }
-        let part = |i: usize| -> R<B> {
+        let part_range = |i: usize| -> R<(usize, usize)> {
             let s = usize::try_from(u64_le(f, i).checked_sub(base).ok_or_else(|| cor("sst tail underflow"))?).map_err(|_| cor("sst tail overflow"))?;
             let len = usize::try_from(u64_le(f, i + 8)).map_err(|_| cor("sst tail overflow"))?;
             let e = s.checked_add(len).ok_or_else(|| cor("sst tail overflow"))?; bail_if!(e > body_end, cor("sst tail out of bounds"));
-            Ok(tail.slice(s..e))
-        }; Ok(Sfm {
-            sst_id_num: id, sst_id: Arc::from(sst.id.as_str()), sst_path: Arc::from(sst.path.as_str()), bloom: BloomFilter::decode(part(0)?)?,
-            index: de_exact(&part(16)?).ok_or_else(|| cor("sst index: corrupt or trailing bytes"))?,
-            bounds: de_exact(&part(32)?).ok_or_else(|| cor("sst meta: corrupt or trailing bytes"))?,
+            Ok((s, e))
+        };
+        let (fs, fe) = part_range(0)?;
+        let (is, ie) = part_range(16)?;
+        let (bs, be) = part_range(32)?;
+        let index: Vec<Bie> = de_exact(&tail.slice(is..ie)).ok_or_else(|| cor("sst index: corrupt or trailing bytes"))?;
+        let bounds: SstBounds = de_exact(&tail.slice(bs..be)).ok_or_else(|| cor("sst meta: corrupt or trailing bytes"))?;
+        let zonemaps: Vec<BlockZoneMap> = if version >= 2 && be < body_end {
+            let extra = &tail[be..body_end];
+            let payload = if version >= 3 {
+                extra
+            } else if extra.len() >= 4 && &extra[..4] == ZM_TRAILER_MAGIC {
+                &extra[4..]
+            } else {
+                &[][..]
+            };
+            if payload.is_empty() {
+                Vec::new()
+            } else {
+                let zms: Vec<BlockZoneMap> = de_exact(payload).ok_or_else(|| cor("sst zonemaps: corrupt or trailing bytes"))?;
+                bail_if!(zms.len() != index.len(), cor("sst zonemaps length mismatch"));
+                zms
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Sfm {
+            sst_id_num: id, sst_id: Arc::from(sst.id.as_str()), sst_path: Arc::from(sst.path.as_str()),
+            bloom: BloomFilter::decode(tail.slice(fs..fe))?, index, bounds, zonemaps,
         })
     }
 }
@@ -136,15 +477,24 @@ impl SstSeq {
         }
     }
 }
-const COMPACT_PREFETCH_BLOCKS: usize = 4;
+const COMPACT_PREFETCH_BLOCKS: usize = 8;
 struct CursorPrefetch {
     bypass_cache: bool,
     seq_blocks: u16,
     queue: std::collections::VecDeque<(usize, tokio::task::JoinHandle<R<Arc<Db>>>)>,
+    zone_preds: Option<Arc<[ZoneMapPred]>>,
+    zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl CursorPrefetch {
-    fn normal() -> Self { Self { bypass_cache: false, seq_blocks: 0, queue: std::collections::VecDeque::new() } }
-    fn bypass() -> Self { Self { bypass_cache: true, seq_blocks: 0, queue: std::collections::VecDeque::new() } }
+    fn normal() -> Self {
+        Self { bypass_cache: false, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds: None, zonemap_skipped: None }
+    }
+    fn bypass() -> Self {
+        Self { bypass_cache: true, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds: None, zonemap_skipped: None }
+    }
+    fn with_opts(bypass_cache: bool, zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>) -> Self {
+        Self { bypass_cache, seq_blocks: 0, queue: std::collections::VecDeque::new(), zone_preds, zonemap_skipped }
+    }
     fn clear(&mut self) {
         self.seq_blocks = 0;
         for (_, h) in self.queue.drain(..) { h.abort(); }
@@ -156,12 +506,19 @@ impl Drop for CursorPrefetch {
 def_struct! { pub struct SstCursor(Option<SstReader>, usize, Option<B>, Option<B>, Option<Arc<Db>>, usize, Option<Box<SstSeq>>, CursorPrefetch); }
 impl SstCursor {
     def_fns! {
+        #[allow(dead_code)]
         pub(crate) fn concat(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>) -> Self {
             Self::concat_with_bypass(st, ca, sm, ssts, r, false)
         }
         pub(crate) fn concat_with_bypass(st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>, bypass: bool) -> Self {
+            Self::concat_opts(st, ca, sm, ssts, r, bypass, None, None)
+        }
+        pub(crate) fn concat_opts(
+            st: Osc, ca: Tc, sm: usize, ssts: Vec<Sm>, r: Option<(&[u8], &[u8])>,
+            bypass: bool, zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+        ) -> Self {
             let rng = r.map(|(s, e)| (B::copy_from_slice(s), B::copy_from_slice(e)));
-            Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))), if bypass { CursorPrefetch::bypass() } else { CursorPrefetch::normal() })
+            Self(None, 0, None, None, None, 0, Some(Box::new(SstSeq(st, ca, sm, ssts, 0, rng))), CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped))
         }
         pub fn peek(&self) -> Option<(&[u8], &Ev)> { self.4.as_ref()?.entries.get(self.5).map(|(k, v)| (k.as_ref(), v)) }
         pub async fn next_internal(&mut self, skip: Option<&[u8]>) -> R<Option<(B, Ev)>> {
@@ -246,10 +603,10 @@ impl SstCursor {
             self.0 = Some(r);
         }
         fn schedule_prefetch(&mut self) {
-            let max_depth = if self.7.bypass_cache || self.7.seq_blocks >= 6 {
+            let max_depth = if self.7.bypass_cache || self.7.seq_blocks >= 4 {
                 COMPACT_PREFETCH_BLOCKS
             } else if self.7.seq_blocks >= 2 {
-                2
+                4
             } else {
                 return;
             };
@@ -259,6 +616,14 @@ impl SstCursor {
             while self.7.queue.len() < max_depth {
                 let Some(bm) = r.0.index.get(bi).cloned() else { break; };
                 if let Some(ref e) = self.3 && !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() { break; }
+                // Stage 4: Never issue I/O or prefetch for blocks provably disjoint by SST v3 ZoneMap!
+                if let Some(ref zp) = self.7.zone_preds
+                    && let Some(zm) = r.0.zonemaps.get(bi)
+                    && !zm.may_match(zp)
+                {
+                    bi += 1;
+                    continue;
+                }
                 // For normal cache-backed scans, skip spawning a task if the block is already hot in L1.
                 if !self.7.bypass_cache && r.2.has_l1_block(Bck { sst_id: r.0.sst_id_num, offset: bm.offset }) {
                     break;
@@ -278,6 +643,17 @@ impl SstCursor {
                     when!(let Some(e) = &self.3, !cmp_ik(&bm.first_internal_key, e, u64::MAX).is_lt() => self.7.clear(); (self.0, self.6) = (None, None); return Ok(false));
                     let cur_bi = self.1;
                     self.1 += 1;
+                    // Stage 4: Skip disjoint bottom-level SST v3 data blocks WITHOUT reading or decompressing!
+                    if let Some(ref zp) = self.7.zone_preds
+                        && let Some(zm) = self.0.as_ref().and_then(|r| r.0.zonemaps.get(cur_bi))
+                        && !zm.may_match(zp)
+                    {
+                        if let Some(ref cnt) = self.7.zonemap_skipped {
+                            cnt.fetch_add(1, RLX);
+                        }
+                        self.2 = None;
+                        continue;
+                    }
                     self.7.seq_blocks = self.7.seq_blocks.saturating_add(1);
                     let prefetched = if self.7.queue.front().is_some_and(|(idx, _)| *idx == cur_bi) {
                         self.7.queue.pop_front().map(|(_, h)| h)
@@ -433,13 +809,22 @@ impl SstReader {
         pub async fn scan_range(&self, s: &[u8], e: &[u8], ts: Lsn) -> R<Vec<(B, Lsn, Ev)>> {
             self.scan_range_limit(s, e, ts, None, false, |_, _| false).await
         }
+        pub(crate) fn sst_id(&self) -> &str { self.0.sst_id.as_ref() }
         pub(crate) fn may_contain_write_prefix(&self, pfx_hash: (u64, u64)) -> bool {
             !self.0.bloom.has_write_prefix_bloom() || self.0.bloom.may_contain_hashes(pfx_hash)
         }
         pub fn into_cursor_all(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::normal()) }
         pub(crate) fn into_cursor_all_bypass(self) -> SstCursor { SstCursor(Some(self), 0, None, None, None, 0, None, CursorPrefetch::bypass()) }
         pub fn into_cursor_range(self, s: &[u8], e: &[u8]) -> SstCursor {
-            let mut c = SstCursor(None, 0, None, None, None, 0, None, CursorPrefetch::normal()); c.init_reader(self, Some((s, e))); c
+            self.into_cursor_range_opts(s, e, false, None, None)
+        }
+        pub(crate) fn into_cursor_range_opts(
+            self, s: &[u8], e: &[u8], bypass: bool,
+            zone_preds: Option<Arc<[ZoneMapPred]>>, zonemap_skipped: Option<Arc<std::sync::atomic::AtomicU64>>,
+        ) -> SstCursor {
+            let mut c = SstCursor(None, 0, None, None, None, 0, None, CursorPrefetch::with_opts(bypass, zone_preds, zonemap_skipped));
+            c.init_reader(self, Some((s, e)));
+            c
         }
         pub fn into_cursor_range_rev(self, s: &[u8], e: &[u8], ts: Lsn) -> SstRevCursor {
             let done = self.0.index.is_empty() || self.range_empty(s, e);

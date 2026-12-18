@@ -65,6 +65,10 @@ simpledb cluster apply --file cluster.json --expected-revision "$revision" --ado
 
 ## 复现故障演练
 
+原址重启时，上一个进程的 TSO 租约可能仍然有效。使用 etcd 选主的内嵌 TSO 在启动时保留 8 秒的重试窗口。遇到租约刚过期或已由另一台 Router 接管的情况，Router 重新发现主节点，避免向自身转发或抢占有效租约。
+
+旧版接管和灾难演练冷启动后，脚本等待两台 Router 都注册、集群恢复服务与冗余，并在一秒内连续从两端读回预期行集。行集不符会立即失败。持续写入场景在两台 Router 都就绪后，按每笔请求的结果核对冷启动数据。
+
 在隔离的 OrbStack Ubuntu 中从仓库根目录执行。准备 Rust 工具链、Python 3、支持 `--aws-sigv4` 的 curl、etcd 和 MinIO 可执行文件。[演练脚本](../crates/simpledb-bin/tests/managed_ha_drill.py) 使用随机回环端口、新的 etcd 数据目录和 MinIO 桶，不需要连接已有服务。`--logs` 必须指定不存在的新目录，省略时自动清理。日志目录可能包含测试服务数据，不能作为生产备份。
 
 ```sh
@@ -75,6 +79,7 @@ drill=crates/simpledb-bin/tests/managed_ha_drill.py
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --release --workspace --no-fail-fast -- --test-threads=4
 for mode in etcd_pending s3_sync; do
+  python3 "$drill" --bin "$bin" --wal "$mode" --scenario recovery
   python3 "$drill" --bin "$bin" --wal "$mode" --scenario cycles --rounds 20
   python3 "$drill" --bin "$bin" --wal "$mode" --late-start \
     --scenario binding controlled capacity repair controller session watches safety store_pause disaster
@@ -93,7 +98,9 @@ fi
 
 常规 Cargo 测试会跳过需要真实后端的用例。另行准备仅供测试的三成员 etcd 和空 MinIO 桶，设置 `SIMPLEDB_TEST_ETCD_ENDPOINTS`、`SIMPLEDB_TEST_S3_ENDPOINT`、`SIMPLEDB_TEST_S3_BUCKET`、`SIMPLEDB_TEST_S3_ACCESS_KEY` 和 `SIMPLEDB_TEST_S3_SECRET_KEY`，执行 `cargo test --locked --release --workspace --no-fail-fast -- --ignored --test-threads=1`。不得引向生产端点。
 
-每轮 `cycles` 先执行受控迁主，写入带幂等键的六行事务，随后强制终止新主。原主须以更高 term 和 writer epoch 接管。第二台 Router 重放相同请求时必须命中幂等结果，两台 Router 分别再写入六行并读回完整行集，最后按原配置重启故障节点并检查热备。
+`recovery` 单独运行，在 `etcd_pending` 下启用异步灾备，在 `s3_sync` 下启用严格灾备。演练创建分区表、删除另一张表并跨分片写入，等待 MinIO 中的已归档 WAL 覆盖各主节点的写入边界。在最后一次写入前后各压实一个分片，验证 SST 已归档，同时覆盖仅回放 WAL、从 SST 继续回放 WAL 和完全压实三种恢复路径，然后停止所有计算进程和原三成员 etcd。使用全新的三成员 etcd 执行恢复计划、恢复和激活，核对表数及两台 Router 的完整行集，重放故障前的幂等请求并继续写入。该演练验证归档完成后的恢复，无法度量异步模式下尚未归档的写入损失。
+
+每轮 `cycles` 先执行受控迁主，写入带幂等键的六行事务，随后强制终止新主。原主须以更高 term 和 writer epoch 接管。第二台 Router 重放相同请求时必须命中幂等结果，两台 Router 分别再写入六行并读回完整行集，再按原配置重启故障节点并检查热备。
 
 `traffic` 的两个写入线程分别向一个 Router 按每秒 20 个六行请求计划发起写入。单独统计未发出的时间槽。故障后重启全部计算进程，通过两个 Router 对照逐笔结果，检查已确认事务、明确拒绝、未知结果、重复键、部分提交和实际值。脚本不会把未经核实的请求记为成功。
 

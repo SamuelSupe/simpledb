@@ -913,7 +913,7 @@ impl DistributedRuntime {
                 }
             }
             let pk_cols = meta.schema.pk_col_indices(); let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
-            let allow_refresh = sess.as_deref().map_or(true, |s| simpledb_common::IsolationRules::allow_lock_refresh(&simpledb_common::IsolationPolicy::new(s.isolation)));
+            let allow_refresh = sess.as_deref().is_none_or(|s| simpledb_common::IsolationRules::allow_lock_refresh(&simpledb_common::IsolationPolicy::new(s.isolation)));
             let fixed_snap_ts = sess.as_deref().map(|s| s.start_ts);
             'attempt: for attempt in 0..=16usize {
                 let mut for_update_ts = if allow_refresh {

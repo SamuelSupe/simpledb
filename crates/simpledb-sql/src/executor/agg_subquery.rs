@@ -176,7 +176,7 @@ items! {
                 let mut prefix_acc: Vec<Vec<&Row>> = vec![Vec::new(); k];
                 let n = pairs.len();
                 for i in 0..n {
-                    for p in 0..k { prefix_acc[p].extend_from_slice(&pairs[i].1); }
+                    for acc in &mut prefix_acc { acc.extend_from_slice(&pairs[i].1); }
                     let diff = if i + 1 < n {
                         (0..k).find(|&j| cmp_datum_collation(&pairs[i].0[j], &pairs[i + 1].0[j], gcols[j]) != Ord::Equal)
                     } else { None };

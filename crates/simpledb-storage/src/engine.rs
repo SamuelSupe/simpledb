@@ -202,6 +202,9 @@ define_storage_engine! {
             let mut seek_buf = Vec::new();
             self.visit_raw_puts(s, e, ts, &mut |k, v| Ok(!matches!(f(k, v, &mut seek_buf)?, VisitAction::Stop))).await
         }
+        async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, _opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
+            self.visit_raw_puts_seek(s, e, ts, f).await
+        }
         async fn scan_raw(&self, s: &[u8], e: &[u8], ts: Lsn) -> KvVec;
         async fn scan_raw_limit(&self, s: &[u8], e: &[u8], ts: Lsn, lim: usize) -> KvVec {
             let mut out = self.scan_raw(s, e, ts).await?; out.truncate(lim); Ok(out)
@@ -279,6 +282,7 @@ impl TenantScopedStorage {
         visit_puts(f: VisFn<'_>) [false => ()] => visit_raw_puts : ();
         visit_puts_with_lsn(f: VisLsnFn<'_>) [false => ()] => visit_raw_puts_with_lsn : ();
         visit_puts_seek(f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek : ();
+        visit_puts_seek_opts(opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) [false => ()] => visit_raw_puts_seek_opts : ();
     }
     tenant_fwd! { commit commit_ops() => commit_batch; }
     tenant_fwd! {
@@ -568,9 +572,12 @@ impl LsmCore {
             self.visit_entries_lsn((s, e, None, ts), |uk, v, kts| pick!(let Ev::Put(b) = v => f(uk, b, kts) ; Ok(true))).await
         }
         async fn visit_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
+            self.visit_puts_seek_opts(s, e, ts, &crate::sstable::ScanOpts::default(), f).await
+        }
+        async fn visit_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
             ret_if!(s >= e, Ok(()));
             let snap = self.snap_read(ts, None)?;
-            self.visit_entries_snap_seek(snap, (s, e, None, ts), |uk, v, _, sb| {
+            self.visit_entries_snap_seek_opts(snap, (s, e, None, ts), opts, |uk, v, _, sb| {
                 pick!(let Ev::Put(b) = v => f(uk, b, sb) ; Ok(VisitAction::Continue))
             }).await
         }
@@ -820,7 +827,14 @@ impl LsmCore {
             }).await
         }
         async fn visit_entries_snap_seek(
+            &self, snap: ReadSnap, rng: (&[u8], &[u8], Option<Lsn>, Lsn),
+            on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<VisitAction>,
+        ) -> R<()> {
+            self.visit_entries_snap_seek_opts(snap, rng, &crate::sstable::ScanOpts::default(), on).await
+        }
+        async fn visit_entries_snap_seek_opts(
             &self, (mems, m): ReadSnap, (s, e, after, ts): (&[u8], &[u8], Option<Lsn>, Lsn),
+            opts: &crate::sstable::ScanOpts,
             mut on: impl FnMut(&[u8], &Ev, Lsn, &mut Vec<u8>) -> R<VisitAction>,
         ) -> R<()> {
             ret_if!(s >= e || after.is_some_and(|a| a >= ts), Ok(())); let (eager, groups, total) = Self::collect_ssts(&m, s, e, after, ts);
@@ -832,10 +846,37 @@ impl LsmCore {
                 if jumps > 0 { self.scan_amp.seek_jumps.fetch_add(jumps, RLX); }
                 return Ok(());
             }
+            // Stage 4 MVCC ZoneMap safety: ONLY allow block skipping on the bottom-most non-overlapping
+            // SST(s) when `sst_clips` is empty, guaranteeing no upper-level update can ever be skipped
+            // to unmask an older stale version in a deeper level.
+            let bottom_ids: std::collections::HashSet<String> = if opts.zone_preds.is_some() && m.sst_clips.is_empty() {
+                if let Some((last_lvl, dis)) = groups.last() {
+                    if last_lvl.len() == 1 || *dis {
+                        last_lvl.iter().map(|x| x.id.clone()).collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    }
+                } else if eager.len() == 1 {
+                    std::iter::once(eager[0].id.clone()).collect()
+                } else {
+                    std::collections::HashSet::new()
+                }
+            } else {
+                std::collections::HashSet::new()
+            };
+            let bypass = opts.bypass_cache;
             let (st, ca) = (&self.store, &self.cache); let mut srcs = self.open_range_sources(mems, &m, (eager, groups), (s, e, false),
                 |mt| MergeSource::Mem(mt.cursor_range(s, e)),
-                |mat, sm| MergeSource::Sst(Box::new(SstCursor::concat(st.clone(), ca.clone(), sm, mat, Some((s, e))))),
-                |r, a, b| MergeSource::Sst(Box::new(r.into_cursor_range(a, b)))).await?;
+                |mat, sm| {
+                    let allow_zm = !bottom_ids.is_empty() && mat.iter().all(|x| bottom_ids.contains(&x.id));
+                    let (zp, zc) = if allow_zm { (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone()) } else { (None, None) };
+                    MergeSource::Sst(Box::new(SstCursor::concat_opts(st.clone(), ca.clone(), sm, mat, Some((s, e)), bypass, zp, zc)))
+                },
+                |r, a, b| {
+                    let allow_zm = !bottom_ids.is_empty() && bottom_ids.contains(r.sst_id());
+                    let (zp, zc) = if allow_zm { (opts.zone_preds.clone(), opts.zonemap_blocks_skipped.clone()) } else { (None, None) };
+                    MergeSource::Sst(Box::new(r.into_cursor_range_opts(a, b, bypass, zp, zc)))
+                }).await?;
             let mut i = 0; while i < srcs.len() { pick!(srcs[i].seek_next_visible(ts, None, false).await? => i += 1 ; _ = srcs.swap_remove(i)); }
             let (mut last, mut has, mut seek_buf) = (Vec::with_capacity(64), false, Vec::with_capacity(64));
             let (mut vis_keys, mut seek_jumps, mut blocks_skipped) = (0u64, 0u64, 0u64);
@@ -1913,6 +1954,9 @@ impl_storage_engine! {
         async fn visit_raw_puts_seek(&self, s: &[u8], e: &[u8], ts: Lsn, f: VisSeekFn<'_>) -> R<()> {
             self.inner.check_unfenced()?; self.inner.core.visit_puts_seek(s, e, ts, f).await?; self.inner.check_unfenced()
         }
+        async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
+            self.inner.check_unfenced()?; self.inner.core.visit_puts_seek_opts(s, e, ts, opts, f).await?; self.inner.check_unfenced()
+        }
         async fn wait_for_lsn(&self, min_lsn: Lsn, _t: Duration) -> R<Lsn> {
             self.inner.check_unfenced()?; let cur = self.visible_lsn();
             bail_if!(min_lsn > cur, E::ReplicaStale { local_lsn: cur, required_lsn: min_lsn }); Ok(cur)
@@ -2234,6 +2278,13 @@ impl_storage_engine! {
             let mut em = false;
             match self.core.visit_puts_seek(s, e, ts, &mut |k, v, sb| { em = true; f(k, v, sb) }).await {
                 Err(E::Storage(_)) if !em && ts >= self.min_retained_gc_ts() => { let _ = self.sync_once().await; self.core.visit_puts_seek(s, e, ts, f).await }
+                o => o,
+            }
+        }
+        async fn visit_raw_puts_seek_opts(&self, s: &[u8], e: &[u8], ts: Lsn, opts: &crate::sstable::ScanOpts, f: VisSeekFn<'_>) -> R<()> {
+            let mut em = false;
+            match self.core.visit_puts_seek_opts(s, e, ts, opts, &mut |k, v, sb| { em = true; f(k, v, sb) }).await {
+                Err(E::Storage(_)) if !em && ts >= self.min_retained_gc_ts() => { let _ = self.sync_once().await; self.core.visit_puts_seek_opts(s, e, ts, opts, f).await }
                 o => o,
             }
         }

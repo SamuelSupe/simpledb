@@ -1,4 +1,5 @@
 pub mod cbo;
+pub mod cell_task;
 pub mod collated_ops;
 mod collations;
 pub mod constraints;
@@ -22,6 +23,7 @@ pub mod stream_scan;
 mod table_data;
 pub mod triggers;
 pub mod unnest;
+pub mod vec_batch;
 pub mod window;
 pub use dist_plan::{DistributedPlan, ShuffleJoinType, SortLimit, eval_range_bound_sql, is_internal_gidx_table, plan_distributed_sql};
 pub use engine::{PreparedStmtInfo, QueryRequestOpts, SqlEngine};

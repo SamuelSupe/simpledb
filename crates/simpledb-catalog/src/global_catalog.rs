@@ -203,6 +203,22 @@ impl EtcdGlobalCatalog {
         }
         Ok(())
     }
+    async fn record_dr_table(&self, meta: &GlobalTableMeta) -> DbResult<()> {
+        if self.dr.get().is_none() { return Ok(()); }
+        self.record_dr(simpledb_common::dr::DrMetaOp::TableUpserted {
+            tenant: meta.tenant_slug.clone(),
+            db: meta.db_name.clone(),
+            table: meta.schema.name.clone(),
+            schema_version: meta.schema_version,
+            meta_json: enc_json(meta)?,
+        }).await
+    }
+    async fn record_dr_drop(&self, tenant: &str, db: &str, table: &str, schema_version: u64) -> DbResult<()> {
+        if self.dr.get().is_none() { return Ok(()); }
+        self.record_dr(simpledb_common::dr::DrMetaOp::TableDeleted {
+            tenant: tenant.to_owned(), db: db.to_owned(), table: table.to_owned(), schema_version,
+        }).await
+    }
     m_fns! { self;
         fn k(s: &str) -> String => format!("{}/{s}", self.base);
         fn tk(t: &str, d: &str, tbl: &str) -> String => format!("{}/tables/{}/{}/{}", self.base, enc_seg(t), enc_seg(d), enc_seg(tbl));
@@ -262,22 +278,14 @@ impl_gc_store! { EtcdGlobalCatalog; self;
         let mut m = m; let tk = self.tk(&m.tenant_slug, &m.db_name, &m.schema.name);
         let err = || DbError::WriteConflict("pending distributed DDL or catalog CAS contention".into());
         let saved = self.mutate_table_cas(&tk, false, err, |v| { (m.schema_version, m.updated_at_ms) = (v, now_unix_ms()); Ok((TxnOp::put(tk.as_str(), enc_json(&m)?, None), m.clone())) }).await?.unwrap();
-        self.record_dr(simpledb_common::dr::DrMetaOp::TableUpserted {
-            tenant: saved.tenant_slug.clone(),
-            db: saved.db_name.clone(),
-            table: saved.schema.name.clone(),
-            schema_version: saved.schema_version,
-            meta_json: enc_json(&saved)?,
-        }).await?;
+        self.record_dr_table(&saved).await?;
         Ok(saved)
     };
     delete_table(t: &str, d: &str, tbl: &str) -> bool => {
         let tk = self.tk(t, d, tbl); let err = || DbError::ServerBusy(format!("etcd CAS contention on {tk}"));
         let deleted = self.mutate_table_cas(&tk, true, err, |v| Ok((TxnOp::delete(tk.as_str(), None), v))).await?;
         if let Some(sv) = deleted {
-            self.record_dr(simpledb_common::dr::DrMetaOp::TableDeleted {
-                tenant: t.to_owned(), db: d.to_owned(), table: tbl.to_owned(), schema_version: sv,
-            }).await?;
+            self.record_dr_drop(t, d, tbl, sv).await?;
             Ok(true)
         } else { Ok(false) }
     };

@@ -218,6 +218,18 @@ async fn dr_stage1_dual_plane_spec_meta_log_commits_orphans_pins_and_tso_monoton
         assert!(pg.is_path_protected(&format!("sst/{ls_id}_0001.sst")));
     }
 
+    // Older live archives could allocate table IDs while omitting the Router
+    // binding. A complete WAL is insufficient to serve that catalog.
+    meta.append_meta_op(1, DrMetaOp::TableIdFloor { next_table_id: (1 << 31) + 1 }).await.unwrap();
+    assert!(matches!(DrRecoveryEngine::verify(dr_store.clone(), &data_root_uri, true).await,
+        Err(simpledb_common::DbError::Corruption(_))));
+    meta.append_meta_op(1, DrMetaOp::ReplayBinding {
+        domain: serde_json::to_string(&("catalog", "ls-0", "embedded")).unwrap(),
+        default_cell: "bootstrap-id".into(), sharded: true,
+    }).await.unwrap();
+    let state = meta.load_and_verify_meta_state(None).await.unwrap();
+    assert!(DrRecoveryEngine::verify(dr_store.clone(), &data_root_uri, true).await.unwrap().ok);
+
     // 5. Competing generation fencing + warm-cache zombie fencing + path traversal rejection!
     assert!(
         meta.freeze_for_restore(&g1, "../generations/00000000000000000002_active", 5555, "/simpledb-dr", state.meta_seq, "plan-abc").await.is_err(),

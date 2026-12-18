@@ -113,7 +113,7 @@ pub fn sort_dedup_slice_collated(
 
 /// Compiled single-expression evaluator avoiding per-row AST traversal and linear `RowScope::resolve`.
 #[derive(Clone)]
-pub(crate) enum EvalStep {
+pub enum EvalStep {
     Col(usize),
     Compiled(CompiledExpr),
     Ast(Box<E>),
@@ -121,7 +121,7 @@ pub(crate) enum EvalStep {
 
 impl EvalStep {
     #[inline]
-    pub(crate) fn compile(e: &E, sc: &RowScope) -> Self {
+    pub fn compile(e: &E, sc: &RowScope) -> Self {
         if let Some(ci) = try_resolve_col(e, sc) {
             Self::Col(ci)
         } else if let Some(ce) = CompiledExpr::try_compile(e, sc) {
@@ -132,7 +132,7 @@ impl EvalStep {
     }
 
     #[inline]
-    pub(crate) fn eval(&self, row: &[D], sc: &RowScope) -> DbResult<D> {
+    pub fn eval(&self, row: &[D], sc: &RowScope) -> DbResult<D> {
         match self {
             Self::Col(i) => Ok(row.get(*i).cloned().unwrap_or(D::Null)),
             Self::Compiled(ce) => ce.eval(row),
@@ -149,7 +149,7 @@ pub(crate) enum PredStep {
 
 impl PredStep {
     #[inline]
-    pub(crate) fn compile(e: &E, sc: &RowScope) -> Self {
+    pub fn compile(e: &E, sc: &RowScope) -> Self {
         match CompiledPred::try_compile(e, sc) {
             Some(cp) => Self::Compiled(cp),
             None => Self::Ast(Box::new(e.clone())),
@@ -250,8 +250,8 @@ pub(crate) type WindowAggOut = (RowScope, Vec<Row>, Vec<Si>, Option<OrderBy>);
 /// `try_resolve_col`, SELECT-alias expansion in `HAVING` and `ORDER BY`, compiled expressions, and
 /// exact `CellBudget` / `QueryQos` memory & deadline accounting.
 pub(crate) struct InMemoryGroupAgg {
-    group_steps: Vec<EvalStep>,
-    group_colls: Vec<C>,
+    pub(crate) group_steps: Vec<EvalStep>,
+    pub(crate) group_colls: Vec<C>,
     agg_specs: Vec<AggSlot>,
     groups: GroupBuckets,
     group_count: usize,

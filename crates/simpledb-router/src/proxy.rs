@@ -933,7 +933,11 @@ afns! {
             // Any exclusive Access sets `access/request/w/` and waits until all live Routers drain
             // `inflight_lease_fast` to 0 and acknowledge the barrier revision in etcd. When only
             // table-level F1 DDL jobs are active, unrelated tables stay on `lease_fast`.
-            let lease_guard = if !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some() {
+            // An analytical scan may outlive the short node lease. Acquire the ordinary
+            // shared Access key up front, never extend a lease_fast guard past its fence.
+            let long_read = matches!(&preplanned, Some((_, simpledb_sql::DistributedPlan::Relational { .. }
+                | simpledb_sql::DistributedPlan::TwoStageAgg { .. })));
+            let lease_guard = if !long_read && !hold_on_forward && !exclusive && snap.is_none() && dist.tso.bootstrap.etcd.is_some() {
                 if dist.schema_lease.active_job_count() > 0 && path == "/v1/query" && let Some(q) = query.as_ref() {
                     let cur_gen = dist.catalog.snapshot_gen();
                     if !preplanned.as_ref().is_some_and(|(g, _)| *g == cur_gen) {

@@ -250,6 +250,9 @@ impl AccState {
             }
         }
     }
+    pub(crate) fn merge_wire_pub(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {
+        self.merge_wire(other, coll, b)
+    }
     fn merge_wire(&mut self, other: St, coll: C, b: &mut CellBudget) -> DbResult<()> {
         match (self, other) {
             (me @ Self::Distinct(..), St::Distinct(ovs)) => {
@@ -260,7 +263,7 @@ impl AccState {
             _ => Ok(()),
         }
     }
-    fn into_wire(self) -> St { match self { Self::Wire(s) => s, Self::Distinct(_, vs, _, _) => St::Distinct(vs) } }
+    pub(crate) fn into_wire(self) -> St { match self { Self::Wire(s) => s, Self::Distinct(_, vs, _, _) => St::Distinct(vs) } }
     pub(crate) fn finalize(self, op: &Op, coll: C) -> D {
         match (self, op) {
             (Self::Distinct(_, vs, _, _), Op::CountExpr { .. }) => D::Int64(vs.len() as i64),
@@ -434,98 +437,75 @@ fns! {
         let perc = PercolatorStorage::new(engine.clone());
         let sk = cd::encode_mvcc_write_subtag_prefix(tid, schema.table_id, MVCC_SUBTAG_ROW);
         let ek = cd::prefix_end(&sk).ok_or_else(|| DbError::Internal("prefix overflow".into()))?;
-        if ov.is_empty() && let Some((gb, ops, tgs, max_t)) = plan_fast_int(schema, plan) {
-            const DENSE_MAX: usize = 4096;
-            let (mut vals, mut scanned, mut fb) = (vec![None::<i64>; tgs.len()], 0u64, false);
-            let (mut one, mut dense, mut dense_cnt, mut map) = (
-                vec![EMPTY_FAST; ops.len()],
-                Vec::<Option<Vec<FastAcc>>>::new(),
-                0usize,
-                HashMap::new(),
-            );
-            perc.mvcc_visit_puts(tid, schema.table_id, &sk, &ek, read_ts, |_, raw| {
-                scanned += 1; budget.tick(scanned as usize)?;
-                if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? { fb = true; return Ok(false); }
-                let accs = match gb {
-                    None => &mut one,
-                    Some(gs) => match vals[gs] {
-                        Some(k) if (0..DENSE_MAX as i64).contains(&k) => {
-                            let idx = k as usize;
-                            if idx >= dense.len() {
-                                let new_len = (idx + 1).next_power_of_two().min(DENSE_MAX);
-                                dense.resize(new_len, None);
-                            }
-                            if dense[idx].is_none() {
-                                go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
-                                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
-                                )));
-                                budget.charge_mem(64 + ops.len() as u64 * 48)?;
-                                dense_cnt += 1;
-                                dense[idx] = Some(vec![EMPTY_FAST; ops.len()]);
-                            }
-                            dense[idx].as_mut().unwrap()
-                        }
-                        gk => {
-                            if !map.contains_key(&gk) {
-                                go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
-                                    format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
-                                )));
-                                budget.charge_mem(64 + ops.len() as u64 * 48)?;
-                            }
-                            map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
-                        }
-                    },
-                }; for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
-                    if code == 0 { a.0 = a.0.saturating_add(1); } else if let Some(v) = vals[s] {
-                        let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128)); *a = (n, sum, a.2.min(v), a.3.max(v), true);
-                    }
+
+        // Stage 1 + Stage 2: When write overlay is empty, check locks once and decide whether to
+        // fan out across K logical-key-aligned parallel sub-ranges (vectorized `ColumnBatch` + CSE
+        // when supported, otherwise raw-byte prefilter + zero-copy MVCC value scan).
+        if ov.is_empty() {
+            const PARALLEL_THRESHOLD: u64 = 16_384;
+            let approx = engine.approx_range_entries(&sk, &ek);
+            let vec_prog = crate::vec_batch::try_compile_vec_agg(schema, plan).map(Arc::new);
+            let workers = if approx >= PARALLEL_THRESHOLD {
+                std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4)
+            } else {
+                1
+            };
+            let ranges = if workers > 1 {
+                perc.split_mvcc_write_ranges(&sk, &ek, workers).await
+            } else {
+                vec![(sk.clone(), ek.clone())]
+            };
+
+            if ranges.len() > 1 {
+                perc.check_range_read_locks(tid, schema.table_id, &sk, &ek, read_ts)?;
+                if let Some(prof) = budget.profile() {
+                    prof.scan_parallel_workers
+                        .fetch_add(ranges.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-                Ok(true)
-            }).await?; go!(ret !fb => Ok(PartialAggBatch {
-                groups: match gb {
-                    None if scanned == 0 => Vec::new(),
-                    None => vec![(Vec::new(), fast_to_states(&ops, &one))],
-                    Some(_) => {
-                        let mut out = Vec::with_capacity(dense_cnt + map.len());
-                        for (idx, opt) in dense.into_iter().enumerate() {
-                            if let Some(a) = opt { out.push((vec![D::Int64(idx as i64)], fast_to_states(&ops, &a))); }
-                        }
-                        for (k, a) in map {
-                            out.push((vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a)));
-                        }
-                        out
-                    }
-                }, rows_scanned: scanned,
-            }));
+                let n_workers = ranges.len();
+                let mut handles = Vec::with_capacity(n_workers);
+                for (r_start, r_end) in ranges {
+                    let eng = engine.clone();
+                    let sch = schema.clone();
+                    let pl = plan.clone();
+                    let vp = vec_prog.clone();
+                    let mut wb = budget.fork_worker(n_workers);
+                    handles.push(tokio::spawn(async move {
+                        exec_partial_agg_subrange(&eng, &sch, tid, &pl, read_ts, &r_start, &r_end, false, vp.as_deref(), &mut wb).await
+                    }));
+                }
+                let mut worker_batches = Vec::with_capacity(n_workers);
+                for h in handles {
+                    let res = h.await.map_err(|e| DbError::Internal(format!("parallel partial_agg worker panicked: {e}")))?;
+                    worker_batches.push(res?);
+                }
+                return crate::vec_batch::merge_worker_batches(schema, plan, worker_batches, &mut budget);
+            }
+
+            // Single-range fast path (no spawn overhead): still gets zero-copy MVCC, raw prefilter, and ColumnBatch!
+            if let Some(prof) = budget.profile() {
+                prof.scan_parallel_workers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            return exec_partial_agg_subrange(engine, schema, tid, plan, read_ts, &sk, &ek, true, vec_prog.as_deref(), &mut budget).await;
         }
+
+        // Write-overlay path (in-transaction uncommitted writes): apply raw-byte prefilter to storage rows.
         let scope = table_scope(schema, plan.table_alias.as_deref()); let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
+        let raw_preds = we.as_ref().map(|e| crate::vec_batch::extract_raw_preds(e, schema, &scope)).unwrap_or_else(crate::vec_batch::ExtractedRawPreds::empty);
         let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope)); let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
-        // PERF-4: Compile group/agg steps + derive column-pruning mask & reusable row/key buffers!
         let gb_steps: Vec<crate::collated_ops::EvalStep> = gb_es.iter().map(|e| crate::collated_ops::EvalStep::compile(e, &scope)).collect();
         let agg_steps: Vec<Option<crate::collated_ops::EvalStep>> = agg_es.iter().map(|oe| oe.as_ref().map(|e| crate::collated_ops::EvalStep::compile(e, &scope))).collect();
         let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
-        let needed_mask = if has_virt {
-            None
-        } else {
-            let mut mask = vec![false; schema.columns.len()];
-            let mut mark = |e: &Expr| {
-                let _ = sqlparser::ast::visit_expressions(e, |sub| {
-                    if let Some(ci) = ex::try_resolve_col(sub, &scope) && ci < mask.len() { mask[ci] = true; }
-                    else if matches!(sub, Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _)) { mask.fill(true); }
-                    ControlFlow::<()>::Continue(())
-                });
-            };
-            if let Some(ref w) = we { mark(w); }
-            for e in &gb_es { mark(e); }
-            for e in agg_es.iter().flatten() { mark(e); }
-            mask.iter().any(|&v| !v).then_some(mask)
-        };
+        let needed_mask = derive_needed_mask(schema, &scope, we.as_deref(), &gb_es, &agg_es, has_virt);
         let (mut gmap, mut scanned) = (GroupTable::new(), 0u64);
         let (mut row_buf, mut blob_buf, mut gv_buf, mut gk_buf) = (
             Vec::with_capacity(schema.columns.len()), Vec::new(), Vec::with_capacity(gb_steps.len()), Vec::with_capacity(gb_steps.len()),
         );
         let mut feed = |raw: &Bytes| -> DbResult<bool> {
             scanned += 1; budget.tick(scanned as usize)?;
+            if !has_virt && !raw_preds.is_empty() && !cd::eval_raw_row_preds(raw, &raw_preds.preds, raw_preds.max_col)? {
+                return Ok(true);
+            }
             if has_virt {
                 row_buf = decode_row_inline(schema, raw)?;
             } else {
@@ -550,6 +530,226 @@ fns! {
         let groups = gmap.entries.into_iter().map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect())).collect();
         Ok(PartialAggBatch { groups, rows_scanned: scanned })
     };
+}
+
+fn derive_needed_mask(
+    schema: &Schema, scope: &RowScope, we: Option<&Expr>, gb_es: &[Arc<Expr>], agg_es: &[Option<Arc<Expr>>], has_virt: bool,
+) -> Option<Vec<bool>> {
+    if has_virt {
+        return None;
+    }
+    let mut mask = vec![false; schema.columns.len()];
+    let mut mark = |e: &Expr| {
+        let _ = sqlparser::ast::visit_expressions(e, |sub| {
+            if let Some(ci) = ex::try_resolve_col(sub, scope) && ci < mask.len() { mask[ci] = true; }
+            else if matches!(sub, Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _)) { mask.fill(true); }
+            ControlFlow::<()>::Continue(())
+        });
+    };
+    if let Some(w) = we { mark(w); }
+    for e in gb_es { mark(e); }
+    for e in agg_es.iter().flatten() { mark(e); }
+    mask.iter().any(|&v| !v).then_some(mask)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_partial_agg_subrange(
+    engine: &Arc<dyn StorageEngine>,
+    schema: &Schema,
+    tid: TenantId,
+    plan: &PartialAggPlan,
+    read_ts: u64,
+    sk: &[u8],
+    ek: &[u8],
+    check_locks: bool,
+    vec_prog: Option<&crate::vec_batch::VecAggProgram>,
+    budget: &mut CellBudget,
+) -> DbResult<PartialAggBatch> {
+    let perc = PercolatorStorage::new(engine.clone());
+
+    // Fast path 1: Legacy integer-only dense-array path (zero WHERE, single INT group key).
+    if let Some((gb, ops, tgs, max_t)) = plan_fast_int(schema, plan) {
+        const DENSE_MAX: usize = 4096;
+        let (mut vals, mut scanned, mut fb) = (vec![None::<i64>; tgs.len()], 0u64, false);
+        let (mut one, mut dense, mut dense_cnt, mut map) = (
+            vec![EMPTY_FAST; ops.len()],
+            Vec::<Option<Vec<FastAcc>>>::new(),
+            0usize,
+            HashMap::new(),
+        );
+        perc.mvcc_visit_raw_values(tid, schema.table_id, sk, ek, read_ts, check_locks, |raw| {
+            scanned += 1; budget.tick(scanned as usize)?;
+            if !tgs.is_empty() && !cd::extract_int_cols_from_row(raw, &tgs, max_t, &mut vals)? { fb = true; return Ok(false); }
+            let accs = match gb {
+                None => &mut one,
+                Some(gs) => match vals[gs] {
+                    Some(k) if (0..DENSE_MAX as i64).contains(&k) => {
+                        let idx = k as usize;
+                        if idx >= dense.len() {
+                            let new_len = (idx + 1).next_power_of_two().min(DENSE_MAX);
+                            dense.resize(new_len, None);
+                        }
+                        if dense[idx].is_none() {
+                            go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                                format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                            )));
+                            budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                            dense_cnt += 1;
+                            dense[idx] = Some(vec![EMPTY_FAST; ops.len()]);
+                        }
+                        dense[idx].as_mut().unwrap()
+                    }
+                    gk => {
+                        if !map.contains_key(&gk) {
+                            go!(ret dense_cnt + map.len() >= MAX_DIST_CELL_ROWS => Err(DbError::QueryLimitExceeded(
+                                format!("distributed cell group limit exceeded ({MAX_DIST_CELL_ROWS})")
+                            )));
+                            budget.charge_mem(64 + ops.len() as u64 * 48)?;
+                        }
+                        map.entry(gk).or_insert_with(|| vec![EMPTY_FAST; ops.len()])
+                    }
+                },
+            };
+            for (a, &(s, code)) in accs.iter_mut().zip(&ops) {
+                if code == 0 { a.0 = a.0.saturating_add(1); } else if let Some(v) = vals[s] {
+                    let (n, sum) = (a.0.saturating_add(1), a.1.saturating_add(v as i128)); *a = (n, sum, a.2.min(v), a.3.max(v), true);
+                }
+            }
+            Ok(true)
+        }).await?;
+        if !fb {
+            if let Some(prof) = budget.profile() {
+                prof.scan_visible_rows.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+                prof.scan_decoded_rows.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok(PartialAggBatch {
+                groups: match gb {
+                    None if scanned == 0 => Vec::new(),
+                    None => vec![(Vec::new(), fast_to_states(&ops, &one))],
+                    Some(_) => {
+                        let mut out = Vec::with_capacity(dense_cnt + map.len());
+                        for (idx, opt) in dense.into_iter().enumerate() {
+                            if let Some(a) = opt { out.push((vec![D::Int64(idx as i64)], fast_to_states(&ops, &a))); }
+                        }
+                        for (k, a) in map {
+                            out.push((vec![k.map_or(D::Null, D::Int64)], fast_to_states(&ops, &a)));
+                        }
+                        out
+                    }
+                },
+                rows_scanned: scanned,
+            });
+        }
+    }
+
+    // Fast path 2 (Stage 2 + Stage 4): Vectorized `ColumnBatch` + CSE + InlineStr16 + SST v3 ZoneMap + cache bypass!
+    let approx_entries = engine.approx_range_entries(sk, ek);
+    let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Some(prog) = vec_prog {
+        let zps = crate::vec_batch::raw_preds_to_zone_preds(&prog.raw_preds.preds);
+        let scan_opts = simpledb_storage::ScanOpts {
+            bypass_cache: approx_entries >= 32_768,
+            zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
+            zonemap_blocks_skipped: Some(zm_counter.clone()),
+        };
+        let mut worker = crate::vec_batch::VecAggWorker::new(prog);
+        let run_res = perc
+            .mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
+                worker.feed_raw(raw, budget)?;
+                Ok(true)
+            })
+            .await;
+        if let Some(prof) = budget.profile() {
+            let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if skp > 0 {
+                prof.scan_blocks_skipped_zonemap
+                    .fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        match run_res.and_then(|_| worker.finish(schema, plan, budget)) {
+            Ok(batch) => return Ok(batch),
+            Err(DbError::DataOutOfRange(_)) => {
+                // Rare i128 intermediate overflow: seamlessly fall back to exact Datum/BigDecimal engine.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Generic path (still benefits from Stage 1 zero-copy MVCC, Stage 2 raw prefilter, Stage 4 ZoneMaps & cache bypass!).
+    let scope = table_scope(schema, plan.table_alias.as_deref());
+    let we = plan.where_sql.as_deref().map(parse_single_expr).transpose()?;
+    let raw_preds = we
+        .as_ref()
+        .map(|e| crate::vec_batch::extract_raw_preds(e, schema, &scope))
+        .unwrap_or_else(crate::vec_batch::ExtractedRawPreds::empty);
+    let has_virt = schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored));
+    let zps = if has_virt {
+        Vec::new()
+    } else {
+        crate::vec_batch::raw_preds_to_zone_preds(&raw_preds.preds)
+    };
+    let scan_opts = simpledb_storage::ScanOpts {
+        bypass_cache: approx_entries >= 32_768,
+        zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
+        zonemap_blocks_skipped: Some(zm_counter.clone()),
+    };
+    let cw = we.as_ref().and_then(|e| ex::CompiledPred::try_compile(e, &scope));
+    let (gb_es, gb_c, agg_es, agg_c) = compile_exprs(plan, &scope)?;
+    let gb_steps: Vec<crate::collated_ops::EvalStep> = gb_es.iter().map(|e| crate::collated_ops::EvalStep::compile(e, &scope)).collect();
+    let agg_steps: Vec<Option<crate::collated_ops::EvalStep>> = agg_es.iter().map(|oe| oe.as_ref().map(|e| crate::collated_ops::EvalStep::compile(e, &scope))).collect();
+    let needed_mask = derive_needed_mask(schema, &scope, we.as_deref(), &gb_es, &agg_es, has_virt);
+    let (mut gmap, mut scanned, mut prefiltered, mut decoded) = (GroupTable::new(), 0u64, 0u64, 0u64);
+    let (mut row_buf, mut blob_buf, mut gv_buf, mut gk_buf) = (
+        Vec::with_capacity(schema.columns.len()),
+        Vec::new(),
+        Vec::with_capacity(gb_steps.len()),
+        Vec::with_capacity(gb_steps.len()),
+    );
+    perc.mvcc_visit_raw_values_opts(tid, schema.table_id, sk, ek, read_ts, check_locks, &scan_opts, |raw| {
+        scanned += 1;
+        budget.tick(scanned as usize)?;
+        if !has_virt && !raw_preds.is_empty() && !cd::eval_raw_row_preds(raw, &raw_preds.preds, raw_preds.max_col)? {
+            prefiltered += 1;
+            return Ok(true);
+        }
+        decoded += 1;
+        let raw_b = Bytes::copy_from_slice(raw);
+        if has_virt {
+            row_buf = decode_row_inline(schema, &raw_b)?;
+        } else {
+            cd::decode_row_into(&raw_b, schema.columns.len(), needed_mask.as_deref(), &mut row_buf, &mut blob_buf)?;
+            row_buf.truncate(schema.columns.len());
+        }
+        let ok = cw.as_ref().map_or_else(
+            || we.as_deref().map_or(Ok(true), |w| ex::eval_predicate(w, &row_buf, &scope)),
+            |cp| cp.eval(&row_buf),
+        )?;
+        go!(ret !ok => Ok(true));
+        gv_buf.clear();
+        for gs in &gb_steps { gv_buf.push(gs.eval(&row_buf, &scope)?); }
+        let sts = gmap.get_or_insert_mut(&gv_buf, &mut gk_buf, &gb_c, plan, budget)?;
+        for (st, (ae, &c)) in sts.iter_mut().zip(agg_steps.iter().zip(&agg_c)) {
+            match (ae, st) {
+                (Some(ae), st) => st.feed(&ae.eval(&row_buf, &scope)?, c, budget)?,
+                (None, AccState::Wire(St::Count(n))) => *n += 1,
+                _ => {}
+            }
+        }
+        Ok(true)
+    })
+    .await?;
+    if let Some(prof) = budget.profile() {
+        prof.scan_visible_rows.fetch_add(scanned, std::sync::atomic::Ordering::Relaxed);
+        prof.scan_prefilter_rejected.fetch_add(prefiltered, std::sync::atomic::Ordering::Relaxed);
+        prof.scan_decoded_rows.fetch_add(decoded, std::sync::atomic::Ordering::Relaxed);
+        let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if skp > 0 {
+            prof.scan_blocks_skipped_zonemap
+                .fetch_add(skp, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let groups = gmap.entries.into_iter().map(|(gv, sts)| (gv, sts.into_iter().map(AccState::into_wire).collect())).collect();
+    Ok(PartialAggBatch { groups, rows_scanned: scanned })
 }
 
 #[cfg(test)]

@@ -112,7 +112,10 @@ def run(c):
             except (HttpError, OSError, http.client.HTTPException) as e:
                 if measure:
                     http_ns.append(time.perf_counter_ns() - sent)
-                if isinstance(e, HttpError):
+                if isinstance(e, HttpError) and e.commit_unknown():
+                    # Resolve the original request with exactly the same key and payload.
+                    category = "commit_unknown"
+                elif isinstance(e, HttpError):
                     if (e.status not in (408, 409, 503) or e.error.get("retryable") is not True
                             or "Idempotency-Key reused" in str(e)):
                         raise
@@ -279,10 +282,16 @@ def run(c):
     eventually(reconcile)
     delta = counters() - initial
     classic = delta["simpledb_dist_tx_2pc_classic_total"]
+    asynchronous = delta["simpledb_dist_tx_2pc_async_total"]
     # Lost primary acknowledgements can produce fewer Router-side successes.
-    assert 0 < classic <= len(receipts) and not delta["simpledb_dist_tx_2pc_async_total"], delta
+    assert 0 < classic + asynchronous <= len(receipts), delta
+    if c.args.classic:
+        assert not asynchronous, delta
+    else:
+        assert asynchronous > 0, delta
     retries = sum(n for k, n in stats.items() if k != "read_retries")
-    log(stage="verified", keys=len(receipts), classic=classic, groups=groups, workers=pairs*2, retries=retries,
+    log(stage="verified", keys=len(receipts), classic=classic, async_commits=asynchronous,
+        groups=groups, workers=pairs*2, retries=retries,
         seconds=round(time.monotonic()-start, 2), cold_replays=len(receipts), snapshots=len(snapshots), **stats)
 
 
@@ -290,6 +299,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True)
     parser.add_argument("--etcd")
+    parser.add_argument("--classic", action="store_true", help="disable Async Commit on both Routers")
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--groups", type=int, default=2)

@@ -676,7 +676,7 @@ All Routers running with `--distributed` must use the same default Cell, placeme
 
 After a Router restarts, a cross-Cell batch returns a retryable 503 until all required routes are registered. GC retains primary decisions needed for recovery. Reads resolve outstanding secondary locks from committed transactions at the original snapshot. Sustained contention can still return 408.
 
-**Contended batches**  For multi-Cell point writes, the Router first checks the durable decision for a supplied idempotency key. A match returns the original result after payload verification. On a miss or an in-flight decision, the Router queues at the Cell of a deterministically selected row and checks the decision again at a fresh snapshot before writing. Cross-Cell keyed batches use classic 2PC to commit the decision and data together. Eligible unkeyed Async Commit batches queue only after contention is detected. Each batch queues at just one row. MVCC and the commit protocol still handle conflicts on other rows, Cell restarts and expired or unavailable turns. A conflict can still return 409.
+**Contended batches**  For multi-Cell point writes, the Router first checks the durable decision for a supplied idempotency key. A match returns the original result after payload verification. On a miss or an in-flight decision, the Router queues at the Cell of a deterministically selected row and checks the decision again at a fresh snapshot before writing. Keyed batches commit the decision and data together. Eligible cross-Cell keyed batches can use Async Commit. With Async Commit disabled or strict disaster recovery enabled, they use classic 2PC. Eligible unkeyed Async Commit batches queue only after contention is detected. Each batch queues at just one row. MVCC and the commit protocol still handle conflicts on other rows, Cell restarts and expired or unavailable turns. A conflict can still return 409.
 
 **Replay placement**  New catalogs hash the principal and idempotency key into 4,096 buckets. The first assignment prefers the first write target. The persisted owner remains the same across Routers, repartitioning and conflicting payloads. Separate owner and data Cells require 2PC. Restore an offline owner before retrying. Existing catalogs keep their decisions on the default Cell to prevent duplicate execution after upgrade.
 
@@ -1206,6 +1206,10 @@ ALTER TABLE orders SPLIT PARTITION p0 AT (500000)
 ```
 
 ### 10.3 Cross-Shard 2PC / Async Commit & Transparent Global SQL
+
+Use `EXPLAIN DISTRIBUTED` to inspect multi-table plans. For comma-separated inner joins, the planner can extract column equalities from WHERE and choose a join order. It can group a correlated scalar `MIN`, `AVG` or `SUM` by its equality keys and left join the result. Correlated `EXISTS` and `NOT EXISTS` also support `<>` comparisons between inner and outer columns alongside equality keys.
+
+The general relational plan reads batches of filtered, projected rows from Cells. Allow space in the Router's local temporary directory for join and aggregation data. Each partitioned execution context limits temporary files to 1 GiB in total. A skewed partition or a large final sort can still exceed the query memory quota.
 
 - **Atomic Batch Transactions (`/v1/tx/batch`)**: Single-cell batches take the **1PC fast path**; multi-cell batches execute **1-RTT Async Commit** or **classic 2PC** with cross-router `Idempotency-Key` replay and automatic orphan lock TTL recovery.
 - **Interactive Global Transactions (`POST /v1/tx/begin` → `gtx:`)**: Supports `repeatable_read`, `strict_snapshot`, and `read_committed` (multi-statement `READ COMMITTED` tracks the earliest per-key `conflict_ts` to eliminate spurious cross-key conflicts while still detecting same-key lost updates).

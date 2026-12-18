@@ -314,14 +314,15 @@ impl EtcdGlobalCatalog {
                 TxnOp::put(vk.as_str(), next_v.to_string(), None),
                 TxnOp::put(jk.as_str(), enc_json(&candidate)?, keep_lease),
             ];
-            if let Some(mut meta) = updated_meta.clone() {
+            let mut published = updated_meta.clone();
+            if let Some(meta) = &mut published {
                 (meta.schema_version, meta.state, meta.updated_at_ms) = (next_v, next_state, now_unix_ms());
                 let tk = self.tk(&meta.tenant_slug, &meta.db_name, &meta.schema.name);
                 if next_state == SchemaState::Absent {
                     ops.extend([TxnOp::delete(tk, None), TxnOp::delete(self.rk(meta.schema.table_id), None)]);
                 } else {
-                    let route = route_from_meta(&meta, next_v);
-                    ops.extend([TxnOp::put(tk, enc_json(&meta)?, None), TxnOp::put(self.rk(route.table_id), enc_json(&route)?, None)]);
+                    let route = route_from_meta(meta, next_v);
+                    ops.extend([TxnOp::put(tk, enc_json(meta)?, None), TxnOp::put(self.rk(route.table_id), enc_json(&route)?, None)]);
                 }
             }
             if let Some(ts) = history_ts {
@@ -336,11 +337,20 @@ impl EtcdGlobalCatalog {
                 Compare::mod_revision(jk.as_str(), CompareOp::Equal, jkv.mod_revision()),
                 vcmp,
                 Compare::version(self.k("ddl"), CompareOp::Equal, 0),
+                // A queued exclusive writer waits for this job to finish. Only
+                // acquisition checks the wait queue, or both sides block.
                 Compare::version(self.k("access/request/w/"), CompareOp::Equal, 0).with_prefix(),
-                Compare::version(self.k("access/wait/"), CompareOp::Equal, 0).with_prefix(),
             ];
             if cli.txn(Txn::new().when(checks).and_then(ops)).await.map_err(storage)?.succeeded() {
                 *job = candidate;
+                // Intermediate F1 states require a live DDL owner and cannot be restored alone.
+                if let Some(meta) = published {
+                    match next_state {
+                        SchemaState::Public => self.record_dr_table(&meta).await?,
+                        SchemaState::Absent => self.record_dr_drop(&meta.tenant_slug, &meta.db_name, &meta.schema.name, next_v).await?,
+                        _ => {}
+                    }
+                }
                 return Ok(next_v);
             }
         }
@@ -395,6 +405,7 @@ impl EtcdGlobalCatalog {
                     TxnOp::put(self.rk(route.table_id), enc_json(&route)?, None),
                 ]);
             if cli.txn(txn).await.map_err(storage)?.succeeded() {
+                self.record_dr_table(&cur_meta).await?;
                 return Ok(());
             }
         }
@@ -635,6 +646,7 @@ impl EtcdGlobalCatalog {
             let lease = self.client.active().lease_grant(crate::ddl::OWNER_TTL_SECS as i64, None).await.map_err(storage)?.id();
             ops.push(TxnOp::put(ok, reader_value(0), Some(PutOptions::new().with_lease(lease))));
         }
+        let mut published = None;
         let staged = job.entries.len() > 32 && job.entries.iter().all(|e| e.before == 0 && e.after != 0); match action {
             DdlAction::Renew => {}
             DdlAction::Prepare => ops.push(TxnOp::put(key, enc_json(job)?, None)),
@@ -644,27 +656,35 @@ impl EtcdGlobalCatalog {
                 ops.push(TxnOp::delete(self.k("copy_owner"), None)); if staged { self.discard_unpublished(job, &checks).await?; }
                 ops.push(TxnOp::delete(key, None));
             }
-            DdlAction::Publish(tables, ts) => {
+            DdlAction::Publish(mut tables, ts) => {
                 checks.extend([Compare::version(self.k("copy_owner"), CompareOp::Equal, 0), Compare::version(self.k("access/request/r/"), CompareOp::Equal, 0).with_prefix()]);
-                job.validate(&tables)?; let ver = job.version + 1; let (mut stage_checks, mut bytes) = (checks.clone(), 0); for mut m in tables {
+                job.validate(&tables)?; let ver = job.version + 1; let (mut stage_checks, mut bytes) = (checks.clone(), 0); for m in &mut tables {
                     (m.schema_version, m.updated_at_ms) = (ver, now_unix_ms());
-                    let (tk, payload) = (self.tk(&m.tenant_slug, &m.db_name, &m.schema.name), enc_json(&m)?); if staged {
+                    let (tk, payload) = (self.tk(&m.tenant_slug, &m.db_name, &m.schema.name), enc_json(m)?); if staged {
                         if !ops.is_empty() && (ops.len() >= 32 || bytes + payload.len() > 512 << 10) {
                             self.apply_ddl(stage_checks, std::mem::take(&mut ops)).await?; (stage_checks, bytes) = (checks.clone(), 0);
                         }
                         stage_checks.push(Compare::version(tk.clone(), CompareOp::Equal, 0)); bytes += payload.len();
                     }
                     ops.push(TxnOp::put(tk, payload, None));
-                    if let Ok(rp) = enc_json(&route_from_meta(&m, ver)) { ops.push(TxnOp::put(self.rk(m.schema.table_id), rp, None)); }
+                    if let Ok(rp) = enc_json(&route_from_meta(m, ver)) { ops.push(TxnOp::put(self.rk(m.schema.table_id), rp, None)); }
                 }
                 if staged { self.apply_ddl(stage_checks, std::mem::take(&mut ops)).await?; }
                 ops.extend([TxnOp::put(vk, ver.to_string(), None), TxnOp::put(self.k("history"), enc_json(&(ver, ts))?, None)]);
                 for e in job.entries.iter().filter(|e| e.after == 0) {
                     ops.extend([TxnOp::delete(self.tk(&e.tenant, &e.db, &e.name), None), TxnOp::delete(self.rk(e.table_id), None)]);
                 }
+                published = Some(tables);
             }
         }
-        self.apply_ddl(checks, ops).await
+        self.apply_ddl(checks, ops).await?;
+        if let Some(tables) = published {
+            for meta in tables { self.record_dr_table(&meta).await?; }
+            for e in job.entries.iter().filter(|e| e.after == 0) {
+                self.record_dr_drop(&e.tenant, &e.db, &e.name, job.version + 1).await?;
+            }
+        }
+        Ok(())
     }
     pub fn subscribe(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>) -> tokio::task::JoinHandle<()> { self.spawn_subscribe(cache, None, None) }
     pub fn subscribe_with_tracker(self: &Arc<Self>, cache: &Arc<GlobalCatalogCache>, tracker: Arc<SchemaLeaseTracker>, stop_rx: tokio::sync::watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {

@@ -134,7 +134,7 @@ pub async fn load_information_schema_table(
                 for (i, (_, c)) in t.visible_columns().into_iter().enumerate() {
                     let ((k, ex), s) = (col_key_and_extra(&t, c), c.sql_type()); let b = s.split(['(', ' ']).next().unwrap().to_ascii_lowercase();
                     let nul = if c.nullable { "YES" } else { "NO" }; let ge = c.generated.as_ref().map_or("", |g| g.expr_sql.as_str());
-                    let (char_max, num_p, num_s, dt_p, cs_name): (Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<&str>) = match &c.data_type {
+                    let (char_max, num_p, num_s, dt_p, cs_name) = match &c.data_type {
                         DataType::Varchar(n) => (n.map(i64::from), None, None, None, Some("utf8mb4")),
                         DataType::Text => (Some(65535), None, None, None, Some("utf8mb4")),
                         DataType::Enum(ms) => (ms.iter().map(|m| m.chars().count() as i64).max(), None, None, None, Some("utf8mb4")),

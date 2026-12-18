@@ -22,15 +22,15 @@ const MAX_BUCKET: u64 = 64 << 20;
 const MAX_SPILL: u64 = 1 << 30;
 const BUCKETS: usize = 16;
 const MAX_JOIN_SCAN_CONCURRENCY: usize = 8;
-const SCAN_STREAM_CHUNK_BYTES: u32 = 128 * 1024;
+const SCAN_STREAM_CHUNK_BYTES: u32 = 512 * 1024;
 
 struct Cell { id: String, changed: HashSet<Bytes>, puts: Vec<Bytes> }
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop { fn drop(&mut self) { self.0.abort(); } }
-struct Input { rx: mpsc::Receiver<DbResult<Vec<Row>>>, _driver: AbortOnDrop }
+pub(crate) struct Input { rx: mpsc::Receiver<DbResult<Vec<Row>>>, _driver: AbortOnDrop }
 
 impl Input {
-    fn new(
+    pub(crate) fn new(
         rt: &Arc<DistributedRuntime>, meta: &GlobalTableMeta, scan: JoinScan, ts: u64,
         pref: ReadPreference, staged: Option<&StagedMap>, sequential: bool,
     ) -> DbResult<(Self, bool)> {
@@ -74,7 +74,7 @@ impl Input {
             }
         }); Ok((Self { rx, _driver: AbortOnDrop(driver) }, can_early_stop))
     }
-    async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
+    pub(crate) async fn next(&mut self) -> DbResult<Option<Vec<Row>>> {
         match self.rx.recv().await { Some(Ok(r)) => Ok(Some(r)), Some(Err(e)) => Err(e), None => Ok(None) }
     }
 }

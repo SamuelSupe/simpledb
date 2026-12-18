@@ -445,14 +445,23 @@ impl SqlEngine {
                 out.lsn = lsn; return Ok(out);
             }
             Box::pin(async {
-                for att in 0..4u32 {
+                // RR may invalidate a waiting writer's snapshot even after it
+                // acquires the row lock. Restart only before commit dispatch.
+                let attempts = if matches!(plan.1, Sk::Write) { 16 } else { 4 };
+                let deadline = Instant::now() + to;
+                for att in 1..=attempts {
+                    let remaining = remaining_time(deadline)?;
                     let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
                     if let Some(ref rid) = opts.tx_receipt_id { tx.set_commit_receipt(rid.clone()); }
-                    match self.run_tx(t, db, &mut tx, &plan, p, to).await {
+                    match self.run_tx(t, db, &mut tx, &plan, p, remaining).await {
                         Ok(mut out) => {
                             let idm = idem.take().map(|(k, f)| (k, f(&out))); out.lsn = tx.commit(opts.durability, idm).await?; return Ok(out);
                         }
-                        Err(E::WriteConflict(_)) if att < 3 => { tx.rollback(); tokio::time::sleep(Duration::from_millis(5u64 << att)).await; }
+                        Err(E::WriteConflict(_)) if att < attempts => {
+                            tx.rollback();
+                            let delay = Duration::from_millis((att * 2).min(16));
+                            tokio::time::sleep(delay.min(remaining_time(deadline)?)).await;
+                        }
                         Err(e) => return Err(e),
                     }
                 }

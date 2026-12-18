@@ -316,3 +316,78 @@ pub fn choose_physical_join(
     go!(iff merge < hash || (left_sorted && right_sorted) => go!(mk MergeJoin => left_sorted, right_sorted), HashJoin { build_left: bl })
 };
 }
+
+/// Stage 4: Calibrated distributed join strategy selected by the Router physical planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistJoinStrategy {
+    ColocatedLocal,
+    BatchKeyLookup { build_left: bool },
+    BroadcastToCells { build_left: bool },
+    RuntimeFilterProbe { build_left: bool },
+    RouterHash,
+}
+
+/// Lightweight heuristic cost estimate for choosing which partitioned leaf to evaluate first
+/// when `TableStats` are unavailable. Considers schema column width, composite PKs (fact tables
+/// like `lineitem`/`partsupp` vs dimension tables like `nation`/`part`), and pushed filter count.
+pub fn estimate_leaf_join_cost(schema: &TableSchema, pushed_filters: usize) -> f64 {
+    let base_rows = if schema.primary_key.len() >= 2 {
+        400_000.0
+    } else if schema.columns.len() >= 8 {
+        150_000.0
+    } else {
+        30_000.0
+    };
+    let sel = 0.25_f64.powi(pushed_filters.min(4) as i32);
+    let width = (schema.columns.len().max(1) as f64) * 16.0;
+    base_rows * sel * width
+}
+
+/// Stage 4 CBO: Calibrated distributed join strategy selector balancing network bytes, Cell CPU,
+/// and Router memory budget across `ColocatedLocal`, `BatchKeyLookup`, `BroadcastToCells`,
+/// `RuntimeFilterProbe`, and `RouterHash`.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_dist_join_strategy(
+    colocated: bool,
+    can_batch_keys_build_left: bool,
+    can_batch_keys_build_right: bool,
+    can_broadcast_left: bool,
+    can_broadcast_right: bool,
+    left_rows: u64,
+    left_bytes: u64,
+    right_rows: u64,
+    right_bytes: u64,
+    num_cells: usize,
+    max_broadcast_bytes: u64,
+    max_broadcast_rows: usize,
+) -> DistJoinStrategy {
+    if colocated {
+        return DistJoinStrategy::ColocatedLocal;
+    }
+    let cells = num_cells.max(1) as f64;
+    if can_batch_keys_build_left && left_rows <= 8_192 && left_rows < right_rows / 4 {
+        return DistJoinStrategy::BatchKeyLookup { build_left: true };
+    }
+    if can_batch_keys_build_right && right_rows <= 8_192 && right_rows < left_rows / 4 {
+        return DistJoinStrategy::BatchKeyLookup { build_left: false };
+    }
+    let l_bcast_ok = can_broadcast_left && left_bytes <= max_broadcast_bytes && left_rows <= max_broadcast_rows as u64;
+    let r_bcast_ok = can_broadcast_right && right_bytes <= max_broadcast_bytes && right_rows <= max_broadcast_rows as u64;
+    // Compare network transfer cost: broadcast sends `build_bytes * cells` once vs RouterHash pulling `probe_bytes`.
+    let l_bcast_cost = if l_bcast_ok { (left_bytes as f64) * cells } else { f64::INFINITY };
+    let r_bcast_cost = if r_bcast_ok { (right_bytes as f64) * cells } else { f64::INFINITY };
+    let router_net_cost = (left_bytes.saturating_add(right_bytes) as f64).max(1.0);
+    if l_bcast_cost < r_bcast_cost && l_bcast_cost < router_net_cost {
+        return DistJoinStrategy::BroadcastToCells { build_left: true };
+    }
+    if r_bcast_cost <= l_bcast_cost && r_bcast_cost < router_net_cost {
+        return DistJoinStrategy::BroadcastToCells { build_left: false };
+    }
+    if left_rows <= 65_536 && left_rows < right_rows {
+        return DistJoinStrategy::RuntimeFilterProbe { build_left: true };
+    }
+    if right_rows <= 65_536 && right_rows <= left_rows {
+        return DistJoinStrategy::RuntimeFilterProbe { build_left: false };
+    }
+    DistJoinStrategy::RouterHash
+}

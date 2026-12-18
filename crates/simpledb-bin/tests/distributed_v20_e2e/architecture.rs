@@ -277,19 +277,29 @@ async fn hot_batches_replay_the_original_commit_across_routers() {
     .await; c.query("INSERT INTO hot_bank VALUES(1,100),(2,0),(3,0)").await; let other = peer_router(&c).await; let sql = "SELECT id,v FROM hot_bank ORDER BY id";
     assert_eq!(run(&other, sql).await["rows"], json!([[1, 100], [2, 0], [3, 0]]));
     let send = |url: String, key: &str, body: &Value| { c.client.post(format!("{url}/v1/tx/batch")).header("Idempotency-Key", key).json(body).send() };
-    // Both transfers debit the same row. The second one visits its credit
-    // Cell first. Send both copies of each key without client retries.
+    // All transfers debit the same row. Alternate the statement order and
+    // race both copies of every key across Routers without client retries.
     let debit_first = json!({"statements":[{"sql":"UPDATE hot_bank SET v=v-7 WHERE id=1"}, {"sql":"UPDATE hot_bank SET v=v+7 WHERE id=2"}]});
     let credit_first = json!({"statements":[{"sql":"UPDATE hot_bank SET v=v+13 WHERE id=3"}, {"sql":"UPDATE hot_bank SET v=v-13 WHERE id=1"}]});
-    let (a, b, x, y) = tokio::join!(
-        send(c.url(), "move-a", &debit_first), send(other.url(), "move-a", &debit_first),
-        send(other.url(), "move-b", &credit_first), send(c.url(), "move-b", &credit_first),
-    ); for (key, body, left, right) in [("move-a", &debit_first, a, b), ("move-b", &credit_first, x, y)] {
-        let (ts, replayed) = receipt(left.unwrap()).await; assert_eq!(receipt(right.unwrap()).await, (ts, !replayed));
-        assert_eq!(receipt(send(other.url(), key, body).await.unwrap()).await, (ts, true));
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let body = if i % 2 == 0 { &debit_first } else { &credit_first };
+        let key = format!("move-{i}");
+        let (a, b) = (send(c.url(), &key, body), send(other.url(), &key, body));
+        requests.spawn(async move {
+            let (left, right) = tokio::join!(a, b);
+            let (ts, replayed) = receipt(left.unwrap()).await;
+            assert_eq!(receipt(right.unwrap()).await, (ts, !replayed));
+            (i, ts)
+        });
     }
-    assert_eq!(send(c.url(), "move-a", &credit_first).await.unwrap().status(), 409);
-    for r in [&c.router, &other] { assert_eq!(run(r, sql).await["rows"], json!([[1, 80], [2, 7], [3, 13]])); }
+    while let Some(result) = requests.join_next().await {
+        let (i, ts) = result.unwrap();
+        let body = if i % 2 == 0 { &debit_first } else { &credit_first };
+        assert_eq!(receipt(send(other.url(), &format!("move-{i}"), body).await.unwrap()).await, (ts, true));
+    }
+    assert_eq!(send(c.url(), "move-0", &credit_first).await.unwrap().status(), 409);
+    for r in [&c.router, &other] { assert_eq!(run(r, sql).await["rows"], json!([[1, 20], [2, 28], [3, 52]])); }
     other.shutdown().await; c.shutdown().await;
 }
 
@@ -376,6 +386,31 @@ fn live_coordinator() -> CoordinatorConfig {
         endpoints: std::env::var("SIMPLEDB_TEST_ETCD_ENDPOINTS").unwrap().split(',').map(String::from).collect(),
         prefix: format!("/test/{}", uuid::Uuid::new_v4()), cell_id: "cell-1".into(),..Default::default()
     })
+}
+
+#[tokio::test]
+#[ignore = "requires live etcd v3 (SIMPLEDB_TEST_ETCD_ENDPOINTS)"]
+async fn queued_exclusive_writer_does_not_block_the_ddl_it_waits_for() {
+    use simpledb_catalog::EtcdGlobalCatalog;
+    use simpledb_catalog::f1_ddl::{SchemaState, TableDdlJob, TableDdlKind};
+    let CoordinatorConfig::Etcd(cfg) = live_coordinator() else { unreachable!() };
+    let store = EtcdGlobalCatalog::connect(&cfg).await.unwrap();
+    let mut job = TableDdlJob {
+        job_id: 1, tenant_slug: "default".into(), db_name: "test".into(), table_name: "pending".into(),
+        table_id: 1, physical_id: 1, action: TableDdlKind::CreateTable, state: SchemaState::Absent,
+        schema_version: 0, target_cells: vec!["cell-1".into()], owner_node: "router-a".into(), updated_at_ms: 0,
+    };
+    store.acquire_table_ddl_job(&job).await.unwrap();
+    // A failed exclusive registration queues a waiter for up to five seconds.
+    let writer = || store.register("router-b", None, Some(true));
+    assert!(matches!(writer().await, Err(simpledb_common::DbError::WriteConflict(_))));
+    while let Some(next) = job.next_state() {
+        store.advance_table_ddl_state(&mut job, next, None).await.unwrap();
+    }
+    assert!(job.is_terminal());
+    store.complete_table_ddl_job(&job).await.unwrap();
+    writer().await.unwrap();
+    store.leave("router-b").await.unwrap();
 }
 
 #[tokio::test]

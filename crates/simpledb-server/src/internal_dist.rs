@@ -13,7 +13,7 @@ use simpledb_catalog::{PartitionSpec, TableSchema, ddl::DdlEntry};
 use simpledb_common::{ColumnMeta, Datum, DbError, DbResult, Durability, IsolationLevel, Lsn};
 use simpledb_common::{NodeRole, Row, TableId, TenantContext, TenantId, TenantStatus, codec, now_unix_ms};
 use simpledb_sql::{ExecutionOutput, PartialAggBatch, PartialAggPlan, QueryRequestOpts};
-use simpledb_sql::{dist_cell, dist_plan, expr, row_io};
+use simpledb_sql::{cell_task, dist_cell, dist_plan, expr, row_io};
 use simpledb_storage::{MutationKind, PercolatorMutation, PercolatorStorage, PrewriteRequest};
 use simpledb_storage::{SecondaryLockCheck, StorageEngine, TxnStatusResult, WriteOp};
 use std::collections::{HashMap, HashSet};
@@ -364,6 +364,7 @@ pub mod wire {
             IndexOwners(TableTarget, Bytes, usize, bool), SelectKeys(TableTarget, String, Vec<Datum>, Vec<Bytes>),
             ScanPage(TableTarget, Option<Bytes>, Option<Vec<bool>>), PartitionWeights(TableTarget, Option<Bytes>),
             JoinPage(TableTarget, Option<Bytes>, dist_cell::join::JoinScan),
+            CellTask(TableTarget, Option<TableTarget>, cell_task::CellTaskSpec),
         }
         pub enum DistRpcReq {
             AuthenticateTenant(String, Option<String>), DraftTable(TableTarget, String, TableId, PartitionSpec, Option<String>),
@@ -398,6 +399,7 @@ pub mod wire {
             CopiedPage { high: u64, moved: Vec<Row>, next: Option<Bytes>, weights: Vec<(u32, u64)> }, PessimisticLocked(Vec<Bytes>),
             SplitSnapshot(simpledb_storage::SplitSnapshotDescriptor), SplitDelta(simpledb_storage::SplitDeltaBatch),
             TableStats { approx_bytes: u64, approx_entries: u64, sample_midpoint: Option<Datum> }, InputLocked(usize, DbError),
+            CellTask(cell_task::CellTaskOutput),
         }
     }
 }
@@ -414,15 +416,20 @@ pub(crate) async fn scan_row_page(
     eng: &Arc<dyn StorageEngine>, schema: &TableSchema, tid: TenantId, rts: u64,
     after: Option<Bytes>, needed: Option<&[bool]>, weights: Option<&mut HashMap<u32, u64>>,
 ) -> DbResult<(Vec<Row>, Option<Bytes>)> {
-    scan_row_page_bounded(eng, schema, tid, rts, after, None, needed, weights).await
+    scan_row_page_bounded(eng, schema, tid, rts, after, None, needed, weights, None).await
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn scan_row_page_bounded(
     eng: &Arc<dyn StorageEngine>, schema: &TableSchema, tid: TenantId, rts: u64,
     after: Option<Bytes>, pk_range: Option<(&Bytes, &Bytes)>, needed: Option<&[bool]>, mut weights: Option<&mut HashMap<u32, u64>>,
+    projection: Option<&dist_cell::join::CompiledJoinScan>,
 ) -> DbResult<(Vec<Row>, Option<Bytes>)> {
     const PAGE_BYTES: u64 = 2 << 20;
-    const PAGE_ROWS: usize = 512;
+    const PROJ_CHUNK_BYTES: u64 = 512 * 1024;
+    // Stage 1: Keep the MVCC cursor open across larger batches (131k filtered rows / 512 KiB)
+    // to eliminate per-128KiB LSM iterator teardown while still yielding for fence/cancel checks.
+    let max_rows = if projection.is_some() { 131_072 } else { 4_096 };
+    let mut scanned = 0usize;
     let table = schema.table_id; let prefix = codec::encode_mvcc_write_subtag_prefix(tid, table, codec::MVCC_SUBTAG_ROW);
     let mut end = codec::prefix_end(&prefix).ok_or_else(|| cor_err("invalid row prefix"))?;
     let mut start = if let Some(key) = after {
@@ -437,16 +444,36 @@ pub(crate) async fn scan_row_page_bounded(
         if wk_hi < end { end = wk_hi; }
     }
     if start >= end { return Ok((Vec::new(), None)); }
-    let mut rows = Vec::new(); let mut size = 0u64; let mut last = Vec::new();
+    let mut rows = Vec::with_capacity(if projection.is_some() { 256 } else { 512 }); let mut size = 0u64; let mut last = Vec::new();
     let mut more = false; PercolatorStorage::new(eng.clone()).mvcc_visit_puts(tid, table, &start, &end, rts, |key, raw| {
+            if let Some(scan) = projection {
+                scanned += 1;
+                // Stage 2: Zero-decode raw-bytes prefilter before decoding any Datum/String!
+                if !scan.eval_raw(raw)? {
+                    more = scanned >= max_rows;
+                    if more { last.extend_from_slice(key); }
+                    return Ok(!more);
+                }
+                let mut row = dist_cell::decode_row_inline_pruned(schema, raw, needed)?;
+                // A rejected row still advances the cursor, including a fully filtered page.
+                let keep = scan.project(&mut row)?;
+                if keep {
+                    size += simpledb_sql::qos::approx_row_bytes(&row);
+                    rows.push(row);
+                }
+                more = scanned >= max_rows || size >= PROJ_CHUNK_BYTES;
+                if more { last.extend_from_slice(key); }
+                return Ok(!more);
+            }
             let row = dist_cell::decode_row_inline_pruned(schema, raw, needed)?;
+            scanned += 1;
             size = size.saturating_add(simpledb_sql::qos::approx_row_bytes(&row));
             if !rows.is_empty() && size > PAGE_BYTES { more = true; return Ok(false); }
             if let Some(totals) = weights.as_deref_mut() {
                 let spec = schema.partition.as_ref().ok_or_else(|| sem_err("missing placement"))?;
                 let pid = dist_plan::route_row(schema, spec, &row)?; *totals.entry(pid).or_default() += raw.len() as u64;
             }
-            rows.push(row); last.clear(); last.extend_from_slice(key); more = rows.len() == PAGE_ROWS; Ok(!more)
+            rows.push(row); last.clear(); last.extend_from_slice(key); more = rows.len() == max_rows; Ok(!more)
         }).await?;
     Ok((rows, more.then(|| Bytes::from(last))))
 }
@@ -694,8 +721,8 @@ afns! {
             DistReadOp::JoinPage(tbl, after, scan) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
                 let compiled = scan.compile(&s)?;
-                let (rows, next) = scan_row_page_bounded(eng, &s, t.tenant_id, rts, after, compiled.pk_range(), compiled.needed_mask(), None).await?;
-                Ok(ReadOpOut::Resp(DistRpcResp::RowPage(compiled.apply(rows)?, next), None))
+                let (rows, next) = scan_row_page_bounded(eng, &s, t.tenant_id, rts, after, compiled.pk_range(), compiled.needed_mask(), None, Some(&compiled)).await?;
+                Ok(ReadOpOut::Resp(DistRpcResp::RowPage(rows, next), None))
             }
             DistReadOp::ScanPage(tbl, after, projection) => {
                 let (t, s) = resolve_tbl(rt, &tbl).await?;
@@ -715,6 +742,16 @@ afns! {
                 let mut opts = unpart_opts(db); opts.as_of_lsn = Some(snap_lsn); let o = rt.sql
                     .execute(&ten, opts, &format!("SELECT * FROM {}", quote_ident(&tbl)), &[]).await?;
                 Ok(ReadOpOut::Resp(DistRpcResp::UnpartTable((*sch).clone(), o.columns, o.rows), None))
+            }
+            DistReadOp::CellTask(pt, st, spec) => {
+                let (t, ps) = resolve_tbl(rt, &pt).await?;
+                let ss = match st {
+                    Some(ref sec) => Some(resolve_tbl(rt, sec).await?.1),
+                    None => None,
+                };
+                let b = dist_cell::CellBudget::for_tenant_with_global(&t, rt.sql.tenant_mem_counter(t.tenant_id), rt.sql.global_mem_budget());
+                let res = cell_task::execute_cell_task(eng, &ps, ss.as_deref(), t.tenant_id, rts, spec, b).await;
+                Ok(ReadOpOut::Resp(input_result(res, DistRpcResp::CellTask)?, None))
             }
         }
     }
@@ -1162,6 +1199,11 @@ mod wire_compat_tests {
             (22, DistRpcResp::PessimisticLocked(vec![Bytes::from_static(b"pk")])),
             (25, DistRpcResp::TableStats { approx_bytes: 4096, approx_entries: 12, sample_midpoint: Some(Datum::Int64(6)) }),
             (26, DistRpcResp::InputLocked(1, simpledb_common::DbError::WriteConflict("c".into()))),
+            (27, DistRpcResp::CellTask(simpledb_sql::cell_task::CellTaskOutput::Rows {
+                cols: vec![],
+                rows: vec![vec![Datum::Int64(7)]],
+                profile: Default::default(),
+            })),
         ];
         for (expected_tag, resp) in resp_cases {
             let bytes = encode_fixint(&resp);

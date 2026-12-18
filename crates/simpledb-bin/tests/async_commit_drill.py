@@ -28,6 +28,7 @@ class ClockGate(http.server.ThreadingHTTPServer):
         self.starts = set()
         self.reader = None
         self.writer_port = None
+        self.writer_alloc = threading.Lock()
         self.resolvers = set()
         self.serial = threading.Lock()
         self.prewritten = threading.Event()
@@ -133,21 +134,21 @@ class ClockHandler(FixtureHandler):
             gate.writer_port = client
         if (gate.armed and client == gate.writer_port and self.path.endswith("/alloc")
                 and not gate.release_coordinator.is_set()):
-            if gate.prewritten.is_set():
-                # SafeTs heartbeats on this Router would advance its local floor.
-                return self.reply(503, b"")
-            code, data = self.forward(gate.clock, body)
-            # Another Router reads after the allocation but before prewrite.
-            # Thus the real lock minimum exceeds the coordinator's local floor.
-            batch = json.loads(data)
-            with gate.serial:
-                # One allocation reserves each timestamp and its odd commit slot.
-                gate.starts.update(batch["first_ts"] + 2 * i for i in range(batch["count"]))
-            # A different key in the same partition does not wait on the transfer.
-            query(gate.reader, "SELECT v FROM bank WHERE id=4")
-            if gate.prewritten.is_set():
-                return self.reply(503, b"")
-            return self.reply(code, data)
+            # A concurrent SafeTs allocation can raise the writer's confirmed
+            # floor before prewrite returns, bypassing the /advance fault.
+            with gate.writer_alloc:
+                if gate.starts and gate.prewritten.wait(.2):
+                    return self.reply(503, b"")
+                code, data = self.forward(gate.clock, body)
+                batch = json.loads(data)
+                with gate.serial:
+                    # One allocation reserves each timestamp and its odd commit slot.
+                    gate.starts.update(batch["first_ts"] + 2 * i for i in range(batch["count"]))
+                # Read a different key on this partition before returning the allocation.
+                query(gate.reader, "SELECT v FROM bank WHERE id=4")
+                if gate.prewritten.is_set():
+                    return self.reply(503, b"")
+                return self.reply(code, data)
         if gate.armed and self.path.endswith("/advance"):
             with gate.serial:
                 gate.attempts.append(json.loads(body)["min_ts"])

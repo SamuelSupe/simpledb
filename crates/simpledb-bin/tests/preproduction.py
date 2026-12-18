@@ -57,6 +57,10 @@ class HttpError(RuntimeError):
         except (ValueError, AttributeError):
             self.error = {}
 
+    def commit_unknown(self):
+        return (self.status == 503 and self.headers.get("x-simpledb-outcome") == "unknown"
+                and self.error.get("sql_state") == "08007" and self.error.get("retryable") is False)
+
     def wal_busy(self, retried):
         if self.status != 503 or self.error.get("retryable") is not True:
             return False
@@ -165,6 +169,8 @@ class Cluster:
         elif self.args.mode != "ddl":
             cmd.extend(["--coord-backend", "etcd", "--etcd-endpoints",
                         ",".join(map(url, self.etcd)), "--etcd-prefix", self.prefix])
+        if hasattr(self.args, "classic"):
+            cmd.append("--async-commit=false" if self.args.classic else "--async-commit=true")
         eventually(self.spawn(p, cmd))
         for j in (1, 2):
             call(p, "/v1/router/cells", {"cell_id": f"cell-{j+1}",

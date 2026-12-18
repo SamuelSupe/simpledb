@@ -50,7 +50,7 @@ async fn inv_part1_multicolumn_enum_pruning_matches_routing() {
     }
 }
 /// V10b, V10c, V12a, V12b:
-/// - Unsupported aggregate in HAVING (`GROUP_CONCAT`) aborts `TwoStageAgg`.
+/// - Unsupported aggregates in HAVING abort `TwoStageAgg`.
 /// - `TwoStageAgg` finalizer supports duplicate projected group columns and GROUP BY expressions in HAVING.
 /// - `compile_point` rejects invalid table qualifiers in UPDATE/SELECT.
 /// - `route_insert_values` honors `DEFAULT` keyword on non-generated columns.
@@ -64,10 +64,10 @@ async fn inv_v10_v12_dist_plan_having_point_qualifier_and_insert_default() {
             tenant_slug: "default".into(), tenant_id: 1, db_name: "default".into(), db_id: 1,
             schema: schema.clone(), schema_version: 1, partition_epoch: 1, updated_at_ms: 0, state: Default::default(), index_states: Default::default(),
         }).await.unwrap();
-    // V10b: HAVING with unsupported aggregate (JSON_ARRAYAGG, GROUP_CONCAT, MIN(DISTINCT))
+    // V10b: HAVING with unsupported aggregate (JSON_ARRAYAGG, MIN(DISTINCT))
     // must NOT silently succeed as TwoStageAgg.
     for bad_having in [
-        "SELECT id, COUNT(*) FROM items GROUP BY id HAVING JSON_ARRAYAGG(v) IS NOT NULL", "SELECT id, COUNT(*) FROM items GROUP BY id HAVING GROUP_CONCAT(v) = '1'",
+        "SELECT id, COUNT(*) FROM items GROUP BY id HAVING JSON_ARRAYAGG(v) IS NOT NULL",
         "SELECT id, COUNT(*) FROM items GROUP BY id HAVING MIN(DISTINCT v) > 0",
     ] {
         let res = plan_distributed_sql("default", "default", bad_having, &[], &gcache);

@@ -45,6 +45,8 @@ async fn p3_distributed_upsert_insert_select_limited_dml_ddl_and_dql() {
     assert_eq!(gc["rows"].as_array().unwrap().len(), 2);
     let g0 = gc["rows"][0][1].as_str().unwrap();
     assert!(g0 == "z,b" || g0 == "b,z", "unexpected group_concat: {g0}");
+    let filtered = c.query("SELECT uid, COUNT(*) FROM orders GROUP BY uid HAVING GROUP_CONCAT(tag) IN ('z,b','b,z')").await;
+    assert_eq!(filtered["rows"], json!([[10, 2]]));
 
     // 8. Partitioned RIGHT JOIN, CROSS JOIN, comma FROM, and uncorrelated scalar subqueries
     c.query("CREATE TABLE users (uid BIGINT PRIMARY KEY, name VARCHAR(32)) PARTITION BY HASH(uid) PARTITIONS 3").await;

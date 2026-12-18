@@ -13,36 +13,52 @@ pub struct CompiledJoinScan {
     columns: Vec<usize>,
     scope: RowScope,
     filters: Vec<(Option<CompiledPred>, Arc<E>)>,
+    raw_preds: crate::vec_batch::ExtractedRawPreds,
     needed_mask: Option<Vec<bool>>,
     pk_range: Option<(Bytes, Bytes)>,
 }
 impl CompiledJoinScan {
     pub fn needed_mask(&self) -> Option<&[bool]> { self.needed_mask.as_deref() }
     pub fn pk_range(&self) -> Option<(&Bytes, &Bytes)> { self.pk_range.as_ref().map(|(lo, hi)| (lo, hi)) }
+    pub fn raw_preds(&self) -> &[simpledb_common::codec::RawColPred] { &self.raw_preds.preds }
+    #[inline]
+    pub fn eval_raw(&self, raw: &[u8]) -> DbResult<bool> {
+        if self.raw_preds.is_empty() {
+            return Ok(true);
+        }
+        simpledb_common::codec::eval_raw_row_preds(raw, &self.raw_preds.preds, self.raw_preds.max_col)
+    }
+    pub fn project(&self, row: &mut Row) -> DbResult<bool> {
+        for (cp, pred) in &self.filters {
+            let ok = match cp {
+                Some(c) => c.eval(row)?,
+                None => eval_predicate(pred, row, &self.scope)?,
+            };
+            if !ok { return Ok(false); }
+        }
+        for (out, &src) in self.columns.iter().enumerate() {
+            if src >= row.len() { return Err(DbError::Corruption("short JOIN row".into())); }
+            row.swap(out, src);
+        }
+        row.truncate(self.columns.len());
+        Ok(true)
+    }
     pub fn apply(&self, mut rows: Vec<Row>) -> DbResult<Vec<Row>> {
         let mut n = 0;
-        'row: for i in 0..rows.len() {
-            let row = &mut rows[i];
-            for (cp, pred) in &self.filters {
-                let ok = match cp {
-                    Some(c) => c.eval(row)?,
-                    None => eval_predicate(pred, row, &self.scope)?,
-                };
-                if !ok { continue 'row; }
-            }
-            for (out, &src) in self.columns.iter().enumerate() {
-                if src >= row.len() { return Err(DbError::Corruption("short JOIN row".into())); }
-                row.swap(out, src);
-            }
-            row.truncate(self.columns.len());
-            rows.swap(i, n);
-            n += 1;
+        for i in 0..rows.len() {
+            if self.project(&mut rows[i])? { rows.swap(i, n); n += 1; }
         }
         rows.truncate(n);
         Ok(rows)
     }
 }
 impl JoinScan {
+    pub fn from_parts(alias: String, columns: Vec<usize>, filters: Vec<String>) -> Self {
+        Self { alias, columns, filters }
+    }
+    pub(crate) fn projected(alias: &str, columns: &[usize], filter: Option<String>) -> Self {
+        Self { alias: alias.to_owned(), columns: columns.to_vec(), filters: filter.into_iter().collect() }
+    }
     pub fn plan(schema: &Schema, alias: &str, key: &str, push_where: bool, sql: &str, params: &[D]) -> DbResult<Self> {
         let (sel, order, _) = parse_select(sql, params)?; let mut required = HashSet::from([key.to_ascii_lowercase()]);
         let mut wildcard = sel.projection.iter().any(|item| match item {
@@ -110,7 +126,13 @@ impl JoinScan {
                 _ => None,
             }
         } else { None };
-        Ok(CompiledJoinScan { columns: self.columns.clone(), scope, filters, needed_mask, pk_range })
+        let filter_exprs: Vec<Arc<E>> = filters.iter().map(|(_, e)| e.clone()).collect();
+        let raw_preds = if schema.columns.iter().any(|c| c.generated.as_ref().is_some_and(|g| !g.stored)) {
+            crate::vec_batch::ExtractedRawPreds::empty()
+        } else {
+            crate::vec_batch::extract_raw_preds_many(&filter_exprs, schema, &scope)
+        };
+        Ok(CompiledJoinScan { columns: self.columns.clone(), scope, filters, raw_preds, needed_mask, pk_range })
     }
     pub fn apply(&self, schema: &Schema, rows: Vec<Row>) -> DbResult<Vec<Row>> {
         self.compile(schema)?.apply(rows)

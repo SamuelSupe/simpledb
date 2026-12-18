@@ -147,5 +147,6 @@ pub use percolator::{
 };
 pub use pitr::{PitrReport, PitrTarget, restore_pitr, restore_pitr_with_coord};
 pub use split::{InMemorySstRefTracker, ObjectStoreSstRefTracker, SplitDeltaBatch, SplitSnapshotDescriptor, SstRefTracker};
+pub use sstable::{BlockZoneMap, ColMinMax, ScanOpts, ZoneMapPred};
 pub use store::ObjectStoreClient;
 pub use wal::{ReplicationEvent, WriteOp, WriteOpStream};

@@ -203,6 +203,9 @@ impl DistributedRuntime {
                 let history_ts = self.tso.allocate().await?.as_u64();
                 let final_v = match etcd.advance_table_ddl_state_with_history(&mut job, SchemaState::Public, Some(meta.clone()), Some(history_ts)).await {
                     Ok(v) => v,
+                    // The etcd publication completed, but strict DR logging failed.
+                    // Reading back the etcd table cannot confirm the S3 write.
+                    Err(e) if job.state == SchemaState::Public => return Err(e),
                     Err(e) => match etcd.get_table(&meta.tenant_slug, &meta.db_name, &meta.schema.name).await {
                         Ok(Some(live)) if live.schema.table_id == meta.schema.table_id && live.state == SchemaState::Public => live.schema_version,
                         Ok(_) => {

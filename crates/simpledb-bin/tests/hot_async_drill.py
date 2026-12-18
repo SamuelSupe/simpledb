@@ -85,8 +85,11 @@ def run(c, args):
 
     def fail(i, err, op):
         status = err.status if isinstance(err, HttpError) else "transport"
+        if op in ("write", "seed") and isinstance(err, HttpError) and err.commit_unknown():
+            # Seed is INSERT IGNORE. A transfer is never resent, its ticket is reconciled below.
+            status = "unknown"
         stats[i][f"{op}_{status}"] += 1
-        if status != "transport" and (status not in (408, 409, 503, 504) or err.error.get("retryable") is not True):
+        if status not in ("transport", "unknown") and (status not in (408, 409, 503, 504) or err.error.get("retryable") is not True):
             raise err
         kind = (op, status)
         if kind not in observed:
@@ -124,7 +127,8 @@ def run(c, args):
             except TRANSIENT as err:
                 durations[w].append(time.perf_counter_ns() - sent)
                 status = fail(w, err, "write")
-                record.append(0 if status == 409 else 2)
+                rejected = isinstance(err, HttpError) and err.headers.get("x-simpledb-outcome") == "rejected"
+                record.append(0 if status == 409 or rejected else 2)
             else:
                 durations[w].append(time.perf_counter_ns() - sent)
                 lsn = resp["commit_lsn"]

@@ -5,7 +5,7 @@ use crate::global_catalog::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use simpledb_common::cluster::{ManagedClusterSpec, PersistedClusterSpec, STORAGE_MARKER};
+use simpledb_common::cluster::{ManagedClusterSpec, ManagedInitState, ManagedPlacementRecord, PersistedClusterSpec, STORAGE_MARKER};
 use simpledb_common::config::{EtcdConfig, ObjectStoreConfig};
 use simpledb_common::dr::{
     DR_FORMAT_VERSION, DrGenerationRecord, DrGenerationState, DrMetaLogEntry, DrMetaOp,
@@ -490,9 +490,16 @@ impl DrRecoveryEngine {
         let meta = DrMetaStore::new(dr_store.clone(), DrMode::Async);
         let cur = meta.latest_generation().await?.ok_or_else(|| sto("no DR generation found at recovery root"))?;
         let state = meta.load_and_verify_meta_state(None).await?;
-        let stream_map = if !state.streams.is_empty() { &state.streams } else { &cur.streams };
-        if stream_map.is_empty() {
-            return Err(cor("DR metadata contains no LogStreams"));
+        let stream_map = &state.streams;
+        if state.persisted_spec_json.is_none() || state.cluster_uuid != cur.cluster_uuid
+            || stream_map.is_empty() || *stream_map != cur.streams
+        {
+            return Err(cor("missing or inconsistent DR cluster metadata"));
+        }
+        // Earlier archives could contain allocated table IDs but neither the
+        // distributed catalog nor its binding. Do not report an empty restore.
+        if state.replay_binding.is_none() && (state.next_table_id > 0 || !state.tables.is_empty()) {
+            return Err(cor("distributed DR catalog is missing its replay binding"));
         }
         // Verify ALL LogStreams concurrently across worker threads!
         let mut js = tokio::task::JoinSet::new();
@@ -570,7 +577,23 @@ impl DrRecoveryEngine {
     ) -> DbResult<DrRestoreReport> {
         paths::validate_dr_id("job_id", job_id)?;
         let meta_store = DrMetaStore::new(dr_store.clone(), DrMode::Async);
-        let (cur, state, verified) = Self::verify_all(dr_store.clone(), data_root_uri, true).await?;
+        let (cur, state, mut verified) = Self::verify_all(dr_store.clone(), data_root_uri, true).await?;
+        for stream in verified.values_mut() {
+            stream.prepare_restore(&dr_store, cur.mode).await?;
+        }
+        let mut ps: PersistedClusterSpec = dec_json(state.persisted_spec_json.as_deref()
+            .ok_or_else(|| cor("DR metadata missing managed cluster spec"))?)?;
+        if ps.spec.streams.len() != verified.len() || ps.spec.streams.iter().any(|s| !verified.contains_key(&s.id)) {
+            return Err(cor("DR specification does not match verified streams"));
+        }
+        let replay = state.replay_binding.as_ref().map(|(domain, bootstrap, sharded)| {
+            // Bootstrap::bind persists the same domain in the default stream's WAL.
+            let (identity, cell, _): (String, String, String) = dec_json(domain.as_bytes())?;
+            if cell != ps.spec.default_cell || identity.is_empty() || bootstrap.is_empty() {
+                return Err(cor("invalid DR replay binding"));
+            }
+            Ok((identity, domain, bootstrap, sharded))
+        }).transpose()?;
 
         let mut cli = simpledb_storage::coord::etcd::connect_etcd(target_etcd).await?;
         let ns_prefix = target_etcd.prefix.trim_end_matches('/').to_owned();
@@ -644,16 +667,20 @@ impl DrRecoveryEngine {
         }
         let mut ops: Vec<(String, Vec<u8>)> = Vec::new();
         ops.push((format!("{global_base}/ha/storage"), binding_json));
-        if let Some(ref spec_bytes) = state.persisted_spec_json {
-            let mut ps: PersistedClusterSpec = serde_json::from_slice(spec_bytes).map_err(|e| cor(format!("bad persisted spec: {e}")))?;
-            ps.generation = new_gen;
-            ps.spec.storage_root = data_root_uri.to_owned();
-            ps.digest = ps.spec.canonical_digest();
-            ps.updated_at_unix_ms = now_unix_ms();
-            ops.push((format!("{global_base}/ha/spec"), serde_json::to_vec(&ps).map_err(|e| DbError::Internal(e.to_string()))?));
+        ps.generation = new_gen;
+        ps.spec.storage_root = data_root_uri.to_owned();
+        ps.digest = ps.spec.canonical_digest();
+        ps.updated_at_unix_ms = now_unix_ms();
+        ops.push((format!("{global_base}/ha/spec"), enc_json(&ps)?.to_vec()));
+        // Each verified stream already has a Manifest. Temporary members and
+        // in-flight handoffs belonged to the lost etcd cluster.
+        for stream in &ps.spec.streams {
+            let placement = ManagedPlacementRecord::from_stream(stream, ManagedInitState::Ready);
+            ops.push((format!("{global_base}/ha/placement/{}", stream.id), enc_json(&placement)?.to_vec()));
         }
-        for (ls_id, rec) in &state.placements {
-            ops.push((format!("{global_base}/ha/placement/{ls_id}"), enc_json(rec)?.to_vec()));
+        if let Some((identity, _, bootstrap, _)) = &replay {
+            ops.push((format!("{global_base}/identity"), identity.as_bytes().to_vec()));
+            ops.push((format!("{global_base}/bootstrap"), bootstrap.as_bytes().to_vec()));
         }
         for raw_meta in state.tables.values() {
             let tm: GlobalTableMeta = dec_json(raw_meta)?;
@@ -689,8 +716,8 @@ impl DrRecoveryEngine {
                 storage_rev = resp.header().map_or(0, |h| h.revision());
             }
         }
-        if let Some((ref domain, ref default_cell, sharded)) = state.replay_binding {
-            let raw = enc_json(&(domain, storage_rev, default_cell, sharded))?.to_vec();
+        if let Some((_, domain, bootstrap, sharded)) = replay {
+            let raw = enc_json(&(domain, storage_rev, bootstrap, sharded))?.to_vec();
             cli.put(format!("{global_base}/ha/replay_binding"), raw, None).await.map_err(|e| sto(format!("etcd restore replay_binding: {e}")))?;
         }
         meta_store.record_restore_step(job_id, "02_meta_restored", new_gen, &plan_digest, format!("tables={} tso_window={next_tso_window_ms}", state.tables.len())).await?;

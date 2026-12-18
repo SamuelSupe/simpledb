@@ -623,11 +623,9 @@ async fn run_router(a: RouterArgs) -> Result<()> {
         let cat = EtcdGlobalCatalog::connect(&base_ec).await?;
         let (persisted, _) = cat.get_ha_spec_with_rev().await?.ok_or_else(|| anyhow::anyhow!("managed cluster spec not found in etcd (_global/ha/spec); run `simpledb cluster apply` first"))?;
         ensure!(persisted.spec.cluster_id == cluster_id, "etcd spec cluster_id '{}' does not match --managed-cluster '{cluster_id}'", persisted.spec.cluster_id);
-        if persisted.spec.dr.mode == simpledb_common::dr::DrMode::Strict {
-            if let Some(ref mut d) = distributed {
-                d.dr_strict = true;
-                d.async_commit = false;
-            }
+        if persisted.spec.dr.mode == simpledb_common::dr::DrMode::Strict && let Some(d) = &mut distributed {
+            d.dr_strict = true;
+            d.async_commit = false;
         }
         let default_cell = persisted.spec.default_cell.clone();
         let mut ha_ec = base_ec.clone();

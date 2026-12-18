@@ -28,8 +28,7 @@ enum FusedOutcome {
 impl DistributedRuntime {
     fn replan_fused(
         &self,
-        slug: &str,
-        db: &str,
+        (slug, db): (&str, &str),
         stmts: &[BatchStatement],
         err: &DbError,
         meta: &mut Arc<GlobalTableMeta>,
@@ -504,7 +503,7 @@ impl DistributedRuntime {
                 {
                     Ok((aff, cts)) => return Ok(Some(build_batch_resp(plans.len(), vec![(idxs, aff)], cts, started))),
                     Err(e) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &e, sts, attempt, Some(&cid)).await? => {
-                        ret_if!(!self.replan_fused(slug, db, stmts, &e, &mut meta, &mut plans, isolation), Ok(None));
+                        ret_if!(!self.replan_fused((slug, db), stmts, &e, &mut meta, &mut plans, isolation), Ok(None));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -595,7 +594,7 @@ impl DistributedRuntime {
                     return Ok(Some(batch_resp(results, commit_lsn, started)));
                 }
                 FusedOutcome::RetryableErr(ecid, err) if attempt < MAX_2PC_RETRIES && self.handle_retryable(&meta, &err, sts, attempt, Some(&ecid)).await? => {
-                    ret_if!(!self.replan_fused(slug, db, stmts, &err, &mut meta, &mut plans, isolation), Ok(None));
+                    ret_if!(!self.replan_fused((slug, db), stmts, &err, &mut meta, &mut plans, isolation), Ok(None));
                     continue;
                 }
                 FusedOutcome::RetryableErr(_, err) | FusedOutcome::FatalErr(err) => return Err(err),
@@ -749,7 +748,8 @@ impl DistributedRuntime {
                 }
                 simpledb_sql::dist_cell::sort_and_slice_collated_nf(&mut sel_out.rows, &ord_spec, 0, limit, &colls);
                 let spec = meta.schema.partition.as_ref().ok_or_else(|| int_err("missing partition spec"))?;
-                let mut per_cell_stmts: BTreeMap<String, (u32, Vec<(String, Vec<simpledb_common::Datum>)>)> = BTreeMap::new();
+                type CellStatements = (u32, Vec<(String, Vec<simpledb_common::Datum>)>);
+                let mut per_cell_stmts: BTreeMap<String, CellStatements> = BTreeMap::new();
                 for r in sel_out.rows {
                     let pk_vals: Vec<simpledb_common::Datum> = pk_cis.iter().enumerate().map(|(i, &ci)| {
                         simpledb_sql::expr::normalize_datum_for_collation(&r[i], meta.schema.columns[ci].collation)

@@ -15,6 +15,12 @@ use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{cell::RefCell, cmp::Ordering::Equal, ops::ControlFlow::*, sync::{Arc, OnceLock}};
 type DecRow = (Row, Vec<(usize, BlobRef)>);
+#[derive(Clone, Copy)]
+struct IndexRowChange<'a> {
+    old: Option<&'a Row>,
+    new: Option<&'a Row>,
+    baseline: Option<Lsn>,
+}
 type RdCtx<'a> = (&'a ExecCtx<'a>, Option<&'a Tx>, &'a Schema, &'a [u8]);
 macro_rules! go {
     (bail $c:expr => $e:expr) => { if $c { return Err($e); } }; (ret let $p:pat = $e:expr => $v:expr) => { if let $p = $e { return $v; } };
@@ -169,7 +175,8 @@ pub async fn write_row_and_indexes_with_epk(c: &ExecCtx<'_>, tx: &mut Tx, s: &Sc
             }
         }
     }
-    let or = old.map(|x| x.0); go!(for idx in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, idx, epk, Some(r), or, row_base).await?);
+    let change = IndexRowChange { old: old.map(|x| x.0), new: Some(r), baseline: row_base };
+    go!(for idx in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, idx, epk, change).await?);
     let pay = try_encode_row_cells(&cells)?; delta += pay.len() as i64;
     tx_pb(c, tx, row_key, pay, row_base).await?; Ok(delta)
 };
@@ -178,15 +185,18 @@ pub async fn delete_row_and_indexes(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, r:
     let row_key = encode_row_key_from_pk_bytes(tid, tbl, &epk);
     let row_base = tx.explicit_lock_ts(&row_key);
     go!(for l in old_c => go!(do let Cell::BlobRef(b) = l => tx_db(c, tx, bk(b.col_id), row_base).await?));
-    go!(for i in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, i, &epk, None, Some(r), row_base).await?);
+    let change = IndexRowChange { old: Some(r), new: None, baseline: row_base };
+    go!(for i in &s.indexes => maintain_index_entry_with_baseline(c, tx, s, i, &epk, change).await?);
     tx_db(c, tx, row_key, row_base).await
 };
 pub async fn maintain_index_entry(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, idx: &Idx, epk: &[u8],
     new_r: Option<&Row>, old_r: Option<&Row>) -> DbResult<()> => {
-    maintain_index_entry_with_baseline(c, tx, s, idx, epk, new_r, old_r, None).await
+    let change = IndexRowChange { old: old_r, new: new_r, baseline: None };
+    maintain_index_entry_with_baseline(c, tx, s, idx, epk, change).await
 };
 async fn maintain_index_entry_with_baseline(c: &ExecCtx<'_>, tx: &mut Tx, s: &Schema, idx: &Idx, epk: &[u8],
-    new_r: Option<&Row>, old_r: Option<&Row>, row_base: Option<Lsn>) -> DbResult<()> => {
+    change: IndexRowChange<'_>) -> DbResult<()> => {
+    let IndexRowChange { old: old_r, new: new_r, baseline: row_base } = change;
     let (tid, tbl, iid, u) = (c.scoped.tenant_id(), s.table_id, idx.index_id, idx.is_unique);
     let inv_k = |pid, v: &JV| encode_inverted_index_key(tid, tbl, iid, pid, v, epk); match &idx.kind {
         IK::BTree | IK::Functional { .. } => {

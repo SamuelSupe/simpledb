@@ -29,8 +29,27 @@ fn sanitize_ls_id(ls_id: &str) -> io::Result<String> {
 }
 
 struct ShardJob { ls_id: String, op: MultiLsOp, verified: bool, done: oneshot::Sender<MultiLsReply> }
+#[derive(Default)]
+struct Shards {
+    senders: Vec<mpsc::Sender<ShardJob>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Shards {
+    fn drop(&mut self) {
+        // Closing every queue lets the workers drain accepted requests and
+        // release their journal locks before this directory can be reopened.
+        self.senders.clear();
+        for worker in self.workers.drain(..) {
+            if worker.join().is_err() {
+                tracing::error!("multi-LS journal worker panicked");
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct MultiLsLogService { shards: Arc<Vec<mpsc::Sender<ShardJob>>> }
+pub struct MultiLsLogService { shards: Arc<Shards> }
 
 impl MultiLsLogService {
     pub fn open(directory: &Path, shard_count: usize) -> io::Result<Self> {
@@ -53,12 +72,13 @@ impl MultiLsLogService {
             std::io::Write::write_all(&mut f, format!("{count}\n").as_bytes())?; f.sync_all()?;
             std::fs::rename(&tmp, &meta_path)?; if let Ok(df) = std::fs::File::open(&root) { let _ = df.sync_all(); }
         }
-        let mut shards = Vec::with_capacity(count); for idx in 0..count {
+        let mut shards = Shards::default(); for idx in 0..count {
             let sdir = root.join(format!("shard_{idx:02}"));
             let created = !sdir.exists();
             std::fs::create_dir_all(&sdir)?;
             if created && let Ok(rf) = std::fs::File::open(&root) { let _ = rf.sync_all(); }
-            let (tx, mut rx) = mpsc::channel::<ShardJob>(256); std::thread::Builder::new().name(format!("multi-ls-log-{idx}")).spawn(move || {
+            let (tx, mut rx) = mpsc::channel::<ShardJob>(256);
+            let worker = std::thread::Builder::new().name(format!("multi-ls-log-{idx}")).spawn(move || {
                 let mut journals: HashMap<String, Journal> = HashMap::new();
                 let mut batch: Vec<ShardJob> = Vec::with_capacity(32);
                 while let Some(first) = rx.blocking_recv() {
@@ -71,12 +91,14 @@ impl MultiLsLogService {
                     }
                     Self::exec_batch_on_shard(&sdir, &mut journals, &mut batch, quarantine_read_only);
                 }
-            }).map_err(io::Error::other)?; shards.push(tx);
+            }).map_err(io::Error::other)?;
+            shards.senders.push(tx);
+            shards.workers.push(worker);
         }
         Ok(Self { shards: Arc::new(shards) })
     }
-    #[inline] fn shard_idx(&self, ls_id: &str) -> usize { (fnv1a_64(ls_id.as_bytes()) as usize) % self.shards.len() }
-    pub fn shard_count(&self) -> usize { self.shards.len() }
+    #[inline] fn shard_idx(&self, ls_id: &str) -> usize { (fnv1a_64(ls_id.as_bytes()) as usize) % self.shard_count() }
+    pub fn shard_count(&self) -> usize { self.shards.senders.len() }
     fn ensure_journal<'a>(sdir: &Path, journals: &'a mut HashMap<String, Journal>, ls_id: &str) -> Result<&'a mut Journal, String> {
         if !journals.contains_key(ls_id) {
             let j = Journal::open(&sdir.join(ls_id)).map_err(|e| format!("open LS '{ls_id}': {e}"))?;
@@ -183,12 +205,13 @@ impl MultiLsLogService {
             let svc = self.clone();
             tokio::spawn(async move {
                 let mut all = Vec::new();
-                for tx in svc.shards.iter() {
+                for tx in &svc.shards.senders {
                     let (d, r) = oneshot::channel();
                     if tx.send(ShardJob { ls_id: String::new(), op: MultiLsOp::ListLs, verified: true, done: d }).await.is_ok()
                         && let Ok(MultiLsReply::LsList(list)) = r.await
                     { all.extend(list); }
                 }
+                drop(svc);
                 all.sort(); all.dedup();
                 let _ = done.send(MultiLsReply::LsList(all));
             });
@@ -199,7 +222,7 @@ impl MultiLsLogService {
             Err(e) => { let _ = done.send(MultiLsReply::Error(e.to_string())); return rx; }
         };
         let verified = match &req.op { MultiLsOp::Voter(r @ Request::Append { .. }) => r.preverify_entries(), _ => true };
-        if self.shards[self.shard_idx(&ls_id)].send(ShardJob { ls_id, op: req.op, verified, done }).await.is_err() {
+        if self.shards.senders[self.shard_idx(&ls_id)].send(ShardJob { ls_id, op: req.op, verified, done }).await.is_err() {
             let (d2, r2) = oneshot::channel();
             let _ = d2.send(MultiLsReply::Error("shard writer closed".into()));
             return r2;

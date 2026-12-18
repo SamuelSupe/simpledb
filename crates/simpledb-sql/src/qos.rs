@@ -1,8 +1,84 @@
 use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use simpledb_common::{Datum, DbError, DbResult, GlobalMemoryBudget, TenantContext, TenantId};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
 use std::sync::{Arc, atomic::AtomicU64};
 use std::time::{Duration, Instant};
+
+/// Stage 0: Lightweight per-query execution profile counters (zero overhead when unread).
+#[derive(Debug, Default)]
+pub struct QueryProfileCounters {
+    pub scan_visible_rows: AtomicU64,
+    pub scan_prefilter_rejected: AtomicU64,
+    pub scan_decoded_rows: AtomicU64,
+    pub scan_blocks_skipped_zonemap: AtomicU64,
+    pub scan_parallel_workers: AtomicU64,
+    pub router_run_mem_rows: AtomicU64,
+    pub router_run_spill_bytes: AtomicU64,
+    pub router_run_spill_files: AtomicU64,
+    pub cell_tasks_executed: AtomicU64,
+    pub broadcast_joins: AtomicU64,
+    pub colocated_joins: AtomicU64,
+    pub streaming_aggs: AtomicU64,
+    pub runtime_filter_rejected: AtomicU64,
+    pub batch_key_lookups: AtomicU64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryProfileSnapshot {
+    pub scan_visible_rows: u64,
+    pub scan_prefilter_rejected: u64,
+    pub scan_decoded_rows: u64,
+    pub scan_blocks_skipped_zonemap: u64,
+    pub scan_parallel_workers: u64,
+    pub router_run_mem_rows: u64,
+    pub router_run_spill_bytes: u64,
+    pub router_run_spill_files: u64,
+    pub cell_tasks_executed: u64,
+    pub broadcast_joins: u64,
+    pub colocated_joins: u64,
+    pub streaming_aggs: u64,
+    pub runtime_filter_rejected: u64,
+    pub batch_key_lookups: u64,
+}
+
+impl QueryProfileCounters {
+    pub fn snapshot(&self) -> QueryProfileSnapshot {
+        QueryProfileSnapshot {
+            scan_visible_rows: self.scan_visible_rows.load(Relaxed),
+            scan_prefilter_rejected: self.scan_prefilter_rejected.load(Relaxed),
+            scan_decoded_rows: self.scan_decoded_rows.load(Relaxed),
+            scan_blocks_skipped_zonemap: self.scan_blocks_skipped_zonemap.load(Relaxed),
+            scan_parallel_workers: self.scan_parallel_workers.load(Relaxed),
+            router_run_mem_rows: self.router_run_mem_rows.load(Relaxed),
+            router_run_spill_bytes: self.router_run_spill_bytes.load(Relaxed),
+            router_run_spill_files: self.router_run_spill_files.load(Relaxed),
+            cell_tasks_executed: self.cell_tasks_executed.load(Relaxed),
+            broadcast_joins: self.broadcast_joins.load(Relaxed),
+            colocated_joins: self.colocated_joins.load(Relaxed),
+            streaming_aggs: self.streaming_aggs.load(Relaxed),
+            runtime_filter_rejected: self.runtime_filter_rejected.load(Relaxed),
+            batch_key_lookups: self.batch_key_lookups.load(Relaxed),
+        }
+    }
+
+    pub fn merge_snapshot(&self, s: &QueryProfileSnapshot) {
+        self.scan_visible_rows.fetch_add(s.scan_visible_rows, Relaxed);
+        self.scan_prefilter_rejected.fetch_add(s.scan_prefilter_rejected, Relaxed);
+        self.scan_decoded_rows.fetch_add(s.scan_decoded_rows, Relaxed);
+        self.scan_blocks_skipped_zonemap.fetch_add(s.scan_blocks_skipped_zonemap, Relaxed);
+        self.scan_parallel_workers.fetch_add(s.scan_parallel_workers, Relaxed);
+        self.router_run_mem_rows.fetch_add(s.router_run_mem_rows, Relaxed);
+        self.router_run_spill_bytes.fetch_add(s.router_run_spill_bytes, Relaxed);
+        self.router_run_spill_files.fetch_add(s.router_run_spill_files, Relaxed);
+        self.cell_tasks_executed.fetch_add(s.cell_tasks_executed, Relaxed);
+        self.broadcast_joins.fetch_add(s.broadcast_joins, Relaxed);
+        self.colocated_joins.fetch_add(s.colocated_joins, Relaxed);
+        self.streaming_aggs.fetch_add(s.streaming_aggs, Relaxed);
+        self.runtime_filter_rejected.fetch_add(s.runtime_filter_rejected, Relaxed);
+        self.batch_key_lookups.fetch_add(s.batch_key_lookups, Relaxed);
+    }
+}
 macro_rules! qos_fns {
     ($s:ident;
      $(@a $av:vis fn $an:ident($($aa:ident:$at:ty),*) -> $ar:ty => $ab:expr;)*
@@ -91,7 +167,7 @@ impl Drop for QosMemTracker {
     }
 }
 #[derive(Clone)]
-pub struct QueryQos { pub deadline: Instant, pub statement_micros: i64, mem: Arc<QosMemTracker> }
+pub struct QueryQos { pub deadline: Instant, pub statement_micros: i64, mem: Arc<QosMemTracker>, profile: Arc<QueryProfileCounters> }
 impl QueryQos {
     qos_fns! { self;
         @a pub fn new(tenant: &TenantContext, timeout: Duration, tmem: Arc<AtomicU64>) -> Self => {
@@ -102,9 +178,12 @@ impl QueryQos {
             let (mq, mt) = (q.max_query_memory_bytes.max(f), q.max_tenant_memory_bytes.max(f));
             let mem = Arc::new(QosMemTracker(mq, mt, 0u64.into(), 0u64.into(), tmem, s, global)); let now = Instant::now();
             let capped = timeout.min(Duration::from_secs(86_400)); let deadline = now.checked_add(capped).unwrap_or(now);
-            let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem }
+            let statement_micros = chrono::Utc::now().timestamp_micros(); Self { deadline, statement_micros, mem, profile: Arc::new(QueryProfileCounters::default()) }
         };
         pub fn mem_tracker() -> Arc<QosMemTracker> => self.mem.clone();
+        pub fn profile() -> &Arc<QueryProfileCounters> => &self.profile;
+        pub fn max_query_memory_bytes() -> u64 => self.mem.0;
+        pub fn remaining_budget_bytes() -> u64 => self.mem.0.saturating_sub(self.mem.used_bytes());
         #[inline] pub fn check_deadline() -> DbResult<()> => (Instant::now() < self.deadline).then_some(())
             .ok_or_else(|| DbError::QueryLimitExceeded("query execution timeout exceeded".into()));
         #[inline] pub fn try_alloc(bytes: u64) -> DbResult<()> => self.mem.try_alloc(bytes);

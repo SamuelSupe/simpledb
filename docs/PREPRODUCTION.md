@@ -18,7 +18,9 @@ drill=crates/simpledb-bin/tests/preproduction.py
 python3 crates/simpledb-bin/tests/async_commit_drill.py --bin "$bin" --include-timeouts
 # 两个独立热点场景。每轮都会重建集群、注入进程故障并冷启动对账。
 python3 crates/simpledb-bin/tests/hot_async_drill.py --bin "$bin" --workers 64 --groups 12 --seconds 1200 --fault-every 50
-python3 crates/simpledb-bin/tests/hot_replay_drill.py --bin "$bin" --etcd "$etcd" --workers 64 --groups 8 --seconds 600
+for protocol in "" "--classic"; do
+  python3 crates/simpledb-bin/tests/hot_replay_drill.py --bin "$bin" --etcd "$etcd" --workers 64 --groups 8 --seconds 600 $protocol
+done
 python3 "$drill" drill --bin "$bin" --etcd "$etcd"
 python3 "$drill" ddl --bin "$bin" --etcd "$etcd"
 python3 "$drill" ddl-etcd --bin "$bin" --etcd "$etcd"
@@ -37,7 +39,7 @@ python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 24
 |---|---|---|
 | `async_commit_drill.py` | 两个 Router 共享一个真实 TSO。分别模拟时钟推进失败与恢复并发、协调者应答前后退出、主锁或次锁节点离线、双 Router 竞争恢复、主次预写或主锁提交的应答丢失。可选暂停主锁或次锁节点直至预写超时 | 主锁决议未知时保留次锁。读者先恢复提交后，迟到的撤销不得改变结果。已应答的转账在返回的提交时间上可同时读到两侧新余额。重启两个数据节点前后，从两台 Router 都应读到对应的完整提交或回滚结果，未决锁清零，后续转账仍走 Async Commit |
 | `hot_async_drill.py` | 64 个写线程中 22 个争用同一对账户。两台 Router 交替发起不带幂等键的请求，每笔跨三个 Cell 记借方、贷方和回执。轮流暂停 Cell 4.25 秒、强停并重启 Cell 或 Router | 负载期间确实使用 Async Commit。在线快照分别校验总额、计数和逐组余额。停写后按回执重建每组账户，比较两台 Router 在三个主 Cell 冷启动前后的完整回执，锁和 WAL 队列排空 |
-| `hot_replay_drill.py` | 通过两个 Router 同时发送同一幂等键的转账，丢弃首次响应，重启决议 Cell，随后轮换重启主 Cell 六次。传入 `--etcd` 使用三成员 etcd | 经典 2PC 提交的同键请求得到相同时间戳。按提交时间重建每个在线快照。全部主 Cell 重启后逐键重放，核实原提交时间、影响行数、最终余额和计数 |
+| `hot_replay_drill.py` | 通过两个 Router 同时发送同一幂等键的转账，丢弃首次响应，重启决议 Cell，随后轮换重启主 Cell 六次。传入 `--etcd` 使用三成员 etcd | 默认要求观察到 Async Commit，加 `--classic` 时要求只用经典 2PC。同键请求须得到相同时间戳。按提交时间重建每个在线快照。全部主 Cell 重启后逐键重放，核实原提交时间、影响行数、最终余额和计数 |
 | `drill` | 两个 Router、三个主 Cell、三个独立 etcd 进程。通过 etcd 状态接口定位并强杀实际 Leader，随后停止第二个成员。恢复多数派后强杀首个 Router，再逐个重启 etcd 成员。读取 TSO 租约归属，立即在原地址重启当前持有者，再暂停全部 etcd 成员 2.5 秒，期间发起一次显式快照读 | 故障成员持续离线时可以建全局索引并跨多个时钟续租周期执行读取。丢失多数派时写入返回 503，明确拒绝与结果未知的重试标志应不同。恢复后核对余额及同键重放。读时间戳严格递增，重启后余额守恒。暂停期间读取不得提前成功，恢复后原 HTTP 请求须成功 |
 | `ddl` | 不启用 etcd。在全局唯一索引回填准备阶段强杀 Router，再强杀并重启默认主 Cell，丢弃进程内登记 | 不发送客户端请求，等待存活 Router 自动清理。重试建索引后校验总数、总和、索引定位、唯一冲突与重新加入的 Router |
 | `ddl-etcd` | 开启三节点 etcd。在分区拆分复制期间经第二个 Router 读写，目录提交完成后、客户端收到应答前强杀第一个 Router | 复制时原表可读、无关表可写、迁移目标写入返回 409。等待后台接管，再验证无关表写入、拆分后的四个分区与目标 Cell、分界点两侧的记录、索引和唯一性 |
@@ -47,9 +49,11 @@ python3 "$drill" stress --bin "$bin" --etcd "$etcd" --rows 1048576 --requests 24
 
 ### 热点转账的核账方法
 
-[无幂等键的演练](../crates/simpledb-bin/tests/hot_async_drill.py)为每个写线程分配独立的回执行，每行用 40 位记录 40 次转账尝试。每笔业务写只发一次。成功响应须有对应位，冲突返回 409 的请求不得落账。超时、暂不可用或连接中断时结果未知，按实际回执判断是否提交。每位还对应可重建的金额，回执计数必须等于置位数。账户余额和笔数必须与这些回执完全一致。报告中的 `unknown_committed` 是未知结果中实际提交的笔数。Router 重启前最后一次采样可能漏记仍在完成的事务，`async_lower_bound` 仅供确认该路径确实被执行。每个进程的多项指标从同一份响应取值，采样暂时失败时最多额外尝试 3 次并记录 `metric_retry`。持续失败或缺少必要指标会中止演练。
+[无幂等键的演练](../crates/simpledb-bin/tests/hot_async_drill.py)为每个写线程分配独立的回执行，每行用 40 位记录 40 次转账尝试。每笔业务写只发一次。成功响应须有对应位，409 冲突及明确标为 `rejected` 的请求不得落账。收到 `unknown`（SQLSTATE `08007`）或连接中断时，按实际回执判断是否提交。每位还对应可重建的金额，回执计数必须等于置位数。账户余额和笔数必须与这些回执完全一致。报告中的 `unknown_committed` 是未知结果中实际提交的笔数。Router 重启前最后一次采样可能漏记仍在完成的事务，`async_lower_bound` 仅供确认该路径确实被执行。每个进程的多项指标从同一份响应取值，采样暂时失败时最多额外尝试 3 次并记录 `metric_retry`。持续失败或缺少必要指标会中止演练。
 
-[幂等键演练](../crates/simpledb-bin/tests/hot_replay_drill.py)仅用原键和原始请求重试。成功逻辑事务数、重放次数、写重试和读重试分开报告。两组演练都会检查故障期间读到的成功快照。故障和争用期间可能出现可重试的 408、409 或 503，需同时检查重试次数和恢复后的积压。
+[幂等键演练](../crates/simpledb-bin/tests/hot_replay_drill.py)遇到提交结果未知的响应时，仅用原键和原始请求重放。成功逻辑事务数、重放次数、写重试和读重试分开报告。两组演练都会检查故障期间读到的成功快照。故障和争用期间可能出现可重试的 408、409 或 503，需同时检查重试次数和恢复后的积压。
+
+带幂等键的批次在需要按主键预加锁时，先在本地 Router 按租户、表和主键排序后的第一个目标排队，再获取事务时间戳。调换语句顺序不会改变排队位置的选择。每个批次只占一个本地锁槽，跨 Router 的冲突检查和幂等决议仍由各 Cell 执行。
 
 两组演练都输出 `write_window`，用于同配置、同故障计划的前后对照。窗口包含故障停顿和最后在途写入的耗时，不含冷启动和对账。分位数按最近秩计算，单位为毫秒。`http_attempt` 包括失败的写请求。
 

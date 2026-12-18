@@ -829,7 +829,22 @@ fn plan_query_inner(c: Ctx<'_>, q: &a::Query, raw: &str, params: &[Datum], bound
         return Ok(Some(g!(m P::DistributedWindow => meta, targets, sql, params, sl)));
     }
     if has_agg {
-        let partial_plan = build_partial_agg_plan(&db, &tbl, alias.map(str::to_owned), q, sel)?
+        let mut bound_sel = (**sel).clone();
+        if let a::GroupByExpr::Expressions(groups, _) = &mut bound_sel.group_by {
+            for group in groups {
+                if let E::Identifier(id) = group && meta.schema.column_index(&id.value).is_none() {
+                    let mut matches = sel.projection.iter().filter_map(|item| match item {
+                        Si::ExprWithAlias { expr, alias } if ieq(&alias.value,&id.value) => Some(expr),
+                        _ => None,
+                    });
+                    if let Some(expr) = matches.next() {
+                        if matches.next().is_some() { return Err(DbError::SemanticError(format!("ambiguous GROUP BY alias {}", id.value))); }
+                        if !ex::expr_contains_agg(expr) { *group = expr.clone(); }
+                    }
+                }
+            }
+        }
+        let partial_plan = build_partial_agg_plan(&db, &tbl, alias.map(str::to_owned), q, &bound_sel)?
             .ok_or_else(|| unsup("unsupported distributed aggregate"))?;
         return Ok(Some(g!(m P::TwoStageAgg => meta, targets, partial_plan)));
     }

@@ -3,6 +3,8 @@
 //! Handles Derived Tables, Non-Recursive CTEs, `UNION`/`INTERSECT`/`EXCEPT`, Uncorrelated
 //! `IN`/`NOT IN` (exact 3VL), Decorrelated `EXISTS`/`NOT EXISTS`, Multi-Way N-Table Hash JOINs,
 //! and Cross-Shard Window Functions under a single snapshot `read_ts`, recursive RBAC, and `QueryQos`.
+mod optimize;
+pub mod batch;
 use crate::collated_ops::{
     EvalStep, InMemoryGroupAgg, PredStep, datums_eq_collated, dedup_rows_collated,
     expand_select_aliases, sort_dedup_slice_collated,
@@ -18,6 +20,7 @@ use crate::parser::{self as ps, format_mysql_node as fmt_sql};
 use crate::planner::LogicalScan;
 use crate::qos::{QueryQos, approx_row_bytes};
 use crate::row_io::parse_single_expr;
+use serde::{Deserialize, Serialize};
 use simpledb_catalog::{GlobalCatalogCache, GlobalTableMeta};
 use simpledb_common::{Collation, ColumnMeta, DataType, Datum, DbError, DbResult, Row};
 use sqlparser::ast::{
@@ -37,7 +40,7 @@ type CteScope = HashMap<String, (HashSet<String>, bool)>;
 
 const MAX_REL_ROWS: usize = 1_000_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelCol {
     pub alias: Option<String>,
     pub name: String,
@@ -131,13 +134,13 @@ pub enum RelSetOpKind { UnionAll, UnionDistinct, Intersect, Except }
 #[derive(Debug, Clone)]
 pub enum SemiAntiKind {
     InSubquery { outer_expr_sql: String, negated: bool },
-    CorrelatedExists { corr_eqs_sql: Vec<(String, String)>, negated: bool },
+    CorrelatedExists { inequalities: Vec<(String,String)>, corr_eqs_sql: Vec<(String, String)>, negated: bool },
     UncorrelatedExists { negated: bool },
 }
 
 #[derive(Debug, Clone)]
 pub enum RelPlan {
-    Leaf { plan: Box<DistributedPlan>, out_cols: Option<Vec<RelCol>> },
+    Leaf { plan: Box<DistributedPlan>, scan: Option<crate::dist_cell::join::JoinScan>, out_cols: Option<Vec<RelCol>> },
     UnpartTable { db: String, table: String, alias: String },
     ValuesSelect { sql: String },
     CteRef { cte_name: String, alias: String },
@@ -372,7 +375,12 @@ fn collect_and_conjuncts_norm(e: &E, out: &mut Vec<E>) {
 }
 
 fn combine_and(conjs: Vec<E>) -> Option<E> {
-    conjs.into_iter().reduce(|acc, e| E::BinaryOp { left: Box::new(acc), op: Op::And, right: Box::new(e) })
+    // The plan is formatted and parsed again on a different execution boundary.
+    // Preserve precedence when normalization stripped the outer parentheses.
+    conjs.into_iter().map(|e| match e {
+        E::BinaryOp { op: Op::Or | Op::Xor, .. } => E::Nested(Box::new(e)),
+        _ => e,
+    }).reduce(|acc, e| E::BinaryOp { left: Box::new(acc), op: Op::And, right: Box::new(e) })
 }
 
 fn extract_order_by_sql(q: &a::Query) -> DbResult<Vec<(String, bool, Option<bool>)>> {
@@ -592,7 +600,7 @@ impl FactorSource {
 
 enum PlannedSubquery {
     In { lhs_expr: Box<E>, inner: RelPlan, negated: bool },
-    CorrExists { corr_eqs: Vec<(E, String)>, inner: RelPlan, negated: bool },
+    CorrExists { inequalities: Vec<(E,String)>, corr_eqs: Vec<(E, String)>, inner: RelPlan, negated: bool },
     UncorrExists { inner: RelPlan, negated: bool },
 }
 
@@ -676,7 +684,9 @@ fn plan_single_table_leaf(
         None => format!("SELECT {} FROM {from_tbl}", col_sqls.join(", ")),
     };
     let sl = SortLimit { access: Some(scan.access_path()), collations: out_cols.iter().map(|c| c.collation).collect(), ..Default::default() };
+    let scan = crate::dist_cell::join::JoinScan::projected(alias, col_indices, where_expr.as_ref().map(fmt_sql));
     Ok(RelPlan::Leaf {
+        scan: Some(scan),
         plan: Box::new(DistributedPlan::DistributedSelect { meta: meta.clone(), targets, sql, params: Vec::new(), sl }),
         out_cols: Some(out_cols),
     })
@@ -708,6 +718,9 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     // while computing exact `out_cols` so collations on aliases & `__corr_N` survive into parent operators (BUG-T8).
     if sel.from.len() == 1
         && first.joins.is_empty()
+        && (crate::window::projection_has_window(&sel.projection)
+            || (!dp::query_has_agg(sel) && (q.order_by.is_some() || q.limit_clause.is_some() || sel.distinct.is_some()))
+            || (dp::query_has_agg(sel) && matches!(&sel.group_by, a::GroupByExpr::Expressions(g,_) if g.is_empty())))
         && !expr_contains_any_subquery_pub(q)
         && let Tf::Table { name, alias, .. } = &first.relation
         && is_cte_table(name, cte_scope).is_none()
@@ -719,7 +732,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         {
             let rel_alias = alias.as_ref().map(|a| ident_name(&a.name)).unwrap_or_else(|| meta.schema.name.clone());
             let out_cols = fast_path_out_cols(&meta, &rel_alias, sel);
-            return Ok(RelPlan::Leaf { plan: Box::new(leaf), out_cols });
+            return Ok(RelPlan::Leaf { plan: Box::new(leaf), scan: None, out_cols });
         }
     }
 
@@ -824,6 +837,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
 
     let mut where_conjs = Vec::new();
     if let Some(ref w) = sel.selection { collect_and_conjuncts_norm(w, &mut where_conjs); }
+    let mut grouped = Vec::new();
     let (mut normal_conjs, mut subqueries) = (Vec::new(), Vec::new());
 
     for cj in where_conjs {
@@ -841,16 +855,38 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
                 if !query_references_outer(c, &sq, &alias_set, &outer_col_names, cte_scope)? {
                     subqueries.push(PlannedSubquery::UncorrExists { inner: plan_rel_query(c, &sq, cte_scope)?, negated });
                 } else {
-                    let (corr_eqs, inner) = decorrelate_exists(c, &sq, &alias_set, &outer_col_names, cte_scope)?;
-                    subqueries.push(PlannedSubquery::CorrExists { corr_eqs, inner, negated });
+                    let (corr_eqs, inequalities, inner) = decorrelate_exists(c, &sq, &alias_set, &outer_col_names, cte_scope)?;
+                    subqueries.push(PlannedSubquery::CorrExists { corr_eqs, inequalities, inner, negated });
                 }
             }
             mut other => {
                 if expr_contains_any_subquery_pub(&other) {
+                    let result = sqlparser::ast::visit_expressions_mut(&mut other, |e| {
+                        if let E::Subquery(sq) = e {
+                            match optimize::scalar_join(c, sq, &alias_set, &outer_col_names, cte_scope, grouped.len()) {
+                                Ok(Some((join, value))) => { grouped.push(join); *e = value; }
+                                Ok(None) => {}
+                                Err(err) => return Break(err),
+                            }
+                        }
+                        Continue(())
+                    });
+                    if let Break(err) = result { return Err(err); }
                     extract_uncorr_scalars_in_node(c, &mut other, &alias_set, &outer_col_names, cte_scope, &mut scalar_subs)?;
                 }
                 if expr_contains_any_subquery_pub(&other) {
                     return Err(unsup("unsupported subquery predicate (e.g. correlated scalar / IN inside OR) in distributed SQL"));
+                }
+                if ex::is_deterministic_expr(&other) {
+                    normal_conjs.extend(optimize::common_terms(&other));
+                    let (refs,ambiguous)=expr_referenced_aliases(&other,&alias_set,&col_owners,has_unknown_factor);
+                    if !ambiguous && refs.len()>1 && matches!(dp::strip_nested(&other), E::BinaryOp {op: Op::Or,..}) {
+                        for a in &refs {
+                            if let Some(filter)=optimize::local_or(&other,a,&alias_set,&col_owners) {
+                                normal_conjs.push(filter);
+                            }
+                        }
+                    }
                 }
                 normal_conjs.push(other);
             }
@@ -861,12 +897,12 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     let mut pushable = vec![true; factors.len()];
     let mut all_inner = true;
     for (idx, jop) in join_ops.iter().enumerate() {
-        if matches!(jop, Jo::Right(_) | Jo::RightOuter(_)) {
+        let right = matches!(jop, Jo::Right(_) | Jo::RightOuter(_));
+        if right {
             for p in &mut pushable[..=idx] { *p = false; }
         }
         all_inner &= matches!(jop, Jo::Inner(_) | Jo::Join(_) | Jo::CrossJoin(_));
-        if matches!(jop, Jo::Left(_) | Jo::LeftOuter(_)) { pushable[idx + 1] = false; }
-        else if !all_inner && !matches!(jop, Jo::Right(_) | Jo::RightOuter(_)) { pushable[idx + 1] = false; }
+        if !all_inner && !right { pushable[idx + 1] = false; }
     }
     let (mut pushed_per_factor, mut residual_where) = (vec![Vec::new(); factors.len()], Vec::new());
     for cj in normal_conjs {
@@ -905,6 +941,7 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     }
     let mut ref_expr = |e: &E| collect_refs_in_expr(e, &mut qual_refs, &mut bare_refs, &mut wildcard_all, &mut wildcard_aliases);
     for cj in &residual_where { ref_expr(cj); }
+    for g in &grouped { for (oe, _) in &g.keys { ref_expr(oe); } }
     if let a::GroupByExpr::Expressions(ges, _) = &sel.group_by { for g in ges { ref_expr(g); } }
     if let Some(ref h) = sel.having { ref_expr(h); }
     if let Some(a::OrderByKind::Expressions(oes)) = q.order_by.as_ref().map(|o| &o.kind) { for o in oes { ref_expr(&o.expr); } }
@@ -914,11 +951,20 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
     for sq in &subqueries {
         match sq {
             PlannedSubquery::In { lhs_expr, .. } => ref_expr(lhs_expr),
-            PlannedSubquery::CorrExists { corr_eqs, .. } => for (oe, _) in corr_eqs { ref_expr(oe); },
+            PlannedSubquery::CorrExists { corr_eqs, inequalities, .. } => for (oe, _) in corr_eqs.iter().chain(inequalities) { ref_expr(oe); },
             PlannedSubquery::UncorrExists { .. } => {}
         }
     }
 
+    if !grouped.is_empty() && wildcard_all {
+        return Err(unsup("unqualified wildcard with a correlated scalar aggregate"));
+    }
+    let mut scores: Vec<_> = pushed_per_factor.iter().map(|p| p.iter().map(|e| match dp::strip_nested(e) {
+        E::BinaryOp { op: Op::Eq, right, .. } if matches!(right.as_ref(), E::Value(_)) => 4,
+        E::BinaryOp { op: Op::Eq, left, .. } if matches!(left.as_ref(), E::Value(_)) => 4,
+        E::Like { .. } | E::BinaryOp { op: Op::Or, .. } => 3,
+        _ => 1,
+    }).sum::<usize>()).collect();
     let mut factor_plans: Vec<(String, RelPlan)> = Vec::with_capacity(factors.len());
     for (fi, src) in factors.into_iter().enumerate() {
         let al_low = src.alias().to_ascii_lowercase();
@@ -944,6 +990,29 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         };
         factor_plans.push((al_low, p));
     }
+
+    // An IN predicate depending only on a single input can eliminate rows before
+    // they enter the inner join. Never move it through an outer join.
+    if all_inner && factor_plans.len() > 1 {
+        let mut rest = Vec::new();
+        for sq in subqueries {
+            if let PlannedSubquery::In { lhs_expr, inner, negated } = sq {
+                let (refs, ambiguous) = expr_referenced_aliases(&lhs_expr, &alias_set, &col_owners, has_unknown_factor);
+                if !ambiguous && refs.len()==1 && ex::is_deterministic_expr(&lhs_expr)
+                    && let Some(idx) = factor_plans.iter().position(|(al,_)| refs.contains(al)) {
+                    let outer = factor_plans[idx].1.clone();
+                    factor_plans[idx].1 = RelPlan::SemiAntiJoin {
+                        outer: Box::new(outer), inner: Box::new(inner),
+                        kind: SemiAntiKind::InSubquery { outer_expr_sql: fmt_sql(&lhs_expr), negated },
+                    };
+                    if !negated { scores[idx] += 4; }
+                } else { rest.push(PlannedSubquery::In { lhs_expr, inner, negated }); }
+            } else { rest.push(sq); }
+        }
+        subqueries = rest;
+    }
+    optimize::join_graph(&mut factor_plans, &mut join_ops, &mut residual_where, &col_owners,
+        &alias_set, has_unknown_factor, &scores, !wildcard_all);
 
     // Fold left-deep HashJoin chain.
     let mut it = factor_plans.into_iter();
@@ -998,12 +1067,19 @@ fn plan_rel_select(c: PlanCtx<'_>, q: &a::Query, sel: &a::Select, cte_scope: &Ct
         left_aliases.insert(right_al);
     }
 
+    for g in grouped {
+        cur_plan = RelPlan::HashJoin {
+            left: Box::new(cur_plan), right: Box::new(g.plan), join_type: ShuffleJoinType::Left,
+            equi_pairs_sql: g.keys.into_iter().map(|(e, name)| (fmt_sql(&e),name)).collect(),
+            residual_on_sql: None,
+        };
+    }
     for sq in subqueries {
         let (inner, kind) = match sq {
             PlannedSubquery::In { lhs_expr, inner, negated } => (inner, SemiAntiKind::InSubquery { outer_expr_sql: fmt_sql(&lhs_expr), negated }),
-            PlannedSubquery::CorrExists { corr_eqs, inner, negated } => (
+            PlannedSubquery::CorrExists { corr_eqs, inequalities, inner, negated } => (
                 inner,
-                SemiAntiKind::CorrelatedExists { corr_eqs_sql: corr_eqs.into_iter().map(|(oe, ie)| (fmt_sql(&oe), ie)).collect(), negated },
+                SemiAntiKind::CorrelatedExists { inequalities: inequalities.into_iter().map(|(e,n)| (fmt_sql(&e),n)).collect(), corr_eqs_sql: corr_eqs.into_iter().map(|(oe, ie)| (fmt_sql(&oe), ie)).collect(), negated },
             ),
             PlannedSubquery::UncorrExists { inner, negated } => (inner, SemiAntiKind::UncorrelatedExists { negated }),
         };
@@ -1154,7 +1230,7 @@ fn decorrelate_exists(
     outer_aliases: &HashSet<String>,
     outer_cols: &HashSet<String>,
     cte_scope: &CteScope,
-) -> DbResult<(Vec<(E, String)>, RelPlan)> {
+) -> DbResult<(Vec<(E, String)>, Vec<(E, String)>, RelPlan)> {
     let Se::Select(sel) = sq.body.as_ref() else {
         return Err(unsup("correlated EXISTS with set operation is not supported in distributed SQL"));
     };
@@ -1181,19 +1257,21 @@ fn decorrelate_exists(
     let mut conjs = Vec::new();
     collect_and_conjuncts_norm(w, &mut conjs);
 
+    let mut neq = Vec::new();
     let (mut corr_eqs, mut local_inner_conjs) = (Vec::new(), Vec::new());
     for cj in conjs {
         if !expr_refs_outer(&cj, outer_aliases, outer_cols, &ia, &ic, unk) {
             local_inner_conjs.push(cj);
             continue;
         }
-        if let E::BinaryOp { left: el, op: Op::Eq, right: er } = dp::strip_nested(&cj) {
+        if let E::BinaryOp { left: el, op: op @ (Op::Eq | Op::NotEq), right: er } = dp::strip_nested(&cj) {
+            let pairs = if *op == Op::Eq { &mut corr_eqs } else { &mut neq };
             let lo = expr_refs_outer(el, outer_aliases, outer_cols, &ia, &ic, unk);
             let li = expr_refs_inner(el, &ia, &ic, unk);
             let ro = expr_refs_outer(er, outer_aliases, outer_cols, &ia, &ic, unk);
             let ri = expr_refs_inner(er, &ia, &ic, unk);
-            if lo && !li && ri && !ro { corr_eqs.push((el.as_ref().clone(), er.as_ref().clone())); continue; }
-            if ro && !ri && li && !lo { corr_eqs.push((er.as_ref().clone(), el.as_ref().clone())); continue; }
+            if lo && !li && ri && !ro { pairs.push((el.as_ref().clone(), er.as_ref().clone())); continue; }
+            if ro && !ri && li && !lo { pairs.push((er.as_ref().clone(), el.as_ref().clone())); continue; }
         }
         return Err(unsup("non-equi or disjunctive correlated EXISTS predicate is not supported in distributed SQL"));
     }
@@ -1204,12 +1282,13 @@ fn decorrelate_exists(
     let mut inner_sel = (**sel).clone();
     inner_sel.distinct = None;
     inner_sel.selection = combine_and(local_inner_conjs);
-    inner_sel.projection = corr_eqs.iter().enumerate().map(|(i, (_, ie))| Si::ExprWithAlias {
+    inner_sel.projection = corr_eqs.iter().chain(&neq).enumerate().map(|(i, (_, ie))| Si::ExprWithAlias {
         expr: ie.clone(), alias: a::Ident::new(format!("__corr_{i}")),
     }).collect();
     let inner_plan = plan_rel_query(c, &make_query_from_body(Se::Select(Box::new(inner_sel))), cte_scope)?;
+    let inequalities = neq.into_iter().enumerate().map(|(i,(oe,_))| (oe,format!("__corr_{}", corr_eqs.len()+i))).collect();
     let out_pairs = corr_eqs.into_iter().enumerate().map(|(i, (oe, _))| (oe, format!("__corr_{i}"))).collect();
-    Ok((out_pairs, inner_plan))
+    Ok((out_pairs, inequalities, inner_plan))
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,7 +1545,10 @@ pub fn eval_rel_semi_anti(outer: RelTable, inner: RelTable, kind: &SemiAntiKind,
             }
             Ok(RelTable { cols: outer.cols, rows: kept })
         }
-        SemiAntiKind::CorrelatedExists { corr_eqs_sql, negated } => {
+        SemiAntiKind::CorrelatedExists { corr_eqs_sql, inequalities, negated } => {
+            if !inequalities.is_empty() {
+                return Err(unsup("correlated comparisons require the partitioned join executor"));
+            }
             let outer_scope = outer.build_scope();
             let (mut o_steps, mut eff_colls) = (Vec::with_capacity(corr_eqs_sql.len()), Vec::with_capacity(corr_eqs_sql.len()));
             for (i, (oe_sql, _)) in corr_eqs_sql.iter().enumerate() {
@@ -1516,12 +1598,7 @@ pub fn eval_rel_select(input: RelTable, query_sql: &str, scalar_vals: &HashMap<S
     let owned_stmt;
     let stmt: &St = if !scalar_vals.is_empty() {
         let mut s = (*stmt_arc).clone();
-        let _: std::ops::ControlFlow<()> = sqlparser::ast::visit_expressions_mut(&mut s, |e| {
-            if let E::Identifier(id) = e && let Some(val) = scalar_vals.get(&id.value) {
-                *e = ex::datum_to_ast_expr(val);
-            }
-            Continue(())
-        });
+        batch::substitute_scalars(&mut s, scalar_vals);
         owned_stmt = s;
         &owned_stmt
     } else {

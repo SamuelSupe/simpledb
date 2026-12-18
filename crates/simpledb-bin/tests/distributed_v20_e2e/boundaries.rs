@@ -190,7 +190,16 @@ async fn subscribed_catalog_and_leases_survive_bootstrap_outage() {
     assert_eq!(result.status(), 200, "{}", result.text().await.unwrap()); assert_eq!(run(&b, "SELECT * FROM healthy").await["rows"], json!([[1, 11]]));
     let clock = &b.state.dist.as_ref().unwrap().tso; let marker = clock.allocate().await.unwrap().as_u64();
     let reader = clock.bootstrap.enter(None, false).await.unwrap(); let store = clock.bootstrap.etcd.as_ref().unwrap();
-    assert_eq!(store.collect_until(marker - 1).await.unwrap(), marker - 1); let history = clock.bootstrap.enter(Some(marker), false).await.unwrap();
+    // A Router heartbeat can still report the snapshot of the preceding SELECT.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let safe = store.collect_until(marker - 1).await.unwrap();
+            assert!(safe < marker, "GC advanced past its requested limit");
+            if safe == marker - 1 { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await.expect("GC must reach the requested limit after earlier reads drain");
+    let history = clock.bootstrap.enter(Some(marker), false).await.unwrap();
     reader.release().await; assert_eq!(store.collect_until(marker + 1).await.unwrap(), marker - 1); history.release().await; p.shutdown().await;
     let body = json!({"sql":"UPDATE healthy SET v=v+1 WHERE id=1"}); let mut commit = None; for router in [&a, &b] {
         let response = Client::new().post(format!("{}/v1/query", router.url())).header("Idempotency-Key", "healthy-on-cell-2").json(&body).send().await.unwrap();
@@ -230,7 +239,9 @@ async fn rebalance_discards_a_move_that_loses_its_gain_during_planning() {
             reply
         }
     }; let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = sock.local_addr().unwrap(); let app = axum::Router::new().route(INTERNAL_DIST_RPC_PATH, axum::routing::post(handler));
+    let health = format!("{}/v1/health", c.primaries[2].url());
+    let addr = sock.local_addr().unwrap(); let app = axum::Router::new().route(INTERNAL_DIST_RPC_PATH, axum::routing::post(handler))
+        .route("/v1/health", axum::routing::get(move || async move { reqwest::get(health).await.unwrap().bytes().await.unwrap() }));
     let listener = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() }); c.router.state.directory
         .upsert_cell("cell-3".into(), format!("http://{addr}"), vec![]);
     let (status, body) = post(&c.url(), "/v1/router/distributed/rebalance", json!({"tenant":"default","dry_run":false})).await;

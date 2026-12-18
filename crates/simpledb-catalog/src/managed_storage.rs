@@ -245,6 +245,11 @@ impl EtcdGlobalCatalog {
         if !created && !client.txn(matching).await.map_err(storage)?.succeeded() {
             return Err(invalid("conflicting managed replay identity"));
         }
+        if may_create && self.dr_meta().is_some() {
+            self.record_dr(simpledb_common::dr::DrMetaOp::ReplayBinding {
+                domain: domain.to_owned(), default_cell: id.clone(), sharded,
+            }).await?;
+        }
         Ok((id, sharded))
     }
 

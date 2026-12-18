@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream, errors::BroadcastStreamRecvError};
 use tonic::{Request, Response, Status, Streaming};
 const WAL_CHUNK_BYTES: usize = 256 * 1024;
-const DEFAULT_SCAN_CHUNK_BYTES: usize = 128 * 1024;
+const DEFAULT_SCAN_CHUNK_BYTES: usize = 512 * 1024;
 type BoxStream<T> = Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send + 'static>>;
 
 fn bincode_encode<T: serde::Serialize>(v: &T) -> Result<Bytes, Status> {
@@ -104,10 +104,13 @@ impl DistDataService for DistDataSvc {
                 if rt.role == NodeRole::Primary {
                     store.ensure_external_read_durable(store.visible_lsn()).await?;
                 }
-                let (ten, schema) = {
+                let (ten, schema, mut cat_meta) = {
                     let _sr = rt.control.schema_gate.read().await;
-                    resolve_tbl(&rt, &target).await?
+                    let (t, s) = resolve_tbl(&rt, &target).await?;
+                    let cm = (store.tenant_catalog_meta(t.tenant_id), store.tenant_catalog_meta(0));
+                    (t, s, cm)
                 };
+                let schema_ep = schema.partition.as_ref().map_or(0, |p| p.epoch);
                 let compiled_join = join_scan.as_ref().map(|js| js.compile(&schema)).transpose()?;
                 let stream_deadline = std::time::Instant::now() + Duration::from_secs(300);
                 let (mut out_rows, mut out_bytes, mut last_key) = (Vec::<Row>::new(), 0usize, Bytes::new()); loop {
@@ -115,28 +118,35 @@ impl DistDataService for DistDataSvc {
                     if std::time::Instant::now() >= stream_deadline {
                         return Err(DbError::QueryLimitExceeded("gRPC scan_stream deadline exceeded".into()));
                     }
-                    // Phase F3b: Re-validate fence, GC safepoint, and table stamp/version inside
-                    // each per-page `schema_gate.read()` critical section so concurrent DROP /
-                    // TrimSplitSource / fencing never silently truncates streamed rows.
+                    // Phase F3b + Stage 1: Re-validate fence, GC safepoint, and schema epoch inside
+                    // each per-chunk `schema_gate.read()` section, skipping redundant catalog/auth
+                    // lookups whenever `tenant_catalog_meta` is unchanged.
                     let (page, next) = {
                         let _sr = rt.control.schema_gate.read().await;
                         if rt.role == NodeRole::Primary && state.is_primary_fenced(&rt) {
                             return Err(crate::busy_err("primary fenced"));
                         }
                         chk_gc_sp(store.as_ref(), rts)?;
-                        let (_, live_schema) = resolve_tbl(&rt, &target).await?;
-                        if live_schema.table_id != schema.table_id || live_schema.schema_version != schema.schema_version {
-                            return Err(DbError::WriteConflict("schema changed during scan_stream".into()));
+                        let cur_meta = (store.tenant_catalog_meta(ten.tenant_id), store.tenant_catalog_meta(0));
+                        if cur_meta != cat_meta {
+                            let (_, live_schema) = resolve_tbl(&rt, &target).await?;
+                            let live_ep = live_schema.partition.as_ref().map_or(0, |p| p.epoch);
+                            if live_schema.table_id != schema.table_id
+                                || live_schema.schema_version != schema.schema_version
+                                || live_ep != schema_ep
+                            {
+                                return Err(DbError::WriteConflict("schema changed during scan_stream".into()));
+                            }
+                            cat_meta = cur_meta;
                         }
                         let (pk_range, needed_mask) = match compiled_join {
                             Some(ref cj) => (cj.pk_range(), cj.needed_mask()),
                             None => (None, None),
                         };
-                        scan_row_page_bounded(store, &schema, ten.tenant_id, rts, cursor.clone(), pk_range, needed_mask, None).await?
+                        scan_row_page_bounded(store, &schema, ten.tenant_id, rts, cursor.clone(), pk_range, needed_mask, None, compiled_join.as_ref()).await?
                     };
-                    let filtered = match compiled_join { Some(ref cj) => cj.apply(page)?, None => page };
                     if let Some(ref nk) = next { last_key = nk.clone(); }
-                    for r in filtered { out_bytes = out_bytes.saturating_add(simpledb_sql::qos::approx_row_bytes(&r) as usize); out_rows.push(r); }
+                    for r in page { out_bytes = out_bytes.saturating_add(simpledb_sql::qos::approx_row_bytes(&r) as usize); out_rows.push(r); }
                     let done = next.is_none(); if done && rt.role == NodeRole::Primary {
                         if state.is_primary_fenced(&rt) { return Err(crate::busy_err("primary fenced")); }
                         rt.control.persist_read_ts_floor(store.as_ref(), rts).await?; store.ensure_external_read_durable(store.visible_lsn()).await?;

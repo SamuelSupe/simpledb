@@ -479,7 +479,10 @@ async fn round2_multitenant_fastplan_composite_indexes_join_pushdown_and_online_
         tx.commit(Durability::Sync, None).await.unwrap();
     }
     assert_eq!(sql.recover_orphan_write_only_indexes().await.unwrap(), 1); let mut recovered_ready = false; for _ in 0..40 {
-        let s = sql.catalog().get_table(t1.tenant_id, "default", "j_orders", None).await.unwrap().unwrap();
+        // The internal catalog can see Ready while the final WAL commit is still pending.
+        // Wait for the same readable snapshot used by the autocommit SELECT below.
+        let snapshot = sql.storage().readable_lsn();
+        let s = sql.catalog().get_table_at(t1.tenant_id, "default", "j_orders", None, snapshot).await.unwrap().unwrap();
         if s.indexes.iter().any(|i| i.name == "idx_orphan_amt" && i.state == IndexState::Ready)
         { recovered_ready = true; break; }
         tokio::time::sleep(Duration::from_millis(20)).await;

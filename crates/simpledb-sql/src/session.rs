@@ -1,6 +1,6 @@
 use parking_lot::Mutex;
 use simpledb_catalog::table_locks::{SESSION_ID, TableLocks};
-use simpledb_common::{Datum, Datum::Int64 as I, DbError as E, DbResult, TenantContext, TenantId};
+use simpledb_common::{Datum, Datum::Int64 as I, DbError as E, DbResult, Row, TenantContext, TenantId};
 use simpledb_txn::LockMode;
 use std::collections::{BTreeMap, HashMap as H};
 use std::{sync::Arc, time::Duration, time::Instant};
@@ -9,6 +9,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 const MAX_LOCKS: usize = 64;
 const MAX_MODE_BYTES: usize = 256;
 const M: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION,STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL";
+type TempTable = (simpledb_catalog::TableSchema, Vec<Row>);
 struct Sess {
     mu: Arc<tokio::sync::Mutex<()>>,
     owner: (TenantId, String),
@@ -16,7 +17,7 @@ struct Sess {
     locks: H<String, u32>,
     sql_mode: String,
     last_insert_id: u64,
-    temp_tables: H<(String, String), (simpledb_catalog::TableSchema, Vec<Vec<Datum>>)>,
+    temp_tables: H<(String, String), TempTable>,
 }
 #[derive(Default)]
 pub struct Sessions(Mutex<H<Uuid, Sess>>, Arc<TableLocks>);
@@ -89,10 +90,10 @@ pub(crate) fn create_temp_table(db: &str, schema: simpledb_catalog::TableSchema,
         Ok(())
     })
 }
-pub(crate) fn get_temp_table(db: &str, name: &str) -> Option<(simpledb_catalog::TableSchema, Vec<Vec<Datum>>)> {
+pub(crate) fn get_temp_table(db: &str, name: &str) -> Option<TempTable> {
     with_s(|_, s, id| Ok(s[&id].temp_tables.get(&(db.to_ascii_lowercase(), name.to_ascii_lowercase())).cloned())).ok().flatten()
 }
-pub(crate) fn with_temp_table_mut<T>(db: &str, name: &str, f: impl FnOnce(&mut simpledb_catalog::TableSchema, &mut Vec<Vec<Datum>>) -> DbResult<T>) -> Option<DbResult<T>> {
+pub(crate) fn with_temp_table_mut<T>(db: &str, name: &str, f: impl FnOnce(&mut simpledb_catalog::TableSchema, &mut Vec<Row>) -> DbResult<T>) -> Option<DbResult<T>> {
     with_s(|_, s, id| {
         let key = (db.to_ascii_lowercase(), name.to_ascii_lowercase());
         Ok(s.get_mut(&id).unwrap().temp_tables.get_mut(&key).map(|(sc, rows)| f(sc, rows)))

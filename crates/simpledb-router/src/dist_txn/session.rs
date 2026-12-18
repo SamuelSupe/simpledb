@@ -412,6 +412,18 @@ impl DistributedRuntime {
         let replay = |ts, aff| Some(build_batch_resp(plans_len, vec![((0..plans_len).collect(), aff)], ts, started));
         let prelock_ok = isolation != IsolationLevel::ReadCommitted;
         let mut point_pks = if prelock_ok { extract_point_pks(&plans) } else { BTreeMap::new() };
+        // Queue before allocating a snapshot. Otherwise a waiter behind a hot writer
+        // can repeatedly acquire the lock with an already stale start timestamp.
+        // Take just one local turn, independent of statement order, to avoid lock cycles.
+        let _turn = if key.is_some() && !point_pks.is_empty()
+            && let Some((tenant, table, pk)) = plans.iter().filter_map(|plan| match plan {
+                DistributedPlan::DistributedDml { meta, targets, pk_logical_key: Some(pk), .. } if targets.len() == 1 =>
+                    Some((meta.tenant_id, meta.schema.table_id, pk)),
+                _ => None,
+            }).min()
+        {
+            Some(self.acquire_hot_key_turn(tenant, table, pk.clone()).await)
+        } else { None };
         for attempt in 0..=MAX_2PC_RETRIES {
             let sts = self.alloc_u64().await?;
             let _pin = self.pin_active_ts(sts);
@@ -440,7 +452,7 @@ impl DistributedRuntime {
                         Ok(DistRpcResp::PessimisticLocked(locked)) => acquired_pess.push((tgt.clone(), cid.clone(), locked)),
                         Err(DbError::StalePartitionEpoch { .. }) if attempt < MAX_2PC_RETRIES => { retry = true; need_replan = true; break; }
                         Err(DbError::WriteConflict(_) | DbError::KeyLocked { .. } | DbError::Deadlock | DbError::LockWaitTimeout) if attempt < MAX_2PC_RETRIES => {
-                            sleep_ms(((attempt as u64 + 1) * 2).min(16)).await; retry = true; break;
+                            retry = true; break;
                         }
                         Err(e) => { acquired_pess.release().await; return Err(e); }
                         Ok(_) => { acquired_pess.release().await; return Err(int_err("expected PessimisticLocked")); }
@@ -450,6 +462,7 @@ impl DistributedRuntime {
             if retry {
                 acquired_pess.release().await;
                 if need_replan { plans = replan().await?; point_pks = if prelock_ok { extract_point_pks(&plans) } else { BTreeMap::new() }; }
+                else { sleep_ms(((attempt as u64 + 1) * 2).min(16)).await; }
                 self.tx_retries_total.fetch_add(1, Ordering::Relaxed);
                 continue;
             }

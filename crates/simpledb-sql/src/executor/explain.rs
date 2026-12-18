@@ -197,7 +197,7 @@ fns! {
     }
 }
 afns! {
-    pub(super) async fn execute_explain(ctx: &Ctx<'_>, mut tx: OptMutTx<'_>, fmt: ExplainFmt, stmt: Stmt) -> Res<Out> {
+    pub(super) async fn execute_explain(ctx: &Ctx<'_>, tx: OptMutTx<'_>, fmt: ExplainFmt, stmt: Stmt) -> Res<Out> {
         let mut st = ExplainState { sel_type: "SIMPLE".into(), acc_type: "ALL".into(), ..Default::default() };
         let (mut cte_names, mut flags) = (Vec::new(), (false, false, false, false)); match &stmt {
             Stmt::Query(q) => {
@@ -235,7 +235,7 @@ afns! {
                         return Err(unsup!("EXPLAIN ANALYZE only supports SELECT queries"));
                     };
                     let t0 = std::time::Instant::now();
-                    let qout = Box::pin(exec_query((ctx, tx.as_deref_mut(), &CteMap::new()), *q)).await?;
+                    let qout = Box::pin(exec_query((ctx, tx, &CteMap::new()), *q)).await?;
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     Some((ms, qout.out.rows.len()))
                 } else { None };
