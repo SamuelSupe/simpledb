@@ -27,6 +27,8 @@ enum Action {
 }
 enum Event {
     Proposals {
+        guard: Option<WaveGuard>,
+        admitted: Option<oneshot::Sender<Admission>>,
         entries: Vec<(Vec<u8>, Reply, OwnedSemaphorePermit)>,
         deadline: Instant,
         // Reserve one queue slot per command even though there is one
@@ -100,6 +102,83 @@ fn unknown() -> DbError {
     )
 }
 
+/// Bound to a single driver. A guard for a successor is only minted after
+/// every preceding command was accepted in order. It never proves durability.
+#[derive(Clone, Copy, Debug)]
+pub struct WaveGuard {
+    group: u64,
+    peer: u64,
+    config: u64,
+    term: u64,
+    tail: u64,
+    require_applied: bool,
+}
+impl WaveGuard {
+    pub fn applied(s: &Status) -> Option<Self> {
+        (s.is_leader()
+            && s.serving
+            && s.outgoing.is_empty()
+            && s.applied == s.stable
+            && s.applied == s.committed)
+            .then_some(Self {
+                group: s.group,
+                peer: s.peer,
+                config: s.config_index,
+                term: s.term,
+                tail: s.applied,
+                require_applied: true,
+            })
+    }
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+    fn allows(&self, d: &Driver) -> bool {
+        let r = &d.node.raft;
+        self.group == d.spec.group.id
+            && self.peer == d.spec.peer
+            && self.config == d.last_config
+            && self.term == r.term
+            && d.applied_term == r.term
+            && r.state == StateRole::Leader
+            && r.lead_transferee.is_none()
+            && !r.has_pending_conf()
+            && r.prs().conf().to_conf_state().voters_outgoing.is_empty()
+            && r.raft_log.last_index() == self.tail
+            && (!self.require_applied
+                || (d.applied == self.tail
+                    && r.raft_log.committed == self.tail
+                    && d.node.store().last_index().ok() == Some(self.tail)))
+    }
+}
+#[derive(Debug)]
+pub enum Admission {
+    /// No command was offered to RawNode. Revalidation is safe.
+    Stale,
+    /// One or more commands may already be in the log. Await all receipts.
+    Uncertain,
+    Accepted(WaveGuard),
+}
+pub struct PendingWave {
+    waiters: Vec<Wait>,
+    admission: oneshot::Receiver<Admission>,
+    deadline: Instant,
+}
+impl PendingWave {
+    pub async fn admission(&mut self) -> Admission {
+        tokio::time::timeout_at(self.deadline, &mut self.admission)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Admission::Uncertain)
+    }
+    pub async fn finish(self) -> Vec<DbResult<Receipt>> {
+        let mut out = Vec::with_capacity(self.waiters.len());
+        for w in self.waiters {
+            out.push(w.finish().await);
+        }
+        out
+    }
+}
 struct Wait {
     rx: oneshot::Receiver<DbResult<Receipt>>,
     deadline: Instant,
@@ -316,64 +395,74 @@ impl Peer {
     async fn call(&self, cmd: Action) -> DbResult<Receipt> {
         self.enqueue(cmd)?.finish().await
     }
+    /// Enqueue atomically with respect to other driver events. A successful
+    /// enqueue is not a successful append, and neither proves application.
+    pub fn submit_wave(
+        &self,
+        commands: Vec<Vec<u8>>,
+        guard: Option<WaveGuard>,
+    ) -> DbResult<PendingWave> {
+        let n = commands.len();
+        if !(1..=64).contains(&n) {
+            return Err(busy("invalid wave width"));
+        }
+        let deadline = Instant::now() + self.0.settings.deadline;
+        let mut slots = Vec::with_capacity(n - 1);
+        for _ in 1..n {
+            slots.push(
+                self.0
+                    .tx
+                    .clone()
+                    .try_reserve_owned()
+                    .map_err(|_| busy("raft queue unavailable"))?,
+            );
+        }
+        let mut entries = Vec::with_capacity(n);
+        let mut waiters = Vec::with_capacity(n);
+        for command in commands {
+            if command.is_empty() || command.len() > self.0.settings.max_bytes {
+                return Err(DbError::SemanticError("invalid Raft command size".into()));
+            }
+            let bytes = self
+                .0
+                .budget
+                .clone()
+                .try_acquire_many_owned(command.len() as u32)
+                .map_err(|_| busy("raft bytes exhausted"))?;
+            let (reply, rx) = oneshot::channel();
+            entries.push((command, reply, bytes));
+            waiters.push(Wait {
+                rx,
+                deadline,
+                mutation: true,
+            });
+        }
+        let (admitted, admission) = oneshot::channel();
+        self.0
+            .tx
+            .try_send(Event::Proposals {
+                entries,
+                deadline,
+                slots,
+                guard,
+                admitted: Some(admitted),
+            })
+            .map_err(|_| busy("raft queue unavailable"))?;
+        Ok(PendingWave {
+            waiters,
+            admission,
+            deadline,
+        })
+    }
     /// Enqueue in caller order, before waiting on the first receipt. Never
     /// enqueue a suffix if backpressure rejected a predecessor.
     pub async fn propose_many(&self, commands: Vec<Vec<u8>>) -> Vec<DbResult<Receipt>> {
         let n = commands.len();
         if self.0.settings.batch_proposals && (2..=64).contains(&n) {
-            // Send one event so a runtime wakeup cannot split an admitted
-            // wave across Ready cycles. Each entry retains its own permit,
-            // Raft index, token and application result.
-            let deadline = Instant::now() + self.0.settings.deadline;
-            let mut slots = Vec::with_capacity(n - 1);
-            for _ in 1..n {
-                let Ok(permit) = self.0.tx.clone().try_reserve_owned() else {
-                    return vec![Err(busy("raft queue unavailable")); n];
-                };
-                slots.push(permit);
-            }
-            let mut requests = Vec::with_capacity(n);
-            let mut waiters = Vec::with_capacity(n);
-            for command in commands {
-                if command.is_empty() || command.len() > self.0.settings.max_bytes {
-                    return vec![
-                        Err(DbError::SemanticError("invalid Raft command size".into()));
-                        n
-                    ];
-                }
-                let Ok(bytes) = self
-                    .0
-                    .budget
-                    .clone()
-                    .try_acquire_many_owned(command.len() as u32)
-                else {
-                    return vec![Err(busy("raft bytes exhausted")); n];
-                };
-                let (reply, rx) = oneshot::channel();
-                requests.push((command, reply, bytes));
-                waiters.push(Wait {
-                    rx,
-                    deadline,
-                    mutation: true,
-                });
-            }
-            if self
-                .0
-                .tx
-                .try_send(Event::Proposals {
-                    entries: requests,
-                    deadline,
-                    slots,
-                })
-                .is_err()
-            {
-                return vec![Err(busy("raft queue unavailable")); n];
-            }
-            let mut out = Vec::with_capacity(n);
-            for item in waiters {
-                out.push(item.finish().await);
-            }
-            return out;
+            return match self.submit_wave(commands, None) {
+                Ok(w) => w.finish().await,
+                Err(e) => vec![Err(e); n],
+            };
         }
         let mut blocked = false;
         let queued: Vec<_> = commands
@@ -1060,6 +1149,8 @@ impl Driver {
                 match e {
                     Event::Proposals {
                         entries: batch,
+                        guard,
+                        admitted,
                         deadline,
                         slots,
                     } => {
@@ -1069,8 +1160,9 @@ impl Driver {
                             .saturating_sub(deadline.saturating_duration_since(Instant::now()))
                             .as_micros() as u64;
                         self.counters.queue_us += queued * batch.len() as u64;
-                        let mut rejected =
-                            self.pending.len().saturating_add(batch.len()) > settings.queue;
+                        let stale = guard.is_some_and(|g| !g.allows(self));
+                        let mut rejected = stale
+                            || self.pending.len().saturating_add(batch.len()) > settings.queue;
                         for (command, reply, bytes) in batch {
                             if rejected {
                                 let _ = reply.send(Err(busy("raft wave not admitted")));
@@ -1086,6 +1178,23 @@ impl Driver {
                             )
                             .await?;
                             rejected = self.pending.len() == before;
+                        }
+                        if let Some(tx) = admitted {
+                            let answer = if stale {
+                                Admission::Stale
+                            } else if rejected {
+                                Admission::Uncertain
+                            } else {
+                                Admission::Accepted(WaveGuard {
+                                    group: self.spec.group.id,
+                                    peer: self.spec.peer,
+                                    config: self.last_config,
+                                    term: self.node.raft.term,
+                                    tail: self.node.raft.raft_log.last_index(),
+                                    require_applied: false,
+                                })
+                            };
+                            let _ = tx.send(answer);
                         }
                     }
                     Event::Received(msg, _bytes) => {

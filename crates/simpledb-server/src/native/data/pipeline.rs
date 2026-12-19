@@ -110,6 +110,8 @@ pub struct Measurements {
     pub read_points: u64,
     pub conditional: u64,
     pub condition_us: u64,
+    pub guarded: u64,
+    pub guard_fallbacks: u64,
     pub serial_wait_us: u64,
     pub between_waves_us: u64,
 }
@@ -119,12 +121,13 @@ pub(super) struct Writer {
     metrics: parking_lot::Mutex<Measurements>,
 }
 struct Work {
+    guarded: bool,
     absent: Option<Bytes>,
     step: Step,
     term: u64,
     queued: Instant,
     _permit: OwnedSemaphorePermit,
-    reply: oneshot::Sender<DbResult<DataReply>>,
+    reply: oneshot::Sender<DbResult<Option<DataReply>>>,
 }
 impl Work {
     fn id(&self) -> Uuid {
@@ -180,14 +183,17 @@ impl Writer {
         *self.metrics.lock()
     }
     pub(super) async fn submit(&self, step: Step, term: u64) -> DbResult<DataReply> {
-        self.submit_inner(step, term, None).await
+        self.submit_inner(step, term, None, false)
+            .await?
+            .ok_or(DbError::WriterFenced)
     }
     pub(super) async fn submit_inner(
         &self,
         step: Step,
         term: u64,
         absent: Option<Bytes>,
-    ) -> DbResult<DataReply> {
+        guarded: bool,
+    ) -> DbResult<Option<DataReply>> {
         let bytes = bincode::serialized_size(&step)
             .map_err(crate::int_err)?
             .saturating_add(absent.as_ref().map_or(0, |k| k.len() as u64));
@@ -200,6 +206,7 @@ impl Writer {
         let (reply, rx) = oneshot::channel();
         self.tx
             .try_send(Work {
+                guarded,
                 absent,
                 step,
                 term,
@@ -270,7 +277,8 @@ impl Worker {
             }
             while batch.len() < self.width {
                 let Ok(w) = self.rx.try_recv() else { break };
-                if !ids.insert(w.id())
+                if w.guarded != batch[0].guarded
+                    || !ids.insert(w.id())
                     || matches!(&w.step, Step::Start {writes,..}
                         if (finishing && slot.machine.has_write_intent(writes))
                         || writes.iter().any(|op|!keys.insert(op.key().clone())))
@@ -295,6 +303,10 @@ impl Worker {
     async fn write(&self, slot: &Slot, data: &Data, batch: Vec<Work>, term: u64, seen: &mut u64) {
         let m = &slot.machine;
         let start = Instant::now();
+        let guarded = batch[0].guarded;
+        let guard = guarded
+            .then(|| simpledb_consensus::WaveGuard::applied(&self.peer.status()))
+            .flatten();
         let cur = m.cursor();
         let (mut lsn, mut high) = (cur.lsn, cur.timestamp);
         let mut commands = Vec::with_capacity(batch.len());
@@ -315,11 +327,16 @@ impl Worker {
             if w.term == term
                 && let Some(status) = m.completed_step(&w.step)
             {
+                if guarded {
+                    slot.pipeline.metrics.lock().guard_fallbacks += 1;
+                    let _ = w.reply.send(Ok(None));
+                    continue;
+                }
                 slot.pipeline.metrics.lock().replayed += 1;
                 let _ = w
                     .reply
-                    .send(Ok(DataReply::Applied(ResultData::Transaction(Box::new(
-                        status,
+                    .send(Ok(Some(DataReply::Applied(ResultData::Transaction(
+                        Box::new(status),
                     )))));
                 continue;
             }
@@ -341,6 +358,13 @@ impl Worker {
                 }
                 if w.queued.elapsed() > Duration::from_secs(5) {
                     return Err(crate::busy_err("expired before data admission"));
+                }
+                if guarded {
+                    let Step::Start{plan,..}=&w.step else {return Err(DbError::WriterFenced)};
+                    if guard.is_none_or(|g|g.term()!=term) || cur.read_floor<plan.start ||
+                        cur.clock!=Some(plan.guard) || cur.protected_index==0 || m.transaction_status(plan.id).is_some() {
+                        return Err(DbError::WriterFenced);
+                    }
                 }
                 m.validate_transaction(&mut w.step).await?;
                 if let Some(key) = &w.absent {
@@ -382,7 +406,12 @@ impl Worker {
             match planned {
                 Err(e) => {
                     slot.pipeline.metrics.lock().errors += 1;
-                    let _ = w.reply.send(Err(e));
+                    if guarded {
+                        slot.pipeline.metrics.lock().guard_fallbacks += 1;
+                        let _ = w.reply.send(Ok(None));
+                    } else {
+                        let _ = w.reply.send(Err(e));
+                    }
                 }
                 Ok((cmd, hold)) => {
                     commands.push(cmd);
@@ -396,7 +425,28 @@ impl Worker {
         let width = commands.len() as u64;
         let before = Instant::now();
         *seen = UNCERTAIN;
-        let results = self.peer.propose_many(commands).await;
+        let results = if let Some(prefix) = guard {
+            match self.peer.submit_wave(commands, Some(prefix)) {
+                Err(e) => vec![Err(e); width as usize],
+                Ok(mut wave) => {
+                    if matches!(wave.admission().await, simpledb_consensus::Admission::Stale) {
+                        // Reissue only after the driver proved no entry was offered.
+                        *seen = term;
+                        let mut stats = slot.pipeline.metrics.lock();
+                        stats.guard_fallbacks += width;
+                        stats.errors += width;
+                        for (reply, _, _) in replies {
+                            let _ = reply.send(Ok(None));
+                        }
+                        return;
+                    }
+                    slot.pipeline.metrics.lock().guarded += width;
+                    wave.finish().await
+                }
+            }
+        } else {
+            self.peer.propose_many(commands).await
+        };
         let mut stats = slot.pipeline.metrics.lock();
         stats.waves += 1;
         match width {
@@ -421,7 +471,7 @@ impl Worker {
                 .map(DataReply::Applied);
             stats.errors += u64::from(out.is_err());
             stats.unknown += u64::from(matches!(out, Err(DbError::CommitOutcomeUnknown(_))));
-            let _ = reply.send(out);
+            let _ = reply.send(out.map(Some));
         }
     }
 }

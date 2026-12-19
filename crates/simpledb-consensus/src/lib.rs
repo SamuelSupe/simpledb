@@ -10,7 +10,7 @@ pub use pool::Pool;
 pub mod transport;
 
 pub use disk::{Journal, Record, RecordKind, SyncStats};
-pub use driver::Peer;
+pub use driver::{Admission, Peer, PendingWave, WaveGuard};
 pub use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Message,
 };

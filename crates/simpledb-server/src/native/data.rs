@@ -260,13 +260,26 @@ impl Cluster {
         }
         let slot = self.data.local(id)?;
         let access = plan.access(id)?;
+        if self.optimizations.guarded && !self.baseline.write {
+            let t = peer.status().term;
+            if let Some(result) = slot
+                .pipeline
+                .submit_inner(step.clone(), t, Some(key.clone()), true)
+                .await?
+            {
+                return Ok(result);
+            }
+        }
         let DataReply::Barrier(at, ..) = self
             .local_read(id, peer, &DataRead::PointBarrier(access, key.clone()))
             .await?
         else {
             return Err(DbError::WriterFenced);
         };
-        slot.pipeline.submit_inner(step, at.term, Some(key)).await
+        slot.pipeline
+            .submit_inner(step, at.term, Some(key), false)
+            .await?
+            .ok_or(DbError::WriterFenced)
     }
     pub(super) async fn local_write(
         &self,

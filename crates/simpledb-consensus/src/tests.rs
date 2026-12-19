@@ -666,11 +666,32 @@ async fn batched_proposals_out_of_order_ack_and_late_reader() {
     for r in [a, b, c, d] {
         assert!(r.unwrap().index >= base + 24)
     }
+    let old = WaveGuard::applied(&leader.status()).unwrap();
     let late = leader.propose(vec![25]).await.unwrap();
+    let mut stale = leader.submit_wave(vec![vec![91]], Some(old)).unwrap();
+    assert!(matches!(stale.admission().await, Admission::Stale));
+    assert!(stale.finish().await.iter().all(Result::is_err));
     assert!(leader.read_index().await.unwrap().index >= late.position.index);
     let s = leader.status().counters;
     assert!(s.peak_pending >= 2 && s.peak_read_batch >= 2 && s.read_rounds < s.read_requests);
-    let expected: Vec<u8> = (0..=25).collect();
+    let prefix = WaveGuard::applied(&leader.status()).unwrap();
+    let mut first = leader.submit_wave(vec![vec![26]], Some(prefix)).unwrap();
+    let Admission::Accepted(tail) = first.admission().await else {
+        panic!("first wave not admitted")
+    };
+    let mut second = leader.submit_wave(vec![vec![27]], Some(tail)).unwrap();
+    assert!(matches!(second.admission().await, Admission::Accepted(_)));
+    assert_eq!(
+        second.finish().await[0].as_ref().unwrap().position.index,
+        late.position.index + 2
+    );
+    assert_eq!(
+        first.finish().await[0].as_ref().unwrap().position.index,
+        late.position.index + 1
+    );
+    let mut replay = leader.submit_wave(vec![vec![92]], Some(tail)).unwrap();
+    assert!(matches!(replay.admission().await, Admission::Stale));
+    let expected: Vec<u8> = (0..=27).collect();
     until(|| states.iter().all(|s| *s.values.read() == expected)).await;
     pump.abort();
     for p in nodes.values() {
